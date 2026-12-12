@@ -371,7 +371,23 @@ impl Node {
         delegation: LocalGrantDelegation,
         wall: u64,
     ) -> Result<()> {
-        let (context, grant) = self.local_peering_grant(delegation.declaration.direction)?;
+        let (context, _) = self.local_peering_grant(delegation.declaration.direction)?;
+        self.enable_link_grant_renewal(context, authority, delegation, wall)
+    }
+
+    pub(crate) fn enable_link_grant_renewal(
+        &mut self,
+        context: PeerContextId,
+        authority: NodeId,
+        delegation: LocalGrantDelegation,
+        wall: u64,
+    ) -> Result<()> {
+        let grant = &self
+            .peering
+            .dynamic_links
+            .get(&context.bytes())
+            .ok_or(Error::Invalid("BAD_PEERING_CONTEXT"))?
+            .local_grant;
         if authority == [0; 32]
             || (authority == self.id()
                 && self
@@ -389,7 +405,12 @@ impl Node {
         delegation.check(self.authorized_config()?, grant.issuer, wall)?;
         let expected = self.local_expectation(&delegation, grant.issuer)?;
         verify_for_network(grant, &expected, grant.not_before)?;
-        self.peering.renewal = Some(GrantRenewal {
+        let link = self
+            .peering
+            .dynamic_links
+            .get_mut(&context.bytes())
+            .expect("checked link");
+        link.renewal = Some(GrantRenewal {
             authority,
             context,
             delegation,
@@ -426,17 +447,17 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        let renewal = self
+        let link = self
             .peering
+            .dynamic_links
+            .get(&context.bytes())
+            .ok_or(Error::Invalid("BAD_PEERING_CONTEXT"))?;
+        let renewal = link
             .renewal
             .as_ref()
             .ok_or(Error::Invalid("PEERING_RENEWAL_NOT_CONFIGURED"))?;
         let delegation = &renewal.delegation;
-        let (current_context, current) =
-            self.local_peering_grant(delegation.declaration.direction)?;
-        if context != renewal.context || context != current_context {
-            return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
-        }
+        let current = &link.local_grant;
         let view = self.grant_view(wall, now)?;
         let state = view.state.as_ref();
         delegation.check(state, current.issuer, wall)?;
@@ -477,7 +498,7 @@ impl Node {
         if grant.sequence <= current.sequence || grant.ticket_revision < current.ticket_revision {
             return Err(Error::Invalid("PEERING_STALE_GRANT"));
         }
-        self.replace_local_peering_grant(grant)
+        self.replace_local_peering_grant(context, grant)
     }
 
     pub(super) fn receive_grant(
@@ -490,9 +511,10 @@ impl Node {
     ) -> Result<()> {
         let renewal = self
             .peering
-            .renewal
-            .as_ref()
-            .filter(|r| r.authority == peer && r.request_id == Some(request_id))
+            .dynamic_links
+            .values()
+            .filter_map(|link| link.renewal.as_ref())
+            .find(|r| r.authority == peer && r.request_id == Some(request_id))
             .ok_or(Error::Invalid("PEERING_UNEXPECTED_RESPONSE"))?;
         self.install_local_grant(renewal.context, MemberGrant::decode(bytes)?, wall, now)
     }
@@ -503,17 +525,41 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        let Some(renewal) = &self.peering.renewal else {
-            return Ok(());
-        };
-        if now < renewal.retry_at || !self.management_ready() {
+        if self.peering.dynamic_links.is_empty() || !self.management_ready() {
             return Ok(());
         }
-        let (context, current) =
-            self.local_peering_grant(renewal.delegation.declaration.direction)?;
-        if current.expires > wall.saturating_add(60) {
-            return Ok(());
+        let due: Vec<_> = self
+            .peering
+            .dynamic_links
+            .values()
+            .filter_map(|link| {
+                let renewal = link.renewal.as_ref()?;
+                (now >= renewal.retry_at && link.local_grant.expires <= wall.saturating_add(60))
+                    .then_some(renewal.context)
+            })
+            .collect();
+        let mut result = Ok(());
+        for context in due {
+            result = result.and(self.renew_link_grant(plane, context, wall, now));
         }
+        result
+    }
+
+    fn renew_link_grant(
+        &mut self,
+        plane: &mut Plane,
+        context: PeerContextId,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let gateway = self.id();
+        let link = self
+            .peering
+            .dynamic_links
+            .get_mut(&context.bytes())
+            .expect("scheduled link");
+        let renewal = link.renewal.as_mut().expect("scheduled renewal");
+        let current = &link.local_grant;
         let authority = renewal.authority;
         let request = PeeringGrantRequest {
             request_id: bee_core::random()?,
@@ -521,9 +567,8 @@ impl Node {
             audience: current.audience,
             declaration: current.declaration,
             purpose: current.purpose,
-            gateway: self.id(),
+            gateway,
         };
-        let renewal = self.peering.renewal.as_mut().expect("checked");
         renewal.retry_at = now.saturating_add(5_000);
         if authority == request.gateway {
             let grant = plane.issue_member_grant(self, self.id(), &request, wall, now)?;

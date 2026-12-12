@@ -164,7 +164,10 @@ fn direct_member_renews_over_authenticated_udp_and_replays_are_idempotent() {
     assert!(grant.sequence > old.sequence);
     assert_eq!(grant.expires, grant.not_before + 300);
     assert_eq!(grant.addresses, old.addresses);
-    let renewal = node.peering.renewal.as_ref().unwrap();
+    let renewal = node.peering.dynamic_links[&context.bytes()]
+        .renewal
+        .as_ref()
+        .unwrap();
     let expected = node
         .local_expectation(&renewal.delegation, old.issuer)
         .unwrap();
@@ -205,7 +208,14 @@ fn self_issuance_protects_the_reservation_and_respects_live_denial() {
     let (context, issued) = node.local_peering_grant(PURPOSE).unwrap();
     let issued = issued.clone();
     assert!(issued.sequence > old.sequence);
-    assert!(node.peering.renewal.as_ref().unwrap().request_id.is_none());
+    assert!(
+        node.peering.dynamic_links[&context.bytes()]
+            .renewal
+            .as_ref()
+            .unwrap()
+            .request_id
+            .is_none()
+    );
     let plane = node.management_plane.as_ref().unwrap();
     let claim = plane
         .state
@@ -223,7 +233,10 @@ fn self_issuance_protects_the_reservation_and_respects_live_denial() {
         node.submit_config(release, WALL + 5, 5000),
         Err(Error::Invalid("PEERING_ADDRESS_OCCUPIED"))
     ));
-    let renewal = node.peering.renewal.as_ref().unwrap();
+    let renewal = node.peering.dynamic_links[&context.bytes()]
+        .renewal
+        .as_ref()
+        .unwrap();
     let file = &renewal.delegation.observations_file;
     let mut observations = PeeringObservationStore::load(file).unwrap();
     observations

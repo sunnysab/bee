@@ -712,10 +712,22 @@ pub(super) struct DynamicPeeringSpec {
     pub expectation: bee_core::peering::GrantExpectation,
     pub grant: bee_core::peering::MemberGrant,
     pub renewal: Option<(NodeId, LocalGrantDelegation)>,
-    /// 为空表示本机只接受对端发起；非空时本机周期性向这些地址发起。
+    /// 已知的对端可达地址。链路角色由凭据方向决定。
     pub endpoints: Vec<SocketAddr>,
     pub export_prefixes: Vec<bee_core::routing::CidrPrefix>,
     pub import_prefixes: Vec<bee_core::routing::CidrPrefix>,
+}
+
+fn dynamic_peering_links(field: Field<'_>, network: NetworkId) -> Result<Vec<DynamicPeeringSpec>> {
+    // 现有部署的单表等价于一项数组；配置加载后统一按链路遍历。
+    if field.value.is_object() {
+        return Ok(vec![dynamic_peering_config(field, network)?]);
+    }
+    field
+        .array(1..=crate::peering::DYNAMIC_SESSION_LIMIT)?
+        .into_iter()
+        .map(|item| dynamic_peering_config(item, network))
+        .collect()
 }
 
 fn dynamic_peering_config(
@@ -775,7 +787,7 @@ fn dynamic_peering_config(
     }
     let endpoints = match field.optional("endpoints") {
         Some(list) => list
-            .array(1..=crate::MAX_BIND_ADDRESSES)?
+            .array(0..=crate::MAX_BIND_ADDRESSES)?
             .into_iter()
             .map(|item| {
                 let address = item.parse::<SocketAddr>()?;
@@ -827,10 +839,7 @@ fn dynamic_peering_config(
         };
         has(&export_prefixes) != has(&import_prefixes)
     }) {
-        return Err(diagnostic(
-            "PEERING_PREFIX_FAMILY_MISMATCH",
-            "$.peering_dynamic",
-        ));
+        return Err(field.error("PEERING_PREFIX_FAMILY_MISMATCH"));
     }
     let renewal = field
         .optional("renewal")
@@ -1661,7 +1670,7 @@ pub(super) struct Config {
     pub routing: Option<crate::routing::Config>,
     pub peering: Vec<PeeringMapping>,
     /// 成员直连对端网关的独立配置；与静态 `[[peering]]` 互不覆盖。
-    pub peering_dynamic: Option<DynamicPeeringSpec>,
+    pub peering_dynamic: Vec<DynamicPeeringSpec>,
     pub peering_grants: Option<PeeringGrantSpec>,
     pub signer: Option<Identity>,
     pub bootstraps: Bootstraps,
@@ -1996,9 +2005,10 @@ impl Config {
             .transpose()?;
         let peering_dynamic = cfg
             .optional("peering_dynamic")
-            .map(|field| dynamic_peering_config(field, network))
-            .transpose()?;
-        if peering_dynamic.is_some() && !peering.is_empty() {
+            .map(|field| dynamic_peering_links(field, network))
+            .transpose()?
+            .unwrap_or_default();
+        if !peering_dynamic.is_empty() && !peering.is_empty() {
             return Err(diagnostic(
                 "PEERING_DYNAMIC_WITH_STATIC",
                 "$.peering_dynamic, $.peering",
@@ -2406,6 +2416,23 @@ mod routing_tests {
         assert_eq!(parsed.declaration, declaration);
         assert_eq!(parsed.expectation, expectation);
         assert_eq!(parsed.grant, grant);
+
+        let mut other = value.clone();
+        other["endpoints"] = serde_json::json!(["127.0.0.1:47000"]);
+        let links = dynamic_peering_links(
+            Field {
+                value: &serde_json::json!([value, other]),
+                path: "$.peering_dynamic".into(),
+            },
+            recipient,
+        )
+        .unwrap();
+        assert_eq!(links.len(), 2);
+        assert!(links[0].endpoints.is_empty());
+        assert_eq!(
+            links[1].endpoints,
+            ["127.0.0.1:47000".parse::<SocketAddr>().unwrap()]
+        );
 
         for key in ["remote_root", "declaration_file", "observations_file"] {
             let mut incomplete = value.clone();

@@ -1530,7 +1530,7 @@ async fn serve_config(
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
         }
         configure_member_peering(node, peering, &service_dir, host_start)?;
-        if let Some(spec) = peering_dynamic {
+        for spec in peering_dynamic {
             let trust = node.authorize_dynamic_peering(
                 spec.expectation,
                 spec.remote_root,
@@ -1538,24 +1538,15 @@ async fn serve_config(
                 &spec.observations,
                 initial,
             )?;
-            if spec.endpoints.is_empty() {
-                node.configure_dynamic_peering_receiver(
-                    spec.grant,
-                    trust,
-                    spec.export_prefixes,
-                    spec.import_prefixes,
-                )?;
-            } else {
-                node.configure_dynamic_peering_initiator(
-                    spec.grant,
-                    trust,
-                    spec.endpoints,
-                    spec.export_prefixes,
-                    spec.import_prefixes,
-                )?;
-            }
+            let context = node.register_dynamic_link(crate::peering::DynamicLinkConfig {
+                local_grant: spec.grant,
+                trust,
+                endpoints: spec.endpoints,
+                export_prefixes: spec.export_prefixes,
+                import_prefixes: spec.import_prefixes,
+            })?;
             if let Some((authority, delegation)) = spec.renewal {
-                node.enable_peering_grant_renewal(authority, delegation, initial)?;
+                node.enable_link_grant_renewal(context, authority, delegation, initial)?;
             }
         }
         let guest_policy = guest.as_ref().and(host.as_ref()).cloned();

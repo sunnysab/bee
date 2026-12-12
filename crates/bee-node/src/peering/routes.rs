@@ -1,3 +1,4 @@
+use super::PeeringRoute;
 use crate::Node;
 use bee_core::{
     Error, NodeId, PeerContextId, Result,
@@ -5,15 +6,6 @@ use bee_core::{
     routing::{CidrPrefix, reserved_destination},
 };
 use std::{collections::BTreeSet, net::IpAddr};
-
-/// 本机静态批准的跨网地址范围；仅本网指定网关建立对应的 peering 会话。
-#[derive(Clone, Debug)]
-pub struct PeeringRoute {
-    pub context: PeerContextId,
-    pub local_gateway: NodeId,
-    pub export_prefixes: Vec<CidrPrefix>,
-    pub import_prefixes: Vec<CidrPrefix>,
-}
 
 impl PeeringRoute {
     pub(crate) fn exports(&self, address: IpAddr) -> bool {
@@ -84,12 +76,10 @@ impl Node {
             {
                 return Err(Error::Invalid("BAD_PEERING_ROUTE"));
             }
-            for entry in self.peering.dynamic_sessions.values() {
-                if entry.instance.link.context()? == route.context {
-                    entry
-                        .trust
-                        .check_routes(&route.export_prefixes, &route.import_prefixes)?;
-                }
+            if let Some(entry) = self.peering.dynamic_session(route.context) {
+                entry
+                    .trust
+                    .check_routes(&route.export_prefixes, &route.import_prefixes)?;
             }
             for (side, opposite) in [
                 (&route.export_prefixes, &route.import_prefixes),
@@ -130,11 +120,7 @@ impl Node {
 
     pub(crate) fn has_peering_context(&self, context: PeerContextId) -> bool {
         self.peering.peers.contains_key(&context.bytes())
-            || self
-                .peering
-                .dynamic_sessions
-                .keys()
-                .any(|link| link.context().is_ok_and(|id| id == context))
+            || self.peering.dynamic_session(context).is_some()
     }
 
     pub(crate) fn peering_routes(&self) -> &[PeeringRoute] {
