@@ -666,6 +666,9 @@ pub(super) struct PeeringMapping {
 /// 成员直连对端网关所需的全部材料；全部来自运维独立取得的文件。
 /// 对端网络由 `expectation.publisher` 给出，不另存一份。
 pub(super) struct DynamicPeeringSpec {
+    pub remote_root: [u8; 32],
+    pub declaration: bee_core::peering::ExportDeclaration,
+    pub observations: bee_core::management::PeeringObservationStore,
     pub expectation: bee_core::peering::GrantExpectation,
     pub grant: bee_core::peering::MemberGrant,
     /// 为空表示本机只接受对端发起；非空时本机周期性向这些地址发起。
@@ -678,10 +681,16 @@ fn dynamic_peering_config(
     field: Field<'_>,
     local_network: NetworkId,
 ) -> Result<DynamicPeeringSpec> {
-    use bee_core::peering::{GrantExpectation, MemberGrant};
+    use bee_core::{
+        management::{MAX_PEERING_OBSERVATIONS_BYTES, PeeringObservationStore},
+        peering::{EXPORT_DECLARATION_MAX_BYTES, ExportDeclaration, GrantExpectation, MemberGrant},
+    };
 
     field.keys(&[
         "remote_network",
+        "remote_root",
+        "declaration_file",
+        "observations_file",
         "expectation_file",
         "grant_file",
         "endpoints",
@@ -699,6 +708,22 @@ fn dynamic_peering_config(
     if expectation.publisher != remote_network || expectation.recipient != local_network {
         return Err(expectation_field.error("PEERING_EXPECTATION_DIRECTION"));
     }
+    let required = |key| {
+        field
+            .optional(key)
+            .ok_or_else(|| field.child(key).error("PEERING_DELEGATION_REQUIRED"))
+    };
+    let remote_root = required("remote_root")?.decode()?;
+    let declaration_file = required("declaration_file")?;
+    let declaration = ExportDeclaration::decode(&protected(
+        Path::new(declaration_file.text()?),
+        EXPORT_DECLARATION_MAX_BYTES,
+    )?)?;
+    let observations_file = required("observations_file")?;
+    let observations = PeeringObservationStore::decode(&protected(
+        Path::new(observations_file.text()?),
+        MAX_PEERING_OBSERVATIONS_BYTES,
+    )?)?;
     let grant_field = field.child("grant_file");
     let grant_bytes = protected(Path::new(grant_field.text()?), 1024)?;
     let grant =
@@ -766,6 +791,9 @@ fn dynamic_peering_config(
         ));
     }
     Ok(DynamicPeeringSpec {
+        remote_root,
+        declaration,
+        observations,
         expectation,
         grant,
         endpoints,
@@ -2206,7 +2234,7 @@ mod routing_tests {
         assert!(crate::service::reload::flatten(&serde_json::json!({"packet_acl": []})).is_ok());
     }
 
-    /// 动态 peering 的两份文件都由运维独立取得：验签的期望值和本机要出示的凭据。
+    /// 动态 peering 需要独立的根公钥、声明、观察记录、期望值和本机凭据。
     #[test]
     fn peering_dynamic_reads_expectation_and_grant_files() {
         use bee_core::{
@@ -2236,11 +2264,34 @@ mod routing_tests {
         let subject = Identity::generate().unwrap();
         let publisher = [0x11u8; 32];
         let recipient = [0x22u8; 32];
+        let root = Identity::generate().unwrap();
+        let declaration = bee_core::peering::ExportDeclaration {
+            publisher,
+            recipient,
+            version: 2,
+            issuer: root.public(),
+            generation: 1,
+            not_before: 1,
+            expires: 200,
+            gateways: vec![],
+            scope: bee_core::peering::AddressScope::default(),
+            credential_issuers: vec![issuer.public()],
+            direction: GrantPurpose::PublisherToRecipient,
+            signature: [0; 64],
+        }
+        .sign(&root)
+        .unwrap();
+        let declaration_bytes = declaration.encode().unwrap();
+        let declaration_file = write("declaration", &declaration_bytes);
+        let observations_file = write(
+            "observations",
+            &bee_core::management::PeeringObservationStore::new().encode(),
+        );
         let expectation = GrantExpectation {
             publisher,
             recipient,
             audience: [0x33; 32],
-            declaration: [0x44; 32],
+            declaration: bee_core::management::peering_content_digest(&declaration_bytes),
             subject: subject.public(),
             issuer: issuer.public(),
             generation: 1,
@@ -2275,6 +2326,9 @@ mod routing_tests {
         let grant_file = write("grant", &grant.encode().unwrap());
         let value = serde_json::json!({
             "remote_network": hex(&publisher),
+            "remote_root": hex(&root.public()),
+            "declaration_file": declaration_file,
+            "observations_file": observations_file,
             "expectation_file": expectation_file.to_str().unwrap(),
             "grant_file": grant_file.to_str().unwrap(),
             "export_prefixes": ["10.91.0.0/24"],
@@ -2288,8 +2342,25 @@ mod routing_tests {
             recipient,
         )
         .unwrap();
+        assert_eq!(parsed.remote_root, root.public());
+        assert_eq!(parsed.declaration, declaration);
         assert_eq!(parsed.expectation, expectation);
         assert_eq!(parsed.grant, grant);
+
+        for key in ["remote_root", "declaration_file", "observations_file"] {
+            let mut incomplete = value.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            let result = dynamic_peering_config(
+                Field {
+                    value: &incomplete,
+                    path: "$.peering_dynamic".into(),
+                },
+                recipient,
+            );
+            assert!(
+                matches!(result, Err(Error::Io(e)) if e.to_string().contains("PEERING_DELEGATION_REQUIRED"))
+            );
+        }
 
         // 方向相反的两份材料不能拼在一起。
         let wrong = serde_json::json!({

@@ -4,10 +4,14 @@ use bee_core::{
     control::IngressMode,
     control::{Payload, SessionMode},
     label::{Action, Binding, State as LabelState},
+    management::{
+        PeeringObservationKey, PeeringObservationStore, PeeringVersion, peering_content_digest,
+    },
     membership::{TICKET_LEN, Ticket},
     peering::{
-        GrantExpectation, GrantPurpose, MemberGrant, NetworkPairId, PeerLinkId, PeeringTrust, Role,
-        SessionInstance, VerifiedGateway, VerifiedPeeringControl,
+        AddressScope, ExportDeclaration, GrantExpectation, GrantPurpose, MemberGrant,
+        NetworkPairId, PeerLinkId, PeeringTrust, Role, SessionInstance, VerifiedGateway,
+        VerifiedPeeringControl,
     },
     routing::CidrPrefix,
     session::{
@@ -56,12 +60,89 @@ pub(crate) fn validate_forwarding_mtu(mtu: usize, member_fragmentation: bool) ->
     Ok(())
 }
 
+/// 对端治理根签发、本地治理已批准的精确委派。只能通过 `Node::authorize_dynamic_peering` 取得。
+#[derive(Clone)]
+pub struct DynamicPeeringTrust {
+    expected: GrantExpectation,
+    scope: AddressScope,
+    not_before: u64,
+    expires: u64,
+    approval_key: [u8; 32],
+    approval_op: [u8; 32],
+}
+
+impl DynamicPeeringTrust {
+    fn check_approval(&self, node: &Node) -> Result<()> {
+        if !node
+            .authorized_config()?
+            .peering_approval(&self.approval_key)
+            .is_some_and(|entry| entry.op == self.approval_op && entry.approval.enabled)
+        {
+            return Err(Error::Invalid("PEERING_APPROVAL_REQUIRED"));
+        }
+        Ok(())
+    }
+
+    fn check_grant(&self, node: &Node, grant: &MemberGrant, wall: u64) -> Result<()> {
+        self.check_approval(node)?;
+        if !(self.not_before..self.expires).contains(&wall) || grant.not_before < self.not_before {
+            return Err(Error::Invalid("PEERING_DELEGATION_EXPIRED"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let context = PeerContextId::derive(
+                (node.trust.network, node.id()),
+                (grant.publisher, grant.node_id()),
+            )?;
+            if let Some(route) = node
+                .peering
+                .routes
+                .iter()
+                .find(|route| route.context == context)
+            {
+                self.check_routes(&route.export_prefixes, &route.import_prefixes)?;
+            }
+        }
+        let allowed = match grant.purpose {
+            GrantPurpose::PublisherToRecipient => &self.scope.sources,
+            GrantPurpose::RecipientToPublisher => &self.scope.destinations,
+        };
+        if grant
+            .addresses
+            .iter()
+            .any(|a| !allowed.iter().any(|p| p.contains(a.address)))
+        {
+            return Err(Error::Invalid("PEERING_GRANT_OUT_OF_SCOPE"));
+        }
+        Ok(())
+    }
+
+    fn check_routes(&self, export: &[CidrPrefix], import: &[CidrPrefix]) -> Result<()> {
+        let (sources, destinations) = match self.expected.purpose {
+            GrantPurpose::PublisherToRecipient => (import, export),
+            GrantPurpose::RecipientToPublisher => (export, import),
+        };
+        for (routes, allowed) in [
+            (sources, &self.scope.sources),
+            (destinations, &self.scope.destinations),
+        ] {
+            if routes
+                .iter()
+                .any(|p| !allowed.iter().any(|limit| limit.covers(p)))
+            {
+                return Err(Error::Invalid("PEERING_PREFIX_DENIED"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 等待对端响应的跨网发起握手。调用方负责将收到的数据报交给 `finish_dynamic_peering`。
 pub struct DynamicPeeringAttempt {
     state: DynamicPeeringHandshake,
     instance: SessionInstance,
     grant: MemberGrant,
-    expected: GrantExpectation,
+    trust: DynamicPeeringTrust,
     endpoint: Endpoint,
 }
 
@@ -72,6 +153,7 @@ pub struct DynamicPeeringEntry {
     endpoint: Endpoint,
     pub established_at_ms: u64,
     pub last_active_ms: u64,
+    trust: DynamicPeeringTrust,
     pub credential_expires: u64,
     pub expires_at_ms: u64,
     pub session: DynamicPeeringSession,
@@ -79,7 +161,7 @@ pub struct DynamicPeeringEntry {
 
 struct DynamicPeeringInitiator {
     grant: MemberGrant,
-    expected: GrantExpectation,
+    trust: DynamicPeeringTrust,
     endpoints: Vec<SocketAddr>,
     export_prefixes: Vec<CidrPrefix>,
     import_prefixes: Vec<CidrPrefix>,
@@ -91,7 +173,7 @@ struct DynamicPeeringInitiator {
 
 struct DynamicPeeringReceiver {
     grant: MemberGrant,
-    expected: GrantExpectation,
+    trust: DynamicPeeringTrust,
     export_prefixes: Vec<CidrPrefix>,
     import_prefixes: Vec<CidrPrefix>,
     attempt: Option<DynamicPeeringIncoming>,
@@ -106,6 +188,59 @@ struct DynamicPeeringIncoming {
 }
 
 impl Node {
+    /// `remote_root` 须从可信渠道独立固定；声明内的公钥不提供信任依据。
+    /// 观察记录须由调用方在验证声明、处理撤销后持久化。
+    pub fn authorize_dynamic_peering(
+        &self,
+        expected: GrantExpectation,
+        remote_root: [u8; 32],
+        declaration: ExportDeclaration,
+        observations: &PeeringObservationStore,
+        wall: u64,
+    ) -> Result<DynamicPeeringTrust> {
+        if expected.recipient != self.trust.network || declaration.issuer != remote_root {
+            return Err(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"));
+        }
+        declaration.verify_for_network(expected.publisher, expected.recipient, wall)?;
+        if declaration.direction != expected.purpose
+            || declaration.generation != expected.generation
+            || declaration.version != expected.version
+            || peering_content_digest(&declaration.encode()?) != expected.declaration
+            || !declaration.credential_issuers.contains(&expected.issuer)
+        {
+            return Err(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"));
+        }
+        let key = PeeringObservationKey {
+            publisher: expected.publisher,
+            recipient: expected.recipient,
+            direction: expected.purpose,
+            scope: expected.audience,
+        };
+        let version = PeeringVersion {
+            generation: expected.generation,
+            version: expected.version,
+        };
+        let governance = self.authorized_config()?;
+        if observations.highest_seen(key) != Some((version, expected.declaration, false))
+            || !observations.permits(key, governance)
+        {
+            return Err(Error::Invalid("PEERING_APPROVAL_REQUIRED"));
+        }
+        let approval_key = key.digest()?;
+        let approval_op = governance
+            .peering_approval(&approval_key)
+            .ok_or(Error::Invalid("PEERING_APPROVAL_REQUIRED"))?
+            .op;
+        Ok(DynamicPeeringTrust {
+            expected,
+            scope: declaration.scope,
+            not_before: declaration.not_before,
+            expires: declaration.expires,
+            approval_key,
+            approval_op,
+        })
+    }
+
     /// 向指定网关发送跨网握手首帧。双方使用协议版本 1 和空的附加授权引用。
     /// 调用方负责核验本地授权的签发资格、撤销状态及其上级有效期限。
     /// 未实现重试、退避、多地址并发、与 PeeringTrust 路径互斥和会话路由安装。
@@ -113,11 +248,12 @@ impl Node {
         &mut self,
         remote_network: NetworkId,
         grant: MemberGrant,
-        expected: GrantExpectation,
+        trust: DynamicPeeringTrust,
         address: SocketAddr,
         wall: u64,
         now: u64,
     ) -> Result<DynamicPeeringAttempt> {
+        let expected = trust.expected;
         if grant.publisher != self.trust.network
             || grant.recipient != remote_network
             || grant.subject != self.identity.public()
@@ -128,6 +264,10 @@ impl Node {
             || expected.purpose != GrantPurpose::RecipientToPublisher
         {
             return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
+        }
+        trust.check_approval(self)?;
+        if !(trust.not_before..trust.expires).contains(&wall) {
+            return Err(Error::Invalid("PEERING_DELEGATION_EXPIRED"));
         }
         let remote_node = bee_core::identity::node_id(&expected.subject);
         let instance = SessionInstance {
@@ -159,13 +299,12 @@ impl Node {
             state,
             instance,
             grant,
-            expected,
+            trust,
             endpoint,
         })
     }
 
     /// 校验响应并发送第三条 Noise 消息，返回已建立的会话。
-    /// 调用方须约束上级授权有效期。
     pub fn finish_dynamic_peering(
         &mut self,
         mut attempt: DynamicPeeringAttempt,
@@ -190,7 +329,7 @@ impl Node {
         )?;
         if frame.network != &context.bytes()
             || frame.recipient != &link.local_node
-            || frame.origin_public != &attempt.expected.subject
+            || frame.origin_public != &attempt.trust.expected.subject
             || frame.header.hop_limit != 1
             || frame.issued > wall.saturating_add(bee_core::control::FUTURE_ISSUE_SKEW_SECS)
             || frame.sequence == 0
@@ -212,7 +351,8 @@ impl Node {
         };
         attempt
             .state
-            .read(&payload, &remote_grant, &attempt.expected, wall)?;
+            .read(&payload, &remote_grant, &attempt.trust.expected, wall)?;
+        attempt.trust.check_grant(self, &remote_grant, wall)?;
         self.dynamic_peering_capacity(link, wall, now)?;
         let admit = Payload::PeeringAdmit {
             instance: Box::new(attempt.instance.encode()?),
@@ -225,7 +365,8 @@ impl Node {
             attempt.instance,
             session,
             attempt.endpoint,
-            attempt.grant.expires.min(remote_grant.expires),
+            attempt.grant.expires,
+            attempt.trust,
             wall,
             now,
         );
@@ -279,11 +420,12 @@ impl Node {
     pub fn configure_dynamic_peering_initiator(
         &mut self,
         grant: MemberGrant,
-        expected: GrantExpectation,
+        trust: DynamicPeeringTrust,
         endpoints: Vec<SocketAddr>,
         export_prefixes: Vec<CidrPrefix>,
         import_prefixes: Vec<CidrPrefix>,
     ) -> Result<()> {
+        let expected = trust.expected;
         if grant.publisher != self.trust.network
             || grant.recipient != expected.publisher
             || grant.subject != self.identity.public()
@@ -294,10 +436,12 @@ impl Node {
         {
             return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
         }
+        trust.check_approval(self)?;
+        trust.check_routes(&export_prefixes, &import_prefixes)?;
         grant.encode()?;
         self.peering.dynamic_initiator = Some(DynamicPeeringInitiator {
             grant,
-            expected,
+            trust,
             endpoints,
             export_prefixes,
             import_prefixes,
@@ -345,9 +489,9 @@ impl Node {
         if now >= initiator.next_attempt_ms {
             for &address in &initiator.endpoints {
                 if let Ok(attempt) = self.start_dynamic_peering(
-                    initiator.expected.publisher,
+                    initiator.trust.expected.publisher,
                     initiator.grant.clone(),
-                    initiator.expected,
+                    initiator.trust.clone(),
                     address,
                     wall,
                     now,
@@ -371,10 +515,11 @@ impl Node {
     pub fn configure_dynamic_peering_receiver(
         &mut self,
         grant: MemberGrant,
-        expected: GrantExpectation,
+        trust: DynamicPeeringTrust,
         export_prefixes: Vec<CidrPrefix>,
         import_prefixes: Vec<CidrPrefix>,
     ) -> Result<()> {
+        let expected = trust.expected;
         if grant.publisher != self.trust.network
             || grant.recipient != expected.publisher
             || grant.subject != self.identity.public()
@@ -384,10 +529,12 @@ impl Node {
         {
             return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
         }
+        trust.check_approval(self)?;
+        trust.check_routes(&export_prefixes, &import_prefixes)?;
         grant.encode()?;
         self.peering.dynamic = Some(DynamicPeeringReceiver {
             grant,
-            expected,
+            trust,
             export_prefixes,
             import_prefixes,
             attempt: None,
@@ -419,6 +566,7 @@ impl Node {
                 .session = None;
             return Err(Error::Invalid("PEERING_SESSION_EXPIRED"));
         }
+        entry.trust.check_approval(self)?;
         Self::validate_dynamic_identity(entry)?;
         self.dynamic_peering_capacity(link, wall, now)?;
         let mut entry = self
@@ -469,7 +617,7 @@ impl Node {
     }
 
     /// 清理到期会话。调用方须在查询、使用会话及周期维护时传入当前双时钟。
-    /// 撤销仅依靠凭据到期生效；不支持实时撤销、续期或并发握手去重。
+    /// 本地治理批准在使用时复核；外部撤销记录在载入配置时读取。
     pub fn reap_dynamic_peering_sessions(&mut self, wall: u64, now: u64) {
         let labels = &mut self.path_runtime.paths.labels;
         let mut removed = Vec::new();
@@ -505,10 +653,16 @@ impl Node {
         now: u64,
     ) -> impl Iterator<Item = &DynamicPeeringEntry> {
         self.reap_dynamic_peering_sessions(wall, now);
-        self.peering.dynamic_sessions.values().filter(move |entry| {
-            network.is_none_or(|id| entry.instance.link.remote_network == id)
-                && node.is_none_or(|id| entry.instance.link.remote_node == id)
-        })
+        let local = &*self;
+        local
+            .peering
+            .dynamic_sessions
+            .values()
+            .filter(move |entry| {
+                entry.trust.check_approval(local).is_ok()
+                    && network.is_none_or(|id| entry.instance.link.remote_network == id)
+                    && node.is_none_or(|id| entry.instance.link.remote_node == id)
+            })
     }
 
     /// 更新活跃时间并提供会话的可变访问；仅在成功处理有效流量时调用。
@@ -519,6 +673,12 @@ impl Node {
         now: u64,
     ) -> Option<&mut DynamicPeeringSession> {
         self.reap_dynamic_peering_sessions(wall, now);
+        self.peering
+            .dynamic_sessions
+            .get(&link)?
+            .trust
+            .check_approval(self)
+            .ok()?;
         let entry = self.peering.dynamic_sessions.get_mut(&link)?;
         entry.last_active_ms = entry.last_active_ms.max(now);
         Some(&mut entry.session)
@@ -617,8 +777,8 @@ impl Node {
         };
         let remote = SessionInstance::decode(encoded.as_ref())?;
         let link = remote.link;
-        let expected_node = bee_core::identity::node_id(&receiver.expected.subject);
-        if link.local_network != receiver.expected.publisher
+        let expected_node = bee_core::identity::node_id(&receiver.trust.expected.subject);
+        if link.local_network != receiver.trust.expected.publisher
             || link.remote_network != self.trust.network
             || link.local_node != expected_node
             || link.remote_node != self.identity.id()
@@ -631,7 +791,7 @@ impl Node {
                 )?
                 .bytes()
             || frame.recipient != &self.identity.id()
-            || frame.origin_public != &receiver.expected.subject
+            || frame.origin_public != &receiver.trust.expected.subject
             || frame.header.hop_limit != 1
             || frame.header.message_id == [0; 16]
             || frame.sequence == 0
@@ -659,7 +819,8 @@ impl Node {
             frame.signature,
         )?;
         let grant = MemberGrant::decode(grant)?;
-        bee_core::peering::verify_for_network(&grant, &receiver.expected, wall)?;
+        bee_core::peering::verify_for_network(&grant, &receiver.trust.expected, wall)?;
+        receiver.trust.check_grant(self, &grant, wall)?;
         if receiver
             .attempt
             .as_ref()
@@ -689,7 +850,7 @@ impl Node {
                 );
                 let mut state =
                     DynamicPeeringHandshake::new(&self.identity, instance, 1, &[], false, wall)?;
-                state.read(&payload, &grant, &receiver.expected, wall)?;
+                state.read(&payload, &grant, &receiver.trust.expected, wall)?;
                 // 发起方先接收 Signal 1，再发送承载第三条 Noise 消息的 Admit。
                 let reply = Payload::PeeringSignal {
                     instance: Box::new(instance.encode()?),
@@ -719,13 +880,14 @@ impl Node {
                 let mut attempt = receiver.attempt.take().expect("checked handshake");
                 attempt
                     .state
-                    .read(&payload, &grant, &receiver.expected, wall)?;
+                    .read(&payload, &grant, &receiver.trust.expected, wall)?;
                 let session = attempt.state.finish(wall, now)?;
                 receiver.session = Some(DynamicPeeringEntry::new(
                     attempt.instance,
                     session,
                     endpoint,
-                    receiver.grant.expires.min(grant.expires),
+                    receiver.grant.expires,
+                    receiver.trust.clone(),
                     wall,
                     now,
                 ));
@@ -788,16 +950,19 @@ impl DynamicPeeringEntry {
         instance: SessionInstance,
         session: DynamicPeeringSession,
         endpoint: Endpoint,
-        credential_expires: u64,
+        local_expires: u64,
+        trust: DynamicPeeringTrust,
         wall: u64,
         now: u64,
     ) -> Self {
+        let credential_expires = local_expires.min(session.grant.expires).min(trust.expires);
         Self {
             instance,
             local_label: 0,
             endpoint,
             established_at_ms: now,
             last_active_ms: now,
+            trust,
             credential_expires,
             expires_at_ms: now
                 .saturating_add(credential_expires.saturating_sub(wall).saturating_mul(1000)),
@@ -1240,6 +1405,7 @@ impl Node {
     fn live_dynamic_forwarding(&self, entry: &DynamicPeeringEntry, wall: u64, now: u64) -> bool {
         wall < entry.credential_expires
             && now < entry.expires_at_ms
+            && entry.trust.check_approval(self).is_ok()
             && self
                 .path_runtime
                 .paths
@@ -1288,7 +1454,8 @@ impl Node {
                     .dynamic_sessions
                     .get(&link)
                     .is_some_and(|entry| {
-                        wall < entry.credential_expires
+                        entry.trust.check_approval(self).is_ok()
+                            && wall < entry.credential_expires
                             && now < entry.expires_at_ms
                             && entry.session.data.epoch == packet.epoch
                             && link.remote_node == packet.peer
@@ -2019,11 +2186,17 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
+        self.peering
+            .dynamic_sessions
+            .get(&link)
+            .ok_or(Error::Invalid("PEERING_SESSION_EXPIRED"))?
+            .trust
+            .check_approval(self)?;
         let entry = self
             .peering
             .dynamic_sessions
             .get_mut(&link)
-            .ok_or(Error::Invalid("PEERING_SESSION_EXPIRED"))?;
+            .expect("checked session");
         if entry.endpoint != endpoint
             || endpoint.tcp
             || self.transports.tcp_only
@@ -2320,7 +2493,7 @@ mod tests {
         name: &str,
     ) -> Node {
         let sequence_file = dir.join(name);
-        let initialize = !sequence_file.exists();
+        let initialize = !sequence_file.with_extension("management").exists();
         Node::bind_member(
             identity,
             crate::enrollment::Config {
@@ -2344,8 +2517,78 @@ mod tests {
     }
 
     fn setup(dir: &Path) -> ([Node; 2], PeerContextId, Identity, Ticket) {
-        let a_root = Identity::generate().unwrap();
-        let b_root = Identity::generate().unwrap();
+        setup_with_roots(
+            dir,
+            Identity::generate().unwrap(),
+            Identity::generate().unwrap(),
+            None,
+        )
+    }
+
+    fn observation_key(d: &ExportDeclaration) -> PeeringObservationKey {
+        PeeringObservationKey {
+            publisher: d.publisher,
+            recipient: d.recipient,
+            direction: d.direction,
+            scope: [3; 32],
+        }
+    }
+
+    fn approve(
+        dir: &Path,
+        name: &str,
+        node: &Identity,
+        root: &Identity,
+        declaration: &ExportDeclaration,
+    ) {
+        use bee_core::management::{Action, Claims, Op, PERMANENT, PeeringApproval, State};
+        let network = declaration.recipient;
+        let mut state = State::new(network, root.public(), 1).unwrap();
+        let op = Op::signed(
+            root,
+            Claims {
+                network,
+                epoch: 1,
+                author_seq: 1,
+                issued: WALL,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: vec![],
+            },
+            Action::PeeringApproval(PeeringApproval {
+                import_key: observation_key(declaration).digest().unwrap(),
+                generation: declaration.generation,
+                version: declaration.version,
+                digest: peering_content_digest(&declaration.encode().unwrap()),
+                limits: [5; 32],
+                expected_op: [0; 32],
+                enabled: true,
+            }),
+        )
+        .unwrap();
+        let commit = state.prepare(op, root, WALL).unwrap();
+        state.accept(commit).unwrap();
+        crate::management::initialize_rejoin(
+            &crate::management::Config {
+                state_file: dir.join(name).with_extension("management"),
+                governance_public: root.public(),
+                realm: [1; 16],
+                epoch: 1,
+                initialize: true,
+            },
+            network,
+            node.id(),
+            state,
+        )
+        .unwrap();
+    }
+
+    fn setup_with_roots(
+        dir: &Path,
+        a_root: Identity,
+        b_root: Identity,
+        declarations: Option<[&ExportDeclaration; 2]>,
+    ) -> ([Node; 2], PeerContextId, Identity, Ticket) {
         let a = Identity::generate().unwrap();
         let b = Identity::generate().unwrap();
         let a_id = ([1; 32], a.id());
@@ -2368,6 +2611,10 @@ mod tests {
         };
         let a_ticket = ticket(&a_root, a_id.0, a.public());
         let b_ticket = ticket(&b_root, b_id.0, b.public());
+        if let Some([local, remote]) = declarations {
+            approve(dir, "a", &a, &a_root, remote);
+            approve(dir, "b", &b, &b_root, local);
+        }
         let mut a = bind_member(dir, a, &a_ticket, a_root.public(), "a");
         let mut b = bind_member(dir, b, &b_ticket, b_root.public(), "b");
         let pin_a = PeeringTrust::new(a_id, b_id, b_root.public()).unwrap();
@@ -2403,15 +2650,13 @@ mod tests {
     fn dynamic_grant(
         subject: &Identity,
         issuer: &Identity,
-        publisher: NetworkId,
-        recipient: NetworkId,
-        purpose: GrantPurpose,
+        declaration: &ExportDeclaration,
     ) -> MemberGrant {
         MemberGrant {
-            publisher,
-            recipient,
+            publisher: declaration.publisher,
+            recipient: declaration.recipient,
             audience: [3; 32],
-            declaration: [4; 32],
+            declaration: peering_content_digest(&declaration.encode().unwrap()),
             subject: subject.public(),
             issuer: issuer.public(),
             generation: 1,
@@ -2420,7 +2665,7 @@ mod tests {
             sequence: 1,
             not_before: WALL - 1,
             expires: WALL + 200,
-            purpose,
+            purpose: declaration.direction,
             addresses: vec![bee_core::peering::GrantAddress {
                 address: "10.1.0.1".parse().unwrap(),
                 generation: 1,
@@ -2446,34 +2691,195 @@ mod tests {
         }
     }
 
+    fn declaration(
+        root: &Identity,
+        issuer: &Identity,
+        direction: GrantPurpose,
+        expires: u64,
+    ) -> ExportDeclaration {
+        let (publisher, recipient) = match direction {
+            GrantPurpose::PublisherToRecipient => ([1; 32], [2; 32]),
+            GrantPurpose::RecipientToPublisher => ([2; 32], [1; 32]),
+        };
+        let prefix = CidrPrefix::new("10.0.0.0".parse().unwrap(), 8).unwrap();
+        ExportDeclaration {
+            publisher,
+            recipient,
+            direction,
+            version: 1,
+            generation: 1,
+            issuer: root.public(),
+            not_before: WALL - 10,
+            expires,
+            gateways: vec![],
+            scope: AddressScope {
+                sources: vec![prefix],
+                destinations: vec![prefix],
+            },
+            credential_issuers: vec![issuer.public()],
+            signature: [0; 64],
+        }
+        .sign(root)
+        .unwrap()
+    }
+
+    fn observed(node: &Node, declaration: &ExportDeclaration) -> PeeringObservationStore {
+        let mut store = PeeringObservationStore::new();
+        store
+            .observe(
+                observation_key(declaration),
+                PeeringVersion {
+                    generation: declaration.generation,
+                    version: declaration.version,
+                },
+                peering_content_digest(&declaration.encode().unwrap()),
+                node.authorized_config().unwrap(),
+            )
+            .unwrap();
+        store
+    }
+
+    struct DynamicSide {
+        node: Node,
+        grant: MemberGrant,
+        trust: DynamicPeeringTrust,
+    }
+
+    fn dynamic_pair(dir: &Path, expires: u64) -> (DynamicSide, DynamicSide, Identity) {
+        let issuer = Identity::generate().unwrap();
+        let a_root = Identity::generate().unwrap();
+        let b_root = Identity::generate().unwrap();
+        let a_pin = a_root.public();
+        let b_pin = b_root.public();
+        let local = declaration(
+            &a_root,
+            &issuer,
+            GrantPurpose::PublisherToRecipient,
+            expires,
+        );
+        let remote = declaration(
+            &b_root,
+            &issuer,
+            GrantPurpose::RecipientToPublisher,
+            expires,
+        );
+        let ([a, b], _, _, _) = setup_with_roots(dir, a_root, b_root, Some([&local, &remote]));
+        let a_grant = dynamic_grant(&a.identity, &issuer, &local);
+        let b_grant = dynamic_grant(&b.identity, &issuer, &remote);
+        let a_observed = observed(&a, &remote);
+        let b_observed = observed(&b, &local);
+        let a_trust = a
+            .authorize_dynamic_peering(
+                dynamic_expectation(&b_grant),
+                b_pin,
+                remote,
+                &a_observed,
+                WALL,
+            )
+            .unwrap();
+        let b_trust = b
+            .authorize_dynamic_peering(
+                dynamic_expectation(&a_grant),
+                a_pin,
+                local,
+                &b_observed,
+                WALL,
+            )
+            .unwrap();
+        (
+            DynamicSide {
+                node: a,
+                grant: a_grant,
+                trust: a_trust,
+            },
+            DynamicSide {
+                node: b,
+                grant: b_grant,
+                trust: b_trust,
+            },
+            issuer,
+        )
+    }
+
+    #[test]
+    fn peering_dynamic_rejects_valid_signature_without_delegation() {
+        let dir = TempDir::new("bee-undelegated");
+        let root = Identity::generate().unwrap();
+        let authorized = Identity::generate().unwrap();
+        let other = Identity::generate().unwrap();
+        let local = declaration(
+            &root,
+            &authorized,
+            GrantPurpose::PublisherToRecipient,
+            WALL + 60,
+        );
+        let remote = declaration(
+            &other,
+            &authorized,
+            GrantPurpose::RecipientToPublisher,
+            WALL + 60,
+        );
+        let pin = root.public();
+        let ([a, b], _, _, _) = setup_with_roots(dir.path(), root, other, Some([&local, &remote]));
+        let mut store = observed(&b, &local);
+        let grant = dynamic_grant(&a.identity, &Identity::generate().unwrap(), &local);
+        let expected = dynamic_expectation(&grant);
+        bee_core::peering::verify_for_network(&grant, &expected, WALL).unwrap();
+        assert!(matches!(
+            b.authorize_dynamic_peering(expected, pin, local.clone(), &store, WALL),
+            Err(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"))
+        ));
+        let delegated = dynamic_grant(&a.identity, &authorized, &local);
+        let expected = dynamic_expectation(&delegated);
+        assert!(matches!(
+            b.authorize_dynamic_peering(expected, authorized.public(), local.clone(), &store, WALL),
+            Err(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"))
+        ));
+        store
+            .deny(observation_key(&local), b.authorized_config().unwrap())
+            .unwrap();
+        assert!(matches!(
+            b.authorize_dynamic_peering(expected, pin, local.clone(), &store, WALL),
+            Err(Error::Invalid("PEERING_APPROVAL_REQUIRED"))
+        ));
+        let mut bad = local;
+        bad.signature[0] ^= 1;
+        assert!(matches!(
+            b.authorize_dynamic_peering(expected, pin, bad, &store, WALL),
+            Err(Error::Invalid("BAD_SIGNATURE"))
+        ));
+    }
+
+    #[test]
+    fn peering_dynamic_delegated_issuer_bounds_both_sessions() {
+        let dir = TempDir::new("bee-delegated");
+        let (mut a, mut b, _) = registered_until(dir.path(), WALL + 12);
+        for node in [&mut a, &mut b] {
+            let entry = node
+                .dynamic_peering_sessions(None, None, WALL, 1)
+                .next()
+                .unwrap();
+            assert_eq!(entry.session.grant.expires, WALL + 200);
+            assert_eq!(entry.credential_expires, WALL + 12);
+            assert_eq!(entry.expires_at_ms, 12_001);
+            assert_eq!(
+                node.dynamic_peering_sessions(None, None, WALL - 1, 12_001)
+                    .count(),
+                0
+            );
+        }
+    }
+
     #[test]
     fn peering_dynamic_initiator_sends_and_completes_handshake() {
         let dir = TempDir::new("bee-dynamic-peering");
-        let ([mut a, mut b], context, issuer, _) = setup(dir.path());
-        let local_grant = dynamic_grant(
-            &a.identity,
-            &issuer,
-            [1; 32],
-            [2; 32],
-            GrantPurpose::PublisherToRecipient,
-        );
-        let remote_grant = dynamic_grant(
-            &b.identity,
-            &issuer,
-            [2; 32],
-            [1; 32],
-            GrantPurpose::RecipientToPublisher,
-        );
+        let (left, right, _) = dynamic_pair(dir.path(), WALL + 300);
+        let (mut a, mut b) = (left.node, right.node);
+        let (local_grant, remote_grant) = (left.grant, right.grant);
+        let context = PeerContextId::derive(([1; 32], a.id()), ([2; 32], b.id())).unwrap();
         let b_address = b.addresses().unwrap()[0];
         let attempt = a
-            .start_dynamic_peering(
-                [2; 32],
-                local_grant.clone(),
-                dynamic_expectation(&remote_grant),
-                b_address,
-                WALL,
-                0,
-            )
+            .start_dynamic_peering([2; 32], local_grant.clone(), left.trust, b_address, WALL, 0)
             .unwrap();
         let mut buffer = [0; UDP_MAX];
         let (n, source) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
@@ -2566,45 +2972,42 @@ mod tests {
         vec![CidrPrefix::new("10.92.0.0".parse().unwrap(), 24).unwrap()]
     }
 
-    fn peering_dynamic_fixture(dir: &Path) -> (Node, Node, MemberGrant, MemberGrant, Identity) {
-        let ([a, mut b], _, issuer, _) = setup(dir);
-        let local = dynamic_grant(
-            &a.identity,
-            &issuer,
-            [1; 32],
-            [2; 32],
-            GrantPurpose::PublisherToRecipient,
-        );
-        let remote = dynamic_grant(
-            &b.identity,
-            &issuer,
-            [2; 32],
-            [1; 32],
-            GrantPurpose::RecipientToPublisher,
-        );
-        b.configure_dynamic_peering_receiver(
-            remote.clone(),
-            dynamic_expectation(&local),
-            prefixes(),
-            import_prefixes(),
-        )
-        .unwrap();
+    fn peering_dynamic_fixture(
+        dir: &Path,
+    ) -> (Node, Node, MemberGrant, DynamicPeeringTrust, Identity) {
+        fixture_until(dir, WALL + 300)
+    }
+
+    fn fixture_until(
+        dir: &Path,
+        expires: u64,
+    ) -> (Node, Node, MemberGrant, DynamicPeeringTrust, Identity) {
+        let (left, mut right, issuer) = dynamic_pair(dir, expires);
+        right
+            .node
+            .configure_dynamic_peering_receiver(
+                right.grant,
+                right.trust,
+                prefixes(),
+                import_prefixes(),
+            )
+            .unwrap();
         // 该地址未在接收方的既有 PeeringTrust 地址表中登记。
-        b.peering.endpoints.clear();
-        (a, b, local, remote, issuer)
+        right.node.peering.endpoints.clear();
+        (left.node, right.node, left.grant, left.trust, issuer)
     }
 
     fn peering_dynamic_first(
         a: &mut Node,
         b: &Node,
         local: MemberGrant,
-        remote: &MemberGrant,
+        remote: &DynamicPeeringTrust,
     ) -> (DynamicPeeringAttempt, Vec<u8>, SocketAddr) {
         let attempt = a
             .start_dynamic_peering(
                 [2; 32],
                 local,
-                dynamic_expectation(remote),
+                remote.clone(),
                 b.addresses().unwrap()[0],
                 WALL,
                 0,
@@ -2621,8 +3024,8 @@ mod tests {
         let (mut a, b, local, remote, _) = peering_dynamic_fixture(dir.path());
         assert!(matches!(
             a.configure_dynamic_peering_initiator(
-                remote.clone(),
-                dynamic_expectation(&local),
+                b.peering.dynamic.as_ref().unwrap().grant.clone(),
+                b.peering.dynamic.as_ref().unwrap().trust.clone(),
                 vec![b.addresses().unwrap()[0]],
                 prefixes(),
                 prefixes(),
@@ -2632,7 +3035,7 @@ mod tests {
         assert!(matches!(
             a.configure_dynamic_peering_initiator(
                 local,
-                dynamic_expectation(&remote),
+                remote.clone(),
                 vec![],
                 prefixes(),
                 prefixes(),
@@ -2647,7 +3050,7 @@ mod tests {
         let (mut a, b, local, remote, _) = peering_dynamic_fixture(dir.path());
         a.configure_dynamic_peering_initiator(
             local,
-            dynamic_expectation(&remote),
+            remote.clone(),
             vec![b.addresses().unwrap()[0]],
             prefixes(),
             import_prefixes(),
@@ -2700,7 +3103,7 @@ mod tests {
         let (mut a, mut b, local, remote, _) = peering_dynamic_fixture(dir.path());
         a.configure_dynamic_peering_initiator(
             local,
-            dynamic_expectation(&remote),
+            remote.clone(),
             vec![b.addresses().unwrap()[0]],
             prefixes(),
             import_prefixes(),
@@ -2734,7 +3137,7 @@ mod tests {
         b.peering.endpoints.clear();
         a.configure_dynamic_peering_initiator(
             local,
-            dynamic_expectation(&remote),
+            remote.clone(),
             vec![b.addresses().unwrap()[0]],
             prefixes(),
             import_prefixes(),
@@ -2821,7 +3224,11 @@ mod tests {
     }
 
     fn peering_dynamic_registered(dir: &Path) -> (Node, Node, SocketAddr) {
-        let (mut a, mut b, local, remote, _) = peering_dynamic_fixture(dir);
+        registered_until(dir, WALL + 300)
+    }
+
+    fn registered_until(dir: &Path, expires: u64) -> (Node, Node, SocketAddr) {
+        let (mut a, mut b, local, remote, _) = fixture_until(dir, expires);
         let (attempt, mut first, source_a) = peering_dynamic_first(&mut a, &b, local, &remote);
         b.datagram_at(0, source_a, &mut first, WALL, 0, true)
             .unwrap();
@@ -3241,7 +3648,7 @@ mod tests {
                 .start_dynamic_peering(
                     [2; 32],
                     local.clone(),
-                    dynamic_expectation(&remote),
+                    remote.clone(),
                     b.addresses().unwrap()[0],
                     WALL,
                     now,
@@ -3279,7 +3686,7 @@ mod tests {
             .start_dynamic_peering(
                 [2; 32],
                 local.clone(),
-                dynamic_expectation(&remote),
+                remote.clone(),
                 b.addresses().unwrap()[0],
                 WALL,
                 now,
@@ -3307,7 +3714,7 @@ mod tests {
             .start_dynamic_peering(
                 [2; 32],
                 local,
-                dynamic_expectation(&remote),
+                remote.clone(),
                 b.addresses().unwrap()[0],
                 WALL,
                 now,
@@ -3348,20 +3755,19 @@ mod tests {
     fn peering_rejects_grant_network_mismatch() {
         let dir = TempDir::new("bee-dynamic-wrong-network");
         let (mut a, mut b, local, remote, issuer) = peering_dynamic_fixture(dir.path());
-        let (_, first, source) = peering_dynamic_first(&mut a, &b, local, &remote);
+        let (_, first, source) = peering_dynamic_first(&mut a, &b, local.clone(), &remote);
         let parsed = SignedFrame::decode(&first, UDP_MAX).unwrap();
         let mut payload =
             Payload::decode_peering(parsed.header.message_type, parsed.payload).unwrap();
         let Payload::PeeringSignal { grant, .. } = &mut payload else {
             unreachable!()
         };
-        *grant = dynamic_grant(
-            &a.identity,
-            &issuer,
-            [3; 32],
-            [2; 32],
-            GrantPurpose::PublisherToRecipient,
-        )
+        *grant = MemberGrant {
+            publisher: [3; 32],
+            ..local
+        }
+        .sign(&issuer)
+        .unwrap()
         .encode()
         .unwrap();
         let mut forged = a

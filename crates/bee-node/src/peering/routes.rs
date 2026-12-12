@@ -84,6 +84,13 @@ impl Node {
             {
                 return Err(Error::Invalid("BAD_PEERING_ROUTE"));
             }
+            for entry in self.peering.dynamic_sessions.values() {
+                if entry.instance.link.context()? == route.context {
+                    entry
+                        .trust
+                        .check_routes(&route.export_prefixes, &route.import_prefixes)?;
+                }
+            }
             for (side, opposite) in [
                 (&route.export_prefixes, &route.import_prefixes),
                 (&route.import_prefixes, &route.export_prefixes),

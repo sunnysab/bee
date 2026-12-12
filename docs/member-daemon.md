@@ -26,7 +26,7 @@
 | `tcp`、`connectivity`、`path_policy`、`path_mode`、`aggregate` | 外层承载、发现及路径选择，见[成员连通性](member-connectivity.md) |
 | `limits`、`statistics` | 协议容量和统计设置；协议容量不限制进程 RSS |
 | `routing` | 可选路由广告及授权；需要转发或 masquerade 的场景应核实 host 权限 |
-| `peering` | 静态跨网映射，见[跨网 peering](peering.md) |
+| `peering`、`peering_dynamic` | 静态跨网映射或动态成员到网关的委派，两者互斥，见[跨网 peering](peering.md) |
 
 `--policy FILE` 以受保护的策略文件约束外层运输；省略时使用直接策略。配置本身不会代替成员、地址、服务或数据包授权。
 

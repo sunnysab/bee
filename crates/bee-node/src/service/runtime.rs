@@ -1527,17 +1527,24 @@ async fn serve_config(
         }
         configure_member_peering(node, peering, &service_dir, host_start)?;
         if let Some(spec) = peering_dynamic {
+            let trust = node.authorize_dynamic_peering(
+                spec.expectation,
+                spec.remote_root,
+                spec.declaration,
+                &spec.observations,
+                initial,
+            )?;
             if spec.endpoints.is_empty() {
                 node.configure_dynamic_peering_receiver(
                     spec.grant,
-                    spec.expectation,
+                    trust,
                     spec.export_prefixes,
                     spec.import_prefixes,
                 )?;
             } else {
                 node.configure_dynamic_peering_initiator(
                     spec.grant,
-                    spec.expectation,
+                    trust,
                     spec.endpoints,
                     spec.export_prefixes,
                     spec.import_prefixes,
