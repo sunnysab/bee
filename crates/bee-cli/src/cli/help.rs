@@ -181,6 +181,23 @@ static ROOT: Command = group(
         ),
         #[cfg(target_os = "linux")]
         group(
+            "peering",
+            "Prepare cross-network peering material",
+            &[
+                leaf(
+                    "expectation",
+                    "--remote-network HEX --local-network HEX --audience HEX --declaration HEX --subject HEX --issuer HEX --generation N --version N --purpose publisher-to-recipient|recipient-to-publisher --out FILE",
+                    "Write a grant expectation file from an approved declaration",
+                ),
+                leaf(
+                    "grant",
+                    "--issuer FILE --local-network HEX --remote-network HEX --audience HEX --declaration HEX --subject HEX --generation N --version N --ticket-revision N --sequence N --valid-seconds 1..300 --purpose publisher-to-recipient|recipient-to-publisher --address IP:GEN:EXPIRES [--address IP:GEN:EXPIRES] --out FILE",
+                    "Sign this node's member grant (verify issuer authorization and address leases first)",
+                ),
+            ],
+        ),
+        #[cfg(target_os = "linux")]
+        group(
             "admin",
             "Manage a running member and network governance",
             &[

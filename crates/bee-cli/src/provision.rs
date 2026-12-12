@@ -50,7 +50,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn decode(value: &str) -> Result<[u8; 32]> {
+pub(crate) fn decode(value: &str) -> Result<[u8; 32]> {
     if value.len() != 64
         || !value
             .bytes()
@@ -72,7 +72,7 @@ fn absolute(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn wall() -> Result<u64> {
+pub(crate) fn wall() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Invalid("CLOCK"))
@@ -141,7 +141,7 @@ fn deserialize_expires<'de, D: serde::Deserializer<'de>>(
 
 /// Atomic, never-overwriting publication: one temporary file in the target directory, then
 /// `renameat2(NOREPLACE)` so a concurrent creation is an error instead of a replacement.
-fn publish(path: &Path, bytes: &[u8], prefix: &str) -> Result<()> {
+pub(crate) fn publish(path: &Path, bytes: &[u8], prefix: &str) -> Result<()> {
     let leaf = path
         .as_os_str()
         .as_bytes()

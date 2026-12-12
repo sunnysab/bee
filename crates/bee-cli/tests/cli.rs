@@ -146,7 +146,7 @@ fn help_lists_only_immediate_commands() {
         (
             &[][..],
             &[
-                "member", "guest", "network", "identity", "ticket", "admin", "tools",
+                "member", "guest", "network", "identity", "ticket", "peering", "admin", "tools",
             ][..],
         ),
         (
@@ -171,6 +171,7 @@ fn help_lists_only_immediate_commands() {
         (&["network"], &["create", "profile", "member"]),
         (&["identity"], &["create", "show"]),
         (&["ticket"], &["issue"]),
+        (&["peering"], &["expectation", "grant"]),
         (
             &["admin"],
             &[

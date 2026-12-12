@@ -10,6 +10,8 @@ mod member;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]
+mod peering;
+#[cfg(target_os = "linux")]
 mod provision;
 #[cfg(any(target_os = "linux", feature = "test-harness"))]
 mod tools;
@@ -55,6 +57,8 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         }
         #[cfg(target_os = "linux")]
         "identity" | "network" | "ticket" => provision::dispatch(leaf, command.tail),
+        #[cfg(target_os = "linux")]
+        "peering" => peering::dispatch(leaf, command.tail),
         #[cfg(target_os = "linux")]
         "admin" => admin::dispatch(&args[1..]),
         #[cfg(any(target_os = "linux", feature = "test-harness"))]
