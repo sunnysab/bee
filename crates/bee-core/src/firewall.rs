@@ -733,6 +733,70 @@ mod tests {
     }
 
     #[test]
+    fn session_overlap_keeps_only_outstanding_echoes_with_their_original_deadline() {
+        let now = Instant::now();
+        let rules = [rule(1), rule(6)];
+        let mut table = Conntrack::new(4);
+        for request in [
+            echo(FORWARD, 20, 1),
+            echo(FORWARD, 20, 2),
+            tcp(FORWARD, 2, 10, 0),
+        ] {
+            allowed(
+                evaluate(
+                    &mut table,
+                    SCOPE,
+                    PacketView::parse(&request).unwrap(),
+                    FORWARD,
+                    &rules,
+                    Authorization {
+                        valid_until: AUTH.wall_now + 1,
+                        ..AUTH
+                    },
+                    now,
+                ),
+                AllowReason::NewFlow,
+            );
+        }
+        let next = Authorization {
+            version: AUTH.version + 1,
+            ..AUTH
+        };
+        table.renew_echo_requests(SCOPE, AUTH.version, next.version);
+        let first = echo(REVERSE, 20, 1);
+        allowed(
+            evaluate(
+                &mut table,
+                SCOPE,
+                PacketView::parse(&first).unwrap(),
+                REVERSE,
+                &rules,
+                next,
+                now,
+            ),
+            AllowReason::Reply,
+        );
+        for (response, instant) in [
+            (first, now),
+            (tcp(REVERSE, 0x12, 20, 11), now),
+            (echo(REVERSE, 20, 2), now + Duration::from_secs(1)),
+        ] {
+            assert!(matches!(
+                evaluate(
+                    &mut table,
+                    SCOPE,
+                    PacketView::parse(&response).unwrap(),
+                    REVERSE,
+                    &rules,
+                    next,
+                    instant
+                ),
+                Verdict::Deny(_)
+            ));
+        }
+    }
+
+    #[test]
     fn echo_matches_identifier_sequence_and_request_direction() {
         let now = Instant::now();
         let rules = [rule(1)];

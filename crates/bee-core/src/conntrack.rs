@@ -492,6 +492,27 @@ impl Conntrack {
         count
     }
 
+    /// 同一链路的两代会话同时有效、治理和地址授权不变时，允许在途 Echo 跨代应答。
+    /// 只更新请求归属的版本；原请求的标识、单次应答限制、规则和授权期限全部保留。
+    pub fn renew_echo_requests(&mut self, scope: [u8; 32], previous: u64, next: u64) {
+        if previous >= next
+            || self
+                .policies
+                .get(&scope)
+                .is_none_or(|p| p.version != previous)
+        {
+            return;
+        }
+        for (flow, entry) in &mut self.entries {
+            if flow.context == scope
+                && entry.version == previous
+                && matches!(entry.state, FlowState::Echo)
+            {
+                entry.version = next;
+            }
+        }
+    }
+
     pub(crate) fn observe_policy(
         &mut self,
         scope: [u8; 32],
@@ -509,7 +530,7 @@ impl Conntrack {
         let rules = rules.iter().filter(|rule| rule.context == scope);
         if auth.version > policy.version {
             self.entries.retain(|flow, entry| {
-                if flow.context != scope {
+                if flow.context != scope || entry.version == auth.version {
                     return true;
                 }
                 self.expirations.remove(&(entry.expiry(), *flow));

@@ -1435,6 +1435,37 @@ impl Node {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn overlapping_dynamic_epochs(
+        &self,
+        context: PeerContextId,
+        previous: EpochId,
+        next: EpochId,
+        (wall, now): (u64, u64),
+    ) -> bool {
+        let Some(link) = self.peering.dynamic_links.get(&context.bytes()) else {
+            return false;
+        };
+        let (Some(active), Some(old)) = (&link.active, &link.retiring) else {
+            return false;
+        };
+        let epochs = (active.instance.epoch, old.channel.instance.epoch);
+        let a = &active.session.grant;
+        let b = &old.channel.session.grant;
+        now < old.retire_at_ms
+            && (epochs == (previous, next) || epochs == (next, previous))
+            && self.live_dynamic_forwarding(active, wall, now)
+            && self.live_dynamic_forwarding(&old.channel, wall, now)
+            && a.ticket_revision == b.ticket_revision
+            && a.issuer == b.issuer
+            && a.audience == b.audience
+            && a.declaration == b.declaration
+            && a.addresses
+                .iter()
+                .map(|g| (g.address, g.generation))
+                .eq(b.addresses.iter().map(|g| (g.address, g.generation)))
+    }
+
     // DATA epoch 来自 Noise 摘要，转发授权使用匹配到的会话实例 epoch。
     pub(super) fn dynamic_ingress_channel(
         &self,
@@ -2766,6 +2797,19 @@ mod tests {
             b.peering_forwarding_session(context, WALL, 2005).unwrap(),
             new.forwarding()
         );
+        for (from, to) in [
+            (old_forwarding.0, new.instance.epoch),
+            (new.instance.epoch, old_forwarding.0),
+        ] {
+            assert!(b.overlapping_dynamic_epochs(context, from, to, (WALL, 2005)));
+            assert!(!b.overlapping_dynamic_epochs(
+                context,
+                from,
+                to,
+                (WALL, 2005 + HALF_OPEN_TTL_MS)
+            ));
+            assert!(!b.overlapping_dynamic_epochs(context, from, to, (old_grant.expires, 2005)));
+        }
         let now = 2005 + HALF_OPEN_TTL_MS - 1;
         b.datagram_at(0, source, &mut late, WALL, now, true)
             .unwrap();

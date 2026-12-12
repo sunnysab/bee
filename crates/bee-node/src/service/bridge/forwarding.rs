@@ -88,10 +88,18 @@ impl Forwarding {
             rules: new_rules(),
         });
         if policy.facts != facts {
+            let previous = policy.version;
             policy.version = policy
                 .version
                 .checked_add(1)
                 .ok_or(Error::Invalid("PEERING_POLICY_VERSION_EXHAUSTED"))?;
+            if policy.facts.0 == facts.0
+                && policy.facts.1 == facts.1
+                && node.overlapping_dynamic_epochs(context, policy.facts.2, facts.2, (wall, now))
+            {
+                self.table
+                    .renew_echo_requests(context.bytes(), previous, policy.version);
+            }
             // 只有治理头改变时，规则集合才可能改变。
             if policy.facts.0 != facts.0 {
                 policy.rules = new_rules();
