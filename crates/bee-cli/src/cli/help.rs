@@ -191,13 +191,13 @@ static ROOT: Command = group(
                 ),
                 leaf(
                     "observation",
-                    "--local-network HEX --remote-network HEX --remote-root HEX --audience HEX --purpose publisher-to-recipient|recipient-to-publisher --declaration-file FILE --state-file FILE --out FILE [--initialize | --clear-denial] [--socket FILE] [--json]",
-                    "验证对端声明并持久化观察记录",
+                    "--local-network HEX --remote-network HEX (--remote-root HEX | --local-root HEX) --audience HEX --purpose publisher-to-recipient|recipient-to-publisher --declaration-file FILE --state-file FILE --out FILE [--initialize | --clear-denial] [--socket FILE] [--json]",
+                    "验证本网导出或对端导入声明并持久化观察记录",
                 ),
                 leaf(
                     "approve",
-                    "--local-network HEX --remote-network HEX --remote-root HEX --audience HEX --purpose publisher-to-recipient|recipient-to-publisher --declaration-file FILE --declaration HEX --observations-file FILE --signer FILE --admin-key FILE [--expected-op HEX] [--proof HEX] [--socket FILE] [--wait] [--timeout MS] [--json]",
-                    "通过本地治理批准已观察的对端声明",
+                    "--local-network HEX --remote-network HEX (--remote-root HEX | --local-root HEX) --audience HEX --purpose publisher-to-recipient|recipient-to-publisher --declaration-file FILE --declaration HEX --observations-file FILE --signer FILE --admin-key FILE [--expected-op HEX] [--proof HEX] [--socket FILE] [--wait] [--timeout MS] [--json]",
+                    "通过本地治理批准已观察的导出或导入声明",
                 ),
                 leaf(
                     "expectation",

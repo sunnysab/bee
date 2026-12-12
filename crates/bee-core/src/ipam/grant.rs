@@ -156,6 +156,68 @@ impl Occupancy {
         Ok(())
     }
 
+    /// 发布候选状态前统一检查，包括同步导入的治理状态及普通、Guest 地址分配。
+    pub fn check_view(
+        &self,
+        governance: &management::State,
+        ipam: &State,
+        wall: u64,
+    ) -> Result<()> {
+        if governance.network() != self.network || ipam.network() != self.network {
+            return Err(Error::Invalid("PEERING_BAD_VIEW"));
+        }
+        // 治理停用会隐藏全部声明并禁止分配，必须允许写入这个拒绝状态。
+        if governance.is_unavailable() {
+            return Ok(());
+        }
+        if wall < self.wall {
+            return Err(Error::Invalid("PEERING_BAD_VIEW"));
+        }
+        let mut occupied = BTreeMap::new();
+        for row in self.issuances.values().filter(|row| row.expires > wall) {
+            let (_, until, _) = occupied
+                .entry((row.realm, row.address))
+                .or_insert((row.member, 0, false));
+            *until = (*until).max(row.expires);
+        }
+        if occupied.is_empty() {
+            return Ok(());
+        }
+        for entry in ipam
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.phase.live())
+        {
+            if occupied
+                .get(&(ipam.realm(), entry.address))
+                .is_some_and(|(owner, _, _)| *owner != entry.node)
+            {
+                return Err(Error::Invalid("PEERING_ADDRESS_OCCUPIED"));
+            }
+        }
+        for claim in governance
+            .claims()
+            .into_iter()
+            .filter(|claim| claim.valid_until > wall)
+        {
+            let key = (claim.realm, claim.address);
+            if let Some((owner, until, reserved)) = occupied.get_mut(&key) {
+                if *reserved
+                    || claim.node != *owner
+                    || claim.kind != ClaimKind::Static
+                    || claim.valid_until < *until
+                {
+                    return Err(Error::Invalid("PEERING_ADDRESS_OCCUPIED"));
+                }
+                *reserved = true;
+            }
+        }
+        if occupied.values().any(|(_, _, reserved)| !reserved) {
+            return Err(Error::Invalid("PEERING_ADDRESS_OCCUPIED"));
+        }
+        Ok(())
+    }
+
     pub(super) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);

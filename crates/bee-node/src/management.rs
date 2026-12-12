@@ -2,6 +2,7 @@
 pub mod epoch;
 mod ipam_store;
 pub(crate) mod mode;
+pub mod peering_grants;
 pub(crate) mod routes;
 pub mod store;
 pub(crate) mod sync;
@@ -150,6 +151,7 @@ pub(crate) struct Plane {
     ready: Arc<AtomicBool>,
     version: Arc<AtomicU64>,
     signer: Option<Identity>,
+    grants: Option<peering_grants::PeeringGrantService>,
     sync: sync::Sync,
     sender: Option<SyncSender<Candidate>>,
     completed: Receiver<std::result::Result<Published, CommitFailure>>,
@@ -241,6 +243,17 @@ impl Plane {
             restored = Some(next);
         }
         let addresses = Arc::new(restored.ok_or(Error::Invalid("IPAM_STATE_REQUIRED"))?);
+        let grants = peering_grants::PeeringGrantService::open(
+            &mode::normalize(&config)?.state_file,
+            network,
+            false,
+        )?;
+        if let Some(service) = &grants {
+            service
+                .issuer
+                .occupancy()
+                .check_view(&state, &addresses, wall)?;
+        }
         let ready = Arc::new(AtomicBool::new(!state.is_unavailable()));
         let shared = ready.clone();
         let (sender, receiver) = mpsc::sync_channel::<Candidate>(1);
@@ -292,6 +305,7 @@ impl Plane {
             ready,
             version,
             signer,
+            grants,
             sync: sync::Sync::new(network, config.epoch)?,
             sender: Some(sender),
             completed,
@@ -388,6 +402,13 @@ impl Plane {
     }
     fn enqueue_candidate(&mut self, candidate: Candidate) -> Result<()> {
         candidate.addresses.ensure_successor(&self.addresses)?;
+        if let Some(service) = &self.grants {
+            service.issuer.occupancy().check_view(
+                candidate.configuration.as_ref().unwrap_or(&self.state),
+                &candidate.addresses,
+                self.clock.0,
+            )?;
+        }
         if self.busy {
             return Err(Error::Invalid("MANAGEMENT_COMMIT_BUSY"));
         }
@@ -424,7 +445,27 @@ impl Plane {
         }
         Ok(())
     }
-    fn validate_resources(&self, op: &Op) -> Result<()> {
+    fn validate_resources(&self, op: &Op, wall: u64) -> Result<()> {
+        if let Some(service) = &self.grants {
+            use bee_core::management::Action;
+            let occupancy = service.issuer.occupancy();
+            match &op.action {
+                Action::ReleaseAddress(release) => {
+                    if let Some(claim) = self
+                        .state
+                        .claims()
+                        .iter()
+                        .find(|claim| claim.claim == release.claim)
+                    {
+                        occupancy.check_release(claim.realm, claim.address, wall)?;
+                    }
+                }
+                Action::ReserveAddress(claim) => {
+                    occupancy.check_assignment(claim.realm, claim.address, claim.node, wall)?
+                }
+                _ => {}
+            }
+        }
         if let bee_core::management::Action::SetIpPool(pool) = &op.action {
             let mut pools = self.state.pools();
             pools.retain(|entry| entry.pool != pool.pool);
@@ -447,7 +488,7 @@ impl Plane {
     }
     fn submit(&mut self, op: Op, peers: &[NodeId], wall: u64) -> Result<()> {
         self.state.validate_proposal(&op, wall)?;
-        self.validate_resources(&op)?;
+        self.validate_resources(&op, wall)?;
         let id = op.id()?;
         if self
             .proposals
@@ -468,6 +509,7 @@ impl Plane {
     }
     fn receive(
         &mut self,
+        node: &mut Node,
         peer: NodeId,
         bytes: &[u8],
         peers: &[NodeId],
@@ -481,6 +523,15 @@ impl Plane {
         let packet = Packet::decode(bytes)?;
         if packet.network != self.state.network() || packet.epoch != self.state.epoch() {
             return Err(Error::Invalid("MANAGEMENT_SYNC_CONTEXT"));
+        }
+        match packet.message {
+            Message::PeeringGrantRequest(request) => {
+                return self.answer_grant(node, peer, request, wall, now);
+            }
+            Message::PeeringGrantResponse { request_id, grant } => {
+                return node.receive_grant(peer, request_id, &grant, wall, now);
+            }
+            _ => {}
         }
         if let Message::Claim(bytes) = packet.message {
             let claim = Claim::decode(&bytes)?;
@@ -859,7 +910,7 @@ impl Plane {
         {
             let id = op.id()?;
             if !self.state.has_op(&id) {
-                self.validate_resources(&op)?;
+                self.validate_resources(&op, wall)?;
                 if let Some(root) = self.signer.as_ref() {
                     match self.state.prepare(op.clone(), root, wall) {
                         Ok(commit) => self.settle(commit)?,
@@ -1633,7 +1684,7 @@ impl Node {
             .management_plane
             .take()
             .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
-        let result = plane.receive(peer, bytes, &peers, wall, now);
+        let result = plane.receive(self, peer, bytes, &peers, wall, now);
         self.publish_management_view(&plane, wall, now);
         self.management_plane = Some(plane);
         result
@@ -1655,6 +1706,11 @@ impl Node {
             .tick(&peers, wall, now)
             .and_then(|()| plane.resources(&self.identity, &peers, wall, now));
         self.publish_management_view(&plane, wall, now);
+        if result.is_ok()
+            && let Err(error) = self.renew_peering_grant(&mut plane, wall, now)
+        {
+            self.record_drop(error);
+        }
         for _ in 0..4 {
             let Some(&(peer, _)) = plane.outgoing.front() else {
                 break;

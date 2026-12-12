@@ -1391,6 +1391,7 @@ async fn serve_config(
         routing,
         peering,
         peering_dynamic,
+        peering_grants,
         signer,
         bootstraps,
         guest_bind,
@@ -1513,6 +1514,9 @@ async fn serve_config(
     if let Some(signer) = signer {
         node.attach_management_signer(signer)?;
     }
+    if let Some(spec) = peering_grants {
+        node.enable_peering_grants(spec.signer, spec.delegations, spec.initialize, initial)?;
+    }
     node.require_address_forwarding()?;
     if let Some(config) = aggregate {
         node.configure_aggregate(config)?;
@@ -1549,6 +1553,9 @@ async fn serve_config(
                     spec.export_prefixes,
                     spec.import_prefixes,
                 )?;
+            }
+            if let Some((authority, delegation)) = spec.renewal {
+                node.enable_peering_grant_renewal(authority, delegation, initial)?;
             }
         }
         let guest_policy = guest.as_ref().and(host.as_ref()).cloned();

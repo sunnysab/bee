@@ -181,6 +181,7 @@ struct DynamicPeeringReceiver {
 }
 
 struct DynamicPeeringIncoming {
+    local_expires: u64,
     state: DynamicPeeringHandshake,
     endpoint: Endpoint,
     deadline: u64,
@@ -414,6 +415,51 @@ impl Node {
             export_prefixes: export_prefixes.to_vec(),
             import_prefixes: import_prefixes.to_vec(),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn local_peering_grant(
+        &self,
+        purpose: GrantPurpose,
+    ) -> Result<(PeerContextId, &MemberGrant)> {
+        let (grant, remote) = match purpose {
+            GrantPurpose::PublisherToRecipient => self
+                .peering
+                .dynamic_initiator
+                .as_ref()
+                .map(|link| (&link.grant, link.trust.expected)),
+            GrantPurpose::RecipientToPublisher => self
+                .peering
+                .dynamic
+                .as_ref()
+                .map(|link| (&link.grant, link.trust.expected)),
+        }
+        .ok_or(Error::Invalid("BAD_PEERING_CONTEXT"))?;
+        let context = PeerContextId::derive(
+            (self.trust.network, self.id()),
+            (
+                remote.publisher,
+                bee_core::identity::node_id(&remote.subject),
+            ),
+        )?;
+        Ok((context, grant))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replace_local_peering_grant(&mut self, grant: MemberGrant) -> Result<()> {
+        let slot = match grant.purpose {
+            GrantPurpose::PublisherToRecipient => self
+                .peering
+                .dynamic_initiator
+                .as_mut()
+                .map(|link| &mut link.grant),
+            GrantPurpose::RecipientToPublisher => {
+                self.peering.dynamic.as_mut().map(|link| &mut link.grant)
+            }
+        }
+        .ok_or(Error::Invalid("BAD_PEERING_CONTEXT"))?;
+        *slot = grant;
+        Ok(())
     }
 
     /// 配置周期发起的动态跨网握手。调用方负责核验本地授权的签发资格及撤销状态。
@@ -869,6 +915,7 @@ impl Node {
                 };
                 self.send_dynamic_peering(endpoint, instance.link, &reply, wall, now)?;
                 receiver.attempt = Some(DynamicPeeringIncoming {
+                    local_expires: receiver.grant.expires,
                     state,
                     endpoint,
                     deadline: now.saturating_add(HALF_OPEN_TTL_MS),
@@ -894,7 +941,7 @@ impl Node {
                     attempt.instance,
                     session,
                     endpoint,
-                    receiver.grant.expires,
+                    attempt.local_expires,
                     receiver.trust.clone(),
                     wall,
                     now,
@@ -986,6 +1033,8 @@ pub struct GatewayConfig {
 
 #[derive(Default)]
 pub(crate) struct Peering {
+    #[cfg(target_os = "linux")]
+    pub(crate) renewal: Option<crate::management::peering_grants::GrantRenewal>,
     peers: BTreeMap<[u8; 32], Peer>,
     dynamic_sessions: BTreeMap<PeerLinkId, DynamicPeeringEntry>,
     endpoints: BTreeMap<SocketAddr, [u8; 32]>,
@@ -3230,6 +3279,36 @@ mod tests {
         assert_eq!(b.peering_routes()[0].context, context);
         b.reap_dynamic_peering_sessions(WALL + 200, 3);
         assert!(b.peering_routes().is_empty());
+    }
+
+    #[test]
+    fn peering_renewal_preserves_the_grant_sent_in_the_handshake() {
+        let dir = TempDir::new("bee-renew-in-flight");
+        let (mut a, mut b, local, remote, issuer) = peering_dynamic_fixture(dir.path());
+        let mut renewed = b.peering.dynamic.as_ref().unwrap().grant.clone();
+        let mut first_grant = renewed.clone();
+        first_grant.expires = WALL + 50;
+        b.replace_local_peering_grant(first_grant.sign(&issuer).unwrap())
+            .unwrap();
+        let (attempt, mut first, source) = peering_dynamic_first(&mut a, &b, local, &remote);
+        b.datagram_at(0, source, &mut first, WALL, 0, true).unwrap();
+        renewed.sequence += 1;
+        b.replace_local_peering_grant(renewed.sign(&issuer).unwrap())
+            .unwrap();
+        let mut buffer = [0; UDP_MAX];
+        let (n, source_b) = a.transports.sockets[0].recv_from(&mut buffer).unwrap();
+        a.finish_dynamic_peering(attempt, source_b, &buffer[..n], WALL, 1)
+            .unwrap();
+        let (n, source_a) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
+        b.datagram_at(0, source_a, &mut buffer[..n], WALL, 1, true)
+            .unwrap();
+        b.take_dynamic_peering_session(WALL, 1).unwrap().unwrap();
+        let entry = b
+            .dynamic_peering_sessions(None, None, WALL, 1)
+            .next()
+            .unwrap();
+        assert_eq!(entry.credential_expires, WALL + 50);
+        assert_eq!(entry.expires_at_ms, 50_001);
     }
 
     #[test]

@@ -297,7 +297,7 @@ fn snapshot_fetch_uses_the_replacement_checkpoint_at_the_same_base() {
     assert_eq!(fetch(&second, &replacement).len(), 1);
 }
 
-fn op(root: &Identity, seq: u64, action: Action, parents: Vec<OpId>) -> Op {
+pub(super) fn op(root: &Identity, seq: u64, action: Action, parents: Vec<OpId>) -> Op {
     Op::signed(
         root,
         Claims {

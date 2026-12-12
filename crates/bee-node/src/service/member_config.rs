@@ -663,6 +663,46 @@ pub(super) struct PeeringMapping {
     pub import_prefixes: Vec<bee_core::routing::CidrPrefix>,
 }
 
+use crate::management::peering_grants::LocalGrantDelegation;
+
+pub(super) struct PeeringGrantSpec {
+    pub signer: Identity,
+    pub initialize: bool,
+    pub delegations: Vec<LocalGrantDelegation>,
+}
+
+fn local_grant_delegation(field: &Field<'_>, audience: [u8; 32]) -> Result<LocalGrantDelegation> {
+    use bee_core::peering::{EXPORT_DECLARATION_MAX_BYTES, ExportDeclaration};
+    let file = field.child("declaration_file").file_path()?;
+    Ok(LocalGrantDelegation {
+        declaration: ExportDeclaration::decode(&protected(&file, EXPORT_DECLARATION_MAX_BYTES)?)?,
+        observations_file: field.child("observations_file").file_path()?,
+        audience,
+    })
+}
+
+fn peering_grant_config(field: Field<'_>) -> Result<PeeringGrantSpec> {
+    field.keys(&["signer_file", "initialize", "delegations"])?;
+    let delegations = field
+        .child("delegations")
+        .array(1..=32)?
+        .into_iter()
+        .map(|item| {
+            item.keys(&["declaration_file", "observations_file", "audience"])?;
+            local_grant_delegation(&item, item.child("audience").decode()?)
+        })
+        .collect::<Result<_>>()?;
+    Ok(PeeringGrantSpec {
+        signer: identity::load(&field.child("signer_file").file_path()?)?,
+        initialize: field
+            .optional("initialize")
+            .map(|item| item.flag())
+            .transpose()?
+            .unwrap_or(false),
+        delegations,
+    })
+}
+
 /// 成员直连对端网关所需的全部材料；全部来自运维独立取得的文件。
 /// 对端网络由 `expectation.publisher` 给出，不另存一份。
 pub(super) struct DynamicPeeringSpec {
@@ -671,6 +711,7 @@ pub(super) struct DynamicPeeringSpec {
     pub observations: bee_core::management::PeeringObservationStore,
     pub expectation: bee_core::peering::GrantExpectation,
     pub grant: bee_core::peering::MemberGrant,
+    pub renewal: Option<(NodeId, LocalGrantDelegation)>,
     /// 为空表示本机只接受对端发起；非空时本机周期性向这些地址发起。
     pub endpoints: Vec<SocketAddr>,
     pub export_prefixes: Vec<bee_core::routing::CidrPrefix>,
@@ -693,6 +734,7 @@ fn dynamic_peering_config(
         "observations_file",
         "expectation_file",
         "grant_file",
+        "renewal",
         "endpoints",
         "export_prefixes",
         "import_prefixes",
@@ -790,7 +832,18 @@ fn dynamic_peering_config(
             "$.peering_dynamic",
         ));
     }
+    let renewal = field
+        .optional("renewal")
+        .map(|item| -> Result<_> {
+            item.keys(&["authority", "declaration_file", "observations_file"])?;
+            Ok((
+                item.child("authority").decode()?,
+                local_grant_delegation(&item, grant.audience)?,
+            ))
+        })
+        .transpose()?;
     Ok(DynamicPeeringSpec {
+        renewal,
         remote_root,
         declaration,
         observations,
@@ -1609,6 +1662,7 @@ pub(super) struct Config {
     pub peering: Vec<PeeringMapping>,
     /// 成员直连对端网关的独立配置；与静态 `[[peering]]` 互不覆盖。
     pub peering_dynamic: Option<DynamicPeeringSpec>,
+    pub peering_grants: Option<PeeringGrantSpec>,
     pub signer: Option<Identity>,
     pub bootstraps: Bootstraps,
     pub guest_bind: Option<SocketAddr>,
@@ -1677,6 +1731,7 @@ impl Config {
             "routing",
             "peering",
             "peering_dynamic",
+            "peering_grants",
         ])?;
         if mode == runtime::Mode::Userspace
             && let Some(field) = cfg.optional("guest_bind")
@@ -1935,6 +1990,10 @@ impl Config {
             })
             .transpose()?
             .unwrap_or_default();
+        let peering_grants = cfg
+            .optional("peering_grants")
+            .map(peering_grant_config)
+            .transpose()?;
         let peering_dynamic = cfg
             .optional("peering_dynamic")
             .map(|field| dynamic_peering_config(field, network))
@@ -2018,6 +2077,7 @@ impl Config {
             routing,
             peering,
             peering_dynamic,
+            peering_grants,
             signer,
             bootstraps,
             guest_bind,

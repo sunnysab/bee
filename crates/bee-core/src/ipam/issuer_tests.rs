@@ -178,7 +178,20 @@ fn peering_issuer_success_and_restart() {
     .unwrap();
     drop(issuer);
     let mut issuer = f.open(8);
+    assert_eq!(issuer.next_sequence().unwrap(), signed.sequence + 1);
     assert!(issuer.issue(f.request()).is_err());
+    assert!(
+        issuer
+            .occupancy()
+            .check_release(REALM, signed.addresses[0].address, NOW + 1)
+            .is_err()
+    );
+    assert!(
+        issuer
+            .occupancy()
+            .check_release(REALM, signed.addresses[0].address, signed.expires)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -203,8 +216,15 @@ fn peering_issuer_ticket_owner_and_reservation_checks() {
         &root(),
     )
     .unwrap();
+    assert!(matches!(
+        issuer.issue(f.request()),
+        Err(Error::Invalid("PEERING_BAD_ISSUER_TICKET"))
+    ));
     f.grant.subject = peer().public();
-    assert!(issuer.issue(f.request()).is_err());
+    assert!(matches!(
+        issuer.issue(f.request()),
+        Err(Error::Invalid("PEERING_ADDRESS_OWNER"))
+    ));
     f.ticket = Ticket::sign(
         TicketClaims {
             subject: host().public(),
@@ -335,6 +355,12 @@ fn peering_issuer_rejects_unexpired_previous_holder() {
             generation: 1,
             valid_until: NOW + 600,
         }),
+    );
+    assert!(
+        issuer
+            .occupancy()
+            .check_view(&f.lab.gov, &f.ipam, NOW + 1)
+            .is_err()
     );
     f.ipam.tick(&f.lab.gov, NOW + 1, OBSERVE_MS + 1).unwrap();
     f.ipam

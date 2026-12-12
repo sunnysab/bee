@@ -1,4 +1,4 @@
-//! 导入对端签名声明，并将批准绑定到已持久化的观察记录。
+//! 观察本网导出或对端导入的签名声明，并将批准绑定到已持久化的观察记录。
 use super::{Args, BAD, Result, client::Client};
 use crate::{cli::peering::purpose, provision};
 use bee_core::{
@@ -12,23 +12,33 @@ use bee_node::{management::store::Store, management_rpc::hex};
 use serde_json::{Value, json};
 use std::path::Path;
 
-struct Import {
+struct Declaration {
+    local: bee_core::NetworkId,
     key: PeeringObservationKey,
     version: PeeringVersion,
     digest: [u8; 32],
     declaration: ExportDeclaration,
 }
 
-impl Import {
+impl Declaration {
     fn read(args: &mut Args<'_>) -> Result<Self> {
+        let local = provision::decode(args.get("--local-network")?)?;
+        let remote = provision::decode(args.get("--remote-network")?)?;
+        let (publisher, recipient, root) = match args.take("--local-root") {
+            Some(pin) => (local, remote, provision::decode(pin)?),
+            None => (
+                remote,
+                local,
+                provision::decode(args.get("--remote-root")?)?,
+            ),
+        };
         let key = PeeringObservationKey {
-            publisher: provision::decode(args.get("--remote-network")?)?,
-            recipient: provision::decode(args.get("--local-network")?)?,
+            publisher,
+            recipient,
             direction: purpose(args.get("--purpose")?)?,
             scope: provision::decode(args.get("--audience")?)?,
         };
         key.digest()?;
-        let root = provision::decode(args.get("--remote-root")?)?;
         let bytes = provision::read_protected(
             Path::new(args.get("--declaration-file")?),
             EXPORT_DECLARATION_MAX_BYTES,
@@ -39,6 +49,7 @@ impl Import {
         }
         declaration.verify_for_network(key.publisher, key.recipient, provision::wall()?)?;
         Ok(Self {
+            local,
             key,
             version: PeeringVersion {
                 generation: declaration.generation,
@@ -95,7 +106,7 @@ fn load(path: &Path) -> Result<PeeringObservationStore> {
 }
 
 pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
-    let import = Import::read(args)?;
+    let import = Declaration::read(args)?;
     let path = Path::new(args.get("--state-file")?);
     let out = std::path::absolute(args.get("--out")?)?;
     let initialize = args.flag("--initialize");
@@ -107,7 +118,8 @@ pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
     // 运行中的成员可能正在提交治理变更，只使用与在线治理头一致的完整状态。
     let (state, _) = Store::open_read_only(path)?;
     let head = client.call("management.head", json!({}))?;
-    if state.network() != import.key.recipient
+    if state.network() != import.local
+        || (import.local == import.key.publisher && import.declaration.issuer != state.root())
         || state.is_unavailable()
         || head["network"] != hex(&state.network())
         || head["digest"] != hex(&state.digest()?)
@@ -131,9 +143,13 @@ pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
 }
 
 pub(super) fn approve(args: &mut Args<'_>, head: &Value) -> Result<Action> {
-    let import = Import::read(args)?;
+    let import = Declaration::read(args)?;
     let digest = provision::decode(args.get("--declaration")?)?;
-    if head["network"] != hex(&import.key.recipient) || import.digest != digest {
+    if head["network"] != hex(&import.local)
+        || (import.local == import.key.publisher
+            && head["governance_public"] != hex(&import.declaration.issuer))
+        || import.digest != digest
+    {
         return Err("PEERING_DECLARATION_MISMATCH".into());
     }
     let store = load(Path::new(args.get("--observations-file")?))?;
@@ -214,7 +230,7 @@ mod tests {
         .map(str::to_owned);
         let read_args = || Args::parse(&args).unwrap().1;
         let head = json!({"network": hex(&state.network())});
-        let mut import = Import::read(&mut read_args()).unwrap();
+        let mut import = Declaration::read(&mut read_args()).unwrap();
         assert!(import.record(&state, &out, false, false).is_err());
         let mut store = import.record(&state, &out, true, false).unwrap();
         assert!(import.record(&state, &out, true, false).is_err());
@@ -224,6 +240,16 @@ mod tests {
         assert_eq!(action.import_key, import.key.digest().unwrap());
         assert_eq!(action.digest, import.digest);
         assert_eq!((action.generation, action.version), (1, 2));
+        let mut export_args = args.clone();
+        export_args[0] = "--local-root".into();
+        export_args.swap(3, 5);
+        let export = || Args::parse(&export_args).unwrap().1;
+        let local_head = json!({"network": hex(&declaration.publisher), "governance_public": hex(&root.public())});
+        assert_eq!(
+            approve(&mut export(), &local_head).unwrap(),
+            Action::PeeringApproval(action)
+        );
+        assert!(approve(&mut export(), &head).is_err());
         store.deny(import.key, &state).unwrap();
         store.save(&out).unwrap();
         let same = import.record(&state, &out, false, false).unwrap();

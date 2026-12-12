@@ -58,6 +58,7 @@ pub struct GrantIssuer {
     path: PathBuf,
     limits: Limits,
     occupancy: Occupancy,
+    sequence: u64,
     revocations: BTreeMap<Key, (u64, u64)>,
     failed: bool,
 }
@@ -90,6 +91,7 @@ impl GrantIssuer {
                     path: path.to_owned(),
                     limits,
                     occupancy: Occupancy::new(limits.network)?,
+                    sequence: 0,
                     revocations: BTreeMap::new(),
                     failed: false,
                 };
@@ -106,7 +108,7 @@ impl GrantIssuer {
             }
             Err(e) => return Err(e.into()),
         }
-        if bytes.len() < 4 + 4 + 2 + 32 || bytes.len() > MAX_IMAGE || &bytes[..4] != b"PGI1" {
+        if bytes.len() < 4 + 4 + 8 + 2 + 32 || bytes.len() > MAX_IMAGE || &bytes[..4] != b"PGI2" {
             return Err(BAD);
         }
         let end = bytes.len() - 32;
@@ -115,10 +117,12 @@ impl GrantIssuer {
         }
         let len = u32::from_be_bytes(bytes[4..8].try_into().map_err(|_| BAD)?) as usize;
         let pos = 8usize.checked_add(len).ok_or(BAD)?;
-        if pos.checked_add(2).is_none_or(|n| n > end) {
+        if pos.checked_add(10).is_none_or(|n| n > end) {
             return Err(BAD);
         }
         let occupancy = Occupancy::decode(&bytes[8..pos], limits.network)?;
+        let sequence = u64::from_be_bytes(bytes[pos..pos + 8].try_into().map_err(|_| BAD)?);
+        let pos = pos + 8;
         let count = u16::from_be_bytes(bytes[pos..pos + 2].try_into().map_err(|_| BAD)?) as usize;
         if count > limits.max_revocations || pos + 2 + count * ROW != end {
             return Err(BAD);
@@ -148,9 +152,22 @@ impl GrantIssuer {
             path: path.to_owned(),
             limits,
             occupancy,
+            sequence,
             revocations,
             failed: false,
         })
+    }
+
+    /// 序号与占用同一次持久化，所有成员和网络对共用严格递增的签发序列。
+    pub fn next_sequence(&self) -> Result<u64> {
+        self.sequence
+            .checked_add(1)
+            .ok_or(Error::Invalid("PEERING_SEQUENCE_EXHAUSTED"))
+    }
+
+    /// 治理和 IPAM 共用该只读视图；即使签发存储停写，已有占用仍有效。
+    pub fn occupancy(&self) -> &Occupancy {
+        &self.occupancy
     }
 
     pub fn issue(&mut self, request: GrantRequest<'_>) -> Result<SignedGrant> {
@@ -231,6 +248,9 @@ impl GrantIssuer {
                 return Err(Error::Invalid("PEERING_REVOKED"));
             }
         }
+        if grant.sequence <= self.sequence {
+            return Err(Error::Invalid("PEERING_STALE_GRANT"));
+        }
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"bee-peering-issuance-v1\0");
         hasher.update(&grant.publisher);
@@ -239,7 +259,7 @@ impl GrantIssuer {
         hasher.update(&signer.public());
         hasher.update(&grant.sequence.to_be_bytes());
         let id = *hasher.finalize().as_bytes();
-        let prefix = self.image_prefix();
+        let prefix = self.image_prefix(grant.sequence);
         let path = self.path.clone();
         let mut attempted = false;
         let outcome = self.occupancy.reserve(
@@ -262,6 +282,7 @@ impl GrantIssuer {
             }
             return Err(e);
         }
+        self.sequence = grant.sequence;
         grant.sign(signer)
     }
 
@@ -312,8 +333,8 @@ impl GrantIssuer {
             .any(|key| self.revocations.contains_key(key)))
     }
 
-    fn image_prefix(&self) -> Vec<u8> {
-        let mut rows = Vec::new();
+    fn image_prefix(&self, sequence: u64) -> Vec<u8> {
+        let mut rows = sequence.to_be_bytes().to_vec();
         rows.extend((self.revocations.len() as u16).to_be_bytes());
         for ((pair, tag, id), (generation, sequence)) in &self.revocations {
             rows.extend(pair);
@@ -325,12 +346,12 @@ impl GrantIssuer {
         rows
     }
     fn image(&self, occupancy: &[u8]) -> Vec<u8> {
-        finish_image(&self.image_prefix(), occupancy)
+        finish_image(&self.image_prefix(self.sequence), occupancy)
     }
 }
 
 fn finish_image(rows: &[u8], occupancy: &[u8]) -> Vec<u8> {
-    let mut out = b"PGI1".to_vec();
+    let mut out = b"PGI2".to_vec();
     out.extend((occupancy.len() as u32).to_be_bytes());
     out.extend(occupancy);
     out.extend(rows);

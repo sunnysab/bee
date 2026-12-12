@@ -97,9 +97,50 @@ bee peering observation "${observe[@]}"
 
 `--initialize` 仅用于首次新建观察文件。后续观察省略它，缺失、损坏或权限不符的文件会报错。同版本异文会持久化暂停并返回 `PEERING_VERSION_CONFLICT`。批准引用完整声明作为范围上限，转发仍受本地前缀限制。更新批准时加 `--expected-op`，值取自观察结果的 `expected_op`。已批准的声明更新后，旧权限会被拒绝；治理确认更高版本的批准后，显式执行 `bee peering observation "${observe[@]}" --clear-denial` 解除拒绝。该操作会核验拒绝时记录的治理操作、代次、版本和摘要。确认 `permitted` 为 `true` 后，将对端声明和观察文件分发给本侧转发成员。若提交后等待时出错，用错误中给出的 `OpId` 执行 `bee admin governance op-status OP_ID --socket "$ADMIN" --admin-key "$KEY"` 核实提交结果。
 
-本侧 `grant` 使用 `--declaration "$local_digest" --purpose "$SEND"` 和本侧设备公钥，`expectation` 使用 `--declaration "$REMOTE_DIGEST" --purpose "$RECV"` 和对端设备公钥；各自的代次、版本和签发者均与对应声明一致。`grant` 的有效期最多 300 秒，重启前重新签发。签发者私钥保留在签发端。
+本侧 `grant` 使用 `--declaration "$local_digest" --purpose "$SEND"` 和本侧设备公钥，`expectation` 使用 `--declaration "$REMOTE_DIGEST" --purpose "$RECV"` 和对端设备公钥；各自的代次、版本和签发者均与对应声明一致。`grant` 的有效期最多 300 秒。未配置自动续签时，凭据过期后需要更新文件并重启成员。签发者私钥保留在签发端。
 
 成员在启动时读取委派及观察记录，在握手和数据转发时复核本地批准。缺少委派字段返回 `PEERING_DELEGATION_REQUIRED`，签发者未获委派返回 `PEERING_ISSUER_NOT_DELEGATED`，签名无效返回 `BAD_SIGNATURE`，本地批准与观察记录不符或已拒绝返回 `PEERING_APPROVAL_REQUIRED`。每侧会话最晚在双方 grant 和该侧验证的对端声明三者中最早的期限结束。对端缩权或撤销由治理侧验签并更新观察记录，再重启成员加载；成员不自动订阅对端撤销通告。
+
+## 本网自动续签
+
+两侧分别批准各自的导出声明。使用上文的变量，`--local-root` 选择本网为发布方，根公钥须与当前治理根一致。导入对端声明的批准不能代替此操作。
+
+```bash
+export_args=("${pair[@]}" --local-root "$ROOT" --audience "$AUD" \
+  --purpose "$SEND" --declaration-file "$DIR/local-declaration")
+observe=("${export_args[@]}" --socket "$CONTROL" --state-file "$STATE" --out "$DIR/local-observations")
+bee peering observation "${observe[@]}" --initialize
+bee peering approve "${export_args[@]}" --declaration "$local_digest" \
+  --observations-file "$DIR/local-observations" --admin-key "$KEY" --signer "$KEY" \
+  --socket "$ADMIN" --wait
+bee peering observation "${observe[@]}"
+```
+
+确认 `permitted` 为 `true`。在本网络唯一的治理写入节点（已配置 `management.signer_file`）启用签发服务，私钥须在本网声明的 `credential_issuers` 中。签发节点只连接本网成员，可配置最多 32 个不同的导出范围。
+
+```toml
+[peering_grants]
+signer_file = "/var/lib/bee/grant-issuer.key"
+initialize = true
+
+[[peering_grants.delegations]]
+declaration_file = "/var/lib/bee/peering/local-declaration"
+observations_file = "/var/lib/bee/peering/local-observations"
+audience = "<64 位十六进制准入组标识>"
+```
+
+仅在确认从未启用该服务时设置 `initialize = true`，首次启动后删除这一行。治理文件旁的 `.peering-grants/issuer`（以治理文件名为前缀）保存序号、撤销记录和占用；必须与治理、IPAM 状态一同保留，不能回退。停用签发配置后，已有占用仍阻止提前释放和转配。若曾手工签发，先停止手工签发并等待旧凭据过期，确保其地址在到期前保留。
+
+申请方保留 `peering_dynamic.grant_file` 作为初始签名凭据，使用与签发服务相同的委派公钥和声明。初始凭据可过期，首次部署建议使用序号 1。将本网声明及观察文件以 `0600` 分发给申请方，增加：
+
+```toml
+[peering_dynamic.renewal]
+authority = "<本网签发节点的 64 位十六进制 NodeID>"
+declaration_file = "/var/lib/bee/peering/local-declaration"
+observations_file = "/var/lib/bee/peering/local-observations"
+```
+
+申请方须与签发服务建立已认证的本网直邻连接；同机时直接调用签发函数。Ticket 和治理成员均须有 `data`、`relay` 权限。只签发一个在声明范围内、已物化的本网静态保留 IPv4 地址，按地址升序选择；动态地址和 Guest 地址不符合占用条件。凭据有效期受 Ticket、成员、地址、声明和 300 秒上限共同约束。剩余 60 秒时申请新凭据，失败后每 5 秒重试。签发与安装时重新读取本网观察文件并验证当前批准。新凭据仅用于后续握手，已有会话仍按原期限结束。验证时保持声明和 Ticket 有效，观察超过 300 秒后新会话的应用往返。
 
 ## 限制
 

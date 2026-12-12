@@ -1,0 +1,299 @@
+use super::*;
+use crate::{autonomy::tests::Lab, management::sync::Packet};
+use bee_core::{
+    management::{Action, PeeringApproval, ReleaseAddress},
+    peering::AddressScope,
+    routing::CidrPrefix,
+};
+
+const WALL: u64 = 1000;
+const LOCAL: NetworkId = [7; 32];
+const REMOTE: NetworkId = [8; 32];
+const PURPOSE: GrantPurpose = GrantPurpose::RecipientToPublisher;
+
+fn declaration(root: &Identity, issuer: &Identity, local: bool) -> ExportDeclaration {
+    let prefix = CidrPrefix::new("10.0.0.0".parse().unwrap(), 8).unwrap();
+    ExportDeclaration {
+        publisher: if local { LOCAL } else { REMOTE },
+        recipient: if local { REMOTE } else { LOCAL },
+        direction: if local {
+            PURPOSE
+        } else {
+            GrantPurpose::PublisherToRecipient
+        },
+        version: 1,
+        generation: 1,
+        issuer: root.public(),
+        not_before: WALL,
+        expires: WALL + 1800,
+        gateways: vec![],
+        scope: AddressScope {
+            sources: vec![prefix],
+            destinations: vec![prefix],
+        },
+        credential_issuers: vec![issuer.public()],
+        signature: [0; 64],
+    }
+    .sign(root)
+    .unwrap()
+}
+
+fn delegation(declaration: ExportDeclaration, dir: &Path) -> LocalGrantDelegation {
+    LocalGrantDelegation {
+        declaration,
+        observations_file: dir.join("observations"),
+        audience: [3; 32],
+    }
+}
+
+fn fixture(local: bool) -> (Lab, MemberGrant) {
+    let signer = Identity::generate().unwrap();
+    let remote = Identity::generate().unwrap();
+    let remote_d = declaration(&remote, &remote, false);
+    let mut lab =
+        Lab::with_prepared_management(2, true, crate::Limits::default(), |root, ids, dir| {
+            let declarations = [declaration(root, &signer, true), remote_d.clone()];
+            let actions = declarations.iter().map(|d| {
+                let digest = peering_content_digest(&d.encode().unwrap());
+                Action::PeeringApproval(PeeringApproval {
+                    import_key: delegation(d.clone(), dir).key().digest().unwrap(),
+                    generation: 1,
+                    version: 1,
+                    digest,
+                    limits: digest,
+                    expected_op: [0; 32],
+                    enabled: true,
+                })
+            });
+            let state = Lab::management_state(root, ids, true, actions);
+            let mut observations = PeeringObservationStore::new();
+            for d in declarations {
+                let digest = peering_content_digest(&d.encode().unwrap());
+                observations
+                    .observe(
+                        delegation(d, dir).key(),
+                        PeeringVersion {
+                            generation: 1,
+                            version: 1,
+                        },
+                        digest,
+                        &state,
+                    )
+                    .unwrap();
+            }
+            observations.save(&dir.join("observations")).unwrap();
+            Lab::management_configs(root, ids, dir, &state)
+        });
+    let d = declaration(&lab.root, &signer, true);
+    let index = usize::from(!local);
+    let authority = lab.nodes[0].id();
+    let initial = MemberGrant {
+        publisher: LOCAL,
+        recipient: REMOTE,
+        audience: [3; 32],
+        declaration: peering_content_digest(&d.encode().unwrap()),
+        subject: lab.nodes[index].identity.public(),
+        issuer: signer.public(),
+        generation: 1,
+        version: 1,
+        ticket_revision: 1,
+        sequence: 1,
+        not_before: WALL,
+        expires: WALL + 20,
+        purpose: PURPOSE,
+        addresses: vec![GrantAddress {
+            address: format!("10.0.0.{}", index + 1).parse().unwrap(),
+            generation: 1,
+            expires: u64::MAX,
+        }],
+        signature: [0; 64],
+    }
+    .sign(&signer)
+    .unwrap();
+    let root = std::mem::replace(&mut lab.root, Identity::generate().unwrap());
+    lab.nodes[0].attach_management_signer(root).unwrap();
+    let service = &mut lab.nodes[0];
+    assert!(matches!(
+        service.enable_peering_grants(
+            Identity::generate().unwrap(),
+            vec![delegation(d.clone(), &lab.dir)],
+            true,
+            WALL
+        ),
+        Err(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"))
+    ));
+    service
+        .enable_peering_grants(signer, vec![delegation(d.clone(), &lab.dir)], true, WALL)
+        .unwrap();
+    let node = &mut lab.nodes[index];
+    let expectation = GrantExpectation {
+        publisher: REMOTE,
+        recipient: LOCAL,
+        audience: [3; 32],
+        declaration: peering_content_digest(&remote_d.encode().unwrap()),
+        subject: remote.public(),
+        issuer: remote.public(),
+        generation: 1,
+        version: 1,
+        purpose: GrantPurpose::PublisherToRecipient,
+    };
+    let observations = PeeringObservationStore::load(&lab.dir.join("observations")).unwrap();
+    let trust = node
+        .authorize_dynamic_peering(expectation, remote.public(), remote_d, &observations, WALL)
+        .unwrap();
+    node.configure_dynamic_peering_receiver(
+        initial.clone(),
+        trust,
+        vec![CidrPrefix::new("10.0.0.0".parse().unwrap(), 24).unwrap()],
+        vec![CidrPrefix::new("10.1.0.0".parse().unwrap(), 24).unwrap()],
+    )
+    .unwrap();
+    node.enable_peering_grant_renewal(authority, delegation(d, &lab.dir), WALL)
+        .unwrap();
+    (lab, initial)
+}
+
+#[test]
+fn direct_member_renews_over_authenticated_udp_and_replays_are_idempotent() {
+    let (mut lab, old) = fixture(false);
+    lab.pump(0, 10_000);
+    let authority = lab.nodes[0].id();
+    let node = &mut lab.nodes[1];
+    let (context, grant) = node.local_peering_grant(PURPOSE).unwrap();
+    let grant = grant.clone();
+    assert!(grant.sequence > old.sequence);
+    assert_eq!(grant.expires, grant.not_before + 300);
+    assert_eq!(grant.addresses, old.addresses);
+    let renewal = node.peering.renewal.as_ref().unwrap();
+    let expected = node
+        .local_expectation(&renewal.delegation, old.issuer)
+        .unwrap();
+    verify_for_network(&grant, &expected, WALL + 10).unwrap();
+    let request_id = renewal.request_id.unwrap();
+    let bytes = grant.encode().unwrap();
+    node.receive_grant(authority, request_id, &bytes, WALL + 10, 10_000)
+        .unwrap();
+    assert!(
+        node.receive_grant([9; 32], request_id, &bytes, WALL + 10, 10_000)
+            .is_err()
+    );
+    assert!(
+        node.receive_grant(authority, [0; 16], &bytes, WALL + 10, 10_000)
+            .is_err()
+    );
+    assert!(matches!(
+        node.install_local_grant(context, old, WALL + 10, 10_000),
+        Err(Error::Invalid("PEERING_STALE_GRANT"))
+    ));
+    let other = PeerContextId::derive((LOCAL, node.id()), ([9; 32], authority)).unwrap();
+    assert!(
+        node.install_local_grant(other, grant.clone(), WALL + 10, 10_000)
+            .is_err()
+    );
+    assert_eq!(node.local_peering_grant(PURPOSE).unwrap().1, &grant);
+    lab.pump(240_000, 255_000);
+    let next = lab.nodes[1].local_peering_grant(PURPOSE).unwrap().1;
+    assert!(next.sequence > grant.sequence);
+    verify_for_network(next, &expected, grant.expires + 1).unwrap();
+}
+
+#[test]
+fn self_issuance_protects_the_reservation_and_respects_live_denial() {
+    let (mut lab, old) = fixture(true);
+    lab.pump(0, 5_000);
+    let node = &mut lab.nodes[0];
+    let (context, issued) = node.local_peering_grant(PURPOSE).unwrap();
+    let issued = issued.clone();
+    assert!(issued.sequence > old.sequence);
+    assert!(node.peering.renewal.as_ref().unwrap().request_id.is_none());
+    let plane = node.management_plane.as_ref().unwrap();
+    let claim = plane
+        .state
+        .claims()
+        .into_iter()
+        .find(|item| item.address == issued.addresses[0].address)
+        .unwrap();
+    let release = super::super::tests::op(
+        plane.signer.as_ref().unwrap(),
+        plane.state.next_root_sequence().unwrap(),
+        Action::ReleaseAddress(ReleaseAddress { claim: claim.claim }),
+        vec![],
+    );
+    assert!(matches!(
+        node.submit_config(release, WALL + 5, 5000),
+        Err(Error::Invalid("PEERING_ADDRESS_OCCUPIED"))
+    ));
+    let renewal = node.peering.renewal.as_ref().unwrap();
+    let file = &renewal.delegation.observations_file;
+    let mut observations = PeeringObservationStore::load(file).unwrap();
+    observations
+        .deny(renewal.delegation.key(), node.authorized_config().unwrap())
+        .unwrap();
+    observations.save(file).unwrap();
+    assert!(matches!(
+        node.install_local_grant(context, issued, WALL + 5, 5000),
+        Err(Error::Invalid("PEERING_APPROVAL_REQUIRED"))
+    ));
+}
+
+#[test]
+fn grant_packets_are_direct_and_cannot_select_a_different_member_or_network() {
+    let (mut lab, old) = fixture(false);
+    lab.pump(0, 10_000);
+    let peer = lab.nodes[1].id();
+    let node = &mut lab.nodes[0];
+    let mut request = PeeringGrantRequest {
+        request_id: [2; 16],
+        recipient: REMOTE,
+        audience: old.audience,
+        declaration: old.declaration,
+        purpose: PURPOSE,
+        gateway: peer,
+    };
+    let packet = |request: &PeeringGrantRequest| {
+        Packet {
+            network: LOCAL,
+            epoch: 1,
+            round: 1,
+            message: Message::PeeringGrantRequest(request.clone()),
+        }
+        .encode()
+        .unwrap()
+    };
+    let bytes = packet(&request);
+    assert_eq!(bytes[0], 12);
+    assert!(Packet::decode(&bytes[..bytes.len() - 1]).is_err());
+    let plane = node.management_plane.as_mut().unwrap();
+    assert!(
+        plane
+            .sync
+            .receive(peer, &bytes, &plane.state, WALL + 10, 10_000, true)
+            .is_err()
+    );
+    plane.outgoing.clear();
+    node.receive_management(peer, &bytes, WALL + 10, 10_000)
+        .unwrap();
+    let plane = node.management_plane.as_ref().unwrap();
+    assert_eq!(plane.outgoing.len(), 1);
+    let (target, response) = plane.outgoing.front().unwrap();
+    assert_eq!(*target, peer);
+    assert_eq!(response[0], 13);
+    let Message::PeeringGrantResponse { request_id, grant } =
+        Packet::decode(response).unwrap().message
+    else {
+        panic!()
+    };
+    assert_eq!(request_id, request.request_id);
+    assert_eq!(MemberGrant::decode(&grant).unwrap().subject, old.subject);
+    request.gateway = node.id();
+    assert!(
+        node.receive_management(peer, &packet(&request), WALL + 10, 10_000)
+            .is_err()
+    );
+    request.gateway = peer;
+    request.recipient = [9; 32];
+    assert!(
+        node.receive_management(peer, &packet(&request), WALL + 10, 10_000)
+            .is_err()
+    );
+}
