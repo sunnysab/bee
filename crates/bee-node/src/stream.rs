@@ -430,7 +430,9 @@ impl DirectTcpListener {
         self.listener.local_addr()
     }
     pub fn accept(&mut self, now: u64) -> io::Result<TcpFrames> {
-        let (socket, _) = self.listener.accept()?;
+        let (socket, _) = self
+            .listener
+            .try_io(tokio::io::Interest::READABLE, TcpListener::accept)?;
         socket.set_nonblocking(true)?;
         socket.set_nodelay(true)?;
         Ok(Framed::from_stream(socket, now))
@@ -642,6 +644,36 @@ mod native_tcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_listener_clears_readiness_after_draining_connections() {
+        crate::runtime::handle().block_on(async {
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let mut listener = DirectTcpListener {
+                listener: socket.into(),
+            };
+            let address = listener.local_addr().unwrap();
+            for _ in 0..2 {
+                let _client = TcpStream::connect(address).unwrap();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    std::future::poll_fn(|cx| listener.poll_ready(cx)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let _accepted = listener.accept(0).unwrap();
+                assert!(
+                    matches!(listener.accept(0), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+                );
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(listener.poll_ready(&mut cx).is_pending());
+            }
+        });
+    }
+
     struct Mock {
         input: VecDeque<u8>,
         writes: Vec<u8>,

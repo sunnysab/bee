@@ -159,7 +159,8 @@ struct Slot {
 pub struct Labels {
     slots: Vec<Option<Slot>>,
     cursor: u16,
-    occupied: usize,
+    // 收包仍按 Label 直接索引，维护与枚举只访问实际占用的槽位。
+    occupied: BTreeSet<u16>,
 }
 
 impl Default for Labels {
@@ -167,7 +168,7 @@ impl Default for Labels {
         Self {
             slots: (0..=u16::MAX).map(|_| None).collect(),
             cursor: 1,
-            occupied: 0,
+            occupied: BTreeSet::new(),
         }
     }
 }
@@ -191,7 +192,7 @@ impl Labels {
                     binding,
                     auth: None,
                 });
-                self.occupied += 1;
+                self.occupied.insert(label);
                 return Ok(label);
             }
         }
@@ -205,7 +206,7 @@ impl Labels {
                     binding,
                     auth: None,
                 });
-                self.occupied += 1;
+                self.occupied.insert(label);
                 return Ok(label);
             }
         }
@@ -299,43 +300,37 @@ impl Labels {
     }
 
     pub fn reap_ms(&mut self, now: u64) {
-        if self.occupied == 0 {
-            return;
-        }
-        for slot in &mut self.slots[1..] {
-            if let Some(entry) = slot {
-                let b = &mut entry.binding;
-                if matches!(b.state, State::Pending | State::Active) && now >= b.lease_until_ms {
-                    b.state = State::Draining;
-                    b.transition_at_ms = b.lease_until_ms.saturating_add(DRAIN_MS);
-                }
-                if b.state == State::Draining && now >= b.transition_at_ms {
-                    b.state = State::Quarantine;
-                    b.transition_at_ms = b.transition_at_ms.saturating_add(QUARANTINE_MS);
-                }
-                if b.state == State::Quarantine && now >= b.transition_at_ms {
-                    *slot = None;
-                    self.occupied -= 1;
-                }
+        self.occupied.retain(|&label| {
+            let slot = &mut self.slots[usize::from(label)];
+            let b = &mut slot.as_mut().expect("occupied label").binding;
+            if matches!(b.state, State::Pending | State::Active) && now >= b.lease_until_ms {
+                b.state = State::Draining;
+                b.transition_at_ms = b.lease_until_ms.saturating_add(DRAIN_MS);
             }
-        }
+            if b.state == State::Draining && now >= b.transition_at_ms {
+                b.state = State::Quarantine;
+                b.transition_at_ms = b.transition_at_ms.saturating_add(QUARANTINE_MS);
+            }
+            if b.state == State::Quarantine && now >= b.transition_at_ms {
+                *slot = None;
+                return false;
+            }
+            true
+        });
     }
     /// 按 Label 顺序遍历仍占槽的绑定，包括隔离期内的绑定。
     pub fn bindings(&self) -> impl Iterator<Item = (u16, &Binding)> {
-        let slots = if self.occupied == 0 {
-            &[]
-        } else {
-            &self.slots[1..]
-        };
-        slots.iter().enumerate().filter_map(|(index, slot)| {
-            slot.as_ref()
-                .map(|entry| (index as u16 + 1, &entry.binding))
+        self.occupied.iter().map(|&label| {
+            let slot = self.slots[usize::from(label)]
+                .as_ref()
+                .expect("occupied label");
+            (label, &slot.binding)
         })
     }
 
     /// 隔离期结束并清空槽位后，绑定才从占用数中移除。
     pub fn occupied(&self) -> usize {
-        self.occupied
+        self.occupied.len()
     }
 
     /// Installs exactly one replay owner while the label is still PENDING.

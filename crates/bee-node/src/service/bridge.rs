@@ -905,9 +905,12 @@ impl Bridge {
             if self.host.is_some() {
                 self.reading = true;
                 self.flush(node, &addresses, &local, now);
+            }
+            // 写入 TUN 时内核可能立即回包；同一批次读出，避免再走一轮协议维护。
+            self.deliver_member(node, &local, &addresses, wall, now);
+            if self.host.is_some() {
                 self.read_tun(node, &local, &addresses, (wall, now))?;
             }
-            self.deliver_member(node, &local, &addresses, wall, now);
             for _ in 0..32 {
                 let Some(received) = node.receive_peering_ip(wall, now) else {
                     break;

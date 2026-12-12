@@ -1709,6 +1709,7 @@ async fn serve_config(
                 transport.tick(&mut node, wall, now)?;
             }
             bridge.pump(&mut node, wall, now)?;
+            node.poll_publications(wall, now)?;
             if !ready && node.kernel_route_version().is_some()
                 && [false, true].into_iter().any(|v6| node.business_ip(node.id(), v6, wall).is_some())
             {

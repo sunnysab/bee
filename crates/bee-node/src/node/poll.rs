@@ -118,7 +118,8 @@ impl Node {
 
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
     pub fn poll(&mut self, wall: u64, now: u64) -> Result<()> {
-        self.poll_with_buffer(wall, now, &mut [0; 65536])
+        self.poll_with_buffer(wall, now, &mut [0; 65536])?;
+        self.poll_publications(wall, now)
     }
 
     pub(crate) fn poll_with_buffer(
@@ -324,11 +325,6 @@ impl Node {
             self.record_drop(error);
         }
         #[cfg(target_os = "linux")]
-        if let Err(error) = self.autonomy_tick(wall, now) {
-            self.stats.control_errors += 1;
-            self.record_drop(error);
-        }
-        #[cfg(target_os = "linux")]
         if let Err(error) = self.peering_dynamic_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
@@ -344,14 +340,25 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
-        // Discovery never fails the poll: a refused hint keeps every other heuristic intact.
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-        if let Err(error) = self.discovery_tick(wall, now) {
-            self.stats.control_errors += 1;
-            self.record_drop(error);
-        }
-        self.statistics_tick(wall, now);
         Ok(())
+    }
+
+    // 成员守护进程在本批 TUN 收发后再做周期发布，避免数据包等待拓扑通告签名。
+    pub(crate) fn poll_publications(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.native_operation(|node| {
+            #[cfg(target_os = "linux")]
+            if let Err(error) = node.autonomy_tick(wall, now) {
+                node.stats.control_errors += 1;
+                node.record_drop(error);
+            }
+            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            if let Err(error) = node.discovery_tick(wall, now) {
+                node.stats.control_errors += 1;
+                node.record_drop(error);
+            }
+            node.statistics_tick(wall, now);
+            Ok(())
+        })
     }
     pub(crate) fn record_drop(&mut self, error: Error) {
         self.record_drop_count(error, 1);
