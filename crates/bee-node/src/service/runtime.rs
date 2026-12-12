@@ -1753,6 +1753,11 @@ async fn serve_config(
                 pause_proxies(&proxies, &exposures);
                 next_proxy_refresh = now;
             }
+            // 已有连接、授权和路由已由本批 poll 更新。先收发业务包，再建立新连接。
+            if transport.is_some() {
+                node.transport_policy().check_alive()?;
+            }
+            bridge.pump(&mut node, wall, now)?;
             for event in establish(&mut node, wall, now, &mut establishing) {
                 // A closed stdout must not stop the next establishment attempt.
                 let _ = emit(event);
@@ -1760,7 +1765,6 @@ async fn serve_config(
             if let Some(transport) = &mut transport {
                 transport.tick(&mut node, wall, now)?;
             }
-            bridge.pump(&mut node, wall, now)?;
             node.poll_publications(wall, now)?;
             if !ready && node.kernel_route_version().is_some()
                 && [false, true].into_iter().any(|v6| node.business_ip(node.id(), v6, wall).is_some())
