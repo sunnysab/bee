@@ -6,7 +6,7 @@ use bee_core::{
     membership::{TICKET_LEN, Ticket},
     peering::{MemberGrant, PeerLinkId, PeeringTrust, VerifiedGateway, VerifiedPeeringControl},
     routing::CidrPrefix,
-    session::{E2ePayload, PeeringHandshake, PeeringSession, REKEY_SECS},
+    session::{E2ePayload, PeeringHandshake, PeeringSession, REKEY_SECS, Session},
 };
 use bee_wire::{
     DATA_FRAME_MIN, FrameKind, classify,
@@ -214,7 +214,7 @@ struct Channel {
     local_label: u16,
     local_revision: u64,
     local_fragmentation: bool,
-    remote_ready: Option<(u16, u16, bool)>,
+    remote_ready: Option<RemoteReady>,
     ticket: Ticket,
     keys: PeeringSession,
     lease: u64,
@@ -229,16 +229,63 @@ impl Channel {
     }
 
     fn ready(&self, fragmentation: bool) -> Payload {
-        Payload::PeeringReady {
-            id: self.id,
-            epoch: self.keys.data.epoch,
-            hash: self.keys.data.hash,
-            data_version: 1,
-            control_version: 1,
+        peering_ready(self.id, &self.keys.data, self.local_label, fragmentation)
+    }
+}
+
+fn peering_ready(id: PathId, data: &Session, label: u16, fragmentation: bool) -> Payload {
+    Payload::PeeringReady {
+        id,
+        epoch: data.epoch,
+        hash: data.hash,
+        data_version: 1,
+        control_version: 1,
+        fragmentation,
+        receive_label: label,
+        frame_budget: FRAME_BUDGET,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RemoteReady {
+    label: u16,
+    budget: u16,
+    fragmentation: bool,
+}
+
+impl RemoteReady {
+    // 版本、非零 Label 和帧预算范围已由 decode_peering 校验。
+    fn verify(
+        payload: &Payload,
+        path: PathId,
+        data: &Session,
+        previous: Option<Self>,
+    ) -> Result<Self> {
+        let Payload::PeeringReady {
+            id,
+            epoch,
+            hash,
+            receive_label,
+            frame_budget,
             fragmentation,
-            receive_label: self.local_label,
-            frame_budget: FRAME_BUDGET,
+            ..
+        } = *payload
+        else {
+            return Err(Error::Invalid("BAD_PEERING_READY"));
+        };
+        let remote = Self {
+            label: receive_label,
+            budget: frame_budget,
+            fragmentation,
+        };
+        if path != id
+            || data.epoch != epoch
+            || data.hash != hash
+            || previous.is_some_and(|old| old != remote)
+        {
+            return Err(Error::Invalid("BAD_PEERING_READY"));
         }
+        Ok(remote)
     }
 }
 
@@ -248,6 +295,7 @@ impl Peering {
             .values()
             .filter(|peer| peer.attempt.is_some())
             .count()
+            + self.dynamic_handshakes()
     }
 
     pub(crate) fn sessions(&self) -> usize {
@@ -261,7 +309,8 @@ impl Peering {
                             .is_some_and(|a| matches!(a.phase, Phase::Ready(_))),
                     )
             })
-            .sum()
+            .sum::<usize>()
+            + self.dynamic_session_count()
     }
 
     pub(crate) fn inbox_len(&self) -> usize {
@@ -288,23 +337,6 @@ impl Peering {
 }
 
 impl Node {
-    /// 会话建立后装路由。重复调用同一条链路是幂等的。
-    fn install_dynamic_peering_route(&mut self, key: [u8; 32]) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        if let Some(route) = &self.peering.dynamic_links[&key].route
-            && !self
-                .peering
-                .routes
-                .iter()
-                .any(|r| r.context == route.context)
-        {
-            self.add_peering_route(route.clone())?;
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = key;
-        Ok(())
-    }
-
     /// `state_dir` 是调用方管理的私有状态目录，重启后应继续使用同一目录。
     pub fn configure_peering(
         &mut self,
@@ -482,7 +514,11 @@ impl Node {
             .as_ref()
             .filter(|c| c.live(&peer.config.trust, ticket.claims.revision, wall, now))
             .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
-        let (_, budget, remote_fragmentation) = channel.remote_ready.expect("active peering ready");
+        let RemoteReady {
+            budget,
+            fragmentation: remote_fragmentation,
+            ..
+        } = channel.remote_ready.expect("active peering ready");
         let whole = usize::from(budget.min(FRAME_BUDGET))
             - bee_wire::HEADER_LEN
             - bee_wire::TAG_LEN
@@ -583,7 +619,8 @@ impl Node {
                 .as_ref()
                 .filter(|c| c.live(trust, revision, wall, now))
                 .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
-            let (label, budget, _) = channel.remote_ready.expect("active peering ready");
+            let RemoteReady { label, budget, .. } =
+                channel.remote_ready.expect("active peering ready");
             let frames = channel.keys.data.encrypt_packet(
                 packet,
                 label,
@@ -728,10 +765,20 @@ impl Node {
         bytes: &[u8],
         (wall, now): (u64, u64),
     ) -> Option<Result<()>> {
-        // 按原始类型分流，格式损坏或验证失败的跨网帧也不能进入本网协议。
-        if *kind == FrameKind::Control
-            && bytes.starts_with(b"CTRL")
-            && matches!(bytes.get(5), Some(0x18 | 0x19))
+        // READY 与成员、静态会话共用类型码，按签名信封内的上下文分流。
+        let control_key = (*kind == FrameKind::Control && bytes.starts_with(b"CTRL"))
+            .then(|| bytes.get(bee_wire::envelope::HEADER_LEN..bee_wire::envelope::HEADER_LEN + 32))
+            .flatten();
+        let dynamic_ready = bytes.get(5) == Some(&0x02)
+            && control_key.is_some_and(|key| {
+                self.peering.dynamic_links.contains_key(key)
+                    && !self.peering.peers.contains_key(key)
+            });
+        // 损坏的 Signal 和 Admit 也不能回落到成员协议。
+        if dynamic_ready
+            || (*kind == FrameKind::Control
+                && bytes.starts_with(b"CTRL")
+                && matches!(bytes.get(5), Some(0x18 | 0x19)))
         {
             return Some(self.receive_dynamic_peering(arrival, local, bytes, wall, now));
         }
@@ -750,16 +797,12 @@ impl Node {
         let endpoint_context = (!arrival.tcp)
             .then(|| self.peering.endpoints.get(&arrival.address).copied())
             .flatten();
-        let control_context = (*kind == FrameKind::Control)
-            .then(|| {
-                let key = bytes
-                    .get(bee_wire::envelope::HEADER_LEN..bee_wire::envelope::HEADER_LEN + 32)?;
-                self.peering
-                    .peers
-                    .get_key_value(key)
-                    .map(|(context, _)| *context)
-            })
-            .flatten();
+        let control_context = control_key.and_then(|key| {
+            self.peering
+                .peers
+                .get_key_value(key)
+                .map(|(context, _)| *context)
+        });
         let context = control_context.or(endpoint_context)?;
         Some((|| {
             if endpoint_context != Some(context)
@@ -1038,26 +1081,15 @@ impl Node {
                 attempt.phase = Phase::Ready(Box::new(ch));
                 peer.attempt = Some(attempt);
             }
-            Payload::PeeringReady {
-                id,
-                epoch,
-                hash,
-                fragmentation,
-                receive_label,
-                frame_budget,
-                ..
-            } => {
+            Payload::PeeringReady { fragmentation, .. } => {
                 let attempt = peer.attempt.as_mut().expect("checked handshake");
                 let Phase::Ready(ch) = &mut attempt.phase else {
                     unreachable!()
                 };
-                let remote = (receive_label, frame_budget, fragmentation);
-                if ch.id != id
-                    || ch.keys.data.epoch != epoch
-                    || ch.keys.data.hash != hash
-                    || !ch.live(trust, local_revision, wall, now)
+                let remote =
+                    RemoteReady::verify(control.payload(), ch.id, &ch.keys.data, ch.remote_ready)?;
+                if !ch.live(trust, local_revision, wall, now)
                     || (!trust.initiates() && fragmentation && !ch.local_fragmentation)
-                    || ch.remote_ready.is_some_and(|existing| existing != remote)
                 {
                     return Err(Error::Invalid("BAD_PEERING_READY"));
                 }
@@ -1378,7 +1410,7 @@ mod tests {
 
     pub(super) const WALL: u64 = 10_000;
 
-    fn bind_member(
+    pub(super) fn bind_member(
         dir: &Path,
         identity: Identity,
         ticket: &Ticket,
@@ -1427,7 +1459,7 @@ mod tests {
         }
     }
 
-    fn approve(
+    pub(super) fn approve(
         dir: &Path,
         name: &str,
         node: &Identity,
@@ -1799,7 +1831,7 @@ mod tests {
 
         let channel = a.peering.peers[&key].active.as_ref().unwrap();
         let old_epoch = channel.keys.data.epoch;
-        let old_label = channel.remote_ready.unwrap().0;
+        let old_label = channel.remote_ready.unwrap().label;
         let mut frame = channel
             .keys
             .data

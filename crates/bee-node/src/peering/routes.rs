@@ -33,7 +33,7 @@ impl Node {
         if !self.peering.routes.is_empty() {
             return Err(Error::Invalid("PEERING_ROUTES_ALREADY_CONFIGURED"));
         }
-        self.validate_peering_routes(&routes)?;
+        self.validate_peering_routes(&routes, None)?;
         self.peering.routes = routes;
         Ok(())
     }
@@ -43,12 +43,16 @@ impl Node {
         if self.peering.routes.is_empty() {
             return self.configure_peering_routes(vec![route]);
         }
-        self.validate_peering_routes(std::slice::from_ref(&route))?;
+        self.validate_peering_routes(std::slice::from_ref(&route), None)?;
         self.peering.routes.push(route);
         Ok(())
     }
 
-    fn validate_peering_routes(&self, routes: &[PeeringRoute]) -> Result<()> {
+    pub(super) fn validate_peering_routes(
+        &self,
+        routes: &[PeeringRoute],
+        candidate: Option<PeerContextId>,
+    ) -> Result<()> {
         super::validate_forwarding_mtu(
             self.transports.tun_mtu,
             self.session_engine.supports_fragmentation(),
@@ -70,7 +74,8 @@ impl Node {
             if route.context.bytes() == self.trust.network
                 || !contexts.insert(route.context)
                 || route.local_gateway == [0; 32]
-                || (route.local_gateway == self.id()) != self.has_peering_context(route.context)
+                || (route.local_gateway == self.id())
+                    != (candidate == Some(route.context) || self.has_peering_context(route.context))
                 || route.export_prefixes.is_empty()
                 || route.import_prefixes.is_empty()
             {

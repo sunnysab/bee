@@ -246,6 +246,10 @@ Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 
 
 跨网消息的 `instance` 为 SessionInstance 编码，`noise` 最多 1024 字节，`grant` 为 MemberGrant 编码，最多 512 字节；两者在编码层允许为空。无扩展时 PeeringSignal payload 长度为 219–1755 字节，PeeringAdmit 为 202–1738 字节。内容和授权验证由接收方执行；UDP 整帧限制另行适用。
 
+动态跨网握手依次发送 A→B `PeeringSignal(step=0)`、B→A `PeeringSignal(step=1)`、A→B `PeeringAdmit`、B→A `PeeringReady`、A→B `PeeringReady`。两端均需支持这五条消息。跨网 `PeeringReady` 复用 `0x02`，信封中的网络字段为 `PeerContextId`，必需 TLV `0x800a` 为 `receive_label:u16 || frame_budget:u16`，可选 TLV `0x8004` 声明分片能力。`handshake_id` 来自会话实例；`epoch` 由 Noise 握手摘要派生，区别于 `SessionInstance.epoch`。
+
+两端独立分配接收 Label。收到对端有效 READY 且本端 READY 已成功提交 UDP 后，才启用本地 Label，并按对端声明的 Label 发送 DATA。帧预算取双方较小值，分片能力取交集。同一次握手的重复消息沿用已签名的回复和原握手期限；READY 的摘要、epoch、Label、帧预算或能力发生变化时拒绝。
+
 Punch phase：0 中继请求、1 中继确认、2 直发探测、3 直发应答、4 中继最终请求（只提交原已计费的最后一次重复探测）。`id/generation/announcement/expires` 非零，1–4 个 27 字节 UDP Candidate，候选 ID 与 tuple 各自唯一；无扩展时 payload `44+27N` 字节。要求 `now < expires <= now+24`（墙上秒），不发通用 ACK。各 phase 的运行衔接见[邻接与候选](protocol.md#邻接候选与重绑定)。
 
 ## 自治拓扑与路由通告

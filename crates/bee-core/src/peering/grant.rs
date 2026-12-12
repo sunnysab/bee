@@ -102,6 +102,20 @@ impl MemberGrant {
         Ok(self)
     }
 
+    /// 校验已知本地凭据的签名和期限。对端凭据还须通过 `verify_for_network` 核对授权范围。
+    pub fn verify_signature_at(&self, wall: u64) -> Result<()> {
+        self.validate()?;
+        if !(self.not_before..self.expires).contains(&wall) {
+            return Err(Error::Invalid("PEERING_GRANT_EXPIRED"));
+        }
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&self.issuer)
+            .map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
+        if key.is_weak() {
+            return Err(Error::Invalid("BAD_PUBLIC_KEY"));
+        }
+        identity::verify_signature(&self.issuer, &self.signing_input(), &self.signature)
+    }
+
     pub fn node_id(&self) -> NodeId {
         identity::node_id(&self.subject)
     }
@@ -343,7 +357,6 @@ pub fn verify_for_network(
     expected: &GrantExpectation,
     wall: u64,
 ) -> Result<()> {
-    grant.validate()?;
     if grant.publisher != expected.publisher
         || grant.recipient != expected.recipient
         || grant.audience != expected.audience
@@ -356,15 +369,7 @@ pub fn verify_for_network(
     {
         return Err(Error::Invalid("PEERING_GRANT_UNTRUSTED"));
     }
-    if !(grant.not_before..grant.expires).contains(&wall) {
-        return Err(Error::Invalid("PEERING_GRANT_EXPIRED"));
-    }
-    let key = ed25519_dalek::VerifyingKey::from_bytes(&grant.issuer)
-        .map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
-    if key.is_weak() {
-        return Err(Error::Invalid("BAD_PUBLIC_KEY"));
-    }
-    identity::verify_signature(&grant.issuer, &grant.signing_input(), &grant.signature)
+    grant.verify_signature_at(wall)
 }
 
 #[cfg(test)]
