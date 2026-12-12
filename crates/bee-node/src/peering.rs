@@ -454,6 +454,8 @@ impl Node {
     }
 
     pub(crate) fn peering_dynamic_tick(&mut self, wall: u64, now: u64) -> Result<()> {
+        // 纯接收方在没有新握手和流量时也要回收过期会话和路由。
+        self.reap_dynamic_peering_sessions(wall, now);
         if self
             .peering
             .dynamic
@@ -466,17 +468,13 @@ impl Node {
             return Ok(());
         };
         if let Some(link) = initiator.session {
-            if let Some(entry) = self.peering.dynamic_sessions.get_mut(&link)
-                && wall < entry.credential_expires
-                && now < entry.expires_at_ms
-            {
+            if let Some(entry) = self.peering.dynamic_sessions.get_mut(&link) {
                 entry.last_active_ms = now;
                 self.peering.dynamic_initiator = Some(initiator);
                 return Ok(());
             }
             initiator.session = None;
             initiator.next_attempt_ms = now.saturating_add(1000);
-            self.reap_dynamic_peering_sessions(wall, now);
         }
         if initiator.attempt.is_some() {
             if now < initiator.attempt_deadline_ms {
@@ -621,16 +619,16 @@ impl Node {
     pub fn reap_dynamic_peering_sessions(&mut self, wall: u64, now: u64) {
         let labels = &mut self.path_runtime.paths.labels;
         let mut removed = Vec::new();
-        self.peering.dynamic_sessions.retain(|_, entry| {
+        self.peering.dynamic_sessions.retain(|link, entry| {
             let live = wall < entry.credential_expires && now < entry.expires_at_ms;
             if !live {
                 let _ = labels.revoke_ms(entry.local_label, now);
-                removed.push(entry.instance.link.remote_node);
+                removed.push(*link);
             }
             live
         });
-        for node in removed {
-            self.remove_dynamic_external_if_unused(node);
+        for link in removed {
+            self.release_dynamic_peering_link(link);
         }
     }
 
@@ -692,7 +690,7 @@ impl Node {
                 .paths
                 .labels
                 .revoke_ms(entry.local_label, entry.expires_at_ms);
-            self.remove_dynamic_external_if_unused(link.remote_node);
+            self.release_dynamic_peering_link(link);
             true
         } else {
             false
@@ -708,7 +706,17 @@ impl Node {
         Ok(())
     }
 
-    fn remove_dynamic_external_if_unused(&mut self, node: NodeId) {
+    fn release_dynamic_peering_link(&mut self, link: PeerLinkId) {
+        // 路由由同一上下文的链路和静态 peer 共享，普通成员经其他网关的映射独立保留。
+        #[cfg(target_os = "linux")]
+        if let Ok(context) = link.context()
+            && !self.has_peering_context(context)
+        {
+            self.peering
+                .routes
+                .retain(|route| route.context != context || route.local_gateway != link.local_node);
+        }
+        let node = link.remote_node;
         if !self
             .peering
             .dynamic_sessions
@@ -3128,7 +3136,7 @@ mod tests {
     }
 
     #[test]
-    fn peering_dynamic_poll_establishes_sessions() {
+    fn peering_dynamic_poll_installs_and_expires_routes_on_both_sides() {
         let dir = TempDir::new("bee-dynamic-poll");
         let (mut a, mut b, local, remote, _) = peering_dynamic_fixture(dir.path());
         a.peering.peers.clear();
@@ -3150,6 +3158,78 @@ mod tests {
         let first = a.peering.dynamic_sessions.values().next().unwrap();
         let second = b.peering.dynamic_sessions.values().next().unwrap();
         assert_eq!(first.session.data.hash, second.session.data.hash);
+        let expiry = first.credential_expires;
+        let deadline = second.expires_at_ms;
+        assert_eq!(a.peering_routes().len(), 1);
+        assert_eq!(b.peering_routes().len(), 1);
+
+        // 无后续流量时，发起方和纯接收方也应分别按两个时钟回收。
+        a.poll(expiry, 4).unwrap();
+        b.poll(WALL, deadline).unwrap();
+        for node in [&a, &b] {
+            assert!(node.peering.dynamic_sessions.is_empty());
+            assert!(node.peering_routes().is_empty());
+        }
+    }
+
+    #[test]
+    fn peering_dynamic_expiry_preserves_static_routes() {
+        let dir = TempDir::new("bee-dynamic-static-routes");
+        let (mut a, mut b, _) = peering_dynamic_registered(dir.path());
+        let context = b.peering_routes()[0].context;
+        assert!(a.peering.peers.contains_key(&context.bytes()));
+        a.configure_peering_routes(vec![PeeringRoute {
+            context,
+            local_gateway: a.id(),
+            export_prefixes: prefixes(),
+            import_prefixes: import_prefixes(),
+        }])
+        .unwrap();
+        a.reap_dynamic_peering_sessions(WALL + 200, 2);
+        assert!(a.peering.dynamic_sessions.is_empty());
+        assert_eq!(a.peering_routes()[0].context, context);
+
+        // 普通成员的静态映射没有本机 peer 或会话。
+        b.peering.peers.clear();
+        let member = PeerContextId::derive(([3; 32], [4; 32]), ([5; 32], [6; 32])).unwrap();
+        b.add_peering_route(PeeringRoute {
+            context: member,
+            local_gateway: [4; 32],
+            export_prefixes: vec![CidrPrefix::new([10, 1, 0, 0].into(), 24).unwrap()],
+            import_prefixes: vec![CidrPrefix::new([10, 2, 0, 0].into(), 24).unwrap()],
+        })
+        .unwrap();
+        b.reap_dynamic_peering_sessions(WALL + 200, 2);
+        assert_eq!(b.peering_routes().len(), 1);
+        assert_eq!(b.peering_routes()[0].context, member);
+    }
+
+    #[test]
+    fn peering_dynamic_expiry_waits_for_last_link_in_context() {
+        let dir = TempDir::new("bee-dynamic-shared-route");
+        let (mut a, mut b, _) = peering_dynamic_registered(dir.path());
+        b.peering.peers.clear();
+        let live = *b.peering.dynamic_sessions.keys().next().unwrap();
+        let context = live.context().unwrap();
+        // 模拟同一对节点以相反角色建立的另一条链路先到期。
+        let other = PeerLinkId {
+            local_role: live.remote_role,
+            remote_role: live.local_role,
+            ..live
+        };
+        let (_, mut expired) = a.peering.dynamic_sessions.pop_first().unwrap();
+        expired.instance.link = other;
+        expired.session.link = other;
+        expired.expires_at_ms = 2;
+        expired.local_label = 0; // 对端的 Label 不属于本机。
+        b.peering.dynamic_sessions.insert(other, expired);
+        b.reap_dynamic_peering_sessions(WALL, 2);
+        assert_eq!(b.peering.dynamic_sessions.len(), 1);
+        assert!(b.peering.dynamic_sessions.contains_key(&live));
+        b.peering_forwarding_session(context, WALL, 2).unwrap();
+        assert_eq!(b.peering_routes()[0].context, context);
+        b.reap_dynamic_peering_sessions(WALL + 200, 3);
+        assert!(b.peering_routes().is_empty());
     }
 
     #[test]
@@ -3216,9 +3296,12 @@ mod tests {
         );
         assert!(a.trust.external(&b_id).is_err());
         assert!(!a.trust.is_external(&b_id));
+        b.peering.peers.clear();
+        assert_eq!(b.peering_routes().len(), 1);
         assert!(b.close_dynamic_peering_session(
             b.peering.dynamic_sessions.keys().next().copied().unwrap()
         ));
+        assert!(b.peering_routes().is_empty());
         assert!(b.trust.external(&a_id).is_err());
         assert!(!b.trust.is_external(&a_id));
     }
