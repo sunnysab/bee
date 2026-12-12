@@ -1527,7 +1527,22 @@ async fn serve_config(
         }
         configure_member_peering(node, peering, &service_dir, host_start)?;
         if let Some(spec) = peering_dynamic {
-            node.configure_dynamic_peering_receiver(spec.grant, spec.expectation)?;
+            if spec.endpoints.is_empty() {
+                node.configure_dynamic_peering_receiver(
+                    spec.grant,
+                    spec.expectation,
+                    spec.export_prefixes,
+                    spec.import_prefixes,
+                )?;
+            } else {
+                node.configure_dynamic_peering_initiator(
+                    spec.grant,
+                    spec.expectation,
+                    spec.endpoints,
+                    spec.export_prefixes,
+                    spec.import_prefixes,
+                )?;
+            }
         }
         let guest_policy = guest.as_ref().and(host.as_ref()).cloned();
         let bridge = match host {

@@ -668,12 +668,26 @@ pub(super) struct PeeringMapping {
 pub(super) struct DynamicPeeringSpec {
     pub expectation: bee_core::peering::GrantExpectation,
     pub grant: bee_core::peering::MemberGrant,
+    /// 为空表示本机只接受对端发起；非空时本机周期性向这些地址发起。
+    pub endpoints: Vec<SocketAddr>,
+    pub export_prefixes: Vec<bee_core::routing::CidrPrefix>,
+    pub import_prefixes: Vec<bee_core::routing::CidrPrefix>,
 }
 
-fn dynamic_peering_config(field: Field<'_>, local_network: NetworkId) -> Result<DynamicPeeringSpec> {
+fn dynamic_peering_config(
+    field: Field<'_>,
+    local_network: NetworkId,
+) -> Result<DynamicPeeringSpec> {
     use bee_core::peering::{GrantExpectation, MemberGrant};
 
-    field.keys(&["remote_network", "expectation_file", "grant_file"])?;
+    field.keys(&[
+        "remote_network",
+        "expectation_file",
+        "grant_file",
+        "endpoints",
+        "export_prefixes",
+        "import_prefixes",
+    ])?;
     let remote_network = field.child("remote_network").decode::<32>()?;
     if remote_network == local_network {
         return Err(field.child("remote_network").error("PEERING_SAME_NETWORK"));
@@ -687,14 +701,76 @@ fn dynamic_peering_config(field: Field<'_>, local_network: NetworkId) -> Result<
     }
     let grant_field = field.child("grant_file");
     let grant_bytes = protected(Path::new(grant_field.text()?), 1024)?;
-    let grant = MemberGrant::decode(&grant_bytes)
-        .map_err(|_| grant_field.error("PEERING_BAD_GRANT"))?;
+    let grant =
+        MemberGrant::decode(&grant_bytes).map_err(|_| grant_field.error("PEERING_BAD_GRANT"))?;
     if grant.publisher != local_network || grant.recipient != remote_network {
         return Err(grant_field.error("PEERING_GRANT_DIRECTION"));
+    }
+    let endpoints = match field.optional("endpoints") {
+        Some(list) => list
+            .array(1..=crate::MAX_BIND_ADDRESSES)?
+            .into_iter()
+            .map(|item| {
+                let address = item.parse::<SocketAddr>()?;
+                if !bee_core::transport::is_unicast_target(address)
+                    || address.ip().to_canonical() != address.ip()
+                {
+                    return Err(item.invalid());
+                }
+                Ok(address)
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    if let Some(duplicate) = endpoints
+        .iter()
+        .enumerate()
+        .find(|(index, address)| endpoints[..*index].contains(address))
+        .map(|(_, address)| *address)
+    {
+        return Err(diagnostic(
+            "PEERING_ENDPOINT_COLLISION",
+            &duplicate.to_string(),
+        ));
+    }
+    let read_prefixes = |key| -> Result<Vec<bee_core::routing::CidrPrefix>> {
+        field
+            .child(key)
+            .array(1..=32)?
+            .into_iter()
+            .map(|item| {
+                let prefix = routing_prefix(&item)?;
+                if prefix.is_default()
+                    || !prefix.routable()
+                    || prefix.addr().to_canonical() != prefix.addr()
+                    || prefix.to_string() != item.text()?
+                {
+                    return Err(item.invalid());
+                }
+                Ok(prefix)
+            })
+            .collect()
+    };
+    let export_prefixes = read_prefixes("export_prefixes")?;
+    let import_prefixes = read_prefixes("import_prefixes")?;
+    // 每个族都要有对侧前缀，否则该族的路由装不上。
+    if [4u8, 6].into_iter().any(|family| {
+        let has = |list: &[bee_core::routing::CidrPrefix]| {
+            list.iter().any(|p| p.addr().is_ipv4() == (family == 4))
+        };
+        has(&export_prefixes) != has(&import_prefixes)
+    }) {
+        return Err(diagnostic(
+            "PEERING_PREFIX_FAMILY_MISMATCH",
+            "$.peering_dynamic",
+        ));
     }
     Ok(DynamicPeeringSpec {
         expectation,
         grant,
+        endpoints,
+        export_prefixes,
+        import_prefixes,
     })
 }
 
@@ -2201,6 +2277,8 @@ mod routing_tests {
             "remote_network": hex(&publisher),
             "expectation_file": expectation_file.to_str().unwrap(),
             "grant_file": grant_file.to_str().unwrap(),
+            "export_prefixes": ["10.91.0.0/24"],
+            "import_prefixes": ["10.92.0.0/24"],
         });
         let parsed = dynamic_peering_config(
             Field {
@@ -2218,6 +2296,8 @@ mod routing_tests {
             "remote_network": hex(&recipient),
             "expectation_file": expectation_file.to_str().unwrap(),
             "grant_file": grant_file.to_str().unwrap(),
+            "export_prefixes": ["10.91.0.0/24"],
+            "import_prefixes": ["10.92.0.0/24"],
         });
         assert!(
             dynamic_peering_config(
@@ -2233,6 +2313,8 @@ mod routing_tests {
         // 缺文件是配置错误，不是默认值。
         let missing = serde_json::json!({
             "remote_network": hex(&publisher),
+            "export_prefixes": ["10.91.0.0/24"],
+            "import_prefixes": ["10.92.0.0/24"],
         });
         assert!(
             dynamic_peering_config(

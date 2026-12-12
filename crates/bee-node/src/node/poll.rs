@@ -328,6 +328,11 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.peering_dynamic_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
         // 本机发布与过期清理；未配置路由时是一次常量检查。
         #[cfg(target_os = "linux")]
         if let Err(error) = self.routing_tick(wall, now) {
