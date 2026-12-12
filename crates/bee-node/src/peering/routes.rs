@@ -151,7 +151,7 @@ impl Node {
                 candidate.or_else(|| registered.filter(|_| !self.peering.peers.contains_key(&key)));
             route.check_prefixes(&mut prefixes, dynamic.is_some())?;
             if let Some(link) = dynamic {
-                self.check_direct_route(route, &link.local_grant)?;
+                self.check_direct_route(route, &link.local_grant, registered.is_none())?;
                 for &endpoint in &link.endpoints {
                     self.peering_endpoint(endpoint)?;
                     endpoints.insert(endpoint.ip().to_canonical());
@@ -186,7 +186,12 @@ impl Node {
         Ok(())
     }
 
-    fn check_direct_route(&self, route: &PeeringRoute, grant: &MemberGrant) -> Result<()> {
+    fn check_direct_route(
+        &self,
+        route: &PeeringRoute,
+        grant: &MemberGrant,
+        registering: bool,
+    ) -> Result<()> {
         route.check_export_grant(grant)?;
         // 启动时转发表尚未发布，直接按当前治理视图核对非 Guest 成员归属。
         let view = self
@@ -195,12 +200,24 @@ impl Node {
             .as_ref()
             .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
         let wall = view.wall_at(None);
-        if route
-            .export_prefixes
-            .iter()
-            .any(|p| view.addresses.member_owner_at(p.addr(), &view.state, wall) != Some(self.id()))
-        {
-            return Err(Error::Invalid("PEERING_EXPORT_NOT_LOCAL"));
+        for prefix in &route.export_prefixes {
+            let address = prefix.addr();
+            if view.addresses.member_owner_at(address, &view.state, wall) == Some(self.id()) {
+                continue;
+            }
+            // 重启时 IPAM 从治理记录重建静态保留地址。观察期只允许登记配置，
+            // 握手安装路由时必须重新核对已生效的唯一归属。
+            if !registering
+                || !view.addresses.entries().iter().any(|entry| {
+                    entry.address == address
+                        && entry.node == self.id()
+                        && entry.kind == bee_core::management::ClaimKind::Static
+                        && entry.phase == bee_core::ipam::Phase::Tentative
+                        && entry.valid_until > wall
+                })
+            {
+                return Err(Error::Invalid("PEERING_EXPORT_NOT_LOCAL"));
+            }
         }
         if let Some(entry) = self.peering.dynamic_session(route.context) {
             entry

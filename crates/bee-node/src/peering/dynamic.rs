@@ -2103,6 +2103,49 @@ mod tests {
     }
 
     #[test]
+    fn static_reservation_can_register_during_ipam_observation_but_cannot_publish() {
+        let dir = TempDir::new("bee-direct-ipam");
+        let (mut side, _, _) = dynamic_pair(dir.path(), WALL + 300);
+        let owner = side.node.id();
+        let view = side.node.access_gate.management_view.as_mut().unwrap();
+        let stored = view.addresses.encode_store().unwrap();
+        view.addresses = Arc::new(
+            bee_core::ipam::State::decode_store(
+                &stored,
+                &view.state,
+                owner,
+                view.addresses.realm(),
+                WALL,
+                0,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            view.addresses.entries()[0].phase,
+            bee_core::ipam::Phase::Tentative
+        );
+        let context = side
+            .node
+            .register_dynamic_link(link_config(&side, vec![]))
+            .unwrap();
+        assert!(matches!(
+            side.node.dynamic_candidate_route(context.bytes()),
+            Err(Error::Invalid("PEERING_EXPORT_NOT_LOCAL"))
+        ));
+        assert!(side.node.peering_routes().is_empty());
+        let view = side.node.access_gate.management_view.as_mut().unwrap();
+        Arc::make_mut(&mut view.addresses)
+            .tick(&view.state, WALL, bee_core::ipam::OBSERVE_MS)
+            .unwrap();
+        assert!(
+            side.node
+                .dynamic_candidate_route(context.bytes())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
     fn registration_rejects_equal_grant_purposes() {
         let dir = TempDir::new("bee-dynamic-purpose");
         let (a, b, _) = dynamic_pair(dir.path(), WALL + 300);
