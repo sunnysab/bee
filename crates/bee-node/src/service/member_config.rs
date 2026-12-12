@@ -711,6 +711,7 @@ pub(super) struct DynamicPeeringSpec {
     pub observations: bee_core::management::PeeringObservationStore,
     pub expectation: bee_core::peering::GrantExpectation,
     pub grant: bee_core::peering::MemberGrant,
+    pub grant_file: PathBuf,
     pub renewal: Option<(NodeId, LocalGrantDelegation)>,
     /// 已知的对端可达地址。链路角色由凭据方向决定。
     pub endpoints: Vec<SocketAddr>,
@@ -779,7 +780,8 @@ fn dynamic_peering_config(
         MAX_PEERING_OBSERVATIONS_BYTES,
     )?)?;
     let grant_field = field.child("grant_file");
-    let grant_bytes = protected(Path::new(grant_field.text()?), 1024)?;
+    let grant_file = PathBuf::from(grant_field.text()?);
+    let grant_bytes = protected(&grant_file, 1024)?;
     let grant =
         MemberGrant::decode(&grant_bytes).map_err(|_| grant_field.error("PEERING_BAD_GRANT"))?;
     if grant.publisher != local_network || grant.recipient != remote_network {
@@ -858,6 +860,7 @@ fn dynamic_peering_config(
         observations,
         expectation,
         grant,
+        grant_file,
         endpoints,
         export_prefixes,
         import_prefixes,

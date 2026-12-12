@@ -191,33 +191,31 @@ impl Bridge {
         clock @ (wall, now): (u64, u64),
     ) -> Result<()> {
         check_len(&received.packet, node.transports.tun_mtu)?;
-        let context = match received.scope {
-            SessionScope::Peering(context) => context,
-            SessionScope::Dynamic(link) => link.context()?,
-            SessionScope::Member(_) => {
-                return Err(Error::Invalid("PEERING_WRONG_SCOPE"));
-            }
-        };
         let ip = PacketView::parse(&received.packet)?;
         let source = ip.source();
         let destination = ip.destination();
-        let (epoch, expires, remote) = node.peering_forwarding_session(context, wall, now)?;
+        let (context, (epoch, expires, remote), grant) = match received.scope {
+            SessionScope::Peering(context) => {
+                let forwarding = node.peering_forwarding_session(context, wall, now)?;
+                if forwarding.0 != received.epoch {
+                    return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
+                }
+                (context, forwarding, None)
+            }
+            SessionScope::Dynamic(link) => {
+                let ingress = node.dynamic_ingress_session(link, received.epoch, clock)?;
+                (link.context()?, ingress.forwarding, Some(ingress.grant))
+            }
+            SessionScope::Member(_) => return Err(Error::Invalid("PEERING_WRONG_SCOPE")),
+        };
         if remote != received.peer || remote != received.ingress {
             return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
         }
-        match received.scope {
-            SessionScope::Dynamic(link) => {
-                let grant = node
-                    .peering_dynamic_grant(context, link, epoch, received.epoch, clock)
-                    .ok_or(Error::Invalid("PEERING_WRONG_ORIGIN"))?;
-                if grant.node_id() != link.remote_node
-                    || !grant.addresses.iter().any(|entry| entry.address == source)
-                {
-                    return Err(Error::Invalid("PEERING_SOURCE_NOT_GRANTED"));
-                }
-            }
-            _ if epoch != received.epoch => return Err(Error::Invalid("PEERING_WRONG_ORIGIN")),
-            _ => {}
+        if let Some(grant) = grant
+            && (grant.node_id() != remote
+                || !grant.addresses.iter().any(|entry| entry.address == source))
+        {
+            return Err(Error::Invalid("PEERING_SOURCE_NOT_GRANTED"));
         }
         let route = node
             .peering_import(source)

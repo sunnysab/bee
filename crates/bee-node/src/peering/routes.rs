@@ -186,7 +186,7 @@ impl Node {
         Ok(())
     }
 
-    fn check_direct_route(
+    pub(super) fn check_direct_route(
         &self,
         route: &PeeringRoute,
         grant: &MemberGrant,

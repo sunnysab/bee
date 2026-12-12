@@ -1316,6 +1316,42 @@ fn configure_member_peering(
     node.configure_peering_routes(routes)
 }
 
+// 手签链路只接受同一委派、主体、Ticket 和地址租约的续期。自动签发链路不读此文件。
+pub(crate) fn refresh_grant_file(
+    node: &mut Node,
+    context: bee_core::PeerContextId,
+    file: &Path,
+    wall: u64,
+) -> Result<()> {
+    use bee_core::peering::{MEMBER_GRANT_MAX_BYTES, MemberGrant};
+    let Some(link) = node.peering.dynamic_links.get(&context.bytes()) else {
+        return Ok(());
+    };
+    let current = &link.local_grant;
+    if current.expires > wall.saturating_add(60) {
+        return Ok(());
+    }
+    let grant = MemberGrant::decode(&crate::fs::read_protected(file, MEMBER_GRANT_MAX_BYTES)?)?;
+    if grant == *current {
+        return Ok(());
+    }
+    if grant.sequence <= current.sequence || grant.expires <= current.expires {
+        return Err(Error::Invalid("PEERING_STALE_GRANT"));
+    }
+    let expected = MemberGrant {
+        sequence: grant.sequence,
+        not_before: grant.not_before,
+        expires: grant.expires,
+        signature: grant.signature,
+        ..current.clone()
+    };
+    if grant != expected {
+        return Err(Error::Invalid("PEERING_GRANT_UNTRUSTED"));
+    }
+    grant.verify_signature_at(wall)?;
+    node.replace_local_peering_grant(context, grant)
+}
+
 pub(super) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
     let routes = node.peering_routes();
     json!({
@@ -1526,6 +1562,7 @@ async fn serve_config(
     let service_dir = directory.join("service");
     node.enable_service_plane(&service_dir, initialize, initial, 0)?;
     let mut last_host_mtu = None;
+    let mut grant_files = Vec::new();
     let (mut bridge, mut guest) = open_initialized_service(&mut node, &directory, initialize, guest_bind, initialized, |node, guest| {
         for (ticket, endpoints) in bootstraps {
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
@@ -1548,11 +1585,13 @@ async fn serve_config(
                 export_prefixes: spec.export_prefixes,
                 import_prefixes: spec.import_prefixes,
             });
-            renewals.push(spec.renewal);
+            renewals.push((spec.renewal, spec.grant_file));
         }
-        for (context, renewal) in node.register_dynamic_links(links)?.into_iter().zip(renewals) {
+        for (context, (renewal, file)) in node.register_dynamic_links(links)?.into_iter().zip(renewals) {
             if let Some((authority, delegation)) = renewal {
                 node.enable_link_grant_renewal(context, authority, delegation, initial)?;
+            } else {
+                grant_files.push((context, file));
             }
         }
         let guest_policy = guest.as_ref().and(host.as_ref()).cloned();
@@ -1632,6 +1671,7 @@ async fn serve_config(
     let mut udp_buffer = Box::new([0; 65536]);
     let mut next_proxy_refresh = 0;
     let mut next_bind_refresh = 0;
+    let mut next_grant_refresh = 0;
     let mut stop = false;
     let mut transport = match tcp_config {
         None => None,
@@ -1664,6 +1704,14 @@ async fn serve_config(
             retiring.reap(false).await?;
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
+            if now >= next_grant_refresh && !grant_files.is_empty() {
+                next_grant_refresh = now.saturating_add(5_000);
+                for (context, file) in &grant_files {
+                    if let Err(error) = refresh_grant_file(&mut node, *context, file, wall) {
+                        node.record_drop(error);
+                    }
+                }
+            }
             if now >= next_bind_refresh && (host_mode || bind_interfaces.iter().any(Option::is_some)) {
                 next_bind_refresh = now.saturating_add(1_000);
                 let current = crate::bind::discover();

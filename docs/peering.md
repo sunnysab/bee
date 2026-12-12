@@ -101,7 +101,9 @@ bee peering observation "${observe[@]}"
 
 `--initialize` 仅用于首次新建观察文件。后续观察省略它，缺失、损坏或权限不符的文件会报错。同版本异文会持久化暂停并返回 `PEERING_VERSION_CONFLICT`。批准引用完整声明作为范围上限，转发仍受本地前缀限制。更新批准时加 `--expected-op`，值取自观察结果的 `expected_op`。已批准的声明更新后，旧权限会被拒绝；治理确认更高版本的批准后，显式执行 `bee peering observation "${observe[@]}" --clear-denial` 解除拒绝。该操作会核验拒绝时记录的治理操作、代次、版本和摘要。确认 `permitted` 为 `true` 后，将对端声明和观察文件分发给本侧转发成员。若提交后等待时出错，用错误中给出的 `OpId` 执行 `bee admin governance op-status OP_ID --socket "$ADMIN" --admin-key "$KEY"` 核实提交结果。
 
-本侧 `grant` 使用 `--declaration "$local_digest" --purpose "$SEND"` 和本侧设备公钥，`expectation` 使用 `--declaration "$REMOTE_DIGEST" --purpose "$RECV"` 和对端设备公钥；各自的代次、版本和签发者均与对应声明一致。`grant` 的有效期最多 300 秒。未配置自动续签时，凭据过期后需要更新文件并重启成员。签发者私钥保留在签发端。
+本侧 `grant` 使用 `--declaration "$local_digest" --purpose "$SEND"` 和本侧设备公钥，`expectation` 使用 `--declaration "$REMOTE_DIGEST" --purpose "$RECV"` 和对端设备公钥；各自的代次、版本和签发者均与对应声明一致。`grant` 的有效期最多 300 秒。签发者私钥保留在签发端。
+
+未配置 `renewal` 时，成员在本机凭据剩余 60 秒起每 5 秒重读 `grant_file`。手工续签时，在签发端核对授权和地址租约，使用更大的 `--sequence` 签发到期时间更晚的凭据。先更新接收方，再更新发起方：在同目录写入 `0600` 的新文件，用 `mv -T` 原子替换 `grant_file`，保持原属主。除序号、生效时间、到期时间和签名外，其余字段须与当前凭据一致。读取或校验失败时，原凭据仍按原期限生效。变更委派、Ticket 修订号或地址租约时，重新核对材料并重启成员。
 
 成员在启动时读取委派及观察记录，在握手和数据转发时复核本地批准。缺少委派字段返回 `PEERING_DELEGATION_REQUIRED`，签发者未获委派返回 `PEERING_ISSUER_NOT_DELEGATED`，签名无效返回 `BAD_SIGNATURE`，本地批准与观察记录不符或已拒绝返回 `PEERING_APPROVAL_REQUIRED`。每侧会话最晚在双方 grant 和该侧验证的对端声明三者中最早的期限结束。对端缩权或撤销由治理侧验签并更新观察记录，再重启成员加载；成员不自动订阅对端撤销通告。
 
@@ -144,7 +146,13 @@ declaration_file = "/var/lib/bee/peering/local-declaration"
 observations_file = "/var/lib/bee/peering/local-observations"
 ```
 
-申请方须与签发服务建立已认证的本网直邻连接；同机时直接调用签发函数。Ticket 和治理成员均须有 `data`、`relay` 权限。只签发一个在声明范围内、已物化的本网静态保留 IPv4 地址，按地址升序选择；动态地址和 Guest 地址不符合占用条件。凭据有效期受 Ticket、成员、地址、声明和 300 秒上限共同约束。剩余 60 秒时申请新凭据，失败后每 5 秒重试。签发与安装时重新读取本网观察文件并验证当前批准。新凭据仅用于后续握手，已有会话仍按原期限结束。验证时保持声明和 Ticket 有效，观察超过 300 秒后新会话的应用往返。
+申请方须与签发服务建立已认证的本网直邻连接；同机时直接调用签发函数。Ticket 和治理成员均须有 `data`、`relay` 权限。只签发一个在声明范围内、已物化的本网静态保留 IPv4 地址，按地址升序选择；动态地址和 Guest 地址不符合占用条件。凭据有效期受 Ticket、成员、地址、声明和 300 秒上限共同约束。剩余 60 秒时申请新凭据，失败后每 5 秒重试。签发与安装时重新读取本网观察文件并验证当前批准。启用自动续签后，`grant_file` 只用于启动。
+
+## 会话替换
+
+发起方安装新凭据后，使用已认证的对端地址发起替换握手。若对端凭据先到期，发起方也会在到期前 10 秒尝试重新握手。准备期间继续使用原会话。完成双方 READY 后，发送切到新会话，上一代仅接收数据，最多保留 10 秒，并受原凭据和会话期限限制。每个数据报按解密它的那一代凭据核对来源。再次切换时，立即回收更早的一代。
+
+验证时保持声明和 Ticket 有效，在两端持续 `ping` 对端成员地址，覆盖续签前后和旧凭据到期时刻。接收窗口只覆盖在途数据；READY 丢失或乱序、网络延迟超过窗口和 NAT 映射失效仍可能丢包。已建立的 TCP 连接可能因会话授权变化而中断。
 
 ## 限制
 

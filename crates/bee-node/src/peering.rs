@@ -1,10 +1,10 @@
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 use bee_core::{
-    Error, NodeId, PathId, PeerContextId, Result, SessionScope,
+    EpochId, Error, NodeId, PathId, PeerContextId, Result, SessionScope,
     control::{Payload, SessionMode},
     label::Binding,
     membership::{TICKET_LEN, Ticket},
-    peering::{MemberGrant, PeerLinkId, PeeringTrust, VerifiedGateway, VerifiedPeeringControl},
+    peering::{PeeringTrust, VerifiedGateway, VerifiedPeeringControl},
     routing::CidrPrefix,
     session::{E2ePayload, PeeringHandshake, PeeringSession, REKEY_SECS, Session},
 };
@@ -23,6 +23,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(target_os = "linux")]
+pub(crate) type ForwardingSession = (EpochId, u64, NodeId);
+
 const RETRY_MS: u64 = 500;
 const FRAME_BUDGET: u16 = DATA_FRAME_MIN as u16;
 
@@ -39,7 +42,7 @@ mod routes;
 pub(crate) use routes::member_prefix;
 
 /// 本机静态批准的跨网地址范围；仅本网指定网关建立对应的 peering 会话。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeeringRoute {
     pub context: PeerContextId,
     pub local_gateway: NodeId,
@@ -499,18 +502,14 @@ impl Node {
         context: PeerContextId,
         wall: u64,
         now: u64,
-    ) -> Result<(bee_core::EpochId, u64, bee_core::NodeId)> {
+    ) -> Result<ForwardingSession> {
         let Some(peer) = self.peering.peers.get(&context.bytes()) else {
             let entry = self
                 .peering
                 .dynamic_session(context)
                 .filter(|entry| self.live_dynamic_forwarding(entry, wall, now))
                 .ok_or(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))?;
-            return Ok((
-                entry.instance.epoch,
-                entry.credential_expires,
-                entry.instance.link.remote_node,
-            ));
+            return Ok(entry.forwarding());
         };
         let (ticket, local_deadline) = self.live_local_peering(wall, now)?;
         let channel = peer
@@ -548,29 +547,6 @@ impl Node {
         ))
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn peering_dynamic_grant(
-        &self,
-        context: PeerContextId,
-        link: PeerLinkId,
-        instance_epoch: bee_core::EpochId,
-        data_epoch: bee_core::EpochId,
-        (wall, now): (u64, u64),
-    ) -> Option<&MemberGrant> {
-        if self.peering.peers.contains_key(&context.bytes()) {
-            return None;
-        }
-        let entry = self
-            .peering
-            .dynamic_session(context)
-            .filter(|entry| entry.instance.link == link)?;
-        // DATA 使用 Noise 握手摘要派生的 epoch，会话实例则使用握手首帧声明的 epoch。
-        (entry.instance.epoch == instance_epoch
-            && entry.session.data.epoch == data_epoch
-            && self.live_dynamic_forwarding(entry, wall, now))
-        .then_some(&entry.session.grant)
-    }
-
     pub fn receive_peering_ip(&mut self, wall: u64, now: u64) -> Option<Received> {
         while let Some(packet) = self.peering.inbox.pop_front() {
             let valid = match packet.scope {
@@ -581,18 +557,12 @@ impl Node {
                             .as_ref()
                             .is_some_and(|c| c.keys.data.epoch == packet.epoch)
                 }
-                SessionScope::Dynamic(link) => link
-                    .context()
-                    .ok()
-                    .and_then(|context| self.peering.dynamic_session(context))
-                    .is_some_and(|entry| {
-                        entry.instance.link == link
-                            && entry.trust.check_approval(self).is_ok()
-                            && wall < entry.credential_expires
-                            && now < entry.expires_at_ms
-                            && entry.session.data.epoch == packet.epoch
-                            && link.remote_node == packet.peer
-                    }),
+                SessionScope::Dynamic(link) => {
+                    link.remote_node == packet.peer
+                        && self
+                            .dynamic_ingress_channel(link, packet.epoch, (wall, now))
+                            .is_ok()
+                }
                 SessionScope::Member(_) => false,
             };
             if valid {
@@ -802,7 +772,14 @@ impl Node {
                 && let Ok(binding) = self.path_runtime.paths.labels.get(label)
                 && let SessionScope::Dynamic(link) = binding.scope
             {
-                return Some(self.dynamic_peering_data(link, arrival, local, bytes, wall, now));
+                return Some(self.dynamic_peering_data(
+                    link,
+                    label,
+                    arrival,
+                    local,
+                    bytes,
+                    (wall, now),
+                ));
             }
         }
         if self.peering.peers.is_empty() {
@@ -1265,15 +1242,25 @@ impl Node {
     }
 
     fn retire_peering_channel(&mut self, context: PeerContextId, channel: &Channel, now: u64) {
-        let _ = self
-            .path_runtime
-            .paths
-            .labels
-            .revoke_ms(channel.local_label, now);
-        let scope = SessionScope::Peering(context);
-        let epoch = channel.keys.data.epoch;
-        self.reassembler
-            .remove_epoch(scope, channel.keys.gateway.peer(), epoch);
+        self.retire_peering_epoch(
+            SessionScope::Peering(context),
+            channel.keys.gateway.peer(),
+            channel.keys.data.epoch,
+            channel.local_label,
+            now,
+        );
+    }
+
+    fn retire_peering_epoch(
+        &mut self,
+        scope: SessionScope,
+        peer: NodeId,
+        epoch: EpochId,
+        label: u16,
+        now: u64,
+    ) {
+        let _ = self.path_runtime.paths.labels.revoke_ms(label, now);
+        self.reassembler.remove_epoch(scope, peer, epoch);
         self.peering
             .inbox
             .retain(|p| p.scope != scope || p.epoch != epoch);
@@ -1323,6 +1310,9 @@ impl Node {
 
     pub(crate) fn close_peering(&mut self, now: u64) {
         let state = std::mem::take(&mut self.peering);
+        for link in state.dynamic_links.into_values() {
+            self.close_dynamic_link(link, now);
+        }
         for peer in state.peers.into_values() {
             let context = peer.config.trust.context();
             if let Some(active) = peer.active {
