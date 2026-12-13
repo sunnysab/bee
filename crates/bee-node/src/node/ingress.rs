@@ -80,12 +80,7 @@ impl Node {
             socket: socket_index,
             tcp: control_limit == bee_wire::envelope::STREAM_MAX,
         };
-        let local = self
-            .transports
-            .sockets
-            .get(socket_index)
-            .ok_or(Error::Invalid("NO_SOCKET"))?
-            .local_addr()?;
+        let local = self.transports.udp_local(socket_index)?;
         if local.is_ipv6() != address.is_ipv6() {
             return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
         }

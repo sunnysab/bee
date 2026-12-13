@@ -419,11 +419,7 @@ impl Node {
             (edge.carrier.local_addr()?, edge.carrier.peer_addr()?)
         } else {
             (
-                self.transports
-                    .sockets
-                    .get(endpoint.socket)
-                    .ok_or(Error::Invalid("NO_SOCKET"))?
-                    .local_addr()?,
+                self.transports.udp_local(endpoint.socket)?,
                 endpoint.address,
             )
         };

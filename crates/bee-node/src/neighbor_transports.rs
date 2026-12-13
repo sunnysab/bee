@@ -308,6 +308,7 @@ pub(super) struct NeighborTransports {
     pub(super) tun_mtu: usize,
     pub(super) neighbors: BTreeMap<NodeId, Neighbor>,
     pub(super) sockets: Vec<runtime::Io<UdpSocket>>,
+    bound_addrs: Vec<Option<(u64, SocketAddr)>>,
     /// 每个真实 UDP socket 是否已成功启用禁止分片的探测配置。
     pub(super) pmtu_socket_ready: Vec<Option<u64>>,
     pub(super) tcp: BTreeMap<(usize, SocketAddr), tcp::Edge>,
@@ -354,6 +355,10 @@ impl NeighborTransports {
             } else {
                 (0..sockets.len()).collect()
             },
+            bound_addrs: sockets
+                .iter()
+                .map(|s| s.local_addr().ok().map(|addr| (s.generation(), addr)))
+                .collect(),
             sockets,
             pmtu_socket_ready,
             tcp: BTreeMap::new(),
@@ -373,6 +378,17 @@ impl NeighborTransports {
             next_transport: 1,
         }
     }
+
+    // Mesh UDP 只用 send_to/recv_from，绑定地址在同一描述符上保持不变。
+    // 更换 socket 后读取新地址；permit 对内核绑定的实时复核仍由 native 单独执行。
+    pub(super) fn udp_local(&self, index: usize) -> Result<SocketAddr> {
+        let socket = self.sockets.get(index).ok_or(Error::Invalid("NO_SOCKET"))?;
+        match self.bound_addrs.get(index) {
+            Some(Some((generation, addr))) if *generation == socket.generation() => Ok(*addr),
+            _ => Ok(socket.local_addr()?),
+        }
+    }
+
     pub(super) fn pmtu_platform_ready(&self, socket: usize) -> bool {
         self.sockets.get(socket).is_some_and(|current| {
             self.pmtu_socket_ready.get(socket).copied().flatten() == Some(current.generation())
@@ -800,11 +816,7 @@ impl NeighborTransports {
             .neighbors
             .get(&peer)
             .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        let local = self
-            .sockets
-            .get(endpoint.socket)
-            .ok_or(Error::Invalid("NO_SOCKET"))?
-            .local_addr()?;
+        let local = self.udp_local(endpoint.socket)?;
         if local.is_ipv6() != endpoint.address.is_ipv6() {
             return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
         }

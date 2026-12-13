@@ -233,12 +233,7 @@ impl Node {
         {
             return Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"));
         }
-        let socket = self
-            .transports
-            .sockets
-            .get(endpoint.socket)
-            .ok_or(Error::Invalid("NO_SOCKET"))?;
-        if socket.local_addr()?.is_ipv6() != address.is_ipv6() {
+        if self.transports.udp_local(endpoint.socket)?.is_ipv6() != address.is_ipv6() {
             return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
         }
         let is_tcp = endpoint.tcp;

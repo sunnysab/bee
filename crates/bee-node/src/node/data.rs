@@ -482,13 +482,7 @@ impl Node {
                         if packet.peer == packet.ingress { 1 } else { 2 },
                     )
                     .and_then(|()| {
-                        let ipv6 = node
-                            .transports
-                            .sockets
-                            .get(packet.socket)
-                            .ok_or(Error::Invalid("NO_SOCKET"))?
-                            .local_addr()?
-                            .is_ipv6();
+                        let ipv6 = node.transports.udp_local(packet.socket)?.is_ipv6();
                         node.path_runtime.check_policy_family(packet.peer, ipv6)
                     });
                 if let Err(error) = allowed {

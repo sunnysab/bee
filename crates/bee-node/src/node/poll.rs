@@ -668,7 +668,7 @@ impl Node {
         }
         let (n, remote) = result?;
         if self.native_io.native.is_none() {
-            let local = self.transports.sockets[index].local_addr()?;
+            let local = self.transports.udp_local(index)?;
             if let Err(error) = self.native_io.check_received_udp(local, remote, n) {
                 self.check_native()?;
                 return Err(error);
