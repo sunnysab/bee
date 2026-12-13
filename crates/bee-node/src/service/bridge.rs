@@ -911,7 +911,8 @@ impl Bridge {
             if self.host.is_some() {
                 self.read_tun(node, &local, &addresses, (wall, now))?;
             }
-            for _ in 0..32 {
+            // 单个 UDP socket 满批接收时，同一轮也能交付这些 Peering 包，避免积压占满收件队列。
+            for _ in 0..Node::UDP_RECEIVE_BATCH {
                 let Some(received) = node.receive_peering_ip(wall, now) else {
                     break;
                 };

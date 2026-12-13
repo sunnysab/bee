@@ -2,6 +2,8 @@ use super::Node;
 use crate::*;
 
 impl Node {
+    pub(crate) const UDP_RECEIVE_BATCH: usize = 128;
+
     fn poll_pmtud(&mut self, now: u64) -> Result<()> {
         let mut paths = Vec::new();
         for &peer in self.transports.neighbors.keys() {
@@ -276,7 +278,7 @@ impl Node {
             self.transports.sockets.len()
         } {
             self.drain_udp_errors(socket_index, now, None);
-            for _ in 0..128 {
+            for _ in 0..Self::UDP_RECEIVE_BATCH {
                 let (n, address) = match self.recv_udp_checked(socket_index, buffer) {
                     Ok(v) => v,
                     Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
