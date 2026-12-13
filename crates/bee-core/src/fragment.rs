@@ -149,12 +149,27 @@ impl Reassembler {
             None => {
                 // Every bound and quota is checked before the buffer exists.
                 let total = usize::from(fragment.total);
-                if self.groups.len() >= MAX_GROUPS || self.reserved() + total > MAX_RESERVED {
+                let (groups, reserved) = self.source_usage(scope, source);
+                // 同一 Epoch 内 FragmentID 是整包的首个 Counter。满额时允许新包
+                // 替换最早的未完成组，避免缺片阻塞后续重传直到 5 秒期限结束。
+                let victim = if groups >= MAX_SOURCE_GROUPS {
+                    self.groups.range((scope, source, epoch, 0)..key).next()
+                } else {
+                    None
+                };
+                let released = victim.map_or(0, |(_, group)| usize::from(group.total));
+                if (self.groups.len() >= MAX_GROUPS && victim.is_none())
+                    || self.reserved() - released + total > MAX_RESERVED
+                {
                     return Err(Error::Invalid("FRAGMENT_GLOBAL_LIMIT"));
                 }
-                let (groups, reserved) = self.source_usage(scope, source);
-                if groups >= MAX_SOURCE_GROUPS || reserved + total > MAX_SOURCE_RESERVED {
+                if (groups >= MAX_SOURCE_GROUPS && victim.is_none())
+                    || reserved - released + total > MAX_SOURCE_RESERVED
+                {
                     return Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"));
+                }
+                if let Some((&old, _)) = victim {
+                    self.groups.remove(&old);
                 }
                 self.groups.insert(
                     key,
@@ -469,14 +484,63 @@ mod tests {
         ));
 
         let mut r = Reassembler::default();
-        for id in 0..4 {
+        for id in 1..=4 {
             assert!(feed(&mut r, slice(&p, id, 0, 20)).is_none());
         }
         assert!(matches!(
-            feed_result(&mut r, slice(&p, 4, 0, 20)),
+            feed_result(&mut r, slice(&p, 0, 0, 20)),
             Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"))
         ));
         assert_eq!(r.resources().0, 4);
+    }
+
+    #[test]
+    fn missing_fragments_do_not_block_new_packets_until_expiry() {
+        let mut r = Reassembler::default();
+        let p = packet(1408);
+        // 缺片可能来自任一端，后续 TCP 重传使用新的 Counter 区间。
+        for id in [10, 12, 14, 16] {
+            assert!(feed(&mut r, slice(&p, id, 1144, 264)).is_none());
+        }
+        assert!(feed(&mut r, slice(&p, 18, 0, 1144)).is_none());
+        assert_eq!(r.resources(), (4, 4 * p.len()));
+        // 最早的组已被替换；迟到的片不能再挤掉更新的组。
+        assert!(matches!(
+            feed_result(&mut r, slice(&p, 10, 0, 1144)),
+            Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"))
+        ));
+        assert_eq!(feed(&mut r, slice(&p, 18, 1144, 264)), Some(p.clone()));
+        for id in [12, 14, 16] {
+            assert_eq!(feed(&mut r, slice(&p, id, 0, 1144)).as_ref(), Some(&p));
+        }
+        assert_eq!(r.resources(), (0, 0));
+    }
+
+    #[test]
+    fn rejected_replacements_keep_pending_groups() {
+        let mut r = Reassembler::default();
+        let p = packet(40);
+        for id in 0..4 {
+            assert!(feed(&mut r, slice(&p, id, 0, 20)).is_none());
+        }
+        // 不同 Epoch 的 Counter 不可比较；替换也须满足剩余字节配额。
+        assert!(matches!(
+            r.insert(PEER, [3; 16], slice(&p, 4, 0, 20), 0),
+            Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"))
+        ));
+        assert!(matches!(
+            feed_result(&mut r, frag(4, 65_535, 0, &[0])),
+            Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"))
+        ));
+        for source in 2..=5 {
+            assert!(put(&mut r, peer(source), EPOCH, frag(0, 65_496, 0, &[0]), 0).is_none());
+        }
+        assert_eq!(r.resources().1, MAX_RESERVED);
+        assert!(matches!(
+            feed_result(&mut r, frag(4, 41, 0, &[0])),
+            Err(Error::Invalid("FRAGMENT_GLOBAL_LIMIT"))
+        ));
+        assert_eq!(feed(&mut r, slice(&p, 0, 20, 20)), Some(p));
     }
 
     #[test]
