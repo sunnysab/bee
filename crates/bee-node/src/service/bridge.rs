@@ -411,6 +411,7 @@ impl Drop for HostCheck {
 struct HostIo {
     routes: crate::management::routes::Routes,
     tun: Tun,
+    send_cpu: crate::native::SendCpu,
     endpoints: BTreeSet<IpAddr>,
     next_check: u64,
     check: Option<HostCheck>,
@@ -436,6 +437,7 @@ impl Bridge {
             host: Some(HostIo {
                 routes,
                 tun,
+                send_cpu: Default::default(),
                 endpoints: BTreeSet::new(),
                 next_check: 0,
                 check: None,
@@ -1058,7 +1060,9 @@ impl Bridge {
             && batch.iter().map(|(_, _, p)| p.len()).sum::<usize>()
                 >= crate::crypto::MIN_BATCH_BYTES
         {
-            for result in node.send_mesh_batch(batch, now)? {
+            let host = self.host.as_mut().expect("host mode");
+            let results = host.send_cpu.submit(|| node.send_mesh_batch(batch, now))?;
+            for result in results {
                 self.note_member_send(node, result);
             }
         } else {
