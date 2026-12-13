@@ -20,7 +20,7 @@ impl Workers {
     pub(crate) fn new() -> Result<Self> {
         let count = thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(4);
+            .min(6);
         let mut pool = Self::default();
         for index in 1..count {
             let (sender, receiver) = mpsc::sync_channel::<Work>(1);
@@ -52,11 +52,8 @@ impl Workers {
     ) -> Result<impl Iterator<Item = Result<U>> + use<T, U>> {
         let count = jobs.len();
         let lanes = self.0.len().min(count / 4);
-        let local = if lanes == 0 {
-            count
-        } else {
-            count / (lanes + 1)
-        };
+        // 提交线程连续运行，先处理约四分之一批；让刚被唤醒的线程承担较短的段。
+        let local = count / (lanes + 1).min(4);
         let first: Vec<_> = jobs.take(local).collect();
         let mut pending = Vec::with_capacity(lanes);
         for (index, lane) in self.0.iter().take(lanes).enumerate() {
