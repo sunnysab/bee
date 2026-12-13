@@ -46,6 +46,7 @@ impl Managed {
         }
     }
 }
+#[derive(Clone, Copy)]
 struct MeshSend {
     peer: NodeId,
     flow: FlowKey,
@@ -831,8 +832,28 @@ impl Node {
         self.native_operation(|node| {
             let workers = std::sync::Arc::clone(&node.crypto);
             let mut results = Vec::with_capacity(packets.len());
+            // map 在首个投送结果提交前按序取完输入。连续同流的 UDP 包共享同一次选路，
+            // 绑定时间相同，期间没有端点撤销、路径切换或重选。授权、分片和计数仍逐包执行。
+            let mut sticky: Option<MeshSend> = None;
             let mut jobs = packets.drain(..).map(|(peer, flow, packet)| {
-                let send = node.select_mesh(peer, flow, &packet, now)?;
+                let send = if let Some(last) =
+                    sticky.take().filter(|s| s.peer == peer && s.flow == flow)
+                {
+                    bee_core::session::validate_ip(&packet)?;
+                    sticky = Some(last);
+                    last
+                } else {
+                    let send = node.select_mesh(peer, flow, &packet, now)?;
+                    if send.endpoint.is_some_and(|endpoint| !endpoint.tcp)
+                        && !node.is_aggregate_flow(flow)
+                    {
+                        let mut next = send;
+                        next.previous = Some(send.selected.path);
+                        next.selected.reason = bee_path::manager::REASON_STICKY;
+                        sticky = Some(next);
+                    }
+                    send
+                };
                 let job = node.prepare_member_packet(send.selected.path, &packet, send.ipv6, now);
                 Ok((send, job))
             });
