@@ -520,6 +520,77 @@ pub(crate) fn recv_udp(
     Ok((n, remote))
 }
 
+fn udp_address(name: &libc::sockaddr_storage, len: libc::socklen_t) -> Option<SocketAddr> {
+    Some(match (i32::from(name.ss_family), len as usize) {
+        (libc::AF_INET, size) if size == size_of::<libc::sockaddr_in>() => {
+            // SAFETY: recvmsg returned an AF_INET address of exactly sockaddr_in size.
+            let addr = unsafe { std::ptr::from_ref(name).cast::<libc::sockaddr_in>().read() };
+            SocketAddr::new(
+                std::net::Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()).into(),
+                u16::from_be(addr.sin_port),
+            )
+        }
+        (libc::AF_INET6, size) if size == size_of::<libc::sockaddr_in6>() => {
+            // SAFETY: recvmsg returned an AF_INET6 address of exactly sockaddr_in6 size.
+            let addr = unsafe { std::ptr::from_ref(name).cast::<libc::sockaddr_in6>().read() };
+            std::net::SocketAddrV6::new(
+                addr.sin6_addr.s6_addr.into(),
+                u16::from_be(addr.sin6_port),
+                0,
+                addr.sin6_scope_id,
+            )
+            .into()
+        }
+        _ => return None,
+    })
+}
+
+pub(crate) const UDP_BATCH: usize = 16;
+
+/// Direct 使用独立的完整数据报缓冲，避免把被截断的报文当作有效帧。
+pub(crate) fn recv_batch(
+    socket: &UdpSocket,
+    buffers: &mut [[u8; 65536]],
+    received: &mut [(usize, SocketAddr)],
+) -> io::Result<usize> {
+    let count = buffers.len().min(UDP_BATCH).min(received.len());
+    // SAFETY: 全零是有效的 C 结构初值；只访问内核实际返回的前 n 项。
+    let (mut names, mut vectors, mut messages): (
+        [libc::sockaddr_storage; UDP_BATCH],
+        [libc::iovec; UDP_BATCH],
+        [libc::mmsghdr; UDP_BATCH],
+    ) = unsafe { std::mem::zeroed() };
+    for (i, buffer) in buffers.iter_mut().take(count).enumerate() {
+        vectors[i].iov_base = buffer.as_mut_ptr().cast();
+        vectors[i].iov_len = buffer.len();
+        let header = &mut messages[i].msg_hdr;
+        header.msg_name = std::ptr::from_mut(&mut names[i]).cast();
+        header.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
+        header.msg_iov = &mut vectors[i];
+        header.msg_iovlen = 1;
+    }
+    // SAFETY: 各个报文及其地址的可写区不重叠，所有指针仅在本次同步调用中使用。
+    let n = unsafe {
+        libc::recvmmsg(
+            socket.as_raw_fd(),
+            messages.as_mut_ptr(),
+            count as _,
+            libc::MSG_DONTWAIT,
+            std::ptr::null_mut(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for i in 0..n as usize {
+        let msg = &messages[i];
+        let remote = udp_address(&names[i], msg.msg_hdr.msg_namelen)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        received[i] = (msg.msg_len as usize, remote);
+    }
+    Ok(n as usize)
+}
+
 /// Enable error attribution on the actual unconnected Mesh socket. PROBE keeps DF set but
 /// leaves acceptance of ICMP PMTU changes to Mesh instead of the kernel route cache.
 pub(crate) fn configure_mesh_pmtu(socket: &UdpSocket) -> io::Result<()> {
@@ -627,31 +698,8 @@ pub(crate) fn mesh_udp_error(socket: &UdpSocket) -> io::Result<Option<MeshUdpErr
     if msg.msg_flags & libc::MSG_CTRUNC != 0 {
         return Ok(Some(MeshUdpError::Other));
     }
-    let remote = match (i32::from(name.ss_family), msg.msg_namelen as usize) {
-        (libc::AF_INET, size) if size == size_of::<libc::sockaddr_in>() => {
-            // SAFETY: recvmsg returned an AF_INET address of exactly sockaddr_in size.
-            let addr = unsafe { std::ptr::from_ref(&name).cast::<libc::sockaddr_in>().read() };
-            SocketAddr::new(
-                std::net::Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()).into(),
-                u16::from_be(addr.sin_port),
-            )
-        }
-        (libc::AF_INET6, size) if size == size_of::<libc::sockaddr_in6>() => {
-            // SAFETY: recvmsg returned an AF_INET6 address of exactly sockaddr_in6 size.
-            let addr = unsafe {
-                std::ptr::from_ref(&name)
-                    .cast::<libc::sockaddr_in6>()
-                    .read()
-            };
-            std::net::SocketAddrV6::new(
-                addr.sin6_addr.s6_addr.into(),
-                u16::from_be(addr.sin6_port),
-                0,
-                addr.sin6_scope_id,
-            )
-            .into()
-        }
-        _ => return Ok(Some(MeshUdpError::Other)),
+    let Some(remote) = udp_address(&name, msg.msg_namelen) else {
+        return Ok(Some(MeshUdpError::Other));
     };
     let wire_is_ipv4 = remote.ip().to_canonical().is_ipv4();
     // SAFETY: msg describes the aligned control buffer populated by recvmsg. The loop checks each

@@ -1702,7 +1702,7 @@ async fn serve_config(
     let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
     let mut retiring = RetiringProxies::default();
     let mut establishing = EstablishState::default();
-    let mut udp_buffer = Box::new([0; 65536]);
+    let mut udp_buffer = vec![[0; 65536]; crate::native::UDP_BATCH];
     let mut next_proxy_refresh = 0;
     let mut next_bind_refresh = 0;
     let mut next_grant_refresh = 0;

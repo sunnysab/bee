@@ -228,6 +228,33 @@ fn a_direct_datagram_over_the_byte_rate_is_dropped_instead_of_ending_the_poll() 
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn udp_batches_preserve_arrival_order_across_replay_and_bad_tag() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    session(&mut nodes, 0, 1, 0).unwrap();
+    let path = crate::experiment::path(&mut nodes, &[0, 1], 0).unwrap();
+    let remote = nodes[1].addresses().unwrap()[0];
+    let mut expected = Vec::new();
+    for index in 0..22 {
+        let packet = crate::experiment::ipv4(&[index; 1300]);
+        let mut frames = nodes[0].send_packet(path, &packet, 8, None, 0).unwrap();
+        if index == 3 {
+            let socket = &nodes[0].transports.sockets[0];
+            socket.send_to(&frames[0], remote).unwrap();
+            *frames[0].last_mut().unwrap() ^= 1;
+            socket.send_to(&frames[0], remote).unwrap();
+        }
+        expected.push(packet);
+    }
+    let mut buffers = vec![[0; 65536]; crate::native::UDP_BATCH];
+    nodes[1].poll_with_buffer(WALL, 0, &mut buffers).unwrap();
+    for packet in expected {
+        assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+    }
+    assert!(nodes[1].receive_ip().is_none());
+}
+
 #[test]
 fn authenticated_udp_data_survives_an_empty_bucket_but_handshakes_and_probes_do_not() {
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();

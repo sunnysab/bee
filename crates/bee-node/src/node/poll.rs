@@ -120,7 +120,7 @@ impl Node {
 
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
     pub fn poll(&mut self, wall: u64, now: u64) -> Result<()> {
-        self.poll_with_buffer(wall, now, &mut [0; 65536])?;
+        self.poll_with_buffer(wall, now, &mut [[0; 65536]])?;
         self.poll_publications(wall, now)
     }
 
@@ -128,12 +128,12 @@ impl Node {
         &mut self,
         wall: u64,
         now: u64,
-        buffer: &mut [u8; 65536],
+        buffers: &mut [[u8; 65536]],
     ) -> Result<()> {
-        self.native_operation(|node| node.poll_active(wall, now, buffer))
+        self.native_operation(|node| node.poll_active(wall, now, buffers))
     }
 
-    fn poll_active(&mut self, wall: u64, now: u64, buffer: &mut [u8; 65536]) -> Result<()> {
+    fn poll_active(&mut self, wall: u64, now: u64, buffers: &mut [[u8; 65536]]) -> Result<()> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
         self.check_native_sockets()?;
@@ -278,19 +278,51 @@ impl Node {
             self.transports.sockets.len()
         } {
             self.drain_udp_errors(socket_index, now, None);
-            for _ in 0..Self::UDP_RECEIVE_BATCH {
-                let (n, address) = match self.recv_udp_checked(socket_index, buffer) {
-                    Ok(v) => v,
-                    Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
-                    Err(Error::Io(error))
-                        if self.drain_udp_errors(socket_index, now, None)
-                            || error.raw_os_error() == Some(libc::EMSGSIZE) =>
+            let mut remaining = Self::UDP_RECEIVE_BATCH;
+            #[cfg(target_os = "linux")]
+            let mut received = [(0, SocketAddr::from(([0; 4], 0))); crate::native::UDP_BATCH];
+            #[cfg(not(target_os = "linux"))]
+            let mut received = [(0, SocketAddr::from(([0; 4], 0)))];
+            while remaining > 0 {
+                let limit = buffers.len().min(remaining);
+                let batch =
+                    cfg!(target_os = "linux") && self.native_io.native.is_none() && limit > 1;
+                let result = if batch {
+                    #[cfg(target_os = "linux")]
                     {
-                        continue;
+                        self.check_native()?;
+                        let socket = &self.transports.sockets[socket_index];
+                        socket
+                            .try_io(tokio::io::Interest::READABLE, |socket| {
+                                crate::native::recv_batch(
+                                    socket,
+                                    &mut buffers[..limit],
+                                    &mut received,
+                                )
+                            })
+                            .map_err(Error::Io)
                     }
+                    #[cfg(not(target_os = "linux"))]
+                    unreachable!()
+                } else {
+                    self.recv_udp_checked(socket_index, &mut buffers[0])
+                        .map(|v| {
+                            received[0] = v;
+                            1
+                        })
+                };
+                let count = match result {
+                    Ok(0) => break,
+                    Ok(count) => count,
+                    Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
                     Err(error) => {
-                        // Both carriers refuse one datagram the same way, so neither can end
-                        // the daemon loop: an unfillable bucket is a drop, not a shutdown.
+                        remaining -= 1;
+                        self.check_native()?;
+                        if matches!(&error, Error::Io(e) if self.drain_udp_errors(socket_index, now, None)
+                            || e.raw_os_error() == Some(libc::EMSGSIZE))
+                        {
+                            continue;
+                        }
                         if datagram_refused(&error) {
                             self.record_drop(error);
                             continue;
@@ -298,22 +330,36 @@ impl Node {
                         return Err(error);
                     }
                 };
-                if let Err(error) = self.datagram_at_from(
-                    socket_index,
-                    address,
-                    &mut buffer[..n],
-                    wall,
-                    now,
-                    (
-                        !self.transports.trusted_sockets.contains(&socket_index),
-                        Some(if address.is_ipv6() {
-                            TransportKind::Udp6
-                        } else {
-                            TransportKind::Udp4
-                        }),
-                    ),
-                ) {
-                    self.record_drop(error);
+                remaining -= count;
+                for (buffer, &(n, address)) in buffers.iter_mut().zip(&received[..count]) {
+                    if batch {
+                        let local = self.transports.udp_local(socket_index)?;
+                        if let Err(error) = self.native_io.check_received_udp(local, address) {
+                            self.check_native()?;
+                            if datagram_refused(&error) {
+                                self.record_drop(error);
+                                continue;
+                            }
+                            return Err(error);
+                        }
+                    }
+                    if let Err(error) = self.datagram_at_from(
+                        socket_index,
+                        address,
+                        &mut buffer[..n],
+                        wall,
+                        now,
+                        (
+                            !self.transports.trusted_sockets.contains(&socket_index),
+                            Some(if address.is_ipv6() {
+                                TransportKind::Udp6
+                            } else {
+                                TransportKind::Udp4
+                            }),
+                        ),
+                    ) {
+                        self.record_drop(error);
+                    }
                 }
             }
         }

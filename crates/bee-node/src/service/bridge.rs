@@ -952,7 +952,7 @@ impl Bridge {
         addresses: &BTreeMap<IpAddr, NodeId>,
         clock @ (_, now): (u64, u64),
     ) -> Result<()> {
-        for _ in 0..16 {
+        for _ in 0..MAX_QUEUED_PACKETS {
             // The queue owns the read headroom, so a full queue leaves the packet in the kernel.
             if !self.queue.can_read() {
                 break;
@@ -1053,7 +1053,8 @@ impl Bridge {
         now: u64,
     ) {
         let peering = !node.peering_routes().is_empty();
-        for _ in 0..32 {
+        // 即使这一批都是完整包，也给成员收件队列一次排空本批 UDP 的机会。
+        for _ in 0..Node::UDP_RECEIVE_BATCH {
             if !peering && self.host.as_ref().is_some_and(|host| host.write_blocked) {
                 break;
             }
