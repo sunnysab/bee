@@ -1027,6 +1027,36 @@ mod tests {
     use std::net::{Ipv6Addr, SocketAddrV6};
 
     #[test]
+    fn udp_batch_reports_the_sent_prefix_and_preserves_source_and_order() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let tx = UdpSocket::bind(bind).unwrap();
+            let rx = UdpSocket::bind(bind).unwrap();
+            let target = rx.local_addr().unwrap();
+            let source = tx.local_addr().unwrap();
+            // 第二项超出 UDP 长度限制。首项已经投送，调用者只能从未发送的位置继续。
+            let oversized = vec![0; 65536];
+            assert_eq!(
+                send_batch(&tx, target, &[b"a", &oversized, b"c"]).unwrap(),
+                1
+            );
+            assert_eq!(send_batch(&tx, target, &[b"b", b"c"]).unwrap(), 2);
+            let mut buffers = vec![[0; 65536]; 4];
+            let mut received = [(0, target); 4];
+            assert_eq!(recv_batch(&rx, &mut buffers, &mut received).unwrap(), 3);
+            for (i, expected) in b"abc".iter().enumerate() {
+                assert_eq!(received[i], (1, source));
+                assert_eq!(buffers[i][0], *expected);
+            }
+            assert_eq!(
+                recv_batch(&rx, &mut buffers, &mut received)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
     fn direct_pmtu_device_requires_one_interface_per_address() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();

@@ -1150,6 +1150,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn delayed_seal_keeps_the_reserved_nonce_and_matches_the_aead_wire_format() {
+        let (tx, mut rx) = pair();
+        let first = tx.prepare_packet(&ip(), 5, 8, 1452, true, 0).unwrap();
+        let second = tx.encrypt(&ip(), 5, 8, 0).unwrap();
+        let sealed = std::thread::spawn(move || first.seal().unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(sealed.len(), 1);
+        let frame = &sealed[0];
+        assert_eq!(DataHeader::decode(frame).unwrap().counter, 0);
+        assert_eq!(DataHeader::decode(&second).unwrap().counter, 1);
+        let aad = tx.aad.encode(bee_wire::DATA_PREFIX, tx.aad.send_direction);
+        let reference = ChaCha20Poly1305::new_from_slice(&tx.send[..])
+            .unwrap()
+            .encrypt(
+                &nonce(0),
+                Payload {
+                    msg: &ip(),
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        assert_eq!(frame[HEADER_LEN..], reference);
+        assert_eq!(rx.decrypt(frame).unwrap(), ip());
+        assert_eq!(rx.decrypt(&second).unwrap(), ip());
+    }
+
+    #[test]
     fn checked_frames_are_bound_to_the_wire_keys_and_both_replay_windows() {
         let (tx, mut rx) = pair();
         let (_, mut next_epoch) = pair();
