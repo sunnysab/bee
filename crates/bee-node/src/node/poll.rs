@@ -118,6 +118,45 @@ impl Node {
         readiness.finish().map(|result| result.map_err(Into::into))
     }
 
+    // 只预计算已验证成员的直连帧。控制、重绑定、中继和跨网仍经原有串行入口处理。
+    fn prepare_member_frame(
+        &self,
+        socket: usize,
+        address: SocketAddr,
+        wire: &[u8],
+        now: u64,
+    ) -> Option<bee_core::session::OpenFrame> {
+        if wire.len() > bee_wire::DATA_FRAME_MAX {
+            return None;
+        }
+        let (_, label) = bee_wire::hop_fields(wire).ok()?;
+        let binding = self.path_runtime.paths.labels.get(label).ok()?;
+        let Action::Deliver { peer, epoch } = binding.action else {
+            return None;
+        };
+        let IngressMode::HopAuth { epoch: hop_epoch } = binding.mode else {
+            return None;
+        };
+        let endpoint = Endpoint {
+            socket,
+            address,
+            tcp: false,
+        };
+        if binding.scope != SessionScope::Member(self.trust.network)
+            || peer != binding.ingress
+            || self.tuple_owner(address) != Some(peer)
+            || self.validated_until(peer, endpoint)? <= now
+            || binding.lease_until_ms() <= now
+        {
+            return None;
+        }
+        let key = self.session_engine.hop_keys.get(&(peer, hop_epoch))?;
+        self.session_engine
+            .sessions
+            .get(&(peer, epoch))?
+            .prepare_open(wire, binding.path, binding.generation, &key.receive)
+    }
+
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
     pub fn poll(&mut self, wall: u64, now: u64) -> Result<()> {
         self.poll_with_buffer(wall, now, &mut [[0; 65536]])?;
@@ -331,7 +370,29 @@ impl Node {
                     }
                 };
                 remaining -= count;
+                let mut checked = if batch
+                    && self.crypto.parallel(count)
+                    && !self.transports.trusted_sockets.contains(&socket_index)
+                {
+                    let jobs = buffers
+                        .iter()
+                        .zip(&received[..count])
+                        .map(|(buffer, &(n, address))| {
+                            self.prepare_member_frame(socket_index, address, &buffer[..n], now)
+                        })
+                        .collect::<Vec<_>>();
+                    if self.crypto.parallel(jobs.iter().flatten().count()) {
+                        self.crypto
+                            .map(jobs, |job| job.map(bee_core::session::OpenFrame::check))?
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+                .into_iter();
                 for (buffer, &(n, address)) in buffers.iter_mut().zip(&received[..count]) {
+                    let check = checked.next().flatten();
                     if batch {
                         let local = self.transports.udp_local(socket_index)?;
                         if let Err(error) = self.native_io.check_received_udp(local, address) {
@@ -343,7 +404,7 @@ impl Node {
                             return Err(error);
                         }
                     }
-                    if let Err(error) = self.datagram_at_from(
+                    if let Err(error) = self.datagram_checked(
                         socket_index,
                         address,
                         &mut buffer[..n],
@@ -356,6 +417,7 @@ impl Node {
                             } else {
                                 TransportKind::Udp4
                             }),
+                            check,
                         ),
                     ) {
                         self.record_drop(error);

@@ -1703,6 +1703,9 @@ async fn serve_config(
     let mut retiring = RetiringProxies::default();
     let mut establishing = EstablishState::default();
     let mut udp_buffer = vec![[0; 65536]; crate::native::UDP_BATCH];
+    if host_mode && !node.transports.tcp_only && node.native_io.native.is_none() {
+        node.crypto = crate::crypto::Workers::new()?;
+    }
     let mut next_proxy_refresh = 0;
     let mut next_bind_refresh = 0;
     let mut next_grant_refresh = 0;

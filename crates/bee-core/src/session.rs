@@ -392,7 +392,7 @@ impl Handshake {
             epoch,
             hash,
             send,
-            recv,
+            recv: Arc::new(recv),
             aad: DataAad {
                 scope: self.scope,
                 initiator: self.initiator,
@@ -698,7 +698,7 @@ pub struct Session {
     pub epoch: EpochId,
     pub hash: [u8; 32],
     send: Zeroizing<[u8; 32]>,
-    recv: Zeroizing<[u8; 32]>,
+    recv: Arc<Zeroizing<[u8; 32]>>,
     aad: DataAad,
     counter: AtomicU64,
     replay: Replay,
@@ -706,6 +706,73 @@ pub struct Session {
     fragmentation: Option<bool>,
     bench: Option<bool>,
 }
+/// 计算线程只持有本帧密文和不可变密钥，不接触 Session 与 Label 的重放状态。
+pub struct OpenFrame {
+    wire: Vec<u8>,
+    path: PathId,
+    generation: u32,
+    hop: Arc<HopKey>,
+    recv: Arc<Zeroizing<[u8; 32]>>,
+    aad: [u8; DATA_AAD_DOMAIN.len() + 114],
+    counter: u64,
+}
+
+/// 明文只能经原 Session 校验重放窗口后取出。Hop 成功与 AEAD 成功分别提交。
+pub struct CheckedFrame {
+    frame: OpenFrame,
+    opened: Result<Result<Vec<u8>>>,
+}
+
+impl OpenFrame {
+    pub fn check(self) -> CheckedFrame {
+        let (data, tag) = self.wire.split_at(self.wire.len() - bee_wire::HOP_TAG_LEN);
+        let opened = self
+            .hop
+            .verify(self.path, self.generation, data, tag)
+            .map(|()| open_data(&self.recv, self.counter, data, &self.aad));
+        CheckedFrame {
+            frame: self,
+            opened,
+        }
+    }
+}
+
+impl CheckedFrame {
+    pub(crate) fn hop_result(
+        &self,
+        key: &Arc<HopKey>,
+        path: PathId,
+        generation: u32,
+        wire: &[u8],
+    ) -> Option<Result<()>> {
+        let frame = &self.frame;
+        if !Arc::ptr_eq(&frame.hop, key)
+            || frame.path != path
+            || frame.generation != generation
+            || frame.wire != wire
+        {
+            return None;
+        }
+        match &self.opened {
+            Ok(_) => Some(Ok(())),
+            Err(Error::Invalid(code)) => Some(Err(Error::Invalid(code))),
+            Err(_) => None,
+        }
+    }
+}
+
+fn open_data(key: &[u8; 32], counter: u64, frame: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    ChaCha20Poly1305::new(key.into())
+        .decrypt(
+            &nonce(counter),
+            Payload {
+                msg: &frame[HEADER_LEN..],
+                aad,
+            },
+        )
+        .map_err(|_| Error::Invalid("AEAD_INVALID"))
+}
+
 /// Only the Session can produce a fragment authenticated under its E2E key.
 /// `decrypt_data` keeps this shape so existing callers compile unchanged.
 pub enum Decrypted {
@@ -885,6 +952,32 @@ impl Session {
         }
     }
 
+    /// 预检只用于减少无效计算；正式提交仍会核对同一密钥、完整密文和当前窗口。
+    pub fn prepare_open(
+        &self,
+        wire: &[u8],
+        path: PathId,
+        generation: u32,
+        hop: &Arc<HopKey>,
+    ) -> Option<OpenFrame> {
+        let n = wire.len().checked_sub(bee_wire::HOP_TAG_LEN)?;
+        let header = DataHeader::decode(&wire[..n]).ok()?;
+        if !self.replay.allows(header.counter)
+            || (wire[0] == bee_wire::fragment::DATA_PREFIX && self.fragmentation != Some(true))
+        {
+            return None;
+        }
+        Some(OpenFrame {
+            wire: wire.to_vec(),
+            path,
+            generation,
+            hop: Arc::clone(hop),
+            recv: Arc::clone(&self.recv),
+            aad: self.aad.encode(wire[0], 1 - self.aad.send_direction),
+            counter: header.counter,
+        })
+    }
+
     /// Authenticated payload classification: `0x12` is a fragment, a Bench magic
     /// is a Bench message, anything else must be a whole inner IP packet.
     ///
@@ -892,6 +985,14 @@ impl Session {
     /// frame is refused with `BENCH_UNSUPPORTED`. Either way it never reaches a
     /// TUN device. A caller that dispatches Bench must use this method.
     pub fn decrypt_e2e(&mut self, frame: &[u8]) -> Result<E2ePayload> {
+        self.decrypt_checked(frame, None)
+    }
+
+    pub fn decrypt_checked(
+        &mut self,
+        frame: &[u8],
+        checked: Option<CheckedFrame>,
+    ) -> Result<E2ePayload> {
         let header = DataHeader::decode(frame)?;
         let fragment = frame[0] == bee_wire::fragment::DATA_PREFIX;
         if fragment && self.fragmentation != Some(true) {
@@ -900,18 +1001,21 @@ impl Session {
         if !self.replay.allows(header.counter) {
             return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
         }
-        let cipher = ChaCha20Poly1305::new_from_slice(&self.recv[..])
-            .map_err(|_| Error::Invalid("KEY_SIZE"))?;
-        let aad = self.aad.encode(frame[0], 1 - self.aad.send_direction);
-        let plaintext = cipher
-            .decrypt(
-                &nonce(header.counter),
-                Payload {
-                    msg: &frame[HEADER_LEN..],
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| Error::Invalid("AEAD_INVALID"))?;
+        let plaintext = match checked {
+            Some(checked)
+                if Arc::ptr_eq(&checked.frame.recv, &self.recv)
+                    && checked.frame.wire.len() == frame.len() + bee_wire::HOP_TAG_LEN
+                    && checked.frame.wire[..frame.len()] == *frame =>
+            {
+                checked.opened??
+            }
+            _ => open_data(
+                &self.recv,
+                header.counter,
+                frame,
+                &self.aad.encode(frame[0], 1 - self.aad.send_direction),
+            )?,
+        };
         self.replay.commit(header.counter);
         if fragment {
             return Ok(E2ePayload::Fragment(AuthenticatedFragment::decode(
@@ -982,6 +1086,50 @@ pub(crate) mod tests {
         p[0] = 0x45;
         p[2..4].copy_from_slice(&24u16.to_be_bytes());
         p
+    }
+
+    #[test]
+    fn checked_frames_are_bound_to_the_wire_keys_and_both_replay_windows() {
+        let (tx, mut rx) = pair();
+        let (_, mut next_epoch) = pair();
+        let key = Arc::new(
+            hop::derive([1; 32], [2; 32], [3; 32], &[4; 32], &[5; 32], &[6; 32])
+                .unwrap()
+                .0,
+        );
+        let path = [1; 16];
+        let mut auth = hop::IngressAuth::new(5, path, 1, Arc::clone(&key), 2048).unwrap();
+        let data = tx.encrypt(&ip(), 5, 8, 0).unwrap();
+        let mut wire = data.clone();
+        wire.extend(key.tag(path, 1, &data).unwrap());
+        let prepare = || rx.prepare_open(&wire, path, 1, &key).unwrap();
+        let (first, duplicate, delayed) = (prepare(), prepare(), prepare());
+        let first = std::thread::spawn(|| first.check());
+        let duplicate = duplicate.check();
+        let first = first.join().unwrap();
+        let mut corrupt = wire.clone();
+        corrupt[HEADER_LEN] ^= 1;
+        assert!(matches!(
+            auth.verify_checked(&corrupt, Some(&first)),
+            Err(Error::Invalid("BAD_HOP_MAC"))
+        ));
+        auth.verify_checked(&wire, Some(&first)).unwrap();
+        assert!(matches!(
+            auth.verify_checked(&wire, Some(&duplicate)),
+            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+        ));
+        assert!(
+            matches!(rx.decrypt_checked(&data, Some(first)), Ok(E2ePayload::Packet(p)) if p == ip())
+        );
+        assert!(matches!(
+            rx.decrypt_checked(&data, Some(duplicate)),
+            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+        ));
+        drop(rx);
+        assert!(matches!(
+            next_epoch.decrypt_checked(&data, Some(delayed.check())),
+            Err(Error::Invalid("AEAD_INVALID"))
+        ));
     }
 
     #[test]

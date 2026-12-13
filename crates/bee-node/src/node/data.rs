@@ -21,6 +21,7 @@ pub(super) struct AdmittedData<'a> {
     #[cfg(target_os = "linux")]
     kind: TransportKind,
     target: AdmittedDataTarget,
+    checked: Option<bee_core::session::CheckedFrame>,
 }
 
 enum AdmittedDataTarget {
@@ -41,9 +42,9 @@ impl Node {
         bytes: &'a mut [u8],
         peer: NodeId,
         arrival: Endpoint,
-        require_hop_auth: bool,
-        transport: Option<TransportKind>,
+        (require_hop_auth, transport): (bool, Option<TransportKind>),
         now: u64,
+        checked: Option<bee_core::session::CheckedFrame>,
     ) -> Result<AdmittedData<'a>> {
         let (_, label) = bee_wire::hop_fields(bytes)?;
         let binding = self.path_runtime.paths.labels.get(label)?;
@@ -124,11 +125,12 @@ impl Node {
             peer,
             require_hop_auth,
         };
-        let action = self.path_runtime.paths.labels.receive_ms(
+        let action = self.path_runtime.paths.labels.receive_checked(
             ingress,
             bytes,
             now,
             &self.path_runtime.policy,
+            checked.as_ref(),
         )?;
         let via_relay = match &action {
             Action::Forward { .. } => true,
@@ -150,6 +152,7 @@ impl Node {
             .rx(kind, bytes.len() + if tcp { 2 } else { 0 });
         metrics.last_rx_ms = Some(now);
         Ok(AdmittedData {
+            checked,
             bytes,
             data_len,
             path,
@@ -175,6 +178,7 @@ impl Node {
 
     pub(super) fn dispatch_data(&mut self, admitted: AdmittedData<'_>, now: u64) -> Result<()> {
         let AdmittedData {
+            checked,
             bytes,
             data_len,
             path,
@@ -222,7 +226,7 @@ impl Node {
                     .sessions
                     .get_mut(&(source, epoch))
                     .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?
-                    .decrypt_e2e(&bytes[..data_len])?;
+                    .decrypt_checked(&bytes[..data_len], checked)?;
                 let packet = match decoded {
                     E2ePayload::Packet(packet) => packet,
                     E2ePayload::Fragment(fragment) => {

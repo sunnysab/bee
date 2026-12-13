@@ -65,7 +65,30 @@ impl Node {
         now: u64,
         context: (bool, Option<TransportKind>),
     ) -> Result<()> {
-        let (require_hop_auth, transport) = context;
+        self.datagram_checked(
+            socket_index,
+            address,
+            bytes,
+            wall,
+            now,
+            (context.0, context.1, None),
+        )
+    }
+
+    pub(super) fn datagram_checked(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &mut [u8],
+        wall: u64,
+        now: u64,
+        context: (
+            bool,
+            Option<TransportKind>,
+            Option<bee_core::session::CheckedFrame>,
+        ),
+    ) -> Result<()> {
+        let (require_hop_auth, transport, checked) = context;
         let udp_arrival = matches!(transport, Some(TransportKind::Udp4 | TransportKind::Udp6));
         self.check_native()?;
         let kind = classify(bytes);
@@ -170,8 +193,14 @@ impl Node {
                 {
                     return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
                 }
-                let admitted =
-                    self.admit_data(bytes, peer, arrival, require_hop_auth, transport, now)?;
+                let admitted = self.admit_data(
+                    bytes,
+                    peer,
+                    arrival,
+                    (require_hop_auth, transport),
+                    now,
+                    checked,
+                )?;
                 self.dispatch_data(admitted, now)
             })();
             // 地址只能定位会话。中继须通过 HopAuth 和重放检查，本地交付还须通过 E2E 验证。

@@ -210,7 +210,15 @@ impl IngressAuth {
     /// that verify concurrently must hold a single lock across the whole call.
     /// Returns the DataFrame length, i.e. the wire length without its HopTag.
     pub fn verify(&mut self, wire: &[u8]) -> Result<usize> {
-        let len = self.preview(wire)?;
+        self.verify_checked(wire, None)
+    }
+
+    pub(crate) fn verify_checked(
+        &mut self,
+        wire: &[u8],
+        checked: Option<&crate::session::CheckedFrame>,
+    ) -> Result<usize> {
+        let len = self.preview_checked(wire, checked)?;
         let counter = bee_wire::DataHeader::decode(&wire[..len])?.counter;
         self.replay.commit(counter);
         Ok(len)
@@ -219,6 +227,14 @@ impl IngressAuth {
     /// Authenticate an unvalidated transport candidate without consuming this Label's replay.
     /// The caller must separately prove source reachability before normal DATA acceptance.
     pub fn preview(&self, wire: &[u8]) -> Result<usize> {
+        self.preview_checked(wire, None)
+    }
+
+    fn preview_checked(
+        &self,
+        wire: &[u8],
+        checked: Option<&crate::session::CheckedFrame>,
+    ) -> Result<usize> {
         // 12B header + 16B E2E tag + 16B HopTag is the smallest HOP_AUTH frame.
         if !((MIN_LEN + HOP_TAG_LEN)..=u16::MAX as usize).contains(&wire.len()) {
             return Err(Error::Invalid("BAD_HOP_FRAME_LENGTH"));
@@ -231,7 +247,10 @@ impl IngressAuth {
             return Err(Error::Invalid("BAD_INGRESS_LABEL"));
         }
         // Authenticate first: a forged Counter must not move the replay window.
-        self.key.verify(self.path, self.generation, frame, tag)?;
+        match checked.and_then(|c| c.hop_result(&self.key, self.path, self.generation, wire)) {
+            Some(result) => result?,
+            None => self.key.verify(self.path, self.generation, frame, tag)?,
+        }
         if !self.replay.allows(header.counter) {
             return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
         }

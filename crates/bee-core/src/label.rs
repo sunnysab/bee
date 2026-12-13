@@ -493,6 +493,17 @@ impl Labels {
         now: u64,
         policy: &RelayPolicy,
     ) -> Result<Action> {
+        self.receive_checked(ingress, frame, now, policy, None)
+    }
+
+    pub fn receive_checked(
+        &mut self,
+        ingress: Ingress,
+        frame: &mut [u8],
+        now: u64,
+        policy: &RelayPolicy,
+        checked: Option<&crate::session::CheckedFrame>,
+    ) -> Result<Action> {
         let (ttl, label) = hop_fields(frame)?;
         let slot = self
             .slots
@@ -505,7 +516,7 @@ impl Labels {
             slot.auth
                 .as_mut()
                 .ok_or(Error::Invalid("HOP_AUTH_NOT_INSTALLED"))?
-                .verify(frame)?;
+                .verify_checked(frame, checked)?;
         }
         if let Action::Forward { label, .. } = b.action {
             frame[1] -= 1;

@@ -116,6 +116,7 @@ mod native;
 pub(crate) use permit::HostPermit;
 #[cfg(target_os = "android")]
 pub(crate) type HostPermit = std::convert::Infallible;
+mod crypto;
 mod native_io;
 mod node;
 use native_io::NativeIo;
