@@ -20,6 +20,7 @@ use crate::policy::{
 use crate::{Error, NetworkId, NodeId, Result, identity::node_id, prefix::Prefix};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -702,10 +703,10 @@ struct Inner {
     fixture: Option<Fixture>,
     /// Monotonic expiry; `None` means the permit never expires.
     deadline: Option<Instant>,
+    closed: AtomicBool,
     state: Mutex<State>,
 }
 struct State {
-    closed: bool,
     last_tick: Instant,
     connections: u16,
     bytes: u128,
@@ -844,7 +845,6 @@ impl NativePermit {
             None => None,
         };
         let state = State {
-            closed: false,
             last_tick: tick,
             connections: 0,
             bytes: capacity_bytes(spec.limits),
@@ -863,6 +863,7 @@ impl NativePermit {
                 #[cfg(any(test, feature = "isolated-kernel-fixture"))]
                 fixture,
                 deadline,
+                closed: AtomicBool::new(false),
                 state: Mutex::new(state),
             }),
         })
@@ -896,10 +897,7 @@ impl NativePermit {
         mut state: MutexGuard<'a, State>,
         tick: Instant,
     ) -> Result<MutexGuard<'a, State>> {
-        if state.closed || self.inner.deadline.is_some_and(|deadline| tick >= deadline) {
-            state.closed = true;
-            return Err(Error::Invalid("NATIVE_CLOSED"));
-        }
+        self.check_at(tick)?;
         if tick >= state.last_tick {
             let elapsed = tick.duration_since(state.last_tick).as_nanos();
             let State { bytes, control, .. } = &mut *state;
@@ -908,14 +906,20 @@ impl NativePermit {
         state.last_tick = tick;
         Ok(state)
     }
+    fn check_at(&self, tick: Instant) -> Result<()> {
+        if self.inner.deadline.is_some_and(|deadline| tick >= deadline) {
+            self.inner.closed.store(true, Ordering::Release);
+        }
+        require(!self.inner.closed.load(Ordering::Acquire), "NATIVE_CLOSED")
+    }
     pub fn check(&self) -> Result<()> {
-        drop(self.state()?);
-        Ok(())
+        require(!self.inner.state.is_poisoned(), "NATIVE_POISONED")?;
+        self.check_at(Instant::now())
     }
     pub fn close(&self) {
-        if let Ok(mut state) = self.inner.state.lock() {
-            state.closed = true;
-        }
+        // 保留与在途写操作的互斥；只读授权检查无需等待字节桶。
+        let _guard = self.inner.state.lock();
+        self.inner.closed.store(true, Ordering::Release);
     }
     /// Declared DHT role metadata only; actual operations must recheck the lease.
     pub fn public_dht(&self) -> bool {
@@ -1314,7 +1318,7 @@ impl NativePermit {
         let result = write();
         let sent = match &result {
             Ok(sent) if *sent > amount => {
-                state.closed = true;
+                self.inner.closed.store(true, Ordering::Release);
                 return Err(Error::Invalid("NATIVE_WRITE_OVERFLOW"));
             }
             Ok(sent) => *sent,

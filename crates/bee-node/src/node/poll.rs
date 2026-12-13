@@ -652,7 +652,7 @@ impl Node {
         Ok(())
     }
 
-    /// One inbound datagram, accepted, authorized and charged by the transport policy.
+    /// 只校验 socket 和端点；UDP 字节在分流时按认证结果计费。
     pub(crate) fn recv_udp_checked(
         &mut self,
         index: usize,
@@ -671,7 +671,7 @@ impl Node {
         let (n, remote) = result?;
         if self.native_io.native.is_none() {
             let local = self.transports.udp_local(index)?;
-            if let Err(error) = self.native_io.check_received_udp(local, remote, n) {
+            if let Err(error) = self.native_io.check_received_udp(local, remote) {
                 self.check_native()?;
                 return Err(error);
             }

@@ -7,6 +7,7 @@ pub(crate) mod mapping;
 pub(crate) mod member;
 #[cfg(target_os = "linux")]
 pub(crate) mod tcp;
+use crate::native_io::UdpPayload;
 use crate::permit::HostPermit;
 use bee_core::native::{Interface, Protocol};
 use bee_core::transport::TransportKind;
@@ -447,8 +448,9 @@ pub(crate) fn send_udp(
     socket: &UdpSocket,
     peer: Option<NodeId>,
     remote: SocketAddr,
-    bytes: &[u8],
+    payload: UdpPayload<'_>,
 ) -> Result<usize> {
+    let bytes = payload.bytes();
     let local = check_udp_socket(permit, socket)?;
     let dynamic = discovery_udp4(
         permit.core().discovery_peers(),
@@ -461,21 +463,17 @@ pub(crate) fn send_udp(
             .core()
             .check_discovery_peer(Protocol::Udp, peer, remote)?,
         Some(peer) => permit.core().check_peer(Protocol::Udp, peer, remote)?,
+        None if classify(bytes) == FrameKind::Data => {
+            return Err(Error::Invalid("NATIVE_PEER_REQUIRED"));
+        }
         None if dynamic => {
-            if classify(bytes) == FrameKind::Data {
-                return Err(Error::Invalid("NATIVE_PEER_REQUIRED"));
-            }
             permit
                 .core()
                 .check_discovery_endpoint(Protocol::Udp, remote)?;
         }
         None => permit.core().check_endpoint(Protocol::Udp, remote)?,
     }
-    if classify(bytes) == FrameKind::Data {
-        permit.core().charge_bytes(bytes.len())?;
-    } else {
-        permit.core().charge_datagram(bytes.len())?;
-    }
+    payload.charge(permit)?;
     #[cfg(test)]
     if let Some(result) = socket_test::send(socket, bytes) {
         return result;
@@ -497,19 +495,27 @@ pub(crate) fn recv_udp(
         Some(result) => result?,
         None => socket.recv_from(buffer)?,
     };
-    permit.core().charge_bytes(n)?;
-    permit.core().check_accept(Protocol::Udp, local, remote)?;
-    if discovery_udp4(
-        permit.core().discovery_peers(),
-        local,
-        remote,
-        Some(TransportKind::Udp4),
-    ) {
-        permit
-            .core()
-            .check_discovery_endpoint(Protocol::Udp, remote)?;
-    } else {
-        permit.core().check_endpoint(Protocol::Udp, remote)?;
+    let accepted = permit
+        .core()
+        .check_accept(Protocol::Udp, local, remote)
+        .and_then(|_| {
+            if discovery_udp4(
+                permit.core().discovery_peers(),
+                local,
+                remote,
+                Some(TransportKind::Udp4),
+            ) {
+                permit
+                    .core()
+                    .check_discovery_endpoint(Protocol::Udp, remote)
+            } else {
+                permit.core().check_endpoint(Protocol::Udp, remote)
+            }
+        });
+    if let Err(error) = accepted {
+        // 被许可策略直接拒绝的来源不会进入协议分流，仍在此处扣费。
+        permit.core().charge_bytes(n)?;
+        return Err(error);
     }
     Ok((n, remote))
 }
@@ -805,7 +811,13 @@ pub(crate) mod socket_test {
                 |spy| {
                     permit.core().charge_control(2).unwrap();
                     assert!(matches!(
-                        send_udp(permit, socket, Some(peer), remote, &[0; 512]),
+                        send_udp(
+                            permit,
+                            socket,
+                            Some(peer),
+                            remote,
+                            UdpPayload::Metered(&[0; 512])
+                        ),
                         Err(Error::Invalid("NATIVE_RATE_LIMIT"))
                     ));
                     assert_eq!(spy.borrow().io.sendto, 0);

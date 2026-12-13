@@ -13,12 +13,13 @@ use crate::native::Protocol;
 use crate::transport::is_unicast_target;
 use crate::{Error, NodeId, Result};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 /// Largest connection reservation a [`Limits`] declaration may request.
 pub const MAX_CONNECTIONS: u16 = 4096;
-/// Largest aggregate send rate a [`Limits`] declaration may request: 1 GiB/s.
+/// 字节桶的声明上限为 1 GiB/s。
 pub const MAX_BYTES_PER_SECOND: u64 = 1_073_741_824;
 /// Largest control-object rate a [`Limits`] declaration may request.
 pub const MAX_CONTROL_OBJECTS_PER_SECOND: u16 = 4096;
@@ -88,6 +89,7 @@ pub(crate) fn spend(balance: &mut u128, amount: usize, code: &'static str) -> Re
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_connections: u16,
+    /// 控制、未认证流量及按字节计费的传输共用；已认证的 UDP DATA 免计。
     pub max_bytes_per_second: u64,
     pub control_objects_per_second: u16,
 }
@@ -213,25 +215,17 @@ pub trait TransportPolicy: Send + Sync {
 }
 
 struct DirectState {
-    closed: bool,
     last_tick: Instant,
     bytes: u128,
     control: u128,
 }
 
-/// The production policy: unicast shape checks over one shared token bucket, no allowlist.
-///
-/// It has no deadline and no address allowlist, so any unicast target the operator chooses is
-/// admissible while the aggregate send and control rates stay bounded. It publishes no local
-/// interface indices, so the methods that report one return `0`.
-///
-/// The node that runs this policy charges it: every direct outbound datagram spends
-/// [`TransportPolicy::charge_datagram`] or [`TransportPolicy::charge_bytes`], every accepted
-/// datagram spends [`TransportPolicy::charge_bytes`], and the direct TCP carrier table enforces
-/// [`Limits::max_connections`] where carriers are attached. The ceilings are therefore real
-/// bounds on a node without a permit, not only declarations.
+/// 默认策略校验单播地址，不维护允许列表、接口索引或到期时间。
+/// 已认证的 UDP DATA 只查权限；其他 UDP 发送同时扣字节和控制对象，接收扣字节。
+/// TCP 连接数由节点挂载连接时检查。
 pub struct DirectPolicy {
     limits: Limits,
+    closed: AtomicBool,
     state: Mutex<DirectState>,
 }
 
@@ -241,8 +235,8 @@ impl DirectPolicy {
         limits.validate()?;
         Ok(Self {
             limits,
+            closed: AtomicBool::new(false),
             state: Mutex::new(DirectState {
-                closed: false,
                 last_tick: Instant::now(),
                 bytes: capacity_bytes(limits),
                 control: capacity_control(limits),
@@ -252,9 +246,9 @@ impl DirectPolicy {
 
     /// Revoke this policy; every later authorization fails closed.
     pub fn close(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.closed = true;
-        }
+        // 与已获得预算的写操作串行，返回时在途写已结束。
+        let _guard = self.state.lock();
+        self.closed.store(true, Ordering::Release);
     }
 
     /// Borrow the shared accounting state for one decision, refilling it first.
@@ -280,7 +274,7 @@ impl DirectPolicy {
         mut state: MutexGuard<'a, DirectState>,
         now: Instant,
     ) -> Result<MutexGuard<'a, DirectState>> {
-        require(!state.closed, "POLICY_CLOSED")?;
+        self.check_alive()?;
         if now >= state.last_tick {
             let elapsed = now.saturating_duration_since(state.last_tick).as_nanos();
             let DirectState { bytes, control, .. } = &mut *state;
@@ -327,7 +321,7 @@ impl DirectPolicy {
         let result = write();
         let sent = match &result {
             Ok(sent) if *sent > amount => {
-                state.closed = true;
+                self.closed.store(true, Ordering::Release);
                 return Err(Error::Invalid("POLICY_WRITE_OVERFLOW"));
             }
             Ok(sent) => *sent,
@@ -359,8 +353,8 @@ impl Default for DirectPolicy {
 
 impl TransportPolicy for DirectPolicy {
     fn check_alive(&self) -> Result<()> {
-        drop(self.state()?);
-        Ok(())
+        require(!self.state.is_poisoned(), "POLICY_POISONED")?;
+        require(!self.closed.load(Ordering::Acquire), "POLICY_CLOSED")
     }
 
     fn check_identity(&self, peer: NodeId) -> Result<()> {
@@ -373,9 +367,9 @@ impl TransportPolicy for DirectPolicy {
         Self::require_endpoint(remote)
     }
 
-    fn check_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
+    fn check_peer(&self, _protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
         self.check_identity(peer)?;
-        self.check_endpoint(protocol, remote)
+        Self::require_endpoint(remote)
     }
 
     /// A *local* listener, so port 0 is admissible: it asks the operating system to choose a
@@ -634,6 +628,33 @@ mod tests {
                 "{denied}"
             );
         }
+    }
+
+    #[test]
+    fn udp_authority_does_not_wait_for_the_accounting_lock() {
+        let policy = policy();
+        let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, 4000));
+        std::thread::scope(|scope| {
+            let guard = policy.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let policy = &policy;
+            scope.spawn(move || {
+                policy.check_peer(Protocol::Udp, [7; 32], endpoint).unwrap();
+                policy
+                    .check_accept(Protocol::Udp, endpoint, endpoint)
+                    .unwrap();
+                policy.check_endpoint(Protocol::Udp, endpoint).unwrap();
+                tx.send(()).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            result.unwrap();
+        });
+        policy.close();
+        assert!(matches!(
+            policy.check_peer(Protocol::Udp, [7; 32], endpoint),
+            Err(Error::Invalid("POLICY_CLOSED"))
+        ));
     }
 
     #[test]

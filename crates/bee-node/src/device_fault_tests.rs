@@ -576,7 +576,7 @@ fn transit_installer_and_inbound_labels_retire_without_network_abort() {
             &node.transports.sockets[0],
             Some(next),
             remote,
-            &bytes,
+            crate::native_io::UdpPayload::Metered(&bytes),
         )
         .unwrap();
         state.borrow_mut().queue.push_back((bytes, remote));

@@ -229,6 +229,101 @@ fn a_direct_datagram_over_the_byte_rate_is_dropped_instead_of_ending_the_poll() 
 }
 
 #[test]
+fn authenticated_udp_data_survives_an_empty_bucket_but_handshakes_and_probes_do_not() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    session(&mut nodes, 0, 1, 0).unwrap();
+    let path = crate::experiment::path(&mut nodes, &[0, 1], 0).unwrap();
+    let peer = nodes[1].id();
+    let remote = nodes[1].addresses().unwrap()[0];
+    for node in &mut nodes {
+        let policy = Arc::new(
+            DirectPolicy::new(bee_core::policy::Limits {
+                max_bytes_per_second: 1,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        policy.charge_bytes(1).unwrap();
+        node.native_io = NativeIo::new(None, policy);
+    }
+    let packet = crate::experiment::ipv4(&[42; 1700]);
+    let frames = nodes[0].send_packet(path, &packet, 8, None, 0).unwrap();
+    assert!(frames.len() > 1);
+    nodes[1].poll(WALL, 0).unwrap();
+    assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+    assert!(matches!(
+        nodes[0].begin_neighbor(peer, WALL, 0),
+        Err(Error::Invalid("POLICY_RATE_LIMIT"))
+    ));
+    assert!(matches!(
+        nodes[0].probe_all(WALL, 0),
+        Err(Error::Invalid("POLICY_RATE_LIMIT"))
+    ));
+    assert!(matches!(
+        nodes[0].send_udp_checked(0, Some(peer), remote, &frames[0]),
+        Err(Error::Invalid("POLICY_RATE_LIMIT"))
+    ));
+
+    // 同一已验证地址上的重放和篡改仍要计费；其他地址也不能借原帧创建重绑定候选。
+    let mut invalid = frames[0].clone();
+    *invalid.last_mut().unwrap() ^= 1;
+    let sender = &nodes[0].transports.sockets[0];
+    sender.send_to(&frames[0], remote).unwrap();
+    sender.send_to(&invalid, remote).unwrap();
+    let unknown = UdpSocket::bind("127.0.0.1:0").unwrap();
+    unknown.send_to(&frames[0], remote).unwrap();
+    let id = [91; 16];
+    let mut handshake =
+        Handshake::new_neighbor(&nodes[0].identity, &nodes[0].trust, peer, true, id, WALL).unwrap();
+    let initial = ControlSender::default()
+        .encode(
+            &nodes[0].identity,
+            nodes[0].trust.network,
+            peer,
+            &Payload::Signal {
+                ticket: None,
+                mode: Mode::NeighborAuth,
+                id,
+                step: 1,
+                cookie: [0; 16],
+                noise: handshake.write().unwrap(),
+            },
+            WALL,
+        )
+        .unwrap();
+    unknown.send_to(&initial, remote).unwrap();
+    let retries = nodes[1].stats.cookie_retries_sent;
+    let before = nodes[1]
+        .stats
+        .drop_reasons
+        .get("POLICY_RATE_LIMIT")
+        .copied()
+        .unwrap_or(0);
+    nodes[1].poll(WALL, 0).unwrap();
+    assert_eq!(nodes[1].stats.drop_reasons["POLICY_RATE_LIMIT"], before + 4);
+    assert_eq!(nodes[1].stats.cookie_retries_sent, retries);
+    assert_eq!(nodes[1].transports.rebindings.candidate_count(), 0);
+    assert!(nodes[1].receive_ip().is_none());
+}
+
+#[test]
+fn authenticated_udp_exceeds_one_default_bucket_without_spending_it() {
+    let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
+    session(&mut nodes, 0, 1, 0).unwrap();
+    let path = crate::experiment::path(&mut nodes, &[0, 1], 0).unwrap();
+    let packet = crate::experiment::ipv4(&[7; 1000]);
+    let frame = nodes[0].send_ip(path, &packet, 8, None, 0).unwrap();
+    let policy = DirectPolicy::default();
+    let capacity = policy.limits().max_bytes_per_second as usize;
+    // 只模拟同一秒内的发送计费；真实加密、重放与交付另由回环测试覆盖。
+    let payload = crate::native_io::UdpPayload::AuthenticatedData(&frame);
+    for _ in 0..(128 * 1024 * 1024 / frame.len()) {
+        payload.charge(&policy).unwrap();
+    }
+    policy.charge_bytes(capacity).unwrap();
+}
+
+#[test]
 fn initial_ack_output_exhaustion_keeps_a_retriable_signed_response() {
     let server = Identity::generate().unwrap();
     let client = Identity::generate().unwrap();

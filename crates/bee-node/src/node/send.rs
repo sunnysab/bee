@@ -1,4 +1,5 @@
 use super::Node;
+use crate::native_io::UdpPayload;
 use crate::*;
 
 #[derive(Clone)]
@@ -42,13 +43,23 @@ impl Node {
         Ok((hard, cap))
     }
 
-    /// One outbound datagram, authorized and charged by the transport policy.
+    /// 原始报文默认按控制流量计费。
     pub(crate) fn send_udp_checked(
         &mut self,
         index: usize,
         peer: Option<NodeId>,
         address: SocketAddr,
         bytes: &[u8],
+    ) -> Result<usize> {
+        self.send_udp_frame(index, peer, address, UdpPayload::Metered(bytes))
+    }
+
+    pub(crate) fn send_udp_frame(
+        &mut self,
+        index: usize,
+        peer: Option<NodeId>,
+        address: SocketAddr,
+        payload: UdpPayload<'_>,
     ) -> Result<usize> {
         #[cfg(target_os = "linux")]
         self.check_host_endpoint(address.ip())?;
@@ -60,7 +71,7 @@ impl Node {
             .ok_or(Error::Invalid("NO_SOCKET"))?;
         let result = self
             .native_io
-            .send_udp_checked(socket, peer, address, bytes);
+            .send_udp_checked(socket, peer, address, payload);
         if result.is_err() {
             self.check_native()?;
         }
@@ -107,7 +118,7 @@ impl Node {
     ) -> Result<()> {
         self.path_runtime
             .path_policy_family(path, Some(endpoint.address.is_ipv6()), self.id())?;
-        self.transmit_on_with_mode(next, endpoint, bytes, now, Some(path), Some(mode))
+        self.transmit_on(next, endpoint, bytes, now, Some((path, mode)))
     }
     pub(crate) fn transmit_on(
         &mut self,
@@ -115,27 +126,10 @@ impl Node {
         endpoint: Endpoint,
         bytes: &[u8],
         now: u64,
-        path: Option<PathId>,
+        data: Option<(PathId, IngressMode)>,
     ) -> Result<()> {
-        let mode = path.and_then(|path| {
-            self.path_runtime
-                .paths
-                .route(path, now / 1000)
-                .ok()
-                .map(|route| route.mode)
-        });
-        self.transmit_on_with_mode(next, endpoint, bytes, now, path, mode)
-    }
-
-    fn transmit_on_with_mode(
-        &mut self,
-        next: NodeId,
-        endpoint: Endpoint,
-        bytes: &[u8],
-        now: u64,
-        path: Option<PathId>,
-        mode: Option<IngressMode>,
-    ) -> Result<()> {
+        // 只有实际封装或转发 DATA 的调用者提供路径及模式。裸报文不能凭路径查表获得免计。
+        let (path, mode) = data.unzip();
         self.check_native()?;
         #[cfg(target_os = "linux")]
         self.check_native_sockets()?;
@@ -228,7 +222,7 @@ impl Node {
         if !peer.endpoints.contains_key(&address) {
             return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
         }
-        if classify(bytes) != FrameKind::Data
+        if kind != FrameKind::Data
             && (!peer.output.take(bytes.len(), now) || !self.output.take(bytes.len(), now))
         {
             return Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"));
@@ -249,7 +243,7 @@ impl Node {
             if let Some(permit) = &self.native_io.native {
                 stream.check_native(permit)?;
             }
-            if classify(bytes) == FrameKind::Control {
+            if kind == FrameKind::Control {
                 stream.charge_control()?;
             }
             if let Some(path) = path {
@@ -302,7 +296,13 @@ impl Node {
                     None
                 }
             };
-            let sent = match self.send_udp_checked(endpoint.socket, Some(next), address, bytes) {
+            let payload = match (&kind, mode) {
+                (FrameKind::Data, Some(IngressMode::HopAuth { .. })) => {
+                    UdpPayload::AuthenticatedData(bytes)
+                }
+                _ => UdpPayload::Metered(bytes),
+            };
+            let sent = match self.send_udp_frame(endpoint.socket, Some(next), address, payload) {
                 Ok(sent) => sent,
                 Err(error) => {
                     if let Error::Io(io) = &error
@@ -342,7 +342,7 @@ impl Node {
                 metrics.last_tx_ms = Some(now);
             }
         }
-        if classify(bytes) == FrameKind::Data {
+        if kind == FrameKind::Data {
             self.stats.wire_sent_data += 1;
             if is_tcp {
                 self.telemetry.tcp_enqueue(bytes.len() + 2);

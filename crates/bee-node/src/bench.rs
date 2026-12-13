@@ -127,7 +127,13 @@ impl Node {
         if frame.len() > budget {
             return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
         }
-        self.transmit_on(route.next, endpoint, &frame, now, Some(expected.path))?;
+        self.transmit_on(
+            route.next,
+            endpoint,
+            &frame,
+            now,
+            Some((expected.path, route.mode)),
+        )?;
         self.stats.sent_data += 1;
         Ok(())
     }

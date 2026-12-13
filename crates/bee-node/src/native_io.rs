@@ -1,5 +1,27 @@
 use super::*;
 
+/// 只有已加密并添加 HopTag 的发送方，或已验证入口 HopAuth 的中继，才能声明免计。
+#[derive(Clone, Copy)]
+pub(crate) enum UdpPayload<'a> {
+    Metered(&'a [u8]),
+    AuthenticatedData(&'a [u8]),
+}
+
+impl<'a> UdpPayload<'a> {
+    pub(crate) fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Metered(bytes) | Self::AuthenticatedData(bytes) => bytes,
+        }
+    }
+
+    pub(crate) fn charge(self, policy: &dyn TransportPolicy) -> Result<()> {
+        match self {
+            Self::AuthenticatedData(bytes) if classify(bytes) == FrameKind::Data => Ok(()),
+            _ => policy.charge_datagram(self.bytes().len()),
+        }
+    }
+}
+
 /// The capability and policy behind this Node's transport I/O. Transaction depth and
 /// cross-component retirement remain owned by `Node`.
 ///
@@ -104,53 +126,32 @@ impl NativeIo {
         self.peer_address_permitted(peer, address)
     }
 
-    /// Direct policy charging precedes the send, as it does for a native permit.
     pub(super) fn send_udp_checked(
         &self,
         socket: &runtime::Io<UdpSocket>,
         peer: Option<NodeId>,
         address: SocketAddr,
-        bytes: &[u8],
+        payload: UdpPayload<'_>,
     ) -> Result<usize> {
-        #[cfg(target_os = "linux")]
+        let bytes = payload.bytes();
         if self.native.is_none() {
-            self.charge_direct_send(peer, address, bytes)?;
+            let policy = self.transport_policy();
+            match peer {
+                Some(peer) => policy.check_peer(bee_core::native::Protocol::Udp, peer, address)?,
+                None if classify(bytes) == FrameKind::Data => {
+                    return Err(Error::Invalid("NATIVE_PEER_REQUIRED"));
+                }
+                None => policy.check_endpoint(bee_core::native::Protocol::Udp, address)?,
+            }
+            payload.charge(policy)?;
         }
-        // Android 上没有 permit：直接策略为每一次发送计价，和 Linux 的直连路径一致。
-        #[cfg(not(target_os = "linux"))]
-        self.charge_direct_send(peer, address, bytes)?;
         socket.try_core(tokio::io::Interest::WRITABLE, |socket| {
             #[cfg(target_os = "linux")]
             if let Some(permit) = &self.native {
-                return native::send_udp(permit, socket, peer, address, bytes);
+                return native::send_udp(permit, socket, peer, address, payload);
             }
             socket.send_to(bytes, address).map_err(Into::into)
         })
-    }
-
-    /// Charges one datagram to the direct policy: DATA pays bytes, control pays an attempt.
-    fn charge_direct_send(
-        &self,
-        peer: Option<NodeId>,
-        address: SocketAddr,
-        bytes: &[u8],
-    ) -> Result<()> {
-        // DATA charges bytes; control charges a datagram attempt and one control object.
-        let policy = self.transport_policy();
-        if classify(bytes) == FrameKind::Data {
-            policy.check_peer_and_charge_bytes(
-                bee_core::native::Protocol::Udp,
-                peer.ok_or(Error::Invalid("NATIVE_PEER_REQUIRED"))?,
-                address,
-                bytes.len(),
-            )
-        } else {
-            match peer {
-                Some(peer) => policy.check_peer(bee_core::native::Protocol::Udp, peer, address),
-                None => policy.check_endpoint(bee_core::native::Protocol::Udp, address),
-            }
-            .and_then(|()| policy.charge_datagram(bytes.len()))
-        }
     }
 
     pub(super) fn recv_udp(
@@ -167,19 +168,13 @@ impl NativeIo {
         })
     }
 
-    pub(super) fn check_received_udp(
-        &self,
-        local: SocketAddr,
-        remote: SocketAddr,
-        n: usize,
-    ) -> Result<()> {
+    pub(super) fn check_received_udp(&self, local: SocketAddr, remote: SocketAddr) -> Result<()> {
         self.transport_policy()
             .check_accept(bee_core::native::Protocol::Udp, local, remote)
             .and_then(|_| {
                 self.transport_policy()
                     .check_endpoint(bee_core::native::Protocol::Udp, remote)
             })
-            .and_then(|()| self.transport_policy().charge_bytes(n))
     }
     #[cfg(target_os = "linux")]
     pub(super) fn check_ingress(

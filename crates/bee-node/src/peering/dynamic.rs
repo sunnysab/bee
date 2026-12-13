@@ -1661,11 +1661,11 @@ impl Node {
         let mut tx_frames = 0;
         let mut tx_bytes = 0;
         let sent = frames.into_iter().try_for_each(|frame| {
-            if self.send_udp_checked(
+            if self.send_udp_frame(
                 endpoint.socket,
                 Some(instance.link.remote_node),
                 endpoint.address,
-                &frame,
+                crate::native_io::UdpPayload::AuthenticatedData(&frame),
             )? != frame.len()
             {
                 return Err(Error::Invalid("PARTIAL_DATAGRAM"));

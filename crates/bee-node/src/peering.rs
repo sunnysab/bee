@@ -1,3 +1,4 @@
+use crate::native_io::UdpPayload;
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 use bee_core::{
     EpochId, Error, NodeId, PathId, PeerContextId, Result, SessionScope,
@@ -674,7 +675,12 @@ impl Node {
             )?;
             for mut frame in frames {
                 frame.extend(channel.keys.hop.send.tag(channel.id, 1, &frame)?);
-                node.peering_send(trust, channel.endpoint, &frame, now)?;
+                node.peering_send(
+                    trust,
+                    channel.endpoint,
+                    UdpPayload::AuthenticatedData(&frame),
+                    now,
+                )?;
                 peer.traffic.tx_frames += 1;
                 peer.traffic.tx_bytes += frame.len() as u64;
                 node.stats.wire_sent_data += 1;
@@ -769,9 +775,10 @@ impl Node {
         &mut self,
         trust: &PeeringTrust,
         endpoint: Endpoint,
-        bytes: &[u8],
+        payload: UdpPayload<'_>,
         now: u64,
     ) -> Result<()> {
+        let bytes = payload.bytes();
         if self.transports.tcp_only
             || endpoint.tcp
             || bytes.len() > UDP_MAX
@@ -781,11 +788,11 @@ impl Node {
             return Err(Error::Invalid("PEERING_OUTPUT_DENIED"));
         }
         self.check_peering_transport(trust, endpoint.address)?;
-        if self.send_udp_checked(
+        if self.send_udp_frame(
             endpoint.socket,
             Some(trust.remote().1),
             endpoint.address,
-            bytes,
+            payload,
         )? != bytes.len()
         {
             return Err(Error::Invalid("PARTIAL_DATAGRAM"));
@@ -930,7 +937,12 @@ impl Node {
                 if let Some(channel) = peer.active.as_ref().filter(|c| c.id == id)
                     && let Some(confirm) = &channel.confirm
                 {
-                    return self.peering_send(&peer.config.trust, endpoint, confirm, now);
+                    return self.peering_send(
+                        &peer.config.trust,
+                        endpoint,
+                        UdpPayload::Metered(confirm),
+                        now,
+                    );
                 }
                 return Ok(());
             }
@@ -960,7 +972,12 @@ impl Node {
                 if retry.len() > bytes.len() {
                     return Err(Error::Invalid("AMPLIFICATION_RESOURCE_LIMITED"));
                 }
-                self.peering_send(&peer.config.trust, endpoint, &retry, now)?;
+                self.peering_send(
+                    &peer.config.trust,
+                    endpoint,
+                    UdpPayload::Metered(&retry),
+                    now,
+                )?;
                 self.stats.cookie_retries_sent += 1;
                 self.stats.unverified_response_bytes += retry.len() as u64;
                 return Ok(());
@@ -1181,7 +1198,12 @@ impl Node {
         let trust = &peer.config.trust;
         attempt.next_send = now.saturating_add(RETRY_MS);
         if !attempt.output.is_empty() {
-            self.peering_send(trust, attempt.endpoint, &attempt.output, now)?;
+            self.peering_send(
+                trust,
+                attempt.endpoint,
+                UdpPayload::Metered(&attempt.output),
+                now,
+            )?;
         }
         if let Phase::Ready(ch) = &attempt.phase
             && ch.remote_ready.is_some()

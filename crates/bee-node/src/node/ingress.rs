@@ -69,6 +69,11 @@ impl Node {
         let udp_arrival = matches!(transport, Some(TransportKind::Udp4 | TransportKind::Udp6));
         self.check_native()?;
         let kind = classify(bytes);
+        // DATA 前缀只决定是否推迟扣费。控制、探测和无 HopAuth 的实验端口先扣再处理。
+        let defer_charge = udp_arrival && require_hop_auth && kind == FrameKind::Data;
+        if udp_arrival && !defer_charge {
+            self.transport_policy().charge_bytes(bytes.len())?;
+        }
         let control_limit = if matches!(transport, Some(TransportKind::Tcp4 | TransportKind::Tcp6))
         {
             bee_wire::envelope::STREAM_MAX
@@ -85,6 +90,9 @@ impl Node {
             return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
         }
         if let Some(result) = self.peering_datagram(arrival, local, &kind, bytes, (wall, now)) {
+            if defer_charge && result.is_err() {
+                self.transport_policy().charge_bytes(bytes.len())?;
+            }
             return result;
         }
         let known = if arrival.tcp {
@@ -100,7 +108,8 @@ impl Node {
                 .is_some_and(|until| until > now)
         });
         #[cfg(target_os = "linux")]
-        let member_introduction = self.enrollment.is_some()
+        let member_introduction = kind == FrameKind::Control
+            && self.enrollment.is_some()
             && validated
             && bee_wire::envelope::SignedFrame::decode(bytes, control_limit).is_ok_and(|frame| {
                 frame.network == &self.trust.network
@@ -125,14 +134,54 @@ impl Node {
                 .unverified_input_bytes
                 .saturating_add(bytes.len() as u64);
         }
+        if kind == FrameKind::Data {
+            // 未验证地址最多触发一次受限的重绑定观察，必须先扣费再允许创建候选或发送挑战。
+            if defer_charge && !validated {
+                self.transport_policy().charge_bytes(bytes.len())?;
+            }
+            let result = (|| {
+                let limit = if validated {
+                    bee_wire::DATA_FRAME_MAX
+                } else {
+                    bee_wire::DATA_FRAME_MIN
+                };
+                if bytes.len() > limit {
+                    return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
+                }
+                #[cfg(target_os = "linux")]
+                self.native_io
+                    .check_ingress(local, address, known, transport)?;
+                if !arrival.tcp
+                    && let Some(result) = self.stun_at(socket_index, address, bytes, now)
+                {
+                    return result;
+                }
+                bee_wire::hop_fields(bytes)?;
+                if cookie_admission {
+                    if arrival.tcp {
+                        return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
+                    }
+                    return self.rebind_observe(socket_index, address, bytes, wall, now);
+                }
+                let peer = known.ok_or(Error::Invalid("UNKNOWN_ENDPOINT"))?;
+                self.trust.member(&peer)?;
+                if !validated
+                    || (arrival.tcp && !self.transports.tcp[&(socket_index, address)].ready)
+                {
+                    return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
+                }
+                let admitted =
+                    self.admit_data(bytes, peer, arrival, require_hop_auth, transport, now)?;
+                self.dispatch_data(admitted, now)
+            })();
+            // 地址只能定位会话。中继须通过 HopAuth 和重放检查，本地交付还须通过 E2E 验证。
+            if defer_charge && validated && result.is_err() {
+                self.transport_policy().charge_bytes(bytes.len())?;
+            }
+            return result;
+        }
         let limit = if kind == FrameKind::Pmtu && validated && udp_arrival {
             bee_wire::DATA_FRAME_MAX
-        } else if kind == FrameKind::Data {
-            if validated {
-                bee_wire::DATA_FRAME_MAX
-            } else {
-                bee_wire::DATA_FRAME_MIN
-            }
         } else {
             control_limit
         };
@@ -218,18 +267,12 @@ impl Node {
         {
             return result;
         }
-        match kind {
-            FrameKind::Unknown | FrameKind::Stun => {
-                return Err(Error::Invalid(if known.is_none() {
-                    "UNKNOWN_ENDPOINT"
-                } else {
-                    "BAD_TYPE"
-                }));
-            }
-            FrameKind::Data => {
-                bee_wire::hop_fields(bytes)?;
-            }
-            FrameKind::Control | FrameKind::Cookie | FrameKind::Pmtu => {}
+        if matches!(kind, FrameKind::Unknown | FrameKind::Stun) {
+            return Err(Error::Invalid(if known.is_none() {
+                "UNKNOWN_ENDPOINT"
+            } else {
+                "BAD_TYPE"
+            }));
         }
         #[cfg(target_os = "linux")]
         if udp_arrival
@@ -245,13 +288,6 @@ impl Node {
         let mut solicited = false;
         let mut rebind = false;
         if cookie_admission {
-            if kind == FrameKind::Data {
-                // The only entry that may create a bounded candidate; the frame still drops.
-                if arrival.tcp {
-                    return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
-                }
-                return self.rebind_observe(socket_index, address, bytes, wall, now);
-            }
             if kind != FrameKind::Control {
                 return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
             }
@@ -391,16 +427,6 @@ impl Node {
             self.trust.member(&peer)?;
         }
         match kind {
-            FrameKind::Data => {
-                if !validated
-                    || (arrival.tcp && !self.transports.tcp[&(socket_index, address)].ready)
-                {
-                    return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
-                }
-                let admitted =
-                    self.admit_data(bytes, peer, arrival, require_hop_auth, transport, now)?;
-                self.dispatch_data(admitted, now)
-            }
             FrameKind::Control => {
                 let parsed = bee_wire::envelope::SignedFrame::decode(bytes, control_limit)?;
                 if parsed.network != &self.trust.network {
@@ -990,9 +1016,7 @@ impl Node {
                 }
                 Ok(())
             }
-            FrameKind::Unknown | FrameKind::Stun | FrameKind::Cookie | FrameKind::Pmtu => {
-                Err(Error::Invalid("UNSUPPORTED_DATAGRAM"))
-            }
+            _ => Err(Error::Invalid("UNSUPPORTED_DATAGRAM")),
         }
     }
 
