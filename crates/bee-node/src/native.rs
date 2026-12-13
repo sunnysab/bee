@@ -612,6 +612,45 @@ pub(crate) fn send_batch(
         msg.msg_iov = &mut vectors[i];
         msg.msg_iovlen = 1;
     }
+    // UDP_SEGMENT 让内核只查一次路由。分段尺寸仅对这次发送生效，每段仍是一帧完整的 DATA。
+    if count > 1
+        && (1..=bee_wire::DATA_FRAME_MAX).contains(&frames[0].len())
+        && frames[..count].iter().all(|f| f.len() == frames[0].len())
+    {
+        let size = frames[0].len() as u16;
+        let mut msg = messages[0].msg_hdr;
+        msg.msg_iov = vectors.as_mut_ptr();
+        msg.msg_iovlen = count as _;
+        // SAFETY: usize 数组为一个 cmsghdr 和一个本机字节序 u16 提供对齐和尾部填充。
+        const SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<u16>() as u32) as usize };
+        let mut control = [0usize; SPACE.div_ceil(size_of::<usize>())];
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = SPACE as _;
+        // SAFETY: 控制区按 CMSG_SPACE 分配，地址、向量和帧均在同步 sendmsg 返回前保持有效。
+        let sent = unsafe {
+            let header = libc::CMSG_FIRSTHDR(&msg);
+            (*header).cmsg_level = libc::IPPROTO_UDP;
+            (*header).cmsg_type = libc::UDP_SEGMENT;
+            (*header).cmsg_len = libc::CMSG_LEN(size_of::<u16>() as u32) as _;
+            libc::CMSG_DATA(header).cast::<u16>().write_unaligned(size);
+            libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_DONTWAIT)
+        };
+        if sent >= 0 {
+            return Ok(if sent as usize == count * usize::from(size) {
+                count
+            } else {
+                0
+            });
+        }
+        let error = io::Error::last_os_error();
+        // 只有内核或出口不支持分段且整批未发出时才走逐报文提交。PMTU 和队列错误交还节点。
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::EINVAL | libc::EIO | libc::EOPNOTSUPP | libc::ENOPROTOOPT)
+        ) {
+            return Err(error);
+        }
+    }
     // SAFETY: sendmmsg 只读取地址和载荷；消息头与长度字段可写，缓冲区覆盖整个同步调用。
     let n = unsafe {
         libc::sendmmsg(
