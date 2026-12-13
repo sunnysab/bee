@@ -1352,19 +1352,50 @@ pub(crate) fn refresh_grant_file(
     node.replace_local_peering_grant(context, grant)
 }
 
+// 同一成员可能用一个启动凭据配置多条链路。每次轮换只发布首张已验证的新版凭据。
+fn publish_rotation_grant(
+    path: &Path,
+    previous: [u8; 32],
+    grant: &bee_core::peering::MemberGrant,
+) -> Result<()> {
+    use bee_core::peering::{MEMBER_GRANT_MAX_BYTES, MemberGrant};
+    let bytes = crate::fs::read_protected(path, MEMBER_GRANT_MAX_BYTES)?;
+    let old = MemberGrant::decode(&bytes)?;
+    if old.declaration == grant.declaration {
+        return Ok(());
+    }
+    if old.declaration != previous
+        || old.subject != grant.subject
+        || old.issuer != grant.issuer
+        || old.audience != grant.audience
+    {
+        return Err(Error::Invalid("PEERING_STALE_GRANT"));
+    }
+    if !super::reload::replace_file(path, &bytes, &grant.encode()?)? {
+        return Err(Error::Invalid("PEERING_GRANT_SYNC_FAILED"));
+    }
+    Ok(())
+}
+
 pub(crate) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
     let mappings = node
         .peering_mappings()
         .map(|route| {
             let status = node.peering_link_status(route.context, wall, now);
-            json!({
+            let mut mapping = json!({
                 "context": hex(&route.context.bytes()),
                 "local_gateway": hex(&route.local_gateway),
                 "role": status.role,
                 "handshake": status.handshake,
                 "last_rejection": status.last_rejection,
                 "traffic": status.traffic,
-            })
+            });
+            if let Some(link) = node.peering.dynamic_links.get(&route.context.bytes())
+                && link.renewal.is_some()
+            {
+                mapping["declaration"] = link.rotation_status(wall, now);
+            }
+            mapping
         })
         .collect::<Vec<_>>();
     json!({"configured": !mappings.is_empty(), "mappings": mappings})
@@ -1548,8 +1579,10 @@ async fn serve_config(
     if let Some(signer) = signer {
         node.attach_management_signer(signer)?;
     }
+    let mut issuer_files = Vec::new();
     if let Some(spec) = peering_grants {
         node.enable_peering_grants(spec.signer, spec.delegations, spec.initialize, initial)?;
+        issuer_files = spec.files;
     }
     node.require_address_forwarding()?;
     if let Some(config) = aggregate {
@@ -1560,6 +1593,7 @@ async fn serve_config(
     node.enable_service_plane(&service_dir, initialize, initial, 0)?;
     let mut last_host_mtu = None;
     let mut grant_files = Vec::new();
+    let mut rotation_files = Vec::new();
     let (mut bridge, mut guest) = open_initialized_service(&mut node, &directory, initialize, guest_bind, initialized, |node, guest| {
         for (ticket, endpoints) in bootstraps {
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
@@ -1582,11 +1616,14 @@ async fn serve_config(
                 export_prefixes: spec.export_prefixes,
                 import_prefixes: spec.import_prefixes,
             });
-            renewals.push((spec.renewal, spec.grant_file));
+            renewals.push((spec.renewal, spec.grant_file, spec.import_files));
         }
-        for (context, (renewal, file)) in node.register_dynamic_links(links)?.into_iter().zip(renewals) {
-            if let Some((authority, delegation)) = renewal {
+        for (context, (renewal, file, (declaration, observations, expectation))) in node.register_dynamic_links(links)?.into_iter().zip(renewals) {
+            if let Some((authority, delegation, local_file)) = renewal {
                 node.enable_link_grant_renewal(context, authority, delegation, initial)?;
+                let link = node.peering.dynamic_links.get_mut(&context.bytes()).expect("registered link");
+                link.watch_import(declaration, observations, expectation);
+                rotation_files.push((context, local_file, file, link.local_grant.declaration));
             } else {
                 grant_files.push((context, file));
             }
@@ -1669,6 +1706,7 @@ async fn serve_config(
     let mut next_proxy_refresh = 0;
     let mut next_bind_refresh = 0;
     let mut next_grant_refresh = 0;
+    let mut next_rotation = 0;
     let mut stop = false;
     let mut transport = match tcp_config {
         None => None,
@@ -1701,6 +1739,21 @@ async fn serve_config(
             retiring.reap(false).await?;
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
+            if now >= next_rotation && (!rotation_files.is_empty() || !issuer_files.is_empty()) && node.management_ready() {
+                next_rotation = now.saturating_add(1000);
+                if let Err(error) = node.refresh_issuer(&issuer_files, wall) { node.record_drop(error); }
+                for (context, local, file, digest) in &mut rotation_files {
+                    if let Err(error) = node.refresh_import(*context, wall) { node.record_drop(error); }
+                    if let Err(error) = node.refresh_renewal(*context, local, wall) { node.record_drop(error); }
+                    if let Some(link) = node.peering.dynamic_links.get(&context.bytes())
+                        && link.local_grant.declaration != *digest {
+                        match publish_rotation_grant(file, *digest, &link.local_grant) {
+                            Ok(()) => *digest = link.local_grant.declaration,
+                            Err(error) => node.record_drop(error),
+                        }
+                    }
+                }
+            }
             if now >= next_grant_refresh && !grant_files.is_empty() {
                 next_grant_refresh = now.saturating_add(5_000);
                 for (context, file) in &grant_files {

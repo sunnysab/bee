@@ -8,14 +8,17 @@ use bee_core::{
         PeeringObservationKey, PeeringObservationStore, PeeringVersion, peering_content_digest,
     },
     peering::{
-        AddressScope, ExportDeclaration, GrantExpectation, GrantPurpose, MemberGrant,
-        NetworkPairId, PeerLinkId, Role, SessionInstance,
+        ExportDeclaration, GrantExpectation, GrantPurpose, MemberGrant, NetworkPairId, PeerLinkId,
+        Role, SessionInstance,
     },
     routing::CidrPrefix,
     session::{DynamicPeeringHandshake, DynamicPeeringSession, E2ePayload},
 };
 use bee_wire::envelope::{SignedFrame, UDP_MAX};
 use std::{net::SocketAddr, sync::Arc};
+
+#[cfg(target_os = "linux")]
+pub(super) mod rotation;
 
 pub(crate) const DYNAMIC_SESSION_LIMIT: usize = 64;
 const DYNAMIC_FIRST_LABEL: u16 = 0x8000;
@@ -26,9 +29,7 @@ const KEEPALIVE_INTERVAL_MS: u64 = 15_000;
 #[derive(Clone)]
 pub struct DynamicPeeringTrust {
     expected: GrantExpectation,
-    scope: AddressScope,
-    not_before: u64,
-    expires: u64,
+    declaration: Arc<ExportDeclaration>,
     approval_key: [u8; 32],
     approval_op: [u8; 32],
 }
@@ -45,9 +46,24 @@ impl DynamicPeeringTrust {
         Ok(())
     }
 
-    fn check_grant(&self, node: &Node, grant: &MemberGrant, wall: u64) -> Result<()> {
-        self.check_approval(node)?;
-        if !(self.not_before..self.expires).contains(&wall) || grant.not_before < self.not_before {
+    fn check_live_approval(&self, node: &Node, wall: u64, now: u64) -> Result<()> {
+        let Err(error) = self.check_approval(node) else {
+            return Ok(());
+        };
+        #[cfg(target_os = "linux")]
+        if self.in_rotation(node, wall, now) {
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (wall, now);
+        Err(error)
+    }
+
+    fn check_grant(&self, node: &Node, grant: &MemberGrant, wall: u64, now: u64) -> Result<()> {
+        self.check_live_approval(node, wall, now)?;
+        if !(self.declaration.not_before..self.declaration.expires).contains(&wall)
+            || grant.not_before < self.declaration.not_before
+        {
             return Err(Error::Invalid("PEERING_DELEGATION_EXPIRED"));
         }
         #[cfg(target_os = "linux")]
@@ -74,8 +90,8 @@ impl DynamicPeeringTrust {
             }
         }
         let allowed = match grant.purpose {
-            GrantPurpose::PublisherToRecipient => &self.scope.sources,
-            GrantPurpose::RecipientToPublisher => &self.scope.destinations,
+            GrantPurpose::PublisherToRecipient => &self.declaration.scope.sources,
+            GrantPurpose::RecipientToPublisher => &self.declaration.scope.destinations,
         };
         if grant
             .addresses
@@ -93,8 +109,8 @@ impl DynamicPeeringTrust {
             GrantPurpose::RecipientToPublisher => (export, import),
         };
         for (routes, allowed) in [
-            (sources, &self.scope.sources),
-            (destinations, &self.scope.destinations),
+            (sources, &self.declaration.scope.sources),
+            (destinations, &self.declaration.scope.destinations),
         ] {
             if routes
                 .iter()
@@ -187,6 +203,8 @@ pub(crate) struct DynamicLink {
     pub(crate) local_grant: MemberGrant,
     #[cfg(target_os = "linux")]
     pub(crate) renewal: Option<crate::management::peering_grants::GrantRenewal>,
+    #[cfg(target_os = "linux")]
+    rotation: rotation::Rotation,
     pub(super) endpoints: Vec<SocketAddr>,
     // 手动发起的单次会话由调用方安装路由，关闭时一并释放链路。
     pub(super) route: Option<PeeringRoute>,
@@ -214,11 +232,13 @@ impl DynamicLink {
         let last_rejection =
             if !(self.local_grant.not_before..self.local_grant.expires).contains(&wall) {
                 Some("PEERING_GRANT_EXPIRED")
-            } else if !(self.trust.not_before..self.trust.expires).contains(&wall) {
+            } else if !(self.trust.declaration.not_before..self.trust.declaration.expires)
+                .contains(&wall)
+            {
                 Some("PEERING_DELEGATION_EXPIRED")
             } else {
                 self.trust
-                    .check_approval(node)
+                    .check_live_approval(node, wall, now)
                     .err()
                     .as_ref()
                     .map(super::rejection_code)
@@ -252,7 +272,7 @@ impl DynamicLink {
             return Some(0);
         }
         let due = active.expires_at_ms.saturating_sub(HALF_OPEN_TTL_MS);
-        (active.credential_expires < self.local_grant.expires.min(self.trust.expires)
+        (active.credential_expires < self.local_grant.expires.min(self.trust.declaration.expires)
             && due > active.established_at_ms)
             .then_some(due)
     }
@@ -415,6 +435,8 @@ impl Node {
                 endpoints,
                 #[cfg(target_os = "linux")]
                 renewal: None,
+                #[cfg(target_os = "linux")]
+                rotation: Default::default(),
                 route: Some(PeeringRoute {
                     context,
                     local_gateway: id.local_node,
@@ -482,9 +504,7 @@ impl Node {
             .op;
         Ok(DynamicPeeringTrust {
             expected,
-            scope: declaration.scope,
-            not_before: declaration.not_before,
-            expires: declaration.expires,
+            declaration: Arc::new(declaration),
             approval_key,
             approval_op,
         })
@@ -509,8 +529,8 @@ impl Node {
         {
             return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
         }
-        trust.check_approval(self)?;
-        if !(trust.not_before..trust.expires).contains(&wall) {
+        trust.check_live_approval(self, wall, now)?;
+        if !(trust.declaration.not_before..trust.declaration.expires).contains(&wall) {
             return Err(Error::Invalid("PEERING_DELEGATION_EXPIRED"));
         }
         let instance = SessionInstance {
@@ -592,6 +612,12 @@ impl Node {
         if now >= attempt.flight.deadline_ms {
             return Err(Error::Invalid("PEERING_HANDSHAKE_TIMEOUT"));
         }
+        #[cfg(target_os = "linux")]
+        if link.local_role == Role::Member
+            && let Some(registered) = self.peering.dynamic_links.get(&key)
+        {
+            attempt.trust = registered.handshake_trust(&grant, wall, now)?.clone();
+        }
         attempt
             .state
             .read(&payload, &grant, &attempt.trust.expected, wall)?;
@@ -637,6 +663,8 @@ impl Node {
                 endpoints: Vec::new(),
                 #[cfg(target_os = "linux")]
                 renewal: None,
+                #[cfg(target_os = "linux")]
+                rotation: Default::default(),
                 route: None,
                 attempt: None,
                 active: None,
@@ -785,13 +813,13 @@ impl Node {
         };
         link.next_attempt_ms = now.saturating_add(PUNCH_INTERVAL_MS);
         if !(link.local_grant.not_before..link.local_grant.expires).contains(&wall)
-            || !(link.trust.not_before..link.trust.expires).contains(&wall)
+            || !(link.trust.declaration.not_before..link.trust.declaration.expires).contains(&wall)
         {
             return Ok(());
         }
         let link = &self.peering.dynamic_links[&key];
         if id.local_role == Role::Gateway {
-            link.trust.check_approval(self)?;
+            link.trust.check_live_approval(self, wall, now)?;
             return self.send_dynamic_punch(id, self.peering_endpoint(address)?, now);
         }
         let attempt = self.start_dynamic_peering(
@@ -828,9 +856,10 @@ impl Node {
             .ok_or(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"))?;
         let endpoint = match attempt {
             DynamicAttempt::Noise(noise) => {
-                noise.trust.check_approval(self)?;
+                noise.trust.check_live_approval(self, wall, now)?;
                 if !(noise.grant.not_before..noise.grant.expires).contains(&wall)
-                    || !(noise.trust.not_before..noise.trust.expires).contains(&wall)
+                    || !(noise.trust.declaration.not_before..noise.trust.declaration.expires)
+                        .contains(&wall)
                 {
                     return Err(Error::Invalid("PEERING_GRANT_EXPIRED"));
                 }
@@ -894,7 +923,9 @@ impl Node {
         let renewal = link
             .active
             .as_ref()
-            .filter(|old| self.live_dynamic_forwarding(old, wall, now) && entry.continues(old))
+            .filter(|old| {
+                self.live_dynamic_forwarding(old, wall, now) && entry.continues(old, link)
+            })
             .map(|old| {
                 let generation = old
                     .generation
@@ -996,8 +1027,9 @@ impl Node {
                     return Some("PEERING_HANDSHAKE_TIMEOUT");
                 }
                 match attempt {
-                    DynamicAttempt::Noise(a) => (wall >= a.grant.expires.min(a.trust.expires))
-                        .then_some("PEERING_GRANT_EXPIRED"),
+                    DynamicAttempt::Noise(a) => (wall
+                        >= a.grant.expires.min(a.trust.declaration.expires))
+                    .then_some("PEERING_GRANT_EXPIRED"),
                     DynamicAttempt::Pending(entry) => entry
                         .expired(wall, now)
                         .then_some("PEERING_SESSION_EXPIRED"),
@@ -1027,6 +1059,8 @@ impl Node {
             {
                 retired.push(link.retiring.take().expect("retiring session").channel);
             }
+            #[cfg(target_os = "linux")]
+            link.retire_rotation(wall, now);
             if !link.has_channel() && (was_live || (link.route.is_none() && link.attempt.is_none()))
             {
                 unused.push((key, link.id));
@@ -1091,7 +1125,7 @@ impl Node {
         self.reap_dynamic_peering_sessions(wall, now);
         let local = &*self;
         local.peering.dynamic_sessions().filter(move |entry| {
-            entry.trust.check_approval(local).is_ok()
+            entry.trust.check_live_approval(local, wall, now).is_ok()
                 && network.is_none_or(|id| entry.instance.link.remote_network == id)
                 && node.is_none_or(|id| entry.instance.link.remote_node == id)
         })
@@ -1110,7 +1144,7 @@ impl Node {
         if entry.instance.link != link {
             return None;
         }
-        entry.trust.check_approval(self).ok()?;
+        entry.trust.check_live_approval(self, wall, now).ok()?;
         let entry = self
             .peering
             .dynamic_links
@@ -1185,7 +1219,7 @@ impl Node {
         let credential_expires = local_grant
             .expires
             .min(session.grant.expires)
-            .min(trust.expires);
+            .min(trust.declaration.expires);
         let mut entry = DynamicPeeringEntry {
             instance,
             endpoint,
@@ -1344,7 +1378,7 @@ impl Node {
                 return Err(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"));
             }
             if let Some(output) = attempt.flight().reply(&payload) {
-                link.trust.check_approval(self)?;
+                link.trust.check_live_approval(self, wall, now)?;
                 return self.send_dynamic_peering(endpoint, id, &output, now);
             }
         }
@@ -1353,13 +1387,16 @@ impl Node {
                 if link.attempt.is_some() {
                     return Err(Error::Invalid("PEERING_HANDSHAKE_BUSY"));
                 }
-                let trust = link.trust.clone();
                 let local_grant = link.local_grant.clone();
                 if !(local_grant.not_before..local_grant.expires).contains(&wall) {
                     return Err(Error::Invalid("PEERING_GRANT_EXPIRED"));
                 }
                 let grant = MemberGrant::decode(grant)?;
-                trust.check_grant(self, &grant, wall)?;
+                #[cfg(target_os = "linux")]
+                let trust = link.handshake_trust(&grant, wall, now)?.clone();
+                #[cfg(not(target_os = "linux"))]
+                let trust = link.trust.clone();
+                trust.check_grant(self, &grant, wall, now)?;
                 self.peering_handshake_capacity()?;
                 self.admission.handshake(now)?;
                 let mut state =
@@ -1573,7 +1610,7 @@ impl Node {
     ) -> bool {
         wall >= entry.not_before
             && !entry.expired(wall, now)
-            && entry.trust.check_approval(self).is_ok()
+            && entry.trust.check_live_approval(self, wall, now).is_ok()
             && self
                 .path_runtime
                 .paths
@@ -1695,7 +1732,7 @@ impl Node {
                     .find(|entry| entry.local_label == label)
             })
             .ok_or(Error::Invalid("PEERING_SESSION_EXPIRED"))?;
-        entry.trust.check_approval(self)?;
+        entry.trust.check_live_approval(self, wall, now)?;
         if entry.endpoint != endpoint
             || endpoint.tcp
             || self.transports.tcp_only
@@ -1802,7 +1839,7 @@ fn verify_dynamic_control(
 }
 
 // 有效期、序号和签名随续签变化。地址按协议规定的 IPv4、IPv6 顺序编码。
-fn same_grant_scope(a: &MemberGrant, b: &MemberGrant) -> bool {
+fn same_grant_scope(a: &MemberGrant, b: &MemberGrant, rotated: bool) -> bool {
     a.publisher == b.publisher
         && a.recipient == b.recipient
         && a.subject == b.subject
@@ -1810,8 +1847,7 @@ fn same_grant_scope(a: &MemberGrant, b: &MemberGrant) -> bool {
         && a.audience == b.audience
         && a.purpose == b.purpose
         && a.generation == b.generation
-        && a.version == b.version
-        && a.declaration == b.declaration
+        && (rotated || (a.version == b.version && a.declaration == b.declaration))
         && a.ticket_revision == b.ticket_revision
         && a.addresses
             .iter()
@@ -1820,13 +1856,20 @@ fn same_grant_scope(a: &MemberGrant, b: &MemberGrant) -> bool {
 }
 
 impl DynamicPeeringEntry {
-    fn continues(&self, previous: &Self) -> bool {
+    fn continues(&self, previous: &Self, link: &DynamicLink) -> bool {
+        #[cfg(target_os = "linux")]
+        let (local, remote) = link.rotated_grants(previous, self);
+        #[cfg(not(target_os = "linux"))]
+        let (local, remote) = {
+            let _ = link;
+            (false, false)
+        };
         self.instance.link == previous.instance.link
             && self.trust.approval_key == previous.trust.approval_key
-            && self.trust.approval_op == previous.trust.approval_op
-            && self.trust.scope == previous.trust.scope
-            && same_grant_scope(&self.local_grant, &previous.local_grant)
-            && same_grant_scope(&self.session.grant, &previous.session.grant)
+            && (remote || self.trust.approval_op == previous.trust.approval_op)
+            && self.trust.declaration.scope == previous.trust.declaration.scope
+            && same_grant_scope(&self.local_grant, &previous.local_grant, local)
+            && same_grant_scope(&self.session.grant, &previous.session.grant, remote)
     }
 
     fn expired(&self, wall: u64, now: u64) -> bool {
@@ -1866,7 +1909,7 @@ impl DynamicPeeringEntry {
         {
             return Err(Error::Invalid("PEERING_SESSION_EXPIRED"));
         }
-        self.trust.check_grant(node, &self.session.grant, wall)
+        self.trust.check_grant(node, &self.session.grant, wall, now)
     }
 }
 
@@ -1876,7 +1919,7 @@ mod tests {
     use super::super::tests::{WALL, observation_key, packet, setup_with_roots};
     use super::*;
     use crate::test_support::TempDir;
-    use bee_core::identity::Identity;
+    use bee_core::{identity::Identity, peering::AddressScope};
     use bee_wire::{FrameKind, classify};
     use std::path::Path;
 
@@ -3036,6 +3079,194 @@ mod tests {
                 "{change}"
             );
         }
+    }
+
+    #[test]
+    fn rotation_preserves_packets_and_limits_the_previous_approval() {
+        use bee_core::management::{Action, Claims, Op, PERMANENT, PeeringApproval};
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = TempDir::new("bee-rotation");
+        let root = Identity::generate().unwrap();
+        let other = Identity::generate().unwrap();
+        let issuer = Identity::generate().unwrap();
+        let local = declaration(
+            &root,
+            &issuer,
+            GrantPurpose::PublisherToRecipient,
+            WALL + 900,
+        );
+        let remote = declaration(
+            &other,
+            &issuer,
+            GrantPurpose::RecipientToPublisher,
+            WALL + 900,
+        );
+        let next = ExportDeclaration {
+            version: 2,
+            expires: WALL + 1800,
+            ..remote.clone()
+        }
+        .sign(&other)
+        .unwrap();
+        let ([mut a, mut b], context, root, _) =
+            setup_with_roots(dir.path(), root, other, Some([&local, &remote]));
+        a.peering.peers.clear();
+        b.peering.peers.clear();
+        let mut left = dynamic_grant(&a.identity, &issuer, &local);
+        let right = dynamic_grant(&b.identity, &issuer, &remote);
+        let old = a
+            .authorize_dynamic_peering(
+                dynamic_expectation(&right),
+                remote.issuer,
+                remote.clone(),
+                &observed(&a, &remote),
+                WALL,
+            )
+            .unwrap();
+        let trust = b
+            .authorize_dynamic_peering(
+                dynamic_expectation(&left),
+                local.issuer,
+                local.clone(),
+                &observed(&b, &local),
+                WALL,
+            )
+            .unwrap();
+        a.configure_dynamic_peering_initiator(
+            left.clone(),
+            old.clone(),
+            b.addresses().unwrap(),
+            prefixes(),
+            import_prefixes(),
+        )
+        .unwrap();
+        b.configure_dynamic_peering_receiver(right.clone(), trust, import_prefixes(), prefixes())
+            .unwrap();
+        start_handshake(&mut a, &mut b, 0);
+        finish_handshake(&mut a, &mut b, 2);
+        let identity = only_link(&a).active.as_ref().unwrap().forwarding().identity;
+        let send = |a: &mut Node, b: &mut Node, now| {
+            let ip = packet(64);
+            a.send_peering_ip(context, &ip, WALL, now).unwrap();
+            deliver(b, now);
+            assert_eq!(b.receive_peering_ip(WALL, now).unwrap().packet, ip);
+        };
+        send(&mut a, &mut b, 3);
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        };
+        let mut store = observed(&a, &remote);
+        let obs = write("observations", &store.encode());
+        let data = next.encode().unwrap();
+        let digest = peering_content_digest(&data);
+        let mut fresh = right.clone();
+        fresh.version = next.version;
+        fresh.sequence += 1;
+        fresh.declaration = digest;
+        let fresh = fresh.sign(&issuer).unwrap();
+        only_link_mut(&mut a).watch_import(
+            write("declaration", &data),
+            obs.clone(),
+            write("expectation", &dynamic_expectation(&fresh).encode()),
+        );
+        assert_eq!(only_link(&a).rotation_status(WALL, 4)["phase"], "active");
+        let state = a.authorized_config().unwrap();
+        let key = observation_key(&next);
+        store
+            .observe(
+                key,
+                PeeringVersion {
+                    generation: 1,
+                    version: 2,
+                },
+                digest,
+                state,
+            )
+            .unwrap();
+        let op = Op::signed(
+            &root,
+            Claims {
+                network: local.publisher,
+                epoch: 1,
+                author_seq: state.next_root_sequence().unwrap(),
+                issued: WALL,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: vec![],
+            },
+            Action::PeeringApproval(PeeringApproval {
+                import_key: old.approval_key,
+                generation: 1,
+                version: 2,
+                digest,
+                limits: digest,
+                expected_op: old.approval_op,
+                enabled: true,
+            }),
+        )
+        .unwrap();
+        let version = a.address_view().unwrap().version;
+        a.attach_management_signer(root).unwrap();
+        a.submit_config(op, WALL, 5).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            a.management_tick(WALL, 5).unwrap();
+            assert_eq!(a.address_view().unwrap().version, version);
+            send(&mut a, &mut b, 5);
+            if old.check_approval(&a).is_err() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+        }
+        assert_eq!(only_link(&a).rotation_status(WALL, 6)["phase"], "pending");
+        assert!(a.refresh_import(context, WALL).is_err());
+        store
+            .clear_denial(key, a.authorized_config().unwrap())
+            .unwrap();
+        store.save(&obs).unwrap();
+        a.refresh_import(context, WALL).unwrap();
+        let link = only_link(&a);
+        assert_eq!(link.rotation_status(WALL, 7)["phase"], "dual_open");
+        for grant in [&right, &fresh] {
+            let trust = link.handshake_trust(grant, WALL, 7).unwrap();
+            bee_core::peering::verify_for_network(grant, &trust.expected, WALL).unwrap();
+            trust.check_grant(&a, grant, WALL, 7).unwrap();
+        }
+        let published = a.access_gate.management_view.as_ref().unwrap();
+        let deadline = published.now + (WALL + 360 - published.wall) * 1000;
+        assert!(
+            old.check_live_approval(&a, WALL + 359, deadline - 1)
+                .is_ok()
+        );
+        assert!(old.check_live_approval(&a, WALL + 360, 7).is_err());
+        assert!(old.check_live_approval(&a, WALL, deadline).is_err());
+        send(&mut b, &mut a, 8);
+        only_link_mut(&mut b).rotating_local(right.declaration, digest);
+        b.replace_local_peering_grant(context, fresh).unwrap();
+        left.sequence += 1;
+        a.replace_local_peering_grant(context, left.sign(&issuer).unwrap())
+            .unwrap();
+        start_handshake(&mut a, &mut b, 10);
+        send(&mut a, &mut b, 12);
+        finish_handshake(&mut a, &mut b, 13);
+        send(&mut b, &mut a, 14);
+        assert_eq!(
+            only_link(&a).active.as_ref().unwrap().forwarding().identity,
+            identity
+        );
+        assert!(only_link(&a).handshake_trust(&right, WALL, 15).is_err());
+        a.reap_dynamic_peering_sessions(WALL, 11_000);
+        assert!(old.check_live_approval(&a, WALL, 11_002).is_err());
+        // 旧凭据本身仍在有效期内，退役后由当前委派明确拒绝。
+        right.verify_signature_at(WALL + 11).unwrap();
+        let trust = only_link(&a)
+            .handshake_trust(&right, WALL + 11, 11_002)
+            .unwrap();
+        assert!(bee_core::peering::verify_for_network(&right, &trust.expected, WALL + 11).is_err());
+        send(&mut a, &mut b, 11_003);
     }
 
     #[test]

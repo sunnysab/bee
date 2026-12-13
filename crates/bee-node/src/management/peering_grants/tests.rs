@@ -327,3 +327,96 @@ fn grant_packets_are_direct_and_cannot_select_a_different_member_or_network() {
             .is_err()
     );
 }
+
+#[test]
+fn rotation_switches_issuer_and_immediately_renews_without_waiting_for_expiry() {
+    let (mut lab, _) = fixture(true);
+    lab.pump(0, 5000);
+    let node = &mut lab.nodes[0];
+    let (context, grant) = node.local_peering_grant(PURPOSE).unwrap();
+    let old = grant.clone();
+    let renewal = node.peering.dynamic_links[&context.bytes()]
+        .renewal
+        .as_ref()
+        .unwrap();
+    let key = renewal.delegation.key();
+    let path = renewal.delegation.observations_file.clone();
+    let mut observations = PeeringObservationStore::load(&path).unwrap();
+    let plane = node.management_plane.as_ref().unwrap();
+    let root = plane.signer.as_ref().unwrap();
+    let next = ExportDeclaration {
+        version: 2,
+        expires: WALL + 3600,
+        ..renewal.delegation.declaration.clone()
+    }
+    .sign(root)
+    .unwrap();
+    let file = lab.dir.join("next");
+    let bytes = next.encode().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(&file, &bytes).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let digest = peering_content_digest(&bytes);
+    let import_key = key.digest().unwrap();
+    let state = &plane.state;
+    observations
+        .observe(
+            key,
+            PeeringVersion {
+                generation: 1,
+                version: 2,
+            },
+            digest,
+            state,
+        )
+        .unwrap();
+    let op = super::super::tests::op(
+        root,
+        state.next_root_sequence().unwrap(),
+        Action::PeeringApproval(PeeringApproval {
+            import_key,
+            generation: 1,
+            version: 2,
+            digest,
+            limits: digest,
+            expected_op: state.peering_approval(&import_key).unwrap().op,
+            enabled: true,
+        }),
+        vec![],
+    );
+    node.submit_config(op, WALL + 5, 5000).unwrap();
+    lab.pump(5000, 8000);
+    let node = &mut lab.nodes[0];
+    assert!(node.refresh_renewal(context, &file, WALL + 8).is_err());
+    observations
+        .clear_denial(key, node.authorized_config().unwrap())
+        .unwrap();
+    observations.save(&path).unwrap();
+    node.refresh_issuer(std::slice::from_ref(&file), WALL + 8)
+        .unwrap();
+    node.refresh_renewal(context, &file, WALL + 8).unwrap();
+    lab.pump(8000, 9000);
+    let grant = lab.nodes[0].local_peering_grant(PURPOSE).unwrap().1;
+    assert_eq!((grant.version, grant.declaration), (2, digest));
+    assert!(grant.sequence > old.sequence && grant.not_before < old.expires - 60);
+    grant.verify_signature_at(WALL + 9).unwrap();
+}
+
+#[test]
+fn rotation_without_a_new_approval_keeps_the_current_grant_and_schedule() {
+    let (mut lab, _) = fixture(true);
+    lab.pump(0, 5_000);
+    let node = &mut lab.nodes[0];
+    let (context, issued) = node.local_peering_grant(PURPOSE).unwrap();
+    let issued = issued.clone();
+    let missing = lab.dir.join("no-successor");
+    node.refresh_import(context, WALL + 5).unwrap();
+    node.refresh_issuer(std::slice::from_ref(&missing), WALL + 5)
+        .unwrap();
+    node.refresh_renewal(context, &missing, WALL + 5).unwrap();
+    lab.pump(5_000, 10_000);
+    let node = &lab.nodes[0];
+    assert_eq!(node.local_peering_grant(PURPOSE).unwrap().1, &issued);
+    let link = &node.peering.dynamic_links[&context.bytes()];
+    assert_eq!(link.rotation_status(WALL + 10, 10_000)["phase"], "active");
+}

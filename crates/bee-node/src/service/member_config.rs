@@ -669,6 +669,7 @@ pub(super) struct PeeringGrantSpec {
     pub signer: Identity,
     pub initialize: bool,
     pub delegations: Vec<LocalGrantDelegation>,
+    pub files: Vec<PathBuf>,
 }
 
 fn local_grant_delegation(field: &Field<'_>, audience: [u8; 32]) -> Result<LocalGrantDelegation> {
@@ -683,12 +684,14 @@ fn local_grant_delegation(field: &Field<'_>, audience: [u8; 32]) -> Result<Local
 
 fn peering_grant_config(field: Field<'_>) -> Result<PeeringGrantSpec> {
     field.keys(&["signer_file", "initialize", "delegations"])?;
+    let mut files = Vec::new();
     let delegations = field
         .child("delegations")
         .array(1..=32)?
         .into_iter()
         .map(|item| {
             item.keys(&["declaration_file", "observations_file", "audience"])?;
+            files.push(item.child("declaration_file").file_path()?);
             local_grant_delegation(&item, item.child("audience").decode()?)
         })
         .collect::<Result<_>>()?;
@@ -700,6 +703,7 @@ fn peering_grant_config(field: Field<'_>) -> Result<PeeringGrantSpec> {
             .transpose()?
             .unwrap_or(false),
         delegations,
+        files,
     })
 }
 
@@ -712,7 +716,8 @@ pub(super) struct DynamicPeeringSpec {
     pub expectation: bee_core::peering::GrantExpectation,
     pub grant: bee_core::peering::MemberGrant,
     pub grant_file: PathBuf,
-    pub renewal: Option<(NodeId, LocalGrantDelegation)>,
+    pub renewal: Option<(NodeId, LocalGrantDelegation, PathBuf)>,
+    pub import_files: (PathBuf, PathBuf, PathBuf),
     /// 已知的对端可达地址。链路角色由凭据方向决定。
     pub endpoints: Vec<SocketAddr>,
     pub export_prefixes: Vec<bee_core::routing::CidrPrefix>,
@@ -850,11 +855,17 @@ fn dynamic_peering_config(
             Ok((
                 item.child("authority").decode()?,
                 local_grant_delegation(&item, grant.audience)?,
+                item.child("declaration_file").file_path()?,
             ))
         })
         .transpose()?;
     Ok(DynamicPeeringSpec {
         renewal,
+        import_files: (
+            declaration_file.text()?.into(),
+            observations_file.text()?.into(),
+            expectation_field.text()?.into(),
+        ),
         remote_root,
         declaration,
         observations,

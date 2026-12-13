@@ -174,6 +174,7 @@ pub(crate) struct Plane {
     kernel_routes: Option<(u64, u64, u64)>,
     worker: Option<JoinHandle<()>>,
     busy: bool,
+    approval_only: bool,
     disabled: bool,
     round: u64,
     proposal_at: u64,
@@ -328,6 +329,7 @@ impl Plane {
             kernel_routes: None,
             worker: Some(worker),
             busy: false,
+            approval_only: false,
             disabled: false,
             round: 1,
             proposal_at: 0,
@@ -400,6 +402,32 @@ impl Plane {
             addresses,
         })
     }
+    // 限定为已验证的单条后继批准；混合提交、撤销和无法核对历史的视图照常暂停转发。
+    fn approval_update(&self, next: &State) -> bool {
+        let (seq, previous) = self.state.head();
+        if next.is_unavailable() || next.head().0 != seq.saturating_add(1) {
+            return false;
+        }
+        let Some(commit) = next.commits_from(next.head().0, 1).pop() else {
+            return false;
+        };
+        let bee_core::management::Action::PeeringApproval(a) = commit.op.action else {
+            return false;
+        };
+        commit.previous == previous
+            && a.enabled
+            && a.limits == a.digest
+            && self
+                .state
+                .peering_approval(&a.import_key)
+                .is_some_and(|old| {
+                    old.approval.enabled
+                        && old.op == a.expected_op
+                        && old.approval.generation == a.generation
+                        && old.approval.version < a.version
+                })
+    }
+
     fn enqueue_candidate(&mut self, candidate: Candidate) -> Result<()> {
         candidate.addresses.ensure_successor(&self.addresses)?;
         if let Some(service) = &self.grants {
@@ -412,7 +440,16 @@ impl Plane {
         if self.busy {
             return Err(Error::Invalid("MANAGEMENT_COMMIT_BUSY"));
         }
-        self.ready.store(false, Ordering::Release);
+        // 单条批准不改变地址或防火墙规则。写盘时仍发布上一个完整视图，写入失败照常关闭。
+        self.approval_only = !self.materialization_failed
+            && candidate.addresses.revision() == self.addresses.revision()
+            && candidate
+                .configuration
+                .as_ref()
+                .is_some_and(|next| self.approval_update(next));
+        if !self.approval_only {
+            self.ready.store(false, Ordering::Release);
+        }
         let result = match self.sender.as_ref() {
             Some(sender) => sender
                 .try_send(candidate)
@@ -420,6 +457,7 @@ impl Plane {
             None => Err(Error::Invalid("MANAGEMENT_WORKER_STOPPED")),
         };
         if let Err(error) = result {
+            self.ready.store(false, Ordering::Release);
             self.disabled = true;
             return Err(error);
         }
@@ -850,7 +888,10 @@ impl Plane {
                 let previous = self.state.head().0;
                 self.state = published.configuration;
                 self.addresses = published.addresses;
-                self.version.fetch_add(1, Ordering::AcqRel);
+                if !self.approval_only {
+                    self.version.fetch_add(1, Ordering::AcqRel);
+                }
+                self.approval_only = false;
                 self.busy = false;
                 if self.disabled && !self.state.is_unavailable() {
                     let mut failed = (*self.state).clone();
@@ -1625,6 +1666,10 @@ impl Node {
         if let Some(view) = &mut self.access_gate.management_view {
             let previous = view.state.head();
             let effective_wall = view.wall_at(Some(now)).max(wall);
+            if previous != plane.state.head() {
+                self.peering
+                    .begin_rotations(&view.state, &plane.state, effective_wall, now);
+            }
             view.state = plane.state.clone();
             if self.telemetry.enabled() && !Arc::ptr_eq(&view.addresses, &plane.addresses) {
                 let previous: std::collections::BTreeSet<_> = view
@@ -1663,7 +1708,7 @@ impl Node {
                 self.inbox.clear();
             }
             view.ready.store(
-                !plane.busy
+                (!plane.busy || (plane.approval_only && view.ready.load(Ordering::Acquire)))
                     && !plane.has_pending_member_claims()
                     && !plane.disabled
                     && !plane.materialization_failed

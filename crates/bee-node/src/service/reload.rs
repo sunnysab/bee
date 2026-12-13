@@ -685,7 +685,7 @@ fn decorate_table(new: &mut Table, old: &Table) {
 }
 
 /// `Ok(false)` means rename succeeded but directory durability could not be confirmed.
-fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<bool> {
+pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<bool> {
     let parent = path.parent().ok_or(BAD)?;
     let name = path.file_name().ok_or(BAD)?;
     if parent.canonicalize()? != parent {

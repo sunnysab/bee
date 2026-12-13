@@ -7,7 +7,6 @@ use bee_core::{
     Error, NodeId, PeerContextId, Result, SessionScope,
     conntrack::{self, Conntrack, DynamicLease},
     firewall::{self, Authorization, DenyReason, Direction, FirewallRule, Verdict},
-    management::CommitId,
     packet::PacketView,
 };
 use bee_path::manager::FlowKey;
@@ -49,7 +48,7 @@ pub(super) struct Forwarding {
 }
 
 struct Policy {
-    facts: (CommitId, u64, ForwardingIdentity),
+    facts: (u64, ForwardingIdentity),
     version: u64,
     rules: Vec<FirewallRule>,
 }
@@ -79,11 +78,7 @@ impl Forwarding {
             .as_ref()
             .filter(|view| view.active())
             .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
-        let facts = (
-            state.head().1,
-            view.version.load(Ordering::Acquire),
-            session.identity,
-        );
+        let facts = (view.version.load(Ordering::Acquire), session.identity);
         let new_rules = || {
             state
                 .configured_firewall_rules(&context.bytes())
@@ -101,7 +96,7 @@ impl Forwarding {
                 .version
                 .checked_add(1)
                 .ok_or(Error::Invalid("PEERING_POLICY_VERSION_EXHAUSTED"))?;
-            // 只有治理头改变时，规则集合才可能改变。
+            // 仅批准续期保持视图版本；规则、地址等其他治理变化均更新版本。
             if policy.facts.0 != facts.0 {
                 policy.rules = new_rules();
             }

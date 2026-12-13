@@ -47,6 +47,8 @@ const FRAME_BUDGET: u16 = DATA_FRAME_MIN as u16;
 mod dynamic;
 pub(crate) use dynamic::DYNAMIC_SESSION_LIMIT;
 use dynamic::DynamicLink;
+#[cfg(target_os = "linux")]
+pub(crate) use dynamic::rotation::successor;
 pub use dynamic::{
     DynamicLinkConfig, DynamicPeeringAttempt, DynamicPeeringEntry, DynamicPeeringTrust,
 };
@@ -1631,7 +1633,7 @@ mod tests {
             generation: declaration.generation,
             version: declaration.version,
             digest: peering_content_digest(&declaration.encode().unwrap()),
-            limits: [5; 32],
+            limits: peering_content_digest(&declaration.encode().unwrap()),
             expected_op: [0; 32],
             enabled: true,
         }));

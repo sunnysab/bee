@@ -90,6 +90,30 @@ impl LocalGrantDelegation {
         Ok(observations)
     }
 
+    // 仅在治理批准发生变化时读新文件，沿用原来的签发者、受众和观察记录。
+    fn refresh(
+        &mut self,
+        file: &Path,
+        state: &State,
+        issuer: [u8; 32],
+        wall: u64,
+    ) -> Result<Option<[u8; 32]>> {
+        let approval = state
+            .peering_approval(&self.key().digest()?)
+            .ok_or(Error::Invalid("PEERING_APPROVAL_REQUIRED"))?;
+        if approval.approval.version == self.declaration.version {
+            return Ok(None);
+        }
+        let next = Self {
+            declaration: crate::peering::successor(file, &self.declaration, approval, wall)?,
+            observations_file: self.observations_file.clone(),
+            audience: self.audience,
+        };
+        next.check(state, issuer, wall)?;
+        *self = next;
+        Ok(Some(approval.approval.digest))
+    }
+
     fn address(
         &self,
         ipam: &ipam::State,
@@ -302,8 +326,15 @@ pub(crate) struct GrantRenewal {
     authority: NodeId,
     context: PeerContextId,
     delegation: LocalGrantDelegation,
+    digest: [u8; 32],
     request_id: Option<[u8; 16]>,
     retry_at: u64,
+}
+
+impl GrantRenewal {
+    pub(crate) fn declaration_expires(&self) -> u64 {
+        self.delegation.declaration.expires
+    }
 }
 
 impl Node {
@@ -414,9 +445,64 @@ impl Node {
             authority,
             context,
             delegation,
+            digest: expected.declaration,
             request_id: None,
             retry_at: 0,
         });
+        Ok(())
+    }
+
+    pub(crate) fn refresh_issuer(&mut self, files: &[PathBuf], wall: u64) -> Result<()> {
+        let Some((signer, items)) = self
+            .management_plane
+            .as_mut()
+            .and_then(|plane| plane.grants.as_mut())
+            .and_then(|service| service.signing.as_mut())
+        else {
+            return Ok(());
+        };
+        let state = &self
+            .access_gate
+            .management_view
+            .as_ref()
+            .expect("authorized view")
+            .state;
+        let mut result = Ok(());
+        for (item, file) in items.iter_mut().zip(files) {
+            result = result.and(item.refresh(file, state, signer.public(), wall).map(|_| ()));
+        }
+        result
+    }
+
+    pub(crate) fn refresh_renewal(
+        &mut self,
+        context: PeerContextId,
+        file: &Path,
+        wall: u64,
+    ) -> Result<()> {
+        let state = &self
+            .access_gate
+            .management_view
+            .as_ref()
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?
+            .state;
+        let Some(link) = self.peering.dynamic_links.get_mut(&context.bytes()) else {
+            return Ok(());
+        };
+        let Some(renewal) = link.renewal.as_mut() else {
+            return Ok(());
+        };
+        if let Some(next) =
+            renewal
+                .delegation
+                .refresh(file, state, link.local_grant.issuer, wall)?
+        {
+            let previous = renewal.digest;
+            renewal.digest = next;
+            renewal.request_id = None;
+            renewal.retry_at = 0;
+            link.rotating_local(previous, next);
+        }
         Ok(())
     }
 
@@ -534,8 +620,10 @@ impl Node {
             .values()
             .filter_map(|link| {
                 let renewal = link.renewal.as_ref()?;
-                (now >= renewal.retry_at && link.local_grant.expires <= wall.saturating_add(60))
-                    .then_some(renewal.context)
+                (now >= renewal.retry_at
+                    && (link.local_grant.declaration != renewal.digest
+                        || link.local_grant.expires <= wall.saturating_add(60)))
+                .then_some(renewal.context)
             })
             .collect();
         let mut result = Ok(());
@@ -565,7 +653,7 @@ impl Node {
             request_id: bee_core::random()?,
             recipient: current.recipient,
             audience: current.audience,
-            declaration: current.declaration,
+            declaration: renewal.digest,
             purpose: current.purpose,
             gateway,
         };
