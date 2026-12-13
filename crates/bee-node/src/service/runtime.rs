@@ -1703,9 +1703,6 @@ async fn serve_config(
     let mut retiring = RetiringProxies::default();
     let mut establishing = EstablishState::default();
     let mut udp_buffer = vec![[0; 65536]; crate::native::UDP_BATCH];
-    if host_mode && !node.transports.tcp_only && node.native_io.native.is_none() {
-        node.crypto = std::sync::Arc::new(crate::crypto::Workers::new()?);
-    }
     let mut next_proxy_refresh = 0;
     let mut next_bind_refresh = 0;
     let mut next_grant_refresh = 0;
@@ -1728,6 +1725,9 @@ async fn serve_config(
     let result: Result<()> = async {
     // Defer optional I/O until transports open, and keep failed starts inside backend cleanup.
     let now = start.elapsed().as_millis() as u64;
+    if host_mode && !node.transports.tcp_only && node.native_io.native.is_none() {
+        node.crypto = std::sync::Arc::new(crate::crypto::Workers::new()?);
+    }
     connectivity.start(&mut node, now)?;
     let publish_startup = |event: &str, node: &Node, wall| -> Result<()> {
         let _ = emit(json!({"event":event,"node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":node.addresses()?,"node_ipv4":node.business_ip(node.id(), false, wall),"node_ipv6":node.business_ip(node.id(), true, wall),"mode":if host_mode { "host" } else { "userspace" },"tun":tun_name,"path_mode":path_mode.as_str(),"policy":node.policy_name()}));
@@ -2083,6 +2083,8 @@ async fn serve_config(
         }
         Ok(())
     }.await;
+    // 先结束本节点所有计算任务，再释放运输与主机设备。
+    node.crypto = Default::default();
     let dns_cleanup = match dns.take() {
         Some(server) => server.shutdown().await.map_err(Error::from),
         None => Ok(()),
