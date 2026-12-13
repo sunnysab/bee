@@ -2636,7 +2636,7 @@ fn parallel_member_batch_keeps_fragments_and_later_packets_in_order() {
     let node = &mut lab.nodes[0];
     node.crypto = std::sync::Arc::new(crate::crypto::Workers::new().unwrap());
     let expected: Vec<_> = (0..16u8)
-        .map(|n| Lab::ipv4(0, 1, &vec![n; if n % 2 == 0 { 1388 } else { 512 }]))
+        .map(|n| Lab::ipv4(0, 1, &vec![n; if n < 8 { 1388 } else { 512 }]))
         .collect();
     let mut batch: Vec<_> = expected
         .iter()

@@ -528,6 +528,20 @@ impl Node {
         frames: &[Vec<u8>],
         now: u64,
     ) -> Result<()> {
+        self.transmit_run(destination, frames, std::iter::empty(), now)
+            .map(|_| ())
+    }
+
+    /// 只合并连续、同一出口的单帧包；分片、失败或切换路径都结束当前批次。
+    pub(crate) fn transmit_run<'a>(
+        &mut self,
+        destination: Destination,
+        frames: &'a [Vec<u8>],
+        following: impl Iterator<Item = &'a (Destination, Vec<Vec<u8>>)>,
+        now: u64,
+    ) -> Result<usize> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = following;
         let Destination {
             path,
             route,
@@ -550,6 +564,43 @@ impl Node {
                 via_relay: route.next != route.peer,
                 ..metrics::PathMetrics::default()
             });
+        #[cfg(target_os = "linux")]
+        if let [first] = frames
+            && !endpoint.tcp
+            && matches!(route.mode, IngressMode::HopAuth { .. })
+            && self.native_io.native.is_none()
+        {
+            let mut batch = [first.as_slice(); crate::native::UDP_BATCH];
+            let mut count = 1;
+            for (next, frames) in following.take(batch.len() - 1) {
+                let [frame] = frames.as_slice() else { break };
+                if next.path != path
+                    || next.route != route
+                    || next.endpoint != endpoint
+                    || frame.len() != first.len()
+                {
+                    break;
+                }
+                batch[count] = frame;
+                count += 1;
+            }
+            if count > 1 {
+                self.path_runtime.path_policy_family(
+                    path,
+                    Some(endpoint.address.is_ipv6()),
+                    self.id(),
+                )?;
+                let sent = self.transmit_frames(
+                    route.next,
+                    endpoint,
+                    &batch[..count],
+                    now,
+                    Some((path, route.mode)),
+                )?;
+                self.stats.sent_data += sent as u64;
+                return Ok(sent);
+            }
+        }
         for frame in frames {
             self.transmit_data(route.next, endpoint, frame, now, path, route.mode)?;
             self.stats.sent_data += 1;
@@ -574,7 +625,7 @@ impl Node {
                 self.note_budget_pressure(route.peer, path, now, wanted as u16);
             }
         }
-        Ok(())
+        Ok(1)
     }
 
     pub fn receive_ip(&mut self) -> Option<Received> {

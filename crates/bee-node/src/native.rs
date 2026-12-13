@@ -591,6 +591,42 @@ pub(crate) fn recv_batch(
     Ok(n as usize)
 }
 
+/// 只提交同一地址的完整 DATA 帧，返回内核实际接受的前缀长度。
+pub(crate) fn send_batch(
+    socket: &UdpSocket,
+    remote: SocketAddr,
+    frames: &[&[u8]],
+) -> io::Result<usize> {
+    let address = Address::new(remote);
+    let (name, len) = address.parts();
+    let count = frames.len().min(UDP_BATCH);
+    // SAFETY: 空 iovec 和 mmsghdr 的全零初值有效，实际使用的前 count 项在下面填充。
+    let (mut vectors, mut messages): ([libc::iovec; UDP_BATCH], [libc::mmsghdr; UDP_BATCH]) =
+        unsafe { std::mem::zeroed() };
+    for (i, frame) in frames.iter().take(count).enumerate() {
+        vectors[i].iov_base = frame.as_ptr().cast_mut().cast();
+        vectors[i].iov_len = frame.len();
+        let msg = &mut messages[i].msg_hdr;
+        msg.msg_name = name.cast_mut().cast();
+        msg.msg_namelen = len;
+        msg.msg_iov = &mut vectors[i];
+        msg.msg_iovlen = 1;
+    }
+    // SAFETY: sendmmsg 只读取地址和载荷；消息头与长度字段可写，缓冲区覆盖整个同步调用。
+    let n = unsafe {
+        libc::sendmmsg(
+            socket.as_raw_fd(),
+            messages.as_mut_ptr(),
+            count as _,
+            libc::MSG_DONTWAIT,
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(n as usize)
+}
+
 /// Enable error attribution on the actual unconnected Mesh socket. PROBE keeps DF set but
 /// leaves acceptance of ICMP PMTU changes to Mesh instead of the kernel route cache.
 pub(crate) fn configure_mesh_pmtu(socket: &UdpSocket) -> io::Result<()> {

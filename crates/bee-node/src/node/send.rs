@@ -128,6 +128,20 @@ impl Node {
         now: u64,
         data: Option<(PathId, IngressMode)>,
     ) -> Result<()> {
+        self.transmit_frames(next, endpoint, &[bytes], now, data)
+            .map(|_| ())
+    }
+
+    pub(super) fn transmit_frames(
+        &mut self,
+        next: NodeId,
+        endpoint: Endpoint,
+        frames: &[&[u8]],
+        now: u64,
+        data: Option<(PathId, IngressMode)>,
+    ) -> Result<usize> {
+        let bytes = frames[0];
+        let mut count = 1;
         // 只有实际封装或转发 DATA 的调用者提供路径及模式。裸报文不能凭路径查表获得免计。
         let (path, mode) = data.unzip();
         self.check_native()?;
@@ -302,8 +316,36 @@ impl Node {
                 }
                 _ => UdpPayload::Metered(bytes),
             };
-            let sent = match self.send_udp_frame(endpoint.socket, Some(next), address, payload) {
-                Ok(sent) => sent,
+            let send_one = |node: &mut Node| {
+                node.send_udp_frame(endpoint.socket, Some(next), address, payload)
+                    .map(|n| usize::from(n == bytes.len()))
+            };
+            #[cfg(target_os = "linux")]
+            let sent = if frames.len() > 1 {
+                // 同一目的地址、路径、长度和授权的成员帧一次提交，前置检查沿用单帧路径。
+                if self.native_io.native.is_some()
+                    || !matches!(payload, UdpPayload::AuthenticatedData(_))
+                {
+                    return Err(Error::Invalid("INVALID_DATA_BATCH"));
+                }
+                self.check_host_endpoint(address.ip())?;
+                self.transport_policy().check_peer(
+                    bee_core::native::Protocol::Udp,
+                    next,
+                    address,
+                )?;
+                self.transports.sockets[endpoint.socket]
+                    .try_io(tokio::io::Interest::WRITABLE, |socket| {
+                        crate::native::send_batch(socket, address, frames)
+                    })
+                    .map_err(Error::Io)
+            } else {
+                send_one(self)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let sent = send_one(self);
+            count = match sent {
+                Ok(n) => n,
                 Err(error) => {
                     if let Error::Io(io) = &error
                         && !matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
@@ -319,46 +361,52 @@ impl Node {
                     return Err(error);
                 }
             };
-            if sent != bytes.len() {
+            if count == 0 {
                 return Err(Error::Invalid("PARTIAL_DATAGRAM"));
             }
             #[cfg(target_os = "linux")]
             if let Some(key) = key {
-                self.remember_udp_send(key, bytes, now);
+                for frame in &frames[..count] {
+                    self.remember_udp_send(key, frame, now);
+                }
             }
-            self.stats.udp_sent_frames += 1;
+            self.stats.udp_sent_frames += count as u64;
         }
-        if let Some(metrics) = path.and_then(|path| self.path_runtime.path_metrics.get_mut(&path)) {
-            if is_tcp {
-                metrics.record_tcp_enqueue(bytes.len() + 2);
-            } else {
-                let kind = if address.is_ipv6() {
-                    TransportKind::Udp6
+        for _ in 0..count {
+            if let Some(metrics) =
+                path.and_then(|path| self.path_runtime.path_metrics.get_mut(&path))
+            {
+                if is_tcp {
+                    metrics.record_tcp_enqueue(bytes.len() + 2);
                 } else {
-                    TransportKind::Udp4
-                };
-                metrics.record_udp_send(kind, bytes.len());
-                metrics.first_tx_ms.get_or_insert(now);
-                metrics.last_tx_ms = Some(now);
-            }
-        }
-        if kind == FrameKind::Data {
-            self.stats.wire_sent_data += 1;
-            if is_tcp {
-                self.telemetry.tcp_enqueue(bytes.len() + 2);
-            } else {
-                self.telemetry.tx(
-                    if address.is_ipv6() {
+                    let kind = if address.is_ipv6() {
                         TransportKind::Udp6
                     } else {
                         TransportKind::Udp4
-                    },
-                    bytes.len(),
-                    true,
-                );
+                    };
+                    metrics.record_udp_send(kind, bytes.len());
+                    metrics.first_tx_ms.get_or_insert(now);
+                    metrics.last_tx_ms = Some(now);
+                }
+            }
+            if kind == FrameKind::Data {
+                self.stats.wire_sent_data += 1;
+                if is_tcp {
+                    self.telemetry.tcp_enqueue(bytes.len() + 2);
+                } else {
+                    self.telemetry.tx(
+                        if address.is_ipv6() {
+                            TransportKind::Udp6
+                        } else {
+                            TransportKind::Udp4
+                        },
+                        bytes.len(),
+                        true,
+                    );
+                }
             }
         }
-        Ok(())
+        Ok(count)
     }
     pub(crate) fn sign_packet(
         &mut self,

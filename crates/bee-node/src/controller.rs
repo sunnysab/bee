@@ -836,16 +836,36 @@ impl Node {
                 let job = node.prepare_member_packet(send.selected.path, &packet, send.ipv6, now);
                 Ok((send, job))
             });
-            let sealed = workers.map(&mut jobs, |job: Result<_>| {
+            let mut sealed = workers.map(&mut jobs, |job: Result<_>| {
                 job.map(|(send, prepared)| (send, prepared.and_then(|packet| packet.seal())))
             })?;
-            for entry in sealed {
-                results.push(entry?.and_then(|(send, result)| {
-                    let result = result.and_then(|(destination, frames)| {
-                        node.transmit_packet(destination, &frames, now)
-                    });
-                    node.finish_mesh(send, result, now)
-                }));
+            let mut ready = Vec::with_capacity(8);
+            loop {
+                for entry in sealed.by_ref().take(8) {
+                    ready.push(entry?);
+                }
+                if ready.is_empty() {
+                    break;
+                }
+                let mut batch = ready.drain(..);
+                let mut sent = 0;
+                while let Some(entry) = batch.next() {
+                    results.push(entry.and_then(|(send, result)| {
+                        let result = result.and_then(|(destination, frames)| {
+                            if sent == 0 {
+                                let following = batch
+                                    .as_slice()
+                                    .iter()
+                                    .map_while(|next| next.as_ref().ok()?.1.as_ref().ok());
+                                sent = node.transmit_run(destination, &frames, following, now)?;
+                            }
+                            // 部分写只结算已发送的前缀，下一个未发包从原位置继续。
+                            sent -= 1;
+                            Ok(())
+                        });
+                        node.finish_mesh(send, result, now)
+                    }));
+                }
             }
             Ok(results)
         })
