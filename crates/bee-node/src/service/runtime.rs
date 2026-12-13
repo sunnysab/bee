@@ -1352,25 +1352,22 @@ pub(crate) fn refresh_grant_file(
     node.replace_local_peering_grant(context, grant)
 }
 
-pub(super) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
-    let routes = node.peering_routes();
-    json!({
-        "configured": !routes.is_empty(),
-        "mappings": routes.iter().map(|route| {
-            let (role, handshake, rejection, traffic) = match node.peering_link_status(route.context, wall, now) {
-                Some((state, rejection, traffic)) => ("gateway", state, rejection, Some(traffic)),
-                None => ("member", "not_applicable", None, None),
-            };
+pub(crate) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
+    let mappings = node
+        .peering_mappings()
+        .map(|route| {
+            let status = node.peering_link_status(route.context, wall, now);
             json!({
                 "context": hex(&route.context.bytes()),
                 "local_gateway": hex(&route.local_gateway),
-                "role": role,
-                "handshake": handshake,
-                "last_rejection": rejection,
-                "traffic": traffic,
+                "role": status.role,
+                "handshake": status.handshake,
+                "last_rejection": status.last_rejection,
+                "traffic": status.traffic,
             })
-        }).collect::<Vec<_>>(),
-    })
+        })
+        .collect::<Vec<_>>();
+    json!({"configured": !mappings.is_empty(), "mappings": mappings})
 }
 
 fn host_tun_mtu(raw: Option<usize>, ipv6: bool) -> usize {
@@ -2630,6 +2627,11 @@ mod tests {
         assert_eq!(entry["role"], "gateway");
         assert_eq!(entry["context"], hex(&context.bytes()));
         assert_eq!(entry["handshake"], "handshaking");
+        assert_eq!(entry.get("last_rejection"), Some(&Value::Null));
+        assert_eq!(
+            entry["traffic"],
+            json!({"tx_frames":0,"tx_bytes":0,"rx_frames":0,"rx_bytes":0})
+        );
         let lock = format!("peering-1-{}{remote_authority}.lock", hex(&context.bytes()));
         assert!(dir.0.join("service").join(&lock).is_file());
         assert!(!dir.0.join(lock).exists());
@@ -2665,6 +2667,8 @@ mod tests {
             config["peering"][0]["local_gateway"]
         );
         assert_eq!(entry["handshake"], "not_applicable");
+        assert_eq!(entry.get("last_rejection"), Some(&Value::Null));
+        assert_eq!(entry.get("traffic"), Some(&Value::Null));
     }
 
     #[test]

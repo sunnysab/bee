@@ -67,6 +67,8 @@ import_prefixes = ["10.50.0.1/32"]
 
 两侧的 `endpoints` 都填写对端可达的 UDP 地址（经 NAT 时用外部映射），角色由 grant 方向决定。发起方发送 Noise 握手；接收方未建立会话时，每 3 秒轮询一个候选地址，使用 Mesh socket 发送 20 字节 STUN Binding 请求。省略接收方 `endpoints` 时只被动接收握手。接收方验证 Signal 后在该 socket 和来源地址上完成握手。会话建立后，两端在连续 15 秒没有出站 DATA 时向已认证地址发同样的保活包。Bee 对端静默丢弃这类请求，不回复、不登记 STUN 事务，也不据此更新会话地址。地址变化需要重新握手。
 
+`bee member status --json` 的 `peering.mappings` 列出已配置的动态链路，包括尚未安装路由的链路。`role` 表示本机角色：发起方为 `member`，接收方为 `gateway`。`handshake` 为 `waiting` 时正在等待发起或重试，`handshaking` 包括 Noise 和 READY，`established` 表示有可转发的会话。续签期间只要原会话仍可用，就保持 `established`。`last_rejection` 显示当前凭据或批准问题，或最近一次失败的错误码；新会话成功建立后清除旧错误。`traffic` 按链路统计收发的 DATA 帧数和字节数，包含分片。
+
 1. 双方通过可信渠道分别核对并固定对端 NetworkID 和治理根公钥。各自用治理根签署 `ExportDeclaration`，在 `credential_issuers` 列出获委派的签发公钥。发布方是出示 grant 的网络，接收方是另一网络；A 的方向为 `PublisherToRecipient`，B 的方向为 `RecipientToPublisher`。两份声明的 `scope.sources` 均覆盖 A 的来源范围，`scope.destinations` 均覆盖 B 的目标范围。
 2. 每侧验证对端声明的根签名、有效期和范围，保存完整的 `PED1` 编码。用 `peering_content_digest` 计算完整编码的 BLAKE3 摘要。`PeeringObservationKey` 使用声明的发布方、接收方、方向和 grant 的 `audience` 作为 `scope`。将核实后的代次、版本及摘要写入本地 `PeeringObservationStore` 并持久化，保留已有拒绝和暂停状态。通过本地治理提交 `peering_approval`，以该键的 `digest()` 为 `import_key`，批准相同代次、版本及声明摘要。
 3. 用 `bee peering grant` 生成本机凭据，用 `bee peering expectation` 生成对端预期；各自的 `--declaration` 使用对应发布方的声明摘要。两端更新材料后重启成员，再检查应用往返。

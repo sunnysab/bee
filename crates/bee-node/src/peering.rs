@@ -97,6 +97,34 @@ pub(crate) struct Peering {
     routes: Vec<PeeringRoute>,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct PeeringLinkStatus<'a> {
+    pub role: &'static str,
+    pub handshake: &'static str,
+    pub last_rejection: Option<&'static str>,
+    pub traffic: Option<&'a crate::metrics::TransportMetrics>,
+}
+
+#[cfg(target_os = "linux")]
+fn handshake_state(established: bool, handshaking: bool) -> &'static str {
+    if established {
+        "established"
+    } else if handshaking {
+        "handshaking"
+    } else {
+        "waiting"
+    }
+}
+
+fn rejection_code(error: &Error) -> &'static str {
+    match error {
+        Error::Invalid(code) => code,
+        Error::Wire(_) | Error::Control(_) => "BAD_PEERING_FRAME",
+        Error::Noise(_) => "PEERING_NOISE_REJECTED",
+        Error::Io(_) => "PEERING_IO_ERROR",
+    }
+}
+
 struct LocalTicket {
     ticket: Ticket,
     deadline: u64,
@@ -447,24 +475,37 @@ impl Node {
         Ok(())
     }
 
+    // 状态查询还要覆盖等待首次握手或重试的配置，转发仍只使用已发布的路由。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn peering_mappings(&self) -> impl Iterator<Item = &PeeringRoute> {
+        let routes = self.peering_routes();
+        let pending = self
+            .peering
+            .dynamic_links
+            .values()
+            .filter_map(|link| link.route.as_ref())
+            .filter(|route| !routes.iter().any(|r| r.context == route.context));
+        routes.iter().chain(pending)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn peering_link_status(
         &self,
         context: PeerContextId,
         wall: u64,
         now: u64,
-    ) -> Option<(
-        &'static str,
-        Option<&'static str>,
-        &crate::metrics::TransportMetrics,
-    )> {
-        let peer = self.peering.peers.get(&context.bytes())?;
-        let state = if self.verified_gateway(context, wall, now).is_some() {
-            "established"
-        } else if peer.attempt.is_some() {
-            "handshaking"
-        } else {
-            "waiting"
+    ) -> PeeringLinkStatus<'_> {
+        let key = context.bytes();
+        let Some(peer) = self.peering.peers.get(&key) else {
+            if let Some(link) = self.peering.dynamic_links.get(&key) {
+                return link.status(self, wall, now);
+            }
+            return PeeringLinkStatus {
+                role: "member",
+                handshake: "not_applicable",
+                last_rejection: None,
+                traffic: None,
+            };
         };
         let rejection = self
             .live_local_peering(wall, now)
@@ -478,7 +519,15 @@ impl Node {
                     .map(|_| "PEERING_REMOTE_TICKET_REVOKED")
             })
             .or(peer.last_rejection);
-        Some((state, rejection, &peer.traffic))
+        PeeringLinkStatus {
+            role: "gateway",
+            handshake: handshake_state(
+                self.verified_gateway(context, wall, now).is_some(),
+                peer.attempt.is_some(),
+            ),
+            last_rejection: rejection,
+            traffic: Some(&peer.traffic),
+        }
     }
 
     /// 接收部署方已验证来源的远端签发材料；不广播，也不更新成员表。
@@ -678,12 +727,7 @@ impl Node {
         let result = f(self, &mut peer);
         #[cfg(target_os = "linux")]
         if let Err(error) = &result {
-            peer.last_rejection = Some(match error {
-                Error::Invalid(code) => code,
-                Error::Wire(_) | Error::Control(_) => "BAD_PEERING_FRAME",
-                Error::Noise(_) => "PEERING_NOISE_REJECTED",
-                Error::Io(_) => "PEERING_IO_ERROR",
-            });
+            peer.last_rejection = Some(rejection_code(error));
         }
         self.peering.peers.insert(context, peer);
         result
@@ -782,7 +826,11 @@ impl Node {
                 && bytes.starts_with(b"CTRL")
                 && matches!(bytes.get(5), Some(0x18 | 0x19)))
         {
-            return Some(self.receive_dynamic_peering(arrival, local, bytes, wall, now));
+            let result = self.receive_dynamic_peering(arrival, local, bytes, wall, now);
+            if let (Some(key), Err(error)) = (control_key, &result) {
+                self.peering.record_dynamic_rejection(key, error);
+            }
+            return Some(result);
         }
         if *kind == FrameKind::Data {
             self.reap_dynamic_peering_sessions(wall, now);

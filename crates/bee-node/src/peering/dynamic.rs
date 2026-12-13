@@ -193,11 +193,45 @@ pub(crate) struct DynamicLink {
     attempt: Option<DynamicAttempt>,
     active: Option<DynamicPeeringEntry>,
     retiring: Option<RetiringChannel>,
+    last_rejection: Option<&'static str>,
+    traffic: crate::metrics::TransportMetrics,
     // 每条链路独立调度：握手重传、冷启动或已认证路径保活。
     next_attempt_ms: u64,
 }
 
 impl DynamicLink {
+    #[cfg(target_os = "linux")]
+    pub(super) fn status(&self, node: &Node, wall: u64, now: u64) -> super::PeeringLinkStatus<'_> {
+        let role = match self.id.local_role {
+            Role::Member => "member",
+            Role::Gateway => "gateway",
+        };
+        // 续签握手期间原通道仍可转发，只有新通道完成 READY 后才切换。
+        let established = self
+            .active
+            .as_ref()
+            .is_some_and(|entry| node.live_dynamic_forwarding(entry, wall, now));
+        let last_rejection =
+            if !(self.local_grant.not_before..self.local_grant.expires).contains(&wall) {
+                Some("PEERING_GRANT_EXPIRED")
+            } else if !(self.trust.not_before..self.trust.expires).contains(&wall) {
+                Some("PEERING_DELEGATION_EXPIRED")
+            } else {
+                self.trust
+                    .check_approval(node)
+                    .err()
+                    .as_ref()
+                    .map(super::rejection_code)
+                    .or(self.last_rejection)
+            };
+        super::PeeringLinkStatus {
+            role,
+            handshake: super::handshake_state(established, self.attempt.is_some()),
+            last_rejection,
+            traffic: Some(&self.traffic),
+        }
+    }
+
     fn channels(&self) -> impl Iterator<Item = &DynamicPeeringEntry> {
         self.active
             .iter()
@@ -265,6 +299,12 @@ fn dynamic_roles(local: GrantPurpose, remote: GrantPurpose) -> Result<(Role, Rol
 }
 
 impl Peering {
+    pub(super) fn record_dynamic_rejection(&mut self, key: &[u8], error: &Error) {
+        if let Some(link) = self.dynamic_links.get_mut(key) {
+            link.last_rejection = Some(super::rejection_code(error));
+        }
+    }
+
     pub(super) fn dynamic_endpoints(&self) -> impl Iterator<Item = SocketAddr> + '_ {
         self.dynamic_links.values().flat_map(|link| {
             link.endpoints
@@ -384,6 +424,8 @@ impl Node {
                 attempt: None,
                 active: None,
                 retiring: None,
+                last_rejection: None,
+                traffic: Default::default(),
                 next_attempt_ms: 0,
             });
         }
@@ -523,11 +565,14 @@ impl Node {
             return Err(Error::Invalid("PEERING_CONTEXT_COLLISION"));
         }
         self.reap_dynamic_peering_sessions(wall, now);
-        let frame = SignedFrame::decode(bytes, UDP_MAX)?;
-        self.admission.signature(now)?;
-        verify_dynamic_control(&frame, link, &attempt.trust, wall)?;
-        let payload = Payload::decode_peering(frame.header.message_type, frame.payload)?;
-        self.finish_dynamic_noise(attempt, payload, wall, now)
+        let result = (|| {
+            let frame = SignedFrame::decode(bytes, UDP_MAX)?;
+            self.admission.signature(now)?;
+            verify_dynamic_control(&frame, link, &attempt.trust, wall)?;
+            let payload = Payload::decode_peering(frame.header.message_type, frame.payload)?;
+            self.finish_dynamic_noise(attempt, payload, wall, now)
+        })();
+        result.inspect_err(|error| self.peering.record_dynamic_rejection(&key, error))
     }
 
     fn finish_dynamic_noise(
@@ -596,6 +641,8 @@ impl Node {
                 attempt: None,
                 active: None,
                 retiring: None,
+                last_rejection: None,
+                traffic: Default::default(),
                 next_attempt_ms: 0,
             });
         registered.next_attempt_ms = now.saturating_add(RETRY_MS);
@@ -699,7 +746,10 @@ impl Node {
             .collect();
         let mut result = Ok(());
         for key in pending {
-            result = result.and(self.tick_dynamic_link(key, wall, now));
+            let tick = self
+                .tick_dynamic_link(key, wall, now)
+                .inspect_err(|error| self.peering.record_dynamic_rejection(&key, error));
+            result = result.and(tick);
         }
         result
     }
@@ -816,7 +866,8 @@ impl Node {
         }) else {
             return Ok(None);
         };
-        self.activate_dynamic_channel(key, wall, now)?;
+        self.activate_dynamic_channel(key, wall, now)
+            .inspect_err(|error| self.peering.record_dynamic_rejection(&key, error))?;
         Ok(Some(
             &self.peering.dynamic_links[&key]
                 .active
@@ -885,6 +936,7 @@ impl Node {
         let subject = entry.session.grant.subject;
         let displaced = link.retiring.take();
         let mut previous = link.active.replace(*entry);
+        link.last_rejection = None;
         if renewal.is_some()
             && let Some(old) = previous.take()
         {
@@ -939,13 +991,19 @@ impl Node {
         let mut retired = Vec::new();
         let mut unused = Vec::new();
         for (&key, link) in &mut self.peering.dynamic_links {
-            if link.attempt.as_ref().is_some_and(|attempt| {
-                now >= attempt.flight().deadline_ms
-                    || match attempt {
-                        DynamicAttempt::Noise(a) => wall >= a.grant.expires.min(a.trust.expires),
-                        DynamicAttempt::Pending(entry) => entry.expired(wall, now),
-                    }
+            if let Some(reason) = link.attempt.as_ref().and_then(|attempt| {
+                if now >= attempt.flight().deadline_ms {
+                    return Some("PEERING_HANDSHAKE_TIMEOUT");
+                }
+                match attempt {
+                    DynamicAttempt::Noise(a) => (wall >= a.grant.expires.min(a.trust.expires))
+                        .then_some("PEERING_GRANT_EXPIRED"),
+                    DynamicAttempt::Pending(entry) => entry
+                        .expired(wall, now)
+                        .then_some("PEERING_SESSION_EXPIRED"),
+                }
             }) {
+                link.last_rejection.get_or_insert(reason);
                 if let Some(DynamicAttempt::Pending(entry)) = link.attempt.take() {
                     retired.push(*entry);
                 }
@@ -1563,7 +1621,9 @@ impl Node {
         for frame in &mut frames {
             frame.extend(hop.tag(instance.handshake_id, 1, frame)?);
         }
-        for frame in frames {
+        let mut tx_frames = 0;
+        let mut tx_bytes = 0;
+        let sent = frames.into_iter().try_for_each(|frame| {
             if self.send_udp_checked(
                 endpoint.socket,
                 Some(instance.link.remote_node),
@@ -1573,16 +1633,23 @@ impl Node {
             {
                 return Err(Error::Invalid("PARTIAL_DATAGRAM"));
             }
+            tx_frames += 1;
+            tx_bytes += frame.len() as u64;
             self.stats.udp_sent_frames += 1;
             self.stats.wire_sent_data += 1;
             self.telemetry.tx(endpoint.kind(), frame.len(), true);
-        }
-        self.stats.sent_data += 1;
+            Ok(())
+        });
         let link = self
             .peering
             .dynamic_links
             .get_mut(&context.bytes())
             .expect("active link");
+        // 后续分片失败时，已发出的 DATA 仍计入链路流量。
+        link.traffic.tx_frames += tx_frames;
+        link.traffic.tx_bytes += tx_bytes;
+        sent?;
+        self.stats.sent_data += 1;
         let entry = link.active.as_mut().expect("active session");
         entry.last_active_ms = entry.last_active_ms.max(now);
         // 仅出站流量能可靠刷新本地 UDP 映射；保持替换握手的重传时间不变。
@@ -1613,7 +1680,8 @@ impl Node {
             && entry.local_label == label
             && entry.endpoint == endpoint
         {
-            self.activate_dynamic_channel(key, wall, now)?;
+            self.activate_dynamic_channel(key, wall, now)
+                .inspect_err(|error| self.peering.record_dynamic_rejection(&key, error))?;
         }
         // 分流前已经按双时钟回收；只使用帧中 Label 对应的这一代密钥和地址。
         let entry = self
@@ -1671,6 +1739,8 @@ impl Node {
             .dynamic_links
             .get_mut(&key)
             .expect("checked link");
+        registered.traffic.rx_frames += 1;
+        registered.traffic.rx_bytes += bytes.len() as u64;
         let entry = registered
             .active
             .iter_mut()
@@ -2664,6 +2734,38 @@ mod tests {
         entry
     }
 
+    fn mapping(node: &Node, now: u64) -> serde_json::Value {
+        let status = crate::service::runtime::peering_status(node, WALL, now);
+        assert_eq!(status["configured"], true);
+        let mappings = status["mappings"].as_array().unwrap();
+        assert_eq!(mappings.len(), 1);
+        mappings[0].clone()
+    }
+
+    #[test]
+    fn dynamic_status_tracks_both_roles_before_and_after_route_installation() {
+        let dir = TempDir::new("bee-dynamic-status");
+        let (mut a, mut b, context) = pending_pair(dir.path());
+        for node in [&a, &b] {
+            assert!(node.peering_routes().is_empty());
+            assert_eq!(mapping(node, 1)["handshake"], "handshaking");
+        }
+        finish_handshake(&mut a, &mut b, 2);
+        a.send_peering_ip(context, &packet(20), WALL, 3).unwrap();
+        let bytes = deliver(&mut b, 3).len();
+        let member = mapping(&a, 3);
+        let gateway = mapping(&b, 3);
+        for (entry, role) in [(&member, "member"), (&gateway, "gateway")] {
+            assert_eq!(entry["role"], role);
+            assert_eq!(entry["handshake"], "established");
+            assert_eq!(entry.get("last_rejection"), Some(&serde_json::Value::Null));
+        }
+        assert_eq!(member["traffic"]["tx_frames"], 1);
+        assert_eq!(member["traffic"]["tx_bytes"], bytes);
+        assert_eq!(gateway["traffic"]["rx_frames"], 1);
+        assert_eq!(gateway["traffic"]["rx_bytes"], bytes);
+    }
+
     #[test]
     fn dynamic_ready_requires_both_peer_confirmation_and_successful_local_send() {
         let dir = TempDir::new("bee-dynamic-ready-commit");
@@ -2693,10 +2795,12 @@ mod tests {
             Err(Error::Invalid("PEERING_OUTPUT_DENIED"))
         ));
         assert!(a.peering.dynamic_session(context).is_none());
+        assert_eq!(mapping(&a, 2)["last_rejection"], "PEERING_OUTPUT_DENIED");
         let confirm = pending(&a).flight.output();
         a.output = output;
         a.peering_dynamic_tick(WALL, 2 + RETRY_MS).unwrap();
         assert!(a.peering.dynamic_session(context).is_some());
+        assert!(mapping(&a, 502)["last_rejection"].is_null());
         assert_eq!(deliver(&mut b, 502), confirm.as_ref());
         b.peering_dynamic_tick(WALL, 502).unwrap();
         assert!(b.peering.dynamic_session(context).is_some());
@@ -3206,6 +3310,9 @@ mod tests {
         ));
         assert_eq!(only_link(&a).active.as_ref().unwrap().instance, old);
         assert!(only_link(&a).attempt.is_none());
+        let status = mapping(&a, 101);
+        assert_eq!(status["handshake"], "established");
+        assert_eq!(status["last_rejection"], "PEERING_SESSION_RESOURCE_LIMITED");
         assert_eq!(a.path_runtime.paths.labels.occupied(), 1);
         a.send_peering_ip(context, &packet(20), WALL, 102).unwrap();
         deliver(&mut b, 102);
@@ -3475,10 +3582,14 @@ mod tests {
         assert_eq!(classify(&buffer[..n]), FrameKind::Control);
         a.peering_dynamic_tick(WALL, 3000).unwrap();
         assert!(only_link(&a).attempt.is_none());
+        let waiting = mapping(&a, 3000);
+        assert_eq!(waiting["handshake"], "waiting");
+        assert_eq!(waiting["last_rejection"], "PEERING_HANDSHAKE_TIMEOUT");
         a.peering_dynamic_tick(WALL, 3999).unwrap();
         assert!(only_link(&a).attempt.is_none());
         a.peering_dynamic_tick(WALL, 4000).unwrap();
         assert!(only_link(&a).attempt.is_some());
+        assert_eq!(mapping(&a, 4000)["handshake"], "handshaking");
     }
 
     #[test]
@@ -3562,6 +3673,9 @@ mod tests {
             import_prefixes: import_prefixes(),
         }])
         .unwrap();
+        let status = mapping(&a, 1);
+        assert_eq!(status["role"], "gateway");
+        assert_eq!(status["handshake"], "waiting");
         a.reap_dynamic_peering_sessions(WALL + 200, 2);
         assert!(a.peering.dynamic_sessions().next().is_none());
         assert_eq!(a.peering_routes()[0].context, context);
