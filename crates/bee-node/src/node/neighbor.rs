@@ -166,13 +166,38 @@ impl Node {
         now: u64,
         ipv6: Option<bool>,
     ) -> Result<Endpoint> {
-        self.transports.ready_data_endpoint(
-            peer,
-            now,
-            ipv6,
-            &self.session_engine.hop_preferred,
-            |endpoint| self.path_runtime.endpoint_family_rank(endpoint),
-        )
+        let rank = |endpoint| self.path_runtime.endpoint_family_rank(endpoint);
+        let select = |family| {
+            self.transports.ready_data_endpoint(
+                peer,
+                now,
+                family,
+                &self.session_engine.hop_preferred,
+                rank,
+            )
+        };
+        let preferred = select(ipv6)?;
+        // 同优先级双栈出口按实际确认的帧预算选族，不随本包长度逐包换路。
+        // 指定地址族、已确认的重绑定及 TCP 仍按原规则选择。
+        if ipv6.is_none()
+            && !preferred.tcp
+            && self
+                .transports
+                .rebind_selected
+                .get(&(peer, preferred.socket as u32))
+                != Some(&preferred.address)
+            && let Ok(other) = select(Some(!preferred.address.is_ipv6()))
+            && !other.tcp
+            && rank(other) == rank(preferred)
+            && let (Ok(current), Ok(alternate)) = (
+                self.outbound_budget(peer, preferred, now),
+                self.outbound_budget(peer, other, now),
+            )
+            && alternate > current
+        {
+            return Ok(other);
+        }
+        Ok(preferred)
     }
     pub(super) fn ready_control_endpoint(&self, peer: NodeId, now: u64) -> Result<Endpoint> {
         self.transports.ready_control_endpoint(

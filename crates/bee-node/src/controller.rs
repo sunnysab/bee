@@ -1592,7 +1592,7 @@ impl Node {
         else {
             return None;
         };
-        let local = self.next_hop_budget(route.next, now).ok()?;
+        let local = self.path_egress_budget(&path.hops, route.next, now).ok()?;
         let wanted = usize::from(remote).min(local);
         (wanted > usize::from(route.frame_budget)).then_some(wanted as u16)
     }
@@ -1604,13 +1604,16 @@ impl Node {
         let Ok(route) = self.path_runtime.paths.route(path, now / 1000) else {
             return false;
         };
+        let Some(hops) = self.path_runtime.paths.hops(path) else {
+            return false;
+        };
         let signed = usize::from(route.frame_budget);
         // A new alternate or a stale declaration is not evidence of an MTU change.
         self.ready_transports(route.next, now).any(|(endpoint, _)| {
             self.observed_udp_limit(route.next, endpoint, now)
                 .is_some_and(|limit| limit < signed)
         }) && self
-            .next_hop_budget(route.next, now)
+            .path_egress_budget(hops, route.next, now)
             .is_ok_and(|budget| budget < signed)
     }
 }

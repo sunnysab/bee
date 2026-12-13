@@ -127,6 +127,23 @@ impl Node {
             None => Ok(budget),
         }
     }
+    /// 直连源端可在发送前按实际出口重新分片；中继仍要保证各个可选出口能转发整帧。
+    pub(crate) fn path_egress_budget(
+        &self,
+        hops: &[NodeId],
+        peer: NodeId,
+        now: u64,
+    ) -> Result<usize> {
+        if hops.len() == 2 {
+            let family = self
+                .path_runtime
+                .hops_policy_family(hops, None, self.id())?;
+            let endpoint = self.ready_data_endpoint(peer, now, family)?;
+            return self.outbound_budget(peer, endpoint, now);
+        }
+        self.next_hop_budget(peer, now)
+    }
+
     pub(crate) fn next_hop_budget(&self, peer: NodeId, now: u64) -> Result<usize> {
         self.transports
             .next_hop_budget(peer, now, &self.session_engine.hop_preferred)
@@ -226,7 +243,7 @@ impl Node {
         let budget = usize::from(request.frame_budget);
         // 本地出站预算只描述下一跳，不能推断上一跳的入站容量。
         if let Some(peer) = next
-            && self.next_hop_budget(peer, now)? < budget
+            && self.path_egress_budget(&request.hops, peer, now)? < budget
         {
             return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
         }

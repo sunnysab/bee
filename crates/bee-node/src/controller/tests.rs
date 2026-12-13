@@ -2628,6 +2628,55 @@ fn simultaneous_ready_neighbor_rekeys_choose_one_transcript_without_dropping_bot
     assert_ne!(lab.nodes[0].neighbor_epoch(b), Some(old));
 }
 #[test]
+fn direct_dual_stack_uses_only_the_confirmed_tuple_for_full_size_frames() {
+    let mut lab = Lab::dual(2);
+    let peer = lab.nodes[1].id();
+    lab.nodes[0].connect_mesh(peer).unwrap();
+    lab.pump(0, 25_000);
+    let packet = Lab::ipv4(0, 1, &[7; 1388]);
+    let node = &mut lab.nodes[0];
+    let first = node.mesh_paths(peer, 25_000)[0];
+    assert_eq!(
+        node.path_runtime
+            .paths
+            .route(first, 25)
+            .unwrap()
+            .frame_budget,
+        1200
+    );
+    let before = node.stats.wire_sent_data;
+    node.send_mesh(peer, flow(), &packet, 8, 25_000).unwrap();
+    assert_eq!(node.stats.wire_sent_data - before, 2);
+    lab.pump(25_001, 45_000);
+    assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
+
+    let node = &mut lab.nodes[0];
+    let path = node.mesh_paths(peer, 45_000)[0];
+    assert_ne!(path, first);
+    assert!(
+        node.path_runtime
+            .paths
+            .route(path, 45)
+            .unwrap()
+            .frame_budget
+            >= 1452
+    );
+    let before = node.stats.wire_sent_data;
+    let selected = node.send_mesh(peer, flow(), &packet, 8, 45_000).unwrap();
+    assert_eq!(node.stats.wire_sent_data - before, 1);
+    // 另一地址族没有该元组的 PMTU 证据，在同一条签名路径上仍须分片。
+    let other = selected.kind != bee_core::transport::TransportKind::Udp6;
+    let frames = node
+        .send_packet(path, &packet, 8, Some(other), 45_000)
+        .unwrap();
+    assert_eq!(frames.len(), 2);
+    lab.pump(45_001, 45_100);
+    for _ in 0..2 {
+        assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
+    }
+}
+
+#[test]
 fn automatic_dual_stack_authenticates_both_families_and_uses_one_business_counter() {
     let mut lab = Lab::dual(2);
     let a = lab.nodes[0].id();
