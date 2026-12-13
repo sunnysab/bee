@@ -46,6 +46,16 @@ impl Managed {
         }
     }
 }
+struct MeshSend {
+    peer: NodeId,
+    flow: FlowKey,
+    epoch: EpochId,
+    previous: Option<PathId>,
+    selected: Selected,
+    endpoint: Option<crate::Endpoint>,
+    ipv6: bool,
+}
+
 struct BudgetReplacement {
     old: PathId,
     candidate: Managed,
@@ -800,6 +810,54 @@ impl Node {
         now: u64,
         peering: Option<bee_core::PeerContextId>,
     ) -> Result<Selected> {
+        let send = self.select_mesh(peer, flow, packet, now)?;
+        let result = self.send_packet_active(
+            send.selected.path,
+            packet,
+            ttl,
+            Some(send.ipv6),
+            now,
+            peering,
+        );
+        self.finish_mesh(send, result.map(|_| ()), now)
+    }
+
+    /// 只有同一轮 TUN 读取的普通成员流进入批处理。控制、跨网与聚合节流在批次之间运行。
+    pub(crate) fn send_mesh_batch(
+        &mut self,
+        packets: &mut Vec<(NodeId, FlowKey, Vec<u8>)>,
+        now: u64,
+    ) -> Result<Vec<Result<Selected>>> {
+        self.native_operation(|node| {
+            let workers = std::sync::Arc::clone(&node.crypto);
+            let mut results = Vec::with_capacity(packets.len());
+            let mut jobs = packets.drain(..).map(|(peer, flow, packet)| {
+                let send = node.select_mesh(peer, flow, &packet, now)?;
+                let job = node.prepare_member_packet(send.selected.path, &packet, send.ipv6, now);
+                Ok((send, job))
+            });
+            let sealed = workers.map(&mut jobs, |job: Result<_>| {
+                job.map(|(send, prepared)| (send, prepared.and_then(|packet| packet.seal())))
+            })?;
+            for entry in sealed {
+                results.push(entry?.and_then(|(send, result)| {
+                    let result = result.and_then(|(destination, frames)| {
+                        node.transmit_packet(destination, &frames, now)
+                    });
+                    node.finish_mesh(send, result, now)
+                }));
+            }
+            Ok(results)
+        })
+    }
+
+    fn select_mesh(
+        &mut self,
+        peer: NodeId,
+        flow: FlowKey,
+        packet: &[u8],
+        now: u64,
+    ) -> Result<MeshSend> {
         if matches!(
             self.path_runtime.effective_path_rule(peer),
             Some(Effective::Rule {
@@ -880,7 +938,7 @@ impl Node {
         } else {
             None
         };
-        let mut selected = self
+        let selected = self
             .enrollment
             .as_mut()
             .expect("enabled")
@@ -908,11 +966,27 @@ impl Node {
         let endpoint = self
             .ready_data_endpoint(selected.next_hop, now, Some(ipv6))
             .ok();
-        let result = if peering.is_some() {
-            self.send_packet_active(selected.path, packet, ttl, Some(ipv6), now, peering)
-        } else {
-            self.send_packet(selected.path, packet, ttl, Some(ipv6), now)
-        };
+        Ok(MeshSend {
+            peer,
+            flow,
+            epoch,
+            previous,
+            selected,
+            endpoint,
+            ipv6,
+        })
+    }
+
+    fn finish_mesh(&mut self, send: MeshSend, result: Result<()>, now: u64) -> Result<Selected> {
+        let MeshSend {
+            peer,
+            flow,
+            epoch,
+            previous,
+            mut selected,
+            endpoint,
+            ..
+        } = send;
         if let Err(error) = result {
             self.check_native()?;
             if local_send_error(&error) {

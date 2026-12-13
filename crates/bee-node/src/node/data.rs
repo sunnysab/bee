@@ -10,6 +10,36 @@ struct SendOptions {
     peering: Option<bee_core::PeerContextId>,
 }
 
+pub(crate) struct PreparedPacket {
+    packet: bee_core::session::SealPacket,
+    hop: Option<std::sync::Arc<bee_core::hop::HopKey>>,
+    destination: Destination,
+}
+
+pub(crate) struct Destination {
+    path: PathId,
+    route: bee_path::Outbound,
+    endpoint: Endpoint,
+    #[cfg(target_os = "linux")]
+    packet_len: usize,
+}
+
+impl PreparedPacket {
+    pub(crate) fn seal(self) -> Result<(Destination, Vec<Vec<u8>>)> {
+        let mut frames = self.packet.seal()?;
+        if let Some(key) = self.hop {
+            for frame in &mut frames {
+                frame.extend(key.tag(
+                    self.destination.path,
+                    self.destination.route.generation,
+                    frame,
+                )?);
+            }
+        }
+        Ok((self.destination, frames))
+    }
+}
+
 pub(super) struct AdmittedData<'a> {
     bytes: &'a mut [u8],
     data_len: usize,
@@ -363,14 +393,46 @@ impl Node {
         now: u64,
         options: SendOptions,
     ) -> Result<Vec<Vec<u8>>> {
-        self.check_native()?;
-        #[cfg(target_os = "linux")]
-        self.check_member_lease(
-            self.path_runtime.paths.route(path, now / 1000)?.peer,
+        let prepared = self.prepare_packet(path, packet, ttl, ipv6, now, options)?;
+        let (destination, frames) = prepared.seal()?;
+        self.transmit_packet(destination, &frames, now)?;
+        Ok(frames)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare_member_packet(
+        &mut self,
+        path: PathId,
+        packet: &[u8],
+        ipv6: bool,
+        now: u64,
+    ) -> Result<PreparedPacket> {
+        self.prepare_packet(
+            path,
+            packet,
+            8,
+            Some(ipv6),
             now,
-            true,
-        )?;
+            SendOptions {
+                single_frame: false,
+                peering: None,
+            },
+        )
+    }
+
+    fn prepare_packet(
+        &mut self,
+        path: PathId,
+        packet: &[u8],
+        ttl: u8,
+        ipv6: Option<bool>,
+        now: u64,
+        options: SendOptions,
+    ) -> Result<PreparedPacket> {
+        self.check_native()?;
         let route = self.path_runtime.paths.route(path, now / 1000)?;
+        #[cfg(target_os = "linux")]
+        self.check_member_lease(route.peer, now, true)?;
         let ipv6 = self
             .path_runtime
             .path_policy_family(path, ipv6, self.id())?;
@@ -434,8 +496,52 @@ impl Node {
             .sessions
             .get(&(route.peer, route.epoch))
             .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?;
-        let mut frames =
-            session.encrypt_packet(packet, route.label, ttl, budget, hop_auth, now / 1000)?;
+        let work =
+            session.prepare_packet(packet, route.label, ttl, budget, hop_auth, now / 1000)?;
+        let hop = match route.mode {
+            IngressMode::TrustedLab => None,
+            IngressMode::HopAuth { epoch } => Some(std::sync::Arc::clone(
+                &self
+                    .session_engine
+                    .hop_keys
+                    .get(&(route.next, epoch))
+                    .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?
+                    .send,
+            )),
+        };
+        Ok(PreparedPacket {
+            packet: work,
+            hop,
+            destination: Destination {
+                path,
+                route,
+                endpoint,
+                #[cfg(target_os = "linux")]
+                packet_len: packet.len(),
+            },
+        })
+    }
+
+    pub(crate) fn transmit_packet(
+        &mut self,
+        destination: Destination,
+        frames: &[Vec<u8>],
+        now: u64,
+    ) -> Result<()> {
+        let Destination {
+            path,
+            route,
+            endpoint,
+            #[cfg(target_os = "linux")]
+            packet_len,
+        } = destination;
+        // 同一批中更早的发送错误可能已撤回这个端点。已分配的计数保留，拒绝继续投送。
+        if self
+            .validated_until(route.next, endpoint)
+            .is_none_or(|until| until <= now)
+        {
+            return Err(Error::Invalid("NO_VALIDATED_TRANSPORT"));
+        }
         self.path_runtime
             .path_metrics
             .entry(path)
@@ -444,22 +550,19 @@ impl Node {
                 via_relay: route.next != route.peer,
                 ..metrics::PathMetrics::default()
             });
-        for frame in &mut frames {
-            if let IngressMode::HopAuth { epoch } = route.mode {
-                let key = self
-                    .session_engine
-                    .hop_keys
-                    .get(&(route.next, epoch))
-                    .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
-                frame.extend(key.send.tag(path, route.generation, frame)?);
-            }
+        for frame in frames {
             self.transmit_data(route.next, endpoint, frame, now, path, route.mode)?;
             self.stats.sent_data += 1;
         }
         #[cfg(target_os = "linux")]
-        if !options.single_frame
-            && frames.len() > 1
-            && packet.len() + overhead > usize::from(route.frame_budget)
+        let overhead = if matches!(route.mode, IngressMode::HopAuth { .. }) {
+            44
+        } else {
+            28
+        };
+        #[cfg(target_os = "linux")]
+        if frames.len() > 1
+            && packet_len + overhead > usize::from(route.frame_budget)
             && let Some(bee_path::Capacity::Bytes(confirmed)) = self
                 .path_runtime
                 .paths
@@ -467,11 +570,11 @@ impl Node {
             && let Ok(local) = self.outbound_budget(route.next, endpoint, now)
         {
             let wanted = local.min(usize::from(confirmed));
-            if packet.len() + overhead <= wanted {
+            if packet_len + overhead <= wanted {
                 self.note_budget_pressure(route.peer, path, now, wanted as u16);
             }
         }
-        Ok(frames)
+        Ok(())
     }
 
     pub fn receive_ip(&mut self) -> Option<Received> {

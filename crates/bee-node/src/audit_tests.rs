@@ -248,7 +248,7 @@ fn udp_batches_preserve_arrival_order_across_replay_and_bad_tag() {
         expected.push(packet);
     }
     let mut buffers = vec![[0; 65536]; crate::native::UDP_BATCH];
-    nodes[1].crypto = crate::crypto::Workers::new().unwrap();
+    nodes[1].crypto = std::sync::Arc::new(crate::crypto::Workers::new().unwrap());
     nodes[1].poll_with_buffer(WALL, 0, &mut buffers).unwrap();
     for packet in expected {
         assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);

@@ -17,7 +17,7 @@ use bee_wire::bench::BenchMessage;
 use bee_wire::{DataHeader, HEADER_LEN};
 use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
-    aead::{Aead, KeyInit, Payload},
+    aead::{Aead, AeadInOut, KeyInit, Payload},
 };
 use std::sync::{
     Arc,
@@ -72,6 +72,7 @@ pub fn epoch_context(hash: &[u8]) -> EpochId {
 }
 const DATA_AAD_DOMAIN: &[u8] = b"mesh-data-v1\0";
 
+#[derive(Clone, Copy)]
 struct DataAad {
     scope: SessionScope,
     initiator: NodeId,
@@ -391,7 +392,7 @@ impl Handshake {
         Session {
             epoch,
             hash,
-            send,
+            send: Arc::new(send),
             recv: Arc::new(recv),
             aad: DataAad {
                 scope: self.scope,
@@ -697,7 +698,7 @@ pub struct NeighborSession {
 pub struct Session {
     pub epoch: EpochId,
     pub hash: [u8; 32],
-    send: Zeroizing<[u8; 32]>,
+    send: Arc<Zeroizing<[u8; 32]>>,
     recv: Arc<Zeroizing<[u8; 32]>>,
     aad: DataAad,
     counter: AtomicU64,
@@ -706,6 +707,68 @@ pub struct Session {
     fragmentation: Option<bool>,
     bench: Option<bool>,
 }
+/// 分片与计数预留由发送者按序完成。工作项独占计数范围，只能消费一次。
+pub struct SealPacket {
+    plan: Vec<(u8, Vec<u8>)>,
+    first: u64,
+    label: u16,
+    ttl: u8,
+    hop_auth: bool,
+    send: Arc<Zeroizing<[u8; 32]>>,
+    aad: DataAad,
+}
+
+impl SealPacket {
+    pub fn seal(self) -> Result<Vec<Vec<u8>>> {
+        self.plan
+            .into_iter()
+            .enumerate()
+            .map(|(i, (prefix, mut payload))| {
+                if prefix == bee_wire::fragment::DATA_PREFIX {
+                    payload[..8].copy_from_slice(&self.first.to_be_bytes());
+                }
+                let header = DataHeader {
+                    ttl: self.ttl,
+                    label: self.label,
+                    counter: self.first + i as u64,
+                };
+                self.aad
+                    .seal(&self.send, &payload, prefix, header, self.hop_auth)
+            })
+            .collect()
+    }
+}
+
+impl DataAad {
+    fn seal(
+        &self,
+        key: &[u8; 32],
+        payload: &[u8],
+        prefix: u8,
+        header: DataHeader,
+        hop_auth: bool,
+    ) -> Result<Vec<u8>> {
+        let counter = header.counter;
+        let header = header.encode_with_prefix(prefix)?;
+        let len = header.len() + payload.len() + bee_wire::TAG_LEN;
+        if len > u16::MAX as usize {
+            return Err(Error::Invalid("MTU_TOO_SMALL"));
+        }
+        let mut out = Vec::with_capacity(len + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 });
+        out.extend_from_slice(&header);
+        out.extend_from_slice(payload);
+        let tag = ChaCha20Poly1305::new(key.into())
+            .encrypt_inout_detached(
+                &nonce(counter),
+                &self.encode(prefix, self.send_direction),
+                (&mut out[HEADER_LEN..]).into(),
+            )
+            .map_err(|_| Error::Invalid("AEAD_ENCRYPT"))?;
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+}
+
 /// 计算线程只持有本帧密文和不可变密钥，不接触 Session 与 Label 的重放状态。
 pub struct OpenFrame {
     wire: Vec<u8>,
@@ -852,32 +915,17 @@ impl Session {
         ttl: u8,
         hop_auth: bool,
     ) -> Result<Vec<u8>> {
-        let header = DataHeader {
-            ttl,
-            label,
-            counter,
-        }
-        .encode_with_prefix(prefix)?;
-        let cipher = ChaCha20Poly1305::new_from_slice(&self.send[..])
-            .map_err(|_| Error::Invalid("KEY_SIZE"))?;
-        let aad = self.aad.encode(prefix, self.aad.send_direction);
-        let body = cipher
-            .encrypt(
-                &nonce(counter),
-                Payload {
-                    msg: payload,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| Error::Invalid("AEAD_ENCRYPT"))?;
-        if body.len() + HEADER_LEN > 65535 {
-            return Err(Error::Invalid("MTU_TOO_SMALL"));
-        }
-        let capacity = header.len() + body.len() + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 };
-        let mut out = Vec::with_capacity(capacity);
-        out.extend_from_slice(&header);
-        out.extend_from_slice(&body);
-        Ok(out)
+        self.aad.seal(
+            &self.send,
+            payload,
+            prefix,
+            DataHeader {
+                ttl,
+                label,
+                counter,
+            },
+            hop_auth,
+        )
     }
 
     /// All paths borrow the same Session; there are no per-Path nonce counters.
@@ -903,20 +951,33 @@ impl Session {
         hop_auth: bool,
         now: u64,
     ) -> Result<Vec<Vec<u8>>> {
-        let mut plan = crate::packetizer::packetize(packet, frame_budget, hop_auth, 0)?;
+        self.prepare_packet(packet, label, ttl, frame_budget, hop_auth, now)?
+            .seal()
+    }
+
+    pub fn prepare_packet(
+        &self,
+        packet: &[u8],
+        label: u16,
+        ttl: u8,
+        frame_budget: usize,
+        hop_auth: bool,
+        now: u64,
+    ) -> Result<SealPacket> {
+        let plan = crate::packetizer::packetize(packet, frame_budget, hop_auth, 0)?;
         if plan.len() > 1 && self.fragmentation != Some(true) {
             return Err(Error::Invalid("FRAGMENTATION_NOT_NEGOTIATED"));
         }
         let first = self.reserve(plan.len() as u64, now)?;
-        plan.iter_mut()
-            .enumerate()
-            .map(|(index, (prefix, payload))| {
-                if *prefix == bee_wire::fragment::DATA_PREFIX {
-                    payload[..8].copy_from_slice(&first.to_be_bytes());
-                }
-                self.seal(payload, *prefix, first + index as u64, label, ttl, hop_auth)
-            })
-            .collect()
+        Ok(SealPacket {
+            plan,
+            first,
+            label,
+            ttl,
+            hop_auth,
+            send: Arc::clone(&self.send),
+            aad: self.aad,
+        })
     }
 
     /// Bench frames reuse the same `0x11` frame, Counter range and AEAD as IP.

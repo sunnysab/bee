@@ -370,29 +370,30 @@ impl Node {
                     }
                 };
                 remaining -= count;
-                let mut checked = if batch
-                    && self.crypto.parallel(count)
-                    && !self.transports.trusted_sockets.contains(&socket_index)
-                {
-                    let jobs = buffers
-                        .iter()
-                        .zip(&received[..count])
-                        .map(|(buffer, &(n, address))| {
-                            self.prepare_member_frame(socket_index, address, &buffer[..n], now)
-                        })
-                        .collect::<Vec<_>>();
-                    if self.crypto.parallel(jobs.iter().flatten().count()) {
-                        self.crypto
-                            .map(jobs, |job| job.map(bee_core::session::OpenFrame::check))?
+                let mut checked =
+                    if batch
+                        && self.crypto.parallel(count)
+                        && received[..count].iter().map(|(n, _)| *n).sum::<usize>()
+                            >= crate::crypto::MIN_BATCH_BYTES
+                        && !self.transports.trusted_sockets.contains(&socket_index)
+                    {
+                        let mut jobs = buffers.iter().zip(&received[..count]).map(
+                            |(buffer, &(n, address))| {
+                                self.prepare_member_frame(socket_index, address, &buffer[..n], now)
+                            },
+                        );
+                        Some(self.crypto.map(&mut jobs, |job| {
+                            job.map(bee_core::session::OpenFrame::check)
+                        })?)
                     } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                }
-                .into_iter();
+                        None
+                    };
                 for (buffer, &(n, address)) in buffers.iter_mut().zip(&received[..count]) {
-                    let check = checked.next().flatten();
+                    let check = checked
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .transpose()?
+                        .flatten();
                     if batch {
                         let local = self.transports.udp_local(socket_index)?;
                         if let Err(error) = self.native_io.check_received_udp(local, address) {

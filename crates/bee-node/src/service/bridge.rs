@@ -952,6 +952,7 @@ impl Bridge {
         addresses: &BTreeMap<IpAddr, NodeId>,
         clock @ (_, now): (u64, u64),
     ) -> Result<()> {
+        let mut batch = Vec::new();
         for _ in 0..MAX_QUEUED_PACKETS {
             // The queue owns the read headroom, so a full queue leaves the packet in the kernel.
             if !self.queue.can_read() {
@@ -976,6 +977,7 @@ impl Bridge {
                     .peering_import(flow.destination)
                     .is_some_and(|route| route.local_gateway == node.id())
             {
+                self.flush_member_batch(node, &mut batch, now)?;
                 if let Err(error) = self.local_peering(node, LocalIngress::Tun, flow, packet, clock)
                 {
                     self.stats.dropped += 1;
@@ -1003,6 +1005,7 @@ impl Bridge {
             }
             node.connect_mesh(peer)?;
             if node.is_aggregate_flow(flow) {
+                self.flush_member_batch(node, &mut batch, now)?;
                 // Never let a later packet of a queued flow overtake its retained head.
                 if self.queue.has_flow(flow) {
                     let epoch = node.session_epoch(peer);
@@ -1029,19 +1032,54 @@ impl Bridge {
                         }
                     }
                 }
+            } else if !node.crypto.enabled() {
+                let result = node.send_mesh(peer, flow, &packet, 8, now);
+                self.note_member_send(node, result);
             } else {
-                match node.send_mesh(peer, flow, &packet, 8, now) {
-                    Ok(_) => self.stats.sent += 1,
-                    Err(error) => {
-                        self.stats.dropped += 1;
-                        if !matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
-                            node.record_drop(error);
-                        }
-                    }
+                batch.push((peer, flow, packet));
+                if batch.len() == crate::native::UDP_BATCH {
+                    self.flush_member_batch(node, &mut batch, now)?;
                 }
             }
         }
+        self.flush_member_batch(node, &mut batch, now)
+    }
+
+    fn flush_member_batch(
+        &mut self,
+        node: &mut Node,
+        batch: &mut Vec<(NodeId, FlowKey, Vec<u8>)>,
+        now: u64,
+    ) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if node.crypto.parallel(batch.len())
+            && batch.iter().map(|(_, _, p)| p.len()).sum::<usize>()
+                >= crate::crypto::MIN_BATCH_BYTES
+        {
+            for result in node.send_mesh_batch(batch, now)? {
+                self.note_member_send(node, result);
+            }
+        } else {
+            for (peer, flow, packet) in batch.drain(..) {
+                let result = node.send_mesh(peer, flow, &packet, 8, now);
+                self.note_member_send(node, result);
+            }
+        }
         Ok(())
+    }
+
+    fn note_member_send(&mut self, node: &mut Node, result: Result<bee_path::manager::Selected>) {
+        match result {
+            Ok(_) => self.stats.sent += 1,
+            Err(error) => {
+                self.stats.dropped += 1;
+                if !matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
+                    node.record_drop(error);
+                }
+            }
+        }
     }
 
     fn deliver_member(

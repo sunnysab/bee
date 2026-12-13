@@ -545,7 +545,7 @@ fn udp_address(name: &libc::sockaddr_storage, len: libc::socklen_t) -> Option<So
     })
 }
 
-pub(crate) const UDP_BATCH: usize = 16;
+pub(crate) const UDP_BATCH: usize = 32;
 
 /// Direct 使用独立的完整数据报缓冲，避免把被截断的报文当作有效帧。
 pub(crate) fn recv_batch(

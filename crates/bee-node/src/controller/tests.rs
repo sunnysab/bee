@@ -2628,6 +2628,55 @@ fn simultaneous_ready_neighbor_rekeys_choose_one_transcript_without_dropping_bot
     assert_ne!(lab.nodes[0].neighbor_epoch(b), Some(old));
 }
 #[test]
+fn parallel_member_batch_keeps_fragments_and_later_packets_in_order() {
+    let mut lab = Lab::dual(2);
+    let peer = lab.nodes[1].id();
+    lab.nodes[0].connect_mesh(peer).unwrap();
+    lab.pump(0, 10_000);
+    let node = &mut lab.nodes[0];
+    node.crypto = std::sync::Arc::new(crate::crypto::Workers::new().unwrap());
+    let expected: Vec<_> = (0..16u8)
+        .map(|n| Lab::ipv4(0, 1, &vec![n; if n % 2 == 0 { 1388 } else { 512 }]))
+        .collect();
+    let mut batch: Vec<_> = expected
+        .iter()
+        .map(|packet| (peer, flow(), packet.clone()))
+        .collect();
+    batch.insert(3, (peer, flow(), Vec::new()));
+    let before = node.stats.wire_sent_data;
+    let results = node.send_mesh_batch(&mut batch, 10_000).unwrap();
+    assert!(batch.is_empty());
+    assert_eq!(results.len(), 17);
+    for (i, result) in results.into_iter().enumerate() {
+        assert_eq!(result.is_ok(), i != 3);
+    }
+    assert_eq!(node.stats.wire_sent_data - before, 24);
+    node.crypto = Default::default();
+    let last = Lab::ipv4(0, 1, &[77; 120]);
+    node.send_mesh(peer, flow(), &last, 8, 10_000).unwrap();
+    lab.pump(10_001, 10_100);
+    for packet in expected.into_iter().chain([last]) {
+        assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
+    }
+    assert!(lab.nodes[1].receive_ip().is_none());
+
+    let node = &mut lab.nodes[0];
+    let path = node.mesh_paths(peer, 10_100)[0];
+    let endpoint = node.ready_data_endpoint(peer, 10_100, None).unwrap();
+    let pending = node
+        .prepare_member_packet(path, &packet(), endpoint.address.is_ipv6(), 10_100)
+        .unwrap();
+    node.withdraw_endpoint(peer, endpoint, 10_100);
+    let (destination, frames) = pending.seal().unwrap();
+    let sent = node.stats.wire_sent_data;
+    assert!(matches!(
+        node.transmit_packet(destination, &frames, 10_100),
+        Err(Error::Invalid("NO_VALIDATED_TRANSPORT"))
+    ));
+    assert_eq!(node.stats.wire_sent_data, sent);
+}
+
+#[test]
 fn direct_dual_stack_uses_only_the_confirmed_tuple_for_full_size_frames() {
     let mut lab = Lab::dual(2);
     let peer = lab.nodes[1].id();

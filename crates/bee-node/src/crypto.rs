@@ -1,6 +1,9 @@
-//! 成员 DATA 密码计算。节点线程发出一批、自己处理末段，再按原顺序取回其余各段。
+//! 成员 DATA 密码计算。节点线程提交首段时，其余各段已在并行计算。
 use bee_core::{Error, Result};
 use std::{sync::mpsc, thread};
+
+// 小批 ACK 的密码计算比唤醒多个线程更短，留在提交线程。
+pub(crate) const MIN_BATCH_BYTES: usize = 4096;
 
 type Work = Box<dyn FnOnce() + Send>;
 
@@ -33,25 +36,32 @@ impl Workers {
         Ok(pool)
     }
 
-    pub(crate) fn parallel(&self, len: usize) -> bool {
-        !self.0.is_empty() && len >= 4
+    pub(crate) fn enabled(&self) -> bool {
+        !self.0.is_empty()
     }
 
+    pub(crate) fn parallel(&self, len: usize) -> bool {
+        self.enabled() && len >= 4
+    }
+
+    /// 按输入顺序预留计数，分段派发。先在本线程处理开头几包，后续结果只在轮到它们时等候。
     pub(crate) fn map<T: Send + 'static, U: Send + 'static>(
-        &mut self,
-        jobs: Vec<T>,
+        &self,
+        jobs: &mut dyn ExactSizeIterator<Item = T>,
         run: fn(T) -> U,
-    ) -> Result<Vec<U>> {
+    ) -> Result<impl Iterator<Item = Result<U>> + use<T, U>> {
         let count = jobs.len();
-        if !self.parallel(count) {
-            return Ok(jobs.into_iter().map(run).collect());
-        }
-        let parts = (count / 2).min(self.0.len() + 1);
-        let mut pending = Vec::with_capacity(parts - 1);
-        let mut jobs = jobs.into_iter();
-        for (i, lane) in self.0.iter().take(parts - 1).enumerate() {
-            let size = count / parts + usize::from(i < count % parts);
-            let chunk: Vec<_> = jobs.by_ref().take(size).collect();
+        let lanes = self.0.len().min(count / 4);
+        let local = if lanes == 0 {
+            count
+        } else {
+            count / (lanes + 1)
+        };
+        let first: Vec<_> = jobs.take(local).collect();
+        let mut pending = Vec::with_capacity(lanes);
+        for (index, lane) in self.0.iter().take(lanes).enumerate() {
+            let size = jobs.len() / (lanes - index);
+            let chunk: Vec<_> = jobs.take(size).collect();
             // 一个工作段对应一个完成槽，提前退出时工作线程也能释放本批密钥和缓冲区。
             let (tx, rx) = mpsc::sync_channel(1);
             lane.sender
@@ -61,16 +71,20 @@ impl Workers {
                 .map_err(|_| Error::Invalid("CRYPTO_WORKER_STOPPED"))?;
             pending.push(rx);
         }
-        let tail: Vec<_> = jobs.map(run).collect();
-        let mut ordered = Vec::with_capacity(count);
-        for rx in pending {
-            ordered.extend(
-                rx.recv()
-                    .map_err(|_| Error::Invalid("CRYPTO_WORKER_STOPPED"))?,
-            );
-        }
-        ordered.extend(tail);
-        Ok(ordered)
+        let mut pending = pending.into_iter();
+        let mut current = Vec::new().into_iter();
+        let remaining = std::iter::from_fn(move || {
+            loop {
+                if let Some(result) = current.next() {
+                    return Some(Ok(result));
+                }
+                match pending.next()?.recv() {
+                    Ok(chunk) => current = chunk.into_iter(),
+                    Err(_) => return Some(Err(Error::Invalid("CRYPTO_WORKER_STOPPED"))),
+                }
+            }
+        });
+        Ok(first.into_iter().map(run).map(Ok).chain(remaining))
     }
 }
 

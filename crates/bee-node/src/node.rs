@@ -223,7 +223,7 @@ pub struct Node {
     pub(crate) pending: BTreeMap<PathId, Pending>,
     pub(crate) responses: BTreeMap<(NodeId, PathId), Cached>,
     pub(crate) session_engine: SessionEngine,
-    pub(crate) crypto: crate::crypto::Workers,
+    pub(crate) crypto: std::sync::Arc<crate::crypto::Workers>,
     pub(crate) peering: peering::Peering,
     pub(crate) reassembler: Reassembler,
     #[cfg(target_os = "linux")]
@@ -475,7 +475,7 @@ impl Node {
             pending: BTreeMap::new(),
             responses: BTreeMap::new(),
             session_engine: SessionEngine::new()?,
-            crypto: crate::crypto::Workers::default(),
+            crypto: Default::default(),
             peering: peering::Peering::default(),
             reassembler: Reassembler::default(),
             #[cfg(target_os = "linux")]
