@@ -21,6 +21,8 @@ pub(crate) fn mac(key: &[u8; 32], parts: &[&[u8]]) -> HmacSha256 {
 /// An immutable directional key, bound to one Network and Neighbor handshake epoch.
 /// Never serialize or log this type; only authenticated Neighbor code may install it.
 pub struct HopKey {
+    // 每个方向只初始化一次 HMAC 与固定帧前缀。逐帧克隆，路径和帧内容始终单独认证。
+    frame_prefix: HmacSha256,
     key: Zeroizing<[u8; 32]>,
     scope: SessionScope,
     epoch: EpochId,
@@ -82,20 +84,25 @@ pub(crate) fn derive_scoped(
         .try_into()
         .expect("fixed size");
     Ok((
-        HopKey {
-            key: i_to_r,
-            scope,
-            epoch,
-        },
-        HopKey {
-            key: r_to_i,
-            scope,
-            epoch,
-        },
+        HopKey::new(i_to_r, scope, epoch),
+        HopKey::new(r_to_i, scope, epoch),
     ))
 }
 
 impl HopKey {
+    fn new(key: Zeroizing<[u8; 32]>, scope: SessionScope, epoch: EpochId) -> Self {
+        // Hmac 0.13 的内、外层摘要都用同一种 Core，另有一个分块缓冲区。
+        fn require_zeroize<T: zeroize::ZeroizeOnDrop>() {}
+        require_zeroize::<<Sha256 as hmac::EagerHash>::Core>();
+        require_zeroize::<hmac::digest::block_api::Buffer<hmac::block_api::HmacCore<Sha256>>>();
+        Self {
+            frame_prefix: mac(&key, &[b"mesh-hop-frame-v1\0", &scope.bytes()]),
+            key,
+            scope,
+            epoch,
+        }
+    }
+
     pub fn network(&self) -> NetworkId {
         self.scope.bytes()
     }
@@ -111,17 +118,12 @@ impl HopKey {
         if frame.len() > u16::MAX as usize - HOP_TAG_LEN || path == [0; 16] || generation == 0 {
             return Err(Error::Invalid("BAD_HOP_CONTEXT"));
         }
-        Ok(mac(
-            &self.key,
-            &[
-                b"mesh-hop-frame-v1\0",
-                &self.scope.bytes(),
-                &path,
-                &generation.to_be_bytes(),
-                &self.epoch,
-                frame,
-            ],
-        ))
+        let mut mac = self.frame_prefix.clone();
+        mac.update(&path);
+        mac.update(&generation.to_be_bytes());
+        mac.update(&self.epoch);
+        mac.update(frame);
+        Ok(mac)
     }
 
     /// 使用独立认证域验证一跳 PMTU 数据报，密钥方向与当前 epoch 保持一致。
@@ -300,11 +302,11 @@ mod tests {
     }
 
     fn key_with_epoch(epoch: EpochId) -> Arc<HopKey> {
-        Arc::new(HopKey {
-            key: Zeroizing::new(std::array::from_fn(|i| i as u8)),
-            scope: SessionScope::Member([0x11; 32]),
+        Arc::new(HopKey::new(
+            Zeroizing::new(std::array::from_fn(|i| i as u8)),
+            SessionScope::Member([0x11; 32]),
             epoch,
-        })
+        ))
     }
 
     fn data_frame(label: u16, counter: u64) -> Vec<u8> {
@@ -559,11 +561,7 @@ mod tests {
 
     #[test]
     fn hop_tag_matches_published_vector_and_covers_every_byte() {
-        let key = HopKey {
-            key: Zeroizing::new(std::array::from_fn(|i| i as u8)),
-            scope: SessionScope::Member([0x11; 32]),
-            epoch: [0x44; 16],
-        };
+        let key = key_with_epoch([0x44; 16]);
         let frame = unhex::<32>("110800640000000000000001abcdef0155555555555555555555555555555555");
         let expected = unhex::<16>("1b77b332b7aa3cf3cdaf89dea15b75ce");
         assert_eq!(key.tag([0x33; 16], 1, &frame).unwrap(), expected);
