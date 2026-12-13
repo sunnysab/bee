@@ -222,7 +222,7 @@ Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 
 | DATA 整帧 | ≤ 1472B，UDP 另受实际路径 MTU 限制 |
 | SIGNAL 的 Noise 长度 | UDP ≤ 947B；stream ≤ 65282B |
 | DATA 分片 payload | `FragmentID:u64 || TotalLen:u16 || Offset:u16 || Chunk[1..]`，固定头 12B |
-| 重组 | 单节点 32 组/256KiB；单源 4 组/64KiB；每组 ≤ 64 片；期限 5 秒 |
+| 重组 | 单节点 32 组/256KiB；单源 8 组/64KiB；每组 ≤ 64 片；期限 5 秒 |
 | 条目上限 | Candidate ≤ 16 项；Path ≤ 8 节点；TLV ≤ 32 项/1024B |
 
 编码器在写长度前执行整帧上限检查。成员 TCP 的上限不放宽 UDP、DATA、Guest 或特定 CONTROL 消息的预算。建立业务路径后不再经过外层 IP 包率桶、全局/每 Peer DATA 字节桶或 Label 包率桶；队列、重组、表容量，以及签名 Guest 能力与传输策略上限仍然有效。
@@ -233,7 +233,7 @@ Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 
 
 重组键为 `(SessionScope, authenticated source NodeID, E2E Epoch, FragmentID)`，与 Path/Label 无关；按声明 TotalLen 预留，5 秒从第一片使用单调时钟固定计算。完全相同的已认证重复片幂等，不同内容、TotalLen 或交叠使整组失效。完成后再校验内层包长度。Epoch 退役或成员撤销清理相关组。
 
-同一会话作用域内，单源的 4 个重组位置都被占用时，新组可以替换同源、同 Epoch 中 FragmentID 最小且比新组更早的未完成组。替换后仍须满足单源和全局配额。没有可替换的组或配额不足时，拒绝新组，保留原组。
+同一会话作用域内，单源的 8 个重组位置都被占用时，新组可以替换同源、同 Epoch 中 FragmentID 最小且比新组更早的未完成组。替换后仍须满足单源和全局配额。没有可替换的组或配额不足时，拒绝新组，保留原组。
 
 ## 扩展 CONTROL 对象
 

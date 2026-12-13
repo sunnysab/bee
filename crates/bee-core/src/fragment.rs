@@ -13,7 +13,7 @@ pub const MAX_GROUPS: usize = 32;
 /// Reserved payload bytes for unfinished groups per node.
 pub const MAX_RESERVED: usize = 256 * 1024;
 /// Unfinished groups per authenticated source.
-pub const MAX_SOURCE_GROUPS: usize = 4;
+pub const MAX_SOURCE_GROUPS: usize = 8;
 /// Reserved payload bytes per authenticated source.
 pub const MAX_SOURCE_RESERVED: usize = 64 * 1024;
 /// Life of a group, counted from its first fragment in monotonic milliseconds.
@@ -484,14 +484,28 @@ mod tests {
         ));
 
         let mut r = Reassembler::default();
-        for id in 1..=4 {
+        for id in 1..=MAX_SOURCE_GROUPS as u64 {
             assert!(feed(&mut r, slice(&p, id, 0, 20)).is_none());
         }
         assert!(matches!(
             feed_result(&mut r, slice(&p, 0, 0, 20)),
             Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"))
         ));
-        assert_eq!(r.resources().0, 4);
+        assert_eq!(r.resources().0, MAX_SOURCE_GROUPS);
+    }
+
+    #[test]
+    fn interleaved_peering_fragments_complete_without_loss() {
+        let mut r = Reassembler::default();
+        let p = packet(1408);
+        // 跨网传输时，五个包的短尾片可能先于对应的首片到达。
+        for id in [10, 12, 14, 16, 18] {
+            assert!(feed(&mut r, slice(&p, id, 1144, 264)).is_none());
+        }
+        for id in [10, 12, 14, 16, 18] {
+            assert_eq!(feed(&mut r, slice(&p, id, 0, 1144)).as_ref(), Some(&p));
+        }
+        assert_eq!(r.resources(), (0, 0));
     }
 
     #[test]
@@ -499,18 +513,22 @@ mod tests {
         let mut r = Reassembler::default();
         let p = packet(1408);
         // 缺片可能来自任一端，后续 TCP 重传使用新的 Counter 区间。
-        for id in [10, 12, 14, 16] {
+        let next = 10 + 2 * MAX_SOURCE_GROUPS as u64;
+        for id in (10..next).step_by(2) {
             assert!(feed(&mut r, slice(&p, id, 1144, 264)).is_none());
         }
-        assert!(feed(&mut r, slice(&p, 18, 0, 1144)).is_none());
-        assert_eq!(r.resources(), (4, 4 * p.len()));
+        assert!(feed(&mut r, slice(&p, next, 0, 1144)).is_none());
+        assert_eq!(
+            r.resources(),
+            (MAX_SOURCE_GROUPS, MAX_SOURCE_GROUPS * p.len())
+        );
         // 最早的组已被替换；迟到的片不能再挤掉更新的组。
         assert!(matches!(
             feed_result(&mut r, slice(&p, 10, 0, 1144)),
             Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"))
         ));
-        assert_eq!(feed(&mut r, slice(&p, 18, 1144, 264)), Some(p.clone()));
-        for id in [12, 14, 16] {
+        assert_eq!(feed(&mut r, slice(&p, next, 1144, 264)), Some(p.clone()));
+        for id in (12..next).step_by(2) {
             assert_eq!(feed(&mut r, slice(&p, id, 0, 1144)).as_ref(), Some(&p));
         }
         assert_eq!(r.resources(), (0, 0));
@@ -520,24 +538,26 @@ mod tests {
     fn rejected_replacements_keep_pending_groups() {
         let mut r = Reassembler::default();
         let p = packet(40);
-        for id in 0..4 {
+        let next = MAX_SOURCE_GROUPS as u64;
+        for id in 0..next {
             assert!(feed(&mut r, slice(&p, id, 0, 20)).is_none());
         }
         // 不同 Epoch 的 Counter 不可比较；替换也须满足剩余字节配额。
         assert!(matches!(
-            r.insert(PEER, [3; 16], slice(&p, 4, 0, 20), 0),
+            r.insert(PEER, [3; 16], slice(&p, next, 0, 20), 0),
             Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"))
         ));
         assert!(matches!(
-            feed_result(&mut r, frag(4, 65_535, 0, &[0])),
+            feed_result(&mut r, frag(next, 65_535, 0, &[0])),
             Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"))
         ));
+        let fill = ((MAX_RESERVED - r.resources().1) / 4) as u16;
         for source in 2..=5 {
-            assert!(put(&mut r, peer(source), EPOCH, frag(0, 65_496, 0, &[0]), 0).is_none());
+            assert!(put(&mut r, peer(source), EPOCH, frag(0, fill, 0, &[0]), 0).is_none());
         }
         assert_eq!(r.resources().1, MAX_RESERVED);
         assert!(matches!(
-            feed_result(&mut r, frag(4, 41, 0, &[0])),
+            feed_result(&mut r, frag(next, 41, 0, &[0])),
             Err(Error::Invalid("FRAGMENT_GLOBAL_LIMIT"))
         ));
         assert_eq!(feed(&mut r, slice(&p, 0, 20, 20)), Some(p));
