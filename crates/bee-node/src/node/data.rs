@@ -629,10 +629,18 @@ impl Node {
     }
 
     pub fn receive_ip(&mut self) -> Option<Received> {
+        self.receive_ip_if(|_| true)
+    }
+
+    /// 只从队首消费匹配的包。每个出队的包仍单独通过全部交付检查。
+    pub(crate) fn receive_ip_if(
+        &mut self,
+        matches: impl Fn(&Received) -> bool,
+    ) -> Option<Received> {
         self.native_operation(|node| {
             #[cfg(target_os = "linux")]
             node.check_native_sockets()?;
-            while let Some(packet) = node.inbox.pop_front() {
+            while let Some(packet) = node.inbox.pop_front_if(|p| matches(p)) {
                 let allowed = node
                     .path_runtime
                     .check_policy_distance(

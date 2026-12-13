@@ -1092,7 +1092,9 @@ impl Bridge {
     ) {
         let peering = !node.peering_routes().is_empty();
         // 即使这一批都是完整包，也给成员收件队列一次排空本批 UDP 的机会。
-        for _ in 0..Node::UDP_RECEIVE_BATCH {
+        let mut remaining = Node::UDP_RECEIVE_BATCH;
+        while remaining > 0 {
+            remaining -= 1;
             if !peering && self.host.as_ref().is_some_and(|host| host.write_blocked) {
                 break;
             }
@@ -1154,6 +1156,34 @@ impl Bridge {
                 self.stats.dropped += 1;
                 continue;
             }
+            // 只合并同一已认证成员发往本机的连续 TCP 数据。来源、端口和服务授权相同，
+            // 入队后的成员租约、管理授权和包 ACL 仍由 receive_ip_if 逐包复核。
+            let mut count = 1;
+            let mut run = None;
+            if remaining > 0
+                && !node.inbox.is_empty()
+                && inbound.service_gated()
+                && flow.protocol == 6
+                && addresses.get(&flow.source) == Some(&received.peer)
+                && received.ingress == received.peer
+                && let Some(mut tcp) = host.tun.tcp_run(&received.packet)
+            {
+                while remaining > 0 {
+                    let Some(next) = node.receive_ip_if(|next| {
+                        next.peer == received.peer
+                            && next.ingress == received.ingress
+                            && next.epoch == received.epoch
+                            && next.socket == received.socket
+                            && tcp.accepts(&next.packet)
+                    }) else {
+                        break;
+                    };
+                    tcp.append(&next.packet);
+                    remaining -= 1;
+                }
+                count = tcp.count() as u64;
+                run = Some(tcp);
+            }
             if inbound.service_gated() && flow.protocol == 6 {
                 let allowed = if source == MemberSource::Peering {
                     node.service_external_tcp_allowed(flow.destination_port, wall, now)
@@ -1168,21 +1198,25 @@ impl Bridge {
                 if let Some(error) = error {
                     // The packet still fails closed. Preserve e.g. SERVICE_COMMIT_BUSY in the
                     // drop counters rather than treating an unavailable ACL as a policy denial.
-                    self.stats.dropped += 1;
-                    node.record_drop(error);
+                    self.stats.dropped += count;
+                    node.record_drop_count(error, count);
                     continue;
                 }
             }
-            match host.tun.write_packet(&received.packet) {
-                Ok(()) => self.stats.writes += 1,
+            let result = match run {
+                Some(tcp) => host.tun.write_tcp_run(tcp),
+                None => host.tun.write_packet(&received.packet),
+            };
+            match result {
+                Ok(()) => self.stats.writes += count,
                 Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    self.stats.dropped += 1;
+                    self.stats.dropped += count;
                     host.write_blocked = peering || !node.inbox.is_empty();
                     if !peering {
                         break;
                     }
                 }
-                Err(_) => self.stats.dropped += 1,
+                Err(_) => self.stats.dropped += count,
             }
         }
     }

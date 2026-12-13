@@ -960,9 +960,133 @@ fn tcp_header_len(packet: &[u8], ip: usize) -> Result<usize> {
     Ok(length)
 }
 
+/// 一次 TUN 写入只能提交一个帧。将相邻、可无损重分段的本机 TCP 数据恢复为一个 GSO 帧。
+/// 只接受无选项或仅带标准时间戳的 ACK 数据段，避免合并控制标志或其他有逐包语义的选项。
+pub(crate) struct TcpRun {
+    frame: Vec<u8>,
+    ip: usize,
+    header: usize,
+    mss: usize,
+    count: usize,
+}
+
+impl TcpRun {
+    fn checksum_ok(packet: &[u8], ip: usize) -> bool {
+        let seed = pseudo_sum(packet, ip, packet[0] >> 4);
+        (ip != 20 || tun_rs::checksum(&packet[..ip], 0) == u16::MAX)
+            && tun_rs::checksum(&packet[ip..], u64::from(seed)) == u16::MAX
+    }
+
+    pub(crate) fn accepts(&self, packet: &[u8]) -> bool {
+        let first = &self.frame[VNET_HDR..];
+        let ip = self.ip;
+        // 只合并等长段；最后一个短段或不同流仍由下一次交付处理。
+        if packet.len() != self.header + self.mss
+            || first.len() + self.mss > u16::MAX as usize
+            || first[ip + 13] != 0x10
+        {
+            return false;
+        }
+        let ip_matches = if ip == 20 {
+            let id = |p: &[u8]| u16::from_be_bytes([p[4], p[5]]);
+            first[..4] == packet[..4]
+                && id(first).wrapping_add(self.count as u16) == id(packet)
+                && first[6..10] == packet[6..10]
+                && first[12..20] == packet[12..20]
+        } else {
+            first[..ip] == packet[..ip]
+        };
+        let seq = |p: &[u8]| u32::from_be_bytes(p[ip + 4..ip + 8].try_into().expect("TCP 序号"));
+        ip_matches
+            && first[ip..ip + 4] == packet[ip..ip + 4]
+            && seq(first).wrapping_add((first.len() - self.header) as u32) == seq(packet)
+            && first[ip + 8..ip + 13] == packet[ip + 8..ip + 13]
+            && matches!(packet[ip + 13], 0x10 | 0x18)
+            && first[ip + 14..ip + 16] == packet[ip + 14..ip + 16]
+            && first[ip + 18..self.header] == packet[ip + 18..self.header]
+            && Self::checksum_ok(packet, ip)
+    }
+
+    pub(crate) fn append(&mut self, packet: &[u8]) {
+        self.frame[VNET_HDR + self.ip + 13] = packet[self.ip + 13];
+        self.frame.extend_from_slice(&packet[self.header..]);
+        self.count += 1;
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.count == 1 {
+            return self.frame;
+        }
+        let (vnet, packet) = self.frame.split_at_mut(VNET_HDR);
+        let ip = self.ip;
+        let len = packet.len() as u16;
+        vnet[0] = NEEDS_CSUM;
+        vnet[1] = if ip == 20 { GSO_TCPV4 } else { GSO_TCPV6 };
+        for (field, value) in vnet[2..].as_chunks_mut::<2>().0.iter_mut().zip([
+            self.header,
+            self.mss,
+            ip,
+            TCP_CSUM_OFFSET,
+        ]) {
+            field.copy_from_slice(&(value as u16).to_le_bytes());
+        }
+        if ip == 20 {
+            packet[2..4].copy_from_slice(&len.to_be_bytes());
+            fix_ipv4(&mut packet[..ip]);
+        } else {
+            packet[4..6].copy_from_slice(&(len - 40).to_be_bytes());
+        }
+        // CHECKSUM_PARTIAL 需要未取反的伪头和。每个原始分段的完整校验和已经独立核对。
+        let seed = fold(pseudo_sum(packet, ip, packet[0] >> 4));
+        packet[ip + TCP_CSUM_OFFSET..ip + TCP_CSUM_OFFSET + 2].copy_from_slice(&seed.to_be_bytes());
+        self.frame
+    }
+}
+
+impl Tun {
+    pub(crate) fn tcp_run(&self, packet: &[u8]) -> Option<TcpRun> {
+        if !self.vnet || packet.len() > self.mtu {
+            return None;
+        }
+        let view = bee_core::packet::PacketView::parse(packet).ok()?;
+        view.tun_tcp().ok()?;
+        let ip = ip_header_len(packet).ok()?;
+        let header = ip + tcp_header_len(packet, ip).ok()?;
+        let mss = packet.len() - header;
+        if mss < MIN_SLICE
+            || packet[ip + 12] & 0x0f != 0
+            || packet[ip + 13] != 0x10
+            || !matches!(
+                &packet[ip + 20..header],
+                [] | [1, 1, 8, 10, _, _, _, _, _, _, _, _]
+            )
+            || !TcpRun::checksum_ok(packet, ip)
+        {
+            return None;
+        }
+        let mut frame = Vec::with_capacity(VNET_HDR + packet.len());
+        frame.resize(VNET_HDR, 0);
+        frame.extend_from_slice(packet);
+        Some(TcpRun {
+            frame,
+            ip,
+            header,
+            mss,
+            count: 1,
+        })
+    }
+
+    pub(crate) fn write_tcp_run(&mut self, run: TcpRun) -> Result<()> {
+        self.write_frame(&run.finish())
+    }
+}
+
 /// Big-endian 16-bit one's complement sum with the caller's carry-in added. An odd trailing byte
 /// is padded on the right, as in RFC 1071.
-#[cfg(test)]
 fn ones_sum(data: &[u8], initial: u32) -> u32 {
     let mut sum = initial;
     let (pairs, rest) = data.as_chunks::<2>();
@@ -976,7 +1100,6 @@ fn ones_sum(data: &[u8], initial: u32) -> u32 {
 }
 
 /// Folds every carry back into the 16-bit field.
-#[cfg(test)]
 fn fold(mut sum: u32) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
@@ -986,7 +1109,6 @@ fn fold(mut sum: u32) -> u16 {
 
 /// Pseudo-header contribution of one segment: both addresses, the zero/protocol word and the
 /// transport length. The MTU bound above keeps the length inside `u16`.
-#[cfg(test)]
 fn pseudo_sum(segment: &[u8], ip: usize, version: u8) -> u32 {
     let length = (segment.len() - ip) as u16;
     let addresses = if version == 4 {
