@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include <linux/if_arp.h>
+#include <linux/netdevice.h>
+
+#include "datapath.h"
+#include "device.h"
+
+static const struct net_device_ops bee_dev_ops = {
+	.ndo_start_xmit = bee_xmit,
+};
+
+void bee_dev_setup(struct net_device *dev)
+{
+	dev->netdev_ops = &bee_dev_ops;
+	dev->type = ARPHRD_NONE;
+	dev->flags = IFF_POINTOPOINT | IFF_NOARP;
+	dev->priv_flags |= IFF_NO_QUEUE;
+	dev->netns_immutable = true;
+	dev->mtu = 1408;
+}
