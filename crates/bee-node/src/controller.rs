@@ -860,9 +860,11 @@ impl Node {
             let mut sealed = workers.map(&mut jobs, |job: Result<_>| {
                 job.map(|(send, prepared)| (send, prepared.and_then(|packet| packet.seal())))
             })?;
-            let mut ready = Vec::with_capacity(8);
+            // 每次向内核交付半批；首组发送时，计算线程仍能处理另一半。
+            const GROUP: usize = crate::native::UDP_BATCH / 2;
+            let mut ready = Vec::with_capacity(GROUP);
             loop {
-                for entry in sealed.by_ref().take(8) {
+                for entry in sealed.by_ref().take(GROUP) {
                     ready.push(entry?);
                 }
                 if ready.is_empty() {
