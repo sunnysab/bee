@@ -532,23 +532,37 @@ pub(crate) fn configure_mesh_pmtu(socket: &UdpSocket) -> io::Result<()> {
                 (level, errors, 1),
             ]
         });
-    options.try_for_each(|(level, option, value)| {
-        // SAFETY: the owned descriptor is live and value is one c_int of the exact option size.
-        if unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                level,
-                option,
-                std::ptr::from_ref(&value).cast(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        } < 0
-        {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    })
+    options.try_for_each(|(level, option, value)| set_udp_option(socket, level, option, value))
+}
+
+// Linux 将请求值加倍计入内核开销，并按系统上限截断。调优失败时沿用系统默认值。
+pub(crate) fn configure_mesh_buffers(socket: &UdpSocket) {
+    for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+        let _ = set_udp_option(socket, libc::SOL_SOCKET, option, 2 * 1024 * 1024);
+    }
+}
+
+fn set_udp_option(
+    socket: &UdpSocket,
+    level: libc::c_int,
+    option: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
+    // SAFETY: the owned descriptor is live and value is one c_int of the exact option size.
+    if unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            option,
+            std::ptr::from_ref(&value).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    } < 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 // The cleartext DATA header is not proof: require another 128 bits from the AEAD ciphertext/tag.

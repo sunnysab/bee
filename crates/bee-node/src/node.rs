@@ -408,6 +408,7 @@ impl Node {
             socket.set_nonblocking(true)?;
             #[cfg(target_os = "linux")]
             let pmtu_ready = {
+                native::configure_mesh_buffers(&socket);
                 let configured = native::configure_mesh_pmtu(&socket).is_ok();
                 // 无法确定 DirectPolicy 的出口时只停用主动测量，继续使用原 UDP socket。
                 configured
