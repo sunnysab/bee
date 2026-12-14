@@ -1,8 +1,73 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include <linux/list.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
 #include <net/genetlink.h>
 
 #include "netlink.h"
+
+struct bee_peer {
+	struct list_head list;
+	u32 id;
+	u8 pubkey[32];
+	u32 ipv4;
+	u16 port;
+	bool enabled;
+};
+
+struct bee_route {
+	struct list_head list;
+	u32 addr;
+	u8 prefixlen;
+	u32 peer_id;
+};
+
+static LIST_HEAD(peers);
+static LIST_HEAD(routes);
+static DEFINE_MUTEX(config_lock);
+
+static const struct nla_policy endpoint_policy[BEE_DCO_ENDPOINT_A_MAX + 1] = {
+	[BEE_DCO_ENDPOINT_A_IPV4] = { .type = NLA_U32 },
+	[BEE_DCO_ENDPOINT_A_PORT] = { .type = NLA_U16 },
+};
+
+static const struct nla_policy prefix_policy[BEE_DCO_PREFIX_A_MAX + 1] = {
+	[BEE_DCO_PREFIX_A_ADDR] = { .type = NLA_U32 },
+	[BEE_DCO_PREFIX_A_PREFIXLEN] = NLA_POLICY_MAX(NLA_U8, 32),
+};
+
+static const struct nla_policy bee_policy[BEE_DCO_A_MAX + 1] = {
+	[BEE_DCO_A_FEATURES] = { .type = NLA_U32 },
+	[BEE_DCO_A_PEER_ID] = { .type = NLA_U32 },
+	[BEE_DCO_A_PEER_PUBKEY] = NLA_POLICY_EXACT_LEN(32),
+	[BEE_DCO_A_PEER_ENDPOINT4] = NLA_POLICY_NESTED(endpoint_policy),
+	[BEE_DCO_A_ROUTE_PREFIX4] = NLA_POLICY_NESTED(prefix_policy),
+	[BEE_DCO_A_ROUTE_PEER_ID] = { .type = NLA_U32 },
+	[BEE_DCO_A_ENABLED] = NLA_POLICY_MAX(NLA_U8, 1),
+	[BEE_DCO_A_PEER_COUNT] = { .type = NLA_U32 },
+	[BEE_DCO_A_ROUTE_COUNT] = { .type = NLA_U32 },
+};
+
+static struct bee_peer *find_peer(u32 id)
+{
+	struct bee_peer *peer;
+
+	list_for_each_entry(peer, &peers, list)
+		if (peer->id == id)
+			return peer;
+	return NULL;
+}
+
+static struct bee_route *find_route(u32 addr, u8 prefixlen)
+{
+	struct bee_route *route;
+
+	list_for_each_entry(route, &routes, list)
+		if (route->addr == addr && route->prefixlen == prefixlen)
+			return route;
+	return NULL;
+}
 
 static int bee_caps_get(struct sk_buff *skb, struct genl_info *info)
 {
@@ -15,26 +80,221 @@ static int bee_caps_get(struct sk_buff *skb, struct genl_info *info)
 
 	hdr = genlmsg_put_reply(reply, info, &bee_dco_family, 0,
 				BEE_DCO_CMD_CAPS_GET);
-	if (!hdr || nla_put_u32(reply, BEE_DCO_A_FEATURES, 0)) {
+	if (!hdr || nla_put_u32(reply, BEE_DCO_A_FEATURES,
+				BEE_DCO_FEATURE_CONFIG)) {
 		nlmsg_free(reply);
 		return -EMSGSIZE;
 	}
-
 	genlmsg_end(reply, hdr);
 	return genlmsg_reply(reply, info);
 }
 
+static int bee_peer_add(struct sk_buff *skb, struct genl_info *info)
+{
+	struct bee_peer *peer;
+	u32 id;
+	int err = 0;
+
+	if (!info->attrs[BEE_DCO_A_PEER_ID] ||
+	    !info->attrs[BEE_DCO_A_PEER_PUBKEY])
+		return -EINVAL;
+	id = nla_get_u32(info->attrs[BEE_DCO_A_PEER_ID]);
+	peer = kzalloc_obj(*peer);
+	if (!peer)
+		return -ENOMEM;
+	peer->id = id;
+	nla_memcpy(peer->pubkey, info->attrs[BEE_DCO_A_PEER_PUBKEY], 32);
+	mutex_lock(&config_lock);
+	if (find_peer(id))
+		err = -EEXIST;
+	else
+		list_add(&peer->list, &peers);
+	mutex_unlock(&config_lock);
+	if (err)
+		kfree(peer);
+	return err;
+}
+
+static int bee_peer_del(struct sk_buff *skb, struct genl_info *info)
+{
+	struct bee_route *route, *tmp;
+	struct bee_peer *peer;
+	u32 id;
+
+	if (!info->attrs[BEE_DCO_A_PEER_ID])
+		return -EINVAL;
+	id = nla_get_u32(info->attrs[BEE_DCO_A_PEER_ID]);
+	mutex_lock(&config_lock);
+	peer = find_peer(id);
+	if (peer) {
+		list_for_each_entry_safe(route, tmp, &routes, list) {
+			if (route->peer_id == id) {
+				list_del(&route->list);
+				kfree(route);
+			}
+		}
+		list_del(&peer->list);
+		kfree(peer);
+	}
+	mutex_unlock(&config_lock);
+	return peer ? 0 : -ENOENT;
+}
+
+static int bee_peer_update(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *tb[BEE_DCO_ENDPOINT_A_MAX + 1];
+	struct bee_peer *peer;
+	bool endpoint = info->genlhdr->cmd == BEE_DCO_CMD_PEER_SET_ENDPOINT;
+	int err;
+
+	if (!info->attrs[BEE_DCO_A_PEER_ID])
+		return -EINVAL;
+	if (endpoint) {
+		if (!info->attrs[BEE_DCO_A_PEER_ENDPOINT4])
+			return -EINVAL;
+		err = nla_parse_nested(tb, BEE_DCO_ENDPOINT_A_MAX,
+				       info->attrs[BEE_DCO_A_PEER_ENDPOINT4],
+				       endpoint_policy, info->extack);
+		if (err)
+			return err;
+		if (!tb[BEE_DCO_ENDPOINT_A_IPV4] || !tb[BEE_DCO_ENDPOINT_A_PORT])
+			return -EINVAL;
+	} else if (!info->attrs[BEE_DCO_A_ENABLED]) {
+		return -EINVAL;
+	}
+	mutex_lock(&config_lock);
+	peer = find_peer(nla_get_u32(info->attrs[BEE_DCO_A_PEER_ID]));
+	if (peer && endpoint) {
+		peer->ipv4 = nla_get_u32(tb[BEE_DCO_ENDPOINT_A_IPV4]);
+		peer->port = nla_get_u16(tb[BEE_DCO_ENDPOINT_A_PORT]);
+	} else if (peer) {
+		peer->enabled = nla_get_u8(info->attrs[BEE_DCO_A_ENABLED]);
+	}
+	mutex_unlock(&config_lock);
+	return peer ? 0 : -ENOENT;
+}
+
+static int bee_route_change(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr *tb[BEE_DCO_PREFIX_A_MAX + 1];
+	bool add = info->genlhdr->cmd == BEE_DCO_CMD_ROUTE_ADD;
+	struct bee_route *route;
+	u32 addr, peer_id = 0;
+	u8 prefixlen;
+	int err;
+
+	if (!info->attrs[BEE_DCO_A_ROUTE_PREFIX4] ||
+	    (add && !info->attrs[BEE_DCO_A_ROUTE_PEER_ID]))
+		return -EINVAL;
+	err = nla_parse_nested(tb, BEE_DCO_PREFIX_A_MAX,
+			       info->attrs[BEE_DCO_A_ROUTE_PREFIX4],
+			       prefix_policy, info->extack);
+	if (err)
+		return err;
+	if (!tb[BEE_DCO_PREFIX_A_ADDR] || !tb[BEE_DCO_PREFIX_A_PREFIXLEN])
+		return -EINVAL;
+	addr = nla_get_u32(tb[BEE_DCO_PREFIX_A_ADDR]);
+	prefixlen = nla_get_u8(tb[BEE_DCO_PREFIX_A_PREFIXLEN]);
+	if (add)
+		peer_id = nla_get_u32(info->attrs[BEE_DCO_A_ROUTE_PEER_ID]);
+	mutex_lock(&config_lock);
+	route = find_route(addr, prefixlen);
+	if (!add) {
+		if (!route)
+			err = -ENOENT;
+		else {
+			list_del(&route->list);
+			kfree(route);
+			err = 0;
+		}
+	} else if (!find_peer(peer_id)) {
+		err = -ENOENT;
+	} else if (route) {
+		err = -EEXIST;
+	} else {
+		route = kzalloc_obj(*route);
+		if (!route) {
+			err = -ENOMEM;
+		} else {
+			route->addr = addr;
+			route->prefixlen = prefixlen;
+			route->peer_id = peer_id;
+			list_add(&route->list, &routes);
+			err = 0;
+		}
+	}
+	mutex_unlock(&config_lock);
+	return err;
+}
+
+static int bee_state_get(struct sk_buff *skb, struct genl_info *info)
+{
+	struct bee_peer *peer;
+	struct bee_route *route;
+	struct sk_buff *reply;
+	u32 peer_count = 0, route_count = 0;
+	void *hdr;
+
+	mutex_lock(&config_lock);
+	list_for_each_entry(peer, &peers, list)
+		peer_count++;
+	list_for_each_entry(route, &routes, list)
+		route_count++;
+	mutex_unlock(&config_lock);
+	reply = genlmsg_new(2 * nla_total_size(sizeof(u32)), GFP_KERNEL);
+	if (!reply)
+		return -ENOMEM;
+	hdr = genlmsg_put_reply(reply, info, &bee_dco_family, 0,
+				BEE_DCO_CMD_STATE_GET);
+	if (!hdr || nla_put_u32(reply, BEE_DCO_A_PEER_COUNT, peer_count) ||
+	    nla_put_u32(reply, BEE_DCO_A_ROUTE_COUNT, route_count)) {
+		nlmsg_free(reply);
+		return -EMSGSIZE;
+	}
+	genlmsg_end(reply, hdr);
+	return genlmsg_reply(reply, info);
+}
+
+void bee_dco_config_free(void)
+{
+	struct bee_peer *peer, *ptmp;
+	struct bee_route *route, *rtmp;
+
+	mutex_lock(&config_lock);
+	list_for_each_entry_safe(route, rtmp, &routes, list) {
+		list_del(&route->list);
+		kfree(route);
+	}
+	list_for_each_entry_safe(peer, ptmp, &peers, list) {
+		list_del(&peer->list);
+		kfree(peer);
+	}
+	mutex_unlock(&config_lock);
+}
+
 static const struct genl_small_ops bee_dco_ops[] = {
-	{
-		.cmd = BEE_DCO_CMD_CAPS_GET,
-		.doit = bee_caps_get,
-	},
+	{ .cmd = BEE_DCO_CMD_CAPS_GET, .doit = bee_caps_get },
+	{ .cmd = BEE_DCO_CMD_PEER_ADD, .doit = bee_peer_add,
+	  .flags = GENL_ADMIN_PERM },
+	{ .cmd = BEE_DCO_CMD_PEER_DEL, .doit = bee_peer_del,
+	  .flags = GENL_ADMIN_PERM },
+	{ .cmd = BEE_DCO_CMD_PEER_SET_ENDPOINT, .doit = bee_peer_update,
+	  .flags = GENL_ADMIN_PERM },
+	{ .cmd = BEE_DCO_CMD_ROUTE_ADD, .doit = bee_route_change,
+	  .flags = GENL_ADMIN_PERM },
+	{ .cmd = BEE_DCO_CMD_ROUTE_DEL, .doit = bee_route_change,
+	  .flags = GENL_ADMIN_PERM },
+	{ .cmd = BEE_DCO_CMD_PEER_ENABLE, .doit = bee_peer_update,
+	  .flags = GENL_ADMIN_PERM },
+	{ .cmd = BEE_DCO_CMD_STATE_GET, .doit = bee_state_get },
 };
 
 struct genl_family bee_dco_family = {
 	.name = "bee_dco",
 	.version = 1,
 	.module = THIS_MODULE,
+	.policy = bee_policy,
+	.maxattr = BEE_DCO_A_MAX,
 	.small_ops = bee_dco_ops,
 	.n_small_ops = ARRAY_SIZE(bee_dco_ops),
 };

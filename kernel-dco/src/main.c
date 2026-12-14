@@ -36,6 +36,7 @@ free_dev:
 static void __exit bee_dco_exit(void)
 {
 	genl_unregister_family(&bee_dco_family);
+	bee_dco_config_free();
 	unregister_netdev(bee_dev);
 	free_netdev(bee_dev);
 }
