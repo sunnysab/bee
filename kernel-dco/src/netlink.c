@@ -24,6 +24,7 @@ enum {
 
 struct bee_peer {
 	struct list_head list;
+	struct rcu_head rcu;
 	u32 id;
 	u8 pubkey[32];
 	u32 ipv4;
@@ -79,12 +80,16 @@ static struct bee_peer *find_peer(u32 id)
 bool bee_peer_enabled(u32 id)
 {
 	struct bee_peer *peer;
-	bool enabled;
+	bool enabled = false;
 
-	mutex_lock(&config_lock);
-	peer = find_peer(id);
-	enabled = peer && peer->enabled;
-	mutex_unlock(&config_lock);
+	rcu_read_lock();
+	list_for_each_entry_rcu(peer, &peers, list) {
+		if (peer->id == id) {
+			enabled = READ_ONCE(peer->enabled);
+			break;
+		}
+	}
+	rcu_read_unlock();
 	return enabled;
 }
 
@@ -156,7 +161,7 @@ static int bee_peer_add(struct sk_buff *skb, struct genl_info *info)
 	if (find_peer(id))
 		err = -EEXIST;
 	else
-		list_add(&peer->list, &peers);
+		list_add_rcu(&peer->list, &peers);
 	mutex_unlock(&config_lock);
 	if (err)
 		kfree(peer);
@@ -181,8 +186,8 @@ static int bee_peer_del(struct sk_buff *skb, struct genl_info *info)
 				kfree_rcu(route, rcu);
 			}
 		}
-		list_del(&peer->list);
-		kfree(peer);
+		list_del_rcu(&peer->list);
+		kfree_rcu(peer, rcu);
 	}
 	mutex_unlock(&config_lock);
 	return peer ? 0 : -ENOENT;
@@ -216,7 +221,7 @@ static int bee_peer_update(struct sk_buff *skb, struct genl_info *info)
 		peer->ipv4 = nla_get_u32(tb[BEE_DCO_ENDPOINT_A_IPV4]);
 		peer->port = nla_get_u16(tb[BEE_DCO_ENDPOINT_A_PORT]);
 	} else if (peer) {
-		peer->enabled = nla_get_u8(info->attrs[BEE_DCO_A_ENABLED]);
+		WRITE_ONCE(peer->enabled, nla_get_u8(info->attrs[BEE_DCO_A_ENABLED]));
 	}
 	mutex_unlock(&config_lock);
 	return peer ? 0 : -ENOENT;
@@ -357,8 +362,8 @@ void bee_dco_config_free(void)
 		kfree_rcu(route, rcu);
 	}
 	list_for_each_entry_safe(peer, ptmp, &peers, list) {
-		list_del(&peer->list);
-		kfree(peer);
+		list_del_rcu(&peer->list);
+		kfree_rcu(peer, rcu);
 	}
 	mutex_unlock(&config_lock);
 }
