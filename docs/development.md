@@ -42,6 +42,20 @@ unzip -l app/build/outputs/apk/debug/app-debug.apk | grep libbee_node
 
 NDK 由 Gradle 解析：`-PbeeNode.ndk=<路径>` 优先，其次 `ANDROID_NDK_HOME` / `ANDROID_NDK_ROOT`，最后取 `$ANDROID_HOME/ndk` 下版本号最大的一个。构建类型决定 cargo profile：`assembleDebug` 用 debug 产物并保留符号表，`assembleRelease` 用 `--release` 产物并由 AGP 剥离。
 
+在 Linux 上单独检查 Android 原生代码时，安装 `aarch64-linux-android` Rust target，并将 `ANDROID_NDK_HOME` 指向已安装的 NDK 根目录。使用 NDK 自带的目标编译器，它会自动选择 Android sysroot；宿主的普通 clang 不具备 Android 头文件与库。以下命令从仓库根目录运行：
+
+```bash
+rustup target add aarch64-linux-android
+export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+export CC_aarch64_linux_android=aarch64-linux-android24-clang
+export AR_aarch64_linux_android=llvm-ar
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android24-clang
+cargo check --locked -p bee-node --target aarch64-linux-android
+cargo test --locked -p bee-node --target aarch64-linux-android --no-run
+```
+
+交叉编译只验证测试目标能够构建；运行 Android 测试及验证 VPN 授权、TUN 接管和 `VpnService.protect` 需要 Android 设备或模拟器。
+
 native 任务声明全部 Rust 源文件与 NDK 链接器为输入、复制后的 `.so` 为输出：Rust 未改动时任务直接 `UP-TO-DATE`，根本不调 cargo；改动后调用一次，再由 cargo 自己的指纹决定重编范围。因此重复执行 `assembleDebug` 不会重编 Rust。
 
 ## 选择验证环境
