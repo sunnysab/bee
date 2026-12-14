@@ -1,17 +1,17 @@
 //! Shared single-thread Tokio executor and lazy registration of owned nonblocking descriptors.
 use std::io;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", windows))]
 use std::{
     future::pending,
     sync::{LazyLock, mpsc},
 };
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", windows))]
 use tokio::runtime::Handle;
 
 /// Async hosts keep their executor; synchronous consumers share one fallback executor.
 ///
-/// 目前的同步消费者全部是 Linux 服务面与测试；Android 运行时尚未接入这一共享执行器。
-#[cfg(any(test, target_os = "linux"))]
+/// Linux 服务面与 Windows 控制客户端共用此执行器；Android 运行时尚未接入。
+#[cfg(any(test, target_os = "linux", windows))]
 pub(crate) fn handle() -> Handle {
     if let Ok(handle) = Handle::try_current() {
         return handle;

@@ -899,6 +899,22 @@ fn frame_envelope(value: &Value) -> Option<(u64, u64)> {
     Some((epoch, head))
 }
 
+/// 在同步调用方中提交一条本地命令。
+#[cfg(windows)]
+pub fn control(path: &Path, command: &str) -> Result<Value> {
+    crate::runtime::handle().block_on(client(path, command))
+}
+
+/// 在同步调用方中以指定身份提交一条管理命令。
+#[cfg(windows)]
+pub fn control_admin(
+    path: &Path,
+    command: &str,
+    identity: &bee_core::identity::Identity,
+) -> Result<Value> {
+    crate::runtime::handle().block_on(admin_client(path, command, identity))
+}
+
 /// Executes exactly one local request. Once bytes have been submitted, any missing or invalid
 /// result is unknown: a transport failure cannot reverse an already committed command.
 pub async fn client(path: &Path, command: &str) -> Result<Value> {
