@@ -56,6 +56,8 @@ cargo test --locked -p bee-node --target aarch64-linux-android --no-run
 
 交叉编译只验证测试目标能够构建；运行 Android 测试及验证 VPN 授权、TUN 接管和 `VpnService.protect` 需要 Android 设备或模拟器。
 
+Android 成员使用签名快照和静态配置，支持直连及一个中继的成员数据路径。目标成员与中继成员都须在 `bootstraps` 中提供票据和端点；`routes` 为目标指定中继下一跳，远端及中继也须配置对应的反向控制路由。当前不自动发现多中继路径或同步治理快照。会话和路径建立期间的出站包会丢弃，由上层协议重传。
+
 native 任务声明全部 Rust 源文件与 NDK 链接器为输入、复制后的 `.so` 为输出：Rust 未改动时任务直接 `UP-TO-DATE`，根本不调 cargo；改动后调用一次，再由 cargo 自己的指纹决定重编范围。因此重复执行 `assembleDebug` 不会重编 Rust。
 
 ## 选择验证环境

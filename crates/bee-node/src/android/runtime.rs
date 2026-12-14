@@ -5,9 +5,11 @@
 use super::{config, view};
 use crate::{Limits, Node, journal::Journal, platform};
 use bee_core::{
-    Error, NetworkId, NodeId, Result, identity::Trust, membership::Members, policy::DirectPolicy,
+    EpochId, Error, NetworkId, NodeId, PathId, Result, identity::Trust, membership::Members,
+    policy::DirectPolicy,
 };
 use std::{
+    collections::{BTreeMap, BTreeSet},
     os::fd::{AsRawFd, OwnedFd},
     path::Path,
     sync::{
@@ -241,6 +243,163 @@ fn unix_wall() -> Result<u64> {
         .as_secs())
 }
 
+/// 按需维护静态成员的会话与路径。每个目标的重试间隔与 Linux 控制器相同。
+#[derive(Default)]
+struct MemberPaths {
+    targets: BTreeMap<NodeId, MemberTarget>,
+}
+
+struct MemberTarget {
+    path: Option<(PathId, EpochId)>,
+    next_attempt: u64,
+    last_packet: u64,
+}
+
+impl MemberPaths {
+    fn send(&mut self, node: &mut Node, packet: &[u8], now: u64) -> Result<()> {
+        let peer = view::packet_destination(&node.access_gate, node.id(), packet, now)?;
+        node.route_next(peer)?;
+        if !self.targets.contains_key(&peer) && self.targets.len() >= 32 {
+            return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
+        }
+        let target = self.targets.entry(peer).or_insert(MemberTarget {
+            path: None,
+            next_attempt: 0,
+            last_packet: now,
+        });
+        target.last_packet = now;
+        if let Some((path, epoch)) = target.path
+            && node.session_epoch(peer) == Some(epoch)
+            && node.is_active(path, now)
+        {
+            node.send_packet(path, packet, 8, None, now)?;
+            return Ok(());
+        }
+        Err(Error::Invalid("IP_DELIVERY_WITHOUT_PATH"))
+    }
+
+    fn tick(&mut self, node: &mut Node, wall: u64, now: u64) {
+        self.targets.retain(|peer, target| {
+            if now.saturating_sub(target.last_packet) >= 60_000
+                || node
+                    .access_gate
+                    .check_management_access(node.id(), *peer, true, Some(now))
+                    .is_err()
+            {
+                if let Some((path, _)) = target.path.take() {
+                    let _ = node.release(path, wall, now);
+                }
+                return false;
+            }
+            if let Err(error) = Self::drive(node, *peer, target, wall, now) {
+                node.record_drop(error);
+            }
+            true
+        });
+    }
+
+    fn drive(
+        node: &mut Node,
+        peer: NodeId,
+        target: &mut MemberTarget,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let epoch = node.session_epoch(peer);
+        let next = node.route_next(peer)?;
+        let rekey = epoch.is_some_and(|epoch| {
+            node.session_engine
+                .sessions
+                .get(&(peer, epoch))
+                .is_some_and(|session| session.needs_rekey(now / 1000))
+        });
+        if epoch.is_none() || rekey {
+            if now < target.next_attempt || node.neighbor_epoch(next).is_none() {
+                return Ok(());
+            }
+            target.next_attempt = now.saturating_add(2_000);
+            let expired: BTreeSet<_> = node
+                .session_engine
+                .handshakes
+                .iter()
+                .filter(|(_, h)| {
+                    h.peer == peer
+                        && h.mode == bee_core::session::Mode::EndToEnd
+                        && h.initiator
+                        && h.expected_epoch.is_none()
+                        && now
+                            >= h.expires
+                                .saturating_sub(crate::HALF_OPEN_TTL_MS)
+                                .saturating_add(2_000)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            node.discard_initial_handshakes(&expired);
+            if !node
+                .session_engine
+                .handshakes
+                .values()
+                .any(|h| h.peer == peer && h.mode == bee_core::session::Mode::EndToEnd)
+            {
+                node.begin_session(peer, wall, now)?;
+            }
+            return Ok(());
+        }
+        let epoch = epoch.expect("session checked");
+        if let Some((path, installed_epoch)) = target.path {
+            if epoch == installed_epoch
+                && match node.path_runtime.paths.phase(path) {
+                    Some(bee_path::Phase::Pending) => true,
+                    Some(bee_path::Phase::Active) => node.is_active(path, now),
+                    _ => false,
+                }
+            {
+                return Ok(());
+            }
+            let _ = node.release(path, wall, now);
+            target.path = None;
+            target.next_attempt = 0;
+        }
+        if now < target.next_attempt || node.neighbor_epoch(next).is_none() {
+            return Ok(());
+        }
+        target.next_attempt = now.saturating_add(2_000);
+        let mut hops = vec![node.id(), next];
+        if next != peer {
+            hops.push(peer);
+        }
+        let path = node.install(hops, 60, wall, now)?;
+        target.path = Some((path, epoch));
+        Ok(())
+    }
+}
+
+fn transfer_tun(
+    node: &mut Node,
+    paths: &mut MemberPaths,
+    device: &mut platform::Attached,
+    buffer: &mut [u8],
+    now: u64,
+) -> Result<()> {
+    for _ in 0..16 {
+        let Some(size) = device.read_frame(buffer)? else {
+            break;
+        };
+        if let Err(error) = paths.send(node, &buffer[..size], now) {
+            node.record_drop(error);
+        }
+    }
+    for _ in 0..32 {
+        let Some(received) = node.receive_ip() else {
+            break;
+        };
+        if let Err(error) = device.write_frame(&received.packet) {
+            node.record_drop(error);
+        }
+    }
+    Ok(())
+}
+
 /// 线程主体。`journal` 只被持有：它的文件锁就是「这一份成员状态只有一个实例」的证明，
 /// 序号的下一次预留也仍然来自它，因此不能提前关闭。
 fn run(
@@ -253,8 +412,10 @@ fn run(
     let mut last_dial = None;
     let mut failure = None;
     let mut buffer = [0u8; 65_536];
+    let mut paths = MemberPaths::default();
     while !stop.load(Ordering::Acquire) {
         let now = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut tun_failed = false;
         let outcome = (|| -> Result<()> {
             let wall = unix_wall()?;
             view::advance(
@@ -273,29 +434,9 @@ fn run(
             }
             let mut device = tun.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(device) = device.as_mut() {
-                // Bound each tick so continuous TUN traffic cannot starve control or stop.
-                for _ in 0..16 {
-                    let Some(size) = device.read_frame(&mut buffer)? else {
-                        break;
-                    };
-                    let error = match view::packet_destination(
-                        &node.access_gate,
-                        node.id(),
-                        &buffer[..size],
-                        now,
-                    ) {
-                        Ok(_) => Error::Invalid("IP_DELIVERY_WITHOUT_PATH"),
-                        Err(error) => error,
-                    };
-                    node.record_drop(error);
-                }
-                for _ in 0..32 {
-                    let Some(received) = node.receive_ip() else {
-                        break;
-                    };
-                    if let Err(error) = device.write_frame(&received.packet) {
-                        node.record_drop(error);
-                    }
+                if let Err(error) = transfer_tun(&mut node, &mut paths, device, &mut buffer, now) {
+                    tun_failed = true;
+                    return Err(error);
                 }
             } else {
                 while node.receive_ip().is_some() {
@@ -303,6 +444,7 @@ fn run(
                 }
             }
             drop(device);
+            paths.tick(&mut node, wall, now);
             super::dial_if_due(&mut last_dial, now, || {
                 for peer in &peers {
                     if node.neighbor_epoch(*peer).is_some() {
@@ -320,11 +462,12 @@ fn run(
         })();
         if let Err(error) = outcome {
             // A failed governance reconciliation fences the view and must stop the runtime.
-            if node
-                .access_gate
-                .management_view
-                .as_ref()
-                .is_none_or(|view| !view.active())
+            if tun_failed
+                || node
+                    .access_gate
+                    .management_view
+                    .as_ref()
+                    .is_none_or(|view| !view.active())
                 || matches!(&error, Error::Invalid(text) if text.starts_with("NATIVE_"))
             {
                 failure = Some(error.to_string());
@@ -344,6 +487,292 @@ fn run(
 mod tests {
     use super::*;
     use std::{fs::File, os::unix::net::UnixDatagram};
+
+    #[test]
+    fn direct_members_exchange_packets_via_mock_tun() {
+        members_exchange_packets_via_mock_tun(false);
+    }
+
+    #[test]
+    fn relayed_members_exchange_packets_via_mock_tun() {
+        members_exchange_packets_via_mock_tun(true);
+    }
+
+    fn members_exchange_packets_via_mock_tun(relayed: bool) {
+        use bee_core::management::{
+            Action, AddMember, ClaimKind, Claims, Effect, Op, PERMANENT, PoolKind, PutAclRule,
+            ReserveAddress, SetIpPool, node_resource,
+        };
+        let mut nodes = if relayed {
+            crate::experiment::setup_hop(3, &[(0, 1), (1, 2)], false).unwrap()
+        } else {
+            crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap()
+        };
+        let remote = nodes.len() - 1;
+        let root = bee_core::identity::Identity::generate().unwrap();
+        let network = nodes[0].trust.network;
+        let ids = [nodes[0].id(), nodes[remote].id()];
+        let realm = [1; 16];
+        let pool = [2; 16];
+        let wall = crate::experiment::WALL;
+        let mut state = bee_core::management::State::new(network, root.public(), 1).unwrap();
+        let mut actions = Vec::new();
+        for node in nodes.iter().map(Node::id) {
+            actions.push(Action::AddMember(AddMember {
+                node,
+                expires: PERMANENT,
+                relay: true,
+                data: true,
+            }));
+        }
+        actions.push(Action::SetIpPool(SetIpPool {
+            pool,
+            realm,
+            address: "10.94.0.0".parse().unwrap(),
+            prefix_len: 24,
+            kind: PoolKind::Member,
+            lease_secs: 3600,
+        }));
+        for (i, node) in ids.into_iter().enumerate() {
+            actions.push(Action::ReserveAddress(ReserveAddress {
+                claim: [i as u8 + 3; 32],
+                realm,
+                pool,
+                node,
+                address: format!("10.94.0.{}", i + 1).parse().unwrap(),
+                kind: ClaimKind::Static,
+                generation: 1,
+                valid_until: PERMANENT,
+            }));
+            actions.push(Action::PutAclRule(PutAclRule {
+                rule: [i as u8 + 5; 16],
+                subject: node,
+                resource: node_resource(&ids[1 - i]),
+                effect: Effect::Allow,
+                valid_until: PERMANENT,
+            }));
+        }
+        for (i, action) in actions.into_iter().enumerate() {
+            let op = Op::signed(
+                &root,
+                Claims {
+                    network,
+                    epoch: 1,
+                    author_seq: i as u64 + 1,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: [0; 32],
+                    parents: vec![],
+                },
+                action,
+            )
+            .unwrap();
+            let commit = state.prepare(op, &root, wall).unwrap();
+            state.accept(commit).unwrap();
+        }
+        let snapshot = state.compact(&root).unwrap();
+        let start = bee_core::ipam::OBSERVE_MS;
+        for node in &mut nodes {
+            let mut view = view::from_snapshot(
+                view::SnapshotContext {
+                    network,
+                    root: root.public(),
+                    epoch: 1,
+                    realm,
+                },
+                node.id(),
+                &snapshot,
+                wall,
+                0,
+            )
+            .unwrap();
+            view::advance(&mut view, wall + start / 1000, start).unwrap();
+            node.access_gate.management_view = Some(view);
+        }
+        let (tun_a, peer_a) = UnixDatagram::pair().unwrap();
+        let (tun_b, peer_b) = UnixDatagram::pair().unwrap();
+        for socket in [&tun_a, &tun_b, &peer_a, &peer_b] {
+            socket.set_nonblocking(true).unwrap();
+        }
+        let mut devices = [tun_a, tun_b].map(|tun| {
+            platform::Attached::adopt(platform::DeviceSpec {
+                fd: tun.into(),
+                name: "bee0".into(),
+                vnet: false,
+            })
+            .unwrap()
+        });
+        let mut paths = [MemberPaths::default(), MemberPaths::default()];
+        let mut buffer = [0; 65536];
+        let mut packet = [0u8; 28];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&28u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[10, 94, 0, 1]);
+        packet[16..20].copy_from_slice(&[10, 94, 0, 2]);
+        packet[20..22].copy_from_slice(&1000u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&2000u16.to_be_bytes());
+        packet[24..26].copy_from_slice(&8u16.to_be_bytes());
+        let mut reply = packet;
+        reply[12..16].copy_from_slice(&[10, 94, 0, 2]);
+        reply[16..20].copy_from_slice(&[10, 94, 0, 1]);
+        for (source, outbound, destination, expected) in
+            [(0, &peer_a, &peer_b, packet), (1, &peer_b, &peer_a, reply)]
+        {
+            let mut delivered = false;
+            for step in 0..400u64 {
+                let now = start + step * 10 + source as u64 * 5_000;
+                if step % 10 == 0 {
+                    outbound.send(&expected).unwrap();
+                }
+                for node in &mut nodes {
+                    node.poll(wall + now / 1000, now).unwrap();
+                }
+                for (index, node_index) in [0, remote].into_iter().enumerate() {
+                    transfer_tun(
+                        &mut nodes[node_index],
+                        &mut paths[index],
+                        &mut devices[index],
+                        &mut buffer,
+                        now,
+                    )
+                    .unwrap();
+                    paths[index].tick(&mut nodes[node_index], wall + now / 1000, now);
+                }
+                if let Ok(size) = destination.recv(&mut buffer) {
+                    assert_eq!(&buffer[..size], &expected);
+                    delivered = true;
+                    break;
+                }
+            }
+            assert!(delivered, "mock TUN packet did not reach peer {source}");
+        }
+        let mut forged = packet;
+        forged[15] = 3;
+        assert!(matches!(
+            paths[0].send(&mut nodes[0], &forged, start + 10_000),
+            Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
+        ));
+    }
+
+    #[test]
+    fn pending_path_is_not_released_after_retry_interval() {
+        let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap();
+        crate::experiment::session(&mut nodes, 0, 1, 0).unwrap();
+        let peer = nodes[1].id();
+        let mut target = MemberTarget {
+            path: None,
+            next_attempt: 0,
+            last_packet: 0,
+        };
+        MemberPaths::drive(&mut nodes[0], peer, &mut target, crate::experiment::WALL, 0).unwrap();
+        let path = target.path.unwrap().0;
+        assert_eq!(
+            nodes[0].path_runtime.paths.phase(path),
+            Some(bee_path::Phase::Pending)
+        );
+        MemberPaths::drive(
+            &mut nodes[0],
+            peer,
+            &mut target,
+            crate::experiment::WALL + 2,
+            2_100,
+        )
+        .unwrap();
+        assert_eq!(target.path.unwrap().0, path);
+        crate::experiment::pump(&mut nodes, 2_100).unwrap();
+        assert!(nodes[0].is_active(path, 2_100));
+    }
+
+    #[test]
+    fn expired_session_starts_a_fresh_handshake() {
+        let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap();
+        crate::experiment::session(&mut nodes, 0, 1, 0).unwrap();
+        let path = crate::experiment::path(&mut nodes, &[0, 1], 0).unwrap();
+        let peer = nodes[1].id();
+        let epoch = nodes[0].session_epoch(peer).unwrap();
+        let now = bee_core::session::REKEY_SECS * 1000;
+        assert!(nodes[0].session_engine.sessions[&(peer, epoch)].needs_rekey(now / 1000));
+        let address = nodes[1].addresses().unwrap()[0];
+        let endpoint = nodes[0].udp_endpoint(peer, address).unwrap();
+        nodes[0]
+            .validate_transport(peer, endpoint, now + 60_000)
+            .unwrap();
+        let local = nodes[0].id();
+        let address = nodes[0].addresses().unwrap()[0];
+        let endpoint = nodes[1].udp_endpoint(local, address).unwrap();
+        nodes[1]
+            .validate_transport(local, endpoint, now + 60_000)
+            .unwrap();
+        let mut target = MemberTarget {
+            path: Some((path, epoch)),
+            next_attempt: 0,
+            last_packet: now,
+        };
+        MemberPaths::drive(
+            &mut nodes[0],
+            peer,
+            &mut target,
+            crate::experiment::WALL + now / 1000,
+            now,
+        )
+        .unwrap();
+        assert!(
+            nodes[0]
+                .session_engine
+                .handshakes
+                .values()
+                .any(|h| h.peer == peer && h.mode == bee_core::session::Mode::EndToEnd)
+        );
+        assert_eq!(target.path.unwrap().0, path);
+        crate::experiment::pump(&mut nodes, now).unwrap();
+        assert_ne!(nodes[0].session_epoch(peer), Some(epoch));
+        MemberPaths::drive(
+            &mut nodes[0],
+            peer,
+            &mut target,
+            crate::experiment::WALL + now / 1000,
+            now,
+        )
+        .unwrap();
+        crate::experiment::pump(&mut nodes, now).unwrap();
+        let replacement = target.path.unwrap().0;
+        assert_ne!(replacement, path);
+        assert!(nodes[0].is_active(replacement, now));
+        let packet = crate::experiment::ipv4(b"after rekey");
+        nodes[0]
+            .send_packet(replacement, &packet, 8, None, now)
+            .unwrap();
+        crate::experiment::pump(&mut nodes, now).unwrap();
+        assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
+    }
+
+    #[test]
+    fn tun_read_error_is_propagated() {
+        use std::os::fd::FromRawFd;
+        let mut descriptors = [0; 2];
+        // SAFETY: descriptors points to storage for both pipe descriptors.
+        assert_eq!(
+            unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        // SAFETY: pipe2 returned two new descriptors, each transferred exactly once.
+        let _reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
+        let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
+        let mut device = platform::Attached::adopt(platform::DeviceSpec {
+            fd: writer,
+            name: "bee0".into(),
+            vnet: false,
+        })
+        .unwrap();
+        let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap();
+        let mut paths = MemberPaths::default();
+        assert!(matches!(
+            transfer_tun(&mut nodes[0], &mut paths, &mut device, &mut [0; 64], 0),
+            Err(Error::Io(_))
+        ));
+    }
 
     #[test]
     fn socket_protection_must_succeed_for_every_socket() {
