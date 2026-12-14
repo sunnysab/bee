@@ -17,11 +17,12 @@ target/release/bee --help
 
 ## 命令与文档
 
-使用 `bee --help` 和各子命令的 `--help` 查看参数。
+使用 `bee --help` 和各子命令的 `--help` 查看参数。[成员自检](docs/doctor.md)检查运行中的成员监听、材料和连通性状态。
 
 | 用途 | 文档 |
 | --- | --- |
 | 成员配置、运行与本地控制 | [成员配置](docs/member-daemon.md) |
+| 成员自检 | [成员自检](docs/doctor.md) |
 | 两个成员的入网与连接 | [双成员快速开始](docs/two-member-quickstart.md) |
 | 两台 Linux 主机部署 | [部署指南](docs/deployment.md) |
 | 跨网网关与 peering | [跨网 peering](docs/peering.md) |

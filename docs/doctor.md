@@ -1,0 +1,20 @@
+# 成员自检
+
+`bee doctor` 在 Linux 上读取成员配置、材料和运行中的本地成员状态，不修改成员配置或治理状态。使用能够读取成员配置、材料和控制 socket 的账号执行；打包服务通常可用 `sudo -u bee`。默认配置为 `/etc/bee/member/member.toml`，其他实例使用 `--config` 指定文件；`--socket` 可覆盖配置中的 `control_socket`。
+
+```bash
+sudo -u bee bee doctor
+sudo -u bee bee doctor --config /etc/bee/member/member.toml --only ports
+sudo -u bee bee doctor --json
+```
+
+`--only` 接受 `version`、`config`、`ports`、`governance`、`connectivity` 或 `firewall`。检查出现错误时退出码为 1，参数错误为 2，仅有警告时为 0。JSON 输出的 `schema` 为 `bee.doctor.v1`，`checks` 中每项包含 `name`、`status`（`ok`、`warning` 或 `error`）和 `detail`，顶层还包含 `errors` 和 `warnings` 数量。
+
+## 检查范围
+
+- 版本是执行 `doctor` 的二进制版本，不代表其他成员或正在运行的服务版本。
+- 配置检查解析 TOML；运行服务时还有其他语义校验。监听检查比较配置的端口与对应控制 socket 返回的实际 UDP 监听；显式 IP 地址同时进行比较。接口名只比较端口，无法确认监听地址属于所声明的接口；显式地址使用端口 `0` 时只核对 IP，实际端口由系统分配。
+- 材料检查身份、成员票据、状态目录和配置中的治理状态文件是否存在，以及属主和权限；不读取身份私钥。成员票据检查受信根、签名、有效期及票据自身的撤销标志，并与运行中的成员身份和网络比较；不能确认是否存在之后发布的撤销票据。
+- 治理检查报告服务运行视图是否就绪和 head 序号；它不重新读取磁盘链，也不核对其他成员的 head。跨网声明使用运行状态中已有的声明有效期，未报告的声明无法判断并给出警告；无法读取治理运行视图时报告错误。
+- 连通性检查报告已有的活动路径及 DHT 状态，不主动探测 bootstrap 或证明 DHT bootstrap 成功。没有活动路径并不等于对端不可达。
+- 防火墙检查仅显示已有 STUN 观测和监听地址；请自行检查宿主防火墙、持久规则及外部 UDP 可达性。STUN 地址不证明入站可达。

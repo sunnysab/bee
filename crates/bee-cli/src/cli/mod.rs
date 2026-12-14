@@ -3,6 +3,8 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 mod admin;
 #[cfg(target_os = "linux")]
+mod doctor;
+#[cfg(target_os = "linux")]
 mod guest;
 mod help;
 #[cfg(target_os = "linux")]
@@ -28,6 +30,13 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some((command, tail)) = args.split_first()
+        && command == "doctor"
+    {
+        return doctor::run(tail);
+    }
+
     let wants_help = args
         .iter()
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"));
@@ -37,6 +46,12 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     };
     if wants_help || args.is_empty() {
         help::print(&command);
+        #[cfg(target_os = "linux")]
+        if command.domain.is_empty() {
+            println!(
+                "\nAdditional command:\n  doctor           Check the running member and its configuration"
+            );
+        }
         return ExitCode::SUCCESS;
     }
     if !command.entry.children.is_empty() {
