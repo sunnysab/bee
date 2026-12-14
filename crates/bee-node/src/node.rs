@@ -179,9 +179,9 @@ pub struct Node {
     ))]
     pub(crate) native_member_anchor: std::sync::Mutex<native::member::MemberAnchor>,
     pub(crate) access_gate: AccessGate,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) management_plane: Option<management::Plane>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) enrollment: Option<enrollment::Enrollment>,
     #[cfg(target_os = "linux")]
     pub(crate) service_plane: Option<service::Plane>,
@@ -494,9 +494,9 @@ impl Node {
             ))]
             native_member_anchor: std::sync::Mutex::new(native::member::MemberAnchor::default()),
             access_gate: AccessGate::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             management_plane: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             enrollment: None,
             #[cfg(target_os = "linux")]
             service_plane: None,
@@ -659,7 +659,7 @@ impl Node {
             .discovered_peer_address_permitted(peer, address)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn check_discovery_management(
         &self,
         peer: NodeId,
@@ -754,8 +754,8 @@ impl Node {
             .map(|s| s.local_addr().map_err(Into::into))
             .collect()
     }
-    /// 管理面拓扑投影的调用方只有 `autonomy` 与 `controller`（均为 linux-only）。
-    #[cfg(target_os = "linux")]
+    /// 将治理约束应用到供自动选路使用的拓扑。
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn project_management_graph(
         &self,
         graph: &mut bee_core::topology::GraphSnapshot,

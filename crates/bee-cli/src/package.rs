@@ -2,6 +2,10 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod android;
 mod verify;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::join;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use android::{
@@ -19,6 +23,8 @@ use crate::onboarding_common::{
 use bee_core::{Error, Result};
 #[cfg(target_os = "linux")]
 use bee_node::management;
+#[cfg(any(target_os = "linux", windows))]
+use std::path::PathBuf;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::{
     ffi::CString,
@@ -28,7 +34,7 @@ use std::{
     path::Path,
 };
 #[cfg(target_os = "linux")]
-use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt, path::PathBuf};
+use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -63,7 +69,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 /// Information produced when a member package is redeemed.
 pub struct JoinedMember {
     pub node_id: [u8; 32],

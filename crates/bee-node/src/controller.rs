@@ -106,6 +106,7 @@ pub struct Resources {
     pub flows: usize,
 }
 impl Node {
+    #[cfg(target_os = "linux")]
     fn interface_constraints(&self, mut constraints: PlanConstraints) -> PlanConstraints {
         if let Some(preference) = self.path_runtime.family_preferences.first()
             && self
@@ -120,6 +121,11 @@ impl Node {
                 crate::bind::FamilyPreference::PreferIpv6 => PathFamily::Ipv6Only,
             };
         }
+        constraints
+    }
+
+    #[cfg(windows)]
+    fn interface_constraints(&self, constraints: PlanConstraints) -> PlanConstraints {
         constraints
     }
 
@@ -786,9 +792,20 @@ impl Node {
         ttl: u8,
         now: u64,
     ) -> Result<Selected> {
-        self.native_operation(|node| node.send_mesh_active(peer, flow, packet, ttl, now, None))
+        self.native_operation(|node| {
+            node.send_mesh_active(
+                peer,
+                flow,
+                packet,
+                ttl,
+                now,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+        })
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn send_peering_to_member(
         &mut self,
         context: bee_core::PeerContextId,
@@ -809,7 +826,7 @@ impl Node {
         packet: &[u8],
         ttl: u8,
         now: u64,
-        peering: Option<bee_core::PeerContextId>,
+        #[cfg(target_os = "linux")] peering: Option<bee_core::PeerContextId>,
     ) -> Result<Selected> {
         let send = self.select_mesh(peer, flow, packet, now)?;
         let result = self.send_packet_active(
@@ -818,12 +835,14 @@ impl Node {
             ttl,
             Some(send.ipv6),
             now,
+            #[cfg(target_os = "linux")]
             peering,
         );
         self.finish_mesh(send, result.map(|_| ()), now)
     }
 
     /// 只有同一轮 TUN 读取的普通成员流进入批处理。控制、跨网与聚合节流在批次之间运行。
+    #[cfg(target_os = "linux")]
     pub(crate) fn send_mesh_batch(
         &mut self,
         packets: &mut Vec<(NodeId, FlowKey, Vec<u8>)>,
@@ -1814,10 +1833,10 @@ fn edges_present(hops: &[NodeId], edges: &BTreeSet<(NodeId, NodeId)>) -> bool {
         .all(|pair| edges.contains(&(pair[0].min(pair[1]), pair[0].max(pair[1]))))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod native_tests {
     use super::*;
     use bee_core::transport::TransportKind;

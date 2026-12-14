@@ -101,7 +101,7 @@ impl Node {
                     .check_policy_family(peer, address.is_ipv6())?;
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         self.check_member_lease(peer, now, mode == Mode::EndToEnd)?;
         self.session_engine
             .check_begin_capacity(mode, &self.peering.member_limits(&self.limits))?;
@@ -171,7 +171,7 @@ impl Node {
         }
         self.session_engine
             .check_neighbor_busy(peer, mode, target.tcp)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let ticket = if mode == Mode::NeighborAuth {
             self.enrollment
                 .as_ref()
@@ -180,7 +180,7 @@ impl Node {
         } else {
             None
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let ticket: Option<Vec<u8>> = None;
         let (id, mut half_open, payload) = SessionEngine::begin_signal(
             &self.identity,
@@ -380,7 +380,7 @@ impl Node {
                     }
                     return Err(error);
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 if self.enrollment.is_some() && *mode == Mode::EndToEnd {
                     // Asymmetric Gossip may expose an origin before its return route converges.
                     // Never consume Noise state when no authenticated response can leave yet.
@@ -405,9 +405,9 @@ impl Node {
                 }
                 if *step == 1 && !self.session_engine.cached_initial(e, address, now) {
                     SessionEngine::check_initial_noise(noise)?;
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", windows))]
                     let member = self.enrollment.is_some();
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(target_os = "linux", windows)))]
                     let member = false;
                     let introduction_proven = ticket.is_some()
                         && (*cookie != [0; 16]

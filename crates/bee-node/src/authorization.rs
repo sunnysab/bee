@@ -134,6 +134,7 @@ impl Store {
         Self::open_bound(path, network, owner, allow_create, require_new, b"AUTH")
     }
 
+    #[cfg(target_os = "linux")]
     /// A separate purpose-bound revision ledger for one locally provisioned signing role.
     pub(crate) fn open_authority(
         path: &Path,

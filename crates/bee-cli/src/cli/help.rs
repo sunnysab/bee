@@ -105,8 +105,18 @@ static ROOT: Command = group(
         #[cfg(windows)]
         group(
             "member",
-            "Inspect and stop a member",
+            "Join and run a userspace member",
             &[
+                leaf(
+                    "join",
+                    "--package DIR [--config-output PATH] <state-dir>",
+                    "Join with an offline member package",
+                ),
+                leaf(
+                    "run",
+                    "[--mode userspace] <config>",
+                    "Run a foreground userspace member without a TUN",
+                ),
                 leaf(
                     "status",
                     "--socket PIPE [--admin-key FILE] [--json]",
@@ -169,7 +179,7 @@ static ROOT: Command = group(
                 ),
             ],
         ),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         group(
             "identity",
             "Create and inspect identities",

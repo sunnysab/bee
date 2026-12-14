@@ -1,0 +1,286 @@
+//! Windows 的成员配置、前台循环和命名管道入口。
+use crate::{Limits, Node, enrollment, identity, local_control as control, management};
+use bee_core::{
+    Error, Result,
+    membership::{TICKET_LEN, Ticket},
+    policy::DirectPolicy,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    io::{self, Write},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use crate::management_rpc::{Hex, hex};
+
+const BAD_CONFIG: Error = Error::Invalid("BAD_MEMBER_CONFIG");
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    identity_file: PathBuf,
+    ticket_file: PathBuf,
+    roots: Vec<Hex<32>>,
+    state_dir: PathBuf,
+    bind: Vec<SocketAddr>,
+    control_socket: PathBuf,
+    admin_socket: Option<PathBuf>,
+    admin_public: Option<Hex<32>>,
+    initialize: bool,
+    management: Governance,
+    bootstraps: Vec<Bootstrap>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Governance {
+    state_file: PathBuf,
+    root: Hex<32>,
+    epoch: u64,
+    realm: Hex<16>,
+    initialize: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bootstrap {
+    ticket_file: PathBuf,
+    endpoints: Vec<SocketAddr>,
+}
+
+fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
+    bee_local_config::protected(path, max).map_err(|error| match error {
+        bee_local_config::ConfigError::Io(error) => error.into(),
+        bee_local_config::ConfigError::Invalid(_) => BAD_CONFIG,
+    })
+}
+
+fn load_config(path: &Path) -> Result<Config> {
+    let bytes = protected(path, 64 * 1024)?;
+    let value = crate::toml_config::value_tree(&bytes).map_err(|_| BAD_CONFIG)?;
+    let config: Config = serde_json::from_value(value).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("BAD_MEMBER_CONFIG: {error}"),
+        )
+    })?;
+    if config.initialize || config.management.initialize {
+        return Err(Error::Invalid("WINDOWS_MEMBER_JOIN_REQUIRED"));
+    }
+    if !config.state_dir.is_absolute()
+        || config.management.state_file.parent() != Some(config.state_dir.as_path())
+        || config.admin_socket.is_some() != config.admin_public.is_some()
+        || config.bind.is_empty()
+        || config.bind.len() > crate::MAX_BIND_ADDRESSES
+        || config.bootstraps.len() > 4
+    {
+        return Err(BAD_CONFIG);
+    }
+    Ok(config)
+}
+
+fn wall() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Invalid("CLOCK"))?
+        .as_secs())
+}
+
+fn ticket(path: &Path) -> Result<Ticket> {
+    Ticket::decode(&protected(path, TICKET_LEN)?)
+}
+
+fn emit(value: Value) -> Result<()> {
+    writeln!(io::stdout().lock(), "{value}")?;
+    Ok(())
+}
+
+/// 只启动用户态成员；Linux 的宿主模式和 permit 文件不适用于此入口。
+pub fn run(config_path: &Path) -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve(config_path))
+}
+
+async fn serve(config_path: &Path) -> Result<()> {
+    let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
+    let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
+    let config = load_config(config_path)?;
+    let device = identity::load(&config.identity_file)?;
+    let own = ticket(&config.ticket_file)?;
+    let network = own.claims.network;
+    let authorities: Vec<_> = config.roots.into_iter().map(Into::into).collect();
+    let initial = wall()?;
+    let mut bootstrap_ids = BTreeSet::new();
+    let mut bootstrap_endpoints = BTreeSet::new();
+    let mut bootstraps = Vec::with_capacity(config.bootstraps.len());
+    for bootstrap in config.bootstraps {
+        let ticket = ticket(&bootstrap.ticket_file)?;
+        ticket.verify(network, &authorities, initial)?;
+        if ticket.claims.revoked
+            || ticket.claims.subject == device.public()
+            || !bootstrap_ids.insert(ticket.claims.subject)
+            || !(1..=crate::MAX_NEIGHBOR_ENDPOINTS).contains(&bootstrap.endpoints.len())
+            || bootstrap.endpoints.iter().any(|address| {
+                !bee_core::transport::is_unicast_target(*address)
+                    || config.bind.contains(address)
+                    || !bootstrap_endpoints.insert(*address)
+            })
+        {
+            return Err(Error::Invalid("BAD_BOOTSTRAP"));
+        }
+        bootstraps.push((ticket, bootstrap.endpoints));
+    }
+    let admin = config.admin_public.map(|public| control::AdminAccess {
+        network,
+        public: public.into(),
+        local_operator: false,
+    });
+    let mut server = control::Server::bind_pair(
+        &config.control_socket,
+        config.admin_socket.as_deref().zip(admin),
+    )?;
+    let mut node = Node::bind_member_policy(
+        device,
+        enrollment::Config {
+            ticket: own,
+            authorities,
+            sequence_file: config.state_dir.join("member.sequence"),
+            management: management::Config {
+                state_file: config.management.state_file,
+                governance_public: config.management.root.into(),
+                epoch: config.management.epoch,
+                realm: config.management.realm.into(),
+                initialize: false,
+            },
+        },
+        &config.bind,
+        Limits::default(),
+        (initial, 0),
+        enrollment::Access {
+            policy: Arc::new(DirectPolicy::default()),
+        },
+        enrollment::Startup {
+            initialize: false,
+            check: None,
+        },
+    )?;
+    for (ticket, addresses) in bootstraps {
+        node.add_bootstrap(ticket, addresses, initial, 0)?;
+    }
+    emit(
+        json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),
+        "network":hex(&network),"bind":node.addresses()?,"mode":"userspace","tun":null}),
+    )?;
+
+    let start = Instant::now();
+    let mut stop_reply = None;
+    let result: Result<()> = async {
+        let mut maintenance = tokio::time::interval(Duration::from_millis(50));
+        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_targets = 0;
+        loop {
+            server.check().await?;
+            let now = start.elapsed().as_millis() as u64;
+            let wall = wall()?;
+            tokio::select! {
+                biased;
+                _ = ctrl_c.recv() => break,
+                _ = ctrl_break.recv() => break,
+                request = server.receiver.recv() => {
+                    let Some(Some(request)) = request else {
+                        return Err(Error::Invalid("CONTROL_LISTENER_STOPPED"));
+                    };
+                    match command(&node, &request, wall, now) {
+                        Some(response) => { let _ = request.reply.send(response); }
+                        None => { stop_reply = Some(request.reply); break; }
+                    }
+                }
+                _ = maintenance.tick() => {},
+                ready = node.ready() => { ready?; },
+            }
+            let now = start.elapsed().as_millis() as u64;
+            let wall = self::wall()?;
+            node.poll(wall, now)?;
+            if now >= next_targets {
+                next_targets = now.saturating_add(2_000);
+                let targets: Vec<_> = node
+                    .trust
+                    .members
+                    .iter()
+                    .filter(|(peer, member)| {
+                        **peer != node.id() && member.data && !node.mesh_target_registered(**peer)
+                    })
+                    .map(|(peer, _)| *peer)
+                    .take(8)
+                    .collect();
+                for peer in targets {
+                    if let Err(error) = node.connect_mesh(peer) {
+                        node.record_drop(error);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    let result = result
+        .and(server.quiesce().await)
+        .and(node.shutdown_management().await);
+    drop(node);
+    if let Some(reply) = stop_reply {
+        let value = match &result {
+            Ok(()) => json!({"event":"stopped"}),
+            Err(error) => json!({"event":"command_error","reason":error.to_string()}),
+        };
+        let _ = reply.send(value);
+    }
+    result.and(server.close().await)?;
+    emit(json!({"event":"stopped"}))
+}
+
+fn command(node: &Node, request: &control::Request, wall: u64, now: u64) -> Option<Value> {
+    let invalid = || json!({"event":"command_error","reason":"BAD_SERVICE_CONFIG_OR_COMMAND"});
+    if request.subscription.is_some() {
+        return Some(invalid());
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&request.bytes) else {
+        return Some(invalid());
+    };
+    if value == json!({"op":"stop"}) && request.admin.is_none() {
+        return None;
+    }
+    let status = || {
+        json!({"node":hex(&node.id()),"network":hex(&node.trust.network),"mode":"userspace",
+        "members":node.member_count(),"neighbors":node.live(now).len(),"management_ready":node.management_ready(),
+        "node_ipv4":node.business_ip(node.id(), false, wall),"node_ipv6":node.business_ip(node.id(), true, wall)})
+    };
+    if value == json!({"op":"status"}) {
+        let mut status = status();
+        status["event"] = json!("status");
+        return Some(status);
+    }
+    let Some(id) = value.get("id").filter(|v| {
+        v.as_str()
+            .is_some_and(|id| !id.is_empty() && id.len() <= 128)
+    }) else {
+        return Some(invalid());
+    };
+    Some(
+        if value == json!({"v":1,"id":id,"method":"node.status","params":{}}) {
+            json!({"v":1,"id":id,"result":status()})
+        } else {
+            control::error(
+                id.clone(),
+                "INVALID_ARGUMENT",
+                "Unsupported member control request",
+            )
+        },
+    )
+}

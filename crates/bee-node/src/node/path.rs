@@ -290,7 +290,7 @@ impl Node {
             return Err(Error::Invalid("WRONG_SOURCE"));
         }
         let target = *hops.last().ok_or(Error::Invalid("EMPTY_PATH"))?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         self.check_member_lease(target, now, true)?;
         let epoch = self
             .session_epoch(target)

@@ -25,7 +25,7 @@ use std::{
 };
 mod access_gate;
 use access_gate::AccessGate;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) use access_gate::ManagementView;
 mod admission;
 #[cfg(test)]
@@ -53,9 +53,8 @@ pub use android::validate_android_config;
 #[cfg(test)]
 mod audit_tests;
 #[cfg(any(target_os = "linux", windows))]
-#[cfg_attr(windows, allow(dead_code))]
 mod authorization;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod autonomy;
 #[cfg(target_os = "linux")]
 mod bench;
@@ -66,13 +65,13 @@ mod bind;
     any(feature = "connectivity", feature = "connectivity-dht")
 ))]
 pub mod connectivity;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod controller;
 #[cfg(all(test, target_os = "linux"))]
 mod device_fault_tests;
 #[cfg(test)]
 mod egress_tests;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod enrollment;
 #[cfg(any(test, feature = "test-harness"))]
 pub mod experiment;
@@ -99,10 +98,7 @@ mod install_fault;
 pub mod joint;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod journal;
-#[cfg(target_os = "linux")]
-pub mod management;
-#[cfg(windows)]
-#[path = "management/windows.rs"]
+#[cfg(any(target_os = "linux", windows))]
 pub mod management;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod management_rpc;
@@ -145,7 +141,7 @@ pub(crate) use node::{Bucket, Datagram, Endpoint, Neighbor, PmtuKey, PmtuLimit, 
 #[cfg(test)]
 use node::{Cached, Pending};
 pub use node::{Node, ReadyTransport, Received, Resources, Stats};
-#[cfg(any(test, feature = "test-harness", target_os = "linux"))]
+#[cfg(any(test, feature = "test-harness", target_os = "linux", windows))]
 pub(crate) use node::{address_fields, socket_address};
 #[cfg(test)]
 mod neighbor_tests;
@@ -175,6 +171,9 @@ mod runtime;
 #[cfg(test)]
 mod runtime_tests;
 #[cfg(target_os = "linux")]
+pub mod service;
+#[cfg(windows)]
+#[path = "service/windows.rs"]
 pub mod service;
 #[cfg(test)]
 mod stabilization_tests;

@@ -4,6 +4,12 @@ use bee_core::{Error, Result};
 use serde_json::{Value, json};
 
 pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
+    match command {
+        "join" => return super::json_result("ONBOARDING_FAILED", join(args)),
+        "run" => return run(args),
+        "status" | "stop" => {}
+        _ => return super::bad_arguments(),
+    }
     match execute(command, args) {
         Ok(()) => ExitCode::SUCCESS,
         Err((message, code)) => {
@@ -11,6 +17,86 @@ pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
             ExitCode::from(code)
         }
     }
+}
+
+pub(super) fn identity(command: &str, args: &[String]) -> ExitCode {
+    let [path] = args else {
+        return super::bad_arguments();
+    };
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return super::bad_arguments();
+    }
+    super::json_result(
+        "IDENTITY_FAILED",
+        (|| {
+            let (identity, event) = match command {
+                "create" => {
+                    let parent = path
+                        .parent()
+                        .ok_or(Error::Invalid("UNSAFE_IDENTITY_FILE"))?;
+                    let _directory = match bee_local_config::ProtectedDir::open(parent) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            bee_local_config::ProtectedDir::create(parent)?
+                        }
+                        result => result?,
+                    };
+                    (bee_node::identity::create(path)?, "identity_created")
+                }
+                "show" => (bee_node::identity::load(path)?, "identity_info"),
+                _ => return Err(Error::Invalid("BAD_IDENTITY_COMMAND")),
+            };
+            let hex = bee_node::management_rpc::hex;
+            Ok(
+                json!({"event":event,"public":hex(&identity.public()),"node":hex(&identity.id()),
+            "network":hex(&bee_core::identity::network_id(&identity.public()))}),
+            )
+        })(),
+    )
+}
+
+fn join(args: &[String]) -> Result<Value> {
+    let (package, directory, output) = match args {
+        [flag, package, directory] if flag == "--package" => (package, directory, None),
+        [flag, package, output_flag, output, directory]
+            if flag == "--package" && output_flag == "--config-output" =>
+        {
+            (package, directory, Some(Path::new(output)))
+        }
+        _ => return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
+    };
+    let joined = bee_cli::join_package(Path::new(package), Path::new(directory), output)?;
+    let hex = bee_node::management_rpc::hex;
+    Ok(
+        json!({"event":"joined","node":hex(&joined.node_id),"network":hex(&joined.network_id),
+        "member_config":joined.config_path,"ticket_file":joined.ticket_path}),
+    )
+}
+
+fn run(args: &[String]) -> ExitCode {
+    let config = match args {
+        [config] if !config.starts_with("--") => {
+            eprintln!("Windows 默认使用 userspace 模式；host 模式尚不可用");
+            config
+        }
+        [flag, mode, config]
+            if flag == "--mode" && mode == "userspace" && !config.starts_with("--") =>
+        {
+            config
+        }
+        [flag, mode, _] if flag == "--mode" && mode == "host" => {
+            eprintln!("MEMBER_MODE_UNSUPPORTED: host");
+            return super::bad_arguments();
+        }
+        _ => {
+            eprintln!("MEMBER_BAD_ARGUMENTS: expected [--mode userspace] <config>");
+            return super::bad_arguments();
+        }
+    };
+    super::result(
+        "MEMBER_FAILED",
+        bee_node::service::runtime::run(Path::new(config)),
+    )
 }
 
 fn execute(command: &str, mut args: &[String]) -> std::result::Result<(), (String, u8)> {

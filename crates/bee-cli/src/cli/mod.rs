@@ -73,6 +73,8 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         "network" if matches!(leaf, "add" | "refresh") => {
             network::member::dispatch(leaf, command.tail)
         }
+        #[cfg(windows)]
+        "identity" => member::identity(leaf, command.tail),
         #[cfg(target_os = "linux")]
         "identity" | "network" | "ticket" => provision::dispatch(leaf, command.tail),
         #[cfg(target_os = "linux")]
@@ -91,7 +93,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn result(error_prefix: &str, result: bee_core::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -102,7 +104,7 @@ fn result(error_prefix: &str, result: bee_core::Result<()>) -> ExitCode {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn json_result(error_prefix: &str, result: bee_core::Result<serde_json::Value>) -> ExitCode {
     use std::io::Write;
     match result {

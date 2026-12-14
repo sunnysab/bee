@@ -11,17 +11,17 @@ pub(super) struct PathPolicyRuntime {
     pub(super) local: CompiledPathPolicy,
     pub(super) authority: PolicyAuthority,
     pub(super) governed: BTreeMap<NodeId, Effective>,
-    // 这五项是 Linux 治理面（`controller` 写入、服务运行时 API 读取）的策略状态；
+    // 这五项是成员治理面（`controller` 写入、服务运行时 API 读取）的策略状态；
     // Android 没有治理面，因此也没有可报告的策略世代、阻断集与回退计数。
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) generation: u64,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) blocked: BTreeSet<NodeId>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fallback_count: u64,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fallback_paths: BTreeSet<PathId>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) bind_stale: bool,
     pub(super) routes: BTreeMap<NodeId, NodeId>,
     pub(super) paths: Installer,
@@ -41,15 +41,15 @@ impl PathPolicyRuntime {
             local: CompiledPathPolicy::default(),
             authority: PolicyAuthority::Off,
             governed: BTreeMap::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             generation: 0,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             blocked: BTreeSet::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             fallback_count: 0,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             fallback_paths: BTreeSet::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             bind_stale: false,
             routes: BTreeMap::new(),
             paths,

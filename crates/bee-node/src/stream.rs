@@ -134,7 +134,7 @@ impl<S: StreamIo> Framed<S> {
     ) -> io::Result<()> {
         self.enqueue_tagged(frame, None, Some(sequence))
     }
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, target_os = "linux", windows))]
     pub(crate) fn discard_local_publications(&mut self, current: Option<u64>) {
         self.output.retain(|frame| {
             frame.offset > 0 || frame.publication.is_none() || frame.publication == current

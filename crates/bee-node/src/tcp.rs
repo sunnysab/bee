@@ -118,7 +118,7 @@ impl Carrier {
             Self::Native { frames, .. } => frames.enqueue_local_publication(sequence, frame),
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn discard_local_publications(&mut self, current: Option<u64>) {
         match self {
             Self::Lab(frames) => frames.discard_local_publications(current),

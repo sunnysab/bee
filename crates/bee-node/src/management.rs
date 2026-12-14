@@ -1,12 +1,15 @@
 //! Management host plane. Only durable, complete states reach the data-path view.
+#[cfg(target_os = "linux")]
 pub mod epoch;
 mod ipam_store;
 pub(crate) mod mode;
+#[cfg(target_os = "linux")]
 pub mod peering_grants;
+#[cfg(target_os = "linux")]
 pub(crate) mod routes;
 pub mod store;
 pub(crate) mod sync;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use crate::{Bucket, ManagementView, Node};
@@ -151,6 +154,7 @@ pub(crate) struct Plane {
     ready: Arc<AtomicBool>,
     version: Arc<AtomicU64>,
     signer: Option<Identity>,
+    #[cfg(target_os = "linux")]
     grants: Option<peering_grants::PeeringGrantService>,
     sync: sync::Sync,
     sender: Option<SyncSender<Candidate>>,
@@ -163,6 +167,7 @@ pub(crate) struct Plane {
     resource_cursor: usize,
     guest_requests: std::collections::BTreeSet<bee_core::management::OpId>,
     guest_leases: Vec<ipam::GuestLease>,
+    #[cfg(target_os = "linux")]
     guest_cache: Option<(u64, u64, u64, [u8; 32])>,
     gossip_at: u64,
     claims: VecDeque<(NodeId, Claim)>,
@@ -244,11 +249,13 @@ impl Plane {
             restored = Some(next);
         }
         let addresses = Arc::new(restored.ok_or(Error::Invalid("IPAM_STATE_REQUIRED"))?);
+        #[cfg(target_os = "linux")]
         let grants = peering_grants::PeeringGrantService::open(
             &mode::normalize(&config)?.state_file,
             network,
             false,
         )?;
+        #[cfg(target_os = "linux")]
         if let Some(service) = &grants {
             service
                 .issuer
@@ -306,6 +313,7 @@ impl Plane {
             ready,
             version,
             signer,
+            #[cfg(target_os = "linux")]
             grants,
             sync: sync::Sync::new(network, config.epoch)?,
             sender: Some(sender),
@@ -318,6 +326,7 @@ impl Plane {
             resource_cursor: 0,
             guest_requests: std::collections::BTreeSet::new(),
             guest_leases: Vec::new(),
+            #[cfg(target_os = "linux")]
             guest_cache: None,
             gossip_at: 0,
             claims: VecDeque::new(),
@@ -430,6 +439,7 @@ impl Plane {
 
     fn enqueue_candidate(&mut self, candidate: Candidate) -> Result<()> {
         candidate.addresses.ensure_successor(&self.addresses)?;
+        #[cfg(target_os = "linux")]
         if let Some(service) = &self.grants {
             service.issuer.occupancy().check_view(
                 candidate.configuration.as_ref().unwrap_or(&self.state),
@@ -484,6 +494,9 @@ impl Plane {
         Ok(())
     }
     fn validate_resources(&self, op: &Op, wall: u64) -> Result<()> {
+        #[cfg(windows)]
+        let _ = wall;
+        #[cfg(target_os = "linux")]
         if let Some(service) = &self.grants {
             use bee_core::management::Action;
             let occupancy = service.issuer.occupancy();
@@ -547,7 +560,7 @@ impl Plane {
     }
     fn receive(
         &mut self,
-        node: &mut Node,
+        #[cfg_attr(windows, allow(unused_variables))] node: &mut Node,
         peer: NodeId,
         bytes: &[u8],
         peers: &[NodeId],
@@ -563,9 +576,15 @@ impl Plane {
             return Err(Error::Invalid("MANAGEMENT_SYNC_CONTEXT"));
         }
         match packet.message {
+            #[cfg(windows)]
+            Message::PeeringGrantRequest(_) | Message::PeeringGrantResponse { .. } => {
+                return Err(Error::Invalid("PEERING_GRANT_SERVICE_NOT_ENABLED"));
+            }
+            #[cfg(target_os = "linux")]
             Message::PeeringGrantRequest(request) => {
                 return self.answer_grant(node, peer, request, wall, now);
             }
+            #[cfg(target_os = "linux")]
             Message::PeeringGrantResponse { request_id, grant } => {
                 return node.receive_grant(peer, request_id, &grant, wall, now);
             }
@@ -1004,6 +1023,7 @@ impl Node {
         if self.management_plane.is_some() || self.access_gate.management_view.is_some() {
             return Err(Error::Invalid("MANAGEMENT_ALREADY_ENABLED"));
         }
+        #[cfg(target_os = "linux")]
         if self.service_plane.is_some() {
             return Err(Error::Invalid("MANAGEMENT_ENABLE_REQUIRES_SERVICE_STOPPED"));
         }
@@ -1079,6 +1099,7 @@ impl Node {
         (pending, leases, claims, plane.state.head().0)
     }
 
+    #[cfg(target_os = "linux")]
     fn collect_guest_leases(
         &mut self,
         wall: u64,
@@ -1141,6 +1162,7 @@ impl Node {
         Ok(Some(leases))
     }
     /// Reserves only this cap's address resources; it never admits a Guest data session.
+    #[cfg(target_os = "linux")]
     pub fn guest_address_pair(
         &mut self,
         grant: [u8; 32],
@@ -1209,6 +1231,7 @@ impl Node {
 
     /// Queues the target Member's existing claim worker for this exact verified cap.
     /// `false` means only an address intent was accepted; read `guest.bundle` for confirmation.
+    #[cfg(target_os = "linux")]
     pub(crate) fn prepare_guest_addresses(
         &mut self,
         grant: [u8; 32],
@@ -1247,6 +1270,7 @@ impl Node {
     }
 
     /// Reads only the published, currently ACTIVE address pair for this exact capability.
+    #[cfg(target_os = "linux")]
     pub(crate) fn published_guest_address_pair(
         &self,
         grant: [u8; 32],
@@ -1276,6 +1300,7 @@ impl Node {
             Err(error) => Err(error),
         }
     }
+    #[cfg(target_os = "linux")]
     pub fn bind_guest_address_context(
         &mut self,
         context: &mut bee_core::service::channel::VerifiedGuestContext,
@@ -1299,6 +1324,7 @@ impl Node {
     /// This reads only the pair the management plane already confirmed for this exact cap, so
     /// a missing, contested or unowned family fails as pending instead of a derived or hinted
     /// address. An unmanaged Node is still a no-op.
+    #[cfg(target_os = "linux")]
     pub(crate) fn bind_staged_guest_context(
         &self,
         context: &mut bee_core::service::channel::VerifiedGuestContext,
@@ -1377,7 +1403,7 @@ impl Node {
         if self.management_plane.is_none() {
             return Err(Error::Invalid("MANAGEMENT_NOT_ENABLED"));
         }
-        #[cfg(feature = "connectivity-mapping")]
+        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
         if self
             .management_plane
             .as_ref()
@@ -1630,7 +1656,7 @@ impl Node {
             .collect()
     }
     fn publish_management_view(&mut self, plane: &Plane, wall: u64, now: u64) {
-        #[cfg(feature = "connectivity-mapping")]
+        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
         if self
             .access_gate
             .management_view
@@ -1643,6 +1669,7 @@ impl Node {
         {
             self.port_mapping_suspend_native();
         }
+        #[cfg(target_os = "linux")]
         if let Some(service) = &mut self.service_plane {
             service.set_management_limit(
                 plane.state.clone(),
@@ -1653,6 +1680,7 @@ impl Node {
         if let Some(view) = &mut self.access_gate.management_view {
             let previous = view.state.head();
             let effective_wall = view.wall_at(Some(now)).max(wall);
+            #[cfg(target_os = "linux")]
             if previous != plane.state.head() {
                 self.peering
                     .begin_rotations(&view.state, &plane.state, effective_wall, now);
@@ -1726,8 +1754,10 @@ impl Node {
             return Ok(());
         }
         let peers = self.management_peers(wall, now);
+        #[cfg(target_os = "linux")]
         let leases = self.collect_guest_leases(wall, now)?;
         let mut plane = self.management_plane.take().expect("checked");
+        #[cfg(target_os = "linux")]
         if let Some(leases) = leases {
             plane
                 .guest_requests
@@ -1738,6 +1768,7 @@ impl Node {
             .tick(&peers, wall, now)
             .and_then(|()| plane.resources(&self.identity, &peers, wall, now));
         self.publish_management_view(&plane, wall, now);
+        #[cfg(target_os = "linux")]
         if result.is_ok()
             && let Err(error) = self.renew_peering_grant(&mut plane, wall, now)
         {

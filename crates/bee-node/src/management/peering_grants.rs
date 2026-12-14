@@ -1,5 +1,5 @@
 //! 本网签发与申请共用已认证的管理直邻。签发占用与治理、IPAM 候选提交由 Plane 串行处理。
-use super::{Message, Plane};
+use super::{Message, Plane, sync::PeeringGrantRequest};
 use crate::Node;
 use bee_core::{
     Error, NetworkId, NodeId, PeerContextId, Result,
@@ -18,33 +18,6 @@ use bee_core::{
     },
 };
 use std::path::{Path, PathBuf};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PeeringGrantRequest {
-    pub request_id: [u8; 16],
-    pub recipient: NetworkId,
-    pub audience: [u8; 32],
-    pub declaration: [u8; 32],
-    pub purpose: GrantPurpose,
-    pub gateway: NodeId,
-}
-
-impl PeeringGrantRequest {
-    pub(super) fn validate(&self) -> Result<()> {
-        if self.request_id == [0; 16]
-            || [
-                self.recipient,
-                self.audience,
-                self.declaration,
-                self.gateway,
-            ]
-            .contains(&[0; 32])
-        {
-            return Err(Error::Invalid("PEERING_BAD_GRANT_REQUEST"));
-        }
-        Ok(())
-    }
-}
 
 /// 本网导出声明和显式批准的范围。每次使用都重读观察记录，立即执行暂停和拒绝。
 pub struct LocalGrantDelegation {

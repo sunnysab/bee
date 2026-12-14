@@ -22,11 +22,11 @@ pub use package::{VerifiedPackage, verify_package};
 pub use network::member::{MemberAdd, MemberPackage, add_member, refresh_member};
 #[cfg(target_os = "linux")]
 pub use network::{CreateError, NetworkCreated, create_network};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use package::JoinedMember;
 
 /// Redeems an offline member package for an existing device identity.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub fn join_package(
     package: &std::path::Path,
     directory: &std::path::Path,

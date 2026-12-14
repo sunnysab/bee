@@ -42,8 +42,8 @@ pub struct Journal {
     next: u64,
     active: usize,
     poisoned: bool,
-    /// 创建标记决定状态是否允许初始化；成员授权 floor 只在 Linux 上使用它。
-    #[cfg(any(test, target_os = "linux"))]
+    /// 创建标记决定成员授权 floor 是否必须新建。
+    #[cfg(any(test, target_os = "linux", windows))]
     created: bool,
 }
 fn slot(prefix: &[u8], generation: u64, next: u64) -> [u8; SLOT] {
@@ -199,7 +199,6 @@ impl Journal {
             }
         };
         #[cfg(windows)]
-        #[cfg_attr(not(test), allow(unused_variables))]
         let (mut file, created, directory) = windows_open(path, allow_create, &expected)?;
         file.try_lock()
             .map_err(|_| Error::Invalid("SEQUENCE_JOURNAL_LOCKED"))?;
@@ -275,15 +274,15 @@ impl Journal {
             next: newer.1,
             active,
             poisoned: false,
-            #[cfg(any(test, target_os = "linux"))]
+            #[cfg(any(test, target_os = "linux", windows))]
             created,
         })
     }
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, target_os = "linux", windows))]
     pub(crate) fn was_created(&self) -> bool {
         self.created
     }
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, target_os = "linux", windows))]
     pub(crate) fn is_pristine(&self) -> bool {
         self.generation == 1 && self.next == 1
     }

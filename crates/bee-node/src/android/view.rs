@@ -276,7 +276,7 @@ mod tests {
                 ipam::OBSERVE_MS,
                 (Some(hops), Ok(())),
                 &trust,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 None,
             )
         };

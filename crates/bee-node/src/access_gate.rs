@@ -27,7 +27,7 @@ impl ManagementView {
     }
     /// 地址归属查询只服务于 Linux 的管理面与业务代理；Android 的地址由 VpnService 声明，
     /// 这里没有可以按成员核对的所有权视图。
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn address_for(
         &self,
         peer: NodeId,
@@ -79,7 +79,7 @@ impl AccessGate {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn check_discovery_management(
         &self,
         local: NodeId,
@@ -104,7 +104,7 @@ impl AccessGate {
     }
 
     /// 拓扑投影只由 `autonomy` 与 `controller` 的 Linux 治理路径调用。
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn project_management_graph(
         &self,
         graph: &mut bee_core::topology::GraphSnapshot,
@@ -128,7 +128,7 @@ impl AccessGate {
             .retain(|link| graph.nodes.contains_key(&link.a) && graph.nodes.contains_key(&link.b));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn check_member_lease(
         &self,
         enrollment: Option<&crate::enrollment::Enrollment>,
@@ -159,14 +159,16 @@ impl AccessGate {
         now: u64,
         path: (Option<&[NodeId]>, Result<()>),
         trust: &Trust,
-        #[cfg(target_os = "linux")] enrollment: Option<&crate::enrollment::Enrollment>,
+        #[cfg(any(target_os = "linux", windows))] enrollment: Option<
+            &crate::enrollment::Enrollment,
+        >,
     ) -> Result<()> {
         let (local, ingress) = peers;
         let (hops, path_policy) = path;
         trust.member(&ingress)?;
         trust.member(&local)?;
         self.check_management_available()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         self.check_member_lease(enrollment, local, ingress, now, false)?;
         path_policy?;
         if self.management_view.is_some() {
@@ -181,7 +183,7 @@ impl AccessGate {
                     return Err(Error::Invalid("MANAGEMENT_RELAY_DENIED"));
                 }
                 trust.member(&next)?;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 self.check_member_lease(enrollment, local, next, now, false)?;
                 if let Some(hops) = hops {
                     for endpoint in [hops.first(), hops.last()].into_iter().flatten() {
@@ -189,14 +191,14 @@ impl AccessGate {
                             return Err(Error::Invalid("DATA_DENIED"));
                         }
                         // The local node is a relay, so it need not have DATA permission.
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", windows))]
                         self.check_member_lease(enrollment, local, *endpoint, now, false)?;
                     }
                 }
             }
             Action::Deliver { peer: source, .. } => {
                 self.check_management_access(local, source, false, Some(now))?;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 self.check_member_lease(enrollment, local, source, now, true)?;
                 if !trust.member(&source)?.data || !trust.member(&local)?.data {
                     return Err(Error::Invalid("DATA_DENIED"));

@@ -203,7 +203,7 @@ impl Node {
         #[cfg(target_os = "linux")]
         self.check_native_sockets()?;
         self.path_runtime.paths.observe_time(wall, now / 1000);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         // shortcut: 授权下限同步落盘；若持久化耗时影响收发，再移出收发线程。
         let enrollment = self.enrollment_tick(wall, now);
         #[cfg(all(
@@ -216,7 +216,7 @@ impl Node {
             #[cfg(feature = "connectivity-mapping")]
             self.port_mapping_stop_native();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         enrollment?;
         #[cfg(target_os = "linux")]
         if let Err(error) = self.service_advance(wall, now)
@@ -225,7 +225,7 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Err(error) = self.management_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
@@ -277,11 +277,11 @@ impl Node {
         let connections: Vec<_> = self.transports.tcp.keys().copied().collect();
         for key in connections {
             // Node mutation is exclusive during this bounded poll; refresh the fence for each carrier.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             self.sync_mapping_publication(now);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let publication = self.current_local_publication(now);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             let publication = None;
             let Some(edge) = self.transports.tcp.get_mut(&key) else {
                 continue;
@@ -487,7 +487,7 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Err(error) = self.controller_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
@@ -503,7 +503,7 @@ impl Node {
             crate::native_io::windows_tests::Fault::BeforePublications,
         )?;
         self.native_operation(|node| {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if let Err(error) = node.autonomy_tick(wall, now) {
                 node.stats.control_errors += 1;
                 node.record_drop(error);
@@ -701,7 +701,7 @@ impl Node {
         for (peer, endpoint) in expired_probes {
             self.observe_neighbor_probe(peer, endpoint, false, None);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if self.enrollment.is_some() {
             let failed: Vec<_> = self
                 .challenges
@@ -787,21 +787,21 @@ impl Node {
             SessionScope::Member(self.trust.network),
             &self.session_engine.sessions.keys().copied().collect(),
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let probe_interval = if self.enrollment.is_some() {
             5000
         } else {
             PROBE_INTERVAL_MS
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let probe_interval = PROBE_INTERVAL_MS;
         if now.saturating_sub(self.last_probe) >= probe_interval {
             let result = self.probe_all(wall, now);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if self.enrollment.is_some() && result.is_err() {
                 self.stats.control_errors += 1;
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             let _ = result;
         }
         Ok(())

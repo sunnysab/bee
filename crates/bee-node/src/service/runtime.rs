@@ -73,33 +73,17 @@ fn reply_to(reply: tokio::sync::oneshot::Sender<Value>, result: Result<Value>) {
 }
 
 struct Signals {
-    #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
-    #[cfg(unix)]
     terminate: tokio::signal::unix::Signal,
-    #[cfg(windows)]
-    interrupt: tokio::signal::windows::CtrlC,
-    #[cfg(windows)]
-    terminate: tokio::signal::windows::CtrlBreak,
 }
 
 impl Signals {
     fn new() -> std::io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            Ok(Self {
-                interrupt: signal(SignalKind::interrupt())?,
-                terminate: signal(SignalKind::terminate())?,
-            })
-        }
-        #[cfg(windows)]
-        {
-            Ok(Self {
-                interrupt: tokio::signal::windows::ctrl_c()?,
-                terminate: tokio::signal::windows::ctrl_break()?,
-            })
-        }
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
     }
 }
 
@@ -992,30 +976,17 @@ fn scheduler_status(node: &Node, now: u64) -> Value {
     })
 }
 
-/// 可选的内核业务接口；Windows 默认使用 userspace。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Linux 成员默认接入宿主 TUN，也可只运行用户态成员。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
+    #[default]
     Host,
     Userspace,
-}
-
-impl Default for Mode {
-    fn default() -> Self {
-        if cfg!(windows) {
-            Self::Userspace
-        } else {
-            Self::Host
-        }
-    }
 }
 
 /// 在当前 network namespace 前台运行成员，直到收到控制停止或信号。
 pub fn run(config_path: &Path, permit_path: Option<&Path>, mode: Mode) -> Result<()> {
     crate::runtime::handle().block_on(async {
-        #[cfg(windows)]
-        if mode == Mode::Host {
-            return Err(Error::Invalid("WINDOWS_HOST_MODE_UNSUPPORTED"));
-        }
         let signals = Signals::new()?;
         let result = serve(config_path, permit_path, signals, mode).await;
         let _ = super::output::flush().await;

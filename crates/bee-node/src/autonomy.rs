@@ -3,7 +3,7 @@ mod punch;
 mod reflection;
 pub use punch::{PunchCandidateStatus, PunchStatus};
 pub use reflection::BootstrapObservation;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use reflection::reflected_observation_refused;
 
 use crate::{Bucket, MAX_NEIGHBOR_ENDPOINTS, Node};
@@ -310,7 +310,7 @@ fn append_observed_hints(
 
 impl Node {
     fn local_mapping_fingerprint(&self, now: u64) -> Option<MappingFingerprint> {
-        #[cfg(feature = "connectivity-mapping")]
+        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
         {
             if self.transports.tcp_only
                 || !self.transports.require_hop_auth
@@ -352,7 +352,7 @@ impl Node {
                 deadline: observation.validation_deadline_ms,
             })
         }
-        #[cfg(not(feature = "connectivity-mapping"))]
+        #[cfg(not(all(target_os = "linux", feature = "connectivity-mapping")))]
         {
             let _ = now;
             None
@@ -570,10 +570,10 @@ impl Node {
             }
             for address in addresses {
                 let direct = self.peer_address_permitted(id, *address);
-                #[cfg(feature = "connectivity")]
+                #[cfg(all(target_os = "linux", feature = "connectivity"))]
                 let dynamic = self.native_io.native.is_some()
                     && self.discovered_peer_address_permitted(id, *address);
-                #[cfg(not(feature = "connectivity"))]
+                #[cfg(not(all(target_os = "linux", feature = "connectivity")))]
                 let dynamic = false;
                 if own.contains(address)
                     || address.port() == 0
@@ -1192,6 +1192,9 @@ impl Node {
         self.sync_punches(now);
         self.retry_relay_egress(wall, now);
         self.flush_last_probes(wall, now);
+        #[cfg(windows)]
+        let features = 0;
+        #[cfg(target_os = "linux")]
         let features = if self.service_plane.is_some() {
             crate::service::FEATURE
         } else {
@@ -1572,6 +1575,7 @@ impl Node {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn wait_for_native_punch_offer(&self, wall: u64, now: u64) -> bool {
         let Some(e) = &self.enrollment else {
             return false;
@@ -1609,7 +1613,7 @@ impl Node {
                 .iter()
                 .copied(),
         );
-        let mut validated: BTreeSet<_> = self
+        let validated: BTreeSet<_> = self
             .transports
             .neighbors
             .iter()
@@ -1620,6 +1624,9 @@ impl Node {
                     .map(move |((_, address), _)| (*id, *address))
             })
             .collect();
+        #[cfg(target_os = "linux")]
+        let mut validated = validated;
+        #[cfg(target_os = "linux")]
         if self.wait_for_native_punch_offer(wall, now) {
             let state = &self.enrollment.as_ref().expect("enabled").autonomy;
             // A relay-mediated IPv4 attempt needs a signed public offer. Suppress this family
@@ -1794,12 +1801,12 @@ fn record_key(record: &Record) -> Key {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod punch_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod reflection_tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests {
     use super::*;
     use crate::{Limits, enrollment::Config};
@@ -3783,7 +3790,7 @@ pub(crate) mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod native_tests {
     use super::*;
     use bee_core::native::{
@@ -3883,7 +3890,7 @@ pub(crate) mod native_tests {
     }
 }
 
-#[cfg(all(test, feature = "connectivity-mapping"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
 #[path = "autonomy/mapping_tests.rs"]
 mod mapping_tests;
 
