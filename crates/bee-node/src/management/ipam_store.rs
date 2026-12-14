@@ -374,7 +374,7 @@ fn windows_open(
 }
 
 #[cfg(windows)]
-fn discard_staging(file: &File) -> Result<()> {
+pub(super) fn discard_staging(file: &File) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::{
         Foundation::HANDLE,

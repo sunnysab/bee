@@ -101,6 +101,9 @@ pub mod joint;
 pub mod journal;
 #[cfg(target_os = "linux")]
 pub mod management;
+#[cfg(windows)]
+#[path = "management/windows.rs"]
+pub mod management;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod management_rpc;
 pub mod metrics;
@@ -110,10 +113,7 @@ mod metrics_tests;
 mod mtu_tests;
 #[cfg(target_os = "linux")]
 mod native;
-#[cfg(windows)]
-#[path = "management/ipam_store.rs"]
-#[allow(dead_code)]
-mod windows_ipam_store;
+
 /// permit 是一份内核声明：它只描述某个网络命名空间里的接口、端点与速率上限。
 ///
 /// Linux 上这是 [`permit::HostPermit`]。Android 上不存在这样的声明——成员权限由
