@@ -2,9 +2,11 @@
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/rculist.h>
 #include <linux/slab.h>
 #include <net/genetlink.h>
 
+#include "datapath.h"
 #include "netlink.h"
 
 struct bee_peer {
@@ -18,6 +20,7 @@ struct bee_peer {
 
 struct bee_route {
 	struct list_head list;
+	struct rcu_head rcu;
 	u32 addr;
 	u8 prefixlen;
 	u32 peer_id;
@@ -67,6 +70,25 @@ static struct bee_route *find_route(u32 addr, u8 prefixlen)
 		if (route->addr == addr && route->prefixlen == prefixlen)
 			return route;
 	return NULL;
+}
+
+/* 发送回调可能处于软中断上下文，因此路由读取使用 RCU。 */
+bool bee_route_lookup(u32 addr, u32 *peer_id)
+{
+	struct bee_route *route;
+	int best = -1;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(route, &routes, list) {
+		u32 mask = route->prefixlen ? U32_MAX << (32 - route->prefixlen) : 0;
+
+		if ((addr & mask) == (route->addr & mask) && route->prefixlen > best) {
+			best = route->prefixlen;
+			*peer_id = route->peer_id;
+		}
+	}
+	rcu_read_unlock();
+	return best >= 0;
 }
 
 static int bee_caps_get(struct sk_buff *skb, struct genl_info *info)
@@ -129,8 +151,8 @@ static int bee_peer_del(struct sk_buff *skb, struct genl_info *info)
 	if (peer) {
 		list_for_each_entry_safe(route, tmp, &routes, list) {
 			if (route->peer_id == id) {
-				list_del(&route->list);
-				kfree(route);
+				list_del_rcu(&route->list);
+				kfree_rcu(route, rcu);
 			}
 		}
 		list_del(&peer->list);
@@ -203,8 +225,8 @@ static int bee_route_change(struct sk_buff *skb, struct genl_info *info)
 		if (!route)
 			err = -ENOENT;
 		else {
-			list_del(&route->list);
-			kfree(route);
+			list_del_rcu(&route->list);
+			kfree_rcu(route, rcu);
 			err = 0;
 		}
 	} else if (!find_peer(peer_id)) {
@@ -219,7 +241,7 @@ static int bee_route_change(struct sk_buff *skb, struct genl_info *info)
 			route->addr = addr;
 			route->prefixlen = prefixlen;
 			route->peer_id = peer_id;
-			list_add(&route->list, &routes);
+			list_add_rcu(&route->list, &routes);
 			err = 0;
 		}
 	}
@@ -241,13 +263,24 @@ static int bee_state_get(struct sk_buff *skb, struct genl_info *info)
 	list_for_each_entry(route, &routes, list)
 		route_count++;
 	mutex_unlock(&config_lock);
-	reply = genlmsg_new(2 * nla_total_size(sizeof(u32)), GFP_KERNEL);
+	reply = genlmsg_new(2 * nla_total_size(sizeof(u32)) +
+			    5 * nla_total_size_64bit(sizeof(u64)), GFP_KERNEL);
 	if (!reply)
 		return -ENOMEM;
 	hdr = genlmsg_put_reply(reply, info, &bee_dco_family, 0,
 				BEE_DCO_CMD_STATE_GET);
 	if (!hdr || nla_put_u32(reply, BEE_DCO_A_PEER_COUNT, peer_count) ||
-	    nla_put_u32(reply, BEE_DCO_A_ROUTE_COUNT, route_count)) {
+	    nla_put_u32(reply, BEE_DCO_A_ROUTE_COUNT, route_count) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_PACKETS,
+			      atomic64_read(&bee_stats.tx_packets), BEE_DCO_A_PAD) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_ENCAPSULATED,
+			      atomic64_read(&bee_stats.tx_encapsulated), BEE_DCO_A_PAD) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_NO_ROUTE,
+			      atomic64_read(&bee_stats.tx_no_route), BEE_DCO_A_PAD) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_ERRORS,
+			      atomic64_read(&bee_stats.tx_errors), BEE_DCO_A_PAD) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_BYTES,
+			      atomic64_read(&bee_stats.tx_bytes), BEE_DCO_A_PAD)) {
 		nlmsg_free(reply);
 		return -EMSGSIZE;
 	}
@@ -262,8 +295,8 @@ void bee_dco_config_free(void)
 
 	mutex_lock(&config_lock);
 	list_for_each_entry_safe(route, rtmp, &routes, list) {
-		list_del(&route->list);
-		kfree(route);
+		list_del_rcu(&route->list);
+		kfree_rcu(route, rcu);
 	}
 	list_for_each_entry_safe(peer, ptmp, &peers, list) {
 		list_del(&peer->list);

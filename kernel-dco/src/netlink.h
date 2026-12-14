@@ -24,6 +24,12 @@ enum bee_dco_attr {
 	BEE_DCO_A_ENABLED,
 	BEE_DCO_A_PEER_COUNT,
 	BEE_DCO_A_ROUTE_COUNT,
+	BEE_DCO_A_TX_PACKETS,
+	BEE_DCO_A_TX_ENCAPSULATED,
+	BEE_DCO_A_TX_NO_ROUTE,
+	BEE_DCO_A_TX_ERRORS,
+	BEE_DCO_A_TX_BYTES,
+	BEE_DCO_A_PAD,
 	__BEE_DCO_A_MAX,
 };
 #define BEE_DCO_A_MAX (__BEE_DCO_A_MAX - 1)
@@ -49,5 +55,6 @@ enum bee_dco_prefix_attr {
 
 extern struct genl_family bee_dco_family;
 void bee_dco_config_free(void);
+bool bee_route_lookup(u32 addr, u32 *peer_id);
 
 #endif
