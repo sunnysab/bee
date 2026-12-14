@@ -5,14 +5,18 @@ mod network;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "onboarding/common.rs"]
 mod onboarding_common;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(windows)]
+#[path = "onboarding/windows.rs"]
+mod onboarding_common;
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod package;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use package::{
-    AndroidBootstrap, AndroidJoined, AndroidOptions, AndroidRoute, VerifiedPackage,
-    join_android_package, verify_package,
+    AndroidBootstrap, AndroidJoined, AndroidOptions, AndroidRoute, join_android_package,
 };
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+pub use package::{VerifiedPackage, verify_package};
 
 #[cfg(target_os = "linux")]
 pub use network::member::{MemberAdd, MemberPackage, add_member, refresh_member};

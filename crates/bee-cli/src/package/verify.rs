@@ -1,9 +1,10 @@
 use crate::onboarding_common::{checked_directory, decode, protected, ticket_file, wall};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use bee_core::membership::Ticket;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     identity::network_id,
     management::{ClaimKind, MAX_SNAPSHOT, RealmId, State},
-    membership::Ticket,
 };
 use bee_node::{identity, network_config::NetworkConfig};
 use std::{io::ErrorKind, net::IpAddr, path::Path};
@@ -21,6 +22,7 @@ pub struct VerifiedPackage {
     pub root: [u8; 32],
     pub epoch: u64,
     pub snapshot: Vec<u8>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) certificate: Ticket,
     #[cfg(target_os = "linux")]
     pub(crate) template: toml_edit::DocumentMut,
@@ -143,6 +145,7 @@ pub(crate) fn verify_with_identity(
         root,
         epoch: config.epoch,
         snapshot,
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         certificate: cert,
         #[cfg(target_os = "linux")]
         template: doc,

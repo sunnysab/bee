@@ -1,20 +1,25 @@
 //! Redemption of a self-contained offline member package.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod android;
 mod verify;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use android::{
     AndroidBootstrap, AndroidJoined, AndroidOptions, AndroidRoute, join_android_package,
 };
 pub use verify::{VerifiedPackage, verify_package};
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use crate::onboarding_common::hex;
 #[cfg(target_os = "linux")]
 use crate::onboarding_common::{
     CONTROL_SOCKET, checked_config_output, checked_directory, path_text,
 };
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use bee_core::{Error, Result};
 #[cfg(target_os = "linux")]
 use bee_node::management;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
@@ -25,6 +30,7 @@ use std::{
 #[cfg(target_os = "linux")]
 use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt, path::PathBuf};
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or(Error::Invalid("BAD_ONBOARDING_PATH"))?;
     let temporary = parent.join(format!(
