@@ -56,6 +56,8 @@ pub(crate) fn successor(
     let next = ExportDeclaration::decode(&bytes)?;
     next.verify_for_network(previous.publisher, previous.recipient, wall)?;
     if next.issuer != previous.issuer
+        || next.publisher_root != previous.publisher_root
+        || next.recipient_root != previous.recipient_root
         || next.direction != previous.direction
         || next.generation != a.generation
         || next.version != a.version

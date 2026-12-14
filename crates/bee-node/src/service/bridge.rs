@@ -1304,7 +1304,7 @@ mod tests {
         assert!(lab.nodes[1].receive_ip().is_none());
 
         let context =
-            bee_core::PeerContextId::derive((lab.nodes[1].trust.network, b1), ([8; 32], [9; 32]))
+            bee_core::PeerContextId::derive((lab.nodes[1].trust.network, b1), ([8; 6], [9; 32]))
                 .unwrap();
         lab.nodes[1]
             .configure_peering_routes(vec![PeeringRoute {
@@ -2000,9 +2000,11 @@ mod peering_gateway_tests {
     fn facts<'a>(scope: &'a PeeringScope, id: u8, endpoint: &str) -> GatewayFacts<'a> {
         GatewayFacts {
             link: PeerLinkId {
-                pair: NetworkPairId::derive([1; 32], [2; 32]).unwrap(),
-                local_network: [1; 32],
-                remote_network: [2; 32],
+                pair: NetworkPairId::derive([1; 6], &[1; 32], [2; 6], &[2; 32]).unwrap(),
+                local_network: [1; 6],
+                remote_network: [2; 6],
+                local_root: [1; 32],
+                remote_root: [2; 32],
                 local_node: [3; 32],
                 remote_node: [id; 32],
                 local_role: Role::Member,

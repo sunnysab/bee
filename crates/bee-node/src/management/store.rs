@@ -16,7 +16,7 @@ use std::{
     path::Path,
 };
 
-const PREFIX: usize = 108;
+const PREFIX: usize = 82;
 const HEADER: usize = 12;
 const HASH: usize = 32;
 /// Fixed slot size; the whole file is `PREFIX + 2 * SLOT`.
@@ -156,10 +156,10 @@ impl Store {
             return Err(Error::Invalid("MANAGEMENT_STATE_FORMAT_INCOMPATIBLE"));
         }
         let context = Context {
-            network: prefix[4..36].try_into().expect("fixed prefix"),
-            owner: prefix[36..68].try_into().expect("fixed prefix"),
-            root: prefix[68..100].try_into().expect("fixed prefix"),
-            epoch: u64::from_be_bytes(prefix[100..108].try_into().expect("fixed prefix")),
+            network: prefix[4..10].try_into().expect("fixed prefix"),
+            owner: prefix[10..42].try_into().expect("fixed prefix"),
+            root: prefix[42..74].try_into().expect("fixed prefix"),
+            epoch: u64::from_be_bytes(prefix[74..82].try_into().expect("fixed prefix")),
         };
         let mut buffer = vec![0; SLOT];
         let first = read_slot(
@@ -215,7 +215,7 @@ impl Store {
         epoch: u64,
         initialize: bool,
     ) -> Result<Self> {
-        if network == [0; 32] || owner == [0; 32] || root == [0; 32] || epoch == 0 {
+        if network == [0; 6] || owner == [0; 32] || root == [0; 32] || epoch == 0 {
             return Err(Error::Invalid("BAD_MANAGEMENT_STATE_CONTEXT"));
         }
         let options = || {
@@ -257,10 +257,10 @@ impl Store {
         }
         let mut prefix = [0; PREFIX];
         prefix[..4].copy_from_slice(b"GOVS");
-        prefix[4..36].copy_from_slice(&network);
-        prefix[36..68].copy_from_slice(&owner);
-        prefix[68..100].copy_from_slice(&root);
-        prefix[100..].copy_from_slice(&epoch.to_be_bytes());
+        prefix[4..10].copy_from_slice(&network);
+        prefix[10..42].copy_from_slice(&owner);
+        prefix[42..74].copy_from_slice(&root);
+        prefix[74..].copy_from_slice(&epoch.to_be_bytes());
         let initial_state = if initialize {
             // Encoding the fresh state rejects a bad context before any byte reaches disk.
             let state = State::new(network, root, epoch)?;

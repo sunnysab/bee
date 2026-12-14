@@ -454,6 +454,7 @@ impl Node {
             return false;
         }
         self.transports.tcp.remove(&key);
+        self.clear_neighbor_probe(peer, endpoint);
         self.session_engine.handshakes.retain(|_, h| {
             !(h.peer == peer
                 && h.tcp

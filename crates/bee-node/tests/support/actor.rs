@@ -152,12 +152,12 @@ pub(super) fn prepare_management(
 
     // Minimal durable counterpart of autonomy::tests::Lab::management_state:
     // keep its network, realm, pools and per-index addresses, without service capabilities.
-    let mut state = State::new([7; 32], root.public(), 1).unwrap();
+    let mut state = State::new([7; 6], root.public(), 1).unwrap();
     let mut apply = |action| {
         let op = Op::signed(
             root,
             Claims {
-                network: [7; 32],
+                network: [7; 6],
                 epoch: 1,
                 author_seq: state.next_root_sequence().unwrap(),
                 issued: wall,
@@ -243,7 +243,7 @@ pub(super) fn prepare_management(
         );
         bee_node::management::store::Store::open(
             &dir.join(format!("{role}.management")),
-            [7; 32],
+            [7; 6],
             owner,
             root.public(),
             1,

@@ -536,6 +536,24 @@ impl Node {
                     && self.trust.member(&origin).is_ok_and(|origin| origin.data)
             }
         };
+        let mut replaced: BTreeSet<Endpoint> = self
+            .transports
+            .neighbors
+            .get(&challenge.peer)
+            .into_iter()
+            .flat_map(|neighbor| neighbor.validated.keys())
+            .filter(|(socket, _)| *socket == challenge.socket as usize)
+            .map(|&(socket, address)| Endpoint {
+                socket,
+                address,
+                tcp: false,
+            })
+            .collect();
+        replaced.insert(Endpoint {
+            socket: challenge.socket as usize,
+            address: challenge.remote_addr,
+            tcp: false,
+        });
         let transports = &mut self.transports;
         let stats = &mut self.stats;
         let policy = &mut self.path_runtime.policy;
@@ -554,6 +572,9 @@ impl Node {
                 policy.live_neighbors.insert(peer);
             },
         )?;
+        for endpoint in replaced {
+            self.clear_neighbor_probe(challenge.peer, endpoint);
+        }
         self.forget_udp_pmtu(|key| {
             key.peer == challenge.peer && key.endpoint.socket == challenge.socket as usize
         });
@@ -680,12 +701,93 @@ impl Node {
         }
     }
 
+    pub(crate) fn transport_rtt(
+        &self,
+        peer: NodeId,
+        kind: TransportKind,
+        now: u64,
+    ) -> (Option<u32>, bool) {
+        let Ok(endpoint) = self.transports.ready_data_endpoint_for_kind(
+            peer,
+            now,
+            kind,
+            &self.session_engine.hop_preferred,
+            |endpoint| self.path_runtime.endpoint_family_rank(endpoint),
+        ) else {
+            return (None, true);
+        };
+        let Some(neighbor) = self.transports.neighbors.get(&peer) else {
+            return (None, true);
+        };
+        let metrics = neighbor.probes.get(&endpoint);
+        let rtt = metrics.and_then(|probe| probe.rtt_us);
+        let mut sent = metrics.is_some_and(|probe| probe.probe_sent > 0);
+        for challenge in self.challenges.values() {
+            if challenge.peer == peer
+                && challenge.tcp == endpoint.tcp
+                && challenge.socket == endpoint.socket
+                && challenge.address == endpoint.address
+                && challenge.path == [0; 16]
+                && challenge.candidate == 0
+                && let Some(sent_at) = challenge.sent_at
+                && sent_at <= now
+            {
+                // 在途探测尚无结果；过期探测仍按已探测处理。
+                if rtt.is_none() && now < challenge.expires {
+                    return (None, false);
+                }
+                sent = true;
+            }
+        }
+        (rtt, sent)
+    }
+
+    pub(crate) fn clear_neighbor_probe(&mut self, peer: NodeId, endpoint: Endpoint) {
+        if let Some(neighbor) = self.transports.neighbors.get_mut(&peer) {
+            neighbor.probes.remove(&endpoint);
+        }
+        self.challenges.retain(|_, challenge| {
+            !(challenge.peer == peer
+                && challenge.tcp == endpoint.tcp
+                && challenge.socket == endpoint.socket
+                && challenge.address == endpoint.address
+                && challenge.path == [0; 16]
+                && challenge.candidate == 0)
+        });
+    }
+
+    pub(crate) fn clear_expired_neighbor_probe(
+        &mut self,
+        peer: NodeId,
+        endpoint: Endpoint,
+        expired_at: Option<u64>,
+    ) {
+        if let Some(neighbor) = self.transports.neighbors.get_mut(&peer) {
+            neighbor.probes.remove(&endpoint);
+        }
+        if let Some(expired_at) = expired_at {
+            self.challenges.retain(|_, challenge| {
+                !(challenge.peer == peer
+                    && challenge.tcp == endpoint.tcp
+                    && challenge.socket == endpoint.socket
+                    && challenge.address == endpoint.address
+                    && challenge.path == [0; 16]
+                    && challenge.candidate == 0
+                    && challenge.sent_at.is_none_or(|sent| sent < expired_at))
+            });
+        }
+    }
+
     pub(crate) fn refresh_validated_transport(
         &mut self,
         peer: NodeId,
         endpoint: Endpoint,
         now: u64,
     ) -> Result<()> {
+        let deadline = self.transports.validated_until(peer, endpoint);
+        if !endpoint.tcp && deadline.is_none_or(|until| until <= now) {
+            self.clear_expired_neighbor_probe(peer, endpoint, deadline);
+        }
         self.transports
             .refresh_validated_transport(peer, endpoint, now)
     }
@@ -712,6 +814,7 @@ impl Node {
                 *until = 0;
             }
         }
+        self.clear_neighbor_probe(peer, endpoint);
     }
 
     pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
@@ -741,10 +844,17 @@ impl Node {
         self.rebind_drop_peer(peer);
         if let Some(n) = self.transports.neighbors.get_mut(&peer) {
             n.validated.clear();
+            n.probes.retain(|endpoint, _| endpoint.tcp);
             for until in n.endpoints.values_mut() {
                 *until = 0;
             }
         }
+        self.challenges.retain(|_, challenge| {
+            challenge.peer != peer
+                || challenge.tcp
+                || challenge.path != [0; 16]
+                || challenge.candidate != 0
+        });
         #[cfg(target_os = "linux")]
         let effects = if self.enrollment.is_some() {
             self.path_runtime
@@ -930,7 +1040,7 @@ mod probe_tests {
 
     fn pair() -> Vec<Node> {
         let identities = [Identity::generate().unwrap(), Identity::generate().unwrap()];
-        let mut trust = Trust::new([7; 32]);
+        let mut trust = Trust::new([7; 6]);
         for identity in &identities {
             trust.add(identity.public(), true, true);
         }
@@ -946,6 +1056,373 @@ mod probe_tests {
         nodes[0].add_peer(ids[1], addresses[1].clone()).unwrap();
         nodes[1].add_peer(ids[0], addresses[0].clone()).unwrap();
         nodes
+    }
+
+    #[test]
+    fn link_cost_uses_only_selected_ready_data_endpoint() {
+        let mut nodes = pair();
+        let peer = nodes[1].id();
+        let endpoints = [
+            Endpoint {
+                address: "127.0.0.1:1001".parse().unwrap(),
+                socket: 0,
+                tcp: false,
+            },
+            Endpoint {
+                address: "127.0.0.1:1002".parse().unwrap(),
+                socket: 0,
+                tcp: false,
+            },
+        ];
+        for endpoint in endpoints {
+            nodes[0]
+                .transports
+                .neighbors
+                .get_mut(&peer)
+                .unwrap()
+                .validated
+                .insert((endpoint.socket, endpoint.address), 100);
+        }
+        let selected = nodes[0].ready_data_endpoint(peer, 1, Some(false)).unwrap();
+        let alternate = *endpoints
+            .iter()
+            .find(|&&endpoint| endpoint != selected)
+            .unwrap();
+        nodes[0].observe_neighbor_probe(peer, selected, true, Some(80_000));
+        nodes[0].observe_neighbor_probe(peer, alternate, true, Some(1_000));
+        assert_eq!(nodes[0].link_cost(peer, TransportKind::Udp4, 1), 85);
+        assert_eq!(nodes[0].link_cost(peer, TransportKind::Tcp4, 1), 105);
+
+        let (frames, _other) = crate::stream::lab_pair(0).unwrap();
+        let tcp = Endpoint {
+            tcp: true,
+            ..selected
+        };
+        let mut edge = crate::tcp::Edge::new(peer, crate::tcp::Carrier::Lab(frames));
+        edge.ready = true;
+        edge.until = 100;
+        nodes[0]
+            .transports
+            .tcp
+            .insert((tcp.socket, tcp.address), edge);
+        nodes[0].observe_neighbor_probe(peer, tcp, true, Some(23_000));
+        assert_eq!(
+            nodes[0].ready_data_endpoint(peer, 1, Some(false)).unwrap(),
+            tcp
+        );
+        assert_eq!(nodes[0].link_cost(peer, TransportKind::Udp4, 1), 85);
+        assert_eq!(nodes[0].link_cost(peer, TransportKind::Tcp4, 1), 28);
+        nodes[0]
+            .transports
+            .tcp
+            .get_mut(&(tcp.socket, tcp.address))
+            .unwrap()
+            .ready = false;
+        assert_eq!(nodes[0].link_cost(peer, TransportKind::Tcp4, 1), 105);
+
+        nodes[0]
+            .transports
+            .neighbors
+            .get_mut(&peer)
+            .unwrap()
+            .validated
+            .remove(&(selected.socket, selected.address));
+        assert_eq!(nodes[0].link_cost(peer, TransportKind::Udp4, 1), 6);
+        nodes[0]
+            .transports
+            .neighbors
+            .get_mut(&peer)
+            .unwrap()
+            .probes
+            .remove(&alternate);
+        assert_eq!(nodes[0].link_cost(peer, TransportKind::Udp4, 1), 9);
+        let id = [1; 16];
+        nodes[0].challenges.insert(
+            id,
+            Challenge {
+                peer,
+                tcp: alternate.tcp,
+                address: alternate.address,
+                socket: alternate.socket,
+                value: [2; 16],
+                path: [0; 16],
+                candidate: 0,
+                message_id: [3; 16],
+                sent_at: None,
+                retransmitted: false,
+                expires: 100,
+            },
+        );
+        assert_eq!(nodes[0].link_cost(peer, TransportKind::Udp4, 1), 9);
+        nodes[0].challenges.get_mut(&id).unwrap().sent_at = Some(1);
+        assert_eq!(nodes[0].link_cost(peer, TransportKind::Udp4, 1), 9);
+        nodes[0].challenges.remove(&id);
+        nodes[0].observe_neighbor_probe(peer, alternate, false, None);
+        assert_eq!(nodes[0].link_cost(peer, TransportKind::Udp4, 1), 105);
+        assert_eq!(nodes[0].link_cost(peer, TransportKind::Udp4, 100), 105);
+    }
+
+    #[test]
+    fn probe_metrics_follow_endpoint_lifetime() {
+        fn challenge(peer: NodeId, endpoint: Endpoint) -> Challenge {
+            Challenge {
+                peer,
+                tcp: endpoint.tcp,
+                address: endpoint.address,
+                socket: endpoint.socket,
+                value: [2; 16],
+                path: [0; 16],
+                candidate: 0,
+                message_id: [3; 16],
+                sent_at: Some(1),
+                retransmitted: false,
+                expires: 100_000,
+            }
+        }
+
+        let mut nodes = pair();
+        let peer = nodes[1].id();
+        let primary = Endpoint {
+            address: nodes[1].addresses().unwrap()[0],
+            socket: 0,
+            tcp: false,
+        };
+        let alternate = Endpoint {
+            address: "127.0.0.2:1001".parse().unwrap(),
+            ..primary
+        };
+        let node = &mut nodes[0];
+        let neighbor = node.transports.neighbors.get_mut(&peer).unwrap();
+        neighbor.endpoints.insert(alternate.address, 100_000);
+        neighbor
+            .validated
+            .insert((primary.socket, primary.address), 100);
+        neighbor
+            .validated
+            .insert((alternate.socket, alternate.address), 100_000);
+        node.transports
+            .rebind_selected
+            .insert((peer, primary.socket as u32), primary.address);
+        node.observe_neighbor_probe(peer, primary, true, Some(80_000));
+        node.observe_neighbor_probe(peer, alternate, true, Some(2_000));
+        let other_peer = [9; 32];
+        node.transports
+            .insert_neighbor(other_peer, vec![primary.address], &node.limits);
+        node.observe_neighbor_probe(other_peer, primary, true, Some(7_000));
+        node.challenges.insert([1; 16], challenge(peer, primary));
+        node.challenges.insert([2; 16], challenge(peer, alternate));
+        node.challenges
+            .insert([4; 16], challenge(other_peer, primary));
+        node.withdraw_endpoint(peer, primary, 1);
+        let neighbor = &node.transports.neighbors[&peer];
+        assert!(!neighbor.probes.contains_key(&primary));
+        assert_eq!(neighbor.probes[&alternate].rtt_us, Some(2_000));
+        assert!(!node.challenges.contains_key(&[1; 16]));
+        assert!(node.challenges.contains_key(&[2; 16]));
+        assert!(node.challenges.contains_key(&[4; 16]));
+        assert_eq!(
+            node.transports.neighbors[&other_peer].probes[&primary].rtt_us,
+            Some(7_000)
+        );
+        node.challenges.insert([1; 16], challenge(peer, primary));
+        node.withdraw_endpoint(peer, primary, 1);
+        assert!(!node.challenges.contains_key(&[1; 16]));
+        assert!(node.challenges.contains_key(&[2; 16]));
+        assert!(node.challenges.contains_key(&[4; 16]));
+
+        node.refresh_validated_transport(peer, primary, 2).unwrap();
+        assert_eq!(node.link_cost(peer, TransportKind::Udp4, 2), 9);
+        node.observe_neighbor_probe(peer, primary, false, None);
+        assert_eq!(node.link_cost(peer, TransportKind::Udp4, 2), 105);
+        node.observe_neighbor_probe(peer, primary, true, Some(30_000));
+        node.challenges.insert([1; 16], challenge(peer, primary));
+        let mut fresh = challenge(peer, primary);
+        fresh.sent_at = Some(60_002);
+        node.challenges.insert([5; 16], fresh);
+        node.refresh_validated_transport(peer, primary, 60_002)
+            .unwrap();
+        assert_eq!(node.link_cost(peer, TransportKind::Udp4, 60_002), 9);
+        assert!(!node.challenges.contains_key(&[1; 16]));
+        assert!(node.challenges.remove(&[5; 16]).is_some());
+        assert_eq!(node.link_cost(peer, TransportKind::Udp4, 60_002), 9);
+        assert!(node.challenges.contains_key(&[2; 16]));
+        assert_eq!(
+            node.transports.neighbors[&peer].probes[&alternate].rtt_us,
+            Some(2_000)
+        );
+
+        let (frames, _other) = crate::stream::lab_pair(0).unwrap();
+        let tcp = Endpoint {
+            tcp: true,
+            ..primary
+        };
+        let mut edge = crate::tcp::Edge::new(peer, crate::tcp::Carrier::Lab(frames));
+        edge.ready = true;
+        edge.until = 100_000;
+        node.transports.tcp.insert((tcp.socket, tcp.address), edge);
+        node.observe_neighbor_probe(peer, tcp, true, Some(23_000));
+        node.challenges.insert([3; 16], challenge(peer, tcp));
+        node.withdraw_endpoint(peer, tcp, 60_002);
+        assert!(!node.challenges.contains_key(&[3; 16]));
+        assert!(!node.transports.neighbors[&peer].probes.contains_key(&tcp));
+        let (frames, _other) = crate::stream::lab_pair(0).unwrap();
+        let mut edge = crate::tcp::Edge::new(peer, crate::tcp::Carrier::Lab(frames));
+        edge.ready = true;
+        edge.until = 100_000;
+        node.transports.tcp.insert((tcp.socket, tcp.address), edge);
+        assert_eq!(node.link_cost(peer, TransportKind::Tcp4, 60_002), 9);
+        assert_eq!(
+            node.transports.neighbors[&peer].probes[&alternate].rtt_us,
+            Some(2_000)
+        );
+
+        node.observe_neighbor_probe(peer, primary, true, Some(40_000));
+        node.challenges.insert([1; 16], challenge(peer, primary));
+        node.mark_down(peer, WALL + 60, 60_002);
+        assert!(node.transports.neighbors[&peer].probes.is_empty());
+        assert!(!node.challenges.contains_key(&[1; 16]));
+        assert!(!node.challenges.contains_key(&[2; 16]));
+        assert!(node.challenges.contains_key(&[4; 16]));
+        assert_eq!(
+            node.transports.neighbors[&other_peer].probes[&primary].rtt_us,
+            Some(7_000)
+        );
+        node.refresh_validated_transport(peer, primary, 60_003)
+            .unwrap();
+        assert_eq!(node.link_cost(peer, TransportKind::Udp4, 60_003), 9);
+    }
+
+    #[test]
+    fn rebind_discards_only_replaced_endpoint_probes() {
+        let mut nodes = crate::experiment::setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
+        crate::experiment::session(&mut nodes, 0, 2, 0).unwrap();
+        let path = crate::experiment::path(&mut nodes, &[0, 1, 2], 0).unwrap();
+        crate::experiment::path(&mut nodes, &[2, 1, 0], 0).unwrap();
+        let source = nodes[0].id();
+        let other = nodes[2].id();
+        let old = Endpoint {
+            address: nodes[0].addresses().unwrap()[0],
+            socket: 0,
+            tcp: false,
+        };
+        let other_endpoint = Endpoint {
+            address: nodes[2].addresses().unwrap()[0],
+            ..old
+        };
+        let replacement = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        let new = Endpoint {
+            address: replacement.local_addr().unwrap(),
+            ..old
+        };
+        nodes[0].transports.sockets[0] = replacement.into();
+        let relay = &mut nodes[1];
+        relay.observe_neighbor_probe(source, old, true, Some(80_000));
+        relay.observe_neighbor_probe(source, new, true, Some(30_000));
+        relay.observe_neighbor_probe(other, other_endpoint, true, Some(20_000));
+        let other_rtt = relay.transports.neighbors[&other].probes[&other_endpoint].rtt_us;
+        for (id, peer, endpoint) in [
+            ([1; 16], source, old),
+            ([2; 16], source, new),
+            ([3; 16], other, other_endpoint),
+        ] {
+            relay.challenges.insert(
+                id,
+                Challenge {
+                    peer,
+                    tcp: false,
+                    address: endpoint.address,
+                    socket: endpoint.socket,
+                    value: [4; 16],
+                    path: [0; 16],
+                    candidate: 0,
+                    message_id: [5; 16],
+                    sent_at: Some(1),
+                    retransmitted: false,
+                    expires: 10_000,
+                },
+            );
+        }
+        nodes[0]
+            .send_ip(path, &crate::experiment::ipv4(&[0x5a; 880]), 8, None, 1000)
+            .unwrap();
+        nodes[1].poll(WALL + 1, 1000).unwrap();
+        nodes[0].poll(WALL + 1, 1000).unwrap();
+        nodes[1].poll(WALL + 1, 1000).unwrap();
+        let relay = &nodes[1];
+        assert_eq!(relay.stats.rebind_commits, 1);
+        assert_eq!(relay.endpoint(source, 1000, None).unwrap(), new.address);
+        assert!(
+            !relay.transports.neighbors[&source]
+                .probes
+                .contains_key(&old)
+        );
+        assert!(
+            !relay.transports.neighbors[&source]
+                .probes
+                .contains_key(&new)
+        );
+        assert!(!relay.challenges.contains_key(&[1; 16]));
+        assert!(!relay.challenges.contains_key(&[2; 16]));
+        assert!(relay.challenges.contains_key(&[3; 16]));
+        assert_eq!(
+            relay.transports.neighbors[&other].probes[&other_endpoint].rtt_us,
+            other_rtt
+        );
+    }
+
+    #[test]
+    fn expired_endpoint_rejects_old_probe_ack_and_accepts_new_sample() {
+        let mut nodes = pair();
+        let peer = nodes[1].id();
+        let endpoint = Endpoint {
+            address: nodes[1].addresses().unwrap()[0],
+            socket: 0,
+            tcp: false,
+        };
+        nodes[0]
+            .transports
+            .neighbors
+            .get_mut(&peer)
+            .unwrap()
+            .validated
+            .insert((endpoint.socket, endpoint.address), 100);
+        nodes[0].observe_neighbor_probe(peer, endpoint, true, Some(80_000));
+        nodes[0].probe_all(WALL, 1).unwrap();
+        nodes[0].challenges.insert(
+            [9; 16],
+            Challenge {
+                peer,
+                tcp: false,
+                address: endpoint.address,
+                socket: endpoint.socket,
+                value: [2; 16],
+                path: [0; 16],
+                candidate: 0,
+                message_id: [3; 16],
+                sent_at: Some(100),
+                retransmitted: false,
+                expires: 10_000,
+            },
+        );
+        pump(&mut nodes, 101).unwrap();
+        assert!(
+            !nodes[0].transports.neighbors[&peer]
+                .probes
+                .contains_key(&endpoint)
+        );
+        assert!(nodes[0].challenges.remove(&[9; 16]).is_some());
+        assert!(
+            !nodes[0]
+                .challenges
+                .values()
+                .any(|challenge| challenge.peer == peer)
+        );
+        assert_eq!(nodes[0].link_cost(peer, TransportKind::Udp4, 101), 105);
+
+        nodes[0].probe_all(WALL, 101).unwrap();
+        pump(&mut nodes, 102).unwrap();
+        assert_eq!(nodes[0].link_cost(peer, TransportKind::Udp4, 102), 6);
     }
 
     #[test]

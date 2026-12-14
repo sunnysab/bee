@@ -96,7 +96,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let identities = (0..3)
         .map(|_| Identity::generate())
         .collect::<Result<Vec<_>>>()?;
-    let mut trust = Trust::new([0x4d; 32]);
+    let mut trust = Trust::new([0x4d; 6]);
     for (index, id) in identities.iter().enumerate() {
         trust.add(id.public(), index == 1, index != 1);
     }

@@ -2005,7 +2005,7 @@ struct Config {
     network: NetworkId,
 }
 
-/// The whole config contract: the three other public keys plus the 32-byte NetworkId.
+/// The whole config contract: the three other public keys plus the 6-byte NetworkId.
 fn config(line: &str, role: Role, own: [u8; 32]) -> Result<Config, &'static str> {
     let value: Value = serde_json::from_str(line).map_err(|_| "CONFIG_NOT_JSON")?;
     let object = value.as_object().ok_or("CONFIG_NOT_OBJECT")?;
@@ -2930,7 +2930,7 @@ fn require(ok: bool, code: &'static str, reason: &str) -> Result<(), (&'static s
 mod tests {
     use super::*;
 
-    fn config_line(peers: &[(&str, [u8; 32])], network: [u8; 32], extra: &str) -> String {
+    fn config_line(peers: &[(&str, [u8; 32])], network: [u8; 6], extra: &str) -> String {
         let map: Vec<String> = peers
             .iter()
             .map(|(role, key)| format!(r#""{role}":"{}""#, hex(key)))
@@ -2945,7 +2945,7 @@ mod tests {
     #[test]
     fn config_requires_exactly_the_three_controlled_keys() {
         let own = [7u8; 32];
-        let network = [3u8; 32];
+        let network = [3u8; 6];
         let good = config_line(
             &[("B", [1u8; 32]), ("R1", [2u8; 32]), ("R2", [4u8; 32])],
             network,
@@ -2994,7 +2994,7 @@ mod tests {
                 network,
                 "",
             )
-            .replace(&hex(&network), &hex(&network[..31])),
+            .replace(&hex(&network), &hex(&network[..5])),
             "[]".to_string(),
             "not json".to_string(),
         ] {
@@ -3013,9 +3013,9 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(unhex(&hex(&[9u8; 32])), Some([9u8; 32]));
-        assert_eq!(unhex("00"), None);
-        assert_eq!(unhex(&"AB".repeat(32)), None);
+        assert_eq!(unhex::<32>(&hex(&[9u8; 32])), Some([9u8; 32]));
+        assert_eq!(unhex::<32>("00"), None);
+        assert_eq!(unhex::<32>(&"AB".repeat(32)), None);
     }
 
     fn hints_line(endpoints: [(&str, String); 4], extra: bool) -> String {

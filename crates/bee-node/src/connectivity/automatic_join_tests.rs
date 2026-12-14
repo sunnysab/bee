@@ -64,7 +64,10 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     let seeds_path = seed_file(&a_files, &nodes[0], &[b_ticket])?;
     let key = protected_key(&a_files, network)?;
     // Independent private copies hold the same SECR credential without sharing its exclusive lock.
-    assert_eq!(std::fs::copy(a_files.record(), b_files.record())?, 100);
+    assert_eq!(
+        std::fs::copy(a_files.record(), b_files.record())?,
+        crate::connectivity::secret::RECORD_BYTES as u64
+    );
     std::fs::set_permissions(b_files.record(), std::fs::Permissions::from_mode(0o600))?;
     drop(DiscoverySecret::load(&b_files.record(), network)?);
     let (_testnet, bootstrap) = testnet();

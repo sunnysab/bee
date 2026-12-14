@@ -11,7 +11,11 @@ fn peering_relays_prioritize_route_seeds_and_target_without_duplicates() {
     let ids: Vec<_> = lab.nodes.iter().map(Node::id).collect();
     let node = &mut lab.nodes[0];
     let (route, seed, target) = (ids[1], ids[2], ids[3]);
-    assert!([route, seed, target].iter().all(|id| node.live(5000).contains(id)));
+    assert!(
+        [route, seed, target]
+            .iter()
+            .all(|id| node.live(5000).contains(id))
+    );
     node.path_runtime.routes.insert(target, route);
     let seeds = &mut node.enrollment.as_mut().unwrap().autonomy.seeds;
     seeds.insert(route, Vec::new());

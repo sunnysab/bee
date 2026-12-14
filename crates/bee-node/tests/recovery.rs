@@ -134,7 +134,7 @@ fn generate(path: &Path) -> Result<()> {
     // root/signer; the fixture's separate ticket authority remains unexported in RAM.
     let signer = bee_node::identity::load(&path.join("node0.id"))?;
     let public: Value = serde_json::from_slice(&fs::read(path.join("public.json"))?)?;
-    let network: [u8; 32] = unhex(public["network"].as_str().ok_or_else(invalid)?)?
+    let network: [u8; 6] = unhex(public["network"].as_str().ok_or_else(invalid)?)?
         .try_into()
         .map_err(|_| invalid())?;
     let local = signer.id();
@@ -261,7 +261,7 @@ fn assert_fixture(path: &Path, uid: u32) -> Result<()> {
     assert_eq!(plan["realm"], hex(&[1; 16]));
     assert_eq!(plan["epoch"], 1);
     assert_eq!(plan["service_delegate_port"], 8080);
-    let network: [u8; 32] = unhex(plan["network"].as_str().unwrap())?
+    let network: [u8; 6] = unhex(plan["network"].as_str().unwrap())?
         .try_into()
         .unwrap();
     let root: [u8; 32] = unhex(plan["governance_root"].as_str().unwrap())?

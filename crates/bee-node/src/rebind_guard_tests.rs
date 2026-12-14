@@ -26,7 +26,12 @@ fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
     let cookie = nodes[1]
         .session_engine
         .cookies()
-        .retry(nodes[1].trust.network, address, hid, WALL + 1)
+        .retry(
+            bee_core::SessionScope::Member(nodes[1].trust.network).bytes(),
+            address,
+            hid,
+            WALL + 1,
+        )
         .unwrap()
         .cookie;
     let mut handshake = Handshake::new_neighbor(

@@ -2,7 +2,7 @@ use super::*;
 use crate::test_support::TempDir;
 
 const CONTEXT: Context = Context {
-    network: [7; 32],
+    network: [7; 6],
     owner: [3; 32],
     root: [5; 32],
     epoch: 1,
@@ -92,7 +92,7 @@ fn missing_lock_context_and_permission_policy() {
     ));
     for context in [
         Context {
-            network: [0; 32],
+            network: [0; 6],
             ..CONTEXT
         },
         Context {
@@ -134,7 +134,7 @@ fn missing_lock_context_and_permission_policy() {
 
     for context in [
         Context {
-            network: [8; 32],
+            network: [8; 6],
             ..CONTEXT
         },
         Context {

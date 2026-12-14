@@ -169,7 +169,7 @@ impl Node {
         let kind = classify(bytes);
         let publication = if kind == FrameKind::Control {
             let frame = bee_wire::envelope::SignedFrame::decode(bytes, control_limit)?;
-            if frame.network != &self.trust.network {
+            if frame.network != &bee_core::SessionScope::Member(self.trust.network).bytes() {
                 return Err(Error::Invalid("NETWORK_DENIED"));
             }
             self.trust

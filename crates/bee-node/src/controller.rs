@@ -4,8 +4,8 @@ use bee_core::path_policy::{
     CompiledPathPolicy, Effective, Origin, PathFamily, PolicyAuthority, RoutePolicy,
 };
 use bee_core::{
-    EpochId, Error, NetworkId, NodeId, PathId, Result, native::NativePermit, session::Mode,
-    topology::GraphSnapshot,
+    EpochId, Error, NetworkId, NodeId, PathId, PeerContextId, Result, native::NativePermit,
+    session::Mode, topology::GraphSnapshot,
 };
 use bee_path::{
     Phase,
@@ -78,11 +78,12 @@ pub(crate) struct State {
     targets: BTreeMap<NodeId, Target>,
     manager: Manager,
     routes: BTreeMap<NodeId, NodeId>,
+    peering_routes: BTreeMap<PeerContextId, crate::peering::PeeringRoute>,
     next_tick: u64,
     prepared: BTreeMap<NodeId, Vec<Managed>>,
 }
 impl State {
-    pub(crate) fn new(network: [u8; 32]) -> Result<Self> {
+    pub(crate) fn new(network: [u8; 6]) -> Result<Self> {
         Ok(Self::from_manager(Manager::new(network)?))
     }
     pub(crate) fn new_native(network: NetworkId, permit: NativePermit) -> Result<Self> {
@@ -93,6 +94,7 @@ impl State {
             targets: BTreeMap::new(),
             manager,
             routes: BTreeMap::new(),
+            peering_routes: BTreeMap::new(),
             next_tick: 0,
             prepared: BTreeMap::new(),
         }
@@ -1172,6 +1174,7 @@ impl Node {
         }
         e.controller.next_tick = now.saturating_add(200);
         let mut graph = e.autonomy.topology.snapshot(&e.members, wall, now);
+        let cross = e.autonomy.topology.cross_adjacency(wall, now);
         self.path_runtime.fallback_paths.retain(|path| {
             matches!(
                 self.path_runtime.paths.phase(*path),
@@ -1190,6 +1193,7 @@ impl Node {
         }
         self.project_management_graph(&mut graph, wall, now);
         self.control_routes(&graph, now);
+        self.control_peering_routes(&graph, &cross);
         let edges: BTreeSet<_> = graph
             .links
             .iter()
@@ -1228,6 +1232,82 @@ impl Node {
             }
         }
         Ok(())
+    }
+    fn control_peering_routes(
+        &mut self,
+        graph: &GraphSnapshot,
+        cross: &bee_core::topology::CrossAdjacency,
+    ) {
+        let own = self.id();
+        let reachable = &self.enrollment.as_ref().expect("enabled").controller.routes;
+        let mut desired = BTreeMap::new();
+        for (link, direct) in self.configured_dynamic_routes() {
+            let mut best = None;
+            for (&(a, b), edge) in &cross.edges {
+                let (gateway, remote) = if edge.a_network == link.local_network
+                    && edge.b_network == link.remote_network
+                {
+                    (a, b)
+                } else if edge.b_network == link.local_network
+                    && edge.a_network == link.remote_network
+                {
+                    (b, a)
+                } else {
+                    continue;
+                };
+                if gateway == own
+                    || remote != link.remote_node
+                    || edge.peering != link.pair.bytes()[..16]
+                    || !graph.nodes.contains_key(&gateway)
+                    || !reachable.contains_key(&gateway)
+                {
+                    continue;
+                }
+                let choice = (edge.cost, gateway);
+                if best.is_none_or(|current| choice < current) {
+                    best = Some(choice);
+                }
+            }
+            if let Some((_, gateway)) = best
+                && let Ok(context) = PeerContextId::derive(
+                    (link.local_network, gateway),
+                    (link.remote_network, link.remote_node),
+                )
+            {
+                let mut route = direct.clone();
+                route.context = context;
+                route.local_gateway = gateway;
+                desired.insert(context, route);
+            }
+        }
+        let prior = std::mem::take(
+            &mut self
+                .enrollment
+                .as_mut()
+                .expect("enabled")
+                .controller
+                .peering_routes,
+        );
+        for (context, route) in &prior {
+            if desired.get(context) != Some(route) {
+                self.remove_control_peering_route(route);
+            }
+        }
+        let mut installed = BTreeMap::new();
+        for (context, route) in desired {
+            if prior.get(&context) == Some(&route) && self.peering_routes().contains(&route) {
+                installed.insert(context, route);
+            } else if let Err(error) = self.add_peering_route(route.clone()) {
+                self.record_drop(error);
+            } else {
+                installed.insert(context, route);
+            }
+        }
+        self.enrollment
+            .as_mut()
+            .expect("enabled")
+            .controller
+            .peering_routes = installed;
     }
     fn control_routes(&mut self, graph: &GraphSnapshot, now: u64) {
         let own = self.id();
@@ -1312,7 +1392,40 @@ impl Node {
         let constraints = self.interface_constraints(plan_constraints(
             self.path_runtime.effective_path_rule(peer),
         )?);
-        let plans = Planner::new(self.trust.network)?.plan(graph, self.id(), peer, constraints)?;
+        let planner = Planner::new(self.trust.network)?;
+        let quotes = target
+            .paths
+            .iter()
+            .map(|path| planner.cost_for_hops(graph, &path.hops, constraints))
+            .collect::<Result<Vec<_>>>()?;
+        let mut quotes = quotes.into_iter();
+        target.paths.retain_mut(|path| {
+            if let Some(cost) = quotes.next().expect("one quote per path") {
+                path.cost = cost;
+                return true;
+            }
+            self.enrollment
+                .as_mut()
+                .expect("enabled")
+                .controller
+                .manager
+                .invalidate(path.id, now);
+            if matches!(
+                self.path_runtime.paths.phase(path.id),
+                Some(Phase::Active | Phase::Pending)
+            ) {
+                let _ = self.release(path.id, wall, now);
+            }
+            false
+        });
+        let plans = planner.plan(graph, self.id(), peer, constraints)?;
+        if let Some(epoch) = epoch {
+            for path in &target.paths {
+                if let Ok(view) = path.transport(self, now) {
+                    self.register_ready_path(peer, epoch, path, view, now)?;
+                }
+            }
+        }
         if plans.is_empty() {
             return Ok(());
         }
@@ -1359,19 +1472,12 @@ impl Node {
         }
         let epoch = epoch.expect("checked");
         target.rekey_from = None;
-        self.reconcile_mtu_replacement(peer, target, epoch, wall, now)?;
-        for p in &target.paths {
-            if let Ok(view) = p.transport(self, now) {
-                self.register_ready_path(peer, epoch, p, view, now)?;
-            } else {
-                self.enrollment
-                    .as_mut()
-                    .expect("enabled")
-                    .controller
-                    .manager
-                    .withdraw(p.id);
-            }
+        if let Some(replacement) = &mut target.mtu_replacement
+            && let Some(old) = target.paths.iter().find(|path| path.id == replacement.old)
+        {
+            replacement.candidate.cost = old.cost;
         }
+        self.reconcile_mtu_replacement(peer, target, epoch, wall, now)?;
         // A successful session handshake must not postpone its first path attempt.
         if now < target.next_path_attempt {
             return Ok(());
@@ -1826,13 +1932,13 @@ mod native_tests {
     fn native_state_keeps_manager_on_shared_capability_without_io() {
         let permit = crate::autonomy::native_tests::permit();
         assert!(matches!(
-            State::new_native([9; 32], permit.clone()),
+            State::new_native([9; 6], permit.clone()),
             Err(Error::Invalid("NATIVE_NETWORK_DENIED"))
         ));
         // A direct state needs no topology declaration at all, so any network id is accepted.
-        assert!(State::new([1; 32]).is_ok());
-        assert!(State::new([2; 32]).is_ok());
-        let mut state = State::new_native([1; 32], permit.clone()).unwrap();
+        assert!(State::new([1; 6]).is_ok());
+        assert!(State::new([2; 6]).is_ok());
+        let mut state = State::new_native([1; 6], permit.clone()).unwrap();
         assert!(state.targets.is_empty());
         assert!(state.routes.is_empty());
         assert_eq!(state.next_tick, 0);
@@ -1840,7 +1946,7 @@ mod native_tests {
             path: [7; 16],
             peer: permit.local_node_id(),
             epoch: [8; 16],
-            network: [1; 32],
+            network: [1; 6],
             transport: 1,
             kind: TransportKind::Udp4,
             next_hop: permit.local_node_id(),
@@ -1859,7 +1965,7 @@ mod native_tests {
             Err(Error::Invalid("NATIVE_CLOSED"))
         ));
         assert!(matches!(
-            State::new_native([1; 32], permit),
+            State::new_native([1; 6], permit),
             Err(Error::Invalid("NATIVE_CLOSED"))
         ));
     }

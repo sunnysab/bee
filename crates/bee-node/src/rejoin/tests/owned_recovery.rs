@@ -546,7 +546,7 @@ impl Head {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PublicContext {
-    network: [u8; 32],
+    network: [u8; 6],
     governance_public: [u8; 32],
     epoch: u64,
     realm: [u8; 16],

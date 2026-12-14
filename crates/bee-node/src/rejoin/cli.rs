@@ -1,7 +1,10 @@
 //! Explicit local administrator workflow; the only interchange is public signed bytes.
 use super::{Context, IssueConfig, MAX_BUNDLE, REQUEST_LEN, Session};
-use crate::fs::read_protected as protected;
-use bee_core::{Error, Result, membership::Ticket};
+use crate::{fs::read_protected as protected, management_rpc::hex};
+use bee_core::{
+    Error, Result,
+    membership::{TICKET_LEN, Ticket},
+};
 use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
@@ -11,7 +14,7 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Anchors {
-    network: [u8; 32],
+    network: bee_core::NetworkId,
     governance_public: [u8; 32],
     epoch: u64,
     realm: [u8; 16],
@@ -54,9 +57,6 @@ fn wall() -> Result<u64> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| bad())?
         .as_secs())
-}
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 fn unhex(bytes: &[u8], max: usize) -> Result<Vec<u8>> {
     if bytes.len() > max * 2 || !bytes.len().is_multiple_of(2) {
@@ -242,7 +242,7 @@ fn issue(config: &Path, deadline: Instant) -> Result<()> {
         REQUEST_LEN,
     )?;
     let governance = crate::identity::load(&cfg.governance_identity_file)?;
-    let ticket = Ticket::decode(&protected(&cfg.ticket_file, 189)?)?;
+    let ticket = Ticket::decode(&protected(&cfg.ticket_file, TICKET_LEN)?)?;
     let bundle = super::issue(
         &request,
         ticket,

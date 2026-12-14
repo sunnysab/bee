@@ -36,7 +36,7 @@ fn seed_network(
     leaf: Identity,
     context: PeerContextId,
 ) -> (Node, Node, Identity) {
-    let network = [net; 32];
+    let network = [net; 6];
     let realm = [1; 16];
     let pool = [2; 16];
     let ids = [gateway.id(), leaf.id()];
@@ -163,8 +163,8 @@ impl Lab {
         let dir = StateDir(std::env::temp_dir().join(format!("bee-forward-{nonce:x}")));
         std::fs::create_dir(&dir.0).unwrap();
         let [a_root, b_root, ga, gb, a, b] = std::array::from_fn(|_| Identity::generate().unwrap());
-        let aid = ([1; 32], ga.id());
-        let bid = ([2; 32], gb.id());
+        let aid = ([1; 6], ga.id());
+        let bid = ([2; 6], gb.id());
         let context = PeerContextId::derive(aid, bid).unwrap();
         let (mut ga, mut a, a_root) = seed_network(&dir.0, 1, a_root, ga, a, context);
         let (mut gb, mut b, b_root) = seed_network(&dir.0, 2, b_root, gb, b, context);
@@ -359,8 +359,7 @@ fn peering_mtu_requires_member_fragmentation_at_the_default_floor() {
     let mut lab = crate::autonomy::tests::Lab::new(2);
     let gateway = lab.nodes[1].id();
     let local = &mut lab.nodes[0];
-    let context =
-        PeerContextId::derive((local.trust.network, gateway), ([9; 32], [8; 32])).unwrap();
+    let context = PeerContextId::derive((local.trust.network, gateway), ([9; 6], [8; 32])).unwrap();
     local.session_engine.disable_fragmentation();
     assert!(matches!(
         local.configure_peering_routes(vec![crate::peering::PeeringRoute {

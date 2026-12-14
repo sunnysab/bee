@@ -13,7 +13,7 @@ use std::{
     path::Path,
 };
 
-const PREFIX: usize = 68;
+const PREFIX: usize = 42;
 const CAPACITY: usize = 512;
 const ROW: usize = TICKET_LEN + 1;
 const SLOT: usize = 10 + CAPACITY * ROW + 32;
@@ -80,7 +80,7 @@ fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, BTreeMap<NodeId, 
         let ticket = Ticket::decode(&row[..TICKET_LEN]).map_err(|_| corrupt())?;
         let id = node_id(&ticket.claims.subject);
         let flags = row[TICKET_LEN];
-        if ticket.claims.network != prefix[4..36]
+        if ticket.claims.network != prefix[4..10]
             || previous.is_some_and(|p| p >= id)
             || flags & !15 != 0
             || (ticket.claims.revoked && flags & 4 == 0)
@@ -132,7 +132,7 @@ impl Store {
         require_new: bool,
         magic: &[u8; 4],
     ) -> Result<Self> {
-        if network == [0; 32] || owner == [0; 32] {
+        if network == [0; 6] || owner == [0; 32] {
             return Err(Error::Invalid("BAD_AUTHORIZATION_CONTEXT"));
         }
         let options = || {
@@ -178,8 +178,8 @@ impl Store {
         }
         let mut prefix = [0; PREFIX];
         prefix[..4].copy_from_slice(magic);
-        prefix[4..36].copy_from_slice(&network);
-        prefix[36..].copy_from_slice(&owner);
+        prefix[4..10].copy_from_slice(&network);
+        prefix[10..].copy_from_slice(&owner);
         if created {
             let empty = BTreeMap::new();
             file.write_all(&prefix)?;
@@ -311,7 +311,7 @@ impl Store {
     ) -> Result<()> {
         self.check_ticket(&ticket)?;
         ticket.encode()?;
-        if ticket.claims.network != self.prefix[4..36] {
+        if ticket.claims.network != self.prefix[4..10] {
             return Err(Error::Invalid("BAD_TICKET_NETWORK"));
         }
         let id = node_id(&ticket.claims.subject);
@@ -387,7 +387,7 @@ mod tests {
             self.0.path().join("authorization")
         }
         fn open(&self) -> Store {
-            Store::open(&self.path(), [1; 32], [2; 32], true, false).unwrap()
+            Store::open(&self.path(), [1; 6], [2; 32], true, false).unwrap()
         }
     }
     // The store deliberately performs structural checks, not signature verification.
@@ -396,7 +396,7 @@ mod tests {
         public[..8].copy_from_slice(&subject.to_be_bytes());
         Ticket {
             claims: TicketClaims {
-                network: [1; 32],
+                network: [1; 6],
                 subject: public,
                 revision,
                 not_before: 10,
@@ -485,13 +485,13 @@ mod tests {
             let mut bad = original.clone();
             bad[index] ^= 1;
             std::fs::write(temp.path(), bad).unwrap();
-            assert!(Store::open(&temp.path(), [1; 32], [2; 32], false, false).is_err());
+            assert!(Store::open(&temp.path(), [1; 6], [2; 32], false, false).is_err());
         }
         for length in [0, LENGTH - 1, LENGTH + 1] {
             let mut bad = original.clone();
             bad.resize(length, 0);
             std::fs::write(temp.path(), bad).unwrap();
-            assert!(Store::open(&temp.path(), [1; 32], [2; 32], false, false).is_err());
+            assert!(Store::open(&temp.path(), [1; 6], [2; 32], false, false).is_err());
         }
     }
 
@@ -499,24 +499,24 @@ mod tests {
     fn creation_lock_context_permissions_and_symlink_policy() {
         let temp = Temp::new();
         assert!(matches!(
-            Store::open(&temp.path(), [1; 32], [2; 32], false, false),
+            Store::open(&temp.path(), [1; 6], [2; 32], false, false),
             Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
         ));
-        let store = Store::open(&temp.path(), [1; 32], [2; 32], true, true).unwrap();
-        assert!(Store::open(&temp.path(), [1; 32], [2; 32], true, false).is_err());
+        let store = Store::open(&temp.path(), [1; 6], [2; 32], true, true).unwrap();
+        assert!(Store::open(&temp.path(), [1; 6], [2; 32], true, false).is_err());
         assert!(matches!(
-            Store::open(&temp.path(), [1; 32], [2; 32], true, true),
+            Store::open(&temp.path(), [1; 6], [2; 32], true, true),
             Err(Error::Invalid("STATE_PAIR_MISMATCH"))
         ));
         drop(store);
-        assert!(Store::open(&temp.path(), [9; 32], [2; 32], false, false).is_err());
-        assert!(Store::open(&temp.path(), [1; 32], [9; 32], false, false).is_err());
+        assert!(Store::open(&temp.path(), [9; 6], [2; 32], false, false).is_err());
+        assert!(Store::open(&temp.path(), [1; 6], [9; 32], false, false).is_err());
         let link = temp.0.path().join("link");
         std::os::unix::fs::symlink(temp.path(), &link).unwrap();
-        assert!(Store::open(&link, [1; 32], [2; 32], true, false).is_err());
+        assert!(Store::open(&link, [1; 6], [2; 32], true, false).is_err());
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
-            Store::open(&temp.path(), [1; 32], [2; 32], false, false),
+            Store::open(&temp.path(), [1; 6], [2; 32], false, false),
             Err(Error::Invalid("UNSAFE_AUTHORIZATION_STORE"))
         ));
     }

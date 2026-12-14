@@ -9,7 +9,7 @@ const PORT_MASK: u16 = u16::from_be_bytes([wire_stun::MAGIC[0], wire_stun::MAGIC
 
 fn fixture(binds: &[&str]) -> Node {
     let identity = Identity::generate().unwrap();
-    let mut trust = Trust::new([0x11; 32]);
+    let mut trust = Trust::new([0x11; 6]);
     trust.add(identity.public(), true, true);
     let binds: Vec<SocketAddr> = binds.iter().map(|bind| bind.parse().unwrap()).collect();
     Node::bind(identity, trust, &binds).unwrap()

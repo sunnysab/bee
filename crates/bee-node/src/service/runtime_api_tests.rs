@@ -19,7 +19,7 @@ use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
 
 const WALL: u64 = 1003;
 const NOW: u64 = 3500;
-const NET: [u8; 32] = [7; 32];
+const NET: [u8; 6] = [7; 6];
 const KEY: &str = "durable-request-key";
 
 const METHODS: [(&str, bool); 17] = [
@@ -762,7 +762,7 @@ fn verified_ticket_admission_and_authority_issuance_are_separate_and_durable() {
         let wrong = json!({"ticket":encoded,"subject_proof":Hex([0;64])});
         check_error(&root(&mut lab,&mut rpc,"tickets.admit",wrong,Some("wrong-subject-proof")).await,"PERMISSION_DENIED");
         assert!(lab.nodes[0].enrollment.as_ref().unwrap().authorization.entry(&subject.id()).unwrap().is_none());
-        let bytes = decode_base64(&encoded,189).unwrap();
+        let bytes = decode_base64(&encoded, bee_core::membership::TICKET_LEN).unwrap();
         let mut proof_input = b"bee-admin-ticket-admit-v1\0".to_vec();
         proof_input.extend_from_slice(&lab.nodes[0].id());
         proof_input.extend_from_slice(&sha2::Sha256::digest(&bytes));

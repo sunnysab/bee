@@ -2415,7 +2415,7 @@ mod tests {
             .as_secs();
         let address: SocketAddr = "192.0.2.1:4000".parse().unwrap();
         let spec = Spec {
-            network_id: [1; 32],
+            network_id: [1; 6],
             local_node_id: bee_core::identity::node_id(&[7; 32]),
             pins: Some(Pins {
                 source: [2; 32],

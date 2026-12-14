@@ -8,7 +8,7 @@ const WALL: u64 = 1_700_000_000;
 fn fixture(limits: Limits) -> (Node, Identity, UdpSocket) {
     let server = Identity::generate().unwrap();
     let client = Identity::generate().unwrap();
-    let mut trust = Trust::new([0x11; 32]);
+    let mut trust = Trust::new([0x11; 6]);
     trust.add(server.public(), true, true);
     trust.add(client.public(), false, true);
     let node =
@@ -41,7 +41,12 @@ fn echo(node: &Node, client: &Identity, address: SocketAddr, id: PathId) -> Vec<
     let cookie = node
         .session_engine
         .cookies()
-        .retry(node.trust.network, address, id, WALL)
+        .retry(
+            bee_core::SessionScope::Member(node.trust.network).bytes(),
+            address,
+            id,
+            WALL,
+        )
         .unwrap()
         .cookie;
     signal(node, client, id, cookie, handshake.write().unwrap())
@@ -111,7 +116,12 @@ fn wrong_tuple_network_hid_and_expired_cookie_fail_before_signature() {
     let cookie = node
         .session_engine
         .cookies()
-        .retry(node.trust.network, address, [1; 16], WALL)
+        .retry(
+            bee_core::SessionScope::Member(node.trust.network).bytes(),
+            address,
+            [1; 16],
+            WALL,
+        )
         .unwrap()
         .cookie;
     let other = UdpSocket::bind("127.0.0.2:0").unwrap();
@@ -150,7 +160,12 @@ fn valid_cookie_does_not_excuse_bad_signature_or_invalid_noise() {
     let cookie = node
         .session_engine
         .cookies()
-        .retry(node.trust.network, address, [2; 16], WALL)
+        .retry(
+            bee_core::SessionScope::Member(node.trust.network).bytes(),
+            address,
+            [2; 16],
+            WALL,
+        )
         .unwrap()
         .cookie;
     let mut bad_noise = signal(&node, &client, [2; 16], cookie, vec![0; 32]);
@@ -238,12 +253,17 @@ fn cookie_rotation_uses_monotonic_schedule_and_drops_missed_generations() {
     let cookie = node
         .session_engine
         .cookies()
-        .retry(node.trust.network, address, [1; 16], WALL)
+        .retry(
+            bee_core::SessionScope::Member(node.trust.network).bytes(),
+            address,
+            [1; 16],
+            WALL,
+        )
         .unwrap()
         .cookie;
     node.rotate_cookies(60_000).unwrap();
     assert!(node.session_engine.cookies().verify(
-        node.trust.network,
+        bee_core::SessionScope::Member(node.trust.network).bytes(),
         address,
         [1; 16],
         &cookie,
@@ -251,7 +271,7 @@ fn cookie_rotation_uses_monotonic_schedule_and_drops_missed_generations() {
     ));
     node.rotate_cookies(120_000).unwrap();
     assert!(!node.session_engine.cookies().verify(
-        node.trust.network,
+        bee_core::SessionScope::Member(node.trust.network).bytes(),
         address,
         [1; 16],
         &cookie,
@@ -260,12 +280,17 @@ fn cookie_rotation_uses_monotonic_schedule_and_drops_missed_generations() {
     let current = node
         .session_engine
         .cookies()
-        .retry(node.trust.network, address, [1; 16], WALL)
+        .retry(
+            bee_core::SessionScope::Member(node.trust.network).bytes(),
+            address,
+            [1; 16],
+            WALL,
+        )
         .unwrap()
         .cookie;
     node.rotate_cookies(119_000).unwrap();
     assert!(node.session_engine.cookies().verify(
-        node.trust.network,
+        bee_core::SessionScope::Member(node.trust.network).bytes(),
         address,
         [1; 16],
         &current,
@@ -273,7 +298,7 @@ fn cookie_rotation_uses_monotonic_schedule_and_drops_missed_generations() {
     ));
     node.rotate_cookies(240_000).unwrap();
     assert!(!node.session_engine.cookies().verify(
-        node.trust.network,
+        bee_core::SessionScope::Member(node.trust.network).bytes(),
         address,
         [1; 16],
         &current,

@@ -356,9 +356,9 @@ fn enforces_zone_capacity_and_derives_registry_vips() {
     );
     assert_eq!(key, service_namespace_from_name("editor"));
     assert_ne!(key, service_namespace_from_name("editor-2"));
-    let id = service_id([1; 32], &[2; 32], &key);
+    let id = service_id([1; 6], &[2; 32], &key);
     assert_eq!(
-        derive_service_vip([1; 32], &[2; 32], "editor"),
+        derive_service_vip([1; 6], &[2; 32], "editor"),
         ServiceVip {
             ipv4: vip4(&id),
             ipv6: vip6(&id)

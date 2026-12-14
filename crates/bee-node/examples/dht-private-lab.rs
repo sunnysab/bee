@@ -49,7 +49,7 @@ mod lab {
     /// 一条已校验的发布命令。
     struct Publish {
         secret: PathBuf,
-        network: [u8; 32],
+        network: [u8; 6],
         ports: Vec<u16>,
         foreign: bool,
     }
@@ -246,13 +246,13 @@ mod lab {
         object.get(name).ok_or("BAD_COMMAND")
     }
 
-    /// 64 位小写 hex 的 network id；只做形状校验，语义由保护记录自己核对。
-    fn network_id(text: &str) -> Result<[u8; 32]> {
+    /// 12 位小写 hex 的 network id；只做形状校验，语义由保护记录自己核对。
+    fn network_id(text: &str) -> Result<[u8; 6]> {
         let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-        if text.len() != 64 || !text.bytes().all(hex) {
+        if text.len() != 12 || !text.bytes().all(hex) {
             return Err("BAD_COMMAND");
         }
-        let mut network = [0u8; 32];
+        let mut network = [0u8; 6];
         for (index, pair) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let digit = |b| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
             network[index] = digit(pair[0]) * 16 + digit(pair[1]);

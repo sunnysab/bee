@@ -47,20 +47,20 @@ fn has_tamper_margin(wall: u64, long_end: u64) -> bool {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn network(text: &str) -> Result<[u8; 32]> {
+fn network(text: &str) -> Result<[u8; 6]> {
     require(
-        text.len() == 64
+        text.len() == 12
             && text
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "NETWORK_HEX",
     )?;
-    let mut out = [0; 32];
+    let mut out = [0; 6];
     for (i, pair) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let digit = |b| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
         out[i] = digit(pair[0]) * 16 + digit(pair[1]);
     }
-    require(out != [0; 32], "NETWORK_ZERO")?;
+    require(out != [0; 6], "NETWORK_ZERO")?;
     Ok(out)
 }
 fn key_fd(text: &str) -> Result<RawFd> {
@@ -902,14 +902,14 @@ mod tests {
         assert_eq!(key_fd("3"), Ok(3));
         assert_eq!(key_fd("127"), Ok(127));
         for text in [
-            "0".repeat(64),
-            "A".repeat(64),
-            "1".repeat(63),
-            "g".repeat(64),
+            "0".repeat(12),
+            "A".repeat(12),
+            "1".repeat(11),
+            "g".repeat(12),
         ] {
             assert!(network(&text).is_err());
         }
-        assert_eq!(network(&"01".repeat(32)), Ok([1; 32]));
+        assert_eq!(network(&"01".repeat(6)), Ok([1; 6]));
         assert!(arguments(&[]).is_err());
         assert!(arguments(&["key".into(), "3".into(), "extra".into()]).is_err());
         assert!(arguments(&["run".into(), "3".into()]).is_err());

@@ -3,11 +3,13 @@ use super::super::{
     runtime::{decode, hex, keys, number, text},
     *,
 };
+use bee_core::membership::TICKET_LEN;
 use bee_core::service::{
     channel::{GuestVerifier, VerifiedGuestContext},
     grant::{Consent, Grant},
     guest::State as Guests,
 };
+use bee_wire::control::SERVICE_OBJECT_MAX;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -67,14 +69,13 @@ fn addresses(value: &Value) -> Result<(Ipv4Addr, Ipv6Addr)> {
 /// This never makes the returned Grant current; only `Proof::read` can do that.
 pub(super) fn descriptor(
     value: &Value,
-    network: [u8; 32],
+    network: bee_core::NetworkId,
     guest: [u8; 32],
 ) -> Result<(Record, Grant, usize)> {
-    if text(value, "format")? != BUNDLE_FORMAT || decode::<32>(text(value, "network")?)? != network
-    {
+    if text(value, "format")? != BUNDLE_FORMAT || decode::<6>(text(value, "network")?)? != network {
         return Err(bad());
     }
-    let grant = Record::decode(&bytes(text(value, "grant")?, 800)?)?;
+    let grant = Record::decode(&bytes(text(value, "grant")?, SERVICE_OBJECT_MAX)?)?;
     let descriptor = Grant::decode_body(&grant.body, network)?;
     let index = usize::try_from(number(value, "cap_index")?).map_err(|_| bad())?;
     if grant.claims.network != network
@@ -104,7 +105,7 @@ impl Proof {
     /// Network and roots MUST come from protected operator pins, not from this imported bundle.
     pub fn read(
         value: &Value,
-        network: [u8; 32],
+        network: bee_core::NetworkId,
         roots: Vec<[u8; 32]>,
         guest: [u8; 32],
         wall: u64,
@@ -127,7 +128,7 @@ impl Proof {
         let mut members = Members::new(network, roots)?;
         let mut ids = BTreeSet::new();
         for value in list(value, "tickets", MAX_TICKETS)? {
-            let ticket = Ticket::decode(&bytes(value.as_str().ok_or_else(bad)?, 189)?)?;
+            let ticket = Ticket::decode(&bytes(value.as_str().ok_or_else(bad)?, TICKET_LEN)?)?;
             if !ids.insert(node_id(&ticket.claims.subject)) {
                 return Err(bad());
             }
@@ -137,13 +138,13 @@ impl Proof {
         let mut policy_ids = BTreeSet::new();
         for value in list(value, "policies", MAX_POLICIES)? {
             keys(value, &["record", "ticket", "expired", "historical"])?;
-            let record = Record::decode(&bytes(text(value, "record")?, 800)?)?;
+            let record = Record::decode(&bytes(text(value, "record")?, SERVICE_OBJECT_MAX)?)?;
             if record.claims.kind != Kind::Policy || !policy_ids.insert(record.id()?) {
                 return Err(bad());
             }
             rows.push(policy::Snapshot {
                 record,
-                ticket: Ticket::decode(&bytes(text(value, "ticket")?, 189)?)?,
+                ticket: Ticket::decode(&bytes(text(value, "ticket")?, TICKET_LEN)?)?,
                 expired: value
                     .get("expired")
                     .and_then(Value::as_bool)

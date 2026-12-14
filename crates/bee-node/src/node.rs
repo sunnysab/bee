@@ -704,6 +704,11 @@ impl Node {
         self.native_io.transport_policy()
     }
 
+    pub(crate) fn link_cost(&self, peer: NodeId, kind: TransportKind, now: u64) -> u32 {
+        let (rtt, probed) = self.transport_rtt(peer, kind, now);
+        metrics::link_cost(rtt, probed)
+    }
+
     /// The transport policy this Node runs under, as a stable short label.
     pub fn policy_name(&self) -> &'static str {
         self.native_io.policy_name()

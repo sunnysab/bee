@@ -13,13 +13,13 @@ struct Slot {
 }
 #[derive(Clone)]
 pub(super) struct Table {
-    network: [u8; 32],
+    network: [u8; 6],
     entries: BTreeMap<[u8; 16], BTreeMap<[u8; 32], Slot>>,
     wall: u64,
     clock: u64,
 }
 impl Table {
-    pub(super) fn new(network: [u8; 32]) -> Self {
+    pub(super) fn new(network: [u8; 6]) -> Self {
         Self {
             network,
             entries: BTreeMap::new(),
@@ -152,7 +152,7 @@ impl Table {
         )
     }
     pub(super) fn restore(
-        network: [u8; 32],
+        network: [u8; 6],
         rows: Vec<store::Row>,
         m: &Members,
         wall: u64,
@@ -427,7 +427,7 @@ mod tests {
     use super::*;
     use bee_core::{identity::network_id, membership::TicketClaims};
     const WALL: u64 = 1_800_000_000;
-    fn fixture() -> ([u8; 32], Members, Identity, Identity) {
+    fn fixture() -> ([u8; 6], Members, Identity, Identity) {
         let root = Identity::generate().unwrap();
         let a = Identity::generate().unwrap();
         let b = Identity::generate().unwrap();
@@ -469,7 +469,7 @@ mod tests {
             public_bind: false,
         }
     }
-    fn signed(who: &Identity, network: [u8; 32], lease: &Lease, sequence: u64) -> Record {
+    fn signed(who: &Identity, network: [u8; 6], lease: &Lease, sequence: u64) -> Record {
         Record::signed(
             who,
             Claims {

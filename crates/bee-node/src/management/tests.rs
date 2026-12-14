@@ -56,7 +56,7 @@ fn daemon_shutdown_waits_for_an_accepted_management_commit_and_releases_the_stor
         .block_on(lab.nodes[0].shutdown_management())
         .unwrap();
     assert!(lab.nodes[0].management_plane.is_none());
-    let reopened = store::Store::open(&path, [7; 32], owner, public, 1, false).unwrap();
+    let reopened = store::Store::open(&path, [7; 6], owner, public, 1, false).unwrap();
     assert!(reopened.state().unwrap().has_op(&id));
 }
 
@@ -70,7 +70,7 @@ fn reopen_reauthorizes_durable_ipam_when_only_governance_advanced() {
     let root = Identity::generate().unwrap();
     let identity = &lab.nodes[0].identity;
     let owner = identity.id();
-    let network = [7; 32];
+    let network = [7; 6];
     let realm = [1; 16];
     let state_file = lab.dir.join("recovery.state");
     let address_file = lab.dir.join("recovery.state.ipam");
@@ -174,7 +174,7 @@ fn reopen_reauthorizes_durable_ipam_when_only_governance_advanced() {
 #[test]
 fn large_snapshot_catchup_requires_recent_progress() {
     let root = Identity::generate().unwrap();
-    let network = [7; 32];
+    let network = [7; 6];
     let local = State::new(network, root.public(), 1).unwrap();
     let mut advanced = local.clone();
     for seq in 1..=12 {
@@ -227,7 +227,7 @@ fn large_snapshot_catchup_requires_recent_progress() {
         round: 1,
         message: Message::SnapshotManifest {
             id: [11; 32],
-            length: 154,
+            length: 128,
         },
     }
     .encode()
@@ -254,7 +254,7 @@ fn large_snapshot_catchup_requires_recent_progress() {
 #[test]
 fn snapshot_fetch_uses_the_replacement_checkpoint_at_the_same_base() {
     let root = Identity::generate().unwrap();
-    let network = [7; 32];
+    let network = [7; 6];
     let initial = State::new(network, root.public(), 1).unwrap();
     let mut state = initial.clone();
     let operation = op(&root, 1, member([42; 32]), vec![]);
@@ -265,7 +265,7 @@ fn snapshot_fetch_uses_the_replacement_checkpoint_at_the_same_base() {
     // Build another valid signed fixture with the same base and length but different
     // material (head wall time). Caching by base and length would reuse the first ID.
     let mut second = first.clone();
-    second[90..98].copy_from_slice(&(WALL + 1).to_be_bytes());
+    second[64..72].copy_from_slice(&(WALL + 1).to_be_bytes());
     let signature_at = second.len() - 64;
     let mut input = b"mesh-config-snapshot-v1\0".to_vec();
     input.extend_from_slice(&second[..signature_at]);
@@ -301,7 +301,7 @@ pub(super) fn op(root: &Identity, seq: u64, action: Action, parents: Vec<OpId>) 
     Op::signed(
         root,
         Claims {
-            network: [7; 32],
+            network: [7; 6],
             epoch: 1,
             author_seq: seq,
             issued: WALL,
@@ -579,7 +579,7 @@ fn committed_removal_still_allows_revocation_ticket_to_reach_other_members() {
     );
     let ticket = bee_core::membership::Ticket::sign(
         bee_core::membership::TicketClaims {
-            network: [7; 32],
+            network: [7; 6],
             subject: public,
             revision: 2,
             not_before: WALL,
@@ -1061,7 +1061,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
             now,
         ))
         .unwrap();
-    let guest_id = guest_id([7; 32], &guest.public());
+    let guest_id = guest_id([7; 6], &guest.public());
     let mut capabilities = Vec::new();
     for resource in resources {
         let head = crate::runtime::handle()
@@ -1173,7 +1173,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
             .is_none()
     );
     assert!(!lab.nodes[0].trust.members.contains_key(&guest.id()));
-    let proof = ipam::guest_proof([7; 32], grant, 0).unwrap();
+    let proof = ipam::guest_proof([7; 6], grant, 0).unwrap();
     let stale = lab.nodes[0]
         .management_plane
         .as_ref()
@@ -1355,7 +1355,7 @@ fn root_plane(lab: &Lab, root: Identity, name: &str) -> (Plane, PathBuf) {
             realm: [1; 16],
             initialize: true,
         },
-        [7; 32],
+        [7; 6],
         lab.nodes[0].id(),
         Some(root),
         WALL,
@@ -1421,7 +1421,7 @@ fn local_root_capacity_refusal_persists_the_latch() {
         Some(Termination::Capacity(CapacityKind::Table("pools")))
     );
     drop(plane);
-    let reopened = store::Store::open(&path, [7; 32], lab.nodes[0].id(), public, 1, false).unwrap();
+    let reopened = store::Store::open(&path, [7; 6], lab.nodes[0].id(), public, 1, false).unwrap();
     let durable = reopened.state().unwrap();
     assert!(durable.is_unavailable(), "the latch must reach the disk");
     assert_eq!(
@@ -1460,7 +1460,7 @@ fn local_root_accept_latch_is_persisted() {
     drain_persist(&mut plane);
     assert!(plane.state.is_unavailable());
     drop(plane);
-    let reopened = store::Store::open(&path, [7; 32], lab.nodes[0].id(), public, 1, false).unwrap();
+    let reopened = store::Store::open(&path, [7; 6], lab.nodes[0].id(), public, 1, false).unwrap();
     assert_eq!(
         reopened.state().unwrap().termination(),
         Some(Termination::Fork),
@@ -1480,7 +1480,7 @@ fn pending_proposals_survive_missing_peers_and_are_retried_without_a_signer() {
             realm: [1; 16],
             initialize: true,
         },
-        [7; 32],
+        [7; 6],
         lab.nodes[0].id(),
         None,
         WALL,
@@ -1542,7 +1542,7 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
     let own = lab.nodes[0].id();
     let peer = lab.nodes[1].id();
     let relay = lab.nodes[2].id();
-    let mut state = State::new([7; 32], root.public(), 1).unwrap();
+    let mut state = State::new([7; 6], root.public(), 1).unwrap();
     for (i, action) in [
         member(own),
         member(peer),
@@ -1569,7 +1569,7 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
             .unwrap();
         state.accept(commit).unwrap();
     }
-    let mut addresses = bee_core::ipam::State::new([7; 32], own, [1; 16]).unwrap();
+    let mut addresses = bee_core::ipam::State::new([7; 6], own, [1; 16]).unwrap();
     addresses.tick(&state, WALL, 0).unwrap();
     addresses.tick(&state, WALL, 2000).unwrap();
     let ready = Arc::new(AtomicBool::new(true));
@@ -1587,7 +1587,7 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
         simulated_clock: false,
     });
     let received = || crate::Received {
-        scope: bee_core::SessionScope::Member([7; 32]),
+        scope: bee_core::SessionScope::Member([7; 6]),
         socket: 0,
         // The previous hop has no ACL here: B must authorize the original source instead.
         ingress: relay,

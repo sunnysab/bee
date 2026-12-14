@@ -456,11 +456,11 @@ fn rb06_context_isolation() {
 
     // (2) A genuine signature under the wrong Network is refused before any Ed25519 work.
     let wrong_network = drops(&nodes[1], "UNVERIFIED_CONTROL_DENIED");
-    let foreign = sign_as(&mut nodes[0], [0x5a; 32], relay, &echo, now);
+    let foreign = sign_as(&mut nodes[0], [0x5a; 6], relay, &echo, now);
     let decoded = bee_wire::envelope::SignedFrame::decode(&foreign, bee_core::control::UDP_MAX)
         .expect("framed control");
     assert!(
-        decoded.network != &nodes[1].trust.network,
+        *decoded.network != bee_core::SessionScope::Member(nodes[1].trust.network).bytes(),
         "the signed frame really claims another Network"
     );
     nodes[0].transports.sockets[0]

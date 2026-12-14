@@ -62,16 +62,16 @@ mod tests {
     #[test]
     fn restart_preserves_sequence_and_missing_journal_never_reinitializes() {
         let directory = TempDir::new("bee-android-sequence");
-        let mut journal = open(directory.path(), [1; 32], [2; 32], true).unwrap();
+        let mut journal = open(directory.path(), [1; 6], [2; 32], true).unwrap();
         assert_eq!(journal.reserve(5).unwrap(), 1..6);
         drop(journal);
-        let mut journal = open(directory.path(), [1; 32], [2; 32], true).unwrap();
+        let mut journal = open(directory.path(), [1; 6], [2; 32], true).unwrap();
         assert_eq!(journal.reserve(5).unwrap(), 6..11);
         drop(journal);
         std::fs::remove_file(directory.path().join("android.sequence")).unwrap();
         for _ in 0..2 {
             assert!(matches!(
-                open(directory.path(), [1; 32], [2; 32], true),
+                open(directory.path(), [1; 6], [2; 32], true),
                 Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
             ));
             assert!(!directory.path().join("android.sequence").exists());
@@ -82,11 +82,11 @@ mod tests {
     fn marker_without_journal_fails_closed_after_interrupted_initialization() {
         let directory = TempDir::new("bee-android-sequence");
         assert!(matches!(
-            open(directory.path(), [1; 32], [2; 32], false),
+            open(directory.path(), [1; 6], [2; 32], false),
             Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
         ));
         assert!(matches!(
-            open(directory.path(), [1; 32], [2; 32], true),
+            open(directory.path(), [1; 6], [2; 32], true),
             Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
         ));
     }

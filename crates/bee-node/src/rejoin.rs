@@ -16,8 +16,8 @@ pub use persist::Published;
 #[cfg(test)]
 mod tests;
 
-pub const REQUEST_LEN: usize = 222;
-pub const PROOF_LEN: usize = 374;
+pub const REQUEST_LEN: usize = 196;
+pub const PROOF_LEN: usize = 348;
 const REQUEST_PREFIX: usize = REQUEST_LEN - 64;
 const PROOF_PREFIX: usize = PROOF_LEN - 64;
 const BUNDLE_PREFIX: usize = 6 + PROOF_LEN + TICKET_LEN + 4;
@@ -39,7 +39,7 @@ pub struct Context {
 
 impl Context {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.network == [0; 32]
+        if self.network == [0; 6]
             || self.governance_public == [0; 32]
             || self.epoch == 0
             || self.realm == [0; 16]
@@ -211,7 +211,7 @@ pub(crate) struct Request {
 
 impl Request {
     fn validate(&self) -> Result<()> {
-        if self.network == [0; 32]
+        if self.network == [0; 6]
             || self.epoch == 0
             || self.old_node == [0; 32]
             || self.new_public == [0; 32]
@@ -224,12 +224,12 @@ impl Request {
 
     fn write_prefix(&self, out: &mut [u8]) {
         out[4..6].copy_from_slice(&1u16.to_be_bytes());
-        out[6..38].copy_from_slice(&self.network);
-        out[38..46].copy_from_slice(&self.epoch.to_be_bytes());
-        out[46..62].copy_from_slice(&self.realm);
-        out[62..94].copy_from_slice(&self.old_node);
-        out[94..126].copy_from_slice(&self.new_public);
-        out[126..158].copy_from_slice(&self.nonce);
+        out[6..12].copy_from_slice(&self.network);
+        out[12..20].copy_from_slice(&self.epoch.to_be_bytes());
+        out[20..36].copy_from_slice(&self.realm);
+        out[36..68].copy_from_slice(&self.old_node);
+        out[68..100].copy_from_slice(&self.new_public);
+        out[100..132].copy_from_slice(&self.nonce);
     }
 
     fn read_prefix(bytes: &[u8]) -> Result<Self> {
@@ -237,12 +237,12 @@ impl Request {
             return Err(Error::Invalid("REJOIN_BAD_PROOF"));
         }
         let request = Self {
-            network: bytes[6..38].try_into().expect("fixed request prefix"),
-            epoch: u64::from_be_bytes(bytes[38..46].try_into().expect("fixed request prefix")),
-            realm: bytes[46..62].try_into().expect("fixed request prefix"),
-            old_node: bytes[62..94].try_into().expect("fixed request prefix"),
-            new_public: bytes[94..126].try_into().expect("fixed request prefix"),
-            nonce: bytes[126..158].try_into().expect("fixed request prefix"),
+            network: bytes[6..12].try_into().expect("fixed request prefix"),
+            epoch: u64::from_be_bytes(bytes[12..20].try_into().expect("fixed request prefix")),
+            realm: bytes[20..36].try_into().expect("fixed request prefix"),
+            old_node: bytes[36..68].try_into().expect("fixed request prefix"),
+            new_public: bytes[68..100].try_into().expect("fixed request prefix"),
+            nonce: bytes[100..132].try_into().expect("fixed request prefix"),
         };
         request.validate()?;
         Ok(request)
@@ -322,15 +322,15 @@ impl Proof {
         )?;
         let proof = Self {
             request,
-            ticket_hash: bytes[158..190].try_into().expect("fixed proof length"),
-            snapshot_hash: bytes[190..222].try_into().expect("fixed proof length"),
+            ticket_hash: bytes[132..164].try_into().expect("fixed proof length"),
+            snapshot_hash: bytes[164..196].try_into().expect("fixed proof length"),
             head: (
-                u64::from_be_bytes(bytes[222..230].try_into().expect("fixed proof length")),
-                bytes[230..262].try_into().expect("fixed proof length"),
+                u64::from_be_bytes(bytes[196..204].try_into().expect("fixed proof length")),
+                bytes[204..236].try_into().expect("fixed proof length"),
             ),
-            digest: bytes[262..294].try_into().expect("fixed proof length"),
-            issued: u64::from_be_bytes(bytes[294..302].try_into().expect("fixed proof length")),
-            expires: u64::from_be_bytes(bytes[302..310].try_into().expect("fixed proof length")),
+            digest: bytes[236..268].try_into().expect("fixed proof length"),
+            issued: u64::from_be_bytes(bytes[268..276].try_into().expect("fixed proof length")),
+            expires: u64::from_be_bytes(bytes[276..284].try_into().expect("fixed proof length")),
         };
         proof.validate()?;
         Ok(proof)
@@ -341,13 +341,13 @@ impl Proof {
         let mut out = [0; PROOF_LEN];
         out[..4].copy_from_slice(b"RJNP");
         self.request.write_prefix(&mut out);
-        out[158..190].copy_from_slice(&self.ticket_hash);
-        out[190..222].copy_from_slice(&self.snapshot_hash);
-        out[222..230].copy_from_slice(&self.head.0.to_be_bytes());
-        out[230..262].copy_from_slice(&self.head.1);
-        out[262..294].copy_from_slice(&self.digest);
-        out[294..302].copy_from_slice(&self.issued.to_be_bytes());
-        out[302..310].copy_from_slice(&self.expires.to_be_bytes());
+        out[132..164].copy_from_slice(&self.ticket_hash);
+        out[164..196].copy_from_slice(&self.snapshot_hash);
+        out[196..204].copy_from_slice(&self.head.0.to_be_bytes());
+        out[204..236].copy_from_slice(&self.head.1);
+        out[236..268].copy_from_slice(&self.digest);
+        out[268..276].copy_from_slice(&self.issued.to_be_bytes());
+        out[276..284].copy_from_slice(&self.expires.to_be_bytes());
         let signature = root.sign(&signature_input(PROOF_DOMAIN, &out[..PROOF_PREFIX]));
         out[PROOF_PREFIX..].copy_from_slice(&signature);
         Ok(out)
@@ -412,7 +412,7 @@ mod codec_tests {
 
     fn session(root: &Identity) -> Session {
         Session::begin(Context {
-            network: [1; 32],
+            network: [1; 6],
             governance_public: root.public(),
             epoch: 1,
             realm: [2; 16],
@@ -430,7 +430,7 @@ mod codec_tests {
         assert_eq!(encoded.len(), REQUEST_LEN);
         let decoded = Request::decode(encoded).unwrap();
         assert_eq!(decoded.new_public, session.identity.public());
-        for offset in [6, 46, 62, 94, 126, REQUEST_LEN - 1] {
+        for offset in [6, 20, 36, 68, 100, REQUEST_LEN - 1] {
             let mut changed = *encoded;
             changed[offset] ^= 1;
             assert!(Request::decode(&changed).is_err());
@@ -464,7 +464,7 @@ mod codec_tests {
         assert!(decoded.check_time(160).is_err());
         assert!(Proof::decode(&encoded, other.public()).is_err());
         let mut changed = encoded;
-        changed[158] ^= 1;
+        changed[REQUEST_PREFIX] ^= 1;
         assert!(Proof::decode(&changed, root.public()).is_err());
         assert!(Proof::decode(&encoded[..PROOF_LEN - 1], root.public()).is_err());
         let mut trailing = encoded.to_vec();

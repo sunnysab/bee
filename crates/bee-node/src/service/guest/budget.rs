@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PREFIX: usize = 4 + 2 + 32 + 32;
+const PREFIX: usize = 4 + 2 + 6 + 32;
 const CAPACITY: usize = 1024;
 const ROW: usize = 49;
 const TOMBSTONES: usize = 4096;
@@ -86,12 +86,12 @@ impl Drop for Ledger {
     }
 }
 
-fn encode_prefix(schema: u16, network: [u8; 32], owner: [u8; 32]) -> [u8; PREFIX] {
+fn encode_prefix(schema: u16, network: [u8; 6], owner: [u8; 32]) -> [u8; PREFIX] {
     let mut prefix = [0; PREFIX];
     prefix[..4].copy_from_slice(MAGIC);
     prefix[4..6].copy_from_slice(&schema.to_be_bytes());
-    prefix[6..38].copy_from_slice(&network);
-    prefix[38..].copy_from_slice(&owner);
+    prefix[6..12].copy_from_slice(&network);
+    prefix[12..].copy_from_slice(&owner);
     prefix
 }
 
@@ -299,11 +299,11 @@ impl Ledger {
     /// A complete v1 pair upgrades only after both slots validate under the exclusive lock.
     pub(crate) fn open(
         path: &Path,
-        network: [u8; 32],
+        network: [u8; 6],
         owner: [u8; 32],
         initialize: bool,
     ) -> Result<Self> {
-        if network == [0; 32] || owner == [0; 32] {
+        if network == [0; 6] || owner == [0; 32] {
             return Err(Error::Invalid("BAD_GUEST_BUDGET_CONTEXT"));
         }
         let file = match Self::file_options().create_new(initialize).open(path) {
@@ -684,7 +684,7 @@ mod tests {
     use crate::test_support::TempDir;
     use std::{os::unix::fs::symlink, path::PathBuf};
 
-    const NET: [u8; 32] = [7; 32];
+    const NET: [u8; 6] = [7; 6];
     const OWNER: [u8; 32] = [3; 32];
     const GRANT: [u8; 32] = [9; 32];
 
@@ -770,7 +770,7 @@ mod tests {
 
     #[test]
     fn reservations_credit_and_crash_burn() {
-        assert_eq!(LENGTH, 362_654);
+        assert_eq!(LENGTH, 362_628);
         let temp = Temp::new();
         let mut ledger = temp.open(true).unwrap();
         ledger.charge(GRANT, 0, 2 * CHUNK, 1280).unwrap();
@@ -825,13 +825,13 @@ mod tests {
     fn explicit_initialization_context_permissions_and_lock() {
         let temp = Temp::new();
         assert!(temp.open(false).is_err());
-        assert!(Ledger::open(&temp.path(), [0; 32], OWNER, true).is_err());
+        assert!(Ledger::open(&temp.path(), [0; 6], OWNER, true).is_err());
         assert!(Ledger::open(&temp.path(), NET, [0; 32], true).is_err());
         let ledger = temp.open(true).unwrap();
         assert!(temp.open(true).is_err());
         assert!(temp.open(false).is_err());
         drop(ledger);
-        assert!(Ledger::open(&temp.path(), [8; 32], OWNER, false).is_err());
+        assert!(Ledger::open(&temp.path(), [8; 6], OWNER, false).is_err());
         assert!(Ledger::open(&temp.path(), NET, [8; 32], false).is_err());
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(temp.open(false).is_err());

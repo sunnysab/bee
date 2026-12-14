@@ -79,7 +79,7 @@ fn a_wildcard_listener_is_refused_before_any_socket_exists() {
     // not such a refusal: it asks the OS to pick a free port on the named local address.
     for address in ["0.0.0.0:0", "[::]:0", "224.0.0.1:9000", "0.0.0.0:47817"] {
         let identity = Identity::generate().unwrap();
-        let mut trust = Trust::new([1; 32]);
+        let mut trust = Trust::new([1; 6]);
         trust.add(identity.public(), true, true);
         assert!(
             matches!(
@@ -108,7 +108,7 @@ fn a_wildcard_listener_is_refused_before_any_socket_exists() {
     // A real bind of a loopback tuple does succeed, which is the case a Node can actually use.
     // Port 0 asks the OS to choose, so it is admitted as an address shape rather than a target.
     let identity = Identity::generate().unwrap();
-    let mut trust = Trust::new([1; 32]);
+    let mut trust = Trust::new([1; 6]);
     trust.add(identity.public(), true, true);
     assert!(
         Node::bind_with_limits(
@@ -183,7 +183,7 @@ fn a_direct_datagram_over_the_byte_rate_is_dropped_instead_of_ending_the_poll() 
     // `POLICY_RATE_LIMIT` on the receive path. That refusal is one drop: the daemon loop keeps
     // running, exactly as a permit-backed Node does for `NATIVE_RATE_LIMIT`.
     let identity = Identity::generate().unwrap();
-    let mut trust = Trust::new([2; 32]);
+    let mut trust = Trust::new([2; 6]);
     trust.add(identity.public(), true, true);
     let policy = DirectPolicy::new(bee_core::policy::Limits {
         max_bytes_per_second: 1,
@@ -355,7 +355,7 @@ fn authenticated_udp_exceeds_one_default_bucket_without_spending_it() {
 fn initial_ack_output_exhaustion_keeps_a_retriable_signed_response() {
     let server = Identity::generate().unwrap();
     let client = Identity::generate().unwrap();
-    let mut trust = Trust::new([1; 32]);
+    let mut trust = Trust::new([1; 6]);
     trust.add(server.public(), true, true);
     trust.add(client.public(), false, true);
     let mut node = Node::bind(server, trust, &["127.0.0.1:0".parse().unwrap()]).unwrap();
@@ -375,7 +375,12 @@ fn initial_ack_output_exhaustion_keeps_a_retriable_signed_response() {
     let cookie = node
         .session_engine
         .cookies()
-        .retry(node.trust.network, address, hid, WALL)
+        .retry(
+            bee_core::SessionScope::Member(node.trust.network).bytes(),
+            address,
+            hid,
+            WALL,
+        )
         .unwrap()
         .cookie;
     let payload = Payload::Signal {
@@ -464,7 +469,7 @@ fn member_revocation_purges_signed_transit_control_and_cached_replies() {
 fn multi_socket_pair(server_multi: bool) -> (Node, Node) {
     let a = Identity::generate().unwrap();
     let b = Identity::generate().unwrap();
-    let mut trust = Trust::new([3; 32]);
+    let mut trust = Trust::new([3; 6]);
     trust.add(a.public(), true, true);
     trust.add(b.public(), true, true);
     let one = ["127.0.0.1:0".parse().unwrap()];

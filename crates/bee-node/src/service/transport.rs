@@ -1009,7 +1009,7 @@ fn mapping_udp(node: &Node, peer: NodeId, local: SocketAddr, now: u64) -> Result
 
 fn hint(node: &Node, frame: &[u8]) -> Result<NodeId> {
     let parsed = bee_wire::envelope::SignedFrame::decode(frame, STREAM_MAX)?;
-    if parsed.network != &node.trust.network
+    if parsed.network != &bee_core::SessionScope::Member(node.trust.network).bytes()
         || parsed.recipient != &node.id()
         || !matches!(
             Payload::decode(parsed.header.message_type, parsed.payload)?,

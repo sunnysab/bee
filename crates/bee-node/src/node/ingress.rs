@@ -135,7 +135,7 @@ impl Node {
             && self.enrollment.is_some()
             && validated
             && bee_wire::envelope::SignedFrame::decode(bytes, control_limit).is_ok_and(|frame| {
-                frame.network == &self.trust.network
+                frame.network == &bee_core::SessionScope::Member(self.trust.network).bytes()
                     && frame.recipient == &self.id()
                     && frame.header.message_type == 1
                     && matches!(
@@ -321,7 +321,9 @@ impl Node {
                 return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
             }
             let parsed = bee_wire::envelope::SignedFrame::decode(bytes, control_limit)?;
-            if parsed.network != &self.trust.network || parsed.recipient != &self.id() {
+            if parsed.network != &bee_core::SessionScope::Member(self.trust.network).bytes()
+                || parsed.recipient != &self.id()
+            {
                 return Err(Error::Invalid("UNVERIFIED_CONTROL_DENIED"));
             }
             if parsed.header.message_type != 1 {
@@ -394,7 +396,12 @@ impl Node {
                         let retry = self
                             .session_engine
                             .cookies()
-                            .retry(self.trust.network, address, id, wall)?
+                            .retry(
+                                bee_core::SessionScope::Member(self.trust.network).bytes(),
+                                address,
+                                id,
+                                wall,
+                            )?
                             .encode()?;
                         // One reply per received datagram, never queued/retransmitted. Summing this
                         // inequality preserves the per-source <=3x bound without spoofable credits.
@@ -432,7 +439,7 @@ impl Node {
                         return Ok(());
                     }
                     if !self.session_engine.cookies().verify(
-                        self.trust.network,
+                        bee_core::SessionScope::Member(self.trust.network).bytes(),
                         address,
                         id,
                         &cookie,
@@ -458,7 +465,7 @@ impl Node {
         match kind {
             FrameKind::Control => {
                 let parsed = bee_wire::envelope::SignedFrame::decode(bytes, control_limit)?;
-                if parsed.network != &self.trust.network {
+                if parsed.network != &bee_core::SessionScope::Member(self.trust.network).bytes() {
                     return Err(Error::Invalid("NETWORK_DENIED"));
                 }
                 #[cfg(target_os = "linux")]

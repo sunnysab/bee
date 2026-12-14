@@ -41,22 +41,9 @@ pub(super) fn keys(v: &Value, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 pub(super) fn decode<const N: usize>(v: &str) -> Result<[u8; N]> {
-    if v.len() != N * 2
-        || !v
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(bad());
-    }
-    let mut out = [0; N];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&v[i * 2..i * 2 + 2], 16).map_err(|_| bad())?;
-    }
-    Ok(out)
+    crate::management_rpc::decode(v).map_err(|_| bad())
 }
-pub(super) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+pub(super) use crate::management_rpc::hex;
 pub(super) fn wall() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1611,6 +1598,10 @@ async fn serve_config(
             )?;
             links.push(crate::peering::DynamicLinkConfig {
                 local_grant: spec.grant,
+                transit_grants: spec.transit_grants,
+                local_declaration: spec.renewal.as_ref().map(|(_, delegation, _)| {
+                    std::sync::Arc::new(delegation.declaration.clone())
+                }),
                 trust,
                 endpoints: spec.endpoints,
                 export_prefixes: spec.export_prefixes,
@@ -2182,7 +2173,7 @@ mod tests {
         *,
     };
     use crate::{fs::read_protected as protected, identity};
-    use bee_core::membership::TicketClaims;
+    use bee_core::membership::{TICKET_LEN, TicketClaims};
     use std::path::PathBuf;
 
     #[test]
@@ -2504,7 +2495,7 @@ mod tests {
         nodes[0].native_io.native = None;
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
             let network = node.trust.network;
-            node.trust.network = [0; 32];
+            node.trust.network = [0; 6];
             assert!(matches!(
                 exposure_proxy(node, &plan),
                 Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"))
@@ -2545,7 +2536,10 @@ mod tests {
         std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
         let file = dir.0.join("ticket");
         write_protected(&file, b"protected test data");
-        assert_eq!(protected(&file, 189).unwrap(), b"protected test data");
+        assert_eq!(
+            protected(&file, TICKET_LEN).unwrap(),
+            b"protected test data"
+        );
         let fifo = dir.0.join("fifo");
         let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: name is a live NUL-terminated path inside the test-owned directory.
@@ -2553,11 +2547,14 @@ mod tests {
         std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
         let started = Instant::now();
         assert!(matches!(
-            protected(&fifo, 189),
+            protected(&fifo, TICKET_LEN),
             Err(Error::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))
         ));
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(protected(&file, 189).unwrap(), b"protected test data");
+        assert_eq!(
+            protected(&file, TICKET_LEN).unwrap(),
+            b"protected test data"
+        );
     }
     fn member_peering_fixture(dir: &Dir) -> (Value, Value) {
         let local = identity::create(&dir.0.join("node.id")).unwrap();
@@ -2567,7 +2564,7 @@ mod tests {
         let now = wall().unwrap();
         let ticket = Ticket::sign(
             TicketClaims {
-                network: [7; 32],
+                network: [7; 6],
                 subject: local.public(),
                 revision: 1,
                 not_before: now.saturating_sub(1),
@@ -2590,7 +2587,7 @@ mod tests {
         });
         let mapping = json!({
             "local_gateway": hex(&local.id()), "remote_gateway": hex(&remote_gateway.id()),
-            "remote_network": hex(&[8; 32]), "remote_authority": hex(&remote_root.public()),
+            "remote_network": hex(&[8; 6]), "remote_authority": hex(&remote_root.public()),
             "endpoints": ["127.0.0.2:51820"],
             "export_prefixes": ["10.2.0.0/24"], "import_prefixes": ["10.1.0.0/24"],
         });
@@ -2672,8 +2669,8 @@ mod tests {
         let remote_gateway = decode(mapping["remote_gateway"].as_str().unwrap()).unwrap();
         let local_root = decode(config["roots"][0].as_str().unwrap()).unwrap();
         let peer_trust = bee_core::peering::PeeringTrust::new(
-            ([8; 32], remote_gateway),
-            ([7; 32], local_gateway),
+            ([8; 6], remote_gateway),
+            ([7; 6], local_gateway),
             local_root,
         )
         .unwrap();
@@ -2704,7 +2701,7 @@ mod tests {
         ));
         assert_eq!(
             signal.ticket().encode().unwrap(),
-            protected(&dir.0.join("node.ticket"), 189).unwrap()
+            protected(&dir.0.join("node.ticket"), TICKET_LEN).unwrap()
         );
     }
 
@@ -2768,7 +2765,7 @@ mod tests {
         let now = wall().unwrap();
         let ticket = Ticket::sign(
             TicketClaims {
-                network: [7; 32],
+                network: [7; 6],
                 subject: local.public(),
                 revision: 1,
                 not_before: now.saturating_sub(1),
@@ -2831,7 +2828,7 @@ mod tests {
         let now = wall().unwrap();
         let ticket = Ticket::sign(
             TicketClaims {
-                network: [7; 32],
+                network: [7; 6],
                 subject: local.public(),
                 revision: 1,
                 not_before: now.saturating_sub(1),
@@ -2884,7 +2881,7 @@ mod tests {
 
         // 二、只有 pristine 序号日志：仍需拒绝，且不补造授权 floor、不预留序号。
         drop(
-            crate::journal::Journal::open_member(&sequence, [7; 32], local.id(), true, &management)
+            crate::journal::Journal::open_member(&sequence, [7; 6], local.id(), true, &management)
                 .unwrap(),
         );
         let pristine = std::fs::read(&sequence).unwrap();
@@ -3030,7 +3027,7 @@ mod tests {
         let initial = wall().unwrap();
         let ticket = Ticket::sign(
             TicketClaims {
-                network: [7; 32],
+                network: [7; 6],
                 subject: local.public(),
                 revision: 1,
                 not_before: initial.saturating_sub(1),

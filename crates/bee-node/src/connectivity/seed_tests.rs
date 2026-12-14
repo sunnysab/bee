@@ -129,7 +129,7 @@ fn protected_seed_files_reject_context_corruption_duplicates_and_unsafe_files() 
     let owner = node.id();
     let path = seed_file(&scratch, &node, std::slice::from_ref(&ticket))?;
     let bytes = std::fs::read(&path)?;
-    assert_eq!(bytes.len(), 69 + TICKET_LEN + 32);
+    assert_eq!(bytes.len(), 43 + TICKET_LEN + 32);
     assert_eq!(
         std::fs::metadata(&path)?.permissions().mode() & 0o7777,
         0o600
@@ -138,7 +138,7 @@ fn protected_seed_files_reject_context_corruption_duplicates_and_unsafe_files() 
     assert!(DiscoverySeeds::load(&path, network, owner).is_err());
     assert!(DiscoverySeeds::create(&path, network, owner, std::slice::from_ref(&ticket)).is_err());
     drop(loaded);
-    assert!(DiscoverySeeds::load(&path, [8; 32], owner).is_err());
+    assert!(DiscoverySeeds::load(&path, [8; 6], owner).is_err());
     assert!(DiscoverySeeds::load(&path, network, [8; 32]).is_err());
     let missing = scratch.0.join("missing");
     assert!(DiscoverySeeds::load(&missing, network, owner).is_err());
@@ -151,7 +151,7 @@ fn protected_seed_files_reject_context_corruption_duplicates_and_unsafe_files() 
             .is_err()
     );
     let mut foreign = ticket.claims.clone();
-    foreign.network = [8; 32];
+    foreign.network = [8; 6];
     assert!(
         DiscoverySeeds::create(&missing, network, owner, &[Ticket::sign(foreign, &root)?]).is_err()
     );
@@ -163,9 +163,9 @@ fn protected_seed_files_reject_context_corruption_duplicates_and_unsafe_files() 
     }
     let full = scratch.0.join("four");
     drop(DiscoverySeeds::create(&full, network, owner, &four)?);
-    assert_eq!(std::fs::metadata(&full)?.len(), 857);
+    assert_eq!(std::fs::metadata(&full)?.len(), 727);
     assert!(DiscoverySeeds::load(&full, network, owner).is_ok());
-    for offset in [0, 4, 36, 68, 69, bytes.len() - 1] {
+    for offset in [0, 4, 10, 42, 43, bytes.len() - 1] {
         let mut bad = bytes.clone();
         bad[offset] ^= 1;
         std::fs::write(&path, bad)?;
@@ -174,14 +174,14 @@ fn protected_seed_files_reject_context_corruption_duplicates_and_unsafe_files() 
     for bad in [
         bytes[..bytes.len() - 1].to_vec(),
         [bytes.clone(), vec![0]].concat(),
-        vec![0; 858],
+        vec![0; 728],
     ] {
         std::fs::write(&path, bad)?;
         assert!(DiscoverySeeds::load(&path, network, owner).is_err());
     }
     // Even with a valid checksum, a duplicated subject is rejected during structural loading.
     let mut duplicate = bytes[..bytes.len() - 32].to_vec();
-    duplicate[68] = 2;
+    duplicate[42] = 2;
     duplicate.extend_from_slice(&ticket.encode()?);
     let mut hash = sha2::Sha256::new();
     hash.update(b"mesh-discovery-seeds-v1\0");
@@ -549,7 +549,7 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     let configured = nodes[0].transports.neighbors[&relay_id].configured.clone();
     let file = seed_file(&scratch, &nodes[0], &[tickets[1].clone()])?;
     let mut bytes = std::fs::read(&file)?;
-    bytes[69] ^= 1;
+    bytes[43] ^= 1;
     std::fs::write(&file, bytes)?;
     assert!(DiscoverySeeds::load(&file, nodes[0].trust.network, a_id).is_err());
     assert!(!nodes[0].discovery_enabled());
@@ -671,13 +671,13 @@ fn one_discovery_key_shared_by_two_memberships_authorizes_neither_side() -> Resu
     let (files_one, files_two) = (Scratch::new()?, Scratch::new()?);
     let (authority_one, authority_two) = (Identity::generate()?, Identity::generate()?);
     // The raw NetworkId is a value, not an authorization proof: both deployments claim it.
-    let network: NetworkId = [0x42; 32];
+    let network: NetworkId = [0x42; 6];
     let (a, _) = member_of_network(&authority_one, network, &files_one, "a")?;
     let (b, _) = member_of_network(&authority_two, network, &files_two, "b")?;
     let (a_id, b_id) = (a.id(), b.id());
     // One secret record copied between hosts plus the same NetworkId is exactly one 20-byte key.
     let key = protected_key(&files_one, network)?;
-    assert_eq!(std::fs::copy(files_one.record(), files_two.record())?, 100);
+    assert_eq!(std::fs::copy(files_one.record(), files_two.record())?, 74);
     std::fs::set_permissions(files_two.record(), std::fs::Permissions::from_mode(0o600))?;
     let shared = *DiscoverySecret::load(&files_two.record(), network)?
         .current()?

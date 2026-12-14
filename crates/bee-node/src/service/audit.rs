@@ -206,7 +206,7 @@ pub(super) enum Reason {
 #[serde(deny_unknown_fields)]
 struct SegmentContext {
     v: u8,
-    network: [u8; 32],
+    network: [u8; 6],
     node: [u8; 32],
     segment: usize,
     previous_seq: u64,
@@ -254,7 +254,7 @@ pub(super) struct Audit {
     /// 保持锁文件描述符存活，实例销毁时内核释放锁。
     _lock: File,
     dir: File,
-    network: [u8; 32],
+    network: [u8; 6],
     node: [u8; 32],
     segment: usize,
     rotate_segments: Option<usize>,
@@ -275,7 +275,7 @@ impl Audit {
     pub fn open(
         parent: &Path,
         directory_name: &OsStr,
-        network: [u8; 32],
+        network: [u8; 6],
         node: [u8; 32],
         rotate_segments: Option<usize>,
     ) -> Result<Self> {

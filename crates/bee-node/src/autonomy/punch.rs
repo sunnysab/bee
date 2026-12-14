@@ -589,7 +589,9 @@ impl Node {
             add(next);
         }
         for next in enrollment.autonomy.seeds.keys().copied() {
-            if next != peer && live.contains(&next) && self.trust.member(&next).is_ok_and(|m| m.relay)
+            if next != peer
+                && live.contains(&next)
+                && self.trust.member(&next).is_ok_and(|m| m.relay)
             {
                 add(next);
             }
@@ -1784,7 +1786,7 @@ impl Node {
         let mut stage = "round";
         let result = self.punch_direct(endpoint, bytes, &payload, wall, now, &mut stage);
         let peer = bee_core::identity::node_id(frame.origin_public);
-        if frame.network == &self.trust.network
+        if frame.network == &bee_core::SessionScope::Member(self.trust.network).bytes()
             && frame.recipient == &self.id()
             && self.trust.member(&peer).is_ok()
             && let Some(e) = self.enrollment.as_mut()
@@ -1859,7 +1861,9 @@ impl Node {
             .get(&peer)
             .ok_or(Error::Invalid("PUNCH_UNSOLICITED"))?;
         *stage = "scope";
-        if frame.network != &self.trust.network || frame.recipient != &self.id() {
+        if frame.network != &bee_core::SessionScope::Member(self.trust.network).bytes()
+            || frame.recipient != &self.id()
+        {
             return Err(Error::Invalid("PUNCH_UNSOLICITED"));
         }
         *stage = "deadline";

@@ -1,4 +1,4 @@
-//! Protected discovery credentials: the frozen 100-byte secret and local operator seed tickets.
+//! Protected discovery credentials: the 74-byte record and local operator seed tickets.
 //!
 //! Secret material, derived keys and the seed collection do not implement `Debug`, `Display` or
 //! serde. Nothing here logs, counts or exports credentials.
@@ -18,8 +18,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-/// `SECR || raw NetworkId || secret || SHA256(record domain || first 68B)`.
-pub const RECORD_BYTES: usize = 100;
+/// `SECR || raw NetworkId || secret || SHA256(record domain || first 42B)`.
+pub const RECORD_BYTES: usize = 74;
 /// Longest window in which a rotated-out key may still be published (ADR C4).
 pub const DISCOVERY_OVERLAP_MS_MAX: u64 = 600_000;
 const MAGIC: [u8; 4] = *b"SECR";
@@ -199,8 +199,8 @@ pub struct DiscoverySeeds {
 }
 
 /// `SEED || raw NetworkId || host NodeId || count:u8 || count * TCKT || checksum`.
-/// Tickets retain their existing exact 189-byte encoding; no variable-sized fields exist.
-const SEEDS_PREFIX: usize = 69;
+/// 每份票据恰好占 `TICKET_LEN` 字节。
+const SEEDS_PREFIX: usize = 43;
 const SEEDS_MAX: usize = 4;
 const SEEDS_MAX_BYTES: usize = SEEDS_PREFIX + SEEDS_MAX * TICKET_LEN + 32;
 const SEEDS_DOMAIN: &[u8] = b"mesh-discovery-seeds-v1\0";
@@ -267,7 +267,7 @@ impl DiscoverySeeds {
         if !bytes.starts_with(b"SEED") {
             return Err(Error::Invalid("BAD_DISCOVERY_SEEDS_MAGIC"));
         }
-        let count = usize::from(bytes[68]);
+        let count = usize::from(bytes[42]);
         if !(1..=SEEDS_MAX).contains(&count)
             || bytes.len() != SEEDS_PREFIX + count * TICKET_LEN + 32
         {
@@ -277,7 +277,7 @@ impl DiscoverySeeds {
         if seeds_checksum(&bytes[..end])[..] != bytes[end..] {
             return Err(Error::Invalid("CORRUPT_DISCOVERY_SEEDS"));
         }
-        if bytes[4..36] != network || bytes[36..68] != owner {
+        if bytes[4..10] != network || bytes[10..42] != owner {
             return Err(Error::Invalid("DISCOVERY_SEEDS_CONTEXT"));
         }
         let tickets = bytes[SEEDS_PREFIX..end]
@@ -318,7 +318,7 @@ fn seeds_checksum(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn check_seeds(network: NetworkId, owner: NodeId, tickets: &[Ticket]) -> Result<()> {
-    if network == [0; 32] || owner == [0; 32] {
+    if network == [0; 6] || owner == [0; 32] {
         return Err(Error::Invalid("DISCOVERY_SEEDS_CONTEXT"));
     }
     if !(1..=SEEDS_MAX).contains(&tickets.len()) {
@@ -441,10 +441,10 @@ pub(super) fn write_record(
 ) -> Result<()> {
     let mut bytes = Zeroizing::new([0u8; RECORD_BYTES]);
     bytes[..4].copy_from_slice(&MAGIC);
-    bytes[4..36].copy_from_slice(&network);
-    bytes[36..68].copy_from_slice(secret);
-    let sum = checksum(&bytes[..68]);
-    bytes[68..].copy_from_slice(&sum);
+    bytes[4..10].copy_from_slice(&network);
+    bytes[10..42].copy_from_slice(secret);
+    let sum = checksum(&bytes[..42]);
+    bytes[42..].copy_from_slice(&sum);
     writer.write_all(&bytes[..])?;
     Ok(())
 }
@@ -462,14 +462,14 @@ pub(super) fn read_record(
     if bytes[..4] != MAGIC {
         return Err(Error::Invalid("BAD_DISCOVERY_SECRET_MAGIC"));
     }
-    if checksum(&bytes[..68])[..] != bytes[68..] {
+    if checksum(&bytes[..42])[..] != bytes[42..] {
         return Err(Error::Invalid("CORRUPT_DISCOVERY_SECRET"));
     }
-    if bytes[4..36] != network[..] {
+    if bytes[4..10] != network[..] {
         return Err(Error::Invalid("DISCOVERY_SECRET_NETWORK"));
     }
     let mut secret = Zeroizing::new([0u8; 32]);
-    secret.copy_from_slice(&bytes[36..68]);
+    secret.copy_from_slice(&bytes[10..42]);
     Ok(secret)
 }
 

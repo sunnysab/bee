@@ -19,6 +19,8 @@ use bee_core::{
 };
 use std::path::{Path, PathBuf};
 
+mod transit;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PeeringGrantRequest {
     pub request_id: [u8; 16],
@@ -32,13 +34,8 @@ pub(crate) struct PeeringGrantRequest {
 impl PeeringGrantRequest {
     pub(super) fn validate(&self) -> Result<()> {
         if self.request_id == [0; 16]
-            || [
-                self.recipient,
-                self.audience,
-                self.declaration,
-                self.gateway,
-            ]
-            .contains(&[0; 32])
+            || self.recipient == [0; 6]
+            || [self.audience, self.declaration, self.gateway].contains(&[0; 32])
         {
             return Err(Error::Invalid("PEERING_BAD_GRANT_REQUEST"));
         }
@@ -65,7 +62,10 @@ impl LocalGrantDelegation {
 
     fn check(&self, state: &State, issuer: [u8; 32], wall: u64) -> Result<PeeringObservationStore> {
         let d = &self.declaration;
-        if d.issuer != state.root() || !d.credential_issuers.contains(&issuer) {
+        if d.issuer != state.root()
+            || d.publisher_root != state.root()
+            || !d.credential_issuers.contains(&issuer)
+        {
             return Err(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"));
         }
         d.verify_for_network(state.network(), d.recipient, wall)?;
@@ -295,6 +295,7 @@ impl Plane {
             observations: &observations,
             observation_key: delegation.key(),
             gateway: peer,
+            pair: d.pair()?,
             grant,
             signer,
             wall,

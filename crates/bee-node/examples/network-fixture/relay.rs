@@ -195,7 +195,7 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
     })?;
     let config = config(&line, role, public)
         .map_err(|code| Outcome::Failed(code, "the controlled config was rejected".into()))?;
-    // `network_id_hex` already is the 32-byte NetworkId of this cell; it is not hashed again.
+    // `network_id_hex` already is the 6-byte NetworkId of this cell; it is not hashed again.
     let mut trust = Trust::new(config.network);
     // Exactly this role's fixed permission and the two named roles of the cell; nothing else.
     trust.add(public, role.relay(), role.data());
@@ -954,7 +954,7 @@ fn inner_packet(role: Role, seq: u8) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn config_line(peers: &[(&str, [u8; 32])], network: [u8; 32]) -> String {
+    fn config_line(peers: &[(&str, [u8; 32])], network: [u8; 6]) -> String {
         let map: Vec<String> = peers
             .iter()
             .map(|(role, key)| format!(r#""{role}":"{}""#, hex(key)))
@@ -969,7 +969,7 @@ mod tests {
     #[test]
     fn config_names_exactly_the_other_two_roles() {
         let own = [1u8; 32];
-        let network = [3u8; 32];
+        let network = [3u8; 6];
         let good = config_line(&[("B", [9u8; 32]), ("R", [7u8; 32])], network);
         let parsed = config(&good, Role::A, own).expect("two named roles");
         assert_eq!(parsed.network, network);
@@ -994,7 +994,7 @@ mod tests {
             config_line(&[("B", [9u8; 32])], network),
             // the same key twice is not two roles
             config_line(&[("B", [9u8; 32]), ("R", [9u8; 32])], network),
-            // the network id is a strict 32-byte lowercase hex string
+            // the network id is a strict 6-byte (12 hex digit) lowercase string
             format!(
                 r#"{{"peer_public_key_hex":{{"B":"{}","R":"{}"}},"network_id_hex":"{}"}}"#,
                 hex(&[9u8; 32]),
@@ -1024,9 +1024,9 @@ mod tests {
             config(&self_named, Role::A, own),
             Err("CONFIG_SELF_PEER")
         ));
-        assert_eq!(unhex(&hex(&own)), Some(own));
-        assert_eq!(unhex("00"), None);
-        assert_eq!(unhex(&"AB".repeat(32)), None);
+        assert_eq!(unhex::<32>(&hex(&own)), Some(own));
+        assert_eq!(unhex::<32>("00"), None);
+        assert_eq!(unhex::<32>(&"AB".repeat(32)), None);
     }
 
     #[test]

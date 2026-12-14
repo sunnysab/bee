@@ -15,7 +15,7 @@ use std::{
     path::Path,
 };
 
-const PREFIX: usize = 124;
+const PREFIX: usize = 98;
 /// A slot is `Generation | ImageLen | SHA256 | image | zero padding`.
 const HEADER: usize = 44;
 const HASH: usize = 32;
@@ -28,7 +28,7 @@ const DOMAIN: &[u8] = b"mesh-ipam-slot-v1\0";
 /// Everything the file is bound to; a mismatch on reopen rejects the whole file.
 #[derive(Clone, Copy)]
 pub(crate) struct Context {
-    pub(crate) network: [u8; 32],
+    pub(crate) network: [u8; 6],
     pub(crate) owner: [u8; 32],
     pub(crate) root: [u8; 32],
     pub(crate) epoch: u64,
@@ -48,11 +48,11 @@ pub(crate) struct Store {
 fn encode_prefix(context: &Context) -> [u8; PREFIX] {
     let mut prefix = [0; PREFIX];
     prefix[..4].copy_from_slice(b"IPAF");
-    prefix[4..36].copy_from_slice(&context.network);
-    prefix[36..68].copy_from_slice(&context.owner);
-    prefix[68..100].copy_from_slice(&context.root);
-    prefix[100..108].copy_from_slice(&context.epoch.to_be_bytes());
-    prefix[108..].copy_from_slice(&context.realm);
+    prefix[4..10].copy_from_slice(&context.network);
+    prefix[10..42].copy_from_slice(&context.owner);
+    prefix[42..74].copy_from_slice(&context.root);
+    prefix[74..82].copy_from_slice(&context.epoch.to_be_bytes());
+    prefix[82..].copy_from_slice(&context.realm);
     prefix
 }
 
@@ -130,7 +130,7 @@ impl Store {
         initialize: bool,
         initial_image: &[u8],
     ) -> Result<Self> {
-        if context.network == [0; 32]
+        if context.network == [0; 6]
             || context.owner == [0; 32]
             || context.root == [0; 32]
             || context.epoch == 0

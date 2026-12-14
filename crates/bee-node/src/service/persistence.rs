@@ -387,7 +387,7 @@ mod tests {
     };
     use std::{path::PathBuf, time::Duration};
 
-    const NET: NetworkId = [7; 32];
+    const NET: NetworkId = [7; 6];
     const OWNER: NodeId = [3; 32];
     const WALL: u64 = 1_000;
 

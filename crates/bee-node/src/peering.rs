@@ -431,7 +431,7 @@ impl Node {
                 return Err(Error::Invalid("PEERING_CONTEXT_COLLISION"));
             }
             if config.trust.local() != local
-                || context == local.0
+                || context == crate::SessionScope::Member(local.0).bytes()
                 || state.peers.contains_key(&context)
                 || !(1..=crate::MAX_BIND_ADDRESSES).contains(&config.endpoints.len())
             {
@@ -819,6 +819,16 @@ impl Node {
                 .any(|address| address == arrival.address)
         {
             return Some(Ok(()));
+        }
+        // 专用跨网帧无论校验结果如何都不得回落到成员协议。
+        if *kind == FrameKind::Control
+            && bytes.starts_with(b"CTRL")
+            && bytes.get(5) == Some(&bee_wire::control::CROSS_LINK_CODE)
+        {
+            #[cfg(target_os = "linux")]
+            return Some(self.receive_dynamic_cross_link(arrival, local, bytes, wall, now));
+            #[cfg(not(target_os = "linux"))]
+            return Some(Err(Error::Invalid("PEERING_INGRESS_FORBIDDEN")));
         }
         // READY 与成员、静态会话共用类型码，按签名信封内的上下文分流。
         let control_key = (*kind == FrameKind::Control && bytes.starts_with(b"CTRL"))
@@ -1633,7 +1643,7 @@ mod tests {
                 context: context.bytes(),
                 rule: [8; 16],
                 priority: 10,
-                init_direction: if network == [1; 32] {
+                init_direction: if network == [1; 6] {
                     Direction::LocalToRemote
                 } else {
                     Direction::RemoteToLocal
@@ -1682,8 +1692,8 @@ mod tests {
     ) -> ([Node; 2], PeerContextId, Identity, Ticket) {
         let a = Identity::generate().unwrap();
         let b = Identity::generate().unwrap();
-        let a_id = ([1; 32], a.id());
-        let b_id = ([2; 32], b.id());
+        let a_id = ([1; 6], a.id());
+        let b_id = ([2; 6], b.id());
         let ticket = |issuer: &Identity, network, subject| {
             Ticket::sign(
                 TicketClaims {
@@ -1926,7 +1936,7 @@ mod tests {
             .as_ref()
             .expect("signed step 2")
             .output;
-        assert_eq!(second.len(), 755);
+        assert_eq!(second.len(), 703);
         assert!(SignedFrame::decode(second, UDP_MAX).is_ok());
         assert!(Envelope::decode(second, &a.trust, WALL).is_err());
         a.poll(WALL, 0).unwrap();

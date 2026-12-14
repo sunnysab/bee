@@ -1154,7 +1154,7 @@ struct Context {
     keys: [[u8; 32]; 3],
     pins: Pins,
     cleanup_id: [u8; 16],
-    network: [u8; 32],
+    network: [u8; 6],
     root: [u8; 32],
     family: Family,
     index: u32,
@@ -1251,7 +1251,7 @@ impl Context {
         )
     }
 }
-fn ticket(root: &Identity, identity: &Identity, network: [u8; 32], wall: u64) -> Result<Ticket> {
+fn ticket(root: &Identity, identity: &Identity, network: [u8; 6], wall: u64) -> Result<Ticket> {
     Ticket::sign(
         TicketClaims {
             network,

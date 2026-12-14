@@ -8,7 +8,7 @@ use bee_core::{
 };
 
 const WALL: u64 = 1_800_000_000;
-const NET: NetworkId = [7; 32];
+const NET: NetworkId = [7; 6];
 
 fn group(name: &str) -> AdvertiseGroup {
     AdvertiseGroup::new(name).unwrap()
@@ -151,7 +151,7 @@ fn signature_membership_prefix_and_network_are_all_required() {
     let foreign = RouteRecord::sign(
         advertisement(&peer, "site", prefix("10.0.0.0", 24), 1, 0, 60),
         &peer,
-        [9; 32],
+        [9; 6],
         [3; 16],
         WALL,
         WALL + 60,

@@ -313,11 +313,11 @@ pub(super) struct AdminAccess {
 #[serde(deny_unknown_fields)]
 struct AdminChallenge {
     v: u8,
-    network: Hex<32>,
+    network: Hex<6>,
     nonce: Hex<32>,
 }
 
-fn admin_input(network: &[u8; 32], nonce: &[u8; 32], request: &[u8]) -> Vec<u8> {
+fn admin_input(network: &[u8; 6], nonce: &[u8; 32], request: &[u8]) -> Vec<u8> {
     let mut input = Vec::with_capacity(b"bee-admin-request-v1\0".len() + 96);
     input.extend_from_slice(b"bee-admin-request-v1\0");
     input.extend_from_slice(network);
@@ -922,7 +922,7 @@ fn frame_envelope(value: &Value) -> Option<(u64, u64)> {
     if result.get("event").and_then(Value::as_str) != Some("subscribed") {
         return None;
     }
-    management_rpc::decode::<32>(result.get("network")?.as_str()?).ok()?;
+    management_rpc::decode::<6>(result.get("network")?.as_str()?).ok()?;
     management_rpc::decode::<32>(result.get("head_id")?.as_str()?).ok()?;
     let epoch = result.get("epoch")?.as_str()?.parse().ok()?;
     let head = result.get("head_seq")?.as_str()?.parse().ok()?;
@@ -1119,7 +1119,7 @@ mod tests {
             let admin = directory.0.join("admin.sock");
             let identity = bee_core::identity::Identity::generate().unwrap();
             let access = AdminAccess {
-                network: [3; 32],
+                network: [3; 6],
                 public: identity.public(),
                 local_operator: true,
             };
@@ -1389,7 +1389,7 @@ mod tests {
             let path = directory.0.join("admin.sock");
             let signer = bee_core::identity::Identity::generate().unwrap();
             let access = AdminAccess {
-                network: [3; 32],
+                network: [3; 6],
                 public: signer.public(),
                 local_operator: true,
             };

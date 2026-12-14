@@ -18,18 +18,18 @@ const TICKET_SECS: u64 = 3600;
 const MAX_TTL: u64 = 30;
 
 pub struct Catalog {
-    network: [u8; 32],
+    network: [u8; 6],
     wall: u64,
     expires: u64,
     identities: Vec<Identity>,
-    /// Encoded 189-byte TCKT tickets, indexed like `identities`.
+    /// Encoded 163-byte TCKT tickets, indexed like `identities`.
     tickets: Vec<Vec<u8>>,
 }
 
 impl Catalog {
     /// One temporary Authority grant per Subject; the root key stays with the caller and
     /// is never stored, exported or persisted here.
-    pub fn new(authority: &Identity, network: [u8; 32], wall: u64) -> Result<Self> {
+    pub fn new(authority: &Identity, network: [u8; 6], wall: u64) -> Result<Self> {
         let expires = wall
             .checked_add(TICKET_SECS)
             .ok_or(Error::Invalid("TICKET_WINDOW_OVERFLOW"))?;
@@ -81,7 +81,7 @@ impl Catalog {
         let expires = window(issued, ttl)?;
         // The Noise static is public certificate material, not secret state.
         let certificate = identity.certificate(self.network, self.wall, self.expires);
-        let noise_static: [u8; 32] = certificate[64..96]
+        let noise_static: [u8; 32] = certificate[38..70]
             .try_into()
             .map_err(|_| Error::Invalid("BAD_CERTIFICATE"))?;
         let body = Body::Node {
@@ -158,7 +158,7 @@ fn boot(index: usize) -> [u8; 16] {
 mod tests {
     use super::*;
 
-    const NET: [u8; 32] = [0x31; 32];
+    const NET: [u8; 6] = [0x31; 6];
     const WALL: u64 = 1_700_000_000;
 
     fn fixture() -> (Catalog, Identity) {
@@ -205,7 +205,7 @@ mod tests {
             record.verify_origin(NET, WALL - 10),
             Err(Error::Invalid("ISSUED_IN_FUTURE"))
         ));
-        assert!(record.verify_origin([4; 32], WALL).is_err());
+        assert!(record.verify_origin([4; 6], WALL).is_err());
 
         let Body::Node {
             noise_static,
@@ -225,7 +225,7 @@ mod tests {
         assert!(endpoints.is_empty());
         assert_eq!(ticket.as_slice(), catalog.ticket(7).unwrap());
         assert_eq!(&ticket[..4], b"TCKT");
-        assert_eq!(ticket.len(), 189);
+        assert_eq!(ticket.len(), 163);
 
         let parsed = Ticket::decode(ticket).unwrap();
         assert_eq!(parsed.claims.subject, record.public);
@@ -241,8 +241,8 @@ mod tests {
 
         // The advertised Noise static is exactly the subject certificate's bound key.
         let certificate = catalog.identities[7].certificate(NET, WALL, WALL + TICKET_SECS);
-        assert_eq!(&certificate[32..64], &record.public);
-        assert_eq!(&certificate[64..96], noise_static);
+        assert_eq!(&certificate[6..38], &record.public);
+        assert_eq!(&certificate[38..70], noise_static);
     }
 
     #[test]

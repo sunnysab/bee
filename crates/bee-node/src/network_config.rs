@@ -136,7 +136,7 @@ impl NetworkConfig {
         }) {
             return Err(Error::Invalid("BAD_NETWORK_CONFIG_NAME"));
         }
-        if self.network == [0; 32] || self.epoch == 0 || self.realm == Some([0; 16]) {
+        if self.network == [0; 6] || self.epoch == 0 || self.realm == Some([0; 16]) {
             return Err(BAD);
         }
         validate_packets(&self.packet_acl)?;
@@ -312,7 +312,7 @@ enum DhtModeName {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawNetwork {
-    network: Hex<32>,
+    network: Hex<6>,
     epoch: Unsigned,
     realm: Option<Hex<16>>,
     name: Option<String>,

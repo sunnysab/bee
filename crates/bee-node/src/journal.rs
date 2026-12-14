@@ -13,7 +13,7 @@ const MAGIC: &[u8; 4] = b"SEQJ";
 const SERVICE_SCHEMA: u16 = 1;
 #[cfg(target_os = "linux")]
 const MEMBER_SCHEMA: u16 = 3;
-const PREFIX: usize = 4 + 2 + 32 + 32;
+const PREFIX: usize = 4 + 2 + 6 + 32;
 const SLOT: usize = 48;
 #[cfg(test)]
 const LENGTH: usize = PREFIX + 2 * SLOT;
@@ -110,7 +110,7 @@ impl Journal {
         #[cfg(target_os = "linux")] management: Option<&crate::management::Config>,
         #[cfg(not(target_os = "linux"))] management: Option<&std::convert::Infallible>,
     ) -> Result<Self> {
-        if network == [0; 32] || owner == [0; 32] {
+        if network == [0; 6] || owner == [0; 32] {
             return Err(Error::Invalid("BAD_SEQUENCE_CONTEXT"));
         }
         #[cfg(target_os = "linux")]
@@ -325,7 +325,7 @@ mod tests {
         let t = Temp::new();
         let path = t.path();
         assert!(matches!(
-            Journal::open_existing(&path, [1; 32], [2; 32]),
+            Journal::open_existing(&path, [1; 6], [2; 32]),
             Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
         ));
         assert_eq!(
@@ -337,12 +337,12 @@ mod tests {
     fn open_existing_preserves_a_pristine_journal() {
         let t = Temp::new();
         let path = t.path();
-        let journal = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        let journal = Journal::open(&path, [1; 6], [2; 32]).unwrap();
         assert!(journal.was_created());
         assert!(journal.is_pristine());
         drop(journal);
         let original = std::fs::read(&path).unwrap();
-        let journal = Journal::open_existing(&path, [1; 32], [2; 32]).unwrap();
+        let journal = Journal::open_existing(&path, [1; 6], [2; 32]).unwrap();
         assert!(!journal.was_created());
         assert!(journal.is_pristine());
         assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -353,15 +353,15 @@ mod tests {
     fn open_existing_burns_previously_reserved_ranges() {
         let t = Temp::new();
         let path = t.path();
-        let mut journal = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        let mut journal = Journal::open(&path, [1; 6], [2; 32]).unwrap();
         assert_eq!(journal.reserve(100).unwrap(), 1..101);
         drop(journal);
-        let mut journal = Journal::open_existing(&path, [1; 32], [2; 32]).unwrap();
+        let mut journal = Journal::open_existing(&path, [1; 6], [2; 32]).unwrap();
         assert!(!journal.was_created());
         assert!(!journal.is_pristine());
         assert_eq!(journal.reserve(7).unwrap(), 101..108);
         drop(journal);
-        let mut journal = Journal::open_existing(&path, [1; 32], [2; 32]).unwrap();
+        let mut journal = Journal::open_existing(&path, [1; 6], [2; 32]).unwrap();
         assert_eq!(journal.reserve(2).unwrap(), 108..110);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), LENGTH as u64);
     }
@@ -369,20 +369,20 @@ mod tests {
     fn open_existing_preserves_lock_context_and_file_safety_errors() {
         let t = Temp::new();
         let path = t.path();
-        let journal = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        let journal = Journal::open(&path, [1; 6], [2; 32]).unwrap();
         assert!(matches!(
-            Journal::open_existing(&path, [1; 32], [2; 32]),
+            Journal::open_existing(&path, [1; 6], [2; 32]),
             Err(Error::Invalid("SEQUENCE_JOURNAL_LOCKED"))
         ));
         drop(journal);
         assert!(matches!(
-            Journal::open_existing(&path, [3; 32], [2; 32]),
+            Journal::open_existing(&path, [3; 6], [2; 32]),
             Err(Error::Invalid("SEQUENCE_JOURNAL_CONTEXT"))
         ));
         let link = t.0.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        let original_error = Journal::open(&link, [1; 32], [2; 32]).err().unwrap();
-        let existing_error = Journal::open_existing(&link, [1; 32], [2; 32])
+        let original_error = Journal::open(&link, [1; 6], [2; 32]).err().unwrap();
+        let existing_error = Journal::open_existing(&link, [1; 6], [2; 32])
             .err()
             .unwrap();
         assert!(!matches!(
@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(existing_error.to_string(), original_error.to_string());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
-            Journal::open_existing(&path, [1; 32], [2; 32]),
+            Journal::open_existing(&path, [1; 6], [2; 32]),
             Err(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"))
         ));
     }
@@ -400,12 +400,12 @@ mod tests {
     fn reopen_burns_reserved_ranges_and_has_a_fixed_size() {
         let t = Temp::new();
         let path = t.path();
-        let mut j = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        let mut j = Journal::open(&path, [1; 6], [2; 32]).unwrap();
         assert_eq!(j.reserve(100).unwrap(), 1..101);
         assert_eq!(j.reserve(7).unwrap(), 101..108);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), LENGTH as u64);
         drop(j);
-        let mut next = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        let mut next = Journal::open(&path, [1; 6], [2; 32]).unwrap();
         assert_eq!(next.reserve(2).unwrap(), 108..110);
         assert!(next.reserve(0).is_err());
         assert!(next.reserve(MAX_RESERVATION + 1).is_err());
@@ -414,23 +414,23 @@ mod tests {
     fn concurrent_open_and_context_mismatch_fail_closed() {
         let t = Temp::new();
         let path = t.path();
-        let held = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        let held = Journal::open(&path, [1; 6], [2; 32]).unwrap();
         assert!(matches!(
-            Journal::open(&path, [1; 32], [2; 32]),
+            Journal::open(&path, [1; 6], [2; 32]),
             Err(Error::Invalid("SEQUENCE_JOURNAL_LOCKED"))
         ));
         drop(held);
         assert!(matches!(
-            Journal::open(&path, [3; 32], [2; 32]),
+            Journal::open(&path, [3; 6], [2; 32]),
             Err(Error::Invalid("SEQUENCE_JOURNAL_CONTEXT"))
         ));
-        assert!(Journal::open(&path, [1; 32], [3; 32]).is_err());
+        assert!(Journal::open(&path, [1; 6], [3; 32]).is_err());
     }
     #[test]
     fn any_torn_slot_or_truncation_is_rejected_not_silently_rolled_back() {
         let t = Temp::new();
         let path = t.path();
-        let mut j = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        let mut j = Journal::open(&path, [1; 6], [2; 32]).unwrap();
         j.reserve(10).unwrap();
         drop(j);
         let original = std::fs::read(&path).unwrap();
@@ -439,14 +439,14 @@ mod tests {
             bad[index] ^= 1;
             std::fs::write(&path, bad).unwrap();
             assert!(matches!(
-                Journal::open(&path, [1; 32], [2; 32]),
+                Journal::open(&path, [1; 6], [2; 32]),
                 Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
             ));
         }
         std::fs::write(&path, []).unwrap();
-        assert!(Journal::open(&path, [1; 32], [2; 32]).is_err());
+        assert!(Journal::open(&path, [1; 6], [2; 32]).is_err());
         std::fs::write(&path, &original[..LENGTH - 1]).unwrap();
-        assert!(Journal::open(&path, [1; 32], [2; 32]).is_err());
+        assert!(Journal::open(&path, [1; 6], [2; 32]).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -466,7 +466,7 @@ mod tests {
         let t = Temp::new();
         let path = t.path();
         let config = management(&t);
-        let mut journal = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        let mut journal = Journal::open(&path, [1; 6], [2; 32]).unwrap();
         journal.reserve(100).unwrap();
         drop(journal);
         let original = std::fs::read(&path).unwrap();
@@ -475,7 +475,7 @@ mod tests {
             bytes[4..6].copy_from_slice(&schema.to_be_bytes());
             std::fs::write(&path, &bytes).unwrap();
             assert!(matches!(
-                Journal::open_member(&path, [1; 32], [2; 32], true, &config),
+                Journal::open_member(&path, [1; 6], [2; 32], true, &config),
                 Err(Error::Invalid("MEMBER_STATE_FORMAT_INCOMPATIBLE"))
             ));
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
@@ -488,7 +488,7 @@ mod tests {
         let t = Temp::new();
         let path = t.path();
         let config = management(&t);
-        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], true, &config).unwrap();
+        let mut journal = Journal::open_member(&path, [1; 6], [2; 32], true, &config).unwrap();
         assert_eq!(journal.reserve(100).unwrap(), 1..101);
         drop(journal);
         let original = std::fs::read(&path).unwrap();
@@ -501,10 +501,10 @@ mod tests {
                 2 => other.realm = [6; 16],
                 _ => other.state_file = t.0.path().join("differentx.state"),
             }
-            assert!(Journal::open_member(&path, [1; 32], [2; 32], false, &other).is_err());
+            assert!(Journal::open_member(&path, [1; 6], [2; 32], false, &other).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), original);
         }
-        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], false, &config).unwrap();
+        let mut journal = Journal::open_member(&path, [1; 6], [2; 32], false, &config).unwrap();
         assert_eq!(journal.reserve(7).unwrap(), 101..108);
     }
 
@@ -514,7 +514,7 @@ mod tests {
         let t = Temp::new();
         let path = t.path();
         let config = management(&t);
-        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], true, &config).unwrap();
+        let mut journal = Journal::open_member(&path, [1; 6], [2; 32], true, &config).unwrap();
         journal.reserve(10).unwrap();
         let prefix = journal.prefix.clone();
         drop(journal);
@@ -524,7 +524,7 @@ mod tests {
             bytes[index] ^= 1;
             std::fs::write(&path, bytes).unwrap();
             assert!(matches!(
-                Journal::open_member(&path, [1; 32], [2; 32], false, &config),
+                Journal::open_member(&path, [1; 6], [2; 32], false, &config),
                 Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
             ));
         }
@@ -534,7 +534,7 @@ mod tests {
             bytes.extend(slot(&prefix, older.0, older.1));
             std::fs::write(&path, bytes).unwrap();
             assert!(matches!(
-                Journal::open_member(&path, [1; 32], [2; 32], false, &config),
+                Journal::open_member(&path, [1; 6], [2; 32], false, &config),
                 Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
             ));
         }
@@ -546,7 +546,7 @@ mod tests {
         let t = Temp::new();
         let path = t.path();
         let config = management(&t);
-        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], true, &config).unwrap();
+        let mut journal = Journal::open_member(&path, [1; 6], [2; 32], true, &config).unwrap();
         journal.use_read_only_descriptor_for_test(&path);
         assert!(matches!(journal.reserve(1), Err(Error::Io(_))));
         assert!(matches!(
@@ -559,14 +559,14 @@ mod tests {
     fn symlink_and_shared_permissions_are_not_a_sequence_store() {
         let t = Temp::new();
         let path = t.path();
-        let held = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        let held = Journal::open(&path, [1; 6], [2; 32]).unwrap();
         drop(held);
         let link = t.0.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(Journal::open(&link, [1; 32], [2; 32]).is_err());
+        assert!(Journal::open(&link, [1; 6], [2; 32]).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
-            Journal::open(&path, [1; 32], [2; 32]),
+            Journal::open(&path, [1; 6], [2; 32]),
             Err(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"))
         ));
     }
@@ -603,12 +603,12 @@ mod epoch_rotation_tests {
         let dir = temp();
         let path = dir.join("member.sequence");
         let mut journal =
-            Journal::open_member(&path, [1; 32], [2; 32], true, &config(&dir, 1)).unwrap();
+            Journal::open_member(&path, [1; 6], [2; 32], true, &config(&dir, 1)).unwrap();
         journal.reserve(10).unwrap();
         drop(journal);
         let original = std::fs::read(&path).unwrap();
         assert!(matches!(
-            Journal::open_member(&path, [1; 32], [2; 32], false, &config(&dir, 2)),
+            Journal::open_member(&path, [1; 6], [2; 32], false, &config(&dir, 2)),
             Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
         ));
         assert_eq!(
@@ -625,13 +625,13 @@ mod epoch_rotation_tests {
             config(&dir, 1).state_file.as_os_str().len()
         );
         assert!(matches!(
-            Journal::open_member(&path, [1; 32], [2; 32], false, &other),
+            Journal::open_member(&path, [1; 6], [2; 32], false, &other),
             Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
         ));
         // Dropping the file is the only way to bind the new context.
         std::fs::remove_file(&path).unwrap();
         let mut fresh =
-            Journal::open_member(&path, [1; 32], [2; 32], true, &config(&dir, 2)).unwrap();
+            Journal::open_member(&path, [1; 6], [2; 32], true, &config(&dir, 2)).unwrap();
         assert!(fresh.was_created());
         assert_eq!(fresh.reserve(1).unwrap(), 1..2);
         let _ = std::fs::remove_dir_all(&dir);

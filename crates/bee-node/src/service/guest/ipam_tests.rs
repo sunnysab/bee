@@ -28,7 +28,7 @@ use std::{
     },
 };
 
-const NET: [u8; 32] = [0x5a; 32];
+const NET: [u8; 6] = [0x5a; 6];
 const WALL: u64 = 1_700_000_000;
 
 fn fixture(name: &str) -> Record {

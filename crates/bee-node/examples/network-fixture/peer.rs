@@ -174,7 +174,7 @@ pub fn run() -> Probe {
     };
     let peer = node_id(&config.peer);
     state.peer_id = Some(peer);
-    // `network_id_hex` already is the 32-byte NetworkId of this cell; it is not hashed again.
+    // `network_id_hex` already is the 6-byte NetworkId of this cell; it is not hashed again.
     let mut trust = Trust::new(config.network);
     // Exactly the two members of this cell, and neither is a Relay: (public, relay, data).
     trust.add(public, false, true);
@@ -899,14 +899,14 @@ mod tests {
     fn config_requires_exactly_the_two_controlled_keys() {
         let own = [7u8; 32];
         let peer = [9u8; 32];
-        let network = hex(&[3u8; 32]);
+        let network = hex(&[3u8; 6]);
         let good = format!(
             r#"{{"peer_public_key_hex":"{}","network_id_hex":"{network}"}}"#,
             hex(&peer)
         );
         let parsed = config(&good, own).expect("two controlled keys");
         assert_eq!(parsed.peer, peer);
-        assert_eq!(parsed.network, [3u8; 32]);
+        assert_eq!(parsed.network, [3u8; 6]);
         for line in [
             format!(
                 r#"{{"peer_public_key_hex":"{}","network_id_hex":"{network}","extra":1}}"#,
@@ -928,10 +928,10 @@ mod tests {
         ] {
             assert!(config(&line, own).is_err(), "{line}");
         }
-        assert_eq!(unhex(&hex(&peer)), Some(peer));
-        assert_eq!(unhex("00"), None);
-        assert_eq!(unhex(&"AB".repeat(32)), None);
-        assert_eq!(unhex(&"z".repeat(64)), None);
+        assert_eq!(unhex::<32>(&hex(&peer)), Some(peer));
+        assert_eq!(unhex::<32>("00"), None);
+        assert_eq!(unhex::<32>(&"AB".repeat(32)), None);
+        assert_eq!(unhex::<32>(&"z".repeat(64)), None);
     }
 
     #[test]

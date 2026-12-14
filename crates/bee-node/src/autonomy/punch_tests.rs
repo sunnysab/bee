@@ -976,7 +976,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
                     &node.identity
                 },
                 if fault == 3 {
-                    [0xff; 32]
+                    [0xff; 6]
                 } else {
                     node.trust.network
                 },
@@ -1930,34 +1930,105 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
     let started = std::time::Instant::now();
     // Bound the test's wall time, not the simulated echo interval.
     let wall_deadline = started + std::time::Duration::from_secs(30);
-    let send =
-        |sites: &mut Sites<3>, from: usize, to: usize, packet: &[u8], now: u64, wave_round| {
-            let peer = sites.lab.nodes[to].id();
-            let selected = sites.lab.nodes[from]
-                .send_mesh(peer, FLOW, packet, 8, now)
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "send {from}->{to}: {error:?}; {}",
-                        four_member_diagnostics(sites, now, started, "echo", Some(wave_round))
-                    )
-                });
-            let view = sites.lab.nodes[from]
-                .mesh_path_views(now)
+    let send = |sites: &mut Sites<3>,
+                from: usize,
+                to: usize,
+                packet: &[u8],
+                now: u64,
+                wave_round| {
+        let peer = sites.lab.nodes[to].id();
+        let selected = sites.lab.nodes[from]
+            .send_mesh(peer, FLOW, packet, 8, now)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "send {from}->{to}: {error:?}; {}",
+                    four_member_diagnostics(sites, now, started, "echo", Some(wave_round))
+                )
+            });
+        let view = sites.lab.nodes[from]
+            .mesh_path_views(now)
+            .into_iter()
+            .find(|view| view.path == selected.path)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing selected path {from}->{to}: {}",
+                    four_member_diagnostics(sites, now, started, "echo", Some(wave_round))
+                )
+            });
+        if (view.peer, view.next_hop, view.kind)
+            != (peer, peer, bee_core::transport::TransportKind::Udp4)
+        {
+            let source = &sites.lab.nodes[from];
+            let wall = WALL + now / 1000;
+            let state = source.enrollment.as_ref().unwrap();
+            let records: Vec<_> = state
+                .autonomy
+                .topology
+                .records(wall, now)
                 .into_iter()
-                .find(|view| view.path == selected.path)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "missing selected path {from}->{to}: {}",
-                        four_member_diagnostics(sites, now, started, "echo", Some(wave_round))
+                .filter_map(|record| {
+                    if let Body::Link {
+                        neighbor,
+                        transport,
+                        cost,
+                        up,
+                        ..
+                    } = &record.body
+                    {
+                        Some((
+                            record.id(),
+                            *neighbor,
+                            *transport,
+                            record.sequence,
+                            *cost,
+                            *up,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let installed: Vec<_> = sites
+                .lab
+                .nodes
+                .iter()
+                .map(|node| {
+                    let labels: Vec<_> = node
+                        .path_runtime
+                        .paths
+                        .labels
+                        .bindings()
+                        .filter(|(_, binding)| binding.path == selected.path)
+                        .map(|(label, binding)| {
+                            let action = match &binding.action {
+                                bee_core::label::Action::Forward { next, .. } => ("forward", *next),
+                                bee_core::label::Action::Deliver { peer, .. } => ("deliver", *peer),
+                            };
+                            (label, binding.generation, binding.ingress, action)
+                        })
+                        .collect();
+                    (
+                        node.id(),
+                        node.path_runtime.paths.hops(selected.path),
+                        labels,
                     )
-                });
-            assert_eq!(
-                (view.peer, view.next_hop, view.kind),
-                (peer, peer, bee_core::transport::TransportKind::Udp4),
-                "{}",
-                four_member_diagnostics(sites, now, started, "echo", Some(wave_round))
+                })
+                .collect();
+            eprintln!(
+                "TRACE_ASSERT wall={wall} now={now} wave_round={wave_round:?} source_index={from} target_index={to} source={:?} target={peer:?} selected={selected:?} actual_hops={:?} installed_labels={installed:?} installed_egress=unknown_dynamic_selection observed_later_hops=unknown assertion_raw_graph={:?} assertion_projected_graph={:?} assertion_records={records:?}",
+                source.id(),
+                source.path_runtime.paths.hops(selected.path),
+                state.autonomy.topology.snapshot(&state.members, wall, now),
+                source.mesh_topology(wall, now)
             );
-        };
+        }
+        assert_eq!(
+            (view.peer, view.next_hop, view.kind),
+            (peer, peer, bee_core::transport::TransportKind::Udp4),
+            "{}",
+            four_member_diagnostics(sites, now, started, "echo", Some(wave_round))
+        );
+    };
     let mut exchanges = 0;
     let mut now = deadline;
     for (wave, legs) in waves.into_iter().enumerate() {

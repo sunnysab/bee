@@ -9,7 +9,7 @@ use bee_core::{
     },
 };
 
-const NET: NetworkId = [7; 32];
+const NET: NetworkId = [7; 6];
 const OWNER: NodeId = [3; 32];
 const EPOCH: u64 = 1;
 const WALL: u64 = 1_000;
@@ -388,7 +388,7 @@ fn context_binding_initialization_lock_and_permission_policy() {
     ));
     drop(store);
     for (network, owner, governance, epoch) in [
-        ([8; 32], OWNER, root.public(), EPOCH),
+        ([8; 6], OWNER, root.public(), EPOCH),
         (NET, [8; 32], root.public(), EPOCH),
         (NET, OWNER, [8; 32], EPOCH),
         (NET, OWNER, root.public(), EPOCH + 1),
@@ -630,7 +630,7 @@ fn invalid_candidate_neither_changes_health_nor_advances_generation() {
     // Both an empty state and a foreign-network state are behind or unrelated.
     let empty = State::new(NET, root.public(), EPOCH).unwrap();
     assert!(store.commit(empty).is_err());
-    let foreign = State::new([6; 32], root.public(), EPOCH).unwrap();
+    let foreign = State::new([6; 6], root.public(), EPOCH).unwrap();
     assert!(store.commit(foreign).is_err());
     assert!(store.is_healthy());
     assert_eq!(store.generation(), generation);

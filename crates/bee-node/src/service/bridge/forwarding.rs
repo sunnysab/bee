@@ -229,11 +229,14 @@ impl Bridge {
         if remote != received.peer || remote != received.ingress {
             return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
         }
-        if let Some(grant) = grant
-            && (grant.node_id() != remote
-                || !grant.addresses.iter().any(|entry| entry.address == source))
-        {
+        if grant.is_some_and(|grant| grant.node_id() != remote) {
             return Err(Error::Invalid("PEERING_SOURCE_NOT_GRANTED"));
+        }
+        if let Some(grant) = grant
+            && !grant.addresses.iter().any(|entry| entry.address == source)
+        {
+            node.transit_authorizes(context, grant, source, destination, wall)
+                .map_err(|_| Error::Invalid("PEERING_SOURCE_NOT_GRANTED"))?;
         }
         let route = node
             .peering_import(source)

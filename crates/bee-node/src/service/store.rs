@@ -21,7 +21,7 @@ use std::{
     path::Path,
 };
 
-const PREFIX: usize = 68;
+const PREFIX: usize = 42;
 const CAPACITY: usize = 4096;
 const RECORD_MAX: usize = SERVICE_OBJECT_MAX;
 const ROW: usize = 2 + RECORD_MAX + TICKET_LEN + 1;
@@ -229,7 +229,7 @@ impl Store {
         authorities: Vec<[u8; 32]>,
         initialize: bool,
     ) -> Result<Self> {
-        if network == [0; 32] || owner == [0; 32] {
+        if network == [0; 6] || owner == [0; 32] {
             return Err(Error::Invalid("BAD_SERVICE_STATE_CONTEXT"));
         }
         validate_authorities(&authorities)?;
@@ -272,8 +272,8 @@ impl Store {
         }
         let mut prefix = [0; PREFIX];
         prefix[..4].copy_from_slice(&MAGIC);
-        prefix[4..36].copy_from_slice(&network);
-        prefix[36..].copy_from_slice(&owner);
+        prefix[4..10].copy_from_slice(&network);
+        prefix[10..].copy_from_slice(&owner);
         if initialize {
             file.write_all(&prefix)?;
             file.write_all(&encode_slot(&prefix, 1, &[], false)?)?;
@@ -489,7 +489,7 @@ mod tests {
     use crate::test_support::TempDir;
     use bee_core::{identity::Identity, membership::TicketClaims, service::Claims};
 
-    const NET: NetworkId = [7; 32];
+    const NET: NetworkId = [7; 6];
     const OWNER: NodeId = [3; 32];
     const WALL: u64 = 1_000;
 
@@ -682,7 +682,7 @@ mod tests {
         let store = open(&temp, &root, false).unwrap();
         assert!(store.unavailable().unwrap());
         drop(store);
-        assert!(Store::open(&temp.path(), [8; 32], OWNER, vec![root.public()], false).is_err());
+        assert!(Store::open(&temp.path(), [8; 6], OWNER, vec![root.public()], false).is_err());
         assert!(Store::open(&temp.path(), NET, [8; 32], vec![root.public()], false).is_err());
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(

@@ -962,7 +962,7 @@ struct GuestResource {
     local_service: Hex<16>,
 }
 
-fn guest_resource(params: &Value, network: [u8; 32]) -> Result<[u8; 16]> {
+fn guest_resource(params: &Value, network: [u8; 6]) -> Result<[u8; 16]> {
     let p: GuestResource = typed(params.clone())?;
     if p.guest.0 == [0; 32] || p.local_service.0 == [0; 16] {
         return Err(BAD);

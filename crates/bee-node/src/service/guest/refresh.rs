@@ -188,12 +188,12 @@ impl Floor {
         let mut path = sequence.as_os_str().to_os_string();
         path.push(format!(".credential-{}", scope.index));
         let path = PathBuf::from(path);
-        let mut bytes = [0; 129];
-        bytes[..32].copy_from_slice(&scope.network);
-        bytes[32..64].copy_from_slice(&scope.guest);
-        bytes[64..96].copy_from_slice(&scope.pin);
-        bytes[96..128].copy_from_slice(&scope.grant);
-        bytes[128] = scope.index;
+        let mut bytes = [0; 103];
+        bytes[..6].copy_from_slice(&scope.network);
+        bytes[6..38].copy_from_slice(&scope.guest);
+        bytes[38..70].copy_from_slice(&scope.pin);
+        bytes[70..102].copy_from_slice(&scope.grant);
+        bytes[102] = scope.index;
         let scope = refresh::digest(&bytes);
         let mut floor = Self {
             path,
@@ -345,7 +345,7 @@ mod tests {
             let guest = Identity::generate().unwrap();
             let member = Identity::generate().unwrap();
             let scope = Scope {
-                network: [1; 32],
+                network: [1; 6],
                 guest: guest.public(),
                 pin: member.public(),
                 grant: [4; 32],
@@ -408,7 +408,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let sequence = dir.join("sequence");
         let scope = Scope {
-            network: [1; 32],
+            network: [1; 6],
             guest: [2; 32],
             pin: [3; 32],
             grant: [4; 32],

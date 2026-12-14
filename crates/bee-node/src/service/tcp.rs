@@ -28,28 +28,15 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::io::Interest;
+use tokio::{
+    io::Interest,
+    sync::{Semaphore, SemaphorePermit},
+};
 
-static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
-static PROBES: AtomicUsize = AtomicUsize::new(0);
+static CONNECTIONS: Semaphore = Semaphore::const_new(64);
+static PROBES: Semaphore = Semaphore::const_new(4);
 static PROBE_RATE: LazyLock<Mutex<(Instant, crate::Bucket)>> =
     LazyLock::new(|| Mutex::new((Instant::now(), crate::Bucket::new(16, 16))));
-struct Permit(&'static AtomicUsize);
-impl Permit {
-    fn take(counter: &'static AtomicUsize, max: usize) -> Option<Self> {
-        counter
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < max).then(|| n + 1)
-            })
-            .ok()
-            .map(|_| Self(counter))
-    }
-}
-impl Drop for Permit {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
 
 const MAX_BACKENDS: usize = 16;
 const MAX_BUFFER: usize = 16 * 1024;
@@ -603,7 +590,7 @@ impl Inner {
     /// Admission is the only place that mints slots, so the live task count is bounded by
     /// `max_connections` here and by 64 process-wide in [`CONNECTIONS`].
     fn reserve(self: &Arc<Self>) -> Option<Slot> {
-        let global = Permit::take(&CONNECTIONS, 64)?;
+        let global = CONNECTIONS.try_acquire().ok()?;
         self.slots
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < self.limits.max_connections).then(|| n + 1)
@@ -648,7 +635,7 @@ impl Inner {
             if budget.is_zero() {
                 return;
             }
-            let Some(_probe) = Permit::take(&PROBES, 4) else {
+            let Ok(_probe) = PROBES.try_acquire() else {
                 return;
             };
             let allowed = {
@@ -1092,7 +1079,7 @@ async fn probe_loop(inner: Arc<Inner>) {
 
 struct Slot {
     inner: Arc<Inner>,
-    _global: Permit,
+    _global: SemaphorePermit<'static>,
 }
 
 impl Drop for Slot {
@@ -2286,18 +2273,18 @@ mod tests {
             }
             assert!(proxy.0.reserve().is_none());
         }
-        assert_eq!(CONNECTIONS.load(Ordering::SeqCst), 64);
+        assert_eq!(CONNECTIONS.available_permits(), 0);
         assert!(proxies[4].0.reserve().is_none());
         drop(slots.pop());
         let replacement = proxies[4].0.reserve().unwrap();
-        assert_eq!(CONNECTIONS.load(Ordering::SeqCst), 64);
+        assert_eq!(CONNECTIONS.available_permits(), 0);
         drop(replacement);
         drop(slots);
-        assert_eq!(CONNECTIONS.load(Ordering::SeqCst), 0);
-        let probes: Vec<_> = (0..4).map(|_| Permit::take(&PROBES, 4).unwrap()).collect();
-        assert!(Permit::take(&PROBES, 4).is_none());
+        assert_eq!(CONNECTIONS.available_permits(), 64);
+        let probes: Vec<_> = (0..4).map(|_| PROBES.try_acquire().unwrap()).collect();
+        assert!(PROBES.try_acquire().is_err());
         drop(probes);
-        assert_eq!(PROBES.load(Ordering::SeqCst), 0);
+        assert_eq!(PROBES.available_permits(), 4);
         assert!(
             Limits {
                 max_connections: 17,

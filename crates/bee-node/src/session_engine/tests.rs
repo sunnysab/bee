@@ -293,7 +293,12 @@ fn session_cookie_rotation_failure_preserves_keys_time_and_rotation_count() {
         let cookie = node
             .session_engine
             .cookies()
-            .retry(node.trust.network, source, id, WALL)
+            .retry(
+                bee_core::SessionScope::Member(node.trust.network).bytes(),
+                source,
+                id,
+                WALL,
+            )
             .unwrap()
             .cookie;
         let rotations = node.stats.cookie_key_rotations;
@@ -306,7 +311,7 @@ fn session_cookie_rotation_failure_preserves_keys_time_and_rotation_count() {
         assert_eq!(node.stats.cookie_key_rotations, rotations);
         assert_eq!(node.session_engine.cookie_rotated, rotated_at);
         assert!(node.session_engine.cookies().verify(
-            node.trust.network,
+            bee_core::SessionScope::Member(node.trust.network).bytes(),
             source,
             id,
             &cookie,
@@ -316,9 +321,13 @@ fn session_cookie_rotation_failure_preserves_keys_time_and_rotation_count() {
         assert_eq!(node.stats.cookie_key_rotations, rotations + 1);
         assert_eq!(node.session_engine.cookie_rotated, now);
         assert_eq!(
-            node.session_engine
-                .cookies()
-                .verify(node.trust.network, source, id, &cookie, WALL),
+            node.session_engine.cookies().verify(
+                bee_core::SessionScope::Member(node.trust.network).bytes(),
+                source,
+                id,
+                &cookie,
+                WALL
+            ),
             now == 60_000
         );
     }

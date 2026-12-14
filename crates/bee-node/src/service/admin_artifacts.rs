@@ -113,7 +113,7 @@ struct AuthorityInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claims {
-    network: Hex<32>,
+    network: Hex<6>,
     subject: Hex<32>,
     revision: Decimal,
     valid_from: Decimal,
@@ -125,7 +125,7 @@ struct Claims {
 pub(super) fn issuance(
     params: Value,
     revoke: bool,
-    network: [u8; 32],
+    network: [u8; 6],
 ) -> Result<([u8; 32], TicketClaims)> {
     if revoke && (params["claims"].get("relay").is_some() || params["claims"].get("data").is_some())
     {
@@ -169,7 +169,7 @@ pub(super) struct Authority {
 impl Authority {
     pub fn open(
         directory: &Path,
-        network: [u8; 32],
+        network: [u8; 6],
         signer: Identity,
         initialize: bool,
     ) -> Result<Self> {

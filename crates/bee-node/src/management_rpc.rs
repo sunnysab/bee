@@ -373,7 +373,7 @@ actions! {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimsDto {
-    pub network: Hex<32>,
+    pub network: Hex<6>,
     pub epoch: Decimal,
     pub author_seq: Decimal,
     pub issued: Decimal,
@@ -834,28 +834,8 @@ pub struct ExposureLeasePut {
 
 /// RFC 4648 standard alphabet and padding for the signing input.
 pub fn signing_input_base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for group in bytes.chunks(3) {
-        let a = group[0];
-        let b = group.get(1).copied().unwrap_or(0);
-        let c = group.get(2).copied().unwrap_or(0);
-        let push =
-            |output: &mut String, index: u8| output.push(char::from(ALPHABET[usize::from(index)]));
-        push(&mut output, a >> 2);
-        push(&mut output, ((a & 3) << 4) | (b >> 4));
-        if group.len() > 1 {
-            push(&mut output, ((b & 15) << 2) | (c >> 6));
-        } else {
-            output.push('=');
-        }
-        if group.len() > 2 {
-            push(&mut output, c & 63);
-        } else {
-            output.push('=');
-        }
-    }
-    output
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    STANDARD.encode(bytes)
 }
 
 /// Bounded RFC 4648 standard decoding with canonical padding and tail bits.
@@ -863,38 +843,11 @@ pub fn signing_input_base64(bytes: &[u8]) -> String {
 /// 解码结果只用于 Linux 的管理面输入（票据、rejoin 包与运行时 API 测试）。
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn decode_base64(text: &str, max: usize) -> Result<Vec<u8>> {
-    let bytes = text.as_bytes();
-    if bytes.len() > max.div_ceil(3) * 4 || !bytes.len().is_multiple_of(4) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    if text.len() > max.div_ceil(3) * 4 || !text.len().is_multiple_of(4) {
         return Err(BAD);
     }
-    let digit = |byte| match byte {
-        b'A'..=b'Z' => Ok(byte - b'A'),
-        b'a'..=b'z' => Ok(byte - b'a' + 26),
-        b'0'..=b'9' => Ok(byte - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(BAD),
-    };
-    let mut output = Vec::with_capacity(bytes.len() / 4 * 3);
-    let (groups, _) = bytes.as_chunks::<4>();
-    for (index, &[a, b, c, d]) in groups.iter().enumerate() {
-        let (a, b) = (digit(a)?, digit(b)?);
-        output.push((a << 2) | (b >> 4));
-        match (c, d) {
-            (b'=', b'=') if index + 1 == groups.len() && b & 15 == 0 => {}
-            (c, b'=') if index + 1 == groups.len() => {
-                let c = digit(c)?;
-                if c & 3 != 0 {
-                    return Err(BAD);
-                }
-                output.push((b << 4) | (c >> 2));
-            }
-            (c, d) => {
-                let (c, d) = (digit(c)?, digit(d)?);
-                output.extend_from_slice(&[(b << 4) | (c >> 2), (c << 6) | d]);
-            }
-        }
-    }
+    let output = STANDARD.decode(text).map_err(|_| BAD)?;
     if output.len() > max {
         return Err(BAD);
     }
@@ -907,10 +860,31 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn base64_preserves_canonical_forms_and_bounds() {
+        for (text, bytes) in [
+            ("", &b""[..]),
+            ("Zg==", &b"f"[..]),
+            ("Zm8=", &b"fo"[..]),
+            ("+/8=", &[251, 255][..]),
+        ] {
+            assert_eq!(signing_input_base64(bytes), text);
+            assert_eq!(decode_base64(text, bytes.len()).unwrap(), bytes);
+            if !bytes.is_empty() {
+                assert!(decode_base64(text, bytes.len() - 1).is_err());
+            }
+        }
+        for text in [
+            "Zg", "Zg=", "Zg===", "Zh==", "Zm9=", "Zg==\n", "-_8=", "=AAA",
+        ] {
+            assert!(decode_base64(text, 100).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
     fn prepare_op_rejects_unknown_firewall_rule_fields() {
         let mut params = json!({
             "claims": {
-                "network": "01".repeat(32), "epoch": "1", "author_seq": "1", "issued": "100",
+                "network": "01".repeat(6), "epoch": "1", "author_seq": "1", "issued": "100",
                 "expires": "1000", "capability_proof": "00".repeat(32), "parents": [],
             },
             "author_public": "02".repeat(32),

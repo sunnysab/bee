@@ -1192,7 +1192,7 @@ mod tests {
                     Host::bind(
                         address.parse().unwrap(),
                         std::path::Path::new("unused-budget"),
-                        [1; 32],
+                        [1; 6],
                         [2; 32],
                         true
                     ),
@@ -1217,7 +1217,7 @@ mod tests {
             assert!(Host::native_context(node, &permit).is_ok());
             assert!(Host::native_context(node, &unrelated).is_err());
             let network = node.trust.network;
-            node.trust.network = [0; 32];
+            node.trust.network = [0; 6];
             assert!(Host::native_context(node, &permit).is_err());
             node.trust.network = network;
             permit.close();

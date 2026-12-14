@@ -1,7 +1,7 @@
 use super::*;
 use bee_core::identity::Identity;
 
-const NETWORK: NetworkId = [1; 32];
+const NETWORK: NetworkId = [1; 6];
 const REALM: RealmId = [2; 16];
 const NODE: bee_core::NodeId = [3; 32];
 const POOL: PoolId = [4; 16];
@@ -382,7 +382,7 @@ fn malformed_semantic_values_are_rejected() {
 fn planning_checks_context_and_changed_reservation_references() {
     let state = State::new(NETWORK, [1; 32], EPOCH).unwrap();
     let mut desired = parse(&full_toml());
-    desired.network = [2; 32];
+    desired.network = [2; 6];
     assert!(matches!(
         plan_network_changes(&desired, &state),
         Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"))

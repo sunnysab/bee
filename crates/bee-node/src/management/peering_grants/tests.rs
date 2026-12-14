@@ -7,15 +7,29 @@ use bee_core::{
 };
 
 const WALL: u64 = 1000;
-const LOCAL: NetworkId = [7; 32];
-const REMOTE: NetworkId = [8; 32];
+const LOCAL: NetworkId = [7; 6];
+const REMOTE: NetworkId = [8; 6];
 const PURPOSE: GrantPurpose = GrantPurpose::RecipientToPublisher;
 
-fn declaration(root: &Identity, issuer: &Identity, local: bool) -> ExportDeclaration {
+/// `local_root` 和 `remote_root` 是两侧治理根；两份声明必须派生出同一个配对身份。
+/// `local` 为真表示本网是发布方，声明由本网根签发；否则由对端根签发。
+fn declaration(
+    local_root: &Identity,
+    remote_root: &Identity,
+    issuer: &Identity,
+    local: bool,
+) -> ExportDeclaration {
+    let (signer, publisher_root, recipient_root) = if local {
+        (local_root, local_root.public(), remote_root.public())
+    } else {
+        (remote_root, remote_root.public(), local_root.public())
+    };
     let prefix = CidrPrefix::new("10.0.0.0".parse().unwrap(), 8).unwrap();
     ExportDeclaration {
         publisher: if local { LOCAL } else { REMOTE },
+        publisher_root,
         recipient: if local { REMOTE } else { LOCAL },
+        recipient_root,
         direction: if local {
             PURPOSE
         } else {
@@ -23,7 +37,7 @@ fn declaration(root: &Identity, issuer: &Identity, local: bool) -> ExportDeclara
         },
         version: 1,
         generation: 1,
-        issuer: root.public(),
+        issuer: signer.public(),
         not_before: WALL,
         expires: WALL + 1800,
         gateways: vec![],
@@ -34,7 +48,7 @@ fn declaration(root: &Identity, issuer: &Identity, local: bool) -> ExportDeclara
         credential_issuers: vec![issuer.public()],
         signature: [0; 64],
     }
-    .sign(root)
+    .sign(signer)
     .unwrap()
 }
 
@@ -49,10 +63,12 @@ fn delegation(declaration: ExportDeclaration, dir: &Path) -> LocalGrantDelegatio
 fn fixture(local: bool) -> (Lab, MemberGrant) {
     let signer = Identity::generate().unwrap();
     let remote = Identity::generate().unwrap();
-    let remote_d = declaration(&remote, &remote, false);
     let mut lab =
         Lab::with_prepared_management(2, true, crate::Limits::default(), |root, ids, dir| {
-            let declarations = [declaration(root, &signer, true), remote_d.clone()];
+            let declarations = [
+                declaration(root, &remote, &signer, true),
+                declaration(root, &remote, &remote, false),
+            ];
             let actions = declarations.iter().map(|d| {
                 let digest = peering_content_digest(&d.encode().unwrap());
                 Action::PeeringApproval(PeeringApproval {
@@ -84,7 +100,8 @@ fn fixture(local: bool) -> (Lab, MemberGrant) {
             observations.save(&dir.join("observations")).unwrap();
             Lab::management_configs(root, ids, dir, &state)
         });
-    let d = declaration(&lab.root, &signer, true);
+    let remote_d = declaration(&lab.root, &remote, &remote, false);
+    let d = declaration(&lab.root, &remote, &signer, true);
     let index = usize::from(!local);
     let authority = lab.nodes[0].id();
     let initial = MemberGrant {
@@ -188,7 +205,7 @@ fn direct_member_renews_over_authenticated_udp_and_replays_are_idempotent() {
         node.install_local_grant(context, old, WALL + 10, 10_000),
         Err(Error::Invalid("PEERING_STALE_GRANT"))
     ));
-    let other = PeerContextId::derive((LOCAL, node.id()), ([9; 32], authority)).unwrap();
+    let other = PeerContextId::derive((LOCAL, node.id()), ([9; 6], authority)).unwrap();
     assert!(
         node.install_local_grant(other, grant.clone(), WALL + 10, 10_000)
             .is_err()
@@ -321,7 +338,7 @@ fn grant_packets_are_direct_and_cannot_select_a_different_member_or_network() {
             .is_err()
     );
     request.gateway = peer;
-    request.recipient = [9; 32];
+    request.recipient = [9; 6];
     assert!(
         node.receive_management(peer, &packet(&request), WALL + 10, 10_000)
             .is_err()
@@ -419,4 +436,79 @@ fn rotation_without_a_new_approval_keeps_the_current_grant_and_schedule() {
     assert_eq!(node.local_peering_grant(PURPOSE).unwrap().1, &issued);
     let link = &node.peering.dynamic_links[&context.bytes()];
     assert_eq!(link.rotation_status(WALL + 10, 10_000)["phase"], "active");
+}
+
+#[test]
+fn transit_requires_separate_approval_and_honors_revocation() {
+    use bee_core::peering::transit::{TransitExpectation, TransitScope};
+
+    let (mut lab, member_grant) = fixture(false);
+    lab.pump(0, 5_000);
+    let holder = lab.nodes[1].id();
+    let node = &mut lab.nodes[0];
+    let plane = node.management_plane.as_ref().unwrap();
+    let (_, delegations) = plane.grants.as_ref().unwrap().signing.as_ref().unwrap();
+    let d = &delegations[0];
+    let source = CidrPrefix::new([10, 1, 0, 1].into(), 32).unwrap();
+    let destination = CidrPrefix::new([10, 0, 0, 1].into(), 32).unwrap();
+    let scope =
+        TransitScope::for_declaration(&d.declaration, d.audience, source, destination).unwrap();
+    assert!(matches!(
+        node.issue_transit_grant(holder, scope, WALL + 5, 5000),
+        Err(Error::Invalid("TRANSIT_APPROVAL_DENIED"))
+    ));
+    let approval = scope.approval(1, [0; 32], true).unwrap();
+    let key = approval.import_key;
+    let op = super::super::tests::op(
+        plane.signer.as_ref().unwrap(),
+        plane.state.next_root_sequence().unwrap(),
+        Action::PeeringApproval(approval),
+        vec![],
+    );
+    node.submit_config(op, WALL + 5, 5000).unwrap();
+    lab.pump(5000, 8000);
+    let node = &mut lab.nodes[0];
+    let grant = node
+        .issue_transit_grant(holder, scope, WALL + 8, 8000)
+        .unwrap();
+    assert_eq!(grant.subject, member_grant.subject);
+    assert_ne!(grant.issuer, member_grant.issuer);
+    let state = node.authorized_config().unwrap();
+    let mut expected = TransitExpectation {
+        scope,
+        issuer: state.root(),
+        ticket_revision: member_grant.ticket_revision,
+        revision: scope.approved_revision(state).ok(),
+    };
+    let query = |expected: &TransitExpectation| {
+        grant.authorize(
+            expected,
+            holder,
+            scope.peering(),
+            source.addr(),
+            destination.addr(),
+            WALL + 10,
+        )
+    };
+    query(&expected).unwrap();
+    let plane = node.management_plane.as_ref().unwrap();
+    let current = state.peering_approval(&key).unwrap();
+    let revoke = scope.approval(1, current.op, false).unwrap();
+    let op = super::super::tests::op(
+        plane.signer.as_ref().unwrap(),
+        plane.state.next_root_sequence().unwrap(),
+        Action::PeeringApproval(revoke),
+        vec![],
+    );
+    node.submit_config(op, WALL + 8, 8000).unwrap();
+    lab.pump(8000, 10_000);
+    let node = &lab.nodes[0];
+    expected.revision = scope
+        .approved_revision(node.authorized_config().unwrap())
+        .ok();
+    assert!(query(&expected).is_err());
+    assert!(matches!(
+        node.issue_transit_grant(holder, scope, WALL + 10, 10_000),
+        Err(Error::Invalid("TRANSIT_APPROVAL_DENIED"))
+    ));
 }

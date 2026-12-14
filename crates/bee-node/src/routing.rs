@@ -231,7 +231,7 @@ pub struct Routes {
 impl Routes {
     pub fn new(config: Config, network: NetworkId, boot: [u8; 16], now: u64) -> Result<Self> {
         config.validate()?;
-        if network == [0; 32] || boot == [0; 16] {
+        if network == [0; 6] || boot == [0; 16] {
             return Err(Error::Invalid("ROUTE_BAD_LOCAL_CONTEXT"));
         }
         let resolution = resolve_routes(&[], &[], &config.accept, now);

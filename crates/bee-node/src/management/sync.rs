@@ -16,14 +16,14 @@ use bee_wire::control::MANAGEMENT_MESSAGE_MAX;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// type | schema | network | epoch | round.
-const HEADER: usize = 51;
+const HEADER: usize = 25;
 const SCHEMA: u16 = 1;
 /// Frozen 0x14 payload ceiling, shared with the CONTROL codec.
 const MAX_MESSAGE: usize = MANAGEMENT_MESSAGE_MAX;
 const MAX_RECORDS: usize = 8;
 /// SnapshotChunk payload: common header + snapshot id/index/length fields.
 const MAX_CHUNK: usize = MAX_MESSAGE - HEADER - 32 - 4 - 2;
-const CHECKPOINT_LEN: usize = 4 + 2 + 32 + 8 + 8 + 32 + 32 + 64;
+const CHECKPOINT_LEN: usize = 4 + 2 + 6 + 8 + 8 + 32 + 32 + 64;
 const SNAPSHOT_STALL: u64 = 10_000;
 // Require useful progress even if an occasional chunk keeps the idle timer alive.
 // Four chunks/s leaves room in the host's 8 messages/s for Hello and retries.
@@ -173,7 +173,7 @@ impl Message {
             }
             Self::Proposal(op) => blob(&mut out, &op.encode()?, MAX_OP)?,
             Self::SnapshotManifest { id, length } => {
-                if *length < 154 || *length as usize > MAX_SNAPSHOT {
+                if *length < 128 || *length as usize > MAX_SNAPSHOT {
                     return Err(Error::Invalid("MANAGEMENT_BAD_SNAPSHOT_LENGTH"));
                 }
                 out.extend(*id);
@@ -240,7 +240,7 @@ impl Message {
             9 => {
                 let id = r.array()?;
                 let length = r.u32()?;
-                if length < 154 || length as usize > MAX_SNAPSHOT {
+                if length < 128 || length as usize > MAX_SNAPSHOT {
                     return Err(Error::Invalid("MANAGEMENT_BAD_SNAPSHOT_LENGTH"));
                 }
                 Self::SnapshotManifest { id, length }
@@ -295,7 +295,7 @@ impl Message {
 impl Packet {
     /// Length and value gates run before any body allocation.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.network == [0; 32] {
+        if self.network == [0; 6] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         if self.epoch == 0 {
@@ -331,7 +331,7 @@ impl Packet {
             return Err(Error::Invalid("MANAGEMENT_BAD_SCHEMA"));
         }
         let network: NetworkId = r.array()?;
-        if network == [0; 32] {
+        if network == [0; 6] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         let epoch = r.u64()?;
@@ -490,7 +490,7 @@ pub struct Sync {
 
 impl Sync {
     pub fn new(network: NetworkId, epoch: u64) -> Result<Self> {
-        if network == [0; 32] {
+        if network == [0; 6] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         if epoch == 0 {
@@ -1180,7 +1180,7 @@ mod snapshot_admission_tests {
 
     #[test]
     fn sustained_snapshot_progress_is_required_and_cooldown_allows_failover() {
-        let network = [1; 32];
+        let network = [1; 6];
         let root = Identity::generate().unwrap();
         let state = State::new(network, root.public(), 1).unwrap();
         let slow = [2; 32];

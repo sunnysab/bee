@@ -118,7 +118,7 @@ impl Node {
             .saturating_add(frame.len() as u64);
         let parsed = bee_wire::envelope::SignedFrame::decode(frame, guest_control::FRAME_MAX)?;
         if parsed.header.message_type != 1
-            || *parsed.network != self.trust.network
+            || *parsed.network != bee_core::SessionScope::Member(self.trust.network).bytes()
             || *parsed.recipient != self.id()
         {
             return Err(Error::Invalid("GUEST_INITIAL_CONTEXT"));
@@ -133,16 +133,23 @@ impl Node {
         if id == [0; 16] || mode != SessionMode::NeighborAuth {
             return Err(Error::Invalid("GUEST_INITIAL_MODE"));
         }
-        if !self
-            .session_engine
-            .cookies()
-            .verify(self.trust.network, peer, id, &cookie, wall)
-        {
+        if !self.session_engine.cookies().verify(
+            bee_core::SessionScope::Member(self.trust.network).bytes(),
+            peer,
+            id,
+            &cookie,
+            wall,
+        ) {
             self.admission.retry(peer.ip(), now, &self.limits)?;
             let retry = self
                 .session_engine
                 .cookies()
-                .retry(self.trust.network, peer, id, wall)?
+                .retry(
+                    bee_core::SessionScope::Member(self.trust.network).bytes(),
+                    peer,
+                    id,
+                    wall,
+                )?
                 .encode()?
                 .to_vec();
             if retry.len() > frame.len().saturating_mul(3) {

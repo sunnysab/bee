@@ -1,5 +1,7 @@
 use super::{FRAME_BUDGET, Peering, PeeringRoute, RETRY_MS, RemoteReady, peering_ready};
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
+#[cfg(target_os = "linux")]
+use bee_core::topology::CrossLinkSession;
 use bee_core::{
     EpochId, Error, NetworkId, NodeId, PeerContextId, Result, SessionScope,
     control::{IngressMode, Payload},
@@ -28,8 +30,8 @@ const KEEPALIVE_INTERVAL_MS: u64 = 15_000;
 /// 对端治理根签发、本地治理已批准的精确委派。只能通过 `Node::authorize_dynamic_peering` 取得。
 #[derive(Clone)]
 pub struct DynamicPeeringTrust {
-    expected: GrantExpectation,
-    declaration: Arc<ExportDeclaration>,
+    pub(super) expected: GrantExpectation,
+    pub(super) declaration: Arc<ExportDeclaration>,
     approval_key: [u8; 32],
     approval_op: [u8; 32],
 }
@@ -86,7 +88,7 @@ impl DynamicPeeringTrust {
                 })
             {
                 self.check_routes(&route.export_prefixes, &route.import_prefixes)?;
-                route.check_import_grant(grant)?;
+                node.check_import_grant(route, grant, wall)?;
             }
         }
         let allowed = match grant.purpose {
@@ -180,6 +182,8 @@ pub struct DynamicPeeringEntry {
 /// 一条动态链路的本地凭据、对端委派和可达地址。角色由双方凭据的方向决定。
 pub struct DynamicLinkConfig {
     pub local_grant: MemberGrant,
+    pub transit_grants: Vec<bee_core::peering::transit::TransitGrant>,
+    pub local_declaration: Option<Arc<ExportDeclaration>>,
     pub trust: DynamicPeeringTrust,
     pub endpoints: Vec<SocketAddr>,
     pub export_prefixes: Vec<CidrPrefix>,
@@ -198,9 +202,11 @@ pub(crate) struct DynamicIngress<'a> {
 }
 
 pub(crate) struct DynamicLink {
-    id: PeerLinkId,
-    trust: DynamicPeeringTrust,
+    pub(super) id: PeerLinkId,
+    pub(super) trust: DynamicPeeringTrust,
     pub(crate) local_grant: MemberGrant,
+    pub(super) transit_grants: Vec<bee_core::peering::transit::TransitGrant>,
+    pub(super) local_declaration: Option<Arc<ExportDeclaration>>,
     #[cfg(target_os = "linux")]
     pub(crate) renewal: Option<crate::management::peering_grants::GrantRenewal>,
     #[cfg(target_os = "linux")]
@@ -410,11 +416,25 @@ impl Peering {
 }
 
 impl Node {
+    fn dynamic_local_boot(&self) -> Option<[u8; 16]> {
+        #[cfg(target_os = "linux")]
+        {
+            self.enrollment.as_ref().map(|e| e.autonomy.boot_id())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     fn dynamic_link_id(
         &self,
         grant: &MemberGrant,
-        expected: &GrantExpectation,
+        trust: &DynamicPeeringTrust,
     ) -> Result<PeerLinkId> {
+        let expected = &trust.expected;
+        let local_root = trust.declaration.recipient_root;
+        let remote_root = trust.declaration.publisher_root;
         let (local_role, remote_role) = dynamic_roles(grant.purpose, expected.purpose)?;
         if grant.publisher != self.trust.network
             || grant.recipient != expected.publisher
@@ -424,7 +444,14 @@ impl Node {
             return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
         }
         Ok(PeerLinkId {
-            pair: NetworkPairId::derive(self.trust.network, expected.publisher)?,
+            pair: NetworkPairId::derive(
+                self.trust.network,
+                &local_root,
+                expected.publisher,
+                &remote_root,
+            )?,
+            local_root,
+            remote_root,
             local_network: self.trust.network,
             remote_network: expected.publisher,
             local_node: self.id(),
@@ -451,13 +478,15 @@ impl Node {
         let mut links = Vec::with_capacity(configs.len());
         for config in configs {
             let DynamicLinkConfig {
+                transit_grants,
+                local_declaration,
                 local_grant,
                 trust,
                 endpoints,
                 export_prefixes,
                 import_prefixes,
             } = config;
-            let id = self.dynamic_link_id(&local_grant, &trust.expected)?;
+            let id = self.dynamic_link_id(&local_grant, &trust)?;
             let context = id.context()?;
             let key = context.bytes();
             if self.peering.peers.contains_key(&key)
@@ -474,6 +503,8 @@ impl Node {
                 id,
                 trust,
                 local_grant,
+                transit_grants,
+                local_declaration,
                 endpoints,
                 #[cfg(target_os = "linux")]
                 renewal: None,
@@ -513,7 +544,11 @@ impl Node {
         observations: &PeeringObservationStore,
         wall: u64,
     ) -> Result<DynamicPeeringTrust> {
-        if expected.recipient != self.trust.network || declaration.issuer != remote_root {
+        if expected.recipient != self.trust.network
+            || declaration.issuer != remote_root
+            || declaration.publisher_root != remote_root
+            || declaration.recipient_root != self.authorized_config()?.root()
+        {
             return Err(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"));
         }
         declaration.verify_for_network(expected.publisher, expected.recipient, wall)?;
@@ -554,7 +589,7 @@ impl Node {
         })
     }
 
-    /// 向指定网关发送跨网握手首帧。双方使用协议版本 1 和空的附加授权引用。
+    /// 向指定网关发送跨网握手首帧。双方使用协议版本 2 和空的附加授权引用。
     /// 调用方负责核验本地授权的签发资格、撤销状态及其上级有效期限。
     /// 单次发起由调用方管理重试和路由。
     pub fn start_dynamic_peering(
@@ -566,7 +601,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<DynamicPeeringAttempt> {
-        let link = self.dynamic_link_id(&grant, &trust.expected)?;
+        let link = self.dynamic_link_id(&grant, &trust)?;
         if link.remote_network != remote_network
             || link.local_role != Role::Member
             || !(grant.not_before..grant.expires).contains(&wall)
@@ -585,7 +620,15 @@ impl Node {
         self.peering_handshake_capacity()?;
         self.admission.handshake(now)?;
         let endpoint = self.peering_endpoint(address)?;
-        let mut state = DynamicPeeringHandshake::new(&self.identity, instance, 1, &[], true, wall)?;
+        let mut state = DynamicPeeringHandshake::new(
+            &self.identity,
+            instance,
+            bee_wire::control::DYNAMIC_PEERING_VERSION,
+            &[],
+            true,
+            wall,
+            self.dynamic_local_boot(),
+        )?;
         let payload = Payload::PeeringSignal {
             instance: Box::new(instance.encode()?),
             step: 0,
@@ -704,6 +747,8 @@ impl Node {
                 id: link,
                 trust: entry.trust.clone(),
                 local_grant: attempt.grant,
+                transit_grants: Vec::new(),
+                local_declaration: None,
                 endpoints: Vec::new(),
                 #[cfg(target_os = "linux")]
                 renewal: None,
@@ -774,6 +819,8 @@ impl Node {
             return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
         }
         self.register_dynamic_link(DynamicLinkConfig {
+            transit_grants: Vec::new(),
+            local_declaration: None,
             local_grant: grant,
             trust,
             endpoints,
@@ -795,6 +842,8 @@ impl Node {
             return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
         }
         self.register_dynamic_link(DynamicLinkConfig {
+            transit_grants: Vec::new(),
+            local_declaration: None,
             local_grant: grant,
             trust,
             endpoints: Vec::new(),
@@ -982,6 +1031,12 @@ impl Node {
             .transpose()?;
         let label = entry.local_label;
         let path = entry.instance.handshake_id;
+        #[cfg(target_os = "linux")]
+        let previous_fact = link
+            .active
+            .as_ref()
+            .filter(|old| self.live_dynamic_cross_link(old, wall, now))
+            .and_then(|old| self.dynamic_cross_link_fact(old));
         if link.id.local_role == Role::Member {
             let (endpoint, id, output) = (entry.endpoint, link.id, entry.flight.output());
             self.peering
@@ -996,13 +1051,47 @@ impl Node {
             .paths
             .labels
             .activate_ms(label, path, 1, now)?;
+        #[cfg(target_os = "linux")]
+        if let Some(fact) = previous_fact {
+            let sent = self.publish_cross_link_down(&fact, wall, now);
+            // 策略关闭或回收会改变会话状态；普通发送错误不阻断仍有效的换代。
+            self.check_native()?;
+            let link = self
+                .peering
+                .dynamic_links
+                .get(&key)
+                .ok_or(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"))?;
+            let Some(DynamicAttempt::Pending(entry)) = &link.attempt else {
+                return Err(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"));
+            };
+            entry.check_pending(self, wall, now)?;
+            if entry.local_label != label
+                || entry.instance.handshake_id != path
+                || !self
+                    .path_runtime
+                    .paths
+                    .labels
+                    .get(label)
+                    .is_ok_and(|binding| {
+                        binding.state == LabelState::Active
+                            && binding.scope == SessionScope::Dynamic(entry.instance.link)
+                            && binding.path == path
+                            && now < binding.lease_until_ms()
+                    })
+            {
+                return Err(Error::Invalid("PEERING_NOT_READY"));
+            }
+            if let Err(error) = sent {
+                self.record_drop(error);
+            }
+        }
         let link = self
             .peering
             .dynamic_links
             .get_mut(&key)
-            .expect("registered link");
+            .ok_or(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"))?;
         let Some(DynamicAttempt::Pending(mut entry)) = link.attempt.take() else {
-            unreachable!()
+            return Err(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"));
         };
         if let Some((continuity, generation)) = renewal {
             entry.continuity = continuity;
@@ -1025,6 +1114,10 @@ impl Node {
             });
         }
         link.schedule_keepalive(now);
+        #[cfg(target_os = "linux")]
+        if let Some(fact) = previous_fact {
+            self.withdraw_cross_link(&fact);
+        }
         if let Some(old) = displaced {
             self.retire_dynamic_channel(&old.channel, now);
         }
@@ -1057,15 +1150,30 @@ impl Node {
             if installed != route {
                 return Err(Error::Invalid("BAD_PEERING_ROUTE"));
             }
-            self.check_direct_route(route, &link.local_grant, false)?;
+            self.check_direct_route(route, link, false)?;
             return Ok(None);
         }
         self.validate_peering_routes(&[], std::slice::from_ref(link))?;
         Ok(Some(route))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn withdraw_unavailable_cross_links(&mut self, wall: u64, now: u64) {
+        let unavailable: Vec<_> = self
+            .peering
+            .dynamic_sessions()
+            .filter(|entry| !self.live_dynamic_cross_link(entry, wall, now))
+            .filter_map(|entry| self.dynamic_cross_link_fact(entry))
+            .collect();
+        for fact in unavailable {
+            self.withdraw_cross_link(&fact);
+        }
+    }
+
     /// 清理到期会话。长期链路保留配置，等待下一次握手。
     pub fn reap_dynamic_peering_sessions(&mut self, wall: u64, now: u64) {
+        #[cfg(target_os = "linux")]
+        self.withdraw_unavailable_cross_links(wall, now);
         let mut retired = Vec::new();
         let mut unused = Vec::new();
         for (&key, link) in &mut self.peering.dynamic_links {
@@ -1133,6 +1241,14 @@ impl Node {
     }
 
     pub(super) fn close_dynamic_link(&mut self, link: DynamicLink, now: u64) {
+        #[cfg(target_os = "linux")]
+        if let Some(fact) = link
+            .active
+            .as_ref()
+            .and_then(|entry| self.dynamic_cross_link_fact(entry))
+        {
+            self.withdraw_cross_link(&fact);
+        }
         for entry in link.channels() {
             self.retire_dynamic_channel(entry, now);
         }
@@ -1159,6 +1275,225 @@ impl Node {
             return Err(Error::Invalid("PEERING_SESSION_CAPACITY"));
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn live_dynamic_cross_link(&self, entry: &DynamicPeeringEntry, wall: u64, now: u64) -> bool {
+        entry.remote_ready.is_some()
+            && entry.session.local_boot().is_some()
+            && entry.session.peer_boot().is_some()
+            && self.dynamic_local_boot() == entry.session.local_boot()
+            && !entry.endpoint.tcp
+            && !self.transports.tcp_only
+            && self.native_io.check_alive().is_ok()
+            && self.check_management_available().is_ok()
+            && self
+                .enrollment
+                .as_ref()
+                .is_some_and(|enrollment| enrollment.members.get(&self.id(), wall, now).is_ok())
+            && self.check_member_lease(self.id(), now, true).is_ok()
+            && self.live_dynamic_forwarding(entry, wall, now)
+            && entry
+                .trust
+                .check_grant(self, &entry.session.grant, wall, now)
+                .is_ok()
+            && self
+                .transports
+                .sockets
+                .get(entry.endpoint.socket)
+                .is_some_and(|socket| {
+                    socket
+                        .local_addr()
+                        .is_ok_and(|local| local.is_ipv6() == entry.endpoint.address.is_ipv6())
+                })
+            && self
+                .native_io
+                .transport_policy()
+                .check_peer(
+                    bee_core::native::Protocol::Udp,
+                    entry.instance.link.remote_node,
+                    entry.endpoint.address,
+                )
+                .is_ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dynamic_cross_link_fact(&self, entry: &DynamicPeeringEntry) -> Option<CrossLinkSession> {
+        let local_boot = entry.session.local_boot()?;
+        let peer_boot = entry.session.peer_boot()?;
+        // pair 已对排序后的完整网络根公钥作域分离哈希；截短值仅标识这一对根，不授予权限。
+        let pair = entry.instance.link.pair.bytes();
+        let peering: [u8; 16] = pair[..16].try_into().expect("fixed length");
+        let proof = entry.session.proof();
+        if peering == [0; 16] || proof == [0; 32] {
+            return None;
+        }
+        let deadline = self
+            .path_runtime
+            .paths
+            .labels
+            .get(entry.local_label)
+            .map_or(entry.expires_at_ms, |binding| {
+                entry.expires_at_ms.min(binding.lease_until_ms())
+            });
+        Some(CrossLinkSession {
+            local: entry.instance.link.local_node,
+            peer: entry.instance.link.remote_node,
+            peer_network: entry.instance.link.remote_network,
+            local_boot,
+            peer_boot,
+            peering,
+            transport: entry.endpoint.kind(),
+            proof,
+            expires: entry.credential_expires,
+            deadline,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn cross_link_sessions(&mut self, wall: u64, now: u64) -> Vec<CrossLinkSession> {
+        self.reap_dynamic_peering_sessions(wall, now);
+        self.peering
+            .dynamic_sessions()
+            .filter(|entry| self.live_dynamic_cross_link(entry, wall, now))
+            .filter_map(|entry| self.dynamic_cross_link_fact(entry))
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn send_cross_link(
+        &mut self,
+        session: &CrossLinkSession,
+        bytes: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.check_native()?;
+        self.reap_dynamic_peering_sessions(wall, now);
+        let entry = self
+            .peering
+            .dynamic_sessions()
+            .filter(|entry| self.live_dynamic_cross_link(entry, wall, now))
+            .find(|entry| {
+                self.dynamic_cross_link_fact(entry)
+                    .is_some_and(|actual| same_cross_link(&actual, session))
+            })
+            .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
+        let endpoint = entry.endpoint;
+        let instance = entry.instance;
+        let budget =
+            usize::from(FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget)).min(UDP_MAX);
+        let frame = self.signer.encode_cross_link(
+            &self.identity,
+            instance.link.context()?.bytes(),
+            instance.link.remote_node,
+            &bee_wire::control::CrossLink {
+                handshake: instance.handshake_id,
+                epoch: instance.epoch,
+                record: bytes,
+            },
+            wall,
+        )?;
+        if frame.len() > budget {
+            return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
+        }
+        self.send_dynamic_peering(endpoint, instance.link, &frame, now)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn receive_dynamic_cross_link(
+        &mut self,
+        endpoint: Endpoint,
+        local: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.check_native()?;
+        if endpoint.tcp || self.transports.tcp_only {
+            return Err(Error::Invalid("PEERING_INGRESS_FORBIDDEN"));
+        }
+        let frame = SignedFrame::decode(bytes, UDP_MAX)?;
+        if frame.header.message_type != bee_wire::control::CROSS_LINK_CODE {
+            return Err(Error::Invalid("BAD_PEERING_CONTROL"));
+        }
+        let payload = bee_wire::control::decode_cross_link(frame.payload)?;
+        self.reap_dynamic_peering_sessions(wall, now);
+        let key = *frame.network;
+        // 最终 READY 已验证后，同批记录须先通过来源与签名检查，才能触发激活。
+        let pending_ready = self.peering.dynamic_links.get(&key).is_some_and(|link| {
+            link.id.local_role == Role::Gateway
+                && matches!(&link.attempt, Some(DynamicAttempt::Pending(entry))
+                    if entry.remote_ready.is_some()
+                        && entry.endpoint == endpoint
+                        && entry.instance.handshake_id == payload.handshake
+                        && entry.instance.epoch == payload.epoch)
+        });
+        if pending_ready {
+            let link = &self.peering.dynamic_links[&key];
+            let Some(DynamicAttempt::Pending(entry)) = &link.attempt else {
+                unreachable!()
+            };
+            entry.check_pending(self, wall, now)?;
+            let budget = usize::from(FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget))
+                .min(UDP_MAX);
+            if bytes.len() > budget {
+                return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
+            }
+            self.native_io.check_ingress(
+                local,
+                endpoint.address,
+                Some(link.id.remote_node),
+                Some(endpoint.kind()),
+            )?;
+            self.native_io.transport_policy().check_peer(
+                bee_core::native::Protocol::Udp,
+                link.id.remote_node,
+                endpoint.address,
+            )?;
+            self.admission.signature(now)?;
+            verify_dynamic_control(&frame, link.id, &entry.trust, wall)?;
+            self.activate_dynamic_channel(key, wall, now)
+                .inspect_err(|error| self.peering.record_dynamic_rejection(&key, error))?;
+        }
+        let link = self
+            .peering
+            .dynamic_links
+            .get(frame.network)
+            .ok_or(Error::Invalid("PEERING_NOT_CONFIGURED"))?;
+        let entry = link
+            .active
+            .as_ref()
+            .filter(|entry| self.live_dynamic_cross_link(entry, wall, now))
+            .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
+        let budget =
+            usize::from(FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget)).min(UDP_MAX);
+        if bytes.len() > budget
+            || endpoint != entry.endpoint
+            || payload.handshake != entry.instance.handshake_id
+            || payload.epoch != entry.instance.epoch
+        {
+            return Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"));
+        }
+        self.native_io.check_ingress(
+            local,
+            endpoint.address,
+            Some(link.id.remote_node),
+            Some(endpoint.kind()),
+        )?;
+        self.native_io.transport_policy().check_peer(
+            bee_core::native::Protocol::Udp,
+            link.id.remote_node,
+            endpoint.address,
+        )?;
+        if !pending_ready {
+            self.admission.signature(now)?;
+            verify_dynamic_control(&frame, link.id, &entry.trust, wall)?;
+        }
+        let session = self
+            .dynamic_cross_link_fact(entry)
+            .ok_or(Error::Invalid("PEERING_BOOT_UNAVAILABLE"))?;
+        self.receive_cross_link(&session, payload.record, wall, now)
     }
 
     /// 按网络和节点筛选会话；None 表示不限制该字段。查询前清理到期项。
@@ -1208,6 +1543,14 @@ impl Node {
             return false;
         };
         let key = context.bytes();
+        #[cfg(target_os = "linux")]
+        let old_fact = self
+            .peering
+            .dynamic_links
+            .get(&key)
+            .filter(|registered| registered.id == link)
+            .and_then(|registered| registered.active.as_ref())
+            .and_then(|entry| self.dynamic_cross_link_fact(entry));
         let Some(registered) = self
             .peering
             .dynamic_links
@@ -1218,6 +1561,10 @@ impl Node {
         };
         let active = registered.active.take();
         let retiring = registered.retiring.take();
+        #[cfg(target_os = "linux")]
+        if let Some(fact) = old_fact {
+            self.withdraw_cross_link(&fact);
+        }
         for entry in active.iter().chain(retiring.iter().map(|old| &old.channel)) {
             self.retire_dynamic_channel(entry, entry.expires_at_ms);
         }
@@ -1258,15 +1605,17 @@ impl Node {
         (wall, now): (u64, u64),
     ) -> Result<DynamicPeeringEntry> {
         let link = instance.link;
-        if self.dynamic_link_id(local_grant, &trust.expected)? != link {
+        if self.dynamic_link_id(local_grant, &trust)? != link {
             return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
         }
         local_grant.verify_signature_at(wall)?;
+        // 本地上级资格、撤销和期限依赖注册调用方履行现有校验契约。
         // Noise read 已核验对端签名和精确预期。续签只影响后续握手。
         let credential_expires = local_grant
             .expires
             .min(session.grant.expires)
-            .min(trust.declaration.expires);
+            .min(trust.declaration.expires)
+            .min(session.certificate_expires());
         let mut entry = DynamicPeeringEntry {
             instance,
             endpoint,
@@ -1278,7 +1627,11 @@ impl Node {
             generation: 1,
             established_at_ms: now,
             last_active_ms: now,
-            not_before: local_grant.not_before.max(session.grant.not_before),
+            not_before: local_grant
+                .not_before
+                .max(session.grant.not_before)
+                .max(trust.declaration.not_before)
+                .max(session.certificate_not_before()),
             credential_expires,
             expires_at_ms: now
                 .saturating_add(credential_expires.saturating_sub(wall).saturating_mul(1000)),
@@ -1293,13 +1646,10 @@ impl Node {
             return Err(Error::Invalid("PEERING_SESSION_RESOURCE_LIMITED"));
         }
         #[cfg(target_os = "linux")]
-        if let Some(route) = self
-            .peering
-            .dynamic_links
-            .get(&link.context()?.bytes())
-            .and_then(|link| link.route.as_ref())
+        if let Some(registered) = self.peering.dynamic_links.get(&link.context()?.bytes())
+            && let Some(route) = registered.route.as_ref()
         {
-            route.check_export_grant(local_grant)?;
+            self.check_export_grant(route, registered, local_grant)?;
             self.dynamic_candidate_route(link.context()?.bytes())?;
         }
         self.prepare_dynamic_label(&mut entry, now)?;
@@ -1392,6 +1742,7 @@ impl Node {
         let mut instance = SessionInstance::decode(encoded.as_ref())?;
         let remote = &mut instance.link;
         std::mem::swap(&mut remote.local_network, &mut remote.remote_network);
+        std::mem::swap(&mut remote.local_root, &mut remote.remote_root);
         std::mem::swap(&mut remote.local_node, &mut remote.remote_node);
         std::mem::swap(&mut remote.local_role, &mut remote.remote_role);
         if instance.link != id {
@@ -1446,8 +1797,15 @@ impl Node {
                 trust.check_grant(self, &grant, wall, now)?;
                 self.peering_handshake_capacity()?;
                 self.admission.handshake(now)?;
-                let mut state =
-                    DynamicPeeringHandshake::new(&self.identity, instance, 1, &[], false, wall)?;
+                let mut state = DynamicPeeringHandshake::new(
+                    &self.identity,
+                    instance,
+                    bee_wire::control::DYNAMIC_PEERING_VERSION,
+                    &[],
+                    false,
+                    wall,
+                    self.dynamic_local_boot(),
+                )?;
                 state.read(&payload, &grant, &trust.expected, wall)?;
                 let reply = Payload::PeeringSignal {
                     instance: Box::new(instance.encode()?),
@@ -1558,7 +1916,7 @@ impl Node {
         payload: &Payload,
         wall: u64,
     ) -> Result<Arc<[u8]>> {
-        let mut frame = self.signer.encode(
+        let mut frame = self.signer.encode_context(
             &self.identity,
             link.context()?.bytes(),
             link.remote_node,
@@ -1859,6 +2217,33 @@ impl Node {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn same_cross_link(a: &CrossLinkSession, b: &CrossLinkSession) -> bool {
+    (
+        a.local,
+        a.peer,
+        a.peer_network,
+        a.local_boot,
+        a.peer_boot,
+        a.peering,
+        a.transport,
+        a.proof,
+        a.expires,
+        a.deadline,
+    ) == (
+        b.local,
+        b.peer,
+        b.peer_network,
+        b.local_boot,
+        b.peer_boot,
+        b.peering,
+        b.transport,
+        b.proof,
+        b.expires,
+        b.deadline,
+    )
+}
+
 fn verify_dynamic_control(
     frame: &SignedFrame<'_>,
     link: PeerLinkId,
@@ -2016,18 +2401,22 @@ mod tests {
 
     fn declaration(
         root: &Identity,
+        other_root: &Identity,
         issuer: &Identity,
         direction: GrantPurpose,
         expires: u64,
     ) -> ExportDeclaration {
         let (publisher, recipient) = match direction {
-            GrantPurpose::PublisherToRecipient => ([1; 32], [2; 32]),
-            GrantPurpose::RecipientToPublisher => ([2; 32], [1; 32]),
+            GrantPurpose::PublisherToRecipient => ([1; 6], [2; 6]),
+            GrantPurpose::RecipientToPublisher => ([2; 6], [1; 6]),
         };
+        let (publisher_root, recipient_root) = (root.public(), other_root.public());
         let prefix = CidrPrefix::new("10.0.0.0".parse().unwrap(), 8).unwrap();
         ExportDeclaration {
             publisher,
+            publisher_root,
             recipient,
+            recipient_root,
             direction,
             version: 1,
             generation: 1,
@@ -2077,12 +2466,14 @@ mod tests {
         let b_pin = b_root.public();
         let local = declaration(
             &a_root,
+            &b_root,
             &issuer,
             GrantPurpose::PublisherToRecipient,
             expires,
         );
         let remote = declaration(
             &b_root,
+            &a_root,
             &issuer,
             GrantPurpose::RecipientToPublisher,
             expires,
@@ -2136,12 +2527,14 @@ mod tests {
         let other = Identity::generate().unwrap();
         let local = declaration(
             &root,
+            &other,
             &authorized,
             GrantPurpose::PublisherToRecipient,
             WALL + 60,
         );
         let remote = declaration(
             &other,
+            &root,
             &authorized,
             GrantPurpose::RecipientToPublisher,
             WALL + 60,
@@ -2203,10 +2596,10 @@ mod tests {
         let (left, right, _) = dynamic_pair(dir.path(), WALL + 300);
         let (mut a, mut b) = (left.node, right.node);
         let (local_grant, remote_grant) = (left.grant, right.grant);
-        let context = PeerContextId::derive(([1; 32], a.id()), ([2; 32], b.id())).unwrap();
+        let context = PeerContextId::derive(([1; 6], a.id()), ([2; 6], b.id())).unwrap();
         let b_address = b.addresses().unwrap()[0];
         let attempt = a
-            .start_dynamic_peering([2; 32], local_grant.clone(), left.trust, b_address, WALL, 0)
+            .start_dynamic_peering([2; 6], local_grant.clone(), left.trust, b_address, WALL, 0)
             .unwrap();
         let mut buffer = [0; UDP_MAX];
         let (n, source) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
@@ -2241,6 +2634,10 @@ mod tests {
             &mut remote_instance.link.remote_network,
         );
         std::mem::swap(
+            &mut remote_instance.link.local_root,
+            &mut remote_instance.link.remote_root,
+        );
+        std::mem::swap(
             &mut remote_instance.link.local_node,
             &mut remote_instance.link.remote_node,
         );
@@ -2248,9 +2645,16 @@ mod tests {
             &mut remote_instance.link.local_role,
             &mut remote_instance.link.remote_role,
         );
-        let mut responder =
-            DynamicPeeringHandshake::new(&b.identity, remote_instance, 1, &[], false, WALL)
-                .unwrap();
+        let mut responder = DynamicPeeringHandshake::new(
+            &b.identity,
+            remote_instance,
+            bee_wire::control::DYNAMIC_PEERING_VERSION,
+            &[],
+            false,
+            WALL,
+            b.dynamic_local_boot(),
+        )
+        .unwrap();
         responder
             .read(
                 &first,
@@ -2268,7 +2672,7 @@ mod tests {
         };
         let mut response = b
             .signer
-            .encode(&b.identity, context.bytes(), a.id(), &response, WALL)
+            .encode_context(&b.identity, context.bytes(), a.id(), &response, WALL)
             .unwrap();
         response[6] = 1;
         a.finish_dynamic_peering(attempt, b_address, &response, WALL, 1)
@@ -2396,7 +2800,7 @@ mod tests {
     ) -> (DynamicPeeringAttempt, Vec<u8>, SocketAddr) {
         let attempt = a
             .start_dynamic_peering(
-                [2; 32],
+                [2; 6],
                 local,
                 remote.clone(),
                 b.addresses().unwrap()[0],
@@ -2411,6 +2815,8 @@ mod tests {
 
     fn link_config(side: &DynamicSide, endpoints: Vec<SocketAddr>) -> DynamicLinkConfig {
         DynamicLinkConfig {
+            transit_grants: Vec::new(),
+            local_declaration: None,
             local_grant: side.grant.clone(),
             trust: side.trust.clone(),
             endpoints,
@@ -2640,12 +3046,14 @@ mod tests {
         let gateway_root = Identity::generate().unwrap();
         let local = declaration(
             &root,
+            &gateway_root,
             &issuer,
             GrantPurpose::PublisherToRecipient,
             WALL + 300,
         );
         let remote = declaration(
             &gateway_root,
+            &root,
             &issuer,
             GrantPurpose::RecipientToPublisher,
             WALL + 300,
@@ -2713,6 +3121,8 @@ mod tests {
                     )
                     .unwrap();
                 node.register_dynamic_link(DynamicLinkConfig {
+                    transit_grants: Vec::new(),
+                    local_declaration: None,
                     local_grant: own.clone(),
                     trust,
                     endpoints,
@@ -2797,9 +3207,67 @@ mod tests {
         deliver(b, now + 1);
     }
 
+    fn receive_down(node: &mut Node, now: u64) {
+        let mut peek = [0; UDP_MAX];
+        let (len, source) = match node.transports.sockets[0].peek_from(&mut peek) {
+            Ok(received) => received,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+            Err(error) => panic!("读取跨网控制帧失败：{error}"),
+        };
+        if !peek[..len].starts_with(b"CTRL")
+            || peek.get(5) != Some(&bee_wire::control::CROSS_LINK_CODE)
+        {
+            return;
+        }
+        let frame = SignedFrame::decode(&peek[..len], UDP_MAX).unwrap();
+        let payload = bee_wire::control::decode_cross_link(frame.payload).unwrap();
+        let record = bee_core::topology::Record::decode(payload.record).unwrap();
+        assert!(matches!(
+            record.body,
+            bee_core::topology::Body::CrossLink { up: false, .. }
+        ));
+        let active = node
+            .peering
+            .dynamic_links
+            .get(frame.network)
+            .and_then(|link| link.active.as_ref());
+        let ready = active.is_some_and(|entry| node.live_dynamic_cross_link(entry, WALL, now));
+        let matches_session = active.is_some_and(|entry| {
+            entry.endpoint
+                == (Endpoint {
+                    socket: 0,
+                    address: source,
+                    tcp: false,
+                })
+                && entry.instance.handshake_id == payload.handshake
+                && entry.instance.epoch == payload.epoch
+        });
+        let (received_source, mut bytes) = datagram(node);
+        assert_eq!(received_source, source);
+        let result = node.datagram_at(0, source, &mut bytes, WALL, now, true);
+        if !ready {
+            assert!(
+                matches!(&result, Err(Error::Invalid("PEERING_NOT_READY"))),
+                "{result:?}"
+            );
+        } else if !matches_session {
+            assert!(
+                matches!(
+                    &result,
+                    Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"))
+                ),
+                "{result:?}"
+            );
+        } else {
+            result.unwrap();
+        }
+    }
+
     fn finish_handshake(a: &mut Node, b: &mut Node, now: u64) {
         exchange_ready(a, b, now);
+        receive_down(b, now);
         b.peering_dynamic_tick(WALL, now).unwrap();
+        receive_down(a, now);
     }
 
     fn renew_grants(a: &mut Node, b: &mut Node, issuer: &Identity) {
@@ -2854,6 +3322,377 @@ mod tests {
         assert_eq!(member["traffic"]["tx_bytes"], bytes);
         assert_eq!(gateway["traffic"]["rx_frames"], 1);
         assert_eq!(gateway["traffic"]["rx_bytes"], bytes);
+    }
+
+    #[test]
+    fn cross_link_autonomy_exchanges_bilateral_records_and_withdraws() {
+        use bee_core::topology::{Body, Record};
+
+        let dir = TempDir::new("bee-cross-autonomy");
+        let (mut a, mut b, _, issuer) = pending_with_issuer(dir.path());
+        finish_handshake(&mut a, &mut b, 2);
+        let third = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        third.set_nonblocking(true).unwrap();
+        let queued = [
+            a.autonomy_resources().unwrap().queued_objects,
+            b.autonomy_resources().unwrap().queued_objects,
+        ];
+        let graph = |node: &Node, now| {
+            node.enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .topology
+                .cross_adjacency(WALL, now)
+        };
+        for node in [&mut a, &mut b] {
+            node.autonomy_tick(WALL, 3).unwrap();
+            assert!(graph(node, 4).edges.is_empty());
+        }
+        let deliver_record = |sender: &Node, receiver: &mut Node, now| {
+            let (source, mut bytes) = datagram(receiver);
+            assert_eq!(source, sender.addresses().unwrap()[0]);
+            let frame = SignedFrame::decode(&bytes, UDP_MAX).unwrap();
+            assert_eq!(
+                frame.header.message_type,
+                bee_wire::control::CROSS_LINK_CODE
+            );
+            assert_eq!(frame.header.hop_limit, 1);
+            assert_eq!(*frame.recipient, receiver.id());
+            let payload = bee_wire::control::decode_cross_link(frame.payload).unwrap();
+            let record = Record::decode(payload.record).unwrap();
+            assert_eq!(record.id(), sender.id());
+            record.verify_origin(sender.trust.network, WALL).unwrap();
+            assert!(matches!(record.body, Body::CrossLink { up: true, .. }));
+            receiver
+                .datagram_at(0, source, &mut bytes, WALL, now, true)
+                .unwrap();
+        };
+        deliver_record(&a, &mut b, 4);
+        deliver_record(&b, &mut a, 4);
+        for (node, before) in [(&a, queued[0]), (&b, queued[1])] {
+            let adjacency = graph(node, 4);
+            assert_eq!(adjacency.edges.len(), 1);
+            assert_eq!(adjacency.edges.values().next().unwrap().cost, 105);
+            assert_eq!(node.autonomy_resources().unwrap().queued_objects, before);
+            assert!(
+                node.enrollment
+                    .as_ref()
+                    .unwrap()
+                    .autonomy
+                    .topology
+                    .records(WALL, 4)
+                    .iter()
+                    .all(|record| !matches!(record.body, Body::CrossLink { .. }))
+            );
+        }
+        assert!(matches!(
+            third.recv_from(&mut [0; UDP_MAX]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        let old = a.cross_link_sessions(WALL, 4)[0];
+        renew_grants(&mut a, &mut b, &issuer);
+        start_handshake(&mut a, &mut b, 1000);
+        deliver(&mut a, 1002);
+        let (ready_source, mut ready) = datagram(&b);
+        b.datagram_at(0, ready_source, &mut ready, WALL, 1002, true)
+            .unwrap();
+        assert_eq!(graph(&b, 1002).edges.len(), 1);
+        let (down_source, mut down) = datagram(&b);
+        let frame = SignedFrame::decode(&down, UDP_MAX).unwrap();
+        let payload = bee_wire::control::decode_cross_link(frame.payload).unwrap();
+        let record = Record::decode(payload.record).unwrap();
+        assert!(
+            matches!(record.body, Body::CrossLink { up: false, proof, .. } if proof == old.proof)
+        );
+        b.datagram_at(0, down_source, &mut down, WALL, 1002, true)
+            .unwrap();
+        assert!(graph(&b, 1002).edges.is_empty());
+
+        b.peering_dynamic_tick(WALL, 1002).unwrap();
+        let (late_source, mut late_down) = datagram(&a);
+        assert!(matches!(
+            a.datagram_at(0, late_source, &mut late_down, WALL, 1002, true),
+            Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"))
+        ));
+        assert_ne!(a.cross_link_sessions(WALL, 1002)[0].proof, old.proof);
+        for node in [&mut a, &mut b] {
+            node.autonomy_tick(WALL, 1003).unwrap();
+        }
+        deliver_record(&a, &mut b, 1004);
+        deliver_record(&b, &mut a, 1004);
+        for node in [&a, &b] {
+            assert_eq!(graph(node, 1004).edges.len(), 1);
+        }
+        assert!(matches!(
+            b.datagram_at(0, down_source, &mut down, WALL, 1004, true),
+            Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"))
+        ));
+        assert_eq!(graph(&b, 1004).edges.len(), 1);
+
+        let (a_link, b_link) = (only_link(&a).id, only_link(&b).id);
+        assert!(a.close_dynamic_peering_session(a_link));
+        assert!(graph(&a, 1004).edges.is_empty());
+        assert!(b.close_dynamic_peering_session(b_link));
+        assert!(graph(&b, 1004).edges.is_empty());
+    }
+
+    #[test]
+    fn cross_link_replacement_does_not_send_down_for_invalid_old_session() {
+        let dir = TempDir::new("bee-cross-invalid-old");
+        let (mut a, mut b, _, issuer) = pending_with_issuer(dir.path());
+        finish_handshake(&mut a, &mut b, 2);
+        // 模拟墙钟回退到旧会话有效窗口之前，新凭据仍满足当前时钟。
+        only_link_mut(&mut a).active.as_mut().unwrap().not_before = WALL + 1;
+        renew_grants(&mut a, &mut b, &issuer);
+        start_handshake(&mut a, &mut b, 1000);
+        deliver(&mut a, 1002);
+        let (source, mut ready) = datagram(&b);
+        let frame = SignedFrame::decode(&ready, UDP_MAX).unwrap();
+        assert_eq!(frame.header.message_type, 0x02);
+        b.datagram_at(0, source, &mut ready, WALL, 1002, true)
+            .unwrap();
+        assert!(matches!(
+            b.transports.sockets[0].peek_from(&mut [0; UDP_MAX]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[test]
+    fn cross_link_facts_require_ready_and_both_real_boot_ids() {
+        let dir = TempDir::new("bee-cross-facts");
+        let (mut a, mut b, _) = pending_pair(dir.path());
+        assert!(a.cross_link_sessions(WALL, 1).is_empty());
+        assert!(b.cross_link_sessions(WALL, 1).is_empty());
+        finish_handshake(&mut a, &mut b, 2);
+        let left = a.cross_link_sessions(WALL, 2)[0];
+        let right = b.cross_link_sessions(WALL, 2)[0];
+        assert_eq!((left.local, left.peer), (right.peer, right.local));
+        assert_eq!(
+            (left.local_boot, left.peer_boot),
+            (right.peer_boot, right.local_boot)
+        );
+        assert_ne!(left.local_boot, [0; 16]);
+        assert_ne!(left.peer_boot, [0; 16]);
+        assert_eq!(
+            (left.peering, left.proof, left.transport),
+            (right.peering, right.proof, right.transport)
+        );
+        let enrollment = a.enrollment.take();
+        assert!(a.cross_link_sessions(WALL, 2).is_empty());
+        a.enrollment = enrollment;
+        assert_eq!(a.cross_link_sessions(WALL, 2).len(), 1);
+        assert!(a.cross_link_sessions(WALL, left.deadline).is_empty());
+    }
+
+    #[test]
+    fn cross_link_frame_is_bound_to_ready_source_and_generation() {
+        use bee_core::topology::{Body, Record};
+        let dir = TempDir::new("bee-cross-frame");
+        let (mut a, mut b, _, issuer) = pending_with_issuer(dir.path());
+        finish_handshake(&mut a, &mut b, 2);
+        let fact = b.cross_link_sessions(WALL, 2)[0];
+        let record = Record::sign(
+            Body::CrossLink {
+                peer_network: fact.peer_network,
+                neighbor: fact.peer,
+                boot: fact.local_boot,
+                peer_boot: fact.peer_boot,
+                proof: fact.proof,
+                up: true,
+                transport: fact.transport,
+                cost: 1,
+                peering: fact.peering,
+            },
+            &b.identity,
+            b.trust.network,
+            1,
+            WALL,
+            WALL + 30,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        b.send_cross_link(&fact, &record, WALL, 3).unwrap();
+        let (source, frame) = datagram(&a);
+        assert_eq!(classify(&frame), FrameKind::Control);
+        let signed = SignedFrame::decode(&frame, UDP_MAX).expect("跨网帧的签名信封");
+        assert_eq!(
+            signed.header.message_type,
+            bee_wire::control::CROSS_LINK_CODE
+        );
+        let payload =
+            bee_wire::control::decode_cross_link(signed.payload).expect("跨网帧的专用载荷");
+        let sent_instance = only_link(&b).active.as_ref().unwrap().instance;
+        assert_eq!(
+            (payload.handshake, payload.epoch),
+            (sent_instance.handshake_id, sent_instance.epoch)
+        );
+        assert_eq!(payload.record, record);
+        let local = a.addresses().unwrap()[0];
+        let endpoint = Endpoint {
+            socket: 0,
+            address: source,
+            tcp: false,
+        };
+        let wrong_socket = Endpoint {
+            socket: 1,
+            ..endpoint
+        };
+        assert!(
+            a.receive_dynamic_cross_link(wrong_socket, local, &frame, WALL, 3)
+                .is_err()
+        );
+        let mut wrong_address = endpoint;
+        wrong_address
+            .address
+            .set_port(source.port().wrapping_add(1));
+        assert!(
+            a.receive_dynamic_cross_link(wrong_address, local, &frame, WALL, 3)
+                .is_err()
+        );
+        let instance = only_link(&b).active.as_ref().unwrap().instance;
+        for (handshake, epoch) in [([9; 16], instance.epoch), (instance.handshake_id, [9; 16])] {
+            let bad = b
+                .signer
+                .encode_cross_link(
+                    &b.identity,
+                    instance.link.context().unwrap().bytes(),
+                    instance.link.remote_node,
+                    &bee_wire::control::CrossLink {
+                        handshake,
+                        epoch,
+                        record: &record,
+                    },
+                    WALL,
+                )
+                .unwrap();
+            assert!(
+                a.receive_dynamic_cross_link(endpoint, local, &bad, WALL, 3)
+                    .is_err()
+            );
+        }
+        let queued = a.autonomy_resources().unwrap().queued_objects;
+        let result = a.peering_datagram(endpoint, local, &FrameKind::Control, &frame, (WALL, 3));
+        assert!(matches!(&result, Some(Ok(()))), "{result:?}");
+        assert_eq!(a.autonomy_resources().unwrap().queued_objects, queued);
+        let mut stale = fact;
+        stale.proof[0] ^= 1;
+        assert!(b.send_cross_link(&stale, &record, WALL, 3).is_err());
+        renew_grants(&mut a, &mut b, &issuer);
+        start_handshake(&mut a, &mut b, 1000);
+        finish_handshake(&mut a, &mut b, 1002);
+        assert!(b.send_cross_link(&fact, &record, WALL, 1003).is_err());
+        assert!(
+            a.receive_dynamic_cross_link(endpoint, local, &frame, WALL, 1003)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cross_link_after_ready_activates_gateway_for_first_and_replacement_sessions() {
+        use bee_core::topology::{Body, Record};
+
+        let dir = TempDir::new("bee-cross-ready-batch");
+        let (mut a, mut b, _, issuer) = pending_with_issuer(dir.path());
+        for generation in 0..2 {
+            let now = 2 + generation * 1000;
+            if generation == 1 {
+                renew_grants(&mut a, &mut b, &issuer);
+                start_handshake(&mut a, &mut b, now - 2);
+            }
+            let old_proof = only_link(&b)
+                .active
+                .as_ref()
+                .map(|entry| entry.session.proof());
+            deliver(&mut a, now);
+            let fact = a.cross_link_sessions(WALL, now)[0];
+            let sequence = a.next_record_sequence().unwrap();
+            let record = Record::sign(
+                Body::CrossLink {
+                    peer_network: fact.peer_network,
+                    neighbor: fact.peer,
+                    boot: fact.local_boot,
+                    peer_boot: fact.peer_boot,
+                    proof: fact.proof,
+                    up: true,
+                    transport: fact.transport,
+                    cost: 1,
+                    peering: fact.peering,
+                },
+                &a.identity,
+                a.trust.network,
+                sequence,
+                WALL,
+                WALL + 30,
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+            a.send_cross_link(&fact, &record, WALL, now).unwrap();
+            let (ready_source, mut ready) = datagram(&b);
+            if generation == 1 {
+                let (source, mut down) = datagram(&b);
+                let frame = SignedFrame::decode(&down, UDP_MAX).unwrap();
+                let payload = bee_wire::control::decode_cross_link(frame.payload).unwrap();
+                let record = Record::decode(payload.record).unwrap();
+                assert!(matches!(record.body, Body::CrossLink { up: false, .. }));
+                b.datagram_at(0, source, &mut down, WALL, now, true)
+                    .unwrap();
+            }
+            let (frame_source, mut frame) = datagram(&b);
+
+            assert!(
+                b.datagram_at(0, frame_source, &mut frame, WALL, now, true)
+                    .is_err()
+            );
+            assert!(pending(&b).remote_ready.is_none());
+            assert_eq!(
+                only_link(&b)
+                    .active
+                    .as_ref()
+                    .map(|entry| entry.session.proof()),
+                old_proof
+            );
+
+            b.datagram_at(0, ready_source, &mut ready, WALL, now, true)
+                .unwrap();
+            assert!(pending(&b).remote_ready.is_some());
+            assert_eq!(
+                only_link(&b)
+                    .active
+                    .as_ref()
+                    .map(|entry| entry.session.proof()),
+                old_proof
+            );
+            let mut forged = frame.clone();
+            *forged.last_mut().unwrap() ^= 1;
+            assert!(
+                b.datagram_at(0, frame_source, &mut forged, WALL, now, true)
+                    .is_err()
+            );
+            let mut wrong_source = frame_source;
+            wrong_source.set_port(frame_source.port().wrapping_add(1));
+            assert!(
+                b.datagram_at(0, wrong_source, &mut frame, WALL, now, true)
+                    .is_err()
+            );
+            assert!(pending(&b).remote_ready.is_some());
+            assert_eq!(
+                only_link(&b)
+                    .active
+                    .as_ref()
+                    .map(|entry| entry.session.proof()),
+                old_proof
+            );
+            b.datagram_at(0, frame_source, &mut frame, WALL, now, true)
+                .unwrap();
+            assert_eq!(
+                only_link(&b).active.as_ref().unwrap().session.proof(),
+                fact.proof
+            );
+            assert!(only_link(&b).attempt.is_none());
+        }
     }
 
     #[test]
@@ -2997,11 +3836,153 @@ mod tests {
             }
         }
 
+        fn consume_retiring_down_error(sender: &Node, receiver: &Node, wall: u64) -> bool {
+            use std::{mem::size_of, os::fd::AsRawFd};
+
+            let link = only_link(receiver);
+            let (Some(active), Some(old)) = (&link.active, &link.retiring) else {
+                return false;
+            };
+            let old = &old.channel;
+            if old.endpoint.address == active.endpoint.address
+                || !sender
+                    .addresses()
+                    .is_ok_and(|addresses| addresses.as_slice() == [active.endpoint.address])
+                || old.endpoint.socket != 0
+                || !old.endpoint.address.is_ipv4()
+            {
+                return false;
+            }
+            let mut quote = [0u8; UDP_MAX];
+            let mut vector = libc::iovec {
+                iov_base: quote.as_mut_ptr().cast(),
+                iov_len: quote.len(),
+            };
+            // SAFETY: 全零是 sockaddr_in 的有效初始值。
+            let mut target: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            // SAFETY: 全零是 msghdr 的有效初始值。
+            let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+            let mut control = [0usize; 96 / size_of::<usize>()];
+            message.msg_name = std::ptr::from_mut(&mut target).cast();
+            message.msg_namelen = size_of::<libc::sockaddr_in>() as _;
+            message.msg_iov = &mut vector;
+            message.msg_iovlen = 1;
+            message.msg_control = control.as_mut_ptr().cast();
+            message.msg_controllen = std::mem::size_of_val(&control) as _;
+            // SAFETY: 地址、载荷和控制缓冲在调用期间可写，长度与实际分配一致。
+            let len = unsafe {
+                libc::recvmsg(
+                    receiver.transports.sockets[0].as_raw_fd(),
+                    &mut message,
+                    libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT,
+                )
+            };
+            if len < 0
+                || len as usize > quote.len()
+                || message.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0
+                || message.msg_controllen as u64 > std::mem::size_of_val(&control) as u64
+                || message.msg_namelen as usize != size_of::<libc::sockaddr_in>()
+                || i32::from(target.sin_family) != libc::AF_INET
+            {
+                return false;
+            }
+            let destination = SocketAddr::new(
+                std::net::Ipv4Addr::from(target.sin_addr.s_addr.to_ne_bytes()).into(),
+                u16::from_be(target.sin_port),
+            );
+            if destination != old.endpoint.address {
+                return false;
+            }
+            // SAFETY: recvmsg 填充了对齐的控制区，访问错误结构前检查报头和长度。
+            let refusal = unsafe {
+                let header = libc::CMSG_FIRSTHDR(&message);
+                if header.is_null() {
+                    return false;
+                }
+                let needed = libc::CMSG_LEN(size_of::<libc::sock_extended_err>() as u32);
+                let length = (*header).cmsg_len;
+                if (*header).cmsg_level != libc::IPPROTO_IP
+                    || (*header).cmsg_type != libc::IP_RECVERR
+                    || length < needed as _
+                    || length as u64 > message.msg_controllen as u64
+                {
+                    return false;
+                }
+                let error = libc::CMSG_DATA(header)
+                    .cast::<libc::sock_extended_err>()
+                    .read_unaligned();
+                error.ee_errno == libc::ECONNREFUSED as u32
+                    && (error.ee_origin, error.ee_type, error.ee_code)
+                        == (libc::SO_EE_ORIGIN_ICMP, 3, 3)
+            };
+            if !refusal {
+                return false;
+            }
+            let Ok(frame) = SignedFrame::decode(&quote[..len as usize], UDP_MAX) else {
+                return false;
+            };
+            if frame.header.message_type != bee_wire::control::CROSS_LINK_CODE
+                || frame.origin_public != &receiver.identity.public()
+                || frame.recipient != &sender.id()
+                || !old
+                    .instance
+                    .link
+                    .context()
+                    .is_ok_and(|context| frame.network == &context.bytes())
+                || bee_core::identity::verify_signature(
+                    frame.origin_public,
+                    &frame.signature_input(),
+                    frame.signature,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            let Ok(payload) = bee_wire::control::decode_cross_link(frame.payload) else {
+                return false;
+            };
+            let Ok(record) = bee_core::topology::Record::decode(payload.record) else {
+                return false;
+            };
+            payload.handshake == old.instance.handshake_id
+                && payload.epoch == old.instance.epoch
+                && record.id() == receiver.id()
+                && record.verify_origin(receiver.trust.network, wall).is_ok()
+                && matches!(record.body, bee_core::topology::Body::CrossLink {
+                    up: false, proof, ..
+                } if proof == old.session.proof())
+        }
+
         fn transmit(&mut self, receiver: &mut Self, bytes: &[u8], now: u64) -> Result<()> {
             let clock = (WALL + now / 1000, now);
             self.bridge
                 .test_peering_send(&mut self.node, bytes, clock)?;
-            let (source, mut frame) = datagram(&receiver.node);
+            let mut buffer = [0; UDP_MAX];
+            let socket = &receiver.node.transports.sockets[0];
+            let received = match socket.recv_from(&mut buffer) {
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ECONNREFUSED)
+                        && Self::consume_retiring_down_error(
+                            &self.node,
+                            &receiver.node,
+                            clock.0,
+                        ) =>
+                {
+                    socket.recv_from(&mut buffer)
+                }
+                result => result,
+            };
+            let (len, source) = received.unwrap_or_else(|error| {
+                let link = only_link(&receiver.node);
+                panic!(
+                    "UDP 接收失败: now={now}, sender={:?}, receiver={:?}, active={:?}, retiring={:?}, error={error}",
+                    self.node.addresses(),
+                    receiver.node.addresses(),
+                    link.active.as_ref().map(|entry| entry.endpoint.address),
+                    link.retiring.as_ref().map(|old| old.channel.endpoint.address),
+                );
+            });
+            let mut frame = buffer[..len].to_vec();
             receiver
                 .node
                 .datagram_at(0, source, &mut frame, clock.0, now, true)?;
@@ -3138,12 +4119,14 @@ mod tests {
         let issuer = Identity::generate().unwrap();
         let local = declaration(
             &root,
+            &other,
             &issuer,
             GrantPurpose::PublisherToRecipient,
             WALL + 900,
         );
         let remote = declaration(
             &other,
+            &root,
             &issuer,
             GrantPurpose::RecipientToPublisher,
             WALL + 900,
@@ -3352,8 +4335,29 @@ mod tests {
         assert_eq!(a.receive_peering_ip(WALL, 2004).unwrap().packet, packet(48));
         // 最终 READY 和新 DATA 进入同一轮 UDP 读取，直到这一批处理完才执行 tick。
         a.send_peering_ip(context, &ip(3), WALL, 2005).unwrap();
-        deliver(&mut b, 2005);
-        deliver(&mut b, 2005);
+        let ready = deliver(&mut b, 2005);
+        assert_eq!(
+            SignedFrame::decode(&ready, UDP_MAX)
+                .unwrap()
+                .header
+                .message_type,
+            0x02
+        );
+        let down = deliver(&mut b, 2005);
+        let frame = SignedFrame::decode(&down, UDP_MAX).unwrap();
+        assert_eq!(
+            frame.header.message_type,
+            bee_wire::control::CROSS_LINK_CODE
+        );
+        let payload = bee_wire::control::decode_cross_link(frame.payload).unwrap();
+        let record = bee_core::topology::Record::decode(payload.record).unwrap();
+        assert!(matches!(
+            record.body,
+            bee_core::topology::Body::CrossLink { up: false, .. }
+        ));
+        let data = deliver(&mut b, 2005);
+        assert_eq!(classify(&data), FrameKind::Data);
+        receive_down(&mut a, 2005);
         b.peering_dynamic_tick(WALL, 2005).unwrap();
         let new = b.peering.dynamic_session(context).unwrap();
         let new_epoch = new.session.data.epoch;
@@ -3578,7 +4582,7 @@ mod tests {
         let trust = link.trust.clone();
         a.limits.labels = 1;
         let attempt = a
-            .start_dynamic_peering([2; 32], grant, trust, b.addresses().unwrap()[0], WALL, 100)
+            .start_dynamic_peering([2; 6], grant, trust, b.addresses().unwrap()[0], WALL, 100)
             .unwrap();
         deliver(&mut b, 100);
         let (source, bytes) = datagram(&a);
@@ -3635,7 +4639,7 @@ mod tests {
         **instance = remote.encode().unwrap();
         let mut bytes = a
             .signer
-            .encode(&a.identity, *frame.network, b.id(), &payload, WALL)
+            .encode_context(&a.identity, *frame.network, b.id(), &payload, WALL)
             .unwrap();
         bytes[6] = 1;
         assert!(matches!(
@@ -3652,6 +4656,8 @@ mod tests {
         let endpoints = b.addresses().unwrap();
         let context = a
             .register_dynamic_link(DynamicLinkConfig {
+                transit_grants: Vec::new(),
+                local_declaration: None,
                 local_grant: local.clone(),
                 trust,
                 endpoints: endpoints.clone(),
@@ -3995,7 +5001,7 @@ mod tests {
 
         // 普通成员的静态映射没有本机 peer 或会话。
         b.peering.peers.clear();
-        let member = PeerContextId::derive(([3; 32], [4; 32]), ([5; 32], [6; 32])).unwrap();
+        let member = PeerContextId::derive(([3; 6], [4; 32]), ([5; 6], [6; 32])).unwrap();
         b.add_peering_route(PeeringRoute {
             context: member,
             local_gateway: [4; 32],
@@ -4016,6 +5022,8 @@ mod tests {
         let live = only_link(&b).id;
         let context = live.context().unwrap();
         let mut config = DynamicLinkConfig {
+            transit_grants: Vec::new(),
+            local_declaration: None,
             trust: only_link(&b).trust.clone(),
             local_grant: only_link(&b).local_grant.clone(),
             endpoints: vec![],
@@ -4102,7 +5110,7 @@ mod tests {
         assert!(b.trust.is_external(&a_id));
         assert!(a.trust.external(&a_id).is_err());
         let entries: Vec<_> = a
-            .dynamic_peering_sessions(Some([2; 32]), Some(b_id), WALL, 1)
+            .dynamic_peering_sessions(Some([2; 6]), Some(b_id), WALL, 1)
             .collect();
         assert_eq!(entries.len(), 1);
         let link = entries[0].instance.link;
@@ -4110,12 +5118,12 @@ mod tests {
         assert_eq!(entries[0].established_at_ms, 1);
         assert_eq!(entries[0].expires_at_ms, 200_001);
         assert_eq!(
-            b.dynamic_peering_sessions(Some([1; 32]), Some(a_id), WALL, 1)
+            b.dynamic_peering_sessions(Some([1; 6]), Some(a_id), WALL, 1)
                 .count(),
             1
         );
         assert_eq!(
-            a.dynamic_peering_sessions(Some([9; 32]), None, WALL, 1)
+            a.dynamic_peering_sessions(Some([9; 6]), None, WALL, 1)
                 .count(),
             0
         );
@@ -4193,7 +5201,7 @@ mod tests {
         b.take_dynamic_peering_session(WALL, 1).unwrap();
         let original = only_link(&a).id;
         let second = PeerLinkId {
-            remote_network: [3; 32],
+            remote_network: [3; 6],
             ..original
         };
         rekey_session(&mut a, original, second);
@@ -4347,7 +5355,7 @@ mod tests {
         // 会话登记后已自动装上路由；这里从空表开始验证一次性配置的拒绝路径。
         a.peering.routes.clear();
         b.peering.routes.clear();
-        let unknown = PeerContextId::derive(([3; 32], [4; 32]), ([5; 32], [6; 32])).unwrap();
+        let unknown = PeerContextId::derive(([3; 6], [4; 32]), ([5; 6], [6; 32])).unwrap();
         let route = PeeringRoute {
             context,
             local_gateway: a.id(),
@@ -4561,7 +5569,7 @@ mod tests {
             let now = (i as u64) * 2_000;
             let attempt = a
                 .start_dynamic_peering(
-                    [2; 32],
+                    [2; 6],
                     local.clone(),
                     remote.clone(),
                     b.addresses().unwrap()[0],
@@ -4584,6 +5592,7 @@ mod tests {
             b.take_dynamic_peering_session(WALL, now + 1)
                 .unwrap()
                 .unwrap();
+            receive_down(&mut a, now + 1);
             let id = PeerLinkId {
                 remote_node: [i as u8 + 1; 32],
                 ..link
@@ -4601,7 +5610,7 @@ mod tests {
         assert!(a.dynamic_peering_capacity(new_link).is_err());
         let attempt = a
             .start_dynamic_peering(
-                [2; 32],
+                [2; 6],
                 local.clone(),
                 remote.clone(),
                 b.addresses().unwrap()[0],
@@ -4626,7 +5635,7 @@ mod tests {
         let now = now + 2_000;
         let attempt = a
             .start_dynamic_peering(
-                [2; 32],
+                [2; 6],
                 local,
                 remote.clone(),
                 b.addresses().unwrap()[0],
@@ -4645,6 +5654,7 @@ mod tests {
         b.datagram_at(0, source, &mut buf[..n], WALL, now + 1, true)
             .unwrap();
         exchange_ready(&mut a, &mut b, now + 1);
+        receive_down(&mut b, now + 1);
         assert!(b.close_dynamic_peering_session(only_link(&b).id));
         // 把满额会话移给接收方，避开正在登记的真实 context。
         rekey_session(&mut a, real_link, existing);
@@ -4684,7 +5694,7 @@ mod tests {
             unreachable!()
         };
         *grant = MemberGrant {
-            publisher: [3; 32],
+            publisher: [3; 6],
             ..local
         }
         .sign(&issuer)
@@ -4693,7 +5703,7 @@ mod tests {
         .unwrap();
         let mut forged = a
             .signer
-            .encode(&a.identity, *parsed.network, b.id(), &payload, WALL)
+            .encode_context(&a.identity, *parsed.network, b.id(), &payload, WALL)
             .unwrap();
         forged[6] = 1;
         assert!(

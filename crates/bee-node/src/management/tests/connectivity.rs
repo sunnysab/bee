@@ -380,7 +380,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
         .collect();
     assert!(!bootstrap.is_empty() && bootstrap.iter().all(|address| address.ip().is_loopback()));
     let secret_path = lab.dir.join("managed-lookup.secret");
-    let secret = DiscoverySecret::create(&secret_path, [7; 32]).unwrap();
+    let secret = DiscoverySecret::create(&secret_path, [7; 6]).unwrap();
     let key = *secret.current().unwrap().as_bytes();
     drop(secret);
     let publisher = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap).expect("publisher backend");

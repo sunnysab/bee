@@ -36,7 +36,7 @@ pub(super) struct Record {
 #[serde(deny_unknown_fields)]
 struct Contents {
     version: u8,
-    network: [u8; 32],
+    network: [u8; 6],
     owner: [u8; 32],
     #[serde(
         deserialize_with = "deserialize_records",
@@ -114,12 +114,7 @@ pub(super) struct Journal {
     poisoned: bool,
 }
 
-pub(super) fn identity(
-    network: &[u8; 32],
-    principal: &[u8; 32],
-    method: &str,
-    key: &str,
-) -> String {
+pub(super) fn identity(network: &[u8; 6], principal: &[u8; 32], method: &str, key: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(b"bee-request-journal-key-v1\0");
     for part in [
@@ -135,7 +130,7 @@ pub(super) fn identity(
 }
 
 impl Journal {
-    pub fn open(parent: &Path, network: [u8; 32], owner: [u8; 32]) -> Result<Self> {
+    pub fn open(parent: &Path, network: [u8; 6], owner: [u8; 32]) -> Result<Self> {
         let parent = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)

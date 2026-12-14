@@ -6,7 +6,7 @@ use bee_core::management::{
     Action, AddMember, Claims, Effect, PERMANENT, PacketAddrMatch, PacketFilterRule, PacketProto,
 };
 
-const NET: NetworkId = [0x7a; 32];
+const NET: NetworkId = [0x7a; 6];
 const EPOCH: u64 = 1;
 const NOW: u64 = 1_800_000_000;
 const PEER_A: NodeId = [0x31; 32];
@@ -242,7 +242,7 @@ fn packet_roundtrips_and_rejects_bad_lengths() {
         Message::Fetch { start: 1, count: 8 },
         Message::Record(commits[0].clone()),
         Message::Ack { head: (1, id) },
-        Message::Checkpoint(vec![1; 182]),
+        Message::Checkpoint(vec![1; 156]),
         Message::Claim(vec![2; CLAIM_LEN]),
         Message::Proposal(op),
         Message::SnapshotManifest {
@@ -265,7 +265,7 @@ fn packet_roundtrips_and_rejects_bad_lengths() {
     }
     assert!(Message::Fetch { start: 1, count: 9 }.encode().is_err());
     assert!(Message::Fetch { start: 0, count: 1 }.encode().is_err());
-    assert!(Message::Checkpoint(vec![0; 181]).encode().is_err());
+    assert!(Message::Checkpoint(vec![0; 155]).encode().is_err());
     assert!(
         Message::SnapshotChunk {
             id: [0; 32],
@@ -293,7 +293,7 @@ fn packet_roundtrips_and_rejects_bad_lengths() {
     unknown[0] = 12;
     assert!(Packet::decode(&unknown).is_err());
     let mut zero_network = packet(Message::Ack { head: (0, [0; 32]) });
-    zero_network[3..35].fill(0);
+    zero_network[3..9].fill(0);
     assert!(Packet::decode(&zero_network).is_err());
     let mut oversize = packet(Message::Fetch { start: 1, count: 1 });
     oversize.resize(986, 0);

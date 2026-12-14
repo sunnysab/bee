@@ -12,7 +12,7 @@ static RESOLVER_TEST: Mutex<()> = Mutex::new(());
 fn stun_public_endpoint_is_corroborated_and_socket_fenced() -> Result<()> {
     use std::net::UdpSocket;
     let identity = Identity::generate()?;
-    let mut trust = Trust::new([0x11; 32]);
+    let mut trust = Trust::new([0x11; 6]);
     trust.add(identity.public(), true, true);
     let mut node = Node::bind(identity, trust, &["127.0.0.1:0".parse().unwrap()])?;
     let server = UdpSocket::bind("127.0.0.1:0")?;
@@ -83,7 +83,7 @@ fn policy_and_socket_fences_are_revoked_synchronously() {
 #[test]
 fn pending_key_is_not_announced_after_zero_overlap_rotation() -> Result<()> {
     let scratch = crate::connectivity::discovery_tests::Scratch::new()?;
-    let mut secret = DiscoverySecret::create(&scratch.record(), [12; 32])?;
+    let mut secret = DiscoverySecret::create(&scratch.record(), [12; 6])?;
     let old = CycleKey {
         bytes: *secret.current()?.as_bytes(),
         rotated: false,
@@ -109,7 +109,7 @@ fn pending_key_is_not_announced_after_zero_overlap_rotation() -> Result<()> {
 fn busy_announce_retains_approval_for_retry() -> Result<()> {
     let (_network, bootstrap) = crate::connectivity::discovery_tests::testnet();
     let scratch = crate::connectivity::discovery_tests::Scratch::new()?;
-    let secret = DiscoverySecret::create(&scratch.record(), [11; 32])?;
+    let secret = DiscoverySecret::create(&scratch.record(), [11; 6])?;
     let key = CycleKey {
         bytes: *secret.current()?.as_bytes(),
         rotated: false,
@@ -140,7 +140,7 @@ fn busy_announce_retains_approval_for_retry() -> Result<()> {
 fn consistent_stun_requires_distinct_servers_and_local_port() -> Result<()> {
     use std::net::UdpSocket;
     let identity = Identity::generate()?;
-    let mut trust = Trust::new([0x11; 32]);
+    let mut trust = Trust::new([0x11; 6]);
     trust.add(identity.public(), true, true);
     let mut node = Node::bind(identity, trust, &["127.0.0.1:0".parse().unwrap()])?;
     let local = node.addresses()?[0];
@@ -742,7 +742,7 @@ pub(super) fn diagnostic_fixture() -> (Discovery, Worker) {
     let test_announce = Arc::new(Mutex::new(None));
     let worker = Worker {
         secret: PathBuf::from("unused"),
-        network: [0; 32],
+        network: [0; 6],
         local: Ipv4Addr::LOCALHOST,
         bootstrap: Vec::new(),
         bootstrap_names: Vec::new(),

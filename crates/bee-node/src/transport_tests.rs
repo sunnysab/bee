@@ -138,7 +138,7 @@ fn rekey_rejects_stale_epoch_views_and_new_paths_use_current_epoch_on_both_famil
 fn management_views_do_not_upgrade_explicit_trusted_lab_paths() {
     use bee_core::identity::{Identity, Trust};
     let identities = [Identity::generate().unwrap(), Identity::generate().unwrap()];
-    let mut trust = Trust::new([7; 32]);
+    let mut trust = Trust::new([7; 6]);
     for identity in &identities {
         trust.add(identity.public(), true, true);
     }

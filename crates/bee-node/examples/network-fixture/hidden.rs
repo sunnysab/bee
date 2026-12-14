@@ -302,7 +302,7 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
     })?;
     let config = config(&line, role, public)
         .map_err(|code| Outcome::Failed(code, "the controlled config was rejected".into()))?;
-    // `network_id_hex` already is the 32-byte NetworkId of this cell; it is not hashed again.
+    // `network_id_hex` already is the 6-byte NetworkId of this cell; it is not hashed again.
     let mut trust = Trust::new(config.network);
     // Exactly this role's fixed permission and the two named roles of the cell; nothing else.
     trust.add(public, role.relay(), role.data());
@@ -2669,7 +2669,7 @@ fn inner_packet(role: Role, seq: u8) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn config_line(peers: &[(&str, [u8; 32])], network: [u8; 32]) -> String {
+    fn config_line(peers: &[(&str, [u8; 32])], network: [u8; 6]) -> String {
         let map: Vec<String> = peers
             .iter()
             .map(|(role, key)| format!(r#""{role}":"{}""#, hex(key)))
@@ -2684,7 +2684,7 @@ mod tests {
     #[test]
     fn config_requires_exactly_the_two_controlled_keys() {
         let own = [7u8; 32];
-        let network = [3u8; 32];
+        let network = [3u8; 6];
         let good = config_line(&[("B", [1u8; 32]), ("R", [2u8; 32])], network);
         let parsed = config(&good, Role::A, own).expect("two controlled keys");
         assert_eq!(parsed.peers[&Role::B], [1u8; 32]);
@@ -2716,9 +2716,9 @@ mod tests {
         ] {
             assert!(config(&line, Role::A, own).is_err(), "{line}");
         }
-        assert_eq!(unhex(&hex(&[9u8; 32])), Some([9u8; 32]));
-        assert_eq!(unhex("00"), None);
-        assert_eq!(unhex(&"AB".repeat(32)), None);
+        assert_eq!(unhex::<32>(&hex(&[9u8; 32])), Some([9u8; 32]));
+        assert_eq!(unhex::<32>("00"), None);
+        assert_eq!(unhex::<32>(&"AB".repeat(32)), None);
     }
 
     fn hints_line(endpoints: [&str; 3], extra: bool) -> String {

@@ -42,7 +42,7 @@ impl Fixture {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = Identity::generate().unwrap();
         let context = Context {
-            network: [7; 32],
+            network: [7; 6],
             governance_public: root.public(),
             epoch: 1,
             realm: [1; 16],
@@ -1240,10 +1240,10 @@ fn stale_context_mutations_and_expiry_never_create_a_target() {
     assert!(!target.exists());
     for offset in [
         6,
-        6 + 158,
-        6 + 222,
-        6 + 262,
-        6 + 294,
+        6 + REQUEST_PREFIX,
+        6 + 196,
+        6 + 236,
+        6 + 268,
         6 + PROOF_LEN,
         BUNDLE_PREFIX,
     ] {

@@ -466,7 +466,7 @@ fn report(name: &str, nodes: &[Node], outcome: Result<()>) -> Report {
         "real_nat_evidence": false,
         "simulated_clock": true,
         "connection_kind": if matches!(name, "relay" | "multihop" | "failover" | "hopauth") { "relayed" } else { "direct" },
-        "network_id_fingerprint": nodes.first().map(|n| hex(&n.trust.network[..8])),
+        "network_id_fingerprint": nodes.first().map(|n| hex(&n.trust.network[..])),
         "transport": if name == "dualstack" { vec!["udp4", "udp6"] } else { vec!["udp4"] },
         "topology": nodes.iter().enumerate().map(|(index, _)| {
             if index == 0 { "A".to_string() }
@@ -1142,7 +1142,7 @@ mod trusted_scope_tests {
     fn trusted_lab_cannot_bind_or_target_public_and_wildcard_addresses() {
         for address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0"] {
             let identity = Identity::generate().unwrap();
-            let mut trust = Trust::new([1; 32]);
+            let mut trust = Trust::new([1; 6]);
             trust.add(identity.public(), true, true);
             assert!(matches!(
                 Node::bind_trusted_lab(identity, trust, &[address.parse().unwrap()]),

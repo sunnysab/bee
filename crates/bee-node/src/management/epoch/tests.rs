@@ -8,7 +8,7 @@ use bee_core::{
     management::{Action, AddMember, Claims, Op, PERMANENT, State},
 };
 
-const NET: NetworkId = [7; 32];
+const NET: NetworkId = [7; 6];
 const OWNER: NodeId = [3; 32];
 const EPOCH: u64 = 1;
 const WALL: u64 = 1_000;

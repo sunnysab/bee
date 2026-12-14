@@ -738,7 +738,7 @@ fn selected(mapping: Mapping, packet: &[u8]) -> bool {
     }
 }
 pub fn create_key(network: &str, file: &Path) -> Result<()> {
-    let network = decode::<32>(network)?;
+    let network = decode::<6>(network)?;
     if !file.is_absolute() {
         return Err(bad());
     }
@@ -831,7 +831,7 @@ fn parse_config(bytes: &[u8]) -> Result<Value> {
 async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let cfg = parse_config(&protected(path, 64 * 1024)?)?;
     let identity = Arc::new(identity::load(Path::new(text(&cfg, "identity_file")?))?);
-    let network = decode::<32>(text(&cfg, "network")?)?;
+    let network = decode::<6>(text(&cfg, "network")?)?;
     #[cfg(target_os = "linux")]
     let permit = permit_path
         .map(|path| crate::permit::load(path, network, identity.id()))

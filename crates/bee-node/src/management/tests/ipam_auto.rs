@@ -12,7 +12,7 @@ const FAVORITE6: Ipv6Addr = Ipv6Addr::new(0xfd01, 0, 0, 0, 0, 0, 0, 42);
 fn setup(count: usize, dual_stack: bool) -> Lab {
     let root = Identity::generate().unwrap();
     let mut lab = governed_lab(count, root.public(), crate::Limits::default());
-    let mut state = State::new([7; 32], root.public(), 1).unwrap();
+    let mut state = State::new([7; 6], root.public(), 1).unwrap();
     let mut actions = address_actions(&[]);
     if dual_stack {
         actions.push(Action::SetIpPool(SetIpPool {

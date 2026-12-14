@@ -380,7 +380,7 @@ fn resign(identity: &Identity, mut frame: Vec<u8>, offset: usize) -> Result<Vec<
 fn session_ready_frames(
     sender: &mut ControlSender,
     identity: &Identity,
-    network: [u8; 32],
+    network: [u8; 6],
     recipient: [u8; 32],
     message: ([u8; 16], [u8; 16], [u8; 32]),
     now: u64,
@@ -405,7 +405,7 @@ fn session_ready_frames(
 /// trailing signature verifies for this identity: only the one version byte moves.
 fn resign_and_check(
     identity: &Identity,
-    network: [u8; 32],
+    network: [u8; 6],
     recipient: [u8; 32],
     base: &[u8],
     offset: usize,

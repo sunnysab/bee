@@ -36,7 +36,7 @@ pub(super) const MAX_ENDPOINTS: usize = crate::MAX_NEIGHBOR_ENDPOINTS;
 pub(super) struct Config {
     /// 本机私钥文件，权限必须只对本 UID 开放。
     pub identity_file: PathBuf,
-    /// 本机票据（189 字节）。
+    /// 本机票据（163 字节）。
     pub ticket_file: PathBuf,
     /// 1–4 个受信 Authority 公钥，32 字节小写十六进制。
     pub roots: Vec<String>,

@@ -1710,16 +1710,16 @@ mod tests {
     #[test]
     fn config_requires_exactly_the_peer_key_and_network_id() {
         let own = [0x11u8; 32];
-        let parsed = config(&line_with(&"aa".repeat(32), &"ab".repeat(32)), own).expect("valid");
+        let parsed = config(&line_with(&"aa".repeat(32), &"ab".repeat(6)), own).expect("valid");
         assert_eq!(parsed.peer, [0xaa; 32]);
-        assert_eq!(parsed.network, [0xab; 32]);
+        assert_eq!(parsed.network, [0xab; 6]);
         // Extra or missing fields are refused, never tolerated.
         assert_eq!(
             config(
                 &format!(
                     r#"{{"peer_public_key_hex":"{}","network_id_hex":"{}","extra":1}}"#,
                     "aa".repeat(32),
-                    "ab".repeat(32)
+                    "ab".repeat(6)
                 ),
                 own
             ),
@@ -1734,19 +1734,23 @@ mod tests {
         );
         // A peer key must be 64 lowercase hex characters and not this process's own key.
         assert_eq!(
-            config(&line_with(&"A".repeat(64), &"ab".repeat(32)), own),
+            config(&line_with(&"A".repeat(64), &"ab".repeat(6)), own),
             Err("CONFIG_PEER_KEY")
         );
         assert_eq!(
-            config(&line_with(&"aa".repeat(31), &"ab".repeat(32)), own),
+            config(&line_with(&"aa".repeat(31), &"ab".repeat(6)), own),
             Err("CONFIG_PEER_KEY")
         );
         assert_eq!(
-            config(&line_with(&"11".repeat(32), &"ab".repeat(32)), own),
+            config(&line_with(&"11".repeat(32), &"ab".repeat(6)), own),
             Err("CONFIG_SELF_PEER")
         );
         assert_eq!(
-            config(&line_with(&"aa".repeat(32), &"AB".repeat(32)), own),
+            config(&line_with(&"aa".repeat(32), &"AB".repeat(6)), own),
+            Err("CONFIG_NETWORK_ID")
+        );
+        assert_eq!(
+            config(&line_with(&"aa".repeat(32), &"ab".repeat(32)), own),
             Err("CONFIG_NETWORK_ID")
         );
         assert_eq!(config("not json", own), Err("CONFIG_NOT_JSON"));

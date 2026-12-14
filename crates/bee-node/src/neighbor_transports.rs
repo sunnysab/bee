@@ -569,9 +569,34 @@ impl NeighborTransports {
         epochs: &BTreeMap<NodeId, EpochId>,
         rank: impl Fn(Endpoint) -> u8,
     ) -> Result<Endpoint> {
-        let usable = |endpoint| {
-            self.observed_udp_limit(peer, endpoint, now, epochs)
-                .is_none_or(|limit| limit >= DATA_FRAME_MIN)
+        self.ready_data_endpoint_matching(peer, now, ipv6, None, epochs, rank)
+    }
+
+    pub(super) fn ready_data_endpoint_for_kind(
+        &self,
+        peer: NodeId,
+        now: u64,
+        kind: TransportKind,
+        epochs: &BTreeMap<NodeId, EpochId>,
+        rank: impl Fn(Endpoint) -> u8,
+    ) -> Result<Endpoint> {
+        self.ready_data_endpoint_matching(peer, now, None, Some(kind), epochs, rank)
+    }
+
+    fn ready_data_endpoint_matching(
+        &self,
+        peer: NodeId,
+        now: u64,
+        ipv6: Option<bool>,
+        kind: Option<TransportKind>,
+        epochs: &BTreeMap<NodeId, EpochId>,
+        rank: impl Fn(Endpoint) -> u8,
+    ) -> Result<Endpoint> {
+        let usable = |endpoint: Endpoint| {
+            kind.is_none_or(|kind| endpoint.kind() == kind)
+                && self
+                    .observed_udp_limit(peer, endpoint, now, epochs)
+                    .is_none_or(|limit| limit >= DATA_FRAME_MIN)
                 && !self.pmtud.get(&(peer, endpoint)).is_some_and(|state| {
                     self.udp_pmtu_key(peer, endpoint, now, epochs) == Some(state.key)
                         && matches!(state.phase, PmtuPhase::Error | PmtuPhase::Disabled)
@@ -580,7 +605,16 @@ impl NeighborTransports {
         let preferred = self
             .select_ready_endpoint(peer, now, ipv6, usable, &rank)
             .ok_or_else(|| {
-                if self.ready_endpoint(peer, now, ipv6, &rank).is_err() {
+                if self
+                    .select_ready_endpoint(
+                        peer,
+                        now,
+                        ipv6,
+                        |endpoint| kind.is_none_or(|kind| endpoint.kind() == kind),
+                        &rank,
+                    )
+                    .is_none()
+                {
                     Error::Invalid("NO_VALIDATED_TRANSPORT")
                 } else {
                     Error::Invalid("MTU_TOO_SMALL")
@@ -1626,7 +1660,7 @@ mod tests {
     #[test]
     fn rebound_cgnat_endpoint_precedes_old_public_endpoint() {
         let identity = Identity::generate().unwrap();
-        let mut trust = Trust::new([1; 32]);
+        let mut trust = Trust::new([1; 6]);
         trust.add(identity.public(), true, true);
         let mut node =
             Node::bind_trusted_lab(identity, trust, &["127.0.0.1:0".parse().unwrap()]).unwrap();

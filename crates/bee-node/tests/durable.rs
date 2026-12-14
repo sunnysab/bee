@@ -167,7 +167,7 @@ fn fixture() -> (Temp, Identity) {
     for (role, identity) in ["a", "b"].into_iter().zip(&identities) {
         let t = Ticket::sign(
             TicketClaims {
-                network: [7; 32],
+                network: [7; 6],
                 subject: identity.public(),
                 revision: 1,
                 not_before: now,
@@ -461,7 +461,7 @@ fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_route
         let identity = bee_node::identity::create(&dir.join(format!("{role}.id"))).unwrap();
         let grant = Ticket::sign(
             TicketClaims {
-                network: [7; 32],
+                network: [7; 6],
                 subject: identity.public(),
                 revision: 1,
                 not_before: now,

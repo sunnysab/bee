@@ -2,6 +2,21 @@
 //! when a path is authorized and fill queue/time fields from their own state.
 use bee_core::transport::TransportKind;
 
+pub(crate) const HOP_OVERHEAD_MS: u32 = 5;
+// 占位 RTT 低于单跳固定开销，使一条新链路的代价小于两跳最低代价。
+pub(crate) const PENDING_RTT_MS: u32 = 4;
+pub(crate) const UNKNOWN_RTT_MS: u32 = 100;
+
+/// 链路代价以毫秒计；尚未探测的链路使用临时值，避免按探测全丢包处理。
+pub(crate) fn link_cost(rtt_us: Option<u32>, probed: bool) -> u32 {
+    let rtt_ms = match (rtt_us, probed) {
+        (Some(rtt), _) => rtt.div_ceil(1_000),
+        (None, false) => PENDING_RTT_MS,
+        (None, true) => UNKNOWN_RTT_MS,
+    };
+    (rtt_ms + HOP_OVERHEAD_MS).clamp(1, 1_000_000)
+}
+
 /// Per-transport totals. TCP `tx_bytes` counts bytes returned by `write`, while
 /// `tx_frames` only advances for a fully written frame. UDP counts a frame only
 /// after a successful `send_to`; enqueue is never treated as online send.

@@ -605,7 +605,7 @@ mod tests {
         use std::{thread, time::Duration};
 
         let identity = Identity::generate().unwrap();
-        let mut trust = Trust::new([0x11; 32]);
+        let mut trust = Trust::new([0x11; 6]);
         trust.add(identity.public(), true, true);
         let binds: Vec<SocketAddr> = ["127.0.0.1:0", "127.0.0.2:0", "127.0.0.3:0"]
             .into_iter()

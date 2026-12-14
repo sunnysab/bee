@@ -575,7 +575,7 @@ pub(super) fn parse_aggregate(
         latency_us: [micros(&latency[0])?, micros(&latency[1])?],
     };
     // The scheduler owns model validation, including the Session replay budget.
-    Manager::new([0; 32])?.configure_aggregate(aggregate)?;
+    Manager::new([0; 6])?.configure_aggregate(aggregate)?;
     Ok(Some(aggregate))
 }
 
@@ -715,6 +715,7 @@ pub(super) struct DynamicPeeringSpec {
     pub observations: bee_core::management::PeeringObservationStore,
     pub expectation: bee_core::peering::GrantExpectation,
     pub grant: bee_core::peering::MemberGrant,
+    pub transit_grants: Vec<bee_core::peering::transit::TransitGrant>,
     pub grant_file: PathBuf,
     pub renewal: Option<(NodeId, LocalGrantDelegation, PathBuf)>,
     pub import_files: (PathBuf, PathBuf, PathBuf),
@@ -752,12 +753,13 @@ fn dynamic_peering_config(
         "observations_file",
         "expectation_file",
         "grant_file",
+        "transit_grants",
         "renewal",
         "endpoints",
         "export_prefixes",
         "import_prefixes",
     ])?;
-    let remote_network = field.child("remote_network").decode::<32>()?;
+    let remote_network = field.child("remote_network").decode::<6>()?;
     if remote_network == local_network {
         return Err(field.child("remote_network").error("PEERING_SAME_NETWORK"));
     }
@@ -792,6 +794,21 @@ fn dynamic_peering_config(
     if grant.publisher != local_network || grant.recipient != remote_network {
         return Err(grant_field.error("PEERING_GRANT_DIRECTION"));
     }
+    let transit_grants = match field.optional("transit_grants") {
+        Some(list) => list
+            .array(0..=16)?
+            .into_iter()
+            .map(|item| {
+                let bytes = protected(
+                    Path::new(item.text()?),
+                    bee_core::peering::transit::TRANSIT_GRANT_BYTES,
+                )?;
+                bee_core::peering::transit::TransitGrant::decode(&bytes)
+                    .map_err(|_| item.error("PEERING_BAD_TRANSIT_GRANT"))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
     let endpoints = match field.optional("endpoints") {
         Some(list) => list
             .array(0..=crate::MAX_BIND_ADDRESSES)?
@@ -871,6 +888,7 @@ fn dynamic_peering_config(
         observations,
         expectation,
         grant,
+        transit_grants,
         grant_file,
         endpoints,
         export_prefixes,
@@ -2125,7 +2143,7 @@ mod routing_tests {
     fn peering_prefixes_require_unique_canonical_unicast_and_separate_underlay() {
         let local_gateway = "01".repeat(32);
         let remote_gateway = "02".repeat(32);
-        let remote_network = "04".repeat(32);
+        let remote_network = "04".repeat(6);
         let mapping = serde_json::json!([{
             "local_gateway": local_gateway, "remote_gateway": remote_gateway,
             "remote_network": remote_network, "export_prefixes": ["10.1.0.0/24"],
@@ -2137,7 +2155,7 @@ mod routing_tests {
                     value,
                     path: "$.peering".into(),
                 },
-                ([3; 32], [5; 32]),
+                ([3; 6], [5; 32]),
                 None,
                 &[],
                 ["192.0.2.10:51820".parse().unwrap()],
@@ -2147,7 +2165,7 @@ mod routing_tests {
         };
         let accepted = parse(&mapping).unwrap();
         assert_eq!(accepted[0].local_gateway, [1; 32]);
-        assert_eq!(accepted[0].remote, ([4; 32], [2; 32]));
+        assert_eq!(accepted[0].remote, ([4; 6], [2; 32]));
         assert!(accepted[0].gateway.is_none());
         for prefix in [
             "10.2.0.1/24",
@@ -2171,7 +2189,7 @@ mod routing_tests {
         serde_json::json!([{
             "local_gateway": "01".repeat(32),
             "remote_gateway": "02".repeat(32),
-            "remote_network": "04".repeat(32),
+            "remote_network": "04".repeat(6),
             "remote_authority": runtime::hex(&authority.public()),
             "endpoints": ["192.0.2.21:51820"],
             "export_prefixes": ["10.1.0.0/24"],
@@ -2188,7 +2206,7 @@ mod routing_tests {
                     value,
                     path: "$.peering".into(),
                 },
-                ([3; 32], [1; 32]),
+                ([3; 6], [1; 32]),
                 None,
                 binds,
                 bootstrap,
@@ -2233,7 +2251,7 @@ mod routing_tests {
                     value,
                     path: "$.peering".into(),
                 },
-                ([3; 32], [1; 32]),
+                ([3; 6], [1; 32]),
                 None,
                 &["192.0.2.1:51820".parse().unwrap()],
                 [],
@@ -2346,12 +2364,14 @@ mod routing_tests {
         };
         let issuer = Identity::generate().unwrap();
         let subject = Identity::generate().unwrap();
-        let publisher = [0x11u8; 32];
-        let recipient = [0x22u8; 32];
+        let publisher = [0x11u8; 6];
+        let recipient = [0x22u8; 6];
         let root = Identity::generate().unwrap();
         let declaration = bee_core::peering::ExportDeclaration {
             publisher,
+            publisher_root: [0x11; 32],
             recipient,
+            recipient_root: [0x22; 32],
             version: 2,
             issuer: root.public(),
             generation: 1,
@@ -2515,7 +2535,7 @@ mod routing_tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn hex(value: &[u8; 32]) -> String {
+    fn hex(value: &[u8]) -> String {
         value.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 }

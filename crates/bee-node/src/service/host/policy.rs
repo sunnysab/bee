@@ -104,11 +104,7 @@ impl Prefix {
         if !(1..=maximum).contains(&length) {
             return Err(Error::Invalid(HOST_PREFIX_FORMAT));
         }
-        let canonical = match address {
-            IpAddr::V4(address) => u32::from(address) & !v4_mask(length) == 0,
-            IpAddr::V6(address) => u128::from(address) & !v6_mask(length) == 0,
-        };
-        if !canonical {
+        if bee_core::prefix::Prefix::new(address, length).is_none() {
             return Err(Error::Invalid(HOST_PREFIX_HOST_BITS));
         }
         let private = match address {
@@ -122,28 +118,17 @@ impl Prefix {
     }
 
     fn contains(&self, address: IpAddr) -> bool {
-        match (self.address, address) {
-            (IpAddr::V4(network), IpAddr::V4(address)) => {
-                u32::from(address) & v4_mask(self.length) == u32::from(network)
-            }
-            (IpAddr::V6(network), IpAddr::V6(address)) => {
-                u128::from(address) & v6_mask(self.length) == u128::from(network)
-            }
-            _ => false,
-        }
+        bee_core::prefix::Prefix::new(self.address, self.length)
+            .is_some_and(|prefix| prefix.contains(address))
     }
 
     /// Two parsed prefixes overlap exactly when one contains the other.
     fn overlaps(&self, other: &Self) -> bool {
-        match (self.address, other.address) {
-            (IpAddr::V4(left), IpAddr::V4(right)) => {
-                let length = self.length.min(other.length);
-                u32::from(left) & v4_mask(length) == u32::from(right) & v4_mask(length)
-            }
-            (IpAddr::V6(left), IpAddr::V6(right)) => {
-                let length = self.length.min(other.length);
-                u128::from(left) & v6_mask(length) == u128::from(right) & v6_mask(length)
-            }
+        match (
+            bee_core::prefix::Prefix::new(self.address, self.length),
+            bee_core::prefix::Prefix::new(other.address, other.length),
+        ) {
+            (Some(left), Some(right)) => left.overlaps(&right),
             _ => false,
         }
     }
@@ -156,16 +141,6 @@ fn private_v4(address: Ipv4Addr, length: u8) -> bool {
     (length >= 8 && octets[0] == 10)
         || (length >= 12 && octets[0] == 172 && (16..=31).contains(&octets[1]))
         || (length >= 16 && octets[0] == 192 && octets[1] == 168)
-}
-
-/// Network mask for a prefix length; a zero length is the only one that shifts the whole width
-/// out, so it yields an all-zero mask instead of a panic.
-fn v4_mask(length: u8) -> u32 {
-    u32::MAX.checked_shl(32 - u32::from(length)).unwrap_or(0)
-}
-
-fn v6_mask(length: u8) -> u128 {
-    u128::MAX.checked_shl(128 - u32::from(length)).unwrap_or(0)
 }
 
 /// One fwmark selector, applied separately to each allowed destination prefix.

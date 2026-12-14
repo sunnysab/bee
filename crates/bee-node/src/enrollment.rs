@@ -551,7 +551,7 @@ mod tests {
     fn grant(root: &Identity, subject: [u8; 32], revision: u64, expires: u64) -> Ticket {
         Ticket::sign(
             TicketClaims {
-                network: [7; 32],
+                network: [7; 6],
                 subject,
                 revision,
                 not_before: WALL,
@@ -628,12 +628,12 @@ mod tests {
                 valid_until: PERMANENT,
             }));
         }
-        let mut state = State::new([7; 32], root.public(), 1).unwrap();
+        let mut state = State::new([7; 6], root.public(), 1).unwrap();
         for (index, action) in actions.into_iter().enumerate() {
             let op = Op::signed(
                 root,
                 Claims {
-                    network: [7; 32],
+                    network: [7; 6],
                     epoch: 1,
                     author_seq: index as u64 + 1,
                     issued: WALL,
@@ -650,7 +650,7 @@ mod tests {
         for (name, owner) in ["a", "r"].into_iter().zip(ids) {
             crate::management::initialize_rejoin(
                 &management(root, &temp.path().join(name)),
-                [7; 32],
+                [7; 6],
                 owner,
                 state.clone(),
             )
@@ -691,8 +691,8 @@ mod tests {
         let ticket = grant(&root, identity.public(), 1, WALL + 60);
         let sequence = temp.path().join("prepared");
         let config = management(&root, &sequence);
-        let state = bee_core::management::State::new([7; 32], root.public(), 1).unwrap();
-        crate::management::initialize_rejoin(&config, [7; 32], identity.id(), state).unwrap();
+        let state = bee_core::management::State::new([7; 6], root.public(), 1).unwrap();
+        crate::management::initialize_rejoin(&config, [7; 6], identity.id(), state).unwrap();
         assert!(!sequence.exists());
         let node = node(&root, identity, ticket, sequence.clone());
         assert!(sequence.exists());
@@ -735,7 +735,7 @@ mod tests {
         // that only exposes a core permit must never be promoted into a `HostPermit` either.
         let (value, _, _) = permit::tests::fixture();
         let declared_local = bee_core::identity::node_id(&[7; 32]);
-        let declared_network = [4u8; 32];
+        let declared_network = [4u8; 6];
         let permit = permit::tests::synthetic(&value, declared_network, declared_local).unwrap();
 
         // Direct `Node` binding: a permit issued for another node is refused before a socket.
@@ -753,7 +753,7 @@ mod tests {
             Err(Error::Invalid("NATIVE_IDENTITY_CONTEXT"))
         ));
         // ... and one issued for another network, even with the right node identity.
-        let mut other_network = Trust::new([5; 32]);
+        let mut other_network = Trust::new([5; 6]);
         other_network.add(stranger, true, true);
         assert!(matches!(
             Node::bind_with_permit(
@@ -1123,7 +1123,12 @@ mod tests {
         let cookie = receiver
             .session_engine
             .cookies()
-            .retry(network, source, id, WALL)
+            .retry(
+                bee_core::SessionScope::Member(network).bytes(),
+                source,
+                id,
+                WALL,
+            )
             .unwrap()
             .cookie;
         let mut noise =
@@ -1199,7 +1204,12 @@ mod tests {
         let cookie = receiver
             .session_engine
             .cookies()
-            .retry(network, source, id, WALL)
+            .retry(
+                bee_core::SessionScope::Member(network).bytes(),
+                source,
+                id,
+                WALL,
+            )
             .unwrap()
             .cookie;
         let mut noise = crate::Handshake::new_neighbor(
@@ -1582,7 +1592,7 @@ mod tests {
         let sequence = temp.path().join("sequence");
         let config = management(&root, &sequence);
         let journal =
-            Journal::open_member(&sequence, [7; 32], identity.id(), true, &config).unwrap();
+            Journal::open_member(&sequence, [7; 6], identity.id(), true, &config).unwrap();
         assert!(journal.is_pristine());
         drop(journal);
         let before = std::fs::read(&sequence).unwrap();

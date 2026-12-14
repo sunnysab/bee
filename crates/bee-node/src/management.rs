@@ -186,7 +186,7 @@ pub(crate) struct Plane {
 impl Plane {
     fn open(
         config: Config,
-        network: [u8; 32],
+        network: [u8; 6],
         owner: NodeId,
         signer: Option<Identity>,
         wall: u64,
@@ -1663,9 +1663,11 @@ impl Node {
                 plane.version.clone(),
             );
         }
+        let mut cross_link_wall = None;
         if let Some(view) = &mut self.access_gate.management_view {
             let previous = view.state.head();
             let effective_wall = view.wall_at(Some(now)).max(wall);
+            cross_link_wall = Some(effective_wall);
             if previous != plane.state.head() {
                 self.peering
                     .begin_rotations(&view.state, &plane.state, effective_wall, now);
@@ -1715,6 +1717,9 @@ impl Node {
                     && !view.state.is_unavailable(),
                 Ordering::Release,
             );
+        }
+        if let Some(effective_wall) = cross_link_wall {
+            self.withdraw_unavailable_cross_links(effective_wall, now);
         }
     }
     pub(crate) fn receive_management(

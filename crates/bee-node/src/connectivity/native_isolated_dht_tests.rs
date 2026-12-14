@@ -1721,7 +1721,7 @@ fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()
     use std::sync::atomic::AtomicU64;
 
     const WALL: u64 = 1000;
-    let network = [7; 32];
+    let network = [7; 6];
     let root = Identity::generate()?;
     let first = ReserveAddress {
         claim: [1; 32],

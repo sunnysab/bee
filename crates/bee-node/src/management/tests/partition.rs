@@ -218,7 +218,7 @@ fn acl_op(admin: &Identity, sequence: u64, grant: OpId, rule: u8, subject: NodeI
     Op::signed(
         admin,
         Claims {
-            network: [7; 32],
+            network: [7; 6],
             epoch: 1,
             author_seq: sequence,
             issued: WALL,

@@ -312,7 +312,7 @@ fn raw_cookie_admission_is_bounded() {
         node.stats.signature_checks,
         total_drops(&node),
     );
-    let wrong_network: NetworkId = [0x5a; 32];
+    let wrong_network: NetworkId = [0x5a; 6];
     let wrong = signal1(
         &outsider,
         wrong_network,
@@ -361,14 +361,18 @@ fn raw_cookie_admission_is_bounded() {
     let expired_wall = WALL + EXPIRY_WALL_DELTA_S;
     let expired_now = EXPIRY_NOW_MS;
     assert!(
-        node.session_engine
-            .cookies()
-            .verify(network, source, old.handshake, &old.cookie, WALL),
+        node.session_engine.cookies().verify(
+            bee_core::SessionScope::Member(network).bytes(),
+            source,
+            old.handshake,
+            &old.cookie,
+            WALL
+        ),
         "the captured Cookie was not genuine at capture time"
     );
     assert!(
         !node.session_engine.cookies().verify(
-            network,
+            bee_core::SessionScope::Member(network).bytes(),
             source,
             old.handshake,
             &old.cookie,

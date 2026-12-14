@@ -2264,7 +2264,7 @@ fn new_boot_retires_business_keys_even_after_the_old_live_node_record_expired() 
     let new = bee_core::topology::Record::sign(
         record.body,
         &lab.nodes[2].identity,
-        [7; 32],
+        [7; 6],
         100_000,
         WALL + 40,
         WALL + 60,

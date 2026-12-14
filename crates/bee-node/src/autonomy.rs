@@ -14,7 +14,7 @@ use bee_core::{
     membership::Ticket,
     native::NativePermit,
     session::Mode,
-    topology::{Body, GraphSnapshot, MAX_HINTS, Record, Topology},
+    topology::{Body, CrossLinkSession, GraphSnapshot, MAX_HINTS, Record, Topology},
     transport::TransportKind,
 };
 use std::{
@@ -25,6 +25,7 @@ use std::{
 const QUEUE: usize = 64;
 const NODE_GOSSIP_HISTORY: usize = 8;
 const REFRESH: u64 = 10_000;
+const CROSS_LINK_RETRY: u64 = 1_000;
 const MAX_LOCAL_LINKS: usize = 16;
 
 /// 逐邻居发送一条记录。路由广告有自己的专用载荷；把它们塞进 Autonomy 会让
@@ -38,12 +39,20 @@ fn record_payload(bytes: Vec<u8>) -> Payload {
 }
 
 type LinkKey = (NodeId, TransportKind);
-type LinkFact = ([u8; 16], [u8; 32]);
+type LinkFact = ([u8; 16], [u8; 32], u32);
+
+fn same_cross_session(a: &CrossLinkSession, b: &CrossLinkSession) -> bool {
+    (a.local, a.peer, a.peer_network, a.local_boot, a.peer_boot)
+        == (b.local, b.peer, b.peer_network, b.local_boot, b.peer_boot)
+        && (a.peering, a.transport, a.proof) == (b.peering, b.transport, b.proof)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum Key {
     Ticket(NodeId),
     Node(NodeId),
     Link(NodeId, NodeId, TransportKind),
+    CrossLink(NetworkId, NodeId, NetworkId, NodeId, TransportKind),
 }
 enum FloodSource {
     Local,
@@ -101,6 +110,7 @@ pub(crate) struct State {
     seeds: BTreeMap<NodeId, Vec<SocketAddr>>,
     boot: [u8; 16],
     links: BTreeMap<LinkKey, LinkFact>,
+    cross_links: Vec<(CrossLinkSession, u64)>,
     first_punched_links: BTreeMap<LinkKey, bee_core::EpochId>,
     prefer_first_link: bool,
     observed_hops: BTreeMap<NodeId, bee_core::EpochId>,
@@ -167,7 +177,7 @@ impl State {
         }
         Ok(())
     }
-    pub(crate) fn new(network: [u8; 32]) -> Result<Self> {
+    pub(crate) fn new(network: [u8; 6]) -> Result<Self> {
         Self::from_parts(Topology::new(network)?, Directory::new())
     }
     pub(crate) fn new_native(network: NetworkId, permit: NativePermit) -> Result<Self> {
@@ -198,6 +208,7 @@ impl State {
             seeds: BTreeMap::new(),
             boot: bee_core::random()?,
             links: BTreeMap::new(),
+            cross_links: Vec::new(),
             first_punched_links: BTreeMap::new(),
             prefer_first_link: true,
             observed_hops: BTreeMap::new(),
@@ -396,7 +407,10 @@ impl Node {
         let Ok(record) = Record::decode(bytes) else {
             return Ok(None);
         };
-        let key = record_key(&record);
+        if matches!(record.body, Body::CrossLink { .. }) {
+            return Ok(None);
+        }
+        let key = member_record_key(&record.body, record.id())?;
         if key != Key::Node(self.id()) {
             return Ok(None);
         }
@@ -411,7 +425,9 @@ impl Node {
             return true;
         }
         self.current_local_publication(now).is_some_and(|sequence| {
-            Record::decode(bytes).is_ok_and(|r| r.sequence == sequence && record_key(&r) == *key)
+            Record::decode(bytes).is_ok_and(|r| {
+                r.sequence == sequence && r.id() == self.id() && matches!(r.body, Body::Node { .. })
+            })
         })
     }
 
@@ -741,6 +757,9 @@ impl Node {
         s.dial_after.remove(&peer);
         s.links.retain(|(id, _), _| *id != peer);
         if peer == own {
+            for (session, _) in s.cross_links.drain(..) {
+                s.topology.remove_cross_link_session(&session);
+            }
             s.queue.clear();
             s.links.clear();
             return;
@@ -879,7 +898,9 @@ impl Node {
             return self.accept_authority_ticket(Ticket::decode(bytes)?, Some(ingress), wall, now);
         }
         let record = Record::decode(bytes)?;
-        record.verify_origin(self.trust.network, wall)?;
+        if !matches!(record.body, Body::CrossLink { .. }) {
+            record.verify_origin(self.trust.network, wall)?;
+        }
         let fact = message_id
             .filter(|_| matches!(record.body, Body::Node { .. }))
             .map(|id| (id, record.id(), record.sequence));
@@ -910,6 +931,30 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let id = record.id();
+        if matches!(record.body, Body::CrossLink { .. }) {
+            let e = self
+                .enrollment
+                .as_mut()
+                .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            if e.autonomy.topology.insert_forwarded_cross_link(
+                record.clone(),
+                &e.members,
+                ingress,
+                wall,
+                now,
+            )? {
+                e.autonomy.accepted += 1;
+                self.flood(
+                    cross_record_key(&record)?,
+                    bytes.to_vec(),
+                    record.expires,
+                    FloodSource::Peer(ingress),
+                    wall,
+                    now,
+                );
+            }
+            return Ok(());
+        }
         if id == self.id() {
             return Ok(());
         }
@@ -1039,7 +1084,7 @@ impl Node {
             )?;
         }
         self.flood(
-            record_key(&record),
+            member_record_key(&record.body, id)?,
             bytes.to_vec(),
             record.expires,
             FloodSource::Peer(ingress),
@@ -1096,7 +1141,7 @@ impl Node {
                 f.repair &= repair;
                 return;
             }
-            if matches!(key, Key::Node(_) | Key::Link(..)) {
+            if matches!(key, Key::Node(_) | Key::Link(..) | Key::CrossLink(..)) {
                 // A refresh must not move unsent neighbors behind ones already served.
                 let mut pending = std::mem::take(&mut f.targets);
                 pending.retain(|peer| targets.contains(peer));
@@ -1147,6 +1192,7 @@ impl Node {
         }
     }
     fn publish_record(&mut self, body: Body, wall: u64, now: u64) -> Result<()> {
+        let key = member_record_key(&body, self.id())?;
         let sequence = self.next_record_sequence()?;
         let e = self
             .enrollment
@@ -1177,17 +1223,212 @@ impl Node {
         }
         // Publisher-side proof only; it changes neither the signed bytes nor the send budget.
         self.note_offer_anchor(&record, wall, now);
+        self.flood(key, bytes, expires, FloodSource::Local, wall, now);
+        Ok(())
+    }
+    /// 动态层仅在核验当前 READY 会话及实际报文来源后调用。
+    pub(crate) fn receive_cross_link(
+        &mut self,
+        session: &CrossLinkSession,
+        bytes: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let record = Record::decode(bytes)?;
+        if session.local != self.id()
+            || record.id() != session.peer
+            || record.network != session.peer_network
+        {
+            return Err(Error::Invalid("CROSS_PEERING_MISMATCH"));
+        }
+        let state = self
+            .enrollment
+            .as_mut()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+        if session.local_boot != state.autonomy.boot {
+            return Err(Error::Invalid("CROSS_PEERING_MISMATCH"));
+        }
+        state.members.get(&session.local, wall, now)?;
+        let inserted =
+            state
+                .autonomy
+                .topology
+                .insert_cross_link(record.clone(), session, wall, now)?;
+        if !state
+            .autonomy
+            .cross_links
+            .iter()
+            .any(|(prior, _)| same_cross_session(prior, session))
+        {
+            state.autonomy.cross_links.push((*session, 0));
+        }
+        if inserted {
+            self.flood(
+                cross_record_key(&record)?,
+                bytes.to_vec(),
+                record.expires,
+                FloodSource::Local,
+                wall,
+                now,
+            );
+        }
+        Ok(())
+    }
+
+    /// 会话关闭或替换时撤销旧事实；迟到的关闭不会撤销新会话。
+    pub(crate) fn withdraw_cross_link(&mut self, session: &CrossLinkSession) {
+        if let Some(state) = self.enrollment.as_mut() {
+            state.autonomy.topology.remove_cross_link_session(session);
+            state
+                .autonomy
+                .cross_links
+                .retain(|(prior, _)| !same_cross_session(prior, session));
+        }
+    }
+
+    /// 只在旧会话仍处于 READY 且授权有效时发布撤销声明。
+    pub(crate) fn publish_cross_link_down(
+        &mut self,
+        session: &CrossLinkSession,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if !self.cross_link_sessions(wall, now).iter().any(|current| {
+            same_cross_session(current, session)
+                && current.expires == session.expires
+                && current.deadline == session.deadline
+        }) {
+            return Err(Error::Invalid("PEERING_NOT_READY"));
+        }
+        self.publish_cross_link(session, false, wall, now)
+    }
+
+    fn publish_cross_link(
+        &mut self,
+        session: &CrossLinkSession,
+        up: bool,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let expires = self
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+            .own
+            .claims
+            .expires
+            .min(session.expires)
+            .min(wall.saturating_add(30));
+        let sequence = self.next_record_sequence()?;
+        let record = Record::sign(
+            Body::CrossLink {
+                peer_network: session.peer_network,
+                neighbor: session.peer,
+                boot: session.local_boot,
+                peer_boot: session.peer_boot,
+                proof: session.proof,
+                up,
+                transport: session.transport,
+                cost: crate::metrics::link_cost(None, true),
+                peering: session.peering,
+            },
+            &self.identity,
+            self.trust.network,
+            sequence,
+            wall,
+            expires,
+        )?;
+        let bytes = record.encode()?;
+        self.enrollment
+            .as_mut()
+            .expect("membership checked")
+            .autonomy
+            .topology
+            .insert_cross_link(record.clone(), session, wall, now)?;
         self.flood(
-            record_key(&record),
-            bytes,
+            cross_record_key(&record)?,
+            bytes.clone(),
             expires,
             FloodSource::Local,
             wall,
             now,
         );
-        Ok(())
+        self.send_cross_link(session, &bytes, wall, now)
     }
+
+    fn sync_cross_links(&mut self, wall: u64, now: u64) {
+        let sessions = self.cross_link_sessions(wall, now);
+        let own = self.id();
+        let Some(state) = self.enrollment.as_mut() else {
+            return;
+        };
+        let boot = state.autonomy.boot;
+        let authorized = state.members.get(&own, wall, now).is_ok();
+        let sessions: Vec<_> = sessions
+            .into_iter()
+            .filter(|session| {
+                authorized
+                    && session.local == own
+                    && session.local_boot == boot
+                    && session.expires > wall
+                    && session.deadline > now
+            })
+            .collect();
+        let prior = std::mem::take(&mut state.autonomy.cross_links);
+        for (old, _) in &prior {
+            if !sessions.iter().any(|current| {
+                same_cross_session(old, current)
+                    && old.expires == current.expires
+                    && old.deadline == current.deadline
+            }) {
+                state.autonomy.topology.remove_cross_link_session(old);
+            }
+        }
+        let mut tracked = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            let next = prior
+                .iter()
+                .find(|(old, _)| {
+                    same_cross_session(old, &session)
+                        && old.expires == session.expires
+                        && old.deadline == session.deadline
+                })
+                .map_or(0, |(_, next)| *next);
+            tracked.push((session, next));
+        }
+        state.autonomy.cross_links = tracked;
+        let due: Vec<_> = state
+            .autonomy
+            .cross_links
+            .iter_mut()
+            .filter_map(|(session, next)| {
+                if *next > now {
+                    return None;
+                }
+                *next = now.saturating_add(REFRESH);
+                Some(*session)
+            })
+            .collect();
+        for session in due {
+            if let Err(error) = self.publish_cross_link(&session, true, wall, now) {
+                if let Some(state) = self.enrollment.as_mut()
+                    && let Some((_, next)) =
+                        state.autonomy.cross_links.iter_mut().find(|(current, _)| {
+                            same_cross_session(current, &session)
+                                && current.expires == session.expires
+                                && current.deadline == session.deadline
+                        })
+                {
+                    *next = now.saturating_add(CROSS_LINK_RETRY);
+                }
+                self.stats.control_errors += 1;
+                self.record_drop(error);
+            }
+        }
+    }
+
     pub(crate) fn autonomy_tick(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.sync_cross_links(wall, now);
         self.sync_mapping_publication(now);
         self.sync_punches(now);
         self.retry_relay_egress(wall, now);
@@ -1222,7 +1463,7 @@ impl Node {
             let ticket = e.own.encode()?;
             let noise_static = self
                 .identity
-                .certificate(self.trust.network, wall, wall + 30)[64..96]
+                .certificate(self.trust.network, wall, wall + 30)[38..70]
                 .try_into()
                 .expect("certificate width");
             let endpoints = self.local_node_endpoints(now)?;
@@ -1280,7 +1521,7 @@ impl Node {
             }
             if let Some(r) = record {
                 self.flood(
-                    record_key(&r),
+                    member_record_key(&r.body, r.id())?,
                     r.encode()?,
                     r.expires,
                     FloodSource::Repair,
@@ -1482,7 +1723,10 @@ impl Node {
             for (endpoint, _) in self.ready_transports(peer, now) {
                 let transport = endpoint.kind();
                 if actual.len() < MAX_LOCAL_LINKS {
-                    actual.insert((peer, transport), (view.boot, hop.hash));
+                    actual.insert(
+                        (peer, transport),
+                        (view.boot, hop.hash, self.link_cost(peer, transport, now)),
+                    );
                 }
             }
         }
@@ -1509,37 +1753,48 @@ impl Node {
                         proof: fact.1,
                         up: true,
                         transport: key.1,
-                        cost: 1,
+                        cost: fact.2,
                     },
                     wall,
                     now,
                 )?;
                 let state = &mut self.enrollment.as_mut().expect("present").autonomy;
-                if prior.get(key) != Some(fact) && state.punch.contains(&key.0) {
+                let session_changed = prior
+                    .get(key)
+                    .is_none_or(|old| (old.0, old.1) != (fact.0, fact.1));
+                if session_changed && state.punch.contains(&key.0) {
                     state
                         .first_punched_links
                         .insert(*key, self.session_engine.hop_preferred[&key.0]);
                 }
+                state.links.insert(*key, *fact);
             }
         }
         for (key, fact) in &prior {
-            if !actual.contains_key(key) && self.trust.member(&key.0).is_ok() {
-                self.publish_record(
-                    Body::Link {
-                        neighbor: key.0,
-                        boot,
-                        peer_boot: fact.0,
-                        proof: fact.1,
-                        up: false,
-                        transport: key.1,
-                        cost: 1,
-                    },
-                    wall,
-                    now,
-                )?;
+            if !actual.contains_key(key) {
+                if self.trust.member(&key.0).is_ok() {
+                    self.publish_record(
+                        Body::Link {
+                            neighbor: key.0,
+                            boot,
+                            peer_boot: fact.0,
+                            proof: fact.1,
+                            up: false,
+                            transport: key.1,
+                            cost: 1,
+                        },
+                        wall,
+                        now,
+                    )?;
+                }
+                self.enrollment
+                    .as_mut()
+                    .expect("present")
+                    .autonomy
+                    .links
+                    .remove(key);
             }
         }
-        self.enrollment.as_mut().expect("present").autonomy.links = actual;
         Ok(())
     }
     fn autonomy_udp_permitted(&self, peer: NodeId, address: SocketAddr) -> bool {
@@ -1783,15 +2038,39 @@ impl Node {
         Ok(())
     }
 }
-fn record_key(record: &Record) -> Key {
-    match record.body {
-        Body::Node { .. } => Key::Node(record.id()),
+fn cross_record_key(record: &Record) -> Result<Key> {
+    match &record.body {
+        Body::CrossLink {
+            peer_network,
+            neighbor,
+            transport,
+            ..
+        } => Ok(Key::CrossLink(
+            record.network,
+            record.id(),
+            *peer_network,
+            *neighbor,
+            *transport,
+        )),
+        _ => Err(Error::Invalid("BAD_RECORD_KIND")),
+    }
+}
+
+fn member_record_key(body: &Body, origin: NodeId) -> Result<Key> {
+    match body {
+        Body::Node { .. } => Ok(Key::Node(origin)),
         Body::Link {
             neighbor,
             transport,
             ..
-        } => Key::Link(record.id(), neighbor, transport),
+        } => Ok(Key::Link(origin, *neighbor, *transport)),
+        Body::CrossLink { .. } => Err(Error::Invalid("BAD_RECORD_KIND")),
     }
+}
+
+#[cfg(test)]
+fn record_key(record: &Record) -> Key {
+    member_record_key(&record.body, record.id()).expect("成员拓扑记录")
 }
 
 #[cfg(test)]
@@ -1876,7 +2155,7 @@ pub(crate) mod tests {
         for text in ["127.0.0.1:0", "127.0.0.1:47817", "[::1]:47817"] {
             let address = text.parse().unwrap();
             let identity = Identity::generate().unwrap();
-            let mut trust = bee_core::identity::Trust::new([1; 32]);
+            let mut trust = bee_core::identity::Trust::new([1; 6]);
             trust.add(identity.public(), true, true);
             assert!(matches!(
                 Node::bind(identity, trust, &[address; 2]),
@@ -1916,6 +2195,269 @@ pub(crate) mod tests {
         assert_eq!(after_expiry.len(), 3);
         assert_eq!(after_expiry[2].address, mapped[1]);
         assert_eq!(node.local_node_endpoints(30_001).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cross_link_receive_and_local_withdrawal() {
+        let mut lab = Lab::new(1);
+        let node = &mut lab.nodes[0];
+        let remote = Identity::generate().unwrap();
+        let session = CrossLinkSession {
+            local: node.id(),
+            peer: remote.id(),
+            peer_network: [8; 6],
+            local_boot: node.enrollment.as_ref().unwrap().autonomy.boot,
+            peer_boot: [2; 16],
+            peering: [3; 16],
+            transport: TransportKind::Udp4,
+            proof: [4; 32],
+            expires: WALL + 30,
+            deadline: 30_000,
+        };
+        let record = |identity: &Identity, network, peer_network, neighbor, boot, peer_boot| {
+            Record::sign(
+                Body::CrossLink {
+                    peer_network,
+                    neighbor,
+                    boot,
+                    peer_boot,
+                    proof: session.proof,
+                    up: true,
+                    transport: session.transport,
+                    cost: 105,
+                    peering: session.peering,
+                },
+                identity,
+                network,
+                1,
+                WALL,
+                WALL + 30,
+            )
+            .unwrap()
+        };
+        let local = record(
+            &node.identity,
+            [7; 6],
+            session.peer_network,
+            session.peer,
+            session.local_boot,
+            session.peer_boot,
+        );
+        let incoming = record(
+            &remote,
+            session.peer_network,
+            [7; 6],
+            session.local,
+            session.peer_boot,
+            session.local_boot,
+        );
+        assert!(
+            node.receive_cross_link(&session, &local.encode().unwrap(), WALL, 0)
+                .is_err()
+        );
+        let mut wrong_boot = session;
+        wrong_boot.local_boot = [9; 16];
+        assert!(
+            node.receive_cross_link(&wrong_boot, &incoming.encode().unwrap(), WALL, 0)
+                .is_err()
+        );
+        node.receive_cross_link(&session, &incoming.encode().unwrap(), WALL, 0)
+            .unwrap();
+        let topology = &mut node.enrollment.as_mut().unwrap().autonomy.topology;
+        topology
+            .insert_cross_link(local.clone(), &session, WALL, 0)
+            .unwrap();
+        assert_eq!(topology.cross_adjacency(WALL, 0).edges.len(), 1);
+        assert!(matches!(
+            node.publish_cross_link_down(&session, WALL, 0),
+            Err(Error::Invalid("PEERING_NOT_READY"))
+        ));
+        assert_eq!(
+            node.enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .topology
+                .cross_adjacency(WALL, 0)
+                .edges
+                .len(),
+            1
+        );
+        node.withdraw_topology(session.local);
+        let state = &mut node.enrollment.as_mut().unwrap().autonomy;
+        assert!(state.cross_links.is_empty());
+        assert!(state.topology.cross_adjacency(WALL, 0).edges.is_empty());
+        assert!(
+            !state
+                .topology
+                .insert_cross_link(local, &session, WALL, 0)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn cross_link_flood_reaches_member_without_peering_session() {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 5000);
+        let remote = Identity::generate().unwrap();
+        let gateway = &mut lab.nodes[0];
+        let session = CrossLinkSession {
+            local: gateway.id(),
+            peer: remote.id(),
+            peer_network: [8; 6],
+            local_boot: gateway.enrollment.as_ref().unwrap().autonomy.boot,
+            peer_boot: [2; 16],
+            peering: [3; 16],
+            transport: TransportKind::Udp4,
+            proof: [4; 32],
+            expires: WALL + 30,
+            deadline: 30_000,
+        };
+        let incoming = Record::sign(
+            Body::CrossLink {
+                peer_network: [7; 6],
+                neighbor: gateway.id(),
+                boot: session.peer_boot,
+                peer_boot: session.local_boot,
+                proof: session.proof,
+                up: true,
+                transport: session.transport,
+                cost: 105,
+                peering: session.peering,
+            },
+            &remote,
+            session.peer_network,
+            1,
+            WALL + 5,
+            WALL + 25,
+        )
+        .unwrap();
+        gateway
+            .receive_cross_link(&session, &incoming.encode().unwrap(), WALL + 5, 5000)
+            .unwrap();
+        // 本测试没有真实 peering 会话，单播失败，但签名记录仍进入本网泛洪。
+        assert!(
+            gateway
+                .publish_cross_link(&session, true, WALL + 5, 5000)
+                .is_err()
+        );
+        assert_eq!(
+            gateway
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .queue
+                .iter()
+                .filter(|f| matches!(f.key, Key::CrossLink(..)))
+                .count(),
+            2
+        );
+        lab.pump(5025, 6000);
+        let state = &lab.nodes[1].enrollment.as_ref().unwrap();
+        assert_eq!(
+            state
+                .autonomy
+                .topology
+                .cross_adjacency(WALL + 6, 6000)
+                .edges
+                .len(),
+            1
+        );
+        assert!(state.members.get(&remote.id(), WALL + 6, 6000).is_err());
+        assert!(
+            !state
+                .autonomy
+                .topology
+                .snapshot(&state.members, WALL + 6, 6000)
+                .nodes
+                .contains_key(&remote.id())
+        );
+    }
+
+    #[test]
+    fn link_cost_changes_publish_once_and_retry_after_failure() {
+        let mut lab = Lab::new(2);
+        lab.pump(0, 5000);
+        let peer = lab.nodes[1].id();
+        let node = &mut lab.nodes[0];
+        let wall = WALL + 5;
+        let now = 5000;
+        let endpoint = node.ready_data_endpoint(peer, now, Some(false)).unwrap();
+        let key = (peer, endpoint.kind());
+        assert!(
+            node.enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .links
+                .contains_key(&key)
+        );
+        node.enrollment.as_mut().unwrap().autonomy.queue.clear();
+        node.transports
+            .neighbors
+            .get_mut(&peer)
+            .unwrap()
+            .probes
+            .entry(endpoint)
+            .or_default()
+            .rtt_us = Some(500_001);
+        node.publish_links(false, wall, now).unwrap();
+        let state = &node.enrollment.as_ref().unwrap().autonomy;
+        assert_eq!(state.links[&key].2, 506);
+        let record = Record::decode(
+            &state
+                .queue
+                .iter()
+                .find(|f| f.key == Key::Link(node.id(), peer, key.1))
+                .unwrap()
+                .bytes,
+        )
+        .unwrap();
+        assert!(matches!(record.body, Body::Link { cost: 506, .. }));
+
+        node.transports
+            .neighbors
+            .get_mut(&peer)
+            .unwrap()
+            .probes
+            .get_mut(&endpoint)
+            .unwrap()
+            .rtt_us = Some(500_999);
+        node.publish_links(false, wall, now).unwrap();
+        let state = &node.enrollment.as_ref().unwrap().autonomy;
+        let unchanged = Record::decode(
+            &state
+                .queue
+                .iter()
+                .find(|f| f.key == Key::Link(node.id(), peer, key.1))
+                .unwrap()
+                .bytes,
+        )
+        .unwrap();
+        assert_eq!(unchanged.sequence, record.sequence);
+
+        node.transports
+            .neighbors
+            .get_mut(&peer)
+            .unwrap()
+            .probes
+            .get_mut(&endpoint)
+            .unwrap()
+            .rtt_us = Some(700_000);
+        let expires = node.enrollment.as_ref().unwrap().own.claims.expires;
+        node.enrollment.as_mut().unwrap().own.claims.expires = wall;
+        assert!(node.publish_links(false, wall, now).is_err());
+        assert_eq!(
+            node.enrollment.as_ref().unwrap().autonomy.links[&key].2,
+            506
+        );
+        node.enrollment.as_mut().unwrap().own.claims.expires = expires;
+        node.publish_links(false, wall, now).unwrap();
+        assert_eq!(
+            node.enrollment.as_ref().unwrap().autonomy.links[&key].2,
+            705
+        );
     }
 
     #[test]
@@ -2048,12 +2590,12 @@ pub(crate) mod tests {
             extra: impl IntoIterator<Item = bee_core::management::Action>,
         ) -> bee_core::management::State {
             use bee_core::management::{self as gov, Action, Claims, Op, PERMANENT, State};
-            let mut state = State::new([7; 32], root.public(), 1).unwrap();
+            let mut state = State::new([7; 6], root.public(), 1).unwrap();
             let mut apply = |action| {
                 let op = Op::signed(
                     root,
                     Claims {
-                        network: [7; 32],
+                        network: [7; 6],
                         epoch: 1,
                         author_seq: state.next_root_sequence().unwrap(),
                         issued: WALL,
@@ -2153,7 +2695,7 @@ pub(crate) mod tests {
                     };
                     crate::management::initialize_rejoin(
                         &config,
-                        [7; 32],
+                        [7; 6],
                         identity.id(),
                         state.clone(),
                     )
@@ -2352,7 +2894,7 @@ pub(crate) mod tests {
     fn grant(root: &Identity, subject: [u8; 32], revision: u64, revoked: bool) -> Ticket {
         Ticket::sign(
             TicketClaims {
-                network: [7; 32],
+                network: [7; 6],
                 subject,
                 revision,
                 not_before: WALL,
@@ -3445,7 +3987,7 @@ pub(crate) mod tests {
                 endpoints: vec![],
             },
             &stranger,
-            [7; 32],
+            [7; 6],
             1,
             WALL + 1,
             WALL + 21,
@@ -3518,7 +4060,7 @@ pub(crate) mod tests {
                 endpoints: vec![],
             },
             &lab.nodes[2].identity,
-            [7; 32],
+            [7; 6],
             100_000,
             WALL + 2,
             WALL + 22,
@@ -3572,7 +4114,7 @@ pub(crate) mod tests {
         let fresh = Record::sign(
             body,
             &lab.nodes[2].identity,
-            [7; 32],
+            [7; 6],
             100_000,
             WALL + 2,
             WALL + 22,
@@ -3754,7 +4296,7 @@ pub(crate) mod tests {
                 }],
             },
             &stranger,
-            [7; 32],
+            [7; 6],
             1,
             WALL + 1,
             WALL + 21,
@@ -3800,7 +4342,7 @@ pub(crate) mod native_tests {
             .unwrap()
             .as_secs();
         let spec = Spec {
-            network_id: [1; 32],
+            network_id: [1; 6],
             local_node_id: bee_core::identity::node_id(&[2; 32]),
             pins: Some(Pins {
                 source: [3; 32],
@@ -3842,7 +4384,7 @@ pub(crate) mod native_tests {
     fn native_gossip_leaves_shared_control_capacity_for_auth_paths_and_probes() {
         for rate in [1, 15, 16, 31, 32] {
             let permit = permit_with_control_rate(rate);
-            let mut state = State::new_native([1; 32], permit).unwrap();
+            let mut state = State::new_native([1; 6], permit).unwrap();
             let gossip = usize::from(rate / 16);
             assert!(state.output.take(gossip, 0));
             assert!(
@@ -3855,7 +4397,7 @@ pub(crate) mod native_tests {
                 assert!(!state.output.take(1, 500));
             }
         }
-        let mut lab = State::new([1; 32]).unwrap();
+        let mut lab = State::new([1; 6]).unwrap();
         assert!(lab.output.take(32, 0));
     }
 
@@ -3863,13 +4405,13 @@ pub(crate) mod native_tests {
     fn native_state_checks_network_and_shared_close_without_io() {
         let permit = permit();
         assert!(matches!(
-            State::new_native([9; 32], permit.clone()),
+            State::new_native([9; 6], permit.clone()),
             Err(Error::Invalid("NATIVE_NETWORK_DENIED"))
         ));
         // A direct state needs no topology declaration at all, so any network id is accepted.
-        assert!(State::new([1; 32]).is_ok());
-        assert!(State::new([2; 32]).is_ok());
-        let mut state = State::new_native([1; 32], permit.clone()).unwrap();
+        assert!(State::new([1; 6]).is_ok());
+        assert!(State::new([2; 6]).is_ok());
+        let mut state = State::new_native([1; 6], permit.clone()).unwrap();
         assert_eq!(state.topology.resources(), (0, 0));
         assert_eq!(state.directory.resources(), (0, 0));
         assert!(state.queue.is_empty());
@@ -3877,7 +4419,7 @@ pub(crate) mod native_tests {
         assert_eq!(state.directory.resources(), (0, 0));
         assert!(state.directory.next_attempt(0).is_none());
         assert!(matches!(
-            State::new_native([1; 32], permit),
+            State::new_native([1; 6], permit),
             Err(Error::Invalid("NATIVE_CLOSED"))
         ));
     }

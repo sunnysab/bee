@@ -1037,7 +1037,7 @@ pub(crate) mod tests {
         let mut permit = subject;
         let object = permit.as_object_mut().unwrap();
         object.insert("version".into(), json!(1));
-        object.insert("network_id".into(), json!(encode(&[4; 32])));
+        object.insert("network_id".into(), json!(encode(&[4; 6])));
         object.insert("source_manifest_sha256".into(), json!(encode(&[1; 32])));
         object.insert("review_sha256".into(), json!(encode(&[2; 32])));
         object.insert(
@@ -1067,12 +1067,12 @@ pub(crate) mod tests {
     #[test]
     fn a_declaration_is_its_own_authority_and_never_selects_another_node() {
         let (value, _, local) = fixture();
-        let network = [4; 32];
+        let network = [4; 6];
         assert!(authorize(&value, network, local).is_ok());
         // The identity binding is exact: another network or another local node is refused before
         // any socket, interface or namespace is read.
         assert_eq!(
-            code(authorize(&value, [5; 32], local)),
+            code(authorize(&value, [5; 6], local)),
             "NATIVE_IDENTITY_CONTEXT"
         );
         assert_eq!(
@@ -1133,7 +1133,7 @@ pub(crate) mod tests {
             let parsed = spec(&labelled).expect("the label is not part of the schema");
             assert_eq!(parsed.local_node_id, local);
             let text = toml_edit::ser::to_string(&labelled).unwrap();
-            assert!(authorized_spec(text.as_bytes(), [4; 32], local).is_ok());
+            assert!(authorized_spec(text.as_bytes(), [4; 6], local).is_ok());
         }
         assert_eq!(
             spec(&value).unwrap().local_node_id,
@@ -1204,7 +1204,7 @@ pub(crate) mod tests {
                 "{field}"
             );
         }
-        assert_eq!(declared.network_id, [4; 32]);
+        assert_eq!(declared.network_id, [4; 6]);
         assert_eq!(
             declared.local_node_id,
             bee_core::identity::node_id(&[7; 32])
@@ -1234,9 +1234,9 @@ pub(crate) mod tests {
     #[test]
     fn host_facade_keeps_one_shared_core_capability() {
         let (value, _, local) = fixture();
-        let permit = authorize(&value, [4; 32], local).unwrap();
+        let permit = authorize(&value, [4; 6], local).unwrap();
         let clone = permit.clone();
-        assert_eq!(permit.network_id(), [4; 32]);
+        assert_eq!(permit.network_id(), [4; 6]);
         assert_eq!(permit.local_node_id(), local);
         assert!(permit.core().check().is_ok());
         permit.close();
@@ -1253,7 +1253,7 @@ pub(crate) mod tests {
     #[test]
     fn the_permit_is_the_transport_policy() {
         let (value, _, local) = fixture();
-        let permit = authorize(&value, [4; 32], local).unwrap();
+        let permit = authorize(&value, [4; 6], local).unwrap();
         let policy: &dyn TransportPolicy = &permit;
         assert!(policy.check_alive().is_ok());
         // The declared endpoint names this node's own key, so its declared peer id is that id.
@@ -1286,7 +1286,7 @@ pub(crate) mod tests {
     #[test]
     fn deep_native_failure_defers_metadata_cleanup_until_operation_exit() {
         let (value, _, local) = fixture();
-        let permit = authorize(&value, [4; 32], local).unwrap();
+        let permit = authorize(&value, [4; 6], local).unwrap();
         let mut lab = crate::autonomy::tests::Lab::new(3);
         let peer = lab.nodes[1].id();
         let remote = lab.nodes[1].addresses().unwrap()[0];
@@ -1713,12 +1713,12 @@ pub(crate) mod tests {
         // refuses at the topology check; one without it refuses at the index lookup. Both are the
         // loader refusing instead of falling back to an unverified policy, so the assertion names
         // the shared property rather than one host's kernel layout.
-        let refused = code(load(&path, [4; 32], local));
+        let refused = code(load(&path, [4; 6], local));
         assert!(
             refused == "NATIVE_OS_INDEX" || refused == "NATIVE_OS_ADDRESS",
             "unexpected refusal: {refused}"
         );
-        assert!(load_optional(Some(&path), [4; 32], local).is_err());
-        assert!(load_optional(None, [4; 32], local).unwrap().is_none());
+        assert!(load_optional(Some(&path), [4; 6], local).is_err());
+        assert!(load_optional(None, [4; 6], local).unwrap().is_none());
     }
 }

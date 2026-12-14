@@ -137,7 +137,7 @@ mod tests {
         let b = Identity::generate().unwrap().id();
         let c = Identity::generate().unwrap().id();
         let outsider = Identity::generate().unwrap().id();
-        let network = [7; 32];
+        let network = [7; 6];
         let realm = [1; 16];
         let pool = [2; 16];
         let wall = 1_800_000_000;

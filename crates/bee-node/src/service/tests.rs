@@ -38,8 +38,8 @@ fn service_management_state(
     use bee_core::management::{Action, Effect, PERMANENT, PutAclRule};
     let resources = [
         key().resource,
-        bee_core::service::registry::service_id([7; 32], &identities[0].public(), &[0x68; 16]),
-        bee_core::service::registry::service_id([7; 32], &identities[0].public(), &[0x7b; 16]),
+        bee_core::service::registry::service_id([7; 6], &identities[0].public(), &[0x68; 16]),
+        bee_core::service::registry::service_id([7; 6], &identities[0].public(), &[0x7b; 16]),
     ];
     let acl = identities.iter().enumerate().flat_map(|(i, identity)| {
         resources.into_iter().enumerate().map(move |(j, resource)| {
@@ -737,7 +737,7 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
             std::fs::read(dir.join("service.sequence")).unwrap(),
         ),
     ];
-    assert_eq!(snapshots[1].1.len(), 166);
+    assert_eq!(snapshots[1].1.len(), 140);
     for (case, missing) in [
         ("both", [true, true]),
         ("sequence_only", [false, true]),
@@ -885,7 +885,7 @@ fn guest_policies(
 fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
     use bee_core::service::grant::{Capability, Grant, Revocation, guest_id, guest_service_id};
     let guest = Identity::generate().unwrap();
-    let net = [7; 32];
+    let net = [7; 6];
     let gid = guest_id(net, &guest.public());
     let mut lab = enable(Lab::with_prepared_management(
         2,
@@ -2228,7 +2228,7 @@ fn dedicated_guest_cookie_precedes_records_crypto_and_membership_changes() {
     let target = lab.nodes[1].id();
     let network = lab.nodes[1].trust.network;
     let peer = "127.0.0.1:47823".parse().unwrap();
-    let mut opaque = vec![0; 176];
+    let mut opaque = vec![0; bee_wire::control::SERVICE_OBJECT_MIN];
     opaque[..4].copy_from_slice(b"SERV");
     let admission = bee_wire::guest::Admission {
         grant: opaque,
@@ -2328,7 +2328,7 @@ fn guest_carrier_fixture_with_guest(
         crate::Limits::default(),
         |root, identities, dir| {
             let resource = bee_core::service::registry::service_id(
-                [7; 32],
+                [7; 6],
                 &identities[0].public(),
                 &[0x91; 16],
             );
@@ -2540,7 +2540,7 @@ fn guest_bundle_is_pinned_minimal_and_excludes_unrelated_directory_facts() {
         .is_err()
     );
     let mut wrong = bundle.clone();
-    wrong["network"] = serde_json::json!("fe".repeat(32));
+    wrong["network"] = serde_json::json!("fe".repeat(6));
     assert!(Proof::read(&wrong, net, roots.clone(), guest.public(), WALL + 3, 3500).is_err());
     let mut leaking = bundle.clone();
     let known: Vec<_> = leaking["policies"]
@@ -2986,7 +2986,7 @@ fn signed_foreign_network_ticket_service_and_guest_grant_stay_domain_isolated() 
     };
     let (mut lab, guest, grant, _) = guest_carrier_fixture();
     let net = lab.nodes[1].trust.network;
-    let foreign = [0xee; 32];
+    let foreign = [0xee; 6];
     assert_ne!(net, foreign);
     let peer = lab.nodes[1].id();
     let ticket = lab.nodes[0].enrollment.as_ref().unwrap().own.clone();
@@ -3102,7 +3102,7 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
         Capability, Consent, Grant, Revocation, guest_id, guest_service_id,
     };
     let guest = Identity::generate().unwrap();
-    let net = [7; 32];
+    let net = [7; 6];
     let local = [0x73; 16];
     let resource = guest_service_id(net, &guest_id(net, &guest.public()), &local);
     let (mut lab, guest, old_grant, _) = guest_carrier_fixture_with_guest(guest, &[resource], true);
