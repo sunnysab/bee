@@ -9,6 +9,19 @@
 #include "datapath.h"
 #include "netlink.h"
 
+/* 扩展编号保留既有 Netlink 接口的编号。 */
+enum {
+	BEE_DCO_CMD_SELFTEST_RX = BEE_DCO_CMD_STATE_GET + 1,
+};
+enum {
+	BEE_DCO_A_PAYLOAD = BEE_DCO_A_MAX + 1,
+	BEE_DCO_A_RX_PACKETS,
+	BEE_DCO_A_RX_BYTES,
+	BEE_DCO_A_RX_NO_PEER,
+	BEE_DCO_A_RX_ERRORS,
+	BEE_DCO_A_EXT_MAX = BEE_DCO_A_RX_ERRORS,
+};
+
 struct bee_peer {
 	struct list_head list;
 	u32 id;
@@ -40,7 +53,8 @@ static const struct nla_policy prefix_policy[BEE_DCO_PREFIX_A_MAX + 1] = {
 	[BEE_DCO_PREFIX_A_PREFIXLEN] = NLA_POLICY_MAX(NLA_U8, 32),
 };
 
-static const struct nla_policy bee_policy[BEE_DCO_A_MAX + 1] = {
+static const struct nla_policy bee_policy[BEE_DCO_A_EXT_MAX + 1] = {
+	[BEE_DCO_A_PAYLOAD] = { .type = NLA_BINARY },
 	[BEE_DCO_A_FEATURES] = { .type = NLA_U32 },
 	[BEE_DCO_A_PEER_ID] = { .type = NLA_U32 },
 	[BEE_DCO_A_PEER_PUBKEY] = NLA_POLICY_EXACT_LEN(32),
@@ -60,6 +74,18 @@ static struct bee_peer *find_peer(u32 id)
 		if (peer->id == id)
 			return peer;
 	return NULL;
+}
+
+bool bee_peer_enabled(u32 id)
+{
+	struct bee_peer *peer;
+	bool enabled;
+
+	mutex_lock(&config_lock);
+	peer = find_peer(id);
+	enabled = peer && peer->enabled;
+	mutex_unlock(&config_lock);
+	return enabled;
 }
 
 static struct bee_route *find_route(u32 addr, u8 prefixlen)
@@ -249,6 +275,30 @@ static int bee_route_change(struct sk_buff *skb, struct genl_info *info)
 	return err;
 }
 
+static int bee_selftest_rx(struct sk_buff *skb, struct genl_info *info)
+{
+	struct bee_dco_hdr *hdr;
+	struct nlattr *payload = info->attrs[BEE_DCO_A_PAYLOAD];
+	struct sk_buff *packet;
+	unsigned int len;
+
+	if (!info->attrs[BEE_DCO_A_PEER_ID] || !payload)
+		return -EINVAL;
+	len = nla_len(payload);
+	if (len > U16_MAX)
+		return -EMSGSIZE;
+	packet = alloc_skb(64 + sizeof(*hdr) + len, GFP_KERNEL);
+	if (!packet)
+		return -ENOMEM;
+	skb_reserve(packet, 64);
+	hdr = skb_put(packet, sizeof(*hdr));
+	hdr->peer_id = htonl(nla_get_u32(info->attrs[BEE_DCO_A_PEER_ID]));
+	hdr->flags = 0;
+	hdr->len = htons(len);
+	nla_memcpy(skb_put(packet, len), payload, len);
+	return bee_dco_deencapsulate(packet);
+}
+
 static int bee_state_get(struct sk_buff *skb, struct genl_info *info)
 {
 	struct bee_peer *peer;
@@ -264,7 +314,7 @@ static int bee_state_get(struct sk_buff *skb, struct genl_info *info)
 		route_count++;
 	mutex_unlock(&config_lock);
 	reply = genlmsg_new(2 * nla_total_size(sizeof(u32)) +
-			    5 * nla_total_size_64bit(sizeof(u64)), GFP_KERNEL);
+			    9 * nla_total_size_64bit(sizeof(u64)), GFP_KERNEL);
 	if (!reply)
 		return -ENOMEM;
 	hdr = genlmsg_put_reply(reply, info, &bee_dco_family, 0,
@@ -280,7 +330,15 @@ static int bee_state_get(struct sk_buff *skb, struct genl_info *info)
 	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_ERRORS,
 			      atomic64_read(&bee_stats.tx_errors), BEE_DCO_A_PAD) ||
 	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_BYTES,
-			      atomic64_read(&bee_stats.tx_bytes), BEE_DCO_A_PAD)) {
+			      atomic64_read(&bee_stats.tx_bytes), BEE_DCO_A_PAD) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_RX_PACKETS,
+			      atomic64_read(&bee_stats.rx_packets), BEE_DCO_A_PAD) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_RX_BYTES,
+			      atomic64_read(&bee_stats.rx_bytes), BEE_DCO_A_PAD) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_RX_NO_PEER,
+			      atomic64_read(&bee_stats.rx_no_peer), BEE_DCO_A_PAD) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_RX_ERRORS,
+			      atomic64_read(&bee_stats.rx_errors), BEE_DCO_A_PAD)) {
 		nlmsg_free(reply);
 		return -EMSGSIZE;
 	}
@@ -320,6 +378,8 @@ static const struct genl_small_ops bee_dco_ops[] = {
 	{ .cmd = BEE_DCO_CMD_PEER_ENABLE, .doit = bee_peer_update,
 	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_STATE_GET, .doit = bee_state_get },
+	{ .cmd = BEE_DCO_CMD_SELFTEST_RX, .doit = bee_selftest_rx,
+	  .flags = GENL_ADMIN_PERM },
 };
 
 struct genl_family bee_dco_family = {
@@ -327,7 +387,7 @@ struct genl_family bee_dco_family = {
 	.version = 1,
 	.module = THIS_MODULE,
 	.policy = bee_policy,
-	.maxattr = BEE_DCO_A_MAX,
+	.maxattr = BEE_DCO_A_EXT_MAX,
 	.small_ops = bee_dco_ops,
 	.n_small_ops = ARRAY_SIZE(bee_dco_ops),
 };

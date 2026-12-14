@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <linux/ip.h>
 #include <linux/skbuff.h>
+#include <net/net_namespace.h>
 
 #include "datapath.h"
 #include "netlink.h"
@@ -35,4 +36,53 @@ netdev_tx_t bee_xmit(struct sk_buff *skb, struct net_device *dev)
 out:
 	kfree_skb(skb);
 	return NETDEV_TX_OK;
+}
+
+/* 调用者必须处于可睡眠的进程上下文；本函数始终接管 skb。 */
+int bee_dco_deencapsulate(struct sk_buff *skb)
+{
+	struct bee_dco_hdr *hdr;
+	struct net_device *dev;
+	unsigned int len;
+	int err;
+
+	if (!pskb_may_pull(skb, sizeof(*hdr))) {
+		err = -EINVAL;
+		goto error;
+	}
+	hdr = (struct bee_dco_hdr *)skb->data;
+	if (!bee_peer_enabled(ntohl(hdr->peer_id))) {
+		atomic64_inc(&bee_stats.rx_no_peer);
+		kfree_skb(skb);
+		return -ENOENT;
+	}
+	len = skb->len - sizeof(*hdr);
+	if (ntohs(hdr->len) != len) {
+		err = -EINVAL;
+		goto error;
+	}
+	dev = dev_get_by_name(&init_net, "bee0");
+	if (!dev) {
+		err = -ENODEV;
+		goto error;
+	}
+	skb_pull(skb, sizeof(*hdr));
+	skb->dev = dev;
+	skb->protocol = htons(ETH_P_IP);
+	skb_reset_network_header(skb);
+	err = netif_rx(skb);
+	if (err == NET_RX_SUCCESS) {
+		atomic64_inc(&bee_stats.rx_packets);
+		atomic64_add(len, &bee_stats.rx_bytes);
+		DEV_STATS_INC(dev, rx_packets);
+		DEV_STATS_ADD(dev, rx_bytes, len);
+	} else {
+		atomic64_inc(&bee_stats.rx_errors);
+	}
+	dev_put(dev);
+	return err == NET_RX_SUCCESS ? 0 : -ENOBUFS;
+error:
+	atomic64_inc(&bee_stats.rx_errors);
+	kfree_skb(skb);
+	return err;
 }
