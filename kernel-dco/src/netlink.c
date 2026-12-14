@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include <keys/user-type.h>
+#include <linux/key.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -19,6 +21,7 @@ enum {
 	BEE_DCO_CMD_SOCKET_CLEAR,
 	BEE_DCO_CMD_LEASE_SET,
 	BEE_DCO_CMD_LEASE_GET,
+	BEE_DCO_CMD_KEY_INSTALL,
 };
 enum {
 	BEE_DCO_A_PAYLOAD = BEE_DCO_A_MAX + 1,
@@ -35,12 +38,34 @@ enum {
 	BEE_DCO_A_TX_UDP_SENT,
 	BEE_DCO_A_TX_UDP_ERRORS,
 	BEE_DCO_A_RX_BAD_SOURCE,
-	BEE_DCO_A_EXT_MAX = BEE_DCO_A_RX_BAD_SOURCE,
+	BEE_DCO_A_KEY_SERIAL,
+	BEE_DCO_A_KEY_EPOCH,
+	BEE_DCO_A_KEY_INSTALLED,
+	BEE_DCO_A_EXT_MAX = BEE_DCO_A_KEY_INSTALLED,
 };
+
+#define BEE_KEY_LEN 32
+
+struct bee_dco_key {
+	struct rcu_head rcu;
+	u8 tx[BEE_KEY_LEN];
+	u8 rx[BEE_KEY_LEN];
+	u64 send_counter;
+	u32 epoch;
+};
+
+static void bee_key_free_rcu(struct rcu_head *head)
+{
+	struct bee_dco_key *key = container_of(head, struct bee_dco_key, rcu);
+
+	memzero_explicit(key, sizeof(*key));
+	kfree(key);
+}
 
 struct bee_peer {
 	struct list_head list;
 	struct rcu_head rcu;
+	struct bee_dco_key __rcu *key;
 	u32 id;
 	u8 pubkey[32];
 	u32 ipv4;
@@ -72,6 +97,8 @@ static const struct nla_policy prefix_policy[BEE_DCO_PREFIX_A_MAX + 1] = {
 };
 
 static const struct nla_policy bee_policy[BEE_DCO_A_EXT_MAX + 1] = {
+	[BEE_DCO_A_KEY_SERIAL] = { .type = NLA_U32 },
+	[BEE_DCO_A_KEY_EPOCH] = { .type = NLA_U32 },
 	[BEE_DCO_A_PAYLOAD] = { .type = NLA_BINARY },
 	[BEE_DCO_A_SOCKET_FD] = { .type = NLA_U32 },
 	[BEE_DCO_A_LEASE_SECONDS] = NLA_POLICY_RANGE(NLA_U32, 1, 60),
@@ -209,6 +236,82 @@ static int bee_peer_add(struct sk_buff *skb, struct genl_info *info)
 	return err;
 }
 
+static void bee_peer_key_free(struct bee_peer *peer)
+{
+	struct bee_dco_key *key = rcu_dereference_protected(peer->key,
+						lockdep_is_held(&config_lock));
+
+	if (key)
+		call_rcu(&key->rcu, bee_key_free_rcu);
+}
+
+static int bee_key_install(struct sk_buff *skb, struct genl_info *info)
+{
+	const struct user_key_payload *payload;
+	struct bee_dco_key *new_key, *old_key;
+	struct bee_peer *peer;
+	struct key *key;
+	key_ref_t ref;
+	int err;
+
+	if (!info->attrs[BEE_DCO_A_PEER_ID] ||
+	    !info->attrs[BEE_DCO_A_KEY_SERIAL] ||
+	    !info->attrs[BEE_DCO_A_KEY_EPOCH])
+		return -EINVAL;
+	ref = lookup_user_key(nla_get_u32(info->attrs[BEE_DCO_A_KEY_SERIAL]),
+			      0, KEY_NEED_SEARCH);
+	if (IS_ERR(ref))
+		return PTR_ERR(ref);
+	key = key_ref_to_ptr(ref);
+	new_key = kzalloc_obj(*new_key);
+	if (!new_key) {
+		err = -ENOMEM;
+		goto put_key;
+	}
+	down_read(&key->sem);
+	err = key_validate(key);
+	if (err)
+		goto unlock_key;
+	if (key->type != &key_type_logon) {
+		err = -EINVAL;
+		goto unlock_key;
+	}
+	payload = user_key_payload_locked(key);
+	if (!payload || payload->datalen != 2 * BEE_KEY_LEN) {
+		err = -EINVAL;
+		goto unlock_key;
+	}
+	memcpy(new_key->tx, payload->data, BEE_KEY_LEN);
+	memcpy(new_key->rx, payload->data + BEE_KEY_LEN, BEE_KEY_LEN);
+	new_key->epoch = nla_get_u32(info->attrs[BEE_DCO_A_KEY_EPOCH]);
+	up_read(&key->sem);
+	mutex_lock(&config_lock);
+	peer = find_peer(nla_get_u32(info->attrs[BEE_DCO_A_PEER_ID]));
+	if (!peer) {
+		err = -ENOENT;
+	} else {
+		old_key = rcu_dereference_protected(peer->key,
+						 lockdep_is_held(&config_lock));
+		rcu_assign_pointer(peer->key, new_key);
+		if (old_key)
+			call_rcu(&old_key->rcu, bee_key_free_rcu);
+		new_key = NULL;
+		err = 0;
+	}
+	mutex_unlock(&config_lock);
+	goto free_key;
+unlock_key:
+	up_read(&key->sem);
+free_key:
+	if (new_key) {
+		memzero_explicit(new_key, sizeof(*new_key));
+		kfree(new_key);
+	}
+put_key:
+	key_put(key);
+	return err;
+}
+
 static int bee_peer_del(struct sk_buff *skb, struct genl_info *info)
 {
 	struct bee_route *route, *tmp;
@@ -228,6 +331,7 @@ static int bee_peer_del(struct sk_buff *skb, struct genl_info *info)
 			}
 		}
 		list_del_rcu(&peer->list);
+		bee_peer_key_free(peer);
 		kfree_rcu(peer, rcu);
 	}
 	mutex_unlock(&config_lock);
@@ -352,7 +456,8 @@ static int bee_state_get(struct sk_buff *skb, struct genl_info *info)
 	struct bee_peer *peer;
 	struct bee_route *route;
 	struct sk_buff *reply;
-	u32 peer_count = 0, route_count = 0;
+	u32 peer_count = 0, route_count = 0, epoch = 0;
+	bool requested = !!info->attrs[BEE_DCO_A_PEER_ID], installed = false;
 	void *hdr;
 
 	mutex_lock(&config_lock);
@@ -360,8 +465,22 @@ static int bee_state_get(struct sk_buff *skb, struct genl_info *info)
 		peer_count++;
 	list_for_each_entry(route, &routes, list)
 		route_count++;
+	if (requested) {
+		struct bee_dco_key *key;
+
+		peer = find_peer(nla_get_u32(info->attrs[BEE_DCO_A_PEER_ID]));
+		if (!peer) {
+			mutex_unlock(&config_lock);
+			return -ENOENT;
+		}
+		key = rcu_dereference_protected(peer->key, lockdep_is_held(&config_lock));
+		if (key) {
+			installed = true;
+			epoch = key->epoch;
+		}
+	}
 	mutex_unlock(&config_lock);
-	reply = genlmsg_new(2 * nla_total_size(sizeof(u32)) +
+	reply = genlmsg_new(4 * nla_total_size(sizeof(u32)) +
 			    13 * nla_total_size_64bit(sizeof(u64)), GFP_KERNEL);
 	if (!reply)
 		return -ENOMEM;
@@ -369,6 +488,8 @@ static int bee_state_get(struct sk_buff *skb, struct genl_info *info)
 				BEE_DCO_CMD_STATE_GET);
 	if (!hdr || nla_put_u32(reply, BEE_DCO_A_PEER_COUNT, peer_count) ||
 	    nla_put_u32(reply, BEE_DCO_A_ROUTE_COUNT, route_count) ||
+	    (requested && (nla_put_u8(reply, BEE_DCO_A_KEY_INSTALLED, installed) ||
+			   nla_put_u32(reply, BEE_DCO_A_KEY_EPOCH, epoch))) ||
 	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_LEASE_EXPIRED,
 			      atomic64_read(&bee_stats.tx_lease_expired), BEE_DCO_A_PAD) ||
 	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_PACKETS,
@@ -414,6 +535,7 @@ void bee_dco_config_free(void)
 	}
 	list_for_each_entry_safe(peer, ptmp, &peers, list) {
 		list_del_rcu(&peer->list);
+		bee_peer_key_free(peer);
 		kfree_rcu(peer, rcu);
 	}
 	mutex_unlock(&config_lock);
@@ -476,6 +598,9 @@ static int bee_config_cmd(struct sk_buff *skb, struct genl_info *info)
 	case BEE_DCO_CMD_PEER_ENABLE: err = bee_peer_update(skb, info); break;
 	case BEE_DCO_CMD_ROUTE_ADD:
 	case BEE_DCO_CMD_ROUTE_DEL: err = bee_route_change(skb, info); break;
+	case BEE_DCO_CMD_KEY_INSTALL:
+		err = bee_key_install(skb, info);
+		break;
 	case BEE_DCO_CMD_SOCKET_SET: err = bee_socket_set(skb, info); break;
 	case BEE_DCO_CMD_SOCKET_CLEAR: err = bee_socket_clear(skb, info); break;
 	default: return -EINVAL;
@@ -486,6 +611,8 @@ static int bee_config_cmd(struct sk_buff *skb, struct genl_info *info)
 }
 
 static const struct genl_small_ops bee_dco_ops[] = {
+	{ .cmd = BEE_DCO_CMD_KEY_INSTALL, .doit = bee_config_cmd,
+	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_LEASE_SET, .doit = bee_lease_set_cmd,
 	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_LEASE_GET, .doit = bee_lease_get_cmd },
