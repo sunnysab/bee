@@ -9,7 +9,10 @@ use std::{
     mem::size_of,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ptr,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use windows::Win32::{
@@ -26,20 +29,46 @@ struct Adapter {
     addresses: Vec<AddressInfo>,
 }
 
+// IP Helper 调用无法取消；超时后占用名额直到系统调用实际返回。
+const MAX_QUERIES: usize = 4;
+static ACTIVE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+
+struct QuerySlot;
+impl Drop for QuerySlot {
+    fn drop(&mut self) {
+        ACTIVE_QUERIES.fetch_sub(1, Ordering::Release);
+    }
+}
+
 fn timed<T: Send + 'static>(
     deadline: Instant,
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    let remaining = deadline
+    deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
         .ok_or_else(timeout)?;
+    #[allow(deprecated)] // 兼容仍使用 fetch_update 的 Rust 工具链。
+    ACTIVE_QUERIES
+        .fetch_update(Ordering::Acquire, Ordering::Relaxed, |active| {
+            (active < MAX_QUERIES).then_some(active + 1)
+        })
+        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "IP Helper query limit reached"))?;
+    let slot = QuerySlot;
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("bee-ip-helper".into())
         .spawn(move || {
-            let _ = tx.send(work());
+            let _slot = slot;
+            let result = if Instant::now() >= deadline {
+                Err(timeout())
+            } else {
+                work()
+            };
+            drop(_slot);
+            let _ = tx.send(result);
         })?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
     let result = rx.recv_timeout(remaining).map_err(|e| match e {
         mpsc::RecvTimeoutError::Timeout => timeout(),
         mpsc::RecvTimeoutError::Disconnected => io::Error::other("IP Helper worker stopped"),
@@ -56,28 +85,38 @@ fn timeout() -> io::Error {
 
 impl InterfaceSource for Platform {
     fn links(&self) -> io::Result<Vec<LinkFacts>> {
-        timed(Instant::now() + Duration::from_secs(2), || {
-            Ok(adapters()?.into_iter().map(|a| a.link).collect())
+        let deadline = Instant::now() + Duration::from_secs(2);
+        timed(deadline, move || {
+            Ok(adapters(deadline)?.into_iter().map(|a| a.link).collect())
         })
     }
 }
 
 pub(crate) fn addresses(deadline: Instant) -> io::Result<Vec<AddressInfo>> {
-    timed(deadline, || {
-        Ok(adapters()?.into_iter().flat_map(|a| a.addresses).collect())
+    timed(deadline, move || {
+        Ok(adapters(deadline)?
+            .into_iter()
+            .flat_map(|a| a.addresses)
+            .collect())
     })
 }
 
 pub(crate) fn routes(family: AddressFamily, deadline: Instant) -> io::Result<Vec<RouteInfo>> {
-    timed(deadline, move || collect_routes(family))
+    timed(deadline, move || collect_routes(family, deadline))
 }
 
-fn adapters() -> io::Result<Vec<Adapter>> {
+fn adapters(deadline: Instant) -> io::Result<Vec<Adapter>> {
     let mut size = 15_000u32;
     for _ in 0..3 {
+        if Instant::now() >= deadline {
+            return Err(timeout());
+        }
         // u64 保证返回的 Windows 结构有足够的对齐。
         let mut buffer = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
         let ptr = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        if Instant::now() >= deadline {
+            return Err(timeout());
+        }
         // SAFETY: 缓冲区对齐且大小由 size 给出，API 在返回前完成写入。
         let status = unsafe {
             GetAdaptersAddresses(
@@ -120,8 +159,7 @@ fn adapters() -> io::Result<Vec<Adapter>> {
                     "adapter has no name or identifier",
                 ));
             }
-            let name = unsafe { adapter.FriendlyName.to_string() }
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid adapter alias"))?;
+            let name = unsafe { wide_name(adapter.FriendlyName) }?;
             let stable_id = unsafe { adapter.AdapterName.to_string() }.map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid adapter identifier")
             })?;
@@ -197,6 +235,12 @@ fn adapters() -> io::Result<Vec<Adapter>> {
     Err(io::Error::other("adapter list changed repeatedly"))
 }
 
+unsafe fn wide_name(name: windows::core::PWSTR) -> io::Result<String> {
+    // SAFETY: 调用方保证 name 指向有效的以零结尾的 UTF-16 字符串。
+    unsafe { name.to_string() }
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid adapter alias"))
+}
+
 unsafe fn socket_address(ptr: *const SOCKADDR, len: usize) -> io::Result<IpAddr> {
     if ptr.is_null() || len < size_of::<ADDRESS_FAMILY>() {
         return Err(io::Error::new(
@@ -233,8 +277,8 @@ impl Drop for RouteTable {
     }
 }
 
-fn collect_routes(family: AddressFamily) -> io::Result<Vec<RouteInfo>> {
-    let adapters: HashMap<u64, u32> = adapters()?
+fn collect_routes(family: AddressFamily, deadline: Instant) -> io::Result<Vec<RouteInfo>> {
+    let adapters: HashMap<u64, u32> = adapters(deadline)?
         .into_iter()
         .map(|a| (a.luid, a.link.index))
         .collect();
@@ -243,6 +287,9 @@ fn collect_routes(family: AddressFamily) -> io::Result<Vec<RouteInfo>> {
         AddressFamily::Ipv4 => AF_INET,
         AddressFamily::Ipv6 => AF_INET6,
     };
+    if Instant::now() >= deadline {
+        return Err(timeout());
+    }
     // SAFETY: 指针输出参数有效；成功后由 FreeMibTable 释放。
     let status = unsafe { GetIpForwardTable2(af, &mut ptr) };
     if status.0 != 0 {
@@ -265,6 +312,14 @@ fn collect_routes(family: AddressFamily) -> io::Result<Vec<RouteInfo>> {
             (*table.0).NumEntries as usize,
         )
     };
+    parse_routes(rows, family, &adapters)
+}
+
+fn parse_routes(
+    rows: &[MIB_IPFORWARD_ROW2],
+    family: AddressFamily,
+    adapters: &HashMap<u64, u32>,
+) -> io::Result<Vec<RouteInfo>> {
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
         // SAFETY: SOCKADDR_INET 根据 family 使用对应联合体字段。
@@ -293,6 +348,7 @@ fn collect_routes(family: AddressFamily) -> io::Result<Vec<RouteInfo>> {
         result.push(RouteInfo {
             destination,
             prefix_len: row.DestinationPrefix.PrefixLength,
+            // Windows 无 Linux 路由表号或路由类型；0 是缺省占位，不能按 Linux 合约解释。
             table: 0,
             kind: 0,
             interface,
@@ -306,4 +362,135 @@ fn collect_routes(family: AddressFamily) -> io::Result<Vec<RouteInfo>> {
         });
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_alias_converts_to_utf8() {
+        let mut name: Vec<u16> = "网络适配器 𐐀".encode_utf16().chain(Some(0)).collect();
+        let converted = unsafe { wide_name(windows::core::PWSTR(name.as_mut_ptr())) }.unwrap();
+        assert_eq!(converted, "网络适配器 𐐀");
+        let mut invalid = [0xd800, 0];
+        assert_eq!(
+            unsafe { wide_name(windows::core::PWSTR(invalid.as_mut_ptr())) }
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn timed_out_queries_remain_bounded_until_workers_finish() {
+        use std::sync::{Arc, Condvar, Mutex};
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        for _ in 0..MAX_QUERIES {
+            let gate = Arc::clone(&gate);
+            let (started_tx, started_rx) = mpsc::channel();
+            let caller = std::thread::spawn(move || {
+                timed(Instant::now() + Duration::from_millis(250), move || {
+                    started_tx.send(()).unwrap();
+                    let (lock, ready) = &*gate;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = ready.wait(released).unwrap();
+                    }
+                    Ok(())
+                })
+            });
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                caller.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        assert_eq!(
+            timed(Instant::now() + Duration::from_secs(1), || Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let (lock, ready) = &*gate;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ACTIVE_QUERIES.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(ACTIVE_QUERIES.load(Ordering::Acquire), 0);
+        timed(Instant::now() + Duration::from_secs(1), || Ok(())).unwrap();
+    }
+
+    #[test]
+    fn adapter_ids_and_route_luids() {
+        let adapters = adapters(Instant::now() + Duration::from_secs(5)).unwrap();
+        assert!(!adapters.is_empty());
+        let links: Vec<_> = adapters.iter().map(|a| a.link.clone()).collect();
+        for adapter in &adapters {
+            println!(
+                "interface {:?}, type {:?}, classified {:?}",
+                adapter.link.name,
+                adapter.link.class,
+                crate::classify(&links, &adapter.link)
+            );
+            let id = adapter.link.stable_id.as_deref().unwrap();
+            let bytes = id.as_bytes();
+            assert!(
+                bytes.len() == 38
+                    && bytes[0] == b'{'
+                    && bytes[37] == b'}'
+                    && bytes[1..37].iter().enumerate().all(|(i, c)| {
+                        if [8, 13, 18, 23].contains(&i) {
+                            *c == b'-'
+                        } else {
+                            c.is_ascii_hexdigit()
+                        }
+                    }),
+                "invalid adapter GUID: {id}"
+            );
+            assert_ne!(adapter.luid, 0);
+        }
+        let map: HashMap<_, _> = adapters.iter().map(|a| (a.luid, a.link.index)).collect();
+        for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+            let af = if family == AddressFamily::Ipv4 {
+                AF_INET
+            } else {
+                AF_INET6
+            };
+            let mut ptr = ptr::null_mut();
+            assert_eq!(unsafe { GetIpForwardTable2(af, &mut ptr) }.0, 0);
+            assert!(!ptr.is_null());
+            let table = RouteTable(ptr);
+            let count = unsafe { (*table.0).NumEntries as usize };
+            let rows = unsafe {
+                std::slice::from_raw_parts(
+                    ptr::addr_of!((*table.0).Table).cast::<MIB_IPFORWARD_ROW2>(),
+                    count,
+                )
+            };
+            let routes = parse_routes(rows, family, &map).unwrap();
+            assert_eq!(rows.len(), routes.len());
+            for (row, route) in rows.iter().zip(&routes) {
+                let luid = unsafe { row.InterfaceLuid.Value };
+                assert_eq!(route.interface, map.get(&luid).copied());
+                if let Some(&index) = map.get(&luid) {
+                    let destination = unsafe {
+                        socket_address(
+                            ptr::addr_of!(row.DestinationPrefix.Prefix).cast(),
+                            size_of::<SOCKADDR_INET>(),
+                        )
+                    }
+                    .unwrap();
+                    assert!(
+                        routes.iter().any(|r| r.destination == destination
+                            && r.prefix_len == row.DestinationPrefix.PrefixLength
+                            && r.interface == Some(index)),
+                        "route LUID {luid} not associated with interface {index}"
+                    );
+                }
+            }
+        }
+    }
 }

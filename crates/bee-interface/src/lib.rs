@@ -43,6 +43,9 @@ pub const NAME_MAX: usize = 15;
 pub const NAME_MAX: usize = 128;
 
 /// 枚举调用线程所在 network namespace 的全部网卡，按名字排序，并已完成分类。
+///
+/// Windows 的查询共用最多四个并行名额；占满时立即返回 `WouldBlock`。
+/// 调用超时不取消系统调用，名额在系统调用返回后释放。
 pub fn enumerate() -> io::Result<Vec<InterfaceInfo>> {
     Ok(classify::interfaces(platform::Platform.links()?))
 }
@@ -57,6 +60,7 @@ pub struct AddressInfo {
 }
 
 /// 在调用线程所在的 network namespace 中采集地址，使用调用方的绝对期限。
+/// Windows 查询并行数量和超时语义与 [`enumerate`] 相同。
 pub fn addresses(deadline: Instant) -> io::Result<Vec<AddressInfo>> {
     platform::addresses(deadline)
 }
@@ -70,7 +74,8 @@ pub enum AddressFamily {
 
 /// 内核路由中用于宿主冲突和已安装路由检查的字段。
 ///
-/// Windows 不提供 Linux 路由表号和路由类型，`table` 与 `kind` 均为 0；
+/// Windows 不提供 Linux 路由表号和路由类型，`table` 与 `kind` 均为 0，
+/// 这是缺省占位，Windows 消费方不得按 Linux 路由字段的合约解释；
 /// Windows 按条目返回下一跳，不提供 Linux 特有的路由属性。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteInfo {
@@ -89,6 +94,7 @@ pub struct RouteInfo {
 }
 
 /// 在调用线程所在的 network namespace 中采集指定地址族的所有路由。
+/// Windows 查询并行数量和超时语义与 [`enumerate`] 相同。
 pub fn routes(family: AddressFamily, deadline: Instant) -> io::Result<Vec<RouteInfo>> {
     platform::routes(family, deadline)
 }
