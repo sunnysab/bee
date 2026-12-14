@@ -212,32 +212,12 @@ out_put:
 	return err;
 }
 
-void bee_dco_expire_offload(void)
+static void bee_socket_detach(struct socket *sock)
 {
 	struct bee_offload *offload;
-
-	mutex_lock(&bee_socket_lock);
-	offload = rcu_dereference_protected(bee_active_offload, lockdep_is_held(&bee_socket_lock));
-	if (offload && !bee_offload_active(offload)) {
-		RCU_INIT_POINTER(bee_active_offload, NULL);
-		synchronize_net();
-		bee_offload_free(offload, true);
-	}
-	mutex_unlock(&bee_socket_lock);
-}
-
-int bee_dco_socket_clear(void)
-{
-	struct bee_offload *offload;
-	struct socket *sock;
 	struct sock *sk;
 
-	mutex_lock(&bee_socket_lock);
-	sock = rcu_dereference_protected(bee_socket, lockdep_is_held(&bee_socket_lock));
-	if (!sock) {
-		mutex_unlock(&bee_socket_lock);
-		return -ENOENT;
-	}
+	lockdep_assert_held(&bee_socket_lock);
 	RCU_INIT_POINTER(bee_socket, NULL);
 	offload = rcu_replace_pointer(bee_active_offload, NULL, lockdep_is_held(&bee_socket_lock));
 	sk = sock->sk;
@@ -256,6 +236,35 @@ int bee_dco_socket_clear(void)
 	bee_offload_free(offload, true);
 	sockfd_put(sock);
 	module_put(THIS_MODULE);
+}
+
+void bee_dco_expire_offload(void)
+{
+	struct bee_offload *offload;
+	struct socket *sock;
+
+	mutex_lock(&bee_socket_lock);
+	sock = rcu_dereference_protected(bee_socket, lockdep_is_held(&bee_socket_lock));
+	offload = rcu_dereference_protected(bee_active_offload, lockdep_is_held(&bee_socket_lock));
+	if (sock && READ_ONCE(udp_sk(sock->sk)->encap_rcv) == bee_offload_rcv &&
+	    file_count(sock->file) == 1) {
+		bee_socket_detach(sock);
+	} else if (offload && !bee_offload_active(offload)) {
+		RCU_INIT_POINTER(bee_active_offload, NULL);
+		synchronize_net();
+		bee_offload_free(offload, true);
+	}
 	mutex_unlock(&bee_socket_lock);
-	return 0;
+}
+
+int bee_dco_socket_clear(void)
+{
+	struct socket *sock;
+
+	mutex_lock(&bee_socket_lock);
+	sock = rcu_dereference_protected(bee_socket, lockdep_is_held(&bee_socket_lock));
+	if (sock)
+		bee_socket_detach(sock);
+	mutex_unlock(&bee_socket_lock);
+	return sock ? 0 : -ENOENT;
 }
