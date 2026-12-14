@@ -2,6 +2,7 @@
 use crate::replay::Replay;
 use crate::{EpochId, Error, NetworkId, NodeId, PathId, Result, SessionScope};
 use bee_wire::{HOP_TAG_LEN, MIN_LEN};
+use ctutils::CtEq;
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -9,6 +10,26 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
+const FRAME_DOMAIN: &[u8] = b"mesh-hop-frame-v1\0";
+
+enum FrameMacKey {
+    // 每个方向只初始化一次固定前缀；逐帧克隆并追加路径、代次、epoch 和帧。
+    RustCrypto(HmacSha256),
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+    AwsLc(Box<aws_lc_rs::hmac::Key>),
+}
+
+impl FrameMacKey {
+    fn new(key: &[u8; 32], scope: SessionScope) -> Self {
+        // 保留 SHA-NI 路径；AWS-LC 自行检查处理器并选择 AVX、SSSE3 或通用实现。
+        #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+        if !std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("avx") {
+            use aws_lc_rs::hmac::{HMAC_SHA256, Key};
+            return Self::AwsLc(Box::new(Key::new(HMAC_SHA256, key)));
+        }
+        Self::RustCrypto(mac(key, &[FRAME_DOMAIN, &scope.bytes()]))
+    }
+}
 
 pub(crate) fn mac(key: &[u8; 32], parts: &[&[u8]]) -> HmacSha256 {
     let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC accepts a 32-byte key");
@@ -21,8 +42,7 @@ pub(crate) fn mac(key: &[u8; 32], parts: &[&[u8]]) -> HmacSha256 {
 /// An immutable directional key, bound to one Network and Neighbor handshake epoch.
 /// Never serialize or log this type; only authenticated Neighbor code may install it.
 pub struct HopKey {
-    // 每个方向只初始化一次 HMAC 与固定帧前缀。逐帧克隆，路径和帧内容始终单独认证。
-    frame_prefix: HmacSha256,
+    frame_key: FrameMacKey,
     key: Zeroizing<[u8; 32]>,
     scope: SessionScope,
     epoch: EpochId,
@@ -96,7 +116,7 @@ impl HopKey {
         require_zeroize::<<Sha256 as hmac::EagerHash>::Core>();
         require_zeroize::<hmac::digest::block_api::Buffer<hmac::block_api::HmacCore<Sha256>>>();
         Self {
-            frame_prefix: mac(&key, &[b"mesh-hop-frame-v1\0", &scope.bytes()]),
+            frame_key: FrameMacKey::new(&key, scope),
             key,
             scope,
             epoch,
@@ -113,17 +133,37 @@ impl HopKey {
         self.epoch
     }
 
-    fn frame_mac(&self, path: PathId, generation: u32, frame: &[u8]) -> Result<HmacSha256> {
+    fn frame_tag(&self, path: PathId, generation: u32, frame: &[u8]) -> Result<[u8; HOP_TAG_LEN]> {
         bee_wire::DataHeader::decode(frame)?;
         if frame.len() > u16::MAX as usize - HOP_TAG_LEN || path == [0; 16] || generation == 0 {
             return Err(Error::Invalid("BAD_HOP_CONTEXT"));
         }
-        let mut mac = self.frame_prefix.clone();
-        mac.update(&path);
-        mac.update(&generation.to_be_bytes());
-        mac.update(&self.epoch);
-        mac.update(frame);
-        Ok(mac)
+        let parts = [
+            path.as_slice(),
+            &generation.to_be_bytes(),
+            &self.epoch,
+            frame,
+        ];
+        let tag = match &self.frame_key {
+            FrameMacKey::RustCrypto(prefix) => {
+                let mut mac = prefix.clone();
+                for part in parts {
+                    mac.update(part);
+                }
+                mac.finalize().into_bytes()[..HOP_TAG_LEN].try_into()
+            }
+            #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+            FrameMacKey::AwsLc(key) => {
+                let mut mac = aws_lc_rs::hmac::Context::with_key(key);
+                mac.update(FRAME_DOMAIN);
+                mac.update(&self.scope.bytes());
+                for part in parts {
+                    mac.update(part);
+                }
+                mac.sign().as_ref()[..HOP_TAG_LEN].try_into()
+            }
+        };
+        Ok(tag.expect("fixed size"))
     }
 
     /// 使用独立认证域验证一跳 PMTU 数据报，密钥方向与当前 epoch 保持一致。
@@ -155,21 +195,20 @@ impl HopKey {
 
     /// Authenticates the entire DATA frame, excluding the HopTag itself.
     pub fn tag(&self, path: PathId, generation: u32, frame: &[u8]) -> Result<[u8; HOP_TAG_LEN]> {
-        let bytes = self
-            .frame_mac(path, generation, frame)?
-            .finalize()
-            .into_bytes();
-        Ok(bytes[..HOP_TAG_LEN].try_into().expect("fixed size"))
+        self.frame_tag(path, generation, frame)
     }
 
-    /// Uses the MAC implementation's constant-time, left-truncated verification.
+    /// Uses constant-time comparison for the left-truncated MAC.
     pub fn verify(&self, path: PathId, generation: u32, frame: &[u8], tag: &[u8]) -> Result<()> {
         if tag.len() != HOP_TAG_LEN {
             return Err(Error::Invalid("BAD_HOP_TAG_LENGTH"));
         }
-        self.frame_mac(path, generation, frame)?
-            .verify_truncated_left(tag)
-            .map_err(|_| Error::Invalid("BAD_HOP_MAC"))
+        let expected = self.frame_tag(path, generation, frame)?;
+        if expected.as_slice().ct_eq(tag).into() {
+            Ok(())
+        } else {
+            Err(Error::Invalid("BAD_HOP_MAC"))
+        }
     }
 }
 
