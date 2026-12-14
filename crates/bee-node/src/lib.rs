@@ -90,6 +90,9 @@ pub mod fs;
 pub mod hostconfig;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod identity;
+#[cfg(windows)]
+#[path = "identity/windows.rs"]
+pub mod identity;
 #[cfg(test)]
 mod install_fault;
 #[cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]

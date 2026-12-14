@@ -16,7 +16,8 @@ use windows::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
             FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation,
+            NtCreateFile, NtSetInformationFile,
         },
     },
     Win32::{
@@ -24,12 +25,13 @@ use windows::{
             HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
         },
         Storage::FileSystem::{
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE,
-            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
-            GetVolumeInformationByHandleW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-            MoveFileExW, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_NT,
+            FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
+            FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType,
+            GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, MOVEFILE_REPLACE_EXISTING,
+            MOVEFILE_WRITE_THROUGH, MoveFileExW, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE,
+            VOLUME_NAME_NT,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -161,7 +163,27 @@ fn open_component_with(
     share_delete: bool,
     create: Option<&Descriptor>,
 ) -> io::Result<File> {
-    if is_directory && (writable || share_delete) {
+    open_component_with_delete(
+        directory,
+        component,
+        is_directory,
+        writable,
+        share_delete,
+        create,
+        false,
+    )
+}
+
+fn open_component_with_delete(
+    directory: &File,
+    component: &OsStr,
+    is_directory: bool,
+    writable: bool,
+    share_delete: bool,
+    create: Option<&Descriptor>,
+    delete: bool,
+) -> io::Result<File> {
+    if is_directory && (writable || share_delete || delete) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid directory flags",
@@ -205,6 +227,11 @@ fn open_component_with(
         | SYNCHRONIZE
         | FILE_READ_ATTRIBUTES
         | FILE_READ_DATA
+        | if delete {
+            FILE_ACCESS_RIGHTS(0x0001_0000)
+        } else {
+            Default::default()
+        }
         | if writable {
             FILE_GENERIC_WRITE
         } else {
@@ -382,6 +409,82 @@ impl ProtectedDir {
         let file = open_component_with(self.parent(), name, false, true, false, Some(&descriptor))?;
         check_object(&file, &self.user, false, Scope::Private)?;
         Ok(file)
+    }
+
+    /// 新建可通过句柄发布的暂存文件。
+    pub fn create_staging_file(&self, name: &OsStr) -> io::Result<File> {
+        let descriptor = creation_descriptor(&self.user)?;
+        let file = open_component_with_delete(
+            self.parent(),
+            name,
+            false,
+            true,
+            false,
+            Some(&descriptor),
+            true,
+        )?;
+        check_object(&file, &self.user, false, Scope::Private)?;
+        Ok(file)
+    }
+
+    /// 直接发布持有的文件对象，目标必须不存在。
+    pub fn publish_file(&self, file: &File, destination: &OsStr) -> io::Result<()> {
+        if !valid_component(destination) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid publication filename",
+            ));
+        }
+        check_object(file, &self.user, false, Scope::Private)?;
+        // 包括目标是源文件的 NTFS 8.3 短名时，也拒绝同一对象。
+        match open_component_with(self.parent(), destination, false, false, true, None) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "publication destination exists",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        file.sync_all()?;
+        #[repr(C)]
+        struct RenameInfo {
+            replace: u8,
+            root: HANDLE,
+            length: u32,
+            name: [u16; 1],
+        }
+        let name: Vec<u16> = destination.encode_wide().collect();
+        let offset = std::mem::offset_of!(RenameInfo, name);
+        let bytes = offset + name.len() * 2;
+        let mut storage = vec![0usize; bytes.div_ceil(std::mem::size_of::<usize>())];
+        let info = storage.as_mut_ptr().cast::<RenameInfo>();
+        // SAFETY: storage 对齐并包含完整的 FILE_RENAME_INFO 和文件名。
+        unsafe {
+            (*info).root = HANDLE(self.parent().as_raw_handle());
+            (*info).length = (name.len() * 2) as u32;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                std::ptr::addr_of_mut!((*info).name).cast(),
+                name.len(),
+            );
+            let mut status = IO_STATUS_BLOCK::default();
+            let result = NtSetInformationFile(
+                HANDLE(file.as_raw_handle()),
+                &mut status,
+                info.cast(),
+                bytes as u32,
+                FileRenameInformation,
+            );
+            if result.0 < 0 {
+                Err(io::Error::from_raw_os_error(
+                    RtlNtStatusToDosError(result) as i32
+                ))
+            } else {
+                Ok(())
+            }
+        }
     }
 
     /// 发布已写完的暂存文件。仅同目录重命名，不允许跨卷复制。
@@ -651,6 +754,51 @@ mod tests {
             protected(&temp.0.join(target), 3).unwrap(),
             winner.as_bytes()
         );
+    }
+
+    #[test]
+    fn handle_publication_keeps_the_original_object() {
+        let temp = Temp::new();
+        let directory = ProtectedDir::create(&temp.0).unwrap();
+        let name = OsStr::new("bee-identity-0123456789abcdef0123456789abcdef.staging");
+        let mut file = directory.create_staging_file(name).unwrap();
+        file.write_all(b"original").unwrap();
+        assert!(fs::rename(temp.0.join(name), temp.0.join("other")).is_err());
+        assert!(directory.publish_file(&file, name).is_err());
+        directory
+            .publish_file(&file, OsStr::new("identity"))
+            .unwrap();
+        drop(file);
+        assert_eq!(protected(&temp.0.join("identity"), 8).unwrap(), b"original");
+    }
+
+    #[test]
+    fn handle_publication_rejects_short_name_alias_when_present() {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let temp = Temp::new();
+        let directory = ProtectedDir::create(&temp.0).unwrap();
+        let name = OsStr::new("bee-identity-0123456789abcdef0123456789abcdef.staging");
+        let file = directory.create_staging_file(name).unwrap();
+        let path: Vec<u16> = temp
+            .0
+            .join(name)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let mut short = [0u16; 1024];
+        // SAFETY: 输入路径以 NUL 结尾，输出缓冲区有效。
+        let len = unsafe { GetShortPathNameW(PCWSTR(path.as_ptr()), Some(&mut short)) } as usize;
+        assert!(len > 0 && len < short.len());
+        let short = String::from_utf16(&short[..len]).unwrap();
+        let alias = Path::new(&short).file_name().unwrap();
+        if !alias
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&name.to_string_lossy())
+        {
+            assert!(directory.publish_file(&file, alias).is_err());
+            assert!(temp.0.join(name).exists());
+        }
     }
 
     #[test]
