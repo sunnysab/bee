@@ -67,7 +67,7 @@ Generic Netlink family 版本为 1，`SOCKET_SET` 命令号为 10，`SOCKET_CLEA
 
 ## 控制面租约
 
-租约默认关闭，`RELAY_SET` 要求已启用且未过期的租约。`LEASE_SET` 命令号为 12，需要管理员权限；属性 `LEASE_SECONDS` 编号为 22，本机字节序 `u32`，取值为 1 至 60 秒。成功执行的 peer、route 和 socket 配置命令会按当前租约时长续约，查询和自测命令不会续约。
+租约默认关闭，`RELAY_SET` 和 `ENDPOINT_SET` 要求已启用且未过期的租约。`LEASE_SET` 命令号为 12，需要管理员权限；属性 `LEASE_SECONDS` 编号为 22，本机字节序 `u32`，取值为 1 至 60 秒。加密绑定只通过 `LEASE_SET` 续约，安装、解绑和修改明文配置均不延长已有加密授权。未绑定加密后端时，成功执行的明文配置命令仍按当前租约时长续约。查询和自测命令不会续约。
 
 `LEASE_GET` 命令号为 13，返回属性 `LEASE_SECONDS`（22，`u32`）、`LEASE_ACTIVE`（23，`u8`）、`LEASE_REMAINING_MS`（24，`u32`）和 `LEASE_EXPIRATIONS`（25，`u64`），多字节数值均为本机字节序。过期时 active 仍为 1，剩余时间为 0。`STATE_GET` 新增 `TX_LEASE_EXPIRED` 属性（26，`u64`），统计因租约过期而丢弃的发送包。
 

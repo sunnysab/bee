@@ -596,9 +596,9 @@ static int bee_lease_get_cmd(struct sk_buff *skb, struct genl_info *info)
 	return genlmsg_reply(reply, info);
 }
 
-/* 只有成功的配置命令续约，查询和测试命令不会延长租约。 */
 static int bee_config_cmd(struct sk_buff *skb, struct genl_info *info)
 {
+	bool encrypted = bee_dco_offload_bound();
 	int err;
 
 	switch (info->genlhdr->cmd) {
@@ -613,11 +613,12 @@ static int bee_config_cmd(struct sk_buff *skb, struct genl_info *info)
 		break;
 	case BEE_DCO_CMD_ENDPOINT_SET:
 	case BEE_DCO_CMD_RELAY_SET:
+		return bee_socket_set(skb, info);
 	case BEE_DCO_CMD_SOCKET_SET: err = bee_socket_set(skb, info); break;
 	case BEE_DCO_CMD_SOCKET_CLEAR: err = bee_socket_clear(skb, info); break;
 	default: return -EINVAL;
 	}
-	if (!err)
+	if (!err && !encrypted)
 		bee_lease_renew();
 	return err;
 }

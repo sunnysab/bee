@@ -238,6 +238,18 @@ static void bee_socket_detach(struct socket *sock)
 	module_put(THIS_MODULE);
 }
 
+bool bee_dco_offload_bound(void)
+{
+	struct socket *sock;
+	bool bound;
+
+	rcu_read_lock();
+	sock = rcu_dereference(bee_socket);
+	bound = sock && READ_ONCE(udp_sk(sock->sk)->encap_rcv) == bee_offload_rcv;
+	rcu_read_unlock();
+	return bound;
+}
+
 void bee_dco_expire_offload(void)
 {
 	struct bee_offload *offload;
