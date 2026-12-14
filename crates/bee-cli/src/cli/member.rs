@@ -79,6 +79,10 @@ fn run(mut args: &[String]) -> ExitCode {
             }
         }
     };
+    #[cfg(windows)]
+    if mode.is_none() {
+        eprintln!("Windows 默认使用 userspace 模式；host 模式尚不可用");
+    }
     result(
         "MEMBER_FAILED",
         runtime::run(config, policy, mode.unwrap_or_default()),
