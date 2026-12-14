@@ -51,9 +51,11 @@ pub struct Address {
 pub struct LinkFacts {
     pub index: u32,
     pub name: String,
+    /// 平台提供的稳定标识；Windows 使用适配器 GUID，Linux 暂未提供。
+    pub stable_id: Option<String>,
     /// 链路 MTU，未由平台提供时为 None。
     pub mtu: Option<u32>,
-    /// 管理状态为 up。
+    /// Linux 的管理状态，Windows 的运行状态。
     pub up: bool,
     /// 回环设备。
     pub loopback: bool,
@@ -83,6 +85,8 @@ pub struct LinkFacts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterfaceInfo {
     pub name: String,
+    /// 平台提供的稳定标识；Windows 使用适配器 GUID，Linux 暂未提供。
+    pub stable_id: Option<String>,
     pub index: u32,
     /// 链路 MTU，未由平台提供时为 None。
     pub mtu: Option<u32>,

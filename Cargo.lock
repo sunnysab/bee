@@ -227,6 +227,7 @@ dependencies = [
  "netlink-packet-route 0.34.0",
  "rtnetlink",
  "tokio",
+ "windows",
 ]
 
 [[package]]

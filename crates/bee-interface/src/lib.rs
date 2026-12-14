@@ -1,10 +1,9 @@
 //! 跨平台网卡枚举与类型判定。
 //!
 //! 平台实现只负责采集事实（[`LinkFacts`]），类型判定在跨平台分类器
-//! （[`classify`]）里完成。目前只有 Linux 后端：它用 `rtnetlink` 做
+//! （[`classify`]）里完成。Linux 后端用 `rtnetlink` 做
 //! `RTM_GETLINK` 与 `RTM_GETADDR` dump，经由一个常驻线程暴露成同步 API。
-//! 其他平台返回 [`std::io::ErrorKind::Unsupported`]，不猜名字，也不写没有构建
-//! 与测试覆盖的分支。
+//! Windows 使用 IP Helper；其他平台返回 [`std::io::ErrorKind::Unsupported`]。
 use std::{io, net::IpAddr, time::Instant};
 
 mod classify;
@@ -13,13 +12,17 @@ mod kind;
 
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod unsupported;
+#[cfg(target_os = "windows")]
+mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as platform;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 use unsupported as platform;
+#[cfg(target_os = "windows")]
+use windows as platform;
 
 pub use classify::classify;
 pub use info::{Address, AddressFlags, InterfaceInfo, LinkFacts, Medium, RawClass};
@@ -31,9 +34,9 @@ pub trait InterfaceSource {
     fn links(&self) -> io::Result<Vec<LinkFacts>>;
 }
 
-/// 本平台网卡名的最大字节数。
+/// 网卡名称的预留长度限额。
 ///
-/// Linux 与 Android 受 `IFNAMSIZ` 限制；Windows 的 `FriendlyName` 是 128 个字符。
+/// Linux 与 Android 受 `IFNAMSIZ` 限制；Windows 名称是 UTF-16，128 不是 UTF-8 字节上限。
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub const NAME_MAX: usize = 15;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -66,6 +69,9 @@ pub enum AddressFamily {
 }
 
 /// 内核路由中用于宿主冲突和已安装路由检查的字段。
+///
+/// Windows 不提供 Linux 路由表号和路由类型，`table` 与 `kind` 均为 0；
+/// Windows 按条目返回下一跳，不提供 Linux 特有的路由属性。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteInfo {
     pub destination: IpAddr,

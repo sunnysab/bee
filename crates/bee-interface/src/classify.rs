@@ -101,6 +101,7 @@ pub(crate) fn interfaces(links: Vec<LinkFacts>) -> Vec<InterfaceInfo> {
         .map(|link| {
             let mut interface = InterfaceInfo {
                 name: link.name.clone(),
+                stable_id: link.stable_id.clone(),
                 index: link.index,
                 mtu: link.mtu,
                 kind: classify(&links, link),
@@ -129,6 +130,7 @@ mod tests {
         LinkFacts {
             index,
             name: name.to_owned(),
+            stable_id: None,
             mtu: Some(1500),
             up: true,
             loopback: false,
