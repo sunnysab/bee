@@ -1,7 +1,6 @@
 //! 没有实现的平台。
 //!
 //! 返回 `Unsupported`，不提供"按名字猜类型"的兜底：那正是抽象层要消掉的东西。
-//! Windows 后端的落地前提是成员运行时本身先能在 Windows 上编译通过。
 use crate::{AddressInfo, InterfaceSource, info::LinkFacts};
 use std::{io, time::Instant};
 
