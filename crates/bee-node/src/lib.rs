@@ -52,8 +52,8 @@ pub use android::test_snapshot_access;
 pub use android::validate_android_config;
 #[cfg(test)]
 mod audit_tests;
-// 票据授权的持久化落盘只由 `service`、`enrollment` 与 `rejoin` 使用，三者都是 linux-only。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
+#[cfg_attr(windows, allow(dead_code))]
 mod authorization;
 #[cfg(target_os = "linux")]
 pub mod autonomy;
