@@ -14,6 +14,7 @@
 
 #include "datapath.h"
 #include "device.h"
+#include "lease.h"
 #include "netlink.h"
 #include "offload.h"
 #include "socket.h"
@@ -24,6 +25,7 @@
 static DEFINE_MUTEX(bee_socket_lock);
 static struct socket __rcu *bee_socket;
 static struct bee_offload __rcu *bee_active_offload;
+static u32 bee_binding_serial;
 static bool bee_mc_loop;
 static int bee_dco_encap_rcv(struct sock *sk, struct sk_buff *skb);
 
@@ -196,6 +198,7 @@ int bee_dco_socket_set(u32 fd, u32 serial, bool endpoint)
 	} else {
 		bee_mc_loop = inet_test_bit(MC_LOOP, sk);
 		cfg.sk_user_data = sock;
+		bee_binding_serial = serial;
 		rcu_assign_pointer(bee_active_offload, offload);
 		setup_udp_tunnel_sock(sock_net(sk), sk, &cfg);
 		rcu_assign_pointer(bee_socket, sock);
@@ -218,6 +221,7 @@ static void bee_socket_detach(struct socket *sock)
 	struct sock *sk;
 
 	lockdep_assert_held(&bee_socket_lock);
+	bee_binding_serial = 0;
 	RCU_INIT_POINTER(bee_socket, NULL);
 	offload = rcu_replace_pointer(bee_active_offload, NULL, lockdep_is_held(&bee_socket_lock));
 	sk = sock->sk;
@@ -269,14 +273,32 @@ void bee_dco_expire_offload(void)
 	mutex_unlock(&bee_socket_lock);
 }
 
-int bee_dco_socket_clear(void)
+int bee_dco_socket_control(int fd, u32 serial, u32 seconds)
 {
-	struct socket *sock;
+	struct socket *sock, *expected = NULL;
+	struct bee_offload *offload;
+	int err = 0;
 
+	if (fd >= 0) {
+		expected = sockfd_lookup(fd, &err);
+		if (!expected)
+			return err;
+	}
 	mutex_lock(&bee_socket_lock);
 	sock = rcu_dereference_protected(bee_socket, lockdep_is_held(&bee_socket_lock));
-	if (sock)
+	offload = rcu_dereference_protected(bee_active_offload, lockdep_is_held(&bee_socket_lock));
+	if (serial != bee_binding_serial || (serial && expected != sock))
+		err = -ESTALE;
+	else if (seconds && serial && (!offload || !bee_offload_active(offload)))
+		err = -ETIME;
+	else if (seconds)
+		err = bee_lease_set(seconds, serial != 0);
+	else if (sock)
 		bee_socket_detach(sock);
+	else
+		err = -ENOENT;
 	mutex_unlock(&bee_socket_lock);
-	return sock ? 0 : -ENOENT;
+	if (expected)
+		sockfd_put(expected);
+	return err;
 }

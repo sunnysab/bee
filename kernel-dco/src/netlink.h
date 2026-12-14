@@ -54,6 +54,7 @@ enum bee_dco_prefix_attr {
 #define BEE_DCO_FEATURE_CONFIG (1U << 0)
 #define BEE_DCO_FEATURE_RELAY (1U << 1)
 #define BEE_DCO_FEATURE_ENDPOINT (1U << 2)
+#define BEE_DCO_FEATURE_BOUND_CONTROL (1U << 3)
 
 extern struct genl_family bee_dco_family;
 void bee_dco_config_free(void);

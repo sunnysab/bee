@@ -205,7 +205,7 @@ static int bee_caps_get(struct sk_buff *skb, struct genl_info *info)
 				BEE_DCO_CMD_CAPS_GET);
 	if (!hdr || nla_put_u32(reply, BEE_DCO_A_FEATURES,
 				BEE_DCO_FEATURE_CONFIG | BEE_DCO_FEATURE_RELAY |
-				BEE_DCO_FEATURE_ENDPOINT)) {
+				BEE_DCO_FEATURE_ENDPOINT | BEE_DCO_FEATURE_BOUND_CONTROL)) {
 		nlmsg_free(reply);
 		return -EMSGSIZE;
 	}
@@ -558,17 +558,18 @@ static int bee_socket_set(struct sk_buff *skb, struct genl_info *info)
 				  info->genlhdr->cmd == BEE_DCO_CMD_ENDPOINT_SET);
 }
 
-static int bee_socket_clear(struct sk_buff *skb, struct genl_info *info)
+static int bee_socket_control(struct sk_buff *skb, struct genl_info *info)
 {
-	return bee_dco_socket_clear();
-}
+	struct nlattr *serial = info->attrs[BEE_DCO_A_KEY_SERIAL];
+	struct nlattr *fd = info->attrs[BEE_DCO_A_SOCKET_FD];
+	struct nlattr *seconds = info->attrs[BEE_DCO_A_LEASE_SECONDS];
 
-static int bee_lease_set_cmd(struct sk_buff *skb, struct genl_info *info)
-{
-	if (!info->attrs[BEE_DCO_A_LEASE_SECONDS])
+	if (!!seconds != (info->genlhdr->cmd == BEE_DCO_CMD_LEASE_SET) ||
+	    !!serial != !!fd || (serial && (!nla_get_u32(serial) || nla_get_u32(fd) > INT_MAX)))
 		return -EINVAL;
-	bee_lease_set(nla_get_u32(info->attrs[BEE_DCO_A_LEASE_SECONDS]));
-	return 0;
+	return bee_dco_socket_control(fd ? (int)nla_get_u32(fd) : -1,
+				      serial ? nla_get_u32(serial) : 0,
+				      seconds ? nla_get_u32(seconds) : 0);
 }
 
 static int bee_lease_get_cmd(struct sk_buff *skb, struct genl_info *info)
@@ -615,7 +616,7 @@ static int bee_config_cmd(struct sk_buff *skb, struct genl_info *info)
 	case BEE_DCO_CMD_RELAY_SET:
 		return bee_socket_set(skb, info);
 	case BEE_DCO_CMD_SOCKET_SET: err = bee_socket_set(skb, info); break;
-	case BEE_DCO_CMD_SOCKET_CLEAR: err = bee_socket_clear(skb, info); break;
+	case BEE_DCO_CMD_SOCKET_CLEAR: err = bee_socket_control(skb, info); break;
 	default: return -EINVAL;
 	}
 	if (!err && !encrypted)
@@ -630,7 +631,7 @@ static const struct genl_small_ops bee_dco_ops[] = {
 	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_KEY_INSTALL, .doit = bee_config_cmd,
 	  .flags = GENL_ADMIN_PERM },
-	{ .cmd = BEE_DCO_CMD_LEASE_SET, .doit = bee_lease_set_cmd,
+	{ .cmd = BEE_DCO_CMD_LEASE_SET, .doit = bee_socket_control,
 	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_LEASE_GET, .doit = bee_lease_get_cmd },
 	{ .cmd = BEE_DCO_CMD_SOCKET_SET, .doit = bee_config_cmd,

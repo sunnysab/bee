@@ -41,13 +41,16 @@ static void lease_work_fn(struct work_struct *work)
 	bee_dco_expire_offload();
 }
 
-void bee_lease_set(u32 seconds)
+int bee_lease_set(u32 seconds, bool renew)
 {
 	unsigned long now;
 
 	spin_lock_bh(&lease_lock);
 	now = jiffies;
-	check_expired(now);
+	if (check_expired(now) && renew) {
+		spin_unlock_bh(&lease_lock);
+		return -ETIME;
+	}
 	lease.seconds = seconds;
 	lease.expires = now + seconds * HZ;
 	lease.expired = false;
@@ -55,6 +58,7 @@ void bee_lease_set(u32 seconds)
 	if (!stopping)
 		schedule_delayed_work(&lease_work, HZ);
 	spin_unlock_bh(&lease_lock);
+	return 0;
 }
 
 void bee_lease_renew(void)
