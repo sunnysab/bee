@@ -69,6 +69,11 @@ impl Readiness {
     }
 }
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::Io;
+
 #[cfg(unix)]
 pub use descriptor::Io;
 
