@@ -53,7 +53,9 @@ fn lost_probe_then_recover() {
     let replacement = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     replacement.set_nonblocking(true).unwrap();
     let new_address = replacement.local_addr().unwrap();
-    nodes[0].transports.sockets[0] = replacement.into();
+    nodes[0]
+        .replace_direct_socket(0, replacement.into())
+        .unwrap();
     let relay_address = nodes[1].addresses().unwrap()[0];
     let (family, port, ip) = crate::address_fields(new_address);
 
@@ -259,7 +261,9 @@ fn rb01_source_port_migration() {
     replacement.set_nonblocking(true).unwrap();
     let new_address = replacement.local_addr().unwrap();
     assert_ne!(new_address, old_address);
-    nodes[0].transports.sockets[0] = replacement.into();
+    nodes[0]
+        .replace_direct_socket(0, replacement.into())
+        .unwrap();
     assert_eq!(nodes[0].addresses().unwrap()[0], new_address);
 
     // A larger IP payload pays for the ~265B signed Probe: one frame carries >= 3x that credit.
@@ -438,7 +442,9 @@ fn rb02_invalid_and_replayed_response() {
     replacement.set_nonblocking(true).unwrap();
     let new_address = replacement.local_addr().unwrap();
     assert_ne!(new_address, old_address);
-    nodes[0].transports.sockets[0] = replacement.into();
+    nodes[0]
+        .replace_direct_socket(0, replacement.into())
+        .unwrap();
 
     // A large authenticated frame pays for the ~265B signed probe and creates the candidate.
     let big = experiment::ipv4(&[0x33; 880]);

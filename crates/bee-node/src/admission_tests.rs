@@ -5,6 +5,45 @@ use serde_json::json;
 use std::sync::{Arc, Mutex};
 
 const WALL: u64 = 1_700_000_000;
+
+// 仅对开始处理前的快照错误等待；结果不确定时交给断言，不重试。
+#[cfg(target_os = "windows")]
+fn retry_snapshot<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let result = operation();
+        if result
+            .as_ref()
+            .is_err_and(crate::permit::interface::is_snapshot_unavailable)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Windows 网卡快照等待超时"
+            );
+            crate::runtime::handle().block_on(async {
+                tokio::time::timeout_at(
+                    deadline.into(),
+                    std::future::poll_fn(crate::permit::interface::poll_snapshot),
+                )
+                .await
+                .expect("Windows 网卡快照等待超时")
+                .expect("Windows 网卡快照等待失败");
+            });
+            continue;
+        }
+        assert!(
+            !matches!(&result, Err(Error::Invalid("NATIVE_RESULT_UNCERTAIN"))),
+            "操作结果不确定，测试不能重试或当作协议拒绝"
+        );
+        return result;
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn retry_snapshot<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    operation()
+}
+
 fn fixture(limits: Limits) -> (Node, Identity, UdpSocket) {
     let server = Identity::generate().unwrap();
     let client = Identity::generate().unwrap();
@@ -200,12 +239,12 @@ fn malformed_data_unknown_label_short_and_oversized_frames_are_silent() {
         b"COOK".to_vec(),
         vec![0; 12],
     ] {
-        assert!(node.datagram(address, &mut bytes, WALL, 0, true).is_err());
+        assert!(retry_snapshot(|| node.datagram(address, &mut bytes, WALL, 0, true)).is_err());
     }
     assert_eq!(node.stats.unverified_response_bytes, 0);
     empty(&node);
     // A validated member's unknown label is also silent, and never creates label state.
-    node.add_peer(client.id(), vec![address]).unwrap();
+    retry_snapshot(|| node.add_peer(client.id(), vec![address])).unwrap();
     node.validate_transport(
         client.id(),
         Endpoint {
@@ -225,7 +264,7 @@ fn malformed_data_unknown_label_short_and_oversized_frames_are_silent() {
     .unwrap()
     .to_vec();
     bytes.extend([0; 32]);
-    assert!(node.datagram(address, &mut bytes, WALL, 0, true).is_err());
+    assert!(retry_snapshot(|| node.datagram(address, &mut bytes, WALL, 0, true)).is_err());
     assert_eq!(node.resources().labels, 0);
     assert_eq!(node.stats.unverified_response_bytes, 0);
     no_reply(&socket);
@@ -374,15 +413,20 @@ fn concurrent_cookie_echo_retransmissions_have_one_half_open_owner() {
             let shared = Arc::clone(&shared);
             let mut bytes = request.clone();
             std::thread::spawn(move || {
-                shared
-                    .lock()
-                    .unwrap()
-                    .datagram(address, &mut bytes, WALL, 0, true)
-                    .is_ok()
+                retry_snapshot(|| {
+                    shared
+                        .lock()
+                        .unwrap()
+                        .datagram(address, &mut bytes, WALL, 0, true)
+                })
             })
         })
         .collect();
-    assert!(workers.into_iter().all(|w| w.join().unwrap()));
+    let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+    assert!(
+        results.iter().all(Result::is_ok),
+        "worker results: {results:?}"
+    );
     let node = shared.lock().unwrap();
     assert_eq!(
         (
@@ -509,7 +553,7 @@ fn label_and_path_budgets_preserve_existing_protocol_state() {
         ..Limits::default()
     });
     let address = socket.local_addr().unwrap();
-    node.add_peer(client.id(), vec![address]).unwrap();
+    retry_snapshot(|| node.add_peer(client.id(), vec![address])).unwrap();
     node.validate_transport(
         client.id(),
         Endpoint {
@@ -553,7 +597,7 @@ fn label_and_path_budgets_preserve_existing_protocol_state() {
         .encode(&client, node.trust.network, node.id(), &request, WALL)
         .unwrap();
     assert!(matches!(
-        node.datagram(address, &mut raw, WALL, 0, true),
+        retry_snapshot(|| node.datagram(address, &mut raw, WALL, 0, true)),
         Err(Error::Invalid("LABEL_RESOURCE_LIMITED"))
     ));
     assert_eq!(
@@ -608,7 +652,9 @@ fn admission_under_pressure() {
     for i in 0u64..100_000 {
         let now = i * 10;
         if i % 1000 == 0 {
-            node.poll(WALL + now / 1000, now).unwrap();
+            retry_snapshot(|| node.poll_with_buffer(WALL + now / 1000, now, &mut [[0; 65536]]))
+                .unwrap();
+            retry_snapshot(|| node.poll_publications(WALL + now / 1000, now)).unwrap();
         }
         // A spoofed unsigned timestamp stays fresh without performing any signing work.
         frame[25 + 104..25 + 112].copy_from_slice(&(WALL + now / 1000).to_be_bytes());
@@ -620,7 +666,7 @@ fn admission_under_pressure() {
         };
         let address = SocketAddr::from((ip, socket.local_addr().unwrap().port()));
         let before = node.stats.unverified_response_bytes;
-        let _ = node.datagram(address, &mut frame, WALL + now / 1000, now, true);
+        let _ = retry_snapshot(|| node.datagram(address, &mut frame, WALL + now / 1000, now, true));
         assert!(node.stats.unverified_response_bytes - before <= 3 * frame.len() as u64);
         if i % 1000 == 999 {
             let r = node.resources();
@@ -657,7 +703,7 @@ fn public_global_half_open_limit_and_timeout_do_not_publish_keys() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let address = socket.local_addr().unwrap();
         let mut frame = echo(&node, &client, address, [i; 16]);
-        let result = node.datagram(address, &mut frame, WALL, 0, true);
+        let result = retry_snapshot(|| node.datagram(address, &mut frame, WALL, 0, true));
         if i <= 32 {
             result.unwrap();
         } else {
@@ -756,14 +802,14 @@ fn unsolicited_wrong_source_and_repeated_retry_cannot_reactivate_a_link() {
 fn cookie_return_path_cannot_rebind_an_existing_neighbor() {
     let (mut node, client, socket) = fixture(Limits::default());
     let old = socket.local_addr().unwrap();
-    node.add_peer(client.id(), vec![old]).unwrap();
+    retry_snapshot(|| node.add_peer(client.id(), vec![old])).unwrap();
     let new = UdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
     let mut frame = echo(&node, &client, new, [1; 16]);
     assert!(matches!(
-        node.datagram(new, &mut frame, WALL, 0, true),
+        retry_snapshot(|| node.datagram(new, &mut frame, WALL, 0, true)),
         Err(Error::Invalid("REBINDING_REQUIRES_CHALLENGE"))
     ));
     assert_eq!(
@@ -782,8 +828,7 @@ fn previous_bucket_cookie_is_accepted_but_incomplete_neighbor_expires() {
     let (mut node, client, socket) = fixture(Limits::default());
     let address = socket.local_addr().unwrap();
     let mut request = echo(&node, &client, address, [1; 16]);
-    node.datagram(address, &mut request, WALL + 10, 0, true)
-        .unwrap();
+    retry_snapshot(|| node.datagram(address, &mut request, WALL + 10, 0, true)).unwrap();
     assert_eq!(
         (
             node.stats.cookies_validated,
@@ -946,14 +991,14 @@ fn cookie_admission_and_timeout_do_not_replace_preset_control_routes() {
     let (mut node, client, socket) = fixture(Limits::default());
     let relay = Identity::generate().unwrap();
     node.trust.add(relay.public(), true, true);
-    node.add_peer(relay.id(), vec!["127.0.0.3:9999".parse().unwrap()])
-        .unwrap();
-    node.set_route(client.id(), relay.id()).unwrap();
+    retry_snapshot(|| node.add_peer(relay.id(), vec!["127.0.0.3:9999".parse().unwrap()])).unwrap();
+    retry_snapshot(|| node.set_route(client.id(), relay.id())).unwrap();
     let mut frame = echo(&node, &client, socket.local_addr().unwrap(), [1; 16]);
-    node.datagram(socket.local_addr().unwrap(), &mut frame, WALL, 0, true)
+    retry_snapshot(|| node.datagram(socket.local_addr().unwrap(), &mut frame, WALL, 0, true))
         .unwrap();
     assert_eq!(node.path_runtime.routes[&client.id()], relay.id());
-    node.poll(WALL + 10, 10_000).unwrap();
+    retry_snapshot(|| node.poll_with_buffer(WALL + 10, 10_000, &mut [[0; 65536]])).unwrap();
+    retry_snapshot(|| node.poll_publications(WALL + 10, 10_000)).unwrap();
     assert!(!node.transports.neighbors.contains_key(&client.id()));
     assert_eq!(node.path_runtime.routes[&client.id()], relay.id());
 }
@@ -1245,7 +1290,9 @@ fn new_ready_handshake_succeeds_after_real_udp_rebinding() {
     let replacement = UdpSocket::bind("127.0.0.1:0").unwrap();
     replacement.set_nonblocking(true).unwrap();
     let remote = replacement.local_addr().unwrap();
-    nodes[1].transports.sockets[0] = replacement.into();
+    nodes[1]
+        .replace_direct_socket(0, replacement.into())
+        .unwrap();
     let packet = crate::experiment::ipv4(&[0x5a; 100]);
     nodes[1].send_packet(reverse, &packet, 8, None, 1).unwrap();
     crate::experiment::pump(&mut nodes, 1).unwrap();
@@ -1317,7 +1364,9 @@ fn duplicate_local_ready_on_another_udp_tuple_is_not_replayed() {
         "原 tuple 的重复 READY 应继续重发缓存响应"
     );
     let replacement = nodes[0].transports.sockets[0].try_clone().unwrap();
-    nodes[0].transports.sockets[0] = replacement.into();
+    nodes[0]
+        .replace_direct_socket(0, replacement.into())
+        .unwrap();
     let after = nodes[0].stats.udp_sent_frames;
     nodes[1].transports.sockets[0]
         .send_to(&ready.bytes, original)

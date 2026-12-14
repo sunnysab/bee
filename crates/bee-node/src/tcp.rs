@@ -10,7 +10,7 @@ use std::{io, net::SocketAddr};
 
 pub(crate) enum Carrier {
     Lab(TcpFrames),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     Native {
         frames: crate::stream::NativeTcpFrames,
         local: SocketAddr,
@@ -59,7 +59,7 @@ impl Carrier {
     ) -> std::task::Poll<io::Result<()>> {
         match self {
             Self::Lab(frames) => frames.poll_ready(cx),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { frames, .. } => frames.poll_ready(cx),
         }
     }
@@ -67,7 +67,7 @@ impl Carrier {
     pub(crate) fn enqueue(&mut self, frame: &[u8]) -> io::Result<()> {
         match self {
             Self::Lab(frames) => frames.enqueue(frame),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { frames, .. } => frames.enqueue(frame),
         }
     }
@@ -79,14 +79,14 @@ impl Carrier {
     pub(crate) fn charge_control(&self) -> Result<()> {
         match self {
             Self::Lab(_) => Ok(()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { frames, .. } => charge_control(frames.permit()),
         }
     }
     pub(crate) fn enqueue_path(&mut self, path: bee_core::PathId, frame: &[u8]) -> io::Result<()> {
         match self {
             Self::Lab(frames) => frames.enqueue_path(path, frame),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { frames, .. } => frames.enqueue_path(path, frame),
         }
     }
@@ -103,7 +103,7 @@ impl Carrier {
     ) -> io::Result<Vec<Vec<u8>>> {
         match self {
             Self::Lab(frames) => frames.poll_tracked(now, written),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { frames, .. } => frames.poll_tracked(now, written),
         }
     }
@@ -114,7 +114,7 @@ impl Carrier {
     ) -> io::Result<()> {
         match self {
             Self::Lab(frames) => frames.enqueue_local_publication(sequence, frame),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { frames, .. } => frames.enqueue_local_publication(sequence, frame),
         }
     }
@@ -122,7 +122,7 @@ impl Carrier {
     pub(crate) fn discard_local_publications(&mut self, current: Option<u64>) {
         match self {
             Self::Lab(frames) => frames.discard_local_publications(current),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { frames, .. } => frames.discard_local_publications(current),
         }
     }
@@ -134,56 +134,56 @@ impl Carrier {
     ) -> io::Result<Vec<Vec<u8>>> {
         match self {
             Self::Lab(frames) => frames.poll_tracked_publication(now, current, written),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { frames, .. } => frames.poll_tracked_publication(now, current, written),
         }
     }
     pub(crate) fn queued_path(&self, path: bee_core::PathId) -> (usize, usize) {
         match self {
             Self::Lab(frames) => frames.queued_path(path),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { frames, .. } => frames.queued_path(path),
         }
     }
     pub(crate) fn retain_path_ids(&self, paths: &mut std::collections::BTreeSet<bee_core::PathId>) {
         match self {
             Self::Lab(frames) => frames.retain_path_ids(paths),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { frames, .. } => frames.retain_path_ids(paths),
         }
     }
     pub(crate) fn has_queued_data(&self) -> bool {
         match self {
             Self::Lab(frames) => frames.has_queued_data(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { frames, .. } => frames.has_queued_data(),
         }
     }
     pub(crate) fn queued_frames(&self) -> usize {
         match self {
             Self::Lab(frames) => frames.queued_frames(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { frames, .. } => frames.queued_frames(),
         }
     }
     pub(crate) fn retained_bytes(&self) -> usize {
         match self {
             Self::Lab(frames) => frames.retained_bytes(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { frames, .. } => frames.retained_bytes(),
         }
     }
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Lab(frames) => frames.local_addr(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { local, .. } => Ok(*local),
         }
     }
     pub(crate) fn peer_addr(&self) -> io::Result<SocketAddr> {
         match self {
             Self::Lab(frames) => frames.peer_addr(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::Native { remote, .. } => Ok(*remote),
         }
     }
@@ -209,6 +209,12 @@ impl Carrier {
 #[cfg(target_os = "linux")]
 fn charge_control(permit: &crate::permit::HostPermit) -> Result<()> {
     permit.core().charge_control(1)
+}
+
+#[cfg(target_os = "windows")]
+fn charge_control(permit: &crate::permit::HostPermit) -> Result<()> {
+    permit.check()?;
+    permit.policy().charge_control(1)
 }
 
 #[cfg(target_os = "linux")]
@@ -400,6 +406,129 @@ impl Node {
             )?;
             if !node.transports.tcp.contains_key(&(socket, address))
                 && node.transports.tcp.len() >= node.limits.neighbors * 2
+            {
+                return Err(Error::Invalid("TCP_RESOURCE_LIMITED"));
+            }
+            node.install_tcp(
+                peer,
+                socket,
+                address,
+                Carrier::Native {
+                    frames: transport,
+                    local,
+                    remote,
+                },
+                wall,
+                now,
+            );
+            Ok(())
+        })
+    }
+
+    /// 为指定 UDP socket 创建绑定同一网卡的出站 TCP 通道。
+    #[cfg(target_os = "windows")]
+    pub async fn native_tcp_client(
+        &self,
+        socket: usize,
+        local: SocketAddr,
+        peer: NodeId,
+        remote: SocketAddr,
+        now: u64,
+    ) -> io::Result<crate::stream::NativeTcpFrames> {
+        let permit = self.native_io.native.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "TCP_NATIVE_CONTEXT_REQUIRED",
+            )
+        })?;
+        let udp =
+            self.transports.sockets.get(socket).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "TCP_BOOTSTRAP_MISMATCH")
+            })?;
+        crate::stream::native_client(permit, udp, local, peer, remote, now).await
+    }
+
+    /// 为指定 UDP socket 创建绑定同一网卡的 TCP 监听器。
+    #[cfg(target_os = "windows")]
+    pub fn native_tcp_listener(
+        &self,
+        socket: usize,
+        local: SocketAddr,
+    ) -> io::Result<crate::stream::NativeTcpListener> {
+        let permit = self.native_io.native.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "TCP_NATIVE_CONTEXT_REQUIRED",
+            )
+        })?;
+        let udp =
+            self.transports.sockets.get(socket).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "TCP_BOOTSTRAP_MISMATCH")
+            })?;
+        crate::stream::native_listener(permit, udp, local)
+    }
+
+    /// 绑定同一 Windows permit 的 TCP 通道，逐项核对 UDP 的网卡和传输策略。
+    #[cfg(target_os = "windows")]
+    pub fn attach_native_tcp(
+        &mut self,
+        peer: NodeId,
+        socket: usize,
+        address: SocketAddr,
+        mut transport: crate::stream::NativeTcpFrames,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.native_operation(move |node| {
+            node.check_native()?;
+            let permit = node
+                .native_io
+                .native
+                .as_ref()
+                .ok_or(Error::Invalid("TCP_NATIVE_CONTEXT_REQUIRED"))?;
+            if !permit.shares_state(transport.permit()) {
+                return Err(Error::Invalid("TCP_NATIVE_CAPABILITY_MISMATCH"));
+            }
+            node.trust.member(&node.id())?;
+            node.trust.member(&peer)?;
+            let policy = permit.policy();
+            policy.check_identity(peer)?;
+            policy.check_peer(bee_core::native::Protocol::Udp, peer, address)?;
+            if !node
+                .transports
+                .neighbors
+                .get(&peer)
+                .is_some_and(|neighbor| neighbor.configured.contains(&address))
+            {
+                return Err(Error::Invalid("TCP_BOOTSTRAP_MISMATCH"));
+            }
+            let udp = node
+                .transports
+                .sockets
+                .get(socket)
+                .ok_or(Error::Invalid("TCP_BOOTSTRAP_MISMATCH"))?;
+            let local = transport.local_addr()?;
+            let remote = transport.peer_addr()?;
+            transport.check_udp(udp)?;
+            if udp.local_addr()?.is_ipv6() != local.is_ipv6()
+                || address.is_ipv6() != remote.is_ipv6()
+                || local.is_ipv6() != remote.is_ipv6()
+            {
+                return Err(Error::Invalid("TCP_NATIVE_TUPLE_MISMATCH"));
+            }
+            match transport.expected_peer() {
+                Some(expected) if expected == peer => {
+                    policy.check_peer(bee_core::native::Protocol::Tcp, peer, remote)?
+                }
+                Some(_) => return Err(Error::Invalid("TCP_PEER_MISMATCH")),
+                None => {
+                    policy.check_accept(bee_core::native::Protocol::Tcp, local, remote)?;
+                }
+            }
+            let ceiling =
+                (node.limits.neighbors * 2).min(usize::from(policy.limits().max_connections));
+            if !node.transports.tcp.contains_key(&(socket, address))
+                && node.transports.tcp.len() >= ceiling
             {
                 return Err(Error::Invalid("TCP_RESOURCE_LIMITED"));
             }

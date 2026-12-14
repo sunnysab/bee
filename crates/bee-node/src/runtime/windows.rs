@@ -88,9 +88,8 @@ impl Drop for Registration {
 
 /// Owns a socket and lazily starts a cancellable readiness waiter.
 pub struct Io<T: Socket> {
-    inner: T,
+    inner: Arc<T>,
     generation: u64,
-    #[cfg(all(feature = "connectivity-dht", feature = "connectivity-mapping"))]
     lifetime: Arc<()>,
     registration: Option<Registration>,
 }
@@ -111,9 +110,8 @@ impl<T: Socket> Io<T> {
         let generation = NEXT.fetch_add(1, Ordering::Relaxed);
         assert!(generation != u64::MAX, "descriptor generation exhausted");
         Self {
-            inner,
+            inner: Arc::new(inner),
             generation,
-            #[cfg(all(feature = "connectivity-dht", feature = "connectivity-mapping"))]
             lifetime: Arc::new(()),
             registration: None,
         }
@@ -121,9 +119,11 @@ impl<T: Socket> Io<T> {
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
-    #[cfg(all(feature = "connectivity-dht", feature = "connectivity-mapping"))]
     pub(crate) fn lifetime(&self) -> std::sync::Weak<()> {
         Arc::downgrade(&self.lifetime)
+    }
+    pub(crate) fn weak_socket(&self) -> std::sync::Weak<T> {
+        Arc::downgrade(&self.inner)
     }
 
     fn register(&mut self) -> io::Result<&Registration> {
@@ -294,7 +294,7 @@ where
         self.try_io(Interest::WRITABLE, |mut socket| socket.write(bytes))
     }
     fn flush(&mut self) -> io::Result<()> {
-        (&self.inner).flush()
+        (&*self.inner).flush()
     }
 }
 

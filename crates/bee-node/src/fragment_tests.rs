@@ -216,7 +216,7 @@ fn an_inflight_fragment_group_survives_authenticated_tuple_migration_and_epoch_r
     let socket = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     socket.set_nonblocking(true).unwrap();
     let new_address = socket.local_addr().unwrap();
-    nodes[0].transports.sockets[0] = socket.into();
+    nodes[0].replace_direct_socket(0, socket.into()).unwrap();
     // This is a controlled real source-tuple change, not a new claim of a real NAT topology.
     let trigger = nodes[0].send_packet(p, &packet, 8, None, 1000).unwrap();
     assert_eq!(DataHeader::decode(&trigger[0]).unwrap().counter, 2);

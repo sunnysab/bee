@@ -299,7 +299,15 @@ impl Node {
                 return Err(self.session_failure(failure));
             }
         };
-        if let Err(error) = self.transmit(&packet, now) {
+        #[cfg(all(test, target_os = "windows"))]
+        let sent = crate::native_io::windows_tests::fail_once(
+            self.id(),
+            crate::native_io::windows_tests::Fault::BeforeReply,
+        )
+        .and_then(|()| self.transmit(&packet, now));
+        #[cfg(not(all(test, target_os = "windows")))]
+        let sent = self.transmit(&packet, now);
+        if let Err(error) = sent {
             let message = packet.bytes[9..25].try_into().expect("signed header");
             let failure = self
                 .session_engine

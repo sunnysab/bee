@@ -101,6 +101,23 @@ impl Node {
         {
             return std::task::Poll::Ready(Err(error));
         }
+        #[cfg(target_os = "windows")]
+        match self.native_io.poll_interface_ready(cx) {
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(error)) => return std::task::Poll::Ready(Err(error.into())),
+            std::task::Poll::Ready(Ok(())) => {}
+        }
+        #[cfg(target_os = "windows")]
+        if let Err(error) = self
+            .native_io
+            .upgrade_direct_interfaces(&mut self.transports)
+        {
+            if crate::permit::interface::is_snapshot_unavailable(&error) {
+                return crate::permit::interface::wait_snapshot_update(cx)
+                    .map(|result| result.map_err(Into::into));
+            }
+            return std::task::Poll::Ready(Err(error));
+        }
         let mut readiness = runtime::Readiness::default();
         #[cfg(target_os = "linux")]
         if let Some(plane) = &mut self.service_plane {
@@ -160,7 +177,16 @@ impl Node {
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
     pub fn poll(&mut self, wall: u64, now: u64) -> Result<()> {
         self.poll_with_buffer(wall, now, &mut [[0; 65536]])?;
-        self.poll_publications(wall, now)
+        let result = self.poll_publications(wall, now);
+        #[cfg(target_os = "windows")]
+        let result = result.map_err(|error| {
+            if crate::permit::interface::is_snapshot_unavailable(&error) {
+                Error::Invalid("NATIVE_RESULT_UNCERTAIN")
+            } else {
+                error
+            }
+        });
+        result
     }
 
     pub(crate) fn poll_with_buffer(
@@ -294,6 +320,8 @@ impl Node {
                         }
                     }
                 }
+                #[cfg(target_os = "windows")]
+                Err(error) if crate::stream::is_interface_unavailable(&error) => {}
                 Err(_) => {
                     self.withdraw_endpoint(
                         owner,
@@ -344,11 +372,18 @@ impl Node {
                     #[cfg(not(target_os = "linux"))]
                     unreachable!()
                 } else {
-                    self.recv_udp_checked(socket_index, &mut buffers[0])
-                        .map(|v| {
-                            received[0] = v;
-                            1
-                        })
+                    #[cfg(all(test, target_os = "windows"))]
+                    let receive = crate::native_io::windows_tests::fail_once(
+                        self.id(),
+                        crate::native_io::windows_tests::Fault::BeforeReceive,
+                    )
+                    .and_then(|()| self.recv_udp_checked(socket_index, &mut buffers[0]));
+                    #[cfg(not(all(test, target_os = "windows")))]
+                    let receive = self.recv_udp_checked(socket_index, &mut buffers[0]);
+                    receive.map(|v| {
+                        received[0] = v;
+                        1
+                    })
                 };
                 let count = match result {
                     Ok(0) => break,
@@ -421,6 +456,12 @@ impl Node {
                             check,
                         ),
                     ) {
+                        #[cfg(target_os = "windows")]
+                        let error = if crate::permit::interface::is_snapshot_unavailable(&error) {
+                            Error::Invalid("NATIVE_RESULT_UNCERTAIN")
+                        } else {
+                            error
+                        };
                         self.record_drop(error);
                     }
                 }
@@ -456,6 +497,11 @@ impl Node {
 
     // 成员守护进程在本批 TUN 收发后再做周期发布，避免数据包等待拓扑通告签名。
     pub(crate) fn poll_publications(&mut self, wall: u64, now: u64) -> Result<()> {
+        #[cfg(all(test, target_os = "windows"))]
+        crate::native_io::windows_tests::fail_once(
+            self.id(),
+            crate::native_io::windows_tests::Fault::BeforePublications,
+        )?;
         self.native_operation(|node| {
             #[cfg(target_os = "linux")]
             if let Err(error) = node.autonomy_tick(wall, now) {

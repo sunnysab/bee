@@ -88,6 +88,38 @@ impl Node {
             Option<bee_core::session::CheckedFrame>,
         ),
     ) -> Result<()> {
+        #[cfg(all(test, target_os = "windows"))]
+        crate::native_io::windows_tests::fail_once(
+            self.id(),
+            crate::native_io::windows_tests::Fault::BeforeDispatch,
+        )?;
+        #[cfg(target_os = "windows")]
+        self.check_native_sockets()?;
+        let result = self.datagram_checked_active(socket_index, address, bytes, wall, now, context);
+        #[cfg(target_os = "windows")]
+        let result = result.map_err(|error| {
+            if crate::permit::interface::is_snapshot_unavailable(&error) {
+                Error::Invalid("NATIVE_RESULT_UNCERTAIN")
+            } else {
+                error
+            }
+        });
+        result
+    }
+
+    fn datagram_checked_active(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &mut [u8],
+        wall: u64,
+        now: u64,
+        context: (
+            bool,
+            Option<TransportKind>,
+            Option<bee_core::session::CheckedFrame>,
+        ),
+    ) -> Result<()> {
         let (require_hop_auth, transport, checked) = context;
         let udp_arrival = matches!(transport, Some(TransportKind::Udp4 | TransportKind::Udp6));
         self.check_native()?;

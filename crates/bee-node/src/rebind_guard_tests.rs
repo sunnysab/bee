@@ -8,7 +8,9 @@ fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
     let route = experiment::path(&mut nodes, &[0, 1], 0).unwrap();
     let replacement = UdpSocket::bind("127.0.0.1:0").unwrap();
     replacement.set_nonblocking(true).unwrap();
-    let _old = std::mem::replace(&mut nodes[0].transports.sockets[0], replacement.into());
+    let _old = nodes[0]
+        .replace_direct_socket(0, replacement.into())
+        .unwrap();
     let address = nodes[0].addresses().unwrap()[0];
     nodes[0]
         .send_ip(route, &experiment::ipv4(&[1; 880]), 8, None, 1000)

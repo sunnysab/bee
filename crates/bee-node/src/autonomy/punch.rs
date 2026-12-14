@@ -589,7 +589,9 @@ impl Node {
             add(next);
         }
         for next in enrollment.autonomy.seeds.keys().copied() {
-            if next != peer && live.contains(&next) && self.trust.member(&next).is_ok_and(|m| m.relay)
+            if next != peer
+                && live.contains(&next)
+                && self.trust.member(&next).is_ok_and(|m| m.relay)
             {
                 add(next);
             }

@@ -489,6 +489,13 @@ pub fn lab_pair(now: u64) -> io::Result<(TcpFrames, TcpFrames)> {
     ))
 }
 
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::{NativeTcpFrames, NativeTcpIo, NativeTcpListener};
+#[cfg(target_os = "windows")]
+pub(crate) use windows::{is_interface_unavailable, native_client, native_listener};
+
 #[cfg(target_os = "linux")]
 pub(crate) use native_tcp::native_client_until;
 #[cfg(target_os = "linux")]
