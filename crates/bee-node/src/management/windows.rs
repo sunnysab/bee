@@ -1,6 +1,9 @@
 //! Windows 治理快照及 IPAM 状态的持久化初始化。
 #[path = "ipam_store.rs"]
 mod ipam_store;
+#[path = "mode.rs"]
+#[allow(dead_code)]
+pub(crate) mod mode;
 #[path = "store.rs"]
 pub mod store;
 

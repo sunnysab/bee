@@ -18,19 +18,19 @@ use std::{
 
 const MAGIC: &[u8; 4] = b"SEQJ";
 const SERVICE_SCHEMA: u16 = 1;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const MEMBER_SCHEMA: u16 = 3;
 const PREFIX: usize = 4 + 2 + 32 + 32;
 const SLOT: usize = 48;
 #[cfg(test)]
 const LENGTH: usize = PREFIX + 2 * SLOT;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const MAX_STATE_PATH: usize = 4096;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const MEMBER_CONTEXT: usize = 32 + 8 + 16 + 2;
 const MAX_RESERVATION: u64 = 65_536;
 const DOMAIN: &[u8] = b"mesh-sequence-journal-v1\0";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const MEMBER_DOMAIN: &[u8] = b"mesh-sequence-journal-v3\0";
 
 pub struct Journal {
@@ -51,15 +51,14 @@ fn slot(prefix: &[u8], generation: u64, next: u64) -> [u8; SLOT] {
     bytes[..8].copy_from_slice(&generation.to_be_bytes());
     bytes[8..16].copy_from_slice(&next.to_be_bytes());
     let mut hash = Sha256::new();
-    // 成员日志（v3）只在 Linux 存在：它的前缀绑定治理状态文件，而治理面是 Linux 的。
-    // Android 的日志只有服务 schema，走同一个 `DOMAIN`。
-    #[cfg(target_os = "linux")]
+    // 成员日志的前缀绑定治理状态文件；Android 只使用服务 schema。
+    #[cfg(any(target_os = "linux", windows))]
     let domain = if prefix[4..6] == MEMBER_SCHEMA.to_be_bytes() {
         MEMBER_DOMAIN
     } else {
         DOMAIN
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let domain = {
         let _ = prefix;
         DOMAIN
@@ -98,9 +97,9 @@ impl Journal {
 
     /// Member journals bind every sequence reservation to one immutable governance context.
     ///
-    /// 治理上下文只在 Linux 存在；Android 的成员日志没有可绑定的治理状态，因此这个入口
-    /// 不存在，而不是伪造一个「空治理」的等价物。
-    #[cfg(target_os = "linux")]
+    /// Android 的成员日志没有可绑定的治理状态。
+    #[cfg(any(target_os = "linux", windows))]
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn open_member(
         path: &Path,
         network: NetworkId,
@@ -116,37 +115,52 @@ impl Journal {
         network: NetworkId,
         owner: NodeId,
         allow_create: bool,
-        #[cfg(target_os = "linux")] management: Option<&crate::management::Config>,
-        #[cfg(not(target_os = "linux"))] management: Option<&std::convert::Infallible>,
+        #[cfg(any(target_os = "linux", windows))] management: Option<&crate::management::Config>,
+        #[cfg(not(any(target_os = "linux", windows)))] management: Option<
+            &std::convert::Infallible,
+        >,
     ) -> Result<Self> {
         if network == [0; 32] || owner == [0; 32] {
             return Err(Error::Invalid("BAD_SEQUENCE_CONTEXT"));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let member = management.is_some();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let member = {
             let _ = management;
             false
         };
         let mut expected = Vec::with_capacity(PREFIX);
         expected.extend_from_slice(MAGIC);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let schema = if member {
             MEMBER_SCHEMA
         } else {
             SERVICE_SCHEMA
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let schema = SERVICE_SCHEMA;
         expected.extend_from_slice(&schema.to_be_bytes());
         expected.extend_from_slice(&network);
         expected.extend_from_slice(&owner);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(config) = management {
             let config = crate::management::mode::normalize(config)?;
-            use std::os::unix::ffi::OsStrExt;
-            let path = config.state_file.as_os_str().as_bytes();
+            #[cfg(unix)]
+            let path = {
+                use std::os::unix::ffi::OsStrExt;
+                config.state_file.as_os_str().as_bytes().to_vec()
+            };
+            #[cfg(windows)]
+            let path: Vec<u8> = {
+                use std::os::windows::ffi::OsStrExt;
+                config
+                    .state_file
+                    .as_os_str()
+                    .encode_wide()
+                    .flat_map(u16::to_le_bytes)
+                    .collect()
+            };
             if path.len() > MAX_STATE_PATH {
                 return Err(Error::Invalid("MANAGEMENT_BINDING_INVALID"));
             }
@@ -155,7 +169,7 @@ impl Journal {
             expected.extend_from_slice(&config.epoch.to_be_bytes());
             expected.extend_from_slice(&config.realm);
             expected.extend_from_slice(&(path.len() as u16).to_be_bytes());
-            expected.extend_from_slice(path);
+            expected.extend_from_slice(&path);
         }
         #[cfg(unix)]
         let options = || {
@@ -384,6 +398,41 @@ mod windows_tests {
         fs,
         io::{Seek, SeekFrom, Write},
     };
+
+    #[test]
+    fn member_journal_binds_governance_context() {
+        let nonce = u64::from_be_bytes(bee_core::random().unwrap());
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("bee-member-journal-{nonce:x}"));
+        let protected = ProtectedDir::create(&dir).unwrap();
+        let path = dir.join("sequence");
+        let config = crate::management::Config {
+            state_file: dir.join("management.state"),
+            governance_public: [3; 32],
+            epoch: 1,
+            realm: [4; 16],
+            initialize: false,
+        };
+        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], true, &config).unwrap();
+        assert_eq!(journal.reserve(10).unwrap(), 1..11);
+        drop(journal);
+        let mut journal = Journal::open_member(&path, [1; 32], [2; 32], false, &config).unwrap();
+        assert_eq!(journal.reserve(1).unwrap(), 11..12);
+        drop(journal);
+        let mut changed = config.clone();
+        changed.epoch += 1;
+        assert!(matches!(
+            Journal::open_member(&path, [1; 32], [2; 32], false, &changed),
+            Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
+        ));
+        assert!(matches!(
+            Journal::open(&path, [1; 32], [2; 32]),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_FORMAT_INCOMPATIBLE"))
+        ));
+        drop(protected);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn protected_journal_reopens_and_rejects_torn_state() {
