@@ -165,6 +165,7 @@ impl AccessGate {
         let (hops, path_policy) = path;
         trust.member(&ingress)?;
         trust.member(&local)?;
+        self.check_management_available()?;
         #[cfg(target_os = "linux")]
         self.check_member_lease(enrollment, local, ingress, now, false)?;
         path_policy?;
