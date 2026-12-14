@@ -6,6 +6,7 @@
 #include "datapath.h"
 #include "netlink.h"
 #include "lease.h"
+#include "socket.h"
 
 struct bee_dco_stats bee_stats;
 
@@ -13,6 +14,8 @@ netdev_tx_t bee_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct bee_dco_hdr *hdr;
 	struct iphdr ipbuf, *ip;
+	__be32 addr;
+	__be16 port;
 	u32 peer_id;
 	unsigned int len = skb->len;
 
@@ -27,7 +30,13 @@ netdev_tx_t bee_xmit(struct sk_buff *skb, struct net_device *dev)
 		atomic64_inc(&bee_stats.tx_no_route);
 		goto out;
 	}
-	if (len > U16_MAX || skb_cow_head(skb, sizeof(*hdr))) {
+	if (!bee_peer_endpoint(peer_id, &addr, &port)) {
+		atomic64_inc(&bee_stats.tx_udp_errors);
+		goto out;
+	}
+	if (len > U16_MAX || skb_is_gso(skb) ||
+	    (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb)) ||
+	    skb_cow_head(skb, sizeof(*hdr))) {
 		atomic64_inc(&bee_stats.tx_errors);
 		goto out;
 	}
@@ -37,7 +46,11 @@ netdev_tx_t bee_xmit(struct sk_buff *skb, struct net_device *dev)
 	hdr->len = htons(len);
 	atomic64_inc(&bee_stats.tx_encapsulated);
 	atomic64_add(len, &bee_stats.tx_bytes);
-	netdev_dbg(dev, "peer_id=%u inner_len=%u\n", peer_id, len);
+	if (bee_dco_udp_send(skb, dev, addr, port))
+		atomic64_inc(&bee_stats.tx_udp_errors);
+	else
+		atomic64_inc(&bee_stats.tx_udp_sent);
+	return NETDEV_TX_OK;
 out:
 	kfree_skb(skb);
 	return NETDEV_TX_OK;

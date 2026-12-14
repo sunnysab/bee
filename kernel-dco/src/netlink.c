@@ -4,6 +4,7 @@
 #include <linux/mutex.h>
 #include <linux/rculist.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <net/genetlink.h>
 
 #include "datapath.h"
@@ -11,7 +12,7 @@
 #include "socket.h"
 #include "lease.h"
 
-/* 扩展编号保留既有 Netlink 接口的编号。 */
+/* 扩展编号保留既有 Netislink 接口的编号。 */
 enum {
 	BEE_DCO_CMD_SELFTEST_RX = BEE_DCO_CMD_STATE_GET + 1,
 	BEE_DCO_CMD_SOCKET_SET,
@@ -31,7 +32,10 @@ enum {
 	BEE_DCO_A_LEASE_REMAINING_MS,
 	BEE_DCO_A_LEASE_EXPIRATIONS,
 	BEE_DCO_A_TX_LEASE_EXPIRED,
-	BEE_DCO_A_EXT_MAX = BEE_DCO_A_TX_LEASE_EXPIRED,
+	BEE_DCO_A_TX_UDP_SENT,
+	BEE_DCO_A_TX_UDP_ERRORS,
+	BEE_DCO_A_RX_BAD_SOURCE,
+	BEE_DCO_A_EXT_MAX = BEE_DCO_A_RX_BAD_SOURCE,
 };
 
 struct bee_peer {
@@ -55,6 +59,7 @@ struct bee_route {
 static LIST_HEAD(peers);
 static LIST_HEAD(routes);
 static DEFINE_MUTEX(config_lock);
+static DEFINE_SPINLOCK(endpoint_lock);
 
 static const struct nla_policy endpoint_policy[BEE_DCO_ENDPOINT_A_MAX + 1] = {
 	[BEE_DCO_ENDPOINT_A_IPV4] = { .type = NLA_U32 },
@@ -105,6 +110,28 @@ bool bee_peer_enabled(u32 id)
 	}
 	rcu_read_unlock();
 	return enabled;
+}
+
+bool bee_peer_endpoint(u32 id, __be32 *addr, __be16 *port)
+{
+	struct bee_peer *peer;
+	bool found = false;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(peer, &peers, list) {
+		if (peer->id != id)
+			continue;
+		spin_lock_bh(&endpoint_lock);
+		if (READ_ONCE(peer->enabled) && peer->ipv4 && peer->port) {
+			*addr = htonl(peer->ipv4);
+			*port = htons(peer->port);
+			found = true;
+		}
+		spin_unlock_bh(&endpoint_lock);
+		break;
+	}
+	rcu_read_unlock();
+	return found;
 }
 
 static struct bee_route *find_route(u32 addr, u8 prefixlen)
@@ -232,8 +259,10 @@ static int bee_peer_update(struct sk_buff *skb, struct genl_info *info)
 	mutex_lock(&config_lock);
 	peer = find_peer(nla_get_u32(info->attrs[BEE_DCO_A_PEER_ID]));
 	if (peer && endpoint) {
+		spin_lock_bh(&endpoint_lock);
 		peer->ipv4 = nla_get_u32(tb[BEE_DCO_ENDPOINT_A_IPV4]);
 		peer->port = nla_get_u16(tb[BEE_DCO_ENDPOINT_A_PORT]);
+		spin_unlock_bh(&endpoint_lock);
 	} else if (peer) {
 		WRITE_ONCE(peer->enabled, nla_get_u8(info->attrs[BEE_DCO_A_ENABLED]));
 	}
@@ -333,7 +362,7 @@ static int bee_state_get(struct sk_buff *skb, struct genl_info *info)
 		route_count++;
 	mutex_unlock(&config_lock);
 	reply = genlmsg_new(2 * nla_total_size(sizeof(u32)) +
-			    10 * nla_total_size_64bit(sizeof(u64)), GFP_KERNEL);
+			    13 * nla_total_size_64bit(sizeof(u64)), GFP_KERNEL);
 	if (!reply)
 		return -ENOMEM;
 	hdr = genlmsg_put_reply(reply, info, &bee_dco_family, 0,
@@ -359,7 +388,13 @@ static int bee_state_get(struct sk_buff *skb, struct genl_info *info)
 	    nla_put_u64_64bit(reply, BEE_DCO_A_RX_NO_PEER,
 			      atomic64_read(&bee_stats.rx_no_peer), BEE_DCO_A_PAD) ||
 	    nla_put_u64_64bit(reply, BEE_DCO_A_RX_ERRORS,
-			      atomic64_read(&bee_stats.rx_errors), BEE_DCO_A_PAD)) {
+			      atomic64_read(&bee_stats.rx_errors), BEE_DCO_A_PAD) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_UDP_SENT,
+			      atomic64_read(&bee_stats.tx_udp_sent), BEE_DCO_A_PAD) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_UDP_ERRORS,
+			      atomic64_read(&bee_stats.tx_udp_errors), BEE_DCO_A_PAD) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_RX_BAD_SOURCE,
+			      atomic64_read(&bee_stats.rx_bad_source), BEE_DCO_A_PAD)) {
 		nlmsg_free(reply);
 		return -EMSGSIZE;
 	}

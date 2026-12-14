@@ -19,10 +19,13 @@ struct bee_dco_stats {
 	atomic64_t tx_no_route;
 	atomic64_t tx_errors;
 	atomic64_t tx_bytes;
+	atomic64_t tx_udp_sent;
+	atomic64_t tx_udp_errors;
 	atomic64_t rx_packets;
 	atomic64_t rx_bytes;
 	atomic64_t rx_no_peer;
 	atomic64_t rx_errors;
+	atomic64_t rx_bad_source;
 };
 
 extern struct bee_dco_stats bee_stats;
