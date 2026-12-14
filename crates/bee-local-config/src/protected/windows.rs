@@ -1,0 +1,680 @@
+//! Windows 受保护文件读取：固定每个路径组件，并检查打开对象的所有者和 DACL。
+use super::ConfigError;
+use std::{
+    ffi::OsStr,
+    fs::{File, OpenOptions},
+    io::{self, Read},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::{AsRawHandle, FromRawHandle},
+    },
+    path::{Component, Path, PathBuf, Prefix},
+};
+use windows::{
+    Wdk::{
+        Foundation::OBJECT_ATTRIBUTES,
+        Storage::FileSystem::{
+            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+        },
+    },
+    Win32::{
+        Foundation::{
+            HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+        },
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE,
+            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
+            GetVolumeInformationByHandleW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            MoveFileExW, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_NT,
+        },
+        System::IO::IO_STATUS_BLOCK,
+    },
+    core::{PCWSTR, PWSTR},
+};
+
+mod acl;
+use acl::{Descriptor, Scope, User, creation_descriptor, safe_acl, system_error};
+
+fn valid_component(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    if name
+        .chars()
+        .any(|c| r#"\/:*?"<>|"#.contains(c) || c.is_control())
+        || name.is_empty()
+        || name.ends_with(['.', ' '])
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    let stem = stem.to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM¹"
+            | "COM²"
+            | "COM³"
+            | "LPT¹"
+            | "LPT²"
+            | "LPT³"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn local_volume_name(target: &str) -> bool {
+    const PREFIX: &str = r"\Device\HarddiskVolume";
+    target
+        .get(..PREFIX.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(PREFIX))
+        && target
+            .get(PREFIX.len()..)
+            .is_some_and(|tail| !tail.is_empty() && tail.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// 在打开路径前解析盘符，只接受物理本地卷设备名。
+fn physical_volume_name(drive: &OsStr) -> io::Result<String> {
+    let mut drive: Vec<u16> = drive.encode_wide().collect();
+    drive.push(0);
+    let mut target = [0u16; 1024];
+    // SAFETY: drive 以 NUL 结尾；target 为可写的 UTF-16 缓冲区。
+    let count = unsafe { QueryDosDeviceW(PCWSTR(drive.as_ptr()), Some(&mut target)) };
+    if count == 0 || count as usize > target.len() {
+        return Err(io::Error::last_os_error());
+    }
+    let end = target[..count as usize]
+        .iter()
+        .position(|&c| c == 0)
+        .ok_or_else(|| io::Error::other("invalid DOS device name"))?;
+    let target = String::from_utf16(&target[..end])
+        .map_err(|_| io::Error::other("invalid DOS device name"))?;
+    if !local_volume_name(&target) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsupported volume mapping",
+        ));
+    }
+    Ok(target)
+}
+
+/// 对已经打开的物理卷根复核句柄指向的设备。
+fn check_local_volume(target: &str, root: &File) -> io::Result<()> {
+    let mut actual = [0u16; 1024];
+    // VOLUME_NAME_NT 返回打开句柄实际指向的 NT 设备路径。
+    // SAFETY: root 是有效句柄，actual 的大小单位为 UTF-16 码元。
+    let count = unsafe {
+        GetFinalPathNameByHandleW(HANDLE(root.as_raw_handle()), &mut actual, VOLUME_NAME_NT)
+    };
+    if count == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if count as usize >= actual.len() {
+        return Err(io::Error::other("volume path too long"));
+    }
+    let actual = String::from_utf16(&actual[..count as usize])
+        .map_err(|_| io::Error::other("invalid volume path"))?;
+    if !actual.trim_end_matches('\\').eq_ignore_ascii_case(target) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "volume root changed",
+        ));
+    }
+    Ok(())
+}
+
+/// 相对已打开的目录句柄打开单个组件；调用者仍须验证所有者及 DACL。
+fn open_component(directory: &File, component: &OsStr, is_directory: bool) -> io::Result<File> {
+    open_component_with(directory, component, is_directory, false, false, None)
+}
+
+fn open_component_with(
+    directory: &File,
+    component: &OsStr,
+    is_directory: bool,
+    writable: bool,
+    share_delete: bool,
+    create: Option<&Descriptor>,
+) -> io::Result<File> {
+    if is_directory && (writable || share_delete) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid directory flags",
+        ));
+    }
+    if !valid_component(component) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid path component",
+        ));
+    }
+    let mut wide: Vec<u16> = component.encode_wide().collect();
+    if wide.is_empty()
+        || wide.len() > u16::MAX as usize / 2
+        || wide.iter().any(|&c| matches!(c, 0 | 47 | 58 | 92))
+        || wide == [46]
+        || wide == [46, 46]
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid path component",
+        ));
+    }
+    let length = (wide.len() * 2) as u16;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: PWSTR(wide.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: HANDLE(directory.as_raw_handle()),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityDescriptor: create.map_or(std::ptr::null(), |sd| sd.0.0.cast()),
+        ..Default::default()
+    };
+    let mut status_block = IO_STATUS_BLOCK::default();
+    let mut handle = HANDLE::default();
+    let access = READ_CONTROL
+        | SYNCHRONIZE
+        | FILE_READ_ATTRIBUTES
+        | FILE_READ_DATA
+        | if writable {
+            FILE_GENERIC_WRITE
+        } else {
+            Default::default()
+        };
+    let sharing = FILE_SHARE_READ
+        | if is_directory {
+            FILE_SHARE_WRITE
+        } else {
+            Default::default()
+        }
+        | if share_delete {
+            FILE_SHARE_DELETE
+        } else {
+            Default::default()
+        };
+    let disposition = if create.is_some() {
+        FILE_CREATE
+    } else {
+        FILE_OPEN
+    };
+    let kind = if is_directory {
+        FILE_DIRECTORY_FILE
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    };
+    // SAFETY: 根句柄在调用期间保持存活；结构和计数字符串指向有效栈对象。
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut status_block,
+            None,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            sharing,
+            disposition,
+            kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            None,
+            0,
+        )
+    };
+    if status.0 < 0 {
+        // SAFETY: RtlNtStatusToDosError 接受任意 NTSTATUS。
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    if handle.0.is_null() {
+        return Err(io::Error::other("missing opened file handle"));
+    }
+    // SAFETY: NtCreateFile 成功返回由调用方拥有的文件句柄。
+    let file = unsafe { File::from_raw_handle(handle.0) };
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reparse point",
+        ));
+    }
+    Ok(file)
+}
+
+/// 持有已核验的本地卷根及每一级目录句柄，阻止目录在使用期间被替换。
+pub struct ProtectedDir {
+    path: PathBuf,
+    pinned: Vec<File>,
+    user: User,
+}
+
+impl ProtectedDir {
+    /// 固定本地 NTFS 上的专用目录与全部祖先。
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Self::walk(path, false)
+    }
+
+    /// 以私有 DACL 新建专用目录。拒绝采用或修改同名的既有目录。
+    pub fn create(path: &Path) -> io::Result<Self> {
+        Self::walk(path, true)
+    }
+
+    fn walk(path: &Path, create: bool) -> io::Result<Self> {
+        let bad_path =
+            || io::Error::new(io::ErrorKind::InvalidInput, "invalid local state directory");
+        let mut components = path.components();
+        let Some(Component::Prefix(prefix)) = components.next() else {
+            return Err(bad_path());
+        };
+        if !matches!(prefix.kind(), Prefix::Disk(_))
+            || !matches!(components.next(), Some(Component::RootDir))
+        {
+            return Err(bad_path());
+        }
+        let names = components
+            .map(|part| match part {
+                Component::Normal(name) if valid_component(name) => Ok(name),
+                _ => Err(bad_path()),
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        if names.is_empty() {
+            return Err(bad_path());
+        }
+        let user = User::current()?;
+        let volume = physical_volume_name(prefix.as_os_str())?;
+        let mut physical_path = PathBuf::from(format!(r"\\?\GLOBALROOT{}\", volume));
+        let root = OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&physical_path)?;
+        check_local_volume(&volume, &root)?;
+        let mut fs_name = [0u16; 16];
+        // SAFETY: 根句柄有效，输出缓冲区按 UTF-16 码元计数。
+        unsafe {
+            GetVolumeInformationByHandleW(
+                HANDLE(root.as_raw_handle()),
+                None,
+                None,
+                None,
+                None,
+                Some(&mut fs_name),
+            )
+        }
+        .map_err(system_error)?;
+        if fs_name[..5] != [78, 84, 70, 83, 0] {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "state directory requires NTFS",
+            ));
+        }
+        check_object(&root, &user, true, Scope::Ancestor)?;
+        let mut pinned = vec![root];
+        for (index, name) in names.iter().enumerate() {
+            let leaf = index + 1 == names.len();
+            let parent = pinned.last().expect("root handle remains pinned");
+            let directory = if leaf && create {
+                let descriptor = creation_descriptor(&user)?;
+                open_component_with(parent, name, true, false, false, Some(&descriptor))?
+            } else {
+                open_component(parent, name, true)?
+            };
+            check_object(
+                &directory,
+                &user,
+                true,
+                if leaf {
+                    Scope::Private
+                } else {
+                    Scope::Ancestor
+                },
+            )?;
+            pinned.push(directory);
+            physical_path.push(name);
+        }
+        Ok(Self {
+            path: physical_path,
+            pinned,
+            user,
+        })
+    }
+
+    fn parent(&self) -> &File {
+        self.pinned.last().expect("root handle remains pinned")
+    }
+
+    /// 打开目录内的私有常规文件；文件名只允许一个路径组件。
+    pub fn open_file(&self, name: &OsStr, writable: bool) -> io::Result<File> {
+        let file = open_component_with(self.parent(), name, false, writable, false, None)?;
+        check_object(&file, &self.user, false, Scope::Private)?;
+        Ok(file)
+    }
+
+    /// 以私有 DACL 新建文件；既有文件保持原样。
+    pub fn create_file(&self, name: &OsStr) -> io::Result<File> {
+        let descriptor = creation_descriptor(&self.user)?;
+        let file = open_component_with(self.parent(), name, false, true, false, Some(&descriptor))?;
+        check_object(&file, &self.user, false, Scope::Private)?;
+        Ok(file)
+    }
+
+    /// 发布已写完的暂存文件。仅同目录重命名，不允许跨卷复制。
+    /// 文件内容先刷新；目录项的断电持久性不作 POSIX fsync 承诺。
+    pub fn publish(&self, staging: &OsStr, destination: &OsStr, replace: bool) -> io::Result<()> {
+        if !valid_component(destination) || !valid_component(staging) || staging == destination {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid publication filename",
+            ));
+        }
+        let existing =
+            match open_component_with(self.parent(), destination, false, false, true, None) {
+                Ok(_) if !replace => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "publication destination exists",
+                    ));
+                }
+                Ok(file) => {
+                    check_object(&file, &self.user, false, Scope::Private)?;
+                    Some(file)
+                }
+                Err(error) if !replace && error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+        let from = open_component_with(self.parent(), staging, false, true, true, None)?;
+        check_object(&from, &self.user, false, Scope::Private)?;
+        if let Some(existing) = &existing {
+            // 比对硬链接标识，拒绝重命名同一对象。
+            if file_id(existing)? == file_id(&from)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "publication source equals destination",
+                ));
+            }
+        }
+        from.sync_all()?;
+        // MoveFileExW 需要自己的打开方式。固定的祖先与私有 DACL 排除其他账户
+        // 改名，替换由调用方的独占状态锁串行化。
+        drop(from);
+        drop(existing);
+        // 使用绑定到物理卷的路径，目录句柄仍固定每一级，避免重新解析盘符。
+        let source: Vec<_> = self
+            .path
+            .join(staging)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let target: Vec<_> = self
+            .path
+            .join(destination)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        let flags = MOVEFILE_WRITE_THROUGH
+            | if replace {
+                MOVEFILE_REPLACE_EXISTING
+            } else {
+                Default::default()
+            };
+        // SAFETY: 两个路径以 NUL 结尾；源、目标（替换时）和所有祖先已由句柄核验。
+        unsafe { MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(target.as_ptr()), flags) }
+            .map_err(system_error)
+    }
+}
+
+fn file_id(file: &File) -> io::Result<u64> {
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: 文件句柄与输出指针均有效。
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information) }
+        .map_err(system_error)?;
+    if information.nNumberOfLinks != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected hard link",
+        ));
+    }
+    Ok((u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow))
+}
+
+fn check_object(file: &File, user: &User, directory: bool, scope: Scope) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    let attributes = metadata.file_attributes();
+    // SAFETY: file 持有有效文件句柄。
+    let disk_file = unsafe { GetFileType(HANDLE(file.as_raw_handle())) } == FILE_TYPE_DISK;
+    if !disk_file
+        || attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || (attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != directory
+        || !safe_acl(file, user, scope)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe protected object",
+        ));
+    }
+    if !directory {
+        file_id(file)?;
+    }
+    Ok(())
+}
+
+/// 只接受本地盘符绝对路径；不跟随重解析点并固定祖先目录直到读取结束。
+pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>, ConfigError> {
+    let parent = path
+        .parent()
+        .ok_or(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))?;
+    let name = path
+        .file_name()
+        .ok_or(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))?;
+    let directory = ProtectedDir::open(parent)?;
+    let mut file = directory.open_file(name, false)?;
+    if !file.metadata()?.is_file() || file.metadata()?.len() > max as u64 {
+        return Err(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"));
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take((max as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(ConfigError::Invalid("BAD_SERVICE_CONFIG_OR_COMMAND"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        io::Write,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
+            Self(
+                std::env::current_dir()
+                    .unwrap()
+                    .join(format!("bee-private-{}-{number}", std::process::id())),
+            )
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn private_state_directory_installs_acl_and_reopens() {
+        let temp = Temp::new();
+        let directory = ProtectedDir::create(&temp.0).unwrap();
+        let name = OsStr::new("state");
+        directory
+            .create_file(name)
+            .unwrap()
+            .write_all(b"state")
+            .unwrap();
+        assert!(ProtectedDir::create(&temp.0).is_err());
+        drop(directory);
+        assert_eq!(protected(&temp.0.join(name), 5).unwrap(), b"state");
+        assert!(protected(&temp.0.join(name), 4).is_err());
+        assert!(protected(&temp.0.join("state:stream"), 5).is_err());
+    }
+
+    #[test]
+    fn inherited_directory_and_file_are_not_adopted() {
+        let inherited = Temp::new();
+        fs::create_dir(&inherited.0).unwrap();
+        assert_eq!(
+            ProtectedDir::open(&inherited.0).err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let private = Temp::new();
+        let directory = ProtectedDir::create(&private.0).unwrap();
+        fs::write(private.0.join("plain"), b"untouched").unwrap();
+        assert!(directory.open_file(OsStr::new("plain"), false).is_err());
+        assert_eq!(fs::read(private.0.join("plain")).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn private_file_rejects_broad_access_even_with_inheritance_disabled() {
+        let temp = Temp::new();
+        let directory = ProtectedDir::create(&temp.0).unwrap();
+        let name = OsStr::new("public");
+        let permissions = acl::descriptor_from_sddl("D:P(A;;FA;;;WD)").unwrap();
+        drop(
+            open_component_with(
+                directory.parent(),
+                name,
+                false,
+                true,
+                false,
+                Some(&permissions),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            directory.open_file(name, false).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn junction_cannot_be_a_state_directory_or_ancestor() {
+        let temp = Temp::new();
+        let target = ProtectedDir::create(&temp.0).unwrap();
+        let link = Temp::new();
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&link.0)
+            .arg(&temp.0)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(ProtectedDir::open(&link.0).is_err());
+        assert!(ProtectedDir::create(&link.0.join("descendant")).is_err());
+        assert!(!temp.0.join("descendant").exists());
+        fs::remove_dir(&link.0).unwrap();
+        drop(target);
+    }
+
+    #[test]
+    fn concurrent_publications_keep_one_winner() {
+        let temp = Temp::new();
+        let directory = ProtectedDir::create(&temp.0).unwrap();
+        let target = OsStr::new("state");
+        let sync = std::sync::Barrier::new(2);
+        let winner = std::thread::scope(|scope| {
+            let jobs = ["one", "two"].map(|name| {
+                let directory = &directory;
+                let sync = &sync;
+                scope.spawn(move || {
+                    let staged = OsStr::new(name);
+                    directory
+                        .create_file(staged)
+                        .unwrap()
+                        .write_all(name.as_bytes())
+                        .unwrap();
+                    sync.wait();
+                    (name, directory.publish(staged, target, false))
+                })
+            });
+            let results = jobs.map(|job| job.join().unwrap());
+            assert_eq!(
+                results.iter().filter(|(_, result)| result.is_ok()).count(),
+                1
+            );
+            results
+                .into_iter()
+                .find(|(_, result)| result.is_ok())
+                .unwrap()
+                .0
+        });
+        assert_eq!(
+            protected(&temp.0.join(target), 3).unwrap(),
+            winner.as_bytes()
+        );
+    }
+
+    #[test]
+    fn publication_preserves_existing_target_until_replacement() {
+        let temp = Temp::new();
+        let directory = ProtectedDir::create(&temp.0).unwrap();
+        let next = OsStr::new("next");
+        let state = OsStr::new("state");
+        directory
+            .create_file(next)
+            .unwrap()
+            .write_all(b"old")
+            .unwrap();
+        directory.publish(next, state, false).unwrap();
+        directory
+            .create_file(next)
+            .unwrap()
+            .write_all(b"new")
+            .unwrap();
+        assert!(directory.publish(next, state, false).is_err());
+        assert_eq!(protected(&temp.0.join(state), 3).unwrap(), b"old");
+        directory.publish(next, state, true).unwrap();
+        drop(directory);
+        assert_eq!(protected(&temp.0.join(state), 3).unwrap(), b"new");
+        assert!(!temp.0.join(next).exists());
+    }
+}

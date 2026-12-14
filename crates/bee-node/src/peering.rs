@@ -17,18 +17,18 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs::File,
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 
-#[cfg(unix)]
 use bee_core::membership::TICKET_LEN;
+use std::{fmt::Write as _, io::Read};
 #[cfg(unix)]
 use std::{
-    fmt::Write as _,
     fs::{self, OpenOptions},
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Write},
     os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
 };
 
 #[cfg(target_os = "linux")]
@@ -52,7 +52,13 @@ pub(crate) struct ForwardingSession {
 const RETRY_MS: u64 = 500;
 const FRAME_BUDGET: u16 = DATA_FRAME_MIN as u16;
 
+#[cfg(windows)]
+mod windows_store;
+#[cfg(windows)]
+use windows_store::TicketStore;
+
 mod dynamic;
+#[cfg(target_os = "linux")]
 pub(crate) use dynamic::DYNAMIC_SESSION_LIMIT;
 use dynamic::DynamicLink;
 #[cfg(target_os = "linux")]
@@ -153,20 +159,17 @@ struct Peer {
     last_rejection: Option<&'static str>,
 }
 
+#[cfg(unix)]
 struct TicketStore {
     path: PathBuf,
     _lock: File,
     saved_revision: Option<u64>,
 }
 
+#[cfg(unix)]
 impl TicketStore {
-    #[cfg(unix)]
     fn open(directory: &Path, trust: &mut PeeringTrust) -> Result<Self> {
-        let mut name = format!("peering-{}-", u8::from(trust.initiates()));
-        for byte in trust.context().bytes().into_iter().chain(trust.authority()) {
-            write!(name, "{byte:02x}").expect("String writes cannot fail");
-        }
-        let path = directory.join(name).with_extension("ticket");
+        let path = directory.join(ticket_name(trust)).with_extension("ticket");
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
@@ -188,15 +191,7 @@ impl TicketStore {
                 if !file.metadata()?.is_file() {
                     return Err(Error::Invalid("BAD_PEERING_TICKET_STORE"));
                 }
-                let mut bytes = Vec::new();
-                file.take((TICKET_LEN + 1) as u64).read_to_end(&mut bytes)?;
-                let ticket = Ticket::decode(&bytes)?;
-                let revision = ticket.claims.revision;
-                // 较新的本地票据优先，磁盘票据仍须通过固定 authority 的签名校验。
-                match trust.observe_ticket(ticket) {
-                    Ok(()) | Err(Error::Invalid("PEERING_STALE_REVISION")) => Some(revision),
-                    Err(error) => return Err(error),
-                }
+                Some(load_ticket(file, trust)?)
             }
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
@@ -210,7 +205,6 @@ impl TicketStore {
         Ok(store)
     }
 
-    #[cfg(unix)]
     fn save(&mut self, trust: &PeeringTrust) -> Result<()> {
         let Some(ticket) = trust.known_ticket() else {
             return Ok(());
@@ -237,17 +231,25 @@ impl TicketStore {
         self.saved_revision = revision;
         Ok(())
     }
+}
 
-    // Windows 需要在受保护的目录中创建带 ACL 的文件，并验证现有对象。
-    // 未实现这些安全语义时，明确拒绝启用 peering 持久状态。
-    #[cfg(windows)]
-    fn open(_directory: &Path, _trust: &mut PeeringTrust) -> Result<Self> {
-        Err(Error::Invalid("PEERING_TICKET_STORE_UNSUPPORTED"))
+fn ticket_name(trust: &PeeringTrust) -> String {
+    let mut name = format!("peering-{}-", u8::from(trust.initiates()));
+    for byte in trust.context().bytes().into_iter().chain(trust.authority()) {
+        write!(name, "{byte:02x}").expect("String writes cannot fail");
     }
+    name
+}
 
-    #[cfg(windows)]
-    fn save(&mut self, _trust: &PeeringTrust) -> Result<()> {
-        Err(Error::Invalid("PEERING_TICKET_STORE_UNSUPPORTED"))
+fn load_ticket(file: File, trust: &mut PeeringTrust) -> Result<u64> {
+    let mut bytes = Vec::new();
+    file.take((TICKET_LEN + 1) as u64).read_to_end(&mut bytes)?;
+    let ticket = Ticket::decode(&bytes)?;
+    let revision = ticket.claims.revision;
+    // 较新的本地票据优先，磁盘票据仍须通过固定 authority 的签名校验。
+    match trust.observe_ticket(ticket) {
+        Ok(()) | Err(Error::Invalid("PEERING_STALE_REVISION")) => Ok(revision),
+        Err(error) => Err(error),
     }
 }
 
