@@ -8,7 +8,7 @@ use libfuzzer_sys::fuzz_target;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
 
-const NET: NetworkId = [1; 32];
+const NET: NetworkId = [1; 6];
 const PEER: NodeId = [2; 32];
 const EPOCH: EpochId = [3; 16];
 const P4: PathId = [4; 16];

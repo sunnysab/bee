@@ -10,7 +10,7 @@ const WALL: u64 = 1_700_000_000;
 
 // Verify the committed ACK once, not on every arbitrary input. Its signer is test-only.
 static TRUST: LazyLock<Trust> = LazyLock::new(|| {
-    let mut trust = Trust::new([0x11; 32]);
+    let mut trust = Trust::new([0x11; 6]);
     trust.add(
         [
             0x03, 0xa1, 0x07, 0xbf, 0xf3, 0xce, 0x10, 0xbe, 0x1d, 0x70, 0xdd, 0x18, 0xe7, 0x4b,

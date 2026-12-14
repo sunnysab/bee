@@ -8,7 +8,7 @@ use bee_core::{
 use libfuzzer_sys::fuzz_target;
 use std::sync::LazyLock;
 
-const NET: [u8; 32] = [7; 32];
+const NET: [u8; 6] = [7; 6];
 // RFC 8032 public verification key only; no private fixture material is used.
 const ROOT: [u8; 32] = [
     0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,

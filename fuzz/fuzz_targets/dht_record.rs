@@ -1,13 +1,13 @@
 #![no_main]
 //! Mainline KRPC responses (peer and node records included), the 20-byte lookup key and the frozen
-//! 100-byte `SECR` discovery record must never panic, hang or allocate without bound on bytes a
+//! 74-byte `SECR` discovery record must never panic, hang or allocate without bound on bytes a
 //! peer or a DHT node chooses.
 use bee_node::connectivity::fuzzing::{decode_discovery_record, derive_discovery_key};
 use libfuzzer_sys::fuzz_target;
 use mainline::{Id, Message};
 
-const NETWORK: [u8; 32] = [7; 32];
-const SECR: &[u8; 100] = include_bytes!("../corpus/dht_record/secr_record.bin");
+const NETWORK: [u8; 6] = [7; 6];
+const SECR: &[u8; 74] = include_bytes!("../corpus/dht_record/secr_record.bin");
 const KRPC_PING: &[u8] = include_bytes!("../corpus/dht_record/krpc_ping_response.bin");
 const KRPC_PEERS: &[u8] = include_bytes!("../corpus/dht_record/krpc_get_peers_response.bin");
 
@@ -21,7 +21,7 @@ fuzz_target!(|data: &[u8]| {
     secret[..known].copy_from_slice(&data[..known]);
     let _ = derive_discovery_key(&secret, NETWORK);
 
-    // The committed 100-byte record is a valid production `SECR` file for this network.
+    // The committed 74-byte record is a valid production `SECR` file for this network.
     decode_discovery_record(SECR, NETWORK).expect("SECR fixture decodes");
     let mut corrupt = *SECR;
     *corrupt.last_mut().unwrap() ^= 1;

@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 const PATH: [u8; 16] = [0x33; 16];
 static KEY: LazyLock<Arc<HopKey>> = LazyLock::new(|| {
     let (key, _) = derive(
-        [0x11; 32],
+        [0x11; 6],
         [0x22; 32],
         [0x33; 32],
         &[0xaa; 32],
