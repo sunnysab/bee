@@ -7,7 +7,7 @@ StartLimitIntervalSec=60s
 StartLimitBurst=3
 
 [Service]
-Type=exec
+Type=notify
 # 成员在当前网络命名空间中管理 TUN 与路由。
 User=bee
 ExecStart=/usr/local/libexec/bee/bee member run --mode host /etc/bee/member/member.toml

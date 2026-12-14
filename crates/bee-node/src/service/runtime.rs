@@ -53,6 +53,41 @@ pub(super) fn wall() -> Result<u64> {
 pub(super) fn emit(value: Value) -> Result<()> {
     super::output::emit(value)
 }
+
+pub(crate) fn startup_stage(stage: &'static str) {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("BEE_MEMBER_STARTUP_TRACE").is_some_and(|value| value == "1")
+    });
+    if *ENABLED && let Ok(at) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        // 在调用点取样，便于与同一主机的内核路由、ICMP 时间戳对照。
+        super::output::emit_best_effort(
+            json!({"event":"member_startup","stage":stage,"unix_us":at.as_micros()}),
+        );
+    }
+}
+fn notify_systemd_ready() -> Result<()> {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            ffi::OsStrExt,
+            net::{SocketAddr, UnixDatagram},
+        },
+    };
+
+    let Some(address) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let socket_address = match address.as_bytes().split_first() {
+        Some((&b'@', name)) if !name.is_empty() => SocketAddr::from_abstract_name(name)?,
+        Some((&b'/', _)) => SocketAddr::from_pathname(Path::new(&address))?,
+        _ => return Err(Error::Invalid("BAD_NOTIFY_SOCKET")),
+    };
+    let socket = UnixDatagram::unbound()?;
+    socket.set_nonblocking(true)?;
+    socket.send_to_addr(b"READY=1", &socket_address)?;
+    Ok(())
+}
+
 fn reply_to(reply: tokio::sync::oneshot::Sender<Value>, result: Result<Value>) {
     let value =
         result.unwrap_or_else(|error| json!({"event":"command_error","reason":error.to_string()}));
@@ -1136,6 +1171,9 @@ async fn serve(
     signals: Signals,
     mode: Mode,
 ) -> Result<()> {
+    if matches!(mode, Mode::Host) {
+        startup_stage("begin");
+    }
     let mut cfg = member_config::Config::load(config_path, permit_path, mode)?;
     let host = match mode {
         Mode::Host => Some(super::host::load(cfg.host_config.as_deref())?),
@@ -1629,6 +1667,7 @@ async fn serve_config(
                         .and_then(|current| crate::bind::member_tun_mtu(&current, &binds, &bind_interfaces, &policy.tun_name)), host_ipv6)
                 };
                 let (tun, routes, tun_index) = super::host::open(policy, mtu)?;
+                startup_stage("tun_open");
                 last_host_mtu = Some(mtu);
                 node.exclude_tun_pmtu(tun_index);
                 node.transports.tun_mtu = tun.mtu();
@@ -1721,10 +1760,14 @@ async fn serve_config(
     }
     connectivity.start(&mut node, now)?;
     let publish_startup = |event: &str, node: &Node, wall| -> Result<()> {
+        if host_mode && event == "ready" {
+            notify_systemd_ready()?;
+        }
         let _ = emit(json!({"event":event,"node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":node.addresses()?,"node_ipv4":node.business_ip(node.id(), false, wall),"node_ipv6":node.business_ip(node.id(), true, wall),"mode":if host_mode { "host" } else { "userspace" },"tun":tun_name,"path_mode":path_mode.as_str(),"policy":node.policy_name()}));
         Ok(())
     };
     let startup_wall = wall()?;
+    let mut peering_route_seen = false;
     let mut ready = emit_startup(host_mode, &mut node, |node| bridge.prepare(node, now), |node, event| publish_startup(event, node, startup_wall))?;
 
         while !stop {
@@ -1800,6 +1843,10 @@ async fn serve_config(
             // 已有连接、授权和路由已由本批 poll 更新。先收发业务包，再建立新连接。
             if transport.is_some() {
                 node.transport_policy().check_alive()?;
+            }
+            if host_mode && !peering_route_seen && !node.peering_routes().is_empty() {
+                startup_stage("peering_route_available");
+                peering_route_seen = true;
             }
             bridge.pump(&mut node, wall, now)?;
             for event in establish(&mut node, wall, now, &mut establishing) {

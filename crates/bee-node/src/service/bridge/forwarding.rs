@@ -195,6 +195,10 @@ impl Bridge {
             return Err(Error::Invalid("PEERING_HOP_LIMIT_EXCEEDED"));
         }
         node.send_peering_ip(context, &packet, wall, now)?;
+        if !self.first_peering_tx && self.host.is_some() {
+            super::super::runtime::startup_stage("first_peering_tx");
+            self.first_peering_tx = true;
+        }
         change.commit();
         self.stats.sent += 1;
         Ok(())
@@ -335,6 +339,10 @@ impl Bridge {
                 node.send_peering_to_member(context, peer, flow, &received.packet, now)?;
             }
             _ => unreachable!("peering ingress exits only on the local network"),
+        }
+        if !self.first_peering_rx && self.host.is_some() {
+            super::super::runtime::startup_stage("first_peering_rx");
+            self.first_peering_rx = true;
         }
         if let Some(change) = change {
             change.commit();

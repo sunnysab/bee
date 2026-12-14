@@ -42,6 +42,24 @@ sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.
 
 例如在成员配置的首个表之前加入 `host_config = "/etc/bee/host.toml"`。host 配置接受 `tun_name`、`allowed_prefixes`、可选 `tun_gso` 和 `coexist`。地址范围应覆盖该成员要物化的地址，并与外层传输地址分开。`tun_gso` 省略时自动协商，`true` 强制，`false` 禁用。网卡和路由属于启动进程所在的 network namespace。
 
+## 诊断 host 启动
+
+打包的 `bee.service` 使用 `Type=notify`。host 进程确认本机 TUN 上已有可用成员地址和内核路由后，向 systemd 发送 `READY=1`。前台运行时若未设置 `NOTIFY_SOCKET`，不发送通知。通知仅代表本地就绪，普通服务重启仍会关闭 TUN 和已有会话。
+
+诊断时在原有启动命令前设置 `BEE_MEMBER_STARTUP_TRACE=1`。成员向 stdout 输出 `member_startup` JSON 事件，其中 `unix_us` 为调用点记录的 Unix 微秒。默认不输出这些事件。事件通道满或 stdout 已关闭时，可以缺少观测记录；成员运行不受影响。
+
+| `stage` | 观测点 |
+| --- | --- |
+| `begin` | 开始读取成员配置之前 |
+| `udp_bound` | 已打开全部 Mesh UDP 监听 socket |
+| `tun_open` | 已打开 TUN，尚未确认业务地址与路由 |
+| `peering_route_available` | 转发循环首次看到逻辑跨网路由 |
+| `peering_routes_applied` | 含跨网路由的内核路由集应用成功；路由集变化时可以重复出现 |
+| `first_peering_tx` | 成功发送首个跨网 IP 包 |
+| `first_peering_rx` | 成功处理首个发往本机或本网的跨网 IP 包 |
+
+在只有一条跨网映射的环境中，让对端持续发送 `ping -D -i 0.05`，只重启被测成员。用同一主机记录的路由事件和 ping 序号核对恢复时间。`ready` 表示本地启动就绪；跨网恢复应以实际收到 Echo Reply 为准。
+
 ## 控制权限与结果
 
 成员控制 socket 的父目录须为运行用户所有的安全目录。打包服务的 `/run/bee/home` 为 `0755`，`member.sock` 为 `bee:bee`、权限 `0660`；受信的 `bee` 组成员和 root 可连接，服务端不再比较调用者 UID。成员控制包含 `stop`，应只向可信用户授予组权限。以下假设 `SOCKET` 是配置的绝对路径：

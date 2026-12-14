@@ -271,6 +271,7 @@ impl Node {
         members.get(&identity.id(), wall, now)?;
         let trust = members.trust(wall, now);
         let mut node = Self::bind_policy(identity, trust, addresses, true, limits, policy, permit)?;
+        crate::service::runtime::startup_stage("udp_bound");
         let mut autonomy = match &node.native_io.native {
             Some(permit) => crate::autonomy::State::new_native(network, permit.core().clone())?,
             None => crate::autonomy::State::new(network)?,

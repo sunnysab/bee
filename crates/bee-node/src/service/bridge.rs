@@ -427,6 +427,8 @@ pub struct Bridge {
     host: Option<HostIo>,
     reading: bool,
     delivery_pending: bool,
+    first_peering_tx: bool,
+    first_peering_rx: bool,
     queue: SendQueue,
     forwarding: Forwarding,
     pub stats: Stats,
@@ -759,6 +761,7 @@ impl Bridge {
             }
         }
         // 跨网路由只为本机 TUN 引流，不打开内核转发或 NAT。
+        let mut peering_routes = false;
         for prefix in node
             .peering_routes()
             .iter()
@@ -770,6 +773,7 @@ impl Bridge {
                 conflicting = conflicting.saturating_add(1);
             } else {
                 routes.insert(*prefix);
+                peering_routes = true;
             }
         }
         if conflicting > 0 {
@@ -831,6 +835,9 @@ impl Bridge {
                     host.verified = false;
                     node.withdraw_address_forwarding();
                 })?;
+            if peering_routes {
+                super::runtime::startup_stage("peering_routes_applied");
+            }
             node.protect_host_routes(protected, false)?;
         }
         if host.check.is_none() {
