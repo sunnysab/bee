@@ -8,10 +8,13 @@
 
 #include "datapath.h"
 #include "netlink.h"
+#include "socket.h"
 
 /* 扩展编号保留既有 Netlink 接口的编号。 */
 enum {
 	BEE_DCO_CMD_SELFTEST_RX = BEE_DCO_CMD_STATE_GET + 1,
+	BEE_DCO_CMD_SOCKET_SET,
+	BEE_DCO_CMD_SOCKET_CLEAR,
 };
 enum {
 	BEE_DCO_A_PAYLOAD = BEE_DCO_A_MAX + 1,
@@ -19,7 +22,8 @@ enum {
 	BEE_DCO_A_RX_BYTES,
 	BEE_DCO_A_RX_NO_PEER,
 	BEE_DCO_A_RX_ERRORS,
-	BEE_DCO_A_EXT_MAX = BEE_DCO_A_RX_ERRORS,
+	BEE_DCO_A_SOCKET_FD,
+	BEE_DCO_A_EXT_MAX = BEE_DCO_A_SOCKET_FD,
 };
 
 struct bee_peer {
@@ -56,6 +60,7 @@ static const struct nla_policy prefix_policy[BEE_DCO_PREFIX_A_MAX + 1] = {
 
 static const struct nla_policy bee_policy[BEE_DCO_A_EXT_MAX + 1] = {
 	[BEE_DCO_A_PAYLOAD] = { .type = NLA_BINARY },
+	[BEE_DCO_A_SOCKET_FD] = { .type = NLA_U32 },
 	[BEE_DCO_A_FEATURES] = { .type = NLA_U32 },
 	[BEE_DCO_A_PEER_ID] = { .type = NLA_U32 },
 	[BEE_DCO_A_PEER_PUBKEY] = NLA_POLICY_EXACT_LEN(32),
@@ -368,7 +373,23 @@ void bee_dco_config_free(void)
 	mutex_unlock(&config_lock);
 }
 
+static int bee_socket_set(struct sk_buff *skb, struct genl_info *info)
+{
+	if (!info->attrs[BEE_DCO_A_SOCKET_FD])
+		return -EINVAL;
+	return bee_dco_socket_set(nla_get_u32(info->attrs[BEE_DCO_A_SOCKET_FD]));
+}
+
+static int bee_socket_clear(struct sk_buff *skb, struct genl_info *info)
+{
+	return bee_dco_socket_clear();
+}
+
 static const struct genl_small_ops bee_dco_ops[] = {
+	{ .cmd = BEE_DCO_CMD_SOCKET_SET, .doit = bee_socket_set,
+	  .flags = GENL_ADMIN_PERM },
+	{ .cmd = BEE_DCO_CMD_SOCKET_CLEAR, .doit = bee_socket_clear,
+	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_CAPS_GET, .doit = bee_caps_get },
 	{ .cmd = BEE_DCO_CMD_PEER_ADD, .doit = bee_peer_add,
 	  .flags = GENL_ADMIN_PERM },

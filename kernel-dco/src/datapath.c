@@ -38,7 +38,7 @@ out:
 	return NETDEV_TX_OK;
 }
 
-/* 调用者必须处于可睡眠的进程上下文；本函数始终接管 skb。 */
+/* 本函数始终接管 skb，可在软中断上下文调用。 */
 int bee_dco_deencapsulate(struct sk_buff *skb)
 {
 	struct bee_dco_hdr *hdr;
