@@ -275,10 +275,19 @@ fn run(
             if let Some(device) = device.as_mut() {
                 // Bound each tick so continuous TUN traffic cannot starve control or stop.
                 for _ in 0..16 {
-                    if device.read_frame(&mut buffer)?.is_none() {
+                    let Some(size) = device.read_frame(&mut buffer)? else {
                         break;
-                    }
-                    node.record_drop(Error::Invalid("IP_DELIVERY_WITHOUT_PATH"));
+                    };
+                    let error = match view::packet_destination(
+                        &node.access_gate,
+                        node.id(),
+                        &buffer[..size],
+                        now,
+                    ) {
+                        Ok(_) => Error::Invalid("IP_DELIVERY_WITHOUT_PATH"),
+                        Err(error) => error,
+                    };
+                    node.record_drop(error);
                 }
                 for _ in 0..32 {
                     let Some(received) = node.receive_ip() else {

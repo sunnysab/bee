@@ -86,6 +86,36 @@ pub(super) fn destination(view: &ManagementView, address: IpAddr, now: u64) -> R
         .ok_or(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
 }
 
+/// 解析并校验 TUN 出站包，确保目标、源地址及成员 ACL 使用同一份治理视图。
+pub(super) fn packet_destination(
+    gate: &crate::access_gate::AccessGate,
+    local: NodeId,
+    packet: &[u8],
+    now: u64,
+) -> Result<NodeId> {
+    bee_core::session::validate_ip(packet)?;
+    let address = if packet[0] >> 4 == 4 {
+        IpAddr::V4(std::net::Ipv4Addr::from(
+            <[u8; 4]>::try_from(&packet[16..20]).expect("validated IP"),
+        ))
+    } else {
+        IpAddr::V6(std::net::Ipv6Addr::from(
+            <[u8; 16]>::try_from(&packet[24..40]).expect("validated IP"),
+        ))
+    };
+    let view = gate
+        .management_view
+        .as_ref()
+        .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
+    let peer = destination(view, address, now)?;
+    if peer == local {
+        return Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"));
+    }
+    gate.check_management_access(local, peer, true, Some(now))?;
+    gate.check_management_packet(local, peer, true, packet, Some(now))?;
+    Ok(peer)
+}
+
 /// Exercise Android's actual access gate against an externally generated member snapshot.
 #[cfg(feature = "test-harness")]
 #[doc(hidden)]
@@ -239,7 +269,16 @@ mod tests {
             gate.check_management_packet(b, a, false, &packet, Some(ipam::OBSERVE_MS))
                 .is_ok()
         );
+        assert_eq!(
+            packet_destination(&gate, a, &packet, ipam::OBSERVE_MS).unwrap(),
+            b
+        );
+        assert!(packet_destination(&gate, a, &packet[..10], ipam::OBSERVE_MS).is_err());
         packet[15] = 3;
+        assert!(matches!(
+            packet_destination(&gate, a, &packet, ipam::OBSERVE_MS),
+            Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
+        ));
         assert!(matches!(
             gate.check_management_packet(b, a, false, &packet, Some(ipam::OBSERVE_MS)),
             Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
