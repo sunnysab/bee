@@ -202,6 +202,7 @@ impl PeeringObservationStore {
     }
 
     /// 同目录原子替换并同步文件和目录；失败后调用方须关闭受影响的关系。
+    /// Windows 目录刷新使用目录句柄的 `sync_all`，不承诺与 POSIX `fsync` 等价的断电持久性。
     /// 路径必须由单一写入者管理，不允许并发写入或回滚文件。
     pub fn save(&self, path: &Path) -> Result<()> {
         let parent = path
@@ -218,7 +219,7 @@ impl PeeringObservationStore {
             file.write_all(&self.encode())?;
             file.sync_all()?;
             std::fs::rename(&temp, path)?;
-            std::fs::File::open(parent)?.sync_all()?;
+            crate::sync_directory(parent)?;
             Ok(())
         })();
         if result.is_err() {

@@ -80,10 +80,18 @@ fn peering_highest_version_survives_restart() {
     ));
     store.save(&path).unwrap();
     let restored = PeeringObservationStore::load(&path).unwrap();
-    std::fs::remove_file(path).unwrap();
     assert_eq!(
         restored.highest_seen(forward()),
         Some((version(7), [7; 32], false))
+    );
+    let mut updated = restored;
+    updated.observe(forward(), version(8), [8; 32], &s).unwrap();
+    updated.save(&path).unwrap();
+    let reopened = PeeringObservationStore::load(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        reopened.highest_seen(forward()),
+        Some((version(8), [8; 32], false))
     );
 }
 #[test]
