@@ -5,7 +5,7 @@
 ## 连接与消息
 
 - `member.sock`（缺省 `/run/bee/home/member.sock`）在打包服务中为 `bee:bee`、权限 `0660`，父目录为 `0755`；受信的 `bee` 组成员和 root 可连接，服务端不比较调用者 UID。版本化 API 支持 `node.status`、`connectivity.status`、无作者参数的 `management.head`、`management.op_status`、`members.get`、`acl.evaluate` 六项读取。成员控制还包含 `stop`，并非只读入口。
-- `admin.sock`（缺省 `/run/bee/home/admin.sock`，权限 `0600`）限制同 UID，且需证明持有 `admin_public_key` 对应私钥。服务端发送一行 `{"v":1,"network":"…","nonce":"…"}`；网络和 CSPRNG nonce 各 32 字节，以十六进制表示。客户端用 Ed25519 签名 `"bee-admin-request-v1\0" || network[32] || nonce[32] || SHA-256(request_bytes)[32]`，摘要不含末尾换行。发送 64 字节签名的十六进制、ASCII 空格、原始 JSON 请求、一字节 LF。请求原文不能含 CR/LF。私钥不通过 socket。每项权限从当前治理状态重新检查；同 UID 和配置公钥均不替代治理能力。使用管理 CLI 时 `--admin-key FILE` 选本地签名文件，`--socket PATH` 可覆盖默认地址。
+- `admin.sock`（缺省 `/run/bee/home/admin.sock`，权限 `0600`）限制同 UID，且需证明持有 `admin_public_key` 对应私钥。服务端发送一行 `{"v":1,"network":"…","nonce":"…"}`；网络标识为 6 字节，CSPRNG nonce 为 32 字节，均以小写十六进制表示。客户端用 Ed25519 签名 `"bee-admin-request-v1\0" || network[6] || nonce[32] || SHA-256(request_bytes)[32]`，摘要不含末尾换行。发送 64 字节签名的十六进制、ASCII 空格、原始 JSON 请求、一字节 LF。请求原文不能含 CR/LF。私钥不通过 socket。每项权限从当前治理状态重新检查；同 UID 和配置公钥均不替代治理能力。使用管理 CLI 时 `--admin-key FILE` 选本地签名文件，`--socket PATH` 可覆盖默认地址。
 - 请求如 `{"v":1,"id":"check-1","method":"node.status","params":{}}`；需要幂等的请求另加 `idempotency_key`。`id` 为 1–128 UTF-8 字节，`method` 最多 64 字节；拒绝未知信封字段、重复键和不符合方法结构的参数。成功 `{"v":1,"id":"check-1","result":…}`；失败用 `error:{code,message,retryable,details?}`，超长 ID 的错误回帧使用 `null`。`code` 表示失败类别，`retryable` 表示此次请求能否按原参数重试；`WAIT_TIMEOUT` 的 `details` 是当前操作状态，无法获取时为 `null`。
 - 普通连接一请求一响应，最多八个连接，普通期限 5 秒。输入 ≤64 KiB、输出 ≤256 KiB，不交付截断的 JSON。定长标识符用小写十六进制，秒与较大的序号按字段用规范十进制字符串（无前导零，零写 `"0"`）。
 - 本页列出的 `bee admin` 命令可用 `--help` 查看完整参数，成功结果写 JSON 到 stdout。退出码 `0` 表示结果已交付，`2` 为参数错误，`3` 为服务端明确拒绝，`4` 为结果未知或写结果无法交付，`5` 表示已输出 JSON 但缺少票据、rejoin 请求或完整的终态 bench 测量。其他本机错误为 `1`。
@@ -109,7 +109,7 @@
 - `capacity`：四个数与写入闸门 `State::admits` 同源，前端自己算消耗条，不依赖后端推导的 op 上限。`material_used` 是闸门用的估算值（每条 op 恒记一行 fact，替换主体后会高估、不会低估）；`image_used` 精确。`ops` 是已提交 op 数，`material_limit` / `image_limit` 是两个编码预算。
 - `exhausted` / `table`：只在 `unavailable_reason` 为 `capacity` 时有值，说明是哪一项耗尽：`"material"`、`"image"`，或 `"table"` 加 `table` 里的表名（`members`、`rules`、`pools`、`path_policies` 等）。`exhausted` 为 `null` 表示重启后无法还原具体原因——`GOVL` 只存了 `MANAGEMENT_CAPACITY` 一个短码；`table` 只在 `exhausted` 为 `"table"` 时非空。
 
-两个预算里 **material（4 MiB）总先于 image（8 MiB）耗尽**，实测一条 74 字节的 op 在 14_363 条处撞顶，`image_used` 只到约 5.67 MiB。`MAX_COMMITS = 26_051` 只是解码上限，不是写入门槛。
+两个预算里 **material（4 MiB）总先于 image（8 MiB）耗尽**，实测一条 74 字节的 op 在 14_363 条处撞顶，`image_used` 只到约 5.67 MiB。`MAX_COMMITS = 28_339` 只是解码上限，不是写入门槛。
 
 14_363 相对旧版本的 4096 条硬上限只有约 3.5 倍，这是**推迟**而不是消除：同样的历史继续增长仍会撞顶，只是更晚。且前向兼容不可逆——旧二进制读到超过 4096 条提交的 `state_file` 会拒绝启动（见[运维](operations.md#治理日志容量与前向兼容)），一旦越过 4096 条，降级前必须先备份并回到未越界的旧状态。
 
@@ -202,13 +202,13 @@ bee admin ipam addresses --admin-key "$ADMIN" --json
 
 ### 票据
 
-四个 `tickets.*` 方法都需全网 `MANAGE_MEMBERS`，`admit` 还需 `admin_local_operator`。票据用带标准填充的 Base64 传输原始 189 字节 `TCKT`。
+四个 `tickets.*` 方法都需全网 `MANAGE_MEMBERS`，`admit` 还需 `admin_local_operator`。票据用带标准填充的 Base64 传输原始 163 字节 `TCKT`。
 
 | 方法 | 参数及结果 |
 | --- | --- |
 | `tickets.inspect` | `{ticket}`，无 key。返回 `{subject,network,revision,valid_from,expires,revoked,verified}`；`verified` 是对本机网络、Authority 集合、签名及当前时间的验证，不读取或更新接纳 floor。CLI：`bee admin tickets inspect FILE`，输入二进制 TCKT。 |
 | `tickets.admit` | `{ticket,subject_proof}`，需 key。proof 是票据主体的 Ed25519 签名：`"bee-admin-ticket-admit-v1\0" \|\| receiving_node_id[32] \|\| SHA-256(ticket_bytes)[32]`，RPC 传 64 字节小写十六进制。接受当前治理成员的有效非撤销票据，更新本机接纳，返回 `{node,revision,state:"admitted_local"}`；不提交治理成员变更。CLI：`bee admin tickets admit FILE --subject-proof FILE`，proof 文件是 64 个原始签名字节。 |
-| `tickets.issue`、`tickets.revoke` | `{authority_ref,claims}`，需 key。`authority_ref` 是所选 Authority 的 32 字节公钥。`claims` 含 `network,subject,revision,valid_from,expires`；network 是本机网络，subject 是 32 字节公钥，后三项为十进制字符串，revision 非零、有效窗口覆盖当前时刻且不超过 3600 秒。`issue` 必须附布尔 `relay,data`；`revoke` 不得附这两项。返回 `{ticket,ticket_sha256,revision,state}`。这两个底层 API 均不提交治理动作；`tickets.revoke` 只签发并传播短期撤销票。 |
+| `tickets.issue`、`tickets.revoke` | `{authority_ref,claims}`，需 key。`authority_ref` 是所选 Authority 的 32 字节公钥。`claims` 含 `network,subject,revision,valid_from,expires`；network 是本机的 12 位小写十六进制网络标识，subject 是 32 字节公钥，后三项为十进制字符串，revision 非零、有效窗口覆盖当前时刻且不超过 3600 秒。`issue` 必须附布尔 `relay,data`；`revoke` 不得附这两项。返回 `{ticket,ticket_sha256,revision,state}`。这两个底层 API 均不提交治理动作；`tickets.revoke` 只签发并传播短期撤销票。 |
 
 签发和撤销要求节点已配置受信的 `[admin_authority]`（`signer_file`，首次创建签发账本可显式设 `initialize = true`）。`issue` 不修改接纳 floor；`revoke` 发布时会更新本机接纳记录并传播。签发账本按主体记录 revision，不应把同一签发身份复制到多个独立签发节点。请求日志只存收据；同 key 回读只在票据还有效、账本仍持有该主体的相同正本时附带 `ticket`。`requests.get` 不返回正本。
 

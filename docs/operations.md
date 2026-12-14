@@ -12,7 +12,7 @@
 
 ## 网络治理声明
 
-`network-<id>.toml` 描述 `network`（32 字节十六进制）、`epoch`、可选 `realm`（16 字节十六进制）及网络范围成员、ACL、地址池与保留、Guest 和连通性策略。它不是 `bee member join --network` 所读取的入网 profile，也不含本机端口、引导路径和 socket。有效期可写 `"permanent"`、Unix 秒整数或规范十进制字符串；超出 TOML 有符号范围的 epoch / generation 使用十进制字符串。ACL 选一个 `rule`（16 字节 hex）或稳定 `id`（1–128 个 ASCII 字母数字、`_-.`），及一个 `target_node` 或 `resource`；地址池 CIDR 无主机位。
+`network-<id>.toml` 描述 `network`（12 位小写十六进制）、`epoch`、可选 `realm`（16 字节十六进制）及网络范围成员、ACL、地址池与保留、Guest 和连通性策略。它不是 `bee member join --network` 所读取的入网 profile，也不含本机端口、引导路径和 socket。有效期可写 `"permanent"`、Unix 秒整数或规范十进制字符串；超出 TOML 有符号范围的 epoch / generation 使用十进制字符串。ACL 选一个 `rule`（16 字节 hex）或稳定 `id`（1–128 个 ASCII 字母数字、`_-.`），及一个 `target_node` 或 `resource`；地址池 CIDR 无主机位。
 
 从确认状态导出或生成差异时，检查 `to_add`、`to_update`、`to_remove`、`unchanged`。省略成员、ACL 或保留可计划移除；省略 Guest / 连通性策略将禁用，省略地址池保留。声明里的 `packet_acl` 单列，不会转换为节点/资源 ACL。计划不是签名或提交，跨节点传播只认治理根确认的签名事实。导出接口见[管理 API](management-api.md)。
 
@@ -36,7 +36,7 @@ Policy 全局最多 1024 事件、每 key 128、每事件 16 个父项；达到�
 
 ### 治理日志容量与前向兼容
 
-写入按编码后的镜像大小判定，不按提交条数；`MAX_COMMITS = 26_051` 只是解码上限（最小合法 commit 322 字节，`(8 MiB - 87) / 322`），须高于任何合法镜像，否则会出现「写得进、读不回」。
+写入按编码后的镜像大小判定，不按提交条数；`MAX_COMMITS = 28_339` 只是解码上限（最小合法 commit 296 字节，`(8 MiB - 61) / 296`），须高于任何合法镜像，否则会出现「写得进、读不回」。
 
 前向兼容不可逆。旧版本把 4096 条当作硬上限；读到超过 4096 条提交的 `state_file` 时，解码在 `Reader::count` 处失败并被 `decode_slot` 映射为 `MANAGEMENT_STATE_CORRUPT`。`Store::open` 要求两槽都可解码，因此**拒绝启动**而不是降级。一旦治理日志越过 4096 条，旧二进制无法再读该文件；降级必须先备份并回到未越界的状态，不能靠删槽或改文件头。升级前确认整个成员集合都已更新。
 

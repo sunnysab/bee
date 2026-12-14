@@ -28,6 +28,8 @@
 | `routing` | 可选路由广告及授权；需要转发或 masquerade 的场景应核实 host 权限 |
 | `peering`、`peering_dynamic` | 静态跨网映射或动态成员到网关的委派，两者互斥，见[跨网 peering](peering.md) |
 
+`[management].signer_file` 指向本机治理根的身份文件，公钥必须匹配 `root`；配置后，本机可以对已授权提案签发治理根确认。省略时，提案需要由可连接的外部治理根确认。`admin_public_key` 和 CLI 的 `--admin-key` 用于管理 socket 认证，CLI 的 `--signer` 用于签署提案；它们不能替代成员进程的治理根签名配置。查看 `bee admin governance head` 的 `local_root` 可确认本机是否持有治理根签名器。身份文件须由成员运行用户拥有并限制访问。
+
 `--policy FILE` 以受保护的策略文件约束外层运输；省略时使用直接策略。配置本身不会代替成员、地址、服务或数据包授权。
 
 ## 宿主 TUN 入口

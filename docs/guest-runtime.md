@@ -43,7 +43,7 @@ bee guest run [--policy FILE] <config>
 | 键 | 含义 |
 | --- | --- |
 | `identity_file`、`sequence_file` | 本地私钥与序号文件；`initialize` 只在首次建序号时为 `true`，之后 `false`，不补缺失日志 |
-| `network`、`roots` | 独立核验的 NetworkID 与 Authority，使用 32 字节小写十六进制 |
+| `network`、`roots` | 独立核验的 NetworkID 与 Authority 公钥，分别使用 12 位和 64 位小写十六进制 |
 | `business_pid`、`business_inode` | 本地存活业务 namespace keeper 的 PID 和 netns inode |
 | `duration_seconds` | 一次性运行的服务期限，1–900 秒 |
 | `capabilities` | 1–4 项，每项含 `endpoint`（指定 Member 的 Guest listener）和 `bundle`（导出 JSON 字段转换为 TOML 表，`format = "bee-guest-bundle-v1"`） |

@@ -10,7 +10,7 @@
 
 ## 成员配置
 
-以下是 A 侧网关的 `member.toml` 片段。大写占位符应替换为实际的 32 字节小写十六进制标识或公钥；endpoint 替换为可达的 B 网关外层地址：
+以下是 A 侧网关的 `member.toml` 片段。`remote_network` 填 12 位小写十六进制 NetworkID，网关 NodeID 与 Authority 公钥填 64 位小写十六进制；endpoint 替换为可达的 B 网关外层地址：
 
 ```toml
 [[peering]]
@@ -71,19 +71,19 @@ import_prefixes = ["10.50.0.1/32"]
 
 `bee member status --json` 的 `peering.mappings` 列出已配置的动态链路，包括尚未安装路由的链路。`role` 表示本机角色：发起方为 `member`，接收方为 `gateway`。`handshake` 为 `waiting` 时正在等待发起或重试，`handshaking` 包括 Noise 和 READY，`established` 表示有可转发的会话。续签期间只要原会话仍可用，就保持 `established`。`last_rejection` 显示当前凭据或批准问题，或最近一次失败的错误码；新会话成功建立后清除旧错误。`traffic` 按链路统计收发的 DATA 帧数和字节数，包含分片。
 
-1. 双方通过可信渠道分别核对并固定对端 NetworkID 和治理根公钥。各自用治理根签署 `ExportDeclaration`，在 `credential_issuers` 列出获委派的签发公钥。发布方是出示 grant 的网络，接收方是另一网络；A 的方向为 `PublisherToRecipient`，B 的方向为 `RecipientToPublisher`。两份声明的 `scope.sources` 均覆盖 A 的来源范围，`scope.destinations` 均覆盖 B 的目标范围。
+1. 双方通过可信渠道分别核对并固定对端 NetworkID 和治理根公钥。各自用治理根签署 `ExportDeclaration`，签名覆盖双方的短编号和完整治理根公钥，在 `credential_issuers` 列出获委派的签发公钥。发布方是出示 grant 的网络，接收方是另一网络；A 的方向为 `PublisherToRecipient`，B 的方向为 `RecipientToPublisher`。两份声明的 `scope.sources` 均覆盖 A 的来源范围，`scope.destinations` 均覆盖 B 的目标范围。
 2. 每侧验证对端声明的根签名、有效期和范围，保存完整的 `PED1` 编码。用 `peering_content_digest` 计算完整编码的 BLAKE3 摘要。`PeeringObservationKey` 使用声明的发布方、接收方、方向和 grant 的 `audience` 作为 `scope`。将核实后的代次、版本及摘要写入本地 `PeeringObservationStore` 并持久化，保留已有拒绝和暂停状态。通过本地治理提交 `peering_approval`，以该键的 `digest()` 为 `import_key`，批准相同代次、版本及声明摘要。
 3. 用 `bee peering grant` 生成本机凭据，用 `bee peering expectation` 生成对端预期；各自的 `--declaration` 使用对应发布方的声明摘要。两端更新材料后重启成员，再检查应用往返。
 
 ### 签发、观察和批准
 
-以下 Bash 示例在 Linux 上以各自治理服务的运行账户执行。`A`、`B` 为 NetworkID，`RA`、`RB` 为独立核实的治理根公钥，`AUD` 是双方约定的非零准入组标识；这些值均为 64 位小写十六进制。`KEY` 为本侧治理根身份文件，`DIR` 为本侧独占的 `0700` 目录。示例使用治理根签发本网 grant，也可以将 `--credential-issuer` 换成获委派的签发公钥。`--credential-issuer`、`--source` 和 `--destination` 可以重复，每项传一个值。
+以下 Bash 示例在 Linux 上以各自治理服务的运行账户执行。`A`、`B` 为 12 位小写十六进制 NetworkID，`RA`、`RB` 为独立核实的治理根公钥，`AUD` 是双方约定的非零准入组标识；公钥和准入组标识均为 64 位小写十六进制。`KEY` 为本侧治理根身份文件，`DIR` 为本侧独占的 `0700` 目录。示例使用治理根签发本网 grant，也可以将 `--credential-issuer` 换成获委派的签发公钥。`--credential-issuer`、`--source` 和 `--destination` 可以重复，每项传一个值。
 
 ```bash
 # A 侧。B 侧改为 LOCAL=$B REMOTE=$A ROOT=$RB OTHER=$RA SEND=recipient-to-publisher RECV=publisher-to-recipient
 LOCAL=$A REMOTE=$B ROOT=$RA OTHER=$RB SEND=publisher-to-recipient RECV=recipient-to-publisher
 pair=(--local-network "$LOCAL" --remote-network "$REMOTE")
-local_digest=$(bee peering declaration "${pair[@]}" --signer "$KEY" \
+local_digest=$(bee peering declaration "${pair[@]}" --signer "$KEY" --remote-root "$OTHER" \
   --generation 1 --version 1 --valid-seconds 86400 --purpose "$SEND" \
   --credential-issuer "$ROOT" --source 10.40.0.0/24 --destination 10.50.0.0/24 \
   --out "$DIR/local-declaration")

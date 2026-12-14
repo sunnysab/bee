@@ -22,7 +22,7 @@ sudo systemctl enable --now bee-apiary.socket
 ```toml
 instance = "home"
 name = "家庭网络"
-network = "替换为网络标识的64位小写十六进制"
+network = "替换为 12 位小写十六进制网络标识"
 member_config = "/etc/bee/member/home/member.toml"
 signer_file = "/etc/bee/member/home/admin.key"
 ```
