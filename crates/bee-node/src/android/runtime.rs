@@ -41,13 +41,13 @@ fn runtime() -> MutexGuard<'static, Option<Running>> {
 }
 
 /// 启动一个无 TUN 的成员。已启动时是幂等的空操作。
-pub(crate) fn start(config_path: &Path) -> Result<()> {
+pub(crate) fn start(config_path: &Path, protect: impl FnMut(i32) -> bool) -> Result<()> {
     let mut slot = runtime();
     if slot.is_some() {
         return Ok(());
     }
     let config = config::load(config_path)?;
-    let (node, peers, journal) = build_node(&config)?;
+    let (node, peers, journal) = build_node(&config, protect)?;
     let stop = Arc::new(AtomicBool::new(false));
     let tun = Arc::new(Mutex::new(None));
     let last_error = Arc::new(Mutex::new(None));
@@ -143,7 +143,10 @@ pub(crate) fn set_tun(fd: OwnedFd) -> Result<()> {
 }
 
 /// 建节点，并返回需要周期性地重新发起 Hop 的邻居与必须活到线程结束的序号日志。
-pub(super) fn build_node(config: &config::Config) -> Result<(Node, Vec<NodeId>, Journal)> {
+pub(super) fn build_node(
+    config: &config::Config,
+    protect: impl FnMut(i32) -> bool,
+) -> Result<(Node, Vec<NodeId>, Journal)> {
     let identity = crate::identity::load(&config.identity_file)?;
     let own = config::read_ticket(&config.ticket_file)?;
     let roots = config
@@ -182,6 +185,8 @@ pub(super) fn build_node(config: &config::Config) -> Result<(Node, Vec<NodeId>, 
         None,
     )?;
 
+    protect_sockets(&node, protect)?;
+
     // Unlike Linux enable_management, this read-only view does not require enrollment or
     // write management.state. It still feeds the ordinary AccessGate without bypassing ACL.
     let snapshot = config::protected(
@@ -218,6 +223,15 @@ pub(super) fn build_node(config: &config::Config) -> Result<(Node, Vec<NodeId>, 
         node.set_route(config::hex32(&route.node)?, config::hex32(&route.next)?)?;
     }
     Ok((node, peers, journal))
+}
+
+fn protect_sockets(node: &Node, mut protect: impl FnMut(i32) -> bool) -> Result<()> {
+    for socket in &node.transports.sockets {
+        if !protect(socket.as_raw_fd()) {
+            return Err(Error::Invalid("ANDROID_PROTECT_FAILED"));
+        }
+    }
+    Ok(())
 }
 
 fn unix_wall() -> Result<u64> {
@@ -321,6 +335,39 @@ fn run(
 mod tests {
     use super::*;
     use std::{fs::File, os::unix::net::UnixDatagram};
+
+    #[test]
+    fn socket_protection_must_succeed_for_every_socket() {
+        let identity = bee_core::identity::Identity::generate().unwrap();
+        let mut trust = Trust::new(bee_core::identity::network_id(&identity.public()));
+        trust.add(identity.public(), true, true);
+        let node = Node::bind(
+            identity,
+            trust,
+            &[
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.2:0".parse().unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        protect_sockets(&node, |fd| {
+            seen.push(fd);
+            true
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0], seen[1]);
+        let mut calls = 0;
+        assert!(matches!(
+            protect_sockets(&node, |_| {
+                calls += 1;
+                calls < 2
+            }),
+            Err(Error::Invalid("ANDROID_PROTECT_FAILED"))
+        ));
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn tun_handoff_reads_writes_rejects_bad_descriptors_and_closes_on_stop() {

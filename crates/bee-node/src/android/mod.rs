@@ -35,7 +35,7 @@ pub fn test_android_config(bytes: &[u8]) -> bee_core::Result<()> {
 #[doc(hidden)]
 pub fn test_android_startup(path: &std::path::Path) -> bee_core::Result<()> {
     let config = config::load(path)?;
-    runtime::build_node(&config).map(|_| ())
+    runtime::build_node(&config, |_| true).map(|_| ())
 }
 
 // 运行时本体只在 Android 目标上存在；配置解析与判定在宿主测试轮次也编译。

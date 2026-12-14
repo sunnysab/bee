@@ -112,7 +112,10 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeStart(
                 "nativeStart：configPath 为空或不是合法字符串",
             );
         }
-        match crate::android::start(std::path::Path::new(&path)) {
+        let callback = state().protect.clone();
+        match crate::android::start(std::path::Path::new(&path), |fd| {
+            protect(&mut env, callback.as_ref(), fd)
+        }) {
             Ok(()) => OK,
             Err(error) => fail(E_INVALID_ARGUMENT, format!("nativeStart：{error}")),
         }
@@ -179,6 +182,19 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeSetTunF
     })
 }
 
+fn protect(env: &mut JNIEnv, callback: Option<&GlobalRef>, fd: jint) -> bool {
+    let Some(callback) = callback else {
+        return false;
+    };
+    match env.call_method(callback, "protect", "(I)Z", &[JValue::Int(fd)]) {
+        Ok(value) => value.z().unwrap_or(false),
+        Err(_) => {
+            let _ = env.exception_clear();
+            false
+        }
+    }
+}
+
 /// `NativeBridge.nativeProtect(fd: Int): Boolean`
 ///
 /// 走 Kotlin 通过 [`nativeRegisterProtectCallback`] 注册的回调，也就是
@@ -194,26 +210,11 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeProtect
         if fd < 0 {
             return JNI_FALSE;
         }
-        // 全局引用是线程安全的；先克隆出来，避免持锁跨越 JNI 调用。
-        let Some(callback) = state().protect.clone() else {
-            return JNI_FALSE;
-        };
-        match env.call_method(&callback, "protect", "(I)Z", &[JValue::Int(fd)]) {
-            Ok(value) => match value.z() {
-                Ok(protected) => {
-                    if protected {
-                        JNI_TRUE
-                    } else {
-                        JNI_FALSE
-                    }
-                }
-                Err(_) => JNI_FALSE,
-            },
-            Err(_) => {
-                // Java 侧抛出的异常必须在这里清掉，否则调用方会收到一个自己没预期的异常。
-                let _ = env.exception_clear();
-                JNI_FALSE
-            }
+        let callback = state().protect.clone();
+        if protect(&mut env, callback.as_ref(), fd) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
         }
     })
 }
