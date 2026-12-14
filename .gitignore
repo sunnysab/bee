@@ -37,3 +37,6 @@ __pycache__/
 
 # OpenPencil 设计稿（本地）
 /design/
+
+# Nested crate build output
+/vendor/*/target/
