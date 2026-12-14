@@ -4,7 +4,7 @@ use bee_core::{
     EpochId, Error, NodeId, PathId, PeerContextId, Result, SessionScope,
     control::{Payload, SessionMode},
     label::Binding,
-    membership::{TICKET_LEN, Ticket},
+    membership::Ticket,
     peering::{PeeringTrust, VerifiedGateway, VerifiedPeeringControl},
     routing::CidrPrefix,
     session::{E2ePayload, PeeringHandshake, PeeringSession, REKEY_SECS, Session},
@@ -15,13 +15,20 @@ use bee_wire::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    fmt::Write as _,
-    fs::{self, File, OpenOptions},
-    io::{ErrorKind, Read, Write},
+    fs::File,
     net::SocketAddr,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
+};
+
+#[cfg(unix)]
+use bee_core::membership::TICKET_LEN;
+#[cfg(unix)]
+use std::{
+    fmt::Write as _,
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::OpenOptionsExt,
 };
 
 #[cfg(target_os = "linux")]
@@ -153,6 +160,7 @@ struct TicketStore {
 }
 
 impl TicketStore {
+    #[cfg(unix)]
     fn open(directory: &Path, trust: &mut PeeringTrust) -> Result<Self> {
         let mut name = format!("peering-{}-", u8::from(trust.initiates()));
         for byte in trust.context().bytes().into_iter().chain(trust.authority()) {
@@ -202,6 +210,7 @@ impl TicketStore {
         Ok(store)
     }
 
+    #[cfg(unix)]
     fn save(&mut self, trust: &PeeringTrust) -> Result<()> {
         let Some(ticket) = trust.known_ticket() else {
             return Ok(());
@@ -227,6 +236,18 @@ impl TicketStore {
         File::open(self.path.parent().expect("ticket state directory"))?.sync_all()?;
         self.saved_revision = revision;
         Ok(())
+    }
+
+    // Windows 需要在受保护的目录中创建带 ACL 的文件，并验证现有对象。
+    // 未实现这些安全语义时，明确拒绝启用 peering 持久状态。
+    #[cfg(windows)]
+    fn open(_directory: &Path, _trust: &mut PeeringTrust) -> Result<Self> {
+        Err(Error::Invalid("PEERING_TICKET_STORE_UNSUPPORTED"))
+    }
+
+    #[cfg(windows)]
+    fn save(&mut self, _trust: &PeeringTrust) -> Result<()> {
+        Err(Error::Invalid("PEERING_TICKET_STORE_UNSUPPORTED"))
     }
 }
 
