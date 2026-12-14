@@ -114,6 +114,11 @@ mod native;
 /// 在 Android 上编译期就不可达，而不是运行期被悄悄跳过。
 #[cfg(target_os = "linux")]
 pub(crate) use permit::HostPermit;
+#[cfg(target_os = "windows")]
+#[path = "permit/windows.rs"]
+pub mod permit;
+#[cfg(target_os = "windows")]
+pub(crate) use permit::HostPermit;
 #[cfg(target_os = "android")]
 pub(crate) type HostPermit = std::convert::Infallible;
 mod crypto;

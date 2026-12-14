@@ -63,7 +63,7 @@ impl NativeIo {
     /// Probe authority without retiring Node-owned state; the outer transaction decides when
     /// to stop mapping and discard transport metadata.
     pub(super) fn check_alive(&self) -> Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(permit) = &self.native {
             return permit.check();
         }
@@ -71,7 +71,7 @@ impl NativeIo {
     }
 
     pub(super) fn close(&self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(permit) = &self.native {
             permit.close();
         }
@@ -133,23 +133,31 @@ impl NativeIo {
         address: SocketAddr,
         payload: UdpPayload<'_>,
     ) -> Result<usize> {
-        let bytes = payload.bytes();
-        if self.native.is_none() {
-            let policy = self.transport_policy();
-            match peer {
-                Some(peer) => policy.check_peer(bee_core::native::Protocol::Udp, peer, address)?,
-                None if classify(bytes) == FrameKind::Data => {
-                    return Err(Error::Invalid("NATIVE_PEER_REQUIRED"));
-                }
-                None => policy.check_endpoint(bee_core::native::Protocol::Udp, address)?,
-            }
-            payload.charge(policy)?;
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = &self.native {
+            return socket.try_core(tokio::io::Interest::WRITABLE, |socket| {
+                native::send_udp(permit, socket, peer, address, payload)
+            });
         }
-        socket.try_core(tokio::io::Interest::WRITABLE, |socket| {
-            #[cfg(target_os = "linux")]
-            if let Some(permit) = &self.native {
-                return native::send_udp(permit, socket, peer, address, payload);
+        #[cfg(target_os = "windows")]
+        {
+            self.check_alive()?;
+            if self.native.is_some() {
+                self.transport_policy()
+                    .check_outbound_source(bee_core::native::Protocol::Udp, socket.local_addr()?)?;
             }
+        }
+        let bytes = payload.bytes();
+        let policy = self.transport_policy();
+        match peer {
+            Some(peer) => policy.check_peer(bee_core::native::Protocol::Udp, peer, address)?,
+            None if classify(bytes) == FrameKind::Data => {
+                return Err(Error::Invalid("NATIVE_PEER_REQUIRED"));
+            }
+            None => policy.check_endpoint(bee_core::native::Protocol::Udp, address)?,
+        }
+        payload.charge(policy)?;
+        socket.try_core(tokio::io::Interest::WRITABLE, |socket| {
             socket.send_to(bytes, address).map_err(Into::into)
         })
     }
@@ -159,6 +167,8 @@ impl NativeIo {
         socket: &runtime::Io<UdpSocket>,
         buffer: &mut [u8],
     ) -> Result<(usize, SocketAddr)> {
+        #[cfg(target_os = "windows")]
+        self.check_alive()?;
         socket.try_core(tokio::io::Interest::READABLE, |socket| {
             #[cfg(target_os = "linux")]
             if let Some(permit) = &self.native {

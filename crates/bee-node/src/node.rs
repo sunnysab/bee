@@ -328,6 +328,26 @@ impl Node {
             Some(permit),
         )
     }
+    /// 使用当前 Windows 有效令牌和指定传输策略绑定节点。
+    #[cfg(target_os = "windows")]
+    pub fn bind_with_permit(
+        identity: Identity,
+        trust: Trust,
+        addresses: &[SocketAddr],
+        limits: Limits,
+        permit: permit::HostPermit,
+    ) -> Result<Self> {
+        permit.check()?;
+        Self::bind_policy(
+            identity,
+            trust,
+            addresses,
+            true,
+            limits,
+            permit.policy(),
+            Some(permit),
+        )
+    }
     pub(crate) fn bind_policy(
         identity: Identity,
         trust: Trust,
