@@ -769,6 +769,30 @@ mod tests {
 
     #[cfg(feature = "connectivity-dht")]
     #[test]
+    fn fixed_dht_routers_are_not_member_endpoints() -> Result<()> {
+        let routers = ["192.0.2.30:47821", "192.0.2.31:47821"];
+        let value = json!({"dht": {
+            "bootstrap": routers,
+            "secret_file": "/tmp/dht-secret",
+            "seeds_file": "/tmp/dht-seeds",
+            "mode": "announce",
+            "source_socket": 0
+        }});
+        let dht = Config::parse(Some(&value))?.dht.unwrap();
+        assert_eq!(
+            dht.bootstrap,
+            routers.map(|addr| addr.parse::<std::net::SocketAddrV4>().unwrap())
+        );
+        assert!(dht.bootstrap_names.is_empty());
+        assert!(dht.announce);
+        assert_eq!(dht.source_socket, Some(0));
+        assert!(!dht.options.dynamic_seeds);
+        assert_eq!(dht.options.public_endpoint, None);
+        Ok(())
+    }
+
+    #[cfg(feature = "connectivity-dht")]
+    #[test]
     fn dht_config_uses_symmetric_peers_unless_read_only() {
         let mut value = json!({"dht":{"secret_file":"/tmp/dht-secret","bootstrap":[]}});
         let parse = |value: &Value| Config::parse(Some(value)).map(|config| config.dht.unwrap());

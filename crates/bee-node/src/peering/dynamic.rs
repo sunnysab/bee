@@ -213,6 +213,9 @@ pub(crate) struct DynamicLink {
     retiring: Option<RetiringChannel>,
     last_rejection: Option<&'static str>,
     traffic: crate::metrics::TransportMetrics,
+    // 仅用于判断发起方的本机映射是否改变，发送目标仍是已认证的网关。
+    observed_external: Option<SocketAddr>,
+    rebind_pending: bool,
     // 每条链路独立调度：握手重传、冷启动或已认证路径保活。
     next_attempt_ms: u64,
 }
@@ -268,7 +271,7 @@ impl DynamicLink {
         if self.id.local_role != Role::Member || self.route.is_none() {
             return None;
         }
-        if self.local_grant.sequence > active.local_grant.sequence {
+        if self.rebind_pending || self.local_grant.sequence > active.local_grant.sequence {
             return Some(0);
         }
         let due = active.expires_at_ms.saturating_sub(HALF_OPEN_TTL_MS);
@@ -301,6 +304,13 @@ enum DynamicAttempt {
 }
 
 impl DynamicAttempt {
+    fn endpoint(&self) -> Endpoint {
+        match self {
+            Self::Noise(attempt) => attempt.endpoint,
+            Self::Pending(entry) => entry.endpoint,
+        }
+    }
+
     fn flight(&self) -> &DynamicFlight {
         match self {
             Self::Noise(attempt) => &attempt.flight,
@@ -319,6 +329,37 @@ fn dynamic_roles(local: GrantPurpose, remote: GrantPurpose) -> Result<(Role, Rol
 }
 
 impl Peering {
+    pub(crate) fn observe_dynamic_mapping(
+        &mut self,
+        socket: usize,
+        external: SocketAddr,
+        now: u64,
+    ) {
+        for link in self.dynamic_links.values_mut() {
+            if link.id.local_role != Role::Member || link.route.is_none() {
+                continue;
+            }
+            // 首次 STUN 回复可能早于 READY，保留握手所用 socket 的首个一致结果。
+            let source = link
+                .active
+                .as_ref()
+                .map(|entry| entry.endpoint)
+                .or_else(|| link.attempt.as_ref().map(DynamicAttempt::endpoint));
+            if source.is_none_or(|endpoint| endpoint.socket != socket) {
+                continue;
+            }
+            if let Some(previous) = link.observed_external.replace(external)
+                && previous != external
+                && link.active.is_some()
+            {
+                link.rebind_pending = true;
+                if link.attempt.is_none() {
+                    link.next_attempt_ms = now;
+                }
+            }
+        }
+    }
+
     pub(super) fn record_dynamic_rejection(&mut self, key: &[u8], error: &Error) {
         if let Some(link) = self.dynamic_links.get_mut(key) {
             link.last_rejection = Some(super::rejection_code(error));
@@ -331,10 +372,11 @@ impl Peering {
                 .iter()
                 .copied()
                 .chain(link.channels().map(|entry| entry.endpoint.address))
-                .chain(link.attempt.as_ref().map(|attempt| match attempt {
-                    DynamicAttempt::Noise(noise) => noise.endpoint.address,
-                    DynamicAttempt::Pending(entry) => entry.endpoint.address,
-                }))
+                .chain(
+                    link.attempt
+                        .as_ref()
+                        .map(|attempt| attempt.endpoint().address),
+                )
         })
     }
 
@@ -448,6 +490,8 @@ impl Node {
                 retiring: None,
                 last_rejection: None,
                 traffic: Default::default(),
+                observed_external: None,
+                rebind_pending: false,
                 next_attempt_ms: 0,
             });
         }
@@ -671,6 +715,8 @@ impl Node {
                 retiring: None,
                 last_rejection: None,
                 traffic: Default::default(),
+                observed_external: None,
+                rebind_pending: false,
                 next_attempt_ms: 0,
             });
         registered.next_attempt_ms = now.saturating_add(RETRY_MS);
@@ -968,6 +1014,7 @@ impl Node {
         let displaced = link.retiring.take();
         let mut previous = link.active.replace(*entry);
         link.last_rejection = None;
+        link.rebind_pending = false;
         if renewal.is_some()
             && let Some(old) = previous.take()
         {
@@ -3762,6 +3809,41 @@ mod tests {
         assert_eq!(b.stats.udp_sent_frames, sent);
         b.peering_dynamic_tick(WALL, 3 + PUNCH_INTERVAL_MS).unwrap();
         assert!(bee_wire::stun::is_binding_request(&datagram(&a).1));
+    }
+
+    #[test]
+    fn consistent_stun_change_restarts_the_initiator_with_a_passive_gateway() {
+        let dir = TempDir::new("bee-dynamic-stun-change");
+        let (mut a, mut b, context) = pending_pair(dir.path());
+        assert!(only_link(&b).endpoints.is_empty());
+        let servers = ["127.0.0.1:0", "127.0.0.2:0"]
+            .map(|address| std::net::UdpSocket::bind(address).unwrap());
+        let observe = |node: &mut Node, index: usize, ip: &str, now: u64| {
+            let source = servers[index].local_addr().unwrap();
+            let tx = node.begin_stun(0, source, now).unwrap();
+            let external =
+                SocketAddr::new(ip.parse().unwrap(), node.addresses().unwrap()[0].port());
+            let reply = bee_wire::stun::binding_success(&tx, external);
+            node.stun_at(0, source, &reply, now).unwrap().unwrap();
+        };
+        observe(&mut a, 0, "192.0.2.1", 1);
+        observe(&mut a, 1, "192.0.2.1", 2);
+        finish_handshake(&mut a, &mut b, 3);
+        let original = only_link(&a).active.as_ref().unwrap().instance;
+        observe(&mut a, 0, "192.0.2.2", 5);
+        a.peering_dynamic_tick(WALL, 5).unwrap();
+        assert!(only_link(&a).attempt.is_none());
+        observe(&mut a, 1, "192.0.2.2", 6);
+        start_handshake(&mut a, &mut b, 6);
+        assert_eq!(only_link(&a).active.as_ref().unwrap().instance, original);
+        finish_handshake(&mut a, &mut b, 8);
+        assert_ne!(only_link(&a).active.as_ref().unwrap().instance, original);
+        observe(&mut a, 0, "192.0.2.2", 9);
+        a.peering_dynamic_tick(WALL, 9).unwrap();
+        assert!(only_link(&a).attempt.is_none());
+        a.send_peering_ip(context, &packet(20), WALL, 10).unwrap();
+        deliver(&mut b, 10);
+        assert_eq!(b.receive_peering_ip(WALL, 10).unwrap().packet, packet(20));
     }
 
     #[test]

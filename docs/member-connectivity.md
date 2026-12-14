@@ -1,10 +1,10 @@
 # 成员连通性：发现、直连与中继
 
-成员先通过固定 bootstrap 找到一个可达的认证入口，再根据已有成员资格、签名拓扑、真实邻接及策略选择路径。STUN、反射和端口映射只观察本机；DHT 返回远端地址提示；打洞验证一个候选 tuple。**没有一种观察可直接安装路径或授予资格。** 末端仍走 Cookie、Neighbor Noise、READY 与认证路径安装。对称 NAT、目标相关映射及运营商过滤可能只能用中继。[协议行为](protocol.md#邻接候选与重绑定)说明 Punch 跨本地 socket 探测的额度和状态边界。
+成员可通过固定的同网入口或 DHT 找到候选地址，再根据已有成员资格、签名拓扑、真实邻接及策略选择路径。STUN、反射和端口映射只观察本机；DHT 返回远端地址提示；打洞验证一个候选 tuple。**没有一种观察可直接安装路径或授予资格。** 末端仍走 Cookie、Neighbor Noise、READY 与认证路径安装。对称 NAT、目标相关映射及运营商过滤可能只能用中继。[协议行为](protocol.md#邻接候选与重绑定)说明 Punch 跨本地 socket 探测的额度和状态边界。
 
 ## 先配置 bootstrap
 
-在 `bootstraps` 中钉住当前有效的对端成员票据与可达入口；用同网 NodeID 核实远端。双方无法直连时，部署一个双方都能连接且票据允许 `relay` 的成员；管理面开启时还须治理允许该角色。管理 SSH、Tailscale 或外层 ping 通，不等于 Mesh 端口或业务通。DHT 也不是可达 bootstrap 或受信成员目录的替代品。
+`bootstraps` 的每项包含同网成员票据 `ticket_file` 和可达的 Mesh 地址 `endpoints`。动态地址不适合作为固定入口。已有同网受信票据、共享发现密钥和可达的 DHT 路由器时，可设 `bootstraps = []`，通过 [DHT 查询与公告](#dht-查询与公告)发现地址。跨网网关的票据不能用作同网成员票据。双方无法直连时，部署一个双方都能连接且票据允许 `relay` 的成员；管理面开启时还须治理允许该角色。管理 SSH、Tailscale 或外层 ping 通，不等于 Mesh 端口或业务通。
 
 ## 连通性配置
 
@@ -72,6 +72,38 @@ announce = false
 | `listen_port`、`public_ip`、`public_endpoint` | 可选非零 DHT 端口、IPv4 自报地址或待核验的公网 Mesh tuple | 拒绝 |
 
 对等模式空 `bootstrap` 不自动使用公共路由器；从公共节点以动态端口加入时可先保持 Adaptive，证实可达再应答。应答模式不授予 Bee 自身的公告权。`announce` 缺省关闭。公告还要求当前成员、有效来源代次和本机可信的 Mesh tuple：映射是一个来源；DirectPolicy 也接受配置的 `public_endpoint` 经同 socket/generation 的 STUN 或 bootstrap 反射确认外部 IP，或该 tuple 就是本地字面公网绑定。未配置 endpoint 时，非映射路径需至少两个不同目标 IP 的 STUN 样本一致、外部端口等于本地端口，且无冲突反射。KRPC 投票不能单独授权公告。策略撤销、成员失效、socket 替换和观测过期停止后续发布；已经发出的请求不可撤回。
+
+#### 用两个固定入口发现动态地址
+
+以下用文档保留地址示意 DirectPolicy 配置。将地址替换为实际可达的 IPv4，保持 DHT 和 Mesh 使用不同的 UDP 端口。两台固定主机在各自的 DHT 配置中互填对方的地址，例如第一台：
+
+```toml
+[connectivity.dht]
+secret_file = "/absolute/device/discovery.secret"
+bootstrap = ["192.0.2.31:47821"]
+listen_port = 47821
+source_socket = 0
+mode = "lookup"
+```
+
+固定主机即使属于另一 Bee 网络，也能作为 DHT 路由器应答查询。它们使用自己网络的发现密钥和治理权限，保留自己网络的 Mesh 配置。仅提供路由服务时无需发布自己的 Mesh 地址，也无需取得动态节点所在网络的密钥。
+
+动态成员使用下面的配置。先通过可信渠道为同网两端配置同一份发现密钥和各自的对端票据。`bee member discovery` 首次生成密钥，另一端使用 `--secret FILE` 导入，`discovery.seeds` 由各自设备生成。配置有效的端口映射或上文要求的两处 STUN 观测，并确认治理策略允许 `announce`。
+
+```toml
+bootstraps = []
+
+[connectivity.dht]
+secret_file = "/absolute/device/discovery.secret"
+seeds_file = "/absolute/device/discovery.seeds"
+bootstrap = ["192.0.2.30:47821", "192.0.2.31:47821"]
+source_socket = 0
+mode = "announce"
+```
+
+外部 IP 或端口变化并重新获准后，节点提前查询并重新公告；距离上次公告尝试不足 5 秒时合并变更。相同地址续期沿用 60 秒周期。对端仍按自己的周期查询，DHT 可能同时返回新旧地址，握手超时和网络过滤都会影响恢复时间。严格 NAT 下，应让受限一侧主动连接可接收入站的一侧。DHT 不转发业务包，也不能保证打洞成功。
+
+停用固定的 Mesh 对端地址前，先确认两端都能访问独立的 DHT UDP 端口，公告方的 `dht_announce_success_total` 增长且查询方取得候选。移除动态地址后重新启动双方，核实 `bee member show` 中的认证路径并验证双向业务。跨网握手单独使用[动态 peering](peering.md)，不使用同网 DHT 的查询结果。
 
 ### TCP 同时打开
 

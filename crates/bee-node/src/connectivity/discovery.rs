@@ -1,5 +1,5 @@
-//! Default-off background discovery: one blocking worker per Node owns the DHT actor
-//! and the protected secret, runs one lookup every 60 s and publishes at most 64 addresses.
+//! 默认关闭的后台发现：每个节点由一个工作线程持有 DHT 和发现密钥。
+//! 常规查询间隔为 60 秒，获批的外部地址变化时提前查询，每次最多返回 64 个地址。
 //!
 //! The Node pairs each published address with an already trusted seed and hands the pair to the
 //! existing authenticated Neighbor entry (`begin_discovered_neighbor`). An address never becomes an
@@ -2072,6 +2072,7 @@ impl Worker {
         let mut actor_generation = 0;
         let mut pending_rotate: Option<u64> = None;
         let mut due = 0u64;
+        let mut last_attempt = None;
         loop {
             if self.stopping.load(Ordering::Acquire) {
                 break;
@@ -2275,6 +2276,18 @@ impl Worker {
             {
                 continue;
             }
+            // 外部地址变化后用新查询刷新公告令牌。相同地址的续期沿用正常周期，
+            // 短时间内的多次变更合并到一次重试，仍由 announce 检查最新许可。
+            if self.pending_announce.is_none()
+                && let Some((previous, retry_at)) = last_attempt
+                && let Some(approval) = &self.approval
+                && approval.external != previous
+                && approval.generation == actor_generation
+                && approval.epoch == self.permit_epoch.load(Ordering::Acquire)
+                && now < approval.expires
+            {
+                due = due.min(retry_at);
+            }
             if now >= due
                 && self.pending_announce.is_some()
                 && self.approval.as_ref().is_some_and(|approval| {
@@ -2289,7 +2302,10 @@ impl Worker {
                 // A cycle is the only blocking step of the loop: its duration is the latency a stop
                 // can be seen with.
                 timed("worker.cycle", || {
-                    self.cycle(secret.as_ref().expect("loaded"))
+                    self.cycle(
+                        secret.as_ref().expect("loaded"),
+                        last_attempt.map(|(addr, _)| addr),
+                    )
                 });
                 due = self.now().saturating_add(LOOKUP_PERIOD_MS);
                 if self.backend_fatal() {
@@ -2324,6 +2340,9 @@ impl Worker {
             if let Some((generation, key)) = self.pending_announce
                 && self.announce(secret.as_ref().expect("loaded"), generation, key)
             {
+                if let Some(approval) = &self.approval {
+                    last_attempt = Some((approval.external, self.now().saturating_add(RETRY_MS)));
+                }
                 self.pending_announce = None;
             }
             #[cfg(all(test, feature = "connectivity-mapping"))]
@@ -2380,7 +2399,7 @@ impl Worker {
 
     /// One blocking cycle: the key is chosen once here and then used by both the query and the
     /// announcement, so publishing a batch can never make the two disagree about the key.
-    fn cycle(&mut self, secret: &DiscoverySecret) {
+    fn cycle(&mut self, secret: &DiscoverySecret, previous: Option<SocketAddrV4>) {
         // The batch belongs to the generation the query started in, never to whatever generation
         // happens to be current when the reply arrives.
         let generation = self.generation.load(Ordering::Acquire);
@@ -2391,7 +2410,7 @@ impl Worker {
             return;
         };
         self.cycles = self.cycles.wrapping_add(1);
-        self.lookup(generation, key.bytes);
+        self.lookup(generation, key.bytes, previous);
         // Keep the queried key while approvals and actor capacity are pending.
         self.pending_announce = Some((generation, key));
     }
@@ -2413,7 +2432,7 @@ impl Worker {
 
     /// One blocking lookup of `key`; the rotated-out key takes only its alternate cycle, so both
     /// keys share this single active query and its budget.
-    fn lookup(&mut self, generation: u64, key: [u8; 20]) {
+    fn lookup(&mut self, generation: u64, key: [u8; 20], previous: Option<SocketAddrV4>) {
         let backend = lock(&self.backend).as_ref().cloned();
         let Some(backend) = backend else {
             self.publish_at(generation, Vec::new(), Some("DISCOVERY_DHT_CLOSED"));
@@ -2430,7 +2449,16 @@ impl Worker {
         #[cfg(all(test, feature = "isolated-kernel-fixture"))]
         let hints = result.as_ref().map_or(0, Vec::len);
         let found: std::result::Result<Vec<SocketAddrV4>, &'static str> = match result {
-            Ok(peers) => Ok(peers.into_iter().take(MAX_HINTS).collect()),
+            // 切换地址的查询常常只读到本机上次的公告。向该地址握手会占用
+            // 对端唯一的 NeighborAuth 名额，妨碍对端用新地址发起认证。
+            Ok(peers) => {
+                let current = self.approval.as_ref().map(|a| a.external);
+                Ok(peers
+                    .into_iter()
+                    .filter(|addr| Some(*addr) != previous && Some(*addr) != current)
+                    .take(MAX_HINTS)
+                    .collect())
+            }
             Err(Error::Invalid("DHT_CLOSED")) => Err("DISCOVERY_DHT_CLOSED"),
             Err(Error::Invalid("DHT_BUSY")) => Err("DISCOVERY_BUSY"),
             Err(Error::Invalid("DHT_CANCELLED")) => Err("DISCOVERY_LOOKUP_CANCELLED"),
@@ -2692,8 +2720,7 @@ impl Worker {
 
     /// Wait for control traffic without blocking the stop path longer than `ms`.
     ///
-    /// Approval changes are applied here so the worker always holds the latest host decision; a
-    /// cycle is only forced by the test-only command.
+    /// 收到批准后由工作循环判断外部地址是否变化。
     fn wait(&mut self, ms: u64) -> Woke {
         // Never park on a pending cancellation: the actor gets it before this block.
         self.deliver_stop();
@@ -3763,21 +3790,15 @@ impl Node {
                     .map(|(observed, expires)| (endpoint, observed, expires))
             }
         } else {
-            let first = observations.first()?;
-            let SocketAddr::V4(external) = first.external_addr else {
+            let SocketAddr::V4(external) = crate::stun::consistent_mapping(&observations)? else {
                 return None;
             };
-            let distinct: BTreeSet<_> = observations.iter().map(|fact| fact.server.ip()).collect();
-            if distinct.len() < 2
-                || external.port() != local.port()
-                || observations
-                    .iter()
-                    .any(|fact| fact.external_addr != first.external_addr)
+            if external.port() != local.port()
                 || reflections.iter().any(|fact| {
                     fact.socket == index
                         && fact.generation == generation
                         && fact.local_addr == SocketAddr::V4(local)
-                        && fact.external_addr != first.external_addr
+                        && fact.external_addr != SocketAddr::V4(external)
                 })
             {
                 return None;

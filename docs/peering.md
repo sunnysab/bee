@@ -67,6 +67,8 @@ import_prefixes = ["10.50.0.1/32"]
 
 两侧的 `endpoints` 都填写对端可达的 UDP 地址（经 NAT 时用外部映射），角色由 grant 方向决定。发起方发送 Noise 握手；接收方未建立会话时，每 3 秒轮询一个候选地址，使用 Mesh socket 发送 20 字节 STUN Binding 请求。省略接收方 `endpoints` 时只被动接收握手。接收方验证 Signal 后在该 socket 和来源地址上完成握手。会话建立后，两端在连续 15 秒没有出站 DATA 时向已认证地址发同样的保活包。Bee 对端静默丢弃这类请求，不回复、不登记 STUN 事务，也不据此更新会话地址。地址变化需要重新握手。
 
+当接收方有固定且可达的公网地址时，只在发起方填写该地址，接收方省略 `endpoints`，无需维护发起方的动态公网 IP。发起方在已建立会话的 Mesh socket 上获得至少两个不同 STUN 服务器 IP 的一致观测后，若后续一致观测显示外部 IP 或端口改变，会向原网关重新握手。STUN 只触发握手，不提供网关地址。双方完成新的 READY 后才切换，原通道在授权和会话仍有效时可继续转发。配置与观测要求见[成员连通性](member-connectivity.md#stun-与-bootstrap-反射)。
+
 `bee member status --json` 的 `peering.mappings` 列出已配置的动态链路，包括尚未安装路由的链路。`role` 表示本机角色：发起方为 `member`，接收方为 `gateway`。`handshake` 为 `waiting` 时正在等待发起或重试，`handshaking` 包括 Noise 和 READY，`established` 表示有可转发的会话。续签期间只要原会话仍可用，就保持 `established`。`last_rejection` 显示当前凭据或批准问题，或最近一次失败的错误码；新会话成功建立后清除旧错误。`traffic` 按链路统计收发的 DATA 帧数和字节数，包含分片。
 
 1. 双方通过可信渠道分别核对并固定对端 NetworkID 和治理根公钥。各自用治理根签署 `ExportDeclaration`，在 `credential_issuers` 列出获委派的签发公钥。发布方是出示 grant 的网络，接收方是另一网络；A 的方向为 `PublisherToRecipient`，B 的方向为 `RecipientToPublisher`。两份声明的 `scope.sources` 均覆盖 A 的来源范围，`scope.destinations` 均覆盖 B 的目标范围。

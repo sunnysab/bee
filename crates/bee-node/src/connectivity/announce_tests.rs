@@ -379,6 +379,85 @@ fn an_approved_tuple_is_announced_under_the_queried_key() -> Result<()> {
 
 #[cfg(feature = "connectivity-mapping")]
 #[test]
+fn changed_mapping_republishes_before_the_periodic_lookup_and_allows_cold_discovery() -> Result<()>
+{
+    let scratch = Scratch::new()?;
+    let routers = mainline::Testnet::builder(2).build()?;
+    let bootstrap: Vec<_> = routers
+        .bootstrap
+        .iter()
+        .map(|addr| addr.parse().unwrap())
+        .collect();
+    let (a, b) = (Identity::generate()?, Identity::generate()?);
+    // 让发布者在同时发起时有优先权；误拨本机旧地址会妨碍处理对端的握手。
+    let (a, b) = if a.id() > b.id() { (a, b) } else { (b, a) };
+    let reader = Scratch::new()?;
+    DiscoverySecret::create(&scratch.record(), network_id(&a.public()))?
+        .copy_to(&reader.record())?;
+    let (a_id, b_id) = (a.id(), b.id());
+    let runtime = runtime()?;
+    let mut nodes = pair(a, b)?;
+    let mesh = mesh_addr(&nodes[1])?;
+    let previous = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let old = SocketAddrV4::new(Ipv4Addr::LOCALHOST, previous.local_addr()?.port());
+    nodes[1].enable_discovery(
+        announcing_config(&scratch, a_id, bootstrap.clone()),
+        runtime.handle(),
+    )?;
+    let published = |node: &mut Node, count: u64| {
+        poll_until(Instant::now() + CYCLE_TIMEOUT, || {
+            let stats = node.statistics_snapshot(crate::experiment::WALL, 0);
+            Ok(stats.counters[crate::telemetry::Counter::DhtAnnounceSuccess as usize] >= count)
+        })
+    };
+    let worker = nodes[1].discovery.as_mut().unwrap();
+    worker.test_approve(old, None, 60_000)?;
+    assert!(
+        published(&mut nodes[1], 1)?,
+        "旧地址未发布：{:?}",
+        nodes[1].discovery_diagnostics()
+    );
+
+    // 两个 STUN 结果先发生分歧，下一次一致时批准新 tuple。测试不手动唤醒查询。
+    let worker = nodes[1].discovery.as_mut().unwrap();
+    worker.test_revoke();
+    worker.test_approve(mesh, None, 60_000)?;
+    assert!(
+        published(&mut nodes[1], 2)?,
+        "新地址未发布：{:?}",
+        nodes[1].discovery_diagnostics()
+    );
+    assert_eq!(nodes[1].discovery_diagnostics().unwrap().hints_count, 0);
+
+    // 查询端只知道两个固定 DHT 路由器和受信身份，启动前没有对端地址或会话。
+    let mut lookup = announcing_config(&reader, b_id, bootstrap);
+    lookup.announce = false;
+    assert!(nodes[0].transports.neighbors.is_empty());
+    nodes[0].enable_discovery(lookup, runtime.handle())?;
+    let started = Instant::now();
+    let mut elapsed = 0;
+    let joined = poll_until(started + CYCLE_TIMEOUT, || {
+        pump(&mut nodes, elapsed)?;
+        // DHT 可同时返回新旧地址，推进节点时钟以便旧地址的握手超时。
+        elapsed += 100;
+        assert!(elapsed <= super::LOOKUP_PERIOD_MS);
+        Ok(nodes[0].neighbor_epoch(b_id).is_some())
+    })?;
+    assert!(
+        joined,
+        "未建立邻接：{:?}, {:?}",
+        nodes[0].discovery_diagnostics(),
+        nodes[0].stats.last_drop
+    );
+    assert!(nodes[0].transports.neighbors[&b_id].configured.is_empty());
+    for node in &mut nodes {
+        runtime.block_on(node.stop_discovery().wait())?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "connectivity-mapping")]
+#[test]
 fn no_forbidden_approval_is_ever_announced() -> Result<()> {
     let scratch = Scratch::new()?;
     let (_testnet, bootstrap) = testnet();

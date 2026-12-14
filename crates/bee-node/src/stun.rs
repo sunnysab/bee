@@ -131,6 +131,22 @@ pub struct StunObservation {
     pub expires_at: u64,
 }
 
+/// 调用方先按 socket、代次和有效期筛选；至少两个不同服务器 IP 看到同一地址。
+pub(crate) fn consistent_mapping<'a>(
+    observations: impl IntoIterator<Item = &'a StunObservation>,
+) -> Option<SocketAddr> {
+    let mut observations = observations.into_iter();
+    let first = observations.next()?;
+    let mut distinct = false;
+    for other in observations {
+        if other.external_addr != first.external_addr {
+            return None;
+        }
+        distinct |= other.server.ip() != first.server.ip();
+    }
+    distinct.then_some(first.external_addr)
+}
+
 struct Transaction {
     local_addr: SocketAddr,
     started_at: u64,
@@ -582,9 +598,21 @@ impl Node {
                 None
             }
         };
+        let generation = matched.key.generation;
         Some(match self.stun.accept(matched, bytes, now, native) {
             Ok(()) => {
                 self.stats.stun_replies += 1;
+                if !self.peering.dynamic_links.is_empty()
+                    && let Some(external) =
+                        consistent_mapping(self.stun.observations.values().filter(|fact| {
+                            fact.socket as usize == socket
+                                && fact.generation == generation
+                                && fact.local_addr == local
+                                && fact.expires_at > self.stun.now
+                        }))
+                {
+                    self.peering.observe_dynamic_mapping(socket, external, now);
+                }
                 Ok(())
             }
             Err(error) => {
