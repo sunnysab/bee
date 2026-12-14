@@ -62,7 +62,7 @@ pub fn encode(
         || recipient == identity.id()
         || message == [0; 16]
         || sequence == 0
-        || network == [0; 32]
+        || network == [0; 6]
         || !allowed(payload)
     {
         return Err(Error::Invalid("GUEST_CONTROL_CONTEXT"));
@@ -89,7 +89,7 @@ pub fn encode(
     }
     .encode()?;
     let mut out = header.to_vec();
-    out.extend(network);
+    out.extend(crate::control::network_scope(network));
     out.extend(identity.public());
     out.extend(recipient);
     out.extend(sequence.to_be_bytes());
@@ -163,7 +163,7 @@ pub fn decode_if(
     before_verify: impl FnOnce() -> Result<()>,
 ) -> Result<(Envelope, Option<Admission>)> {
     let parsed = SignedFrame::decode(frame, FRAME_MAX)?;
-    if *parsed.network != network
+    if *parsed.network != crate::control::network_scope(network)
         || *parsed.origin_public != expected_public
         || *parsed.recipient != recipient
         || recipient == [0; 32]
@@ -430,7 +430,7 @@ pub mod refresh {
             {
                 return Err(bad());
             }
-            let guest = payload[32..64].try_into().expect("fixed certificate");
+            let guest = payload[6..38].try_into().expect("fixed certificate");
             self.verify_peer(network, &payload[..CERT_LEN], guest, wall)?;
             let query = Query::decode(&payload[CERT_LEN..])?;
             Ok((self.channel(query)?, guest, query))
@@ -565,10 +565,10 @@ mod tests {
     fn signed_guest_large_initial_is_not_an_ordinary_member_control() {
         let guest = Identity::generate().unwrap();
         let member = Identity::generate().unwrap();
-        let network = [1; 32];
+        let network = [1; 6];
         let mut grant = vec![0; 643];
         grant[..4].copy_from_slice(b"SERV");
-        let mut consent = vec![0; 281];
+        let mut consent = vec![0; 255];
         consent[..4].copy_from_slice(b"SERV");
         let admission = Admission {
             grant,
@@ -594,7 +594,7 @@ mod tests {
             ([4; 16], 1),
         )
         .unwrap();
-        assert_eq!(wire.len(), 1252);
+        assert_eq!(wire.len(), 1226);
         assert_eq!(FRAME_MAX, bee_wire::DATA_FRAME_MAX);
         assert!(wire.len() > bee_wire::envelope::UDP_MAX);
         assert!(wire.len() <= DATA_FRAME_MAX);
@@ -615,7 +615,7 @@ mod tests {
             bad[index] ^= 1;
             assert!(decode(&bad, network, guest.public(), member.id(), 100).is_err());
         }
-        assert!(decode(&wire, [9; 32], guest.public(), member.id(), 100).is_err());
+        assert!(decode(&wire, [9; 6], guest.public(), member.id(), 100).is_err());
         assert!(decode(&wire, network, member.public(), member.id(), 100).is_err());
         assert!(decode(&wire, network, guest.public(), guest.id(), 100).is_err());
         assert!(decode(&wire, network, guest.public(), member.id(), 160).is_err());
@@ -647,7 +647,7 @@ mod credential_tests {
     fn credential_pull_authenticates_the_pin_and_rejects_cross_session_replay() {
         let member = Identity::generate().unwrap();
         let guest = Identity::generate().unwrap();
-        let network = [7; 32];
+        let network = [7; 6];
         let wall = 100;
         let selector = Query {
             grant: [2; 32],

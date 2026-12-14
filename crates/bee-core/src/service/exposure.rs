@@ -228,9 +228,9 @@ mod tests {
             .iter()
             .map(|pair| nibble(pair[0]) * 16 + nibble(pair[1]))
             .collect();
-        let len = usize::from(u16::from_be_bytes(array(&record, 109)));
+        let len = usize::from(u16::from_be_bytes(array(&record, 83)));
         assert_eq!(len, 109);
-        let body = &record[111..111 + len];
+        let body = &record[85..85 + len];
         let decoded = Lease::decode_body(body).unwrap();
         assert_eq!(decoded.listen, "127.0.0.1:8443".parse().unwrap());
         assert_eq!(decoded.sources, vec![source("127.0.0.1", 32)]);

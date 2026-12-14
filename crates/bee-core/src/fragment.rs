@@ -117,7 +117,7 @@ impl Reassembler {
         fragment: AuthenticatedFragment,
         now: u64,
     ) -> Result<Option<Vec<u8>>> {
-        self.insert_scoped(SessionScope::Member([0; 32]), source, epoch, fragment, now)
+        self.insert_scoped(SessionScope::Member([0; 6]), source, epoch, fragment, now)
     }
 
     pub fn insert_scoped(
@@ -209,7 +209,7 @@ impl Reassembler {
 
     /// Member revocation and session teardown drop that source immediately.
     pub fn remove_peer(&mut self, peer: NodeId) {
-        self.remove_scoped_peer(SessionScope::Member([0; 32]), peer);
+        self.remove_scoped_peer(SessionScope::Member([0; 6]), peer);
     }
 
     pub fn remove_scoped_peer(&mut self, scope: SessionScope, peer: NodeId) {
@@ -218,7 +218,7 @@ impl Reassembler {
 
     /// Keeps exactly the `(source, epoch)` pairs that are still live in this scope.
     pub fn retain_epochs(&mut self, live: &BTreeSet<(NodeId, EpochId)>) {
-        self.retain_scoped_epochs(SessionScope::Member([0; 32]), live);
+        self.retain_scoped_epochs(SessionScope::Member([0; 6]), live);
     }
 
     pub fn retain_scoped_epochs(

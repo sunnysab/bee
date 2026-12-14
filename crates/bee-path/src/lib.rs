@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Install and wait-for-READY budget in local monotonic seconds.
 pub const INSTALL_TIMEOUT: u64 = 10;
 pub mod routing;
-pub use routing::{PlanConstraints, PlannedRoute, Planner};
+pub use routing::{
+    CrossGraph, CrossPlannedRoute, PlanConstraints, PlannedLink, PlannedRoute, Planner,
+};
 /// Refresh interval cap; short leases refresh every `lease / 3`.
 pub const REFRESH_CAP: u16 = 20;
 /// Bound on live-plus-tombstone path entries per node.
@@ -2024,7 +2026,7 @@ mod retention_tests {
         fn new() -> Self {
             let a = Identity::generate().unwrap();
             let b = Identity::generate().unwrap();
-            let mut trust = Trust::new([9; 32]);
+            let mut trust = Trust::new([9; 6]);
             trust.add(a.public(), true, true);
             trust.add(b.public(), true, true);
             Self {

@@ -118,7 +118,7 @@ pub struct State {
 
 impl State {
     pub fn new(network: NetworkId, root: [u8; 32], epoch: u64) -> Result<Self> {
-        if network == [0; 32] {
+        if network == [0; 6] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         if root == [0; 32] {

@@ -20,8 +20,8 @@ const BAD: Error = Error::Invalid("PEERING_BAD_OBSERVATION_STORE");
 /// 声明流的稳定身份。scope 是准入组等稳定标识，而非会随版本变化的 CIDR 摘要。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeeringObservationKey {
-    pub publisher: [u8; 32],
-    pub recipient: [u8; 32],
+    pub publisher: [u8; 6],
+    pub recipient: [u8; 6],
     pub direction: GrantPurpose,
     pub scope: [u8; 32],
 }
@@ -29,8 +29,8 @@ pub struct PeeringObservationKey {
 impl PeeringObservationKey {
     /// 返回用于 PeeringApproval.import_key 的规范标识。
     pub fn digest(&self) -> Result<[u8; 32]> {
-        if self.publisher == [0; 32]
-            || self.recipient == [0; 32]
+        if self.publisher == [0; 6]
+            || self.recipient == [0; 6]
             || self.publisher == self.recipient
             || self.scope == [0; 32]
         {

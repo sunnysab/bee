@@ -24,7 +24,7 @@ const SIGN_DOMAIN: &[u8] = b"mesh-service-object-v1\0";
 const ID_DOMAIN: &[u8] = b"mesh-service-object-id-v1\0";
 
 /// Bytes covered by the signature: magic..body length, body excluded.
-const PREFIX_LEN: usize = 111;
+const PREFIX_LEN: usize = 85;
 const SIG_LEN: usize = 64;
 const MAX_BODY: usize = 625;
 const MIN_RECORD: usize = PREFIX_LEN + 1 + SIG_LEN;
@@ -101,7 +101,7 @@ pub struct Claims {
 
 impl Claims {
     fn validate(&self) -> Result<()> {
-        if self.network == [0; 32] {
+        if self.network == [0; 6] {
             return Err(Error::Invalid("ZERO_NETWORK"));
         }
         if self.sequence == 0 {
@@ -191,16 +191,16 @@ impl Record {
         let record = Self {
             claims: Claims {
                 kind: Kind::from_byte(bytes[4])?,
-                network: bytes[5..37].try_into().expect("width checked"),
+                network: bytes[5..11].try_into().expect("width checked"),
                 issuer_revision: u64::from_be_bytes(
-                    bytes[69..77].try_into().expect("width checked"),
+                    bytes[43..51].try_into().expect("width checked"),
                 ),
-                sequence: u64::from_be_bytes(bytes[77..85].try_into().expect("width checked")),
-                issued: u64::from_be_bytes(bytes[85..93].try_into().expect("width checked")),
-                not_before: u64::from_be_bytes(bytes[93..101].try_into().expect("width checked")),
-                expires: u64::from_be_bytes(bytes[101..109].try_into().expect("width checked")),
+                sequence: u64::from_be_bytes(bytes[51..59].try_into().expect("width checked")),
+                issued: u64::from_be_bytes(bytes[59..67].try_into().expect("width checked")),
+                not_before: u64::from_be_bytes(bytes[67..75].try_into().expect("width checked")),
+                expires: u64::from_be_bytes(bytes[75..83].try_into().expect("width checked")),
             },
-            origin: bytes[37..69].try_into().expect("width checked"),
+            origin: bytes[11..43].try_into().expect("width checked"),
             body: bytes[PREFIX_LEN..PREFIX_LEN + body_len].to_vec(),
             signature: bytes[PREFIX_LEN + body_len..]
                 .try_into()
@@ -279,16 +279,16 @@ impl Record {
         let mut out = [0; PREFIX_LEN];
         out[..4].copy_from_slice(&SERVICE_OBJECT_MAGIC);
         out[4] = self.claims.kind as u8;
-        out[5..37].copy_from_slice(&self.claims.network);
-        out[37..69].copy_from_slice(&self.origin);
-        out[69..77].copy_from_slice(&self.claims.issuer_revision.to_be_bytes());
-        out[77..85].copy_from_slice(&self.claims.sequence.to_be_bytes());
-        out[85..93].copy_from_slice(&self.claims.issued.to_be_bytes());
-        out[93..101].copy_from_slice(&self.claims.not_before.to_be_bytes());
-        out[101..109].copy_from_slice(&self.claims.expires.to_be_bytes());
+        out[5..11].copy_from_slice(&self.claims.network);
+        out[11..43].copy_from_slice(&self.origin);
+        out[43..51].copy_from_slice(&self.claims.issuer_revision.to_be_bytes());
+        out[51..59].copy_from_slice(&self.claims.sequence.to_be_bytes());
+        out[59..67].copy_from_slice(&self.claims.issued.to_be_bytes());
+        out[67..75].copy_from_slice(&self.claims.not_before.to_be_bytes());
+        out[75..83].copy_from_slice(&self.claims.expires.to_be_bytes());
         // Callers validate first, so the body fits the field.
         let body_len = u16::try_from(self.body.len()).expect("validated body length");
-        out[109..111].copy_from_slice(&body_len.to_be_bytes());
+        out[83..85].copy_from_slice(&body_len.to_be_bytes());
         out
     }
 
@@ -305,7 +305,7 @@ impl Record {
 mod tests {
     use super::*;
 
-    const NET: NetworkId = [0x5a; 32];
+    const NET: NetworkId = [0x5a; 6];
     const ISSUED: u64 = 1_700_000_000;
     const KINDS: [Kind; 7] = [
         Kind::Policy,
@@ -358,7 +358,7 @@ mod tests {
             assert_eq!(Record::decode(&bytes).unwrap(), record);
             record.verify_signature(NET).unwrap();
             assert!(matches!(
-                record.verify_signature([0x5b; 32]),
+                record.verify_signature([0x5b; 6]),
                 Err(Error::Invalid("BAD_NETWORK"))
             ));
 
@@ -401,26 +401,26 @@ mod tests {
         let record =
             Record::signed(&issuer(), claims(Kind::ServiceDefinition), vec![0xab; 4]).unwrap();
         let bytes = record.encode().unwrap();
-        // Fixed layout: 111-byte prefix + 4-byte body + 64-byte signature.
-        assert_eq!(bytes.len(), 179);
+        // Fixed layout: 85-byte prefix + 4-byte body + 64-byte signature.
+        assert_eq!(bytes.len(), 153);
         assert_eq!(&bytes[..4], b"SERV");
         assert_eq!(bytes[4], Kind::ServiceDefinition as u8);
-        assert_eq!(&bytes[5..37], &NET);
-        assert_eq!(&bytes[37..69], &issuer().public());
-        assert_eq!(&bytes[69..77], &7u64.to_be_bytes());
-        assert_eq!(&bytes[77..85], &2u64.to_be_bytes());
-        assert_eq!(&bytes[85..93], &ISSUED.to_be_bytes());
-        assert_eq!(&bytes[93..101], &ISSUED.to_be_bytes());
-        assert_eq!(&bytes[101..109], &(ISSUED + 3600).to_be_bytes());
+        assert_eq!(&bytes[5..11], &NET);
+        assert_eq!(&bytes[11..43], &issuer().public());
+        assert_eq!(&bytes[43..51], &7u64.to_be_bytes());
+        assert_eq!(&bytes[51..59], &2u64.to_be_bytes());
+        assert_eq!(&bytes[59..67], &ISSUED.to_be_bytes());
+        assert_eq!(&bytes[67..75], &ISSUED.to_be_bytes());
+        assert_eq!(&bytes[75..83], &(ISSUED + 3600).to_be_bytes());
         assert_eq!(&bytes[PREFIX_LEN - 2..PREFIX_LEN], &4u16.to_be_bytes());
         assert_eq!(&bytes[PREFIX_LEN..PREFIX_LEN + 4], &[0xabu8; 4]);
         assert_eq!(&bytes[PREFIX_LEN + 4..], &record.signature[..]);
         assert_eq!(record.encode().unwrap(), bytes);
 
-        // 1-byte body is the smallest record (176), 625 the largest (800).
+        // 1-byte body is the smallest record (150), 625 the largest (774).
         let small = Record::signed(&issuer(), claims(Kind::ServiceInstance), vec![1]).unwrap();
         let small = small.encode().unwrap();
-        assert_eq!(small.len(), 176);
+        assert_eq!(small.len(), 150);
         // A zero-length body is not a valid service object.
         let mut empty = small.clone();
         empty[PREFIX_LEN - 2..PREFIX_LEN].copy_from_slice(&0u16.to_be_bytes());
@@ -496,7 +496,7 @@ mod tests {
         // The signed prefix is covered byte for byte: a structure-preserving edit of
         // the sequence fails only at the signature check.
         let mut bumped = good.clone();
-        bumped[77..85].copy_from_slice(&8u64.to_be_bytes());
+        bumped[51..59].copy_from_slice(&8u64.to_be_bytes());
         let bumped = Record::decode(&bumped).unwrap();
         assert_eq!(bumped.claims.sequence, 8);
         assert!(matches!(
@@ -520,11 +520,11 @@ mod tests {
         ));
 
         for (range, code) in [
-            (5..37, "ZERO_NETWORK"),
-            (37..69, "ZERO_ORIGIN"),
-            (77..85, "ZERO_SEQUENCE"),
-            (85..93, "ZERO_ISSUED"),
-            (93..101, "ZERO_NOT_BEFORE"),
+            (5..11, "ZERO_NETWORK"),
+            (11..43, "ZERO_ORIGIN"),
+            (51..59, "ZERO_SEQUENCE"),
+            (59..67, "ZERO_ISSUED"),
+            (67..75, "ZERO_NOT_BEFORE"),
         ] {
             let mut bytes = good.clone();
             bytes[range].fill(0);
@@ -536,7 +536,7 @@ mod tests {
 
         // Revision is a role: members must be non-zero, GuestConsent must be zero.
         let mut member = good.clone();
-        member[69..77].fill(0);
+        member[43..51].fill(0);
         assert!(matches!(
             Record::decode(&member),
             Err(Error::Invalid("ZERO_REVISION"))
@@ -545,7 +545,7 @@ mod tests {
             .unwrap()
             .encode()
             .unwrap();
-        consent[69..77].copy_from_slice(&1u64.to_be_bytes());
+        consent[43..51].copy_from_slice(&1u64.to_be_bytes());
         assert!(matches!(
             Record::decode(&consent),
             Err(Error::Invalid("CONSENT_WITH_REVISION"))
@@ -593,7 +593,7 @@ mod tests {
             Err(Error::Invalid("ZERO_SEQUENCE"))
         ));
         let mut zero_network = claims(Kind::ServiceDefinition);
-        zero_network.network = [0; 32];
+        zero_network.network = [0; 6];
         assert!(matches!(
             Record::signed(&issuer, zero_network, vec![1]),
             Err(Error::Invalid("ZERO_NETWORK"))

@@ -5,7 +5,7 @@ use crate::routing::CidrPrefix;
 use crate::{Error, Result};
 use std::net::IpAddr;
 
-const NET: [u8; 32] = [7; 32];
+const NET: [u8; 6] = [7; 6];
 const NOW: u64 = 1000;
 
 fn rule() -> PacketFilterRule {

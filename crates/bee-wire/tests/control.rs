@@ -101,7 +101,7 @@ fn punch_carries_the_drift_challenge() {
 fn punch_rejects_a_drift_challenge_outside_phase_two_or_three() {
     for phase in [0, 1, 4] {
         let error = ControlError::Extensions("drift challenge requires phase 2 or 3");
-        assert_eq!(punch(phase, Some([7; 16])).encode(), Err(error.clone()));
+        assert_eq!(punch(phase, Some([7; 16])).encode(), Err(error));
         let mut bytes = punch(2, Some([7; 16])).encode().unwrap();
         bytes[40] = phase;
         assert_eq!(Payload::decode(0x15, &bytes), Err(error));
@@ -1598,13 +1598,13 @@ fn membership_ticket_tlv_is_optional_bounded_and_neighbor_initial_only() {
         step: 1,
         cookie: [0; 16],
         noise: vec![2; 32],
-        ticket: Some(vec![0x55; 189]),
+        ticket: Some(vec![0x55; MEMBERSHIP_TICKET_LEN]),
     };
     let bytes = payload.encode().unwrap();
-    assert_eq!(bytes.len(), 267);
-    assert_eq!(&bytes[67..76], &[0, 198, 0x80, 2, 0, 1, 2, 0x80, 6]);
+    assert_eq!(bytes.len(), 241);
+    assert_eq!(&bytes[67..76], &[0, 172, 0x80, 2, 0, 1, 2, 0x80, 6]);
     assert_eq!(Payload::decode(1, &bytes).unwrap(), payload);
-    for length in [0, 188, 190] {
+    for length in [0, MEMBERSHIP_TICKET_LEN - 1, MEMBERSHIP_TICKET_LEN + 1] {
         let mut bad = payload.clone();
         if let Payload::Signal { ticket, .. } = &mut bad {
             *ticket = Some(vec![0; length]);
@@ -1688,7 +1688,7 @@ fn historical_proof_is_policy_only_and_never_a_signal_ticket() {
         historical_ticket: Some(ticket.clone()),
     };
     let bytes = p.encode().unwrap();
-    assert_eq!(bytes.len(), 938);
+    assert_eq!(bytes.len(), 912);
     assert_eq!(Payload::decode(0x13, &bytes).unwrap(), p);
     let mut wrong_kind = bytes.clone();
     wrong_kind[6] = 2;
@@ -1701,8 +1701,8 @@ fn historical_proof_is_policy_only_and_never_a_signal_ticket() {
     }
     let mut duplicate = bytes.clone();
     let ext = duplicate[743..745].to_vec();
-    assert_eq!(ext, 193u16.to_be_bytes());
-    duplicate[743..745].copy_from_slice(&386u16.to_be_bytes());
+    assert_eq!(ext, 167u16.to_be_bytes());
+    duplicate[743..745].copy_from_slice(&334u16.to_be_bytes());
     duplicate.extend_from_slice(&bytes[745..]);
     assert!(Payload::decode(0x13, &duplicate).is_err());
     let mut non_policy = service_object(SERVICE_OBJECT_MIN);
@@ -1717,30 +1717,30 @@ fn historical_proof_is_policy_only_and_never_a_signal_ticket() {
     );
     assert!(
         Payload::ServiceObject {
-            record: service_object(800),
+            record: service_object(SERVICE_OBJECT_MAX + 1),
             historical_ticket: Some(ticket.clone())
         }
         .encode()
         .is_err()
     );
-    // A historical-ticket TLV costs a 4-byte record/extensions prefix and a
-    // 4-byte TLV header plus its 189-byte value: 792 bytes remain for the record.
+    // A historical-ticket TLV costs an 8-byte prefix and header plus its 163-byte
+    // value; the record cap binds before the payload budget does.
     let max_with_proof = Payload::ServiceObject {
-        record: service_object(SERVICE_OBJECT_MAX - 8),
+        record: service_object(SERVICE_OBJECT_MAX),
         historical_ticket: Some(ticket.clone()),
     };
     let bytes = max_with_proof.encode().unwrap();
-    assert_eq!(bytes.len(), SERVICE_PAYLOAD_MAX);
+    assert_eq!(bytes.len(), SERVICE_OBJECT_MAX + 8 + MEMBERSHIP_TICKET_LEN);
     assert_eq!(Payload::decode(0x13, &bytes).unwrap(), max_with_proof);
     assert!(
         Payload::ServiceObject {
-            record: service_object(SERVICE_OBJECT_MAX - 7),
+            record: service_object(SERVICE_OBJECT_MAX + 1),
             historical_ticket: Some(ticket.clone())
         }
         .encode()
         .is_err()
     );
-    for n in [188, 190] {
+    for n in [MEMBERSHIP_TICKET_LEN - 1, MEMBERSHIP_TICKET_LEN + 1] {
         assert!(
             Payload::ServiceObject {
                 record: service_object(176),
@@ -1756,9 +1756,9 @@ fn historical_proof_is_policy_only_and_never_a_signal_ticket() {
     }
     .encode()
     .unwrap();
-    ack[17..19].copy_from_slice(&193u16.to_be_bytes());
+    ack[17..19].copy_from_slice(&167u16.to_be_bytes());
     ack.extend(HISTORICAL_MEMBERSHIP_TLV.to_be_bytes());
-    ack.extend(189u16.to_be_bytes());
+    ack.extend(163u16.to_be_bytes());
     ack.extend(ticket);
     assert!(Payload::decode(0x0f, &ack).is_err());
 }
@@ -1852,14 +1852,14 @@ fn route_records_are_unicast_bounded_and_carry_no_ack() {
 fn peering_payloads(noise_len: usize, grant_len: usize) -> [Payload; 2] {
     [
         Payload::PeeringSignal {
-            instance: Box::new([1; 194]),
+            instance: Box::new([1; PEERING_INSTANCE_LEN]),
             step: 1,
             cookie: [2; 16],
             noise: vec![3; noise_len],
             grant: vec![4; grant_len],
         },
         Payload::PeeringAdmit {
-            instance: Box::new([1; 194]),
+            instance: Box::new([1; PEERING_INSTANCE_LEN]),
             noise: vec![3; noise_len],
             grant: vec![4; grant_len],
         },
@@ -1916,7 +1916,11 @@ fn peering_rejects_oversized_noise_and_grant() {
         }
         for payload in peering_payloads(1, 1) {
             let mut bytes = payload.encode().unwrap();
-            let noise_offset = if payload.code() == 0x18 { 213 } else { 196 };
+            let noise_offset = if payload.code() == 0x18 {
+                PEERING_INSTANCE_LEN + 19
+            } else {
+                PEERING_INSTANCE_LEN + 2
+            };
             let offset = if noise > 1 {
                 noise_offset
             } else {
@@ -1941,7 +1945,7 @@ fn peering_rejects_invalid_step() {
         }
         assert_eq!(payload.encode(), Err(ControlError::Invalid("peering step")));
         let mut bytes = peering_payloads(1, 1)[0].encode().unwrap();
-        bytes[196] = step;
+        bytes[PEERING_INSTANCE_LEN + 2] = step;
         assert_eq!(
             Payload::decode(0x18, &bytes),
             Err(ControlError::Invalid("peering step"))

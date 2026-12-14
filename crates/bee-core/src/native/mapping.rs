@@ -184,7 +184,7 @@ mod tests {
             .as_secs();
         let mesh: SocketAddr = "100.64.1.2:4000".parse().unwrap();
         Spec {
-            network_id: [1; 32],
+            network_id: [1; 6],
             local_node_id: node_id(&[2; 32]),
             pins: Some(Pins {
                 source: [3; 32],

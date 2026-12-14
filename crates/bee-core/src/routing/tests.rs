@@ -539,22 +539,22 @@ fn signed_record_binds_advertiser_network_window_and_bytes() {
     let identity = Identity::generate().unwrap();
     let mut claim = ad("10.0.0.0", 24, 1, "site");
     claim.advertiser = identity.id();
-    let record = RouteRecord::sign(claim.clone(), &identity, [7; 32], [3; 16], 100, 160).unwrap();
+    let record = RouteRecord::sign(claim.clone(), &identity, [7; 6], [3; 16], 100, 160).unwrap();
     let bytes = record.encode().unwrap();
     assert!(is_route_record(&bytes));
     assert_eq!(RouteRecord::decode(&bytes).unwrap(), record);
-    assert!(record.verify_origin([7; 32], 100).is_ok());
+    assert!(record.verify_origin([7; 6], 100).is_ok());
     // 跨网络、窗口外、未来签发与篡改都必须失败。
     assert!(matches!(
-        record.verify_origin([8; 32], 100),
+        record.verify_origin([8; 6], 100),
         Err(Error::Invalid("ROUTE_BAD_NETWORK"))
     ));
     assert!(matches!(
-        record.verify_origin([7; 32], 160),
+        record.verify_origin([7; 6], 160),
         Err(Error::Invalid("ROUTE_ADVERTISEMENT_EXPIRED"))
     ));
     assert!(matches!(
-        record.verify_origin([7; 32], 0),
+        record.verify_origin([7; 6], 0),
         Err(Error::Invalid("ROUTE_ISSUED_IN_FUTURE"))
     ));
     let mut corrupted = bytes.clone();
@@ -562,23 +562,23 @@ fn signed_record_binds_advertiser_network_window_and_bytes() {
     assert!(matches!(
         RouteRecord::decode(&corrupted)
             .unwrap()
-            .verify_origin([7; 32], 100),
+            .verify_origin([7; 6], 100),
         Err(Error::Invalid("ROUTE_BAD_SIGNATURE"))
     ));
     // 一个广告者不能签下另一个广告者的前缀。
     let mut foreign = claim.clone();
     foreign.advertiser = [9; 32];
     assert!(matches!(
-        RouteRecord::sign(foreign, &identity, [7; 32], [3; 16], 100, 160),
+        RouteRecord::sign(foreign, &identity, [7; 6], [3; 16], 100, 160),
         Err(Error::Invalid("ROUTE_FORGED_ADVERTISER"))
     ));
     // 窗口必须有限且非空。
-    assert!(RouteRecord::sign(claim.clone(), &identity, [7; 32], [3; 16], 100, 100).is_err());
+    assert!(RouteRecord::sign(claim.clone(), &identity, [7; 6], [3; 16], 100, 100).is_err());
     assert!(
         RouteRecord::sign(
             claim.clone(),
             &identity,
-            [7; 32],
+            [7; 6],
             [3; 16],
             0,
             MAX_ADVERTISEMENT_TTL_SECS + 1
@@ -593,10 +593,10 @@ fn signed_record_binds_advertiser_network_window_and_bytes() {
     trailing.push(0);
     assert!(RouteRecord::decode(&trailing).is_err());
     let mut flags = bytes.clone();
-    flags[101] |= 2;
+    flags[75] |= 2;
     assert!(RouteRecord::decode(&flags).is_err());
     // 撤销记录必须是更高的版本，且窗口同样受限。
-    let withdrawal = RouteRecord::withdraw(claim.clone(), &identity, [7; 32], [3; 16], 100, 160);
+    let withdrawal = RouteRecord::withdraw(claim.clone(), &identity, [7; 6], [3; 16], 100, 160);
     let withdrawal = withdrawal.unwrap();
     assert!(withdrawal.withdraw);
     assert_eq!(

@@ -702,9 +702,11 @@ mod tests {
 
     fn link() -> PeerLinkId {
         PeerLinkId {
-            pair: NetworkPairId::derive([1; 32], [2; 32]).unwrap(),
-            local_network: [1; 32],
-            remote_network: [2; 32],
+            pair: NetworkPairId::derive([1; 6], &[1; 32], [2; 6], &[2; 32]).unwrap(),
+            local_network: [1; 6],
+            remote_network: [2; 6],
+            local_root: [1; 32],
+            remote_root: [2; 32],
             local_node: [3; 32],
             remote_node: [4; 32],
             local_role: Role::Gateway,
@@ -830,7 +832,7 @@ mod tests {
     fn peering_member_and_static_flows_have_no_owner() {
         let now = Instant::now();
         for scope in [
-            SessionScope::Member([1; 32]),
+            SessionScope::Member([1; 6]),
             SessionScope::Peering(link().context().unwrap()),
         ] {
             let mut table = Conntrack::new(MAX_ENTRIES);
@@ -889,7 +891,7 @@ mod tests {
     fn peering_dynamic_and_ordinary_capacities_are_independent() {
         let now = Instant::now();
         let dynamic = SessionScope::Dynamic(link());
-        let ordinary = SessionScope::Member([1; 32]);
+        let ordinary = SessionScope::Member([1; 6]);
         let mut table = Conntrack::new(2);
         allowed(
             evaluate(&mut table, &ordinary, false, 30000, AUTH, now),

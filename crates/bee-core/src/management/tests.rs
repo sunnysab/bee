@@ -488,28 +488,28 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
         let bytes = op.encode().unwrap();
         assert_eq!(Op::decode(&bytes).unwrap(), op);
         assert_eq!(op.id().unwrap(), Op::decode(&bytes).unwrap().id().unwrap());
-        assert_eq!(bytes.len(), 201 + action.encode().unwrap().len());
+        assert_eq!(bytes.len(), 175 + action.encode().unwrap().len());
     }
 
-    // Frozen offsets for one zero-parent op: 201 fixed + 22-byte guest policy.
+    // Frozen offsets for one zero-parent op: 175 fixed + 22-byte guest policy.
     let policy = actions[9].clone();
     let op = Op::signed(&author, claims(3, NOW, [0; 32], vec![]), policy).unwrap();
     let bytes = op.encode().unwrap();
-    assert_eq!(bytes.len(), 223);
+    assert_eq!(bytes.len(), 197);
     assert_eq!(&bytes[..4], b"OPER");
     assert_eq!(&bytes[4..6], &1u16.to_be_bytes());
-    assert_eq!(&bytes[6..38], &NET);
-    assert_eq!(&bytes[38..46], &EPOCH.to_be_bytes());
-    assert_eq!(&bytes[78..86], &3u64.to_be_bytes());
-    assert_eq!(bytes[134], 0);
-    assert_eq!(&bytes[135..137], &22u16.to_be_bytes());
-    assert_eq!(bytes[137], 10);
-    assert_eq!(&bytes[137..159], &actions[9].encode().unwrap()[..]);
+    assert_eq!(&bytes[6..12], &NET);
+    assert_eq!(&bytes[12..20], &EPOCH.to_be_bytes());
+    assert_eq!(&bytes[52..60], &3u64.to_be_bytes());
+    assert_eq!(bytes[108], 0);
+    assert_eq!(&bytes[109..111], &22u16.to_be_bytes());
+    assert_eq!(bytes[111], 10);
+    assert_eq!(&bytes[111..133], &actions[9].encode().unwrap()[..]);
 
-    // Config ABI figures: 201 fixed, 585 current maximum op, 118 seal overhead, 703/918.
-    assert_eq!(201 + 4 * 32 + 256, 585);
+    // Config ABI figures: 175 fixed, 559 current maximum op, 118 seal overhead, 677/892.
+    assert_eq!(175 + 4 * 32 + 256, 559);
     assert_eq!(MAX_OP, 800);
-    assert_eq!(118 + 585, 703);
+    assert_eq!(118 + 559, 677);
     assert_eq!(MAX_COMMIT, 918);
     assert_eq!(MAX_ACTION, 256);
     assert_eq!(MAX_PARENTS, 4);
@@ -617,25 +617,25 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     )
     .unwrap();
     let bytes = op.encode().unwrap();
-    assert_eq!(bytes.len(), 201 + 64 + 43);
+    assert_eq!(bytes.len(), 175 + 64 + 43);
     for cut in 0..bytes.len() {
         assert!(Op::decode(&bytes[..cut]).is_err(), "truncated at {cut}");
     }
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(Op::decode(&trailing).is_err());
-    let action_at = 135 + 64 + 2;
+    let action_at = 109 + 64 + 2;
     // Each mutation starts from the same valid encoding. Some cases only require rejection.
     for (offset, replacement, expected) in [
         (3, b"2".as_slice(), Some("MANAGEMENT_BAD_OP_MAGIC")),
         (5, &[2], Some("MANAGEMENT_BAD_OP_SCHEMA")),
-        (134, &[5], None),
-        (135, &[9; 32], Some("MANAGEMENT_BAD_PARENTS")),
-        (135, &[2; 32], None),
-        (135, &[0; 32], None),
-        (38, &[0; 8], Some("MANAGEMENT_ZERO_EPOCH")),
+        (108, &[5], None),
+        (109, &[9; 32], Some("MANAGEMENT_BAD_PARENTS")),
+        (109, &[2; 32], None),
+        (109, &[0; 32], None),
+        (12, &[0; 8], Some("MANAGEMENT_ZERO_EPOCH")),
         // Author sequences start at one.
-        (78, &[0; 8], Some("MANAGEMENT_ZERO_AUTHOR_SEQ")),
+        (52, &[0; 8], Some("MANAGEMENT_ZERO_AUTHOR_SEQ")),
         (action_at, &[19], Some("MANAGEMENT_BAD_ACTION_TAG")),
         (action_at - 1, &[0], Some("MANAGEMENT_BAD_ACTION_LENGTH")),
     ] {
@@ -746,7 +746,7 @@ fn wrong_network_epoch_and_signature_never_commit() {
     let mut state = fresh();
     let author = admin();
     let mut crossed = claims(1, NOW, [0; 32], vec![]);
-    crossed.network = [9; 32];
+    crossed.network = [9; 6];
     let op = Op::signed(&author, crossed, add_member([0x21; 32], PERMANENT)).unwrap();
     assert!(matches!(
         op.verify(NET, EPOCH, NOW),

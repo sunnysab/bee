@@ -504,7 +504,7 @@ impl Source {
 /// must stay inside their documented ceilings.
 fn validate(spec: &Spec, topology: Topology) -> Result<()> {
     require(
-        spec.network_id != [0; 32]
+        spec.network_id != [0; 6]
             && spec.local_node_id != [0; 32]
             && spec.pins.as_ref().is_none_or(|pins| {
                 pins.source != [0; 32] && pins.review != [0; 32] && pins.authorization != [0; 32]
@@ -1348,7 +1348,7 @@ mod tests {
 
     fn fixture() -> Spec {
         Spec {
-            network_id: [1; 32],
+            network_id: [1; 6],
             local_node_id: node_id(&[2; 32]),
             pins: Some(Pins {
                 source: [3; 32],
@@ -1496,7 +1496,7 @@ mod tests {
     #[test]
     fn malformed_structures_and_authorities_fail() {
         let changes: &[fn(&mut Spec)] = &[
-            |s| s.network_id = [0; 32],
+            |s| s.network_id = [0; 6],
             |s| s.local_node_id = [0; 32],
             |s| s.pins.as_mut().unwrap().source = [0; 32],
             |s| s.pins.as_mut().unwrap().review = [0; 32],
@@ -1696,7 +1696,7 @@ mod tests {
     fn authority_identity_and_resource_subsets() {
         let a = fixture();
         let changes: &[fn(&mut Spec)] = &[
-            |s| s.network_id = [9; 32],
+            |s| s.network_id = [9; 6],
             |s| s.cleanup_id = Some([9; 16]),
             |s| s.pins.as_mut().unwrap().source = [9; 32],
             |s| s.pins.as_mut().unwrap().review = [9; 32],
@@ -2761,7 +2761,7 @@ mod tests {
     #[cfg(feature = "isolated-kernel-fixture")]
     fn isolated() -> Spec {
         Spec {
-            network_id: [1; 32],
+            network_id: [1; 6],
             local_node_id: node_id(&[2; 32]),
             pins: None,
             created_at: Some(1000),

@@ -26,7 +26,7 @@ impl Fixture {
         let (mut lab, ipam, address) = peering_reserved_fixture();
         let key = PeeringObservationKey {
             publisher: NET,
-            recipient: [7; 32],
+            recipient: [7; 6],
             direction: GrantPurpose::PublisherToRecipient,
             scope: [3; 32],
         };
@@ -73,7 +73,7 @@ impl Fixture {
         .unwrap();
         let grant = MemberGrant {
             publisher: NET,
-            recipient: [7; 32],
+            recipient: [7; 6],
             audience: [3; 32],
             declaration: [4; 32],
             subject: host().public(),
@@ -128,6 +128,7 @@ impl Fixture {
             observations: &self.observations,
             observation_key: self.key,
             gateway: peer().id(),
+            pair: NetworkPairId::derive(NET, &[1; 32], [7; 6], &[2; 32]).unwrap(),
             grant: self.grant.clone(),
             signer: &self.signer,
             wall: NOW,
@@ -135,7 +136,7 @@ impl Fixture {
     }
     fn withdrawal(&self, target: WithdrawalTarget) -> Withdrawal {
         Withdrawal {
-            pair: NetworkPairId::derive(NET, [7; 32]).unwrap(),
+            pair: NetworkPairId::derive(NET, &[1; 32], [7; 6], &[2; 32]).unwrap(),
             target,
             generation: 1,
             sequence: 1,
@@ -293,7 +294,7 @@ fn peering_issuer_denial_and_persistence_failure() {
 #[test]
 fn peering_issuer_revocation_scopes_restart_and_capacity() {
     let f = Fixture::new();
-    let pair = NetworkPairId::derive(NET, [7; 32]).unwrap();
+    let pair = NetworkPairId::derive(NET, &[1; 32], [7; 6], &[2; 32]).unwrap();
     let mut issuer = f.open(3);
     for target in [
         WithdrawalTarget::Gateway(peer().id()),

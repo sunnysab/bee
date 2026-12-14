@@ -114,6 +114,12 @@ pub struct Handshake {
     initiator: NodeId,
     responder: NodeId,
     peer_verified_until: Option<u64>,
+    peer_certificate_not_before: Option<u64>,
+    certificate_not_before: u64,
+    certificate_expires: u64,
+    dynamic_boot: bool,
+    local_boot: Option<[u8; 16]>,
+    peer_boot: Option<[u8; 16]>,
     mode: Mode,
     contribution: Option<Zeroizing<[u8; 32]>>,
     peer_contribution: Option<Zeroizing<[u8; 32]>>,
@@ -232,17 +238,34 @@ impl Handshake {
         } else {
             builder.build_responder()?
         };
+        let certificate = local.certificate(
+            certificate_network,
+            now.saturating_sub(FUTURE_ISSUE_SKEW_SECS),
+            now.saturating_add(7200),
+        );
+        let certificate_not_before = u64::from_be_bytes(
+            certificate[70..78]
+                .try_into()
+                .expect("fixed certificate length"),
+        );
+        let certificate_expires = u64::from_be_bytes(
+            certificate[78..86]
+                .try_into()
+                .expect("fixed certificate length"),
+        );
         Ok(Self {
             noise,
-            certificate: local.certificate(
-                certificate_network,
-                now.saturating_sub(FUTURE_ISSUE_SKEW_SECS),
-                now.saturating_add(7200),
-            ),
+            certificate,
             scope,
             initiator: i,
             responder: r,
             peer_verified_until: None,
+            peer_certificate_not_before: None,
+            certificate_not_before,
+            certificate_expires,
+            dynamic_boot: false,
+            local_boot: None,
+            peer_boot: None,
             mode,
             contribution: if mode != Mode::EndToEnd {
                 Some(Zeroizing::new(random()?))
@@ -256,7 +279,7 @@ impl Handshake {
         let first = self.noise.is_initiator() && self.noise.get_remote_static().is_none();
         let mut payload = Zeroizing::new(Vec::new());
         if !first {
-            payload.extend([1, self.mode as u8]);
+            payload.extend([if self.dynamic_boot { 2 } else { 1 }, self.mode as u8]);
             payload.extend((self.certificate.len() as u16).to_be_bytes());
             payload.extend(&self.certificate);
             match &self.contribution {
@@ -265,6 +288,10 @@ impl Handshake {
                     payload.extend(&value[..]);
                 }
                 None => payload.push(0),
+            }
+            if self.dynamic_boot {
+                payload.push(u8::from(self.local_boot.is_some()));
+                payload.extend(self.local_boot.unwrap_or([0; 16]));
             }
         }
         let mut out = vec![0; 512];
@@ -305,21 +332,40 @@ impl Handshake {
             };
             let contribution_len = if self.mode != Mode::EndToEnd { 32 } else { 0 };
             let certificate_len = crate::identity::CERT_LEN;
-            if n != 5 + certificate_len + contribution_len
-                || payload[0] != 1
+            let boot_len = if self.dynamic_boot { 17 } else { 0 };
+            if n != 5 + certificate_len + contribution_len + boot_len
+                || payload[0] != if self.dynamic_boot { 2 } else { 1 }
                 || payload[1] != self.mode as u8
                 || u16::from_be_bytes([payload[2], payload[3]]) as usize != certificate_len
                 || payload[4 + certificate_len] as usize != contribution_len
             {
                 return Err(Error::Invalid("BAD_NOISE_PAYLOAD"));
             }
-            let verified_until = verify(&payload[4..4 + certificate_len], expected, remote)?;
+            let certificate = &payload[4..4 + certificate_len];
+            let verified_until = verify(certificate, expected, remote)?;
+            // 时间下界来自已验签的 identity certificate。
+            self.peer_certificate_not_before = Some(u64::from_be_bytes(
+                certificate[70..78]
+                    .try_into()
+                    .expect("checked certificate length"),
+            ));
             if contribution_len != 0 {
                 self.peer_contribution = Some(Zeroizing::new(
-                    payload[5 + certificate_len..n]
+                    payload[5 + certificate_len..5 + certificate_len + contribution_len]
                         .try_into()
                         .expect("checked contribution length"),
                 ));
+            }
+            if self.dynamic_boot {
+                let offset = 5 + certificate_len + contribution_len;
+                let boot: [u8; 16] = payload[offset + 1..n]
+                    .try_into()
+                    .expect("checked boot length");
+                self.peer_boot = match payload[offset] {
+                    0 if boot == [0; 16] => None,
+                    1 if boot != [0; 16] => Some(boot),
+                    _ => return Err(Error::Invalid("BAD_PEERING_BOOT")),
+                };
             }
             self.peer_verified_until = Some(verified_until);
         } else if n != 0 {
@@ -535,8 +581,15 @@ impl DynamicPeeringHandshake {
         grants: &[[u8; 32]],
         is_initiator: bool,
         wall: u64,
+        local_boot: Option<[u8; 16]>,
     ) -> Result<Self> {
         instance.encode()?;
+        if version != 2 {
+            return Err(Error::Invalid("PEERING_VERSION_UNSUPPORTED"));
+        }
+        if local_boot == Some([0; 16]) {
+            return Err(Error::Invalid("BAD_PEERING_BOOT"));
+        }
         let link = instance.link;
         if local.id() != link.local_node {
             return Err(Error::Invalid("BAD_PEERING_ROLE"));
@@ -546,15 +599,18 @@ impl DynamicPeeringHandshake {
             (link.remote_network, link.remote_node),
         )?;
         let prologue = instance.prologue(version, grants);
+        let mut state = Handshake::build_with_prologue(
+            local,
+            (SessionScope::Dynamic(link), link.local_network),
+            (link.remote_node, is_initiator),
+            Mode::Peering,
+            wall,
+            &prologue,
+        )?;
+        state.dynamic_boot = true;
+        state.local_boot = local_boot;
         Ok(Self {
-            state: Handshake::build_with_prologue(
-                local,
-                (SessionScope::Dynamic(link), link.local_network),
-                (link.remote_node, is_initiator),
-                Mode::Peering,
-                wall,
-                &prologue,
-            )?,
+            state,
             instance,
             remote_grant: None,
         })
@@ -606,6 +662,8 @@ impl DynamicPeeringHandshake {
             || remote.link.pair != link.pair
             || remote.link.local_network != link.remote_network
             || remote.link.remote_network != link.local_network
+            || remote.link.local_root != link.remote_root
+            || remote.link.remote_root != link.local_root
             || remote.link.local_node != link.remote_node
             || remote.link.remote_node != link.local_node
             || remote.link.local_role != link.remote_role
@@ -652,14 +710,23 @@ impl DynamicPeeringHandshake {
         let grant = self
             .remote_grant
             .ok_or(Error::Invalid("PEERING_GRANT_REQUIRED"))?;
+        let certificate_expires = self
+            .state
+            .peer_verified_until
+            .ok_or(Error::Invalid("HANDSHAKE_NOT_AUTHENTICATED"))?
+            .min(self.state.certificate_expires);
+        let certificate_not_before = self.state.certificate_not_before.max(
+            self.state
+                .peer_certificate_not_before
+                .ok_or(Error::Invalid("HANDSHAKE_NOT_AUTHENTICATED"))?,
+        );
         if !(grant.not_before..grant.expires).contains(&wall)
-            || self
-                .state
-                .peer_verified_until
-                .is_none_or(|until| wall >= until)
+            || !(certificate_not_before..certificate_expires).contains(&wall)
         {
             return Err(Error::Invalid("PEERING_GRANT_EXPIRED"));
         }
+        let local_boot = self.state.local_boot;
+        let peer_boot = self.state.peer_boot;
         let hop = self.state.hop_keys(hash)?;
         let data = self.state.finish_data(hash, now / 1000);
         Ok(DynamicPeeringSession {
@@ -667,6 +734,11 @@ impl DynamicPeeringHandshake {
             hop,
             data,
             grant,
+            local_boot,
+            peer_boot,
+            certificate_not_before,
+            certificate_expires,
+            proof: hash,
         })
     }
 }
@@ -678,6 +750,35 @@ pub struct DynamicPeeringSession {
     pub data: Session,
     /// 握手中验证过的对端成员凭据。
     pub grant: MemberGrant,
+    /// 双方在 Noise 认证明文中声明的进程启动标识。
+    local_boot: Option<[u8; 16]>,
+    peer_boot: Option<[u8; 16]>,
+    /// 双方握手证书的共同有效窗口，Unix 秒。
+    certificate_not_before: u64,
+    certificate_expires: u64,
+    proof: [u8; 32],
+}
+
+impl DynamicPeeringSession {
+    pub fn local_boot(&self) -> Option<[u8; 16]> {
+        self.local_boot
+    }
+
+    pub fn peer_boot(&self) -> Option<[u8; 16]> {
+        self.peer_boot
+    }
+
+    pub fn certificate_not_before(&self) -> u64 {
+        self.certificate_not_before
+    }
+
+    pub fn certificate_expires(&self) -> u64 {
+        self.certificate_expires
+    }
+
+    pub fn proof(&self) -> [u8; 32] {
+        self.proof
+    }
 }
 
 pub struct PeeringSession {
@@ -1132,7 +1233,7 @@ pub(crate) mod tests {
     pub fn pair() -> (Session, Session) {
         let a = Identity::generate().unwrap();
         let b = Identity::generate().unwrap();
-        let mut trust = Trust::new([1; 32]);
+        let mut trust = Trust::new([1; 6]);
         trust.add(a.public(), true, true);
         trust.add(b.public(), true, true);
         let mut i = Handshake::new(&a, &trust, b.id(), true, [7; 16], 1000).unwrap();
@@ -1182,7 +1283,7 @@ pub(crate) mod tests {
         let (tx, mut rx) = pair();
         let (_, mut next_epoch) = pair();
         let key = Arc::new(
-            hop::derive([1; 32], [2; 32], [3; 32], &[4; 32], &[5; 32], &[6; 32])
+            hop::derive([1; 6], [2; 32], [3; 32], &[4; 32], &[5; 32], &[6; 32])
                 .unwrap()
                 .0,
         );
@@ -1398,7 +1499,7 @@ pub(crate) mod tests {
     fn noise_handshake_accepts_the_control_clock_skew_boundary() {
         let a = Identity::generate().unwrap();
         let b = Identity::generate().unwrap();
-        let mut trust = Trust::new([1; 32]);
+        let mut trust = Trust::new([1; 6]);
         trust.add(a.public(), true, true);
         trust.add(b.public(), true, true);
         for offset in [FUTURE_ISSUE_SKEW_SECS, FUTURE_ISSUE_SKEW_SECS + 1] {
@@ -1441,7 +1542,7 @@ pub(crate) mod tests {
             bytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"),
             bytes("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"),
         );
-        let mut t = Trust::new([1; 32]);
+        let mut t = Trust::new([1; 6]);
         t.add(a.public(), true, true);
         t.add(b.public(), true, true);
         let context = prologue(t.network, a.id(), b.id(), [7; 16], Mode::EndToEnd);
@@ -1470,29 +1571,29 @@ pub(crate) mod tests {
         assert_eq!(i.noise.get_handshake_hash(), r.noise.get_handshake_hash());
         assert_eq!(
             hex(i.noise.get_handshake_hash()),
-            "74d170ad1b162af5ba0866ba09e0d16c9b9a0a3b5c42c96168d7344b606b8fb7"
+            "9d8933d3d4d50540e5a973e13d3df9d62400236720862c4a8fc71aa175bf061f"
         );
         let i = i.finish(0).unwrap();
         let mut r = r.finish(0).unwrap();
-        assert_eq!(hex(&i.epoch), "8ec7d95479311d37348ce0c9b58ab3e9");
+        assert_eq!(hex(&i.epoch), "a2f43ebee91fcacf72c5e7fc6c39737e");
         assert_eq!(
             hex(&one),
             "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22"
         );
         assert_eq!(
             hex(&i.aad.encode(bee_wire::DATA_PREFIX, i.aad.send_direction)),
-            "6d6573682d646174612d76310011010101010101010101010101010101010101010101010101010101010101010199cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b008ec7d95479311d37348ce0c9b58ab3e9"
+            "6d6573682d646174612d76310011010101010101000000000000000000000000000000000000000000000000000099cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b00a2f43ebee91fcacf72c5e7fc6c39737e"
         );
         assert_eq!(
             hex(&i
                 .aad
                 .encode(bee_wire::fragment::DATA_PREFIX, i.aad.send_direction)),
-            "6d6573682d646174612d76310012010101010101010101010101010101010101010101010101010101010101010199cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b008ec7d95479311d37348ce0c9b58ab3e9"
+            "6d6573682d646174612d76310012010101010101000000000000000000000000000000000000000000000000000099cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b00a2f43ebee91fcacf72c5e7fc6c39737e"
         );
         let encrypted = i.encrypt(&ip(), 100, 8, 0).unwrap();
         assert_eq!(
             hex(&encrypted),
-            "110800640000000000000000efe23f9d89c8dbfcb2cdcbdaa028dada085c296df86f7778e61201a96cb193b18141479a55958dfa"
+            "110800640000000000000000efe23f9d89c8dbfcb2cdcbdaa028dada085c296df86f77780170332c9884a0ef2557c2bf0b532574"
         );
         assert_ne!(&i.epoch[..], &i.send[..16]);
         assert_eq!(r.decrypt(&encrypted).unwrap(), ip());
@@ -1513,12 +1614,12 @@ pub(crate) mod tests {
     fn wrong_role_or_network_fails() {
         let a = Identity::generate().unwrap();
         let b = Identity::generate().unwrap();
-        let mut trust = Trust::new([1; 32]);
+        let mut trust = Trust::new([1; 6]);
         trust.add(a.public(), false, true);
         trust.add(b.public(), false, true);
         let mut i = Handshake::new(&a, &trust, b.id(), true, [7; 16], 1000).unwrap();
         let mut other = trust.clone();
-        other.network = [2; 32];
+        other.network = [2; 6];
         let mut r = Handshake::new(&b, &other, a.id(), false, [7; 16], 1000).unwrap();
         r.read(&i.write().unwrap(), &other, 1000).unwrap();
         assert!(i.read(&r.write().unwrap(), &trust, 1000).is_err());
@@ -1579,7 +1680,7 @@ mod handshake_tests {
     fn pair(mode: Mode) -> (Trust, Handshake, Handshake) {
         let a = Identity::generate().unwrap();
         let b = Identity::generate().unwrap();
-        let mut trust = Trust::new([1; 32]);
+        let mut trust = Trust::new([1; 6]);
         // Neighbor authentication must not implicitly grant application DATA permission.
         let data = mode == Mode::EndToEnd;
         trust.add(a.public(), true, data);
@@ -1633,8 +1734,8 @@ mod handshake_tests {
         let local = Identity::generate().unwrap();
         let peer = Identity::fixture([22; 32], [11; 32], [12; 32]);
         let root = Identity::generate().unwrap();
-        let left = ([1; 32], local.id());
-        let right = ([2; 32], peer.id());
+        let left = ([1; 6], local.id());
+        let right = ([2; 6], peer.id());
         let mut pin = PeeringTrust::new(left, right, root.public()).unwrap();
         let reverse = PeeringTrust::new(right, left, root.public()).unwrap();
         let id = [1; 16];
@@ -1674,8 +1775,8 @@ mod handshake_tests {
         let local = Identity::generate().unwrap();
         let peer = Identity::generate().unwrap();
         let root = Identity::generate().unwrap();
-        let left = ([1; 32], local.id());
-        let right = ([2; 32], peer.id());
+        let left = ([1; 6], local.id());
+        let right = ([2; 6], peer.id());
         let mut pin = PeeringTrust::new(left, right, root.public()).unwrap();
         let reverse = PeeringTrust::new(right, left, root.public()).unwrap();
         let id = [1; 16];
@@ -1719,8 +1820,8 @@ mod handshake_tests {
         let local = Identity::generate().unwrap();
         let peer = Identity::generate().unwrap();
         let root = Identity::generate().unwrap();
-        let left = ([1; 32], local.id());
-        let right = ([2; 32], peer.id());
+        let left = ([1; 6], local.id());
+        let right = ([2; 6], peer.id());
         let mut pin = PeeringTrust::new(left, right, root.public()).unwrap();
         let reverse = PeeringTrust::new(right, left, root.public()).unwrap();
         let local_ticket = peering_ticket(&root, left.0, &local);
@@ -1805,7 +1906,7 @@ mod handshake_tests {
             for mutation in 0..5 {
                 let (trust, mut i, mut r) = pair(mode);
                 r.read(&i.write().unwrap(), &trust, 1000).unwrap();
-                let mut payload = vec![1, mode as u8, 0, 176];
+                let mut payload = vec![1, mode as u8, 0, crate::identity::CERT_LEN as u8];
                 payload.extend(&r.certificate);
                 match &r.contribution {
                     Some(c) => {
@@ -1818,7 +1919,7 @@ mod handshake_tests {
                     0 => payload[0] = 2,
                     1 => payload[1] = 3 - mode as u8,
                     2 => payload[3] = 175,
-                    3 => payload[180] ^= 32,
+                    3 => payload[4 + crate::identity::CERT_LEN] ^= 32,
                     _ => payload.push(0),
                 }
                 let mut noise = vec![0; 512];
@@ -1831,12 +1932,14 @@ mod handshake_tests {
 
     #[test]
     fn prologue_binds_handshake_id_and_mode() {
-        let network = [1; 32];
+        let network = [1; 6];
         let a = [2; 32];
         let b = [3; 32];
         let context = prologue(network, a, b, [4; 16], Mode::EndToEnd);
         let mut expected = b"mesh-noise-v1\0".to_vec();
-        expected.extend(network);
+        let mut padded = [0; 32];
+        padded[..6].copy_from_slice(&network);
+        expected.extend(padded);
         expected.extend(a);
         expected.extend(b);
         expected.extend([4; 16]);
@@ -1852,7 +1955,7 @@ mod handshake_tests {
             prologue(network, a, b, [4; 16], Mode::NeighborAuth),
             expected
         );
-        let peering = crate::PeerContextId::derive((network, a), ([5; 32], b)).unwrap();
+        let peering = crate::PeerContextId::derive((network, a), ([5; 6], b)).unwrap();
         let mut peering_expected = b"mesh-noise-v1\0".to_vec();
         peering_expected.extend(peering.bytes());
         peering_expected.extend(a);
@@ -2007,9 +2110,11 @@ mod dynamic_peering_tests {
             let b = Identity::generate().unwrap();
             let issuer = Identity::generate().unwrap();
             let link = PeerLinkId {
-                pair: NetworkPairId::derive([1; 32], [2; 32]).unwrap(),
-                local_network: [1; 32],
-                remote_network: [2; 32],
+                pair: NetworkPairId::derive([1; 6], &[1; 32], [2; 6], &[2; 32]).unwrap(),
+                local_network: [1; 6],
+                remote_network: [2; 6],
+                local_root: [1; 32],
+                remote_root: [2; 32],
                 local_node: a.id(),
                 remote_node: b.id(),
                 local_role: Role::Member,
@@ -2022,6 +2127,7 @@ mod dynamic_peering_tests {
             };
             let mut bi = ai;
             std::mem::swap(&mut bi.link.local_network, &mut bi.link.remote_network);
+            std::mem::swap(&mut bi.link.local_root, &mut bi.link.remote_root);
             std::mem::swap(&mut bi.link.local_node, &mut bi.link.remote_node);
             std::mem::swap(&mut bi.link.local_role, &mut bi.link.remote_role);
             Self {
@@ -2035,8 +2141,8 @@ mod dynamic_peering_tests {
         fn grant(
             &self,
             subject: &Identity,
-            publisher: [u8; 32],
-            recipient: [u8; 32],
+            publisher: [u8; 6],
+            recipient: [u8; 6],
             purpose: GrantPurpose,
         ) -> MemberGrant {
             MemberGrant {
@@ -2065,25 +2171,33 @@ mod dynamic_peering_tests {
         }
         fn handshakes(&self) -> (DynamicPeeringHandshake, DynamicPeeringHandshake) {
             (
-                DynamicPeeringHandshake::new(&self.a, self.ai, 1, &[[7; 32]], true, 200).unwrap(),
-                DynamicPeeringHandshake::new(&self.b, self.bi, 1, &[[7; 32]], false, 200).unwrap(),
+                DynamicPeeringHandshake::new(
+                    &self.a,
+                    self.ai,
+                    2,
+                    &[[7; 32]],
+                    true,
+                    200,
+                    Some([11; 16]),
+                )
+                .unwrap(),
+                DynamicPeeringHandshake::new(
+                    &self.b,
+                    self.bi,
+                    2,
+                    &[[7; 32]],
+                    false,
+                    200,
+                    Some([12; 16]),
+                )
+                .unwrap(),
             )
         }
         fn a_grant(&self) -> MemberGrant {
-            self.grant(
-                &self.a,
-                [1; 32],
-                [2; 32],
-                GrantPurpose::PublisherToRecipient,
-            )
+            self.grant(&self.a, [1; 6], [2; 6], GrantPurpose::PublisherToRecipient)
         }
         fn b_grant(&self) -> MemberGrant {
-            self.grant(
-                &self.b,
-                [2; 32],
-                [1; 32],
-                GrantPurpose::RecipientToPublisher,
-            )
+            self.grant(&self.b, [2; 6], [1; 6], GrantPurpose::RecipientToPublisher)
         }
     }
     fn expected(g: &MemberGrant) -> GrantExpectation {
@@ -2158,6 +2272,16 @@ mod dynamic_peering_tests {
         assert_eq!(a.link.remote_role, b.link.local_role);
         assert_eq!(a.data.hash, b.data.hash);
         assert_eq!(a.hop.hash, b.hop.hash);
+        assert_eq!(
+            (a.local_boot, a.peer_boot),
+            (Some([11; 16]), Some([12; 16]))
+        );
+        assert_eq!(
+            (b.local_boot, b.peer_boot),
+            (Some([12; 16]), Some([11; 16]))
+        );
+        assert_eq!(a.certificate_expires, 7400);
+        assert_eq!(b.certificate_expires, 7400);
         let mut b_data = b.data;
         let packet = tests::ip();
         assert_eq!(
@@ -2181,13 +2305,76 @@ mod dynamic_peering_tests {
     }
 
     #[test]
+    fn peering_dynamic_boot_presence_and_validation() {
+        let f = Fixture::new();
+        assert!(matches!(
+            DynamicPeeringHandshake::new(&f.a, f.ai, 1, &[], true, 200, None),
+            Err(Error::Invalid("PEERING_VERSION_UNSUPPORTED"))
+        ));
+        assert!(matches!(
+            DynamicPeeringHandshake::new(&f.a, f.ai, 2, &[], true, 200, Some([0; 16])),
+            Err(Error::Invalid("BAD_PEERING_BOOT"))
+        ));
+        let mut a = DynamicPeeringHandshake::new(&f.a, f.ai, 2, &[], true, 200, None).unwrap();
+        let mut b =
+            DynamicPeeringHandshake::new(&f.b, f.bi, 2, &[], false, 200, Some([12; 16])).unwrap();
+        let (ag, bg) = (f.a_grant(), f.b_grant());
+        b.read(
+            &signal(f.ai, 0, a.write().unwrap(), &ag),
+            &ag,
+            &expected(&ag),
+            200,
+        )
+        .unwrap();
+        a.read(
+            &signal(f.bi, 1, b.write().unwrap(), &bg),
+            &bg,
+            &expected(&bg),
+            200,
+        )
+        .unwrap();
+        b.read(
+            &admit(f.ai, a.write().unwrap(), &ag),
+            &ag,
+            &expected(&ag),
+            200,
+        )
+        .unwrap();
+        let a = a.finish(200, 1000).unwrap();
+        let b = b.finish(200, 1000).unwrap();
+        assert_eq!((a.local_boot(), a.peer_boot()), (None, Some([12; 16])));
+        assert_eq!((b.local_boot(), b.peer_boot()), (Some([12; 16]), None));
+        assert_eq!(a.proof(), b.proof());
+
+        let (mut a, mut b) = f.handshakes();
+        b.read(
+            &signal(f.ai, 0, a.write().unwrap(), &ag),
+            &ag,
+            &expected(&ag),
+            200,
+        )
+        .unwrap();
+        b.state.local_boot = Some([0; 16]);
+        assert!(matches!(
+            a.read(
+                &signal(f.bi, 1, b.write().unwrap(), &bg),
+                &bg,
+                &expected(&bg),
+                200
+            ),
+            Err(Error::Invalid("BAD_PEERING_BOOT"))
+        ));
+        assert!(a.finish(200, 1000).is_err());
+    }
+
+    #[test]
     fn peering_dynamic_rejects_network_signature_and_expiry() {
         let f = Fixture::new();
         let (mut a, mut b) = f.handshakes();
         let g = f.a_grant();
         let msg = signal(f.ai, 0, a.write().unwrap(), &g);
         let mut e = expected(&g);
-        e.recipient = [9; 32];
+        e.recipient = [9; 6];
         assert!(b.read(&msg, &g, &e, 200).is_err());
         assert!(b.read(&msg, &g, &expected(&g), 400).is_err());
         let mut forged = g.clone();
@@ -2217,7 +2404,7 @@ mod dynamic_peering_tests {
         )
         .unwrap();
         let other = Identity::generate().unwrap();
-        let g = f.grant(&other, [2; 32], [1; 32], GrantPurpose::RecipientToPublisher);
+        let g = f.grant(&other, [2; 6], [1; 6], GrantPurpose::RecipientToPublisher);
         let msg = signal(f.bi, 1, b.write().unwrap(), &g);
         assert!(a.read(&msg, &g, &expected(&g), 200).is_err());
     }
@@ -2243,8 +2430,12 @@ mod dynamic_peering_tests {
     #[test]
     fn peering_dynamic_rejects_different_prologue() {
         let f = Fixture::new();
-        let mut a = DynamicPeeringHandshake::new(&f.a, f.ai, 1, &[[7; 32]], true, 200).unwrap();
-        let mut b = DynamicPeeringHandshake::new(&f.b, f.bi, 2, &[[7; 32]], false, 200).unwrap();
+        let mut a =
+            DynamicPeeringHandshake::new(&f.a, f.ai, 2, &[[7; 32]], true, 200, Some([11; 16]))
+                .unwrap();
+        let mut b =
+            DynamicPeeringHandshake::new(&f.b, f.bi, 2, &[[8; 32]], false, 200, Some([12; 16]))
+                .unwrap();
         let ag = f.a_grant();
         let bg = f.b_grant();
         b.read(

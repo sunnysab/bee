@@ -123,9 +123,6 @@ impl HopKey {
         }
     }
 
-    pub fn network(&self) -> NetworkId {
-        self.scope.bytes()
-    }
     pub fn scope(&self) -> SessionScope {
         self.scope
     }
@@ -309,7 +306,7 @@ mod tests {
     #[test]
     fn pmtu_mac_binds_bytes_direction_and_epoch() {
         let (forward, reverse) = derive(
-            [0x11; 32],
+            [0x11; 6],
             [0x22; 32],
             [0x33; 32],
             &[0xaa; 32],
@@ -324,7 +321,7 @@ mod tests {
         assert!(forward.verify_pmtu(b"PMTU altered", &tag).is_err());
         assert!(forward.verify_pmtu(message, &tag[..15]).is_err());
         let (new_epoch, _) = derive(
-            [0x11; 32],
+            [0x11; 6],
             [0x22; 32],
             [0x33; 32],
             &[0xab; 32],
@@ -340,19 +337,19 @@ mod tests {
         let ci = std::array::from_fn(|i| i as u8);
         let cr = std::array::from_fn(|i| i as u8 + 32);
         let (forward, reverse) =
-            derive([0x11; 32], [0x22; 32], [0x33; 32], &[0xaa; 32], &ci, &cr).unwrap();
+            derive([0x11; 6], [0x22; 32], [0x33; 32], &[0xaa; 32], &ci, &cr).unwrap();
         assert_eq!(
             *forward.key,
-            unhex::<32>("11acc4a774074b32f6bccce0d35126d5cd3a7100e2c5f2ff165ccb1fb9d29a3b")
+            unhex::<32>("42431081a94354a208211e34e26d279b0c455e4f233f91968bfe37718eaa0ec0")
         );
         assert_eq!(
             *reverse.key,
-            unhex::<32>("9cb54d3510edc6814081ef4c1607eee426d2c6053d1c4e788d012c4d4b165f97")
+            unhex::<32>("f0c2b9a57cf1e212bcb6ef2ba9ea55e718816d6ca956853eeccfdb2b7b09fcfe")
         );
         for (network, peer, hash) in [
-            ([0x12; 32], [0x33; 32], [0xaa; 32]),
-            ([0x11; 32], [0x34; 32], [0xaa; 32]),
-            ([0x11; 32], [0x33; 32], [0xab; 32]),
+            ([0x12; 6], [0x33; 32], [0xaa; 32]),
+            ([0x11; 6], [0x34; 32], [0xaa; 32]),
+            ([0x11; 6], [0x33; 32], [0xab; 32]),
         ] {
             let (changed, _) = derive(network, [0x22; 32], peer, &hash, &ci, &cr).unwrap();
             assert_ne!(*changed.key, *forward.key);
@@ -362,7 +359,7 @@ mod tests {
     fn key_with_epoch(epoch: EpochId) -> Arc<HopKey> {
         Arc::new(HopKey::new(
             Zeroizing::new(std::array::from_fn(|i| i as u8)),
-            SessionScope::Member([0x11; 32]),
+            SessionScope::Member([0x11; 6]),
             epoch,
         ))
     }
@@ -448,7 +445,7 @@ mod tests {
         published.extend(unhex::<32>(
             "110800640000000000000001abcdef0155555555555555555555555555555555",
         ));
-        published.extend(unhex::<16>("1b77b332b7aa3cf3cdaf89dea15b75ce"));
+        published.extend(unhex::<16>("d9d1b17b9844d0e67f54b10996dab609"));
         assert_eq!(first, published);
         assert_eq!(auth.verify(&first).unwrap(), 32);
         assert!(auth.verify(&first).is_err());
@@ -568,7 +565,7 @@ mod tests {
 
     #[test]
     fn relay_swaps_hop_context_without_touching_end_to_end_bytes() {
-        let network = [1; 32];
+        let network = [1; 6];
         let (ar_forward, ar_reverse) = derive(
             network,
             [0x22; 32],
@@ -621,7 +618,7 @@ mod tests {
     fn hop_tag_matches_published_vector_and_covers_every_byte() {
         let key = key_with_epoch([0x44; 16]);
         let frame = unhex::<32>("110800640000000000000001abcdef0155555555555555555555555555555555");
-        let expected = unhex::<16>("1b77b332b7aa3cf3cdaf89dea15b75ce");
+        let expected = unhex::<16>("d9d1b17b9844d0e67f54b10996dab609");
         assert_eq!(key.tag([0x33; 16], 1, &frame).unwrap(), expected);
         key.verify([0x33; 16], 1, &frame, &expected).unwrap();
         for index in 0..frame.len() {

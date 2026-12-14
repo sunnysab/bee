@@ -1,6 +1,6 @@
 use super::*;
 
-const NET: NetworkId = [0x91; 32];
+const NET: NetworkId = [0x91; 6];
 const NODE: NodeId = [0x21; 32];
 const PEER: NodeId = [0x22; 32];
 const NOW: u64 = 1_800_000_000;

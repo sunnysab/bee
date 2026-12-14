@@ -3,7 +3,7 @@ use crate::{Error, NetworkId, NodeId, Result};
 
 const BAD: Error = Error::Invalid("PEERING_BAD_LINK");
 /// 链路身份的编码长度。
-pub const PEER_LINK_ID_BYTES: usize = 32 * 5 + 2;
+pub const PEER_LINK_ID_BYTES: usize = 32 * 5 + 6 * 2 + 2;
 /// 会话实例的编码长度。
 pub const SESSION_INSTANCE_BYTES: usize = PEER_LINK_ID_BYTES + 32;
 /// Noise prologue 摘要的长度。
@@ -33,6 +33,9 @@ pub struct PeerLinkId {
     pub pair: NetworkPairId,
     pub local_network: NetworkId,
     pub remote_network: NetworkId,
+    /// 双方网络的完整根公钥；配对身份由它们派生。
+    pub local_root: [u8; 32],
+    pub remote_root: [u8; 32],
     pub local_node: NodeId,
     pub remote_node: NodeId,
     pub local_role: Role,
@@ -41,9 +44,17 @@ pub struct PeerLinkId {
 
 impl PeerLinkId {
     fn validate(&self) -> Result<()> {
-        let pair =
-            NetworkPairId::derive(self.local_network, self.remote_network).map_err(|_| BAD)?;
-        if pair != self.pair || [self.local_node, self.remote_node].contains(&[0; 32]) {
+        let pair = NetworkPairId::derive(
+            self.local_network,
+            &self.local_root,
+            self.remote_network,
+            &self.remote_root,
+        )?;
+        if self.pair != pair
+            || self.local_network == self.remote_network
+            || [self.local_node, self.remote_node].contains(&[0; 32])
+            || self.local_node == self.remote_node
+        {
             return Err(BAD);
         }
         Ok(())
@@ -51,17 +62,15 @@ impl PeerLinkId {
 
     fn encoded(&self) -> [u8; PEER_LINK_ID_BYTES] {
         let mut out = [0; PEER_LINK_ID_BYTES];
-        for (chunk, value) in out[..160].as_chunks_mut::<32>().0.iter_mut().zip([
-            self.pair.bytes(),
-            self.local_network,
-            self.remote_network,
-            self.local_node,
-            self.remote_node,
-        ]) {
-            chunk.copy_from_slice(&value);
-        }
-        out[160] = self.local_role as u8;
-        out[161] = self.remote_role as u8;
+        out[..32].copy_from_slice(&self.pair.bytes());
+        out[32..38].copy_from_slice(&self.local_network);
+        out[38..70].copy_from_slice(&self.local_root);
+        out[70..76].copy_from_slice(&self.remote_network);
+        out[76..108].copy_from_slice(&self.remote_root);
+        out[108..140].copy_from_slice(&self.local_node);
+        out[140..172].copy_from_slice(&self.remote_node);
+        out[172] = self.local_role as u8;
+        out[173] = self.remote_role as u8;
         out
     }
 
@@ -78,6 +87,7 @@ impl PeerLinkId {
         let mut link = *self;
         if link.local_network > link.remote_network {
             std::mem::swap(&mut link.local_network, &mut link.remote_network);
+            std::mem::swap(&mut link.local_root, &mut link.remote_root);
             std::mem::swap(&mut link.local_node, &mut link.remote_node);
             std::mem::swap(&mut link.local_role, &mut link.remote_role);
         }
@@ -96,20 +106,19 @@ impl PeerLinkId {
         if bytes.len() != PEER_LINK_ID_BYTES {
             return Err(BAD);
         }
-        let local_network = bytes[32..64].try_into().map_err(|_| BAD)?;
-        let remote_network = bytes[64..96].try_into().map_err(|_| BAD)?;
-        let pair = NetworkPairId::derive(local_network, remote_network).map_err(|_| BAD)?;
-        if bytes[..32] != pair.bytes() {
-            return Err(BAD);
-        }
+        let local_network = bytes[32..38].try_into().map_err(|_| BAD)?;
+        let remote_network = bytes[70..76].try_into().map_err(|_| BAD)?;
+        let pair = NetworkPairId::from_bytes(bytes[..32].try_into().map_err(|_| BAD)?);
         let link = Self {
             pair,
             local_network,
             remote_network,
-            local_node: bytes[96..128].try_into().map_err(|_| BAD)?,
-            remote_node: bytes[128..160].try_into().map_err(|_| BAD)?,
-            local_role: Role::decode(bytes[160])?,
-            remote_role: Role::decode(bytes[161])?,
+            local_root: bytes[38..70].try_into().map_err(|_| BAD)?,
+            remote_root: bytes[76..108].try_into().map_err(|_| BAD)?,
+            local_node: bytes[108..140].try_into().map_err(|_| BAD)?,
+            remote_node: bytes[140..172].try_into().map_err(|_| BAD)?,
+            local_role: Role::decode(bytes[172])?,
+            remote_role: Role::decode(bytes[173])?,
         };
         link.validate()?;
         Ok(link)
@@ -161,6 +170,7 @@ impl SessionInstance {
         let mut link = self.link;
         if link.local_network > link.remote_network {
             std::mem::swap(&mut link.local_network, &mut link.remote_network);
+            std::mem::swap(&mut link.local_root, &mut link.remote_root);
             std::mem::swap(&mut link.local_node, &mut link.remote_node);
             std::mem::swap(&mut link.local_role, &mut link.remote_role);
         }
@@ -184,9 +194,11 @@ mod tests {
     fn instance() -> SessionInstance {
         SessionInstance {
             link: PeerLinkId {
-                pair: NetworkPairId::derive([1; 32], [2; 32]).unwrap(),
-                local_network: [1; 32],
-                remote_network: [2; 32],
+                pair: NetworkPairId::derive([1; 6], &[1; 32], [2; 6], &[2; 32]).unwrap(),
+                local_network: [1; 6],
+                remote_network: [2; 6],
+                local_root: [1; 32],
+                remote_root: [2; 32],
                 local_node: [3; 32],
                 remote_node: [4; 32],
                 local_role: Role::Member,
@@ -203,13 +215,15 @@ mod tests {
         let remote = PeerLinkId {
             local_network: link.remote_network,
             remote_network: link.local_network,
+            local_root: link.remote_root,
+            remote_root: link.local_root,
             local_node: link.remote_node,
             remote_node: link.local_node,
             local_role: link.remote_role,
             remote_role: link.local_role,
             ..link
         };
-        let expected = PeerContextId::derive(([1; 32], [3; 32]), ([2; 32], [4; 32])).unwrap();
+        let expected = PeerContextId::derive(([1; 6], [3; 32]), ([2; 6], [4; 32])).unwrap();
         assert_eq!(link.context().unwrap(), expected);
         assert_eq!(remote.context().unwrap(), expected);
     }
@@ -229,6 +243,7 @@ mod tests {
 
         let mut remote = link;
         std::mem::swap(&mut remote.local_network, &mut remote.remote_network);
+        std::mem::swap(&mut remote.local_root, &mut remote.remote_root);
         std::mem::swap(&mut remote.local_node, &mut remote.remote_node);
         std::mem::swap(&mut remote.local_role, &mut remote.remote_role);
         assert_eq!(scope.bytes(), SessionScope::Dynamic(remote).bytes());
@@ -242,12 +257,14 @@ mod tests {
     }
 
     #[test]
-    fn peering_existing_scope_bytes_unchanged() {
+    fn peering_member_scope_pads_the_short_network() {
         use super::super::{PeerContextId, SessionScope};
 
-        let network = [7; 32];
-        let context = PeerContextId::derive(([1; 32], [3; 32]), ([2; 32], [4; 32])).unwrap();
-        assert_eq!(SessionScope::Member(network).bytes(), network);
+        let network = [7; 6];
+        let context = PeerContextId::derive(([1; 6], [3; 32]), ([2; 6], [4; 32])).unwrap();
+        let mut padded = [0; 32];
+        padded[..6].copy_from_slice(&network);
+        assert_eq!(SessionScope::Member(network).bytes(), padded);
         assert_eq!(SessionScope::Peering(context).bytes(), context.bytes());
     }
 
@@ -270,7 +287,8 @@ mod tests {
     #[test]
     fn peering_link_rejects_same_networks() {
         let mut bytes = instance().link.encode().unwrap();
-        bytes[64..96].copy_from_slice(&[1; 32]);
+        bytes[70..76].copy_from_slice(&[1; 6]);
+        bytes[76..108].copy_from_slice(&[1; 32]);
         assert!(PeerLinkId::decode(&bytes).is_err());
     }
 
@@ -279,18 +297,20 @@ mod tests {
         let bytes = instance().encode().unwrap();
         for (start, len) in [
             (0, 32),
-            (32, 32),
-            (64, 32),
-            (96, 32),
-            (128, 32),
-            (162, 16),
-            (178, 16),
+            (32, 6),
+            (38, 32),
+            (70, 6),
+            (76, 32),
+            (108, 32),
+            (140, 32),
+            (174, 16),
+            (190, 16),
         ] {
             let mut invalid = bytes;
             invalid[start..start + len].fill(0);
             assert!(SessionInstance::decode(&invalid).is_err());
         }
-        for index in [160, 161] {
+        for index in [172, 173] {
             let mut invalid = bytes;
             invalid[index] = 0;
             assert!(SessionInstance::decode(&invalid).is_err());
@@ -342,6 +362,7 @@ mod tests {
             &mut remote.link.local_network,
             &mut remote.link.remote_network,
         );
+        std::mem::swap(&mut remote.link.local_root, &mut remote.link.remote_root);
         std::mem::swap(&mut remote.link.local_node, &mut remote.link.remote_node);
         std::mem::swap(&mut remote.link.local_role, &mut remote.link.remote_role);
         assert_eq!(

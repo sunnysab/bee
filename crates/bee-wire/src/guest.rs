@@ -35,7 +35,7 @@ pub mod refresh {
 
 const NOISE_LEN: usize = 32;
 const EXT_OFFSET: usize = 35 + NOISE_LEN;
-const CONSENT_LEN: usize = 281;
+const CONSENT_LEN: usize = 255;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Admission {
@@ -46,7 +46,9 @@ pub struct Admission {
 }
 
 fn grant_check(grant: &[u8]) -> Result<(), ControlError> {
-    if !(176..=800).contains(&grant.len()) || !grant.starts_with(&SERVICE_OBJECT_MAGIC) {
+    if !(control::SERVICE_OBJECT_MIN..=control::SERVICE_OBJECT_MAX).contains(&grant.len())
+        || !grant.starts_with(&SERVICE_OBJECT_MAGIC)
+    {
         return Err(ControlError::Invalid("guest grant length or magic"));
     }
     Ok(())
@@ -344,8 +346,8 @@ mod tests {
                 let payload = signal(mode, cookie);
                 let admission = admission();
                 let bytes = encode_reliable(&payload, &admission).unwrap();
-                assert_eq!(bytes.len() + CONTROL_OVERHEAD, 1252);
-                assert_eq!(u16::from_be_bytes([bytes[67], bytes[68]]), 972);
+                assert_eq!(bytes.len() + CONTROL_OVERHEAD, 1226);
+                assert_eq!(u16::from_be_bytes([bytes[67], bytes[68]]), 946);
                 assert_eq!(decode_reliable(&bytes).unwrap(), (payload, admission));
                 assert_eq!(
                     Payload::decode(1, &bytes),
@@ -361,7 +363,7 @@ mod tests {
         let mut admission = admission();
         admission.consent = None;
         admission.cap_index = 0;
-        for len in [176, 800] {
+        for len in [control::SERVICE_OBJECT_MIN, control::SERVICE_OBJECT_MAX] {
             admission.grant = record(len);
             let bytes = encode_reliable(&payload, &admission).unwrap();
             assert_eq!(
@@ -428,11 +430,11 @@ mod tests {
         bad.grant = record(800);
         assert!(encode_reliable(&payload, &bad).is_err());
         let mut boundary = good.clone();
-        boundary.grant = record(695);
+        boundary.grant = record(721);
         let bytes = encode_reliable(&payload, &boundary).unwrap();
         assert_eq!(bytes.len() - EXT_OFFSET - 2, control::MAX_EXTENSION_BYTES);
         assert_eq!(decode_reliable(&bytes).unwrap().1, boundary);
-        boundary.grant = record(696);
+        boundary.grant = record(722);
         assert!(encode_reliable(&payload, &boundary).is_err());
         for len in [0, 31, 33, 252] {
             let mut bad = payload.clone();
@@ -512,7 +514,10 @@ mod tests {
             [mode, grant, binding, &tlv(0x800a, &[])].concat(),
             [
                 mode,
-                &tlv(control::MEMBERSHIP_TICKET_TLV, &[0; 189]),
+                &tlv(
+                    control::MEMBERSHIP_TICKET_TLV,
+                    &[0; control::MEMBERSHIP_TICKET_LEN],
+                ),
                 grant,
                 binding,
             ]
@@ -526,7 +531,7 @@ mod tests {
         // Use the smaller no-consent fixture to test the count independently of size.
         let mut admission = admission();
         admission.consent = None;
-        admission.grant = record(176);
+        admission.grant = record(control::SERVICE_OBJECT_MIN);
         let bytes = encode_reliable(&signal(SessionMode::EndToEnd, [0; 16]), &admission).unwrap();
         for count in [29, 30] {
             let mut ext = Vec::new();
@@ -548,7 +553,7 @@ mod tests {
         let payload = signal(SessionMode::EndToEnd, [0; 16]);
         let mut small = admission();
         small.consent = None;
-        small.grant = record(176);
+        small.grant = record(control::SERVICE_OBJECT_MIN);
 
         let bytes = encode_signal(&payload, &small).unwrap();
         assert!(bytes.len() + CONTROL_OVERHEAD <= crate::envelope::UDP_MAX);

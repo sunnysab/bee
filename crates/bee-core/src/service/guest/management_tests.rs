@@ -14,7 +14,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-const NET: NetworkId = [0x5a; 32];
+const NET: NetworkId = [0x5a; 6];
 const EPOCH: u64 = 1;
 const WALL: u64 = 1_700_000_000;
 const LONG_LEASE: u32 = 86_400;

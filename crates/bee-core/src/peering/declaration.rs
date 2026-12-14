@@ -8,21 +8,28 @@ use crate::{Error, NetworkId, Result};
 pub struct NetworkPairId([u8; 32]);
 
 impl NetworkPairId {
-    pub fn derive(first: NetworkId, second: NetworkId) -> Result<Self> {
-        if first == second || first == [0; 32] || second == [0; 32] {
+    /// 短编号用于寻址，配对身份只取决于无序的两个完整根公钥。
+    pub fn derive(
+        first: NetworkId,
+        first_root: &[u8; 32],
+        second: NetworkId,
+        second_root: &[u8; 32],
+    ) -> Result<Self> {
+        if [first, second].contains(&[0; 6])
+            || first_root == second_root
+            || [first_root, second_root].contains(&&[0; 32])
+        {
             return Err(Error::Invalid("BAD_PEERING_NETWORKS"));
         }
-        let (low, high) = if first < second {
-            (first, second)
-        } else {
-            (second, first)
-        };
+        let mut roots = [first_root, second_root];
+        roots.sort_unstable();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"bee-peering-network-pair-v1\0");
-        hasher.update(&low);
-        hasher.update(&high);
+        hasher.update(b"bee-peering-network-pair-v2\0");
+        for root in roots {
+            hasher.update(root);
+        }
         let pair = *hasher.finalize().as_bytes();
-        if pair == [0; 32] || pair == low || pair == high {
+        if pair == [0; 32] || roots.contains(&&pair) {
             return Err(Error::Invalid("PEERING_PAIR_COLLISION"));
         }
         Ok(Self(pair))
@@ -30,6 +37,11 @@ impl NetworkPairId {
 
     pub fn bytes(self) -> [u8; 32] {
         self.0
+    }
+
+    /// 从已核验的编码重建配对身份；本类型的零值不构成配对。
+    pub(super) fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 }
 
@@ -39,22 +51,39 @@ mod tests {
 
     #[test]
     fn peering_network_pair_is_symmetric_and_domain_separated() {
-        let a = [1; 32];
-        let b = [2; 32];
-        let pair = NetworkPairId::derive(a, b).unwrap();
-        assert_eq!(pair, NetworkPairId::derive(b, a).unwrap());
+        let a = [1; 6];
+        let b = [2; 6];
+        let pair = NetworkPairId::derive(a, &[4; 32], b, &[3; 32]).unwrap();
+        assert_eq!(
+            pair,
+            NetworkPairId::derive(b, &[3; 32], a, &[4; 32]).unwrap()
+        );
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"bee-peering-network-pair-v1\0");
-        hasher.update(&a);
-        hasher.update(&b);
+        hasher.update(b"bee-peering-network-pair-v2\0");
+        hasher.update(&[3; 32]);
+        hasher.update(&[4; 32]);
         assert_eq!(pair.bytes(), *hasher.finalize().as_bytes());
-        assert_ne!(pair, NetworkPairId::derive(a, [3; 32]).unwrap());
     }
 
     #[test]
-    fn peering_network_pair_rejects_equal_and_zero_networks() {
-        assert!(NetworkPairId::derive([1; 32], [1; 32]).is_err());
-        assert!(NetworkPairId::derive([0; 32], [1; 32]).is_err());
-        assert!(NetworkPairId::derive([1; 32], [0; 32]).is_err());
+    fn different_roots_distinguish_identical_short_ids() {
+        let id = [1; 6];
+        let pair = NetworkPairId::derive(id, &[1; 32], id, &[2; 32]).unwrap();
+        assert_ne!(
+            pair,
+            NetworkPairId::derive(id, &[1; 32], id, &[3; 32]).unwrap()
+        );
+        assert_ne!(
+            pair,
+            NetworkPairId::derive(id, &[3; 32], id, &[2; 32]).unwrap()
+        );
+    }
+
+    #[test]
+    fn peering_network_pair_rejects_equal_roots_and_zero_fields() {
+        assert!(NetworkPairId::derive([1; 6], &[1; 32], [2; 6], &[1; 32]).is_err());
+        assert!(NetworkPairId::derive([0; 6], &[1; 32], [2; 6], &[2; 32]).is_err());
+        assert!(NetworkPairId::derive([1; 6], &[1; 32], [0; 6], &[2; 32]).is_err());
+        assert!(NetworkPairId::derive([1; 6], &[0; 32], [2; 6], &[2; 32]).is_err());
     }
 }

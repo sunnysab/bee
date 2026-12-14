@@ -11,7 +11,7 @@
 //! each hop confirm its own local adjacency, ACL, HopAuth epoch and READY. The first-hop
 //! transport list is a per-hop preference set, never a claim of aggregated bandwidth.
 use bee_core::path_policy::{Family, Origin, PathFamily, RoutePolicy, allows_family};
-use bee_core::topology::GraphSnapshot;
+use bee_core::topology::{CrossAdjacency, GraphSnapshot};
 use bee_core::{Error, NetworkId, NodeId, Result, transport::TransportKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -70,7 +70,7 @@ impl PlanConstraints {
         }
     }
 
-    fn no_path(self) -> Result<Vec<PlannedRoute>> {
+    fn no_path<T>(self) -> Result<Vec<T>> {
         match self.route {
             Some(RoutePolicy::DirectOnly) => Err(Error::Invalid("POLICY_NO_DIRECT_PATH")),
             Some(RoutePolicy::RelayOnly) => Err(Error::Invalid("POLICY_NO_RELAY_PATH")),
@@ -95,6 +95,40 @@ pub struct PlannedRoute {
     pub selected_family: Family,
 }
 
+/// 跨网规划输入；各网络的拓扑独立保存，跨网邻接由调用方验证。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossGraph {
+    /// NetworkId 到对应的本网拓扑。
+    pub networks: BTreeMap<NetworkId, GraphSnapshot>,
+    /// 双方已确认的跨网邻接。
+    pub cross: CrossAdjacency,
+}
+
+/// 路径中相邻两个节点之间的链路。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlannedLink {
+    /// 本网成员之间的链路。
+    Member { network: NetworkId },
+    /// 从一个网络到另一个网络的已确认直连。
+    Cross {
+        from_network: NetworkId,
+        to_network: NetworkId,
+        peering: [u8; 16],
+        transport: TransportKind,
+    },
+}
+
+/// 跨网规划结果，`links[i]` 对应 `route.hops[i..=i + 1]`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossPlannedRoute {
+    /// 沿用本网规划结果的代价、传输和策略字段。
+    pub route: PlannedRoute,
+    /// 路径每一跳的网络和跨网链路信息。
+    pub links: Vec<PlannedLink>,
+}
+
+mod cross;
+
 /// Pure planner for one NetworkID. It holds no graph and no protocol state.
 #[derive(Clone, Copy, Debug)]
 pub struct Planner {
@@ -104,23 +138,19 @@ pub struct Planner {
 impl Planner {
     /// A zero NetworkID is not a network this node could ever be authorized in.
     pub fn new(network: NetworkId) -> Result<Self> {
-        if network == [0; 32] {
+        if network == [0; 6] {
             return Err(Error::Invalid("BAD_NETWORK"));
         }
         Ok(Self { network })
     }
 
-    /// Primary route plus, when it exists, a standby that shares no internal relay.
-    ///
-    /// No route yields an empty vector unless a hard route rule applies, in which case
-    /// `POLICY_NO_DIRECT_PATH` or `POLICY_NO_RELAY_PATH` explains the failed constraint.
-    pub fn plan(
+    fn checked_adjacency(
         &self,
         graph: &GraphSnapshot,
         source: NodeId,
         target: NodeId,
-        constraints: PlanConstraints,
-    ) -> Result<Vec<PlannedRoute>> {
+        family: PathFamily,
+    ) -> Result<Option<Adjacency>> {
         if graph.network != self.network {
             return Err(Error::Invalid("NETWORK_DENIED"));
         }
@@ -141,16 +171,72 @@ impl Planner {
             }
         }
         let Some(source_view) = graph.nodes.get(&source) else {
-            return constraints.no_path();
+            return Ok(None);
         };
         let Some(target_view) = graph.nodes.get(&target) else {
-            return constraints.no_path();
+            return Ok(None);
         };
         if !source_view.data || !target_view.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }
+        Adjacency::build(graph, source, target, family).map(Some)
+    }
 
-        let adjacency = Adjacency::build(graph, source, target, constraints.family)?;
+    /// 返回当前图中指定简单路径的代价；硬路由规则或边不允许时返回 None。
+    pub fn cost_for_hops(
+        &self,
+        graph: &GraphSnapshot,
+        hops: &[NodeId],
+        constraints: PlanConstraints,
+    ) -> Result<Option<u64>> {
+        if !(2..=MAX_ROUTE_NODES).contains(&hops.len()) {
+            return Ok(None);
+        }
+        let source = hops[0];
+        let target = hops[hops.len() - 1];
+        let Some(adjacency) = self.checked_adjacency(graph, source, target, constraints.family)?
+        else {
+            return Ok(None);
+        };
+        let direct = hops.len() == 2;
+        if matches!(constraints.route, Some(RoutePolicy::DirectOnly)) && !direct
+            || matches!(constraints.route, Some(RoutePolicy::RelayOnly)) && direct
+        {
+            return Ok(None);
+        }
+        let mut visited = BTreeSet::new();
+        if !hops.iter().all(|hop| visited.insert(*hop)) {
+            return Ok(None);
+        }
+        let mut cost = 0u64;
+        for pair in hops.windows(2) {
+            let Some(edge) = adjacency
+                .edges
+                .get(&pair[0])
+                .and_then(|next| next.get(&pair[1]))
+            else {
+                return Ok(None);
+            };
+            cost += u64::from(edge.cost);
+        }
+        Ok(Some(cost))
+    }
+
+    /// Primary route plus, when it exists, a standby that shares no internal relay.
+    ///
+    /// No route yields an empty vector unless a hard route rule applies, in which case
+    /// `POLICY_NO_DIRECT_PATH` or `POLICY_NO_RELAY_PATH` explains the failed constraint.
+    pub fn plan(
+        &self,
+        graph: &GraphSnapshot,
+        source: NodeId,
+        target: NodeId,
+        constraints: PlanConstraints,
+    ) -> Result<Vec<PlannedRoute>> {
+        let Some(adjacency) = self.checked_adjacency(graph, source, target, constraints.family)?
+        else {
+            return constraints.no_path();
+        };
         let search = Search {
             adjacency: &adjacency,
             source,
@@ -487,7 +573,7 @@ mod tests {
 
     // Every fixture below is a hand-written simulated snapshot, not a measurement and
     // not evidence that any of these links exists on real hardware.
-    const NET: NetworkId = [7; 32];
+    const NET: NetworkId = [7; 6];
 
     fn id(n: u8) -> NodeId {
         [n; 32]
@@ -690,11 +776,11 @@ mod tests {
     #[test]
     fn foreign_networks_and_malformed_endpoints_are_refused() {
         assert!(matches!(
-            Planner::new([0; 32]),
+            Planner::new([0; 6]),
             Err(Error::Invalid("BAD_NETWORK"))
         ));
         let mut g = graph(&[1, 2], 1, 2, vec![link(1, 2, TransportKind::Udp4, 1)]);
-        g.network = [8; 32];
+        g.network = [8; 6];
         assert!(matches!(
             planner().plan(&g, id(1), id(2), PlanConstraints::default()),
             Err(Error::Invalid("NETWORK_DENIED"))
@@ -1311,7 +1397,7 @@ mod model_tests {
     #[test]
     fn bounded_dp_matches_simple_path_enumeration_on_deterministic_sparse_graphs() {
         let mut state = 7u64;
-        let network = [9; 32];
+        let network = [9; 6];
         let planner = Planner::new(network).unwrap();
         for _ in 0..200 {
             let mut nodes = BTreeMap::new();

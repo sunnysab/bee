@@ -6,12 +6,12 @@ fn root() -> Identity {
     Identity::fixture([1; 32], [2; 32], [3; 32])
 }
 fn state() -> State {
-    State::new([9; 32], root().public(), 1).unwrap()
+    State::new([9; 6], root().public(), 1).unwrap()
 }
 fn key(direction: GrantPurpose) -> PeeringObservationKey {
     PeeringObservationKey {
-        publisher: [1; 32],
-        recipient: [2; 32],
+        publisher: [1; 6],
+        recipient: [2; 6],
         direction,
         scope: [3; 32],
     }
@@ -46,7 +46,7 @@ fn approve(
     let op = Op::signed(
         &root(),
         Claims {
-            network: [9; 32],
+            network: [9; 6],
             epoch: 1,
             author_seq: state.next_root_sequence().unwrap(),
             issued: 1,

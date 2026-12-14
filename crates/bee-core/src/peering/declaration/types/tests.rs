@@ -1,5 +1,9 @@
 use super::*;
 
+/// 声明里的根公钥必须是真正的 Ed25519 公钥，`[1; 32]` 这类向量不是。
+fn root_key(seed: u8) -> [u8; 32] {
+    Identity::fixture([seed; 32], [0; 32], [0; 32]).public()
+}
 fn prefix(ip: &str, len: u8) -> CidrPrefix {
     CidrPrefix::new(ip.parse().unwrap(), len).unwrap()
 }
@@ -17,8 +21,10 @@ fn fixture() -> (Identity, GatewayEntry, ExportDeclaration) {
         ranges: vec![prefix("10.1.0.0", 16)],
     };
     let declaration = ExportDeclaration {
-        publisher: [1; 32],
-        recipient: [2; 32],
+        publisher: [1; 6],
+        publisher_root: root_key(1),
+        recipient: [2; 6],
+        recipient_root: root_key(2),
         version: 1,
         issuer: issuer.public(),
         generation: 1,
@@ -39,7 +45,7 @@ fn fixture() -> (Identity, GatewayEntry, ExportDeclaration) {
 }
 fn withdrawal(issuer: &Identity) -> Withdrawal {
     Withdrawal {
-        pair: NetworkPairId::derive([1; 32], [2; 32]).unwrap(),
+        pair: NetworkPairId::derive([1; 6], &root_key(1), [2; 6], &root_key(2)).unwrap(),
         target: WithdrawalTarget::Gateway([3; 32]),
         generation: 1,
         sequence: 2,
@@ -60,9 +66,7 @@ fn peering_declaration_gateway_withdrawal_roundtrip() {
     assert_eq!(GatewayEntry::decode(&bytes).unwrap(), gateway);
     let bytes = declaration.encode().unwrap();
     assert_eq!(ExportDeclaration::decode(&bytes).unwrap(), declaration);
-    declaration
-        .verify_for_network([1; 32], [2; 32], 100)
-        .unwrap();
+    declaration.verify_for_network([1; 6], [2; 6], 100).unwrap();
     let withdrawal = withdrawal(&issuer);
     let bytes = withdrawal.encode().unwrap();
     assert_eq!(Withdrawal::decode(&bytes).unwrap(), withdrawal);
@@ -97,30 +101,31 @@ fn peering_declaration_limits_and_duplicates() {
 #[test]
 fn peering_declaration_signature_network_version_and_time() {
     let (_, _, declaration) = fixture();
-    assert!(
-        declaration
-            .verify_for_network([2; 32], [1; 32], 150)
-            .is_err()
-    );
-    assert!(
-        declaration
-            .verify_for_network([1; 32], [2; 32], 99)
-            .is_err()
-    );
-    assert!(
-        declaration
-            .verify_for_network([1; 32], [2; 32], 200)
-            .is_err()
-    );
+    assert!(declaration.verify_for_network([2; 6], [1; 6], 150).is_err());
+    assert!(declaration.verify_for_network([1; 6], [2; 6], 99).is_err());
+    assert!(declaration.verify_for_network([1; 6], [2; 6], 200).is_err());
     let mut bad = declaration.clone();
     bad.version = 0;
-    assert!(bad.verify_for_network([1; 32], [2; 32], 150).is_err());
+    assert!(bad.verify_for_network([1; 6], [2; 6], 150).is_err());
     bad = declaration.clone();
     bad.expires = bad.not_before;
-    assert!(bad.verify_for_network([1; 32], [2; 32], 150).is_err());
-    bad = declaration;
+    assert!(bad.verify_for_network([1; 6], [2; 6], 150).is_err());
+    bad = declaration.clone();
     bad.version += 1;
-    assert!(bad.verify_for_network([1; 32], [2; 32], 150).is_err());
+    assert!(bad.verify_for_network([1; 6], [2; 6], 150).is_err());
+
+    // 根公钥在签名覆盖范围内：只换根、不重签，声明必须验签失败。
+    let mut swapped = declaration.clone();
+    swapped.publisher_root = Identity::generate().unwrap().public();
+    assert!(swapped.verify_for_network([1; 6], [2; 6], 150).is_err());
+    // 配对身份由根派生，换根后配对随之改变；重新签名后声明本身仍然有效。
+    assert_ne!(swapped.pair().unwrap(), declaration.pair().unwrap());
+    let signer = Identity::fixture([9; 32], [0; 32], [0; 32]);
+    swapped
+        .sign(&signer)
+        .unwrap()
+        .verify_for_network([1; 6], [2; 6], 150)
+        .unwrap();
 }
 #[test]
 fn peering_withdrawal_shrinks_only_and_checks_authority() {
@@ -194,7 +199,7 @@ fn peering_declaration_maximum_encoded_sizes() {
     declaration.credential_issuers.sort();
     declaration = declaration.sign(&issuer).unwrap();
     let bytes = declaration.encode().unwrap();
-    assert_eq!(bytes.len(), 15642);
+    assert_eq!(bytes.len(), 15654);
     assert_eq!(ExportDeclaration::decode(&bytes).unwrap(), declaration);
     let mut withdrawal = withdrawal(&issuer);
     withdrawal.scope = AddressScope {
@@ -222,7 +227,7 @@ fn peering_declaration_decode_rejects_duplicate_cidr_and_gateway() {
     declaration.gateways.sort_by_key(|g| g.gateway_id);
     declaration = declaration.sign(&issuer).unwrap();
     let mut bytes = declaration.encode().unwrap();
-    let offset = 135;
+    let offset = 147;
     let len = declaration.gateways[0].encode().unwrap().len() - 5;
     let first = bytes[offset..offset + len].to_vec();
     bytes[offset + len..offset + 2 * len].copy_from_slice(&first);

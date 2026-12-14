@@ -371,7 +371,7 @@ mod tests {
     use super::*;
     use crate::service::Kind;
 
-    const NET: NetworkId = [0x5a; 32];
+    const NET: NetworkId = [0x5a; 6];
 
     fn grant_fixture() -> Grant {
         let record = fixture("grant");
@@ -570,7 +570,7 @@ mod tests {
         let mut alias = good.clone();
         alias[32..64].fill(0x77);
         assert_invalid(Grant::decode_body(&alias, NET), "BAD_GUEST_ID");
-        assert_invalid(Grant::decode_body(&good, [0x5b; 32]), "BAD_GUEST_ID");
+        assert_invalid(Grant::decode_body(&good, [0x5b; 6]), "BAD_GUEST_ID");
     }
 
     #[test]

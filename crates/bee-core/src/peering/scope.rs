@@ -24,7 +24,7 @@ pub struct PeeringScope {
     pub recipient_to_publisher: AddressScope,
 }
 
-fn validate(prefixes: &[CidrPrefix]) -> Result<()> {
+pub(super) fn validate(prefixes: &[CidrPrefix]) -> Result<()> {
     if prefixes.len() > PEERING_MAX_CIDRS {
         return Err(Error::Invalid("PEERING_SCOPE_CAPACITY"));
     }

@@ -262,7 +262,7 @@ impl Rebindings {
         }
         if challenge.transport == 0
             || challenge.generation == 0
-            || challenge.network == [0; 32]
+            || challenge.network == [0; 6]
             || challenge.peer == [0; 32]
             || challenge.path == [0; 16]
             || challenge.path_generation == 0
@@ -794,7 +794,7 @@ mod tests {
             candidate_id: seed as u32,
             transport: 100 + seed as u64,
             generation: seed as u64,
-            network: [0x11; 32],
+            network: [0x11; 6],
             peer: [peer_byte; 32],
             path: [0x33; 16],
             path_generation: 1,
@@ -871,7 +871,7 @@ mod tests {
         let local6 = "[2001:db8::2]:4000".parse::<SocketAddr>().unwrap();
         let remote6 = "[2001:db8::3]:4000".parse::<SocketAddr>().unwrap();
         let spec = Spec {
-            network_id: [0x11; 32],
+            network_id: [0x11; 6],
             local_node_id: node_id(&[2; 32]),
             pins: Some(Pins {
                 source: [3; 32],
@@ -1015,7 +1015,7 @@ mod tests {
     fn native_observations_require_exact_registered_context() {
         let (permit, v4, v6) = native_fixture();
         let changes: &[fn(&mut Observation)] = &[
-            |o| o.challenge.network = [0x99; 32],
+            |o| o.challenge.network = [0x99; 6],
             |o| o.challenge.peer = [0x99; 32],
             |o| o.local_interface += 1,
             |o| o.challenge.local_addr.set_port(4001),
@@ -1244,7 +1244,7 @@ mod tests {
         // The pending peer expires away; the committed one keeps its selection and watermark.
         r.expire(600_000);
         assert_eq!(r.peer_count(), 1);
-        let kept = r.current([0x11; 32], [0x22; 32], 2).unwrap();
+        let kept = r.current([0x11; 6], [0x22; 32], 2).unwrap();
         assert!(kept.active);
         r.observe(obs(challenge(3, 0x24), 1_000), 600_001).unwrap();
         assert_eq!(r.peer_count(), 2);
@@ -1339,7 +1339,7 @@ mod tests {
             |c| c.candidate_id = 7,
             |c| c.transport = 999,
             |c| c.generation = 9,
-            |c| c.network = [0x99; 32],
+            |c| c.network = [0x99; 6],
             |c| c.peer = [0x99; 32],
             |c| c.path = [0x99; 16],
             |c| c.path_generation = 2,
@@ -1358,7 +1358,7 @@ mod tests {
             mutate(&mut ack);
             assert!(r.validate(&ack, 0).is_err(), "validate accepted {ack:?}");
             assert!(r.commit(&ack, 0).is_err(), "commit accepted {ack:?}");
-            assert!(r.current([0x11; 32], [0x22; 32], 2).is_none());
+            assert!(r.current([0x11; 6], [0x22; 32], 2).is_none());
         }
         // A local deadline difference is not part of the challenged context.
         let mut r = ready(c, 1_000);
@@ -1389,7 +1389,7 @@ mod tests {
         r.validate(&a, 0).unwrap();
         let committed = r.commit(&a, 0).unwrap();
         assert_eq!(committed.previous, None);
-        let current = r.current([0x11; 32], [0x22; 32], 2).unwrap();
+        let current = r.current([0x11; 6], [0x22; 32], 2).unwrap();
         assert_eq!(current.transport, a.transport);
         assert!(current.active);
         assert_eq!(current.generation, a.generation);
@@ -1427,7 +1427,7 @@ mod tests {
         ));
         assert_eq!(r.pending(b.transport).unwrap().attempts, 0);
         assert_eq!(
-            r.current([0x11; 32], [0x22; 32], 2).unwrap().transport,
+            r.current([0x11; 6], [0x22; 32], 2).unwrap().transport,
             a.transport
         );
         r.reserve_probe(b.transport, 10, 1_000).unwrap();
@@ -1449,8 +1449,8 @@ mod tests {
         r.observe(obs(a, 1_000), 0).unwrap();
         r.reserve_probe(a.transport, 10, 0).unwrap();
         r.commit(&a, 0).unwrap();
-        assert_eq!(r.invalidate_peer([0x11; 32], [0x22; 32]), 1);
-        assert!(!r.current([0x11; 32], [0x22; 32], 2).unwrap().active);
+        assert_eq!(r.invalidate_peer([0x11; 6], [0x22; 32]), 1);
+        assert!(!r.current([0x11; 6], [0x22; 32], 2).unwrap().active);
         let mut stale = challenge(2, 0x22);
         stale.generation = 1;
         r.observe(obs(stale, 1_000), 1).unwrap();
@@ -1481,7 +1481,7 @@ mod tests {
         let mutators: [fn(&mut PathChallenge); 10] = [
             |c| c.transport = 0,
             |c| c.generation = 0,
-            |c| c.network = [0; 32],
+            |c| c.network = [0; 6],
             |c| c.peer = [0; 32],
             |c| c.path = [0; 16],
             |c| c.path_generation = 0,
@@ -1585,11 +1585,11 @@ mod tests {
         // One generation, two sockets: each socket commits once and neither replaces the other.
         assert_eq!(r.commit(&a, 0).unwrap().previous, None);
         assert_eq!(r.commit(&b, 0).unwrap().previous, None);
-        let v4 = r.current([0x11; 32], [0x22; 32], a.socket).unwrap();
-        let v6 = r.current([0x11; 32], [0x22; 32], b.socket).unwrap();
+        let v4 = r.current([0x11; 6], [0x22; 32], a.socket).unwrap();
+        let v6 = r.current([0x11; 6], [0x22; 32], b.socket).unwrap();
         assert_eq!((v4.transport, v4.active), (a.transport, true));
         assert_eq!((v6.transport, v6.active), (b.transport, true));
-        assert_eq!(r.selections([0x11; 32], [0x22; 32]).count(), 2);
+        assert_eq!(r.selections([0x11; 6], [0x22; 32]).count(), 2);
         assert_eq!(r.peer_count(), 1);
         // A repeat on either socket is already stale for that socket's watermark.
         assert!(matches!(
@@ -1617,9 +1617,9 @@ mod tests {
             Err(Error::Invalid("UNKNOWN_CANDIDATE"))
         ));
         assert_eq!(r.invalidate_epoch([0x44; 16]), 0);
-        let current = r.current([0x11; 32], [0x22; 32], a.socket).unwrap();
+        let current = r.current([0x11; 6], [0x22; 32], a.socket).unwrap();
         assert!(!current.active);
-        assert_eq!(r.selections([0x11; 32], [0x22; 32]).count(), 1);
+        assert_eq!(r.selections([0x11; 6], [0x22; 32]).count(), 1);
         // The generation watermark survives the epoch retirement, so the old reply stays dead.
         let mut replay = challenge(2, 0x22);
         replay.generation = a.generation;
@@ -1697,19 +1697,19 @@ mod tests {
         r.observe(obs(a, 1_000), 0).unwrap();
         // Pending candidate: never forgettable.
         assert!(matches!(
-            r.forget_peer([0x11; 32], [0x22; 32]),
+            r.forget_peer([0x11; 6], [0x22; 32]),
             Err(Error::Invalid("REBIND_PEER_STILL_LIVE"))
         ));
         r.reserve_probe(a.transport, 10, 0).unwrap();
         r.commit(&a, 0).unwrap();
         // Active selection: never forgettable.
         assert!(matches!(
-            r.forget_peer([0x11; 32], [0x22; 32]),
+            r.forget_peer([0x11; 6], [0x22; 32]),
             Err(Error::Invalid("REBIND_PEER_STILL_LIVE"))
         ));
-        assert_eq!(r.invalidate_peer([0x11; 32], [0x22; 32]), 1);
+        assert_eq!(r.invalidate_peer([0x11; 6], [0x22; 32]), 1);
         // The caller revoked the old authenticated context, so only metadata is left.
-        assert_eq!(r.forget_peer([0x11; 32], [0x22; 32]).unwrap(), 1);
+        assert_eq!(r.forget_peer([0x11; 6], [0x22; 32]).unwrap(), 1);
         assert_eq!((r.seat_count(), r.peer_count()), (0, 0));
         // The old ACK can no longer validate: its candidate and token are gone.
         assert!(matches!(
@@ -1807,32 +1807,20 @@ mod tests {
         let mut r = ready(c, 44);
         r.reserve_probe(c.transport, 20, 0).unwrap();
         let found = r
-            .by_tuple(
-                [0x11; 32],
-                [0x22; 32],
-                c.socket,
-                c.local_addr,
-                c.remote_addr,
-            )
+            .by_tuple([0x11; 6], [0x22; 32], c.socket, c.local_addr, c.remote_addr)
             .unwrap();
         assert_eq!(found.challenge, r.pending(c.transport).unwrap().challenge);
         assert_eq!((found.sent_bytes, found.attempts), (20, 1));
         // A repeated observation still only adds credit; deadline and token are not rewritten.
         r.observe(obs(c, 100), 10).unwrap();
         let again = r
-            .by_tuple(
-                [0x11; 32],
-                [0x22; 32],
-                c.socket,
-                c.local_addr,
-                c.remote_addr,
-            )
+            .by_tuple([0x11; 6], [0x22; 32], c.socket, c.local_addr, c.remote_addr)
             .unwrap();
         assert_eq!(again.received_bytes, 144);
         assert_eq!(again.sent_bytes, 20);
         assert_eq!(again.challenge, found.challenge);
         assert!(
-            r.by_tuple([0x11; 32], [0x22; 32], c.socket, c.local_addr, addr(1))
+            r.by_tuple([0x11; 6], [0x22; 32], c.socket, c.local_addr, addr(1))
                 .is_none()
         );
     }

@@ -196,7 +196,7 @@ pub struct State {
 }
 impl State {
     pub fn new(network: NetworkId) -> Result<Self> {
-        if network == [0; 32] {
+        if network == [0; 6] {
             return Err(Error::Invalid("ZERO_NETWORK"));
         }
         Ok(Self {
@@ -670,7 +670,7 @@ impl State {
 mod tests {
     use super::*;
     use crate::{identity::Identity, membership::TicketClaims};
-    const NET: NetworkId = [0x6a; 32];
+    const NET: NetworkId = [0x6a; 6];
     const WALL: u64 = 1_800_000_000;
     fn lab() -> (Identity, Vec<Identity>, Members) {
         let root = Identity::generate().unwrap();
@@ -1051,7 +1051,7 @@ mod tests {
         r.signature[0] ^= 1;
         assert!(s.accept(r, &m, WALL, 0).is_err());
         let mut r = event(&a[0], 1, Effect::Allow, vec![]);
-        r.claims.network = [9; 32];
+        r.claims.network = [9; 6];
         assert!(s.accept(r, &m, WALL, 0).is_err());
         assert_eq!(s.len(), 0);
         let parent = event(&a[0], 1, Effect::Allow, vec![]);

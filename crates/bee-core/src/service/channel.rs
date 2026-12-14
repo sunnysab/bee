@@ -651,7 +651,7 @@ mod tests {
             policy::{Effect, Event, Key},
         },
     };
-    const NET: NetworkId = [0x59; 32];
+    const NET: NetworkId = [0x59; 6];
     const WALL: u64 = 1_700_000_000;
     struct Lab {
         owner: Identity,
@@ -939,7 +939,7 @@ mod tests {
         let mut hs = GuestHandshake::new(&lab.guest, &ctx, true, [1; 16], WALL, 0).unwrap();
         let mut other = Lab::new(NET);
         assert!(hs.write(&other.context(0).unwrap(), WALL, 0).is_err());
-        let mut foreign = Lab::new([0x60; 32]);
+        let mut foreign = Lab::new([0x60; 6]);
         assert!(hs.write(&foreign.context(0).unwrap(), WALL, 0).is_err());
         assert!(hs.write(&ctx, WALL + 60, 0).is_err());
         let stale = lab.context(1).unwrap();

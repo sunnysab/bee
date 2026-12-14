@@ -1,6 +1,6 @@
 use super::*;
 
-const NET: NetworkId = [9; 32];
+const NET: NetworkId = [9; 6];
 const NOW: u64 = 1_800_000_000;
 fn root() -> Identity {
     Identity::fixture([1; 32], [2; 32], [3; 32])
@@ -200,7 +200,7 @@ fn signed_snapshot_context_lengths_and_store_images_are_strict() {
     let mut state = fresh();
     append(&mut state, policy(60));
     let snapshot = state.compact(&root()).unwrap();
-    let mut wrong_network = State::new([8; 32], root().public(), 1).unwrap();
+    let mut wrong_network = State::new([8; 6], root().public(), 1).unwrap();
     assert!(wrong_network.install_snapshot(&snapshot).is_err());
     let mut wrong_epoch = State::new(NET, root().public(), 2).unwrap();
     assert!(wrong_epoch.install_snapshot(&snapshot).is_err());

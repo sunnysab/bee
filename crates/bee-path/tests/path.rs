@@ -29,7 +29,7 @@ struct Sim {
 
 impl Sim {
     fn new(count: usize) -> Self {
-        let mut trust = Trust::new([1; 32]);
+        let mut trust = Trust::new([1; 6]);
         let mut ids = Vec::new();
         let mut publics = Vec::new();
         for _ in 0..count {
@@ -530,10 +530,10 @@ fn missing_endpoint_session_epoch_is_rejected() {
 #[test]
 fn foreign_network_access_is_rejected() {
     let a = Identity::generate().unwrap();
-    let mut local = Trust::new([1; 32]);
+    let mut local = Trust::new([1; 6]);
     local.add(a.public(), true, true);
-    let mut inst = Installer::new(a.id(), [1; 32]);
-    let other = Trust::new([2; 32]);
+    let mut inst = Installer::new(a.id(), [1; 6]);
+    let other = Trust::new([2; 6]);
     let epochs: BTreeSet<(NodeId, EpochId)> = BTreeSet::new();
     let access = Access {
         trust: &other,

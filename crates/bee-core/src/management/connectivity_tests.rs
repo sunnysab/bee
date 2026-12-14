@@ -69,14 +69,14 @@ fn connectivity_policy_body_is_strictly_34_bytes_after_tag_11() {
     let bytes = action.encode().unwrap();
     assert_eq!(bytes[33], 1);
 
-    // 201 fixed bytes plus 35 action bytes; the seal adds its own 118.
+    // 175 fixed bytes plus 35 action bytes; the seal adds its own 118.
     let author = admin();
     let op = Op::signed(&author, claims(1, NOW, [0; 32], vec![]), action).unwrap();
     let op_bytes = op.encode().unwrap();
-    assert_eq!(op_bytes.len(), 236);
+    assert_eq!(op_bytes.len(), 210);
     assert_eq!(Op::decode(&op_bytes).unwrap(), op);
-    assert_eq!(&op_bytes[135..137], &35u16.to_be_bytes());
-    assert_eq!(op_bytes[137], 11);
+    assert_eq!(&op_bytes[109..111], &35u16.to_be_bytes());
+    assert_eq!(op_bytes[111], 11);
 
     assert!(matches!(
         Action::decode(&bytes[..34]),

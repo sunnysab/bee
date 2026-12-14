@@ -43,6 +43,8 @@ pub struct GrantRequest<'a> {
     pub observations: &'a PeeringObservationStore,
     pub observation_key: PeeringObservationKey,
     pub gateway: NodeId,
+    /// 由已核验声明的两个根公钥派生，撤销记录以此作用域为准。
+    pub pair: NetworkPairId,
     pub grant: MemberGrant,
     pub signer: &'a Identity,
     pub wall: u64,
@@ -182,6 +184,7 @@ impl GrantIssuer {
             observations,
             observation_key,
             gateway,
+            pair,
             grant,
             signer,
             wall,
@@ -221,8 +224,8 @@ impl GrantIssuer {
         {
             return Err(Error::Invalid("PEERING_ADDRESS_STALE"));
         }
-        let pair = NetworkPairId::derive(grant.publisher, grant.recipient)?;
-        if observation_key.publisher != grant.publisher
+        if pair.bytes() == [0; 32]
+            || observation_key.publisher != grant.publisher
             || observation_key.recipient != grant.recipient
             || observation_key.direction != grant.purpose
             || observation_key.scope != grant.audience

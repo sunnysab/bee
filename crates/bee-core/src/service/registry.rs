@@ -399,7 +399,7 @@ pub struct Registry {
 
 impl Registry {
     pub fn new(network: NetworkId) -> Result<Self> {
-        if network == [0; 32] {
+        if network == [0; 6] {
             return Err(Error::Invalid("ZERO_NETWORK"));
         }
         Ok(Self {

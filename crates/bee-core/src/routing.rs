@@ -211,7 +211,7 @@ impl RouteAdvertisement {
 pub const ROUTE_RECORD_MAGIC: [u8; 4] = *b"RTAD";
 const ROUTE_RECORD_VERSION: u8 = 1;
 const ROUTE_RECORD_DOMAIN: &[u8] = b"bee-route-advertisement-v1\0";
-const ROUTE_RECORD_HEADER: usize = 4 + 1 + 32 + 32 + 16 + 8 + 8 + 1 + 2;
+const ROUTE_RECORD_HEADER: usize = 4 + 1 + 6 + 32 + 16 + 8 + 8 + 1 + 2;
 /// Maximum encoded length of one signed record (IPv6 prefix and a full-length group).
 pub const MAX_ROUTE_RECORD_BYTES: usize = ROUTE_RECORD_HEADER + MAX_ADV_BYTES + 64;
 /// Longest validity window a record may declare, in UNIX seconds.
@@ -352,21 +352,21 @@ impl RouteRecord {
         if bytes[..4] != ROUTE_RECORD_MAGIC || bytes[4] != ROUTE_RECORD_VERSION {
             return Err(Error::Invalid("ROUTE_BAD_RECORD_MAGIC"));
         }
-        let flags = bytes[101];
+        let flags = bytes[75];
         if flags & !1 != 0 {
             return Err(Error::Invalid("ROUTE_BAD_RECORD_FLAGS"));
         }
-        let advertisement_len = usize::from(u16::from_be_bytes([bytes[102], bytes[103]]));
+        let advertisement_len = usize::from(u16::from_be_bytes([bytes[76], bytes[77]]));
         let signature_offset = ROUTE_RECORD_HEADER + advertisement_len;
         if advertisement_len == 0 || signature_offset + 64 != bytes.len() {
             return Err(Error::Invalid("ROUTE_BAD_RECORD_LENGTH"));
         }
         Ok(Self {
-            network: bytes[5..37].try_into().expect("fixed network field"),
-            publisher: bytes[37..69].try_into().expect("fixed publisher field"),
-            boot: bytes[69..85].try_into().expect("fixed boot field"),
-            issued: u64::from_be_bytes(bytes[85..93].try_into().expect("fixed issued field")),
-            expires: u64::from_be_bytes(bytes[93..101].try_into().expect("fixed expiry field")),
+            network: bytes[5..11].try_into().expect("fixed network field"),
+            publisher: bytes[11..43].try_into().expect("fixed publisher field"),
+            boot: bytes[43..59].try_into().expect("fixed boot field"),
+            issued: u64::from_be_bytes(bytes[59..67].try_into().expect("fixed issued field")),
+            expires: u64::from_be_bytes(bytes[67..75].try_into().expect("fixed expiry field")),
             withdraw: flags & 1 != 0,
             advertisement: RouteAdvertisement::decode(
                 &bytes[ROUTE_RECORD_HEADER..signature_offset],

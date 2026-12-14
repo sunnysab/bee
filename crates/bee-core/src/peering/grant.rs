@@ -14,7 +14,7 @@ use std::net::{IpAddr, Ipv6Addr};
 const MAGIC: &[u8; 4] = b"PMG1";
 const DOMAIN: &[u8] = b"bee-peering-member-grant-v1\0";
 pub const MEMBER_GRANT_MAX_TTL_SECS: u64 = 300;
-pub const MEMBER_GRANT_MIN_BYTES: usize = 5 + 32 * 6 + 8 * 6 + 2 + 33 + 64;
+pub const MEMBER_GRANT_MIN_BYTES: usize = 5 + 32 * 4 + 6 * 2 + 8 * 6 + 2 + 33 + 64;
 pub const MEMBER_GRANT_MAX_BYTES: usize = MEMBER_GRANT_MIN_BYTES + 33;
 
 /// 签发方相对于接收方的业务方向；回包不自动授权反向发起。
@@ -56,8 +56,9 @@ pub struct MemberGrant {
 
 impl MemberGrant {
     fn validate(&self) -> Result<()> {
-        super::NetworkPairId::derive(self.publisher, self.recipient)?;
-        if [self.audience, self.declaration, self.subject, self.issuer].contains(&[0; 32])
+        if self.publisher == self.recipient
+            || [self.publisher, self.recipient].contains(&[0; 6])
+            || [self.audience, self.declaration, self.subject, self.issuer].contains(&[0; 32])
             || [
                 self.generation,
                 self.version,
@@ -124,14 +125,9 @@ impl MemberGrant {
         let mut out = Vec::with_capacity(MEMBER_GRANT_MAX_BYTES - 64);
         out.extend_from_slice(MAGIC);
         out.push(1);
-        for field in [
-            self.publisher,
-            self.recipient,
-            self.audience,
-            self.declaration,
-            self.subject,
-            self.issuer,
-        ] {
+        out.extend_from_slice(&self.publisher);
+        out.extend_from_slice(&self.recipient);
+        for field in [self.audience, self.declaration, self.subject, self.issuer] {
             out.extend_from_slice(&field);
         }
         for value in [
@@ -265,7 +261,7 @@ impl MemberGrant {
 
 const EXPECTATION_MAGIC: &[u8; 4] = b"PEX1";
 /// 一份独立批准的网络对预期，不含签名。
-pub const GRANT_EXPECTATION_BYTES: usize = 5 + 32 * 6 + 8 * 2 + 1;
+pub const GRANT_EXPECTATION_BYTES: usize = 5 + 32 * 4 + 6 * 2 + 8 * 2 + 1;
 
 /// 调用方从已批准的声明和受限委派中取得的精确预期。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,14 +283,9 @@ impl GrantExpectation {
         let mut out = Vec::with_capacity(GRANT_EXPECTATION_BYTES);
         out.extend_from_slice(EXPECTATION_MAGIC);
         out.push(1);
-        for field in [
-            self.publisher,
-            self.recipient,
-            self.audience,
-            self.declaration,
-            self.subject,
-            self.issuer,
-        ] {
+        out.extend_from_slice(&self.publisher);
+        out.extend_from_slice(&self.recipient);
+        for field in [self.audience, self.declaration, self.subject, self.issuer] {
             out.extend_from_slice(&field);
         }
         for value in [self.generation, self.version] {
@@ -380,8 +371,8 @@ mod tests {
         let issuer = Identity::generate().unwrap();
         let subject = Identity::generate().unwrap();
         let grant = MemberGrant {
-            publisher: [1; 32],
-            recipient: [2; 32],
+            publisher: [1; 6],
+            recipient: [2; 6],
             audience: [3; 32],
             declaration: [4; 32],
             subject: subject.public(),
@@ -456,7 +447,7 @@ mod tests {
     #[test]
     fn peering_grant_rejects_wrong_network_scope_and_signature() {
         let (grant, mut expected) = grant();
-        expected.recipient = [9; 32];
+        expected.recipient = [9; 6];
         assert!(verify_for_network(&grant, &expected, 200).is_err());
         expected.recipient = grant.recipient;
         expected.purpose = GrantPurpose::RecipientToPublisher;

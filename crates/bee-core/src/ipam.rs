@@ -12,7 +12,7 @@
 //! immutable snapshot, the withdraw-then-add ordering and the disk slots.
 //!
 //! The ADR's "fixed 372 bytes" total was an arithmetic slip: its own frozen field list
-//! sums to 272 and no 100-byte extension is defined, so [`CLAIM_LEN`] is 272.
+//! sums to 246 and no 100-byte extension is defined, so [`CLAIM_LEN`] is 246.
 //!
 //! A Guest claim is keyed by node, pool, family *and* its verified capability reference
 //! ([`guest_proof`]), so one Guest keeps up to four independent dual-stack leases. Claim
@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Exact signed claim size: the frozen field list, not the ADR's inconsistent total.
-pub const CLAIM_LEN: usize = 272;
+pub const CLAIM_LEN: usize = 246;
 /// Bytes covered by the signature (everything before the signature).
 const CLAIM_BODY: usize = CLAIM_LEN - 64;
 const CLAIM_MAGIC: [u8; 4] = *b"ADDR";
@@ -145,7 +145,7 @@ impl Claim {
         Ok(claim)
     }
 
-    /// Exact 272 bytes; trailing, truncated or unknown-schema input is rejected.
+    /// Exact 246 bytes; trailing, truncated or unknown-schema input is rejected.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != CLAIM_LEN || bytes[..4] != CLAIM_MAGIC {
             return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_LENGTH"));
@@ -153,31 +153,29 @@ impl Claim {
         if u16::from_be_bytes(fixed(&bytes[4..6])) != SCHEMA {
             return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_SCHEMA"));
         }
-        let address = match bytes[102] {
+        let address = match bytes[76] {
             4 => {
-                if bytes[103..115].iter().any(|byte| *byte != 0) {
+                if bytes[77..89].iter().any(|byte| *byte != 0) {
                     return Err(Error::Invalid("MANAGEMENT_BAD_IPV4"));
                 }
-                IpAddr::V4(Ipv4Addr::new(
-                    bytes[115], bytes[116], bytes[117], bytes[118],
-                ))
+                IpAddr::V4(Ipv4Addr::new(bytes[89], bytes[90], bytes[91], bytes[92]))
             }
-            6 => IpAddr::V6(Ipv6Addr::from(fixed::<16>(&bytes[103..119]))),
+            6 => IpAddr::V6(Ipv6Addr::from(fixed::<16>(&bytes[77..93]))),
             _ => return Err(Error::Invalid("MANAGEMENT_BAD_FAMILY")),
         };
         let claim = Self {
-            network: fixed(&bytes[6..38]),
-            realm: fixed(&bytes[38..54]),
-            pool: fixed(&bytes[54..70]),
-            node: fixed(&bytes[70..102]),
+            network: fixed(&bytes[6..12]),
+            realm: fixed(&bytes[12..28]),
+            pool: fixed(&bytes[28..44]),
+            node: fixed(&bytes[44..76]),
             address,
-            kind: kind(bytes[119])?,
-            policy_epoch: u64::from_be_bytes(fixed(&bytes[120..128])),
-            generation: u64::from_be_bytes(fixed(&bytes[128..136])),
-            valid_until: u64::from_be_bytes(fixed(&bytes[136..144])),
-            authority_proof: fixed(&bytes[144..176]),
-            author_public: fixed(&bytes[176..208]),
-            signature: fixed(&bytes[208..272]),
+            kind: kind(bytes[93])?,
+            policy_epoch: u64::from_be_bytes(fixed(&bytes[94..102])),
+            generation: u64::from_be_bytes(fixed(&bytes[102..110])),
+            valid_until: u64::from_be_bytes(fixed(&bytes[110..118])),
+            authority_proof: fixed(&bytes[118..150]),
+            author_public: fixed(&bytes[150..182]),
+            signature: fixed(&bytes[182..246]),
         };
         claim.check()?;
         Ok(claim)
@@ -233,7 +231,7 @@ impl Claim {
     }
 
     fn check(&self) -> Result<()> {
-        if self.network == [0; 32] {
+        if self.network == [0; 6] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         if self.realm == [0; 16] {
@@ -485,7 +483,7 @@ fn validate_address(address: IpAddr) -> Result<()> {
 /// A Guest cap reference: BLAKE3 over its own domain plus network, GrantID and cap index.
 /// Domain separation keeps a cap reference from ever passing for a Root-sealed grant.
 pub fn guest_proof(network: NetworkId, grant: OpId, index: usize) -> Result<OpId> {
-    if network == [0; 32] || grant == [0; 32] || index >= MAX_CAP_INDEX {
+    if network == [0; 6] || grant == [0; 32] || index >= MAX_CAP_INDEX {
         return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_PROOF"));
     }
     let mut hash = blake3::Hasher::new();
@@ -676,7 +674,7 @@ impl GuestLease {
         (expires, grant_expires): (u64, u64),
         proof: OpId,
     ) -> Result<Self> {
-        if network == [0; 32]
+        if network == [0; 6]
             || node == [0; 32]
             || principal == management::PrincipalId([0; 32])
             || resource == [0; 16]
@@ -749,7 +747,7 @@ pub struct State {
 
 impl State {
     pub fn new(network: NetworkId, owner: NodeId, realm: RealmId) -> Result<Self> {
-        if network == [0; 32] {
+        if network == [0; 6] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         if owner == [0; 32] {
@@ -1423,7 +1421,7 @@ impl State {
         wall: u64,
         now: u64,
     ) -> Result<Self> {
-        if bytes.len() < 4 + 2 + 32 + 32 + 16 + 8 + 8 + 2 + 2 || bytes.len() > MAX_STORE {
+        if bytes.len() < 4 + 2 + 6 + 32 + 16 + 8 + 8 + 2 + 2 || bytes.len() > MAX_STORE {
             return Err(Error::Invalid("MANAGEMENT_BAD_STORE"));
         }
         if bytes[..4] != STORE_MAGIC {
@@ -1432,15 +1430,15 @@ impl State {
         if u16::from_be_bytes(fixed(&bytes[4..6])) != STORE_SCHEMA {
             return Err(Error::Invalid("MANAGEMENT_BAD_STORE_SCHEMA"));
         }
-        let network: NetworkId = fixed(&bytes[6..38]);
-        let stored_owner: NodeId = fixed(&bytes[38..70]);
-        let mut state = Self::new(network, stored_owner, fixed(&bytes[70..86]))?;
+        let network: NetworkId = fixed(&bytes[6..12]);
+        let stored_owner: NodeId = fixed(&bytes[12..44]);
+        let mut state = Self::new(network, stored_owner, fixed(&bytes[44..60]))?;
         if network != governance.network() || state.owner != owner || state.realm != realm {
             return Err(Error::Invalid("MANAGEMENT_STORE_CONTEXT"));
         }
-        state.wall = u64::from_be_bytes(fixed(&bytes[86..94]));
-        state.clock = u64::from_be_bytes(fixed(&bytes[94..102]));
-        let mut at = 102;
+        state.wall = u64::from_be_bytes(fixed(&bytes[60..68]));
+        state.clock = u64::from_be_bytes(fixed(&bytes[68..76]));
+        let mut at = 76;
         let floors = usize::from(u16::from_be_bytes(fixed(take(bytes, &mut at, 2)?)));
         if floors > MAX_CLAIMS {
             return Err(Error::Invalid("MANAGEMENT_STORE_CAPACITY"));

@@ -582,7 +582,7 @@ mod tests {
     use bee_wire::DataHeader;
     fn binding() -> Binding {
         Binding::pending(
-            [1; 32],
+            [1; 6],
             [3; 16],
             1,
             [2; 32],
@@ -599,9 +599,11 @@ mod tests {
     fn peering_receive_scoped_dynamic_authenticates_scope() {
         use crate::peering::{NetworkPairId, PeerLinkId, Role};
         let link = PeerLinkId {
-            pair: NetworkPairId::derive([1; 32], [2; 32]).unwrap(),
-            local_network: [1; 32],
-            remote_network: [2; 32],
+            pair: NetworkPairId::derive([1; 6], &[1; 32], [2; 6], &[2; 32]).unwrap(),
+            local_network: [1; 6],
+            remote_network: [2; 6],
+            local_root: [1; 32],
+            remote_root: [2; 32],
             local_node: [3; 32],
             remote_node: [4; 32],
             local_role: Role::Member,
@@ -645,7 +647,7 @@ mod tests {
         assert!(
             labels
                 .receive_scoped(
-                    SessionScope::Member([1; 32]),
+                    SessionScope::Member([1; 6]),
                     link.remote_node,
                     label,
                     &frame,
@@ -681,7 +683,7 @@ mod tests {
         let b = binding();
         let label = labels
             .allocate(Binding::pending_ms(
-                b.scope.bytes(),
+                [1; 6],
                 b.path,
                 b.generation,
                 b.ingress,
@@ -747,7 +749,7 @@ mod tests {
         .to_vec();
         frame.extend([0xa5; 32]);
         let ingress = Ingress {
-            network: [1; 32],
+            network: [1; 6],
             peer: [2; 32],
             require_hop_auth: false,
         };
@@ -793,7 +795,7 @@ mod tests {
     }
     fn hop_label() -> (Labels, Arc<HopKey>, Vec<u8>) {
         let (key, _) =
-            crate::hop::derive([1; 32], [2; 32], [3; 32], &[9; 32], &[10; 32], &[11; 32]).unwrap();
+            crate::hop::derive([1; 6], [2; 32], [3; 32], &[9; 32], &[10; 32], &[11; 32]).unwrap();
         let key = Arc::new(key);
         let mut labels = Labels::with_start(100);
         let mut b = binding();
@@ -827,7 +829,7 @@ mod tests {
             live_neighbors: [[4; 32]].into(),
         };
         let ingress = Ingress {
-            network: [1; 32],
+            network: [1; 6],
             peer: [2; 32],
             require_hop_auth: true,
         };
@@ -891,7 +893,7 @@ mod tests {
             live_neighbors: [[4; 32]].into(),
         };
         assert!(matches!(
-            labels.preview_candidate([1; 32], &frame, 0, &policy),
+            labels.preview_candidate([1; 6], &frame, 0, &policy),
             Err(Error::Invalid("TRUSTED_INGRESS_FORBIDDEN"))
         ));
     }
@@ -903,9 +905,7 @@ mod tests {
             allow_relay: true,
             live_neighbors: [[4; 32]].into(),
         };
-        let context = labels
-            .preview_candidate([1; 32], &wire, 0, &policy)
-            .unwrap();
+        let context = labels.preview_candidate([1; 6], &wire, 0, &policy).unwrap();
         assert_eq!(
             (
                 context.label,
@@ -918,28 +918,18 @@ mod tests {
             (100, [2; 32], [3; 16], 1, key.epoch(), 1)
         );
         assert_eq!(
-            labels
-                .preview_candidate([1; 32], &wire, 0, &policy)
-                .unwrap(),
+            labels.preview_candidate([1; 6], &wire, 0, &policy).unwrap(),
             context
         );
         policy.allow_relay = false;
-        assert!(
-            labels
-                .preview_candidate([1; 32], &wire, 0, &policy)
-                .is_err()
-        );
+        assert!(labels.preview_candidate([1; 6], &wire, 0, &policy).is_err());
         policy.allow_relay = true;
-        assert!(
-            labels
-                .preview_candidate([9; 32], &wire, 0, &policy)
-                .is_err()
-        );
+        assert!(labels.preview_candidate([9; 6], &wire, 0, &policy).is_err());
         let mut incoming = wire.clone();
         labels
             .receive(
                 Ingress {
-                    network: [1; 32],
+                    network: [1; 6],
                     peer: [2; 32],
                     require_hop_auth: true,
                 },
@@ -949,12 +939,12 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            labels.preview_candidate([1; 32], &wire, 0, &policy),
+            labels.preview_candidate([1; 6], &wire, 0, &policy),
             Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
         ));
         assert!(
             labels
-                .preview_candidate([1; 32], &wire, 60, &policy)
+                .preview_candidate([1; 6], &wire, 60, &policy)
                 .is_err()
         );
         assert_eq!(&wire[..4], &[0x11, 8, 0, 100]);
@@ -964,7 +954,7 @@ mod tests {
     fn hop_label_authentication_is_immutable_and_does_not_reset_replay() {
         let (mut labels, key, frame) = hop_label();
         let ingress = Ingress {
-            network: [1; 32],
+            network: [1; 6],
             peer: [2; 32],
             require_hop_auth: true,
         };
@@ -982,7 +972,7 @@ mod tests {
             Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
         ));
         let (wrong, _) =
-            crate::hop::derive([1; 32], [2; 32], [3; 32], &[8; 32], &[10; 32], &[11; 32]).unwrap();
+            crate::hop::derive([1; 6], [2; 32], [3; 32], &[8; 32], &[10; 32], &[11; 32]).unwrap();
         assert!(matches!(
             labels.authenticate(100, Arc::new(wrong)),
             Err(Error::Invalid("HOP_KEY_MISMATCH"))
@@ -1008,7 +998,7 @@ mod tests {
                             .unwrap()
                             .receive(
                                 Ingress {
-                                    network: [1; 32],
+                                    network: [1; 6],
                                     peer: [2; 32],
                                     require_hop_auth: true,
                                 },

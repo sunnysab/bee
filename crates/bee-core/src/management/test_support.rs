@@ -1,7 +1,7 @@
 use super::{Action, AddMember, Claims, Commit, Op, OpId, PERMANENT, State};
 use crate::{NetworkId, NodeId, Result, identity::Identity};
 
-pub(super) const NET: NetworkId = [0x7a; 32];
+pub(super) const NET: NetworkId = [0x7a; 6];
 pub(super) const EPOCH: u64 = 1;
 
 pub(super) fn root() -> Identity {

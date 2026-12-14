@@ -1,5 +1,5 @@
 //! Stateless source reachability cookies; successful validation does not grant membership.
-use crate::{Error, NetworkId, PathId, Result, hop::mac, random};
+use crate::{Error, PathId, Result, hop::mac, random};
 use bee_wire::cookie::Retry;
 use hmac::Mac;
 use std::net::{IpAddr, SocketAddr};
@@ -25,9 +25,10 @@ impl CookieKeys {
         Ok(())
     }
 
+    /// `scope` 是 32 字节会话作用域：成员流量是补零的短网络编号，跨网对等是配对上下文。
     pub fn retry(
         &self,
-        network: NetworkId,
+        scope: [u8; 32],
         source: SocketAddr,
         handshake: PathId,
         now: u64,
@@ -36,7 +37,7 @@ impl CookieKeys {
         if source.port() == 0 || handshake == [0; 16] {
             return Err(Error::Invalid("BAD_COOKIE_SOURCE"));
         }
-        let cookie = cookie_mac(&self.current, network, source, handshake, bucket)
+        let cookie = cookie_mac(&self.current, scope, source, handshake, bucket)
             .finalize()
             .into_bytes();
         Ok(Retry {
@@ -49,7 +50,7 @@ impl CookieKeys {
     /// SIGNAL carries only the tag; test both permitted time buckets and key generations.
     pub fn verify(
         &self,
-        network: NetworkId,
+        scope: [u8; 32],
         source: SocketAddr,
         handshake: PathId,
         cookie: &[u8; 16],
@@ -64,7 +65,7 @@ impl CookieKeys {
         let mut valid = false;
         for key in std::iter::once(&self.current).chain(self.previous.iter()) {
             for bucket in std::iter::once(bucket).chain(bucket.checked_sub(1)) {
-                valid |= cookie_mac(key, network, source, handshake, bucket)
+                valid |= cookie_mac(key, scope, source, handshake, bucket)
                     .verify_truncated_left(cookie)
                     .is_ok();
             }
@@ -79,7 +80,7 @@ fn time_bucket(now: u64) -> Option<u32> {
 
 fn cookie_mac(
     key: &[u8; 32],
-    network: NetworkId,
+    scope: [u8; 32],
     source: SocketAddr,
     handshake: PathId,
     bucket: u32,
@@ -96,7 +97,7 @@ fn cookie_mac(
         key,
         &[
             b"mesh-cookie-v1\0",
-            &network,
+            &scope,
             &[family],
             &ip,
             &source.port().to_be_bytes(),
@@ -109,6 +110,9 @@ fn cookie_mac(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn scope(network: [u8; 6]) -> [u8; 32] {
+        crate::SessionScope::Member(network).bytes()
+    }
     fn keys() -> CookieKeys {
         CookieKeys {
             current: Zeroizing::new(std::array::from_fn(|i| i as u8)),
@@ -121,10 +125,10 @@ mod tests {
         let keys = keys();
         let source = "203.0.113.9:40000".parse().unwrap();
         let retry = keys
-            .retry([0x11; 32], source, [1; 16], 1_700_000_000)
+            .retry(scope([0x11; 6]), source, [1; 16], 1_700_000_000)
             .unwrap();
         let expected =
-            "434f4f4b0101010101010101010101010101010101010a21fe80f161bc41b6809f0421aa2550f3d0f35f";
+            "434f4f4b0101010101010101010101010101010101010a21fe80d0be16196566a070821e064e8c533a23";
         let frame = retry.encode().unwrap();
         for (index, byte) in frame.iter().enumerate() {
             assert_eq!(
@@ -132,37 +136,76 @@ mod tests {
                 u8::from_str_radix(&expected[index * 2..index * 2 + 2], 16).unwrap()
             );
         }
-        assert!(keys.verify([0x11; 32], source, [1; 16], &retry.cookie, 1_700_000_000));
-        assert!(keys.verify([0x11; 32], source, [1; 16], &retry.cookie, 1_700_000_010));
-        assert!(!keys.verify([0x11; 32], source, [1; 16], &retry.cookie, 1_700_000_020));
-        assert!(!keys.verify([0x11; 32], source, [1; 16], &retry.cookie, 1_699_999_990));
+        assert!(keys.verify(
+            scope([0x11; 6]),
+            source,
+            [1; 16],
+            &retry.cookie,
+            1_700_000_000
+        ));
+        assert!(keys.verify(
+            scope([0x11; 6]),
+            source,
+            [1; 16],
+            &retry.cookie,
+            1_700_000_010
+        ));
+        assert!(!keys.verify(
+            scope([0x11; 6]),
+            source,
+            [1; 16],
+            &retry.cookie,
+            1_700_000_020
+        ));
+        assert!(!keys.verify(
+            scope([0x11; 6]),
+            source,
+            [1; 16],
+            &retry.cookie,
+            1_699_999_990
+        ));
         for other in [
             "203.0.113.9:40001",
             "203.0.113.10:40000",
             "[2001:db8::9]:40000",
         ] {
             assert!(!keys.verify(
-                [0x11; 32],
+                scope([0x11; 6]),
                 other.parse().unwrap(),
                 [1; 16],
                 &retry.cookie,
                 1_700_000_000
             ));
         }
-        assert!(!keys.verify([0x12; 32], source, [1; 16], &retry.cookie, 1_700_000_000));
-        assert!(!keys.verify([0x11; 32], source, [2; 16], &retry.cookie, 1_700_000_000));
+        assert!(!keys.verify(
+            scope([0x12; 6]),
+            source,
+            [1; 16],
+            &retry.cookie,
+            1_700_000_000
+        ));
+        assert!(!keys.verify(
+            scope([0x11; 6]),
+            source,
+            [2; 16],
+            &retry.cookie,
+            1_700_000_000
+        ));
     }
 
     #[test]
     fn accepts_only_current_and_previous_key_generations() {
         let mut keys = keys();
         let source = "[2001:db8::1]:40000".parse().unwrap();
-        let retry = keys.retry([1; 32], source, [1; 16], 100).unwrap();
+        let retry = keys.retry(scope([1; 6]), source, [1; 16], 100).unwrap();
         keys.rotate().unwrap();
-        assert!(keys.verify([1; 32], source, [1; 16], &retry.cookie, 100));
+        assert!(keys.verify(scope([1; 6]), source, [1; 16], &retry.cookie, 100));
         keys.rotate().unwrap();
-        assert!(!keys.verify([1; 32], source, [1; 16], &retry.cookie, 100));
-        assert!(!keys.verify([1; 32], source, [1; 16], &[0; 16], 100));
-        assert!(keys.retry([1; 32], source, [1; 16], u64::MAX).is_err());
+        assert!(!keys.verify(scope([1; 6]), source, [1; 16], &retry.cookie, 100));
+        assert!(!keys.verify(scope([1; 6]), source, [1; 16], &[0; 16], 100));
+        assert!(
+            keys.retry(scope([1; 6]), source, [1; 16], u64::MAX)
+                .is_err()
+        );
     }
 }

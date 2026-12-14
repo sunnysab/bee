@@ -6,11 +6,9 @@
 //! for record liveness. The remaining wire lease is converted once at ingest into a
 //! monotonic deadline, so a later wall-clock step cannot revive or shorten a record.
 //!
-//! A record is public and may be forwarded by any authenticated neighbour; only the
-//! signed Origin authorizes it. Nothing here grants membership, DATA, Relay or a Path:
-//! the graph is planning input, and every hop still has to pass its own local
-//! authentication, ACL, Hop Epoch and READY gate before a Label is activated. The
-//! Node Noise hash is public transcript material, never a Hop or session key.
+//! 本网记录及跨网邻接由已认证的成员邻居传播；直连跨网记录绑定 peering 会话。
+//! 拓扑记录仅表明邻接，不授予成员资格或转发权限。Noise 握手摘要是公开材料，
+//! Hop 和会话密钥不出现在记录内。
 use crate::discovery::EndpointHint;
 use crate::identity::{Identity, node_id};
 use crate::membership::Members;
@@ -23,10 +21,11 @@ const MAGIC: [u8; 4] = *b"TOPO";
 const DOMAIN: &[u8] = b"mesh-topology-v1\0";
 const KIND_NODE: u8 = 1;
 const KIND_LINK: u8 = 2;
-const PREFIX_LEN: usize = 95;
+const KIND_CROSS_LINK: u8 = 0x04;
+const PREFIX_LEN: usize = 69;
 const SIG_LEN: usize = 64;
 const MAX_RECORD: usize = 800;
-const TICKET_LEN: usize = 189;
+const TICKET_LEN: usize = crate::membership::TICKET_LEN;
 const HINT_LEN: usize = 22;
 /// Maximum number of endpoint hints in a signed Node record.
 pub const MAX_HINTS: usize = 4;
@@ -36,17 +35,21 @@ const MAX_SKEW_SECS: u64 = 5;
 const MAX_COST: u32 = 1_000_000;
 const MAX_NODES: usize = 128;
 const MAX_LINKS: usize = 2048;
+const MAX_CROSS_LINKS: usize = 2048;
 const MAX_LINKS_PER_ORIGIN: usize = 16;
 
 const STATUS_UP: u8 = 1;
 const STATUS_DOWN: u8 = 2;
 
 // Node payload layout: static 0..32, boot 32..48, features 48..56, relay 56,
-// ticket 57..246, hint count 246, hints 247...
-const NODE_TICKET: std::ops::Range<usize> = 57..246;
-const NODE_HINTS: usize = 246;
-const NODE_FIXED: usize = 247;
+// ticket 57..220, hint count 220, hints 221...
+const NODE_TICKET: std::ops::Range<usize> = 57..NODE_HINTS;
+const NODE_HINTS: usize = 57 + TICKET_LEN;
+const NODE_FIXED: usize = NODE_HINTS + 1;
 const LINK_PAYLOAD: usize = 102;
+// 跨网载荷沿用 Link 的前缀，尾部为对端 6 字节 NetworkId 和 16 字节 peering 标识。
+const CROSS_PEER_END: usize = 108;
+const CROSS_LINK_PAYLOAD: usize = CROSS_PEER_END + 16;
 
 fn transport_byte(kind: TransportKind) -> u8 {
     match kind {
@@ -99,6 +102,19 @@ pub enum Body {
         up: bool,
         transport: TransportKind,
         cost: u32,
+    },
+    /// 跨网邻接可由已验证的会话对端或本网成员转发；签发方网络取自 `Record::network`。
+    CrossLink {
+        peer_network: NetworkId,
+        neighbor: NodeId,
+        boot: [u8; 16],
+        peer_boot: [u8; 16],
+        /// 公开的跨网 Noise 握手 transcript hash。
+        proof: [u8; 32],
+        up: bool,
+        transport: TransportKind,
+        cost: u32,
+        peering: [u8; 16],
     },
 }
 
@@ -165,18 +181,18 @@ impl Record {
             return Err(Error::Invalid("BAD_RECORD_MAGIC"));
         }
         let payload_len = usize::from(u16::from_be_bytes(
-            bytes[93..95].try_into().expect("width checked"),
+            bytes[67..69].try_into().expect("width checked"),
         ));
         if PREFIX_LEN + payload_len + SIG_LEN != bytes.len() {
             return Err(Error::Invalid("BAD_RECORD_LENGTH"));
         }
         let body = Body::decode(bytes[4], &bytes[PREFIX_LEN..PREFIX_LEN + payload_len])?;
         Ok(Self {
-            network: bytes[5..37].try_into().expect("width checked"),
-            public: bytes[37..69].try_into().expect("width checked"),
-            sequence: u64::from_be_bytes(bytes[69..77].try_into().expect("width checked")),
-            issued: u64::from_be_bytes(bytes[77..85].try_into().expect("width checked")),
-            expires: u64::from_be_bytes(bytes[85..93].try_into().expect("width checked")),
+            network: bytes[5..11].try_into().expect("width checked"),
+            public: bytes[11..43].try_into().expect("width checked"),
+            sequence: u64::from_be_bytes(bytes[43..51].try_into().expect("width checked")),
+            issued: u64::from_be_bytes(bytes[51..59].try_into().expect("width checked")),
+            expires: u64::from_be_bytes(bytes[59..67].try_into().expect("width checked")),
             body,
             signature: bytes[PREFIX_LEN + payload_len..]
                 .try_into()
@@ -213,6 +229,7 @@ impl Record {
         match &self.body {
             Body::Node { .. } => KIND_NODE,
             Body::Link { .. } => KIND_LINK,
+            Body::CrossLink { .. } => KIND_CROSS_LINK,
         }
     }
 
@@ -251,6 +268,16 @@ impl Record {
                 up,
                 transport,
                 cost,
+            }
+            | Body::CrossLink {
+                neighbor,
+                boot,
+                peer_boot,
+                proof,
+                up,
+                transport,
+                cost,
+                ..
             } => {
                 out.extend(neighbor);
                 out.extend(boot);
@@ -259,6 +286,15 @@ impl Record {
                 out.push(if *up { STATUS_UP } else { STATUS_DOWN });
                 out.push(transport_byte(*transport));
                 out.extend(cost.to_be_bytes());
+                if let Body::CrossLink {
+                    peer_network,
+                    peering,
+                    ..
+                } = &self.body
+                {
+                    out.extend(peer_network);
+                    out.extend(peering);
+                }
             }
         }
         Ok(out)
@@ -330,6 +366,14 @@ impl Record {
                 proof,
                 cost,
                 ..
+            }
+            | Body::CrossLink {
+                neighbor,
+                boot,
+                peer_boot,
+                proof,
+                cost,
+                ..
             } => {
                 if *neighbor == [0; 32] {
                     return Err(Error::Invalid("ZERO_NEIGHBOR"));
@@ -346,6 +390,19 @@ impl Record {
                 if !(1..=MAX_COST).contains(cost) {
                     return Err(Error::Invalid("BAD_COST"));
                 }
+            }
+        }
+        if let Body::CrossLink {
+            peer_network,
+            peering,
+            ..
+        } = &self.body
+        {
+            if self.network == [0; 6] || *peer_network == [0; 6] || self.network == *peer_network {
+                return Err(Error::Invalid("BAD_CROSS_NETWORK"));
+            }
+            if *peering == [0; 16] {
+                return Err(Error::Invalid("ZERO_PEERING"));
             }
         }
         Ok(())
@@ -371,13 +428,17 @@ impl Record {
     }
 
     fn verify_parts(&self, members: &Members, wall: u64, now: u64) -> Result<(Grant, Option<u64>)> {
+        if matches!(self.body, Body::CrossLink { .. }) {
+            return Err(Error::Invalid("BAD_RECORD_KIND"));
+        }
         self.check_received(wall)?;
         let grant = self.grant(members, wall, now)?;
         self.check_grant(grant)?;
         // Capture the far end's current grant even if its Node record hasn't arrived yet.
-        let peer_revision = match &self.body {
-            Body::Link { neighbor, .. } => Some(members.get(neighbor, wall, now)?.revision),
-            Body::Node { .. } => None,
+        let peer_revision = if let Body::Link { neighbor, .. } = &self.body {
+            Some(members.get(neighbor, wall, now)?.revision)
+        } else {
+            None
         };
         Ok((grant, peer_revision))
     }
@@ -460,23 +521,53 @@ impl Body {
                     endpoints,
                 })
             }
-            KIND_LINK => {
-                if payload.len() != LINK_PAYLOAD {
+            KIND_LINK | KIND_CROSS_LINK => {
+                let len = if kind == KIND_LINK {
+                    LINK_PAYLOAD
+                } else {
+                    CROSS_LINK_PAYLOAD
+                };
+                if payload.len() != len {
                     return Err(Error::Invalid("BAD_PAYLOAD_LENGTH"));
                 }
-                Ok(Self::Link {
-                    neighbor: payload[..32].try_into().expect("width checked"),
-                    boot: payload[32..48].try_into().expect("width checked"),
-                    peer_boot: payload[48..64].try_into().expect("width checked"),
-                    proof: payload[64..96].try_into().expect("width checked"),
-                    up: match payload[96] {
-                        STATUS_UP => true,
-                        STATUS_DOWN => false,
-                        _ => return Err(Error::Invalid("BAD_LINK_STATUS")),
-                    },
-                    transport: transport_from(payload[97])?,
-                    cost: u32::from_be_bytes(payload[98..102].try_into().expect("width checked")),
-                })
+                let neighbor = payload[..32].try_into().expect("width checked");
+                let boot = payload[32..48].try_into().expect("width checked");
+                let peer_boot = payload[48..64].try_into().expect("width checked");
+                let proof = payload[64..96].try_into().expect("width checked");
+                let up = match payload[96] {
+                    STATUS_UP => true,
+                    STATUS_DOWN => false,
+                    _ => return Err(Error::Invalid("BAD_LINK_STATUS")),
+                };
+                let transport = transport_from(payload[97])?;
+                let cost = u32::from_be_bytes(
+                    payload[98..LINK_PAYLOAD].try_into().expect("width checked"),
+                );
+                if kind == KIND_LINK {
+                    Ok(Self::Link {
+                        neighbor,
+                        boot,
+                        peer_boot,
+                        proof,
+                        up,
+                        transport,
+                        cost,
+                    })
+                } else {
+                    Ok(Self::CrossLink {
+                        peer_network: payload[LINK_PAYLOAD..CROSS_PEER_END]
+                            .try_into()
+                            .expect("width checked"),
+                        neighbor,
+                        boot,
+                        peer_boot,
+                        proof,
+                        up,
+                        transport,
+                        cost,
+                        peering: payload[CROSS_PEER_END..].try_into().expect("width checked"),
+                    })
+                }
             }
             _ => Err(Error::Invalid("BAD_RECORD_KIND")),
         }
@@ -506,7 +597,43 @@ pub struct GraphSnapshot {
     pub links: Vec<LinkView>,
 }
 
+/// 已验证直连会话的事实，由调用方从当前会话取得，不可从收到的记录填充。
+/// 两端 BootID、标识、传输类型及 transcript hash 均须与会话绑定。
+#[derive(Clone, Copy, Debug)]
+pub struct CrossLinkSession {
+    pub local: NodeId,
+    pub peer: NodeId,
+    pub peer_network: NetworkId,
+    pub local_boot: [u8; 16],
+    pub peer_boot: [u8; 16],
+    pub peering: [u8; 16],
+    pub transport: TransportKind,
+    pub proof: [u8; 32],
+    /// 认证凭据到期时刻，UNIX 秒。
+    pub expires: u64,
+    /// 会话到期时刻，本机单调毫秒。
+    pub deadline: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossEdge {
+    /// `a` 和 `b` 按 NodeId 升序排列，网络编号与该顺序一致。
+    pub a_network: NetworkId,
+    pub b_network: NetworkId,
+    pub peering: [u8; 16],
+    pub transport: TransportKind,
+    pub cost: u32,
+}
+
+/// 独立的跨网邻接图，只表示已签名的邻接事实。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CrossAdjacency {
+    pub edges: BTreeMap<(NodeId, NodeId), CrossEdge>,
+}
+
 type LinkKey = (NodeId, NodeId, TransportKind);
+type CrossEndpoint = (NetworkId, NodeId);
+type CrossKey = (CrossEndpoint, CrossEndpoint, TransportKind);
 
 /// A slot keeps its replay floor after the live record expires, which is why quota
 /// counts retired slots too: a hostile origin can only burn its own slots.
@@ -561,6 +688,20 @@ impl LinkSlot {
     }
 }
 
+struct CrossSlot {
+    sequence: u64,
+    fingerprint: [u8; 32],
+    deadline: u64,
+    auth_expires: u64,
+    record: Option<Record>,
+}
+
+impl CrossSlot {
+    fn live(&self, wall: u64, now: u64) -> bool {
+        self.record.is_some() && self.deadline > now && self.auth_expires > wall
+    }
+}
+
 enum Decision {
     Skip,
     Replace,
@@ -612,6 +753,7 @@ pub struct Topology {
     network: NetworkId,
     nodes: BTreeMap<NodeId, NodeSlot>,
     links: BTreeMap<LinkKey, LinkSlot>,
+    cross_links: BTreeMap<CrossKey, CrossSlot>,
 }
 
 impl Topology {
@@ -620,6 +762,7 @@ impl Topology {
             network,
             nodes: BTreeMap::new(),
             links: BTreeMap::new(),
+            cross_links: BTreeMap::new(),
         })
     }
 
@@ -653,6 +796,7 @@ impl Topology {
                 .links
                 .get(&(record.id(), *neighbor, *transport))
                 .map(|s| (s.sequence, s.fingerprint)),
+            Body::CrossLink { .. } => return Err(Error::Invalid("BAD_RECORD_KIND")),
         };
         Ok(matches!(
             decide(prior, record.sequence, fingerprint(record)?)?,
@@ -692,6 +836,7 @@ impl Topology {
         let node = match &record.body {
             Body::Node { boot, relay, .. } => Some((*boot, *relay)),
             Body::Link { .. } => None,
+            Body::CrossLink { .. } => return Err(Error::Invalid("BAD_RECORD_KIND")),
         };
         let link = match &record.body {
             Body::Link {
@@ -699,7 +844,7 @@ impl Topology {
                 transport,
                 ..
             } => Some((origin, *neighbor, *transport)),
-            Body::Node { .. } => None,
+            Body::Node { .. } | Body::CrossLink { .. } => None,
         };
         if let Some((boot, relay)) = node {
             let existing = self
@@ -778,6 +923,152 @@ impl Topology {
         Ok(true)
     }
 
+    /// 收录本机签发或直接从对端收到的声明。调用方须先验证会话、授权及报文来源。
+    /// 记录的签名、两端身份、BootID 与会话材料会在此核对。
+    pub fn insert_cross_link(
+        &mut self,
+        record: Record,
+        session: &CrossLinkSession,
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        let Body::CrossLink {
+            peer_network,
+            neighbor,
+            boot,
+            peer_boot,
+            proof,
+            transport,
+            peering,
+            ..
+        } = record.body
+        else {
+            return Err(Error::Invalid("BAD_RECORD_KIND"));
+        };
+        if session.expires <= wall || session.deadline <= now {
+            return Err(Error::Invalid("EXPIRED_PEERING"));
+        }
+        let origin = ((record.network, record.id()), boot);
+        let target = ((peer_network, neighbor), peer_boot);
+        let local = ((self.network, session.local), session.local_boot);
+        let peer = ((session.peer_network, session.peer), session.peer_boot);
+        if ((origin, target) != (local, peer) && (origin, target) != (peer, local))
+            || (peering, transport, proof) != (session.peering, session.transport, session.proof)
+        {
+            return Err(Error::Invalid("CROSS_PEERING_MISMATCH"));
+        }
+        record.check_received(wall)?;
+        self.store_cross_link(record, wall, now, session.expires, session.deadline)
+    }
+
+    /// 接收本网成员转发的跨网邻接；签名和时效有效且一端属于本网。
+    ///
+    /// 转发方必须是本网已知成员，本机无须参与那条跨网会话。信任边界就是成员资格：
+    /// 本网每个成员都由管理员批准，成员转述的对端事实因此与它自己的邻接同等可信。
+    /// 本机无法独立核对对端网络的互联授权，也不打算核对——互联域由管理员在治理里
+    /// 批准，成员资格就是这份批准的委托。没有成员资格转述的记录在这里被拒绝。
+    ///
+    /// 双重确认仍然必需：只有两端各自签名、互相匹配的 Up 才在 `cross_adjacency`
+    /// 里形成边，转述不会凭空造出一条只有一半的邻接。
+    pub fn insert_forwarded_cross_link(
+        &mut self,
+        record: Record,
+        members: &Members,
+        forwarder: NodeId,
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        record.check_received(wall)?;
+        let Body::CrossLink { peer_network, .. } = &record.body else {
+            return Err(Error::Invalid("BAD_RECORD_KIND"));
+        };
+        let forwarder_claims = members.get(&forwarder, wall, now)?;
+        if forwarder_claims.network != self.network
+            || (record.network != self.network && *peer_network != self.network)
+        {
+            return Err(Error::Invalid("BAD_NETWORK"));
+        }
+        let expires = record.expires;
+        self.store_cross_link(record, wall, now, expires, u64::MAX)
+    }
+
+    fn store_cross_link(
+        &mut self,
+        record: Record,
+        wall: u64,
+        now: u64,
+        auth_expires: u64,
+        session_deadline: u64,
+    ) -> Result<bool> {
+        let Body::CrossLink {
+            peer_network,
+            neighbor,
+            transport,
+            ..
+        } = &record.body
+        else {
+            return Err(Error::Invalid("BAD_RECORD_KIND"));
+        };
+        let key = (
+            (record.network, record.id()),
+            (*peer_network, *neighbor),
+            *transport,
+        );
+        let fingerprint = fingerprint(&record)?;
+        let prior = self
+            .cross_links
+            .get(&key)
+            .map(|s| (s.sequence, s.fingerprint));
+        if matches!(decide(prior, record.sequence, fingerprint)?, Decision::Skip) {
+            return Ok(false);
+        }
+        if prior.is_none() && self.cross_links.len() >= MAX_CROSS_LINKS {
+            return Err(Error::Invalid("CROSS_LINK_QUOTA"));
+        }
+        self.cross_links.insert(
+            key,
+            CrossSlot {
+                sequence: record.sequence,
+                fingerprint,
+                deadline: record.deadline(wall, now)?.min(session_deadline),
+                auth_expires,
+                record: Some(record),
+            },
+        );
+        Ok(true)
+    }
+
+    /// 撤销与指定会话完全一致的双向声明，保留序列号与指纹用于重放检查。
+    pub fn remove_cross_link_session(&mut self, session: &CrossLinkSession) {
+        let local = (self.network, session.local);
+        let peer = (session.peer_network, session.peer);
+        for (origin, target, boot, peer_boot) in [
+            (local, peer, session.local_boot, session.peer_boot),
+            (peer, local, session.peer_boot, session.local_boot),
+        ] {
+            let Some(slot) = self
+                .cross_links
+                .get_mut(&(origin, target, session.transport))
+            else {
+                continue;
+            };
+            if slot.record.as_ref().is_some_and(|record| {
+                matches!(&record.body, Body::CrossLink {
+                    boot: record_boot,
+                    peer_boot: record_peer_boot,
+                    proof,
+                    peering,
+                    ..
+                } if *record_boot == boot
+                    && *record_peer_boot == peer_boot
+                    && *proof == session.proof
+                    && *peering == session.peering)
+            }) {
+                slot.record = None;
+            }
+        }
+    }
+
     /// Drop expired live payloads but keep the replay floor and its slot.
     pub fn expire(&mut self, wall: u64, now: u64) {
         for slot in self.nodes.values_mut() {
@@ -787,6 +1078,11 @@ impl Topology {
         }
         for slot in self.links.values_mut() {
             if slot.record.is_some() && !slot.live(now) {
+                slot.record = None;
+            }
+        }
+        for slot in self.cross_links.values_mut() {
+            if !slot.live(wall, now) {
                 slot.record = None;
             }
         }
@@ -863,6 +1159,77 @@ impl Topology {
     /// Retained Node and Link slots, replay floors included.
     pub fn resources(&self) -> (usize, usize) {
         (self.nodes.len(), self.links.len())
+    }
+
+    /// 只返回双向 Up 且会话、BootID 和 transcript hash 一致的跨网邻接。
+    /// 每种传输取两端较大代价；同一节点对有多种传输时取代价最小的边。
+    pub fn cross_adjacency(&self, wall: u64, now: u64) -> CrossAdjacency {
+        let mut graph = CrossAdjacency::default();
+        for (&(a, b, transport), near) in &self.cross_links {
+            if a.1 >= b.1 || !near.live(wall, now) {
+                continue;
+            }
+            let Some(far) = self.cross_links.get(&(b, a, transport)) else {
+                continue;
+            };
+            if !far.live(wall, now) {
+                continue;
+            }
+            let (
+                Some(Body::CrossLink {
+                    boot,
+                    peer_boot,
+                    peering,
+                    proof,
+                    cost,
+                    up: true,
+                    ..
+                }),
+                Some(Body::CrossLink {
+                    boot: reverse_boot,
+                    peer_boot: reverse_peer_boot,
+                    peering: reverse_peering,
+                    proof: reverse_proof,
+                    cost: reverse_cost,
+                    up: true,
+                    ..
+                }),
+            ) = (
+                near.record.as_ref().map(|r| &r.body),
+                far.record.as_ref().map(|r| &r.body),
+            )
+            else {
+                continue;
+            };
+            if (boot, peer_boot, peering, proof)
+                != (
+                    reverse_peer_boot,
+                    reverse_boot,
+                    reverse_peering,
+                    reverse_proof,
+                )
+            {
+                continue;
+            }
+            let cost = *cost.max(reverse_cost);
+            let edge = CrossEdge {
+                a_network: a.0,
+                b_network: b.0,
+                peering: *peering,
+                transport,
+                cost,
+            };
+            graph
+                .edges
+                .entry((a.1, b.1))
+                .and_modify(|prior| {
+                    if cost < prior.cost {
+                        *prior = edge.clone();
+                    }
+                })
+                .or_insert(edge);
+        }
+        graph
     }
 
     pub fn snapshot(&self, members: &Members, wall: u64, now: u64) -> GraphSnapshot {
@@ -966,7 +1333,7 @@ impl Topology {
 mod tests {
     use super::*;
 
-    const NET: NetworkId = [7; 32];
+    const NET: NetworkId = [7; 6];
     const AUTH: u64 = 100_000;
     /// UNIX seconds for wire windows.
     const WALL: u64 = 1_000;
@@ -1063,6 +1430,218 @@ mod tests {
             assert!(topology.admit(record, grant(public, 1), WALL, NOW).unwrap());
         }
         (topology, 1, 2)
+    }
+
+    #[test]
+    fn forwarded_cross_links_require_member_and_local_scope() {
+        use crate::membership::{Ticket, TicketClaims};
+        let authority = Identity::generate().unwrap();
+        let forwarder = Identity::generate().unwrap();
+        let local = Identity::generate().unwrap();
+        let remote = Identity::generate().unwrap();
+        let mut members = Members::new(NET, vec![authority.public()]).unwrap();
+        members
+            .apply(
+                Ticket::sign(
+                    TicketClaims {
+                        network: NET,
+                        subject: forwarder.public(),
+                        revision: 1,
+                        not_before: WALL,
+                        expires: WALL + 60,
+                        relay: true,
+                        data: true,
+                        revoked: false,
+                    },
+                    &authority,
+                )
+                .unwrap(),
+                WALL,
+                NOW,
+            )
+            .unwrap();
+        let make = |identity: &Identity, network, peer_network, neighbor, boot, peer_boot| {
+            Record::sign(
+                Body::CrossLink {
+                    peer_network,
+                    neighbor,
+                    boot,
+                    peer_boot,
+                    proof: [4; 32],
+                    up: true,
+                    transport: TransportKind::Udp4,
+                    cost: 7,
+                    peering: [3; 16],
+                },
+                identity,
+                network,
+                1,
+                WALL,
+                WALL + 20,
+            )
+            .unwrap()
+        };
+        let a = make(&local, NET, [8; 6], remote.id(), [1; 16], [2; 16]);
+        let b = make(&remote, [8; 6], NET, local.id(), [2; 16], [1; 16]);
+        let mut topology = Topology::new(NET).unwrap();
+        assert!(
+            topology
+                .insert_forwarded_cross_link(a.clone(), &members, local.id(), WALL, NOW)
+                .is_err()
+        );
+        let unrelated = make(&remote, [8; 6], [9; 6], local.id(), [2; 16], [1; 16]);
+        assert!(matches!(
+            topology.insert_forwarded_cross_link(unrelated, &members, forwarder.id(), WALL, NOW),
+            Err(Error::Invalid("BAD_NETWORK"))
+        ));
+        let mut invalid = b.clone();
+        invalid.signature[0] ^= 1;
+        assert!(
+            topology
+                .insert_forwarded_cross_link(invalid, &members, forwarder.id(), WALL, NOW)
+                .is_err()
+        );
+        for record in [a.clone(), b] {
+            assert!(
+                topology
+                    .insert_forwarded_cross_link(record, &members, forwarder.id(), WALL, NOW)
+                    .unwrap()
+            );
+        }
+        assert!(
+            !topology
+                .insert_forwarded_cross_link(a, &members, forwarder.id(), WALL, NOW)
+                .unwrap()
+        );
+        assert_eq!(topology.cross_adjacency(WALL, NOW).edges.len(), 1);
+        let snapshot = topology.snapshot(&members, WALL, NOW);
+        assert!(snapshot.nodes.is_empty() && snapshot.links.is_empty());
+        assert!(
+            topology
+                .cross_adjacency(WALL + 20, NOW + 20_000)
+                .edges
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cross_session_withdrawal_preserves_floors_and_new_sessions() {
+        let a = Identity::generate().unwrap();
+        let b = Identity::generate().unwrap();
+        let session = CrossLinkSession {
+            local: a.id(),
+            peer: b.id(),
+            peer_network: [8; 6],
+            local_boot: [1; 16],
+            peer_boot: [2; 16],
+            peering: [3; 16],
+            transport: TransportKind::Udp4,
+            proof: [4; 32],
+            expires: WALL + 30,
+            deadline: NOW + 30_000,
+        };
+        let make = |session: &CrossLinkSession, reverse: bool, sequence| {
+            let (identity, network, peer_network, neighbor, boot, peer_boot) = if reverse {
+                (
+                    &b,
+                    session.peer_network,
+                    NET,
+                    a.id(),
+                    session.peer_boot,
+                    session.local_boot,
+                )
+            } else {
+                (
+                    &a,
+                    NET,
+                    session.peer_network,
+                    b.id(),
+                    session.local_boot,
+                    session.peer_boot,
+                )
+            };
+            Record::sign(
+                Body::CrossLink {
+                    peer_network,
+                    neighbor,
+                    boot,
+                    peer_boot,
+                    proof: session.proof,
+                    up: true,
+                    transport: session.transport,
+                    cost: 7,
+                    peering: session.peering,
+                },
+                identity,
+                network,
+                sequence,
+                WALL,
+                WALL + 20,
+            )
+            .unwrap()
+        };
+        let mut topology = Topology::new(NET).unwrap();
+        let old_a = make(&session, false, 1);
+        let old_b = make(&session, true, 1);
+        for record in [old_a.clone(), old_b.clone()] {
+            assert!(
+                topology
+                    .insert_cross_link(record, &session, WALL, NOW)
+                    .unwrap()
+            );
+        }
+        assert_eq!(topology.cross_adjacency(WALL, NOW).edges.len(), 1);
+
+        let mut variants = [session; 7];
+        variants[0].local = [9; 32];
+        variants[1].peer = [9; 32];
+        variants[2].peer_network = [9; 6];
+        variants[3].local_boot = [9; 16];
+        variants[4].peer_boot = [9; 16];
+        variants[5].peering = [9; 16];
+        variants[6].transport = TransportKind::Udp6;
+        let mut other = session;
+        other.proof = [5; 32];
+        for mismatch in variants.iter().chain(std::iter::once(&other)) {
+            topology.remove_cross_link_session(mismatch);
+            assert_eq!(topology.cross_adjacency(WALL, NOW).edges.len(), 1);
+        }
+        topology.remove_cross_link_session(&session);
+        assert!(topology.cross_adjacency(WALL, NOW).edges.is_empty());
+        for record in [old_a.clone(), old_b.clone()] {
+            assert!(
+                !topology
+                    .insert_cross_link(record, &session, WALL, NOW)
+                    .unwrap()
+            );
+        }
+        assert!(topology.cross_adjacency(WALL, NOW).edges.is_empty());
+
+        for record in [make(&other, false, 2), make(&other, true, 2)] {
+            assert!(
+                topology
+                    .insert_cross_link(record, &other, WALL, NOW)
+                    .unwrap()
+            );
+        }
+        topology.remove_cross_link_session(&session);
+        assert_eq!(topology.cross_adjacency(WALL, NOW).edges.len(), 1);
+        assert!(matches!(
+            topology.insert_cross_link(old_a, &session, WALL, NOW),
+            Err(Error::Invalid("STALE_SEQUENCE"))
+        ));
+        topology.expire(WALL, NOW + 20_000);
+        assert!(
+            topology
+                .cross_adjacency(WALL, NOW + 20_000)
+                .edges
+                .is_empty()
+        );
+        assert!(
+            !topology
+                .insert_cross_link(make(&other, true, 2), &other, WALL, NOW + 20_000)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -1278,7 +1857,7 @@ mod tests {
             Err(Error::Invalid("IDENTITY_MISMATCH"))
         ));
         let mut other = grant(1, 1);
-        other.network = [8; 32];
+        other.network = [8; 6];
         assert!(matches!(
             record.check_grant(other),
             Err(Error::Invalid("BAD_NETWORK"))

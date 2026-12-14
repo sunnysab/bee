@@ -102,8 +102,10 @@ mod tests {
     fn declaration() -> Vec<u8> {
         let issuer = Identity::fixture([7; 32], [8; 32], [9; 32]);
         ExportDeclaration {
-            publisher: [1; 32],
-            recipient: [2; 32],
+            publisher: [1; 6],
+            publisher_root: Identity::fixture([1; 32], [0; 32], [0; 32]).public(),
+            recipient: [2; 6],
+            recipient_root: Identity::fixture([2; 32], [0; 32], [0; 32]).public(),
             version: 1,
             issuer: issuer.public(),
             generation: 1,

@@ -77,7 +77,7 @@ pub struct State {
 }
 impl State {
     pub fn new(network: NetworkId) -> Result<Self> {
-        if network == [0; 32] {
+        if network == [0; 6] {
             return Err(Error::Invalid("ZERO_NETWORK"));
         }
         Ok(Self {
@@ -802,7 +802,7 @@ mod tests {
             policy::{Effect, Event},
         },
     };
-    const NET: NetworkId = [0x5a; 32];
+    const NET: NetworkId = [0x5a; 6];
     const WALL: u64 = 1_700_000_000;
     fn fixture(name: &str) -> Record {
         let line = include_str!("../../tests/data/service-objects.txt")

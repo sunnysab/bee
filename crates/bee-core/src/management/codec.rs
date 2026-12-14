@@ -23,7 +23,7 @@ const COMMIT_ID_DOMAIN: &[u8] = b"mesh-config-commit-id-v1\0";
 const SCHEMA: u16 = 1;
 const SIG_LEN: usize = 64;
 /// magic + schema + network + epoch + author + seq + issued + expires + proof + count + len.
-const OP_BODY_FIXED: usize = 137;
+const OP_BODY_FIXED: usize = 111;
 const OP_FIXED: usize = OP_BODY_FIXED + SIG_LEN;
 /// magic + op_len + seq + previous + committed_at + signature.
 const COMMIT_OVERHEAD: usize = 118;
@@ -707,11 +707,11 @@ impl Op {
         if u16::from_be_bytes(fixed::<2>(&bytes[4..6])) != SCHEMA {
             return Err(Error::Invalid("MANAGEMENT_BAD_OP_SCHEMA"));
         }
-        let count = usize::from(bytes[134]);
+        let count = usize::from(bytes[108]);
         if count > MAX_PARENTS {
             return Err(Error::Invalid("MANAGEMENT_BAD_PARENTS"));
         }
-        let action_len_at = 135 + 32 * count;
+        let action_len_at = 109 + 32 * count;
         if bytes.len() < action_len_at + 2 {
             return Err(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"));
         }
@@ -728,15 +728,15 @@ impl Op {
         }
         let op = Self {
             claims: Claims {
-                network: fixed::<32>(&bytes[6..38]),
-                epoch: u64::from_be_bytes(fixed::<8>(&bytes[38..46])),
-                author_seq: u64::from_be_bytes(fixed::<8>(&bytes[78..86])),
-                issued: u64::from_be_bytes(fixed::<8>(&bytes[86..94])),
-                expires: u64::from_be_bytes(fixed::<8>(&bytes[94..102])),
-                capability_proof: fixed::<32>(&bytes[102..134]),
-                parents: bytes[135..action_len_at].as_chunks::<32>().0.to_vec(),
+                network: fixed::<6>(&bytes[6..12]),
+                epoch: u64::from_be_bytes(fixed::<8>(&bytes[12..20])),
+                author_seq: u64::from_be_bytes(fixed::<8>(&bytes[52..60])),
+                issued: u64::from_be_bytes(fixed::<8>(&bytes[60..68])),
+                expires: u64::from_be_bytes(fixed::<8>(&bytes[68..76])),
+                capability_proof: fixed::<32>(&bytes[76..108]),
+                parents: bytes[109..action_len_at].as_chunks::<32>().0.to_vec(),
             },
-            author_public: fixed::<32>(&bytes[46..78]),
+            author_public: fixed::<32>(&bytes[20..52]),
             action: Action::decode(&bytes[action_at..])?,
             signature,
         };
@@ -785,7 +785,7 @@ impl Op {
         if self.author_public == [0; 32] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_AUTHOR"));
         }
-        if self.claims.network == [0; 32] {
+        if self.claims.network == [0; 6] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
         }
         if self.claims.epoch == 0 {

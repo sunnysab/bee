@@ -1434,7 +1434,7 @@ mod tests {
             policy::{Effect, Event, Key, State as Policies},
         },
     };
-    const NET: NetworkId = [0x59; 32];
+    const NET: NetworkId = [0x59; 6];
     const WALL: u64 = 1_700_000_000;
 
     struct Lab {

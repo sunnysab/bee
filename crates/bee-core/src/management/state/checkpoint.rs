@@ -3,7 +3,7 @@ use super::*;
 use crate::identity::Identity;
 use ed25519_dalek::{Signature, VerifyingKey};
 
-const MAX_MATERIAL: usize = MAX_SNAPSHOT - 154;
+const MAX_MATERIAL: usize = MAX_SNAPSHOT - 128;
 const MAX_IMAGE: usize = 8 * 1024 * 1024 - 44;
 /// The two write budgets as reported by [`State::usage`]; the gate in [`State::admits`] and
 /// the reported limit must be the same numbers or a client would draw a false meter.
@@ -16,7 +16,7 @@ const SNAPSHOT_SCHEMA: u16 = 2;
 /// `GOVL` bytes outside the optional snapshot and the commit log: magic, network, root,
 /// epoch, the snapshot length, the commit count, the unavailable flag and the two tail
 /// counts written by [`State::encode_store`].
-const IMAGE_FIXED: usize = 4 + 32 + 32 + 8 + 4 + 2 + 1 + 2 + 2;
+const IMAGE_FIXED: usize = 4 + 6 + 32 + 8 + 4 + 2 + 1 + 2 + 2;
 /// One isolated principal.
 const ISOLATED_ROW: usize = 32;
 /// One diagnostic: a one-byte code and a 32-byte subject.
@@ -111,8 +111,8 @@ impl State {
     pub fn base(&self) -> (u64, CommitId) {
         self.checkpoint.as_ref().map_or((0, [0; 32]), |bytes| {
             (
-                u64::from_be_bytes(bytes[46..54].try_into().expect("validated checkpoint")),
-                bytes[54..86].try_into().expect("validated checkpoint"),
+                u64::from_be_bytes(bytes[20..28].try_into().expect("validated checkpoint")),
+                bytes[28..60].try_into().expect("validated checkpoint"),
             )
         })
     }
@@ -147,14 +147,14 @@ impl State {
         Ok(out)
     }
     pub fn verify_checkpoint(&self, bytes: &[u8]) -> Result<(u64, CommitId, [u8; 32])> {
-        ensure(bytes.len() == 182 && &bytes[..4] == b"CKPT")?;
+        ensure(bytes.len() == 156 && &bytes[..4] == b"CKPT")?;
         if bytes[4..6] != SNAPSHOT_SCHEMA.to_be_bytes() {
             return Err(Error::Invalid("MANAGEMENT_BAD_CHECKPOINT_SCHEMA"));
         }
         verify_signature(&self.root, CHECKPOINT_DOMAIN, bytes)?;
         // The schema was validated above; start after its two bytes.
-        let mut r = Reader(&bytes[6..118]);
-        ensure(r.array::<32>()? == self.network && r.u64()? == self.epoch)?;
+        let mut r = Reader(&bytes[6..92]);
+        ensure(r.array::<6>()? == self.network && r.u64()? == self.epoch)?;
         let result = (r.u64()?, r.array()?, r.array()?);
         r.done()?;
         Ok(result)
@@ -195,14 +195,14 @@ impl State {
         root: [u8; 32],
         epoch: u64,
     ) -> Result<Self> {
-        ensure((154..=MAX_SNAPSHOT).contains(&bytes.len()) && &bytes[..4] == b"SNAP")?;
+        ensure((128..=MAX_SNAPSHOT).contains(&bytes.len()) && &bytes[..4] == b"SNAP")?;
         if bytes[4..6] != SNAPSHOT_SCHEMA.to_be_bytes() {
             return Err(Error::Invalid("MANAGEMENT_BAD_SNAPSHOT_SCHEMA"));
         }
         verify_signature(&root, SNAPSHOT_DOMAIN, bytes)?;
         // The schema was validated above; start after its two bytes.
         let mut r = Reader(&bytes[6..bytes.len() - 64]);
-        ensure(r.array::<32>()? == network && r.u64()? == epoch)?;
+        ensure(r.array::<6>()? == network && r.u64()? == epoch)?;
         let head = (r.u64()?, r.array()?);
         let material = r.blob(MAX_MATERIAL)?;
         r.done()?;
@@ -493,7 +493,7 @@ impl State {
         ensure(bytes.len() <= MAX_IMAGE)?;
         let mut r = Reader(bytes);
         ensure(r.take(4)? == b"GOVL")?;
-        ensure(r.array::<32>()? == network && r.array::<32>()? == root && r.u64()? == epoch)?;
+        ensure(r.array::<6>()? == network && r.array::<32>()? == root && r.u64()? == epoch)?;
         let checkpoint = r.blob(MAX_SNAPSHOT)?;
         let mut state = if checkpoint.is_empty() {
             Self::new(network, root, epoch)?

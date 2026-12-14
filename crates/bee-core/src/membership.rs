@@ -9,11 +9,11 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const TICKET_LEN: usize = 189;
+pub const TICKET_LEN: usize = bee_wire::control::MEMBERSHIP_TICKET_LEN;
 pub const MAX_MEMBERS: usize = 256;
 pub const MAX_MEMBER_SLOTS: usize = 2 * MAX_MEMBERS;
 /// Bytes covered by the signature: magic..flags, signature excluded.
-const PREFIX_LEN: usize = 125;
+const PREFIX_LEN: usize = TICKET_LEN - 64;
 const MAGIC: &[u8; 4] = b"TCKT";
 const DOMAIN: &[u8] = b"mesh-membership-v1\0";
 const MAX_AUTHORITIES: usize = 4;
@@ -42,7 +42,7 @@ impl TicketClaims {
 
     /// Structural checks shared by sign, encode, decode and verify.
     fn validate(&self) -> Result<()> {
-        if self.network == [0; 32] {
+        if self.network == [0; 6] {
             return Err(Error::Invalid("ZERO_NETWORK"));
         }
         if self.subject == [0; 32] {
@@ -87,13 +87,13 @@ impl Ticket {
     fn prefix(&self) -> [u8; PREFIX_LEN] {
         let mut out = [0; PREFIX_LEN];
         out[..4].copy_from_slice(MAGIC);
-        out[4..36].copy_from_slice(&self.claims.network);
-        out[36..68].copy_from_slice(&self.issuer);
-        out[68..100].copy_from_slice(&self.claims.subject);
-        out[100..108].copy_from_slice(&self.claims.revision.to_be_bytes());
-        out[108..116].copy_from_slice(&self.claims.not_before.to_be_bytes());
-        out[116..124].copy_from_slice(&self.claims.expires.to_be_bytes());
-        out[124] = self.claims.flags();
+        out[4..10].copy_from_slice(&self.claims.network);
+        out[10..42].copy_from_slice(&self.issuer);
+        out[42..74].copy_from_slice(&self.claims.subject);
+        out[74..82].copy_from_slice(&self.claims.revision.to_be_bytes());
+        out[82..90].copy_from_slice(&self.claims.not_before.to_be_bytes());
+        out[90..98].copy_from_slice(&self.claims.expires.to_be_bytes());
+        out[98] = self.claims.flags();
         out
     }
 
@@ -119,16 +119,16 @@ impl Ticket {
         if &bytes[..4] != MAGIC {
             return Err(Error::Invalid("BAD_TICKET_MAGIC"));
         }
-        let flags = bytes[124];
+        let flags = bytes[98];
         if flags & !(FLAG_RELAY | FLAG_DATA | FLAG_REVOKED) != 0 {
             return Err(Error::Invalid("BAD_TICKET_FLAGS"));
         }
         let claims = TicketClaims {
-            network: bytes[4..36].try_into().expect("length checked"),
-            subject: bytes[68..100].try_into().expect("length checked"),
-            revision: u64::from_be_bytes(bytes[100..108].try_into().expect("length checked")),
-            not_before: u64::from_be_bytes(bytes[108..116].try_into().expect("length checked")),
-            expires: u64::from_be_bytes(bytes[116..124].try_into().expect("length checked")),
+            network: bytes[4..10].try_into().expect("length checked"),
+            subject: bytes[42..74].try_into().expect("length checked"),
+            revision: u64::from_be_bytes(bytes[74..82].try_into().expect("length checked")),
+            not_before: u64::from_be_bytes(bytes[82..90].try_into().expect("length checked")),
+            expires: u64::from_be_bytes(bytes[90..98].try_into().expect("length checked")),
             relay: flags & FLAG_RELAY != 0,
             data: flags & FLAG_DATA != 0,
             revoked: flags & FLAG_REVOKED != 0,
@@ -136,8 +136,8 @@ impl Ticket {
         claims.validate()?;
         Ok(Self {
             claims,
-            issuer: bytes[36..68].try_into().expect("length checked"),
-            signature: bytes[125..].try_into().expect("length checked"),
+            issuer: bytes[10..42].try_into().expect("length checked"),
+            signature: bytes[99..].try_into().expect("length checked"),
         })
     }
 
@@ -238,7 +238,7 @@ pub struct Members {
 
 impl Members {
     pub fn new(network: NetworkId, authorities: Vec<[u8; 32]>) -> Result<Self> {
-        if network == [0; 32] {
+        if network == [0; 6] {
             return Err(Error::Invalid("ZERO_NETWORK"));
         }
         if authorities.is_empty() || authorities.len() > MAX_AUTHORITIES {
@@ -576,7 +576,7 @@ impl Members {
 mod tests {
     use super::*;
 
-    const NET: NetworkId = [3; 32];
+    const NET: NetworkId = [3; 6];
 
     fn authority(seed: u8) -> Identity {
         Identity::fixture([seed; 32], [1; 32], [2; 32])
@@ -666,20 +666,20 @@ mod tests {
         ));
     }
     #[test]
-    fn ticket_encoding_is_fixed_189_bytes_at_frozen_offsets() {
+    fn ticket_encoding_is_fixed_163_bytes_at_frozen_offsets() {
         let root = authority(1);
         let ticket = Ticket::sign(claims([9; 32], 7), &root).unwrap();
         let bytes = ticket.encode().unwrap();
         assert_eq!(bytes.len(), TICKET_LEN);
         assert_eq!(&bytes[..4], b"TCKT");
-        assert_eq!(&bytes[4..36], &NET);
-        assert_eq!(&bytes[36..68], &root.public());
-        assert_eq!(&bytes[68..100], &[9u8; 32]);
-        assert_eq!(&bytes[100..108], &7u64.to_be_bytes());
-        assert_eq!(&bytes[108..116], &1000u64.to_be_bytes());
-        assert_eq!(&bytes[116..124], &1060u64.to_be_bytes());
-        assert_eq!(bytes[124], 0b011);
-        assert_eq!(&bytes[125..], &ticket.signature[..]);
+        assert_eq!(&bytes[4..10], &NET);
+        assert_eq!(&bytes[10..42], &root.public());
+        assert_eq!(&bytes[42..74], &[9u8; 32]);
+        assert_eq!(&bytes[74..82], &7u64.to_be_bytes());
+        assert_eq!(&bytes[82..90], &1000u64.to_be_bytes());
+        assert_eq!(&bytes[90..98], &1060u64.to_be_bytes());
+        assert_eq!(bytes[98], 0b011);
+        assert_eq!(&bytes[99..], &ticket.signature[..]);
         assert_eq!(Ticket::decode(&bytes).unwrap(), ticket);
         ticket.verify(NET, &[root.public()], 1000).unwrap();
     }
@@ -694,7 +694,7 @@ mod tests {
         let authorities = [root.public()];
         // Every signed prefix byte, the magic, and both signature ends are covered.
         let offsets = [
-            0, 4, 20, 36, 60, 68, 90, 100, 107, 108, 115, 116, 123, 124, 125, 150, 188,
+            0, 4, 9, 10, 34, 42, 64, 74, 81, 82, 89, 90, 97, 98, 99, 124, 162,
         ];
         for offset in offsets {
             let mut bad = good.clone();
@@ -716,19 +716,19 @@ mod tests {
             Err(Error::Invalid("BAD_TICKET_MAGIC"))
         ));
         let mut unknown_flags = good.clone();
-        unknown_flags[124] = 0b1000;
+        unknown_flags[98] = 0b1000;
         assert!(matches!(
             Ticket::decode(&unknown_flags),
             Err(Error::Invalid("BAD_TICKET_FLAGS"))
         ));
         let mut revoked_with_rights = good.clone();
-        revoked_with_rights[124] = 0b101;
+        revoked_with_rights[98] = 0b101;
         assert!(matches!(
             Ticket::decode(&revoked_with_rights),
             Err(Error::Invalid("REVOKED_WITH_RIGHTS"))
         ));
         let mut zero_subject = good.clone();
-        zero_subject[68..100].fill(0);
+        zero_subject[42..74].fill(0);
         assert!(matches!(
             Ticket::decode(&zero_subject),
             Err(Error::Invalid("ZERO_SUBJECT"))
@@ -794,7 +794,7 @@ mod tests {
         let other = authority(2);
         let ticket = Ticket::sign(claims([9; 32], 7), &root).unwrap();
         assert!(matches!(
-            ticket.verify([4; 32], &[root.public()], 1000),
+            ticket.verify([4; 6], &[root.public()], 1000),
             Err(Error::Invalid("BAD_TICKET_NETWORK"))
         ));
         assert!(matches!(
@@ -843,7 +843,7 @@ mod tests {
             Err(Error::Invalid("ZERO_SUBJECT"))
         ));
         let mut zero_network = claims([9; 32], 1);
-        zero_network.network = [0; 32];
+        zero_network.network = [0; 6];
         assert!(matches!(
             Ticket::sign(zero_network, &root),
             Err(Error::Invalid("ZERO_NETWORK"))
@@ -870,7 +870,7 @@ mod tests {
             Err(Error::Invalid("BAD_AUTHORITY_SET"))
         ));
         assert!(matches!(
-            Members::new([0; 32], vec![authority(1).public()]),
+            Members::new([0; 6], vec![authority(1).public()]),
             Err(Error::Invalid("ZERO_NETWORK"))
         ));
     }
@@ -925,7 +925,7 @@ mod tests {
         assert_eq!(members.resources(), 1);
         // A ticket from a foreign NetworkID never enters this table.
         let mut foreign = claims([8; 32], 1);
-        foreign.network = [4; 32];
+        foreign.network = [4; 6];
         let foreign = Ticket::sign(foreign, &root).unwrap();
         assert!(matches!(
             members.apply(foreign, 1000, 1),
@@ -1201,7 +1201,7 @@ mod expiry_regression_tests {
         let root = Identity::generate().unwrap();
         let subject = Identity::generate().unwrap();
         let claims = TicketClaims {
-            network: [6; 32],
+            network: [6; 6],
             subject: subject.public(),
             revision: 1,
             not_before: 1000,
@@ -1211,7 +1211,7 @@ mod expiry_regression_tests {
             revoked: false,
         };
         let ticket = Ticket::sign(claims, &root).unwrap();
-        let mut members = Members::new([6; 32], vec![root.public()]).unwrap();
+        let mut members = Members::new([6; 6], vec![root.public()]).unwrap();
         members.apply(ticket.clone(), 1000, 0).unwrap();
         assert_eq!(members.expire(1060, 1), vec![subject.id()]);
         assert!(members.get(&subject.id(), 1000, 2).is_err());
@@ -1222,7 +1222,7 @@ mod expiry_regression_tests {
     #[test]
     fn finite_membership_churn_past_both_tables_keeps_admitting_fresh_subjects() {
         let root = Identity::generate().unwrap();
-        let mut members = Members::new([7; 32], vec![root.public()]).unwrap();
+        let mut members = Members::new([7; 6], vec![root.public()]).unwrap();
         let wall0 = 1_000_000u64;
         let mut wall = wall0;
         let mut now = 0u64;
@@ -1232,7 +1232,7 @@ mod expiry_regression_tests {
             subject[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
             let ticket = Ticket::sign(
                 TicketClaims {
-                    network: [7; 32],
+                    network: [7; 6],
                     subject,
                     revision: 1,
                     not_before: wall,

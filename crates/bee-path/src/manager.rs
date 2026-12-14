@@ -884,7 +884,7 @@ mod tests {
         assert!(!m.admits(ipv4, 2, Family::Ipv6));
     }
 
-    const NET: NetworkId = [7; 32];
+    const NET: NetworkId = [7; 6];
     const PEER: NodeId = [2; 32];
     const EPOCH: EpochId = [3; 16];
 
@@ -1017,7 +1017,7 @@ mod tests {
     #[test]
     fn native_selector_shares_network_and_terminal_permit_lifetime() {
         let permit = native_permit();
-        assert!(Manager::new_native([8; 32], permit.clone()).is_err());
+        assert!(Manager::new_native([8; 6], permit.clone()).is_err());
         let mut manager = Manager::new_native(NET, permit.clone()).unwrap();
         let peer = bee_core::identity::node_id(&[43; 32]);
         let authorized_view = ReadyPath {
@@ -1115,7 +1115,7 @@ mod tests {
         assert!(matches!(
             m.ready(
                 ReadyPath {
-                    network: [8; 32],
+                    network: [8; 6],
                     ..view(3, TransportKind::Udp4, 1_000)
                 },
                 0

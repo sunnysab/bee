@@ -2,14 +2,24 @@ mod declaration;
 mod grant;
 mod link;
 mod scope;
+pub mod transit;
 
-pub use link::{PeerLinkId, Role, SessionInstance, PEER_LINK_ID_BYTES, SESSION_INSTANCE_BYTES, PEERING_PROLOGUE_BYTES};
+pub use link::{
+    PEER_LINK_ID_BYTES, PEERING_PROLOGUE_BYTES, PeerLinkId, Role, SESSION_INSTANCE_BYTES,
+    SessionInstance,
+};
 
 pub use scope::{AddressScope, PEERING_MAX_CIDRS, PeeringScope, effective_scope};
 
-pub use grant::{GrantAddress, GrantExpectation, GrantPurpose, MemberGrant, GRANT_EXPECTATION_BYTES, MEMBER_GRANT_MAX_BYTES, MEMBER_GRANT_MAX_TTL_SECS, MEMBER_GRANT_MIN_BYTES, verify_for_network};
+pub use grant::{
+    GRANT_EXPECTATION_BYTES, GrantAddress, GrantExpectation, GrantPurpose, MEMBER_GRANT_MAX_BYTES,
+    MEMBER_GRANT_MAX_TTL_SECS, MEMBER_GRANT_MIN_BYTES, MemberGrant, verify_for_network,
+};
 
-pub use declaration::{ExportDeclaration, GatewayEntry, NetworkPairId, Withdrawal, WithdrawalTarget, EXPORT_DECLARATION_MAX_BYTES};
+pub use declaration::{
+    EXPORT_DECLARATION_MAX_BYTES, ExportDeclaration, GatewayEntry, NetworkPairId, Withdrawal,
+    WithdrawalTarget,
+};
 
 use crate::{
     Error, NetworkId, NodeId, Result,
@@ -26,7 +36,8 @@ impl PeerContextId {
     pub fn derive(local: (NetworkId, NodeId), remote: (NetworkId, NodeId)) -> Result<Self> {
         if local.0 == remote.0
             || local.1 == remote.1
-            || [local.0, local.1, remote.0, remote.1].contains(&[0; 32])
+            || [local.0, remote.0].contains(&[0; 6])
+            || [local.1, remote.1].contains(&[0; 32])
         {
             return Err(Error::Invalid("BAD_PEERING_IDENTITIES"));
         }
@@ -42,7 +53,10 @@ impl PeerContextId {
         h.update(&high.0);
         h.update(&high.1);
         let context = *h.finalize().as_bytes();
-        if context == [0; 32] || context == local.0 || context == remote.0 {
+        if context == [0; 32]
+            || context == crate::control::network_scope(local.0)
+            || context == crate::control::network_scope(remote.0)
+        {
             return Err(Error::Invalid("PEERING_CONTEXT_COLLISION"));
         }
         Ok(Self(context))
@@ -61,9 +75,14 @@ pub enum SessionScope {
 }
 
 impl SessionScope {
+    /// 32 字节的作用域分隔符；短网络编号占用前 6 字节，其余补零。
     pub fn bytes(self) -> [u8; 32] {
         match self {
-            Self::Member(network) => network,
+            Self::Member(network) => {
+                let mut out = [0; 32];
+                out[..6].copy_from_slice(&network);
+                out
+            }
             Self::Peering(context) => context.bytes(),
             Self::Dynamic(link) => link.context().map_or([0; 32], PeerContextId::bytes),
         }
@@ -341,13 +360,13 @@ mod tests {
 
     #[test]
     fn context_matches_fixed_tuple_order_vector() {
-        let low = ([1; 32], [4; 32]);
-        let high = ([3; 32], [2; 32]);
+        let low = ([1; 6], [4; 32]);
+        let high = ([3; 6], [2; 32]);
         let context = PeerContextId::derive(low, high).unwrap();
         assert_eq!(context, PeerContextId::derive(high, low).unwrap());
         assert_eq!(
             blake3::Hash::from_bytes(context.bytes()).to_hex().as_str(),
-            "dbe2cf72a7a4e77c61b7dd4ae9cd44b4b31336572fde0499fda013648096044a"
+            "cfa5ee8891185e4f48d8c39b3fef3e329a64354d8756511fc1a244ead08dd18f"
         );
         let mut changed = high;
         changed.1[31] = 5;
@@ -356,12 +375,12 @@ mod tests {
             blake3::Hash::from_bytes(changed_context.bytes())
                 .to_hex()
                 .as_str(),
-            "961add1e211db4d5c2d84a6b93dbe250efc12c3e0969ded8679c076aa8a6ffda"
+            "6fa2977285e12210dcda718c1906c546b9645356a6f192d2af576a2ad94a997d"
         );
         for bad in [
             (low.0, high.1),
             (high.0, low.1),
-            ([0; 32], high.1),
+            ([0; 6], high.1),
             (high.0, [0; 32]),
         ] {
             assert!(PeerContextId::derive(low, bad).is_err());
@@ -374,8 +393,8 @@ mod tests {
         let wrong_root = Identity::generate().unwrap();
         let local = Identity::generate().unwrap();
         let remote = Identity::generate().unwrap();
-        let local_pair = ([1; 32], local.id());
-        let remote_pair = ([2; 32], remote.id());
+        let local_pair = ([1; 6], local.id());
+        let remote_pair = ([2; 6], remote.id());
         let mut pin = PeeringTrust::new(local_pair, remote_pair, root.public()).unwrap();
         let peer = PeeringTrust::new(remote_pair, local_pair, wrong_root.public()).unwrap();
         let mut sender = ControlSender::default();
@@ -423,7 +442,7 @@ mod tests {
             .unwrap(),
             Ticket::sign(
                 TicketClaims {
-                    network: [3; 32],
+                    network: [3; 6],
                     ..claims.clone()
                 },
                 &root,

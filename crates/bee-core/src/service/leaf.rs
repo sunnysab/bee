@@ -107,7 +107,7 @@ impl Mapping {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Binding {
-    network: [u8; 32],
+    network: [u8; 6],
     grant: [u8; 32],
     index: usize,
     guest: [u8; 32],
@@ -408,7 +408,7 @@ mod tests {
             policy::{Effect, Event, Key, State as PolicyState},
         },
     };
-    const NET: NetworkId = [0x59; 32];
+    const NET: NetworkId = [0x59; 6];
     const WALL: u64 = 1_700_000_000;
     const LOCAL: [u8; 16] = [9; 16];
 

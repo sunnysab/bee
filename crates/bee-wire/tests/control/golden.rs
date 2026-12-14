@@ -299,7 +299,7 @@ fn boundary_samples() -> Vec<(&'static str, Payload)> {
         (
             "service_ticket_max",
             Payload::ServiceObject {
-                record: record(SERVICE_PAYLOAD_MAX - 8 - MEMBERSHIP_TICKET_LEN),
+                record: record(SERVICE_OBJECT_MAX),
                 historical_ticket: Some(ticket()),
             },
         ),
@@ -667,7 +667,7 @@ fn golden_payload_budgets_are_enforced() {
         (
             "service_ticket_max",
             Payload::ServiceObject {
-                record: record(SERVICE_PAYLOAD_MAX - 7 - MEMBERSHIP_TICKET_LEN),
+                record: record(SERVICE_OBJECT_MAX + 1),
                 historical_ticket: Some(ticket()),
             },
         ),
@@ -849,8 +849,8 @@ fn golden_extension_limits_are_enforced() {
 
 #[test]
 fn peering_golden_payloads() {
-    let instance = [0x11; 194];
-    let prefix = "11".repeat(194);
+    let instance = [0x11; PEERING_INSTANCE_LEN];
+    let prefix = "11".repeat(PEERING_INSTANCE_LEN);
     let signal = Payload::PeeringSignal {
         instance: Box::new(instance),
         step: 1,
@@ -866,12 +866,15 @@ fn peering_golden_payloads() {
     assert_eq!(signal.code(), 0x18);
     assert_eq!(
         hex(&signal.encode().unwrap()),
-        format!("00c2{prefix}01{}0002334400035566770000", "22".repeat(16))
+        format!(
+            "00ce{prefix}01{}0002334400035566770005800d000102",
+            "22".repeat(16)
+        )
     );
     assert_eq!(admit.code(), 0x19);
     assert_eq!(
         hex(&admit.encode().unwrap()),
-        format!("00c2{prefix}0002334400035566770000")
+        format!("00ce{prefix}0002334400035566770005800d000102")
     );
 }
 

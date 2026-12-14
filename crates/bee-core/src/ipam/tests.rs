@@ -10,7 +10,7 @@ use crate::management::{
 use crate::{Error, NetworkId, NodeId};
 use std::net::IpAddr;
 
-const NET: NetworkId = [0x5a; 32];
+const NET: NetworkId = [0x5a; 6];
 const REALM: RealmId = [0x11; 16];
 const NOW: u64 = 1_800_000_000;
 const POOL4: PoolId = [0x21; 16];
@@ -229,7 +229,7 @@ fn claim_codec_is_exact_and_rejects_structural_violations() {
         )
         .unwrap();
     let bytes = claim.encode().unwrap();
-    assert_eq!(CLAIM_LEN, 272);
+    assert_eq!(CLAIM_LEN, 246);
     assert_eq!(bytes.len(), CLAIM_LEN);
     assert_eq!(Claim::decode(&bytes).unwrap(), claim);
     claim.verify().unwrap();
@@ -248,16 +248,16 @@ fn claim_codec_is_exact_and_rejects_structural_violations() {
         Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_SCHEMA"))
     ));
     let mut tampered = bytes.clone();
-    tampered[120] ^= 1;
+    tampered[94] ^= 1;
     assert!(Claim::decode(&tampered).unwrap().verify().is_err());
     let mut family = bytes.clone();
-    family[102] = 5;
+    family[76] = 5;
     assert!(matches!(
         Claim::decode(&family),
         Err(Error::Invalid("MANAGEMENT_BAD_FAMILY"))
     ));
     let mut static_kind = bytes.clone();
-    static_kind[119] = ClaimKind::Static as u8;
+    static_kind[93] = ClaimKind::Static as u8;
     assert!(matches!(
         Claim::decode(&static_kind),
         Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND"))
@@ -1309,7 +1309,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
         ),
         Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"))
     ));
-    let mut foreign = State::new([0x5b; 32], host().id(), REALM).unwrap();
+    let mut foreign = State::new([0x5b; 6], host().id(), REALM).unwrap();
     assert!(matches!(
         foreign.set_guest_leases(vec![lease]),
         Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"))
@@ -1385,7 +1385,7 @@ fn one_guest_keeps_an_independent_dual_stack_pair_per_cap() {
         Err(Error::Invalid("MANAGEMENT_BAD_GUEST_PROOF"))
     ));
     assert!(matches!(
-        guest_proof([0; 32], GUEST_GRANT, 0),
+        guest_proof([0; 6], GUEST_GRANT, 0),
         Err(Error::Invalid("MANAGEMENT_BAD_GUEST_PROOF"))
     ));
     assert!(matches!(

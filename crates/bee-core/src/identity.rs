@@ -7,13 +7,16 @@ use std::io::{Read, Write};
 use zeroize::Zeroizing;
 
 pub const NOISE: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
-pub const CERT_LEN: usize = 176;
+pub const CERT_LEN: usize = 150;
 
 pub fn node_id(public: &[u8; 32]) -> NodeId {
     hash_id(b"mesh-node-id-v1\0", public)
 }
 pub fn network_id(root: &[u8; 32]) -> NetworkId {
-    hash_id(b"mesh-network-v1\0", root)
+    let full = hash_id(b"mesh-network-v2\0", root);
+    let mut id = [0; 6];
+    id.copy_from_slice(&full[..6]);
+    id
 }
 fn hash_id(domain: &[u8], value: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -182,7 +185,9 @@ impl Trust {
         self.members.get(id).ok_or(Error::Invalid("NOT_AUTHORIZED"))
     }
     pub fn external(&self, id: &NodeId) -> Result<&Member> {
-        self.external.get(id).ok_or(Error::Invalid("NOT_AUTHORIZED"))
+        self.external
+            .get(id)
+            .ok_or(Error::Invalid("NOT_AUTHORIZED"))
     }
     pub fn known(&self, id: &NodeId) -> Option<&Member> {
         self.members.get(id).or_else(|| self.external.get(id))
@@ -225,18 +230,18 @@ pub(crate) fn verify_certificate(
     now: u64,
     verify: impl FnOnce(&[u8; 32], &[u8], &[u8]) -> Result<()>,
 ) -> Result<u64> {
-    if cert.len() != CERT_LEN || cert[..32] != network {
+    if cert.len() != CERT_LEN || cert[..6] != network {
         return Err(Error::Invalid("BAD_CERT_NETWORK_OR_LENGTH"));
     }
-    let public = cert[32..64].try_into().expect("length checked");
-    let begin = u64::from_be_bytes(cert[96..104].try_into().expect("length checked"));
-    let end = u64::from_be_bytes(cert[104..112].try_into().expect("length checked"));
-    if begin > now || end <= now || remote_static != &cert[64..96] {
+    let public = cert[6..38].try_into().expect("length checked");
+    let begin = u64::from_be_bytes(cert[70..78].try_into().expect("length checked"));
+    let end = u64::from_be_bytes(cert[78..86].try_into().expect("length checked"));
+    if begin > now || end <= now || remote_static != &cert[38..70] {
         return Err(Error::Invalid("CERT_EXPIRED_OR_STATIC_MISMATCH"));
     }
     let mut input = b"mesh-identity-bind-v1\0".to_vec();
-    input.extend(&cert[..112]);
-    verify(&public, &input, &cert[112..])?;
+    input.extend(&cert[..86]);
+    verify(&public, &input, &cert[86..])?;
     Ok(end)
 }
 
@@ -247,13 +252,15 @@ mod tests {
     fn peering_external_identity_is_not_a_member() {
         let local = Identity::generate().unwrap();
         let external = Identity::generate().unwrap();
-        let mut trust = Trust::new([1; 32]);
+        let mut trust = Trust::new([1; 6]);
         trust.add(local.public(), false, true);
         trust.add_external(external.public(), true, false);
         let message = b"identity isolation";
 
         assert_eq!(
-            trust.verify(local.public(), message, &local.sign(message)).unwrap(),
+            trust
+                .verify(local.public(), message, &local.sign(message))
+                .unwrap(),
             local.id()
         );
         assert!(matches!(
@@ -281,7 +288,7 @@ mod tests {
     #[test]
     fn peering_known_prefers_local_member() {
         let identity = Identity::generate().unwrap();
-        let mut trust = Trust::new([1; 32]);
+        let mut trust = Trust::new([1; 6]);
         trust.add(identity.public(), false, true);
         trust.add_external(identity.public(), true, false);
 
@@ -295,10 +302,10 @@ mod tests {
     #[test]
     fn certificate_tamper_expiry_and_trust() {
         let a = Identity::generate().unwrap();
-        let mut trust = Trust::new([1; 32]);
+        let mut trust = Trust::new([1; 6]);
         trust.add(a.public(), false, true);
         let cert = a.certificate(trust.network, 10, 100);
-        assert_eq!(cert.len(), 176);
+        assert_eq!(cert.len(), 150);
         assert!(
             trust
                 .verify_certificate(&cert, a.id(), &a.public_dh, 9)
@@ -323,10 +330,10 @@ mod tests {
                 .is_err()
         );
         let mut bad = cert.clone();
-        bad[80] ^= 1;
+        bad[54] ^= 1;
         assert!(
             trust
-                .verify_certificate(&bad, a.id(), &bad[64..96], 10)
+                .verify_certificate(&bad, a.id(), &bad[38..70], 10)
                 .is_err()
         );
         trust.members.clear();
@@ -335,7 +342,7 @@ mod tests {
                 .verify_certificate(&cert, a.id(), &a.public_dh, 10)
                 .is_err()
         );
-        assert_ne!(node_id(&a.public()), network_id(&a.public()));
+        assert_ne!(node_id(&a.public())[..6], network_id(&a.public()));
     }
     #[test]
     fn private_identity_roundtrip_is_fixed_and_tampering_fails_closed() {

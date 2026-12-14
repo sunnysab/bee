@@ -11,7 +11,7 @@ pub const EXPORT_DECLARATION_MAX_BYTES: usize = 16 * 1024;
 const MAX_GATEWAYS: usize = 16;
 const MAX_ADDRESSES: usize = 8;
 const MAX_ISSUERS: usize = 32;
-const DECL_DOMAIN: &[u8] = b"bee-peering-export-declaration-v1\0";
+const DECL_DOMAIN: &[u8] = b"bee-peering-export-declaration-v2\0";
 const WITHDRAW_DOMAIN: &[u8] = b"bee-peering-withdrawal-v1\0";
 const BAD: Error = Error::Invalid("PEERING_BAD_DECLARATION");
 
@@ -260,7 +260,9 @@ impl GatewayEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportDeclaration {
     pub publisher: NetworkId,
+    pub publisher_root: [u8; 32],
     pub recipient: NetworkId,
+    pub recipient_root: [u8; 32],
     pub version: u64,
     pub issuer: [u8; 32],
     pub generation: u64,
@@ -273,8 +275,19 @@ pub struct ExportDeclaration {
     pub signature: [u8; 64],
 }
 impl ExportDeclaration {
+    /// 配对身份只取决于两个完整根公钥，短编号仅用于寻址。
+    pub fn pair(&self) -> Result<NetworkPairId> {
+        NetworkPairId::derive(
+            self.publisher,
+            &self.publisher_root,
+            self.recipient,
+            &self.recipient_root,
+        )
+    }
     fn validate(&self) -> Result<()> {
-        NetworkPairId::derive(self.publisher, self.recipient)?;
+        self.pair()?;
+        key(&self.publisher_root)?;
+        key(&self.recipient_root)?;
         key(&self.issuer)?;
         if self.version == 0
             || self.generation == 0
@@ -301,7 +314,9 @@ impl ExportDeclaration {
     fn body(&self) -> Vec<u8> {
         let mut out = b"PED1\x01".to_vec();
         out.extend(self.publisher);
+        out.extend(self.publisher_root);
         out.extend(self.recipient);
+        out.extend(self.recipient_root);
         out.extend(self.version.to_be_bytes());
         out.extend(self.issuer);
         out.extend(self.generation.to_be_bytes());
@@ -342,7 +357,9 @@ impl ExportDeclaration {
         check_length(bytes, b"PED1")?;
         let mut r = Reader { bytes, pos: 5 };
         let publisher = r.take()?;
+        let publisher_root = r.take()?;
         let recipient = r.take()?;
+        let recipient_root = r.take()?;
         let version = r.number()?;
         let issuer = r.take()?;
         let generation = r.number()?;
@@ -368,7 +385,9 @@ impl ExportDeclaration {
         r.done()?;
         let result = Self {
             publisher,
+            publisher_root,
             recipient,
+            recipient_root,
             version,
             issuer,
             generation,

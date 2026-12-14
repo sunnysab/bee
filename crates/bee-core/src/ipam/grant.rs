@@ -35,7 +35,7 @@ pub struct Occupancy {
 impl Occupancy {
     /// 仅适用于能证明此前没有跨网签发的新网络。
     pub fn new(network: NetworkId) -> Result<Self> {
-        if network == [0; 32] {
+        if network == [0; 6] {
             return Err(Error::Invalid("PEERING_BAD_NETWORK"));
         }
         Ok(Self {
@@ -245,19 +245,19 @@ impl Occupancy {
 
     /// 镜像缺失或损坏时调用方必须停止签发和受影响地址的释放。
     pub fn decode(bytes: &[u8], network: NetworkId) -> Result<Self> {
-        if bytes.len() < 48 || &bytes[..4] != MAGIC || bytes[4..36] != network || network == [0; 32]
+        if bytes.len() < 22 || &bytes[..4] != MAGIC || bytes[4..10] != network || network == [0; 6]
         {
             return Err(Error::Invalid("PEERING_BAD_OCCUPANCY_STORE"));
         }
-        let wall = u64::from_be_bytes(bytes[36..44].try_into().unwrap());
-        let count = u32::from_be_bytes(bytes[44..48].try_into().unwrap()) as usize;
-        if count > MAX_ISSUANCES || bytes.len() != 48 + count * RECORD_LEN {
+        let wall = u64::from_be_bytes(bytes[10..18].try_into().unwrap());
+        let count = u32::from_be_bytes(bytes[18..22].try_into().unwrap()) as usize;
+        if count > MAX_ISSUANCES || bytes.len() != 22 + count * RECORD_LEN {
             return Err(Error::Invalid("PEERING_BAD_OCCUPANCY_STORE"));
         }
         let mut issuances = BTreeMap::new();
         let mut owners = BTreeMap::new();
         let mut ids = BTreeSet::new();
-        for row in bytes[48..].as_chunks::<RECORD_LEN>().0 {
+        for row in bytes[22..].as_chunks::<RECORD_LEN>().0 {
             let realm: RealmId = row[..16].try_into().unwrap();
             let raw: [u8; 16] = row[17..33].try_into().unwrap();
             let address = match row[16] {

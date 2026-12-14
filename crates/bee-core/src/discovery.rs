@@ -583,7 +583,7 @@ mod tests {
     use crate::identity::{Identity, node_id};
     use crate::membership::{Ticket, TicketClaims};
 
-    const NET: NetworkId = [3; 32];
+    const NET: NetworkId = [3; 6];
 
     fn root() -> Identity {
         Identity::fixture([1; 32], [1; 32], [2; 32])
@@ -933,9 +933,9 @@ mod tests {
                 .is_err()
         );
         assert_eq!(directory.resources(), (0, 0));
-        let mut other = Members::new([4; 32], vec![root().public()]).unwrap();
+        let mut other = Members::new([4; 6], vec![root().public()]).unwrap();
         let mut claims = members.get(&peer, wall, 0).unwrap().clone();
-        claims.network = [4; 32];
+        claims.network = [4; 6];
         other
             .apply(Ticket::sign(claims, &root()).unwrap(), wall, 0)
             .unwrap();

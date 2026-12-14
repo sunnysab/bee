@@ -119,7 +119,7 @@ mod tests {
             wire: Vec<u8>,
         }
 
-        let network = [1; 32];
+        let network = [1; 6];
         let (fast_path, slow_path) = ([0x51; 16], [0x52; 16]);
         let (fast_key, _) = crate::hop::derive(
             network,

@@ -3,8 +3,8 @@ use crate::identity::Identity;
 use crate::membership::TicketClaims;
 use crate::service::Claims;
 
-const NET: NetworkId = [0x5a; 32];
-const OTHER_NET: NetworkId = [0x5b; 32];
+const NET: NetworkId = [0x5a; 6];
+const OTHER_NET: NetworkId = [0x5b; 6];
 const WALL: u64 = 1_800_000_000;
 
 fn fixture(name: &str) -> Record {

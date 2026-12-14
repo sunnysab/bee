@@ -17,7 +17,8 @@ pub const TCP_PAYLOAD_MAX: usize = STREAM_PAYLOAD_MAX;
 pub const MAX_HOPS: usize = 8;
 pub const MAX_CANDIDATES: usize = 16;
 /// 跨网会话实例的编码长度。
-pub const PEERING_INSTANCE_LEN: usize = 194;
+/// `PeerLinkId`（配对、两个短网络编号、两个根公钥、两个节点、两个角色）加握手编号与 epoch。
+pub const PEERING_INSTANCE_LEN: usize = 32 * 5 + 6 * 2 + 2 + 32;
 /// 跨网 Noise 消息与成员授权的长度上限。
 pub const PEERING_NOISE_MAX: usize = 1024;
 pub const PEERING_GRANT_MAX: usize = 512;
@@ -49,10 +50,10 @@ pub const AUTONOMY_RECORD_MAX: usize = 800;
 /// [`TCP_PAYLOAD_MAX`].
 pub const ROUTE_RECORD_MAX: usize = AUTONOMY_RECORD_MAX * 2;
 pub const MEMBERSHIP_TICKET_TLV: u16 = 0x8006;
-pub const MEMBERSHIP_TICKET_LEN: usize = 189;
+pub const MEMBERSHIP_TICKET_LEN: usize = 163;
 /// service opaque signed objects; cryptographic and role checks belong to the receiver.
-pub const SERVICE_OBJECT_MIN: usize = 176;
-pub const SERVICE_OBJECT_MAX: usize = 800;
+pub const SERVICE_OBJECT_MIN: usize = 150;
+pub const SERVICE_OBJECT_MAX: usize = 774;
 /// Wire prefix of a Bee Service Object v1.
 pub const SERVICE_OBJECT_MAGIC: [u8; 4] = *b"SERV";
 pub const SERVICE_PAYLOAD_MAX: usize = UDP_PAYLOAD_MAX;
@@ -78,6 +79,11 @@ pub const PEERING_READY_TLV: u16 = 0x800a;
 pub const PATH_MTU_PROFILE_TLV: u16 = 0x800b;
 /// 下游可承载的 Mesh 帧长，0 表示不可用。
 pub const PATH_MTU_TLV: u16 = 0x800c;
+/// 动态 peering 握手的必要版本声明，值为 2。
+pub const DYNAMIC_PEERING_VERSION_TLV: u16 = 0x800d;
+pub const DYNAMIC_PEERING_VERSION: u8 = 2;
+/// 仅在已认证的直连动态 peering 上传输跨网拓扑记录。
+pub const CROSS_LINK_CODE: u8 = 0x1a;
 /// The only accepted `BENCH_CAPABILITY_TLV` value, and its length is 1.
 const BENCH_CAPABILITY_VALUE: u8 = 1;
 
@@ -226,6 +232,7 @@ pub enum Payload {
         record: Vec<u8>,
         historical_ticket: Option<Vec<u8>>,
     },
+    /// 同网成员拓扑与票据；跨网邻接记录使用独立的 `TOPO` 类型，不通过此载荷转发。
     Autonomy {
         record: Vec<u8>,
     },
@@ -559,6 +566,9 @@ impl Payload {
                 b.extend(noise);
                 b.extend(u16_len(grant.len())?.to_be_bytes());
                 b.extend(grant);
+                tlv.extend(DYNAMIC_PEERING_VERSION_TLV.to_be_bytes());
+                tlv.extend(1u16.to_be_bytes());
+                tlv.push(DYNAMIC_PEERING_VERSION);
             }
             Self::PeeringAdmit {
                 instance,
@@ -571,6 +581,9 @@ impl Payload {
                 b.extend(noise);
                 b.extend(u16_len(grant.len())?.to_be_bytes());
                 b.extend(grant);
+                tlv.extend(DYNAMIC_PEERING_VERSION_TLV.to_be_bytes());
+                tlv.extend(1u16.to_be_bytes());
+                tlv.push(DYNAMIC_PEERING_VERSION);
             }
             Self::SessionReady {
                 id,
@@ -1515,6 +1528,56 @@ impl Payload {
     }
 }
 
+/// 与具体动态 peering 握手绑定的跨网拓扑记录。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CrossLink<'a> {
+    pub handshake: [u8; 16],
+    pub epoch: [u8; 16],
+    pub record: &'a [u8],
+}
+
+/// 编码与具体动态 peering 握手绑定的跨网拓扑记录。
+pub fn encode_cross_link(payload: &CrossLink<'_>) -> Result<Vec<u8>, ControlError> {
+    if payload.handshake == [0; 16]
+        || payload.epoch == [0; 16]
+        || !(1..=AUTONOMY_RECORD_MAX).contains(&payload.record.len())
+    {
+        return Err(invalid("cross link fields"));
+    }
+    let mut out = Vec::with_capacity(36 + payload.record.len());
+    out.extend(payload.handshake);
+    out.extend(payload.epoch);
+    out.extend(u16_len(payload.record.len())?.to_be_bytes());
+    out.extend(payload.record);
+    out.extend([0, 0]);
+    Ok(out)
+}
+
+/// 严格读取跨网载荷；返回的记录仍须验证签名和会话来源。
+pub fn decode_cross_link(payload: &[u8]) -> Result<CrossLink<'_>, ControlError> {
+    let mut cursor = Cursor(payload);
+    let handshake = cursor.array()?;
+    let epoch = cursor.array()?;
+    let len = usize::from(cursor.u16()?);
+    if handshake == [0; 16] || epoch == [0; 16] || !(1..=AUTONOMY_RECORD_MAX).contains(&len) {
+        return Err(invalid("cross link fields"));
+    }
+    let record = cursor.take(len)?;
+    if cursor.u16()? != 0 {
+        return Err(ControlError::Extensions(
+            "cross link extensions must be empty",
+        ));
+    }
+    if !cursor.0.is_empty() {
+        return Err(ControlError::TrailingBytes);
+    }
+    Ok(CrossLink {
+        handshake,
+        epoch,
+        record,
+    })
+}
+
 impl Candidate {
     fn check(&self) -> Result<(), ControlError> {
         if self.id == 0 {
@@ -1812,6 +1875,17 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
             (PATH_MTU_TLV, _) => {
                 return Err(ControlError::Extensions("path mtu requires offer"));
             }
+            (
+                DYNAMIC_PEERING_VERSION_TLV,
+                Payload::PeeringSignal { .. } | Payload::PeeringAdmit { .. },
+            ) => {
+                if value != [DYNAMIC_PEERING_VERSION] {
+                    return Err(ControlError::Extensions(
+                        "unsupported dynamic peering version",
+                    ));
+                }
+                present = true;
+            }
             (MEMBERSHIP_TICKET_TLV, Payload::Signal { ticket, .. }) => {
                 if value.len() != MEMBERSHIP_TICKET_LEN {
                     return Err(ControlError::Extensions("membership ticket length"));
@@ -1833,6 +1907,9 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
         }
         Payload::PeeringReady { .. } if !present => {
             Err(ControlError::Extensions("missing peering ready tlv"))
+        }
+        Payload::PeeringSignal { .. } | Payload::PeeringAdmit { .. } if !present => {
+            Err(ControlError::Extensions("missing dynamic peering version"))
         }
         Payload::Offer { .. } if !present => {
             Err(ControlError::Extensions("missing ingress binding tlv"))
@@ -1942,6 +2019,84 @@ mod peering_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn cross_link_payload_is_bounded_and_bound_to_a_session() {
+        let payload = CrossLink {
+            handshake: [1; 16],
+            epoch: [2; 16],
+            record: &[3; 800],
+        };
+        let encoded = encode_cross_link(&payload).unwrap();
+        assert_eq!(decode_cross_link(&encoded).unwrap(), payload);
+        assert!(
+            encode_cross_link(&CrossLink {
+                handshake: [0; 16],
+                ..payload
+            })
+            .is_err()
+        );
+        assert!(
+            encode_cross_link(&CrossLink {
+                record: &[0; 801],
+                ..payload
+            })
+            .is_err()
+        );
+        assert!(decode_cross_link(&encoded[..encoded.len() - 1]).is_err());
+        let mut trailing = encoded;
+        trailing.push(0);
+        assert!(decode_cross_link(&trailing).is_err());
+        assert!(matches!(
+            Payload::decode(CROSS_LINK_CODE, &trailing),
+            Err(ControlError::UnknownCode(CROSS_LINK_CODE))
+        ));
+    }
+
+    #[test]
+    fn dynamic_peering_version_is_required_and_unambiguous() {
+        for payload in [
+            Payload::PeeringSignal {
+                instance: Box::new([1; PEERING_INSTANCE_LEN]),
+                step: 0,
+                cookie: [0; 16],
+                noise: vec![1; 32],
+                grant: vec![2; 32],
+            },
+            Payload::PeeringAdmit {
+                instance: Box::new([1; PEERING_INSTANCE_LEN]),
+                noise: vec![1; 32],
+                grant: vec![2; 32],
+            },
+        ] {
+            let encoded = payload.encode().unwrap();
+            assert_eq!(
+                Payload::decode_peering(payload.code(), &encoded).unwrap(),
+                payload
+            );
+            assert_eq!(&encoded[encoded.len() - 7..], &[0, 5, 0x80, 0x0d, 0, 1, 2]);
+            let mut missing = encoded[..encoded.len() - 5].to_vec();
+            let end = missing.len();
+            missing[end - 2..].copy_from_slice(&[0, 0]);
+            assert!(matches!(
+                Payload::decode_peering(payload.code(), &missing),
+                Err(ControlError::Extensions("missing dynamic peering version"))
+            ));
+            let mut unknown = encoded.clone();
+            *unknown.last_mut().unwrap() = 3;
+            assert!(matches!(
+                Payload::decode_peering(payload.code(), &unknown),
+                Err(ControlError::Extensions(
+                    "unsupported dynamic peering version"
+                ))
+            ));
+            let mut duplicate = encoded.clone();
+            let end = duplicate.len();
+            duplicate[end - 7..end - 5].copy_from_slice(&10u16.to_be_bytes());
+            duplicate.extend_from_slice(&encoded[end - 5..]);
+            assert!(Payload::decode_peering(payload.code(), &duplicate).is_err());
         }
     }
 
