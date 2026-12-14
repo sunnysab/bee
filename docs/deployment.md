@@ -17,7 +17,7 @@ target/release/bee --version
 
 按[双成员快速开始](two-member-quickstart.md#建网与入网)或[身份与入网材料](node-provisioning.md)创建网络、分别生成身份、签发成员包并安全交付。先签发的成员包在后续成员加入后需要刷新。入网后在每台设备的 `member.toml` 设置本机监听、独立 `control_socket`，以及对端票据本地副本和可达的外层 bootstrap endpoint。`join` 不启动成员；票据方式的入网配置还需按治理方提供的值填写 `[management]`。
 
-如果使用 DHT，在配置了 `dht_bootstrap` 的 profile 下用 `bee member discovery` 生成或导入受保护的发现材料，见[连通性配置](member-connectivity.md#连通性配置)。
+对端使用动态公网地址时，可按[用公共 DHT 发现动态公网地址](public-dht.md)配置治理权限、分发发现材料、移除固定对端地址并验证冷启动。自建 DHT 和中继的配置见[成员连通性](member-connectivity.md)。
 
 ## 启动、检查与停止
 

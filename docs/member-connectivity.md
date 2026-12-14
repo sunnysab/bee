@@ -48,6 +48,8 @@ PCP、NAT-PMP 和 UPnP 都走受控客户端，不回退到普通 I/O。PCP SDK 
 
 ### DHT 查询与公告
 
+两端都能访问公共 Mainline DHT 时，无需自建路由器。完整操作、隐私说明及冷启动验证见[用公共 DHT 发现动态公网地址](public-dht.md)。
+
 以下示例与前面的 STUN 示例相互独立；请按实际绑定顺序修改 IP 地址和 `source_socket` 索引，并填写实际文件路径及 DHT bootstrap 地址：
 
 ```toml
@@ -68,7 +70,7 @@ announce = false
 | 配置 | DirectPolicy | 带主机策略的 HostPermit |
 | --- | --- | --- |
 | `bootstrap` | 字面 IPv4 或 `HOST:PORT`（后台只取 IPv4；合计最多 8 项），对等模式可为空 | 非空且仅字面 IPv4 |
-| `read_only` | 缺省 `false`；`true` 只查询不应答，且要求非空 bootstrap | 固定生效为 `true`，显式 `false` 拒绝 |
+| `read_only` | 缺省 `false`；`true` 不应答其他节点，仍可按授权查询和公告，要求非空 bootstrap | 固定生效为 `true`，显式 `false` 拒绝 |
 | `listen_port`、`public_ip`、`public_endpoint` | 可选非零 DHT 端口、IPv4 自报地址或待核验的公网 Mesh tuple | 拒绝 |
 
 对等模式空 `bootstrap` 不自动使用公共路由器；从公共节点以动态端口加入时可先保持 Adaptive，证实可达再应答。应答模式不授予 Bee 自身的公告权。`announce` 缺省关闭。公告还要求当前成员、有效来源代次和本机可信的 Mesh tuple：映射是一个来源；DirectPolicy 也接受配置的 `public_endpoint` 经同 socket/generation 的 STUN 或 bootstrap 反射确认外部 IP，或该 tuple 就是本地字面公网绑定。未配置 endpoint 时，非映射路径需至少两个不同目标 IP 的 STUN 样本一致、外部端口等于本地端口，且无冲突反射。KRPC 投票不能单独授权公告。策略撤销、成员失效、socket 替换和观测过期停止后续发布；已经发出的请求不可撤回。
