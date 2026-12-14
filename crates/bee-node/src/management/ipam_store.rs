@@ -409,6 +409,95 @@ mod windows_tests {
         realm: [2; 16],
     };
 
+    fn test_directory() -> std::path::PathBuf {
+        let nonce = u64::from_be_bytes(bee_core::random().unwrap());
+        std::env::current_dir()
+            .unwrap()
+            .join(format!("bee-ipam-test-{nonce:x}"))
+    }
+
+    #[test]
+    fn concurrent_initialization_publishes_exactly_one_image() {
+        let dir = test_directory();
+        let protected = ProtectedDir::create(&dir).unwrap();
+        let path = dir.join("management.ipam");
+        let barrier = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let jobs = [b"first".as_slice(), b"second".as_slice()].map(|image| {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    match Store::open(path, CONTEXT, true, image) {
+                        Ok(_) => true,
+                        Err(Error::Invalid("IPAM_EXISTS" | "IPAM_LOCKED")) => false,
+                        Err(error) => panic!("unexpected initialization error: {error:?}"),
+                    }
+                })
+            });
+            jobs.map(|job| job.join().unwrap())
+        });
+        assert_eq!(results.into_iter().filter(|ok| *ok).count(), 1);
+        let store = Store::open(&path, CONTEXT, false, &[]).unwrap();
+        let image = &store.images()[1].1;
+        assert!(image == b"first" || image == b"second");
+        drop(store);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        drop(protected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ipam_rejects_junction_and_broad_file_acl() {
+        let dir = test_directory();
+        let protected = ProtectedDir::create(&dir).unwrap();
+        let path = dir.join("management.ipam");
+        drop(Store::open(&path, CONTEXT, true, b"initial").unwrap());
+        let link = test_directory();
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(Store::open(&link.join("management.ipam"), CONTEXT, false, &[]).is_err());
+        fs::remove_dir(&link).unwrap();
+        let status = std::process::Command::new("icacls.exe")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:F"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(Store::open(&path, CONTEXT, false, &[]).is_err());
+        drop(protected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn torn_slot_is_not_recovered_from_the_other_slot() {
+        let dir = test_directory();
+        let protected = ProtectedDir::create(&dir).unwrap();
+        let path = dir.join("management.ipam");
+        let mut store = Store::open(&path, CONTEXT, true, b"initial").unwrap();
+        store.commit(b"next").unwrap();
+        drop(store);
+        let mut file = protected
+            .open_file(OsStr::new("management.ipam"), true)
+            .unwrap();
+        file.seek(SeekFrom::Start((PREFIX + HEADER) as u64))
+            .unwrap();
+        file.write_all(b"torn").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert!(matches!(
+            Store::open(&path, CONTEXT, false, &[]),
+            Err(Error::Invalid("IPAM_CORRUPT"))
+        ));
+        drop(protected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn protected_ipam_publishes_reopens_and_rejects_damage() {
         let nonce = u64::from_be_bytes(bee_core::random().unwrap());
