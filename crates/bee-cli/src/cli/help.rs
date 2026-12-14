@@ -102,6 +102,23 @@ static ROOT: Command = group(
                 ),
             ],
         ),
+        #[cfg(windows)]
+        group(
+            "member",
+            "Inspect and stop a member",
+            &[
+                leaf(
+                    "status",
+                    "--socket PIPE [--admin-key FILE] [--json]",
+                    "Read node status",
+                ),
+                leaf(
+                    "stop",
+                    "--socket PIPE",
+                    "Stop a member through its local control pipe",
+                ),
+            ],
+        ),
         #[cfg(target_os = "linux")]
         group(
             "guest",
@@ -664,6 +681,7 @@ pub(super) fn print(command: &Resolved<'_>) {
     if name.is_empty() {
         println!("  --version        Show build version and source identity");
     }
+    #[cfg(target_os = "linux")]
     if command.domain == "admin"
         || command.domain == "member" && matches!(*name, "status" | "connectivity")
     {

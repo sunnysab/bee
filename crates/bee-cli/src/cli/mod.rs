@@ -9,6 +9,9 @@ mod guest;
 mod help;
 #[cfg(target_os = "linux")]
 mod member;
+#[cfg(windows)]
+#[path = "member_windows.rs"]
+mod member;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]
@@ -60,7 +63,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     }
     let leaf = command.entry.name;
     match command.domain {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         "member" => member::dispatch(leaf, command.tail),
         #[cfg(target_os = "linux")]
         "guest" => guest::dispatch(leaf, command.tail),
