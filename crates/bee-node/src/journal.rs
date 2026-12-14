@@ -2,11 +2,18 @@
 use bee_core::{Error, NetworkId, NodeId, Result};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
     ops::Range,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
+};
+
+#[cfg(windows)]
+use bee_local_config::ProtectedDir;
+#[cfg(unix)]
+use std::{
+    fs::OpenOptions,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
 };
 
 const MAGIC: &[u8; 4] = b"SEQJ";
@@ -28,6 +35,8 @@ const MEMBER_DOMAIN: &[u8] = b"mesh-sequence-journal-v3\0";
 
 pub struct Journal {
     file: File,
+    #[cfg(windows)]
+    _directory: ProtectedDir,
     prefix: Vec<u8>,
     generation: u64,
     next: u64,
@@ -148,6 +157,7 @@ impl Journal {
             expected.extend_from_slice(&(path.len() as u16).to_be_bytes());
             expected.extend_from_slice(path);
         }
+        #[cfg(unix)]
         let options = || {
             let mut o = OpenOptions::new();
             o.read(true)
@@ -156,6 +166,7 @@ impl Journal {
                 .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
             o
         };
+        #[cfg(unix)]
         let (mut file, created) = if allow_create {
             match options().create_new(true).open(path) {
                 Ok(file) => (file, true),
@@ -173,17 +184,24 @@ impl Journal {
                 Err(error) => return Err(error.into()),
             }
         };
+        #[cfg(windows)]
+        #[cfg_attr(not(test), allow(unused_variables))]
+        let (mut file, created, directory) = windows_open(path, allow_create, &expected)?;
         file.try_lock()
             .map_err(|_| Error::Invalid("SEQUENCE_JOURNAL_LOCKED"))?;
+        #[cfg(unix)]
         let metadata = file.metadata()?;
         // SAFETY: geteuid has no arguments and only returns the current effective uid.
+        #[cfg(unix)]
         let uid = unsafe { libc::geteuid() };
+        #[cfg(unix)]
         if !metadata.is_file()
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o077 != 0
         {
             return Err(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"));
         }
+        #[cfg(unix)]
         if created {
             file.write_all(&expected)?;
             file.write_all(&slot(&expected, 1, 1))?;
@@ -236,6 +254,8 @@ impl Journal {
         }
         Ok(Self {
             file,
+            #[cfg(windows)]
+            _directory: directory,
             prefix,
             generation: newer.0,
             next: newer.1,
@@ -306,7 +326,120 @@ impl Journal {
     }
 }
 
-#[cfg(test)]
+#[cfg(windows)]
+fn windows_open(
+    path: &Path,
+    allow_create: bool,
+    prefix: &[u8],
+) -> Result<(File, bool, ProtectedDir)> {
+    use std::{ffi::OsStr, io};
+    let parent = path
+        .parent()
+        .ok_or(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"))?;
+    let name = path
+        .file_name()
+        .ok_or(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"))?;
+    let directory = ProtectedDir::open(parent)?;
+    let existing = || {
+        directory.open_file(name, true).map_err(|error| {
+            if error.raw_os_error()
+                == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
+            {
+                Error::Invalid("SEQUENCE_JOURNAL_LOCKED")
+            } else if error.kind() == io::ErrorKind::NotFound {
+                Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")
+            } else {
+                error.into()
+            }
+        })
+    };
+    match existing() {
+        Ok(file) => Ok((file, false, directory)),
+        Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")) if allow_create => {
+            let nonce: [u8; 16] = bee_core::random()?;
+            let staging = format!("bee-journal-{:032x}.staging", u128::from_be_bytes(nonce));
+            let mut file = directory.create_staging_file(OsStr::new(&staging))?;
+            file.write_all(prefix)?;
+            file.write_all(&slot(prefix, 1, 1))?;
+            file.write_all(&slot(prefix, 0, 1))?;
+            file.sync_all()?;
+            match directory.publish_file(&file, name) {
+                Ok(()) => Ok((file, true, directory)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    drop(file);
+                    Ok((existing()?, false, directory))
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::{
+        ffi::OsStr,
+        fs,
+        io::{Seek, SeekFrom, Write},
+    };
+
+    #[test]
+    fn protected_journal_reopens_and_rejects_torn_state() {
+        let nonce = u64::from_be_bytes(bee_core::random().unwrap());
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("bee-journal-test-{nonce:x}"));
+        let protected = ProtectedDir::create(&dir).unwrap();
+        let path = dir.join("sequence");
+        protected
+            .create_file(OsStr::new("bee-journal-orphan.staging"))
+            .unwrap()
+            .write_all(b"partial")
+            .unwrap();
+        assert!(matches!(
+            Journal::open_existing(&path, [1; 32], [2; 32]),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+        ));
+        let mut journal = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        assert!(journal.was_created());
+        assert!(journal.is_pristine());
+        assert_eq!(journal.reserve(10).unwrap(), 1..11);
+        assert!(Journal::open(&path, [1; 32], [2; 32]).is_err());
+        drop(journal);
+        assert!(Journal::open(&path, [3; 32], [2; 32]).is_err());
+        let mut journal = Journal::open(&path, [1; 32], [2; 32]).unwrap();
+        assert_eq!(journal.reserve(2).unwrap(), 11..13);
+        assert_eq!(journal.file.metadata().unwrap().len(), LENGTH as u64);
+        drop(journal);
+        let mut file = protected.open_file(OsStr::new("sequence"), true).unwrap();
+        let mut original = Vec::new();
+        file.read_to_end(&mut original).unwrap();
+        file.seek(SeekFrom::Start(PREFIX as u64)).unwrap();
+        file.write_all(&[0xff]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert!(matches!(
+            Journal::open(&path, [1; 32], [2; 32]),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
+        ));
+        let mut file = protected.open_file(OsStr::new("sequence"), true).unwrap();
+        file.set_len((LENGTH - 1) as u64).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(&original[..LENGTH - 1]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert!(matches!(
+            Journal::open(&path, [1; 32], [2; 32]),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
+        ));
+        drop(protected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
@@ -572,7 +705,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod epoch_rotation_tests {
     use super::*;
 
