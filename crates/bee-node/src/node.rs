@@ -496,6 +496,19 @@ impl Node {
         })
     }
 
+    pub fn authorized_config(&self) -> Result<&bee_core::management::State> {
+        self.check_management_available()?;
+        let view = self
+            .access_gate
+            .management_view
+            .as_ref()
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+        if !view.ready.load(std::sync::atomic::Ordering::Acquire) || view.state.is_unavailable() {
+            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+        }
+        Ok(view.state.as_ref())
+    }
+
     pub(crate) fn check_management_available(&self) -> Result<()> {
         self.access_gate.check_management_available()
     }
