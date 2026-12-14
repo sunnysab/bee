@@ -1902,10 +1902,10 @@ async fn serve_config(
                 // 下面的 typed 分派，由 `handle` 建位置并用同一授权视图回帧。
                 if matches!(
                     &subscription,
-                    Some(super::mgmt_api::Subscription::Next { .. })
+                    Some(super::control::Subscription::Next { .. })
                 ) {
                     let Some(
-                        next @ super::mgmt_api::Subscription::Next { number, .. },
+                        next @ super::control::Subscription::Next { number, .. },
                     ) = subscription.take()
                     else {
                         continue;

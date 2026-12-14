@@ -98,7 +98,7 @@ pub mod joint;
 pub mod journal;
 #[cfg(target_os = "linux")]
 pub mod management;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod management_rpc;
 pub mod metrics;
 #[cfg(test)]
@@ -122,6 +122,12 @@ pub(crate) use permit::HostPermit;
 #[cfg(target_os = "android")]
 pub(crate) type HostPermit = std::convert::Infallible;
 mod crypto;
+#[cfg(target_os = "linux")]
+#[path = "service/control.rs"]
+mod local_control;
+#[cfg(windows)]
+#[path = "service/control.rs"]
+pub mod local_control;
 mod native_io;
 mod node;
 use native_io::NativeIo;
