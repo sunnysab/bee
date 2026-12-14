@@ -23,8 +23,48 @@ use windows::Win32::{
 
 pub(crate) struct Platform;
 
+/// 同一次 Windows 网卡枚举中采集的身份、地址族索引和地址。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsAdapter {
+    /// Windows AdapterName 标识；按不透明字符串比较，设备重建时重新核对。
+    pub stable_id: String,
+    /// IPv4 接口索引；Windows 未提供索引时为 None。
+    pub ipv4_index: Option<u32>,
+    /// IPv6 接口索引；链路本地地址的 scope ID 对应此索引。
+    pub ipv6_index: Option<u32>,
+    /// Windows 运行状态为 IfOperStatusUp。
+    pub up: bool,
+    /// 同一次采集得到的单播地址及地址状态。
+    pub addresses: Vec<Address>,
+}
+
+/// 获取单次 Windows 网卡快照，使用调用方的绝对期限。
+/// 并行数量与超时语义和 [`crate::enumerate`] 相同。
+/// 调用方需自行检查地址归属唯一性、地址状态与网卡运行状态。
+/// 任一适配器记录无效时返回错误，不提供部分结果。
+pub fn windows_adapters(deadline: Instant) -> io::Result<Vec<WindowsAdapter>> {
+    timed(deadline, move || {
+        adapters(deadline)?
+            .into_iter()
+            .map(|adapter| {
+                Ok(WindowsAdapter {
+                    stable_id: adapter.link.stable_id.ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "adapter has no identifier")
+                    })?,
+                    ipv4_index: adapter.ipv4_index,
+                    ipv6_index: adapter.ipv6_index,
+                    up: adapter.link.up,
+                    addresses: adapter.link.addresses,
+                })
+            })
+            .collect()
+    })
+}
+
 struct Adapter {
     luid: u64,
+    ipv4_index: Option<u32>,
+    ipv6_index: Option<u32>,
     link: LinkFacts,
     addresses: Vec<AddressInfo>,
 }
@@ -141,11 +181,12 @@ fn adapters(deadline: Instant) -> io::Result<Vec<Adapter>> {
         while !current.is_null() {
             // SAFETY: GetAdaptersAddresses 返回的链表和字符串均在 buffer 存续期间有效。
             let adapter = unsafe { &*current };
-            let index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
-            let index = if index == 0 {
-                adapter.Ipv6IfIndex
+            let ipv4_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+            let ipv6_index = adapter.Ipv6IfIndex;
+            let index = if ipv4_index == 0 {
+                ipv6_index
             } else {
-                index
+                ipv4_index
             };
             if index == 0 {
                 return Err(io::Error::new(
@@ -163,6 +204,12 @@ fn adapters(deadline: Instant) -> io::Result<Vec<Adapter>> {
             let stable_id = unsafe { adapter.AdapterName.to_string() }.map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid adapter identifier")
             })?;
+            if stable_id.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "empty adapter identifier",
+                ));
+            }
             let if_type = adapter.IfType;
             let medium = match if_type {
                 24 => Medium::Loopback,
@@ -178,12 +225,10 @@ fn adapters(deadline: Instant) -> io::Result<Vec<Adapter>> {
                 let ip = unsafe {
                     socket_address(a.Address.lpSockaddr, a.Address.iSockaddrLength as usize)
                 }?;
-                let flags = AddressFlags {
-                    tentative: a.DadState == IpDadStateTentative,
-                    duplicate: a.DadState == IpDadStateDuplicate,
-                    deprecated: a.DadState == IpDadStateDeprecated,
-                    temporary: ip.is_ipv6() && a.SuffixOrigin == IpSuffixOriginRandom,
-                };
+                let flags = address_flags(
+                    a.DadState.0,
+                    ip.is_ipv6() && a.SuffixOrigin == IpSuffixOriginRandom,
+                );
                 if a.OnLinkPrefixLength > if ip.is_ipv4() { 32 } else { 128 } {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -225,6 +270,8 @@ fn adapters(deadline: Instant) -> io::Result<Vec<Adapter>> {
             let luid = unsafe { adapter.Luid.Value };
             result.push(Adapter {
                 luid,
+                ipv4_index: (ipv4_index != 0).then_some(ipv4_index),
+                ipv6_index: (ipv6_index != 0).then_some(ipv6_index),
                 link,
                 addresses: infos,
             });
@@ -233,6 +280,16 @@ fn adapters(deadline: Instant) -> io::Result<Vec<Adapter>> {
         return Ok(result);
     }
     Err(io::Error::other("adapter list changed repeatedly"))
+}
+
+fn address_flags(dad_state: i32, temporary: bool) -> AddressFlags {
+    AddressFlags {
+        // Windows 的非 Preferred 状态一律不作为新连接的源地址，包括未知状态。
+        tentative: dad_state != IpDadStatePreferred.0,
+        duplicate: dad_state == IpDadStateDuplicate.0,
+        deprecated: dad_state == IpDadStateDeprecated.0,
+        temporary,
+    }
 }
 
 unsafe fn wide_name(name: windows::core::PWSTR) -> io::Result<String> {
@@ -367,6 +424,24 @@ fn parse_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_preferred_dad_state_is_usable() {
+        let preferred = address_flags(IpDadStatePreferred.0, true);
+        assert!(!preferred.tentative);
+        assert!(preferred.temporary);
+        for state in [
+            IpDadStateInvalid.0,
+            IpDadStateTentative.0,
+            IpDadStateDuplicate.0,
+            IpDadStateDeprecated.0,
+            i32::MAX,
+        ] {
+            assert!(address_flags(state, false).tentative);
+        }
+        assert!(address_flags(IpDadStateDuplicate.0, false).duplicate);
+        assert!(address_flags(IpDadStateDeprecated.0, false).deprecated);
+    }
 
     #[test]
     fn utf16_alias_converts_to_utf8() {

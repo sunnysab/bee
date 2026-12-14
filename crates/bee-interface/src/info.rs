@@ -29,7 +29,7 @@ pub enum RawClass {
 /// 地址的稳定性标志，各平台把自己的一位映射到这里。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AddressFlags {
-    /// 重复地址检测仍在进行。
+    /// 重复地址检测仍在进行；Windows 上也用于排除非 Preferred 或未知状态。
     pub tentative: bool,
     /// 重复地址检测失败。
     pub duplicate: bool,

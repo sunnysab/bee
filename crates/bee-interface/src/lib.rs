@@ -27,6 +27,8 @@ use windows as platform;
 pub use classify::classify;
 pub use info::{Address, AddressFlags, InterfaceInfo, LinkFacts, Medium, RawClass};
 pub use kind::InterfaceKind;
+#[cfg(target_os = "windows")]
+pub use windows::{WindowsAdapter, windows_adapters};
 
 /// 平台实现的取数接口。每种受支持的操作系统提供一份实现，返回事实，不返回结论。
 pub trait InterfaceSource {
