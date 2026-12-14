@@ -26,9 +26,9 @@ BASE = ROOT / '.artifacts/rejoin-recovery-qa'
 HELPER = 'rejoin::tests::owned_recovery::owned_rejoin_helper'
 PREFIX = b'BEE_REJOIN_EVENT '
 MAX_LINE = 64 * 1024
-# BUNDLE_PREFIX (6 + PROOF_LEN 374 + TICKET_LEN 189 + 4) + MAX_SNAPSHOT
-# (4 * 1024 * 1024 + 154), matching the pinned Rust wire layout exactly.
-MAX_BUNDLE = 4_195_031
+# BUNDLE_PREFIX (6 + PROOF_LEN 348 + TICKET_LEN 163 + 4) + MAX_SNAPSHOT
+# (4 * 1024 * 1024 + 128), matching the pinned Rust wire layout exactly.
+MAX_BUNDLE = 4_194_953
 CASES = ('stale_s0', 'missing_ipam', 'corrupt_management', 'mixed')
 FILES = frozenset((
     'identity', 'ticket', 'member.sequence', 'member.sequence.auth',
@@ -677,7 +677,7 @@ def new_private(path):
 
 def verify_request(private, case, request):
     path = private / 'exchange' / case / 'request.bin'
-    require(protected(path).st_size == 222, 'REQUEST_SIZE_MISMATCH')
+    require(protected(path).st_size == 196, 'REQUEST_SIZE_MISMATCH')
     require(digest(path) == request['request_sha256'], 'REQUEST_HASH_MISMATCH')
 
 

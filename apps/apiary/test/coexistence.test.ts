@@ -24,7 +24,7 @@ const DENIED = { code: 'PERMISSION_DENIED', message: 'missing MANAGE_MEMBERS' }
 function node(patch: Partial<NodeStatus> = {}): NodeStatus {
   return {
     node_id: 'a1'.repeat(32),
-    network_id: 'b2'.repeat(32),
+    network_id: 'b2'.repeat(6),
     alias: 'hive-edge-07',
     ready: true,
     management_ready: true,

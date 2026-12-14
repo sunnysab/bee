@@ -31,7 +31,7 @@ const DECIMAL = /^[0-9]+$/
 const claimsSchema = z
   .object({
     authority_ref: z.string().regex(HEX64, '管理员公钥必须是 64 位十六进制字符'),
-    network: z.string().regex(HEX64, '网络标识无效'),
+    network: z.string().regex(/^[0-9a-f]{12}$/, '网络标识必须是 12 位小写十六进制字符'),
     subject: z.string().regex(HEX64, '成员公钥必须是 64 位十六进制字符'),
     revision: z.string().regex(/^[1-9][0-9]*$/, '版本号必须为正整数'),
     valid_from: z.string().regex(DECIMAL, '生效时间无效'),

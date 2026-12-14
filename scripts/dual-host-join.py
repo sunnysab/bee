@@ -380,7 +380,7 @@ def onboarding_plane():
         checked([str(BINARY), 'network', 'member', 'add', '--network', str(network_dir),
                  '--public', device['public'], '--address', f'172.29.0.{index + 1}', '--relay',
                  '--valid-seconds', '3599', '--out', str(package)])
-        require((package / 'invite.tckt').stat().st_size == 189, 'TICKET_LENGTH')
+        require((package / 'invite.tckt').stat().st_size == 163, 'TICKET_LENGTH')
         device['package'] = package
     devices[0]['package'] = WORK / 'onboard-package-refreshed'
     checked([str(BINARY), 'network', 'member', 'refresh', '--network', str(network_dir),
@@ -410,7 +410,7 @@ def onboarding_plane():
         'devices': [{'node': d['node'], 'public': d['public'],
                      'identity_size': 132, 'identity_mode': '0600',
                      'second_init_refused': True} for d in devices],
-        'ticket_issue': 'network member add; each invite is 189 bytes',
+        'ticket_issue': 'network member add; each invite is 163 bytes',
         'join_wrote': 'member.toml (0600) + verified management state',
     }
     ipv6_pool = next(row['pool'] for row in declaration['ip_pools'] if ':' in row['cidr'])

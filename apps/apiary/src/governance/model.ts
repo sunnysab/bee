@@ -6,7 +6,7 @@
  * 任何「已获授权」的推断。
  */
 
-import type { ActionDto, Hex16, Hex32, ManagementSelfGrant } from '../api/types'
+import type { ActionDto, Hex6, Hex16, Hex32, ManagementSelfGrant } from '../api/types'
 
 /** `u64::MAX` 的规范十进制写法：与 `bee-core` 的 `PERMANENT` 同一个值。 */
 export const PERMANENT = '18446744073709551615'
@@ -250,7 +250,7 @@ export function chooseProof(
 
 /** 一次提交要用到的 claims 上下文；`author_seq` 由草稿队列按序分配。 */
 export interface OpContext {
-  network: Hex32
+  network: Hex6
   epoch: string
   authorPublic: Hex32
   proof: Hex32
@@ -263,7 +263,7 @@ export function buildClaims(
   authorSeq: string,
   parents: Hex32[],
 ): {
-  network: Hex32
+  network: Hex6
   epoch: string
   author_seq: string
   issued: string

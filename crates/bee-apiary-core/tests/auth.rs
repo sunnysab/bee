@@ -11,7 +11,7 @@ use bee_apiary_core::{
 use ed25519_dalek::SigningKey;
 use serde_json::Value;
 
-const NETWORK: [u8; 32] = [0x11; 32];
+const NETWORK: [u8; 6] = [0x11; 6];
 const NONCE: [u8; 32] = [0x22; 32];
 const REQUEST: &[u8] = br#"{"v":1,"id":"check-1","method":"node.status","params":{}}"#;
 const SEED: [u8; 32] = [
@@ -19,10 +19,10 @@ const SEED: [u8; 32] = [
     26, 27, 28, 29, 30, 31,
 ];
 const PUBLIC: &str = "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8";
-const SIGNATURE: &str = "b2b4d5c4dc2808a1b57e7d499459ba4fbd496788c9a8e4ad61307947c8b915dd9967411b126c13455c19b94eba4875bb888986afd56f43b885e09495a53f2507";
+const SIGNATURE: &str = "31b11601fe54202e7e366a81208b3ac1694dd4a9ee37be350a60fd88613cb63bb238e242a36374f1671153a553562782d9603ca25c950dee08c3418fe244a203";
 const INPUT: &str = concat!(
     "6265652d61646d696e2d726571756573742d763100",
-    "1111111111111111111111111111111111111111111111111111111111111111",
+    "111111111111",
     "2222222222222222222222222222222222222222222222222222222222222222",
     "ac94e8fd34e613e1948c52ea5e91c3d8e34cea59f026df0ff66048123a27f72b",
 );
@@ -37,18 +37,18 @@ fn signing_key() -> SigningKey {
 
 #[test]
 fn signing_input_matches_the_fixed_vector_byte_for_byte() {
-    assert_eq!(INPUT_LEN, 117, "21 字节域 + 32 + 32 + 32");
+    assert_eq!(INPUT_LEN, 91, "21 字节域 + 6 + 32 + 32");
     let input = auth::admin_input(&NETWORK, &NONCE, REQUEST);
-    assert_eq!(Hex::<117>::new(input).to_hex(), INPUT);
+    assert_eq!(Hex::<91>::new(input).to_hex(), INPUT);
     assert_eq!(input.len(), INPUT_LEN);
 
     // 分段断言：域名、网络、nonce、摘要各就各位，且摘要不含末尾换行。
     assert_eq!(&input[..21], b"bee-admin-request-v1\0");
-    assert_eq!(&input[21..53], &NETWORK);
-    assert_eq!(&input[53..85], &NONCE);
+    assert_eq!(&input[21..27], &NETWORK);
+    assert_eq!(&input[27..59], &NONCE);
     assert_eq!(
-        &input[85..],
-        &auth::admin_input(&NETWORK, &NONCE, REQUEST)[85..],
+        &input[59..],
+        &auth::admin_input(&NETWORK, &NONCE, REQUEST)[59..],
         "摘要段稳定"
     );
     assert_ne!(
@@ -57,8 +57,8 @@ fn signing_input_matches_the_fixed_vector_byte_for_byte() {
         "签名输入必须使用不含换行的请求原文"
     );
     assert_eq!(
-        &input[21..53],
-        &[0x11; 32],
+        &input[21..27],
+        &[0x11; 6],
         "network 以原字节拼接，不是十六进制文本"
     );
 }
@@ -79,7 +79,7 @@ fn signature_matches_the_fixed_vector() {
         .expect("fixed signature verifies");
 
     for tampered in [
-        auth::admin_input(&[0x10; 32], &NONCE, REQUEST),
+        auth::admin_input(&[0x10; 6], &NONCE, REQUEST),
         auth::admin_input(&NETWORK, &[0x23; 32], REQUEST),
         auth::admin_input(
             &NETWORK,
@@ -266,7 +266,7 @@ fn challenge_parses_the_fixed_vector() {
     let text = std::str::from_utf8(&line[..line.len() - 1]).unwrap();
     assert_eq!(
         text,
-        r#"{"v":1,"network":"1111111111111111111111111111111111111111111111111111111111111111","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#
+        r#"{"v":1,"network":"111111111111","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#
     );
     let parsed = Challenge::decode_line(&line).expect("challenge parses");
     assert_eq!(parsed, challenge());
@@ -289,14 +289,14 @@ fn challenge_parser_rejects_malformed_frames() {
     );
 
     for malformed in [
-        br#"{"v":2,"network":"1111111111111111111111111111111111111111111111111111111111111111","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#.as_slice(),
-        br#"{"v":1,"network":"1111111111111111111111111111111111111111111111111111111111111111"}"#.as_slice(),
-        br#"{"v":1,"network":"1111111111111111111111111111111111111111111111111111111111111111","nonce":"2222222222222222222222222222222222222222222222222222222222222222","extra":1}"#.as_slice(),
-        br#"{"v":1,"network":"111111111111111111111111111111111111111111111111111111111111111","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#.as_slice(),
-        br#"{"v":1,"network":"11111111111111111111111111111111111111111111111111111111111111111","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#.as_slice(),
-        br#"{"v":1,"network":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#.as_slice(),
-        br#"{"v":1,"network":"11111111111111111111111111111111111111111111111111111111111111112","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#.as_slice(),
-        br#"{"v":1,"network":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#.as_slice(),
+        br#"{"v":2,"network":"111111111111","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#.as_slice(),
+        br#"{"v":1,"network":"111111111111"}"#.as_slice(),
+        br#"{"v":1,"network":"111111111111","nonce":"2222222222222222222222222222222222222222222222222222222222222222","extra":1}"#.as_slice(),
+        br#"{"v":1,"network":"11111111111","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#.as_slice(),
+        br#"{"v":1,"network":"1111111111111","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#.as_slice(),
+        br#"{"v":1,"network":"AAAAAAAAAAAA","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#.as_slice(),
+        br#"{"v":1,"network":"1111111111112","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#.as_slice(),
+        br#"{"v":1,"network":"zzzzzzzzzzzz","nonce":"2222222222222222222222222222222222222222222222222222222222222222"}"#.as_slice(),
     ] {
         assert!(
             Challenge::decode_line(malformed).is_err(),
@@ -327,7 +327,7 @@ fn challenge_round_trips_through_the_frame() {
 
     let mut decoded = Vec::new();
     decoded.extend_from_slice(b"{\"v\":1,\"network\":\"");
-    decoded.extend_from_slice(Hex::<32>::new(NETWORK).to_hex().as_bytes());
+    decoded.extend_from_slice(Hex::<6>::new(NETWORK).to_hex().as_bytes());
     decoded.extend_from_slice(b"\",\"nonce\":\"");
     decoded.extend_from_slice(Hex::<32>::new(NONCE).to_hex().as_bytes());
     decoded.extend_from_slice(b"\"}\n");

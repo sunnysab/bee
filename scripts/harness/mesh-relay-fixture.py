@@ -2232,10 +2232,10 @@ def trace_checks(checks):
 
 def io_checks(checks):
     """The fixed stdin documents and the binary/witness artifact gates."""
-    cfg = relay_cfg({'B': 'b' * 64, 'R': 'a' * 64}, '2' * 64)
+    cfg = relay_cfg({'B': 'b' * 64, 'R': 'a' * 64}, '2' * 12)
     parsed = json.loads(cfg)
     if parsed != {'peer_public_key_hex': {'B': 'b' * 64, 'R': 'a' * 64},
-                  'network_id_hex': '2' * 64}:
+                  'network_id_hex': '2' * 12}:
         checks.append(f'the configuration document is {cfg!r}')
     if len(cfg.encode()) > RELAY_CFG_MAX or len(start_doc().encode()) > RELAY_CFG_MAX:
         checks.append('a fixed stdin document exceeds its bound')

@@ -86,17 +86,18 @@ fn absolute_path(value: &serde_json::Value, field: &str) -> io::Result<PathBuf> 
     Ok(path)
 }
 
-fn hex32(value: &str) -> io::Result<[u8; 32]> {
-    if value.len() != 64
+fn hex<const N: usize>(value: &str, what: &str) -> io::Result<[u8; N]> {
+    if value.len() != N * 2
         || !value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
-        return Err(invalid(
-            "network identifier must be 64 lowercase hexadecimal characters",
-        ));
+        return Err(invalid(format!(
+            "{what} must be {} lowercase hexadecimal characters",
+            N * 2
+        )));
     }
-    let mut bytes = [0; 32];
+    let mut bytes = [0; N];
     for (index, byte) in bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
             .map_err(|_| invalid("invalid hexadecimal"))?;
@@ -117,7 +118,7 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
     if raw.name.trim().is_empty() {
         return Err(invalid("name is empty"));
     }
-    let expected = hex32(&raw.network)?;
+    let expected = hex::<6>(&raw.network, "network identifier")?;
     if !raw.member_config.is_absolute() || raw.member_config.file_name().is_none() {
         return Err(invalid("member_config must be an absolute file path"));
     }
@@ -153,7 +154,7 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
             value
                 .as_str()
                 .ok_or_else(|| invalid("invalid admin_public_key"))
-                .and_then(hex32)
+                .and_then(|text| hex::<32>(text, "public key"))
         })
         .transpose()?;
     if admin_socket.is_some() != admin_public_key.is_some() {
@@ -281,7 +282,7 @@ mod tests {
         let issuer = Identity::generate().unwrap();
         let ticket = Ticket::sign(
             TicketClaims {
-                network: [1; 32],
+                network: [1; 6],
                 subject: issuer.public(),
                 revision: 1,
                 not_before: 1,
@@ -307,7 +308,7 @@ mod tests {
         fs::set_permissions(&member_path, fs::Permissions::from_mode(0o600)).unwrap();
         let entry = format!(
             "instance = 'home'\nname = 'Home'\nnetwork = '{}'\nmember_config = '{}'\n",
-            "01".repeat(32),
+            "01".repeat(6),
             member_path.display()
         );
         assert!(parse_entry(Path::new("home.toml"), entry.as_bytes()).is_ok());
@@ -315,7 +316,7 @@ mod tests {
         assert!(
             parse_entry(
                 Path::new("home.toml"),
-                entry.replace(&"01".repeat(32), &"02".repeat(32)).as_bytes()
+                entry.replace(&"01".repeat(6), &"02".repeat(6)).as_bytes()
             )
             .is_err()
         );
@@ -323,7 +324,7 @@ mod tests {
         assert!(!valid_instance("Upper"));
         assert!(!valid_instance("-leading"));
         assert!(!valid_instance(&"a".repeat(33)));
-        assert!(hex32(&"AA".repeat(32)).is_err());
+        assert!(hex::<6>(&"AA".repeat(6), "network identifier").is_err());
 
         fs::write(&ticket_path, &encoded[..encoded.len() - 1]).unwrap();
         let error = parse_entry(Path::new("home.toml"), entry.as_bytes()).unwrap_err();

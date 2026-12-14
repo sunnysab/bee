@@ -5,6 +5,7 @@
 
 export type Hex32 = string
 export type Hex16 = string
+export type Hex6 = string
 export type Decimal = string
 
 export interface Head {
@@ -13,7 +14,7 @@ export interface Head {
 }
 
 export interface PageView {
-  network: Hex32
+  network: Hex6
   epoch: Decimal
   head_seq: Decimal
   head_id: Hex32
@@ -87,7 +88,7 @@ export interface ManagementStatus {
 
 export interface NodeStatus {
   node_id: Hex32
-  network_id: Hex32
+  network_id: Hex6
   alias: string | null
   ready: boolean
   management_ready: boolean
@@ -267,7 +268,7 @@ export interface NeighborRecord {
 
 export interface ObservabilityNode {
   node_id: Hex32
-  network: Hex32
+  network: Hex6
   epoch: Decimal | null
   head_seq: Decimal | null
   head_id: Hex32 | null
@@ -371,7 +372,7 @@ export interface ActionDto {
 
 export interface CommitOp {
   claims: {
-    network: Hex32
+    network: Hex6
     epoch: Decimal
     parents: Hex32[]
   }
@@ -508,7 +509,7 @@ export interface RoutingObservation {
 
 export interface TicketInspect {
   subject: Hex32
-  network: Hex32
+  network: Hex6
   revision: Decimal
   valid_from: Decimal
   expires: Decimal
@@ -518,7 +519,7 @@ export interface TicketInspect {
 
 export interface PrepareOpParams {
   claims: {
-    network: Hex32
+    network: Hex6
     epoch: Decimal
     author_seq: Decimal
     issued: Decimal
@@ -569,7 +570,7 @@ export interface SubmitReceipt {
 }
 
 export interface TicketClaims {
-  network: Hex32
+  network: Hex6
   subject: Hex32
   revision: Decimal
   valid_from: Decimal

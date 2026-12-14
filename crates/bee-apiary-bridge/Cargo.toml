@@ -11,6 +11,7 @@ name = "bee-apiary-bridge"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.23.1"
 bee-apiary-core = { path = "../bee-apiary-core" }
 bee-core = { path = "../bee-core" }
 bee-local-config = { path = "../bee-local-config" }
@@ -24,5 +25,4 @@ tokio = { version = "1.54.1", default-features = false, features = ["io-util", "
 zeroize = "1.9"
 
 [dev-dependencies]
-base64 = "0.23.1"
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "test-util", "time"] }

@@ -32,8 +32,8 @@ from queue import Empty
 DEADLINE = 600
 ROOT = Path(__file__).resolve().parent.parent
 LAB = ROOT / 'scripts/netns-tcp-lab.py'
-TICKET_LEN = 189
-SECRET_LEN = 100
+TICKET_LEN = 163
+SECRET_LEN = 74
 UNDERLAY = ('10.217.0.1', '10.217.0.2', '10.217.0.3')
 # telemetry.rs 的 counter 名称；只读判定用到的五项。
 MONITORED = (
@@ -407,7 +407,7 @@ def prepare(public, bootstrap, ports):
     secret = source_path.read_bytes()
     require(len(secret) == SECRET_LEN, 'DISCOVERY_SECRET_LENGTH')
     require(secret[:4] == b'SECR', 'DISCOVERY_SECRET_MAGIC')
-    require(secret[4:36] == bytes.fromhex(network), 'DISCOVERY_SECRET_NETWORK')
+    require(secret[4:10] == bytes.fromhex(network), 'DISCOVERY_SECRET_NETWORK')
     copies = [directories[1] / 'discovery.secret', WORK / 'router.secret']
     for path in copies:
         with open(path, 'wb') as out:
@@ -431,11 +431,11 @@ def prepare(public, bootstrap, ports):
         raw = path.read_bytes()
         require(mode_of(path) == '0o600', f'SEEDS_MODE:{index}')
         require(raw[:4] == b'SEED', f'SEEDS_MAGIC:{index}')
-        require(raw[4:36] == bytes.fromhex(network), f'SEEDS_NETWORK:{index}')
-        require(raw[36:68] == bytes.fromhex(member['node']), f'SEEDS_OWNER:{index}')
-        require(raw[68] == 1, f'SEEDS_TICKET_COUNT:{index}')
-        require(raw[69:69 + TICKET_LEN] == ticket, f'SEEDS_PEER_TICKET:{index}')
-        require(len(raw) == 69 + TICKET_LEN + 32, f'SEEDS_LENGTH:{index}')
+        require(raw[4:10] == bytes.fromhex(network), f'SEEDS_NETWORK:{index}')
+        require(raw[10:42] == bytes.fromhex(member['node']), f'SEEDS_OWNER:{index}')
+        require(raw[42] == 1, f'SEEDS_TICKET_COUNT:{index}')
+        require(raw[43:43 + TICKET_LEN] == ticket, f'SEEDS_PEER_TICKET:{index}')
+        require(len(raw) == 43 + TICKET_LEN + 32, f'SEEDS_LENGTH:{index}')
         seeds.append({'owner': member['node'], 'peer': peer['node'], 'tickets': 1,
                       'only_peer_ticket': True, 'bytes': len(raw), 'mode': '0600'})
     require(seeds[0]['owner'] != seeds[1]['owner'], 'SEEDS_OWNER_COLLISION')

@@ -415,7 +415,7 @@ sudo -u bee grep -nE '^(control_socket|admin_socket)' /etc/bee/member/member.tom
 ```toml
 instance = "home"
 name = "家庭网络"
-network = "<32 字节网络标识的小写十六进制>"
+network = "<12 位小写十六进制网络标识>"
 member_config = "/etc/bee/member/member.toml"
 ```
 

@@ -20,7 +20,7 @@ use bee_apiary_core::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
     time::timeout,
 };
@@ -103,10 +103,17 @@ impl BridgeLink {
         if let Some(upstream_id) = upstream_id {
             encoded.pop(); // Request::encode always returns a JSON object.
             encoded.extend_from_slice(b",\"upstreamId\":");
-            encoded.extend_from_slice(&serde_json::to_vec(upstream_id).map_err(CoreError::from).map_err(core_error)?);
+            encoded.extend_from_slice(
+                &serde_json::to_vec(upstream_id)
+                    .map_err(CoreError::from)
+                    .map_err(core_error)?,
+            );
             encoded.push(b'}');
             if encoded.len() > rpc::MAX_INPUT {
-                return Err(ApiaryError::new(ErrorCode::RequestTooLarge, "The request exceeds the input limit"));
+                return Err(ApiaryError::new(
+                    ErrorCode::RequestTooLarge,
+                    "The request exceeds the input limit",
+                ));
             }
         }
         let reply = rpc::within_deadline(request.method(), self.round_trip(&encoded))
@@ -153,27 +160,18 @@ impl BridgeLink {
     /// 读一整行响应并去掉末尾 LF；超过输出上限按协议错误处理，绝不截断。
     async fn read_line(&self, stream: &mut UnixStream) -> Result<Vec<u8>, ApiaryError> {
         let mut line = Vec::new();
-        let mut buffer = [0u8; 4096];
-        loop {
-            let read = stream
-                .read(&mut buffer)
-                .await
-                .map_err(|error| self.transport_error("读取", &error))?;
-            if read == 0 {
-                return Err(self.closed_early());
-            }
-            if let Some(end) = buffer[..read].iter().position(|byte| *byte == b'\n') {
-                line.extend_from_slice(&buffer[..=end]);
-                if line.len() > MAX_OUTPUT {
-                    return Err(self.oversized());
-                }
-                return Ok(line);
-            }
-            line.extend_from_slice(&buffer[..read]);
-            if line.len() >= MAX_OUTPUT {
-                return Err(self.oversized());
-            }
+        let mut reader = BufReader::new(stream.take(MAX_OUTPUT as u64));
+        reader
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|error| self.transport_error("读取", &error))?;
+        if line.last() == Some(&b'\n') {
+            return Ok(line);
         }
+        if line.len() >= MAX_OUTPUT {
+            return Err(self.oversized());
+        }
+        Err(self.closed_early())
     }
 
     /// 连接失败的可读原因：缺 socket、缺权限与未监听是最常见的三种环境问题。
@@ -305,6 +303,38 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::UnixListener;
     use tokio::runtime::{Builder, Runtime};
+
+    #[test]
+    fn response_line_counts_lf_and_classifies_eof() {
+        runtime().block_on(async {
+            for (length, newline, expected) in [
+                (MAX_OUTPUT - 1, true, None),
+                (MAX_OUTPUT, true, Some(ErrorCode::ResourceExhausted)),
+                (
+                    MAX_OUTPUT - 1,
+                    false,
+                    Some(ErrorCode::ManagementUnavailable),
+                ),
+                (MAX_OUTPUT, false, Some(ErrorCode::ResourceExhausted)),
+            ] {
+                let (mut reader, mut writer) = UnixStream::pair().unwrap();
+                let send = tokio::spawn(async move {
+                    let mut bytes = vec![b'a'; length];
+                    if newline {
+                        bytes.push(b'\n');
+                    }
+                    let _ = writer.write_all(&bytes).await;
+                });
+                let result = BridgeLink::new("test.sock").read_line(&mut reader).await;
+                match expected {
+                    None => assert_eq!(result.unwrap().len(), MAX_OUTPUT),
+                    Some(code) => assert_eq!(result.unwrap_err().code, code),
+                }
+                drop(reader);
+                send.await.unwrap();
+            }
+        });
+    }
 
     /// 测试 socket 的进程内序列，避免同一测试进程内的临时文件重名。
     static TEST_SOCKETS: AtomicU64 = AtomicU64::new(0);
@@ -446,14 +476,23 @@ mod tests {
             let path = echo_request().await;
             let link = BridgeLink::new(&path);
             let key = IdempotencyKey::new("apiary-test-key-0001").expect("合法键");
-            let selected = link.call("management.submit_op", json!({"op": {}}), Some(key), Some("home"))
-                .await.expect("假桥必须应答");
+            let selected = link
+                .call(
+                    "management.submit_op",
+                    json!({"op": {}}),
+                    Some(key),
+                    Some("home"),
+                )
+                .await
+                .expect("假桥必须应答");
             assert_eq!(selected["upstreamId"], "home");
             assert_eq!(selected["v"], 1);
             assert!(selected["id"].is_string());
             assert_eq!(selected["idempotency_key"], "apiary-test-key-0001");
-            let plain = link.call("node.status", json!({}), None, None)
-                .await.expect("假桥必须应答");
+            let plain = link
+                .call("node.status", json!({}), None, None)
+                .await
+                .expect("假桥必须应答");
             assert!(plain.get("upstreamId").is_none());
             let _ = std::fs::remove_file(&path);
         });

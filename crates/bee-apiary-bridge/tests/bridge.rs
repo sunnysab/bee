@@ -129,11 +129,11 @@ fn signing_and_key_permissions_preserve_the_existing_contract() {
     );
     let frame = key
         .sign(
-            &Challenge::new([0x11; 32], [0x22; 32]),
+            &Challenge::new([0x11; 6], [0x22; 32]),
             br#"{"v":1,"id":"check-1","method":"node.status","params":{}}"#,
         )
         .unwrap();
-    assert!(frame.starts_with(b"b2b4d5c4dc2808a1b57e7d499459ba4fbd496788c9a8e4ad61307947c8b915dd9967411b126c13455c19b94eba4875bb888986afd56f43b885e09495a53f2507 "));
+    assert!(frame.starts_with(b"31b11601fe54202e7e366a81208b3ac1694dd4a9ee37be350a60fd88613cb63bb238e242a36374f1671153a553562782d9603ca25c950dee08c3418fe244a203 "));
     assert!(matches!(
         key::load(&dir.0.join("missing")),
         KeyState::Missing

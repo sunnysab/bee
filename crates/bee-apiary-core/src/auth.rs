@@ -1,8 +1,8 @@
 //! admin socket 的挑战与签名帧。
 //!
-//! 服务端发一行挑战 `{"v":1,"network":"…","nonce":"…"}`，网络与 nonce 各 32 字节
+//! 服务端发一行挑战 `{"v":1,"network":"…","nonce":"…"}`，网络 6 字节、nonce 32 字节
 //! 十六进制。客户端对
-//! `"bee-admin-request-v1\0" || network[32] || nonce[32] || SHA-256(request_bytes)[32]`
+//! `"bee-admin-request-v1\0" || network[6] || nonce[32] || SHA-256(request_bytes)[32]`
 //! 签名（摘要不含末尾换行），再发
 //! `hex(signature[64]) + " " + 原始 JSON + "\n"`。
 //!
@@ -23,8 +23,8 @@ pub const SIGNATURE_HEX: usize = 128;
 /// 帧前缀：128 个十六进制字符加一个空格。
 pub const FRAME_PREFIX: usize = SIGNATURE_HEX + 1;
 
-/// 签名输入的固定长度：21 字节域 + 32 network + 32 nonce + 32 摘要。
-pub const INPUT_LEN: usize = DOMAIN.len() + 32 + 32 + 32;
+/// 签名输入的固定长度：21 字节域 + 6 字节 network + 32 字节 nonce + 32 字节摘要。
+pub const INPUT_LEN: usize = DOMAIN.len() + 6 + 32 + 32;
 
 /// 服务端挑战。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,8 +32,8 @@ pub const INPUT_LEN: usize = DOMAIN.len() + 32 + 32 + 32;
 pub struct Challenge {
     /// 挑战版本。
     pub v: u8,
-    /// 网络标识，32 字节小写十六进制。
-    pub network: Hex<32>,
+    /// 网络标识，6 字节小写十六进制。
+    pub network: Hex<6>,
     /// 本次连接的 CSPRNG nonce，32 字节小写十六进制。
     pub nonce: Hex<32>,
 }
@@ -43,7 +43,7 @@ pub const CHALLENGE_VERSION: u8 = 1;
 
 impl Challenge {
     /// 构造版本 1 挑战。
-    pub fn new(network: [u8; 32], nonce: [u8; 32]) -> Self {
+    pub fn new(network: [u8; 6], nonce: [u8; 32]) -> Self {
         Self {
             v: CHALLENGE_VERSION,
             network: Hex::new(network),
@@ -87,7 +87,7 @@ impl Challenge {
 }
 
 /// 签名输入：域前缀、network、nonce 与 `SHA-256(request)`，逐字节按协议拼接。
-pub fn admin_input(network: &[u8; 32], nonce: &[u8; 32], request: &[u8]) -> [u8; INPUT_LEN] {
+pub fn admin_input(network: &[u8; 6], nonce: &[u8; 32], request: &[u8]) -> [u8; INPUT_LEN] {
     let mut input = [0u8; INPUT_LEN];
     let mut cursor = 0;
     for part in [

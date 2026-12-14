@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
 
@@ -319,31 +319,25 @@ async fn response_line(stream: &mut UnixStream) -> Result<Vec<u8>, Error> {
 /// 前关闭了连接，按上游不可用处理。
 async fn read_line(stream: &mut UnixStream, limit: usize) -> Result<Vec<u8>, Error> {
     let mut line = Vec::new();
-    let mut buffer = [0u8; 4096];
-    loop {
-        let read = stream.read(&mut buffer).await.map_err(|error| {
+    let read = BufReader::new(stream)
+        .take(limit as u64)
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|error| {
             Error::rejected(
                 ErrorCode::ManagementUnavailable,
                 format!("bee socket read failed: {:?}", error.kind()),
             )
         })?;
-        if read == 0 {
-            return Err(Error::rejected(
-                ErrorCode::ManagementUnavailable,
-                "bee closed the connection before replying",
-            ));
-        }
-        if let Some(end) = buffer[..read].iter().position(|byte| *byte == b'\n') {
-            line.extend_from_slice(&buffer[..=end]);
-            if line.len() > limit {
-                return Err(unreadable("bee sent an oversized frame"));
-            }
-            return Ok(line);
-        }
-        line.extend_from_slice(&buffer[..read]);
-        if line.len() >= limit {
-            return Err(unreadable("bee sent an oversized frame"));
-        }
+    if line.last() == Some(&b'\n') {
+        Ok(line)
+    } else if read == limit {
+        Err(unreadable("bee sent an oversized frame"))
+    } else {
+        Err(Error::rejected(
+            ErrorCode::ManagementUnavailable,
+            "bee closed the connection before replying",
+        ))
     }
 }
 
@@ -382,6 +376,30 @@ mod tests {
         io::{AsyncBufReadExt, BufReader},
         net::UnixListener,
     };
+
+    #[tokio::test]
+    async fn read_line_keeps_lf_in_limit_and_distinguishes_eof() {
+        for (input, expected) in [
+            (&b"abc\n"[..], Ok(&b"abc\n"[..])),
+            (&b"abcd\n"[..], Err("bee sent an oversized frame")),
+            (
+                &b"abc"[..],
+                Err("bee closed the connection before replying"),
+            ),
+            (&b"abcd"[..], Err("bee sent an oversized frame")),
+        ] {
+            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(input).await.unwrap();
+            drop(writer);
+            match expected {
+                Ok(line) => assert_eq!(read_line(&mut reader, 4).await.unwrap(), line),
+                Err(message) => assert_eq!(
+                    read_line(&mut reader, 4).await.unwrap_err().message(),
+                    message
+                ),
+            }
+        }
+    }
 
     #[tokio::test]
     async fn member_network_is_verified_cached_and_mismatches_are_rejected() {

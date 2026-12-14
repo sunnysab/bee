@@ -912,14 +912,14 @@ def pair_stun_checks(failures):
         if pair_isolation_verdict(record, child, parent)['ok']:
             failures.append(f'an Actor record with {what} was accepted')
 
-    cfg = pair_cfg('1' * 64, '2' * 64)
-    if json.loads(cfg) != {'peer_public_key_hex': '1' * 64, 'network_id_hex': '2' * 64}:
+    cfg = pair_cfg('1' * 64, '2' * 12)
+    if json.loads(cfg) != {'peer_public_key_hex': '1' * 64, 'network_id_hex': '2' * 12}:
         failures.append(f'the Actor configuration document is {cfg!r}')
     if len(cfg) > PAIR_CFG_MAX:
         failures.append('the Actor configuration exceeds its stdin bound')
     network_id = pair_network_id()
     if len(network_id) != PAIR_NETWORK_ID_HEX or not pair_hex(network_id, PAIR_NETWORK_ID_HEX):
-        failures.append(f'the issued network id {network_id!r} is not 64 lowercase hex')
+        failures.append(f'the issued network id {network_id!r} is not 12 lowercase hex')
     if pair_network_id() == network_id:
         failures.append('two cells would share one network id')
 

@@ -467,63 +467,13 @@ fn failure(id: Id, error: &Error) -> Response {
     Response::error(Some(id), error.code(), error.message().to_owned())
 }
 
-/// 标准 alphabet 的 base64 解码，含 `=` 填充。
-///
-/// 桥只需要解 `management.prepare_op` 产出的标准 base64；这里手写实现是为了不引入
-/// 新依赖，也不接受 URL-safe alphabet 或缺失填充的变体——只接受一种写法，与
-/// `management_rpc::signing_input_base64` 的输出一一对应。
+/// 只接受非空的标准 alphabet 和规范填充。
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(4) || bytes.is_empty() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    if text.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for (index, group) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let last = index == bytes.len() / 4 - 1;
-        let mut values = [0u8; 4];
-        let mut padding = 0usize;
-        for (slot, byte) in values.iter_mut().zip(group) {
-            match byte {
-                b'=' if padding == 0 || padding == 1 => {
-                    // `=` 只允许出现在最后一组的末尾，且最多两个。
-                    if !last {
-                        return None;
-                    }
-                    padding += 1;
-                    *slot = 0;
-                }
-                b'=' => return None,
-                byte if padding > 0 => {
-                    let _ = byte;
-                    // 填充之后不能再有数据字符。
-                    return None;
-                }
-                byte => {
-                    *slot = ALPHABET.iter().position(|candidate| candidate == byte)? as u8;
-                }
-            }
-        }
-        let triple = (u32::from(values[0]) << 18)
-            | (u32::from(values[1]) << 12)
-            | (u32::from(values[2]) << 6)
-            | u32::from(values[3]);
-        out.push((triple >> 16) as u8);
-        if padding < 2 {
-            out.push((triple >> 8) as u8);
-        }
-        if padding < 1 {
-            out.push(triple as u8);
-        }
-        // 填充后的低位必须为零，拒绝非规范编码。
-        if padding == 2 && triple & 0xffff != 0 {
-            return None;
-        }
-        if padding == 1 && triple & 0xff != 0 {
-            return None;
-        }
-    }
-    Some(out)
+    STANDARD.decode(text).ok()
 }
 
 #[cfg(test)]
@@ -531,6 +481,22 @@ mod registry_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn base64_preserves_canonical_forms() {
+        for (text, bytes) in [
+            ("Zg==", &b"f"[..]),
+            ("Zm8=", &b"fo"[..]),
+            ("+/8=", &[251, 255][..]),
+        ] {
+            assert_eq!(base64_decode(text).as_deref(), Some(bytes));
+        }
+        for text in [
+            "", "Zg", "Zg=", "Zg===", "Zh==", "Zm9=", "Zg==\n", "-_8=", "=AAA",
+        ] {
+            assert!(base64_decode(text).is_none(), "{text:?}");
+        }
+    }
 
     struct TestBee {
         calls: AtomicUsize,
@@ -637,7 +603,7 @@ mod registry_tests {
         Network {
             instance: instance.into(),
             name: instance.into(),
-            network: "01".repeat(32),
+            network: "01".repeat(6),
             member_config: "/tmp/member.toml".into(),
             enabled: true,
             signer_file: None,
@@ -708,7 +674,7 @@ mod registry_tests {
         let issuer = Identity::generate().unwrap();
         let ticket = Ticket::sign(
             TicketClaims {
-                network: [1; 32],
+                network: [1; 6],
                 subject: issuer.public(),
                 revision: 1,
                 not_before: 1,
@@ -757,7 +723,7 @@ mod registry_tests {
                         return;
                     }
                     let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-                    let response = json!({"v": 1, "id": request["id"], "result": {"network_id": "01".repeat(32), "marker": "home"}});
+                    let response = json!({"v": 1, "id": request["id"], "result": {"network_id": "01".repeat(6), "marker": "home"}});
                     write
                         .write_all(format!("{response}\n").as_bytes())
                         .await
@@ -906,7 +872,7 @@ mod registry_tests {
         assert!(state.ready());
         let mut op = Op {
             claims: Claims {
-                network: [1; 32],
+                network: [1; 6],
                 epoch: 1,
                 author_seq: 1,
                 issued: 1,
@@ -926,7 +892,7 @@ mod registry_tests {
         op.signature = *Hex::<64>::from_hex(signed["signature"].as_str().unwrap())
             .unwrap()
             .bytes();
-        assert!(op.verify([1; 32], 1, 1).is_ok());
+        assert!(op.verify([1; 6], 1, 1).is_ok());
         let mismatched = NetworkSigner {
             key: state.require().unwrap(),
             network: &item.network,
@@ -934,7 +900,7 @@ mod registry_tests {
         assert!(
             key::Signer::sign(
                 &mismatched,
-                &bee_apiary_core::auth::Challenge::new([2; 32], [0; 32]),
+                &bee_apiary_core::auth::Challenge::new([2; 6], [0; 32]),
                 b"{}"
             )
             .is_err()
@@ -979,7 +945,7 @@ mod registry_tests {
                 item.clone(),
                 Network {
                     instance: "work".into(),
-                    network: "02".repeat(32),
+                    network: "02".repeat(6),
                     ..item.clone()
                 },
             ],
