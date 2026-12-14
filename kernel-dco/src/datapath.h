@@ -14,6 +14,7 @@ struct bee_dco_hdr {
 
 struct bee_dco_stats {
 	atomic64_t tx_packets;
+	atomic64_t tx_lease_expired;
 	atomic64_t tx_encapsulated;
 	atomic64_t tx_no_route;
 	atomic64_t tx_errors;

@@ -5,6 +5,7 @@
 
 #include "datapath.h"
 #include "netlink.h"
+#include "lease.h"
 
 struct bee_dco_stats bee_stats;
 
@@ -16,6 +17,10 @@ netdev_tx_t bee_xmit(struct sk_buff *skb, struct net_device *dev)
 	unsigned int len = skb->len;
 
 	atomic64_inc(&bee_stats.tx_packets);
+	if (bee_lease_expired()) {
+		atomic64_inc(&bee_stats.tx_lease_expired);
+		goto out;
+	}
 	ip = skb_header_pointer(skb, 0, sizeof(ipbuf), &ipbuf);
 	if (skb->protocol != htons(ETH_P_IP) || !ip || ip->version != 4 ||
 	    !bee_route_lookup(ntohl(ip->daddr), &peer_id)) {
@@ -46,6 +51,10 @@ int bee_dco_deencapsulate(struct sk_buff *skb)
 	unsigned int len;
 	int err;
 
+	if (bee_lease_expired()) {
+		kfree_skb(skb);
+		return -EACCES;
+	}
 	if (!pskb_may_pull(skb, sizeof(*hdr))) {
 		err = -EINVAL;
 		goto error;

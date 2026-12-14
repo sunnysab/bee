@@ -9,12 +9,15 @@
 #include "datapath.h"
 #include "netlink.h"
 #include "socket.h"
+#include "lease.h"
 
 /* 扩展编号保留既有 Netlink 接口的编号。 */
 enum {
 	BEE_DCO_CMD_SELFTEST_RX = BEE_DCO_CMD_STATE_GET + 1,
 	BEE_DCO_CMD_SOCKET_SET,
 	BEE_DCO_CMD_SOCKET_CLEAR,
+	BEE_DCO_CMD_LEASE_SET,
+	BEE_DCO_CMD_LEASE_GET,
 };
 enum {
 	BEE_DCO_A_PAYLOAD = BEE_DCO_A_MAX + 1,
@@ -23,7 +26,12 @@ enum {
 	BEE_DCO_A_RX_NO_PEER,
 	BEE_DCO_A_RX_ERRORS,
 	BEE_DCO_A_SOCKET_FD,
-	BEE_DCO_A_EXT_MAX = BEE_DCO_A_SOCKET_FD,
+	BEE_DCO_A_LEASE_SECONDS,
+	BEE_DCO_A_LEASE_ACTIVE,
+	BEE_DCO_A_LEASE_REMAINING_MS,
+	BEE_DCO_A_LEASE_EXPIRATIONS,
+	BEE_DCO_A_TX_LEASE_EXPIRED,
+	BEE_DCO_A_EXT_MAX = BEE_DCO_A_TX_LEASE_EXPIRED,
 };
 
 struct bee_peer {
@@ -61,6 +69,7 @@ static const struct nla_policy prefix_policy[BEE_DCO_PREFIX_A_MAX + 1] = {
 static const struct nla_policy bee_policy[BEE_DCO_A_EXT_MAX + 1] = {
 	[BEE_DCO_A_PAYLOAD] = { .type = NLA_BINARY },
 	[BEE_DCO_A_SOCKET_FD] = { .type = NLA_U32 },
+	[BEE_DCO_A_LEASE_SECONDS] = NLA_POLICY_RANGE(NLA_U32, 1, 60),
 	[BEE_DCO_A_FEATURES] = { .type = NLA_U32 },
 	[BEE_DCO_A_PEER_ID] = { .type = NLA_U32 },
 	[BEE_DCO_A_PEER_PUBKEY] = NLA_POLICY_EXACT_LEN(32),
@@ -324,13 +333,15 @@ static int bee_state_get(struct sk_buff *skb, struct genl_info *info)
 		route_count++;
 	mutex_unlock(&config_lock);
 	reply = genlmsg_new(2 * nla_total_size(sizeof(u32)) +
-			    9 * nla_total_size_64bit(sizeof(u64)), GFP_KERNEL);
+			    10 * nla_total_size_64bit(sizeof(u64)), GFP_KERNEL);
 	if (!reply)
 		return -ENOMEM;
 	hdr = genlmsg_put_reply(reply, info, &bee_dco_family, 0,
 				BEE_DCO_CMD_STATE_GET);
 	if (!hdr || nla_put_u32(reply, BEE_DCO_A_PEER_COUNT, peer_count) ||
 	    nla_put_u32(reply, BEE_DCO_A_ROUTE_COUNT, route_count) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_LEASE_EXPIRED,
+			      atomic64_read(&bee_stats.tx_lease_expired), BEE_DCO_A_PAD) ||
 	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_PACKETS,
 			      atomic64_read(&bee_stats.tx_packets), BEE_DCO_A_PAD) ||
 	    nla_put_u64_64bit(reply, BEE_DCO_A_TX_ENCAPSULATED,
@@ -385,23 +396,80 @@ static int bee_socket_clear(struct sk_buff *skb, struct genl_info *info)
 	return bee_dco_socket_clear();
 }
 
+static int bee_lease_set_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	if (!info->attrs[BEE_DCO_A_LEASE_SECONDS])
+		return -EINVAL;
+	bee_lease_set(nla_get_u32(info->attrs[BEE_DCO_A_LEASE_SECONDS]));
+	return 0;
+}
+
+static int bee_lease_get_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	struct bee_dco_lease_snapshot snapshot;
+	struct sk_buff *reply;
+	void *hdr;
+
+	bee_lease_get(&snapshot);
+	reply = genlmsg_new(3 * nla_total_size(sizeof(u32)) +
+			    nla_total_size_64bit(sizeof(u64)), GFP_KERNEL);
+	if (!reply)
+		return -ENOMEM;
+	hdr = genlmsg_put_reply(reply, info, &bee_dco_family, 0,
+				BEE_DCO_CMD_LEASE_GET);
+	if (!hdr || nla_put_u8(reply, BEE_DCO_A_LEASE_ACTIVE, snapshot.active) ||
+	    nla_put_u32(reply, BEE_DCO_A_LEASE_SECONDS, snapshot.seconds) ||
+	    nla_put_u32(reply, BEE_DCO_A_LEASE_REMAINING_MS, snapshot.remaining_ms) ||
+	    nla_put_u64_64bit(reply, BEE_DCO_A_LEASE_EXPIRATIONS,
+			      snapshot.expirations, BEE_DCO_A_PAD)) {
+		nlmsg_free(reply);
+		return -EMSGSIZE;
+	}
+	genlmsg_end(reply, hdr);
+	return genlmsg_reply(reply, info);
+}
+
+/* 只有成功的配置命令续约，查询和测试命令不会延长租约。 */
+static int bee_config_cmd(struct sk_buff *skb, struct genl_info *info)
+{
+	int err;
+
+	switch (info->genlhdr->cmd) {
+	case BEE_DCO_CMD_PEER_ADD: err = bee_peer_add(skb, info); break;
+	case BEE_DCO_CMD_PEER_DEL: err = bee_peer_del(skb, info); break;
+	case BEE_DCO_CMD_PEER_SET_ENDPOINT:
+	case BEE_DCO_CMD_PEER_ENABLE: err = bee_peer_update(skb, info); break;
+	case BEE_DCO_CMD_ROUTE_ADD:
+	case BEE_DCO_CMD_ROUTE_DEL: err = bee_route_change(skb, info); break;
+	case BEE_DCO_CMD_SOCKET_SET: err = bee_socket_set(skb, info); break;
+	case BEE_DCO_CMD_SOCKET_CLEAR: err = bee_socket_clear(skb, info); break;
+	default: return -EINVAL;
+	}
+	if (!err)
+		bee_lease_renew();
+	return err;
+}
+
 static const struct genl_small_ops bee_dco_ops[] = {
-	{ .cmd = BEE_DCO_CMD_SOCKET_SET, .doit = bee_socket_set,
+	{ .cmd = BEE_DCO_CMD_LEASE_SET, .doit = bee_lease_set_cmd,
 	  .flags = GENL_ADMIN_PERM },
-	{ .cmd = BEE_DCO_CMD_SOCKET_CLEAR, .doit = bee_socket_clear,
+	{ .cmd = BEE_DCO_CMD_LEASE_GET, .doit = bee_lease_get_cmd },
+	{ .cmd = BEE_DCO_CMD_SOCKET_SET, .doit = bee_config_cmd,
+	  .flags = GENL_ADMIN_PERM },
+	{ .cmd = BEE_DCO_CMD_SOCKET_CLEAR, .doit = bee_config_cmd,
 	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_CAPS_GET, .doit = bee_caps_get },
-	{ .cmd = BEE_DCO_CMD_PEER_ADD, .doit = bee_peer_add,
+	{ .cmd = BEE_DCO_CMD_PEER_ADD, .doit = bee_config_cmd,
 	  .flags = GENL_ADMIN_PERM },
-	{ .cmd = BEE_DCO_CMD_PEER_DEL, .doit = bee_peer_del,
+	{ .cmd = BEE_DCO_CMD_PEER_DEL, .doit = bee_config_cmd,
 	  .flags = GENL_ADMIN_PERM },
-	{ .cmd = BEE_DCO_CMD_PEER_SET_ENDPOINT, .doit = bee_peer_update,
+	{ .cmd = BEE_DCO_CMD_PEER_SET_ENDPOINT, .doit = bee_config_cmd,
 	  .flags = GENL_ADMIN_PERM },
-	{ .cmd = BEE_DCO_CMD_ROUTE_ADD, .doit = bee_route_change,
+	{ .cmd = BEE_DCO_CMD_ROUTE_ADD, .doit = bee_config_cmd,
 	  .flags = GENL_ADMIN_PERM },
-	{ .cmd = BEE_DCO_CMD_ROUTE_DEL, .doit = bee_route_change,
+	{ .cmd = BEE_DCO_CMD_ROUTE_DEL, .doit = bee_config_cmd,
 	  .flags = GENL_ADMIN_PERM },
-	{ .cmd = BEE_DCO_CMD_PEER_ENABLE, .doit = bee_peer_update,
+	{ .cmd = BEE_DCO_CMD_PEER_ENABLE, .doit = bee_config_cmd,
 	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_STATE_GET, .doit = bee_state_get },
 	{ .cmd = BEE_DCO_CMD_SELFTEST_RX, .doit = bee_selftest_rx,
