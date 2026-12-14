@@ -572,7 +572,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod epoch_rotation_tests {
     use super::*;
 

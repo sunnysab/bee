@@ -46,6 +46,7 @@ const RETRY_MS: u64 = 500;
 const FRAME_BUDGET: u16 = DATA_FRAME_MIN as u16;
 
 mod dynamic;
+#[cfg(target_os = "linux")]
 pub(crate) use dynamic::DYNAMIC_SESSION_LIMIT;
 use dynamic::DynamicLink;
 #[cfg(target_os = "linux")]
