@@ -78,6 +78,12 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         "admin" => admin::dispatch(&args[1..]),
         #[cfg(any(target_os = "linux", feature = "test-harness"))]
         "tools" => tools::dispatch(leaf, command.tail),
+        #[cfg(windows)]
+        _ => {
+            eprintln!("COMMAND_UNSUPPORTED_ON_WINDOWS");
+            ExitCode::from(2)
+        }
+        #[cfg(not(windows))]
         _ => unreachable!("leaf without a command domain"),
     }
 }
