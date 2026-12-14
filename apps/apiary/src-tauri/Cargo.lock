@@ -416,6 +416,7 @@ name = "bee-core"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "bee-dataplane",
  "bee-wire",
  "blake3",
  "chacha20poly1305",
@@ -429,6 +430,10 @@ dependencies = [
  "thiserror 2.0.21",
  "zeroize",
 ]
+
+[[package]]
+name = "bee-dataplane"
+version = "0.1.0"
 
 [[package]]
 name = "bee-interface"
@@ -483,6 +488,9 @@ dependencies = [
 [[package]]
 name = "bee-wire"
 version = "0.1.0"
+dependencies = [
+ "bee-dataplane",
+]
 
 [[package]]
 name = "bit-set"

@@ -4,6 +4,7 @@
 #include <linux/workqueue.h>
 
 #include "lease.h"
+#include "socket.h"
 
 struct bee_dco_lease {
 	unsigned long expires;
@@ -37,6 +38,7 @@ static void lease_work_fn(struct work_struct *work)
 	if (!stopping)
 		schedule_delayed_work(&lease_work, HZ);
 	spin_unlock_bh(&lease_lock);
+	bee_dco_expire_offload();
 }
 
 void bee_lease_set(u32 seconds)

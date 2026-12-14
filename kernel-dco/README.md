@@ -1,10 +1,12 @@
 # Bee DCO 内核模块
 
-`bee_dco.ko` 是独立构建的 Linux 树外实验模块，在初始网络命名空间创建三层虚拟网卡 `bee0`，使用 Generic Netlink family `bee_dco` 配置 peer 和路由。它尚未接入 Bee 控制面，也没有认证、加密或真实发送路径，不能用于 VPN 通信。接收路径使用的帧格式仅供隔离环境验证，任何能向 UDP socket 发包的主体都能伪造数据。
+`bee_dco.ko` 是 Linux 树外实验模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 UDP socket 上中继 Bee DATA，或作为一个 IPv4 对端的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
+
+`bee-node` 仍使用用户态后端。模块没有接入节点的成员、路径策略、包 ACL 和撤销通知。实验控制程序负责授权，限在自有隔离 QEMU 客体中使用。旧的 `BEED` 明文路径不提供认证，不能用于 VPN 通信。
 
 ## 编译
 
-需要 GNU Make、kmod、与目标内核匹配的工具链和内核构建目录。目标内核需启用网络、模块和模块卸载。其他内核版本可能需要调整内部 API。
+从完整仓库构建，需要 GNU Make、kmod、目标内核构建目录和与该内核 Rust 元数据匹配的编译器。内核需启用 `CONFIG_RUST`、`CONFIG_KEYS`、`CONFIG_NET_UDP_TUNNEL`、`CONFIG_CRYPTO_LIB_SHA256`、模块和模块卸载，并提供 `hmac_sha256_preparekey`、`chacha20poly1305_encrypt_sg_inplace` 和 `chacha20poly1305_decrypt_sg_inplace`。不同发行版构建的同版本 `rustc` 也可能触发 `E0514`。签名强制策略要求客体信任模块签名。
 
 ```sh
 cd kernel-dco
@@ -12,9 +14,50 @@ make KDIR=/path/to/guest/kernel/build W=1
 modinfo ./bee_dco.ko
 ```
 
-默认 `KDIR` 是当前运行内核的构建目录。模块应只在拥有独立内核的可销毁虚拟机中加载；容器和网络命名空间无法隔离内核故障。
+默认 `KDIR` 是当前运行内核的构建目录。只在自有 QEMU 客体加载和测试模块，容器和网络命名空间共享宿主内核。
 
-## 共享 UDP socket
+## Bee DATA 中继
+
+使用 Generic Netlink family `bee_dco`，版本为 1。配置命令要求管理员权限。`CAPS_GET` 返回的 `FEATURES` 位掩码中，`0x02` 表示支持 `RELAY_SET`。缺少该能力时保留用户态后端，禁止改用 `SOCKET_SET` 发送真实 DATA。
+
+1. 在客体中绑定专用 IPv4 UDP socket，使用 `LEASE_SET` 设置有效租约。控制程序只为已验证来源地址、路径、方向密钥和有效期的全新路径签发授权，租约不得超过授权剩余期限。
+2. 在调用进程可写且归其所有的密钥环中创建专用 `logon` 密钥，描述以 `bee:relay:` 开头。载荷是按入向标签严格递增排列的记录，每条 166 字节，无填充。双向中继分别安装两条记录。
+3. 发送 `RELAY_SET`（15），携带 `SOCKET_FD`（21）和 `KEY_SERIAL`（30），属性均为本机字节序 `u32`。命令一次性绑定整个表，活动期间重复绑定返回 `EBUSY`。此表独立于明文路径的 peer、路由和 `KEY_INSTALL`。
+4. 停止或撤销时发送 `SOCKET_CLEAR`（11）。命令停用绑定，等待网络读者退出，撤销专用密钥并清除内存。该密钥只用于一次绑定。更换路径或密钥时使用新的认证上下文；禁止用新序列号重新导入旧上下文来重置窗口。控制程序不能同时在用户态处理已交给内核的 DATA。
+
+记录内整数均为网络字节序：
+
+| 偏移 | 字段 | 长度（字节） |
+| --- | --- | --- |
+| 0 | 来源 IPv4、目标 IPv4 | 4 + 4 |
+| 8 | 来源端口、目标端口 | 2 + 2 |
+| 12 | 入向标签、出向标签、含 HopAuth 的帧预算（1200–1472） | 2 + 2 + 2 |
+| 18 | `SessionScope::bytes()`、路径 ID、非零代次 | 32 + 16 + 4 |
+| 70 | 入向 epoch、出向 epoch | 16 + 16 |
+| 102 | 入向 HopAuth 密钥、出向 HopAuth 密钥 | 32 + 32 |
+
+绑定期间内核独占 `0x11`、`0x12` 前缀，其他数据报交给用户态。此 socket 不能复用可能与 DATA 前缀冲突的 STUN 事务。内核按入向标签查表，校验来源、帧预算、TTL 和认证码。每条记录有独立的 2048 位窗口，认证后在锁内复查授权并提交计数器。只有成功提交的包才会发往下一跳，TTL 减一，标签和 HopAuth 更新。`bee0` 统计隧道发送，接收端还需核对标签、认证码和解密结果。
+
+租约过期或密钥撤销后，新的认证提交被拒绝，已提交的发送可以完成。后台任务清除过期授权，续约不会恢复旧表。socket 继续接收控制报文并丢弃 DATA，直到显式解绑。控制程序退出不会自动解绑，卸载前仍需 `SOCKET_CLEAR`。
+
+## Bee DATA 端点
+
+`FEATURES` 的 `0x04` 表示支持 `ENDPOINT_SET`（16）。先在客体中启用 `bee0` 并配置内层地址和路由。命令使用与 `RELAY_SET` 相同的 socket、租约和解绑规则，两种模式互斥。专用 `logon` 密钥描述以 `bee:endpoint:` 开头。载荷为 340 字节：前 166 字节使用中继记录格式，路径 ID 和代次表示入向路径，其后为以下网络字节序字段。
+
+| 偏移 | 字段 | 长度（字节） |
+| --- | --- | --- |
+| 166 | 内层本地 IPv4、远端 IPv4 | 4 + 4 |
+| 174 | 发起方和响应方节点 ID | 32 + 32 |
+| 238 | 端到端会话 epoch | 16 |
+| 254 | 本端发送方向（发起方 0，响应方 1）、发送 TTL | 1 + 1 |
+| 256 | 端到端接收、发送密钥 | 32 + 32 |
+| 320 | 出向路径 ID、出向代次 | 16 + 4 |
+
+只可安装从未收发数据的全新会话。内核从序号 0 开始分配，发送上限为 `2^32` 个序号，会话从安装起最多使用 3600 秒。安装程序必须保证同一方向的密钥只安装一次；模块无法识别用不同密钥环对象重复提交的同一密钥。解绑或过期后须重新协商，禁止切回持有旧密钥的用户态会话。
+
+端点只处理完整的 `0x11` DATA 帧。内层 IPv4 地址须与授权地址对一致，`bee0` 的 MTU 应不超过帧预算减 44 字节。接收端验证 HopAuth、AEAD 和内层地址后，在同一把锁下提交逐跳和端到端窗口。IPv6、Bee 分片重组、多对端和动态策略使用用户态后端。
+
+## 明文实验 socket
 
 Generic Netlink family 版本为 1，`SOCKET_SET` 命令号为 10，`SOCKET_CLEAR` 命令号为 11。`SOCKET_SET` 的 `SOCKET_FD` 属性号为 21，内容为本机字节序 `u32`。发送请求的进程必须持有这个 UDP socket 的文件描述符，命令需要管理员权限。一次只能接管一个初始网络命名空间中的 socket，且 socket 上不得已有封装处理器或 `sk_user_data`。
 
@@ -24,24 +67,25 @@ Generic Netlink family 版本为 1，`SOCKET_SET` 命令号为 10，`SOCKET_CLEA
 
 ## 控制面租约
 
-租约默认关闭；控制面需要先显式启用租约，控制面退出才会导致转发停止。`LEASE_SET` 命令号为 12，需要管理员权限；属性 `LEASE_SECONDS` 编号为 22，本机字节序 `u32`，取值为 1 至 60 秒。成功执行的 peer、route 和 socket 配置命令会按当前租约时长续约，查询和自测命令不会续约。控制面可以每秒发送 `LEASE_SET`，并设置为 3 秒。
+租约默认关闭，`RELAY_SET` 要求已启用且未过期的租约。`LEASE_SET` 命令号为 12，需要管理员权限；属性 `LEASE_SECONDS` 编号为 22，本机字节序 `u32`，取值为 1 至 60 秒。成功执行的 peer、route 和 socket 配置命令会按当前租约时长续约，查询和自测命令不会续约。
 
 `LEASE_GET` 命令号为 13，返回属性 `LEASE_SECONDS`（22，`u32`）、`LEASE_ACTIVE`（23，`u8`）、`LEASE_REMAINING_MS`（24，`u32`）和 `LEASE_EXPIRATIONS`（25，`u64`），多字节数值均为本机字节序。过期时 active 仍为 1，剩余时间为 0。`STATE_GET` 新增 `TX_LEASE_EXPIRED` 属性（26，`u64`），统计因租约过期而丢弃的发送包。
 
-租约过期后，发送路径丢弃数据包，接收路径丢弃带 `BEED` 前缀的报文；其他 UDP 报文仍交给用户态。socket、peer 和路由保留，成功续约后转发自动恢复。租约不提供认证或加密，无法替代真实的 Bee 安全协议。已有共享 socket 的模块引用仍须用 `SOCKET_CLEAR` 释放。
+明文实验模式下，租约过期后发送路径丢弃数据包，接收路径丢弃带 `BEED` 前缀的报文；其他 UDP 报文仍交给用户态。socket、peer 和路由保留，成功续约后明文转发自动恢复。
 
-## 客户机内验证
+## QEMU 客体内验证
 
-以下命令需要客户机 root 权限、Python 3、kmod 和 iproute2，且模块必须与客户机内核匹配。测试程序发送两次数据包并在两次之间发送控制报文，验证网卡抓包、UDP 投递和 socket 解绑。测试会卸载模块，应在新加载模块后执行：
+以下命令仅验证模块加载与卸载，需要客体 root 权限、kmod 和 iproute2。`udp_tunnel` 编入内核时可省略 `modprobe`。验证真实中继需要按上述格式安装授权，使用匹配的 Bee 端点发送密文并核对解密结果。`socket-test.py` 使用明文实验格式，不能验证真实中继。
 
 ```sh
 cd kernel-dco
+modprobe udp_tunnel
 insmod ./bee_dco.ko
-ip link set lo up
-ip link set dev bee0 up
-ip addr add 10.1.0.1/24 dev bee0
-python3 socket-test.py "$(genl ctrl get name bee_dco | awk '/ID:/ {print $2; exit}')"
+ip link show dev bee0
+genl ctrl get name bee_dco
+rmmod bee_dco
+test ! -e /sys/class/net/bee0
 dmesg | tail -n 30
 ```
 
-成功时输出 `CONTROL RECV OK`、`CLEAR RMMOD SOCKET OPEN OK`；内核日志应无异常堆栈或引用计数告警。如果测试中途失败且接管仍在，须先发送 `SOCKET_CLEAR` 才能卸载模块。
+检查 `bee0` 随模块创建和移除，内核日志应无异常堆栈或引用计数告警。

@@ -120,6 +120,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 name = "bee-core"
 version = "0.1.0"
 dependencies = [
+ "bee-dataplane",
  "bee-wire",
  "blake3",
  "chacha20poly1305 0.11.0",
@@ -132,6 +133,10 @@ dependencies = [
  "thiserror 2.0.21",
  "zeroize",
 ]
+
+[[package]]
+name = "bee-dataplane"
+version = "0.1.0"
 
 [[package]]
 name = "bee-node"
@@ -161,6 +166,9 @@ dependencies = [
 [[package]]
 name = "bee-wire"
 version = "0.1.0"
+dependencies = [
+ "bee-dataplane",
+]
 
 [[package]]
 name = "bitflags"

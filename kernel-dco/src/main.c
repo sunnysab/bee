@@ -7,7 +7,7 @@
 #include "netlink.h"
 #include "lease.h"
 
-static struct net_device *bee_dev;
+struct net_device *bee_dev;
 
 static int __init bee_dco_init(void)
 {

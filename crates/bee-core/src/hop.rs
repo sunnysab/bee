@@ -254,23 +254,28 @@ impl IngressAuth {
         wire: &[u8],
         checked: Option<&crate::session::CheckedFrame>,
     ) -> Result<usize> {
-        let len = self.preview_checked(wire, checked)?;
-        let counter = bee_wire::DataHeader::decode(&wire[..len])?.counter;
-        self.replay.commit(counter);
+        let (len, counter) = self.authenticate(wire, checked)?;
+        if !self.replay.commit(counter) {
+            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
+        }
         Ok(len)
     }
 
     /// Authenticate an unvalidated transport candidate without consuming this Label's replay.
     /// The caller must separately prove source reachability before normal DATA acceptance.
     pub fn preview(&self, wire: &[u8]) -> Result<usize> {
-        self.preview_checked(wire, None)
+        let (len, counter) = self.authenticate(wire, None)?;
+        if !self.replay.allows(counter) {
+            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
+        }
+        Ok(len)
     }
 
-    fn preview_checked(
+    fn authenticate(
         &self,
         wire: &[u8],
         checked: Option<&crate::session::CheckedFrame>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, u64)> {
         // 12B header + 16B E2E tag + 16B HopTag is the smallest HOP_AUTH frame.
         if !((MIN_LEN + HOP_TAG_LEN)..=u16::MAX as usize).contains(&wire.len()) {
             return Err(Error::Invalid("BAD_HOP_FRAME_LENGTH"));
@@ -287,10 +292,7 @@ impl IngressAuth {
             Some(result) => result?,
             None => self.key.verify(self.path, self.generation, frame, tag)?,
         }
-        if !self.replay.allows(header.counter) {
-            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
-        }
-        Ok(frame.len())
+        Ok((frame.len(), header.counter))
     }
 }
 

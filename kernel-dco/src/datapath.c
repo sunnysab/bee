@@ -20,6 +20,8 @@ netdev_tx_t bee_xmit(struct sk_buff *skb, struct net_device *dev)
 	unsigned int len = skb->len;
 
 	atomic64_inc(&bee_stats.tx_packets);
+	if (bee_dco_data_xmit(skb))
+		return NETDEV_TX_OK;
 	if (bee_lease_expired()) {
 		atomic64_inc(&bee_stats.tx_lease_expired);
 		goto out;
@@ -46,7 +48,7 @@ netdev_tx_t bee_xmit(struct sk_buff *skb, struct net_device *dev)
 	hdr->len = htons(len);
 	atomic64_inc(&bee_stats.tx_encapsulated);
 	atomic64_add(len, &bee_stats.tx_bytes);
-	if (bee_dco_udp_send(skb, dev, addr, port))
+	if (bee_dco_udp_send(skb, false, addr, port))
 		atomic64_inc(&bee_stats.tx_udp_errors);
 	else
 		atomic64_inc(&bee_stats.tx_udp_sent);

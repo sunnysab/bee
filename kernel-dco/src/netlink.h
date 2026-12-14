@@ -52,6 +52,8 @@ enum bee_dco_prefix_attr {
 
 /* 支持 peer 和 route 配置命令。 */
 #define BEE_DCO_FEATURE_CONFIG (1U << 0)
+#define BEE_DCO_FEATURE_RELAY (1U << 1)
+#define BEE_DCO_FEATURE_ENDPOINT (1U << 2)
 
 extern struct genl_family bee_dco_family;
 void bee_dco_config_free(void);

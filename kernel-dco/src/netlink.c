@@ -22,6 +22,8 @@ enum {
 	BEE_DCO_CMD_LEASE_SET,
 	BEE_DCO_CMD_LEASE_GET,
 	BEE_DCO_CMD_KEY_INSTALL,
+	BEE_DCO_CMD_RELAY_SET,
+	BEE_DCO_CMD_ENDPOINT_SET,
 };
 enum {
 	BEE_DCO_A_PAYLOAD = BEE_DCO_A_MAX + 1,
@@ -202,7 +204,8 @@ static int bee_caps_get(struct sk_buff *skb, struct genl_info *info)
 	hdr = genlmsg_put_reply(reply, info, &bee_dco_family, 0,
 				BEE_DCO_CMD_CAPS_GET);
 	if (!hdr || nla_put_u32(reply, BEE_DCO_A_FEATURES,
-				BEE_DCO_FEATURE_CONFIG)) {
+				BEE_DCO_FEATURE_CONFIG | BEE_DCO_FEATURE_RELAY |
+				BEE_DCO_FEATURE_ENDPOINT)) {
 		nlmsg_free(reply);
 		return -EMSGSIZE;
 	}
@@ -543,9 +546,16 @@ void bee_dco_config_free(void)
 
 static int bee_socket_set(struct sk_buff *skb, struct genl_info *info)
 {
+	struct nlattr *serial = info->attrs[BEE_DCO_A_KEY_SERIAL];
+
 	if (!info->attrs[BEE_DCO_A_SOCKET_FD])
 		return -EINVAL;
-	return bee_dco_socket_set(nla_get_u32(info->attrs[BEE_DCO_A_SOCKET_FD]));
+	if (!!serial != (info->genlhdr->cmd != BEE_DCO_CMD_SOCKET_SET) ||
+	    (serial && !nla_get_u32(serial)))
+		return -EINVAL;
+	return bee_dco_socket_set(nla_get_u32(info->attrs[BEE_DCO_A_SOCKET_FD]),
+				  serial ? nla_get_u32(serial) : 0,
+				  info->genlhdr->cmd == BEE_DCO_CMD_ENDPOINT_SET);
 }
 
 static int bee_socket_clear(struct sk_buff *skb, struct genl_info *info)
@@ -601,6 +611,8 @@ static int bee_config_cmd(struct sk_buff *skb, struct genl_info *info)
 	case BEE_DCO_CMD_KEY_INSTALL:
 		err = bee_key_install(skb, info);
 		break;
+	case BEE_DCO_CMD_ENDPOINT_SET:
+	case BEE_DCO_CMD_RELAY_SET:
 	case BEE_DCO_CMD_SOCKET_SET: err = bee_socket_set(skb, info); break;
 	case BEE_DCO_CMD_SOCKET_CLEAR: err = bee_socket_clear(skb, info); break;
 	default: return -EINVAL;
@@ -611,6 +623,10 @@ static int bee_config_cmd(struct sk_buff *skb, struct genl_info *info)
 }
 
 static const struct genl_small_ops bee_dco_ops[] = {
+	{ .cmd = BEE_DCO_CMD_ENDPOINT_SET, .doit = bee_config_cmd,
+	  .flags = GENL_ADMIN_PERM },
+	{ .cmd = BEE_DCO_CMD_RELAY_SET, .doit = bee_config_cmd,
+	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_KEY_INSTALL, .doit = bee_config_cmd,
 	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_LEASE_SET, .doit = bee_lease_set_cmd,

@@ -11,7 +11,7 @@ pub const MAX_PACKET_LEN: usize = 65535;
 /// Bounded fragment count per group.
 pub const MAX_FRAGMENTS: usize = 64;
 /// Complete DATA prefix byte of an encrypted fragment; `0x11` stays a whole packet.
-pub const DATA_PREFIX: u8 = 0x12;
+pub use bee_dataplane::FRAGMENT_PREFIX as DATA_PREFIX;
 /// IPv4 allows 20B inner packets, IPv6 40B; anything shorter is not an IP packet.
 const MIN_TOTAL: u16 = 20;
 

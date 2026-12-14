@@ -350,7 +350,13 @@ impl Labels {
         if b.state != State::Pending {
             return Err(Error::Invalid("BAD_STATE"));
         }
-        slot.auth = Some(IngressAuth::new(label, b.path, b.generation, key, 2048)?);
+        slot.auth = Some(IngressAuth::new(
+            label,
+            b.path,
+            b.generation,
+            key,
+            bee_dataplane::replay::HOP_WINDOW_BITS,
+        )?);
         Ok(())
     }
 

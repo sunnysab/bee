@@ -13,7 +13,9 @@
 #include <net/udp_tunnel.h>
 
 #include "datapath.h"
+#include "device.h"
 #include "netlink.h"
+#include "offload.h"
 #include "socket.h"
 
 #define BEE_UDP_ENCAP_TYPE 255
@@ -21,10 +23,22 @@
 
 static DEFINE_MUTEX(bee_socket_lock);
 static struct socket __rcu *bee_socket;
+static struct bee_offload __rcu *bee_active_offload;
 static bool bee_mc_loop;
+static int bee_dco_encap_rcv(struct sock *sk, struct sk_buff *skb);
+
+static int bee_offload_rcv(struct sock *sk, struct sk_buff *skb)
+{
+	int result;
+
+	rcu_read_lock_bh();
+	result = bee_offload_receive(rcu_dereference_bh(bee_active_offload), skb);
+	rcu_read_unlock_bh();
+	return result;
+}
 
 /* 接管 skb；udp_tunnel_xmit_skb 调用后由网络栈接管 skb 和路由。 */
-int bee_dco_udp_send(struct sk_buff *skb, struct net_device *dev,
+int bee_dco_udp_send(struct sk_buff *skb, bool offload,
 		     __be32 addr, __be16 port)
 {
 	struct flowi4 fl = { .daddr = addr, .fl4_dport = port,
@@ -39,6 +53,8 @@ int bee_dco_udp_send(struct sk_buff *skb, struct net_device *dev,
 	if (!sock)
 		goto fail;
 	sk = sock->sk;
+	if (READ_ONCE(udp_sk(sk)->encap_rcv) != (offload ? bee_offload_rcv : bee_dco_encap_rcv))
+		goto fail;
 	if (sk->sk_family != AF_INET || !inet_sk(sk)->inet_sport)
 		goto fail;
 	fl.saddr = inet_sk(sk)->inet_saddr;
@@ -50,7 +66,7 @@ int bee_dco_udp_send(struct sk_buff *skb, struct net_device *dev,
 		err = PTR_ERR(rt);
 		goto fail;
 	}
-	if (rt->dst.dev == dev) {
+	if (rt->dst.dev == bee_dev) {
 		err = -ELOOP;
 		goto put_route;
 	}
@@ -58,7 +74,9 @@ int bee_dco_udp_send(struct sk_buff *skb, struct net_device *dev,
 			   sizeof(struct iphdr) + sizeof(struct udphdr) + 4);
 	if (err)
 		goto put_route;
-	memcpy(skb_push(skb, 4), BEE_DCO_MAGIC, 4);
+	skb->dev = bee_dev;
+	if (!offload)
+		memcpy(skb_push(skb, 4), BEE_DCO_MAGIC, 4);
 	skb->ignore_df = 1;
 	udp_tunnel_xmit_skb(rt, sk, skb, fl.saddr, fl.daddr, 0,
 			    ip4_dst_hoplimit(&rt->dst), 0, fl.fl4_sport,
@@ -109,7 +127,26 @@ static void bee_dco_encap_destroy(struct sock *sk)
 	/* 解绑前持有文件引用，用户关闭 fd 不会触发 socket 销毁。 */
 }
 
-int bee_dco_socket_set(u32 fd)
+bool bee_dco_data_xmit(struct sk_buff *skb)
+{
+	struct bee_offload *offload;
+	struct socket *sock;
+	bool handled = true;
+
+	rcu_read_lock_bh();
+	sock = rcu_dereference_bh(bee_socket);
+	offload = rcu_dereference_bh(bee_active_offload);
+	if (offload)
+		bee_endpoint_xmit(offload, skb);
+	else if (sock && READ_ONCE(udp_sk(sock->sk)->encap_rcv) == bee_offload_rcv)
+		kfree_skb(skb);
+	else
+		handled = false;
+	rcu_read_unlock_bh();
+	return handled;
+}
+
+int bee_dco_socket_set(u32 fd, u32 serial, bool endpoint)
 {
 	struct udp_tunnel_sock_cfg cfg = {
 		.encap_type = BEE_UDP_ENCAP_TYPE,
@@ -117,6 +154,7 @@ int bee_dco_socket_set(u32 fd)
 		.encap_destroy = bee_dco_encap_destroy,
 	};
 	struct udp_sock *up;
+	struct bee_offload *offload = NULL;
 	struct socket *sock;
 	struct sock *sk;
 	int err = 0;
@@ -135,6 +173,18 @@ int bee_dco_socket_set(u32 fd)
 		err = -EBUSY;
 		goto out_unlock;
 	}
+	if (serial) {
+		if (sk->sk_family != AF_INET || !inet_sk(sk)->inet_sport) {
+			err = -EINVAL;
+			goto out_unlock;
+		}
+		offload = bee_offload_create(serial, endpoint);
+		if (IS_ERR(offload)) {
+			err = PTR_ERR(offload);
+			goto out_unlock;
+		}
+		cfg.encap_rcv = bee_offload_rcv;
+	}
 	lock_sock(sk);
 	up = udp_sk(sk);
 	if (rcu_access_pointer(sk->sk_user_data) || up->encap_type ||
@@ -146,10 +196,13 @@ int bee_dco_socket_set(u32 fd)
 	} else {
 		bee_mc_loop = inet_test_bit(MC_LOOP, sk);
 		cfg.sk_user_data = sock;
+		rcu_assign_pointer(bee_active_offload, offload);
 		setup_udp_tunnel_sock(sock_net(sk), sk, &cfg);
 		rcu_assign_pointer(bee_socket, sock);
 	}
 	release_sock(sk);
+	if (err)
+		bee_offload_free(offload, false);
 out_unlock:
 	mutex_unlock(&bee_socket_lock);
 	if (!err)
@@ -159,8 +212,23 @@ out_put:
 	return err;
 }
 
+void bee_dco_expire_offload(void)
+{
+	struct bee_offload *offload;
+
+	mutex_lock(&bee_socket_lock);
+	offload = rcu_dereference_protected(bee_active_offload, lockdep_is_held(&bee_socket_lock));
+	if (offload && !bee_offload_active(offload)) {
+		RCU_INIT_POINTER(bee_active_offload, NULL);
+		synchronize_net();
+		bee_offload_free(offload, true);
+	}
+	mutex_unlock(&bee_socket_lock);
+}
+
 int bee_dco_socket_clear(void)
 {
+	struct bee_offload *offload;
 	struct socket *sock;
 	struct sock *sk;
 
@@ -171,6 +239,7 @@ int bee_dco_socket_clear(void)
 		return -ENOENT;
 	}
 	RCU_INIT_POINTER(bee_socket, NULL);
+	offload = rcu_replace_pointer(bee_active_offload, NULL, lockdep_is_held(&bee_socket_lock));
 	sk = sock->sk;
 	lock_sock(sk);
 	WRITE_ONCE(udp_sk(sk)->encap_type, 0);
@@ -184,6 +253,7 @@ int bee_dco_socket_clear(void)
 	inet_dec_convert_csum(sk);
 	release_sock(sk);
 	synchronize_net();
+	bee_offload_free(offload, true);
 	sockfd_put(sock);
 	module_put(THIS_MODULE);
 	mutex_unlock(&bee_socket_lock);

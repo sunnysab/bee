@@ -9,6 +9,7 @@ license.workspace = true
 isolated-kernel-fixture = []
 
 [dependencies]
+bee-dataplane = { path = "../bee-dataplane" }
 bee-wire = { path = "../bee-wire" }
 blake3 = "1.8.8"
 snow = { version = "0.10.0", features = ["risky-raw-split"] }
