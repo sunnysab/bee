@@ -262,7 +262,7 @@ mod linux {
         )
     }
 
-    /// Only the three unconditional IPv4 kernel rules are supported, never a policy-routing guess.
+    /// 识别三条无条件 IPv4 内核规则，不猜测规则选择条件。
     pub(super) fn default_rule(rule: &RuleMessage) -> io::Result<u8> {
         let header = &rule.header;
         if header.family != AddressFamily::Inet
@@ -378,11 +378,28 @@ mod linux {
                     NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRule(rule))
                         if dump.local.is_none() && dump.link.is_none() =>
                     {
-                        let bit = default_rule(&rule)?;
-                        if dump.rules & bit != 0 {
-                            return Err(invalid());
+                        match default_rule(&rule) {
+                            Ok(bit) if dump.rules == bit - 1 => dump.rules |= bit,
+                            Ok(_) => return Err(invalid()),
+                            Err(_) => {
+                                // 无条件 local 查询必须先于所有策略规则。
+                                // 未知规则也必须具有明确的正优先级。
+                                let mut priorities = rule.attributes.iter().filter_map(|attr| {
+                                    if let RuleAttribute::Priority(value) = attr {
+                                        Some(*value)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if dump.rules & 1 == 0
+                                    || rule.header.family != AddressFamily::Inet
+                                    || !matches!(priorities.next(), Some(value) if value > 0)
+                                    || priorities.next().is_some()
+                                {
+                                    return Err(invalid());
+                                }
+                            }
                         }
-                        dump.rules |= bit;
                     }
                     NetlinkPayload::Done(done) if done.code == 0 && dump.rules == 7 => {
                         dump.done = true
@@ -1167,6 +1184,70 @@ mod linux {
                 "single RTN_LOCAL completes without multipart Done, table/scope need not be local/Host"
             );
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn rule_dump_allows_policies_only_after_the_local_rule() {
+        fn packet(payload: NetlinkPayload<RouteNetlinkMessage>) -> Vec<u8> {
+            let mut message = NetlinkMessage::new(Default::default(), payload);
+            message.header.sequence_number = 1;
+            message.finalize();
+            let mut bytes = vec![0; message.header.length as usize];
+            message.serialize(&mut bytes);
+            bytes
+        }
+        fn rule(table: u8, priority: u32, policy: bool) -> Vec<u8> {
+            let mut rule = RuleMessage::default();
+            rule.header.family = AddressFamily::Inet;
+            rule.header.action = RuleAction::ToTable;
+            rule.header.table = table;
+            rule.attributes.push(RuleAttribute::Priority(priority));
+            if policy {
+                rule.attributes.push(RuleAttribute::FwMark(1));
+            }
+            packet(RouteNetlinkMessage::NewRule(rule).into())
+        }
+        fn dump() -> Dump {
+            Dump {
+                sequence: 1,
+                revision: 1,
+                rules: 0,
+                bytes: 0,
+                messages: 0,
+                done: false,
+                deadline: Instant::now() + DUMP_TIMEOUT,
+                link: None,
+                local: None,
+                local_ok: true,
+            }
+        }
+        let local = rule(255, 0, false);
+        let main = rule(254, 32_766, false);
+        let default = rule(253, 32_767, false);
+        let policy = rule(52, 220, true);
+        let done = packet(NetlinkPayload::Done(Default::default()));
+
+        let mut valid = dump();
+        for message in [&local, &policy, &main, &default, &done] {
+            assert!(decode(message, 0, false, Some(&mut valid)).is_ok());
+        }
+        assert!(valid.done);
+
+        assert!(decode(&policy, 0, false, Some(&mut dump())).is_err());
+        let mut zero_priority = dump();
+        assert!(decode(&local, 0, false, Some(&mut zero_priority)).is_ok());
+        assert!(decode(&rule(52, 0, true), 0, false, Some(&mut zero_priority)).is_err());
+        let mut duplicate = dump();
+        assert!(decode(&local, 0, false, Some(&mut duplicate)).is_ok());
+        assert!(decode(&local, 0, false, Some(&mut duplicate)).is_err());
+        let mut out_of_order = dump();
+        assert!(decode(&local, 0, false, Some(&mut out_of_order)).is_ok());
+        assert!(decode(&default, 0, false, Some(&mut out_of_order)).is_err());
+        let mut missing = dump();
+        assert!(decode(&local, 0, false, Some(&mut missing)).is_ok());
+        assert!(decode(&policy, 0, false, Some(&mut missing)).is_ok());
+        assert!(decode(&done, 0, false, Some(&mut missing)).is_err());
     }
 
     #[cfg(test)]
