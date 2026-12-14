@@ -18,7 +18,7 @@ use std::{
     time::SystemTime,
 };
 
-const NETWORK: [u8; 32] = [9; 32];
+const NETWORK: bee_core::NetworkId = [9; 6];
 const BIND: &str = "172.29.0.1:47817";
 const OTHER_BIND: &str = "172.29.0.1:47819";
 const BOOTSTRAP: &str = "172.29.0.2:47818";

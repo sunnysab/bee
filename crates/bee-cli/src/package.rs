@@ -61,7 +61,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Information produced when a member package is redeemed.
 pub struct JoinedMember {
     pub node_id: [u8; 32],
-    pub network_id: [u8; 32],
+    pub network_id: bee_core::NetworkId,
     pub address: Option<std::net::IpAddr>,
     pub config_path: PathBuf,
     pub ticket_path: PathBuf,

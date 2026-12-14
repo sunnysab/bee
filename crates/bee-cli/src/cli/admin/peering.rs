@@ -14,6 +14,7 @@ use std::path::Path;
 
 struct Declaration {
     local: bee_core::NetworkId,
+    local_root: [u8; 32],
     key: PeeringObservationKey,
     version: PeeringVersion,
     digest: [u8; 32],
@@ -44,12 +45,20 @@ impl Declaration {
             EXPORT_DECLARATION_MAX_BYTES,
         )?;
         let declaration = ExportDeclaration::decode(&bytes)?;
-        if declaration.issuer != root || declaration.direction != key.direction {
+        if declaration.issuer != root
+            || declaration.publisher_root != root
+            || declaration.direction != key.direction
+        {
             return Err("PEERING_ISSUER_NOT_DELEGATED".into());
         }
         declaration.verify_for_network(key.publisher, key.recipient, provision::wall()?)?;
         Ok(Self {
             local,
+            local_root: if publisher == local {
+                declaration.publisher_root
+            } else {
+                declaration.recipient_root
+            },
             key,
             version: PeeringVersion {
                 generation: declaration.generation,
@@ -119,7 +128,7 @@ pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
     let (state, _) = Store::open_read_only(path)?;
     let head = client.call("management.head", json!({}))?;
     if state.network() != import.local
-        || (import.local == import.key.publisher && import.declaration.issuer != state.root())
+        || import.local_root != state.root()
         || state.is_unavailable()
         || head["network"] != hex(&state.network())
         || head["digest"] != hex(&state.digest()?)
@@ -146,8 +155,7 @@ pub(super) fn approve(args: &mut Args<'_>, head: &Value) -> Result<Action> {
     let import = Declaration::read(args)?;
     let digest = provision::decode(args.get("--declaration")?)?;
     if head["network"] != hex(&import.local)
-        || (import.local == import.key.publisher
-            && head["governance_public"] != hex(&import.declaration.issuer))
+        || head["governance_public"] != hex(&import.local_root)
         || import.digest != digest
     {
         return Err("PEERING_DECLARATION_MISMATCH".into());
@@ -183,7 +191,7 @@ mod tests {
     #[test]
     fn observation_preserves_denial_and_persists_conflict_before_refusing_approval() {
         let root = Identity::generate().unwrap();
-        let state = State::new([2; 32], root.public(), 1).unwrap();
+        let state = State::new([2; 6], Identity::generate().unwrap().public(), 1).unwrap();
         let dir = std::env::temp_dir().join(format!(
             "bee-observe-{}",
             hex(&bee_core::random::<16>().unwrap())
@@ -192,8 +200,10 @@ mod tests {
         let out = dir.join("observations");
         let file = dir.join("declaration");
         let declaration = ExportDeclaration {
-            publisher: [1; 32],
+            publisher: [1; 6],
+            publisher_root: root.public(),
             recipient: state.network(),
+            recipient_root: state.root(),
             version: 2,
             generation: 1,
             issuer: root.public(),
@@ -229,11 +239,15 @@ mod tests {
         ]
         .map(str::to_owned);
         let read_args = || Args::parse(&args).unwrap().1;
-        let head = json!({"network": hex(&state.network())});
+        let head =
+            json!({"network": hex(&state.network()), "governance_public": hex(&state.root())});
         let mut import = Declaration::read(&mut read_args()).unwrap();
         assert!(import.record(&state, &out, false, false).is_err());
         let mut store = import.record(&state, &out, true, false).unwrap();
         assert!(import.record(&state, &out, true, false).is_err());
+        let other_root =
+            json!({"network": hex(&state.network()), "governance_public": hex(&root.public())});
+        assert!(approve(&mut read_args(), &other_root).is_err());
         let Action::PeeringApproval(action) = approve(&mut read_args(), &head).unwrap() else {
             panic!()
         };

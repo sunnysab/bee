@@ -132,7 +132,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Details of a newly created network.
 pub struct NetworkCreated {
     pub directory: PathBuf,
-    pub network_id: [u8; 32],
+    pub network_id: bee_core::NetworkId,
     pub authority_public: [u8; 32],
     pub cidrs: Vec<String>,
 }

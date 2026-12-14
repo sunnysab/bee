@@ -2,6 +2,8 @@
 
 设备在本机生成并持有私钥，Authority 只接收公开密钥。创网时先选定 NetworkID 与受信任的 Authority；加入既有网络时，从可信渠道独立核对这些值。成员票据不授予管理员、服务或地址分配权限，受管网络还需根确认的成员、ACL 和地址治理状态。
 
+NetworkID 是 6 字节的短编号，配置与命令行使用 12 位小写十六进制。旧的 32 字节 NetworkID 与当前协议和持久化格式不兼容。部署时须重新建网、签发票据和生成治理及跨网材料；直接截短旧编号无法转换签名对象。
+
 ## 创网与创建设备身份
 
 用 `bee network create --name NAME [--cidr CIDR]... /absolute/admin/network` 创建新网络；输出目录必须不存在，父目录必须已存在。命令生成 `authority.identity`、`network.toml` 和签名的 `genesis.snap`，其中同一管理员身份同时作为 Authority 和治理根；妥善备份并保护该私钥。初始快照没有成员、票据或 ACL，也不生成设备配置。
@@ -23,6 +25,8 @@ bee identity show /absolute/device/identity
 
 ## 离线成员包
 
+`network member add` 和 `network member refresh` 先检查完整的命令行参数，再检查业务参数。存在未知参数时，命令优先报告未知参数；参数格式正确但地址无效时，仍返回 `NETWORK_BAD_ADDRESS`。
+
 管理员从设备取得公钥后，执行 `bee network member add --network /absolute/admin/network --public HEX --out /absolute/member-package`。可选 `--address IP`、`--relay`、`--no-data` 与 `--valid-seconds N`（1–3600，默认 3600）。命令推进签名治理快照并保留地址；未指定地址时按成员池 ID 和池内地址顺序选第一个可用地址。包目录为 0700，包含 0600 的 `invite.tckt`、`member.tckt`、`governance.snap`、`network.toml` 和 `member.toml.template`，不含 Authority 私钥。管理员离线后设备仍可兑换。设备目录必须已有受保护的 `identity`，使用 `bee member join --package /absolute/member-package /absolute/device`；配置默认写到该目录的 `member.toml`，也可用 `--config-output` 指定绝对路径。兑换后请按设备实际接口和对端编辑监听地址与 bootstrap。
 
 添加成员时，命令还会签发该成员与每个已有成员之间的双向允许 ACL；已有的显式拒绝规则仍优先。此默认策略允许成员彼此访问，请按网络需要调整 ACL。旧网络中已存在的成员对不会自动补齐规则，须显式为它们创建规则；刷新成员包只更新凭据和快照，不修改 ACL。
@@ -42,13 +46,13 @@ Android 的 `node.toml` 需要 `[management]` 中的 `snapshot_file`、`root`、
 ## 签发、更新与撤销票据
 
 ```bash
-bee ticket issue --authority FILE --network HEX --subject HEX --out FILE \
+bee ticket issue --authority FILE --network HEX --public HEX --out FILE \
   [--revision N] [--valid-seconds N] [--relay] [--no-data] [--revoked]
 ```
 
-必选参数按示例顺序给出。`--network` 与 `--subject` 为 64 个小写十六进制字符。默认 revision 为 1，默认授予业务资格、不授予中继；`--valid-seconds` 取 1–3600，不给则签发长期票据。更新必须使用更大 revision 和新输出文件。签发撤销票据加 `--revoked --no-data`，不要加 `--relay`；生成文件并不自动将撤销传播给其他节点。
+必选参数按示例顺序给出。`--network` 为 12 个小写十六进制字符，`--public` 为 64 个小写十六进制字符。默认 revision 为 1，默认授予业务资格、不授予中继；`--valid-seconds` 取 1–3600，不给则签发长期票据。更新必须使用更大 revision 和新输出文件。签发撤销票据加 `--revoked --no-data`，不要加 `--relay`；生成文件并不自动将撤销传播给其他节点。
 
-也可用 `bee ticket issue /absolute/admin/issue.toml`，输入为 0600 TOML：`authority_file`、`output_file`、`network`、`subject_public`、`revision`、`not_before`、`relay`、`data`、`revoked` 均必填。`not_before` 是已生效的 Unix 秒；`expires` 可省略、填 `"never"`，或填 `not_before` 后最多 3600 秒的未过期 Unix 秒整数。输出是 189 字节的票据文件，stdout 只有公开摘要。将票据交给对应设备，核对签发者、网络、主体和有效期。
+也可用 `bee ticket issue /absolute/admin/issue.toml`，输入为 0600 TOML：`authority_file`、`output_file`、`network`、`subject_public`、`revision`、`not_before`、`relay`、`data`、`revoked` 均必填。`not_before` 是已生效的 Unix 秒；`expires` 可省略、填 `"never"`，或填 `not_before` 后最多 3600 秒的未过期 Unix 秒整数。输出是 163 字节的票据文件，stdout 只有公开摘要。将票据交给对应设备，核对签发者、网络、主体和有效期。
 
 ## 创建入网 profile
 
@@ -61,6 +65,8 @@ bee network profile --authority FILE --bootstrap-public HEX --bootstrap-ticket F
   --bind ADDR [--bind ADDR]... --endpoint HOST:PORT [--endpoint HOST:PORT]... \
   [--dht-bootstrap ROUTER]... [--alias NAME] <output>
 ```
+
+选项可以按任意顺序给出；多个 `--bind`、`--endpoint` 和 `--dht-bootstrap` 按各自的出现顺序保存。
 
 地址只接受有效单播形状（非通配、非组播且端口非零）。监听和 endpoint 分别限 1–4 项；监听既接受 `IFACE:PORT`，也接受字面 `IP:PORT`；接口名为 1–15 字节 ASCII 字母、数字或 `_-.`。接口条目保留到成员启动时才展开为其当时所有全局单播 IPv4 和 IPv6 地址（含私网和 ULA，不含回环、链路本地与组播），按声明顺序、接口内地址排序并去重，展开后最多 8 个地址；接口无合适地址返回 `BIND_INTERFACE_EMPTY`，展开过多返回 `TOO_MANY_BIND_ADDRESSES`。字面地址则在启动时直接使用，不跟随接口变化。endpoint 可用可解析的域名，解析结果最终限 1–4 个。DHT bootstrap 最多八项，可用 IPv4 字面地址或 `HOST:PORT`，运行条件见[连通性](member-connectivity.md#dht-查询与公告)。`--alias` 缺省 `bee`，允许 1–128 个 ASCII 字母、数字或 `_-.`。生成器从 Authority 派生 `network`，将公钥写入 `authorities`，并写入 `bootstrap.public`、`bootstrap.ticket_file`、`bind`、`bootstrap_endpoints` 和可选 `dht_bootstrap`。输入的对端票据路径在设备上也须指向正确的本地副本；两端目录布局不同则由管理员在交付前调整。
 

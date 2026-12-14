@@ -5,7 +5,7 @@ use bee_core::{
     management::peering_content_digest,
     peering::{
         AddressScope, ExportDeclaration, GrantAddress, GrantExpectation, GrantPurpose,
-        MEMBER_GRANT_MAX_TTL_SECS, MemberGrant, NetworkPairId,
+        MEMBER_GRANT_MAX_TTL_SECS, MemberGrant,
     },
     routing::CidrPrefix,
 };
@@ -49,13 +49,16 @@ fn run(command: &str, args: &[String]) -> Result<()> {
     let mut get = |name| options.remove(name).ok_or_else(bad);
     let local = provision::decode(get("--local-network")?)?;
     let remote = provision::decode(get("--remote-network")?)?;
-    NetworkPairId::derive(local, remote)?;
+    if [local, remote].contains(&[0; 6]) || local == remote {
+        return Err(Error::Invalid("BAD_PEERING_NETWORKS"));
+    }
     let generation = number(get("--generation")?)?;
     let version = number(get("--version")?)?;
     let purpose = purpose(get("--purpose")?)?;
     let output = std::path::absolute(get("--out")?)?;
     if command == "declaration" {
         let signer = get("--signer")?;
+        let recipient_root = provision::decode(get("--remote-root")?)?;
         let seconds = number(get("--valid-seconds")?)?;
         if !options.is_empty()
             || credential_issuers.is_empty()
@@ -71,7 +74,9 @@ fn run(command: &str, args: &[String]) -> Result<()> {
         let now = provision::wall()?;
         let declaration = ExportDeclaration {
             publisher: local,
+            publisher_root: signer.public(),
             recipient: remote,
+            recipient_root,
             version,
             issuer: signer.public(),
             generation,
@@ -197,6 +202,23 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn network_id_uses_twelve_lowercase_hex_digits() {
+        let network: bee_core::NetworkId = [0, 1, 0x23, 0xab, 0xcd, 0xef];
+        let encoded = hex(&network);
+        assert_eq!(encoded, "000123abcdef");
+        assert_eq!(provision::decode(&encoded).unwrap(), network);
+        for invalid in [
+            "000123abcde",
+            "000123abcdef0",
+            "000123ABCDEf",
+            "000123abcdeg",
+            &"01".repeat(32),
+        ] {
+            assert!(provision::decode::<6>(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn expectation_file_round_trip() {
         let dir = std::env::temp_dir().join(format!(
             "bee-peering-test-{}-{}",
@@ -206,8 +228,8 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let output = dir.join("expectation");
         let expected = GrantExpectation {
-            publisher: [1; 32],
-            recipient: [2; 32],
+            publisher: [1; 6],
+            recipient: [2; 6],
             audience: [3; 32],
             declaration: [4; 32],
             subject: [5; 32],
@@ -218,9 +240,9 @@ mod tests {
         };
         let args = vec![
             "--remote-network".into(),
-            "01".repeat(32),
+            "01".repeat(6),
             "--local-network".into(),
-            "02".repeat(32),
+            "02".repeat(6),
             "--audience".into(),
             "03".repeat(32),
             "--declaration".into(),
@@ -240,7 +262,7 @@ mod tests {
         ];
         run("expectation", &args).unwrap();
         let bytes = std::fs::read(&output).unwrap();
-        assert_eq!(bytes.len(), 214);
+        assert_eq!(bytes.len(), 162);
         assert_eq!(GrantExpectation::decode(&bytes).unwrap(), expected);
         assert_eq!(
             std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,

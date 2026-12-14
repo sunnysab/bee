@@ -1,4 +1,5 @@
 use bee_core::{Error, Result, identity::node_id};
+use clap::Parser;
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
@@ -21,56 +22,80 @@ pub(in crate::cli) fn dispatch(command: &str, args: &[String]) -> ExitCode {
     }
 }
 
-fn add_arguments(args: &[String], refresh: bool) -> Result<PathBuf> {
-    let mut network = None;
-    let mut public = None;
-    let mut address = None;
-    let mut out = None;
-    let mut relay = false;
-    let mut data = true;
-    let mut valid = None;
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--network" if network.is_none() => {
-                network = Some(
-                    iter.next()
-                        .ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?,
-                )
-            }
-            "--public" if public.is_none() => {
-                public = Some(
-                    iter.next()
-                        .ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?,
-                )
-            }
-            "--address" if !refresh && address.is_none() => {
-                address = Some(
-                    iter.next()
-                        .ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?
-                        .parse::<IpAddr>()
-                        .map_err(|_| Error::Invalid("NETWORK_BAD_ADDRESS"))?,
-                )
-            }
-            "--out" if out.is_none() => {
-                out = Some(PathBuf::from(
-                    iter.next()
-                        .ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?,
-                ))
-            }
-            "--relay" if !refresh && !relay => relay = true,
-            "--no-data" if !refresh && data => data = false,
-            "--valid-seconds" if !refresh && valid.is_none() => {
-                valid = Some(
-                    iter.next()
-                        .ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?
-                        .parse()
-                        .map_err(|_| Error::Invalid("BAD_PROVISION_ARGUMENTS"))?,
-                )
-            }
-            _ => return Err(Error::Invalid("BAD_PROVISION_ARGUMENTS")),
-        }
+#[derive(Parser)]
+#[command(disable_help_flag = true, disable_version_flag = true)]
+struct MemberArgs {
+    #[arg(long, allow_hyphen_values = true)]
+    network: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    public: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    address: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    relay: bool,
+    #[arg(long)]
+    no_data: bool,
+    #[arg(long, allow_hyphen_values = true)]
+    valid_seconds: Option<String>,
+}
+
+fn add_arguments(args: &[String], refresh: bool) -> std::result::Result<PathBuf, String> {
+    let parsed = MemberArgs::try_parse_from(
+        std::iter::once("member").chain(args.iter().map(String::as_str)),
+    )
+    .map_err(|error| error.to_string())?;
+    finish_arguments(parsed, refresh).map_err(|error| error.to_string())
+}
+
+fn finish_arguments(parsed: MemberArgs, refresh: bool) -> Result<PathBuf> {
+    if refresh
+        && (parsed.address.is_some()
+            || parsed.relay
+            || parsed.no_data
+            || parsed.valid_seconds.is_some())
+    {
+        return Err(Error::Invalid("BAD_PROVISION_ARGUMENTS"));
     }
+    let address = parsed
+        .address
+        .as_deref()
+        .map(|value| {
+            value
+                .parse::<IpAddr>()
+                .map_err(|_| Error::Invalid("NETWORK_BAD_ADDRESS"))
+        })
+        .transpose()?;
+    let valid = parsed
+        .valid_seconds
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| Error::Invalid("BAD_PROVISION_ARGUMENTS"))?;
+    finish_member(
+        parsed.network.as_deref(),
+        parsed.public.as_deref(),
+        address,
+        parsed.out,
+        parsed.relay,
+        !parsed.no_data,
+        valid,
+        refresh,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_member(
+    network: Option<&str>,
+    public: Option<&str>,
+    address: Option<IpAddr>,
+    out: Option<PathBuf>,
+    relay: bool,
+    data: bool,
+    valid: Option<u64>,
+    refresh: bool,
+) -> Result<PathBuf> {
     let valid = valid.unwrap_or(3600);
     if !(1..=3600).contains(&valid) {
         return Err(Error::Invalid("BAD_PROVISION_ARGUMENTS"));
@@ -115,4 +140,39 @@ fn add_arguments(args: &[String], refresh: bool) -> Result<PathBuf> {
         })?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn argument_errors_precede_invalid_address() {
+        let args = ["--address", "invalid", "--unknown"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert!(
+            add_arguments(&args, false)
+                .unwrap_err()
+                .contains("unexpected argument '--unknown'")
+        );
+        let args = ["--address", "invalid"].map(str::to_owned);
+        assert_eq!(
+            add_arguments(&args, false).unwrap_err(),
+            "NETWORK_BAD_ADDRESS"
+        );
+    }
+
+    #[test]
+    fn invalid_address_is_checked_before_duration() {
+        let args = ["--valid-seconds", "invalid", "--address", "invalid"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            add_arguments(&args, false).unwrap_err().to_string(),
+            "NETWORK_BAD_ADDRESS"
+        );
+    }
 }

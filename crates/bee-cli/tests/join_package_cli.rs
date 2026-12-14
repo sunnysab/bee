@@ -408,7 +408,7 @@ fn tampered_certificate_is_rejected() {
     let fixture = Fixture::new();
     let path = fixture.package.join("member.tckt");
     let mut bytes = fs::read(&path).unwrap();
-    bytes[188] ^= 1;
+    *bytes.last_mut().unwrap() ^= 1;
     rewrite(&path, &bytes);
     assert!(matches!(
         bee_cli::verify_package(&fixture.package, &fixture.device),

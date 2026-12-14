@@ -186,7 +186,7 @@ static ROOT: Command = group(
             &[
                 leaf(
                     "declaration",
-                    "--signer FILE --local-network HEX --remote-network HEX --generation N --version N --purpose publisher-to-recipient|recipient-to-publisher --valid-seconds N --credential-issuer HEX... --source CIDR... --destination CIDR... --out FILE",
+                    "--signer FILE --local-network HEX --remote-network HEX --remote-root HEX --generation N --version N --purpose publisher-to-recipient|recipient-to-publisher --valid-seconds N --credential-issuer HEX... --source CIDR... --destination CIDR... --out FILE",
                     "签发本网跨网声明，输出声明摘要",
                 ),
                 leaf(

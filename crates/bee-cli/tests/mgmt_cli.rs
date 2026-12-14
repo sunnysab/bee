@@ -225,7 +225,7 @@ fn ticket_revoke_waits_for_committed_removal_before_flood() {
         let root = bee_node::identity::create(&signer).unwrap();
         let subject = bee_core::identity::Identity::generate().unwrap();
         let subject_public = subject.public();
-        let network = [7u8; 32];
+        let network = [7u8; 6];
         let socket = dir.path().join("admin.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         set_mode(&socket, 0o600);

@@ -16,23 +16,10 @@ use std::{io::ErrorKind, os::unix::ffi::OsStrExt};
 pub(crate) const CONTROL_SOCKET: &str = "/run/bee/home/member.sock";
 /// 成员配置读取与备份的上限；超过即拒绝，不把整份文件读进内存。
 pub(crate) const MAX_MEMBER_CONFIG: usize = 64 * 1024;
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+pub(crate) use bee_node::management_rpc::hex;
 
-pub(crate) fn decode(value: &str) -> Option<[u8; 32]> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    let mut bytes = [0; 32];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(bytes)
+pub(crate) fn decode<const N: usize>(value: &str) -> Option<[u8; N]> {
+    bee_node::management_rpc::decode(value).ok()
 }
 
 pub(crate) fn wall() -> Result<u64> {

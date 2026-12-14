@@ -8,13 +8,15 @@
 //! `network profile` writes the administrator document a device needs before `member join`. It pins the
 //! signing identity itself as the Authority, derives the NetworkID from that public key, and
 //! refuses to publish anything the existing `onboarding::Profile` checks would reject.
-use crate::onboarding::{MAX_BIND, Profile, bind_addresses, resolve_bootstrap};
+pub(crate) use crate::onboarding::wall;
+use crate::onboarding::{Profile, bind_addresses, resolve_bootstrap};
 use bee_core::{
     Error, Result,
     identity::{network_id, node_id},
     membership::{TICKET_LEN, Ticket, TicketClaims},
     transport::is_unicast_target,
 };
+use bee_node::management_rpc::hex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -26,16 +28,11 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAX_CONFIG: usize = 64 * 1024;
 /// `--valid-seconds` bound: a short-lived ticket never outlives one hour.
 const MAX_VALID_SECONDS: u64 = 3600;
-/// Repeated `--endpoint`, matching the member configuration's own bootstrap endpoint limit.
-const MAX_ENDPOINTS: usize = 4;
-/// Repeated `--dht-bootstrap`, matching the member configuration's `dht.bootstrap`.
-const MAX_DHT_BOOTSTRAP: usize = 8;
 const DEFAULT_ALIAS: &str = "bee";
 
 fn bad() -> Error {
@@ -46,23 +43,8 @@ fn bad_arguments() -> Error {
     Error::Invalid("BAD_PROVISION_ARGUMENTS")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-pub(crate) fn decode(value: &str) -> Result<[u8; 32]> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(bad());
-    }
-    let mut bytes = [0; 32];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).map_err(|_| bad())?;
-    }
-    Ok(bytes)
+pub(crate) fn decode<const N: usize>(value: &str) -> Result<[u8; N]> {
+    bee_node::management_rpc::decode(value).map_err(|_| bad())
 }
 
 fn absolute(path: &Path) -> Result<()> {
@@ -70,13 +52,6 @@ fn absolute(path: &Path) -> Result<()> {
         return Err(bad());
     }
     Ok(())
-}
-
-pub(crate) fn wall() -> Result<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Invalid("CLOCK"))
-        .map(|elapsed| elapsed.as_secs())
 }
 
 fn read_config(path: &Path) -> Result<Vec<u8>> {
@@ -316,15 +291,15 @@ fn issue_arguments(arguments: &[String]) -> Result<Value> {
 
 /// One pinned bootstrap and its candidate addresses, plus one profile that pins this Authority.
 /// `bind` 是本机监听地址，`endpoints` 是对端 bootstrap 的地址，两个字段互不推导。
-struct NetworkProfile {
-    authority: PathBuf,
-    bootstrap_public: String,
-    bootstrap_ticket: PathBuf,
-    bind: Vec<String>,
-    endpoints: Vec<String>,
-    dht_bootstrap: Vec<String>,
-    alias: String,
-    output: PathBuf,
+pub(crate) struct ProfileSpec {
+    pub authority: PathBuf,
+    pub bootstrap_public: [u8; 32],
+    pub bootstrap_ticket: PathBuf,
+    pub binds: Vec<String>,
+    pub endpoints: Vec<String>,
+    pub dht_bootstrap: Vec<String>,
+    pub alias: Option<String>,
+    pub output: PathBuf,
 }
 
 /// The same rule applied to a `HOST:PORT` that may name a literal address or a domain.
@@ -341,19 +316,19 @@ fn usable_endpoint(text: &str) -> bool {
 /// The document exactly as `onboarding::Profile` reads it: every field name and shape matches
 /// `RawProfile`, and nothing here is spelled another way.
 fn network_profile_document(
-    network: [u8; 32],
+    network: bee_core::NetworkId,
     authority: [u8; 32],
-    request: &NetworkProfile,
+    request: &ProfileSpec,
 ) -> Value {
     let mut document = json!({
-        "alias": request.alias,
+        "alias": request.alias.as_deref().unwrap_or(DEFAULT_ALIAS),
         "network": hex(&network),
         "authorities": [hex(&authority)],
         "bootstrap": {
-            "public": request.bootstrap_public,
+            "public": hex(&request.bootstrap_public),
             "ticket_file": request.bootstrap_ticket.to_string_lossy(),
         },
-        "bind": request.bind,
+        "bind": request.binds,
         "bootstrap_endpoints": request.endpoints,
     });
     if !request.dht_bootstrap.is_empty() {
@@ -393,24 +368,13 @@ fn publish_network_profile(path: &Path, bytes: &[u8]) -> Result<()> {
 /// address: they are different machines, so the two are never derived from one another. The
 /// profile always pins a bootstrap, so at least one `--endpoint` is required and its absence is a
 /// refused argument shape rather than a profile that points the peer at itself.
-fn network_profile(arguments: &[String]) -> Result<Value> {
-    let (authority, rest) = option(arguments, "--authority")?;
-    let (bootstrap_public, rest) = option(rest, "--bootstrap-public")?;
-    let (bootstrap_ticket, rest) = option(rest, "--bootstrap-ticket")?;
-    let (bind, rest) = repeated(rest, "--bind", MAX_BIND)?;
-    let (endpoints, rest) = repeated(rest, "--endpoint", MAX_ENDPOINTS)?;
-    let (dht_bootstrap, rest) = repeated(rest, "--dht-bootstrap", MAX_DHT_BOOTSTRAP)?;
-    let (alias, rest) = optional_option(rest, "--alias")?;
-    let [output] = rest else {
-        return Err(bad_arguments());
-    };
-    if bind.is_empty() || endpoints.is_empty() {
-        // A profile needs at least one local bind and one pinned bootstrap endpoint.
-        return Err(bad_arguments());
-    }
+pub(crate) fn network_profile(request: ProfileSpec) -> Result<Value> {
+    let bind = &request.binds;
+    let endpoints = &request.endpoints;
+    let dht_bootstrap = &request.dht_bootstrap;
     // Binds describe local listeners, not the bootstrap's remote endpoints. Interface names
     // remain unresolved until the member starts, possibly on a different host.
-    bind_addresses(bind.iter().copied(), false).map_err(|index| {
+    bind_addresses(bind.iter().map(String::as_str), false).map_err(|index| {
         eprintln!("invalid --bind entry {}: {:?}", index + 1, bind[index]);
         Error::Invalid("NETWORK_PROFILE_INVALID")
     })?;
@@ -423,19 +387,6 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
     {
         return Err(Error::Invalid("NETWORK_PROFILE_INVALID"));
     }
-    let request = NetworkProfile {
-        authority: PathBuf::from(authority),
-        bootstrap_public: bootstrap_public.to_owned(),
-        bootstrap_ticket: PathBuf::from(bootstrap_ticket),
-        bind: bind.into_iter().map(str::to_owned).collect(),
-        endpoints: endpoints.iter().map(|value| (*value).to_owned()).collect(),
-        dht_bootstrap: dht_bootstrap
-            .iter()
-            .map(|value| (*value).to_owned())
-            .collect(),
-        alias: alias.unwrap_or(DEFAULT_ALIAS).to_owned(),
-        output: PathBuf::from(output),
-    };
     absolute(&request.authority)?;
     absolute(&request.output)?;
     // The signing identity is this network's only Authority, so the NetworkID cannot be supplied
@@ -487,10 +438,10 @@ fn network_profile(arguments: &[String]) -> Result<Value> {
     Ok(json!({
         "event": "network_profile_created",
         "network": hex(&network),
-        "alias": request.alias,
+        "alias": request.alias.as_deref().unwrap_or(DEFAULT_ALIAS),
         "authorities": [hex(&public)],
         "bootstrap": {
-            "public": request.bootstrap_public,
+            "public": hex(&request.bootstrap_public),
             "ticket_file": request.bootstrap_ticket.to_string_lossy(),
         },
         "bootstrap_endpoints": request.endpoints,
@@ -505,40 +456,6 @@ fn option<'a>(arguments: &'a [String], name: &str) -> Result<(&'a str, &'a [Stri
         [flag, value, rest @ ..] if flag.as_str() == name => Ok((value.as_str(), rest)),
         _ => Err(bad_arguments()),
     }
-}
-
-/// The same shape, but an absent option is simply absent.
-fn optional_option<'a>(
-    arguments: &'a [String],
-    name: &str,
-) -> Result<(Option<&'a str>, &'a [String])> {
-    match arguments {
-        [flag, value, rest @ ..] if flag.as_str() == name => Ok((Some(value.as_str()), rest)),
-        _ => Ok((None, arguments)),
-    }
-}
-
-/// Up to `max` occurrences of a repeated option, in submission order.
-fn repeated<'a>(
-    arguments: &'a [String],
-    name: &str,
-    max: usize,
-) -> Result<(Vec<&'a str>, &'a [String])> {
-    let mut values = Vec::new();
-    let mut rest = arguments;
-    loop {
-        match rest {
-            [flag, value, tail @ ..] if flag.as_str() == name => {
-                if values.len() == max {
-                    return Err(bad_arguments());
-                }
-                values.push(value.as_str());
-                rest = tail;
-            }
-            _ => break,
-        }
-    }
-    Ok((values, rest))
 }
 
 pub(super) fn run(mode: &str, path: &Path) -> Result<Value> {
@@ -563,7 +480,6 @@ pub(super) fn run(mode: &str, path: &Path) -> Result<Value> {
 pub(super) fn arguments(mode: &str, arguments: &[String]) -> Result<Value> {
     match mode {
         "issue" => issue_arguments(arguments),
-        "profile" => network_profile(arguments),
         _ => Err(bad_arguments()),
     }
 }

@@ -15,9 +15,10 @@ use bee_core::{
 #[cfg(feature = "connectivity")]
 use bee_node::connectivity::{DiscoverySecret, DiscoverySeeds};
 use bee_node::identity;
+pub(crate) use common::wall;
 use common::{
     CONTROL_SOCKET, MAX_MEMBER_CONFIG, checked_config_output, checked_directory, decode, hex,
-    path_text, protected, ticket_file, wall,
+    path_text, protected, ticket_file,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -98,7 +99,7 @@ struct RawBootstrap {
 /// 只在缺失特性下才出现的路径放宽任何 lint。
 pub(crate) struct Profile {
     alias: String,
-    network: [u8; 32],
+    network: bee_core::NetworkId,
     authorities: Vec<[u8; 32]>,
     bootstrap_public: [u8; 32],
     bootstrap_ticket: PathBuf,
@@ -275,7 +276,7 @@ addresses are validated by unicast shape only"
             return Err(Error::Invalid("BAD_NETWORK_PROFILE_ALIAS"));
         }
         let network = decode(&raw.network).ok_or(Error::Invalid("BAD_NETWORK_PROFILE_NETWORK"))?;
-        if network == [0; 32] {
+        if network == [0; 6] {
             return Err(Error::Invalid("BAD_NETWORK_PROFILE_NETWORK"));
         }
         if !(1..=MAX_AUTHORITIES).contains(&raw.authorities.len()) {
@@ -1028,7 +1029,7 @@ mod tests {
     fn member_document_preserves_profile_alias_and_bind() {
         let source = format!(
             "alias = \"lab-home\"\nnetwork = \"{}\"\nauthorities = [\"{}\"]\nbind = [\"eno1:47817\"]\n[bootstrap]\npublic = \"{}\"\nticket_file = \"/bootstrap.ticket\"\n",
-            "01".repeat(32),
+            "01".repeat(6),
             "02".repeat(32),
             "03".repeat(32),
         );

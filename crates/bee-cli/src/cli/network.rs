@@ -1,28 +1,33 @@
 use super::bad_arguments;
+use clap::Parser;
 use std::{path::Path, process::ExitCode};
+
+#[derive(Parser)]
+#[command(disable_help_flag = true, disable_version_flag = true)]
+struct Create {
+    #[arg(long, allow_hyphen_values = true)]
+    name: String,
+    #[arg(long = "cidr", allow_hyphen_values = true)]
+    cidrs: Vec<String>,
+    output: String,
+}
 
 pub(super) mod member;
 
 pub(super) fn dispatch(args: &[String]) -> ExitCode {
-    let mut name = None;
-    let mut cidrs = Vec::new();
-    let mut output = None;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--name" if name.is_none() => name = args.next(),
-            "--cidr" => match args.next() {
-                Some(cidr) => cidrs.push(cidr.as_str()),
-                None => return bad_arguments(),
-            },
-            arg if !arg.starts_with('-') && output.is_none() => output = Some(Path::new(arg)),
-            _ => return bad_arguments(),
-        }
+    if args
+        .iter()
+        .any(|arg| arg == "--" || (arg.starts_with("--") && arg.contains('=')))
+    {
+        return bad_arguments();
     }
-    let (Some(name), Some(output)) = (name, output) else {
+    let Ok(parsed) =
+        Create::try_parse_from(std::iter::once("create").chain(args.iter().map(String::as_str)))
+    else {
         return bad_arguments();
     };
-    match bee_cli::create_network(name, &cidrs, output) {
+    let cidrs: Vec<_> = parsed.cidrs.iter().map(String::as_str).collect();
+    match bee_cli::create_network(&parsed.name, &cidrs, Path::new(&parsed.output)) {
         Ok(created) => {
             for cidr in created.cidrs {
                 println!("CIDR: {cidr}");
@@ -33,5 +38,18 @@ pub(super) fn dispatch(args: &[String]) -> ExitCode {
             eprintln!("NETWORK_CREATE_FAILED: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_keeps_hyphenated_values_for_business_validation() {
+        let parsed = Create::try_parse_from(["create", "--name", "-bad", "/no-such-dir/out"])
+            .expect("name value is parsed");
+        assert_eq!(parsed.name, "-bad");
+        assert!(Create::try_parse_from(["create", "--name", "x", "--name", "y", "/out"]).is_err());
     }
 }

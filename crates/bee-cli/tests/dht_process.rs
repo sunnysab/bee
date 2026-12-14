@@ -390,7 +390,7 @@ struct NodeFiles {
 }
 
 struct Fixture {
-    network: [u8; 32],
+    network: [u8; 6],
     authority: [u8; 32],
     nodes: Vec<NodeFiles>,
 }

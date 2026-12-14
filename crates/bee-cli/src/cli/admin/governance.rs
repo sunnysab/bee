@@ -88,7 +88,7 @@ impl<'a> SigningOptions<'a> {
 struct Writer {
     author: Identity,
     head: Value,
-    network: [u8; 32],
+    network: bee_core::NetworkId,
     epoch: u64,
     journal: Journal,
     proof: OpId,
@@ -363,7 +363,7 @@ pub(super) fn revoke_member(client: &Client, args: &mut Args<'_>, params: Value)
     let subject = decode::<32>(string(&params["claims"], "subject")?)?;
     let node = bee_core::identity::node_id(&subject);
     let mut writer = signing.open(client)?;
-    if decode::<32>(string(&params["claims"], "network")?)? != writer.network {
+    if decode::<6>(string(&params["claims"], "network")?)? != writer.network {
         return Err(BAD.into());
     }
     let action = Action::RemoveMember(bee_core::management::RemoveMember { node });
@@ -513,7 +513,7 @@ mod tests {
         args.finish().unwrap();
         let prepare = PrepareOp {
             claims: Claims {
-                network: [1; 32],
+                network: [1; 6],
                 epoch: 2,
                 author_seq: 3,
                 issued: 100,
@@ -527,7 +527,7 @@ mod tests {
         };
         let expected = json!({
             "claims": {
-                "network": "01".repeat(32), "epoch": "2", "author_seq": "3",
+                "network": "01".repeat(6), "epoch": "2", "author_seq": "3",
                 "issued": "100", "expires": PERMANENT.to_string(),
                 "capability_proof": "33".repeat(32), "parents": ["33".repeat(32)]
             },

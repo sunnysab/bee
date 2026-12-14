@@ -37,9 +37,9 @@ fn grant_cli_signs_expected_grant() {
             "--issuer",
             issuer_path.to_str().unwrap(),
             "--local-network",
-            &"01".repeat(32),
+            &"01".repeat(6),
             "--remote-network",
-            &"02".repeat(32),
+            &"02".repeat(6),
             "--audience",
             &"03".repeat(32),
             "--declaration",
@@ -72,8 +72,8 @@ fn grant_cli_signs_expected_grant() {
     );
     let grant = MemberGrant::decode(&std::fs::read(&output).unwrap()).unwrap();
     let expected = GrantExpectation {
-        publisher: [1; 32],
-        recipient: [2; 32],
+        publisher: [1; 6],
+        recipient: [2; 6],
         audience: [3; 32],
         declaration: [4; 32],
         subject,
@@ -103,6 +103,7 @@ fn declaration_round_trip_and_rejected_arguments() {
     let delegate = Identity::generate().unwrap().public();
     let issuer = common::hex(&delegate);
     let root = common::hex(&signer.public());
+    let remote_root = Identity::generate().unwrap().public();
     let run = |extra: &[&str]| {
         common::bee_command()
             .current_dir(dir.path())
@@ -112,9 +113,11 @@ fn declaration_round_trip_and_rejected_arguments() {
                 "--signer",
                 "root",
                 "--local-network",
-                &"01".repeat(32),
+                &"01".repeat(6),
                 "--remote-network",
-                &"02".repeat(32),
+                &"02".repeat(6),
+                "--remote-root",
+                &common::hex(&remote_root),
                 "--generation",
                 "2",
                 "--version",
@@ -157,9 +160,15 @@ fn declaration_round_trip_and_rejected_arguments() {
     let bytes = std::fs::read(&path).unwrap();
     let declaration = ExportDeclaration::decode(&bytes).unwrap();
     declaration
-        .verify_for_network([1; 32], [2; 32], common::wall())
+        .verify_for_network([1; 6], [2; 6], common::wall())
         .unwrap();
     assert_eq!(declaration.issuer, signer.public());
+    assert_eq!(declaration.publisher_root, signer.public());
+    assert_eq!(declaration.recipient_root, remote_root);
+    assert_eq!(&bytes[5..11], &declaration.publisher);
+    assert_eq!(&bytes[11..43], &declaration.publisher_root);
+    assert_eq!(&bytes[43..49], &declaration.recipient);
+    assert_eq!(&bytes[49..81], &declaration.recipient_root);
     assert_eq!(declaration.direction, GrantPurpose::RecipientToPublisher);
     assert_eq!((declaration.generation, declaration.version), (2, 3));
     assert_eq!(declaration.expires - declaration.not_before, 3600);
@@ -181,9 +190,9 @@ fn declaration_round_trip_and_rejected_arguments() {
                 "peering",
                 "observation",
                 "--local-network",
-                &"02".repeat(32),
+                &"02".repeat(6),
                 "--remote-network",
-                &"01".repeat(32),
+                &"01".repeat(6),
                 "--remote-root",
                 root,
                 "--audience",

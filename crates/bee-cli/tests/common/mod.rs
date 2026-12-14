@@ -14,24 +14,22 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub struct OwnedDir(PathBuf);
+pub struct OwnedDir(tempfile::TempDir);
 
 impl OwnedDir {
     pub fn new(prefix: &str) -> Self {
-        let nonce = u64::from_be_bytes(bee_core::random().unwrap());
-        // The temp root may be a symlink. A short prefix leaves room for Unix socket names.
+        // 临时根目录可能是符号链接，短前缀为 Unix socket 留出空间。
         let root = std::env::temp_dir().canonicalize().unwrap();
-        Self(directory(&root, &format!("{prefix}-{nonce:016x}")))
+        Self(
+            tempfile::Builder::new()
+                .prefix(prefix)
+                .tempdir_in(root)
+                .unwrap(),
+        )
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for OwnedDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 
@@ -101,7 +99,7 @@ pub mod onboarding {
 
     pub fn ticket(
         authority: &Identity,
-        network: [u8; 32],
+        network: [u8; 6],
         subject: [u8; 32],
         revoked: bool,
     ) -> Vec<u8> {

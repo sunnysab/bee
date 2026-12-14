@@ -39,7 +39,7 @@ impl Lab {
     /// A real capacity latch: fill the pool table, then force a valid seal it cannot retain.
     fn latch(&self) -> Identity {
         let root = Identity::generate().unwrap();
-        let (network, owner, epoch, wall) = ([7u8; 32], [3u8; 32], 1u64, 1_000u64);
+        let (network, owner, epoch, wall) = ([7u8; 6], [3u8; 32], 1u64, 1_000u64);
         let mut state = State::new(network, root.public(), epoch).unwrap();
         for index in 1..=MAX_POOLS {
             let op = Op::signed(
@@ -235,9 +235,9 @@ fn a_non_capacity_latch_requires_the_matching_force_reason() {
     // A disabled latch may recover by restart, so the destructive tool must not treat it
     // like a capacity exhaustion that has no other path.
     let root = Identity::generate().unwrap();
-    let mut state = State::new([7; 32], root.public(), 1).unwrap();
+    let mut state = State::new([7; 6], root.public(), 1).unwrap();
     state.disable();
-    let mut store = Store::open(&lab.state(), [7; 32], [3; 32], root.public(), 1, true).unwrap();
+    let mut store = Store::open(&lab.state(), [7; 6], [3; 32], root.public(), 1, true).unwrap();
     store.commit(state).unwrap();
     drop(store);
     let state = lab.state();
@@ -339,8 +339,8 @@ fn a_healthy_store_is_not_rotated_by_deleting_its_log() {
     let lab = Lab::new("healthy");
     // Build a store that never latched.
     let root = Identity::generate().unwrap();
-    let state = State::new([7; 32], root.public(), 1).unwrap();
-    let mut store = Store::open(&lab.state(), [7; 32], [3; 32], root.public(), 1, true).unwrap();
+    let state = State::new([7; 6], root.public(), 1).unwrap();
+    let mut store = Store::open(&lab.state(), [7; 6], [3; 32], root.public(), 1, true).unwrap();
     store.commit(state).unwrap();
     drop(store);
     let path = lab.state();

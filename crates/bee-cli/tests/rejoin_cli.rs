@@ -32,11 +32,11 @@ fn initialize(dir: &Path) -> (Identity, [u8; 32], u64, Value) {
     let root = bee_node::identity::create(&dir.join("root.identity")).unwrap();
     let old = Identity::generate().unwrap().id();
     let wall = wall();
-    let mut state = State::new([7; 32], root.public(), 1).unwrap();
+    let mut state = State::new([7; 6], root.public(), 1).unwrap();
     let op = Op::signed(
         &root,
         Claims {
-            network: [7; 32],
+            network: [7; 6],
             epoch: 1,
             author_seq: 1,
             issued: wall,
@@ -57,7 +57,7 @@ fn initialize(dir: &Path) -> (Identity, [u8; 32], u64, Value) {
         .unwrap();
     let mut store = bee_node::management::store::Store::open(
         &dir.join("root.state"),
-        [7; 32],
+        [7; 6],
         root.id(),
         root.public(),
         1,
@@ -66,7 +66,7 @@ fn initialize(dir: &Path) -> (Identity, [u8; 32], u64, Value) {
     .unwrap();
     store.commit(state).unwrap();
     drop(store);
-    let anchors = json!({"network":(vec![7;32]),"governance_public":root.public().to_vec(),"epoch":1,
+    let anchors = json!({"network":(vec![7;6]),"governance_public":root.public().to_vec(),"epoch":1,
         "realm":(vec![1;16]),"old_node":old.to_vec(),"authorities":[root.public().to_vec()]});
     (root, old, wall, anchors)
 }
@@ -85,7 +85,7 @@ fn request_subject(line: &str) -> [u8; 32] {
     let fields = request.strip_prefix(b"RJNQ").expect("RJNQ request");
     let (version, fields) = fields.split_first_chunk::<2>().unwrap();
     assert_eq!(u16::from_be_bytes(*version), 1);
-    let (_network, fields) = fields.split_first_chunk::<32>().unwrap();
+    let (_network, fields) = fields.split_first_chunk::<6>().unwrap();
     let (_epoch, fields) = fields.split_first_chunk::<8>().unwrap();
     let (_realm, fields) = fields.split_first_chunk::<16>().unwrap();
     let (_old_node, fields) = fields.split_first_chunk::<32>().unwrap();
@@ -104,7 +104,7 @@ fn prepare_issue(
     write(&dir.join("request.hex"), request.as_bytes());
     let ticket = Ticket::sign(
         TicketClaims {
-            network: [7; 32],
+            network: [7; 6],
             subject,
             revision: 1,
             not_before: wall,
@@ -229,7 +229,7 @@ fn live_cli_request_and_administrator_issue_publish_an_existing_only_identity() 
     let new_node = node_id(&subject);
     let store = bee_node::management::store::Store::open(
         &dir.join("new/management.state"),
-        [7; 32],
+        [7; 6],
         new_node,
         root.public(),
         1,
@@ -248,7 +248,7 @@ fn issuer_output_enospc_keeps_the_commit_and_consumes_the_new_identity() {
     let dir = owned.path();
     let (root, old, wall, anchors) = initialize(dir);
     let session = bee_node::rejoin::Session::begin(bee_node::rejoin::Context {
-        network: [7; 32],
+        network: [7; 6],
         governance_public: root.public(),
         epoch: 1,
         realm: [1; 16],
@@ -262,7 +262,7 @@ fn issuer_output_enospc_keeps_the_commit_and_consumes_the_new_identity() {
     let before_head = {
         let store = bee_node::management::store::Store::open(
             &dir.join("root.state"),
-            [7; 32],
+            [7; 6],
             root.id(),
             root.public(),
             1,
@@ -305,7 +305,7 @@ fn issuer_output_enospc_keeps_the_commit_and_consumes_the_new_identity() {
     let committed_head = {
         let store = bee_node::management::store::Store::open(
             &dir.join("root.state"),
-            [7; 32],
+            [7; 6],
             root.id(),
             root.public(),
             1,
@@ -340,7 +340,7 @@ fn issuer_output_enospc_keeps_the_commit_and_consumes_the_new_identity() {
     assert!(retry.stdout.is_empty());
     let store = bee_node::management::store::Store::open(
         &dir.join("root.state"),
-        [7; 32],
+        [7; 6],
         root.id(),
         root.public(),
         1,

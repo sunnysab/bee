@@ -286,7 +286,7 @@ fn authority_claims(args: &mut Args<'_>, revoke: bool) -> Result<Value> {
     let valid_from = args.get("--valid-from")?;
     let expires = args.get("--expires")?;
     nonzero_hex::<32>(authority)?;
-    nonzero_hex::<32>(network)?;
+    nonzero_hex::<6>(network)?;
     nonzero_hex::<32>(subject)?;
     let until = decimal(expires)?;
     if decimal(revision)? == 0

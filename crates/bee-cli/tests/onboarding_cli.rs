@@ -18,7 +18,7 @@ use std::{
     process::Output,
 };
 
-const NETWORK: [u8; 32] = [7; 32];
+const NETWORK: bee_core::NetworkId = [7; 6];
 const BIND: &str = "127.0.0.1:47817";
 const BOOTSTRAP: &str = "127.0.0.1:47818";
 const PROFILE_BOOTSTRAP: &str = "127.0.0.1:47819";
@@ -499,7 +499,7 @@ fn discovery_creates_one_private_secret_and_seed_list_and_never_replaces_them() 
     for path in [&secret_file, &seeds_file] {
         assert!(!fs::symlink_metadata(path).unwrap().file_type().is_symlink());
     }
-    assert_eq!(secret.len(), 100);
+    assert_eq!(secret.len(), 74);
     assert_eq!(&secret[..4], b"SECR");
     assert_eq!(&seeds[..4], b"SEED");
     let encoded = serde_json::to_vec(&value).unwrap();

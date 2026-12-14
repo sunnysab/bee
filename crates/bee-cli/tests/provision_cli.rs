@@ -35,7 +35,7 @@ fn rejected(output: Output) {
 fn config(dir: &Path, public: &Value) -> Value {
     let now = wall();
     json!({"authority_file":dir.join("authority"),"output_file":dir.join("member.ticket"),
-        "network":"07".repeat(32),"subject_public":public["public"],"revision":1,
+        "network":"07".repeat(6),"subject_public":public["public"],"revision":1,
         "not_before":now.saturating_sub(1),"expires":"never","relay":false,"data":true,"revoked":false})
 }
 fn toml_config(value: &Value) -> Vec<u8> {
@@ -152,6 +152,8 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
         let before = fs::read(&path).unwrap();
         let shown = success(cli(&["identity", "show"], &path));
         assert_eq!(shown["event"], "identity_info");
+        assert_eq!(shown["network"], hex(&network_id(&shown["public"])));
+        assert_eq!(shown["network"].as_str().unwrap().len(), 12);
         assert_eq!(shown.as_object().unwrap().len(), 4);
         for key in ["public", "node", "network"] {
             assert_eq!(shown[key], created[key]);
@@ -171,11 +173,11 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
     let ticket = Ticket::decode(&bytes).unwrap();
     let now = wall();
     let root = array32(authority["public"].as_str().unwrap());
-    ticket.verify([7; 32], &[root], now).unwrap();
-    assert!(ticket.verify([8; 32], &[root], now).is_err());
+    ticket.verify([7; 6], &[root], now).unwrap();
+    assert!(ticket.verify([8; 6], &[root], now).is_err());
     assert!(
         ticket
-            .verify([7; 32], &[array32(b["public"].as_str().unwrap())], now)
+            .verify([7; 6], &[array32(b["public"].as_str().unwrap())], now)
             .is_err()
     );
     assert_eq!(
@@ -261,7 +263,10 @@ fn invalid_issuance_does_not_publish_a_ticket_or_modify_the_authority() {
         ("unknown", json!(true)),
         ("revision", json!(0)),
         ("relay", json!("true")),
-        ("network", json!("00".repeat(32))),
+        ("network", json!("00".repeat(6))),
+        ("network", json!("07".repeat(32))),
+        ("network", json!("07".repeat(5))),
+        ("network", json!("gg".repeat(6))),
         ("subject_public", json!("ff".repeat(31))),
         ("subject_public", json!("AA".repeat(32))),
         ("authority_file", json!("relative")),
@@ -371,7 +376,7 @@ fn finite_and_revoked_tickets_keep_the_original_membership_rules() {
         let ticket = Ticket::decode(&fs::read(target).unwrap()).unwrap();
         let now = wall();
         let mut members = bee_core::membership::Members::new(
-            [7; 32],
+            [7; 6],
             vec![array32(public["public"].as_str().unwrap())],
         )
         .unwrap();
@@ -403,7 +408,7 @@ fn argument_list(values: &[String]) -> Vec<&OsStr> {
     arguments
 }
 
-fn network_id(public: &Value) -> [u8; 32] {
+fn network_id(public: &Value) -> bee_core::NetworkId {
     bee_core::identity::network_id(&array32(public.as_str().unwrap()))
 }
 
@@ -413,7 +418,7 @@ fn the_option_form_signs_a_ticket_the_original_verifier_accepts() {
     let dir = owned.path();
     let authority = success(cli(&["identity", "create"], &dir.join("authority")));
     let device = success(cli(&["identity", "create"], &dir.join("device")));
-    let network = "07".repeat(32);
+    let network = "07".repeat(6);
     let target = dir.join("member.ticket");
     let mut options = issue_options(&dir.join("authority"), &network, &device);
     options.extend(["--out".into(), target.to_string_lossy().into_owned()]);
@@ -435,8 +440,8 @@ fn the_option_form_signs_a_ticket_the_original_verifier_accepts() {
     let now = wall();
     let root = array32(authority["public"].as_str().unwrap());
     let ticket = Ticket::decode(&bytes).unwrap();
-    ticket.verify([7; 32], &[root], now).unwrap();
-    assert!(ticket.verify([8; 32], &[root], now).is_err());
+    ticket.verify([7; 6], &[root], now).unwrap();
+    assert!(ticket.verify([8; 6], &[root], now).is_err());
     assert_eq!(
         ticket.claims.subject,
         array32(device["public"].as_str().unwrap())
@@ -462,7 +467,7 @@ fn the_option_form_honours_every_default_and_switch() {
     success(cli(&["identity", "create"], &dir.join("authority")));
     let device = success(cli(&["identity", "create"], &dir.join("device")));
     let authority = dir.join("authority");
-    let network = "07".repeat(32);
+    let network = "07".repeat(6);
     let now = wall();
     // 一个用例要同时携带开关、期望值与有效期，用局部结构体命名，避免复合元组把签名撑成一团。
     struct Shape {
@@ -565,7 +570,7 @@ fn the_option_form_refuses_bad_shapes_and_bounds() {
     let authority = dir.join("authority");
     success(cli(&["identity", "create"], &authority));
     let device = success(cli(&["identity", "create"], &dir.join("device")));
-    let network = "07".repeat(32);
+    let network = "07".repeat(6);
     let target = dir.join("member.ticket");
     let second = dir.join("second.ticket");
     let out = target.to_str().unwrap();
@@ -723,6 +728,36 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
         let profile = bee_node::toml_config::value_tree(&fs::read(path).unwrap()).unwrap();
         assert_eq!(profile["bind"], json!(&binds[..count]));
     }
+    let reordered: Vec<_> = options(&binds[..2])
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .rev()
+        .flatten()
+        .cloned()
+        .collect();
+    let path = dir.join("network-reordered.toml");
+    success(argv(&profile_arguments(&reordered, &path)));
+    let profile = bee_node::toml_config::value_tree(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(profile["bind"], json!([binds[1], binds[0]]));
+
+    for (flag, maximum, address) in [
+        ("--endpoint", 4, "192.168.60.1"),
+        ("--dht-bootstrap", 8, "192.168.61.1"),
+    ] {
+        let mut values = options(&binds[..1]);
+        let already_present = usize::from(flag == "--endpoint");
+        for index in already_present..maximum {
+            values.extend([flag.to_owned(), format!("{address}:{}", 5000 + index)]);
+        }
+        let path = dir.join(format!("{maximum}-{flag}.toml"));
+        success(argv(&profile_arguments(&values, &path)));
+        values.extend([flag.to_owned(), format!("{address}:6000")]);
+        let output = argv(&profile_arguments(&values, &dir.join("too-many.toml")));
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains("BAD_PROVISION_ARGUMENTS"));
+    }
+
     let path = dir.join("refused.toml");
     for (binds, error) in [
         (&[PROFILE_BIND, PROFILE_BIND][..], "NETWORK_PROFILE_INVALID"),

@@ -18,7 +18,7 @@ fn run_in(directory: &Path, args: &[&str]) -> std::process::Output {
 fn guest_key_cli_finishes_its_json_response_before_exiting() {
     let nonce = u64::from_be_bytes(bee_core::random().unwrap());
     let path = std::env::temp_dir().join(format!("bee-cli-guest-{}-{nonce:x}", std::process::id()));
-    let network = "07".repeat(32);
+    let network = "07".repeat(6);
     let output = Command::new(env!("CARGO_BIN_EXE_bee"))
         .args(["guest", "key-create", &network])
         .arg(&path)
