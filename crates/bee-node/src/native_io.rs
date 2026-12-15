@@ -34,6 +34,8 @@ pub(super) struct NativeIo {
     direct_interfaces: Vec<(Option<permit::interface::Interface>, u64)>,
     #[cfg(target_os = "windows")]
     direct_pending: BTreeSet<u64>,
+    #[cfg(windows)]
+    host_tunnel_index: Option<u32>,
     #[cfg(target_os = "linux")]
     pub(super) host_guard: Option<service::host::guard::Guard>,
 }
@@ -47,6 +49,8 @@ impl NativeIo {
             direct_interfaces: Vec::new(),
             #[cfg(target_os = "windows")]
             direct_pending: BTreeSet::new(),
+            #[cfg(windows)]
+            host_tunnel_index: None,
             #[cfg(target_os = "linux")]
             host_guard: None,
         }
@@ -60,6 +64,21 @@ impl NativeIo {
     ) {
         self.direct_interfaces = interfaces;
         self.direct_pending = pending;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn protect_windows_host(&mut self, index: u32) -> Result<()> {
+        for (interface, generation) in &self.direct_interfaces {
+            if !self.direct_pending.contains(generation)
+                && interface
+                    .as_ref()
+                    .is_none_or(|interface| interface.index() == index)
+            {
+                return Err(Error::Invalid("WINDOWS_HOST_UNDERLAY_REQUIRED"));
+            }
+        }
+        self.host_tunnel_index = Some(index);
+        Ok(())
     }
 
     #[cfg(all(test, target_os = "windows"))]
@@ -110,6 +129,13 @@ impl NativeIo {
             .iter()
             .find(|(_, generation)| *generation == socket.generation())
             .ok_or(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"))?;
+        if let Some(tunnel) = self.host_tunnel_index
+            && interface
+                .as_ref()
+                .is_none_or(|interface| interface.index() == tunnel)
+        {
+            return Err(Error::Invalid("WINDOWS_HOST_UNDERLAY_REQUIRED"));
+        }
         match interface {
             Some(interface) => {
                 if index != 0 && index != interface.index() {
@@ -226,6 +252,13 @@ impl NativeIo {
                 permit::interface::Interface::try_bind_direct(socket, &*self.policy)?;
             if pending {
                 return Err(permit::interface::snapshot_pending());
+            }
+            if let Some(tunnel) = self.host_tunnel_index
+                && interface
+                    .as_ref()
+                    .is_none_or(|interface| interface.index() == tunnel)
+            {
+                return Err(Error::Invalid("WINDOWS_HOST_UNDERLAY_REQUIRED"));
             }
             let ready = if interface.is_some() {
                 neighbor_transports::configure_windows_udp(socket)?

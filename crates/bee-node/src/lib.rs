@@ -151,7 +151,7 @@ mod netif;
 pub mod network_config;
 #[cfg(test)]
 mod packet_acl_tests;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod platform;
 use neighbor_transports::{NeighborTransports, RebindObservation};
 mod path_policy_runtime;

@@ -1467,11 +1467,14 @@ impl Node {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn withdraw_address_forwarding(&mut self) {
         if let Some(plane) = &mut self.management_plane {
             plane.routes_version = 0;
-            plane.kernel_routes = None;
+            #[cfg(target_os = "linux")]
+            {
+                plane.kernel_routes = None;
+            }
         }
         if let Some(view) = &mut self.access_gate.management_view {
             view.routes_version = 0;

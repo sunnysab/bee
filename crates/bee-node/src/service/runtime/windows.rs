@@ -1,4 +1,5 @@
 //! Windows 的成员配置、前台循环和命名管道入口。
+use super::host::{self, Host};
 use crate::{Limits, Node, enrollment, identity, local_control as control, management};
 use bee_core::{
     Error, Result,
@@ -100,18 +101,44 @@ fn emit(value: Value) -> Result<()> {
     Ok(())
 }
 
-/// 只启动用户态成员；Linux 的宿主模式和 permit 文件不适用于此入口。
-pub fn run(config_path: &Path) -> Result<()> {
+/// 启动 Windows 前台成员，宿主模式需要管理员权限。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Userspace,
+    Host,
+}
+
+impl Mode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Userspace => "userspace",
+            Self::Host => "host",
+        }
+    }
+}
+
+pub fn run(config_path: &Path, mode: Mode) -> Result<()> {
+    if mode == Mode::Host {
+        host::require_admin()?;
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(serve(config_path))
+        .block_on(serve(config_path, mode))
 }
 
-async fn serve(config_path: &Path) -> Result<()> {
+async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
     let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
     let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
     let config = load_config(config_path)?;
+    if mode == Mode::Host
+        && config
+            .bind
+            .iter()
+            .any(|address| address.ip().is_unspecified())
+    {
+        return Err(Error::Invalid("WINDOWS_HOST_UNDERLAY_REQUIRED"));
+    }
     let device = identity::load(&config.identity_file)?;
     let own = ticket(&config.ticket_file)?;
     let network = own.claims.network;
@@ -174,9 +201,14 @@ async fn serve(config_path: &Path) -> Result<()> {
     for (ticket, addresses) in bootstraps {
         node.add_bootstrap(ticket, addresses, initial, 0)?;
     }
+    let mut host = if mode == Mode::Host {
+        Some(Host::open(&mut node)?)
+    } else {
+        None
+    };
     emit(
         json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),
-        "network":hex(&network),"bind":node.addresses()?,"mode":"userspace","tun":null}),
+        "network":hex(&network),"bind":node.addresses()?,"mode":mode.as_str(),"tun":host.as_ref().map(Host::status)}),
     )?;
 
     let start = Instant::now();
@@ -196,18 +228,27 @@ async fn serve(config_path: &Path) -> Result<()> {
                     let Some(Some(request)) = request else {
                         return Err(Error::Invalid("CONTROL_LISTENER_STOPPED"));
                     };
-                    match command(&mut node, &request, wall, now) {
+                    match command(&mut node, &request, wall, now, mode, host.as_ref()) {
                         Some(response) => { let _ = request.reply.send(response); }
                         None => { stop_reply = Some(request.reply); break; }
                     }
                 }
+                ready = async {
+                    match host.as_ref() {
+                        Some(host) => host.ready().await,
+                        None => std::future::pending().await,
+                    }
+                } => { ready?; },
                 ready = node.ready() => { ready?; },
-                _ = tokio::task::yield_now(), if node.bench.sending() => {},
+                _ = tokio::task::yield_now(), if node.bench.sending() || host.is_some() && !node.inbox.is_empty() => {},
                 _ = tokio::time::sleep(delay) => {},
             }
             let now = start.elapsed().as_millis() as u64;
             let wall = self::wall()?;
             node.poll(wall, now)?;
+            if let Some(host) = &mut host {
+                host.pump(&mut node, now)?;
+            }
             node.bench_tick(now);
             if now >= next_targets {
                 next_targets = now.saturating_add(2_000);
@@ -233,6 +274,7 @@ async fn serve(config_path: &Path) -> Result<()> {
     .await;
     let result = result
         .and(server.quiesce().await)
+        .and(host.map_or(Ok(()), |host| host.close(&mut node)))
         .and(node.shutdown_management().await);
     drop(node);
     if let Some(reply) = stop_reply {
@@ -246,7 +288,14 @@ async fn serve(config_path: &Path) -> Result<()> {
     emit(json!({"event":"stopped"}))
 }
 
-fn command(node: &mut Node, request: &control::Request, wall: u64, now: u64) -> Option<Value> {
+fn command(
+    node: &mut Node,
+    request: &control::Request,
+    wall: u64,
+    now: u64,
+    mode: Mode,
+    host: Option<&Host>,
+) -> Option<Value> {
     let invalid = || json!({"event":"command_error","reason":"BAD_SERVICE_CONFIG_OR_COMMAND"});
     if request.subscription.is_some() {
         return Some(invalid());
@@ -284,7 +333,7 @@ fn command(node: &mut Node, request: &control::Request, wall: u64, now: u64) -> 
         );
     }
     let status = || {
-        json!({"node":hex(&node.id()),"network":hex(&node.trust.network),"mode":"userspace",
+        json!({"node":hex(&node.id()),"network":hex(&node.trust.network),"mode":mode.as_str(),"tun":host.map(Host::status),
         "members":node.member_count(),"neighbors":node.live(now).len(),"management_ready":node.management_ready(),
         "node_ipv4":node.business_ip(node.id(), false, wall),"node_ipv6":node.business_ip(node.id(), true, wall)})
     };

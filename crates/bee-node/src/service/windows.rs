@@ -1,3 +1,7 @@
-//! Windows 前台成员使用命名管道，不加载内核 TUN、路由或服务转发。
+//! Windows 前台成员、命名管道和本机 L3 数据面。
+#[path = "bridge/flow.rs"]
+mod flow;
+#[path = "host/windows.rs"]
+mod host;
 #[path = "runtime/windows.rs"]
 pub mod runtime;

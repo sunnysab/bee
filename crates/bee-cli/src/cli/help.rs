@@ -105,7 +105,7 @@ static ROOT: Command = group(
         #[cfg(windows)]
         group(
             "member",
-            "Join and run a userspace member",
+            "Join and run a member",
             &[
                 leaf(
                     "join",
@@ -114,8 +114,8 @@ static ROOT: Command = group(
                 ),
                 leaf(
                     "run",
-                    "[--mode userspace] <config>",
-                    "Run a foreground userspace member without a TUN",
+                    "[--mode host|userspace] <config>",
+                    "Run a foreground member (default: userspace; host requires elevation)",
                 ),
                 leaf(
                     "status",

@@ -83,29 +83,25 @@ fn join(args: &[String]) -> Result<Value> {
 }
 
 fn run(args: &[String]) -> ExitCode {
-    let config = match args {
-        [config] if !config.starts_with("--") => {
-            eprintln!("Windows 默认使用 userspace 模式；host 模式尚不可用");
-            config
-        }
-        [flag, mode, config]
-            if flag == "--mode" && mode == "userspace" && !config.starts_with("--") =>
-        {
-            config
-        }
-        [flag, mode, _] if flag == "--mode" && mode == "host" => {
-            eprintln!("MEMBER_MODE_UNSUPPORTED: host");
-            return super::bad_arguments();
+    use bee_node::service::runtime::{Mode, run};
+    let (mode, config) = match args {
+        [config] if !config.starts_with("--") => (Mode::Userspace, config),
+        [flag, mode, config] if flag == "--mode" && !config.starts_with("--") => {
+            match mode.as_str() {
+                "host" => (Mode::Host, config),
+                "userspace" => (Mode::Userspace, config),
+                _ => {
+                    eprintln!("MEMBER_BAD_ARGUMENTS: expected --mode host or userspace");
+                    return super::bad_arguments();
+                }
+            }
         }
         _ => {
-            eprintln!("MEMBER_BAD_ARGUMENTS: expected [--mode userspace] <config>");
+            eprintln!("MEMBER_BAD_ARGUMENTS: expected [--mode host|userspace] <config>");
             return super::bad_arguments();
         }
     };
-    super::result(
-        "MEMBER_FAILED",
-        bee_node::service::runtime::run(Path::new(config)),
-    )
+    super::result("MEMBER_FAILED", run(Path::new(config), mode))
 }
 
 fn execute(command: &str, mut args: &[String]) -> std::result::Result<(), (String, u8)> {

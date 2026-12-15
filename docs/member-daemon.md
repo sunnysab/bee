@@ -1,6 +1,6 @@
 # 成员配置、运行与本地控制
 
-`bee member run [--mode host|userspace] [--policy FILE] <member.toml>` 在前台运行一个成员，缺省为 `host`。host 模式在进程当前 network namespace 创建 TUN，需要 Linux、`/dev/net/tun` 和 `CAP_NET_ADMIN`；userspace 模式不打开 TUN，也不安装内核路由。两个模式均通过本地控制 socket、SIGINT 或 SIGTERM 停止。隔离环境需要在启动进程之前选择其 network namespace。
+`bee member run [--mode host|userspace] [--policy FILE] <member.toml>` 在 Linux 前台运行一个成员，缺省为 `host`。host 模式在进程当前 network namespace 创建 TUN，需要 `/dev/net/tun` 和 `CAP_NET_ADMIN`；userspace 模式不打开 TUN，也不安装内核路由。两个模式均通过本地控制 socket、SIGINT 或 SIGTERM 停止。隔离环境需要在启动进程之前选择其 network namespace。
 
 [双成员快速开始](two-member-quickstart.md)演示 userspace 运行，[部署指南](deployment.md)介绍 host 模式。Guest 使用[独立配置](guest-runtime.md)。
 
@@ -39,6 +39,20 @@ sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.
 ```
 
 例如在成员配置的首个表之前加入 `host_config = "/etc/bee/host.toml"`。host 配置接受 `tun_name`、`allowed_prefixes`、可选 `tun_gso` 和 `coexist`。地址范围应覆盖该成员要物化的地址，并与外层传输地址分开。`tun_gso` 省略时自动协商，`true` 强制，`false` 禁用。网卡和路由属于启动进程所在的 network namespace。
+
+## Windows 前台成员
+
+Windows 缺省使用 `userspace`，标准用户可运行，无需 Wintun。`host` 必须显式指定，并从提升权限的 PowerShell 启动。使用 `bee member join` 生成配置，在 `bind` 中指定实际承载 Mesh UDP 的本地 `IP:PORT`，例如 `192.168.50.20:48120`。不要填写通配地址或 Bee 自己的 TUN 地址。多网卡可配置多个本地地址：每个 UDP socket 固定使用其核验过的接口，系统默认出口改变时不会改走 Bee TUN。若接口身份或地址改变，使用更新后的地址重新启动。
+
+从 [Wintun 官网](https://www.wintun.net/) 获取官方签名发行包。验证 `wintun.dll` 的 Authenticode 签名后，由管理员将与 Bee 进程架构匹配的 DLL 安装到 Windows 系统目录（x64 的 `%SystemRoot%\System32`）。Bee 不打包 DLL，只从系统目录加载；无需从其他 VPN 软件复制 DLL。首次启动由 Wintun 安装签名驱动。Bee 停止时仅移除自己的适配器，不卸载共享驱动。
+
+```powershell
+bee member run --mode host C:\path\to\member.toml
+bee member status --socket '\\.\pipe\<配置中的管道名>' --json
+bee member stop --socket '\\.\pipe\<配置中的管道名>'
+```
+
+Windows host 仅支持本网成员间的本机 L3 流量：IPv4 使用 RFC 1918 地址，IPv6 使用 ULA，使用从治理视图确认的 `/32`、`/128`，MTU 为 1280。`tun.applied` 显示已回读确认的配置版本和设备代次，初次配置或撤路时可为空；发送环满时丢弃整包并累加 `tun.ring_full_drops`。可用本地命名管道或 Ctrl+C、Ctrl+Break 正常停止。Windows 不支持 Linux `--policy`、`host_config`、LAN 转发、NAT、Guest、Service 代理、跨网路由或 raw socket；可在操作系统防火墙中按应用、接口、端口配置访问范围。
 
 ## 控制权限与结果
 
