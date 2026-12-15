@@ -2672,6 +2672,10 @@ fn parallel_member_batch_keeps_fragments_and_later_packets_in_order() {
         Err(Error::Invalid("NO_VALIDATED_TRANSPORT"))
     ));
     assert_eq!(node.stats.wire_sent_data, sent);
+    assert!(node.mesh_path_ready(peer, 10_100));
+    let remaining = node.ready_data_endpoint(peer, 10_100, None).unwrap();
+    node.withdraw_endpoint(peer, remaining, 10_100);
+    assert!(!node.mesh_path_ready(peer, 10_100));
 }
 
 #[test]

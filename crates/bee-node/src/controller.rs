@@ -805,10 +805,11 @@ impl Node {
         self.enrollment.as_ref().is_some_and(|state| {
             let controller = &state.controller;
             controller.targets.get(&peer).is_some_and(|target| {
-                target
-                    .paths
-                    .iter()
-                    .any(|path| controller.manager.path_usable(path.id, peer, epoch, now))
+                target.paths.iter().any(|path| {
+                    // 两轮控制器更新之间，最后一个已验证出口可能已被撤下。
+                    controller.manager.path_usable(path.id, peer, epoch, now)
+                        && path.transport(self, now).is_ok()
+                })
             })
         })
     }
