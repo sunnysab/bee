@@ -84,6 +84,47 @@ B 网络的普通成员按对称关系配置。每份成员配置最多 32 项 p
 
 每侧管理员须通过其治理链提交匹配该 context 的 firewall 规则；成员级 ACL、packet ACL、Service 授权及网关 firewall 分别生效。`bee member status --json` 的 `peering.mappings[].context` 给出规则所需的 context，`role`、`handshake` 和 `last_rejection` 报告本机状态。治理 API 的 `management.prepare_op` / `management.submit_op` 接受 `put_firewall_rule` 操作，规则包含 context、规则 ID、优先级、发起方向、源目的前缀、协议、端口或 ICMP 类型、效果及有效期；签名和提交方式见[管理 API](management-api.md)。确认两边的规则和会话均有效，再以两端应用往返检查交付。
 
+### 允许 A 访问 B 的 TCP 端口
+
+以下操作允许 A 网段向 B 网段的 TCP 22222 发起连接，有效期一小时。两侧管理员分别执行，使用各自网络具有 `MANAGE_PEERING` 权限的签名身份。将 `KEY` 设为本网管理员身份文件路径，`CTX` 取本网目标网关对的 context。使用非默认管理套接字时，给每条管理命令加上 `--socket "$ADMIN"`。委派签名还需提供 `--proof` 指定授权操作 ID。
+
+先查看两侧现有规则。若已有覆盖全部端口的允许规则，新增单端口允许规则不会收窄原有权限。优先级数值越小越优先，同优先级拒绝优先。
+
+```bash
+bee admin firewall list --admin-key "$KEY" --json
+```
+
+A 侧设置 `DIRECTION=local-to-remote`，B 侧设置 `DIRECTION=remote-to-local`。两侧都按发起连接的方向填写源和目的地址。省略目的端口会匹配任意目的端口。
+
+```bash
+bee admin firewall set --context "$CTX" --new-rule \
+  --direction "$DIRECTION" --source 10.40.0.0/24 --destination 10.50.0.0/24 \
+  --protocol tcp --destination-ports 22222 --priority 100 --effect allow --ttl 3600 \
+  --admin-key "$KEY" --signer "$KEY" --wait --json
+```
+
+分别记录两侧返回的 `rule` 和 `op_id`，保存到各自的 `RULE` 和 `OP`。写命令的 `--wait` 只等治理提交。用以下命令确认本机已将该操作应用到治理视图。超时时先查询原操作的状态，避免重复创建规则。
+
+```bash
+bee admin governance wait --require-materialized --timeout 4000 "$OP" --admin-key "$KEY" --json
+bee admin governance op-status "$OP" --admin-key "$KEY" --json
+```
+
+确认两侧成员的地址、转发表和所选网关均已就绪，再从 A 连接 B 的监听服务并核对请求和回复。若要验证端口限制，先确认对照端口也有服务监听且没有其他放行规则，再对比请求前后的网关 `PEERING_FIREWALL_DENIED` 计数和服务端收包记录。仅凭超时无法判断拒绝发生在哪一层。详见[运行排障](operations.md)。
+
+### 更新与撤销
+
+变更可能中断已有连接。操作前重新列出规则，按 context 核对同一条记录的 `items[].rule.rule` 和 `items[].op`，分别作为 `RULE` 和 `OP`。更新时把上述命令的 `--new-rule` 换成 `--rule "$RULE" --expected-op "$OP"`，填写完整的新规则。若版本已变化，先核对其他管理员的修改。
+
+撤销时在两侧分别使用各自的最新版本。删除一条规则后，其他匹配规则仍可能允许访问。
+
+```bash
+bee admin firewall remove --context "$CTX" --rule "$RULE" --expected-op "$OP" \
+  --admin-key "$KEY" --signer "$KEY" --wait --json
+```
+
+更新或撤销后，用本次返回的 `op_id` 重新执行上面的等待和状态查询，再用新连接验证访问结果。
+
 ## 动态成员直连
 
 `[[peering_dynamic]]` 与 `[[peering]]` 互斥。每个对端配置一项，最多 64 项；单条链路也可使用 `[peering_dynamic]`。以下为 A1 主动连接 B1 的配置片段。B1 侧交换网络和前缀、固定 A 的治理根，使用 B1 本机凭据和 A1 的声明、预期及本地观察记录。四个文件都应由运行成员的用户拥有，权限设为 `0600`。
