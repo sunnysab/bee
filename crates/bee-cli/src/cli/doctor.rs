@@ -509,6 +509,9 @@ fn peering_advice(reason: &str) -> &'static str {
         "PEERING_APPROVAL_REQUIRED" => {
             "核对声明摘要、观察文件和治理批准是否一致，检查成员是否已同步治理变更"
         }
+        "PEERING_EXPORT_NOT_LOCAL" => {
+            "启动时请等待静态地址确认。若持续出现，核对导出地址归属、地址冲突和过境许可"
+        }
         "PEERING_IMPORT_NOT_GRANTED"
         | "PEERING_EXPORT_NOT_GRANTED"
         | "PEERING_GRANT_OUT_OF_SCOPE" => {

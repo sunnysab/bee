@@ -2028,6 +2028,13 @@ impl Node {
                 if id.local_role == Role::Gateway {
                     self.admission.handshake(now)?;
                 }
+                // 静态地址仍在观察时保留 Noise 状态，让同一握手的重发继续推进。
+                #[cfg(target_os = "linux")]
+                if link.active.is_none()
+                    && let Some(route) = &link.route
+                {
+                    self.check_direct_route(route, link, false)?;
+                }
                 let link = self
                     .peering
                     .dynamic_links
@@ -3142,7 +3149,7 @@ mod tests {
     #[test]
     fn static_reservation_can_register_during_ipam_observation_but_cannot_publish() {
         let dir = TempDir::new("bee-direct-ipam");
-        let (mut side, _, _) = dynamic_pair(dir.path(), WALL + 300);
+        let (mut side, mut peer, _) = dynamic_pair(dir.path(), WALL + 300);
         let owner = side.node.id();
         let view = side.node.access_gate.management_view.as_mut().unwrap();
         let stored = view.addresses.encode_store().unwrap();
@@ -3163,12 +3170,23 @@ mod tests {
         );
         let context = side
             .node
-            .register_dynamic_link(link_config(&side, vec![]))
+            .register_dynamic_link(link_config(&side, peer.node.addresses().unwrap()))
             .unwrap();
         assert!(matches!(
             side.node.dynamic_candidate_route(context.bytes()),
             Err(Error::Invalid("PEERING_EXPORT_NOT_LOCAL"))
         ));
+        peer.node
+            .register_dynamic_link(link_config(&peer, vec![]))
+            .unwrap();
+        side.node.peering_dynamic_tick(WALL, 0).unwrap();
+        deliver(&mut peer.node, 0);
+        let (source, mut reply) = datagram(&side.node);
+        assert!(matches!(
+            side.node.datagram_at(0, source, &mut reply, WALL, 1, true),
+            Err(Error::Invalid("PEERING_EXPORT_NOT_LOCAL"))
+        ));
+        assert!(only_link(&side.node).attempt.is_some());
         assert!(side.node.peering_routes().is_empty());
         let view = side.node.access_gate.management_view.as_mut().unwrap();
         Arc::make_mut(&mut view.addresses)
@@ -3180,6 +3198,13 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        // 地址确认后，接收方重发的同一握手回复应能完成原会话。
+        let now = bee_core::ipam::OBSERVE_MS;
+        peer.node.peering_dynamic_tick(WALL, now).unwrap();
+        deliver(&mut side.node, now);
+        deliver(&mut peer.node, now);
+        finish_handshake(&mut side.node, &mut peer.node, now + 1);
+        assert!(side.node.peering.dynamic_session(context).is_some());
     }
 
     #[test]

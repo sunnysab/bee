@@ -81,6 +81,7 @@ bee doctor --target fd42::8 --udp 53 --json
 | `PEERING_GRANT_EXPIRED` | 检查时钟和本机成员凭据。启用自动续签时检查签发节点及其直邻路径，手工续签时核对 `grant_file` 的序号和期限。 |
 | `PEERING_DELEGATION_EXPIRED` | 确认声明的起止时间。若已过期，按[声明轮换](peering.md#运行中延长声明期限)更新两端的声明、观察和批准。 |
 | `PEERING_APPROVAL_REQUIRED` | 核对已观察的声明摘要与批准版本，确认本机已同步治理记录。暂停或撤销的批准需要管理员处理。 |
+| `PEERING_EXPORT_NOT_LOCAL` | 启动时静态地址还在观察期，节点会在原握手期限内重试。持续出现时检查导出地址是否有唯一持有人、是否与本机成员凭据一致。代发地址应属于过境许可对应的本网成员。 |
 | `PEERING_IMPORT_NOT_GRANTED`、`PEERING_EXPORT_NOT_GRANTED` | 核对导入、导出地址与成员凭据。代发还要核对双方加载的过境许可、原始源和目的地址、持有人票据修订号、治理批准与期限。 |
 
 ### 代发网关已连接，源成员却没有备用路由
