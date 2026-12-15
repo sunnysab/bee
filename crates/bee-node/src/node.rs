@@ -2,6 +2,8 @@ use crate::*;
 
 mod control;
 mod data;
+#[cfg(target_os = "linux")]
+mod direct;
 mod ingress;
 mod neighbor;
 mod path;
@@ -171,6 +173,8 @@ pub struct Resources {
 }
 
 pub struct Node {
+    #[cfg(target_os = "linux")]
+    pub(crate) direct: Option<direct::Runtime>,
     #[cfg(target_os = "linux")]
     relay: Option<relay::Runtime>,
     #[cfg(target_os = "linux")]
@@ -488,6 +492,8 @@ impl Node {
             native_io
         };
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            direct: None,
             #[cfg(target_os = "linux")]
             relay: None,
             #[cfg(target_os = "linux")]

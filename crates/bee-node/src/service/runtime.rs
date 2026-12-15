@@ -1185,6 +1185,9 @@ async fn serve(
     if cfg.kernel_relay {
         crate::dco::Binding::check_relay()?;
     }
+    if cfg.kernel_endpoint {
+        crate::dco::Binding::check_endpoint()?;
+    }
     let host = match mode {
         Mode::Host => Some(super::host::load(cfg.host_config.as_deref())?),
         Mode::Userspace => None,
@@ -1479,6 +1482,7 @@ async fn serve_config(
         statistics_endpoint,
         path_mode,
         kernel_relay,
+        kernel_endpoint,
         path_policy,
         governance,
         aggregate,
@@ -1636,6 +1640,9 @@ async fn serve_config(
         }
         if kernel_relay {
             node.enable_member_relay()?;
+        }
+        if kernel_endpoint {
+            node.enable_member_endpoint()?;
         }
         configure_member_peering(node, peering, &service_dir, host_start)?;
         let mut links = Vec::with_capacity(peering_dynamic.len());
@@ -1961,6 +1968,7 @@ async fn serve_config(
                             // this node is bound instead of guessing from a local configuration.
                             "policy":node.policy_name(),
                             "kernel_relay":{"enabled":kernel_relay,"active":node.kernel_relay_active()},
+                            "kernel_endpoint":{"enabled":kernel_endpoint,"active":node.kernel_endpoint_epoch().is_some()},
                             "members":node.trust.members.len(),
                             "peers":peer_status(&node,now),
                             "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"no_tun":bridge.stats.no_tun,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},
@@ -2137,6 +2145,7 @@ async fn serve_config(
         Ok(())
     }.await;
     let relay_cleanup = node.stop_kernel_relay(wall().unwrap_or(initial), start.elapsed().as_millis() as u64);
+    let endpoint_cleanup = node.stop_kernel_endpoint(wall().unwrap_or(initial), start.elapsed().as_millis() as u64);
     // 先结束本节点所有计算任务，再释放运输与主机设备。
     node.crypto = Default::default();
     let dns_cleanup = match dns.take() {
@@ -2181,6 +2190,7 @@ async fn serve_config(
     }
     result.and(dns_cleanup)?;
     relay_cleanup?;
+    endpoint_cleanup?;
     reload_cleanup?;
     connectivity_cleanup?;
     host_cleanup?;

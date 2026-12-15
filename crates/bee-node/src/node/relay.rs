@@ -151,7 +151,7 @@ impl Node {
         Ok(())
     }
 
-    fn relay_address(&self, peer: NodeId, now: u64) -> Result<(SocketAddrV4, u64)> {
+    pub(super) fn kernel_address(&self, peer: NodeId, now: u64) -> Result<(SocketAddrV4, u64)> {
         let mut transports = self.ready_transports(peer, now);
         let (endpoint, until) = transports.next().ok_or(Error::Invalid("NEXT_HOP_DOWN"))?;
         let SocketAddr::V4(address) = endpoint.address else {
@@ -299,8 +299,8 @@ impl Node {
             }
             self.check_data_access(path, ingress, binding.action, now)?;
             runtime.path_policy_family(path, Some(false), self.id())?;
-            let (source, source_until) = self.relay_address(ingress, now)?;
-            let (target, target_until) = self.relay_address(next, now)?;
+            let (source, source_until) = self.kernel_address(ingress, now)?;
+            let (target, target_until) = self.kernel_address(next, now)?;
             deadline = deadline
                 .min(self.relay_deadline(now, hops)?)
                 .min(binding.lease_until_ms())
@@ -353,7 +353,12 @@ impl Node {
             }
             if active.routes == routes {
                 if now >= active.renew_at {
-                    active.binding.renew(seconds)?;
+                    if let Err(error) = active.binding.renew(seconds) {
+                        if error.raw_os_error() == Some(libc::ETIME) {
+                            return self.stop_kernel_relay(wall, now);
+                        }
+                        return Err(error.into());
+                    }
                     active.renew_at = now.saturating_add(500);
                 }
                 return Ok(());

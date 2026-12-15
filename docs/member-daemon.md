@@ -16,6 +16,7 @@
 | `bind`、`listen_port`、`family_preference`、`interfaces` | Mesh UDP 监听与接口策略；支持 `IP:PORT` 或 `IFACE:PORT`，详见[连通性](member-connectivity.md) |
 | `bootstraps` | 对端票据路径及其外层 endpoint，详见[双成员快速开始](two-member-quickstart.md) |
 | `kernel_relay` | Linux 专用中继的实验选项，布尔值，默认关闭。使用条件见[内核中继](#内核中继) |
+| `kernel_endpoint` | Linux 直连加密端点的实验选项，布尔值，默认关闭。使用条件见[内核端点](#内核端点) |
 | `control_socket` | 必填的本地控制 socket 绝对路径 |
 | `host_config` | 可选的宿主配置绝对路径；仅 host 模式加载 |
 | `[management]` | 必填的治理状态配置：`state_file`、`root`、`epoch`、`realm`；可选 `signer_file` 和 `initialize` |
@@ -32,6 +33,32 @@
 `[management].signer_file` 指向本机治理根的身份文件，公钥必须匹配 `root`；配置后，本机可以对已授权提案签发治理根确认。省略时，提案需要由可连接的外部治理根确认。`admin_public_key` 和 CLI 的 `--admin-key` 用于管理 socket 认证，CLI 的 `--signer` 用于签署提案；它们不能替代成员进程的治理根签名配置。查看 `bee admin governance head` 的 `local_root` 可确认本机是否持有治理根签名器。身份文件须由成员运行用户拥有并限制访问。
 
 `--policy FILE` 以受保护的策略文件约束外层运输；省略时使用直接策略。配置本身不会代替成员、地址、服务或数据包授权。
+
+## 内核端点
+
+仅在两台自有隔离 QEMU 客体中使用，每台客体按[模块说明](../kernel-dco/README.md)加载一个 `bee_dco`。成员进程需要网络管理权限和进程密钥环访问权限。两端均使用具有数据权限且无中继权限的票据，双方的治理视图须包含对方、有效的 IPv4 地址分配和双向允许的节点 ACL。
+
+按[双成员快速开始](two-member-quickstart.md)准备成员目录，将双方的外层地址换成各自客体内可达的 IPv4 地址。以下是其中一端的顶层配置，保留入网生成的身份、信任根、治理状态及控制 socket 配置。另一端对调地址并引用本端票据。
+
+```toml
+kernel_endpoint = true
+bind = ["192.0.2.1:51820"]
+bootstraps = [
+  { ticket_file = "/srv/bee/peer/member.tckt", endpoints = ["192.0.2.2:51820"] },
+]
+```
+
+使用默认 `failover`，只配置一个对端。省略 `--policy`、`tcp`、`connectivity`、`routing`、跨网配置和本地逐包 ACL。端点与内核中继互斥。内核端点只转发已授权地址对之间的完整 IPv4 报文，关闭 Bee 分片协商。存在需要逐包检查的治理规则时停止内核授权。
+
+在客体内给 `bee0` 配置与治理分配一致的内层地址。示例假定两端为 `10.95.0.1` 和 `10.95.0.2`，外层路径帧预算为 1200 字节。第二台客体相应替换地址。
+
+```sh
+ip link set bee0 up mtu 1156
+ip addr add 10.95.0.1/24 dev bee0
+bee member run --mode userspace /srv/bee/member/member.toml
+```
+
+`userspace` 表示守护进程不创建宿主 TUN。两端自动建立邻居和端到端会话，双向路径激活后将尚未收发 DATA 的会话一次性移交内核。执行 `bee member status --socket "$SOCKET"` 查看 `kernel_endpoint.enabled` 和 `kernel_endpoint.active`。用双向 IP 流量及 `bee0` 的收发计数确认转发。每次授权最多 3 秒，绑定失效后需要重新协商。执行 `bee member stop --socket "$SOCKET"` 并等待退出，再卸载模块。
 
 ## 内核中继
 

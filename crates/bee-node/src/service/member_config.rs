@@ -1696,6 +1696,7 @@ pub(super) struct Config {
     pub statistics_endpoint: Option<String>,
     pub path_mode: ScheduleMode,
     pub kernel_relay: bool,
+    pub kernel_endpoint: bool,
     pub aggregate: Option<AggregateConfig>,
     pub exposure_enabled: bool,
     pub management: crate::management::Config,
@@ -1768,6 +1769,7 @@ impl Config {
             "connectivity",
             "path_mode",
             "kernel_relay",
+            "kernel_endpoint",
             "aggregate",
             "management",
             "statistics",
@@ -2010,13 +2012,22 @@ impl Config {
             .map(|field| field.flag())
             .transpose()?
             .unwrap_or(false);
-        if kernel_relay
+        let kernel_endpoint = cfg
+            .optional("kernel_endpoint")
+            .map(|field| field.flag())
+            .transpose()?
+            .unwrap_or(false);
+        if (kernel_relay || kernel_endpoint)
             && (mode != runtime::Mode::Userspace
                 || native
-                || !ticket.claims.relay
-                || ticket.claims.data
+                || (kernel_relay
+                    && (!ticket.claims.relay || ticket.claims.data || bootstraps.len() < 2))
+                || (kernel_endpoint
+                    && (ticket.claims.relay
+                        || !ticket.claims.data
+                        || bootstraps.len() != 1
+                        || !packet_acl.is_empty()))
                 || !matches!(binds.as_slice(), [SocketAddr::V4(_)])
-                || bootstraps.len() < 2
                 || bootstraps
                     .iter()
                     .any(|(_, endpoints)| !matches!(endpoints.as_slice(), [SocketAddr::V4(_)]))
@@ -2032,7 +2043,12 @@ impl Config {
                 .iter()
                 .any(|field| value.get(field).is_some()))
         {
-            return Err(diagnostic("DCO_INCOMPATIBLE_CONFIG", "$.kernel_relay"));
+            let field = if kernel_endpoint {
+                "$.kernel_endpoint"
+            } else {
+                "$.kernel_relay"
+            };
+            return Err(diagnostic("DCO_INCOMPATIBLE_CONFIG", field));
         }
         let peering = cfg
             .optional("peering")
@@ -2145,6 +2161,7 @@ impl Config {
             statistics_endpoint,
             path_mode,
             kernel_relay,
+            kernel_endpoint,
             aggregate,
             exposure_enabled,
             management,

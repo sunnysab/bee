@@ -85,6 +85,10 @@ impl Binding {
         Self::resolve(Mode::Relay, TABLE_UPDATE).map(|_| ())
     }
 
+    pub(crate) fn check_endpoint() -> io::Result<()> {
+        Self::resolve(Mode::Endpoint, 0).map(|_| ())
+    }
+
     fn resolve(mode: Mode, extra: u32) -> io::Result<(u16, u8)> {
         let (command, required) = match mode {
             Mode::Relay => (RELAY_SET, BOUND_CONTROL | BIND_LEASE | 2),

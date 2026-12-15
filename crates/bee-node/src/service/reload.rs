@@ -165,7 +165,7 @@ impl Reload {
             return Err(Error::Invalid("RELOAD_BUSY"));
         }
         let mut patch = flatten(patch)?;
-        if node.kernel_relay_selected()
+        if (node.kernel_relay_selected() || node.direct.is_some())
             && patch
                 .keys()
                 .any(|key| key == "bootstraps" || key.starts_with("connectivity."))

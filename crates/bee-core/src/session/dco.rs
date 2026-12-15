@@ -1,4 +1,4 @@
-use super::{Handshake, Mode, REKEY_SECS};
+use super::{Handshake, NeighborSession, REKEY_SECS, Session};
 use crate::{Error, NodeId, PathId, Result, SessionScope, identity::Trust, random};
 use std::{
     ffi::CString,
@@ -8,12 +8,41 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub(crate) struct Authorization {
+    from: NodeId,
+    to: NodeId,
+    start: u64,
+    end: u64,
+}
+
+impl Handshake {
+    pub(super) fn authorization(&self, outgoing: bool) -> Authorization {
+        let (from, to) = if self.noise.is_initiator() == outgoing {
+            (self.initiator, self.responder)
+        } else {
+            (self.responder, self.initiator)
+        };
+        Authorization {
+            from,
+            to,
+            start: self
+                .certificate_not_before
+                .max(self.peer_certificate_not_before.unwrap_or(u64::MAX)),
+            end: self
+                .certificate_expires
+                .min(self.peer_verified_until.unwrap_or(0)),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
 pub struct Path {
     pub id: PathId,
     pub generation: u32,
     pub label: u16,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct DirectEndpoint {
     pub local: NodeId,
     pub peer: NodeId,
@@ -47,6 +76,17 @@ impl DirectEndpoint {
         data: Handshake,
         neighbor: Handshake,
     ) -> Result<KernelKey> {
+        self.authorize_session(trust, data.finish(0)?, &neighbor.finish_neighbor()?, 0)
+    }
+
+    /// 消耗已确认但从未用于 DATA 的会话。挂起的加解密任务也会阻止移交。
+    pub fn authorize_session(
+        &self,
+        trust: &Trust,
+        data: Session,
+        neighbor: &NeighborSession,
+        monotonic_secs: u64,
+    ) -> Result<KernelKey> {
         if !crate::transport::is_unicast_target(self.remote.into())
             || !crate::transport::is_unicast_ip(self.local_ip.into())
             || !crate::transport::is_unicast_ip(self.remote_ip.into())
@@ -68,34 +108,47 @@ impl DirectEndpoint {
         if !trust.member(&self.local)?.data || !trust.member(&self.peer)?.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }
-        let mut expires = now + REKEY_SECS;
-        for (handshake, mode) in [(&data, Mode::EndToEnd), (&neighbor, Mode::NeighborAuth)] {
-            handshake.authenticated(mode)?;
-            let pair = if handshake.noise.is_initiator() {
-                (handshake.initiator, handshake.responder)
-            } else {
-                (handshake.responder, handshake.initiator)
-            };
-            if handshake.scope != scope || pair != (self.local, self.peer) {
+        if data.counter.into_inner() != 0
+            || !data.replay.unused()
+            || std::sync::Arc::strong_count(&data.send) != 1
+            || std::sync::Arc::strong_count(&data.recv) != 1
+        {
+            return Err(Error::Invalid("DCO_SESSION_IN_USE"));
+        }
+        if data.aad.scope != scope
+            || data.epoch != data.aad.epoch
+            || neighbor.send.scope() != scope
+            || neighbor.receive.scope() != scope
+            || neighbor.send.epoch() != neighbor.receive.epoch()
+        {
+            return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
+        }
+        let age = monotonic_secs
+            .checked_sub(data.born)
+            .ok_or(Error::Invalid("BAD_CLOCK"))?;
+        let mut expires = now + REKEY_SECS.saturating_sub(age);
+        for (proof, from, to) in [
+            (Some(&data.authorization), self.local, self.peer),
+            (neighbor.send.authorization.as_ref(), self.local, self.peer),
+            (
+                neighbor.receive.authorization.as_ref(),
+                self.peer,
+                self.local,
+            ),
+        ] {
+            let proof = proof.ok_or(Error::Invalid("HANDSHAKE_NOT_AUTHENTICATED"))?;
+            if (proof.from, proof.to) != (from, to) {
                 return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
             }
-            if handshake.certificate_not_before > now
-                || handshake
-                    .peer_certificate_not_before
-                    .is_none_or(|start| start > now)
-            {
+            if proof.start > now {
                 return Err(Error::Invalid("DCO_CERTIFICATE_TIME"));
             }
-            expires = expires
-                .min(handshake.certificate_expires)
-                .min(handshake.peer_verified_until.unwrap_or(0));
+            expires = expires.min(proof.end);
         }
         let lifetime = expires.saturating_sub(now).saturating_sub(1);
         if lifetime == 0 {
             return Err(Error::Invalid("DCO_CERTIFICATE_TIME"));
         }
-        let data = data.finish(0)?;
-        let neighbor = neighbor.finish_neighbor()?;
         let mut record = Zeroizing::new(Vec::with_capacity(340));
         record.extend(self.remote.ip().octets());
         record.extend(self.remote.ip().octets());

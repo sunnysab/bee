@@ -42,6 +42,8 @@ pub(crate) fn mac(key: &[u8; 32], parts: &[&[u8]]) -> HmacSha256 {
 /// An immutable directional key, bound to one Network and Neighbor handshake epoch.
 /// Never serialize or log this type; only authenticated Neighbor code may install it.
 pub struct HopKey {
+    #[cfg(target_os = "linux")]
+    pub(crate) authorization: Option<crate::session::dco::Authorization>,
     frame_key: FrameMacKey,
     key: Zeroizing<[u8; 32]>,
     scope: SessionScope,
@@ -116,6 +118,8 @@ impl HopKey {
         require_zeroize::<<Sha256 as hmac::EagerHash>::Core>();
         require_zeroize::<hmac::digest::block_api::Buffer<hmac::block_api::HmacCore<Sha256>>>();
         Self {
+            #[cfg(target_os = "linux")]
+            authorization: None,
             frame_key: FrameMacKey::new(&key, scope),
             key,
             scope,

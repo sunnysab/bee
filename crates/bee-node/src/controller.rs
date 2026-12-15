@@ -316,6 +316,16 @@ impl Node {
     ) -> Result<()> {
         self.check_policy_activation(&policy, authority, &governed, wall, now)?;
         #[cfg(target_os = "linux")]
+        if self.direct.as_ref().is_some_and(|d| {
+            !rule_allows(
+                candidate_rule(&policy, authority, &governed, d.peer),
+                1,
+                false,
+            )
+        }) {
+            self.revoke_kernel_endpoint();
+        }
+        #[cfg(target_os = "linux")]
         if self.kernel_relay_active() {
             let local = self.id();
             self.retain_kernel_paths(wall, now, |hops| {
@@ -598,6 +608,7 @@ impl Node {
         #[cfg(target_os = "linux")]
         if stale {
             self.revoke_kernel_relay();
+            self.revoke_kernel_endpoint();
         }
         self.path_runtime.bind_stale = stale;
     }
@@ -747,6 +758,10 @@ impl Node {
 
     fn disconnect_mesh_active(&mut self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
         self.check_native()?;
+        #[cfg(target_os = "linux")]
+        if self.direct.as_ref().is_some_and(|d| d.peer == peer) {
+            self.stop_kernel_endpoint(wall, now)?;
+        }
         let e = self
             .enrollment
             .as_mut()

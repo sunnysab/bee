@@ -70,7 +70,7 @@ impl Node {
     fn add_peer_active(&mut self, id: NodeId, addresses: Vec<SocketAddr>) -> Result<()> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
-        if self.relay.is_some() {
+        if self.relay.is_some() || self.direct.is_some() {
             return Err(Error::Invalid("DCO_FIXED_NEIGHBORS"));
         }
         self.trust.member(&id)?;
@@ -136,7 +136,14 @@ impl Node {
             })
     }
     pub(crate) fn epochs(&self) -> BTreeSet<(NodeId, EpochId)> {
-        self.session_engine.epochs()
+        let epochs = self.session_engine.epochs();
+        #[cfg(target_os = "linux")]
+        if let Some(pair) = self.kernel_endpoint_epoch() {
+            let mut epochs = epochs;
+            epochs.insert(pair);
+            return epochs;
+        }
+        epochs
     }
     pub(crate) fn endpoint(
         &self,
@@ -822,6 +829,10 @@ impl Node {
     }
 
     pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
+        #[cfg(target_os = "linux")]
+        if self.direct.as_ref().is_some_and(|d| d.peer == peer) {
+            self.revoke_kernel_endpoint();
+        }
         #[cfg(target_os = "linux")]
         if let Err(error) = self.withdraw_relay_peer(peer, wall, now) {
             self.record_drop(error);

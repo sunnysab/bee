@@ -77,7 +77,7 @@ impl Node {
         checked: Option<bee_core::session::CheckedFrame>,
     ) -> Result<AdmittedData<'a>> {
         #[cfg(target_os = "linux")]
-        if self.kernel_relay_selected() {
+        if self.kernel_relay_selected() || self.direct.is_some() {
             return Err(Error::Invalid("DCO_KERNEL_OWNS_DATA"));
         }
         let (_, label) = bee_wire::hop_fields(bytes)?;
@@ -434,6 +434,10 @@ impl Node {
         options: SendOptions,
     ) -> Result<PreparedPacket> {
         self.check_native()?;
+        #[cfg(target_os = "linux")]
+        if self.direct.is_some() {
+            return Err(Error::Invalid("DCO_KERNEL_OWNS_DATA"));
+        }
         let route = self.path_runtime.paths.route(path, now / 1000)?;
         #[cfg(any(target_os = "linux", windows))]
         self.check_member_lease(route.peer, now, true)?;
@@ -759,6 +763,10 @@ impl Node {
     /// Replace the local packet policy. Local rules can only restrict access.
     /// Callers retain responsibility for updating local rules when their validity changes.
     pub fn set_local_packet_acl(&mut self, rules: Vec<bee_core::management::PacketFilterRule>) {
+        #[cfg(target_os = "linux")]
+        if !rules.is_empty() {
+            self.revoke_kernel_endpoint();
+        }
         self.access_gate.set_local_packet_acl(rules);
     }
 

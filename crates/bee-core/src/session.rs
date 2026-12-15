@@ -404,6 +404,13 @@ impl Handshake {
         } else {
             (reverse, forward)
         };
+        #[cfg(target_os = "linux")]
+        let (send, receive) = {
+            let (mut send, mut receive) = (send, receive);
+            send.authorization = Some(self.authorization(true));
+            receive.authorization = Some(self.authorization(false));
+            (send, receive)
+        };
         Ok(NeighborSession {
             hash,
             send: Arc::new(send),
@@ -430,6 +437,8 @@ impl Handshake {
             (r_key, i_key)
         };
         Session {
+            #[cfg(target_os = "linux")]
+            authorization: self.authorization(true),
             epoch,
             hash,
             send: Arc::new(send),
@@ -791,6 +800,8 @@ pub struct NeighborSession {
 }
 
 pub struct Session {
+    #[cfg(target_os = "linux")]
+    authorization: dco::Authorization,
     pub epoch: EpochId,
     pub hash: [u8; 32],
     send: Arc<Zeroizing<[u8; 32]>>,
