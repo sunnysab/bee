@@ -6,11 +6,15 @@ use super::*;
 pub(super) fn configure_windows_udp(socket: &std::net::UdpSocket) -> std::io::Result<bool> {
     use std::os::windows::io::AsRawSocket;
     use windows::Win32::Networking::WinSock::{
-        IP_DONTFRAGMENT, IPPROTO_IP, IPPROTO_IPV6, IPV6_DONTFRAG, SIO_UDP_CONNRESET, SOCKET,
-        SOCKET_ERROR, WSAGetLastError, WSAIoctl, setsockopt,
+        IP_DONTFRAGMENT, IPPROTO_IP, IPPROTO_IPV6, IPV6_DONTFRAG, SIO_UDP_CONNRESET, SO_RCVBUF,
+        SOCKET, SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, WSAIoctl, setsockopt,
     };
 
     let socket_handle = SOCKET(socket.as_raw_socket() as usize);
+    // 默认接收队列装不下突发的 Mesh 包。系统拒绝调大时保留原设置。
+    let capacity = (2i32 * 1024 * 1024).to_ne_bytes();
+    // SAFETY: socket 保持打开，SO_RCVBUF 使用四字节整数。
+    let _ = unsafe { setsockopt(socket_handle, SOL_SOCKET, SO_RCVBUF, Some(&capacity)) };
     let disable_reset = 0u32;
     let mut returned = 0u32;
     // SAFETY: socket 保持打开；输入与输出指针指向有效的四字节整数。
