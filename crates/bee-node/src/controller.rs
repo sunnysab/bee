@@ -66,6 +66,17 @@ struct BudgetReplacement {
     old_generation: u32,
 }
 
+impl ReadyTransport {
+    fn endpoint(self) -> crate::Endpoint {
+        use bee_core::transport::TransportKind;
+        crate::Endpoint {
+            socket: self.socket,
+            address: self.remote_addr,
+            tcp: matches!(self.kind, TransportKind::Tcp4 | TransportKind::Tcp6),
+        }
+    }
+}
+
 #[derive(Default)]
 enum DirectRecovery {
     #[default]
@@ -81,12 +92,7 @@ enum DirectRecovery {
 
 impl DirectRecovery {
     fn wait_for_probe(&mut self, view: ReadyTransport, now: u64) -> bool {
-        use bee_core::transport::TransportKind;
-        let endpoint = crate::Endpoint {
-            socket: view.socket,
-            address: view.remote_addr,
-            tcp: matches!(view.kind, TransportKind::Tcp4 | TransportKind::Tcp6),
-        };
+        let endpoint = view.endpoint();
         match *self {
             // 冷启动时中继可能先就绪，不应推迟首次直连。
             Self::Initial | Self::Direct => false,
@@ -1639,7 +1645,7 @@ impl Node {
         });
         let plans = planner.plan(graph, self.id(), peer, constraints)?;
         let mut direct = None;
-        let mut relay_ready = false;
+        let mut relay = None;
         if let Some(epoch) = epoch {
             for path in &target.paths {
                 if let Ok(view) = path.transport(self, now) {
@@ -1647,23 +1653,32 @@ impl Node {
                     if view.next_hop == peer {
                         direct = Some(view);
                     } else {
-                        relay_ready = true;
+                        relay = Some(view);
                     }
                 }
             }
         }
-        let manager = &mut self
+        let mode = self
             .enrollment
-            .as_mut()
+            .as_ref()
             .expect("enabled")
             .controller
-            .manager;
-        if manager.mode() != ScheduleMode::Failover {
+            .manager
+            .mode();
+        if mode != ScheduleMode::Failover {
             target.direct_recovery = DirectRecovery::Initial;
-        } else if relay_ready && let Some(view) = direct {
-            if target.direct_recovery.wait_for_probe(view, now) {
+        } else if let (Some(view), Some(standby)) = (direct, relay) {
+            // 直连探测连续重试时，先走没有同样异常的备用路径。仍按原期限撤销端点。
+            let delayed = self.udp_probe_delayed(peer, view.endpoint(), now)
+                && !self.udp_probe_delayed(standby.next_hop, standby.endpoint(), now);
+            if target.direct_recovery.wait_for_probe(view, now) || delayed {
                 // 仅降低优先级，中继失效时仍可立即使用直连。
-                manager.prioritize(view.path, u64::MAX)?;
+                self.enrollment
+                    .as_mut()
+                    .expect("enabled")
+                    .controller
+                    .manager
+                    .prioritize(view.path, u64::MAX)?;
             }
         } else if matches!(target.direct_recovery, DirectRecovery::Confirming { .. }) {
             target.direct_recovery = DirectRecovery::Relayed;
@@ -1724,13 +1739,6 @@ impl Node {
         if now < target.next_path_attempt {
             return Ok(());
         }
-        let mode = self
-            .enrollment
-            .as_ref()
-            .expect("enabled")
-            .controller
-            .manager
-            .mode();
         // 内核端点只绑定单个 UDP 地址族，可把另一槽位用于经过中继的独立路径。
         #[cfg(target_os = "linux")]
         let split_families = self.kernel_endpoints.is_empty();
@@ -1850,14 +1858,8 @@ impl Node {
             }
             _ => 0,
         };
-        let family_penalty = u64::from(self.path_runtime.endpoint_family_rank(crate::Endpoint {
-            address: view.remote_addr,
-            socket: view.socket,
-            tcp: matches!(
-                view.kind,
-                bee_core::transport::TransportKind::Tcp4 | bee_core::transport::TransportKind::Tcp6
-            ),
-        })) << 40;
+        let family_penalty =
+            u64::from(self.path_runtime.endpoint_family_rank(view.endpoint())) << 40;
         let priority = path
             .cost
             .saturating_add(route_penalty)
@@ -1934,15 +1936,7 @@ impl Node {
                                 .paths
                                 .route(candidate.id, now / 1000)
                                 .ok()?;
-                            let endpoint = crate::Endpoint {
-                                socket: view.socket,
-                                address: view.remote_addr,
-                                tcp: matches!(
-                                    view.kind,
-                                    bee_core::transport::TransportKind::Tcp4
-                                        | bee_core::transport::TransportKind::Tcp6
-                                ),
-                            };
+                            let endpoint = view.endpoint();
                             (route.epoch == epoch
                                 && route.frame_budget == replacement.requested
                                 && self

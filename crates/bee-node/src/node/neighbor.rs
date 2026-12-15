@@ -715,6 +715,24 @@ impl Node {
         self.last_probe = now;
         Ok(())
     }
+    #[cfg(any(test, target_os = "linux", windows))]
+    pub(crate) fn udp_probe_delayed(&self, peer: NodeId, endpoint: Endpoint, now: u64) -> bool {
+        !endpoint.tcp
+            && self.challenges.values().any(|c| {
+                c.retransmitted
+                    && c.sent_at.is_some()
+                    && c.expires > now
+                    && c.peer == peer
+                    && !c.tcp
+                    && c.socket == endpoint.socket
+                    && c.address == endpoint.address
+                    && self
+                        .pending
+                        .get(&c.message_id)
+                        .is_some_and(|p| p.attempt >= 2)
+            })
+    }
+
     pub(super) fn observe_neighbor_probe(
         &mut self,
         peer: NodeId,
@@ -1538,7 +1556,14 @@ mod probe_tests {
         let peer = retried[1].id();
         retried[0].probe_all(WALL, 0).unwrap();
         retried[0].maintain(WALL, 300).unwrap();
-        pump(&mut retried, 300).unwrap();
+        let endpoint = retried[0]
+            .udp_endpoint(peer, retried[1].addresses().unwrap()[0])
+            .unwrap();
+        assert!(!retried[0].udp_probe_delayed(peer, endpoint, 300));
+        retried[0].maintain(WALL, 700).unwrap();
+        assert!(retried[0].udp_probe_delayed(peer, endpoint, 700));
+        pump(&mut retried, 700).unwrap();
+        assert!(!retried[0].udp_probe_delayed(peer, endpoint, 700));
         let metrics = retried[0].transports.neighbors[&peer]
             .probes
             .values()
