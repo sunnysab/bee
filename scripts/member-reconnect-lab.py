@@ -130,7 +130,7 @@ def experiment(bee, work, workers):
 
         ready, paths, replies, latency, pings = {}, {}, {}, {}, {}
         stages = {"management_ms": {}, "session_ms": {}, "send_ms": {},
-                  "bootstrap_hop_ms": {}, "bootstrap_path_ms": {},
+                  "bootstrap_transport_ms": {}, "bootstrap_hop_ms": {}, "bootstrap_path_ms": {},
                   "return_path_ms": return_paths,
                   "ready_ms": ready, "path_ms": paths, "reply_ms": replies}
 
@@ -144,8 +144,8 @@ def experiment(bee, work, workers):
                 "delivered": stats["mesh"]["delivered"]}
 
         peaks = {i: {} for i in MEMBERS}
+        samples = {}
         while time.monotonic() - start < 25:
-            samples = {}
             for i in MEMBERS:
                 if nodes[i].poll() is not None:
                     report("member_exited", member=i, code=nodes[i].returncode)
@@ -177,9 +177,14 @@ def experiment(bee, work, workers):
                 if i in CLIENTS and i not in stages["bootstrap_path_ms"]:
                     stats = statistics(i)
                     observed = round((time.monotonic() - start) * 1000)
-                    if any(peer["node"] == node_ids[0] and peer.get("hop_epoch_installed")
-                           for peer in stats["members_detail"]):
-                        stages["bootstrap_hop_ms"].setdefault(i, observed)
+                    for peer in stats["members_detail"]:
+                        if peer["node"] != node_ids[0]:
+                            continue
+                        if peer.get("validated_tuples"):
+                            stages["bootstrap_transport_ms"].setdefault(i, observed)
+                        if peer.get("hop_epoch_installed"):
+                            stages["bootstrap_hop_ms"].setdefault(i, observed)
+                        break
                     if any(path["peer"] == node_ids[0] for path in stats["paths"]):
                         stages["bootstrap_path_ms"][i] = observed
                 if i in pings and pings[i].done() and i not in replies:
@@ -196,7 +201,7 @@ def experiment(bee, work, workers):
                        counters={j: counters(j) for j in MEMBERS})
                 return
             time.sleep(0.1)
-        report("timeout", **stages, peaks=peaks)
+        report("timeout", **stages, peaks=peaks, final=samples)
         raise RuntimeError("RECONNECT_TIMEOUT")
 
     try:
