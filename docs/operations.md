@@ -82,7 +82,7 @@ timeout 25s iperf3 -c "$DST" -B "$SRC" -p "$PORT" -n 20M -J
 
 Linux 用户态节点在转发表已确认、地址版本未变且只更新一条跨网防火墙规则或一条主体和资源范围明确的节点 ACL 时，会短暂推迟读取 UDP，让未读报文留在系统接收队列中。转发表重新确认或等待达到 50 毫秒后，节点在下一轮收包时按当前授权检查报文。视图仍不可用时继续拒绝转发。控制报文也可能延迟，接收队列满时仍会丢包。
 
-用 `bee member stats --json` 比较变更前后 `mesh.drop_reasons` 的增量。`MANAGEMENT_VIEW_UNAVAILABLE` 表示处理报文时视图不可用。若该计数未增加，在相同网络命名空间用 `ss -u -a -n -m` 分别核对 Bee 和应用套接字的接收队列及 `skmem` 中的丢包计数，再与应用收到的序号对照。
+用 `bee member stats --json` 比较变更前后 `mesh.drop_reasons` 的增量。`MANAGEMENT_VIEW_UNAVAILABLE` 表示处理报文时视图不可用。`ADDRESS_FORWARDING_PAUSED` 表示桥接器在地址转发暂停时从收件队列丢弃的包数，已计入 `bridge.dropped`，不能重复相加。若两项均未增加，在相同网络命名空间用 `ss -u -a -n -m` 分别核对 Bee 和应用套接字的接收队列及 `skmem` 中的丢包计数，再与应用收到的序号对照。
 
 ## 时钟与证书
 

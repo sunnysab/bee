@@ -959,7 +959,8 @@ impl Bridge {
         node.check_host_routes()?;
         let view = self.refresh_view(node, now)?;
         let peering = !node.peering_routes().is_empty();
-        if let Some((local, addresses)) = view.filter(|_| self.host.is_some() || peering) {
+        let forwarding = self.host.is_some() || peering;
+        if let Some((local, addresses)) = view.filter(|_| forwarding) {
             node.check_member_lease(node.id(), now, true)?;
             if self.host.is_some() {
                 self.reading = true;
@@ -985,7 +986,7 @@ impl Bridge {
             // 无可用地址视图时逐批消费，控制与运输仍在批次之间运行。
             let count = node.inbox.len().min(32);
             node.inbox.drain(..count);
-            self.stats.dropped += count as u64;
+            let mut dropped = count as u64;
             if self.host.is_none() {
                 self.stats.no_tun += count as u64;
             }
@@ -994,7 +995,11 @@ impl Bridge {
                 if node.receive_peering_ip(wall, now).is_none() {
                     break;
                 }
-                self.stats.dropped += 1;
+                dropped += 1;
+            }
+            self.stats.dropped += dropped;
+            if forwarding {
+                node.record_drop_count(Error::Invalid("ADDRESS_FORWARDING_PAUSED"), dropped);
             }
         }
         self.delivery_pending = node.peering.inbox_len() > 0
