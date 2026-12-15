@@ -426,6 +426,9 @@ pub(crate) struct Diagnostics {
 /// One published lookup batch: the latest value only, replaced in place.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Snapshot {
+    // 空查询保留有效批次时，仅测试记录查询进度，批次序号和过期时间不变。
+    #[cfg(all(test, feature = "connectivity-mapping"))]
+    pub(super) retained_sequence: u64,
     pub(super) sequence: u64,
     pub(super) generation: u64,
     pub(super) hints: Vec<SocketAddrV4>,
@@ -2543,6 +2546,10 @@ impl Worker {
                         error: Some("DISCOVERY_LOOKUP_EMPTY"),
                         ..Snapshot::default()
                     });
+                }
+                #[cfg(all(test, feature = "connectivity-mapping"))]
+                if retain {
+                    slot.as_mut().expect("retained batch").retained_sequence = self.sequence;
                 }
                 retain
             }

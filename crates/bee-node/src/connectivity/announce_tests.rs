@@ -81,7 +81,7 @@ impl Cycle {
             .ok_or(Error::Invalid("DISCOVERY_DISABLED"))?;
         let before = super::lock(&discovery.results)
             .as_ref()
-            .map_or(0, |batch| batch.sequence);
+            .map_or(0, |batch| batch.sequence.max(batch.retained_sequence));
         let handle = discovery.test_tracked_cycle()?;
         Ok(Self { handle, before })
     }
@@ -117,7 +117,7 @@ impl Cycle {
         if !super::lock(&discovery.results)
             .as_ref()
             .is_some_and(|batch| {
-                batch.sequence > self.before
+                batch.sequence.max(batch.retained_sequence) > self.before
                     && matches!(batch.error, None | Some("DISCOVERY_LOOKUP_EMPTY"))
             })
         {
