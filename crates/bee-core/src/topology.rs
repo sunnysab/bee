@@ -1184,7 +1184,7 @@ impl Topology {
     }
 
     /// 仅返回与当前节点启动实例和票据版本一致的网关公告。
-    pub fn gateway_contexts(&self, id: &NodeId, wall: u64, now: u64) -> Option<&[[u8; 16]]> {
+    pub fn gateway_record(&self, id: &NodeId, wall: u64, now: u64) -> Option<&Record> {
         let node = self.nodes.get(id)?;
         let slot = self.gateways.get(id)?;
         if !node.live(wall, now)
@@ -1193,7 +1193,11 @@ impl Topology {
         {
             return None;
         }
-        match &slot.record.as_ref()?.body {
+        slot.record.as_ref()
+    }
+
+    pub fn gateway_contexts(&self, id: &NodeId, wall: u64, now: u64) -> Option<&[[u8; 16]]> {
+        match &self.gateway_record(id, wall, now)?.body {
             Body::Gateways { contexts, .. } => Some(contexts),
             _ => None,
         }

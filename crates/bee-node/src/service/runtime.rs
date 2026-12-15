@@ -1413,6 +1413,7 @@ fn configure_member_peering(
                 crate::peering::GatewayGroup {
                     candidates,
                     selected: None,
+                    recovering: None,
                 },
             );
         }
@@ -1527,6 +1528,12 @@ pub(crate) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
                     json!(group.selected.map(|(gateway, _)| hex(&gateway)));
                 mapping["selected_context"] =
                     json!(group.selected.map(|(_, context)| hex(&context.bytes())));
+                mapping["recovering_gateway"] = json!(
+                    group
+                        .recovering
+                        .as_ref()
+                        .map(|pending| hex(&pending.gateway))
+                );
                 mapping["gateway_candidates"] =
                     json!(group.candidates.iter().map(|(gateway, context)| json!({
                     "gateway": hex(gateway), "context": hex(&context.bytes()),

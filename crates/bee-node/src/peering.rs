@@ -109,9 +109,17 @@ pub struct GatewayConfig {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) struct GatewayRecovery {
+    pub gateway: NodeId,
+    pub boot: [u8; 16],
+    pub sequence: u64,
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) struct GatewayGroup {
     pub candidates: Vec<(NodeId, PeerContextId)>,
     pub selected: Option<(NodeId, PeerContextId)>,
+    pub recovering: Option<GatewayRecovery>,
 }
 
 #[derive(Default)]

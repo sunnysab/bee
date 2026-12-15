@@ -503,6 +503,10 @@ fn gateway_selection(report: &mut Report, mapping: &Value, context: &str) {
         ),
         _ => (Level::Warning, "成员未完整报告网关选择".into()),
     };
+    let recovery = mapping["recovering_gateway"]
+        .as_str()
+        .map(|gateway| format!("。等待优先网关 {gateway} 再次发布可达性公告"))
+        .unwrap_or_default();
     let candidates = candidates
         .iter()
         .map(|candidate| {
@@ -521,7 +525,7 @@ fn gateway_selection(report: &mut Report, mapping: &Value, context: &str) {
         "peering_gateway",
         level,
         format!(
-            "主网关上下文 {context}，{selection}。候选（{candidates}）。\
+            "主网关上下文 {context}，{selection}{recovery}。候选（{candidates}）。\
              公告和成员选择不能证明业务已获授权，请按已选上下文核对两侧网关的会话和转发规则"
         ),
     );

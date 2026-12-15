@@ -1329,19 +1329,41 @@ impl Node {
         let state = self.enrollment.as_ref().expect("enabled");
         let mut groups = std::mem::take(&mut self.peering.gateway_groups);
         for group in groups.values_mut() {
-            group.selected = group
-                .candidates
-                .iter()
-                .copied()
-                .find(|&(gateway, context)| {
-                    graph.nodes.contains_key(&gateway)
-                        && state.controller.routes.contains_key(&gateway)
-                        && self.check_member_lease(gateway, now, true).is_ok()
-                        && self
-                            .check_management_access(gateway, true, Some(now))
-                            .is_ok()
-                        && self.gateway_advertised(gateway, context, wall, now)
-                });
+            let eligible = |&(gateway, context): &(NodeId, PeerContextId)| {
+                graph.nodes.contains_key(&gateway)
+                    && state.controller.routes.contains_key(&gateway)
+                    && self.check_member_lease(gateway, now, true).is_ok()
+                    && self
+                        .check_management_access(gateway, true, Some(now))
+                        .is_ok()
+                    && self.gateway_advertised(gateway, context, wall, now)
+            };
+            let best = group.candidates.iter().copied().find(eligible);
+            let previous = group.recovering.take();
+            // 首选和故障转移不等待。仅在当前网关仍可用时，要求优先级更高的网关再次发布公告。
+            if let Some((gateway, _)) = best
+                && best != group.selected
+                && group.selected.as_ref().is_some_and(eligible)
+            {
+                let boot = graph.nodes[&gateway].boot;
+                let Some(record) = state.autonomy.topology.gateway_record(&gateway, wall, now)
+                else {
+                    continue;
+                };
+                if !previous.is_some_and(|pending| {
+                    pending.gateway == gateway
+                        && pending.boot == boot
+                        && record.sequence > pending.sequence
+                }) {
+                    group.recovering = Some(crate::peering::GatewayRecovery {
+                        gateway,
+                        boot,
+                        sequence: record.sequence,
+                    });
+                    continue;
+                }
+            }
+            group.selected = best;
         }
         self.peering.gateway_groups = groups;
     }
