@@ -242,6 +242,8 @@ fn udp_batches_preserve_arrival_order_across_replay_and_bad_tag() {
         if index == 3 {
             let socket = &nodes[0].transports.sockets[0];
             socket.send_to(&frames[0], remote).unwrap();
+            // 不参与并行预检的帧不能错移后续成员帧的校验结果。
+            socket.send_to(&[0; 8], remote).unwrap();
             *frames[0].last_mut().unwrap() ^= 1;
             socket.send_to(&frames[0], remote).unwrap();
         }

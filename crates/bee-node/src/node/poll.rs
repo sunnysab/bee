@@ -360,6 +360,7 @@ impl Node {
             }
         }
         self.expire_udp_pmtu(now);
+        let mut jobs = Vec::new();
         for socket_index in 0..if self.transports.tcp_only {
             0
         } else {
@@ -426,30 +427,46 @@ impl Node {
                     }
                 };
                 remaining -= count;
-                let mut checked =
-                    if batch
-                        && self.crypto.parallel(count)
-                        && received[..count].iter().map(|(n, _)| *n).sum::<usize>()
-                            >= crate::crypto::MIN_BATCH_BYTES
-                        && !self.transports.trusted_sockets.contains(&socket_index)
+                // 跨网、控制和中继帧不占计算线程。只按可预检的成员帧数和字节数分派任务。
+                let mut prepared = [false; Self::UDP_RECEIVE_BATCH];
+                let mut bytes = 0;
+                if batch
+                    && self.crypto.parallel(count)
+                    && received[..count].iter().map(|(n, _)| *n).sum::<usize>()
+                        >= crate::crypto::MIN_BATCH_BYTES
+                    && !self.transports.trusted_sockets.contains(&socket_index)
+                {
+                    for (i, (buffer, &(n, address))) in
+                        buffers.iter().zip(&received[..count]).enumerate()
                     {
-                        let mut jobs = buffers.iter().zip(&received[..count]).map(
-                            |(buffer, &(n, address))| {
-                                self.prepare_member_frame(socket_index, address, &buffer[..n], now)
-                            },
-                        );
-                        Some(self.crypto.map(&mut jobs, |job| {
-                            job.map(bee_core::session::OpenFrame::check)
-                        })?)
-                    } else {
-                        None
-                    };
-                for (buffer, &(n, address)) in buffers.iter_mut().zip(&received[..count]) {
+                        if let Some(job) =
+                            self.prepare_member_frame(socket_index, address, &buffer[..n], now)
+                        {
+                            prepared[i] = true;
+                            bytes += n;
+                            jobs.push(job);
+                        }
+                    }
+                }
+                let mut checked = if self.crypto.parallel(jobs.len())
+                    && bytes >= crate::crypto::MIN_BATCH_BYTES
+                {
+                    Some(
+                        self.crypto
+                            .map(&mut jobs.drain(..), bee_core::session::OpenFrame::check)?,
+                    )
+                } else {
+                    jobs.clear();
+                    None
+                };
+                for (i, (buffer, &(n, address))) in
+                    buffers.iter_mut().zip(&received[..count]).enumerate()
+                {
                     let check = checked
                         .as_mut()
+                        .filter(|_| prepared[i])
                         .and_then(Iterator::next)
-                        .transpose()?
-                        .flatten();
+                        .transpose()?;
                     if batch {
                         let local = self.transports.udp_local(socket_index)?;
                         if let Err(error) = self.native_io.check_received_udp(local, address) {
