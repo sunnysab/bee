@@ -2223,13 +2223,13 @@ mod tests {
     }
 
     pub(super) fn approve(
-        dir: &Path,
-        name: &str,
+        path: &Path,
         node: &Identity,
         root: &Identity,
         declaration: &ExportDeclaration,
         address: [u8; 4],
         remote: NodeId,
+        transit: Option<(NodeId, bee_core::peering::transit::TransitScope)>,
     ) {
         use bee_core::management::{
             self as gov, Action, Claims, Op, PERMANENT, PeeringApproval, State,
@@ -2265,7 +2265,7 @@ mod tests {
         apply(Action::AddMember(gov::AddMember {
             node: node.id(),
             expires: PERMANENT,
-            relay: false,
+            relay: transit.is_some(),
             data: true,
         }));
         apply(Action::ReserveAddress(gov::ReserveAddress {
@@ -2278,6 +2278,27 @@ mod tests {
             generation: 1,
             valid_until: PERMANENT,
         }));
+        if let Some((owner, scope)) = transit {
+            apply(Action::AddMember(gov::AddMember {
+                node: owner,
+                expires: PERMANENT,
+                relay: false,
+                data: true,
+            }));
+            apply(Action::ReserveAddress(gov::ReserveAddress {
+                claim: [2; 32],
+                realm: [1; 16],
+                pool: [1; 16],
+                node: owner,
+                address: [10, 1, 0, 1].into(),
+                kind: gov::ClaimKind::Static,
+                generation: 1,
+                valid_until: PERMANENT,
+            }));
+            apply(Action::PeeringApproval(
+                scope.approval(1, [0; 32], true).unwrap(),
+            ));
+        }
         use bee_core::firewall::{Direction, FirewallRule};
         let context =
             PeerContextId::derive((network, node.id()), (declaration.publisher, remote)).unwrap();
@@ -2314,7 +2335,7 @@ mod tests {
         }));
         crate::management::initialize_rejoin(
             &crate::management::Config {
-                state_file: dir.join(name).with_extension("management"),
+                state_file: path.with_extension("management"),
                 governance_public: root.public(),
                 realm: [1; 16],
                 epoch: 1,
@@ -2356,8 +2377,24 @@ mod tests {
         let a_ticket = ticket(&a_root, a_id.0, a.public());
         let b_ticket = ticket(&b_root, b_id.0, b.public());
         if let Some([local, remote]) = declarations {
-            approve(dir, "a", &a, &a_root, remote, [10, 1, 0, 1], b.id());
-            approve(dir, "b", &b, &b_root, local, [10, 2, 0, 1], a.id());
+            approve(
+                &dir.join("a"),
+                &a,
+                &a_root,
+                remote,
+                [10, 1, 0, 1],
+                b.id(),
+                None,
+            );
+            approve(
+                &dir.join("b"),
+                &b,
+                &b_root,
+                local,
+                [10, 2, 0, 1],
+                a.id(),
+                None,
+            );
         }
         let mut a = bind_member(dir, a, &a_ticket, a_root.public(), "a");
         let mut b = bind_member(dir, b, &b_ticket, b_root.public(), "b");

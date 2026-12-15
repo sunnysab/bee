@@ -361,7 +361,10 @@ impl Node {
         grant: &MemberGrant,
     ) -> Result<()> {
         if route.export_prefixes.iter().all(|prefix| {
-            granted(prefix.addr(), grant) || self.transit_covers_export(link, grant, *prefix)
+            granted(prefix.addr(), grant)
+                || route.import_prefixes.iter().any(|remote| {
+                    self.transit_covers_export(link, grant, prefix.addr(), remote.addr(), None)
+                })
         }) {
             Ok(())
         } else {
@@ -373,7 +376,9 @@ impl Node {
         &self,
         link: &DynamicLink,
         member: &MemberGrant,
-        prefix: CidrPrefix,
+        source: IpAddr,
+        destination: IpAddr,
+        now: Option<u64>,
     ) -> bool {
         let Some(declaration) = &link.local_declaration else {
             return false;
@@ -381,8 +386,17 @@ impl Node {
         let Some(view) = &self.access_gate.management_view else {
             return false;
         };
-        let wall = view.wall_at(None);
-        if declaration.issuer != link.id.local_root
+        let Some(enrollment) = &self.enrollment else {
+            return false;
+        };
+        let wall = view.wall_at(now).max(enrollment.wall);
+        if !enrollment.own.claims.relay
+            || enrollment.own.claims.revision != member.ticket_revision
+            || !view
+                .state
+                .member(&self.id(), wall)
+                .is_some_and(|m| m.data && m.relay)
+            || declaration.issuer != link.id.local_root
             || declaration.publisher_root != link.id.local_root
             || declaration.recipient_root != link.id.remote_root
             || declaration
@@ -392,7 +406,9 @@ impl Node {
             return false;
         }
         link.transit_grants.iter().any(|transit| {
-            if !transit.scope.source.covers(&prefix) {
+            if !transit.scope.source.contains(source)
+                || !transit.scope.destination.contains(destination)
+            {
                 return false;
             }
             let Ok(scope) = TransitScope::for_declaration(
@@ -416,8 +432,8 @@ impl Node {
                     link.id.pair.bytes()[..16]
                         .try_into()
                         .expect("网络对长度固定"),
-                    prefix.addr(),
-                    scope.destination.addr(),
+                    source,
+                    destination,
                     wall,
                 )
                 .is_ok()
@@ -441,9 +457,9 @@ impl Node {
         for prefix in &route.export_prefixes {
             let address = prefix.addr();
             let owner = view.addresses.member_owner_at(address, &view.state, wall);
-            if owner == Some(self.id())
-                || (owner.is_some() && self.transit_covers_export(link, &link.local_grant, *prefix))
-            {
+            // 上面已用成员凭据或过境许可核对导出。成员凭据只能对应本机地址。
+            let local = granted(address, &link.local_grant);
+            if owner.is_some_and(|id| (id == self.id()) == local) {
                 continue;
             }
             // 重启时 IPAM 从治理记录重建静态保留地址。观察期只允许登记配置，
@@ -451,7 +467,7 @@ impl Node {
             if !registering
                 || !view.addresses.entries().iter().any(|entry| {
                     entry.address == address
-                        && entry.node == self.id()
+                        && (entry.node == self.id()) == local
                         && entry.kind == bee_core::management::ClaimKind::Static
                         && entry.phase == bee_core::ipam::Phase::Tentative
                         && entry.valid_until > wall
@@ -613,11 +629,24 @@ impl Node {
         remote: IpAddr,
         now: u64,
     ) -> bool {
-        self.peering_import(remote).is_some_and(|route| {
-            route.context == context
-                && route.local_gateway == self.id()
-                && self.peering_member_shape(route, peer, local, remote, now)
-        })
+        let Some(route) = self.peering_import(remote) else {
+            return false;
+        };
+        if route.context != context
+            || route.local_gateway != self.id()
+            || !self.peering_member_shape(route, peer, local, remote, now)
+        {
+            return false;
+        }
+        if self.peering.peers.contains_key(&context.bytes()) {
+            return true;
+        }
+        // 两个方向都按原始成员发往对端的地址对核验，不能借用尚未握手的续签凭据。
+        let Some(entry) = self.peering.dynamic_session(context) else {
+            return false;
+        };
+        let link = &self.peering.dynamic_links[&context.bytes()];
+        self.transit_covers_export(link, &entry.local_grant, local, remote, Some(now))
     }
 
     pub(crate) fn peering_is_member_address(

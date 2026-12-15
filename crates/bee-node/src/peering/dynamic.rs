@@ -165,7 +165,7 @@ pub struct DynamicPeeringEntry {
     pub instance: SessionInstance,
     pub local_label: u16,
     pub(super) remote_ready: Option<RemoteReady>,
-    local_grant: MemberGrant,
+    pub(super) local_grant: MemberGrant,
     continuity: [u8; 16],
     generation: u64,
     flight: DynamicFlight,
@@ -3095,24 +3095,33 @@ mod tests {
         let ([mut a, mut gateway], _, root, ticket) =
             setup_with_roots(dir.path(), root, gateway_root, Some([&local, &remote]));
         let identity = Identity::generate().unwrap();
-        let ticket = Ticket::sign(
+        let relay_ticket = Ticket::sign(
             TicketClaims {
                 subject: identity.public(),
-                ..ticket.claims
+                relay: true,
+                ..ticket.claims.clone()
             },
             &root,
         )
         .unwrap();
+        let scope = TransitScope::for_declaration(
+            &local,
+            [3; 32],
+            CidrPrefix::new([10, 1, 0, 0].into(), 24).unwrap(),
+            import_prefixes()[0],
+        )
+        .unwrap();
         approve(
-            dir.path(),
-            "c",
+            &dir.path().join("c"),
             &identity,
             &root,
             &remote,
             [10, 1, 0, 2],
             gateway.id(),
+            Some((a.id(), scope)),
         );
-        let mut c = bind_member(dir.path(), identity, &ticket, root.public(), "c");
+        let mut c = bind_member(dir.path(), identity, &relay_ticket, root.public(), "c");
+        c.admit_member_ticket(ticket, WALL, 0).unwrap();
         for node in [&mut a, &mut gateway] {
             node.peering.peers.clear();
             node.peering.endpoints.clear();
@@ -3123,7 +3132,10 @@ mod tests {
             let mut grant = dynamic_grant(&member.identity, &issuer, &local);
             grant.addresses[0].address = [10, 1, 0, octet].into();
             let grant = grant.sign(&issuer).unwrap();
-            let local_prefix = vec![CidrPrefix::new(grant.addresses[0].address, 32).unwrap()];
+            let mut local_prefix = vec![CidrPrefix::new(grant.addresses[0].address, 32).unwrap()];
+            if octet == 2 {
+                local_prefix.extend(prefixes());
+            }
             let remote_prefix = import_prefixes();
             for (node, own, peer, declaration, endpoints, export, import) in [
                 (
@@ -3155,15 +3167,7 @@ mod tests {
                     )
                     .unwrap();
                 let mut transit_grants = Vec::new();
-                let mut import_prefixes = import.clone();
-                if octet == 2 && peer.subject == grant.subject {
-                    let scope = TransitScope::for_declaration(
-                        &local,
-                        grant.audience,
-                        CidrPrefix::new([10, 1, 0, 0].into(), 24).unwrap(),
-                        remote_prefix[0],
-                    )
-                    .unwrap();
+                if octet == 2 {
                     transit_grants.push(
                         TransitGrant {
                             scope,
@@ -3178,16 +3182,16 @@ mod tests {
                         .sign(&root)
                         .unwrap(),
                     );
-                    import_prefixes.push(CidrPrefix::new([10, 1, 0, 1].into(), 32).unwrap());
                 }
                 node.register_dynamic_link(DynamicLinkConfig {
                     transit_grants,
-                    local_declaration: None,
+                    local_declaration: (octet == 2 && own.subject == grant.subject)
+                        .then(|| Arc::new(local.clone())),
                     local_grant: own.clone(),
                     trust,
                     endpoints,
                     export_prefixes: export.clone(),
-                    import_prefixes,
+                    import_prefixes: import.clone(),
                 })
                 .unwrap();
             }
@@ -3224,6 +3228,20 @@ mod tests {
         assert!(transit(contexts[1], [10, 1, 2, 1], destination, WALL).is_err());
         assert!(transit(contexts[1], source, [10, 2, 0, 2], WALL).is_err());
         assert!(transit(contexts[1], source, destination, WALL + 60).is_err());
+        let can_forward = |now| {
+            c.peering_gateway_member_shape(
+                contexts[1],
+                a.id(),
+                source.into(),
+                destination.into(),
+                now,
+            )
+        };
+        assert!(can_forward(5));
+        let view = c.access_gate.management_view.as_ref().unwrap();
+        let deadline = view.now + (WALL + 60 - view.wall) * 1000;
+        assert!(can_forward(deadline - 1));
+        assert!(!can_forward(deadline));
         let mut duplicate = gateway
             .peering
             .dynamic_session(contexts[1])
@@ -3313,6 +3331,49 @@ mod tests {
                 .context,
             contexts[0]
         );
+        // 在两条链路仍有效、过境许可尚未过期时撤销本地批准。
+        use bee_core::management::{Action, Claims, Op, PERMANENT};
+        let state = c.authorized_config().unwrap();
+        let key = scope.approval(1, [0; 32], true).unwrap().import_key;
+        let current = state.peering_approval(&key).unwrap();
+        let revoke = Op::signed(
+            &root,
+            Claims {
+                network: local.publisher,
+                epoch: 1,
+                author_seq: state.next_root_sequence().unwrap(),
+                issued: wall,
+                expires: PERMANENT,
+                capability_proof: [0; 32],
+                parents: vec![],
+            },
+            Action::PeeringApproval(scope.approval(1, current.op, false).unwrap()),
+        )
+        .unwrap();
+        let now = retry + 10;
+        let forwarded = |relay: &Node| {
+            relay.peering_gateway_member_shape(
+                contexts[1],
+                a.id(),
+                source.into(),
+                destination.into(),
+                now,
+            )
+        };
+        assert!(forwarded(&c));
+        c.attach_management_signer(root).unwrap();
+        c.submit_config(revoke, wall, now).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !c.authorized_config().is_ok_and(|state| {
+            state
+                .peering_approval(&key)
+                .is_some_and(|entry| !entry.approval.enabled)
+        }) {
+            c.management_tick(wall, now).unwrap();
+            assert!(std::time::Instant::now() < deadline);
+        }
+        assert!(c.peering_forwarding_session(contexts[1], wall, now).is_ok());
+        assert!(!forwarded(&c));
     }
 
     fn pending_pair(dir: &Path) -> (Node, Node, PeerContextId) {
