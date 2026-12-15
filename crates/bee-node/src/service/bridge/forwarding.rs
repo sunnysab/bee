@@ -218,7 +218,9 @@ impl Bridge {
         let (context, session, grant) = match received.scope {
             SessionScope::Peering(context) => {
                 let forwarding = node.peering_forwarding_session(context, wall, now)?;
-                if forwarding.data_epoch != received.epoch {
+                if forwarding.data_epoch != received.epoch
+                    && !node.static_ingress_epoch(context, received.epoch, wall, now)
+                {
                     return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
                 }
                 (context, forwarding, None)

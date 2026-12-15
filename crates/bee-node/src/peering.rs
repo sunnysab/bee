@@ -214,6 +214,7 @@ struct Peer {
     tickets: TicketStore,
     attempt: Option<Attempt>,
     active: Option<Channel>,
+    retiring: Option<Box<Channel>>,
     next_dial: u64,
     endpoint_cursor: usize,
     dns_candidates: Vec<SocketAddr>,
@@ -493,6 +494,7 @@ impl Peering {
             .values()
             .map(|peer| {
                 usize::from(peer.active.is_some())
+                    + usize::from(peer.retiring.is_some())
                     + usize::from(
                         peer.attempt
                             .as_ref()
@@ -600,6 +602,7 @@ impl Node {
                     tickets,
                     attempt: None,
                     active: None,
+                    retiring: None,
                     next_dial: now,
                     endpoint_cursor: 0,
                     dns_candidates: Vec::new(),
@@ -781,15 +784,35 @@ impl Node {
         })
     }
 
+    pub(crate) fn static_ingress_epoch(
+        &self,
+        context: PeerContextId,
+        epoch: EpochId,
+        wall: u64,
+        now: u64,
+    ) -> bool {
+        let Some(peer) = self.peering.peers.get(&context.bytes()) else {
+            return false;
+        };
+        let Ok((ticket, _)) = self.live_local_peering(wall, now) else {
+            return false;
+        };
+        let live = |ch: &Channel| ch.live(&peer.config.trust, ticket.claims.revision, wall, now);
+        peer.active.as_ref().is_some_and(|active| {
+            live(active)
+                && (active.keys.data.epoch == epoch
+                    || peer
+                        .retiring
+                        .as_ref()
+                        .is_some_and(|old| old.keys.data.epoch == epoch && live(old)))
+        })
+    }
+
     pub fn receive_peering_ip(&mut self, wall: u64, now: u64) -> Option<Received> {
         while let Some(packet) = self.peering.inbox.pop_front() {
             let valid = match packet.scope {
                 SessionScope::Peering(context) => {
-                    self.verified_gateway(context, wall, now).is_some()
-                        && self.peering.peers[&context.bytes()]
-                            .active
-                            .as_ref()
-                            .is_some_and(|c| c.keys.data.epoch == packet.epoch)
+                    self.static_ingress_epoch(context, packet.epoch, wall, now)
                 }
                 SessionScope::Dynamic(link) => {
                     link.remote_node == packet.peer
@@ -1565,6 +1588,10 @@ impl Node {
                 };
                 let keys = state.finish(trust, wall, now)?;
                 peer.tickets.save(trust)?;
+                // 同一上下文至多占用两代会话，准备下一代前释放旧接收窗口。
+                if let Some(old) = peer.retiring.take() {
+                    self.retire_peering_channel(trust.context(), &old, now);
+                }
                 if self.session_engine.session_count()
                     + self.peering.sessions()
                     + usize::from(peer.active.is_some())
@@ -1724,20 +1751,23 @@ impl Node {
                 });
             }
             // 只有双方签名的 READY 指向同一仍有效的旧会话，才沿用连接跟踪。
-            if let Some(old) = &peer.active
-                && !peer.rebind_pending
-                && old.live(trust, local_revision, wall, now)
-                && ch.previous_epoch == Some(old.keys.data.epoch)
-                && ch
-                    .remote_ready
-                    .is_some_and(|r| r.previous_epoch == ch.previous_epoch)
-            {
-                ch.continuity = old.continuity;
+            if let Some(mut old) = peer.active.take() {
+                if !peer.rebind_pending
+                    && old.live(trust, local_revision, wall, now)
+                    && ch.previous_epoch == Some(old.keys.data.epoch)
+                    && ch
+                        .remote_ready
+                        .is_some_and(|r| r.previous_epoch == ch.previous_epoch)
+                {
+                    ch.continuity = old.continuity;
+                    old.lease = old.lease.min(now.saturating_add(HALF_OPEN_TTL_MS));
+                    peer.retiring = Some(Box::new(old));
+                } else {
+                    self.retire_peering_channel(trust.context(), &old, now);
+                }
             }
             peer.rebind_pending = false;
-            if let Some(old) = peer.active.replace(*ch) {
-                self.retire_peering_channel(trust.context(), &old, now);
-            }
+            peer.active = Some(*ch);
         }
         Ok(())
     }
@@ -1791,11 +1821,19 @@ impl Node {
         if bytes.len() > bee_wire::DATA_FRAME_MAX {
             return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
         }
-        let ch = peer
+        let active = peer
             .active
             .as_mut()
             .filter(|c| c.endpoint == endpoint)
             .ok_or(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"))?;
+        let ch = if let Some(old) = peer.retiring.as_deref_mut()
+            && old.endpoint == endpoint
+            && bee_wire::hop_fields(bytes)?.1 == old.local_label
+        {
+            old
+        } else {
+            active
+        };
         if self.inbox.len() + self.peering.inbox.len() >= self.limits.inbox {
             return Err(Error::Invalid("INBOX_RESOURCE_LIMITED"));
         }
@@ -1953,6 +1991,12 @@ impl Node {
         {
             self.retire_peering_channel(trust.context(), &ch, now);
         }
+        if peer.retiring.as_ref().is_some_and(|old| {
+            peer.active.is_none() || revision.is_none_or(|r| !old.live(trust, r, wall, now))
+        }) && let Some(old) = peer.retiring.take()
+        {
+            self.retire_peering_channel(trust.context(), &old, now);
+        }
     }
 
     pub(crate) fn close_peering(&mut self, now: u64) {
@@ -1964,6 +2008,9 @@ impl Node {
             let context = peer.config.trust.context();
             if let Some(active) = peer.active {
                 self.retire_peering_channel(context, &active, now);
+            }
+            if let Some(old) = peer.retiring {
+                self.retire_peering_channel(context, &old, now);
             }
             if let Some(Attempt {
                 phase: Phase::Ready(staged),
@@ -2658,7 +2705,16 @@ mod tests {
 
         let initial = a.peering_forwarding_session(context, WALL, 80_000).unwrap();
         let mut previous = initial.data_epoch;
+        let seal = |ch: &Channel, now: u64| {
+            let label = ch.remote_ready.unwrap().label;
+            let mut frame = ch.keys.data.encrypt(&ip, label, 1, now / 1000).unwrap();
+            frame.extend(ch.keys.hop.send.tag(ch.id, 1, &frame).unwrap());
+            frame
+        };
         for now in [90_000, 100_000] {
+            let old = a.peering.peers[&key].active.as_ref().unwrap();
+            let mut delayed = seal(old, now);
+            let mut expired = seal(old, now);
             // 只提前本代换钥时间，保活与票据期限不变。
             for node in [&mut a, &mut b] {
                 let peer = node.peering.peers.get_mut(&key).unwrap();
@@ -2679,10 +2735,8 @@ mod tests {
             );
             let ch = a.peering.peers[&key].active.as_ref().unwrap();
             assert_eq!(ch.previous_epoch, Some(previous));
-            let label = ch.remote_ready.unwrap().label;
-            let mut frame = ch.keys.data.encrypt(&ip, label, 1, now / 1000).unwrap();
+            let mut frame = seal(ch, now);
             assert_eq!(DataHeader::decode(&frame).unwrap().counter, 0);
-            frame.extend(ch.keys.hop.send.tag(ch.id, 1, &frame).unwrap());
             let from = a.addresses().unwrap()[0];
             b.datagram_at(0, from, &mut frame, WALL, now, true).unwrap();
             assert_eq!(b.receive_peering_ip(WALL, now).unwrap().packet, ip);
@@ -2690,6 +2744,19 @@ mod tests {
                 b.datagram_at(0, from, &mut frame, WALL, now, true),
                 Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
             ));
+            b.datagram_at(0, from, &mut delayed, WALL, now, true)
+                .unwrap();
+            assert_eq!(b.receive_peering_ip(WALL, now).unwrap().epoch, previous);
+            assert!(matches!(
+                b.datagram_at(0, from, &mut delayed, WALL, now, true),
+                Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+            ));
+            let end = now + HALF_OPEN_TTL_MS;
+            assert!(
+                b.datagram_at(0, from, &mut expired, WALL, end, true)
+                    .is_err()
+            );
+            assert!(b.peering.peers[&key].retiring.is_none());
             previous = current.data_epoch;
         }
     }
