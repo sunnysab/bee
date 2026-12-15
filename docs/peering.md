@@ -250,6 +250,26 @@ observations_file = "/var/lib/bee/peering/local-observations"
 
 申请方须与签发服务建立已认证的本网直邻连接；同机时直接调用签发函数。Ticket 和治理成员均须有 `data`、`relay` 权限。只签发一个在声明范围内、已物化的本网静态保留 IPv4 地址，按地址升序选择；动态地址和 Guest 地址不符合占用条件。凭据有效期受 Ticket、成员、地址、声明和 300 秒上限共同约束。剩余 60 秒时申请新凭据，失败后每 5 秒重试。签发与安装时重新读取本网观察文件并验证当前批准。启用自动续签后，常规续签只更新内存；声明轮换后，成员将首张新版凭据写回 `grant_file`，供下次启动使用。
 
+## 批准与撤销过境范围
+
+在 A 侧完成本网声明的观察和批准后，使用具有网络级 `MANAGE_PEERING` 权限的身份执行以下命令。沿用上文的 Bash 变量。源和目的按原始请求方向填写，必须分别在声明的源和目的范围内。每对地址段独立批准。批准范围不会自动签发许可或添加防火墙规则。
+
+```bash
+transit=("${export_args[@]}" --declaration "$local_digest" \
+  --source 10.40.0.1/32 --destination 10.50.0.1/32 \
+  --admin-key "$KEY" --signer "$KEY" --socket "$ADMIN" --wait --json)
+bee peering transit-approve "${transit[@]}" --revision 1 \
+  --observations-file "$DIR/local-observations"
+```
+
+确认返回的 `committed` 为 `true`，保留 `op_id`。需要停止代发时，将该值赋给 `OP`，使用相同的声明、地址段和修订号撤销。撤销不依赖观察文件，声明文件仍需通过签名和有效期检查。
+
+```bash
+bee peering transit-revoke "${transit[@]}" --revision 1 --expected-op "$OP"
+```
+
+重新批准时使用撤销返回的 `op_id` 作为 `--expected-op`，并把 `--revision` 提高到 2。旧修订号或过时的操作编号都会被拒绝。若返回 `PERMISSION_DENIED`，除检查签名和治理权限外，还应核对这两个值。治理提交成功后，其他成员仍需同步该变更。
+
 ## 运行中延长声明期限
 
 Linux 自动续签链路支持同一代内提高版本并延长到期时间。双方网络、方向、治理根、受众、主体、凭据签发者、网关和地址范围保持一致。成员沿用 TOML 中的文件路径，无需发送 SIGHUP。更换信任根、签发者、路由或文件路径需要重新配置并重启。撤销、缩权、跨代更新没有旧批准宽限期。

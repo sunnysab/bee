@@ -1,12 +1,15 @@
 //! 观察本网导出或对端导入的签名声明，并将批准绑定到已持久化的观察记录。
 use super::{Args, BAD, Result, client::Client};
-use crate::{cli::peering::purpose, provision};
+use crate::{
+    cli::peering::{prefix, purpose},
+    provision,
+};
 use bee_core::{
     management::{
         Action, MAX_PEERING_OBSERVATIONS_BYTES, PeeringApproval, PeeringObservationKey,
         PeeringObservationStore, PeeringVersion, State, peering_content_digest,
     },
-    peering::{EXPORT_DECLARATION_MAX_BYTES, ExportDeclaration},
+    peering::{EXPORT_DECLARATION_MAX_BYTES, ExportDeclaration, transit::TransitScope},
 };
 use bee_node::{management::store::Store, management_rpc::hex};
 use serde_json::{Value, json};
@@ -151,7 +154,7 @@ pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
     }))
 }
 
-pub(super) fn approve(args: &mut Args<'_>, head: &Value) -> Result<Action> {
+pub(super) fn approval(command: &str, args: &mut Args<'_>, head: &Value) -> Result<Action> {
     let import = Declaration::read(args)?;
     let digest = provision::decode(args.get("--declaration")?)?;
     if head["network"] != hex(&import.local)
@@ -160,13 +163,33 @@ pub(super) fn approve(args: &mut Args<'_>, head: &Value) -> Result<Action> {
     {
         return Err("PEERING_DECLARATION_MISMATCH".into());
     }
-    let store = load(Path::new(args.get("--observations-file")?))?;
-    import.require_current(&store)?;
+    let revoke = command == "transit-revoke";
+    if !revoke {
+        let store = load(Path::new(args.get("--observations-file")?))?;
+        import.require_current(&store)?;
+    }
     let expected_op = args
         .take("--expected-op")
         .map(provision::decode)
         .transpose()?
         .unwrap_or_default();
+    if matches!(command, "transit-approve" | "transit-revoke") {
+        if import.local != import.key.publisher || (revoke && expected_op == [0; 32]) {
+            return Err(BAD.into());
+        }
+        let scope = TransitScope::for_declaration(
+            &import.declaration,
+            import.key.scope,
+            prefix(args.get("--source")?)?,
+            prefix(args.get("--destination")?)?,
+        )?;
+        let revision = super::number(args.get("--revision")?)?;
+        return Ok(Action::PeeringApproval(scope.approval(
+            revision,
+            expected_op,
+            !revoke,
+        )?));
+    }
     Ok(Action::PeeringApproval(PeeringApproval {
         import_key: import.key.digest()?,
         generation: import.version.generation,
@@ -211,7 +234,10 @@ mod tests {
             direction: GrantPurpose::PublisherToRecipient,
             not_before: 1,
             expires: u64::MAX,
-            scope: AddressScope::default(),
+            scope: AddressScope {
+                sources: vec![prefix("10.1.0.0/24").unwrap()],
+                destinations: vec![prefix("10.2.0.0/24").unwrap()],
+            },
             gateways: vec![],
             signature: [0; 64],
         }
@@ -247,8 +273,9 @@ mod tests {
         assert!(import.record(&state, &out, true, false).is_err());
         let other_root =
             json!({"network": hex(&state.network()), "governance_public": hex(&root.public())});
-        assert!(approve(&mut read_args(), &other_root).is_err());
-        let Action::PeeringApproval(action) = approve(&mut read_args(), &head).unwrap() else {
+        assert!(approval("approve", &mut read_args(), &other_root).is_err());
+        let Action::PeeringApproval(action) = approval("approve", &mut read_args(), &head).unwrap()
+        else {
             panic!()
         };
         assert_eq!(action.import_key, import.key.digest().unwrap());
@@ -260,10 +287,52 @@ mod tests {
         let export = || Args::parse(&export_args).unwrap().1;
         let local_head = json!({"network": hex(&declaration.publisher), "governance_public": hex(&root.public())});
         assert_eq!(
-            approve(&mut export(), &local_head).unwrap(),
+            approval("approve", &mut export(), &local_head).unwrap(),
             Action::PeeringApproval(action)
         );
-        assert!(approve(&mut export(), &head).is_err());
+        assert!(approval("approve", &mut export(), &head).is_err());
+        let mut scoped = export_args.to_vec();
+        scoped.extend(
+            [
+                "--source",
+                "10.1.0.1/32",
+                "--destination",
+                "10.2.0.1/32",
+                "--revision",
+                "1",
+            ]
+            .map(str::to_owned),
+        );
+        let mut args = Args::parse(&scoped).unwrap().1;
+        let Action::PeeringApproval(allowed) =
+            approval("transit-approve", &mut args, &local_head).unwrap()
+        else {
+            panic!()
+        };
+        args.finish().unwrap();
+        assert_ne!(allowed.import_key, import.key.digest().unwrap());
+        assert!(allowed.enabled);
+        assert!(
+            approval(
+                "transit-revoke",
+                &mut Args::parse(&scoped).unwrap().1,
+                &local_head
+            )
+            .is_err()
+        );
+        let mut args = Args::parse(&scoped).unwrap().1;
+        args.take("--observations-file");
+        let previous = "ab".repeat(32);
+        args.options.insert("--expected-op", &previous);
+        let Action::PeeringApproval(revoked) =
+            approval("transit-revoke", &mut args, &local_head).unwrap()
+        else {
+            panic!()
+        };
+        assert!(!revoked.enabled);
+        assert_eq!(revoked.import_key, allowed.import_key);
+        assert_eq!(revoked.expected_op, [0xab; 32]);
+
         store.deny(import.key, &state).unwrap();
         store.save(&out).unwrap();
         let same = import.record(&state, &out, false, false).unwrap();
@@ -276,7 +345,7 @@ mod tests {
         import.digest[0] ^= 1;
         assert!(import.record(&state, &out, false, false).is_err());
         assert!(load(&out).unwrap().highest_seen(import.key).unwrap().2);
-        assert!(approve(&mut read_args(), &head).is_err());
+        assert!(approval("approve", &mut read_args(), &head).is_err());
         assert_eq!(out.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_dir_all(dir).unwrap();
     }

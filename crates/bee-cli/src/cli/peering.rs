@@ -17,7 +17,10 @@ fn bad() -> Error {
 }
 
 pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
-    if matches!(command, "observation" | "approve") {
+    if matches!(
+        command,
+        "observation" | "approve" | "transit-approve" | "transit-revoke"
+    ) {
         return super::admin::peering(command, args);
     }
     result("PEERING_FAILED", run(command, args))
@@ -170,7 +173,7 @@ pub(super) fn purpose(value: &str) -> Result<GrantPurpose> {
     }
 }
 
-fn prefix(value: &str) -> Result<CidrPrefix> {
+pub(super) fn prefix(value: &str) -> Result<CidrPrefix> {
     let cidr = value.parse::<Cidr>()?;
     if cidr.to_string() != value {
         return Err(bad());

@@ -232,6 +232,16 @@ static ROOT: Command = group(
                     "通过本地治理批准已观察的导出或导入声明",
                 ),
                 leaf(
+                    "transit-approve",
+                    "--local-network HEX --remote-network HEX --local-root HEX --audience HEX --purpose publisher-to-recipient|recipient-to-publisher --declaration-file FILE --declaration HEX --observations-file FILE --source CIDR --destination CIDR --revision N --signer FILE --admin-key FILE [--expected-op HEX] [--proof HEX] [--socket FILE] [--wait] [--timeout MS] [--json]",
+                    "批准本网声明范围内的一对过境地址段",
+                ),
+                leaf(
+                    "transit-revoke",
+                    "--local-network HEX --remote-network HEX --local-root HEX --audience HEX --purpose publisher-to-recipient|recipient-to-publisher --declaration-file FILE --declaration HEX --source CIDR --destination CIDR --revision N --expected-op HEX --signer FILE --admin-key FILE [--proof HEX] [--socket FILE] [--wait] [--timeout MS] [--json]",
+                    "撤销指定修订号的过境批准",
+                ),
+                leaf(
                     "expectation",
                     "--remote-network HEX --local-network HEX --audience HEX --declaration HEX --subject HEX --issuer HEX --generation N --version N --purpose publisher-to-recipient|recipient-to-publisher --out FILE",
                     "Write a grant expectation file from an approved declaration",

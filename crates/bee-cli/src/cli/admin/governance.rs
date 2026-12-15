@@ -333,7 +333,10 @@ fn governance_action(
     let action = match words {
         ["firewall", "set"] => return firewall_action(args, false),
         ["firewall", "remove"] => return firewall_action(args, true),
-        ["peering", "approve"] => return super::peering::approve(args, head),
+        [
+            "peering",
+            command @ ("approve" | "transit-approve" | "transit-revoke"),
+        ] => return super::peering::approval(command, args, head),
         ["acl", "put"] => {
             json!({"type":"put_acl_rule","rule":args.get("--rule")?,"subject":args.get("--subject")?,"resource":args.get("--resource")?,
             "effect":args.get("--effect")?,"valid_until":term(args.take("--valid-until"))?.to_string()})
