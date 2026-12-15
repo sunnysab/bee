@@ -126,27 +126,44 @@ pub(crate) fn select(
     Ok(result)
 }
 
-/// 每个绑定分别限制 UDP 出口。只收紧预算，链路增大仍需重新探测。
-pub(crate) fn udp_frame_limit(
+/// 本地源地址是否存在与链路能否提供 MTU 是两个独立事实。
+pub(crate) fn udp_link(
     interfaces: &[InterfaceInfo],
     bind: SocketAddr,
     name: Option<&str>,
-) -> Option<u16> {
+) -> crate::neighbor_transports::UdpLink {
+    use crate::neighbor_transports::UdpLink;
     let ip = bind.ip();
-    if ip.is_unspecified() {
-        return None;
+    if ip.is_unspecified() || ip.is_loopback() {
+        return UdpLink::default();
     }
-    interfaces
-        .iter()
-        .filter(|link| name.is_none_or(|name| name == link.name) && permitted(link))
-        .filter(|link| {
-            link.addresses
-                .iter()
-                .any(|addr| addr.ip == ip && usable(addr))
-        })
-        .filter_map(|link| link.mtu.filter(|&mtu| mtu != 0))
-        .min()
-        .map(|mtu| bee_core::packetizer::udp_payload_limit(mtu as usize, ip.is_ipv6()) as u16)
+    let mut result = UdpLink {
+        unavailable: true,
+        frame_limit: None,
+    };
+    for link in interfaces {
+        if !permitted(link) || name.is_some_and(|name| name != link.name) {
+            continue;
+        }
+        for addr in &link.addresses {
+            if addr.ip != ip || addr.flags.tentative || addr.flags.duplicate {
+                continue;
+            }
+            // 显式 IP 可以绑定隐私地址，接口声明仍使用启动时的筛选规则。
+            if name.is_some() && !usable(addr) {
+                continue;
+            }
+            result.unavailable = false;
+            if usable(addr)
+                && let Some(mtu) = link.mtu.filter(|&mtu| mtu != 0)
+            {
+                let limit =
+                    bee_core::packetizer::udp_payload_limit(mtu as usize, ip.is_ipv6()) as u16;
+                result.frame_limit = Some(result.frame_limit.map_or(limit, |old| old.min(limit)));
+            }
+        }
+    }
+    result
 }
 
 /// 以实际许可的绑定地址计算成员 TUN 的内层 MTU。
@@ -439,11 +456,21 @@ mod tests {
         let named = [Some("eth0".to_owned())];
         let literal = [None];
         assert_eq!(
-            udp_frame_limit(&interfaces, v4[0], Some("eth0")),
+            udp_link(&interfaces, v4[0], Some("eth0")).frame_limit,
             Some(1472)
         );
-        assert_eq!(udp_frame_limit(&interfaces, v6[0], None), Some(1452));
-        assert_eq!(udp_frame_limit(&interfaces, v4[0], Some("eth1")), None);
+        assert_eq!(udp_link(&interfaces, v6[0], None).frame_limit, Some(1452));
+        let wrong_link = udp_link(&interfaces, v4[0], Some("eth1"));
+        assert_eq!(wrong_link.frame_limit, None);
+        assert!(wrong_link.unavailable);
+        let mut changed = interfaces.clone();
+        changed[0].mtu = None;
+        assert!(!udp_link(&changed, v6[0], None).unavailable);
+        changed[0]
+            .addresses
+            .retain(|address| address.ip != v6[0].ip());
+        assert!(udp_link(&changed, v6[0], None).unavailable);
+        assert!(!udp_link(&changed, v4[0], None).unavailable);
         let v4_mtu = member_tun_mtu(&interfaces, &v4, &named, "bee0").unwrap();
         let v6_mtu = member_tun_mtu(&interfaces, &v6, &named, "bee0").unwrap();
         assert_eq!(

@@ -1,4 +1,5 @@
 //! 常驻成员运行时，在部署方指定的 namespace 中运行。
+mod network;
 use super::{bridge::Bridge, member_config, *};
 #[cfg(test)]
 use crate::Limits;
@@ -1861,6 +1862,9 @@ async fn serve_config(
     let mut udp_buffer = vec![[0; 65536]; crate::native::UDP_BATCH];
     let mut next_proxy_refresh = 0;
     let mut next_bind_refresh = 0;
+    let mut network_changes = (!node.transports.tcp_only && binds.iter().any(|a| !a.ip().is_loopback()))
+        .then(network::Changes::listen);
+    let watch_binds = host_mode || network_changes.is_some() || bind_interfaces.iter().any(Option::is_some);
     let mut next_grant_refresh = 0;
     let mut next_rotation = 0;
     let mut stop = false;
@@ -1926,11 +1930,21 @@ async fn serve_config(
                     }
                 }
             }
-            if now >= next_bind_refresh && (host_mode || bind_interfaces.iter().any(Option::is_some)) {
+            if watch_binds && now >= next_bind_refresh {
                 next_bind_refresh = now.saturating_add(1_000);
                 let current = crate::bind::discover();
-                if let Ok(interfaces) = &current {
-                    node.transports.refresh_link_limits(interfaces, &binds, &bind_interfaces);
+                let links_changed = current.as_ref().is_ok_and(|interfaces| {
+                    node.transports.refresh_udp_links(interfaces, &binds, &bind_interfaces)
+                });
+                if network_changes.as_mut().is_some_and(|watch| watch.poll(links_changed, wall, now)) {
+                    node.transports.reset_path_mtu(now);
+                    connectivity.network_changed(&mut node);
+                    for lookup in &mut gateway_resolver.lookups {
+                        lookup.next_lookup = now;
+                    }
+                    if let Err(error) = node.probe_all(wall, now) {
+                        node.record_drop(error);
+                    }
                 }
                 if bind_interfaces.iter().any(Option::is_some) {
                     let stale = current.as_ref().map_or(true, |current| {
@@ -3588,6 +3602,19 @@ mod tests {
         assert_eq!(entry["external_addr"], json!(from.to_string()));
         assert_eq!(entry["observed_at"], json!(0));
         assert!(entry["expires_at"].as_u64().unwrap() > 0);
+        // 首次采集只记录出口。休眠后墙钟前进，短时间内的多次变化合并。
+        let mut changes = network::Changes::default();
+        assert!(!changes.poll(true, 1000, 0));
+        assert!(!changes.poll(false, 1001, 1000));
+        assert!(changes.poll(false, 1032, 2000));
+        let mut config = connectivity::Config::default();
+        config.set_stun(vec![(0, address)]);
+        config.network_changed(node);
+        assert!(node.stun_observations(2000).is_empty());
+        assert!(!changes.poll(true, 1033, 3000));
+        assert!(!changes.poll(true, 1034, 4000));
+        assert!(changes.poll(false, 1037, 7000));
+        assert!(!changes.poll(false, 1042, 12000));
         // Reading and observing stay outside membership, Neighbors, routes, paths and business.
         assert_eq!(
             (

@@ -946,12 +946,7 @@ impl Node {
     fn peering_endpoint(&self, address: SocketAddr) -> Result<Endpoint> {
         let socket = self
             .transports
-            .sockets
-            .iter()
-            .position(|s| {
-                s.local_addr()
-                    .is_ok_and(|local| local.is_ipv6() == address.is_ipv6())
-            })
+            .udp_socket_for(address)
             .ok_or(Error::Invalid("NO_SOCKET_FAMILY"))?;
         Ok(Endpoint {
             address,

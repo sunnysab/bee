@@ -453,6 +453,13 @@ impl Config {
         self.poll(node, now)
     }
 
+    pub(super) fn network_changed(&mut self, node: &mut Node) {
+        for &(socket, server) in &self.stun {
+            node.withdraw_stun_target(socket, server);
+        }
+        self.next_stun = 0;
+    }
+
     pub(super) fn poll(&mut self, node: &mut Node, now: u64) -> Result<()> {
         if now < self.next_stun {
             return Ok(());
@@ -595,6 +602,12 @@ mod tests {
         config.poll(node, 20_000).unwrap();
         assert_eq!(server.recv_from(&mut bytes).unwrap().1, local);
         assert_eq!(node.stats.stun_requests, 2);
+        let previous = bytes;
+        config.network_changed(node);
+        config.poll(node, 21_000).unwrap();
+        assert_eq!(server.recv_from(&mut bytes).unwrap().1, local);
+        assert_ne!(bytes[8..20], previous[8..20]);
+        assert_eq!(node.stats.stun_requests, 3);
         assert_eq!(node.resources().paths, 0);
         assert_eq!(node.session_count(), 0);
     }

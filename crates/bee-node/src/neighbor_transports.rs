@@ -377,6 +377,12 @@ impl PeeringMtu {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UdpLink {
+    pub unavailable: bool,
+    pub frame_limit: Option<u16>,
+}
+
 pub(super) struct NeighborTransports {
     pub(super) tun_mtu: usize,
     pub(super) neighbors: BTreeMap<NodeId, Neighbor>,
@@ -384,7 +390,7 @@ pub(super) struct NeighborTransports {
     bound_addrs: Vec<Option<(u64, SocketAddr)>>,
     /// 每个真实 UDP socket 是否已成功启用禁止分片的探测配置。
     pub(super) pmtu_socket_ready: Vec<Option<u64>>,
-    link_limits: Vec<Option<u16>>,
+    udp_links: Vec<UdpLink>,
     pub(super) tcp: BTreeMap<(usize, SocketAddr), tcp::Edge>,
     pub(super) tcp_only: bool,
     pub(super) require_hop_auth: bool,
@@ -434,7 +440,7 @@ impl NeighborTransports {
                 .iter()
                 .map(|s| s.local_addr().ok().map(|addr| (s.generation(), addr)))
                 .collect(),
-            link_limits: vec![None; sockets.len()],
+            udp_links: vec![UdpLink::default(); sockets.len()],
             sockets,
             pmtu_socket_ready,
             tcp: BTreeMap::new(),
@@ -467,34 +473,52 @@ impl NeighborTransports {
     }
 
     pub(super) fn link_limit(&self, socket: usize) -> u16 {
-        self.link_limits
+        self.udp_links
             .get(socket)
-            .copied()
-            .flatten()
+            .and_then(|link| link.frame_limit)
             .unwrap_or(bee_wire::DATA_FRAME_MAX as u16)
     }
 
+    pub(super) fn udp_available(&self, socket: usize) -> bool {
+        !self
+            .udp_links
+            .get(socket)
+            .is_some_and(|link| link.unavailable)
+    }
+
     #[cfg(target_os = "linux")]
-    pub(super) fn refresh_link_limits(
+    pub(super) fn refresh_udp_links(
         &mut self,
         interfaces: &crate::bind::Interfaces,
         binds: &[SocketAddr],
         names: &[Option<String>],
-    ) {
+    ) -> bool {
+        let mut changed = false;
         for (socket, (previous, (&bind, name))) in self
-            .link_limits
+            .udp_links
             .iter_mut()
             .zip(binds.iter().zip(names))
             .enumerate()
         {
-            let limit = crate::bind::udp_frame_limit(interfaces, bind, name.as_deref());
-            if *previous != limit {
-                *previous = limit;
+            let link = crate::bind::udp_link(interfaces, bind, name.as_deref());
+            if *previous != link {
+                changed |= previous.unavailable != link.unavailable;
+                *previous = link;
                 self.pmtud
                     .retain(|(_, endpoint), _| endpoint.socket != socket);
                 self.peering_mtu
                     .retain(|key, _| key.endpoint.socket != socket);
             }
+        }
+        changed
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn reset_path_mtu(&mut self, now: u64) {
+        self.pmtud.clear();
+        self.pmtu_sent.clear();
+        for (&key, path) in &mut self.peering_mtu {
+            path.discovery = Dplpmtud::new(key, path.discovery.hard_high, now);
         }
     }
 
@@ -619,14 +643,15 @@ impl NeighborTransports {
                             .validated
                             .iter()
                             .filter_map(move |(&(socket, address), &until)| {
-                                (!self.tcp_only && until > now).then_some((
-                                    Endpoint {
-                                        socket,
-                                        address,
-                                        tcp: false,
-                                    },
-                                    until,
-                                ))
+                                (!self.tcp_only && until > now && self.udp_available(socket))
+                                    .then_some((
+                                        Endpoint {
+                                            socket,
+                                            address,
+                                            tcp: false,
+                                        },
+                                        until,
+                                    ))
                             })
                     }),
             )
@@ -807,21 +832,25 @@ impl NeighborTransports {
             self.neighbors.get(&peer)?.validated.get(&key).copied()
         }
     }
+    pub(super) fn udp_socket_for(&self, address: SocketAddr) -> Option<usize> {
+        (0..self.sockets.len()).find(|&socket| {
+            self.udp_available(socket)
+                && self
+                    .udp_local(socket)
+                    .is_ok_and(|local| local.is_ipv6() == address.is_ipv6())
+        })
+    }
+
     pub(super) fn udp_endpoint(&self, next: NodeId, address: SocketAddr) -> Result<Endpoint> {
         let known = self.neighbors.get(&next).and_then(|n| {
             n.validated
                 .iter()
-                .filter(|((_, remote), _)| *remote == address)
+                .filter(|((socket, remote), _)| *remote == address && self.udp_available(*socket))
                 .max_by_key(|(_, until)| *until)
                 .map(|((socket, _), _)| *socket)
         });
         let socket = known
-            .or_else(|| {
-                self.sockets.iter().position(|s| {
-                    s.local_addr()
-                        .is_ok_and(|a| a.is_ipv6() == address.is_ipv6())
-                })
-            })
+            .or_else(|| self.udp_socket_for(address))
             .ok_or(Error::Invalid("NO_SOCKET_FAMILY"))?;
         Ok(Endpoint {
             address,
