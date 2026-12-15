@@ -201,7 +201,9 @@ fn profiles_start_real_workers_and_authenticate_data() -> Result<()> {
         let cleanup = node.stop_discovery();
         runtime.block_on(cleanup.wait())?;
         if let Some(addr) = dht {
-            std::net::UdpSocket::bind(addr)?;
+            std::net::UdpSocket::bind(addr).unwrap_or_else(|error| {
+                panic!("发现线程退出后无法重新绑定 DHT 地址 {addr}: {error}")
+            });
         }
     }
     let sockets: Vec<_> = nodes
@@ -210,7 +212,8 @@ fn profiles_start_real_workers_and_authenticate_data() -> Result<()> {
         .collect();
     drop(nodes);
     for address in sockets {
-        std::net::UdpSocket::bind(address)?;
+        std::net::UdpSocket::bind(address)
+            .unwrap_or_else(|error| panic!("节点释放后无法重新绑定成员地址 {address}: {error}"));
     }
     Ok(())
 }
