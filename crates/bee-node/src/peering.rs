@@ -103,6 +103,7 @@ pub(crate) fn validate_forwarding_mtu(mtu: usize, member_fragmentation: bool) ->
 
 pub struct GatewayConfig {
     pub trust: PeeringTrust,
+    /// 空列表只响应固定身份发起的握手，地址由当前已认证会话持有。
     pub endpoints: Vec<SocketAddr>,
 }
 
@@ -467,7 +468,7 @@ impl Node {
             if config.trust.local() != local
                 || context == crate::SessionScope::Member(local.0).bytes()
                 || state.peers.contains_key(&context)
-                || !(1..=crate::MAX_BIND_ADDRESSES).contains(&config.endpoints.len())
+                || config.endpoints.len() > crate::MAX_BIND_ADDRESSES
             {
                 return Err(Error::Invalid("BAD_PEERING_CONFIGURATION"));
             }
@@ -767,7 +768,20 @@ impl Node {
             .peers
             .remove(&context)
             .ok_or(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))?;
+        let previous = peer.active.as_ref().map(|channel| channel.endpoint.address);
         let result = f(self, &mut peer);
+        // 候选地址只属于握手。双方确认 READY 后才允许 DATA，撤销时同时释放地址。
+        if peer.config.endpoints.is_empty() {
+            let current = peer.active.as_ref().map(|channel| channel.endpoint.address);
+            if previous != current {
+                if let Some(address) = previous {
+                    self.peering.endpoints.remove(&address);
+                }
+                if let Some(address) = current {
+                    self.peering.endpoints.insert(address, context);
+                }
+            }
+        }
         #[cfg(target_os = "linux")]
         if let Err(error) = &result {
             peer.last_rejection = Some(rejection_code(error));
@@ -835,6 +849,48 @@ impl Node {
         self.stats.udp_sent_frames += 1;
         self.telemetry.tx(endpoint.kind(), bytes.len(), true);
         Ok(())
+    }
+
+    fn accept_peering_candidate(&self, context: [u8; 32], address: SocketAddr) -> bool {
+        if !self.peering.peers[&context].config.endpoints.is_empty()
+            || address.ip().to_canonical() != address.ip()
+            || !bee_core::transport::is_unicast_target(address)
+            || self.tuple_owner(address).is_some()
+            || self
+                .transports
+                .sockets
+                .iter()
+                .any(|s| s.local_addr().ok() == Some(address))
+            || self
+                .transports
+                .neighbors
+                .values()
+                .any(|n| n.endpoints.contains_key(&address))
+            || self
+                .peering
+                .dynamic_endpoints()
+                .any(|other| other == address)
+        {
+            return false;
+        }
+        // 未认证的候选地址不能触发宿主路由冲突锁定。
+        #[cfg(target_os = "linux")]
+        if self
+            .native_io
+            .host_guard
+            .as_ref()
+            .is_some_and(|guard| guard.covers(address.ip()))
+            || self.peering.routes.iter().any(|route| {
+                route
+                    .export_prefixes
+                    .iter()
+                    .chain(&route.import_prefixes)
+                    .any(|prefix| prefix.contains(address.ip()))
+            })
+        {
+            return false;
+        }
+        true
     }
 
     pub(crate) fn peering_datagram(
@@ -916,10 +972,13 @@ impl Node {
         });
         let context = control_context.or(endpoint_context)?;
         Some((|| {
-            if endpoint_context != Some(context)
-                || (*kind == FrameKind::Control && control_context != Some(context))
-                || arrival.tcp
+            if arrival.tcp
                 || bytes.len() > UDP_MAX
+                || (*kind == FrameKind::Control && control_context != Some(context))
+                || (endpoint_context != Some(context)
+                    && (endpoint_context.is_some()
+                        || *kind != FrameKind::Control
+                        || !self.accept_peering_candidate(context, arrival.address)))
             {
                 return Err(Error::Invalid("PEERING_INGRESS_FORBIDDEN"));
             }
@@ -1409,12 +1468,15 @@ impl Node {
             ch.next_keepalive = now;
             ch.keepalive_deadline = now.saturating_add(KEEPALIVE_TIMEOUT_MS);
             #[cfg(target_os = "linux")]
-            crate::service::output::emit_level("info", || {
-                serde_json::json!({"event":"peering_handshake_established",
-                    "context":crate::management_rpc::hex(&trust.context().bytes()),
-                    "remote_gateway":crate::management_rpc::hex(&trust.remote().1),
-                    "role":if attempt.initiator { "initiator" } else { "responder" }})
-            });
+            {
+                peer.last_rejection = None;
+                crate::service::output::emit_level("info", || {
+                    serde_json::json!({"event":"peering_handshake_established",
+                        "context":crate::management_rpc::hex(&trust.context().bytes()),
+                        "remote_gateway":crate::management_rpc::hex(&trust.remote().1),
+                        "role":if attempt.initiator { "initiator" } else { "responder" }})
+                });
+            }
             if let Some(old) = peer.active.replace(*ch) {
                 self.retire_peering_channel(trust.context(), &old, now);
             }
@@ -1673,7 +1735,8 @@ impl Node {
                         Ok(())
                     };
                 }
-                if now < peer.next_dial
+                if peer.config.endpoints.is_empty()
+                    || now < peer.next_dial
                     || peer.active.as_ref().is_some_and(|ch| {
                         ch.lease > now.saturating_add(HALF_OPEN_TTL_MS)
                             && !ch.keys.data.needs_rekey(now / 1000)
@@ -2003,7 +2066,16 @@ mod tests {
             if mode == 1 {
                 a.peering.peers.get_mut(&key).unwrap().next_dial = HALF_OPEN_TTL_MS;
             } else if mode == 2 {
-                b.peering.peers.get_mut(&key).unwrap().next_dial = HALF_OPEN_TTL_MS;
+                b.peering
+                    .peers
+                    .get_mut(&key)
+                    .unwrap()
+                    .config
+                    .endpoints
+                    .clear();
+                b.peering.endpoints.clear();
+                b.peering_tick(WALL, 0);
+                assert!(b.peering.peers[&key].attempt.is_none());
             }
             if mode != 1 {
                 a.peering_tick(WALL, 0);
@@ -2022,6 +2094,10 @@ mod tests {
             let a_channel = a_peer.active.as_ref().expect("A 会话已建立");
             let b_channel = b_peer.active.as_ref().expect("B 会话已建立");
             assert_eq!(a_channel.id, b_channel.id);
+            assert_eq!(
+                b.peering.endpoints.get(&b_channel.endpoint.address),
+                Some(&key)
+            );
             assert_eq!(a_channel.confirm.is_some(), mode != 1);
             assert_eq!(b_channel.confirm.is_some(), mode == 1);
             assert!(a_peer.attempt.is_none());

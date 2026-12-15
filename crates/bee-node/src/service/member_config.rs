@@ -949,7 +949,7 @@ fn peering_config(
                 PeeringTrust::new(pair_local, remote, pin.decode()?).map_err(|_| pin.invalid())?;
             let endpoints = item
                 .child("endpoints")
-                .array(1..=crate::MAX_BIND_ADDRESSES)?
+                .array(0..=crate::MAX_BIND_ADDRESSES)?
                 .into_iter()
                 .map(|field| {
                     let address = field.parse::<SocketAddr>()?;

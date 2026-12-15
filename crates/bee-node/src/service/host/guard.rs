@@ -11,8 +11,12 @@ pub(crate) struct Guard {
 }
 
 impl Guard {
+    pub(crate) fn covers(&self, address: IpAddr) -> bool {
+        self.routes.iter().any(|route| route.contains(address))
+    }
+
     fn check(&mut self, address: IpAddr) -> Result<()> {
-        if self.routes.iter().any(|route| route.contains(address)) {
+        if self.covers(address) {
             self.failed = true;
         }
         if self.failed {
