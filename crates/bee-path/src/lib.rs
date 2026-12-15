@@ -699,7 +699,10 @@ impl Installer {
                 p.lease,
                 p.epoch,
             );
-            if !self.authorized(&hops, index, epoch, access) {
+            // 待安装路径已绑定的逐跳代次过期后，后续 COMMIT 或 READY 无法再通过校验。
+            if !self.authorized(&hops, index, epoch, access)
+                || (phase == Phase::Pending && !self.current_modes(id, access))
+            {
                 effects.extend(self.abort_path(id, now, REASON_REVOKED));
                 continue;
             }

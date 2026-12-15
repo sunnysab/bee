@@ -1567,4 +1567,14 @@ fn offered_epoch_and_pending_commit_mode_cannot_drift() {
         Err(bee_core::Error::Invalid("STALE_HOP_EPOCH"))
     ));
     assert_eq!(sim.inst[0].active_count(), 0);
+    // 已固定的逐跳密钥代次不能再完成安装，维护时应通知对端并释放待安装名额。
+    assert!(matches!(
+        sim.tick_at(0, 1).as_slice(),
+        [Effect::New {
+            next,
+            payload: Payload::Abort { reason: bee_path::REASON_REVOKED, .. },
+            ..
+        }] if *next == peer
+    ));
+    assert_eq!(sim.inst[0].phase(pid(40)), Some(bee_path::Phase::Dead));
 }
