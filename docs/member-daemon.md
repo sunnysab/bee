@@ -32,13 +32,15 @@
 
 ## 宿主 TUN 入口
 
-宿主配置控制 TUN 名、允许的私有地址前缀、可选 GSO 与共存规则。未指定 `host_config` 时使用内置默认值；需要定制时由管理员创建 root 所有的配置，并在成员 TOML 顶层指定其绝对路径。`host-config` 不覆盖已有文件：
+宿主配置控制 TUN 名、允许的私有地址前缀、可选 GSO 与共存规则。未指定 `host_config` 时先读取 `/etc/bee/host.toml`，该文件不存在时才使用内置默认值。需要定制时由管理员创建 root 所有的配置，并在成员 TOML 顶层指定其绝对路径。`host-config` 不覆盖已有文件：
 
 ```bash
 sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.toml
 ```
 
 例如在成员配置的首个表之前加入 `host_config = "/etc/bee/host.toml"`。host 配置接受 `tun_name`、`allowed_prefixes`、可选 `tun_gso` 和 `coexist`。地址范围应覆盖该成员要物化的地址，并与外层传输地址分开。`tun_gso` 省略时自动协商，`true` 强制，`false` 禁用。网卡和路由属于启动进程所在的 network namespace。
+
+在独立 user namespace 中以 root 运行 host 模式时，将宿主 UID/GID 0 映射为 namespace 内的 0。若成员文件或可执行文件位于普通用户的 `0700` 主目录内，再将该目录的 UID/GID 原样映射；仅映射 root 无法遍历所有者未映射的目录。成员文件和控制 socket 父目录仍须由运行用户所有，控制目录可使用 `0700`。如果实验需要与宿主的 `/etc/bee/host.toml` 分开，可显式指定另一个受保护的 `host_config`，或仅在独立 mount namespace 中遮盖 `/etc/bee`。使用 pasta 转发时，从外层附加到已建立的 network namespace（`--netns-only --netns`），保持 Bee 进程原有的 UID/GID 映射。
 
 ## Windows 前台成员
 
