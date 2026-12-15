@@ -222,6 +222,23 @@ fn failure(id: Value, failure: Error) -> Value {
             | "SERVICE_COMMIT_STOPPED"
             | "POLICY_UNAVAILABLE",
         ) => "MANAGEMENT_UNAVAILABLE",
+        Error::Invalid(reason @ ("TRANSIT_ISSUER_DENIED" | "PEERING_ISSUER_UNAVAILABLE")) => {
+            return error(id, "SIGNER_UNAVAILABLE", reason);
+        }
+        Error::Invalid(
+            reason @ ("TRANSIT_APPROVAL_DENIED"
+            | "TRANSIT_SCOPE_DENIED"
+            | "TRANSIT_REVISION_DENIED"
+            | "TRANSIT_HOLDER_DENIED"
+            | "PEERING_MEMBER_INACTIVE"
+            | "PEERING_APPROVAL_REQUIRED"
+            | "PEERING_ISSUER_NOT_DELEGATED"),
+        ) => {
+            return error(id, "PERMISSION_DENIED", reason);
+        }
+        Error::Invalid(reason @ ("PEERING_BAD_VIEW" | "PEERING_CLOCK_ROLLBACK")) => {
+            return error(id, "MANAGEMENT_UNAVAILABLE", reason);
+        }
         Error::Invalid("MANAGEMENT_GUEST_CAPACITY") => "RESOURCE_EXHAUSTED",
         Error::Invalid("MANAGEMENT_GUEST_DUAL_STACK_REQUIRED") => "CONFLICT",
         Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT") => "PERMISSION_DENIED",
@@ -802,6 +819,38 @@ struct Submit {
 #[serde(deny_unknown_fields)]
 struct MemberSubmit {
     signed_op: OpDto,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransitIssue {
+    holder: Hex<32>,
+    audience: Hex<32>,
+    declaration: Hex<32>,
+    source: PrefixName,
+    destination: PrefixName,
+    revision: Decimal,
+}
+
+impl TransitIssue {
+    fn issue(self, node: &Node, wall: u64, now: u64) -> Result<Value> {
+        let delegation = node.transit_delegation(self.audience.0, self.declaration.0)?;
+        let scope = bee_core::peering::transit::TransitScope::for_declaration(
+            &delegation.declaration,
+            self.audience.0,
+            self.source.into(),
+            self.destination.into(),
+        )?;
+        if scope.approved_revision(authorized(node)?)? != self.revision.0 {
+            return Err(Error::Invalid("STALE_VERSION"));
+        }
+        let grant = node.issue_transit_grant(self.holder.0, scope, wall, now)?;
+        Ok(json!({
+            "grant": hex(&grant.encode()?), "holder": self.holder,
+            "revision": Decimal(grant.revision), "ticket_revision": Decimal(grant.ticket_revision),
+            "not_before": Decimal(grant.not_before), "expires": Decimal(grant.expires)
+        }))
+    }
 }
 
 fn proposal_method(method: &str) -> bool {
@@ -1830,6 +1879,9 @@ impl Dispatcher {
         saved["id"] = Value::Null;
         if let Some(value) = saved.get_mut("result").and_then(Value::as_object_mut) {
             match trail.method.as_str() {
+                "peering.transit_issue" => {
+                    value.remove("grant");
+                }
                 "tickets.issue" | "tickets.revoke" => {
                     value.remove("ticket");
                 }
@@ -2519,6 +2571,7 @@ impl Dispatcher {
                     node.prepare_guest_addresses(p.grant.0, usize::from(p.index), wall, now)?;
                 Ok(json!({"state":if prepared { "active" } else { "pending" }}))
             }
+            "peering.transit_issue" => typed::<TransitIssue>(params)?.issue(node, wall, now),
             "tickets.inspect" => admin_artifacts::inspect(params, node, wall),
             "tickets.admit" => admin_artifacts::admit(params, node, wall, now),
             "rejoin.prepare" => self.rejoin.prepare(
@@ -3562,7 +3615,8 @@ fn authorize(
         | "connectivity.dht_secret_rotate"
         | "connectivity.mapping_set"
         | "connectivity.dht_set"
-        | "connectivity.seeds_replace" => {
+        | "connectivity.seeds_replace"
+        | "peering.transit_issue" => {
             local()?;
             network(MANAGE_PEERING)
         }

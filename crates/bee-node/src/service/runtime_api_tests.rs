@@ -22,7 +22,7 @@ const NOW: u64 = 3500;
 const NET: [u8; 6] = [7; 6];
 const KEY: &str = "durable-request-key";
 
-const METHODS: [(&str, bool); 17] = [
+const METHODS: [(&str, bool); 18] = [
     ("connectivity.mapping_set", true),
     ("connectivity.dht_set", true),
     ("connectivity.seeds_replace", true),
@@ -30,6 +30,7 @@ const METHODS: [(&str, bool); 17] = [
     ("members.remove", true),
     ("tickets.inspect", false),
     ("tickets.admit", true),
+    ("peering.transit_issue", true),
     ("tickets.issue", true),
     ("tickets.revoke", true),
     ("rejoin.prepare", true),
@@ -420,7 +421,7 @@ fn new_typed_methods_validate_parameters_and_guard_operator_privilege() {
             };
             check_error(&call(&mut rpc,&mut lab.nodes[0],&lab.dir,Some(&stranger),false,envelope(method,params,keyed.then_some(KEY))).await,"PERMISSION_DENIED");
             check_error(&root(&mut lab,&mut rpc,method,json!({"unexpected":true}),keyed.then_some(KEY)).await,"INVALID_ARGUMENT");
-            if matches!(method,"connectivity.mapping_set"|"connectivity.dht_set"|"connectivity.seeds_replace"|"tickets.admit"|"rejoin.prepare"|"rejoin.import"|"node.bench_start"|"node.bench_status") {
+            if matches!(method,"connectivity.mapping_set"|"connectivity.dht_set"|"connectivity.seeds_replace"|"tickets.admit"|"peering.transit_issue"|"rejoin.prepare"|"rejoin.import"|"node.bench_start"|"node.bench_status") {
                 check_error(&call(&mut rpc,&mut lab.nodes[0],&lab.dir,Some(&lab.root),false,envelope(method,json!({}),keyed.then_some(KEY))).await,"PERMISSION_DENIED");
             }
             if !keyed {

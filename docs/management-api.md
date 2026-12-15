@@ -210,6 +210,12 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 | `node.bench_start` | `{target,channel?}`，需 key。`target` 是 32 字节 NodeID 或规范字面量 IP（经本机桥接解析为成员）；`channel` 可选 `udp4`、`udp6`、`tcp4`、`tcp6`，缺省选当前可用路径。已启动时返回 `{run_id,state:"started"}`。CLI：`bee admin bench start TARGET`。 |
 | `node.bench_status` | `{run_id}`，4 字节非零小写十六进制；无 key。返回本机保留的 run 的 `{run_id,state,measurements}`，状态为 `running`、`completed` 或 `failed`；各路径只报告实际获得的发送、RTT、接收等指标。CLI：`bee admin bench status RUN_ID`。 |
 
+### 过境许可
+
+`peering.transit_issue` 是带幂等 key 的本机管理写请求，需要 `admin_local_operator` 和网络级 `MANAGE_PEERING`。请求包含 `holder`（代发成员 NodeID）、`audience`、`declaration`（声明摘要）、`source`、`destination` 和 `revision`。前三项为 32 字节小写十六进制，两个地址段为 CIDR，修订号为十进制字符串。签发服务从本机已配置的委派中查找匹配声明，并核对当前过境批准。修订号不匹配时返回 `STALE_VERSION`。
+
+成功时返回 `holder`、`revision`、`ticket_revision`、`not_before`、`expires` 和 `grant`。时间为十进制字符串表示的 Unix 秒，许可为 297 字节二进制的小写十六进制编码。持久请求记录不保存许可正文，相同 key 重放和 `requests.get` 均不返回 `grant`，也不会延长有效期。参见[过境许可签发](peering.md#签发过境许可)。
+
 ### 票据
 
 四个 `tickets.*` 方法都需全网 `MANAGE_MEMBERS`，`admit` 还需 `admin_local_operator`。票据用带标准填充的 Base64 传输原始 163 字节 `TCKT`。

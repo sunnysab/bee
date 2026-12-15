@@ -13,6 +13,29 @@ use bee_core::{
 };
 
 impl Node {
+    pub(crate) fn transit_delegation(
+        &self,
+        audience: [u8; 32],
+        digest: [u8; 32],
+    ) -> Result<&super::LocalGrantDelegation> {
+        let (_, delegations) = self
+            .management_plane
+            .as_ref()
+            .and_then(|plane| plane.grants.as_ref())
+            .and_then(|service| service.signing.as_ref())
+            .ok_or(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"))?;
+        delegations
+            .iter()
+            .find(|item| {
+                item.audience == audience
+                    && item
+                        .declaration
+                        .encode()
+                        .is_ok_and(|encoded| peering_content_digest(&encoded) == digest)
+            })
+            .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))
+    }
+
     /// `holder` 是拟承担代发的本网成员。由治理根签署，绑定该成员当前 Ticket，
     /// 上限取成员、声明、Ticket 和过境凭证自身最短期限。原始源地址仍须另行认证。
     pub fn issue_transit_grant(
@@ -44,20 +67,11 @@ impl Node {
             .grants
             .as_ref()
             .ok_or(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"))?;
-        let (member_signer, delegations) = service
+        let (member_signer, _) = service
             .signing
             .as_ref()
             .ok_or(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"))?;
-        let delegation = delegations
-            .iter()
-            .find(|item| {
-                item.audience == scope.audience
-                    && item
-                        .declaration
-                        .encode()
-                        .is_ok_and(|encoded| peering_content_digest(&encoded) == scope.declaration)
-            })
-            .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))?;
+        let delegation = self.transit_delegation(scope.audience, scope.declaration)?;
         delegation.check(state, member_signer.public(), wall)?;
         let d = &delegation.declaration;
         if TransitScope::for_declaration(d, scope.audience, scope.source, scope.destination)?

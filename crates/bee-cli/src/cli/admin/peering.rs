@@ -9,7 +9,10 @@ use bee_core::{
         Action, MAX_PEERING_OBSERVATIONS_BYTES, PeeringApproval, PeeringObservationKey,
         PeeringObservationStore, PeeringVersion, State, peering_content_digest,
     },
-    peering::{EXPORT_DECLARATION_MAX_BYTES, ExportDeclaration, transit::TransitScope},
+    peering::{
+        EXPORT_DECLARATION_MAX_BYTES, ExportDeclaration,
+        transit::{TRANSIT_GRANT_BYTES, TransitExpectation, TransitGrant, TransitScope},
+    },
 };
 use bee_node::{management::store::Store, management_rpc::hex};
 use serde_json::{Value, json};
@@ -70,6 +73,18 @@ impl Declaration {
             digest: peering_content_digest(&bytes),
             declaration,
         })
+    }
+
+    fn transit_scope(&self, args: &mut Args<'_>) -> Result<TransitScope> {
+        if self.local != self.key.publisher {
+            return Err(BAD.into());
+        }
+        Ok(TransitScope::for_declaration(
+            &self.declaration,
+            self.key.scope,
+            prefix(args.get("--source")?)?,
+            prefix(args.get("--destination")?)?,
+        )?)
     }
 
     fn require_current(&self, store: &PeeringObservationStore) -> Result<()> {
@@ -154,6 +169,53 @@ pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
     }))
 }
 
+pub(super) fn issue(client: &Client, args: &mut Args<'_>) -> Result<()> {
+    let export = Declaration::read(args)?;
+    if export.digest != provision::decode(args.get("--declaration")?)? {
+        return Err("PEERING_DECLARATION_MISMATCH".into());
+    }
+    let scope = export.transit_scope(args)?;
+    let holder = provision::decode::<32>(args.get("--holder")?)?;
+    let revision = super::number::<u64>(args.get("--revision")?)?;
+    let output = std::path::absolute(args.get("--out")?)?;
+    let key = args.take("--key");
+    args.finish()?;
+    if client.admin.is_none() || holder == [0; 32] || revision == 0 {
+        return Err(BAD.into());
+    }
+    let params = json!({
+        "holder": hex(&holder),
+        "audience": hex(&scope.audience),
+        "declaration": hex(&scope.declaration),
+        "source": scope.source.to_string(),
+        "destination": scope.destination.to_string(),
+        "revision": revision.to_string(),
+    });
+    let mut response = client.write("peering.transit_issue", params, key)?;
+    let encoded = response
+        .as_object_mut()
+        .ok_or(super::RESPONSE)?
+        .remove("grant")
+        .ok_or_else(|| super::CliError("MANAGEMENT_ARTIFACT_UNAVAILABLE: grant".into(), 5))?;
+    let bytes = provision::decode::<TRANSIT_GRANT_BYTES>(encoded.as_str().ok_or(super::RESPONSE)?)?;
+    let grant = TransitGrant::decode(&bytes)?;
+    grant.authorize(
+        &TransitExpectation {
+            issuer: export.local_root,
+            scope,
+            revision: Some(revision),
+            ticket_revision: super::number(super::client::string(&response, "ticket_revision")?)?,
+        },
+        holder,
+        scope.peering(),
+        scope.source.addr(),
+        scope.destination.addr(),
+        provision::wall()?,
+    )?;
+    provision::publish(&output, &bytes, "bee-transit")?;
+    client.output_mutation(&response)
+}
+
 pub(super) fn approval(command: &str, args: &mut Args<'_>, head: &Value) -> Result<Action> {
     let import = Declaration::read(args)?;
     let digest = provision::decode(args.get("--declaration")?)?;
@@ -174,15 +236,10 @@ pub(super) fn approval(command: &str, args: &mut Args<'_>, head: &Value) -> Resu
         .transpose()?
         .unwrap_or_default();
     if matches!(command, "transit-approve" | "transit-revoke") {
-        if import.local != import.key.publisher || (revoke && expected_op == [0; 32]) {
+        if revoke && expected_op == [0; 32] {
             return Err(BAD.into());
         }
-        let scope = TransitScope::for_declaration(
-            &import.declaration,
-            import.key.scope,
-            prefix(args.get("--source")?)?,
-            prefix(args.get("--destination")?)?,
-        )?;
+        let scope = import.transit_scope(args)?;
         let revision = super::number(args.get("--revision")?)?;
         return Ok(Action::PeeringApproval(scope.approval(
             revision,

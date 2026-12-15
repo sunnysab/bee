@@ -337,6 +337,7 @@ pub(super) fn peering(command: &str, args: &[String]) -> ExitCode {
             return Err(BAD.into());
         }
         match command {
+            "transit-issue" => peering::issue(&client, &mut args),
             "observation" => peering::observe(&client, &mut args),
             "approve" | "transit-approve" | "transit-revoke" => {
                 governance::mutate(&client, &mut args, &["peering", command])

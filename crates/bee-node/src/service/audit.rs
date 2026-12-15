@@ -127,6 +127,7 @@ audit_methods! {
     ConnectivitySeedsReplace => "connectivity.seeds_replace",
     NodeBenchStart => "node.bench_start",
     TicketsAdmit => "tickets.admit",
+    PeeringTransitIssue => "peering.transit_issue",
     TicketsIssue => "tickets.issue",
     TicketsRevoke => "tickets.revoke",
     RejoinPrepare => "rejoin.prepare",

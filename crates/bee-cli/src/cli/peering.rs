@@ -19,7 +19,7 @@ fn bad() -> Error {
 pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
     if matches!(
         command,
-        "observation" | "approve" | "transit-approve" | "transit-revoke"
+        "observation" | "approve" | "transit-approve" | "transit-revoke" | "transit-issue"
     ) {
         return super::admin::peering(command, args);
     }

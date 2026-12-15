@@ -270,6 +270,21 @@ bee peering transit-revoke "${transit[@]}" --revision 1 --expected-op "$OP"
 
 重新批准时使用撤销返回的 `op_id` 作为 `--expected-op`，并把 `--revision` 提高到 2。旧修订号或过时的操作编号都会被拒绝。若返回 `PERMISSION_DENIED`，除检查签名和治理权限外，还应核对这两个值。治理提交成功后，其他成员仍需同步该变更。
 
+### 签发过境许可
+
+在已启用 `peering_grants` 的治理写入节点上，使用具有 `admin_local_operator` 和全网 `MANAGE_PEERING` 权限的身份申请许可。以下示例假设上文修订号 1 的批准仍有效。把 `HOLDER` 设为 A2 的 NodeID。签发节点须已接纳该成员，票据和治理记录均须允许数据与中继。
+
+```bash
+bee peering transit-issue "${export_args[@]}" --declaration "$local_digest" \
+  --source 10.40.0.1/32 --destination 10.50.0.1/32 --revision 1 \
+  --holder "$HOLDER" --out "$DIR/transit-grant" \
+  --admin-key "$KEY" --socket "$ADMIN" --json
+```
+
+CLI 核验签名、持有人、范围和期限后创建 `0600` 文件，不覆盖已有文件。标准输出只含签发结果信息。把该文件安全分发给 A2 和 B1，分别在它们之间的动态链路上配置 `transit_grants = ["/var/lib/bee/peering/transit-grant"]`。过境许可最长有效 300 秒，当前只在启动时加载；成员凭据自动续签不会刷新过境许可。更新许可后两端都要重新加载成员服务。
+
+默认每次命令生成新的幂等 key。显式指定 `--key` 并重复同一请求时，只能取得历史结果信息，CLI 返回 `MANAGEMENT_ARTIFACT_UNAVAILABLE`。若首次写文件失败，确认目标目录和批准状态后，用新 key 申请并保存到新路径。
+
 ## 运行中延长声明期限
 
 Linux 自动续签链路支持同一代内提高版本并延长到期时间。双方网络、方向、治理根、受众、主体、凭据签发者、网关和地址范围保持一致。成员沿用 TOML 中的文件路径，无需发送 SIGHUP。更换信任根、签发者、路由或文件路径需要重新配置并重启。撤销、缩权、跨代更新没有旧批准宽限期。

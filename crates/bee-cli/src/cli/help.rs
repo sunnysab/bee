@@ -237,6 +237,11 @@ static ROOT: Command = group(
                     "批准本网声明范围内的一对过境地址段",
                 ),
                 leaf(
+                    "transit-issue",
+                    "--local-network HEX --remote-network HEX --local-root HEX --audience HEX --purpose publisher-to-recipient|recipient-to-publisher --declaration-file FILE --declaration HEX --source CIDR --destination CIDR --revision N --holder NODE_ID --out FILE --admin-key FILE [--socket FILE] [--key KEY] [--json]",
+                    "向本网治理节点申请已批准的过境许可并保存到新文件",
+                ),
+                leaf(
                     "transit-revoke",
                     "--local-network HEX --remote-network HEX --local-root HEX --audience HEX --purpose publisher-to-recipient|recipient-to-publisher --declaration-file FILE --declaration HEX --source CIDR --destination CIDR --revision N --expected-op HEX --signer FILE --admin-key FILE [--proof HEX] [--socket FILE] [--wait] [--timeout MS] [--json]",
                     "撤销指定修订号的过境批准",
