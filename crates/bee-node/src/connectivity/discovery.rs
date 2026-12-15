@@ -38,7 +38,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, TryLockError,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread,
@@ -1018,8 +1018,8 @@ pub(crate) struct Discovery {
     read_only: bool,
     #[cfg(feature = "connectivity-mapping")]
     public_endpoint: Option<SocketAddrV4>,
-    #[cfg(feature = "connectivity-mapping")]
     source_socket: Option<usize>,
+    local: Arc<AtomicU32>,
     dynamic_seeds: bool,
     seeds: Vec<NodeId>,
     admission: Admission,
@@ -1285,10 +1285,11 @@ impl Discovery {
         let read_only = native.is_some() || config.options.read_only == Some(true);
         #[cfg(all(test, feature = "connectivity-mapping"))]
         let test_announce = Arc::new(Mutex::new(None));
+        let local = Arc::new(AtomicU32::new(local.to_bits()));
         let worker = Worker {
             secret: config.secret,
             network,
-            local,
+            local: Arc::clone(&local),
             bootstrap: config.bootstrap,
             bootstrap_names: config.bootstrap_names,
             options: config.options,
@@ -1338,7 +1339,7 @@ impl Discovery {
             read_only,
             #[cfg(feature = "connectivity-mapping")]
             public_endpoint: config.options.public_endpoint,
-            #[cfg(feature = "connectivity-mapping")]
+            local,
             source_socket: config.source_socket,
             dynamic_seeds: config.options.dynamic_seeds,
             seeds: config.seeds,
@@ -1992,7 +1993,7 @@ impl LookupTrace {
 struct Worker {
     secret: PathBuf,
     network: NetworkId,
-    local: Ipv4Addr,
+    local: Arc<AtomicU32>,
     bootstrap: Vec<SocketAddrV4>,
     bootstrap_names: Vec<String>,
     options: DhtOptions,
@@ -2106,6 +2107,8 @@ impl Worker {
             }
             if open && actor_generation != self.generation.load(Ordering::Acquire) {
                 open = false;
+                due = 0;
+                self.pending_announce = None;
                 if !self.close() {
                     return false;
                 }
@@ -2132,11 +2135,19 @@ impl Worker {
             }
             if let Some(names) = resolution.take() {
                 let generation = self.generation.load(Ordering::Acquire);
-                let resolved = Config::resolved(std::mem::take(&mut self.bootstrap), names);
+                let source = self.local.load(Ordering::Acquire);
+                let resolved = Config::resolved(self.bootstrap.clone(), names.clone());
                 if self.stopping.load(Ordering::Acquire)
                     || !self.allowed.load(Ordering::Acquire)
                     || !batch_valid(generation, self.generation.load(Ordering::Acquire))
                 {
+                    if !self.stopping.load(Ordering::Acquire)
+                        && source != self.local.load(Ordering::Acquire)
+                    {
+                        // 换址期间的解析结果不能用于新监听，等策略重新允许后从原始配置解析。
+                        resolution = Some(names);
+                        continue;
+                    }
                     if !self.stopping.load(Ordering::Acquire) {
                         self.publish(Vec::new(), Some("DISCOVERY_START_REVOKED"));
                     }
@@ -2221,7 +2232,7 @@ impl Worker {
                     )
                 } else {
                     DhtBackend::open_configured_guarded(
-                        self.local,
+                        Ipv4Addr::from_bits(self.local.load(Ordering::Acquire)),
                         &self.bootstrap,
                         self.options,
                         Some(guard),
@@ -2306,6 +2317,7 @@ impl Worker {
                 // can be seen with.
                 timed("worker.cycle", || {
                     self.cycle(
+                        actor_generation,
                         secret.as_ref().expect("loaded"),
                         last_attempt.map(|(addr, _)| addr),
                     )
@@ -2350,6 +2362,10 @@ impl Worker {
             }
             #[cfg(all(test, feature = "connectivity-mapping"))]
             self.finish_test_cycle();
+            // 查询期间可能已经消费了换址通知，不能再按旧监听的查询周期休眠。
+            if actor_generation != self.generation.load(Ordering::Acquire) {
+                continue;
+            }
             let mut wait = due.saturating_sub(self.now()).clamp(1, LOOKUP_PERIOD_MS);
             if self.pending_announce.is_some() {
                 wait = wait.min(100);
@@ -2402,10 +2418,7 @@ impl Worker {
 
     /// One blocking cycle: the key is chosen once here and then used by both the query and the
     /// announcement, so publishing a batch can never make the two disagree about the key.
-    fn cycle(&mut self, secret: &DiscoverySecret, previous: Option<SocketAddrV4>) {
-        // The batch belongs to the generation the query started in, never to whatever generation
-        // happens to be current when the reply arrives.
-        let generation = self.generation.load(Ordering::Acquire);
+    fn cycle(&mut self, generation: u64, secret: &DiscoverySecret, previous: Option<SocketAddrV4>) {
         let Some(key) = cycle_key(secret, self.cycles, self.now()) else {
             self.publish_at(generation, Vec::new(), Some("DISCOVERY_SECRET_UNPUBLISHED"));
             #[cfg(all(test, feature = "connectivity-mapping"))]
@@ -3248,6 +3261,7 @@ impl Node {
             return Ok(());
         };
         let permitted = permitted
+            && discovery.local.load(Ordering::Acquire) != 0
             && lease.is_none_or(|lease| lease.is_ok_and(|fence| discovery.refresh_member(fence)));
         if !permitted {
             // One withdrawal per policy change, not per poll: the generation is a hint watermark and
@@ -3576,7 +3590,27 @@ impl Node {
         Ok((*mesh.ip(), source))
     }
 
-    /// The IPv4 address the DHT source binds on, honouring one declared socket index.
+    /// 监听替换后重新解析原来的来源声明。未指定来源且地址不唯一时暂停发现。
+    pub(crate) fn refresh_discovery_source(&mut self) {
+        let Some(current) = &self.discovery else {
+            return;
+        };
+        if self.native_io.native.is_some() {
+            return;
+        }
+        let local = self
+            .discovery_local_v4(current.source_socket)
+            .unwrap_or(Ipv4Addr::UNSPECIFIED);
+        if current.local.load(Ordering::Acquire) == local.to_bits() {
+            return;
+        }
+        let discovery = self.discovery.as_mut().expect("checked above");
+        discovery.withdraw();
+        discovery.local.store(local.to_bits(), Ordering::Release);
+        // 没有公告时也要唤醒阻塞线程。队列已满意味着它已有待处理的通知。
+        let _ = discovery.control.try_send(Command::Revoke);
+    }
+
     fn discovery_local_v4(&self, declared: Option<usize>) -> Result<Ipv4Addr> {
         if let Some(index) = declared {
             let socket = self

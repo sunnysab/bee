@@ -910,6 +910,24 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
     let socket = nodes[0]
         .discovery_local_addr()
         .ok_or(Error::Invalid("DISCOVERY_NO_SOCKET"))?;
+    // 更换 Mesh 源地址后，原 DHT 端口应在新后端开始查询前释放。
+    let next = std::net::UdpSocket::bind("127.0.0.2:0")?;
+    let local = next.local_addr()?.ip();
+    let attempts = counters.counters[crate::telemetry::Counter::DhtLookupAttempts as usize];
+    nodes[0].replace_direct_socket(0, next.into())?;
+    nodes[0].refresh_discovery_source();
+    nodes[0].discovery_tick(WALL, 0)?;
+    assert!(poll_until(Duration::from_secs(5), || {
+        let current = nodes[0].statistics_snapshot(WALL, 0);
+        Ok(nodes[0]
+            .discovery_local_addr()
+            .is_some_and(|addr| *addr.ip() == local)
+            && current.counters[crate::telemetry::Counter::DhtLookupAttempts as usize] > attempts)
+    })?);
+    assert!(std::net::UdpSocket::bind(SocketAddr::V4(socket)).is_ok());
+    let socket = nodes[0]
+        .discovery_local_addr()
+        .ok_or(Error::Invalid("DISCOVERY_NO_SOCKET"))?;
     // The stop itself is synchronous: hints and the generation are withdrawn before the caller
     // gets the ticket back, and the ticket borrows no Node, so business polling keeps running.
     let cleanup = nodes[0].stop_discovery();

@@ -83,6 +83,10 @@ impl Bindings<'_> {
         let changed =
             node.transports
                 .refresh_udp_links(interfaces, self.addresses, self.names, now);
+        #[cfg(feature = "connectivity-dht")]
+        if !replaced.is_empty() {
+            node.refresh_discovery_source();
+        }
         for &index in &replaced {
             node.reauthenticate_local_socket(index, wall, now);
         }

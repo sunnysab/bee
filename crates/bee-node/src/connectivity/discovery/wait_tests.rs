@@ -740,10 +740,11 @@ pub(super) fn diagnostic_fixture() -> (Discovery, Worker) {
     let outcome = Arc::new(Outcome::default());
     #[cfg(feature = "connectivity-mapping")]
     let test_announce = Arc::new(Mutex::new(None));
+    let local = Arc::new(AtomicU32::new(Ipv4Addr::LOCALHOST.to_bits()));
     let worker = Worker {
         secret: PathBuf::from("unused"),
         network: [0; 6],
-        local: Ipv4Addr::LOCALHOST,
+        local: Arc::clone(&local),
         bootstrap: Vec::new(),
         bootstrap_names: Vec::new(),
         options: Default::default(),
@@ -790,7 +791,7 @@ pub(super) fn diagnostic_fixture() -> (Discovery, Worker) {
         read_only: false,
         #[cfg(feature = "connectivity-mapping")]
         public_endpoint: None,
-        #[cfg(feature = "connectivity-mapping")]
+        local,
         source_socket: None,
         dynamic_seeds: false,
         seeds: Vec::new(),
