@@ -844,11 +844,7 @@ impl Resource {
                 return Err(error);
             }
         }
-        let output = if stdin.is_none() {
-            collect(&mut child, deadline)?
-        } else {
-            (supervise(&mut child, deadline)?, Vec::new())
-        };
+        let output = supervise(&mut child, stdin.is_none(), deadline)?;
         if output.0.success() {
             Ok(output.1)
         } else {
@@ -987,11 +983,7 @@ fn execute_ip(
     let mut child = command
         .spawn()
         .map_err(|_| Error::Invalid("HOST_IP_SPAWN"))?;
-    let (status, output) = if capture {
-        collect(&mut child, deadline)?
-    } else {
-        (supervise(&mut child, deadline)?, Vec::new())
-    };
+    let (status, output) = supervise(&mut child, capture, deadline)?;
     if status.success() {
         Ok(output)
     } else {
@@ -1802,53 +1794,67 @@ fn overlaps(prefix: (IpAddr, u8), other: CidrPrefix) -> bool {
     snapshot.overlaps(&other)
 }
 
-/// Waits for exit without reading any output, killing and reaping at the request deadline.
-fn supervise(child: &mut Child, deadline: Instant) -> Result<ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            // A child whose state cannot be observed is reclaimed instead of being left running.
-            Err(_) => return Err(abandon(child, "HOST_IP_WAIT")),
-        }
-        if Instant::now() >= deadline {
-            return Err(abandon(child, "HOST_IP_DEADLINE"));
-        }
-        std::thread::sleep(POLL);
-    }
-}
-
-/// Reads a snapshot with a bounded, non-blocking pipe so a full pipe cannot stall the deadline.
-fn collect(child: &mut Child, deadline: Instant) -> Result<(ExitStatus, Vec<u8>)> {
-    let Some(mut pipe) = child.stdout.take() else {
-        return Err(abandon(child, "HOST_IP_SPAWN"));
-    };
-    // A pipe that cannot be made non-blocking would stall the deadline, so it is refused here.
-    if set_nonblocking(&pipe).is_err() {
-        return Err(abandon(child, "HOST_IP_OUTPUT"));
-    }
-    let mut output = Vec::new();
-    loop {
-        // Every read failure is an unusable snapshot; the child is killed and reaped with it.
-        if read_bounded(&mut pipe, &mut output).is_err() {
+/// 逐条应用路由时，子进程退出或输出可读就继续，所有命令共用原有期限。
+fn supervise(child: &mut Child, capture: bool, deadline: Instant) -> Result<(ExitStatus, Vec<u8>)> {
+    let mut pipe = if capture {
+        let Some(pipe) = child.stdout.take() else {
+            return Err(abandon(child, "HOST_IP_SPAWN"));
+        };
+        if set_nonblocking(&pipe).is_err() {
             return Err(abandon(child, "HOST_IP_OUTPUT"));
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                // Exit closed the write end, so one more pass reaches the end of the snapshot.
-                return match read_bounded(&mut pipe, &mut output) {
-                    Ok(()) => Ok((status, output)),
-                    // Already exited, but it still has to be reaped here.
-                    Err(_) => Err(abandon(child, "HOST_IP_OUTPUT")),
-                };
-            }
-            Ok(None) => {}
+        Some(pipe)
+    } else {
+        None
+    };
+    // SAFETY: pidfd_open 仅接收本进程尚未回收的子进程号和整数标志。
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) };
+    // SAFETY: 成功返回的新描述符由当前作用域独占。
+    let pidfd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) });
+    let mut output = Vec::new();
+    loop {
+        let status = match child.try_wait() {
+            Ok(status) => status,
             Err(_) => return Err(abandon(child, "HOST_IP_WAIT")),
+        };
+        // 先检查退出状态，再读完管道，避免漏掉进程退出前最后写入的数据。
+        if let Some(stdout) = &mut pipe {
+            match read_bounded(stdout, &mut output) {
+                Ok(true) => pipe = None,
+                Ok(false) => {}
+                Err(_) => return Err(abandon(child, "HOST_IP_OUTPUT")),
+            }
         }
-        if Instant::now() >= deadline {
+        if let Some(status) = status {
+            return Ok((status, output));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(abandon(child, "HOST_IP_DEADLINE"));
         }
-        std::thread::sleep(POLL);
+        let Some(pidfd) = &pidfd else {
+            // 旧内核或受限环境无法使用 pidfd，保留有界轮询。
+            std::thread::sleep(POLL.min(remaining));
+            continue;
+        };
+        let mut events = [
+            pidfd.as_raw_fd(),
+            pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+        ]
+        .map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let timeout = remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(i32::MAX as u128) as i32;
+        // SAFETY: 描述符在调用期间有效，负值由 poll 忽略。
+        let ready = unsafe { libc::poll(events.as_mut_ptr(), events.len() as _, timeout) };
+        if ready < 0 && std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            return Err(abandon(child, "HOST_IP_WAIT"));
+        }
     }
 }
 
@@ -1865,13 +1871,12 @@ fn set_nonblocking(pipe: &ChildStdout) -> Result<()> {
     Ok(())
 }
 
-/// Reads everything currently available. Output beyond the limit is refused by the caller, which
-/// also kills and reaps the child.
-fn read_bounded(pipe: &mut ChildStdout, output: &mut Vec<u8>) -> Result<()> {
+/// 读到 EOF 返回 true，暂时无数据返回 false。输出超过上限时由调用方回收子进程。
+fn read_bounded(pipe: &mut ChildStdout, output: &mut Vec<u8>) -> Result<bool> {
     let mut chunk = [0u8; 16 * 1024];
     loop {
         match pipe.read(&mut chunk) {
-            Ok(0) => return Ok(()),
+            Ok(0) => return Ok(true),
             Ok(length) => {
                 if output.len().saturating_add(length) > SNAPSHOT_LIMIT {
                     return Err(Error::Invalid("HOST_IP_OUTPUT"));
@@ -1879,7 +1884,7 @@ fn read_bounded(pipe: &mut ChildStdout, output: &mut Vec<u8>) -> Result<()> {
                 output.extend_from_slice(&chunk[..length]);
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(false),
             Err(_) => return Err(Error::Invalid("HOST_IP_OUTPUT")),
         }
     }
@@ -1916,8 +1921,9 @@ mod tests {
             .spawn()
             .unwrap();
         assert!(
-            supervise(&mut child, Instant::now() + Duration::from_secs(5))
+            supervise(&mut child, false, Instant::now() + Duration::from_secs(5))
                 .unwrap()
+                .0
                 .success()
         );
     }
