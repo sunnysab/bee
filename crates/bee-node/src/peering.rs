@@ -118,8 +118,7 @@ pub(crate) struct GatewayGroup {
 pub(crate) struct Peering {
     next_mtu_tick: u64,
     observed_external: [Option<SocketAddr>; crate::MAX_BIND_ADDRESSES],
-    // with_peering 在每次收发时取出再归还条目，只移动指针，避免搬运会话和握手状态。
-    peers: BTreeMap<[u8; 32], Box<Peer>>,
+    peers: BTreeMap<[u8; 32], Peer>,
     pub(crate) dynamic_links: BTreeMap<[u8; 32], DynamicLink>,
     endpoints: BTreeMap<SocketAddr, [u8; 32]>,
     inbox: VecDeque<Received>,
@@ -597,7 +596,7 @@ impl Node {
             let tickets = TicketStore::open(&state_dir, &mut config.trust)?;
             state.peers.insert(
                 context,
-                Box::new(Peer {
+                Peer {
                     config,
                     traffic: Default::default(),
                     tickets,
@@ -611,7 +610,7 @@ impl Node {
                     last: None,
                     #[cfg(target_os = "linux")]
                     last_rejection: None,
-                }),
+                },
             );
         }
         state.own = Some(LocalTicket {
