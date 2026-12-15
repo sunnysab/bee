@@ -95,7 +95,7 @@ void bee_endpoint_free(struct bee_endpoint *endpoint)
 
 bool bee_endpoint_active(const struct bee_endpoint *endpoint)
 {
-	return time_before(jiffies, endpoint->expires);
+	return time_before(jiffies, READ_ONCE(endpoint->expires));
 }
 
 static __be16 bee_inner_ip(const struct bee_endpoint *endpoint, const struct sk_buff *skb,
@@ -246,8 +246,11 @@ static bool bee_reserve_counters(struct bee_endpoint *endpoint, unsigned int cou
 	s64 next = atomic64_read(&endpoint->next);
 
 	do {
-		if (next > BEE_REKEY_PACKETS - count)
+		if (next > BEE_REKEY_PACKETS - count) {
+			/* 不能为整包预留连续序号时终止授权，续约方必须协商新会话。 */
+			WRITE_ONCE(endpoint->expires, jiffies);
 			return false;
+		}
 	} while (!atomic64_try_cmpxchg(&endpoint->next, &next, next + count));
 	*first = next;
 	return true;
