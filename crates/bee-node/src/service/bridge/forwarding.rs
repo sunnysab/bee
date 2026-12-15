@@ -13,7 +13,7 @@ use bee_path::manager::FlowKey;
 use std::{
     collections::BTreeMap,
     net::IpAddr,
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -49,7 +49,7 @@ pub(super) struct Forwarding {
 
 struct Policy {
     facts: (u64, ForwardingIdentity),
-    removing: Option<bee_core::management::RuleId>,
+    pending: Option<Arc<crate::management::PendingFirewall>>,
     version: u64,
     rules: Vec<FirewallRule>,
 }
@@ -80,35 +80,36 @@ impl Forwarding {
             .filter(|view| view.active())
             .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
         let facts = (view.version.load(Ordering::Acquire), session.identity);
-        let removing = node.pending_firewall_removal(&context.bytes());
+        let pending = node.pending_firewall(&context.bytes());
         let new_rules = || {
             state
                 .configured_firewall_rules(&context.bytes())
                 .into_iter()
                 .map(|(mut rule, _)| {
-                    // 写盘期间只收紧权限，保留原优先级和期限，避免提前放开被拒绝的流量。
-                    if Some(rule.rule) == removing {
+                    // 旧规则按原范围拒绝，新拒绝同时生效，新放行须等提交。
+                    if pending.is_some_and(|change| change.rule == rule.rule) {
                         rule.effect = bee_core::management::Effect::Deny;
                     }
                     rule
                 })
+                .chain(pending.and_then(|change| change.deny.clone()))
                 .collect()
         };
         let policy = self.scopes.entry(context).or_insert_with(|| Policy {
             facts,
-            removing,
+            pending: pending.cloned(),
             version: 1,
             rules: new_rules(),
         });
-        if policy.facts != facts || policy.removing != removing {
+        let rules_changed = policy.facts.0 != facts.0 || policy.pending.as_ref() != pending;
+        if policy.facts.1 != facts.1 || rules_changed {
             policy.version = policy
                 .version
                 .checked_add(1)
                 .ok_or(Error::Invalid("PEERING_POLICY_VERSION_EXHAUSTED"))?;
-            // 仅批准续期保持视图版本；规则、地址等其他治理变化均更新版本。
-            if policy.facts.0 != facts.0 || policy.removing != removing {
+            if rules_changed {
                 let rules = new_rules();
-                // 同一视图内的待删规则也要即时撤权。跳过治理版本或会话换代时清空整个上下文。
+                // 同一视图内也要即时撤权。跳过治理版本或会话换代时清空整个上下文。
                 let affected = if policy.facts.0 == facts.0 {
                     Some(&[][..])
                 } else if policy.facts.0.checked_add(1) == Some(facts.0) {
@@ -130,7 +131,7 @@ impl Forwarding {
                     );
                 }
                 policy.rules = rules;
-                policy.removing = removing;
+                policy.pending = pending.cloned();
             }
             policy.facts = facts;
         }

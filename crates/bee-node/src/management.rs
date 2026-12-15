@@ -194,13 +194,21 @@ impl CommitFailure {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq)]
+pub(crate) struct PendingFirewall {
+    context: [u8; 32],
+    pub(crate) rule: bee_core::management::RuleId,
+    pub(crate) deny: Option<bee_core::firewall::FirewallRule>,
+}
+
 #[derive(PartialEq, Eq)]
 enum WritePolicy {
     Pause,
     RenewApproval,
     AddAllow,
     #[cfg(target_os = "linux")]
-    RemoveRule([u8; 32], bee_core::management::RuleId),
+    Firewall(Arc<PendingFirewall>),
 }
 
 pub(crate) struct Plane {
@@ -620,12 +628,8 @@ impl Plane {
         let confirmed = self.ready.load(Ordering::Acquire)
             && (!self.routes_required
                 || self.routes_version == self.version.load(Ordering::Acquire));
-        // 全新放行规则只扩大权限，写盘期间继续用旧视图。只有内置桥接器能在提交前屏蔽待删规则。
+        // 全新放行规则只扩大权限。其他防火墙变更由内置桥接器在写盘期间同时限制新旧范围。
         self.write_policy = match update.as_ref() {
-            #[cfg(target_os = "linux")]
-            Some(Action::RemoveFirewallRule(remove)) if confirmed && self.bridge_firewall => {
-                WritePolicy::RemoveRule(remove.context, remove.rule)
-            }
             Some(Action::PutFirewallRule(put))
                 if put.rule.effect == Effect::Allow
                     && self
@@ -635,6 +639,22 @@ impl Plane {
                     && confirmed =>
             {
                 WritePolicy::AddAllow
+            }
+            #[cfg(target_os = "linux")]
+            Some(Action::RemoveFirewallRule(remove)) if confirmed && self.bridge_firewall => {
+                WritePolicy::Firewall(Arc::new(PendingFirewall {
+                    context: remove.context,
+                    rule: remove.rule,
+                    deny: None,
+                }))
+            }
+            #[cfg(target_os = "linux")]
+            Some(Action::PutFirewallRule(put)) if confirmed && self.bridge_firewall => {
+                WritePolicy::Firewall(Arc::new(PendingFirewall {
+                    context: put.rule.context,
+                    rule: put.rule.rule,
+                    deny: (put.rule.effect == Effect::Deny).then(|| put.rule.clone()),
+                }))
             }
             action if Self::approval_update(&self.state, action) => WritePolicy::RenewApproval,
             _ => WritePolicy::Pause,
@@ -1115,7 +1135,7 @@ impl Plane {
                 #[cfg(target_os = "linux")]
                 if matches!(
                     self.write_policy,
-                    WritePolicy::AddAllow | WritePolicy::RemoveRule(..)
+                    WritePolicy::AddAllow | WritePolicy::Firewall(_)
                 ) && self.routes_required
                 {
                     self.policy_update_started = Some(Instant::now());
@@ -1657,12 +1677,9 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn pending_firewall_removal(
-        &self,
-        context: &[u8; 32],
-    ) -> Option<bee_core::management::RuleId> {
+    pub(crate) fn pending_firewall(&self, context: &[u8; 32]) -> Option<&Arc<PendingFirewall>> {
         match &self.management_plane.as_ref()?.write_policy {
-            WritePolicy::RemoveRule(scope, rule) if scope == context => Some(*rule),
+            WritePolicy::Firewall(pending) if &pending.context == context => Some(pending),
             _ => None,
         }
     }
