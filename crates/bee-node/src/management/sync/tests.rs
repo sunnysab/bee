@@ -442,7 +442,18 @@ fn busy_host_buffers_without_publishing() {
         assert!(effects.outbound.is_empty());
     }
     assert_eq!(sync.resources().0, 3);
+    assert!(
+        sync.tick(&[], &state, NOW, false)
+            .unwrap()
+            .outbound
+            .is_empty()
+    );
     let effects = sync.tick(&[PEER_A], &state, NOW, true).unwrap();
+    assert_eq!(effects.outbound.len(), 1);
+    assert_eq!(effects.outbound[0].0, PEER_A);
+    assert!(
+        matches!(Packet::decode(&effects.outbound[0].1).unwrap().message, Message::Hello { head, .. } if head == state.head())
+    );
     let candidate = effects.candidate.expect("tick drains the contiguous tail");
     assert_eq!(candidate.head().0, 3);
     state = candidate;

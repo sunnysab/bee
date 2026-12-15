@@ -767,7 +767,8 @@ impl Sync {
         let due = self
             .last_hello
             .is_none_or(|last| now >= last.saturating_add(HELLO_INTERVAL));
-        if self.hello_due || due {
+        // 没有可同步的邻居时保留首次或提交后的 Hello，避免建链后再等一个周期。
+        if !peers.is_empty() && (self.hello_due || due) {
             let hello = self.message(Message::Hello {
                 base: state.base(),
                 head: state.head(),
