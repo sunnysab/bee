@@ -497,6 +497,10 @@ fn show_prints_one_block_per_peer_without_secrets() {
     let control = FakeControl::new();
     let mut current = status(5_000, "direct");
     current["scheduler"]["paths"][0]["dev"] = json!("eth0");
+    current["kernel_endpoint"] =
+        json!({"enabled":true,"requested":"auto","active":true,"active_paths":2});
+    current["kernel_relay"] = json!({"enabled":false});
+    current["kernel_dataplane"] = json!({"mode":"endpoint","active":false,"active_endpoints":0});
     current["path_metrics"][1]["metrics"]["rx_verified_frames"] = json!(0);
     current["path_metrics"][1]["metrics"]["rx_verified_bytes"] = json!(0);
     current["peers"] =
@@ -510,6 +514,10 @@ fn show_prints_one_block_per_peer_without_secrets() {
     assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(text.contains("interface: bee"), "{text}");
+    assert!(
+        text.contains("dataplane: role=endpoint requested=auto backend=kernel binding=unconfirmed"),
+        "{text}"
+    );
     assert!(
         text.contains("  mesh: sent_data=7 delivered=8 dropped=0\n  mtu: frames_too_small=2\n"),
         "{text}"

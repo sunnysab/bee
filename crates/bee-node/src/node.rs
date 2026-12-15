@@ -829,21 +829,25 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn kernel_status(&self, mode: crate::dco::Mode) -> serde_json::Value {
+    pub(crate) fn kernel_status(&self, mode: crate::dco::Mode, now: u64) -> serde_json::Value {
         let selection = self.dataplane.filter(|selection| selection.mode == mode);
-        let (enabled, active) = match mode {
-            crate::dco::Mode::Relay => (self.kernel_relay_selected(), self.kernel_relay_active()),
-            crate::dco::Mode::Endpoint => (
-                !self.kernel_endpoints.is_empty(),
-                self.kernel_endpoint_epochs().next().is_some(),
+        let (enabled, active, active_paths) = match mode {
+            crate::dco::Mode::Relay => (
+                self.kernel_relay_selected(),
+                self.kernel_relay_active(),
+                None,
             ),
+            crate::dco::Mode::Endpoint => {
+                let paths = self.kernel_endpoint_path_count(now);
+                (!self.kernel_endpoints.is_empty(), paths > 0, Some(paths))
+            }
         };
         serde_json::json!({
             "enabled": enabled,
             "active": active,
             "requested": selection.map(|s| s.requested),
             "fallback_reason": selection.and_then(|s| s.fallback_reason),
-            "active_paths": (mode == crate::dco::Mode::Endpoint).then(|| self.kernel_endpoint_path_count()),
+            "active_paths": active_paths,
         })
     }
 

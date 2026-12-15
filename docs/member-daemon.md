@@ -52,7 +52,7 @@
 | `DCO_PERMISSION_DENIED` | 系统拒绝能力查询 |
 | `DCO_CHECK_TIMEOUT` | 能力查询超时 |
 
-用 `bee member status --json` 或管理接口 `node.status` 查看 `kernel_relay` 和 `kernel_endpoint`。角色的 `requested` 为 `auto`、`kernel` 或 `userspace`；没有保留角色选择记录时为 `null`。启动时省略字段、设置 `kernel_endpoint = false`，以及普通成员设置 `kernel_relay = false` 都不会保留对应记录；纯中继票据设置 `kernel_relay = false` 则记录为 `userspace`。`enabled` 表示已启用对应内核角色，`active` 表示节点当前有该角色的有效绑定；`active = false` 也可能是正在等待握手或授权。未回退时 `fallback_reason` 为 `null`，不能据此断定内核转发已生效。
+用 `bee member status --json` 或管理接口 `node.status` 查看 `kernel_relay` 和 `kernel_endpoint`。角色的 `requested` 为 `auto`、`kernel` 或 `userspace`；没有保留角色选择记录时为 `null`。启动时省略字段、设置 `kernel_endpoint = false`，以及普通成员设置 `kernel_relay = false` 都不会保留对应记录；纯中继票据设置 `kernel_relay = false` 则记录为 `userspace`。`enabled` 表示已启用对应内核角色，`active` 表示节点当前有该角色的本地绑定记录，内核是否生效还需核对 `kernel_dataplane`。`active = false` 也可能是正在等待握手或授权。未回退时 `fallback_reason` 为 `null`，不能据此断定内核转发已生效。
 
 能力检查不保证后续授权和绑定成功。其他检查错误、授权失败、解绑或重放窗口交接失败均不会触发自动回退；运行中不会定期重选。排查与重新选择方法见[数据面回退与恢复](operations.md#数据面回退与恢复)。
 
@@ -86,7 +86,7 @@ ip addr add 10.95.0.1/24 dev bee0
 bee member run --mode userspace /srv/bee/member/member.toml
 ```
 
-`userspace` 表示守护进程不创建宿主 TUN。两端自动建立邻居和端到端会话，双向路径激活后将尚未收发 DATA 的会话一次性移交内核。执行 `bee member status --socket "$SOCKET"` 查看 `kernel_endpoint.enabled` 和 `kernel_endpoint.active`。`kernel_endpoint.active_paths` 统计节点已交给内核的路径对总数。用双向 IP 流量及 `bee0` 的收发计数确认转发。`kernel_dataplane.active_endpoints` 显示内核当前有效的端点数。各对端独立续约和撤销，每次授权最多 3 秒，绑定失效后需要重新协商。单个对端的会话授权失败不影响其他有效绑定。
+`userspace` 表示守护进程不创建宿主 TUN。两端自动建立邻居和端到端会话，双向路径激活后将尚未收发 DATA 的会话一次性移交内核。执行 `bee member status --socket "$SOCKET"` 查看 `kernel_endpoint.enabled` 和 `kernel_endpoint.active`。`kernel_endpoint.active_paths` 统计节点已交给内核且本地授权租期未满的路径对总数。用双向 IP 流量及 `bee0` 的收发计数确认转发。`kernel_dataplane.active_endpoints` 显示内核当前有效的端点数。各对端独立续约和撤销，每次授权最多 3 秒，绑定失效后需要重新协商。单个对端的会话授权失败不影响其他有效绑定。
 
 更新单条节点 ACL 时，如果地址版本不变、原转发表已确认且能确定唯一的主体和资源，内核立即撤销涉及该授权方向的端点。其他端点可以继续使用现有会话，直到原租约到期。写盘和确认新转发表期间不安装或续约，路径或邻接失效仍会停止绑定。恢复后逐个复核路径、地址和剩余租期。任一方向撤权都会停用该端点的双向收发，重新授权后需要新会话。
 

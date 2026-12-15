@@ -20,6 +20,8 @@
 
 内核模块相关操作仅在自有隔离 QEMU 客体中进行，容器和网络命名空间不能代替客体。先以可读取配置和控制 socket 的账号执行 `bee doctor --only dataplane`，再用 `bee member status --json` 核对 `kernel_relay`、`kernel_endpoint` 和 `kernel_dataplane`；非默认实例须指定对应配置或 socket。字段含义及回退代码见[自动选择数据面](member-daemon.md#自动选择数据面)。
 
+在 `bee member show` 的 `dataplane` 行查看角色、配置偏好和选中的后端。自动回退时，`backend=userspace` 后显示 `fallback` 原因。内核后端只有在节点和内核都确认对应角色已绑定时才显示 `binding=active`，端点还要求内核报告至少一个有效对端。`binding=unconfirmed` 表示尚未确认有效绑定，`binding=unknown` 表示查询失败。`bee doctor --only dataplane` 使用相同的判断并给出处理建议。
+
 显式启用内核后端时，启动失败和热更新的能力检查失败会直接报告以下原因。热更新预检失败时原后端仍在运行。若重载返回 `degraded`，请检查 `config.reload_status` 及当前绑定状态。
 
 - `DCO_FAMILY_NOT_FOUND`：在客体内核中核对 `bee_dco` 是否已加载；需要内核转发时，按[模块说明](../kernel-dco/README.md)检查构建、模块依赖和签名信任，再在客体内加载。

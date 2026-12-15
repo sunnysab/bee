@@ -2045,8 +2045,8 @@ async fn serve_config(
                             // Same value the `ready` line reports, so `show`/`stats` can state how
                             // this node is bound instead of guessing from a local configuration.
                             "policy":node.policy_name(),
-                            "kernel_relay":node.kernel_status(crate::dco::Mode::Relay),
-                            "kernel_endpoint":node.kernel_status(crate::dco::Mode::Endpoint),
+                            "kernel_relay":node.kernel_status(crate::dco::Mode::Relay,now),
+                            "kernel_endpoint":node.kernel_status(crate::dco::Mode::Endpoint,now),
                             "kernel_dataplane":node.kernel_statistics(),
                             "members":node.trust.members.len(),
                             "peers":peer_status(&node),

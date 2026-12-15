@@ -157,11 +157,11 @@ impl Node {
         })
     }
 
-    pub(super) fn kernel_endpoint_path_count(&self) -> usize {
+    pub(super) fn kernel_endpoint_path_count(&self, now: u64) -> usize {
         self.kernel_endpoints
             .iter()
             .filter_map(|peer| peer.active.as_ref())
-            .filter(|active| active.binding.key.is_some())
+            .filter(|active| active.binding.key.is_some() && active.lease_until > now)
             .map(|active| active.grants.len())
             .sum()
     }

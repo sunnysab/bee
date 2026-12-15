@@ -885,6 +885,92 @@ fn show_connectivity(status: &Value, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+pub(crate) enum Backend<'a> {
+    Userspace,
+    Fallback(&'a str),
+    Pending,
+    Unavailable(&'a str),
+    Endpoint(u64),
+    Relay,
+}
+
+pub(crate) struct Dataplane<'a> {
+    pub role: &'static str,
+    pub requested: Option<&'a str>,
+    pub backend: Backend<'a>,
+}
+
+// enabled 只表示选择结果。确认内核转发还要核对节点授权与同次查询的模块状态。
+pub(crate) fn dataplane(status: &Value) -> Option<Dataplane<'_>> {
+    let endpoint = &status["kernel_endpoint"];
+    let relay = &status["kernel_relay"];
+    let selected = |policy: &Value| {
+        Some(
+            policy["enabled"].as_bool()?
+                || !policy["requested"].is_null()
+                || !policy["fallback_reason"].is_null(),
+        )
+    };
+    let (role, policy) = match (selected(endpoint)?, selected(relay)?) {
+        (true, true) => return None,
+        (true, false) => ("endpoint", endpoint),
+        (false, true) => ("relay", relay),
+        (false, false) => ("member", endpoint),
+    };
+    let kernel = &status["kernel_dataplane"];
+    let backend = if policy["enabled"] == false {
+        match policy["fallback_reason"].as_str() {
+            Some(code) => Backend::Fallback(code),
+            None if policy["requested"].is_null() || policy["requested"] == "userspace" => {
+                Backend::Userspace
+            }
+            None => return None,
+        }
+    } else if let Some(error) = kernel["error"].as_str() {
+        Backend::Unavailable(error)
+    } else if policy["active"] != true || kernel["mode"] != role || kernel["active"] != true {
+        Backend::Pending
+    } else if role == "relay" {
+        Backend::Relay
+    } else {
+        match kernel["active_endpoints"].as_u64() {
+            Some(n) if n > 0 => Backend::Endpoint(n),
+            _ => Backend::Pending,
+        }
+    };
+    Some(Dataplane {
+        role,
+        requested: policy["requested"].as_str(),
+        backend,
+    })
+}
+
+fn show_dataplane(status: &Value, out: &mut impl Write) -> Result<()> {
+    let Some(view) = dataplane(status) else {
+        if status.get("kernel_endpoint").is_some() || status.get("kernel_relay").is_some() {
+            writeln!(out, "  dataplane: unknown")?;
+        }
+        return Ok(());
+    };
+    write!(out, "  dataplane: role={}", view.role)?;
+    if let Some(requested) = view.requested {
+        write!(out, " requested={requested}")?;
+    }
+    match view.backend {
+        Backend::Userspace => writeln!(out, " backend=userspace")?,
+        Backend::Fallback(code) => writeln!(out, " backend=userspace fallback={code}")?,
+        Backend::Pending => writeln!(out, " backend=kernel binding=unconfirmed")?,
+        Backend::Unavailable(error) => {
+            writeln!(out, " backend=kernel binding=unknown error={error}")?
+        }
+        Backend::Endpoint(n) => {
+            writeln!(out, " backend=kernel binding=active active_endpoints={n}")?
+        }
+        Backend::Relay => writeln!(out, " backend=kernel binding=active")?,
+    }
+    Ok(())
+}
+
 /// WireGuard 风格的分块文本：只写本次查询拿到的字段，缺失的整行省略。
 pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
     const BAD: &str = "SHOW_BAD_STATUS";
@@ -906,6 +992,7 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
     writeln!(out, "interface: bee")?;
     writeln!(out, "  control socket: {}", socket.display())?;
     writeln!(out, "  members: {}", view.members)?;
+    show_dataplane(&status, out)?;
     writeln!(
         out,
         "  routes: {} (direct {direct}, relay {})",

@@ -430,70 +430,50 @@ fn legacy_status(socket: &Path) -> Result<Value, String> {
 }
 
 fn dataplane(status: &Value) -> (Level, String) {
-    let endpoint = &status["kernel_endpoint"];
-    let relay = &status["kernel_relay"];
-    let (role, mode, policy) = match (endpoint["enabled"].as_bool(), relay["enabled"].as_bool()) {
-        (Some(false), Some(false)) => {
-            for (key, role, policy, limit) in [
-                (
-                    "kernel_endpoint",
-                    "端点",
-                    endpoint,
-                    "。当前不接管 bee0，也不创建 TUN",
-                ),
-                ("kernel_relay", "中继", relay, ""),
-            ] {
-                let Some(code) = policy["fallback_reason"].as_str() else {
-                    if policy["requested"] == "userspace" {
-                        return (Level::Ok, format!("{role}按配置使用用户态数据面{limit}"));
-                    }
-                    continue;
-                };
-                let reason = match code {
-                    "DCO_FAMILY_NOT_FOUND" => {
-                        "未找到 bee_dco 的 Generic Netlink family，请在客体内检查模块加载和签名信任"
-                    }
-                    "DCO_FEATURES_UNSUPPORTED" => {
-                        "内核不支持所需的角色或地址族，请核对客体内加载的模块版本"
-                    }
-                    "DCO_PERMISSION_DENIED" => "系统拒绝内核能力查询，请核对成员进程权限",
-                    "DCO_CHECK_TIMEOUT" => "内核能力查询超时，请检查客体内核响应",
-                    _ => "未知原因",
-                };
-                let selection = if policy["requested"] == "auto" {
-                    "自动选择时"
-                } else {
-                    ""
-                };
-                return (
-                    Level::Warning,
-                    format!(
-                        "{role}{selection}回退到用户态，{reason}（{code}）{limit}。排除原因后可通过 config.reload 重新提交 {key} = \"auto\""
-                    ),
-                );
-            }
-            return (Level::Ok, "使用用户态数据面".into());
-        }
-        (Some(true), Some(false)) => ("端点", "endpoint", endpoint),
-        (Some(false), Some(true)) => ("中继", "relay", relay),
-        _ => return (Level::Warning, "无法确定运行中的数据面模式".into()),
+    use crate::inspect::Backend;
+    let Some(view) = crate::inspect::dataplane(status) else {
+        return (Level::Warning, "无法确定运行中的数据面模式".into());
     };
-    let state = &status["kernel_dataplane"];
-    if let Some(error) = state["error"].as_str() {
-        return (Level::Warning, format!("内核{role}状态查询失败，{error}"));
-    }
-    if policy["active"] != true || state["mode"] != mode || state["active"] != true {
-        return (
+    let (role, limit) = match view.role {
+        "endpoint" => ("端点", "。当前不接管 bee0，也不创建 TUN"),
+        "relay" => ("中继", ""),
+        _ => return (Level::Ok, "使用用户态数据面".into()),
+    };
+    match view.backend {
+        Backend::Userspace => (Level::Ok, format!("{role}按配置使用用户态数据面{limit}")),
+        Backend::Fallback(code) => {
+            let reason = match code {
+                "DCO_FAMILY_NOT_FOUND" => {
+                    "未找到 bee_dco 的 Generic Netlink family，请在客体内检查模块加载和签名信任"
+                }
+                "DCO_FEATURES_UNSUPPORTED" => {
+                    "内核不支持所需的角色或地址族，请核对客体内加载的模块版本"
+                }
+                "DCO_PERMISSION_DENIED" => "系统拒绝内核能力查询，请核对成员进程权限",
+                "DCO_CHECK_TIMEOUT" => "内核能力查询超时，请检查客体内核响应",
+                _ => "未知原因",
+            };
+
+            let key = format!("kernel_{}", view.role);
+            let selection = if view.requested == Some("auto") {
+                "自动选择时"
+            } else {
+                ""
+            };
+            (
+                Level::Warning,
+                format!(
+                    "{role}{selection}回退到用户态，{reason}（{code}）{limit}。排除原因后可通过 config.reload 重新提交 {key} = \"auto\""
+                ),
+            )
+        }
+        Backend::Unavailable(error) => (Level::Warning, format!("内核{role}状态查询失败，{error}")),
+        Backend::Pending => (
             Level::Warning,
             format!("已选择内核{role}，当前未确认有效绑定，请核对成员授权、邻居握手和路径"),
-        );
-    }
-    match mode {
-        "endpoint" => match state["active_endpoints"].as_u64() {
-            Some(n) if n > 0 => (Level::Ok, format!("内核端点已生效，有效对端 {n} 个")),
-            _ => (Level::Warning, "内核未报告有效端点".into()),
-        },
-        _ => (Level::Ok, "内核中继已生效".into()),
+        ),
+        Backend::Endpoint(n) => (Level::Ok, format!("内核端点已生效，有效对端 {n} 个")),
+        Backend::Relay => (Level::Ok, "内核中继已生效".into()),
     }
 }
 
