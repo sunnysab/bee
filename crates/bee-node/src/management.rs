@@ -237,7 +237,8 @@ pub(crate) struct Plane {
     #[cfg(target_os = "linux")]
     bridge_firewall: bool,
     #[cfg(target_os = "linux")]
-    pub(crate) last_update_firewall_only: bool,
+    // None 要求全部失效。可定位的变更只清理相关成员地址及变动规则匹配的连接。
+    pub(crate) changed_member_addresses: Option<Vec<std::net::IpAddr>>,
     #[cfg(target_os = "linux")]
     pending_acl: Option<(NodeId, bee_core::management::ResourceId)>,
     #[cfg(target_os = "linux")]
@@ -424,7 +425,7 @@ impl Plane {
             #[cfg(target_os = "linux")]
             bridge_firewall: false,
             #[cfg(target_os = "linux")]
-            last_update_firewall_only: false,
+            changed_member_addresses: None,
             #[cfg(target_os = "linux")]
             pending_acl: None,
             #[cfg(target_os = "linux")]
@@ -546,6 +547,40 @@ impl Plane {
                 .map(|old| (old.subject, old.resource)),
             _ => None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn changed_addresses(&self, published: &Published) -> Option<Vec<std::net::IpAddr>> {
+        use bee_core::management::{Action, node_resource};
+        if published.addresses.revision() != self.addresses.revision() {
+            return None;
+        }
+        let update = Self::single_update(&self.state, &published.configuration)?;
+        if matches!(
+            update,
+            Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_)
+        ) {
+            return Some(Vec::new());
+        }
+        let (subject, resource) = self.acl_scope(&update)?;
+        let incoming = resource == node_resource(&self.owner);
+        if !incoming && subject != self.owner {
+            return None;
+        }
+        let affected: Vec<_> = self
+            .addresses
+            .entries()
+            .into_iter()
+            .filter(|entry| {
+                if incoming {
+                    entry.node == subject
+                } else {
+                    node_resource(&entry.node) == resource
+                }
+            })
+            .map(|entry| entry.address)
+            .collect();
+        (!affected.is_empty()).then_some(affected)
     }
 
     #[cfg(target_os = "linux")]
@@ -1070,13 +1105,7 @@ impl Plane {
                 let previous = self.state.head().0;
                 #[cfg(target_os = "linux")]
                 if self.bridge_firewall && self.write_policy != WritePolicy::RenewApproval {
-                    use bee_core::management::Action;
-                    self.last_update_firewall_only = published.addresses.revision()
-                        == self.addresses.revision()
-                        && matches!(
-                            Self::single_update(&self.state, &published.configuration),
-                            Some(Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_))
-                        );
+                    self.changed_member_addresses = self.changed_addresses(&published);
                 }
                 self.state = published.configuration;
                 self.addresses = published.addresses;

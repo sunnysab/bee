@@ -109,19 +109,24 @@ impl Forwarding {
             if policy.facts.0 != facts.0 || policy.removing != removing {
                 let rules = new_rules();
                 // 同一视图内的待删规则也要即时撤权。跳过治理版本或会话换代时清空整个上下文。
+                let affected = if policy.facts.0 == facts.0 {
+                    Some(&[][..])
+                } else if policy.facts.0.checked_add(1) == Some(facts.0) {
+                    node.management_plane
+                        .as_ref()
+                        .and_then(|plane| plane.changed_member_addresses.as_deref())
+                } else {
+                    None
+                };
                 if policy.facts.1 == facts.1
-                    && (policy.facts.0 == facts.0
-                        || (policy.facts.0.checked_add(1) == Some(facts.0)
-                            && node
-                                .management_plane
-                                .as_ref()
-                                .is_some_and(|plane| plane.last_update_firewall_only)))
+                    && let Some(addresses) = affected
                 {
                     self.table.advance_firewall(
                         context.bytes(),
                         policy.version,
                         &policy.rules,
                         &rules,
+                        addresses,
                     );
                 }
                 policy.rules = rules;

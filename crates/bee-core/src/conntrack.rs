@@ -501,16 +501,17 @@ impl Conntrack {
         count
     }
 
-    /// 仅用于同一地址和会话下连续的防火墙更新。保留未触及的流及原期限。
-    /// 跳过版本时清空该上下文。调用方须传入完整的新旧规则集。
+    /// 仅用于地址归属及会话不变时的连续策略更新。保留未触及的流及原期限。
+    /// 跳过版本时清空该上下文。调用方须传入完整的新旧规则集及受 ACL 变更影响的成员地址。
     pub fn advance_firewall(
         &mut self,
         scope: [u8; 32],
         version: u64,
         before: &[FirewallRule],
         after: &[FirewallRule],
+        affected: &[IpAddr],
     ) {
-        self.advance_policy(scope, version, Some(before), after);
+        self.advance_policy(scope, version, Some(before), after, affected);
     }
 
     fn advance_policy(
@@ -519,6 +520,7 @@ impl Conntrack {
         version: u64,
         before: Option<&[FirewallRule]>,
         after: &[FirewallRule],
+        affected: &[IpAddr],
     ) -> &mut ScopePolicy {
         let policy = self.policies.entry(scope).or_insert_with(|| ScopePolicy {
             version,
@@ -544,6 +546,8 @@ impl Conntrack {
                 return true;
             }
             if entry.version == policy.version
+                && !affected.contains(&flow.source)
+                && !affected.contains(&flow.destination)
                 && changed
                     .as_ref()
                     .is_some_and(|rules| !rules.iter().any(|rule| rule.matches(*flow)))
@@ -571,7 +575,7 @@ impl Conntrack {
         rules: &[FirewallRule],
         now: Instant,
     ) -> Result<Option<Instant>, DenyReason> {
-        let policy = self.advance_policy(scope, auth.version, None, rules);
+        let policy = self.advance_policy(scope, auth.version, None, rules, &[]);
         if auth.version < policy.version {
             return Err(DenyReason::AuthorizationExpired);
         }
