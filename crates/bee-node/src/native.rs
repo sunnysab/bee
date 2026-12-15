@@ -744,6 +744,11 @@ pub(crate) fn configure_mesh_buffers(socket: &UdpSocket) {
     }
 }
 
+pub(crate) fn configure_gateway_receive_buffer(socket: &UdpSocket) {
+    // 网关在同一 socket 接收成员流量和跨网分片。只提高接收上限，不改变宿主 sysctl。
+    let _ = set_udp_option(socket, libc::SOL_SOCKET, libc::SO_RCVBUF, 16 * 1024 * 1024);
+}
+
 fn set_udp_option(
     socket: &UdpSocket,
     level: libc::c_int,

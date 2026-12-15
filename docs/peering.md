@@ -4,6 +4,8 @@
 
 ## 地址与信任规划
 
+Linux 静态网关为每个 Mesh UDP socket 请求 16 MiB 接收缓冲区，实际容量受系统 `net.core.rmem_max` 限制。Linux 会把请求值加倍以计入内核开销。可用 `ss -unam` 查看对应端口的 `rb`（接收上限）和 `d`（累计丢包）。Bee 不修改宿主系统上限。
+
 两边使用互不重叠的成员地址网段，例如 A 为 `10.40.0.0/24`，B 为 `10.50.0.0/24`。前缀不得覆盖外层监听、bootstrap、TCP 或 peering endpoint；也不得与其他 peering 前缀及冲突的路由规则重叠。每侧 import、export 均为 1–32 个规范 CIDR，不能是默认路由；双方必须在每个使用的地址族都有对应前缀。双方分别配置本侧 export 和对侧 import，并保持互相对应。
 
 网关需要有效且带 data 权限的本网成员票据。两边通过可信渠道交换 NetworkID、网关 NodeID、对端 Authority 公钥和可达 UDP endpoint。网关的外层监听必须支持 endpoint 的地址族；endpoint 不得与本地监听、bootstrap 或其他 peering endpoint 冲突。host 配置的允许范围还须覆盖需要安装的地址与路由。

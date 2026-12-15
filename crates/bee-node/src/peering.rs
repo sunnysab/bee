@@ -542,6 +542,10 @@ impl Node {
             deadline: now.saturating_add((claims.expires - wall).saturating_mul(1000)),
             ticket: local_ticket,
         });
+        #[cfg(target_os = "linux")]
+        for socket in &self.transports.sockets {
+            crate::native::configure_gateway_receive_buffer(socket);
+        }
         self.peering.peers = state.peers;
         self.peering.endpoints = state.endpoints;
         self.peering.own = state.own;
