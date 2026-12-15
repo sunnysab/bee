@@ -1518,9 +1518,20 @@ impl Node {
         {
             return Err(Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"));
         }
+        #[cfg(target_os = "linux")]
+        let refresh_gateways =
+            plane.routes_version != version && !self.peering.gateway_groups.is_empty();
         plane.routes_version = version;
         if let Some(view) = &mut self.access_gate.management_view {
             view.routes_version = version;
+        }
+        // 暂停转发期间选路可能已清空网关。恢复后先按新视图复核，再处理首批业务。
+        #[cfg(target_os = "linux")]
+        if refresh_gateways {
+            let (wall, now) = plane.clock;
+            if let Some(graph) = self.mesh_topology(wall, now) {
+                self.select_member_gateways(&graph, wall, now);
+            }
         }
         Ok(())
     }

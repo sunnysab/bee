@@ -1325,7 +1325,7 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    fn select_member_gateways(&mut self, graph: &GraphSnapshot, wall: u64, now: u64) {
+    pub(crate) fn select_member_gateways(&mut self, graph: &GraphSnapshot, wall: u64, now: u64) {
         let state = self.enrollment.as_ref().expect("enabled");
         let mut groups = std::mem::take(&mut self.peering.gateway_groups);
         for group in groups.values_mut() {
