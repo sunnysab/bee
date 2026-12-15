@@ -795,6 +795,16 @@ impl Node {
         self.access_gate.management_relay_allowed(self.id(), now)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn kernel_statistics(&self) -> Option<serde_json::Value> {
+        let binding = self.relay_binding().or_else(|| self.endpoint_binding())?;
+        Some(
+            binding
+                .statistics()
+                .unwrap_or_else(|_| serde_json::json!({"error":"DCO_STATE_UNAVAILABLE"})),
+        )
+    }
+
     pub fn resources(&self) -> Resources {
         let (source_ips, prefixes) = self.admission.entries();
         Resources {

@@ -85,6 +85,10 @@ bee member run --mode userspace /srv/bee/relay/member.toml
 
 验证时核对两端收到的 IP 包及 `/sys/class/net/bee0/statistics/tx_packets` 的增量。授权受成员票据、治理角色、地址和路径有效期共同限制。授权失效后旧路径停止转发，恢复通信需要重新建路。停止时执行 `bee member stop --socket "$SOCKET"`，等进程退出后再卸载模块。
 
+## 内核转发统计
+
+`bee member status` 和管理接口 `node.status` 的 `kernel_dataplane` 字段显示内核当前报告的模式、授权状态和计数器。没有本地绑定时返回 `null`，查询失败时返回 `{"error":"DCO_STATE_UNAVAILABLE"}`，其他成员状态仍可读取。计数器从模块加载起累计，跨绑定保留。比较两次采样的差值可区分中继提交、端点交付、来源不符、认证失败、重放及过期丢包。统计口径见[内核绑定状态与统计](../kernel-dco/README.md#generic-netlink-绑定状态与统计)。
+
 ## 宿主 TUN 入口
 
 宿主配置控制 TUN 名、允许的私有地址前缀、可选 GSO 与共存规则。未指定 `host_config` 时先读取 `/etc/bee/host.toml`，该文件不存在时才使用内置默认值。需要定制时由管理员创建 root 所有的配置，并在成员 TOML 顶层指定其绝对路径。`host-config` 不覆盖已有文件：

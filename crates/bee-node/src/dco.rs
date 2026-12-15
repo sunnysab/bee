@@ -11,6 +11,7 @@ use std::{io, net::UdpSocket, os::fd::AsRawFd};
 const CTRL: u16 = 16;
 const GET_FAMILY: u8 = 3;
 const CAPS_GET: u8 = 1;
+const STATE_GET: u8 = 8;
 const SOCKET_CLEAR: u8 = 11;
 const LEASE_SET: u8 = 12;
 const RELAY_SET: u8 = 15;
@@ -108,6 +109,49 @@ impl Binding {
 
     pub fn socket(&self) -> &UdpSocket {
         &self.socket
+    }
+
+    /// 模块加载以来的累计值，解绑与重新授权不会清零。
+    pub fn statistics(&self) -> io::Result<serde_json::Value> {
+        let reply = request(self.family, STATE_GET, &[], false)?;
+        let mode = match attribute(&reply, 34)? {
+            [0] => "unbound",
+            [1] => "relay",
+            [2] => "endpoint",
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        let active = match attribute(&reply, 35)? {
+            [0] => false,
+            [1] => true,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        let mut counters = serde_json::Map::new();
+        for (key, id) in [
+            ("tx_packets", 10),
+            ("tx_encapsulated", 11),
+            ("tx_no_route", 12),
+            ("tx_errors", 13),
+            ("tx_bytes", 14),
+            ("rx_packets", 17),
+            ("rx_bytes", 18),
+            ("rx_errors", 20),
+            ("tx_lease_expired", 26),
+            ("tx_udp_sent", 27),
+            ("tx_udp_errors", 28),
+            ("rx_bad_source", 29),
+            ("relay_packets", 36),
+            ("relay_bytes", 37),
+            ("rx_unknown_label", 38),
+            ("rx_inactive", 39),
+            ("rx_auth_errors", 40),
+            ("rx_replay", 41),
+        ] {
+            counters.insert(
+                key.into(),
+                u64::from_ne_bytes(attribute(&reply, id)?).into(),
+            );
+        }
+        Ok(serde_json::json!({"mode":mode,"active":active,"counters":counters}))
     }
 
     pub fn renew(&self, seconds: u32) -> io::Result<()> {

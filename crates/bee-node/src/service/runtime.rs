@@ -1969,6 +1969,7 @@ async fn serve_config(
                             "policy":node.policy_name(),
                             "kernel_relay":{"enabled":kernel_relay,"active":node.kernel_relay_active()},
                             "kernel_endpoint":{"enabled":kernel_endpoint,"active":node.kernel_endpoint_epoch().is_some()},
+                            "kernel_dataplane":node.kernel_statistics(),
                             "members":node.trust.members.len(),
                             "peers":peer_status(&node,now),
                             "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"no_tun":bridge.stats.no_tun,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},

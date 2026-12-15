@@ -55,6 +55,10 @@ impl Node {
         Some((runtime.peer, active.grant.epoch))
     }
 
+    pub(super) fn endpoint_binding(&self) -> Option<&Binding> {
+        Some(&self.direct.as_ref()?.active.as_ref()?.binding)
+    }
+
     pub(crate) fn revoke_kernel_endpoint(&mut self) {
         if let Some(active) = self.direct.as_mut().and_then(|d| d.active.as_mut()) {
             active.binding.key = None;

@@ -62,10 +62,12 @@ impl Node {
     }
 
     pub fn kernel_relay_active(&self) -> bool {
-        self.relay
-            .as_ref()
-            .and_then(|relay| relay.active.as_ref())
-            .is_some_and(|active| active.binding.key.is_some())
+        self.relay_binding()
+            .is_some_and(|binding| binding.key.is_some())
+    }
+
+    pub(super) fn relay_binding(&self) -> Option<&Binding> {
+        Some(&self.relay.as_ref()?.active.as_ref()?.binding)
     }
 
     pub(crate) fn revoke_kernel_relay(&mut self) {
