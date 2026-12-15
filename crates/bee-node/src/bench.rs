@@ -92,10 +92,7 @@ impl Node {
     ) -> Result<()> {
         self.check_native()?;
         self.check_member_lease(expected.peer, now, true)?;
-        if self.access_gate.management_view.is_some() {
-            return Err(Error::Invalid("BENCH_MANAGED_IP_POLICY_REQUIRED"));
-        }
-        self.check_management_access(expected.peer, true, Some(now))?;
+        self.check_bench_access(expected.peer, now)?;
         let actual = self.path_transport(expected.path, expected.remote_addr.is_ipv6(), now)?;
         if !same_transport(expected, &actual) {
             return Err(Error::Invalid("BENCH_PATH_CHANGED"));
@@ -104,13 +101,18 @@ impl Node {
         let IngressMode::HopAuth { epoch } = route.mode else {
             return Err(Error::Invalid("HOP_AUTH_REQUIRED"));
         };
-        let budget = route.frame_budget;
-        let address = self.endpoint(route.next, now, Some(expected.remote_addr.is_ipv6()))?;
-        let endpoint = self.udp_endpoint(route.next, address)?;
-        if endpoint.socket != expected.socket {
-            return Err(Error::Invalid("BENCH_PATH_CHANGED"));
+        if self.access_gate.management_view.is_some() {
+            self.access_gate.check_management_hops(
+                self.path_runtime
+                    .paths
+                    .hops(expected.path)
+                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?,
+                now,
+            )?;
         }
-        let budget = usize::from(budget).min(self.egress_budget(route.next, endpoint)?);
+        let endpoint =
+            self.ready_data_endpoint(route.next, now, Some(expected.remote_addr.is_ipv6()))?;
+        let budget = self.effective_frame_budget(expected.path, route, endpoint, now)?;
         let mut frame = self
             .session_engine
             .sessions
@@ -291,6 +293,33 @@ fn end_message(channel: &Channel) -> BenchMessage {
 }
 
 impl Node {
+    fn check_bench_access(&self, peer: NodeId, now: u64) -> Result<()> {
+        // 所有测速阶段都依赖回包，两端必须互相具备成员数据权限。
+        self.check_management_access(peer, true, Some(now))?;
+        self.check_management_access(peer, false, Some(now))?;
+        self.access_gate.check_bench_ip_policy(self.id(), peer, now)
+    }
+
+    pub(crate) fn bench_resolve(&self, address: std::net::IpAddr, now: u64) -> Result<NodeId> {
+        let view = self
+            .address_view()
+            .ok_or(Error::Invalid("BENCH_ADDRESS_UNCONFIRMED"))?;
+        let peer = view
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.address == address && entry.kind != bee_core::management::ClaimKind::Guest
+            })
+            .map(|entry| entry.node)
+            .ok_or(Error::Invalid("BENCH_ADDRESS_UNKNOWN_OR_CONFLICT"))?;
+        if peer == self.id() {
+            return Err(Error::Invalid("BAD_ENDPOINT"));
+        }
+        self.check_member_lease(self.id(), now, true)?;
+        self.check_member_lease(peer, now, true)?;
+        Ok(peer)
+    }
+
     pub(crate) fn bench_start(
         &mut self,
         peer: NodeId,
@@ -306,10 +335,7 @@ impl Node {
         self.check_native()?;
         self.check_member_lease(self.id(), now, true)?;
         self.check_member_lease(peer, now, true)?;
-        self.check_management_access(peer, true, Some(now))?;
-        if self.access_gate.management_view.is_some() {
-            return Err(Error::Invalid("BENCH_MANAGED_IP_POLICY_REQUIRED"));
-        }
+        self.check_bench_access(peer, now)?;
         if requested.is_some_and(|kind| !matches!(kind, "udp4" | "udp6" | "tcp4" | "tcp6")) {
             return Err(Error::Invalid("BENCH_BAD_CHANNEL"));
         }
@@ -361,6 +387,7 @@ impl Node {
             .ok_or(Error::Invalid("BENCH_RUN_NOT_FOUND"))
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn typed_bench_status(&self, id: u32) -> Result<Value> {
         self.bench
             .status(id, true)
@@ -380,10 +407,7 @@ impl Node {
         self.check_native()?;
         self.check_member_lease(self.id(), now, true)?;
         self.check_member_lease(source, now, true)?;
-        self.check_management_access(source, false, Some(now))?;
-        if self.access_gate.management_view.is_some() {
-            return Err(Error::Invalid("BENCH_MANAGED_IP_POLICY_REQUIRED"));
-        }
+        self.check_bench_access(source, now)?;
         if !self.trust.member(&self.id())?.data || !self.trust.member(&source)?.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }

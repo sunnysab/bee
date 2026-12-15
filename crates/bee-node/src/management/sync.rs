@@ -5,7 +5,6 @@
 //! calls [`Sync::committed`]. A peer's self-reported progress guides bounded requests but
 //! is never proof that this node holds the same content.
 
-use super::peering_grants::PeeringGrantRequest;
 use bee_core::ipam::CLAIM_LEN;
 use bee_core::management::{
     Commit, CommitId, MAX_COMMIT, MAX_OP, MAX_SNAPSHOT, Op, State, snapshot_id,
@@ -49,6 +48,28 @@ pub struct Packet {
     pub epoch: u64,
     pub round: u64,
     pub message: Message,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeeringGrantRequest {
+    pub request_id: [u8; 16],
+    pub recipient: NetworkId,
+    pub audience: [u8; 32],
+    pub declaration: [u8; 32],
+    pub purpose: GrantPurpose,
+    pub gateway: NodeId,
+}
+
+impl PeeringGrantRequest {
+    pub(super) fn validate(&self) -> Result<()> {
+        if self.request_id == [0; 16]
+            || self.recipient == [0; 6]
+            || [self.audience, self.declaration, self.gateway].contains(&[0; 32])
+        {
+            return Err(Error::Invalid("PEERING_BAD_GRANT_REQUEST"));
+        }
+        Ok(())
+    }
 }
 
 /// Tags 1..=13 in wire order; fields are encoded in name order.

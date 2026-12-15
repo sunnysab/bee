@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 mod common;
 use bee_core::{
     identity::Identity,

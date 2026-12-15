@@ -14,3 +14,6 @@ toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 bee-core = { path = "../bee-core" }
 libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }

@@ -1,11 +1,13 @@
 //! Demand-driven Planner → existing Noise/Installer → READY Manager integration.
 use crate::{Node, ReadyTransport};
+#[cfg(target_os = "linux")]
+use bee_core::PeerContextId;
 use bee_core::path_policy::{
     CompiledPathPolicy, Effective, Origin, PathFamily, PolicyAuthority, RoutePolicy,
 };
 use bee_core::{
-    EpochId, Error, NetworkId, NodeId, PathId, PeerContextId, Result, native::NativePermit,
-    session::Mode, topology::GraphSnapshot,
+    EpochId, Error, NetworkId, NodeId, PathId, Result, native::NativePermit, session::Mode,
+    topology::GraphSnapshot,
 };
 use bee_path::{
     Phase,
@@ -78,6 +80,7 @@ pub(crate) struct State {
     targets: BTreeMap<NodeId, Target>,
     manager: Manager,
     routes: BTreeMap<NodeId, NodeId>,
+    #[cfg(target_os = "linux")]
     peering_routes: BTreeMap<PeerContextId, crate::peering::PeeringRoute>,
     next_tick: u64,
     prepared: BTreeMap<NodeId, Vec<Managed>>,
@@ -94,6 +97,7 @@ impl State {
             targets: BTreeMap::new(),
             manager,
             routes: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
             peering_routes: BTreeMap::new(),
             next_tick: 0,
             prepared: BTreeMap::new(),
@@ -108,6 +112,7 @@ pub struct Resources {
     pub flows: usize,
 }
 impl Node {
+    #[cfg(target_os = "linux")]
     fn interface_constraints(&self, mut constraints: PlanConstraints) -> PlanConstraints {
         if let Some(preference) = self.path_runtime.family_preferences.first()
             && self
@@ -122,6 +127,11 @@ impl Node {
                 crate::bind::FamilyPreference::PreferIpv6 => PathFamily::Ipv6Only,
             };
         }
+        constraints
+    }
+
+    #[cfg(windows)]
+    fn interface_constraints(&self, constraints: PlanConstraints) -> PlanConstraints {
         constraints
     }
 
@@ -788,9 +798,20 @@ impl Node {
         ttl: u8,
         now: u64,
     ) -> Result<Selected> {
-        self.native_operation(|node| node.send_mesh_active(peer, flow, packet, ttl, now, None))
+        self.native_operation(|node| {
+            node.send_mesh_active(
+                peer,
+                flow,
+                packet,
+                ttl,
+                now,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+        })
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn send_peering_to_member(
         &mut self,
         context: bee_core::PeerContextId,
@@ -811,7 +832,7 @@ impl Node {
         packet: &[u8],
         ttl: u8,
         now: u64,
-        peering: Option<bee_core::PeerContextId>,
+        #[cfg(target_os = "linux")] peering: Option<bee_core::PeerContextId>,
     ) -> Result<Selected> {
         let send = self.select_mesh(peer, flow, packet, now)?;
         let result = self.send_packet_active(
@@ -820,12 +841,14 @@ impl Node {
             ttl,
             Some(send.ipv6),
             now,
+            #[cfg(target_os = "linux")]
             peering,
         );
         self.finish_mesh(send, result.map(|_| ()), now)
     }
 
     /// 只有同一轮 TUN 读取的普通成员流进入批处理。控制、跨网与聚合节流在批次之间运行。
+    #[cfg(target_os = "linux")]
     pub(crate) fn send_mesh_batch(
         &mut self,
         packets: &mut Vec<(NodeId, FlowKey, Vec<u8>)>,
@@ -1174,6 +1197,7 @@ impl Node {
         }
         e.controller.next_tick = now.saturating_add(200);
         let mut graph = e.autonomy.topology.snapshot(&e.members, wall, now);
+        #[cfg(target_os = "linux")]
         let cross = e.autonomy.topology.cross_adjacency(wall, now);
         self.path_runtime.fallback_paths.retain(|path| {
             matches!(
@@ -1193,6 +1217,7 @@ impl Node {
         }
         self.project_management_graph(&mut graph, wall, now);
         self.control_routes(&graph, now);
+        #[cfg(target_os = "linux")]
         self.control_peering_routes(&graph, &cross);
         let edges: BTreeSet<_> = graph
             .links
@@ -1233,6 +1258,7 @@ impl Node {
         }
         Ok(())
     }
+    #[cfg(target_os = "linux")]
     fn control_peering_routes(
         &mut self,
         graph: &GraphSnapshot,
@@ -1920,10 +1946,10 @@ fn edges_present(hops: &[NodeId], edges: &BTreeSet<(NodeId, NodeId)>) -> bool {
         .all(|pair| edges.contains(&(pair[0].min(pair[1]), pair[0].max(pair[1]))))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod native_tests {
     use super::*;
     use bee_core::transport::TransportKind;

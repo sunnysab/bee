@@ -179,9 +179,9 @@ pub struct Node {
     ))]
     pub(crate) native_member_anchor: std::sync::Mutex<native::member::MemberAnchor>,
     pub(crate) access_gate: AccessGate,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) management_plane: Option<management::Plane>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) enrollment: Option<enrollment::Enrollment>,
     #[cfg(target_os = "linux")]
     pub(crate) service_plane: Option<service::Plane>,
@@ -226,7 +226,7 @@ pub struct Node {
     pub(crate) crypto: std::sync::Arc<crate::crypto::Workers>,
     pub(crate) peering: peering::Peering,
     pub(crate) reassembler: Reassembler,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) bench: bench::State,
     pub(crate) challenges: BTreeMap<PathId, Challenge>,
     /// Bounded same-socket STUN transactions and observations; never a peer or path table.
@@ -328,6 +328,26 @@ impl Node {
             Some(permit),
         )
     }
+    /// 使用当前 Windows 有效令牌和指定传输策略绑定节点。
+    #[cfg(target_os = "windows")]
+    pub fn bind_with_permit(
+        identity: Identity,
+        trust: Trust,
+        addresses: &[SocketAddr],
+        limits: Limits,
+        permit: permit::HostPermit,
+    ) -> Result<Self> {
+        permit.check()?;
+        Self::bind_policy(
+            identity,
+            trust,
+            addresses,
+            true,
+            limits,
+            permit.policy(),
+            Some(permit),
+        )
+    }
     pub(crate) fn bind_policy(
         identity: Identity,
         trust: Trust,
@@ -395,6 +415,12 @@ impl Node {
         #[cfg(not(target_os = "linux"))]
         let rebindings = Rebindings::new(rebind_config)?;
         let mut sockets = Vec::new();
+        #[cfg(target_os = "windows")]
+        let mut windows_interfaces = Vec::new();
+        #[cfg(target_os = "windows")]
+        let mut direct_windows_interfaces = Vec::new();
+        #[cfg(target_os = "windows")]
+        let mut direct_windows_pending = BTreeSet::new();
         let mut pmtu_socket_ready = Vec::new();
         for address in addresses {
             // Linux 的外层 socket 由 permit 声明并在创建后开启 PMTU 错误归属；
@@ -404,7 +430,17 @@ impl Node {
                 Some(permit) => native::bind_udp(permit, *address)?,
                 None => UdpSocket::bind(address)?,
             };
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "windows")]
+            let (socket, windows_interface, windows_pending) = if let Some(permit) = &permit {
+                let (socket, interface) = permit.bind_udp(*address)?;
+                (socket, Some(interface), false)
+            } else {
+                let socket = UdpSocket::bind(address)?;
+                let (interface, pending) =
+                    permit::interface::Interface::try_bind_direct(&socket, &*policy)?;
+                (socket, interface, pending)
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             let socket = UdpSocket::bind(address)?;
             socket.set_nonblocking(true)?;
             #[cfg(target_os = "linux")]
@@ -418,12 +454,35 @@ impl Node {
                         None => native::bind_direct_pmtu_device(&socket),
                     }
             };
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "windows")]
+            let pmtu_ready =
+                neighbor_transports::configure_windows_udp(&socket)? && windows_interface.is_some();
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             let pmtu_ready = false;
             let socket: runtime::Io<UdpSocket> = socket.into();
+            #[cfg(target_os = "windows")]
+            if permit.is_some() {
+                if let Some(interface) = windows_interface {
+                    windows_interfaces.push((interface, socket.generation()));
+                }
+            } else {
+                if windows_pending {
+                    direct_windows_pending.insert(socket.generation());
+                }
+                direct_windows_interfaces.push((windows_interface, socket.generation()));
+            }
             pmtu_socket_ready.push(pmtu_ready.then_some(socket.generation()));
             sockets.push(socket);
         }
+        #[cfg(target_os = "windows")]
+        let permit = permit.map(|permit| permit.with_interfaces(windows_interfaces));
+        let native_io = NativeIo::new(permit, policy);
+        #[cfg(target_os = "windows")]
+        let native_io = {
+            let mut native_io = native_io;
+            native_io.set_direct_interfaces(direct_windows_interfaces, direct_windows_pending);
+            native_io
+        };
         Ok(Self {
             #[cfg(target_os = "linux")]
             alias: "bee".to_owned(),
@@ -435,9 +494,9 @@ impl Node {
             ))]
             native_member_anchor: std::sync::Mutex::new(native::member::MemberAnchor::default()),
             access_gate: AccessGate::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             management_plane: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             enrollment: None,
             #[cfg(target_os = "linux")]
             service_plane: None,
@@ -468,7 +527,7 @@ impl Node {
                 require_hop_auth,
                 rebindings,
             ),
-            native_io: NativeIo::new(permit, policy),
+            native_io,
             native_depth: 0,
             signer: ControlSender::default(),
             replay: ControlReplay::default(),
@@ -478,7 +537,7 @@ impl Node {
             crypto: Default::default(),
             peering: peering::Peering::default(),
             reassembler: Reassembler::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             bench: bench::State::default(),
             challenges: BTreeMap::new(),
             stun: stun::Collector::new(),
@@ -496,6 +555,19 @@ impl Node {
         })
     }
 
+    pub fn authorized_config(&self) -> Result<&bee_core::management::State> {
+        self.check_management_available()?;
+        let view = self
+            .access_gate
+            .management_view
+            .as_ref()
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+        if !view.ready.load(std::sync::atomic::Ordering::Acquire) || view.state.is_unavailable() {
+            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+        }
+        Ok(view.state.as_ref())
+    }
+
     pub(crate) fn check_management_available(&self) -> Result<()> {
         self.access_gate.check_management_available()
     }
@@ -509,24 +581,59 @@ impl Node {
         operation: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         self.native_depth += 1;
+        #[cfg(target_os = "windows")]
+        let mut operation_started = false;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.check_management_available()?;
             // A policy that is already closed refuses the work itself, at the outermost entry.
-            if self.native_depth == 1
-                && let Err(error) = self.transport_policy().check_alive()
-            {
-                self.clear_closed_native();
-                return Err(error);
+            if self.native_depth == 1 {
+                #[cfg(target_os = "windows")]
+                let authority = self.native_io.check_alive();
+                #[cfg(not(target_os = "windows"))]
+                let authority = self.transport_policy().check_alive();
+                if let Err(error) = authority {
+                    if !cfg!(target_os = "windows")
+                        || !matches!(error, Error::Invalid("WINDOWS_TOKEN_QUERY"))
+                    {
+                        self.clear_closed_native();
+                    }
+                    return Err(error);
+                }
             }
-            operation(self)
+            #[cfg(target_os = "windows")]
+            if self.native_depth == 1 {
+                self.check_native_sockets()?;
+            }
+            #[cfg(target_os = "windows")]
+            {
+                operation_started = true;
+            }
+            let result = operation(self);
+            #[cfg(target_os = "windows")]
+            let result = result.map_err(|error| {
+                if crate::permit::interface::is_snapshot_unavailable(&error) {
+                    Error::Invalid("NATIVE_RESULT_UNCERTAIN")
+                } else {
+                    error
+                }
+            });
+            result
         }));
         self.native_depth -= 1;
         let permission = self.check_native();
-        if self.native_depth == 0 && permission.is_err() {
+        if self.native_depth == 0
+            && permission.is_err()
+            && (!cfg!(target_os = "windows")
+                || !matches!(permission, Err(Error::Invalid("WINDOWS_TOKEN_QUERY"))))
+        {
             self.clear_closed_native();
         }
         match result {
             Ok(result) => {
+                #[cfg(target_os = "windows")]
+                if operation_started && permission.is_err() {
+                    return Err(Error::Invalid("NATIVE_RESULT_UNCERTAIN"));
+                }
                 permission?;
                 result
             }
@@ -552,7 +659,7 @@ impl Node {
             .discovered_peer_address_permitted(peer, address)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn check_discovery_management(
         &self,
         peer: NodeId,
@@ -588,6 +695,58 @@ impl Node {
         }
     }
 
+    /// 在保留已绑定 socket 能力的同时替换直接传输策略。
+    #[cfg(test)]
+    pub(crate) fn replace_direct_policy(&mut self, policy: Arc<dyn TransportPolicy>) -> Result<()> {
+        self.native_io
+            .replace_direct_policy(&self.transports.sockets, policy)
+    }
+
+    /// 用新 socket 替换直接策略的 UDP 载体，并使旧代次的 PMTU 凭证失效。
+    #[cfg(test)]
+    pub(crate) fn replace_direct_socket(
+        &mut self,
+        index: usize,
+        socket: runtime::Io<UdpSocket>,
+    ) -> Result<runtime::Io<UdpSocket>> {
+        if self.native_io.native.is_some() {
+            return Err(Error::Invalid("NATIVE_SOCKET_UNAUTHORIZED"));
+        }
+        if index >= self.transports.sockets.len()
+            || index >= self.transports.pmtu_socket_ready.len()
+        {
+            return Err(Error::Invalid("NO_SOCKET"));
+        }
+        self.native_io.check_alive()?;
+        self.transport_policy()
+            .check_bind(bee_core::native::Protocol::Udp, socket.local_addr()?)?;
+        socket.set_nonblocking(true)?;
+        #[cfg(target_os = "windows")]
+        let (interface, ready, pending) = {
+            let (interface, pending) =
+                permit::interface::Interface::try_bind_direct(&socket, self.transport_policy())?;
+            let ready = neighbor_transports::configure_windows_udp(&socket)? && interface.is_some();
+            (interface, ready, pending)
+        };
+        #[cfg(target_os = "windows")]
+        self.native_io.replace_direct_interface(
+            &self.transports.sockets,
+            index,
+            interface,
+            socket.generation(),
+            pending,
+        )?;
+        #[cfg(target_os = "windows")]
+        let ready = ready.then_some(socket.generation());
+        #[cfg(not(target_os = "windows"))]
+        let ready = None;
+        self.transports.pmtu_socket_ready[index] = ready;
+        Ok(std::mem::replace(
+            &mut self.transports.sockets[index],
+            socket,
+        ))
+    }
+
     pub fn addresses(&self) -> Result<Vec<SocketAddr>> {
         self.transports
             .sockets
@@ -595,8 +754,8 @@ impl Node {
             .map(|s| s.local_addr().map_err(Into::into))
             .collect()
     }
-    /// 管理面拓扑投影的调用方只有 `autonomy` 与 `controller`（均为 linux-only）。
-    #[cfg(target_os = "linux")]
+    /// 将治理约束应用到供自动选路使用的拓扑。
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn project_management_graph(
         &self,
         graph: &mut bee_core::topology::GraphSnapshot,

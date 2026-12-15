@@ -101,6 +101,23 @@ impl Node {
         {
             return std::task::Poll::Ready(Err(error));
         }
+        #[cfg(target_os = "windows")]
+        match self.native_io.poll_interface_ready(cx) {
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(error)) => return std::task::Poll::Ready(Err(error.into())),
+            std::task::Poll::Ready(Ok(())) => {}
+        }
+        #[cfg(target_os = "windows")]
+        if let Err(error) = self
+            .native_io
+            .upgrade_direct_interfaces(&mut self.transports)
+        {
+            if crate::permit::interface::is_snapshot_unavailable(&error) {
+                return crate::permit::interface::wait_snapshot_update(cx)
+                    .map(|result| result.map_err(Into::into));
+            }
+            return std::task::Poll::Ready(Err(error));
+        }
         let mut readiness = runtime::Readiness::default();
         #[cfg(target_os = "linux")]
         if let Some(plane) = &mut self.service_plane {
@@ -160,7 +177,16 @@ impl Node {
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
     pub fn poll(&mut self, wall: u64, now: u64) -> Result<()> {
         self.poll_with_buffer(wall, now, &mut [[0; 65536]])?;
-        self.poll_publications(wall, now)
+        let result = self.poll_publications(wall, now);
+        #[cfg(target_os = "windows")]
+        let result = result.map_err(|error| {
+            if crate::permit::interface::is_snapshot_unavailable(&error) {
+                Error::Invalid("NATIVE_RESULT_UNCERTAIN")
+            } else {
+                error
+            }
+        });
+        result
     }
 
     pub(crate) fn poll_with_buffer(
@@ -177,7 +203,7 @@ impl Node {
         #[cfg(target_os = "linux")]
         self.check_native_sockets()?;
         self.path_runtime.paths.observe_time(wall, now / 1000);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         // shortcut: 授权下限同步落盘；若持久化耗时影响收发，再移出收发线程。
         let enrollment = self.enrollment_tick(wall, now);
         #[cfg(all(
@@ -190,7 +216,7 @@ impl Node {
             #[cfg(feature = "connectivity-mapping")]
             self.port_mapping_stop_native();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         enrollment?;
         #[cfg(target_os = "linux")]
         if let Err(error) = self.service_advance(wall, now)
@@ -199,7 +225,7 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Err(error) = self.management_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
@@ -251,11 +277,11 @@ impl Node {
         let connections: Vec<_> = self.transports.tcp.keys().copied().collect();
         for key in connections {
             // Node mutation is exclusive during this bounded poll; refresh the fence for each carrier.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             self.sync_mapping_publication(now);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let publication = self.current_local_publication(now);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             let publication = None;
             let Some(edge) = self.transports.tcp.get_mut(&key) else {
                 continue;
@@ -294,6 +320,8 @@ impl Node {
                         }
                     }
                 }
+                #[cfg(target_os = "windows")]
+                Err(error) if crate::stream::is_interface_unavailable(&error) => {}
                 Err(_) => {
                     self.withdraw_endpoint(
                         owner,
@@ -344,11 +372,18 @@ impl Node {
                     #[cfg(not(target_os = "linux"))]
                     unreachable!()
                 } else {
-                    self.recv_udp_checked(socket_index, &mut buffers[0])
-                        .map(|v| {
-                            received[0] = v;
-                            1
-                        })
+                    #[cfg(all(test, target_os = "windows"))]
+                    let receive = crate::native_io::windows_tests::fail_once(
+                        self.id(),
+                        crate::native_io::windows_tests::Fault::BeforeReceive,
+                    )
+                    .and_then(|()| self.recv_udp_checked(socket_index, &mut buffers[0]));
+                    #[cfg(not(all(test, target_os = "windows")))]
+                    let receive = self.recv_udp_checked(socket_index, &mut buffers[0]);
+                    receive.map(|v| {
+                        received[0] = v;
+                        1
+                    })
                 };
                 let count = match result {
                     Ok(0) => break,
@@ -421,6 +456,12 @@ impl Node {
                             check,
                         ),
                     ) {
+                        #[cfg(target_os = "windows")]
+                        let error = if crate::permit::interface::is_snapshot_unavailable(&error) {
+                            Error::Invalid("NATIVE_RESULT_UNCERTAIN")
+                        } else {
+                            error
+                        };
                         self.record_drop(error);
                     }
                 }
@@ -446,7 +487,7 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Err(error) = self.controller_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
@@ -456,8 +497,13 @@ impl Node {
 
     // 成员守护进程在本批 TUN 收发后再做周期发布，避免数据包等待拓扑通告签名。
     pub(crate) fn poll_publications(&mut self, wall: u64, now: u64) -> Result<()> {
+        #[cfg(all(test, target_os = "windows"))]
+        crate::native_io::windows_tests::fail_once(
+            self.id(),
+            crate::native_io::windows_tests::Fault::BeforePublications,
+        )?;
         self.native_operation(|node| {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if let Err(error) = node.autonomy_tick(wall, now) {
                 node.stats.control_errors += 1;
                 node.record_drop(error);
@@ -655,7 +701,7 @@ impl Node {
         for (peer, endpoint) in expired_probes {
             self.observe_neighbor_probe(peer, endpoint, false, None);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if self.enrollment.is_some() {
             let failed: Vec<_> = self
                 .challenges
@@ -741,21 +787,21 @@ impl Node {
             SessionScope::Member(self.trust.network),
             &self.session_engine.sessions.keys().copied().collect(),
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let probe_interval = if self.enrollment.is_some() {
             5000
         } else {
             PROBE_INTERVAL_MS
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let probe_interval = PROBE_INTERVAL_MS;
         if now.saturating_sub(self.last_probe) >= probe_interval {
             let result = self.probe_all(wall, now);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if self.enrollment.is_some() && result.is_err() {
                 self.stats.control_errors += 1;
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             let _ = result;
         }
         Ok(())

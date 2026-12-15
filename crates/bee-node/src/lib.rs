@@ -25,7 +25,7 @@ use std::{
 };
 mod access_gate;
 use access_gate::AccessGate;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) use access_gate::ManagementView;
 mod admission;
 #[cfg(test)]
@@ -52,12 +52,11 @@ pub use android::test_snapshot_access;
 pub use android::validate_android_config;
 #[cfg(test)]
 mod audit_tests;
-// 票据授权的持久化落盘只由 `service`、`enrollment` 与 `rejoin` 使用，三者都是 linux-only。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod authorization;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod autonomy;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod bench;
 #[cfg(target_os = "linux")]
 mod bind;
@@ -66,7 +65,7 @@ mod bind;
     any(feature = "connectivity", feature = "connectivity-dht")
 ))]
 pub mod connectivity;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod controller;
 #[cfg(target_os = "linux")]
 pub mod dco;
@@ -74,7 +73,7 @@ pub mod dco;
 mod device_fault_tests;
 #[cfg(test)]
 mod egress_tests;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod enrollment;
 #[cfg(any(test, feature = "test-harness"))]
 pub mod experiment;
@@ -92,15 +91,18 @@ pub mod fs;
 pub mod hostconfig;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod identity;
+#[cfg(windows)]
+#[path = "identity/windows.rs"]
+pub mod identity;
 #[cfg(test)]
 mod install_fault;
 #[cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]
 pub mod joint;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod journal;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod management;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod management_rpc;
 pub mod metrics;
 #[cfg(test)]
@@ -109,6 +111,7 @@ mod metrics_tests;
 mod mtu_tests;
 #[cfg(target_os = "linux")]
 mod native;
+
 /// permit 是一份内核声明：它只描述某个网络命名空间里的接口、端点与速率上限。
 ///
 /// Linux 上这是 [`permit::HostPermit`]。Android 上不存在这样的声明——成员权限由
@@ -116,9 +119,20 @@ mod native;
 /// 在 Android 上编译期就不可达，而不是运行期被悄悄跳过。
 #[cfg(target_os = "linux")]
 pub(crate) use permit::HostPermit;
+#[cfg(target_os = "windows")]
+#[path = "permit/windows.rs"]
+pub mod permit;
+#[cfg(target_os = "windows")]
+pub(crate) use permit::HostPermit;
 #[cfg(target_os = "android")]
 pub(crate) type HostPermit = std::convert::Infallible;
 mod crypto;
+#[cfg(target_os = "linux")]
+#[path = "service/control.rs"]
+mod local_control;
+#[cfg(windows)]
+#[path = "service/control.rs"]
+pub mod local_control;
 mod native_io;
 mod node;
 use native_io::NativeIo;
@@ -129,7 +143,7 @@ pub(crate) use node::{Bucket, Datagram, Endpoint, Neighbor, PmtuKey, PmtuLimit, 
 #[cfg(test)]
 use node::{Cached, Pending};
 pub use node::{Node, ReadyTransport, Received, Resources, Stats};
-#[cfg(any(test, feature = "test-harness", target_os = "linux"))]
+#[cfg(any(test, feature = "test-harness", target_os = "linux", windows))]
 pub(crate) use node::{address_fields, socket_address};
 #[cfg(test)]
 mod neighbor_tests;
@@ -139,7 +153,7 @@ mod netif;
 pub mod network_config;
 #[cfg(test)]
 mod packet_acl_tests;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod platform;
 use neighbor_transports::{NeighborTransports, RebindObservation};
 mod path_policy_runtime;
@@ -159,6 +173,9 @@ mod runtime;
 #[cfg(test)]
 mod runtime_tests;
 #[cfg(target_os = "linux")]
+pub mod service;
+#[cfg(windows)]
+#[path = "service/windows.rs"]
 pub mod service;
 #[cfg(test)]
 mod stabilization_tests;

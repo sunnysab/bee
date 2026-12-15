@@ -2,8 +2,10 @@
 
 #[cfg(target_os = "linux")]
 pub mod network_registry;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod protected;
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+pub use protected::ProtectedDir;
+#[cfg(any(target_os = "linux", windows))]
 pub use protected::{ConfigError, protected};
 pub mod toml_config;

@@ -7,13 +7,30 @@
 //! is retryable; a short write or a failed sync leaves the outcome ambiguous and requires
 //! a locked reopen. The caller owns a trusted parent directory and runs this file work on
 //! a bounded background worker.
+#[cfg(unix)]
 use crate::fs::slot_checksum;
+#[cfg(windows)]
+fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    hash.update(prefix);
+    hash.update(bytes);
+    hash.finalize().into()
+}
 use bee_core::{Error, NetworkId, NodeId, Result, management::State};
+#[cfg(windows)]
+use bee_local_config::ProtectedDir;
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
+};
+
+#[cfg(unix)]
+use std::{
+    fs::OpenOptions,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
 };
 
 const PREFIX: usize = 82;
@@ -56,6 +73,8 @@ enum Fault {
 
 pub struct Store {
     file: File,
+    #[cfg(windows)]
+    _directory: ProtectedDir,
     prefix: [u8; PREFIX],
     generation: u64,
     active: usize,
@@ -130,6 +149,7 @@ impl Store {
     /// prefix is returned rather than taken from arguments so a caller can use the file's own
     /// network, root and epoch to open other files bound to the same context.
     pub fn open_read_only(path: &Path) -> Result<(State, Context)> {
+        #[cfg(unix)]
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
@@ -138,9 +158,30 @@ impl Store {
                 std::io::ErrorKind::NotFound => Error::Invalid("MANAGEMENT_STATE_REQUIRED"),
                 _ => Error::from(error),
             })?;
+        #[cfg(windows)]
+        let directory = ProtectedDir::open(
+            path.parent()
+                .ok_or(Error::Invalid("UNSAFE_MANAGEMENT_STATE"))?,
+        )?;
+        #[cfg(windows)]
+        let mut file = directory
+            .open_file(
+                path.file_name()
+                    .ok_or(Error::Invalid("UNSAFE_MANAGEMENT_STATE"))?,
+                false,
+            )
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    Error::Invalid("MANAGEMENT_STATE_REQUIRED")
+                } else {
+                    error.into()
+                }
+            })?;
         let metadata = file.metadata()?;
         // SAFETY: geteuid has no arguments and only returns the effective uid.
+        #[cfg(unix)]
         let uid = unsafe { libc::geteuid() };
+        #[cfg(unix)]
         if !metadata.is_file()
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o077 != 0
@@ -218,6 +259,7 @@ impl Store {
         if network == [0; 6] || owner == [0; 32] || root == [0; 32] || epoch == 0 {
             return Err(Error::Invalid("BAD_MANAGEMENT_STATE_CONTEXT"));
         }
+        #[cfg(unix)]
         let options = || {
             let mut options = OpenOptions::new();
             options
@@ -227,6 +269,7 @@ impl Store {
                 .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
             options
         };
+        #[cfg(unix)]
         let mut file = if initialize {
             match options().create_new(true).open(path) {
                 Ok(file) => file,
@@ -244,11 +287,17 @@ impl Store {
                 Err(error) => return Err(error.into()),
             }
         };
+        #[cfg(windows)]
+        let (mut file, directory) = windows_open(path, network, owner, root, epoch, initialize)?;
+        #[cfg(unix)]
         file.try_lock()
             .map_err(|_| Error::Invalid("MANAGEMENT_STATE_LOCKED"))?;
+        #[cfg(unix)]
         let metadata = file.metadata()?;
         // SAFETY: geteuid has no arguments and only returns the effective uid.
+        #[cfg(unix)]
         let uid = unsafe { libc::geteuid() };
+        #[cfg(unix)]
         if !metadata.is_file()
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o077 != 0
@@ -264,11 +313,17 @@ impl Store {
         let initial_state = if initialize {
             // Encoding the fresh state rejects a bad context before any byte reaches disk.
             let state = State::new(network, root, epoch)?;
+            #[cfg(unix)]
             let empty = state.encode_store()?;
+            #[cfg(unix)]
             file.write_all(&prefix)?;
+            #[cfg(unix)]
             file.write_all(&encode_slot(&prefix, 1, &empty)?)?;
+            #[cfg(unix)]
             file.write_all(&encode_slot(&prefix, 0, &empty)?)?;
+            #[cfg(unix)]
             file.sync_all()?;
+            #[cfg(unix)]
             File::open(
                 path.parent()
                     .filter(|parent| !parent.as_os_str().is_empty())
@@ -288,6 +343,8 @@ impl Store {
                 .map_err(|_| Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))?;
             return Ok(Self {
                 file,
+                #[cfg(windows)]
+                _directory: directory,
                 prefix,
                 generation: 1,
                 active: 0,
@@ -338,6 +395,8 @@ impl Store {
             .map_err(|_| Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))?;
         Ok(Self {
             file,
+            #[cfg(windows)]
+            _directory: directory,
             prefix,
             generation: newer.0,
             active,
@@ -457,5 +516,100 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(windows)]
+fn windows_open(
+    path: &Path,
+    network: NetworkId,
+    owner: NodeId,
+    root: [u8; 32],
+    epoch: u64,
+    initialize: bool,
+) -> Result<(File, ProtectedDir)> {
+    use std::{ffi::OsStr, io};
+
+    let parent = path
+        .parent()
+        .ok_or(Error::Invalid("UNSAFE_MANAGEMENT_STATE"))?;
+    let name = path
+        .file_name()
+        .ok_or(Error::Invalid("UNSAFE_MANAGEMENT_STATE"))?;
+    let directory = ProtectedDir::open(parent)?;
+    if initialize {
+        let state = State::new(network, root, epoch)?;
+        let image = state.encode_store()?;
+        let mut prefix = [0; PREFIX];
+        prefix[..4].copy_from_slice(b"GOVS");
+        prefix[4..10].copy_from_slice(&network);
+        prefix[10..42].copy_from_slice(&owner);
+        prefix[42..74].copy_from_slice(&root);
+        prefix[74..].copy_from_slice(&epoch.to_be_bytes());
+        let nonce: [u8; 16] = bee_core::random()?;
+        let staging = format!("bee-governance-{:032x}.staging", u128::from_be_bytes(nonce));
+        let mut file = directory.create_staging_file(OsStr::new(&staging))?;
+        let result = (|| {
+            file.try_lock()
+                .map_err(|_| Error::Invalid("MANAGEMENT_STATE_LOCKED"))?;
+            file.write_all(&prefix)?;
+            file.write_all(&encode_slot(&prefix, 1, &image)?)?;
+            file.write_all(&encode_slot(&prefix, 0, &image)?)?;
+            file.sync_all()?;
+            directory.publish_file(&file, name).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    Error::Invalid("MANAGEMENT_STATE_EXISTS")
+                } else {
+                    error.into()
+                }
+            })
+        })();
+        if let Err(error) = result {
+            super::ipam_store::discard_staging(&file)?;
+            return Err(error);
+        }
+        Ok((file, directory))
+    } else {
+        let file = directory.open_file(name, true).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Error::Invalid("MANAGEMENT_STATE_REQUIRED")
+            } else if error.raw_os_error()
+                == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
+            {
+                Error::Invalid("MANAGEMENT_STATE_LOCKED")
+            } else {
+                error.into()
+            }
+        })?;
+        file.try_lock()
+            .map_err(|_| Error::Invalid("MANAGEMENT_STATE_LOCKED"))?;
+        Ok((file, directory))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn governance_store_publishes_and_reopens() {
+        let nonce = u64::from_be_bytes(bee_core::random().unwrap());
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("bee-governance-test-{nonce:x}"));
+        let protected = ProtectedDir::create(&dir).unwrap();
+        let path = dir.join("management.state");
+        let store = Store::open(&path, [7; 6], [3; 32], [5; 32], 1, true).unwrap();
+        assert_eq!(store.generation(), 1);
+        assert!(Store::open(&path, [7; 6], [3; 32], [5; 32], 1, false).is_err());
+        drop(store);
+        let reopened = Store::open(&path, [7; 6], [3; 32], [5; 32], 1, false).unwrap();
+        assert_eq!(reopened.generation(), 1);
+        drop(reopened);
+        let (_, context) = Store::open_read_only(&path).unwrap();
+        assert_eq!(context.epoch, 1);
+        drop(protected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

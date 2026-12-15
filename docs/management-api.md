@@ -193,11 +193,13 @@ bee admin ipam addresses --admin-key "$ADMIN" --json
 
 ### Bench
 
-两个方法都需 `admin_local_operator` 和全网 `MANAGE_PEERING`。
+两个方法都需 `admin_local_operator` 和全网 `MANAGE_PEERING`。测速在已验证的成员路径上发送有限诊断负载，不经内核 TUN。受管成员在收发时分别校验双方的有效成员资格、双向节点数据 ACL 和同一地址族的已确认成员地址。地址未确认时报 `BENCH_ADDRESS_UNCONFIRMED`。测速帧没有内层 IP 头；任一端启用了本地 IP 包过滤规则或有效的治理 IP 包过滤规则，该端拒绝测速（`BENCH_MANAGED_IP_POLICY_REQUIRED`）。
+
+Windows 用户态成员可通过普通控制管道运行 `bee member bench --socket <PIPE> --channel udp4 --json <NODE_ID|IP>`。`<PIPE>` 使用成员配置中的 `control_socket`。待两端成员地址和路径准备就绪后再提交测速。
 
 | 方法 | 参数及结果 |
 | --- | --- |
-| `node.bench_start` | `{target,channel?}`，需 key。`target` 是 32 字节 NodeID 或规范字面量 IP（经本机桥接解析为成员）；`channel` 可选 `udp4`、`udp6`、`tcp4`、`tcp6`，缺省选当前可用路径。已启动时返回 `{run_id,state:"started"}`；当前受管节点会拒绝启动（`BENCH_MANAGED_IP_POLICY_REQUIRED`）。CLI：`bee admin bench start TARGET`。 |
+| `node.bench_start` | `{target,channel?}`，需 key。`target` 是 32 字节 NodeID 或规范字面量 IP（经本机桥接解析为成员）；`channel` 可选 `udp4`、`udp6`、`tcp4`、`tcp6`，缺省选当前可用路径。已启动时返回 `{run_id,state:"started"}`。CLI：`bee admin bench start TARGET`。 |
 | `node.bench_status` | `{run_id}`，4 字节非零小写十六进制；无 key。返回本机保留的 run 的 `{run_id,state,measurements}`，状态为 `running`、`completed` 或 `failed`；各路径只报告实际获得的发送、RTT、接收等指标。CLI：`bee admin bench status RUN_ID`。 |
 
 ### 票据

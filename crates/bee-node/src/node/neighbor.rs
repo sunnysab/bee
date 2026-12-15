@@ -619,7 +619,7 @@ impl Node {
         targets.sort_unstable();
         targets.dedup();
         for (peer, endpoint) in targets {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if self.enrollment.is_some() && self.neighbor_epoch(peer).is_none() {
                 continue;
             }
@@ -871,7 +871,7 @@ impl Node {
             }
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn retire_peer_business(&mut self, peer: NodeId, wall: u64, now: u64) {
         self.session_engine
             .sessions
@@ -922,8 +922,8 @@ impl Node {
         }
         self.retire_member(peer, wall, now);
     }
-    /// 成员退役只在 Linux 的授权/自治路径上发生；Android 没有可退役的成员声明。
-    #[cfg(any(test, feature = "test-harness", target_os = "linux"))]
+    /// 撤销成员租约时同步清除其会话、转发表和排队流量。
+    #[cfg(any(test, feature = "test-harness", target_os = "linux", windows))]
     pub(crate) fn retire_member(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(all(
             target_os = "linux",
@@ -935,14 +935,14 @@ impl Node {
             #[cfg(feature = "connectivity-mapping")]
             self.port_mapping_stop_native();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if self.enrollment.is_some() && peer == self.id() {
             self.session_engine.sessions.clear();
             self.session_engine.preferred.clear();
             self.session_engine.handshakes.clear();
             self.session_engine.hop_preferred.clear();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         self.withdraw_topology(peer);
         self.trust.members.remove(&peer);
         let paths = &self.path_runtime.paths;
@@ -996,7 +996,7 @@ impl Node {
         }
         self.session_engine.preferred.remove(&peer);
         self.mark_down(peer, wall, now);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if self.enrollment.is_some() {
             for effect in self.path_runtime.paths.invalidate(peer, now / 1000) {
                 if self.effects(vec![effect], None, wall, now).is_err() {

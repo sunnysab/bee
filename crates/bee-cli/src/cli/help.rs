@@ -102,6 +102,38 @@ static ROOT: Command = group(
                 ),
             ],
         ),
+        #[cfg(windows)]
+        group(
+            "member",
+            "Join and run a member",
+            &[
+                leaf(
+                    "join",
+                    "--package DIR [--config-output PATH] <state-dir>",
+                    "Join with an offline member package",
+                ),
+                leaf(
+                    "run",
+                    "[--mode host|userspace] <config>",
+                    "Run a foreground member (default: userspace; host requires elevation)",
+                ),
+                leaf(
+                    "status",
+                    "--socket PIPE [--admin-key FILE] [--json]",
+                    "Read node status",
+                ),
+                leaf(
+                    "stop",
+                    "--socket PIPE",
+                    "Stop a member through its local control pipe",
+                ),
+                leaf(
+                    "bench",
+                    "--socket PIPE [--channel udp4|udp6|tcp4|tcp6] [--json] <NODE_ID|IP>",
+                    "Measure a ready member path",
+                ),
+            ],
+        ),
         #[cfg(target_os = "linux")]
         group(
             "guest",
@@ -152,7 +184,7 @@ static ROOT: Command = group(
                 ),
             ],
         ),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         group(
             "identity",
             "Create and inspect identities",
@@ -664,6 +696,7 @@ pub(super) fn print(command: &Resolved<'_>) {
     if name.is_empty() {
         println!("  --version        Show build version and source identity");
     }
+    #[cfg(target_os = "linux")]
     if command.domain == "admin"
         || command.domain == "member" && matches!(*name, "status" | "connectivity")
     {

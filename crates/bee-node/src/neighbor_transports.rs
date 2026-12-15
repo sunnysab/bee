@@ -1,5 +1,48 @@
 use super::*;
 
+/// 配置 Windows UDP 错误语义与主动 PMTU 探测的禁止分片选项。
+/// 调用方还须验证 socket 已绑定稳定出口接口，才能启用 PMTU 探测。
+#[cfg(target_os = "windows")]
+pub(super) fn configure_windows_udp(socket: &std::net::UdpSocket) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        IP_DONTFRAGMENT, IPPROTO_IP, IPPROTO_IPV6, IPV6_DONTFRAG, SIO_UDP_CONNRESET, SOCKET,
+        SOCKET_ERROR, WSAGetLastError, WSAIoctl, setsockopt,
+    };
+
+    let socket_handle = SOCKET(socket.as_raw_socket() as usize);
+    let disable_reset = 0u32;
+    let mut returned = 0u32;
+    // SAFETY: socket 保持打开；输入与输出指针指向有效的四字节整数。
+    let result = unsafe {
+        WSAIoctl(
+            socket_handle,
+            SIO_UDP_CONNRESET,
+            Some(std::ptr::from_ref(&disable_reset).cast()),
+            std::mem::size_of_val(&disable_reset) as u32,
+            None,
+            0,
+            &mut returned,
+            None,
+            None,
+        )
+    };
+    if result == SOCKET_ERROR {
+        // SAFETY: 此处立即读取当前线程的 Winsock 错误。
+        return Err(std::io::Error::from_raw_os_error(unsafe {
+            WSAGetLastError().0
+        }));
+    }
+    let (level, option) = if socket.local_addr()?.is_ipv6() {
+        (IPPROTO_IPV6.0, IPV6_DONTFRAG)
+    } else {
+        (IPPROTO_IP.0, IP_DONTFRAGMENT)
+    };
+    let enable = 1u32.to_ne_bytes();
+    // SAFETY: socket 保持打开，enable 是 Winsock 所要求的四字节 BOOL。
+    Ok(unsafe { setsockopt(socket_handle, level, option, Some(&enable)) } != SOCKET_ERROR)
+}
+
 const PMTU_EGRESS_TTL_MS: u64 = 60_000;
 const PMTU_PROBE_TIMER_MS: u64 = 16_000;
 const PMTU_CONFIRM_TIMER_MS: u64 = 30_000;
@@ -1656,6 +1699,40 @@ impl NeighborTransports {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_udp_disables_fragmentation_for_both_families() {
+        use std::os::windows::io::AsRawSocket;
+        use windows::{
+            Win32::Networking::WinSock::{
+                IP_DONTFRAGMENT, IPPROTO_IP, IPPROTO_IPV6, IPV6_DONTFRAG, SOCKET, getsockopt,
+            },
+            core::PSTR,
+        };
+        for (address, level, option) in [
+            ("127.0.0.1:0", IPPROTO_IP.0, IP_DONTFRAGMENT),
+            ("[::1]:0", IPPROTO_IPV6.0, IPV6_DONTFRAG),
+        ] {
+            let socket = std::net::UdpSocket::bind(address).unwrap();
+            assert!(configure_windows_udp(&socket).unwrap());
+            let mut value = [0u8; 4];
+            let mut length = value.len() as i32;
+            // SAFETY: 缓冲区及长度有效，socket 在调用期间保持打开。
+            let result = unsafe {
+                getsockopt(
+                    SOCKET(socket.as_raw_socket() as usize),
+                    level,
+                    option,
+                    PSTR(value.as_mut_ptr()),
+                    &mut length,
+                )
+            };
+            assert_eq!(result, 0);
+            assert_eq!(length, 4);
+            assert_ne!(u32::from_ne_bytes(value), 0);
+        }
+    }
 
     #[test]
     fn rebound_cgnat_endpoint_precedes_old_public_endpoint() {

@@ -30,6 +30,24 @@ target/debug/bee tools scenario --json all
 
 `bee --version` 与场景 JSON 使用编译期的版本、编译器、提交号和已跟踪文件变更标记；运行时不调用 Git。构建无法识别仓库时提交及变更字段为空，不借用外层工作区身份；dirty 标记不是产物哈希。
 
+### Windows 成员库
+
+在 Windows 11 x64 上使用原生 MSVC 工具链验证时，以有权写入检出目录的普通账户从本地 NTFS 卷上的检出目录执行：
+
+```powershell
+cargo test --locked -p bee-local-config -p bee-node -p bee-core -p bee-interface -p bee-wire -p bee-path
+cargo build --locked -p bee-cli
+.\target\debug\bee.exe --version
+```
+
+Windows 支持成员库的 UDP/TCP、网卡枚举、peering 票据文件和本地控制组件。`bee.exe` 支持成员入网和前台运行，默认使用 userspace 模式。host 模式使用 Wintun，需要提升权限，详见[Windows 前台成员](member-daemon.md#windows-前台成员)。Windows 不提供系统服务。
+
+在 Windows 上使用成员库的 peering 票据文件时，先用 `bee_local_config::ProtectedDir::create` 新建专用目录，再将绝对路径传给 `Node::configure_peering`。目录必须从创建起保持私有；已有目录曾经授予过其他账户更改权限时，不能通过收紧 DACL 把它当成新的可信目录。库逐层检查并固定祖先与最终目录；祖先可以允许其他账户创建无关的子项，但不能允许其替换已验证的组件或改变组件安全属性。专用目录和新文件在创建时设置独立的 DACL，运行账户可读写数据，SYSTEM 和本机管理员属于可信主体。UNC、盘符映射到非本地卷、非 NTFS 卷、重解析点及硬链接不受支持。
+
+保留同一目录和票据锁文件即可在进程退出后重开。读回的票据必须通过固定 Authority 的签名校验；遗留暂存文件不参与恢复。首次发布不会覆盖目标，后续更新持独占锁并进行同目录替换。文件内容在发布前刷新，目录项不承诺 POSIX `fsync` 的断电持久性。发布失败时，重新取得状态锁并核验现有状态后才能再次写入。
+
+`bee_node::local_control` 的 Windows 服务端为普通控制和管理控制使用不同的本地命名管道。每个管道名只允许一个服务端实例，DACL 在创建时限制账户并拒绝创建额外实例，服务端不接受远程客户端。客户端以数据读写所需的权限打开，检查服务端账户和实例属性；服务端在读取时查询实际客户端 SID，管理请求另须通过签名挑战。同一 Windows 账户内的进程属于同一个信任主体，不以进程名作为授权凭据。协议为字节流上的 LF 分帧，提交结果未知时不会自动重发。
+
 ### Android APK
 
 Android 工程在 [apps/apiary/src-tauri/gen/android](../apps/apiary/src-tauri/gen/android)，只打包 `arm64-v8a`。`libbee_node.so` 由 Gradle 直接驱动 cargo 交叉编译，不需要先手工构建：

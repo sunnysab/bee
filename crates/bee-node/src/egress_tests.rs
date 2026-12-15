@@ -430,7 +430,9 @@ fn authenticated_rebinding_does_not_inherit_the_old_tuples_large_mtu() {
     replacement.set_nonblocking(true).unwrap();
     let address = replacement.local_addr().unwrap();
     assert_ne!(address, old.local_addr().unwrap());
-    nodes[0].transports.sockets[0] = replacement.into();
+    nodes[0]
+        .replace_direct_socket(0, replacement.into())
+        .unwrap();
     // A conservative authenticated trigger can pay for the reachability challenge.
     nodes[0]
         .send_ip(ab, &ip(900, false), 8, None, 2_000)

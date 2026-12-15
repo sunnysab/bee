@@ -1948,6 +1948,7 @@ impl Node {
             self.replay.forget(&envelope);
             return Err(Error::Invalid("SIGNATURE_RESOURCE_LIMITED"));
         }
+        #[cfg(target_os = "linux")]
         if let Some(permit) = &self.native_io.native
             && let Err(error) = permit.core().charge_control(1)
         {
@@ -2118,11 +2119,16 @@ impl Node {
     }
 
     /// The source of the published UDP offer, not proof that a peer can reach it.
-    fn offer_source(&self, record: &Record, now: u64) -> Option<(OfferSource, u64)> {
+    fn offer_source(&self, _record: &Record, now: u64) -> Option<(OfferSource, u64)> {
         if self.stun.counts().1 != 0 {
             return None;
         }
         let observations = self.bootstrap_observations(now);
+        #[cfg(windows)]
+        if observations.is_empty() {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
         if observations.is_empty() {
             // A literal public bind needs no reflection, but it must still be the original FD.
             let permit = self
@@ -2130,7 +2136,7 @@ impl Node {
                 .native
                 .as_ref()
                 .filter(|permit| permit.core().discovery_peers())?;
-            let Body::Node { endpoints, .. } = &record.body else {
+            let Body::Node { endpoints, .. } = &_record.body else {
                 return None;
             };
             let mut sources = Vec::new();
@@ -2454,5 +2460,5 @@ impl Node {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

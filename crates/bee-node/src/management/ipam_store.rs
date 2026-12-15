@@ -9,10 +9,17 @@
 use bee_core::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
+};
+
+#[cfg(windows)]
+use bee_local_config::ProtectedDir;
+#[cfg(unix)]
+use std::{
+    fs::OpenOptions,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
 };
 
 const PREFIX: usize = 98;
@@ -37,6 +44,8 @@ pub(crate) struct Context {
 
 pub(crate) struct Store {
     file: File,
+    #[cfg(windows)]
+    _directory: ProtectedDir,
     prefix: [u8; PREFIX],
     /// Newest generation across both slots; published only once its slot is durable.
     generation: u64,
@@ -142,6 +151,7 @@ impl Store {
             // Rejecting the seed before the file exists leaves no half-created state file.
             check_image(initial_image)?;
         }
+        #[cfg(unix)]
         let options = || {
             let mut options = OpenOptions::new();
             options
@@ -151,6 +161,7 @@ impl Store {
                 .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
             options
         };
+        #[cfg(unix)]
         let mut file = if initialize {
             match options().create_new(true).open(path) {
                 Ok(file) => file,
@@ -168,16 +179,23 @@ impl Store {
                 Err(error) => return Err(error.into()),
             }
         };
+        #[cfg(windows)]
+        let (mut file, directory) = windows_open(path, initialize, &prefix, initial_image)?;
+        #[cfg(unix)]
         file.try_lock().map_err(|_| Error::Invalid("IPAM_LOCKED"))?;
+        #[cfg(unix)]
         let metadata = file.metadata()?;
         // SAFETY: geteuid has no arguments and only returns the effective uid.
+        #[cfg(unix)]
         let uid = unsafe { libc::geteuid() };
+        #[cfg(unix)]
         if !metadata.is_file()
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o077 != 0
         {
             return Err(Error::Invalid("UNSAFE_IPAM"));
         }
+        #[cfg(unix)]
         if initialize {
             let older = encode_slot(&prefix, 1, initial_image)?;
             let newer = encode_slot(&prefix, 2, initial_image)?;
@@ -196,9 +214,12 @@ impl Store {
             return Err(Error::Invalid("IPAM_CORRUPT"));
         }
         if initialize {
-            // Both seed images are known and their file and parent directory are durable.
+            // Both seed images are known and the file contents have been flushed.
+            // Windows does not promise directory-entry durability across power loss.
             return Ok(Self {
                 file,
+                #[cfg(windows)]
+                _directory: directory,
                 prefix,
                 generation: 2,
                 slots: [(1, initial_image.to_vec()), (2, initial_image.to_vec())],
@@ -233,6 +254,8 @@ impl Store {
             .map_err(|_| Error::Invalid("IPAM_RECOVERY_REQUIRED"))?;
         Ok(Self {
             file,
+            #[cfg(windows)]
+            _directory: directory,
             prefix,
             generation,
             slots: [first, second],
@@ -295,5 +318,235 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(windows)]
+fn windows_open(
+    path: &Path,
+    initialize: bool,
+    prefix: &[u8; PREFIX],
+    initial_image: &[u8],
+) -> Result<(File, ProtectedDir)> {
+    use std::{ffi::OsStr, io};
+
+    let parent = path.parent().ok_or(Error::Invalid("UNSAFE_IPAM"))?;
+    let name = path.file_name().ok_or(Error::Invalid("UNSAFE_IPAM"))?;
+    let directory = ProtectedDir::open(parent)?;
+    if initialize {
+        let nonce: [u8; 16] = bee_core::random()?;
+        let staging = format!("bee-ipam-{:032x}.staging", u128::from_be_bytes(nonce));
+        let mut file = directory.create_staging_file(OsStr::new(&staging))?;
+        let result = (|| {
+            file.try_lock().map_err(|_| Error::Invalid("IPAM_LOCKED"))?;
+            file.write_all(prefix)?;
+            file.write_all(&encode_slot(prefix, 1, initial_image)?)?;
+            file.write_all(&encode_slot(prefix, 2, initial_image)?)?;
+            file.sync_all()?;
+            match directory.publish_file(&file, name) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(Error::Invalid("IPAM_EXISTS"))
+                }
+                Err(error) => Err(error.into()),
+            }
+        })();
+        if let Err(error) = result {
+            discard_staging(&file)?;
+            return Err(error);
+        }
+        Ok((file, directory))
+    } else {
+        let file = directory.open_file(name, true).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Error::Invalid("IPAM_STATE_REQUIRED")
+            } else if error.raw_os_error()
+                == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
+            {
+                Error::Invalid("IPAM_LOCKED")
+            } else {
+                error.into()
+            }
+        })?;
+        file.try_lock().map_err(|_| Error::Invalid("IPAM_LOCKED"))?;
+        Ok((file, directory))
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn discard_staging(file: &File) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+        },
+    };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: file is the still-open staging handle, created with DELETE access.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            &disposition as *const _ as *const _,
+            std::mem::size_of_val(&disposition) as u32,
+        )
+    }
+    .map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::{ffi::OsStr, fs};
+
+    const CONTEXT: Context = Context {
+        network: [7; 6],
+        owner: [3; 32],
+        root: [5; 32],
+        epoch: 1,
+        realm: [2; 16],
+    };
+
+    fn test_directory() -> std::path::PathBuf {
+        let nonce = u64::from_be_bytes(bee_core::random().unwrap());
+        std::env::current_dir()
+            .unwrap()
+            .join(format!("bee-ipam-test-{nonce:x}"))
+    }
+
+    #[test]
+    fn concurrent_initialization_publishes_exactly_one_image() {
+        let dir = test_directory();
+        let protected = ProtectedDir::create(&dir).unwrap();
+        let path = dir.join("management.ipam");
+        let barrier = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let jobs = [b"first".as_slice(), b"second".as_slice()].map(|image| {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    match Store::open(path, CONTEXT, true, image) {
+                        Ok(_) => true,
+                        Err(Error::Invalid("IPAM_EXISTS" | "IPAM_LOCKED")) => false,
+                        Err(error) => panic!("unexpected initialization error: {error:?}"),
+                    }
+                })
+            });
+            jobs.map(|job| job.join().unwrap())
+        });
+        assert_eq!(results.into_iter().filter(|ok| *ok).count(), 1);
+        let store = Store::open(&path, CONTEXT, false, &[]).unwrap();
+        let image = &store.images()[1].1;
+        assert!(image == b"first" || image == b"second");
+        drop(store);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        drop(protected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ipam_rejects_junction_and_broad_file_acl() {
+        let dir = test_directory();
+        let protected = ProtectedDir::create(&dir).unwrap();
+        let path = dir.join("management.ipam");
+        drop(Store::open(&path, CONTEXT, true, b"initial").unwrap());
+        let link = test_directory();
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(Store::open(&link.join("management.ipam"), CONTEXT, false, &[]).is_err());
+        fs::remove_dir(&link).unwrap();
+        let status = std::process::Command::new("icacls.exe")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:F"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(Store::open(&path, CONTEXT, false, &[]).is_err());
+        drop(protected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn torn_slot_is_not_recovered_from_the_other_slot() {
+        let dir = test_directory();
+        let protected = ProtectedDir::create(&dir).unwrap();
+        let path = dir.join("management.ipam");
+        let mut store = Store::open(&path, CONTEXT, true, b"initial").unwrap();
+        store.commit(b"next").unwrap();
+        drop(store);
+        let mut file = protected
+            .open_file(OsStr::new("management.ipam"), true)
+            .unwrap();
+        file.seek(SeekFrom::Start((PREFIX + HEADER) as u64))
+            .unwrap();
+        file.write_all(b"torn").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert!(matches!(
+            Store::open(&path, CONTEXT, false, &[]),
+            Err(Error::Invalid("IPAM_CORRUPT"))
+        ));
+        drop(protected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn protected_ipam_publishes_reopens_and_rejects_damage() {
+        let nonce = u64::from_be_bytes(bee_core::random().unwrap());
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("bee-ipam-test-{nonce:x}"));
+        let protected = ProtectedDir::create(&dir).unwrap();
+        let path = dir.join("management.ipam");
+        protected
+            .create_file(OsStr::new("bee-ipam-orphan.staging"))
+            .unwrap()
+            .write_all(b"partial")
+            .unwrap();
+        assert!(matches!(
+            Store::open(&path, CONTEXT, false, &[]),
+            Err(Error::Invalid("IPAM_STATE_REQUIRED"))
+        ));
+        let mut store = Store::open(&path, CONTEXT, true, b"initial").unwrap();
+        assert_eq!(store.generation(), 2);
+        assert!(Store::open(&path, CONTEXT, true, b"other").is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(matches!(
+            Store::open(&path, CONTEXT, false, &[]),
+            Err(Error::Invalid("IPAM_LOCKED"))
+        ));
+        store.commit(b"next").unwrap();
+        drop(store);
+        assert!(matches!(
+            Store::open(&path, CONTEXT, true, b"other"),
+            Err(Error::Invalid("IPAM_EXISTS"))
+        ));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let store = Store::open(&path, CONTEXT, false, &[]).unwrap();
+        assert_eq!(store.generation(), 3);
+        assert_eq!(
+            store.images(),
+            vec![(2, b"initial".to_vec()), (3, b"next".to_vec())]
+        );
+        drop(store);
+        let file = protected
+            .open_file(OsStr::new("management.ipam"), true)
+            .unwrap();
+        file.set_len((LENGTH - 1) as u64).unwrap();
+        drop(file);
+        assert!(matches!(
+            Store::open(&path, CONTEXT, false, &[]),
+            Err(Error::Invalid("IPAM_CORRUPT"))
+        ));
+        drop(protected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

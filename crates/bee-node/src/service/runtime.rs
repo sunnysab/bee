@@ -98,6 +98,17 @@ struct Signals {
     interrupt: tokio::signal::unix::Signal,
     terminate: tokio::signal::unix::Signal,
 }
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+}
+
 async fn stop_signal(signals: &mut Signals) {
     tokio::select! {
         _ = signals.interrupt.recv() => {},
@@ -987,7 +998,7 @@ fn scheduler_status(node: &Node, now: u64) -> Value {
     })
 }
 
-/// 可选的内核业务接口，缺省使用宿主 TUN。
+/// Linux 成员默认接入宿主 TUN，也可只运行用户态成员。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
@@ -998,11 +1009,7 @@ pub enum Mode {
 /// 在当前 network namespace 前台运行成员，直到收到控制停止或信号。
 pub fn run(config_path: &Path, permit_path: Option<&Path>, mode: Mode) -> Result<()> {
     crate::runtime::handle().block_on(async {
-        use tokio::signal::unix::{SignalKind, signal};
-        let signals = Signals {
-            interrupt: signal(SignalKind::interrupt())?,
-            terminate: signal(SignalKind::terminate())?,
-        };
+        let signals = Signals::new()?;
         let result = serve(config_path, permit_path, signals, mode).await;
         let _ = super::output::flush().await;
         result
@@ -1904,10 +1911,10 @@ async fn serve_config(
                 // 下面的 typed 分派，由 `handle` 建位置并用同一授权视图回帧。
                 if matches!(
                     &subscription,
-                    Some(super::mgmt_api::Subscription::Next { .. })
+                    Some(super::control::Subscription::Next { .. })
                 ) {
                     let Some(
-                        next @ super::mgmt_api::Subscription::Next { number, .. },
+                        next @ super::control::Subscription::Next { number, .. },
                     ) = subscription.take()
                     else {
                         continue;

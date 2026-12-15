@@ -1,5 +1,7 @@
 //! Opt-in, Cookie-gated membership admission; endpoint discovery never installs a Label.
-use crate::{Limits, Node, journal::Journal, permit::HostPermit};
+#[cfg(target_os = "linux")]
+use crate::permit::HostPermit;
+use crate::{Limits, Node, journal::Journal};
 use bee_core::{
     Error, NodeId, Result,
     control::{ControlSender, Envelope, Payload},
@@ -23,6 +25,31 @@ pub struct Config {
     pub authorities: Vec<[u8; 32]>,
     pub sequence_file: PathBuf,
     pub management: crate::management::Config,
+}
+
+/// 在尚未发布的成员状态目录中建立序号与授权文件；常驻入口只恢复已有文件。
+#[cfg(windows)]
+pub fn initialize_join(
+    config: &crate::management::Config,
+    sequence: &Path,
+    identity: &Identity,
+    ticket: Ticket,
+    wall: u64,
+) -> Result<()> {
+    let network = ticket.claims.network;
+    ticket.verify(network, &[config.governance_public], wall)?;
+    if ticket.claims.revoked || ticket.claims.subject != identity.public() {
+        return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
+    }
+    let owner = identity.id();
+    let journal = Journal::open_member(sequence, network, owner, true, config)?;
+    if !journal.was_created() {
+        return Err(Error::Invalid("STATE_PAIR_MISMATCH"));
+    }
+    let mut authorization_path = sequence.as_os_str().to_owned();
+    authorization_path.push(".auth");
+    crate::authorization::Store::open(Path::new(&authorization_path), network, owner, true, true)?
+        .remember(ticket, true, true, false)
 }
 
 /// 创建许可与一个可选的只读启动检查，两者总是一起决定同一个成员入口。
@@ -93,6 +120,7 @@ impl Enrollment {
 /// without it the policy runs as a plain value and the Node opens ordinary OS sockets.
 pub(crate) struct Access {
     pub(crate) policy: Arc<dyn TransportPolicy>,
+    #[cfg(target_os = "linux")]
     pub(crate) adoption: Option<crate::permit::Adoption>,
 }
 
@@ -117,6 +145,7 @@ impl Node {
             (wall, now),
             Access {
                 policy: Arc::new(DirectPolicy::default()),
+                #[cfg(target_os = "linux")]
                 adoption: None,
             },
             Startup {
@@ -150,6 +179,7 @@ impl Node {
             (wall, now),
             Access {
                 policy,
+                #[cfg(target_os = "linux")]
                 adoption: None,
             },
             Startup {
@@ -159,6 +189,7 @@ impl Node {
         )
     }
 
+    #[cfg(target_os = "linux")]
     /// Creates a fresh opt-in member under one verified host permit.
     pub fn bind_native_member(
         identity: Identity,
@@ -200,17 +231,23 @@ impl Node {
         access: Access,
         startup: Startup,
     ) -> Result<Self> {
-        let Access { policy, adoption } = access;
+        let Access {
+            policy,
+            #[cfg(target_os = "linux")]
+            adoption,
+        } = access;
         // A permit-backed policy is also the handle its sockets are opened through, so the two are
         // adopted together; a policy without one leaves the Node on ordinary OS sockets. Only a
         // value this crate's loader produced may be adopted: a downstream `TransportPolicy` that
         // happens to expose a `NativePermit` stays a plain policy.
+        #[cfg(target_os = "linux")]
         let permit = adoption
             .as_ref()
             .and_then(|adoption| HostPermit::adopt(&*policy, adoption));
         let sampled = std::time::Instant::now();
         // The permit and its identity binding stay ahead of every durable or socket operation,
         // exactly as they did before `initialize` became a parameter.
+        #[cfg(target_os = "linux")]
         if let Some(permit) = &permit {
             permit.check()?;
             if permit.network_id() != config.ticket.claims.network
@@ -270,15 +307,20 @@ impl Node {
         }
         members.get(&identity.id(), wall, now)?;
         let trust = members.trust(wall, now);
+        #[cfg(windows)]
+        let permit = None;
         let mut node = Self::bind_policy(identity, trust, addresses, true, limits, policy, permit)?;
+        #[cfg(target_os = "linux")]
         crate::service::runtime::startup_stage("udp_bound");
         let mut autonomy = match &node.native_io.native {
+            #[cfg(target_os = "linux")]
             Some(permit) => crate::autonomy::State::new_native(network, permit.core().clone())?,
-            None => crate::autonomy::State::new(network)?,
+            _ => crate::autonomy::State::new(network)?,
         };
         let controller = match &node.native_io.native {
+            #[cfg(target_os = "linux")]
             Some(permit) => crate::controller::State::new_native(network, permit.core().clone())?,
-            None => crate::controller::State::new(network)?,
+            _ => crate::controller::State::new(network)?,
         };
         for row in authorization.entries()?.filter(|row| row.cached) {
             autonomy.restore_authority(row.ticket.clone())?;
@@ -369,7 +411,10 @@ impl Node {
         let (changed, active) = match admission {
             Ok(result) => result,
             Err(error) => {
-                #[cfg(any(feature = "connectivity-dht", feature = "connectivity-mapping"))]
+                #[cfg(all(
+                    target_os = "linux",
+                    any(feature = "connectivity-dht", feature = "connectivity-mapping")
+                ))]
                 if self
                     .enrollment
                     .as_ref()
@@ -542,7 +587,7 @@ impl Node {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
@@ -1623,6 +1668,7 @@ mod tests {
             (WALL, 0),
             Access {
                 policy: Arc::new(DirectPolicy::default()),
+                #[cfg(target_os = "linux")]
                 adoption: None,
             },
             Startup {

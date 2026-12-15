@@ -2,39 +2,48 @@
 use bee_core::{Error, NetworkId, NodeId, Result};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
     ops::Range,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
+};
+
+#[cfg(windows)]
+use bee_local_config::ProtectedDir;
+#[cfg(unix)]
+use std::{
+    fs::OpenOptions,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
 };
 
 const MAGIC: &[u8; 4] = b"SEQJ";
 const SERVICE_SCHEMA: u16 = 1;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const MEMBER_SCHEMA: u16 = 3;
 const PREFIX: usize = 4 + 2 + 6 + 32;
 const SLOT: usize = 48;
 #[cfg(test)]
 const LENGTH: usize = PREFIX + 2 * SLOT;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const MAX_STATE_PATH: usize = 4096;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const MEMBER_CONTEXT: usize = 32 + 8 + 16 + 2;
 const MAX_RESERVATION: u64 = 65_536;
 const DOMAIN: &[u8] = b"mesh-sequence-journal-v1\0";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const MEMBER_DOMAIN: &[u8] = b"mesh-sequence-journal-v3\0";
 
 pub struct Journal {
     file: File,
+    #[cfg(windows)]
+    _directory: ProtectedDir,
     prefix: Vec<u8>,
     generation: u64,
     next: u64,
     active: usize,
     poisoned: bool,
-    /// 创建标记决定状态是否允许初始化；成员授权 floor 只在 Linux 上使用它。
-    #[cfg(any(test, target_os = "linux"))]
+    /// 创建标记决定成员授权 floor 是否必须新建。
+    #[cfg(any(test, target_os = "linux", windows))]
     created: bool,
 }
 fn slot(prefix: &[u8], generation: u64, next: u64) -> [u8; SLOT] {
@@ -42,15 +51,14 @@ fn slot(prefix: &[u8], generation: u64, next: u64) -> [u8; SLOT] {
     bytes[..8].copy_from_slice(&generation.to_be_bytes());
     bytes[8..16].copy_from_slice(&next.to_be_bytes());
     let mut hash = Sha256::new();
-    // 成员日志（v3）只在 Linux 存在：它的前缀绑定治理状态文件，而治理面是 Linux 的。
-    // Android 的日志只有服务 schema，走同一个 `DOMAIN`。
-    #[cfg(target_os = "linux")]
+    // 成员日志的前缀绑定治理状态文件；Android 只使用服务 schema。
+    #[cfg(any(target_os = "linux", windows))]
     let domain = if prefix[4..6] == MEMBER_SCHEMA.to_be_bytes() {
         MEMBER_DOMAIN
     } else {
         DOMAIN
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let domain = {
         let _ = prefix;
         DOMAIN
@@ -89,9 +97,9 @@ impl Journal {
 
     /// Member journals bind every sequence reservation to one immutable governance context.
     ///
-    /// 治理上下文只在 Linux 存在；Android 的成员日志没有可绑定的治理状态，因此这个入口
-    /// 不存在，而不是伪造一个「空治理」的等价物。
-    #[cfg(target_os = "linux")]
+    /// Android 的成员日志没有可绑定的治理状态。
+    #[cfg(any(target_os = "linux", windows))]
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn open_member(
         path: &Path,
         network: NetworkId,
@@ -107,37 +115,52 @@ impl Journal {
         network: NetworkId,
         owner: NodeId,
         allow_create: bool,
-        #[cfg(target_os = "linux")] management: Option<&crate::management::Config>,
-        #[cfg(not(target_os = "linux"))] management: Option<&std::convert::Infallible>,
+        #[cfg(any(target_os = "linux", windows))] management: Option<&crate::management::Config>,
+        #[cfg(not(any(target_os = "linux", windows)))] management: Option<
+            &std::convert::Infallible,
+        >,
     ) -> Result<Self> {
         if network == [0; 6] || owner == [0; 32] {
             return Err(Error::Invalid("BAD_SEQUENCE_CONTEXT"));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let member = management.is_some();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let member = {
             let _ = management;
             false
         };
         let mut expected = Vec::with_capacity(PREFIX);
         expected.extend_from_slice(MAGIC);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let schema = if member {
             MEMBER_SCHEMA
         } else {
             SERVICE_SCHEMA
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let schema = SERVICE_SCHEMA;
         expected.extend_from_slice(&schema.to_be_bytes());
         expected.extend_from_slice(&network);
         expected.extend_from_slice(&owner);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(config) = management {
             let config = crate::management::mode::normalize(config)?;
-            use std::os::unix::ffi::OsStrExt;
-            let path = config.state_file.as_os_str().as_bytes();
+            #[cfg(unix)]
+            let path = {
+                use std::os::unix::ffi::OsStrExt;
+                config.state_file.as_os_str().as_bytes().to_vec()
+            };
+            #[cfg(windows)]
+            let path: Vec<u8> = {
+                use std::os::windows::ffi::OsStrExt;
+                config
+                    .state_file
+                    .as_os_str()
+                    .encode_wide()
+                    .flat_map(u16::to_le_bytes)
+                    .collect()
+            };
             if path.len() > MAX_STATE_PATH {
                 return Err(Error::Invalid("MANAGEMENT_BINDING_INVALID"));
             }
@@ -146,8 +169,9 @@ impl Journal {
             expected.extend_from_slice(&config.epoch.to_be_bytes());
             expected.extend_from_slice(&config.realm);
             expected.extend_from_slice(&(path.len() as u16).to_be_bytes());
-            expected.extend_from_slice(path);
+            expected.extend_from_slice(&path);
         }
+        #[cfg(unix)]
         let options = || {
             let mut o = OpenOptions::new();
             o.read(true)
@@ -156,6 +180,7 @@ impl Journal {
                 .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
             o
         };
+        #[cfg(unix)]
         let (mut file, created) = if allow_create {
             match options().create_new(true).open(path) {
                 Ok(file) => (file, true),
@@ -173,17 +198,23 @@ impl Journal {
                 Err(error) => return Err(error.into()),
             }
         };
+        #[cfg(windows)]
+        let (mut file, created, directory) = windows_open(path, allow_create, &expected)?;
         file.try_lock()
             .map_err(|_| Error::Invalid("SEQUENCE_JOURNAL_LOCKED"))?;
+        #[cfg(unix)]
         let metadata = file.metadata()?;
         // SAFETY: geteuid has no arguments and only returns the current effective uid.
+        #[cfg(unix)]
         let uid = unsafe { libc::geteuid() };
+        #[cfg(unix)]
         if !metadata.is_file()
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o077 != 0
         {
             return Err(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"));
         }
+        #[cfg(unix)]
         if created {
             file.write_all(&expected)?;
             file.write_all(&slot(&expected, 1, 1))?;
@@ -236,20 +267,22 @@ impl Journal {
         }
         Ok(Self {
             file,
+            #[cfg(windows)]
+            _directory: directory,
             prefix,
             generation: newer.0,
             next: newer.1,
             active,
             poisoned: false,
-            #[cfg(any(test, target_os = "linux"))]
+            #[cfg(any(test, target_os = "linux", windows))]
             created,
         })
     }
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, target_os = "linux", windows))]
     pub(crate) fn was_created(&self) -> bool {
         self.created
     }
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, target_os = "linux", windows))]
     pub(crate) fn is_pristine(&self) -> bool {
         self.generation == 1 && self.next == 1
     }
@@ -306,7 +339,155 @@ impl Journal {
     }
 }
 
-#[cfg(test)]
+#[cfg(windows)]
+fn windows_open(
+    path: &Path,
+    allow_create: bool,
+    prefix: &[u8],
+) -> Result<(File, bool, ProtectedDir)> {
+    use std::{ffi::OsStr, io};
+    let parent = path
+        .parent()
+        .ok_or(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"))?;
+    let name = path
+        .file_name()
+        .ok_or(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"))?;
+    let directory = ProtectedDir::open(parent)?;
+    let existing = || {
+        directory.open_file(name, true).map_err(|error| {
+            if error.raw_os_error()
+                == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
+            {
+                Error::Invalid("SEQUENCE_JOURNAL_LOCKED")
+            } else if error.kind() == io::ErrorKind::NotFound {
+                Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")
+            } else {
+                error.into()
+            }
+        })
+    };
+    match existing() {
+        Ok(file) => Ok((file, false, directory)),
+        Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")) if allow_create => {
+            let nonce: [u8; 16] = bee_core::random()?;
+            let staging = format!("bee-journal-{:032x}.staging", u128::from_be_bytes(nonce));
+            let mut file = directory.create_staging_file(OsStr::new(&staging))?;
+            file.write_all(prefix)?;
+            file.write_all(&slot(prefix, 1, 1))?;
+            file.write_all(&slot(prefix, 0, 1))?;
+            file.sync_all()?;
+            match directory.publish_file(&file, name) {
+                Ok(()) => Ok((file, true, directory)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    drop(file);
+                    Ok((existing()?, false, directory))
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::{
+        ffi::OsStr,
+        fs,
+        io::{Seek, SeekFrom, Write},
+    };
+
+    #[test]
+    fn member_journal_binds_governance_context() {
+        let nonce = u64::from_be_bytes(bee_core::random().unwrap());
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("bee-member-journal-{nonce:x}"));
+        let protected = ProtectedDir::create(&dir).unwrap();
+        let path = dir.join("sequence");
+        let config = crate::management::Config {
+            state_file: dir.join("management.state"),
+            governance_public: [3; 32],
+            epoch: 1,
+            realm: [4; 16],
+            initialize: false,
+        };
+        let mut journal = Journal::open_member(&path, [1; 6], [2; 32], true, &config).unwrap();
+        assert_eq!(journal.reserve(10).unwrap(), 1..11);
+        drop(journal);
+        let mut journal = Journal::open_member(&path, [1; 6], [2; 32], false, &config).unwrap();
+        assert_eq!(journal.reserve(1).unwrap(), 11..12);
+        drop(journal);
+        let mut changed = config.clone();
+        changed.epoch += 1;
+        assert!(matches!(
+            Journal::open_member(&path, [1; 6], [2; 32], false, &changed),
+            Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
+        ));
+        assert!(matches!(
+            Journal::open(&path, [1; 6], [2; 32]),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_FORMAT_INCOMPATIBLE"))
+        ));
+        drop(protected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn protected_journal_reopens_and_rejects_torn_state() {
+        let nonce = u64::from_be_bytes(bee_core::random().unwrap());
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!("bee-journal-test-{nonce:x}"));
+        let protected = ProtectedDir::create(&dir).unwrap();
+        let path = dir.join("sequence");
+        protected
+            .create_file(OsStr::new("bee-journal-orphan.staging"))
+            .unwrap()
+            .write_all(b"partial")
+            .unwrap();
+        assert!(matches!(
+            Journal::open_existing(&path, [1; 6], [2; 32]),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+        ));
+        let mut journal = Journal::open(&path, [1; 6], [2; 32]).unwrap();
+        assert!(journal.was_created());
+        assert!(journal.is_pristine());
+        assert_eq!(journal.reserve(10).unwrap(), 1..11);
+        assert!(Journal::open(&path, [1; 6], [2; 32]).is_err());
+        drop(journal);
+        assert!(Journal::open(&path, [3; 6], [2; 32]).is_err());
+        let mut journal = Journal::open(&path, [1; 6], [2; 32]).unwrap();
+        assert_eq!(journal.reserve(2).unwrap(), 11..13);
+        assert_eq!(journal.file.metadata().unwrap().len(), LENGTH as u64);
+        drop(journal);
+        let mut file = protected.open_file(OsStr::new("sequence"), true).unwrap();
+        let mut original = Vec::new();
+        file.read_to_end(&mut original).unwrap();
+        file.seek(SeekFrom::Start(PREFIX as u64)).unwrap();
+        file.write_all(&[0xff]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert!(matches!(
+            Journal::open(&path, [1; 6], [2; 32]),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
+        ));
+        let mut file = protected.open_file(OsStr::new("sequence"), true).unwrap();
+        file.set_len((LENGTH - 1) as u64).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(&original[..LENGTH - 1]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert!(matches!(
+            Journal::open(&path, [1; 6], [2; 32]),
+            Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
+        ));
+        drop(protected);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
@@ -572,7 +753,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod epoch_rotation_tests {
     use super::*;
 
