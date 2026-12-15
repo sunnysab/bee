@@ -41,11 +41,6 @@ const WATCH_BUFFER: usize = 32 * 1024;
 /// Upper bound for one `ip -j` stdout snapshot. Larger output is killed, reaped and refused.
 const SNAPSHOT_LIMIT: usize = 1 << 20;
 const POLL: Duration = Duration::from_millis(5);
-/// The fixed, verified program, pinned once through [`super::policy::executable`] and then executed
-/// through that descriptor, so neither `PATH` nor a replaced file can change what runs.
-const IP: &str = "/usr/bin/ip";
-/// The fixed, verified `nft` program, pinned the same way as [`IP`].
-const NFT: &str = "/usr/bin/nft";
 /// One procfs switch each. Written as text (`1\n`) and never read back for a decision, only to
 /// skip a redundant write.
 const FORWARD_V4: &str = "/proc/sys/net/ipv4/ip_forward";
@@ -1100,8 +1095,25 @@ fn child_receives_net_admin(
     ambient || (root && securebits >= 0 && securebits & SECBIT_NOROOT == 0 && bounding)
 }
 
+// 发行版可能在 /usr/sbin 安装管理工具。只选择固定路径，宿主操作仍逐级核验并固定文件描述符。
+fn tool_path(bin: &'static str, sbin: &'static str) -> &'static str {
+    match std::fs::symlink_metadata(bin) {
+        Err(error) if error.kind() == ErrorKind::NotFound => sbin,
+        Ok(meta) if meta.is_symlink() => sbin,
+        _ => bin,
+    }
+}
+
+pub(in crate::service) fn ip_path() -> &'static str {
+    tool_path("/usr/bin/ip", "/usr/sbin/ip")
+}
+
+fn nft_path() -> &'static str {
+    tool_path("/usr/bin/nft", "/usr/sbin/nft")
+}
+
 fn pin_nft() -> Result<File> {
-    super::policy::executable(std::path::Path::new(NFT))
+    super::policy::executable(std::path::Path::new(nft_path()))
 }
 
 /// Reads only the priorities the administrator reserved for this family. Other rules need not
@@ -1372,7 +1384,7 @@ fn c_name(name: &str) -> Result<std::ffi::CString> {
 
 fn pin_ip() -> Result<File> {
     // Linux opens the pinned ELF before applying CLOEXEC; the helper need not inherit its FD.
-    super::policy::executable(std::path::Path::new(IP))
+    super::policy::executable(std::path::Path::new(ip_path()))
 }
 
 /// Accepts only the fixed argv list. Link writes require the recorded device and any added
@@ -2363,7 +2375,11 @@ priority = 5200";
                 .unwrap()
         );
         let ip = |args: &[&str]| {
-            let output = Command::new(IP).env_clear().args(args).output().unwrap();
+            let output = Command::new(ip_path())
+                .env_clear()
+                .args(args)
+                .output()
+                .unwrap();
             assert!(
                 output.status.success(),
                 "{args:?}: {}",
@@ -2435,7 +2451,7 @@ priority = 5200";
             ip(&[family, "route", "add", "default", "dev", "bee0"]);
             ip(&[family, "route", "get", inside]);
             ip(&[family, "route", "get", outside, "mark", "0x80000"]);
-            let output = Command::new(IP)
+            let output = Command::new(ip_path())
                 .env_clear()
                 .args([family, "route", "get", inside, "mark", "0x80001"])
                 .output()
@@ -3037,8 +3053,8 @@ priority = 5200";
             index,
             netns: netns().unwrap(),
             watcher: watch().unwrap(),
-            pin: File::open(IP).unwrap(),
-            nft: File::open(NFT).unwrap(),
+            pin: File::open(ip_path()).unwrap(),
+            nft: File::open(nft_path()).unwrap(),
             config,
             nat_marker: "test-nat".to_owned(),
             closed: true,
@@ -3169,7 +3185,7 @@ priority = 5200";
         )
         .unwrap();
         let table_exists = || {
-            std::process::Command::new("nft")
+            std::process::Command::new(nft_path())
                 .args(["list", "table", nat::FAMILY, nat::TABLE])
                 .output()
                 .unwrap()
@@ -3191,7 +3207,7 @@ priority = 5200";
             "a gateway version must install the nat table"
         );
         let listing = String::from_utf8(
-            std::process::Command::new("nft")
+            std::process::Command::new(nft_path())
                 .args(["list", "table", nat::FAMILY, nat::TABLE])
                 .output()
                 .unwrap()

@@ -193,7 +193,7 @@ impl Scope {
             Self::Current(device) => {
                 device.check()?;
                 if program == "ip" {
-                    "/usr/bin/ip"
+                    host::resource::ip_path()
                 } else {
                     "/usr/bin/ss"
                 }

@@ -122,9 +122,16 @@ done
 for path in /usr /usr/bin /usr/lib /usr/lib/systemd /usr/lib/tmpfiles.d "$unit_dir" /usr/local "$bin_dir" /etc /run /var /var/lib; do
     root_dir "$path"
 done
-# 当前宿主助手固定从该路径打开 ip，不通过 PATH 或符号链接寻找它。
-root_file /usr/bin/ip
-[[ -x /usr/bin/ip ]] || fail '/usr/bin/ip 不可执行。'
+# 与宿主模式使用相同的固定候选目录，拒绝经由符号链接执行工具。
+for tool in ip nft; do
+    path=/usr/bin/$tool
+    if [[ ! -e $path || -L $path ]]; then
+        root_dir /usr/sbin
+        path=/usr/sbin/$tool
+    fi
+    root_file "$path"
+    [[ -x $path ]] || fail "$path 不可执行。"
+done
 install_dirs=(/usr/local/libexec "$exec_dir" "$config_dir")
 for path in "${install_dirs[@]}"; do
     if [[ -e $path || -L $path ]]; then

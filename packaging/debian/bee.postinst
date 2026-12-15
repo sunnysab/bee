@@ -3,7 +3,10 @@ set -e
 
 if [ "$1" = configure ]; then
     systemd-sysusers /usr/lib/sysusers.d/bee.conf
-    systemctl daemon-reload
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee.conf
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+    fi
     echo 'Bee is installed but not enabled or started.'
     echo 'Prepare the bee state and member configuration, then create an identity; see the packaging documentation.'
 fi

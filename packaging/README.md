@@ -1,6 +1,6 @@
 # 原生软件包
 
-这两套配方使用 v0.1.0 预编译二进制，不编译 Rust：x86_64（Debian 称为 amd64）动态链接 glibc，要求 glibc 2.39 以上；aarch64（Debian 称为 arm64）以 musl 静态链接，不依赖 glibc。musl 使用内置域名解析器，不读取 `/etc/nsswitch.conf`。使用此静态二进制打包的 arm64 `.deb` 不会因为在 Ubuntu 22.04 上打包而产生 glibc 2.35 依赖；如果另行使用在该系统动态链接的二进制，则须另行检查并说明其 glibc 下限。需要运行 systemd、`/dev/net/tun`、`CAP_NET_ADMIN` 和可执行的 `/usr/bin/ip`。Debian 将 `iproute2` 列为推荐依赖，但实际运行时必须安装。更多网络与主机要求见[部署指南](../docs/deployment.md)。
+这两套配方使用 v0.1.0 预编译二进制，不编译 Rust：x86_64（Debian 称为 amd64）动态链接 glibc，要求 glibc 2.39 以上；aarch64（Debian 称为 arm64）以 musl 静态链接，不依赖 glibc。musl 使用内置域名解析器，不读取 `/etc/nsswitch.conf`。使用此静态二进制打包的 arm64 `.deb` 不会因为在 Ubuntu 22.04 上打包而产生 glibc 2.35 依赖；如果另行使用在该系统动态链接的二进制，则须另行检查并说明其 glibc 下限。需要运行 systemd、`/dev/net/tun`、`CAP_NET_ADMIN` 以及 `iproute2` 和 `nftables`。宿主模式启动时需要 `ip` 和 `nft`，无需启用 nftables 服务。Bee 只在 `/usr/bin` 和 `/usr/sbin` 查找工具，要求实际使用的文件和父目录归 root 所有、不是符号链接且组和其他用户不可写。更多网络与主机要求见[部署指南](../docs/deployment.md)。
 
 这两个包均不启用、不启动服务，也不在升级时主动重启已经运行的服务。安装钩子运行 `systemd-sysusers` 创建 `bee` 系统账户、按 tmpfiles 规则建好 `/etc/bee`、`/etc/bee/member` 与 `/var/lib/bee` 并核对属主和权限，然后执行 `systemctl daemon-reload`；需要运行中的 systemd。`/etc/bee/member` 必须存在：`bee.service` 的 `ProtectSystem=strict` 只把它列为 `ReadWritePaths`，缺目录时 systemd 以 `226/NAMESPACE` 拒绝启动。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
 
@@ -111,7 +111,7 @@ Arch 的用户态程序分成两个包，取代原来的单个 `bee`：
 WebKitGTK/pnpm 依赖塞进 CLI 的构建环境，两个包依赖与架构面（GUI 只有 x86_64）也不同，
 所以分成 `packaging/arch/bee-cli/` 与 `packaging/arch/bee-apiary/` 两个目录。
 
-前置：`base-devel`、`systemd`；`bee-cli` 另需 `iproute2`，x86_64 还需 glibc 2.39 以上；
+前置：`base-devel`、`systemd`；`bee-cli` 另需 `iproute2` 和 `nftables`，x86_64 还需 glibc 2.39 以上；
 `bee-apiary` 运行时要 GTK3、WebKitGTK 4.1、polkit。
 
 两个 PKGBUILD 都是**预编译**配方，不编译 Rust/前端。构建产物与校验和由
@@ -140,7 +140,7 @@ arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；�
 安装：
 
 ```sh
-sudo pacman -U bee-cli-0.1.0-2-x86_64.pkg.tar.zst bee-apiary-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U bee-cli-0.1.0-3-x86_64.pkg.tar.zst bee-apiary-0.1.0-1-x86_64.pkg.tar.zst
 ```
 
 `bee-cli` 将服务单元作为受 pacman `backup` 保护的 `/etc/systemd/system/bee.service` 安装，并在 `/usr/lib/systemd/system/bee.service` 提供指向它的链接，兼容已有启用链接。包提供 `/usr/lib/tmpfiles.d/bee-cli.conf`，开机时重建位于 tmpfs 的 `/run/bee`；安装和升级钩子也读取同一规则。
@@ -154,7 +154,7 @@ sudo pacman -U bee-cli-0.1.0-2-x86_64.pkg.tar.zst bee-apiary-0.1.0-1-x86_64.pkg.
 
 ## Debian / Ubuntu
 
-前置：amd64 或 arm64，`dpkg-dev`、`debhelper`（提供 debhelper compat 13）和 `make`；目标机需 systemd，amd64 还需 glibc 2.39 以上。使用完整、匹配发布版本的仓库，在仓库根目录运行；不要覆盖已有的 `bee-prebuilt-amd64`、`bee-prebuilt-arm64` 或根目录 `debian/`。如需重打包，从已下载的对应 `.deb` 提取并校验二进制；规则按 `DEB_HOST_ARCH` 选择 `bee-prebuilt-amd64` 或 `bee-prebuilt-arm64`：
+前置：amd64 或 arm64，`dpkg-dev`、`debhelper`（提供 debhelper compat 13）和 `make`；目标机需 systemd、iproute2 和 nftables，amd64 还需 glibc 2.39 以上。使用完整、匹配发布版本的仓库，在仓库根目录运行；不要覆盖已有的 `bee-prebuilt-amd64`、`bee-prebuilt-arm64` 或根目录 `debian/`。如需重打包，从已下载的对应 `.deb` 提取并校验二进制；规则按 `DEB_HOST_ARCH` 选择 `bee-prebuilt-amd64` 或 `bee-prebuilt-arm64`：
 
 ```sh
 case "$(dpkg-architecture -qDEB_HOST_ARCH)" in
@@ -170,7 +170,7 @@ dpkg-buildpackage -b -us -uc
 
 生成的 `.deb` 在仓库的父目录。此配方只面向二进制包构建，预编译二进制与匹配版本的仓库单元必须由构建者提供，不生成可独立重建的 Debian 源码包。确认后用系统包管理器手动安装；这些检查不涵盖安装后服务运行。
 
-Debian 包遵循 `/usr` 布局：程序放在 `/usr/lib/bee/bee`，命令是 `/usr/bin/bee`；两个服务单元的可执行路径也在构建时改为 `/usr/lib/bee/bee`。Arch 包与脚本使用 `/usr/local/libexec/bee/bee` 和 `/usr/local/bin/bee`。Debian 的 systemd 单元位于 `/usr/lib/systemd/system`；Arch 的 `bee.service` 位于 `/etc/systemd/system`，并由 `/usr/lib/systemd/system` 中的链接指向。配置与状态路径不变。不要把软件包与 `scripts/install-bee.sh` 当作可互换的覆盖升级方式：脚本只识别自己的 `/usr/local` 布局和受保护路径。
+Debian 包遵循 `/usr` 布局：程序放在 `/usr/lib/bee/bee`，命令是 `/usr/bin/bee`；服务单元也使用 `/usr/lib/bee/bee`。安装时先创建系统账户，再用 `/usr/lib/tmpfiles.d/bee.conf` 创建成员配置目录、状态目录和运行目录。Arch 包与脚本使用 `/usr/local/libexec/bee/bee` 和 `/usr/local/bin/bee`。Debian 的 systemd 单元位于 `/usr/lib/systemd/system`；Arch 的 `bee.service` 位于 `/etc/systemd/system`，并由 `/usr/lib/systemd/system` 中的链接指向。配置与状态路径不变。不要把软件包与 `scripts/install-bee.sh` 当作可互换的覆盖升级方式：脚本只识别自己的 `/usr/local` 布局和受保护路径。
 
 ## 安装后的人工步骤
 

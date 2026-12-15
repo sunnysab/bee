@@ -9,7 +9,6 @@ Homepage: https://github.com/sunnysab/bee
 
 Package: bee
 Architecture: amd64 arm64
-Depends: libc6 (>= 2.39) [amd64], systemd, ${misc:Depends}, ${shlibs:Depends}
-Recommends: iproute2
+Depends: libc6 (>= 2.39) [amd64], systemd, iproute2, nftables, ${misc:Depends}, ${shlibs:Depends}
 Description: Bee Mesh member
  Bee provides a Linux mesh member running in the foreground.
