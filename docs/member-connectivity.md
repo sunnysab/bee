@@ -14,7 +14,7 @@
 
 Linux 上用 `bee member show` 查看 `path_wait`（等待建路）和 `aggregate_queue`（聚合调度）。`pending` 是当前包数，`sent` 是入队后成功发送的包数。`avg_ms` 和 `max_ms` 只计算成功发送的包，从首次入队计时，重复等待不会重置时间。`full` 表示入队容量不足，`invalidated` 表示发送前条件失效或队列被清空，`send_failed` 表示出队后复核或发送失败。`path_wait` 另列等待到期的 `expired`。查看 `bee member stats --json` 的 `bridge` 对象可获取各队列累计等待时间 `total_wait_ms` 和建路超时次数 `path_wait_expired`。
 
-接收端尚无可用业务地址且本机地址正在做冲突检查时，会暂缓响应以自己为终点的路径请求。冷启动时首次响应可能晚于应用的超时。用 `bee member stats --json` 查看 `bridge` 下的排队包数、字节数和历史峰值，这些计数也包含聚合调度队列。
+接收端尚无可用业务地址且本机地址正在做冲突检查时，会暂缓响应以自己为终点的路径请求。主机模式下，本机地址和转发表首次就绪时，会提前安排仍处于退避期的初始建路请求重试。重试次数和安装期限不变。冷启动时首次响应可能晚于应用的超时。用 `bee member stats --json` 查看 `bridge` 下的排队包数、字节数和历史峰值，这些计数也包含聚合调度队列。
 
 ## 连通性配置
 

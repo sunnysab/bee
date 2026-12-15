@@ -1,4 +1,4 @@
-use super::{Endpoint, Node, ReadyTransport};
+use super::{Endpoint, Node, Pending, ReadyTransport};
 use crate::*;
 
 /// Direction is always local egress: a measured UDP route says nothing about inbound DATA.
@@ -28,7 +28,40 @@ pub(crate) struct PmtuLimit {
     pub(crate) valid_until: u64,
 }
 
+impl Pending {
+    fn initial_request(&self, public: &[u8; 32]) -> Option<PathId> {
+        let frame = bee_wire::envelope::SignedFrame::decode(
+            &self.packet.bytes,
+            bee_wire::envelope::STREAM_MAX,
+        )
+        .ok()?;
+        if frame.origin_public != public {
+            return None;
+        }
+        match Payload::decode(frame.header.message_type, frame.payload).ok()? {
+            Payload::Request(request) if request.generation == 1 => Some(request.path),
+            _ => None,
+        }
+    }
+}
+
 impl Node {
+    // 同时入网的对端可能也刚结束地址观察。只提前一次已有重试，保留最后一次重试机会。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn resume_initial_requests(&mut self, now: u64) {
+        let public = self.identity.public();
+        let retry = now.saturating_add(RETRIES[0]);
+        for pending in self.pending.values_mut() {
+            if pending.next_at > retry
+                && pending.attempt + 1 < RETRIES.len()
+                && let Some(path) = pending.initial_request(&public)
+                && self.path_runtime.paths.phase(path) == Some(bee_path::Phase::Pending)
+            {
+                pending.next_at = retry;
+            }
+        }
+    }
+
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn active_source_paths(&self) -> Vec<(PathId, NodeId)> {
         self.path_runtime
@@ -393,15 +426,8 @@ impl Node {
     /// so an Err here cannot leave a successfully queued TCP REQUEST to withdraw.
     pub(crate) fn abort_failed_install(&mut self, path: PathId, wall: u64, now: u64) {
         let public = self.identity.public();
-        self.pending.retain(|_, pending| {
-            let Ok(frame) = bee_wire::envelope::SignedFrame::decode(&pending.packet.bytes, bee_wire::envelope::STREAM_MAX)
-            else {
-                return true;
-            };
-            !(frame.origin_public == &public
-                && matches!(Payload::decode(frame.header.message_type, frame.payload),
-                    Ok(Payload::Request(request)) if request.path == path && request.generation == 1))
-        });
+        self.pending
+            .retain(|_, pending| pending.initial_request(&public) != Some(path));
         // Transition before best-effort teardown, even if signing or sending RELEASE also fails.
         // Preserve the original installation error; never clear signature windows or floors.
         if let Ok(effects) = self.path_runtime.paths.release(path, now / 1000) {

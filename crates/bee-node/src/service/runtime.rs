@@ -2019,6 +2019,7 @@ async fn serve_config(
             if !ready && node.kernel_route_version().is_some()
                 && [false, true].into_iter().any(|v6| node.business_ip(node.id(), v6, wall).is_some())
             {
+                node.resume_initial_requests(now);
                 publish_startup("ready", &node, wall)?;
                 ready = true;
             }
