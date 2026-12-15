@@ -53,10 +53,15 @@ Windows 支持成员库的 UDP/TCP、网卡枚举、peering 票据文件和本�
 Android 工程在 [apps/apiary/src-tauri/gen/android](../apps/apiary/src-tauri/gen/android)，只打包 `arm64-v8a`。`libbee_node.so` 由 Gradle 直接驱动 cargo 交叉编译，不需要先手工构建：
 
 ```bash
-cd apps/apiary/src-tauri/gen/android
+cd apps/apiary
+pnpm install --frozen-lockfile
+pnpm build
+cd src-tauri/gen/android
 ./gradlew :app:assembleDebug
-unzip -l app/build/outputs/apk/debug/app-debug.apk | grep libbee_node
+unzip -l app/build/outputs/apk/debug/app-debug.apk | grep -E 'assets/index.html|libbee_node.so'
 ```
+
+Gradle 将现有的 `dist` 复制到 APK。修改页面后要重新运行 `pnpm build`。如果缺少前端，应用只能显示缺少资源的提示。准备好[节点和隧道配置](node-provisioning.md#android-离线治理视图)后打开应用，点「启动 VPN」并确认系统授权。通过另一个应用向 Bee 对端发起请求，再点「停止 VPN」确认隧道关闭。
 
 NDK 由 Gradle 解析：`-PbeeNode.ndk=<路径>` 优先，其次 `ANDROID_NDK_HOME` / `ANDROID_NDK_ROOT`，最后取 `$ANDROID_HOME/ndk` 下版本号最大的一个。构建类型决定 cargo profile：`assembleDebug` 用 debug 产物并保留符号表，`assembleRelease` 用 `--release` 产物并由 AGP 剥离。
 

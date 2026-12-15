@@ -88,7 +88,7 @@ class BeeVpnService : VpnService() {
     /** 建立隧道；已就绪或正在启动时直接返回，重复调用不产生第二条隧道。 */
     private fun begin() {
         if (state is State.Ready || state is State.Starting) {
-            promote(state)
+            transition(state)
             return
         }
 
@@ -412,7 +412,7 @@ class BeeVpnService : VpnService() {
          */
         fun stop(context: android.content.Context) {
             val intent = Intent(context, BeeVpnService::class.java).setAction(ACTION_STOP)
-            runCatching { context.startService(intent) }
+            checkNotNull(context.startService(intent)) { "无法停止 VPN 服务" }
         }
     }
 }

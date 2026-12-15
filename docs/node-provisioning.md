@@ -91,7 +91,16 @@ $pipe = "\\.\pipe\bee-member-$($identity.node)"
 
 Android 节点使用签名的 `governance.snap` 建立只读治理视图，并通过内存中的 IPAM 仲裁静态地址；成员权限、ACL 和地址校验仍由数据面执行。Android 不在线同步治理状态，也不接收动态地址声明。快照仅反映签发时的状态：管理员后续更改成员或策略后，需要运行 `bee network member refresh` 并重新向设备导入刷新后的成员材料。首次导入只验证快照的签名与网络上下文，不能证明它是最新版本，也不能防止首次导入旧快照。
 
-Android 的 `node.toml` 需要 `[management]` 中的 `snapshot_file`、`root`、`epoch` 和 `realm`；治理根必须是本机配置的受信 Authority。快照文件必须由应用 UID 所有，仅允许该 UID 访问。Android 的 VpnService 数据面尚未接入，当前不能通过它交付 IP 包。
+Android 的 `node.toml` 需要 `[management]` 中的 `snapshot_file`、`root`、`epoch` 和 `realm`。治理根必须是本机配置的受信 Authority。快照文件必须由应用 UID 所有，仅允许该 UID 访问。
+
+启动前需要在应用私有的 `files` 目录准备 `node.toml` 和 `tunnel.conf`。前者指向身份、票据和治理快照，后者配置 Android VPN。下面的示例假设治理已为本机分配 `10.82.0.2`，对端位于 `10.82.0.0/24`。按实际授权替换地址和路由。
+
+```ini
+address=10.82.0.2/32
+route=10.82.0.0/24
+```
+
+Apiary 的「启动 VPN」只启动已配置的成员。授权后，`VpnService` 建立 MTU 为 1280 的 TUN 并交给节点。Apiary 自身流量绕过 VPN。界面显示本机隧道状态，跨设备连通性需用其他应用验证。
 
 ## 签发、更新与撤销票据
 

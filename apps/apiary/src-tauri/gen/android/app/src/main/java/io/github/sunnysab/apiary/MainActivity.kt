@@ -201,7 +201,7 @@ class MainActivity : ComponentActivity() {
 
     /** 把事件推给页面；页面尚未定义订阅者时静默丢弃。 */
     private fun deliver(type: String, payload: String) {
-        val script = "window.__apiaryDispatch && window.__apiaryDispatch(${quote(type)}, $payload);"
+        val script = "window.__apiaryDispatch && window.__apiaryDispatch(${quote(type)}, ${quote(payload)});"
         runCatching { webView.evaluateJavascript(script, null) }
     }
 
@@ -242,8 +242,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startTunnelNow() {
-        BeeVpnService.start(this)
-        refreshState()
+        runCatching { BeeVpnService.start(this) }.onFailure {
+            vpnState = """{"state":"failed","message":"无法启动 VPN 服务，请重新尝试"}"""
+            deliver("vpn.state", vpnState)
+        }
     }
 
     /** 读取最近状态：优先读服务落盘的文件，再退回本次会话的内存值。 */
@@ -403,6 +405,7 @@ class MainActivity : ComponentActivity() {
                   };
                 }
               };
+              window.dispatchEvent(new Event("apiary-ready"));
             })();
         """.trimIndent()
 

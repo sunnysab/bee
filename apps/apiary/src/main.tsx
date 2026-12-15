@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { RouterProvider } from '@tanstack/react-router'
 import { router } from './router'
+import { AndroidVpn } from './shell/AndroidVpn'
 import { applyTheme, useTheme } from './state/theme'
 import { useConnection } from './state/connection'
 import { queryClient } from './state/queryClient'
@@ -21,7 +22,7 @@ if (!container) throw new Error('缺少 #root 挂载点')
 createRoot(container).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <AppRouter />
+      {'AndroidApiary' in window ? <AndroidVpn /> : <AppRouter />}
     </QueryClientProvider>
   </StrictMode>,
 )

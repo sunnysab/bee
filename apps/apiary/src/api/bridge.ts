@@ -85,9 +85,17 @@ export interface ApiaryBridge {
   subscribe?: (listener: (event: BridgeEvent) => void) => () => void
 }
 
+export interface AndroidBridge extends ApiaryBridge {
+  android: true
+  vpnState: () => Promise<{ state: string; message: string }>
+  start: () => Promise<boolean>
+  stop: () => Promise<boolean>
+  subscribe: (listener: (event: BridgeEvent) => void) => () => void
+}
+
 declare global {
   interface Window {
-    __apiary?: ApiaryBridge
+    __apiary?: ApiaryBridge | AndroidBridge
   }
 }
 
