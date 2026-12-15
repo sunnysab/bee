@@ -371,6 +371,7 @@ pub(super) struct NeighborTransports {
     bound_addrs: Vec<Option<(u64, SocketAddr)>>,
     /// 每个真实 UDP socket 是否已成功启用禁止分片的探测配置。
     pub(super) pmtu_socket_ready: Vec<Option<u64>>,
+    link_limits: Vec<Option<u16>>,
     pub(super) tcp: BTreeMap<(usize, SocketAddr), tcp::Edge>,
     pub(super) tcp_only: bool,
     pub(super) require_hop_auth: bool,
@@ -420,6 +421,7 @@ impl NeighborTransports {
                 .iter()
                 .map(|s| s.local_addr().ok().map(|addr| (s.generation(), addr)))
                 .collect(),
+            link_limits: vec![None; sockets.len()],
             sockets,
             pmtu_socket_ready,
             tcp: BTreeMap::new(),
@@ -448,6 +450,38 @@ impl NeighborTransports {
         match self.bound_addrs.get(index) {
             Some(Some((generation, addr))) if *generation == socket.generation() => Ok(*addr),
             _ => Ok(socket.local_addr()?),
+        }
+    }
+
+    pub(super) fn link_limit(&self, socket: usize) -> u16 {
+        self.link_limits
+            .get(socket)
+            .copied()
+            .flatten()
+            .unwrap_or(bee_wire::DATA_FRAME_MAX as u16)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn refresh_link_limits(
+        &mut self,
+        interfaces: &crate::bind::Interfaces,
+        binds: &[SocketAddr],
+        names: &[Option<String>],
+    ) {
+        for (socket, (previous, (&bind, name))) in self
+            .link_limits
+            .iter_mut()
+            .zip(binds.iter().zip(names))
+            .enumerate()
+        {
+            let limit = crate::bind::udp_frame_limit(interfaces, bind, name.as_deref());
+            if *previous != limit {
+                *previous = limit;
+                self.pmtud
+                    .retain(|(_, endpoint), _| endpoint.socket != socket);
+                self.peering_mtu
+                    .retain(|key, _| key.endpoint.socket != socket);
+            }
         }
     }
 
@@ -1006,6 +1040,15 @@ impl NeighborTransports {
             base
         } else {
             base.min(DATA_FRAME_MIN)
+        };
+        let base = if endpoint.tcp {
+            base
+        } else {
+            let limit = usize::from(self.link_limit(endpoint.socket));
+            if limit < DATA_FRAME_MIN {
+                return Err(Error::Invalid("MTU_TOO_SMALL"));
+            }
+            base.min(limit)
         };
         match self.observed_udp_limit(peer, endpoint, now, epochs) {
             Some(limit) if limit < DATA_FRAME_MIN => Err(Error::Invalid("MTU_TOO_SMALL")),

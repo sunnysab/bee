@@ -64,6 +64,10 @@ impl Node {
     }
 
     pub(super) fn peering_budget(&self, key: PmtuKey, ceiling: u16, now: u64) -> Result<usize> {
+        let ceiling = ceiling.min(self.transports.link_limit(key.endpoint.socket));
+        if ceiling < FRAME_BUDGET {
+            return Err(Error::Invalid("MTU_TOO_SMALL"));
+        }
         let Some(state) = self
             .transports
             .peering_mtu
@@ -121,6 +125,7 @@ impl Node {
                 else if ceiling <= FRAME_BUDGET {"disabled/capability"}
                 else {state.map_or("base", |s| s.phase.name())},
             "peer_max_bytes": ceiling,
+            "local_max_bytes": self.transports.link_limit(endpoint.socket),
             "frame_budget": self.peering_budget(key, ceiling, now).ok(),
             "confirmed_frame_bytes": confirmed.map(|(size, _)| size),
             "valid_for_ms": confirmed.map(|(_, until)| until - now),
@@ -175,6 +180,7 @@ impl Node {
             .peering_mtu
             .retain(|key, _| active.contains_key(key));
         for (key, (cap, send)) in active {
+            let cap = cap.min(self.transports.link_limit(key.endpoint.socket));
             let state = self
                 .transports
                 .peering_mtu

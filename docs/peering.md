@@ -218,7 +218,9 @@ Linux 自动续签链路支持同一代内提高版本并延长到期时间。�
 
 探测使用当前端点、socket 代次和逐跳密钥。换钥、换端点或确认过期后，发送端重新确认可用帧长。Linux 接收可归属到该路径的报文过大反馈时会下调上限。触发反馈的业务包可能丢失，Bee 不自动重发。双方出口独立探测，一个方向能发大帧不代表反向也能。
 
-在网关运行 `bee member show`，查看 `peering pmtu` 的 `budget`（当前发送帧预算）、`peer_max`（对端声明）、`confirmed`（已确认大小）和 `cap`（观测到的上限）。单位是 UDP 载荷字节，包含 Bee 帧头和认证标签。预算低于协议下限时显示 `unusable`。用 `bee member status --json` 查看 `peering.mappings[].pmtu`，用同一映射的 `traffic` 核对实际分片和重组计数。
+Linux 成员服务会在刷新绑定网卡时核对每个 UDP 出口的 MTU。检测到变化即清除该出口的旧确认，按新上限重新探测。在刷新之前或中间链路发生变化时，首个超限报文仍可能丢失。
+
+在网关运行 `bee member show`，查看 `peering pmtu` 的 `budget`（当前发送帧预算）、`local_max`（本机出口上限，未知时取协议上限）、`peer_max`（对端声明）、`confirmed`（已确认大小）和 `cap`（观测到的上限）。单位是 UDP 载荷字节，包含 Bee 帧头和认证标签。预算低于协议下限时显示 `unusable`。用 `bee member status --json` 查看 `peering.mappings[].pmtu`，用同一映射的 `traffic` 核对实际分片和重组计数。
 
 ## 限制
 

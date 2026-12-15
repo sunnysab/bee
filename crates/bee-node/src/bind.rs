@@ -126,6 +126,29 @@ pub(crate) fn select(
     Ok(result)
 }
 
+/// 每个绑定分别限制 UDP 出口。只收紧预算，链路增大仍需重新探测。
+pub(crate) fn udp_frame_limit(
+    interfaces: &[InterfaceInfo],
+    bind: SocketAddr,
+    name: Option<&str>,
+) -> Option<u16> {
+    let ip = bind.ip();
+    if ip.is_unspecified() {
+        return None;
+    }
+    interfaces
+        .iter()
+        .filter(|link| name.is_none_or(|name| name == link.name) && permitted(link))
+        .filter(|link| {
+            link.addresses
+                .iter()
+                .any(|addr| addr.ip == ip && usable(addr))
+        })
+        .filter_map(|link| link.mtu.filter(|&mtu| mtu != 0))
+        .min()
+        .map(|mtu| bee_core::packetizer::udp_payload_limit(mtu as usize, ip.is_ipv6()) as u16)
+}
+
 /// 以实际许可的绑定地址计算成员 TUN 的内层 MTU。
 /// 无法确定出口或链路 MTU 时返回 None，由调用方采用保守值。
 pub(crate) fn member_tun_mtu(
@@ -415,6 +438,12 @@ mod tests {
         let v6 = ["[fd00::1]:51830".parse().unwrap()];
         let named = [Some("eth0".to_owned())];
         let literal = [None];
+        assert_eq!(
+            udp_frame_limit(&interfaces, v4[0], Some("eth0")),
+            Some(1472)
+        );
+        assert_eq!(udp_frame_limit(&interfaces, v6[0], None), Some(1452));
+        assert_eq!(udp_frame_limit(&interfaces, v4[0], Some("eth1")), None);
         let v4_mtu = member_tun_mtu(&interfaces, &v4, &named, "bee0").unwrap();
         let v6_mtu = member_tun_mtu(&interfaces, &v6, &named, "bee0").unwrap();
         assert_eq!(

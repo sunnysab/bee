@@ -1939,6 +1939,9 @@ async fn serve_config(
             if now >= next_bind_refresh && (host_mode || bind_interfaces.iter().any(Option::is_some)) {
                 next_bind_refresh = now.saturating_add(1_000);
                 let current = crate::bind::discover();
+                if let Ok(interfaces) = &current {
+                    node.transports.refresh_link_limits(interfaces, &binds, &bind_interfaces);
+                }
                 if bind_interfaces.iter().any(Option::is_some) {
                     let stale = current.as_ref().map_or(true, |current| {
                         binds.iter().zip(&bind_interfaces).any(|(address, interface)| {

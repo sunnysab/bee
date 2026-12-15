@@ -35,7 +35,8 @@ impl Node {
                 bee_core::packetizer::udp_payload_limit(*mtu, key.endpoint.address.is_ipv6())
             })
             .unwrap_or(bee_wire::DATA_FRAME_MAX);
-        let hard = usize::from(peer_max).min(local) as u16;
+        let hard = (usize::from(peer_max).min(local) as u16)
+            .min(self.transports.link_limit(key.endpoint.socket));
         let cap = self
             .observed_udp_limit(key.peer, key.endpoint, now)
             .unwrap_or(usize::from(hard))

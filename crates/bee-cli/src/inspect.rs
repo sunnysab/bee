@@ -1016,12 +1016,13 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
             if let Some(mtu) = mapping.get("pmtu").filter(|value| value.is_object()) {
                 writeln!(
                     out,
-                    "    peering pmtu: {} state={} budget={} peer_max={} confirmed={} cap={} probe={}",
+                    "    peering pmtu: {} state={} budget={} local_max={} peer_max={} confirmed={} cap={} probe={}",
                     text(mtu, "family", BAD)?,
                     text(mtu, "state", BAD)?,
                     mtu["frame_budget"]
                         .as_u64()
                         .map_or_else(|| "unusable".into(), |n| n.to_string()),
+                    number(mtu, "local_max_bytes", BAD)?,
                     number(mtu, "peer_max_bytes", BAD)?,
                     sample(mtu["confirmed_frame_bytes"].as_u64()),
                     sample(mtu["observed_cap_bytes"].as_u64()),
