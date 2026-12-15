@@ -79,9 +79,14 @@ fn run(mut args: &[String]) -> ExitCode {
             }
         }
     };
+    let config = if config.is_dir() {
+        onboarding::checked_directory(config).map(|directory| directory.join("member.toml"))
+    } else {
+        Ok(config.to_owned())
+    };
     result(
         "MEMBER_FAILED",
-        runtime::run(config, policy, mode.unwrap_or_default()),
+        config.and_then(|path| runtime::run(&path, policy, mode.unwrap_or_default())),
     )
 }
 

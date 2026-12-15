@@ -10,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 #[cfg(target_os = "linux")]
-use std::{io::ErrorKind, os::unix::ffi::OsStrExt};
+use std::{io::ErrorKind, net::SocketAddr, os::unix::ffi::OsStrExt};
 /// 由 `packaging/systemd/bee.service` 的 `RuntimeDirectory=bee/home` 提供的固定路径。
 #[cfg(target_os = "linux")]
 pub(crate) const CONTROL_SOCKET: &str = "/run/bee/home/member.sock";
@@ -86,6 +86,48 @@ pub(crate) fn ticket_file(path: &Path) -> Result<Ticket> {
     }
     Ticket::decode(&bytes)
 }
+#[cfg(target_os = "linux")]
+/// 只接受字面地址：单播、非 unspecified、端口非零。
+pub(crate) fn unicast(
+    address: SocketAddr,
+    loopback_only: bool,
+) -> std::result::Result<SocketAddr, ()> {
+    if !bee_core::transport::is_unicast_target(address)
+        || (loopback_only && !address.ip().is_loopback())
+    {
+        return Err(());
+    }
+    Ok(address)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq)]
+pub(crate) enum BindEntry<'a> {
+    Address(SocketAddr),
+    Interface(&'a str),
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_entry(
+    text: &str,
+    loopback_only: bool,
+) -> std::result::Result<BindEntry<'_>, ()> {
+    if let Ok(socket) = text.parse::<SocketAddr>() {
+        return unicast(socket, loopback_only).map(BindEntry::Address);
+    }
+    let (name, port) = text.rsplit_once(':').ok_or(())?;
+    if loopback_only
+        || !(1..=15).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        || !port.parse::<u16>().is_ok_and(|port| port != 0)
+    {
+        return Err(());
+    }
+    Ok(BindEntry::Interface(text))
+}
+
 /// 检查并规范化调用方给出的目录：必须是当前 euid 所有的 0700 普通目录，不是符号链接。
 pub(crate) fn checked_directory(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {

@@ -13,7 +13,60 @@ cargo build -p bee-cli --release --locked
 target/release/bee --help
 ```
 
-[双成员快速开始](docs/two-member-quickstart.md)在本机创建两个 userspace 成员并检查连接，不需要 TUN 权限。两台 Linux 主机的业务通信见[部署指南](docs/deployment.md)。成员在前台运行，默认使用 host 模式；不需要内核接口时用 `bee member run --mode userspace <member.toml>`。停止使用本地控制 socket 或 SIGINT、SIGTERM。
+### 用成员包加入并启动
+
+在 Linux 上用普通用户操作。假设当前目录下的 `device` 归当前用户所有，权限为 `0700`，已有本机生成的 `identity`，管理员为该身份签发的成员包放在 `package`。没有成员包时，可以直接试用下方的本机双成员示例。
+
+下面的命令在本机回环地址上试运行单个成员，不需要 TUN 权限。请确保 UDP 端口 51820 可用。
+
+```bash
+set -euo pipefail
+BEE="$PWD/target/release/bee"
+DEVICE="$PWD/device"
+"$BEE" member join --package "$PWD/package" --bind 127.0.0.1:51820 --local-socket "$DEVICE"
+"$BEE" member run --mode userspace "$DEVICE"
+```
+
+入网成功后，输出的 `member_config` 是配置文件的实际路径。成员包入网不会覆盖已有配置、票据或状态目录。启动时传入成员目录的绝对路径只读取其中的 `member.toml`。用 `--config-output` 自定义位置时，启动直接传配置文件路径。再次启动只需执行 `member run`。
+
+成员在前台运行，按 Ctrl+C 停止。另开终端在仓库根目录执行 `target/release/bee member status --socket "$PWD/device/member.sock" --json` 查看状态。`--local-socket` 把控制套接字放在成员目录，省略时使用 `/run/bee/home/member.sock`。省略 `--mode` 会使用需要 TUN 权限的 host 模式。
+
+### 本机双成员互连
+
+在 Linux 上从仓库根目录执行，需要上面构建的 `bee`、Bash、Python 3 和空闲的 UDP 端口 51820、51821。示例在私有临时目录中创建管理员私钥、成员私钥和永久证书，仅供本机试用。添加对端后刷新本机成员包，让双方都拿到完整的治理状态。
+
+```bash
+set -euo pipefail
+BEE="$PWD/target/release/bee"
+mkdir -p .tmp
+LAB=$(mktemp -d "$PWD/.tmp/bee.XXXXXX")
+mkdir -m 700 "$LAB/local" "$LAB/peer"
+"$BEE" network create --name demo --cidr 10.95.0.0/24 "$LAB/net"
+for member in local peer; do
+  public=$("$BEE" identity create "$LAB/$member/identity" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public"])')
+  "$BEE" network member add --network "$LAB/net" --public "$public" --out "$LAB/$member-package"
+done
+local_key=$("$BEE" identity show "$LAB/local/identity" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public"])')
+"$BEE" network member refresh --network "$LAB/net" --public "$local_key" --out "$LAB/refreshed"
+"$BEE" member join --package "$LAB/refreshed" --bind 127.0.0.1:51820 \
+  --bootstrap "$LAB/peer/member.tckt" 127.0.0.1:51821 --local-socket "$LAB/local"
+"$BEE" member join --package "$LAB/peer-package" --bind 127.0.0.1:51821 \
+  --bootstrap "$LAB/local/member.tckt" 127.0.0.1:51820 --local-socket "$LAB/peer"
+"$BEE" member run --mode userspace "$LAB/local" >"$LAB/local/log" 2>&1 & local_pid=$!
+"$BEE" member run --mode userspace "$LAB/peer" >"$LAB/peer/log" 2>&1 & peer_pid=$!
+```
+
+等两个成员启动后，在同一终端查看对端路径并停止进程。若启动失败，查看各自目录中的 `log`。
+
+```bash
+"$BEE" member show --socket "$LAB/local/member.sock"
+"$BEE" member show --socket "$LAB/peer/member.sock"
+"$BEE" member stop --socket "$LAB/local/member.sock"
+"$BEE" member stop --socket "$LAB/peer/member.sock"
+wait "$local_pid" "$peer_pid"
+```
+
+userspace 模式不投送业务 IP 流量。两台 Linux 主机的业务通信见[部署指南](docs/deployment.md)。
 
 ## 命令与文档
 

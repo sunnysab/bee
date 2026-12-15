@@ -17,7 +17,7 @@ pub use verify::{VerifiedPackage, verify_package};
 use crate::onboarding_common::hex;
 #[cfg(target_os = "linux")]
 use crate::onboarding_common::{
-    CONTROL_SOCKET, checked_config_output, checked_directory, path_text,
+    CONTROL_SOCKET, bind_entry, checked_config_output, checked_directory, path_text,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bee_core::{Error, Result};
@@ -80,10 +80,21 @@ pub struct JoinedMember {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn join(
+/// 成员设备上的监听地址、引导对端和控制套接字位置。
+#[derive(Default)]
+pub struct JoinSettings<'a> {
+    pub bind: Option<&'a str>,
+    pub bootstrap: Option<(&'a Path, std::net::SocketAddr)>,
+    pub local_socket: bool,
+}
+
+#[cfg(target_os = "linux")]
+/// 在发布配置前写入设备本地设置。
+pub fn join_package_with_settings(
     package: &Path,
     directory: &Path,
     output: Option<&Path>,
+    settings: JoinSettings<'_>,
 ) -> Result<JoinedMember> {
     let directory = checked_directory(directory)?;
     let identity_path = directory.join("identity");
@@ -123,7 +134,40 @@ pub(crate) fn join(
     doc["roots"] = toml_edit::value(roots);
     doc["ticket_file"] = toml_edit::value(path_text(&ticket_path));
     doc["state_dir"] = toml_edit::value(path_text(&state_path));
-    doc["control_socket"] = toml_edit::value(CONTROL_SOCKET);
+    let socket = if settings.local_socket {
+        let path = directory.join("member.sock");
+        if path == config_path || fs::symlink_metadata(&path).is_ok() {
+            return Err(Error::Invalid("JOIN_CONTROL_SOCKET"));
+        }
+        std::os::unix::net::SocketAddr::from_pathname(&path)
+            .map_err(|_| Error::Invalid("JOIN_CONTROL_SOCKET"))?;
+        path_text(&path)
+    } else {
+        CONTROL_SOCKET.to_owned()
+    };
+    doc["control_socket"] = toml_edit::value(socket);
+    if let Some(bind) = settings.bind {
+        bind_entry(bind, false).map_err(|_| Error::Invalid("JOIN_BIND_ADDRESS"))?;
+        let mut addresses = toml_edit::Array::new();
+        addresses.push(bind);
+        doc["bind"] = toml_edit::value(addresses);
+    }
+    if let Some((ticket, endpoint)) = settings.bootstrap {
+        if !ticket.is_absolute() {
+            return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
+        }
+        if !bee_core::transport::is_unicast_target(endpoint) {
+            return Err(Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"));
+        }
+        let mut peer = toml_edit::InlineTable::new();
+        peer.insert("ticket_file", path_text(ticket).into());
+        let mut endpoints = toml_edit::Array::new();
+        endpoints.push(endpoint.to_string());
+        peer.insert("endpoints", endpoints.into());
+        let mut peers = toml_edit::Array::new();
+        peers.push(peer);
+        doc["bootstraps"] = toml_edit::value(peers);
+    }
     doc["management"]["state_file"] =
         toml_edit::value(path_text(&state_path.join("management.state")));
     doc["management"]["root"] = toml_edit::value(hex(&root));
@@ -131,6 +175,10 @@ pub(crate) fn join(
         toml_edit::value(i64::try_from(epoch).map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?);
     doc["management"]["realm"] = toml_edit::value(hex(&realm));
     doc["management"]["initialize"] = toml_edit::value(false);
+    let config = doc.to_string();
+    if config.len() > crate::onboarding_common::MAX_MEMBER_CONFIG {
+        return Err(Error::Invalid("JOIN_CONFIG_INVALID"));
+    }
     let stage = directory.join(format!(".bee-join-{}", hex(&bee_core::random::<16>()?)));
     DirBuilder::new().mode(0o700).create(&stage)?;
     let result: Result<()> = (|| {
@@ -150,7 +198,7 @@ pub(crate) fn join(
         bee_node::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
         let published = (|| {
             write_new(&ticket_path, &cert.encode()?)?;
-            if let Err(error) = write_new(&config_path, doc.to_string().as_bytes()) {
+            if let Err(error) = write_new(&config_path, config.as_bytes()) {
                 let _ = fs::remove_file(&ticket_path);
                 return Err(error);
             }

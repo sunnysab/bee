@@ -15,11 +15,11 @@ use bee_core::{
 #[cfg(feature = "connectivity")]
 use bee_node::connectivity::{DiscoverySecret, DiscoverySeeds};
 use bee_node::identity;
-pub(crate) use common::wall;
 use common::{
-    CONTROL_SOCKET, MAX_MEMBER_CONFIG, checked_config_output, checked_directory, decode, hex,
-    path_text, protected, ticket_file,
+    BindEntry, CONTROL_SOCKET, MAX_MEMBER_CONFIG, bind_entry, checked_config_output, decode, hex,
+    path_text, protected, ticket_file, unicast,
 };
+pub(crate) use common::{checked_directory, wall};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -111,37 +111,6 @@ pub(crate) struct Profile {
     dht_bootstrap: Vec<String>,
     /// 旧版文档里已被忽略的 `"scope"` 标签，`load` 用它决定是否在 stderr 提示一次。
     ignored_scope: Option<&'static str>,
-}
-
-/// 只接受字面地址：单播、非 unspecified、端口非零。
-fn unicast(address: SocketAddr, loopback_only: bool) -> std::result::Result<SocketAddr, ()> {
-    if !is_unicast_target(address) || (loopback_only && !address.ip().is_loopback()) {
-        return Err(());
-    }
-    Ok(address)
-}
-
-#[derive(PartialEq, Eq)]
-enum BindEntry<'a> {
-    Address(SocketAddr),
-    Interface(&'a str),
-}
-
-fn bind_entry(text: &str, loopback_only: bool) -> std::result::Result<BindEntry<'_>, ()> {
-    if let Ok(socket) = text.parse::<SocketAddr>() {
-        return unicast(socket, loopback_only).map(BindEntry::Address);
-    }
-    let (name, port) = text.rsplit_once(':').ok_or(())?;
-    if loopback_only
-        || !(1..=15).contains(&name.len())
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-        || !port.parse::<u16>().is_ok_and(|port| port != 0)
-    {
-        return Err(());
-    }
-    Ok(BindEntry::Interface(text))
 }
 
 pub(crate) fn bind_addresses<'a>(

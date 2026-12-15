@@ -354,7 +354,11 @@ fn an_invalid_policy_file_fails_while_loading_it() {
             let output = bounded_bee(&["member", "run", "--mode", mode])
                 .arg("--policy")
                 .arg(policy)
-                .arg(&member)
+                .arg(if mode == "userspace" {
+                    &directory
+                } else {
+                    &member
+                })
                 .output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(1), "{mode}: {policy:?}");
