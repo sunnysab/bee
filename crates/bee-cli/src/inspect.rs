@@ -987,6 +987,25 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
                 out,
                 "  peering: {context} role={role} gateway={gateway} handshake={handshake}"
             )?;
+            if let Some(declaration) = mapping.get("declaration") {
+                let auto = flag(declaration, "auto_renew", BAD)?;
+                write!(
+                    out,
+                    "    peering declaration: phase={} auto_renew={} local_expires={} remote_expires={}",
+                    text(declaration, "phase", BAD)?,
+                    yes_no(auto),
+                    number(declaration, "local_expires", BAD)?,
+                    number(declaration, "remote_expires", BAD)?,
+                )?;
+                if auto {
+                    write!(
+                        out,
+                        " local_declaration_expires={}",
+                        number(declaration, "local_declaration_expires", BAD)?
+                    )?;
+                }
+                writeln!(out)?;
+            }
             if let Some(transit) = mapping.get("transit") {
                 writeln!(
                     out,

@@ -264,6 +264,7 @@ impl DynamicLink {
             "phase": phase, "previous_until": window.map(|w| w.until),
             "remote_version": self.trust.expected.version,
             "remote_expires": self.trust.declaration.expires,
+            "auto_renew": self.renewal.is_some(),
             "local_version": self.local_grant.version,
             "local_declaration_expires": self.renewal.as_ref().map(|r| r.declaration_expires()),
             "local_sequence": self.local_grant.sequence,

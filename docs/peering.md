@@ -299,7 +299,9 @@ Linux 成员服务保留初始许可文件，另将续签结果写入成员状�
 
 Linux 自动续签链路支持同一代内提高版本并延长到期时间。双方网络、方向、治理根、受众、主体、凭据签发者、网关和地址范围保持一致。成员沿用 TOML 中的文件路径，无需发送 SIGHUP。更换信任根、签发者、路由或文件路径需要重新配置并重启。撤销、缩权、跨代更新没有旧批准宽限期。
 
-操作前确认各成员和签发服务已经运行支持轮换的程序，`bee member status --json` 中每条自动续签映射都有 `declaration`。确认旧凭据刚续签，治理同步正常。启动凭据所在目录须归服务账户所有、可写且组和其他用户无写权限。使用同目录临时文件和 `mv -T` 发布，保持文件属主和 `0600` 权限。轮换中避免重启；按以下顺序分别处理两个网络：
+运行 `bee member show` 或查看 `bee member status --json` 的 `peering.mappings[].declaration`。动态链路在首次握手前就会报告本网成员凭据到期时间 `local_expires` 和对端声明到期时间 `remote_expires`，均为 Unix 秒数。手动更新凭据时，`auto_renew` 为 `false`，`local_declaration_expires` 为 `null`。这些期限描述当前加载的材料，不能证明跨网会话已经建立。
+
+操作前确认各成员和签发服务已经运行支持轮换的程序，目标映射的 `auto_renew` 为 `true`，并核对本网声明到期时间 `local_declaration_expires`。确认旧凭据刚续签，治理同步正常。启动凭据所在目录须归服务账户所有、可写且组和其他用户无写权限。使用同目录临时文件和 `mv -T` 发布，保持文件属主和 `0600` 权限。轮换中避免重启；按以下顺序分别处理两个网络：
 
 1. 将当前导入、导出观察文件分别复制到仅服务账户可读写的候选目录。按上文对新声明执行 `peering observation`，`--out` 指向候选观察文件，保留原水位。使用 `peering expectation` 为每条映射生成新版预期，仅改变版本和声明摘要。
 2. 先处理双方导入。将对端新声明和新版预期发布到各接收成员的 `declaration_file`、`expectation_file`，仍保留原 `observations_file`。在每侧治理服务上用候选文件和原 `expected_op` 执行 `peering approve`。等待成员治理头同步，确认 `declaration.phase` 为 `pending`。

@@ -724,12 +724,34 @@ fn inspect(options: &Options) -> Report {
                         );
                         continue;
                     }
-                    for field in ["local_declaration_expires", "remote_expires"] {
-                        match mapping["declaration"][field].as_u64() {
+                    let declaration = &mapping["declaration"];
+                    for (field, label, advice) in [
+                        (
+                            "local_expires",
+                            "本网成员凭据",
+                            "核对续签服务或更新 grant_file",
+                        ),
+                        (
+                            "remote_expires",
+                            "对端导出声明",
+                            "核对对端声明版本和治理批准",
+                        ),
+                        (
+                            "local_declaration_expires",
+                            "本网导出声明",
+                            "核对 renewal 中的声明和治理批准",
+                        ),
+                    ] {
+                        if field == "local_declaration_expires"
+                            && declaration["auto_renew"] == false
+                        {
+                            continue;
+                        }
+                        match declaration[field].as_u64() {
                             Some(expires) if expires <= now => report.add(
                                 "peering",
                                 Level::Error,
-                                format!("{context} {field} 已过期 ({expires})"),
+                                format!("{context} {label} 已过期 ({field}={expires})。{advice}"),
                             ),
                             None => report.add(
                                 "peering",

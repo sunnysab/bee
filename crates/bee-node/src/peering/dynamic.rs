@@ -3797,7 +3797,17 @@ mod tests {
         let (mut a, mut b, context) = pending_pair(dir.path());
         for node in [&a, &b] {
             assert!(node.peering_routes().is_empty());
-            assert_eq!(mapping(node, 1)["handshake"], "handshaking");
+            let entry = mapping(node, 1);
+            assert_eq!(entry["handshake"], "handshaking");
+            let declaration = &entry["declaration"];
+            let link = only_link(node);
+            assert_eq!(declaration["auto_renew"], false);
+            assert!(declaration["local_declaration_expires"].is_null());
+            assert_eq!(declaration["local_expires"], link.local_grant.expires);
+            assert_eq!(
+                declaration["remote_expires"],
+                link.trust.declaration.expires
+            );
         }
         finish_handshake(&mut a, &mut b, 2);
         a.send_peering_ip(context, &packet(20), WALL, 3).unwrap();
