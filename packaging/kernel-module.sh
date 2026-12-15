@@ -8,6 +8,16 @@ if [[ $# != 2 || ! $1 =~ ^(source|arch|deb|arch-dkms|deb-dkms)$ ]]; then
     exit 2
 fi
 format=$1
+if [[ -v BEE_MODULE_SIGN_KEY || -v BEE_MODULE_SIGN_CERT ]]; then
+    if [[ $format != arch && $format != deb ]]; then
+        echo '模块签名参数仅适用于预编译包，DKMS 请在客体内配置签名' >&2
+        exit 2
+    fi
+    if [[ ${BEE_MODULE_SIGN_KEY:-} != /* || ${BEE_MODULE_SIGN_CERT:-} != /* ]]; then
+        echo '请同时指定模块签名私钥和证书的绝对路径' >&2
+        exit 2
+    fi
+fi
 mkdir -- "$2"
 out=$(realpath -- "$2")
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -68,15 +78,30 @@ if [[ ! $release =~ ^[a-z0-9][a-z0-9.+-]*$ ]]; then
     echo "软件包不支持此内核版本名：$release" >&2
     exit 1
 fi
+config=$kdir/include/config/auto.conf
+if [[ ! -r $config ]]; then
+    echo "无法读取目标内核配置：$config" >&2
+    exit 1
+fi
+if [[ -v BEE_MODULE_SIGN_KEY ]]; then
+    if ! grep -qx 'CONFIG_MODULE_SIG=y' "$config" || [[ ! -x $kdir/scripts/sign-file ]]; then
+        echo '签名需要目标内核启用 CONFIG_MODULE_SIG 并提供可执行的 scripts/sign-file' >&2
+        exit 1
+    fi
+elif grep -qx 'CONFIG_MODULE_SIG_FORCE=y' "$config"; then
+    echo '目标内核强制模块签名，请设置 BEE_MODULE_SIGN_KEY 和 BEE_MODULE_SIGN_CERT' >&2
+    exit 1
+fi
 make -C "$out/build/kernel-dco" KDIR="$kdir" W=1 \
     KCFLAGS="${KCFLAGS:-} -ffile-prefix-map=$out/build=." \
     KRUSTFLAGS="${KRUSTFLAGS:-} --remap-path-prefix=$out/build=."
 module=$out/build/kernel-dco/bee_dco.ko
-if [[ -n ${BEE_MODULE_SIGN_KEY:-} || -n ${BEE_MODULE_SIGN_CERT:-} ]]; then
-    : "${BEE_MODULE_SIGN_KEY:?请指定模块签名私钥}"
-    : "${BEE_MODULE_SIGN_CERT:?请指定模块签名证书}"
+if [[ -v BEE_MODULE_SIGN_KEY ]]; then
     "$kdir/scripts/sign-file" sha256 "$BEE_MODULE_SIGN_KEY" "$BEE_MODULE_SIGN_CERT" "$module"
-    [[ $(modinfo -F sig_hashalgo "$module") == sha256 ]] || exit 1
+    if [[ $(modinfo -F sig_id "$module") != 'PKCS#7' || $(modinfo -F sig_hashalgo "$module") != sha256 ]]; then
+        echo '无法从模块读取 PKCS#7 / SHA-256 签名信息' >&2
+        exit 1
+    fi
 fi
 vermagic=$(modinfo -F vermagic "$module")
 [[ ${vermagic%% *} == "$release" ]] || { echo '模块与目标内核版本不一致' >&2; exit 1; }

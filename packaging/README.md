@@ -48,9 +48,40 @@ Arch 由 pacman 的 DKMS 和 depmod 钩子处理安装、升级与移除。Debia
 
 预编译脚本检查模块的 ELF 架构及 `vermagic` 中的内核版本。支持 x86_64 和 arm64，内核版本名须以小写字母或数字开头，其余字符可包含小写字母、数字、点、加号和连字符。比较两次构建时，固定源码、`SOURCE_DATE_EPOCH`、内核构建目录、工具链和构建参数，用 `cmp` 比较源码包、`build/kernel-dco/bee_dco.ko` 和发行包。Arch 的 `.BUILDINFO` 还记录绝对路径、打包者和已安装软件包，复现整个包须固定这些输入。遇到 Rust 元数据不兼容时，使用构建目标内核时的同发行版编译器和对应元数据，仅版本号相同不足以保证兼容。
 
-DKMS 模块签名由客体的 DKMS 配置决定。预编译包默认生成未签名模块。需要签名时，构建环境同时设置 `BEE_MODULE_SIGN_KEY` 和 `BEE_MODULE_SIGN_CERT`，分别指向受保护的私钥和对应的 X.509 证书，使用绝对路径。打包脚本调用目标内核的 `scripts/sign-file`，将 SHA-256 签名附加到模块后再封装。用 `modinfo -F signer "$out/deb/build/kernel-dco/bee_dco.ko"` 查看签名者。签名材料留在构建环境，目标内核须信任签名证书。模块签名和发行包签名相互独立。
+### Secure Boot 与模块签名
 
-打包流程不安装或加载模块，包内没有自动加载配置。包内容检查不能验证内核 ABI 兼容性，安装、更新模块索引和运行验证仅限自有隔离 QEMU 客体。
+打包脚本不安装或加载模块。下文的安装、签名验证、启停和移除仅限已获授权的自有隔离 QEMU 客体。先核对客体身份、启动链和目标内核。宿主、容器和网络命名空间均不能替代客体。包签名用于软件包管理器，内核另行验证模块签名。
+
+- **预编译包**默认不签名。脚本读取目标构建目录的 `include/config/auto.conf`，遇到 `CONFIG_MODULE_SIG_FORCE=y` 会拒绝无签名构建。Secure Boot、内核锁定策略或启动参数 `module.sig_enforce=1` 也可能要求签名，打包时无法据此判断客体运行策略。
+- **签名构建**仅对 `arch` 或 `deb` 命令同时设置 `BEE_MODULE_SIGN_KEY` 和 `BEE_MODULE_SIGN_CERT`，分别传入已有私钥和配套 X.509 证书的绝对路径。材料放在源码和输出目录外。目标内核须启用 `CONFIG_MODULE_SIG`，支持 SHA-256 验签。脚本在封装前调用目标内核的 `scripts/sign-file`，再检查 PKCS#7 和摘要算法。签名后不要再剥离符号或改写模块。私钥不得随包分发。
+- **DKMS** 是否在客体编译时签名取决于客体的 DKMS 配置。安装前按客体 DKMS 版本核对 `/etc/dkms/framework.conf` 中的 `mok_signing_key`、`mok_certificate` 和 `sign_file`，确保已有配对材料及目标内核的签名工具可用。部分版本在材料缺失时自动生成密钥，未确认配置时不要安装或重建。源码包不接受预编译签名参数。
+- **证书信任**取决于客体内核。Debian 使用 shim 时，可用已有的 `mokutil --sb-state` 查看固件状态，用 `mokutil --test-key` 加 DER 公钥证书路径检查 MOK 登记。还须确认内核将该证书用于模块验签。Arch 直接通过 UEFI 启动时，不能假定固件信任的启动镜像证书可用于模块验签，应核实目标内核内置信任的证书或发行版支持的导入机制。包不会登记证书或更改启动策略。
+
+### 客体内安装与启停
+
+在客体内以 root 操作。安装前备齐本地依赖，DKMS 还需要与目标内核匹配的头文件（如 Arch 的 `linux-headers`、Debian 的 `linux-headers-$(uname -r)`）和上述 Rust 编译环境。先确认内核满足[编译要求](../kernel-dco/README.md#编译)。将 `pkg` 设为客体内单个本地包的绝对路径，预编译包须匹配 `uname -r`。按发行版选择一条命令。
+
+| 发行版 | 安装 | 移除 DKMS 包 | 移除当前内核的预编译包 |
+| --- | --- | --- | --- |
+| Arch | `pacman -U "$pkg"` | `pacman -R bee-dco-dkms` | `pacman -R "bee-dco-$(uname -r)"` |
+| Debian | `dpkg -i "$pkg"` | `dpkg -r bee-dco-dkms` | `dpkg -r "bee-dco-$(uname -r)"` |
+
+DKMS 包安装后用 `dkms status -m bee-dco -k "$(uname -r)"` 确认当前内核条目为 `installed`。若发行版跳过了该内核，先确认构建环境和签名配置，再用 `dkms install -m bee-dco -v 0.1.0 -k "$(uname -r)"`。两种包都要检查实际选中的模块。
+
+```bash
+set -euo pipefail
+modinfo -n bee_dco
+modinfo -F vermagic bee_dco
+modinfo -F signer bee_dco
+modinfo -F sig_key bee_dco
+modinfo -F sig_hashalgo bee_dco
+```
+
+核对路径和内核版本。要求签名时，签名信息缺失或与预期不符就停止。元数据只能说明文件携带的签名信息。确认没有旧模块驻留、没有同名网卡后，用 `modprobe bee_dco` 加载，再用 `ip link show bee0` 检查设备。若内核拒绝密钥，查看客体内核日志，核对证书信任、签名和模块完整性。只有在强制验签的目标内核上成功加载，才能确认该环境接受签名。
+
+包未配置开机加载。需要随客体启动时，可在客体专用的 `/etc/modules-load.d/bee-dco.conf` 中单独写一行 `bee_dco`。加载模块只创建设备，成员须按[自动选择数据面](../docs/member-daemon.md#自动选择数据面)以 `--mode userspace` 启动并核对 `bee member status` 的 `enabled` 和 `active`。默认 `bee.service` 使用 `--mode host`。
+
+升级、切换包或移除前，先停止使用该模块的成员和控制程序，确认绑定已释放，再执行 `modprobe -r bee_dco`，确认 `/sys/module/bee_dco` 已消失。若模块仍被占用，停止操作并检查引用，禁止强制卸载。永久停用时撤销自行添加的开机加载项，再按表移除软件包。升级后重新核对模块并加载，磁盘文件更新不会替换运行中的模块。
 
 ## 下载发布包
 
