@@ -631,6 +631,18 @@ impl Node {
         self.native_operation(|node| node.probe_all_active(wall, now))
     }
 
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn probe_first_failover(&mut self, wall: u64, now: u64) {
+        if self.last_probe.is_none() {
+            // 只提前首轮。失败后仍按启动时的常规期限重试，避免每个目标都发起一轮。
+            self.last_probe = Some(0);
+            if let Err(error) = self.probe_all(wall, now) {
+                self.stats.control_errors += 1;
+                self.record_drop(error);
+            }
+        }
+    }
+
     fn probe_all_active(&mut self, wall: u64, now: u64) -> Result<()> {
         self.check_native()?;
         let mut targets = Vec::new();
@@ -712,7 +724,7 @@ impl Node {
                 challenge.sent_at = Some(now);
             }
         }
-        self.last_probe = now;
+        self.last_probe = Some(now);
         Ok(())
     }
     #[cfg(any(test, target_os = "linux", windows))]

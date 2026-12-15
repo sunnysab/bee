@@ -867,7 +867,7 @@ impl Node {
         };
         #[cfg(not(any(target_os = "linux", windows)))]
         let probe_interval = PROBE_INTERVAL_MS;
-        if now.saturating_sub(self.last_probe) >= probe_interval {
+        if now.saturating_sub(self.last_probe.unwrap_or_default()) >= probe_interval {
             let result = self.probe_all(wall, now);
             #[cfg(any(target_os = "linux", windows))]
             if self.enrollment.is_some() && result.is_err() {

@@ -81,7 +81,9 @@ impl ReadyTransport {
 enum DirectRecovery {
     #[default]
     Initial,
-    Direct,
+    Direct {
+        started_without_relay: bool,
+    },
     Relayed,
     Confirming {
         path: PathId,
@@ -95,7 +97,7 @@ impl DirectRecovery {
         let endpoint = view.endpoint();
         match *self {
             // 冷启动时中继可能先就绪，不应推迟首次直连。
-            Self::Initial | Self::Direct => false,
+            Self::Initial | Self::Direct { .. } => false,
             Self::Confirming {
                 path,
                 endpoint: old,
@@ -1187,8 +1189,12 @@ impl Node {
         if controller.manager.mode() == ScheduleMode::Failover {
             let target = controller.targets.get_mut(&peer).expect("intent");
             if selected.next_hop == peer {
-                target.direct_recovery = DirectRecovery::Direct;
-            } else if matches!(target.direct_recovery, DirectRecovery::Direct) {
+                if !matches!(target.direct_recovery, DirectRecovery::Direct { .. }) {
+                    target.direct_recovery = DirectRecovery::Direct {
+                        started_without_relay: target.paths.iter().all(|path| path.hops.len() == 2),
+                    };
+                }
+            } else if matches!(target.direct_recovery, DirectRecovery::Direct { .. }) {
                 target.direct_recovery = DirectRecovery::Relayed;
             }
         }
@@ -1690,6 +1696,15 @@ impl Node {
         if mode != ScheduleMode::Failover {
             target.direct_recovery = DirectRecovery::Initial;
         } else if let (Some(view), Some(standby)) = (direct, relay) {
+            if matches!(
+                target.direct_recovery,
+                DirectRecovery::Direct {
+                    started_without_relay: true
+                }
+            ) && !view.endpoint().tcp
+            {
+                self.probe_first_failover(wall, now);
+            }
             // 直连探测连续重试时，先走没有同样异常的备用路径。仍按原期限撤销端点。
             let delayed = self.udp_probe_delayed(peer, view.endpoint(), now)
                 && !self.udp_probe_delayed(standby.next_hop, standby.endpoint(), now);
