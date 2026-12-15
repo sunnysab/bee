@@ -115,7 +115,7 @@ impl SessionEngine {
         self.fragmentation_enabled
     }
 
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(super) fn disable_fragmentation(&mut self) {
         self.fragmentation_enabled = false;
     }

@@ -868,6 +868,27 @@ impl State {
             .map(|slot| slot.claim.node)
     }
 
+    /// 直接从活动声明选取该地址族中最小的有效成员地址，避免为单次查询复制并排序全表。
+    pub fn member_address_at(
+        &self,
+        node: NodeId,
+        ipv6: bool,
+        governance: &management::State,
+        wall: u64,
+    ) -> Option<IpAddr> {
+        self.claims
+            .values()
+            .filter(|slot| {
+                slot.phase == Phase::Active
+                    && slot.claim.node == node
+                    && slot.claim.address.is_ipv6() == ipv6
+                    && slot.claim.kind != ClaimKind::Guest
+            })
+            .map(|slot| slot.claim.address)
+            .filter(|address| self.member_owner_at(*address, governance, wall) == Some(node))
+            .min()
+    }
+
     /// 查询活动且经当前治理授权的非 Guest 成员地址所有者。
     pub fn member_owner_at(
         &self,

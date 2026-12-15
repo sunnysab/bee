@@ -38,16 +38,7 @@ impl ManagementView {
             return None;
         }
         self.addresses
-            .active()
-            .into_iter()
-            .filter(|entry| {
-                entry.node == peer
-                    && entry.address.is_ipv6() == ipv6
-                    && entry.kind != bee_core::management::ClaimKind::Guest
-                    && self.addresses.owner_at(entry.address, &self.state, wall) == Some(peer)
-            })
-            .map(|entry| entry.address)
-            .min()
+            .member_address_at(peer, ipv6, &self.state, wall)
     }
     pub(crate) fn active(&self) -> bool {
         self.ready.load(std::sync::atomic::Ordering::Acquire)

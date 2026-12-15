@@ -1,6 +1,6 @@
 # Bee DCO 内核模块
 
-`bee_dco.ko` 是 Linux 树外实验模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 或 IPv6 UDP socket 上中继 Bee DATA，或作为一个 IPv4 对端的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
+`bee_dco.ko` 是 Linux 树外实验模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 或 IPv6 UDP socket 上中继 Bee DATA，或作为IPv4 或 IPv6 业务的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
 
 Linux 上的 `Node::bind_relay` 支持专用中继，`bee_node::dco::Binding` 提供显式控制接口。常规 `Node::bind` 和成员守护进程默认使用用户态后端。纯中继成员可通过 [`kernel_relay`](../docs/member-daemon.md#内核中继) 启用自动授权。模块限在自有隔离 QEMU 客体中使用。模块仅处理已授权的 Bee DATA，其他 UDP 负载交给用户态。
 
@@ -50,7 +50,7 @@ fn relay(
 
 直连成员可使用 `Binding::direct(socket, &trust, endpoint, data, neighbor, seconds)`。其中 `data` 和 `neighbor` 分别是已完成消息交换但未调用 `finish` 和 `finish_neighbor` 的 `bee_core::session::Handshake`。两次握手可以由不同端发起。此调用消耗两个握手，检查成员数据权限、网络、双方节点 ID、证书时间和路径字段。它使用 Linux 进程密钥环创建专用 `logon` 密钥，密钥有效期受双方证书和换钥期限限制。安装失败或绑定对象释放时请求撤销该密钥。运行环境须允许 `add_key` 和 `keyctl`。
 
-`endpoint` 的类型是 `bee_core::session::dco::DirectEndpoint`。调用方从已授权路径提供本端和对端节点 ID、内层 IPv4 地址对、已验证的远端 UDP 地址、入向和出向路径、帧预算及 TTL。该入口适用于同一成员兼任邻居与端到端对端的直连场景。结构检查不能证明路径授权；调用方仍须核对路径租约、端点归属和包策略，并在成员或路径撤销时立即解绑。需要动态包 ACL、重新绑定或分片协商时使用用户态后端。
+`endpoint` 的类型是 `bee_core::session::dco::DirectEndpoint`。调用方从已授权路径提供本端和对端节点 ID、内层 IPv4 或 IPv6 地址对、已验证的远端 UDP 地址、入向和出向路径、帧预算及 TTL。该入口适用于同一成员兼任邻居与端到端对端的直连场景。结构检查不能证明路径授权；调用方仍须核对路径租约、端点归属和包策略，并在成员或路径撤销时立即解绑。需要动态包 ACL、重新绑定或分片协商时使用用户态后端。
 
 已由独立控制程序签发专用密钥时，使用序列号绑定：
 
@@ -88,7 +88,7 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 用户态仅在收到并校验全部最终窗口后恢复处理。回复丢失或交接结果不明时，停止使用旧上下文，撤销授权并重新建路，禁止从旧窗口或空窗口继续转发。
 
-能力位 `0x80` 表示支持外层 IPv6 UDP。单次绑定使用同一地址族，IPv6 必须指定无作用域编号的单播地址，不接受地址映射、链路本地地址和通配地址。IPv6 的授权前缀为 `bee:relay6:`、`bee:update6:`、`bee:take6:` 和 `bee:endpoint6:`。将以下 IPv4 格式开头的两个 4 字节外层地址各替换为 16 字节 IPv6 地址，其余字段偏移增加 24。中继记录为 190 字节，端点记录为 364 字节。窗口记录保持 266 字节。
+能力位 `0x80` 表示支持外层 IPv6 UDP。单次绑定使用同一地址族，IPv6 必须指定无作用域编号的单播地址，不接受地址映射、链路本地地址和通配地址。IPv6 的授权前缀为 `bee:relay6:`、`bee:update6:`、`bee:take6:` 和 `bee:endpoint6:`。将以下 IPv4 格式开头的两个 4 字节外层地址各替换为 16 字节 IPv6 地址，其余字段偏移增加 24。中继记录为 190 字节，端点记录为 397 字节。窗口记录保持 266 字节。
 
 下表描述外层 IPv4，记录内整数均为网络字节序：
 
@@ -107,7 +107,7 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 ## Bee DATA 端点
 
-`FEATURES` 的 `0x04` 表示支持 `ENDPOINT_SET`（16）。先在客体中启用 `bee0` 并配置内层地址和路由。命令使用与 `RELAY_SET` 相同的 socket、租约和解绑规则，两种模式互斥。专用 `logon` 密钥描述以 `bee:endpoint:` 开头。载荷为 340 字节：前 166 字节使用中继记录格式，路径 ID 和代次表示入向路径，其后为以下网络字节序字段。
+`ENDPOINT_SET`（16）要求 `FEATURES` 的 `0x04` 与 `0x100`，后者表示支持双栈地址和分片协商。先在客体中启用 `bee0` 并配置内层地址和路由。命令使用与 `RELAY_SET` 相同的 socket、租约和解绑规则，两种模式互斥。专用 `logon` 密钥描述以 `bee:endpoint:` 开头。外层 IPv4 的载荷为 373 字节：前 166 字节使用中继记录格式，路径 ID 和代次表示入向路径，其后为以下网络字节序字段。
 
 | 偏移 | 字段 | 长度（字节） |
 | --- | --- | --- |
@@ -117,10 +117,12 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 | 254 | 本端发送方向（发起方 0，响应方 1）、发送 TTL | 1 + 1 |
 | 256 | 端到端接收、发送密钥 | 32 + 32 |
 | 320 | 出向路径 ID、出向代次 | 16 + 4 |
+| 340 | 标志，位 0 表示双方已协商分片，其余位为零 | 1 |
+| 341 | 内层本地 IPv6、远端 IPv6 | 16 + 16 |
 
 只可安装从未收发数据的全新会话。内核从序号 0 开始分配，发送上限为 `2^32` 个序号，会话从安装起最多使用 3600 秒。安装程序必须保证同一方向的密钥只安装一次；模块无法识别用不同密钥环对象重复提交的同一密钥。解绑或过期后须重新协商，禁止切回持有旧密钥的用户态会话。
 
-端点只处理完整的 `0x11` DATA 帧。内层 IPv4 地址须与授权地址对一致，`bee0` 的 MTU 应不超过帧预算减 44 字节。接收端验证 HopAuth、AEAD 和内层地址后，在同一把锁下提交逐跳和端到端窗口。成员守护进程可通过 [`kernel_endpoint`](../docs/member-daemon.md#内核端点) 自动建立直连或经中继的授权。内层 IPv6、Bee 分片重组、多对端和逐包过滤使用用户态后端。
+每条记录至少授权一对内层地址，不使用的地址族两个地址均填零。端点校验完整 IP 包的长度和地址对。未协商分片时仅接受完整的 `0x11` DATA 帧，`bee0` 的 MTU 应不超过帧预算减 44 字节。协商分片后，超过预算的报文使用 `0x12` 帧，每片分别认证，同一 IP 包一次预留连续计数器。重组仅接收通过认证和重放检查的分片，单会话最多 8 组、64 KiB，每组最多 64 片，首片开始计时 5 秒。接收端验证 HopAuth、AEAD 和内层地址后，在同一把锁下提交逐跳和端到端窗口。成员守护进程可通过 [`kernel_endpoint`](../docs/member-daemon.md#内核端点) 自动建立直连或经中继的授权。多对端和逐包过滤使用用户态后端。
 
 同一时间只能绑定初始网络命名空间中的一个 UDP socket。该 socket 必须尚未设置封装处理器或 `sk_user_data`。接管期间请勿修改 `UDP_ENCAP`、UDP GRO 和组播 loop 设置。卸载前显式解绑或等待最后一个外部文件引用释放后的自动解绑。
 
@@ -145,8 +147,8 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 | `RELAY_PACKETS`（36）、`RELAY_BYTES`（37） | 中继成功提交的包数和 DATA 字节数，含 HopAuth，不含外层 IP 和 UDP 头 |
 | `RX_PACKETS`（17）、`RX_BYTES`（18） | 端点成功交给接收队列的内层 IP 包数和字节数 |
 | `RX_UNKNOWN_LABEL`（38）、`RX_BAD_SOURCE`（29） | 标签查找失败、来源地址或端口不符 |
-| `RX_INACTIVE`（39）、`RX_AUTH_ERRORS`（40）、`RX_REPLAY`（41） | 授权无效、HopAuth 或端点解密与内层校验失败、重放窗口拒绝 |
-| `RX_ERRORS`（20） | 其他 DATA 处理失败，包括格式、TTL、帧预算、缓冲区和接收队列错误 |
+| `RX_INACTIVE`（39）、`RX_AUTH_ERRORS`（40）、`RX_REPLAY`（41） | 授权无效、HopAuth 或端点解密失败、重放窗口拒绝 |
+| `RX_ERRORS`（20） | 其他 DATA 处理失败，包括格式、TTL、帧预算、重组、内层地址、缓冲区和接收队列错误 |
 
 控制报文不计入 DATA 统计。每个被拒绝的 DATA 包只计入一个失败类别。
 

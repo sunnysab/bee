@@ -14,5 +14,5 @@ dist:
 	@cd "$(CURDIR)/.." && LC_ALL=C tar --format=ustar --owner=0 --group=0 \
 		--mode=0644 --mtime="@$(SOURCE_DATE_EPOCH)" -cf "$(abspath $(ARCHIVE))" kernel-dco/LICENSE \
 		kernel-dco/Kbuild kernel-dco/Makefile kernel-dco/src/main.c kernel-dco/src/wire.rs \
-		$(foreach unit,datapath device endpoint lease netlink offload socket,kernel-dco/src/$(unit).c kernel-dco/src/$(unit).h) \
+		$(foreach unit,datapath device endpoint fragment lease netlink offload socket,kernel-dco/src/$(unit).c kernel-dco/src/$(unit).h) \
 		crates/bee-dataplane/src/data.rs crates/bee-dataplane/src/replay.rs

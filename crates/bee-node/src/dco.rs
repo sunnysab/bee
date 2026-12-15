@@ -22,6 +22,7 @@ const RELAY_RELEASE: u8 = 19;
 const WINDOWS: u16 = 42;
 const WINDOW_HANDOFF: u32 = 64;
 const OUTER_IPV6: u32 = 128;
+const ENDPOINT_IP: u32 = 256;
 const NEXT_SERIAL: u16 = 33;
 const SOCKET_FD: u16 = 21;
 const LEASE_SECONDS: u16 = 22;
@@ -164,7 +165,7 @@ impl Binding {
     fn resolve(mode: Mode, extra: u32, ipv6: bool) -> io::Result<(u16, u8)> {
         let (command, required) = match mode {
             Mode::Relay => (RELAY_SET, BOUND_CONTROL | BIND_LEASE | 2),
-            Mode::Endpoint => (ENDPOINT_SET, BOUND_CONTROL | BIND_LEASE | 4),
+            Mode::Endpoint => (ENDPOINT_SET, BOUND_CONTROL | BIND_LEASE | ENDPOINT_IP | 4),
         };
         let family = u16::from_ne_bytes(attribute(
             &request(CTRL, GET_FAMILY, &[(2, b"bee_dco\0")], false)?,

@@ -30,6 +30,7 @@ extern "C" fn bee_session_commit(highest: &mut u64, words: &mut [u64; 64], count
 #[unsafe(no_mangle)]
 extern "C" fn bee_data_aad(
     out: &mut [u8; data::AAD_LEN],
+    prefix: u8,
     scope: &[u8; 32],
     initiator: &[u8; 32],
     responder: &[u8; 32],
@@ -37,7 +38,7 @@ extern "C" fn bee_data_aad(
     epoch: &[u8; 16],
 ) {
     *out = data::data_aad(
-        data::DATA_PREFIX,
+        prefix,
         scope,
         initiator,
         responder,
@@ -49,6 +50,7 @@ extern "C" fn bee_data_aad(
 #[unsafe(no_mangle)]
 extern "C" fn bee_encode_header(
     out: &mut [u8; data::HEADER_LEN],
+    prefix: u8,
     ttl: u8,
     label: u16,
     counter: u64,
@@ -58,7 +60,7 @@ extern "C" fn bee_encode_header(
         label,
         counter,
     };
-    let Ok(bytes) = header.encode_prefix() else {
+    let Ok(bytes) = header.encode_with_prefix(prefix) else {
         return false;
     };
     *out = bytes;

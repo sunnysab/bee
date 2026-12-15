@@ -6,8 +6,11 @@
 
 #define BEE_HOP_TAG 16
 #define BEE_HEADER 12
+#define BEE_DATA 0x11
+#define BEE_FRAGMENT 0x12
 
 struct sk_buff;
+struct sk_buff_head;
 struct bee_endpoint;
 
 struct bee_endpoint_record {
@@ -16,12 +19,17 @@ struct bee_endpoint_record {
 	u8 direction, ttl;
 	u8 rx[32], tx[32];
 	u8 tx_path[16], tx_generation[4];
+	u8 flags, local6[16], remote6[16];
 } __packed;
 
 struct bee_endpoint *bee_endpoint_create(const struct bee_endpoint_record *record, const u8 *scope);
+void bee_endpoint_free(struct bee_endpoint *endpoint);
 bool bee_endpoint_active(const struct bee_endpoint *endpoint);
-bool bee_endpoint_open(struct bee_endpoint *endpoint, struct sk_buff *skb, u64 counter);
+bool bee_endpoint_open(struct bee_endpoint *endpoint, struct sk_buff *skb, u64 counter, bool fragment);
 bool bee_endpoint_commit(struct bee_endpoint *endpoint, u64 counter);
-bool bee_endpoint_seal(struct bee_endpoint *endpoint, struct sk_buff *skb, u16 label, u16 budget);
+struct sk_buff *bee_endpoint_receive(struct bee_endpoint *endpoint, struct sk_buff *skb,
+				     bool fragment);
+bool bee_endpoint_seal(struct bee_endpoint *endpoint, struct sk_buff *skb, u16 label, u16 budget,
+		       struct sk_buff_head *frames);
 
 #endif

@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 obj-m := bee_dco.o
 bee_dco-y := src/main.o src/netlink.o src/device.o src/datapath.o src/socket.o src/lease.o
-bee_dco-y += src/wire.o src/offload.o src/endpoint.o
+bee_dco-y += src/wire.o src/offload.o src/endpoint.o src/fragment.o

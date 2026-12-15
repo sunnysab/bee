@@ -48,7 +48,6 @@ impl Node {
             return Err(Error::Invalid("DCO_BAD_ENDPOINT"));
         }
         self.connect_mesh(peer)?;
-        self.session_engine.disable_fragmentation();
         self.direct = Some(Runtime { peer, active: None });
         Ok(())
     }
@@ -166,12 +165,15 @@ impl Node {
             .as_ref()
             .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
         let wall = view.wall_at(Some(now)).max(enrollment.wall);
-        let (Some(IpAddr::V4(local_ip)), Some(IpAddr::V4(remote_ip))) = (
-            view.address_for(local, false, wall),
-            view.address_for(peer, false, wall),
-        ) else {
-            return Ok(None);
+        let pair = |ipv6| {
+            view.address_for(local, ipv6, wall)
+                .zip(view.address_for(peer, ipv6, wall))
         };
+        let v4 = pair(false);
+        let v6 = pair(true);
+        if v4.is_none() && v6.is_none() {
+            return Ok(None);
+        }
         let mut remaining = until
             .min(input.lease_until_ms())
             .min(route.lease_deadline_secs.saturating_mul(1000))
@@ -192,8 +194,10 @@ impl Node {
                 || self.check_management_hops(hops, at).is_err()
                 || self.check_management_access(peer, false, Some(at)).is_err()
                 || view.state.has_active_packet_rules(time)
-                || view.addresses.owner_at(local_ip.into(), &view.state, time) != Some(local)
-                || view.addresses.owner_at(remote_ip.into(), &view.state, time) != Some(peer)
+                || v4.into_iter().chain(v6).any(|(src, dst)| {
+                    view.addresses.member_owner_at(src, &view.state, time) != Some(local)
+                        || view.addresses.member_owner_at(dst, &view.state, time) != Some(peer)
+                })
             {
                 seconds = offset.saturating_sub(1);
                 break;
@@ -205,8 +209,14 @@ impl Node {
         let endpoint = DirectEndpoint {
             local,
             peer,
-            local_ip,
-            remote_ip,
+            ipv4: match v4 {
+                Some((IpAddr::V4(a), IpAddr::V4(b))) => Some((a, b)),
+                _ => None,
+            },
+            ipv6: match v6 {
+                Some((IpAddr::V6(a), IpAddr::V6(b))) => Some((a, b)),
+                _ => None,
+            },
             remote,
             budget,
             ttl: u8::try_from(hops.len() - 1).map_err(|_| Error::Invalid("PATH_TOO_LONG"))?,

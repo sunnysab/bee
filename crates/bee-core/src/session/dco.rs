@@ -3,7 +3,7 @@ use crate::{Error, NodeId, PathId, Result, SessionScope, identity::Trust, random
 use std::{
     ffi::CString,
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
@@ -46,8 +46,8 @@ pub struct Path {
 pub struct DirectEndpoint {
     pub local: NodeId,
     pub peer: NodeId,
-    pub local_ip: Ipv4Addr,
-    pub remote_ip: Ipv4Addr,
+    pub ipv4: Option<(Ipv4Addr, Ipv4Addr)>,
+    pub ipv6: Option<(Ipv6Addr, Ipv6Addr)>,
     pub remote: SocketAddr,
     pub inbound: Path,
     pub outbound: Path,
@@ -116,9 +116,19 @@ impl DirectEndpoint {
         monotonic_secs: u64,
     ) -> Result<KernelKey> {
         if !valid_outer(self.remote)
-            || !crate::transport::is_unicast_ip(self.local_ip.into())
-            || !crate::transport::is_unicast_ip(self.remote_ip.into())
-            || self.local_ip == self.remote_ip
+            || (self.ipv4.is_none() && self.ipv6.is_none())
+            || self.ipv4.is_some_and(|(a, b)| {
+                a == b
+                    || [a, b]
+                        .iter()
+                        .any(|ip| !crate::transport::is_unicast_ip((*ip).into()))
+            })
+            || self.ipv6.is_some_and(|(a, b)| {
+                a == b
+                    || [a, b].iter().any(|ip| {
+                        ip.is_unspecified() || ip.is_multicast() || ip.to_ipv4_mapped().is_some()
+                    })
+            })
             || self.ttl == 0
             || !(bee_wire::DATA_FRAME_MIN..=bee_wire::DATA_FRAME_MAX)
                 .contains(&usize::from(self.budget))
@@ -177,7 +187,7 @@ impl DirectEndpoint {
             return Err(Error::Invalid("DCO_CERTIFICATE_TIME"));
         }
         let ipv6 = self.remote.is_ipv6();
-        let size = if ipv6 { 364 } else { 340 };
+        let size = if ipv6 { 397 } else { 373 };
         let mut record = Zeroizing::new(Vec::with_capacity(size));
         append_outer(&mut record, self.remote);
         append_outer(&mut record, self.remote);
@@ -193,8 +203,11 @@ impl DirectEndpoint {
         record.extend(neighbor.send.epoch());
         neighbor.receive.append_kernel_key(&mut record);
         neighbor.send.append_kernel_key(&mut record);
-        record.extend(self.local_ip.octets());
-        record.extend(self.remote_ip.octets());
+        let (local, peer) = self
+            .ipv4
+            .unwrap_or((Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED));
+        record.extend(local.octets());
+        record.extend(peer.octets());
         record.extend(data.aad.initiator);
         record.extend(data.aad.responder);
         record.extend(data.epoch);
@@ -203,6 +216,12 @@ impl DirectEndpoint {
         record.extend_from_slice(&data.send[..]);
         record.extend(self.outbound.id);
         record.extend(self.outbound.generation.to_be_bytes());
+        record.push(u8::from(data.fragmentation == Some(true)));
+        let (local, peer) = self
+            .ipv6
+            .unwrap_or((Ipv6Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED));
+        record.extend(local.octets());
+        record.extend(peer.octets());
         debug_assert_eq!(record.len(), size);
         KernelKey::install("endpoint", ipv6, &record, lifetime)
     }
