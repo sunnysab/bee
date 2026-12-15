@@ -9,7 +9,10 @@ use bee_core::{
     },
     routing::{CidrPrefix, reserved_destination},
 };
-use std::{collections::BTreeSet, net::IpAddr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+};
 
 pub(crate) fn member_prefix(prefix: CidrPrefix) -> bool {
     prefix.prefix_len() == if prefix.addr().is_ipv4() { 32 } else { 128 }
@@ -41,8 +44,11 @@ impl PeeringRoute {
         &self,
         prefixes: &mut Vec<(CidrPrefix, PeerContextId, bool, bool)>,
         dynamic: bool,
-        compatible: &BTreeSet<(PeerContextId, PeerContextId)>,
+        backups: &BTreeMap<PeerContextId, PeerContextId>,
     ) -> Result<()> {
+        // 备用路径沿用对应直连的主机导出，导入仍只能与该直连共享。
+        let direct = backups.get(&self.context);
+        let dynamic = dynamic || direct.is_some();
         for (side, opposite, export) in [
             (&self.export_prefixes, &self.import_prefixes, true),
             (&self.import_prefixes, &self.export_prefixes, false),
@@ -56,11 +62,16 @@ impl PeeringRoute {
                     || prefixes
                         .iter()
                         .any(|(other, owner, owner_shared, owner_export)| {
-                            other.overlaps(&prefix)
-                                && !(*other == prefix
-                                    && ((shared && *owner_shared && *owner != self.context)
-                                        || (*owner_export == export
-                                            && compatible.contains(&(self.context, *owner)))))
+                            if *other != prefix {
+                                return other.overlaps(&prefix);
+                            }
+                            if *owner == self.context || *owner_export != export {
+                                return true;
+                            }
+                            if export {
+                                return !(shared && *owner_shared);
+                            }
+                            direct != Some(owner) && backups.get(owner) != Some(&self.context)
                         })
                     || !opposite
                         .iter()
@@ -185,7 +196,7 @@ impl Node {
         // 备用路径的 context 包含备用网关，因此与本机直连 context 不同。
         // 只有能够由本机已登记链路和备用网关推导、且前缀完全一致的组合才可共存。
         let all_routes = self.peering.routes.iter().chain(routes.iter());
-        let mut compatible = BTreeSet::new();
+        let mut backups = BTreeMap::new();
         for fallback in all_routes.filter(|route| route.local_gateway != self.id()) {
             for link in self.peering.dynamic_links.values().chain(candidates.iter()) {
                 let Some(direct) = &link.route else { continue };
@@ -202,8 +213,7 @@ impl Node {
                     == Some(fallback.context)
                     && direct.context != fallback.context
                 {
-                    compatible.insert((direct.context, fallback.context));
-                    compatible.insert((fallback.context, direct.context));
+                    backups.insert(fallback.context, direct.context);
                 }
             }
         }
@@ -211,7 +221,7 @@ impl Node {
             contexts.insert(route.context);
             let dynamic = self.peering.dynamic_session(route.context).is_some()
                 && !self.peering.peers.contains_key(&route.context.bytes());
-            route.check_prefixes(&mut prefixes, dynamic, &compatible)?;
+            route.check_prefixes(&mut prefixes, dynamic, &backups)?;
         }
         let pending = candidates
             .iter()
@@ -234,7 +244,7 @@ impl Node {
             }
             let dynamic =
                 candidate.or_else(|| registered.filter(|_| !self.peering.peers.contains_key(&key)));
-            route.check_prefixes(&mut prefixes, dynamic.is_some(), &compatible)?;
+            route.check_prefixes(&mut prefixes, dynamic.is_some(), &backups)?;
             if let Some(link) = dynamic {
                 self.check_direct_route(route, link, registered.is_none())?;
                 for &endpoint in &link.endpoints {
@@ -251,7 +261,7 @@ impl Node {
             .filter_map(|link| link.route.as_ref())
         {
             if !contexts.contains(&route.context) {
-                route.check_prefixes(&mut prefixes, true, &compatible)?;
+                route.check_prefixes(&mut prefixes, true, &backups)?;
             }
         }
         if self
@@ -631,10 +641,10 @@ mod tests {
         b.import_prefixes = vec![CidrPrefix::new("fd50::2".parse().unwrap(), 128).unwrap()];
         for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
             let mut prefixes = Vec::new();
-            a.check_prefixes(&mut prefixes, first, &BTreeSet::new())
+            a.check_prefixes(&mut prefixes, first, &BTreeMap::new())
                 .unwrap();
             assert_eq!(
-                b.check_prefixes(&mut prefixes, second, &BTreeSet::new())
+                b.check_prefixes(&mut prefixes, second, &BTreeMap::new())
                     .is_ok(),
                 first && second
             );
@@ -649,42 +659,39 @@ mod tests {
         let mut backup = direct.clone();
         backup.context = route(2).context;
         backup.local_gateway = [43; 32];
-        let compatible = BTreeSet::from([
-            (direct.context, backup.context),
-            (backup.context, direct.context),
-        ]);
+        let backups = BTreeMap::from([(backup.context, direct.context)]);
         for reverse in [false, true] {
             let mut prefixes = Vec::new();
             if reverse {
                 backup
-                    .check_prefixes(&mut prefixes, false, &compatible)
+                    .check_prefixes(&mut prefixes, false, &backups)
                     .unwrap();
                 direct
-                    .check_prefixes(&mut prefixes, true, &compatible)
+                    .check_prefixes(&mut prefixes, true, &backups)
                     .unwrap();
             } else {
                 direct
-                    .check_prefixes(&mut prefixes, true, &compatible)
+                    .check_prefixes(&mut prefixes, true, &backups)
                     .unwrap();
                 backup
-                    .check_prefixes(&mut prefixes, false, &compatible)
+                    .check_prefixes(&mut prefixes, false, &backups)
                     .unwrap();
             }
             let mut another = backup.clone();
             another.context = route(3).context;
             another.local_gateway = [44; 32];
             assert!(matches!(
-                another.check_prefixes(&mut prefixes, false, &compatible),
+                another.check_prefixes(&mut prefixes, false, &backups),
                 Err(Error::Invalid("BAD_PEERING_ROUTE_PREFIX"))
             ));
         }
         let mut prefixes = Vec::new();
         direct
-            .check_prefixes(&mut prefixes, true, &compatible)
+            .check_prefixes(&mut prefixes, true, &backups)
             .unwrap();
         assert!(
             backup
-                .check_prefixes(&mut prefixes, false, &BTreeSet::new())
+                .check_prefixes(&mut prefixes, false, &BTreeMap::new())
                 .is_err()
         );
     }

@@ -2930,6 +2930,25 @@ mod tests {
             2
         );
         assert!(a.node.peering_routes().is_empty());
+        // 两条直连共用本机地址，各自的备用路由也应能同时安装。
+        let gateway = [43; 32];
+        let backups: Vec<_> = a
+            .node
+            .configured_dynamic_routes()
+            .map(|(link, direct)| PeeringRoute {
+                context: PeerContextId::derive(
+                    (link.local_network, gateway),
+                    (link.remote_network, link.remote_node),
+                )
+                .unwrap(),
+                local_gateway: gateway,
+                ..direct.clone()
+            })
+            .collect();
+        for route in backups {
+            a.node.add_peering_route(route).unwrap();
+        }
+        assert_eq!(a.node.peering_routes().len(), 2);
     }
 
     #[test]
