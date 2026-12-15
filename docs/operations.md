@@ -77,6 +77,9 @@ bee doctor --target fd42::8 --udp 53 --json
 
 | 最近拒绝原因 | 如何恢复 |
 | --- | --- |
+| `PEERING_HANDSHAKE_TIMEOUT` | 按上下文对照两端握手日志。检查解析结果、UDP 端口映射和双向收发。恢复后等自动重试，再核对两端是否都为 `established`。 |
+| `UNKNOWN_PEERING_HANDSHAKE`、`PEERING_HANDSHAKE_BUSY` | 旧报文晚到或当前握手尚未结束时可能出现。若后续握手成功，无需重启。持续出现时检查服务是否反复重启、外层地址或端口是否频繁变化。 |
+| `PEERING_ENDPOINT_COLLISION` | 核对外层 IP 和 UDP 端口是否与本机监听、本网邻居或其他跨网链路重复。纠正配置或域名记录后检查实际选用的地址。 |
 | `PEERING_KEEPALIVE_TIMEOUT` | 确认两端都支持签名保活，并检查 UDP 双向可达性和 NAT 映射。连续 30 秒无有效应答会撤下直连。网络恢复后等待发起方重新握手。 |
 | `PEERING_GRANT_EXPIRED` | 检查时钟和本机成员凭据。启用自动续签时检查签发节点及其直邻路径，手工续签时核对 `grant_file` 的序号和期限。 |
 | `PEERING_DELEGATION_EXPIRED` | 确认声明的起止时间。若已过期，按[声明轮换](peering.md#运行中延长声明期限)更新两端的声明、观察和批准。 |

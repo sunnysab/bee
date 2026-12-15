@@ -499,6 +499,15 @@ fn dataplane(status: &Value) -> (Level, String) {
 
 fn peering_advice(reason: &str) -> &'static str {
     match reason {
+        "PEERING_HANDSHAKE_TIMEOUT" => {
+            "核对两端的握手日志、双向 UDP 和端口映射。使用域名时先看 peering_dns，网络恢复后等待自动重试"
+        }
+        "UNKNOWN_PEERING_HANDSHAKE" | "PEERING_HANDSHAKE_BUSY" => {
+            "可能收到旧握手的迟到报文。等待本轮握手结束，若反复出现，核对两端是否频繁重启或改变公网地址和端口"
+        }
+        "PEERING_ENDPOINT_COLLISION" => {
+            "检查地址冲突。核对目标 IP 和 UDP 端口是否与本机监听、本网邻居或其他跨网链路重复"
+        }
         "PEERING_KEEPALIVE_TIMEOUT" | "BAD_PEERING_KEEPALIVE" => {
             "核对两端版本是否均支持签名保活，并检查双向 UDP 和 NAT 映射。会话超时后会重新握手"
         }
