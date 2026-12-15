@@ -194,6 +194,13 @@ impl CommitFailure {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum WritePolicy {
+    Pause,
+    RenewApproval,
+    AddAllow,
+}
+
 pub(crate) struct Plane {
     state: Arc<State>,
     ready: Arc<AtomicBool>,
@@ -224,7 +231,7 @@ pub(crate) struct Plane {
     kernel_routes: Option<(u64, u64, u64)>,
     worker: Option<JoinHandle<()>>,
     busy: bool,
-    approval_only: bool,
+    write_policy: WritePolicy,
     #[cfg(target_os = "linux")]
     pending_acl: Option<(NodeId, bee_core::management::ResourceId)>,
     #[cfg(target_os = "linux")]
@@ -407,7 +414,7 @@ impl Plane {
             kernel_routes: None,
             worker: Some(worker),
             busy: false,
-            approval_only: false,
+            write_policy: WritePolicy::Pause,
             #[cfg(target_os = "linux")]
             pending_acl: None,
             #[cfg(target_os = "linux")]
@@ -556,7 +563,7 @@ impl Plane {
         if self.busy {
             return Err(Error::Invalid("MANAGEMENT_COMMIT_BUSY"));
         }
-        // 单条批准不改变地址或防火墙规则。写盘时仍发布上一个完整视图，写入失败照常关闭。
+        use bee_core::management::{Action, Effect};
         let update = candidate
             .configuration
             .as_ref()
@@ -565,19 +572,33 @@ impl Plane {
                     && candidate.addresses.revision() == self.addresses.revision()
             })
             .and_then(|next| Self::single_update(&self.state, next));
-        self.approval_only = Self::approval_update(&self.state, update.as_ref());
+        let confirmed = self.ready.load(Ordering::Acquire)
+            && (!self.routes_required
+                || self.routes_version == self.version.load(Ordering::Acquire));
+        // 全新放行规则只扩大权限，写盘期间继续用旧视图。覆盖、恢复和撤销仍先暂停。
+        self.write_policy = match update.as_ref() {
+            Some(Action::PutFirewallRule(put))
+                if put.rule.effect == Effect::Allow
+                    && self
+                        .state
+                        .firewall_rule_version(&put.rule.context, &put.rule.rule)
+                        .is_none()
+                    && confirmed =>
+            {
+                WritePolicy::AddAllow
+            }
+            action if Self::approval_update(&self.state, action) => WritePolicy::RenewApproval,
+            _ => WritePolicy::Pause,
+        };
         #[cfg(target_os = "linux")]
         {
-            use bee_core::management::Action;
-            let confirmed = self.ready.load(Ordering::Acquire)
-                && (!self.routes_required
-                    || self.routes_version == self.version.load(Ordering::Acquire));
             self.pending_acl = update
                 .as_ref()
                 .filter(|_| confirmed)
                 .and_then(|action| self.acl_scope(action));
             self.policy_update_started = (self.routes_required
                 && confirmed
+                && self.write_policy == WritePolicy::Pause
                 && (self.pending_acl.is_some()
                     || matches!(
                         update,
@@ -585,7 +606,7 @@ impl Plane {
                     )))
             .then(Instant::now);
         }
-        if !self.approval_only {
+        if self.write_policy == WritePolicy::Pause {
             self.ready.store(false, Ordering::Release);
         }
         let result = match self.sender.as_ref() {
@@ -1035,10 +1056,14 @@ impl Plane {
                 let previous = self.state.head().0;
                 self.state = published.configuration;
                 self.addresses = published.addresses;
-                if !self.approval_only {
+                if self.write_policy != WritePolicy::RenewApproval {
                     self.version.fetch_add(1, Ordering::AcqRel);
                 }
-                self.approval_only = false;
+                #[cfg(target_os = "linux")]
+                if self.write_policy == WritePolicy::AddAllow && self.routes_required {
+                    self.policy_update_started = Some(Instant::now());
+                }
+                self.write_policy = WritePolicy::Pause;
                 self.busy = false;
                 #[cfg(target_os = "linux")]
                 if !self.routes_required {
@@ -1849,7 +1874,8 @@ impl Node {
             .collect()
     }
     fn publish_management_view(&mut self, plane: &Plane, wall: u64, now: u64) {
-        let ready = (!plane.busy || (plane.approval_only && plane.ready.load(Ordering::Acquire)))
+        let ready = (!plane.busy
+            || (plane.write_policy != WritePolicy::Pause && plane.ready.load(Ordering::Acquire)))
             && !plane.has_pending_member_claims()
             && !plane.disabled
             && !plane.materialization_failed
