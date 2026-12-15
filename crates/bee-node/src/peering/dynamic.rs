@@ -2465,7 +2465,7 @@ mod tests {
     }
 
     struct DynamicSide {
-        static_peer: Peer,
+        static_peer: Box<Peer>,
         node: Node,
         grant: MemberGrant,
         trust: DynamicPeeringTrust,
@@ -2738,7 +2738,7 @@ mod tests {
         MemberGrant,
         DynamicPeeringTrust,
         Identity,
-        [Peer; 2],
+        [Box<Peer>; 2],
     ) {
         let (left, mut right, issuer) = dynamic_pair(dir, expires);
         right
