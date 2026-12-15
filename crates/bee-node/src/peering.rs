@@ -379,18 +379,110 @@ struct Channel {
     keys: PeeringSession,
     lease: u64,
     confirm: Option<Vec<u8>>,
-    next_keepalive: u64,
-    keepalive_deadline: u64,
-    keepalive_probe_sequence: u64,
-    keepalive_ack_sequence: u64,
-    keepalive_pending: VecDeque<([u8; 16], [u8; 16])>,
+    keepalive: Keepalive,
+}
+
+#[derive(Default)]
+struct Keepalive {
+    next: u64,
+    deadline: u64,
+    probe_sequence: u64,
+    ack_sequence: u64,
+    pending: VecDeque<([u8; 16], [u8; 16])>,
+}
+
+impl Keepalive {
+    fn new(now: u64) -> Self {
+        Self {
+            next: now.saturating_add(KEEPALIVE_INTERVAL_MS),
+            deadline: now.saturating_add(KEEPALIVE_TIMEOUT_MS),
+            ..Self::default()
+        }
+    }
+
+    fn probe(path: PathId) -> Result<Payload> {
+        let id = bee_core::random()?;
+        let challenge = bee_core::random()?;
+        if id == [0; 16] || challenge == [0; 16] {
+            return Err(Error::Invalid("BAD_PEERING_KEEPALIVE"));
+        }
+        Ok(Payload::Probe {
+            id,
+            path,
+            challenge,
+            candidate: 0,
+        })
+    }
+
+    fn sent(&mut self, payload: Payload) {
+        let Payload::Probe { id, challenge, .. } = payload else {
+            unreachable!()
+        };
+        if self.pending.len() == 3 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((id, challenge));
+    }
+
+    fn receive(
+        &mut self,
+        payload: &Payload,
+        path_id: PathId,
+        endpoint: Endpoint,
+        sequence: u64,
+        now: u64,
+    ) -> Result<Option<Payload>> {
+        Ok(match payload {
+            Payload::Probe {
+                id,
+                path,
+                challenge,
+                candidate,
+            } if *id != [0; 16]
+                && *challenge != [0; 16]
+                && *path == path_id
+                && *candidate == 0
+                && sequence > self.probe_sequence =>
+            {
+                self.probe_sequence = sequence;
+                let (family, port, ip) = crate::node::address_fields(endpoint.address);
+                Some(Payload::ProbeAck {
+                    id: *id,
+                    path: *path,
+                    challenge: *challenge,
+                    candidate: 0,
+                    family,
+                    port,
+                    ip,
+                })
+            }
+            Payload::ProbeAck {
+                id,
+                path,
+                challenge,
+                candidate,
+                ..
+            } if *path == path_id && *candidate == 0 && sequence > self.ack_sequence => {
+                let position = self
+                    .pending
+                    .iter()
+                    .position(|entry| *entry == (*id, *challenge))
+                    .ok_or(Error::Invalid("BAD_PEERING_KEEPALIVE"))?;
+                self.pending.drain(..=position);
+                self.deadline = now.saturating_add(KEEPALIVE_TIMEOUT_MS);
+                self.ack_sequence = sequence;
+                None
+            }
+            _ => return Err(Error::Invalid("BAD_PEERING_KEEPALIVE")),
+        })
+    }
 }
 
 impl Channel {
     fn live(&self, trust: &PeeringTrust, revision: u64, wall: u64, now: u64) -> bool {
         self.local_revision == revision
             && now < self.lease
-            && now < self.keepalive_deadline
+            && now < self.keepalive.deadline
             && trust.allows(&self.keys.gateway, wall, now)
     }
 
@@ -801,7 +893,7 @@ impl Node {
         let authorized_until = channel.ticket.claims.expires.min(ticket.claims.expires);
         let forwarding_deadline = local_deadline
             .min(channel.lease)
-            .min(channel.keepalive_deadline);
+            .min(channel.keepalive.deadline);
         Ok(ForwardingSession {
             identity: ForwardingIdentity::Static(channel.continuity),
             generation: 0,
@@ -1162,7 +1254,7 @@ impl Node {
         if *kind == FrameKind::Pmtu && !arrival.tcp {
             return self.peering_probe(arrival, local, bytes, wall, now);
         }
-        // 冷启动和保活只借用 Binding 请求的线格式，不回复，也不参与 STUN 事务或地址学习。
+        // 冷启动只借用 Binding 请求的线格式，不回复，也不参与 STUN 事务或地址学习。
         if !arrival.tcp
             && bee_wire::stun::is_binding_request(bytes)
             && self
@@ -1182,17 +1274,17 @@ impl Node {
             #[cfg(not(target_os = "linux"))]
             return Some(Err(Error::Invalid("PEERING_INGRESS_FORBIDDEN")));
         }
-        // READY 与成员、静态会话共用类型码，按签名信封内的上下文分流。
+        // READY 和保活与成员、静态会话共用类型码，按签名信封内的上下文分流。
         let control_key = (*kind == FrameKind::Control && bytes.starts_with(b"CTRL"))
             .then(|| bytes.get(bee_wire::envelope::HEADER_LEN..bee_wire::envelope::HEADER_LEN + 32))
             .flatten();
-        let dynamic_ready = bytes.get(5) == Some(&0x02)
+        let dynamic_control = matches!(bytes.get(5), Some(0x02 | 0x04 | 0x05))
             && control_key.is_some_and(|key| {
                 self.peering.dynamic_links.contains_key(key)
                     && !self.peering.peers.contains_key(key)
             });
         // 损坏的 Signal 和 Admit 也不能回落到成员协议。
-        if dynamic_ready
+        if dynamic_control
             || (*kind == FrameKind::Control
                 && bytes.starts_with(b"CTRL")
                 && matches!(bytes.get(5), Some(0x18 | 0x19)))
@@ -1456,53 +1548,16 @@ impl Node {
             .trust
             .decode_control(bytes, Some(&channel.ticket), wall)?;
         let channel = peer.active.as_mut().expect("已检查活动会话");
-        let reply = match control.payload() {
-            Payload::Probe {
-                id,
-                path,
-                challenge,
-                candidate,
-            } if *id != [0; 16]
-                && *challenge != [0; 16]
-                && *path == channel.id
-                && *candidate == 0
-                && parsed.sequence > channel.keepalive_probe_sequence =>
-            {
-                channel.keepalive_probe_sequence = parsed.sequence;
-                let (family, port, ip) = crate::node::address_fields(endpoint.address);
-                Some(Payload::ProbeAck {
-                    id: *id,
-                    path: *path,
-                    challenge: *challenge,
-                    candidate: 0,
-                    family,
-                    port,
-                    ip,
-                })
-            }
-            Payload::ProbeAck {
-                id,
-                path,
-                challenge,
-                candidate,
-                ..
-            } if *path == channel.id
-                && *candidate == 0
-                && parsed.sequence > channel.keepalive_ack_sequence =>
-            {
-                let position = channel
-                    .keepalive_pending
-                    .iter()
-                    .position(|entry| *entry == (*id, *challenge))
-                    .ok_or(Error::Invalid("BAD_PEERING_KEEPALIVE"))?;
-                channel.keepalive_pending.drain(..=position);
-                channel.keepalive_deadline = now.saturating_add(KEEPALIVE_TIMEOUT_MS);
-                channel.keepalive_ack_sequence = parsed.sequence;
-                peer.control.keepalive_acked += 1;
-                None
-            }
-            _ => return Err(Error::Invalid("BAD_PEERING_KEEPALIVE")),
-        };
+        let reply = channel.keepalive.receive(
+            control.payload(),
+            channel.id,
+            endpoint,
+            parsed.sequence,
+            now,
+        )?;
+        if reply.is_none() {
+            peer.control.keepalive_acked += 1;
+        }
         if let Some(reply) = reply {
             let output =
                 self.signer
@@ -1518,21 +1573,11 @@ impl Node {
     }
 
     fn send_peering_keepalive(&mut self, peer: &mut Peer, wall: u64, now: u64) -> Result<()> {
-        let Some(channel) = peer.active.as_mut().filter(|ch| now >= ch.next_keepalive) else {
+        let Some(channel) = peer.active.as_mut().filter(|ch| now >= ch.keepalive.next) else {
             return Ok(());
         };
-        channel.next_keepalive = now.saturating_add(RETRY_MS);
-        let id = bee_core::random()?;
-        let challenge = bee_core::random()?;
-        if id == [0; 16] || challenge == [0; 16] {
-            return Err(Error::Invalid("BAD_PEERING_KEEPALIVE"));
-        }
-        let payload = Payload::Probe {
-            id,
-            path: channel.id,
-            challenge,
-            candidate: 0,
-        };
+        channel.keepalive.next = now.saturating_add(RETRY_MS);
+        let payload = Keepalive::probe(channel.id)?;
         let endpoint = channel.endpoint;
         let output =
             self.signer
@@ -1544,11 +1589,8 @@ impl Node {
             now,
         )?;
         let channel = peer.active.as_mut().expect("发送期间会话保持不变");
-        channel.next_keepalive = now.saturating_add(KEEPALIVE_INTERVAL_MS);
-        if channel.keepalive_pending.len() == 3 {
-            channel.keepalive_pending.pop_front();
-        }
-        channel.keepalive_pending.push_back((id, challenge));
+        channel.keepalive.next = now.saturating_add(KEEPALIVE_INTERVAL_MS);
+        channel.keepalive.sent(payload);
         peer.control.keepalive_sent += 1;
         Ok(())
     }
@@ -1663,11 +1705,7 @@ impl Node {
                     keys,
                     lease,
                     confirm: None,
-                    next_keepalive: now,
-                    keepalive_deadline: now.saturating_add(KEEPALIVE_TIMEOUT_MS),
-                    keepalive_probe_sequence: 0,
-                    keepalive_ack_sequence: 0,
-                    keepalive_pending: VecDeque::new(),
+                    keepalive: Keepalive::new(now),
                 };
                 let reply = noise.map_or_else(
                     || ch.ready(ch.local_fragmentation),
@@ -1763,8 +1801,8 @@ impl Node {
                 unreachable!()
             };
             ch.confirm = attempt.initiator.then_some(attempt.output);
-            ch.next_keepalive = now;
-            ch.keepalive_deadline = now.saturating_add(KEEPALIVE_TIMEOUT_MS);
+            ch.keepalive.next = now;
+            ch.keepalive.deadline = now.saturating_add(KEEPALIVE_TIMEOUT_MS);
             #[cfg(target_os = "linux")]
             {
                 peer.last_rejection = None;
@@ -1983,12 +2021,12 @@ impl Node {
         if peer
             .active
             .as_ref()
-            .is_some_and(|ch| now >= ch.keepalive_deadline)
+            .is_some_and(|ch| now >= ch.keepalive.deadline)
             && let Some(ch) = peer.active.take()
         {
             #[cfg(target_os = "linux")]
             {
-                let missed_count = ch.keepalive_pending.len();
+                let missed_count = ch.keepalive.pending.len();
                 if missed_count >= 3 && missed_count.is_multiple_of(3) {
                     crate::service::output::emit_level("debug", || {
                         serde_json::json!({"event":"peering_keepalive_missed",
@@ -2000,7 +2038,7 @@ impl Node {
                     serde_json::json!({"event":"peering_session_revoked",
                         "context":crate::management_rpc::hex(&trust.context().bytes()),
                         "reason":"PEERING_KEEPALIVE_TIMEOUT",
-                        "idle_secs":now.saturating_sub(ch.keepalive_deadline.saturating_sub(KEEPALIVE_TIMEOUT_MS)) / 1000})
+                        "idle_secs":now.saturating_sub(ch.keepalive.deadline.saturating_sub(KEEPALIVE_TIMEOUT_MS)) / 1000})
                 });
             }
             self.retire_peering_channel(trust.context(), &ch, now);
@@ -2524,7 +2562,8 @@ mod tests {
             .active
             .as_ref()
             .unwrap()
-            .keepalive_deadline;
+            .keepalive
+            .deadline;
         for now in [
             deadline - 2 * KEEPALIVE_INTERVAL_MS,
             deadline - KEEPALIVE_INTERVAL_MS,
@@ -2576,13 +2615,14 @@ mod tests {
             .active
             .as_ref()
             .unwrap()
-            .keepalive_deadline;
+            .keepalive
+            .deadline;
         let output = std::mem::replace(&mut a.output, crate::Bucket::new(0, 0));
         a.peering_tick(WALL, KEEPALIVE_INTERVAL_MS);
         let channel = a.peering.peers[&key].active.as_ref().unwrap();
-        assert_eq!(channel.keepalive_deadline, deadline);
-        assert_eq!(channel.next_keepalive, KEEPALIVE_INTERVAL_MS + RETRY_MS);
-        assert!(channel.keepalive_pending.is_empty());
+        assert_eq!(channel.keepalive.deadline, deadline);
+        assert_eq!(channel.keepalive.next, KEEPALIVE_INTERVAL_MS + RETRY_MS);
+        assert!(channel.keepalive.pending.is_empty());
         assert_eq!(a.peering.peers[&key].control.keepalive_sent, sent);
         a.peering_tick(WALL, KEEPALIVE_INTERVAL_MS + RETRY_MS - 1);
         assert_eq!(
@@ -2590,17 +2630,18 @@ mod tests {
                 .active
                 .as_ref()
                 .unwrap()
-                .next_keepalive,
+                .keepalive
+                .next,
             KEEPALIVE_INTERVAL_MS + RETRY_MS
         );
         a.output = output;
         let retry = KEEPALIVE_INTERVAL_MS + RETRY_MS;
         a.peering_tick(WALL, retry);
         let channel = a.peering.peers[&key].active.as_ref().unwrap();
-        assert_eq!(channel.keepalive_deadline, deadline);
-        assert_eq!(channel.next_keepalive, retry + KEEPALIVE_INTERVAL_MS);
+        assert_eq!(channel.keepalive.deadline, deadline);
+        assert_eq!(channel.keepalive.next, retry + KEEPALIVE_INTERVAL_MS);
         assert_eq!(a.peering.peers[&key].control.keepalive_sent, sent + 1);
-        assert_eq!(channel.keepalive_pending.len(), 1);
+        assert_eq!(channel.keepalive.pending.len(), 1);
         b.poll(WALL, retry).unwrap();
         a.poll(WALL, retry).unwrap();
         assert!(
@@ -2608,7 +2649,8 @@ mod tests {
                 .active
                 .as_ref()
                 .unwrap()
-                .keepalive_deadline
+                .keepalive
+                .deadline
                 > deadline
         );
     }
@@ -2650,7 +2692,8 @@ mod tests {
             .active
             .as_ref()
             .unwrap()
-            .keepalive_deadline;
+            .keepalive
+            .deadline;
         let forwarding = b.peering_forwarding_session(context, WALL, 10_000).unwrap();
         assert_eq!(forwarding.expires_at_ms, initial);
         assert!(
@@ -2662,7 +2705,8 @@ mod tests {
                 .active
                 .as_ref()
                 .unwrap()
-                .keepalive_deadline,
+                .keepalive
+                .deadline,
             initial
         );
         let mut authenticated = valid.clone();
@@ -2673,7 +2717,8 @@ mod tests {
                 .active
                 .as_ref()
                 .unwrap()
-                .keepalive_deadline,
+                .keepalive
+                .deadline,
             initial
         );
         assert_eq!(
@@ -2688,7 +2733,8 @@ mod tests {
                 .active
                 .as_ref()
                 .unwrap()
-                .keepalive_pending
+                .keepalive
+                .pending
                 .len(),
             1
         );
@@ -2702,7 +2748,8 @@ mod tests {
                 .active
                 .as_ref()
                 .unwrap()
-                .keepalive_deadline,
+                .keepalive
+                .deadline,
             initial
         );
         for now in [20_000, 29_000] {
@@ -2721,7 +2768,8 @@ mod tests {
                     .active
                     .as_ref()
                     .unwrap()
-                    .keepalive_deadline,
+                    .keepalive
+                    .deadline,
                 initial
             );
         }
@@ -2837,14 +2885,15 @@ mod tests {
                 .active
                 .as_ref()
                 .unwrap()
-                .keepalive_pending
+                .keepalive
+                .pending
                 .len(),
             1
         );
         let channel = a.peering.peers[&key].active.as_ref().unwrap();
-        let (id, challenge) = *channel.keepalive_pending.back().unwrap();
+        let (id, challenge) = *channel.keepalive.pending.back().unwrap();
         let path = channel.id;
-        let deadline = channel.keepalive_deadline;
+        let deadline = channel.keepalive.deadline;
         let a_addr = a.addresses().unwrap()[0];
         let b_addr = b.addresses().unwrap()[0];
         let (family, port, ip) = crate::node::address_fields(a_addr);
@@ -2882,7 +2931,8 @@ mod tests {
                 .active
                 .as_ref()
                 .unwrap()
-                .keepalive_deadline,
+                .keepalive
+                .deadline,
             deadline
         );
         let mut newer_probe = b
@@ -2909,7 +2959,8 @@ mod tests {
             .active
             .as_ref()
             .unwrap()
-            .keepalive_deadline;
+            .keepalive
+            .deadline;
         assert_eq!(refreshed, 10_001 + KEEPALIVE_TIMEOUT_MS);
         let mut replay = valid;
         assert!(
@@ -2922,7 +2973,8 @@ mod tests {
                 .active
                 .as_ref()
                 .unwrap()
-                .keepalive_deadline,
+                .keepalive
+                .deadline,
             refreshed
         );
     }
@@ -2942,7 +2994,8 @@ mod tests {
             .active
             .as_ref()
             .unwrap()
-            .keepalive_pending
+            .keepalive
+            .pending
             .back()
             .unwrap();
         let a_addr = a.addresses().unwrap()[0];
@@ -3015,7 +3068,7 @@ mod tests {
         let a_channel = a.peering.peers[&key].active.as_ref().unwrap();
         let new_id = a_channel.id;
         assert_eq!(a_channel.continuity, a_channel.keys.data.epoch);
-        let deadline = a_channel.keepalive_deadline;
+        let deadline = a_channel.keepalive.deadline;
         assert_ne!(new_id, old_id);
         assert_eq!(b.peering.peers[&key].active.as_ref().unwrap().id, new_id);
         assert!(a.peering.peers[&key].attempt.is_none());
@@ -3030,7 +3083,8 @@ mod tests {
                 .active
                 .as_ref()
                 .unwrap()
-                .keepalive_deadline,
+                .keepalive
+                .deadline,
             deadline
         );
     }

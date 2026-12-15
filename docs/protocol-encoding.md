@@ -134,6 +134,8 @@ SignatureInput = "mesh-control-v1\0" || version:u8 || message_type:u8
 - ACK 是逐跳传输确认，recipient 为实际上一跳（不一定是原签名者），被确认的 ID 是原信封 ID；它不等于业务成功。ACK 与 PROBE_ACK 不再被确认，READY 才证明状态提交。
 - 默认 hop_limit=8；转发只减 hop_limit，不改签名体。预设 NodeID→下一跳的控制路由不依赖 DATA Label。
 
+静态网关和动态跨网会话使用签名 PROBE / PROBE_ACK 确认双向可达。信封绑定跨网上下文、发送者和接收者，hop_limit 为 1。path 必须等于当前握手 ID，candidate 为 0。两端在已认证端点分别维护请求和应答的序号水位。应答须匹配本端尚未确认的 probe_id 和 challenge，确认时同时移除该请求及更早的请求。只保留最近三条已发送的请求。应答中的观测地址不改变会话端点。
+
 ## CONTROL Payload
 
 每条 payload 末尾均有 `ExtensionsLen:u16` 与有界 TLV，空扩展写 0，无额外 padding；固定数组无长度前缀。Candidate 至多 16 项、Hop 至多 8 个。

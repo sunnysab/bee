@@ -1,4 +1,7 @@
-use super::{FRAME_BUDGET, Peering, PeeringRoute, RETRY_MS, RemoteReady, peering_ready};
+use super::{
+    FRAME_BUDGET, KEEPALIVE_INTERVAL_MS, Keepalive, Peering, PeeringRoute, RETRY_MS, RemoteReady,
+    peering_ready,
+};
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 #[cfg(target_os = "linux")]
 use bee_core::topology::CrossLinkSession;
@@ -25,7 +28,6 @@ pub(super) mod rotation;
 pub(crate) const DYNAMIC_SESSION_LIMIT: usize = 64;
 const DYNAMIC_FIRST_LABEL: u16 = 0x8000;
 const PUNCH_INTERVAL_MS: u64 = 3_000;
-const KEEPALIVE_INTERVAL_MS: u64 = 15_000;
 
 /// 对端治理根签发、本地治理已批准的精确委派。只能通过 `Node::authorize_dynamic_peering` 取得。
 #[derive(Clone)]
@@ -173,6 +175,7 @@ pub struct DynamicPeeringEntry {
     pub(super) endpoint: Endpoint,
     pub established_at_ms: u64,
     pub last_active_ms: u64,
+    keepalive: Keepalive,
     pub(super) trust: DynamicPeeringTrust,
     pub credential_expires: u64,
     pub expires_at_ms: u64,
@@ -221,7 +224,7 @@ pub(crate) struct DynamicLink {
     traffic: super::PeeringTraffic,
     // 仅用于判断发起方的本机映射是否改变，发送目标仍是已认证的网关。
     rebind_pending: bool,
-    // 每条链路独立调度：握手重传、冷启动或已认证路径保活。
+    // 握手重传和冷启动独立于现有通道的保活。
     next_attempt_ms: u64,
 }
 
@@ -284,13 +287,6 @@ impl DynamicLink {
         (active.credential_expires < self.local_grant.expires.min(self.trust.declaration.expires)
             && due > active.established_at_ms)
             .then_some(due)
-    }
-
-    fn schedule_keepalive(&mut self, now: u64) {
-        let keepalive = now.saturating_add(KEEPALIVE_INTERVAL_MS);
-        self.next_attempt_ms = self
-            .replace_at_ms()
-            .map_or(keepalive, |due| keepalive.min(due));
     }
 
     fn schedule_retry(&mut self, now: u64) {
@@ -388,6 +384,14 @@ impl Peering {
                     + usize::from(matches!(link.attempt, Some(DynamicAttempt::Pending(_))))
             })
             .sum()
+    }
+
+    fn dynamic_keepalive_mut(&mut self, key: &[u8; 32]) -> Result<&mut Keepalive> {
+        self.dynamic_links
+            .get_mut(key)
+            .and_then(|link| link.active.as_mut())
+            .map(|entry| &mut entry.keepalive)
+            .ok_or(Error::Invalid("PEERING_NOT_READY"))
     }
 
     pub(super) fn dynamic_session(&self, context: PeerContextId) -> Option<&DynamicPeeringEntry> {
@@ -839,26 +843,54 @@ impl Node {
 
     pub(crate) fn peering_dynamic_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         self.reap_dynamic_peering_sessions(wall, now);
+        // 出站 DATA 和未完成的换钥都不能证明双向可达，旧通道继续独立探测。
         let pending: Vec<_> = self
             .peering
             .dynamic_links
             .iter()
             .filter_map(|(&key, link)| {
-                (now >= link.next_attempt_ms
+                let probe = link
+                    .active
+                    .as_ref()
+                    .is_some_and(|entry| now >= entry.keepalive.next);
+                let dial = now >= link.next_attempt_ms
                     && (link.attempt.is_some()
-                        || link.active.is_some()
-                        || !link.endpoints.is_empty()))
-                .then_some(key)
+                        || (link.active.is_none() && !link.endpoints.is_empty())
+                        || link.replace_at_ms().is_some_and(|due| now >= due));
+                (probe || dial).then_some((key, probe, dial))
             })
             .collect();
         let mut result = Ok(());
-        for key in pending {
-            let tick = self
-                .tick_dynamic_link(key, wall, now)
-                .inspect_err(|error| self.peering.record_dynamic_rejection(&key, error));
-            result = result.and(tick);
+        for (key, probe, dial) in pending {
+            if probe {
+                result = result.and(self.send_dynamic_keepalive(key, wall, now));
+            }
+            if dial {
+                let tick = self
+                    .tick_dynamic_link(key, wall, now)
+                    .inspect_err(|error| self.peering.record_dynamic_rejection(&key, error));
+                result = result.and(tick);
+            }
         }
         result
+    }
+
+    fn send_dynamic_keepalive(&mut self, key: [u8; 32], wall: u64, now: u64) -> Result<()> {
+        self.peering.dynamic_keepalive_mut(&key)?.next = now.saturating_add(KEEPALIVE_INTERVAL_MS);
+        let entry = self.peering.dynamic_links[&key]
+            .active
+            .as_ref()
+            .expect("active session");
+        if !self.live_dynamic_forwarding(entry, wall, now) {
+            return Ok(());
+        }
+        let endpoint = entry.endpoint;
+        let id = entry.instance.link;
+        let payload = Keepalive::probe(entry.instance.handshake_id)?;
+        let frame = self.encode_dynamic(id, &payload, wall)?;
+        self.send_dynamic_peering(endpoint, id, &frame, now)?;
+        self.peering.dynamic_keepalive_mut(&key)?.sent(payload);
+        Ok(())
     }
 
     fn tick_dynamic_link(&mut self, key: [u8; 32], wall: u64, now: u64) -> Result<()> {
@@ -872,17 +904,6 @@ impl Node {
         }
         let id = link.id;
         let address = if let Some(entry) = &link.active {
-            if link.replace_at_ms().is_none_or(|due| now < due) {
-                link.schedule_keepalive(now);
-                let entry = self.peering.dynamic_links[&key]
-                    .active
-                    .as_ref()
-                    .expect("active link");
-                if self.live_dynamic_forwarding(entry, wall, now) {
-                    self.send_dynamic_punch(id, entry.endpoint, now)?;
-                }
-                return Ok(());
-            }
             entry.endpoint.address
         } else {
             // 冷启动每次只选一个地址，即使发送失败也按间隔轮换。
@@ -1089,6 +1110,7 @@ impl Node {
             entry.continuity = continuity;
             entry.generation = generation;
         }
+        entry.keepalive = Keepalive::new(now);
         entry.established_at_ms = now;
         entry.last_active_ms = now;
         let subject = entry.session.grant.subject;
@@ -1115,7 +1137,7 @@ impl Node {
                 channel: old,
             });
         }
-        link.schedule_keepalive(now);
+        link.next_attempt_ms = 0;
         #[cfg(target_os = "linux")]
         if let Some(fact) = previous_fact {
             self.withdraw_cross_link(&fact);
@@ -1210,7 +1232,17 @@ impl Node {
                 .as_ref()
                 .is_some_and(|entry| entry.expired(wall, now))
             {
-                retired.push(link.active.take().expect("expired session"));
+                let entry = link.active.take().expect("expired session");
+                if now >= entry.keepalive.deadline {
+                    link.last_rejection = Some("PEERING_KEEPALIVE_TIMEOUT");
+                    #[cfg(target_os = "linux")]
+                    crate::service::output::emit_level("warn", || {
+                        serde_json::json!({"event":"peering_session_revoked",
+                            "context":crate::management_rpc::hex(&key),
+                            "reason":"PEERING_KEEPALIVE_TIMEOUT"})
+                    });
+                }
+                retired.push(entry);
                 if link.attempt.is_none() {
                     link.schedule_retry(now);
                 }
@@ -1635,6 +1667,7 @@ impl Node {
             generation: 1,
             established_at_ms: now,
             last_active_ms: now,
+            keepalive: Keepalive::new(now),
             not_before: local_grant
                 .not_before
                 .max(session.grant.not_before)
@@ -1725,6 +1758,27 @@ impl Node {
         self.admission.signature(now)?;
         verify_dynamic_control(&frame, id, &link.trust, wall)?;
         let payload = Payload::decode_peering(frame.header.message_type, frame.payload)?;
+        if matches!(payload, Payload::Probe { .. } | Payload::ProbeAck { .. }) {
+            let entry = link
+                .active
+                .as_ref()
+                .filter(|entry| {
+                    entry.endpoint == endpoint && self.live_dynamic_forwarding(entry, wall, now)
+                })
+                .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
+            self.transport_policy().check_peer(
+                bee_core::native::Protocol::Udp,
+                id.remote_node,
+                endpoint.address,
+            )?;
+            let path = entry.instance.handshake_id;
+            let keepalive = self.peering.dynamic_keepalive_mut(&key)?;
+            if let Some(reply) = keepalive.receive(&payload, path, endpoint, frame.sequence, now)? {
+                let out = self.encode_dynamic(id, &reply, wall)?;
+                self.send_dynamic_peering(endpoint, id, &out, now)?;
+            }
+            return Ok(());
+        }
         if let Payload::PeeringReady {
             id: path,
             previous_epoch,
@@ -2109,10 +2163,6 @@ impl Node {
         self.stats.sent_data += 1;
         let entry = link.active.as_mut().expect("active session");
         entry.last_active_ms = entry.last_active_ms.max(now);
-        // 仅出站流量能可靠刷新本地 UDP 映射；保持替换握手的重传时间不变。
-        if link.attempt.is_none() && link.replace_at_ms().is_none_or(|due| now < due) {
-            link.schedule_keepalive(now);
-        }
         Ok(())
     }
 
@@ -2318,7 +2368,9 @@ impl DynamicPeeringEntry {
     }
 
     fn expired(&self, wall: u64, now: u64) -> bool {
-        wall >= self.credential_expires || now >= self.expires_at_ms
+        wall >= self.credential_expires
+            || now >= self.expires_at_ms
+            || now >= self.keepalive.deadline
     }
 
     #[cfg(target_os = "linux")]
@@ -3336,7 +3388,9 @@ mod tests {
                 .is_err()
         );
         assert!(a.close_dynamic_peering_session(only_link(a).id));
-        let retry = only_link(a).next_attempt_ms;
+        // 模拟原直连持续中断，留出完整的跨网邻接公告周期。
+        let retry = 2 * KEEPALIVE_INTERVAL_MS;
+        only_link_mut(a).next_attempt_ms = retry;
         a.add_bootstrap(
             c.enrollment.as_ref().unwrap().own.clone(),
             c.addresses().unwrap(),
@@ -3372,6 +3426,7 @@ mod tests {
         exchange_over_tun(&mut sender, &mut receiver, Some(&mut c), start, 30001);
         let wall = WALL + retry / 1000;
         for now in retry..retry + 6 {
+            c.poll(wall, now).unwrap();
             sender.node.poll(wall, now).unwrap();
             receiver.node.poll(wall, now).unwrap();
         }
@@ -3572,6 +3627,25 @@ mod tests {
         receive_down(b, now);
         b.peering_dynamic_tick(WALL, now).unwrap();
         receive_down(a, now);
+    }
+
+    fn maintain_dynamic_pair(a: &mut Node, b: &mut Node, start: u64, end: u64) {
+        for now in (start..end).step_by(KEEPALIVE_INTERVAL_MS as usize) {
+            let wall = WALL + now / 1000;
+            let exchange = |sender: &mut Node, receiver: &mut Node| {
+                sender.peering_dynamic_tick(wall, now).unwrap();
+                let (source, mut probe) = datagram(receiver);
+                receiver
+                    .datagram_at(0, source, &mut probe, wall, now, true)
+                    .unwrap();
+                let (source, mut ack) = datagram(sender);
+                sender
+                    .datagram_at(0, source, &mut ack, wall, now, true)
+                    .unwrap();
+            };
+            exchange(a, b);
+            exchange(b, a);
+        }
     }
 
     fn renew_grants(a: &mut Node, b: &mut Node, issuer: &Identity) {
@@ -4360,6 +4434,9 @@ mod tests {
         assert_eq!(session.authorized_until, WALL + 200);
         assert!(session.expires_at_ms < 201_000);
         for (i, now) in [2003, 199_999, 200_001, 201_000].into_iter().enumerate() {
+            if i == 1 {
+                maintain_dynamic_pair(&mut a.node, &mut b.node, 2002 + KEEPALIVE_INTERVAL_MS, now);
+            }
             a.transmit(
                 &mut b,
                 &tcp(0x18, 14 + i as u32 * 256, 51, &[i as u8; 256]),
@@ -5085,7 +5162,13 @@ mod tests {
             .unwrap();
         let (source, keepalive) = datagram(&a);
         assert_eq!(source, b_addr);
-        assert!(is_binding_request(&keepalive));
+        assert_eq!(
+            SignedFrame::decode(&keepalive, UDP_MAX)
+                .unwrap()
+                .header
+                .message_type,
+            0x04
+        );
         assert_eq!(b.stats.udp_sent_frames, sent + 1);
         assert_eq!(b.stats.stun_requests, 0);
         assert_eq!(
@@ -5161,7 +5244,7 @@ mod tests {
     }
 
     #[test]
-    fn outgoing_data_defers_keepalive_and_output_denial_is_rate_limited() {
+    fn outgoing_data_does_not_defer_authenticated_keepalive_and_output_denial_is_rate_limited() {
         let dir = TempDir::new("bee-direct-keepalive");
         let (mut a, mut b, context) = pending_pair(dir.path());
         exchange_ready(&mut a, &mut b, 2);
@@ -5169,25 +5252,49 @@ mod tests {
         a.send_peering_ip(context, &packet(20), WALL, 5000).unwrap();
         deliver(&mut b, 5000);
         let sent = a.stats.udp_sent_frames;
-        a.peering_dynamic_tick(WALL, 2 + KEEPALIVE_INTERVAL_MS)
-            .unwrap();
+        let due = 2 + KEEPALIVE_INTERVAL_MS;
+        a.peering_dynamic_tick(WALL, due - 1).unwrap();
         assert_eq!(a.stats.udp_sent_frames, sent);
-        let due = 5000 + KEEPALIVE_INTERVAL_MS;
         a.peering_dynamic_tick(WALL, due).unwrap();
-        assert!(bee_wire::stun::is_binding_request(&deliver(&mut b, due)));
+        deliver(&mut b, due);
+        let mut ack = deliver(&mut a, due);
+        let deadline = due + super::super::KEEPALIVE_TIMEOUT_MS;
+        assert_eq!(
+            a.peering
+                .dynamic_session(context)
+                .unwrap()
+                .keepalive
+                .deadline,
+            deadline
+        );
+        assert!(
+            a.datagram_at(0, b.addresses().unwrap()[0], &mut ack, WALL, due + 1, true)
+                .is_err()
+        );
         assert_eq!(a.stats.udp_sent_frames, sent + 1);
-        assert_eq!(only_link(&b).next_attempt_ms, 2 + KEEPALIVE_INTERVAL_MS);
+        assert_eq!(
+            only_link(&b).active.as_ref().unwrap().keepalive.next,
+            2 + KEEPALIVE_INTERVAL_MS
+        );
         b.output = crate::Bucket::new(1, 1);
         assert!(matches!(
             b.peering_dynamic_tick(WALL, due),
             Err(Error::Invalid("PEERING_OUTPUT_DENIED"))
         ));
         b.peering_dynamic_tick(WALL, due + 1).unwrap();
-        assert_eq!(only_link(&b).next_attempt_ms, due + KEEPALIVE_INTERVAL_MS);
+        assert_eq!(
+            only_link(&b).active.as_ref().unwrap().keepalive.next,
+            due + KEEPALIVE_INTERVAL_MS
+        );
         assert_eq!(
             b.peering.dynamic_session(context).unwrap().last_active_ms,
             5000
         );
+        a.reap_dynamic_peering_sessions(WALL, deadline - 1);
+        assert!(a.peering.dynamic_session(context).is_some());
+        a.reap_dynamic_peering_sessions(WALL, deadline);
+        assert!(a.peering.dynamic_session(context).is_none());
+        assert!(a.peering_routes().is_empty());
     }
 
     #[test]
@@ -5560,7 +5667,7 @@ mod tests {
     #[test]
     fn peering_dynamic_forwarding_session_requires_live_registration_and_prefers_static() {
         let dir = TempDir::new("bee-dynamic-forwarding");
-        let (_, mut node, _) = peering_dynamic_registered(dir.path());
+        let (mut peer, mut node, _) = peering_dynamic_registered(dir.path());
         let entry = node.peering.dynamic_sessions().next().unwrap();
         let context = entry.instance.link.context().unwrap();
         let expected = entry.forwarding();
@@ -5576,10 +5683,12 @@ mod tests {
         ));
         node.peering.peers.remove(&context.bytes()).unwrap();
         node.peering.own = None;
+        peer.peering.peers.remove(&context.bytes()).unwrap();
         assert_eq!(
             node.peering_forwarding_session(context, WALL, 1).unwrap(),
             expected
         );
+        maintain_dynamic_pair(&mut peer, &mut node, 1 + KEEPALIVE_INTERVAL_MS, deadline);
         assert_eq!(
             node.peering_forwarding_session(context, expiry - 1, deadline - 1)
                 .unwrap(),
@@ -5904,7 +6013,7 @@ mod tests {
         let (mut a, mut b, local, remote, _) = peering_dynamic_fixture(dir.path());
         let mut original = None;
         for i in 0..DYNAMIC_SESSION_LIMIT {
-            let now = (i as u64) * 2_000;
+            let now = (i as u64) * 400;
             let attempt = a
                 .start_dynamic_peering(
                     [2; 6],
@@ -5940,7 +6049,7 @@ mod tests {
             }
             rekey_session(&mut a, link, id);
         }
-        let now = (DYNAMIC_SESSION_LIMIT as u64) * 2_000;
+        let now = (DYNAMIC_SESSION_LIMIT as u64) * 400;
         let existing = original.unwrap();
         assert!(a.dynamic_peering_capacity(existing).is_ok());
         let mut new_link = existing;
