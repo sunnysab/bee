@@ -1367,8 +1367,6 @@ impl Node {
         self.control_routes(&graph, now);
         #[cfg(target_os = "linux")]
         self.control_peering_routes(&graph, &cross);
-        #[cfg(target_os = "linux")]
-        self.select_member_gateways(&graph, wall, now);
         let edges: BTreeSet<_> = graph
             .links
             .iter()
@@ -1406,6 +1404,9 @@ impl Node {
                 self.record_drop(error);
             }
         }
+        // 控制路由可达时，业务路径仍可能受本机路径策略限制。等本轮建路结果更新后再选网关。
+        #[cfg(target_os = "linux")]
+        self.select_member_gateways(&graph, wall, now);
         Ok(())
     }
     #[cfg(target_os = "linux")]
@@ -1435,6 +1436,7 @@ impl Node {
                         .check_management_access(gateway, true, Some(now))
                         .is_ok()
                     && self.gateway_advertised(gateway, context, wall, now)
+                    && self.mesh_path_ready(gateway, now)
             };
             let best = group.candidates.iter().copied().find(eligible);
             let previous = group.recovering.take();

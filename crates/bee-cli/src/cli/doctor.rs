@@ -505,10 +505,27 @@ fn gateway_selection(report: &mut Report, mapping: &Value, context: &str) {
         mapping.get("selected_gateway"),
         mapping.get("selected_context"),
     ) {
-        (Some(Value::String(gateway)), Some(Value::String(selected))) => (
-            Level::Ok,
-            format!("成员已选网关 {gateway}，已选上下文 {selected}"),
-        ),
+        (Some(Value::String(gateway)), Some(Value::String(selected))) => {
+            let usable = candidates.iter().any(|candidate| {
+                candidate["gateway"].as_str() == Some(gateway)
+                    && candidate["context"].as_str() == Some(selected)
+                    && candidate["advertised"] == true
+                    && candidate["path_ready"] == true
+            });
+            if usable {
+                (
+                    Level::Ok,
+                    format!("成员已选网关 {gateway}，已选上下文 {selected}"),
+                )
+            } else {
+                (
+                    Level::Warning,
+                    format!(
+                        "已选网关 {gateway} 的上下文 {selected} 缺少有效公告或可用路径，请复查网关选择"
+                    ),
+                )
+            }
+        }
         (Some(Value::Null), Some(Value::Null)) => (
             Level::Warning,
             "成员未选中网关，请核对路径、成员权限和可达性公告".into(),
@@ -529,7 +546,14 @@ fn gateway_selection(report: &mut Report, mapping: &Value, context: &str) {
                 Some(false) => "未见有效公告",
                 None => "未报告",
             };
-            format!("网关 {gateway}，上下文 {context}，可达性公告 {advertisement}")
+            let path = match candidate["path_ready"].as_bool() {
+                Some(true) => "可用",
+                Some(false) => "不可用，请检查到该网关的路径策略和邻居连接",
+                None => "未报告",
+            };
+            format!(
+                "网关 {gateway}，上下文 {context}，可达性公告 {advertisement}，本网业务路径 {path}"
+            )
         })
         .collect::<Vec<_>>()
         .join(" / ");

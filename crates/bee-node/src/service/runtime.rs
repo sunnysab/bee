@@ -1533,6 +1533,7 @@ pub(crate) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
                     json!(group.candidates.iter().map(|(gateway, context)| json!({
                     "gateway": hex(gateway), "context": hex(&context.bytes()),
                     "advertised": node.gateway_advertised(*gateway, *context, wall, now),
+                    "path_ready": node.mesh_path_ready(*gateway, now),
                 })).collect::<Vec<_>>());
             }
             if let Some(link) = node.peering.dynamic_links.get(&route.context.bytes())
