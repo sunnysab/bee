@@ -1002,7 +1002,9 @@ impl Node {
             return self.flush_dynamic(key, wall, now);
         }
         let id = link.id;
-        let dns = link.dial_dns();
+        // 凭据换代优先使用已认证地址。本机换址后仍需从 DNS 重新发现对端。
+        let dns = link.dial_dns()
+            && (link.rebind_pending || link.replace_at_ms().is_none_or(|due| now < due));
         let address = if dns {
             let address = link.dns_candidates[0];
             link.dns_candidates.rotate_left(1);
@@ -4986,6 +4988,11 @@ mod tests {
         deliver(&mut b, 3);
         assert_eq!(b.receive_peering_ip(WALL, 3).unwrap().packet, ip(0));
         renew_grants(&mut a, &mut b, &issuer);
+        // DNS 指向尚未握手的新地址时，原会话仍须能按期换钥。
+        let stale = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        only_link_mut(&mut a).endpoints.clear();
+        a.refresh_gateway_candidates(context, vec![stale.local_addr().unwrap()], 4);
+        assert!(only_link(&a).dial_dns());
         // 持续出站不能推迟续签。第一个包留在 inbox，第二个包留在网络中。
         a.send_peering_ip(context, &ip(1), WALL, 1999).unwrap();
         deliver(&mut b, 1999);
