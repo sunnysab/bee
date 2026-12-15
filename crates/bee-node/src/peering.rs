@@ -107,6 +107,12 @@ pub struct GatewayConfig {
     pub endpoints: Vec<SocketAddr>,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct GatewayGroup {
+    pub candidates: Vec<(NodeId, PeerContextId)>,
+    pub selected: Option<(NodeId, PeerContextId)>,
+}
+
 #[derive(Default)]
 pub(crate) struct Peering {
     observed_external: [Option<SocketAddr>; crate::MAX_BIND_ADDRESSES],
@@ -117,6 +123,8 @@ pub(crate) struct Peering {
     own: Option<LocalTicket>,
     #[cfg(target_os = "linux")]
     routes: Vec<PeeringRoute>,
+    #[cfg(target_os = "linux")]
+    pub(crate) gateway_groups: BTreeMap<PeerContextId, GatewayGroup>,
 }
 
 #[cfg(target_os = "linux")]
@@ -467,6 +475,7 @@ impl Node {
             || !self.transports.require_hop_auth
             || self.transports.tcp_only
             || configs.is_empty()
+            || configs.len() > 32
             || configs.len() > self.limits.sessions.min(self.limits.handshakes)
         {
             return Err(Error::Invalid("BAD_PEERING_CONFIGURATION"));
@@ -535,6 +544,23 @@ impl Node {
         self.peering.endpoints = state.endpoints;
         self.peering.own = state.own;
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn gateway_advertisement(&self, wall: u64, now: u64) -> Option<Vec<[u8; 16]>> {
+        if self.peering.peers.is_empty() {
+            return None;
+        }
+        let mut contexts: Vec<_> = self
+            .peering
+            .peers
+            .values()
+            .map(|peer| peer.config.trust.context())
+            .filter(|context| self.verified_gateway(*context, wall, now).is_some())
+            .map(|context| context.bytes()[..16].try_into().expect("fixed width"))
+            .collect();
+        contexts.dedup();
+        Some(contexts)
     }
 
     // 状态查询还要覆盖等待首次握手或重试的配置，转发仍只使用已发布的路由。
@@ -794,6 +820,12 @@ impl Node {
             .ok_or(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))?;
         let previous = peer.active.as_ref().map(|channel| channel.endpoint.address);
         let result = f(self, &mut peer);
+        #[cfg(target_os = "linux")]
+        if previous.is_some() != peer.active.is_some()
+            && let Some(state) = &mut self.enrollment
+        {
+            state.autonomy.request_refresh();
+        }
         // 候选地址只属于握手。双方确认 READY 后才允许 DATA，撤销时同时释放地址。
         if peer.config.endpoints.is_empty() {
             let current = peer.active.as_ref().map(|channel| channel.endpoint.address);

@@ -21,6 +21,7 @@ const MAGIC: [u8; 4] = *b"TOPO";
 const DOMAIN: &[u8] = b"mesh-topology-v1\0";
 const KIND_NODE: u8 = 1;
 const KIND_LINK: u8 = 2;
+const KIND_GATEWAYS: u8 = 0x05;
 const KIND_CROSS_LINK: u8 = 0x04;
 const PREFIX_LEN: usize = 69;
 const SIG_LEN: usize = 64;
@@ -85,6 +86,11 @@ fn unique_hints(endpoints: &[EndpointHint]) -> Result<()> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
+    /// 本网网关的已认证跨网上下文摘要。空列表撤销先前公布的可达性。
+    Gateways {
+        boot: [u8; 16],
+        contexts: Vec<[u8; 16]>,
+    },
     Node {
         noise_static: [u8; 32],
         boot: [u8; 16],
@@ -228,6 +234,7 @@ impl Record {
     fn kind(&self) -> u8 {
         match &self.body {
             Body::Node { .. } => KIND_NODE,
+            Body::Gateways { .. } => KIND_GATEWAYS,
             Body::Link { .. } => KIND_LINK,
             Body::CrossLink { .. } => KIND_CROSS_LINK,
         }
@@ -236,6 +243,12 @@ impl Record {
     fn payload(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         match &self.body {
+            Body::Gateways { boot, contexts } => {
+                out.extend(boot);
+                for context in contexts {
+                    out.extend(context);
+                }
+            }
             Body::Node {
                 noise_static,
                 boot,
@@ -338,6 +351,14 @@ impl Record {
             return Err(Error::Invalid("ZERO_ORIGIN"));
         }
         match &self.body {
+            Body::Gateways { boot, contexts } => {
+                if *boot == [0; 16]
+                    || contexts.len() > 32
+                    || contexts.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err(Error::Invalid("BAD_GATEWAY_RECORD"));
+                }
+            }
             Body::Node {
                 noise_static,
                 boot,
@@ -489,6 +510,15 @@ impl Record {
 impl Body {
     fn decode(kind: u8, payload: &[u8]) -> Result<Self> {
         match kind {
+            KIND_GATEWAYS => {
+                if !(16..=528).contains(&payload.len()) || !payload.len().is_multiple_of(16) {
+                    return Err(Error::Invalid("BAD_GATEWAY_RECORD"));
+                }
+                Ok(Self::Gateways {
+                    boot: payload[..16].try_into().expect("width checked"),
+                    contexts: payload[16..].as_chunks::<16>().0.to_vec(),
+                })
+            }
             KIND_NODE => {
                 if payload.len() < NODE_FIXED {
                     return Err(Error::Invalid("BAD_PAYLOAD_LENGTH"));
@@ -752,6 +782,7 @@ fn up_parts(record: Option<&Record>) -> Option<UpParts> {
 pub struct Topology {
     network: NetworkId,
     nodes: BTreeMap<NodeId, NodeSlot>,
+    gateways: BTreeMap<NodeId, NodeSlot>,
     links: BTreeMap<LinkKey, LinkSlot>,
     cross_links: BTreeMap<CrossKey, CrossSlot>,
 }
@@ -761,6 +792,7 @@ impl Topology {
         Ok(Self {
             network,
             nodes: BTreeMap::new(),
+            gateways: BTreeMap::new(),
             links: BTreeMap::new(),
             cross_links: BTreeMap::new(),
         })
@@ -784,6 +816,10 @@ impl Topology {
     /// Replay preflight only; callers still need signature and authorization checks before mutation.
     pub fn check_sequence(&self, record: &Record) -> Result<bool> {
         let prior = match &record.body {
+            Body::Gateways { .. } => self
+                .gateways
+                .get(&record.id())
+                .map(|s| (s.sequence, s.fingerprint)),
             Body::Node { .. } => self
                 .nodes
                 .get(&record.id())
@@ -834,6 +870,31 @@ impl Topology {
         let sequence = record.sequence;
         let origin = record.id();
         let node = match &record.body {
+            Body::Gateways { boot, .. } => {
+                if !grant.data {
+                    return Err(Error::Invalid("DATA_DENIED"));
+                }
+                if !self.check_sequence(&record)? {
+                    return Ok(false);
+                }
+                if !self.gateways.contains_key(&origin) && self.gateways.len() >= MAX_NODES {
+                    return Err(Error::Invalid("NODE_QUOTA"));
+                }
+                self.gateways.insert(
+                    origin,
+                    NodeSlot {
+                        sequence,
+                        fingerprint,
+                        deadline,
+                        auth_expires: grant.expires,
+                        revision: grant.revision,
+                        relay: false,
+                        boot: *boot,
+                        record: Some(record),
+                    },
+                );
+                return Ok(true);
+            }
             Body::Node { boot, relay, .. } => Some((*boot, *relay)),
             Body::Link { .. } => None,
             Body::CrossLink { .. } => return Err(Error::Invalid("BAD_RECORD_KIND")),
@@ -844,7 +905,7 @@ impl Topology {
                 transport,
                 ..
             } => Some((origin, *neighbor, *transport)),
-            Body::Node { .. } | Body::CrossLink { .. } => None,
+            Body::Node { .. } | Body::Gateways { .. } | Body::CrossLink { .. } => None,
         };
         if let Some((boot, relay)) = node {
             let existing = self
@@ -1071,7 +1132,7 @@ impl Topology {
 
     /// Drop expired live payloads but keep the replay floor and its slot.
     pub fn expire(&mut self, wall: u64, now: u64) {
-        for slot in self.nodes.values_mut() {
+        for slot in self.nodes.values_mut().chain(self.gateways.values_mut()) {
             if slot.record.is_some() && !slot.live(wall, now) {
                 slot.record = None;
             }
@@ -1090,6 +1151,9 @@ impl Topology {
 
     /// Revocation keeps sequence floors so old records cannot come back later.
     pub fn remove_member(&mut self, id: NodeId) {
+        if let Some(slot) = self.gateways.get_mut(&id) {
+            slot.record = None;
+        }
         if let Some(slot) = self.nodes.get_mut(&id) {
             slot.record = None;
         }
@@ -1119,9 +1183,25 @@ impl Topology {
         slot.record.as_ref()
     }
 
+    /// 仅返回与当前节点启动实例和票据版本一致的网关公告。
+    pub fn gateway_contexts(&self, id: &NodeId, wall: u64, now: u64) -> Option<&[[u8; 16]]> {
+        let node = self.nodes.get(id)?;
+        let slot = self.gateways.get(id)?;
+        if !node.live(wall, now)
+            || !slot.live(wall, now)
+            || (node.boot, node.revision) != (slot.boot, slot.revision)
+        {
+            return None;
+        }
+        match &slot.record.as_ref()?.body {
+            Body::Gateways { contexts, .. } => Some(contexts),
+            _ => None,
+        }
+    }
+
     pub fn records(&self, wall: u64, now: u64) -> Vec<Record> {
         let mut out = Vec::new();
-        for slot in self.nodes.values() {
+        for slot in self.nodes.values().chain(self.gateways.values()) {
             if slot.live(wall, now) {
                 out.extend(slot.record.clone());
             }
@@ -1139,6 +1219,7 @@ impl Topology {
         let records = || {
             self.nodes
                 .values()
+                .chain(self.gateways.values())
                 .filter(|s| s.live(wall, now))
                 .filter_map(|s| s.record.as_ref())
                 .chain(
@@ -1691,6 +1772,23 @@ mod tests {
         assert_eq!(bytes.len(), PREFIX_LEN + LINK_PAYLOAD + SIG_LEN);
         assert_eq!(Record::decode(&bytes).unwrap(), link);
         assert!(link.check_received(100).is_ok());
+
+        let gateways = Record::sign(
+            Body::Gateways {
+                boot: [4; 16],
+                contexts: vec![[1; 16], [2; 16]],
+            },
+            &identity,
+            NET,
+            9,
+            100,
+            130,
+        )
+        .unwrap();
+        let bytes = gateways.encode().unwrap();
+        assert_eq!(bytes.len(), PREFIX_LEN + 3 * 16 + SIG_LEN);
+        assert_eq!(Record::decode(&bytes).unwrap(), gateways);
+        assert!(gateways.check_received(100).is_ok());
     }
 
     #[test]

@@ -53,6 +53,7 @@ fn same_cross_session(a: &CrossLinkSession, b: &CrossLinkSession) -> bool {
 #[derive(Clone, PartialEq, Eq)]
 enum Key {
     Ticket(NodeId),
+    Gateways(NodeId),
     Node(NodeId),
     Link(NodeId, NodeId, TransportKind),
     CrossLink(NetworkId, NodeId, NetworkId, NodeId, TransportKind),
@@ -1128,7 +1129,7 @@ impl Node {
             targets.retain(|peer| *peer != ingress);
         }
         // A member ignores topology records signed by itself; tickets are different.
-        if let Key::Node(author) | Key::Link(author, ..) = &key {
+        if let Key::Node(author) | Key::Gateways(author) | Key::Link(author, ..) = &key {
             targets.retain(|peer| peer != author);
         }
         if targets.is_empty() {
@@ -1147,7 +1148,10 @@ impl Node {
                 f.repair &= repair;
                 return;
             }
-            if matches!(key, Key::Node(_) | Key::Link(..) | Key::CrossLink(..)) {
+            if matches!(
+                key,
+                Key::Node(_) | Key::Gateways(_) | Key::Link(..) | Key::CrossLink(..)
+            ) {
                 // A refresh must not move unsent neighbors behind ones already served.
                 let mut pending = std::mem::take(&mut f.targets);
                 pending.retain(|peer| targets.contains(peer));
@@ -1495,6 +1499,14 @@ impl Node {
                 now,
             );
             if let Err(error) = published {
+                self.stats.control_errors += 1;
+                self.record_drop(error);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(contexts) = self.gateway_advertisement(wall, now)
+                && let Err(error) =
+                    self.publish_record(Body::Gateways { boot, contexts }, wall, now)
+            {
                 self.stats.control_errors += 1;
                 self.record_drop(error);
             }
@@ -2078,6 +2090,7 @@ fn cross_record_key(record: &Record) -> Result<Key> {
 fn member_record_key(body: &Body, origin: NodeId) -> Result<Key> {
     match body {
         Body::Node { .. } => Ok(Key::Node(origin)),
+        Body::Gateways { .. } => Ok(Key::Gateways(origin)),
         Body::Link {
             neighbor,
             transport,

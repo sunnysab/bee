@@ -1328,6 +1328,17 @@ fn configure_member_peering(
             }
             gateways.push(gateway);
         }
+        if !mapping.alternatives.is_empty() {
+            let mut candidates = vec![(mapping.local_gateway, mapping.context)];
+            candidates.extend(mapping.alternatives);
+            node.peering.gateway_groups.insert(
+                mapping.context,
+                crate::peering::GatewayGroup {
+                    candidates,
+                    selected: None,
+                },
+            );
+        }
         routes.push(crate::peering::PeeringRoute {
             context: mapping.context,
             local_gateway: mapping.local_gateway,
@@ -1428,6 +1439,17 @@ pub(crate) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
                 "last_rejection": status.last_rejection,
                 "traffic": status.traffic,
             });
+            if let Some(group) = node.peering.gateway_groups.get(&route.context) {
+                mapping["selected_gateway"] =
+                    json!(group.selected.map(|(gateway, _)| hex(&gateway)));
+                mapping["selected_context"] =
+                    json!(group.selected.map(|(_, context)| hex(&context.bytes())));
+                mapping["gateway_candidates"] =
+                    json!(group.candidates.iter().map(|(gateway, context)| json!({
+                    "gateway": hex(gateway), "context": hex(&context.bytes()),
+                    "advertised": node.gateway_advertised(*gateway, *context, wall, now),
+                })).collect::<Vec<_>>());
+            }
             if let Some(link) = node.peering.dynamic_links.get(&route.context.bytes())
                 && link.renewal.is_some()
             {

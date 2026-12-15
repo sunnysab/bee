@@ -1260,6 +1260,8 @@ impl Node {
         self.control_routes(&graph, now);
         #[cfg(target_os = "linux")]
         self.control_peering_routes(&graph, &cross);
+        #[cfg(target_os = "linux")]
+        self.select_member_gateways(&graph, wall, now);
         let edges: BTreeSet<_> = graph
             .links
             .iter()
@@ -1299,6 +1301,42 @@ impl Node {
         }
         Ok(())
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn gateway_advertised(
+        &self,
+        gateway: NodeId,
+        context: PeerContextId,
+        wall: u64,
+        now: u64,
+    ) -> bool {
+        self.enrollment
+            .as_ref()
+            .and_then(|e| e.autonomy.topology.gateway_contexts(&gateway, wall, now))
+            .is_some_and(|contexts| contexts.iter().any(|hint| *hint == context.bytes()[..16]))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn select_member_gateways(&mut self, graph: &GraphSnapshot, wall: u64, now: u64) {
+        let state = self.enrollment.as_ref().expect("enabled");
+        let mut groups = std::mem::take(&mut self.peering.gateway_groups);
+        for group in groups.values_mut() {
+            group.selected = group
+                .candidates
+                .iter()
+                .copied()
+                .find(|&(gateway, context)| {
+                    graph.nodes.contains_key(&gateway)
+                        && state.controller.routes.contains_key(&gateway)
+                        && self.check_member_lease(gateway, now, true).is_ok()
+                        && self
+                            .check_management_access(gateway, true, Some(now))
+                            .is_ok()
+                        && self.gateway_advertised(gateway, context, wall, now)
+                });
+        }
+        self.peering.gateway_groups = groups;
+    }
+
     #[cfg(target_os = "linux")]
     fn control_peering_routes(
         &mut self,

@@ -662,6 +662,7 @@ pub(super) struct PeeringMapping {
     pub local_gateway: NodeId,
     pub remote: (NetworkId, NodeId),
     pub gateway: Option<crate::peering::GatewayConfig>,
+    pub alternatives: Vec<(NodeId, bee_core::PeerContextId)>,
     pub export_prefixes: Vec<bee_core::routing::CidrPrefix>,
     pub import_prefixes: Vec<bee_core::routing::CidrPrefix>,
 }
@@ -929,6 +930,7 @@ fn peering_config(
     for item in field.array(1..=32)? {
         item.keys(&[
             "local_gateway",
+            "alternatives",
             "remote_gateway",
             "remote_network",
             "remote_authority",
@@ -945,6 +947,25 @@ fn peering_config(
         let context = PeerContextId::derive(pair_local, remote).map_err(|_| item.invalid())?;
         if remote.1 == local.1 || !contexts.insert(context) {
             return Err(item.error("PEERING_CONTEXT_COLLISION"));
+        }
+        let mut alternatives = Vec::new();
+        if let Some(options) = item.optional("alternatives") {
+            if local_gateway == local.1 {
+                return Err(options.invalid());
+            }
+            let mut local_ids = BTreeSet::from([local.1, local_gateway]);
+            let mut remote_ids = BTreeSet::from([local.1, remote.1]);
+            for pair in options.array(1..=7)? {
+                pair.keys(&["local_gateway", "remote_gateway"])?;
+                let near = pair.child("local_gateway").decode()?;
+                let far = pair.child("remote_gateway").decode()?;
+                let key = PeerContextId::derive((local.0, near), (remote.0, far))
+                    .map_err(|_| pair.invalid())?;
+                if !local_ids.insert(near) || !remote_ids.insert(far) || !contexts.insert(key) {
+                    return Err(pair.error("PEERING_CONTEXT_COLLISION"));
+                }
+                alternatives.push((near, key));
+            }
         }
         let gateway = if local_gateway == local.1 {
             let pin = item.child("remote_authority");
@@ -1042,6 +1063,7 @@ fn peering_config(
             local_gateway,
             remote,
             gateway,
+            alternatives,
             export_prefixes,
             import_prefixes,
         });
@@ -2259,6 +2281,11 @@ mod routing_tests {
         assert_eq!(accepted[0].local_gateway, [1; 32]);
         assert_eq!(accepted[0].remote, ([4; 6], [2; 32]));
         assert!(accepted[0].gateway.is_none());
+        let mut paired = mapping.clone();
+        paired[0]["alternatives"] = serde_json::json!([{"local_gateway":"06".repeat(32), "remote_gateway":"07".repeat(32)}]);
+        assert_eq!(parse(&paired).unwrap()[0].alternatives[0].0, [6; 32]);
+        paired[0]["alternatives"][0]["local_gateway"] = serde_json::json!("01".repeat(32));
+        assert!(parse(&paired).is_err());
         for prefix in [
             "10.2.0.1/24",
             "10.1.0.0/24",

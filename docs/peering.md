@@ -44,6 +44,21 @@ export_prefixes = ["10.40.0.0/24"]
 import_prefixes = ["10.50.0.0/24"]
 ```
 
+### 网关故障切换
+
+Linux 普通成员可在同一 `[[peering]]` 下追加以下配置，为同一对网络和前缀指定备用网关对。主网关仍由 `local_gateway` 和 `remote_gateway` 指定。
+
+```toml
+alternatives = [{ local_gateway = "A_BACKUP_NODE_ID", remote_gateway = "B_BACKUP_NODE_ID" }]
+```
+
+可配置 1–7 对备用网关，每侧的网关身份不得重复。对侧普通成员把本地与远端标识互换，保持同一优先顺序。每对网关单独配置相同的前缀范围，各自建立会话，并在两个网络分别授权自己的 context。网关本身不填写 `alternatives`。
+
+网关在本网发布有签名的可达性公告。普通成员从主网关开始按配置顺序选择首个可达、符合成员权限且公告包含对应上下文的网关。没有符合要求的网关时不转用普通路由。公告最长有效 30 秒，网关失联后需等待路径或公告失效。主网关恢复后优先使用它。防火墙连接状态不在网关间复制，切换后已有 TCP 连接可能需要重建。单网关配置不依赖公告。
+
+在 `bee member status --json` 的 `peering.mappings[]` 中，`gateway_candidates` 列出候选和公告状态，`selected_gateway` 和 `selected_context` 表示实际选择。没有可用候选时两者均为 `null`。
+
+
 B 网络的普通成员按对称关系配置。每份成员配置最多 32 项 peering；修改后重启成员生效。
 
 ## 三段授权

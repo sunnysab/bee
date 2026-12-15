@@ -472,6 +472,13 @@ impl Node {
         &self.peering.routes
     }
 
+    pub(crate) fn member_gateway(&self, route: &PeeringRoute) -> Option<NodeId> {
+        match self.peering.gateway_groups.get(&route.context) {
+            Some(group) => group.selected.map(|(gateway, _)| gateway),
+            None => Some(route.local_gateway),
+        }
+    }
+
     pub(crate) fn peering_import(&self, remote: IpAddr) -> Option<&PeeringRoute> {
         self.peering_routes()
             .iter()
@@ -500,7 +507,7 @@ impl Node {
             own
         };
         peer != own
-            && (route.local_gateway == own || route.local_gateway == peer)
+            && (route.local_gateway == own || self.member_gateway(route) == Some(peer))
             && route.exports(local)
             && route.imports(remote)
             && self.peering_is_member_address(local, local_owner, now)

@@ -308,7 +308,8 @@ fn routed_peer(
         && let Some(route) = node.peering_import(destination)
     {
         return (route.local_gateway != node.id() && route.imports(destination))
-            .then_some(route.local_gateway);
+            .then(|| node.member_gateway(route))
+            .flatten();
     }
     if node.routing_enabled() {
         match node.routing_next_hop(destination) {
