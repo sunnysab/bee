@@ -2322,13 +2322,17 @@ pub(crate) mod tests {
             let binds = [mapped[0], bound[1]];
             assert!(
                 node.transports
-                    .refresh_udp_links(&Vec::new(), &binds, &[None, None])
+                    .refresh_udp_links(&Vec::new(), &binds, &[None, None], 30_003)
             );
             assert_eq!(node.local_node_endpoints(30_003).unwrap(), expected[1..2]);
             assert!(
                 node.transports
-                    .refresh_udp_links(&Vec::new(), &bound, &[None, None])
+                    .refresh_udp_links(&Vec::new(), &bound, &[None, None], 30_004)
             );
+            assert!(node.transports.udp_available(0));
+            assert!(node.transports.udp_recovering(0, 30_004));
+            assert!(!node.transports.udp_recovering(1, 30_004));
+            assert!(!node.transports.udp_recovering(0, 32_004));
             assert_eq!(node.local_node_endpoints(30_004).unwrap(), expected[..2]);
         }
     }

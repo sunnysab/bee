@@ -1944,7 +1944,7 @@ async fn serve_config(
                 next_bind_refresh = now.saturating_add(1_000);
                 let current = crate::bind::discover();
                 let links_changed = current.as_ref().is_ok_and(|interfaces| {
-                    node.transports.refresh_udp_links(interfaces, &binds, &bind_interfaces)
+                    node.transports.refresh_udp_links(interfaces, &binds, &bind_interfaces, now)
                 });
                 if links_changed {
                     node.invalidate_local_publication();

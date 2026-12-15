@@ -165,7 +165,7 @@ impl Node {
     ) -> impl Iterator<Item = (Endpoint, u64)> + '_ {
         self.transports.ready_transports(peer, now)
     }
-    fn endpoint_rank(&self, peer: NodeId) -> impl Fn(Endpoint) -> u8 + Copy + '_ {
+    fn endpoint_rank(&self, peer: NodeId, now: u64) -> impl Fn(Endpoint) -> u8 + Copy + '_ {
         let confirmed = self
             .transports
             .neighbors
@@ -175,7 +175,10 @@ impl Node {
             // 双向公告只调整已验证候选的顺序，不阻止探测和恢复另一地址族。
             let family = usize::from(endpoint.address.is_ipv6());
             if !endpoint.tcp && !confirmed[family] && confirmed[1 - family] {
-                return 2;
+                return 4;
+            }
+            if !endpoint.tcp && self.transports.udp_recovering(endpoint.socket, now) {
+                return 2 + self.path_runtime.endpoint_family_rank(endpoint);
             }
             self.path_runtime.endpoint_family_rank(endpoint)
         }
@@ -187,7 +190,7 @@ impl Node {
         ipv6: Option<bool>,
     ) -> Result<Endpoint> {
         self.transports
-            .ready_endpoint(peer, now, ipv6, self.endpoint_rank(peer))
+            .ready_endpoint(peer, now, ipv6, self.endpoint_rank(peer, now))
     }
     pub(crate) fn ready_data_endpoint(
         &self,
@@ -195,7 +198,7 @@ impl Node {
         now: u64,
         ipv6: Option<bool>,
     ) -> Result<Endpoint> {
-        let rank = self.endpoint_rank(peer);
+        let rank = self.endpoint_rank(peer, now);
         let select = |family| {
             self.transports.ready_data_endpoint(
                 peer,
@@ -233,7 +236,7 @@ impl Node {
             peer,
             now,
             &self.session_engine.hop_preferred,
-            self.endpoint_rank(peer),
+            self.endpoint_rank(peer, now),
         )
     }
     pub(super) fn ready_forward_endpoint(
@@ -249,7 +252,7 @@ impl Node {
             len,
             ipv6,
             &self.session_engine.hop_preferred,
-            self.endpoint_rank(peer),
+            self.endpoint_rank(peer, now),
         )
     }
     pub(super) fn validated_until(&self, peer: NodeId, endpoint: Endpoint) -> Option<u64> {
