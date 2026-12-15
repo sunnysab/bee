@@ -145,6 +145,20 @@ impl State {
         }
     }
 
+    pub(crate) fn relay_rekeyed(&mut self, relay: NodeId) {
+        // 旧首跳密钥失效时立即复核，仍由 reconcile 检查会话、授权、拓扑和退避。
+        if self.manager.mode() == ScheduleMode::Failover
+            && self.targets.values().any(|target| {
+                target
+                    .paths
+                    .iter()
+                    .any(|p| p.hops.len() > 2 && p.hops[1] == relay)
+            })
+        {
+            self.next_tick = 0;
+        }
+    }
+
     pub(crate) fn relay_ready(&mut self, peer: NodeId, path: PathId) {
         // 只提前调度，不重置建路退避。一次收包中的多个 READY 合并到同一轮。
         if self.manager.mode() == ScheduleMode::Failover

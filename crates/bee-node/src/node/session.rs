@@ -683,6 +683,10 @@ impl Node {
                         self.announce_to_neighbor(e.origin, wall, now);
                     }
                     if let Some(old) = effects.retired_epoch {
+                        #[cfg(any(target_os = "linux", windows))]
+                        if let Some(enrollment) = &mut self.enrollment {
+                            enrollment.controller.relay_rekeyed(e.origin);
+                        }
                         self.forget_udp_pmtu(|key| key.peer == e.origin && key.hop_epoch == old);
                         self.transports.rebindings.invalidate_epoch(old);
                         self.rebind_prune();

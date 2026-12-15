@@ -1292,6 +1292,19 @@ fn application_demand_drives_real_noise_and_primary_standby_install_without_rout
     for now in (9_025..=10_000).step_by(25) {
         lab.pump(now, now);
         let source = &lab.nodes[1];
+        if source
+            .neighbor_epoch(r)
+            .is_some_and(|current| current != hop)
+        {
+            let target = &source.enrollment.as_ref().unwrap().controller.targets[&b];
+            assert!(
+                target
+                    .paths
+                    .iter()
+                    .any(|p| p.hops[1] == r && p.id != standby.path),
+                "首跳换代后应立即发起备用路径重建，now={now}"
+            );
+        }
         if let Some(ready) = source
             .mesh_path_views(now)
             .into_iter()
