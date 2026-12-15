@@ -240,6 +240,17 @@ impl Dplpmtud {
         self.last_event = "sent";
     }
 
+    /// 复核超时后暂用基础预算，保留原探测流程以便新 ACK 到达时恢复。
+    /// 搜索更大帧失败不影响已经确认的较小帧。
+    pub(super) fn usable_confirmation(&self, now: u64) -> Option<(u16, u64)> {
+        if self.suspended_search.is_some()
+            && (self.failures > 0 || self.pending.is_some_and(|flight| now >= flight.deadline))
+        {
+            return None;
+        }
+        self.confirmed.filter(|(_, until)| now < *until)
+    }
+
     fn expire_confirmation(&mut self, now: u64) {
         if self.confirmed.is_some_and(|(_, until)| until <= now) {
             self.confirmed = None;
@@ -280,7 +291,12 @@ impl Dplpmtud {
         true
     }
 
-    pub(super) fn defer(&mut self) {
+    pub(super) fn defer(&mut self, now: u64) {
+        if self.confirmed.is_some() && self.usable_confirmation(now).is_none() {
+            self.confirmed = None;
+            self.phase = PmtuPhase::Base;
+            self.high = self.hard_high;
+        }
         self.pending = None;
         self.retry = None;
         self.suspended_search = None;
@@ -327,10 +343,7 @@ impl Dplpmtud {
                 .suspended_search
                 .is_some_and(|(_, retry)| retry.is_some_and(|(size, _)| size > cap));
         if cancelled {
-            self.pending = None;
-            self.retry = None;
-            self.suspended_search = None;
-            self.failures = 0;
+            self.defer(now);
         }
         if let Some((confirmed, _)) = self.confirmed {
             if confirmed == cap {
@@ -1026,21 +1039,19 @@ impl NeighborTransports {
         {
             return Err(Error::Invalid("MTU_TOO_SMALL"));
         }
-        let base = if let Some((confirmed, _)) = state
-            .and_then(|state| state.confirmed)
-            .filter(|(_, until)| *until > now)
-        {
-            let declared = self.neighbors[&peer].mtus.contains_key(&endpoint);
-            usize::from(confirmed).min(if declared {
+        let base =
+            if let Some((confirmed, _)) = state.and_then(|state| state.usable_confirmation(now)) {
+                let declared = self.neighbors[&peer].mtus.contains_key(&endpoint);
+                usize::from(confirmed).min(if declared {
+                    base
+                } else {
+                    bee_wire::DATA_FRAME_MAX
+                })
+            } else if endpoint.tcp {
                 base
             } else {
-                bee_wire::DATA_FRAME_MAX
-            })
-        } else if endpoint.tcp {
-            base
-        } else {
-            base.min(DATA_FRAME_MIN)
-        };
+                base.min(DATA_FRAME_MIN)
+            };
         let base = if endpoint.tcp {
             base
         } else {

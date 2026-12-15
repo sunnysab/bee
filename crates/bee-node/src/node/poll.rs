@@ -40,7 +40,7 @@ impl Node {
                     .get_mut(&(key.peer, endpoint))
                     .filter(|state| state.key == key)
                 {
-                    state.defer();
+                    state.defer(now);
                 }
                 continue;
             }

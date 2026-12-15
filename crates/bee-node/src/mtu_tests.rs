@@ -1395,6 +1395,33 @@ fn pmtu_probe_uses_authenticated_real_udp_ack() {
         nodes[0].outbound_budget(peer, endpoint, 1_000).unwrap(),
         1472
     );
+    let state = nodes[0]
+        .transports
+        .pmtud
+        .get_mut(&(peer, endpoint))
+        .unwrap();
+    assert_eq!(
+        state.intent(31_000, 1472),
+        Some((1472, PmtuPurpose::Confirm))
+    );
+    state.sent([3; 16], 1472, PmtuPurpose::Confirm, 31_000);
+    assert_eq!(state.usable_confirmation(46_999).unwrap().0, 1472);
+    assert_eq!(state.usable_confirmation(47_000), None);
+    assert_eq!(
+        state.intent(47_000, 1472),
+        Some((1472, PmtuPurpose::Confirm))
+    );
+    assert_eq!(state.usable_confirmation(47_000), None);
+    state.sent([4; 16], 1472, PmtuPurpose::Confirm, 47_000);
+    assert!(!state.ack([3; 16], 1472, 47_001));
+    assert_eq!(state.usable_confirmation(47_001), None);
+    assert!(state.ack([4; 16], 1472, 47_002));
+    assert_eq!(state.usable_confirmation(47_002).unwrap().0, 1472);
+    let (size, purpose) = state.intent(77_002, 1472).unwrap();
+    state.sent([5; 16], size, purpose, 77_002);
+    state.defer(93_002);
+    assert_eq!(state.usable_confirmation(93_002), None);
+    assert_eq!(state.intent(93_002, 1472), Some((1200, PmtuPurpose::Base)));
 }
 
 #[test]

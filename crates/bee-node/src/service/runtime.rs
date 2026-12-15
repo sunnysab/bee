@@ -776,8 +776,7 @@ fn diagnostics(node: &Node, now: u64) -> Result<Value> {
                     let capability = node.pmtu_capability(key);
                     let state = node.transports.pmtud.get(&(*peer, endpoint))
                         .filter(|state| state.key == key);
-                    let confirmed = state.and_then(|state| state.confirmed)
-                        .filter(|(_, expires)| *expires > now);
+                    let confirmed = state.and_then(|state| state.usable_confirmation(now));
                     Some(json!({
                         "direction": "tx",
                         "family": if address.is_ipv6() { "ipv6" } else { "ipv4" },

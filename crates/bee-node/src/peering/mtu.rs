@@ -82,8 +82,7 @@ impl Node {
         }
         let confirmed = state
             .discovery
-            .confirmed
-            .filter(|(_, until)| now < *until)
+            .usable_confirmation(now)
             .map_or(FRAME_BUDGET, |(size, _)| size);
         Ok(usize::from(confirmed.min(cap)))
     }
@@ -115,9 +114,7 @@ impl Node {
         let key = self.peering_key(peer, endpoint, hop)?;
         let path = self.transports.peering_mtu.get(&key);
         let state = path.map(|p| &p.discovery);
-        let confirmed = state
-            .and_then(|s| s.confirmed)
-            .filter(|(_, until)| now < *until);
+        let confirmed = state.and_then(|s| s.usable_confirmation(now));
         Some(serde_json::json!({
             "direction": "tx",
             "family": if endpoint.address.is_ipv6() {"ipv6"} else {"ipv4"},
