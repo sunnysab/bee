@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -27,6 +29,7 @@ import org.json.JSONObject
  */
 class BeeVpnService : VpnService() {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val generation = java.util.concurrent.atomic.AtomicLong(0)
 
     private var forwarder: LanForwarder? = null
@@ -64,8 +67,13 @@ class BeeVpnService : VpnService() {
      */
     override fun onRevoke() {
         Log.i(TAG, "VPN 授权被撤销")
-        transition(State.Revoked("系统或其它应用撤销了 VPN 授权"))
-        stopSelf()
+        // 系统可能从 Binder 线程撤销授权，与启动、停止和网络更新串行处理。
+        val current = generation.get()
+        mainHandler.post {
+            if (current != generation.get()) return@post
+            transition(State.Revoked("系统或其它应用撤销了 VPN 授权"))
+            stopSelf()
+        }
     }
 
     override fun onDestroy() {
@@ -186,9 +194,24 @@ class BeeVpnService : VpnService() {
     private fun watchNetwork(current: Long) {
         val watcher = NetworkMonitor(this) { network ->
             // 网络变化不是 TUN 失效：只通知 native 重新选择外层路径，绝不重启隧道。
-            if (current != generation.get()) return@NetworkMonitor
-            setUnderlyingNetworks(if (network == null) null else arrayOf(network))
-            NativeBridge.onNetworkChanged(current)
+            mainHandler.post {
+                val ready = state as? State.Ready ?: return@post
+                if (current != generation.get()) return@post
+                // 空数组表示没有底层网络，null 表示交由系统选择默认网络。
+                try {
+                    if (!setUnderlyingNetworks(if (network == null) emptyArray() else arrayOf(network))) {
+                        Log.w(TAG, "系统未接受 VPN 底层网络更新")
+                    }
+                } catch (error: RuntimeException) {
+                    Log.w(TAG, "更新 VPN 底层网络失败", error)
+                }
+                val outcome = NativeBridge.onNetworkChanged(current)
+                if (!outcome.succeeded()) Log.w(TAG, "通知节点网络变化失败：$outcome")
+                val waiting = network == null
+                if (waiting != ready.waitingForNetwork) {
+                    transition(ready.copy(waitingForNetwork = waiting))
+                }
+            }
         }
         watcher.start()
         monitor = watcher
@@ -317,8 +340,13 @@ class BeeVpnService : VpnService() {
             override val summary: String get() = "正在启动：$step"
         }
 
-        data class Ready(val generation: Long, val lanPrefixes: Int) : State {
-            override val summary: String get() = "本机 VPN 已启动"
+        data class Ready(
+            val generation: Long,
+            val lanPrefixes: Int,
+            val waitingForNetwork: Boolean = false,
+        ) : State {
+            override val summary: String
+                get() = if (waitingForNetwork) "本机 VPN 已启动，等待网络恢复" else "本机 VPN 已启动"
         }
 
         data class Unauthorized(override val summary: String) : State
