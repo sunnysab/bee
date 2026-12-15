@@ -193,7 +193,7 @@ TLV 集合最多 32 项、1024B，Type 严格升序；未知非关键项可忽�
 - OFFER 由每个接收方签署自己的标签决定，recipient=上一个 hop。只接受来自下一个 hop 且 hop_index 正确的 OFFER；终点 OFFER 的下游 NodeID 与 label 均为 0，其他 OFFER 的下游必须是 hops 中紧接的节点且 label 非 0。source 不验证完整 OFFER 签名链，终点签署 READY。恶意中继仍可拒绝服务，设计不承诺可信转发。
 - 每跳本地 ACTIVE 后才向下游转发 COMMIT；终点本地 ACTIVE 后返回自己的 READY，recipient=source。READY 回程逐跳验证同一 PathID/generation，不得伪造成中继的 READY。source 必须匹配等待中的 COMMIT/REFRESH message_id 后才启用或续租出站 Path。
 - 租约与安装超时使用本地单调秒。源端 deadline 为发出 COMMIT/REFRESH 的单调时刻加 lease，不以收到 READY 的时刻延后。
-- 安装或等待 READY 超过 10 秒则 ABORT。source 每 20 秒刷新，短租约取 lease/3 且至少 1 秒。任一 ACL、邻接或租约失效立即停止使用，不得靠重复包重新激活已释放事务。
+- 安装或等待 READY 超过 10 秒则 ABORT。若 Pending 路径已固定的入站或出站逐跳认证模式或密钥代次与当前邻居不符，维护时提前 ABORT。source 每 20 秒刷新，短租约取 lease/3 且至少 1 秒。任一 ACL、邻接或租约失效立即停止使用，不得靠重复包重新激活已释放事务。
 - 超时与租约过期使用注册的 Expired=4，撤权使用 ACLDenied=3。
 - Draining 可转发或接收在途旧包，但受租约约束；120 秒后 Quarantine，再 120 秒后可复用。撤权立即停止 DATA，同时保留隔离槽位。Pending 不接收 DATA。
 - 路径上任意节点可报告 ABORT，仅沿该路径传播；只清理该 Path，不删除共享 Session。先 ACK 不能作为业务成功。
