@@ -412,8 +412,8 @@ impl Plane {
         })
     }
     // 限定为已验证的单条后继批准；混合提交、撤销和无法核对历史的视图照常暂停转发。
-    fn approval_update(&self, next: &State) -> bool {
-        let (seq, previous) = self.state.head();
+    fn approval_update(current: &State, next: &State) -> bool {
+        let (seq, previous) = current.head();
         if next.is_unavailable() || next.head().0 != seq.saturating_add(1) {
             return false;
         }
@@ -426,15 +426,12 @@ impl Plane {
         commit.previous == previous
             && a.enabled
             && a.limits == a.digest
-            && self
-                .state
-                .peering_approval(&a.import_key)
-                .is_some_and(|old| {
-                    old.approval.enabled
-                        && old.op == a.expected_op
-                        && old.approval.generation == a.generation
-                        && old.approval.version < a.version
-                })
+            && current.peering_approval(&a.import_key).is_some_and(|old| {
+                old.approval.enabled
+                    && old.op == a.expected_op
+                    && old.approval.generation == a.generation
+                    && old.approval.version < a.version
+            })
     }
 
     fn enqueue_candidate(&mut self, candidate: Candidate) -> Result<()> {
@@ -456,7 +453,7 @@ impl Plane {
             && candidate
                 .configuration
                 .as_ref()
-                .is_some_and(|next| self.approval_update(next));
+                .is_some_and(|next| Self::approval_update(&self.state, next));
         if !self.approval_only {
             self.ready.store(false, Ordering::Release);
         }
@@ -1663,17 +1660,24 @@ impl Node {
             .collect()
     }
     fn publish_management_view(&mut self, plane: &Plane, wall: u64, now: u64) {
+        let ready = (!plane.busy || (plane.approval_only && plane.ready.load(Ordering::Acquire)))
+            && !plane.has_pending_member_claims()
+            && !plane.disabled
+            && !plane.materialization_failed
+            && !plane.state.is_unavailable();
         #[cfg(target_os = "linux")]
         if (self.kernel_relay_active() || self.kernel_endpoint_epochs().next().is_some())
-            && (plane.busy
-                || plane.disabled
-                || plane.materialization_failed
-                || plane.state.is_unavailable()
+            && (!ready
                 || self
                     .access_gate
                     .management_view
                     .as_ref()
-                    .is_none_or(|view| !view.active() || view.state.head() != plane.state.head()))
+                    .is_none_or(|view| {
+                        !view.active()
+                            || view.addresses.revision() != plane.addresses.revision()
+                            || (view.state.head() != plane.state.head()
+                                && !Plane::approval_update(&view.state, &plane.state))
+                    }))
         {
             self.revoke_kernel_relay();
             self.revoke_kernel_endpoint();
@@ -1750,14 +1754,7 @@ impl Node {
             if previous != view.state.head() || !view.ready.load(Ordering::Acquire) {
                 self.inbox.clear();
             }
-            view.ready.store(
-                (!plane.busy || (plane.approval_only && view.ready.load(Ordering::Acquire)))
-                    && !plane.has_pending_member_claims()
-                    && !plane.disabled
-                    && !plane.materialization_failed
-                    && !view.state.is_unavailable(),
-                Ordering::Release,
-            );
+            view.ready.store(ready, Ordering::Release);
         }
         #[cfg(target_os = "linux")]
         if let Some(effective_wall) = cross_link_wall {
