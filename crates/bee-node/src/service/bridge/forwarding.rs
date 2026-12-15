@@ -167,9 +167,10 @@ impl Bridge {
         let ForwardTo::Peering(context) = egress else {
             return Err(Error::Invalid("PEERING_MEMBER_INGRESS_DENIED"));
         };
-        check_len(&packet, node.transports.tun_mtu)?;
         let session = node.peering_forwarding_session(context, wall, now)?;
+        // 成员过境包不经过本机 TUN，由下一段的实际帧预算决定是否分片。
         if matches!(ingress, LocalIngress::Tun) {
+            check_len(&packet, node.transports.tun_mtu)?;
             node.check_packet_acl(session.remote, true, &packet, Some(now))?;
         }
         let instant = Instant::now();
@@ -211,7 +212,6 @@ impl Bridge {
         addresses: &BTreeMap<IpAddr, NodeId>,
         clock @ (wall, now): (u64, u64),
     ) -> Result<()> {
-        check_len(&received.packet, node.transports.tun_mtu)?;
         let ip = PacketView::parse(&received.packet)?;
         let source = ip.source();
         let destination = ip.destination();
@@ -278,6 +278,7 @@ impl Bridge {
             return Err(Error::Invalid("PEERING_FIREWALL_DENIED"));
         }
         if egress == ForwardTo::Tun {
+            check_len(&received.packet, node.transports.tun_mtu)?;
             node.check_packet_acl(remote, false, &received.packet, Some(now))?;
             if flow.protocol == 6
                 && !node.service_external_tcp_allowed(flow.destination_port, wall, now)?

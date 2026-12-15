@@ -282,7 +282,13 @@ fn udp(from: u8, to: u8, ports: (u16, u16), ttl: u8, len: usize) -> Vec<u8> {
 #[test]
 fn peering_forwards_in_both_directions_without_a_tun() {
     let (mut lab, now) = Lab::new();
-    let request = udp(1, 2, (30000, 8443), 8, crate::tun::MTU);
+    // 两端成员的 IPv4 出口允许 1428 字节，过境网关使用较小的本机 MTU。
+    let request = udp(1, 2, (30000, 8443), 8, 1428);
+    assert!(
+        lab.gateways
+            .iter()
+            .all(|gateway| gateway.transports.tun_mtu < request.len())
+    );
     let reply = udp(2, 1, (8443, 30000), 8, 28);
     lab.send(1, &reply, now).unwrap();
     assert!(lab.receive(0, now).is_none());
