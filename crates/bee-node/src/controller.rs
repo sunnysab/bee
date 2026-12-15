@@ -1365,8 +1365,6 @@ impl Node {
         }
         self.project_management_graph(&mut graph, wall, now);
         self.control_routes(&graph, now);
-        #[cfg(target_os = "linux")]
-        self.control_peering_routes(&graph, &cross);
         let edges: BTreeSet<_> = graph
             .links
             .iter()
@@ -1406,7 +1404,10 @@ impl Node {
         }
         // 控制路由可达时，业务路径仍可能受本机路径策略限制。等本轮建路结果更新后再选网关。
         #[cfg(target_os = "linux")]
-        self.select_member_gateways(&graph, wall, now);
+        {
+            self.control_peering_routes(&graph, &cross, now);
+            self.select_member_gateways(&graph, wall, now);
+        }
         Ok(())
     }
     #[cfg(target_os = "linux")]
@@ -1424,19 +1425,27 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
+    fn gateway_reachable(&self, graph: &GraphSnapshot, gateway: NodeId, now: u64) -> bool {
+        graph.nodes.contains_key(&gateway)
+            && self
+                .enrollment
+                .as_ref()
+                .is_some_and(|state| state.controller.routes.contains_key(&gateway))
+            && self.check_member_lease(gateway, now, true).is_ok()
+            && self
+                .check_management_access(gateway, true, Some(now))
+                .is_ok()
+            && self.mesh_path_ready(gateway, now)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn select_member_gateways(&mut self, graph: &GraphSnapshot, wall: u64, now: u64) {
         let state = self.enrollment.as_ref().expect("enabled");
         let mut groups = std::mem::take(&mut self.peering.gateway_groups);
         for group in groups.values_mut() {
             let eligible = |&(gateway, context): &(NodeId, PeerContextId)| {
-                graph.nodes.contains_key(&gateway)
-                    && state.controller.routes.contains_key(&gateway)
-                    && self.check_member_lease(gateway, now, true).is_ok()
-                    && self
-                        .check_management_access(gateway, true, Some(now))
-                        .is_ok()
-                    && self.gateway_advertised(gateway, context, wall, now)
-                    && self.mesh_path_ready(gateway, now)
+                self.gateway_advertised(gateway, context, wall, now)
+                    && self.gateway_reachable(graph, gateway, now)
             };
             let best = group.candidates.iter().copied().find(eligible);
             let previous = group.recovering.take();
@@ -1473,9 +1482,9 @@ impl Node {
         &mut self,
         graph: &GraphSnapshot,
         cross: &bee_core::topology::CrossAdjacency,
+        now: u64,
     ) {
         let own = self.id();
-        let reachable = &self.enrollment.as_ref().expect("enabled").controller.routes;
         let mut desired = BTreeMap::new();
         for (link, direct) in self.configured_dynamic_routes() {
             let mut best = None;
@@ -1494,8 +1503,7 @@ impl Node {
                 if gateway == own
                     || remote != link.remote_node
                     || edge.peering != link.pair.bytes()[..16]
-                    || !graph.nodes.contains_key(&gateway)
-                    || !reachable.contains_key(&gateway)
+                    || !self.gateway_reachable(graph, gateway, now)
                 {
                     continue;
                 }

@@ -286,7 +286,7 @@ Punch phase：0 中继请求、1 中继确认、2 直发探测、3 直发应答�
 - kind 5（Gateways）使用 `boot_id[16] || context_hint[16] * N`。N 由长度推导，范围为 0–32。每个提示取已认证静态网关会话的 PeerContextId 前 16 字节，按字节序严格递增，空列表撤销全部。记录经本网 Autonomy 传播，要求签名成员具有 data 权限，使用时绑定同一成员的有效 Node 记录、启动标识和票据版本。提示只用于选择本机配置允许的网关，不携带前缀或授予权限。
 - `ROUT` 路由通告：`magic || family:u8 || prefix_len:u8 || flags:u8 || group_len:u8 || metric:u16 || sequence:u64 || expires_at_ms:u64 || advertiser[32] || address[4 or 16] || ASCII group[group_len]`。flags bit0 独占、bit1 masquerade；认证归外层协议，编码自身不签名。
 
-CrossLink 图只收录两个方向均为有效 Up 的声明：两侧网络和节点相互对应，双方 BootID 交叉匹配，peering、传输类型及 Noise transcript hash 一致。当前没有跨网 RTT 探测，发布的 cost 为 105。每种传输取双方较大的 cost；同一节点对有多种传输时选择 cost 较小的边。单侧声明不能确认邻接，拓扑记录本身不授予成员资格或转发权限。
+CrossLink 图只收录两个方向均为有效 Up 的声明：两侧网络和节点相互对应，双方 BootID 交叉匹配，peering、传输类型及 Noise transcript hash 一致。若已知本网网关的启动标识，记录还须与该标识一致，重启前的双向声明不能继续用于选路。当前没有跨网 RTT 探测，发布的 cost 为 105。每种传输取双方较大的 cost；同一节点对有多种传输时选择 cost 较小的边。单侧声明不能确认邻接，拓扑记录本身不授予成员资格或转发权限。
 
 ## 服务与 Guest 对象
 
