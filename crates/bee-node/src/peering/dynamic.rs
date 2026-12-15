@@ -3072,6 +3072,7 @@ mod tests {
     fn two_dynamic_links_use_independent_receive_labels_for_bidirectional_data() {
         use super::super::tests::{approve, bind_member};
         use bee_core::membership::{Ticket, TicketClaims};
+        use bee_core::peering::transit::{TransitGrant, TransitScope};
 
         let dir = TempDir::new("bee-dynamic-two-live-links");
         let issuer = Identity::generate().unwrap();
@@ -3153,14 +3154,40 @@ mod tests {
                         WALL,
                     )
                     .unwrap();
+                let mut transit_grants = Vec::new();
+                let mut import_prefixes = import.clone();
+                if octet == 2 && peer.subject == grant.subject {
+                    let scope = TransitScope::for_declaration(
+                        &local,
+                        grant.audience,
+                        CidrPrefix::new([10, 1, 1, 0].into(), 24).unwrap(),
+                        remote_prefix[0],
+                    )
+                    .unwrap();
+                    transit_grants.push(
+                        TransitGrant {
+                            scope,
+                            subject: grant.subject,
+                            issuer: root.public(),
+                            ticket_revision: grant.ticket_revision,
+                            revision: 1,
+                            not_before: WALL,
+                            expires: WALL + 60,
+                            signature: [0; 64],
+                        }
+                        .sign(&root)
+                        .unwrap(),
+                    );
+                    import_prefixes.push(CidrPrefix::new([10, 1, 1, 1].into(), 32).unwrap());
+                }
                 node.register_dynamic_link(DynamicLinkConfig {
-                    transit_grants: Vec::new(),
+                    transit_grants,
                     local_declaration: None,
                     local_grant: own.clone(),
                     trust,
                     endpoints,
                     export_prefixes: export.clone(),
-                    import_prefixes: import.clone(),
+                    import_prefixes,
                 })
                 .unwrap();
             }
@@ -3180,6 +3207,23 @@ mod tests {
             assert_eq!(route.context, *context);
             assert_eq!(route.export_prefixes, import_prefixes());
         }
+        let transit = |context, src: [u8; 4], dst: [u8; 4], wall| {
+            let session = gateway.peering.dynamic_session(context).unwrap();
+            gateway.transit_authorizes(
+                context,
+                &session.session.grant,
+                src.into(),
+                dst.into(),
+                wall,
+            )
+        };
+        let source = [10, 1, 1, 1];
+        let destination = [10, 2, 0, 1];
+        transit(contexts[1], source, destination, WALL).unwrap();
+        assert!(transit(contexts[0], source, destination, WALL).is_err());
+        assert!(transit(contexts[1], [10, 1, 2, 1], destination, WALL).is_err());
+        assert!(transit(contexts[1], source, [10, 2, 0, 2], WALL).is_err());
+        assert!(transit(contexts[1], source, destination, WALL + 60).is_err());
         let mut labels = Vec::new();
         for (member, context) in [&mut a, &mut c].into_iter().zip(contexts) {
             let member_label = member.peering.dynamic_session(context).unwrap().local_label;

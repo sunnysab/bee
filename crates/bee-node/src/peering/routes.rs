@@ -25,13 +25,6 @@ fn granted(prefixes: &[CidrPrefix], grant: &MemberGrant) -> bool {
 }
 
 impl PeeringRoute {
-    pub(super) fn check_import_grant(&self, grant: &MemberGrant) -> Result<()> {
-        if !granted(&self.import_prefixes, grant) {
-            return Err(Error::Invalid("PEERING_IMPORT_NOT_GRANTED"));
-        }
-        Ok(())
-    }
-
     pub(super) fn check_export_grant(&self, grant: &MemberGrant) -> Result<()> {
         if !granted(&self.export_prefixes, grant) {
             return Err(Error::Invalid("PEERING_EXPORT_NOT_GRANTED"));
@@ -117,15 +110,22 @@ impl Node {
             .get(&context.bytes())
             .filter(|link| link.id.remote_node == grant.node_id())
             .ok_or(Error::Invalid("TRANSIT_DENIED"))?;
-        let prefix = |ip: IpAddr| CidrPrefix::new(ip, if ip.is_ipv4() { 32 } else { 128 });
-        let scope = TransitScope::for_declaration(
-            &link.trust.declaration,
-            link.trust.expected.audience,
-            prefix(source)?,
-            prefix(destination)?,
-        )?;
         let mut last = Error::Invalid("TRANSIT_DENIED");
         for transit in &link.transit_grants {
+            // 批准和签名绑定整对 CIDR，实际包地址由 authorize 单独核对。
+            if !transit.scope.source.contains(source)
+                || !transit.scope.destination.contains(destination)
+            {
+                continue;
+            }
+            let Ok(scope) = TransitScope::for_declaration(
+                &link.trust.declaration,
+                link.trust.expected.audience,
+                transit.scope.source,
+                transit.scope.destination,
+            ) else {
+                continue;
+            };
             let expected = TransitExpectation {
                 scope,
                 issuer: link.id.remote_root,
@@ -146,7 +146,9 @@ impl Node {
             match transit.authorize(
                 &expected,
                 grant.node_id(),
-                scope.peering(),
+                link.id.pair.bytes()[..16]
+                    .try_into()
+                    .expect("网络对长度固定"),
                 source,
                 destination,
                 wall,
@@ -287,55 +289,20 @@ impl Node {
         grant: &MemberGrant,
         wall: u64,
     ) -> Result<()> {
-        if route.check_import_grant(grant).is_ok() {
-            return Ok(());
-        }
-        let Some(link) = self.peering.dynamic_links.get(&route.context.bytes()) else {
-            return Err(Error::Invalid("PEERING_IMPORT_NOT_GRANTED"));
-        };
-        let view = self.access_gate.management_view.as_ref().filter(|view| {
-            view.state.root() == link.id.remote_root
-                && view.state.network() == link.id.remote_network
-        });
-        if grant.node_id() == link.id.remote_node
-            && route.import_prefixes.iter().all(|prefix| {
-                granted(std::slice::from_ref(prefix), grant)
-                    || link.transit_grants.iter().any(|transit| {
-                        if !transit.scope.source.covers(prefix) {
-                            return false;
-                        }
-                        let Ok(scope) = TransitScope::for_declaration(
-                            &link.trust.declaration,
-                            link.trust.expected.audience,
-                            transit.scope.source,
-                            transit.scope.destination,
-                        ) else {
-                            return false;
-                        };
-                        let expected = TransitExpectation {
-                            scope,
-                            issuer: link.id.remote_root,
-                            ticket_revision: grant.ticket_revision,
-                            // 缺少对端视图时，使用签名许可；许可最长有效期为 300 秒。
-                            revision: view.map_or(Some(transit.revision), |view| {
-                                scope.approved_revision(&view.state).ok()
-                            }),
-                        };
-                        transit
-                            .authorize(
-                                &expected,
-                                grant.node_id(),
-                                link.id.pair.bytes()[..16]
-                                    .try_into()
-                                    .expect("网络对长度固定"),
-                                prefix.addr(),
-                                scope.destination.addr(),
-                                wall,
-                            )
-                            .is_ok()
-                    })
-            })
-        {
+        if route.import_prefixes.iter().all(|prefix| {
+            granted(std::slice::from_ref(prefix), grant)
+                || (member_prefix(*prefix)
+                    && route.export_prefixes.iter().any(|destination| {
+                        self.transit_authorizes(
+                            route.context,
+                            grant,
+                            prefix.addr(),
+                            destination.addr(),
+                            wall,
+                        )
+                        .is_ok()
+                    }))
+        }) {
             Ok(())
         } else {
             Err(Error::Invalid("PEERING_IMPORT_NOT_GRANTED"))
