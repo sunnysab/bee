@@ -160,7 +160,8 @@ struct Slot {
 }
 
 pub struct Labels {
-    slots: Vec<Option<Slot>>,
+    // 标签空间固定为 16 位，只有占用中的标签才分配绑定和认证状态。
+    slots: Box<[Option<Box<Slot>>]>,
     cursor: u16,
     // 收包仍按 Label 直接索引，维护与枚举只访问实际占用的槽位。
     occupied: BTreeSet<u16>,
@@ -185,17 +186,21 @@ impl Labels {
         }
     }
 
+    fn insert(&mut self, label: u16, binding: Binding) {
+        self.slots[usize::from(label)] = Some(Box::new(Slot {
+            binding,
+            auth: None,
+        }));
+        self.occupied.insert(label);
+    }
+
     /// Rotation prevents immediate reuse; even quarantined slots stay occupied.
     pub fn allocate(&mut self, binding: Binding) -> Result<u16> {
         for _ in 1..=u16::MAX {
             let label = self.cursor;
             self.cursor = self.cursor.checked_add(1).unwrap_or(1);
             if self.slots[label as usize].is_none() {
-                self.slots[label as usize] = Some(Slot {
-                    binding,
-                    auth: None,
-                });
-                self.occupied.insert(label);
+                self.insert(label, binding);
                 return Ok(label);
             }
         }
@@ -205,11 +210,7 @@ impl Labels {
     pub fn allocate_from(&mut self, start: u16, binding: Binding) -> Result<u16> {
         for label in start.max(1)..=u16::MAX {
             if self.slots[label as usize].is_none() {
-                self.slots[label as usize] = Some(Slot {
-                    binding,
-                    auth: None,
-                });
-                self.occupied.insert(label);
+                self.insert(label, binding);
                 return Ok(label);
             }
         }

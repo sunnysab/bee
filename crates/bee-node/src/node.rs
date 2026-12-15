@@ -421,8 +421,11 @@ impl Node {
             policy.check_bind(bee_core::native::Protocol::Udp, *address)?;
         }
         let allow_relay = trust.member(&identity.id())?.relay;
-        let mut paths = Installer::new(identity.id(), trust.network);
-        paths.labels = bee_core::label::Labels::with_start(u16::from_be_bytes(random()?));
+        let paths = Installer::with_label_start(
+            identity.id(),
+            trust.network,
+            u16::from_be_bytes(random()?),
+        );
         limits.validate(trust.members.len())?;
         let rebind_config = RebindConfig {
             max_candidates: limits.rebind_candidates,

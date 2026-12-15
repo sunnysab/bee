@@ -289,10 +289,15 @@ impl Installer {
     }
 
     pub fn new(local: NodeId, network: NetworkId) -> Self {
+        Self::with_label_start(local, network, 1)
+    }
+
+    /// 创建路径表时直接指定标签分配起点，避免构造后再替换整张标签表。
+    pub fn with_label_start(local: NodeId, network: NetworkId, seed: u16) -> Self {
         Self {
             local,
             network,
-            labels: Labels::default(),
+            labels: Labels::with_start(seed),
             paths: BTreeMap::new(),
             churn: None,
         }
