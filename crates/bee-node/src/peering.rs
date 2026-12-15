@@ -657,7 +657,7 @@ impl Peering {
         self.endpoints
             .keys()
             .copied()
-            .chain(self.dynamic_endpoints())
+            .chain(self.dynamic_endpoints(None))
             .map(|address| address.ip().to_canonical())
     }
 }
@@ -1155,12 +1155,19 @@ impl Node {
         now: u64,
     ) {
         let key = context.bytes();
-        let Some(peer) = self.peering.peers.get(&key) else {
+        let remote = if let Some(peer) = self.peering.peers.get(&key) {
+            if !peer.config.endpoints.is_empty() {
+                return;
+            }
+            peer.config.trust.remote().1
+        } else if let Some(link) = self.peering.dynamic_links.get(&key) {
+            if !link.endpoints.is_empty() || link.route.is_none() {
+                return;
+            }
+            link.id.remote_node
+        } else {
             return;
         };
-        if !peer.config.endpoints.is_empty() {
-            return;
-        }
         let mut candidates = Vec::new();
         for address in addresses {
             if !candidates.contains(&address)
@@ -1169,11 +1176,7 @@ impl Node {
                 && self
                     .native_io
                     .transport_policy()
-                    .check_peer(
-                        bee_core::native::Protocol::Udp,
-                        peer.config.trust.remote().1,
-                        address,
-                    )
+                    .check_peer(bee_core::native::Protocol::Udp, remote, address)
                     .is_ok()
             {
                 candidates.push(address);
@@ -1184,6 +1187,10 @@ impl Node {
         }
         // 系统解析器可轮换返回顺序，不能每次刷新都从同一地址重新拨号。
         candidates.sort_unstable();
+        if let Some(link) = self.peering.dynamic_links.get_mut(&key) {
+            link.refresh_dns(candidates, now);
+            return;
+        }
         let peer = self
             .peering
             .peers
@@ -1205,7 +1212,7 @@ impl Node {
     }
 
     fn gateway_candidate_available(&self, context: [u8; 32], address: SocketAddr) -> bool {
-        self.accept_peering_candidate(address)
+        self.accept_peering_candidate(context, address)
             && self
                 .peering
                 .endpoints
@@ -1225,7 +1232,7 @@ impl Node {
                 .any(|neighbor| neighbor.configured.contains(&address))
     }
 
-    fn accept_peering_candidate(&self, address: SocketAddr) -> bool {
+    fn accept_peering_candidate(&self, context: [u8; 32], address: SocketAddr) -> bool {
         if address.ip().to_canonical() != address.ip()
             || !bee_core::transport::is_unicast_target(address)
             || self.tuple_owner(address).is_some()
@@ -1241,7 +1248,7 @@ impl Node {
                 .any(|n| n.endpoints.contains(&address))
             || self
                 .peering
-                .dynamic_endpoints()
+                .dynamic_endpoints(Some(context))
                 .any(|other| other == address)
         {
             return false;
@@ -1253,13 +1260,18 @@ impl Node {
             .host_guard
             .as_ref()
             .is_some_and(|guard| guard.covers(address.ip()))
-            || self.peering.routes.iter().any(|route| {
-                route
-                    .export_prefixes
-                    .iter()
-                    .chain(&route.import_prefixes)
-                    .any(|prefix| prefix.contains(address.ip()))
-            })
+            || self
+                .peering
+                .routes
+                .iter()
+                .chain(self.configured_dynamic_routes().map(|(_, route)| route))
+                .any(|route| {
+                    route
+                        .export_prefixes
+                        .iter()
+                        .chain(&route.import_prefixes)
+                        .any(|prefix| prefix.contains(address.ip()))
+                })
         {
             return false;
         }
@@ -1280,10 +1292,7 @@ impl Node {
         // 冷启动只借用 Binding 请求的线格式，不回复，也不参与 STUN 事务或地址学习。
         if !arrival.tcp
             && bee_wire::stun::is_binding_request(bytes)
-            && self
-                .peering
-                .dynamic_endpoints()
-                .any(|address| address == arrival.address)
+            && self.peering.dynamic_punch_source(arrival.address)
         {
             return Some(Ok(()));
         }
@@ -1367,7 +1376,7 @@ impl Node {
                     && (endpoint_context.is_some()
                         || !self.peering.peers[&context].config.endpoints.is_empty()
                         || (*kind != FrameKind::Control && cookie_context.is_none())
-                        || !self.accept_peering_candidate(arrival.address)))
+                        || !self.accept_peering_candidate(context, arrival.address)))
             {
                 return Err(Error::Invalid("PEERING_INGRESS_FORBIDDEN"));
             }

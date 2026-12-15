@@ -1,10 +1,12 @@
 //! 常驻成员运行时，在部署方指定的 namespace 中运行。
+mod gateway;
 mod network;
 mod transit;
 use super::{bridge::Bridge, member_config, *};
 #[cfg(test)]
 use crate::Limits;
 use bee_core::NodeId;
+use gateway::GatewayResolver;
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
@@ -1305,84 +1307,6 @@ type StopReply = Option<(
     )>,
 )>;
 
-const GATEWAY_DNS_INTERVAL_MS: u64 = 30_000;
-
-struct GatewayLookup {
-    context: bee_core::PeerContextId,
-    endpoint: (String, u16),
-    next_lookup: u64,
-    candidates_expire: Option<u64>,
-    pending: Option<tokio::sync::oneshot::Receiver<Vec<SocketAddr>>>,
-}
-
-#[derive(Default)]
-struct GatewayResolver {
-    lookups: Vec<GatewayLookup>,
-    next_poll: u64,
-}
-
-impl GatewayResolver {
-    fn tick(&mut self, node: &mut Node, now: u64) {
-        use std::net::ToSocketAddrs;
-        use tokio::sync::oneshot::{self, error::TryRecvError};
-
-        if self.lookups.is_empty() || now < self.next_poll {
-            return;
-        }
-        self.next_poll = now.saturating_add(1000);
-        let mut running = 0;
-        for lookup in &mut self.lookups {
-            if lookup.candidates_expire.is_some_and(|expiry| now >= expiry) {
-                node.refresh_gateway_candidates(lookup.context, Vec::new(), now);
-                lookup.candidates_expire = None;
-            }
-            let Some(rx) = &mut lookup.pending else {
-                continue;
-            };
-            let addresses = match rx.try_recv() {
-                Ok(addresses) if now < lookup.next_lookup => addresses,
-                Ok(_) | Err(TryRecvError::Closed) => Vec::new(),
-                Err(TryRecvError::Empty) => {
-                    running += 1;
-                    continue;
-                }
-            };
-            lookup.pending = None;
-            lookup.candidates_expire =
-                (!addresses.is_empty()).then_some(now.saturating_add(2 * GATEWAY_DNS_INTERVAL_MS));
-            node.refresh_gateway_candidates(lookup.context, addresses, now);
-        }
-        // 系统解析可能阻塞，未返回的查询始终占用名额，避免超时后不断创建线程。
-        if running >= 2 {
-            return;
-        }
-        let Some(lookup) = self
-            .lookups
-            .iter_mut()
-            .filter(|entry| entry.pending.is_none() && entry.next_lookup <= now)
-            .min_by_key(|entry| entry.next_lookup)
-        else {
-            return;
-        };
-        lookup.next_lookup = now.saturating_add(GATEWAY_DNS_INTERVAL_MS);
-        let (host, port) = lookup.endpoint.clone();
-        let (tx, rx) = oneshot::channel();
-        lookup.pending = Some(rx);
-        if let Err(error) = std::thread::Builder::new()
-            .name("bee-gateway-dns".into())
-            .spawn(move || {
-                let addresses = (host.as_str(), port)
-                    .to_socket_addrs()
-                    .map(|results| results.take(64).collect())
-                    .unwrap_or_default();
-                let _ = tx.send(addresses);
-            })
-        {
-            node.record_drop(error.into());
-        }
-    }
-}
-
 fn configure_member_peering(
     node: &mut Node,
     mappings: Vec<member_config::PeeringMapping>,
@@ -1403,13 +1327,7 @@ fn configure_member_peering(
                 return Err(Error::Invalid("BAD_PEERING_CONFIGURATION"));
             }
             if let Some(endpoint) = mapping.dns_endpoint {
-                resolver.lookups.push(GatewayLookup {
-                    context: mapping.context,
-                    endpoint,
-                    next_lookup: 0,
-                    candidates_expire: None,
-                    pending: None,
-                });
+                resolver.register(mapping.context, endpoint);
             }
             gateways.push(gateway);
         }
@@ -1793,6 +1711,10 @@ async fn serve_config(
                 import_prefixes: spec.import_prefixes,
             };
             let withdrawals = transit::restore(node, &service_dir, &mut config, initial)?;
+            if let Some(endpoint) = spec.dns_endpoint {
+                let context = node.dynamic_link_id(&config.local_grant, &config.trust)?.context()?;
+                gateway_resolver.register(context, endpoint);
+            }
             links.push(config);
             renewals.push((spec.renewal, spec.grant_file, spec.import_files, withdrawals));
         }
@@ -1985,9 +1907,7 @@ async fn serve_config(
                 if network_changes.as_mut().is_some_and(|watch| watch.poll(links_changed, wall, now)) {
                     node.transports.reset_path_mtu(now);
                     connectivity.network_changed(&mut node);
-                    for lookup in &mut gateway_resolver.lookups {
-                        lookup.next_lookup = now;
-                    }
+                    gateway_resolver.network_changed(now);
                     if let Err(error) = node.probe_all(wall, now) {
                         node.record_drop(error);
                     }

@@ -247,7 +247,7 @@ class Lab:
                 "member",
                 "join",
                 "--package", packages[i],
-                "--bind", endpoint(i),
+                "--bind", "eth0:51820" if self.dns_rebind and i != RELAY else endpoint(i),
                 *bootstrap,
                 "--local-socket",
                 home,
@@ -426,6 +426,10 @@ audience = "{AUDIENCE}"
 
         for i, j in ((SOURCE, DEST), (RELAY, DEST), (DEST, SOURCE), (DEST, RELAY)):
             own, remote = authority(i), authority(j)
+            if self.dns_rebind and RELAY not in (i, j):
+                destination = f'dns_endpoint="member{j}.bee.test:51820"'
+            else:
+                destination = f"endpoints={json.dumps([endpoint(j)] if i != DEST else [])}"
             self.configs[i] += f"""
 [[peering_dynamic]]
 remote_network="{self.roots[remote]['network']}"
@@ -437,7 +441,7 @@ grant_file="{work/f'grant{i}'}"
 transit_grants={json.dumps([str(self.permit)] if RELAY in (i,j) else [])}
 export_prefixes={json.dumps(prefixes(i))}
 import_prefixes={json.dumps(prefixes(j))}
-endpoints={json.dumps([endpoint(j)] if i!=DEST else [])}
+{destination}
 """
         self.configs[RELAY] += f"""
 [peering_dynamic.renewal]
@@ -668,7 +672,53 @@ observations_file="{work/'observed0-0'}"
             raise RuntimeError("WITHDRAWAL_LOST_ON_RESTART")
         report("withdrawal_restored", field=field)
 
-    def run(self, load, offline_relay):
+    def publish_addresses(self, addresses):
+        records = "".join(
+            f"{ip} member{i}.bee.test member{i}.bee.test.\n" for i, ip in addresses.items()
+        )
+        (self.work / "hosts").write_text("127.0.0.1 localhost\n" + records)
+
+    def private_resolver(self):
+        # 即使调用者误用共享挂载，也只在本工具新建的挂载命名空间中替换解析文件。
+        os.unshare(os.CLONE_NEWNS)
+        run("mount", "--make-rprivate", "/")
+        self.publish_addresses({i: outer(i) for i in AUTHORITIES})
+        (self.work / "nsswitch.conf").write_text("hosts: files\n")
+        for name in ("hosts", "nsswitch.conf"):
+            run("mount", "--bind", self.work / name, f"/etc/{name}")
+
+    def rebind(self, listener):
+        self.halt(RELAY)
+        moved = {i: f"192.0.2.{21+i}" for i in AUTHORITIES}
+        context = next(m["context"] for m in self.links(SOURCE) if m["handshake"] == "established")
+        logs = [self.members[i] / "service.log" for i in AUTHORITIES]
+        starts = [log.stat().st_size for log in logs]
+        self.publish_addresses(moved)
+        for i, ip in moved.items():
+            with network(self.owners, i):
+                run("ip", "addr", "add", ip + "/24", "dev", "eth0")
+                run("ip", "addr", "del", outer(i) + "/24", "dev", "eth0")
+
+        def reconnected():
+            for log, offset in zip(logs, starts):
+                with log.open("rb") as reader:
+                    reader.seek(offset)
+                    if not any(b"peering_handshake_established" in line and context.encode() in line
+                               for line in reader):
+                        return False
+            return True
+
+        self.wait("dns_reconnected", reconnected, 42)
+        for i, ip in moved.items():
+            stats = self.info("member", "stats", "--socket", self.controls[i], "--json")
+            if stats["mesh"]["udp_sockets"][0]["local"] != ip + ":51820":
+                raise RuntimeError("LOCAL_ADDRESS_NOT_REBOUND")
+        self.echo(listener, "direct_after_rebind", SOURCE)
+
+    def run(self, load, offline_relay, dns_rebind):
+        self.dns_rebind = dns_rebind
+        if dns_rebind:
+            self.private_resolver()
         self.enroll()
         self.configure()
         self.route(False)
@@ -687,6 +737,9 @@ observations_file="{work/'observed0-0'}"
             self.echo(listener, "direct", SOURCE)
             if load:
                 self.measure(listener, "direct")
+            if dns_rebind:
+                self.rebind(listener)
+                return
             if offline_relay:
                 self.revoke_offline(listener)
                 return
@@ -719,7 +772,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bee", required=True, type=Path)
     parser.add_argument("--load", action="store_true", help="直连和代发分别运行 8 秒 iperf3")
-    parser.add_argument("--offline-relay", action="store_true", help="撤销前停止代发网关，检查独立治理根证明")
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--dns-rebind", action="store_true", help="通过隔离的系统解析器验证两端同时换址")
+    scenario.add_argument("--offline-relay", action="store_true", help="撤销前停止代发网关，检查独立治理根证明")
     args = parser.parse_args()
     if (
         os.getpid() != 1
@@ -738,7 +793,7 @@ def main():
         os.chdir(work)
         processes = []
         try:
-            Lab(bee, Path(work), processes).run(args.load, args.offline_relay)
+            Lab(bee, Path(work), processes).run(args.load, args.offline_relay, args.dns_rebind)
         finally:
             for process in reversed(processes):
                 stop(process)

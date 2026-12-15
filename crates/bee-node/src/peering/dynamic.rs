@@ -224,6 +224,8 @@ pub(crate) struct DynamicLink {
     #[cfg(target_os = "linux")]
     rotation: rotation::Rotation,
     pub(super) endpoints: Vec<SocketAddr>,
+    // 解析结果不占用静态端点，也不改变已经认证的通道。
+    dns_candidates: Vec<SocketAddr>,
     // 手动发起的单次会话由调用方安装路由，关闭时一并释放链路。
     pub(super) route: Option<PeeringRoute>,
     attempt: Option<DynamicAttempt>,
@@ -281,6 +283,30 @@ impl DynamicLink {
 
     fn has_channel(&self) -> bool {
         self.active.is_some() || self.retiring.is_some()
+    }
+
+    fn dial_dns(&self) -> bool {
+        !self.dns_candidates.is_empty()
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|entry| !self.dns_candidates.contains(&entry.endpoint.address))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn refresh_dns(&mut self, candidates: Vec<SocketAddr>, now: u64) {
+        // 保持轮询进度，解析器可能只改变了返回顺序。
+        if candidates.len() == self.dns_candidates.len()
+            && candidates
+                .iter()
+                .all(|address| self.dns_candidates.contains(address))
+        {
+            return;
+        }
+        self.dns_candidates = candidates;
+        if self.attempt.is_none() && self.dial_dns() {
+            self.next_attempt_ms = now;
+        }
     }
 
     // 接收方的凭据也可能先到期。给对端一次出示新凭据的机会，避免短期会话重复发起。
@@ -363,18 +389,32 @@ impl Peering {
         }
     }
 
-    pub(super) fn dynamic_endpoints(&self) -> impl Iterator<Item = SocketAddr> + '_ {
-        self.dynamic_links.values().flat_map(|link| {
-            link.endpoints
-                .iter()
-                .copied()
-                .chain(link.channels().map(|entry| entry.endpoint.address))
-                .chain(
-                    link.attempt
-                        .as_ref()
-                        .map(|attempt| attempt.endpoint().address),
-                )
-        })
+    pub(super) fn dynamic_endpoints(
+        &self,
+        except: Option<[u8; 32]>,
+    ) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.dynamic_links
+            .iter()
+            .filter(move |(key, _)| Some(**key) != except)
+            .flat_map(|(_, link)| {
+                link.endpoints
+                    .iter()
+                    .copied()
+                    .chain(link.channels().map(|entry| entry.endpoint.address))
+                    .chain(
+                        link.attempt
+                            .as_ref()
+                            .map(|attempt| attempt.endpoint().address),
+                    )
+            })
+    }
+
+    pub(super) fn dynamic_punch_source(&self, address: SocketAddr) -> bool {
+        self.dynamic_endpoints(None).any(|other| other == address)
+            || self
+                .dynamic_links
+                .values()
+                .any(|link| link.dns_candidates.contains(&address))
     }
 
     pub(super) fn dynamic_handshakes(&self) -> usize {
@@ -535,6 +575,7 @@ impl Node {
                     .collect::<Result<_>>()?,
                 local_declaration,
                 endpoints,
+                dns_candidates: Vec::new(),
                 #[cfg(target_os = "linux")]
                 renewal: None,
                 #[cfg(target_os = "linux")]
@@ -784,6 +825,7 @@ impl Node {
                 transit_grants: Vec::new(),
                 local_declaration: None,
                 endpoints: Vec::new(),
+                dns_candidates: Vec::new(),
                 #[cfg(target_os = "linux")]
                 renewal: None,
                 #[cfg(target_os = "linux")]
@@ -906,6 +948,7 @@ impl Node {
                     .is_some_and(|entry| now >= entry.keepalive.next);
                 let dial = now >= link.next_attempt_ms
                     && (link.attempt.is_some()
+                        || link.dial_dns()
                         || (link.active.is_none() && !link.endpoints.is_empty())
                         || link.replace_at_ms().is_some_and(|due| now >= due));
                 (probe || dial).then_some((key, probe, dial))
@@ -959,7 +1002,12 @@ impl Node {
             return self.flush_dynamic(key, wall, now);
         }
         let id = link.id;
-        let address = if let Some(entry) = &link.active {
+        let dns = link.dial_dns();
+        let address = if dns {
+            let address = link.dns_candidates[0];
+            link.dns_candidates.rotate_left(1);
+            address
+        } else if let Some(entry) = &link.active {
             entry.endpoint.address
         } else {
             // 冷启动每次只选一个地址，即使发送失败也按间隔轮换。
@@ -972,6 +1020,9 @@ impl Node {
             || !(link.trust.declaration.not_before..link.trust.declaration.expires).contains(&wall)
         {
             return Ok(());
+        }
+        if dns && !self.gateway_candidate_available(key, address) {
+            return Err(Error::Invalid("PEERING_ENDPOINT_COLLISION"));
         }
         let link = &self.peering.dynamic_links[&key];
         if id.local_role == Role::Gateway {
@@ -5583,6 +5634,47 @@ mod tests {
         let second = b.peering.dynamic_sessions().next().unwrap();
         assert_eq!(first.session.data.hash, second.session.data.hash);
         assert_eq!(first.session.hop.hash, second.session.hop.hash);
+
+        // DNS 候选与当前身份独立。地址更新只发起替换，错误结果不能中断原会话。
+        let context = first.instance.link.context().unwrap();
+        let active = first.instance;
+        let current = first.endpoint.address;
+        only_link_mut(&mut a).endpoints.clear();
+        a.refresh_gateway_candidates(
+            context,
+            vec![
+                current,
+                current,
+                "10.2.0.1:51820".parse().unwrap(),
+                a.addresses().unwrap()[0],
+            ],
+            2,
+        );
+        assert_eq!(only_link(&a).dns_candidates, [current]);
+        a.peering_dynamic_tick(WALL, 2).unwrap();
+        assert!(only_link(&a).attempt.is_none());
+        let replacement = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = replacement.local_addr().unwrap();
+        a.refresh_gateway_candidates(context, vec![target], 3);
+        a.peering_dynamic_tick(WALL, 3).unwrap();
+        assert_eq!(
+            only_link(&a).attempt.as_ref().unwrap().endpoint().address,
+            target
+        );
+        a.refresh_gateway_candidates(context, vec![], 4);
+        a.peering_dynamic_tick(WALL, HALF_OPEN_TTL_MS + 4).unwrap();
+        assert!(only_link(&a).attempt.is_none());
+        assert_eq!(only_link(&a).active.as_ref().unwrap().instance, active);
+        a.send_peering_ip(context, &packet(20), WALL, HALF_OPEN_TTL_MS + 5)
+            .unwrap();
+        // 握手确认可能先于 DATA 排队，由正常轮询处理整批数据报。
+        b.poll(WALL, HALF_OPEN_TTL_MS + 5).unwrap();
+        assert_eq!(
+            b.receive_peering_ip(WALL, HALF_OPEN_TTL_MS + 5)
+                .unwrap()
+                .packet,
+            packet(20)
+        );
     }
 
     #[test]

@@ -726,6 +726,7 @@ pub(super) struct DynamicPeeringSpec {
     pub import_files: (PathBuf, PathBuf, PathBuf),
     /// 已知的对端可达地址。链路角色由凭据方向决定。
     pub endpoints: Vec<SocketAddr>,
+    pub dns_endpoint: Option<(String, u16)>,
     pub export_prefixes: Vec<bee_core::routing::CidrPrefix>,
     pub import_prefixes: Vec<bee_core::routing::CidrPrefix>,
 }
@@ -761,6 +762,7 @@ fn dynamic_peering_config(
         "transit_grants",
         "renewal",
         "endpoints",
+        "dns_endpoint",
         "export_prefixes",
         "import_prefixes",
     ])?;
@@ -841,6 +843,11 @@ fn dynamic_peering_config(
             &duplicate.to_string(),
         ));
     }
+    let dns_endpoint = match field.optional("dns_endpoint") {
+        Some(name) if endpoints.is_empty() => Some(gateway_dns_endpoint(name)?),
+        Some(name) => return Err(name.invalid()),
+        None => None,
+    };
     let read_prefixes = |key| -> Result<Vec<bee_core::routing::CidrPrefix>> {
         field
             .child(key)
@@ -896,6 +903,7 @@ fn dynamic_peering_config(
         transit_grants,
         grant_file,
         endpoints,
+        dns_endpoint,
         export_prefixes,
         import_prefixes,
     })
@@ -2653,6 +2661,23 @@ mod routing_tests {
                 .is_err()
             );
         }
+        let mut named = value.clone();
+        named["dns_endpoint"] = serde_json::json!("edge.example.test:51820");
+        let parse = |value: &serde_json::Value| {
+            dynamic_peering_config(
+                Field {
+                    value,
+                    path: "$.peering_dynamic".into(),
+                },
+                recipient,
+            )
+        };
+        assert_eq!(
+            parse(&named).unwrap().dns_endpoint,
+            Some(("edge.example.test.".into(), 51820))
+        );
+        named["endpoints"] = serde_json::json!(["127.0.0.1:47000"]);
+        assert!(parse(&named).is_err());
         let mut other = value.clone();
         other["endpoints"] = serde_json::json!(["127.0.0.1:47000"]);
         let links = dynamic_peering_links(
