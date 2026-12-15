@@ -695,6 +695,11 @@ impl Bridge {
     }
     fn refresh_view(&mut self, node: &mut Node, now: u64) -> Result<Option<AddressView>> {
         let Some(view) = node.address_view() else {
+            // 地址未变，内核端点的 ACL 已由治理发布路径按对端撤销。
+            if self.host.is_none() && node.management_pending() && node.endpoint_acl_pending() {
+                self.discard_queue();
+                return Ok(None);
+            }
             node.withdraw_address_forwarding();
             if let Some(host) = &mut self.host {
                 host.write_blocked = false;

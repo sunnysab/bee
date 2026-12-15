@@ -911,6 +911,11 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             .receive_ip()
             .is_some_and(|received| received.packet == bytes)
     });
+    let plane = lab.nodes[0].management_plane.as_ref().unwrap();
+    assert_eq!(
+        plane.acl_scope(&revoke.action),
+        Some((ids[1], node_resource(&ids[2])))
+    );
     now = submit_propagate_observe(&mut lab, started, &[0, 1, 2], now, [revoke], 12, |_| true);
     let sent = lab.nodes[1].stats.sent_data;
     assert!(matches!(

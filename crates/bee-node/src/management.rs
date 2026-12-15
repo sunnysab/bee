@@ -226,7 +226,9 @@ pub(crate) struct Plane {
     busy: bool,
     approval_only: bool,
     #[cfg(target_os = "linux")]
-    firewall_update_started: Option<Instant>,
+    pending_acl: Option<(NodeId, bee_core::management::ResourceId)>,
+    #[cfg(target_os = "linux")]
+    policy_update_started: Option<Instant>,
     disabled: bool,
     round: u64,
     proposal_at: u64,
@@ -236,13 +238,13 @@ pub(crate) struct Plane {
     proposals: VecDeque<Op>,
 }
 impl Plane {
-    // 防火墙更新时让未读报文留在有界 socket 队列。恢复后仍逐包验证新规则。
+    // 防火墙或节点 ACL 更新时让未读报文留在有界 socket 队列。恢复后仍逐包验证新规则。
     // UDP 同时承载控制报文，慢盘或路由异常不能无限推迟接收。
     #[cfg(target_os = "linux")]
     pub(crate) fn defer_udp_receive(&self) -> bool {
         !self.disabled
             && self
-                .firewall_update_started
+                .policy_update_started
                 .is_some_and(|start| start.elapsed() < std::time::Duration::from_millis(50))
     }
 
@@ -407,7 +409,9 @@ impl Plane {
             busy: false,
             approval_only: false,
             #[cfg(target_os = "linux")]
-            firewall_update_started: None,
+            pending_acl: None,
+            #[cfg(target_os = "linux")]
+            policy_update_started: None,
             disabled: false,
             round: 1,
             proposal_at: 0,
@@ -504,6 +508,41 @@ impl Plane {
             })
     }
 
+    #[cfg(target_os = "linux")]
+    fn acl_scope(
+        &self,
+        update: &bee_core::management::Action,
+    ) -> Option<(NodeId, bee_core::management::ResourceId)> {
+        use bee_core::management::Action;
+        match update {
+            Action::PutAclRule(rule) => {
+                let scope = (rule.subject, rule.resource);
+                // 同一规则改写主体或资源会影响两对成员，不能按单对处理。
+                self.state
+                    .rule(&rule.rule)
+                    .is_none_or(|old| (old.subject, old.resource) == scope)
+                    .then_some(scope)
+            }
+            Action::RemoveAclRule(remove) => self
+                .state
+                .rule(&remove.rule)
+                .map(|old| (old.subject, old.resource)),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pending_endpoint_acl(&self) -> Option<(NodeId, bee_core::management::ResourceId)> {
+        if self.disabled
+            || self.materialization_failed
+            || self.state.is_unavailable()
+            || self.has_pending_member_claims()
+        {
+            return None;
+        }
+        self.pending_acl
+    }
+
     fn enqueue_candidate(&mut self, candidate: Candidate) -> Result<()> {
         candidate.addresses.ensure_successor(&self.addresses)?;
         #[cfg(target_os = "linux")]
@@ -530,13 +569,20 @@ impl Plane {
         #[cfg(target_os = "linux")]
         {
             use bee_core::management::Action;
-            self.firewall_update_started = (self.routes_required
-                && self.ready.load(Ordering::Acquire)
-                && self.routes_version == self.version.load(Ordering::Acquire)
-                && matches!(
-                    update,
-                    Some(Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_))
-                ))
+            let confirmed = self.ready.load(Ordering::Acquire)
+                && (!self.routes_required
+                    || self.routes_version == self.version.load(Ordering::Acquire));
+            self.pending_acl = update
+                .as_ref()
+                .filter(|_| confirmed)
+                .and_then(|action| self.acl_scope(action));
+            self.policy_update_started = (self.routes_required
+                && confirmed
+                && (self.pending_acl.is_some()
+                    || matches!(
+                        update,
+                        Some(Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_))
+                    )))
             .then(Instant::now);
         }
         if !self.approval_only {
@@ -994,6 +1040,10 @@ impl Plane {
                 }
                 self.approval_only = false;
                 self.busy = false;
+                #[cfg(target_os = "linux")]
+                if !self.routes_required {
+                    self.pending_acl = None;
+                }
                 if self.disabled && !self.state.is_unavailable() {
                     let mut failed = (*self.state).clone();
                     failed.disable();
@@ -1051,6 +1101,10 @@ impl Plane {
             }
             Ok(Err(failure)) => {
                 self.busy = false;
+                #[cfg(target_os = "linux")]
+                {
+                    self.pending_acl = None;
+                }
                 if !failure.retryable {
                     self.disabled = true;
                     self.ready.store(false, Ordering::Release);
@@ -1447,6 +1501,16 @@ impl Node {
         // ACTIVE same-cap dual stack, and reports anything else as pending.
         context.bind_ipam(&plane.addresses, &plane.state, wall, now)
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn endpoint_acl_pending(&self) -> bool {
+        !self.kernel_endpoints.is_empty()
+            && self
+                .management_plane
+                .as_ref()
+                .and_then(Plane::pending_endpoint_acl)
+                .is_some()
+    }
+
     pub(crate) fn management_pending(&self) -> bool {
         self.management_plane
             .as_ref()
@@ -1553,9 +1617,10 @@ impl Node {
             plane.routes_version != version && !self.peering.gateway_groups.is_empty();
         plane.routes_version = version;
         #[cfg(target_os = "linux")]
-        {
-            plane.firewall_update_started = None;
-        }
+        let check_endpoints = {
+            plane.policy_update_started = None;
+            plane.pending_acl.take().map(|_| plane.clock.1)
+        };
         if let Some(view) = &mut self.access_gate.management_view {
             view.routes_version = version;
         }
@@ -1566,6 +1631,10 @@ impl Node {
             if let Some(graph) = self.mesh_topology(wall, now) {
                 self.select_member_gateways(&graph, wall, now);
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(now) = check_endpoints {
+            self.revalidate_kernel_endpoints(now);
         }
         Ok(())
     }
@@ -1806,7 +1875,18 @@ impl Node {
         if recheck_kernel {
             self.revoke_kernel_relay();
             if !ready {
-                self.revoke_kernel_endpoint();
+                if let Some((subject, resource)) = plane.pending_endpoint_acl() {
+                    use bee_core::management::node_resource;
+                    let own = self.id();
+                    self.retain_kernel_endpoints(now, |hops| {
+                        hops.last().is_some_and(|peer| {
+                            !(subject == own && resource == node_resource(peer)
+                                || subject == *peer && resource == node_resource(&own))
+                        })
+                    });
+                } else {
+                    self.revoke_kernel_endpoint();
+                }
             }
         }
         #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
@@ -1884,7 +1964,7 @@ impl Node {
             view.ready.store(ready, Ordering::Release);
         }
         #[cfg(target_os = "linux")]
-        if recheck_kernel && ready {
+        if recheck_kernel && ready && plane.pending_endpoint_acl().is_none() {
             self.revalidate_kernel_endpoints(now);
         }
         #[cfg(target_os = "linux")]

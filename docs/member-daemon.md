@@ -86,7 +86,11 @@ ip addr add 10.95.0.1/24 dev bee0
 bee member run --mode userspace /srv/bee/member/member.toml
 ```
 
-`userspace` 表示守护进程不创建宿主 TUN。两端自动建立邻居和端到端会话，双向路径激活后将尚未收发 DATA 的会话一次性移交内核。执行 `bee member status --socket "$SOCKET"` 查看 `kernel_endpoint.enabled` 和 `kernel_endpoint.active`。`kernel_endpoint.active_paths` 统计节点已交给内核的路径对总数。用双向 IP 流量及 `bee0` 的收发计数确认转发。`kernel_dataplane.active_endpoints` 显示内核当前有效的端点数。各对端独立续约和撤销，每次授权最多 3 秒，绑定失效后需要重新协商。单个对端的会话授权失败不影响其他有效绑定。治理视图更新且可用时，逐个复核路径、地址和剩余租期，撤销无法继续授权的绑定。治理视图不可用（包括写盘期间暂停转发）或共享控制操作失败时，所有端点停止转发。执行 `bee member stop --socket "$SOCKET"` 并等待退出，再卸载模块。
+`userspace` 表示守护进程不创建宿主 TUN。两端自动建立邻居和端到端会话，双向路径激活后将尚未收发 DATA 的会话一次性移交内核。执行 `bee member status --socket "$SOCKET"` 查看 `kernel_endpoint.enabled` 和 `kernel_endpoint.active`。`kernel_endpoint.active_paths` 统计节点已交给内核的路径对总数。用双向 IP 流量及 `bee0` 的收发计数确认转发。`kernel_dataplane.active_endpoints` 显示内核当前有效的端点数。各对端独立续约和撤销，每次授权最多 3 秒，绑定失效后需要重新协商。单个对端的会话授权失败不影响其他有效绑定。
+
+更新单条节点 ACL 时，如果地址版本不变、原转发表已确认且能确定唯一的主体和资源，内核立即撤销涉及该授权方向的端点。其他端点可以继续使用现有会话，直到原租约到期。写盘和确认新转发表期间不安装或续约，路径或邻接失效仍会停止绑定。恢复后逐个复核路径、地址和剩余租期。任一方向撤权都会停用该端点的双向收发，重新授权后需要新会话。
+
+更换同一规则的主体或资源、批量变更、地址冲突待处理等无法单独复核的情况会暂停所有端点。治理视图失效或共享控制操作失败时，所有端点停止转发。执行 `bee member stop --socket "$SOCKET"` 并等待退出，再卸载模块。
 
 ## 内核中继
 

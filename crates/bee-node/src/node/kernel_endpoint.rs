@@ -28,6 +28,19 @@ struct Grant {
     hop: EpochId,
 }
 
+impl Grant {
+    fn path_live(&self, node: &Node, now: u64) -> bool {
+        node.session_epoch(self.endpoint.peer) == Some(self.epoch)
+            && node.neighbor_epoch(self.next) == Some(self.hop)
+            && node
+                .kernel_address(self.next, now)
+                .is_ok_and(|(addr, _)| addr == self.endpoint.remote)
+            && [self.endpoint.inbound.id, self.endpoint.outbound.id]
+                .into_iter()
+                .all(|id| node.path_runtime.paths.phase(id) == Some(bee_path::Phase::Active))
+    }
+}
+
 fn is_local_install_error(error: &Error) -> bool {
     match error {
         Error::Invalid(
@@ -520,6 +533,17 @@ impl Node {
     }
 
     fn sync_endpoint(&mut self, index: usize, wall: u64, now: u64) -> Result<()> {
+        // 单条 ACL 写盘和转发表确认期间，未受影响的端点只保留原租期，不安装或续约。
+        if self.endpoint_acl_pending() {
+            if let Some(active) = &self.kernel_endpoints[index].active
+                && (active.binding.key.is_none()
+                    || now >= active.lease_until
+                    || !active.grants.iter().all(|grant| grant.path_live(self, now)))
+            {
+                return self.stop_endpoint(index, wall, now);
+            }
+            return Ok(());
+        }
         let peer = self.kernel_endpoints[index].peer;
         let (grants, seconds) = match self.endpoint_grant(peer, now) {
             Ok(Some(grant)) => grant,
