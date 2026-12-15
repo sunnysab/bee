@@ -666,7 +666,20 @@ impl Node {
             return Ok(());
         }
         self.last_maintenance = Some(now / 1000);
-        let neighbors = self.links(now);
+        let mut neighbors = self.links(now);
+        // 本地出口短暂消失时，保留未过期的邻居认证供既有路径维护。发送仍须通过出口检查。
+        if !self.transports.tcp_only && self.transports.require_hop_auth {
+            for (&peer, neighbor) in &self.transports.neighbors {
+                if !neighbors.contains_key(&peer)
+                    && let Some(&epoch) = self.session_engine.hop_preferred.get(&peer)
+                    && neighbor.validated.iter().any(|(&(socket, _), &until)| {
+                        until > now && !self.transports.udp_available(socket)
+                    })
+                {
+                    neighbors.insert(peer, IngressMode::HopAuth { epoch });
+                }
+            }
+        }
         let epochs = self.epochs();
         let access = Access {
             trust: &self.trust,

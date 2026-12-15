@@ -2,6 +2,7 @@ use super::Node;
 use crate::*;
 
 pub(crate) struct Neighbor {
+    pub(crate) confirmed_udp: [bool; 2],
     pub(crate) mtus: BTreeMap<Endpoint, usize>,
     /// Endpoints handed to `add_peer`; a rebind candidate never becomes one of these.
     pub(crate) configured: BTreeSet<SocketAddr>,
@@ -164,15 +165,29 @@ impl Node {
     ) -> impl Iterator<Item = (Endpoint, u64)> + '_ {
         self.transports.ready_transports(peer, now)
     }
+    fn endpoint_rank(&self, peer: NodeId) -> impl Fn(Endpoint) -> u8 + Copy + '_ {
+        let confirmed = self
+            .transports
+            .neighbors
+            .get(&peer)
+            .map_or([false; 2], |neighbor| neighbor.confirmed_udp);
+        move |endpoint| {
+            // 双向公告只调整已验证候选的顺序，不阻止探测和恢复另一地址族。
+            let family = usize::from(endpoint.address.is_ipv6());
+            if !endpoint.tcp && !confirmed[family] && confirmed[1 - family] {
+                return 2;
+            }
+            self.path_runtime.endpoint_family_rank(endpoint)
+        }
+    }
     pub(crate) fn ready_endpoint(
         &self,
         peer: NodeId,
         now: u64,
         ipv6: Option<bool>,
     ) -> Result<Endpoint> {
-        self.transports.ready_endpoint(peer, now, ipv6, |endpoint| {
-            self.path_runtime.endpoint_family_rank(endpoint)
-        })
+        self.transports
+            .ready_endpoint(peer, now, ipv6, self.endpoint_rank(peer))
     }
     pub(crate) fn ready_data_endpoint(
         &self,
@@ -180,7 +195,7 @@ impl Node {
         now: u64,
         ipv6: Option<bool>,
     ) -> Result<Endpoint> {
-        let rank = |endpoint| self.path_runtime.endpoint_family_rank(endpoint);
+        let rank = self.endpoint_rank(peer);
         let select = |family| {
             self.transports.ready_data_endpoint(
                 peer,
@@ -218,7 +233,7 @@ impl Node {
             peer,
             now,
             &self.session_engine.hop_preferred,
-            |endpoint| self.path_runtime.endpoint_family_rank(endpoint),
+            self.endpoint_rank(peer),
         )
     }
     pub(super) fn ready_forward_endpoint(
@@ -234,7 +249,7 @@ impl Node {
             len,
             ipv6,
             &self.session_engine.hop_preferred,
-            |endpoint| self.path_runtime.endpoint_family_rank(endpoint),
+            self.endpoint_rank(peer),
         )
     }
     pub(super) fn validated_until(&self, peer: NodeId, endpoint: Endpoint) -> Option<u64> {

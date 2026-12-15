@@ -1199,6 +1199,25 @@ impl Topology {
         }
     }
 
+    /// 出口恢复时重发断网期间无法送达的撤回公告，不延长原记录期限。
+    pub fn withdrawn_links(
+        &self,
+        origin: NodeId,
+        wall: u64,
+        now: u64,
+    ) -> impl Iterator<Item = &Record> {
+        self.links
+            .iter()
+            .filter_map(move |(&(author, _, _), slot)| {
+                let record = slot.record.as_ref()?;
+                (author == origin
+                    && slot.live(now)
+                    && record.expires > wall
+                    && matches!(record.body, Body::Link { up: false, .. }))
+                .then_some(record)
+            })
+    }
+
     pub fn records(&self, wall: u64, now: u64) -> Vec<Record> {
         let mut out = Vec::new();
         for slot in self.nodes.values().chain(self.gateways.values()) {

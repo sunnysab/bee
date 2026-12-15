@@ -546,6 +546,7 @@ impl NeighborTransports {
             self.neighbors.insert(
                 peer,
                 Neighbor {
+                    confirmed_udp: [false; 2],
                     mtus: BTreeMap::new(),
                     configured: BTreeSet::new(),
                     validated: BTreeMap::new(),
@@ -578,6 +579,7 @@ impl NeighborTransports {
         self.neighbors.insert(
             id,
             Neighbor {
+                confirmed_udp: [false; 2],
                 mtus: BTreeMap::new(),
                 configured: addresses.iter().copied().collect(),
                 endpoints: addresses.into_iter().map(|a| (a, 0)).collect(),

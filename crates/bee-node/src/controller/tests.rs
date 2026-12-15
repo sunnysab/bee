@@ -2743,6 +2743,23 @@ fn automatic_dual_stack_authenticates_both_families_and_uses_one_business_counte
             .iter()
             .any(|l| l.transport == bee_core::transport::TransportKind::Udp6)
     );
+    let node = &mut lab.nodes[0];
+    let preferred = node.ready_data_endpoint(b, 10_000, None).unwrap();
+    let mut remaining = graph.clone();
+    remaining
+        .links
+        .retain(|link| link.transport != preferred.kind());
+    node.control_routes(&remaining, 10_000);
+    assert_ne!(
+        node.ready_data_endpoint(b, 10_000, None).unwrap().kind(),
+        preferred.kind()
+    );
+    assert_eq!(node.ready_transports(b, 10_000).count(), 2);
+    node.control_routes(&graph, 10_000);
+    assert_eq!(
+        node.ready_data_endpoint(b, 10_000, None).unwrap(),
+        preferred
+    );
     let path = lab.nodes[0].mesh_paths(b, 10_000)[0];
     let v4 = lab.nodes[0].path_transport(path, false, 10_000).unwrap();
     let v6 = lab.nodes[0].path_transport(path, true, 10_000).unwrap();

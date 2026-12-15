@@ -1426,6 +1426,9 @@ impl Node {
         let own = self.id();
         let live = self.links(now);
         let mut routes = BTreeMap::new();
+        for neighbor in self.transports.neighbors.values_mut() {
+            neighbor.confirmed_udp = [false; 2];
+        }
         let mut seen = BTreeSet::from([own]);
         let mut queue = VecDeque::from([(own, own, 0)]);
         while let Some((at, first, depth)) = queue.pop_front() {
@@ -1440,6 +1443,16 @@ impl Node {
                 } else {
                     continue;
                 };
+                if at == own
+                    && let Some(neighbor) = self.transports.neighbors.get_mut(&next)
+                {
+                    use bee_core::transport::TransportKind;
+                    match link.transport {
+                        TransportKind::Udp4 => neighbor.confirmed_udp[0] = true,
+                        TransportKind::Udp6 => neighbor.confirmed_udp[1] = true,
+                        _ => {}
+                    }
+                }
                 if !graph.nodes.contains_key(&next) || seen.contains(&next) {
                     continue;
                 }

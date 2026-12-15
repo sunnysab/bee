@@ -1797,6 +1797,27 @@ impl Node {
                 state.links.insert(*key, *fact);
             }
         }
+        if prior.is_empty() && !actual.is_empty() {
+            let missed: Vec<_> = self
+                .enrollment
+                .as_ref()
+                .expect("present")
+                .autonomy
+                .topology
+                .withdrawn_links(self.id(), wall, now)
+                .cloned()
+                .collect();
+            for record in missed {
+                self.flood(
+                    member_record_key(&record.body, self.id())?,
+                    record.encode()?,
+                    record.expires,
+                    FloodSource::Repair,
+                    wall,
+                    now,
+                );
+            }
+        }
         for (key, fact) in &prior {
             if !actual.contains_key(key) {
                 if self.trust.member(&key.0).is_ok() {
