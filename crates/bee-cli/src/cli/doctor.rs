@@ -497,6 +497,30 @@ fn dataplane(status: &Value) -> (Level, String) {
     }
 }
 
+fn peering_advice(reason: &str) -> &'static str {
+    match reason {
+        "PEERING_KEEPALIVE_TIMEOUT" | "BAD_PEERING_KEEPALIVE" => {
+            "核对两端版本是否均支持签名保活，并检查双向 UDP 和 NAT 映射。会话超时后会重新握手"
+        }
+        "PEERING_GRANT_EXPIRED" => {
+            "核对两端时钟和成员凭据有效期。检查自动续签服务，手工续签时更新 grant_file"
+        }
+        "PEERING_DELEGATION_EXPIRED" => "核对两端时钟和声明有效期。延长声明后重新观察并批准新版本",
+        "PEERING_APPROVAL_REQUIRED" => {
+            "核对声明摘要、观察文件和治理批准是否一致，检查成员是否已同步治理变更"
+        }
+        "PEERING_IMPORT_NOT_GRANTED"
+        | "PEERING_EXPORT_NOT_GRANTED"
+        | "PEERING_GRANT_OUT_OF_SCOPE" => {
+            "核对导入和导出地址是否在声明和成员凭据范围内。使用代发时还要检查过境许可的地址对、修订号和期限"
+        }
+        "PEERING_LOCAL_TICKET_DENIED" | "PEERING_REMOTE_TICKET_REVOKED" => {
+            "核对两侧网关票据的网络、成员身份、有效期和撤销状态"
+        }
+        _ => "核对两侧配置的端点与当前外层地址",
+    }
+}
+
 fn gateway_selection(report: &mut Report, mapping: &Value, context: &str) {
     let Some(candidates) = mapping["gateway_candidates"].as_array() else {
         return;
@@ -687,6 +711,10 @@ fn inspect(options: &Options) -> Report {
                     );
                 }
                 for mapping in mappings {
+                    // 静态网关和经本网成员转发的路由没有动态声明。
+                    if mapping["control"].is_object() || mapping["handshake"] == "not_applicable" {
+                        continue;
+                    }
                     let context = mapping["context"].as_str().unwrap_or("unknown");
                     if !mapping["declaration"].is_object() {
                         report.add(
@@ -736,6 +764,12 @@ fn inspect(options: &Options) -> Report {
                     gateway_selection(&mut report, mapping, context);
                     let handshake = mapping["handshake"].as_str().unwrap_or("unknown");
                     match handshake {
+                        "not_applicable" if config.get("peering_dynamic").is_some() => {
+                            let gateway = mapping["local_gateway"].as_str().unwrap_or("unknown");
+                            report.add("peering_gateway", Level::Ok, format!(
+                                "{context} 已安装经本网网关 {gateway} 的备用路由。直连优先，代发是否可用还需核对网关的过境许可和防火墙"
+                            ));
+                        }
                         "not_applicable" => continue,
                         "established" => report.add(
                             "peering_handshake",
@@ -744,7 +778,8 @@ fn inspect(options: &Options) -> Report {
                         ),
                         _ => {
                             let reason = mapping["last_rejection"].as_str().unwrap_or("暂无");
-                            report.add("peering_handshake", Level::Warning, format!("{context} 握手状态 {handshake}，最近拒绝原因 {reason}。请核对两侧配置的端点与当前外层地址"));
+                            let advice = peering_advice(reason);
+                            report.add("peering_handshake", Level::Warning, format!("{context} 握手状态 {handshake}，最近拒绝原因 {reason}。{advice}"));
                         }
                     }
                 }

@@ -62,6 +62,20 @@ bee doctor --target fd42::8 --udp 53 --json
 | 两端均已验证相邻地址，但仅一个方向有路径 | 两端分别在 `paths` 中查找指向对方的路径。若经过中继，分别核对各自的 `next_hop`。只有去程路径时，请求可能已送达，回包仍在等待建路。对照两端的 `mesh.delivered` 与 `bridge.path_wait` 判断哪一端还在等待。 |
 | `mesh.drop_reasons.STALE_HOP_EPOCH` 增加 | 检查相邻节点是否重启或反复更换端点。已绑定旧逐跳密钥的待安装路径会在维护时终止。检查随后是否出现新的路径 ID 并实际收发。仅一次旧帧拒绝无法证明当前连接仍有故障。 |
 
+## 动态跨网故障排查
+
+先在两端执行 `bee doctor --only connectivity` 和 `bee member status --json`。按 `peering.mappings[].context` 对齐两端记录。直连和代发使用不同的上下文，分别核对防火墙规则。备用路由的 `handshake` 为 `not_applicable`，实际跨网会话在 `local_gateway` 指向的本网成员上。
+
+| 最近拒绝原因 | 如何恢复 |
+| --- | --- |
+| `PEERING_KEEPALIVE_TIMEOUT` | 确认两端都支持签名保活，并检查 UDP 双向可达性和 NAT 映射。连续 30 秒无有效应答会撤下直连。网络恢复后等待发起方重新握手。 |
+| `PEERING_GRANT_EXPIRED` | 检查时钟和本机成员凭据。启用自动续签时检查签发节点及其直邻路径，手工续签时核对 `grant_file` 的序号和期限。 |
+| `PEERING_DELEGATION_EXPIRED` | 确认声明的起止时间。若已过期，按[声明轮换](peering.md#运行中延长声明期限)更新两端的声明、观察和批准。 |
+| `PEERING_APPROVAL_REQUIRED` | 核对已观察的声明摘要与批准版本，确认本机已同步治理记录。暂停或撤销的批准需要管理员处理。 |
+| `PEERING_IMPORT_NOT_GRANTED`、`PEERING_EXPORT_NOT_GRANTED` | 核对导入、导出地址与成员凭据。代发还要核对双方加载的过境许可、原始源和目的地址、持有人票据修订号、治理批准与期限。 |
+
+用新的应用连接验证切换。比较连接前后两侧实际跨网会话的 `traffic.tx_packets` 和 `traffic.rx_packets`。若只有备用路由、代发网关没有发送增量，先核对原始成员到网关的业务路径，再检查网关的过境许可和防火墙。恢复直连后重新建连，确认收发增量回到直连上下文。既有连接状态不会在两个上下文间迁移。
+
 ## 跨网 TCP 重传排查
 
 在两端业务主机上安装 iperf3，确认 Bee 规则允许发起方访问目标 TCP 端口。下面以 Linux 单流为例，`SRC` 和 `DST` 分别是发起方和接收方的 Bee 地址，`PORT` 是获准的空闲端口。每次对照都要先在接收方启动一次性监听，再在发起方运行一条客户端命令。
