@@ -30,7 +30,7 @@ const TICK: Duration = Duration::from_millis(10);
 struct Running {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
-    tun: Arc<Mutex<Option<platform::Attached>>>,
+    tun: Arc<Mutex<Option<Tun>>>,
     last_error: Arc<Mutex<Option<String>>>,
 }
 
@@ -140,7 +140,7 @@ pub(crate) fn set_tun(fd: OwnedFd) -> Result<()> {
     *running
         .tun
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(device);
+        .unwrap_or_else(|error| error.into_inner()) = Some(Tun::new(device));
     Ok(())
 }
 
@@ -255,9 +255,30 @@ struct MemberTarget {
     last_packet: u64,
 }
 
+impl MemberTarget {
+    fn active_path(&self, node: &Node, peer: NodeId, now: u64) -> Option<PathId> {
+        let (path, epoch) = self.path?;
+        (node.session_epoch(peer) == Some(epoch) && node.is_active(path, now)).then_some(path)
+    }
+}
+
 impl MemberPaths {
-    fn send(&mut self, node: &mut Node, packet: &[u8], now: u64) -> Result<()> {
+    /// 返回需要等待地址生效或路径就绪的目标。重试不能把包转投给新地址所有者。
+    fn send(
+        &mut self,
+        node: &mut Node,
+        packet: &[u8],
+        now: u64,
+        expected: Option<NodeId>,
+    ) -> Result<Option<NodeId>> {
+        if now < bee_core::ipam::OBSERVE_MS {
+            let peer = observing_destination(node, packet, now)?;
+            return Ok(Some(peer));
+        }
         let peer = view::packet_destination(&node.access_gate, node.id(), packet, now)?;
+        if expected.is_some_and(|original| original != peer) {
+            return Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"));
+        }
         node.route_next(peer)?;
         if !self.targets.contains_key(&peer) && self.targets.len() >= 32 {
             return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
@@ -268,14 +289,11 @@ impl MemberPaths {
             last_packet: now,
         });
         target.last_packet = now;
-        if let Some((path, epoch)) = target.path
-            && node.session_epoch(peer) == Some(epoch)
-            && node.is_active(path, now)
-        {
-            node.send_packet(path, packet, 8, None, now)?;
-            return Ok(());
-        }
-        Err(Error::Invalid("IP_DELIVERY_WITHOUT_PATH"))
+        let Some(path) = target.active_path(node, peer, now) else {
+            return Ok(Some(peer));
+        };
+        node.send_packet(path, packet, 8, None, now)?;
+        Ok(None)
     }
 
     fn tick(&mut self, node: &mut Node, wall: u64, now: u64) {
@@ -374,26 +392,135 @@ impl MemberPaths {
     }
 }
 
+/// 启动时静态预留也要经过冲突观察期。临时归属只用于排队，不能建立路径或发送。
+fn observing_destination(node: &Node, packet: &[u8], now: u64) -> Result<NodeId> {
+    let ip = bee_core::packet::PacketView::parse(packet)?;
+    let view = node
+        .access_gate
+        .management_view
+        .as_ref()
+        .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
+    let entries = view.addresses.entries();
+    let owner = |address| {
+        entries
+            .iter()
+            .find(|entry| {
+                entry.address == address && entry.phase == bee_core::ipam::Phase::Tentative
+            })
+            .map(|entry| entry.node)
+    };
+    let peer = owner(ip.destination()).ok_or(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))?;
+    if peer == node.id() || owner(ip.source()) != Some(node.id()) {
+        return Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"));
+    }
+    node.access_gate
+        .check_management_access(node.id(), peer, true, Some(now))?;
+    node.route_next(peer)?;
+    Ok(peer)
+}
+
+const MAX_PENDING_PACKETS: usize = 32;
+const MAX_PENDING_BYTES: usize = 32 * 1024;
+const PATH_WAIT_MS: u64 = 5_000;
+
+/// 队列随 TUN 一起替换，旧设备的包不能进入新一代隧道。
+struct Tun {
+    device: platform::Attached,
+    pending: Vec<PendingPacket>,
+}
+
+struct PendingPacket {
+    peer: NodeId,
+    epoch: Option<EpochId>,
+    expires: u64,
+    packet: Box<[u8]>,
+}
+
+impl PendingPacket {
+    fn try_send(&mut self, node: &mut Node, paths: &mut MemberPaths, now: u64) -> Result<bool> {
+        if now >= self.expires {
+            return Err(Error::Invalid("IP_DELIVERY_WITHOUT_PATH"));
+        }
+        // 冷启动时尚无会话。首次观察到会话后，过期或换钥都必须丢弃旧包。
+        let epoch = node.session_epoch(self.peer);
+        if self.epoch.is_some() && self.epoch != epoch {
+            return Err(Error::Invalid("SESSION_EPOCH_CHANGED"));
+        }
+        self.epoch = epoch;
+        if now < bee_core::ipam::OBSERVE_MS
+            || paths
+                .targets
+                .get(&self.peer)
+                .is_some_and(|target| target.active_path(node, self.peer, now).is_none())
+        {
+            return Ok(false);
+        }
+        Ok(paths
+            .send(node, &self.packet, now, Some(self.peer))?
+            .is_none())
+    }
+}
+
+impl Tun {
+    fn new(device: platform::Attached) -> Self {
+        Self {
+            device,
+            pending: Vec::new(),
+        }
+    }
+
+    fn flush_pending(&mut self, node: &mut Node, paths: &mut MemberPaths, now: u64) -> usize {
+        let mut bytes = 0;
+        self.pending
+            .retain_mut(|pending| match pending.try_send(node, paths, now) {
+                Ok(false) => {
+                    bytes += pending.packet.len();
+                    true
+                }
+                Ok(true) => false,
+                Err(error) => {
+                    node.record_drop(error);
+                    false
+                }
+            });
+        bytes
+    }
+}
+
 fn transfer_tun(
     node: &mut Node,
     paths: &mut MemberPaths,
-    device: &mut platform::Attached,
+    tun: &mut Tun,
     buffer: &mut [u8],
     now: u64,
 ) -> Result<()> {
+    let mut bytes = tun.flush_pending(node, paths, now);
     for _ in 0..16 {
-        let Some(size) = device.read_frame(buffer)? else {
+        let Some(size) = tun.device.read_frame(buffer)? else {
             break;
         };
-        if let Err(error) = paths.send(node, &buffer[..size], now) {
-            node.record_drop(error);
+        match paths.send(node, &buffer[..size], now, None) {
+            Ok(None) => {}
+            Ok(Some(peer))
+                if tun.pending.len() < MAX_PENDING_PACKETS && bytes + size <= MAX_PENDING_BYTES =>
+            {
+                tun.pending.push(PendingPacket {
+                    peer,
+                    epoch: node.session_epoch(peer),
+                    expires: now.saturating_add(PATH_WAIT_MS),
+                    packet: buffer[..size].into(),
+                });
+                bytes += size;
+            }
+            Ok(Some(_)) => node.record_drop(Error::Invalid("PATH_RESOURCE_LIMITED")),
+            Err(error) => node.record_drop(error),
         }
     }
     for _ in 0..32 {
         let Some(received) = node.receive_ip() else {
             break;
         };
-        if let Err(error) = device.write_frame(&received.packet) {
+        if let Err(error) = tun.device.write_frame(&received.packet) {
             node.record_drop(error);
         }
     }
@@ -405,7 +532,7 @@ fn transfer_tun(
 fn run(
     (mut node, peers, mut journal): (Node, Vec<NodeId>, Journal),
     stop: Arc<AtomicBool>,
-    tun: Arc<Mutex<Option<platform::Attached>>>,
+    tun: Arc<Mutex<Option<Tun>>>,
     last_error: Arc<Mutex<Option<String>>>,
 ) {
     let started = Instant::now();
@@ -571,9 +698,10 @@ mod tests {
             state.accept(commit).unwrap();
         }
         let snapshot = state.compact(&root).unwrap();
-        let start = bee_core::ipam::OBSERVE_MS;
+        // 首包在静态地址生效前一个轮询间隔到达，测试期间不重发。
+        let start = bee_core::ipam::OBSERVE_MS - 10;
         for node in &mut nodes {
-            let mut view = view::from_snapshot(
+            let view = view::from_snapshot(
                 view::SnapshotContext {
                     network,
                     root: root.public(),
@@ -586,7 +714,6 @@ mod tests {
                 0,
             )
             .unwrap();
-            view::advance(&mut view, wall + start / 1000, start).unwrap();
             node.access_gate.management_view = Some(view);
         }
         let (tun_a, peer_a) = UnixDatagram::pair().unwrap();
@@ -594,14 +721,16 @@ mod tests {
         for socket in [&tun_a, &tun_b, &peer_a, &peer_b] {
             socket.set_nonblocking(true).unwrap();
         }
-        let mut devices = [tun_a, tun_b].map(|tun| {
-            platform::Attached::adopt(platform::DeviceSpec {
-                fd: tun.into(),
-                name: "bee0".into(),
-                vnet: false,
+        let mut devices = [tun_a, tun_b]
+            .map(|tun| {
+                platform::Attached::adopt(platform::DeviceSpec {
+                    fd: tun.into(),
+                    name: "bee0".into(),
+                    vnet: false,
+                })
+                .unwrap()
             })
-            .unwrap()
-        });
+            .map(Tun::new);
         let mut paths = [MemberPaths::default(), MemberPaths::default()];
         let mut buffer = [0; 65536];
         let mut packet = [0u8; 28];
@@ -621,12 +750,16 @@ mod tests {
             [(0, &peer_a, &peer_b, packet), (1, &peer_b, &peer_a, reply)]
         {
             let mut delivered = false;
+            outbound.send(&expected).unwrap();
             for step in 0..400u64 {
                 let now = start + step * 10 + source as u64 * 5_000;
-                if step % 10 == 0 {
-                    outbound.send(&expected).unwrap();
-                }
                 for node in &mut nodes {
+                    view::advance(
+                        node.access_gate.management_view.as_mut().unwrap(),
+                        wall + now / 1000,
+                        now,
+                    )
+                    .unwrap();
                     node.poll(wall + now / 1000, now).unwrap();
                 }
                 for (index, node_index) in [0, remote].into_iter().enumerate() {
@@ -651,7 +784,7 @@ mod tests {
         let mut forged = packet;
         forged[15] = 3;
         assert!(matches!(
-            paths[0].send(&mut nodes[0], &forged, start + 10_000),
+            paths[0].send(&mut nodes[0], &forged, start + 10_000, None),
             Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
         ));
     }
@@ -760,7 +893,7 @@ mod tests {
         // SAFETY: pipe2 returned two new descriptors, each transferred exactly once.
         let _reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
         let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
-        let mut device = platform::Attached::adopt(platform::DeviceSpec {
+        let device = platform::Attached::adopt(platform::DeviceSpec {
             fd: writer,
             name: "bee0".into(),
             vnet: false,
@@ -769,7 +902,13 @@ mod tests {
         let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap();
         let mut paths = MemberPaths::default();
         assert!(matches!(
-            transfer_tun(&mut nodes[0], &mut paths, &mut device, &mut [0; 64], 0),
+            transfer_tun(
+                &mut nodes[0],
+                &mut paths,
+                &mut Tun::new(device),
+                &mut [0; 64],
+                0
+            ),
             Err(Error::Io(_))
         ));
     }
@@ -823,7 +962,7 @@ mod tests {
         peer.send(b"outbound IP").unwrap();
         {
             let mut slot = tun_slot.lock().unwrap();
-            let device = slot.as_mut().unwrap();
+            let device = &mut slot.as_mut().unwrap().device;
             let mut buffer = [0; 64];
             let size = device.read_frame(&mut buffer).unwrap().unwrap();
             assert_eq!(&buffer[..size], b"outbound IP");
