@@ -438,6 +438,20 @@ fn ipv6_hop_limit_updates_and_time_exceeded_quotes_the_original() {
 }
 
 impl Bridge {
+    // 测试 TUN 使用套接字对，只走实际收发逻辑，不操作宿主路由。
+    pub(crate) fn test_tun_io(&mut self, node: &mut Node, clock: (u64, u64)) -> Result<()> {
+        let mut local = Vec::new();
+        let mut addresses = BTreeMap::new();
+        for entry in node.address_view().unwrap().entries {
+            if entry.node == node.id() {
+                local.push(entry.address);
+            }
+            addresses.insert(entry.address, entry.node);
+        }
+        self.deliver_member(node, &local, &addresses, clock.0, clock.1);
+        self.read_tun(node, &local, &addresses, clock)
+    }
+
     pub(crate) fn test_peering_send(
         &mut self,
         node: &mut Node,

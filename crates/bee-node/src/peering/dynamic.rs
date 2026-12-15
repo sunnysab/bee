@@ -3092,18 +3092,9 @@ mod tests {
             GrantPurpose::RecipientToPublisher,
             WALL + 300,
         );
-        let ([mut a, mut gateway], _, root, ticket) =
-            setup_with_roots(dir.path(), root, gateway_root, Some([&local, &remote]));
-        let identity = Identity::generate().unwrap();
-        let relay_ticket = Ticket::sign(
-            TicketClaims {
-                subject: identity.public(),
-                relay: true,
-                ..ticket.claims.clone()
-            },
-            &root,
-        )
-        .unwrap();
+        let leaf = Identity::generate().unwrap();
+        let relay = Identity::generate().unwrap();
+        let receiver = Identity::generate().unwrap();
         let scope = TransitScope::for_declaration(
             &local,
             [3; 32],
@@ -3112,20 +3103,43 @@ mod tests {
         )
         .unwrap();
         approve(
-            &dir.path().join("c"),
-            &identity,
+            dir.path(),
+            &[("a", leaf.id()), ("c", relay.id())],
             &root,
             &remote,
-            [10, 1, 0, 2],
-            gateway.id(),
-            Some((a.id(), scope)),
+            &[receiver.id()],
+            Some(scope),
         );
-        let mut c = bind_member(dir.path(), identity, &relay_ticket, root.public(), "c");
-        c.admit_member_ticket(ticket, WALL, 0).unwrap();
-        for node in [&mut a, &mut gateway] {
-            node.peering.peers.clear();
-            node.peering.endpoints.clear();
-        }
+        approve(
+            dir.path(),
+            &[("b", receiver.id())],
+            &gateway_root,
+            &local,
+            &[leaf.id(), relay.id()],
+            None,
+        );
+        let bind = |identity: Identity, signer: &Identity, network, name, relay| {
+            let ticket = Ticket::sign(
+                TicketClaims {
+                    subject: identity.public(),
+                    network,
+                    revision: 1,
+                    not_before: WALL,
+                    expires: u64::MAX,
+                    relay,
+                    data: true,
+                    revoked: false,
+                },
+                signer,
+            )
+            .unwrap();
+            bind_member(dir.path(), identity, &ticket, signer.public(), name)
+        };
+        let mut a = bind(leaf, &root, local.publisher, "a", false);
+        let mut c = bind(relay, &root, local.publisher, "c", true);
+        let mut gateway = bind(receiver, &gateway_root, remote.publisher, "b", false);
+        c.admit_member_ticket(a.enrollment.as_ref().unwrap().own.clone(), WALL, 0)
+            .unwrap();
         let gateway_grant = dynamic_grant(&gateway.identity, &issuer, &remote);
         let mut contexts = Vec::new();
         for (member, octet) in [(&mut a, 1), (&mut c, 2)] {
@@ -3293,6 +3307,11 @@ mod tests {
         }
         labels.sort_unstable();
         assert_eq!(labels, [0x8000, 0x8001]);
+        let mut sender = TcpSide::new(a);
+        let mut receiver = TcpSide::new(gateway);
+        exchange_over_tun(&mut sender, &mut receiver, None, 6, 30000);
+        let a = &mut sender.node;
+        let gateway = &mut receiver.node;
         let direct = gateway.peering.dynamic_links[&contexts[0].bytes()].id;
         assert!(gateway.close_dynamic_peering_session(direct));
         let fallback = gateway
@@ -3303,9 +3322,9 @@ mod tests {
         let mut reply = packet(20);
         reply[12..16].copy_from_slice(&destination);
         reply[16..20].copy_from_slice(&source);
-        gateway.send_peering_ip(fallback, &reply, WALL, 6).unwrap();
-        c.poll(WALL, 7).unwrap();
-        assert_eq!(c.receive_peering_ip(WALL, 7).unwrap().packet, reply);
+        gateway.send_peering_ip(fallback, &reply, WALL, 10).unwrap();
+        c.poll(WALL, 11).unwrap();
+        assert_eq!(c.receive_peering_ip(WALL, 11).unwrap().packet, reply);
         assert!(
             gateway
                 .peering_egress(destination.into(), source.into(), WALL + 60)
@@ -3316,21 +3335,57 @@ mod tests {
                 .peering_egress([10, 2, 0, 2].into(), source.into(), WALL)
                 .is_err()
         );
-        assert!(a.close_dynamic_peering_session(only_link(&a).id));
-        let retry = only_link(&a).next_attempt_ms;
+        assert!(a.close_dynamic_peering_session(only_link(a).id));
+        let retry = only_link(a).next_attempt_ms;
+        a.add_bootstrap(
+            c.enrollment.as_ref().unwrap().own.clone(),
+            c.addresses().unwrap(),
+            WALL,
+            12,
+        )
+        .unwrap();
+        a.connect_mesh(c.id()).unwrap();
+        c.connect_mesh(a.id()).unwrap();
+        let mut bridge = crate::service::bridge::Bridge::default();
+        let ready = (13..retry).step_by(50).find(|&now| {
+            let wall = WALL + now / 1000;
+            for node in [&mut *a, &mut c, &mut *gateway] {
+                node.poll(wall, now).unwrap();
+            }
+            bridge.pump(&mut c, wall, now).unwrap();
+            a.mesh_path_ready(c.id(), now)
+                && c.mesh_path_ready(a.id(), now)
+                && a.peering_import(destination.into())
+                    .is_some_and(|route| route.local_gateway == c.id())
+        });
+        assert!(
+            ready.is_some(),
+            "mesh={:?}, routes={:?}, retry={retry}",
+            (
+                a.mesh_path_ready(c.id(), retry),
+                c.mesh_path_ready(a.id(), retry)
+            ),
+            a.peering_routes().len()
+        );
+        let start = ready.unwrap() + 1;
+        assert!(start + 3 < retry);
+        exchange_over_tun(&mut sender, &mut receiver, Some(&mut c), start, 30001);
         let wall = WALL + retry / 1000;
         for now in retry..retry + 6 {
-            a.poll(wall, now).unwrap();
-            gateway.poll(wall, now).unwrap();
+            sender.node.poll(wall, now).unwrap();
+            receiver.node.poll(wall, now).unwrap();
         }
-        assert_eq!(gateway.peering.dynamic_sessions().count(), 2);
+        assert_eq!(receiver.node.peering.dynamic_sessions().count(), 2);
         assert_eq!(
-            gateway
+            receiver
+                .node
                 .peering_egress(destination.into(), source.into(), wall)
                 .unwrap()
                 .context,
             contexts[0]
         );
+        exchange_over_tun(&mut sender, &mut receiver, None, retry + 6, 30002);
+        let a = sender.node;
         // 在两条链路仍有效、过境许可尚未过期时撤销本地批准。
         use bee_core::management::{Action, Claims, Op, PERMANENT};
         let state = c.authorized_config().unwrap();
@@ -3374,6 +3429,59 @@ mod tests {
         }
         assert!(c.peering_forwarding_session(contexts[1], wall, now).is_ok());
         assert!(!forwarded(&c));
+    }
+
+    fn exchange_over_tun(
+        sender: &mut TcpSide,
+        receiver: &mut TcpSide,
+        mut relay: Option<&mut Node>,
+        start: u64,
+        port: u16,
+    ) {
+        let relayed = relay.is_some();
+        let mut bridge = crate::service::bridge::Bridge::default();
+        let mut received = [0; 1500];
+        let ttl = if relayed { 63 } else { 64 };
+
+        for (offset, mut packet) in [
+            tcp(2, 10, 0, &[]),
+            tcp(0x12, 50, 11, &[]),
+            tcp(0x10, 11, 51, &[]),
+            tcp(0x18, 11, 51, b"member data"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let now = start + offset as u64;
+            let wall = WALL + now / 1000;
+            let reply = packet[33] == 0x12;
+            let port_offset = if reply { 22 } else { 20 };
+            packet[port_offset..port_offset + 2].copy_from_slice(&port.to_be_bytes());
+            let (from, to) = if reply {
+                (&mut *receiver, &mut *sender)
+            } else {
+                (&mut *sender, &mut *receiver)
+            };
+            from.tun.send(&packet).unwrap();
+            from.bridge
+                .test_tun_io(&mut from.node, (wall, now))
+                .unwrap();
+            if let Some(node) = relay.as_deref_mut() {
+                node.poll(wall, now).unwrap();
+                bridge.pump(node, wall, now).unwrap();
+            }
+            to.node.poll(wall, now).unwrap();
+            if relayed && reply {
+                to.bridge.test_tun_io(&mut to.node, (wall, now)).unwrap();
+            } else {
+                to.bridge
+                    .test_peering_receive(&mut to.node, (wall, now))
+                    .unwrap();
+            }
+            let size = to.tun.recv(&mut received).unwrap();
+            assert_eq!(&received[12..size], &packet[12..]);
+            assert_eq!(received[8], ttl);
+        }
     }
 
     fn pending_pair(dir: &Path) -> (Node, Node, PeerContextId) {

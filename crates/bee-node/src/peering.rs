@@ -2223,13 +2223,12 @@ mod tests {
     }
 
     pub(super) fn approve(
-        path: &Path,
-        node: &Identity,
+        dir: &Path,
+        members: &[(&str, NodeId)],
         root: &Identity,
         declaration: &ExportDeclaration,
-        address: [u8; 4],
-        remote: NodeId,
-        transit: Option<(NodeId, bee_core::peering::transit::TransitScope)>,
+        remotes: &[NodeId],
+        transit: Option<bee_core::peering::transit::TransitScope>,
     ) {
         use bee_core::management::{
             self as gov, Action, Claims, Op, PERMANENT, PeeringApproval, State,
@@ -2257,73 +2256,76 @@ mod tests {
         apply(Action::SetIpPool(gov::SetIpPool {
             pool: [1; 16],
             realm: [1; 16],
-            address: [address[0], address[1], address[2], 0].into(),
+            address: [10, network[0], 0, 0].into(),
             prefix_len: 24,
             kind: gov::PoolKind::Member,
             lease_secs: 3600,
         }));
-        apply(Action::AddMember(gov::AddMember {
-            node: node.id(),
-            expires: PERMANENT,
-            relay: transit.is_some(),
-            data: true,
-        }));
-        apply(Action::ReserveAddress(gov::ReserveAddress {
-            claim: [1; 32],
-            realm: [1; 16],
-            pool: [1; 16],
-            node: node.id(),
-            address: address.into(),
-            kind: gov::ClaimKind::Static,
-            generation: 1,
-            valid_until: PERMANENT,
-        }));
-        if let Some((owner, scope)) = transit {
+        for (i, &(_, node)) in members.iter().enumerate() {
+            let octet = i as u8 + 1;
             apply(Action::AddMember(gov::AddMember {
-                node: owner,
+                node,
                 expires: PERMANENT,
-                relay: false,
+                relay: i != 0,
                 data: true,
             }));
             apply(Action::ReserveAddress(gov::ReserveAddress {
-                claim: [2; 32],
+                claim: [octet; 32],
                 realm: [1; 16],
                 pool: [1; 16],
-                node: owner,
-                address: [10, 1, 0, 1].into(),
+                node,
+                address: [10, network[0], 0, octet].into(),
                 kind: gov::ClaimKind::Static,
                 generation: 1,
                 valid_until: PERMANENT,
             }));
+            for &(_, other) in members {
+                if node != other {
+                    apply(Action::PutAclRule(gov::PutAclRule {
+                        rule: [octet; 16],
+                        subject: node,
+                        resource: gov::node_resource(&other),
+                        effect: gov::Effect::Allow,
+                        valid_until: PERMANENT,
+                    }));
+                }
+            }
+        }
+        if let Some(scope) = transit {
             apply(Action::PeeringApproval(
                 scope.approval(1, [0; 32], true).unwrap(),
             ));
         }
         use bee_core::firewall::{Direction, FirewallRule};
-        let context =
-            PeerContextId::derive((network, node.id()), (declaration.publisher, remote)).unwrap();
-        apply(Action::PutFirewallRule(gov::PutFirewallRule {
-            rule: FirewallRule {
-                context: context.bytes(),
-                rule: [8; 16],
-                priority: 10,
-                init_direction: if network == [1; 6] {
-                    Direction::LocalToRemote
-                } else {
-                    Direction::RemoteToLocal
-                },
-                src: CidrPrefix::new([10, 1, 0, 1].into(), 32).unwrap(),
-                dst: CidrPrefix::new([10, 2, 0, 1].into(), 32).unwrap(),
-                protocol: 6,
-                src_ports: (0, 0),
-                dst_ports: (8443, 8443),
-                icmp_type: 0,
-                icmp_code: 0,
-                effect: gov::Effect::Allow,
-                valid_until: PERMANENT,
-            },
-            expected_op: [0; 32],
-        }));
+        for &(_, node) in members {
+            for &remote in remotes {
+                let context =
+                    PeerContextId::derive((network, node), (declaration.publisher, remote))
+                        .unwrap();
+                apply(Action::PutFirewallRule(gov::PutFirewallRule {
+                    rule: FirewallRule {
+                        context: context.bytes(),
+                        rule: [8; 16],
+                        priority: 10,
+                        init_direction: if network == [1; 6] {
+                            Direction::LocalToRemote
+                        } else {
+                            Direction::RemoteToLocal
+                        },
+                        src: CidrPrefix::new([10, 1, 0, 1].into(), 32).unwrap(),
+                        dst: CidrPrefix::new([10, 2, 0, 1].into(), 32).unwrap(),
+                        protocol: 6,
+                        src_ports: (0, 0),
+                        dst_ports: (8443, 8443),
+                        icmp_type: 0,
+                        icmp_code: 0,
+                        effect: gov::Effect::Allow,
+                        valid_until: PERMANENT,
+                    },
+                    expected_op: [0; 32],
+                }));
+            }
+        }
         apply(Action::PeeringApproval(PeeringApproval {
             import_key: observation_key(declaration).digest().unwrap(),
             generation: declaration.generation,
@@ -2333,19 +2335,21 @@ mod tests {
             expected_op: [0; 32],
             enabled: true,
         }));
-        crate::management::initialize_rejoin(
-            &crate::management::Config {
-                state_file: path.with_extension("management"),
-                governance_public: root.public(),
-                realm: [1; 16],
-                epoch: 1,
-                initialize: true,
-            },
-            network,
-            node.id(),
-            state,
-        )
-        .unwrap();
+        for &(name, node) in members {
+            crate::management::initialize_rejoin(
+                &crate::management::Config {
+                    state_file: dir.join(name).with_extension("management"),
+                    governance_public: root.public(),
+                    realm: [1; 16],
+                    epoch: 1,
+                    initialize: true,
+                },
+                network,
+                node,
+                state.clone(),
+            )
+            .unwrap();
+        }
     }
 
     pub(super) fn setup_with_roots(
@@ -2377,24 +2381,8 @@ mod tests {
         let a_ticket = ticket(&a_root, a_id.0, a.public());
         let b_ticket = ticket(&b_root, b_id.0, b.public());
         if let Some([local, remote]) = declarations {
-            approve(
-                &dir.join("a"),
-                &a,
-                &a_root,
-                remote,
-                [10, 1, 0, 1],
-                b.id(),
-                None,
-            );
-            approve(
-                &dir.join("b"),
-                &b,
-                &b_root,
-                local,
-                [10, 2, 0, 1],
-                a.id(),
-                None,
-            );
+            approve(dir, &[("a", a.id())], &a_root, remote, &[b.id()], None);
+            approve(dir, &[("b", b.id())], &b_root, local, &[a.id()], None);
         }
         let mut a = bind_member(dir, a, &a_ticket, a_root.public(), "a");
         let mut b = bind_member(dir, b, &b_ticket, b_root.public(), "b");
