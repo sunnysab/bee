@@ -124,6 +124,22 @@ static __be16 bee_inner_ip(const struct bee_endpoint *endpoint, const struct sk_
 	return 0;
 }
 
+bool bee_endpoint_conflicts(const struct bee_endpoint *a, const struct bee_endpoint *b)
+{
+	const struct bee_endpoint_record *x = &a->session, *y = &b->session;
+
+	return (x->remote && x->remote == y->remote) ||
+	       (a->ipv6 && b->ipv6 && !memcmp(x->remote6, y->remote6, 16)) ||
+	       !memcmp(x->epoch, y->epoch, 16) ||
+	       !crypto_memneq(x->rx, y->rx, 32) || !crypto_memneq(x->tx, y->tx, 32) ||
+	       !crypto_memneq(x->rx, y->tx, 32) || !crypto_memneq(x->tx, y->rx, 32);
+}
+
+bool bee_endpoint_matches(const struct bee_endpoint *endpoint, const struct sk_buff *skb)
+{
+	return skb->protocol && skb->protocol == bee_inner_ip(endpoint, skb, true);
+}
+
 static bool bee_crypt(struct bee_endpoint *endpoint, struct sk_buff *skb, u64 counter,
 		      bool seal, bool fragment)
 {
@@ -283,7 +299,6 @@ bool bee_endpoint_seal(struct bee_endpoint *endpoint, struct sk_buff *skb, u16 l
 	u64 counter;
 
 	if (skb_is_gso(skb) || skb_shared(skb) || !skb_frags_readable(skb) ||
-	    !skb->protocol || skb->protocol != bee_inner_ip(endpoint, skb, true) ||
 	    (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb)))
 		return false;
 	/* 路径安装时已验证预算至少为 1200 字节。 */

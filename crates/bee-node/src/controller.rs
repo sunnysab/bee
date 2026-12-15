@@ -316,20 +316,18 @@ impl Node {
     ) -> Result<()> {
         self.check_policy_activation(&policy, authority, &governed, wall, now)?;
         #[cfg(target_os = "linux")]
-        let kernel_ipv6 = (self.direct.is_some() || self.dedicated_relay())
+        let kernel_ipv6 = (!self.kernel_endpoints.is_empty() || self.dedicated_relay())
             && self.transports.udp_local(0)?.is_ipv6();
         #[cfg(target_os = "linux")]
-        if self.kernel_endpoint_path().is_some_and(|hops| {
-            hops.iter().enumerate().skip(1).any(|(distance, peer)| {
-                !rule_allows(
+        self.retain_kernel_endpoints(|hops| {
+            hops.iter().enumerate().skip(1).all(|(distance, peer)| {
+                rule_allows(
                     candidate_rule(&policy, authority, &governed, *peer),
                     distance,
                     kernel_ipv6,
                 )
             })
-        }) {
-            self.revoke_kernel_endpoint();
-        }
+        });
         #[cfg(target_os = "linux")]
         if self.kernel_relay_active() {
             let local = self.id();
@@ -764,9 +762,7 @@ impl Node {
     fn disconnect_mesh_active(&mut self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
-        if self.direct.as_ref().is_some_and(|d| d.peer == peer) {
-            self.stop_kernel_endpoint(wall, now)?;
-        }
+        self.disconnect_kernel_endpoint(peer, wall, now)?;
         let e = self
             .enrollment
             .as_mut()

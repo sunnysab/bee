@@ -2,9 +2,9 @@ use crate::*;
 
 mod control;
 mod data;
-#[cfg(target_os = "linux")]
-mod direct;
 mod ingress;
+#[cfg(target_os = "linux")]
+mod kernel_endpoint;
 mod neighbor;
 mod path;
 mod poll;
@@ -174,7 +174,7 @@ pub struct Resources {
 
 pub struct Node {
     #[cfg(target_os = "linux")]
-    pub(crate) direct: Option<direct::Runtime>,
+    pub(crate) kernel_endpoints: Vec<kernel_endpoint::Peer>,
     #[cfg(target_os = "linux")]
     relay: Option<relay::Runtime>,
     #[cfg(target_os = "linux")]
@@ -493,7 +493,7 @@ impl Node {
         };
         Ok(Self {
             #[cfg(target_os = "linux")]
-            direct: None,
+            kernel_endpoints: Vec::new(),
             #[cfg(target_os = "linux")]
             relay: None,
             #[cfg(target_os = "linux")]

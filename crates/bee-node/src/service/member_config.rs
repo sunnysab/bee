@@ -2041,11 +2041,7 @@ impl Config {
                 || (kernel_endpoint
                     && (ticket.claims.relay
                         || !ticket.claims.data
-                        || bootstraps
-                            .iter()
-                            .filter(|(ticket, _)| ticket.claims.data)
-                            .count()
-                            != 1
+                        || bootstraps.iter().all(|(ticket, _)| !ticket.claims.data)
                         || bootstraps
                             .iter()
                             .any(|(ticket, _)| !ticket.claims.data && !ticket.claims.relay)

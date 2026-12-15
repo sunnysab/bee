@@ -8,8 +8,8 @@ use bee_core::{
 };
 use std::net::IpAddr;
 
-pub(crate) struct Runtime {
-    pub(crate) peer: NodeId,
+pub(crate) struct Peer {
+    peer: NodeId,
     active: Option<Active>,
 }
 
@@ -29,65 +29,111 @@ struct Grant {
 
 impl Node {
     pub(crate) fn enable_member_endpoint(&mut self) -> Result<()> {
-        let mut peers = self
+        let peers: Vec<_> = self
             .transports
             .neighbors
             .keys()
-            .filter(|id| self.trust.member(id).is_ok_and(|m| m.data));
-        let peer = *peers.next().ok_or(Error::Invalid("DCO_NO_PEER"))?;
-        if peers.next().is_some()
+            .filter(|id| self.trust.member(id).is_ok_and(|m| m.data))
+            .copied()
+            .map(|peer| Peer { peer, active: None })
+            .collect();
+        if peers.is_empty()
+            || peers.len() > 4
             || self.enrollment.is_none()
             || self.access_gate.management_view.is_none()
             || self.native_io.native.is_some()
             || self.relay.is_some()
-            || self.direct.is_some()
+            || !self.kernel_endpoints.is_empty()
             || !self.transports.require_hop_auth
             || !self.session_engine.sessions.is_empty()
             || !self.session_engine.handshakes.is_empty()
         {
             return Err(Error::Invalid("DCO_BAD_ENDPOINT"));
         }
-        self.connect_mesh(peer)?;
-        self.direct = Some(Runtime { peer, active: None });
+        for entry in &peers {
+            self.connect_mesh(entry.peer)?;
+        }
+        self.kernel_endpoints = peers;
         Ok(())
     }
 
-    pub(crate) fn kernel_endpoint_epoch(&self) -> Option<(NodeId, EpochId)> {
-        let runtime = self.direct.as_ref()?;
-        let active = runtime.active.as_ref()?;
-        active.binding.key.as_ref()?;
-        Some((runtime.peer, active.grant.epoch))
+    pub(crate) fn kernel_endpoint_epochs(&self) -> impl Iterator<Item = (NodeId, EpochId)> + '_ {
+        self.kernel_endpoints.iter().filter_map(|runtime| {
+            let active = runtime.active.as_ref()?;
+            active.binding.key.as_ref()?;
+            Some((runtime.peer, active.grant.epoch))
+        })
     }
 
     pub(super) fn endpoint_binding(&self) -> Option<&Binding> {
-        Some(&self.direct.as_ref()?.active.as_ref()?.binding)
+        self.kernel_endpoints.iter().find_map(|entry| {
+            let active = entry.active.as_ref()?;
+            active.binding.key.as_ref()?;
+            Some(&active.binding)
+        })
     }
 
-    pub(crate) fn kernel_endpoint_path(&self) -> Option<&[NodeId]> {
-        let active = self.direct.as_ref()?.active.as_ref()?;
-        self.path_runtime
-            .paths
-            .hops(active.grant.endpoint.outbound.id)
-    }
-
-    pub(crate) fn revoke_kernel_endpoint(&mut self) {
-        if let Some(active) = self.direct.as_mut().and_then(|d| d.active.as_mut()) {
-            active.binding.key = None;
+    pub(crate) fn retain_kernel_endpoints(&mut self, keep: impl Fn(&[NodeId]) -> bool) {
+        for active in self
+            .kernel_endpoints
+            .iter_mut()
+            .filter_map(|entry| entry.active.as_mut())
+        {
+            let path = active.grant.endpoint.outbound.id;
+            if !self.path_runtime.paths.hops(path).is_some_and(&keep) {
+                active.binding.key = None;
+            }
         }
     }
 
+    pub(crate) fn revoke_kernel_endpoint(&mut self) {
+        self.retain_kernel_endpoints(|_| false);
+    }
+
     pub(crate) fn stop_kernel_endpoint(&mut self, wall: u64, now: u64) -> Result<()> {
-        let Some(runtime) = self.direct.as_mut() else {
-            return Ok(());
-        };
+        self.revoke_kernel_endpoint();
+        for index in 0..self.kernel_endpoints.len() {
+            self.stop_endpoint(index, wall, now)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn disconnect_kernel_endpoint(
+        &mut self,
+        peer: NodeId,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if let Some(index) = self
+            .kernel_endpoints
+            .iter()
+            .position(|entry| entry.peer == peer)
+        {
+            self.stop_endpoint(index, wall, now)?;
+        }
+        Ok(())
+    }
+
+    fn stop_endpoint(&mut self, index: usize, wall: u64, now: u64) -> Result<()> {
+        let runtime = &mut self.kernel_endpoints[index];
         let Some(active) = &mut runtime.active else {
             return Ok(());
         };
         active.binding.key = None;
-        active.binding.clear()?;
+        if let Err(error) = active.binding.clear()
+            && error.raw_os_error() != Some(libc::ESTALE)
+        {
+            return Err(error.into());
+        }
         let grant = runtime.active.take().expect("已绑定").grant;
-        if self.session_engine.preferred.get(&runtime.peer) == Some(&grant.epoch) {
-            self.session_engine.preferred.remove(&runtime.peer);
+        self.retire_endpoint(grant, wall, now);
+        Ok(())
+    }
+
+    fn retire_endpoint(&mut self, grant: Grant, wall: u64, now: u64) {
+        let peer = grant.endpoint.peer;
+        if self.session_engine.preferred.get(&peer) == Some(&grant.epoch) {
+            self.session_engine.preferred.remove(&peer);
         }
         for path in [grant.endpoint.inbound.id, grant.endpoint.outbound.id] {
             self.path_runtime.source_paths.remove(&path);
@@ -96,7 +142,6 @@ impl Node {
                 self.record_drop(error);
             }
         }
-        Ok(())
     }
 
     fn endpoint_grant(&self, peer: NodeId, now: u64) -> Result<Option<(Grant, u32)>> {
@@ -108,7 +153,7 @@ impl Node {
         if runtime.bind_stale || !self.access_gate.local_packet_acl.is_empty() {
             return Ok(None);
         }
-        // 同一个内核 UDP 绑定只使用一个相邻节点。两个方向必须是相反的已签名路径。
+        // 每条端点授权使用同一个相邻节点，两个方向必须是相反的已签名路径。
         let Some((out, route, hops, hop, label, input)) =
             runtime.source_paths.iter().find_map(|&id| {
                 let route = runtime.paths.route(id, now / 1000).ok()?;
@@ -243,27 +288,38 @@ impl Node {
     }
 
     pub(super) fn poll_kernel_endpoint(&mut self, wall: u64, now: u64) -> Result<()> {
-        let peer = self.direct.as_ref().expect("专用端点").peer;
+        // 先撤销失效项，再允许新会话以仍有效的绑定为凭据加入同一 socket。
+        for installed in [true, false] {
+            for index in 0..self.kernel_endpoints.len() {
+                if self.kernel_endpoints[index].active.is_some() == installed {
+                    self.sync_endpoint(index, wall, now)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_endpoint(&mut self, index: usize, wall: u64, now: u64) -> Result<()> {
+        let peer = self.kernel_endpoints[index].peer;
         let (grant, seconds) = match self.endpoint_grant(peer, now) {
             Ok(Some(grant)) => grant,
-            Ok(None) => return self.stop_kernel_endpoint(wall, now),
+            Ok(None) => return self.stop_endpoint(index, wall, now),
             Err(error @ Error::Invalid(_)) => {
-                if self.kernel_endpoint_epoch().is_some() {
+                if self.kernel_endpoints[index].active.is_some() {
                     self.record_drop(error);
                 }
-                return self.stop_kernel_endpoint(wall, now);
+                return self.stop_endpoint(index, wall, now);
             }
             Err(error) => return Err(error),
         };
-        let runtime = self.direct.as_mut().expect("专用端点");
-        if let Some(active) = &mut runtime.active {
+        if let Some(active) = &mut self.kernel_endpoints[index].active {
             if active.binding.key.is_none() || active.grant != grant {
-                return self.stop_kernel_endpoint(wall, now);
+                return self.stop_endpoint(index, wall, now);
             }
             if now >= active.renew_at {
                 if let Err(error) = active.binding.renew(seconds) {
-                    if error.raw_os_error() == Some(libc::ETIME) {
-                        return self.stop_kernel_endpoint(wall, now);
+                    if matches!(error.raw_os_error(), Some(libc::ETIME | libc::ESTALE)) {
+                        return self.stop_endpoint(index, wall, now);
                     }
                     return Err(error.into());
                 }
@@ -289,8 +345,26 @@ impl Node {
             neighbor,
             now / 1000,
         )?;
-        let binding = Binding::install(socket, Mode::Endpoint, key, seconds)?;
-        runtime.active = Some(Active {
+        let binding = if let Some(owner) = self.endpoint_binding() {
+            match owner.add_endpoint(socket, key, seconds) {
+                Ok(binding) => binding,
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::ETIME | libc::ESTALE | libc::EEXIST | libc::ENOSPC)
+                    ) =>
+                {
+                    // 参照的绑定刚失效或槽位仍在回收。已消耗的会话不能重试。
+                    self.retire_endpoint(grant, wall, now);
+                    self.record_drop(error.into());
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            Binding::install(socket, Mode::Endpoint, key, seconds)?
+        };
+        self.kernel_endpoints[index].active = Some(Active {
             binding,
             grant,
             renew_at: now.saturating_add(500),

@@ -70,7 +70,7 @@ impl Node {
     fn add_peer_active(&mut self, id: NodeId, addresses: Vec<SocketAddr>) -> Result<()> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
-        if self.direct.is_some()
+        if !self.kernel_endpoints.is_empty()
             || (self.relay.is_some()
                 && (self.transports.neighbors.contains_key(&id)
                     || !crate::dco::compatible_neighbor(self.transports.udp_local(0)?, &addresses)))
@@ -142,9 +142,9 @@ impl Node {
     pub(crate) fn epochs(&self) -> BTreeSet<(NodeId, EpochId)> {
         let epochs = self.session_engine.epochs();
         #[cfg(target_os = "linux")]
-        if let Some(pair) = self.kernel_endpoint_epoch() {
+        if !self.kernel_endpoints.is_empty() {
             let mut epochs = epochs;
-            epochs.insert(pair);
+            epochs.extend(self.kernel_endpoint_epochs());
             return epochs;
         }
         epochs
@@ -834,12 +834,7 @@ impl Node {
 
     pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(target_os = "linux")]
-        if self
-            .kernel_endpoint_path()
-            .is_some_and(|hops| hops.contains(&peer))
-        {
-            self.revoke_kernel_endpoint();
-        }
+        self.retain_kernel_endpoints(|hops| !hops.contains(&peer));
         #[cfg(target_os = "linux")]
         if let Err(error) = self.withdraw_relay_peer(peer, wall, now) {
             self.record_drop(error);

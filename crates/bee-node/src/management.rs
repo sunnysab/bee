@@ -1664,7 +1664,7 @@ impl Node {
     }
     fn publish_management_view(&mut self, plane: &Plane, wall: u64, now: u64) {
         #[cfg(target_os = "linux")]
-        if (self.kernel_relay_active() || self.kernel_endpoint_epoch().is_some())
+        if (self.kernel_relay_active() || self.kernel_endpoint_epochs().next().is_some())
             && (plane.busy
                 || plane.disabled
                 || plane.materialization_failed

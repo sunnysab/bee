@@ -36,7 +36,7 @@
 
 ## 内核端点
 
-仅在两台自有隔离 QEMU 客体中使用，每台客体按[模块说明](../kernel-dco/README.md)加载一个 `bee_dco`。成员进程需要网络管理权限和进程密钥环访问权限。两端均使用具有数据权限且无中继权限的票据，双方的治理视图须包含对方、有效的同族内层地址分配和双向允许的节点 ACL。
+仅在自有隔离 QEMU 客体中使用，每台客体按[模块说明](../kernel-dco/README.md)加载一个 `bee_dco`。成员进程需要网络管理权限和进程密钥环访问权限。两端均使用具有数据权限且无中继权限的票据，双方的治理视图须包含对方、有效的同族内层地址分配和双向允许的节点 ACL。
 
 按[双成员快速开始](two-member-quickstart.md)准备成员目录，将双方的外层地址换成各自客体内可达的 IPv4 或 IPv6 地址，两端使用同一地址族。IPv6 地址用方括号包裹，例如 `[fd12:3456::1]:51820`，使用明确的非链路本地单播地址。以下是其中一端的顶层配置，保留入网生成的身份、信任根、治理状态及控制 socket 配置。另一端对调地址并引用本端票据。
 
@@ -48,7 +48,7 @@ bootstraps = [
 ]
 ```
 
-使用默认 `failover`。在 `bootstraps` 中指定一个具有数据权限的通信对端。需要中继时，两端还可加入仅有中继权限的邻居，每个邻居各使用一个与本机地址族相同的地址和端口组合。所有成员的治理视图须包含沿途成员。收发路径须互为反向，邻居握手绑定相邻节点，端到端握手绑定通信对端。可在第三台客体按[内核中继](#内核中继)运行专用中继，用 `kernel_dataplane.counters.relay_packets` 的增量核对转发。
+使用默认 `failover`。在 `bootstraps` 中指定 1 至 4 个具有数据权限的通信对端，含纯中继在内共最多 4 个邻居。需要中继时，两端还可加入仅有中继权限的邻居，每个邻居各使用一个与本机地址族相同的地址和端口组合。所有成员的治理视图须包含沿途成员。收发路径须互为反向，邻居握手绑定相邻节点，端到端握手绑定通信对端。可在第三台客体按[内核中继](#内核中继)运行专用中继，用 `kernel_dataplane.counters.relay_packets` 的增量核对转发。
 
 省略 `--policy`、`tcp`、`connectivity`、`routing`、跨网配置和本地逐包 ACL。端点与内核中继互斥。内核端点只转发已授权地址对之间的 IPv4 和 IPv6 报文。双方通过签名 READY 协商 Bee 分片能力后，可以在帧预算 1200 字节的路径上使用 1280 字节的内层 MTU。存在需要逐包检查的治理规则时停止内核授权。
 
@@ -60,7 +60,7 @@ ip addr add 10.95.0.1/24 dev bee0
 bee member run --mode userspace /srv/bee/member/member.toml
 ```
 
-`userspace` 表示守护进程不创建宿主 TUN。两端自动建立邻居和端到端会话，双向路径激活后将尚未收发 DATA 的会话一次性移交内核。执行 `bee member status --socket "$SOCKET"` 查看 `kernel_endpoint.enabled` 和 `kernel_endpoint.active`。用双向 IP 流量及 `bee0` 的收发计数确认转发。每次授权最多 3 秒，绑定失效后需要重新协商。执行 `bee member stop --socket "$SOCKET"` 并等待退出，再卸载模块。
+`userspace` 表示守护进程不创建宿主 TUN。两端自动建立邻居和端到端会话，双向路径激活后将尚未收发 DATA 的会话一次性移交内核。执行 `bee member status --socket "$SOCKET"` 查看 `kernel_endpoint.enabled` 和 `kernel_endpoint.active`。用双向 IP 流量及 `bee0` 的收发计数确认转发。`kernel_dataplane.active_endpoints` 显示内核当前有效的端点数。各对端独立续约和撤销，每次授权最多 3 秒，绑定失效后需要重新协商。执行 `bee member stop --socket "$SOCKET"` 并等待退出，再卸载模块。
 
 ## 内核中继
 

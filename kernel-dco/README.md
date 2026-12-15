@@ -1,6 +1,6 @@
 # Bee DCO 内核模块
 
-`bee_dco.ko` 是 Linux 树外实验模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 或 IPv6 UDP socket 上中继 Bee DATA，或作为IPv4 或 IPv6 业务的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
+`bee_dco.ko` 是 Linux 树外实验模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 或 IPv6 UDP socket 上中继 Bee DATA，或作为 IPv4 或 IPv6 业务的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
 
 Linux 上的 `Node::bind_relay` 支持专用中继，`bee_node::dco::Binding` 提供显式控制接口。常规 `Node::bind` 和成员守护进程默认使用用户态后端。纯中继成员可通过 [`kernel_relay`](../docs/member-daemon.md#内核中继) 启用自动授权。模块限在自有隔离 QEMU 客体中使用。模块仅处理已授权的 Bee DATA，其他 UDP 负载交给用户态。
 
@@ -107,7 +107,7 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 ## Bee DATA 端点
 
-`ENDPOINT_SET`（16）要求 `FEATURES` 的 `0x04` 与 `0x100`，后者表示支持双栈地址和分片协商。先在客体中启用 `bee0` 并配置内层地址和路由。命令使用与 `RELAY_SET` 相同的 socket、租约和解绑规则，两种模式互斥。专用 `logon` 密钥描述以 `bee:endpoint:` 开头。外层 IPv4 的载荷为 373 字节：前 166 字节使用中继记录格式，路径 ID 和代次表示入向路径，其后为以下网络字节序字段。
+`ENDPOINT_SET`（16）要求 `FEATURES` 的 `0x04` 与 `0x100`，后者表示支持双栈地址和分片协商。成员守护进程还要求多端点能力 `0x200`。先在客体中启用 `bee0` 并配置内层地址和路由。命令使用与 `RELAY_SET` 相同的 socket、租约和解绑规则，两种模式互斥。专用 `logon` 密钥描述以 `bee:endpoint:` 开头。外层 IPv4 的载荷为 373 字节：前 166 字节使用中继记录格式，路径 ID 和代次表示入向路径，其后为以下网络字节序字段。
 
 | 偏移 | 字段 | 长度（字节） |
 | --- | --- | --- |
@@ -122,19 +122,21 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 只可安装从未收发数据的全新会话。内核从序号 0 开始分配，发送上限为 `2^32` 个序号，会话从安装起最多使用 3600 秒。安装程序必须保证同一方向的密钥只安装一次；模块无法识别用不同密钥环对象重复提交的同一密钥。解绑或过期后须重新协商，禁止切回持有旧密钥的用户态会话。
 
-每条记录至少授权一对内层地址，不使用的地址族两个地址均填零。端点校验完整 IP 包的长度和地址对。未协商分片时仅接受完整的 `0x11` DATA 帧，`bee0` 的 MTU 应不超过帧预算减 44 字节。协商分片后，超过预算的报文使用 `0x12` 帧，每片分别认证，同一 IP 包一次预留连续计数器。重组仅接收通过认证和重放检查的分片，单会话最多 8 组、64 KiB，每组最多 64 片，首片开始计时 5 秒。接收端验证 HopAuth、AEAD 和内层地址后，在同一把锁下提交逐跳和端到端窗口。成员守护进程可通过 [`kernel_endpoint`](../docs/member-daemon.md#内核端点) 自动建立直连或经中继的授权。多对端和逐包过滤使用用户态后端。
+每条记录至少授权一对内层地址，不使用的地址族两个地址均填零。端点校验完整 IP 包的长度和地址对。未协商分片时仅接受完整的 `0x11` DATA 帧，`bee0` 的 MTU 应不超过帧预算减 44 字节。协商分片后，超过预算的报文使用 `0x12` 帧，每片分别认证，同一 IP 包一次预留连续计数器。重组仅接收通过认证和重放检查的分片，单会话最多 8 组、64 KiB，每组最多 64 片，首片开始计时 5 秒。接收端验证 HopAuth、AEAD 和内层地址后，在同一把锁下提交逐跳和端到端窗口。成员守护进程可通过 [`kernel_endpoint`](../docs/member-daemon.md#内核端点) 自动建立直连或经中继的授权。同一 socket 最多同时重组 32 组、256 KiB。逐包过滤使用用户态后端。
+
+`ENDPOINT_ADD`（20）使用同一 socket 的 `SOCKET_FD`、任一有效端点的 `KEY_SERIAL`、待加入端点的 `NEXT_SERIAL` 和 `LEASE_SECONDS`，最多共 4 个端点。入向按标签选择，出向按内层地址对选择。每个端点独立维护计数、重放窗口、重组和租约。`SOCKET_CLEAR` 仅清除指定端点，最后一个端点被清除或回收后自动解绑。
 
 同一时间只能绑定初始网络命名空间中的一个 UDP socket。该 socket 必须尚未设置封装处理器或 `sk_user_data`。接管期间请勿修改 `UDP_ENCAP`、UDP GRO 和组播 loop 设置。卸载前显式解绑或等待最后一个外部文件引用释放后的自动解绑。
 
 ## 控制面租约
 
-租约默认关闭，`RELAY_SET`、`RELAY_TAKE` 和 `ENDPOINT_SET` 在安装成功时启动租约。`LEASE_SET` 命令号为 12，需要管理员权限；属性 `LEASE_SECONDS` 编号为 22，本机字节序 `u32`，取值为 1 至 60 秒。`LEASE_SET` 显式续约，`RELAY_REPLACE` 同步更新租约。普通配置和查询命令不延长授权。
+租约默认关闭，`RELAY_SET`、`RELAY_TAKE` 、`ENDPOINT_SET` 和 `ENDPOINT_ADD` 在安装成功时启动租约。`LEASE_SET` 命令号为 12，需要管理员权限；属性 `LEASE_SECONDS` 编号为 22，本机字节序 `u32`，取值为 1 至 60 秒。`LEASE_SET` 显式续约，`RELAY_REPLACE` 同步更新租约。普通配置和查询命令不延长授权。
 
-`LEASE_GET` 命令号为 13，返回属性 `LEASE_SECONDS`（22，`u32`）、`LEASE_ACTIVE`（23，`u8`）、`LEASE_REMAINING_MS`（24，`u32`）和 `LEASE_EXPIRATIONS`（25，`u64`），多字节数值均为本机字节序。该命令查询最近一次租约，解绑后仍可读到历史值。过期时 `LEASE_ACTIVE` 仍为 1，剩余时间为 0。续约必须带当前绑定的文件描述符和序列号，缺少任一属性返回 `EINVAL`，没有匹配的绑定返回 `ESTALE`。
+`LEASE_GET` 命令号为 13，返回属性 `LEASE_SECONDS`（22，`u32`）、`LEASE_ACTIVE`（23，`u8`）、`LEASE_REMAINING_MS`（24，`u32`）和 `LEASE_EXPIRATIONS`（25，`u64`），多字节数值均为本机字节序。该命令查询最近一次安装或续约的槽位。过期后剩余时间为 0，回收或解绑后 `LEASE_ACTIVE` 为 0。`LEASE_EXPIRATIONS` 累计所有槽位的自然过期次数。续约必须带当前绑定的文件描述符和序列号，缺少任一属性返回 `EINVAL`，没有匹配的绑定返回 `ESTALE`。
 
 ## Generic Netlink 绑定状态与统计
 
-`STATE_GET`（8）不带请求属性。`BINDING_MODE`（34，`u8`）取值为 0（未绑定）、1（中继）或 2（端点）。`BINDING_ACTIVE`（35，`u8`）为 1 表示当前授权有效。租约过期或密钥撤销后，模式保留到 socket 解绑，授权状态变为 0。响应不包含密钥或序列号。
+`STATE_GET`（8）不带请求属性。`BINDING_MODE`（34，`u8`）取值为 0（未绑定）、1（中继）或 2（端点）。`BINDING_ACTIVE`（35，`u8`）为 1 表示当前授权有效。`ACTIVE_ENDPOINTS`（43，`u32`）统计有效端点数。中继授权失效后保留模式直到 socket 解绑。响应不包含密钥或序列号。
 
 计数器均为本机字节序 `u64`，从模块加载开始累计，换表和解绑时保留。并发收发时各项独立读取。UDP 发送成功表示包已交给网络栈，对端交付需另行核实。
 

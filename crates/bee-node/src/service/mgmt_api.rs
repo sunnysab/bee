@@ -2453,7 +2453,7 @@ impl Dispatcher {
                 Ok(
                     json!({"node_id":hex(&node.id()),"network_id":hex(&node.trust.network),"alias":node.alias,"ready":true,"peers":super::runtime::peer_status(node,now),
                     "kernel_relay":{"enabled":node.kernel_relay_selected(),"active":node.kernel_relay_active()},
-                    "kernel_endpoint":{"enabled":node.direct.is_some(),"active":node.kernel_endpoint_epoch().is_some()},
+                    "kernel_endpoint":{"enabled":!node.kernel_endpoints.is_empty(),"active":node.kernel_endpoint_epochs().next().is_some()},
                     "kernel_dataplane":node.kernel_statistics(),
                     "management_ready":node.management_ready(),"address_forwarding_ready":node.managed_business_ready(),"kernel_route_version":node.kernel_route_version(),"business_materialized":node.kernel_route_version().is_some(),
                     "management":management_status(node),"peering":super::runtime::peering_status(node,wall,now),

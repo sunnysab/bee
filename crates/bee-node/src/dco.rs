@@ -19,10 +19,12 @@ const ENDPOINT_SET: u8 = 16;
 const RELAY_REPLACE: u8 = 17;
 const RELAY_TAKE: u8 = 18;
 const RELAY_RELEASE: u8 = 19;
+const ENDPOINT_ADD: u8 = 20;
 const WINDOWS: u16 = 42;
 const WINDOW_HANDOFF: u32 = 64;
 const OUTER_IPV6: u32 = 128;
 const ENDPOINT_IP: u32 = 256;
+const MULTI_ENDPOINT: u32 = 512;
 const NEXT_SERIAL: u16 = 33;
 const SOCKET_FD: u16 = 21;
 const LEASE_SECONDS: u16 = 22;
@@ -165,7 +167,10 @@ impl Binding {
     fn resolve(mode: Mode, extra: u32, ipv6: bool) -> io::Result<(u16, u8)> {
         let (command, required) = match mode {
             Mode::Relay => (RELAY_SET, BOUND_CONTROL | BIND_LEASE | 2),
-            Mode::Endpoint => (ENDPOINT_SET, BOUND_CONTROL | BIND_LEASE | ENDPOINT_IP | 4),
+            Mode::Endpoint => (
+                ENDPOINT_SET,
+                BOUND_CONTROL | BIND_LEASE | ENDPOINT_IP | MULTI_ENDPOINT | 4,
+            ),
         };
         let family = u16::from_ne_bytes(attribute(
             &request(CTRL, GET_FAMILY, &[(2, b"bee_dco\0")], false)?,
@@ -223,7 +228,10 @@ impl Binding {
                 u64::from_ne_bytes(attribute(&reply, id)?).into(),
             );
         }
-        Ok(serde_json::json!({"mode":mode,"active":active,"counters":counters}))
+        let endpoints = u32::from_ne_bytes(attribute(&reply, 43)?);
+        Ok(
+            serde_json::json!({"mode":mode,"active":active,"active_endpoints":endpoints,"counters":counters}),
+        )
     }
 
     pub fn renew(&self, seconds: u32) -> io::Result<()> {
@@ -236,6 +244,29 @@ impl Binding {
 
     pub(crate) fn clear(&self) -> io::Result<()> {
         self.control(SOCKET_CLEAR, None, None)
+    }
+
+    pub(crate) fn add_endpoint(
+        &self,
+        socket: UdpSocket,
+        key: KernelKey,
+        seconds: u32,
+    ) -> io::Result<Self> {
+        let binding = Self {
+            socket,
+            family: self.family,
+            serial: key.serial(),
+            key: Some(key),
+        };
+        if let Err(error) = self.control(
+            ENDPOINT_ADD,
+            Some(lease(seconds)?),
+            Some(binding.serial.to_ne_bytes()),
+        ) {
+            let _ = binding.clear();
+            return Err(error);
+        }
+        Ok(binding)
     }
 
     pub(crate) fn replace(&mut self, key: KernelKey, seconds: u32) -> io::Result<()> {

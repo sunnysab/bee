@@ -45,7 +45,7 @@ struct bee_direction {
 struct bee_offload {
 	struct key *key;
 	struct bee_endpoint *endpoint;
-	u64 expirations;
+	unsigned int slot;
 	bool ipv6;
 	unsigned int count;
 	struct bee_direction *directions[];
@@ -257,26 +257,33 @@ int bee_offload_replace(struct bee_offload *old, struct bee_offload *next, u32 s
 {
 	if (!bee_offload_active(old) || key_validate(next->key))
 		return -ETIME;
-	next->expirations = old->expirations;
-	return bee_lease_set(seconds, true);
+	next->slot = old->slot;
+	return bee_lease_set(old->slot, seconds, true);
 }
 
-void bee_offload_start(struct bee_offload *offload, u32 seconds)
+int bee_offload_start(struct bee_offload *offload, unsigned int slot, u32 seconds)
 {
-	struct bee_dco_lease_snapshot lease;
-
-	bee_lease_set(seconds, false);
-	bee_lease_get(&lease);
-	offload->expirations = lease.expirations;
+	if (key_validate(offload->key))
+		return -ETIME;
+	offload->slot = slot;
+	return bee_lease_set(slot, seconds, false);
 }
 
 bool bee_offload_active(const struct bee_offload *offload)
 {
-	struct bee_dco_lease_snapshot lease;
+	return !bee_lease_expired(offload->slot) && !key_validate(offload->key) &&
+	       (!offload->endpoint || bee_endpoint_active(offload->endpoint));
+}
 
-	bee_lease_get(&lease);
-	return lease.active && lease.remaining_ms && lease.expirations == offload->expirations &&
-	       !key_validate(offload->key) && (!offload->endpoint || bee_endpoint_active(offload->endpoint));
+bool bee_offload_conflicts(const struct bee_offload *a, const struct bee_offload *b)
+{
+	const struct bee_direction *x = a->directions[0], *y = b->directions[0];
+
+	/* 出向标签由下一跳分配，只有发往同一地址和端口时才冲突。 */
+	return a->key == b->key || x->path.incoming == y->path.incoming ||
+	       (x->path.outgoing == y->path.outgoing && x->path.target_port == y->path.target_port &&
+		!memcmp(&x->target, &y->target, sizeof(x->target))) ||
+	       bee_endpoint_conflicts(a->endpoint, b->endpoint);
 }
 
 static void bee_mac_init(struct hmac_sha256_ctx *ctx, const struct bee_direction *direction, bool send)
@@ -321,17 +328,12 @@ static bool bee_hop_mac(const struct bee_direction *direction, struct sk_buff *s
 	return valid;
 }
 
-void bee_endpoint_xmit(struct bee_offload *offload, struct sk_buff *skb)
+static void bee_endpoint_xmit(struct bee_offload *offload, struct sk_buff *skb)
 {
 	const struct bee_direction *direction = offload->directions[0];
 	unsigned int len = skb->len;
 	struct sk_buff_head frames;
 
-	if (!offload->endpoint) {
-		atomic64_inc(&bee_stats.tx_no_route);
-		kfree_skb(skb);
-		return;
-	}
 	__skb_queue_head_init(&frames);
 	if (!bee_offload_active(offload) ||
 	    !bee_endpoint_seal(offload->endpoint, skb, ntohs(direction->path.outgoing),
@@ -352,7 +354,7 @@ void bee_endpoint_xmit(struct bee_offload *offload, struct sk_buff *skb)
 	}
 	return;
 fail:
-	if (bee_lease_expired())
+	if (bee_lease_expired(offload->slot))
 		atomic64_inc(&bee_stats.tx_lease_expired);
 	else
 		atomic64_inc(&bee_stats.tx_errors);
@@ -360,9 +362,32 @@ fail:
 	__skb_queue_purge(&frames);
 }
 
-int bee_offload_receive(struct bee_offload *offload, struct sk_buff *skb)
+void bee_offload_xmit(const struct bee_binding *bindings, struct sk_buff *skb)
 {
-	struct bee_direction *direction;
+	unsigned int i;
+
+	if (!skb_frags_readable(skb)) {
+		atomic64_inc(&bee_stats.tx_errors);
+		kfree_skb(skb);
+		return;
+	}
+	for (i = 0; i < BEE_MAX_ENDPOINTS; i++) {
+		struct bee_offload *entry = rcu_dereference_bh(bindings[i].offload);
+
+		if (entry && entry->endpoint && bee_endpoint_matches(entry->endpoint, skb)) {
+			bee_endpoint_xmit(entry, skb);
+			return;
+		}
+	}
+	atomic64_inc(&bee_stats.tx_no_route);
+	kfree_skb(skb);
+}
+
+int bee_offload_receive(const struct bee_binding *bindings, struct sk_buff *skb)
+{
+	struct bee_offload *offload = NULL;
+	struct bee_direction *direction = NULL;
+	unsigned int i;
 	struct sk_buff *trailer;
 	u8 header[BEE_HEADER];
 	u64 counter;
@@ -374,22 +399,31 @@ int bee_offload_receive(struct bee_offload *offload, struct sk_buff *skb)
 	if (skb_copy_bits(skb, sizeof(struct udphdr), header, 1) ||
 	    (header[0] != BEE_DATA && header[0] != BEE_FRAGMENT))
 		return 1;
-	if (!offload || !bee_offload_active(offload)) {
-		reject = &bee_stats.rx_inactive;
-		goto drop;
-	}
-	if (skb->protocol != htons(offload->ipv6 ? ETH_P_IPV6 : ETH_P_IP) ||
-	    skb_is_gso(skb) ||
-	    skb->len < sizeof(struct udphdr) + BEE_HEADER + BEE_HOP_TAG ||
+	if (skb_is_gso(skb) || skb->len < sizeof(struct udphdr) + BEE_HEADER + BEE_HOP_TAG ||
 	    skb_copy_bits(skb, sizeof(struct udphdr), header, sizeof(header)))
 		goto drop;
 	len = skb->len - sizeof(struct udphdr) - BEE_HOP_TAG;
 	label = bee_data_label(header, len);
-	direction = bee_find_label(offload, label);
+	for (i = 0; i < BEE_MAX_ENDPOINTS; i++) {
+		struct bee_offload *entry = rcu_dereference_bh(bindings[i].offload);
+
+		if (!entry)
+			continue;
+		offload = entry;
+		direction = bee_find_label(entry, label);
+		if (direction || !entry->endpoint)
+			break;
+	}
+	if (!offload || ((direction || !offload->endpoint) && !bee_offload_active(offload))) {
+		reject = &bee_stats.rx_inactive;
+		goto drop;
+	}
 	if (!direction) {
 		reject = &bee_stats.rx_unknown_label;
 		goto drop;
 	}
+	if (skb->protocol != htons(offload->ipv6 ? ETH_P_IPV6 : ETH_P_IP))
+		goto drop;
 	if ((offload->ipv6 ? !ipv6_addr_equal(&ipv6_hdr(skb)->saddr, &direction->source.in6) :
 			     ip_hdr(skb)->saddr != direction->source.ip) ||
 	    udp_hdr(skb)->source != direction->path.source_port) {

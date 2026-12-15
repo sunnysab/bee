@@ -1968,7 +1968,7 @@ async fn serve_config(
                             // this node is bound instead of guessing from a local configuration.
                             "policy":node.policy_name(),
                             "kernel_relay":{"enabled":node.kernel_relay_selected(),"active":node.kernel_relay_active()},
-                            "kernel_endpoint":{"enabled":kernel_endpoint,"active":node.kernel_endpoint_epoch().is_some()},
+                            "kernel_endpoint":{"enabled":kernel_endpoint,"active":node.kernel_endpoint_epochs().next().is_some()},
                             "kernel_dataplane":node.kernel_statistics(),
                             "members":node.trust.members.len(),
                             "peers":peer_status(&node,now),

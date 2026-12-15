@@ -197,7 +197,7 @@ impl Node {
     ) -> Result<()> {
         let result = self.native_operation(|node| node.poll_active(wall, now, buffers));
         #[cfg(target_os = "linux")]
-        if self.direct.is_some() {
+        if !self.kernel_endpoints.is_empty() {
             let result = result.and_then(|()| self.poll_kernel_endpoint(wall, now));
             if result.is_err() {
                 self.stop_kernel_endpoint(wall, now)?;

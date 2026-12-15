@@ -77,7 +77,7 @@ impl Node {
         checked: Option<bee_core::session::CheckedFrame>,
     ) -> Result<AdmittedData<'a>> {
         #[cfg(target_os = "linux")]
-        if self.kernel_relay_selected() || self.direct.is_some() {
+        if self.kernel_relay_selected() || !self.kernel_endpoints.is_empty() {
             return Err(Error::Invalid("DCO_KERNEL_OWNS_DATA"));
         }
         let (_, label) = bee_wire::hop_fields(bytes)?;
@@ -435,7 +435,7 @@ impl Node {
     ) -> Result<PreparedPacket> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
-        if self.direct.is_some() {
+        if !self.kernel_endpoints.is_empty() {
             return Err(Error::Invalid("DCO_KERNEL_OWNS_DATA"));
         }
         let route = self.path_runtime.paths.route(path, now / 1000)?;

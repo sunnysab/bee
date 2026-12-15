@@ -567,12 +567,8 @@ impl Node {
                     self.withdraw_relay_peer(e.origin, wall, now)?;
                 }
                 #[cfg(target_os = "linux")]
-                if self
-                    .kernel_endpoint_path()
-                    .is_some_and(|hops| hops.contains(&e.origin))
-                    && !keep_udp_epoch
-                {
-                    self.revoke_kernel_endpoint();
+                if !keep_udp_epoch {
+                    self.retain_kernel_endpoints(|hops| !hops.contains(&e.origin));
                 }
                 let packets = if prepared.reply().is_some() {
                     let next = if mode == Mode::NeighborAuth {

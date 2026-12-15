@@ -13,6 +13,7 @@ enum bee_dco_cmd {
 	BEE_DCO_CMD_RELAY_REPLACE = 17,
 	BEE_DCO_CMD_RELAY_TAKE = 18,
 	BEE_DCO_CMD_RELAY_RELEASE = 19,
+	BEE_DCO_CMD_ENDPOINT_ADD = 20,
 };
 
 enum bee_dco_attr {
@@ -46,6 +47,7 @@ enum bee_dco_attr {
 	BEE_DCO_A_RX_AUTH_ERRORS,
 	BEE_DCO_A_RX_REPLAY,
 	BEE_DCO_A_WINDOWS = 42,
+	BEE_DCO_A_ACTIVE_ENDPOINTS = 43,
 	__BEE_DCO_A_MAX,
 };
 #define BEE_DCO_A_MAX (__BEE_DCO_A_MAX - 1)
@@ -58,6 +60,7 @@ enum bee_dco_attr {
 #define BEE_DCO_FEATURE_RELAY_HANDOFF (1U << 6)
 #define BEE_DCO_FEATURE_IPV6 (1U << 7)
 #define BEE_DCO_FEATURE_ENDPOINT_IP (1U << 8)
+#define BEE_DCO_FEATURE_MULTI_ENDPOINT (1U << 9)
 
 extern struct genl_family bee_dco_family;
 
