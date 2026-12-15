@@ -943,6 +943,14 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
         count(&view.mesh, "delivered"),
         count(&view.mesh, "dropped"),
     )?;
+    if view.mesh.get("reassembly_expired").is_some() {
+        writeln!(
+            out,
+            "  reassembly: expired={} evicted={}",
+            number(&view.mesh, "reassembly_expired", BAD)?,
+            number(&view.mesh, "reassembly_evicted", BAD)?,
+        )?;
+    }
     let frames_too_small = count(&view.mesh["drop_reasons"], "MTU_TOO_SMALL");
     if frames_too_small > 0 {
         writeln!(out, "  mtu: frames_too_small={frames_too_small}")?;
@@ -969,6 +977,16 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
                     number(traffic, "rx_frames", BAD)?,
                     number(traffic, "rx_bytes", BAD)?,
                 )?;
+                if traffic.get("tx_packets").is_some() {
+                    writeln!(
+                        out,
+                        "    peering IP: tx_packets={} tx_fragmented_packets={} rx_packets={} rx_reassembled_packets={}",
+                        number(traffic, "tx_packets", BAD)?,
+                        number(traffic, "tx_fragmented_packets", BAD)?,
+                        number(traffic, "rx_packets", BAD)?,
+                        number(traffic, "rx_reassembled_packets", BAD)?,
+                    )?;
+                }
             }
             if let Some(reason) = mapping["last_rejection"].as_str() {
                 writeln!(out, "    last rejection: {reason}")?;

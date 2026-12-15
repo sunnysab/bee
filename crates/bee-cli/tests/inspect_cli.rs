@@ -433,10 +433,13 @@ fn show_summarizes_observations_without_inventing_routes() {
 fn show_reports_configured_peering_role_handshake_and_rejection() {
     let control = FakeControl::new();
     let mut current = status(5_000, "direct");
+    current["mesh"]["reassembly_expired"] = json!(2);
+    current["mesh"]["reassembly_evicted"] = json!(3);
     current["peering"] = json!({"configured":true,"mappings":[{
         "context":node(0x33),"local_gateway":node(0x22),"role":"gateway",
         "handshake":"handshaking","last_rejection":"PEERING_REVISION_CONFLICT",
-        "traffic":{"tx_frames":13,"tx_bytes":1300,"rx_frames":11,"rx_bytes":990},
+        "traffic":{"tx_frames":13,"tx_bytes":1300,"rx_frames":11,"rx_bytes":990,
+            "tx_packets":10,"tx_fragmented_packets":3,"rx_packets":9,"rx_reassembled_packets":1},
     }]});
     let server = control.serve(vec![
         line(&current),
@@ -453,6 +456,10 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
     assert!(
         text.contains("    peering DATA: tx_frames=13 tx_bytes=1300 rx_frames=11 rx_bytes=990")
     );
+    assert!(text.contains("reassembly: expired=2 evicted=3"));
+    assert!(text.contains(
+        "peering IP: tx_packets=10 tx_fragmented_packets=3 rx_packets=9 rx_reassembled_packets=1"
+    ));
     assert!(text.contains("last rejection: PEERING_REVISION_CONFLICT"));
     assert_eq!(server.join().unwrap().len(), 2);
 }

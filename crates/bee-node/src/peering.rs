@@ -127,12 +127,58 @@ pub(crate) struct Peering {
     pub(crate) gateway_groups: BTreeMap<PeerContextId, GatewayGroup>,
 }
 
+#[derive(Default, serde::Serialize)]
+pub(crate) struct PeeringTraffic {
+    tx_frames: u64,
+    tx_bytes: u64,
+    rx_frames: u64,
+    rx_bytes: u64,
+    tx_packets: u64,
+    tx_fragmented_packets: u64,
+    rx_packets: u64,
+    rx_reassembled_packets: u64,
+}
+
+impl PeeringTraffic {
+    // 只在全部分片发送成功后计整包，部分发送仍保留已发帧计数。
+    fn sent_packet(&mut self, frames: usize) {
+        self.tx_packets += 1;
+        self.tx_fragmented_packets += u64::from(frames > 1);
+    }
+
+    fn receive_packet(
+        &mut self,
+        reassembler: &mut bee_core::fragment::Reassembler,
+        scope: SessionScope,
+        source: NodeId,
+        epoch: EpochId,
+        payload: E2ePayload,
+        now: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let packet = match payload {
+            E2ePayload::Packet(packet) => packet,
+            E2ePayload::Fragment(fragment) => {
+                let Some(packet) =
+                    reassembler.insert_scoped(scope, source, epoch, fragment, now)?
+                else {
+                    return Ok(None);
+                };
+                self.rx_reassembled_packets += 1;
+                packet
+            }
+            E2ePayload::Bench(_) => return Err(Error::Invalid("PEERING_BENCH_FORBIDDEN")),
+        };
+        self.rx_packets += 1;
+        Ok(Some(packet))
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) struct PeeringLinkStatus<'a> {
     pub role: &'static str,
     pub handshake: &'static str,
     pub last_rejection: Option<&'static str>,
-    pub traffic: Option<&'a crate::metrics::TransportMetrics>,
+    pub traffic: Option<&'a PeeringTraffic>,
 }
 
 #[cfg(target_os = "linux")]
@@ -162,7 +208,7 @@ struct LocalTicket {
 
 struct Peer {
     config: GatewayConfig,
-    traffic: crate::metrics::TransportMetrics,
+    traffic: PeeringTraffic,
     tickets: TicketStore,
     attempt: Option<Attempt>,
     active: Option<Channel>,
@@ -765,6 +811,7 @@ impl Node {
                 true,
                 now / 1000,
             )?;
+            let frame_count = frames.len();
             for mut frame in frames {
                 frame.extend(channel.keys.hop.send.tag(channel.id, 1, &frame)?);
                 node.peering_send(
@@ -777,6 +824,7 @@ impl Node {
                 peer.traffic.tx_bytes += frame.len() as u64;
                 node.stats.wire_sent_data += 1;
             }
+            peer.traffic.sent_packet(frame_count);
             node.stats.sent_data += 1;
             Ok(())
         })
@@ -1714,18 +1762,16 @@ impl Node {
         peer.traffic.rx_frames += 1;
         peer.traffic.rx_bytes += bytes.len() as u64;
         let scope = SessionScope::Peering(trust.context());
-        let packet = match ch.keys.data.decrypt_e2e(&bytes[..len])? {
-            E2ePayload::Packet(packet) => packet,
-            E2ePayload::Fragment(fragment) => {
-                let Some(packet) = self
-                    .reassembler
-                    .insert_scoped(scope, source, epoch, fragment, now)?
-                else {
-                    return Ok(());
-                };
-                packet
-            }
-            E2ePayload::Bench(_) => return Err(Error::Invalid("PEERING_BENCH_FORBIDDEN")),
+        let Some(packet) = peer.traffic.receive_packet(
+            &mut self.reassembler,
+            scope,
+            source,
+            epoch,
+            ch.keys.data.decrypt_e2e(&bytes[..len])?,
+            now,
+        )?
+        else {
+            return Ok(());
         };
         self.telemetry.rx(endpoint.kind(), bytes.len());
         self.peering.inbox.push_back(Received {
@@ -3008,6 +3054,11 @@ mod tests {
         assert_eq!(a.receive_peering_ip(WALL, 0).unwrap().packet, ip);
         let sent = &a.peering.peers[&key].traffic;
         let received = &b.peering.peers[&key].traffic;
+        assert_eq!((sent.tx_packets, sent.tx_fragmented_packets), (1, 1));
+        assert_eq!(
+            (received.rx_packets, received.rx_reassembled_packets),
+            (1, 1)
+        );
         assert!(sent.tx_frames > 1 && sent.tx_bytes > ip.len() as u64);
         assert_eq!(
             (sent.tx_frames, sent.tx_bytes),

@@ -2087,6 +2087,8 @@ async fn serve_config(
                             "peers":peer_status(&node,now),
                             "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"no_tun":bridge.stats.no_tun,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},
                             "mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons,
+                                "reassembly_expired":node.reassembler.expired_groups(),
+                                "reassembly_evicted":node.reassembler.evicted_groups(),
                                 "udp_sent_frames":node.stats.udp_sent_frames,"tcp_sent_frames":node.stats.tcp_sent_frames,"tcp_sent_frames_semantics":"legacy_enqueued_frames","tcp_received_frames":node.stats.tcp_received_frames,"control_errors":node.stats.control_errors,
                                 "stun_requests":node.stats.stun_requests,"stun_replies":node.stats.stun_replies,"stun_rejected":node.stats.stun_rejected},
                             "capability":json!({

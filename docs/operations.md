@@ -4,6 +4,10 @@
 
 `show` 在每条成员路径下列出 `member DATA`，在本机负责的跨网映射下单列 `peering DATA`。发送帧以实际发出为准，接收帧以通过 Hop/Label 校验为准；分片逐帧计数，字节含 Bee 帧头。成员路径按路径 ID 计数，回包可以使用不同的路径 ID。跨网计数按映射从进程启动累计；网关间的数据不会记在成员路径下。`bridge.reads`、`bridge.writes` 则按 TUN 收发的内层 IP 包计数。
 
+`bee member show` 的 `peering IP` 按跨网映射统计完整 IP 包。`tx_packets` 只计全部帧都已发出的包，其中拆成多帧的包计入 `tx_fragmented_packets`。部分发送失败时，已发帧仍计入 `peering DATA`。`rx_packets` 统计成功解密并取得完整内容的包，其中完成分片重组的计入 `rx_reassembled_packets`。这些计数位于转发策略判断之前。对应 JSON 位于 `bee member status --json` 的 `peering.mappings[].traffic`。
+
+`bee member stats --json` 中的 `mesh.reassembly_expired` 统计到期仍缺片的组数，`mesh.reassembly_evicted` 统计因容量限制被新包替换的组数。两者均为节点级累计值，合并同网和跨网流量，不含会话结束、撤权等主动清理。每个未完成组可能缺少多个分片，不能将组数直接换算成丢包率。
+
 `show` 的 `neighbor probe` 和 `stats --json` 的 `members_detail[].neighbor_probes` 按邻居端点、socket 和传输类型报告已有健康探测。`rtt_us` 是未重传的应用探测 RTT 的 7/8 EWMA，单调时钟以毫秒采样并换算为微秒；`loss_ppm` 是已完成探测周期中的超时比例，重传后收到确认仍算成功。它们不代表 DATA 包丢失率或多跳路径端到端质量；路径级 `paths[].rtt_us` 和 `paths[].loss_ppm` 没有端到端探测样本时保持 `null`。每个邻居最多保留 128 个端点的统计；邻居移除或进程重启后，其统计随之清除。
 
 ## 跨网 TCP 重传排查

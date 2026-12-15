@@ -14,7 +14,7 @@ use bee_core::{
         Role, SessionInstance,
     },
     routing::CidrPrefix,
-    session::{DynamicPeeringHandshake, DynamicPeeringSession, E2ePayload},
+    session::{DynamicPeeringHandshake, DynamicPeeringSession},
 };
 use bee_wire::envelope::{SignedFrame, UDP_MAX};
 use std::{net::SocketAddr, sync::Arc};
@@ -218,7 +218,7 @@ pub(crate) struct DynamicLink {
     active: Option<DynamicPeeringEntry>,
     retiring: Option<RetiringChannel>,
     last_rejection: Option<&'static str>,
-    traffic: crate::metrics::TransportMetrics,
+    traffic: super::PeeringTraffic,
     // 仅用于判断发起方的本机映射是否改变，发送目标仍是已认证的网关。
     rebind_pending: bool,
     // 每条链路独立调度：握手重传、冷启动或已认证路径保活。
@@ -2070,6 +2070,7 @@ impl Node {
         for frame in &mut frames {
             frame.extend(hop.tag(instance.handshake_id, 1, frame)?);
         }
+        let frame_count = frames.len();
         let mut tx_frames = 0;
         let mut tx_bytes = 0;
         let sent = frames.into_iter().try_for_each(|frame| {
@@ -2098,6 +2099,7 @@ impl Node {
         link.traffic.tx_frames += tx_frames;
         link.traffic.tx_bytes += tx_bytes;
         sent?;
+        link.traffic.sent_packet(frame_count);
         self.stats.sent_data += 1;
         let entry = link.active.as_mut().expect("active session");
         entry.last_active_ms = entry.last_active_ms.max(now);
@@ -2196,18 +2198,16 @@ impl Node {
             .chain(registered.retiring.iter_mut().map(|old| &mut old.channel))
             .find(|entry| entry.local_label == label)
             .expect("checked channel");
-        let packet = match entry.session.data.decrypt_e2e(&bytes[..len])? {
-            E2ePayload::Packet(packet) => packet,
-            E2ePayload::Fragment(fragment) => {
-                let Some(packet) = self
-                    .reassembler
-                    .insert_scoped(scope, source, epoch, fragment, now)?
-                else {
-                    return Ok(());
-                };
-                packet
-            }
-            E2ePayload::Bench(_) => return Err(Error::Invalid("PEERING_BENCH_FORBIDDEN")),
+        let Some(packet) = registered.traffic.receive_packet(
+            &mut self.reassembler,
+            scope,
+            source,
+            epoch,
+            entry.session.data.decrypt_e2e(&bytes[..len])?,
+            now,
+        )?
+        else {
+            return Ok(());
         };
         entry.last_active_ms = entry.last_active_ms.max(now);
         self.telemetry.rx(endpoint.kind(), bytes.len());
@@ -3325,6 +3325,10 @@ mod tests {
             assert_eq!(entry["handshake"], "established");
             assert_eq!(entry.get("last_rejection"), Some(&serde_json::Value::Null));
         }
+        assert_eq!(member["traffic"]["tx_packets"], 1);
+        assert_eq!(member["traffic"]["tx_fragmented_packets"], 0);
+        assert_eq!(gateway["traffic"]["rx_packets"], 1);
+        assert_eq!(gateway["traffic"]["rx_reassembled_packets"], 0);
         assert_eq!(member["traffic"]["tx_frames"], 1);
         assert_eq!(member["traffic"]["tx_bytes"], bytes);
         assert_eq!(gateway["traffic"]["rx_frames"], 1);

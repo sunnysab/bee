@@ -105,6 +105,8 @@ impl Group {
 /// [`crate::session::Session`].
 #[derive(Default)]
 pub struct Reassembler {
+    expired: u64,
+    evicted: u64,
     groups: BTreeMap<(SessionScope, NodeId, EpochId, u64), Group>,
 }
 
@@ -170,6 +172,7 @@ impl Reassembler {
                 }
                 if let Some((&old, _)) = victim {
                     self.groups.remove(&old);
+                    self.evicted += 1;
                 }
                 self.groups.insert(
                     key,
@@ -204,7 +207,18 @@ impl Reassembler {
 
     /// Drops every group whose fixed deadline has been reached.
     pub fn expire(&mut self, now: u64) {
+        let before = self.groups.len();
         self.groups.retain(|_, group| now < group.deadline);
+        self.expired += (before - self.groups.len()) as u64;
+    }
+
+    /// 只统计到期和容量替换，授权撤销或会话结束时的主动回收不计入。
+    pub fn expired_groups(&self) -> u64 {
+        self.expired
+    }
+
+    pub fn evicted_groups(&self) -> u64 {
+        self.evicted
     }
 
     /// Member revocation and session teardown drop that source immediately.
@@ -377,7 +391,9 @@ mod tests {
         assert!(put(&mut r, PEER, EPOCH, slice(&p, 1, 0, 60), 5_999).is_none());
         r.expire(5_999);
         assert_eq!(r.resources(), (1, 120));
+        assert_eq!(r.expired_groups(), 0);
         r.expire(6_000);
+        assert_eq!(r.expired_groups(), 1);
         assert_eq!(r.resources(), (0, 0));
         // The missing fragment alone can never be delivered.
         assert!(put(&mut r, PEER, EPOCH, slice(&p, 1, 60, 60), 6_001).is_none());
@@ -522,6 +538,8 @@ mod tests {
             r.resources(),
             (MAX_SOURCE_GROUPS, MAX_SOURCE_GROUPS * p.len())
         );
+        assert_eq!(r.evicted_groups(), 1);
+        assert_eq!(r.expired_groups(), 0);
         // 最早的组已被替换；迟到的片不能再挤掉更新的组。
         assert!(matches!(
             feed_result(&mut r, slice(&p, 10, 0, 1144)),
