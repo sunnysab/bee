@@ -4,6 +4,10 @@
 
 `show` 在每条成员路径下列出 `member DATA`，在本机负责的跨网映射下单列 `peering DATA`。发送帧以实际发出为准，接收帧以通过 Hop/Label 校验为准；分片逐帧计数，字节含 Bee 帧头。成员路径按路径 ID 计数，回包可以使用不同的路径 ID。跨网计数按映射从进程启动累计；网关间的数据不会记在成员路径下。`bridge.reads`、`bridge.writes` 则按 TUN 收发的内层 IP 包计数。
 
+`bee member show` 的 `peering control` 对应 `bee member status --json` 中的 `peering.mappings[].control`，仅静态网关提供。计数按映射从进程启动累计。`sessions_established` 统计激活的会话，其中双方确认沿用原连接跟踪的换钥计入 `continuous_rekeys`。两项同时增加不代表业务断线。只有前者增加时，需要检查握手和路径变化，并用新连接复核。
+
+`keepalive_sent` 只统计成功发出的保活请求，`keepalive_acked` 只统计通过认证且与待确认请求匹配的应答。两者的累计差值包含已过期的请求。排查失联时，间隔超过 10 秒观察增量。如果请求持续增加但应答不再增加，检查对端服务、回程路径和映射。仅有 DATA 流量不能延长保活期限。
+
 `bee member show` 的 `peering IP` 按跨网映射统计完整 IP 包。`tx_packets` 只计全部帧都已发出的包，其中拆成多帧的包计入 `tx_fragmented_packets`。部分发送失败时，已发帧仍计入 `peering DATA`。`rx_packets` 统计成功解密并取得完整内容的包，其中完成分片重组的计入 `rx_reassembled_packets`。这些计数位于转发策略判断之前。对应 JSON 位于 `bee member status --json` 的 `peering.mappings[].traffic`。
 
 `bee member stats --json` 中的 `mesh.reassembly_expired` 统计到期仍缺片的组数，`mesh.reassembly_evicted` 统计因容量限制被新包替换的组数。两者均为节点级累计值，合并同网和跨网流量，不含会话结束、撤权等主动清理。每个未完成组可能缺少多个分片，不能将组数直接换算成丢包率。

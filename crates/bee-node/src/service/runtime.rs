@@ -1516,6 +1516,9 @@ pub(crate) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
                 "last_rejection": status.last_rejection,
                 "traffic": status.traffic,
             });
+            if let Some(control) = status.control {
+                mapping["control"] = json!(control);
+            }
             if status.handshake == "established" {
                 mapping["pmtu"] = json!(node.peering_mtu_status(route.context, now));
             }
@@ -2897,6 +2900,12 @@ mod tests {
         assert_eq!(entry["context"], hex(&context.bytes()));
         assert_eq!(entry["handshake"], "handshaking");
         assert_eq!(entry.get("last_rejection"), Some(&Value::Null));
+        assert_eq!(
+            entry["control"],
+            json!({
+                "sessions_established":0,"continuous_rekeys":0,"keepalive_sent":0,"keepalive_acked":0
+            })
+        );
         assert_eq!(
             entry["traffic"],
             json!({

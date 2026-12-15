@@ -175,12 +175,21 @@ impl PeeringTraffic {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+pub(crate) struct StaticControl {
+    sessions_established: u64,
+    continuous_rekeys: u64,
+    keepalive_sent: u64,
+    keepalive_acked: u64,
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) struct PeeringLinkStatus<'a> {
     pub role: &'static str,
     pub handshake: &'static str,
     pub last_rejection: Option<&'static str>,
     pub traffic: Option<&'a PeeringTraffic>,
+    pub control: Option<&'a StaticControl>,
 }
 
 #[cfg(target_os = "linux")]
@@ -211,6 +220,7 @@ struct LocalTicket {
 struct Peer {
     config: GatewayConfig,
     traffic: PeeringTraffic,
+    control: StaticControl,
     tickets: TicketStore,
     attempt: Option<Attempt>,
     active: Option<Channel>,
@@ -599,6 +609,7 @@ impl Node {
                 Peer {
                     config,
                     traffic: Default::default(),
+                    control: Default::default(),
                     tickets,
                     attempt: None,
                     active: None,
@@ -674,6 +685,7 @@ impl Node {
                 handshake: "not_applicable",
                 last_rejection: None,
                 traffic: None,
+                control: None,
             };
         };
         let rejection = self
@@ -696,6 +708,7 @@ impl Node {
             ),
             last_rejection: rejection,
             traffic: Some(&peer.traffic),
+            control: Some(&peer.control),
         }
     }
 
@@ -1465,6 +1478,7 @@ impl Node {
                 channel.keepalive_pending.drain(..=position);
                 channel.keepalive_deadline = now.saturating_add(KEEPALIVE_TIMEOUT_MS);
                 channel.keepalive_ack_sequence = parsed.sequence;
+                peer.control.keepalive_acked += 1;
                 None
             }
             _ => return Err(Error::Invalid("BAD_PEERING_KEEPALIVE")),
@@ -1515,6 +1529,7 @@ impl Node {
             channel.keepalive_pending.pop_front();
         }
         channel.keepalive_pending.push_back((id, challenge));
+        peer.control.keepalive_sent += 1;
         Ok(())
     }
 
@@ -1750,6 +1765,7 @@ impl Node {
                         .is_some_and(|r| r.previous_epoch == ch.previous_epoch)
                 {
                     ch.continuity = old.continuity;
+                    peer.control.continuous_rekeys += 1;
                     old.lease = old.lease.min(now.saturating_add(HALF_OPEN_TTL_MS));
                     peer.retiring = Some(Box::new(old));
                 } else {
@@ -1758,6 +1774,7 @@ impl Node {
             }
             peer.rebind_pending = false;
             peer.active = Some(*ch);
+            peer.control.sessions_established += 1;
         }
         Ok(())
     }
@@ -2509,6 +2526,7 @@ mod tests {
             a.poll(WALL, 0).unwrap();
             b.poll(WALL, 0).unwrap();
         }
+        let sent = a.peering.peers[&key].control.keepalive_sent;
         let deadline = a.peering.peers[&key]
             .active
             .as_ref()
@@ -2520,6 +2538,7 @@ mod tests {
         assert_eq!(channel.keepalive_deadline, deadline);
         assert_eq!(channel.next_keepalive, KEEPALIVE_INTERVAL_MS + RETRY_MS);
         assert!(channel.keepalive_pending.is_empty());
+        assert_eq!(a.peering.peers[&key].control.keepalive_sent, sent);
         a.peering_tick(WALL, KEEPALIVE_INTERVAL_MS + RETRY_MS - 1);
         assert_eq!(
             a.peering.peers[&key]
@@ -2535,6 +2554,7 @@ mod tests {
         let channel = a.peering.peers[&key].active.as_ref().unwrap();
         assert_eq!(channel.keepalive_deadline, deadline);
         assert_eq!(channel.next_keepalive, retry + KEEPALIVE_INTERVAL_MS);
+        assert_eq!(a.peering.peers[&key].control.keepalive_sent, sent + 1);
         assert_eq!(channel.keepalive_pending.len(), 1);
         b.poll(WALL, retry).unwrap();
         a.poll(WALL, retry).unwrap();
@@ -2750,6 +2770,11 @@ mod tests {
             assert!(b.peering.peers[&key].retiring.is_none());
             previous = current.data_epoch;
         }
+        for node in [&a, &b] {
+            let control = &node.peering.peers[&key].control;
+            assert_eq!(control.sessions_established, 3);
+            assert_eq!(control.continuous_rekeys, 2);
+        }
     }
 
     #[test]
@@ -2788,6 +2813,7 @@ mod tests {
             ip,
         };
         let trust = &b.peering.peers[&key].config.trust;
+        let acked = a.peering.peers[&key].control.keepalive_acked;
         let mut wrong = b
             .signer
             .encode_peering(&b.identity, trust, &ack([7; 16]), WALL)
@@ -2830,6 +2856,7 @@ mod tests {
             .unwrap();
         a.datagram_at(0, b_addr, &mut newer_probe, WALL, 10_001, true)
             .unwrap();
+        assert_eq!(a.peering.peers[&key].control.keepalive_acked, acked);
         let mut accepted = valid.clone();
         a.datagram_at(0, b_addr, &mut accepted, WALL, 10_001, true)
             .unwrap();
@@ -2844,6 +2871,7 @@ mod tests {
             a.datagram_at(0, b_addr, &mut replay, WALL, 10_002, true)
                 .is_err()
         );
+        assert_eq!(a.peering.peers[&key].control.keepalive_acked, acked + 1);
         assert_eq!(
             a.peering.peers[&key]
                 .active

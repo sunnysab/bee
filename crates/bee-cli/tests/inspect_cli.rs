@@ -443,6 +443,7 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
     current["peering"] = json!({"configured":true,"mappings":[{
         "context":node(0x33),"local_gateway":node(0x22),"role":"gateway",
         "handshake":"handshaking","last_rejection":"PEERING_REVISION_CONFLICT",
+        "control":{"sessions_established":4,"continuous_rekeys":2,"keepalive_sent":18,"keepalive_acked":17},
         "traffic":{"tx_frames":13,"tx_bytes":1300,"rx_frames":11,"rx_bytes":990,
             "tx_packets":10,"tx_fragmented_packets":3,"rx_packets":9,"rx_reassembled_packets":1},
     }]});
@@ -466,6 +467,7 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
     assert!(text.contains(
         "peering IP: tx_packets=10 tx_fragmented_packets=3 rx_packets=9 rx_reassembled_packets=1"
     ));
+    assert!(text.contains("peering control: sessions_established=4 continuous_rekeys=2 keepalive_sent=18 keepalive_acked=17"));
     assert!(text.contains("last rejection: PEERING_REVISION_CONFLICT"));
     assert_eq!(server.join().unwrap().len(), 2);
 }

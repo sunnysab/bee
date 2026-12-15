@@ -257,6 +257,7 @@ impl DynamicLink {
             handshake: super::handshake_state(established, self.attempt.is_some()),
             last_rejection,
             traffic: Some(&self.traffic),
+            control: None,
         }
     }
 

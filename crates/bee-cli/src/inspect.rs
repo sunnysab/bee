@@ -993,6 +993,16 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
                 out,
                 "  peering: {context} role={role} gateway={gateway} handshake={handshake}"
             )?;
+            if let Some(control) = mapping.get("control") {
+                writeln!(
+                    out,
+                    "    peering control: sessions_established={} continuous_rekeys={} keepalive_sent={} keepalive_acked={}",
+                    number(control, "sessions_established", BAD)?,
+                    number(control, "continuous_rekeys", BAD)?,
+                    number(control, "keepalive_sent", BAD)?,
+                    number(control, "keepalive_acked", BAD)?,
+                )?;
+            }
             if let Some(traffic) = mapping.get("traffic").filter(|value| !value.is_null()) {
                 writeln!(
                     out,
