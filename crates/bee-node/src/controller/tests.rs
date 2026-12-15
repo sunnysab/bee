@@ -324,12 +324,15 @@ fn completed_session_does_not_wait_out_its_retry_before_installing_the_first_pat
     let peer = lab.nodes[1].id();
     let node = &mut lab.nodes[0];
     assert!(node.session_epoch(peer).is_none());
-    node.connect_mesh(peer).unwrap();
     node.controller_tick(WALL + 5, 5000).unwrap();
+    node.connect_mesh(peer).unwrap();
+    node.controller_tick(WALL + 5, 5025).unwrap();
     let target = &node.enrollment.as_ref().unwrap().controller.targets[&peer];
-    assert_eq!(target.next_session_attempt, 7000);
+    assert_eq!(target.next_session_attempt, 7025);
     assert_eq!(target.next_path_attempt, 0);
-    lab.pump(5025, 5750);
+    node.connect_mesh(peer).unwrap();
+    assert_eq!(node.enrollment.as_ref().unwrap().controller.next_tick, 5225);
+    lab.pump(5050, 5750);
     let node = &lab.nodes[0];
     assert!(
         node.session_epoch(peer).is_some(),
@@ -342,8 +345,8 @@ fn completed_session_does_not_wait_out_its_retry_before_installing_the_first_pat
         "first path must not wait for the successful session's two-second retry"
     );
     let target = &node.enrollment.as_ref().unwrap().controller.targets[&peer];
-    assert_eq!(target.next_session_attempt, 7000);
-    assert!((7000..=7750).contains(&target.next_path_attempt));
+    assert_eq!(target.next_session_attempt, 7025);
+    assert!((7050..7225).contains(&target.next_path_attempt));
 }
 
 #[test]
@@ -1391,12 +1394,7 @@ fn a_failed_direct_upgrade_keeps_both_ready_relay_paths() {
                 family: None,
             })
             .collect(),
-        mtu_replacement: None,
-        next_mtu_attempt: 0,
-        next_session_attempt: 0,
-        next_path_attempt: 0,
-        rekey_from: None,
-        last_used: BTreeMap::new(),
+        ..Target::default()
     };
     let result = crate::install_fault::with(
         crate::install_fault::Stage::PathRandom,

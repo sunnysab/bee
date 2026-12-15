@@ -66,11 +66,14 @@ struct BudgetReplacement {
     old_generation: u32,
 }
 
+#[derive(Default)]
 struct Target {
     paths: Vec<Managed>,
     mtu_replacement: Option<BudgetReplacement>,
     next_mtu_attempt: u64,
     next_session_attempt: u64,
+    #[cfg(target_os = "linux")]
+    waiting_for_session: bool,
     next_path_attempt: u64,
     rekey_from: Option<EpochId>,
     /// The last DATA path each flow really used; telemetry only, never a selection input.
@@ -736,18 +739,11 @@ impl Node {
         if state.targets.len() >= MAX_TARGETS {
             return Err(Error::Invalid("TARGET_RESOURCE_LIMITED"));
         }
-        state.targets.insert(
-            peer,
-            Target {
-                paths: Vec::new(),
-                mtu_replacement: None,
-                next_mtu_attempt: 0,
-                next_session_attempt: 0,
-                next_path_attempt: 0,
-                rekey_from: None,
-                last_used: BTreeMap::new(),
-            },
-        );
+        state.targets.insert(peer, Target::default());
+        #[cfg(target_os = "linux")]
+        {
+            state.next_tick = 0;
+        }
         Ok(())
     }
     /// Read-only: has this identity already been registered as local intent?
@@ -1233,6 +1229,18 @@ impl Node {
             return Ok(());
         };
         e.controller.manager.tick(now);
+        // 合并两次轮询间的就绪事件，只为等待会话且已到建路时间的目标提前计算。
+        #[cfg(target_os = "linux")]
+        if std::mem::take(&mut self.session_engine.session_became_ready)
+            && now < e.controller.next_tick
+            && e.controller.targets.iter().any(|(&peer, target)| {
+                target.waiting_for_session
+                    && now >= target.next_path_attempt
+                    && self.session_engine.session_epoch(peer).is_some()
+            })
+        {
+            e.controller.next_tick = 0;
+        }
         if now < e.controller.next_tick {
             return Ok(());
         }
@@ -1466,6 +1474,10 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let epoch = self.session_epoch(peer);
+        #[cfg(target_os = "linux")]
+        {
+            target.waiting_for_session = epoch.is_none();
+        }
         target.paths.retain(|p| {
             let keep = self.check_member_lease(peer, now, true).is_ok()
                 && self.path_runtime.check_path_policy_hops(&p.hops, self.id()).is_ok()
