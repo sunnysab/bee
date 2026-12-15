@@ -1,4 +1,6 @@
 //! 成员运行状态的只读检查。
+mod target;
+
 use bee_core::membership::{TICKET_LEN, Ticket};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -67,16 +69,31 @@ impl Report {
 }
 
 struct Options {
+    target: Option<target::Target>,
     config: PathBuf,
     socket: Option<PathBuf>,
     only: Option<String>,
     json: bool,
 }
 fn options(args: &[String]) -> Option<Options> {
+    let (mut ip, mut service) = (None, None);
     let (mut config, mut socket, mut only, mut json) = (None, None, None, false);
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         match arg {
+            "--target" if ip.is_none() => ip = Some(args.next()?.parse().ok()?),
+            "--tcp" | "--udp" if service.is_none() => {
+                let port = args.next()?;
+                if !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let protocol = if arg == "--tcp" {
+                    bee_core::management::PacketProto::Tcp
+                } else {
+                    bee_core::management::PacketProto::Udp
+                };
+                service = Some((protocol, port.parse().ok()?));
+            }
             "--json" if !json => json = true,
             "--config" if config.is_none() => {
                 config = Some(PathBuf::from(args.next().filter(|v| !v.starts_with('-'))?))
@@ -105,6 +122,15 @@ fn options(args: &[String]) -> Option<Options> {
         }
     }
     Some(Options {
+        target: match (ip, service) {
+            (None, None) => None,
+            (Some(ip), Some((protocol, port)))
+                if only.as_deref().is_none_or(|v| v == "connectivity") =>
+            {
+                Some(target::Target { ip, protocol, port })
+            }
+            _ => return None,
+        },
         config: config.unwrap_or_else(|| DEFAULT_CONFIG.into()),
         socket,
         only,
@@ -115,7 +141,7 @@ fn options(args: &[String]) -> Option<Options> {
 pub(super) fn run(args: &[String]) -> ExitCode {
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         println!(
-            "Usage: bee doctor [--config FILE] [--socket PATH] [--only version|config|ports|governance|connectivity|dataplane|firewall] [--json]\n\nRead-only checks for a running Linux member. Run as the member user to read protected files."
+            "Usage: bee doctor [--config FILE] [--socket PATH] [--only version|config|ports|governance|connectivity|dataplane|firewall] [--json]\n       bee doctor --target IP (--tcp PORT | --udp PORT) [--config FILE] [--socket PATH] [--json]\n\nRead-only checks for a running Linux member. Run as the member user to read protected files. Target mode reads local state without probing the destination."
         );
         return ExitCode::SUCCESS;
     }
@@ -503,7 +529,7 @@ fn gateway_selection(report: &mut Report, mapping: &Value, context: &str) {
 
 fn inspect(options: &Options) -> Report {
     let mut report = Report::new();
-    if selected(options, "version") {
+    if options.target.is_none() && selected(options, "version") {
         report.add("version", Level::Ok, crate::version_line());
     }
     if options.only.as_deref() == Some("version") {
@@ -516,7 +542,7 @@ fn inspect(options: &Options) -> Report {
             return report;
         }
     };
-    if selected(options, "config") {
+    if options.target.is_none() && selected(options, "config") {
         report.add(
             "config",
             Level::Ok,
@@ -538,6 +564,10 @@ fn inspect(options: &Options) -> Report {
     let status = socket
         .ok_or_else(|| "缺少 control_socket；可用 --socket 指定".to_owned())
         .and_then(node_status);
+    if let Some(target) = &options.target {
+        target.inspect(&mut report, &config, status, socket);
+        return report;
+    }
     if selected(options, "ports") {
         match status
             .as_ref()
