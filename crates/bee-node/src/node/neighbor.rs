@@ -69,6 +69,10 @@ impl Node {
 
     fn add_peer_active(&mut self, id: NodeId, addresses: Vec<SocketAddr>) -> Result<()> {
         self.check_native()?;
+        #[cfg(target_os = "linux")]
+        if self.relay.is_some() {
+            return Err(Error::Invalid("DCO_FIXED_NEIGHBORS"));
+        }
         self.trust.member(&id)?;
         if id == self.id()
             || self.transports.neighbors.len() >= self.limits.neighbors
@@ -818,6 +822,10 @@ impl Node {
     }
 
     pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.stop_kernel_relay(wall, now) {
+            self.record_drop(error);
+        }
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         self.discovery_forget_transport(peer, None);
         self.path_runtime.paths.observe_time(wall, now / 1000);

@@ -76,6 +76,10 @@ impl Node {
         now: u64,
         checked: Option<bee_core::session::CheckedFrame>,
     ) -> Result<AdmittedData<'a>> {
+        #[cfg(target_os = "linux")]
+        if self.kernel_relay_selected() {
+            return Err(Error::Invalid("DCO_KERNEL_OWNS_DATA"));
+        }
         let (_, label) = bee_wire::hop_fields(bytes)?;
         let binding = self.path_runtime.paths.labels.get(label)?;
         let (path, generation, mode) = (binding.path, binding.generation, binding.mode);

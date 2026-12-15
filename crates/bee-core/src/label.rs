@@ -9,6 +9,9 @@ use bee_wire::hop_fields;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+pub mod dco;
+
 pub const DRAIN_SECS: u64 = 120;
 pub const QUARANTINE_SECS: u64 = 120;
 const MS_PER_SEC: u64 = 1_000;

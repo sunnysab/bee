@@ -6,6 +6,8 @@ mod ingress;
 mod neighbor;
 mod path;
 mod poll;
+#[cfg(target_os = "linux")]
+mod relay;
 mod send;
 mod session;
 
@@ -169,6 +171,8 @@ pub struct Resources {
 }
 
 pub struct Node {
+    #[cfg(target_os = "linux")]
+    relay: Option<relay::Runtime>,
     #[cfg(target_os = "linux")]
     pub(crate) alias: String,
     #[cfg(target_os = "linux")]
@@ -484,6 +488,8 @@ impl Node {
             native_io
         };
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            relay: None,
             #[cfg(target_os = "linux")]
             alias: "bee".to_owned(),
             #[cfg(target_os = "linux")]

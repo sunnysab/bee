@@ -2,7 +2,7 @@ use bee_core::{
     identity::Trust,
     session::{
         Handshake,
-        dco::{DirectEndpoint, EndpointKey},
+        dco::{DirectEndpoint, KernelKey},
     },
 };
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_GENERIC};
@@ -26,11 +26,17 @@ pub enum Mode {
     Endpoint,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RelayBackend {
+    Userspace,
+    Kernel,
+}
+
 pub struct Binding {
     socket: UdpSocket,
     family: u16,
     serial: u32,
-    endpoint_key: Option<EndpointKey>,
+    pub(crate) key: Option<KernelKey>,
 }
 
 impl Binding {
@@ -43,8 +49,17 @@ impl Binding {
         seconds: u32,
     ) -> bee_core::Result<Self> {
         let key = endpoint.authorize(trust, data, neighbor)?;
-        let mut binding = Self::attach(socket, Mode::Endpoint, key.serial(), seconds)?;
-        binding.endpoint_key = Some(key);
+        Self::install(socket, Mode::Endpoint, key, seconds)
+    }
+
+    pub(crate) fn install(
+        socket: UdpSocket,
+        mode: Mode,
+        key: KernelKey,
+        seconds: u32,
+    ) -> bee_core::Result<Self> {
+        let mut binding = Self::attach(socket, mode, key.serial(), seconds)?;
+        binding.key = Some(key);
         Ok(binding)
     }
 
@@ -68,7 +83,7 @@ impl Binding {
             socket,
             family,
             serial,
-            endpoint_key: None,
+            key: None,
         };
         binding.control(command, Some(lease(seconds)?))?;
         Ok(binding)
@@ -83,6 +98,10 @@ impl Binding {
     }
 
     pub fn detach(self) -> io::Result<()> {
+        self.clear()
+    }
+
+    pub(crate) fn clear(&self) -> io::Result<()> {
         self.control(SOCKET_CLEAR, None)
     }
 

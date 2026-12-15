@@ -26,15 +26,15 @@ pub struct DirectEndpoint {
     pub ttl: u8,
 }
 
-pub struct EndpointKey(u32);
+pub struct KernelKey(u32);
 
-impl EndpointKey {
+impl KernelKey {
     pub fn serial(&self) -> u32 {
         self.0
     }
 }
 
-impl Drop for EndpointKey {
+impl Drop for KernelKey {
     fn drop(&mut self) {
         unsafe { libc::syscall(libc::SYS_keyctl, libc::KEYCTL_REVOKE, self.0) };
     }
@@ -46,7 +46,7 @@ impl DirectEndpoint {
         trust: &Trust,
         data: Handshake,
         neighbor: Handshake,
-    ) -> Result<EndpointKey> {
+    ) -> Result<KernelKey> {
         if !crate::transport::is_unicast_target(self.remote.into())
             || !crate::transport::is_unicast_ip(self.local_ip.into())
             || !crate::transport::is_unicast_ip(self.remote_ip.into())
@@ -122,8 +122,14 @@ impl DirectEndpoint {
         record.extend(self.outbound.id);
         record.extend(self.outbound.generation.to_be_bytes());
         debug_assert_eq!(record.len(), 340);
+        KernelKey::install("endpoint", &record, lifetime)
+    }
+}
+
+impl KernelKey {
+    pub(crate) fn install(role: &str, record: &[u8], lifetime: u64) -> Result<Self> {
         let name = CString::new(format!(
-            "bee:endpoint:{:032x}",
+            "bee:{role}:{:032x}",
             u128::from_ne_bytes(random()?)
         ))
         .map_err(|_| Error::Invalid("DCO_KEY_NAME"))?;
@@ -140,7 +146,7 @@ impl DirectEndpoint {
         if serial < 0 {
             return Err(io::Error::last_os_error().into());
         }
-        let key = EndpointKey(serial as u32);
+        let key = Self(serial as u32);
         if unsafe {
             libc::syscall(
                 libc::SYS_keyctl,

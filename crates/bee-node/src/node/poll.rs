@@ -195,7 +195,16 @@ impl Node {
         now: u64,
         buffers: &mut [[u8; 65536]],
     ) -> Result<()> {
-        self.native_operation(|node| node.poll_active(wall, now, buffers))
+        let result = self.native_operation(|node| node.poll_active(wall, now, buffers));
+        #[cfg(target_os = "linux")]
+        if self.kernel_relay_selected() {
+            let result = result.and_then(|()| self.poll_kernel_relay(wall, now));
+            if result.is_err() {
+                self.stop_kernel_relay(wall, now)?;
+            }
+            return result;
+        }
+        result
     }
 
     fn poll_active(&mut self, wall: u64, now: u64, buffers: &mut [[u8; 65536]]) -> Result<()> {

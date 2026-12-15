@@ -562,6 +562,10 @@ impl Node {
                         .validated
                         .values()
                         .any(|until| *until > now);
+                #[cfg(target_os = "linux")]
+                if mode == Mode::NeighborAuth && !keep_udp_epoch && self.kernel_relay_active() {
+                    self.stop_kernel_relay(wall, now)?;
+                }
                 let packets = if prepared.reply().is_some() {
                     let next = if mode == Mode::NeighborAuth {
                         e.origin

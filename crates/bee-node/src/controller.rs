@@ -323,6 +323,8 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         self.check_policy_activation(&policy, authority, &governed, wall, now)?;
+        #[cfg(target_os = "linux")]
+        self.stop_kernel_relay(wall, now)?;
         // Single-owner runtime: this is the publication point. No fallible work follows it.
         self.path_runtime.local = policy;
         self.path_runtime.authority = authority;
@@ -592,6 +594,10 @@ impl Node {
 
     /// A changed bind declaration is reported until the owning runtime rebinds its sockets.
     pub fn set_bind_stale(&mut self, stale: bool) {
+        #[cfg(target_os = "linux")]
+        if stale {
+            self.revoke_kernel_relay();
+        }
         self.path_runtime.bind_stale = stale;
     }
 

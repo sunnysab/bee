@@ -1,0 +1,272 @@
+use super::Node;
+use crate::dco::{Binding, Mode, RelayBackend};
+use bee_core::{
+    EpochId, Error, NodeId, PathId, Result, SessionScope,
+    control::IngressMode,
+    identity::{Identity, Trust},
+    label::{Action, State, dco::RelayRoute},
+};
+use std::net::{SocketAddr, SocketAddrV4};
+
+pub(super) struct Runtime {
+    backend: RelayBackend,
+    active: Option<Active>,
+}
+
+struct Active {
+    binding: Binding,
+    routes: [Route; 2],
+    renew_at: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Route {
+    label: u16,
+    path: PathId,
+    generation: u32,
+    ingress: NodeId,
+    next: NodeId,
+    receive_epoch: EpochId,
+    send_epoch: EpochId,
+    source: SocketAddrV4,
+    target: SocketAddrV4,
+    budget: u16,
+}
+
+impl Node {
+    pub fn bind_relay(
+        identity: Identity,
+        trust: Trust,
+        local: SocketAddrV4,
+        peers: [(NodeId, SocketAddrV4); 2],
+        backend: RelayBackend,
+    ) -> Result<Self> {
+        if !trust.member(&identity.id())?.relay || peers[0].0 == peers[1].0 {
+            return Err(Error::Invalid("DCO_BAD_RELAY"));
+        }
+        let mut node = Self::bind(identity, trust, &[local.into()])?;
+        for (peer, address) in peers {
+            node.add_peer(peer, vec![address.into()])?;
+        }
+        node.relay = Some(Runtime {
+            backend,
+            active: None,
+        });
+        Ok(node)
+    }
+
+    pub fn kernel_relay_active(&self) -> bool {
+        self.relay
+            .as_ref()
+            .and_then(|relay| relay.active.as_ref())
+            .is_some_and(|active| active.binding.key.is_some())
+    }
+
+    pub(crate) fn revoke_kernel_relay(&mut self) {
+        if let Some(active) = self.relay.as_mut().and_then(|relay| relay.active.as_mut()) {
+            active.binding.key = None;
+        }
+    }
+
+    pub fn revoke_relay_peer(&mut self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
+        if self.relay.is_none() || !self.transports.neighbors.contains_key(&peer) {
+            return Err(Error::Invalid("DCO_NOT_RELAY_PEER"));
+        }
+        let result = self.stop_kernel_relay(wall, now);
+        self.retire_member(peer, wall, now);
+        result
+    }
+
+    pub(super) fn kernel_relay_selected(&self) -> bool {
+        self.relay
+            .as_ref()
+            .is_some_and(|relay| relay.backend == RelayBackend::Kernel)
+    }
+
+    pub fn set_relay_backend(&mut self, backend: RelayBackend, wall: u64, now: u64) -> Result<()> {
+        let relay = self
+            .relay
+            .as_ref()
+            .ok_or(Error::Invalid("NOT_DEDICATED_RELAY"))?;
+        if relay.backend == backend {
+            return Ok(());
+        }
+        self.stop_kernel_relay(wall, now)?;
+        let paths: Vec<_> = self.path_runtime.paths.path_ids().collect();
+        self.retire_relay_paths(paths, wall, now);
+        self.relay.as_mut().expect("专用中继").backend = backend;
+        Ok(())
+    }
+
+    fn retire_relay_paths(&mut self, paths: impl IntoIterator<Item = PathId>, wall: u64, now: u64) {
+        for path in paths {
+            let effects = self.path_runtime.paths.retire_path(path, now / 1000);
+            if let Err(error) = self.effects(effects, None, wall, now) {
+                self.record_drop(error);
+            }
+        }
+    }
+
+    pub(crate) fn stop_kernel_relay(&mut self, wall: u64, now: u64) -> Result<()> {
+        if let Some(relay) = &mut self.relay
+            && let Some(active) = &mut relay.active
+        {
+            active.binding.key = None;
+            active.binding.clear()?;
+            let paths = active.routes.map(|route| route.path);
+            relay.active = None;
+            self.retire_relay_paths(paths, wall, now);
+        }
+        Ok(())
+    }
+
+    fn relay_address(&self, peer: NodeId, now: u64) -> Result<(SocketAddrV4, u64)> {
+        let mut transports = self.ready_transports(peer, now);
+        let (endpoint, until) = transports.next().ok_or(Error::Invalid("NEXT_HOP_DOWN"))?;
+        let SocketAddr::V4(address) = endpoint.address else {
+            return Err(Error::Invalid("DCO_IPV4_REQUIRED"));
+        };
+        if endpoint.tcp
+            || endpoint.socket != 0
+            || transports.next().is_some()
+            || self.tuple_owner(endpoint.address) != Some(peer)
+            || !self.peer_address_permitted(peer, endpoint.address)
+        {
+            return Err(Error::Invalid("DCO_AMBIGUOUS_ENDPOINT"));
+        }
+        Ok((address, until))
+    }
+
+    fn relay_routes(&self, now: u64) -> Result<Option<([Route; 2], u32)>> {
+        let runtime = &self.path_runtime;
+        if self.transports.neighbors.len() != 2
+            || !runtime.policy.allow_relay
+            || runtime.bind_stale
+            || !self.trust.member(&self.id())?.relay
+        {
+            return Err(Error::Invalid("DCO_RELAY_DENIED"));
+        }
+        let mut routes = [None; 2];
+        let mut deadline = now.saturating_add(3000);
+        let mut count = 0;
+        for (label, binding) in runtime.paths.labels.bindings() {
+            if binding.state != State::Active {
+                continue;
+            }
+            let Action::Forward {
+                next,
+                mode: IngressMode::HopAuth { epoch: send_epoch },
+                ..
+            } = binding.action
+            else {
+                return Err(Error::Invalid("DCO_NOT_RELAY"));
+            };
+            let IngressMode::HopAuth {
+                epoch: receive_epoch,
+            } = binding.mode
+            else {
+                return Err(Error::Invalid("DCO_HOP_AUTH_REQUIRED"));
+            };
+            let ingress = binding.ingress;
+            let path = binding.path;
+            let generation = binding.generation;
+            if count == 2
+                || binding.scope != SessionScope::Member(self.trust.network)
+                || runtime.paths.hops(path) != Some(&[ingress, self.id(), next][..])
+                || self.neighbor_epoch(ingress) != Some(receive_epoch)
+                || self.neighbor_epoch(next) != Some(send_epoch)
+                || !runtime.policy.live_neighbors.contains(&next)
+            {
+                return Err(Error::Invalid("DCO_PATH_CHANGED"));
+            }
+            self.check_data_access(path, ingress, binding.action, now)?;
+            runtime.path_policy_family(path, Some(false), self.id())?;
+            let (source, source_until) = self.relay_address(ingress, now)?;
+            let (target, target_until) = self.relay_address(next, now)?;
+            deadline = deadline
+                .min(binding.lease_until_ms())
+                .min(source_until)
+                .min(target_until);
+            let mut budget = runtime.paths.signed_frame_budget(path, generation)?;
+            match runtime.paths.remote_capacity(path, generation, now) {
+                Some(bee_path::Capacity::Unusable) => return Err(Error::Invalid("MTU_TOO_SMALL")),
+                Some(bee_path::Capacity::Bytes(limit)) => budget = budget.min(limit),
+                None => {}
+            }
+            self.ready_forward_endpoint(next, now, usize::from(budget), Some(false))?;
+            routes[count] = Some(Route {
+                label,
+                path,
+                generation,
+                ingress,
+                next,
+                receive_epoch,
+                send_epoch,
+                source,
+                target,
+                budget,
+            });
+            count += 1;
+        }
+        let [Some(first), Some(second)] = routes else {
+            return Ok(None);
+        };
+        if first.ingress != second.next || second.ingress != first.next {
+            return Err(Error::Invalid("DCO_DIRECTION_MISMATCH"));
+        }
+        let seconds = (deadline.saturating_sub(now) / 1000) as u32;
+        Ok((seconds > 0).then_some(([first, second], seconds)))
+    }
+
+    pub(super) fn poll_kernel_relay(&mut self, wall: u64, now: u64) -> Result<()> {
+        let Some((routes, seconds)) = self.relay_routes(now)? else {
+            return self.stop_kernel_relay(wall, now);
+        };
+        if let Some(active) = self.relay.as_mut().and_then(|relay| relay.active.as_mut()) {
+            if active.binding.key.is_none() || active.routes != routes {
+                return self.stop_kernel_relay(wall, now);
+            }
+            if now >= active.renew_at {
+                active.binding.renew(seconds)?;
+                active.renew_at = now.saturating_add(500);
+            }
+            return Ok(());
+        }
+        let socket = self.transports.sockets[0].try_clone()?;
+        let records = routes
+            .iter()
+            .map(|route| {
+                let hop = self
+                    .session_engine
+                    .hop_keys
+                    .get(&(route.next, route.send_epoch))
+                    .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                Ok(RelayRoute {
+                    label: route.label,
+                    source: route.source,
+                    target: route.target,
+                    budget: route.budget,
+                    send: &hop.send,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let key = self
+            .path_runtime
+            .paths
+            .labels
+            .transfer_relay(&records, now)?;
+        let binding = match Binding::install(socket, Mode::Relay, key, seconds) {
+            Ok(binding) => binding,
+            Err(error) => {
+                self.retire_relay_paths(routes.map(|route| route.path), wall, now);
+                return Err(error);
+            }
+        };
+        self.relay.as_mut().expect("专用中继").active = Some(Active {
+            binding,
+            routes,
+            renew_at: now.saturating_add(500),
+        });
+        Ok(())
+    }
+}

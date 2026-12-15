@@ -227,6 +227,14 @@ pub struct IngressAuth {
 }
 
 impl IngressAuth {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fresh_key(&self) -> Result<&HopKey> {
+        if !self.replay.unused() {
+            return Err(Error::Invalid("DCO_REPLAY_IN_USE"));
+        }
+        Ok(&self.key)
+    }
+
     /// Context and window are local signed-control configuration, never packet input.
     pub fn new(
         label: u16,

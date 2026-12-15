@@ -26,6 +26,11 @@ impl Replay {
         bee_dataplane::replay::allows(self.highest, &self.bits, counter)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unused(&self) -> bool {
+        self.bits.iter().all(|word| *word == 0)
+    }
+
     pub(crate) fn commit(&mut self, counter: u64) -> bool {
         bee_dataplane::replay::commit(&mut self.highest, &mut self.bits, counter)
     }
