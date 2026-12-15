@@ -19,6 +19,10 @@ use std::{
     time::Instant,
 };
 
+const PATH_WAIT_MS: u64 = 5_000;
+const MAX_WAITING_PACKETS: usize = 32;
+const MAX_WAITING_BYTES: usize = 32 * 1024;
+
 /// A controlled aggregate flow may retain at most this many plaintext IP packets.
 const MAX_QUEUED_PACKETS: usize = 64;
 /// Bound on the sum of the retained packets' actual `Vec::capacity`, not their lengths.
@@ -66,7 +70,7 @@ pub struct Stats {
     pub paced: u64,
 }
 
-/// One plaintext packet waiting for aggregate pacing. It never contains encrypted bytes.
+/// 仅保留尚未加密的本机 IP 包。
 struct Queued {
     peer: NodeId,
     flow: FlowKey,
@@ -430,6 +434,8 @@ pub struct Bridge {
     first_peering_tx: bool,
     first_peering_rx: bool,
     queue: SendQueue,
+    waiting: Vec<(u64, Queued)>,
+    waiting_bytes: usize,
     forwarding: Forwarding,
     pub stats: Stats,
 }
@@ -522,9 +528,12 @@ impl Bridge {
     }
 
     fn sync_queue_stats(&mut self) {
-        self.stats.queued_packets = self.queue.len();
-        self.stats.queued_retained_bytes = self.queue.retained;
-        self.stats.queue_peak_bytes = self.queue.peak;
+        self.stats.queued_packets = self.queue.len() + self.waiting.len();
+        self.stats.queued_retained_bytes = self.queue.retained + self.waiting_bytes;
+        self.stats.queue_peak_bytes = self
+            .stats
+            .queue_peak_bytes
+            .max(self.stats.queued_retained_bytes);
     }
     fn is_pacing(error: &Error) -> bool {
         matches!(error, Error::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock
@@ -882,7 +891,9 @@ impl Bridge {
     }
 
     fn discard_queue(&mut self) {
-        self.stats.dropped += self.queue.len() as u64;
+        self.stats.dropped += (self.queue.len() + self.waiting.len()) as u64;
+        self.waiting.clear();
+        self.waiting_bytes = 0;
         self.queue = SendQueue::default();
         self.sync_queue_stats();
     }
@@ -898,6 +909,7 @@ impl Bridge {
             if self.host.is_some() {
                 self.reading = true;
                 self.flush(node, &addresses, &local, now);
+                self.flush_waiting(node, &addresses, &local, now);
             }
             // 写入 TUN 时内核可能立即回包；同一批次读出，避免再走一轮协议维护。
             self.deliver_member(node, &local, &addresses, wall, now);
@@ -936,6 +948,53 @@ impl Bridge {
             || (!node.inbox.is_empty()
                 && (peering || self.host.as_ref().is_none_or(|host| !host.write_blocked)));
         Ok(())
+    }
+
+    fn flush_waiting(
+        &mut self,
+        node: &mut Node,
+        addresses: &BTreeMap<IpAddr, NodeId>,
+        local: &[IpAddr],
+        now: u64,
+    ) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        self.waiting_bytes = 0;
+        self.waiting.retain_mut(|(deadline, queued)| {
+            let peer = queued.peer;
+            let flow = queued.flow;
+            let epoch = node.session_epoch(peer);
+            if now >= *deadline
+                || queued.routing != node.routing_version()
+                || queued.epoch.is_some() && queued.epoch != epoch
+                || !local.contains(&flow.source)
+                || addresses.get(&flow.destination) != Some(&peer)
+                || routed_peer(node, addresses, flow.destination) != Some(peer)
+                || !node.mesh_target_registered(peer)
+                || node.is_aggregate_flow(flow)
+                || node
+                    .access_gate
+                    .check_management_access(node.id(), peer, true, Some(now))
+                    .is_err()
+            {
+                self.stats.dropped += 1;
+                return false;
+            }
+            queued.epoch = epoch;
+            if epoch.is_none() || !node.mesh_path_ready(peer, now) {
+                self.waiting_bytes += queued.packet.capacity();
+                return true;
+            }
+            // 只有路径就绪前可以等待。进入发送流程后，任何错误都不能重发。
+            let result = node.send_mesh(peer, flow, &queued.packet, 8, now);
+            if result.is_ok() {
+                node.routing_note_egress(peer, flow.source, flow.destination, now);
+            }
+            Self::note_member_send(&mut self.stats, node, result);
+            false
+        });
+        self.sync_queue_stats();
     }
 
     fn read_tun(
@@ -992,6 +1051,40 @@ impl Bridge {
                 self.stats.dropped += 1;
                 continue;
             }
+            node.connect_mesh(peer)?;
+            let aggregate = node.is_aggregate_flow(flow);
+            if !aggregate
+                && addresses.get(&flow.destination) == Some(&peer)
+                && local.contains(&flow.source)
+                && !node.mesh_path_ready(peer, now)
+            {
+                if let Err(error) =
+                    node.access_gate
+                        .check_management_access(node.id(), peer, true, Some(now))
+                {
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                    continue;
+                }
+                let queued = Queued::new(
+                    peer,
+                    flow,
+                    node.session_epoch(peer),
+                    node.routing_version(),
+                    packet,
+                );
+                let bytes = self.waiting_bytes + queued.packet.capacity();
+                if self.waiting.len() < MAX_WAITING_PACKETS && bytes <= MAX_WAITING_BYTES {
+                    self.waiting
+                        .push((now.saturating_add(PATH_WAIT_MS), queued));
+                    self.waiting_bytes = bytes;
+                    self.sync_queue_stats();
+                } else {
+                    self.stats.dropped += 1;
+                    node.record_drop(Error::Invalid("PATH_RESOURCE_LIMITED"));
+                }
+                continue;
+            }
             // 跨网映射不使用旧子网路由的地址对返回窗口。
             if node.peering_import(flow.destination).is_none() {
                 node.routing_note_egress(peer, flow.source, flow.destination, now);
@@ -1027,7 +1120,7 @@ impl Bridge {
                 }
             } else if !node.crypto.enabled() {
                 let result = node.send_mesh(peer, flow, &packet, 8, now);
-                self.note_member_send(node, result);
+                Self::note_member_send(&mut self.stats, node, result);
             } else {
                 batch.push((peer, flow, packet));
                 if batch.len() == crate::native::UDP_BATCH {
@@ -1054,22 +1147,26 @@ impl Bridge {
             let host = self.host.as_mut().expect("host mode");
             let results = host.send_cpu.submit(|| node.send_mesh_batch(batch, now))?;
             for result in results {
-                self.note_member_send(node, result);
+                Self::note_member_send(&mut self.stats, node, result);
             }
         } else {
             for (peer, flow, packet) in batch.drain(..) {
                 let result = node.send_mesh(peer, flow, &packet, 8, now);
-                self.note_member_send(node, result);
+                Self::note_member_send(&mut self.stats, node, result);
             }
         }
         Ok(())
     }
 
-    fn note_member_send(&mut self, node: &mut Node, result: Result<bee_path::manager::Selected>) {
+    fn note_member_send(
+        stats: &mut Stats,
+        node: &mut Node,
+        result: Result<bee_path::manager::Selected>,
+    ) {
         match result {
-            Ok(_) => self.stats.sent += 1,
+            Ok(_) => stats.sent += 1,
             Err(error) => {
-                self.stats.dropped += 1;
+                stats.dropped += 1;
                 if !matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
                     node.record_drop(error);
                 }

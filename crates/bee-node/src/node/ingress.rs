@@ -681,6 +681,19 @@ impl Node {
                         {
                             return Err(Error::Invalid("MANAGEMENT_ACL_DENIED"));
                         }
+                        // 地址观察期内暂不确认终点请求，让发起方在同一握手中重传。
+                        #[cfg(target_os = "linux")]
+                        if self.native_io.host_guard.is_some()
+                            && *target == self.id()
+                            && self.business_ip(*target, false, wall).is_none()
+                            && self.business_ip(*target, true, wall).is_none()
+                            && view.addresses.entries().iter().any(|entry| {
+                                entry.node == *target
+                                    && entry.phase == bee_core::ipam::Phase::Tentative
+                            })
+                        {
+                            return Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"));
+                        }
                     }
                 }
                 if matches!(

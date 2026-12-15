@@ -664,6 +664,17 @@ impl Manager {
         }
     }
 
+    /// 按调度器当前会话与冷却状态判断，不产生流绑定。
+    pub fn path_usable(&self, path: PathId, peer: NodeId, epoch: EpochId, now: u64) -> bool {
+        self.native
+            .as_ref()
+            .is_none_or(|permit| permit.check().is_ok())
+            && self
+                .paths
+                .get(&path)
+                .is_some_and(|view| self.usable(view, peer, epoch, now))
+    }
+
     /// Passive diagnostic lookup; it never chooses or changes a flow binding.
     pub fn bound_path(&self, flow: FlowKey) -> Option<PathId> {
         self.flows.get(&flow).map(|binding| binding.path)
@@ -1105,9 +1116,13 @@ mod tests {
             0,
         )
         .unwrap();
+        assert!(m.path_usable(path_id(1), PEER, EPOCH, 0));
+        assert!(!m.path_usable(path_id(1), PEER, EPOCH, 5));
         assert!(nothing_selected(&mut m, PEER, EPOCH, 10));
         assert_eq!(m.path_count(), 0);
         m.ready(view(2, TransportKind::Udp6, 1_000), 0).unwrap();
+        assert!(!m.path_usable(path_id(2), [9; 32], EPOCH, 0));
+        assert!(!m.path_usable(path_id(2), PEER, [9; 16], 0));
         assert_eq!(m.select(PEER, flow(1), EPOCH, 0).unwrap().path, path_id(2));
         // Wrong peer, wrong business epoch and a foreign NetworkID never match.
         assert!(nothing_selected(&mut m, [9; 32], EPOCH, 0));

@@ -801,6 +801,22 @@ impl Node {
             flows: s.manager.flow_count(),
         })
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mesh_path_ready(&self, peer: NodeId, now: u64) -> bool {
+        let Some(epoch) = self.session_epoch(peer) else {
+            return false;
+        };
+        self.enrollment.as_ref().is_some_and(|state| {
+            let controller = &state.controller;
+            controller.targets.get(&peer).is_some_and(|target| {
+                target
+                    .paths
+                    .iter()
+                    .any(|path| controller.manager.path_usable(path.id, peer, epoch, now))
+            })
+        })
+    }
+
     pub fn mesh_paths(&self, peer: NodeId, now: u64) -> Vec<PathId> {
         self.enrollment
             .as_ref()
