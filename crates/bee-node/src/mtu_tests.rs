@@ -1776,6 +1776,23 @@ fn ready_from_old_handshake_is_rejected_after_socket_replacement() {
         Err(Error::Invalid("HANDSHAKE_SOCKET_CHANGED"))
     ));
     assert_eq!(nodes[0].neighbor_epoch(ids[1]), Some(prior_epoch));
+
+    // 原握手不能再完成，也不能占用新监听的握手名额。
+    nodes[0].reauthenticate_local_socket(0, WALL, 2);
+    let current = nodes[0].transports.sockets[0].generation();
+    assert!(!nodes[0].session_engine.handshakes.contains_key(&handshake));
+    assert!(
+        nodes[0]
+            .session_engine
+            .handshakes
+            .values()
+            .any(|attempt| { attempt.peer == ids[1] && attempt.udp_generation == Some(current) })
+    );
+    assert!(nodes[0].pending.values().all(|p| {
+        p.udp_generation
+            .is_none_or(|generation| generation == current)
+    }));
+    assert_eq!(nodes[0].neighbor_epoch(ids[1]), Some(prior_epoch));
 }
 
 #[test]

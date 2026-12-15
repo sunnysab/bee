@@ -839,8 +839,26 @@ impl Node {
             .rebind_selected
             .retain(|(_, socket), _| *socket != index as u32);
         self.rebind_prune();
-        self.challenges
-            .retain(|_, challenge| challenge.tcp || challenge.socket != index);
+        // 旧监听上的握手无法再完成，保留它会阻止自动发现重新拨号直到半开超时。
+        let generation = self.transports.sockets[index].generation();
+        self.session_engine.handshakes.retain(|_, h| {
+            h.mode != Mode::NeighborAuth
+                || h.tcp
+                || h.socket != index
+                || h.udp_generation == Some(generation)
+        });
+        self.pending.retain(|_, p| {
+            p.packet.socket != index
+                || p.packet.tcp
+                || p.udp_generation.is_none_or(|old| old == generation)
+        });
+        self.challenges.retain(|_, challenge| {
+            if challenge.tcp || challenge.socket != index {
+                return true;
+            }
+            self.pending.remove(&challenge.message_id);
+            false
+        });
         #[cfg(feature = "connectivity-dht")]
         connectivity::discovery::forget_transport(&mut self.discovery, None, Some(index));
         let mut targets = Vec::new();
