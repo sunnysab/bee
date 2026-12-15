@@ -16,7 +16,12 @@ struct bee_dco_stats {
 	atomic64_t tx_udp_errors;
 	atomic64_t rx_packets;
 	atomic64_t rx_bytes;
-	atomic64_t rx_no_peer;
+	atomic64_t rx_unknown_label;
+	atomic64_t rx_inactive;
+	atomic64_t rx_auth_errors;
+	atomic64_t rx_replay;
+	atomic64_t relay_packets;
+	atomic64_t relay_bytes;
 	atomic64_t rx_errors;
 	atomic64_t rx_bad_source;
 };

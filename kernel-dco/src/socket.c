@@ -25,6 +25,20 @@ static struct socket __rcu *bee_socket;
 static struct bee_offload __rcu *bee_active_offload;
 static u32 bee_binding_serial;
 static bool bee_mc_loop;
+static enum bee_binding_mode bee_mode;
+
+enum bee_binding_mode bee_dco_socket_state(bool *active)
+{
+	struct bee_offload *offload;
+	enum bee_binding_mode mode;
+
+	mutex_lock(&bee_socket_lock);
+	mode = bee_mode;
+	offload = rcu_dereference_protected(bee_active_offload, lockdep_is_held(&bee_socket_lock));
+	*active = offload && bee_offload_active(offload);
+	mutex_unlock(&bee_socket_lock);
+	return mode;
+}
 
 static int bee_offload_rcv(struct sock *sk, struct sk_buff *skb)
 {
@@ -77,11 +91,13 @@ int bee_dco_udp_send(struct sk_buff *skb, __be32 addr, __be16 port)
 	udp_tunnel_xmit_skb(rt, sk, skb, fl.saddr, fl.daddr, 0,
 			    ip4_dst_hoplimit(&rt->dst), 0, fl.fl4_sport,
 			    fl.fl4_dport, false, false, 0);
+	atomic64_inc(&bee_stats.tx_udp_sent);
 	rcu_read_unlock_bh();
 	return 0;
 put_route:
 	ip_rt_put(rt);
 fail:
+	atomic64_inc(&bee_stats.tx_udp_errors);
 	rcu_read_unlock_bh();
 	kfree_skb(skb);
 	return err;
@@ -101,7 +117,7 @@ void bee_dco_data_xmit(struct sk_buff *skb)
 	if (offload) {
 		bee_endpoint_xmit(offload, skb);
 	} else {
-		if (bee_lease_expired())
+		if (rcu_access_pointer(bee_socket) && bee_lease_expired())
 			atomic64_inc(&bee_stats.tx_lease_expired);
 		else
 			atomic64_inc(&bee_stats.tx_no_route);
@@ -158,6 +174,7 @@ int bee_dco_socket_set(u32 fd, u32 serial, u32 seconds, bool endpoint)
 		bee_mc_loop = inet_test_bit(MC_LOOP, sk);
 		cfg.sk_user_data = sock;
 		bee_binding_serial = serial;
+		bee_mode = endpoint ? BEE_ENDPOINT : BEE_RELAY;
 		bee_offload_start(offload, seconds);
 		rcu_assign_pointer(bee_active_offload, offload);
 		setup_udp_tunnel_sock(sock_net(sk), sk, &cfg);
@@ -182,6 +199,7 @@ static void bee_socket_detach(struct socket *sock)
 
 	lockdep_assert_held(&bee_socket_lock);
 	bee_binding_serial = 0;
+	bee_mode = BEE_UNBOUND;
 	RCU_INIT_POINTER(bee_socket, NULL);
 	offload = rcu_replace_pointer(bee_active_offload, NULL, lockdep_is_held(&bee_socket_lock));
 	sk = sock->sk;
@@ -223,21 +241,19 @@ void bee_dco_expire_offload(void)
 
 int bee_dco_socket_control(int fd, u32 serial, u32 seconds, u32 replacement)
 {
-	struct socket *sock, *expected = NULL;
+	struct socket *sock, *expected;
 	struct bee_offload *offload;
 	int err = 0;
 
-	if (fd >= 0) {
-		expected = sockfd_lookup(fd, &err);
-		if (!expected)
-			return err;
-	}
+	expected = sockfd_lookup(fd, &err);
+	if (!expected)
+		return err;
 	mutex_lock(&bee_socket_lock);
 	sock = rcu_dereference_protected(bee_socket, lockdep_is_held(&bee_socket_lock));
 	offload = rcu_dereference_protected(bee_active_offload, lockdep_is_held(&bee_socket_lock));
-	if (serial != bee_binding_serial || (serial && expected != sock))
+	if (serial != bee_binding_serial || expected != sock)
 		err = -ESTALE;
-	else if (seconds && serial && (!offload || !bee_offload_active(offload)))
+	else if (seconds && (!offload || !bee_offload_active(offload)))
 		err = -ETIME;
 	else if (replacement) {
 		struct bee_offload *next = bee_offload_create(replacement, false, offload);
@@ -253,13 +269,10 @@ int bee_dco_socket_control(int fd, u32 serial, u32 seconds, u32 replacement)
 			bee_offload_free(offload, true);
 		}
 	} else if (seconds)
-		err = bee_lease_set(seconds, serial != 0);
-	else if (sock)
-		bee_socket_detach(sock);
+		err = bee_lease_set(seconds, true);
 	else
-		err = -ENOENT;
+		bee_socket_detach(sock);
 	mutex_unlock(&bee_socket_lock);
-	if (expected)
-		sockfd_put(expected);
+	sockfd_put(expected);
 	return err;
 }

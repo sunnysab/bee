@@ -259,20 +259,25 @@ void bee_endpoint_xmit(struct bee_offload *offload, struct sk_buff *skb)
 	const struct bee_direction *direction = offload->directions[0];
 	unsigned int len = skb->len;
 
-	if (!offload->endpoint || !bee_offload_active(offload) ||
+	if (!offload->endpoint) {
+		atomic64_inc(&bee_stats.tx_no_route);
+		kfree_skb(skb);
+		return;
+	}
+	if (!bee_offload_active(offload) ||
 	    !bee_endpoint_seal(offload->endpoint, skb, ntohs(direction->path.outgoing),
 			       ntohs(direction->path.budget)) ||
 	    !bee_hop_mac(direction, skb, true) || !bee_offload_active(offload)) {
-		atomic64_inc(&bee_stats.tx_errors);
+		if (bee_lease_expired())
+			atomic64_inc(&bee_stats.tx_lease_expired);
+		else
+			atomic64_inc(&bee_stats.tx_errors);
 		kfree_skb(skb);
 		return;
 	}
 	atomic64_inc(&bee_stats.tx_encapsulated);
 	atomic64_add(len, &bee_stats.tx_bytes);
-	if (bee_dco_udp_send(skb, direction->path.target, direction->path.target_port))
-		atomic64_inc(&bee_stats.tx_udp_errors);
-	else
-		atomic64_inc(&bee_stats.tx_udp_sent);
+	bee_dco_udp_send(skb, direction->path.target, direction->path.target_port);
 }
 
 int bee_offload_receive(struct bee_offload *offload, struct sk_buff *skb)
@@ -283,38 +288,60 @@ int bee_offload_receive(struct bee_offload *offload, struct sk_buff *skb)
 	u64 counter;
 	unsigned int len;
 	u16 label;
-	bool accepted;
+	bool active, accepted;
+	atomic64_t *reject = &bee_stats.rx_errors;
 
 	if (skb_copy_bits(skb, sizeof(struct udphdr), header, 1) ||
 	    (header[0] != 0x11 && header[0] != 0x12))
 		return 1;
-	if (!offload || skb->protocol != htons(ETH_P_IP) || skb_is_gso(skb) ||
+	if (!offload || !bee_offload_active(offload)) {
+		reject = &bee_stats.rx_inactive;
+		goto drop;
+	}
+	if (skb->protocol != htons(ETH_P_IP) || skb_is_gso(skb) ||
 	    skb->len < sizeof(struct udphdr) + BEE_HEADER + BEE_HOP_TAG ||
 	    skb_copy_bits(skb, sizeof(struct udphdr), header, sizeof(header)))
 		goto drop;
 	len = skb->len - sizeof(struct udphdr) - BEE_HOP_TAG;
 	label = bee_data_label(header, len);
 	direction = bee_find_label(offload, label);
-	if (!direction || (offload->endpoint ? (header[0] != 0x11 || !netif_running(bee_dev)) : header[1] <= 1) ||
+	if (!direction) {
+		reject = &bee_stats.rx_unknown_label;
+		goto drop;
+	}
+	if (ip_hdr(skb)->saddr != direction->path.source ||
+	    udp_hdr(skb)->source != direction->path.source_port) {
+		reject = &bee_stats.rx_bad_source;
+		goto drop;
+	}
+	if ((offload->endpoint ? (header[0] != 0x11 || !netif_running(bee_dev)) : header[1] <= 1) ||
 	    len + BEE_HOP_TAG > ntohs(direction->path.budget) ||
-	    ip_hdr(skb)->saddr != direction->path.source ||
-	    udp_hdr(skb)->source != direction->path.source_port || !bee_offload_active(offload) ||
 	    !pskb_may_pull(skb, sizeof(struct udphdr)))
 		goto drop;
 	skb_pull(skb, sizeof(struct udphdr));
 	counter = get_unaligned_be64(header + 4);
-	if (!bee_hop_mac(direction, skb, false) || skb_shared(skb) ||
-	    ((skb_cloned(skb) || skb_has_shared_frag(skb) || skb_has_frag_list(skb)) &&
-	     skb_cow_data(skb, 0, &trailer) < 0) ||
-	    (offload->endpoint && !bee_endpoint_open(offload->endpoint, skb, counter)))
+	if (!bee_hop_mac(direction, skb, false)) {
+		reject = &bee_stats.rx_auth_errors;
 		goto drop;
+	}
+	if (skb_shared(skb) ||
+	    ((skb_cloned(skb) || skb_has_shared_frag(skb) || skb_has_frag_list(skb)) &&
+	     skb_cow_data(skb, 0, &trailer) < 0))
+		goto drop;
+	if (offload->endpoint && !bee_endpoint_open(offload->endpoint, skb, counter)) {
+		reject = &bee_stats.rx_auth_errors;
+		goto drop;
+	}
 	spin_lock(&direction->lock);
-	accepted = bee_offload_active(offload) &&
+	active = bee_offload_active(offload);
+	accepted = active &&
 		bee_replay_commit(&direction->highest, direction->words, counter) &&
 		(!offload->endpoint || bee_endpoint_commit(offload->endpoint, counter));
 	spin_unlock(&direction->lock);
-	if (!accepted)
+	if (!accepted) {
+		reject = active ? &bee_stats.rx_replay : &bee_stats.rx_inactive;
 		goto drop;
+	}
 	skb_scrub_packet(skb, false);
 	skb->ip_summed = CHECKSUM_NONE;
 	skb_reset_network_header(skb);
@@ -337,9 +364,13 @@ int bee_offload_receive(struct bee_offload *offload, struct sk_buff *skb)
 	put_unaligned(direction->path.outgoing, (__be16 *)(header + 2));
 	if (skb_store_bits(skb, 0, header, sizeof(header)) || !bee_hop_mac(direction, skb, true))
 		goto drop;
-	bee_dco_udp_send(skb, direction->path.target, direction->path.target_port);
+	if (!bee_dco_udp_send(skb, direction->path.target, direction->path.target_port)) {
+		atomic64_inc(&bee_stats.relay_packets);
+		atomic64_add(len + BEE_HOP_TAG, &bee_stats.relay_bytes);
+	}
 	return 0;
 drop:
+	atomic64_inc(reject);
 	kfree_skb(skb);
 	return 0;
 }

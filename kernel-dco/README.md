@@ -71,7 +71,7 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 1. 在客体中绑定专用 IPv4 UDP socket。控制程序只为已验证来源地址、路径、方向密钥和有效期的全新路径签发授权，租约不得超过授权剩余期限。
 2. 在调用进程可写且归其所有的密钥环中创建专用 `logon` 密钥，描述以 `bee:relay:` 开头。载荷是按入向标签严格递增排列的记录，每条 166 字节，无填充。双向中继分别安装两条记录。
-3. 发送 `RELAY_SET`（15），携带 `SOCKET_FD`（21）、`LEASE_SECONDS`（22）和 `KEY_SERIAL`（30），属性均为本机字节序 `u32`。命令一次性绑定整个表并启动租约，活动期间重复绑定返回 `EBUSY`。独立的 peer、路由和 `KEY_INSTALL` 配置不授予转发权限。
+3. 发送 `RELAY_SET`（15），携带 `SOCKET_FD`（21）、`LEASE_SECONDS`（22）和 `KEY_SERIAL`（30），属性均为本机字节序 `u32`。命令一次性绑定整个表并启动租约，活动期间重复绑定返回 `EBUSY`。
 4. 加密绑定生效后，续约（`LEASE_SET`）和解绑（`SOCKET_CLEAR`，11）都必须携带原 socket 的 `SOCKET_FD` 和原授权的 `KEY_SERIAL`。只接受同一 socket 对象和序列号，旧绑定的请求返回 `ESTALE`。已过期或撤销的授权不能续约（`ETIME`），仍可显式解绑。
 5. 解绑命令停用绑定，等待网络读者退出，撤销专用密钥并清除内存。该密钥只用于一次绑定。更换路径或密钥时使用新的认证上下文；禁止用新序列号重新导入旧上下文来重置窗口。控制程序不能同时在用户态处理已交给内核的 DATA。
 
@@ -117,7 +117,27 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 租约默认关闭，`RELAY_SET` 和 `ENDPOINT_SET` 在安装成功时启动租约。`LEASE_SET` 命令号为 12，需要管理员权限；属性 `LEASE_SECONDS` 编号为 22，本机字节序 `u32`，取值为 1 至 60 秒。`LEASE_SET` 显式续约，`RELAY_REPLACE` 同步更新租约。普通配置和查询命令不延长授权。
 
-`LEASE_GET` 命令号为 13，返回属性 `LEASE_SECONDS`（22，`u32`）、`LEASE_ACTIVE`（23，`u8`）、`LEASE_REMAINING_MS`（24，`u32`）和 `LEASE_EXPIRATIONS`（25，`u64`），多字节数值均为本机字节序。过期时 active 仍为 1，剩余时间为 0。`STATE_GET` 新增 `TX_LEASE_EXPIRED` 属性（26，`u64`），统计因租约过期而丢弃的发送包。
+`LEASE_GET` 命令号为 13，返回属性 `LEASE_SECONDS`（22，`u32`）、`LEASE_ACTIVE`（23，`u8`）、`LEASE_REMAINING_MS`（24，`u32`）和 `LEASE_EXPIRATIONS`（25，`u64`），多字节数值均为本机字节序。该命令查询最近一次租约，解绑后仍可读到历史值。过期时 `LEASE_ACTIVE` 仍为 1，剩余时间为 0。续约必须带当前绑定的文件描述符和序列号，缺少任一属性返回 `EINVAL`，没有匹配的绑定返回 `ESTALE`。
+
+## Generic Netlink 绑定状态与统计
+
+`STATE_GET`（8）不带请求属性。`BINDING_MODE`（34，`u8`）取值为 0（未绑定）、1（中继）或 2（端点）。`BINDING_ACTIVE`（35，`u8`）为 1 表示当前授权有效。租约过期或密钥撤销后，模式保留到 socket 解绑，授权状态变为 0。响应不包含密钥或序列号。
+
+计数器均为本机字节序 `u64`，从模块加载开始累计，换表和解绑时保留。并发收发时各项独立读取。UDP 发送成功表示包已交给网络栈，对端交付需另行核实。
+
+| 属性及编号 | 统计口径 |
+| --- | --- |
+| `TX_PACKETS`（10） | 进入 `bee0` 发送路径的包数 |
+| `TX_ENCAPSULATED`（11）、`TX_BYTES`（14） | 端点成功封装的包数和内层 IP 字节数 |
+| `TX_NO_ROUTE`（12）、`TX_ERRORS`（13）、`TX_LEASE_EXPIRED`（26） | 无端点、授权或封装失败、租约过期导致的发送丢包 |
+| `TX_UDP_SENT`（27）、`TX_UDP_ERRORS`（28） | 端点和中继合计的 UDP 提交次数、提交前失败次数 |
+| `RELAY_PACKETS`（36）、`RELAY_BYTES`（37） | 中继成功提交的包数和 DATA 字节数，含 HopAuth，不含外层 IP 和 UDP 头 |
+| `RX_PACKETS`（17）、`RX_BYTES`（18） | 端点成功交给接收队列的内层 IP 包数和字节数 |
+| `RX_UNKNOWN_LABEL`（38）、`RX_BAD_SOURCE`（29） | 标签查找失败、来源地址或端口不符 |
+| `RX_INACTIVE`（39）、`RX_AUTH_ERRORS`（40）、`RX_REPLAY`（41） | 授权无效、HopAuth 或端点解密与内层校验失败、重放窗口拒绝 |
+| `RX_ERRORS`（20） | 其他 DATA 处理失败，包括格式、TTL、帧预算、缓冲区和接收队列错误 |
+
+控制报文不计入 DATA 统计。每个被拒绝的 DATA 包只计入一个失败类别。
 
 ## QEMU 客体内验证
 
