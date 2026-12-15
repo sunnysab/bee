@@ -44,6 +44,8 @@ dpkg-deb -e "$out"/deb/*.deb "$out/module-control"
 
 预编译时在构建环境、使用 DKMS 时在客体内准备[模块编译环境](../kernel-dco/README.md#编译)，包括目标内核构建目录（含 `CONFIG_RUST=y`、`Module.symvers`、Rust 元数据及目标描述）、匹配的 C 和 Rust 工具链、binutils 和 kmod。DKMS 使用目标内核的构建目录，生成 `kernel-dco/bee_dco.ko`，由 DKMS 安装到对应内核的 `updates/dkms/`。客体升级内核时须同步准备对应的内核头文件和工具链。预编译包则须为新内核重新打包。
 
+DKMS 配置通过 `BUILD_EXCLUSIVE_CONFIG="CONFIG_RUST"` 限制构建目标。在 DKMS 3.5.1 中，目标内核未启用该选项时，构建命令返回 77，`dkms autoinstall` 会跳过该模块。DKMS 需要能读取目标内核配置。旧版 DKMS 对该指令的支持及发行版安装钩子对退出码的处理可能不同，请查阅目标系统的手册。
+
 Arch 由 pacman 的 DKMS 和 depmod 钩子处理安装、升级与移除。Debian 的 DKMS 包在配置时调用 `/usr/lib/dkms/common.postinst` 注册并按发行版策略构建，移除或升级前通过 `dkms remove --all` 注销该版本。Debian 预编译包在配置和移除时对包名对应的内核运行 `depmod`。
 
 预编译脚本检查模块的 ELF 架构及 `vermagic` 中的内核版本。支持 x86_64 和 arm64，内核版本名须以小写字母或数字开头，其余字符可包含小写字母、数字、点、加号和连字符。比较两次构建时，固定源码、`SOURCE_DATE_EPOCH`、内核构建目录、工具链和构建参数，用 `cmp` 比较源码包、`build/kernel-dco/bee_dco.ko` 和发行包。Arch 的 `.BUILDINFO` 还记录绝对路径、打包者和已安装软件包，复现整个包须固定这些输入。遇到 Rust 元数据不兼容时，使用构建目标内核时的同发行版编译器和对应元数据，仅版本号相同不足以保证兼容。
@@ -66,7 +68,7 @@ Arch 由 pacman 的 DKMS 和 depmod 钩子处理安装、升级与移除。Debia
 | Arch | `pacman -U "$pkg"` | `pacman -R bee-dco-dkms` | `pacman -R "bee-dco-$(uname -r)"` |
 | Debian | `dpkg -i "$pkg"` | `dpkg -r bee-dco-dkms` | `dpkg -r "bee-dco-$(uname -r)"` |
 
-DKMS 包安装后用 `dkms status -m bee-dco -k "$(uname -r)"` 确认当前内核条目为 `installed`。若发行版跳过了该内核，先确认构建环境和签名配置，再用 `dkms install -m bee-dco -v 0.1.0 -k "$(uname -r)"`。两种包都要检查实际选中的模块。
+DKMS 包安装后用 `dkms status -m bee-dco -k "$(uname -r)"` 确认当前内核条目为 `installed`。若发行版跳过了该内核，先确认内核启用 `CONFIG_RUST`，再确认构建环境和签名配置，之后可用 `dkms install -m bee-dco -v 0.1.0 -k "$(uname -r)"`。不支持 Rust 的内核无法安装该模块。两种包都要检查实际选中的模块。
 
 ```bash
 set -euo pipefail
