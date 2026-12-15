@@ -3511,6 +3511,15 @@ fn authorize(
     let state = match authorized(node) {
         Ok(state) => state,
         Err(_) if method == "node.stop" && admin.local_operator => return Ok(()),
+        // 写盘期间只用已提交的权限判断能否排队，返回状态前由 tick 按新视图重新鉴权。
+        Err(_)
+            if method == "management.wait_commit"
+                && node.management_pending()
+                && !node.management_materialization_failed() =>
+        {
+            node.check_management_available().map_err(|_| UNAVAILABLE)?;
+            committed(node)?
+        }
         Err(err) => return Err(err),
     };
     if state.network() != admin.network {
@@ -3936,7 +3945,10 @@ fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {
         Ok(state) => state,
         Err(err) => return Some(failure(waiter.id.clone(), err)),
     };
-    if state.op_sequence(id).is_some()
+    // 待提交的操作可能撤销调用者权限，超时也不能从旧视图返回详情。
+    let pending = node.management_pending() && !node.management_ready();
+    if !pending
+        && state.op_sequence(id).is_some()
         && (!waiter.params.require_materialized || node.management_ready())
     {
         return Some(match op_status(node, id) {
@@ -3948,7 +3960,11 @@ fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {
         return None;
     }
     let mut response = failure(waiter.id.clone(), Error::Invalid("WAIT_TIMEOUT"));
-    response["error"]["details"] = op_status(node, id).unwrap_or(Value::Null);
+    response["error"]["details"] = if pending {
+        Value::Null
+    } else {
+        op_status(node, id).unwrap_or(Value::Null)
+    };
     Some(response)
 }
 /// 成员行。
