@@ -161,7 +161,8 @@ impl PeeringTrust {
     pub fn remote(&self) -> (NetworkId, NodeId) {
         self.remote
     }
-    pub fn initiates(&self) -> bool {
+    /// 双方同时发起时，较小的网络与节点标识保留自己的尝试。
+    pub fn prefers_initiation(&self) -> bool {
         self.local < self.remote
     }
 

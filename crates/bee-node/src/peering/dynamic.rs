@@ -932,6 +932,14 @@ impl Node {
             .expect("registered link");
         link.attempt = Some(DynamicAttempt::Noise(Box::new(attempt)));
         link.next_attempt_ms = now.saturating_add(RETRY_MS);
+        #[cfg(target_os = "linux")]
+        crate::service::output::emit_level("info", || {
+            serde_json::json!({"event":"peering_handshake_started",
+                "context":crate::management_rpc::hex(&SessionScope::Dynamic(id).bytes()),
+                "remote_network":crate::management_rpc::hex(&id.remote_network),
+                "remote_gateway":crate::management_rpc::hex(&id.remote_node),
+                "endpoint":address.to_string()})
+        });
         Ok(())
     }
 
@@ -1102,6 +1110,16 @@ impl Node {
         let subject = entry.session.grant.subject;
         let displaced = link.retiring.take();
         let mut previous = link.active.replace(*entry);
+        #[cfg(target_os = "linux")]
+        {
+            let id = link.id;
+            crate::service::output::emit_level("info", || {
+                serde_json::json!({"event":"peering_handshake_established",
+                    "context":crate::management_rpc::hex(&SessionScope::Dynamic(id).bytes()),
+                    "remote_gateway":crate::management_rpc::hex(&id.remote_node),
+                    "role":if id.local_role == Role::Member { "initiator" } else { "responder" }})
+            });
+        }
         link.last_rejection = None;
         link.rebind_pending = false;
         if renewal.is_some()
@@ -1190,6 +1208,12 @@ impl Node {
                         .then_some("PEERING_SESSION_EXPIRED"),
                 }
             }) {
+                #[cfg(target_os = "linux")]
+                crate::service::output::emit_level("warn", || {
+                    serde_json::json!({"event":"peering_handshake_failed",
+                        "context":crate::management_rpc::hex(&SessionScope::Dynamic(link.id).bytes()),
+                        "reason":reason})
+                });
                 link.last_rejection.get_or_insert(reason);
                 if let Some(DynamicAttempt::Pending(entry)) = link.attempt.take() {
                     retired.push(*entry);
@@ -2314,7 +2338,7 @@ impl DynamicPeeringEntry {
             identity: super::ForwardingIdentity::Dynamic(self.continuity),
             generation: self.generation,
             data_epoch: self.session.data.epoch,
-            expires: self.credential_expires,
+            authorized_until: self.credential_expires,
             expires_at_ms: self.expires_at_ms,
             remote: self.instance.link.remote_node,
         }
@@ -4049,7 +4073,7 @@ mod tests {
         assert_ne!(new.local_label, label);
         assert_ne!(new.session.data.epoch, session.data_epoch);
         assert_eq!(session.identity, new.forwarding().identity);
-        assert_eq!(session.expires, WALL + 200);
+        assert_eq!(session.authorized_until, WALL + 200);
         assert!(session.expires_at_ms < 201_000);
         for (i, now) in [2003, 199_999, 200_001, 201_000].into_iter().enumerate() {
             a.transmit(

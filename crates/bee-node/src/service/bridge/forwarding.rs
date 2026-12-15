@@ -106,7 +106,7 @@ impl Forwarding {
             ForwardingIdentity::Static(_) => None,
             ForwardingIdentity::Dynamic(_) => Some(DynamicLease {
                 generation: session.generation,
-                valid_until: session.expires,
+                valid_until: session.authorized_until,
                 deadline: instant
                     .checked_add(Duration::from_millis(
                         session.expires_at_ms.saturating_sub(now),
@@ -119,7 +119,7 @@ impl Forwarding {
             &policy.rules,
             Authorization {
                 wall_now: view.wall_at(Some(now)).max(wall),
-                valid_until: session.expires,
+                valid_until: session.authorized_until,
                 dynamic_lease,
                 version: policy.version,
             },

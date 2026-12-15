@@ -888,7 +888,7 @@ impl Payload {
     }
 
     pub fn decode_peering(code: u8, b: &[u8]) -> Result<Self, ControlError> {
-        if !matches!(code, 0x01 | 0x02 | 0x18 | 0x19) {
+        if !matches!(code, 0x01 | 0x02 | 0x04 | 0x05 | 0x18 | 0x19) {
             return Err(invalid("peering message type"));
         }
         Self::decode_in_scope(code, b, true)

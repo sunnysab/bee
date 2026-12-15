@@ -25,6 +25,8 @@ import_prefixes = ["10.50.0.0/24"]
 
 `local_gateway` 等于本机 NodeID 时，必须配置 `remote_authority` 和 1–8 个 `endpoints`，并建立网关会话。B 网关使用对称配置：A、B 的网络与网关互换，信任 A 的 Authority，export 为 B 网段、import 为 A 网段。
 
+两侧网关均可发起握手，同时发起时按网络和节点标识确定保留的一次尝试。会话建立后，两侧每 10 秒发送一次签名保活请求；连续 30 秒没有收到匹配当前会话的有效回应时，撤销该会话并重新握手。保活需要双方均支持此协议，10 秒间隔对部分 NAT 有效，具体连通性取决于设备和网络策略。
+
 A 网络中需要跨网通信的普通成员配置同一映射，但其 `local_gateway` 是 A 网关的 NodeID，不是自己的 NodeID；普通成员不得配置 `remote_authority` 或 `endpoints`：
 
 ```toml

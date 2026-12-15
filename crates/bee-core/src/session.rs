@@ -470,7 +470,7 @@ impl PeeringHandshake {
         id: PathId,
         wall: u64,
     ) -> Result<Self> {
-        if local.id() != trust.local().1 || is_initiator != trust.initiates() {
+        if local.id() != trust.local().1 {
             return Err(Error::Invalid("BAD_PEERING_ROLE"));
         }
         Ok(Self {

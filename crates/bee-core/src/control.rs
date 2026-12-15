@@ -118,6 +118,8 @@ impl ControlSender {
                     mode: SessionMode::Peering,
                     ..
                 } | Payload::PeeringReady { .. }
+                    | Payload::Probe { .. }
+                    | Payload::ProbeAck { .. }
             )
         {
             return Err(Error::Invalid("BAD_PEERING_CONTROL"));
