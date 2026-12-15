@@ -433,6 +433,11 @@ fn show_summarizes_observations_without_inventing_routes() {
 fn show_reports_configured_peering_role_handshake_and_rejection() {
     let control = FakeControl::new();
     let mut current = status(5_000, "direct");
+    current["bridge"]["path_wait"] = json!({
+        "pending":1,"sent":2,"total_wait_ms":1270,"max_wait_ms":900,
+        "full":4,"invalidated":3,"send_failed":1
+    });
+    current["bridge"]["path_wait_expired"] = json!(2);
     current["mesh"]["reassembly_expired"] = json!(2);
     current["mesh"]["reassembly_evicted"] = json!(3);
     current["peering"] = json!({"configured":true,"mappings":[{
@@ -456,6 +461,7 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
     assert!(
         text.contains("    peering DATA: tx_frames=13 tx_bytes=1300 rx_frames=11 rx_bytes=990")
     );
+    assert!(text.contains("path_wait: pending=1 sent=2 avg_ms=635 max_ms=900 full=4 invalidated=3 send_failed=1 expired=2"));
     assert!(text.contains("reassembly: expired=2 evicted=3"));
     assert!(text.contains(
         "peering IP: tx_packets=10 tx_fragmented_packets=3 rx_packets=9 rx_reassembled_packets=1"

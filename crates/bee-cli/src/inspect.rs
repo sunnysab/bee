@@ -951,6 +951,31 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
             number(&view.mesh, "reassembly_evicted", BAD)?,
         )?;
     }
+    for name in ["path_wait", "aggregate_queue"] {
+        let Some(queue) = view.bridge.get(name) else {
+            continue;
+        };
+        let sent = number(queue, "sent", BAD)?;
+        let total = number(queue, "total_wait_ms", BAD)?;
+        write!(
+            out,
+            "  {name}: pending={} sent={sent} avg_ms={} max_ms={} full={} invalidated={} send_failed={}",
+            number(queue, "pending", BAD)?,
+            sample(total.checked_div(sent)),
+            number(queue, "max_wait_ms", BAD)?,
+            number(queue, "full", BAD)?,
+            number(queue, "invalidated", BAD)?,
+            number(queue, "send_failed", BAD)?,
+        )?;
+        if name == "path_wait" {
+            write!(
+                out,
+                " expired={}",
+                number(&view.bridge, "path_wait_expired", BAD)?
+            )?;
+        }
+        writeln!(out)?;
+    }
     let frames_too_small = count(&view.mesh["drop_reasons"], "MTU_TOO_SMALL");
     if frames_too_small > 0 {
         writeln!(out, "  mtu: frames_too_small={frames_too_small}")?;

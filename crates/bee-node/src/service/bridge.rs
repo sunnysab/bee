@@ -57,7 +57,27 @@ fn confirm_host_routes(node: &mut Node, verified: bool, address: u64, kernel: u6
     Ok(verified)
 }
 
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, serde::Serialize)]
+pub struct QueueStats {
+    pub pending: usize,
+    pub sent: u64,
+    pub total_wait_ms: u64,
+    pub max_wait_ms: u64,
+    pub full: u64,
+    pub invalidated: u64,
+    pub send_failed: u64,
+}
+
+impl QueueStats {
+    fn sent(&mut self, queued_at: u64, now: u64) {
+        let wait = now.saturating_sub(queued_at);
+        self.sent += 1;
+        self.total_wait_ms = self.total_wait_ms.saturating_add(wait);
+        self.max_wait_ms = self.max_wait_ms.max(wait);
+    }
+}
+
+#[derive(Default, Debug, Clone, serde::Serialize)]
 pub struct Stats {
     pub reads: u64,
     pub writes: u64,
@@ -68,10 +88,14 @@ pub struct Stats {
     pub queued_retained_bytes: usize,
     pub queue_peak_bytes: usize,
     pub paced: u64,
+    pub path_wait: QueueStats,
+    pub path_wait_expired: u64,
+    pub aggregate_queue: QueueStats,
 }
 
 /// 仅保留尚未加密的本机 IP 包。
 struct Queued {
+    queued_at: u64,
     peer: NodeId,
     flow: FlowKey,
     epoch: Option<EpochId>,
@@ -97,10 +121,12 @@ impl Queued {
         epoch: Option<EpochId>,
         routing: u64,
         mut packet: Vec<u8>,
+        queued_at: u64,
     ) -> Self {
         // A read buffer or a cloned large Vec must not be charged only by its shortened length.
         packet.shrink_to_fit();
         Self {
+            queued_at,
             peer,
             flow,
             epoch,
@@ -442,7 +468,7 @@ impl WaitingSource {
 }
 
 struct Waiting {
-    deadline: u64,
+    queued_at: u64,
     peer: NodeId,
     epoch: Option<EpochId>,
     flow: FlowKey,
@@ -552,6 +578,8 @@ impl Bridge {
     }
 
     fn sync_queue_stats(&mut self) {
+        self.stats.path_wait.pending = self.waiting.len();
+        self.stats.aggregate_queue.pending = self.queue.len();
         self.stats.queued_packets = self.queue.len() + self.waiting.len();
         self.stats.queued_retained_bytes = self.queue.retained + self.waiting_bytes;
         self.stats.queue_peak_bytes = self
@@ -570,9 +598,13 @@ impl Bridge {
         epoch: Option<EpochId>,
         routing: u64,
         packet: Vec<u8>,
+        now: u64,
     ) -> bool {
-        let queued = Queued::new(peer, flow, epoch, routing, packet);
+        let queued = Queued::new(peer, flow, epoch, routing, packet, now);
         let queued_ok = self.queue.push(queued);
+        if !queued_ok {
+            self.stats.aggregate_queue.full += 1;
+        }
         self.sync_queue_stats();
         queued_ok
     }
@@ -599,6 +631,7 @@ impl Bridge {
             })
         });
         if removed > 0 {
+            self.stats.aggregate_queue.invalidated += removed as u64;
             self.stats.dropped += removed as u64;
             self.sync_queue_stats();
         }
@@ -619,6 +652,7 @@ impl Bridge {
                 own: node.id(),
             });
             if !live {
+                self.stats.aggregate_queue.invalidated += 1;
                 self.stats.dropped += 1;
                 self.sync_queue_stats();
                 continue;
@@ -626,6 +660,7 @@ impl Bridge {
             match node.send_mesh(queued.peer, queued.flow, &queued.packet, 8, now) {
                 Ok(_) => {
                     self.stats.sent += 1;
+                    self.stats.aggregate_queue.sent(queued.queued_at, now);
                     // A retained packet may leave long after it was queued; the return window
                     // starts at the actual send, not at the earlier enqueue.
                     node.routing_note_egress(
@@ -642,6 +677,7 @@ impl Bridge {
                     break;
                 }
                 Err(error) => {
+                    self.stats.aggregate_queue.send_failed += 1;
                     self.stats.dropped += 1;
                     if !matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
                         node.record_drop(error);
@@ -915,6 +951,8 @@ impl Bridge {
     }
 
     fn discard_queue(&mut self) {
+        self.stats.aggregate_queue.invalidated += self.queue.len() as u64;
+        self.stats.path_wait.invalidated += self.waiting.len() as u64;
         self.stats.dropped += (self.queue.len() + self.waiting.len()) as u64;
         self.waiting.clear();
         self.waiting_bytes = 0;
@@ -988,10 +1026,11 @@ impl Bridge {
         packet.shrink_to_fit();
         let bytes = self.waiting_bytes + packet.capacity();
         if self.waiting.len() >= MAX_WAITING_PACKETS || bytes > MAX_WAITING_BYTES {
+            self.stats.path_wait.full += 1;
             return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
         }
         self.waiting.push_back(Waiting {
-            deadline: now.saturating_add(PATH_WAIT_MS),
+            queued_at: now,
             peer,
             epoch: node.session_epoch(peer),
             flow,
@@ -1036,7 +1075,8 @@ impl Bridge {
                 }
                 WaitingSource::Peering(_) => addresses.get(&flow.destination) == Some(&peer),
             };
-            if now >= queued.deadline
+            let expired = now.saturating_sub(queued.queued_at) >= PATH_WAIT_MS;
+            if expired
                 || queued.routing != node.routing_version()
                 || queued.epoch.is_some() && queued.epoch != epoch
                 || !target_matches
@@ -1044,6 +1084,11 @@ impl Bridge {
                 || node.is_aggregate_flow(flow)
                 || node.check_management_access(peer, true, Some(now)).is_err()
             {
+                if expired {
+                    self.stats.path_wait_expired += 1;
+                } else {
+                    self.stats.path_wait.invalidated += 1;
+                }
                 self.stats.dropped += 1;
                 self.waiting_bytes -= capacity;
                 continue;
@@ -1054,21 +1099,30 @@ impl Bridge {
                 continue;
             }
             self.waiting_bytes -= capacity;
-            match queued.source {
+            let sent = match queued.source {
                 WaitingSource::Tun(packet) => {
                     let result = node.send_mesh(peer, flow, &packet, 8, now);
                     if result.is_ok() && node.peering_import(flow.destination).is_none() {
                         node.routing_note_egress(peer, flow.source, flow.destination, now);
                     }
+                    let sent = result.is_ok();
                     Self::note_member_send(&mut self.stats, node, result);
+                    sent
                 }
                 WaitingSource::Peering(received) => {
                     // 原始报文重新校验会话、地址和当前防火墙规则，成功发送后才登记连接。
-                    if let Err(error) = self.remote_peering(node, *received, addresses, clock) {
-                        self.stats.dropped += 1;
-                        node.record_drop(error);
-                    }
+                    self.remote_peering(node, *received, addresses, clock)
+                        .map_err(|error| {
+                            self.stats.dropped += 1;
+                            node.record_drop(error);
+                        })
+                        .is_ok()
                 }
+            };
+            if sent {
+                self.stats.path_wait.sent(queued.queued_at, now);
+            } else {
+                self.stats.path_wait.send_failed += 1;
             }
         }
         self.sync_queue_stats();
@@ -1159,7 +1213,7 @@ impl Bridge {
                 // Never let a later packet of a queued flow overtake its retained head.
                 if self.queue.has_flow(flow) {
                     let epoch = node.session_epoch(peer);
-                    if !self.enqueue(peer, flow, epoch, node.routing_version(), packet) {
+                    if !self.enqueue(peer, flow, epoch, node.routing_version(), packet, now) {
                         self.stats.dropped += 1;
                         node.record_drop(Error::Invalid("AGGREGATE_QUEUE_FULL"));
                     }
@@ -1170,7 +1224,7 @@ impl Bridge {
                     Err(error) if Self::is_pacing(&error) => {
                         self.stats.paced += 1;
                         let epoch = node.session_epoch(peer);
-                        if !self.enqueue(peer, flow, epoch, node.routing_version(), packet) {
+                        if !self.enqueue(peer, flow, epoch, node.routing_version(), packet, now) {
                             self.stats.dropped += 1;
                             node.record_drop(Error::Invalid("AGGREGATE_QUEUE_FULL"));
                         }
@@ -1962,6 +2016,7 @@ mod tests {
             Some([2; 16]),
             4,
             packet,
+            0,
         )
     }
     #[test]
@@ -2012,6 +2067,7 @@ mod tests {
             flow: tcp_flow(&self::packet()).unwrap(),
             epoch: Some([2; 16]),
             routing: 4,
+            queued_at: 0,
             packet,
         };
         assert!(queue.push(queued));
@@ -2025,6 +2081,7 @@ mod tests {
             flow: tcp_flow(&self::packet()).unwrap(),
             epoch: Some([2; 16]),
             routing: 4,
+            queued_at: 0,
             packet: second,
         }));
         assert_eq!(queue.len(), 1);
@@ -2057,6 +2114,7 @@ mod tests {
             Some([9; 16]),
             4,
             packet(),
+            0,
         );
         let local = &[local, "fd42:6::1".parse().unwrap()];
         let facts = |epoch: Option<EpochId>,
@@ -2093,6 +2151,7 @@ mod tests {
             Some([9; 16]),
             4,
             packet(),
+            0,
         )));
         assert_eq!(
             queue.discard_stale(|queued| {
@@ -2115,6 +2174,7 @@ mod tests {
             Some([9; 16]),
             4,
             packet(),
+            0,
         )));
         assert_eq!(
             queue.discard_stale(|queued| {
