@@ -39,21 +39,47 @@ bee identity show /absolute/device/identity
 
 ### Windows 用户态成员
 
-在 Windows MSVC 上用 `cargo build --locked -p bee-cli` 构建 `bee.exe`。成员状态使用本地 NTFS 和受保护的 DACL。用 `identity create` 创建成员目录和身份，向 Linux 管理员提供输出的 `public`，再导入管理员签发的包。包目录及其中的文件都必须是受保护对象：关闭权限继承，仅向设备账号、SYSTEM 和本机管理员授予访问权限，并显式设置 `OWNER RIGHTS`，防止属主通过隐式权限重新授权。普通复制和解压不一定保留这些权限。
+在 Windows MSVC 上用 `cargo build --locked -p bee-cli` 构建 `bee.exe`。以下示例使用 Windows PowerShell 5.1 和本地 NTFS。首次入网时，让 Bee 在当前账号的 `LOCALAPPDATA` 下创建专用目录。已有身份请用 `identity show` 读取公钥，保留原身份和状态。
 
 ```powershell
 $bee = '.\target\debug\bee.exe'
 $device = "$env:LOCALAPPDATA\BeeMember"
-$package = "$env:LOCALAPPDATA\BeePackage"
 $identity = & $bee identity create "$device\identity" | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw '身份创建失败' }
 $identity.public
-# 获得对应成员包并将受保护的文件放入 $package 后执行：
-& $bee member join --package $package $device
 ```
 
-在第一个终端运行 `bee.exe member run --mode userspace <device>\member.toml`。在另一个终端使用同一账号指定配置中的 `control_socket` 查询状态和停止：
+只把 `public` 交给 Linux 管理员。通过可信渠道取得对应的离线成员包，独立核对网络和 Authority。将 `$source` 指向仅可信账号可访问的已解包目录。普通复制或解压可能丢失受保护的 DACL。以下命令复用 Bee 创建的目录和身份文件的访问权限，在创建目标时设置 `OWNER RIGHTS`，不会复制私钥或覆盖已有文件。
 
 ```powershell
+$source = "$env:LOCALAPPDATA\BeeIncoming"
+$ErrorActionPreference = 'Stop'
+$package = Join-Path $device 'package'
+if (Test-Path -LiteralPath $package) { throw '目标包目录已存在' }
+$dirAcl = [IO.Directory]::GetAccessControl($device)
+$fileAcl = [IO.File]::GetAccessControl("$device\identity")
+[IO.Directory]::CreateDirectory($package, $dirAcl) | Out-Null
+foreach ($name in 'invite.tckt','member.tckt','governance.snap','network.toml','member.toml.template') {
+    $inputFile = [IO.File]::OpenRead((Join-Path $source $name))
+    try {
+        $outputFile = [IO.FileStream]::new(
+            (Join-Path $package $name), [IO.FileMode]::CreateNew,
+            [Security.AccessControl.FileSystemRights]::Write, [IO.FileShare]::None,
+            4096, [IO.FileOptions]::None, $fileAcl)
+        try { $inputFile.CopyTo($outputFile) } finally { $outputFile.Dispose() }
+    } finally { $inputFile.Dispose() }
+}
+& $bee member join --package $package $device
+if ($LASTEXITCODE -ne 0) { throw '成员包导入失败' }
+```
+
+输出 `joined` 后，核对 `network` 和 `node`。如果出现 `unsafe protected object`，检查整个路径的权限和重解析点。即使新目录的权限正确，`TEMP` 等上级目录也可能不满足要求。详见[Windows 成员库](development.md#windows-成员库)。
+
+在当前终端执行 `& $bee member run --mode userspace "$device\member.toml"`。在另一个终端使用同一账号，从仓库根目录查询状态和停止成员。
+
+```powershell
+$bee = '.\target\debug\bee.exe'
+$identity = & $bee identity show "$env:LOCALAPPDATA\BeeMember\identity" | ConvertFrom-Json
 $pipe = "\\.\pipe\bee-member-$($identity.node)"
 & $bee member status --socket $pipe --json
 & $bee member stop --socket $pipe
