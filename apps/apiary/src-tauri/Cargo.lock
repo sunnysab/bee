@@ -167,6 +167,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -401,6 +410,7 @@ name = "bee-cli"
 version = "0.1.0"
 dependencies = [
  "bee-core",
+ "bee-local-config",
  "bee-node",
  "clap",
  "libc",
@@ -416,6 +426,7 @@ name = "bee-core"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "bee-dataplane",
  "bee-wire",
  "blake3",
  "chacha20poly1305",
@@ -424,11 +435,16 @@ dependencies = [
  "getrandom 0.4.3",
  "hkdf",
  "hmac",
+ "libc",
  "sha2",
  "snow",
  "thiserror 2.0.21",
  "zeroize",
 ]
+
+[[package]]
+name = "bee-dataplane"
+version = "0.1.0"
 
 [[package]]
 name = "bee-interface"
@@ -438,6 +454,7 @@ dependencies = [
  "netlink-packet-route",
  "rtnetlink",
  "tokio",
+ "windows",
 ]
 
 [[package]]
@@ -449,12 +466,14 @@ dependencies = [
  "serde",
  "serde_json",
  "toml_edit",
+ "windows",
 ]
 
 [[package]]
 name = "bee-node"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "base64 0.23.1",
  "bee-core",
  "bee-interface",
@@ -464,6 +483,7 @@ dependencies = [
  "hmac",
  "jni",
  "libc",
+ "netlink-sys",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -471,6 +491,7 @@ dependencies = [
  "tokio",
  "toml_edit",
  "tun-rs",
+ "windows",
 ]
 
 [[package]]
@@ -483,6 +504,9 @@ dependencies = [
 [[package]]
 name = "bee-wire"
 version = "0.1.0"
+dependencies = [
+ "bee-dataplane",
+]
 
 [[package]]
 name = "bit-set"

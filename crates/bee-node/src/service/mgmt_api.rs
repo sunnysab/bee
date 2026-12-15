@@ -40,7 +40,7 @@ const STREAM_MS: u64 = 60_000;
 /// 落后超过这个 seq 数就无法连续发放，订阅方从新 head 重连。
 const STREAM_LAG: u64 = 8;
 /// owner 同时只保留这么多等待下一条提交的 oneshot，与连接配额一致。
-pub(super) const MAX_STREAMS: usize = 2;
+use super::control::MAX_STREAMS;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,9 +187,7 @@ fn valid_request_key(key: &str) -> bool {
     (16..=128).contains(&key.len()) && key.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
 }
 
-pub(super) fn error(id: Value, code: &'static str, message: &'static str) -> Value {
-    json!({"v":1,"id":id,"error":{"code":code,"message":message,"retryable":matches!(code,"RESOURCE_EXHAUSTED"|"RATE_LIMITED"|"WAIT_TIMEOUT"|"CURSOR_EXPIRED"|"STALE_VERSION"|"MANAGEMENT_UNAVAILABLE"|"MISSING_DEPENDENCY")}})
-}
+pub(super) use super::control::error;
 fn result(id: Value, value: Value) -> Value {
     json!({"v":1,"id":id,"result":value})
 }
@@ -493,18 +491,7 @@ pub(super) fn warn_observation(observed: Result<bool>) {
     }
 }
 
-/// 订阅连接的内部动作。`number` 是连接层分配的进程内编号，只用来关联同一条连接的
-/// 首帧与逐帧拉取；它不写入任何响应，所以不是公开的续订 ID。
-pub(super) enum Subscription {
-    /// 登记位置并立即发首帧。`alive` 是连接生命周期守卫的发送端：连接从任一出口离开时
-    /// 接收端随之丢弃，owner 据此清理这条位置和它可能持有的 oneshot。
-    Open {
-        number: u64,
-        alive: tokio::sync::oneshot::Sender<()>,
-    },
-    /// 上一帧已写完，等下一帧。`epoch`、`seq` 只取自该连接已收到的 owner 响应。
-    Next { number: u64, epoch: u64, seq: u64 },
-}
+use super::control::Subscription;
 
 /// `events.subscribe` 只接受固定事件名：未知字段与未知事件都在反序列化时拒绝。
 #[derive(Deserialize)]
@@ -2465,6 +2452,9 @@ impl Dispatcher {
                 // frozen plane, and it is reachable from the member socket.
                 Ok(
                     json!({"node_id":hex(&node.id()),"network_id":hex(&node.trust.network),"alias":node.alias,"ready":true,"peers":super::runtime::peer_status(node,now),
+                    "kernel_relay":{"enabled":node.kernel_relay_selected(),"active":node.kernel_relay_active()},
+                    "kernel_endpoint":{"enabled":!node.kernel_endpoints.is_empty(),"active":node.kernel_endpoint_epochs().next().is_some()},
+                    "kernel_dataplane":node.kernel_statistics(),
                     "management_ready":node.management_ready(),"address_forwarding_ready":node.managed_business_ready(),"kernel_route_version":node.kernel_route_version(),"business_materialized":node.kernel_route_version().is_some(),
                     "management":management_status(node),"peering":super::runtime::peering_status(node,wall,now),
                     "head":node.management_state().map(head_ref),"node_ipv4":node.business_ip(node.id(),false,wall),"node_ipv6":node.business_ip(node.id(),true,wall),

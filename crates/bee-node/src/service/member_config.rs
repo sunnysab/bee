@@ -1593,18 +1593,34 @@ pub(super) fn hot_options(
             .enrollment
             .as_ref()
             .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
-        Some(bootstraps(
+        let pins = bootstraps(
             &cfg,
             node.trust.network,
             node.id(),
             &enrollment.roots,
             &binds,
             wall,
-        )?)
+            node.dedicated_relay().then_some(node.limits.neighbors),
+        )?;
+        if !node.kernel_endpoints.is_empty() && !compatible_endpoint_pins(&pins, &binds) {
+            return Err(diagnostic("DCO_INCOMPATIBLE_CONFIG", "$.bootstraps"));
+        }
+        Some(pins)
     } else {
         None
     };
     Ok((acl, connectivity, pins))
+}
+
+fn compatible_endpoint_pins(pins: &Bootstraps, binds: &[SocketAddr]) -> bool {
+    let [local] = binds else {
+        return false;
+    };
+    pins.iter().any(|(ticket, _)| ticket.claims.data)
+        && pins.iter().all(|(ticket, endpoints)| {
+            (ticket.claims.data || ticket.claims.relay)
+                && crate::dco::compatible_neighbor(*local, endpoints)
+        })
 }
 
 fn bootstraps(
@@ -1614,11 +1630,13 @@ fn bootstraps(
     roots: &[[u8; 32]],
     binds: &[SocketAddr],
     wall: u64,
+    relay_limit: Option<usize>,
 ) -> Result<Bootstraps> {
     let mut bootstraps = Vec::new();
     let mut bootstrap_ids = BTreeSet::new();
     let mut lab_endpoints = BTreeSet::new();
-    for bootstrap in cfg.child("bootstraps").array(0..=4)? {
+    let range = relay_limit.map_or(0..=4, |limit| 2..=limit);
+    for bootstrap in cfg.child("bootstraps").array(range)? {
         bootstrap.keys(&["ticket_file", "endpoints"])?;
         let ticket_file = bootstrap.child("ticket_file");
         let ticket = ticket_file.ticket()?;
@@ -1638,6 +1656,11 @@ fn bootstraps(
                 return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
             }
             endpoints.push(address);
+        }
+        if relay_limit.is_some()
+            && !matches!(binds, [local] if crate::dco::compatible_neighbor(*local, &endpoints))
+        {
+            return Err(bootstrap.error("DCO_INCOMPATIBLE_CONFIG"));
         }
         ticket.verify(network, roots, wall)?;
         let peer = node_id(&ticket.claims.subject);
@@ -1696,6 +1719,8 @@ pub(super) struct Config {
     pub statistics_mode: &'static str,
     pub statistics_endpoint: Option<String>,
     pub path_mode: ScheduleMode,
+    pub relay_backend: Option<crate::dco::RelayBackend>,
+    pub kernel_endpoint: bool,
     pub aggregate: Option<AggregateConfig>,
     pub exposure_enabled: bool,
     pub management: crate::management::Config,
@@ -1768,6 +1793,8 @@ impl Config {
             "tcp",
             "connectivity",
             "path_mode",
+            "kernel_relay",
+            "kernel_endpoint",
             "aggregate",
             "management",
             "statistics",
@@ -2010,7 +2037,55 @@ impl Config {
             dht_seeds_path(&dht)?;
         }
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
-        let bootstraps = bootstraps(&cfg, network, local, &roots, &binds, initial)?;
+        let relay_backend = cfg
+            .optional("kernel_relay")
+            .map(|field| field.flag())
+            .transpose()?
+            .filter(|enabled| *enabled || (ticket.claims.relay && !ticket.claims.data))
+            .map(crate::dco::RelayBackend::from_kernel);
+        let bootstraps = bootstraps(
+            &cfg,
+            network,
+            local,
+            &roots,
+            &binds,
+            initial,
+            relay_backend.map(|_| limits.neighbors),
+        )?;
+        let kernel_endpoint = cfg
+            .optional("kernel_endpoint")
+            .map(|field| field.flag())
+            .transpose()?
+            .unwrap_or(false);
+        if (relay_backend.is_some() || kernel_endpoint)
+            && (mode != runtime::Mode::Userspace
+                || native
+                || (relay_backend.is_some() && (!ticket.claims.relay || ticket.claims.data))
+                || (kernel_endpoint
+                    && (ticket.claims.relay
+                        || !ticket.claims.data
+                        || !compatible_endpoint_pins(&bootstraps, &binds)
+                        || !packet_acl.is_empty()))
+                || binds.len() != 1
+                || tcp.is_some()
+                || routing.is_some()
+                || path_mode != ScheduleMode::Failover
+                || [
+                    "connectivity",
+                    "peering",
+                    "peering_dynamic",
+                    "peering_grants",
+                ]
+                .iter()
+                .any(|field| value.get(field).is_some()))
+        {
+            let field = if kernel_endpoint {
+                "$.kernel_endpoint"
+            } else {
+                "$.kernel_relay"
+            };
+            return Err(diagnostic("DCO_INCOMPATIBLE_CONFIG", field));
+        }
         let peering = cfg
             .optional("peering")
             .map(|field| {
@@ -2122,6 +2197,8 @@ impl Config {
             statistics_mode,
             statistics_endpoint,
             path_mode,
+            relay_backend,
+            kernel_endpoint,
             aggregate,
             exposure_enabled,
             management,
@@ -2692,6 +2769,7 @@ mod tests {
         .enumerate()
         .map(|(index, (name, ips))| bee_interface::InterfaceInfo {
             name: name.to_owned(),
+            stable_id: None,
             index: index as u32 + 1,
             mtu: Some(1500),
             kind: bee_interface::InterfaceKind::Wired,

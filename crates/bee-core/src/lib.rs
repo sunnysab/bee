@@ -35,6 +35,24 @@ pub type EpochId = [u8; 16];
 pub use peering::{PeerContextId, SessionScope};
 pub type Result<T> = std::result::Result<T, Error>;
 
+fn sync_directory(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Windows 的目录句柄需要备份语义和写权限才能调用 FlushFileBuffers。
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+            .sync_all()
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path)?.sync_all()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0}")]

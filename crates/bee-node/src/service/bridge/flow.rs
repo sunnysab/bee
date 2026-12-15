@@ -5,6 +5,7 @@ use bee_core::{
 };
 use bee_path::manager::FlowKey;
 
+#[cfg(target_os = "linux")]
 pub fn tcp_flow(packet: &[u8]) -> Result<FlowKey> {
     let packet = PacketView::parse(packet)?;
     Ok(flow_key(packet, packet.tun_tcp()?))

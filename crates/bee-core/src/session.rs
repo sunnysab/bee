@@ -25,6 +25,9 @@ use std::sync::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "linux")]
+pub mod dco;
+
 pub const REKEY_PACKETS: u64 = 1 << 32;
 pub const REKEY_SECS: u64 = 3600;
 pub const WINDOW: u64 = 4096;
@@ -70,7 +73,6 @@ pub fn epoch_context(hash: &[u8]) -> EpochId {
         .try_into()
         .expect("fixed size")
 }
-const DATA_AAD_DOMAIN: &[u8] = b"mesh-data-v1\0";
 
 #[derive(Clone, Copy)]
 struct DataAad {
@@ -82,23 +84,15 @@ struct DataAad {
 }
 
 impl DataAad {
-    fn encode(&self, prefix: u8, direction: u8) -> [u8; DATA_AAD_DOMAIN.len() + 114] {
-        let mut out = [0; DATA_AAD_DOMAIN.len() + 114];
-        let mut tail = &mut out[..];
-        for field in [
-            DATA_AAD_DOMAIN,
-            &[prefix],
+    fn encode(&self, prefix: u8, direction: u8) -> [u8; bee_dataplane::AAD_LEN] {
+        bee_dataplane::data_aad(
+            prefix,
             &self.scope.bytes(),
             &self.initiator,
             &self.responder,
-            &[direction],
+            direction,
             &self.epoch,
-        ] {
-            let (head, rest) = tail.split_at_mut(field.len());
-            head.copy_from_slice(field);
-            tail = rest;
-        }
-        out
+        )
     }
 }
 fn nonce(counter: u64) -> Nonce {
@@ -410,6 +404,13 @@ impl Handshake {
         } else {
             (reverse, forward)
         };
+        #[cfg(target_os = "linux")]
+        let (send, receive) = {
+            let (mut send, mut receive) = (send, receive);
+            send.authorization = Some(self.authorization(true));
+            receive.authorization = Some(self.authorization(false));
+            (send, receive)
+        };
         Ok(NeighborSession {
             hash,
             send: Arc::new(send),
@@ -436,6 +437,8 @@ impl Handshake {
             (r_key, i_key)
         };
         Session {
+            #[cfg(target_os = "linux")]
+            authorization: self.authorization(true),
             epoch,
             hash,
             send: Arc::new(send),
@@ -797,6 +800,8 @@ pub struct NeighborSession {
 }
 
 pub struct Session {
+    #[cfg(target_os = "linux")]
+    authorization: dco::Authorization,
     pub epoch: EpochId,
     pub hash: [u8; 32],
     send: Arc<Zeroizing<[u8; 32]>>,
@@ -877,7 +882,7 @@ pub struct OpenFrame {
     generation: u32,
     hop: Arc<HopKey>,
     recv: Arc<Zeroizing<[u8; 32]>>,
-    aad: [u8; DATA_AAD_DOMAIN.len() + 114],
+    aad: [u8; bee_dataplane::AAD_LEN],
     counter: u64,
 }
 
@@ -1178,7 +1183,9 @@ impl Session {
                 &self.aad.encode(frame[0], 1 - self.aad.send_direction),
             )?,
         };
-        self.replay.commit(header.counter);
+        if !self.replay.commit(header.counter) {
+            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
+        }
         if fragment {
             return Ok(E2ePayload::Fragment(AuthenticatedFragment::decode(
                 &plaintext,

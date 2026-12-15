@@ -7,7 +7,7 @@
 #include "netlink.h"
 #include "lease.h"
 
-static struct net_device *bee_dev;
+struct net_device *bee_dev;
 
 static int __init bee_dco_init(void)
 {
@@ -38,8 +38,6 @@ static void __exit bee_dco_exit(void)
 {
 	genl_unregister_family(&bee_dco_family);
 	bee_lease_stop();
-	bee_dco_config_free();
-	rcu_barrier();
 	unregister_netdev(bee_dev);
 	free_netdev(bee_dev);
 }

@@ -193,11 +193,13 @@ bee admin ipam addresses --admin-key "$ADMIN" --json
 
 ### Bench
 
-两个方法都需 `admin_local_operator` 和全网 `MANAGE_PEERING`。
+两个方法都需 `admin_local_operator` 和全网 `MANAGE_PEERING`。测速在已验证的成员路径上发送有限诊断负载，不经内核 TUN。受管成员在收发时分别校验双方的有效成员资格、双向节点数据 ACL 和同一地址族的已确认成员地址。地址未确认时报 `BENCH_ADDRESS_UNCONFIRMED`。测速帧没有内层 IP 头；任一端启用了本地 IP 包过滤规则或有效的治理 IP 包过滤规则，该端拒绝测速（`BENCH_MANAGED_IP_POLICY_REQUIRED`）。
+
+Windows 用户态成员可通过普通控制管道运行 `bee member bench --socket <PIPE> --channel udp4 --json <NODE_ID|IP>`。`<PIPE>` 使用成员配置中的 `control_socket`。待两端成员地址和路径准备就绪后再提交测速。
 
 | 方法 | 参数及结果 |
 | --- | --- |
-| `node.bench_start` | `{target,channel?}`，需 key。`target` 是 32 字节 NodeID 或规范字面量 IP（经本机桥接解析为成员）；`channel` 可选 `udp4`、`udp6`、`tcp4`、`tcp6`，缺省选当前可用路径。已启动时返回 `{run_id,state:"started"}`；当前受管节点会拒绝启动（`BENCH_MANAGED_IP_POLICY_REQUIRED`）。CLI：`bee admin bench start TARGET`。 |
+| `node.bench_start` | `{target,channel?}`，需 key。`target` 是 32 字节 NodeID 或规范字面量 IP（经本机桥接解析为成员）；`channel` 可选 `udp4`、`udp6`、`tcp4`、`tcp6`，缺省选当前可用路径。已启动时返回 `{run_id,state:"started"}`。CLI：`bee admin bench start TARGET`。 |
 | `node.bench_status` | `{run_id}`，4 字节非零小写十六进制；无 key。返回本机保留的 run 的 `{run_id,state,measurements}`，状态为 `running`、`completed` 或 `failed`；各路径只报告实际获得的发送、RTT、接收等指标。CLI：`bee admin bench status RUN_ID`。 |
 
 ### 票据
@@ -274,7 +276,7 @@ bee admin ipam addresses --admin-key "$ADMIN" --json
 | `config.reload` | `{base_generation,patch,durable?}`，需幂等 key | 默认更新运行期；`durable: true` 请求持久写入 |
 | `config.reload_status` | `{reload_id}` | 查询此次重载与后端激活状态 |
 
-这四项都需 `admin_local_operator` 和全网 `MANAGE_PEERING`；读配置、读重载状态或修改 `packet_acl` 还需全网 `MANAGE_ACL`。`base_generation` 为规范十进制字符串。patch 仅接受 `bootstraps`、`packet_acl`、`connectivity.stun`、`connectivity.mapping`、`connectivity.dht`（仅 `mode` / `bootstrap`）及 `connectivity.seeds`（受保护种子文件或该文件中的子集）；其余字段为 `RESTART_REQUIRED`。保留 pin 时更改其票据/端点或替换超出暂态容量时也需要重启。`base_generation` 和持久源文件均做 CAS，外部编辑不会被自动应用。
+这四项都需 `admin_local_operator` 和全网 `MANAGE_PEERING`；读配置、读重载状态或修改 `packet_acl` 还需全网 `MANAGE_ACL`。`base_generation` 为规范十进制字符串。patch 接受专用中继的 `kernel_relay`、`bootstraps`、`packet_acl`、`path_policy`、`connectivity.stun`、`connectivity.mapping`、`connectivity.dht`（仅 `mode` / `bootstrap`）及 `connectivity.seeds`（受保护种子文件或该文件中的子集）；其余字段为 `RESTART_REQUIRED`。保留 pin 时更改其票据/端点或替换超出暂态容量时也需要重启。`base_generation` 和持久源文件均做 CAS，外部编辑不会被自动应用。
 
 写文件和同步在后台执行。`applying` 时声明可能仍是旧配置；返回顶层 `durable` 只说明该 patch 文件写入并确认目录同步，`effective.durable` 才表示整份有效配置与磁盘一致并已经激活。临时 overlay 不随别的持久 patch 写入文件。目录同步或后端激活失败时文件可能已变更；对照 `config.reload_status` 与实际文件再修正，重启会读盘。后端失败不自动恢复旧允许或重试，`degraded` 可能来自其他尚未恢复的组件。
 

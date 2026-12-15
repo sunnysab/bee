@@ -101,7 +101,7 @@ impl Node {
                     .check_policy_family(peer, address.is_ipv6())?;
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         self.check_member_lease(peer, now, mode == Mode::EndToEnd)?;
         self.session_engine
             .check_begin_capacity(mode, &self.peering.member_limits(&self.limits))?;
@@ -171,7 +171,7 @@ impl Node {
         }
         self.session_engine
             .check_neighbor_busy(peer, mode, target.tcp)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let ticket = if mode == Mode::NeighborAuth {
             self.enrollment
                 .as_ref()
@@ -180,7 +180,7 @@ impl Node {
         } else {
             None
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let ticket: Option<Vec<u8>> = None;
         let (id, mut half_open, payload) = SessionEngine::begin_signal(
             &self.identity,
@@ -299,7 +299,15 @@ impl Node {
                 return Err(self.session_failure(failure));
             }
         };
-        if let Err(error) = self.transmit(&packet, now) {
+        #[cfg(all(test, target_os = "windows"))]
+        let sent = crate::native_io::windows_tests::fail_once(
+            self.id(),
+            crate::native_io::windows_tests::Fault::BeforeReply,
+        )
+        .and_then(|()| self.transmit(&packet, now));
+        #[cfg(not(all(test, target_os = "windows")))]
+        let sent = self.transmit(&packet, now);
+        if let Err(error) = sent {
             let message = packet.bytes[9..25].try_into().expect("signed header");
             let failure = self
                 .session_engine
@@ -372,7 +380,7 @@ impl Node {
                     }
                     return Err(error);
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 if self.enrollment.is_some() && *mode == Mode::EndToEnd {
                     // Asymmetric Gossip may expose an origin before its return route converges.
                     // Never consume Noise state when no authenticated response can leave yet.
@@ -397,9 +405,9 @@ impl Node {
                 }
                 if *step == 1 && !self.session_engine.cached_initial(e, address, now) {
                     SessionEngine::check_initial_noise(noise)?;
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", windows))]
                     let member = self.enrollment.is_some();
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(target_os = "linux", windows)))]
                     let member = false;
                     let introduction_proven = ticket.is_some()
                         && (*cookie != [0; 16]
@@ -554,6 +562,14 @@ impl Node {
                         .validated
                         .values()
                         .any(|until| *until > now);
+                #[cfg(target_os = "linux")]
+                if mode == Mode::NeighborAuth && !keep_udp_epoch && self.kernel_relay_active() {
+                    self.withdraw_relay_peer(e.origin, wall, now)?;
+                }
+                #[cfg(target_os = "linux")]
+                if !keep_udp_epoch {
+                    self.retain_kernel_endpoints(|hops| !hops.contains(&e.origin));
+                }
                 let packets = if prepared.reply().is_some() {
                     let next = if mode == Mode::NeighborAuth {
                         e.origin
@@ -671,10 +687,9 @@ impl Node {
         }
     }
 
-    /// Bench is a Linux member-session capability. Other targets and non-member
-    /// Sessions never announce it, so their READY bytes stay exactly as before.
+    /// 只有实现测速收发的成员运行时才宣告此能力。
     fn bench_announce(&self) -> bool {
-        cfg!(target_os = "linux")
+        cfg!(any(target_os = "linux", windows))
     }
 
     pub(crate) fn rotate_cookies(&mut self, now: u64) -> Result<()> {

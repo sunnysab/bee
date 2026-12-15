@@ -9,6 +9,9 @@ mod guest;
 mod help;
 #[cfg(target_os = "linux")]
 mod member;
+#[cfg(windows)]
+#[path = "member_windows.rs"]
+mod member;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]
@@ -22,7 +25,7 @@ fn bad_arguments() -> ExitCode {
     ExitCode::from(2)
 }
 #[cfg(target_os = "linux")]
-const MEMBER_SOCKET: &str = "/run/bee/home/member.sock";
+pub(crate) const MEMBER_SOCKET: &str = "/run/bee/home/member.sock";
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
     if matches!(args, [version] if version == "--version") {
@@ -60,7 +63,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     }
     let leaf = command.entry.name;
     match command.domain {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         "member" => member::dispatch(leaf, command.tail),
         #[cfg(target_os = "linux")]
         "guest" => guest::dispatch(leaf, command.tail),
@@ -70,6 +73,8 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         "network" if matches!(leaf, "add" | "refresh") => {
             network::member::dispatch(leaf, command.tail)
         }
+        #[cfg(windows)]
+        "identity" => member::identity(leaf, command.tail),
         #[cfg(target_os = "linux")]
         "identity" | "network" | "ticket" => provision::dispatch(leaf, command.tail),
         #[cfg(target_os = "linux")]
@@ -78,11 +83,17 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         "admin" => admin::dispatch(&args[1..]),
         #[cfg(any(target_os = "linux", feature = "test-harness"))]
         "tools" => tools::dispatch(leaf, command.tail),
+        #[cfg(windows)]
+        _ => {
+            eprintln!("COMMAND_UNSUPPORTED_ON_WINDOWS");
+            ExitCode::from(2)
+        }
+        #[cfg(not(windows))]
         _ => unreachable!("leaf without a command domain"),
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn result(error_prefix: &str, result: bee_core::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -93,7 +104,7 @@ fn result(error_prefix: &str, result: bee_core::Result<()>) -> ExitCode {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn json_result(error_prefix: &str, result: bee_core::Result<serde_json::Value>) -> ExitCode {
     use std::io::Write;
     match result {

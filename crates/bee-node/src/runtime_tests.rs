@@ -115,7 +115,7 @@ fn replacing_a_registered_udp_socket_retires_its_readiness() {
         })
         .unwrap();
         socket.set_nonblocking(true).unwrap();
-        node.transports.sockets[0] = socket.into();
+        node.replace_direct_socket(0, socket.into()).unwrap();
         let current = node.addresses().unwrap()[0];
         let sender = UdpSocket::bind(if current.is_ipv6() {
             "[::1]:0"

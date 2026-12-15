@@ -1,11 +1,13 @@
 //! Demand-driven Planner → existing Noise/Installer → READY Manager integration.
 use crate::{Node, ReadyTransport};
+#[cfg(target_os = "linux")]
+use bee_core::PeerContextId;
 use bee_core::path_policy::{
     CompiledPathPolicy, Effective, Origin, PathFamily, PolicyAuthority, RoutePolicy,
 };
 use bee_core::{
-    EpochId, Error, NetworkId, NodeId, PathId, PeerContextId, Result, native::NativePermit,
-    session::Mode, topology::GraphSnapshot,
+    EpochId, Error, NetworkId, NodeId, PathId, Result, native::NativePermit, session::Mode,
+    topology::GraphSnapshot,
 };
 use bee_path::{
     Phase,
@@ -78,6 +80,7 @@ pub(crate) struct State {
     targets: BTreeMap<NodeId, Target>,
     manager: Manager,
     routes: BTreeMap<NodeId, NodeId>,
+    #[cfg(target_os = "linux")]
     peering_routes: BTreeMap<PeerContextId, crate::peering::PeeringRoute>,
     next_tick: u64,
     prepared: BTreeMap<NodeId, Vec<Managed>>,
@@ -94,6 +97,7 @@ impl State {
             targets: BTreeMap::new(),
             manager,
             routes: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
             peering_routes: BTreeMap::new(),
             next_tick: 0,
             prepared: BTreeMap::new(),
@@ -108,6 +112,7 @@ pub struct Resources {
     pub flows: usize,
 }
 impl Node {
+    #[cfg(target_os = "linux")]
     fn interface_constraints(&self, mut constraints: PlanConstraints) -> PlanConstraints {
         if let Some(preference) = self.path_runtime.family_preferences.first()
             && self
@@ -122,6 +127,11 @@ impl Node {
                 crate::bind::FamilyPreference::PreferIpv6 => PathFamily::Ipv6Only,
             };
         }
+        constraints
+    }
+
+    #[cfg(windows)]
+    fn interface_constraints(&self, constraints: PlanConstraints) -> PlanConstraints {
         constraints
     }
 
@@ -205,15 +215,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        let candidate = |peer: NodeId| {
-            governed.get(&peer).copied().or_else(|| {
-                bee_core::path_policy::effective(
-                    policy.rule_for(&peer).map(|(rule, _, _)| rule),
-                    None,
-                    authority,
-                )
-            })
-        };
+        let candidate = |peer| candidate_rule(policy, authority, governed, peer);
         let mut affected: BTreeSet<_> = self
             .trust
             .members
@@ -313,6 +315,36 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         self.check_policy_activation(&policy, authority, &governed, wall, now)?;
+        #[cfg(target_os = "linux")]
+        let kernel_ipv6 = (!self.kernel_endpoints.is_empty() || self.dedicated_relay())
+            && self.transports.udp_local(0)?.is_ipv6();
+        #[cfg(target_os = "linux")]
+        self.retain_kernel_endpoints(|hops| {
+            hops.iter().enumerate().skip(1).all(|(distance, peer)| {
+                rule_allows(
+                    candidate_rule(&policy, authority, &governed, *peer),
+                    distance,
+                    kernel_ipv6,
+                )
+            })
+        });
+        #[cfg(target_os = "linux")]
+        if self.kernel_relay_active() {
+            let local = self.id();
+            self.retain_kernel_paths(wall, now, |hops| {
+                let Some(at) = hops.iter().position(|peer| *peer == local) else {
+                    return false;
+                };
+                hops.iter().enumerate().all(|(index, peer)| {
+                    index == at
+                        || rule_allows(
+                            candidate_rule(&policy, authority, &governed, *peer),
+                            at.abs_diff(index),
+                            kernel_ipv6,
+                        )
+                })
+            })?;
+        }
         // Single-owner runtime: this is the publication point. No fallible work follows it.
         self.path_runtime.local = policy;
         self.path_runtime.authority = authority;
@@ -426,13 +458,7 @@ impl Node {
             return;
         };
         for peer in peers {
-            let rule = governed.get(peer).copied().or_else(|| {
-                bee_core::path_policy::effective(
-                    policy.rule_for(peer).map(|(rule, _, _)| rule),
-                    None,
-                    authority,
-                )
-            });
+            let rule = candidate_rule(policy, authority, governed, *peer);
             let Ok(constraints) = plan_constraints(rule) else {
                 continue;
             };
@@ -584,6 +610,11 @@ impl Node {
 
     /// A changed bind declaration is reported until the owning runtime rebinds its sockets.
     pub fn set_bind_stale(&mut self, stale: bool) {
+        #[cfg(target_os = "linux")]
+        if stale {
+            self.revoke_kernel_relay();
+            self.revoke_kernel_endpoint();
+        }
         self.path_runtime.bind_stale = stale;
     }
 
@@ -732,6 +763,8 @@ impl Node {
 
     fn disconnect_mesh_active(&mut self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
         self.check_native()?;
+        #[cfg(target_os = "linux")]
+        self.disconnect_kernel_endpoint(peer, wall, now)?;
         let e = self
             .enrollment
             .as_mut()
@@ -790,9 +823,20 @@ impl Node {
         ttl: u8,
         now: u64,
     ) -> Result<Selected> {
-        self.native_operation(|node| node.send_mesh_active(peer, flow, packet, ttl, now, None))
+        self.native_operation(|node| {
+            node.send_mesh_active(
+                peer,
+                flow,
+                packet,
+                ttl,
+                now,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+        })
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn send_peering_to_member(
         &mut self,
         context: bee_core::PeerContextId,
@@ -813,7 +857,7 @@ impl Node {
         packet: &[u8],
         ttl: u8,
         now: u64,
-        peering: Option<bee_core::PeerContextId>,
+        #[cfg(target_os = "linux")] peering: Option<bee_core::PeerContextId>,
     ) -> Result<Selected> {
         let send = self.select_mesh(peer, flow, packet, now)?;
         let result = self.send_packet_active(
@@ -822,12 +866,14 @@ impl Node {
             ttl,
             Some(send.ipv6),
             now,
+            #[cfg(target_os = "linux")]
             peering,
         );
         self.finish_mesh(send, result.map(|_| ()), now)
     }
 
     /// 只有同一轮 TUN 读取的普通成员流进入批处理。控制、跨网与聚合节流在批次之间运行。
+    #[cfg(target_os = "linux")]
     pub(crate) fn send_mesh_batch(
         &mut self,
         packets: &mut Vec<(NodeId, FlowKey, Vec<u8>)>,
@@ -1176,6 +1222,7 @@ impl Node {
         }
         e.controller.next_tick = now.saturating_add(200);
         let mut graph = e.autonomy.topology.snapshot(&e.members, wall, now);
+        #[cfg(target_os = "linux")]
         let cross = e.autonomy.topology.cross_adjacency(wall, now);
         self.path_runtime.fallback_paths.retain(|path| {
             matches!(
@@ -1195,6 +1242,7 @@ impl Node {
         }
         self.project_management_graph(&mut graph, wall, now);
         self.control_routes(&graph, now);
+        #[cfg(target_os = "linux")]
         self.control_peering_routes(&graph, &cross);
         let edges: BTreeSet<_> = graph
             .links
@@ -1235,6 +1283,7 @@ impl Node {
         }
         Ok(())
     }
+    #[cfg(target_os = "linux")]
     fn control_peering_routes(
         &mut self,
         graph: &GraphSnapshot,
@@ -1865,6 +1914,21 @@ fn hard_rule(rule: Option<Effective>) -> bool {
     }
 }
 
+fn candidate_rule(
+    policy: &CompiledPathPolicy,
+    authority: PolicyAuthority,
+    governed: &BTreeMap<NodeId, Effective>,
+    peer: NodeId,
+) -> Option<Effective> {
+    governed.get(&peer).copied().or_else(|| {
+        bee_core::path_policy::effective(
+            policy.rule_for(&peer).map(|(rule, _, _)| rule),
+            None,
+            authority,
+        )
+    })
+}
+
 fn rule_allows(rule: Option<Effective>, distance: usize, ipv6: bool) -> bool {
     match rule {
         Some(Effective::Conflict) => false,
@@ -1922,10 +1986,10 @@ fn edges_present(hops: &[NodeId], edges: &BTreeSet<(NodeId, NodeId)>) -> bool {
         .all(|pair| edges.contains(&(pair[0].min(pair[1]), pair[0].max(pair[1]))))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod native_tests {
     use super::*;
     use bee_core::transport::TransportKind;

@@ -105,7 +105,7 @@ impl GrantIssuer {
                     .open(path)?;
                 file.write_all(&image)?;
                 file.sync_all()?;
-                std::fs::File::open(parent(path))?.sync_all()?;
+                crate::sync_directory(parent(path))?;
                 return Ok(issuer);
             }
             Err(e) => return Err(e.into()),
@@ -380,7 +380,7 @@ fn save(path: &Path, image: &[u8]) -> Result<()> {
         file.write_all(image)?;
         file.sync_all()?;
         std::fs::rename(&temp, path)?;
-        std::fs::File::open(directory)?.sync_all()?;
+        crate::sync_directory(directory)?;
         Ok(())
     })();
     if result.is_err() {

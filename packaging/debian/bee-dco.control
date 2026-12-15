@@ -1,0 +1,10 @@
+Package: @PACKAGE@
+Version: @VERSION@-1
+Architecture: @ARCH@
+Maintainer: Bee Mesh contributors <bee@localhost>
+Section: kernel
+Priority: optional
+Depends: kmod
+Conflicts: bee-dco-dkms
+Description: Bee Mesh kernel data plane
+ Prebuilt module for a specific Linux kernel release.

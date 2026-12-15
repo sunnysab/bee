@@ -1,12 +1,15 @@
 //! Management host plane. Only durable, complete states reach the data-path view.
+#[cfg(target_os = "linux")]
 pub mod epoch;
 mod ipam_store;
 pub(crate) mod mode;
+#[cfg(target_os = "linux")]
 pub mod peering_grants;
+#[cfg(target_os = "linux")]
 pub(crate) mod routes;
 pub mod store;
 pub(crate) mod sync;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use crate::{Bucket, ManagementView, Node};
@@ -195,6 +198,7 @@ pub(crate) struct Plane {
     ready: Arc<AtomicBool>,
     version: Arc<AtomicU64>,
     signer: Option<Identity>,
+    #[cfg(target_os = "linux")]
     grants: Option<peering_grants::PeeringGrantService>,
     sync: sync::Sync,
     sender: Option<SyncSender<Candidate>>,
@@ -207,6 +211,7 @@ pub(crate) struct Plane {
     resource_cursor: usize,
     guest_requests: std::collections::BTreeSet<bee_core::management::OpId>,
     guest_leases: Vec<ipam::GuestLease>,
+    #[cfg(target_os = "linux")]
     guest_cache: Option<(u64, u64, u64, [u8; 32])>,
     gossip_at: u64,
     claims: VecDeque<(NodeId, Claim)>,
@@ -288,11 +293,13 @@ impl Plane {
             restored = Some(next);
         }
         let addresses = Arc::new(restored.ok_or(Error::Invalid("IPAM_STATE_REQUIRED"))?);
+        #[cfg(target_os = "linux")]
         let grants = peering_grants::PeeringGrantService::open(
             &mode::normalize(&config)?.state_file,
             network,
             false,
         )?;
+        #[cfg(target_os = "linux")]
         if let Some(service) = &grants {
             service
                 .issuer
@@ -350,6 +357,7 @@ impl Plane {
             ready,
             version,
             signer,
+            #[cfg(target_os = "linux")]
             grants,
             sync: sync::Sync::new(network, config.epoch)?,
             sender: Some(sender),
@@ -362,6 +370,7 @@ impl Plane {
             resource_cursor: 0,
             guest_requests: std::collections::BTreeSet::new(),
             guest_leases: Vec::new(),
+            #[cfg(target_os = "linux")]
             guest_cache: None,
             gossip_at: 0,
             claims: VecDeque::new(),
@@ -447,8 +456,8 @@ impl Plane {
         })
     }
     // 限定为已验证的单条后继批准；混合提交、撤销和无法核对历史的视图照常暂停转发。
-    fn approval_update(&self, next: &State) -> bool {
-        let (seq, previous) = self.state.head();
+    fn approval_update(current: &State, next: &State) -> bool {
+        let (seq, previous) = current.head();
         if next.is_unavailable() || next.head().0 != seq.saturating_add(1) {
             return false;
         }
@@ -461,19 +470,17 @@ impl Plane {
         commit.previous == previous
             && a.enabled
             && a.limits == a.digest
-            && self
-                .state
-                .peering_approval(&a.import_key)
-                .is_some_and(|old| {
-                    old.approval.enabled
-                        && old.op == a.expected_op
-                        && old.approval.generation == a.generation
-                        && old.approval.version < a.version
-                })
+            && current.peering_approval(&a.import_key).is_some_and(|old| {
+                old.approval.enabled
+                    && old.op == a.expected_op
+                    && old.approval.generation == a.generation
+                    && old.approval.version < a.version
+            })
     }
 
     fn enqueue_candidate(&mut self, candidate: Candidate) -> Result<()> {
         candidate.addresses.ensure_successor(&self.addresses)?;
+        #[cfg(target_os = "linux")]
         if let Some(service) = &self.grants {
             service.issuer.occupancy().check_view(
                 candidate.configuration.as_ref().unwrap_or(&self.state),
@@ -490,7 +497,7 @@ impl Plane {
             && candidate
                 .configuration
                 .as_ref()
-                .is_some_and(|next| self.approval_update(next));
+                .is_some_and(|next| Self::approval_update(&self.state, next));
         if !self.approval_only {
             self.ready.store(false, Ordering::Release);
         }
@@ -528,6 +535,9 @@ impl Plane {
         Ok(())
     }
     fn validate_resources(&self, op: &Op, wall: u64) -> Result<()> {
+        #[cfg(windows)]
+        let _ = wall;
+        #[cfg(target_os = "linux")]
         if let Some(service) = &self.grants {
             use bee_core::management::Action;
             let occupancy = service.issuer.occupancy();
@@ -591,7 +601,7 @@ impl Plane {
     }
     fn receive(
         &mut self,
-        node: &mut Node,
+        #[cfg_attr(windows, allow(unused_variables))] node: &mut Node,
         peer: NodeId,
         bytes: &[u8],
         peers: &[NodeId],
@@ -607,9 +617,15 @@ impl Plane {
             return Err(Error::Invalid("MANAGEMENT_SYNC_CONTEXT"));
         }
         match packet.message {
+            #[cfg(windows)]
+            Message::PeeringGrantRequest(_) | Message::PeeringGrantResponse { .. } => {
+                return Err(Error::Invalid("PEERING_GRANT_SERVICE_NOT_ENABLED"));
+            }
+            #[cfg(target_os = "linux")]
             Message::PeeringGrantRequest(request) => {
                 return self.answer_grant(node, peer, request, wall, now);
             }
+            #[cfg(target_os = "linux")]
             Message::PeeringGrantResponse { request_id, grant } => {
                 return node.receive_grant(peer, request_id, &grant, wall, now);
             }
@@ -1069,6 +1085,7 @@ impl Node {
         if self.management_plane.is_some() || self.access_gate.management_view.is_some() {
             return Err(Error::Invalid("MANAGEMENT_ALREADY_ENABLED"));
         }
+        #[cfg(target_os = "linux")]
         if self.service_plane.is_some() {
             return Err(Error::Invalid("MANAGEMENT_ENABLE_REQUIRES_SERVICE_STOPPED"));
         }
@@ -1144,6 +1161,7 @@ impl Node {
         (pending, leases, claims, plane.state.head().0)
     }
 
+    #[cfg(target_os = "linux")]
     fn collect_guest_leases(
         &mut self,
         wall: u64,
@@ -1206,6 +1224,7 @@ impl Node {
         Ok(Some(leases))
     }
     /// Reserves only this cap's address resources; it never admits a Guest data session.
+    #[cfg(target_os = "linux")]
     pub fn guest_address_pair(
         &mut self,
         grant: [u8; 32],
@@ -1274,6 +1293,7 @@ impl Node {
 
     /// Queues the target Member's existing claim worker for this exact verified cap.
     /// `false` means only an address intent was accepted; read `guest.bundle` for confirmation.
+    #[cfg(target_os = "linux")]
     pub(crate) fn prepare_guest_addresses(
         &mut self,
         grant: [u8; 32],
@@ -1312,6 +1332,7 @@ impl Node {
     }
 
     /// Reads only the published, currently ACTIVE address pair for this exact capability.
+    #[cfg(target_os = "linux")]
     pub(crate) fn published_guest_address_pair(
         &self,
         grant: [u8; 32],
@@ -1341,6 +1362,7 @@ impl Node {
             Err(error) => Err(error),
         }
     }
+    #[cfg(target_os = "linux")]
     pub fn bind_guest_address_context(
         &mut self,
         context: &mut bee_core::service::channel::VerifiedGuestContext,
@@ -1364,6 +1386,7 @@ impl Node {
     /// This reads only the pair the management plane already confirmed for this exact cap, so
     /// a missing, contested or unowned family fails as pending instead of a derived or hinted
     /// address. An unmanaged Node is still a no-op.
+    #[cfg(target_os = "linux")]
     pub(crate) fn bind_staged_guest_context(
         &self,
         context: &mut bee_core::service::channel::VerifiedGuestContext,
@@ -1442,7 +1465,7 @@ impl Node {
         if self.management_plane.is_none() {
             return Err(Error::Invalid("MANAGEMENT_NOT_ENABLED"));
         }
-        #[cfg(feature = "connectivity-mapping")]
+        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
         if self
             .management_plane
             .as_ref()
@@ -1506,11 +1529,18 @@ impl Node {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn withdraw_address_forwarding(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.revoke_kernel_endpoint();
+        #[cfg(target_os = "linux")]
+        self.revoke_kernel_relay();
         if let Some(plane) = &mut self.management_plane {
             plane.routes_version = 0;
-            plane.kernel_routes = None;
+            #[cfg(target_os = "linux")]
+            {
+                plane.kernel_routes = None;
+            }
         }
         if let Some(view) = &mut self.access_gate.management_view {
             view.routes_version = 0;
@@ -1628,19 +1658,6 @@ impl Node {
             .map(|view| view.addresses.realm())
     }
 
-    pub fn authorized_config(&self) -> Result<&State> {
-        self.check_management_available()?;
-        let view = self
-            .access_gate
-            .management_view
-            .as_ref()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
-        if !view.ready.load(Ordering::Acquire) || view.state.is_unavailable() {
-            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
-        }
-        Ok(view.state.as_ref())
-    }
-
     pub fn management_ready(&self) -> bool {
         self.access_gate
             .management_view
@@ -1708,7 +1725,29 @@ impl Node {
             .collect()
     }
     fn publish_management_view(&mut self, plane: &Plane, wall: u64, now: u64) {
-        #[cfg(feature = "connectivity-mapping")]
+        let ready = (!plane.busy || (plane.approval_only && plane.ready.load(Ordering::Acquire)))
+            && !plane.has_pending_member_claims()
+            && !plane.disabled
+            && !plane.materialization_failed
+            && !plane.state.is_unavailable();
+        #[cfg(target_os = "linux")]
+        if (self.kernel_relay_active() || self.kernel_endpoint_epochs().next().is_some())
+            && (!ready
+                || self
+                    .access_gate
+                    .management_view
+                    .as_ref()
+                    .is_none_or(|view| {
+                        !view.active()
+                            || view.addresses.revision() != plane.addresses.revision()
+                            || (view.state.head() != plane.state.head()
+                                && !Plane::approval_update(&view.state, &plane.state))
+                    }))
+        {
+            self.revoke_kernel_relay();
+            self.revoke_kernel_endpoint();
+        }
+        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
         if self
             .access_gate
             .management_view
@@ -1721,6 +1760,7 @@ impl Node {
         {
             self.port_mapping_suspend_native();
         }
+        #[cfg(target_os = "linux")]
         if let Some(service) = &mut self.service_plane {
             service.set_management_limit(
                 plane.state.clone(),
@@ -1728,11 +1768,16 @@ impl Node {
                 plane.version.clone(),
             );
         }
+        #[cfg(target_os = "linux")]
         let mut cross_link_wall = None;
         if let Some(view) = &mut self.access_gate.management_view {
             let previous = view.state.head();
             let effective_wall = view.wall_at(Some(now)).max(wall);
-            cross_link_wall = Some(effective_wall);
+            #[cfg(target_os = "linux")]
+            {
+                cross_link_wall = Some(effective_wall);
+            }
+            #[cfg(target_os = "linux")]
             if previous != plane.state.head() {
                 self.peering
                     .begin_rotations(&view.state, &plane.state, effective_wall, now);
@@ -1774,15 +1819,9 @@ impl Node {
             if previous != view.state.head() || !view.ready.load(Ordering::Acquire) {
                 self.inbox.clear();
             }
-            view.ready.store(
-                (!plane.busy || (plane.approval_only && view.ready.load(Ordering::Acquire)))
-                    && !plane.has_pending_member_claims()
-                    && !plane.disabled
-                    && !plane.materialization_failed
-                    && !view.state.is_unavailable(),
-                Ordering::Release,
-            );
+            view.ready.store(ready, Ordering::Release);
         }
+        #[cfg(target_os = "linux")]
         if let Some(effective_wall) = cross_link_wall {
             self.withdraw_unavailable_cross_links(effective_wall, now);
         }
@@ -1809,8 +1848,10 @@ impl Node {
             return Ok(());
         }
         let peers = self.management_peers(wall, now);
+        #[cfg(target_os = "linux")]
         let leases = self.collect_guest_leases(wall, now)?;
         let mut plane = self.management_plane.take().expect("checked");
+        #[cfg(target_os = "linux")]
         if let Some(leases) = leases {
             plane
                 .guest_requests
@@ -1821,6 +1862,7 @@ impl Node {
             .tick(&peers, wall, now)
             .and_then(|()| plane.resources(&self.identity, &peers, wall, now));
         self.publish_management_view(&plane, wall, now);
+        #[cfg(target_os = "linux")]
         if result.is_ok()
             && let Err(error) = self.renew_peering_grant(&mut plane, wall, now)
         {

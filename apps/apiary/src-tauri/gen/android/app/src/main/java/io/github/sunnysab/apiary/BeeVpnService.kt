@@ -318,7 +318,7 @@ class BeeVpnService : VpnService() {
         }
 
         data class Ready(val generation: Long, val lanPrefixes: Int) : State {
-            override val summary: String get() = "TUN 已接入；成员路径不可用，流量无法送达"
+            override val summary: String get() = "本机 VPN 已启动"
         }
 
         data class Unauthorized(override val summary: String) : State

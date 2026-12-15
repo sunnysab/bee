@@ -3,10 +3,12 @@ mod punch;
 mod reflection;
 pub use punch::{PunchCandidateStatus, PunchStatus};
 pub use reflection::BootstrapObservation;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use reflection::reflected_observation_refused;
 
 use crate::{Bucket, MAX_NEIGHBOR_ENDPOINTS, Node};
+#[cfg(target_os = "linux")]
+use bee_core::topology::CrossLinkSession;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     control::Payload,
@@ -14,7 +16,7 @@ use bee_core::{
     membership::Ticket,
     native::NativePermit,
     session::Mode,
-    topology::{Body, CrossLinkSession, GraphSnapshot, MAX_HINTS, Record, Topology},
+    topology::{Body, GraphSnapshot, MAX_HINTS, Record, Topology},
     transport::TransportKind,
 };
 use std::{
@@ -41,6 +43,7 @@ fn record_payload(bytes: Vec<u8>) -> Payload {
 type LinkKey = (NodeId, TransportKind);
 type LinkFact = ([u8; 16], [u8; 32], u32);
 
+#[cfg(target_os = "linux")]
 fn same_cross_session(a: &CrossLinkSession, b: &CrossLinkSession) -> bool {
     (a.local, a.peer, a.peer_network, a.local_boot, a.peer_boot)
         == (b.local, b.peer, b.peer_network, b.local_boot, b.peer_boot)
@@ -110,6 +113,7 @@ pub(crate) struct State {
     seeds: BTreeMap<NodeId, Vec<SocketAddr>>,
     boot: [u8; 16],
     links: BTreeMap<LinkKey, LinkFact>,
+    #[cfg(target_os = "linux")]
     cross_links: Vec<(CrossLinkSession, u64)>,
     first_punched_links: BTreeMap<LinkKey, bee_core::EpochId>,
     prefer_first_link: bool,
@@ -208,6 +212,7 @@ impl State {
             seeds: BTreeMap::new(),
             boot: bee_core::random()?,
             links: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
             cross_links: Vec::new(),
             first_punched_links: BTreeMap::new(),
             prefer_first_link: true,
@@ -321,7 +326,7 @@ fn append_observed_hints(
 
 impl Node {
     fn local_mapping_fingerprint(&self, now: u64) -> Option<MappingFingerprint> {
-        #[cfg(feature = "connectivity-mapping")]
+        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
         {
             if self.transports.tcp_only
                 || !self.transports.require_hop_auth
@@ -363,7 +368,7 @@ impl Node {
                 deadline: observation.validation_deadline_ms,
             })
         }
-        #[cfg(not(feature = "connectivity-mapping"))]
+        #[cfg(not(all(target_os = "linux", feature = "connectivity-mapping")))]
         {
             let _ = now;
             None
@@ -586,10 +591,10 @@ impl Node {
             }
             for address in addresses {
                 let direct = self.peer_address_permitted(id, *address);
-                #[cfg(feature = "connectivity")]
+                #[cfg(all(target_os = "linux", feature = "connectivity"))]
                 let dynamic = self.native_io.native.is_some()
                     && self.discovered_peer_address_permitted(id, *address);
-                #[cfg(not(feature = "connectivity"))]
+                #[cfg(not(all(target_os = "linux", feature = "connectivity")))]
                 let dynamic = false;
                 if own.contains(address)
                     || address.port() == 0
@@ -757,6 +762,7 @@ impl Node {
         s.dial_after.remove(&peer);
         s.links.retain(|(id, _), _| *id != peer);
         if peer == own {
+            #[cfg(target_os = "linux")]
             for (session, _) in s.cross_links.drain(..) {
                 s.topology.remove_cross_link_session(&session);
             }
@@ -1227,6 +1233,7 @@ impl Node {
         Ok(())
     }
     /// 动态层仅在核验当前 READY 会话及实际报文来源后调用。
+    #[cfg(target_os = "linux")]
     pub(crate) fn receive_cross_link(
         &mut self,
         session: &CrossLinkSession,
@@ -1276,6 +1283,7 @@ impl Node {
     }
 
     /// 会话关闭或替换时撤销旧事实；迟到的关闭不会撤销新会话。
+    #[cfg(target_os = "linux")]
     pub(crate) fn withdraw_cross_link(&mut self, session: &CrossLinkSession) {
         if let Some(state) = self.enrollment.as_mut() {
             state.autonomy.topology.remove_cross_link_session(session);
@@ -1287,6 +1295,7 @@ impl Node {
     }
 
     /// 只在旧会话仍处于 READY 且授权有效时发布撤销声明。
+    #[cfg(target_os = "linux")]
     pub(crate) fn publish_cross_link_down(
         &mut self,
         session: &CrossLinkSession,
@@ -1303,6 +1312,7 @@ impl Node {
         self.publish_cross_link(session, false, wall, now)
     }
 
+    #[cfg(target_os = "linux")]
     fn publish_cross_link(
         &mut self,
         session: &CrossLinkSession,
@@ -1356,6 +1366,7 @@ impl Node {
         self.send_cross_link(session, &bytes, wall, now)
     }
 
+    #[cfg(target_os = "linux")]
     fn sync_cross_links(&mut self, wall: u64, now: u64) {
         let sessions = self.cross_link_sessions(wall, now);
         let own = self.id();
@@ -1428,11 +1439,15 @@ impl Node {
     }
 
     pub(crate) fn autonomy_tick(&mut self, wall: u64, now: u64) -> Result<()> {
+        #[cfg(target_os = "linux")]
         self.sync_cross_links(wall, now);
         self.sync_mapping_publication(now);
         self.sync_punches(now);
         self.retry_relay_egress(wall, now);
         self.flush_last_probes(wall, now);
+        #[cfg(windows)]
+        let features = 0;
+        #[cfg(target_os = "linux")]
         let features = if self.service_plane.is_some() {
             crate::service::FEATURE
         } else {
@@ -1827,6 +1842,7 @@ impl Node {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn wait_for_native_punch_offer(&self, wall: u64, now: u64) -> bool {
         let Some(e) = &self.enrollment else {
             return false;
@@ -1864,7 +1880,7 @@ impl Node {
                 .iter()
                 .copied(),
         );
-        let mut validated: BTreeSet<_> = self
+        let validated: BTreeSet<_> = self
             .transports
             .neighbors
             .iter()
@@ -1875,6 +1891,9 @@ impl Node {
                     .map(move |((_, address), _)| (*id, *address))
             })
             .collect();
+        #[cfg(target_os = "linux")]
+        let mut validated = validated;
+        #[cfg(target_os = "linux")]
         if self.wait_for_native_punch_offer(wall, now) {
             let state = &self.enrollment.as_ref().expect("enabled").autonomy;
             // A relay-mediated IPv4 attempt needs a signed public offer. Suppress this family
@@ -2068,17 +2087,17 @@ fn member_record_key(body: &Body, origin: NodeId) -> Result<Key> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn record_key(record: &Record) -> Key {
     member_record_key(&record.body, record.id()).expect("成员拓扑记录")
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod punch_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod reflection_tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests {
     use super::*;
     use crate::{Limits, enrollment::Config};
@@ -4325,7 +4344,7 @@ pub(crate) mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod native_tests {
     use super::*;
     use bee_core::native::{
@@ -4425,7 +4444,7 @@ pub(crate) mod native_tests {
     }
 }
 
-#[cfg(all(test, feature = "connectivity-mapping"))]
+#[cfg(all(test, target_os = "linux", feature = "connectivity-mapping"))]
 #[path = "autonomy/mapping_tests.rs"]
 mod mapping_tests;
 

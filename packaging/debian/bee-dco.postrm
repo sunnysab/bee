@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+if [ "$1" = remove ] && [ -d '/lib/modules/@RELEASE@' ]; then
+    depmod -a '@RELEASE@'
+fi

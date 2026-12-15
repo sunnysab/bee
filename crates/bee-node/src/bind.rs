@@ -211,6 +211,7 @@ mod tests {
     fn device(name: &str, kind: InterfaceKind, medium: Medium, ips: &[&str]) -> InterfaceInfo {
         InterfaceInfo {
             name: name.to_owned(),
+            stable_id: None,
             index: 1,
             mtu: Some(1500),
             kind,

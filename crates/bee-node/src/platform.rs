@@ -3,17 +3,16 @@
 //! 运行时不认识「Linux」或「Android」，只认识这里的四件事：从一个已经打开的描述符接入
 //! 设备、把一份完整的地址与路由意图物化并取得平台确认、在新建外层 socket 之后做平台自己的
 //! 初始化、以及报告本平台真正具备的能力。Linux 由 `tun`、`ip` 与 permit 实现；Android 由
-//! VpnService 实现，两条路径都必须返回同一种确认：**已应用的配置版本 + 设备代次**。
+//! VpnService 实现，Windows 由 Wintun 和 IP Helper 实现。各平台都使用同一种确认：**已应用的配置版本 + 设备代次**。
 //!
 //! 地址物化没有捷径。平台没有对某个版本与某台设备同时确认，调用方就不得把地址视为已物化；
 //! 这里不提供跳过检查的开关，也不提供「先声明后补确认」的默认实现。
 
+#[cfg(unix)]
 use bee_core::Result;
-use std::{
-    collections::BTreeSet,
-    net::{IpAddr, UdpSocket},
-    os::fd::OwnedFd,
-};
+use std::{collections::BTreeSet, net::IpAddr};
+#[cfg(unix)]
+use std::{net::UdpSocket, os::fd::OwnedFd};
 
 /// 平台对一次地址与路由物化的确认。
 ///
@@ -96,6 +95,7 @@ impl AddressPlan {
 /// 接入设备所需的一切：一个已就绪的描述符，以及它的声明。
 ///
 /// 描述符的所有权随结构转移；实现负责在失败时关闭它。
+#[cfg(unix)]
 pub struct DeviceSpec {
     /// 平台已经打开、已经配置好且应当已设为非阻塞的设备描述符。
     pub fd: OwnedFd,
@@ -110,11 +110,13 @@ pub struct DeviceSpec {
 /// 这是 Android VpnService 的接入入口：VpnService 交付的是一个已建好的 TUN 描述符，
 /// 运行时没有 `ioctl(TUNSETIFF)` 的余地，也不该有。同一个类型在 Linux 上同样可用，
 /// 用于接管外部已经建好的设备。
+#[cfg(unix)]
 pub struct Attached {
     file: std::fs::File,
     name: String,
 }
 
+#[cfg(unix)]
 impl Attached {
     /// 接管一个已经配置好的描述符。非阻塞由调用方保证，这里只核验，不修改。
     pub fn adopt(spec: DeviceSpec) -> Result<Self> {
@@ -169,6 +171,7 @@ impl Attached {
 }
 
 /// 平台边界。四条能力构成运行时对宿主的全部假设。
+#[cfg(unix)]
 pub trait Platform {
     /// 接入后的设备句柄。
     type Device;

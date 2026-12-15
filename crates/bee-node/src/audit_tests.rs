@@ -272,7 +272,7 @@ fn authenticated_udp_data_survives_an_empty_bucket_but_handshakes_and_probes_do_
             .unwrap(),
         );
         policy.charge_bytes(1).unwrap();
-        node.native_io = NativeIo::new(None, policy);
+        node.replace_direct_policy(policy).unwrap();
     }
     let packet = crate::experiment::ipv4(&[42; 1700]);
     let frames = nodes[0].send_packet(path, &packet, 8, None, 0).unwrap();

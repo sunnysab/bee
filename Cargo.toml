@@ -3,6 +3,7 @@ members = [
     "crates/bee-cli",
     "crates/bee-node",
     "crates/bee-wire",
+    "crates/bee-dataplane",
     "crates/bee-core",
     "crates/bee-path",
     "crates/bee-apiary-core",

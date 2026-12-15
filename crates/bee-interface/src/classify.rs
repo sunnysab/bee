@@ -38,8 +38,9 @@ fn group(class: &RawClass) -> Option<Group> {
         RawClass::NumericType(24) => Some(Group::Loopback),
         // IF_TYPE_IEEE80211
         RawClass::NumericType(71) => Some(Group::Wireless),
-        // IF_TYPE_ETHERNET_CSMACD / IF_TYPE_WWANPP / IF_TYPE_WWANPP2
-        RawClass::NumericType(6 | 243 | 244) => Some(Group::Wired),
+        // IF_TYPE_WWANPP / IF_TYPE_WWANPP2
+        RawClass::NumericType(243 | 244) => Some(Group::Wired),
+        // IF_TYPE_ETHERNET_CSMACD 同时用于物理网卡和 TAP 等虚拟网卡。
         RawClass::NumericType(_) | RawClass::Absent => None,
     }
 }
@@ -101,6 +102,7 @@ pub(crate) fn interfaces(links: Vec<LinkFacts>) -> Vec<InterfaceInfo> {
         .map(|link| {
             let mut interface = InterfaceInfo {
                 name: link.name.clone(),
+                stable_id: link.stable_id.clone(),
                 index: link.index,
                 mtu: link.mtu,
                 kind: classify(&links, link),
@@ -129,6 +131,7 @@ mod tests {
         LinkFacts {
             index,
             name: name.to_owned(),
+            stable_id: None,
             mtu: Some(1500),
             up: true,
             loopback: false,
@@ -318,7 +321,7 @@ mod tests {
         assert_eq!(
             kinds(&links),
             vec![
-                ("wired".to_owned(), InterfaceKind::Wired),
+                ("wired".to_owned(), InterfaceKind::Unknown),
                 ("wireless".to_owned(), InterfaceKind::Wireless),
                 ("tunnel".to_owned(), InterfaceKind::Tunnel),
                 ("loopback".to_owned(), InterfaceKind::Loopback),

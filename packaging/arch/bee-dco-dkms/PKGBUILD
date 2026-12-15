@@ -1,0 +1,19 @@
+# Maintainer: Bee Mesh contributors
+pkgname=bee-dco-dkms
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Bee Mesh kernel data plane sources for DKMS"
+arch=('any')
+url='https://github.com/sunnysab/bee'
+license=('GPL-2.0-or-later')
+depends=('dkms' 'rust')
+source=('bee-dco.tar' 'dkms.conf')
+mapfile -t sha256sums < <(awk '{print $1}' SOURCES)
+
+package() {
+    local dest="$pkgdir/usr/src/bee-dco-$pkgver"
+    install -d "$dest"
+    cp -r kernel-dco crates "$dest/"
+    sed "s/@VERSION@/$pkgver/g" dkms.conf > "$dest/dkms.conf"
+    install -Dm644 kernel-dco/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

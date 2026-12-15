@@ -157,13 +157,14 @@ fn mapping_summary_compares_target_ips_and_discards_replaced_socket_generation()
     // Replacing the FD with the exact same local tuple is still a new generation.
     let old = node.transports.sockets[0].generation();
     let placeholder = UdpSocket::bind("127.0.0.1:0").unwrap();
-    drop(std::mem::replace(
-        &mut node.transports.sockets[0],
-        crate::runtime::Io::new(placeholder),
-    ));
+    drop(
+        node.replace_direct_socket(0, crate::runtime::Io::new(placeholder))
+            .unwrap(),
+    );
     let socket = UdpSocket::bind(local).unwrap();
     socket.set_nonblocking(true).unwrap();
-    node.transports.sockets[0] = crate::runtime::Io::new(socket);
+    node.replace_direct_socket(0, crate::runtime::Io::new(socket))
+        .unwrap();
     let summary = &node.mapping_summaries(1)[0];
     assert_ne!(summary.generation, old);
     assert_eq!(summary.local, local);
@@ -692,8 +693,9 @@ fn a_replaced_local_address_invalidates_the_old_context() {
         .unwrap();
     assert_eq!(node.stun_observations(0).len(), 1);
     // Socket 1 keeps its index but gets a new local address, exactly like a rebind.
-    node.transports.sockets[1] = UdpSocket::bind("127.0.0.3:0").unwrap().into();
-    node.transports.sockets[1].set_nonblocking(true).unwrap();
+    let socket = UdpSocket::bind("127.0.0.3:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    node.replace_direct_socket(1, socket.into()).unwrap();
     let rebound = node.addresses().unwrap()[1];
     assert!(node.stun_observations(0).is_empty());
     // Only socket 0's unrelated transaction survives; socket 1's became unusable above.
@@ -922,13 +924,14 @@ fn a_response_socket_replacement_or_cancel_stops_retransmission() {
         (wire_stun::REQUEST_LEN, local)
     );
     let placeholder = UdpSocket::bind("127.0.0.1:0").unwrap();
-    drop(std::mem::replace(
-        &mut node.transports.sockets[0],
-        crate::runtime::Io::new(placeholder),
-    ));
+    drop(
+        node.replace_direct_socket(0, crate::runtime::Io::new(placeholder))
+            .unwrap(),
+    );
     let socket = UdpSocket::bind(local).unwrap();
     socket.set_nonblocking(true).unwrap();
-    node.transports.sockets[0] = crate::runtime::Io::new(socket);
+    node.replace_direct_socket(0, crate::runtime::Io::new(socket))
+        .unwrap();
     node.stun_tick(1_000).unwrap();
     assert_eq!(node.stats.stun_requests, 2);
     assert_eq!(node.resources().stun_pending, 0);

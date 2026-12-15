@@ -42,6 +42,8 @@ pub(crate) fn mac(key: &[u8; 32], parts: &[&[u8]]) -> HmacSha256 {
 /// An immutable directional key, bound to one Network and Neighbor handshake epoch.
 /// Never serialize or log this type; only authenticated Neighbor code may install it.
 pub struct HopKey {
+    #[cfg(target_os = "linux")]
+    pub(crate) authorization: Option<crate::session::dco::Authorization>,
     frame_key: FrameMacKey,
     key: Zeroizing<[u8; 32]>,
     scope: SessionScope,
@@ -116,6 +118,8 @@ impl HopKey {
         require_zeroize::<<Sha256 as hmac::EagerHash>::Core>();
         require_zeroize::<hmac::digest::block_api::Buffer<hmac::block_api::HmacCore<Sha256>>>();
         Self {
+            #[cfg(target_os = "linux")]
+            authorization: None,
             frame_key: FrameMacKey::new(&key, scope),
             key,
             scope,
@@ -128,6 +132,11 @@ impl HopKey {
     }
     pub fn epoch(&self) -> EpochId {
         self.epoch
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn append_kernel_key(&self, record: &mut Zeroizing<Vec<u8>>) {
+        record.extend_from_slice(&self.key[..]);
     }
 
     fn frame_tag(&self, path: PathId, generation: u32, frame: &[u8]) -> Result<[u8; HOP_TAG_LEN]> {
@@ -222,6 +231,22 @@ pub struct IngressAuth {
 }
 
 impl IngressAuth {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn relay_key(&self, windows: Option<&mut Vec<u8>>) -> Result<&HopKey> {
+        if let Some(output) = windows {
+            output.extend(self.label.to_be_bytes());
+            self.replay.write_window(output);
+        } else if !self.replay.unused() {
+            return Err(Error::Invalid("DCO_REPLAY_IN_USE"));
+        }
+        Ok(&self.key)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn import_window(&mut self, bytes: &[u8]) -> Result<()> {
+        self.replay.read_window(bytes)
+    }
+
     /// Context and window are local signed-control configuration, never packet input.
     pub fn new(
         label: u16,
@@ -254,23 +279,28 @@ impl IngressAuth {
         wire: &[u8],
         checked: Option<&crate::session::CheckedFrame>,
     ) -> Result<usize> {
-        let len = self.preview_checked(wire, checked)?;
-        let counter = bee_wire::DataHeader::decode(&wire[..len])?.counter;
-        self.replay.commit(counter);
+        let (len, counter) = self.authenticate(wire, checked)?;
+        if !self.replay.commit(counter) {
+            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
+        }
         Ok(len)
     }
 
     /// Authenticate an unvalidated transport candidate without consuming this Label's replay.
     /// The caller must separately prove source reachability before normal DATA acceptance.
     pub fn preview(&self, wire: &[u8]) -> Result<usize> {
-        self.preview_checked(wire, None)
+        let (len, counter) = self.authenticate(wire, None)?;
+        if !self.replay.allows(counter) {
+            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
+        }
+        Ok(len)
     }
 
-    fn preview_checked(
+    fn authenticate(
         &self,
         wire: &[u8],
         checked: Option<&crate::session::CheckedFrame>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, u64)> {
         // 12B header + 16B E2E tag + 16B HopTag is the smallest HOP_AUTH frame.
         if !((MIN_LEN + HOP_TAG_LEN)..=u16::MAX as usize).contains(&wire.len()) {
             return Err(Error::Invalid("BAD_HOP_FRAME_LENGTH"));
@@ -287,10 +317,7 @@ impl IngressAuth {
             Some(result) => result?,
             None => self.key.verify(self.path, self.generation, frame, tag)?,
         }
-        if !self.replay.allows(header.counter) {
-            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
-        }
-        Ok(frame.len())
+        Ok((frame.len(), header.counter))
     }
 }
 

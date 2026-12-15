@@ -235,6 +235,7 @@ fn collect(message: LinkMessage) -> io::Result<LinkFacts> {
     let mut facts = LinkFacts {
         index: header.index,
         name: String::new(),
+        stable_id: None,
         mtu: None,
         up: header.flags.contains(LinkFlags::Up),
         loopback: header.flags.contains(LinkFlags::Loopback),

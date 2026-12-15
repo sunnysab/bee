@@ -29,7 +29,7 @@ pub enum RawClass {
 /// 地址的稳定性标志，各平台把自己的一位映射到这里。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AddressFlags {
-    /// 重复地址检测仍在进行。
+    /// 重复地址检测仍在进行；Windows 上也用于排除非 Preferred 或未知状态。
     pub tentative: bool,
     /// 重复地址检测失败。
     pub duplicate: bool,
@@ -51,9 +51,11 @@ pub struct Address {
 pub struct LinkFacts {
     pub index: u32,
     pub name: String,
+    /// 平台提供的稳定标识；Windows 使用适配器 GUID，Linux 暂未提供。
+    pub stable_id: Option<String>,
     /// 链路 MTU，未由平台提供时为 None。
     pub mtu: Option<u32>,
-    /// 管理状态为 up。
+    /// Linux 的管理状态，Windows 的运行状态。
     pub up: bool,
     /// 回环设备。
     pub loopback: bool,
@@ -83,6 +85,8 @@ pub struct LinkFacts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterfaceInfo {
     pub name: String,
+    /// 平台提供的稳定标识；Windows 使用适配器 GUID，Linux 暂未提供。
+    pub stable_id: Option<String>,
     pub index: u32,
     /// 链路 MTU，未由平台提供时为 None。
     pub mtu: Option<u32>,

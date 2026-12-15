@@ -9,6 +9,7 @@ license.workspace = true
 isolated-kernel-fixture = []
 
 [dependencies]
+bee-dataplane = { path = "../bee-dataplane" }
 bee-wire = { path = "../bee-wire" }
 blake3 = "1.8.8"
 snow = { version = "0.10.0", features = ["risky-raw-split"] }
@@ -21,6 +22,9 @@ hmac = { version = "0.13", features = ["zeroize"] }
 hkdf = "0.13"
 sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 ctutils = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))'.dependencies]
 aws-lc-rs = { version = "1.16.0", default-features = false, features = ["aws-lc-sys"] }

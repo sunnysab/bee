@@ -9,6 +9,9 @@ use bee_wire::hop_fields;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+pub mod dco;
+
 pub const DRAIN_SECS: u64 = 120;
 pub const QUARANTINE_SECS: u64 = 120;
 const MS_PER_SEC: u64 = 1_000;
@@ -350,7 +353,13 @@ impl Labels {
         if b.state != State::Pending {
             return Err(Error::Invalid("BAD_STATE"));
         }
-        slot.auth = Some(IngressAuth::new(label, b.path, b.generation, key, 2048)?);
+        slot.auth = Some(IngressAuth::new(
+            label,
+            b.path,
+            b.generation,
+            key,
+            bee_dataplane::replay::HOP_WINDOW_BITS,
+        )?);
         Ok(())
     }
 

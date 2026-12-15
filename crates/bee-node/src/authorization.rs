@@ -1,17 +1,35 @@
 //! Durable receive-side authorization floors; signatures are verified by the caller.
+#[cfg(unix)]
 use crate::fs::slot_checksum;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     identity::node_id,
     membership::{TICKET_LEN, Ticket},
 };
+#[cfg(windows)]
+use bee_local_config::ProtectedDir;
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions},
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
+
+#[cfg(unix)]
+use std::{
+    fs::OpenOptions,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+};
+
+#[cfg(windows)]
+fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    hash.update(prefix);
+    hash.update(bytes);
+    hash.finalize().into()
+}
 
 const PREFIX: usize = 42;
 const CAPACITY: usize = 512;
@@ -31,6 +49,8 @@ pub(crate) struct Entry {
 
 pub(crate) struct Store {
     file: File,
+    #[cfg(windows)]
+    _directory: ProtectedDir,
     prefix: [u8; PREFIX],
     generation: u64,
     active: usize,
@@ -114,6 +134,7 @@ impl Store {
         Self::open_bound(path, network, owner, allow_create, require_new, b"AUTH")
     }
 
+    #[cfg(target_os = "linux")]
     /// A separate purpose-bound revision ledger for one locally provisioned signing role.
     pub(crate) fn open_authority(
         path: &Path,
@@ -135,64 +156,70 @@ impl Store {
         if network == [0; 6] || owner == [0; 32] {
             return Err(Error::Invalid("BAD_AUTHORIZATION_CONTEXT"));
         }
-        let options = || {
-            let mut options = OpenOptions::new();
-            options
-                .read(true)
-                .write(true)
-                .mode(0o600)
-                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-            options
-        };
-        let (mut file, created) = if allow_create {
-            match options().create_new(true).open(path) {
-                Ok(file) => (file, true),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if require_new {
-                        return Err(Error::Invalid("STATE_PAIR_MISMATCH"));
-                    }
-                    (options().open(path)?, false)
-                }
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            match options().open(path) {
-                Ok(_) if require_new => return Err(Error::Invalid("STATE_PAIR_MISMATCH")),
-                Ok(file) => (file, false),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
-        file.try_lock()
-            .map_err(|_| Error::Invalid("AUTHORIZATION_STORE_LOCKED"))?;
-        let metadata = file.metadata()?;
-        // SAFETY: geteuid has no arguments and only returns the effective uid.
-        let uid = unsafe { libc::geteuid() };
-        if !metadata.is_file()
-            || metadata.uid() != uid
-            || metadata.permissions().mode() & 0o077 != 0
-        {
-            return Err(Error::Invalid("UNSAFE_AUTHORIZATION_STORE"));
-        }
         let mut prefix = [0; PREFIX];
         prefix[..4].copy_from_slice(magic);
         prefix[4..10].copy_from_slice(&network);
         prefix[10..].copy_from_slice(&owner);
-        if created {
-            let empty = BTreeMap::new();
-            file.write_all(&prefix)?;
-            file.write_all(&encode(&prefix, 1, &empty)?)?;
-            file.write_all(&encode(&prefix, 0, &empty)?)?;
-            file.sync_all()?;
-            File::open(
-                path.parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new(".")),
-            )?
-            .sync_all()?;
-        }
+        #[cfg(windows)]
+        let (mut file, _directory) = windows_open(path, allow_create, require_new, &prefix)?;
+        #[cfg(unix)]
+        let mut file = {
+            let options = || {
+                let mut options = OpenOptions::new();
+                options
+                    .read(true)
+                    .write(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+                options
+            };
+            let (mut file, created) = if allow_create {
+                match options().create_new(true).open(path) {
+                    Ok(file) => (file, true),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if require_new {
+                            return Err(Error::Invalid("STATE_PAIR_MISMATCH"));
+                        }
+                        (options().open(path)?, false)
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                match options().open(path) {
+                    Ok(_) if require_new => return Err(Error::Invalid("STATE_PAIR_MISMATCH")),
+                    Ok(file) => (file, false),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            file.try_lock()
+                .map_err(|_| Error::Invalid("AUTHORIZATION_STORE_LOCKED"))?;
+            let metadata = file.metadata()?;
+            // SAFETY: geteuid has no arguments and only returns the effective uid.
+            let uid = unsafe { libc::geteuid() };
+            if !metadata.is_file()
+                || metadata.uid() != uid
+                || metadata.permissions().mode() & 0o077 != 0
+            {
+                return Err(Error::Invalid("UNSAFE_AUTHORIZATION_STORE"));
+            }
+            if created {
+                let empty = BTreeMap::new();
+                file.write_all(&prefix)?;
+                file.write_all(&encode(&prefix, 1, &empty)?)?;
+                file.write_all(&encode(&prefix, 0, &empty)?)?;
+                file.sync_all()?;
+                File::open(
+                    path.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new(".")),
+                )?
+                .sync_all()?;
+            }
+            file
+        };
         if file.metadata()?.len() != LENGTH as u64 {
             return Err(Error::Invalid("AUTHORIZATION_STORE_CORRUPT"));
         }
@@ -213,6 +240,8 @@ impl Store {
         }
         Ok(Self {
             file,
+            #[cfg(windows)]
+            _directory,
             prefix,
             generation: newer.0,
             active,
@@ -372,7 +401,7 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
@@ -620,5 +649,117 @@ mod tests {
             receiver.poll(1001, 1000),
             Err(Error::Invalid("AUTHORIZATION_STORE_POISONED"))
         ));
+    }
+}
+
+#[cfg(windows)]
+fn windows_open(
+    path: &Path,
+    allow_create: bool,
+    require_new: bool,
+    prefix: &[u8; PREFIX],
+) -> Result<(File, ProtectedDir)> {
+    use std::{ffi::OsStr, io};
+
+    let parent = path
+        .parent()
+        .ok_or(Error::Invalid("UNSAFE_AUTHORIZATION_STORE"))?;
+    let name = path
+        .file_name()
+        .ok_or(Error::Invalid("UNSAFE_AUTHORIZATION_STORE"))?;
+    let directory = ProtectedDir::open(parent)?;
+    let existing = || {
+        directory.open_file(name, true).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Error::Invalid("AUTHORIZATION_STORE_REQUIRED")
+            } else if error.raw_os_error()
+                == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
+            {
+                Error::Invalid("AUTHORIZATION_STORE_LOCKED")
+            } else {
+                error.into()
+            }
+        })
+    };
+    let file = match existing() {
+        Ok(_) if require_new => return Err(Error::Invalid("STATE_PAIR_MISMATCH")),
+        Ok(file) => file,
+        Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED")) if allow_create => {
+            let nonce: [u8; 16] = bee_core::random()?;
+            let staging = format!(
+                "bee-authorization-{:032x}.staging",
+                u128::from_be_bytes(nonce)
+            );
+            let mut file = directory.create_staging_file(OsStr::new(&staging))?;
+            file.try_lock()
+                .map_err(|_| Error::Invalid("AUTHORIZATION_STORE_LOCKED"))?;
+            file.write_all(prefix)?;
+            file.write_all(&encode(prefix, 1, &BTreeMap::new())?)?;
+            file.write_all(&encode(prefix, 0, &BTreeMap::new())?)?;
+            file.sync_all()?;
+            match directory.publish_file(&file, name) {
+                Ok(()) => return Ok((file, directory)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if require_new {
+                        return Err(Error::Invalid("STATE_PAIR_MISMATCH"));
+                    }
+                    drop(file);
+                    existing()?
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    file.try_lock()
+        .map_err(|_| Error::Invalid("AUTHORIZATION_STORE_LOCKED"))?;
+    Ok((file, directory))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use bee_core::membership::TicketClaims;
+
+    #[test]
+    fn protected_authorization_is_published_once_and_survives_reopen() {
+        let nonce = u64::from_be_bytes(bee_core::random().unwrap());
+        let path = std::env::current_dir()
+            .unwrap()
+            .join(format!("bee-authorization-test-{nonce:x}"));
+        let directory = ProtectedDir::create(&path).unwrap();
+        let file = path.join("authorization");
+        assert!(matches!(
+            Store::open(&file, [1; 6], [2; 32], false, false),
+            Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
+        ));
+        let mut store = Store::open(&file, [1; 6], [2; 32], true, true).unwrap();
+        let ticket = Ticket {
+            claims: TicketClaims {
+                network: [1; 6],
+                subject: [3; 32],
+                revision: 1,
+                not_before: 10,
+                expires: 100,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            issuer: [4; 32],
+            signature: [0; 64],
+        };
+        store.remember(ticket.clone(), true, true, false).unwrap();
+        assert!(Store::open(&file, [1; 6], [2; 32], true, false).is_err());
+        drop(store);
+        assert!(matches!(
+            Store::open(&file, [1; 6], [2; 32], true, true),
+            Err(Error::Invalid("STATE_PAIR_MISMATCH"))
+        ));
+        let store = Store::open(&file, [1; 6], [2; 32], false, false).unwrap();
+        assert_eq!(store.entries().unwrap().next().unwrap().ticket, ticket);
+        drop(store);
+        assert!(Store::open(&file, [9; 6], [2; 32], false, false).is_err());
+        drop(directory);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }

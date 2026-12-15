@@ -6,10 +6,10 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::{
     ffi::CString,
     fs::{File, OpenOptions},
-    io,
     os::{
         fd::AsRawFd,
         unix::{
@@ -17,19 +17,33 @@ use std::{
             fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         },
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
+};
+use std::{
+    io,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
+#[path = "control/framing.rs"]
+mod framing;
+#[cfg(windows)]
+#[path = "control/windows.rs"]
+mod windows;
+
+use framing::{Stream, hangup, read_line, write_all};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::{
-    net::{UnixListener, UnixStream},
     sync::{Semaphore, mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, sleep_until, timeout_at},
 };
+#[cfg(windows)]
+pub use windows::Server;
 
 pub(super) const MAX_INPUT: usize = 64 * 1024;
 const ADMIN_PREFIX: usize = 129;
@@ -42,7 +56,7 @@ const WAIT_DEADLINE: Duration = Duration::from_secs(35);
 const SUBSCRIPTION: Duration = Duration::from_secs(60);
 pub(super) const MAX_WAITERS: usize = 32;
 /// 已认证流式订阅的连接配额，与 owner 保留的等待 oneshot 数一致；不占普通 8 槽。
-const STREAMS: usize = super::mgmt_api::MAX_STREAMS;
+pub(super) const MAX_STREAMS: usize = 2;
 
 fn is_wait(value: &Value) -> bool {
     value.get("v").and_then(Value::as_u64) == Some(1)
@@ -66,24 +80,43 @@ struct Limits {
 
 /// 一条已认证流式订阅的连接事实：配额、对端、首帧字节、管理员身份与内部编号。
 /// 只由本进程构造，不从任何请求反序列化。
-struct Subscribed {
-    stream: UnixStream,
+struct Subscribed<S> {
+    stream: S,
     slot: tokio::sync::OwnedSemaphorePermit,
     bytes: Vec<u8>,
     admin: AdminAccess,
     number: u64,
 }
 
+pub(super) fn error(id: Value, code: &'static str, message: &'static str) -> Value {
+    json!({"v":1,"id":id,"error":{"code":code,"message":message,"retryable":matches!(code,"RESOURCE_EXHAUSTED"|"RATE_LIMITED"|"WAIT_TIMEOUT"|"CURSOR_EXPIRED"|"STALE_VERSION"|"MANAGEMENT_UNAVAILABLE"|"MISSING_DEPENDENCY")}})
+}
+
+/// 订阅连接的内部动作。`number` 是连接层分配的进程内编号，只用来关联同一条连接的
+/// 首帧与逐帧拉取；它不写入任何响应，所以不是公开的续订 ID。
+pub enum Subscription {
+    /// 登记位置并立即发首帧。`alive` 是连接生命周期守卫的发送端：连接从任一出口离开时
+    /// 接收端随之丢弃，owner 据此清理这条位置和它可能持有的 oneshot。
+    Open {
+        number: u64,
+        alive: tokio::sync::oneshot::Sender<()>,
+    },
+    /// 上一帧已写完，等下一帧。`epoch`、`seq` 只取自该连接已收到的 owner 响应。
+    Next { number: u64, epoch: u64, seq: u64 },
+}
+
 fn invalid(reason: &'static str) -> Error {
     Error::Invalid(reason)
 }
 
+#[cfg(unix)]
 fn uid() -> u32 {
     // SAFETY: geteuid has no arguments or side effects.
     unsafe { libc::geteuid() }
 }
 
 /// A pinned instance directory is removed only after this process successfully bound its socket.
+#[cfg(unix)]
 pub(super) struct RuntimeDirectory {
     parent: File,
     name: CString,
@@ -93,6 +126,7 @@ pub(super) struct RuntimeDirectory {
     bound: bool,
 }
 
+#[cfg(unix)]
 impl RuntimeDirectory {
     fn create(base: &Path, name: &str) -> Result<Self> {
         if !bee_local_config::network_registry::valid_instance(name) || base.canonicalize()? != base
@@ -164,6 +198,7 @@ impl RuntimeDirectory {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RuntimeDirectory {
     fn drop(&mut self) {
         if !self.bound || !self.created {
@@ -197,6 +232,7 @@ impl Drop for RuntimeDirectory {
 }
 
 /// Prepare only the standard per-instance runtime path; other daemon paths retain their own lifecycle.
+#[cfg(unix)]
 pub(super) fn prepare_runtime_directory(path: &Path) -> Result<Option<RuntimeDirectory>> {
     let Some(parent) = path.parent() else {
         return Ok(None);
@@ -214,12 +250,14 @@ pub(super) fn prepare_runtime_directory(path: &Path) -> Result<Option<RuntimeDir
 }
 
 /// Holds the checked parent open so a path rename cannot redirect bind or cleanup.
+#[cfg(unix)]
 struct SocketPath {
     directory: File,
     name: CString,
     anchored: PathBuf,
 }
 
+#[cfg(unix)]
 impl SocketPath {
     fn open(path: &Path, server: bool) -> Result<Self> {
         if !path.is_absolute() {
@@ -290,12 +328,14 @@ impl SocketPath {
     }
 }
 
+#[cfg(unix)]
 struct SocketGuard {
     path: SocketPath,
     device: u64,
     inode: u64,
 }
 
+#[cfg(unix)]
 impl Drop for SocketGuard {
     fn drop(&mut self) {
         self.path.unlink_if(self.device, self.inode);
@@ -303,7 +343,7 @@ impl Drop for SocketGuard {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct AdminAccess {
+pub struct AdminAccess {
     pub network: bee_core::NetworkId,
     pub public: [u8; 32],
     pub local_operator: bool,
@@ -326,15 +366,16 @@ fn admin_input(network: &[u8; 6], nonce: &[u8; 32], request: &[u8]) -> Vec<u8> {
     input
 }
 
-pub(super) struct Request {
+pub struct Request {
     pub bytes: Vec<u8>,
     pub reply: oneshot::Sender<Value>,
     pub admin: Option<AdminAccess>,
     /// 本机订阅连接的内部动作：只由订阅连接构造，这个分支不从 JSON 反序列化，
     /// 外部请求无法选到它，也没有同名方法可以伪造。
-    pub subscription: Option<super::mgmt_api::Subscription>,
+    pub subscription: Option<Subscription>,
 }
 
+#[cfg(unix)]
 pub(super) struct Server {
     pub receiver: mpsc::Receiver<Option<Request>>,
     accept: Vec<JoinHandle<Result<()>>>,
@@ -342,6 +383,7 @@ pub(super) struct Server {
     sockets: Vec<SocketGuard>,
 }
 
+#[cfg(unix)]
 impl Server {
     #[cfg(test)]
     pub fn bind(path: &Path) -> Result<Self> {
@@ -358,7 +400,7 @@ impl Server {
         };
         let limits = Limits {
             waits: Arc::new(Semaphore::new(MAX_WAITERS)),
-            streams: Arc::new(Semaphore::new(STREAMS)),
+            streams: Arc::new(Semaphore::new(MAX_STREAMS)),
         };
         server.listen(member, None, sender.clone(), limits.clone())?;
         if let Some((path, access)) = admin {
@@ -417,7 +459,7 @@ impl Server {
                 let limits = limits.clone();
                 let deadline = Instant::now() + DEADLINE;
                 let task = tokio::spawn(async move {
-                    let _ = serve_connection(stream, sender, admin, slot, limits, deadline).await;
+                    let _ = serve_connection(&stream, sender, admin, slot, limits, deadline).await;
                 });
                 let mut tasks = owned_tasks.lock().expect("control task list poisoned");
                 tasks.push(task);
@@ -486,6 +528,7 @@ impl Server {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Server {
     fn drop(&mut self) {
         for task in &self.accept {
@@ -527,61 +570,11 @@ async fn reap_finished(tasks: &Mutex<Vec<JoinHandle<()>>>) -> Result<()> {
     result
 }
 
+#[cfg(unix)]
 fn same_user(stream: &UnixStream) -> bool {
     stream
         .peer_cred()
         .is_ok_and(|credential| credential.uid() == uid())
-}
-
-async fn read_line(stream: &UnixStream, limit: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut buffer = [0u8; 4096];
-    loop {
-        stream.readable().await?;
-        match stream.try_read(&mut buffer) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "CONTROL_EOF")),
-            Ok(length) => {
-                if bytes.len().saturating_add(length) > limit {
-                    return Err(io::Error::new(
-                        io::ErrorKind::FileTooLarge,
-                        "CONTROL_TOO_LARGE",
-                    ));
-                }
-                if let Some(end) = buffer[..length].iter().position(|byte| *byte == b'\n') {
-                    if end + 1 != length {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "CONTROL_PIPELINE",
-                        ));
-                    }
-                    bytes.extend_from_slice(&buffer[..length]);
-                    return Ok(bytes);
-                }
-                bytes.extend_from_slice(&buffer[..length]);
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-async fn write_all(stream: &UnixStream, bytes: &[u8]) -> io::Result<()> {
-    let mut written = 0;
-    while written < bytes.len() {
-        stream.writable().await?;
-        match stream.try_write(&bytes[written..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "CONTROL_WRITE_ZERO",
-                ));
-            }
-            Ok(length) => written += length,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
 }
 
 struct ResponseBuffer(Vec<u8>);
@@ -599,7 +592,7 @@ impl io::Write for ResponseBuffer {
 }
 
 async fn authenticate_admin(
-    stream: &UnixStream,
+    stream: &impl Stream,
     access: AdminAccess,
     deadline: Instant,
 ) -> Result<Vec<u8>> {
@@ -640,7 +633,7 @@ async fn authenticate_admin(
                 deadline,
                 write_response(
                     stream,
-                    super::mgmt_api::error(
+                    error(
                         Value::Null,
                         if oversized {
                             "REQUEST_TOO_LARGE"
@@ -662,7 +655,7 @@ async fn authenticate_admin(
 }
 
 async fn serve_connection(
-    stream: UnixStream,
+    stream: &impl Stream,
     sender: mpsc::Sender<Option<Request>>,
     admin: Option<AdminAccess>,
     slot: tokio::sync::OwnedSemaphorePermit,
@@ -688,7 +681,7 @@ async fn serve_connection(
                 deadline,
                 write_response(
                     &stream,
-                    super::mgmt_api::error(id, "RESOURCE_EXHAUSTED", "Too many event subscribers"),
+                    error(id, "RESOURCE_EXHAUSTED", "Too many event subscribers"),
                 ),
             )
             .await
@@ -724,7 +717,7 @@ async fn serve_connection(
                     deadline,
                     write_response(
                         &stream,
-                        super::mgmt_api::error(id, "RESOURCE_EXHAUSTED", "Too many commit waiters"),
+                        error(id, "RESOURCE_EXHAUSTED", "Too many commit waiters"),
                     ),
                 )
                 .await
@@ -762,7 +755,7 @@ async fn serve_connection(
     .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?
 }
 
-async fn write_response(stream: &UnixStream, value: Value) -> Result<()> {
+async fn write_response(stream: &impl Stream, value: Value) -> Result<()> {
     let mut bytes = ResponseBuffer(Vec::new());
     serde_json::to_writer(&mut bytes, &value).map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?;
     bytes.0.push(b'\n');
@@ -771,29 +764,11 @@ async fn write_response(stream: &UnixStream, value: Value) -> Result<()> {
 }
 
 /// 一帧最多等五秒的写窗口；订阅总期限在此同时生效。
-async fn write_frame(stream: &UnixStream, value: &Value, deadline: Instant) -> Result<()> {
+async fn write_frame(stream: &impl Stream, value: &Value, deadline: Instant) -> Result<()> {
     let at = (Instant::now() + DEADLINE).min(deadline);
     timeout_at(at, write_response(stream, value.clone()))
         .await
         .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?
-}
-
-/// 订阅要求连接双向保持打开：读到 EOF（含写侧半关闭）、读错误或任意额外字节即终止。
-/// 不缓冲也不等换行：单字节循环，仅 WouldBlock 时继续，零额外分配。
-///
-/// 只说明已观察到关闭或额外输入；已经写入内核的字节不因此撤回。
-async fn hangup(stream: &UnixStream) {
-    let mut byte = [0u8; 1];
-    loop {
-        if stream.readable().await.is_err() {
-            return;
-        }
-        match stream.try_read(&mut byte) {
-            Ok(_) => return,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(_) => return,
-        }
-    }
 }
 
 /// 提交一条内部订阅动作并等 owner 回复。
@@ -802,7 +777,7 @@ async fn hangup(stream: &UnixStream) {
 async fn exchange(
     sender: &mpsc::Sender<Option<Request>>,
     admin: AdminAccess,
-    subscription: super::mgmt_api::Subscription,
+    subscription: Subscription,
     bytes: Vec<u8>,
 ) -> Option<Value> {
     let (reply, response) = oneshot::channel();
@@ -828,7 +803,7 @@ async fn exchange(
 /// 同一个 select 内，收到关闭或额外输入即停止，不必等下一次交互。这里只说明已观察到
 /// 关闭；此前已经写进内核的字节不被撤回。守卫与专用配额在 select 返回后自然释放。
 async fn serve_subscription(
-    subscribed: Subscribed,
+    subscribed: Subscribed<impl Stream>,
     sender: &mpsc::Sender<Option<Request>>,
 ) -> Result<()> {
     let Subscribed {
@@ -845,13 +820,8 @@ async fn serve_subscription(
     // 两侧都不发送任何消息。
     let (alive, _guard) = oneshot::channel::<()>();
     let driver = async {
-        let Some(first) = exchange(
-            sender,
-            admin,
-            super::mgmt_api::Subscription::Open { number, alive },
-            bytes,
-        )
-        .await
+        let Some(first) =
+            exchange(sender, admin, Subscription::Open { number, alive }, bytes).await
         else {
             return Ok(());
         };
@@ -872,7 +842,7 @@ async fn serve_subscription(
 
 /// 逐帧推进：每写完一帧才提交下一次拉取。
 async fn frames(
-    stream: &UnixStream,
+    stream: &impl Stream,
     sender: &mpsc::Sender<Option<Request>>,
     admin: AdminAccess,
     stream_id: u64,
@@ -885,7 +855,7 @@ async fn frames(
         let Some(frame) = exchange(
             sender,
             admin,
-            super::mgmt_api::Subscription::Next {
+            Subscription::Next {
                 number: stream_id,
                 epoch,
                 seq,
@@ -929,13 +899,29 @@ fn frame_envelope(value: &Value) -> Option<(u64, u64)> {
     Some((epoch, head))
 }
 
+/// 在同步调用方中提交一条本地命令。
+#[cfg(windows)]
+pub fn control(path: &Path, command: &str) -> Result<Value> {
+    crate::runtime::handle().block_on(client(path, command))
+}
+
+/// 在同步调用方中以指定身份提交一条管理命令。
+#[cfg(windows)]
+pub fn control_admin(
+    path: &Path,
+    command: &str,
+    identity: &bee_core::identity::Identity,
+) -> Result<Value> {
+    crate::runtime::handle().block_on(admin_client(path, command, identity))
+}
+
 /// Executes exactly one local request. Once bytes have been submitted, any missing or invalid
 /// result is unknown: a transport failure cannot reverse an already committed command.
-pub(super) async fn client(path: &Path, command: &str) -> Result<Value> {
+pub async fn client(path: &Path, command: &str) -> Result<Value> {
     client_inner(path, command, None).await
 }
 
-pub(super) async fn admin_client(
+pub async fn admin_client(
     path: &Path,
     command: &str,
     identity: &bee_core::identity::Identity,
@@ -957,25 +943,41 @@ async fn client_inner(
     let request: Value =
         serde_json::from_str(command).map_err(|_| invalid("BAD_CONTROL_COMMAND"))?;
     let wait = identity.is_some() && is_wait(&request);
-    let path = SocketPath::open(path, false)?;
-    let stat = path.metadata()?;
-    let directory = path.directory.metadata()?;
-    let mode = stat.st_mode & 0o7777;
-    let shared = identity.is_none()
-        && mode == 0o660
-        && stat.st_uid == directory.uid()
-        && stat.st_gid == directory.gid();
-    let private = mode == 0o600 && stat.st_uid == uid() && stat.st_uid == directory.uid();
-    if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK || !(shared || private) {
-        return Err(invalid("UNSAFE_CONTROL_SOCKET"));
-    }
     let deadline = Instant::now() + DEADLINE;
-    let stream = timeout_at(deadline, UnixStream::connect(&path.anchored))
-        .await
-        .map_err(|_| invalid("CONTROL_CONNECT_TIMEOUT"))??;
-    if identity.is_some() && !same_user(&stream) {
-        return Err(invalid("UNSAFE_CONTROL_PEER"));
-    }
+    #[cfg(unix)]
+    let stream = {
+        let path = SocketPath::open(path, false)?;
+        let stat = path.metadata()?;
+        let directory = path.directory.metadata()?;
+        let mode = stat.st_mode & 0o7777;
+        let shared = identity.is_none()
+            && mode == 0o660
+            && stat.st_uid == directory.uid()
+            && stat.st_gid == directory.gid();
+        let private = mode == 0o600 && stat.st_uid == uid() && stat.st_uid == directory.uid();
+        if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK || !(shared || private) {
+            return Err(invalid("UNSAFE_CONTROL_SOCKET"));
+        }
+        let stream = timeout_at(deadline, UnixStream::connect(&path.anchored))
+            .await
+            .map_err(|_| invalid("CONTROL_CONNECT_TIMEOUT"))??;
+        if identity.is_some() && !same_user(&stream) {
+            return Err(invalid("UNSAFE_CONTROL_PEER"));
+        }
+        stream
+    };
+    #[cfg(windows)]
+    let stream = windows::connect_slots(path, identity.is_some())?;
+    client_exchange(stream, command, identity, deadline, wait).await
+}
+
+async fn client_exchange(
+    stream: impl Stream,
+    command: &str,
+    identity: Option<&bee_core::identity::Identity>,
+    deadline: Instant,
+    wait: bool,
+) -> Result<Value> {
     let mut request = if let Some(identity) = identity {
         let challenge = timeout_at(deadline, read_line(&stream, MAX_CHALLENGE))
             .await
@@ -1017,7 +1019,7 @@ async fn client_inner(
     .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};

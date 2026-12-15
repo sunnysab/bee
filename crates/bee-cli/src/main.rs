@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod bench_cli;
 mod cli;
 #[cfg(target_os = "linux")]

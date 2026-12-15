@@ -48,7 +48,7 @@ pub(super) struct AdmittedData<'a> {
     mode: IngressMode,
     ingress: NodeId,
     socket: usize,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     kind: TransportKind,
     target: AdmittedDataTarget,
     checked: Option<bee_core::session::CheckedFrame>,
@@ -76,6 +76,10 @@ impl Node {
         now: u64,
         checked: Option<bee_core::session::CheckedFrame>,
     ) -> Result<AdmittedData<'a>> {
+        #[cfg(target_os = "linux")]
+        if self.kernel_relay_selected() || !self.kernel_endpoints.is_empty() {
+            return Err(Error::Invalid("DCO_KERNEL_OWNS_DATA"));
+        }
         let (_, label) = bee_wire::hop_fields(bytes)?;
         let binding = self.path_runtime.paths.labels.get(label)?;
         let (path, generation, mode) = (binding.path, binding.generation, binding.mode);
@@ -190,7 +194,7 @@ impl Node {
             mode,
             ingress: peer,
             socket: arrival.socket,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             kind,
             target: match action {
                 Action::Forward { next, mode, .. } => AdmittedDataTarget::Forward {
@@ -216,7 +220,7 @@ impl Node {
             mode,
             ingress: peer,
             socket: socket_index,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             kind,
             target,
         } = admitted;
@@ -276,12 +280,12 @@ impl Node {
                         if !matches!(mode, IngressMode::HopAuth { .. }) {
                             return Err(Error::Invalid("HOP_AUTH_REQUIRED"));
                         }
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", windows))]
                         {
                             self.bench_deliver(source, epoch, peer, kind, message, now)?;
                             return Ok(());
                         }
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(not(any(target_os = "linux", windows)))]
                         {
                             let _ = message;
                             return Err(Error::Invalid("BENCH_UNSUPPORTED"));
@@ -430,8 +434,12 @@ impl Node {
         options: SendOptions,
     ) -> Result<PreparedPacket> {
         self.check_native()?;
-        let route = self.path_runtime.paths.route(path, now / 1000)?;
         #[cfg(target_os = "linux")]
+        if !self.kernel_endpoints.is_empty() {
+            return Err(Error::Invalid("DCO_KERNEL_OWNS_DATA"));
+        }
+        let route = self.path_runtime.paths.route(path, now / 1000)?;
+        #[cfg(any(target_os = "linux", windows))]
         self.check_member_lease(route.peer, now, true)?;
         let ipv6 = self
             .path_runtime
@@ -656,15 +664,15 @@ impl Node {
                     continue;
                 }
                 // 入队之后、交付之前的最后一次授权：路由表、成员租约与策略都可能已经变化。
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 let queued_at = Some(
                     node.enrollment
                         .as_ref()
                         .map_or(0, |state| state.current_now()),
                 );
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", windows)))]
                 let queued_at: Option<u64> = None;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 if queued_at
                     .is_some_and(|now| node.check_member_lease(packet.peer, now, true).is_err())
                 {
@@ -715,7 +723,7 @@ impl Node {
             now,
             (hops, path_policy),
             &self.trust,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             self.enrollment.as_ref(),
         )
     }
@@ -755,6 +763,10 @@ impl Node {
     /// Replace the local packet policy. Local rules can only restrict access.
     /// Callers retain responsibility for updating local rules when their validity changes.
     pub fn set_local_packet_acl(&mut self, rules: Vec<bee_core::management::PacketFilterRule>) {
+        #[cfg(target_os = "linux")]
+        if !rules.is_empty() {
+            self.revoke_kernel_endpoint();
+        }
         self.access_gate.set_local_packet_acl(rules);
     }
 

@@ -3,7 +3,7 @@ mod admin_artifacts;
 mod audit;
 pub mod bridge;
 mod connectivity;
-mod control;
+use crate::local_control as control;
 pub mod dns;
 pub mod exposure;
 #[cfg(any(test, feature = "test-harness"))]

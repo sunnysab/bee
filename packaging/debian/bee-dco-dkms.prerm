@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    remove|upgrade|deconfigure)
+        if [ -d /var/lib/dkms/bee-dco/@VERSION@ ]; then
+            dkms remove -m bee-dco -v @VERSION@ --all
+        fi
+        ;;
+esac

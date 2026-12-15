@@ -1,7 +1,7 @@
 //! Shared bounded replay bitmap. Callers must authenticate before committing.
 //! A mutable borrow serializes each check/authenticate/commit transaction.
 pub(crate) struct Replay {
-    highest: Option<u64>,
+    highest: u64,
     bits: Vec<u64>,
 }
 impl Default for Replay {
@@ -17,42 +17,45 @@ impl Replay {
             return Err(crate::Error::Invalid("BAD_REPLAY_WINDOW"));
         }
         Ok(Self {
-            highest: None,
+            highest: 0,
             bits: vec![0; bits / 64],
         })
     }
 
-    fn width(&self) -> u64 {
-        self.bits.len() as u64 * 64
+    pub(crate) fn allows(&self, counter: u64) -> bool {
+        bee_dataplane::replay::allows(self.highest, &self.bits, counter)
     }
 
-    pub(crate) fn allows(&self, n: u64) -> bool {
-        if let Some(high) = self.highest
-            && n <= high
-        {
-            let delta = high - n;
-            if delta >= self.width() {
-                return false;
-            }
-            return self.bits[(n % self.width() / 64) as usize] & (1 << (n % 64)) == 0;
-        }
-        true
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unused(&self) -> bool {
+        self.bits.iter().all(|word| *word == 0)
     }
-    pub(crate) fn commit(&mut self, n: u64) {
-        let width = self.width();
-        if let Some(high) = self.highest
-            && n > high
-        {
-            if n - high >= width {
-                self.bits.fill(0);
-            } else {
-                for value in high + 1..=n {
-                    self.bits[(value % width / 64) as usize] &= !(1 << (value % 64));
-                }
-            }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn write_window(&self, output: &mut Vec<u8>) {
+        output.extend(self.highest.to_be_bytes());
+        for word in &self.bits {
+            output.extend(word.to_be_bytes());
         }
-        self.highest = Some(self.highest.map_or(n, |h| h.max(n)));
-        self.bits[(n % width / 64) as usize] |= 1 << (n % 64);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_window(&mut self, input: &[u8]) -> crate::Result<()> {
+        if input.len() != (1 + self.bits.len()) * 8 {
+            return Err(crate::Error::Invalid("DCO_WINDOW_SIZE"));
+        }
+        self.highest = u64::from_be_bytes(input[..8].try_into().expect("窗口上界"));
+        for (word, bytes) in self.bits.iter_mut().zip(input[8..].as_chunks::<8>().0) {
+            *word = u64::from_be_bytes(*bytes);
+        }
+        if self.highest != 0 && self.allows(self.highest) {
+            return Err(crate::Error::Invalid("DCO_WINDOW_INVALID"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit(&mut self, counter: u64) -> bool {
+        bee_dataplane::replay::commit(&mut self.highest, &mut self.bits, counter)
     }
 }
 

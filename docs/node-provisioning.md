@@ -37,6 +37,30 @@ bee identity show /absolute/device/identity
 
 撤销通过签名票据在网络中传播。票据本身有有效期（最长 1 小时），因此只有在该窗口内收到票据的节点才会执行撤销。离线超过该窗口的节点无法再验收这条撤销，永久证书仍可能被这些节点接受。需要可靠撤销时，应让节点在窗口内定期与网络同步，或使用治理链的 `RemoveMember`（要求在线同步）。当前没有持久撤销同步：让撤销事实进入治理链并要求离线节点重新上线时先同步治理状态再接受业务，是独立的后续能力。
 
+### Windows 用户态成员
+
+在 Windows MSVC 上用 `cargo build --locked -p bee-cli` 构建 `bee.exe`。成员状态使用本地 NTFS 和受保护的 DACL。用 `identity create` 创建成员目录和身份，向 Linux 管理员提供输出的 `public`，再导入管理员签发的包。包目录及其中的文件都必须是受保护对象：关闭权限继承，仅向设备账号、SYSTEM 和本机管理员授予访问权限，并显式设置 `OWNER RIGHTS`，防止属主通过隐式权限重新授权。普通复制和解压不一定保留这些权限。
+
+```powershell
+$bee = '.\target\debug\bee.exe'
+$device = "$env:LOCALAPPDATA\BeeMember"
+$package = "$env:LOCALAPPDATA\BeePackage"
+$identity = & $bee identity create "$device\identity" | ConvertFrom-Json
+$identity.public
+# 获得对应成员包并将受保护的文件放入 $package 后执行：
+& $bee member join --package $package $device
+```
+
+在第一个终端运行 `bee.exe member run --mode userspace <device>\member.toml`。在另一个终端使用同一账号指定配置中的 `control_socket` 查询状态和停止：
+
+```powershell
+$pipe = "\\.\pipe\bee-member-$($identity.node)"
+& $bee member status --socket $pipe --json
+& $bee member stop --socket $pipe
+```
+
+可按原配置重启；前台也响应 Ctrl+C 和 Ctrl+Break。生成的配置默认监听 loopback 临时端口；与其他设备建立连接时，须配置本机的具体监听地址及对端的 bootstrap 票据和端点。Windows 使用受保护的治理、IPAM、成员序号与授权状态，可选签名管理端点只支持查询。本入口不打开 TUN，不装载 Linux 服务注册表，也不支持 host、Guest、DHT 或端口映射配置。
+
 ### Android 离线治理视图
 
 Android 节点使用签名的 `governance.snap` 建立只读治理视图，并通过内存中的 IPAM 仲裁静态地址；成员权限、ACL 和地址校验仍由数据面执行。Android 不在线同步治理状态，也不接收动态地址声明。快照仅反映签发时的状态：管理员后续更改成员或策略后，需要运行 `bee network member refresh` 并重新向设备导入刷新后的成员材料。首次导入只验证快照的签名与网络上下文，不能证明它是最新版本，也不能防止首次导入旧快照。

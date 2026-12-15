@@ -29,7 +29,7 @@ pub(crate) struct PmtuLimit {
 }
 
 impl Node {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn active_source_paths(&self) -> Vec<(PathId, NodeId)> {
         self.path_runtime
             .paths
@@ -44,7 +44,7 @@ impl Node {
             .collect()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn log_lost_paths(&self, before: Vec<(PathId, NodeId)>, reason: &'static str) {
         for (path, peer) in before {
             if self.path_runtime.paths.phase(path) != Some(bee_path::Phase::Active) {
@@ -86,9 +86,6 @@ impl Node {
 
     pub(super) fn control_carrier_limit(&self, endpoint: Endpoint) -> usize {
         self.transports.control_carrier_limit(endpoint)
-    }
-    pub(crate) fn egress_budget(&self, peer: NodeId, endpoint: Endpoint) -> Result<usize> {
-        self.transports.egress_budget(peer, endpoint)
     }
     pub(crate) fn udp_pmtu_key(
         &self,
@@ -319,7 +316,7 @@ impl Node {
             return Err(Error::Invalid("WRONG_SOURCE"));
         }
         let target = *hops.last().ok_or(Error::Invalid("EMPTY_PATH"))?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         self.check_member_lease(target, now, true)?;
         let epoch = self
             .session_epoch(target)

@@ -94,7 +94,9 @@ fun registerBeeNodeTask(variantName: String, cargoProfile: String): String {
     val toolchainBin = linker.parentFile
     val target = "aarch64-linux-android"
     val output = layout.buildDirectory.file("generated/beeNode/$variantName/$beeNodeAbi/libbee_node.so")
-    val cargoArtifact = repoRoot.resolve("target/$target/$cargoProfile/libbee_node.so")
+    // Cargo 从工作目录解析相对路径，绝对路径则直接使用。
+    val targetDir = repoRoot.resolve(providers.environmentVariable("CARGO_TARGET_DIR").getOrElse("target"))
+    val cargoArtifact = targetDir.resolve("$target/$cargoProfile/libbee_node.so")
 
     tasks.register<Exec>(taskName) {
         group = "build"
@@ -125,6 +127,7 @@ fun registerBeeNodeTask(variantName: String, cargoProfile: String): String {
         )
 
         inputs.files(rustSources).withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.property("cargoTargetDir", targetDir.absolutePath)
         inputs.file(linker)
         outputs.file(output)
 

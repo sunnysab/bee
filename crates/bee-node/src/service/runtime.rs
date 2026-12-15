@@ -98,6 +98,17 @@ struct Signals {
     interrupt: tokio::signal::unix::Signal,
     terminate: tokio::signal::unix::Signal,
 }
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+}
+
 async fn stop_signal(signals: &mut Signals) {
     tokio::select! {
         _ = signals.interrupt.recv() => {},
@@ -987,7 +998,7 @@ fn scheduler_status(node: &Node, now: u64) -> Value {
     })
 }
 
-/// 可选的内核业务接口，缺省使用宿主 TUN。
+/// Linux 成员默认接入宿主 TUN，也可只运行用户态成员。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
@@ -998,11 +1009,7 @@ pub enum Mode {
 /// 在当前 network namespace 前台运行成员，直到收到控制停止或信号。
 pub fn run(config_path: &Path, permit_path: Option<&Path>, mode: Mode) -> Result<()> {
     crate::runtime::handle().block_on(async {
-        use tokio::signal::unix::{SignalKind, signal};
-        let signals = Signals {
-            interrupt: signal(SignalKind::interrupt())?,
-            terminate: signal(SignalKind::terminate())?,
-        };
+        let signals = Signals::new()?;
         let result = serve(config_path, permit_path, signals, mode).await;
         let _ = super::output::flush().await;
         result
@@ -1176,6 +1183,12 @@ async fn serve(
     }
     let mut cfg = member_config::Config::load(config_path, permit_path, mode)?;
     super::output::set_log_level(cfg.log_level);
+    if cfg.relay_backend == Some(crate::dco::RelayBackend::Kernel) {
+        crate::dco::Binding::check_relay(cfg.binds[0].is_ipv6())?;
+    }
+    if cfg.kernel_endpoint {
+        crate::dco::Binding::check_endpoint(cfg.binds[0].is_ipv6())?;
+    }
     let host = match mode {
         Mode::Host => Some(super::host::load(cfg.host_config.as_deref())?),
         Mode::Userspace => None,
@@ -1469,6 +1482,8 @@ async fn serve_config(
         statistics_mode,
         statistics_endpoint,
         path_mode,
+        relay_backend,
+        kernel_endpoint,
         path_policy,
         governance,
         aggregate,
@@ -1623,6 +1638,12 @@ async fn serve_config(
     let (mut bridge, mut guest) = open_initialized_service(&mut node, &directory, initialize, guest_bind, initialized, |node, guest| {
         for (ticket, endpoints) in bootstraps {
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
+        }
+        if let Some(backend) = relay_backend {
+            node.enable_member_relay(backend)?;
+        }
+        if kernel_endpoint {
+            node.enable_member_endpoint()?;
         }
         configure_member_peering(node, peering, &service_dir, host_start)?;
         let mut links = Vec::with_capacity(peering_dynamic.len());
@@ -1905,10 +1926,10 @@ async fn serve_config(
                 // 下面的 typed 分派，由 `handle` 建位置并用同一授权视图回帧。
                 if matches!(
                     &subscription,
-                    Some(super::mgmt_api::Subscription::Next { .. })
+                    Some(super::control::Subscription::Next { .. })
                 ) {
                     let Some(
-                        next @ super::mgmt_api::Subscription::Next { number, .. },
+                        next @ super::control::Subscription::Next { number, .. },
                     ) = subscription.take()
                     else {
                         continue;
@@ -1947,6 +1968,9 @@ async fn serve_config(
                             // Same value the `ready` line reports, so `show`/`stats` can state how
                             // this node is bound instead of guessing from a local configuration.
                             "policy":node.policy_name(),
+                            "kernel_relay":{"enabled":node.kernel_relay_selected(),"active":node.kernel_relay_active()},
+                            "kernel_endpoint":{"enabled":kernel_endpoint,"active":node.kernel_endpoint_epochs().next().is_some()},
+                            "kernel_dataplane":node.kernel_statistics(),
                             "members":node.trust.members.len(),
                             "peers":peer_status(&node,now),
                             "bridge":{"reads":bridge.stats.reads,"writes":bridge.stats.writes,"no_tun":bridge.stats.no_tun,"dropped":bridge.stats.dropped,"sent":bridge.stats.sent,"queued_packets":bridge.stats.queued_packets,"queued_retained_bytes":bridge.stats.queued_retained_bytes,"queue_peak_bytes":bridge.stats.queue_peak_bytes,"paced":bridge.stats.paced},
@@ -2122,6 +2146,8 @@ async fn serve_config(
         }
         Ok(())
     }.await;
+    let relay_cleanup = node.stop_kernel_relay(wall().unwrap_or(initial), start.elapsed().as_millis() as u64);
+    let endpoint_cleanup = node.stop_kernel_endpoint(wall().unwrap_or(initial), start.elapsed().as_millis() as u64);
     // 先结束本节点所有计算任务，再释放运输与主机设备。
     node.crypto = Default::default();
     let dns_cleanup = match dns.take() {
@@ -2165,6 +2191,8 @@ async fn serve_config(
         reply_to(reply, response);
     }
     result.and(dns_cleanup)?;
+    relay_cleanup?;
+    endpoint_cleanup?;
     reload_cleanup?;
     connectivity_cleanup?;
     host_cleanup?;

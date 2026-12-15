@@ -1,0 +1,274 @@
+//! Wintun 设备和环形缓冲区的独占句柄。
+use std::{
+    ffi::c_void,
+    io,
+    ptr::{self, NonNull},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use windows::{
+    Win32::{
+        Foundation::{
+            ERROR_BUFFER_OVERFLOW, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND,
+            FreeLibrary, HANDLE, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
+        NetworkManagement::{IpHelper::*, Ndis::NET_LUID_LH},
+        Security::{CheckTokenMembership, CreateWellKnownSid, PSID, WinBuiltinAdministratorsSid},
+        System::{
+            Com::CoCreateGuid,
+            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            Threading::WaitForSingleObject,
+        },
+    },
+    core::{GUID, PCWSTR, s, w},
+};
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+const RING_CAPACITY: u32 = 0x40000;
+type Raw = *mut c_void;
+
+struct Library(HMODULE);
+impl Drop for Library {
+    fn drop(&mut self) {
+        // SAFETY: LoadLibraryExW 取得的模块引用只在此处释放。
+        let _ = unsafe { FreeLibrary(self.0) };
+    }
+}
+
+struct Api {
+    _library: Library,
+    create: unsafe extern "system" fn(PCWSTR, PCWSTR, *const GUID) -> Raw,
+    close: unsafe extern "system" fn(Raw),
+    luid: unsafe extern "system" fn(Raw, *mut NET_LUID_LH),
+    start: unsafe extern "system" fn(Raw, u32) -> Raw,
+    end: unsafe extern "system" fn(Raw),
+    event: unsafe extern "system" fn(Raw) -> HANDLE,
+    receive: unsafe extern "system" fn(Raw, *mut u32) -> *mut u8,
+    release: unsafe extern "system" fn(Raw, *mut u8),
+    allocate: unsafe extern "system" fn(Raw, u32) -> *mut u8,
+    send: unsafe extern "system" fn(Raw, *mut u8),
+}
+
+impl Api {
+    fn load() -> io::Result<Self> {
+        // SAFETY: 固定文件名；主模块和依赖项均只从受系统保护的目录加载。
+        let library = Library(unsafe {
+            LoadLibraryExW(w!("wintun.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        }?);
+        macro_rules! symbol {
+            ($name:literal, $ty:ty) => {{
+                // SAFETY: DLL 引用保留在 Api 中，字段类型对应 Wintun SDK 中的原型。
+                unsafe {
+                    let export = GetProcAddress(library.0, s!($name))
+                        .ok_or_else(io::Error::last_os_error)?;
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(export)
+                }
+            }};
+        }
+        Ok(Self {
+            create: symbol!(
+                "WintunCreateAdapter",
+                unsafe extern "system" fn(PCWSTR, PCWSTR, *const GUID) -> Raw
+            ),
+            close: symbol!("WintunCloseAdapter", unsafe extern "system" fn(Raw)),
+            luid: symbol!(
+                "WintunGetAdapterLUID",
+                unsafe extern "system" fn(Raw, *mut NET_LUID_LH)
+            ),
+            start: symbol!(
+                "WintunStartSession",
+                unsafe extern "system" fn(Raw, u32) -> Raw
+            ),
+            end: symbol!("WintunEndSession", unsafe extern "system" fn(Raw)),
+            event: symbol!(
+                "WintunGetReadWaitEvent",
+                unsafe extern "system" fn(Raw) -> HANDLE
+            ),
+            receive: symbol!(
+                "WintunReceivePacket",
+                unsafe extern "system" fn(Raw, *mut u32) -> *mut u8
+            ),
+            release: symbol!(
+                "WintunReleaseReceivePacket",
+                unsafe extern "system" fn(Raw, *mut u8)
+            ),
+            allocate: symbol!(
+                "WintunAllocateSendPacket",
+                unsafe extern "system" fn(Raw, u32) -> *mut u8
+            ),
+            send: symbol!("WintunSendPacket", unsafe extern "system" fn(Raw, *mut u8)),
+            _library: library,
+        })
+    }
+}
+
+pub(crate) fn require_admin() -> io::Result<()> {
+    let mut sid = [0u32; 17]; // SECURITY_MAX_SID_SIZE，按 DWORD 对齐。
+    let mut size = size_of_val(&sid) as u32;
+    let sid = PSID(sid.as_mut_ptr().cast());
+    let mut member = false.into();
+    // SAFETY: SID 缓冲区对齐且长度准确；None 查询调用线程的有效令牌。
+    unsafe {
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut size)?;
+        CheckTokenMembership(None, sid, &mut member)?;
+    }
+    if member.as_bool() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "WINDOWS_HOST_REQUIRES_ADMINISTRATOR",
+        ))
+    }
+}
+
+struct Adapter {
+    api: Api,
+    handle: NonNull<c_void>,
+}
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        // SAFETY: 此句柄由 CreateAdapter 创建；Session 在 Adapter 之前释放。
+        unsafe { (self.api.close)(self.handle.as_ptr()) };
+    }
+}
+
+pub(super) struct Device {
+    adapter: Adapter,
+    session: NonNull<c_void>,
+    pub name: String,
+    pub luid: NET_LUID_LH,
+    pub guid: GUID,
+    pub index: u32,
+    pub generation: u64,
+}
+
+impl Device {
+    pub fn create() -> io::Result<Self> {
+        let api = Api::load()?;
+        // SAFETY: CoCreateGuid 无输入；Win32 转换函数的输出指针均指向可写存储。
+        let requested = unsafe { CoCreateGuid()? };
+        let name = format!("Bee-{:032x}", requested.to_u128());
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let mut luid = NET_LUID_LH::default();
+        // Windows 也会用 ERROR_INVALID_PARAMETER 表示格式有效但不存在的 alias 或 GUID。
+        let alias = unsafe { ConvertInterfaceAliasToLuid(PCWSTR(wide.as_ptr()), &mut luid) };
+        if !matches!(alias, ERROR_INVALID_PARAMETER | ERROR_NOT_FOUND) {
+            alias.ok()?;
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Bee adapter alias in use",
+            ));
+        }
+        let guid = unsafe { ConvertInterfaceGuidToLuid(&requested, &mut luid) };
+        if !matches!(guid, ERROR_INVALID_PARAMETER | ERROR_NOT_FOUND) {
+            guid.ok()?;
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Bee adapter GUID in use",
+            ));
+        }
+        // SAFETY: 两个名称是 NUL 结尾的宽字符串；GUID 在同步调用期间有效。
+        // 只调用创建 API，绝不按名称打开或接管已有的适配器。
+        let handle = unsafe { (api.create)(PCWSTR(wide.as_ptr()), w!("Bee"), &requested) };
+        let handle = NonNull::new(handle).ok_or_else(io::Error::last_os_error)?;
+        let adapter = Adapter { api, handle };
+        // SAFETY: Adapter 持有设备句柄，LUID 输出指向可写存储。
+        unsafe { (adapter.api.luid)(handle.as_ptr(), &mut luid) };
+        let row = interface(luid)?;
+        if row.InterfaceGuid != requested
+            || !row.Alias.starts_with(&wide)
+            || row.InterfaceIndex == 0
+        {
+            return Err(io::Error::other("WINDOWS_HOST_DEVICE_IDENTITY"));
+        }
+        // SAFETY: 适配器仍存活，容量为 SDK 允许的二次幂。
+        let session = unsafe { (adapter.api.start)(handle.as_ptr(), RING_CAPACITY) };
+        let session = NonNull::new(session).ok_or_else(io::Error::last_os_error)?;
+        Ok(Self {
+            adapter,
+            session,
+            name,
+            luid,
+            guid: row.InterfaceGuid,
+            index: row.InterfaceIndex,
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+        })
+    }
+
+    pub fn check(&self) -> io::Result<()> {
+        let row = interface(self.luid)?;
+        if row.InterfaceGuid != self.guid || row.InterfaceIndex != self.index {
+            return Err(io::Error::other("WINDOWS_HOST_DEVICE_CHANGED"));
+        }
+        Ok(())
+    }
+
+    pub async fn ready(&self) -> io::Result<()> {
+        // SAFETY: 事件归 session 所有；等待不关闭事件，也不移交其句柄。
+        let event = unsafe { (self.adapter.api.event)(self.session.as_ptr()) };
+        loop {
+            // 零超时，Tokio 定时等待可直接取消，关闭设备前无需等待额外线程退出。
+            match unsafe { WaitForSingleObject(event, 0) } {
+                WAIT_OBJECT_0 => return Ok(()),
+                WAIT_TIMEOUT => tokio::time::sleep(std::time::Duration::from_millis(4)).await,
+                _ => return Err(io::Error::last_os_error()),
+            }
+        }
+    }
+
+    pub fn read(&self) -> io::Result<Option<Vec<u8>>> {
+        let mut length = 0;
+        let session = self.session.as_ptr();
+        // SAFETY: session 存活，length 为有效输出；返回的包归该 session 所有。
+        let packet = unsafe { (self.adapter.api.receive)(session, &mut length) };
+        if packet.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_NO_MORE_ITEMS.0 as i32) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: SDK 保证 length 字节可读；复制完立即归还整包。
+        let bytes = unsafe { std::slice::from_raw_parts(packet, length as usize).to_vec() };
+        unsafe { (self.adapter.api.release)(session, packet) };
+        Ok(Some(bytes))
+    }
+
+    pub fn write(&self, packet: &[u8]) -> io::Result<()> {
+        let session = self.session.as_ptr();
+        // SAFETY: session 存活，调用者已把包长限制在设备 MTU 以内。
+        let buffer = unsafe { (self.adapter.api.allocate)(session, packet.len() as u32) };
+        if buffer.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_BUFFER_OVERFLOW.0 as i32) {
+                Err(io::ErrorKind::WouldBlock.into())
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: SDK 分配了请求的字节数，源不与环重叠；SendPacket 接管缓冲区。
+        unsafe {
+            ptr::copy_nonoverlapping(packet.as_ptr(), buffer, packet.len());
+            (self.adapter.api.send)(session, buffer);
+        }
+        Ok(())
+    }
+}
+
+fn interface(luid: NET_LUID_LH) -> io::Result<MIB_IF_ROW2> {
+    let mut row = MIB_IF_ROW2 {
+        InterfaceLuid: luid,
+        ..Default::default()
+    };
+    // SAFETY: row 已初始化，调用仅在返回前写入此行。
+    unsafe { GetIfEntry2Ex(MibIfEntryNormalWithoutStatistics, &mut row) }.ok()?;
+    Ok(row)
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // SAFETY: 独占 session 句柄，设备和 DLL 在此方法结束后才释放。
+        unsafe { (self.adapter.api.end)(self.session.as_ptr()) };
+    }
+}

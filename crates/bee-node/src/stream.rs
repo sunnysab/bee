@@ -134,7 +134,7 @@ impl<S: StreamIo> Framed<S> {
     ) -> io::Result<()> {
         self.enqueue_tagged(frame, None, Some(sequence))
     }
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, target_os = "linux", windows))]
     pub(crate) fn discard_local_publications(&mut self, current: Option<u64>) {
         self.output.retain(|frame| {
             frame.offset > 0 || frame.publication.is_none() || frame.publication == current
@@ -488,6 +488,13 @@ pub fn lab_pair(now: u64) -> io::Result<(TcpFrames, TcpFrames)> {
         Framed::new(server_tcp.into(), now),
     ))
 }
+
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::{NativeTcpFrames, NativeTcpIo, NativeTcpListener};
+#[cfg(target_os = "windows")]
+pub(crate) use windows::{is_interface_unavailable, native_client, native_listener};
 
 #[cfg(target_os = "linux")]
 pub(crate) use native_tcp::native_client_until;

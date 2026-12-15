@@ -1,6 +1,6 @@
 # 成员配置、运行与本地控制
 
-`bee member run [--mode host|userspace] [--policy FILE] <member.toml>` 在前台运行一个成员，缺省为 `host`。host 模式在进程当前 network namespace 创建 TUN，需要 Linux、`/dev/net/tun` 和 `CAP_NET_ADMIN`；userspace 模式不打开 TUN，也不安装内核路由。两个模式均通过本地控制 socket、SIGINT 或 SIGTERM 停止。隔离环境需要在启动进程之前选择其 network namespace。
+`bee member run [--mode host|userspace] [--policy FILE] <member.toml>` 在 Linux 前台运行一个成员，缺省为 `host`。host 模式在进程当前 network namespace 创建 TUN，需要 `/dev/net/tun` 和 `CAP_NET_ADMIN`；userspace 模式不打开 TUN，也不安装内核路由。两个模式均通过本地控制 socket、SIGINT 或 SIGTERM 停止。隔离环境需要在启动进程之前选择其 network namespace。
 
 [双成员快速开始](two-member-quickstart.md)演示 userspace 运行，[部署指南](deployment.md)介绍 host 模式。Guest 使用[独立配置](guest-runtime.md)。
 
@@ -17,6 +17,8 @@
 | `alias` | 本机别名，缺省为 `bee` |
 | `bind`、`listen_port`、`family_preference`、`interfaces` | Mesh UDP 监听与接口策略；支持 `IP:PORT` 或 `IFACE:PORT`，详见[连通性](member-connectivity.md) |
 | `bootstraps` | 对端票据路径及其外层 endpoint，详见[双成员快速开始](two-member-quickstart.md) |
+| `kernel_relay` | Linux 专用中继的实验选项，布尔值。省略时使用常规用户态成员。使用条件见[内核中继](#内核中继) |
+| `kernel_endpoint` | Linux 加密端点的实验选项，布尔值，默认关闭。使用条件见[内核端点](#内核端点) |
 | `control_socket` | 必填的本地控制 socket 绝对路径 |
 | `host_config` | 可选的宿主配置绝对路径；仅 host 模式加载 |
 | `[management]` | 必填的治理状态配置：`state_file`、`root`、`epoch`、`realm`；可选 `signer_file` 和 `initialize` |
@@ -37,15 +39,82 @@
 
 `--policy FILE` 以受保护的策略文件约束外层运输；省略时使用直接策略。配置本身不会代替成员、地址、服务或数据包授权。
 
+## 内核端点
+
+仅在自有隔离 QEMU 客体中使用，每台客体按[模块说明](../kernel-dco/README.md)加载一个 `bee_dco`。成员进程需要网络管理权限和进程密钥环访问权限。两端均使用具有数据权限且无中继权限的票据，双方的治理视图须包含对方、有效的同族内层地址分配和双向允许的节点 ACL。
+
+按[双成员快速开始](two-member-quickstart.md)准备成员目录，将双方的外层地址换成各自客体内可达的 IPv4 或 IPv6 地址，两端使用同一地址族。IPv6 地址用方括号包裹，例如 `[fd12:3456::1]:51820`，使用明确的非链路本地单播地址。以下是其中一端的顶层配置，保留入网生成的身份、信任根、治理状态及控制 socket 配置。另一端对调地址并引用本端票据。
+
+```toml
+kernel_endpoint = true
+bind = ["192.0.2.1:51820"]
+bootstraps = [
+  { ticket_file = "/srv/bee/peer/member.tckt", endpoints = ["192.0.2.2:51820"] },
+]
+```
+
+使用默认 `failover`。在 `bootstraps` 中指定 1 至 4 个具有数据权限的通信对端，含纯中继在内共最多 4 个邻居。需要中继时，两端还可加入仅有中继权限的邻居，每个邻居各使用一个与本机地址族相同的地址和端口组合。可用 `bee admin config reload` 提交完整的 `bootstraps` 列表来增删邻居。移除对端会撤销相关授权，重新加入要重新握手。直接更换同一邻居的票据或地址需要重启。所有成员的治理视图须包含沿途成员。收发路径须互为反向，邻居握手绑定相邻节点，端到端握手绑定通信对端。内核对每个对端只启用一对路径。默认优先跳数少的可用路径，要求优先中继时优先选中继。跳数相同则按双方节点 ID 确定方向，再比较路径 ID。路径发生切换时重新协商会话，期间可能丢包。按流分担和聚合请使用用户态后端。可在第三台客体按[内核中继](#内核中继)运行专用中继，用 `kernel_dataplane.counters.relay_packets` 的增量核对转发。
+
+省略 `--policy`、`tcp`、`connectivity`、`routing`、跨网配置和本地逐包 ACL。端点与内核中继互斥。内核端点只转发已授权地址对之间的 IPv4 和 IPv6 报文。双方通过签名 READY 协商 Bee 分片能力后，可以在帧预算 1200 字节的路径上使用 1280 字节的内层 MTU。存在需要逐包检查的治理规则时停止内核授权。
+
+在客体内给 `bee0` 配置与治理分配一致的内层地址。IPv6 业务需将 MTU 设置为至少 1280 字节，并确认双方支持分片或路径能承载完整的加密帧。示例假定两端为 `10.95.0.1` 和 `10.95.0.2`，外层路径帧预算为 1200 字节。第二台客体相应替换地址。
+
+```sh
+ip link set bee0 up mtu 1156
+ip addr add 10.95.0.1/24 dev bee0
+bee member run --mode userspace /srv/bee/member/member.toml
+```
+
+`userspace` 表示守护进程不创建宿主 TUN。两端自动建立邻居和端到端会话，双向路径激活后将尚未收发 DATA 的会话一次性移交内核。执行 `bee member status --socket "$SOCKET"` 查看 `kernel_endpoint.enabled` 和 `kernel_endpoint.active`。用双向 IP 流量及 `bee0` 的收发计数确认转发。`kernel_dataplane.active_endpoints` 显示内核当前有效的端点数。各对端独立续约和撤销，每次授权最多 3 秒，绑定失效后需要重新协商。执行 `bee member stop --socket "$SOCKET"` 并等待退出，再卸载模块。
+
+## 内核中继
+
+仅在自有隔离 QEMU 客体中试用。先按[模块说明](../kernel-dco/README.md)构建并在客体的初始网络命名空间加载 `bee_dco`，运行成员的账户需要网络管理权限和进程密钥环访问能力。此处 `--mode userspace` 表示成员不创建宿主 TUN；授权的中继 DATA 由模块转发。
+
+管理员先为两端签发具有数据权限的成员票据，再使用 `bee network member add` 的 `--relay --no-data` 为中继签发专用票据。三方的治理状态都需包含这三个成员，较早签发的成员包可用 `bee network member refresh` 更新。中继完成入网后，替换 `member.toml` 中的同名顶层字段，保留身份、信任根、治理配置和控制 socket：
+
+```toml
+kernel_relay = true
+bind = ["127.0.0.1:51820"]
+bootstraps = [
+  { ticket_file = "/srv/bee/left/member.tckt", endpoints = ["127.0.0.1:51821"] },
+  { ticket_file = "/srv/bee/right/member.tckt", endpoints = ["127.0.0.1:51822"] },
+]
+```
+
+中继只接受一个 IPv4 或 IPv6 监听地址，至少配置两个邻居，数量上限由 `limits.neighbors` 决定。每个邻居使用同一地址族内唯一的地址和端口组合，路径模式使用默认的 `failover`。省略 `--policy`、`tcp`、`connectivity`、`routing` 和跨网配置。可通过 `bootstraps` 热更新增删邻居。新增邻居须有可用的邻居槽位且地址未被占用，握手完成后才可转发。更换同一邻居的地址或票据、修改发现配置需要重启。内核能力不足时启动失败。
+
+```sh
+bee member run --mode userspace /srv/bee/relay/member.toml
+```
+
+在另一终端将 `SOCKET` 设置为配置中的 `control_socket`，执行 `bee member status --socket "$SOCKET"`。`kernel_relay.enabled` 表示已选择内核后端，`active` 表示运行时最近确认的绑定状态。单向路径激活后即可转发，反向通信需要另建路径。新增或释放路径时，其余路径保留已有重放窗口。等待授权期间控制报文正常处理，DATA 不转交用户态代发。
+
+使用纯中继票据时，显式配置 `kernel_relay = true` 选择内核中继，`kernel_relay = false` 选择可切换的专用用户态中继。两种配置使用相同的邻居和路径约束。启动后可通过[管理 API](management-api.md) 的 `config.reload` 切换。管理员须具备本地操作权限及全网 `MANAGE_PEERING` 权限。以下示例中的 `PATCH` 是只含 `kernel_relay = false` 的 TOML 文件，`GENERATION` 是当前配置代次。
+
+```sh
+bee admin config reload "$PATCH" --base-generation "$GENERATION" --socket "$ADMIN_SOCKET" --admin-key "$ADMIN_KEY"
+```
+
+默认只修改运行中的后端，追加 `--durable` 可持久化配置。检查返回值中的 `state` 与 `effective.state`，再查询成员状态。切换时保留有效路径和重放窗口，无法确认窗口归属时撤销相关路径。省略了 `kernel_relay` 的普通成员需要先显式配置专用中继并重启。
+
+验证时核对两端收到的 IP 包及 `/sys/class/net/bee0/statistics/tx_packets` 的增量。授权受成员票据、治理角色、地址和路径有效期共同限制。授权失效后旧路径停止转发，恢复通信需要重新建路。停止时执行 `bee member stop --socket "$SOCKET"`，等进程退出后再卸载模块。
+
+## 内核转发统计
+
+`bee member status` 和管理接口 `node.status` 的 `kernel_dataplane` 字段显示内核当前报告的模式、授权状态和计数器。没有本地绑定时返回 `null`，查询失败时返回 `{"error":"DCO_STATE_UNAVAILABLE"}`，其他成员状态仍可读取。计数器从模块加载起累计，跨绑定保留。比较两次采样的差值可区分中继提交、端点交付、来源不符、认证失败、重放及过期丢包。统计口径见[内核绑定状态与统计](../kernel-dco/README.md#generic-netlink-绑定状态与统计)。
+
 ## 宿主 TUN 入口
 
-宿主配置控制 TUN 名、允许的私有地址前缀、可选 GSO 与共存规则。未指定 `host_config` 时使用内置默认值；需要定制时由管理员创建 root 所有的配置，并在成员 TOML 顶层指定其绝对路径。`host-config` 不覆盖已有文件：
+宿主配置控制 TUN 名、允许的私有地址前缀、可选 GSO 与共存规则。未指定 `host_config` 时先读取 `/etc/bee/host.toml`，该文件不存在时才使用内置默认值。需要定制时由管理员创建 root 所有的配置，并在成员 TOML 顶层指定其绝对路径。`host-config` 不覆盖已有文件：
 
 ```bash
 sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.toml
 ```
 
 例如在成员配置的首个表之前加入 `host_config = "/etc/bee/host.toml"`。修改身份、监听、bootstrap、治理或 DHT 等成员设置时编辑服务实际读取的 `member.toml`；修改 TUN 名、允许的地址前缀、GSO 或共存规则时编辑它指向的 `host.toml`。两者是不同用途的文件，`host.toml` 由成员配置引用，不用于指定成员配置路径。host 配置接受 `tun_name`、`allowed_prefixes`、可选 `tun_gso` 和 `coexist`。地址范围应覆盖该成员要物化的地址，并与外层传输地址分开。`tun_gso` 省略时自动协商，`true` 强制，`false` 禁用。网卡和路由属于启动进程所在的 network namespace。
+
+在独立 user namespace 中以 root 运行 host 模式时，将宿主 UID/GID 0 映射为 namespace 内的 0。若成员文件或可执行文件位于普通用户的 `0700` 主目录内，再将该目录的 UID/GID 原样映射；仅映射 root 无法遍历所有者未映射的目录。成员文件和控制 socket 父目录仍须由运行用户所有，控制目录可使用 `0700`。如果实验需要与宿主的 `/etc/bee/host.toml` 分开，可显式指定另一个受保护的 `host_config`，或仅在独立 mount namespace 中遮盖 `/etc/bee`。使用 pasta 转发时，从外层附加到已建立的 network namespace（`--netns-only --netns`），保持 Bee 进程原有的 UID/GID 映射。
 
 ## 诊断 host 启动
 
@@ -64,6 +133,20 @@ sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.
 | `first_peering_rx` | 成功处理首个发往本机或本网的跨网 IP 包 |
 
 在只有一条跨网映射的环境中，让对端持续发送 `ping -D -i 0.05`，只重启被测成员。用同一主机记录的路由事件和 ping 序号核对恢复时间。`ready` 表示本地启动就绪；跨网恢复应以实际收到 Echo Reply 为准。
+
+## Windows 前台成员
+
+Windows 缺省使用 `userspace`，标准用户可运行，无需 Wintun。`host` 必须显式指定，并从提升权限的 PowerShell 启动。使用 `bee member join` 生成配置，在 `bind` 中指定实际承载 Mesh UDP 的本地 `IP:PORT`，例如 `192.168.50.20:48120`。不要填写通配地址或 Bee 自己的 TUN 地址。多网卡可配置多个本地地址：每个 UDP socket 固定使用其核验过的接口，系统默认出口改变时不会改走 Bee TUN。若接口身份或地址改变，使用更新后的地址重新启动。
+
+从 [Wintun 官网](https://www.wintun.net/) 获取官方签名发行包。验证 `wintun.dll` 的 Authenticode 签名后，由管理员将与 Bee 进程架构匹配的 DLL 安装到 Windows 系统目录（x64 的 `%SystemRoot%\System32`）。Bee 不打包 DLL，只从系统目录加载；无需从其他 VPN 软件复制 DLL。首次启动由 Wintun 安装签名驱动。Bee 停止时仅移除自己的适配器，不卸载共享驱动。
+
+```powershell
+bee member run --mode host C:\path\to\member.toml
+bee member status --socket '\\.\pipe\<配置中的管道名>' --json
+bee member stop --socket '\\.\pipe\<配置中的管道名>'
+```
+
+Windows host 仅支持本网成员间的本机 L3 流量：IPv4 使用 RFC 1918 地址，IPv6 使用 ULA，使用从治理视图确认的 `/32`、`/128`，MTU 为 1280。`tun.applied` 显示已回读确认的配置版本和设备代次，初次配置或撤路时可为空；发送环满时丢弃整包并累加 `tun.ring_full_drops`。可用本地命名管道或 Ctrl+C、Ctrl+Break 正常停止。Windows 不支持 Linux `--policy`、`host_config`、LAN 转发、NAT、Guest、Service 代理、跨网路由或 raw socket；可在操作系统防火墙中按应用、接口、端口配置访问范围。
 
 ## 控制权限与结果
 

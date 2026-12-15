@@ -36,7 +36,7 @@ impl Node {
         let noise_precharged = admitted.noise_precharged();
         let address = endpoint.address;
         match &e.payload {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Payload::Punch { .. } => {
                 if !self.live(now).contains(&ingress)
                     || !self.session_engine.hop_preferred.contains_key(&ingress)
@@ -51,7 +51,7 @@ impl Node {
                 }
                 result
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Payload::Management { message } => {
                 if e.origin != ingress
                     || e.recipient != self.id()
@@ -65,7 +65,7 @@ impl Node {
                 self.receive_management(ingress, message, wall, now)?;
                 Ok(Vec::new())
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Payload::Autonomy { record } => {
                 if e.origin != ingress
                     || e.recipient != self.id()

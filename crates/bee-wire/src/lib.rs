@@ -8,80 +8,15 @@ pub mod guest;
 pub mod pmtu;
 pub mod stun;
 
-pub const HEADER_LEN: usize = 12;
-pub const TAG_LEN: usize = 16;
+pub use bee_dataplane::{
+    DATA_PREFIX, DataHeader, HEADER_LEN, MIN_LEN, TAG_LEN, WireError, hop_fields,
+};
 /// Per-hop HopAuth tag appended after the end-to-end DATA frame and its AEAD tag.
 pub const HOP_TAG_LEN: usize = 16;
-pub const MIN_LEN: usize = HEADER_LEN + TAG_LEN;
 /// 最小可接受的 DATA 帧预算。
 pub const DATA_FRAME_MIN: usize = 1200;
 /// Largest DATA frame budget accepted on a verified path.
 pub const DATA_FRAME_MAX: usize = 1472;
-pub const DATA_PREFIX: u8 = 0x11;
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum WireError {
-    Short,
-    Type,
-    Invalid,
-    TooLong,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DataHeader {
-    pub ttl: u8,
-    pub label: u16,
-    pub counter: u64,
-}
-
-/// Relay validation reads only bytes 0..4, never the Counter or ciphertext.
-pub fn hop_fields(frame: &[u8]) -> Result<(u8, u16), WireError> {
-    if frame.len() < MIN_LEN {
-        return Err(WireError::Short);
-    }
-    if frame.len() > u16::MAX as usize {
-        return Err(WireError::TooLong);
-    }
-    if !matches!(frame[0], DATA_PREFIX | fragment::DATA_PREFIX) {
-        return Err(WireError::Type);
-    }
-    let ttl = frame[1];
-    let label = u16::from_be_bytes([frame[2], frame[3]]);
-    if ttl == 0 || label == 0 {
-        return Err(WireError::Invalid);
-    }
-    Ok((ttl, label))
-}
-
-impl DataHeader {
-    pub fn decode(frame: &[u8]) -> Result<Self, WireError> {
-        let (ttl, label) = hop_fields(frame)?;
-        Ok(Self {
-            ttl,
-            label,
-            counter: u64::from_be_bytes(frame[4..12].try_into().expect("length checked")),
-        })
-    }
-
-    pub fn encode_prefix(&self) -> Result<[u8; HEADER_LEN], WireError> {
-        self.encode_with_prefix(DATA_PREFIX)
-    }
-
-    pub fn encode_with_prefix(&self, prefix: u8) -> Result<[u8; HEADER_LEN], WireError> {
-        if !matches!(prefix, DATA_PREFIX | fragment::DATA_PREFIX) {
-            return Err(WireError::Type);
-        }
-        if self.ttl == 0 || self.label == 0 {
-            return Err(WireError::Invalid);
-        }
-        let mut out = [0; HEADER_LEN];
-        out[0] = prefix;
-        out[1] = self.ttl;
-        out[2..4].copy_from_slice(&self.label.to_be_bytes());
-        out[4..12].copy_from_slice(&self.counter.to_be_bytes());
-        Ok(out)
-    }
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FrameKind {
