@@ -55,6 +55,7 @@ def experiment(bee, work, workers):
         return ["nsenter", f"--net=/proc/{owners[i].pid}/ns/net", "--"]
 
     public = []
+    node_ids = []
     for i in MEMBERS:
         owner = subprocess.Popen(["unshare", "--net", "--", "sleep", "90"])
         owners.append(owner)
@@ -71,7 +72,9 @@ def experiment(bee, work, workers):
             run(*namespace(i), "ip", "link", "set", name, "up")
         run(*namespace(i), "ip", "addr", "add", outer(i) + "/24", "dev", "eth0")
         devices[i].mkdir(mode=0o700)
-        key = json.loads(run(bee, "identity", "create", devices[i] / "identity"))["public"]
+        identity = json.loads(run(bee, "identity", "create", devices[i] / "identity"))
+        key = identity["public"]
+        node_ids.append(identity["node"])
         public.append(key)
         run(bee, "network", "member", "add", "--network", network, "--public", key,
             "--address", inner(i), "--out", work / f"issue{i}")
@@ -117,13 +120,22 @@ def experiment(bee, work, workers):
             return round((received - start) * 1000), round((received - sent) * 1000)
 
         ready, paths, replies, latency, pings = {}, {}, {}, {}, {}
+        stages = {"management_ms": {}, "session_ms": {}, "send_ms": {},
+                  "bootstrap_hop_ms": {}, "bootstrap_path_ms": {},
+                  "ready_ms": ready, "path_ms": paths, "reply_ms": replies}
+
+        def statistics(i):
+            return json.loads(run(bee, "member", "stats", "--socket", devices[i] / "member.sock",
+                                  "--json"))
+
         def counters(i):
-            stats = json.loads(run(bee, "member", "stats", "--socket", devices[i] / "member.sock",
-                                   "--json"))
+            stats = statistics(i)
             bridge = stats["bridge"]
             return {key: bridge[key] for key in ("reads", "writes", "sent", "dropped",
                                                   "path_wait", "path_wait_expired")} | {
-                "drops": stats["mesh"]["drop_reasons"]}
+                "drops": stats["mesh"]["drop_reasons"],
+                "sent_data": stats["mesh"]["sent_data"],
+                "delivered": stats["mesh"]["delivered"]}
 
         peaks = {i: {} for i in MEMBERS}
         while time.monotonic() - start < 25:
@@ -139,27 +151,40 @@ def experiment(bee, work, workers):
                 if state is None:
                     continue
                 elapsed = round((time.monotonic() - start) * 1000)
+                if state["management_ready"]:
+                    stages["management_ms"].setdefault(i, elapsed)
+                if sample["sessions"]:
+                    stages["session_ms"].setdefault(i, elapsed)
                 if state["address_forwarding_ready"] and state["node_ipv4"] == inner(i):
                     ready.setdefault(i, elapsed)
                 if sample["paths"]:
                     paths.setdefault(i, elapsed)
                 if i in CLIENTS and i in ready and 0 in ready and i not in pings:
+                    stages["send_ms"][i] = elapsed
                     pings[i] = workers.submit(echo, i)
+                if i in CLIENTS and i not in stages["bootstrap_path_ms"]:
+                    stats = statistics(i)
+                    observed = round((time.monotonic() - start) * 1000)
+                    if any(peer["node"] == node_ids[0] and peer.get("hop_epoch_installed")
+                           for peer in stats["members_detail"]):
+                        stages["bootstrap_hop_ms"].setdefault(i, observed)
+                    if any(path["peer"] == node_ids[0] for path in stats["paths"]):
+                        stages["bootstrap_path_ms"][i] = observed
                 if i in pings and pings[i].done() and i not in replies:
                     try:
                         replies[i], latency[i] = pings[i].result()
                     except subprocess.SubprocessError:
                         report("echo_failed", member=i, resources=state["resources"],
-                               ready_ms=ready, path_ms=paths, reply_ms=replies,
+                               **stages,
                                counters={j: counters(j) for j in MEMBERS})
                         raise
             if len(replies) == len(CLIENTS) and len(paths) == len(MEMBERS):
-                report(event, ready_ms=ready, path_ms=paths, reply_ms=replies,
+                report(event, **stages,
                        echo_ms=latency, peaks=peaks, final=samples,
                        counters={j: counters(j) for j in MEMBERS})
                 return
             time.sleep(0.1)
-        report("timeout", ready_ms=ready, path_ms=paths, reply_ms=replies, peaks=peaks)
+        report("timeout", **stages, peaks=peaks)
         raise RuntimeError("RECONNECT_TIMEOUT")
 
     try:
