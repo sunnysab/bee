@@ -499,7 +499,8 @@ impl Installer {
                 label: None,
                 next_label: 0,
                 input_mode: None,
-                next_mode: None,
+                // 首个 OFFER 可能在换钥后才到达，REQUEST 发出时就要固定下一跳代次。
+                next_mode: Some(access.neighbors[&r.hops[1]]),
                 phase: Phase::Pending,
                 install_at: now,
                 deadline: 0,
@@ -860,6 +861,9 @@ impl Installer {
             }
             return match p.phase {
                 Phase::Dead | Phase::Draining => Err(Error::Invalid("PATH_DEAD")),
+                Phase::Pending if !self.current_modes(r.path, access) => {
+                    Err(Error::Invalid("STALE_HOP_EPOCH"))
+                }
                 _ if index + 1 == r.hops.len() => Ok(vec![self.offer(r.path)?]),
                 _ => Ok(vec![Effect::Forward {
                     next: r.hops[index + 1],
@@ -896,7 +900,7 @@ impl Installer {
                 label,
                 next_label: 0,
                 input_mode: Some(access.neighbors[&ingress]),
-                next_mode: None,
+                next_mode: r.hops.get(index + 1).map(|next| access.neighbors[next]),
                 phase: Phase::Pending,
                 install_at: now,
                 deadline: 0,
@@ -987,15 +991,11 @@ impl Installer {
             return Err(Error::Invalid("BAD_OFFER_DOWNSTREAM"));
         }
         let p = &self.paths[path];
-        if let Some(mode) = p.next_mode
-            && mode != *offered_ingress
-        {
+        if stored.is_some() && p.next_mode != Some(*offered_ingress) {
             return Err(Error::Invalid("OFFER_MODE_CHANGED"));
         }
         if phase == Phase::Pending
-            && (access.neighbors.get(&up) != Some(offered_ingress)
-                || p.input_mode
-                    .is_some_and(|mode| access.neighbors.get(&hops[pindex - 1]) != Some(&mode)))
+            && (p.next_mode != Some(*offered_ingress) || !self.current_modes(*path, access))
         {
             return Err(Error::Invalid("STALE_HOP_EPOCH"));
         }
@@ -1031,7 +1031,6 @@ impl Installer {
         if pindex == 0 {
             let p = self.paths.get_mut(path).expect("checked");
             p.label = Some(*label);
-            p.next_mode = Some(*offered_ingress);
             let target = hops[n - 1];
             Ok(vec![Effect::New {
                 next: up,
@@ -1061,7 +1060,6 @@ impl Installer {
             let p = self.paths.get_mut(path).expect("checked");
             p.label = Some(own);
             p.next_label = *label;
-            p.next_mode = Some(*offered_ingress);
             Ok(vec![self.offer(*path)?])
         }
     }

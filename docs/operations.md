@@ -58,6 +58,8 @@ bee doctor --target fd42::8 --udp 53 --json
 | `bridge.path_wait.pending` 增加，随后 `bridge.path_wait_expired` 增加 | 报文在[首包等待期限](member-connectivity.md#linux-主机模式的首包等待)内未发出。按目标 NodeID 查 `paths[].peer`，其他成员已有会话或路径不代表该目标可达。确认目标路径可用后，由应用重新发起请求。 |
 | 直连失效后，目标只有 `direct=true` 的路径 | 核对中继成员的票据、治理授权、两段邻居连通性和本地路径策略。若配置了仅直连，不能自动改走中继。 |
 | 同一目标同时有直连和中继路径 | 对照两端 `paths[].next_hop` 和各传输的 `tx_frames` 增量，按[中继回退和直连恢复](member-connectivity.md#核实中继回退和直连恢复)判断实际去程与回程。刚恢复的直连可能还在等新的探测应答。 |
+| 换址后 `hop_epoch_installed=true`，但 `validated_tuples=0` | 在 `members_detail` 中按相邻成员的 NodeID 检查。旧密钥仍在，当前 UDP 地址对尚未验证。用 `bee member show` 核对本机绑定地址及该邻居的 `live endpoints`，再检查接口和到对端的路由。没有邻居记录时这两个字段会省略。 |
+| 两端均已验证相邻地址，但仅一个方向有路径 | 两端分别在 `paths` 中查找指向对方的路径。若经过中继，分别核对各自的 `next_hop`。只有去程路径时，请求可能已送达，回包仍在等待建路。对照两端的 `mesh.delivered` 与 `bridge.path_wait` 判断哪一端还在等待。 |
 | `mesh.drop_reasons.STALE_HOP_EPOCH` 增加 | 检查相邻节点是否重启或反复更换端点。已绑定旧逐跳密钥的待安装路径会在维护时终止。检查随后是否出现新的路径 ID 并实际收发。仅一次旧帧拒绝无法证明当前连接仍有故障。 |
 
 ## 跨网 TCP 重传排查

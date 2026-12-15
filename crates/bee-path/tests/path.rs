@@ -1170,11 +1170,17 @@ fn pending_relay_releases_an_unlabeled_path_and_forwards_teardown() {
     sim.chain(&[0, 1, 2]);
     let request = sim.request(&[0, 1, 2], pid(52), 1, 60);
     let start = sim.try_start(0, request, 0).unwrap();
-    let (_, hop1, _) = sim.apply(0, start.into_iter().next().unwrap(), None, 0);
+    let (_, hop1, incoming) = sim.apply(0, start.into_iter().next().unwrap(), None, 0);
     // The relay is pending and owns no inbound label before the terminal OFFER.
     assert_eq!(sim.inst[1].phase(pid(52)), Some(bee_path::Phase::Pending));
     assert_eq!(sim.inst[1].labels.occupied(), 0);
     assert!(matches!(hop1.as_slice(), [Effect::Forward { .. }]));
+    // 尚未收到 OFFER 时下游换钥，旧请求不能继续转发，但仍允许显式释放。
+    sim.neighbors[1].insert(sim.ids[2], IngressMode::HopAuth { epoch: [9; 16] });
+    assert!(matches!(
+        sim.try_handle(1, &incoming, sim.ids[0], 0),
+        Err(bee_core::Error::Invalid("STALE_HOP_EPOCH"))
+    ));
     let release = Envelope {
         issued: 0,
         id: pid(0x73),
@@ -1546,7 +1552,19 @@ fn offered_epoch_and_pending_commit_mode_cannot_drift() {
         sim.try_handle(0, &offer, peer, 0),
         Err(bee_core::Error::Invalid("OFFER_MODE_CHANGED"))
     ));
+    // 另一路径已发出 REQUEST，换钥发生在首份 OFFER 到达之前。
+    let waiting = sim.request(&[0, 1], pid(41), 1, 60);
+    sim.try_start(0, waiting, 0).unwrap();
+    let mut late = offer.clone();
+    if let Payload::Offer { ingress, path, .. } = &mut late.payload {
+        *ingress = expected;
+        *path = pid(41);
+    }
     sim.neighbors[0].insert(peer, IngressMode::HopAuth { epoch: [8; 16] });
+    assert!(matches!(
+        sim.try_handle(0, &late, peer, 1),
+        Err(bee_core::Error::Invalid("STALE_HOP_EPOCH"))
+    ));
     let ready = Envelope {
         issued: 0,
         id: pid(0xc2),
@@ -1568,13 +1586,17 @@ fn offered_epoch_and_pending_commit_mode_cannot_drift() {
     ));
     assert_eq!(sim.inst[0].active_count(), 0);
     // 已固定的逐跳密钥代次不能再完成安装，维护时应通知对端并释放待安装名额。
-    assert!(matches!(
-        sim.tick_at(0, 1).as_slice(),
-        [Effect::New {
-            next,
-            payload: Payload::Abort { reason: bee_path::REASON_REVOKED, .. },
-            ..
-        }] if *next == peer
-    ));
-    assert_eq!(sim.inst[0].phase(pid(40)), Some(bee_path::Phase::Dead));
+    let effects = sim.tick_at(0, 1);
+    assert_eq!(effects.len(), 2);
+    for id in [pid(40), pid(41)] {
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::New {
+                next,
+                payload: Payload::Abort { path, reason: bee_path::REASON_REVOKED, .. },
+                ..
+            } if *next == peer && *path == id
+        )));
+        assert_eq!(sim.inst[0].phase(id), Some(bee_path::Phase::Dead));
+    }
 }
