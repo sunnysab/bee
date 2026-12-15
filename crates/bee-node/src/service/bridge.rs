@@ -1015,6 +1015,10 @@ impl Bridge {
             self.stats.path_wait.full += 1;
             return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
         }
+        // 对端重启后，首个回包可能正在等本地的反向建路重试。
+        if !self.waiting.iter().any(|queued| queued.peer == peer) {
+            node.resume_initial_requests(Some(peer), now);
+        }
         self.waiting.push_back(Waiting {
             queued_at: now,
             peer,

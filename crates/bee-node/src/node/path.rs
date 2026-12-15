@@ -29,7 +29,7 @@ pub(crate) struct PmtuLimit {
 }
 
 impl Pending {
-    fn initial_request(&self, public: &[u8; 32]) -> Option<PathId> {
+    fn initial_request(&self, public: &[u8; 32], peer: Option<NodeId>) -> Option<PathId> {
         let frame = bee_wire::envelope::SignedFrame::decode(
             &self.packet.bytes,
             bee_wire::envelope::STREAM_MAX,
@@ -39,7 +39,11 @@ impl Pending {
             return None;
         }
         match Payload::decode(frame.header.message_type, frame.payload).ok()? {
-            Payload::Request(request) if request.generation == 1 => Some(request.path),
+            Payload::Request(request)
+                if request.generation == 1 && peer.is_none_or(|id| id == request.target) =>
+            {
+                Some(request.path)
+            }
             _ => None,
         }
     }
@@ -48,13 +52,13 @@ impl Pending {
 impl Node {
     // 同时入网的对端可能也刚结束地址观察。只提前一次已有重试，保留最后一次重试机会。
     #[cfg(target_os = "linux")]
-    pub(crate) fn resume_initial_requests(&mut self, now: u64) {
+    pub(crate) fn resume_initial_requests(&mut self, peer: Option<NodeId>, now: u64) {
         let public = self.identity.public();
         let retry = now.saturating_add(RETRIES[0]);
         for pending in self.pending.values_mut() {
             if pending.next_at > retry
                 && pending.attempt + 1 < RETRIES.len()
-                && let Some(path) = pending.initial_request(&public)
+                && let Some(path) = pending.initial_request(&public, peer)
                 && self.path_runtime.paths.phase(path) == Some(bee_path::Phase::Pending)
             {
                 pending.next_at = retry;
@@ -427,7 +431,7 @@ impl Node {
     pub(crate) fn abort_failed_install(&mut self, path: PathId, wall: u64, now: u64) {
         let public = self.identity.public();
         self.pending
-            .retain(|_, pending| pending.initial_request(&public) != Some(path));
+            .retain(|_, pending| pending.initial_request(&public, None) != Some(path));
         // Transition before best-effort teardown, even if signing or sending RELEASE also fails.
         // Preserve the original installation error; never clear signature windows or floors.
         if let Ok(effects) = self.path_runtime.paths.release(path, now / 1000) {
