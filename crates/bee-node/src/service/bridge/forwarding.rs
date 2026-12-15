@@ -268,7 +268,7 @@ impl Bridge {
             _ => return Err(Error::Invalid("PEERING_MEMBER_EGRESS_DENIED")),
         };
         let flow = ip_flow(&received.packet)?;
-        let quote = hop::quoted_time_exceeded(ip, &received.packet, node.transports.tun_mtu);
+        let quote = hop::quoted_error(ip, &received.packet, node.transports.tun_mtu);
         let quoted = quote.as_deref().map(PacketView::parse).transpose()?;
         if quoted.is_some_and(|quoted| {
             quoted.source() != destination
@@ -278,7 +278,6 @@ impl Bridge {
             return Err(Error::Invalid("PEERING_FIREWALL_DENIED"));
         }
         if egress == ForwardTo::Tun {
-            check_len(&received.packet, node.transports.tun_mtu)?;
             node.check_packet_acl(remote, false, &received.packet, Some(now))?;
             if flow.protocol == 6
                 && !node.service_external_tcp_allowed(flow.destination_port, wall, now)?
@@ -322,7 +321,29 @@ impl Bridge {
             }
         };
         match egress {
-            ForwardTo::Tun => write_tun(self.host.as_mut(), &received.packet)?,
+            ForwardTo::Tun => {
+                let mtu = node.transports.tun_mtu;
+                if received.packet.len() > mtu {
+                    // 仅对获准且要求禁止分片的原始业务包回应，不为丢弃的包提交连接状态。
+                    if self.host.is_some()
+                        && quoted.is_none()
+                        && (source.is_ipv6() || received.packet[6] & 0x40 != 0)
+                    {
+                        let error = hop::error_packet(
+                            hop::IcmpError::PacketTooBig,
+                            &received.packet,
+                            destination,
+                            source,
+                            mtu,
+                        )?;
+                        node.check_packet_acl(remote, true, &error, Some(now))?;
+                        node.send_peering_ip(context, &error, wall, now)?;
+                        self.stats.sent += 1;
+                    }
+                    return Err(Error::Invalid("PEERING_MTU_EXCEEDED"));
+                }
+                write_tun(self.host.as_mut(), &received.packet)?;
+            }
             ForwardTo::Member(peer) => {
                 if !node.is_aggregate_flow(flow) && !node.mesh_path_ready(peer, now) {
                     node.connect_mesh(peer)?;
@@ -397,7 +418,13 @@ impl Bridge {
             node.business_ip(own, is_v6, wall)
         }
         .ok_or(Error::Invalid("PEERING_ICMP_NO_SOURCE"))?;
-        let error = hop::time_exceeded(original, source, ip.source(), node.transports.tun_mtu)?;
+        let error = hop::error_packet(
+            hop::IcmpError::TimeExceeded,
+            original,
+            source,
+            ip.source(),
+            node.transports.tun_mtu,
+        )?;
         match reverse {
             ForwardTo::Member(peer) => {
                 node.send_mesh(peer, ip_flow(&error)?, &error, 8, now)?;

@@ -395,18 +395,45 @@ fn ipv6_hop_limit_updates_and_time_exceeded_quotes_the_original() {
     assert!(hop::decrement(&mut packet).unwrap());
     assert_eq!(packet[7], 1);
     assert!(!hop::decrement(&mut packet).unwrap());
-    let mut error =
-        hop::time_exceeded(&packet, router.into(), src.into(), crate::tun::MTU).unwrap();
+    let mut error = hop::error_packet(
+        hop::IcmpError::TimeExceeded,
+        &packet,
+        router.into(),
+        src.into(),
+        crate::tun::MTU,
+    )
+    .unwrap();
     assert_eq!(error.len(), crate::tun::MTU);
     assert_eq!(error[40..42], [3, 0]);
     let quote =
-        hop::quoted_time_exceeded(PacketView::parse(&error).unwrap(), &error, crate::tun::MTU)
-            .unwrap();
+        hop::quoted_error(PacketView::parse(&error).unwrap(), &error, crate::tun::MTU).unwrap();
     assert_eq!(quote, packet);
+    packet.resize(1428, 0);
+    packet[7] = 64;
+    packet[4..6].copy_from_slice(&1388u16.to_be_bytes());
+    packet[44..46].copy_from_slice(&1388u16.to_be_bytes());
+    let feedback = hop::error_packet(
+        hop::IcmpError::PacketTooBig,
+        &packet,
+        dst.into(),
+        src.into(),
+        crate::tun::MTU,
+    )
+    .unwrap();
+    assert_eq!(feedback[40..42], [2, 0]);
+    assert_eq!(&feedback[44..48], &1280u32.to_be_bytes());
+    assert_eq!(
+        hop::quoted_error(
+            PacketView::parse(&feedback).unwrap(),
+            &feedback,
+            crate::tun::MTU
+        )
+        .unwrap(),
+        packet
+    );
     error[42] ^= 1;
     assert!(
-        hop::quoted_time_exceeded(PacketView::parse(&error).unwrap(), &error, crate::tun::MTU)
-            .is_none()
+        hop::quoted_error(PacketView::parse(&error).unwrap(), &error, crate::tun::MTU).is_none()
     );
 }
 
