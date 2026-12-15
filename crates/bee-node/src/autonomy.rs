@@ -529,14 +529,15 @@ impl Node {
                 hints: addresses
                     .iter()
                     .copied()
-                    .map(|address| EndpointHint {
-                        address,
-                        transport: if address.is_ipv6() {
-                            TransportKind::Udp6
-                        } else {
-                            TransportKind::Udp4
-                        },
-                        priority: 0,
+                    .map(|address| {
+                        // 同一对端的下一次尝试有冷却时间，首次引导就按本地出口偏好排序。
+                        let rank = self
+                            .transports
+                            .udp_endpoint(peer, address)
+                            .map_or(2, |endpoint| {
+                                self.path_runtime.endpoint_family_rank(endpoint)
+                            });
+                        endpoint_hint(address, u16::from(rank))
                     })
                     .collect(),
             },
