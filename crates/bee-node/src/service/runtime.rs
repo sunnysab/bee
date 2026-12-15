@@ -1735,7 +1735,7 @@ async fn serve_config(
         node.enable_peering_grants(spec.signer, spec.delegations, spec.initialize, initial)?;
         issuer_files = spec.files;
     }
-    node.require_bridge_forwarding()?;
+    node.require_bridge_forwarding(host_mode && dataplane.is_none())?;
     if let Some(config) = aggregate {
         node.configure_aggregate(config)?;
     }

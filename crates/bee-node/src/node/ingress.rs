@@ -673,12 +673,12 @@ impl Node {
                             .hops
                             .last()
                             .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?;
-                        if view.state.acl(
-                            source,
-                            &bee_core::management::node_resource(target),
+                        if !self.access_gate.acl_allows(
+                            view,
+                            *source,
+                            bee_core::management::node_resource(target),
                             view.wall_at(Some(now)),
-                        ) != bee_core::management::Access::Allow
-                        {
+                        ) {
                             return Err(Error::Invalid("MANAGEMENT_ACL_DENIED"));
                         }
                         // 地址观察期内暂不确认终点请求，让发起方在同一握手中重传。

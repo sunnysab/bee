@@ -209,6 +209,8 @@ enum WritePolicy {
     AddAllow,
     #[cfg(target_os = "linux")]
     Firewall(Arc<PendingFirewall>),
+    #[cfg(target_os = "linux")]
+    NodeAcl,
 }
 
 pub(crate) struct Plane {
@@ -244,6 +246,8 @@ pub(crate) struct Plane {
     write_policy: WritePolicy,
     #[cfg(target_os = "linux")]
     bridge_firewall: bool,
+    #[cfg(target_os = "linux")]
+    host_node_acl: bool,
     #[cfg(target_os = "linux")]
     // None 要求全部失效。可定位的变更只清理相关成员地址及变动规则匹配的连接。
     pub(crate) changed_member_addresses: Option<Vec<std::net::IpAddr>>,
@@ -433,6 +437,8 @@ impl Plane {
             #[cfg(target_os = "linux")]
             bridge_firewall: false,
             #[cfg(target_os = "linux")]
+            host_node_acl: false,
+            #[cfg(target_os = "linux")]
             changed_member_addresses: None,
             #[cfg(target_os = "linux")]
             pending_acl: None,
@@ -559,7 +565,7 @@ impl Plane {
 
     #[cfg(target_os = "linux")]
     fn changed_addresses(&self, published: &Published) -> Option<Vec<std::net::IpAddr>> {
-        use bee_core::management::{Action, node_resource};
+        use bee_core::management::Action;
         if published.addresses.revision() != self.addresses.revision() {
             return None;
         }
@@ -571,13 +577,23 @@ impl Plane {
             return Some(Vec::new());
         }
         let (subject, resource) = self.acl_scope(&update)?;
+        self.acl_addresses(subject, resource)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn acl_addresses(
+        &self,
+        subject: NodeId,
+        resource: bee_core::management::ResourceId,
+    ) -> Option<Vec<IpAddr>> {
+        use bee_core::management::node_resource;
         let incoming = resource == node_resource(&self.owner);
         if !incoming && subject != self.owner {
             return None;
         }
         let affected: Vec<_> = self
             .addresses
-            .entries()
+            .validated_member_entries_at(&self.state, self.clock.0)?
             .into_iter()
             .filter(|entry| {
                 if incoming {
@@ -665,6 +681,13 @@ impl Plane {
                 .as_ref()
                 .filter(|_| confirmed)
                 .and_then(|action| self.acl_scope(action));
+            if self.host_node_acl
+                && let Some((subject, resource)) = self.pending_acl
+                && self.state.guest_policy(&resource).is_none()
+                && self.acl_addresses(subject, resource).is_some()
+            {
+                self.write_policy = WritePolicy::NodeAcl;
+            }
             self.policy_update_started = (self.routes_required
                 && confirmed
                 && self.write_policy == WritePolicy::Pause
@@ -1135,7 +1158,7 @@ impl Plane {
                 #[cfg(target_os = "linux")]
                 if matches!(
                     self.write_policy,
-                    WritePolicy::AddAllow | WritePolicy::Firewall(_)
+                    WritePolicy::AddAllow | WritePolicy::Firewall(_) | WritePolicy::NodeAcl
                 ) && self.routes_required
                 {
                     self.policy_update_started = Some(Instant::now());
@@ -1667,12 +1690,14 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn require_bridge_forwarding(&mut self) -> Result<()> {
+    pub(crate) fn require_bridge_forwarding(&mut self, host_node_acl: bool) -> Result<()> {
         self.require_address_forwarding()?;
-        self.management_plane
+        let plane = self
+            .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?
-            .bridge_firewall = true;
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+        plane.bridge_firewall = true;
+        plane.host_node_acl = host_node_acl;
         Ok(())
     }
 
@@ -1738,7 +1763,10 @@ impl Node {
             plane.routes_version != version && !self.peering.gateway_groups.is_empty();
         plane.routes_version = version;
         #[cfg(target_os = "linux")]
-        let check_endpoints = {
+        let check_endpoints = if plane.write_policy == WritePolicy::NodeAcl {
+            // 写盘时仍在确认旧转发表，不能撤掉本轮的临时拒绝。
+            None
+        } else {
             plane.policy_update_started = None;
             plane.pending_acl.take().map(|_| plane.clock.1)
         };
@@ -1829,8 +1857,7 @@ impl Node {
                         .state
                         .member(&subject, wall)
                         .is_some_and(|member| member.data)
-                    && view.state.acl(&subject, &resource, wall)
-                        == bee_core::management::Access::Allow
+                    && self.access_gate.acl_allows(view, subject, resource, wall)
             })
     }
     pub fn managed_business_ready(&self) -> bool {
@@ -1970,6 +1997,12 @@ impl Node {
             .collect()
     }
     fn publish_management_view(&mut self, plane: &Plane, wall: u64, now: u64) {
+        #[cfg(target_os = "linux")]
+        {
+            self.access_gate.pending_acl = plane
+                .pending_acl
+                .filter(|_| plane.write_policy == WritePolicy::NodeAcl);
+        }
         let ready = (!plane.busy
             || (plane.write_policy != WritePolicy::Pause && plane.ready.load(Ordering::Acquire)))
             && !plane.has_pending_member_claims()

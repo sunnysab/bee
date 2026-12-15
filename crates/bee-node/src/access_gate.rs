@@ -50,6 +50,8 @@ impl ManagementView {
 
 pub(crate) struct AccessGate {
     pub(crate) management_view: Option<ManagementView>,
+    #[cfg(target_os = "linux")]
+    pub(crate) pending_acl: Option<(NodeId, bee_core::management::ResourceId)>,
     pub(crate) local_packet_acl: Vec<bee_core::management::PacketFilterRule>,
     pub(crate) management_failed: bool,
 }
@@ -58,6 +60,8 @@ impl AccessGate {
     pub(crate) fn new() -> Self {
         Self {
             management_view: None,
+            #[cfg(target_os = "linux")]
+            pending_acl: None,
             local_packet_acl: Vec::new(),
             management_failed: false,
         }
@@ -226,6 +230,21 @@ impl AccessGate {
         Ok(())
     }
 
+    pub(crate) fn acl_allows(
+        &self,
+        view: &ManagementView,
+        subject: NodeId,
+        resource: bee_core::management::ResourceId,
+        wall: u64,
+    ) -> bool {
+        // 待写入的变更只能收紧权限，放行仍须以已提交的治理视图为准。
+        #[cfg(target_os = "linux")]
+        if self.pending_acl == Some((subject, resource)) {
+            return false;
+        }
+        view.state.acl(&subject, &resource, wall) == bee_core::management::Access::Allow
+    }
+
     pub(crate) fn check_management_access(
         &self,
         local: NodeId,
@@ -257,12 +276,12 @@ impl AccessGate {
         } else {
             (peer, local)
         };
-        if view.state.acl(
-            &subject,
-            &bee_core::management::node_resource(&destination),
+        if !self.acl_allows(
+            view,
+            subject,
+            bee_core::management::node_resource(&destination),
             wall,
-        ) != bee_core::management::Access::Allow
-        {
+        ) {
             return Err(Error::Invalid("MANAGEMENT_ACL_DENIED"));
         }
         Ok(())

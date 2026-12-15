@@ -52,10 +52,8 @@ impl Node {
                 .as_ref()
                 .is_some_and(|view| {
                     !view.ready.load(std::sync::atomic::Ordering::Acquire)
-                        || view.state.acl(&peer, &service, wall)
-                            != bee_core::management::Access::Allow
-                        || view.state.acl(&own, &service, wall)
-                            != bee_core::management::Access::Allow
+                        || !self.access_gate.acl_allows(view, peer, service, wall)
+                        || !self.access_gate.acl_allows(view, own, service, wall)
                 })
             {
                 return Ok(false);
@@ -161,8 +159,9 @@ impl Node {
                 .as_ref()
                 .is_some_and(|view| {
                     !view.ready.load(std::sync::atomic::Ordering::Acquire)
-                        || view.state.acl(&candidate.target, &service, wall)
-                            != bee_core::management::Access::Allow
+                        || !self
+                            .access_gate
+                            .acl_allows(view, candidate.target, service, wall)
                 })
             {
                 continue;
