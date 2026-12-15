@@ -1853,6 +1853,8 @@ async fn serve_config(
                 }
                 tokio::select! {
                     _ = stop_signal(&mut signals) => return Ok(false),
+                    ready = node.ready() => ready?,
+                    ready = std::future::poll_fn(|cx| bridge.poll_ready(cx)) => ready?,
                     _ = tokio::time::sleep(Duration::from_millis(5)) => {},
                 }
             }

@@ -14,10 +14,11 @@ pub use flow::tcp_flow;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::IpAddr,
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    sync::mpsc::{self, SyncSender},
     thread::JoinHandle,
     time::Instant,
 };
+use tokio::sync::mpsc::error::TryRecvError;
 
 const PATH_WAIT_MS: u64 = 5_000;
 const MAX_WAITING_PACKETS: usize = 32;
@@ -395,7 +396,7 @@ fn inbound(
 
 struct HostCheck {
     sender: Option<SyncSender<(u64, super::host::resource::MaterializedCheck, Instant)>>,
-    receiver: Receiver<(u64, Result<bool>)>,
+    receiver: crate::runtime::WorkerReplies<(u64, Result<bool>)>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -403,7 +404,7 @@ impl HostCheck {
     fn new() -> Result<Self> {
         let (sender, requests) =
             mpsc::sync_channel::<(u64, super::host::resource::MaterializedCheck, Instant)>(1);
-        let (results, receiver) = mpsc::sync_channel(1);
+        let (results, receiver) = crate::runtime::WorkerReplies::channel();
         let thread = std::thread::Builder::new()
             .name("bee-host-check".to_owned())
             .spawn(move || {
@@ -415,7 +416,7 @@ impl HostCheck {
                             Ok(verified)
                         }
                     });
-                    if results.send((generation, result)).is_err() {
+                    if results.blocking_send((generation, result)).is_err() {
                         break;
                     }
                 }
@@ -432,7 +433,7 @@ impl Drop for HostCheck {
     fn drop(&mut self) {
         self.sender.take();
         // 退出时丢弃待处理结果，避免工作线程等待接收方消费。
-        while self.receiver.try_recv().is_ok() {}
+        self.receiver.close();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -560,6 +561,11 @@ impl Bridge {
             return std::task::Poll::Pending;
         };
         let mut readiness = crate::runtime::Readiness::default();
+        if host.check_pending
+            && let Some(check) = &mut host.check
+        {
+            readiness.add(check.receiver.poll_ready(cx));
+        }
         if self.reading && self.queue.can_read() {
             readiness.add(host.tun.poll_ready(cx));
         }
@@ -918,7 +924,7 @@ impl Bridge {
     }
 
     fn poll_host_check(host: &mut HostIo, node: &mut Node) -> Result<()> {
-        let Some(check) = &host.check else {
+        let Some(check) = &mut host.check else {
             return Ok(());
         };
         if host
@@ -1738,10 +1744,19 @@ mod tests {
                 deadline,
             ))
             .unwrap();
-        while host.check_pending {
-            Bridge::poll_host_check(host, node).unwrap();
-            std::thread::yield_now();
-        }
+        crate::runtime::handle().block_on(async {
+            tokio::time::timeout_at(
+                deadline.into(),
+                std::future::poll_fn(|cx| bridge.poll_ready(cx)),
+            )
+            .await
+            .expect("路由检查未唤醒主循环")
+            .unwrap();
+        });
+        let host = bridge.host.as_mut().unwrap();
+        assert!(host.check_pending);
+        Bridge::poll_host_check(host, node).unwrap();
+        assert!(!host.check_pending);
         assert!(host.verified);
         assert!(confirm_host_routes(node, host.verified, version, 1).unwrap());
         node.confirm_address_forwarding(version).unwrap();

@@ -26,12 +26,13 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender, TryRecvError},
+        mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
     time::Instant,
 };
 use sync::{Effects, Message, Packet};
+use tokio::sync::mpsc::error::TryRecvError;
 
 pub(crate) const FEATURE: u64 = 1 << 17;
 const QUEUE: usize = 64;
@@ -202,7 +203,7 @@ pub(crate) struct Plane {
     grants: Option<peering_grants::PeeringGrantService>,
     sync: sync::Sync,
     sender: Option<SyncSender<Candidate>>,
-    completed: Receiver<std::result::Result<Published, CommitFailure>>,
+    completed: crate::runtime::WorkerReplies<std::result::Result<Published, CommitFailure>>,
     addresses: Arc<ipam::State>,
     owner: NodeId,
     auto_claim_policy: AutoClaimPolicy,
@@ -233,6 +234,16 @@ pub(crate) struct Plane {
     proposals: VecDeque<Op>,
 }
 impl Plane {
+    pub(crate) fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.busy && !self.disabled {
+            return self.completed.poll_ready(cx);
+        }
+        std::task::Poll::Pending
+    }
+
     fn open(
         config: Config,
         network: [u8; 6],
@@ -309,7 +320,7 @@ impl Plane {
         let ready = Arc::new(AtomicBool::new(!state.is_unavailable()));
         let shared = ready.clone();
         let (sender, receiver) = mpsc::sync_channel::<Candidate>(1);
-        let (finished, completed) = mpsc::sync_channel(1);
+        let (finished, completed) = crate::runtime::WorkerReplies::channel();
         let worker = thread::Builder::new()
             .name("mesh-config-store".into())
             .spawn(move || {
@@ -347,7 +358,7 @@ impl Plane {
                     if result.is_err() {
                         shared.store(false, Ordering::Release);
                     }
-                    if finished.send(result).is_err() {
+                    if finished.blocking_send(result).is_err() {
                         break;
                     }
                 }
@@ -1064,8 +1075,7 @@ impl Drop for Plane {
         self.ready.store(false, Ordering::Release);
         drop(self.sender.take());
         // Disconnect replies before joining: the bounded response channel must not pin shutdown.
-        let (_, replacement) = mpsc::channel();
-        drop(std::mem::replace(&mut self.completed, replacement));
+        self.completed.close();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -1425,8 +1435,8 @@ impl Node {
             let persisted = if plane.busy {
                 plane
                     .completed
-                    .recv()
-                    .map_err(|_| Error::Invalid("MANAGEMENT_WORKER_STOPPED"))?
+                    .blocking_recv()
+                    .ok_or(Error::Invalid("MANAGEMENT_WORKER_STOPPED"))?
                     .map(|_| ())
                     .map_err(|failure| failure.error)
             } else if plane.disabled {

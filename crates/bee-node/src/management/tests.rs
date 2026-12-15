@@ -1370,12 +1370,21 @@ fn root_plane(lab: &Lab, root: Identity, name: &str) -> (Plane, PathBuf) {
 fn drain_persist(plane: &mut Plane) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while plane.busy {
+        crate::runtime::handle().block_on(async {
+            tokio::time::timeout_at(
+                deadline.into(),
+                std::future::poll_fn(|cx| plane.poll_ready(cx)),
+            )
+            .await
+            .expect("management worker did not notify")
+            .unwrap();
+        });
+        assert!(plane.busy);
         plane.tick(&[], WALL, 2000).unwrap();
         assert!(
             Instant::now() < deadline,
             "management worker did not publish"
         );
-        std::thread::sleep(Duration::from_millis(1));
     }
 }
 

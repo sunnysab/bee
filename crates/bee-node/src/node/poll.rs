@@ -119,6 +119,10 @@ impl Node {
             return std::task::Poll::Ready(Err(error));
         }
         let mut readiness = runtime::Readiness::default();
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(plane) = &mut self.management_plane {
+            readiness.add(plane.poll_ready(cx));
+        }
         #[cfg(target_os = "linux")]
         if let Some(plane) = &mut self.service_plane {
             readiness.add(plane.poll_ready(cx));

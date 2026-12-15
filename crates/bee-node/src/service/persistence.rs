@@ -75,8 +75,7 @@ pub(super) struct Persistence {
     poisoned: bool,
     busy: bool,
     requests: Option<SyncSender<Request>>,
-    completions: Option<tokio::sync::mpsc::Receiver<Reply>>,
-    pending: Option<Reply>,
+    completions: crate::runtime::WorkerReplies<Reply>,
     worker: Option<JoinHandle<()>>,
     #[cfg(test)]
     gate: Arc<Gate>,
@@ -94,7 +93,7 @@ impl Persistence {
         #[cfg(test)]
         let worker_gate = gate.clone();
         let (requests, receiver) = mpsc::sync_channel::<Request>(CAPACITY);
-        let (finished, completions) = tokio::sync::mpsc::channel::<Reply>(CAPACITY);
+        let (finished, completions) = crate::runtime::WorkerReplies::channel();
         let worker = thread::Builder::new()
             .name("mesh-service-store".into())
             .spawn(move || {
@@ -156,8 +155,7 @@ impl Persistence {
             poisoned: false,
             busy: false,
             requests: Some(requests),
-            completions: Some(completions),
-            pending: None,
+            completions,
             worker: Some(worker),
             #[cfg(test)]
             gate,
@@ -221,30 +219,15 @@ impl Persistence {
         self.busy
     }
 
-    /// Non-blocking reply intake; `None` while the worker is still busy.
-    fn take_reply(&mut self) -> Result<Option<Reply>> {
-        let Some(receiver) = self.completions.as_mut() else {
-            return Err(Error::Invalid("SERVICE_COMMIT_STOPPED"));
-        };
-        match receiver.try_recv() {
-            Ok(reply) => Ok(Some(reply)),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) if !receiver.is_closed() => Ok(None),
-            Err(_) => Err(Error::Invalid("SERVICE_COMMIT_STOPPED")),
-        }
-    }
-
-    /// Consumes at most one completion. The mirror and the completion are updated together.
+    /// 只有取出完成结果后才更新镜像。
     pub(super) fn poll(&mut self) -> Result<Option<Completion>> {
-        let reply = match self.pending.take() {
-            Some(reply) => reply,
-            None => match self.take_reply() {
-                Ok(Some(reply)) => reply,
-                Ok(None) => return Ok(None),
-                Err(error) => {
-                    self.busy = false;
-                    return Err(error);
-                }
-            },
+        let reply = match self.completions.try_recv() {
+            Ok(reply) => reply,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(None),
+            Err(_) => {
+                self.busy = false;
+                return Err(Error::Invalid("SERVICE_COMMIT_STOPPED"));
+            }
         };
         self.busy = false;
         match reply.outcome {
@@ -270,20 +253,7 @@ impl Persistence {
 
     /// Wakes the parent loop when a reply is ready. The reply itself is stashed for `poll`.
     pub(super) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.pending.is_some() {
-            return Poll::Ready(Ok(()));
-        }
-        let Some(receiver) = self.completions.as_mut() else {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        };
-        match receiver.poll_recv(cx) {
-            Poll::Ready(Some(reply)) => {
-                self.pending = Some(reply);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(None) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            Poll::Pending => Poll::Pending,
-        }
+        self.completions.poll_ready(cx)
     }
 
     #[cfg(test)]
@@ -315,17 +285,9 @@ impl Persistence {
     /// worker still releases its locks before the error is reported.
     pub(super) async fn shutdown(&mut self) -> Result<()> {
         drop(self.requests.take());
-        if let Some(reply) = self.pending.take() {
+        while let Some(reply) = self.completions.recv().await {
             self.poisoned |= reply.outcome.is_err();
         }
-        let mut completions = self.completions.take();
-        if let Some(receiver) = completions.as_mut() {
-            while let Some(reply) = receiver.recv().await {
-                // An unpolled failure is still a failure: never finish as if it succeeded.
-                self.poisoned |= reply.outcome.is_err();
-            }
-        }
-        drop(completions);
         self.busy = false;
         if let Some(worker) = self.worker.take() {
             crate::runtime::handle()
@@ -348,7 +310,7 @@ impl Drop for Persistence {
         self.gate.release();
         // Disconnect both bounded channels; never join or block on the runtime thread.
         drop(self.requests.take());
-        drop(self.completions.take());
+        self.completions.close();
     }
 }
 
