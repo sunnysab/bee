@@ -1510,6 +1510,34 @@ impl Node {
         }
     }
 
+    // 周期重发用于修复公告丢失，控制器另在代发许可或会话变化时提前发布。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn publish_gateways(&mut self, wall: u64, now: u64, periodic: bool) {
+        let Some(contexts) = self.gateway_advertisement(wall, now, periodic) else {
+            return;
+        };
+        let Some(state) = self.enrollment.as_ref() else {
+            return;
+        };
+        let boot = state.autonomy.boot;
+        if !periodic {
+            let topology = &state.autonomy.topology;
+            if !self.management_ready()
+                || topology.node_record(&self.id(), wall, now).is_none()
+                || topology
+                    .gateway_contexts(&self.id(), wall, now)
+                    .unwrap_or_default()
+                    == contexts
+            {
+                return;
+            }
+        }
+        if let Err(error) = self.publish_record(Body::Gateways { boot, contexts }, wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+    }
+
     pub(crate) fn autonomy_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         #[cfg(target_os = "linux")]
         self.sync_cross_links(wall, now);
@@ -1571,13 +1599,7 @@ impl Node {
                 self.record_drop(error);
             }
             #[cfg(target_os = "linux")]
-            if let Some(contexts) = self.gateway_advertisement(wall, now)
-                && let Err(error) =
-                    self.publish_record(Body::Gateways { boot, contexts }, wall, now)
-            {
-                self.stats.control_errors += 1;
-                self.record_drop(error);
-            }
+            self.publish_gateways(wall, now, true);
         }
         if let Err(error) = self.publish_links(refresh, wall, now) {
             self.stats.control_errors += 1;

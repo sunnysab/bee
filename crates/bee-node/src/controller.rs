@@ -1405,7 +1405,8 @@ impl Node {
         // 控制路由可达时，业务路径仍可能受本机路径策略限制。等本轮建路结果更新后再选网关。
         #[cfg(target_os = "linux")]
         {
-            self.control_peering_routes(&graph, &cross, now);
+            self.publish_gateways(wall, now, false);
+            self.control_peering_routes(&graph, &cross, wall, now);
             self.select_member_gateways(&graph, wall, now);
         }
         Ok(())
@@ -1482,6 +1483,7 @@ impl Node {
         &mut self,
         graph: &GraphSnapshot,
         cross: &bee_core::topology::CrossAdjacency,
+        wall: u64,
         now: u64,
     ) {
         let own = self.id();
@@ -1503,6 +1505,11 @@ impl Node {
                 if gateway == own
                     || remote != link.remote_node
                     || edge.peering != link.pair.bytes()[..16]
+                    || !graph
+                        .nodes
+                        .get(&gateway)
+                        .is_some_and(|node| node.data && node.relay)
+                    || !self.transit_advertised(direct, gateway, edge.proof, wall, now)
                     || !self.gateway_reachable(graph, gateway, now)
                 {
                     continue;

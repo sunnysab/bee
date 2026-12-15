@@ -121,6 +121,118 @@ fn host(prefix: CidrPrefix, address: IpAddr) -> bool {
             || !crate::routing::network_or_broadcast(prefix, address))
 }
 
+// 提示只用于筛选候选。签名记录绑定发布者，握手摘要绑定当前双向邻接。
+fn transit_hint(
+    proof: [u8; 32],
+    owner: NodeId,
+    grant: &MemberGrant,
+    source: IpAddr,
+    destination: IpAddr,
+) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"bee-transit-route-v1\0");
+    hash.update(proof);
+    hash.update(owner);
+    hash.update(grant.declaration);
+    hash.update(grant.audience);
+    for address in [source, destination] {
+        match address {
+            IpAddr::V4(ip) => hash.update(ip.octets()),
+            IpAddr::V6(ip) => hash.update(ip.octets()),
+        }
+    }
+    hash.finalize()[..16].try_into().expect("固定长度")
+}
+
+impl PeeringRoute {
+    fn address_pairs(&self) -> impl Iterator<Item = (IpAddr, IpAddr)> + '_ {
+        self.export_prefixes.iter().flat_map(|source| {
+            self.import_prefixes.iter().filter_map(move |destination| {
+                let pair = (source.addr(), destination.addr());
+                (pair.0.is_ipv4() == pair.1.is_ipv4()).then_some(pair)
+            })
+        })
+    }
+}
+
+impl Node {
+    pub(super) fn append_transit_hints(&self, hints: &mut Vec<[u8; 16]>, wall: u64, now: u64) {
+        let Some(view) = self
+            .access_gate
+            .management_view
+            .as_ref()
+            .filter(|v| v.active())
+        else {
+            return;
+        };
+        for link in self.peering.dynamic_links.values() {
+            let Some(route) = link
+                .route
+                .as_ref()
+                .filter(|_| link.local_declaration.is_some())
+            else {
+                continue;
+            };
+            let Some(entry) = self
+                .peering
+                .dynamic_session(route.context)
+                .filter(|entry| self.live_dynamic_forwarding(entry, wall, now))
+            else {
+                continue;
+            };
+            for (source, destination) in route.address_pairs() {
+                if hints.len() == bee_core::topology::MAX_GATEWAY_HINTS {
+                    return;
+                }
+                let Some(owner) = view.addresses.member_owner_at(source, &view.state, wall) else {
+                    continue;
+                };
+                if owner != self.id()
+                    && self.transit_covers_export(
+                        link,
+                        &entry.local_grant,
+                        source,
+                        destination,
+                        Some(now),
+                    )
+                {
+                    hints.push(transit_hint(
+                        entry.session.proof(),
+                        owner,
+                        &entry.local_grant,
+                        source,
+                        destination,
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn transit_advertised(
+        &self,
+        route: &PeeringRoute,
+        gateway: NodeId,
+        proof: [u8; 32],
+        wall: u64,
+        now: u64,
+    ) -> bool {
+        let Some(hints) = self
+            .enrollment
+            .as_ref()
+            .and_then(|e| e.autonomy.topology.gateway_contexts(&gateway, wall, now))
+        else {
+            return false;
+        };
+        let link = &self.peering.dynamic_links[&route.context.bytes()];
+        // 备用路由完整复用直连的导入和导出范围，不能用一对地址的许可代替整条路由。
+        route.address_pairs().all(|(source, destination)| {
+            let hint = transit_hint(proof, self.id(), &link.local_grant, source, destination);
+            hints.binary_search(&hint).is_ok()
+        })
+    }
+}
+
 impl Node {
     /// 使用链路声明和远端治理根核验已认证成员的代发许可。
     pub(crate) fn transit_authorizes(

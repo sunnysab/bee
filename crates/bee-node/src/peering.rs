@@ -757,8 +757,19 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn gateway_advertisement(&self, wall: u64, now: u64) -> Option<Vec<[u8; 16]>> {
-        if self.peering.peers.is_empty() {
+    pub(crate) fn gateway_advertisement(
+        &self,
+        wall: u64,
+        now: u64,
+        periodic: bool,
+    ) -> Option<Vec<[u8; 16]>> {
+        if (!periodic || self.peering.peers.is_empty())
+            && !self
+                .peering
+                .dynamic_links
+                .values()
+                .any(|link| link.local_declaration.is_some())
+        {
             return None;
         }
         let mut contexts: Vec<_> = self
@@ -769,6 +780,8 @@ impl Node {
             .filter(|context| self.verified_gateway(*context, wall, now).is_some())
             .map(|context| context.bytes()[..16].try_into().expect("fixed width"))
             .collect();
+        self.append_transit_hints(&mut contexts, wall, now);
+        contexts.sort_unstable();
         contexts.dedup();
         Some(contexts)
     }

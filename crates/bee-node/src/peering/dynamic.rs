@@ -3536,6 +3536,10 @@ mod tests {
         );
         let start = ready.unwrap() + 1;
         assert!(start + 3 < retry);
+        let direct = only_link(a).route.as_ref().unwrap();
+        let proof = only_link(&c).active.as_ref().unwrap().session.proof();
+        assert!(a.transit_advertised(direct, c.id(), proof, WALL + start / 1000, start));
+        assert!(!a.transit_advertised(direct, c.id(), [0; 32], WALL + start / 1000, start));
         exchange_over_tun(&mut sender, &mut receiver, Some(&mut c), start, 30001);
         let wall = WALL + retry / 1000;
         for now in retry..retry + 6 {
@@ -3584,6 +3588,7 @@ mod tests {
             )
         };
         assert!(forwarded(&c));
+        assert_eq!(c.gateway_advertisement(wall, now, false).unwrap().len(), 1);
         c.attach_management_signer(root).unwrap();
         c.submit_config(revoke, wall, now).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -3597,6 +3602,11 @@ mod tests {
         }
         assert!(c.peering_forwarding_session(contexts[1], wall, now).is_ok());
         assert!(!forwarded(&c));
+        assert!(
+            c.gateway_advertisement(wall, now, false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn exchange_over_tun(

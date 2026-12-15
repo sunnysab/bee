@@ -22,6 +22,8 @@ const DOMAIN: &[u8] = b"mesh-topology-v1\0";
 const KIND_NODE: u8 = 1;
 const KIND_LINK: u8 = 2;
 const KIND_GATEWAYS: u8 = 0x05;
+/// 每条签名网关公告可携带的提示总数。
+pub const MAX_GATEWAY_HINTS: usize = 32;
 const KIND_CROSS_LINK: u8 = 0x04;
 const PREFIX_LEN: usize = 69;
 const SIG_LEN: usize = 64;
@@ -353,7 +355,7 @@ impl Record {
         match &self.body {
             Body::Gateways { boot, contexts } => {
                 if *boot == [0; 16]
-                    || contexts.len() > 32
+                    || contexts.len() > MAX_GATEWAY_HINTS
                     || contexts.windows(2).any(|pair| pair[0] >= pair[1])
                 {
                     return Err(Error::Invalid("BAD_GATEWAY_RECORD"));
@@ -511,7 +513,9 @@ impl Body {
     fn decode(kind: u8, payload: &[u8]) -> Result<Self> {
         match kind {
             KIND_GATEWAYS => {
-                if !(16..=528).contains(&payload.len()) || !payload.len().is_multiple_of(16) {
+                if !(16..=16 * (1 + MAX_GATEWAY_HINTS)).contains(&payload.len())
+                    || !payload.len().is_multiple_of(16)
+                {
                     return Err(Error::Invalid("BAD_GATEWAY_RECORD"));
                 }
                 Ok(Self::Gateways {
@@ -650,6 +654,8 @@ pub struct CrossEdge {
     /// `a` 和 `b` 按 NodeId 升序排列，网络编号与该顺序一致。
     pub a_network: NetworkId,
     pub b_network: NetworkId,
+    /// 双向公告共同确认的会话握手摘要。
+    pub proof: [u8; 32],
     pub peering: [u8; 16],
     pub transport: TransportKind,
     pub cost: u32,
@@ -1331,6 +1337,7 @@ impl Topology {
             let edge = CrossEdge {
                 a_network: a.0,
                 b_network: b.0,
+                proof: *proof,
                 peering: *peering,
                 transport,
                 cost,

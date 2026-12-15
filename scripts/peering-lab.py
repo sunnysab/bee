@@ -616,6 +616,14 @@ observations_file="{work/'observed0-0'}"
             raise RuntimeError("DIRECT_PATH_RESTORED")
         if self.traffic(RELAY) != before:
             raise RuntimeError("REVOKED_TRAFFIC_FORWARDED")
+        self.wait(
+            "route_withdrawn",
+            lambda: not any(
+                m["local_gateway"] == self.ids[RELAY]["node"] for m in self.links(SOURCE)
+            ),
+        )
+        if self.traffic(RELAY) != before:
+            raise RuntimeError("REVOKED_TRAFFIC_FORWARDED")
         report("revoked", relay_tx_delta=0)
 
     def run(self, load):
