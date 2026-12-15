@@ -109,6 +109,7 @@ pub struct GatewayConfig {
 
 #[derive(Default)]
 pub(crate) struct Peering {
+    observed_external: [Option<SocketAddr>; crate::MAX_BIND_ADDRESSES],
     peers: BTreeMap<[u8; 32], Peer>,
     pub(crate) dynamic_links: BTreeMap<[u8; 32], DynamicLink>,
     endpoints: BTreeMap<SocketAddr, [u8; 32]>,
@@ -159,6 +160,7 @@ struct Peer {
     active: Option<Channel>,
     next_dial: u64,
     endpoint_cursor: usize,
+    rebind_pending: bool,
     last: Option<Accepted>,
     #[cfg(target_os = "linux")]
     last_rejection: Option<&'static str>,
@@ -376,6 +378,27 @@ impl RemoteReady {
 }
 
 impl Peering {
+    pub(crate) fn observe_mapping(&mut self, socket: usize, external: SocketAddr, now: u64) {
+        // STUN 只能触发重新认证，不能提供对端地址或延长当前会话。
+        let Some(previous) = self.observed_external.get_mut(socket) else {
+            return;
+        };
+        if previous.replace(external).is_none_or(|old| old == external) {
+            return;
+        }
+        self.rebind_dynamic_socket(socket, now);
+        for peer in self.peers.values_mut() {
+            if !peer.config.endpoints.is_empty()
+                && peer
+                    .active
+                    .as_ref()
+                    .is_some_and(|ch| ch.endpoint.socket == socket)
+            {
+                peer.rebind_pending = true;
+            }
+        }
+    }
+
     pub(crate) fn handshakes(&self) -> usize {
         self.peers
             .values()
@@ -497,6 +520,7 @@ impl Node {
                     active: None,
                     next_dial: now,
                     endpoint_cursor: 0,
+                    rebind_pending: false,
                     last: None,
                     #[cfg(target_os = "linux")]
                     last_rejection: None,
@@ -1477,6 +1501,7 @@ impl Node {
                         "role":if attempt.initiator { "initiator" } else { "responder" }})
                 });
             }
+            peer.rebind_pending = false;
             if let Some(old) = peer.active.replace(*ch) {
                 self.retire_peering_channel(trust.context(), &old, now);
             }
@@ -1738,7 +1763,8 @@ impl Node {
                 if peer.config.endpoints.is_empty()
                     || now < peer.next_dial
                     || peer.active.as_ref().is_some_and(|ch| {
-                        ch.lease > now.saturating_add(HALF_OPEN_TTL_MS)
+                        !peer.rebind_pending
+                            && ch.lease > now.saturating_add(HALF_OPEN_TTL_MS)
                             && !ch.keys.data.needs_rekey(now / 1000)
                     })
                 {
@@ -2104,6 +2130,29 @@ mod tests {
             assert!(b_peer.attempt.is_none());
             assert!(a.verified_gateway(context, WALL, 10_000).is_some());
             assert!(b.verified_gateway(context, WALL, 10_000).is_some());
+            if mode == 2 {
+                let original = a_channel.id;
+                let socket = a_channel.endpoint.socket;
+                let external = "192.0.2.1:4000".parse().unwrap();
+                a.peering.observe_mapping(socket, external, 10_000);
+                a.peering.observe_mapping(socket, external, 10_001);
+                a.peering_tick(WALL, 10_001);
+                assert!(a.peering.peers[&key].attempt.is_none());
+                a.peering
+                    .observe_mapping(socket, "192.0.2.1:4001".parse().unwrap(), 10_002);
+                a.peering_tick(WALL, 10_002);
+                let peer = &a.peering.peers[&key];
+                assert!(peer.attempt.as_ref().unwrap().initiator);
+                assert_eq!(peer.active.as_ref().unwrap().id, original);
+                for step in 0..12 {
+                    let now = 10_003 + step * RETRY_MS;
+                    a.poll(WALL, now).unwrap();
+                    b.poll(WALL, now).unwrap();
+                }
+                let current = a.peering.peers[&key].active.as_ref().unwrap().id;
+                assert_ne!(current, original);
+                assert_eq!(current, b.peering.peers[&key].active.as_ref().unwrap().id);
+            }
         }
     }
 

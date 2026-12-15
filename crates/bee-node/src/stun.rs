@@ -602,16 +602,15 @@ impl Node {
         Some(match self.stun.accept(matched, bytes, now, native) {
             Ok(()) => {
                 self.stats.stun_replies += 1;
-                if !self.peering.dynamic_links.is_empty()
-                    && let Some(external) =
-                        consistent_mapping(self.stun.observations.values().filter(|fact| {
-                            fact.socket as usize == socket
-                                && fact.generation == generation
-                                && fact.local_addr == local
-                                && fact.expires_at > self.stun.now
-                        }))
+                if let Some(external) =
+                    consistent_mapping(self.stun.observations.values().filter(|fact| {
+                        fact.socket as usize == socket
+                            && fact.generation == generation
+                            && fact.local_addr == local
+                            && fact.expires_at > self.stun.now
+                    }))
                 {
-                    self.peering.observe_dynamic_mapping(socket, external, now);
+                    self.peering.observe_mapping(socket, external, now);
                 }
                 Ok(())
             }

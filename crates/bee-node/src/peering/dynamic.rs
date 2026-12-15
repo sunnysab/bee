@@ -220,7 +220,6 @@ pub(crate) struct DynamicLink {
     last_rejection: Option<&'static str>,
     traffic: crate::metrics::TransportMetrics,
     // 仅用于判断发起方的本机映射是否改变，发送目标仍是已认证的网关。
-    observed_external: Option<SocketAddr>,
     rebind_pending: bool,
     // 每条链路独立调度：握手重传、冷启动或已认证路径保活。
     next_attempt_ms: u64,
@@ -335,28 +334,14 @@ fn dynamic_roles(local: GrantPurpose, remote: GrantPurpose) -> Result<(Role, Rol
 }
 
 impl Peering {
-    pub(crate) fn observe_dynamic_mapping(
-        &mut self,
-        socket: usize,
-        external: SocketAddr,
-        now: u64,
-    ) {
+    pub(super) fn rebind_dynamic_socket(&mut self, socket: usize, now: u64) {
         for link in self.dynamic_links.values_mut() {
-            if link.id.local_role != Role::Member || link.route.is_none() {
-                continue;
-            }
-            // 首次 STUN 回复可能早于 READY，保留握手所用 socket 的首个一致结果。
-            let source = link
-                .active
-                .as_ref()
-                .map(|entry| entry.endpoint)
-                .or_else(|| link.attempt.as_ref().map(DynamicAttempt::endpoint));
-            if source.is_none_or(|endpoint| endpoint.socket != socket) {
-                continue;
-            }
-            if let Some(previous) = link.observed_external.replace(external)
-                && previous != external
-                && link.active.is_some()
+            if link.id.local_role == Role::Member
+                && link.route.is_some()
+                && link
+                    .active
+                    .as_ref()
+                    .is_some_and(|entry| entry.endpoint.socket == socket)
             {
                 link.rebind_pending = true;
                 if link.attempt.is_none() {
@@ -521,7 +506,6 @@ impl Node {
                 retiring: None,
                 last_rejection: None,
                 traffic: Default::default(),
-                observed_external: None,
                 rebind_pending: false,
                 next_attempt_ms: 0,
             });
@@ -760,7 +744,6 @@ impl Node {
                 retiring: None,
                 last_rejection: None,
                 traffic: Default::default(),
-                observed_external: None,
                 rebind_pending: false,
                 next_attempt_ms: 0,
             });
