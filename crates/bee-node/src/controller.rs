@@ -120,8 +120,6 @@ struct Target {
     mtu_replacement: Option<BudgetReplacement>,
     next_mtu_attempt: u64,
     next_session_attempt: u64,
-    #[cfg(target_os = "linux")]
-    waiting_for_session: bool,
     next_path_attempt: u64,
     rekey_from: Option<EpochId>,
     /// The last DATA path each flow really used; telemetry only, never a selection input.
@@ -137,6 +135,14 @@ pub(crate) struct State {
     prepared: BTreeMap<NodeId, Vec<Managed>>,
 }
 impl State {
+    // 退避只约束同一会话。多个 READY 在下一轮控制器计算前合并。
+    pub(crate) fn session_ready(&mut self, peer: NodeId) {
+        if let Some(target) = self.targets.get_mut(&peer) {
+            target.next_path_attempt = 0;
+            self.next_tick = 0;
+        }
+    }
+
     pub(crate) fn confirm_direct(&mut self, peer: NodeId, endpoint: crate::Endpoint, sent_at: u64) {
         if let Some(target) = self.targets.get_mut(&peer)
             && let DirectRecovery::Confirming {
@@ -1302,18 +1308,6 @@ impl Node {
             return Ok(());
         };
         e.controller.manager.tick(now);
-        // 合并两次轮询间的就绪事件，只为等待会话且已到建路时间的目标提前计算。
-        #[cfg(target_os = "linux")]
-        if std::mem::take(&mut self.session_engine.session_became_ready)
-            && now < e.controller.next_tick
-            && e.controller.targets.iter().any(|(&peer, target)| {
-                target.waiting_for_session
-                    && now >= target.next_path_attempt
-                    && self.session_engine.session_epoch(peer).is_some()
-            })
-        {
-            e.controller.next_tick = 0;
-        }
         if now < e.controller.next_tick {
             return Ok(());
         }
@@ -1582,10 +1576,6 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let epoch = self.session_epoch(peer);
-        #[cfg(target_os = "linux")]
-        {
-            target.waiting_for_session = epoch.is_none();
-        }
         target.paths.retain(|p| {
             let keep = self.check_member_lease(peer, now, true).is_ok()
                 && self.path_runtime.check_path_policy_hops(&p.hops, self.id()).is_ok()

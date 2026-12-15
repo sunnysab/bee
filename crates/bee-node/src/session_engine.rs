@@ -59,8 +59,6 @@ pub(crate) struct SessionEngine {
     pub(super) sessions: BTreeMap<(NodeId, EpochId), Session>,
     fragmentation_enabled: bool,
     pub(super) preferred: BTreeMap<NodeId, EpochId>,
-    #[cfg(target_os = "linux")]
-    pub(super) session_became_ready: bool,
     pub(super) hop_keys: BTreeMap<(NodeId, EpochId), NeighborSession>,
     pub(super) pmtu_bindings: BTreeMap<crate::PmtuKey, u16>,
     pub(super) local_pmtu_bindings: BTreeMap<crate::PmtuKey, u16>,
@@ -76,8 +74,6 @@ impl SessionEngine {
             sessions: BTreeMap::new(),
             fragmentation_enabled: true,
             preferred: BTreeMap::new(),
-            #[cfg(target_os = "linux")]
-            session_became_ready: false,
             hop_keys: BTreeMap::new(),
             pmtu_bindings: BTreeMap::new(),
             local_pmtu_bindings: BTreeMap::new(),
@@ -619,7 +615,6 @@ impl SessionEngine {
                         self.preferred.insert(prepared.peer, epoch);
                         #[cfg(target_os = "linux")]
                         if first_session {
-                            self.session_became_ready = true;
                             crate::service::output::emit_level("info", || {
                                 serde_json::json!({"event":"session_ready",
                                     "peer":crate::management_rpc::hex(&prepared.peer)})

@@ -600,6 +600,12 @@ impl Node {
                     Vec::new()
                 };
                 let effects = self.session_engine.sent(prepared, keep_udp_epoch);
+                #[cfg(any(target_os = "linux", windows))]
+                if mode == Mode::EndToEnd
+                    && let Some(enrollment) = &mut self.enrollment
+                {
+                    enrollment.controller.session_ready(e.origin);
+                }
                 if mode == Mode::NeighborAuth
                     && let Payload::SessionReady { epoch, .. } = &e.payload
                     && let Some(maximum) = peer_pmtu

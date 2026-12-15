@@ -347,6 +347,20 @@ fn completed_session_does_not_wait_out_its_retry_before_installing_the_first_pat
     let target = &node.enrollment.as_ref().unwrap().controller.targets[&peer];
     assert_eq!(target.next_session_attempt, 7025);
     assert!((7050..7225).contains(&target.next_path_attempt));
+
+    // 对端切换后端时，新的会话不能继承旧会话的建路退避。
+    let local = node.id();
+    let previous = node.session_epoch(peer).unwrap();
+    lab.nodes[1].begin_session(local, WALL + 5, 5775).unwrap();
+    lab.pump(5800, 6550);
+    let node = &lab.nodes[0];
+    let renewed = node.session_epoch(peer).unwrap();
+    assert_ne!(renewed, previous);
+    assert!(
+        node.mesh_path_views(6550)
+            .iter()
+            .any(|p| p.peer == peer && p.epoch == renewed)
+    );
 }
 
 #[test]
