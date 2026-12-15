@@ -2,6 +2,8 @@
 
 日常查询可由受信的 `bee` 组成员或 root 执行 `bee member status`、`bee member show` 与 `bee member stats --json`。`show` 概览对端、路由与路径流量；`stats` 的 `bee.stats.v1` 记录进程生命周期计数，查询不会清零。统计不可得时退出 5 且输出状态文档与 `statistics_error`。本地计数、监听和已安装路径都不证明业务已送达；按[连通性诊断](member-connectivity.md#诊断顺序)用双端业务往返确认。进程模式、停止与控制错误见[成员配置](member-daemon.md#控制权限与结果)。
 
+`show` 为每条已报告路径分别显示 `route: direct` 或 `route: relay via <节点 ID>`。同一对端可以同时有直连和中继。没有报告路径时显示 `route: none`。在 `bee.stats.v1` 中，`members_detail[].route` 只描述该对端的首条已报告路径。查看全部已报告的下一跳用 `paths[].next_hop`，判断实际发送路径要[比较发送帧增量](member-connectivity.md#诊断顺序)。
+
 `show` 在每条成员路径下列出 `member DATA`，在本机负责的跨网映射下单列 `peering DATA`。发送帧以实际发出为准，接收帧以通过 Hop/Label 校验为准；分片逐帧计数，字节含 Bee 帧头。成员路径按路径 ID 计数，回包可以使用不同的路径 ID。跨网计数按映射从进程启动累计；网关间的数据不会记在成员路径下。`bridge.reads`、`bridge.writes` 则按 TUN 收发的内层 IP 包计数。
 
 `bee member show` 的 `peering control` 对应 `bee member status --json` 中的 `peering.mappings[].control`，仅静态网关提供。计数按映射从进程启动累计。`sessions_established` 统计激活的会话，其中双方确认沿用原连接跟踪的换钥计入 `continuous_rekeys`。两项同时增加不代表业务断线。只有前者增加时，需要检查握手和路径变化，并用新连接复核。

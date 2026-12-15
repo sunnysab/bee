@@ -403,6 +403,9 @@ fn show_and_stats_name_the_policy_file_the_daemon_reports() {
 fn show_summarizes_observations_without_inventing_routes() {
     let control = FakeControl::new();
     let mut current = status(5_000, "direct");
+    current["scheduler"]["paths"][1]["peer"] = json!(node(0xa1));
+    current["diagnostics"]["reachable"][0]["active_paths"] = json!(2);
+    current["diagnostics"]["reachable"][1]["active_paths"] = json!(0);
     current["connectivity"] = json!({
         "dht": {"enabled":true,"hints_count":0,"last_error":"DISCOVERY_LOOKUP_EMPTY",
                 "announce_enabled":true,"last_announce_error":"DHT_PUT_FAILED"},
@@ -418,6 +421,14 @@ fn show_summarizes_observations_without_inventing_routes() {
     assert!(result.status.success());
     assert_eq!(server.join().unwrap().len(), 2);
     let text = String::from_utf8(result.stdout).unwrap();
+    let mut peers = text.split("\npeer: ").skip(1);
+    let both = peers.next().unwrap();
+    assert!(both.contains("  route: direct\n"), "{text}");
+    assert!(
+        both.contains(&format!("  route: relay via {}\n", node(0xc3))),
+        "{text}"
+    );
+    assert!(peers.next().unwrap().contains("  route: none\n"), "{text}");
     assert!(text.contains("dht: enabled hints=0 lookup_error=DISCOVERY_LOOKUP_EMPTY announce=enabled announce_error=DHT_PUT_FAILED"));
     assert!(text.contains("mapping: 192.168.2.5:47818 -> 198.51.100.1:47818 (gateway reported)"));
     assert_eq!(

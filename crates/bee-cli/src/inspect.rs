@@ -416,15 +416,9 @@ impl StatusView {
         self.paths.iter().filter(|path| path.direct()).count()
     }
 
-    /// 对端是不是已安装路径的终点，以及它真实使用的下一跳。
-    fn installed(&self, peer: &str) -> Option<&InstalledPath> {
-        self.paths.iter().find(|path| path.peer == peer)
-    }
-
-    /// 路由状态只由那条已安装路径决定：没有路径是 none，下一跳就是本对端是 direct。
-    /// 文本与 JSON 都从这里取词，不各自解释一遍。
+    /// bee.stats.v1 的 route 仅描述首条已报告路径，不代表调度结果。
     fn route(&self, peer: &str) -> &'static str {
-        match self.installed(peer) {
+        match self.paths.iter().find(|path| path.peer == peer) {
             None => "none",
             Some(path) if path.direct() => "direct",
             Some(_) => "relay",
@@ -1102,13 +1096,20 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
         if let Some(active) = peer.active_paths {
             writeln!(out, "  active paths: {active}")?;
         }
-        // 中继行写出真实的下一跳；拿不到已安装路径就只写 none。
-        match view.installed(&peer.node) {
-            None => writeln!(out, "  route: none")?,
-            Some(path) if path.direct() => writeln!(out, "  route: direct")?,
-            Some(path) => writeln!(out, "  route: relay via {}", path.next_hop)?,
+        let mut paths = view
+            .paths
+            .iter()
+            .filter(|path| path.peer == peer.node)
+            .peekable();
+        if paths.peek().is_none() {
+            writeln!(out, "  route: none")?;
         }
-        for path in view.paths.iter().filter(|path| path.peer == peer.node) {
+        for path in paths {
+            if path.direct() {
+                writeln!(out, "  route: direct")?;
+            } else {
+                writeln!(out, "  route: relay via {}", path.next_hop)?;
+            }
             write!(
                 out,
                 "  path: {} kind={} local={}",
