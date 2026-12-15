@@ -168,8 +168,13 @@ impl Node {
         Ok((address, until))
     }
 
-    fn relay_deadline(&self, now: u64, ingress: NodeId, next: NodeId) -> Result<u64> {
+    fn relay_deadline(&self, now: u64, hops: &[NodeId]) -> Result<u64> {
         let mut deadline = now.saturating_add(3000);
+        for member in &hops[1..hops.len() - 1] {
+            if !self.trust.member(member)?.relay {
+                return Err(Error::Invalid("DCO_RELAY_DENIED"));
+            }
+        }
         if let Some(enrollment) = &self.enrollment {
             let view = self
                 .access_gate
@@ -179,18 +184,18 @@ impl Node {
                 .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
             let wall = view.wall_at(Some(now)).max(enrollment.wall);
             let local = self.id();
-            for member in [&local, &ingress, &next] {
+            for (index, member) in hops.iter().enumerate() {
                 let remaining = enrollment.members.remaining(member, wall, now)?;
                 let grant = view
                     .state
                     .member(member, wall)
                     .ok_or(Error::Invalid("MANAGEMENT_PATH_MEMBER_DENIED"))?;
-                if *member == local {
-                    let ticket = enrollment.members.get(member, wall, now)?;
-                    if !grant.relay || !ticket.relay || ticket.data {
-                        return Err(Error::Invalid("DCO_RELAY_DENIED"));
-                    }
-                } else if !grant.data || !self.trust.member(member)?.data {
+                let ticket = enrollment.members.get(member, wall, now)?;
+                let endpoint = index == 0 || index + 1 == hops.len();
+                if (endpoint && (!grant.data || !ticket.data))
+                    || (!endpoint && (!grant.relay || !ticket.relay))
+                    || (*member == local && ticket.data)
+                {
                     return Err(Error::Invalid("MANAGEMENT_PATH_ROLE_DENIED"));
                 }
                 let governance = grant.expires.saturating_sub(wall).saturating_mul(1000);
@@ -278,8 +283,14 @@ impl Node {
             let ingress = binding.ingress;
             let path = binding.path;
             let generation = binding.generation;
+            let hops = runtime
+                .paths
+                .hops(path)
+                .ok_or(Error::Invalid("UNKNOWN_PATH"))?;
             if binding.scope != SessionScope::Member(self.trust.network)
-                || runtime.paths.hops(path) != Some(&[ingress, self.id(), next][..])
+                || !hops
+                    .windows(3)
+                    .any(|window| window == [ingress, self.id(), next])
                 || self.neighbor_epoch(ingress) != Some(receive_epoch)
                 || self.neighbor_epoch(next) != Some(send_epoch)
                 || !runtime.policy.live_neighbors.contains(&next)
@@ -291,7 +302,7 @@ impl Node {
             let (source, source_until) = self.relay_address(ingress, now)?;
             let (target, target_until) = self.relay_address(next, now)?;
             deadline = deadline
-                .min(self.relay_deadline(now, ingress, next)?)
+                .min(self.relay_deadline(now, hops)?)
                 .min(binding.lease_until_ms())
                 .min(source_until)
                 .min(target_until);
