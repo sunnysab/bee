@@ -348,6 +348,8 @@ struct NoisePhase {
 }
 
 struct Channel {
+    previous_epoch: Option<EpochId>,
+    continuity: EpochId,
     endpoint: Endpoint,
     id: PathId,
     local_label: u16,
@@ -374,12 +376,25 @@ impl Channel {
     }
 
     fn ready(&self, fragmentation: bool) -> Payload {
-        peering_ready(self.id, &self.keys.data, self.local_label, fragmentation)
+        peering_ready(
+            self.id,
+            &self.keys.data,
+            self.local_label,
+            fragmentation,
+            self.previous_epoch,
+        )
     }
 }
 
-fn peering_ready(id: PathId, data: &Session, label: u16, fragmentation: bool) -> Payload {
+fn peering_ready(
+    id: PathId,
+    data: &Session,
+    label: u16,
+    fragmentation: bool,
+    previous_epoch: Option<EpochId>,
+) -> Payload {
     Payload::PeeringReady {
+        previous_epoch,
         id,
         epoch: data.epoch,
         hash: data.hash,
@@ -393,6 +408,7 @@ fn peering_ready(id: PathId, data: &Session, label: u16, fragmentation: bool) ->
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RemoteReady {
+    previous_epoch: Option<EpochId>,
     label: u16,
     budget: u16,
     fragmentation: bool,
@@ -407,6 +423,7 @@ impl RemoteReady {
         previous: Option<Self>,
     ) -> Result<Self> {
         let Payload::PeeringReady {
+            previous_epoch,
             id,
             epoch,
             hash,
@@ -419,6 +436,7 @@ impl RemoteReady {
             return Err(Error::Invalid("BAD_PEERING_READY"));
         };
         let remote = Self {
+            previous_epoch,
             label: receive_label,
             budget: frame_budget,
             fragmentation,
@@ -742,11 +760,11 @@ impl Node {
         {
             return Err(Error::Invalid("PEERING_MTU_UNSUPPORTED"));
         }
-        let hard_deadline = channel
-            .lease
-            .min(local_deadline)
-            .min(channel.keys.gateway.deadline());
-        let forwarding_deadline = hard_deadline.min(channel.keepalive_deadline);
+        // 凭据期限限制连接，单代密钥期限和保活期限由每包的 live 检查执行。
+        let hard_deadline = local_deadline.min(channel.keys.gateway.deadline());
+        let forwarding_deadline = hard_deadline
+            .min(channel.lease)
+            .min(channel.keepalive_deadline);
         let authorized_until = channel
             .keys
             .gateway
@@ -754,7 +772,7 @@ impl Node {
             .min(ticket.claims.expires)
             .min(wall.saturating_add((hard_deadline - now).div_ceil(1000)));
         Ok(ForwardingSession {
-            identity: ForwardingIdentity::Static(channel.keys.data.epoch),
+            identity: ForwardingIdentity::Static(channel.continuity),
             generation: 0,
             data_epoch: channel.keys.data.epoch,
             authorized_until,
@@ -1570,7 +1588,19 @@ impl Node {
                 );
                 let labels = &mut self.path_runtime.paths.labels;
                 let local_label = labels.allocate(binding)?;
+                let previous_epoch = peer
+                    .active
+                    .as_ref()
+                    .filter(|old| {
+                        !peer.rebind_pending
+                            && old.endpoint == endpoint
+                            && old.ticket == ticket
+                            && old.live(trust, local_revision, wall, now)
+                    })
+                    .map(|old| old.keys.data.epoch);
                 let ch = Channel {
+                    previous_epoch,
+                    continuity: keys.data.epoch,
                     endpoint,
                     id,
                     local_label,
@@ -1692,6 +1722,17 @@ impl Node {
                         "remote_gateway":crate::management_rpc::hex(&trust.remote().1),
                         "role":if attempt.initiator { "initiator" } else { "responder" }})
                 });
+            }
+            // 只有双方签名的 READY 指向同一仍有效的旧会话，才沿用连接跟踪。
+            if let Some(old) = &peer.active
+                && !peer.rebind_pending
+                && old.live(trust, local_revision, wall, now)
+                && ch.previous_epoch == Some(old.keys.data.epoch)
+                && ch
+                    .remote_ready
+                    .is_some_and(|r| r.previous_epoch == ch.previous_epoch)
+            {
+                ch.continuity = old.continuity;
             }
             peer.rebind_pending = false;
             if let Some(old) = peer.active.replace(*ch) {
@@ -2614,6 +2655,43 @@ mod tests {
             assert_eq!(a.peering.peers[&key].active.as_ref().unwrap().id, original);
             assert_eq!(b.peering.peers[&key].active.as_ref().unwrap().id, original);
         }
+
+        let initial = a.peering_forwarding_session(context, WALL, 80_000).unwrap();
+        let mut previous = initial.data_epoch;
+        for now in [90_000, 100_000] {
+            // 只提前本代换钥时间，保活与票据期限不变。
+            for node in [&mut a, &mut b] {
+                let peer = node.peering.peers.get_mut(&key).unwrap();
+                peer.active.as_mut().unwrap().lease = now + HALF_OPEN_TTL_MS;
+            }
+            for _ in 0..8 {
+                a.poll(WALL, now).unwrap();
+                b.poll(WALL, now).unwrap();
+            }
+            let current = a.peering_forwarding_session(context, WALL, now).unwrap();
+            assert_ne!(current.data_epoch, previous);
+            assert_eq!(current.identity, initial.identity);
+            assert_eq!(
+                b.peering_forwarding_session(context, WALL, now)
+                    .unwrap()
+                    .identity,
+                initial.identity
+            );
+            let ch = a.peering.peers[&key].active.as_ref().unwrap();
+            assert_eq!(ch.previous_epoch, Some(previous));
+            let label = ch.remote_ready.unwrap().label;
+            let mut frame = ch.keys.data.encrypt(&ip, label, 1, now / 1000).unwrap();
+            assert_eq!(DataHeader::decode(&frame).unwrap().counter, 0);
+            frame.extend(ch.keys.hop.send.tag(ch.id, 1, &frame).unwrap());
+            let from = a.addresses().unwrap()[0];
+            b.datagram_at(0, from, &mut frame, WALL, now, true).unwrap();
+            assert_eq!(b.receive_peering_ip(WALL, now).unwrap().packet, ip);
+            assert!(matches!(
+                b.datagram_at(0, from, &mut frame, WALL, now, true),
+                Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+            ));
+            previous = current.data_epoch;
+        }
     }
 
     #[test]
@@ -2805,6 +2883,7 @@ mod tests {
         }
         let a_channel = a.peering.peers[&key].active.as_ref().unwrap();
         let new_id = a_channel.id;
+        assert_eq!(a_channel.continuity, a_channel.keys.data.epoch);
         let deadline = a_channel.keepalive_deadline;
         assert_ne!(new_id, old_id);
         assert_eq!(b.peering.peers[&key].active.as_ref().unwrap().id, new_id);

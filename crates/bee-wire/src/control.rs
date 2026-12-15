@@ -69,6 +69,8 @@ pub const BENCH_CAPABILITY_TLV: u16 = 0x0001;
 pub const PMTU_CAPABILITY_TLV: u16 = 0x0002;
 /// 非关键 `PUNCH` 扩展：端口漂移验证挑战。值必须是 16 字节。
 pub const PUNCH_DRIFT_CHALLENGE_TLV: u16 = 0x0003;
+/// 静态网关换钥时双方签名确认的上一代 DATA 会话。
+pub const PEERING_PREVIOUS_EPOCH_TLV: u16 = 0x0004;
 /// `PATH_MTU_REPORT` 接受的非零容量范围，单位为字节。
 pub const PATH_CAPACITY_MIN: u16 = 1200;
 pub const PATH_CAPACITY_MAX: u16 = 1472;
@@ -279,6 +281,7 @@ pub enum Payload {
     },
     PeeringReady {
         id: PathId,
+        previous_epoch: Option<[u8; 16]>,
         epoch: [u8; 16],
         hash: [u8; 32],
         data_version: u8,
@@ -607,6 +610,15 @@ impl Payload {
                 b.extend(hash);
                 b.push(*data_version);
                 b.push(*control_version);
+                if let Self::PeeringReady {
+                    previous_epoch: Some(previous),
+                    ..
+                } = self
+                {
+                    tlv.extend(PEERING_PREVIOUS_EPOCH_TLV.to_be_bytes());
+                    tlv.extend(16u16.to_be_bytes());
+                    tlv.extend(previous);
+                }
                 if *fragmentation {
                     tlv.extend(FRAGMENT_CAPABILITY_TLV.to_be_bytes());
                     tlv.extend((FRAGMENT_CAPABILITY.len() as u16).to_be_bytes());
@@ -1008,6 +1020,7 @@ impl Payload {
                 }
             }
             0x02 if peering => Self::PeeringReady {
+                previous_epoch: None,
                 id: c.array()?,
                 epoch: c.array()?,
                 hash: c.array()?,
@@ -1367,6 +1380,7 @@ impl Payload {
             Self::PeeringReady {
                 id,
                 epoch,
+                previous_epoch,
                 data_version,
                 control_version,
                 receive_label,
@@ -1377,6 +1391,7 @@ impl Payload {
                 if *epoch == NIL_PATH
                     || *data_version != 1
                     || *control_version != 1
+                    || previous_epoch.is_some_and(|old| old == NIL_PATH || old == *epoch)
                     || *receive_label == 0
                     || !(DATA_FRAME_MIN as u16..=DATA_FRAME_MAX as u16).contains(frame_budget)
                 {
@@ -1808,6 +1823,18 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
                 }
                 *fragmentation = true;
             }
+            (PEERING_PREVIOUS_EPOCH_TLV, Payload::PeeringReady { previous_epoch, .. }) => {
+                *previous_epoch = Some(
+                    value
+                        .try_into()
+                        .map_err(|_| ControlError::Extensions("previous epoch length"))?,
+                );
+            }
+            (PEERING_PREVIOUS_EPOCH_TLV, _) => {
+                return Err(ControlError::Extensions(
+                    "previous epoch requires peering ready",
+                ));
+            }
             (
                 PEERING_READY_TLV,
                 Payload::PeeringReady {
@@ -2102,7 +2129,8 @@ mod peering_tests {
 
     #[test]
     fn peering_ready_uses_critical_fixed_width_extension() {
-        let ready = Payload::PeeringReady {
+        let mut ready = Payload::PeeringReady {
+            previous_epoch: None,
             id: [1; 16],
             epoch: [2; 16],
             hash: [3; 32],
@@ -2121,6 +2149,16 @@ mod peering_tests {
             let mut bad = encoded.clone();
             bad[at] = value;
             assert!(Payload::decode_peering(2, &bad).is_err());
+        }
+        let Payload::PeeringReady { previous_epoch, .. } = &mut ready else {
+            unreachable!()
+        };
+        *previous_epoch = Some([4; 16]);
+        let mut renewed = ready.encode().unwrap();
+        assert_eq!(Payload::decode_peering(2, &renewed).unwrap(), ready);
+        for invalid in [0, 2] {
+            renewed[72..88].fill(invalid);
+            assert!(Payload::decode_peering(2, &renewed).is_err());
         }
     }
 }

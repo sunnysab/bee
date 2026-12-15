@@ -1724,7 +1724,15 @@ impl Node {
         self.admission.signature(now)?;
         verify_dynamic_control(&frame, id, &link.trust, wall)?;
         let payload = Payload::decode_peering(frame.header.message_type, frame.payload)?;
-        if let Payload::PeeringReady { id: path, .. } = payload {
+        if let Payload::PeeringReady {
+            id: path,
+            previous_epoch,
+            ..
+        } = payload
+        {
+            if previous_epoch.is_some() {
+                return Err(Error::Invalid("BAD_PEERING_READY"));
+            }
             if let Some(active) = &link.active
                 && active.instance.handshake_id == path
             {
@@ -2330,6 +2338,7 @@ impl DynamicPeeringEntry {
             &self.session.data,
             self.local_label,
             fragmentation,
+            None,
         )
     }
 
@@ -2693,7 +2702,7 @@ mod tests {
             )
             .unwrap();
         let other = responder.finish(WALL, 1).unwrap();
-        let ready = peering_ready(instance.handshake_id, &other.data, 0x8005, true);
+        let ready = peering_ready(instance.handshake_id, &other.data, 0x8005, true, None);
         let mut bytes = b
             .encode_dynamic(remote_instance.link, &ready, WALL)
             .unwrap()
