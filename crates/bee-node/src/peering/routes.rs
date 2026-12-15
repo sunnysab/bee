@@ -3,10 +3,7 @@ use crate::Node;
 use bee_core::{
     Error, NodeId, PeerContextId, Result,
     packet::PacketView,
-    peering::{
-        MemberGrant,
-        transit::{TransitExpectation, TransitScope},
-    },
+    peering::{MemberGrant, transit::TransitExpectation},
     routing::{CidrPrefix, reserved_destination},
 };
 use std::{
@@ -148,11 +145,11 @@ impl Node {
             {
                 continue;
             }
-            let Ok(scope) = TransitScope::for_declaration(
-                &link.trust.declaration,
+            let Ok(scope) = transit.expected_scope(
+                &link.trust.declaration.scope,
+                link.id.pair,
+                link.trust.expected.declaration,
                 link.trust.expected.audience,
-                transit.scope.source,
-                transit.scope.destination,
             ) else {
                 continue;
             };
@@ -380,7 +377,7 @@ impl Node {
         destination: IpAddr,
         now: Option<u64>,
     ) -> bool {
-        let Some(declaration) = &link.local_declaration else {
+        let Some((declaration, digest)) = &link.local_declaration else {
             return false;
         };
         let Some(view) = &self.access_gate.management_view else {
@@ -399,9 +396,8 @@ impl Node {
             || declaration.issuer != link.id.local_root
             || declaration.publisher_root != link.id.local_root
             || declaration.recipient_root != link.id.remote_root
-            || declaration
-                .verify_for_network(link.id.local_network, link.id.remote_network, wall)
-                .is_err()
+            || *digest != member.declaration
+            || !(declaration.not_before..declaration.expires).contains(&wall)
         {
             return false;
         }
@@ -411,12 +407,9 @@ impl Node {
             {
                 return false;
             }
-            let Ok(scope) = TransitScope::for_declaration(
-                declaration,
-                member.audience,
-                transit.scope.source,
-                transit.scope.destination,
-            ) else {
+            let Ok(scope) =
+                transit.expected_scope(&declaration.scope, link.id.pair, *digest, member.audience)
+            else {
                 return false;
             };
             let expected = TransitExpectation {

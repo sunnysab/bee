@@ -210,12 +210,12 @@ pub(crate) struct DynamicLink {
     pub(super) id: PeerLinkId,
     pub(super) trust: DynamicPeeringTrust,
     pub(crate) local_grant: MemberGrant,
-    pub(crate) transit_grants: Vec<bee_core::peering::transit::TransitGrant>,
+    pub(crate) transit_grants: Vec<bee_core::peering::transit::VerifiedTransitGrant>,
     #[cfg(target_os = "linux")]
     pub(crate) transit_dirty: bool,
     #[cfg(target_os = "linux")]
     transit_pending: std::collections::BTreeSet<usize>,
-    pub(super) local_declaration: Option<Arc<ExportDeclaration>>,
+    pub(super) local_declaration: Option<(Arc<ExportDeclaration>, [u8; 32])>,
     #[cfg(target_os = "linux")]
     pub(crate) renewal: Option<crate::management::peering_grants::GrantRenewal>,
     #[cfg(target_os = "linux")]
@@ -503,12 +503,33 @@ impl Node {
             trust.check_approval(self)?;
             trust.check_routes(&export_prefixes, &import_prefixes)?;
             local_grant.encode()?;
+            let local_declaration = if let Some(declaration) = local_declaration
+                && transit_grants.iter().any(|g| g.node_id() == id.local_node)
+            {
+                let view = self
+                    .access_gate
+                    .management_view
+                    .as_ref()
+                    .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+                declaration.verify_for_network(
+                    id.local_network,
+                    id.remote_network,
+                    view.wall_at(None),
+                )?;
+                let digest = peering_content_digest(&declaration.encode()?);
+                Some((declaration, digest))
+            } else {
+                None
+            };
             contexts.push(context);
             links.push(DynamicLink {
                 id,
                 trust,
                 local_grant,
-                transit_grants,
+                transit_grants: transit_grants
+                    .into_iter()
+                    .map(|grant| grant.verify())
+                    .collect::<Result<_>>()?,
                 local_declaration,
                 endpoints,
                 #[cfg(target_os = "linux")]
@@ -3428,11 +3449,11 @@ mod tests {
                 .is_err()
         );
         // 续期走已建立的代发会话。首次确认丢失后可以重复发送，不进入业务收件队列。
-        let prior = only_link(&c).transit_grants[0].clone();
+        let prior = only_link(&c).transit_grants[0].original().clone();
         let mut renewed = prior.clone();
         renewed.expires = WALL + 160;
         let renewed = renewed.sign(&root).unwrap();
-        only_link_mut(&mut c).publish_transit(0, renewed.clone());
+        only_link_mut(&mut c).publish_transit(0, renewed.clone().verify().unwrap());
         c.send_transit_updates(fallback.bytes(), WALL, 11).unwrap();
         deliver(gateway, 11);
         let _lost = datagram(&c);
@@ -3476,7 +3497,7 @@ mod tests {
             Err(Error::Invalid("TRANSIT_SIGNATURE_DENIED"))
         ));
         assert_eq!(
-            gateway.peering.dynamic_links[&fallback.bytes()].transit_grants[0],
+            *gateway.peering.dynamic_links[&fallback.bytes()].transit_grants[0],
             renewed
         );
         assert!(a.close_dynamic_peering_session(only_link(a).id));

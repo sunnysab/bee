@@ -525,7 +525,7 @@ fn transit_requires_separate_approval_and_honors_revocation() {
         .values_mut()
         .next()
         .unwrap();
-    link.transit_grants.push(short.clone());
+    link.transit_grants.push(short.clone().verify().unwrap());
     lab.pump(8000, 10_000);
     let renewed = &lab.nodes[1]
         .peering

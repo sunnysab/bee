@@ -229,7 +229,7 @@ impl Node {
                 renewal
                     .transit_requests
                     .insert(index, (id, now.saturating_add(5000)));
-                due.push((renewal.authority, id, grant.clone()));
+                due.push((renewal.authority, id, grant.original().clone()));
                 if due.len() == 4 {
                     break 'links;
                 }
@@ -287,6 +287,7 @@ impl Node {
         {
             return Err(Error::Invalid("PEERING_STALE_GRANT"));
         }
+        let grant = grant.verify()?;
         grant.authorize(
             &TransitExpectation {
                 scope,

@@ -97,7 +97,15 @@ impl Writer {
             .dynamic_links
             .iter_mut()
             .filter_map(|(&key, link)| {
-                std::mem::take(&mut link.transit_dirty).then(|| (key, link.transit_grants.clone()))
+                std::mem::take(&mut link.transit_dirty).then(|| {
+                    (
+                        key,
+                        link.transit_grants
+                            .iter()
+                            .map(|grant| grant.original().clone())
+                            .collect::<Vec<_>>(),
+                    )
+                })
             })
             .collect();
         if updates.is_empty() {

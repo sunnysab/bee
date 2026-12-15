@@ -35,24 +35,38 @@ impl TransitScope {
         source: CidrPrefix,
         destination: CidrPrefix,
     ) -> Result<Self> {
-        if !declaration.scope.sources.iter().any(|p| p.covers(&source))
-            || !declaration
-                .scope
-                .destinations
-                .iter()
-                .any(|p| p.covers(&destination))
+        let scope = Self::narrow(
+            &declaration.scope,
+            declaration.pair()?,
+            peering_content_digest(&declaration.encode()?),
+            audience,
+            source,
+            destination,
+        )?;
+        scope.validate()?;
+        Ok(scope)
+    }
+
+    fn narrow(
+        limits: &super::AddressScope,
+        pair: NetworkPairId,
+        declaration: [u8; 32],
+        audience: [u8; 32],
+        source: CidrPrefix,
+        destination: CidrPrefix,
+    ) -> Result<Self> {
+        if !limits.sources.iter().any(|p| p.covers(&source))
+            || !limits.destinations.iter().any(|p| p.covers(&destination))
         {
             return Err(Error::Invalid("TRANSIT_SCOPE_DENIED"));
         }
-        let scope = Self {
-            pair: declaration.pair()?,
+        Ok(Self {
+            pair,
             audience,
-            declaration: peering_content_digest(&declaration.encode()?),
+            declaration,
             source,
             destination,
-        };
-        scope.validate()?;
-        Ok(scope)
+        })
     }
 
     /// 与动态跨网边共用网络对的前 16 字节；验签还要核对完整网络对。
@@ -267,6 +281,18 @@ impl TransitGrant {
         Ok(grant)
     }
 
+    fn check_signature(&self) -> Result<()> {
+        identity::verify_signature(&self.issuer, &self.signing_input(), &self.signature)
+            .map_err(|_| Error::Invalid("TRANSIT_SIGNATURE_DENIED"))
+    }
+
+    /// 固定已验签的许可内容。签名不能证明签发者可信，也不能替代逐包授权。
+    pub fn verify(self) -> Result<VerifiedTransitGrant> {
+        self.validate()?;
+        self.check_signature()?;
+        Ok(VerifiedTransitGrant(self))
+    }
+
     /// 查询已认证的会话对端能否在指定 peering 内代表 `source` 向 `destination` 发包。
     /// 调用方须使用仍有效的声明构造 `scope`，不得复制凭证自带的 scope。签发方的
     /// `revision` 来自本机治理视图；接收方缺少对端网络视图时用签名覆盖的修订号，
@@ -281,6 +307,19 @@ impl TransitGrant {
         wall: u64,
     ) -> Result<()> {
         self.validate()?;
+        self.check(expected, peer, peering, source, destination, wall)?;
+        self.check_signature()
+    }
+
+    fn check(
+        &self,
+        expected: &TransitExpectation,
+        peer: NodeId,
+        peering: [u8; 16],
+        source: IpAddr,
+        destination: IpAddr,
+        wall: u64,
+    ) -> Result<()> {
         if self.issuer != expected.issuer {
             return Err(Error::Invalid("TRANSIT_ISSUER_DENIED"));
         }
@@ -307,8 +346,56 @@ impl TransitGrant {
         if !self.scope.destination.contains(destination) {
             return Err(Error::Invalid("TRANSIT_DESTINATION_DENIED"));
         }
-        identity::verify_signature(&self.issuer, &self.signing_input(), &self.signature)
-            .map_err(|_| Error::Invalid("TRANSIT_SIGNATURE_DENIED"))
+        Ok(())
+    }
+}
+
+/// 只读的验签结果，续期或更改任意字段后必须重新验签。
+#[derive(Debug)]
+pub struct VerifiedTransitGrant(TransitGrant);
+
+impl std::ops::Deref for VerifiedTransitGrant {
+    type Target = TransitGrant;
+    fn deref(&self) -> &TransitGrant {
+        &self.0
+    }
+}
+
+impl VerifiedTransitGrant {
+    pub fn original(&self) -> &TransitGrant {
+        &self.0
+    }
+
+    /// 由当前已验证声明的范围、网络对和摘要构造核验条件。两个前缀已在验签时检查。
+    pub fn expected_scope(
+        &self,
+        limits: &super::AddressScope,
+        pair: NetworkPairId,
+        declaration: [u8; 32],
+        audience: [u8; 32],
+    ) -> Result<TransitScope> {
+        TransitScope::narrow(
+            limits,
+            pair,
+            declaration,
+            audience,
+            self.scope.source,
+            self.scope.destination,
+        )
+    }
+
+    /// 与 [TransitGrant::authorize] 使用相同的逐包检查，复用不可变许可的验签结果。
+    pub fn authorize(
+        &self,
+        expected: &TransitExpectation,
+        peer: NodeId,
+        peering: [u8; 16],
+        source: IpAddr,
+        destination: IpAddr,
+        wall: u64,
+    ) -> Result<()> {
+        self.0
+            .check(expected, peer, peering, source, destination, wall)
     }
 }
 
@@ -363,6 +450,7 @@ mod tests {
             let mut altered = bytes.clone();
             altered[index] ^= 1;
             if let Ok(value) = TransitGrant::decode(&altered) {
+                assert!(value.clone().verify().is_err());
                 assert!(
                     identity::verify_signature(
                         &value.issuer,
@@ -395,7 +483,15 @@ mod tests {
         let peering = expected.scope.peering();
         let src = [10, 0, 1, 55].into();
         let dst = [10, 0, 2, 30].into();
-        let check = |e: &TransitExpectation| grant.authorize(e, peer, peering, src, dst, 100);
+        let verified = grant.clone().verify().unwrap();
+        let check = |e: &TransitExpectation| {
+            let result = grant.authorize(e, peer, peering, src, dst, 100);
+            assert_eq!(
+                result.is_ok(),
+                verified.authorize(e, peer, peering, src, dst, 100).is_ok()
+            );
+            result
+        };
         check(&expected).unwrap();
         assert!(
             grant

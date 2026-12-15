@@ -2,7 +2,7 @@
 use super::{DynamicLink, Node};
 use bee_core::{
     Error, Result,
-    peering::transit::{TransitExpectation, TransitGrant, TransitScope},
+    peering::transit::{TransitExpectation, TransitGrant, TransitScope, VerifiedTransitGrant},
 };
 
 impl DynamicLink {
@@ -26,7 +26,7 @@ impl DynamicLink {
         }))
     }
 
-    pub(crate) fn publish_transit(&mut self, index: usize, grant: TransitGrant) {
+    pub(crate) fn publish_transit(&mut self, index: usize, grant: VerifiedTransitGrant) {
         self.transit_grants[index] = grant;
         self.transit_pending.insert(index);
         self.transit_dirty = true;
@@ -128,7 +128,7 @@ impl Node {
             .iter()
             .position(|current| current.same_authorization(&grant))
             .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))?;
-        let current = &link.transit_grants[index];
+        let current = link.transit_grants[index].original();
         if grant.node_id() == link.id.local_node {
             if current != &grant {
                 return Err(Error::Invalid("PEERING_STALE_GRANT"));
@@ -152,6 +152,7 @@ impl Node {
             current.scope.source,
             current.scope.destination,
         )?;
+        let grant = grant.verify()?;
         grant.authorize(
             &TransitExpectation {
                 scope,
@@ -165,7 +166,7 @@ impl Node {
             scope.destination.addr(),
             wall,
         )?;
-        if current != &grant {
+        if current != grant.original() {
             let link = self
                 .peering
                 .dynamic_links
