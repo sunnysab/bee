@@ -84,8 +84,12 @@ bee="${CARGO_TARGET_DIR:-target}/release/bee"
 commands() {
     awk '/^Commands:$/ {list = 1; next} list && /^  / {print $1; next} list {exit}'
 }
-if [[ $("$bee" --help | commands) != $'member\nguest\nnetwork\nidentity\nticket\nadmin\ntools' ]]; then
-    echo 'Production help does not list exactly the seven command domains' >&2
+if [[ $("$bee" --help | commands) != $'member\nguest\nnetwork\nidentity\nticket\npeering\nadmin\ntools' ]]; then
+    echo 'Production help does not list exactly the eight command domains' >&2
+    exit 1
+fi
+if [[ $("$bee" peering --help | commands) != $'declaration\nobservation\napprove\nexpectation\ngrant' ]]; then
+    echo 'Production peering help does not list exactly its five subcommands' >&2
     exit 1
 fi
 if [[ $("$bee" tools --help | commands) != control ]]; then
