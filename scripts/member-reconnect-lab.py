@@ -105,7 +105,16 @@ def experiment(bee, work, workers):
         sample.update({k: resources[k] for k in ("handshakes", "sessions", "paths", "pending")})
         return sample, state
 
+    def statistics(i):
+        return json.loads(run(bee, "member", "stats", "--socket", devices[i] / "member.sock",
+                              "--json"))
+
+    clients_by_node = {node_ids[i]: i for i in CLIENTS}
+
     def launch(group, event):
+        # 引导成员未重启，旧路径可能还在表中。
+        previous = {path["path"] for path in statistics(0)["paths"]} if 0 in nodes else set()
+        return_paths = {}
         start = time.monotonic()
         for i in group:
             with (devices[i] / "service.log").open("ab") as log:
@@ -122,11 +131,8 @@ def experiment(bee, work, workers):
         ready, paths, replies, latency, pings = {}, {}, {}, {}, {}
         stages = {"management_ms": {}, "session_ms": {}, "send_ms": {},
                   "bootstrap_hop_ms": {}, "bootstrap_path_ms": {},
+                  "return_path_ms": return_paths,
                   "ready_ms": ready, "path_ms": paths, "reply_ms": replies}
-
-        def statistics(i):
-            return json.loads(run(bee, "member", "stats", "--socket", devices[i] / "member.sock",
-                                  "--json"))
 
         def counters(i):
             stats = statistics(i)
@@ -162,6 +168,12 @@ def experiment(bee, work, workers):
                 if i in CLIENTS and i in ready and 0 in ready and i not in pings:
                     stages["send_ms"][i] = elapsed
                     pings[i] = workers.submit(echo, i)
+                if i == 0 and len(return_paths) < len(CLIENTS):
+                    stats = statistics(0)
+                    observed = round((time.monotonic() - start) * 1000)
+                    for path in stats["paths"]:
+                        if path["path"] not in previous and path["peer"] in clients_by_node:
+                            return_paths.setdefault(clients_by_node[path["peer"]], observed)
                 if i in CLIENTS and i not in stages["bootstrap_path_ms"]:
                     stats = statistics(i)
                     observed = round((time.monotonic() - start) * 1000)

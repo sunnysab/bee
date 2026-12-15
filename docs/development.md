@@ -128,4 +128,4 @@ sudo -n timeout -k 3s 90s unshare -nmpf --mount-proc --propagation private --kil
 ' bash "$py"
 ```
 
-脚本在独立挂载的 `/run` 内生成临时身份。正常结束输出 `startup` 和 `reconnect` 两行 JSON。各时间均从当轮启动计时，单位为毫秒。`management_ms`、`ready_ms` 分别记录首次观察到治理就绪和本机地址可转发的时间。`session_ms`、`path_ms` 分别记录首次观察到会话表、路径表非空的时间，记录可能属于其他对端或上轮会话。`bootstrap_hop_ms` 和 `bootstrap_path_ms` 仅针对客户端到成员 0，分别表示首次看到邻居密钥已安装和出现可用路径。`send_ms` 是两端地址就绪后提交 ping 的时间，`reply_ms` 是收到回包并退出的时间。遇到超时，结合 `counters` 的等待、发送和接收计数定位。`echo_ms` 是发起 ping 到命令成功退出的时间。`peaks` 和 `final` 给出采样峰值及末次读数，包括常驻内存 KiB、文件描述符数和[成员资源用量](management-api.md#成员资源用量)。采样可能错过短时峰值。
+脚本在独立挂载的 `/run` 内生成临时身份。正常结束输出 `startup` 和 `reconnect` 两行 JSON。各时间均从当轮启动计时，单位为毫秒。`management_ms`、`ready_ms` 分别记录首次观察到治理就绪和本机地址可转发的时间。`session_ms`、`path_ms` 分别记录首次观察到会话表、路径表非空的时间，记录可能属于其他对端或上轮会话。`bootstrap_hop_ms` 和 `bootstrap_path_ms` 仅针对客户端到成员 0，分别表示首次看到邻居密钥已安装和出现可用路径。`return_path_ms` 按客户端编号记录成员 0 首次看到通往该客户端的新路径的时间，排除本轮启动前仍在表中的路径 ID。两端独立采样，短暂出现的路径可能漏记，业务往返以回显为准。`send_ms` 是两端地址就绪后提交 ping 的时间，`reply_ms` 是收到回包并退出的时间。遇到超时，结合 `counters` 的等待、发送和接收计数定位。`echo_ms` 是发起 ping 到命令成功退出的时间。`peaks` 和 `final` 给出采样峰值及末次读数，包括常驻内存 KiB、文件描述符数和[成员资源用量](management-api.md#成员资源用量)。采样可能错过短时峰值。
