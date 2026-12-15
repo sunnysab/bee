@@ -85,15 +85,19 @@ impl Fixture {
         }
     }
     fn profile(&self, alias: &str, bootstrap: Vec<SocketAddrV4>) -> NetworkProfile {
-        let dir = if alias == "a" { &self.a } else { &self.b };
+        let (dir, host) = if alias == "a" {
+            (&self.a, 2)
+        } else {
+            (&self.b, 3)
+        };
         NetworkProfile {
             alias: alias.into(),
             identity_file: dir.0.join("identity"),
             ticket_file: dir.0.join("ticket"),
             authorities: vec![self.root.public()],
             sequence_file: dir.0.join("sequence"),
-            // 独占回环地址，避免其他并发 DHT 用例抢先重用刚释放的 6881 端口。
-            bind_addresses: vec![SocketAddr::from(([127, 77, 0, 2], 0))],
+            // 地址生效后发现线程会重新绑定。每个成员独占回环地址，避免抢占另一端刚释放的 6881。
+            bind_addresses: vec![SocketAddr::from(([127, 77, 0, host], 0))],
             limits: Limits::default(),
             discovery: Config {
                 secret: dir.record(),
