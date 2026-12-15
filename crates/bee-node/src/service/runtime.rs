@@ -1327,7 +1327,7 @@ fn configure_member_peering(
                 return Err(Error::Invalid("BAD_PEERING_CONFIGURATION"));
             }
             if let Some(endpoint) = mapping.dns_endpoint {
-                resolver.register(mapping.context, endpoint);
+                resolver.register(node, mapping.context, endpoint);
             }
             gateways.push(gateway);
         }
@@ -1443,6 +1443,9 @@ pub(crate) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
                 "last_rejection": status.last_rejection,
                 "traffic": status.traffic,
             });
+            if let Some(dns) = node.peering.gateway_dns.get(&route.context) {
+                mapping["dns"] = json!(dns);
+            }
             if let Some(control) = status.control {
                 mapping["control"] = json!(control);
             }
@@ -1713,7 +1716,7 @@ async fn serve_config(
             let withdrawals = transit::restore(node, &service_dir, &mut config, initial)?;
             if let Some(endpoint) = spec.dns_endpoint {
                 let context = node.dynamic_link_id(&config.local_grant, &config.trust)?.context()?;
-                gateway_resolver.register(context, endpoint);
+                gateway_resolver.register(node, context, endpoint);
             }
             links.push(config);
             renewals.push((spec.renewal, spec.grant_file, spec.import_files, withdrawals));

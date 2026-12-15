@@ -783,6 +783,31 @@ fn inspect(options: &Options) -> Report {
                     .flatten()
                 {
                     let context = mapping["context"].as_str().unwrap_or("unknown");
+                    if let Some(dns) = mapping.get("dns") {
+                        let (level, detail) = match dns["state"].as_str() {
+                            Some("ready") => (
+                                Level::Ok,
+                                format!(
+                                    "有 {} 个 DNS 拨号候选，是否建立会话请看握手状态",
+                                    dns["candidates"]
+                                ),
+                            ),
+                            Some("pending") => (
+                                Level::Warning,
+                                "正在等待首次域名解析结果，请稍后复查".into(),
+                            ),
+                            Some("unavailable") => (
+                                Level::Warning,
+                                "没有有效的域名解析结果，请核对系统解析器和域名记录".into(),
+                            ),
+                            Some("filtered") => (
+                                Level::Warning,
+                                "解析地址全部被过滤，请检查地址冲突和 UDP 传输策略".into(),
+                            ),
+                            _ => (Level::Warning, "域名解析状态未知".into()),
+                        };
+                        report.add("peering_dns", level, format!("{context} {detail}"));
+                    }
                     gateway_selection(&mut report, mapping, context);
                     let transit = &mapping["transit"];
                     if let Some(count) = transit["withdrawn"].as_u64().filter(|&n| n > 0) {

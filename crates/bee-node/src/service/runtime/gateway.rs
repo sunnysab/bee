@@ -19,7 +19,15 @@ pub(super) struct GatewayResolver {
 }
 
 impl GatewayResolver {
-    pub(super) fn register(&mut self, context: bee_core::PeerContextId, endpoint: (String, u16)) {
+    pub(super) fn register(
+        &mut self,
+        node: &mut Node,
+        context: bee_core::PeerContextId,
+        endpoint: (String, u16),
+    ) {
+        node.peering
+            .gateway_dns
+            .insert(context, crate::peering::GatewayDns::Pending);
         self.lookups.push(GatewayLookup {
             context,
             endpoint,

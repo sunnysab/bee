@@ -987,6 +987,14 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
                 out,
                 "  peering: {context} role={role} gateway={gateway} handshake={handshake}"
             )?;
+            if let Some(dns) = mapping.get("dns") {
+                let state = text(dns, "state", BAD)?;
+                write!(out, "    peering dns: state={state}")?;
+                if state == "ready" {
+                    write!(out, " candidates={}", number(dns, "candidates", BAD)?)?;
+                }
+                writeln!(out)?;
+            }
             if let Some(declaration) = mapping.get("declaration") {
                 let auto = flag(declaration, "auto_renew", BAD)?;
                 write!(

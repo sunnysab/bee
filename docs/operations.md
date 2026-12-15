@@ -64,6 +64,15 @@ bee doctor --target fd42::8 --udp 53 --json
 
 ## 动态跨网故障排查
 
+配置 `dns_endpoint` 的静态和动态映射会在 `bee member show` 显示 `peering dns`，对应 `bee member status --json` 的 `peering.mappings[].dns`。先看 `state`，再单独检查 `handshake` 和 `last_rejection`。解析失败时，已认证的会话仍可能正常收发。
+
+| state | 含义与排查方法 |
+| --- | --- |
+| `pending` | 尚未收到首次解析结果。持续等待时，检查系统解析器是否阻塞。 |
+| `unavailable` | 解析失败、无地址或结果过期。核对系统解析结果和动态 DNS 更新。 |
+| `filtered` | 返回的地址全部被过滤。检查本机地址、其他链路占用和 UDP 传输策略。 |
+| `ready` | `candidates` 为去重和过滤后的候选数。若握手超时，核对公网地址和 UDP 端口映射。 |
+
 先在两端执行 `bee doctor --only connectivity` 和 `bee member status --json`。按 `peering.mappings[].context` 对齐两端记录。直连和代发使用不同的上下文，分别核对防火墙规则。备用路由的 `handshake` 为 `not_applicable`，实际跨网会话在 `local_gateway` 指向的本网成员上。
 
 | 最近拒绝原因 | 如何恢复 |

@@ -122,8 +122,20 @@ pub(crate) struct GatewayGroup {
     pub recovering: Option<GatewayRecovery>,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(serde::Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum GatewayDns {
+    Pending,
+    Unavailable,
+    Filtered,
+    Ready { candidates: usize },
+}
+
 #[derive(Default)]
 pub(crate) struct Peering {
+    #[cfg(target_os = "linux")]
+    pub(crate) gateway_dns: BTreeMap<PeerContextId, GatewayDns>,
     next_mtu_tick: u64,
     observed_external: [Option<SocketAddr>; crate::MAX_BIND_ADDRESSES],
     peers: BTreeMap<[u8; 32], Peer>,
@@ -1168,6 +1180,7 @@ impl Node {
         } else {
             return;
         };
+        let answered = !addresses.is_empty();
         let mut candidates = Vec::new();
         for address in addresses {
             if !candidates.contains(&address)
@@ -1185,6 +1198,12 @@ impl Node {
                 }
             }
         }
+        let state = match candidates.len() {
+            0 if answered => GatewayDns::Filtered,
+            0 => GatewayDns::Unavailable,
+            candidates => GatewayDns::Ready { candidates },
+        };
+        self.peering.gateway_dns.insert(context, state);
         // 系统解析器可轮换返回顺序，不能每次刷新都从同一地址重新拨号。
         candidates.sort_unstable();
         if let Some(link) = self.peering.dynamic_links.get_mut(&key) {
