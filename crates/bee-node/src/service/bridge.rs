@@ -712,15 +712,6 @@ impl Bridge {
                     node.protect_host_routes(BTreeSet::new(), false)?;
                 }
             }
-            if !self.queue.packets.is_empty() {
-                eprintln!(
-                    "DISCARD_QUEUE now={now} reason=address_view_missing len={} verified={:?} pending={:?} generation={:?}",
-                    self.queue.len(),
-                    self.host.as_ref().map(|host| host.verified),
-                    self.host.as_ref().map(|host| host.check_pending),
-                    self.host.as_ref().map(|host| host.check_generation),
-                );
-            }
             self.discard_queue();
             return Ok(None);
         };
@@ -742,15 +733,6 @@ impl Bridge {
         if let Some(host) = &mut self.host
             && !Self::materialize_host(host, node, view.version, &local, &addresses, now)?
         {
-            if !self.queue.packets.is_empty() {
-                eprintln!(
-                    "DISCARD_QUEUE now={now} reason=host_unverified len={} verified={:?} pending={:?} generation={:?}",
-                    self.queue.len(),
-                    self.host.as_ref().map(|host| host.verified),
-                    self.host.as_ref().map(|host| host.check_pending),
-                    self.host.as_ref().map(|host| host.check_generation),
-                );
-            }
             self.discard_queue();
             return Ok(None);
         }
@@ -997,9 +979,6 @@ impl Bridge {
         } else {
             // 无可用地址视图时逐批消费，控制与运输仍在批次之间运行。
             let count = node.inbox.len().min(32);
-            if count > 0 {
-                eprintln!("BRIDGE_INBOX_DISCARD now={now} count={count}");
-            }
             node.inbox.drain(..count);
             self.stats.dropped += count as u64;
             if self.host.is_none() {
