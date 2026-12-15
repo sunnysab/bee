@@ -695,9 +695,77 @@ impl Node {
             p.next_at = now + RETRIES.get(p.attempt).copied().unwrap_or(3200);
             self.pending.insert(id, p);
         }
-        if self.last_maintenance == Some(now / 1000) {
-            return Ok(());
+        let probe_due = now >= self.next_probe_at.unwrap_or_else(|| self.probe_interval());
+        if self.last_maintenance != Some(now / 1000) {
+            self.maintain_second(wall, now);
+        } else if probe_due {
+            // 同一秒内探测可能晚于常规维护到期。发起新一轮前先撤销过期端点。
+            self.expire_probes(wall, now);
         }
+        if probe_due && self.probe_all(wall, now).is_err() {
+            // 资源不足时仍等到下一秒再试，避免每次轮询重发。
+            self.next_probe_at = Some(now.saturating_add(1000));
+            #[cfg(any(target_os = "linux", windows))]
+            if self.enrollment.is_some() {
+                self.stats.control_errors += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn expire_probes(
+        &mut self,
+        #[cfg_attr(not(any(target_os = "linux", windows)), allow(unused_variables))] wall: u64,
+        now: u64,
+    ) {
+        let expired_probes: Vec<_> = self
+            .challenges
+            .values()
+            .filter(|c| c.expires <= now && c.sent_at.is_some())
+            .map(|c| {
+                (
+                    c.peer,
+                    Endpoint {
+                        socket: c.socket,
+                        address: c.address,
+                        tcp: c.tcp,
+                    },
+                )
+            })
+            .collect();
+        for (peer, endpoint) in expired_probes {
+            self.observe_neighbor_probe(peer, endpoint, false, None);
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if self.enrollment.is_some() {
+            let failed: Vec<_> = self
+                .challenges
+                .values()
+                .filter(|c| c.expires <= now && c.path == [0; 16] && c.candidate == 0)
+                .map(|c| {
+                    (
+                        c.peer,
+                        Endpoint {
+                            socket: c.socket,
+                            address: c.address,
+                            tcp: c.tcp,
+                        },
+                        c.message_id,
+                    )
+                })
+                .collect();
+            for (peer, endpoint, message) in failed {
+                self.pending.remove(&message);
+                self.withdraw_endpoint(peer, endpoint, now);
+                if !self.live(now).contains(&peer) {
+                    self.mark_down(peer, wall, now);
+                }
+            }
+        }
+        self.challenges.retain(|_, c| c.expires > now);
+    }
+
+    fn maintain_second(&mut self, wall: u64, now: u64) {
         self.last_maintenance = Some(now / 1000);
         let mut neighbors = self.links(now);
         // 本地出口短暂消失时，保留未过期的邻居认证供既有路径维护。发送仍须通过出口检查。
@@ -755,51 +823,7 @@ impl Node {
                     .add(crate::telemetry::Counter::DialTimeouts, 1);
             }
         }
-        let expired_probes: Vec<_> = self
-            .challenges
-            .values()
-            .filter(|c| c.expires <= now && c.sent_at.is_some())
-            .map(|c| {
-                (
-                    c.peer,
-                    Endpoint {
-                        socket: c.socket,
-                        address: c.address,
-                        tcp: c.tcp,
-                    },
-                )
-            })
-            .collect();
-        for (peer, endpoint) in expired_probes {
-            self.observe_neighbor_probe(peer, endpoint, false, None);
-        }
-        #[cfg(any(target_os = "linux", windows))]
-        if self.enrollment.is_some() {
-            let failed: Vec<_> = self
-                .challenges
-                .values()
-                .filter(|c| c.expires <= now && c.path == [0; 16] && c.candidate == 0)
-                .map(|c| {
-                    (
-                        c.peer,
-                        Endpoint {
-                            socket: c.socket,
-                            address: c.address,
-                            tcp: c.tcp,
-                        },
-                        c.message_id,
-                    )
-                })
-                .collect();
-            for (peer, endpoint, message) in failed {
-                self.pending.remove(&message);
-                self.withdraw_endpoint(peer, endpoint, now);
-                if !self.live(now).contains(&peer) {
-                    self.mark_down(peer, wall, now);
-                }
-            }
-        }
-        self.challenges.retain(|_, c| c.expires > now);
+        self.expire_probes(wall, now);
         self.candidates.retain(|_, (_, expires)| *expires > wall);
         self.label_rates
             .retain(|label, _| self.path_runtime.paths.labels.get(*label).is_ok());
@@ -859,24 +883,6 @@ impl Node {
             SessionScope::Member(self.trust.network),
             &self.session_engine.sessions.keys().copied().collect(),
         );
-        #[cfg(any(target_os = "linux", windows))]
-        let probe_interval = if self.enrollment.is_some() {
-            5000
-        } else {
-            PROBE_INTERVAL_MS
-        };
-        #[cfg(not(any(target_os = "linux", windows)))]
-        let probe_interval = PROBE_INTERVAL_MS;
-        if now.saturating_sub(self.last_probe.unwrap_or_default()) >= probe_interval {
-            let result = self.probe_all(wall, now);
-            #[cfg(any(target_os = "linux", windows))]
-            if self.enrollment.is_some() && result.is_err() {
-                self.stats.control_errors += 1;
-            }
-            #[cfg(not(any(target_os = "linux", windows)))]
-            let _ = result;
-        }
-        Ok(())
     }
 
     /// 只校验 socket 和端点；UDP 字节在分流时按认证结果计费。

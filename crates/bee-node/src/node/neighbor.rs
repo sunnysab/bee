@@ -627,15 +627,23 @@ impl Node {
             .filter_map(|handshake| handshake.address.map(|address| (handshake.peer, address)));
         self.transports.rebind_gc(now, handshakes);
     }
+    pub(super) fn probe_interval(&self) -> u64 {
+        #[cfg(any(target_os = "linux", windows))]
+        if self.enrollment.is_some() {
+            return 5000;
+        }
+        PROBE_INTERVAL_MS
+    }
+
     pub fn probe_all(&mut self, wall: u64, now: u64) -> Result<()> {
         self.native_operation(|node| node.probe_all_active(wall, now))
     }
 
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn probe_first_failover(&mut self, wall: u64, now: u64) {
-        if self.last_probe.is_none() {
+        if self.next_probe_at.is_none() {
             // 只提前首轮。失败后仍按启动时的常规期限重试，避免每个目标都发起一轮。
-            self.last_probe = Some(0);
+            self.next_probe_at = Some(self.probe_interval());
             if let Err(error) = self.probe_all(wall, now) {
                 self.stats.control_errors += 1;
                 self.record_drop(error);
@@ -662,6 +670,7 @@ impl Node {
         }
         targets.sort_unstable();
         targets.dedup();
+        let mut sent = false;
         for (peer, endpoint) in targets {
             #[cfg(any(target_os = "linux", windows))]
             if self.enrollment.is_some() && self.neighbor_epoch(peer).is_none() {
@@ -722,9 +731,16 @@ impl Node {
             self.transmit(&packet, now)?;
             if let Some(challenge) = self.challenges.get_mut(&id) {
                 challenge.sent_at = Some(now);
+                sent = true;
             }
         }
-        self.last_probe = Some(now);
+        // 空轮次沿用整秒维护节奏，只有实际发出的探测按发送时刻计算下一轮。
+        let base = if sent {
+            now
+        } else {
+            now.div_ceil(1000).saturating_mul(1000)
+        };
+        self.next_probe_at = Some(base.saturating_add(self.probe_interval()));
         Ok(())
     }
     #[cfg(any(test, target_os = "linux", windows))]
@@ -1548,8 +1564,8 @@ mod probe_tests {
             (1, 1, Some(100_000), Some(0))
         );
         assert!(nodes[0].path_metrics().is_empty());
-        nodes[0].probe_all(WALL + 1, 1000).unwrap();
-        nodes[0].maintain(WALL + 11, 11_000).unwrap();
+        nodes[0].probe_all(WALL + 1, 1017).unwrap();
+        nodes[0].maintain(WALL + 11, 11_017).unwrap();
         let metrics = nodes[0].transports.neighbors[&peer]
             .probes
             .values()
@@ -1563,6 +1579,16 @@ mod probe_tests {
                 metrics.loss_ppm
             ),
             (2, 1, Some(100_000), Some(500_000))
+        );
+        // 常规维护先到，探测在同一秒内稍后到期。
+        nodes[0].maintain(WALL + 21, 21_000).unwrap();
+        assert!(nodes[0].challenges.is_empty());
+        nodes[0].maintain(WALL + 21, 21_017).unwrap();
+        assert!(
+            nodes[0]
+                .challenges
+                .values()
+                .any(|c| c.sent_at == Some(21_017))
         );
         let mut retried = pair();
         let peer = retried[1].id();

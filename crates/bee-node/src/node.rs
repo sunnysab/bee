@@ -262,7 +262,7 @@ pub struct Node {
     pub(crate) stun: stun::Collector,
     pub(crate) candidates: BTreeMap<(NodeId, u32), (SocketAddr, u64)>,
     pub(crate) inbox: VecDeque<Received>,
-    last_probe: Option<u64>,
+    next_probe_at: Option<u64>,
     pub(crate) last_maintenance: Option<u64>,
     pub(crate) output: Bucket,
     pub(crate) path_runtime: PathPolicyRuntime,
@@ -581,7 +581,7 @@ impl Node {
             stun: stun::Collector::new(),
             candidates: BTreeMap::new(),
             inbox: VecDeque::new(),
-            last_probe: None,
+            next_probe_at: None,
             last_maintenance: None,
 
             output: Bucket::new(NODE_CONTROL_OUTPUT_BYTES, NODE_CONTROL_OUTPUT_BYTES),
