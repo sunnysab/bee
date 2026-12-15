@@ -6,9 +6,16 @@
 
 ## Linux 内核模块
 
-`bee_dco` 单独分发，CLI 与 GUI 包均不包含它。源码包保留 Kbuild、C 和 Rust 源码、共享数据面文件及 GPL 第 2 版或更高版本许可证。二进制包从解开的源码包构建，安装路径为 `/usr/lib/modules/<kernel.release>/updates/bee_dco.ko`。包名包含完整内核版本，不同版本可以并存。内核升级时需要为新内核重新构建。
+CLI 与 GUI 包均不包含 `bee_dco`。每个发行版可选 DKMS 源码包或预编译包。两种包互斥，避免同一内核出现两份同名模块。不同内核版本的预编译包可以并存。
 
-在仓库根目录使用 Bash、GNU make 和 GNU tar。二进制包还需要为目标内核准备好的构建目录（含 `CONFIG_RUST=y`、`Module.symvers`、Rust 元数据及目标描述）、与之匹配的 C 和 Rust 工具链、binutils 和 kmod。Arch 使用同架构的非 root 构建环境和 `base-devel`，Debian 使用 `dpkg-deb`。支持 x86_64 和 arm64，内核版本名须以小写字母或数字开头，其余字符可包含小写字母、数字、点、加号和连字符。
+| 打包参数 | 软件包 | 安装位置 |
+| --- | --- | --- |
+| `arch-dkms` | `bee-dco-dkms`（any） | `/usr/src/bee-dco-0.1.0/` |
+| `deb-dkms` | `bee-dco-dkms`（all） | `/usr/src/bee-dco-0.1.0/` |
+| `arch` | `bee-dco-<kernel.release>` | `/usr/lib/modules/<kernel.release>/extramodules/bee_dco.ko` |
+| `deb` | `bee-dco-<kernel.release>` | `/lib/modules/<kernel.release>/updates/bee_dco.ko` |
+
+在仓库根目录使用 Bash、GNU make 和 GNU tar。Arch 使用同架构的非 root 构建环境和 `base-devel`，`makepkg` 会检查包依赖（DKMS 包需要 `dkms` 和 `rust`）。Debian 使用 `dpkg-deb`。每条命令使用新目录，保留 `bee-dco.tar`。归档包含 Kbuild、C 和 Rust 源码、共享数据面文件及 GPL 第 2 版或更高版本许可证。制作 DKMS 包无需指定内核。
 
 ```bash
 set -euo pipefail
@@ -19,17 +26,29 @@ out=$(mktemp -d .tmp/bee-dist.XXXXXX)
 bash packaging/kernel-module.sh source "$out/source"
 tar -tf "$out/source/bee-dco.tar"
 
-# KDIR 由构建环境指定，指向目标客体内核的构建目录。按发行版选择对应命令。
+# 按发行版选择对应命令。
+bash packaging/kernel-module.sh arch-dkms "$out/arch-dkms"
+bsdtar -tf "$out"/arch-dkms/*.pkg.tar.zst
+bash packaging/kernel-module.sh deb-dkms "$out/deb-dkms"
+dpkg-deb -c "$out"/deb-dkms/*.deb
+dpkg-deb -e "$out"/deb-dkms/*.deb "$out/dkms-control"
+
+# 预编译包需要目标客体内核的构建目录。
 export KDIR="${KDIR:?请指定目标内核构建目录}"
 bash packaging/kernel-module.sh arch "$out/arch"
 bsdtar -tf "$out"/arch/*.pkg.tar.zst
 bash packaging/kernel-module.sh deb "$out/deb"
 dpkg-deb -c "$out"/deb/*.deb
+dpkg-deb -e "$out"/deb/*.deb "$out/module-control"
 ```
 
-每条打包命令使用新目录，保留 `bee-dco.tar` 与编译目录。脚本检查模块的 ELF 架构及 `vermagic` 中的内核版本。比较两次构建时，固定源码、`SOURCE_DATE_EPOCH`、内核构建目录、工具链和构建参数，用 `cmp` 比较源码包、`build/kernel-dco/bee_dco.ko` 和发行包。Arch 的 `.BUILDINFO` 还记录绝对路径、打包者和已安装软件包，复现整个包须固定这些输入。遇到 Rust 元数据不兼容时，使用构建目标内核时的同发行版编译器和对应元数据，仅版本号相同不足以保证兼容。
+预编译时在构建环境、使用 DKMS 时在客体内准备[模块编译环境](../kernel-dco/README.md#编译)，包括目标内核构建目录（含 `CONFIG_RUST=y`、`Module.symvers`、Rust 元数据及目标描述）、匹配的 C 和 Rust 工具链、binutils 和 kmod。DKMS 使用目标内核的构建目录，生成 `kernel-dco/bee_dco.ko`，由 DKMS 安装到对应内核的 `updates/dkms/`。客体升级内核时须同步准备对应的内核头文件和工具链。预编译包则须为新内核重新打包。
 
-默认生成未签名模块。需要签名时，构建环境同时设置 `BEE_MODULE_SIGN_KEY` 和 `BEE_MODULE_SIGN_CERT`，分别指向受保护的私钥和对应的 X.509 证书，使用绝对路径。打包脚本调用目标内核的 `scripts/sign-file`，将 SHA-256 签名附加到模块后再封装。用 `modinfo -F signer "$out/deb/build/kernel-dco/bee_dco.ko"` 查看签名者。签名材料留在构建环境，目标内核须信任签名证书。模块签名和发行包签名相互独立。
+Arch 由 pacman 的 DKMS 和 depmod 钩子处理安装、升级与移除。Debian 的 DKMS 包在配置时调用 `/usr/lib/dkms/common.postinst` 注册并按发行版策略构建，移除或升级前通过 `dkms remove --all` 注销该版本。Debian 预编译包在配置和移除时对包名对应的内核运行 `depmod`。
+
+预编译脚本检查模块的 ELF 架构及 `vermagic` 中的内核版本。支持 x86_64 和 arm64，内核版本名须以小写字母或数字开头，其余字符可包含小写字母、数字、点、加号和连字符。比较两次构建时，固定源码、`SOURCE_DATE_EPOCH`、内核构建目录、工具链和构建参数，用 `cmp` 比较源码包、`build/kernel-dco/bee_dco.ko` 和发行包。Arch 的 `.BUILDINFO` 还记录绝对路径、打包者和已安装软件包，复现整个包须固定这些输入。遇到 Rust 元数据不兼容时，使用构建目标内核时的同发行版编译器和对应元数据，仅版本号相同不足以保证兼容。
+
+DKMS 模块签名由客体的 DKMS 配置决定。预编译包默认生成未签名模块。需要签名时，构建环境同时设置 `BEE_MODULE_SIGN_KEY` 和 `BEE_MODULE_SIGN_CERT`，分别指向受保护的私钥和对应的 X.509 证书，使用绝对路径。打包脚本调用目标内核的 `scripts/sign-file`，将 SHA-256 签名附加到模块后再封装。用 `modinfo -F signer "$out/deb/build/kernel-dco/bee_dco.ko"` 查看签名者。签名材料留在构建环境，目标内核须信任签名证书。模块签名和发行包签名相互独立。
 
 打包流程不安装或加载模块，包内没有自动加载配置。包内容检查不能验证内核 ABI 兼容性，安装、更新模块索引和运行验证仅限自有隔离 QEMU 客体。
 
@@ -45,7 +64,7 @@ v0.1.0 只提供软件包，不再提供裸二进制资产；重打包时从对�
 
 ## Arch Linux
 
-Arch 现在打**两个包**，取代原来的单个 `bee`：
+Arch 的用户态程序分成两个包，取代原来的单个 `bee`：
 
 | 包 | 内容 |
 | --- | --- |

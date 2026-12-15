@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ]; then
+    /usr/lib/dkms/common.postinst bee-dco @VERSION@ /usr/share/bee-dco-dkms "" "${2:-}"
+fi

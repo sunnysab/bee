@@ -1,0 +1,9 @@
+Package: bee-dco-dkms
+Version: @VERSION@-1
+Architecture: all
+Maintainer: Bee Mesh contributors <bee@localhost>
+Section: kernel
+Priority: optional
+Depends: dkms (>= 3.0.0), rustc
+Description: Bee Mesh kernel data plane sources for DKMS
+ Builds the Bee Mesh module for supported Rust-enabled Linux kernels.

@@ -10,11 +10,12 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/sunnysab/bee'
 license=('GPL-2.0-or-later')
 depends=('kmod')
+conflicts=('bee-dco-dkms')
 options=('!strip' '!debug')
 source=('bee_dco.ko' 'LICENSE')
 mapfile -t sha256sums < <(awk '{print $1}' SOURCES)
 
 package() {
-    install -Dm644 "$srcdir/bee_dco.ko" "$pkgdir/usr/lib/modules/$_release/updates/bee_dco.ko"
+    install -Dm644 "$srcdir/bee_dco.ko" "$pkgdir/usr/lib/modules/$_release/extramodules/bee_dco.ko"
     install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
