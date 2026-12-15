@@ -89,10 +89,7 @@ impl DirectRecovery {
         };
         match *self {
             // 冷启动时中继可能先就绪，不应推迟首次直连。
-            Self::Initial | Self::Direct => {
-                *self = Self::Direct;
-                false
-            }
+            Self::Initial | Self::Direct => false,
             Self::Confirming {
                 path,
                 endpoint: old,
@@ -144,7 +141,7 @@ impl State {
             && endpoint == expected
             && sent_at >= probe_after
         {
-            target.direct_recovery = DirectRecovery::Direct;
+            target.direct_recovery = DirectRecovery::Initial;
         }
     }
 
@@ -1173,6 +1170,16 @@ impl Node {
             self.telemetry
                 .add(crate::telemetry::Counter::PathQualityMoves, 1);
         }
+        // 只有成功发送的业务包才能证明已经从直连退到中继。不能用候选就绪顺序推断。
+        let controller = &mut self.enrollment.as_mut().expect("enabled").controller;
+        if controller.manager.mode() == ScheduleMode::Failover {
+            let target = controller.targets.get_mut(&peer).expect("intent");
+            if selected.next_hop == peer {
+                target.direct_recovery = DirectRecovery::Direct;
+            } else if matches!(target.direct_recovery, DirectRecovery::Direct) {
+                target.direct_recovery = DirectRecovery::Relayed;
+            }
+        }
         self.record_path_use(peer, flow, selected.path, now);
         if matches!(
             self.path_runtime.effective_path_rule(peer),
@@ -1651,18 +1658,14 @@ impl Node {
             .expect("enabled")
             .controller
             .manager;
-        if !relay_ready || manager.mode() != ScheduleMode::Failover {
-            target.direct_recovery = if direct.is_some() {
-                DirectRecovery::Direct
-            } else {
-                DirectRecovery::Initial
-            };
-        } else if let Some(view) = direct {
+        if manager.mode() != ScheduleMode::Failover {
+            target.direct_recovery = DirectRecovery::Initial;
+        } else if relay_ready && let Some(view) = direct {
             if target.direct_recovery.wait_for_probe(view, now) {
                 // 仅降低优先级，中继失效时仍可立即使用直连。
                 manager.prioritize(view.path, u64::MAX)?;
             }
-        } else if !matches!(target.direct_recovery, DirectRecovery::Initial) {
+        } else if matches!(target.direct_recovery, DirectRecovery::Confirming { .. }) {
             target.direct_recovery = DirectRecovery::Relayed;
         }
         if plans.is_empty() {
