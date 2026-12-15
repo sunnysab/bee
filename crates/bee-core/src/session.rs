@@ -15,10 +15,8 @@ use crate::{
 };
 use bee_wire::bench::BenchMessage;
 use bee_wire::{DataHeader, HEADER_LEN};
-use chacha20poly1305::{
-    ChaCha20Poly1305, Nonce,
-    aead::{Aead, AeadInOut, KeyInit, Payload},
-};
+mod data_key;
+use data_key::DataKey;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -94,11 +92,6 @@ impl DataAad {
             &self.epoch,
         )
     }
-}
-fn nonce(counter: u64) -> Nonce {
-    let mut n = [0; 12];
-    n[4..].copy_from_slice(&counter.to_le_bytes());
-    n.into()
 }
 
 pub struct Handshake {
@@ -421,10 +414,10 @@ impl Handshake {
 
     pub fn finish(self, now_monotonic: u64) -> Result<Session> {
         let hash = self.authenticated(Mode::EndToEnd)?;
-        Ok(self.finish_data(hash, now_monotonic))
+        self.finish_data(hash, now_monotonic)
     }
 
-    fn finish_data(mut self, hash: [u8; 32], now_monotonic: u64) -> Session {
+    fn finish_data(mut self, hash: [u8; 32], now_monotonic: u64) -> Result<Session> {
         let epoch = epoch_context(&hash);
         // Standard Noise Split is required because snow transport doesn't expose custom AAD.
         let (i_key, r_key) = self.noise.dangerously_get_raw_split();
@@ -436,13 +429,13 @@ impl Handshake {
         } else {
             (r_key, i_key)
         };
-        Session {
+        Ok(Session {
             #[cfg(target_os = "linux")]
             authorization: self.authorization(true),
             epoch,
             hash,
-            send: Arc::new(send),
-            recv: Arc::new(recv),
+            send: Arc::new(DataKey::new(send)?),
+            recv: Arc::new(DataKey::new(recv)?),
             aad: DataAad {
                 scope: self.scope,
                 initiator: self.initiator,
@@ -455,7 +448,7 @@ impl Handshake {
             born: now_monotonic,
             fragmentation: None,
             bench: None,
-        }
+        })
     }
 }
 
@@ -562,7 +555,7 @@ impl PeeringHandshake {
             wall,
             now,
         )?;
-        let data = self.state.finish_data(hash, now / 1000);
+        let data = self.state.finish_data(hash, now / 1000)?;
         Ok(PeeringSession { gateway, hop, data })
     }
 }
@@ -731,7 +724,7 @@ impl DynamicPeeringHandshake {
         let local_boot = self.state.local_boot;
         let peer_boot = self.state.peer_boot;
         let hop = self.state.hop_keys(hash)?;
-        let data = self.state.finish_data(hash, now / 1000);
+        let data = self.state.finish_data(hash, now / 1000)?;
         Ok(DynamicPeeringSession {
             link: self.instance.link,
             hop,
@@ -804,8 +797,8 @@ pub struct Session {
     authorization: dco::Authorization,
     pub epoch: EpochId,
     pub hash: [u8; 32],
-    send: Arc<Zeroizing<[u8; 32]>>,
-    recv: Arc<Zeroizing<[u8; 32]>>,
+    send: Arc<DataKey>,
+    recv: Arc<DataKey>,
     aad: DataAad,
     counter: AtomicU64,
     replay: Replay,
@@ -820,7 +813,7 @@ pub struct SealPacket {
     label: u16,
     ttl: u8,
     hop_auth: bool,
-    send: Arc<Zeroizing<[u8; 32]>>,
+    send: Arc<DataKey>,
     aad: DataAad,
 }
 
@@ -848,7 +841,7 @@ impl SealPacket {
 impl DataAad {
     fn seal(
         &self,
-        key: &[u8; 32],
+        key: &DataKey,
         payload: &[u8],
         prefix: u8,
         header: DataHeader,
@@ -863,13 +856,11 @@ impl DataAad {
         let mut out = Vec::with_capacity(len + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 });
         out.extend_from_slice(&header);
         out.extend_from_slice(payload);
-        let tag = ChaCha20Poly1305::new(key.into())
-            .encrypt_inout_detached(
-                &nonce(counter),
-                &self.encode(prefix, self.send_direction),
-                (&mut out[HEADER_LEN..]).into(),
-            )
-            .map_err(|_| Error::Invalid("AEAD_ENCRYPT"))?;
+        let tag = key.seal(
+            counter,
+            &self.encode(prefix, self.send_direction),
+            &mut out[HEADER_LEN..],
+        )?;
         out.extend_from_slice(&tag);
         Ok(out)
     }
@@ -881,7 +872,7 @@ pub struct OpenFrame {
     path: PathId,
     generation: u32,
     hop: Arc<HopKey>,
-    recv: Arc<Zeroizing<[u8; 32]>>,
+    recv: Arc<DataKey>,
     aad: [u8; bee_dataplane::AAD_LEN],
     counter: u64,
 }
@@ -898,7 +889,7 @@ impl OpenFrame {
         let opened = self
             .hop
             .verify(self.path, self.generation, data, tag)
-            .map(|()| open_data(&self.recv, self.counter, data, &self.aad));
+            .map(|()| self.recv.open(self.counter, &self.aad, &data[HEADER_LEN..]));
         CheckedFrame {
             frame: self,
             opened,
@@ -928,18 +919,6 @@ impl CheckedFrame {
             Err(_) => None,
         }
     }
-}
-
-fn open_data(key: &[u8; 32], counter: u64, frame: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-    ChaCha20Poly1305::new(key.into())
-        .decrypt(
-            &nonce(counter),
-            Payload {
-                msg: &frame[HEADER_LEN..],
-                aad,
-            },
-        )
-        .map_err(|_| Error::Invalid("AEAD_INVALID"))
 }
 
 /// Only the Session can produce a fragment authenticated under its E2E key.
@@ -1176,11 +1155,10 @@ impl Session {
             {
                 checked.opened??
             }
-            _ => open_data(
-                &self.recv,
+            _ => self.recv.open(
                 header.counter,
-                frame,
                 &self.aad.encode(frame[0], 1 - self.aad.send_direction),
+                &frame[HEADER_LEN..],
             )?,
         };
         if !self.replay.commit(header.counter) {
@@ -1270,10 +1248,14 @@ pub(crate) mod tests {
         assert_eq!(DataHeader::decode(frame).unwrap().counter, 0);
         assert_eq!(DataHeader::decode(&second).unwrap().counter, 1);
         let aad = tx.aad.encode(bee_wire::DATA_PREFIX, tx.aad.send_direction);
-        let reference = ChaCha20Poly1305::new_from_slice(&tx.send[..])
+        use chacha20poly1305::{
+            ChaCha20Poly1305,
+            aead::{Aead, KeyInit, Payload},
+        };
+        let reference = ChaCha20Poly1305::new_from_slice(&tx.send.raw[..])
             .unwrap()
             .encrypt(
-                &nonce(0),
+                &data_key::nonce(0).into(),
                 Payload {
                     msg: &ip(),
                     aad: &aad,
@@ -1414,7 +1396,7 @@ pub(crate) mod tests {
     fn shared_counter_aead_and_replay() {
         let (a, mut b) = pair();
         assert_eq!(a.epoch, b.epoch);
-        assert_ne!(a.send[..], a.recv[..]);
+        assert_ne!(a.send.raw[..], a.recv.raw[..]);
         let p = ip();
         let first = a.encrypt(&p, 100, 8, 0).unwrap();
         let second = a.encrypt(&p, 200, 8, 0).unwrap();
@@ -1602,7 +1584,7 @@ pub(crate) mod tests {
             hex(&encrypted),
             "110800640000000000000000efe23f9d89c8dbfcb2cdcbdaa028dada085c296df86f77780170332c9884a0ef2557c2bf0b532574"
         );
-        assert_ne!(&i.epoch[..], &i.send[..16]);
+        assert_ne!(&i.epoch[..], &i.send.raw[..16]);
         assert_eq!(r.decrypt(&encrypted).unwrap(), ip());
     }
     #[test]

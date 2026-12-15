@@ -148,8 +148,8 @@ impl DirectEndpoint {
         record.extend(data.aad.responder);
         record.extend(data.epoch);
         record.extend([data.aad.send_direction, self.ttl]);
-        record.extend_from_slice(&data.recv[..]);
-        record.extend_from_slice(&data.send[..]);
+        record.extend_from_slice(&data.recv.raw[..]);
+        record.extend_from_slice(&data.send.raw[..]);
         record.extend(self.outbound.id);
         record.extend(self.outbound.generation.to_be_bytes());
         record.push(u8::from(data.fragmentation == Some(true)));
