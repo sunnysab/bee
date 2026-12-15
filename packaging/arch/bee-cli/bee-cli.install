@@ -28,44 +28,26 @@ PATHS
     return "$failed"
 }
 
-# tmpfiles 失败时同样要报告：这些目录缺失会让 bee.service 直接起不来。
-create_directories() {
-    if ! systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-cli.conf
-    then
-        printf 'bee-cli: systemd-tmpfiles 执行失败，/etc/bee/member 等目录可能没有创建。\n' >&2
-        return 1
-    fi
-    return 0
-}
-
-report_directories() {
-    if create_directories && verify_directories; then
-        return 0
-    fi
-    printf '请按 bee-cli 安装说明核对 /etc/bee/member、/var/lib/bee 与 /run/bee 的属主和权限。\n' >&2
-    return 1
+# pacman 的事务后钩子尚未执行，提示管理员启动服务前先确认账户和目录可用。
+prepare_member() {
+    systemd-sysusers /usr/lib/sysusers.d/bee.conf || return 1
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-cli.conf || return 1
+    verify_directories
 }
 
 post_install() {
-    printf '%s\n' 'u bee - "Bee Mesh" /var/lib/bee /usr/bin/nologin' | systemd-sysusers -
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    if report_directories; then
-        echo 'Bee CLI 已安装，但服务未启用、未启动。'
-        echo '已建好 /etc/bee/member（bee:bee 0700）与 /var/lib/bee；准备成员配置与已有成员状态后执行：'
-        echo '  sudo systemctl enable --now bee.service'
-        if [[ -f /usr/share/doc/bee-apiary/apiary-install.md ]]; then
-            echo '身份、管理员密钥与 member.toml 的完整引导（含每步验证）见 /usr/share/doc/bee-apiary/apiary-install.md。'
-        fi
+    prepare_member || return 1
+    echo 'Bee CLI 已安装，但服务未启用、未启动。'
+    echo '已建好 /etc/bee/member（bee:bee 0700）与 /var/lib/bee。准备好成员配置与状态后执行'
+    echo '  sudo systemctl enable --now bee.service'
+    if [[ -f /usr/share/doc/bee-apiary/apiary-install.md ]]; then
+        echo '身份、管理员密钥与 member.toml 的完整引导见 /usr/share/doc/bee-apiary/apiary-install.md。'
     fi
 }
 
 post_upgrade() {
-    printf '%s\n' 'u bee - "Bee Mesh" /var/lib/bee /usr/bin/nologin' | systemd-sysusers -
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    # 升级可能是第一次引入这些目录（旧包完全没有 tmpfiles），因此与安装同样执行并核对。
-    if report_directories; then
-        echo 'Bee CLI 已升级；本包不会启用或重启正在运行的服务。'
-    fi
+    prepare_member || return 1
+    echo 'Bee CLI 已升级。本包不会启用或重启正在运行的服务。'
 }
 
 pre_remove() {
@@ -74,6 +56,5 @@ pre_remove() {
 }
 
 post_remove() {
-    systemctl daemon-reload >/dev/null 2>&1 || true
     echo '已移除 Bee CLI。bee 账户、/etc/bee 与 /var/lib/bee 保留。'
 }

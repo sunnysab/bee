@@ -156,11 +156,11 @@ arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；�
 安装：
 
 ```sh
-sudo pacman -U bee-cli-0.1.0-3-x86_64.pkg.tar.zst bee-apiary-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U bee-cli-0.1.0-4-x86_64.pkg.tar.zst bee-apiary-0.1.0-1-x86_64.pkg.tar.zst
 ```
 
-`bee-cli` 将服务单元作为受 pacman `backup` 保护的 `/etc/systemd/system/bee.service` 安装，并在 `/usr/lib/systemd/system/bee.service` 提供指向它的链接，兼容已有启用链接。包提供 `/usr/lib/tmpfiles.d/bee-cli.conf`，开机时重建位于 tmpfs 的 `/run/bee`；安装和升级钩子也读取同一规则。
-两个包都不启用、不启动服务；`bee-cli` 的钩子创建账户、按 tmpfiles 建好 `/etc/bee`、`/etc/bee/member` 与 `/var/lib/bee` 并核对属主权限，然后 `daemon-reload`；
+`bee-cli` 将服务单元作为受 pacman `backup` 保护的 `/etc/systemd/system/bee.service` 安装，并在 `/usr/lib/systemd/system/bee.service` 提供指向它的链接，兼容已有启用链接。包提供 `/usr/lib/sysusers.d/bee.conf` 和 `/usr/lib/tmpfiles.d/bee-cli.conf`。安装、升级与开机使用同一份账户和目录规则，开机时会重建位于 tmpfs 的 `/run/bee`。
+两个包都不启用、不启动服务；`bee-cli` 的钩子创建账户、按 tmpfiles 建好 `/etc/bee`、`/etc/bee/member` 与 `/var/lib/bee` 并核对属主权限。systemd 的 pacman 钩子负责 `daemon-reload`。
 `bee-apiary` 的钩子创建 `apiary` 组、建好 `/run/apiary` 并提示把用户加组。之后的人工
 步骤（含每步验证）见[docs/apiary-install.md](../docs/apiary-install.md)。
 
