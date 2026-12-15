@@ -1,6 +1,10 @@
 use super::{Action, IngressMode, Labels, State};
-use crate::{Error, Result, hop::HopKey, session::dco::KernelKey};
-use std::net::SocketAddrV4;
+use crate::{
+    Error, PathId, Result,
+    hop::{HopKey, IngressAuth},
+    session::dco::KernelKey,
+};
+use std::{net::SocketAddrV4, sync::Arc};
 use zeroize::Zeroizing;
 
 pub struct RelayRoute<'a> {
@@ -11,13 +15,87 @@ pub struct RelayRoute<'a> {
     pub send: &'a HopKey,
 }
 
+const WINDOW_BYTES: usize = 2 + 8 + bee_dataplane::replay::HOP_WINDOW_BITS / 8;
+
+pub struct RelayIngress {
+    pub label: u16,
+    pub path: PathId,
+    pub generation: u32,
+    pub key: Arc<HopKey>,
+}
+
 impl Labels {
     pub fn transfer_relay(&mut self, routes: &[RelayRoute<'_>], now: u64) -> Result<KernelKey> {
-        self.relay_key(routes, now, false)
+        self.relay_key(routes, now, false, None)
     }
 
     pub fn update_relay(&mut self, routes: &[RelayRoute<'_>], now: u64) -> Result<KernelKey> {
-        self.relay_key(routes, now, true)
+        self.relay_key(routes, now, true, None)
+    }
+
+    pub fn handoff_relay(
+        &mut self,
+        routes: &[RelayRoute<'_>],
+        now: u64,
+    ) -> Result<(KernelKey, Vec<u8>)> {
+        let mut windows = Vec::with_capacity(routes.len() * WINDOW_BYTES);
+        let key = self.relay_key(routes, now, false, Some(&mut windows))?;
+        Ok((key, windows))
+    }
+
+    /// 只在内核停止接收并交回完整窗口后恢复用户态认证。
+    pub fn resume_relay(
+        &mut self,
+        routes: Vec<RelayIngress>,
+        windows: &[u8],
+        now: u64,
+    ) -> Result<()> {
+        if routes.is_empty() || windows.len() != routes.len() * WINDOW_BYTES {
+            return Err(Error::Invalid("DCO_WINDOW_SIZE"));
+        }
+        let mut restored = Vec::with_capacity(routes.len());
+        let mut prior = 0;
+        for (route, record) in routes
+            .into_iter()
+            .zip(windows.as_chunks::<WINDOW_BYTES>().0)
+        {
+            let binding = self.get(route.label)?;
+            if route.label <= prior
+                || record[..2] != route.label.to_be_bytes()
+                || binding.state != State::Active
+                || binding.lease_until_ms() <= now
+                || binding.path != route.path
+                || binding.generation != route.generation
+                || !matches!(binding.action, Action::Forward { .. })
+                || binding.mode
+                    != (IngressMode::HopAuth {
+                        epoch: route.key.epoch(),
+                    })
+                || binding.scope != route.key.scope()
+                || self.slots[usize::from(route.label)]
+                    .as_ref()
+                    .is_none_or(|slot| slot.auth.is_some())
+            {
+                return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
+            }
+            prior = route.label;
+            let mut auth = IngressAuth::new(
+                route.label,
+                route.path,
+                route.generation,
+                route.key,
+                bee_dataplane::replay::HOP_WINDOW_BITS,
+            )?;
+            auth.import_window(&record[2..])?;
+            restored.push((route.label, auth));
+        }
+        for (label, auth) in restored {
+            self.slots[usize::from(label)]
+                .as_mut()
+                .expect("已验证标签")
+                .auth = Some(auth);
+        }
+        Ok(())
     }
 
     fn relay_key(
@@ -25,6 +103,7 @@ impl Labels {
         routes: &[RelayRoute<'_>],
         now: u64,
         update: bool,
+        mut windows: Option<&mut Vec<u8>>,
     ) -> Result<KernelKey> {
         let mut record = Zeroizing::new(Vec::with_capacity(166 * routes.len()));
         let mut prior = 0;
@@ -49,7 +128,7 @@ impl Labels {
             let receive = self.slots[usize::from(route.label)]
                 .as_ref()
                 .and_then(|slot| slot.auth.as_ref())
-                .map(|auth| auth.fresh_key())
+                .map(|auth| auth.relay_key(windows.as_deref_mut()))
                 .transpose()?;
             if receive.is_none() && !update {
                 return Err(Error::Invalid("HOP_AUTH_NOT_INSTALLED"));
@@ -89,7 +168,14 @@ impl Labels {
         if routes.is_empty() || lifetime == 0 {
             return Err(Error::Invalid("DCO_LEASE_EXPIRED"));
         }
-        let key = KernelKey::install(if update { "update" } else { "relay" }, &record, lifetime)?;
+        let role = if update {
+            "update"
+        } else if windows.is_some() {
+            "take"
+        } else {
+            "relay"
+        };
+        let key = KernelKey::install(role, &record, lifetime)?;
         for route in routes {
             self.slots[usize::from(route.label)]
                 .as_mut()

@@ -31,6 +31,29 @@ impl Replay {
         self.bits.iter().all(|word| *word == 0)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn write_window(&self, output: &mut Vec<u8>) {
+        output.extend(self.highest.to_be_bytes());
+        for word in &self.bits {
+            output.extend(word.to_be_bytes());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_window(&mut self, input: &[u8]) -> crate::Result<()> {
+        if input.len() != (1 + self.bits.len()) * 8 {
+            return Err(crate::Error::Invalid("DCO_WINDOW_SIZE"));
+        }
+        self.highest = u64::from_be_bytes(input[..8].try_into().expect("窗口上界"));
+        for (word, bytes) in self.bits.iter_mut().zip(input[8..].as_chunks::<8>().0) {
+            *word = u64::from_be_bytes(*bytes);
+        }
+        if self.highest != 0 && self.allows(self.highest) {
+            return Err(crate::Error::Invalid("DCO_WINDOW_INVALID"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn commit(&mut self, counter: u64) -> bool {
         bee_dataplane::replay::commit(&mut self.highest, &mut self.bits, counter)
     }

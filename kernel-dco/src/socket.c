@@ -15,6 +15,7 @@
 #include "datapath.h"
 #include "device.h"
 #include "lease.h"
+#include "netlink.h"
 #include "offload.h"
 #include "socket.h"
 
@@ -126,7 +127,8 @@ void bee_dco_data_xmit(struct sk_buff *skb)
 	rcu_read_unlock_bh();
 }
 
-int bee_dco_socket_set(u32 fd, u32 serial, u32 seconds, bool endpoint)
+int bee_dco_socket_set(u32 fd, u32 serial, u32 seconds, bool endpoint,
+		       const struct bee_window *windows, unsigned int count)
 {
 	struct udp_tunnel_sock_cfg cfg = {
 		.encap_type = BEE_UDP_ENCAP_TYPE,
@@ -157,7 +159,7 @@ int bee_dco_socket_set(u32 fd, u32 serial, u32 seconds, bool endpoint)
 		err = -EINVAL;
 		goto out_unlock;
 	}
-	offload = bee_offload_create(serial, endpoint, NULL);
+	offload = bee_offload_create(serial, endpoint, NULL, windows, count);
 	if (IS_ERR(offload)) {
 		err = PTR_ERR(offload);
 		goto out_unlock;
@@ -192,10 +194,11 @@ out_put:
 	return err;
 }
 
-static void bee_socket_detach(struct socket *sock)
+static int bee_socket_detach(struct socket *sock, struct bee_window *windows)
 {
 	struct bee_offload *offload;
 	struct sock *sk;
+	int err = 0;
 
 	lockdep_assert_held(&bee_socket_lock);
 	bee_binding_serial = 0;
@@ -215,9 +218,16 @@ static void bee_socket_detach(struct socket *sock)
 	inet_dec_convert_csum(sk);
 	release_sock(sk);
 	synchronize_net();
+	if (windows) {
+		if (bee_offload_active(offload))
+			bee_offload_export(offload, windows);
+		else
+			err = -ETIME;
+	}
 	bee_offload_free(offload, true);
 	sockfd_put(sock);
 	module_put(THIS_MODULE);
+	return err;
 }
 
 void bee_dco_expire_offload(void)
@@ -230,7 +240,7 @@ void bee_dco_expire_offload(void)
 	offload = rcu_dereference_protected(bee_active_offload, lockdep_is_held(&bee_socket_lock));
 	if (sock && READ_ONCE(udp_sk(sock->sk)->encap_rcv) == bee_offload_rcv &&
 	    file_count(sock->file) == 1) {
-		bee_socket_detach(sock);
+		bee_socket_detach(sock, NULL);
 	} else if (offload && !bee_offload_active(offload)) {
 		RCU_INIT_POINTER(bee_active_offload, NULL);
 		synchronize_net();
@@ -239,7 +249,8 @@ void bee_dco_expire_offload(void)
 	mutex_unlock(&bee_socket_lock);
 }
 
-int bee_dco_socket_control(int fd, u32 serial, u32 seconds, u32 replacement)
+int bee_dco_socket_control(int fd, u32 serial, u32 seconds, u32 replacement,
+			   struct bee_release *release)
 {
 	struct socket *sock, *expected;
 	struct bee_offload *offload;
@@ -253,10 +264,17 @@ int bee_dco_socket_control(int fd, u32 serial, u32 seconds, u32 replacement)
 	offload = rcu_dereference_protected(bee_active_offload, lockdep_is_held(&bee_socket_lock));
 	if (serial != bee_binding_serial || expected != sock)
 		err = -ESTALE;
-	else if (seconds && (!offload || !bee_offload_active(offload)))
+	else if (release && bee_mode != BEE_RELAY)
+		err = -EINVAL;
+	else if ((seconds || release) && (!offload || !bee_offload_active(offload)))
 		err = -ETIME;
-	else if (replacement) {
-		struct bee_offload *next = bee_offload_create(replacement, false, offload);
+	else if (release) {
+		struct bee_window *windows;
+
+		windows = bee_reserve_windows(release, bee_offload_window_bytes(offload));
+		err = IS_ERR(windows) ? PTR_ERR(windows) : bee_socket_detach(sock, windows);
+	} else if (replacement) {
+		struct bee_offload *next = bee_offload_create(replacement, false, offload, NULL, 0);
 
 		if (IS_ERR(next)) {
 			err = PTR_ERR(next);
@@ -271,7 +289,7 @@ int bee_dco_socket_control(int fd, u32 serial, u32 seconds, u32 replacement)
 	} else if (seconds)
 		err = bee_lease_set(seconds, true);
 	else
-		bee_socket_detach(sock);
+		bee_socket_detach(sock, NULL);
 	mutex_unlock(&bee_socket_lock);
 	sockfd_put(expected);
 	return err;

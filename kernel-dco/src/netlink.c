@@ -4,10 +4,12 @@
 
 #include "datapath.h"
 #include "netlink.h"
+#include "offload.h"
 #include "socket.h"
 #include "lease.h"
 
 static const struct nla_policy bee_policy[BEE_DCO_A_MAX + 1] = {
+	[BEE_DCO_A_WINDOWS] = { .type = NLA_BINARY },
 	[BEE_DCO_A_NEXT_SERIAL] = { .type = NLA_U32 },
 	[BEE_DCO_A_KEY_SERIAL] = { .type = NLA_U32 },
 	[BEE_DCO_A_SOCKET_FD] = { .type = NLA_U32 },
@@ -28,7 +30,8 @@ static int bee_caps_get(struct sk_buff *skb, struct genl_info *info)
 	if (!hdr || nla_put_u32(reply, BEE_DCO_A_FEATURES,
 				BEE_DCO_FEATURE_RELAY |
 				BEE_DCO_FEATURE_ENDPOINT | BEE_DCO_FEATURE_BOUND_CONTROL |
-				BEE_DCO_FEATURE_BIND_LEASE | BEE_DCO_FEATURE_RELAY_REPLACE)) {
+				BEE_DCO_FEATURE_BIND_LEASE | BEE_DCO_FEATURE_RELAY_REPLACE |
+				BEE_DCO_FEATURE_RELAY_HANDOFF)) {
 		nlmsg_free(reply);
 		return -EMSGSIZE;
 	}
@@ -79,35 +82,84 @@ static int bee_state_get(struct sk_buff *skb, struct genl_info *info)
 	return genlmsg_reply(reply, info);
 }
 
+/* 必填属性已逐一检查，拒绝额外或重复的交接参数。 */
+static bool bee_handoff_args(struct genl_info *info, const struct nlattr *windows)
+{
+	int bytes = 2 * nla_total_size(sizeof(u32));
+
+	if (windows)
+		bytes += nla_total_size(sizeof(u32)) + nla_total_size(nla_len(windows));
+	return genlmsg_len(info->genlhdr) == bytes;
+}
+
 static int bee_socket_set(struct sk_buff *skb, struct genl_info *info)
 {
+	struct nlattr *windows = info->attrs[BEE_DCO_A_WINDOWS];
 	struct nlattr *serial = info->attrs[BEE_DCO_A_KEY_SERIAL];
 	struct nlattr *seconds = info->attrs[BEE_DCO_A_LEASE_SECONDS];
 	struct nlattr *fd = info->attrs[BEE_DCO_A_SOCKET_FD];
 
 	if (!fd || nla_get_u32(fd) > INT_MAX || !seconds || !serial ||
-	    !nla_get_u32(serial) || info->attrs[BEE_DCO_A_NEXT_SERIAL])
+	    !nla_get_u32(serial) || info->attrs[BEE_DCO_A_NEXT_SERIAL] ||
+	    !!windows != (info->genlhdr->cmd == BEE_DCO_CMD_RELAY_TAKE) ||
+	    (windows && (!nla_len(windows) || nla_len(windows) % sizeof(struct bee_window) ||
+			 !bee_handoff_args(info, windows))))
 		return -EINVAL;
 	return bee_dco_socket_set(nla_get_u32(fd),
 				  nla_get_u32(serial), nla_get_u32(seconds),
-				  info->genlhdr->cmd == BEE_DCO_CMD_ENDPOINT_SET);
+				  info->genlhdr->cmd == BEE_DCO_CMD_ENDPOINT_SET,
+				  windows ? nla_data(windows) : NULL,
+				  windows ? nla_len(windows) / sizeof(struct bee_window) : 0);
+}
+
+struct bee_window *bee_reserve_windows(struct bee_release *release, unsigned int bytes)
+{
+	struct nlattr *attr;
+	void *hdr;
+
+	if (bytes > U16_MAX - NLA_HDRLEN)
+		return ERR_PTR(-EMSGSIZE);
+	release->reply = genlmsg_new(nla_total_size(bytes), GFP_KERNEL);
+	if (!release->reply)
+		return ERR_PTR(-ENOMEM);
+	hdr = genlmsg_put_reply(release->reply, release->info, &bee_dco_family, 0,
+				BEE_DCO_CMD_RELAY_RELEASE);
+	if (!hdr)
+		return ERR_PTR(-EMSGSIZE);
+	attr = nla_reserve(release->reply, BEE_DCO_A_WINDOWS, bytes);
+	if (!attr)
+		return ERR_PTR(-EMSGSIZE);
+	genlmsg_end(release->reply, hdr);
+	return nla_data(attr);
 }
 
 static int bee_socket_control(struct sk_buff *skb, struct genl_info *info)
 {
+	struct bee_release release = { .info = info };
+	bool exporting = info->genlhdr->cmd == BEE_DCO_CMD_RELAY_RELEASE;
 	struct nlattr *serial = info->attrs[BEE_DCO_A_KEY_SERIAL];
 	struct nlattr *fd = info->attrs[BEE_DCO_A_SOCKET_FD];
 	struct nlattr *seconds = info->attrs[BEE_DCO_A_LEASE_SECONDS];
 	struct nlattr *next = info->attrs[BEE_DCO_A_NEXT_SERIAL];
+	int err;
 
 	if (!fd || nla_get_u32(fd) > INT_MAX || !serial || !nla_get_u32(serial) ||
 	    !!next != (info->genlhdr->cmd == BEE_DCO_CMD_RELAY_REPLACE) ||
 	    (next && (!nla_get_u32(next) || nla_get_u32(next) == nla_get_u32(serial))) ||
-	    !!seconds != (info->genlhdr->cmd != BEE_DCO_CMD_SOCKET_CLEAR))
+	    info->attrs[BEE_DCO_A_WINDOWS] ||
+	    (exporting && !bee_handoff_args(info, NULL)) ||
+	    !!seconds != (!exporting && info->genlhdr->cmd != BEE_DCO_CMD_SOCKET_CLEAR))
 		return -EINVAL;
-	return bee_dco_socket_control(nla_get_u32(fd), nla_get_u32(serial),
-				      seconds ? nla_get_u32(seconds) : 0,
-				      next ? nla_get_u32(next) : 0);
+	err = bee_dco_socket_control(nla_get_u32(fd), nla_get_u32(serial),
+				     seconds ? nla_get_u32(seconds) : 0,
+				     next ? nla_get_u32(next) : 0, exporting ? &release : NULL);
+	if (!exporting)
+		return err;
+	if (err) {
+		nlmsg_free(release.reply);
+		return err;
+	}
+	return genlmsg_reply(release.reply, info);
 }
 
 static int bee_lease_get_cmd(struct sk_buff *skb, struct genl_info *info)
@@ -136,6 +188,10 @@ static int bee_lease_get_cmd(struct sk_buff *skb, struct genl_info *info)
 }
 
 static const struct genl_small_ops bee_dco_ops[] = {
+	{ .cmd = BEE_DCO_CMD_RELAY_TAKE, .doit = bee_socket_set,
+	  .flags = GENL_ADMIN_PERM },
+	{ .cmd = BEE_DCO_CMD_RELAY_RELEASE, .doit = bee_socket_control,
+	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_RELAY_REPLACE, .doit = bee_socket_control,
 	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_ENDPOINT_SET, .doit = bee_socket_set,

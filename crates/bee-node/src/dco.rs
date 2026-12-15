@@ -17,6 +17,10 @@ const LEASE_SET: u8 = 12;
 const RELAY_SET: u8 = 15;
 const ENDPOINT_SET: u8 = 16;
 const RELAY_REPLACE: u8 = 17;
+const RELAY_TAKE: u8 = 18;
+const RELAY_RELEASE: u8 = 19;
+const WINDOWS: u16 = 42;
+const WINDOW_HANDOFF: u32 = 64;
 const NEXT_SERIAL: u16 = 33;
 const SOCKET_FD: u16 = 21;
 const LEASE_SECONDS: u16 = 22;
@@ -83,11 +87,55 @@ impl Binding {
     }
 
     pub(crate) fn check_relay() -> io::Result<()> {
-        Self::resolve(Mode::Relay, TABLE_UPDATE).map(|_| ())
+        Self::resolve(Mode::Relay, TABLE_UPDATE | WINDOW_HANDOFF).map(|_| ())
     }
 
     pub(crate) fn check_endpoint() -> io::Result<()> {
         Self::resolve(Mode::Endpoint, 0).map(|_| ())
+    }
+
+    pub(crate) fn take_relay(
+        socket: UdpSocket,
+        key: KernelKey,
+        seconds: u32,
+        windows: &[u8],
+    ) -> io::Result<Self> {
+        let (family, _) = Self::resolve(Mode::Relay, WINDOW_HANDOFF | TABLE_UPDATE)?;
+        let binding = Self {
+            socket,
+            family,
+            serial: key.serial(),
+            key: Some(key),
+        };
+        let result = request(
+            family,
+            RELAY_TAKE,
+            &[
+                (SOCKET_FD, &binding.socket.as_raw_fd().to_ne_bytes()),
+                (KEY_SERIAL, &binding.serial.to_ne_bytes()),
+                (LEASE_SECONDS, &lease(seconds)?),
+                (WINDOWS, windows),
+            ],
+            true,
+        );
+        if let Err(error) = result {
+            let _ = binding.clear();
+            return Err(error);
+        }
+        Ok(binding)
+    }
+
+    pub(crate) fn release_relay(&self) -> io::Result<Vec<u8>> {
+        let reply = request(
+            self.family,
+            RELAY_RELEASE,
+            &[
+                (SOCKET_FD, &self.socket.as_raw_fd().to_ne_bytes()),
+                (KEY_SERIAL, &self.serial.to_ne_bytes()),
+            ],
+            false,
+        )?;
+        Ok(raw_attribute(&reply, WINDOWS)?.to_vec())
     }
 
     fn resolve(mode: Mode, extra: u32) -> io::Result<(u16, u8)> {
@@ -204,16 +252,20 @@ fn lease(seconds: u32) -> io::Result<[u8; 4]> {
     Ok(seconds.to_ne_bytes())
 }
 
-fn attribute<const SIZE: usize>(mut bytes: &[u8], kind: u16) -> io::Result<[u8; SIZE]> {
+fn attribute<const SIZE: usize>(bytes: &[u8], kind: u16) -> io::Result<[u8; SIZE]> {
+    raw_attribute(bytes, kind)?
+        .try_into()
+        .map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+fn raw_attribute(mut bytes: &[u8], kind: u16) -> io::Result<&[u8]> {
     while bytes.len() >= 4 {
         let len = u16::from_ne_bytes([bytes[0], bytes[1]]) as usize;
         if len < 4 || len.next_multiple_of(4) > bytes.len() {
             break;
         }
         if u16::from_ne_bytes([bytes[2], bytes[3]]) == kind {
-            return bytes[4..len]
-                .try_into()
-                .map_err(|_| io::ErrorKind::InvalidData.into());
+            return Ok(&bytes[4..len]);
         }
         bytes = &bytes[len.next_multiple_of(4)..];
     }
@@ -230,7 +282,8 @@ fn request(family: u16, command: u8, attrs: &[(u16, &[u8])], ack: bool) -> io::R
     message[16] = command;
     message[17] = 1;
     for (kind, value) in attrs {
-        message.extend((4 + value.len() as u16).to_ne_bytes());
+        let len = u16::try_from(4 + value.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        message.extend(len.to_ne_bytes());
         message.extend(kind.to_ne_bytes());
         message.extend_from_slice(value);
         message.resize(message.len().next_multiple_of(4), 0);
@@ -251,7 +304,14 @@ fn request(family: u16, command: u8, attrs: &[(u16, &[u8])], ack: bool) -> io::R
         0 => return Err(io::ErrorKind::TimedOut.into()),
         _ => {}
     }
-    let mut reply = vec![0u8; 8192];
+    let mut reply = vec![
+        0u8;
+        if command == RELAY_RELEASE {
+            65536
+        } else {
+            8192
+        }
+    ];
     let (size, sender) = socket.recv_from(&mut reply.as_mut_slice(), 0)?;
     if sender != kernel || size < 20 || reply[8..12] != 1u32.to_ne_bytes() {
         return Err(io::ErrorKind::InvalidData.into());

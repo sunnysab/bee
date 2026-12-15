@@ -232,11 +232,19 @@ pub struct IngressAuth {
 
 impl IngressAuth {
     #[cfg(target_os = "linux")]
-    pub(crate) fn fresh_key(&self) -> Result<&HopKey> {
-        if !self.replay.unused() {
+    pub(crate) fn relay_key(&self, windows: Option<&mut Vec<u8>>) -> Result<&HopKey> {
+        if let Some(output) = windows {
+            output.extend(self.label.to_be_bytes());
+            self.replay.write_window(output);
+        } else if !self.replay.unused() {
             return Err(Error::Invalid("DCO_REPLAY_IN_USE"));
         }
         Ok(&self.key)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn import_window(&mut self, bytes: &[u8]) -> Result<()> {
+        self.replay.read_window(bytes)
     }
 
     /// Context and window are local signed-control configuration, never packet input.

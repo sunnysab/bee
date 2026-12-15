@@ -80,8 +80,32 @@ static struct bee_direction *bee_find_label(struct bee_offload *offload, u16 lab
 	return slot ? *slot : NULL;
 }
 
-struct bee_offload *bee_offload_create(u32 serial, bool endpoint, struct bee_offload *old)
+static_assert(sizeof(struct bee_window) == 266);
+
+unsigned int bee_offload_window_bytes(const struct bee_offload *offload)
 {
+	return offload->count * sizeof(struct bee_window);
+}
+
+void bee_offload_export(const struct bee_offload *offload, struct bee_window *windows)
+{
+	unsigned int i, j;
+
+	for (i = 0; i < offload->count; i++) {
+		const struct bee_direction *direction = offload->directions[i];
+
+		windows[i].incoming = direction->path.incoming;
+		windows[i].highest = cpu_to_be64(direction->highest);
+		for (j = 0; j < ARRAY_SIZE(direction->words); j++)
+			windows[i].words[j] = cpu_to_be64(direction->words[j]);
+	}
+}
+
+struct bee_offload *bee_offload_create(u32 serial, bool endpoint, struct bee_offload *old,
+				       const struct bee_window *windows, unsigned int window_count)
+{
+	const char *prefix = endpoint ? "bee:endpoint:" : old ? "bee:update:" :
+			     windows ? "bee:take:" : "bee:relay:";
 	const struct user_key_payload *payload;
 	const struct bee_hop_record *records;
 	unsigned int count, index;
@@ -90,7 +114,7 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint, struct bee_off
 	key_ref_t ref;
 	int err;
 
-	if (old && (old->endpoint || endpoint))
+	if ((old && (old->endpoint || endpoint)) || (windows && (old || endpoint)))
 		return ERR_PTR(-EINVAL);
 	ref = lookup_user_key(serial, 0, KEY_NEED_WRITE);
 	if (IS_ERR(ref))
@@ -102,8 +126,7 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint, struct bee_off
 		goto fail;
 	err = -EINVAL;
 	if (key->type != &key_type_logon || !uid_eq(key->uid, current_fsuid()) ||
-	    !(endpoint ? str_has_prefix(key->description, "bee:endpoint:") :
-			 str_has_prefix(key->description, old ? "bee:update:" : "bee:relay:")))
+	    !str_has_prefix(key->description, prefix))
 		goto fail;
 	payload = user_key_payload_locked(key);
 	if (!payload || !payload->datalen)
@@ -117,6 +140,8 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint, struct bee_off
 			goto fail;
 		count = payload->datalen / sizeof(*records);
 	}
+	if (windows && count != window_count)
+		goto fail;
 	records = (const void *)payload->data;
 	for (index = 0; index < count; index++) {
 		const struct bee_hop_path *path = &records[index].path;
@@ -125,6 +150,7 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint, struct bee_off
 		    !path->incoming || !path->outgoing || ntohs(path->budget) < 1200 ||
 		    ntohs(path->budget) > 1472 || !memchr_inv(path->path, 0, 16) ||
 		    !get_unaligned_be32(path->generation) ||
+		    (windows && windows[index].incoming != path->incoming) ||
 		    (index && ntohs(records[index - 1].path.incoming) >= ntohs(path->incoming)))
 			goto fail;
 	}
@@ -157,9 +183,10 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint, struct bee_off
 				offload->directions[offload->count++] = direction;
 				continue;
 			}
-			if (!memchr_inv(records[index].rx, 0, 32) || !memchr_inv(records[index].tx, 0, 32))
-				goto fail_table;
 		}
+		if ((old || windows) && (!memchr_inv(records[index].rx, 0, 32) ||
+					 !memchr_inv(records[index].tx, 0, 32)))
+			goto fail_table;
 		direction = kzalloc(sizeof(*direction), GFP_KERNEL);
 		if (!direction) {
 			err = -ENOMEM;
@@ -168,6 +195,18 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint, struct bee_off
 		refcount_set(&direction->refs, 1);
 		offload->directions[offload->count++] = direction;
 		direction->path = records[index].path;
+		if (windows) {
+			u64 highest = be64_to_cpu(windows[index].highest);
+			unsigned int j;
+
+			direction->highest = highest;
+			for (j = 0; j < ARRAY_SIZE(direction->words); j++)
+				direction->words[j] = be64_to_cpu(windows[index].words[j]);
+			/* 空窗口和已接收计数器零的窗口都允许 highest 为零。 */
+			if (highest && !(direction->words[(highest / 64) % ARRAY_SIZE(direction->words)] &
+					 BIT_ULL(highest % 64)))
+				goto fail_table;
+		}
 		memcpy(direction->tx_path, endpoint ? session->tx_path : direction->path.path, 16);
 		memcpy(direction->tx_generation, endpoint ? session->tx_generation : direction->path.generation, 4);
 		spin_lock_init(&direction->lock);

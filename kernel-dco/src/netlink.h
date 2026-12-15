@@ -11,6 +11,8 @@ enum bee_dco_cmd {
 	BEE_DCO_CMD_RELAY_SET = 15,
 	BEE_DCO_CMD_ENDPOINT_SET = 16,
 	BEE_DCO_CMD_RELAY_REPLACE = 17,
+	BEE_DCO_CMD_RELAY_TAKE = 18,
+	BEE_DCO_CMD_RELAY_RELEASE = 19,
 };
 
 enum bee_dco_attr {
@@ -43,6 +45,7 @@ enum bee_dco_attr {
 	BEE_DCO_A_RX_INACTIVE,
 	BEE_DCO_A_RX_AUTH_ERRORS,
 	BEE_DCO_A_RX_REPLAY,
+	BEE_DCO_A_WINDOWS = 42,
 	__BEE_DCO_A_MAX,
 };
 #define BEE_DCO_A_MAX (__BEE_DCO_A_MAX - 1)
@@ -50,9 +53,17 @@ enum bee_dco_attr {
 #define BEE_DCO_FEATURE_RELAY (1U << 1)
 #define BEE_DCO_FEATURE_ENDPOINT (1U << 2)
 #define BEE_DCO_FEATURE_BOUND_CONTROL (1U << 3)
-#define BEE_DCO_FEATURE_RELAY_REPLACE (1U << 5)
 #define BEE_DCO_FEATURE_BIND_LEASE (1U << 4)
+#define BEE_DCO_FEATURE_RELAY_REPLACE (1U << 5)
+#define BEE_DCO_FEATURE_RELAY_HANDOFF (1U << 6)
 
 extern struct genl_family bee_dco_family;
+
+struct bee_release {
+	struct genl_info *info;
+	struct sk_buff *reply;
+};
+
+struct bee_window *bee_reserve_windows(struct bee_release *release, unsigned int bytes);
 
 #endif

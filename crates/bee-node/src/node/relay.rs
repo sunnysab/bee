@@ -4,7 +4,10 @@ use bee_core::{
     EpochId, Error, NodeId, PathId, Result, SessionScope,
     control::IngressMode,
     identity::{Identity, Trust},
-    label::{Action, State, dco::RelayRoute},
+    label::{
+        Action, State,
+        dco::{RelayIngress, RelayRoute},
+    },
 };
 use std::net::{SocketAddr, SocketAddrV4};
 
@@ -118,10 +121,62 @@ impl Node {
         }
         if backend == RelayBackend::Kernel {
             Binding::check_relay()?;
+            self.sync_kernel_relay(wall, now, None)?;
+        } else if self.kernel_relay_active() {
+            if let Err(error) = self.sync_kernel_relay(wall, now, None) {
+                self.stop_kernel_relay(wall, now)?;
+                return Err(error);
+            }
+            if let Some(active) = self.relay.as_ref().and_then(|relay| relay.active.as_ref()) {
+                let routes = active
+                    .routes
+                    .iter()
+                    .map(|route| {
+                        let hop = self
+                            .session_engine
+                            .hop_keys
+                            .get(&(route.ingress, route.receive_epoch))
+                            .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                        Ok(RelayIngress {
+                            label: route.label,
+                            path: route.path,
+                            generation: route.generation,
+                            key: hop.receive.clone(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let windows = match active.binding.release_relay() {
+                    Ok(windows) => windows,
+                    Err(error) => {
+                        // 回复丢失时内核可能已经解绑，禁止用初始窗口继续转发。
+                        self.stop_kernel_relay(wall, now)?;
+                        return Err(error.into());
+                    }
+                };
+                let active = self
+                    .relay
+                    .as_mut()
+                    .expect("专用中继")
+                    .active
+                    .take()
+                    .expect("已绑定");
+                if let Err(error) = self
+                    .path_runtime
+                    .paths
+                    .labels
+                    .resume_relay(routes, &windows, now)
+                {
+                    self.retire_relay_paths(
+                        active.routes.into_iter().map(|route| route.path),
+                        wall,
+                        now,
+                    );
+                    return Err(error);
+                }
+            }
+        } else {
+            self.stop_kernel_relay(wall, now)?;
         }
-        self.stop_kernel_relay(wall, now)?;
-        let paths: Vec<_> = self.path_runtime.paths.path_ids().collect();
-        self.retire_relay_paths(paths, wall, now);
         self.relay.as_mut().expect("专用中继").backend = backend;
         Ok(())
     }
@@ -140,7 +195,11 @@ impl Node {
             && let Some(active) = &mut relay.active
         {
             active.binding.key = None;
-            active.binding.clear()?;
+            if let Err(error) = active.binding.clear()
+                && error.raw_os_error() != Some(libc::ESTALE)
+            {
+                return Err(error.into());
+            }
             let paths = relay
                 .active
                 .take()
@@ -407,8 +466,14 @@ impl Node {
             }
         } else {
             let socket = self.transports.sockets[0].try_clone()?;
-            let key = labels.transfer_relay(&records, now)?;
-            match Binding::install(socket, Mode::Relay, key, seconds) {
+            let installed = if relay.backend == RelayBackend::Userspace {
+                let (key, windows) = labels.handoff_relay(&records, now)?;
+                Binding::take_relay(socket, key, seconds, &windows).map_err(Error::from)
+            } else {
+                let key = labels.transfer_relay(&records, now)?;
+                Binding::install(socket, Mode::Relay, key, seconds)
+            };
+            match installed {
                 Ok(binding) => {
                     relay.active = Some(Active {
                         binding,
