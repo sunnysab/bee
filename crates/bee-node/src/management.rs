@@ -254,7 +254,7 @@ pub(crate) struct Plane {
     #[cfg(target_os = "linux")]
     pending_acl: Option<(NodeId, bee_core::management::ResourceId)>,
     #[cfg(target_os = "linux")]
-    policy_update_started: Option<Instant>,
+    udp_deferred_since: Option<Instant>,
     disabled: bool,
     round: u64,
     proposal_at: u64,
@@ -264,13 +264,13 @@ pub(crate) struct Plane {
     proposals: VecDeque<Op>,
 }
 impl Plane {
-    // 防火墙或节点 ACL 更新时让未读报文留在有界 socket 队列。恢复后仍逐包验证新规则。
+    // 地址或策略变更时，未读报文留在有界 socket 队列，恢复后逐包验证当前授权。
     // UDP 同时承载控制报文，慢盘或路由异常不能无限推迟接收。
     #[cfg(target_os = "linux")]
     pub(crate) fn defer_udp_receive(&self) -> bool {
         !self.disabled
             && self
-                .policy_update_started
+                .udp_deferred_since
                 .is_some_and(|start| start.elapsed() < std::time::Duration::from_millis(50))
     }
 
@@ -443,7 +443,7 @@ impl Plane {
             #[cfg(target_os = "linux")]
             pending_acl: None,
             #[cfg(target_os = "linux")]
-            policy_update_started: None,
+            udp_deferred_since: None,
             disabled: false,
             round: 1,
             proposal_at: 0,
@@ -688,10 +688,11 @@ impl Plane {
             {
                 self.write_policy = WritePolicy::NodeAcl;
             }
-            self.policy_update_started = (self.routes_required
+            self.udp_deferred_since = (self.routes_required
                 && confirmed
                 && self.write_policy == WritePolicy::Pause
-                && (self.pending_acl.is_some()
+                && (candidate.configuration.is_none()
+                    || self.pending_acl.is_some()
                     || matches!(
                         update,
                         Some(Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_))
@@ -1161,7 +1162,7 @@ impl Plane {
                     WritePolicy::AddAllow | WritePolicy::Firewall(_) | WritePolicy::NodeAcl
                 ) && self.routes_required
                 {
-                    self.policy_update_started = Some(Instant::now());
+                    self.udp_deferred_since = Some(Instant::now());
                 }
                 self.write_policy = WritePolicy::Pause;
                 self.busy = false;
@@ -1767,7 +1768,7 @@ impl Node {
             // 写盘时仍在确认旧转发表，不能撤掉本轮的临时拒绝。
             None
         } else {
-            plane.policy_update_started = None;
+            plane.udp_deferred_since = None;
             plane.pending_acl.take().map(|_| plane.clock.1)
         };
         if let Some(view) = &mut self.access_gate.management_view {
