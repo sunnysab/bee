@@ -1957,6 +1957,8 @@ async fn serve_config(
                     node.set_bind_stale(true);
                 }
                 if links_changed {
+                    #[cfg(feature = "connectivity-mapping")]
+                    connectivity.refresh_mapping(&mut node, &binds, now);
                     node.invalidate_local_publication();
                     #[cfg(feature = "connectivity-dht")]
                     node.discovery_revoke_announcement();
@@ -1989,6 +1991,8 @@ async fn serve_config(
             if let Some(server) = &dns {
                 publish_dns(&node, server, &mut dns_published);
             }
+            #[cfg(feature = "connectivity-mapping")]
+            connectivity.poll_mapping(&mut node, now).await;
             connectivity.poll(&mut node, now)?;
             node.check_host_routes()?;
             if node.native_io.native.as_ref().is_some_and(|permit| permit.check().is_err()) {

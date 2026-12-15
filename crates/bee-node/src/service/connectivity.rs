@@ -10,8 +10,19 @@ pub(super) struct Config {
     next_stun: u64,
     #[cfg(feature = "connectivity-mapping")]
     mapping: Option<Mapping>,
+    #[cfg(feature = "connectivity-mapping")]
+    rebinding: Option<MappingRebind>,
     #[cfg(feature = "connectivity-dht")]
     dht: Option<Dht>,
+}
+
+#[cfg(feature = "connectivity-mapping")]
+struct MappingRebind {
+    socket: usize,
+    gateway: crate::connectivity::mapping::Gateway,
+    interface: String,
+    cleanup: Option<tokio::task::JoinHandle<Result<()>>>,
+    retry_at: u64,
 }
 
 /// One port-mapping request: either a fully pinned binding or a discovered gateway.
@@ -357,7 +368,10 @@ impl Config {
         }
         candidate.stun.clear();
         #[cfg(feature = "connectivity-mapping")]
-        if !changes.mapping {
+        if changes.mapping {
+            // 热更新接管原客户端的关闭确认，旧配置不能再发起请求。
+            self.rebinding = None;
+        } else {
             candidate.mapping = None;
         }
         #[cfg(feature = "connectivity-dht")]
@@ -451,6 +465,88 @@ impl Config {
             }
         }
         self.poll(node, now)
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    pub(super) fn refresh_mapping(&mut self, node: &mut Node, binds: &[SocketAddr], now: u64) {
+        if let Some((socket, gateway, interface)) = node
+            .port_mapping
+            .as_ref()
+            .and_then(|mapping| mapping.moved_source(binds))
+        {
+            // 同步撤销旧公告，后台等待网关清理，期间 Mesh 继续转发。
+            self.rebinding = Some(MappingRebind {
+                socket,
+                gateway,
+                interface,
+                cleanup: Some(tokio::spawn(node.disable_port_mapping())),
+                retry_at: now,
+            });
+        }
+    }
+
+    #[cfg(feature = "connectivity-mapping")]
+    pub(super) async fn poll_mapping(&mut self, node: &mut Node, now: u64) {
+        let Some(request) = &mut self.rebinding else {
+            return;
+        };
+        match node.mapping_rebind_allowed(now) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                self.rebinding = None;
+                super::output::emit_level(
+                    "warn",
+                    || json!({"event":"mapping_rebind_cancelled","error":error.to_string()}),
+                );
+                return;
+            }
+        }
+        if request
+            .cleanup
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+        if let Some(cleanup) = request.cleanup.take()
+            && !matches!(cleanup.await, Ok(Ok(())))
+        {
+            self.rebinding = None;
+            super::output::emit_level(
+                "warn",
+                || json!({"event":"mapping_rebind_cancelled","error":"PORT_MAPPING_SHUTDOWN_FAILED"}),
+            );
+            return;
+        }
+        if now < request.retry_at || !node.transports.udp_available(request.socket) {
+            return;
+        }
+        let result = node.enable_direct_port_mapping_with_source(
+            request.gateway,
+            Some(&request.interface),
+            Some(request.socket),
+            &tokio::runtime::Handle::current(),
+        );
+        if matches!(
+            result,
+            Err(Error::Invalid(
+                "PORT_MAPPING_NO_GATEWAY"
+                    | "PORT_MAPPING_NO_INTERFACE"
+                    | "PORT_MAPPING_BAD_BINDING"
+                    | "PORT_MAPPING_POLICY_PENDING"
+            ))
+        ) {
+            request.retry_at = now.saturating_add(5_000);
+        } else {
+            self.rebinding = None;
+        }
+        if let Err(error) = result {
+            super::output::emit_level(
+                "warn",
+                || json!({"event":"mapping_rebind_failed","error":error.to_string(),"retry":self.rebinding.is_some()}),
+            );
+        }
     }
 
     pub(super) fn network_changed(&mut self, node: &mut Node) {

@@ -142,6 +142,7 @@ pub(crate) struct PortMapping {
     #[cfg(test)]
     test_binding_state: Option<portmapper::BindingState>,
     binding: GatewayBinding,
+    gateway: Option<Gateway>,
     socket: usize,
     local: SocketAddrV4,
     generation: u64,
@@ -175,8 +176,15 @@ enum Policy {
 }
 
 impl PortMapping {
-    pub(crate) fn source_socket(&self) -> usize {
-        self.socket
+    pub(crate) fn pins_source(&self, socket: usize) -> bool {
+        self.socket == socket && self.gateway.is_none()
+    }
+
+    pub(crate) fn moved_source(&self, binds: &[SocketAddr]) -> Option<(usize, Gateway, String)> {
+        if self.disabled || binds.get(self.socket).copied()? == SocketAddr::V4(self.local) {
+            return None;
+        }
+        Some((self.socket, self.gateway?, self.binding.interface.clone()))
     }
 
     #[cfg(feature = "connectivity-dht")]
@@ -596,7 +604,7 @@ impl Node {
         handle: &tokio::runtime::Handle,
     ) -> Result<()> {
         self.track_mapping_enable(|node| {
-            node.enable_port_mapping_gated(binding, source_socket, GatewayRoute::Default, handle)
+            node.enable_port_mapping_gated(binding, source_socket, None, handle)
         })
     }
 
@@ -619,7 +627,7 @@ impl Node {
         &mut self,
         binding: GatewayBinding,
         source_socket: Option<usize>,
-        route: GatewayRoute,
+        gateway: Option<Gateway>,
         handle: &tokio::runtime::Handle,
     ) -> Result<()> {
         // A confirmed stop frees its slot first; an unconfirmed one keeps it and stays refused.
@@ -638,7 +646,7 @@ impl Node {
         let policy_at = if self.native_io.native.is_some() {
             self.native_member_now(0)
         } else {
-            0
+            self.port_mapping_epoch()
         };
         #[cfg(not(target_os = "linux"))]
         let policy_at = 0;
@@ -656,6 +664,10 @@ impl Node {
         else {
             self.port_mapping_serial = u64::MAX;
             return Err(Error::Invalid("PORT_MAPPING_GENERATION_EXHAUSTED"));
+        };
+        let route = match gateway {
+            Some(Gateway::Explicit(_)) => GatewayRoute::Pinned,
+            Some(Gateway::Auto) | None => GatewayRoute::Default,
         };
         let _entered = handle.enter();
         #[cfg(target_os = "linux")]
@@ -724,6 +736,7 @@ impl Node {
             #[cfg(test)]
             test_binding_state: None,
             binding,
+            gateway,
             socket,
             local,
             generation,
@@ -769,11 +782,7 @@ impl Node {
         self.track_mapping_enable(|node| {
             let (socket, local) = node.port_mapping_candidate(source_socket)?;
             let binding = direct::resolve(gateway, local, interface)?;
-            let route = match gateway {
-                Gateway::Auto => GatewayRoute::Default,
-                Gateway::Explicit(_) => GatewayRoute::Pinned,
-            };
-            node.enable_port_mapping_gated(binding, Some(socket), route, handle)
+            node.enable_port_mapping_gated(binding, Some(socket), Some(gateway), handle)
         })
     }
 
@@ -1230,6 +1239,14 @@ impl Node {
         Ok(Policy::Allow {
             member_expires: member.expires,
         })
+    }
+
+    /// 清理旧绑定和等待网关期间也要观察撤权。写入尚未确认时继续等待。
+    pub(crate) fn mapping_rebind_allowed(&self, now: u64) -> Result<bool> {
+        Ok(matches!(
+            self.port_mapping_policy(now)?,
+            Policy::Allow { .. }
+        ))
     }
 
     /// The selected socket's address must be the binding's own egress.

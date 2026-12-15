@@ -56,7 +56,7 @@ impl Bindings<'_> {
             if node
                 .port_mapping
                 .as_ref()
-                .is_some_and(|map| map.source_socket() == index)
+                .is_some_and(|map| map.pins_source(index))
             {
                 stale = true;
                 continue;
