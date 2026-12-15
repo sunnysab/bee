@@ -1,9 +1,10 @@
 //! Linux 出口变化与同接口 UDP 监听更新。
 use crate::{Node, bind, native, runtime::Io};
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
-use std::net::{SocketAddr as Endpoint, UdpSocket};
 use std::{
+    collections::BTreeSet,
     io,
+    net::{IpAddr, SocketAddr as Endpoint, UdpSocket},
     task::{Context, Poll},
 };
 use tokio::io::Interest;
@@ -144,25 +145,29 @@ impl Changes {
     }
 
     // 合并突发通知。运行时每轮最多休眠 20 ms，限频期间仍有定时维护。
-    pub(super) fn notified(&mut self, cx: &mut Context<'_>, now: u64) -> bool {
+    pub(super) fn notified(&mut self, cx: &mut Context<'_>, now: u64, node: &mut Node) -> bool {
         if now < self.next_event {
             return false;
         }
         let Some(socket) = &mut self.routes else {
             return false;
         };
+        let mut reachable = BTreeSet::new();
         let result = match socket.poll_read_ready(cx) {
             Poll::Pending => return false,
             Poll::Ready(Err(error)) => Err(error),
-            Poll::Ready(Ok(_)) => read_changes(socket, &mut self.pending),
+            Poll::Ready(Ok(_)) => read_changes(socket, &mut self.pending, &mut reachable),
         };
-        if let Err(error) = result {
+        self.next_event = now.saturating_add(50);
+        if !reachable.is_empty() {
+            advance_neighbor_retries(node, &reachable, now);
+        }
+        result.unwrap_or_else(|error| {
             watch_error(error);
             self.routes = None;
             self.pending = true;
-        }
-        self.next_event = now.saturating_add(50);
-        true
+            true
+        })
     }
 
     pub(super) fn poll(&mut self, links_changed: bool, wall: u64, now: u64) -> bool {
@@ -192,6 +197,7 @@ fn subscribe() -> io::Result<Io<Socket>> {
     socket.set_non_blocking(true)?;
     let groups = libc::RTMGRP_IPV4_ROUTE
         | libc::RTMGRP_IPV6_ROUTE
+        | libc::RTMGRP_NEIGH
         | libc::RTMGRP_LINK
         | libc::RTMGRP_IPV4_IFADDR
         | libc::RTMGRP_IPV6_IFADDR;
@@ -199,7 +205,57 @@ fn subscribe() -> io::Result<Io<Socket>> {
     Ok(Io::new(socket))
 }
 
-fn read_changes(socket: &Io<Socket>, pending: &mut bool) -> io::Result<()> {
+// 仅提前已经进入最后一次退避的握手。内核邻居状态不提供身份或路径证明。
+fn advance_neighbor_retries(node: &mut Node, reachable: &BTreeSet<(u32, IpAddr)>, now: u64) {
+    for retry in node.pending.values_mut() {
+        let Some(generation) = retry.udp_generation else {
+            continue;
+        };
+        if retry.attempt != crate::RETRIES.len() - 1 || retry.next_at <= now {
+            continue;
+        }
+        let Some(socket) = node.transports.sockets.get(retry.packet.socket) else {
+            continue;
+        };
+        if socket.generation() == generation
+            && let Some(index) = native::bound_udp_interface(socket)
+            && reachable.contains(&(index, retry.packet.address.ip()))
+        {
+            // 给刚完成地址解析、由内核排队送出的上一包留出首轮应答时间。
+            retry.next_at = retry.next_at.min(now.saturating_add(crate::RETRIES[0]));
+        }
+    }
+}
+
+// ndmsg 后跟四字节对齐的 rtattr。忽略非 IP 邻居和缺少目标地址的通知。
+fn reachable_neighbor(body: &[u8]) -> Option<(u32, IpAddr)> {
+    let (header, mut attrs) = body.split_at_checked(12)?;
+    let index = u32::from_ne_bytes(header[4..8].try_into().ok()?);
+    if index == 0 || u16::from_ne_bytes([header[8], header[9]]) != libc::NUD_REACHABLE {
+        return None;
+    }
+    while attrs.len() >= 4 {
+        let len = u16::from_ne_bytes([attrs[0], attrs[1]]) as usize;
+        let data = attrs.get(4..len)?;
+        if u16::from_ne_bytes([attrs[2], attrs[3]]) == libc::NDA_DST {
+            let ip = match i32::from(header[0]) {
+                libc::AF_INET => IpAddr::from(<[u8; 4]>::try_from(data).ok()?),
+                libc::AF_INET6 => IpAddr::from(<[u8; 16]>::try_from(data).ok()?),
+                _ => return None,
+            };
+            return Some((index, ip));
+        }
+        attrs = attrs.get(len.next_multiple_of(4)..)?;
+    }
+    None
+}
+
+fn read_changes(
+    socket: &Io<Socket>,
+    pending: &mut bool,
+    reachable: &mut BTreeSet<(u32, IpAddr)>,
+) -> io::Result<bool> {
+    let mut refresh = false;
     let mut buf = [0; 4096];
     // 限制每次维护消耗的工作量；队列溢出时保守地重新确认一次。
     for _ in 0..64 {
@@ -209,6 +265,7 @@ fn read_changes(socket: &Io<Socket>, pending: &mut bool) -> io::Result<()> {
             Ok(value) => value,
             Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
                 *pending = true;
+                refresh = true;
                 continue;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -220,14 +277,26 @@ fn read_changes(socket: &Io<Socket>, pending: &mut bool) -> io::Result<()> {
         }
         let Some(mut messages) = buf.get(..len) else {
             *pending = true;
-            return Ok(());
+            return Ok(true);
         };
         while messages.len() >= 16 {
             let size = u32::from_ne_bytes(messages[..4].try_into().unwrap()) as usize;
             let kind = u16::from_ne_bytes([messages[4], messages[5]]);
             if size < 16 || size > messages.len() {
                 *pending = true;
-                return Ok(());
+                return Ok(true);
+            }
+            if kind == libc::RTM_NEWNEIGH {
+                if reachable.len() < 64
+                    && let Some(peer) = reachable_neighbor(&messages[16..size])
+                {
+                    reachable.insert(peer);
+                }
+            } else if matches!(
+                kind,
+                libc::RTM_NEWADDR | libc::RTM_DELADDR | libc::RTM_NEWLINK | libc::RTM_DELLINK
+            ) {
+                refresh = true;
             }
             // nlmsghdr 后是 rtmsg，目的前缀长度为零的单播路由才是默认路由。
             if matches!(kind, libc::RTM_NEWROUTE | libc::RTM_DELROUTE)
@@ -236,9 +305,10 @@ fn read_changes(socket: &Io<Socket>, pending: &mut bool) -> io::Result<()> {
                 && messages[23] == libc::RTN_UNICAST
             {
                 *pending = true;
+                refresh = true;
             }
             messages = messages.get(size.next_multiple_of(4)..).unwrap_or_default();
         }
     }
-    Ok(())
+    Ok(refresh)
 }

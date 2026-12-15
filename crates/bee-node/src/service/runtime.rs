@@ -2267,7 +2267,7 @@ async fn serve_config(
                 ready = std::future::poll_fn(|cx| {
                 let mut readiness = crate::runtime::Readiness::default();
                 readiness.add(node.poll_ready(cx).map(|result| result.map_err(|error| std::io::Error::other(error.to_string()))));
-                if network_changes.as_mut().is_some_and(|watch| watch.notified(cx, now)) {
+                if network_changes.as_mut().is_some_and(|watch| watch.notified(cx, now, &mut node)) {
                     next_bind_refresh = 0;
                     readiness.add(std::task::Poll::Ready(Ok(())));
                 }
