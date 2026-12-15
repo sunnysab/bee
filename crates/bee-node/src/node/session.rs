@@ -568,7 +568,13 @@ impl Node {
                 }
                 #[cfg(target_os = "linux")]
                 if !keep_udp_epoch {
-                    self.retain_kernel_endpoints(|hops| !hops.contains(&e.origin));
+                    self.retain_kernel_endpoints(now, |hops| {
+                        if mode == Mode::NeighborAuth {
+                            hops.get(1) != Some(&e.origin)
+                        } else {
+                            hops.last() != Some(&e.origin)
+                        }
+                    });
                 }
                 let packets = if prepared.reply().is_some() {
                     let next = if mode == Mode::NeighborAuth {

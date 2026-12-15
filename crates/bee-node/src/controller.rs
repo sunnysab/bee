@@ -319,7 +319,7 @@ impl Node {
         let kernel_ipv6 = (!self.kernel_endpoints.is_empty() || self.dedicated_relay())
             && self.transports.udp_local(0)?.is_ipv6();
         #[cfg(target_os = "linux")]
-        self.retain_kernel_endpoints(|hops| {
+        self.retain_kernel_endpoints(now, |hops| {
             hops.iter().enumerate().skip(1).all(|(distance, peer)| {
                 rule_allows(
                     candidate_rule(&policy, authority, &governed, *peer),
@@ -1594,10 +1594,15 @@ impl Node {
             .controller
             .manager
             .mode();
+        // 内核端点只绑定单个 UDP 地址族，可把另一槽位用于经过中继的独立路径。
+        #[cfg(target_os = "linux")]
+        let split_families = self.kernel_endpoints.is_empty();
+        #[cfg(not(target_os = "linux"))]
+        let split_families = true;
         'plans: for plan in plans {
             let families: BTreeSet<_> = if let Some(family) = required_family(constraints.family) {
                 BTreeSet::from([Some(family)])
-            } else if mode == ScheduleMode::Failover {
+            } else if mode == ScheduleMode::Failover || !split_families {
                 BTreeSet::from([None])
             } else {
                 plan.first_transports

@@ -833,7 +833,7 @@ impl Node {
 
     pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(target_os = "linux")]
-        self.retain_kernel_endpoints(|hops| !hops.contains(&peer));
+        self.retain_kernel_endpoints(now, |hops| hops.get(1) != Some(&peer));
         #[cfg(target_os = "linux")]
         if let Err(error) = self.withdraw_relay_peer(peer, wall, now) {
             self.record_drop(error);

@@ -97,6 +97,17 @@ impl Node {
         })
     }
 
+    pub(super) fn kernel_session_live(&self, peer: NodeId, epoch: EpochId, now: u64) -> bool {
+        self.kernel_endpoints.iter().any(|entry| {
+            entry.peer == peer
+                && entry.active.as_ref().is_some_and(|active| {
+                    active.binding.key.is_some()
+                        && active.grants[0].epoch == epoch
+                        && active.lease_until > now
+                })
+        })
+    }
+
     pub(super) fn endpoint_binding(&self) -> Option<&Binding> {
         self.kernel_endpoints.iter().find_map(|entry| {
             let active = entry.active.as_ref()?;
@@ -105,25 +116,76 @@ impl Node {
         })
     }
 
-    pub(crate) fn retain_kernel_endpoints(&mut self, keep: impl Fn(&[NodeId]) -> bool) {
-        for active in self
-            .kernel_endpoints
-            .iter_mut()
-            .filter_map(|entry| entry.active.as_mut())
-        {
-            if !active.grants.iter().all(|grant| {
+    pub(super) fn kernel_endpoint_path_count(&self) -> usize {
+        self.kernel_endpoints
+            .iter()
+            .filter_map(|peer| peer.active.as_ref())
+            .filter(|active| active.binding.key.is_some())
+            .map(|active| active.grants.len())
+            .sum()
+    }
+
+    pub(crate) fn retain_kernel_endpoints(&mut self, now: u64, keep: impl Fn(&[NodeId]) -> bool) {
+        for index in 0..self.kernel_endpoints.len() {
+            let Some(active) = &mut self.kernel_endpoints[index].active else {
+                continue;
+            };
+            if active.binding.key.is_none() {
+                continue;
+            }
+            let previous = active.grants.len();
+            let allowed = |grant: &Grant| {
                 self.path_runtime
                     .paths
                     .hops(grant.endpoint.outbound.id)
                     .is_some_and(&keep)
+            };
+            if !active.grants.iter().any(allowed) {
+                active.binding.key = None;
+                continue;
+            }
+            active.grants.retain(allowed);
+            if previous == active.grants.len() {
+                continue;
+            }
+            // 只缩短旧授权，下一次完整复核前不延长租约。
+            let seconds = (active.lease_until.saturating_sub(now) / 1000) as u32;
+            if seconds == 0 {
+                active.binding.key = None;
+                continue;
+            }
+            let active = self.kernel_endpoints[index]
+                .active
+                .as_ref()
+                .expect("已绑定");
+            let key = self.endpoint_path_key(&active.grants);
+            let active = self.kernel_endpoints[index]
+                .active
+                .as_mut()
+                .expect("已绑定");
+            if let Err(error) = key.and_then(|key| {
+                active
+                    .binding
+                    .replace_endpoint(key, seconds)
+                    .map_err(Into::into)
             }) {
                 active.binding.key = None;
+                self.record_drop(error);
+            } else {
+                active.lease_until = now.saturating_add(u64::from(seconds) * 1000);
+                active.renew_at = now;
             }
         }
     }
 
     pub(crate) fn revoke_kernel_endpoint(&mut self) {
-        self.retain_kernel_endpoints(|_| false);
+        for active in self
+            .kernel_endpoints
+            .iter_mut()
+            .filter_map(|peer| peer.active.as_mut())
+        {
+            active.binding.key = None;
+        }
     }
 
     pub(crate) fn revalidate_kernel_endpoints(&mut self, now: u64) {

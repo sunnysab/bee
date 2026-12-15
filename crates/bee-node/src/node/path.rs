@@ -446,11 +446,14 @@ impl Node {
         {
             return Err(Error::Invalid("HOP_KEY_NOT_FOUND"));
         }
-        if !self
+        let session_ready = self
             .session_engine
             .sessions
-            .contains_key(&(route.peer, route.epoch))
-        {
+            .contains_key(&(route.peer, route.epoch));
+        // 移交内核后用户态不再持有 DATA 密钥，调度器仍需保留有效路径。
+        #[cfg(target_os = "linux")]
+        let session_ready = session_ready || self.kernel_session_live(route.peer, route.epoch, now);
+        if !session_ready {
             return Err(Error::Invalid("SESSION_NOT_FOUND"));
         }
         let endpoint = self.ready_data_endpoint(route.next, now, Some(ipv6))?;

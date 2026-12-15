@@ -820,6 +820,7 @@ impl Node {
             "active": active,
             "requested": selection.map(|s| s.requested),
             "fallback_reason": selection.and_then(|s| s.fallback_reason),
+            "active_paths": (mode == crate::dco::Mode::Endpoint).then(|| self.kernel_endpoint_path_count()),
         })
     }
 
