@@ -51,11 +51,6 @@ fn prefer_family(nodes: &mut [Node], a: usize, b: usize, v6: bool) {
         .neighbors
         .get_mut(&peer)
         .expect("configured");
-    for (address, until) in neighbor.endpoints.iter_mut() {
-        if address.is_ipv6() != v6 {
-            *until = 0;
-        }
-    }
     neighbor
         .validated
         .retain(|(_, address), _| address.is_ipv6() == v6);

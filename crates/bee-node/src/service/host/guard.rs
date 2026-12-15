@@ -81,7 +81,7 @@ impl Node {
         }
         for neighbor in self.transports.neighbors.values() {
             endpoints.extend(neighbor.configured.iter().map(|address| address.ip()));
-            endpoints.extend(neighbor.endpoints.keys().map(|address| address.ip()));
+            endpoints.extend(neighbor.endpoints.iter().map(|address| address.ip()));
             endpoints.extend(neighbor.validated.keys().map(|(_, address)| address.ip()));
         }
         for ((_, address), edge) in &self.transports.tcp {

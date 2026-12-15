@@ -302,11 +302,7 @@ fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<(
         "one placeholder, not one Neighbor"
     );
     let neighbor = &nodes[0].transports.neighbors[&forged_id];
-    assert!(
-        neighbor
-            .endpoints
-            .contains_key(&SocketAddr::V4(silent_address))
-    );
+    assert!(neighbor.endpoints.contains(&SocketAddr::V4(silent_address)));
     assert!(neighbor.endpoints.len() <= REBIND_MAX_ENDPOINTS);
     assert!(neighbor.configured.is_empty() && neighbor.validated.is_empty());
     assert_eq!(nodes[0].session_engine.handshakes.len(), 1);
@@ -423,15 +419,14 @@ fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Res
     assert!(node.transports.neighbors.len() <= node.limits.neighbors);
     assert!(node.session_engine.handshakes.len() <= node.limits.handshakes);
     node.poll(WALL, 0)?;
-    // No candidate bought identity, reachability or send authority: only a zero-deadline probe
-    // tuple of a placeholder Neighbor exists, and every verified table is still empty.
+    // 发现候选只能预留地址槽位，不授予身份、可达性或发送权限。
     for (peer, _) in &dials {
         assert!(node.neighbor_epoch(*peer).is_none());
         assert!(node.session_epoch(*peer).is_none());
         assert!(!node.path_runtime.routes.contains_key(peer));
         if let Some(neighbor) = node.transports.neighbors.get(peer) {
             assert!(neighbor.configured.is_empty() && neighbor.validated.is_empty());
-            assert!(neighbor.endpoints.values().all(|until| *until == 0));
+            assert!(neighbor.live_endpoints(0).is_empty());
             assert!(neighbor.endpoints.len() <= REBIND_MAX_ENDPOINTS);
         }
     }

@@ -117,7 +117,7 @@ impl Node {
                         .transports
                         .neighbors
                         .get(&peer)
-                        .is_some_and(|n| n.endpoints.contains_key(&address)) =>
+                        .is_some_and(|n| n.endpoints.contains(&address)) =>
             {
                 address
             }
@@ -128,7 +128,7 @@ impl Node {
                     .transports
                     .neighbors
                     .get(&peer)
-                    .and_then(|n| n.endpoints.keys().next())
+                    .and_then(|n| n.endpoints.iter().next())
                     .ok_or(Error::Invalid("NO_NEIGHBOR"))?,
                 Err(error) => return Err(error),
             },
@@ -395,7 +395,7 @@ impl Node {
                                     self.transports
                                         .neighbors
                                         .get(&e.origin)
-                                        .is_some_and(|n| n.endpoints.contains_key(&a.address))
+                                        .is_some_and(|n| n.endpoints.contains(&a.address))
                                 })
                                 .map(|_| e.origin)
                         })
@@ -491,7 +491,7 @@ impl Node {
                                     self.transports
                                         .neighbors
                                         .get(&e.origin)
-                                        .is_some_and(|n| n.endpoints.contains_key(&address.address))
+                                        .is_some_and(|n| n.endpoints.contains(&address.address))
                                 })
                                 .map(|_| e.origin)
                         })
@@ -501,7 +501,7 @@ impl Node {
                     self.transports
                         .neighbors
                         .get(&next)
-                        .is_some_and(|n| n.endpoints.contains_key(&a.address))
+                        .is_some_and(|n| n.endpoints.contains(&a.address))
                 });
                 let announce = matches!(prepared.reply(), Some(Payload::SessionReady { .. }))
                     && *mode == Mode::EndToEnd

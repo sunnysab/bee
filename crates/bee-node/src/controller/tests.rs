@@ -1121,7 +1121,7 @@ fn control_backpressure_and_one_failed_tuple_do_not_retire_the_other_family() {
     let ipv6 = selected.kind == bee_core::transport::TransportKind::Udp6;
     let address = lab.nodes[0].endpoint(peer, 5000, Some(ipv6)).unwrap();
     let endpoint = lab.nodes[0].udp_endpoint(peer, address).unwrap();
-    lab.nodes[0].withdraw_endpoint(peer, endpoint, 5000);
+    lab.nodes[0].withdraw_endpoint(peer, endpoint);
     let (new_flow, new_packet) = tcp_business(50_001);
     let moved = lab.nodes[0]
         .send_mesh(peer, new_flow, &new_packet, 8, 5000)
@@ -2579,7 +2579,7 @@ fn authenticated_incoming_neighbor_is_not_blocked_by_an_unproven_outbound_hint()
     lab.nodes[1].mark_down(a, WALL + 1, 1000);
     let n = lab.nodes[0].transports.neighbors.get_mut(&b).unwrap();
     n.configured = BTreeSet::from([bad]);
-    n.endpoints = BTreeMap::from([(bad, 0)]);
+    n.endpoints = BTreeSet::from([bad]);
     let outbound = lab.nodes[0]
         .begin_neighbor_at(b, bad, WALL + 1, 1000)
         .unwrap();
@@ -2728,7 +2728,7 @@ fn parallel_member_batch_keeps_fragments_and_later_packets_in_order() {
     let pending = node
         .prepare_member_packet(path, &packet(), endpoint.address.is_ipv6(), 10_100)
         .unwrap();
-    node.withdraw_endpoint(peer, endpoint, 10_100);
+    node.withdraw_endpoint(peer, endpoint);
     let (destination, frames) = pending.seal().unwrap();
     let sent = node.stats.wire_sent_data;
     assert!(matches!(
@@ -2738,7 +2738,7 @@ fn parallel_member_batch_keeps_fragments_and_later_packets_in_order() {
     assert_eq!(node.stats.wire_sent_data, sent);
     assert!(node.mesh_path_ready(peer, 10_100));
     let remaining = node.ready_data_endpoint(peer, 10_100, None).unwrap();
-    node.withdraw_endpoint(peer, remaining, 10_100);
+    node.withdraw_endpoint(peer, remaining);
     assert!(!node.mesh_path_ready(peer, 10_100));
 }
 

@@ -648,7 +648,7 @@ impl Node {
                 if *peer != id
                     && addresses
                         .iter()
-                        .any(|address| neighbor.endpoints.contains_key(address))
+                        .any(|address| neighbor.endpoints.contains(address))
                 {
                     return Err(Error::Invalid("RESTART_REQUIRED"));
                 }
@@ -2132,10 +2132,10 @@ impl Node {
                         continue;
                     }
                     n.configured.insert(address);
-                    n.endpoints.insert(address, 0);
+                    n.endpoints.insert(address);
                 } else {
                     n.configured = BTreeSet::from([address]);
-                    n.endpoints = BTreeMap::from([(address, 0)]);
+                    n.endpoints = BTreeSet::from([address]);
                 }
             }
             let initiated = match self.begin_neighbor_at(peer, address, wall, now) {
@@ -3608,7 +3608,7 @@ pub(crate) mod tests {
         let neighbor = node.transports.neighbors.get_mut(&destination).unwrap();
         let address = "[::1]:1".parse().unwrap();
         neighbor.validated = BTreeMap::from([((0, address), now + 1000)]);
-        neighbor.endpoints = BTreeMap::from([(address, now + 1000)]);
+        neighbor.endpoints = BTreeSet::from([address]);
         node.publish_record(body, wall, now).unwrap();
         let before = node.stats.udp_sent_frames;
         let fresh = node.current_local_publication(now).unwrap();

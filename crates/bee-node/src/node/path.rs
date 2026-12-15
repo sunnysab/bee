@@ -399,7 +399,7 @@ impl Node {
             .neighbors
             .get_mut(&next)
             .expect("checked adjacent peer");
-        if !peer.endpoints.contains_key(&endpoint.address)
+        if !peer.endpoints.contains(&endpoint.address)
             || !peer.output.can_take(bytes, now)
             || !self.output.can_take(bytes, now)
         {

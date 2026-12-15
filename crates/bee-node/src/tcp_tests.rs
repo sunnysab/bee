@@ -220,7 +220,6 @@ fn connected() -> (Vec<Node>, PathId, PathId) {
             address: r_addr,
             tcp: false,
         },
-        0,
     );
     nodes[1].withdraw_endpoint(
         a,
@@ -229,7 +228,6 @@ fn connected() -> (Vec<Node>, PathId, PathId) {
             address: a_addr,
             tcp: false,
         },
-        0,
     );
     session(&mut nodes, 0, 2, 0).unwrap();
     let forward = path(&mut nodes, &[0, 1, 2], 0).unwrap();

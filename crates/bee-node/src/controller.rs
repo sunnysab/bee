@@ -1197,7 +1197,7 @@ impl Node {
             if matches!(&error, Error::Io(_))
                 && let Some(endpoint) = endpoint
             {
-                self.withdraw_endpoint(selected.next_hop, endpoint, now);
+                self.withdraw_endpoint(selected.next_hop, endpoint);
             }
             let state = &mut self.enrollment.as_mut().expect("enabled").controller;
             state.manager.invalidate(selected.path, now);

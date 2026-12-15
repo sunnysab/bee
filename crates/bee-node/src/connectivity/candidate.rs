@@ -11,10 +11,8 @@ use std::net::SocketAddr;
 impl Node {
     /// Dials one discovered address for a Neighbor already trusted by identity.
     ///
-    /// The address is untrusted: it must be a unicast target this Node's policy admits, may not
-    /// already belong to another Peer, and is admitted with a zero deadline so no send target,
-    /// probe, live link or route can select it. Only the authenticated install path of the
-    /// existing NeighborAuth chain promotes the tuple afterwards.
+    /// 候选地址必须是传输策略允许的单播目标，且不能归属其他邻居。
+    /// 预留地址不会令其成为可用路径，必须先通过 NeighborAuth 认证。
     pub fn begin_discovered_neighbor(
         &mut self,
         peer: NodeId,

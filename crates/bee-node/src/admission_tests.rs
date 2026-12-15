@@ -840,7 +840,7 @@ fn cookie_return_path_cannot_rebind_an_existing_neighbor() {
     assert_eq!(
         node.transports.neighbors[&client.id()]
             .endpoints
-            .keys()
+            .iter()
             .copied()
             .collect::<Vec<_>>(),
         vec![old]

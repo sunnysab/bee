@@ -6,14 +6,24 @@ pub(crate) struct Neighbor {
     pub(crate) mtus: BTreeMap<Endpoint, usize>,
     /// Endpoints handed to `add_peer`; a rebind candidate never becomes one of these.
     pub(crate) configured: BTreeSet<SocketAddr>,
-    /// Configured and temporarily admitted destinations with their validation deadline.
-    pub(crate) endpoints: BTreeMap<SocketAddr, u64>,
+    /// 配置和临时接纳的目标只占用地址槽位，可达期限由本地套接字和对端地址共同确定。
+    pub(crate) endpoints: BTreeSet<SocketAddr>,
     pub(crate) validated: BTreeMap<(usize, SocketAddr), u64>,
     pub(crate) dynamic: bool,
     pub(crate) output: Bucket,
     pub(crate) signatures: Bucket,
     pub(crate) probes: BTreeMap<Endpoint, metrics::ProbeMetrics>,
 }
+#[cfg(any(test, target_os = "linux"))]
+impl Neighbor {
+    pub(crate) fn live_endpoints(&self, now: u64) -> BTreeSet<SocketAddr> {
+        self.validated
+            .iter()
+            .filter_map(|((_, address), until)| (*until > now).then_some(*address))
+            .collect()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Endpoint {
     pub(crate) address: SocketAddr,
@@ -96,7 +106,7 @@ impl Node {
                     .transports
                     .neighbors
                     .values()
-                    .any(|p| p.endpoints.contains_key(address))
+                    .any(|p| p.endpoints.contains(address))
             {
                 return Err(Error::Invalid("BAD_OR_DUPLICATE_ENDPOINT"));
             }
@@ -911,7 +921,7 @@ impl Node {
     }
 
     /// One failed tuple must not retire the other family's Hop/Session or validated tuple.
-    pub(crate) fn withdraw_endpoint(&mut self, peer: NodeId, endpoint: Endpoint, now: u64) {
+    pub(crate) fn withdraw_endpoint(&mut self, peer: NodeId, endpoint: Endpoint) {
         if endpoint.tcp {
             self.retire_tcp(peer, endpoint);
             return;
@@ -923,14 +933,6 @@ impl Node {
             neighbor
                 .validated
                 .remove(&(endpoint.socket, endpoint.address));
-            if !neighbor
-                .validated
-                .iter()
-                .any(|((_, address), until)| *address == endpoint.address && *until > now)
-                && let Some(until) = neighbor.endpoints.get_mut(&endpoint.address)
-            {
-                *until = 0;
-            }
         }
         self.clear_neighbor_probe(peer, endpoint);
     }
@@ -969,9 +971,6 @@ impl Node {
         if let Some(n) = self.transports.neighbors.get_mut(&peer) {
             n.validated.clear();
             n.probes.retain(|endpoint, _| endpoint.tcp);
-            for until in n.endpoints.values_mut() {
-                *until = 0;
-            }
         }
         self.challenges.retain(|_, challenge| {
             challenge.peer != peer
@@ -1351,7 +1350,7 @@ mod probe_tests {
         };
         let node = &mut nodes[0];
         let neighbor = node.transports.neighbors.get_mut(&peer).unwrap();
-        neighbor.endpoints.insert(alternate.address, 100_000);
+        neighbor.endpoints.insert(alternate.address);
         neighbor
             .validated
             .insert((primary.socket, primary.address), 100);
@@ -1371,7 +1370,7 @@ mod probe_tests {
         node.challenges.insert([2; 16], challenge(peer, alternate));
         node.challenges
             .insert([4; 16], challenge(other_peer, primary));
-        node.withdraw_endpoint(peer, primary, 1);
+        node.withdraw_endpoint(peer, primary);
         let neighbor = &node.transports.neighbors[&peer];
         assert!(!neighbor.probes.contains_key(&primary));
         assert_eq!(neighbor.probes[&alternate].rtt_us, Some(2_000));
@@ -1383,7 +1382,7 @@ mod probe_tests {
             Some(7_000)
         );
         node.challenges.insert([1; 16], challenge(peer, primary));
-        node.withdraw_endpoint(peer, primary, 1);
+        node.withdraw_endpoint(peer, primary);
         assert!(!node.challenges.contains_key(&[1; 16]));
         assert!(node.challenges.contains_key(&[2; 16]));
         assert!(node.challenges.contains_key(&[4; 16]));
@@ -1420,7 +1419,7 @@ mod probe_tests {
         node.transports.tcp.insert((tcp.socket, tcp.address), edge);
         node.observe_neighbor_probe(peer, tcp, true, Some(23_000));
         node.challenges.insert([3; 16], challenge(peer, tcp));
-        node.withdraw_endpoint(peer, tcp, 60_002);
+        node.withdraw_endpoint(peer, tcp);
         assert!(!node.challenges.contains_key(&[3; 16]));
         assert!(!node.transports.neighbors[&peer].probes.contains_key(&tcp));
         let (frames, _other) = crate::stream::lab_pair(0).unwrap();
@@ -1510,6 +1509,10 @@ mod probe_tests {
         let relay = &nodes[1];
         assert_eq!(relay.stats.rebind_commits, 1);
         assert_eq!(relay.endpoint(source, 1000, None).unwrap(), new.address);
+        assert_eq!(
+            relay.transports.neighbors[&source].live_endpoints(1000),
+            BTreeSet::from([new.address])
+        );
         assert!(
             !relay.transports.neighbors[&source]
                 .probes

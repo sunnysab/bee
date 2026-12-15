@@ -754,15 +754,10 @@ fn diagnostics(node: &Node, now: u64) -> Result<Value> {
         .iter()
         .map(|(peer, neighbor)| {
             let configured = neighbor.configured.iter().map(SocketAddr::to_string);
-            let live = neighbor
-                .endpoints
-                .iter()
-                .filter(|(_, until)| **until > now)
-                .map(|(address, _)| address.to_string());
             json!({
                 "peer": hex(peer),
                 "configured": configured.collect::<Vec<_>>(),
-                "live_endpoints": live.collect::<Vec<_>>(),
+                "live_endpoints": neighbor.live_endpoints(now),
                 "probes": neighbor.probes.iter().map(|(endpoint, metrics)| json!({
                     "address": endpoint.address,
                     "socket": endpoint.socket,

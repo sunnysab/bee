@@ -584,7 +584,7 @@ impl NeighborTransports {
                     mtus: BTreeMap::new(),
                     configured: BTreeSet::new(),
                     validated: BTreeMap::new(),
-                    endpoints: BTreeMap::new(),
+                    endpoints: BTreeSet::new(),
                     dynamic: true,
                     probes: BTreeMap::new(),
 
@@ -594,12 +594,12 @@ impl NeighborTransports {
             );
         }
         let neighbor = self.neighbors.get_mut(&peer).expect("reserved neighbor");
-        let known = neighbor.endpoints.contains_key(&address);
+        let known = neighbor.endpoints.contains(&address);
         if !known && neighbor.endpoints.len() >= REBIND_MAX_ENDPOINTS {
             return Err(Error::Invalid("REBIND_ENDPOINT_CAPACITY"));
         }
         if !known {
-            neighbor.endpoints.insert(address, 0);
+            neighbor.endpoints.insert(address);
         }
         Ok((created, known))
     }
@@ -616,7 +616,7 @@ impl NeighborTransports {
                 confirmed_udp: [false; 2],
                 mtus: BTreeMap::new(),
                 configured: addresses.iter().copied().collect(),
-                endpoints: addresses.into_iter().map(|a| (a, 0)).collect(),
+                endpoints: addresses.into_iter().collect(),
                 validated: BTreeMap::new(),
                 dynamic: false,
                 probes: BTreeMap::new(),
@@ -913,10 +913,9 @@ impl NeighborTransports {
             .neighbors
             .get_mut(&peer)
             .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        let deadline = n
-            .endpoints
-            .get_mut(&endpoint.address)
-            .ok_or(Error::Invalid("UNKNOWN_ENDPOINT"))?;
+        if !n.endpoints.contains(&endpoint.address) {
+            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+        }
         if n.validated.len() >= 4
             && !n
                 .validated
@@ -924,7 +923,6 @@ impl NeighborTransports {
         {
             return Err(Error::Invalid("TRANSPORT_RESOURCE_LIMITED"));
         }
-        *deadline = (*deadline).max(until);
         n.validated
             .insert((endpoint.socket, endpoint.address), until);
         Ok(())
@@ -935,7 +933,7 @@ impl NeighborTransports {
     pub(super) fn tuple_owner(&self, address: SocketAddr) -> Option<NodeId> {
         self.neighbors
             .iter()
-            .find(|(_, neighbor)| neighbor.endpoints.contains_key(&address))
+            .find(|(_, neighbor)| neighbor.endpoints.contains(&address))
             .map(|(id, _)| *id)
     }
 
@@ -951,8 +949,7 @@ impl NeighborTransports {
     /// candidate or placeholder is created.
     pub(super) fn endpoint_capacity(&self, peer: NodeId, address: SocketAddr) -> bool {
         self.neighbors.get(&peer).is_some_and(|neighbor| {
-            neighbor.endpoints.contains_key(&address)
-                || neighbor.endpoints.len() < REBIND_MAX_ENDPOINTS
+            neighbor.endpoints.contains(&address) || neighbor.endpoints.len() < REBIND_MAX_ENDPOINTS
         })
     }
 
@@ -963,13 +960,13 @@ impl NeighborTransports {
             .neighbors
             .get_mut(&peer)
             .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        if neighbor.endpoints.contains_key(&address) {
+        if neighbor.endpoints.contains(&address) {
             return Ok(());
         }
         if neighbor.endpoints.len() >= REBIND_MAX_ENDPOINTS {
             return Err(Error::Invalid("REBIND_ENDPOINT_CAPACITY"));
         }
-        neighbor.endpoints.insert(address, 0);
+        neighbor.endpoints.insert(address);
         Ok(())
     }
 
@@ -1416,7 +1413,7 @@ impl NeighborTransports {
         }
         // A published selection is only a send target while its verified pair is still live or a
         // candidate for the same tuple is still pending. Expired ports are dropped here, so churn
-        // cannot leave a zero-deadline destination; the Core generation watermark is untouched.
+        // cannot leave a unvalidated destination; the Core generation watermark is untouched.
         let live: BTreeSet<(NodeId, u32, SocketAddr)> = self
             .neighbors
             .iter()
@@ -1444,7 +1441,7 @@ impl NeighborTransports {
         for (target, neighbor) in &mut self.neighbors {
             // Keep the table bounded: configured addresses, live selections, this peer's pending
             // candidates and the tuple of its in-flight handshake only, so port churn cannot leave
-            // zero-deadline entries.
+            // unvalidated entries.
             let keep: BTreeSet<SocketAddr> = neighbor
                 .configured
                 .iter()
@@ -1465,9 +1462,7 @@ impl NeighborTransports {
                 .chain(pending.get(target).into_iter().flatten().copied())
                 .chain(attempted.get(target).into_iter().flatten().copied())
                 .collect();
-            neighbor
-                .endpoints
-                .retain(|address, _| keep.contains(address));
+            neighbor.endpoints.retain(|address| keep.contains(address));
         }
     }
     pub(super) fn rebind_observe_candidate(
@@ -1692,7 +1687,7 @@ impl NeighborTransports {
         let known = self
             .neighbors
             .iter()
-            .find(|(_, neighbor)| neighbor.endpoints.contains_key(&endpoint.address))
+            .find(|(_, neighbor)| neighbor.endpoints.contains(&endpoint.address))
             .map(|(id, _)| *id)
             .ok_or(Error::Invalid("COOKIE_REQUIRED"))?;
         let local = self
@@ -1806,8 +1801,7 @@ impl NeighborTransports {
         }
         let until = now.saturating_add(60_000);
         self.forget_udp_pmtu(|key| key.peer == challenge.peer && key.endpoint.socket == socket);
-        let previous = self
-            .rebind_selected
+        self.rebind_selected
             .insert((challenge.peer, challenge.socket), challenge.remote_addr);
         // Existence was checked before committing the seat; no fallible step follows commit.
         let neighbor = self
@@ -1816,21 +1810,10 @@ impl NeighborTransports {
             .expect("checked before commit");
         // Replace only this local socket's verified pair; the other family keeps its own.
         neighbor.validated.retain(|(index, _), _| *index != socket);
-        if let Some(old) = previous
-            && old != challenge.remote_addr
-        {
-            // The replaced tuple stops being a destination unless another socket still uses it.
-            let shared = self.rebind_selected.iter().any(|((peer, other), addr)| {
-                *peer == challenge.peer && *other != challenge.socket && *addr == old
-            });
-            if !shared && let Some(deadline) = neighbor.endpoints.get_mut(&old) {
-                *deadline = 0;
-            }
-        }
         neighbor
             .validated
             .insert((socket, challenge.remote_addr), until);
-        neighbor.endpoints.insert(challenge.remote_addr, until);
+        neighbor.endpoints.insert(challenge.remote_addr);
         // The cached challenge is spent; the descriptor itself may age out, and any repeat of
         // this ACK is already dead by generation comparison.
         self.rebind_probes.remove(&challenge.transport);

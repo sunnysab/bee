@@ -296,7 +296,6 @@ impl Node {
                             address,
                             tcp: true,
                         },
-                        now,
                     );
                 }
             }
@@ -363,7 +362,6 @@ impl Node {
                             address: key.1,
                             tcp: true,
                         },
-                        now,
                     );
                     if !self.live(now).contains(&owner) {
                         self.mark_down(owner, wall, now);
@@ -756,7 +754,7 @@ impl Node {
                 .collect();
             for (peer, endpoint, message) in failed {
                 self.pending.remove(&message);
-                self.withdraw_endpoint(peer, endpoint, now);
+                self.withdraw_endpoint(peer, endpoint);
                 if !self.live(now).contains(&peer) {
                     self.mark_down(peer, wall, now);
                 }
@@ -848,7 +846,7 @@ impl Node {
                     .any(|h| h.peer == **peer);
                 neighbor.dynamic
                     && !attempting
-                    && (neighbor.endpoints.values().all(|until| *until <= now)
+                    && (neighbor.validated.values().all(|until| *until <= now)
                         || (!self.session_engine.hop_preferred.contains_key(*peer)
                             && !self.session_engine.preferred.contains_key(*peer)))
             })

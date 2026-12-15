@@ -1359,9 +1359,9 @@ fn path_ready_requires_the_actual_discovery_udp_arrival() -> Result<()> {
         let alternate4 = SocketAddr::from(([127, 0, 0, 2], b_addr.port()));
         let alternate6 = SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], b_addr.port()));
         let neighbor = nodes[0].transports.neighbors.get_mut(&b_id).unwrap();
-        neighbor.endpoints.insert(alternate4, 60_000);
+        neighbor.endpoints.insert(alternate4);
         neighbor.validated.insert((0, alternate4), 60_000);
-        neighbor.endpoints.insert(alternate6, 60_000);
+        neighbor.endpoints.insert(alternate6);
         neighbor.validated.insert((1, alternate6), 60_000);
 
         let path = nodes[0].install(vec![a_id, b_id], 60, WALL, 0)?;

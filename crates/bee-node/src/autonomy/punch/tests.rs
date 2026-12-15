@@ -172,7 +172,7 @@ fn verified_relay_request_outlives_one_rate_limited_egress_attempt() {
             let remote = "192.0.2.4:49000".parse().unwrap();
             let neighbor = home.transports.neighbors.get_mut(&recipient).unwrap();
             neighbor.configured = BTreeSet::from([remote]);
-            neighbor.endpoints = BTreeMap::from([(remote, now + 5000)]);
+            neighbor.endpoints = BTreeSet::from([remote]);
             neighbor.validated = BTreeMap::from([((0, remote), now + 5000)]);
             let local = "192.0.2.1:49001".parse().unwrap();
             let socket = socket_test::identity(home.transports.sockets[0].as_raw_fd());
@@ -1619,7 +1619,7 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
             .any(|handshake| handshake.peer == peer)
     );
     assert!(node.transports.neighbors.get(&peer).is_none_or(|neighbor| {
-        !neighbor.endpoints.contains_key(&excluded)
+        !neighbor.endpoints.contains(&excluded)
             && !neighbor
                 .validated
                 .keys()
@@ -2128,7 +2128,7 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     neighbor
         .validated
         .insert((endpoint.socket, endpoint.address), now + 30_000);
-    neighbor.endpoints.insert(endpoint.address, now + 30_000);
+    neighbor.endpoints.insert(endpoint.address);
     node.enrollment
         .as_mut()
         .unwrap()

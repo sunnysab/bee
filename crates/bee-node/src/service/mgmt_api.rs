@@ -4021,7 +4021,7 @@ fn neighbor_values(node: &Node, wall: u64, now: u64) -> Vec<Value> {
         let mut endpoints = BTreeSet::new();
         if let Some(neighbor) = node.transports.neighbors.get(peer) {
             endpoints.extend(neighbor.configured.iter().copied());
-            endpoints.extend(neighbor.endpoints.iter().filter(|(_,until)| **until > now).map(|(address,_)| *address));
+            endpoints.extend(neighbor.live_endpoints(now));
         }
         json!({"node":hex(peer),"alias":Value::Null,"node_ipv4":node.business_ip(*peer,false,wall),"node_ipv6":node.business_ip(*peer,true,wall),
             "endpoints":endpoints,"neighbor":node.neighbor_epoch(*peer).is_some(),"active_paths":active})

@@ -387,16 +387,16 @@ fn rb05_timeout_preserves_old_path() {
             nodes[1].endpoint(source, AFTER, None)? == old_address,
             "OLD_TUPLE_NOT_SELECTED_AFTER_EXPIRY",
         )?;
-        // The churned tuple leaves no zero-deadline entry behind, and the original tuple keeps a
+        // The churned tuple leaves no unvalidated entry behind, and the original tuple keeps a
         // live deadline, so the old endpoint is still a usable receive tuple.
         ensure(
             !nodes[1].transports.neighbors[&source]
                 .endpoints
-                .contains_key(&new_address),
+                .contains(&new_address),
             "CHURNED_ENDPOINT_RETAINED",
         )?;
         ensure(
-            nodes[1].transports.neighbors[&source].endpoints[&old_address] > AFTER,
+            nodes[1].transports.neighbors[&source].validated[&(0, old_address)] > AFTER,
             "OLD_ENDPOINT_DEADLINE_ALREADY_PASSED",
         )?;
 

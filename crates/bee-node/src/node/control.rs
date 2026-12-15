@@ -286,7 +286,7 @@ impl Node {
                     if entry.transport != 1
                         || !self.transports.neighbors[&ingress]
                             .endpoints
-                            .contains_key(&candidate)
+                            .contains(&candidate)
                     {
                         return Err(Error::Invalid("BAD_CANDIDATE"));
                     }

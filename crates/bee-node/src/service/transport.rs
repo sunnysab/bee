@@ -1777,7 +1777,6 @@ mod tests {
         );
         let neighbor = nodes[0].transports.neighbors.get_mut(&peer).unwrap();
         neighbor.validated.clear();
-        neighbor.endpoints.values_mut().for_each(|until| *until = 0);
         assert!(nodes[0].links(0).is_empty());
         // A still-READY path is an independent veto until local path maintenance retires it.
         assert!(!replaceable(&nodes[0], peer, 0));

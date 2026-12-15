@@ -215,7 +215,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     if let Some(neighbor) = nodes[0].transports.neighbors.get(&seed) {
         assert!(neighbor.configured.is_empty() && neighbor.validated.is_empty());
         assert!(neighbor.endpoints.len() <= REBIND_MAX_ENDPOINTS);
-        assert!(!neighbor.endpoints.contains_key(&SocketAddr::V4(own)));
+        assert!(!neighbor.endpoints.contains(&SocketAddr::V4(own)));
     }
     assert!(nodes[0].neighbor_epoch(seed).is_none());
     assert!(nodes[0].session_epoch(seed).is_none());

@@ -1945,7 +1945,7 @@ fn separate_tuple_bindings_keep_their_own_capabilities() {
     assert_eq!(nodes[0].local_pmtu_capability(key4), Some(1400));
     assert_eq!(nodes[0].local_pmtu_capability(key6), Some(1500));
 
-    nodes[0].withdraw_endpoint(peer, ipv4, 1);
+    nodes[0].withdraw_endpoint(peer, ipv4);
     assert_eq!(nodes[0].pmtu_capability(key4), None);
     assert_eq!(nodes[0].local_pmtu_capability(key4), None);
     assert_eq!(nodes[0].pmtu_capability(key6), Some(1450));

@@ -234,7 +234,7 @@ impl Node {
             .neighbors
             .get_mut(&next)
             .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        if !peer.endpoints.contains_key(&address) {
+        if !peer.endpoints.contains(&address) {
             return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
         }
         if kind != FrameKind::Data

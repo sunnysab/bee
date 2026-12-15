@@ -616,7 +616,7 @@ impl Node {
                         .transports
                         .neighbors
                         .values()
-                        .any(|n| n.endpoints.contains_key(&address))
+                        .any(|n| n.endpoints.contains(&address))
                 {
                     return Err(Error::Invalid("PEERING_ENDPOINT_COLLISION"));
                 }
@@ -1123,7 +1123,7 @@ impl Node {
                 .transports
                 .neighbors
                 .values()
-                .any(|n| n.endpoints.contains_key(&address))
+                .any(|n| n.endpoints.contains(&address))
             || self
                 .peering
                 .dynamic_endpoints()

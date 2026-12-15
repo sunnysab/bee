@@ -374,7 +374,7 @@ fn one_counter_is_delivered_at_most_once_per_thread_and_datagram() {
     // Ingress is the sender's tuple, not the destination we later transmit to.
     let source_address = nodes[0].addresses().unwrap()[0];
     assert!(
-        nodes[1].transports.neighbors[&source].endpoints[&source_address] > 0,
+        nodes[1].transports.neighbors[&source].validated[&(0, source_address)] > 0,
         "the ingress tuple must be validated"
     );
     let shared = Arc::new(Mutex::new(nodes));

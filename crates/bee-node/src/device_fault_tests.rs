@@ -120,7 +120,7 @@ fn synthetic<T>(
             if let Some(neighbor) = node.transports.neighbors.get_mut(&peer) {
                 let until = *neighbor.validated.values().max().expect("real READY tuple");
                 neighbor.configured = BTreeSet::from([remote]);
-                neighbor.endpoints = BTreeMap::from([(remote, until)]);
+                neighbor.endpoints = BTreeSet::from([remote]);
                 neighbor.validated = BTreeMap::from([((0, remote), until)]);
                 neighbor.mtus.clear();
             }

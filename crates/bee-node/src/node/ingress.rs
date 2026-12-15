@@ -9,10 +9,7 @@ use bee_core::{
     transport::TransportKind,
 };
 use bee_wire::{FrameKind, classify};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
-};
+use std::{collections::BTreeSet, net::SocketAddr};
 
 pub(super) struct AdmittedControl<'a> {
     envelope: &'a Envelope,
@@ -848,7 +845,7 @@ impl Node {
                 let previous_route = self.path_runtime.routes.get(&peer).copied();
                 let mut reserved_tuple = false;
                 // Only a locally configured tuple may be validated by Cookie+Noise: a rebind
-                // candidate lives in `endpoints` with a zero deadline, so reading that table here
+                // candidate lives in `endpoints` without validation, so reading that table here
                 // would let it skip the PathChallenge and become a verified transport. A discovered
                 // placeholder owns neither table, so this chain installs its first transport
                 // instead of replacing one.
@@ -900,7 +897,7 @@ impl Node {
                             .get_mut(&peer)
                             .expect("known peer");
                         n.configured.insert(address);
-                        n.endpoints.insert(address, 0);
+                        n.endpoints.insert(address);
                     } else {
                         self.mark_down(peer, wall, now);
                         let n = self
@@ -909,7 +906,7 @@ impl Node {
                             .get_mut(&peer)
                             .expect("known peer");
                         n.configured = BTreeSet::from([address]);
-                        n.endpoints = BTreeMap::from([(address, 0)]);
+                        n.endpoints = BTreeSet::from([address]);
                     }
                 }
                 if dynamic {
