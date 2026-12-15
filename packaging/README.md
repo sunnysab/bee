@@ -69,6 +69,8 @@ Debian 的 DKMS 包在配置时调用 `/usr/lib/dkms/common.postinst` 注册并�
 - **DKMS** 是否在客体编译时签名取决于客体的 DKMS 配置。安装前按客体 DKMS 版本核对 `/etc/dkms/framework.conf` 中的 `mok_signing_key`、`mok_certificate` 和 `sign_file`，确保已有配对材料及目标内核的签名工具可用。部分版本在材料缺失时自动生成密钥，未确认配置时不要安装或重建。源码包不接受预编译签名参数。
 - **证书信任**取决于客体内核。Debian 使用 shim 时，可用已有的 `mokutil --sb-state` 查看固件状态，用 `mokutil --test-key` 加 DER 公钥证书路径检查 MOK 登记。还须确认内核将该证书用于模块验签。Arch 直接通过 UEFI 启动时，不能假定固件信任的启动镜像证书可用于模块验签，应核实目标内核内置信任的证书或发行版支持的导入机制。包不会登记证书或更改启动策略。
 
+如果启动镜像已通过 Secure Boot，而 `modprobe` 仍报告 `Key was rejected by service`，先在客体内检查 `modinfo -F signer bee_dco` 和 `cat /sys/module/module/parameters/sig_enforce`。后者为 `Y` 表示内核要求模块签名，其他安全策略也可能要求签名。安装了 `keyutils` 且有查看权限时，可以用 `keyctl list %:.platform` 和 `keyctl list %:.machine` 核对公钥所在的密钥环。仅出现在 `.platform` 的证书不能证明已获得模块签名信任。若目标内核不接受该证书，使用用户态后端，或按发行版支持的方法建立模块信任后再验证。普通用户态成员无需模块签名。
+
 ### 客体内安装与启停
 
 在客体内以 root 操作。安装前备齐本地依赖，DKMS 还需要与目标内核匹配的头文件（如 Arch 的 `linux-headers`、Debian 的 `linux-headers-$(uname -r)`）和上述 Rust 编译环境。先确认内核满足[编译要求](../kernel-dco/README.md#编译)。将 `pkg` 设为客体内单个本地包的绝对路径，预编译包须匹配 `uname -r`。按发行版选择一条命令。
