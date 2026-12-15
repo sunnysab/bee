@@ -6,6 +6,22 @@
 
 `show` 的 `neighbor probe` 和 `stats --json` 的 `members_detail[].neighbor_probes` 按邻居端点、socket 和传输类型报告已有健康探测。`rtt_us` 是未重传的应用探测 RTT 的 7/8 EWMA，单调时钟以毫秒采样并换算为微秒；`loss_ppm` 是已完成探测周期中的超时比例，重传后收到确认仍算成功。它们不代表 DATA 包丢失率或多跳路径端到端质量；路径级 `paths[].rtt_us` 和 `paths[].loss_ppm` 没有端到端探测样本时保持 `null`。每个邻居最多保留 128 个端点的统计；邻居移除或进程重启后，其统计随之清除。
 
+## 跨网 TCP 重传排查
+
+在两端业务主机上安装 iperf3，确认 Bee 规则允许发起方访问目标 TCP 端口。下面以 Linux 单流为例，`SRC` 和 `DST` 分别是发起方和接收方的 Bee 地址，`PORT` 是获准的空闲端口。每次对照都要先在接收方启动一次性监听，再在发起方运行一条客户端命令。
+
+```bash
+# 接收方
+timeout 30s iperf3 -s -1 -B "$DST" -p "$PORT"
+
+# 发起方，按固定字节数核对交付
+timeout 25s iperf3 -c "$DST" -B "$SRC" -p "$PORT" -n 20M -J
+```
+
+核对 JSON 中的 `end.sum_sent.bytes`、`end.sum_received.bytes` 和 `end.sum_sent.retransmits`。定时测试结束时仍可能有数据在途。若拒绝计数只在结束时突增，改用固定字节数复核。要对照突发流量的影响，可在客户端加 `--fq-rate 38M`，将示例值换成待测方向的可持续速率。该参数只对本次连接生效。反向测试加 `-R`，仍由原发起方建连。
+
+在流量开始前、传输中和结束后，对照两个网关同一映射的 `member status --json` 中的 `peering.mappings[].traffic` 和 `member stats --json` 中的 `mesh.drop_reasons`。若发送端出口已发出而接收端入口计数偏少，先检查两处观测点之间的链路和队列。若入口收齐而 `rx_frames` 偏少，检查 UDP 接收队列和帧校验。若 `rx_frames` 正常，再查重组、转发规则、成员路径和目标 TUN。对照时须排除并发业务、采样时差和采集器丢包。防火墙判断发生在接收帧计数之后，`PEERING_FIREWALL_DENIED` 是进程累计值，不能直接归到某条 TCP 连接。
+
 ## 时钟与证书
 
 两端 wall clock 需在约 1 秒内同步。每次握手签发从当前时间减 1 秒到加 7200 秒的绑定证书，过早或过期拒绝；运行中不要手工改表。票据与策略同样按墙钟过期；持久拒绝不能靠调回时钟清除，票据需按正常流程更高 revision 更新。
