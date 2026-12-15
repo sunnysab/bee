@@ -2,7 +2,7 @@
 mod flow;
 mod forwarding;
 use self::forwarding::{ForwardTo, Forwarding, LocalIngress};
-use crate::{Node, tun::Tun};
+use crate::{Node, Received, tun::Tun};
 use bee_core::{EpochId, Error, NodeId, Result};
 use bee_path::manager::{AggregatePacing, FlowKey};
 #[cfg(not(feature = "fuzzing"))]
@@ -427,6 +427,29 @@ struct HostIo {
     write_blocked: bool,
 }
 
+enum WaitingSource {
+    Tun(Vec<u8>),
+    Peering(Box<Received>),
+}
+
+impl WaitingSource {
+    fn packet(&mut self) -> &mut Vec<u8> {
+        match self {
+            Self::Tun(packet) => packet,
+            Self::Peering(received) => &mut received.packet,
+        }
+    }
+}
+
+struct Waiting {
+    deadline: u64,
+    peer: NodeId,
+    epoch: Option<EpochId>,
+    flow: FlowKey,
+    routing: u64,
+    source: WaitingSource,
+}
+
 #[derive(Default)]
 pub struct Bridge {
     host: Option<HostIo>,
@@ -435,7 +458,7 @@ pub struct Bridge {
     first_peering_tx: bool,
     first_peering_rx: bool,
     queue: SendQueue,
-    waiting: Vec<(u64, Queued)>,
+    waiting: VecDeque<Waiting>,
     waiting_bytes: usize,
     forwarding: Forwarding,
     pub stats: Stats,
@@ -910,8 +933,8 @@ impl Bridge {
             if self.host.is_some() {
                 self.reading = true;
                 self.flush(node, &addresses, &local, now);
-                self.flush_waiting(node, &addresses, &local, now);
             }
+            self.flush_waiting(node, &addresses, &local, (wall, now));
             // 写入 TUN 时内核可能立即回包；同一批次读出，避免再走一轮协议维护。
             self.deliver_member(node, &local, &addresses, wall, now);
             if self.host.is_some() {
@@ -951,50 +974,103 @@ impl Bridge {
         Ok(())
     }
 
+    fn wait_for_path(
+        &mut self,
+        node: &mut Node,
+        peer: NodeId,
+        flow: FlowKey,
+        mut source: WaitingSource,
+        now: u64,
+    ) -> Result<()> {
+        node.check_management_access(peer, true, Some(now))?;
+        let packet = source.packet();
+        node.check_packet_acl(peer, true, packet, Some(now))?;
+        packet.shrink_to_fit();
+        let bytes = self.waiting_bytes + packet.capacity();
+        if self.waiting.len() >= MAX_WAITING_PACKETS || bytes > MAX_WAITING_BYTES {
+            return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
+        }
+        self.waiting.push_back(Waiting {
+            deadline: now.saturating_add(PATH_WAIT_MS),
+            peer,
+            epoch: node.session_epoch(peer),
+            flow,
+            routing: node.routing_version(),
+            source,
+        });
+        self.waiting_bytes = bytes;
+        self.sync_queue_stats();
+        Ok(())
+    }
+
     fn flush_waiting(
         &mut self,
         node: &mut Node,
         addresses: &BTreeMap<IpAddr, NodeId>,
         local: &[IpAddr],
-        now: u64,
+        clock @ (_, now): (u64, u64),
     ) {
         if self.waiting.is_empty() {
             return;
         }
-        self.waiting_bytes = 0;
-        self.waiting.retain_mut(|(deadline, queued)| {
+        for _ in 0..self.waiting.len() {
+            let mut queued = self
+                .waiting
+                .pop_front()
+                .expect("bounded by initial queue length");
             let peer = queued.peer;
             let flow = queued.flow;
             let epoch = node.session_epoch(peer);
-            if now >= *deadline
+            let capacity = queued.source.packet().capacity();
+            let target_matches = match &queued.source {
+                WaitingSource::Tun(_) => {
+                    local.contains(&flow.source)
+                        && routed_peer(node, addresses, flow.destination) == Some(peer)
+                        && (addresses.get(&flow.destination) == Some(&peer)
+                            || node.peering_member_authorizes_remote(
+                                peer,
+                                flow.source,
+                                flow.destination,
+                                now,
+                            ) == Some(true))
+                }
+                WaitingSource::Peering(_) => addresses.get(&flow.destination) == Some(&peer),
+            };
+            if now >= queued.deadline
                 || queued.routing != node.routing_version()
                 || queued.epoch.is_some() && queued.epoch != epoch
-                || !local.contains(&flow.source)
-                || addresses.get(&flow.destination) != Some(&peer)
-                || routed_peer(node, addresses, flow.destination) != Some(peer)
+                || !target_matches
                 || !node.mesh_target_registered(peer)
                 || node.is_aggregate_flow(flow)
-                || node
-                    .access_gate
-                    .check_management_access(node.id(), peer, true, Some(now))
-                    .is_err()
+                || node.check_management_access(peer, true, Some(now)).is_err()
             {
                 self.stats.dropped += 1;
-                return false;
+                self.waiting_bytes -= capacity;
+                continue;
             }
             queued.epoch = epoch;
-            if epoch.is_none() || !node.mesh_path_ready(peer, now) {
-                self.waiting_bytes += queued.packet.capacity();
-                return true;
+            if !node.mesh_path_ready(peer, now) {
+                self.waiting.push_back(queued);
+                continue;
             }
-            // 只有路径就绪前可以等待。进入发送流程后，任何错误都不能重发。
-            let result = node.send_mesh(peer, flow, &queued.packet, 8, now);
-            if result.is_ok() {
-                node.routing_note_egress(peer, flow.source, flow.destination, now);
+            self.waiting_bytes -= capacity;
+            match queued.source {
+                WaitingSource::Tun(packet) => {
+                    let result = node.send_mesh(peer, flow, &packet, 8, now);
+                    if result.is_ok() && node.peering_import(flow.destination).is_none() {
+                        node.routing_note_egress(peer, flow.source, flow.destination, now);
+                    }
+                    Self::note_member_send(&mut self.stats, node, result);
+                }
+                WaitingSource::Peering(received) => {
+                    // 原始报文重新校验会话、地址和当前防火墙规则，成功发送后才登记连接。
+                    if let Err(error) = self.remote_peering(node, *received, addresses, clock) {
+                        self.stats.dropped += 1;
+                        node.record_drop(error);
+                    }
+                }
             }
-            Self::note_member_send(&mut self.stats, node, result);
-            false
-        });
+        }
         self.sync_queue_stats();
     }
 
@@ -1055,34 +1131,21 @@ impl Bridge {
             node.connect_mesh(peer)?;
             let aggregate = node.is_aggregate_flow(flow);
             if !aggregate
-                && addresses.get(&flow.destination) == Some(&peer)
                 && local.contains(&flow.source)
                 && !node.mesh_path_ready(peer, now)
+                && (addresses.get(&flow.destination) == Some(&peer)
+                    || node.peering_member_authorizes_remote(
+                        peer,
+                        flow.source,
+                        flow.destination,
+                        now,
+                    ) == Some(true))
             {
                 if let Err(error) =
-                    node.access_gate
-                        .check_management_access(node.id(), peer, true, Some(now))
+                    self.wait_for_path(node, peer, flow, WaitingSource::Tun(packet), now)
                 {
                     self.stats.dropped += 1;
                     node.record_drop(error);
-                    continue;
-                }
-                let queued = Queued::new(
-                    peer,
-                    flow,
-                    node.session_epoch(peer),
-                    node.routing_version(),
-                    packet,
-                );
-                let bytes = self.waiting_bytes + queued.packet.capacity();
-                if self.waiting.len() < MAX_WAITING_PACKETS && bytes <= MAX_WAITING_BYTES {
-                    self.waiting
-                        .push((now.saturating_add(PATH_WAIT_MS), queued));
-                    self.waiting_bytes = bytes;
-                    self.sync_queue_stats();
-                } else {
-                    self.stats.dropped += 1;
-                    node.record_drop(Error::Invalid("PATH_RESOURCE_LIMITED"));
                 }
                 continue;
             }

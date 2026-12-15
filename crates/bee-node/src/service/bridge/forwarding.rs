@@ -323,6 +323,16 @@ impl Bridge {
         match egress {
             ForwardTo::Tun => write_tun(self.host.as_mut(), &received.packet)?,
             ForwardTo::Member(peer) => {
+                if !node.is_aggregate_flow(flow) && !node.mesh_path_ready(peer, now) {
+                    node.connect_mesh(peer)?;
+                    return self.wait_for_path(
+                        node,
+                        peer,
+                        flow,
+                        super::WaitingSource::Peering(Box::new(received)),
+                        now,
+                    );
+                }
                 if !hop::decrement(&mut received.packet)? {
                     if quoted.is_none() {
                         Self::return_time_exceeded(
