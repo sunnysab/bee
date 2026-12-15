@@ -75,19 +75,18 @@ fn redeem_writes_permanent_ticket_config_and_owner_bound_governance() {
     let output = bee_command()
         .args(["member", "join", "--package"])
         .arg(&fixture.package)
+        .args(["--local-socket", "--bootstrap"])
+        .arg(&peer)
         .args([
+            "127.0.0.1:51821",
             "--bind",
             "127.0.0.1:51820",
-            "--bind",
-            "[::1]:51820",
             "--bootstrap",
         ])
-        .arg(&peer)
-        .args(["127.0.0.1:51821", "--bootstrap"])
         .arg(&other)
         .args(["127.0.0.1:51822", "--bootstrap"])
         .arg(&peer)
-        .args(["[::1]:51821", "--local-socket"])
+        .args(["[::1]:51821", "--bind", "[::1]:51820"])
         .arg(&fixture.device)
         .output()
         .unwrap();

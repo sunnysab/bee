@@ -39,7 +39,7 @@ bee identity show /absolute/device/identity
 
 ### Linux 双栈与多个引导节点
 
-使用离线成员包时，可在入网命令中直接写入监听和引导设置。先列出所有 `--bind`，再列出 `--bootstrap`。下面的示例假设设备已生成身份，使用文档示例地址，部署时换成本机地址和可信对端地址。
+使用离线成员包时，可在入网命令中直接写入监听和引导设置。`--package DIR` 和末尾设备目录之间的选项顺序不限。可交替指定 `--bind` 和 `--bootstrap`，`--local-socket` 和 `--config-output` 各限一次。下面的示例假设设备已生成身份，使用文档示例地址，部署时换成本机地址和可信对端地址。
 
 ```bash
 bee member join --package /absolute/member-package \
