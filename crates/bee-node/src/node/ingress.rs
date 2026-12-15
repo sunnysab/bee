@@ -62,6 +62,10 @@ impl Node {
         now: u64,
         context: (bool, Option<TransportKind>),
     ) -> Result<()> {
+        // 非批量入口也必须在 DATA 分流前回收已退役的标签和分片。
+        if !self.peering.dynamic_links.is_empty() && classify(bytes) == FrameKind::Data {
+            self.reap_dynamic_peering_sessions(wall, now);
+        }
         self.datagram_checked(
             socket_index,
             address,

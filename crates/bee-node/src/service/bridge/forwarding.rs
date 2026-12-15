@@ -257,7 +257,7 @@ impl Bridge {
             }
             SessionScope::Dynamic(link) => {
                 let ingress = node.dynamic_ingress_session(link, received.epoch, clock)?;
-                (link.context()?, ingress.forwarding, Some(ingress.grant))
+                (ingress.context, ingress.forwarding, Some(ingress.grant))
             }
             SessionScope::Member(_) => return Err(Error::Invalid("PEERING_WRONG_SCOPE")),
         };

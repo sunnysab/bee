@@ -441,6 +441,10 @@ impl Node {
                     }
                 };
                 remaining -= count;
+                // 同批数据报使用同一对时钟。统一回收到期会话，逐包校验当前授权与标签。
+                if !self.peering.dynamic_links.is_empty() {
+                    self.reap_dynamic_peering_sessions(wall, now);
+                }
                 // 跨网、控制和中继帧不占计算线程。只按可预检的成员帧数和字节数分派任务。
                 let mut prepared = [false; Self::UDP_RECEIVE_BATCH];
                 let mut bytes = 0;

@@ -1348,21 +1348,19 @@ impl Node {
             }
             return Some(result);
         }
-        if *kind == FrameKind::Data {
-            self.reap_dynamic_peering_sessions(wall, now);
-            if let Ok((_, label)) = bee_wire::hop_fields(bytes)
-                && let Ok(binding) = self.path_runtime.paths.labels.get(label)
-                && let SessionScope::Dynamic(link) = binding.scope
-            {
-                return Some(self.dynamic_peering_data(
-                    link,
-                    label,
-                    arrival,
-                    local,
-                    bytes,
-                    (wall, now),
-                ));
-            }
+        if *kind == FrameKind::Data
+            && let Ok((_, label)) = bee_wire::hop_fields(bytes)
+            && let Ok(binding) = self.path_runtime.paths.labels.get(label)
+            && let SessionScope::Dynamic(link) = binding.scope
+        {
+            return Some(self.dynamic_peering_data(
+                link,
+                label,
+                arrival,
+                local,
+                bytes,
+                (wall, now),
+            ));
         }
         if self.peering.peers.is_empty() {
             return None;

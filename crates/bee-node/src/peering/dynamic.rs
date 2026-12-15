@@ -207,6 +207,7 @@ struct RetiringChannel {
 
 #[cfg(target_os = "linux")]
 pub(crate) struct DynamicIngress<'a> {
+    pub(crate) context: PeerContextId,
     pub(crate) grant: &'a MemberGrant,
     pub(crate) forwarding: super::ForwardingSession,
 }
@@ -1509,13 +1510,8 @@ impl Node {
                 .is_ok()
             && self
                 .transports
-                .sockets
-                .get(entry.endpoint.socket)
-                .is_some_and(|socket| {
-                    socket
-                        .local_addr()
-                        .is_ok_and(|local| local.is_ipv6() == entry.endpoint.address.is_ipv6())
-                })
+                .udp_local(entry.endpoint.socket)
+                .is_ok_and(|local| local.is_ipv6() == entry.endpoint.address.is_ipv6())
             && self
                 .native_io
                 .transport_policy()
@@ -2219,10 +2215,12 @@ impl Node {
         link: PeerLinkId,
         data_epoch: EpochId,
         (wall, now): (u64, u64),
-    ) -> Result<&DynamicPeeringEntry> {
-        self.peering
+    ) -> Result<(PeerContextId, &DynamicPeeringEntry)> {
+        let context = link.context()?;
+        let entry = self
+            .peering
             .dynamic_links
-            .get(&link.context()?.bytes())
+            .get(&context.bytes())
             .filter(|registered| registered.id == link)
             .and_then(|registered| {
                 let old = registered
@@ -2237,7 +2235,8 @@ impl Node {
                     .find(|entry| entry.session.data.epoch == data_epoch)
             })
             .filter(|entry| self.live_dynamic_forwarding(entry, wall, now))
-            .ok_or(Error::Invalid("PEERING_WRONG_ORIGIN"))
+            .ok_or(Error::Invalid("PEERING_WRONG_ORIGIN"))?;
+        Ok((context, entry))
     }
 
     #[cfg(target_os = "linux")]
@@ -2247,11 +2246,12 @@ impl Node {
         data_epoch: EpochId,
         clock: (u64, u64),
     ) -> Result<DynamicIngress<'_>> {
-        if self.peering.peers.contains_key(&link.context()?.bytes()) {
+        let (context, entry) = self.dynamic_ingress_channel(link, data_epoch, clock)?;
+        if self.peering.peers.contains_key(&context.bytes()) {
             return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
         }
-        let entry = self.dynamic_ingress_channel(link, data_epoch, clock)?;
         Ok(DynamicIngress {
+            context,
             grant: &entry.session.grant,
             forwarding: entry.forwarding(),
         })
