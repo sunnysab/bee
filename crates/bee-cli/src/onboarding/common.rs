@@ -128,6 +128,42 @@ pub(crate) fn bind_entry(
     Ok(BindEntry::Interface(text))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) const MAX_BIND: usize = 4;
+#[cfg(target_os = "linux")]
+pub(crate) const MAX_ENDPOINTS: usize = 4;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_addresses<'a>(
+    values: impl ExactSizeIterator<Item = &'a str>,
+    loopback_only: bool,
+) -> std::result::Result<Vec<String>, usize> {
+    if !(1..=MAX_BIND).contains(&values.len()) {
+        return Err(0);
+    }
+    let mut entries = Vec::with_capacity(values.len());
+    for (index, text) in values.enumerate() {
+        if loopback_only && matches!(bind_entry(text, false), Ok(BindEntry::Interface(_))) {
+            eprintln!(
+                "loopback scope only accepts loopback addresses; interface form is unavailable"
+            );
+            return Err(index);
+        }
+        let entry = bind_entry(text, loopback_only).map_err(|()| index)?;
+        if entries.contains(&entry) {
+            return Err(index);
+        }
+        entries.push(entry);
+    }
+    Ok(entries
+        .into_iter()
+        .map(|entry| match entry {
+            BindEntry::Address(address) => address.to_string(),
+            BindEntry::Interface(text) => text.to_owned(),
+        })
+        .collect())
+}
+
 /// 检查并规范化调用方给出的目录：必须是当前 euid 所有的 0700 普通目录，不是符号链接。
 pub(crate) fn checked_directory(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {

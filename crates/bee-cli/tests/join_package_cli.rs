@@ -71,12 +71,23 @@ impl Fixture {
 fn redeem_writes_permanent_ticket_config_and_owner_bound_governance() {
     let fixture = Fixture::new();
     let peer = fixture.root.path().join("peer.tckt");
+    let other = fixture.root.path().join("other.tckt");
     let output = bee_command()
         .args(["member", "join", "--package"])
         .arg(&fixture.package)
-        .args(["--bind", "127.0.0.1:51820", "--bootstrap"])
+        .args([
+            "--bind",
+            "127.0.0.1:51820",
+            "--bind",
+            "[::1]:51820",
+            "--bootstrap",
+        ])
         .arg(&peer)
-        .args(["127.0.0.1:51821", "--local-socket"])
+        .args(["127.0.0.1:51821", "--bootstrap"])
+        .arg(&other)
+        .args(["127.0.0.1:51822", "--bootstrap"])
+        .arg(&peer)
+        .args(["[::1]:51821", "--local-socket"])
         .arg(&fixture.device)
         .output()
         .unwrap();
@@ -98,9 +109,13 @@ fn redeem_writes_permanent_ticket_config_and_owner_bound_governance() {
         doc["control_socket"].as_str(),
         fixture.device.join("member.sock").to_str()
     );
+    assert_eq!(doc["bind"][1].as_str(), Some("[::1]:51820"));
+    assert_eq!(doc["bootstraps"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["bootstraps"][1]["ticket_file"].as_str(), other.to_str());
     let bootstrap = &doc["bootstraps"][0];
     assert_eq!(bootstrap["ticket_file"].as_str(), peer.to_str());
     assert_eq!(bootstrap["endpoints"][0].as_str(), Some("127.0.0.1:51821"));
+    assert_eq!(bootstrap["endpoints"][1].as_str(), Some("[::1]:51821"));
     let state = fs::read(fixture.device.join("state/management.state")).unwrap();
     assert_eq!(&state[..4], b"GOVS");
     assert!(fixture.device.join("state/management.state.ipam").is_file());

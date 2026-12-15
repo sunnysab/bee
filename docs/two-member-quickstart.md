@@ -7,7 +7,7 @@
 从仓库根目录执行。示例材料含管理员私钥、成员私钥和永久证书，须按长期凭据保护，不能用于生产。
 
 ```bash
-set -eu
+set -euo pipefail
 cargo build -p bee-cli --locked
 export BEE="$PWD/target/debug/bee"
 mkdir -p .tmp
@@ -21,29 +21,19 @@ B_PUBLIC=$("$BEE" identity show "$LAB/b/identity" | python3 -c 'import json,sys;
 "$BEE" network member add --network "$LAB/net" --public "$A_PUBLIC" --out "$LAB/pkg-a"
 "$BEE" network member add --network "$LAB/net" --public "$B_PUBLIC" --out "$LAB/pkg-b"
 "$BEE" network member refresh --network "$LAB/net" --public "$A_PUBLIC" --out "$LAB/pkg-a2"
-"$BEE" member join --package "$LAB/pkg-a2" "$LAB/a"
-"$BEE" member join --package "$LAB/pkg-b" "$LAB/b"
+"$BEE" member join --package "$LAB/pkg-a2" --bind 127.0.0.1:51820 \
+  --bootstrap "$LAB/b/member.tckt" 127.0.0.1:51821 --local-socket "$LAB/a"
+"$BEE" member join --package "$LAB/pkg-b" --bind 127.0.0.1:51821 \
+  --bootstrap "$LAB/a/member.tckt" 127.0.0.1:51820 --local-socket "$LAB/b"
 ```
 
-先添加的 A 需要在 B 加入后刷新成员包，才能取得包含 B 的治理状态。`refresh` 的输出目录必须不存在。
+A 的包需要在 B 加入后刷新，才能取得包含 B 的治理状态。`refresh` 的输出目录必须不存在。入网时写入对方票据路径，两台设备都完成入网后再启动，服务会读取并校验票据。
 
-## 配置并启动
+## 启动
 
-两个成员使用各自的监听端口和控制 socket，并以对方票据及 endpoint 配置 bootstrap。以下脚本编辑刚生成的配置：
+`--local-socket` 把控制套接字放在各自的设备目录中。同一主机上的成员还要使用不同的监听端口。
 
 ```bash
-python3 - <<'PY'
-import os
-from pathlib import Path
-p = Path(os.environ['LAB'])
-for local, remote, port, peer_port in [('a', 'b', 51820, 51821), ('b', 'a', 51821, 51820)]:
-    f = p / local / 'member.toml'
-    text = f.read_text()
-    text = text.replace('bind = ["eth0:51820"] # Replace with this device\'s interface and port.', f'bind = ["127.0.0.1:{port}"]')
-    text = text.replace('control_socket = "/run/bee/home/member.sock"', f'control_socket = "{p / local}/member.sock"')
-    text = text.replace('bootstraps = [] # Add peer tickets and endpoints for multiple members.', f'bootstraps = [{{ ticket_file = "{p / remote}/member.tckt", endpoints = ["127.0.0.1:{peer_port}"] }}]')
-    f.write_text(text)
-PY
 "$BEE" member run --mode userspace "$LAB/a/member.toml" >"$LAB/a/log" 2>&1 & A_PID=$!
 "$BEE" member run --mode userspace "$LAB/b/member.toml" >"$LAB/b/log" 2>&1 & B_PID=$!
 ```

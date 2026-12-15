@@ -4,16 +4,18 @@ use std::path::Path;
 
 pub(super) fn join_arguments(args: &[String]) -> Result<Value> {
     let (package, rest) = super::option(args, "--package")?;
-    let (bind, rest) = super::optional(rest, "--bind")?;
-    let (bootstrap, rest) = match rest {
-        [flag, ticket, endpoint, tail @ ..] if flag == "--bootstrap" => {
-            let address = endpoint
-                .parse()
-                .map_err(|_| Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"))?;
-            (Some((Path::new(ticket), address)), tail)
+    let (binds, mut rest) = super::bind_options(rest)?;
+    let mut bootstraps = Vec::new();
+    while let [flag, ticket, endpoint, tail @ ..] = rest {
+        if flag != "--bootstrap" {
+            break;
         }
-        _ => (None, rest),
-    };
+        let address = endpoint
+            .parse()
+            .map_err(|_| Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"))?;
+        bootstraps.push((Path::new(ticket), address));
+        rest = tail;
+    }
     let (rest, local_socket) = super::switch(rest, "--local-socket");
     let (output, rest) = super::optional(rest, "--config-output")?;
     let [directory] = rest else {
@@ -24,8 +26,8 @@ pub(super) fn join_arguments(args: &[String]) -> Result<Value> {
         Path::new(directory),
         output.map(Path::new),
         bee_cli::JoinSettings {
-            bind,
-            bootstrap,
+            binds: &binds,
+            bootstraps: &bootstraps,
             local_socket,
         },
     )?;

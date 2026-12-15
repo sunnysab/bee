@@ -16,10 +16,10 @@ use bee_core::{
 use bee_node::connectivity::{DiscoverySecret, DiscoverySeeds};
 use bee_node::identity;
 use common::{
-    BindEntry, CONTROL_SOCKET, MAX_MEMBER_CONFIG, bind_entry, checked_config_output, decode, hex,
+    CONTROL_SOCKET, MAX_BIND, MAX_ENDPOINTS, MAX_MEMBER_CONFIG, checked_config_output, decode, hex,
     path_text, protected, ticket_file, unicast,
 };
-pub(crate) use common::{checked_directory, wall};
+pub(crate) use common::{bind_addresses, checked_directory, wall};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -32,10 +32,6 @@ use std::{
 
 /// 管理员文档的保护上限；未知字段和超长内容一律拒绝。
 const MAX_PROFILE: usize = 64 * 1024;
-/// 与成员配置的 `MAX_BIND_ADDRESSES` 一致。
-pub(crate) const MAX_BIND: usize = 4;
-/// 与成员配置的 `MAX_NEIGHBOR_ENDPOINTS` 一致。
-const MAX_ENDPOINTS: usize = 4;
 /// 与 `Ticket::verify` 接受的 Authority 集合上限一致。
 const MAX_AUTHORITIES: usize = 4;
 const MAX_ALIAS: usize = 128;
@@ -111,36 +107,6 @@ pub(crate) struct Profile {
     dht_bootstrap: Vec<String>,
     /// 旧版文档里已被忽略的 `"scope"` 标签，`load` 用它决定是否在 stderr 提示一次。
     ignored_scope: Option<&'static str>,
-}
-
-pub(crate) fn bind_addresses<'a>(
-    values: impl ExactSizeIterator<Item = &'a str>,
-    loopback_only: bool,
-) -> std::result::Result<Vec<String>, usize> {
-    if !(1..=MAX_BIND).contains(&values.len()) {
-        return Err(0);
-    }
-    let mut entries = Vec::with_capacity(values.len());
-    for (index, text) in values.enumerate() {
-        if loopback_only && matches!(bind_entry(text, false), Ok(BindEntry::Interface(_))) {
-            eprintln!(
-                "loopback scope only accepts loopback addresses; interface form is unavailable"
-            );
-            return Err(index);
-        }
-        let entry = bind_entry(text, loopback_only).map_err(|()| index)?;
-        if entries.contains(&entry) {
-            return Err(index);
-        }
-        entries.push(entry);
-    }
-    Ok(entries
-        .into_iter()
-        .map(|entry| match entry {
-            BindEntry::Address(address) => address.to_string(),
-            BindEntry::Interface(text) => text.to_owned(),
-        })
-        .collect())
 }
 
 /// `--bootstrap` 与 `bootstrap_endpoints` 的共用入口：字面地址只做策略校验，只有真正的域名
@@ -903,18 +869,7 @@ pub fn join_arguments(args: &[String]) -> Result<Value> {
     let (ticket, rest) = option(args, "--ticket")?;
     let (profile, rest) = option(rest, "--network")?;
     let (bootstrap, rest) = optional(rest, "--bootstrap")?;
-    let mut rest = rest;
-    let mut binds = Vec::new();
-    while let [flag, value, tail @ ..] = rest {
-        if flag != "--bind" {
-            break;
-        }
-        if binds.len() == MAX_BIND {
-            return Err(Error::Invalid("JOIN_BIND_ADDRESS"));
-        }
-        binds.push(value.as_str());
-        rest = tail;
-    }
+    let (binds, rest) = bind_options(rest)?;
     let (rest, announce) = switch(rest, "--announce");
     let (rest, replace) = switch(rest, "--replace-config");
     // `--node-config` 是裸开关，`--config-output` 带一个值；两者同时出现时拒绝，不静默
@@ -941,6 +896,21 @@ pub fn join_arguments(args: &[String]) -> Result<Value> {
         JoinOutput { target, replace },
         Path::new(directory),
     )
+}
+
+fn bind_options(mut rest: &[String]) -> Result<(Vec<&str>, &[String])> {
+    let mut binds = Vec::new();
+    while let [flag, value, tail @ ..] = rest {
+        if flag != "--bind" {
+            break;
+        }
+        if binds.len() == MAX_BIND {
+            return Err(Error::Invalid("JOIN_BIND_ADDRESS"));
+        }
+        binds.push(value.as_str());
+        rest = tail;
+    }
+    Ok((binds, rest))
 }
 
 /// 裸开关只允许出现在它的固定位置；重复或错位都会落到尾部的形状检查里。
@@ -971,6 +941,7 @@ mod tests {
 
     #[test]
     fn bind_entries_validate_addresses_and_interface_names() {
+        use common::bind_entry;
         for valid in [
             "192.0.2.1:47817",
             "[2001:db8::1]:47817",

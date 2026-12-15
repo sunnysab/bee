@@ -17,7 +17,8 @@ pub use verify::{VerifiedPackage, verify_package};
 use crate::onboarding_common::hex;
 #[cfg(target_os = "linux")]
 use crate::onboarding_common::{
-    CONTROL_SOCKET, bind_entry, checked_config_output, checked_directory, path_text,
+    CONTROL_SOCKET, MAX_ENDPOINTS, bind_addresses, checked_config_output, checked_directory,
+    path_text,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bee_core::{Error, Result};
@@ -83,9 +84,68 @@ pub struct JoinedMember {
 /// 成员设备上的监听地址、引导对端和控制套接字位置。
 #[derive(Default)]
 pub struct JoinSettings<'a> {
-    pub bind: Option<&'a str>,
-    pub bootstrap: Option<(&'a Path, std::net::SocketAddr)>,
+    /// 按声明顺序配置本地监听。空列表保留包内默认值。
+    pub binds: &'a [&'a str],
+    /// 同一票据路径的多个候选合并为一个引导节点。
+    pub bootstraps: &'a [(&'a Path, std::net::SocketAddr)],
     pub local_socket: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl JoinSettings<'_> {
+    fn apply(&self, doc: &mut toml_edit::DocumentMut, ticket_path: &Path) -> Result<()> {
+        let mut binds = Vec::new();
+        if !self.binds.is_empty() {
+            binds = bind_addresses(self.binds.iter().copied(), false)
+                .map_err(|_| Error::Invalid("JOIN_BIND_ADDRESS"))?;
+            let mut addresses = toml_edit::Array::new();
+            for bind in &binds {
+                addresses.push(bind.as_str());
+            }
+            doc["bind"] = toml_edit::value(addresses);
+        }
+        if !self.bootstraps.is_empty() {
+            // 引导票据可以稍后部署，按路径合并候选，启动时再验证票据身份。
+            let mut groups: Vec<(&Path, toml_edit::Array)> = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for &(ticket, endpoint) in self.bootstraps {
+                if !ticket.is_absolute() || ticket.to_str().is_none() {
+                    return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
+                }
+                if ticket == ticket_path {
+                    return Err(Error::Invalid("SELF_BOOTSTRAP_TICKET"));
+                }
+                if !bee_core::transport::is_unicast_target(endpoint) || !seen.insert(endpoint) {
+                    return Err(Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"));
+                }
+                if binds.contains(&endpoint.to_string()) {
+                    return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
+                }
+                let endpoints = match groups.iter_mut().find(|(path, _)| *path == ticket) {
+                    Some((_, endpoints)) => endpoints,
+                    None => {
+                        if groups.len() == 4 {
+                            return Err(Error::Invalid("JOIN_BOOTSTRAP_LIMIT"));
+                        }
+                        &mut groups.push_mut((ticket, toml_edit::Array::new())).1
+                    }
+                };
+                if endpoints.len() == MAX_ENDPOINTS {
+                    return Err(Error::Invalid("JOIN_BOOTSTRAP_LIMIT"));
+                }
+                endpoints.push(endpoint.to_string());
+            }
+            let mut peers = toml_edit::Array::new();
+            for (ticket, endpoints) in groups {
+                let mut peer = toml_edit::InlineTable::new();
+                peer.insert("ticket_file", path_text(ticket).into());
+                peer.insert("endpoints", endpoints.into());
+                peers.push(peer);
+            }
+            doc["bootstraps"] = toml_edit::value(peers);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -146,28 +206,7 @@ pub fn join_package_with_settings(
         CONTROL_SOCKET.to_owned()
     };
     doc["control_socket"] = toml_edit::value(socket);
-    if let Some(bind) = settings.bind {
-        bind_entry(bind, false).map_err(|_| Error::Invalid("JOIN_BIND_ADDRESS"))?;
-        let mut addresses = toml_edit::Array::new();
-        addresses.push(bind);
-        doc["bind"] = toml_edit::value(addresses);
-    }
-    if let Some((ticket, endpoint)) = settings.bootstrap {
-        if !ticket.is_absolute() {
-            return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
-        }
-        if !bee_core::transport::is_unicast_target(endpoint) {
-            return Err(Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"));
-        }
-        let mut peer = toml_edit::InlineTable::new();
-        peer.insert("ticket_file", path_text(ticket).into());
-        let mut endpoints = toml_edit::Array::new();
-        endpoints.push(endpoint.to_string());
-        peer.insert("endpoints", endpoints.into());
-        let mut peers = toml_edit::Array::new();
-        peers.push(peer);
-        doc["bootstraps"] = toml_edit::value(peers);
-    }
+    settings.apply(&mut doc, &ticket_path)?;
     doc["management"]["state_file"] =
         toml_edit::value(path_text(&state_path.join("management.state")));
     doc["management"]["root"] = toml_edit::value(hex(&root));

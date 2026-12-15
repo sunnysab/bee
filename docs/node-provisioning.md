@@ -37,6 +37,21 @@ bee identity show /absolute/device/identity
 
 撤销通过签名票据在网络中传播。票据本身有有效期（最长 1 小时），因此只有在该窗口内收到票据的节点才会执行撤销。离线超过该窗口的节点无法再验收这条撤销，永久证书仍可能被这些节点接受。需要可靠撤销时，应让节点在窗口内定期与网络同步，或使用治理链的 `RemoveMember`（要求在线同步）。当前没有持久撤销同步：让撤销事实进入治理链并要求离线节点重新上线时先同步治理状态再接受业务，是独立的后续能力。
 
+### Linux 双栈与多个引导节点
+
+使用离线成员包时，可在入网命令中直接写入监听和引导设置。先列出所有 `--bind`，再列出 `--bootstrap`。下面的示例假设设备已生成身份，使用文档示例地址，部署时换成本机地址和可信对端地址。
+
+```bash
+bee member join --package /absolute/member-package \
+  --bind 192.0.2.10:51820 --bind '[2001:db8::10]:51820' \
+  --bootstrap /absolute/peers/east.tckt 192.0.2.11:51820 \
+  --bootstrap /absolute/peers/east.tckt '[2001:db8::11]:51820' \
+  --bootstrap /absolute/peers/west.tckt 192.0.2.12:51820 \
+  /absolute/device
+```
+
+最多声明四个监听地址或接口、四个引导节点，每个引导节点最多四个候选地址。同一路径的票据归为一个节点，候选地址按输入顺序保存。不同节点不能共用同一端点。票据文件可在入网后分发，启动时须已就位，且各票据对应不同的受信成员。只需在本机试用时可在设备目录前加 `--local-socket`，详见[双成员快速开始](two-member-quickstart.md)。
+
 ### Windows 用户态成员
 
 在 Windows MSVC 上用 `cargo build --locked -p bee-cli` 构建 `bee.exe`。以下示例使用 Windows PowerShell 5.1 和本地 NTFS。首次入网时，让 Bee 在当前账号的 `LOCALAPPDATA` 下创建专用目录。已有身份请用 `identity show` 读取公钥，保留原身份和状态。

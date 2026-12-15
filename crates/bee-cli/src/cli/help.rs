@@ -76,7 +76,7 @@ static ROOT: Command = group(
                 ),
                 leaf(
                     "join",
-                    "--package DIR [--bind IP:PORT|IFACE:PORT] [--bootstrap TICKET IP:PORT] [--local-socket] [--config-output PATH] <state-dir> | --ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind IP:PORT|IFACE:PORT]... [--announce] [--replace-config] [--node-config | --config-output PATH] <state-dir>",
+                    "--package DIR [--bind IP:PORT|IFACE:PORT]... [--bootstrap TICKET IP:PORT]... [--local-socket] [--config-output PATH] <state-dir> | --ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind IP:PORT|IFACE:PORT]... [--announce] [--replace-config] [--node-config | --config-output PATH] <state-dir>",
                     "Join with a package or a ticket and trusted profile; an old package still exposes its permanent certificate",
                 ),
                 leaf(
@@ -754,7 +754,7 @@ pub(super) fn print(command: &Resolved<'_>) {
                 "\nAn absolute, owner-only (0700) state directory selects member.toml inside it. Pass custom configuration files directly.\n\nModes:\n  host       Open a TUN in the current network namespace. Requires CAP_NET_ADMIN and access to /dev/net/tun.\n  userspace  Run without a TUN or kernel routes.\n\nBoth modes stop through the local control socket or on SIGINT/SIGTERM."
             ),
             "join" => println!(
-                "  --package DIR          Use absolute package and state paths. Creates member.toml in the private (0700) state directory by default.\n  --bootstrap TICKET IP:PORT  With a package, use an absolute peer ticket path and a literal endpoint.\n  --local-socket         With a package, use member.sock inside the state directory.\n  --replace-config       Ticket mode only. Save the old configuration as <name>.previous\n  --node-config          Write node.toml instead of member.toml\n  --config-output PATH   Write to this absolute, canonical file path instead; its parent\n                         must be a real directory owned by you with no group or other access.\n                         Mutually exclusive with --node-config; does not change service configuration."
+                "  --package DIR          Use absolute package and state paths. Creates member.toml in the private (0700) state directory by default.\n  --bind IP:PORT|IFACE:PORT  Repeat up to four times for local listeners.\n  --bootstrap TICKET IP:PORT  With a package, repeat for up to four absolute ticket paths and four distinct literal endpoints per ticket.\n  --local-socket         With a package, use member.sock inside the state directory.\n  --replace-config       Ticket mode only. Save the old configuration as <name>.previous\n  --node-config          Write node.toml instead of member.toml\n  --config-output PATH   Write to this absolute, canonical file path instead; its parent\n                         must be a real directory owned by you with no group or other access.\n                         Mutually exclusive with --node-config; does not change service configuration."
             ),
             "bench" => print!("{}", crate::bench_cli::help_details()),
             _ => {}
