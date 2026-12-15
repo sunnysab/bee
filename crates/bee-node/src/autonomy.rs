@@ -1847,7 +1847,9 @@ impl Node {
                 let session_changed = prior
                     .get(key)
                     .is_none_or(|old| (old.0, old.1) != (fact.0, fact.1));
-                if session_changed {
+                // 普通首次引导保留队列顺序，避免推迟其他成员的地址公告。
+                let restarted = prior.get(key).is_some_and(|old| old.0 != fact.0);
+                if restarted || (session_changed && state.punch.contains(&key.0)) {
                     state
                         .first_links
                         .insert(*key, self.session_engine.hop_preferred[&key.0]);
@@ -3319,7 +3321,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn first_link_uses_one_link_slot_for_its_authenticated_peer() {
+    fn restarted_peer_uses_one_link_slot_for_its_authenticated_link() {
         let mut lab = Lab::new(3);
         lab.pump(0, 5000);
         let [home, peer, other] = lab.nodes.as_mut_slice() else {
@@ -3340,7 +3342,7 @@ pub(crate) mod tests {
         assert!(s.output.take(2, now));
         s.prefer_repair = true;
         let before = s.sent;
-        s.links.remove(&(peer, TransportKind::Udp4));
+        s.links.get_mut(&(peer, TransportKind::Udp4)).unwrap().0[0] ^= 1;
         let record = records.iter().find(|r| record_key(r) == repair).unwrap();
         home.flood(
             repair.clone(),
