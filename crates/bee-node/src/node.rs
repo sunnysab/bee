@@ -760,6 +760,10 @@ impl Node {
         self.transport_policy()
             .check_bind(bee_core::native::Protocol::Udp, local)?;
         socket.set_nonblocking(true)?;
+        #[cfg(target_os = "linux")]
+        if self.peering.is_static_gateway() {
+            native::configure_gateway_receive_buffer(&socket);
+        }
         #[cfg(target_os = "windows")]
         let (interface, ready, pending) = {
             let (interface, pending) =

@@ -583,6 +583,11 @@ impl Peering {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn is_static_gateway(&self) -> bool {
+        self.own.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn local_address_changed(&mut self, socket: usize, now: u64) {
         if let Some(previous) = self.observed_external.get_mut(socket) {
             *previous = None;
@@ -2531,6 +2536,16 @@ mod tests {
                 let current = a.peering.peers[&key].active.as_ref().unwrap().id;
                 assert_ne!(current, original);
                 assert_eq!(current, b.peering.peers[&key].active.as_ref().unwrap().id);
+
+                let replacement = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                crate::native::configure_mesh_buffers(&replacement);
+                let old = a.replace_direct_socket(socket, replacement.into()).unwrap();
+                let new = &a.transports.sockets[socket];
+                assert_ne!(old.local_addr().unwrap(), new.local_addr().unwrap());
+                assert_eq!(
+                    crate::native::udp_receive(&old).unwrap().buffer_bytes,
+                    crate::native::udp_receive(new).unwrap().buffer_bytes
+                );
             }
         }
     }
