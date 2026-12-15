@@ -1315,6 +1315,18 @@ impl Topology {
             {
                 continue;
             }
+            // 两份旧签名仍可互相匹配，本网网关的启动实例还必须与已知节点公告一致。
+            let (local, advertised) = if a.0 == self.network {
+                (a.1, boot)
+            } else {
+                (b.1, peer_boot)
+            };
+            if self
+                .known_boot(&local)
+                .is_some_and(|current| current != *advertised)
+            {
+                continue;
+            }
             let cost = *cost.max(reverse_cost);
             let edge = CrossEdge {
                 a_network: a.0,
@@ -1696,6 +1708,21 @@ mod tests {
         }
         assert_eq!(topology.cross_adjacency(WALL, NOW).edges.len(), 1);
 
+        let local_record = |sequence, boot| Record {
+            public: a.public(),
+            ..node_record(1, sequence, boot, WALL + 20)
+        };
+        let local_grant = || Grant {
+            public: a.public(),
+            ..grant(1, 1)
+        };
+        assert!(
+            topology
+                .admit(local_record(1, 1), local_grant(), WALL, NOW)
+                .unwrap()
+        );
+        assert_eq!(topology.cross_adjacency(WALL, NOW).edges.len(), 1);
+
         let mut variants = [session; 7];
         variants[0].local = [9; 32];
         variants[1].peer = [9; 32];
@@ -1734,6 +1761,23 @@ mod tests {
             topology.insert_cross_link(old_a, &session, WALL, NOW),
             Err(Error::Invalid("STALE_SEQUENCE"))
         ));
+        // 本网网关重启后，两端仍然匹配的旧公告也不能为新实例提供跨网路径。
+        assert!(
+            topology
+                .admit(local_record(2, 9), local_grant(), WALL, NOW)
+                .unwrap()
+        );
+        assert!(topology.cross_adjacency(WALL, NOW).edges.is_empty());
+        let restarted = CrossLinkSession {
+            local_boot: [9; 16],
+            ..other
+        };
+        for reverse in [false, true] {
+            topology
+                .insert_cross_link(make(&restarted, reverse, 3), &restarted, WALL, NOW)
+                .unwrap();
+        }
+        assert_eq!(topology.cross_adjacency(WALL, NOW).edges.len(), 1);
         topology.expire(WALL, NOW + 20_000);
         assert!(
             topology
@@ -1743,7 +1787,7 @@ mod tests {
         );
         assert!(
             !topology
-                .insert_cross_link(make(&other, true, 2), &other, WALL, NOW + 20_000)
+                .insert_cross_link(make(&restarted, true, 3), &restarted, WALL, NOW + 20_000)
                 .unwrap()
         );
     }
