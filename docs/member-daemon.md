@@ -43,7 +43,7 @@
 
 仅限自有隔离 QEMU 客体中的 Linux 成员。使用 `--mode userspace`，按角色设置顶层字段 `kernel_relay = "auto"` 或 `kernel_endpoint = "auto"`。两者互斥。票据、邻居、监听地址、路径模式和策略仍须满足对应内核角色的要求，配置不兼容会拒绝启动。
 
-启动时，成员检查 `bee_dco` 是否支持当前角色和外层地址族。检查通过时选择内核，显式设为 `true` 时检查失败就报错。使用 `"auto"` 时，以下情况允许回到用户态。中继仍是专用中继，端点按普通用户态成员运行，不会创建 TUN，也不能通过 `bee0` 收发业务包。
+配置校验通过后，启动时检查 `bee_dco` 是否支持当前角色和外层地址族。检查通过时选择内核；显式设为 `true` 时检查失败就报错。使用 `"auto"` 时，仅以下能力检查错误允许回退到用户态。中继仍是专用中继，端点按普通用户态成员运行，不会创建 TUN，也不能通过 `bee0` 收发业务包。
 
 | `fallback_reason` | 原因 |
 | --- | --- |
@@ -52,9 +52,9 @@
 | `DCO_PERMISSION_DENIED` | 系统拒绝能力查询 |
 | `DCO_CHECK_TIMEOUT` | 能力查询超时 |
 
-用 `bee member status` 或管理接口 `node.status` 查看对应的 `kernel_relay` 或 `kernel_endpoint`。已配置角色的 `requested` 为 `auto`、`kernel` 或 `userspace`，未配置角色为 `null`。`enabled` 表示实际选择了内核，`active` 表示已有绑定。未降级时 `fallback_reason` 为 `null`。
+用 `bee member status --json` 或管理接口 `node.status` 查看 `kernel_relay` 和 `kernel_endpoint`。角色的 `requested` 为 `auto`、`kernel` 或 `userspace`；没有保留角色选择记录时为 `null`。省略字段、设置 `kernel_endpoint = false`，以及普通成员设置 `kernel_relay = false` 都不会保留对应记录；纯中继票据设置 `kernel_relay = false` 则记录为 `userspace`。`enabled` 表示已启用对应内核角色，`active` 表示节点当前有该角色的有效绑定；`active = false` 也可能是正在等待握手或授权。未回退时 `fallback_reason` 为 `null`，不能据此断定内核转发已生效。
 
-能力检查不保证后续授权和绑定成功。异常响应、授权失败、解绑或重放窗口交接失败均不会触发自动降级。运行中不会定期重选。专用中继可通过 `config.reload` 再次提交 `kernel_relay = "auto"` 重新检查，端点需要重启。
+能力检查不保证后续授权和绑定成功。其他检查错误、授权失败、解绑或重放窗口交接失败均不会触发自动回退；运行中不会定期重选。排查与重新选择方法见[数据面回退与恢复](operations.md#数据面回退与恢复)。
 
 ## 内核端点
 

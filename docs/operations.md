@@ -10,6 +10,18 @@
 
 `show` 的 `neighbor probe` 和 `stats --json` 的 `members_detail[].neighbor_probes` 按邻居端点、socket 和传输类型报告已有健康探测。`rtt_us` 是未重传的应用探测 RTT 的 7/8 EWMA，单调时钟以毫秒采样并换算为微秒；`loss_ppm` 是已完成探测周期中的超时比例，重传后收到确认仍算成功。它们不代表 DATA 包丢失率或多跳路径端到端质量；路径级 `paths[].rtt_us` 和 `paths[].loss_ppm` 没有端到端探测样本时保持 `null`。每个邻居最多保留 128 个端点的统计；邻居移除或进程重启后，其统计随之清除。
 
+## 数据面回退与恢复
+
+内核模块相关操作仅在自有隔离 QEMU 客体中进行，容器和网络命名空间不能代替客体。先以可读取配置和控制 socket 的账号执行 `bee doctor --only dataplane`，再用 `bee member status --json` 核对 `kernel_relay`、`kernel_endpoint` 和 `kernel_dataplane`；非默认实例须指定对应配置或 socket。字段含义及回退代码见[自动选择数据面](member-daemon.md#自动选择数据面)。
+
+- `DCO_FAMILY_NOT_FOUND`：在客体内核中核对 `bee_dco` 是否已加载；需要内核转发时，按[模块说明](../kernel-dco/README.md)检查构建、模块依赖和签名信任，再在客体内加载。
+- `DCO_FEATURES_UNSUPPORTED`：核对客体中实际加载的模块是否支持所需角色及外层地址族，使用支持这些能力的模块；能力要求见模块说明中的[中继](../kernel-dco/README.md#bee-data-中继)和[端点](../kernel-dco/README.md#bee-data-端点)。
+- `DCO_PERMISSION_DENIED`：核对成员进程执行身份及客体对能力查询的权限限制；内核授权和绑定还需要网络管理权限及进程密钥环访问能力。
+- `DCO_CHECK_TIMEOUT`：检查客体内核及能力查询是否正常响应，排除原因后重新选择。其他检查错误不会自动回退；查看启动错误和客体内核日志，修复实际错误后再启动。
+- `DCO_INCOMPATIBLE_CONFIG`：按[内核端点](member-daemon.md#内核端点)或[内核中继](member-daemon.md#内核中继)核对票据、邻居、监听和配置限制；`auto` 也不能绕过这些限制。
+
+原因排除后，专用中继可按[中继切换方法](member-daemon.md#内核中继)通过 `config.reload` 重新提交 `kernel_relay = "auto"`；检查 `state`、`effective.state` 和成员状态，必要时用 `config.reload_status` 查询。端点须重启才能重新选择；重启会中断会话。内核已选中但尚无有效绑定时，核对治理授权、邻居握手和路径；端点还需核对地址及双向授权。`DCO_STATE_UNAVAILABLE` 表示内核状态查询失败，先检查客体和成员日志，不能据此认定绑定有效。最后检查状态及内核计数变化，并用双端应用实际收发确认业务；回退后的端点 `userspace` 模式不提供 TUN 业务入口。
+
 ## 按目标地址和端口诊断
 
 在 Linux 发起端以成员运行用户执行，确保能读取受保护的成员配置和本地控制套接字。默认配置为 `/etc/bee/member/member.toml`，可用 `--config FILE` 指定。默认读取配置中的 `control_socket`，用 `--socket PATH` 覆盖时请确认它属于同一成员。目标须为 IPv4 或 IPv6 地址，`--tcp` 和 `--udp` 二选一，目的端口范围为 1 至 65535。
