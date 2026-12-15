@@ -103,7 +103,7 @@ pub(crate) fn validate_forwarding_mtu(mtu: usize, member_fragmentation: bool) ->
 
 pub struct GatewayConfig {
     pub trust: PeeringTrust,
-    /// 空列表只响应固定身份发起的握手，地址由当前已认证会话持有。
+    /// 固定地址白名单。空列表默认被动响应，服务可另行提供 DNS 拨号候选。
     pub endpoints: Vec<SocketAddr>,
 }
 
@@ -168,6 +168,7 @@ struct Peer {
     active: Option<Channel>,
     next_dial: u64,
     endpoint_cursor: usize,
+    dns_candidates: Vec<SocketAddr>,
     rebind_pending: bool,
     last: Option<Accepted>,
     #[cfg(target_os = "linux")]
@@ -396,7 +397,7 @@ impl Peering {
         }
         self.rebind_dynamic_socket(socket, now);
         for peer in self.peers.values_mut() {
-            if !peer.config.endpoints.is_empty()
+            if (!peer.config.endpoints.is_empty() || !peer.dns_candidates.is_empty())
                 && peer
                     .active
                     .as_ref()
@@ -529,6 +530,7 @@ impl Node {
                     active: None,
                     next_dial: now,
                     endpoint_cursor: 0,
+                    dns_candidates: Vec::new(),
                     rebind_pending: false,
                     last: None,
                     #[cfg(target_os = "linux")]
@@ -907,9 +909,86 @@ impl Node {
         Ok(())
     }
 
-    fn accept_peering_candidate(&self, context: [u8; 32], address: SocketAddr) -> bool {
-        if !self.peering.peers[&context].config.endpoints.is_empty()
-            || address.ip().to_canonical() != address.ip()
+    #[cfg(target_os = "linux")]
+    pub(crate) fn refresh_gateway_candidates(
+        &mut self,
+        context: PeerContextId,
+        addresses: Vec<SocketAddr>,
+        now: u64,
+    ) {
+        let key = context.bytes();
+        let Some(peer) = self.peering.peers.get(&key) else {
+            return;
+        };
+        if !peer.config.endpoints.is_empty() {
+            return;
+        }
+        let mut candidates = Vec::new();
+        for address in addresses {
+            if !candidates.contains(&address)
+                && self.gateway_candidate_available(key, address)
+                && self.peering_endpoint(address).is_ok()
+                && self
+                    .native_io
+                    .transport_policy()
+                    .check_peer(
+                        bee_core::native::Protocol::Udp,
+                        peer.config.trust.remote().1,
+                        address,
+                    )
+                    .is_ok()
+            {
+                candidates.push(address);
+                if candidates.len() == crate::MAX_BIND_ADDRESSES {
+                    break;
+                }
+            }
+        }
+        // 系统解析器可轮换返回顺序，不能每次刷新都从同一地址重新拨号。
+        candidates.sort_unstable();
+        let peer = self
+            .peering
+            .peers
+            .get_mut(&key)
+            .expect("registered gateway");
+        if candidates != peer.dns_candidates {
+            if !candidates.is_empty()
+                && peer
+                    .active
+                    .as_ref()
+                    .is_some_and(|ch| !candidates.contains(&ch.endpoint.address))
+            {
+                peer.rebind_pending = true;
+            }
+            peer.dns_candidates = candidates;
+            peer.endpoint_cursor = 0;
+            peer.next_dial = now;
+        }
+    }
+
+    fn gateway_candidate_available(&self, context: [u8; 32], address: SocketAddr) -> bool {
+        self.accept_peering_candidate(address)
+            && self
+                .peering
+                .endpoints
+                .get(&address)
+                .is_none_or(|owner| *owner == context)
+            && !self.peering.peers.iter().any(|(key, peer)| {
+                *key != context
+                    && peer
+                        .attempt
+                        .as_ref()
+                        .is_some_and(|a| a.endpoint.address == address)
+            })
+            && !self
+                .transports
+                .neighbors
+                .values()
+                .any(|neighbor| neighbor.configured.contains(&address))
+    }
+
+    fn accept_peering_candidate(&self, address: SocketAddr) -> bool {
+        if address.ip().to_canonical() != address.ip()
             || !bee_core::transport::is_unicast_target(address)
             || self.tuple_owner(address).is_some()
             || self
@@ -1026,15 +1105,28 @@ impl Node {
                 .get_key_value(key)
                 .map(|(context, _)| *context)
         });
-        let context = control_context.or(endpoint_context)?;
+        // Retry 不含上下文，只按正在发起的握手和完整来源匹配，不能提前登记 DATA 地址。
+        let cookie_context = if *kind == FrameKind::Cookie && endpoint_context.is_none() {
+            let retry = bee_wire::cookie::Retry::decode(bytes).ok()?;
+            self.peering.peers.iter().find_map(|(key, peer)| {
+                peer.attempt
+                    .as_ref()
+                    .filter(|a| a.initiator && a.endpoint == arrival && a.id == retry.handshake)
+                    .map(|_| *key)
+            })
+        } else {
+            None
+        };
+        let context = control_context.or(endpoint_context).or(cookie_context)?;
         Some((|| {
             if arrival.tcp
                 || bytes.len() > UDP_MAX
                 || (*kind == FrameKind::Control && control_context != Some(context))
                 || (endpoint_context != Some(context)
                     && (endpoint_context.is_some()
-                        || *kind != FrameKind::Control
-                        || !self.accept_peering_candidate(context, arrival.address)))
+                        || !self.peering.peers[&context].config.endpoints.is_empty()
+                        || (*kind != FrameKind::Control && cookie_context.is_none())
+                        || !self.accept_peering_candidate(arrival.address)))
             {
                 return Err(Error::Invalid("PEERING_INGRESS_FORBIDDEN"));
             }
@@ -1500,6 +1592,12 @@ impl Node {
         };
         let trust = &peer.config.trust;
         attempt.next_send = now.saturating_add(RETRY_MS);
+        if attempt.initiator
+            && peer.config.endpoints.is_empty()
+            && !self.gateway_candidate_available(trust.context().bytes(), attempt.endpoint.address)
+        {
+            return Err(Error::Invalid("PEERING_ENDPOINT_COLLISION"));
+        }
         if !attempt.output.is_empty() {
             self.peering_send(
                 trust,
@@ -1792,7 +1890,12 @@ impl Node {
                         Ok(())
                     };
                 }
-                if peer.config.endpoints.is_empty()
+                let endpoints = if peer.config.endpoints.is_empty() {
+                    &peer.dns_candidates
+                } else {
+                    &peer.config.endpoints
+                };
+                if endpoints.is_empty()
                     || now < peer.next_dial
                     || peer.active.as_ref().is_some_and(|ch| {
                         !peer.rebind_pending
@@ -1805,9 +1908,14 @@ impl Node {
                 peer.next_dial = now.saturating_add(HALF_OPEN_TTL_MS);
                 node.peering_handshake_capacity()?;
                 node.admission.handshake(now)?;
-                let endpoints = &peer.config.endpoints;
-                let endpoint = node.peering_endpoint(endpoints[peer.endpoint_cursor])?;
+                let address = endpoints[peer.endpoint_cursor];
                 peer.endpoint_cursor = (peer.endpoint_cursor + 1) % endpoints.len();
+                if peer.config.endpoints.is_empty()
+                    && !node.gateway_candidate_available(context, address)
+                {
+                    return Err(Error::Invalid("PEERING_ENDPOINT_COLLISION"));
+                }
+                let endpoint = node.peering_endpoint(address)?;
                 let trust = &peer.config.trust;
                 let id = bee_core::random()?;
                 let mut state = PeeringHandshake::new(&node.identity, trust, true, id, wall)?;

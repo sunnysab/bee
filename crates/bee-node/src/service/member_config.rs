@@ -662,6 +662,7 @@ pub(super) struct PeeringMapping {
     pub local_gateway: NodeId,
     pub remote: (NetworkId, NodeId),
     pub gateway: Option<crate::peering::GatewayConfig>,
+    pub dns_endpoint: Option<(String, u16)>,
     pub alternatives: Vec<(NodeId, bee_core::PeerContextId)>,
     pub export_prefixes: Vec<bee_core::routing::CidrPrefix>,
     pub import_prefixes: Vec<bee_core::routing::CidrPrefix>,
@@ -900,6 +901,38 @@ fn dynamic_peering_config(
     })
 }
 
+fn gateway_dns_endpoint(field: Field<'_>) -> Result<(String, u16)> {
+    let (host, port) = field
+        .text()?
+        .rsplit_once(':')
+        .ok_or_else(|| field.invalid())?;
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.len() > 253
+        || !name.contains('.')
+        || !name
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| label.bytes().any(|b| b.is_ascii_alphabetic()))
+        || name.split('.').any(|label| {
+            !(1..=63).contains(&label.len())
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || !port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(field.invalid());
+    }
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(|| field.invalid())?;
+    Ok((format!("{name}."), port))
+}
+
 fn peering_config(
     field: Field<'_>,
     local: (NetworkId, NodeId),
@@ -934,6 +967,7 @@ fn peering_config(
             "remote_gateway",
             "remote_network",
             "remote_authority",
+            "dns_endpoint",
             "endpoints",
             "export_prefixes",
             "import_prefixes",
@@ -1010,6 +1044,13 @@ fn peering_config(
             }
             None
         };
+        let dns_endpoint = match item.optional("dns_endpoint") {
+            Some(field) if gateway.as_ref().is_some_and(|g| g.endpoints.is_empty()) => {
+                Some(gateway_dns_endpoint(field)?)
+            }
+            Some(field) => return Err(field.invalid()),
+            None => None,
+        };
         let mut read_prefixes = |key, import| -> Result<Vec<CidrPrefix>> {
             item.child(key)
                 .array(1..=32)?
@@ -1063,6 +1104,7 @@ fn peering_config(
             local_gateway,
             remote,
             gateway,
+            dns_endpoint,
             alternatives,
             export_prefixes,
             import_prefixes,

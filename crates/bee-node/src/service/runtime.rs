@@ -1308,9 +1308,88 @@ type StopReply = Option<(
     )>,
 )>;
 
+const GATEWAY_DNS_INTERVAL_MS: u64 = 30_000;
+
+struct GatewayLookup {
+    context: bee_core::PeerContextId,
+    endpoint: (String, u16),
+    next_lookup: u64,
+    candidates_expire: Option<u64>,
+    pending: Option<tokio::sync::oneshot::Receiver<Vec<SocketAddr>>>,
+}
+
+#[derive(Default)]
+struct GatewayResolver {
+    lookups: Vec<GatewayLookup>,
+    next_poll: u64,
+}
+
+impl GatewayResolver {
+    fn tick(&mut self, node: &mut Node, now: u64) {
+        use std::net::ToSocketAddrs;
+        use tokio::sync::oneshot::{self, error::TryRecvError};
+
+        if self.lookups.is_empty() || now < self.next_poll {
+            return;
+        }
+        self.next_poll = now.saturating_add(1000);
+        let mut running = 0;
+        for lookup in &mut self.lookups {
+            if lookup.candidates_expire.is_some_and(|expiry| now >= expiry) {
+                node.refresh_gateway_candidates(lookup.context, Vec::new(), now);
+                lookup.candidates_expire = None;
+            }
+            let Some(rx) = &mut lookup.pending else {
+                continue;
+            };
+            let addresses = match rx.try_recv() {
+                Ok(addresses) if now < lookup.next_lookup => addresses,
+                Ok(_) | Err(TryRecvError::Closed) => Vec::new(),
+                Err(TryRecvError::Empty) => {
+                    running += 1;
+                    continue;
+                }
+            };
+            lookup.pending = None;
+            lookup.candidates_expire =
+                (!addresses.is_empty()).then_some(now.saturating_add(2 * GATEWAY_DNS_INTERVAL_MS));
+            node.refresh_gateway_candidates(lookup.context, addresses, now);
+        }
+        // 系统解析可能阻塞，未返回的查询始终占用名额，避免超时后不断创建线程。
+        if running >= 2 {
+            return;
+        }
+        let Some(lookup) = self
+            .lookups
+            .iter_mut()
+            .filter(|entry| entry.pending.is_none() && entry.next_lookup <= now)
+            .min_by_key(|entry| entry.next_lookup)
+        else {
+            return;
+        };
+        lookup.next_lookup = now.saturating_add(GATEWAY_DNS_INTERVAL_MS);
+        let (host, port) = lookup.endpoint.clone();
+        let (tx, rx) = oneshot::channel();
+        lookup.pending = Some(rx);
+        if let Err(error) = std::thread::Builder::new()
+            .name("bee-gateway-dns".into())
+            .spawn(move || {
+                let addresses = (host.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|results| results.take(64).collect())
+                    .unwrap_or_default();
+                let _ = tx.send(addresses);
+            })
+        {
+            node.record_drop(error.into());
+        }
+    }
+}
+
 fn configure_member_peering(
     node: &mut Node,
     mappings: Vec<member_config::PeeringMapping>,
+    resolver: &mut GatewayResolver,
     state_dir: &Path,
     start: Instant,
 ) -> Result<()> {
@@ -1325,6 +1404,15 @@ fn configure_member_peering(
                 || gateway.trust.context() != mapping.context
             {
                 return Err(Error::Invalid("BAD_PEERING_CONFIGURATION"));
+            }
+            if let Some(endpoint) = mapping.dns_endpoint {
+                resolver.lookups.push(GatewayLookup {
+                    context: mapping.context,
+                    endpoint,
+                    next_lookup: 0,
+                    candidates_expire: None,
+                    pending: None,
+                });
             }
             gateways.push(gateway);
         }
@@ -1655,6 +1743,7 @@ async fn serve_config(
     let mut last_host_mtu = None;
     let mut grant_files = Vec::new();
     let mut rotation_files = Vec::new();
+    let mut gateway_resolver = GatewayResolver::default();
     let (mut bridge, mut guest) = open_initialized_service(&mut node, &directory, initialize, guest_bind, initialized, |node, guest| {
         for (ticket, endpoints) in bootstraps {
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
@@ -1667,7 +1756,7 @@ async fn serve_config(
             }
             node.dataplane = Some(selection);
         }
-        configure_member_peering(node, peering, &service_dir, host_start)?;
+        configure_member_peering(node, peering, &mut gateway_resolver, &service_dir, host_start)?;
         let mut links = Vec::with_capacity(peering_dynamic.len());
         let mut renewals = Vec::with_capacity(peering_dynamic.len());
         for spec in peering_dynamic {
@@ -1820,6 +1909,7 @@ async fn serve_config(
             retiring.reap(false).await?;
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
+            gateway_resolver.tick(&mut node, now);
             if now >= next_rotation && (!rotation_files.is_empty() || !issuer_files.is_empty()) && node.management_ready() {
                 next_rotation = now.saturating_add(1000);
                 if let Err(error) = node.refresh_issuer(&issuer_files, wall) { node.record_drop(error); }
