@@ -27,7 +27,7 @@ bee identity show /absolute/device/identity
 
 `network member add` 和 `network member refresh` 先检查完整的命令行参数，再检查业务参数。存在未知参数时，命令优先报告未知参数；参数格式正确但地址无效时，仍返回 `NETWORK_BAD_ADDRESS`。
 
-管理员从设备取得公钥后，执行 `bee network member add --network /absolute/admin/network --public HEX --out /absolute/member-package`。可选 `--address IP`、`--relay`、`--no-data` 与 `--valid-seconds N`（1–3600，默认 3600）。命令推进签名治理快照并保留地址；未指定地址时按成员池 ID 和池内地址顺序选第一个可用地址。包目录为 0700，包含 0600 的 `invite.tckt`、`member.tckt`、`governance.snap`、`network.toml` 和 `member.toml.template`，不含 Authority 私钥。管理员离线后设备仍可兑换。设备目录必须已有受保护的 `identity`，使用 `bee member join --package /absolute/member-package /absolute/device`；配置默认写到该目录的 `member.toml`，也可用 `--config-output` 指定绝对路径。兑换后请按设备实际接口和对端编辑监听地址与 bootstrap。
+管理员从设备取得公钥后，执行 `bee network member add --network /absolute/admin/network --public HEX --out /absolute/member-package`。可选 `--address IP`、`--relay`、`--no-data` 与 `--valid-seconds N`（1–3600，默认 3600）。命令推进签名治理快照并保留地址；未指定地址时按成员池 ID 和池内地址顺序选第一个可用地址。包目录为 0700，包含 0600 的 `invite.tckt`、`member.tckt`、`governance.snap`、`network.toml` 和 `member.toml.template`，不含 Authority 私钥。管理员离线后设备仍可兑换。设备目录必须已有受保护的 `identity`，使用 `bee member join --package /absolute/member-package /absolute/device`；配置默认写到该目录的 `member.toml`，也可用 `--config-output` 指定绝对路径。可在兑换时直接指定[监听地址和引导节点](#linux-双栈与多个引导节点)。
 
 添加成员时，命令还会签发该成员与每个已有成员之间的双向允许 ACL；已有的显式拒绝规则仍优先。此默认策略允许成员彼此访问，请按网络需要调整 ACL。旧网络中已存在的成员对不会自动补齐规则，须显式为它们创建规则；刷新成员包只更新凭据和快照，不修改 ACL。
 
@@ -36,6 +36,8 @@ bee identity show /absolute/device/identity
 **安全限制：**包内同时包含限时邀请票和永久证书。邀请过期只会阻止正常兑换，不能阻止持有旧包的人直接使用其中的永久证书；必须保护、销毁旧包并在需要时发布撤销。入网仍要求证明设备私钥的持有权，但没有在线裁决：同一设备私钥的多份副本可以同时使用同一证书。在线管理接口的 `tickets.issue` 仍仅签发限时票据。
 
 撤销通过签名票据在网络中传播。票据本身有有效期（最长 1 小时），因此只有在该窗口内收到票据的节点才会执行撤销。离线超过该窗口的节点无法再验收这条撤销，永久证书仍可能被这些节点接受。需要可靠撤销时，应让节点在窗口内定期与网络同步，或使用治理链的 `RemoveMember`（要求在线同步）。当前没有持久撤销同步：让撤销事实进入治理链并要求离线节点重新上线时先同步治理状态再接受业务，是独立的后续能力。
+
+Linux 上，`bee member join` 在终端中会为常见错误追加处理建议。重定向标准错误时只输出原有错误行。遇到 `JOIN_IDENTITY_REQUIRED`，请核对设备目录中的 `identity` 是否为签发时使用的身份。重新生成身份会改变公钥，原包无法用于新身份。遇到 `JOIN_CONFIG_EXISTS`，请核对配置输出路径及设备目录中的 `member.tckt` 和 `state`，避免覆盖已入网设备。
 
 ### Linux 双栈与多个引导节点
 

@@ -2,7 +2,7 @@ use super::{MEMBER_SOCKET, admin, bad_arguments, json_result, result, tools};
 use crate::{bench_cli, inspect, onboarding};
 use bee_core::Error;
 use bee_node::service::runtime::{self, Mode};
-use std::{path::Path, process::ExitCode};
+use std::{io::IsTerminal, path::Path, process::ExitCode};
 
 pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
     match command {
@@ -30,7 +30,19 @@ pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
                 ("discovery", _) => onboarding::discovery_arguments(args),
                 _ => Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
             };
-            json_result("ONBOARDING_FAILED", result)
+            let hint = match &result {
+                Err(Error::Invalid(code))
+                    if command == "join" && std::io::stderr().is_terminal() =>
+                {
+                    join_hint(code, args.first().is_some_and(|arg| arg == "--package"))
+                }
+                _ => None,
+            };
+            let status = json_result("ONBOARDING_FAILED", result);
+            if let Some(hint) = hint {
+                eprintln!("Hint: {hint}");
+            }
+            status
         }
         "host-config" => json_result("PROVISION_FAILED", bee_node::hostconfig::run(args)),
         "begin" | "issue" => {
@@ -135,4 +147,58 @@ fn show_stats(stats: bool, args: &[String]) -> ExitCode {
             })
         }
     }
+}
+
+fn join_hint(code: &str, package: bool) -> Option<&'static str> {
+    Some(match code {
+        "BAD_ONBOARDING_ARGUMENTS" => {
+            "Run 'bee member join --help'. Start with --package or --ticket and put the state directory last."
+        }
+        "BAD_ONBOARDING_PATH" => {
+            "Use absolute paths for the state directory and input and output files."
+        }
+        "UNSAFE_STATE_DIRECTORY" => {
+            "Check the directory with 'ls -ld'. It must be a real directory owned by the current user with mode 0700."
+        }
+        "JOIN_BIND_ADDRESS" => {
+            "Use up to four distinct --bind IP:PORT or --bind IFACE:PORT entries allowed by the network scope."
+        }
+        "JOIN_BOOTSTRAP_ADDRESS" if package => {
+            "Use a distinct unicast IP:PORT for each --bootstrap TICKET IP:PORT. Use brackets for IPv6."
+        }
+        "JOIN_BOOTSTRAP_ADDRESS" => {
+            "Set --bootstrap HOST:PORT to an endpoint allowed by the network profile."
+        }
+        "JOIN_BOOTSTRAP_IDENTITY_MISMATCH" => {
+            "Check the bootstrap ticket against the public key and authority in the network profile."
+        }
+        "JOIN_DISCOVERY_REQUIRED" => {
+            "Check discovery.secret and discovery.seeds for this network and device. See 'bee member discovery --help'."
+        }
+        "JOIN_BOOTSTRAP_LIMIT" => {
+            "Use up to four bootstrap ticket paths and up to four endpoints per ticket."
+        }
+        "SELF_ENDPOINT_HINT" | "SELF_BOOTSTRAP_TICKET" => {
+            "Use another member's ticket and endpoint for --bootstrap."
+        }
+        "JOIN_CONTROL_SOCKET" if package => {
+            "Check that member.sock is unused and the path is short enough, or omit --local-socket to use the service socket."
+        }
+        "JOIN_CONFIG_EXISTS" if package => {
+            "Check for an existing config, member.tckt or state directory. Keep existing state and verify the device path before retrying."
+        }
+        "JOIN_CONFIG_EXISTS" => {
+            "Check the config and its .previous file. See 'bee member join --help' before using --replace-config."
+        }
+        "JOIN_IDENTITY_REQUIRED" => {
+            "Select the state directory containing the original identity file for this device."
+        }
+        "JOIN_CERTIFICATE_REQUIRED" | "JOIN_CERTIFICATE_MISMATCH" if package => {
+            "Use an intact package with matching invite.tckt and member.tckt. Ask the administrator to run 'bee network member refresh' if needed."
+        }
+        "JOIN_TICKET_MISMATCH" => {
+            "Check the network and device public key. Ask the administrator for a valid ticket for this device if the ticket was revoked or issued for another identity."
+        }
+        _ => return None,
+    })
 }
