@@ -24,6 +24,8 @@ use std::{net::SocketAddr, sync::Arc};
 
 #[cfg(target_os = "linux")]
 pub(super) mod rotation;
+#[cfg(target_os = "linux")]
+mod transit;
 
 pub(crate) const DYNAMIC_SESSION_LIMIT: usize = 64;
 const DYNAMIC_FIRST_LABEL: u16 = 0x8000;
@@ -209,6 +211,8 @@ pub(crate) struct DynamicLink {
     pub(super) trust: DynamicPeeringTrust,
     pub(crate) local_grant: MemberGrant,
     pub(crate) transit_grants: Vec<bee_core::peering::transit::TransitGrant>,
+    #[cfg(target_os = "linux")]
+    transit_pending: std::collections::BTreeSet<usize>,
     pub(super) local_declaration: Option<Arc<ExportDeclaration>>,
     #[cfg(target_os = "linux")]
     pub(crate) renewal: Option<crate::management::peering_grants::GrantRenewal>,
@@ -485,6 +489,15 @@ impl Node {
             {
                 return Err(Error::Invalid("PEERING_CONTEXT_COLLISION"));
             }
+            if transit_grants.len() > 16
+                || transit_grants.iter().enumerate().any(|(i, grant)| {
+                    transit_grants[..i]
+                        .iter()
+                        .any(|prior| prior.same_authorization(grant))
+                })
+            {
+                return Err(Error::Invalid("PEERING_BAD_TRANSIT_GRANT"));
+            }
             trust.check_approval(self)?;
             trust.check_routes(&export_prefixes, &import_prefixes)?;
             local_grant.encode()?;
@@ -500,6 +513,8 @@ impl Node {
                 renewal: None,
                 #[cfg(target_os = "linux")]
                 rotation: Default::default(),
+                #[cfg(target_os = "linux")]
+                transit_pending: Default::default(),
                 route: Some(PeeringRoute {
                     context,
                     local_gateway: id.local_node,
@@ -743,6 +758,8 @@ impl Node {
                 renewal: None,
                 #[cfg(target_os = "linux")]
                 rotation: Default::default(),
+                #[cfg(target_os = "linux")]
+                transit_pending: Default::default(),
                 route: None,
                 attempt: None,
                 active: None,
@@ -890,6 +907,8 @@ impl Node {
         let frame = self.encode_dynamic(id, &payload, wall)?;
         self.send_dynamic_peering(endpoint, id, &frame, now)?;
         self.peering.dynamic_keepalive_mut(&key)?.sent(payload);
+        #[cfg(target_os = "linux")]
+        self.send_transit_updates(key, wall, now)?;
         Ok(())
     }
 
@@ -2254,12 +2273,19 @@ impl Node {
             .chain(registered.retiring.iter_mut().map(|old| &mut old.channel))
             .find(|entry| entry.local_label == label)
             .expect("checked channel");
+        let payload = entry.session.data.decrypt_e2e(&bytes[..len])?;
+        #[cfg(target_os = "linux")]
+        if let bee_core::session::E2ePayload::Transit(grant) = payload {
+            self.admission.signature(now)?;
+            self.telemetry.rx(endpoint.kind(), bytes.len());
+            return self.receive_transit_update(key, label, *grant, wall, now);
+        }
         let Some(packet) = registered.traffic.receive_packet(
             &mut self.reassembler,
             scope,
             source,
             epoch,
-            entry.session.data.decrypt_e2e(&bytes[..len])?,
+            payload,
             now,
         )?
         else {
@@ -3386,6 +3412,48 @@ mod tests {
             gateway
                 .peering_egress([10, 2, 0, 2].into(), source.into(), WALL)
                 .is_err()
+        );
+        // 续期走已建立的代发会话。首次确认丢失后可以重复发送，不进入业务收件队列。
+        let prior = only_link(&c).transit_grants[0].clone();
+        let mut renewed = prior.clone();
+        renewed.expires = WALL + 160;
+        let renewed = renewed.sign(&root).unwrap();
+        only_link_mut(&mut c).publish_transit(0, renewed.clone());
+        c.send_transit_updates(fallback.bytes(), WALL, 11).unwrap();
+        deliver(gateway, 11);
+        let _lost = datagram(&c);
+        assert!(gateway.receive_peering_ip(WALL, 11).is_none());
+        assert!(only_link(&c).transit_pending.contains(&0));
+        assert_eq!(
+            gateway
+                .peering_egress(destination.into(), source.into(), WALL + 60)
+                .unwrap()
+                .context,
+            fallback
+        );
+        c.send_transit_updates(fallback.bytes(), WALL, 11).unwrap();
+        deliver(gateway, 11);
+        deliver(&mut c, 11);
+        assert!(only_link(&c).transit_pending.is_empty());
+        assert!(c.receive_peering_ip(WALL, 11).is_none());
+        let label = gateway
+            .peering
+            .dynamic_session(fallback)
+            .unwrap()
+            .local_label;
+        assert!(matches!(
+            gateway.receive_transit_update(fallback.bytes(), label, prior, WALL, 11),
+            Err(Error::Invalid("PEERING_STALE_GRANT"))
+        ));
+        let mut invalid = renewed.clone();
+        invalid.expires += 1;
+        assert!(matches!(
+            gateway.receive_transit_update(fallback.bytes(), label, invalid, WALL, 11),
+            Err(Error::Invalid("TRANSIT_SIGNATURE_DENIED"))
+        ));
+        assert_eq!(
+            gateway.peering.dynamic_links[&fallback.bytes()].transit_grants[0],
+            renewed
         );
         assert!(a.close_dynamic_peering_session(only_link(a).id));
         // 模拟原直连持续中断，留出完整的跨网邻接公告周期。

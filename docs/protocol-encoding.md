@@ -78,7 +78,7 @@ EpochContextID = BLAKE3("mesh-epoch-ctx-v1\0" || h_final)[0..16]
 
 ## DATA 加密
 
-固定头 12 字节：`type:u8 || ttl:u8 || label:u16 || counter:u64`，之后依次为 AEAD 密文、16 字节 AEAD tag、生产路径上的 16 字节 HopTag。`type=0x11` 是完整 IP 包或已协商测速载荷，`0x12` 是加密分片。TTL 和 Label 非零；Label 为接收方本地值，中继可改写这两个字段，但不能改 Counter 或端到端密文。
+固定头 12 字节：`type:u8 || ttl:u8 || label:u16 || counter:u64`，之后依次为 AEAD 密文、16 字节 AEAD tag、生产路径上的 16 字节 HopTag。`type=0x11` 是完整 IP 包、已协商测速载荷或动态跨网过境许可，`0x12` 是加密分片。TTL 和 Label 非零；Label 为接收方本地值，中继可改写这两个字段，但不能改 Counter 或端到端密文。
 
 ```text
 AAD   = "mesh-data-v1\0" || type:u8 || scope[32] || initiator[32]
@@ -94,6 +94,12 @@ nonce = 0x00000000 || counter:u64_le        （12B）
 每个发送 Session 持有一个 `AtomicU64`，所有 Path 共用同一 Counter 空间，不按 Path 复制。分片在加密前一次性原子预留整组连续区间，任一片失败也不回滚已烧掉的号。接收侧以 `&mut` 串行化「窗口检查、认证、提交」：`Replay::allows` 失败即拒绝且不提交，AEAD 失败即拒绝且不提交，认证成功才 `commit`。认证成功但内层 IP 非法的 Counter 已被消耗。
 
 重放窗口固定 4096 位。达到 `2^32` 包或会话满 3600 秒后拒绝继续加密，必须重新握手、换新 Epoch 与新 Path/Label；旧 Epoch 通过旧 Label 排空，释放最后引用后才删除并清零 Session。Counter、密钥与 Label 不跨进程重启恢复。
+
+### 动态跨网许可续期
+
+只有动态跨网会话接纳明文开头为 `PTG1` 的过境许可。许可使用单个 `0x11` 帧，TTL 为 1，与业务包共用会话密钥、计数器和重放窗口。接收时仅当前活动通道可以更新许可，旧接收通道不能更新。许可不会进入 IP 收件队列或交给 TUN。
+
+明文为 `"PTG1" || schema:u8=1 || pair[32] || audience[32] || declaration[32] || source[18] || destination[18] || subject[32] || issuer[32] || ticket_revision:u64 || revision:u64 || not_before:u64 || expires:u64 || signature[64]`。地址段编码为地址族、16 字节地址和前缀长度，IPv4 使用映射地址。签名域为 `bee-peering-transit-grant-v1\0`。持有人发送续期，接收方核对当前声明、治理根签名、持有人及其票据，只允许与已配置许可等权且有效期延长的更新。接收方用反向加密通道回送同一许可作为确认。重复收到同一许可时重新确认，过时或越权更新不确认。
 
 ### 测速明文
 

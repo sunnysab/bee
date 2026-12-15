@@ -176,6 +176,15 @@ impl TransitGrant {
         Ok(())
     }
 
+    /// 等权续签仅改变生效时间、期限和签名。调用方仍须独立验签。
+    pub fn same_authorization(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.subject == other.subject
+            && self.issuer == other.issuer
+            && self.revision == other.revision
+            && self.ticket_revision == other.ticket_revision
+    }
+
     pub fn node_id(&self) -> NodeId {
         identity::node_id(&self.subject)
     }

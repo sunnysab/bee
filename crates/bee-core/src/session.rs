@@ -2,6 +2,7 @@
 use crate::control::FUTURE_ISSUE_SKEW_SECS;
 use crate::fragment::AuthenticatedFragment;
 use crate::identity::{Identity, NOISE, Trust};
+use crate::peering::transit::TransitGrant;
 use crate::replay::Replay;
 use crate::{
     EpochId, Error, NetworkId, NodeId, PathId, Result, SessionScope,
@@ -928,12 +929,12 @@ pub enum Decrypted {
     Fragment(AuthenticatedFragment),
 }
 
-/// Authenticated end-to-end payload. Only this crate can build a fragment or a
-/// Bench message, and a Bench plaintext is never an inner IP packet.
+/// 认证后的端到端载荷。测速消息和过境许可不交给 IP 转发层。
 pub enum E2ePayload {
     Packet(Vec<u8>),
     Fragment(AuthenticatedFragment),
     Bench(BenchMessage),
+    Transit(Box<TransitGrant>),
 }
 
 impl Session {
@@ -1065,6 +1066,22 @@ impl Session {
         })
     }
 
+    /// 动态跨网会话使用自己的 DATA 密钥和计数器传输过境许可，固定为单帧、单跳。
+    pub fn encrypt_transit(&self, grant: &TransitGrant, label: u16, now: u64) -> Result<Vec<u8>> {
+        if !matches!(self.aad.scope, SessionScope::Dynamic(_)) {
+            return Err(Error::Invalid("TRANSIT_WRONG_SESSION"));
+        }
+        let plaintext = grant.encode()?;
+        self.seal(
+            &plaintext,
+            bee_wire::DATA_PREFIX,
+            self.reserve(1, now)?,
+            label,
+            1,
+            true,
+        )
+    }
+
     /// Bench frames reuse the same `0x11` frame, Counter range and AEAD as IP.
     /// Never fragmented: one message, one frame, so TTL/Label/HopTag behaviour is unchanged.
     pub fn encrypt_bench(
@@ -1095,6 +1112,7 @@ impl Session {
             E2ePayload::Packet(packet) => Ok(Decrypted::Packet(packet)),
             E2ePayload::Fragment(fragment) => Ok(Decrypted::Fragment(fragment)),
             E2ePayload::Bench(_) => Err(Error::Invalid("BENCH_NOT_A_PACKET")),
+            E2ePayload::Transit(_) => Err(Error::Invalid("TRANSIT_NOT_A_PACKET")),
         }
     }
 
@@ -1124,8 +1142,7 @@ impl Session {
         })
     }
 
-    /// Authenticated payload classification: `0x12` is a fragment, a Bench magic
-    /// is a Bench message, anything else must be a whole inner IP packet.
+    /// 先按帧类型识别分片，再区分测速、动态跨网过境许可和完整 IP 包。
     ///
     /// A Bench plaintext only decodes after `negotiate_bench(true)`; without it the
     /// frame is refused with `BENCH_UNSUPPORTED`. Either way it never reaches a
@@ -1176,6 +1193,11 @@ impl Session {
                 return Err(Error::Invalid("BENCH_UNSUPPORTED"));
             }
             return Ok(E2ePayload::Bench(BenchMessage::decode(&plaintext)?));
+        }
+        if matches!(self.aad.scope, SessionScope::Dynamic(_)) && plaintext.starts_with(b"PTG1") {
+            return Ok(E2ePayload::Transit(Box::new(TransitGrant::decode(
+                &plaintext,
+            )?)));
         }
         validate_ip(&plaintext)?;
         Ok(E2ePayload::Packet(plaintext))

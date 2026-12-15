@@ -283,7 +283,7 @@ impl Node {
         let scope = current.scope;
         if grant.expires <= current.expires
             || grant.not_before < current.not_before
-            || grant.revision != current.revision
+            || !grant.same_authorization(current)
         {
             return Err(Error::Invalid("PEERING_STALE_GRANT"));
         }
@@ -305,7 +305,7 @@ impl Node {
             .dynamic_links
             .get_mut(&context.bytes())
             .expect("registered link");
-        link.transit_grants[index] = grant;
+        link.publish_transit(index, grant);
         link.renewal
             .as_mut()
             .expect("pending renewal")

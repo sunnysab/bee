@@ -177,6 +177,7 @@ impl PeeringTraffic {
                 packet
             }
             E2ePayload::Bench(_) => return Err(Error::Invalid("PEERING_BENCH_FORBIDDEN")),
+            E2ePayload::Transit(_) => return Err(Error::Invalid("TRANSIT_WRONG_SESSION")),
         };
         self.rx_packets += 1;
         Ok(Some(packet))
