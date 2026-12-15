@@ -92,7 +92,8 @@ impl Fixture {
             ticket_file: dir.0.join("ticket"),
             authorities: vec![self.root.public()],
             sequence_file: dir.0.join("sequence"),
-            bind_addresses: vec![SocketAddr::from(([127, 0, 0, 1], 0))],
+            // 独占回环地址，避免其他并发 DHT 用例抢先重用刚释放的 6881 端口。
+            bind_addresses: vec![SocketAddr::from(([127, 77, 0, 2], 0))],
             limits: Limits::default(),
             discovery: Config {
                 secret: dir.record(),
@@ -158,7 +159,7 @@ fn profiles_start_real_workers_and_authenticate_data() -> Result<()> {
     )?;
     assert_eq!(b.id(), f.b_id);
     let mesh = mesh_addr(&b)?;
-    let announcer = backend(&bootstrap)?;
+    let announcer = DhtBackend::open(*mesh.ip(), &bootstrap)?;
     settle();
     let _wan = announcer.lookup(f.key)?;
     announcer.announce(f.key, mesh)?;
