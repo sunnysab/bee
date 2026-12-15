@@ -25,6 +25,7 @@ use std::{
 };
 
 const QUEUE: usize = 64;
+const MAX_GOSSIP_PEERS: usize = 64;
 const NODE_GOSSIP_HISTORY: usize = 8;
 const REFRESH: u64 = 10_000;
 const CROSS_LINK_RETRY: u64 = 1_000;
@@ -60,6 +61,7 @@ enum Key {
 }
 enum FloodSource {
     Local,
+    LocalFor(NodeId),
     Peer(NodeId),
     Repair,
 }
@@ -1078,6 +1080,8 @@ impl Node {
             return Ok(());
         }
         e.autonomy.accepted += 1;
+        let joined_bootstrap =
+            matches!(&record.body, Body::Node { .. }) && e.autonomy.bootstrap.remove(&id);
         if matches!(&record.body, Body::Node { .. }) {
             if let Some(epoch) = observed_hop {
                 e.autonomy.observed_hops.insert(id, epoch);
@@ -1086,7 +1090,7 @@ impl Node {
                 .dial_after
                 .entry(id)
                 .or_insert(now.saturating_add(1000));
-            if e.autonomy.bootstrap.remove(&id) {
+            if joined_bootstrap {
                 e.autonomy.directory.remove(&id);
             }
             e.autonomy.directory.update(
@@ -1100,6 +1104,9 @@ impl Node {
                 wall,
                 now,
             )?;
+        }
+        if joined_bootstrap {
+            self.announce_to_neighbor(id, wall, now);
         }
         self.flood(
             member_record_key(&record.body, id)?,
@@ -1117,11 +1124,46 @@ impl Node {
             .keys()
             .copied()
             .filter(|peer| {
-                self.live(now).contains(peer) && self.check_member_lease(*peer, now, false).is_ok()
+                self.ready_transports(*peer, now).next().is_some()
+                    && self.check_member_lease(*peer, now, false).is_ok()
             })
-            .take(64)
+            .take(MAX_GOSSIP_PEERS)
             .collect()
     }
+
+    pub(crate) fn announce_to_neighbor(&mut self, peer: NodeId, wall: u64, now: u64) {
+        let own = self.id();
+        let Some(e) = self.enrollment.as_mut() else {
+            return;
+        };
+        let state = &mut e.autonomy;
+        // 引导方先发。入网方收到引导公告后再回复，避免其他成员过早开始打洞。
+        if state.bootstrap.contains(&peer) {
+            return;
+        }
+        let Some(record) = state.topology.node_record(&own, wall, now) else {
+            return;
+        };
+        // 只用空闲配额提前通知，给队列和常规补发的一份票据、一份拓扑记录留出位置。
+        let pending: usize = state.queue.iter().map(|entry| entry.targets.len()).sum();
+        if !state.output.can_take(pending + 3, now) {
+            return;
+        }
+        // 邻居可能在本机公告发出后才上线，复用原签名和期限，不等整轮拓扑补发。
+        let expires = record.expires;
+        match record.encode() {
+            Ok(bytes) => self.flood(
+                Key::Node(own),
+                bytes,
+                expires,
+                FloodSource::LocalFor(peer),
+                wall,
+                now,
+            ),
+            Err(error) => self.record_drop(error),
+        }
+    }
+
     fn flood(
         &mut self,
         key: Key,
@@ -1136,6 +1178,9 @@ impl Node {
         }
         let repair = matches!(source, FloodSource::Repair);
         let mut targets = self.gossip_peers(now);
+        if let FloodSource::LocalFor(peer) = source {
+            targets.retain(|id| *id == peer);
+        }
         if let FloodSource::Peer(ingress) = source {
             targets.retain(|peer| *peer != ingress);
         }
@@ -1157,6 +1202,12 @@ impl Node {
             let f = &mut s.queue[index];
             if f.bytes == bytes {
                 f.repair &= repair;
+                if let FloodSource::LocalFor(peer) = source
+                    && !f.targets.contains(&peer)
+                    && f.targets.len() < MAX_GOSSIP_PEERS
+                {
+                    f.targets.push_back(peer);
+                }
                 return;
             }
             if matches!(
@@ -3129,6 +3180,18 @@ pub(crate) mod tests {
         let advertised = state.topology.node_record(&own, WALL + 5, 5000).unwrap();
         let original = advertised.sequence;
         let body = advertised.body.clone();
+        let first = recipients[0].id();
+        let second = recipients[1].id();
+        for peer in [first, first, second] {
+            relay.announce_to_neighbor(peer, WALL + 5, 5000);
+        }
+        assert_eq!(
+            relay
+                .local_node_gossip_pending()
+                .copied()
+                .collect::<Vec<_>>(),
+            [first, second]
+        );
         for now in [5000, 6000, 7000] {
             let wall = WALL + now / 1000;
             relay.publish_record(body.clone(), wall, now).unwrap();

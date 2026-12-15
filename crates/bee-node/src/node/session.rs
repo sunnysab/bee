@@ -672,6 +672,10 @@ impl Node {
                         edge.until = now.saturating_add(60_000);
                         edge.ready = true;
                     }
+                    #[cfg(any(target_os = "linux", windows))]
+                    if !keep_udp_epoch {
+                        self.announce_to_neighbor(e.origin, wall, now);
+                    }
                     if let Some(old) = effects.retired_epoch {
                         self.forget_udp_pmtu(|key| key.peer == e.origin && key.hop_epoch == old);
                         self.transports.rebindings.invalidate_epoch(old);
