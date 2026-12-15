@@ -44,7 +44,7 @@ pub(crate) struct ForwardingSession {
     pub identity: ForwardingIdentity,
     pub generation: u64,
     pub data_epoch: EpochId,
-    // 授权硬期限不含可刷新的静态会话保活期限。
+    // 静态连接受双方票据限制，动态连接受委派凭据限制。
     pub authorized_until: u64,
     // 实际可转发的单调截止时间，包括会话活性期限。
     pub expires_at_ms: u64,
@@ -763,17 +763,12 @@ impl Node {
         {
             return Err(Error::Invalid("PEERING_MTU_UNSUPPORTED"));
         }
-        // 凭据期限限制连接，单代密钥期限和保活期限由每包的 live 检查执行。
-        let hard_deadline = local_deadline.min(channel.keys.gateway.deadline());
-        let forwarding_deadline = hard_deadline
+        // 连接跟踪只会缩短截止时间，不能把可轮换的证书期限固定到整条连接。
+        // 每代证书和密钥期限由 live 逐包校验。
+        let authorized_until = channel.ticket.claims.expires.min(ticket.claims.expires);
+        let forwarding_deadline = local_deadline
             .min(channel.lease)
             .min(channel.keepalive_deadline);
-        let authorized_until = channel
-            .keys
-            .gateway
-            .expires()
-            .min(ticket.claims.expires)
-            .min(wall.saturating_add((hard_deadline - now).div_ceil(1000)));
         Ok(ForwardingSession {
             identity: ForwardingIdentity::Static(channel.continuity),
             generation: 0,
@@ -2704,6 +2699,7 @@ mod tests {
         }
 
         let initial = a.peering_forwarding_session(context, WALL, 80_000).unwrap();
+        assert_eq!(initial.authorized_until, u64::MAX);
         let mut previous = initial.data_epoch;
         let seal = |ch: &Channel, now: u64| {
             let label = ch.remote_ready.unwrap().label;
