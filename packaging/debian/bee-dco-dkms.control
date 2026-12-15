@@ -1,5 +1,5 @@
 Package: bee-dco-dkms
-Version: @VERSION@-1
+Version: @VERSION@-2
 Architecture: all
 Maintainer: Bee Mesh contributors <bee@localhost>
 Section: kernel

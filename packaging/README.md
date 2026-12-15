@@ -46,7 +46,17 @@ dpkg-deb -e "$out"/deb/*.deb "$out/module-control"
 
 DKMS 配置通过 `BUILD_EXCLUSIVE_CONFIG="CONFIG_RUST"` 限制构建目标。在 DKMS 3.5.1 中，目标内核未启用该选项时，构建命令返回 77，`dkms autoinstall` 会跳过该模块。DKMS 需要能读取目标内核配置。旧版 DKMS 对该指令的支持及发行版安装钩子对退出码的处理可能不同，请查阅目标系统的手册。
 
-Arch 由 pacman 的 DKMS 和 depmod 钩子处理安装、升级与移除。Debian 的 DKMS 包在配置时调用 `/usr/lib/dkms/common.postinst` 注册并按发行版策略构建，移除或升级前通过 `dkms remove --all` 注销该版本。Debian 预编译包在配置和移除时对包名对应的内核运行 `depmod`。
+Arch 由 pacman 的 DKMS 钩子处理安装、升级与移除，并在需要时调用 `depmod`。即使只是发行修订号变化，升级钩子也会先移除旧构建，再按相同的 DKMS 模块版本重新编译。检查安装输出里的钩子错误，并用下文的 `dkms status` 和 `modinfo` 确认结果。
+
+在 Arch 客体内核启用 Rust 时，使用与该内核头文件匹配的发行版 Rust 编译器。可以在客体内对照以下两项。即使版本号相同，`rustup` 提供的编译器也可能无法读取 Arch 内核的 Rust 元数据。遇到 `E0514` 时先核对执行 DKMS 的账户实际使用的编译器和内核构建目录。
+
+```bash
+set -euo pipefail
+grep '^CONFIG_RUSTC_VERSION_TEXT=' "/usr/lib/modules/$(uname -r)/build/.config"
+rustc -Vv
+```
+
+Debian 的 DKMS 包在配置时调用 `/usr/lib/dkms/common.postinst` 注册并按发行版策略构建，移除或升级前通过 `dkms remove --all` 注销该版本。Debian 预编译包在配置和移除时对包名对应的内核运行 `depmod`。
 
 预编译脚本检查模块的 ELF 架构及 `vermagic` 中的内核版本。支持 x86_64 和 arm64，内核版本名须以小写字母或数字开头，其余字符可包含小写字母、数字、点、加号和连字符。比较两次构建时，固定源码、`SOURCE_DATE_EPOCH`、内核构建目录、工具链和构建参数，用 `cmp` 比较源码包、`build/kernel-dco/bee_dco.ko` 和发行包。Arch 的 `.BUILDINFO` 还记录绝对路径、打包者和已安装软件包，复现整个包须固定这些输入。遇到 Rust 元数据不兼容时，使用构建目标内核时的同发行版编译器和对应元数据，仅版本号相同不足以保证兼容。
 

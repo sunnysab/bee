@@ -1,7 +1,7 @@
 # Maintainer: Bee Mesh contributors
 pkgname=bee-dco-dkms
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Bee Mesh kernel data plane sources for DKMS"
 arch=('any')
 url='https://github.com/sunnysab/bee'
