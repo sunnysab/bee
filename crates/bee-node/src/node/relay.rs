@@ -14,6 +14,7 @@ use std::net::SocketAddr;
 pub(super) struct Runtime {
     backend: RelayBackend,
     active: Option<Active>,
+    candidates: Vec<Route>,
 }
 
 struct Active {
@@ -62,6 +63,7 @@ impl Node {
         node.relay = Some(Runtime {
             backend,
             active: None,
+            candidates: Vec::new(),
         });
         Ok(node)
     }
@@ -103,6 +105,7 @@ impl Node {
         self.relay = Some(Runtime {
             backend,
             active: None,
+            candidates: Vec::new(),
         });
         Ok(())
     }
@@ -315,7 +318,8 @@ impl Node {
         &self,
         now: u64,
         retained: Option<&[u16]>,
-    ) -> Result<Option<(Vec<Route>, u32)>> {
+        routes: &mut Vec<Route>,
+    ) -> Result<Option<u32>> {
         let runtime = &self.path_runtime;
         if self.transports.neighbors.len() < 2
             || !runtime.policy.allow_relay
@@ -324,7 +328,7 @@ impl Node {
         {
             return Err(Error::Invalid("DCO_RELAY_DENIED"));
         }
-        let mut routes = Vec::new();
+        routes.clear();
         let mut deadline = now.saturating_add(3000);
         for (label, binding) in runtime.paths.labels.bindings() {
             if binding.state != State::Active
@@ -393,7 +397,7 @@ impl Node {
             });
         }
         let seconds = (deadline.saturating_sub(now) / 1000) as u32;
-        Ok((!routes.is_empty() && seconds > 0).then_some((routes, seconds)))
+        Ok((!routes.is_empty() && seconds > 0).then_some(seconds))
     }
 
     pub(super) fn sync_kernel_relay(
@@ -402,7 +406,8 @@ impl Node {
         now: u64,
         retained: Option<&[u16]>,
     ) -> Result<()> {
-        let (routes, seconds) = match self.relay_routes(now, retained) {
+        let mut routes = std::mem::take(&mut self.relay.as_mut().expect("专用中继").candidates);
+        let seconds = match self.relay_routes(now, retained, &mut routes) {
             Ok(Some(ready)) => ready,
             Ok(None) => return self.stop_kernel_relay(wall, now),
             Err(error @ Error::Invalid(_)) if self.enrollment.is_some() => {
@@ -413,11 +418,13 @@ impl Node {
             }
             Err(error) => return Err(error),
         };
-        if let Some(active) = self.relay.as_mut().and_then(|relay| relay.active.as_mut()) {
+        let relay = self.relay.as_mut().expect("专用中继");
+        if let Some(active) = &mut relay.active {
             if active.binding.key.is_none() {
                 return self.stop_kernel_relay(wall, now);
             }
             if active.routes == routes {
+                relay.candidates = routes;
                 if now >= active.renew_at {
                     if let Err(error) = active.binding.renew(seconds) {
                         if error.raw_os_error() == Some(libc::ETIME) {
@@ -456,14 +463,13 @@ impl Node {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let relay = self.relay.as_mut().expect("专用中继");
         let labels = &mut self.path_runtime.paths.labels;
         let renew_at = now.saturating_add(500);
         let error = if let Some(active) = &mut relay.active {
             let key = labels.update_relay(&records, now)?;
             match active.binding.replace(key, seconds) {
                 Ok(()) => {
-                    active.routes = routes;
+                    relay.candidates = std::mem::replace(&mut active.routes, routes);
                     active.renew_at = renew_at;
                     return Ok(());
                 }
