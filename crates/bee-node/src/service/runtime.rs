@@ -1753,7 +1753,7 @@ async fn serve_config(
         if let Some(selection) = dataplane {
             match selection.mode {
                 crate::dco::Mode::Relay => node.enable_member_relay(selection.relay_backend())?,
-                crate::dco::Mode::Endpoint if selection.kernel() => node.enable_member_endpoint()?,
+                crate::dco::Mode::Endpoint if selection.kernel() => node.set_endpoint_backend(true, initial, 0)?,
                 crate::dco::Mode::Endpoint => {}
             }
             node.dataplane = Some(selection);

@@ -156,6 +156,11 @@ impl State {
         history.push_back(event);
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bootstrap_peers(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.seeds.keys().copied()
+    }
+
     pub(crate) fn request_refresh(&mut self) {
         self.next_publish = 0;
     }

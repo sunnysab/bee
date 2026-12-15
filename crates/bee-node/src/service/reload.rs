@@ -61,7 +61,7 @@ fn changed_field(fields: &[&'static str]) -> Option<&'static str> {
 }
 
 struct Candidate {
-    relay_backend: Option<crate::dco::Selection>,
+    dataplane: Option<crate::dco::Selection>,
     document: DocumentMut,
     value: Value,
     fields: connectivity::ReloadFields,
@@ -109,7 +109,7 @@ pub(super) struct Reload {
     disk_synced: bool,
     source_changed: bool,
     failed_bootstraps: bool,
-    failed_relay: bool,
+    failed_dataplane: bool,
     failed_connectivity: connectivity::ReloadFields,
 }
 
@@ -131,7 +131,7 @@ impl Reload {
             disk_synced: true,
             source_changed: false,
             failed_bootstraps: false,
-            failed_relay: false,
+            failed_dataplane: false,
             failed_connectivity: connectivity::ReloadFields::default(),
         })
     }
@@ -176,7 +176,7 @@ impl Reload {
         let degraded = !self.disk_synced
             || self.source_changed
             || self.failed_bootstraps
-            || self.failed_relay
+            || self.failed_dataplane
             || self.failed_connectivity.stun
             || self.failed_connectivity.mapping
             || self.failed_connectivity.dht;
@@ -220,20 +220,24 @@ impl Reload {
         let mut changes = Vec::new();
         let mut fields = connectivity::ReloadFields::default();
         let mut reload_bootstraps = false;
-        let mut relay_backend = None;
+        let mut dataplane = None;
         for (field, value) in &mut patch {
             match field.as_str() {
-                "kernel_relay" => {
-                    if !node.dedicated_relay() {
-                        return Err(Error::Invalid("RESTART_REQUIRED"));
-                    }
+                "kernel_relay" | "kernel_endpoint" => {
+                    let (name, mode) = match field.as_str() {
+                        "kernel_relay" if node.dedicated_relay() => {
+                            ("kernel_relay", crate::dco::Mode::Relay)
+                        }
+                        "kernel_endpoint" if node.endpoint_configured() => {
+                            ("kernel_endpoint", crate::dco::Mode::Endpoint)
+                        }
+                        _ => return Err(Error::Invalid("RESTART_REQUIRED")),
+                    };
                     let preference = crate::dco::Preference::parse(value).ok_or(BAD)?;
-                    relay_backend = Some(preference.select(
-                        crate::dco::Mode::Relay,
-                        node.transports.udp_local(0)?.is_ipv6(),
-                    )?);
-                    replace(document.as_table_mut(), "kernel_relay", value)?;
-                    changes.push("kernel_relay");
+                    dataplane =
+                        Some(preference.select(mode, node.transports.udp_local(0)?.is_ipv6())?);
+                    replace(document.as_table_mut(), name, value)?;
+                    changes.push(name);
                 }
                 "bootstraps" => {
                     reload_bootstraps = true;
@@ -361,6 +365,12 @@ impl Reload {
             reload_bootstraps,
             &self.bind_interfaces,
         )?;
+        if dataplane.is_some_and(|s| {
+            s.mode == crate::dco::Mode::Endpoint && s.requested != crate::dco::Preference::Userspace
+        }) && !acl.is_empty()
+        {
+            return Err(Error::Invalid("DCO_INCOMPATIBLE_CONFIG"));
+        }
         connectivity.preflight_reload(node, fields.dht, fields.stun, (wall, now))?;
         if let Some(pins) = &bootstraps {
             node.validate_bootstrap_reload(pins, wall, now)?;
@@ -372,7 +382,7 @@ impl Reload {
             None
         };
         Ok(Candidate {
-            relay_backend,
+            dataplane,
             document,
             value,
             fields,
@@ -592,12 +602,21 @@ impl Reload {
                 reason.get_or_insert("BOOTSTRAP_ACTIVATION_FAILED");
             }
         }
-        if let Some(selection) = candidate.relay_backend {
-            self.failed_relay = node
-                .set_relay_backend(selection.relay_backend(), context.wall, context.now)
-                .is_err();
-            if self.failed_relay {
-                reason.get_or_insert("RELAY_ACTIVATION_FAILED");
+        if let Some(selection) = candidate.dataplane {
+            let result = match selection.mode {
+                crate::dco::Mode::Relay => node
+                    .set_relay_backend(selection.relay_backend(), context.wall, context.now)
+                    .map_err(|_| "RELAY_ACTIVATION_FAILED"),
+                crate::dco::Mode::Endpoint if self.failed_bootstraps && selection.kernel() => {
+                    Err("BOOTSTRAP_ACTIVATION_FAILED")
+                }
+                crate::dco::Mode::Endpoint => node
+                    .set_endpoint_backend(selection.kernel(), context.wall, context.now)
+                    .map_err(|_| "ENDPOINT_ACTIVATION_FAILED"),
+            };
+            self.failed_dataplane = result.is_err();
+            if let Err(failure) = result {
+                reason.get_or_insert(failure);
             } else {
                 node.dataplane = Some(selection);
             }
@@ -748,6 +767,7 @@ pub(super) fn flatten(patch: &Value) -> Result<BTreeMap<String, Value>> {
             key.as_str(),
             "bootstraps"
                 | "kernel_relay"
+                | "kernel_endpoint"
                 | "packet_acl"
                 | "path_policy"
                 | "path_policy.governance"

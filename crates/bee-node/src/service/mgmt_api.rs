@@ -277,6 +277,9 @@ fn failure(id: Value, failure: Error) -> Value {
         Error::Invalid(reason @ ("DCO_FAMILY_NOT_FOUND" | "DCO_FEATURES_UNSUPPORTED")) => {
             return error(id, "UNSUPPORTED", reason);
         }
+        Error::Invalid(reason @ "DCO_INCOMPATIBLE_CONFIG") => {
+            return error(id, "INVALID_ARGUMENT", reason);
+        }
         Error::Invalid(reason @ "DCO_PERMISSION_DENIED") => {
             return error(id, "PERMISSION_DENIED", reason);
         }

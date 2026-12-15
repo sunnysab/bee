@@ -73,30 +73,58 @@ fn is_local_install_error(error: &Error) -> bool {
 impl Node {
     pub(crate) const MAX_KERNEL_ENDPOINTS: usize = 4;
 
-    pub(crate) fn enable_member_endpoint(&mut self) -> Result<()> {
-        let peers: Vec<_> = self
-            .transports
-            .neighbors
-            .keys()
+    pub(crate) fn set_endpoint_backend(&mut self, kernel: bool, wall: u64, now: u64) -> Result<()> {
+        let enabled = !self.kernel_endpoints.is_empty();
+        if kernel == enabled {
+            return Ok(());
+        }
+        if !kernel {
+            // 全部解绑确认后才能开放用户态 DATA。解绑失败时保留内核所有权标记。
+            self.stop_kernel_endpoint(wall, now)?;
+            for entry in std::mem::take(&mut self.kernel_endpoints) {
+                self.retire_peer_business(entry.peer, wall, now);
+            }
+            return Ok(());
+        }
+
+        let enrollment = self
+            .enrollment
+            .as_ref()
+            .ok_or(Error::Invalid("DCO_BAD_ENDPOINT"))?;
+        // 运行中可能发现了更多邻居，只有明确配置的引导对端可以接管内核槽位。
+        let peers: Vec<_> = enrollment
+            .autonomy
+            .bootstrap_peers()
             .filter(|id| self.trust.member(id).is_ok_and(|m| m.data))
-            .copied()
             .map(|peer| Peer { peer, active: None })
             .collect();
         if peers.is_empty()
             || peers.len() > Self::MAX_KERNEL_ENDPOINTS
-            || self.enrollment.is_none()
             || self.access_gate.management_view.is_none()
             || self.native_io.native.is_some()
             || self.relay.is_some()
-            || !self.kernel_endpoints.is_empty()
             || !self.transports.require_hop_auth
-            || !self.session_engine.sessions.is_empty()
+            || !self.access_gate.local_packet_acl.is_empty()
+        {
+            return Err(Error::Invalid("DCO_BAD_ENDPOINT"));
+        }
+        let switching = self.endpoint_configured();
+        if switching {
+            // 持久化配置期间模块可能已卸载。先确认能力再停用原会话。
+            Binding::check_endpoint(self.transports.udp_local(0)?.is_ipv6())?;
+        } else if !self.session_engine.sessions.is_empty()
             || !self.session_engine.handshakes.is_empty()
         {
             return Err(Error::Invalid("DCO_BAD_ENDPOINT"));
         }
         for entry in &peers {
             self.connect_mesh(entry.peer)?;
+        }
+        // 已经处理过 DATA 的会话不再移交。新路径和计数器由新握手建立。
+        if switching {
+            for entry in &peers {
+                self.retire_peer_business(entry.peer, wall, now);
+            }
         }
         self.kernel_endpoints = peers;
         Ok(())
