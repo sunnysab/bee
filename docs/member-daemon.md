@@ -75,7 +75,7 @@ bootstraps = [
 ]
 ```
 
-中继只接受一个 IPv4 监听地址、2 至 4 个固定邻居，每个邻居使用唯一的 IPv4 地址和端口组合，路径模式使用默认的 `failover`。省略 `--policy`、`tcp`、`connectivity`、`routing` 和跨网配置。修改后端、邻居或发现配置需要重启。配置不兼容时返回 `DCO_INCOMPATIBLE_CONFIG`，内核能力不足时启动失败。
+中继只接受一个 IPv4 监听地址，至少配置两个邻居，数量上限由 `limits.neighbors` 决定。每个邻居使用唯一的 IPv4 地址和端口组合，路径模式使用默认的 `failover`。省略 `--policy`、`tcp`、`connectivity`、`routing` 和跨网配置。可通过 `bootstraps` 热更新增删邻居。新增邻居须有可用的邻居槽位且地址未被占用，握手完成后才可转发。更换同一邻居的地址或票据、修改后端或发现配置需要重启。内核能力不足时启动失败。
 
 ```sh
 bee member run --mode userspace /srv/bee/relay/member.toml

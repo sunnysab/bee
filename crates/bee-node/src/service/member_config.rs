@@ -1600,6 +1600,8 @@ pub(super) fn hot_options(
             &enrollment.roots,
             &binds,
             wall,
+            node.kernel_relay_selected()
+                .then_some(node.limits.neighbors),
         )?)
     } else {
         None
@@ -1614,11 +1616,13 @@ fn bootstraps(
     roots: &[[u8; 32]],
     binds: &[SocketAddr],
     wall: u64,
+    relay_limit: Option<usize>,
 ) -> Result<Bootstraps> {
     let mut bootstraps = Vec::new();
     let mut bootstrap_ids = BTreeSet::new();
     let mut lab_endpoints = BTreeSet::new();
-    for bootstrap in cfg.child("bootstraps").array(0..=4)? {
+    let range = relay_limit.map_or(0..=4, |limit| 2..=limit);
+    for bootstrap in cfg.child("bootstraps").array(range)? {
         bootstrap.keys(&["ticket_file", "endpoints"])?;
         let ticket_file = bootstrap.child("ticket_file");
         let ticket = ticket_file.ticket()?;
@@ -1638,6 +1642,9 @@ fn bootstraps(
                 return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
             }
             endpoints.push(address);
+        }
+        if relay_limit.is_some() && !matches!(endpoints.as_slice(), [SocketAddr::V4(_)]) {
+            return Err(bootstrap.error("DCO_INCOMPATIBLE_CONFIG"));
         }
         ticket.verify(network, roots, wall)?;
         let peer = node_id(&ticket.claims.subject);
@@ -2006,12 +2013,20 @@ impl Config {
             dht_seeds_path(&dht)?;
         }
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
-        let bootstraps = bootstraps(&cfg, network, local, &roots, &binds, initial)?;
         let kernel_relay = cfg
             .optional("kernel_relay")
             .map(|field| field.flag())
             .transpose()?
             .unwrap_or(false);
+        let bootstraps = bootstraps(
+            &cfg,
+            network,
+            local,
+            &roots,
+            &binds,
+            initial,
+            kernel_relay.then_some(limits.neighbors),
+        )?;
         let kernel_endpoint = cfg
             .optional("kernel_endpoint")
             .map(|field| field.flag())
@@ -2020,8 +2035,7 @@ impl Config {
         if (kernel_relay || kernel_endpoint)
             && (mode != runtime::Mode::Userspace
                 || native
-                || (kernel_relay
-                    && (!ticket.claims.relay || ticket.claims.data || bootstraps.len() < 2))
+                || (kernel_relay && (!ticket.claims.relay || ticket.claims.data))
                 || (kernel_endpoint
                     && (ticket.claims.relay
                         || !ticket.claims.data

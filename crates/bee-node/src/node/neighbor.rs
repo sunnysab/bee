@@ -70,8 +70,12 @@ impl Node {
     fn add_peer_active(&mut self, id: NodeId, addresses: Vec<SocketAddr>) -> Result<()> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
-        if self.relay.is_some() || self.direct.is_some() {
-            return Err(Error::Invalid("DCO_FIXED_NEIGHBORS"));
+        if self.direct.is_some()
+            || (self.relay.is_some()
+                && (self.transports.neighbors.contains_key(&id)
+                    || !matches!(addresses.as_slice(), [SocketAddr::V4(_)])))
+        {
+            return Err(Error::Invalid("DCO_BAD_NEIGHBOR"));
         }
         self.trust.member(&id)?;
         if id == self.id()

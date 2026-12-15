@@ -165,10 +165,9 @@ impl Reload {
             return Err(Error::Invalid("RELOAD_BUSY"));
         }
         let mut patch = flatten(patch)?;
-        if (node.kernel_relay_selected() || node.direct.is_some())
-            && patch
-                .keys()
-                .any(|key| key == "bootstraps" || key.starts_with("connectivity."))
+        if (node.direct.is_some() && patch.contains_key("bootstraps"))
+            || ((node.kernel_relay_selected() || node.direct.is_some())
+                && patch.keys().any(|key| key.starts_with("connectivity.")))
         {
             return Err(Error::Invalid("RESTART_REQUIRED"));
         }
