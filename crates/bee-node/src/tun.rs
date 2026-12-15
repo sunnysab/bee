@@ -90,7 +90,7 @@ pub struct Tun {
     vnet: bool,
     /// Segments cut from one super packet, handed out before the next read.
     segments: VecDeque<Vec<u8>>,
-    /// Reused buffer for one header-bearing frame; grown on first use and never shrunk.
+    /// 收发复用一个帧缓冲区，分段和返回给调用方的包独立持有数据。
     scratch: Vec<u8>,
     /// Frames refused before any packet was handed out. A refused frame is dropped and counted,
     /// never escalated into a process-level error, so one bad frame cannot end the member.
@@ -309,38 +309,21 @@ impl Tun {
             return Ok(Some(segment));
         }
         if !self.vnet {
-            // One byte above the MTU: the packet itself is the whole frame, so a small stack buffer
-            // is enough and the shared scratch stays unused on a plain device. The descriptor and
-            // the buffer are two disjoint borrows, which is why the read loop lives here rather
-            // than in a method that would borrow the whole handle twice.
-            let mut buffer = vec![0u8; self.mtu + 1];
-            let file = self
-                .file
-                .as_mut()
-                .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
-            let len = loop {
-                match file.try_io(tokio::io::Interest::READABLE, |mut fd| fd.read(&mut buffer)) {
-                    Ok(0) => return Err(Error::Invalid("TUN_DEVICE_CLOSED")),
-                    Ok(len) => break len,
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
-                    Err(error) => return Err(error.into()),
-                }
+            let mtu = self.mtu;
+            let Some(packet) = self.read_frame()? else {
+                return Ok(None);
             };
-            self.progressed = true;
-            validate_packet_at(&buffer[..len], self.mtu)?;
-            return Ok(Some(buffer[..len].to_vec()));
+            validate_packet_at(packet, mtu)?;
+            return Ok(Some(packet.to_vec()));
         }
         // At most this many frames are examined per call, so a device that keeps producing frames
         // this module refuses cannot hold the caller in one read indefinitely.
         for _ in 0..MAX_REFUSED_SCAN {
             let mtu = self.mtu;
-            let Some(frame) = self.read_super_frame()? else {
+            let Some(frame) = self.read_frame()? else {
                 return Ok(None);
             };
-            let decoded = decode_frame_at(frame, mtu);
-            self.progressed = true;
-            match decoded {
+            match decode_frame_at(frame, mtu) {
                 Ok(segments) => {
                     self.segments = segments;
                     return Ok(self.segments.pop_front());
@@ -370,23 +353,27 @@ impl Tun {
         std::mem::take(&mut self.progressed)
     }
 
-    /// 读取一帧并按实际长度借用句柄中的缓冲区。缓冲区比允许的最大帧多一个字节，
-    /// 超长帧会触发长度限制，分段结果拥有独立的输出缓冲区。
-    fn read_super_frame(&mut self) -> Result<Option<&mut [u8]>> {
-        let capacity = VNET_HDR + SUPER_MAX + 1;
-        if self.scratch.len() < capacity {
-            self.scratch.resize(capacity, 0);
+    fn frame_buffer(scratch: &mut Vec<u8>, len: usize) -> &mut [u8] {
+        if scratch.len() < len {
+            scratch.resize(len, 0);
         }
-        // The descriptor and the buffer are taken as two disjoint fields, so no second borrow of
-        // the whole handle is needed and the loop can stay here.
+        &mut scratch[..len]
+    }
+
+    fn read_frame(&mut self) -> Result<Option<&mut [u8]>> {
+        // 比允许的最大帧多读一个字节，以便识别截断。MTU 降低后也只读当前上限。
+        let capacity = if self.vnet {
+            VNET_HDR + SUPER_MAX
+        } else {
+            self.mtu
+        } + 1;
+        let frame = Self::frame_buffer(&mut self.scratch, capacity);
         let file = self
             .file
             .as_mut()
             .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
         let len = loop {
-            match file.try_io(tokio::io::Interest::READABLE, |mut fd| {
-                fd.read(&mut self.scratch)
-            }) {
+            match file.try_io(tokio::io::Interest::READABLE, |mut fd| fd.read(frame)) {
                 Ok(0) => return Err(Error::Invalid("TUN_DEVICE_CLOSED")),
                 Ok(len) => break len,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -394,31 +381,27 @@ impl Tun {
                 Err(error) => return Err(error.into()),
             }
         };
-        Ok(Some(&mut self.scratch[..len]))
+        self.progressed = true;
+        Ok(Some(&mut frame[..len]))
     }
 
-    /// One packet is one write, and only a complete write counts as success. A device that carries
-    /// the offload header gets it in front of every packet: all zero, so nothing is asked of the
-    /// kernel and `VIRTIO_NET_HDR_F_DATA_VALID` is not claimed either. Without the header the frame
-    /// is the packet itself, byte for byte.
+    /// 单包一次写入。普通 VNET 包的头部必须全部清零，不沿用先前读到的卸载标志。
     pub fn write_packet(&mut self, packet: &[u8]) -> Result<()> {
         validate_packet_at(packet, self.mtu)?;
-        if !self.vnet {
-            return self.write_frame(packet);
-        }
-        let mut frame = Vec::with_capacity(VNET_HDR + packet.len());
-        frame.resize(VNET_HDR, 0);
-        frame.extend_from_slice(packet);
-        self.write_frame(&frame)
+        let frame = if self.vnet {
+            let frame = Self::frame_buffer(&mut self.scratch, VNET_HDR + packet.len());
+            frame[..VNET_HDR].fill(0);
+            frame[VNET_HDR..].copy_from_slice(packet);
+            frame
+        } else {
+            packet
+        };
+        Self::write_frame(self.file.as_ref(), frame)
     }
 
-    /// A short write is reported as an error instead of being retried into a second frame, and a
-    /// full device queue surfaces as `WouldBlock` rather than as a silently dropped packet.
-    fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
-        let file = self
-            .file
-            .as_mut()
-            .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
+    /// 短写不能拆成第二帧重试；队列满时向上层报告 WouldBlock。
+    fn write_frame(file: Option<&crate::runtime::Io<File>>, frame: &[u8]) -> Result<()> {
+        let file = file.ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
         loop {
             match file.try_io(tokio::io::Interest::WRITABLE, |mut fd| fd.write(frame)) {
                 Ok(written) if written == frame.len() => return Ok(()),
@@ -1081,7 +1064,7 @@ impl Tun {
     }
 
     pub(crate) fn write_tcp_run(&mut self, run: TcpRun) -> Result<()> {
-        self.write_frame(&run.finish())
+        Self::write_frame(self.file.as_ref(), &run.finish())
     }
 }
 
@@ -1877,6 +1860,11 @@ mod tests {
     #[test]
     fn the_header_is_prepended_exactly_once_and_left_clear() {
         let (mut tun, wire) = Tun::test_pair_with(true).unwrap();
+        // 先读入带校验和卸载标志的帧，下一次写入不能继承旧头部或多余的尾部数据。
+        let (previous, ip) = needs_csum_packet(false);
+        wire.send(&plain_frame(previous, ip, TCP_CSUM_OFFSET))
+            .unwrap();
+        assert!(tun.read_packet().unwrap().is_some());
         let packet = ipv4(20 + 8, 20);
         tun.write_packet(&packet).unwrap();
         let mut received = [0u8; 128];
@@ -2277,7 +2265,7 @@ mod tests {
         let mut super_packets = 0usize;
         let mut slices = 0usize;
         for _ in 0..4000 {
-            let frame = tun.read_super_frame().expect("read the device");
+            let frame = tun.read_frame().expect("read the device");
             let Some(frame) = frame else {
                 if received.len() >= payload.len() {
                     break;
