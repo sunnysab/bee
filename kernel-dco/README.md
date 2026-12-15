@@ -2,7 +2,7 @@
 
 `bee_dco.ko` 是 Linux 树外实验模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 UDP socket 上中继 Bee DATA，或作为一个 IPv4 对端的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
 
-Linux 上的 `Node::bind_relay` 支持专用中继，`bee_node::dco::Binding` 提供显式控制接口。常规 `Node::bind` 和成员守护进程默认使用用户态后端。纯中继成员可通过 [`kernel_relay`](../docs/member-daemon.md#内核中继) 启用自动授权。模块限在自有隔离 QEMU 客体中使用。旧的 `BEED` 明文路径不提供认证，不能用于 VPN 通信。
+Linux 上的 `Node::bind_relay` 支持专用中继，`bee_node::dco::Binding` 提供显式控制接口。常规 `Node::bind` 和成员守护进程默认使用用户态后端。纯中继成员可通过 [`kernel_relay`](../docs/member-daemon.md#内核中继) 启用自动授权。模块限在自有隔离 QEMU 客体中使用。模块仅处理已授权的 Bee DATA，其他 UDP 负载交给用户态。
 
 ## 编译
 
@@ -67,11 +67,11 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 ## Bee DATA 中继
 
-使用 Generic Netlink family `bee_dco`，版本为 1。配置命令要求管理员权限。`CAPS_GET` 返回的 `FEATURES` 位掩码中，`0x02` 表示支持 `RELAY_SET`，`0x08` 表示续约和解绑会校验绑定身份，`0x10` 表示支持绑定时设置租约。自动授权的中继额外要求 `0x20`。中继和端点都要求 `0x08`、`0x10` 及对应的模式能力。缺少所需能力时保留用户态后端，禁止改用 `SOCKET_SET` 发送真实 DATA。
+使用 Generic Netlink family `bee_dco`，版本为 1。配置命令要求管理员权限。`CAPS_GET` 返回的 `FEATURES` 位掩码中，`0x02` 表示支持 `RELAY_SET`，`0x08` 表示续约和解绑会校验绑定身份，`0x10` 表示支持绑定时设置租约。自动授权的中继额外要求 `0x20`。中继和端点都要求 `0x08`、`0x10` 及对应的模式能力。缺少所需能力时，显式请求内核后端会返回错误。
 
 1. 在客体中绑定专用 IPv4 UDP socket。控制程序只为已验证来源地址、路径、方向密钥和有效期的全新路径签发授权，租约不得超过授权剩余期限。
 2. 在调用进程可写且归其所有的密钥环中创建专用 `logon` 密钥，描述以 `bee:relay:` 开头。载荷是按入向标签严格递增排列的记录，每条 166 字节，无填充。双向中继分别安装两条记录。
-3. 发送 `RELAY_SET`（15），携带 `SOCKET_FD`（21）、`LEASE_SECONDS`（22）和 `KEY_SERIAL`（30），属性均为本机字节序 `u32`。命令一次性绑定整个表并启动租约，活动期间重复绑定返回 `EBUSY`。此表独立于明文路径的 peer、路由和 `KEY_INSTALL`。
+3. 发送 `RELAY_SET`（15），携带 `SOCKET_FD`（21）、`LEASE_SECONDS`（22）和 `KEY_SERIAL`（30），属性均为本机字节序 `u32`。命令一次性绑定整个表并启动租约，活动期间重复绑定返回 `EBUSY`。独立的 peer、路由和 `KEY_INSTALL` 配置不授予转发权限。
 4. 加密绑定生效后，续约（`LEASE_SET`）和解绑（`SOCKET_CLEAR`，11）都必须携带原 socket 的 `SOCKET_FD` 和原授权的 `KEY_SERIAL`。只接受同一 socket 对象和序列号，旧绑定的请求返回 `ESTALE`。已过期或撤销的授权不能续约（`ETIME`），仍可显式解绑。
 5. 解绑命令停用绑定，等待网络读者退出，撤销专用密钥并清除内存。该密钥只用于一次绑定。更换路径或密钥时使用新的认证上下文；禁止用新序列号重新导入旧上下文来重置窗口。控制程序不能同时在用户态处理已交给内核的 DATA。
 
@@ -111,25 +111,17 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 端点只处理完整的 `0x11` DATA 帧。内层 IPv4 地址须与授权地址对一致，`bee0` 的 MTU 应不超过帧预算减 44 字节。接收端验证 HopAuth、AEAD 和内层地址后，在同一把锁下提交逐跳和端到端窗口。IPv6、Bee 分片重组、多对端和动态策略使用用户态后端。
 
-## 明文实验 socket
-
-Generic Netlink family 版本为 1，`SOCKET_SET` 命令号为 10，`SOCKET_CLEAR` 命令号为 11。`SOCKET_SET` 的 `SOCKET_FD` 属性号为 21，内容为本机字节序 `u32`。发送请求的进程必须持有这个 UDP socket 的文件描述符，命令需要管理员权限。一次只能接管一个初始网络命名空间中的 socket，且 socket 上不得已有封装处理器或 `sk_user_data`。
-
-带 `BEED` 前缀的 UDP 负载由模块消费；其后依次为网络字节序 `u32 peer_id`、`u16 flags`、`u16 len` 和 `len` 字节的 IPv4 包。peer 必须已启用。其他 UDP 负载继续交给用户态 socket。此占位格式与真实 Bee 协议不兼容。
-
-卸载前必须发送 `SOCKET_CLEAR`。接管期间模块持有 socket 文件和模块引用；用户关闭文件描述符或进程退出不会自动解绑，端口仍被占用，模块也无法卸载。`SOCKET_CLEAR` 恢复封装相关设置并释放模块引用；如果用户仍持有 socket，清理不会关闭它。接管期间不要修改 socket 的 `UDP_ENCAP`、UDP GRO 或组播 loop 设置，也不要强制卸载模块。
+同一时间只能绑定初始网络命名空间中的一个 UDP socket。该 socket 必须尚未设置封装处理器或 `sk_user_data`。接管期间请勿修改 `UDP_ENCAP`、UDP GRO 和组播 loop 设置。卸载前显式解绑或等待最后一个外部文件引用释放后的自动解绑。
 
 ## 控制面租约
 
-租约默认关闭，`RELAY_SET` 和 `ENDPOINT_SET` 在安装成功时启动租约。`LEASE_SET` 命令号为 12，需要管理员权限；属性 `LEASE_SECONDS` 编号为 22，本机字节序 `u32`，取值为 1 至 60 秒。加密绑定只通过 `LEASE_SET` 续约，重复安装、解绑和修改明文配置均不延长已有加密授权。未绑定加密后端时，成功执行的明文配置命令仍按当前租约时长续约。查询和自测命令不会续约。
+租约默认关闭，`RELAY_SET` 和 `ENDPOINT_SET` 在安装成功时启动租约。`LEASE_SET` 命令号为 12，需要管理员权限；属性 `LEASE_SECONDS` 编号为 22，本机字节序 `u32`，取值为 1 至 60 秒。`LEASE_SET` 显式续约，`RELAY_REPLACE` 同步更新租约。普通配置和查询命令不延长授权。
 
 `LEASE_GET` 命令号为 13，返回属性 `LEASE_SECONDS`（22，`u32`）、`LEASE_ACTIVE`（23，`u8`）、`LEASE_REMAINING_MS`（24，`u32`）和 `LEASE_EXPIRATIONS`（25，`u64`），多字节数值均为本机字节序。过期时 active 仍为 1，剩余时间为 0。`STATE_GET` 新增 `TX_LEASE_EXPIRED` 属性（26，`u64`），统计因租约过期而丢弃的发送包。
 
-明文实验模式下，租约过期后发送路径丢弃数据包，接收路径丢弃带 `BEED` 前缀的报文；其他 UDP 报文仍交给用户态。socket、peer 和路由保留，成功续约后明文转发自动恢复。
-
 ## QEMU 客体内验证
 
-以下命令仅验证模块加载与卸载，需要客体 root 权限、kmod 和 iproute2。`udp_tunnel` 编入内核时可省略 `modprobe`。验证真实中继需要按上述格式安装授权，使用匹配的 Bee 端点发送密文并核对解密结果。`socket-test.py` 使用明文实验格式，不能验证真实中继。
+以下命令仅验证模块加载与卸载，需要客体 root 权限、kmod 和 iproute2。`udp_tunnel` 编入内核时可省略 `modprobe`。验证真实中继需要按上述格式安装授权，使用匹配的 Bee 端点发送密文并核对解密结果。另可在加载模块后，从 `genl ctrl get name bee_dco` 输出中取出数字 ID 作为 `FAMILY_ID`，用 `python3 socket-test.py "$FAMILY_ID"` 验证旧命令拒绝、HopAuth 转发、控制分流、解绑和卸载。该脚本需要 Python 3、keyutils 和可写的用户密钥环，成功后模块已卸载。
 
 ```sh
 cd kernel-dco

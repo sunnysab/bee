@@ -269,7 +269,7 @@ void bee_endpoint_xmit(struct bee_offload *offload, struct sk_buff *skb)
 	}
 	atomic64_inc(&bee_stats.tx_encapsulated);
 	atomic64_add(len, &bee_stats.tx_bytes);
-	if (bee_dco_udp_send(skb, true, direction->path.target, direction->path.target_port))
+	if (bee_dco_udp_send(skb, direction->path.target, direction->path.target_port))
 		atomic64_inc(&bee_stats.tx_udp_errors);
 	else
 		atomic64_inc(&bee_stats.tx_udp_sent);
@@ -337,7 +337,7 @@ int bee_offload_receive(struct bee_offload *offload, struct sk_buff *skb)
 	put_unaligned(direction->path.outgoing, (__be16 *)(header + 2));
 	if (skb_store_bits(skb, 0, header, sizeof(header)) || !bee_hop_mac(direction, skb, true))
 		goto drop;
-	bee_dco_udp_send(skb, true, direction->path.target, direction->path.target_port);
+	bee_dco_udp_send(skb, direction->path.target, direction->path.target_port);
 	return 0;
 drop:
 	kfree_skb(skb);

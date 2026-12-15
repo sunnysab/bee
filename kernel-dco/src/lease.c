@@ -61,20 +61,6 @@ int bee_lease_set(u32 seconds, bool renew)
 	return 0;
 }
 
-void bee_lease_renew(void)
-{
-	unsigned long now;
-
-	spin_lock_bh(&lease_lock);
-	now = jiffies;
-	check_expired(now);
-	if (lease.active) {
-		lease.expires = now + lease.seconds * HZ;
-		lease.expired = false;
-	}
-	spin_unlock_bh(&lease_lock);
-}
-
 bool bee_lease_expired(void)
 {
 	bool expired;

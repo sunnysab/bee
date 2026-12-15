@@ -60,7 +60,5 @@ enum bee_dco_prefix_attr {
 
 extern struct genl_family bee_dco_family;
 void bee_dco_config_free(void);
-bool bee_route_lookup(u32 addr, u32 *peer_id);
-bool bee_peer_endpoint(u32 id, __be32 *addr, __be16 *port);
 
 #endif

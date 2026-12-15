@@ -12,7 +12,6 @@ struct bee_dco_lease_snapshot {
 };
 
 int bee_lease_set(u32 seconds, bool renew);
-void bee_lease_renew(void);
 bool bee_lease_expired(void);
 void bee_lease_get(struct bee_dco_lease_snapshot *snapshot);
 void bee_lease_stop(void);
