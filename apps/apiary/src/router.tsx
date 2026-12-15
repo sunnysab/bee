@@ -23,7 +23,7 @@ const topologyRoute = createRoute({ getParentRoute: () => rootRoute, path: '/top
 const membersRoute = createRoute({ getParentRoute: () => rootRoute, path: '/members', validateSearch: memberSearch, component: MembersArea })
 const managementRoute = createRoute({ getParentRoute: () => rootRoute, path: '/management', validateSearch: tabSearch(['acl', 'ipam', 'commits', 'audit', 'capabilities'], 'acl'), component: ManagementArea })
 const packagesRoute = createRoute({ getParentRoute: () => rootRoute, path: '/packages', beforeLoad: ({ location }) => { throw redirect({ to: '/members', search: { ...location.search, tab: 'packages' } }) } })
-const diagnosticsRoute = createRoute({ getParentRoute: () => rootRoute, path: '/diagnostics', validateSearch: tabSearch(['trace', 'connectivity', 'routing'], 'trace'), component: DiagnosticsArea })
+const diagnosticsRoute = createRoute({ getParentRoute: () => rootRoute, path: '/diagnostics', validateSearch: tabSearch(['trace', 'connectivity', 'routing', 'dataplane'], 'trace'), component: DiagnosticsArea })
 const settingsRoute = createRoute({ getParentRoute: () => rootRoute, path: '/settings', validateSearch: tabSearch(['config', 'create', 'join'], 'config'), component: SettingsArea })
 
 const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: '/', beforeLoad: ({ location }) => { throw redirect({ to: '/overview', search: location.search }) } })

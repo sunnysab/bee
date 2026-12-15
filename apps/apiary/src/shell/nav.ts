@@ -23,6 +23,7 @@ export const NAV_GROUPS: NavGroup[] = [
   { id: 'local', label: '本机', items: [
     { id: 'diagnostics', label: '诊断', path: '/diagnostics', icon: Stethoscope, tabs: [
       { id: 'trace', label: '追踪' }, { id: 'connectivity', label: '连通性' }, { id: 'routing', label: '路由' },
+      { id: 'dataplane', label: '数据面与跨网' },
     ] },
     { id: 'settings', label: '设置', path: '/settings', icon: Settings, tabs: [
       { id: 'config', label: '节点配置' }, { id: 'create', label: '创建网络' }, { id: 'join', label: '加入网络' },

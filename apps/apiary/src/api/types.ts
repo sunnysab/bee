@@ -86,7 +86,31 @@ export interface ManagementStatus {
   capacity: ManagementCapacity | null
 }
 
+interface KernelRole {
+  enabled: boolean
+  active: boolean
+}
+
+interface PeeringMapping {
+  context: string
+  local_gateway: string
+  role: string
+  handshake: string
+  last_rejection?: string | null
+  traffic?: { tx_frames: number; tx_bytes: number; rx_frames: number; rx_bytes: number } | null
+}
+
 export interface NodeStatus {
+  kernel_endpoint?: KernelRole
+  kernel_relay?: KernelRole
+  kernel_dataplane?: {
+    mode?: string
+    active?: boolean
+    active_endpoints?: number
+    error?: string
+    counters?: Record<string, number>
+  } | null
+  peering?: { configured: boolean; mappings: PeeringMapping[] }
   node_id: Hex32
   network_id: Hex6
   alias: string | null

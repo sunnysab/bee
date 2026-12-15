@@ -9,13 +9,10 @@ import { ReadGate } from '../../shell/queryState'
 import { TraceTab } from './TraceTab'
 import { ConnectivityTab } from './ConnectivityTab'
 import { RoutingTab } from './RoutingTab'
+import { DataplaneTab } from './DataplaneTab'
 
-
-/** 诊断：追踪（从已有路径推导）与连通性（connectivity.status）。 */
 export function DiagnosticsPage() {
-  const search = useSearch({ from: '/diagnostics' }) as { tab?: string }
-  const tab =
-    search.tab === 'connectivity' ? 'connectivity' : search.tab === 'routing' ? 'routing' : 'trace'
+  const { tab } = useSearch({ from: '/diagnostics' })
   const node = useNodeStatus()
   const paths = usePaths()
   const connectivity = useConnectivity()
@@ -31,6 +28,7 @@ export function DiagnosticsPage() {
               size="sm"
               icon={<RefreshCw size={16} strokeWidth={1.75} />}
               onClick={() => {
+                void node.refetch()
                 void paths.refetch()
                 void connectivity.refetch()
               }}
@@ -68,6 +66,10 @@ export function DiagnosticsPage() {
             localId={node.data?.node_id ?? null}
             alias={node.data?.alias ?? '本机'}
           />
+        </ReadGate>
+      ) : tab === 'dataplane' ? (
+        <ReadGate query={node} method="node.status" loading="读取数据面与跨网状态…">
+          {node.data && <DataplaneTab node={node.data} />}
         </ReadGate>
       ) : tab === 'routing' ? (
         <ReadGate query={node} method="config.get" loading="读取中…">
