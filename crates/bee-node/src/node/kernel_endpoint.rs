@@ -372,3 +372,48 @@ impl Node {
         Ok(())
     }
 }
+
+impl Node {
+    pub(crate) fn reload_kernel_endpoints(
+        &mut self,
+        peers: &[NodeId],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if self.kernel_endpoints.is_empty() {
+            return Ok(());
+        }
+        // 端点集合非空也表示禁止用户态收发，整组替换时仍要保持该限制。
+        debug_assert!(!peers.is_empty());
+        for &peer in peers {
+            if !self.kernel_endpoints.iter().any(|entry| entry.peer == peer) {
+                self.kernel_endpoints.push(Peer { peer, active: None });
+            }
+        }
+
+        // 邻居撤下时已吊销相关路径的密钥。清理失败也要继续撤销其余端点，避免轮询重新安装。
+        let mut result = Ok(());
+        for index in (0..self.kernel_endpoints.len()).rev() {
+            let entry = &self.kernel_endpoints[index];
+            let peer = entry.peer;
+            if !peers.contains(&peer) {
+                result = result.and(self.stop_endpoint(index, wall, now));
+                if let Some(active) = self.kernel_endpoints.remove(index).active {
+                    self.retire_endpoint(active.grant, wall, now);
+                }
+                result = result.and(self.disconnect_mesh(peer, wall, now));
+                self.retire_peer_business(peer, wall, now);
+            } else if entry
+                .active
+                .as_ref()
+                .is_some_and(|active| active.binding.key.is_none())
+            {
+                result = result.and(self.stop_endpoint(index, wall, now));
+            }
+        }
+        for &peer in peers {
+            result = result.and(self.connect_mesh(peer));
+        }
+        result
+    }
+}

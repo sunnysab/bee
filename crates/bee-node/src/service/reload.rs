@@ -169,9 +169,8 @@ impl Reload {
             return Err(Error::Invalid("RELOAD_BUSY"));
         }
         let mut patch = flatten(patch)?;
-        if (!node.kernel_endpoints.is_empty() && patch.contains_key("bootstraps"))
-            || ((node.dedicated_relay() || !node.kernel_endpoints.is_empty())
-                && patch.keys().any(|key| key.starts_with("connectivity.")))
+        if (node.dedicated_relay() || !node.kernel_endpoints.is_empty())
+            && patch.keys().any(|key| key.starts_with("connectivity."))
         {
             return Err(Error::Invalid("RESTART_REQUIRED"));
         }
@@ -515,8 +514,14 @@ impl Reload {
         }
         node.set_local_packet_acl(candidate.acl);
         if let Some(pins) = candidate.bootstraps {
+            let endpoints: Vec<_> = pins
+                .iter()
+                .filter(|(ticket, _)| ticket.claims.data)
+                .map(|(ticket, _)| bee_core::identity::node_id(&ticket.claims.subject))
+                .collect();
             self.failed_bootstraps = node
                 .replace_bootstraps(pins, context.wall, context.now)
+                .and_then(|()| node.reload_kernel_endpoints(&endpoints, context.wall, context.now))
                 .is_err();
             if self.failed_bootstraps {
                 reason.get_or_insert("BOOTSTRAP_ACTIVATION_FAILED");

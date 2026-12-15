@@ -1593,7 +1593,7 @@ pub(super) fn hot_options(
             .enrollment
             .as_ref()
             .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
-        Some(bootstraps(
+        let pins = bootstraps(
             &cfg,
             node.trust.network,
             node.id(),
@@ -1601,11 +1601,26 @@ pub(super) fn hot_options(
             &binds,
             wall,
             node.dedicated_relay().then_some(node.limits.neighbors),
-        )?)
+        )?;
+        if !node.kernel_endpoints.is_empty() && !compatible_endpoint_pins(&pins, &binds) {
+            return Err(diagnostic("DCO_INCOMPATIBLE_CONFIG", "$.bootstraps"));
+        }
+        Some(pins)
     } else {
         None
     };
     Ok((acl, connectivity, pins))
+}
+
+fn compatible_endpoint_pins(pins: &Bootstraps, binds: &[SocketAddr]) -> bool {
+    let [local] = binds else {
+        return false;
+    };
+    pins.iter().any(|(ticket, _)| ticket.claims.data)
+        && pins.iter().all(|(ticket, endpoints)| {
+            (ticket.claims.data || ticket.claims.relay)
+                && crate::dco::compatible_neighbor(*local, endpoints)
+        })
 }
 
 fn bootstraps(
@@ -2041,15 +2056,9 @@ impl Config {
                 || (kernel_endpoint
                     && (ticket.claims.relay
                         || !ticket.claims.data
-                        || bootstraps.iter().all(|(ticket, _)| !ticket.claims.data)
-                        || bootstraps
-                            .iter()
-                            .any(|(ticket, _)| !ticket.claims.data && !ticket.claims.relay)
+                        || !compatible_endpoint_pins(&bootstraps, &binds)
                         || !packet_acl.is_empty()))
                 || binds.len() != 1
-                || bootstraps
-                    .iter()
-                    .any(|(_, endpoints)| !crate::dco::compatible_neighbor(binds[0], endpoints))
                 || tcp.is_some()
                 || routing.is_some()
                 || path_mode != ScheduleMode::Failover

@@ -70,10 +70,9 @@ impl Node {
     fn add_peer_active(&mut self, id: NodeId, addresses: Vec<SocketAddr>) -> Result<()> {
         self.check_native()?;
         #[cfg(target_os = "linux")]
-        if !self.kernel_endpoints.is_empty()
-            || (self.relay.is_some()
-                && (self.transports.neighbors.contains_key(&id)
-                    || !crate::dco::compatible_neighbor(self.transports.udp_local(0)?, &addresses)))
+        if (self.relay.is_some() || !self.kernel_endpoints.is_empty())
+            && (self.transports.neighbors.contains_key(&id)
+                || !crate::dco::compatible_neighbor(self.transports.udp_local(0)?, &addresses))
         {
             return Err(Error::Invalid("DCO_BAD_NEIGHBOR"));
         }
