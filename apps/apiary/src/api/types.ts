@@ -87,6 +87,8 @@ export interface ManagementStatus {
 }
 
 interface KernelRole {
+  requested?: 'auto' | 'kernel' | 'userspace' | null
+  fallback_reason?: string | null
   enabled: boolean
   active: boolean
 }

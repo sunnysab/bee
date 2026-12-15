@@ -2,6 +2,34 @@ import type { NodeStatus } from '../../api/types'
 import { formatBytes } from '../../lib/format'
 import { Empty, FactRow, Section, StatusText } from '../../shell/primitives'
 
+const preferences = { auto: '自动选择', kernel: '指定内核', userspace: '指定用户态' }
+
+function fallbackReason(code: string) {
+  switch (code) {
+    case 'DCO_FAMILY_NOT_FOUND': return '未找到 bee_dco 的 Generic Netlink family'
+    case 'DCO_FEATURES_UNSUPPORTED': return '内核不支持所需的角色或地址族'
+    case 'DCO_PERMISSION_DENIED': return '系统拒绝内核能力查询'
+    case 'DCO_CHECK_TIMEOUT': return '内核能力查询超时'
+    default: return '未知原因'
+  }
+}
+
+function RolePreference({ label, role }: { label: string; role: NodeStatus['kernel_endpoint'] }) {
+  const requested = role?.requested
+  const reason = role?.fallback_reason
+  if (requested === null && !reason) return null
+  return (
+    <FactRow label={label}>
+      {requested ? `${preferences[requested] ?? '未知策略'}（${requested}）` : '未报告'}
+      {reason && (
+        <span className="mt-1 block [overflow-wrap:anywhere]">
+          <StatusText tone="warning">回退原因 · {fallbackReason(reason)}（{reason}）</StatusText>
+        </span>
+      )}
+    </FactRow>
+  )
+}
+
 function selection(node: NodeStatus) {
   const endpoint = node.kernel_endpoint?.enabled
   const relay = node.kernel_relay?.enabled
@@ -31,6 +59,8 @@ export function DataplaneTab({ node }: { node: NodeStatus }) {
     <>
       <Section title="本机数据面" meta="每 10 秒刷新">
         <div>
+          <RolePreference label="端点策略" role={node.kernel_endpoint} />
+          <RolePreference label="中继策略" role={node.kernel_relay} />
           <FactRow label="节点选择">{selection(node)}</FactRow>
           {kernel?.error ? (
             <FactRow label="内核查询失败" mono>

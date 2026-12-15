@@ -408,7 +408,34 @@ fn dataplane(status: &Value) -> (Level, String) {
         status["kernel_endpoint"]["enabled"].as_bool(),
         status["kernel_relay"]["enabled"].as_bool(),
     ) {
-        (Some(false), Some(false)) => return (Level::Ok, "使用用户态数据面".into()),
+        (Some(false), Some(false)) => {
+            for (key, role) in [("kernel_endpoint", "端点"), ("kernel_relay", "中继")] {
+                let policy = &status[key];
+                let Some(code) = policy["fallback_reason"].as_str() else {
+                    if policy["requested"] == "userspace" {
+                        return (Level::Ok, format!("{role}按配置使用用户态数据面"));
+                    }
+                    continue;
+                };
+                let reason = match code {
+                    "DCO_FAMILY_NOT_FOUND" => "未找到 bee_dco 的 Generic Netlink family",
+                    "DCO_FEATURES_UNSUPPORTED" => "内核不支持所需的角色或地址族",
+                    "DCO_PERMISSION_DENIED" => "系统拒绝内核能力查询",
+                    "DCO_CHECK_TIMEOUT" => "内核能力查询超时",
+                    _ => "未知原因",
+                };
+                let selection = if policy["requested"] == "auto" {
+                    "自动选择时"
+                } else {
+                    ""
+                };
+                return (
+                    Level::Warning,
+                    format!("{role}{selection}回退到用户态，{reason}（{code}）"),
+                );
+            }
+            return (Level::Ok, "使用用户态数据面".into());
+        }
         (Some(true), Some(false)) => ("端点", "endpoint"),
         (Some(false), Some(true)) => ("中继", "relay"),
         _ => return (Level::Warning, "无法确定运行中的数据面模式".into()),
