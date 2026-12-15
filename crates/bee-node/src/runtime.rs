@@ -150,6 +150,8 @@ mod descriptor {
         pub trait Descriptor {}
         impl Descriptor for std::fs::File {}
         impl Descriptor for std::net::UdpSocket {}
+        #[cfg(target_os = "linux")]
+        impl Descriptor for netlink_sys::Socket {}
         impl Descriptor for std::net::TcpStream {}
         impl Descriptor for std::net::TcpListener {}
     }
@@ -159,6 +161,10 @@ mod descriptor {
     impl Descriptor for std::fs::File {}
     impl Descriptor for std::net::UdpSocket {
         // UDP 发送同步返回结果；订阅可写会在每次发送后无谓地唤醒事件线程。
+        const INTEREST: Interest = Interest::READABLE;
+    }
+    #[cfg(target_os = "linux")]
+    impl Descriptor for netlink_sys::Socket {
         const INTEREST: Interest = Interest::READABLE;
     }
     impl Descriptor for std::net::TcpStream {}
