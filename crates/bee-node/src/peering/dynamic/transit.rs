@@ -1,11 +1,18 @@
-//! 仅在已认证的动态跨网通道上同步同一许可的续期和持有人停用通知。对端回送相同签名作为确认。
+//! 已认证的动态通道承载许可续期、持有人停用和独立的治理根撤销查询。
 use super::{DynamicLink, Node};
 use bee_core::{
     Error, Result,
     peering::transit::{
-        TransitExpectation, TransitGrant, TransitScope, TransitWithdrawal, VerifiedTransitGrant,
+        TransitExpectation, TransitGrant, TransitQuery, TransitScope, TransitWithdrawal,
+        VerifiedTransitGrant,
     },
 };
+
+enum Outbound {
+    Configured(usize),
+    Query(TransitQuery),
+    Notice(TransitWithdrawal),
+}
 
 impl DynamicLink {
     pub(crate) fn transit_status(&self, wall: u64) -> Option<serde_json::Value> {
@@ -25,6 +32,7 @@ impl DynamicLink {
             "earliest_expires": expires,
             "expired": expired,
             "withdrawn": self.transit_withdrawals.len(),
+            "root_revoked": self.transit_withdrawals.values().filter(|w| w.from_root()).count(),
             "pending_ack": pending,
         }))
     }
@@ -32,21 +40,38 @@ impl DynamicLink {
     pub(crate) fn install_remote_withdrawal(
         &mut self,
         withdrawal: TransitWithdrawal,
-    ) -> Result<usize> {
-        let index = self
-            .transit_grants
-            .iter()
-            .position(|grant| {
-                grant.node_id() == self.id.remote_node
-                    && grant.issuer == self.id.remote_root
-                    && withdrawal.matches(grant)
-            })
-            .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))?;
-        withdrawal.verify(&self.transit_grants[index])?;
-        if self.transit_withdrawals.insert(index, withdrawal).is_none() {
+    ) -> Result<()> {
+        let mut found = false;
+        for index in 0..self.transit_grants.len() {
+            let grant = &self.transit_grants[index];
+            if grant.node_id() != self.id.remote_node
+                || grant.issuer != self.id.remote_root
+                || grant.scope.pair != self.id.pair
+                || !withdrawal.matches(grant)
+            {
+                continue;
+            }
+            if !found {
+                withdrawal.verify(grant)?;
+                found = true;
+            }
+            self.remember_withdrawal(index, withdrawal.clone());
+        }
+        found
+            .then_some(())
+            .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))
+    }
+
+    fn remember_withdrawal(&mut self, index: usize, withdrawal: TransitWithdrawal) {
+        // 迟到的持有人通知不得覆盖独立的治理根证明。
+        if self
+            .transit_withdrawals
+            .get(&index)
+            .is_none_or(|old| !old.from_root() && withdrawal.from_root())
+        {
+            self.transit_withdrawals.insert(index, withdrawal);
             self.transit_dirty = true;
         }
-        Ok(index)
     }
 
     pub(crate) fn publish_transit(&mut self, index: usize, grant: VerifiedTransitGrant) {
@@ -84,10 +109,93 @@ impl Node {
                 .expect("已登记链路");
             link.transit_withdrawals.insert(index, withdrawal);
             link.transit_pending.insert(index);
-            if let Err(error) = self.send_transit_frame(key, index, now) {
+            if let Err(error) = self.send_transit_frame(key, Outbound::Configured(index), now) {
                 self.record_drop(error);
             }
         }
+    }
+
+    // 对端配置中的代发链路可以离线。只通过同一网络对、同一声明和受众的其他会话查询。
+    fn remote_transit_slots(
+        &self,
+        key: [u8; 32],
+    ) -> impl Iterator<Item = ([u8; 32], usize, &VerifiedTransitGrant)> {
+        let source = &self.peering.dynamic_links[&key];
+        let expected = &source.active.as_ref().expect("活动通道").trust.expected;
+        self.peering
+            .dynamic_links
+            .iter()
+            .filter(move |(other, link)| {
+                **other != key
+                    && link.id.pair == source.id.pair
+                    && link.id.remote_root == source.id.remote_root
+            })
+            .flat_map(move |(&other, link)| {
+                link.transit_grants
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(i, grant)| {
+                        (grant.issuer == link.id.remote_root
+                            && grant.node_id() == link.id.remote_node
+                            && grant.scope.pair == link.id.pair
+                            && grant.scope.declaration == expected.declaration
+                            && grant.scope.audience == expected.audience)
+                            .then_some((other, i, grant))
+                    })
+            })
+    }
+
+    pub(super) fn query_transit_revocations(
+        &mut self,
+        key: [u8; 32],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let queries: std::collections::BTreeSet<_> = self
+            .remote_transit_slots(key)
+            .filter(|(other, i, grant)| {
+                grant.expires > wall
+                    && !self.peering.dynamic_links[other]
+                        .transit_withdrawals
+                        .contains_key(i)
+            })
+            .map(|(_, _, grant)| TransitQuery::for_grant(grant))
+            .collect();
+        if queries.is_empty() {
+            return Ok(());
+        }
+        // 每次保活最多查询一条链路的许可容量，轮换起点避免长期遗漏后面的地址对。
+        let start = ((now / super::KEEPALIVE_INTERVAL_MS * 16) % queries.len() as u64) as usize;
+        for query in queries
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(queries.len().min(16))
+        {
+            self.send_transit_frame(key, Outbound::Query(*query), now)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn receive_transit_query(
+        &mut self,
+        key: [u8; 32],
+        label: u16,
+        query: TransitQuery,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let entry = self.peering.dynamic_links[&key]
+            .active
+            .as_ref()
+            .filter(|entry| {
+                entry.local_label == label && self.live_dynamic_forwarding(entry, wall, now)
+            })
+            .ok_or(Error::Invalid("PEERING_WRONG_ORIGIN"))?;
+        if let Some(notice) = self.answer_transit_query(query, entry.local_grant.declaration) {
+            self.send_transit_frame(key, Outbound::Notice(notice), now)?;
+        }
+        Ok(())
     }
 
     pub(super) fn receive_transit_withdrawal(
@@ -104,6 +212,26 @@ impl Node {
         }) {
             return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
         }
+        if withdrawal.from_root() {
+            let mut matches = self
+                .remote_transit_slots(key)
+                .filter(|(_, _, grant)| withdrawal.matches(grant))
+                .peekable();
+            let (_, _, grant) = matches
+                .peek()
+                .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))?;
+            // 同一组候选已核对同一治理根，签名绑定整个批准版本，不依赖特定持有人。
+            withdrawal.verify(grant)?;
+            let slots: Vec<_> = matches.map(|(other, i, _)| (other, i)).collect();
+            for (other, i) in slots {
+                self.peering
+                    .dynamic_links
+                    .get_mut(&other)
+                    .expect("已登记链路")
+                    .remember_withdrawal(i, withdrawal.clone());
+            }
+            return Ok(());
+        }
         let own_ack = link.transit_withdrawals.iter().find_map(|(&index, sent)| {
             (sent == &withdrawal && link.transit_grants[index].node_id() == link.id.local_node)
                 .then_some(index)
@@ -117,8 +245,8 @@ impl Node {
             link.transit_pending.remove(&index);
             return Ok(());
         }
-        let index = link.install_remote_withdrawal(withdrawal)?;
-        self.send_transit_frame(key, index, now)
+        link.install_remote_withdrawal(withdrawal.clone())?;
+        self.send_transit_frame(key, Outbound::Notice(withdrawal), now)
     }
 
     pub(super) fn send_transit_updates(
@@ -144,12 +272,12 @@ impl Node {
             })
             .collect();
         for index in pending {
-            self.send_transit_frame(key, index, now)?;
+            self.send_transit_frame(key, Outbound::Configured(index), now)?;
         }
         Ok(())
     }
 
-    fn send_transit_frame(&mut self, key: [u8; 32], index: usize, now: u64) -> Result<()> {
+    fn send_transit_frame(&mut self, key: [u8; 32], message: Outbound, now: u64) -> Result<()> {
         let link = &self.peering.dynamic_links[&key];
         let entry = link
             .active
@@ -161,17 +289,22 @@ impl Node {
         let path = self
             .peering_key(link.id.remote_node, entry.endpoint, &entry.session.hop)
             .ok_or(Error::Invalid("PEERING_OUTPUT_DENIED"))?;
-        let mut frame = if let Some(withdrawal) = link.transit_withdrawals.get(&index) {
-            entry
-                .session
-                .data
-                .encrypt_transit_withdrawal(withdrawal, remote.label, now / 1000)?
-        } else {
-            entry.session.data.encrypt_transit(
-                &link.transit_grants[index],
-                remote.label,
-                now / 1000,
-            )?
+        let data = &entry.session.data;
+        let mut frame = match message {
+            Outbound::Configured(index) => match link.transit_withdrawals.get(&index) {
+                Some(notice) => {
+                    data.encrypt_transit_withdrawal(notice, remote.label, now / 1000)?
+                }
+                None => {
+                    data.encrypt_transit(&link.transit_grants[index], remote.label, now / 1000)?
+                }
+            },
+            Outbound::Query(query) => {
+                data.encrypt_transit_query(query, remote.label, now / 1000)?
+            }
+            Outbound::Notice(notice) => {
+                data.encrypt_transit_withdrawal(&notice, remote.label, now / 1000)?
+            }
         };
         frame.extend(
             entry
@@ -273,7 +406,7 @@ impl Node {
             link.transit_grants[index] = grant;
             link.transit_dirty = true;
         }
-        self.send_transit_frame(key, index, now)
+        self.send_transit_frame(key, Outbound::Configured(index), now)
     }
 }
 

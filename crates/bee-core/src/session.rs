@@ -2,7 +2,7 @@
 use crate::control::FUTURE_ISSUE_SKEW_SECS;
 use crate::fragment::AuthenticatedFragment;
 use crate::identity::{Identity, NOISE, Trust};
-use crate::peering::transit::{TransitGrant, TransitWithdrawal};
+use crate::peering::transit::{TransitGrant, TransitQuery, TransitWithdrawal};
 use crate::replay::Replay;
 use crate::{
     EpochId, Error, NetworkId, NodeId, PathId, Result, SessionScope,
@@ -936,6 +936,7 @@ pub enum E2ePayload {
     Bench(BenchMessage),
     Transit(Box<TransitGrant>),
     TransitWithdrawal(TransitWithdrawal),
+    TransitQuery(TransitQuery),
 }
 
 impl Session {
@@ -1072,6 +1073,15 @@ impl Session {
         self.seal_transit(&grant.encode()?, label, now)
     }
 
+    pub fn encrypt_transit_query(
+        &self,
+        query: TransitQuery,
+        label: u16,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        self.seal_transit(&query.encode(), label, now)
+    }
+
     pub fn encrypt_transit_withdrawal(
         &self,
         withdrawal: &TransitWithdrawal,
@@ -1125,9 +1135,9 @@ impl Session {
             E2ePayload::Packet(packet) => Ok(Decrypted::Packet(packet)),
             E2ePayload::Fragment(fragment) => Ok(Decrypted::Fragment(fragment)),
             E2ePayload::Bench(_) => Err(Error::Invalid("BENCH_NOT_A_PACKET")),
-            E2ePayload::Transit(_) | E2ePayload::TransitWithdrawal(_) => {
-                Err(Error::Invalid("TRANSIT_NOT_A_PACKET"))
-            }
+            E2ePayload::Transit(_)
+            | E2ePayload::TransitWithdrawal(_)
+            | E2ePayload::TransitQuery(_) => Err(Error::Invalid("TRANSIT_NOT_A_PACKET")),
         }
     }
 
@@ -1209,7 +1219,12 @@ impl Session {
             }
             return Ok(E2ePayload::Bench(BenchMessage::decode(&plaintext)?));
         }
-        if matches!(self.aad.scope, SessionScope::Dynamic(_)) && plaintext.starts_with(b"PTW1") {
+        if matches!(self.aad.scope, SessionScope::Dynamic(_)) && plaintext.starts_with(b"PTQ1") {
+            return Ok(E2ePayload::TransitQuery(TransitQuery::decode(&plaintext)?));
+        }
+        if matches!(self.aad.scope, SessionScope::Dynamic(_))
+            && TransitWithdrawal::is_notice(&plaintext)
+        {
             return Ok(E2ePayload::TransitWithdrawal(TransitWithdrawal::decode(
                 &plaintext,
             )?));

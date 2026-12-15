@@ -13,6 +13,9 @@ use std::net::{IpAddr, Ipv6Addr};
 const HEADER: &[u8; 5] = b"PTG1\x01";
 const DOMAIN: &[u8] = b"bee-peering-transit-grant-v1\0";
 const WITHDRAW: &[u8; 5] = b"PTW1\x01";
+const QUERY: &[u8; 5] = b"PTQ1\x01";
+const REVOKE: &[u8; 5] = b"PTR1\x01";
+const REVOKE_DOMAIN: &[u8] = b"bee-transit-revocation-v1\0";
 const WITHDRAW_DOMAIN: &[u8] = b"bee-transit-withdrawal-v1\0";
 pub const TRANSIT_WITHDRAWAL_BYTES: usize = WITHDRAW.len() + 32 + 64;
 const BAD: Error = Error::Invalid("PEERING_BAD_TRANSIT_GRANT");
@@ -353,9 +356,72 @@ impl TransitGrant {
     }
 }
 
-/// 持有人签署的单向停用通知。它只能收回自己的代发，不代表治理根，也不能恢复授权。
+/// 只查询特定批准版本是否已失效，无需向其他成员发送持有人的许可。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TransitQuery {
+    key: [u8; 32],
+    revision: u64,
+}
+
+impl TransitQuery {
+    pub fn for_grant(grant: &TransitGrant) -> Self {
+        Self {
+            key: grant.scope.approval_key(),
+            revision: grant.revision,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        [QUERY.as_slice(), &self.key, &self.revision.to_be_bytes()].concat()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let body = bytes.strip_prefix(QUERY).ok_or(BAD)?;
+        let (key, rest) = body.split_first_chunk().ok_or(BAD)?;
+        let revision = u64::from_be_bytes(rest.try_into().map_err(|_| BAD)?);
+        if revision == 0 || *key == [0; 32] {
+            return Err(BAD);
+        }
+        Ok(Self {
+            key: *key,
+            revision,
+        })
+    }
+
+    fn revoked(&self, state: &State, declaration: [u8; 32]) -> bool {
+        state.peering_approval(&self.key).is_some_and(|entry| {
+            let approval = &entry.approval;
+            approval.generation == 1
+                && approval.digest == declaration
+                && approval.limits == self.key
+                && (approval.version > self.revision
+                    || (approval.version == self.revision && !approval.enabled))
+        })
+    }
+
+    /// 只为已撤销或被更高版本取代的批准签名。沉默不表示许可有效。
+    pub fn revocation(
+        &self,
+        root: &Identity,
+        state: &State,
+        declaration: [u8; 32],
+    ) -> Option<TransitWithdrawal> {
+        if root.public() != state.root() || !self.revoked(state, declaration) {
+            return None;
+        }
+        let authorization = peering_content_digest(&self.encode());
+        Some(TransitWithdrawal {
+            root: true,
+            authorization,
+            signature: root.sign(&[REVOKE_DOMAIN, &authorization].concat()),
+        })
+    }
+}
+
+/// 持有人只能停用自己的授权，治理根能撤销同一批准版本的全部许可。两者都不能恢复授权。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransitWithdrawal {
+    root: bool,
     authorization: [u8; 32],
     signature: [u8; 64],
 }
@@ -367,34 +433,53 @@ impl TransitWithdrawal {
         peering_content_digest(&bytes)
     }
 
-    fn input(authorization: &[u8; 32]) -> Vec<u8> {
-        [WITHDRAW_DOMAIN, authorization].concat()
+    pub fn from_root(&self) -> bool {
+        self.root
+    }
+
+    pub fn is_notice(bytes: &[u8]) -> bool {
+        bytes.starts_with(WITHDRAW) || bytes.starts_with(REVOKE)
     }
 
     pub fn matches(&self, grant: &TransitGrant) -> bool {
-        self.authorization == Self::authorization(grant)
+        self.authorization
+            == if self.root {
+                peering_content_digest(&TransitQuery::for_grant(grant).encode())
+            } else {
+                Self::authorization(grant)
+            }
     }
 
     pub fn verify(&self, grant: &TransitGrant) -> Result<()> {
         if !self.matches(grant) {
             return Err(Error::Invalid("TRANSIT_SCOPE_DENIED"));
         }
+        let (signer, domain) = if self.root {
+            (&grant.issuer, REVOKE_DOMAIN)
+        } else {
+            (&grant.subject, WITHDRAW_DOMAIN)
+        };
         identity::verify_signature(
-            &grant.subject,
-            &Self::input(&self.authorization),
+            signer,
+            &[domain, &self.authorization].concat(),
             &self.signature,
         )
         .map_err(|_| Error::Invalid("TRANSIT_SIGNATURE_DENIED"))
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        [WITHDRAW.as_slice(), &self.authorization, &self.signature].concat()
+        let header = if self.root { REVOKE } else { WITHDRAW };
+        [header.as_slice(), &self.authorization, &self.signature].concat()
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let body = bytes.strip_prefix(WITHDRAW).ok_or(BAD)?;
+        let root = bytes.starts_with(REVOKE);
+        let body = bytes
+            .strip_prefix(if root { REVOKE } else { WITHDRAW })
+            .ok_or(BAD)?;
         let (authorization, signature) = body.split_first_chunk().ok_or(BAD)?;
         Ok(Self {
+            root,
             authorization: *authorization,
             signature: signature.try_into().map_err(|_| BAD)?,
         })
@@ -418,19 +503,13 @@ impl VerifiedTransitGrant {
         if self.subject != holder.public() || self.issuer != state.root() {
             return None;
         }
-        let key = self.scope.approval_key();
-        let approval = &state.peering_approval(&key)?.approval;
-        if approval.generation != 1
-            || approval.digest != self.scope.declaration
-            || approval.limits != key
-            || approval.version < self.revision
-            || (approval.version == self.revision && approval.enabled)
-        {
+        if !TransitQuery::for_grant(self).revoked(state, self.scope.declaration) {
             return None;
         }
         let authorization = TransitWithdrawal::authorization(self);
         Some(TransitWithdrawal {
-            signature: holder.sign(&TransitWithdrawal::input(&authorization)),
+            root: false,
+            signature: holder.sign(&[WITHDRAW_DOMAIN, &authorization].concat()),
             authorization,
         })
     }

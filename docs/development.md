@@ -157,4 +157,6 @@ sudo -n timeout -k 3s 90s unshare -nmpf --mount-proc --propagation private --kil
 - `revoked` 表示成员 1 已同步撤销操作，应用仍在监听，新的连接超时，接收端没有待接受的连接，代发会话的业务发送计数未增加。
 - `withdrawal_restored` 表示停止代发网关并重启接收端后，接收端在没有网关重发的情况下恢复了停用记录。
 
+要单独验证治理根撤销路径，在上述 `exec` 行末尾加 `--offline-relay`。工具在恢复直连后停止代发网关，再提交撤销。此模式跳过失联回退和持有人通知检查。`root_revocation` 表示接收端已在原许可到期前取得治理根证明，随后再次验证直连收发。关闭签发端并重启接收端后，`withdrawal_restored` 的 `field` 应为 `root_revoked`。
+
 安装 `iperf3` 后，在上述 `exec` 行末尾加 `--load`，可在代发和直连时分别运行 8 秒单流 TCP 负载，使用端口 22223。每条 `load` 包含接收吞吐量（Mbps）、发送端重传次数、同时进行的小 TCP 回显延迟中位数和 P95（毫秒）。`queues` 按成员给出 UDP 接收缓冲上限、采样内存峰值（字节）和本轮套接字丢包增量。采样可能遗漏短时峰值，结果只适用于当前实验环境。

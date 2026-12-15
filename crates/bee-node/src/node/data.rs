@@ -276,7 +276,9 @@ impl Node {
                         };
                         packet
                     }
-                    E2ePayload::Transit(_) | E2ePayload::TransitWithdrawal(_) => {
+                    E2ePayload::Transit(_)
+                    | E2ePayload::TransitWithdrawal(_)
+                    | E2ePayload::TransitQuery(_) => {
                         return Err(Error::Invalid("TRANSIT_WRONG_SESSION"));
                     }
                     E2ePayload::Bench(message) => {

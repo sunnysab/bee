@@ -177,7 +177,9 @@ impl PeeringTraffic {
                 packet
             }
             E2ePayload::Bench(_) => return Err(Error::Invalid("PEERING_BENCH_FORBIDDEN")),
-            E2ePayload::Transit(_) | E2ePayload::TransitWithdrawal(_) => {
+            E2ePayload::Transit(_)
+            | E2ePayload::TransitWithdrawal(_)
+            | E2ePayload::TransitQuery(_) => {
                 return Err(Error::Invalid("TRANSIT_WRONG_SESSION"));
             }
         };

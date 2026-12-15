@@ -942,7 +942,10 @@ impl Node {
         self.send_dynamic_peering(endpoint, id, &frame, now)?;
         self.peering.dynamic_keepalive_mut(&key)?.sent(payload);
         #[cfg(target_os = "linux")]
-        self.send_transit_updates(key, wall, now)?;
+        {
+            self.send_transit_updates(key, wall, now)?;
+            self.query_transit_revocations(key, wall, now)?;
+        }
         Ok(())
     }
 
@@ -2317,6 +2320,12 @@ impl Node {
             .expect("checked channel");
         let payload = entry.session.data.decrypt_e2e(&bytes[..len])?;
         #[cfg(target_os = "linux")]
+        if let bee_core::session::E2ePayload::TransitQuery(query) = payload {
+            self.admission.signature(now)?;
+            self.telemetry.rx(endpoint.kind(), bytes.len());
+            return self.receive_transit_query(key, label, query, wall, now);
+        }
+        #[cfg(target_os = "linux")]
         if let bee_core::session::E2ePayload::TransitWithdrawal(withdrawal) = payload {
             self.admission.signature(now)?;
             self.telemetry.rx(endpoint.kind(), bytes.len());
@@ -3602,7 +3611,9 @@ mod tests {
         };
         assert!(forwarded(&c));
         assert_eq!(c.gateway_advertisement(wall, now, false).unwrap().len(), 1);
+        let query = bee_core::peering::transit::TransitQuery::for_grant(&renewed);
         c.attach_management_signer(root).unwrap();
+        assert!(c.answer_transit_query(query, scope.declaration).is_none());
         c.submit_config(revoke, wall, now).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !c.authorized_config().is_ok_and(|state| {
@@ -3668,6 +3679,28 @@ mod tests {
             gateway
                 .peering_forwarding_session(fallback, wall, now + 2)
                 .is_ok()
+        );
+        assert!(c.answer_transit_query(query, [0; 32]).is_none());
+        let proof = c.answer_transit_query(query, scope.declaration).unwrap();
+        assert!(proof.from_root());
+        assert!(!proof.matches(&newer));
+        let direct = contexts[0];
+        let label = gateway.peering.dynamic_session(direct).unwrap().local_label;
+        let mut forged = proof.encode();
+        *forged.last_mut().unwrap() ^= 1;
+        let invalid = bee_core::peering::transit::TransitWithdrawal::decode(&forged).unwrap();
+        assert!(matches!(
+            gateway.receive_transit_withdrawal(direct.bytes(), label, invalid, wall, now + 3),
+            Err(Error::Invalid("TRANSIT_SIGNATURE_DENIED"))
+        ));
+        assert!(
+            !gateway.peering.dynamic_links[&fallback.bytes()].transit_withdrawals[&0].from_root()
+        );
+        gateway
+            .receive_transit_withdrawal(direct.bytes(), label, proof, wall, now + 3)
+            .unwrap();
+        assert!(
+            gateway.peering.dynamic_links[&fallback.bytes()].transit_withdrawals[&0].from_root()
         );
     }
 

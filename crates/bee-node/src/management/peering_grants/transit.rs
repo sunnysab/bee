@@ -9,11 +9,30 @@ use bee_core::{
     management::peering_content_digest,
     peering::{
         WithdrawalTarget,
-        transit::{TRANSIT_GRANT_MAX_TTL_SECS, TransitExpectation, TransitGrant, TransitScope},
+        transit::{
+            TRANSIT_GRANT_MAX_TTL_SECS, TransitExpectation, TransitGrant, TransitQuery,
+            TransitScope, TransitWithdrawal,
+        },
     },
 };
 
 impl Node {
+    pub(crate) fn answer_transit_query(
+        &self,
+        query: TransitQuery,
+        declaration: [u8; 32],
+    ) -> Option<TransitWithdrawal> {
+        let plane = self.management_plane.as_ref()?;
+        if plane.busy || plane.disabled || plane.materialization_failed {
+            return None;
+        }
+        query.revocation(
+            plane.signer.as_ref()?,
+            self.authorized_config().ok()?,
+            declaration,
+        )
+    }
+
     pub(crate) fn transit_delegation(
         &self,
         audience: [u8; 32],

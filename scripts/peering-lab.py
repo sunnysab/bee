@@ -594,7 +594,7 @@ observations_file="{work/'observed0-0'}"
                 return False
         return True
 
-    def revoke(self, listener):
+    def revoke(self):
         result = self.info(
             "peering",
             "transit-revoke",
@@ -605,7 +605,10 @@ observations_file="{work/'observed0-0'}"
         )
         if not result["committed"]:
             raise RuntimeError("REVOCATION_NOT_COMMITTED")
-        self.sync(result["op_id"])
+        return result["op_id"]
+
+    def revoke_online(self, listener):
+        self.sync(self.revoke())
         self.wait("withdrawal_ack", self.withdrawal_confirmed)
         before = self.traffic(RELAY)
         try:
@@ -639,14 +642,33 @@ observations_file="{work/'observed0-0'}"
             raise RuntimeError("REVOKED_TRAFFIC_FORWARDED")
         report("revoked", relay_tx_delta=0)
         self.halt(RELAY)
+        self.check_restored("withdrawn")
+
+    def remote_transit(self):
+        return next(link["transit"] for link in self.links(DEST) if "transit" in link)
+
+    def revoke_offline(self, listener):
+        # 先停止持有人，确保它不可能收到撤销操作或签署停用通知。
+        self.halt(RELAY)
+        prior = self.remote_transit()
+        if prior["withdrawn"] or prior["expired"]:
+            raise RuntimeError("TRANSIT_ALREADY_INACTIVE")
+        self.revoke()
+        self.wait("root_revocation", lambda: self.remote_transit()["root_revoked"] == 1, 22)
+        if self.remote_transit()["expired"]:
+            raise RuntimeError("TRANSIT_EXPIRED_BEFORE_REVOCATION")
+        self.echo(listener, "direct_after_revocation", SOURCE)
+        self.halt(SOURCE)
+        self.check_restored("root_revoked")
+
+    def check_restored(self, field):
         self.halt(DEST)
         self.launch([DEST], "host")
-        # 此时还没有重新建立代发会话，接收方必须能从本地状态恢复停用记录。
-        if not any(link.get("transit", {}).get("withdrawn") == 1 for link in self.links(DEST)):
+        if self.remote_transit()[field] != 1:
             raise RuntimeError("WITHDRAWAL_LOST_ON_RESTART")
-        report("withdrawal_restored")
+        report("withdrawal_restored", field=field)
 
-    def run(self, load):
+    def run(self, load, offline_relay):
         self.enroll()
         self.configure()
         self.route(False)
@@ -665,10 +687,13 @@ observations_file="{work/'observed0-0'}"
             self.echo(listener, "direct", SOURCE)
             if load:
                 self.measure(listener, "direct")
+            if offline_relay:
+                self.revoke_offline(listener)
+                return
             self.route(False)
             self.wait("failover", lambda: self.ready(False), 37)
             self.echo(listener, "failover", RELAY)
-            self.revoke(listener)
+            self.revoke_online(listener)
 
 
 def receive(stream, size):
@@ -694,6 +719,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bee", required=True, type=Path)
     parser.add_argument("--load", action="store_true", help="直连和代发分别运行 8 秒 iperf3")
+    parser.add_argument("--offline-relay", action="store_true", help="撤销前停止代发网关，检查独立治理根证明")
     args = parser.parse_args()
     if (
         os.getpid() != 1
@@ -712,7 +738,7 @@ def main():
         os.chdir(work)
         processes = []
         try:
-            Lab(bee, Path(work), processes).run(args.load)
+            Lab(bee, Path(work), processes).run(args.load, args.offline_relay)
         finally:
             for process in reversed(processes):
                 stop(process)

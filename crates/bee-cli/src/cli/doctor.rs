@@ -786,8 +786,9 @@ fn inspect(options: &Options) -> Report {
                     gateway_selection(&mut report, mapping, context);
                     let transit = &mapping["transit"];
                     if let Some(count) = transit["withdrawn"].as_u64().filter(|&n| n > 0) {
+                        let revoked = transit["root_revoked"].as_u64().unwrap_or(0);
                         report.add("peering_transit", Level::Warning, format!(
-                            "{context} 有 {count} 份过境许可已由持有人停用。若需恢复，请确认新的治理批准修订号并重新签发和部署许可"
+                            "{context} 有 {count} 份过境许可已停用，其中 {revoked} 份有治理根撤销证明。若需恢复，请确认新的治理批准修订号并重新签发和部署许可"
                         ));
                     }
                     if let Some(count) = transit["expired"].as_u64().filter(|&n| n > 0) {

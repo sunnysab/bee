@@ -50,7 +50,7 @@ pub(super) fn restore(
         };
         let grant = TransitGrant::decode(record)?;
         remaining = tail;
-        if remaining.starts_with(b"PTW1") {
+        if TransitWithdrawal::is_notice(remaining) {
             let Some((record, tail)) = remaining.split_first_chunk::<TRANSIT_WITHDRAWAL_BYTES>()
             else {
                 return Err(bad);
@@ -60,7 +60,7 @@ pub(super) fn restore(
             if config
                 .transit_grants
                 .iter()
-                .any(|current| current.same_authorization(&grant))
+                .any(|current| current.issuer == grant.issuer && notice.matches(current))
             {
                 withdrawals.push(notice);
             }
