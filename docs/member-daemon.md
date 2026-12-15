@@ -148,6 +148,10 @@ bee member stop --socket '\\.\pipe\<配置中的管道名>'
 
 Windows host 仅支持本网成员间的本机 L3 流量：IPv4 使用 RFC 1918 地址，IPv6 使用 ULA，使用从治理视图确认的 `/32`、`/128`，MTU 为 1280。`tun.applied` 显示已回读确认的配置版本和设备代次，初次配置或撤路时可为空；发送环满时丢弃整包并累加 `tun.ring_full_drops`。可用本地命名管道或 Ctrl+C、Ctrl+Break 正常停止。Windows 不支持 Linux `--policy`、`host_config`、LAN 转发、NAT、Guest、Service 代理、跨网路由或 raw socket；可在操作系统防火墙中按应用、接口、端口配置访问范围。
 
+在 Windows `host` 模式下，本机 TUN 发往同网成员的非聚合流量遇到会话或路径尚未就绪时，最多等待 5 秒。所有目标共用一个队列，最多暂存 32 个包，包缓冲区总容量不超过 32 KiB。超限时丢弃新包。`bee member status` 的 `tun.waiting_packets` 和 `tun.waiting_bytes` 分别显示当前等待的包数和缓冲区总容量。
+
+发送前会复查源地址、目标成员、访问权限、调度方式和会话。地址视图版本变化、主机路由配置变更或失效、已绑定的会话更换时，相关待发包会被丢弃。进入发送流程后，即使发送失败也不会自动重发。
+
 ## 控制权限与结果
 
 成员控制 socket 的父目录须为运行用户所有的安全目录。打包服务的 `/run/bee/home` 为 `0755`，`member.sock` 为 `bee:bee`、权限 `0660`；受信的 `bee` 组成员和 root 可连接，服务端不再比较调用者 UID。成员控制包含 `stop`，应只向可信用户授予组权限。以下假设 `SOCKET` 是配置的绝对路径：

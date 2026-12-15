@@ -801,7 +801,7 @@ impl Node {
             flows: s.manager.flow_count(),
         })
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn mesh_path_ready(&self, peer: NodeId, now: u64) -> bool {
         let Some(epoch) = self.session_epoch(peer) else {
             return false;
