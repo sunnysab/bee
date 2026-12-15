@@ -67,8 +67,53 @@ struct BudgetReplacement {
 }
 
 #[derive(Default)]
+enum DirectRecovery {
+    #[default]
+    Initial,
+    Direct,
+    Relayed,
+    Confirming {
+        path: PathId,
+        endpoint: crate::Endpoint,
+        probe_after: u64,
+    },
+}
+
+impl DirectRecovery {
+    fn wait_for_probe(&mut self, view: ReadyTransport, now: u64) -> bool {
+        use bee_core::transport::TransportKind;
+        let endpoint = crate::Endpoint {
+            socket: view.socket,
+            address: view.remote_addr,
+            tcp: matches!(view.kind, TransportKind::Tcp4 | TransportKind::Tcp6),
+        };
+        match *self {
+            // 冷启动时中继可能先就绪，不应推迟首次直连。
+            Self::Initial | Self::Direct => {
+                *self = Self::Direct;
+                false
+            }
+            Self::Confirming {
+                path,
+                endpoint: old,
+                ..
+            } if path == view.path && old == endpoint => true,
+            _ => {
+                *self = Self::Confirming {
+                    path: view.path,
+                    endpoint,
+                    probe_after: now.saturating_add(2_000),
+                };
+                true
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 struct Target {
     paths: Vec<Managed>,
+    direct_recovery: DirectRecovery,
     mtu_replacement: Option<BudgetReplacement>,
     next_mtu_attempt: u64,
     next_session_attempt: u64,
@@ -89,6 +134,20 @@ pub(crate) struct State {
     prepared: BTreeMap<NodeId, Vec<Managed>>,
 }
 impl State {
+    pub(crate) fn confirm_direct(&mut self, peer: NodeId, endpoint: crate::Endpoint, sent_at: u64) {
+        if let Some(target) = self.targets.get_mut(&peer)
+            && let DirectRecovery::Confirming {
+                endpoint: expected,
+                probe_after,
+                ..
+            } = target.direct_recovery
+            && endpoint == expected
+            && sent_at >= probe_after
+        {
+            target.direct_recovery = DirectRecovery::Direct;
+        }
+    }
+
     pub(crate) fn new(network: [u8; 6]) -> Result<Self> {
         Ok(Self::from_manager(Manager::new(network)?))
     }
@@ -1572,12 +1631,39 @@ impl Node {
             false
         });
         let plans = planner.plan(graph, self.id(), peer, constraints)?;
+        let mut direct = None;
+        let mut relay_ready = false;
         if let Some(epoch) = epoch {
             for path in &target.paths {
                 if let Ok(view) = path.transport(self, now) {
                     self.register_ready_path(peer, epoch, path, view, now)?;
+                    if view.next_hop == peer {
+                        direct = Some(view);
+                    } else {
+                        relay_ready = true;
+                    }
                 }
             }
+        }
+        let manager = &mut self
+            .enrollment
+            .as_mut()
+            .expect("enabled")
+            .controller
+            .manager;
+        if !relay_ready || manager.mode() != ScheduleMode::Failover {
+            target.direct_recovery = if direct.is_some() {
+                DirectRecovery::Direct
+            } else {
+                DirectRecovery::Initial
+            };
+        } else if let Some(view) = direct {
+            if target.direct_recovery.wait_for_probe(view, now) {
+                // 仅降低优先级，中继失效时仍可立即使用直连。
+                manager.prioritize(view.path, u64::MAX)?;
+            }
+        } else if !matches!(target.direct_recovery, DirectRecovery::Initial) {
+            target.direct_recovery = DirectRecovery::Relayed;
         }
         if plans.is_empty() {
             return Ok(());

@@ -252,6 +252,12 @@ impl Node {
                 self.challenges.remove(id);
                 self.refresh_validated_transport(ingress, endpoint, now)?;
                 if let Some(sent_at) = sent_at {
+                    #[cfg(any(target_os = "linux", windows))]
+                    if let Some(enrollment) = &mut self.enrollment {
+                        enrollment
+                            .controller
+                            .confirm_direct(ingress, endpoint, sent_at);
+                    }
                     let rtt_us = (!retransmitted)
                         .then(|| now.checked_sub(sent_at))
                         .flatten()
