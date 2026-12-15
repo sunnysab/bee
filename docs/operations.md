@@ -20,6 +20,8 @@
 
 内核模块相关操作仅在自有隔离 QEMU 客体中进行，容器和网络命名空间不能代替客体。先以可读取配置和控制 socket 的账号执行 `bee doctor --only dataplane`，再用 `bee member status --json` 核对 `kernel_relay`、`kernel_endpoint` 和 `kernel_dataplane`；非默认实例须指定对应配置或 socket。字段含义及回退代码见[自动选择数据面](member-daemon.md#自动选择数据面)。
 
+显式启用内核后端时，启动失败和中继热更新的能力检查失败会直接报告以下原因。热更新预检失败时原后端仍在运行。若重载返回 `degraded`，请检查 `config.reload_status` 及当前绑定状态。
+
 - `DCO_FAMILY_NOT_FOUND`：在客体内核中核对 `bee_dco` 是否已加载；需要内核转发时，按[模块说明](../kernel-dco/README.md)检查构建、模块依赖和签名信任，再在客体内加载。
 - `DCO_FEATURES_UNSUPPORTED`：核对客体中实际加载的模块是否支持所需角色及外层地址族，使用支持这些能力的模块；能力要求见模块说明中的[中继](../kernel-dco/README.md#bee-data-中继)和[端点](../kernel-dco/README.md#bee-data-端点)。
 - `DCO_PERMISSION_DENIED`：核对成员进程执行身份及客体对能力查询的权限限制；内核授权和绑定还需要网络管理权限及进程密钥环访问能力。

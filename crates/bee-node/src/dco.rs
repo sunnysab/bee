@@ -72,7 +72,7 @@ impl Preference {
         }
     }
 
-    pub(crate) fn select(self, mode: Mode, ipv6: bool) -> io::Result<Selection> {
+    pub(crate) fn select(self, mode: Mode, ipv6: bool) -> bee_core::Result<Selection> {
         let mut selection = Selection {
             mode,
             requested: self,
@@ -87,16 +87,17 @@ impl Preference {
         };
         // 仅在授权和绑定前降级，异常响应不能当作缺少能力。
         if let Err(error) = check {
-            if self != Self::Auto {
-                return Err(error);
-            }
-            selection.fallback_reason = Some(match error.kind() {
+            let reason = match error.kind() {
                 io::ErrorKind::NotFound => "DCO_FAMILY_NOT_FOUND",
                 io::ErrorKind::Unsupported => "DCO_FEATURES_UNSUPPORTED",
                 io::ErrorKind::PermissionDenied => "DCO_PERMISSION_DENIED",
                 io::ErrorKind::TimedOut => "DCO_CHECK_TIMEOUT",
-                _ => return Err(error),
-            });
+                _ => return Err(error.into()),
+            };
+            if self != Self::Auto {
+                return Err(bee_core::Error::Invalid(reason));
+            }
+            selection.fallback_reason = Some(reason);
         }
         Ok(selection)
     }

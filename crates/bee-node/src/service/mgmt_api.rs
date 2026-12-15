@@ -274,6 +274,15 @@ fn failure(id: Value, failure: Error) -> Value {
             | "GUEST_MANAGEMENT_MEMBER_NOT_DATA"
             | "GUEST_MANAGEMENT_ACL_DENY",
         ) => "PERMISSION_DENIED",
+        Error::Invalid(reason @ ("DCO_FAMILY_NOT_FOUND" | "DCO_FEATURES_UNSUPPORTED")) => {
+            return error(id, "UNSUPPORTED", reason);
+        }
+        Error::Invalid(reason @ "DCO_PERMISSION_DENIED") => {
+            return error(id, "PERMISSION_DENIED", reason);
+        }
+        Error::Invalid(reason @ "DCO_CHECK_TIMEOUT") => {
+            return error(id, "MANAGEMENT_UNAVAILABLE", reason);
+        }
         Error::Invalid("RELOAD_BUSY") => "RESOURCE_EXHAUSTED",
         Error::Invalid("MANAGEMENT_MISSING_DEPS") => "MISSING_DEPENDENCY",
         Error::Invalid(
