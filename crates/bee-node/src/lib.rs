@@ -56,7 +56,7 @@ mod audit_tests;
 mod authorization;
 #[cfg(any(target_os = "linux", windows))]
 pub mod autonomy;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod bench;
 #[cfg(target_os = "linux")]
 mod bind;

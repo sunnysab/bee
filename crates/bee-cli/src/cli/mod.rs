@@ -25,7 +25,7 @@ fn bad_arguments() -> ExitCode {
     ExitCode::from(2)
 }
 #[cfg(target_os = "linux")]
-const MEMBER_SOCKET: &str = "/run/bee/home/member.sock";
+pub(crate) const MEMBER_SOCKET: &str = "/run/bee/home/member.sock";
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
     if matches!(args, [version] if version == "--version") {

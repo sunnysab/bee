@@ -226,7 +226,7 @@ pub struct Node {
     pub(crate) crypto: std::sync::Arc<crate::crypto::Workers>,
     pub(crate) peering: peering::Peering,
     pub(crate) reassembler: Reassembler,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) bench: bench::State,
     pub(crate) challenges: BTreeMap<PathId, Challenge>,
     /// Bounded same-socket STUN transactions and observations; never a peer or path table.
@@ -537,7 +537,7 @@ impl Node {
             crypto: Default::default(),
             peering: peering::Peering::default(),
             reassembler: Reassembler::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             bench: bench::State::default(),
             challenges: BTreeMap::new(),
             stun: stun::Collector::new(),

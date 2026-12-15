@@ -58,9 +58,6 @@ impl Node {
     pub(super) fn control_carrier_limit(&self, endpoint: Endpoint) -> usize {
         self.transports.control_carrier_limit(endpoint)
     }
-    pub(crate) fn egress_budget(&self, peer: NodeId, endpoint: Endpoint) -> Result<usize> {
-        self.transports.egress_budget(peer, endpoint)
-    }
     pub(crate) fn udp_pmtu_key(
         &self,
         peer: NodeId,

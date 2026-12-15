@@ -10,13 +10,13 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     io::{self, Write},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::management_rpc::{Hex, hex};
+use crate::management_rpc::{Hex, decode, hex};
 
 const BAD_CONFIG: Error = Error::Invalid("BAD_MEMBER_CONFIG");
 
@@ -182,13 +182,12 @@ async fn serve(config_path: &Path) -> Result<()> {
     let start = Instant::now();
     let mut stop_reply = None;
     let result: Result<()> = async {
-        let mut maintenance = tokio::time::interval(Duration::from_millis(50));
-        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut next_targets = 0;
         loop {
             server.check().await?;
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
+            let delay = Duration::from_millis(if node.bench.running() { 10 } else { 50 });
             tokio::select! {
                 biased;
                 _ = ctrl_c.recv() => break,
@@ -197,17 +196,19 @@ async fn serve(config_path: &Path) -> Result<()> {
                     let Some(Some(request)) = request else {
                         return Err(Error::Invalid("CONTROL_LISTENER_STOPPED"));
                     };
-                    match command(&node, &request, wall, now) {
+                    match command(&mut node, &request, wall, now) {
                         Some(response) => { let _ = request.reply.send(response); }
                         None => { stop_reply = Some(request.reply); break; }
                     }
                 }
-                _ = maintenance.tick() => {},
                 ready = node.ready() => { ready?; },
+                _ = tokio::task::yield_now(), if node.bench.sending() => {},
+                _ = tokio::time::sleep(delay) => {},
             }
             let now = start.elapsed().as_millis() as u64;
             let wall = self::wall()?;
             node.poll(wall, now)?;
+            node.bench_tick(now);
             if now >= next_targets {
                 next_targets = now.saturating_add(2_000);
                 let targets: Vec<_> = node
@@ -245,7 +246,7 @@ async fn serve(config_path: &Path) -> Result<()> {
     emit(json!({"event":"stopped"}))
 }
 
-fn command(node: &Node, request: &control::Request, wall: u64, now: u64) -> Option<Value> {
+fn command(node: &mut Node, request: &control::Request, wall: u64, now: u64) -> Option<Value> {
     let invalid = || json!({"event":"command_error","reason":"BAD_SERVICE_CONFIG_OR_COMMAND"});
     if request.subscription.is_some() {
         return Some(invalid());
@@ -255,6 +256,32 @@ fn command(node: &Node, request: &control::Request, wall: u64, now: u64) -> Opti
     };
     if value == json!({"op":"stop"}) && request.admin.is_none() {
         return None;
+    }
+    if request.admin.is_none()
+        && matches!(
+            value.get("op").and_then(Value::as_str),
+            Some("bench_start" | "bench_status")
+        )
+    {
+        let response = serde_json::from_value::<BenchCommand>(value)
+            .map_err(|_| BAD_CONFIG)
+            .and_then(|command| match command {
+                BenchCommand::Start { target, channel } => {
+                    let peer = match target.parse::<IpAddr>() {
+                        Ok(address) => node.bench_resolve(address, now)?,
+                        Err(_) => decode::<32>(&target)?,
+                    };
+                    node.bench_start(peer, channel.as_deref(), now)
+                }
+                BenchCommand::Status { run_id } => {
+                    node.bench_status(u32::from_be_bytes(decode::<4>(&run_id)?))
+                }
+            });
+        return Some(
+            response.unwrap_or_else(
+                |error| json!({"event":"command_error","reason":error.to_string()}),
+            ),
+        );
     }
     let status = || {
         json!({"node":hex(&node.id()),"network":hex(&node.trust.network),"mode":"userspace",
@@ -283,4 +310,16 @@ fn command(node: &Node, request: &control::Request, wall: u64, now: u64) -> Opti
             )
         },
     )
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", deny_unknown_fields)]
+enum BenchCommand {
+    #[serde(rename = "bench_start")]
+    Start {
+        target: String,
+        channel: Option<String>,
+    },
+    #[serde(rename = "bench_status")]
+    Status { run_id: String },
 }

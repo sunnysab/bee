@@ -7,6 +7,15 @@ pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
     match command {
         "join" => return super::json_result("ONBOARDING_FAILED", join(args)),
         "run" => return run(args),
+        "bench" => {
+            return match crate::bench_cli::run(args) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("{error}");
+                    ExitCode::from(error.exit_code())
+                }
+            };
+        }
         "status" | "stop" => {}
         _ => return super::bad_arguments(),
     }

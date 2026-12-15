@@ -1,6 +1,6 @@
 //! `bench` 的参数解析、本地命令提交与结果呈现。
 //!
-//! 只通过本地 Unix 控制入口提交 `bench_start`/`bench_status`：不在 CLI 侧建路径、发探针、
+//! 只通过本地控制入口提交 `bench_start`/`bench_status`：不在 CLI 侧建路径、发探针、
 //! 做名字解析或推算指标。owner 的 `command_error` 转成本命令自己的稳定错误码，退出码由
 //! `Failure::exit_code` 给出；一次提交后不重放。
 //!
@@ -22,8 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 与 `show`/`stats` 相同的默认本地控制入口。
-const DEFAULT_SOCKET: &str = "/run/bee/home/member.sock";
+#[cfg(target_os = "linux")]
+use crate::cli::MEMBER_SOCKET;
 /// 轮询间隔远短于 daemon 的单项时限；总等待覆盖 daemon 的 30 秒上限。
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const WAIT_LIMIT: Duration = Duration::from_secs(35);
@@ -174,8 +174,12 @@ fn arguments(args: &[String]) -> Result<Args, Failure> {
     let target = target.ok_or_else(|| Failure::new("BENCH_BAD_ARGUMENTS"))?;
     // 只接受真正的全 Node ID 或字面量 IP：不做名字解析，也不接受部分 ID。
     let target = parse_target(target).ok_or_else(|| Failure::new("BENCH_BAD_TARGET"))?;
+    #[cfg(target_os = "linux")]
+    let socket = socket.unwrap_or_else(|| PathBuf::from(MEMBER_SOCKET));
+    #[cfg(windows)]
+    let socket = socket.ok_or_else(|| Failure::new("BENCH_BAD_ARGUMENTS"))?;
     Ok(Args {
-        socket: socket.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET)),
+        socket,
         target,
         channel,
         json,
@@ -221,7 +225,10 @@ fn start(args: &Args) -> Result<Started, Failure> {
 
 /// 发一条本地命令。明确拒绝与结果未知分开报告，调用方据此决定退出码，不重放。
 fn control(socket: &Path, command: &Value) -> Result<Value, Failure> {
+    #[cfg(target_os = "linux")]
     let outcome = bee_node::service::runtime::control(socket, &command.to_string());
+    #[cfg(windows)]
+    let outcome = bee_node::local_control::control(socket, &command.to_string());
     let value = outcome.map_err(|error| {
         let code = match error {
             Error::Invalid("CONTROL_RESULT_UNKNOWN") => "CONTROL_RESULT_UNKNOWN",
@@ -757,11 +764,12 @@ fn write_json(args: &Args, report: &Report, out: &mut impl Write) -> std::io::Re
     writeln!(out, "{line}")
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn help_details() -> String {
     format!(
         "  --channel NAME         Measure only one transport: udp4, udp6, tcp4 or tcp6
   --json                 Print one {SCHEMA} document on a single line
-  --socket PATH          Local control socket (default {DEFAULT_SOCKET})
+  --socket PATH          Local control socket (default {MEMBER_SOCKET})
 
 Measure how one permitted member answers over the paths this member already installed.
 The target is a full node ID or a literal IPv4/IPv6 address; names are not resolved.

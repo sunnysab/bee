@@ -679,10 +679,9 @@ impl Node {
         }
     }
 
-    /// Bench is a Linux member-session capability. Other targets and non-member
-    /// Sessions never announce it, so their READY bytes stay exactly as before.
+    /// 只有实现测速收发的成员运行时才宣告此能力。
     fn bench_announce(&self) -> bool {
-        cfg!(target_os = "linux")
+        cfg!(any(target_os = "linux", windows))
     }
 
     pub(crate) fn rotate_cookies(&mut self, now: u64) -> Result<()> {

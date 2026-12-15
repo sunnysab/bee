@@ -325,6 +325,33 @@ impl AccessGate {
         Ok(())
     }
 
+    /// 测速帧没有内层 IP 头，不能代替 IP 包匹配过滤规则。
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn check_bench_ip_policy(
+        &self,
+        local: NodeId,
+        peer: NodeId,
+        now: u64,
+    ) -> Result<()> {
+        let denied = Error::Invalid("BENCH_MANAGED_IP_POLICY_REQUIRED");
+        if !self.local_packet_acl.is_empty() {
+            return Err(denied);
+        }
+        if let Some(view) = &self.management_view {
+            let wall = view.wall_at(Some(now));
+            if view.state.has_active_packet_rules(wall) {
+                return Err(denied);
+            }
+            if ![false, true].into_iter().any(|ipv6| {
+                view.address_for(local, ipv6, wall).is_some()
+                    && view.address_for(peer, ipv6, wall).is_some()
+            }) {
+                return Err(Error::Invalid("BENCH_ADDRESS_UNCONFIRMED"));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_local_packet_acl(
         &mut self,
         rules: Vec<bee_core::management::PacketFilterRule>,

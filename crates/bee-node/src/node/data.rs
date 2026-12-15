@@ -48,7 +48,7 @@ pub(super) struct AdmittedData<'a> {
     mode: IngressMode,
     ingress: NodeId,
     socket: usize,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     kind: TransportKind,
     target: AdmittedDataTarget,
     checked: Option<bee_core::session::CheckedFrame>,
@@ -190,7 +190,7 @@ impl Node {
             mode,
             ingress: peer,
             socket: arrival.socket,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             kind,
             target: match action {
                 Action::Forward { next, mode, .. } => AdmittedDataTarget::Forward {
@@ -216,7 +216,7 @@ impl Node {
             mode,
             ingress: peer,
             socket: socket_index,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             kind,
             target,
         } = admitted;
@@ -276,12 +276,12 @@ impl Node {
                         if !matches!(mode, IngressMode::HopAuth { .. }) {
                             return Err(Error::Invalid("HOP_AUTH_REQUIRED"));
                         }
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", windows))]
                         {
                             self.bench_deliver(source, epoch, peer, kind, message, now)?;
                             return Ok(());
                         }
-                        #[cfg(not(target_os = "linux"))]
+                        #[cfg(not(any(target_os = "linux", windows)))]
                         {
                             let _ = message;
                             return Err(Error::Invalid("BENCH_UNSUPPORTED"));

@@ -127,6 +127,11 @@ static ROOT: Command = group(
                     "--socket PIPE",
                     "Stop a member through its local control pipe",
                 ),
+                leaf(
+                    "bench",
+                    "--socket PIPE [--channel udp4|udp6|tcp4|tcp6] [--json] <NODE_ID|IP>",
+                    "Measure a ready member path",
+                ),
             ],
         ),
         #[cfg(target_os = "linux")]

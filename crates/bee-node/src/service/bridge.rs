@@ -472,23 +472,7 @@ impl Bridge {
 
     pub(super) fn bench_resolve(&self, node: &Node, address: IpAddr, now: u64) -> Result<NodeId> {
         node.check_host_routes()?;
-        let view = node
-            .address_view()
-            .ok_or(Error::Invalid("BENCH_ADDRESS_UNCONFIRMED"))?;
-        let peer = view
-            .entries
-            .iter()
-            .find(|entry| {
-                entry.address == address && entry.kind != bee_core::management::ClaimKind::Guest
-            })
-            .map(|entry| entry.node)
-            .ok_or(Error::Invalid("BENCH_ADDRESS_UNKNOWN_OR_CONFLICT"))?;
-        if peer == node.id() {
-            return Err(Error::Invalid("BAD_ENDPOINT"));
-        }
-        node.check_member_lease(node.id(), now, true)?;
-        node.check_member_lease(peer, now, true)?;
-        Ok(peer)
+        node.bench_resolve(address, now)
     }
 
     /// Startup materialization must never consume or forward a business packet.
