@@ -78,7 +78,7 @@ impl Node {
         if self.relay.is_none() || !self.transports.neighbors.contains_key(&peer) {
             return Err(Error::Invalid("DCO_NOT_RELAY_PEER"));
         }
-        let result = self.stop_kernel_relay(wall, now);
+        let result = self.withdraw_relay_peer(peer, wall, now);
         self.retire_member(peer, wall, now);
         result
     }
@@ -201,7 +201,50 @@ impl Node {
         Ok(deadline)
     }
 
-    fn relay_routes(&self, now: u64) -> Result<Option<(Vec<Route>, u32)>> {
+    pub(super) fn withdraw_relay_peer(&mut self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
+        self.retain_kernel_paths(wall, now, |hops| !hops.contains(&peer))
+    }
+
+    pub(crate) fn retain_kernel_paths(
+        &mut self,
+        wall: u64,
+        now: u64,
+        keep: impl Fn(&[NodeId]) -> bool,
+    ) -> Result<()> {
+        let Some(active) = self.relay.as_ref().and_then(|relay| relay.active.as_ref()) else {
+            return Ok(());
+        };
+        let mut removed = Vec::new();
+        let mut retained = Vec::new();
+        for route in &active.routes {
+            if self.path_runtime.paths.hops(route.path).is_some_and(&keep) {
+                retained.push(route.label);
+            } else {
+                removed.push(route.path);
+            }
+        }
+        if removed.is_empty() {
+            return Ok(());
+        }
+        if retained.is_empty() || active.binding.key.is_none() {
+            return self.stop_kernel_relay(wall, now);
+        }
+        // 撤销完成前只允许保留已授权的标签，不能把同时建好的新路径带入旧策略。
+        if let Err(error) = self.sync_kernel_relay(wall, now, Some(&retained)) {
+            self.stop_kernel_relay(wall, now)?;
+            return Err(error);
+        }
+        if self.kernel_relay_active() {
+            self.retire_relay_paths(removed, wall, now);
+        }
+        Ok(())
+    }
+
+    fn relay_routes(
+        &self,
+        now: u64,
+        retained: Option<&[u16]>,
+    ) -> Result<Option<(Vec<Route>, u32)>> {
         let runtime = &self.path_runtime;
         if self.transports.neighbors.len() < 2
             || !runtime.policy.allow_relay
@@ -213,7 +256,9 @@ impl Node {
         let mut routes = Vec::new();
         let mut deadline = now.saturating_add(3000);
         for (label, binding) in runtime.paths.labels.bindings() {
-            if binding.state != State::Active {
+            if binding.state != State::Active
+                || retained.is_some_and(|labels| labels.binary_search(&label).is_err())
+            {
                 continue;
             }
             let Action::Forward {
@@ -274,8 +319,13 @@ impl Node {
         Ok((!routes.is_empty() && seconds > 0).then_some((routes, seconds)))
     }
 
-    pub(super) fn poll_kernel_relay(&mut self, wall: u64, now: u64) -> Result<()> {
-        let (routes, seconds) = match self.relay_routes(now) {
+    pub(super) fn sync_kernel_relay(
+        &mut self,
+        wall: u64,
+        now: u64,
+        retained: Option<&[u16]>,
+    ) -> Result<()> {
+        let (routes, seconds) = match self.relay_routes(now, retained) {
             Ok(Some(ready)) => ready,
             Ok(None) => return self.stop_kernel_relay(wall, now),
             Err(error @ Error::Invalid(_)) if self.enrollment.is_some() => {

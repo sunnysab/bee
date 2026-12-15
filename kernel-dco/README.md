@@ -42,7 +42,7 @@ fn relay(
 
 调用 `set_relay_backend(RelayBackend::Userspace, wall, now)` 或 `set_relay_backend(RelayBackend::Kernel, wall, now)` 切换后端。旧路径会被撤销，两端需重新安装路径，切换期间可能丢包。切换保留端点的端到端计数器，不复制逐跳重放窗口。内核解绑失败时返回错误，后端选择保持不变。
 
-重新执行邻居握手时，节点在确认新 HopAuth 密钥前停用旧绑定。应用新的路径策略或邻居下线也会撤销整张表，其他邻居需要重新建路。调用 `revoke_relay_peer(peer, wall, now)` 可撤销该中继进程中成员的信任并立即停止转发。进程重启时调用方需提供更新后的信任表。
+邻居换钥时，节点在确认新 HopAuth 密钥前撤销经过该邻居的路径。邻居下线或调用 `revoke_relay_peer(peer, wall, now)` 撤销成员信任时，其他邻居之间的路径保留原有重放窗口。发布路径策略前，节点先撤销新策略禁止的路径。若无法安全更新，节点停用整个绑定。进程重启时调用方需提供更新后的信任表。
 
 ## Linux Rust 控制接口
 

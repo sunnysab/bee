@@ -215,15 +215,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        let candidate = |peer: NodeId| {
-            governed.get(&peer).copied().or_else(|| {
-                bee_core::path_policy::effective(
-                    policy.rule_for(&peer).map(|(rule, _, _)| rule),
-                    None,
-                    authority,
-                )
-            })
-        };
+        let candidate = |peer| candidate_rule(policy, authority, governed, peer);
         let mut affected: BTreeSet<_> = self
             .trust
             .members
@@ -324,7 +316,22 @@ impl Node {
     ) -> Result<()> {
         self.check_policy_activation(&policy, authority, &governed, wall, now)?;
         #[cfg(target_os = "linux")]
-        self.stop_kernel_relay(wall, now)?;
+        if self.kernel_relay_active() {
+            let local = self.id();
+            self.retain_kernel_paths(wall, now, |hops| {
+                let Some(at) = hops.iter().position(|peer| *peer == local) else {
+                    return false;
+                };
+                hops.iter().enumerate().all(|(index, peer)| {
+                    index == at
+                        || rule_allows(
+                            candidate_rule(&policy, authority, &governed, *peer),
+                            at.abs_diff(index),
+                            false,
+                        )
+                })
+            })?;
+        }
         // Single-owner runtime: this is the publication point. No fallible work follows it.
         self.path_runtime.local = policy;
         self.path_runtime.authority = authority;
@@ -436,13 +443,7 @@ impl Node {
             return;
         };
         for peer in peers {
-            let rule = governed.get(peer).copied().or_else(|| {
-                bee_core::path_policy::effective(
-                    policy.rule_for(peer).map(|(rule, _, _)| rule),
-                    None,
-                    authority,
-                )
-            });
+            let rule = candidate_rule(policy, authority, governed, *peer);
             let Ok(constraints) = plan_constraints(rule) else {
                 continue;
             };
@@ -1893,6 +1894,21 @@ fn hard_rule(rule: Option<Effective>) -> bool {
         }
         None => false,
     }
+}
+
+fn candidate_rule(
+    policy: &CompiledPathPolicy,
+    authority: PolicyAuthority,
+    governed: &BTreeMap<NodeId, Effective>,
+    peer: NodeId,
+) -> Option<Effective> {
+    governed.get(&peer).copied().or_else(|| {
+        bee_core::path_policy::effective(
+            policy.rule_for(&peer).map(|(rule, _, _)| rule),
+            None,
+            authority,
+        )
+    })
 }
 
 fn rule_allows(rule: Option<Effective>, distance: usize, ipv6: bool) -> bool {

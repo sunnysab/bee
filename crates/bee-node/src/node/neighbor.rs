@@ -823,7 +823,7 @@ impl Node {
 
     pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(target_os = "linux")]
-        if let Err(error) = self.stop_kernel_relay(wall, now) {
+        if let Err(error) = self.withdraw_relay_peer(peer, wall, now) {
             self.record_drop(error);
         }
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
