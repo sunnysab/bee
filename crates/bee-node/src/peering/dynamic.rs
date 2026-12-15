@@ -29,6 +29,7 @@ mod transit;
 
 pub(crate) const DYNAMIC_SESSION_LIMIT: usize = 64;
 const DYNAMIC_FIRST_LABEL: u16 = 0x8000;
+const NOISE_TIMEOUT_MS: u64 = 3_000;
 const PUNCH_INTERVAL_MS: u64 = 3_000;
 
 /// 对端治理根签发、本地治理已批准的精确委派。只能通过 `Node::authorize_dynamic_peering` 取得。
@@ -146,9 +147,9 @@ struct DynamicFlight {
 }
 
 impl DynamicFlight {
-    fn new(input: Option<Payload>, output: Arc<[u8]>, now: u64, ttl: u64) -> Self {
+    fn new(input: Option<Payload>, output: Arc<[u8]>, now: u64) -> Self {
         Self {
-            deadline_ms: now.saturating_add(ttl),
+            deadline_ms: now.saturating_add(NOISE_TIMEOUT_MS),
             replies: vec![(input, output)],
         }
     }
@@ -719,7 +720,7 @@ impl Node {
             grant,
             trust,
             endpoint,
-            flight: DynamicFlight::new(None, output, now, 3000),
+            flight: DynamicFlight::new(None, output, now),
         })
     }
 
@@ -793,6 +794,13 @@ impl Node {
             None
         };
         let session = attempt.state.finish(wall, now)?;
+        if link.local_role == Role::Gateway {
+            // 仅通过 Noise 认证后才等待最终 READY，仍从首帧起算半开期限。
+            attempt.flight.deadline_ms = attempt
+                .flight
+                .deadline_ms
+                .saturating_add(HALF_OPEN_TTL_MS - NOISE_TIMEOUT_MS);
+        }
         let mut entry = self.prepare_dynamic_channel(
             attempt.instance,
             session,
@@ -2009,7 +2017,7 @@ impl Node {
                     state,
                     endpoint,
                     instance,
-                    flight: DynamicFlight::new(Some(payload), output, now, HALF_OPEN_TTL_MS),
+                    flight: DynamicFlight::new(Some(payload), output, now),
                 };
                 let link = self
                     .peering
@@ -5611,7 +5619,7 @@ mod tests {
     #[test]
     fn peering_dynamic_tick_starts_attempt_and_retries_after_timeout() {
         let dir = TempDir::new("bee-dynamic-initiator-tick");
-        let (mut a, b, local, remote, _) = peering_dynamic_fixture(dir.path());
+        let (mut a, mut b, local, remote, _) = peering_dynamic_fixture(dir.path());
         a.configure_dynamic_peering_initiator(
             local,
             remote.clone(),
@@ -5622,9 +5630,9 @@ mod tests {
         .unwrap();
         a.peering_dynamic_tick(WALL, 0).unwrap();
         assert!(only_link(&a).attempt.is_some());
-        let mut buffer = [0; UDP_MAX];
-        let (n, _) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
-        assert_eq!(classify(&buffer[..n]), FrameKind::Control);
+        assert_eq!(classify(&deliver(&mut b, 1)), FrameKind::Control);
+        // 单向丢包，接收方已回复，但发起方没收到。
+        let _ = datagram(&a);
         a.peering_dynamic_tick(WALL, 3000).unwrap();
         assert!(only_link(&a).attempt.is_none());
         let waiting = mapping(&a, 3000);
@@ -5635,6 +5643,12 @@ mod tests {
         a.peering_dynamic_tick(WALL, 4000).unwrap();
         assert!(only_link(&a).attempt.is_some());
         assert_eq!(mapping(&a, 4000)["handshake"], "handshaking");
+        deliver(&mut b, 4001);
+        deliver(&mut a, 4002);
+        deliver(&mut b, 4003);
+        finish_handshake(&mut a, &mut b, 4004);
+        assert_eq!(mapping(&a, 4005)["handshake"], "established");
+        assert_eq!(mapping(&b, 4005)["handshake"], "established");
     }
 
     #[test]
