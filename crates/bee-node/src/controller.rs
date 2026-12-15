@@ -1576,15 +1576,47 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let epoch = self.session_epoch(peer);
-        target.paths.retain(|p| {
-            let keep = self.check_member_lease(peer, now, true).is_ok()
-                && self.path_runtime.check_path_policy_hops(&p.hops, self.id()).is_ok()
+        let backing_off = now < target.next_path_attempt;
+        let mut rekeyed = Vec::new();
+        target.paths.retain_mut(|p| {
+            let phase = self.path_runtime.paths.phase(p.id);
+            let eligible = self.check_member_lease(peer, now, true).is_ok()
+                && self
+                    .path_runtime
+                    .check_path_policy_hops(&p.hops, self.id())
+                    .is_ok()
                 && epoch == Some(p.epoch)
-                && matches!(self.path_runtime.paths.phase(p.id), Some(Phase::Pending | Phase::Active))
-                && (self.path_runtime.paths.phase(p.id)!=Some(Phase::Active) || self.path_runtime.paths.route(p.id,now/1000).is_ok_and(|route|matches!(route.mode,bee_core::control::IngressMode::HopAuth{epoch} if self.neighbor_epoch(route.next)==Some(epoch))))
-                && (p.family.is_none() || self.path_runtime.paths.phase(p.id) != Some(Phase::Active)
-                    || matches!(p.transport(self, now), Ok(_) | Err(Error::Invalid("MTU_TOO_SMALL"))))
                 && edges_present(&p.hops, edges);
+            let keep = if eligible && phase == Some(Phase::Active) {
+                let epochs = self
+                    .path_runtime
+                    .paths
+                    .route(p.id, now / 1000)
+                    .ok()
+                    .and_then(|route| {
+                        let bee_core::control::IngressMode::HopAuth { epoch } = route.mode else {
+                            return None;
+                        };
+                        Some((epoch, self.neighbor_epoch(route.next)?))
+                    });
+                match epochs {
+                    Some((old, current)) if old == current => {
+                        p.family.is_none()
+                            || matches!(
+                                p.transport(self, now),
+                                Ok(_) | Err(Error::Invalid("MTU_TOO_SMALL"))
+                            )
+                    }
+                    Some(_) if backing_off => {
+                        // 已认证的新首跳代次只允许原路径、原地址族提前重建一次。
+                        rekeyed.push((std::mem::take(&mut p.hops), p.family));
+                        false
+                    }
+                    _ => false,
+                }
+            } else {
+                eligible && phase == Some(Phase::Pending)
+            };
             if !keep {
                 self.enrollment
                     .as_mut()
@@ -1592,7 +1624,7 @@ impl Node {
                     .controller
                     .manager
                     .invalidate(p.id, now);
-                if matches!(self.path_runtime.paths.phase(p.id), Some(Phase::Active | Phase::Pending)) {
+                if matches!(phase, Some(Phase::Active | Phase::Pending)) {
                     let _ = self.release(p.id, wall, now);
                 }
             }
@@ -1726,7 +1758,7 @@ impl Node {
         }
         self.reconcile_mtu_replacement(peer, target, epoch, wall, now)?;
         // A successful session handshake must not postpone its first path attempt.
-        if now < target.next_path_attempt {
+        if backing_off && rekeyed.is_empty() {
             return Ok(());
         }
         // 内核端点只绑定单个 UDP 地址族，可把另一槽位用于经过中继的独立路径。
@@ -1752,6 +1784,13 @@ impl Node {
                     .collect()
             };
             for family in families {
+                if backing_off
+                    && !rekeyed
+                        .iter()
+                        .any(|(hops, f)| *hops == plan.hops && *f == family)
+                {
+                    continue;
+                }
                 // Only replace a relay when the planner ranks direct first.
                 let replace_relay = target.paths.len() >= 2
                     && family.is_none()

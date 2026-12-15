@@ -1269,7 +1269,28 @@ fn application_demand_drives_real_noise_and_primary_standby_install_without_rout
     let r = lab.nodes[0].id();
     lab.nodes[1].connect_mesh(b).unwrap();
     lab.nodes[2].connect_mesh(a).unwrap();
-    lab.pump(0, 10_000);
+    lab.pump(0, 9_000);
+    // 备用路径已就绪，首跳在上次建路退避结束前换代。
+    let source = &mut lab.nodes[1];
+    let hop = source.neighbor_epoch(r).unwrap();
+    assert!(
+        source
+            .mesh_path_views(9_000)
+            .iter()
+            .any(|p| p.peer == b && p.next_hop == r)
+    );
+    source
+        .enrollment
+        .as_mut()
+        .unwrap()
+        .controller
+        .targets
+        .get_mut(&b)
+        .unwrap()
+        .next_path_attempt = 11_000;
+    source.begin_neighbor(r, WALL + 9, 9_000).unwrap();
+    lab.pump(9_025, 10_000);
+    assert_ne!(lab.nodes[1].neighbor_epoch(r).unwrap(), hop);
     for (index, peer) in [(1, b), (2, a)] {
         let n = &lab.nodes[index];
         let paths = n.mesh_paths(peer, 10_000);
