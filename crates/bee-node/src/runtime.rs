@@ -153,9 +153,14 @@ mod descriptor {
         impl Descriptor for std::net::TcpStream {}
         impl Descriptor for std::net::TcpListener {}
     }
-    pub trait Descriptor: AsRawFd + sealed::Descriptor {}
+    pub trait Descriptor: AsRawFd + sealed::Descriptor {
+        const INTEREST: Interest = Interest::READABLE.add(Interest::WRITABLE);
+    }
     impl Descriptor for std::fs::File {}
-    impl Descriptor for std::net::UdpSocket {}
+    impl Descriptor for std::net::UdpSocket {
+        // UDP 发送同步返回结果；订阅可写会在每次发送后无谓地唤醒事件线程。
+        const INTEREST: Interest = Interest::READABLE;
+    }
     impl Descriptor for std::net::TcpStream {}
     impl Descriptor for std::net::TcpListener {}
 
@@ -199,7 +204,7 @@ mod descriptor {
                 let inner = self.plain.take().expect("owned descriptor");
                 // SAFETY: the sealed descriptor types own a stable FD; Io exposes no
                 // mutable replacement, and AsyncFd deregisters before dropping that owner.
-                match unsafe { AsyncFd::register(inner) } {
+                match unsafe { AsyncFd::register_with_interest(inner, T::INTEREST) } {
                     Ok(registered) => self.registered = Some(registered),
                     Err(error) => {
                         let (inner, error) = error.into_parts();
@@ -228,6 +233,9 @@ mod descriptor {
             interest: Interest,
             operation: impl FnOnce(&T) -> io::Result<R>,
         ) -> io::Result<R> {
+            if interest.is_writable() && !T::INTEREST.is_writable() {
+                return operation(self);
+            }
             match &self.registered {
                 Some(registered) => {
                     let mut operation = Some(operation);
