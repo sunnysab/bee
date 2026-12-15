@@ -856,6 +856,8 @@ impl Node {
                 || challenge.candidate != 0
         });
         #[cfg(target_os = "linux")]
+        let before = self.active_source_paths();
+        #[cfg(target_os = "linux")]
         let effects = if self.enrollment.is_some() {
             self.path_runtime
                 .paths
@@ -865,6 +867,8 @@ impl Node {
         };
         #[cfg(not(target_os = "linux"))]
         let effects = self.path_runtime.paths.invalidate(peer, now / 1000);
+        #[cfg(target_os = "linux")]
+        self.log_lost_paths(before, "neighbor_lost");
         for effect in effects {
             if self.effects(vec![effect], None, wall, now).is_err() {
                 self.stats.control_errors += 1;
@@ -876,7 +880,13 @@ impl Node {
         self.session_engine
             .sessions
             .retain(|(owner, _), _| *owner != peer);
-        self.session_engine.preferred.remove(&peer);
+        if self.session_engine.preferred.remove(&peer).is_some() {
+            crate::service::output::emit_level("warn", || {
+                serde_json::json!({
+                    "event":"session_dropped", "peer":crate::management_rpc::hex(&peer), "reason":"policy_changed"
+                })
+            });
+        }
         self.session_engine
             .handshakes
             .retain(|_, h| h.mode != Mode::EndToEnd || h.peer != peer);
@@ -900,7 +910,10 @@ impl Node {
                     .and_then(|p| p.path())
                     .is_some_and(|(id, _)| paths.contains_hop(id, peer))
         });
-        for effect in self.path_runtime.paths.invalidate(peer, now / 1000) {
+        let before = self.active_source_paths();
+        let effects = self.path_runtime.paths.invalidate(peer, now / 1000);
+        self.log_lost_paths(before, "member_retired");
+        for effect in effects {
             if self.effects(vec![effect], None, wall, now).is_err() {
                 self.stats.control_errors += 1;
             }
@@ -937,6 +950,13 @@ impl Node {
         }
         #[cfg(target_os = "linux")]
         if self.enrollment.is_some() && peer == self.id() {
+            for owner in self.session_engine.preferred.keys() {
+                crate::service::output::emit_level("warn", || {
+                    serde_json::json!({
+                        "event":"session_dropped", "peer":crate::management_rpc::hex(owner), "reason":"local_member_retired"
+                    })
+                });
+            }
             self.session_engine.sessions.clear();
             self.session_engine.preferred.clear();
             self.session_engine.handshakes.clear();
@@ -994,11 +1014,25 @@ impl Node {
             self.reassembler
                 .remove_scoped_peer(SessionScope::Member(self.trust.network), peer);
         }
+        #[cfg(target_os = "linux")]
+        let removed = self.session_engine.preferred.remove(&peer).is_some();
+        #[cfg(not(target_os = "linux"))]
         self.session_engine.preferred.remove(&peer);
+        #[cfg(target_os = "linux")]
+        if removed {
+            crate::service::output::emit_level("warn", || {
+                serde_json::json!({
+                    "event":"session_dropped", "peer":crate::management_rpc::hex(&peer), "reason":"member_retired"
+                })
+            });
+        }
         self.mark_down(peer, wall, now);
         #[cfg(target_os = "linux")]
         if self.enrollment.is_some() {
-            for effect in self.path_runtime.paths.invalidate(peer, now / 1000) {
+            let before = self.active_source_paths();
+            let effects = self.path_runtime.paths.invalidate(peer, now / 1000);
+            self.log_lost_paths(before, "member_retired");
+            for effect in effects {
                 if self.effects(vec![effect], None, wall, now).is_err() {
                     self.stats.control_errors += 1;
                 }

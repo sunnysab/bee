@@ -2661,17 +2661,29 @@ impl Dispatcher {
                 if state.has_op(&id) {
                     return op_status(node, &id);
                 }
-                if let Some(token) = prepare_token {
-                    let input = op.signing_input()?;
-                    if self
-                        .token_body(b"prepare", &Sha256::digest(&input), &token, now)
-                        .is_none()
-                    {
-                        return Err(BAD);
+                let (network, epoch) = (state.network(), state.epoch());
+                let action = op.action.clone();
+                let submitted = (|| {
+                    if let Some(token) = prepare_token {
+                        let input = op.signing_input()?;
+                        if self
+                            .token_body(b"prepare", &Sha256::digest(&input), &token, now)
+                            .is_none()
+                        {
+                            return Err(BAD);
+                        }
                     }
+                    op.verify(network, epoch, wall)?;
+                    node.submit_config(op, wall, now)
+                })();
+                if let Err(error) = &submitted {
+                    let reason = match error {
+                        Error::Invalid(code) => *code,
+                        _ => "GOVERNANCE_SUBMISSION_FAILED",
+                    };
+                    crate::management::log_governance_action(&action, "rejected", Some(reason));
                 }
-                op.verify(state.network(), state.epoch(), wall)?;
-                node.submit_config(op, wall, now)?;
+                submitted?;
                 Ok(json!({"op_id":hex(&id),"state":"queued","committed":false}))
             }
             "members.get" => {

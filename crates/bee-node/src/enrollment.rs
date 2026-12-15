@@ -357,8 +357,18 @@ impl Node {
                 .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
             state.observe_time(now);
             let mut next = state.members.clone();
-            let (changed, active) =
-                state.preflight_member_ticket(&ticket, &mut next, prior, wall, now)?;
+            let (changed, active) = state
+                .preflight_member_ticket(&ticket, &mut next, prior, wall, now)
+                .inspect_err(|error| {
+                    crate::service::output::emit_level("warn", || {
+                        let reason = match error {
+                            Error::Invalid(code) => *code,
+                            _ => "MEMBER_TICKET_REJECTED",
+                        };
+                        serde_json::json!({"event":"ticket_rejected",
+                            "peer":crate::management_rpc::hex(&id), "reason":reason})
+                    });
+                })?;
             state
                 .authorization
                 .remember(ticket.clone(), true, active, false)?;
@@ -401,6 +411,12 @@ impl Node {
                 ticket.claims.relay,
                 ticket.claims.data,
             );
+        }
+        if changed && active {
+            crate::service::output::emit_level("info", || {
+                serde_json::json!({"event":"ticket_admitted",
+                    "peer":crate::management_rpc::hex(&id), "revision":ticket.claims.revision})
+            });
         }
         Ok(changed)
     }
@@ -446,6 +462,10 @@ impl Node {
         }
         let expired = state.members.expire(wall, now);
         for peer in expired {
+            crate::service::output::emit_level(
+                "info",
+                || serde_json::json!({"event":"member_expired", "peer":crate::management_rpc::hex(&peer)}),
+            );
             let state = self.enrollment.as_mut().expect("enabled");
             let version = state.members.ticket(&peer).map(|t| t.claims.revision);
             let same = state

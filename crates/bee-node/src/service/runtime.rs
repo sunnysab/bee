@@ -1175,6 +1175,7 @@ async fn serve(
         startup_stage("begin");
     }
     let mut cfg = member_config::Config::load(config_path, permit_path, mode)?;
+    super::output::set_log_level(cfg.log_level);
     let host = match mode {
         Mode::Host => Some(super::host::load(cfg.host_config.as_deref())?),
         Mode::Userspace => None,

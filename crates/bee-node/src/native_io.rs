@@ -257,7 +257,19 @@ impl Node {
         // The last observed Installer clock preserves quarantine and replay retention.
         let last = self.last_maintenance.unwrap_or(0);
         self.close_peering(last.saturating_mul(1000));
+        #[cfg(target_os = "linux")]
+        let before = self.active_source_paths();
         self.path_runtime.paths.retire_all(last / 1000);
+        #[cfg(target_os = "linux")]
+        self.log_lost_paths(before, "native_closed");
+        #[cfg(target_os = "linux")]
+        for peer in self.session_engine.preferred.keys() {
+            crate::service::output::emit_level("warn", || {
+                serde_json::json!({
+                    "event":"session_dropped", "peer":crate::management_rpc::hex(peer), "reason":"native_closed"
+                })
+            });
+        }
         self.label_rates.clear();
         self.path_runtime.path_metrics.clear();
         self.reassembler = Reassembler::default();

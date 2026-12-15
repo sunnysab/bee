@@ -609,7 +609,17 @@ impl SessionEngine {
                             .negotiate_fragmentation(fragmentation)
                             .expect("prepared capability");
                         session.negotiate_bench(bench).expect("prepared capability");
+                        #[cfg(target_os = "linux")]
+                        let first_session = self.preferred.insert(prepared.peer, epoch).is_none();
+                        #[cfg(not(target_os = "linux"))]
                         self.preferred.insert(prepared.peer, epoch);
+                        #[cfg(target_os = "linux")]
+                        if first_session {
+                            crate::service::output::emit_level("info", || {
+                                serde_json::json!({"event":"session_ready",
+                                    "peer":crate::management_rpc::hex(&prepared.peer)})
+                            });
+                        }
                     }
                     Mode::NeighborAuth => {
                         let mut neighbor = h.neighbor.take().expect("prepared neighbor keys");

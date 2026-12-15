@@ -18,6 +18,48 @@ use toml_edit::{DocumentMut, Item, Table};
 const BAD: Error = Error::Invalid("INVALID_ARGUMENT");
 const HISTORY: usize = 64;
 
+fn log_rejected(field: Option<&str>, reason: &str) {
+    super::output::emit_level("warn", || {
+        json!({
+            "event":"config_rejected", "field":field.unwrap_or("unknown"), "reason":reason
+        })
+    });
+}
+
+fn error_code(error: &Error) -> &'static str {
+    match error {
+        Error::Invalid(code) => code,
+        _ => "CONFIG_RELOAD_FAILED",
+    }
+}
+
+fn patch_field(patch: &Value) -> Option<String> {
+    let fields = patch.as_object()?;
+    if fields.len() != 1 {
+        return None;
+    }
+    let (key, value) = fields.iter().next()?;
+    let name = if matches!(key.as_str(), "connectivity" | "path_policy") && value.is_object() {
+        let inner = value.as_object()?;
+        if inner.len() == 1 {
+            format!("{key}.{}", inner.keys().next()?)
+        } else {
+            key.clone()
+        }
+    } else {
+        key.clone()
+    };
+    (name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')))
+    .then_some(name)
+}
+
+fn changed_field(fields: &[&'static str]) -> Option<&'static str> {
+    (fields.len() == 1).then(|| fields[0])
+}
+
 struct Candidate {
     document: DocumentMut,
     value: Value,
@@ -338,6 +380,20 @@ impl Reload {
         durable: bool,
         context: &mut super::mgmt_api::Context<'_>,
     ) -> Result<Apply> {
+        self.apply_inner(generation, patch, durable, context)
+            .inspect_err(|error| {
+                let field = patch_field(patch);
+                log_rejected(field.as_deref(), error_code(error));
+            })
+    }
+
+    fn apply_inner(
+        &mut self,
+        generation: u64,
+        patch: &Value,
+        durable: bool,
+        context: &mut super::mgmt_api::Context<'_>,
+    ) -> Result<Apply> {
         let candidate = self.prepare(
             generation,
             patch,
@@ -415,6 +471,10 @@ impl Reload {
         let synced = match result {
             Ok(synced) => synced,
             Err(error) => {
+                log_rejected(
+                    changed_field(&prepared.candidate.changes),
+                    error_code(&error),
+                );
                 if matches!(error, Error::Invalid("STALE_VERSION")) {
                     self.source_changed = true;
                 }
@@ -464,6 +524,10 @@ impl Reload {
             )
             .is_err()
         {
+            log_rejected(
+                changed_field(&candidate.changes),
+                "CONNECTIVITY_ACTIVATION_FAILED",
+            );
             status["error"] = json!(reason.unwrap_or("CONNECTIVITY_ACTIVATION_FAILED"));
             status["state"] = json!("degraded");
             self.generation = generation;
@@ -479,6 +543,7 @@ impl Reload {
         if let Some((policy, authority)) = candidate.path_policy.take()
             && let Err(error) = node.set_path_policy(policy, authority, context.wall, context.now)
         {
+            log_rejected(changed_field(&candidate.changes), error_code(&error));
             status["state"] = json!("blocked");
             status["error"] = json!(error.to_string());
             status["generation"] = json!(self.generation.to_string());
@@ -519,6 +584,12 @@ impl Reload {
                 status["state"] = json!("degraded");
             }
         }
+        if status["state"] == "active" {
+            super::output::emit_level(
+                "info",
+                || json!({"event":"config_reloaded", "changed_fields":candidate.changes}),
+            );
+        }
         self.generation = generation;
         self.document = candidate.document;
         self.value = candidate.value;
@@ -558,6 +629,14 @@ impl Reload {
         if fields.dht {
             self.failed_connectivity.dht = error.is_some();
         }
+        if let Some(error) = error {
+            let fields = status["changes"].as_array().and_then(|fields| {
+                (fields.len() == 1)
+                    .then(|| fields[0]["field"].as_str())
+                    .flatten()
+            });
+            log_rejected(fields, error);
+        }
         if let Some(error) = error
             && status.get("error").is_none()
         {
@@ -568,6 +647,17 @@ impl Reload {
         } else {
             "active"
         });
+        if status["state"] == "active" {
+            super::output::emit_level("info", || {
+                let fields: Vec<_> = status["changes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|change| change["field"].as_str())
+                    .collect();
+                json!({"event":"config_reloaded", "changed_fields":fields})
+            });
+        }
         let effective = self.effective();
         self.status.back_mut().expect("reload record")["effective"] = effective;
     }
@@ -769,4 +859,24 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
     }
     write?;
     Ok(dir.sync_all().is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::patch_field;
+    use serde_json::json;
+
+    #[test]
+    fn rejected_field_is_a_bounded_key_not_a_value() {
+        assert_eq!(
+            patch_field(&json!({"typo": "secret"})).as_deref(),
+            Some("typo")
+        );
+        assert_eq!(
+            patch_field(&json!({"connectivity": {"wrong": "secret"}})).as_deref(),
+            Some("connectivity.wrong")
+        );
+        assert_eq!(patch_field(&json!({"bad\nkey": 1})), None);
+        assert_eq!(patch_field(&json!({"a": 1, "b": 2})), None);
+    }
 }

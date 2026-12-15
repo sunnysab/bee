@@ -1657,6 +1657,7 @@ fn bootstraps(
 
 pub(super) struct Config {
     pub source: Source,
+    pub log_level: u8,
     pub identity: Identity,
     pub enrollment: enrollment::Config,
     pub alias: String,
@@ -1736,6 +1737,7 @@ impl Config {
         };
         cfg.keys(&[
             "identity_file",
+            "log_level",
             "ticket_file",
             "roots",
             "state_dir",
@@ -1774,6 +1776,12 @@ impl Config {
             "peering_dynamic",
             "peering_grants",
         ])?;
+        let log_level = match cfg.optional("log_level") {
+            Some(field) => {
+                super::output::log_level(field.text()?).ok_or_else(|| field.invalid())?
+            }
+            None => 1,
+        };
         if mode == runtime::Mode::Userspace
             && let Some(field) = cfg.optional("guest_bind")
         {
@@ -2101,6 +2109,7 @@ impl Config {
             control_socket,
             host_config,
             source,
+            log_level,
             admin_socket,
             admin_access,
             authority,

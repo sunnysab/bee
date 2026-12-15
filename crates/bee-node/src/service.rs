@@ -19,7 +19,7 @@ pub use guest::runtime::{
 };
 pub mod guest_admission;
 mod member_config;
-mod output;
+pub(crate) mod output;
 mod persistence;
 pub mod proxy;
 mod registry;

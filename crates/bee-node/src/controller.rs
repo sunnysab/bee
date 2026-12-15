@@ -339,7 +339,9 @@ impl Node {
                 state.controller.manager.invalidate(path, now);
             }
             self.path_runtime.paths.observe_time(wall, now / 1000);
+            let before = self.active_source_paths();
             let effects = self.path_runtime.paths.retire_path(path, now / 1000);
+            self.log_lost_paths(before, "policy_changed");
             self.path_runtime.source_paths.remove(&path);
             let _ = self.effects(effects, None, wall, now);
         }

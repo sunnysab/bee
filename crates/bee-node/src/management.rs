@@ -33,6 +33,50 @@ use sync::{Effects, Message, Packet};
 pub(crate) const FEATURE: u64 = 1 << 17;
 const QUEUE: usize = 64;
 
+pub(crate) fn log_governance_action(
+    action: &bee_core::management::Action,
+    outcome: &'static str,
+    reason: Option<&'static str>,
+) {
+    use bee_core::management::Action;
+    if !matches!(
+        action,
+        Action::SetConnectivityPolicy(_)
+            | Action::PutFirewallRule(_)
+            | Action::RemoveFirewallRule(_)
+    ) {
+        return;
+    }
+    let level = if reason.is_some() { "warn" } else { "info" };
+    crate::service::output::emit_level(level, || governance_event(action, outcome, reason));
+}
+
+fn governance_event(
+    action: &bee_core::management::Action,
+    outcome: &'static str,
+    reason: Option<&'static str>,
+) -> serde_json::Value {
+    use bee_core::management::{Action, DhtMode, Effect};
+    match action {
+        Action::SetConnectivityPolicy(policy) => serde_json::json!({
+            "event":"policy_updated", "peer":crate::management_rpc::hex(&policy.node),
+            "dht_allow":match policy.dht_allow { DhtMode::Off => "off", DhtMode::Lookup => "lookup", DhtMode::Announce => "announce" },
+            "mapping_allow":policy.mapping_allow, "outcome":outcome, "reason":reason
+        }),
+        Action::PutFirewallRule(put) => serde_json::json!({
+            "event":"firewall_rule_changed", "context":crate::management_rpc::hex(&put.rule.context),
+            "rule_id":crate::management_rpc::hex(&put.rule.rule),
+            "effect":match put.rule.effect { Effect::Allow => "allow", Effect::Deny => "deny" },
+            "outcome":outcome, "reason":reason
+        }),
+        Action::RemoveFirewallRule(remove) => serde_json::json!({
+            "event":"firewall_rule_changed", "context":crate::management_rpc::hex(&remove.context),
+            "rule_id":crate::management_rpc::hex(&remove.rule), "effect":"removed", "outcome":outcome, "reason":reason
+        }),
+        _ => serde_json::Value::Null,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AddressView {
     pub version: u64,
@@ -897,6 +941,27 @@ impl Plane {
                     let mut failed = (*self.state).clone();
                     failed.disable();
                     self.persist(failed)?;
+                }
+                let mut cursor = previous.saturating_add(1);
+                'commits: while cursor <= self.state.head().0 {
+                    let commits = self.state.commits_from(cursor, 8);
+                    if commits.is_empty() {
+                        break;
+                    }
+                    for commit in commits {
+                        if matches!(
+                            commit.op.action,
+                            bee_core::management::Action::SetConnectivityPolicy(_)
+                                | bee_core::management::Action::PutFirewallRule(_)
+                                | bee_core::management::Action::RemoveFirewallRule(_)
+                        ) {
+                            log_governance_action(&commit.op.action, "committed", None);
+                        }
+                        if commit.seq == u64::MAX {
+                            break 'commits;
+                        }
+                        cursor = commit.seq + 1;
+                    }
                 }
                 let records: Vec<_> = self
                     .state

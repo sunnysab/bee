@@ -25,8 +25,11 @@
 | `dns` | 可选 Magic DNS listener，`listen` 为 loopback 地址与非零端口 |
 | `tcp`、`connectivity`、`path_policy`、`path_mode`、`aggregate` | 外层承载、发现及路径选择，见[成员连通性](member-connectivity.md) |
 | `limits`、`statistics` | 协议容量和统计设置；协议容量不限制进程 RSS |
+| `log_level` | 状态转换日志阈值，支持 `debug`、`info`、`warn`、`error`，默认 `info`；启动时读取，修改后重启生效 |
 | `routing` | 可选路由广告及授权；需要转发或 masquerade 的场景应核实 host 权限 |
 | `peering`、`peering_dynamic` | 静态跨网映射或动态成员到网关的委派，两者互斥，见[跨网 peering](peering.md) |
+
+状态转换日志以单行 JSON 写入标准输出，交给 journald 时可用 `journalctl -u bee` 查看。日志使用有界队列，输出拥塞时可能丢失；早期事件没有 `level` 字段。`log_level` 只过滤带等级的新事件，`debug` 默认关闭。
 
 `[management].signer_file` 指向本机治理根的身份文件，公钥必须匹配 `root`；配置后，本机可以对已授权提案签发治理根确认。省略时，提案需要由可连接的外部治理根确认。`admin_public_key` 和 CLI 的 `--admin-key` 用于管理 socket 认证，CLI 的 `--signer` 用于签署提案；它们不能替代成员进程的治理根签名配置。查看 `bee admin governance head` 的 `local_root` 可确认本机是否持有治理根签名器。身份文件须由成员运行用户拥有并限制访问。
 

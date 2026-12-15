@@ -1624,3 +1624,27 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
     lab.nodes[0].inbox.push_back(received());
     assert!(lab.nodes[0].receive_ip().is_none());
 }
+
+#[test]
+fn governance_observation_distinguishes_commit_from_rejection() {
+    use bee_core::management::{DhtMode, RemoveFirewallRule, SetConnectivityPolicy};
+    let removal = Action::RemoveFirewallRule(RemoveFirewallRule {
+        context: [3; 32],
+        rule: [4; 16],
+        expected_op: [0; 32],
+    });
+    let committed = super::governance_event(&removal, "committed", None);
+    assert_eq!(committed["event"], "firewall_rule_changed");
+    assert_eq!(committed["effect"], "removed");
+    assert_eq!(committed["outcome"], "committed");
+    let policy = Action::SetConnectivityPolicy(SetConnectivityPolicy {
+        node: [5; 32],
+        dht_allow: DhtMode::Lookup,
+        mapping_allow: false,
+    });
+    let rejected = super::governance_event(&policy, "rejected", Some("STALE_VERSION"));
+    assert_eq!(rejected["event"], "policy_updated");
+    assert_eq!(rejected["dht_allow"], "lookup");
+    assert_eq!(rejected["outcome"], "rejected");
+    assert_eq!(rejected["reason"], "STALE_VERSION");
+}

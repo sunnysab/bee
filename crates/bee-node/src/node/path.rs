@@ -29,6 +29,35 @@ pub(crate) struct PmtuLimit {
 }
 
 impl Node {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn active_source_paths(&self) -> Vec<(PathId, NodeId)> {
+        self.path_runtime
+            .paths
+            .path_ids()
+            .filter_map(|path| {
+                let hops = self.path_runtime.paths.hops(path)?;
+                (self.path_runtime.paths.phase(path) == Some(bee_path::Phase::Active)
+                    && hops.first() == Some(&self.id()))
+                .then(|| hops.last().copied().map(|peer| (path, peer)))
+                .flatten()
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn log_lost_paths(&self, before: Vec<(PathId, NodeId)>, reason: &'static str) {
+        for (path, peer) in before {
+            if self.path_runtime.paths.phase(path) != Some(bee_path::Phase::Active) {
+                crate::service::output::emit_level("warn", || {
+                    serde_json::json!({
+                        "event":"path_lost", "peer":crate::management_rpc::hex(&peer),
+                        "path_id":crate::management_rpc::hex(&path), "reason":reason
+                    })
+                });
+            }
+        }
+    }
+
     pub fn install(
         &mut self,
         hops: Vec<NodeId>,
@@ -470,7 +499,11 @@ impl Node {
 
     fn release_active(&mut self, path: PathId, wall: u64, now: u64) -> Result<()> {
         self.path_runtime.paths.observe_time(wall, now / 1000);
+        #[cfg(target_os = "linux")]
+        let before = self.active_source_paths();
         let effects = self.path_runtime.paths.release(path, now / 1000)?;
+        #[cfg(target_os = "linux")]
+        self.log_lost_paths(before, "released");
         self.path_runtime.source_paths.remove(&path);
         self.effects(effects, None, wall, now)?;
         Ok(())

@@ -481,10 +481,39 @@ impl Node {
                     neighbors: &neighbors,
                     epochs: &epochs,
                 };
+                #[cfg(target_os = "linux")]
+                let before = self.active_source_paths();
                 let mut effects = self
                     .path_runtime
                     .paths
                     .handle_ms(e, ingress, now, &access)?;
+                #[cfg(target_os = "linux")]
+                self.log_lost_paths(before, "remote_control");
+                #[cfg(target_os = "linux")]
+                if let Some(path) = established
+                    && let Ok(route) = self.path_runtime.paths.route(path, now / 1000)
+                {
+                    let transport = self
+                        .path_transport_ready(path, endpoint.address.is_ipv6(), now)
+                        .or_else(|_| {
+                            self.path_transport_ready(path, !endpoint.address.is_ipv6(), now)
+                        })
+                        .ok();
+                    crate::service::output::emit_level("info", || {
+                        let kind = transport.as_ref().map(|transport| match transport.kind {
+                            bee_core::transport::TransportKind::Udp4 => "udp4",
+                            bee_core::transport::TransportKind::Udp6 => "udp6",
+                            bee_core::transport::TransportKind::Tcp4 => "tcp4",
+                            bee_core::transport::TransportKind::Tcp6 => "tcp6",
+                        });
+                        serde_json::json!({"event":"path_established",
+                            "peer":crate::management_rpc::hex(&route.peer),
+                            "path_id":crate::management_rpc::hex(&path),
+                            "kind":kind,
+                            "local":transport.as_ref().map(|t| t.local_addr.to_string()),
+                            "remote":transport.as_ref().map(|t| t.remote_addr.to_string())})
+                    });
+                }
                 if established.is_some_and(|path| {
                     self.path_runtime.paths.route(path, now / 1000).is_ok()
                         && self

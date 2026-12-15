@@ -605,7 +605,11 @@ impl Node {
             neighbors: &neighbors,
             epochs: &epochs,
         };
+        #[cfg(target_os = "linux")]
+        let before = self.active_source_paths();
         let effects = self.path_runtime.paths.tick(now / 1000, &access);
+        #[cfg(target_os = "linux")]
+        self.log_lost_paths(before, "maintenance");
         let _ = self.effects(effects, None, wall, now);
         let mut retained_paths = BTreeSet::new();
         for edge in self.transports.tcp.values() {

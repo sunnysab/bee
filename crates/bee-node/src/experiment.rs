@@ -162,6 +162,17 @@ pub struct Report {
     pub evidence: serde_json::Value,
 }
 
+/// 结构化场景报告独占 stdout；场景产生的正常观测事件仍通过有界输出送往 stderr。
+#[cfg(feature = "test-harness")]
+pub fn run_structured(name: &str) -> Report {
+    #[cfg(target_os = "linux")]
+    {
+        crate::service::output::with_scenario_stderr(|| run(name))
+    }
+    #[cfg(not(target_os = "linux"))]
+    run(name)
+}
+
 /// Keeps final counters even when an experiment assertion fails.
 pub fn run(name: &str) -> Report {
     let mut nodes = Vec::new();

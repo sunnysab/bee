@@ -2,7 +2,7 @@ use super::bad_arguments;
 #[cfg(feature = "test-harness")]
 use crate::{build_commit, build_dirty};
 #[cfg(feature = "test-harness")]
-use bee_node::experiment::{SCENARIOS, run};
+use bee_node::experiment::{SCENARIOS, run, run_structured};
 #[cfg(feature = "test-harness")]
 use serde_json::json;
 use std::process::ExitCode;
@@ -122,7 +122,11 @@ fn run_scenarios(name: &str, structured: bool) -> std::process::ExitCode {
     });
     let mut passed = true;
     for &scenario in scenarios {
-        let report = run(scenario);
+        let report = if structured {
+            run_structured(scenario)
+        } else {
+            run(scenario)
+        };
         passed &= report.passed;
         if structured {
             let mut evidence = report.evidence;
