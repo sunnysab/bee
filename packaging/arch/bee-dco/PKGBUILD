@@ -1,0 +1,20 @@
+# Maintainer: Bee Mesh contributors
+_release=$(modinfo -F vermagic ./bee_dco.ko)
+_release=${_release%% *}
+[[ $_release =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || return 1
+pkgname=bee-dco-$_release
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Bee Mesh kernel data plane for Linux $_release"
+arch=('x86_64' 'aarch64')
+url='https://github.com/sunnysab/bee'
+license=('GPL-2.0-or-later')
+depends=('kmod')
+options=('!strip' '!debug')
+source=('bee_dco.ko' 'LICENSE')
+mapfile -t sha256sums < <(awk '{print $1}' SOURCES)
+
+package() {
+    install -Dm644 "$srcdir/bee_dco.ko" "$pkgdir/usr/lib/modules/$_release/updates/bee_dco.ko"
+    install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

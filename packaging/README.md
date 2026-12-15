@@ -4,6 +4,35 @@
 
 这两个包均不启用、不启动服务，也不在升级时主动重启已经运行的服务。安装钩子运行 `systemd-sysusers` 创建 `bee` 系统账户、按 tmpfiles 规则建好 `/etc/bee`、`/etc/bee/member` 与 `/var/lib/bee` 并核对属主和权限，然后执行 `systemctl daemon-reload`；需要运行中的 systemd。`/etc/bee/member` 必须存在：`bee.service` 的 `ProtectSystem=strict` 只把它列为 `ReadWritePaths`，缺目录时 systemd 以 `226/NAMESPACE` 拒绝启动。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
 
+## Linux 内核模块
+
+`bee_dco` 单独分发，CLI 与 GUI 包均不包含它。源码包保留 Kbuild、C 和 Rust 源码、共享数据面文件及 GPL 第 2 版或更高版本许可证。二进制包从解开的源码包构建，安装路径为 `/usr/lib/modules/<kernel.release>/updates/bee_dco.ko`。包名包含完整内核版本，不同版本可以并存。内核升级时需要为新内核重新构建。
+
+在仓库根目录使用 Bash、GNU make 和 GNU tar。二进制包还需要为目标内核准备好的构建目录（含 `CONFIG_RUST=y`、`Module.symvers`、Rust 元数据及目标描述）、与之匹配的 C 和 Rust 工具链、binutils 和 kmod。Arch 使用同架构的非 root 构建环境和 `base-devel`，Debian 使用 `dpkg-deb`。支持 x86_64 和 arm64，内核版本名须以小写字母或数字开头，其余字符可包含小写字母、数字、点、加号和连字符。
+
+```bash
+set -euo pipefail
+mkdir -p .tmp
+export TMPDIR="$PWD/.tmp" TMP="$PWD/.tmp" TEMP="$PWD/.tmp"
+export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+out=$(mktemp -d .tmp/bee-dist.XXXXXX)
+bash packaging/kernel-module.sh source "$out/source"
+tar -tf "$out/source/bee-dco.tar"
+
+# KDIR 由构建环境指定，指向目标客体内核的构建目录。按发行版选择对应命令。
+export KDIR="${KDIR:?请指定目标内核构建目录}"
+bash packaging/kernel-module.sh arch "$out/arch"
+bsdtar -tf "$out"/arch/*.pkg.tar.zst
+bash packaging/kernel-module.sh deb "$out/deb"
+dpkg-deb -c "$out"/deb/*.deb
+```
+
+每条打包命令使用新目录，保留 `bee-dco.tar` 与编译目录。脚本检查模块的 ELF 架构及 `vermagic` 中的内核版本。比较两次构建时，固定源码、`SOURCE_DATE_EPOCH`、内核构建目录、工具链和构建参数，用 `cmp` 比较源码包、`build/kernel-dco/bee_dco.ko` 和发行包。Arch 的 `.BUILDINFO` 还记录绝对路径、打包者和已安装软件包，复现整个包须固定这些输入。遇到 Rust 元数据不兼容时，使用构建目标内核时的同发行版编译器和对应元数据，仅版本号相同不足以保证兼容。
+
+默认生成未签名模块。需要签名时，构建环境同时设置 `BEE_MODULE_SIGN_KEY` 和 `BEE_MODULE_SIGN_CERT`，分别指向受保护的私钥和对应的 X.509 证书，使用绝对路径。打包脚本调用目标内核的 `scripts/sign-file`，将 SHA-256 签名附加到模块后再封装。用 `modinfo -F signer "$out/deb/build/kernel-dco/bee_dco.ko"` 查看签名者。签名材料留在构建环境，目标内核须信任签名证书。模块签名和发行包签名相互独立。
+
+打包流程不安装或加载模块，包内没有自动加载配置。包内容检查不能验证内核 ABI 兼容性，安装、更新模块索引和运行验证仅限自有隔离 QEMU 客体。
+
 ## 下载发布包
 
 发布资产位于私有仓库 `sunnysab/bee`，需要有仓库访问权限的 GitHub 凭据：先执行 `gh auth login`，或设置 `GH_TOKEN` 环境变量。下载可用的软件包：
