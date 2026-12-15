@@ -166,6 +166,7 @@ class Lab:
             lambda: all(
                 self.controls[i].is_socket()
                 and (i == RELAY or (self.members[i] / "admin.sock").is_socket())
+                and (mode != "userspace" or self.status(i)["address_forwarding_ready"])
                 for i in group
             ),
         )
