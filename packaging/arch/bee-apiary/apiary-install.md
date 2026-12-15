@@ -234,7 +234,7 @@ sudo -u bee grep -E '^(bind|control_socket|initialize)' /etc/bee/member/member.t
 # initialize = true
 ```
 
-随包的 `bee.service` 使用 `/run/bee/home/member.sock`。常驻宿主入口也允许形状为 `/run/bee/<instance>/member.sock` 的其他实例路径，但当前宿主助手仍只服务一个网络。
+随包的 `bee.service` 使用 `/run/bee/home/member.sock`。
 
 ### 手工补 `[management]`
 
@@ -273,34 +273,15 @@ sudo -u bee python3 -c 'import tomllib,sys; d=tomllib.load(open("/etc/bee/member
 
 ### 生成宿主配置
 
-宿主助手读 `host.toml`，其中 `member_config` 必须指向同一份成员配置：
+成员以 host 模式运行时，可用宿主配置调整 TUN 名、允许的地址前缀和共存规则。未指定 `host_config` 时使用内置默认值；需要定制时，由管理员创建宿主配置，例如：
 
 ```sh
-sudo bee member host-config \
-  --member-config /etc/bee/member/member.toml /etc/bee/host.toml
+sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.toml
 ```
 
-期望输出含 `"event":"host_config_created"` 与
-`"member_config":"/etc/bee/member/member.toml"`。随后核对：
+然后在服务实际读取的成员配置首个表之前写入 `host_config = "/etc/bee/host.toml"`。`host-config` 不覆盖已有文件。
 
-```sh
-stat -c '%U:%G %a' /etc/bee/host.toml
-# root:root 600
-sudo grep '^member_config' /etc/bee/host.toml
-# member_config = "/etc/bee/member/member.toml"
-```
-
-**这一行必须与单元一致。** `bee.service` 的 `ExecStart` 读
-`/etc/bee/member/member.toml`，`host.toml` 的 `member_config` 是助手侧校验的同一路径。
-两者不一致说明 `host.toml` 是旧版本生成的——旧默认值是 `/var/lib/bee/member.toml`。当前
-代码的默认值已与单元一致，但 `bee member host-config` 拒绝覆盖已存在的输出
-（`HOST_CONFIG_EXISTS`），旧文件不会被自动纠正。处理方式：
-
-```sh
-sudo cp -a /etc/bee/host.toml /root/host.toml.previous
-sudo rm /etc/bee/host.toml
-sudo bee member host-config --member-config /etc/bee/member/member.toml /etc/bee/host.toml
-```
+成员配置保存身份、监听、治理与 DHT 等设置；宿主配置保存 TUN 和路由相关策略。`host.toml` 不指定成员配置路径，服务读取的成员配置由 `ExecStart` 决定。
 
 ### 生成管理签名密钥
 

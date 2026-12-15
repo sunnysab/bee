@@ -8,6 +8,8 @@
 
 建议使用 `bee member join` 生成配置，参见[入网材料](node-provisioning.md)。成员配置是当前运行用户所有、对组和其他用户关闭的普通文件，不跟随符号链接，大小至多 64 KiB；未知或重复字段会被拒绝。路径使用绝对路径。`member.toml` 是本地配置，不是网络 profile 或治理声明。
 
+运行的成员读取启动命令指定的文件。随包 `bee.service` 使用 `/etc/bee/member/member.toml`；`join` 默认却写到状态目录，除非使用 `--config-output` 指定服务路径。修改前用 `systemctl cat bee.service` 核对 `ExecStart`，同时检查是否存在 drop-in；以实际服务路径为准，不要假定状态目录里的同名文件会被读取。修改服务使用的配置后，按维护窗口执行 `sudo systemctl restart bee.service` 使配置重新加载；重启会中断现有会话。
+
 | 字段 | 用途 |
 | --- | --- |
 | `identity_file`、`ticket_file`、`roots` | 身份、成员票据及 1–4 个受信 Authority 公钥；票据必须匹配身份和受信根 |
@@ -43,7 +45,7 @@
 sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.toml
 ```
 
-例如在成员配置的首个表之前加入 `host_config = "/etc/bee/host.toml"`。host 配置接受 `tun_name`、`allowed_prefixes`、可选 `tun_gso` 和 `coexist`。地址范围应覆盖该成员要物化的地址，并与外层传输地址分开。`tun_gso` 省略时自动协商，`true` 强制，`false` 禁用。网卡和路由属于启动进程所在的 network namespace。
+例如在成员配置的首个表之前加入 `host_config = "/etc/bee/host.toml"`。修改身份、监听、bootstrap、治理或 DHT 等成员设置时编辑服务实际读取的 `member.toml`；修改 TUN 名、允许的地址前缀、GSO 或共存规则时编辑它指向的 `host.toml`。两者是不同用途的文件，`host.toml` 由成员配置引用，不用于指定成员配置路径。host 配置接受 `tun_name`、`allowed_prefixes`、可选 `tun_gso` 和 `coexist`。地址范围应覆盖该成员要物化的地址，并与外层传输地址分开。`tun_gso` 省略时自动协商，`true` 强制，`false` 禁用。网卡和路由属于启动进程所在的 network namespace。
 
 ## 诊断 host 启动
 
