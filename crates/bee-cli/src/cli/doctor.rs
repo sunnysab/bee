@@ -514,6 +514,11 @@ fn peering_advice(reason: &str) -> &'static str {
 }
 
 fn gateway_selection(report: &mut Report, mapping: &Value, context: &str) {
+    if mapping["keepalive"]["deprioritized"] == true {
+        report.add("peering_keepalive", Level::Warning, format!(
+            "{context} 直连保活连续未获应答，已降低直连优先级。核对双向 UDP、备用网关过境许可和两端防火墙，恢复应答后自动优先使用直连"
+        ));
+    }
     let Some(candidates) = mapping["gateway_candidates"].as_array() else {
         return;
     };
@@ -823,7 +828,7 @@ fn inspect(options: &Options) -> Report {
                         "not_applicable" if config.get("peering_dynamic").is_some() => {
                             let gateway = mapping["local_gateway"].as_str().unwrap_or("unknown");
                             report.add("peering_gateway", Level::Ok, format!(
-                                "{context} 已安装经本网网关 {gateway} 的备用路由。直连优先，代发是否可用还需核对网关的过境许可和防火墙"
+                                "{context} 已安装经本网网关 {gateway} 的备用路由。直连正常时优先，代发是否可用还需核对网关的过境许可和防火墙"
                             ));
                         }
                         "not_applicable" => continue,

@@ -1074,6 +1074,15 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
                 out,
                 "  peering: {context} role={role} gateway={gateway} handshake={handshake}"
             )?;
+            if let Some(keepalive) = mapping.get("keepalive") {
+                writeln!(
+                    out,
+                    "    peering keepalive: interval_ms={} pending={} deprioritized={}",
+                    number(keepalive, "interval_ms", BAD)?,
+                    number(keepalive, "pending", BAD)?,
+                    yes_no(flag(keepalive, "deprioritized", BAD)?)
+                )?;
+            }
             if let Some(dns) = mapping.get("dns") {
                 let state = text(dns, "state", BAD)?;
                 write!(out, "    peering dns: state={state}")?;
