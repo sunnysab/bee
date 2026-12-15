@@ -1257,6 +1257,12 @@ impl Topology {
                         .filter(|s| s.live(now))
                         .filter_map(|s| s.record.as_ref()),
                 )
+                .chain(
+                    self.cross_links
+                        .values()
+                        .filter(|s| s.live(wall, now))
+                        .filter_map(|s| s.record.as_ref()),
+                )
         };
         let record = records().nth(*cursor).or_else(|| {
             *cursor = 0;
@@ -1746,6 +1752,12 @@ mod tests {
         }
         topology.remove_cross_link_session(&session);
         assert!(topology.cross_adjacency(WALL, NOW).edges.is_empty());
+        // 撤销后补发游标绕回唯一的本地 Node，不能再次传播旧会话的任一方向。
+        let mut cursor = 1;
+        assert!(matches!(
+            topology.next_record(&mut cursor, WALL, NOW).unwrap().body,
+            Body::Node { .. }
+        ));
         for record in [old_a.clone(), old_b.clone()] {
             assert!(
                 !topology

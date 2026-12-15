@@ -1637,14 +1637,11 @@ impl Node {
                 );
             }
             if let Some(r) = record {
-                self.flood(
-                    member_record_key(&r.body, r.id())?,
-                    r.encode()?,
-                    r.expires,
-                    FloodSource::Repair,
-                    wall,
-                    now,
-                );
+                let key = match r.body {
+                    Body::CrossLink { .. } => cross_record_key(&r)?,
+                    _ => member_record_key(&r.body, r.id())?,
+                };
+                self.flood(key, r.encode()?, r.expires, FloodSource::Repair, wall, now);
             }
         }
         let own = self.id();

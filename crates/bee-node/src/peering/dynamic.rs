@@ -3644,6 +3644,8 @@ mod tests {
         );
         let start = ready.unwrap() + 1;
         assert!(start + 3 < retry);
+        // 代发网关建立会话后源成员才上线，须在下一轮跨网签发前补齐双向公告。
+        assert!(start < 10_000, "备用路由在 {start} ms 才就绪");
         let direct = only_link(a).route.as_ref().unwrap();
         let proof = only_link(&c).active.as_ref().unwrap().session.proof();
         assert!(a.transit_advertised(direct, c.id(), proof, WALL + start / 1000, start));
