@@ -486,6 +486,7 @@ impl Node {
         }
         self.maintain(wall, now)?;
         self.poll_pmtud(now)?;
+        self.poll_peering_mtu(wall, now);
         #[cfg(target_os = "linux")]
         if let Err(error) = self.service_tick(wall, now)
             && !matches!(error, Error::Invalid("SERVICE_COMMIT_BUSY"))

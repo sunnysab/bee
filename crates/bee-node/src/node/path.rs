@@ -228,7 +228,7 @@ impl Node {
     /// Android 没有 `IP_RECVERR` 错误队列，[`native::mesh_udp_error`] 也无从存在；这里的
     /// 平台分支因此什么都不排空，而 PMTU 观测只能来自显式的 [`Self::lower_udp_pmtu`]。
     #[cfg(target_os = "linux")]
-    pub(super) fn drain_udp_errors(
+    pub(crate) fn drain_udp_errors(
         &mut self,
         socket: usize,
         now: u64,
@@ -238,7 +238,7 @@ impl Node {
             .drain_udp_errors(socket, now, failed, &self.session_engine.hop_preferred)
     }
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn drain_udp_errors(
+    pub(crate) fn drain_udp_errors(
         &mut self,
         _socket: usize,
         _now: u64,

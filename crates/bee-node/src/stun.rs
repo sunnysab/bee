@@ -609,8 +609,11 @@ impl Node {
                             && fact.local_addr == local
                             && fact.expires_at > self.stun.now
                     }))
+                    && self.peering.observe_mapping(socket, external, now)
                 {
-                    self.peering.observe_mapping(socket, external, now);
+                    self.transports
+                        .peering_mtu
+                        .retain(|key, _| key.endpoint.socket != socket);
                 }
                 Ok(())
             }

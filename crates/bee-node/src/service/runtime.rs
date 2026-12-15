@@ -1527,6 +1527,9 @@ pub(crate) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
                 "last_rejection": status.last_rejection,
                 "traffic": status.traffic,
             });
+            if status.handshake == "established" {
+                mapping["pmtu"] = json!(node.peering_mtu_status(route.context, now));
+            }
             if let Some(group) = node.peering.gateway_groups.get(&route.context) {
                 mapping["selected_gateway"] =
                     json!(group.selected.map(|(gateway, _)| hex(&gateway)));

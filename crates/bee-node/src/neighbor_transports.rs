@@ -351,6 +351,19 @@ impl Dplpmtud {
     }
 }
 
+pub(super) struct PeeringMtu {
+    pub(super) discovery: Dplpmtud,
+    pub(super) limit: Option<(u16, u64)>,
+}
+
+impl PeeringMtu {
+    pub(super) fn cap(&self, now: u64) -> u16 {
+        self.limit
+            .filter(|(_, until)| now < *until)
+            .map_or(self.discovery.hard_high, |(limit, _)| limit)
+    }
+}
+
 pub(super) struct NeighborTransports {
     pub(super) tun_mtu: usize,
     pub(super) neighbors: BTreeMap<NodeId, Neighbor>,
@@ -364,6 +377,7 @@ pub(super) struct NeighborTransports {
     pub(super) trusted_sockets: BTreeSet<usize>,
     pub(super) pmtu_egress: BTreeMap<(NodeId, Endpoint), PmtuLimit>,
     pub(super) pmtud: BTreeMap<(NodeId, Endpoint), Dplpmtud>,
+    pub(super) peering_mtu: BTreeMap<PmtuKey, PeeringMtu>,
     pub(super) pmtu_requests: Bucket,
     pub(super) pmtu_cursor: usize,
     /// Linux 上被内核错误引用的发送；Android 没有错误队列，因此没有这条记录。
@@ -414,6 +428,7 @@ impl NeighborTransports {
             neighbors: BTreeMap::new(),
             pmtu_egress: BTreeMap::new(),
             pmtud: BTreeMap::new(),
+            peering_mtu: BTreeMap::new(),
             pmtu_requests: Bucket::new(8, 8),
             pmtu_cursor: 0,
             #[cfg(target_os = "linux")]
@@ -1120,6 +1135,12 @@ impl NeighborTransports {
         now: u64,
         epochs: &BTreeMap<NodeId, EpochId>,
     ) {
+        if let Some(path) = self.peering_mtu.get_mut(&key) {
+            let cap = usize::from(path.cap(now)).min(limit);
+            path.limit = Some((cap as u16, now.saturating_add(PMTU_EGRESS_TTL_MS)));
+            path.discovery.lower(cap, now);
+            return;
+        }
         if self.udp_pmtu_key(key.peer, key.endpoint, now, epochs) != Some(key) {
             return;
         }
@@ -1197,8 +1218,9 @@ impl NeighborTransports {
                         && limit < sent.len
                         && sent.sent_at <= now
                         && now - sent.sent_at < PMTU_QUOTE_TTL_MS
-                        && self.udp_pmtu_key(sent.key.peer, sent.key.endpoint, now, epochs)
-                            == Some(sent.key)
+                        && (self.peering_mtu.contains_key(&sent.key)
+                            || self.udp_pmtu_key(sent.key.peer, sent.key.endpoint, now, epochs)
+                                == Some(sent.key))
                 }) else {
                     return;
                 };

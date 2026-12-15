@@ -62,6 +62,7 @@ mod windows_store;
 use windows_store::TicketStore;
 
 mod dynamic;
+mod mtu;
 #[cfg(target_os = "linux")]
 pub(crate) use dynamic::DYNAMIC_SESSION_LIMIT;
 use dynamic::DynamicLink;
@@ -115,6 +116,7 @@ pub(crate) struct GatewayGroup {
 
 #[derive(Default)]
 pub(crate) struct Peering {
+    next_mtu_tick: u64,
     observed_external: [Option<SocketAddr>; crate::MAX_BIND_ADDRESSES],
     peers: BTreeMap<[u8; 32], Peer>,
     pub(crate) dynamic_links: BTreeMap<[u8; 32], DynamicLink>,
@@ -385,7 +387,7 @@ fn peering_ready(id: PathId, data: &Session, label: u16, fragmentation: bool) ->
         control_version: 1,
         fragmentation,
         receive_label: label,
-        frame_budget: FRAME_BUDGET,
+        frame_budget: bee_wire::DATA_FRAME_MAX as u16,
     }
 }
 
@@ -433,13 +435,18 @@ impl RemoteReady {
 }
 
 impl Peering {
-    pub(crate) fn observe_mapping(&mut self, socket: usize, external: SocketAddr, now: u64) {
+    pub(crate) fn observe_mapping(
+        &mut self,
+        socket: usize,
+        external: SocketAddr,
+        now: u64,
+    ) -> bool {
         // STUN 只能触发重新认证，不能提供对端地址或延长当前会话。
         let Some(previous) = self.observed_external.get_mut(socket) else {
-            return;
+            return false;
         };
         if previous.replace(external).is_none_or(|old| old == external) {
-            return;
+            return false;
         }
         self.rebind_dynamic_socket(socket, now);
         for peer in self.peers.values_mut() {
@@ -452,6 +459,7 @@ impl Peering {
                 peer.rebind_pending = true;
             }
         }
+        true
     }
 
     pub(crate) fn handshakes(&self) -> usize {
@@ -803,23 +811,22 @@ impl Node {
                 .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
             let RemoteReady { label, budget, .. } =
                 channel.remote_ready.expect("active peering ready");
+            let key = node
+                .peering_key(trust.remote().1, channel.endpoint, &channel.keys.hop)
+                .ok_or(Error::Invalid("PEERING_OUTPUT_DENIED"))?;
             let frames = channel.keys.data.encrypt_packet(
                 packet,
                 label,
                 1,
-                usize::from(budget.min(FRAME_BUDGET)),
+                node.peering_budget(key, budget, now)?,
                 true,
                 now / 1000,
             )?;
             let frame_count = frames.len();
             for mut frame in frames {
                 frame.extend(channel.keys.hop.send.tag(channel.id, 1, &frame)?);
-                node.peering_send(
-                    trust,
-                    channel.endpoint,
-                    UdpPayload::AuthenticatedData(&frame),
-                    now,
-                )?;
+                node.check_peering_transport(trust, channel.endpoint.address)?;
+                node.send_peering_frame(key, UdpPayload::AuthenticatedData(&frame), now)?;
                 peer.traffic.tx_frames += 1;
                 peer.traffic.tx_bytes += frame.len() as u64;
                 node.stats.wire_sent_data += 1;
@@ -1088,6 +1095,9 @@ impl Node {
         bytes: &[u8],
         (wall, now): (u64, u64),
     ) -> Option<Result<()>> {
+        if *kind == FrameKind::Pmtu && !arrival.tcp {
+            return self.peering_probe(arrival, local, bytes, wall, now);
+        }
         // 冷启动和保活只借用 Binding 请求的线格式，不回复，也不参与 STUN 事务或地址学习。
         if !arrival.tcp
             && bee_wire::stun::is_binding_request(bytes)
@@ -1172,7 +1182,7 @@ impl Node {
         let context = control_context.or(endpoint_context).or(cookie_context)?;
         Some((|| {
             if arrival.tcp
-                || bytes.len() > UDP_MAX
+                || (*kind != FrameKind::Data && bytes.len() > UDP_MAX)
                 || (*kind == FrameKind::Control && control_context != Some(context))
                 || (endpoint_context != Some(context)
                     && (endpoint_context.is_some()
@@ -1737,7 +1747,7 @@ impl Node {
         bytes: &[u8],
         now: u64,
     ) -> Result<()> {
-        if bytes.len() > usize::from(FRAME_BUDGET) {
+        if bytes.len() > bee_wire::DATA_FRAME_MAX {
             return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
         }
         let ch = peer

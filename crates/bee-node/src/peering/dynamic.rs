@@ -164,13 +164,13 @@ impl DynamicFlight {
 pub struct DynamicPeeringEntry {
     pub instance: SessionInstance,
     pub local_label: u16,
-    remote_ready: Option<RemoteReady>,
+    pub(super) remote_ready: Option<RemoteReady>,
     local_grant: MemberGrant,
     continuity: [u8; 16],
     generation: u64,
     flight: DynamicFlight,
     not_before: u64,
-    endpoint: Endpoint,
+    pub(super) endpoint: Endpoint,
     pub established_at_ms: u64,
     pub last_active_ms: u64,
     pub(super) trust: DynamicPeeringTrust,
@@ -2058,11 +2058,14 @@ impl Node {
         {
             return Err(Error::Invalid("PEERING_OUTPUT_DENIED"));
         }
+        let key = self
+            .peering_key(instance.link.remote_node, endpoint, &entry.session.hop)
+            .ok_or(Error::Invalid("PEERING_OUTPUT_DENIED"))?;
         let mut frames = entry.session.data.encrypt_packet(
             packet,
             remote.label,
             1,
-            usize::from(FRAME_BUDGET.min(remote.budget)),
+            self.peering_budget(key, remote.budget, now)?,
             true,
             now / 1000,
         )?;
@@ -2073,21 +2076,15 @@ impl Node {
         let frame_count = frames.len();
         let mut tx_frames = 0;
         let mut tx_bytes = 0;
-        let sent = frames.into_iter().try_for_each(|frame| {
-            if self.send_udp_frame(
-                endpoint.socket,
-                Some(instance.link.remote_node),
-                endpoint.address,
+        let sent: Result<()> = frames.into_iter().try_for_each(|frame| {
+            self.send_peering_frame(
+                key,
                 crate::native_io::UdpPayload::AuthenticatedData(&frame),
-            )? != frame.len()
-            {
-                return Err(Error::Invalid("PARTIAL_DATAGRAM"));
-            }
+                now,
+            )?;
             tx_frames += 1;
             tx_bytes += frame.len() as u64;
-            self.stats.udp_sent_frames += 1;
             self.stats.wire_sent_data += 1;
-            self.telemetry.tx(endpoint.kind(), frame.len(), true);
             Ok(())
         });
         let link = self
@@ -2154,7 +2151,7 @@ impl Node {
         {
             return Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"));
         }
-        if bytes.len() > usize::from(FRAME_BUDGET) {
+        if bytes.len() > bee_wire::DATA_FRAME_MAX {
             return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
         }
         if self.inbox.len() + self.peering.inbox.len() >= self.limits.inbox {
@@ -3816,7 +3813,7 @@ mod tests {
                 1 => hash[0] ^= 1,
                 2 => *receive_label += 1,
                 3 => *fragmentation = !*fragmentation,
-                _ => *frame_budget += 1,
+                _ => *frame_budget -= 1,
             }
             let mut signed = b
                 .encode_dynamic(only_link(&b).id, &changed, WALL)
@@ -5434,12 +5431,12 @@ mod tests {
             node.peering.own = None;
         }
 
-        let exchange = |sender: &mut Node, receiver: &mut Node| {
+        let exchange = |sender: &mut Node, receiver: &mut Node, ip: &[u8], now| {
             let entry = receiver.peering.dynamic_sessions().next().unwrap();
             let scope = SessionScope::Dynamic(entry.instance.link);
             assert_eq!(entry.local_label, 0x8000);
-            sender.send_peering_ip(context, &ip, WALL, 2).unwrap();
-            let mut frame = [0; UDP_MAX];
+            sender.send_peering_ip(context, ip, WALL, now).unwrap();
+            let mut frame = [0; bee_wire::DATA_FRAME_MAX];
             let (n, source) = receiver.transports.sockets[0]
                 .recv_from(&mut frame)
                 .unwrap();
@@ -5447,15 +5444,45 @@ mod tests {
             assert_eq!(classify(&frame[..n]), FrameKind::Data);
             assert_eq!(bee_wire::hop_fields(&frame[..n]).unwrap(), (1, 0x8000));
             receiver
-                .datagram_at(0, source, &mut frame[..n], WALL, 2, true)
+                .datagram_at(0, source, &mut frame[..n], WALL, now, true)
                 .unwrap();
-            let received = receiver.receive_peering_ip(WALL, 2).unwrap();
+            let received = receiver.receive_peering_ip(WALL, now).unwrap();
             assert_eq!(received.scope, scope);
             assert_eq!(received.peer, sender.id());
             assert_eq!(received.packet, ip);
         };
-        exchange(&mut a, &mut b);
-        exchange(&mut b, &mut a);
+        exchange(&mut a, &mut b, &ip, 2);
+        exchange(&mut b, &mut a, &ip, 2);
+
+        // 仅发送方确认的当前出口可用大帧，接收方向不继承这个预算。
+        a.transports.pmtu_socket_ready[0] = Some(a.transports.sockets[0].generation());
+        for (now, size) in [
+            (1000, bee_wire::DATA_FRAME_MIN),
+            (2000, bee_wire::DATA_FRAME_MAX),
+        ] {
+            a.poll_peering_mtu(WALL, now);
+            let mut request = [0; bee_wire::DATA_FRAME_MAX];
+            let (len, source) = b.transports.sockets[0].recv_from(&mut request).unwrap();
+            assert_eq!(len, size);
+            b.datagram_at(0, source, &mut request[..len], WALL, now, true)
+                .unwrap();
+            let (source, mut ack) = datagram(&a);
+            let mut invalid = ack.clone();
+            *invalid.last_mut().unwrap() ^= 1;
+            assert!(
+                a.datagram_at(0, source, &mut invalid, WALL, now, true)
+                    .is_err()
+            );
+            a.datagram_at(0, source, &mut ack, WALL, now, true).unwrap();
+            assert!(matches!(
+                a.datagram_at(0, source, &mut ack, WALL, now, true),
+                Err(Error::Invalid("UNSOLICITED_PMTU_ACK"))
+            ));
+        }
+        exchange(&mut a, &mut b, &packet(1280), 2001);
+        assert_eq!(only_link(&a).traffic.tx_frames, 2);
+        assert_eq!(only_link(&b).traffic.rx_reassembled_packets, 0);
+        assert!(b.transports.peering_mtu.is_empty());
     }
 
     #[test]
