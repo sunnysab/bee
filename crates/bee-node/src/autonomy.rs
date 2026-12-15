@@ -118,7 +118,7 @@ pub(crate) struct State {
     links: BTreeMap<LinkKey, LinkFact>,
     #[cfg(target_os = "linux")]
     cross_links: Vec<(CrossLinkSession, u64)>,
-    first_punched_links: BTreeMap<LinkKey, bee_core::EpochId>,
+    first_links: BTreeMap<LinkKey, bee_core::EpochId>,
     prefer_first_link: bool,
     observed_hops: BTreeMap<NodeId, bee_core::EpochId>,
     dial_after: BTreeMap<NodeId, u64>,
@@ -217,7 +217,7 @@ impl State {
             links: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             cross_links: Vec::new(),
-            first_punched_links: BTreeMap::new(),
+            first_links: BTreeMap::new(),
             prefer_first_link: true,
             observed_hops: BTreeMap::new(),
             dial_after: BTreeMap::new(),
@@ -1671,7 +1671,7 @@ impl Node {
                 .map(|(target, _)| target);
             let repair = self.enrollment.as_ref().expect("present").autonomy.queue[index].repair;
             let first_link = congested
-                .then(|| self.first_punched_link_slot(index, own, now))
+                .then(|| self.first_link_slot(index, own, now))
                 .flatten();
             let (index, target) = first_link.unwrap_or((index, waiting.unwrap_or(0)));
             let s = &mut self.enrollment.as_mut().expect("present").autonomy;
@@ -1696,7 +1696,7 @@ impl Node {
                 && author == own
                 && neighbor == peer
             {
-                s.first_punched_links.remove(&(peer, transport));
+                s.first_links.remove(&(peer, transport));
             }
             let bytes = f.bytes.clone();
             let deadline = f.deadline;
@@ -1761,15 +1761,10 @@ impl Node {
         }
         Ok(())
     }
-    fn first_punched_link_slot(
-        &self,
-        ordinary: usize,
-        own: NodeId,
-        now: u64,
-    ) -> Option<(usize, usize)> {
+    fn first_link_slot(&self, ordinary: usize, own: NodeId, now: u64) -> Option<(usize, usize)> {
         let s = &self.enrollment.as_ref()?.autonomy;
         if !s.prefer_first_link
-            || s.first_punched_links.is_empty()
+            || s.first_links.is_empty()
             || !matches!(s.queue[ordinary].key, Key::Link(..))
         {
             return None;
@@ -1783,7 +1778,7 @@ impl Node {
             if flood.repair || author != own || !live.contains(&peer) {
                 return None;
             }
-            let epoch = *s.first_punched_links.get(&(peer, transport))?;
+            let epoch = *s.first_links.get(&(peer, transport))?;
             if self.neighbor_epoch(peer) != Some(epoch) {
                 return None;
             }
@@ -1831,7 +1826,7 @@ impl Node {
             .as_mut()
             .expect("present")
             .autonomy
-            .first_punched_links
+            .first_links
             .retain(|link, _| actual.contains_key(link));
         for (key, fact) in &actual {
             if refresh || prior.get(key) != Some(fact) {
@@ -1852,9 +1847,9 @@ impl Node {
                 let session_changed = prior
                     .get(key)
                     .is_none_or(|old| (old.0, old.1) != (fact.0, fact.1));
-                if session_changed && state.punch.contains(&key.0) {
+                if session_changed {
                     state
-                        .first_punched_links
+                        .first_links
                         .insert(*key, self.session_engine.hop_preferred[&key.0]);
                 }
                 state.links.insert(*key, *fact);
@@ -3324,7 +3319,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn first_punched_link_uses_one_link_slot_for_its_authenticated_peer() {
+    fn first_link_uses_one_link_slot_for_its_authenticated_peer() {
         let mut lab = Lab::new(3);
         lab.pump(0, 5000);
         let [home, peer, other] = lab.nodes.as_mut_slice() else {
@@ -3345,24 +3340,22 @@ pub(crate) mod tests {
         assert!(s.output.take(2, now));
         s.prefer_repair = true;
         let before = s.sent;
-        for (key, source) in [
-            (&repair, FloodSource::Repair),
-            (&direct, FloodSource::Local),
-        ] {
-            let record = records.iter().find(|r| record_key(r) == *key).unwrap();
-            home.flood(
-                key.clone(),
-                record.encode().unwrap(),
-                record.expires,
-                source,
-                wall,
-                now,
-            );
-        }
-        let state = &mut home.enrollment.as_mut().unwrap().autonomy;
-        state
-            .first_punched_links
-            .insert((peer, TransportKind::Udp4), epoch);
+        s.links.remove(&(peer, TransportKind::Udp4));
+        let record = records.iter().find(|r| record_key(r) == repair).unwrap();
+        home.flood(
+            repair.clone(),
+            record.encode().unwrap(),
+            record.expires,
+            FloodSource::Repair,
+            wall,
+            now,
+        );
+        home.publish_links(false, wall, now).unwrap();
+        let state = &home.enrollment.as_ref().unwrap().autonomy;
+        assert_eq!(
+            state.first_links.get(&(peer, TransportKind::Udp4)),
+            Some(&epoch)
+        );
         home.flood(
             Key::Ticket(other),
             ticket.encode().unwrap(),
@@ -3372,14 +3365,14 @@ pub(crate) mod tests {
             now,
         );
         assert!(
-            home.first_punched_link_slot(2, own, now).is_none(),
+            home.first_link_slot(2, own, now).is_none(),
             "must not borrow a ticket slot"
         );
         home.autonomy_tick(wall, 5500).unwrap();
         let state = &home.enrollment.as_ref().unwrap().autonomy;
         assert_eq!(state.sent, before + 1);
         assert!(!state.prefer_first_link && !state.prefer_repair);
-        assert!(state.first_punched_links.is_empty());
+        assert!(state.first_links.is_empty());
         assert_eq!(
             state
                 .queue
