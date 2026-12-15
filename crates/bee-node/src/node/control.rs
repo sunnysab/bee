@@ -495,10 +495,22 @@ impl Node {
                     .handle_ms(e, ingress, now, &access)?;
                 #[cfg(target_os = "linux")]
                 self.log_lost_paths(before, "remote_control");
-                #[cfg(target_os = "linux")]
-                if let Some(path) = established
-                    && let Ok(route) = self.path_runtime.paths.route(path, now / 1000)
+                let established = established.and_then(|path| {
+                    self.path_runtime
+                        .paths
+                        .route(path, now / 1000)
+                        .ok()
+                        .map(|route| (path, route))
+                });
+                #[cfg(any(target_os = "linux", windows))]
+                if let Some((path, route)) = established
+                    && route.next != route.peer
+                    && let Some(enrollment) = &mut self.enrollment
                 {
+                    enrollment.controller.relay_ready(route.peer, path);
+                }
+                #[cfg(target_os = "linux")]
+                if let Some((path, route)) = established {
                     let transport = self
                         .path_transport_ready(path, endpoint.address.is_ipv6(), now)
                         .or_else(|_| {
@@ -520,20 +532,12 @@ impl Node {
                             "remote":transport.as_ref().map(|t| t.remote_addr.to_string())})
                     });
                 }
-                if established.is_some_and(|path| {
-                    self.path_runtime.paths.route(path, now / 1000).is_ok()
-                        && self
-                            .path_runtime
-                            .paths
-                            .hops(path)
-                            .is_some_and(|hops| hops.len() == 2)
-                }) {
+                if established.is_some_and(|(_, route)| route.next == route.peer) {
                     self.telemetry
                         .add(crate::telemetry::Counter::DirectSuccess, 1);
                 }
                 #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-                if let Some(path) = established
-                    && let Ok(route) = self.path_runtime.paths.route(path, now / 1000)
+                if let Some((_, route)) = established
                     && route.next == ingress
                     && self
                         .trust

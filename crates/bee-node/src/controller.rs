@@ -145,6 +145,18 @@ impl State {
         }
     }
 
+    pub(crate) fn relay_ready(&mut self, peer: NodeId, path: PathId) {
+        // 只提前调度，不重置建路退避。一次收包中的多个 READY 合并到同一轮。
+        if self.manager.mode() == ScheduleMode::Failover
+            && self
+                .targets
+                .get(&peer)
+                .is_some_and(|target| target.paths.iter().any(|p| p.id == path))
+        {
+            self.next_tick = 0;
+        }
+    }
+
     pub(crate) fn confirm_direct(&mut self, peer: NodeId, endpoint: crate::Endpoint, sent_at: u64) {
         if let Some(target) = self.targets.get_mut(&peer)
             && let DirectRecovery::Confirming {

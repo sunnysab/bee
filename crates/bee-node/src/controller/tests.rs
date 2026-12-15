@@ -1273,12 +1273,11 @@ fn application_demand_drives_real_noise_and_primary_standby_install_without_rout
     // 备用路径已就绪，首跳在上次建路退避结束前换代。
     let source = &mut lab.nodes[1];
     let hop = source.neighbor_epoch(r).unwrap();
-    assert!(
-        source
-            .mesh_path_views(9_000)
-            .iter()
-            .any(|p| p.peer == b && p.next_hop == r)
-    );
+    let standby = source
+        .mesh_path_views(9_000)
+        .into_iter()
+        .find(|p| p.peer == b && p.next_hop == r)
+        .expect("备用中继已就绪");
     source
         .enrollment
         .as_mut()
@@ -1289,7 +1288,24 @@ fn application_demand_drives_real_noise_and_primary_standby_install_without_rout
         .unwrap()
         .next_path_attempt = 11_000;
     source.begin_neighbor(r, WALL + 9, 9_000).unwrap();
-    lab.pump(9_025, 10_000);
+    let mut replaced = false;
+    for now in (9_025..=10_000).step_by(25) {
+        lab.pump(now, now);
+        let source = &lab.nodes[1];
+        if let Some(ready) = source
+            .mesh_path_views(now)
+            .into_iter()
+            .find(|p| p.peer == b && p.next_hop == r && p.path != standby.path)
+        {
+            replaced = true;
+            let manager = &source.enrollment.as_ref().unwrap().controller.manager;
+            assert!(
+                manager.path_usable(ready.path, b, ready.epoch, now),
+                "新中继路径已收到 READY，调度器仍不可用，now={now}"
+            );
+        }
+    }
+    assert!(replaced, "换代后的中继路径必须就绪");
     assert_ne!(lab.nodes[1].neighbor_epoch(r).unwrap(), hop);
     for (index, peer) in [(1, b), (2, a)] {
         let n = &lab.nodes[index];
