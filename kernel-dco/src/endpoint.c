@@ -2,6 +2,7 @@
 #include <crypto/chacha20poly1305.h>
 #include <crypto/utils.h>
 #include <linux/ip.h>
+#include <linux/mm.h>
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
@@ -94,31 +95,52 @@ bool bee_endpoint_commit(struct bee_endpoint *endpoint, u64 counter)
 	return bee_session_commit(&endpoint->highest, endpoint->words, counter);
 }
 
+static bool bee_can_append_frag(struct sk_buff *skb)
+{
+	const struct skb_shared_info *info = skb_shinfo(skb);
+	unsigned int i;
+
+	if (!info->nr_frags || info->nr_frags >= MAX_SKB_FRAGS || skb_cloned(skb) ||
+	    skb_has_frag_list(skb) || skb_has_shared_frag(skb) || skb_zcopy(skb))
+		return false;
+	/* page_pool 单独跟踪分片引用，不能用 page_count 判断独占。 */
+#ifdef CONFIG_PAGE_POOL
+	if (skb->pp_recycle)
+		return false;
+#endif
+	for (i = 0; i < info->nr_frags; i++)
+		if (page_count(skb_frag_page(&info->frags[i])) != 1)
+			return false;
+	return true;
+}
+
 static bool bee_reserve_tags(struct sk_buff *skb, unsigned int tail)
 {
 	struct sk_buff *trailer;
-	unsigned int len = skb->len, offset = 0;
-	u8 chunk[256];
+	void *tags;
 
-	if (!skb_is_nonlinear(skb) || skb_cloned(skb) || skb_has_shared_frag(skb) ||
-	    skb_has_frag_list(skb)) {
-		if (skb_cow_data(skb, tail, &trailer) < 0 || skb_cow_head(skb, BEE_HEADER))
-			return false;
-		memset(pskb_put(skb, trailer, tail), 0, tail);
-		skb_push(skb, BEE_HEADER);
-		return true;
-	}
-	if (skb_cow_head(skb, BEE_HEADER + tail))
-		return false;
-	skb_push(skb, BEE_HEADER + tail);
-	while (offset < len) {
-		unsigned int size = min_t(unsigned int, sizeof(chunk), len - offset);
+	if (bee_can_append_frag(skb)) {
+		struct page *page;
 
-		if (skb_copy_bits(skb, BEE_HEADER + tail + offset, chunk, size) ||
-		    skb_store_bits(skb, BEE_HEADER + offset, chunk, size))
+		if (skb_cow_head(skb, BEE_HEADER))
 			return false;
-		offset += size;
+		tags = netdev_alloc_frag(tail);
+		if (!tags)
+			return false;
+		page = virt_to_head_page(tags);
+		skb_fill_page_desc(skb, skb_shinfo(skb)->nr_frags, page,
+				   tags - page_address(page), tail);
+		skb->data_len += tail;
+		skb->len += tail;
+	} else {
+		/* frag_list 的段数不受 MAX_SKB_FRAGS 限制。 */
+		if ((skb_has_frag_list(skb) && skb_linearize_cow(skb)) ||
+		    skb_cow_data(skb, tail, &trailer) < 0 || skb_cow_head(skb, BEE_HEADER))
+			return false;
+		tags = pskb_put(skb, trailer, tail);
 	}
+	memset(tags, 0, tail);
+	skb_push(skb, BEE_HEADER);
 	return true;
 }
 
@@ -128,6 +150,7 @@ bool bee_endpoint_seal(struct bee_endpoint *endpoint, struct sk_buff *skb, u16 l
 	u64 counter;
 
 	if (skb->protocol != htons(ETH_P_IP) || skb_is_gso(skb) || skb_shared(skb) ||
+	    !skb_frags_readable(skb) || budget < BEE_HEADER + tail ||
 	    skb->len > budget - BEE_HEADER - tail ||
 	    !bee_inner_ip(skb, endpoint->session.local, endpoint->session.remote) ||
 	    (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb)) ||
