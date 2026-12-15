@@ -762,6 +762,17 @@ fn inspect(options: &Options) -> Report {
                 {
                     let context = mapping["context"].as_str().unwrap_or("unknown");
                     gateway_selection(&mut report, mapping, context);
+                    let transit = &mapping["transit"];
+                    if let Some(count) = transit["expired"].as_u64().filter(|&n| n > 0) {
+                        report.add("peering_transit", Level::Error, format!(
+                            "{context} 有 {count} 份过境许可已过期。请核对治理批准，用 bee peering transit-issue 重新签发并部署到两端"
+                        ));
+                    }
+                    if let Some(count) = transit["pending_ack"].as_u64().filter(|&n| n > 0) {
+                        report.add("peering_transit", Level::Warning, format!(
+                            "{context} 有 {count} 份过境许可待对端确认。下次保活会重发，若持续未确认，请核对跨网会话和两端配置的许可范围与修订号"
+                        ));
+                    }
                     let handshake = mapping["handshake"].as_str().unwrap_or("unknown");
                     match handshake {
                         "not_applicable" if config.get("peering_dynamic").is_some() => {

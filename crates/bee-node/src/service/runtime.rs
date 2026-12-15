@@ -1537,10 +1537,13 @@ pub(crate) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
                     "path_ready": node.mesh_path_ready(*gateway, now),
                 })).collect::<Vec<_>>());
             }
-            if let Some(link) = node.peering.dynamic_links.get(&route.context.bytes())
-                && link.renewal.is_some()
-            {
-                mapping["declaration"] = link.rotation_status(wall, now);
+            if let Some(link) = node.peering.dynamic_links.get(&route.context.bytes()) {
+                if link.renewal.is_some() {
+                    mapping["declaration"] = link.rotation_status(wall, now);
+                }
+                if let Some(transit) = link.transit_status(wall) {
+                    mapping["transit"] = transit;
+                }
             }
             mapping
         })

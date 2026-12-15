@@ -6,6 +6,26 @@ use bee_core::{
 };
 
 impl DynamicLink {
+    pub(crate) fn transit_status(&self, wall: u64) -> Option<serde_json::Value> {
+        let expires = self.transit_grants.iter().map(|g| g.expires).min()?;
+        let expired = self
+            .transit_grants
+            .iter()
+            .filter(|g| g.expires <= wall)
+            .count();
+        let pending = self
+            .transit_pending
+            .iter()
+            .filter(|&&i| self.transit_grants[i].expires > wall)
+            .count();
+        Some(serde_json::json!({
+            "configured": self.transit_grants.len(),
+            "earliest_expires": expires,
+            "expired": expired,
+            "pending_ack": pending,
+        }))
+    }
+
     pub(crate) fn publish_transit(&mut self, index: usize, grant: TransitGrant) {
         self.transit_grants[index] = grant;
         self.transit_pending.insert(index);

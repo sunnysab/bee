@@ -987,6 +987,16 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
                 out,
                 "  peering: {context} role={role} gateway={gateway} handshake={handshake}"
             )?;
+            if let Some(transit) = mapping.get("transit") {
+                writeln!(
+                    out,
+                    "    peering transit: configured={} earliest_expires={} expired={} pending_ack={}",
+                    number(transit, "configured", BAD)?,
+                    number(transit, "earliest_expires", BAD)?,
+                    number(transit, "expired", BAD)?,
+                    number(transit, "pending_ack", BAD)?,
+                )?;
+            }
             if let Some(control) = mapping.get("control") {
                 writeln!(
                     out,

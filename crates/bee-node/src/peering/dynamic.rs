@@ -3438,6 +3438,12 @@ mod tests {
         let _lost = datagram(&c);
         assert!(gateway.receive_peering_ip(WALL, 11).is_none());
         assert!(only_link(&c).transit_pending.contains(&0));
+        let pending = only_link(&c).transit_status(WALL).unwrap();
+        assert_eq!(pending["pending_ack"], 1);
+        assert_eq!(pending["earliest_expires"], renewed.expires);
+        let expired = only_link(&c).transit_status(renewed.expires).unwrap();
+        assert_eq!(expired["expired"], 1);
+        assert_eq!(expired["pending_ack"], 0);
         assert_eq!(
             gateway
                 .peering_egress(destination.into(), source.into(), WALL + 60)
@@ -3449,6 +3455,10 @@ mod tests {
         deliver(gateway, 11);
         deliver(&mut c, 11);
         assert!(only_link(&c).transit_pending.is_empty());
+        assert_eq!(
+            only_link(&c).transit_status(WALL).unwrap()["pending_ack"],
+            0
+        );
         assert!(c.receive_peering_ip(WALL, 11).is_none());
         let label = gateway
             .peering

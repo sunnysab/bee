@@ -291,6 +291,8 @@ Linux 成员服务保留初始许可文件，另将续签结果写入成员状�
 
 重启时仍需读取初始许可文件。服务只恢复与配置的持有人、签发者、声明、地址范围、批准版本和票据修订号一致，且签名有效、尚未到期、期限更晚的许可。代发网关还要核对当前治理批准。建立新会话后，网关会重新同步本机许可。如果两份许可都过期，请重新签发并部署到两端。
 
+运行 `bee member show` 查看 `peering transit`，或用 `bee member status --json` 查看 `peering.mappings[].transit`。其中 `configured` 是许可总数，`earliest_expires` 是最早到期的 Unix 秒数，`expired` 是已过期数量，`pending_ack` 是等待对端确认且未过期的数量。确认仅表明对端已接收许可，业务转发仍受当前授权和防火墙限制。
+
 默认每次命令生成新的幂等 key。显式指定 `--key` 并重复同一请求时，只能取得历史结果信息，CLI 返回 `MANAGEMENT_ARTIFACT_UNAVAILABLE`。若首次写文件失败，确认目标目录和批准状态后，用新 key 申请并保存到新路径。
 
 ## 运行中延长声明期限
