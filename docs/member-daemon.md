@@ -16,7 +16,7 @@
 | `bind`、`listen_port`、`family_preference`、`interfaces` | Mesh UDP 监听与接口策略；支持 `IP:PORT` 或 `IFACE:PORT`，详见[连通性](member-connectivity.md) |
 | `bootstraps` | 对端票据路径及其外层 endpoint，详见[双成员快速开始](two-member-quickstart.md) |
 | `kernel_relay` | Linux 专用中继的实验选项，布尔值，默认关闭。使用条件见[内核中继](#内核中继) |
-| `kernel_endpoint` | Linux 直连加密端点的实验选项，布尔值，默认关闭。使用条件见[内核端点](#内核端点) |
+| `kernel_endpoint` | Linux 加密端点的实验选项，布尔值，默认关闭。使用条件见[内核端点](#内核端点) |
 | `control_socket` | 必填的本地控制 socket 绝对路径 |
 | `host_config` | 可选的宿主配置绝对路径；仅 host 模式加载 |
 | `[management]` | 必填的治理状态配置：`state_file`、`root`、`epoch`、`realm`；可选 `signer_file` 和 `initialize` |
@@ -48,7 +48,9 @@ bootstraps = [
 ]
 ```
 
-使用默认 `failover`，只配置一个对端。省略 `--policy`、`tcp`、`connectivity`、`routing`、跨网配置和本地逐包 ACL。端点与内核中继互斥。内核端点只转发已授权地址对之间的完整 IPv4 报文，关闭 Bee 分片协商。存在需要逐包检查的治理规则时停止内核授权。
+使用默认 `failover`。在 `bootstraps` 中指定一个具有数据权限的通信对端。需要中继时，两端还可加入仅有中继权限的邻居，每个邻居各使用一个 IPv4 地址和端口组合。所有成员的治理视图须包含沿途成员。收发路径须互为反向，邻居握手绑定相邻节点，端到端握手绑定通信对端。可在第三台客体按[内核中继](#内核中继)运行专用中继，用 `kernel_dataplane.counters.relay_packets` 的增量核对转发。
+
+省略 `--policy`、`tcp`、`connectivity`、`routing`、跨网配置和本地逐包 ACL。端点与内核中继互斥。内核端点只转发已授权地址对之间的完整 IPv4 报文，关闭 Bee 分片协商。存在需要逐包检查的治理规则时停止内核授权。
 
 在客体内给 `bee0` 配置与治理分配一致的内层地址。示例假定两端为 `10.95.0.1` 和 `10.95.0.2`，外层路径帧预算为 1200 字节。第二台客体相应替换地址。
 

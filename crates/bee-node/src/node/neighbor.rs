@@ -834,7 +834,10 @@ impl Node {
 
     pub fn mark_down(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(target_os = "linux")]
-        if self.direct.as_ref().is_some_and(|d| d.peer == peer) {
+        if self
+            .kernel_endpoint_path()
+            .is_some_and(|hops| hops.contains(&peer))
+        {
             self.revoke_kernel_endpoint();
         }
         #[cfg(target_os = "linux")]

@@ -22,13 +22,18 @@ struct Active {
 #[derive(PartialEq, Eq)]
 struct Grant {
     endpoint: DirectEndpoint,
+    next: NodeId,
     epoch: EpochId,
     hop: EpochId,
 }
 
 impl Node {
     pub(crate) fn enable_member_endpoint(&mut self) -> Result<()> {
-        let mut peers = self.transports.neighbors.keys();
+        let mut peers = self
+            .transports
+            .neighbors
+            .keys()
+            .filter(|id| self.trust.member(id).is_ok_and(|m| m.data));
         let peer = *peers.next().ok_or(Error::Invalid("DCO_NO_PEER"))?;
         if peers.next().is_some()
             || self.enrollment.is_none()
@@ -57,6 +62,13 @@ impl Node {
 
     pub(super) fn endpoint_binding(&self) -> Option<&Binding> {
         Some(&self.direct.as_ref()?.active.as_ref()?.binding)
+    }
+
+    pub(crate) fn kernel_endpoint_path(&self) -> Option<&[NodeId]> {
+        let active = self.direct.as_ref()?.active.as_ref()?;
+        self.path_runtime
+            .paths
+            .hops(active.grant.endpoint.outbound.id)
     }
 
     pub(crate) fn revoke_kernel_endpoint(&mut self) {
@@ -89,43 +101,48 @@ impl Node {
     }
 
     fn endpoint_grant(&self, peer: NodeId, now: u64) -> Result<Option<(Grant, u32)>> {
-        let (Some(epoch), Some(hop)) = (self.session_epoch(peer), self.neighbor_epoch(peer)) else {
+        let Some(epoch) = self.session_epoch(peer) else {
             return Ok(None);
         };
         let local = self.id();
         let runtime = &self.path_runtime;
-        if runtime.bind_stale
-            || !self.access_gate.local_packet_acl.is_empty()
-            || !runtime.policy.live_neighbors.contains(&peer)
-        {
+        if runtime.bind_stale || !self.access_gate.local_packet_acl.is_empty() {
             return Ok(None);
         }
-        let mode = IngressMode::HopAuth { epoch: hop };
-        let Some((label, input)) = runtime.paths.labels.bindings().find(|(_, b)| {
-            b.state == State::Active
-                && b.scope == SessionScope::Member(self.trust.network)
-                && b.ingress == peer
-                && b.mode == mode
-                && b.action == Action::Deliver { peer, epoch }
-                && runtime.paths.hops(b.path) == Some(&[peer, local][..])
-        }) else {
+        // 同一个内核 UDP 绑定只使用一个相邻节点。两个方向必须是相反的已签名路径。
+        let Some((out, route, hops, hop, label, input)) =
+            runtime.source_paths.iter().find_map(|&id| {
+                let route = runtime.paths.route(id, now / 1000).ok()?;
+                let hops = runtime.paths.hops(id)?;
+                let hop = self.neighbor_epoch(route.next)?;
+                let mode = IngressMode::HopAuth { epoch: hop };
+                if route.peer != peer
+                    || route.epoch != epoch
+                    || route.mode != mode
+                    || !runtime.policy.live_neighbors.contains(&route.next)
+                {
+                    return None;
+                }
+                let (label, input) = runtime.paths.labels.bindings().find(|(_, b)| {
+                    b.state == State::Active
+                        && b.scope == SessionScope::Member(self.trust.network)
+                        && b.ingress == route.next
+                        && b.mode == mode
+                        && b.action == Action::Deliver { peer, epoch }
+                        && runtime
+                            .paths
+                            .hops(b.path)
+                            .is_some_and(|incoming| incoming.iter().rev().eq(hops))
+                })?;
+                Some((id, route, hops, hop, label, input))
+            })
+        else {
             return Ok(None);
         };
-        let Some((out, route)) = runtime.source_paths.iter().find_map(|&id| {
-            let route = runtime.paths.route(id, now / 1000).ok()?;
-            (route.peer == peer
-                && route.next == peer
-                && route.epoch == epoch
-                && route.mode == mode
-                && runtime.paths.hops(id) == Some(&[local, peer][..]))
-            .then_some((id, route))
-        }) else {
-            return Ok(None);
-        };
-        self.check_data_access(input.path, peer, input.action, now)?;
+        self.check_data_access(input.path, route.next, input.action, now)?;
         runtime.path_policy_family(input.path, Some(false), local)?;
         runtime.path_policy_family(out, Some(false), local)?;
-        let (remote, until) = self.kernel_address(peer, now)?;
+        let (remote, until) = self.kernel_address(route.next, now)?;
         let mut budget = route.frame_budget.min(
             runtime
                 .paths
@@ -138,7 +155,7 @@ impl Node {
                 None => {}
             }
         }
-        self.ready_forward_endpoint(peer, now, usize::from(budget), Some(false))?;
+        self.ready_forward_endpoint(route.next, now, usize::from(budget), Some(false))?;
         let view = self
             .access_gate
             .management_view
@@ -159,8 +176,11 @@ impl Node {
             .min(input.lease_until_ms())
             .min(route.lease_deadline_secs.saturating_mul(1000))
             .saturating_sub(now);
-        for member in [local, peer] {
-            let ticket = enrollment.members.remaining(&member, wall, now)?;
+        for (index, member) in hops.iter().enumerate() {
+            let ticket = enrollment.members.remaining(member, wall, now)?;
+            if index > 0 && index + 1 < hops.len() && !self.trust.member(member)?.relay {
+                return Err(Error::Invalid("DCO_RELAY_DENIED"));
+            }
             remaining = remaining.min(ticket.saturating_sub(1000));
         }
         let mut seconds = (remaining / 1000).min(3) as u32;
@@ -169,6 +189,7 @@ impl Node {
             let at = now.saturating_add(u64::from(offset) * 1000);
             let time = wall.saturating_add(u64::from(offset));
             if self.check_management_access(peer, true, Some(at)).is_err()
+                || self.check_management_hops(hops, at).is_err()
                 || self.check_management_access(peer, false, Some(at)).is_err()
                 || view.state.has_active_packet_rules(time)
                 || view.addresses.owner_at(local_ip.into(), &view.state, time) != Some(local)
@@ -188,7 +209,7 @@ impl Node {
             remote_ip,
             remote,
             budget,
-            ttl: 1,
+            ttl: u8::try_from(hops.len() - 1).map_err(|_| Error::Invalid("PATH_TOO_LONG"))?,
             inbound: Path {
                 id: input.path,
                 generation: input.generation,
@@ -203,6 +224,7 @@ impl Node {
         Ok(Some((
             Grant {
                 endpoint,
+                next: route.next,
                 epoch,
                 hop,
             },
@@ -243,16 +265,20 @@ impl Node {
         let neighbor = self
             .session_engine
             .hop_keys
-            .get(&(peer, grant.hop))
+            .get(&(grant.next, grant.hop))
             .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
         let session = self
             .session_engine
             .sessions
             .remove(&(peer, grant.epoch))
             .ok_or(Error::Invalid("NO_SESSION"))?;
-        let key = grant
-            .endpoint
-            .authorize_session(&self.trust, session, neighbor, now / 1000)?;
+        let key = grant.endpoint.authorize_session(
+            &self.trust,
+            session,
+            grant.next,
+            neighbor,
+            now / 1000,
+        )?;
         let binding = Binding::install(socket, Mode::Endpoint, key, seconds)?;
         runtime.active = Some(Active {
             binding,

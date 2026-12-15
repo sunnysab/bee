@@ -567,7 +567,11 @@ impl Node {
                     self.withdraw_relay_peer(e.origin, wall, now)?;
                 }
                 #[cfg(target_os = "linux")]
-                if self.direct.as_ref().is_some_and(|d| d.peer == e.origin) && !keep_udp_epoch {
+                if self
+                    .kernel_endpoint_path()
+                    .is_some_and(|hops| hops.contains(&e.origin))
+                    && !keep_udp_epoch
+                {
                     self.revoke_kernel_endpoint();
                 }
                 let packets = if prepared.reply().is_some() {

@@ -2039,7 +2039,14 @@ impl Config {
                 || (kernel_endpoint
                     && (ticket.claims.relay
                         || !ticket.claims.data
-                        || bootstraps.len() != 1
+                        || bootstraps
+                            .iter()
+                            .filter(|(ticket, _)| ticket.claims.data)
+                            .count()
+                            != 1
+                        || bootstraps
+                            .iter()
+                            .any(|(ticket, _)| !ticket.claims.data && !ticket.claims.relay)
                         || !packet_acl.is_empty()))
                 || !matches!(binds.as_slice(), [SocketAddr::V4(_)])
                 || bootstraps

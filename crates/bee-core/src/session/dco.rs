@@ -76,7 +76,13 @@ impl DirectEndpoint {
         data: Handshake,
         neighbor: Handshake,
     ) -> Result<KernelKey> {
-        self.authorize_session(trust, data.finish(0)?, &neighbor.finish_neighbor()?, 0)
+        self.authorize_session(
+            trust,
+            data.finish(0)?,
+            self.peer,
+            &neighbor.finish_neighbor()?,
+            0,
+        )
     }
 
     /// 消耗已确认但从未用于 DATA 的会话。挂起的加解密任务也会阻止移交。
@@ -84,6 +90,7 @@ impl DirectEndpoint {
         &self,
         trust: &Trust,
         data: Session,
+        next: NodeId,
         neighbor: &NeighborSession,
         monotonic_secs: u64,
     ) -> Result<KernelKey> {
@@ -108,6 +115,9 @@ impl DirectEndpoint {
         if !trust.member(&self.local)?.data || !trust.member(&self.peer)?.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }
+        if next != self.peer && (!trust.member(&next)?.relay || self.ttl < 2) {
+            return Err(Error::Invalid("DCO_RELAY_DENIED"));
+        }
         if data.counter.into_inner() != 0
             || !data.replay.unused()
             || std::sync::Arc::strong_count(&data.send) != 1
@@ -129,12 +139,8 @@ impl DirectEndpoint {
         let mut expires = now + REKEY_SECS.saturating_sub(age);
         for (proof, from, to) in [
             (Some(&data.authorization), self.local, self.peer),
-            (neighbor.send.authorization.as_ref(), self.local, self.peer),
-            (
-                neighbor.receive.authorization.as_ref(),
-                self.peer,
-                self.local,
-            ),
+            (neighbor.send.authorization.as_ref(), self.local, next),
+            (neighbor.receive.authorization.as_ref(), next, self.local),
         ] {
             let proof = proof.ok_or(Error::Invalid("HANDSHAKE_NOT_AUTHENTICATED"))?;
             if (proof.from, proof.to) != (from, to) {

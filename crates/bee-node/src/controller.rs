@@ -316,12 +316,14 @@ impl Node {
     ) -> Result<()> {
         self.check_policy_activation(&policy, authority, &governed, wall, now)?;
         #[cfg(target_os = "linux")]
-        if self.direct.as_ref().is_some_and(|d| {
-            !rule_allows(
-                candidate_rule(&policy, authority, &governed, d.peer),
-                1,
-                false,
-            )
+        if self.kernel_endpoint_path().is_some_and(|hops| {
+            hops.iter().enumerate().skip(1).any(|(distance, peer)| {
+                !rule_allows(
+                    candidate_rule(&policy, authority, &governed, *peer),
+                    distance,
+                    false,
+                )
+            })
         }) {
             self.revoke_kernel_endpoint();
         }
