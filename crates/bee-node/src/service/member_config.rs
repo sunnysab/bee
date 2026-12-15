@@ -1600,8 +1600,7 @@ pub(super) fn hot_options(
             &enrollment.roots,
             &binds,
             wall,
-            node.kernel_relay_selected()
-                .then_some(node.limits.neighbors),
+            node.dedicated_relay().then_some(node.limits.neighbors),
         )?)
     } else {
         None
@@ -1702,7 +1701,7 @@ pub(super) struct Config {
     pub statistics_mode: &'static str,
     pub statistics_endpoint: Option<String>,
     pub path_mode: ScheduleMode,
-    pub kernel_relay: bool,
+    pub relay_backend: Option<crate::dco::RelayBackend>,
     pub kernel_endpoint: bool,
     pub aggregate: Option<AggregateConfig>,
     pub exposure_enabled: bool,
@@ -2013,11 +2012,12 @@ impl Config {
             dht_seeds_path(&dht)?;
         }
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
-        let kernel_relay = cfg
+        let relay_backend = cfg
             .optional("kernel_relay")
             .map(|field| field.flag())
             .transpose()?
-            .unwrap_or(false);
+            .filter(|enabled| *enabled || (ticket.claims.relay && !ticket.claims.data))
+            .map(crate::dco::RelayBackend::from_kernel);
         let bootstraps = bootstraps(
             &cfg,
             network,
@@ -2025,17 +2025,17 @@ impl Config {
             &roots,
             &binds,
             initial,
-            kernel_relay.then_some(limits.neighbors),
+            relay_backend.map(|_| limits.neighbors),
         )?;
         let kernel_endpoint = cfg
             .optional("kernel_endpoint")
             .map(|field| field.flag())
             .transpose()?
             .unwrap_or(false);
-        if (kernel_relay || kernel_endpoint)
+        if (relay_backend.is_some() || kernel_endpoint)
             && (mode != runtime::Mode::Userspace
                 || native
-                || (kernel_relay && (!ticket.claims.relay || ticket.claims.data))
+                || (relay_backend.is_some() && (!ticket.claims.relay || ticket.claims.data))
                 || (kernel_endpoint
                     && (ticket.claims.relay
                         || !ticket.claims.data
@@ -2181,7 +2181,7 @@ impl Config {
             statistics_mode,
             statistics_endpoint,
             path_mode,
-            kernel_relay,
+            relay_backend,
             kernel_endpoint,
             aggregate,
             exposure_enabled,

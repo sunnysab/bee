@@ -40,6 +40,16 @@ pub enum RelayBackend {
     Kernel,
 }
 
+impl RelayBackend {
+    pub(crate) fn from_kernel(enabled: bool) -> Self {
+        if enabled {
+            Self::Kernel
+        } else {
+            Self::Userspace
+        }
+    }
+}
+
 pub struct Binding {
     socket: UdpSocket,
     family: u16,

@@ -19,6 +19,7 @@ const BAD: Error = Error::Invalid("INVALID_ARGUMENT");
 const HISTORY: usize = 64;
 
 struct Candidate {
+    relay_backend: Option<crate::dco::RelayBackend>,
     document: DocumentMut,
     value: Value,
     fields: connectivity::ReloadFields,
@@ -66,6 +67,7 @@ pub(super) struct Reload {
     disk_synced: bool,
     source_changed: bool,
     failed_bootstraps: bool,
+    failed_relay: bool,
     failed_connectivity: connectivity::ReloadFields,
 }
 
@@ -87,6 +89,7 @@ impl Reload {
             disk_synced: true,
             source_changed: false,
             failed_bootstraps: false,
+            failed_relay: false,
             failed_connectivity: connectivity::ReloadFields::default(),
         })
     }
@@ -131,6 +134,7 @@ impl Reload {
         let degraded = !self.disk_synced
             || self.source_changed
             || self.failed_bootstraps
+            || self.failed_relay
             || self.failed_connectivity.stun
             || self.failed_connectivity.mapping
             || self.failed_connectivity.dht;
@@ -166,7 +170,7 @@ impl Reload {
         }
         let mut patch = flatten(patch)?;
         if (node.direct.is_some() && patch.contains_key("bootstraps"))
-            || ((node.kernel_relay_selected() || node.direct.is_some())
+            || ((node.dedicated_relay() || node.direct.is_some())
                 && patch.keys().any(|key| key.starts_with("connectivity.")))
         {
             return Err(Error::Invalid("RESTART_REQUIRED"));
@@ -175,8 +179,21 @@ impl Reload {
         let mut changes = Vec::new();
         let mut fields = connectivity::ReloadFields::default();
         let mut reload_bootstraps = false;
+        let mut relay_backend = None;
         for (field, value) in &mut patch {
             match field.as_str() {
+                "kernel_relay" => {
+                    if !node.dedicated_relay() {
+                        return Err(Error::Invalid("RESTART_REQUIRED"));
+                    }
+                    let enabled = value.as_bool().ok_or(BAD)?;
+                    if enabled {
+                        crate::dco::Binding::check_relay()?;
+                    }
+                    relay_backend = Some(crate::dco::RelayBackend::from_kernel(enabled));
+                    replace(document.as_table_mut(), "kernel_relay", value)?;
+                    changes.push("kernel_relay");
+                }
                 "bootstraps" => {
                     reload_bootstraps = true;
                     if value.is_null() {
@@ -314,6 +331,7 @@ impl Reload {
             None
         };
         Ok(Candidate {
+            relay_backend,
             document,
             value,
             fields,
@@ -504,6 +522,14 @@ impl Reload {
                 reason.get_or_insert("BOOTSTRAP_ACTIVATION_FAILED");
             }
         }
+        if let Some(backend) = candidate.relay_backend {
+            self.failed_relay = node
+                .set_relay_backend(backend, context.wall, context.now)
+                .is_err();
+            if self.failed_relay {
+                reason.get_or_insert("RELAY_ACTIVATION_FAILED");
+            }
+        }
         if candidate.fields.stun {
             self.failed_connectivity.stun = false;
         }
@@ -624,6 +650,7 @@ pub(super) fn flatten(patch: &Value) -> Result<BTreeMap<String, Value>> {
         !matches!(
             key.as_str(),
             "bootstraps"
+                | "kernel_relay"
                 | "packet_acl"
                 | "path_policy"
                 | "path_policy.governance"

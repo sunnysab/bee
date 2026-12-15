@@ -88,7 +88,7 @@ impl Node {
         result
     }
 
-    pub(crate) fn enable_member_relay(&mut self) -> Result<()> {
+    pub(crate) fn enable_member_relay(&mut self, backend: RelayBackend) -> Result<()> {
         if self.enrollment.is_none()
             || self.access_gate.management_view.is_none()
             || self.native_io.native.is_some()
@@ -99,7 +99,7 @@ impl Node {
             return Err(Error::Invalid("DCO_BAD_RELAY"));
         }
         self.relay = Some(Runtime {
-            backend: RelayBackend::Kernel,
+            backend,
             active: None,
         });
         Ok(())
@@ -109,6 +109,10 @@ impl Node {
         self.relay
             .as_ref()
             .is_some_and(|relay| relay.backend == RelayBackend::Kernel)
+    }
+
+    pub(crate) fn dedicated_relay(&self) -> bool {
+        self.relay.is_some()
     }
 
     pub fn set_relay_backend(&mut self, backend: RelayBackend, wall: u64, now: u64) -> Result<()> {

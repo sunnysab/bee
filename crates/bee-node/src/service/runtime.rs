@@ -1182,7 +1182,7 @@ async fn serve(
         startup_stage("begin");
     }
     let mut cfg = member_config::Config::load(config_path, permit_path, mode)?;
-    if cfg.kernel_relay {
+    if cfg.relay_backend == Some(crate::dco::RelayBackend::Kernel) {
         crate::dco::Binding::check_relay()?;
     }
     if cfg.kernel_endpoint {
@@ -1481,7 +1481,7 @@ async fn serve_config(
         statistics_mode,
         statistics_endpoint,
         path_mode,
-        kernel_relay,
+        relay_backend,
         kernel_endpoint,
         path_policy,
         governance,
@@ -1638,8 +1638,8 @@ async fn serve_config(
         for (ticket, endpoints) in bootstraps {
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
         }
-        if kernel_relay {
-            node.enable_member_relay()?;
+        if let Some(backend) = relay_backend {
+            node.enable_member_relay(backend)?;
         }
         if kernel_endpoint {
             node.enable_member_endpoint()?;
@@ -1967,7 +1967,7 @@ async fn serve_config(
                             // Same value the `ready` line reports, so `show`/`stats` can state how
                             // this node is bound instead of guessing from a local configuration.
                             "policy":node.policy_name(),
-                            "kernel_relay":{"enabled":kernel_relay,"active":node.kernel_relay_active()},
+                            "kernel_relay":{"enabled":node.kernel_relay_selected(),"active":node.kernel_relay_active()},
                             "kernel_endpoint":{"enabled":kernel_endpoint,"active":node.kernel_endpoint_epoch().is_some()},
                             "kernel_dataplane":node.kernel_statistics(),
                             "members":node.trust.members.len(),

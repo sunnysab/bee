@@ -276,7 +276,7 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 | `config.reload` | `{base_generation,patch,durable?}`，需幂等 key | 默认更新运行期；`durable: true` 请求持久写入 |
 | `config.reload_status` | `{reload_id}` | 查询此次重载与后端激活状态 |
 
-这四项都需 `admin_local_operator` 和全网 `MANAGE_PEERING`；读配置、读重载状态或修改 `packet_acl` 还需全网 `MANAGE_ACL`。`base_generation` 为规范十进制字符串。patch 仅接受 `bootstraps`、`packet_acl`、`connectivity.stun`、`connectivity.mapping`、`connectivity.dht`（仅 `mode` / `bootstrap`）及 `connectivity.seeds`（受保护种子文件或该文件中的子集）；其余字段为 `RESTART_REQUIRED`。保留 pin 时更改其票据/端点或替换超出暂态容量时也需要重启。`base_generation` 和持久源文件均做 CAS，外部编辑不会被自动应用。
+这四项都需 `admin_local_operator` 和全网 `MANAGE_PEERING`；读配置、读重载状态或修改 `packet_acl` 还需全网 `MANAGE_ACL`。`base_generation` 为规范十进制字符串。patch 接受专用中继的 `kernel_relay`、`bootstraps`、`packet_acl`、`path_policy`、`connectivity.stun`、`connectivity.mapping`、`connectivity.dht`（仅 `mode` / `bootstrap`）及 `connectivity.seeds`（受保护种子文件或该文件中的子集）；其余字段为 `RESTART_REQUIRED`。保留 pin 时更改其票据/端点或替换超出暂态容量时也需要重启。`base_generation` 和持久源文件均做 CAS，外部编辑不会被自动应用。
 
 写文件和同步在后台执行。`applying` 时声明可能仍是旧配置；返回顶层 `durable` 只说明该 patch 文件写入并确认目录同步，`effective.durable` 才表示整份有效配置与磁盘一致并已经激活。临时 overlay 不随别的持久 patch 写入文件。目录同步或后端激活失败时文件可能已变更；对照 `config.reload_status` 与实际文件再修正，重启会读盘。后端失败不自动恢复旧允许或重试，`degraded` 可能来自其他尚未恢复的组件。
 
