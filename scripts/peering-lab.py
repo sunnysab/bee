@@ -2,6 +2,7 @@
 """在隔离的 Linux 网络中验证动态跨网代发、故障切换和撤销。"""
 
 import argparse
+import errno
 from contextlib import contextmanager
 import json
 import os
@@ -591,6 +592,25 @@ observations_file="{work/'observed0-0'}"
             queues=queues,
         )
 
+    def verify_fast_failover(self, listener):
+        context = next(m["context"] for m in self.links(SOURCE) if m["handshake"] == "established")
+
+        def switched(deprioritized):
+            for i in AUTHORITIES:
+                link = next(m for m in self.links(i) if m["context"] == context)
+                if link["handshake"] != "established":
+                    raise RuntimeError("DIRECT_SESSION_LOST")
+                if link["keepalive"]["deprioritized"] != deprioritized:
+                    return False
+            return True
+
+        self.route(False)
+        self.wait("early_failover", lambda: switched(True), 8)
+        self.echo(listener, "early_failover", RELAY)
+        self.route(True)
+        self.wait("direct_recovered", lambda: switched(False), 5)
+        self.echo(listener, "direct_recovered", SOURCE)
+
     def withdrawal_confirmed(self):
         for i in (RELAY, DEST):
             if not any(
@@ -617,13 +637,24 @@ observations_file="{work/'observed0-0'}"
         return result["op_id"]
 
     def revoke_online(self, listener):
+        def tun_route():
+            with network(self.owners, SOURCE):
+                return run("ip", "-o", "route", "show", "exact", addr(DEST) + "/32", "dev", "bee")
+
+        if not tun_route():
+            raise RuntimeError("MISSING_TUN_ROUTE")
         self.sync(self.revoke())
         self.wait("withdrawal_ack", self.withdrawal_confirmed)
         before = self.traffic(RELAY)
         try:
             client = self.connect()
         except TimeoutError:
-            pass
+            rejection = "timeout"
+        except OSError as error:
+            # 网关确认停用和源成员撤路独立完成。已撤路时 connect 会立即失败。
+            if error.errno != errno.ENETUNREACH or tun_route():
+                raise
+            rejection = "network_unreachable"
         else:
             client.close()
             raise RuntimeError("REVOKED_CONNECTION_ACCEPTED")
@@ -635,7 +666,9 @@ observations_file="{work/'observed0-0'}"
         else:
             accepted.close()
             raise RuntimeError("REVOKED_CONNECTION_DELIVERED")
-        if not all(self.status(i)["address_forwarding_ready"] for i in MEMBERS):
+        states = [self.status(i) for i in MEMBERS]
+        if not all(s["address_forwarding_ready"] and s["node_ipv4"] == addr(i)
+                   for i, s in enumerate(states)):
             raise RuntimeError("FORWARDING_UNAVAILABLE")
         if any(m["handshake"] == "established" for m in self.links(SOURCE)):
             raise RuntimeError("DIRECT_PATH_RESTORED")
@@ -645,11 +678,11 @@ observations_file="{work/'observed0-0'}"
             "route_withdrawn",
             lambda: not any(
                 m["local_gateway"] == self.ids[RELAY]["node"] for m in self.links(SOURCE)
-            ),
+            ) and not tun_route(),
         )
         if self.traffic(RELAY) != before:
             raise RuntimeError("REVOKED_TRAFFIC_FORWARDED")
-        report("revoked", relay_tx_delta=0)
+        report("revoked", rejection=rejection, relay_tx_delta=0)
         self.halt(RELAY)
         self.check_restored("withdrawn")
 
@@ -748,6 +781,7 @@ observations_file="{work/'observed0-0'}"
             if offline_relay:
                 self.revoke_offline(listener)
                 return
+            self.verify_fast_failover(listener)
             self.route(False)
             self.wait("failover", lambda: self.ready(False), 37)
             self.echo(listener, "failover", RELAY)

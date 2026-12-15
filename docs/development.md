@@ -151,10 +151,11 @@ sudo -n timeout -k 3s 90s unshare -nmpf --mount-proc --propagation private --kil
 输出为逐行 JSON。依次检查以下结果。
 
 - `alternate` 时成员 0 的命名空间内有一条阻断直连的路由。成员 1 使用本网签发的过境许可代发。
-- `direct` 时已恢复直连。`failover` 时工具再次阻断直连，等待保活超时和代发路径接管。`elapsed_ms` 从开始等待到观察到目标状态，包含采样间隔。
+- `direct` 时已恢复直连。`early_failover` 检查两端仍有直连会话时新连接能否改走代发，`direct_recovered` 检查恢复应答后新连接能否重新使用直连。
+- `failover` 时工具再次阻断直连，等待原会话保活超时并确认代发仍能收发。`elapsed_ms` 从开始等待到观察到目标状态，包含采样间隔。
 - 每次切换后的 `echo` 要求从成员 0 到成员 2 的 TCP 22222 端口新建三条连接，逐条核对往返内容和预期网关的业务发送增量。
-- `withdrawal_ack` 表示原许可尚未过期，代发和接收两端均已记录停用，通知已确认。`route_withdrawn` 表示成员 0 已移除经成员 1 的备用映射。
-- `revoked` 表示成员 1 已同步撤销操作，应用仍在监听，新的连接超时，接收端没有待接受的连接，代发会话的业务发送计数未增加。
+- `withdrawal_ack` 表示原许可尚未过期，代发和接收两端均已记录停用，通知已确认。`route_withdrawn` 表示成员 0 已移除经成员 1 的备用映射和对应的 TUN 路由。
+- `revoked` 表示成员 1 已同步撤销操作，应用仍在监听，接收端没有待接受的连接，代发会话的业务发送计数未增加。新连接可能超时（`timeout`），也可能因 TUN 路由已撤下而立即失败（`network_unreachable`）。工具会核对撤销前路由存在和撤销后成员地址仍然有效。
 - `withdrawal_restored` 表示停止代发网关并重启接收端后，接收端在没有网关重发的情况下恢复了停用记录。
 
 要验证外层地址同时变化，在上述 `exec` 行末尾加 `--dns-rebind`。需要支持 `os.unshare` 的 Linux Python 和可用的 `mount`。工具在另一个私有挂载命名空间内用临时文件覆盖 `/etc/hosts` 和 `/etc/nsswitch.conf`，只通过本地文件模拟动态域名记录。直连建立后先停止代发网关，再更新域名记录并更换两个成员的外层地址。`dns_reconnected` 表示双方在原上下文完成了新握手，还需检查 `direct_after_rebind` 的 TCP 回显。这个模式不运行撤销流程，不覆盖公网 DNS 缓存或真实 NAT。
