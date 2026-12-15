@@ -4,6 +4,18 @@ use crate::*;
 impl Node {
     pub(crate) const UDP_RECEIVE_BATCH: usize = 128;
 
+    fn udp_receive_enabled(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self
+            .management_plane
+            .as_ref()
+            .is_some_and(|plane| plane.defer_udp_receive())
+        {
+            return false;
+        }
+        !self.transports.tcp_only
+    }
+
     fn poll_pmtud(&mut self, now: u64) -> Result<()> {
         let mut paths = Vec::new();
         for &peer in self.transports.neighbors.keys() {
@@ -127,7 +139,7 @@ impl Node {
         if let Some(plane) = &mut self.service_plane {
             readiness.add(plane.poll_ready(cx));
         }
-        if !self.transports.tcp_only {
+        if self.udp_receive_enabled() {
             for socket in &mut self.transports.sockets {
                 readiness.add(socket.poll_read_ready(cx));
             }
@@ -361,7 +373,7 @@ impl Node {
         }
         self.expire_udp_pmtu(now);
         let mut jobs = Vec::new();
-        for socket_index in 0..if self.transports.tcp_only {
+        for socket_index in 0..if !self.udp_receive_enabled() {
             0
         } else {
             self.transports.sockets.len()
@@ -373,6 +385,10 @@ impl Node {
             #[cfg(not(target_os = "linux"))]
             let mut received = [(0, SocketAddr::from(([0; 4], 0)))];
             while remaining > 0 {
+                // 当前批次的控制帧也可能触发治理写入。
+                if !self.udp_receive_enabled() {
+                    break;
+                }
                 let limit = buffers.len().min(remaining);
                 let batch =
                     cfg!(target_os = "linux") && self.native_io.native.is_none() && limit > 1;

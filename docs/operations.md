@@ -60,6 +60,14 @@ timeout 25s iperf3 -c "$DST" -B "$SRC" -p "$PORT" -n 20M -J
 
 在流量开始前、传输中和结束后，对照两个网关同一映射的 `member status --json` 中的 `peering.mappings[].traffic` 和 `member stats --json` 中的 `mesh.drop_reasons`。若发送端出口已发出而接收端入口计数偏少，先检查两处观测点之间的链路和队列。若入口收齐而 `rx_frames` 偏少，检查 UDP 接收队列和帧校验。若 `rx_frames` 正常，再查重组、转发规则、成员路径和目标 TUN。对照时须排除并发业务、采样时差和采集器丢包。防火墙判断发生在接收帧计数之后，`PEERING_FIREWALL_DENIED` 是进程累计值，不能直接归到某条 TCP 连接。
 
+### 防火墙变更期间的短时丢包
+
+按[跨网防火墙操作说明](peering.md#更新与撤销)确认两边的规则版本。分别查询网关和目标成员的 `bee member status --json`。若 `management_ready` 已恢复而 `address_forwarding_ready` 仍为 `false`，该成员尚未确认转发表。此时治理操作即使已经提交并在网关生效，端到端业务也可能中断。
+
+Linux 用户态节点在转发表已确认、地址版本未变且只更新一条跨网防火墙规则时，会短暂推迟读取 UDP，让未读报文留在系统接收队列中。转发表重新确认或等待达到 50 毫秒后，节点在下一轮收包时按当前授权检查报文。视图仍不可用时继续拒绝转发。控制报文也可能延迟，接收队列满时仍会丢包。
+
+用 `bee member stats --json` 比较变更前后 `mesh.drop_reasons` 的增量。`MANAGEMENT_VIEW_UNAVAILABLE` 表示处理报文时视图不可用。若该计数未增加，在相同网络命名空间用 `ss -u -a -n -m` 分别核对 Bee 和应用套接字的接收队列及 `skmem` 中的丢包计数，再与应用收到的序号对照。
+
 ## 时钟与证书
 
 两端 wall clock 需在约 1 秒内同步。每次握手签发从当前时间减 1 秒到加 7200 秒的绑定证书，过早或过期拒绝；运行中不要手工改表。票据与策略同样按墙钟过期；持久拒绝不能靠调回时钟清除，票据需按正常流程更高 revision 更新。

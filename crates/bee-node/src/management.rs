@@ -225,6 +225,8 @@ pub(crate) struct Plane {
     worker: Option<JoinHandle<()>>,
     busy: bool,
     approval_only: bool,
+    #[cfg(target_os = "linux")]
+    firewall_update_started: Option<Instant>,
     disabled: bool,
     round: u64,
     proposal_at: u64,
@@ -234,6 +236,16 @@ pub(crate) struct Plane {
     proposals: VecDeque<Op>,
 }
 impl Plane {
+    // 防火墙更新时让未读报文留在有界 socket 队列。恢复后仍逐包验证新规则。
+    // UDP 同时承载控制报文，慢盘或路由异常不能无限推迟接收。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn defer_udp_receive(&self) -> bool {
+        !self.disabled
+            && self
+                .firewall_update_started
+                .is_some_and(|start| start.elapsed() < std::time::Duration::from_millis(50))
+    }
+
     pub(crate) fn poll_ready(
         &mut self,
         cx: &mut std::task::Context<'_>,
@@ -394,6 +406,8 @@ impl Plane {
             worker: Some(worker),
             busy: false,
             approval_only: false,
+            #[cfg(target_os = "linux")]
+            firewall_update_started: None,
             disabled: false,
             round: 1,
             proposal_at: 0,
@@ -466,20 +480,21 @@ impl Plane {
             addresses,
         })
     }
-    // 限定为已验证的单条后继批准；混合提交、撤销和无法核对历史的视图照常暂停转发。
-    fn approval_update(current: &State, next: &State) -> bool {
+    fn single_update(current: &State, next: &State) -> Option<bee_core::management::Action> {
         let (seq, previous) = current.head();
-        if next.is_unavailable() || next.head().0 != seq.saturating_add(1) {
-            return false;
+        if next.is_unavailable() || next.head().0 != seq.checked_add(1)? {
+            return None;
         }
-        let Some(commit) = next.commits_from(next.head().0, 1).pop() else {
+        let commit = next.commits_from(next.head().0, 1).pop()?;
+        (commit.previous == previous).then_some(commit.op.action)
+    }
+
+    // 限定为已验证的单条后继批准；混合提交、撤销和无法核对历史的视图照常暂停转发。
+    fn approval_update(current: &State, action: Option<&bee_core::management::Action>) -> bool {
+        let Some(bee_core::management::Action::PeeringApproval(a)) = action else {
             return false;
         };
-        let bee_core::management::Action::PeeringApproval(a) = commit.op.action else {
-            return false;
-        };
-        commit.previous == previous
-            && a.enabled
+        a.enabled
             && a.limits == a.digest
             && current.peering_approval(&a.import_key).is_some_and(|old| {
                 old.approval.enabled
@@ -503,12 +518,27 @@ impl Plane {
             return Err(Error::Invalid("MANAGEMENT_COMMIT_BUSY"));
         }
         // 单条批准不改变地址或防火墙规则。写盘时仍发布上一个完整视图，写入失败照常关闭。
-        self.approval_only = !self.materialization_failed
-            && candidate.addresses.revision() == self.addresses.revision()
-            && candidate
-                .configuration
-                .as_ref()
-                .is_some_and(|next| Self::approval_update(&self.state, next));
+        let update = candidate
+            .configuration
+            .as_ref()
+            .filter(|_| {
+                !self.materialization_failed
+                    && candidate.addresses.revision() == self.addresses.revision()
+            })
+            .and_then(|next| Self::single_update(&self.state, next));
+        self.approval_only = Self::approval_update(&self.state, update.as_ref());
+        #[cfg(target_os = "linux")]
+        {
+            use bee_core::management::Action;
+            self.firewall_update_started = (self.routes_required
+                && self.ready.load(Ordering::Acquire)
+                && self.routes_version == self.version.load(Ordering::Acquire)
+                && matches!(
+                    update,
+                    Some(Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_))
+                ))
+            .then(Instant::now);
+        }
         if !self.approval_only {
             self.ready.store(false, Ordering::Release);
         }
@@ -1522,6 +1552,10 @@ impl Node {
         let refresh_gateways =
             plane.routes_version != version && !self.peering.gateway_groups.is_empty();
         plane.routes_version = version;
+        #[cfg(target_os = "linux")]
+        {
+            plane.firewall_update_started = None;
+        }
         if let Some(view) = &mut self.access_gate.management_view {
             view.routes_version = version;
         }
@@ -1763,7 +1797,10 @@ impl Node {
                         !view.active()
                             || view.addresses.revision() != plane.addresses.revision()
                             || (view.state.head() != plane.state.head()
-                                && !Plane::approval_update(&view.state, &plane.state))
+                                && !Plane::approval_update(
+                                    &view.state,
+                                    Plane::single_update(&view.state, &plane.state).as_ref(),
+                                ))
                     }));
         #[cfg(target_os = "linux")]
         if recheck_kernel {
