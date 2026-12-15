@@ -70,7 +70,7 @@ bootstraps = [
 ]
 ```
 
-使用默认 `failover`。在 `bootstraps` 中指定 1 至 4 个具有数据权限的通信对端，含纯中继在内共最多 4 个邻居。需要中继时，两端还可加入仅有中继权限的邻居，每个邻居各使用一个与本机地址族相同的地址和端口组合。可用 `bee admin config reload` 提交完整的 `bootstraps` 列表来增删邻居。移除对端会撤销相关授权，重新加入要重新握手。直接更换同一邻居的票据或地址需要重启。所有成员的治理视图须包含沿途成员。收发路径须互为反向，邻居握手绑定相邻节点，端到端握手绑定通信对端。内核对每个对端只启用一对路径。默认优先跳数少的可用路径，要求优先中继时优先选中继。跳数相同则按双方节点 ID 确定方向，再比较路径 ID。路径发生切换时重新协商会话，期间可能丢包。按流分担和聚合请使用用户态后端。可在第三台客体按[内核中继](#内核中继)运行专用中继，用 `kernel_dataplane.counters.relay_packets` 的增量核对转发。
+使用默认 `failover`。在 `bootstraps` 中指定 1 至 4 个具有数据权限的通信对端，纯中继不占用数据对端名额。所有邻居合计不得超过 `limits.neighbors`。需要中继时，两端还可加入仅有中继权限的邻居，每个邻居各使用一个与本机地址族相同的地址和端口组合。可用 `bee admin config reload` 提交完整的 `bootstraps` 列表来增删邻居。移除对端会撤销相关授权，重新加入要重新握手。直接更换同一邻居的票据或地址需要重启。所有成员的治理视图须包含沿途成员。收发路径须互为反向，邻居握手绑定相邻节点，端到端握手绑定通信对端。内核对每个对端只启用一对路径。默认优先跳数少的可用路径，要求优先中继时优先选中继。跳数相同则按双方节点 ID 确定方向，再比较路径 ID。路径发生切换时重新协商会话，期间可能丢包。按流分担和聚合请使用用户态后端。可在第三台客体按[内核中继](#内核中继)运行专用中继，用 `kernel_dataplane.counters.relay_packets` 的增量核对转发。
 
 省略 `--policy`、`tcp`、`connectivity`、`routing`、跨网配置和本地逐包 ACL。端点与内核中继互斥。内核端点只转发已授权地址对之间的 IPv4 和 IPv6 报文。双方通过签名 READY 协商 Bee 分片能力后，可以在帧预算 1200 字节的路径上使用 1280 字节的内层 MTU。存在需要逐包检查的治理规则时停止内核授权。
 
@@ -82,7 +82,7 @@ ip addr add 10.95.0.1/24 dev bee0
 bee member run --mode userspace /srv/bee/member/member.toml
 ```
 
-`userspace` 表示守护进程不创建宿主 TUN。两端自动建立邻居和端到端会话，双向路径激活后将尚未收发 DATA 的会话一次性移交内核。执行 `bee member status --socket "$SOCKET"` 查看 `kernel_endpoint.enabled` 和 `kernel_endpoint.active`。用双向 IP 流量及 `bee0` 的收发计数确认转发。`kernel_dataplane.active_endpoints` 显示内核当前有效的端点数。各对端独立续约和撤销，每次授权最多 3 秒，绑定失效后需要重新协商。执行 `bee member stop --socket "$SOCKET"` 并等待退出，再卸载模块。
+`userspace` 表示守护进程不创建宿主 TUN。两端自动建立邻居和端到端会话，双向路径激活后将尚未收发 DATA 的会话一次性移交内核。执行 `bee member status --socket "$SOCKET"` 查看 `kernel_endpoint.enabled` 和 `kernel_endpoint.active`。用双向 IP 流量及 `bee0` 的收发计数确认转发。`kernel_dataplane.active_endpoints` 显示内核当前有效的端点数。各对端独立续约和撤销，每次授权最多 3 秒，绑定失效后需要重新协商。单个对端的会话授权失败不影响其他有效绑定。治理视图更新且可用时，逐个复核路径、地址和剩余租期，撤销无法继续授权的绑定。治理视图不可用（包括写盘期间暂停转发）或共享控制操作失败时，所有端点停止转发。执行 `bee member stop --socket "$SOCKET"` 并等待退出，再卸载模块。
 
 ## 内核中继
 

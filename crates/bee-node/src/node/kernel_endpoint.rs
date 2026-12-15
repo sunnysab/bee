@@ -17,6 +17,7 @@ struct Active {
     binding: Binding,
     grant: Grant,
     renew_at: u64,
+    lease_until: u64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -27,7 +28,38 @@ struct Grant {
     hop: EpochId,
 }
 
+fn is_local_install_error(error: &Error) -> bool {
+    match error {
+        Error::Invalid(
+            "NO_SESSION"
+            | "HOP_KEY_NOT_FOUND"
+            | "NOT_AUTHORIZED"
+            | "DATA_DENIED"
+            | "DCO_RELAY_DENIED"
+            | "DCO_BAD_ENDPOINT"
+            | "DCO_SESSION_IN_USE"
+            | "DCO_CONTEXT_MISMATCH"
+            | "HANDSHAKE_NOT_AUTHENTICATED"
+            | "DCO_CERTIFICATE_TIME",
+        ) => true,
+        Error::Io(io) => matches!(
+            io.raw_os_error(),
+            Some(
+                libc::ETIME
+                    | libc::ESTALE
+                    | libc::EEXIST
+                    | libc::ENOSPC
+                    | libc::EKEYEXPIRED
+                    | libc::EKEYREVOKED
+            )
+        ),
+        _ => false,
+    }
+}
+
 impl Node {
+    pub(crate) const MAX_KERNEL_ENDPOINTS: usize = 4;
+
     pub(crate) fn enable_member_endpoint(&mut self) -> Result<()> {
         let peers: Vec<_> = self
             .transports
@@ -38,7 +70,7 @@ impl Node {
             .map(|peer| Peer { peer, active: None })
             .collect();
         if peers.is_empty()
-            || peers.len() > 4
+            || peers.len() > Self::MAX_KERNEL_ENDPOINTS
             || self.enrollment.is_none()
             || self.access_gate.management_view.is_none()
             || self.native_io.native.is_some()
@@ -90,12 +122,45 @@ impl Node {
         self.retain_kernel_endpoints(|_| false);
     }
 
+    pub(crate) fn revalidate_kernel_endpoints(&mut self, now: u64) {
+        for index in 0..self.kernel_endpoints.len() {
+            let entry = &self.kernel_endpoints[index];
+            if !entry
+                .active
+                .as_ref()
+                .is_some_and(|a| a.binding.key.is_some())
+            {
+                continue;
+            }
+            let grant = match self.endpoint_grant(entry.peer, now) {
+                Ok(grant) => grant,
+                Err(Error::Invalid(_)) => None,
+                Err(error) => {
+                    self.revoke_kernel_endpoint();
+                    self.record_drop(error);
+                    return;
+                }
+            };
+            // 新视图必须覆盖已交给内核的整个剩余租期，不能等到下次续约才撤销。
+            if let Some(active) = &mut self.kernel_endpoints[index].active
+                && !grant.is_some_and(|(grant, seconds)| {
+                    grant == active.grant
+                        && now < active.lease_until
+                        && now.saturating_add(u64::from(seconds) * 1000) >= active.lease_until
+                })
+            {
+                active.binding.key = None;
+            }
+        }
+    }
+
     pub(crate) fn stop_kernel_endpoint(&mut self, wall: u64, now: u64) -> Result<()> {
         self.revoke_kernel_endpoint();
+        let mut result = Ok(());
         for index in 0..self.kernel_endpoints.len() {
-            self.stop_endpoint(index, wall, now)?;
+            result = result.and(self.stop_endpoint(index, wall, now));
         }
-        Ok(())
+        result
     }
 
     pub(crate) fn disconnect_kernel_endpoint(
@@ -373,15 +438,42 @@ impl Node {
             }
             if now >= active.renew_at {
                 if let Err(error) = active.binding.renew(seconds) {
-                    if matches!(error.raw_os_error(), Some(libc::ETIME | libc::ESTALE)) {
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::ETIME | libc::ESTALE | libc::EKEYEXPIRED | libc::EKEYREVOKED)
+                    ) {
+                        self.record_drop(error.into());
                         return self.stop_endpoint(index, wall, now);
                     }
                     return Err(error.into());
                 }
                 active.renew_at = now.saturating_add(500);
+                active.lease_until = now.saturating_add(u64::from(seconds) * 1000);
             }
             return Ok(());
         }
+        let binding = match self.install_endpoint(&grant, seconds, now) {
+            Ok(binding) => binding,
+            Err(error) => {
+                // 授权可能已消耗会话，任何失败都必须退役原路径。
+                self.retire_endpoint(grant, wall, now);
+                if !is_local_install_error(&error) {
+                    return Err(error);
+                }
+                self.record_drop(error);
+                return Ok(());
+            }
+        };
+        self.kernel_endpoints[index].active = Some(Active {
+            binding,
+            grant,
+            renew_at: now.saturating_add(500),
+            lease_until: now.saturating_add(u64::from(seconds) * 1000),
+        });
+        Ok(())
+    }
+
+    fn install_endpoint(&mut self, grant: &Grant, seconds: u32, now: u64) -> Result<Binding> {
         let socket = self.transports.sockets[0].try_clone()?;
         let neighbor = self
             .session_engine
@@ -391,7 +483,7 @@ impl Node {
         let session = self
             .session_engine
             .sessions
-            .remove(&(peer, grant.epoch))
+            .remove(&(grant.endpoint.peer, grant.epoch))
             .ok_or(Error::Invalid("NO_SESSION"))?;
         let key = grant.endpoint.authorize_session(
             &self.trust,
@@ -400,31 +492,11 @@ impl Node {
             neighbor,
             now / 1000,
         )?;
-        let binding = if let Some(owner) = self.endpoint_binding() {
-            match owner.add_endpoint(socket, key, seconds) {
-                Ok(binding) => binding,
-                Err(error)
-                    if matches!(
-                        error.raw_os_error(),
-                        Some(libc::ETIME | libc::ESTALE | libc::EEXIST | libc::ENOSPC)
-                    ) =>
-                {
-                    // 参照的绑定刚失效或槽位仍在回收。已消耗的会话不能重试。
-                    self.retire_endpoint(grant, wall, now);
-                    self.record_drop(error.into());
-                    return Ok(());
-                }
-                Err(error) => return Err(error.into()),
-            }
+        if let Some(owner) = self.endpoint_binding() {
+            Ok(owner.add_endpoint(socket, key, seconds)?)
         } else {
-            Binding::install(socket, Mode::Endpoint, key, seconds)?
-        };
-        self.kernel_endpoints[index].active = Some(Active {
-            binding,
-            grant,
-            renew_at: now.saturating_add(500),
-        });
-        Ok(())
+            Binding::install(socket, Mode::Endpoint, key, seconds)
+        }
     }
 }
 

@@ -1667,7 +1667,11 @@ pub(super) fn hot_options(
             &enrollment.roots,
             &binds,
             wall,
-            node.dedicated_relay().then_some(node.limits.neighbors),
+            bootstrap_limits(
+                node.dedicated_relay(),
+                node.endpoint_configured(),
+                node.limits.neighbors,
+            ),
         )?;
         if node.endpoint_configured() && !compatible_endpoint_pins(&pins, &binds) {
             return Err(diagnostic("DCO_INCOMPATIBLE_CONFIG", "$.bootstraps"));
@@ -1679,11 +1683,24 @@ pub(super) fn hot_options(
     Ok((acl, connectivity, pins))
 }
 
+fn bootstrap_limits(
+    relay: bool,
+    endpoint: bool,
+    neighbors: usize,
+) -> Option<(crate::dco::Mode, usize)> {
+    if relay {
+        Some((crate::dco::Mode::Relay, neighbors))
+    } else {
+        endpoint.then_some((crate::dco::Mode::Endpoint, neighbors))
+    }
+}
+
 fn compatible_endpoint_pins(pins: &Bootstraps, binds: &[SocketAddr]) -> bool {
     let [local] = binds else {
         return false;
     };
-    pins.iter().any(|(ticket, _)| ticket.claims.data)
+    let peers = pins.iter().filter(|(ticket, _)| ticket.claims.data).count();
+    (1..=crate::Node::MAX_KERNEL_ENDPOINTS).contains(&peers)
         && pins.iter().all(|(ticket, endpoints)| {
             (ticket.claims.data || ticket.claims.relay)
                 && crate::dco::compatible_neighbor(*local, endpoints)
@@ -1697,12 +1714,16 @@ fn bootstraps(
     roots: &[[u8; 32]],
     binds: &[SocketAddr],
     wall: u64,
-    relay_limit: Option<usize>,
+    dco: Option<(crate::dco::Mode, usize)>,
 ) -> Result<Bootstraps> {
     let mut bootstraps = Vec::new();
     let mut bootstrap_ids = BTreeSet::new();
     let mut lab_endpoints = BTreeSet::new();
-    let range = relay_limit.map_or(0..=4, |limit| 2..=limit);
+    let range = match dco {
+        Some((crate::dco::Mode::Relay, limit)) => 2..=limit,
+        Some((crate::dco::Mode::Endpoint, limit)) => 1..=limit,
+        None => 0..=4,
+    };
     for bootstrap in cfg.child("bootstraps").array(range)? {
         bootstrap.keys(&["ticket_file", "endpoints"])?;
         let ticket_file = bootstrap.child("ticket_file");
@@ -1724,7 +1745,7 @@ fn bootstraps(
             }
             endpoints.push(address);
         }
-        if relay_limit.is_some()
+        if matches!(dco, Some((crate::dco::Mode::Relay, _)))
             && !matches!(binds, [local] if crate::dco::compatible_neighbor(*local, &endpoints))
         {
             return Err(bootstrap.error("DCO_INCOMPATIBLE_CONFIG"));
@@ -2111,6 +2132,12 @@ impl Config {
                 *backend != crate::dco::Preference::Userspace
                     || (ticket.claims.relay && !ticket.claims.data)
             });
+        let endpoint_backend = cfg
+            .optional("kernel_endpoint")
+            .map(|field| field.backend())
+            .transpose()?
+            .filter(|backend| *backend != crate::dco::Preference::Userspace);
+        let kernel_endpoint = endpoint_backend.is_some();
         let bootstraps = bootstraps(
             &cfg,
             network,
@@ -2118,14 +2145,8 @@ impl Config {
             &roots,
             &binds,
             initial,
-            relay_backend.map(|_| limits.neighbors),
+            bootstrap_limits(relay_backend.is_some(), kernel_endpoint, limits.neighbors),
         )?;
-        let endpoint_backend = cfg
-            .optional("kernel_endpoint")
-            .map(|field| field.backend())
-            .transpose()?
-            .filter(|backend| *backend != crate::dco::Preference::Userspace);
-        let kernel_endpoint = endpoint_backend.is_some();
         if (relay_backend.is_some() || kernel_endpoint)
             && (mode != runtime::Mode::Userspace
                 || native

@@ -1731,7 +1731,8 @@ impl Node {
             && !plane.materialization_failed
             && !plane.state.is_unavailable();
         #[cfg(target_os = "linux")]
-        if (self.kernel_relay_active() || self.kernel_endpoint_epochs().next().is_some())
+        let recheck_kernel = (self.kernel_relay_active()
+            || self.kernel_endpoint_epochs().next().is_some())
             && (!ready
                 || self
                     .access_gate
@@ -1742,10 +1743,13 @@ impl Node {
                             || view.addresses.revision() != plane.addresses.revision()
                             || (view.state.head() != plane.state.head()
                                 && !Plane::approval_update(&view.state, &plane.state))
-                    }))
-        {
+                    }));
+        #[cfg(target_os = "linux")]
+        if recheck_kernel {
             self.revoke_kernel_relay();
-            self.revoke_kernel_endpoint();
+            if !ready {
+                self.revoke_kernel_endpoint();
+            }
         }
         #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
         if self
@@ -1820,6 +1824,10 @@ impl Node {
                 self.inbox.clear();
             }
             view.ready.store(ready, Ordering::Release);
+        }
+        #[cfg(target_os = "linux")]
+        if recheck_kernel && ready {
+            self.revalidate_kernel_endpoints(now);
         }
         #[cfg(target_os = "linux")]
         if let Some(effective_wall) = cross_link_wall {
