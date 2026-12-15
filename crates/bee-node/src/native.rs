@@ -575,7 +575,7 @@ pub(crate) fn recv_batch(
             socket.as_raw_fd(),
             messages.as_mut_ptr(),
             count as _,
-            libc::MSG_DONTWAIT,
+            libc::MSG_DONTWAIT as _,
             std::ptr::null_mut(),
         )
     };
@@ -707,7 +707,7 @@ pub(crate) fn send_batch(
             socket.as_raw_fd(),
             messages.as_mut_ptr(),
             count as _,
-            libc::MSG_DONTWAIT,
+            libc::MSG_DONTWAIT as _,
         )
     };
     if n < 0 {
