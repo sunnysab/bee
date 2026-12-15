@@ -9,6 +9,7 @@ use bee_core::ipam::CLAIM_LEN;
 use bee_core::management::{
     Commit, CommitId, MAX_COMMIT, MAX_OP, MAX_SNAPSHOT, Op, State, snapshot_id,
 };
+use bee_core::peering::transit::{TRANSIT_GRANT_BYTES, TransitGrant};
 use bee_core::peering::{GrantPurpose, MEMBER_GRANT_MAX_BYTES, MemberGrant};
 use bee_core::{Error, NetworkId, NodeId, Result};
 use bee_wire::control::MANAGEMENT_MESSAGE_MAX;
@@ -72,9 +73,17 @@ impl PeeringGrantRequest {
     }
 }
 
-/// Tags 1..=13 in wire order; fields are encoded in name order.
+/// Tags 1..=15 in wire order; fields are encoded in name order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
+    TransitRenew {
+        request_id: [u8; 16],
+        prior: Box<TransitGrant>,
+    },
+    TransitRenewed {
+        request_id: [u8; 16],
+        grant: Box<TransitGrant>,
+    },
     PeeringGrantRequest(PeeringGrantRequest),
     PeeringGrantResponse {
         request_id: [u8; 16],
@@ -133,12 +142,25 @@ impl Message {
             Self::SnapshotChunk { .. } => 11,
             Self::PeeringGrantRequest(_) => 12,
             Self::PeeringGrantResponse { .. } => 13,
+            Self::TransitRenew { .. } => 14,
+            Self::TransitRenewed { .. } => 15,
         }
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         match self {
+            Self::TransitRenew {
+                request_id,
+                prior: grant,
+            }
+            | Self::TransitRenewed { request_id, grant } => {
+                if *request_id == [0; 16] {
+                    return Err(Error::Invalid("PEERING_BAD_REQUEST_ID"));
+                }
+                out.extend(request_id);
+                out.extend(grant.encode()?);
+            }
             Self::PeeringGrantRequest(request) => {
                 request.validate()?;
                 out.extend(request.request_id);
@@ -306,6 +328,21 @@ impl Message {
                 Self::PeeringGrantResponse {
                     request_id,
                     grant: bytes.to_vec(),
+                }
+            }
+            14 | 15 => {
+                let request_id = r.array()?;
+                if request_id == [0; 16] {
+                    return Err(Error::Invalid("PEERING_BAD_REQUEST_ID"));
+                }
+                let grant = Box::new(TransitGrant::decode(&r.array::<TRANSIT_GRANT_BYTES>()?)?);
+                if tag == 14 {
+                    Self::TransitRenew {
+                        request_id,
+                        prior: grant,
+                    }
+                } else {
+                    Self::TransitRenewed { request_id, grant }
                 }
             }
             _ => return Err(Error::Invalid("MANAGEMENT_BAD_MESSAGE_TYPE")),
@@ -646,9 +683,10 @@ impl Sync {
                 }
                 Ok(Effects::default())
             }
-            Message::PeeringGrantRequest(_) | Message::PeeringGrantResponse { .. } => {
-                Err(Error::Invalid("PEERING_DIRECT_ONLY"))
-            }
+            Message::PeeringGrantRequest(_)
+            | Message::PeeringGrantResponse { .. }
+            | Message::TransitRenew { .. }
+            | Message::TransitRenewed { .. } => Err(Error::Invalid("PEERING_DIRECT_ONLY")),
             Message::Claim(_) => Err(Error::Invalid("IPAM_NOT_ENABLED")),
             Message::Proposal(op) => {
                 op.verify(self.network, self.epoch, wall)?;

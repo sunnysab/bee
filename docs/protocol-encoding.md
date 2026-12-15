@@ -346,9 +346,11 @@ Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network
 
 治理 ACL effect 1 Allow、2 Deny。包地址为 `0 || zero[33]`、`1 || node[32] || zero[1]` 或 `2 || family:u8 || address[16] || prefix:u8 || zero[15]`；协议两字节为 `(0,0)` Any、`(1,0)` TCP、`(2,0)` UDP、`(3,0)` ICMP、`(4,0)` ICMPv6、`(5,n)` Other(n)。端口 `(0,0)` 匹配任意，否则要求 TCP/UDP 且 `1 <= start <= end`。按 priority 升序，同优先级 Deny 胜出；无匹配不扩大既有授权。
 
-管理子消息共享 `type:u8 || schema:u16=1 || network[6] || epoch:u64 || round:u64`（25 字节）。类型 1 Hello、2 Diff、3 Fetch、4 Record、5 Ack、6 Checkpoint、7 Claim、8 Proposal、9 SnapshotManifest、10 SnapshotFetch、11 SnapshotChunk、12 PeeringGrantRequest、13 PeeringGrantResponse。Record 携带单个 `len:u16 || CMIT`；Fetch `start:u64 || count:u8`，批次 1–8；快照 manifest `snapshot_id[32] || total_len:u32`，fetch `snapshot_id[32] || index:u32`，chunk 再追加 `len:u16 || bytes`，每块 ≤922 字节。不在导入校验和持久提交前授权。
+管理子消息共享 `type:u8 || schema:u16=1 || network[6] || epoch:u64 || round:u64`（25 字节）。类型 1 Hello、2 Diff、3 Fetch、4 Record、5 Ack、6 Checkpoint、7 Claim、8 Proposal、9 SnapshotManifest、10 SnapshotFetch、11 SnapshotChunk、12 PeeringGrantRequest、13 PeeringGrantResponse、14 TransitRenew、15 TransitRenewed。Record 携带单个 `len:u16 || CMIT`；Fetch `start:u64 || count:u8`，批次 1–8；快照 manifest `snapshot_id[32] || total_len:u32`，fetch `snapshot_id[32] || index:u32`，chunk 再追加 `len:u16 || bytes`，每块 ≤922 字节。不在导入校验和持久提交前授权。
 
 12、13 只在本网已认证直邻之间单播，不经治理同步转发。请求体为 `request_id[16] || recipient[6] || audience[32] || declaration[32] || purpose:u8 || gateway[32]`，其中 `recipient` 是对端 NetworkID，`purpose` 为 1（发布方向接收方）或 2（接收方向发布方），`gateway` 必须等于认证的请求方 NodeID。响应体为 `request_id[16] || len:u16 || PMG1`，请求 ID 非零，长度受 `MEMBER_GRANT_MAX_BYTES` 限制。接收方同时核对签发服务的 NodeID、请求 ID 和凭据内容。
+
+14、15 只在本网已认证直邻之间单播，消息体为 `request_id[16] || PTG1[297]`，请求 ID 非零。请求携带仍在有效期内的原过境许可，签发端核对请求方持有人身份、当前票据、声明、过境批准、撤销和签名。响应回显请求 ID 并携带新许可。持有人只接纳配置的签发节点对未完成请求的应答，地址范围、声明、持有人和批准修订号均不得改变。
 
 ## 重新入网对象
 

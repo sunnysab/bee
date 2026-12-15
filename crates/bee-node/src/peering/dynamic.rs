@@ -208,7 +208,7 @@ pub(crate) struct DynamicLink {
     pub(super) id: PeerLinkId,
     pub(super) trust: DynamicPeeringTrust,
     pub(crate) local_grant: MemberGrant,
-    pub(super) transit_grants: Vec<bee_core::peering::transit::TransitGrant>,
+    pub(crate) transit_grants: Vec<bee_core::peering::transit::TransitGrant>,
     pub(super) local_declaration: Option<Arc<ExportDeclaration>>,
     #[cfg(target_os = "linux")]
     pub(crate) renewal: Option<crate::management::peering_grants::GrantRenewal>,

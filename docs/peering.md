@@ -283,7 +283,7 @@ bee peering transit-issue "${export_args[@]}" --declaration "$local_digest" \
   --admin-key "$KEY" --socket "$ADMIN" --json
 ```
 
-CLI 核验签名、持有人、范围和期限后创建 `0600` 文件，不覆盖已有文件。标准输出只含签发结果信息。把该文件安全分发给 A2 和 B1，分别在它们之间的动态链路上配置 `transit_grants = ["/var/lib/bee/peering/transit-grant"]`。过境许可最长有效 300 秒，当前只在启动时加载；成员凭据自动续签不会刷新过境许可。更新许可后两端都要重新加载成员服务。
+CLI 核验签名、持有人、范围和期限后创建 `0600` 文件，不覆盖已有文件。标准输出只含签发结果信息。把该文件安全分发给 A2 和 B1，分别在它们之间的动态链路上配置 `transit_grants = ["/var/lib/bee/peering/transit-grant"]`。过境许可最长有效 300 秒。配置了 `renewal` 的代发网关在剩余 60 秒时向本网签发节点申请续签，失败后每 5 秒重试，过期后停止。签发端要求旧许可仍有效，且持有人、票据修订号和治理批准未变化。续签更新内存，不改写初始许可文件。接收方仍须持有有效的许可。
 
 默认每次命令生成新的幂等 key。显式指定 `--key` 并重复同一请求时，只能取得历史结果信息，CLI 返回 `MANAGEMENT_ARTIFACT_UNAVAILABLE`。若首次写文件失败，确认目标目录和批准状态后，用新 key 申请并保存到新路径。
 

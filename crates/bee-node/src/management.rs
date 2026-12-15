@@ -819,8 +819,28 @@ impl Plane {
         }
         match packet.message {
             #[cfg(windows)]
-            Message::PeeringGrantRequest(_) | Message::PeeringGrantResponse { .. } => {
+            Message::PeeringGrantRequest(_)
+            | Message::PeeringGrantResponse { .. }
+            | Message::TransitRenew { .. }
+            | Message::TransitRenewed { .. } => {
                 return Err(Error::Invalid("PEERING_GRANT_SERVICE_NOT_ENABLED"));
+            }
+            #[cfg(target_os = "linux")]
+            Message::TransitRenew { request_id, prior } => {
+                if self.outgoing.len() >= QUEUE {
+                    return Err(Error::Invalid("MANAGEMENT_QUEUE_FULL"));
+                }
+                let grant = self.renew_transit(node, peer, &prior, wall, now)?;
+                let reply = self.packet(Message::TransitRenewed {
+                    request_id,
+                    grant: Box::new(grant),
+                })?;
+                self.queue(peer, reply);
+                return Ok(());
+            }
+            #[cfg(target_os = "linux")]
+            Message::TransitRenewed { request_id, grant } => {
+                return node.receive_transit(peer, request_id, *grant, wall);
             }
             #[cfg(target_os = "linux")]
             Message::PeeringGrantRequest(request) => {

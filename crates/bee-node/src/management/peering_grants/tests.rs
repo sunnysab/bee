@@ -500,15 +500,65 @@ fn transit_requires_separate_approval_and_honors_revocation() {
         Action::PeeringApproval(revoke),
         vec![],
     );
-    node.submit_config(op, WALL + 8, 8000).unwrap();
+    let mut short = grant.clone();
+    short.expires = WALL + 50;
+    let short = short.sign(plane.signer.as_ref().unwrap()).unwrap();
+    let renewal = Packet {
+        network: LOCAL,
+        epoch: 1,
+        round: 1,
+        message: Message::TransitRenew {
+            request_id: [1; 16],
+            prior: Box::new(short.clone()),
+        },
+    }
+    .encode()
+    .unwrap();
+    assert!(Packet::decode(&renewal[..renewal.len() - 1]).is_err());
+    assert!(matches!(
+        node.receive_management(node.id(), &renewal, WALL + 8, 8000),
+        Err(Error::Invalid("TRANSIT_RENEWAL_DENIED"))
+    ));
+    let link = lab.nodes[1]
+        .peering
+        .dynamic_links
+        .values_mut()
+        .next()
+        .unwrap();
+    link.transit_grants.push(short.clone());
     lab.pump(8000, 10_000);
-    let node = &lab.nodes[0];
+    let renewed = &lab.nodes[1]
+        .peering
+        .dynamic_links
+        .values()
+        .next()
+        .unwrap()
+        .transit_grants[0];
+    assert!(renewed.expires > short.expires);
+    renewed
+        .authorize(
+            &expected,
+            holder,
+            scope.peering(),
+            source.addr(),
+            destination.addr(),
+            short.expires,
+        )
+        .unwrap();
+    let node = &mut lab.nodes[0];
+    node.submit_config(op, WALL + 10, 10_000).unwrap();
+    lab.pump(10_000, 12_000);
+    let node = &mut lab.nodes[0];
+    assert!(matches!(
+        node.receive_management(holder, &renewal, WALL + 12, 12_000),
+        Err(Error::Invalid("TRANSIT_APPROVAL_DENIED"))
+    ));
     expected.revision = scope
         .approved_revision(node.authorized_config().unwrap())
         .ok();
     assert!(query(&expected).is_err());
     assert!(matches!(
-        node.issue_transit_grant(holder, scope, WALL + 10, 10_000),
+        node.issue_transit_grant(holder, scope, WALL + 12, 12_000),
         Err(Error::Invalid("TRANSIT_APPROVAL_DENIED"))
     ));
 }

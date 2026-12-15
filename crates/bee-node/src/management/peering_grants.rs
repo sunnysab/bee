@@ -308,6 +308,7 @@ pub(crate) struct GrantRenewal {
     digest: [u8; 32],
     request_id: Option<[u8; 16]>,
     retry_at: u64,
+    transit_requests: std::collections::BTreeMap<usize, ([u8; 16], u64)>,
 }
 
 impl GrantRenewal {
@@ -427,6 +428,7 @@ impl Node {
             digest: expected.declaration,
             request_id: None,
             retry_at: 0,
+            transit_requests: Default::default(),
         });
         Ok(())
     }
@@ -605,7 +607,7 @@ impl Node {
                 .then_some(renewal.context)
             })
             .collect();
-        let mut result = Ok(());
+        let mut result = self.renew_transit_grants(plane, wall, now);
         for context in due {
             result = result.and(self.renew_link_grant(plane, context, wall, now));
         }
