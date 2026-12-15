@@ -253,8 +253,12 @@ impl Manager {
             if old.peer != view.peer || old.epoch != view.epoch || old.next_hop != view.next_hop {
                 return Err(Error::Invalid("IMMUTABLE_PATH"));
             }
-            // An out-of-order snapshot must not shorten a live lease or overwrite newer quality.
-            if view.validated_at < old.validated_at || view.expires_at < old.expires_at {
+            // 只有更新的验证结果才能迁移到期限更短的出口。新出口不能继承旧出口的租期。
+            let migrated = view.validated_at > old.validated_at
+                && (view.transport != old.transport || view.kind != old.kind);
+            if view.validated_at < old.validated_at
+                || (view.expires_at < old.expires_at && !migrated)
+            {
                 return Err(Error::Invalid("STALE_READY_VIEW"));
             }
         }
@@ -1418,6 +1422,20 @@ mod tests {
             (selected.transport, selected.kind),
             (9, TransportKind::Udp6)
         );
+        m.ready(
+            ReadyPath {
+                validated_at: 200,
+                expires_at: 4_000,
+                ..view(1, TransportKind::Udp4, 4_000)
+            },
+            200,
+        )
+        .unwrap();
+        assert_eq!(
+            m.select(PEER, flow(1), EPOCH, 200).unwrap().kind,
+            TransportKind::Udp4
+        );
+        assert!(!m.path_usable(path_id(1), PEER, EPOCH, 4_000));
     }
 
     #[test]
