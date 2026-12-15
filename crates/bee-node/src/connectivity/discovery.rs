@@ -3540,7 +3540,7 @@ impl Node {
 
     /// Tuple or hop withdrawal invalidates the provenance, never a Neighbor or Path itself.
     pub(crate) fn discovery_forget_transport(&mut self, peer: NodeId, socket: Option<usize>) {
-        forget_transport(&mut self.discovery, peer, socket);
+        forget_transport(&mut self.discovery, Some(peer), socket);
     }
 
     /// Native discovery needs the exact socket, not just its IP, to check the owned FD and select
@@ -3893,14 +3893,14 @@ impl Node {
 /// Tuple or hop withdrawal invalidates provenance before a new transport is published.
 pub(crate) fn forget_transport(
     discovery: &mut Option<Discovery>,
-    peer: NodeId,
+    peer: Option<NodeId>,
     socket: Option<usize>,
 ) {
     let Some(discovery) = discovery.as_mut() else {
         return;
     };
     for ((owner, _), attempt) in &mut discovery.admission.attempts {
-        if *owner == peer
+        if peer.is_none_or(|peer| *owner == peer)
             && attempt.authenticated.is_some_and(|(_, old_socket, _, _)| {
                 socket.is_none_or(|socket| socket == old_socket)
             })

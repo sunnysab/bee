@@ -1468,6 +1468,7 @@ struct ExpandedBinds {
     interfaces: Vec<Option<String>>,
     origins: Vec<String>,
     automatic: bool,
+    literals: Vec<SocketAddr>,
 }
 
 fn expand_binds(
@@ -1482,6 +1483,7 @@ fn expand_binds(
         addresses: Vec::new(),
         interfaces: Vec::new(),
         origins: Vec::new(),
+        literals: Vec::new(),
         automatic,
     };
     let mut push = |address, interface, path: &str| {
@@ -1507,15 +1509,14 @@ fn expand_binds(
     }
     let field = cfg.child("bind");
     let fields = field.array(1..=bind::MAX_BIND_INTERFACES)?;
-    let mut literals = Vec::new();
     let mut table = None;
     for field in &fields {
         match bind_declaration(field.text()?, listen_port).ok_or_else(|| field.invalid())? {
             BindDeclaration::Address(address) => {
-                if literals.contains(&address) {
+                if result.literals.contains(&address) {
                     return Err(field.error("BAD_BIND_ADDRESSES"));
                 }
-                literals.push(address);
+                result.literals.push(address);
                 push(address, None, &field.path);
             }
             BindDeclaration::Interface(name, port) => {
@@ -1779,6 +1780,8 @@ pub(super) struct Config {
     pub interfaces: BTreeMap<String, bind::FamilyPreference>,
     /// Device provenance aligned with `binds`; IP literals have no device declaration.
     pub bind_interfaces: Vec<Option<String>>,
+    pub automatic_binds: bool,
+    pub literal_binds: Vec<SocketAddr>,
     pub path_policy: Option<CompiledPathPolicy>,
     pub governance: PolicyAuthority,
     pub limits: crate::Limits,
@@ -2264,6 +2267,8 @@ impl Config {
             family_preference,
             interfaces,
             bind_interfaces,
+            automatic_binds: expanded.automatic,
+            literal_binds: expanded.literals,
             path_policy,
             governance,
             limits,

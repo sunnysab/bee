@@ -468,6 +468,19 @@ impl NeighborTransports {
         }
     }
 
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) fn replace_socket(
+        &mut self,
+        index: usize,
+        socket: runtime::Io<UdpSocket>,
+        local: SocketAddr,
+        ready: Option<u64>,
+    ) -> runtime::Io<UdpSocket> {
+        self.bound_addrs[index] = Some((socket.generation(), local));
+        self.pmtu_socket_ready[index] = ready;
+        std::mem::replace(&mut self.sockets[index], socket)
+    }
+
     // Mesh UDP 只用 send_to/recv_from，绑定地址在同一描述符上保持不变。
     // 更换 socket 后读取新地址；permit 对内核绑定的实时复核仍由 native 单独执行。
     pub(super) fn udp_local(&self, index: usize) -> Result<SocketAddr> {

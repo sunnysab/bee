@@ -485,6 +485,19 @@ impl Peering {
         if previous.replace(external).is_none_or(|old| old == external) {
             return false;
         }
+        self.reauthenticate_socket(socket, now);
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn local_address_changed(&mut self, socket: usize, now: u64) {
+        if let Some(previous) = self.observed_external.get_mut(socket) {
+            *previous = None;
+        }
+        self.reauthenticate_socket(socket, now);
+    }
+
+    fn reauthenticate_socket(&mut self, socket: usize, now: u64) {
         self.rebind_dynamic_socket(socket, now);
         for peer in self.peers.values_mut() {
             if (!peer.config.endpoints.is_empty() || !peer.dns_candidates.is_empty())
@@ -496,7 +509,6 @@ impl Peering {
                 peer.rebind_pending = true;
             }
         }
-        true
     }
 
     pub(crate) fn handshakes(&self) -> usize {

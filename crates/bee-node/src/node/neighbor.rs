@@ -598,7 +598,7 @@ impl Node {
             stats,
             |peer, socket| {
                 #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-                connectivity::discovery::forget_transport(discovery, peer, Some(socket));
+                connectivity::discovery::forget_transport(discovery, Some(peer), Some(socket));
                 #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
                 let _ = socket;
                 policy.live_neighbors.insert(peer);
@@ -818,6 +818,46 @@ impl Node {
             }
         }
         (rtt, sent)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reauthenticate_local_socket(&mut self, index: usize, wall: u64, now: u64) {
+        self.transports
+            .rebindings
+            .invalidate_socket(self.trust.network, index as u32);
+        self.transports
+            .rebind_selected
+            .retain(|(_, socket), _| *socket != index as u32);
+        self.rebind_prune();
+        self.challenges
+            .retain(|_, challenge| challenge.tcp || challenge.socket != index);
+        #[cfg(feature = "connectivity-dht")]
+        connectivity::discovery::forget_transport(&mut self.discovery, None, Some(index));
+        let mut targets = Vec::new();
+        for (&peer, neighbor) in &mut self.transports.neighbors {
+            // 旧地址对只提供重新握手的目标，新监听不能沿用原来的可达性证明。
+            let target = neighbor
+                .validated
+                .iter()
+                .filter(|((socket, _), until)| *socket == index && **until > now)
+                .max_by_key(|(_, until)| **until)
+                .map(|((_, address), _)| *address);
+            neighbor.validated.retain(|(socket, _), _| *socket != index);
+            neighbor
+                .probes
+                .retain(|endpoint, _| endpoint.tcp || endpoint.socket != index);
+            neighbor
+                .mtus
+                .retain(|endpoint, _| endpoint.tcp || endpoint.socket != index);
+            if let Some(address) = target {
+                targets.push((peer, address));
+            }
+        }
+        for (peer, address) in targets {
+            if let Err(error) = self.begin_neighbor_on(peer, index, address, wall, now) {
+                self.record_drop(error);
+            }
+        }
     }
 
     pub(crate) fn clear_neighbor_probe(&mut self, peer: NodeId, endpoint: Endpoint) {

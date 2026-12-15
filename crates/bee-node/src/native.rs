@@ -289,6 +289,10 @@ fn bind_device(fd: RawFd, name: &CString) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn bind_mesh_device(socket: &UdpSocket, name: &str, index: u32) -> Result<()> {
+    set_device(socket.as_raw_fd(), &device_name(name)?, index)
+}
+
 fn set_device(fd: RawFd, name: &CString, index: u32) -> Result<()> {
     bind_device(fd, name)?;
     check_device(fd, name, index)

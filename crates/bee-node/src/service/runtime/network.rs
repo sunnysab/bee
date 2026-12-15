@@ -1,11 +1,125 @@
-//! Linux 出口变化只使已配置的发现工作提前，不提供新的地址或授权。
-use crate::runtime::Io;
+//! Linux 出口变化与同接口 UDP 监听更新。
+use crate::{Node, bind, native, runtime::Io};
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
+use std::net::{SocketAddr as Endpoint, UdpSocket};
 use std::{
     io,
     task::{Context, Poll},
 };
 use tokio::io::Interest;
+
+pub(super) struct Bindings<'a> {
+    pub addresses: &'a mut [Endpoint],
+    pub names: &'a [Option<String>],
+    pub automatic: bool,
+    pub literals: &'a [Endpoint],
+}
+
+impl Bindings<'_> {
+    pub(super) fn refresh(
+        &mut self,
+        node: &mut Node,
+        interfaces: &bind::Interfaces,
+        udp_only: bool,
+        wall: u64,
+        now: u64,
+    ) -> bool {
+        let mut stale = false;
+        let mut replaced = Vec::new();
+        for (index, name) in self.names.iter().enumerate() {
+            let Some(name) = name.as_deref() else {
+                continue;
+            };
+            let old = self.addresses[index];
+            let Ok(selected) = bind::select(interfaces, Some(name), old.port()) else {
+                stale = true;
+                continue;
+            };
+            if selected.iter().any(|(_, addr)| *addr == old) {
+                continue;
+            }
+            let Some(link) = interfaces.iter().find(|link| link.name == name) else {
+                stale = true;
+                continue;
+            };
+            // 固定地址、受管监听及网关端口映射不能随接口声明一起迁移。
+            if !udp_only
+                || node.native_io.native.is_some()
+                || node.dataplane.is_some()
+                || self.literals.contains(&old)
+                || (self.automatic && !bee_interface::is_eligible(link))
+            {
+                stale = true;
+                continue;
+            }
+            #[cfg(feature = "connectivity-mapping")]
+            if node
+                .port_mapping
+                .as_ref()
+                .is_some_and(|map| map.source_socket() == index)
+            {
+                stale = true;
+                continue;
+            }
+            let mut candidates = selected
+                .into_iter()
+                .map(|(_, addr)| addr)
+                .filter(|addr| addr.is_ipv4() == old.is_ipv4() && !self.addresses.contains(addr));
+            let (Some(next), None) = (candidates.next(), candidates.next()) else {
+                stale = true;
+                continue;
+            };
+            if let Err(error) = replace_socket(node, index, link, next, now) {
+                node.record_drop(error);
+                stale = true;
+                continue;
+            }
+            self.addresses[index] = next;
+            replaced.push(index);
+        }
+        if self.names.iter().any(Option::is_some) {
+            node.set_bind_stale(stale);
+        }
+        let changed =
+            node.transports
+                .refresh_udp_links(interfaces, self.addresses, self.names, now);
+        for &index in &replaced {
+            node.reauthenticate_local_socket(index, wall, now);
+        }
+        changed || !replaced.is_empty()
+    }
+}
+
+fn replace_socket(
+    node: &mut Node,
+    index: usize,
+    link: &bee_interface::InterfaceInfo,
+    address: Endpoint,
+    now: u64,
+) -> bee_core::Result<()> {
+    if node.transports.tuple_owner(address).is_some() || node.peering.occupies(address) {
+        return Err(bee_core::Error::Invalid("SELF_ENDPOINT_HINT"));
+    }
+    node.native_io.check_alive()?;
+    node.transport_policy()
+        .check_bind(bee_core::native::Protocol::Udp, address)?;
+    let socket = UdpSocket::bind(address)?;
+    native::bind_mesh_device(&socket, &link.name, link.index)?;
+    native::configure_mesh_buffers(&socket);
+    let socket = Io::new(socket);
+    let ready = native::configure_mesh_pmtu(&socket)
+        .is_ok()
+        .then_some(socket.generation());
+    node.replace_direct_socket(index, socket)?;
+    node.transports.pmtu_socket_ready[index] = ready;
+    node.transports
+        .forget_udp_pmtu(|key| key.endpoint.socket == index);
+    node.transports
+        .peering_mtu
+        .retain(|key, _| key.endpoint.socket != index);
+    node.peering.local_address_changed(index, now);
+    Ok(())
+}
 
 #[derive(Default)]
 pub(super) struct Changes {

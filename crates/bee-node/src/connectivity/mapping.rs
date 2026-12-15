@@ -175,6 +175,10 @@ enum Policy {
 }
 
 impl PortMapping {
+    pub(crate) fn source_socket(&self) -> usize {
+        self.socket
+    }
+
     #[cfg(feature = "connectivity-dht")]
     pub(super) fn observation_revision(&self) -> u64 {
         self.observation_revision

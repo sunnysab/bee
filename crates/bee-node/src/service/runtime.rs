@@ -1579,7 +1579,9 @@ async fn serve_config(
         peers,
         auto_claim,
         enrollment,
-        binds,
+        mut binds,
+        automatic_binds,
+        literal_binds,
         family_preference,
         interfaces,
         bind_interfaces,
@@ -1944,8 +1946,16 @@ async fn serve_config(
                 next_bind_refresh = now.saturating_add(1_000);
                 let current = crate::bind::discover();
                 let links_changed = current.as_ref().is_ok_and(|interfaces| {
-                    node.transports.refresh_udp_links(interfaces, &binds, &bind_interfaces, now)
+                    network::Bindings {
+                        addresses: &mut binds,
+                        names: &bind_interfaces,
+                        automatic: automatic_binds,
+                        literals: &literal_binds,
+                    }.refresh(&mut node, interfaces, transport.is_none(), wall, now)
                 });
+                if current.is_err() && bind_interfaces.iter().any(Option::is_some) {
+                    node.set_bind_stale(true);
+                }
                 if links_changed {
                     node.invalidate_local_publication();
                     #[cfg(feature = "connectivity-dht")]
@@ -1960,17 +1970,6 @@ async fn serve_config(
                     if let Err(error) = node.probe_all(wall, now) {
                         node.record_drop(error);
                     }
-                }
-                if bind_interfaces.iter().any(Option::is_some) {
-                    let stale = current.as_ref().map_or(true, |current| {
-                        binds.iter().zip(&bind_interfaces).any(|(address, interface)| {
-                            interface.as_ref().is_some_and(|name| {
-                                crate::bind::select(current, Some(name), address.port())
-                                    .map_or(true, |addresses| !addresses.iter().any(|(_, live)| live == address))
-                            })
-                        })
-                    });
-                    node.set_bind_stale(stale);
                 }
                 if !node.transports.tcp_only && let Some(name) = bridge.tun_name() {
                     let requested = host_tun_mtu(current.as_ref().ok()

@@ -741,7 +741,7 @@ impl Node {
     }
 
     /// 用新 socket 替换直接策略的 UDP 载体，并使旧代次的 PMTU 凭证失效。
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn replace_direct_socket(
         &mut self,
         index: usize,
@@ -756,8 +756,9 @@ impl Node {
             return Err(Error::Invalid("NO_SOCKET"));
         }
         self.native_io.check_alive()?;
+        let local = socket.local_addr()?;
         self.transport_policy()
-            .check_bind(bee_core::native::Protocol::Udp, socket.local_addr()?)?;
+            .check_bind(bee_core::native::Protocol::Udp, local)?;
         socket.set_nonblocking(true)?;
         #[cfg(target_os = "windows")]
         let (interface, ready, pending) = {
@@ -778,11 +779,7 @@ impl Node {
         let ready = ready.then_some(socket.generation());
         #[cfg(not(target_os = "windows"))]
         let ready = None;
-        self.transports.pmtu_socket_ready[index] = ready;
-        Ok(std::mem::replace(
-            &mut self.transports.sockets[index],
-            socket,
-        ))
+        Ok(self.transports.replace_socket(index, socket, local, ready))
     }
 
     pub fn addresses(&self) -> Result<Vec<SocketAddr>> {
