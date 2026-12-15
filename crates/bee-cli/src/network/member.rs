@@ -53,19 +53,7 @@ fn exchange(from: &Path, to: &Path) -> Result<()> {
         .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
     let to = CString::new(to.as_os_str().as_bytes())
         .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
-    // SAFETY: both strings are NUL-terminated and renameat2 does not retain the pointers.
-    if unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    bee_node::fs::rename_exchange(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
     Ok(())
 }
 

@@ -11,8 +11,28 @@ pub fn rename_noreplace(
     newdirfd: libc::c_int,
     newpath: &CStr,
 ) -> io::Result<()> {
-    // SAFETY: both NUL-terminated paths remain live for the call, which writes no pointers.
-    // Calling the syscall directly avoids a dependency on glibc's renameat2 symbol.
+    rename_at(olddirfd, oldpath, newdirfd, newpath, libc::RENAME_NOREPLACE)
+}
+
+/// 原子交换两个已存在的目录项，保留两侧内容。
+pub fn rename_exchange(
+    olddirfd: libc::c_int,
+    oldpath: &CStr,
+    newdirfd: libc::c_int,
+    newpath: &CStr,
+) -> io::Result<()> {
+    rename_at(olddirfd, oldpath, newdirfd, newpath, libc::RENAME_EXCHANGE)
+}
+
+fn rename_at(
+    olddirfd: libc::c_int,
+    oldpath: &CStr,
+    newdirfd: libc::c_int,
+    newpath: &CStr,
+    flags: libc::c_uint,
+) -> io::Result<()> {
+    // 部分 libc 没有导出 renameat2，直接调用 Linux 系统调用。
+    // SAFETY: 两个路径都以 NUL 结尾，内核只在本次调用期间读取它们。
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2 as libc::c_long,
@@ -20,7 +40,7 @@ pub fn rename_noreplace(
             oldpath.as_ptr(),
             newdirfd as libc::c_long,
             newpath.as_ptr(),
-            libc::RENAME_NOREPLACE as libc::c_long,
+            flags as libc::c_long,
         )
     };
     if result == -1 {
@@ -102,6 +122,9 @@ mod tests {
             assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
             assert_eq!(fs::read(&source).unwrap(), b"replacement");
             assert_eq!(fs::read(&destination).unwrap(), b"published");
+            super::rename_exchange(dirfd, &oldpath, dirfd, &newpath).unwrap();
+            assert_eq!(fs::read(&source).unwrap(), b"published");
+            assert_eq!(fs::read(&destination).unwrap(), b"replacement");
             fs::remove_file(&destination).unwrap();
         }
     }
