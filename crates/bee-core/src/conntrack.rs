@@ -501,6 +501,69 @@ impl Conntrack {
         count
     }
 
+    /// 仅用于同一地址和会话下连续的防火墙更新。保留未触及的流及原期限。
+    /// 跳过版本时清空该上下文。调用方须传入完整的新旧规则集。
+    pub fn advance_firewall(
+        &mut self,
+        scope: [u8; 32],
+        version: u64,
+        before: &[FirewallRule],
+        after: &[FirewallRule],
+    ) {
+        self.advance_policy(scope, version, Some(before), after);
+    }
+
+    fn advance_policy(
+        &mut self,
+        scope: [u8; 32],
+        version: u64,
+        before: Option<&[FirewallRule]>,
+        after: &[FirewallRule],
+    ) -> &mut ScopePolicy {
+        let policy = self.policies.entry(scope).or_insert_with(|| ScopePolicy {
+            version,
+            ..ScopePolicy::default()
+        });
+        if version <= policy.version {
+            return policy;
+        }
+        let changed = before
+            .filter(|_| policy.version.checked_add(1) == Some(version))
+            .map(|old| {
+                old.iter()
+                    .filter(|r| !after.contains(r))
+                    .chain(after.iter().filter(|r| !old.contains(r)))
+                    .collect::<Vec<_>>()
+            });
+        if changed.is_none() {
+            policy.static_cutoff = None;
+            policy.dynamic_lease = None;
+        }
+        self.entries.retain(|flow, entry| {
+            if flow.context != scope {
+                return true;
+            }
+            if entry.version == policy.version
+                && changed
+                    .as_ref()
+                    .is_some_and(|rules| !rules.iter().any(|rule| rule.matches(*flow)))
+            {
+                entry.version = version;
+                return true;
+            }
+            self.expirations.remove(&(entry.expiry(), *flow));
+            self.owners.remove(flow);
+            false
+        });
+        policy.version = version;
+        policy.rule_cutoffs.retain(|&(id, deadline), _| {
+            after
+                .iter()
+                .any(|r| r.context == scope && r.rule == id && r.valid_until == deadline)
+        });
+        policy
+    }
+
     pub(crate) fn observe_policy(
         &mut self,
         scope: [u8; 32],
@@ -508,32 +571,11 @@ impl Conntrack {
         rules: &[FirewallRule],
         now: Instant,
     ) -> Result<Option<Instant>, DenyReason> {
-        let policy = self.policies.entry(scope).or_insert_with(|| ScopePolicy {
-            version: auth.version,
-            ..ScopePolicy::default()
-        });
+        let policy = self.advance_policy(scope, auth.version, None, rules);
         if auth.version < policy.version {
             return Err(DenyReason::AuthorizationExpired);
         }
         let rules = rules.iter().filter(|rule| rule.context == scope);
-        if auth.version > policy.version {
-            self.entries.retain(|flow, entry| {
-                if flow.context != scope {
-                    return true;
-                }
-                self.expirations.remove(&(entry.expiry(), *flow));
-                self.owners.remove(flow);
-                false
-            });
-            policy.version = auth.version;
-            policy.static_cutoff = None;
-            policy.dynamic_lease = None;
-            policy.rule_cutoffs.retain(|&(id, wall_deadline), _| {
-                rules
-                    .clone()
-                    .any(|rule| rule.rule == id && rule.valid_until == wall_deadline)
-            });
-        }
         for rule in rules {
             shorten_cutoff(
                 policy

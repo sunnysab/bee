@@ -237,6 +237,8 @@ pub(crate) struct Plane {
     #[cfg(target_os = "linux")]
     bridge_firewall: bool,
     #[cfg(target_os = "linux")]
+    pub(crate) last_update_firewall_only: bool,
+    #[cfg(target_os = "linux")]
     pending_acl: Option<(NodeId, bee_core::management::ResourceId)>,
     #[cfg(target_os = "linux")]
     policy_update_started: Option<Instant>,
@@ -421,6 +423,8 @@ impl Plane {
             write_policy: WritePolicy::Pause,
             #[cfg(target_os = "linux")]
             bridge_firewall: false,
+            #[cfg(target_os = "linux")]
+            last_update_firewall_only: false,
             #[cfg(target_os = "linux")]
             pending_acl: None,
             #[cfg(target_os = "linux")]
@@ -1064,6 +1068,16 @@ impl Plane {
         match self.completed.try_recv() {
             Ok(Ok(published)) => {
                 let previous = self.state.head().0;
+                #[cfg(target_os = "linux")]
+                if self.bridge_firewall && self.write_policy != WritePolicy::RenewApproval {
+                    use bee_core::management::Action;
+                    self.last_update_firewall_only = published.addresses.revision()
+                        == self.addresses.revision()
+                        && matches!(
+                            Self::single_update(&self.state, &published.configuration),
+                            Some(Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_))
+                        );
+                }
                 self.state = published.configuration;
                 self.addresses = published.addresses;
                 if self.write_policy != WritePolicy::RenewApproval {

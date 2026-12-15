@@ -61,7 +61,7 @@ impl FirewallRule {
             }
     }
 
-    fn matches(&self, flow: Flow) -> bool {
+    pub(crate) fn matches(&self, flow: Flow) -> bool {
         self.context == flow.context
             && self.init_direction == flow.direction
             && self.src.contains(flow.source)

@@ -107,7 +107,24 @@ impl Forwarding {
                 .ok_or(Error::Invalid("PEERING_POLICY_VERSION_EXHAUSTED"))?;
             // 仅批准续期保持视图版本；规则、地址等其他治理变化均更新版本。
             if policy.facts.0 != facts.0 || policy.removing != removing {
-                policy.rules = new_rules();
+                let rules = new_rules();
+                // 同一视图内的待删规则也要即时撤权。跳过治理版本或会话换代时清空整个上下文。
+                if policy.facts.1 == facts.1
+                    && (policy.facts.0 == facts.0
+                        || (policy.facts.0.checked_add(1) == Some(facts.0)
+                            && node
+                                .management_plane
+                                .as_ref()
+                                .is_some_and(|plane| plane.last_update_firewall_only)))
+                {
+                    self.table.advance_firewall(
+                        context.bytes(),
+                        policy.version,
+                        &policy.rules,
+                        &rules,
+                    );
+                }
+                policy.rules = rules;
                 policy.removing = removing;
             }
             policy.facts = facts;
