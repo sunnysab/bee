@@ -1405,6 +1405,7 @@ impl Node {
         // 控制路由可达时，业务路径仍可能受本机路径策略限制。等本轮建路结果更新后再选网关。
         #[cfg(target_os = "linux")]
         {
+            self.withdraw_revoked_transit(wall, now);
             self.publish_gateways(wall, now, false);
             self.control_peering_routes(&graph, &cross, wall, now);
             self.select_member_gateways(&graph, wall, now);

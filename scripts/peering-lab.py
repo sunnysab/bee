@@ -582,6 +582,18 @@ observations_file="{work/'observed0-0'}"
             queues=queues,
         )
 
+    def withdrawal_confirmed(self):
+        for i in (RELAY, DEST):
+            if not any(
+                link["handshake"] == "established"
+                and link.get("transit", {}).get("withdrawn") == 1
+                and link["transit"]["pending_ack"] == 0
+                and link["transit"]["expired"] == 0
+                for link in self.links(i)
+            ):
+                return False
+        return True
+
     def revoke(self, listener):
         result = self.info(
             "peering",
@@ -594,6 +606,7 @@ observations_file="{work/'observed0-0'}"
         if not result["committed"]:
             raise RuntimeError("REVOCATION_NOT_COMMITTED")
         self.sync(result["op_id"])
+        self.wait("withdrawal_ack", self.withdrawal_confirmed)
         before = self.traffic(RELAY)
         try:
             client = self.connect()
@@ -625,6 +638,13 @@ observations_file="{work/'observed0-0'}"
         if self.traffic(RELAY) != before:
             raise RuntimeError("REVOKED_TRAFFIC_FORWARDED")
         report("revoked", relay_tx_delta=0)
+        self.halt(RELAY)
+        self.halt(DEST)
+        self.launch([DEST], "host")
+        # 此时还没有重新建立代发会话，接收方必须能从本地状态恢复停用记录。
+        if not any(link.get("transit", {}).get("withdrawn") == 1 for link in self.links(DEST)):
+            raise RuntimeError("WITHDRAWAL_LOST_ON_RESTART")
+        report("withdrawal_restored")
 
     def run(self, load):
         self.enroll()

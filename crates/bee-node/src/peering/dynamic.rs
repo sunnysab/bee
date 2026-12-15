@@ -215,6 +215,9 @@ pub(crate) struct DynamicLink {
     pub(crate) transit_dirty: bool,
     #[cfg(target_os = "linux")]
     transit_pending: std::collections::BTreeSet<usize>,
+    #[cfg(target_os = "linux")]
+    pub(crate) transit_withdrawals:
+        std::collections::BTreeMap<usize, bee_core::peering::transit::TransitWithdrawal>,
     pub(super) local_declaration: Option<(Arc<ExportDeclaration>, [u8; 32])>,
     #[cfg(target_os = "linux")]
     pub(crate) renewal: Option<crate::management::peering_grants::GrantRenewal>,
@@ -540,6 +543,8 @@ impl Node {
                 transit_dirty: false,
                 #[cfg(target_os = "linux")]
                 transit_pending: Default::default(),
+                #[cfg(target_os = "linux")]
+                transit_withdrawals: Default::default(),
                 route: Some(PeeringRoute {
                     context,
                     local_gateway: id.local_node,
@@ -787,6 +792,8 @@ impl Node {
                 transit_dirty: false,
                 #[cfg(target_os = "linux")]
                 transit_pending: Default::default(),
+                #[cfg(target_os = "linux")]
+                transit_withdrawals: Default::default(),
                 route: None,
                 attempt: None,
                 active: None,
@@ -2310,6 +2317,12 @@ impl Node {
             .expect("checked channel");
         let payload = entry.session.data.decrypt_e2e(&bytes[..len])?;
         #[cfg(target_os = "linux")]
+        if let bee_core::session::E2ePayload::TransitWithdrawal(withdrawal) = payload {
+            self.admission.signature(now)?;
+            self.telemetry.rx(endpoint.kind(), bytes.len());
+            return self.receive_transit_withdrawal(key, label, withdrawal, wall, now);
+        }
+        #[cfg(target_os = "linux")]
         if let bee_core::session::E2ePayload::Transit(grant) = payload {
             self.admission.signature(now)?;
             self.telemetry.rx(endpoint.kind(), bytes.len());
@@ -3606,6 +3619,55 @@ mod tests {
             c.gateway_advertisement(wall, now, false)
                 .unwrap()
                 .is_empty()
+        );
+        // 接收方没有本网治理视图，停用前后只改变代发权限，直连和会话都保留。
+        let gateway = &mut receiver.node;
+        let can_import = |node: &Node| {
+            let entry = node.peering.dynamic_session(fallback).unwrap();
+            node.transit_authorizes(
+                fallback,
+                &entry.session.grant,
+                source.into(),
+                destination.into(),
+                wall,
+            )
+            .is_ok()
+        };
+        assert!(can_import(gateway));
+        c.withdraw_revoked_transit(wall, now);
+        let notice = &only_link(&c).transit_withdrawals[&0];
+        let mut altered = notice.encode();
+        *altered.last_mut().unwrap() ^= 1;
+        let invalid = bee_core::peering::transit::TransitWithdrawal::decode(&altered).unwrap();
+        assert!(
+            gateway
+                .receive_transit_withdrawal(fallback.bytes(), label, invalid, wall, now)
+                .is_err()
+        );
+        assert!(can_import(gateway));
+        let mut newer = renewed.clone();
+        newer.revision += 1;
+        assert!(!notice.matches(&newer));
+        gateway.poll(wall, now + 1).unwrap();
+        assert!(!can_import(gateway));
+        assert!(
+            gateway
+                .receive_transit_update(fallback.bytes(), label, renewed, wall, now + 1)
+                .is_err()
+        );
+        assert_eq!(
+            gateway
+                .peering_egress(destination.into(), source.into(), wall)
+                .unwrap()
+                .context,
+            contexts[0]
+        );
+        c.poll(wall, now + 2).unwrap();
+        assert!(only_link(&c).transit_pending.is_empty());
+        assert!(
+            gateway
+                .peering_forwarding_session(fallback, wall, now + 2)
+                .is_ok()
         );
     }
 

@@ -12,6 +12,9 @@ use std::net::{IpAddr, Ipv6Addr};
 
 const HEADER: &[u8; 5] = b"PTG1\x01";
 const DOMAIN: &[u8] = b"bee-peering-transit-grant-v1\0";
+const WITHDRAW: &[u8; 5] = b"PTW1\x01";
+const WITHDRAW_DOMAIN: &[u8] = b"bee-transit-withdrawal-v1\0";
+pub const TRANSIT_WITHDRAWAL_BYTES: usize = WITHDRAW.len() + 32 + 64;
 const BAD: Error = Error::Invalid("PEERING_BAD_TRANSIT_GRANT");
 const SCOPE_BYTES: usize = 32 * 3 + 18 * 2;
 pub const TRANSIT_GRANT_BYTES: usize = HEADER.len() + SCOPE_BYTES + 32 * 2 + 8 * 4 + 64;
@@ -203,19 +206,19 @@ impl TransitGrant {
         identity::node_id(&self.subject)
     }
 
-    fn put_body(&self, out: &mut Vec<u8>) {
-        out.extend(HEADER);
+    fn put_authorization(&self, out: &mut Vec<u8>) {
         self.scope.put(out);
         out.extend(self.subject);
         out.extend(self.issuer);
-        for value in [
-            self.ticket_revision,
-            self.revision,
-            self.not_before,
-            self.expires,
-        ] {
-            out.extend(value.to_be_bytes());
-        }
+        out.extend(self.ticket_revision.to_be_bytes());
+        out.extend(self.revision.to_be_bytes());
+    }
+
+    fn put_body(&self, out: &mut Vec<u8>) {
+        out.extend(HEADER);
+        self.put_authorization(out);
+        out.extend(self.not_before.to_be_bytes());
+        out.extend(self.expires.to_be_bytes());
     }
 
     fn signing_input(&self) -> Vec<u8> {
@@ -350,6 +353,54 @@ impl TransitGrant {
     }
 }
 
+/// 持有人签署的单向停用通知。它只能收回自己的代发，不代表治理根，也不能恢复授权。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransitWithdrawal {
+    authorization: [u8; 32],
+    signature: [u8; 64],
+}
+
+impl TransitWithdrawal {
+    fn authorization(grant: &TransitGrant) -> [u8; 32] {
+        let mut bytes = Vec::new();
+        grant.put_authorization(&mut bytes);
+        peering_content_digest(&bytes)
+    }
+
+    fn input(authorization: &[u8; 32]) -> Vec<u8> {
+        [WITHDRAW_DOMAIN, authorization].concat()
+    }
+
+    pub fn matches(&self, grant: &TransitGrant) -> bool {
+        self.authorization == Self::authorization(grant)
+    }
+
+    pub fn verify(&self, grant: &TransitGrant) -> Result<()> {
+        if !self.matches(grant) {
+            return Err(Error::Invalid("TRANSIT_SCOPE_DENIED"));
+        }
+        identity::verify_signature(
+            &grant.subject,
+            &Self::input(&self.authorization),
+            &self.signature,
+        )
+        .map_err(|_| Error::Invalid("TRANSIT_SIGNATURE_DENIED"))
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        [WITHDRAW.as_slice(), &self.authorization, &self.signature].concat()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let body = bytes.strip_prefix(WITHDRAW).ok_or(BAD)?;
+        let (authorization, signature) = body.split_first_chunk().ok_or(BAD)?;
+        Ok(Self {
+            authorization: *authorization,
+            signature: signature.try_into().map_err(|_| BAD)?,
+        })
+    }
+}
+
 /// 只读的验签结果，续期或更改任意字段后必须重新验签。
 #[derive(Debug)]
 pub struct VerifiedTransitGrant(TransitGrant);
@@ -362,6 +413,28 @@ impl std::ops::Deref for VerifiedTransitGrant {
 }
 
 impl VerifiedTransitGrant {
+    /// 只有明确的撤销或更高的批准修订号才能触发。短暂缺失治理视图时不得停用整代许可。
+    pub fn withdrawal(&self, holder: &Identity, state: &State) -> Option<TransitWithdrawal> {
+        if self.subject != holder.public() || self.issuer != state.root() {
+            return None;
+        }
+        let key = self.scope.approval_key();
+        let approval = &state.peering_approval(&key)?.approval;
+        if approval.generation != 1
+            || approval.digest != self.scope.declaration
+            || approval.limits != key
+            || approval.version < self.revision
+            || (approval.version == self.revision && approval.enabled)
+        {
+            return None;
+        }
+        let authorization = TransitWithdrawal::authorization(self);
+        Some(TransitWithdrawal {
+            signature: holder.sign(&TransitWithdrawal::input(&authorization)),
+            authorization,
+        })
+    }
+
     pub fn original(&self) -> &TransitGrant {
         &self.0
     }

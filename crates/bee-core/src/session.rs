@@ -2,7 +2,7 @@
 use crate::control::FUTURE_ISSUE_SKEW_SECS;
 use crate::fragment::AuthenticatedFragment;
 use crate::identity::{Identity, NOISE, Trust};
-use crate::peering::transit::TransitGrant;
+use crate::peering::transit::{TransitGrant, TransitWithdrawal};
 use crate::replay::Replay;
 use crate::{
     EpochId, Error, NetworkId, NodeId, PathId, Result, SessionScope,
@@ -935,6 +935,7 @@ pub enum E2ePayload {
     Fragment(AuthenticatedFragment),
     Bench(BenchMessage),
     Transit(Box<TransitGrant>),
+    TransitWithdrawal(TransitWithdrawal),
 }
 
 impl Session {
@@ -1068,12 +1069,24 @@ impl Session {
 
     /// 动态跨网会话使用自己的 DATA 密钥和计数器传输过境许可，固定为单帧、单跳。
     pub fn encrypt_transit(&self, grant: &TransitGrant, label: u16, now: u64) -> Result<Vec<u8>> {
+        self.seal_transit(&grant.encode()?, label, now)
+    }
+
+    pub fn encrypt_transit_withdrawal(
+        &self,
+        withdrawal: &TransitWithdrawal,
+        label: u16,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        self.seal_transit(&withdrawal.encode(), label, now)
+    }
+
+    fn seal_transit(&self, plaintext: &[u8], label: u16, now: u64) -> Result<Vec<u8>> {
         if !matches!(self.aad.scope, SessionScope::Dynamic(_)) {
             return Err(Error::Invalid("TRANSIT_WRONG_SESSION"));
         }
-        let plaintext = grant.encode()?;
         self.seal(
-            &plaintext,
+            plaintext,
             bee_wire::DATA_PREFIX,
             self.reserve(1, now)?,
             label,
@@ -1112,7 +1125,9 @@ impl Session {
             E2ePayload::Packet(packet) => Ok(Decrypted::Packet(packet)),
             E2ePayload::Fragment(fragment) => Ok(Decrypted::Fragment(fragment)),
             E2ePayload::Bench(_) => Err(Error::Invalid("BENCH_NOT_A_PACKET")),
-            E2ePayload::Transit(_) => Err(Error::Invalid("TRANSIT_NOT_A_PACKET")),
+            E2ePayload::Transit(_) | E2ePayload::TransitWithdrawal(_) => {
+                Err(Error::Invalid("TRANSIT_NOT_A_PACKET"))
+            }
         }
     }
 
@@ -1193,6 +1208,11 @@ impl Session {
                 return Err(Error::Invalid("BENCH_UNSUPPORTED"));
             }
             return Ok(E2ePayload::Bench(BenchMessage::decode(&plaintext)?));
+        }
+        if matches!(self.aad.scope, SessionScope::Dynamic(_)) && plaintext.starts_with(b"PTW1") {
+            return Ok(E2ePayload::TransitWithdrawal(TransitWithdrawal::decode(
+                &plaintext,
+            )?));
         }
         if matches!(self.aad.scope, SessionScope::Dynamic(_)) && plaintext.starts_with(b"PTG1") {
             return Ok(E2ePayload::Transit(Box::new(TransitGrant::decode(

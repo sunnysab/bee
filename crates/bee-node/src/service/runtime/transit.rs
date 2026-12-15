@@ -3,7 +3,9 @@ use super::{Node, hex};
 use crate::{fs::read_protected, peering::DynamicLinkConfig};
 use bee_core::{
     Error, Result,
-    peering::transit::{TRANSIT_GRANT_BYTES, TransitGrant},
+    peering::transit::{
+        TRANSIT_GRANT_BYTES, TRANSIT_WITHDRAWAL_BYTES, TransitGrant, TransitWithdrawal,
+    },
 };
 use std::{
     fs::{self, OpenOptions},
@@ -24,33 +26,57 @@ pub(super) fn restore(
     dir: &Path,
     config: &mut DynamicLinkConfig,
     wall: u64,
-) -> Result<()> {
+) -> Result<Vec<TransitWithdrawal>> {
+    let mut withdrawals = Vec::new();
     if config.transit_grants.is_empty() {
-        return Ok(());
+        return Ok(withdrawals);
     }
     let key = node
         .dynamic_link_id(&config.local_grant, &config.trust)?
         .context()?
         .bytes();
-    let bytes = match read_protected(&path(dir, &key), 16 * TRANSIT_GRANT_BYTES) {
-        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    let bytes = match read_protected(
+        &path(dir, &key),
+        16 * (TRANSIT_GRANT_BYTES + TRANSIT_WITHDRAWAL_BYTES),
+    ) {
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(withdrawals),
         result => result?,
     };
-    let (records, tail) = bytes.as_chunks::<TRANSIT_GRANT_BYTES>();
-    if records.is_empty() || !tail.is_empty() {
-        return Err(Error::Invalid("PEERING_BAD_TRANSIT_LENGTH"));
-    }
-    for record in records {
-        if let Err(error) =
-            TransitGrant::decode(record).and_then(|grant| node.restore_transit(config, grant, wall))
-        {
+    let mut remaining = bytes.as_slice();
+    let bad = Error::Invalid("PEERING_BAD_TRANSIT_LENGTH");
+    for _ in 0..16 {
+        let Some((record, tail)) = remaining.split_first_chunk::<TRANSIT_GRANT_BYTES>() else {
+            return Err(bad);
+        };
+        let grant = TransitGrant::decode(record)?;
+        remaining = tail;
+        if remaining.starts_with(b"PTW1") {
+            let Some((record, tail)) = remaining.split_first_chunk::<TRANSIT_WITHDRAWAL_BYTES>()
+            else {
+                return Err(bad);
+            };
+            let notice = TransitWithdrawal::decode(record)?;
+            notice.verify(&grant)?;
+            if config
+                .transit_grants
+                .iter()
+                .any(|current| current.same_authorization(&grant))
+            {
+                withdrawals.push(notice);
+            }
+            remaining = tail;
+        }
+        if let Err(error) = node.restore_transit(config, grant, wall) {
             node.record_drop(error);
         }
+        if remaining.is_empty() {
+            return Ok(withdrawals);
+        }
     }
-    Ok(())
+    Err(bad)
 }
 
-fn save(dir: &Path, key: &Key, grants: &[TransitGrant]) -> Result<()> {
+fn save(dir: &Path, key: &Key, grants: &[(TransitGrant, Option<TransitWithdrawal>)]) -> Result<()> {
     let target = path(dir, key);
     let temp = dir.join(format!(".transit-{}", hex(&bee_core::random::<16>()?)));
     let mut file = OpenOptions::new()
@@ -59,8 +85,11 @@ fn save(dir: &Path, key: &Key, grants: &[TransitGrant]) -> Result<()> {
         .mode(0o600)
         .open(&temp)?;
     let result: Result<()> = (|| {
-        for grant in grants {
+        for (grant, withdrawal) in grants {
             file.write_all(&grant.encode()?)?;
+            if let Some(notice) = withdrawal {
+                file.write_all(&notice.encode())?;
+            }
         }
         file.sync_all()?;
         fs::rename(&temp, target)?;
@@ -102,7 +131,16 @@ impl Writer {
                         key,
                         link.transit_grants
                             .iter()
-                            .map(|grant| grant.original().clone())
+                            .enumerate()
+                            .map(|(index, grant)| {
+                                // 本机停用由治理视图重建，接收方需要保留对端签名。
+                                let notice = link
+                                    .transit_withdrawals
+                                    .get(&index)
+                                    .filter(|_| grant.subject != link.local_grant.subject)
+                                    .cloned();
+                                (grant.original().clone(), notice)
+                            })
                             .collect::<Vec<_>>(),
                     )
                 })

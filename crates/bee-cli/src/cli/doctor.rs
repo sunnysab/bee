@@ -785,6 +785,11 @@ fn inspect(options: &Options) -> Report {
                     let context = mapping["context"].as_str().unwrap_or("unknown");
                     gateway_selection(&mut report, mapping, context);
                     let transit = &mapping["transit"];
+                    if let Some(count) = transit["withdrawn"].as_u64().filter(|&n| n > 0) {
+                        report.add("peering_transit", Level::Warning, format!(
+                            "{context} 有 {count} 份过境许可已由持有人停用。若需恢复，请确认新的治理批准修订号并重新签发和部署许可"
+                        ));
+                    }
                     if let Some(count) = transit["expired"].as_u64().filter(|&n| n > 0) {
                         report.add("peering_transit", Level::Error, format!(
                             "{context} 有 {count} 份过境许可已过期。请核对治理批准，用 bee peering transit-issue 重新签发并部署到两端"

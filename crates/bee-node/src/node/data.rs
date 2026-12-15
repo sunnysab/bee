@@ -276,7 +276,9 @@ impl Node {
                         };
                         packet
                     }
-                    E2ePayload::Transit(_) => return Err(Error::Invalid("TRANSIT_WRONG_SESSION")),
+                    E2ePayload::Transit(_) | E2ePayload::TransitWithdrawal(_) => {
+                        return Err(Error::Invalid("TRANSIT_WRONG_SESSION"));
+                    }
                     E2ePayload::Bench(message) => {
                         if !matches!(mode, IngressMode::HopAuth { .. }) {
                             return Err(Error::Invalid("HOP_AUTH_REQUIRED"));

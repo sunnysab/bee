@@ -1009,10 +1009,11 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
             if let Some(transit) = mapping.get("transit") {
                 writeln!(
                     out,
-                    "    peering transit: configured={} earliest_expires={} expired={} pending_ack={}",
+                    "    peering transit: configured={} earliest_expires={} expired={} withdrawn={} pending_ack={}",
                     number(transit, "configured", BAD)?,
                     number(transit, "earliest_expires", BAD)?,
                     number(transit, "expired", BAD)?,
+                    number(transit, "withdrawn", BAD)?,
                     number(transit, "pending_ack", BAD)?,
                 )?;
             }

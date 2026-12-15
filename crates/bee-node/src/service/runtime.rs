@@ -1792,13 +1792,16 @@ async fn serve_config(
                 export_prefixes: spec.export_prefixes,
                 import_prefixes: spec.import_prefixes,
             };
-            if let Err(error) = transit::restore(node, &service_dir, &mut config, initial) {
-                node.record_drop(error);
-            }
+            let withdrawals = transit::restore(node, &service_dir, &mut config, initial)?;
             links.push(config);
-            renewals.push((spec.renewal, spec.grant_file, spec.import_files));
+            renewals.push((spec.renewal, spec.grant_file, spec.import_files, withdrawals));
         }
-        for (context, (renewal, file, (declaration, observations, expectation))) in node.register_dynamic_links(links)?.into_iter().zip(renewals) {
+        for (context, (renewal, file, (declaration, observations, expectation), withdrawals)) in node.register_dynamic_links(links)?.into_iter().zip(renewals) {
+            let link = node.peering.dynamic_links.get_mut(&context.bytes()).expect("registered link");
+            for notice in withdrawals {
+                link.install_remote_withdrawal(notice)?;
+            }
+            link.transit_dirty = false;
             if let Some((authority, delegation, local_file)) = renewal {
                 node.enable_link_grant_renewal(context, authority, delegation, initial)?;
                 let link = node.peering.dynamic_links.get_mut(&context.bytes()).expect("registered link");

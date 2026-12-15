@@ -1,8 +1,10 @@
-//! 仅在已认证的动态跨网通道上同步同一许可的续期。对端回送相同签名作为确认。
+//! 仅在已认证的动态跨网通道上同步同一许可的续期和持有人停用通知。对端回送相同签名作为确认。
 use super::{DynamicLink, Node};
 use bee_core::{
     Error, Result,
-    peering::transit::{TransitExpectation, TransitGrant, TransitScope, VerifiedTransitGrant},
+    peering::transit::{
+        TransitExpectation, TransitGrant, TransitScope, TransitWithdrawal, VerifiedTransitGrant,
+    },
 };
 
 impl DynamicLink {
@@ -22,8 +24,29 @@ impl DynamicLink {
             "configured": self.transit_grants.len(),
             "earliest_expires": expires,
             "expired": expired,
+            "withdrawn": self.transit_withdrawals.len(),
             "pending_ack": pending,
         }))
+    }
+
+    pub(crate) fn install_remote_withdrawal(
+        &mut self,
+        withdrawal: TransitWithdrawal,
+    ) -> Result<usize> {
+        let index = self
+            .transit_grants
+            .iter()
+            .position(|grant| {
+                grant.node_id() == self.id.remote_node
+                    && grant.issuer == self.id.remote_root
+                    && withdrawal.matches(grant)
+            })
+            .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))?;
+        withdrawal.verify(&self.transit_grants[index])?;
+        if self.transit_withdrawals.insert(index, withdrawal).is_none() {
+            self.transit_dirty = true;
+        }
+        Ok(index)
     }
 
     pub(crate) fn publish_transit(&mut self, index: usize, grant: VerifiedTransitGrant) {
@@ -34,6 +57,70 @@ impl DynamicLink {
 }
 
 impl Node {
+    pub(crate) fn withdraw_revoked_transit(&mut self, wall: u64, now: u64) {
+        let Ok(state) = self.authorized_config() else {
+            return;
+        };
+        let mut due = Vec::new();
+        for (&key, link) in &self.peering.dynamic_links {
+            let Some(entry) = &link.active else { continue };
+            if link.transit_grants.is_empty() || !self.live_dynamic_forwarding(entry, wall, now) {
+                continue;
+            }
+            for (index, grant) in link.transit_grants.iter().enumerate() {
+                if grant.expires > wall
+                    && !link.transit_withdrawals.contains_key(&index)
+                    && let Some(withdrawal) = grant.withdrawal(&self.identity, state)
+                {
+                    due.push((key, index, withdrawal));
+                }
+            }
+        }
+        for (key, index, withdrawal) in due {
+            let link = self
+                .peering
+                .dynamic_links
+                .get_mut(&key)
+                .expect("已登记链路");
+            link.transit_withdrawals.insert(index, withdrawal);
+            link.transit_pending.insert(index);
+            if let Err(error) = self.send_transit_frame(key, index, now) {
+                self.record_drop(error);
+            }
+        }
+    }
+
+    pub(super) fn receive_transit_withdrawal(
+        &mut self,
+        key: [u8; 32],
+        label: u16,
+        withdrawal: TransitWithdrawal,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let link = &self.peering.dynamic_links[&key];
+        if !link.active.as_ref().is_some_and(|entry| {
+            entry.local_label == label && self.live_dynamic_forwarding(entry, wall, now)
+        }) {
+            return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
+        }
+        let own_ack = link.transit_withdrawals.iter().find_map(|(&index, sent)| {
+            (sent == &withdrawal && link.transit_grants[index].node_id() == link.id.local_node)
+                .then_some(index)
+        });
+        let link = self
+            .peering
+            .dynamic_links
+            .get_mut(&key)
+            .expect("已登记链路");
+        if let Some(index) = own_ack {
+            link.transit_pending.remove(&index);
+            return Ok(());
+        }
+        let index = link.install_remote_withdrawal(withdrawal)?;
+        self.send_transit_frame(key, index, now)
+    }
+
     pub(super) fn send_transit_updates(
         &mut self,
         key: [u8; 32],
@@ -52,7 +139,8 @@ impl Node {
             .filter(|&i| {
                 let grant = &link.transit_grants[i];
                 grant.expires > wall
-                    && grant.scope.approved_revision(state).ok() == Some(grant.revision)
+                    && (link.transit_withdrawals.contains_key(&i)
+                        || grant.scope.approved_revision(state).ok() == Some(grant.revision))
             })
             .collect();
         for index in pending {
@@ -73,11 +161,18 @@ impl Node {
         let path = self
             .peering_key(link.id.remote_node, entry.endpoint, &entry.session.hop)
             .ok_or(Error::Invalid("PEERING_OUTPUT_DENIED"))?;
-        let mut frame = entry.session.data.encrypt_transit(
-            &link.transit_grants[index],
-            remote.label,
-            now / 1000,
-        )?;
+        let mut frame = if let Some(withdrawal) = link.transit_withdrawals.get(&index) {
+            entry
+                .session
+                .data
+                .encrypt_transit_withdrawal(withdrawal, remote.label, now / 1000)?
+        } else {
+            entry.session.data.encrypt_transit(
+                &link.transit_grants[index],
+                remote.label,
+                now / 1000,
+            )?
+        };
         frame.extend(
             entry
                 .session
@@ -128,6 +223,9 @@ impl Node {
             .iter()
             .position(|current| current.same_authorization(&grant))
             .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))?;
+        if link.transit_withdrawals.contains_key(&index) {
+            return Err(Error::Invalid("TRANSIT_WITHDRAWN"));
+        }
         let current = link.transit_grants[index].original();
         if grant.node_id() == link.id.local_node {
             if current != &grant {

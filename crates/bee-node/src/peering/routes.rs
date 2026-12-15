@@ -243,6 +243,19 @@ impl Node {
         destination: IpAddr,
         wall: u64,
     ) -> Result<()> {
+        self.check_transit_import(context, grant, source, destination, wall, true)
+    }
+
+    // 停用单项代发不能阻止同一会话为网关自己的地址换钥。每个业务包仍须排除已停用的许可。
+    fn check_transit_import(
+        &self,
+        context: PeerContextId,
+        grant: &MemberGrant,
+        source: IpAddr,
+        destination: IpAddr,
+        wall: u64,
+        forwarding: bool,
+    ) -> Result<()> {
         let link = self
             .peering
             .dynamic_links
@@ -250,7 +263,10 @@ impl Node {
             .filter(|link| link.id.remote_node == grant.node_id())
             .ok_or(Error::Invalid("TRANSIT_DENIED"))?;
         let mut last = Error::Invalid("TRANSIT_DENIED");
-        for transit in &link.transit_grants {
+        for (index, transit) in link.transit_grants.iter().enumerate() {
+            if forwarding && link.transit_withdrawals.contains_key(&index) {
+                continue;
+            }
             // 批准和签名绑定整对 CIDR，实际包地址由 authorize 单独核对。
             if !transit.scope.source.contains(source)
                 || !transit.scope.destination.contains(destination)
@@ -447,12 +463,13 @@ impl Node {
             }
             member_prefix(*prefix)
                 && route.export_prefixes.iter().any(|destination| {
-                    self.transit_authorizes(
+                    self.check_transit_import(
                         route.context,
                         grant,
                         prefix.addr(),
                         destination.addr(),
                         wall,
+                        false,
                     )
                     .is_ok()
                 })
