@@ -361,6 +361,23 @@ static ROOT: Command = group(
                     ],
                 ),
                 group(
+                    "firewall",
+                    "管理跨网防火墙规则",
+                    &[
+                        leaf("list", "", "列出已提交的防火墙规则"),
+                        leaf(
+                            "set",
+                            "--context HEX (--new-rule | --rule ID --expected-op OP_ID) --direction local-to-remote|remote-to-local --source CIDR --destination CIDR --protocol tcp|udp|icmp --effect allow|deny --priority N (--permanent | --ttl SECONDS) [--source-ports RANGE] [--destination-ports RANGE] --signer FILE",
+                            "提交防火墙规则",
+                        ),
+                        leaf(
+                            "remove",
+                            "--context HEX --rule ID --expected-op OP_ID --signer FILE",
+                            "删除防火墙规则",
+                        ),
+                    ],
+                ),
+                group(
                     "acl",
                     "Inspect and manage access control rules",
                     &[

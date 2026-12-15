@@ -742,6 +742,18 @@ impl State {
             .then(|| (entry.rule.clone(), entry.op))
     }
 
+    /// 当前所有已提交的防火墙规则及操作 ID，包括过期规则，不含已删除规则。
+    pub fn configured_all_firewall_rules(&self) -> Vec<(FirewallRule, OpId)> {
+        if self.unavailable {
+            return Vec::new();
+        }
+        self.firewall_rules
+            .values()
+            .filter(|entry| entry.deleted.is_none())
+            .map(|entry| (entry.put.rule.clone(), entry.op))
+            .collect()
+    }
+
     /// 当前可查询的已提交规则及操作 ID，包括过期规则，不含已删除规则。
     pub fn configured_firewall_rules(&self, context: &[u8; 32]) -> Vec<(FirewallRule, OpId)> {
         if self.unavailable {

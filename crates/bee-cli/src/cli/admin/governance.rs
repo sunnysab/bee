@@ -121,6 +121,12 @@ impl Writer {
             Action::RemovePacketAclRule(remove) => {
                 parents.insert(remove.expected);
             }
+            Action::PutFirewallRule(put) if put.expected_op != [0; 32] => {
+                parents.insert(put.expected_op);
+            }
+            Action::RemoveFirewallRule(remove) if remove.expected_op != [0; 32] => {
+                parents.insert(remove.expected_op);
+            }
             _ => {}
         }
         let claims = Claims {
@@ -241,6 +247,83 @@ fn capability_action(args: &mut Args<'_>, grant: bool) -> Result<Action> {
     Ok(action)
 }
 
+fn firewall_ports(value: Option<&str>) -> Result<(u16, u16)> {
+    let Some(value) = value else {
+        return Ok((0, 0));
+    };
+    let (first, last) = value.split_once('-').unwrap_or((value, value));
+    Ok((number(first)?, number(last)?))
+}
+
+fn firewall_action(args: &mut Args<'_>, remove: bool) -> Result<Action> {
+    let context = args.get("--context")?;
+    check_hex::<32>(context)?;
+    if remove {
+        let expected = args.get("--expected-op")?;
+        if decode::<32>(expected).map_err(|_| BAD)? == [0; 32] {
+            return Err(BAD.into());
+        }
+        let action = decode_action(json!({"type":"remove_firewall_rule", "context":context,
+            "rule":args.get("--rule")?, "expected_op":expected}))?;
+        action.encode().map_err(|_| BAD)?;
+        return Ok(action);
+    }
+    let new_rule = args.flag("--new-rule");
+    let supplied = args.take("--rule");
+    let expected = args.take("--expected-op");
+    let (rule, expected) = match (new_rule, supplied, expected) {
+        (true, None, None) => (hex(&bee_core::random::<16>()?), hex(&[0; 32])),
+        (false, Some(rule), Some(expected))
+            if decode::<32>(expected).map_err(|_| BAD)? != [0; 32] =>
+        {
+            (rule.to_owned(), expected.to_owned())
+        }
+        _ => return Err(BAD.into()),
+    };
+    let source = args.get("--source")?;
+    let destination = args.get("--destination")?;
+    let ipv4 = source
+        .split_once('/')
+        .ok_or(BAD)?
+        .0
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| BAD)?
+        .is_ipv4();
+    let (protocol, icmp_type) = match args.get("--protocol")? {
+        "tcp" => (6, 0),
+        "udp" => (17, 0),
+        "icmp" | "icmp-echo" if ipv4 => (1, 8),
+        "icmp" | "icmp-echo" => (58, 128),
+        _ => return Err(BAD.into()),
+    };
+    let direction = match args.get("--direction")? {
+        "local-to-remote" => "local_to_remote",
+        "remote-to-local" => "remote_to_local",
+        _ => return Err(BAD.into()),
+    };
+    let (src_start, src_end) = firewall_ports(args.take("--source-ports"))?;
+    let (dst_start, dst_end) = firewall_ports(args.take("--destination-ports"))?;
+    let permanent = args.flag("--permanent");
+    let ttl = args.take("--ttl");
+    let until = match (permanent, ttl) {
+        (true, None) => PERMANENT,
+        (false, Some(ttl)) => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "CLOCK_UNAVAILABLE")?
+            .as_secs()
+            .checked_add(number::<u64>(ttl)?)
+            .ok_or(BAD)?,
+        _ => return Err(BAD.into()),
+    };
+    let action = decode_action(json!({"type":"put_firewall_rule", "expected_op":expected,
+        "rule":{"context":context,"rule":rule,"priority":number::<u16>(args.get("--priority")?)?,
+        "init_direction":direction,"src":source,"dst":destination,"protocol":protocol,
+        "src_port_start":src_start,"src_port_end":src_end,"dst_port_start":dst_start,"dst_port_end":dst_end,
+        "icmp_type":icmp_type,"icmp_code":0,"effect":args.get("--effect")?,"valid_until":until.to_string()}}))?;
+    action.encode().map_err(|_| BAD)?;
+    Ok(action)
+}
+
 fn governance_action(
     client: &Client,
     args: &mut Args<'_>,
@@ -248,6 +331,8 @@ fn governance_action(
     head: &Value,
 ) -> Result<Action> {
     let action = match words {
+        ["firewall", "set"] => return firewall_action(args, false),
+        ["firewall", "remove"] => return firewall_action(args, true),
         ["peering", "approve"] => return super::peering::approve(args, head),
         ["acl", "put"] => {
             json!({"type":"put_acl_rule","rule":args.get("--rule")?,"subject":args.get("--subject")?,"resource":args.get("--resource")?,
@@ -433,7 +518,21 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
         (writer, "management.submit_op", action)
     };
     let wait = writer.wait;
-    let (_, result) = writer.submit(client, method, action, wait)?;
+    let firewall_rule = match &action {
+        Action::PutFirewallRule(put) => Some(hex(&put.rule.rule)),
+        _ => None,
+    };
+    let (_, mut result) = writer
+        .submit(client, method, action, wait)
+        .map_err(|mut error| {
+            if let Some(rule) = &firewall_rule {
+                error.0.push_str(&format!(" (rule {rule})"));
+            }
+            error
+        })?;
+    if let Some(rule) = firewall_rule {
+        result["rule"] = json!(rule);
+    }
     client.output_mutation(&result)
 }
 

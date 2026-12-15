@@ -189,6 +189,7 @@ fn help_lists_only_immediate_commands() {
                 "governance",
                 "member",
                 "guest",
+                "firewall",
                 "acl",
                 "ipam",
                 "connectivity",
@@ -206,6 +207,7 @@ fn help_lists_only_immediate_commands() {
             &["peers", "paths", "disconnect", "stop"],
         ),
         (&["admin", "member"], &["list", "add", "remove"]),
+        (&["admin", "firewall"], &["list", "set", "remove"]),
         (&["admin", "network"], &["export", "plan", "apply"]),
         (
             &["tools"],

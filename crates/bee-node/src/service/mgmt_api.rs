@@ -2799,6 +2799,7 @@ impl Dispatcher {
                 }))
             }
             "management.commits"
+            | "management.firewall_rules"
             | "members.list"
             | "acl.rules"
             | "ipam.pools"
@@ -3086,6 +3087,7 @@ impl Dispatcher {
                 }
                 "management.capabilities" => state.configured_capabilities().map(|(id,g,revoked)| json!({"grant":hex(&id),"subject":hex(&g.subject.0),"mask":g.mask,"scope":ScopeDto::from(g.scope),"not_before":g.not_before.to_string(),"expires":g.expires.to_string(),"revoked_by":revoked.map(|id|hex(&id)),"active":state.capability(&id,wall).is_some()})).collect(),
                 "management.connectivity_policies" => state.configured_connectivity_policies().into_iter().map(|p| json!({"node":hex(&p.node),"mapping_allow":p.mapping_allow,"dht_allow":DhtModeName::from(p.dht_allow),"op":hex(&p.op)})).collect(),
+                "management.firewall_rules" => state.configured_all_firewall_rules().into_iter().map(|(rule, op)| json!({"rule":FirewallRuleDto::from(rule),"op":hex(&op)})).collect(),
                 "network.export" => {
                     let text = network_config::export_network_toml(state, state.network(), state.epoch(), node.config_realm())?;
                     let mut items = Vec::new();
@@ -3434,6 +3436,7 @@ fn known_method(method: &str) -> bool {
             | "members.get"
             | "acl.evaluate"
             | "management.commits"
+            | "management.firewall_rules"
             | "members.list"
             | "acl.rules"
             | "ipam.pools"
@@ -3526,7 +3529,9 @@ fn authorize(
             MANAGE_PEERING,
             Scope::Resource(node_resource(&target.peer(params)?)),
         ),
-        "connectivity.status" | "management.connectivity_policies" => network(MANAGE_PEERING),
+        "connectivity.status"
+        | "management.connectivity_policies"
+        | "management.firewall_rules" => network(MANAGE_PEERING),
         "node.stop"
         | "node.bench_start"
         | "node.bench_status"

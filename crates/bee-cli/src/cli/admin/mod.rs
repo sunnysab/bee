@@ -64,7 +64,9 @@ impl<'a> Args<'a> {
                 | "--relay"
                 | "--data"
                 | "--durable"
-                | "--require-materialized" => {
+                | "--require-materialized"
+                | "--new-rule"
+                | "--permanent" => {
                     if !parsed.switches.insert(word) {
                         return Err(BAD.into());
                     }
@@ -195,6 +197,7 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
         ["ipam", "claims"] => Some("ipam.claims"),
         ["ipam", "addresses"] => Some("ipam.addresses"),
         ["connectivity", "list"] => Some("management.connectivity_policies"),
+        ["firewall", "list"] => Some("management.firewall_rules"),
         _ => None,
     };
     if let Some(method) = listing {
@@ -317,6 +320,7 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             return governance::mutate(client, &mut args, &words);
         }
         ["member", "add" | "remove"]
+        | ["firewall", "set" | "remove"]
         | ["acl", "put" | "remove" | "put-packet" | "remove-packet"]
         | ["ipam", "set-pool" | "reserve" | "release"]
         | ["connectivity", "set"] => {
