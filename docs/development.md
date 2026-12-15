@@ -30,6 +30,18 @@ target/debug/bee tools scenario --json all
 
 `bee --version` 与场景 JSON 使用编译期的版本、编译器、提交号和已跟踪文件变更标记；运行时不调用 Git。构建无法识别仓库时提交及变更字段为空，不借用外层工作区身份；dirty 标记不是产物哈希。
 
+### 在 Linux 上交叉打包 ARM64 CLI
+
+[ARM64 打包脚本](../scripts/package-arm64.sh)使用 Cargo、Clang、`llvm-ar` 和 Rust 工具链的 `rust-lld`。Clang 编译 C 依赖时需要 ARM64 musl 头文件。使用 rustup 的 Arch Linux 开发机可执行以下命令，另需系统的 `binutils`、`tar` 和 `gzip`。
+
+```bash
+sudo pacman -S --needed clang llvm musl-aarch64
+rustup target add aarch64-unknown-linux-musl
+bash scripts/package-arm64.sh
+```
+
+默认查找 `/usr/aarch64-linux-musl/lib/musl/include/stdio.h`。其他发行版可将 `MUSL_SYSROOT` 设为目标系统中包含 `include/stdio.h` 的目录。已有完整交叉编译器时可设置 `CC_aarch64_unknown_linux_musl` 和 `AR_aarch64_unknown_linux_musl`。脚本检查 ELF 的架构和解释器，打印静态二进制与压缩包路径。默认二进制位于 `target/aarch64-unknown-linux-musl/release/bee`，可供 Arch 打包使用。
+
 ### Windows 成员库
 
 在 Windows 11 x64 上使用原生 MSVC 工具链验证时，以有权写入检出目录的普通账户从本地 NTFS 卷上的检出目录执行：
