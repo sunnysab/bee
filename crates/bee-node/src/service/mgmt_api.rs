@@ -2452,7 +2452,7 @@ impl Dispatcher {
                 // frozen plane, and it is reachable from the member socket.
                 Ok(
                     json!({"node_id":hex(&node.id()),"network_id":hex(&node.trust.network),"alias":node.alias,"ready":true,"peers":super::runtime::peer_status(node,now),
-                    "kernel_relay":node.kernel_status(crate::dco::Mode::Relay),
+                    "resources":node.resources().status(),"kernel_relay":node.kernel_status(crate::dco::Mode::Relay),
                     "kernel_endpoint":node.kernel_status(crate::dco::Mode::Endpoint),
                     "kernel_dataplane":node.kernel_statistics(),
                     "management_ready":node.management_ready(),"address_forwarding_ready":node.managed_business_ready(),"kernel_route_version":node.kernel_route_version(),"business_materialized":node.kernel_route_version().is_some(),

@@ -78,6 +78,14 @@
 
 `resource` 由 NodeID 直接派生，永远可算。`principal` 则**无法**从成员声明派生：声明只存 `NodeID`，而 `NodeID = BLAKE3("mesh-node-id-v1\0" ‖ 公钥)` 是单向散列，拿不到公钥就算不出 `principal_id(公钥)`。因此授权表单里的主体仍需外部提供（CLI 的 `grant-capability` 输出，或用公钥自行计算），本机不会编造一个值。字段保留在响应里是为形状稳定。
 
+### 成员资源用量
+
+Linux 和 Windows 的 `bee member status --json` 与 `node.status` 共用 `resources`。各字段是查询时的非负整数，进程重启后重新统计。
+
+- `handshakes`、`sessions` 统计握手和会话，包含跨网会话。换钥时新旧两代会分别占用资源。`hop_epochs` 是成员间逐跳密钥代数。
+- `paths`、`labels`、`path_metrics` 分别是路径表、标签表和路径指标的记录数。路径可能尚未就绪或正在退出，不能据此判断业务已恢复。
+- `pending` 统计待确认的控制报文。`reassembly_groups` 和 `reassembly_reserved_bytes` 统计正在重组的组数及预留字节数。`retained_packet_bytes` 统计缓存报文占用的容量，包含重组预留，不能与其相加。
+
 ### 治理容量与不可用原因
 
 `node.status.result.management` 是本机治理面的容量与终态，**不走 `authorized()`**：`node.status` 在 member socket 上可用，因此治理面冻结后仍能读到。字段形状：

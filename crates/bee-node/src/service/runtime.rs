@@ -831,18 +831,7 @@ fn diagnostics(node: &Node, now: u64) -> Result<Value> {
         "tcp_carriers": node.transports.tcp.len(),
         "reachable": reachable,
         "neighbors": neighbors,
-        "resources": {
-            "handshakes": resources.handshakes,
-            "sessions": resources.sessions,
-            "hop_epochs": resources.hop_epochs,
-            "paths": resources.paths,
-            "labels": resources.labels,
-            "pending": resources.pending,
-            "reassembly_groups":resources.reassembly_groups,
-            "reassembly_reserved_bytes":resources.reassembly_reserved_bytes,
-            "retained_packet_bytes":resources.retained_packet_bytes,
-            "path_metrics":resources.path_metrics,
-        },
+        "resources": resources.status(),
     }))
 }
 
@@ -2821,6 +2810,15 @@ mod tests {
                 .unwrap();
                 assert_eq!(typed["result"]["peering"], status["peering"]);
                 assert_eq!(typed["result"]["peers"], status["peers"]);
+                // 两次查询之间计数可变，检查公开字段和类型。
+                let resources = &typed["result"]["resources"];
+                for key in status["diagnostics"]["resources"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                {
+                    assert!(resources[key].is_u64(), "{key}");
+                }
                 super::super::control::client(&socket, r#"{"op":"stop"}"#)
                     .await
                     .unwrap();
