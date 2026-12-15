@@ -946,6 +946,18 @@ fn bound_device(
     crate::native::bound_udp_device(socket?)
 }
 
+fn udp_sockets(node: &Node) -> Vec<Value> {
+    use std::os::fd::AsFd;
+    node.transports.sockets.iter().enumerate().map(|(index, socket)| {
+        json!({
+            "socket": index,
+            "local": socket.local_addr().ok(),
+            "cookie": crate::native::socket_cookie(socket.as_fd()).ok().map(|id| id.to_string()),
+            "receive": crate::native::udp_receive(socket),
+        })
+    }).collect()
+}
+
 fn scheduler_status(node: &Node, now: u64) -> Value {
     let paths = node.mesh_path_views(now);
     let flows = node.mesh_flow_bindings();
@@ -2124,6 +2136,7 @@ async fn serve_config(
                             "mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons,
                                 "reassembly_expired":node.reassembler.expired_groups(),
                                 "reassembly_evicted":node.reassembler.evicted_groups(),
+                                "udp_sockets":udp_sockets(&node),
                                 "udp_sent_frames":node.stats.udp_sent_frames,"tcp_sent_frames":node.stats.tcp_sent_frames,"tcp_sent_frames_semantics":"legacy_enqueued_frames","tcp_received_frames":node.stats.tcp_received_frames,"control_errors":node.stats.control_errors,
                                 "stun_requests":node.stats.stun_requests,"stun_replies":node.stats.stun_replies,"stun_rejected":node.stats.stun_rejected},
                             "capability":json!({

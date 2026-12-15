@@ -18,8 +18,8 @@ use std::io;
 use std::mem::size_of;
 use std::net::{SocketAddr, UdpSocket};
 #[cfg(any(feature = "connectivity-mapping", test))]
-use std::os::fd::{AsFd, BorrowedFd};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::AsFd;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 fn require(ok: bool, code: &'static str) -> Result<()> {
     if ok {
@@ -116,12 +116,42 @@ fn namespace_cookie(fd: BorrowedFd<'_>) -> Result<u64> {
     Ok(value)
 }
 
+/// Linux 的 SO_MEMINFO 按 sk_meminfo 枚举顺序返回 u32，接收内存包含内核开销。
+#[derive(serde::Serialize)]
+pub(crate) struct UdpReceive {
+    pub(crate) memory_bytes: u32,
+    pub(crate) buffer_bytes: u32,
+    pub(crate) drops: u32,
+}
+
+pub(crate) fn udp_receive(socket: &UdpSocket) -> Option<UdpReceive> {
+    const SK_MEMINFO_RMEM_ALLOC: usize = 0;
+    const SK_MEMINFO_RCVBUF: usize = 1;
+    const SK_MEMINFO_DROPS: usize = 8;
+    let mut fields = [0u32; SK_MEMINFO_DROPS + 1];
+    let mut len = size_of_val(&fields) as libc::socklen_t;
+    // SAFETY: 套接字在调用期间有效，内核最多写入 len 字节，不保留指针。
+    let rc = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MEMINFO,
+            fields.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    (rc == 0 && len as usize == size_of_val(&fields)).then_some(UdpReceive {
+        memory_bytes: fields[SK_MEMINFO_RMEM_ALLOC],
+        buffer_bytes: fields[SK_MEMINFO_RCVBUF],
+        drops: fields[SK_MEMINFO_DROPS],
+    })
+}
+
 /// Kernel identity cookie of one live socket.
 ///
 /// This observes an FD fact and authorizes nothing. It names the socket that answered, so it is
 /// only ever compared with another `SO_COOKIE` value: it is neither a namespace inode nor the
 /// `SO_NETNS_COOKIE` that two different sockets in one namespace share.
-#[cfg(any(feature = "connectivity-mapping", test))]
 pub(crate) fn socket_cookie(fd: BorrowedFd<'_>) -> Result<u64> {
     let mut value = 0u64;
     let mut length = size_of::<u64>() as libc::socklen_t;
@@ -1290,6 +1320,25 @@ mod tests {
         // Both connections live in this one namespace, so the namespace cookie cannot tell them
         // apart and must never stand in for the socket cookie.
         let observer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        set_udp_option(&observer, libc::SOL_SOCKET, libc::SO_RCVBUF, 4096).unwrap();
+        let empty = udp_receive(&observer).unwrap();
+        assert_eq!(empty.memory_bytes, 0);
+        assert!(empty.buffer_bytes > 0);
+        observer
+            .send_to(b"data", observer.local_addr().unwrap())
+            .unwrap();
+        let queued = udp_receive(&observer).unwrap();
+        assert!(queued.memory_bytes >= 4);
+        assert_eq!(queued.drops, 0);
+        assert_eq!(queued.buffer_bytes, empty.buffer_bytes);
+        // 只填满本测试自己的回环套接字，核对计数来自内核且读取不会清零。
+        let addr = observer.local_addr().unwrap();
+        for _ in 0..32 {
+            observer.send_to(&[0; 1024], addr).unwrap();
+        }
+        let drops = udp_receive(&observer).unwrap().drops;
+        assert!(drops > 0);
+        assert_eq!(udp_receive(&observer).unwrap().drops, drops);
         check_socket_namespace_fd(&observer, second.as_fd()).unwrap();
         check_socket_namespace_fd(&observer, first.as_fd()).unwrap();
         // A descriptor that is not a socket is never accepted.

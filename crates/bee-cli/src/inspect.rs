@@ -1243,6 +1243,30 @@ fn write_text(
     )?;
     writeln!(out, "  native capability: {}", view.capability())?;
     writeln!(out, "  transport policy: {}", view.policy_line())?;
+    if let Some(sockets) = view.mesh.get("udp_sockets") {
+        const BAD: &str = "STATS_BAD_STATUS";
+        for socket in sockets.as_array().ok_or_else(|| invalid(BAD))? {
+            write!(
+                out,
+                "  udp socket={} local={} cookie={} scope=socket_lifetime",
+                number(socket, "socket", BAD)?,
+                socket["local"].as_str().unwrap_or("unknown"),
+                socket["cookie"].as_str().unwrap_or("unknown")
+            )?;
+            let receive = &socket["receive"];
+            if receive.is_null() {
+                writeln!(out, " receive=unavailable")?;
+            } else {
+                writeln!(
+                    out,
+                    " memory_bytes={} buffer_bytes={} socket_drops={}",
+                    number(receive, "memory_bytes", BAD)?,
+                    number(receive, "buffer_bytes", BAD)?,
+                    number(receive, "drops", BAD)?
+                )?;
+            }
+        }
+    }
     let Some(statistics) = snapshot.statistics() else {
         return Ok(());
     };
