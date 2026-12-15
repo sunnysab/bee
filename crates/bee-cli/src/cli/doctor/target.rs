@@ -65,8 +65,12 @@ impl Target {
             );
             Value::Null
         });
-        let ip = self.ip.to_string();
-        if status["node_ipv4"] == ip || status["node_ipv6"] == ip {
+        let (family, field) = if self.ip.is_ipv4() {
+            ("IPv4", "node_ipv4")
+        } else {
+            ("IPv6", "node_ipv6")
+        };
+        if status[field] == self.ip.to_string() {
             report.add(
                 "address",
                 Level::Ok,
@@ -77,6 +81,12 @@ impl Target {
                 "address",
                 Level::Warning,
                 "本机地址转发未就绪，请核对成员地址分配和治理状态",
+            );
+        } else if status["address_forwarding_ready"] == true && status[field].is_null() {
+            report.add(
+                "address",
+                Level::Warning,
+                format!("本机尚无可用的 {family} 业务地址。若从本机发起连接，请用 bee member status --json 查看 {field}。启动后等待地址确认，持续为空时核对地址池和成员分配"),
             );
         }
         self.peering(report, config, &status);

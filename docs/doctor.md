@@ -8,9 +8,12 @@ sudo -u bee bee doctor --config /etc/bee/member/member.toml --only ports
 sudo -u bee bee doctor --only dataplane
 sudo -u bee bee doctor --only connectivity
 sudo -u bee bee doctor --json
+sudo -u bee bee doctor --target 10.42.0.8 --tcp 443
 ```
 
 `--only` 接受 `version`、`config`、`ports`、`governance`、`connectivity`、`dataplane` 或 `firewall`。检查出现错误时退出码为 1，参数错误为 2，仅有警告时为 0。JSON 输出的 `schema` 为 `bee.doctor.v1`，`checks` 中每项包含 `name`、`status`（`ok`、`warning` 或 `error`）和 `detail`，顶层还包含 `errors` 和 `warnings` 数量。
+
+指定 `--target` 后按目标地址和端口检查本机状态，需同时指定 `--tcp PORT` 或 `--udp PORT`，如需指定 `--only`，只接受 `--only connectivity`。命令不会连接对端。详见[按目标地址和端口诊断](operations.md#按目标地址和端口诊断)。
 
 ## 检查范围
 
