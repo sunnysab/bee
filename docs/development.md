@@ -99,3 +99,21 @@ native 任务声明全部 Rust 源文件与 NDK 链接器为输入、复制后�
 - 受管 Guest 生命周期需要 Linux、可用的非特权 namespace、TUN、`unshare`、`nsenter`、`ip`、`ss` 和 Bee 二进制。
 
 测试身份、私有策略文件、抓包与临时输出不纳入源码；用可信短路径作为 `TMPDIR`，避免 Unix socket 路径过长。
+
+### Linux 成员集中重连
+
+[重连工具](../scripts/member-reconnect-lab.py)创建六个临时成员，每个成员使用独立的网络命名空间、TUN 和用户态数据面。成员 0 保持运行，成员 1 至 5 同时停止再启动，各自用一次 ICMP Echo 验证到成员 0 的往返。需要 Linux、可用的 `/dev/net/tun`、`sudo`、`util-linux`、`iproute2`、`iputils`、`uv` 和系统 Python 3。仅在可信工作树和自有实验环境执行。
+
+```bash
+set -euo pipefail
+cargo build --release --locked -p bee-cli
+py=$(uv run --offline --no-project --python /usr/bin/python python -c 'import sys; print(sys.executable)')
+sudo -n timeout -k 3s 90s unshare -nmpf --mount-proc --propagation private --kill-child bash -c '
+  set -euo pipefail
+  mount -t sysfs sysfs /sys
+  mount -t tmpfs -o size=200m,mode=0700 tmpfs /run
+  exec "$1" -I -B scripts/member-reconnect-lab.py --bee target/release/bee
+' bash "$py"
+```
+
+脚本在独立挂载的 `/run` 内生成临时身份。正常结束输出 `startup` 和 `reconnect` 两行 JSON。各成员的 `ready_ms`、`path_ms` 和 `reply_ms` 从当轮启动计时，分别表示首次观察到地址可转发、路径表非空、收到回包。路径记录可能来自之前的会话，以回包确认恢复。`echo_ms` 是发起 ping 到命令成功退出的时间。`peaks` 和 `final` 给出采样峰值及末次读数，包括常驻内存 KiB、文件描述符数和[成员资源用量](management-api.md#成员资源用量)。采样可能错过短时峰值。
