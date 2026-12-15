@@ -926,7 +926,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
     let origin = sites.lab.nodes[sender].id();
     let mut now = 7500;
     // A round only exists once the peer has a live relay.
-    let old_deadline = loop {
+    let (old_deadline, attempted) = loop {
         let node = &sites.lab.nodes[sender];
         let state = &node.enrollment.as_ref().unwrap().autonomy;
         assert!(
@@ -938,14 +938,19 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
             state.directory.attempted(&peer),
         );
         if let Some(round) = state.punch.rounds.get(&peer) {
-            break round.deadline;
+            break (round.deadline, state.directory.attempted(&peer).unwrap());
         }
         now += 25;
         sites.pump(now, now);
     };
-    // A warmup round need not have sent all three requests. Stop polling before either
-    // its Punch deadline or Directory's earliest possible reset (0 + 24000 + 2000).
-    let end = old_deadline.min(WINDOW + 2000) - 25;
+    // 中继就绪前目录可能已经用完首轮额度。按实际轮次计算退避，在两种期限前停止轮询。
+    let backoff = match attempted.round {
+        0 => 2000,
+        1 => 4000,
+        round => panic!("预热已耗用过多轮次: {round}"),
+    };
+    let reset = attempted.round_start.unwrap() + WINDOW + backoff;
+    let end = old_deadline.min(reset) - 25;
     if now > end {
         let node = &sites.lab.nodes[sender];
         let state = &node.enrollment.as_ref().unwrap().autonomy;
@@ -957,9 +962,8 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
         );
     }
     sites.pump(now + 25, end);
-    // Any Directory round already started by 7500 is now beyond its original backoff.
-    // No poll in this gap can consume its fresh credit or open another transaction.
-    let start = 7500 + WINDOW + 2000;
+    // 跳过退避期，避免轮询消耗新额度或提前开启下一次打洞。
+    let start = old_deadline.max(reset);
     let [body, receiver_body] = [sender, receiver].map(|index| {
         let node = &sites.lab.nodes[index];
         let state = &node.enrollment.as_ref().unwrap().autonomy;
