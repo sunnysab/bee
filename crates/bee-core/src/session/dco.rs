@@ -115,6 +115,54 @@ impl DirectEndpoint {
         neighbor: &NeighborSession,
         monotonic_secs: u64,
     ) -> Result<KernelKey> {
+        self.validate_endpoint(trust, next)?;
+        let now = unix_seconds()?;
+        let scope = SessionScope::Member(trust.network);
+        if data.counter.into_inner() != 0
+            || !data.replay.unused()
+            || std::sync::Arc::strong_count(&data.send) != 1
+            || std::sync::Arc::strong_count(&data.recv) != 1
+        {
+            return Err(Error::Invalid("DCO_SESSION_IN_USE"));
+        }
+        if data.aad.scope != scope || data.epoch != data.aad.epoch {
+            return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
+        }
+        let age = monotonic_secs
+            .checked_sub(data.born)
+            .ok_or(Error::Invalid("BAD_CLOCK"))?;
+        let expires = (now + REKEY_SECS.saturating_sub(age))
+            .min(data.authorization.expires(self.local, self.peer, now)?)
+            .min(self.neighbor_expires(scope, next, neighbor, now)?);
+        let lifetime = key_lifetime(expires, now)?;
+        let ipv6 = self.remote.is_ipv6();
+        let size = if ipv6 { 397 } else { 373 };
+        let mut record = Zeroizing::new(Vec::with_capacity(size));
+        self.append_hop(&mut record, scope, neighbor);
+        let (local, peer) = self
+            .ipv4
+            .unwrap_or((Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED));
+        record.extend(local.octets());
+        record.extend(peer.octets());
+        record.extend(data.aad.initiator);
+        record.extend(data.aad.responder);
+        record.extend(data.epoch);
+        record.extend([data.aad.send_direction, self.ttl]);
+        record.extend_from_slice(&data.recv[..]);
+        record.extend_from_slice(&data.send[..]);
+        record.extend(self.outbound.id);
+        record.extend(self.outbound.generation.to_be_bytes());
+        record.push(u8::from(data.fragmentation == Some(true)));
+        let (local, peer) = self
+            .ipv6
+            .unwrap_or((Ipv6Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED));
+        record.extend(local.octets());
+        record.extend(peer.octets());
+        debug_assert_eq!(record.len(), size);
+        KernelKey::install("endpoint", ipv6, &record, lifetime)
+    }
+
+    fn validate_endpoint(&self, trust: &Trust, next: NodeId) -> Result<()> {
         if !valid_outer(self.remote)
             || (self.ipv4.is_none() && self.ipv6.is_none())
             || self.ipv4.is_some_and(|(a, b)| {
@@ -138,59 +186,50 @@ impl DirectEndpoint {
         {
             return Err(Error::Invalid("DCO_BAD_ENDPOINT"));
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Error::Invalid("BAD_CLOCK"))?
-            .as_secs();
-        let scope = SessionScope::Member(trust.network);
         if !trust.member(&self.local)?.data || !trust.member(&self.peer)?.data {
             return Err(Error::Invalid("DATA_DENIED"));
         }
         if next != self.peer && (!trust.member(&next)?.relay || self.ttl < 2) {
             return Err(Error::Invalid("DCO_RELAY_DENIED"));
         }
-        if data.counter.into_inner() != 0
-            || !data.replay.unused()
-            || std::sync::Arc::strong_count(&data.send) != 1
-            || std::sync::Arc::strong_count(&data.recv) != 1
-        {
-            return Err(Error::Invalid("DCO_SESSION_IN_USE"));
-        }
-        if data.aad.scope != scope
-            || data.epoch != data.aad.epoch
-            || neighbor.send.scope() != scope
+        Ok(())
+    }
+
+    fn neighbor_expires(
+        &self,
+        scope: SessionScope,
+        next: NodeId,
+        neighbor: &NeighborSession,
+        now: u64,
+    ) -> Result<u64> {
+        if neighbor.send.scope() != scope
             || neighbor.receive.scope() != scope
             || neighbor.send.epoch() != neighbor.receive.epoch()
         {
             return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
         }
-        let age = monotonic_secs
-            .checked_sub(data.born)
-            .ok_or(Error::Invalid("BAD_CLOCK"))?;
-        let mut expires = now + REKEY_SECS.saturating_sub(age);
-        for (proof, from, to) in [
-            (Some(&data.authorization), self.local, self.peer),
-            (neighbor.send.authorization.as_ref(), self.local, next),
-            (neighbor.receive.authorization.as_ref(), next, self.local),
+        let mut expires = u64::MAX;
+        for (key, from, to) in [
+            (&neighbor.send, self.local, next),
+            (&neighbor.receive, next, self.local),
         ] {
-            let proof = proof.ok_or(Error::Invalid("HANDSHAKE_NOT_AUTHENTICATED"))?;
-            if (proof.from, proof.to) != (from, to) {
-                return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
-            }
-            if proof.start > now {
-                return Err(Error::Invalid("DCO_CERTIFICATE_TIME"));
-            }
-            expires = expires.min(proof.end);
+            let proof = key
+                .authorization
+                .as_ref()
+                .ok_or(Error::Invalid("HANDSHAKE_NOT_AUTHENTICATED"))?;
+            expires = expires.min(proof.expires(from, to, now)?);
         }
-        let lifetime = expires.saturating_sub(now).saturating_sub(1);
-        if lifetime == 0 {
-            return Err(Error::Invalid("DCO_CERTIFICATE_TIME"));
-        }
-        let ipv6 = self.remote.is_ipv6();
-        let size = if ipv6 { 397 } else { 373 };
-        let mut record = Zeroizing::new(Vec::with_capacity(size));
-        append_outer(&mut record, self.remote);
-        append_outer(&mut record, self.remote);
+        Ok(expires)
+    }
+
+    fn append_hop(
+        &self,
+        record: &mut Zeroizing<Vec<u8>>,
+        scope: SessionScope,
+        neighbor: &NeighborSession,
+    ) {
+        append_outer(record, self.remote);
+        append_outer(record, self.remote);
         record.extend(self.remote.port().to_be_bytes());
         record.extend(self.remote.port().to_be_bytes());
         record.extend(self.inbound.label.to_be_bytes());
@@ -201,30 +240,81 @@ impl DirectEndpoint {
         record.extend(self.inbound.generation.to_be_bytes());
         record.extend(neighbor.receive.epoch());
         record.extend(neighbor.send.epoch());
-        neighbor.receive.append_kernel_key(&mut record);
-        neighbor.send.append_kernel_key(&mut record);
-        let (local, peer) = self
-            .ipv4
-            .unwrap_or((Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED));
-        record.extend(local.octets());
-        record.extend(peer.octets());
-        record.extend(data.aad.initiator);
-        record.extend(data.aad.responder);
-        record.extend(data.epoch);
-        record.extend([data.aad.send_direction, self.ttl]);
-        record.extend_from_slice(&data.recv[..]);
-        record.extend_from_slice(&data.send[..]);
-        record.extend(self.outbound.id);
-        record.extend(self.outbound.generation.to_be_bytes());
-        record.push(u8::from(data.fragmentation == Some(true)));
-        let (local, peer) = self
-            .ipv6
-            .unwrap_or((Ipv6Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED));
-        record.extend(local.octets());
-        record.extend(peer.octets());
-        debug_assert_eq!(record.len(), size);
-        KernelKey::install("endpoint", ipv6, &record, lifetime)
+        neighbor.receive.append_kernel_key(record);
+        neighbor.send.append_kernel_key(record);
     }
+}
+
+impl Authorization {
+    fn expires(&self, from: NodeId, to: NodeId, now: u64) -> Result<u64> {
+        if (self.from, self.to) != (from, to) {
+            return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
+        }
+        if self.start > now {
+            return Err(Error::Invalid("DCO_CERTIFICATE_TIME"));
+        }
+        Ok(self.end)
+    }
+}
+
+fn unix_seconds() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Invalid("BAD_CLOCK"))?
+        .as_secs())
+}
+
+fn key_lifetime(expires: u64, now: u64) -> Result<u64> {
+    let lifetime = expires.saturating_sub(now).saturating_sub(1);
+    if lifetime == 0 {
+        return Err(Error::Invalid("DCO_CERTIFICATE_TIME"));
+    }
+    Ok(lifetime)
+}
+
+/// 为已安装的 DATA 会话授权完整路径集。调用方须继续持有原端点授权，
+/// 仅在内核确认替换后释放旧路径授权。
+pub fn authorize_paths(
+    trust: &Trust,
+    epoch: crate::EpochId,
+    paths: &[(&DirectEndpoint, crate::NodeId, &NeighborSession)],
+) -> Result<KernelKey> {
+    if !(1..=4).contains(&paths.len()) || epoch == [0; 16] {
+        return Err(Error::Invalid("DCO_BAD_ENDPOINT"));
+    }
+    let mut paths = paths.to_vec();
+    paths.sort_unstable_by_key(|(endpoint, _, _)| endpoint.inbound.label);
+    let base = paths[0].0;
+    let ipv6 = base.remote.is_ipv6();
+    let scope = SessionScope::Member(trust.network);
+    let now = unix_seconds()?;
+    let mut expires = now + REKEY_SECS;
+    let hop_size = if ipv6 { 190 } else { 166 };
+    let size = epoch.len() + paths.len() * (hop_size + 16 + 4 + 1);
+    let mut record = Zeroizing::new(Vec::with_capacity(size));
+    record.extend(epoch);
+    for (index, &(endpoint, next, neighbor)) in paths.iter().enumerate() {
+        if endpoint.local != base.local
+            || endpoint.peer != base.peer
+            || endpoint.ipv4 != base.ipv4
+            || endpoint.ipv6 != base.ipv6
+            || endpoint.remote.is_ipv6() != ipv6
+            || paths[..index].iter().any(|(other, _, _)| {
+                other.inbound.label == endpoint.inbound.label
+                    || other.outbound.id == endpoint.outbound.id
+            })
+        {
+            return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
+        }
+        endpoint.validate_endpoint(trust, next)?;
+        expires = expires.min(endpoint.neighbor_expires(scope, next, neighbor, now)?);
+        endpoint.append_hop(&mut record, scope, neighbor);
+        record.extend(endpoint.outbound.id);
+        record.extend(endpoint.outbound.generation.to_be_bytes());
+        record.push(endpoint.ttl);
+    }
+    debug_assert_eq!(record.len(), size);
+    KernelKey::install("paths", ipv6, &record, key_lifetime(expires, now)?)
 }
 
 impl KernelKey {

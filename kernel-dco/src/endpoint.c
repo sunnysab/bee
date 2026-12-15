@@ -2,8 +2,10 @@
 #include <crypto/chacha20poly1305.h>
 #include <crypto/utils.h>
 #include <linux/ip.h>
+#include <linux/key.h>
 #include <linux/mm.h>
 #include <linux/netdevice.h>
+#include <linux/refcount.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
@@ -24,6 +26,9 @@ extern bool bee_encode_header(u8 *out, u8 prefix, u8 ttl, u16 label, u64 counter
 extern bool bee_session_commit(u64 *highest, u64 *words, u64 counter);
 
 struct bee_endpoint {
+	refcount_t refs;
+	struct key *key;
+	spinlock_t replay_lock;
 	struct bee_endpoint_record session;
 	u8 tx_aad[2][BEE_AAD_LEN], rx_aad[2][BEE_AAD_LEN];
 	struct bee_reassembly reassembly;
@@ -44,7 +49,8 @@ static bool bee_inner_v6_valid(const struct in6_addr *address)
 	       !ipv6_addr_is_multicast(address) && !ipv6_addr_v4mapped(address);
 }
 
-struct bee_endpoint *bee_endpoint_create(const struct bee_endpoint_record *record, const u8 *scope)
+struct bee_endpoint *bee_endpoint_create(const struct bee_endpoint_record *record, const u8 *scope,
+					 struct key *key)
 {
 	struct bee_endpoint *endpoint;
 	struct in6_addr local6, remote6;
@@ -69,6 +75,9 @@ struct bee_endpoint *bee_endpoint_create(const struct bee_endpoint_record *recor
 	endpoint = kzalloc_obj(*endpoint);
 	if (!endpoint)
 		return ERR_PTR(-ENOMEM);
+	refcount_set(&endpoint->refs, 1);
+	endpoint->key = key;
+	spin_lock_init(&endpoint->replay_lock);
 	endpoint->session = *record;
 	endpoint->expires = jiffies + 3600 * HZ;
 	atomic64_set(&endpoint->next, 0);
@@ -85,9 +94,20 @@ struct bee_endpoint *bee_endpoint_create(const struct bee_endpoint_record *recor
 	return endpoint;
 }
 
-void bee_endpoint_free(struct bee_endpoint *endpoint)
+bool bee_endpoint_get(struct bee_endpoint *endpoint, const u8 *epoch)
 {
-	if (endpoint) {
+	if (memcmp(endpoint->session.epoch, epoch, sizeof(endpoint->session.epoch)))
+		return false;
+	refcount_inc(&endpoint->refs);
+	return true;
+}
+
+void bee_endpoint_put(struct bee_endpoint *endpoint, bool installed)
+{
+	if (endpoint && refcount_dec_and_test(&endpoint->refs)) {
+		if (installed)
+			key_revoke(endpoint->key);
+		key_put(endpoint->key);
 		bee_reassembly_destroy(&endpoint->reassembly);
 		kfree_sensitive(endpoint);
 	}
@@ -95,7 +115,7 @@ void bee_endpoint_free(struct bee_endpoint *endpoint)
 
 bool bee_endpoint_active(const struct bee_endpoint *endpoint)
 {
-	return time_before(jiffies, READ_ONCE(endpoint->expires));
+	return !key_validate(endpoint->key) && time_before(jiffies, READ_ONCE(endpoint->expires));
 }
 
 static __be16 bee_inner_ip(const struct bee_endpoint *endpoint, const struct sk_buff *skb,
@@ -128,7 +148,7 @@ bool bee_endpoint_conflicts(const struct bee_endpoint *a, const struct bee_endpo
 {
 	const struct bee_endpoint_record *x = &a->session, *y = &b->session;
 
-	return (x->remote && x->remote == y->remote) ||
+	return a->key == b->key || (x->remote && x->remote == y->remote) ||
 	       (a->ipv6 && b->ipv6 && !memcmp(x->remote6, y->remote6, 16)) ||
 	       !memcmp(x->epoch, y->epoch, 16) ||
 	       !crypto_memneq(x->rx, y->rx, 32) || !crypto_memneq(x->tx, y->tx, 32) ||
@@ -189,7 +209,12 @@ struct sk_buff *bee_endpoint_receive(struct bee_endpoint *endpoint, struct sk_bu
 
 bool bee_endpoint_commit(struct bee_endpoint *endpoint, u64 counter)
 {
-	return bee_session_commit(&endpoint->highest, endpoint->words, counter);
+	bool accepted;
+
+	spin_lock(&endpoint->replay_lock);
+	accepted = bee_session_commit(&endpoint->highest, endpoint->words, counter);
+	spin_unlock(&endpoint->replay_lock);
+	return accepted;
 }
 
 static bool bee_can_append_frag(struct sk_buff *skb)
@@ -257,7 +282,7 @@ static bool bee_reserve_counters(struct bee_endpoint *endpoint, unsigned int cou
 }
 
 static bool bee_seal_fragments(struct bee_endpoint *endpoint, const struct sk_buff *skb,
-			       u16 label, unsigned int chunk, struct sk_buff_head *frames)
+			       u16 label, u8 ttl, unsigned int chunk, struct sk_buff_head *frames)
 {
 	unsigned int count = DIV_ROUND_UP(skb->len, chunk);
 	unsigned int offset = 0, i;
@@ -286,8 +311,7 @@ static bool bee_seal_fragments(struct bee_endpoint *endpoint, const struct sk_bu
 		if (skb_copy_bits(skb, offset, skb_put(frame, len), len))
 			return false;
 		skb_put_zero(frame, BEE_TAIL);
-		if (!bee_encode_header(frame->data, BEE_FRAGMENT, endpoint->session.ttl,
-				       label, first + i) ||
+		if (!bee_encode_header(frame->data, BEE_FRAGMENT, ttl, label, first + i) ||
 		    !bee_crypt(endpoint, frame, first + i, true, true))
 			return false;
 		offset += len;
@@ -297,7 +321,7 @@ static bool bee_seal_fragments(struct bee_endpoint *endpoint, const struct sk_bu
 
 /* 成功时原包由帧队列接管或已拆分释放，失败时调用方释放原包及已生成的帧。 */
 bool bee_endpoint_seal(struct bee_endpoint *endpoint, struct sk_buff *skb, u16 label, u16 budget,
-		       struct sk_buff_head *frames)
+		       u8 ttl, struct sk_buff_head *frames)
 {
 	u64 counter;
 
@@ -306,7 +330,7 @@ bool bee_endpoint_seal(struct bee_endpoint *endpoint, struct sk_buff *skb, u16 l
 		return false;
 	/* 路径安装时已验证预算至少为 1200 字节。 */
 	if (skb->len + BEE_HEADER + BEE_TAIL > budget) {
-		if (!bee_seal_fragments(endpoint, skb, label,
+		if (!bee_seal_fragments(endpoint, skb, label, ttl,
 					budget - BEE_HEADER - BEE_TAIL - BEE_FRAGMENT_HEADER,
 					frames))
 			return false;
@@ -314,7 +338,7 @@ bool bee_endpoint_seal(struct bee_endpoint *endpoint, struct sk_buff *skb, u16 l
 		return true;
 	}
 	if (!bee_reserve_tags(skb, BEE_TAIL) || !bee_reserve_counters(endpoint, 1, &counter) ||
-	    !bee_encode_header(skb->data, BEE_DATA, endpoint->session.ttl, label, counter))
+	    !bee_encode_header(skb->data, BEE_DATA, ttl, label, counter))
 		return false;
 	skb->ip_summed = CHECKSUM_NONE;
 	if (!bee_crypt(endpoint, skb, counter, true, false))

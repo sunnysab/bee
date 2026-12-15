@@ -27,7 +27,7 @@ enum bee_binding_mode bee_dco_socket_state(bool *active, u32 *endpoints);
 int bee_dco_socket_set(u32 fd, u32 serial, u32 seconds, bool endpoint,
 		       const struct bee_window *windows, unsigned int count);
 void bee_dco_data_xmit(struct sk_buff *skb);
-int bee_dco_socket_control(int fd, u32 serial, u32 seconds, u32 replacement, bool add,
+int bee_dco_socket_control(int fd, u32 serial, u32 seconds, u32 replacement, u8 cmd,
 			   struct bee_release *release);
 void bee_dco_expire_offload(void);
 int bee_dco_udp_send(struct sk_buff *skb, const union nf_inet_addr *addr, __be16 port,

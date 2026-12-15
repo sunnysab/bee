@@ -15,7 +15,7 @@ pub(crate) struct Peer {
 
 struct Active {
     binding: Binding,
-    grant: Grant,
+    grants: Vec<Grant>,
     renew_at: u64,
     lease_until: u64,
 }
@@ -93,7 +93,7 @@ impl Node {
         self.kernel_endpoints.iter().filter_map(|runtime| {
             let active = runtime.active.as_ref()?;
             active.binding.key.as_ref()?;
-            Some((runtime.peer, active.grant.epoch))
+            Some((runtime.peer, active.grants[0].epoch))
         })
     }
 
@@ -111,8 +111,12 @@ impl Node {
             .iter_mut()
             .filter_map(|entry| entry.active.as_mut())
         {
-            let path = active.grant.endpoint.outbound.id;
-            if !self.path_runtime.paths.hops(path).is_some_and(&keep) {
+            if !active.grants.iter().all(|grant| {
+                self.path_runtime
+                    .paths
+                    .hops(grant.endpoint.outbound.id)
+                    .is_some_and(&keep)
+            }) {
                 active.binding.key = None;
             }
         }
@@ -144,7 +148,7 @@ impl Node {
             // 新视图必须覆盖已交给内核的整个剩余租期，不能等到下次续约才撤销。
             if let Some(active) = &mut self.kernel_endpoints[index].active
                 && !grant.is_some_and(|(grant, seconds)| {
-                    grant == active.grant
+                    grant == active.grants
                         && now < active.lease_until
                         && now.saturating_add(u64::from(seconds) * 1000) >= active.lease_until
                 })
@@ -190,17 +194,21 @@ impl Node {
         {
             return Err(error.into());
         }
-        let grant = runtime.active.take().expect("已绑定").grant;
+        let grant = runtime.active.take().expect("已绑定").grants;
         self.retire_endpoint(grant, wall, now);
         Ok(())
     }
 
-    fn retire_endpoint(&mut self, grant: Grant, wall: u64, now: u64) {
+    fn retire_endpoint(&mut self, grants: Vec<Grant>, wall: u64, now: u64) {
+        let grant = &grants[0];
         let peer = grant.endpoint.peer;
         if self.session_engine.preferred.get(&peer) == Some(&grant.epoch) {
             self.session_engine.preferred.remove(&peer);
         }
-        for path in [grant.endpoint.inbound.id, grant.endpoint.outbound.id] {
+        for path in grants
+            .iter()
+            .flat_map(|g| [g.endpoint.inbound.id, g.endpoint.outbound.id])
+        {
             self.path_runtime.source_paths.remove(&path);
             let effects = self.path_runtime.paths.retire_path(path, now / 1000);
             if let Err(error) = self.effects(effects, None, wall, now) {
@@ -209,7 +217,7 @@ impl Node {
         }
     }
 
-    fn endpoint_grant(&self, peer: NodeId, now: u64) -> Result<Option<(Grant, u32)>> {
+    fn endpoint_grant(&self, peer: NodeId, now: u64) -> Result<Option<(Vec<Grant>, u32)>> {
         let Some(epoch) = self.session_epoch(peer) else {
             return Ok(None);
         };
@@ -225,7 +233,12 @@ impl Node {
                 ..
             })
         );
-        let mut best = None;
+        let limit = if self.path_mode() == Some(bee_path::manager::ScheduleMode::FlowBalance) {
+            4
+        } else {
+            1
+        };
+        let mut candidates = Vec::new();
         let mut rejected = None;
         for &out in &runtime.source_paths {
             let Ok(route) = runtime.paths.route(out, now / 1000) else {
@@ -266,22 +279,47 @@ impl Node {
                     (input.path, out)
                 };
                 let rank = (prefer_relay && hops.len() == 2, hops.len(), pair);
-                if best.as_ref().is_some_and(|(current, _)| *current <= rank) {
-                    continue;
-                }
                 match self.authorize_pair(out, &route, label, input, now) {
-                    Ok(Some(grant)) => best = Some((rank, grant)),
+                    Ok(Some((grant, seconds))) => candidates.push((rank, grant, seconds)),
                     Ok(None) => {}
                     Err(error @ Error::Invalid(_)) => rejected = Some(error),
                     Err(error) => return Err(error),
                 }
             }
         }
-        match (best, rejected) {
-            (Some((_, grant)), _) => Ok(Some(grant)),
-            (None, Some(error)) => Err(error),
-            (None, None) => Ok(None),
+        // 双方使用相同的方向排序。同一跳序列只选一对，避免续租交叠时重复计权。
+        candidates.sort_unstable_by_key(|(rank, _, _)| *rank);
+        let mut grants: Vec<Grant> = Vec::new();
+        let mut lease = u32::MAX;
+        for (_, grant, seconds) in candidates {
+            if grants.iter().any(|g| g.next == grant.next) {
+                continue;
+            }
+            grants.push(grant);
+            lease = lease.min(seconds);
+            if grants.len() == limit {
+                break;
+            }
         }
+        if grants.is_empty() {
+            return rejected.map_or(Ok(None), Err);
+        }
+        Ok(Some((grants, lease)))
+    }
+
+    fn endpoint_path_key(&self, grants: &[Grant]) -> Result<bee_core::session::dco::KernelKey> {
+        let paths = grants
+            .iter()
+            .map(|grant| {
+                let neighbor = self
+                    .session_engine
+                    .hop_keys
+                    .get(&(grant.next, grant.hop))
+                    .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                Ok((&grant.endpoint, grant.next, neighbor))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        bee_core::session::dco::authorize_paths(&self.trust, grants[0].epoch, &paths)
     }
 
     fn authorize_pair(
@@ -421,7 +459,7 @@ impl Node {
 
     fn sync_endpoint(&mut self, index: usize, wall: u64, now: u64) -> Result<()> {
         let peer = self.kernel_endpoints[index].peer;
-        let (grant, seconds) = match self.endpoint_grant(peer, now) {
+        let (grants, seconds) = match self.endpoint_grant(peer, now) {
             Ok(Some(grant)) => grant,
             Ok(None) => return self.stop_endpoint(index, wall, now),
             Err(error @ Error::Invalid(_)) => {
@@ -432,11 +470,48 @@ impl Node {
             }
             Err(error) => return Err(error),
         };
-        if let Some(active) = &mut self.kernel_endpoints[index].active {
-            if active.binding.key.is_none() || active.grant != grant {
+        if let Some(active) = &self.kernel_endpoints[index].active {
+            let prior = &active.grants[0];
+            let next = &grants[0];
+            if active.binding.key.is_none()
+                || prior.epoch != next.epoch
+                || prior.endpoint.ipv4 != next.endpoint.ipv4
+                || prior.endpoint.ipv6 != next.endpoint.ipv6
+            {
                 return self.stop_endpoint(index, wall, now);
             }
+            if active.grants != grants {
+                let result = self.endpoint_path_key(&grants).and_then(|key| {
+                    self.kernel_endpoints[index]
+                        .active
+                        .as_mut()
+                        .expect("已绑定")
+                        .binding
+                        .replace_endpoint(key, seconds)
+                        .map_err(Into::into)
+                });
+                if let Err(error) = result {
+                    self.stop_endpoint(index, wall, now)?;
+                    if !is_local_install_error(&error) {
+                        return Err(error);
+                    }
+                    self.record_drop(error);
+                    return Ok(());
+                }
+                let active = self.kernel_endpoints[index]
+                    .active
+                    .as_mut()
+                    .expect("已绑定");
+                active.grants = grants;
+                active.renew_at = now.saturating_add(500);
+                active.lease_until = now.saturating_add(u64::from(seconds) * 1000);
+                return Ok(());
+            }
             if now >= active.renew_at {
+                let active = self.kernel_endpoints[index]
+                    .active
+                    .as_mut()
+                    .expect("已绑定");
                 if let Err(error) = active.binding.renew(seconds) {
                     if matches!(
                         error.raw_os_error(),
@@ -452,21 +527,35 @@ impl Node {
             }
             return Ok(());
         }
-        let binding = match self.install_endpoint(&grant, seconds, now) {
-            Ok(binding) => binding,
-            Err(error) => {
-                // 授权可能已消耗会话，任何失败都必须退役原路径。
-                self.retire_endpoint(grant, wall, now);
-                if !is_local_install_error(&error) {
-                    return Err(error);
+        let binding =
+            match self
+                .install_endpoint(&grants[0], seconds, now)
+                .and_then(|mut binding| {
+                    if grants.len() > 1 {
+                        let update = self.endpoint_path_key(&grants).and_then(|key| {
+                            binding.replace_endpoint(key, seconds).map_err(Into::into)
+                        });
+                        if let Err(error) = update {
+                            binding.clear()?;
+                            return Err(error);
+                        }
+                    }
+                    Ok(binding)
+                }) {
+                Ok(binding) => binding,
+                Err(error) => {
+                    // 授权可能已消耗会话，任何失败都必须退役原路径。
+                    self.retire_endpoint(grants, wall, now);
+                    if !is_local_install_error(&error) {
+                        return Err(error);
+                    }
+                    self.record_drop(error);
+                    return Ok(());
                 }
-                self.record_drop(error);
-                return Ok(());
-            }
-        };
+            };
         self.kernel_endpoints[index].active = Some(Active {
             binding,
-            grant,
+            grants,
             renew_at: now.saturating_add(500),
             lease_until: now.saturating_add(u64::from(seconds) * 1000),
         });
@@ -526,7 +615,7 @@ impl Node {
             if !peers.contains(&peer) {
                 result = result.and(self.stop_endpoint(index, wall, now));
                 if let Some(active) = self.kernel_endpoints.remove(index).active {
-                    self.retire_endpoint(active.grant, wall, now);
+                    self.retire_endpoint(active.grants, wall, now);
                 }
                 result = result.and(self.disconnect_mesh(peer, wall, now));
                 self.retire_peer_business(peer, wall, now);

@@ -20,6 +20,8 @@ const RELAY_REPLACE: u8 = 17;
 const RELAY_TAKE: u8 = 18;
 const RELAY_RELEASE: u8 = 19;
 const ENDPOINT_ADD: u8 = 20;
+const ENDPOINT_REPLACE: u8 = 21;
+const ENDPOINT_PATHS: u32 = 1 << 10;
 const WINDOWS: u16 = 42;
 const WINDOW_HANDOFF: u32 = 64;
 const OUTER_IPV6: u32 = 128;
@@ -119,6 +121,8 @@ pub struct Binding {
     family: u16,
     serial: u32,
     pub(crate) key: Option<KernelKey>,
+    // 首次更新后仍持有原始会话授权。换路不能刷新端到端密钥的有效期。
+    session_key: Option<KernelKey>,
 }
 
 pub(crate) fn compatible_neighbor(
@@ -163,6 +167,7 @@ impl Binding {
             family,
             serial,
             key: None,
+            session_key: None,
         };
         binding.control(command, Some(lease(seconds)?), None)?;
         Ok(binding)
@@ -173,7 +178,7 @@ impl Binding {
     }
 
     pub(crate) fn check_endpoint(ipv6: bool) -> io::Result<()> {
-        Self::resolve(Mode::Endpoint, 0, ipv6).map(|_| ())
+        Self::resolve(Mode::Endpoint, ENDPOINT_PATHS, ipv6).map(|_| ())
     }
 
     pub(crate) fn take_relay(
@@ -192,6 +197,7 @@ impl Binding {
             family,
             serial: key.serial(),
             key: Some(key),
+            session_key: None,
         };
         let result = request(
             family,
@@ -317,6 +323,7 @@ impl Binding {
             family: self.family,
             serial: key.serial(),
             key: Some(key),
+            session_key: None,
         };
         if let Err(error) = self.control(
             ENDPOINT_ADD,
@@ -327,6 +334,20 @@ impl Binding {
             return Err(error);
         }
         Ok(binding)
+    }
+
+    pub(crate) fn replace_endpoint(&mut self, key: KernelKey, seconds: u32) -> io::Result<()> {
+        self.control(
+            ENDPOINT_REPLACE,
+            Some(lease(seconds)?),
+            Some(key.serial().to_ne_bytes()),
+        )?;
+        self.serial = key.serial();
+        let previous = self.key.replace(key);
+        if self.session_key.is_none() {
+            self.session_key = previous;
+        }
+        Ok(())
     }
 
     pub(crate) fn replace(&mut self, key: KernelKey, seconds: u32) -> io::Result<()> {

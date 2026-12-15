@@ -32,7 +32,7 @@ static int bee_caps_get(struct sk_buff *skb, struct genl_info *info)
 				BEE_DCO_FEATURE_ENDPOINT | BEE_DCO_FEATURE_BOUND_CONTROL |
 				BEE_DCO_FEATURE_BIND_LEASE | BEE_DCO_FEATURE_RELAY_REPLACE |
 				BEE_DCO_FEATURE_RELAY_HANDOFF | BEE_DCO_FEATURE_ENDPOINT_IP |
-				BEE_DCO_FEATURE_MULTI_ENDPOINT |
+				BEE_DCO_FEATURE_MULTI_ENDPOINT | BEE_DCO_FEATURE_ENDPOINT_REPLACE |
 				(IS_ENABLED(CONFIG_IPV6) ? BEE_DCO_FEATURE_IPV6 : 0))) {
 		nlmsg_free(reply);
 		return -EMSGSIZE;
@@ -140,7 +140,8 @@ struct bee_window *bee_reserve_windows(struct bee_release *release, unsigned int
 static int bee_socket_control(struct sk_buff *skb, struct genl_info *info)
 {
 	struct bee_release release = { .info = info };
-	bool add = info->genlhdr->cmd == BEE_DCO_CMD_ENDPOINT_ADD;
+	u8 cmd = info->genlhdr->cmd;
+	bool endpoint = cmd == BEE_DCO_CMD_ENDPOINT_ADD || cmd == BEE_DCO_CMD_ENDPOINT_REPLACE;
 	bool exporting = info->genlhdr->cmd == BEE_DCO_CMD_RELAY_RELEASE;
 	struct nlattr *serial = info->attrs[BEE_DCO_A_KEY_SERIAL];
 	struct nlattr *fd = info->attrs[BEE_DCO_A_SOCKET_FD];
@@ -149,8 +150,8 @@ static int bee_socket_control(struct sk_buff *skb, struct genl_info *info)
 	int err;
 
 	if (!fd || nla_get_u32(fd) > INT_MAX || !serial || !nla_get_u32(serial) ||
-	    !!next != (add || info->genlhdr->cmd == BEE_DCO_CMD_RELAY_REPLACE) ||
-	    (add && genlmsg_len(info->genlhdr) != 4 * nla_total_size(sizeof(u32))) ||
+	    !!next != (endpoint || cmd == BEE_DCO_CMD_RELAY_REPLACE) ||
+	    (endpoint && genlmsg_len(info->genlhdr) != 4 * nla_total_size(sizeof(u32))) ||
 	    (next && (!nla_get_u32(next) || nla_get_u32(next) == nla_get_u32(serial))) ||
 	    info->attrs[BEE_DCO_A_WINDOWS] ||
 	    (exporting && !bee_handoff_args(info, NULL)) ||
@@ -158,7 +159,7 @@ static int bee_socket_control(struct sk_buff *skb, struct genl_info *info)
 		return -EINVAL;
 	err = bee_dco_socket_control(nla_get_u32(fd), nla_get_u32(serial),
 				     seconds ? nla_get_u32(seconds) : 0,
-				     next ? nla_get_u32(next) : 0, add,
+				     next ? nla_get_u32(next) : 0, cmd,
 				     exporting ? &release : NULL);
 	if (!exporting)
 		return err;
@@ -200,6 +201,8 @@ static const struct genl_small_ops bee_dco_ops[] = {
 	{ .cmd = BEE_DCO_CMD_RELAY_RELEASE, .doit = bee_socket_control,
 	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_RELAY_REPLACE, .doit = bee_socket_control,
+	  .flags = GENL_ADMIN_PERM },
+	{ .cmd = BEE_DCO_CMD_ENDPOINT_REPLACE, .doit = bee_socket_control,
 	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_ENDPOINT_ADD, .doit = bee_socket_control,
 	  .flags = GENL_ADMIN_PERM },

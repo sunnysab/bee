@@ -14,6 +14,7 @@ enum bee_dco_cmd {
 	BEE_DCO_CMD_RELAY_TAKE = 18,
 	BEE_DCO_CMD_RELAY_RELEASE = 19,
 	BEE_DCO_CMD_ENDPOINT_ADD = 20,
+	BEE_DCO_CMD_ENDPOINT_REPLACE = 21,
 };
 
 enum bee_dco_attr {
@@ -61,6 +62,7 @@ enum bee_dco_attr {
 #define BEE_DCO_FEATURE_IPV6 (1U << 7)
 #define BEE_DCO_FEATURE_ENDPOINT_IP (1U << 8)
 #define BEE_DCO_FEATURE_MULTI_ENDPOINT (1U << 9)
+#define BEE_DCO_FEATURE_ENDPOINT_REPLACE (1U << 10)
 
 extern struct genl_family bee_dco_family;
 

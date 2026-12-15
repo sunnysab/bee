@@ -2159,7 +2159,8 @@ impl Config {
                 || binds.len() != 1
                 || tcp.is_some()
                 || routing.is_some()
-                || path_mode != ScheduleMode::Failover
+                || (path_mode != ScheduleMode::Failover
+                    && !(kernel_endpoint && path_mode == ScheduleMode::FlowBalance))
                 || [
                     "connectivity",
                     "peering",

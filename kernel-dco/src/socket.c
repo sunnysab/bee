@@ -361,6 +361,19 @@ out:
 	mutex_unlock(&bee_socket_lock);
 }
 
+static bool bee_binding_conflicts(struct bee_offload *next, struct bee_offload *old)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(bindings); i++) {
+		struct bee_offload *entry = bee_bound(i);
+
+		if (entry && entry != old && bee_offload_conflicts(entry, next))
+			return true;
+	}
+	return false;
+}
+
 static int bee_add_endpoint(struct socket *sock, struct bee_offload *anchor, u32 serial, u32 seconds)
 {
 	struct bee_offload *next;
@@ -378,13 +391,9 @@ static int bee_add_endpoint(struct socket *sock, struct bee_offload *anchor, u32
 	next = bee_offload_create(serial, true, sock->sk->sk_family == AF_INET6, NULL, NULL, 0);
 	if (IS_ERR(next))
 		return PTR_ERR(next);
-	for (i = 0; i < ARRAY_SIZE(bindings); i++) {
-		struct bee_offload *entry = bee_bound(i);
-
-		if (entry && bee_offload_conflicts(entry, next)) {
-			err = -EEXIST;
-			goto fail;
-		}
+	if (bee_binding_conflicts(next, NULL)) {
+		err = -EEXIST;
+		goto fail;
 	}
 	if (!bee_offload_active(anchor)) {
 		err = -ETIME;
@@ -401,7 +410,7 @@ fail:
 	return err;
 }
 
-int bee_dco_socket_control(int fd, u32 serial, u32 seconds, u32 replacement, bool add,
+int bee_dco_socket_control(int fd, u32 serial, u32 seconds, u32 replacement, u8 cmd,
 			   struct bee_release *release)
 {
 	struct socket *sock, *expected;
@@ -422,12 +431,13 @@ int bee_dco_socket_control(int fd, u32 serial, u32 seconds, u32 replacement, boo
 		goto out;
 	}
 	offload = bee_bound(slot);
-	if ((add && bee_mode != BEE_ENDPOINT) ||
-	    ((release || (replacement && !add)) && bee_mode != BEE_RELAY))
+	if (((cmd == BEE_DCO_CMD_ENDPOINT_ADD || cmd == BEE_DCO_CMD_ENDPOINT_REPLACE) &&
+	     bee_mode != BEE_ENDPOINT) ||
+	    ((release || cmd == BEE_DCO_CMD_RELAY_REPLACE) && bee_mode != BEE_RELAY))
 		err = -EINVAL;
 	else if ((seconds || release) && (!offload || !bee_offload_active(offload)))
 		err = -ETIME;
-	else if (add)
+	else if (cmd == BEE_DCO_CMD_ENDPOINT_ADD)
 		err = bee_add_endpoint(sock, offload, replacement, seconds);
 	else if (release) {
 		struct bee_window *windows;
@@ -437,12 +447,17 @@ int bee_dco_socket_control(int fd, u32 serial, u32 seconds, u32 replacement, boo
 	} else if (replacement) {
 		struct bee_offload *next;
 
-		next = bee_offload_create(replacement, false, sock->sk->sk_family == AF_INET6,
+		next = bee_offload_create(replacement, bee_mode == BEE_ENDPOINT,
+					  sock->sk->sk_family == AF_INET6,
 					  offload, NULL, 0);
 
 		if (IS_ERR(next)) {
 			err = PTR_ERR(next);
-		} else if ((err = bee_offload_replace(offload, next, seconds))) {
+			goto out;
+		}
+		err = bee_mode == BEE_ENDPOINT && bee_binding_conflicts(next, offload) ?
+			-EEXIST : bee_offload_replace(offload, next, seconds);
+		if (err) {
 			bee_offload_free(next, false);
 		} else {
 			bindings[slot].serial = replacement;

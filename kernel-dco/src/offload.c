@@ -4,6 +4,7 @@
 #include <keys/user-type.h>
 #include <linux/bsearch.h>
 #include <linux/ip.h>
+#include <linux/jhash.h>
 #include <linux/key.h>
 #include <linux/netfilter.h>
 #include <linux/udp.h>
@@ -32,11 +33,17 @@ struct bee_hop_record {
 	u8 rx[32], tx[32];
 } __packed;
 
+#define BEE_MAX_PATHS 4
+
+struct bee_egress {
+	u8 path[16], generation[4], ttl;
+} __packed;
+
 struct bee_direction {
 	refcount_t refs;
 	union nf_inet_addr source, target;
 	struct bee_hop_path path;
-	u8 tx_path[16], tx_generation[4];
+	struct bee_egress egress;
 	struct hmac_sha256_key rx, tx;
 	spinlock_t lock;
 	u64 highest, words[32];
@@ -59,10 +66,10 @@ void bee_offload_free(struct bee_offload *offload, bool installed)
 		for (i = 0; i < offload->count; i++)
 			if (refcount_dec_and_test(&offload->directions[i]->refs))
 				kfree_sensitive(offload->directions[i]);
-		if (installed)
+		if (installed && offload->key)
 			key_revoke(offload->key);
 		key_put(offload->key);
-		bee_endpoint_free(offload->endpoint);
+		bee_endpoint_put(offload->endpoint, installed);
 		kfree_sensitive(offload);
 	}
 }
@@ -86,6 +93,7 @@ static_assert(sizeof(struct bee_hop_record) + 2 * sizeof(__be32) == 166);
 static_assert(sizeof(struct bee_hop_record) + 2 * sizeof(struct in6_addr) == 190);
 static_assert(166 + sizeof(struct bee_endpoint_record) == 373);
 static_assert(190 + sizeof(struct bee_endpoint_record) == 397);
+static_assert(sizeof(struct bee_egress) == 21);
 static_assert(sizeof(struct bee_window) == 266);
 
 unsigned int bee_offload_window_bytes(const struct bee_offload *offload)
@@ -107,12 +115,41 @@ void bee_offload_export(const struct bee_offload *offload, struct bee_window *wi
 	}
 }
 
+static bool bee_direction_conflicts(const struct bee_direction *x, const struct bee_direction *y)
+{
+	/* 出向标签由下一跳分配，只有发往同一地址和端口时才冲突。 */
+	return x->path.incoming == y->path.incoming ||
+	       (x->path.outgoing == y->path.outgoing && x->path.target_port == y->path.target_port &&
+		!memcmp(&x->target, &y->target, sizeof(x->target)));
+}
+
+static bool bee_path_valid(const struct bee_offload *offload, const struct bee_direction *direction)
+{
+	const struct bee_egress *egress = &direction->egress;
+	unsigned int i;
+
+	if (!egress->ttl || !memchr_inv(egress->path, 0, 16) ||
+	    !get_unaligned_be32(egress->generation))
+		return false;
+	for (i = 0; i < offload->count; i++) {
+		const struct bee_direction *other = offload->directions[i];
+
+		if (bee_direction_conflicts(direction, other) ||
+		    !memcmp(egress->path, other->egress.path, 16))
+			return false;
+	}
+	return true;
+}
+
 struct bee_offload *bee_offload_create(u32 serial, bool endpoint, bool ipv6,
 				       struct bee_offload *old,
 				       const struct bee_window *windows, unsigned int window_count)
 {
 	const unsigned int addr_len = ipv6 ? sizeof(struct in6_addr) : sizeof(__be32);
-	const unsigned int stride = 2 * addr_len + sizeof(struct bee_hop_record);
+	const bool paths = old && endpoint;
+	const unsigned int hop_len = 2 * addr_len + sizeof(struct bee_hop_record);
+	const unsigned int stride = hop_len + (paths ? sizeof(struct bee_egress) : 0);
+	const unsigned int offset = paths ? 16 : 0;
 	const char *prefix;
 	const struct user_key_payload *payload;
 	const struct bee_endpoint_record *session = NULL;
@@ -123,13 +160,15 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint, bool ipv6,
 	key_ref_t ref;
 	int err;
 
-	if (ipv6)
+	if (paths)
+		prefix = ipv6 ? "bee:paths6:" : "bee:paths:";
+	else if (ipv6)
 		prefix = endpoint ? "bee:endpoint6:" : old ? "bee:update6:" :
 			 windows ? "bee:take6:" : "bee:relay6:";
 	else
 		prefix = endpoint ? "bee:endpoint:" : old ? "bee:update:" :
 			 windows ? "bee:take:" : "bee:relay:";
-	if ((old && (old->endpoint || endpoint || old->ipv6 != ipv6)) ||
+	if ((old && (!!old->endpoint != endpoint || old->ipv6 != ipv6)) ||
 	    (windows && (old || endpoint)))
 		return ERR_PTR(-EINVAL);
 	ref = lookup_user_key(serial, 0, KEY_NEED_WRITE);
@@ -147,7 +186,13 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint, bool ipv6,
 	payload = user_key_payload_locked(key);
 	if (!payload || !payload->datalen)
 		goto fail;
-	if (endpoint) {
+	if (paths) {
+		if (payload->datalen <= offset || (payload->datalen - offset) % stride)
+			goto fail;
+		count = (payload->datalen - offset) / stride;
+		if (count > BEE_MAX_PATHS)
+			goto fail;
+	} else if (endpoint) {
 		if (payload->datalen != stride + sizeof(struct bee_endpoint_record))
 			goto fail;
 		session = (const void *)(payload->data + stride);
@@ -166,8 +211,13 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint, bool ipv6,
 	}
 	offload->ipv6 = ipv6;
 	offload->key = key;
+	if (paths) {
+		if (!bee_endpoint_get(old->endpoint, payload->data))
+			goto fail_table;
+		offload->endpoint = old->endpoint;
+	}
 	for (index = 0; index < count; index++) {
-		const u8 *entry = payload->data + index * stride;
+		const u8 *entry = payload->data + offset + index * stride;
 		const struct bee_hop_record *record = (const void *)(entry + 2 * addr_len);
 		const struct bee_hop_path *path = &record->path;
 		union nf_inet_addr source = {}, target = {};
@@ -186,18 +236,23 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint, bool ipv6,
 		    previous >= ntohs(path->incoming))
 			goto fail_table;
 		previous = ntohs(path->incoming);
-		if (endpoint) {
-			struct bee_endpoint *ep = bee_endpoint_create(session, path->scope);
+		if (paths && memcmp(path->scope, old->directions[0]->path.scope,
+				    sizeof(path->scope)))
+			goto fail_table;
+		if (session) {
+			struct bee_endpoint *ep = bee_endpoint_create(session, path->scope, key);
 
 			if (IS_ERR(ep)) {
 				err = PTR_ERR(ep);
 				goto fail_table;
 			}
+			/* 初始授权归会话所有，换表时只撤销独立的路径密钥。 */
 			offload->endpoint = ep;
+			offload->key = NULL;
 		}
 
 		/* 两张表在 RCU 宽限期内共用同一把锁和重放窗口。 */
-		if (old) {
+		if (old && !endpoint) {
 			direction = bee_find_label(old, previous);
 			if (direction) {
 				if (memcmp(&direction->source, &source, addr_len) ||
@@ -219,10 +274,23 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint, bool ipv6,
 			goto fail_table;
 		}
 		refcount_set(&direction->refs, 1);
-		offload->directions[offload->count++] = direction;
 		direction->source = source;
 		direction->target = target;
 		direction->path = *path;
+		if (paths) {
+			memcpy(&direction->egress, entry + hop_len, sizeof(direction->egress));
+			if (!bee_path_valid(offload, direction)) {
+				kfree_sensitive(direction);
+				goto fail_table;
+			}
+		} else {
+			memcpy(direction->egress.path, session ? session->tx_path : path->path, 16);
+			memcpy(direction->egress.generation,
+			       session ? session->tx_generation : path->generation, 4);
+			if (session)
+				direction->egress.ttl = session->ttl;
+		}
+		offload->directions[offload->count++] = direction;
 		if (windows) {
 			u64 highest = be64_to_cpu(windows[index].highest);
 			unsigned int j;
@@ -235,8 +303,6 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint, bool ipv6,
 					 BIT_ULL(highest % 64)))
 				goto fail_table;
 		}
-		memcpy(direction->tx_path, endpoint ? session->tx_path : direction->path.path, 16);
-		memcpy(direction->tx_generation, endpoint ? session->tx_generation : direction->path.generation, 4);
 		spin_lock_init(&direction->lock);
 		hmac_sha256_preparekey(&direction->rx, record->rx, 32);
 		hmac_sha256_preparekey(&direction->tx, record->tx, 32);
@@ -263,7 +329,7 @@ int bee_offload_replace(struct bee_offload *old, struct bee_offload *next, u32 s
 
 int bee_offload_start(struct bee_offload *offload, unsigned int slot, u32 seconds)
 {
-	if (key_validate(offload->key))
+	if (offload->endpoint ? !bee_endpoint_active(offload->endpoint) : key_validate(offload->key))
 		return -ETIME;
 	offload->slot = slot;
 	return bee_lease_set(slot, seconds, false);
@@ -271,19 +337,22 @@ int bee_offload_start(struct bee_offload *offload, unsigned int slot, u32 second
 
 bool bee_offload_active(const struct bee_offload *offload)
 {
-	return !bee_lease_expired(offload->slot) && !key_validate(offload->key) &&
+	return !bee_lease_expired(offload->slot) &&
+	       (!offload->key || !key_validate(offload->key)) &&
 	       (!offload->endpoint || bee_endpoint_active(offload->endpoint));
 }
 
 bool bee_offload_conflicts(const struct bee_offload *a, const struct bee_offload *b)
 {
-	const struct bee_direction *x = a->directions[0], *y = b->directions[0];
+	unsigned int i, j;
 
-	/* 出向标签由下一跳分配，只有发往同一地址和端口时才冲突。 */
-	return a->key == b->key || x->path.incoming == y->path.incoming ||
-	       (x->path.outgoing == y->path.outgoing && x->path.target_port == y->path.target_port &&
-		!memcmp(&x->target, &y->target, sizeof(x->target))) ||
-	       bee_endpoint_conflicts(a->endpoint, b->endpoint);
+	if ((a->key && a->key == b->key) || bee_endpoint_conflicts(a->endpoint, b->endpoint))
+		return true;
+	for (i = 0; i < a->count; i++)
+		for (j = 0; j < b->count; j++)
+			if (bee_direction_conflicts(a->directions[i], b->directions[j]))
+				return true;
+	return false;
 }
 
 static void bee_mac_init(struct hmac_sha256_ctx *ctx, const struct bee_direction *direction, bool send)
@@ -294,8 +363,9 @@ static void bee_mac_init(struct hmac_sha256_ctx *ctx, const struct bee_direction
 	hmac_sha256_init(ctx, send ? &direction->tx : &direction->rx);
 	hmac_sha256_update(ctx, domain, sizeof(domain));
 	hmac_sha256_update(ctx, path->scope, sizeof(path->scope));
-	hmac_sha256_update(ctx, send ? direction->tx_path : path->path, sizeof(path->path));
-	hmac_sha256_update(ctx, send ? direction->tx_generation : path->generation, sizeof(path->generation));
+	hmac_sha256_update(ctx, send ? direction->egress.path : path->path, sizeof(path->path));
+	hmac_sha256_update(ctx, send ? direction->egress.generation : path->generation,
+			   sizeof(path->generation));
 	hmac_sha256_update(ctx, send ? path->tx_epoch : path->rx_epoch, 16);
 }
 
@@ -328,16 +398,39 @@ static bool bee_hop_mac(const struct bee_direction *direction, struct sk_buff *s
 	return valid;
 }
 
+/* 以路径身份做最高随机权重选择，删除一条路径不会重排其余流。 */
+static const struct bee_direction *bee_flow_path(const struct bee_offload *offload,
+						 const struct sk_buff *skb)
+{
+	const struct bee_direction *best = offload->directions[0];
+	u32 flow, score = 0;
+	unsigned int i;
+
+	if (offload->count == 1)
+		return best;
+	flow = __skb_get_hash_symmetric(skb);
+	for (i = 0; i < offload->count; i++) {
+		const struct bee_direction *candidate = offload->directions[i];
+		u32 rank = jhash(candidate->egress.path, sizeof(candidate->egress.path), flow);
+
+		if (rank > score) {
+			score = rank;
+			best = candidate;
+		}
+	}
+	return best;
+}
+
 static void bee_endpoint_xmit(struct bee_offload *offload, struct sk_buff *skb)
 {
-	const struct bee_direction *direction = offload->directions[0];
+	const struct bee_direction *direction = bee_flow_path(offload, skb);
 	unsigned int len = skb->len;
 	struct sk_buff_head frames;
 
 	__skb_queue_head_init(&frames);
 	if (!bee_offload_active(offload) ||
 	    !bee_endpoint_seal(offload->endpoint, skb, ntohs(direction->path.outgoing),
-			       ntohs(direction->path.budget), &frames))
+			       ntohs(direction->path.budget), direction->egress.ttl, &frames))
 		goto fail;
 	while ((skb = __skb_dequeue(&frames))) {
 		if (!bee_hop_mac(direction, skb, true) || !bee_offload_active(offload))
