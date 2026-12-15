@@ -1,4 +1,4 @@
-import type { NodeStatus } from '../../api/types'
+import type { NodeStatus, PeeringMapping } from '../../api/types'
 import { formatBytes } from '../../lib/format'
 import { Empty, FactRow, Section, StatusText } from '../../shell/primitives'
 
@@ -52,6 +52,42 @@ function handshake(state: string) {
   }
 }
 
+function GatewaySelection({ mapping }: { mapping: PeeringMapping }) {
+  const { gateway_candidates, selected_gateway, selected_context } = mapping
+  if (!gateway_candidates) return null
+  return (
+    <>
+      {selected_gateway === null && selected_context === null ? (
+        <FactRow label="成员选择">
+          <StatusText tone="warning">未选中网关</StatusText>
+        </FactRow>
+      ) : (
+        <>
+          <FactRow label="已选网关" mono>{selected_gateway ?? '未报告'}</FactRow>
+          <FactRow label="已选上下文" mono>{selected_context ?? '未报告'}</FactRow>
+        </>
+      )}
+      <p className="py-2 text-sm text-[var(--muted-fg)]">
+        可达性公告和成员选择都不能证明业务已获授权。请按已选上下文核对两侧网关的会话和转发规则。
+      </p>
+      <ul className="flex flex-col gap-2">
+        {gateway_candidates.map(({ gateway, context, advertised }) => (
+          <li key={`${gateway}/${context}`} className="rounded-[var(--radius-group)] bg-[var(--hover)] px-3 py-2">
+            <div className="flex flex-wrap items-center gap-3 text-sm">
+              {gateway === selected_gateway && context === selected_context && (
+                <StatusText tone="honey">成员已选</StatusText>
+              )}
+              可达性公告 · {advertised == null ? '未报告' : advertised ? '有效' : '未见有效公告'}
+            </div>
+            <FactRow label="候选网关" mono>{gateway}</FactRow>
+            <FactRow label="候选上下文" mono>{context}</FactRow>
+          </li>
+        ))}
+      </ul>
+    </>
+  )
+}
+
 export function DataplaneTab({ node }: { node: NodeStatus }) {
   const { kernel_dataplane: kernel, peering } = node
   const mappings = peering?.mappings
@@ -93,11 +129,16 @@ export function DataplaneTab({ node }: { node: NodeStatus }) {
           const { role, traffic, last_rejection } = mapping
           return (
             <article key={mapping.context} className="border-t border-[var(--border)] py-2">
-              <FactRow label="跨网上下文" mono>{mapping.context ?? '—'}</FactRow>
+              <FactRow label={mapping.gateway_candidates ? '主网关上下文' : '跨网上下文'} mono>
+                {mapping.context ?? '—'}
+              </FactRow>
               <FactRow label="本机角色">
                 {role === 'gateway' ? '网关' : role === 'member' ? '普通成员' : role ?? '—'}
               </FactRow>
-              <FactRow label="本地网关" mono>{mapping.local_gateway ?? '—'}</FactRow>
+              <FactRow label={mapping.gateway_candidates ? '本地主网关' : '本地网关'} mono>
+                {mapping.local_gateway ?? '—'}
+              </FactRow>
+              <GatewaySelection mapping={mapping} />
               <FactRow label="网关握手">{handshake(mapping.handshake)}</FactRow>
               <FactRow label="最后拒绝" mono>
                 {last_rejection ? (

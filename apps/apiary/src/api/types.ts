@@ -93,9 +93,12 @@ interface KernelRole {
   active: boolean
 }
 
-interface PeeringMapping {
+export interface PeeringMapping {
   context: string
   local_gateway: string
+  gateway_candidates?: { gateway: string; context: string; advertised: boolean }[]
+  selected_gateway?: string | null
+  selected_context?: string | null
   role: string
   handshake: string
   last_rejection?: string | null

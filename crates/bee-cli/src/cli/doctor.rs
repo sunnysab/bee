@@ -459,6 +459,48 @@ fn dataplane(status: &Value) -> (Level, String) {
     }
 }
 
+fn gateway_selection(report: &mut Report, mapping: &Value, context: &str) {
+    let Some(candidates) = mapping["gateway_candidates"].as_array() else {
+        return;
+    };
+    let (level, selection) = match (
+        mapping.get("selected_gateway"),
+        mapping.get("selected_context"),
+    ) {
+        (Some(Value::String(gateway)), Some(Value::String(selected))) => (
+            Level::Ok,
+            format!("成员已选网关 {gateway}，已选上下文 {selected}"),
+        ),
+        (Some(Value::Null), Some(Value::Null)) => (
+            Level::Warning,
+            "成员未选中网关，请核对路径、成员权限和可达性公告".into(),
+        ),
+        _ => (Level::Warning, "成员未完整报告网关选择".into()),
+    };
+    let candidates = candidates
+        .iter()
+        .map(|candidate| {
+            let gateway = candidate["gateway"].as_str().unwrap_or("unknown");
+            let context = candidate["context"].as_str().unwrap_or("unknown");
+            let advertisement = match candidate["advertised"].as_bool() {
+                Some(true) => "有效",
+                Some(false) => "未见有效公告",
+                None => "未报告",
+            };
+            format!("网关 {gateway}，上下文 {context}，可达性公告 {advertisement}")
+        })
+        .collect::<Vec<_>>()
+        .join(" / ");
+    report.add(
+        "peering_gateway",
+        level,
+        format!(
+            "主网关上下文 {context}，{selection}。候选（{candidates}）。\
+             公告和成员选择不能证明业务已获授权，请按已选上下文核对两侧网关的会话和转发规则"
+        ),
+    );
+}
+
 fn inspect(options: &Options) -> Report {
     let mut report = Report::new();
     if selected(options, "version") {
@@ -621,6 +663,7 @@ fn inspect(options: &Options) -> Report {
                     .flatten()
                 {
                     let context = mapping["context"].as_str().unwrap_or("unknown");
+                    gateway_selection(&mut report, mapping, context);
                     let handshake = mapping["handshake"].as_str().unwrap_or("unknown");
                     match handshake {
                         "not_applicable" => continue,
