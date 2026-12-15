@@ -39,6 +39,7 @@ impl Node {
             .values()
             .filter(|fact| {
                 fact.expires_at > now
+                    && self.transports.udp_available(fact.socket)
                     && self
                         .transports
                         .sockets

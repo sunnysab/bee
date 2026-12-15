@@ -342,7 +342,8 @@ impl Node {
                 .get(observation.socket)?
                 .local_addr()
                 .ok()?;
-            if observation.validation_deadline_ms <= now
+            if !self.transports.udp_available(observation.socket)
+                || observation.validation_deadline_ms <= now
                 || local != SocketAddr::V4(observation.local)
                 || *observation.local.ip() != observation.binding.local_addr
                 || observation.binding.interface.is_empty()
@@ -380,7 +381,6 @@ impl Node {
     pub(crate) fn sync_mapping_publication(&mut self, now: u64) {
         let mapping = self.local_mapping_fingerprint(now);
         let reflections = self.bootstrap_observations(now);
-        let own = self.id();
         let Some(e) = self.enrollment.as_mut() else {
             return;
         };
@@ -388,6 +388,14 @@ impl Node {
         s.reflections.retain(|_, fact| reflections.contains(fact));
         if s.mapping != mapping || s.own_reflections != reflections {
             s.mapping = mapping;
+            self.invalidate_local_publication();
+        }
+    }
+
+    pub(crate) fn invalidate_local_publication(&mut self) {
+        let own = self.id();
+        if let Some(e) = self.enrollment.as_mut() {
+            let s = &mut e.autonomy;
             s.own_node = None;
             s.queue.retain(|f| f.key != Key::Node(own));
             s.request_refresh();
@@ -438,7 +446,10 @@ impl Node {
     }
 
     fn local_node_endpoints(&mut self, now: u64) -> Result<Vec<EndpointHint>> {
-        let mut endpoints = bound_endpoint_hints(self.addresses()?);
+        let mut endpoints =
+            bound_endpoint_hints(self.addresses()?.into_iter().enumerate().filter_map(
+                |(socket, address)| self.transports.udp_available(socket).then_some(address),
+            ));
         let observed = self
             .stun_observations(now)
             .into_iter()
@@ -2248,6 +2259,26 @@ pub(crate) mod tests {
         assert_eq!(after_expiry.len(), 3);
         assert_eq!(after_expiry[2].address, mapped[1]);
         assert_eq!(node.local_node_endpoints(30_001).unwrap().len(), 2);
+        #[cfg(target_os = "linux")]
+        {
+            let server = servers[1].local_addr().unwrap();
+            let tx = node.begin_stun(0, server, 30_002).unwrap();
+            node.stun_at(0, server, &binding_success(&tx, mapped[0]), 30_002)
+                .unwrap()
+                .unwrap();
+            assert_eq!(node.local_node_endpoints(30_002).unwrap(), expected[..3]);
+            let binds = [mapped[0], bound[1]];
+            assert!(
+                node.transports
+                    .refresh_udp_links(&Vec::new(), &binds, &[None, None])
+            );
+            assert_eq!(node.local_node_endpoints(30_003).unwrap(), expected[1..2]);
+            assert!(
+                node.transports
+                    .refresh_udp_links(&Vec::new(), &bound, &[None, None])
+            );
+            assert_eq!(node.local_node_endpoints(30_004).unwrap(), expected[..2]);
+        }
     }
 
     #[test]

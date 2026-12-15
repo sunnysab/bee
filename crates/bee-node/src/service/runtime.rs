@@ -1936,6 +1936,11 @@ async fn serve_config(
                 let links_changed = current.as_ref().is_ok_and(|interfaces| {
                     node.transports.refresh_udp_links(interfaces, &binds, &bind_interfaces)
                 });
+                if links_changed {
+                    node.invalidate_local_publication();
+                    #[cfg(feature = "connectivity-dht")]
+                    node.discovery_revoke_announcement();
+                }
                 if network_changes.as_mut().is_some_and(|watch| watch.poll(links_changed, wall, now)) {
                     node.transports.reset_path_mtu(now);
                     connectivity.network_changed(&mut node);

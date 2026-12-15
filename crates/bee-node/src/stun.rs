@@ -374,6 +374,9 @@ impl Node {
     ) -> Result<[u8; wire_stun::TRANSACTION_LEN]> {
         self.check_native()?;
         let local = self.validate_stun_target(socket, server)?;
+        if !self.transports.udp_available(socket) {
+            return Err(Error::Invalid("NO_SOCKET_FAMILY"));
+        }
         // A STUN server needs no membership, but it also never becomes a Neighbor, a route or a
         // Core Candidate: only these two bounded local tables remember it.
         // Expired transactions and replaced local addresses are reaped before the lookups, so a
@@ -547,7 +550,11 @@ impl Node {
         self.transports
             .sockets
             .iter()
-            .map(|socket| {
+            .enumerate()
+            .map(|(index, socket)| {
+                if !self.transports.udp_available(index) {
+                    return None;
+                }
                 socket
                     .local_addr()
                     .ok()

@@ -466,7 +466,9 @@ impl Config {
         }
         self.next_stun = now.saturating_add(20_000);
         for &(socket, server) in &self.stun {
-            if let Err(error) = node.begin_stun(socket, server, now) {
+            if node.transports.udp_available(socket)
+                && let Err(error) = node.begin_stun(socket, server, now)
+            {
                 node.record_drop(error);
             }
         }
