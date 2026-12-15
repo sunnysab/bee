@@ -128,6 +128,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hkdf",
  "hmac",
+ "libc",
  "sha2 0.11.1",
  "snow",
  "thiserror 2.0.21",

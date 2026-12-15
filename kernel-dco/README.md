@@ -18,7 +18,13 @@ modinfo ./bee_dco.ko
 
 ## Linux Rust 控制接口
 
-调用方提供已绑定的独占 IPv4 UDP socket 和下述专用密钥的序列号。控制请求同步等待内核回复，单次接收等待上限为 1 秒。成功绑定后，通过 `binding.socket()` 处理控制报文，只在授权仍然有效时续约。不要把这个 socket 同时交给用户态 DATA 处理器。
+调用方提供已绑定的独占 IPv4 UDP socket。控制请求同步等待内核回复，单次接收等待上限为 1 秒。成功绑定后，通过 `binding.socket()` 处理控制报文，只在授权仍然有效时续约。不要把这个 socket 同时交给用户态 DATA 处理器。
+
+直连成员可使用 `Binding::direct(socket, &trust, endpoint, data, neighbor, seconds)`。其中 `data` 和 `neighbor` 分别是已完成消息交换但未调用 `finish` 和 `finish_neighbor` 的 `bee_core::session::Handshake`。两次握手可以由不同端发起。此调用消耗两个握手，检查成员数据权限、网络、双方节点 ID、证书时间和路径字段。它使用 Linux 进程密钥环创建专用 `logon` 密钥，密钥有效期受双方证书和换钥期限限制。安装失败或绑定对象释放时请求撤销该密钥。运行环境须允许 `add_key` 和 `keyctl`。
+
+`endpoint` 的类型是 `bee_core::session::dco::DirectEndpoint`。调用方从已授权路径提供本端和对端节点 ID、内层 IPv4 地址对、已验证的远端 UDP 地址、入向和出向路径、帧预算及 TTL。该入口适用于同一成员兼任邻居与端到端对端的直连场景。结构检查不能证明路径授权；调用方仍须核对路径租约、端点归属和包策略，并在成员或路径撤销时立即解绑。需要动态包 ACL、重新绑定或分片协商时使用用户态后端。
+
+已由独立控制程序签发专用密钥时，使用序列号绑定：
 
 ```rust
 use bee_node::dco::{Binding, Mode};

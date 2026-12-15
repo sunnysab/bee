@@ -25,6 +25,9 @@ use std::sync::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "linux")]
+pub mod dco;
+
 pub const REKEY_PACKETS: u64 = 1 << 32;
 pub const REKEY_SECS: u64 = 3600;
 pub const WINDOW: u64 = 4096;

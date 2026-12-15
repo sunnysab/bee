@@ -1,3 +1,10 @@
+use bee_core::{
+    identity::Trust,
+    session::{
+        Handshake,
+        dco::{DirectEndpoint, EndpointKey},
+    },
+};
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_GENERIC};
 use std::{io, net::UdpSocket, os::fd::AsRawFd};
 
@@ -23,9 +30,24 @@ pub struct Binding {
     socket: UdpSocket,
     family: u16,
     serial: u32,
+    endpoint_key: Option<EndpointKey>,
 }
 
 impl Binding {
+    pub fn direct(
+        socket: UdpSocket,
+        trust: &Trust,
+        endpoint: DirectEndpoint,
+        data: Handshake,
+        neighbor: Handshake,
+        seconds: u32,
+    ) -> bee_core::Result<Self> {
+        let key = endpoint.authorize(trust, data, neighbor)?;
+        let mut binding = Self::attach(socket, Mode::Endpoint, key.serial(), seconds)?;
+        binding.endpoint_key = Some(key);
+        Ok(binding)
+    }
+
     pub fn attach(socket: UdpSocket, mode: Mode, serial: u32, seconds: u32) -> io::Result<Self> {
         if serial == 0 || !socket.local_addr()?.is_ipv4() {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -46,6 +68,7 @@ impl Binding {
             socket,
             family,
             serial,
+            endpoint_key: None,
         };
         binding.control(command, Some(lease(seconds)?))?;
         Ok(binding)

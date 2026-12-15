@@ -130,6 +130,11 @@ impl HopKey {
         self.epoch
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn append_kernel_key(&self, record: &mut Zeroizing<Vec<u8>>) {
+        record.extend_from_slice(&self.key[..]);
+    }
+
     fn frame_tag(&self, path: PathId, generation: u32, frame: &[u8]) -> Result<[u8; HOP_TAG_LEN]> {
         bee_wire::DataHeader::decode(frame)?;
         if frame.len() > u16::MAX as usize - HOP_TAG_LEN || path == [0; 16] || generation == 0 {
