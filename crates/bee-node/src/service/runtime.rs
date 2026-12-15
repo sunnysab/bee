@@ -1183,7 +1183,7 @@ async fn serve(
     }
     let mut cfg = member_config::Config::load(config_path, permit_path, mode)?;
     if cfg.kernel_relay {
-        crate::dco::Binding::resolve(crate::dco::Mode::Relay)?;
+        crate::dco::Binding::check_relay()?;
     }
     let host = match mode {
         Mode::Host => Some(super::host::load(cfg.host_config.as_deref())?),

@@ -2016,7 +2016,7 @@ impl Config {
                 || !ticket.claims.relay
                 || ticket.claims.data
                 || !matches!(binds.as_slice(), [SocketAddr::V4(_)])
-                || bootstraps.len() != 2
+                || bootstraps.len() < 2
                 || bootstraps
                     .iter()
                     .any(|(_, endpoints)| !matches!(endpoints.as_slice(), [SocketAddr::V4(_)]))

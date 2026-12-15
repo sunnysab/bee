@@ -15,11 +15,14 @@ const SOCKET_CLEAR: u8 = 11;
 const LEASE_SET: u8 = 12;
 const RELAY_SET: u8 = 15;
 const ENDPOINT_SET: u8 = 16;
+const RELAY_REPLACE: u8 = 17;
+const NEXT_SERIAL: u16 = 33;
 const SOCKET_FD: u16 = 21;
 const LEASE_SECONDS: u16 = 22;
 const KEY_SERIAL: u16 = 30;
 const BOUND_CONTROL: u32 = 8;
 const BIND_LEASE: u32 = 16;
+const TABLE_UPDATE: u32 = 32;
 
 pub enum Mode {
     Relay,
@@ -67,18 +70,22 @@ impl Binding {
         if serial == 0 || !socket.local_addr()?.is_ipv4() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let (family, command) = Self::resolve(mode)?;
+        let (family, command) = Self::resolve(mode, 0)?;
         let binding = Self {
             socket,
             family,
             serial,
             key: None,
         };
-        binding.control(command, Some(lease(seconds)?))?;
+        binding.control(command, Some(lease(seconds)?), None)?;
         Ok(binding)
     }
 
-    pub(crate) fn resolve(mode: Mode) -> io::Result<(u16, u8)> {
+    pub(crate) fn check_relay() -> io::Result<()> {
+        Self::resolve(Mode::Relay, TABLE_UPDATE).map(|_| ())
+    }
+
+    fn resolve(mode: Mode, extra: u32) -> io::Result<(u16, u8)> {
         let (command, required) = match mode {
             Mode::Relay => (RELAY_SET, BOUND_CONTROL | BIND_LEASE | 2),
             Mode::Endpoint => (ENDPOINT_SET, BOUND_CONTROL | BIND_LEASE | 4),
@@ -88,6 +95,7 @@ impl Binding {
             1,
         )?);
         let features = u32::from_ne_bytes(attribute(&request(family, CAPS_GET, &[], false)?, 1)?);
+        let required = required | extra;
         if features & required != required {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -99,7 +107,7 @@ impl Binding {
     }
 
     pub fn renew(&self, seconds: u32) -> io::Result<()> {
-        self.control(LEASE_SET, Some(lease(seconds)?))
+        self.control(LEASE_SET, Some(lease(seconds)?), None)
     }
 
     pub fn detach(self) -> io::Result<()> {
@@ -107,15 +115,34 @@ impl Binding {
     }
 
     pub(crate) fn clear(&self) -> io::Result<()> {
-        self.control(SOCKET_CLEAR, None)
+        self.control(SOCKET_CLEAR, None, None)
     }
 
-    fn control(&self, command: u8, seconds: Option<[u8; 4]>) -> io::Result<()> {
+    pub(crate) fn replace(&mut self, key: KernelKey, seconds: u32) -> io::Result<()> {
+        self.control(
+            RELAY_REPLACE,
+            Some(lease(seconds)?),
+            Some(key.serial().to_ne_bytes()),
+        )?;
+        self.serial = key.serial();
+        self.key = Some(key);
+        Ok(())
+    }
+
+    fn control(
+        &self,
+        command: u8,
+        seconds: Option<[u8; 4]>,
+        next: Option<[u8; 4]>,
+    ) -> io::Result<()> {
         let fd = self.socket.as_raw_fd().to_ne_bytes();
         let serial = self.serial.to_ne_bytes();
         let mut attrs = vec![(SOCKET_FD, fd.as_slice()), (KEY_SERIAL, serial.as_slice())];
         if let Some(seconds) = &seconds {
             attrs.push((LEASE_SECONDS, seconds));
+        }
+        if let Some(next) = &next {
+            attrs.push((NEXT_SERIAL, next.as_slice()));
         }
         request(self.family, command, &attrs, true)?;
         Ok(())

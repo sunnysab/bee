@@ -15,7 +15,7 @@ pub(super) struct Runtime {
 
 struct Active {
     binding: Binding,
-    routes: [Route; 2],
+    routes: Vec<Route>,
     renew_at: u64,
 }
 
@@ -34,18 +34,24 @@ struct Route {
 }
 
 impl Node {
-    pub fn bind_relay(
+    pub fn bind_relay<const N: usize>(
         identity: Identity,
         trust: Trust,
         local: SocketAddrV4,
-        peers: [(NodeId, SocketAddrV4); 2],
+        peers: [(NodeId, SocketAddrV4); N],
         backend: RelayBackend,
     ) -> Result<Self> {
-        if !trust.member(&identity.id())?.relay || peers[0].0 == peers[1].0 {
+        if !trust.member(&identity.id())?.relay || N < 2 {
             return Err(Error::Invalid("DCO_BAD_RELAY"));
+        }
+        if backend == RelayBackend::Kernel {
+            Binding::check_relay()?;
         }
         let mut node = Self::bind(identity, trust, &[local.into()])?;
         for (peer, address) in peers {
+            if node.transports.neighbors.contains_key(&peer) {
+                return Err(Error::Invalid("DCO_BAD_RELAY"));
+            }
             node.add_peer(peer, vec![address.into()])?;
         }
         node.relay = Some(Runtime {
@@ -81,7 +87,7 @@ impl Node {
         if self.enrollment.is_none()
             || self.access_gate.management_view.is_none()
             || self.native_io.native.is_some()
-            || self.transports.neighbors.len() != 2
+            || self.transports.neighbors.len() < 2
             || !self.transports.require_hop_auth
             || self.relay.is_some()
         {
@@ -108,6 +114,9 @@ impl Node {
         if relay.backend == backend {
             return Ok(());
         }
+        if backend == RelayBackend::Kernel {
+            Binding::check_relay()?;
+        }
         self.stop_kernel_relay(wall, now)?;
         let paths: Vec<_> = self.path_runtime.paths.path_ids().collect();
         self.retire_relay_paths(paths, wall, now);
@@ -130,8 +139,13 @@ impl Node {
         {
             active.binding.key = None;
             active.binding.clear()?;
-            let paths = active.routes.map(|route| route.path);
-            relay.active = None;
+            let paths = relay
+                .active
+                .take()
+                .expect("已绑定")
+                .routes
+                .into_iter()
+                .map(|route| route.path);
             self.retire_relay_paths(paths, wall, now);
         }
         Ok(())
@@ -154,7 +168,7 @@ impl Node {
         Ok((address, until))
     }
 
-    fn relay_deadline(&self, now: u64) -> Result<u64> {
+    fn relay_deadline(&self, now: u64, ingress: NodeId, next: NodeId) -> Result<u64> {
         let mut deadline = now.saturating_add(3000);
         if let Some(enrollment) = &self.enrollment {
             let view = self
@@ -165,7 +179,7 @@ impl Node {
                 .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
             let wall = view.wall_at(Some(now)).max(enrollment.wall);
             let local = self.id();
-            for member in self.transports.neighbors.keys().chain([&local]) {
+            for member in [&local, &ingress, &next] {
                 let remaining = enrollment.members.remaining(member, wall, now)?;
                 let grant = view
                     .state
@@ -187,18 +201,17 @@ impl Node {
         Ok(deadline)
     }
 
-    fn relay_routes(&self, now: u64) -> Result<Option<([Route; 2], u32)>> {
+    fn relay_routes(&self, now: u64) -> Result<Option<(Vec<Route>, u32)>> {
         let runtime = &self.path_runtime;
-        if self.transports.neighbors.len() != 2
+        if self.transports.neighbors.len() < 2
             || !runtime.policy.allow_relay
             || runtime.bind_stale
             || !self.trust.member(&self.id())?.relay
         {
             return Err(Error::Invalid("DCO_RELAY_DENIED"));
         }
-        let mut routes = [None; 2];
-        let mut deadline = self.relay_deadline(now)?;
-        let mut count = 0;
+        let mut routes = Vec::new();
+        let mut deadline = now.saturating_add(3000);
         for (label, binding) in runtime.paths.labels.bindings() {
             if binding.state != State::Active {
                 continue;
@@ -220,8 +233,7 @@ impl Node {
             let ingress = binding.ingress;
             let path = binding.path;
             let generation = binding.generation;
-            if count == 2
-                || binding.scope != SessionScope::Member(self.trust.network)
+            if binding.scope != SessionScope::Member(self.trust.network)
                 || runtime.paths.hops(path) != Some(&[ingress, self.id(), next][..])
                 || self.neighbor_epoch(ingress) != Some(receive_epoch)
                 || self.neighbor_epoch(next) != Some(send_epoch)
@@ -234,6 +246,7 @@ impl Node {
             let (source, source_until) = self.relay_address(ingress, now)?;
             let (target, target_until) = self.relay_address(next, now)?;
             deadline = deadline
+                .min(self.relay_deadline(now, ingress, next)?)
                 .min(binding.lease_until_ms())
                 .min(source_until)
                 .min(target_until);
@@ -244,7 +257,7 @@ impl Node {
                 None => {}
             }
             self.ready_forward_endpoint(next, now, usize::from(budget), Some(false))?;
-            routes[count] = Some(Route {
+            routes.push(Route {
                 label,
                 path,
                 generation,
@@ -256,16 +269,9 @@ impl Node {
                 target,
                 budget,
             });
-            count += 1;
-        }
-        let [Some(first), Some(second)] = routes else {
-            return Ok(None);
-        };
-        if first.ingress != second.next || second.ingress != first.next {
-            return Err(Error::Invalid("DCO_DIRECTION_MISMATCH"));
         }
         let seconds = (deadline.saturating_sub(now) / 1000) as u32;
-        Ok((seconds > 0).then_some(([first, second], seconds)))
+        Ok((!routes.is_empty() && seconds > 0).then_some((routes, seconds)))
     }
 
     pub(super) fn poll_kernel_relay(&mut self, wall: u64, now: u64) -> Result<()> {
@@ -281,16 +287,26 @@ impl Node {
             Err(error) => return Err(error),
         };
         if let Some(active) = self.relay.as_mut().and_then(|relay| relay.active.as_mut()) {
-            if active.binding.key.is_none() || active.routes != routes {
+            if active.binding.key.is_none() {
                 return self.stop_kernel_relay(wall, now);
             }
-            if now >= active.renew_at {
-                active.binding.renew(seconds)?;
-                active.renew_at = now.saturating_add(500);
+            if active.routes == routes {
+                if now >= active.renew_at {
+                    active.binding.renew(seconds)?;
+                    active.renew_at = now.saturating_add(500);
+                }
+                return Ok(());
             }
-            return Ok(());
+            for route in &routes {
+                if let Ok(index) = active
+                    .routes
+                    .binary_search_by_key(&route.label, |old| old.label)
+                    && active.routes[index] != *route
+                {
+                    return self.stop_kernel_relay(wall, now);
+                }
+            }
         }
-        let socket = self.transports.sockets[0].try_clone()?;
         let records = routes
             .iter()
             .map(|route| {
@@ -308,23 +324,51 @@ impl Node {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let key = self
-            .path_runtime
-            .paths
-            .labels
-            .transfer_relay(&records, now)?;
-        let binding = match Binding::install(socket, Mode::Relay, key, seconds) {
-            Ok(binding) => binding,
-            Err(error) => {
-                self.retire_relay_paths(routes.map(|route| route.path), wall, now);
-                return Err(error);
+        let relay = self.relay.as_mut().expect("专用中继");
+        let labels = &mut self.path_runtime.paths.labels;
+        let renew_at = now.saturating_add(500);
+        let error = if let Some(active) = &mut relay.active {
+            let key = labels.update_relay(&records, now)?;
+            match active.binding.replace(key, seconds) {
+                Ok(()) => {
+                    active.routes = routes;
+                    active.renew_at = renew_at;
+                    return Ok(());
+                }
+                Err(error) => Error::from(error),
+            }
+        } else {
+            let socket = self.transports.sockets[0].try_clone()?;
+            let key = labels.transfer_relay(&records, now)?;
+            match Binding::install(socket, Mode::Relay, key, seconds) {
+                Ok(binding) => {
+                    relay.active = Some(Active {
+                        binding,
+                        routes,
+                        renew_at,
+                    });
+                    return Ok(());
+                }
+                Err(error) => error,
             }
         };
-        self.relay.as_mut().expect("专用中继").active = Some(Active {
-            binding,
-            routes,
-            renew_at: now.saturating_add(500),
-        });
-        Ok(())
+        // 已移交的标签不能返回用户态。旧表路径由 poll 的错误处理统一撤销。
+        if let Some(active) = &mut relay.active {
+            active.binding.key = None;
+        }
+        let fresh = routes
+            .into_iter()
+            .filter(|route| {
+                relay.active.as_ref().is_none_or(|active| {
+                    active
+                        .routes
+                        .binary_search_by_key(&route.label, |old| old.label)
+                        .is_err()
+                })
+            })
+            .map(|route| route.path)
+            .collect::<Vec<_>>();
+        self.retire_relay_paths(fresh, wall, now);
+        Err(error)
     }
 }

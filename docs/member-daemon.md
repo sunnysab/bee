@@ -15,7 +15,7 @@
 | `alias` | 本机别名，缺省为 `bee` |
 | `bind`、`listen_port`、`family_preference`、`interfaces` | Mesh UDP 监听与接口策略；支持 `IP:PORT` 或 `IFACE:PORT`，详见[连通性](member-connectivity.md) |
 | `bootstraps` | 对端票据路径及其外层 endpoint，详见[双成员快速开始](two-member-quickstart.md) |
-| `kernel_relay` | Linux 专用双向中继的实验选项，布尔值，默认关闭。使用条件见[内核中继](#内核中继) |
+| `kernel_relay` | Linux 专用中继的实验选项，布尔值，默认关闭。使用条件见[内核中继](#内核中继) |
 | `control_socket` | 必填的本地控制 socket 绝对路径 |
 | `host_config` | 可选的宿主配置绝对路径；仅 host 模式加载 |
 | `[management]` | 必填的治理状态配置：`state_file`、`root`、`epoch`、`realm`；可选 `signer_file` 和 `initialize` |
@@ -48,13 +48,13 @@ bootstraps = [
 ]
 ```
 
-中继只接受一个 IPv4 监听地址、两个固定邻居和各自唯一的 IPv4 地址，路径模式使用默认的 `failover`。省略 `--policy`、`tcp`、`connectivity`、`routing` 和跨网配置。修改后端、邻居或发现配置需要重启。配置不兼容时返回 `DCO_INCOMPATIBLE_CONFIG`，内核能力不足时启动失败。
+中继只接受一个 IPv4 监听地址、2 至 4 个固定邻居，每个邻居使用唯一的 IPv4 地址和端口组合，路径模式使用默认的 `failover`。省略 `--policy`、`tcp`、`connectivity`、`routing` 和跨网配置。修改后端、邻居或发现配置需要重启。配置不兼容时返回 `DCO_INCOMPATIBLE_CONFIG`，内核能力不足时启动失败。
 
 ```sh
 bee member run --mode userspace /srv/bee/relay/member.toml
 ```
 
-在另一终端将 `SOCKET` 设置为配置中的 `control_socket`，执行 `bee member status --socket "$SOCKET"`。`kernel_relay.enabled` 表示已选择内核后端，`active` 表示运行时最近确认的绑定状态。两端需各自建立一条通过该中继的反向对应路径，等待期间控制报文正常处理，DATA 不转交用户态代发。
+在另一终端将 `SOCKET` 设置为配置中的 `control_socket`，执行 `bee member status --socket "$SOCKET"`。`kernel_relay.enabled` 表示已选择内核后端，`active` 表示运行时最近确认的绑定状态。单向路径激活后即可转发，反向通信需要另建路径。新增或释放路径时，其余路径保留已有重放窗口。等待授权期间控制报文正常处理，DATA 不转交用户态代发。
 
 验证时核对两端收到的 IP 包及 `/sys/class/net/bee0/statistics/tx_packets` 的增量。授权受成员票据、治理角色、地址和路径有效期共同限制。授权失效后旧路径停止转发，恢复通信需要重新建路。停止时执行 `bee member stop --socket "$SOCKET"`，等进程退出后再卸载模块。
 

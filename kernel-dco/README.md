@@ -2,7 +2,7 @@
 
 `bee_dco.ko` 是 Linux 树外实验模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 UDP socket 上中继 Bee DATA，或作为一个 IPv4 对端的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
 
-Linux 上的 `Node::bind_relay` 支持专用双向中继，`bee_node::dco::Binding` 提供显式控制接口。常规 `Node::bind` 和成员守护进程默认使用用户态后端。纯中继成员可通过 [`kernel_relay`](../docs/member-daemon.md#内核中继) 启用自动授权。模块限在自有隔离 QEMU 客体中使用。旧的 `BEED` 明文路径不提供认证，不能用于 VPN 通信。
+Linux 上的 `Node::bind_relay` 支持专用中继，`bee_node::dco::Binding` 提供显式控制接口。常规 `Node::bind` 和成员守护进程默认使用用户态后端。纯中继成员可通过 [`kernel_relay`](../docs/member-daemon.md#内核中继) 启用自动授权。模块限在自有隔离 QEMU 客体中使用。旧的 `BEED` 明文路径不提供认证，不能用于 VPN 通信。
 
 ## 编译
 
@@ -18,7 +18,7 @@ modinfo ./bee_dco.ko
 
 ## 节点自动授权
 
-在 Linux 客体加载模块后，使用具有网络管理权限的进程运行专用中继。进程需要能使用进程密钥环、`add_key` 和 `keyctl`。中继身份必须有中继权限，两端必须有数据权限。该入口使用静态成员信任表、单个 IPv4 UDP socket 和两个固定邻居，不接管动态入网、原生传输许可或需要逐包检查内层 ACL 的节点。
+在 Linux 客体加载模块后，使用具有网络管理权限的进程运行专用中继。进程需要能使用进程密钥环、`add_key` 和 `keyctl`。中继身份必须有中继权限，两端必须有数据权限。该入口使用静态成员信任表、单个 IPv4 UDP socket 和至少两个固定邻居，不接管动态入网、原生传输许可或需要逐包检查内层 ACL 的节点。
 
 ```rust
 use bee_core::{Result, identity::{Identity, Trust}, NodeId};
@@ -36,13 +36,13 @@ fn relay(
 ```
 
 1. 两端通过 `add_peer` 和 `set_route` 把对端的下一跳设为中继。三个节点持续调用 `poll(wall, now)`，其中 `wall` 是 Unix 秒，`now` 是单调递增的毫秒。通过 `probe_all` 和 `begin_neighbor` 验证相邻节点及 UDP 地址。
-2. 一端通过 `begin_session` 与另一端完成端到端握手。两端分别调用 `install` 安装经过中继的正向和反向路径。中继仅在两条路径都激活后安装内核授权；等待期间丢弃 DATA，控制报文仍交给用户态。
-3. 中继在 `poll` 中复查路径、标签、邻居身份、HopAuth 代次、地址及帧预算。仅从未接收过 DATA 的标签可交给内核。租约最多 3 秒，受两条路径和端点剩余有效期限制；运行时每 500 毫秒尝试续约，调用方应以更短间隔轮询。进程密钥的期限受安装时的路径有效期限制。过期后重新建路。
+2. 一端通过 `begin_session` 与另一端完成端到端握手。发送端调用 `install` 安装一条经过中继的路径。单向路径激活后即可转发。反向路径及其他邻居的路径可以独立增删。每条路径由发送端、本中继和接收端组成。等待授权期间丢弃 DATA，控制报文仍交给用户态。
+3. 中继在 `poll` 中复查路径、标签、邻居身份、HopAuth 代次、地址及帧预算。仅从未接收过 DATA 的标签可交给内核。租约最多 3 秒，受整张表中最早到期的路径和端点限制；运行时每 500 毫秒尝试续约，调用方应以更短间隔轮询。进程密钥的期限受安装时的路径有效期限制。过期后重新建路。
 4. `kernel_relay_active()` 表示节点最近确认的本地绑定状态。验证转发时，分别发送两个方向的 IP 包，核对接收端 `receive_ip()` 的内容以及 `bee0` 的发送增量。停止轮询超过租约时，内核应独立停止转发。
 
 调用 `set_relay_backend(RelayBackend::Userspace, wall, now)` 或 `set_relay_backend(RelayBackend::Kernel, wall, now)` 切换后端。旧路径会被撤销，两端需重新安装路径，切换期间可能丢包。切换保留端点的端到端计数器，不复制逐跳重放窗口。内核解绑失败时返回错误，后端选择保持不变。
 
-重新执行邻居握手时，节点在确认新 HopAuth 密钥前停用旧绑定。应用新的路径策略或邻居下线也会撤销内核路径。调用 `revoke_relay_peer(peer, wall, now)` 可撤销该中继进程中成员的信任并立即停止转发。进程重启时调用方需提供更新后的信任表。
+重新执行邻居握手时，节点在确认新 HopAuth 密钥前停用旧绑定。应用新的路径策略或邻居下线也会撤销整张表，其他邻居需要重新建路。调用 `revoke_relay_peer(peer, wall, now)` 可撤销该中继进程中成员的信任并立即停止转发。进程重启时调用方需提供更新后的信任表。
 
 ## Linux Rust 控制接口
 
@@ -67,7 +67,7 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 ## Bee DATA 中继
 
-使用 Generic Netlink family `bee_dco`，版本为 1。配置命令要求管理员权限。`CAPS_GET` 返回的 `FEATURES` 位掩码中，`0x02` 表示支持 `RELAY_SET`，`0x08` 表示续约和解绑会校验绑定身份，`0x10` 表示支持绑定时设置租约。中继和端点都要求 `0x08`、`0x10` 及对应的模式能力。缺少所需能力时保留用户态后端，禁止改用 `SOCKET_SET` 发送真实 DATA。
+使用 Generic Netlink family `bee_dco`，版本为 1。配置命令要求管理员权限。`CAPS_GET` 返回的 `FEATURES` 位掩码中，`0x02` 表示支持 `RELAY_SET`，`0x08` 表示续约和解绑会校验绑定身份，`0x10` 表示支持绑定时设置租约。自动授权的中继额外要求 `0x20`。中继和端点都要求 `0x08`、`0x10` 及对应的模式能力。缺少所需能力时保留用户态后端，禁止改用 `SOCKET_SET` 发送真实 DATA。
 
 1. 在客体中绑定专用 IPv4 UDP socket。控制程序只为已验证来源地址、路径、方向密钥和有效期的全新路径签发授权，租约不得超过授权剩余期限。
 2. 在调用进程可写且归其所有的密钥环中创建专用 `logon` 密钥，描述以 `bee:relay:` 开头。载荷是按入向标签严格递增排列的记录，每条 166 字节，无填充。双向中继分别安装两条记录。
