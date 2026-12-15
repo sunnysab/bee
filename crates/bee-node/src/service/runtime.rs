@@ -1,5 +1,6 @@
 //! 常驻成员运行时，在部署方指定的 namespace 中运行。
 mod network;
+mod transit;
 use super::{bridge::Bridge, member_config, *};
 #[cfg(test)]
 use crate::Limits;
@@ -1767,7 +1768,7 @@ async fn serve_config(
                 &spec.observations,
                 initial,
             )?;
-            links.push(crate::peering::DynamicLinkConfig {
+            let mut config = crate::peering::DynamicLinkConfig {
                 local_grant: spec.grant,
                 transit_grants: spec.transit_grants,
                 local_declaration: spec.renewal.as_ref().map(|(_, delegation, _)| {
@@ -1777,7 +1778,11 @@ async fn serve_config(
                 endpoints: spec.endpoints,
                 export_prefixes: spec.export_prefixes,
                 import_prefixes: spec.import_prefixes,
-            });
+            };
+            if let Err(error) = transit::restore(node, &service_dir, &mut config, initial) {
+                node.record_drop(error);
+            }
+            links.push(config);
             renewals.push((spec.renewal, spec.grant_file, spec.import_files));
         }
         for (context, (renewal, file, (declaration, observations, expectation))) in node.register_dynamic_links(links)?.into_iter().zip(renewals) {
@@ -1873,6 +1878,7 @@ async fn serve_config(
     let mut network_changes = (!node.transports.tcp_only && binds.iter().any(|a| !a.ip().is_loopback()))
         .then(network::Changes::listen);
     let watch_binds = host_mode || network_changes.is_some() || bind_interfaces.iter().any(Option::is_some);
+    let mut transit_writer = transit::Writer::default();
     let mut next_grant_refresh = 0;
     let mut next_rotation = 0;
     let mut stop = false;
@@ -1930,7 +1936,8 @@ async fn serve_config(
                     }
                 }
             }
-            if now >= next_grant_refresh && !grant_files.is_empty() {
+            if now >= next_grant_refresh {
+                transit_writer.flush(&mut node, &service_dir, false).await?;
                 next_grant_refresh = now.saturating_add(5_000);
                 for (context, file) in &grant_files {
                     if let Err(error) = refresh_grant_file(&mut node, *context, file, wall) {
@@ -2324,7 +2331,8 @@ async fn serve_config(
     drop(exposures);
     drop(proxies);
     proxy_cleanup = proxy_cleanup.and(retiring.reap(true).await);
-    let service_cleanup = node.shutdown_service().await;
+    let transit_cleanup = transit_writer.flush(&mut node, &service_dir, true).await;
+    let service_cleanup = node.shutdown_service().await.and(transit_cleanup);
     service_closed = true;
     if let Some((response, reply)) = deferred_response {
         let response = match &service_cleanup {

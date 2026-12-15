@@ -9,6 +9,7 @@ impl DynamicLink {
     pub(crate) fn publish_transit(&mut self, index: usize, grant: TransitGrant) {
         self.transit_grants[index] = grant;
         self.transit_pending.insert(index);
+        self.transit_dirty = true;
     }
 }
 
@@ -144,11 +145,87 @@ impl Node {
             scope.destination.addr(),
             wall,
         )?;
-        self.peering
-            .dynamic_links
-            .get_mut(&key)
-            .expect("active link")
-            .transit_grants[index] = grant;
+        if current != &grant {
+            let link = self
+                .peering
+                .dynamic_links
+                .get_mut(&key)
+                .expect("active link");
+            link.transit_grants[index] = grant;
+            link.transit_dirty = true;
+        }
         self.send_transit_frame(key, index, now)
+    }
+}
+
+impl Node {
+    pub(crate) fn restore_transit(
+        &self,
+        config: &mut super::DynamicLinkConfig,
+        grant: TransitGrant,
+        wall: u64,
+    ) -> Result<()> {
+        let Some(current) = config
+            .transit_grants
+            .iter_mut()
+            .find(|g| g.same_authorization(&grant))
+        else {
+            return Ok(());
+        };
+        if grant.expires <= wall
+            || grant.expires <= current.expires
+            || grant.not_before < current.not_before
+        {
+            return Ok(());
+        }
+        let id = self.dynamic_link_id(&config.local_grant, &config.trust)?;
+        let local = grant.node_id() == id.local_node;
+        let (declaration, audience, issuer, subject, ticket_revision) = if local {
+            (
+                config
+                    .local_declaration
+                    .as_deref()
+                    .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))?,
+                config.local_grant.audience,
+                id.local_root,
+                id.local_node,
+                config.local_grant.ticket_revision,
+            )
+        } else {
+            // 握手时再用对端实际出示的成员凭据核对票据修订号。
+            (
+                config.trust.declaration.as_ref(),
+                config.trust.expected.audience,
+                id.remote_root,
+                id.remote_node,
+                current.ticket_revision,
+            )
+        };
+        let scope = TransitScope::for_declaration(
+            declaration,
+            audience,
+            current.scope.source,
+            current.scope.destination,
+        )?;
+        let revision = if local {
+            scope.approved_revision(self.authorized_config()?).ok()
+        } else {
+            Some(current.revision)
+        };
+        grant.authorize(
+            &TransitExpectation {
+                scope,
+                issuer,
+                ticket_revision,
+                revision,
+            },
+            subject,
+            id.pair.bytes()[..16].try_into().expect("固定长度"),
+            scope.source.addr(),
+            scope.destination.addr(),
+            wall,
+        )?;
+        *current = grant;
+        Ok(())
     }
 }

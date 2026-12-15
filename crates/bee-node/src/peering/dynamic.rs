@@ -212,6 +212,8 @@ pub(crate) struct DynamicLink {
     pub(crate) local_grant: MemberGrant,
     pub(crate) transit_grants: Vec<bee_core::peering::transit::TransitGrant>,
     #[cfg(target_os = "linux")]
+    pub(crate) transit_dirty: bool,
+    #[cfg(target_os = "linux")]
     transit_pending: std::collections::BTreeSet<usize>,
     pub(super) local_declaration: Option<Arc<ExportDeclaration>>,
     #[cfg(target_os = "linux")]
@@ -421,7 +423,7 @@ impl Node {
         }
     }
 
-    fn dynamic_link_id(
+    pub(crate) fn dynamic_link_id(
         &self,
         grant: &MemberGrant,
         trust: &DynamicPeeringTrust,
@@ -513,6 +515,8 @@ impl Node {
                 renewal: None,
                 #[cfg(target_os = "linux")]
                 rotation: Default::default(),
+                #[cfg(target_os = "linux")]
+                transit_dirty: false,
                 #[cfg(target_os = "linux")]
                 transit_pending: Default::default(),
                 route: Some(PeeringRoute {
@@ -758,6 +762,8 @@ impl Node {
                 renewal: None,
                 #[cfg(target_os = "linux")]
                 rotation: Default::default(),
+                #[cfg(target_os = "linux")]
+                transit_dirty: false,
                 #[cfg(target_os = "linux")]
                 transit_pending: Default::default(),
                 route: None,
@@ -1138,6 +1144,14 @@ impl Node {
         #[cfg(target_os = "linux")]
         {
             let id = link.id;
+            // 重启可能发生在本地保存和对端确认之间。新会话重新同步本机许可。
+            if renewal.is_none() && link.renewal.is_some() {
+                for (index, grant) in link.transit_grants.iter().enumerate() {
+                    if grant.node_id() == id.local_node {
+                        link.transit_pending.insert(index);
+                    }
+                }
+            }
             crate::service::output::emit_level("info", || {
                 serde_json::json!({"event":"peering_handshake_established",
                     "context":crate::management_rpc::hex(&SessionScope::Dynamic(id).bytes()),
