@@ -1642,7 +1642,9 @@ fn bootstraps(
             }
             endpoints.push(address);
         }
-        if relay_limit.is_some() && !matches!(endpoints.as_slice(), [SocketAddr::V4(_)]) {
+        if relay_limit.is_some()
+            && !matches!(binds, [local] if crate::dco::compatible_neighbor(*local, &endpoints))
+        {
             return Err(bootstrap.error("DCO_INCOMPATIBLE_CONFIG"));
         }
         ticket.verify(network, roots, wall)?;
@@ -2048,10 +2050,10 @@ impl Config {
                             .iter()
                             .any(|(ticket, _)| !ticket.claims.data && !ticket.claims.relay)
                         || !packet_acl.is_empty()))
-                || !matches!(binds.as_slice(), [SocketAddr::V4(_)])
+                || binds.len() != 1
                 || bootstraps
                     .iter()
-                    .any(|(_, endpoints)| !matches!(endpoints.as_slice(), [SocketAddr::V4(_)]))
+                    .any(|(_, endpoints)| !crate::dco::compatible_neighbor(binds[0], endpoints))
                 || tcp.is_some()
                 || routing.is_some()
                 || path_mode != ScheduleMode::Failover

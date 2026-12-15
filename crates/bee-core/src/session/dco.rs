@@ -3,7 +3,7 @@ use crate::{Error, NodeId, PathId, Result, SessionScope, identity::Trust, random
 use std::{
     ffi::CString,
     io,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr},
     time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
@@ -48,7 +48,7 @@ pub struct DirectEndpoint {
     pub peer: NodeId,
     pub local_ip: Ipv4Addr,
     pub remote_ip: Ipv4Addr,
-    pub remote: SocketAddrV4,
+    pub remote: SocketAddr,
     pub inbound: Path,
     pub outbound: Path,
     pub budget: u16,
@@ -56,6 +56,27 @@ pub struct DirectEndpoint {
 }
 
 pub struct KernelKey(u32);
+
+/// 内核记录不携带 IPv6 接口索引和流标签。
+pub fn valid_outer(address: SocketAddr) -> bool {
+    crate::transport::is_unicast_target(address)
+        && match address {
+            SocketAddr::V4(_) => true,
+            SocketAddr::V6(v6) => {
+                v6.scope_id() == 0
+                    && v6.flowinfo() == 0
+                    && !v6.ip().is_unicast_link_local()
+                    && v6.ip().to_ipv4_mapped().is_none()
+            }
+        }
+}
+
+pub(crate) fn append_outer(record: &mut Vec<u8>, address: SocketAddr) {
+    match address {
+        SocketAddr::V4(v4) => record.extend(v4.ip().octets()),
+        SocketAddr::V6(v6) => record.extend(v6.ip().octets()),
+    }
+}
 
 impl KernelKey {
     pub fn serial(&self) -> u32 {
@@ -94,7 +115,7 @@ impl DirectEndpoint {
         neighbor: &NeighborSession,
         monotonic_secs: u64,
     ) -> Result<KernelKey> {
-        if !crate::transport::is_unicast_target(self.remote.into())
+        if !valid_outer(self.remote)
             || !crate::transport::is_unicast_ip(self.local_ip.into())
             || !crate::transport::is_unicast_ip(self.remote_ip.into())
             || self.local_ip == self.remote_ip
@@ -155,9 +176,11 @@ impl DirectEndpoint {
         if lifetime == 0 {
             return Err(Error::Invalid("DCO_CERTIFICATE_TIME"));
         }
-        let mut record = Zeroizing::new(Vec::with_capacity(340));
-        record.extend(self.remote.ip().octets());
-        record.extend(self.remote.ip().octets());
+        let ipv6 = self.remote.is_ipv6();
+        let size = if ipv6 { 364 } else { 340 };
+        let mut record = Zeroizing::new(Vec::with_capacity(size));
+        append_outer(&mut record, self.remote);
+        append_outer(&mut record, self.remote);
         record.extend(self.remote.port().to_be_bytes());
         record.extend(self.remote.port().to_be_bytes());
         record.extend(self.inbound.label.to_be_bytes());
@@ -180,15 +203,16 @@ impl DirectEndpoint {
         record.extend_from_slice(&data.send[..]);
         record.extend(self.outbound.id);
         record.extend(self.outbound.generation.to_be_bytes());
-        debug_assert_eq!(record.len(), 340);
-        KernelKey::install("endpoint", &record, lifetime)
+        debug_assert_eq!(record.len(), size);
+        KernelKey::install("endpoint", ipv6, &record, lifetime)
     }
 }
 
 impl KernelKey {
-    pub(crate) fn install(role: &str, record: &[u8], lifetime: u64) -> Result<Self> {
+    pub(crate) fn install(role: &str, ipv6: bool, record: &[u8], lifetime: u64) -> Result<Self> {
+        let suffix = if ipv6 { "6" } else { "" };
         let name = CString::new(format!(
-            "bee:{role}:{:032x}",
+            "bee:{role}{suffix}:{:032x}",
             u128::from_ne_bytes(random()?)
         ))
         .map_err(|_| Error::Invalid("DCO_KEY_NAME"))?;

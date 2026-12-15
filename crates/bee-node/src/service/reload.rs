@@ -188,7 +188,7 @@ impl Reload {
                     }
                     let enabled = value.as_bool().ok_or(BAD)?;
                     if enabled {
-                        crate::dco::Binding::check_relay()?;
+                        crate::dco::Binding::check_relay(node.transports.udp_local(0)?.is_ipv6())?;
                     }
                     relay_backend = Some(crate::dco::RelayBackend::from_kernel(enabled));
                     replace(document.as_table_mut(), "kernel_relay", value)?;

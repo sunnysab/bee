@@ -56,6 +56,7 @@ enum bee_dco_attr {
 #define BEE_DCO_FEATURE_BIND_LEASE (1U << 4)
 #define BEE_DCO_FEATURE_RELAY_REPLACE (1U << 5)
 #define BEE_DCO_FEATURE_RELAY_HANDOFF (1U << 6)
+#define BEE_DCO_FEATURE_IPV6 (1U << 7)
 
 extern struct genl_family bee_dco_family;
 

@@ -21,6 +21,7 @@ const RELAY_TAKE: u8 = 18;
 const RELAY_RELEASE: u8 = 19;
 const WINDOWS: u16 = 42;
 const WINDOW_HANDOFF: u32 = 64;
+const OUTER_IPV6: u32 = 128;
 const NEXT_SERIAL: u16 = 33;
 const SOCKET_FD: u16 = 21;
 const LEASE_SECONDS: u16 = 22;
@@ -57,6 +58,14 @@ pub struct Binding {
     pub(crate) key: Option<KernelKey>,
 }
 
+pub(crate) fn compatible_neighbor(
+    local: std::net::SocketAddr,
+    addresses: &[std::net::SocketAddr],
+) -> bool {
+    matches!(addresses, [peer] if local.is_ipv6() == peer.is_ipv6()
+        && bee_core::session::dco::valid_outer(*peer))
+}
+
 impl Binding {
     pub fn direct(
         socket: UdpSocket,
@@ -82,10 +91,10 @@ impl Binding {
     }
 
     pub fn attach(socket: UdpSocket, mode: Mode, serial: u32, seconds: u32) -> io::Result<Self> {
-        if serial == 0 || !socket.local_addr()?.is_ipv4() {
+        if serial == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let (family, command) = Self::resolve(mode, 0)?;
+        let (family, command) = Self::resolve(mode, 0, socket.local_addr()?.is_ipv6())?;
         let binding = Self {
             socket,
             family,
@@ -96,12 +105,12 @@ impl Binding {
         Ok(binding)
     }
 
-    pub(crate) fn check_relay() -> io::Result<()> {
-        Self::resolve(Mode::Relay, TABLE_UPDATE | WINDOW_HANDOFF).map(|_| ())
+    pub(crate) fn check_relay(ipv6: bool) -> io::Result<()> {
+        Self::resolve(Mode::Relay, TABLE_UPDATE | WINDOW_HANDOFF, ipv6).map(|_| ())
     }
 
-    pub(crate) fn check_endpoint() -> io::Result<()> {
-        Self::resolve(Mode::Endpoint, 0).map(|_| ())
+    pub(crate) fn check_endpoint(ipv6: bool) -> io::Result<()> {
+        Self::resolve(Mode::Endpoint, 0, ipv6).map(|_| ())
     }
 
     pub(crate) fn take_relay(
@@ -110,7 +119,11 @@ impl Binding {
         seconds: u32,
         windows: &[u8],
     ) -> io::Result<Self> {
-        let (family, _) = Self::resolve(Mode::Relay, WINDOW_HANDOFF | TABLE_UPDATE)?;
+        let (family, _) = Self::resolve(
+            Mode::Relay,
+            WINDOW_HANDOFF | TABLE_UPDATE,
+            socket.local_addr()?.is_ipv6(),
+        )?;
         let binding = Self {
             socket,
             family,
@@ -148,7 +161,7 @@ impl Binding {
         Ok(raw_attribute(&reply, WINDOWS)?.to_vec())
     }
 
-    fn resolve(mode: Mode, extra: u32) -> io::Result<(u16, u8)> {
+    fn resolve(mode: Mode, extra: u32, ipv6: bool) -> io::Result<(u16, u8)> {
         let (command, required) = match mode {
             Mode::Relay => (RELAY_SET, BOUND_CONTROL | BIND_LEASE | 2),
             Mode::Endpoint => (ENDPOINT_SET, BOUND_CONTROL | BIND_LEASE | 4),
@@ -158,7 +171,7 @@ impl Binding {
             1,
         )?);
         let features = u32::from_ne_bytes(attribute(&request(family, CAPS_GET, &[], false)?, 1)?);
-        let required = required | extra;
+        let required = required | extra | if ipv6 { OUTER_IPV6 } else { 0 };
         if features & required != required {
             return Err(io::ErrorKind::Unsupported.into());
         }

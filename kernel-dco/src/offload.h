@@ -12,7 +12,8 @@ struct bee_window {
 	__be64 highest, words[32];
 } __packed;
 
-struct bee_offload *bee_offload_create(u32 serial, bool endpoint, struct bee_offload *old,
+struct bee_offload *bee_offload_create(u32 serial, bool endpoint, bool ipv6,
+				       struct bee_offload *old,
 				       const struct bee_window *windows, unsigned int count);
 unsigned int bee_offload_window_bytes(const struct bee_offload *offload);
 void bee_offload_export(const struct bee_offload *offload, struct bee_window *windows);

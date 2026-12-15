@@ -316,12 +316,15 @@ impl Node {
     ) -> Result<()> {
         self.check_policy_activation(&policy, authority, &governed, wall, now)?;
         #[cfg(target_os = "linux")]
+        let kernel_ipv6 = (self.direct.is_some() || self.dedicated_relay())
+            && self.transports.udp_local(0)?.is_ipv6();
+        #[cfg(target_os = "linux")]
         if self.kernel_endpoint_path().is_some_and(|hops| {
             hops.iter().enumerate().skip(1).any(|(distance, peer)| {
                 !rule_allows(
                     candidate_rule(&policy, authority, &governed, *peer),
                     distance,
-                    false,
+                    kernel_ipv6,
                 )
             })
         }) {
@@ -339,7 +342,7 @@ impl Node {
                         || rule_allows(
                             candidate_rule(&policy, authority, &governed, *peer),
                             at.abs_diff(index),
-                            false,
+                            kernel_ipv6,
                         )
                 })
             })?;

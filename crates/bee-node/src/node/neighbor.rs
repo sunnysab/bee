@@ -73,7 +73,7 @@ impl Node {
         if self.direct.is_some()
             || (self.relay.is_some()
                 && (self.transports.neighbors.contains_key(&id)
-                    || !matches!(addresses.as_slice(), [SocketAddr::V4(_)])))
+                    || !crate::dco::compatible_neighbor(self.transports.udp_local(0)?, &addresses)))
         {
             return Err(Error::Invalid("DCO_BAD_NEIGHBOR"));
         }

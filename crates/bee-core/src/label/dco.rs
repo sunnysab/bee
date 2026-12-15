@@ -1,16 +1,17 @@
 use super::{Action, IngressMode, Labels, State};
+use crate::session::dco::{append_outer, valid_outer};
 use crate::{
     Error, PathId, Result,
     hop::{HopKey, IngressAuth},
     session::dco::KernelKey,
 };
-use std::{net::SocketAddrV4, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 use zeroize::Zeroizing;
 
 pub struct RelayRoute<'a> {
     pub label: u16,
-    pub source: SocketAddrV4,
-    pub target: SocketAddrV4,
+    pub source: SocketAddr,
+    pub target: SocketAddr,
     pub budget: u16,
     pub send: &'a HopKey,
 }
@@ -105,7 +106,9 @@ impl Labels {
         update: bool,
         mut windows: Option<&mut Vec<u8>>,
     ) -> Result<KernelKey> {
-        let mut record = Zeroizing::new(Vec::with_capacity(166 * routes.len()));
+        let ipv6 = routes.first().is_some_and(|route| route.source.is_ipv6());
+        let size = if ipv6 { 190 } else { 166 };
+        let mut record = Zeroizing::new(Vec::with_capacity(size * routes.len()));
         let mut prior = 0;
         let mut deadline = u64::MAX;
         for route in routes {
@@ -119,6 +122,9 @@ impl Labels {
                 return Err(Error::Invalid("DCO_NOT_RELAY"));
             };
             if route.label <= prior
+                || [route.source, route.target]
+                    .into_iter()
+                    .any(|addr| addr.is_ipv6() != ipv6 || !valid_outer(addr))
                 || binding.state != State::Active
                 || route.send.scope() != binding.scope
                 || route.send.epoch() != epoch
@@ -135,8 +141,8 @@ impl Labels {
             }
             prior = route.label;
             deadline = deadline.min(binding.lease_until_ms());
-            record.extend(route.source.ip().octets());
-            record.extend(route.target.ip().octets());
+            append_outer(&mut record, route.source);
+            append_outer(&mut record, route.target);
             record.extend(route.source.port().to_be_bytes());
             record.extend(route.target.port().to_be_bytes());
             record.extend(route.label.to_be_bytes());
@@ -175,7 +181,8 @@ impl Labels {
         } else {
             "relay"
         };
-        let key = KernelKey::install(role, &record, lifetime)?;
+        debug_assert_eq!(record.len(), size * routes.len());
+        let key = KernelKey::install(role, ipv6, &record, lifetime)?;
         for route in routes {
             self.slots[usize::from(route.label)]
                 .as_mut()

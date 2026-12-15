@@ -9,7 +9,7 @@ use bee_core::{
         dco::{RelayIngress, RelayRoute},
     },
 };
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 
 pub(super) struct Runtime {
     backend: RelayBackend,
@@ -31,8 +31,8 @@ struct Route {
     next: NodeId,
     receive_epoch: EpochId,
     send_epoch: EpochId,
-    source: SocketAddrV4,
-    target: SocketAddrV4,
+    source: SocketAddr,
+    target: SocketAddr,
     budget: u16,
 }
 
@@ -40,22 +40,24 @@ impl Node {
     pub fn bind_relay<const N: usize>(
         identity: Identity,
         trust: Trust,
-        local: SocketAddrV4,
-        peers: [(NodeId, SocketAddrV4); N],
+        local: SocketAddr,
+        peers: [(NodeId, SocketAddr); N],
         backend: RelayBackend,
     ) -> Result<Self> {
         if !trust.member(&identity.id())?.relay || N < 2 {
             return Err(Error::Invalid("DCO_BAD_RELAY"));
         }
         if backend == RelayBackend::Kernel {
-            Binding::check_relay()?;
+            Binding::check_relay(local.is_ipv6())?;
         }
-        let mut node = Self::bind(identity, trust, &[local.into()])?;
+        let mut node = Self::bind(identity, trust, &[local])?;
         for (peer, address) in peers {
-            if node.transports.neighbors.contains_key(&peer) {
+            if node.transports.neighbors.contains_key(&peer)
+                || !crate::dco::compatible_neighbor(local, &[address])
+            {
                 return Err(Error::Invalid("DCO_BAD_RELAY"));
             }
-            node.add_peer(peer, vec![address.into()])?;
+            node.add_peer(peer, vec![address])?;
         }
         node.relay = Some(Runtime {
             backend,
@@ -124,7 +126,7 @@ impl Node {
             return Ok(());
         }
         if backend == RelayBackend::Kernel {
-            Binding::check_relay()?;
+            Binding::check_relay(self.transports.udp_local(0)?.is_ipv6())?;
             self.sync_kernel_relay(wall, now, None)?;
         } else if self.kernel_relay_active() {
             if let Err(error) = self.sync_kernel_relay(wall, now, None) {
@@ -216,13 +218,12 @@ impl Node {
         Ok(())
     }
 
-    pub(super) fn kernel_address(&self, peer: NodeId, now: u64) -> Result<(SocketAddrV4, u64)> {
+    pub(super) fn kernel_address(&self, peer: NodeId, now: u64) -> Result<(SocketAddr, u64)> {
         let mut transports = self.ready_transports(peer, now);
         let (endpoint, until) = transports.next().ok_or(Error::Invalid("NEXT_HOP_DOWN"))?;
-        let SocketAddr::V4(address) = endpoint.address else {
-            return Err(Error::Invalid("DCO_IPV4_REQUIRED"));
-        };
+        let address = endpoint.address;
         if endpoint.tcp
+            || !crate::dco::compatible_neighbor(self.transports.udp_local(0)?, &[address])
             || endpoint.socket != 0
             || transports.next().is_some()
             || self.tuple_owner(endpoint.address) != Some(peer)
@@ -363,9 +364,9 @@ impl Node {
                 return Err(Error::Invalid("DCO_PATH_CHANGED"));
             }
             self.check_data_access(path, ingress, binding.action, now)?;
-            runtime.path_policy_family(path, Some(false), self.id())?;
             let (source, source_until) = self.kernel_address(ingress, now)?;
             let (target, target_until) = self.kernel_address(next, now)?;
+            runtime.path_policy_family(path, Some(target.is_ipv6()), self.id())?;
             deadline = deadline
                 .min(self.relay_deadline(now, hops)?)
                 .min(binding.lease_until_ms())
@@ -377,7 +378,7 @@ impl Node {
                 Some(bee_path::Capacity::Bytes(limit)) => budget = budget.min(limit),
                 None => {}
             }
-            self.ready_forward_endpoint(next, now, usize::from(budget), Some(false))?;
+            self.ready_forward_endpoint(next, now, usize::from(budget), Some(target.is_ipv6()))?;
             routes.push(Route {
                 label,
                 path,

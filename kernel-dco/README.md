@@ -1,6 +1,6 @@
 # Bee DCO 内核模块
 
-`bee_dco.ko` 是 Linux 树外实验模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 UDP socket 上中继 Bee DATA，或作为一个 IPv4 对端的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
+`bee_dco.ko` 是 Linux 树外实验模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 或 IPv6 UDP socket 上中继 Bee DATA，或作为一个 IPv4 对端的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
 
 Linux 上的 `Node::bind_relay` 支持专用中继，`bee_node::dco::Binding` 提供显式控制接口。常规 `Node::bind` 和成员守护进程默认使用用户态后端。纯中继成员可通过 [`kernel_relay`](../docs/member-daemon.md#内核中继) 启用自动授权。模块限在自有隔离 QEMU 客体中使用。模块仅处理已授权的 Bee DATA，其他 UDP 负载交给用户态。
 
@@ -18,18 +18,18 @@ modinfo ./bee_dco.ko
 
 ## 节点自动授权
 
-在 Linux 客体加载模块后，使用具有网络管理权限的进程运行专用中继。进程需要能使用进程密钥环、`add_key` 和 `keyctl`。中继身份必须有中继权限，两端必须有数据权限。该入口使用静态成员信任表、单个 IPv4 UDP socket 和至少两个初始邻居，可通过 `add_peer` 添加其他受信邻居，每个邻居使用一个独立的 IPv4 地址和端口组合。该入口不接管动态入网、原生传输许可或需要逐包检查内层 ACL 的节点。
+在 Linux 客体加载模块后，使用具有网络管理权限的进程运行专用中继。进程需要能使用进程密钥环、`add_key` 和 `keyctl`。中继身份必须有中继权限，两端必须有数据权限。该入口使用静态成员信任表、单个 IPv4 或 IPv6 UDP socket 和至少两个初始邻居，可通过 `add_peer` 添加其他受信邻居，每个邻居使用同一地址族内独立的地址和端口组合。该入口不接管动态入网、原生传输许可或需要逐包检查内层 ACL 的节点。
 
 ```rust
 use bee_core::{Result, identity::{Identity, Trust}, NodeId};
 use bee_node::{Node, dco::RelayBackend};
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 
 fn relay(
     local: Identity,
     trust: Trust,
-    bind: SocketAddrV4,
-    peers: [(NodeId, SocketAddrV4); 2],
+    bind: SocketAddr,
+    peers: [(NodeId, SocketAddr); 2],
 ) -> Result<Node> {
     Node::bind_relay(local, trust, bind, peers, RelayBackend::Kernel)
 }
@@ -46,7 +46,7 @@ fn relay(
 
 ## Linux Rust 控制接口
 
-调用方提供已绑定的独占 IPv4 UDP socket。控制请求同步等待内核回复，单次接收等待上限为 1 秒。成功绑定后，通过 `binding.socket()` 处理控制报文，只在授权仍然有效时续约。不要把这个 socket 同时交给用户态 DATA 处理器。
+调用方提供已绑定的独占 IPv4 或 IPv6 UDP socket。控制请求同步等待内核回复，单次接收等待上限为 1 秒。成功绑定后，通过 `binding.socket()` 处理控制报文，只在授权仍然有效时续约。不要把这个 socket 同时交给用户态 DATA 处理器。
 
 直连成员可使用 `Binding::direct(socket, &trust, endpoint, data, neighbor, seconds)`。其中 `data` 和 `neighbor` 分别是已完成消息交换但未调用 `finish` 和 `finish_neighbor` 的 `bee_core::session::Handshake`。两次握手可以由不同端发起。此调用消耗两个握手，检查成员数据权限、网络、双方节点 ID、证书时间和路径字段。它使用 Linux 进程密钥环创建专用 `logon` 密钥，密钥有效期受双方证书和换钥期限限制。安装失败或绑定对象释放时请求撤销该密钥。运行环境须允许 `add_key` 和 `keyctl`。
 
@@ -69,7 +69,7 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 使用 Generic Netlink family `bee_dco`，版本为 1。配置命令要求管理员权限。`CAPS_GET` 返回的 `FEATURES` 位掩码中，`0x02` 表示支持 `RELAY_SET`，`0x08` 表示续约和解绑会校验绑定身份，`0x10` 表示支持绑定时设置租约。自动授权的中继额外要求 `0x20` 和 `0x40`。中继和端点都要求 `0x08`、`0x10` 及对应的模式能力。缺少所需能力时，显式请求内核后端会返回错误。
 
-1. 在客体中绑定专用 IPv4 UDP socket。控制程序只为已验证来源地址、路径、方向密钥和有效期的全新路径签发授权，租约不得超过授权剩余期限。
+1. 在客体中绑定专用 IPv4 或 IPv6 UDP socket。控制程序只为已验证来源地址、路径、方向密钥和有效期的全新路径签发授权，租约不得超过授权剩余期限。
 2. 在调用进程可写且归其所有的密钥环中创建专用 `logon` 密钥，描述以 `bee:relay:` 开头。载荷是按入向标签严格递增排列的记录，每条 166 字节，无填充。双向中继分别安装两条记录。
 3. 发送 `RELAY_SET`（15），携带 `SOCKET_FD`（21）、`LEASE_SECONDS`（22）和 `KEY_SERIAL`（30），属性均为本机字节序 `u32`。命令一次性绑定整个表并启动租约，活动期间重复绑定返回 `EBUSY`。
 4. 加密绑定生效后，续约（`LEASE_SET`）和解绑（`SOCKET_CLEAR`，11）都必须携带原 socket 的 `SOCKET_FD` 和原授权的 `KEY_SERIAL`。只接受同一 socket 对象和序列号，旧绑定的请求返回 `ESTALE`。已过期或撤销的授权不能续约（`ETIME`），仍可显式解绑。
@@ -88,7 +88,9 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 用户态仅在收到并校验全部最终窗口后恢复处理。回复丢失或交接结果不明时，停止使用旧上下文，撤销授权并重新建路，禁止从旧窗口或空窗口继续转发。
 
-记录内整数均为网络字节序：
+能力位 `0x80` 表示支持外层 IPv6 UDP。单次绑定使用同一地址族，IPv6 必须指定无作用域编号的单播地址，不接受地址映射、链路本地地址和通配地址。IPv6 的授权前缀为 `bee:relay6:`、`bee:update6:`、`bee:take6:` 和 `bee:endpoint6:`。将以下 IPv4 格式开头的两个 4 字节外层地址各替换为 16 字节 IPv6 地址，其余字段偏移增加 24。中继记录为 190 字节，端点记录为 364 字节。窗口记录保持 266 字节。
+
+下表描述外层 IPv4，记录内整数均为网络字节序：
 
 | 偏移 | 字段 | 长度（字节） |
 | --- | --- | --- |
@@ -118,7 +120,7 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 只可安装从未收发数据的全新会话。内核从序号 0 开始分配，发送上限为 `2^32` 个序号，会话从安装起最多使用 3600 秒。安装程序必须保证同一方向的密钥只安装一次；模块无法识别用不同密钥环对象重复提交的同一密钥。解绑或过期后须重新协商，禁止切回持有旧密钥的用户态会话。
 
-端点只处理完整的 `0x11` DATA 帧。内层 IPv4 地址须与授权地址对一致，`bee0` 的 MTU 应不超过帧预算减 44 字节。接收端验证 HopAuth、AEAD 和内层地址后，在同一把锁下提交逐跳和端到端窗口。成员守护进程可通过 [`kernel_endpoint`](../docs/member-daemon.md#内核端点) 自动建立直连或经中继的授权。IPv6、Bee 分片重组、多对端和逐包过滤使用用户态后端。
+端点只处理完整的 `0x11` DATA 帧。内层 IPv4 地址须与授权地址对一致，`bee0` 的 MTU 应不超过帧预算减 44 字节。接收端验证 HopAuth、AEAD 和内层地址后，在同一把锁下提交逐跳和端到端窗口。成员守护进程可通过 [`kernel_endpoint`](../docs/member-daemon.md#内核端点) 自动建立直连或经中继的授权。内层 IPv6、Bee 分片重组、多对端和逐包过滤使用用户态后端。
 
 同一时间只能绑定初始网络命名空间中的一个 UDP socket。该 socket 必须尚未设置封装处理器或 `sk_user_data`。接管期间请勿修改 `UDP_ENCAP`、UDP GRO 和组播 loop 设置。卸载前显式解绑或等待最后一个外部文件引用释放后的自动解绑。
 
@@ -150,11 +152,12 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 ## QEMU 客体内验证
 
-以下命令仅验证模块加载与卸载，需要客体 root 权限、kmod 和 iproute2。`udp_tunnel` 编入内核时可省略 `modprobe`。验证真实中继需要按上述格式安装授权，使用匹配的 Bee 端点发送密文并核对解密结果。另可在加载模块后，从 `genl ctrl get name bee_dco` 输出中取出数字 ID 作为 `FAMILY_ID`，用 `python3 socket-test.py "$FAMILY_ID"` 验证旧命令拒绝、HopAuth 转发、控制分流、解绑和卸载。该脚本需要 Python 3、keyutils 和可写的用户密钥环，成功后模块已卸载。
+以下命令仅验证模块加载与卸载，需要客体 root 权限、kmod 和 iproute2。`udp_tunnel` 或 `ip6_udp_tunnel` 编入内核时可省略 `modprobe`。验证真实中继需要按上述格式安装授权，使用匹配的 Bee 端点发送密文并核对解密结果。另可在加载模块后，从 `genl ctrl get name bee_dco` 输出中取出数字 ID 作为 `FAMILY_ID`，用 `python3 socket-test.py "$FAMILY_ID"` 验证旧命令拒绝、HopAuth 转发、控制分流、解绑和卸载。该脚本需要 Python 3、keyutils 和可写的用户密钥环，成功后模块已卸载。
 
 ```sh
 cd kernel-dco
 modprobe udp_tunnel
+modprobe ip6_udp_tunnel  # 模块依赖 IPv6 隧道时加载
 insmod ./bee_dco.ko
 ip link show dev bee0
 genl ctrl get name bee_dco

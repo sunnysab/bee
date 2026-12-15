@@ -4,6 +4,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/net.h>
+#include <linux/netfilter.h>
 #include <linux/udp.h>
 #include <net/inet_sock.h>
 #include <net/net_namespace.h>
@@ -51,56 +52,109 @@ static int bee_offload_rcv(struct sock *sk, struct sk_buff *skb)
 	return result;
 }
 
-/* 接管 skb；udp_tunnel_xmit_skb 调用后由网络栈接管 skb 和路由。 */
-int bee_dco_udp_send(struct sk_buff *skb, __be32 addr, __be16 port)
+static int bee_prepare_udp(struct sk_buff *skb, struct dst_entry *dst, unsigned int ip_len)
 {
-	struct flowi4 fl = { .daddr = addr, .fl4_dport = port,
-			     .flowi4_proto = IPPROTO_UDP };
-	struct socket *sock;
+	int err;
+
+	if (dst->dev == bee_dev)
+		return -ELOOP;
+	err = skb_cow_head(skb, LL_RESERVED_SPACE(dst->dev) + dst->header_len +
+			   ip_len + sizeof(struct udphdr));
+	if (!err)
+		skb->dev = bee_dev;
+	return err;
+}
+
+static int bee_udp_send4(struct sock *sk, struct sk_buff *skb, __be32 addr, __be16 port)
+{
+	struct flowi4 fl = {
+		.daddr = addr, .saddr = inet_sk(sk)->inet_saddr,
+		.fl4_dport = port, .fl4_sport = inet_sk(sk)->inet_sport,
+		.flowi4_proto = IPPROTO_UDP,
+		.flowi4_oif = READ_ONCE(sk->sk_bound_dev_if),
+		.flowi4_mark = READ_ONCE(sk->sk_mark),
+	};
 	struct rtable *rt;
+	int err;
+
+	rt = ip_route_output_flow(sock_net(sk), &fl, sk);
+	if (IS_ERR(rt))
+		return PTR_ERR(rt);
+	err = bee_prepare_udp(skb, &rt->dst, sizeof(struct iphdr));
+	if (err) {
+		ip_rt_put(rt);
+		return err;
+	}
+	skb->ignore_df = 1;
+	udp_tunnel_xmit_skb(rt, sk, skb, fl.saddr, fl.daddr, 0,
+			    ip4_dst_hoplimit(&rt->dst), 0, fl.fl4_sport,
+			    fl.fl4_dport, false, false, 0);
+	return 0;
+}
+
+#if IS_ENABLED(CONFIG_IPV6)
+static int bee_udp_send6(struct sock *sk, struct sk_buff *skb,
+			 const struct in6_addr *addr, __be16 port)
+{
+	struct flowi6 fl = {
+		.daddr = *addr, .saddr = sk->sk_v6_rcv_saddr,
+		.fl6_dport = port, .fl6_sport = inet_sk(sk)->inet_sport,
+		.flowi6_proto = IPPROTO_UDP,
+		.flowi6_oif = READ_ONCE(sk->sk_bound_dev_if),
+		.flowi6_mark = READ_ONCE(sk->sk_mark),
+	};
+	struct dst_entry *dst;
+	int err;
+
+	if (!bee_valid_ipv6(&fl.saddr))
+		return -EADDRNOTAVAIL;
+	dst = ip6_dst_lookup_flow(sock_net(sk), sk, &fl, NULL);
+	if (IS_ERR(dst))
+		return PTR_ERR(dst);
+	err = bee_prepare_udp(skb, dst, sizeof(struct ipv6hdr));
+	if (err) {
+		dst_release(dst);
+		return err;
+	}
+	udp_tunnel6_xmit_skb(dst, sk, skb, bee_dev, &fl.saddr, &fl.daddr, 0,
+			     ip6_dst_hoplimit(dst), 0, fl.fl6_sport, fl.fl6_dport, false, 0);
+	return 0;
+}
+#endif
+
+/* 交给 UDP 隧道后，网络栈接管 skb 和路由。 */
+int bee_dco_udp_send(struct sk_buff *skb, const union nf_inet_addr *addr, __be16 port,
+		     bool ipv6)
+{
+	struct socket *sock;
 	struct sock *sk;
 	int err = -ENOTCONN;
 
 	rcu_read_lock_bh();
 	sock = rcu_dereference_bh(bee_socket);
 	if (!sock)
-		goto fail;
+		goto out;
 	sk = sock->sk;
-	if (READ_ONCE(udp_sk(sk)->encap_rcv) != bee_offload_rcv)
-		goto fail;
-	if (sk->sk_family != AF_INET || !inet_sk(sk)->inet_sport)
-		goto fail;
-	fl.saddr = inet_sk(sk)->inet_saddr;
-	fl.fl4_sport = inet_sk(sk)->inet_sport;
-	fl.flowi4_oif = sk->sk_bound_dev_if;
-	fl.flowi4_mark = sk->sk_mark;
-	rt = ip_route_output_flow(sock_net(sk), &fl, sk);
-	if (IS_ERR(rt)) {
-		err = PTR_ERR(rt);
-		goto fail;
+	if (READ_ONCE(udp_sk(sk)->encap_rcv) != bee_offload_rcv || !inet_sk(sk)->inet_sport)
+		goto out;
+	if (READ_ONCE(sk->sk_family) != (ipv6 ? AF_INET6 : AF_INET)) {
+		err = -EAFNOSUPPORT;
+		goto out;
 	}
-	if (rt->dst.dev == bee_dev) {
-		err = -ELOOP;
-		goto put_route;
+	if (!ipv6)
+		err = bee_udp_send4(sk, skb, addr->ip, port);
+#if IS_ENABLED(CONFIG_IPV6)
+	else
+		err = bee_udp_send6(sk, skb, &addr->in6, port);
+#endif
+out:
+	if (err) {
+		atomic64_inc(&bee_stats.tx_udp_errors);
+		kfree_skb(skb);
+	} else {
+		atomic64_inc(&bee_stats.tx_udp_sent);
 	}
-	err = skb_cow_head(skb, LL_RESERVED_SPACE(rt->dst.dev) +
-			   sizeof(struct iphdr) + sizeof(struct udphdr));
-	if (err)
-		goto put_route;
-	skb->dev = bee_dev;
-	skb->ignore_df = 1;
-	udp_tunnel_xmit_skb(rt, sk, skb, fl.saddr, fl.daddr, 0,
-			    ip4_dst_hoplimit(&rt->dst), 0, fl.fl4_sport,
-			    fl.fl4_dport, false, false, 0);
-	atomic64_inc(&bee_stats.tx_udp_sent);
 	rcu_read_unlock_bh();
-	return 0;
-put_route:
-	ip_rt_put(rt);
-fail:
-	atomic64_inc(&bee_stats.tx_udp_errors);
-	rcu_read_unlock_bh();
-	kfree_skb(skb);
 	return err;
 }
 
@@ -139,6 +193,7 @@ int bee_dco_socket_set(u32 fd, u32 serial, u32 seconds, bool endpoint,
 	struct bee_offload *offload;
 	struct socket *sock;
 	struct sock *sk;
+	bool ipv6;
 	int err = 0;
 
 	sock = sockfd_lookup(fd, &err);
@@ -155,18 +210,31 @@ int bee_dco_socket_set(u32 fd, u32 serial, u32 seconds, bool endpoint,
 		err = -EBUSY;
 		goto out_unlock;
 	}
-	if (sk->sk_family != AF_INET || !inet_sk(sk)->inet_sport) {
+	ipv6 = sk->sk_family == AF_INET6;
+	if (sk->sk_family != AF_INET && !(IS_ENABLED(CONFIG_IPV6) && ipv6)) {
+		err = -EAFNOSUPPORT;
+		goto out_unlock;
+	}
+#if IS_ENABLED(CONFIG_IPV6)
+	if (ipv6 && !bee_valid_ipv6(&sk->sk_v6_rcv_saddr)) {
+		err = -EADDRNOTAVAIL;
+		goto out_unlock;
+	}
+#endif
+	if (!inet_sk(sk)->inet_sport) {
 		err = -EINVAL;
 		goto out_unlock;
 	}
-	offload = bee_offload_create(serial, endpoint, NULL, windows, count);
+	offload = bee_offload_create(serial, endpoint, ipv6, NULL, windows, count);
 	if (IS_ERR(offload)) {
 		err = PTR_ERR(offload);
 		goto out_unlock;
 	}
 	lock_sock(sk);
 	up = udp_sk(sk);
-	if (rcu_access_pointer(sk->sk_user_data) || up->encap_type ||
+	if (sk->sk_family != (ipv6 ? AF_INET6 : AF_INET)) {
+		err = -EAFNOSUPPORT;
+	} else if (rcu_access_pointer(sk->sk_user_data) || up->encap_type ||
 	    up->encap_rcv || up->encap_destroy || up->encap_err_rcv ||
 	    up->encap_err_lookup || up->gro_receive || up->gro_complete) {
 		err = -EBUSY;
@@ -274,7 +342,10 @@ int bee_dco_socket_control(int fd, u32 serial, u32 seconds, u32 replacement,
 		windows = bee_reserve_windows(release, bee_offload_window_bytes(offload));
 		err = IS_ERR(windows) ? PTR_ERR(windows) : bee_socket_detach(sock, windows);
 	} else if (replacement) {
-		struct bee_offload *next = bee_offload_create(replacement, false, offload, NULL, 0);
+		struct bee_offload *next;
+
+		next = bee_offload_create(replacement, false, sock->sk->sk_family == AF_INET6,
+					  offload, NULL, 0);
 
 		if (IS_ERR(next)) {
 			err = PTR_ERR(next);

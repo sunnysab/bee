@@ -140,9 +140,9 @@ impl Node {
             return Ok(None);
         };
         self.check_data_access(input.path, route.next, input.action, now)?;
-        runtime.path_policy_family(input.path, Some(false), local)?;
-        runtime.path_policy_family(out, Some(false), local)?;
         let (remote, until) = self.kernel_address(route.next, now)?;
+        runtime.path_policy_family(input.path, Some(remote.is_ipv6()), local)?;
+        runtime.path_policy_family(out, Some(remote.is_ipv6()), local)?;
         let mut budget = route.frame_budget.min(
             runtime
                 .paths
@@ -155,7 +155,7 @@ impl Node {
                 None => {}
             }
         }
-        self.ready_forward_endpoint(route.next, now, usize::from(budget), Some(false))?;
+        self.ready_forward_endpoint(route.next, now, usize::from(budget), Some(remote.is_ipv6()))?;
         let view = self
             .access_gate
             .management_view

@@ -1183,10 +1183,10 @@ async fn serve(
     }
     let mut cfg = member_config::Config::load(config_path, permit_path, mode)?;
     if cfg.relay_backend == Some(crate::dco::RelayBackend::Kernel) {
-        crate::dco::Binding::check_relay()?;
+        crate::dco::Binding::check_relay(cfg.binds[0].is_ipv6())?;
     }
     if cfg.kernel_endpoint {
-        crate::dco::Binding::check_endpoint()?;
+        crate::dco::Binding::check_endpoint(cfg.binds[0].is_ipv6())?;
     }
     let host = match mode {
         Mode::Host => Some(super::host::load(cfg.host_config.as_deref())?),
