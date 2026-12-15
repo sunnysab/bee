@@ -20,6 +20,7 @@ pub(super) struct Runtime {
 struct Active {
     binding: Binding,
     routes: Vec<Route>,
+    key_deadline_ms: u64,
     renew_at: u64,
 }
 
@@ -319,7 +320,7 @@ impl Node {
         now: u64,
         retained: Option<&[u16]>,
         routes: &mut Vec<Route>,
-    ) -> Result<Option<u32>> {
+    ) -> Result<Option<(u32, u64)>> {
         let runtime = &self.path_runtime;
         if self.transports.neighbors.len() < 2
             || !runtime.policy.allow_relay
@@ -330,6 +331,7 @@ impl Node {
         }
         routes.clear();
         let mut deadline = now.saturating_add(3000);
+        let mut key_deadline_ms = u64::MAX;
         for (label, binding) in runtime.paths.labels.bindings() {
             if binding.state != State::Active
                 || retained.is_some_and(|labels| labels.binary_search(&label).is_err())
@@ -371,9 +373,9 @@ impl Node {
             let (source, source_until) = self.kernel_address(ingress, now)?;
             let (target, target_until) = self.kernel_address(next, now)?;
             runtime.path_policy_family(path, Some(target.is_ipv6()), self.id())?;
+            key_deadline_ms = key_deadline_ms.min(binding.lease_until_ms());
             deadline = deadline
                 .min(self.relay_deadline(now, hops)?)
-                .min(binding.lease_until_ms())
                 .min(source_until)
                 .min(target_until);
             let mut budget = runtime.paths.signed_frame_budget(path, generation)?;
@@ -396,8 +398,8 @@ impl Node {
                 budget,
             });
         }
-        let seconds = (deadline.saturating_sub(now) / 1000) as u32;
-        Ok((!routes.is_empty() && seconds > 0).then_some(seconds))
+        let seconds = (deadline.min(key_deadline_ms).saturating_sub(now) / 1000) as u32;
+        Ok((!routes.is_empty() && seconds > 0).then_some((seconds, key_deadline_ms)))
     }
 
     pub(super) fn sync_kernel_relay(
@@ -407,7 +409,7 @@ impl Node {
         retained: Option<&[u16]>,
     ) -> Result<()> {
         let mut routes = std::mem::take(&mut self.relay.as_mut().expect("专用中继").candidates);
-        let seconds = match self.relay_routes(now, retained, &mut routes) {
+        let (seconds, key_deadline_ms) = match self.relay_routes(now, retained, &mut routes) {
             Ok(Some(ready)) => ready,
             Ok(None) => return self.stop_kernel_relay(wall, now),
             Err(error @ Error::Invalid(_)) if self.enrollment.is_some() => {
@@ -423,7 +425,8 @@ impl Node {
             if active.binding.key.is_none() {
                 return self.stop_kernel_relay(wall, now);
             }
-            if active.routes == routes {
+            // LEASE_SET 不改变密钥环的过期时间。签名刷新改变最早期限时换表，复用原重放窗口。
+            if active.routes == routes && active.key_deadline_ms == key_deadline_ms {
                 relay.candidates = routes;
                 if now >= active.renew_at {
                     if let Err(error) = active.binding.renew(seconds) {
@@ -470,6 +473,7 @@ impl Node {
             match active.binding.replace(key, seconds) {
                 Ok(()) => {
                     relay.candidates = std::mem::replace(&mut active.routes, routes);
+                    active.key_deadline_ms = key_deadline_ms;
                     active.renew_at = renew_at;
                     return Ok(());
                 }
@@ -489,6 +493,7 @@ impl Node {
                     relay.active = Some(Active {
                         binding,
                         routes,
+                        key_deadline_ms,
                         renew_at,
                     });
                     return Ok(());

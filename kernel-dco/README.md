@@ -37,7 +37,7 @@ fn relay(
 
 1. 两端通过 `add_peer` 和 `set_route` 把对端的下一跳设为中继。三个节点持续调用 `poll(wall, now)`，其中 `wall` 是 Unix 秒，`now` 是单调递增的毫秒。通过 `probe_all` 和 `begin_neighbor` 验证相邻节点及 UDP 地址。
 2. 一端通过 `begin_session` 与另一端完成端到端握手。发送端调用 `install` 安装一条经过中继的路径。单向路径激活后即可转发。反向路径及其他邻居的路径可以独立增删。多跳路径允许混用用户态与内核中继，沿途成员均须受信，两端具有数据权限，中间节点具有中继权限。本机只接管入向邻居与出向邻居之间的一跳转发。等待授权期间丢弃 DATA，控制报文仍交给用户态。
-3. 中继在 `poll` 中复查路径、标签、邻居身份、HopAuth 代次、地址及帧预算。仅从未接收过 DATA 的标签可交给内核。租约最多 3 秒，受整张表中最早到期的路径和端点限制；运行时每 500 毫秒尝试续约，调用方应以更短间隔轮询。进程密钥的期限受安装时的路径有效期限制。过期后重新建路。
+3. 中继在 `poll` 中复查路径、标签、邻居身份、HopAuth 代次、地址及帧预算。仅从未接收过 DATA 的标签可交给内核。租约最多 3 秒，受整张表中最早到期的路径和端点限制；运行时每 500 毫秒尝试续约，调用方应以更短间隔轮询。进程密钥的期限受安装时最早到期的路径限制。签名刷新改变该期限后，控制面用 `RELAY_REPLACE` 更换进程密钥，保留仍有效的认证上下文和重放窗口。已过期的授权须重新建路。
 4. `kernel_relay_active()` 表示节点最近确认的本地绑定状态。验证转发时，分别发送两个方向的 IP 包，核对接收端 `receive_ip()` 的内容以及 `bee0` 的发送增量。停止轮询超过租约时，内核应独立停止转发。
 
 调用 `set_relay_backend(RelayBackend::Userspace, wall, now)` 或 `set_relay_backend(RelayBackend::Kernel, wall, now)` 切换中继后端。授权仍有效的路径沿用原标签和逐跳重放窗口，端到端计数器由两端继续维护。切换到用户态前，内核先停止接收并等待网络读者退出，再交回完整的窗口。交接结果不确定时停用受影响的路径，重新建路后方可通信。切换期间在途包仍可能丢失。
@@ -130,7 +130,7 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 ## 控制面租约
 
-租约默认关闭，`RELAY_SET`、`RELAY_TAKE` 、`ENDPOINT_SET` 和 `ENDPOINT_ADD` 在安装成功时启动租约。`LEASE_SET` 命令号为 12，需要管理员权限；属性 `LEASE_SECONDS` 编号为 22，本机字节序 `u32`，取值为 1 至 60 秒。`LEASE_SET` 显式续约，`RELAY_REPLACE` 同步更新租约。普通配置和查询命令不延长授权。
+租约默认关闭，`RELAY_SET`、`RELAY_TAKE`、`ENDPOINT_SET` 和 `ENDPOINT_ADD` 在安装成功时启动租约。`LEASE_SET` 命令号为 12，需要管理员权限；属性 `LEASE_SECONDS` 编号为 22，本机字节序 `u32`，取值为 1 至 60 秒。`LEASE_SET` 显式续约，`RELAY_REPLACE` 同步更新租约。普通配置和查询命令不延长授权。
 
 `LEASE_GET` 命令号为 13，返回属性 `LEASE_SECONDS`（22，`u32`）、`LEASE_ACTIVE`（23，`u8`）、`LEASE_REMAINING_MS`（24，`u32`）和 `LEASE_EXPIRATIONS`（25，`u64`），多字节数值均为本机字节序。该命令查询最近一次安装或续约的槽位。过期后剩余时间为 0，回收或解绑后 `LEASE_ACTIVE` 为 0。`LEASE_EXPIRATIONS` 累计所有槽位的自然过期次数。续约必须带当前绑定的文件描述符和序列号，缺少任一属性返回 `EINVAL`，没有匹配的绑定返回 `ESTALE`。
 
