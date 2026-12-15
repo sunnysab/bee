@@ -15,6 +15,7 @@
 | `alias` | 本机别名，缺省为 `bee` |
 | `bind`、`listen_port`、`family_preference`、`interfaces` | Mesh UDP 监听与接口策略；支持 `IP:PORT` 或 `IFACE:PORT`，详见[连通性](member-connectivity.md) |
 | `bootstraps` | 对端票据路径及其外层 endpoint，详见[双成员快速开始](two-member-quickstart.md) |
+| `kernel_relay` | Linux 专用双向中继的实验选项，布尔值，默认关闭。使用条件见[内核中继](#内核中继) |
 | `control_socket` | 必填的本地控制 socket 绝对路径 |
 | `host_config` | 可选的宿主配置绝对路径；仅 host 模式加载 |
 | `[management]` | 必填的治理状态配置：`state_file`、`root`、`epoch`、`realm`；可选 `signer_file` 和 `initialize` |
@@ -31,6 +32,31 @@
 `[management].signer_file` 指向本机治理根的身份文件，公钥必须匹配 `root`；配置后，本机可以对已授权提案签发治理根确认。省略时，提案需要由可连接的外部治理根确认。`admin_public_key` 和 CLI 的 `--admin-key` 用于管理 socket 认证，CLI 的 `--signer` 用于签署提案；它们不能替代成员进程的治理根签名配置。查看 `bee admin governance head` 的 `local_root` 可确认本机是否持有治理根签名器。身份文件须由成员运行用户拥有并限制访问。
 
 `--policy FILE` 以受保护的策略文件约束外层运输；省略时使用直接策略。配置本身不会代替成员、地址、服务或数据包授权。
+
+## 内核中继
+
+仅在自有隔离 QEMU 客体中试用。先按[模块说明](../kernel-dco/README.md)构建并在客体的初始网络命名空间加载 `bee_dco`，运行成员的账户需要网络管理权限和进程密钥环访问能力。此处 `--mode userspace` 表示成员不创建宿主 TUN；授权的中继 DATA 由模块转发。
+
+管理员先为两端签发具有数据权限的成员票据，再使用 `bee network member add` 的 `--relay --no-data` 为中继签发专用票据。三方的治理状态都需包含这三个成员，较早签发的成员包可用 `bee network member refresh` 更新。中继完成入网后，替换 `member.toml` 中的同名顶层字段，保留身份、信任根、治理配置和控制 socket：
+
+```toml
+kernel_relay = true
+bind = ["127.0.0.1:51820"]
+bootstraps = [
+  { ticket_file = "/srv/bee/left/member.tckt", endpoints = ["127.0.0.1:51821"] },
+  { ticket_file = "/srv/bee/right/member.tckt", endpoints = ["127.0.0.1:51822"] },
+]
+```
+
+中继只接受一个 IPv4 监听地址、两个固定邻居和各自唯一的 IPv4 地址，路径模式使用默认的 `failover`。省略 `--policy`、`tcp`、`connectivity`、`routing` 和跨网配置。修改后端、邻居或发现配置需要重启。配置不兼容时返回 `DCO_INCOMPATIBLE_CONFIG`，内核能力不足时启动失败。
+
+```sh
+bee member run --mode userspace /srv/bee/relay/member.toml
+```
+
+在另一终端将 `SOCKET` 设置为配置中的 `control_socket`，执行 `bee member status --socket "$SOCKET"`。`kernel_relay.enabled` 表示已选择内核后端，`active` 表示运行时最近确认的绑定状态。两端需各自建立一条通过该中继的反向对应路径，等待期间控制报文正常处理，DATA 不转交用户态代发。
+
+验证时核对两端收到的 IP 包及 `/sys/class/net/bee0/statistics/tx_packets` 的增量。授权受成员票据、治理角色、地址和路径有效期共同限制。授权失效后旧路径停止转发，恢复通信需要重新建路。停止时执行 `bee member stop --socket "$SOCKET"`，等进程退出后再卸载模块。
 
 ## 宿主 TUN 入口
 

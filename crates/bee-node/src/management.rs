@@ -1469,6 +1469,8 @@ impl Node {
 
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn withdraw_address_forwarding(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.revoke_kernel_relay();
         if let Some(plane) = &mut self.management_plane {
             plane.routes_version = 0;
             #[cfg(target_os = "linux")]
@@ -1659,6 +1661,16 @@ impl Node {
             .collect()
     }
     fn publish_management_view(&mut self, plane: &Plane, wall: u64, now: u64) {
+        #[cfg(target_os = "linux")]
+        if self.kernel_relay_active()
+            && self
+                .access_gate
+                .management_view
+                .as_ref()
+                .is_none_or(|view| !view.active() || view.state.head() != plane.state.head())
+        {
+            self.revoke_kernel_relay();
+        }
         #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
         if self
             .access_gate

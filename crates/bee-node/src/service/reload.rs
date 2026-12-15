@@ -165,6 +165,13 @@ impl Reload {
             return Err(Error::Invalid("RELOAD_BUSY"));
         }
         let mut patch = flatten(patch)?;
+        if node.kernel_relay_selected()
+            && patch
+                .keys()
+                .any(|key| key == "bootstraps" || key.starts_with("connectivity."))
+        {
+            return Err(Error::Invalid("RESTART_REQUIRED"));
+        }
         let mut document = base.clone();
         let mut changes = Vec::new();
         let mut fields = connectivity::ReloadFields::default();

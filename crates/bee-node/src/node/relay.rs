@@ -77,7 +77,24 @@ impl Node {
         result
     }
 
-    pub(super) fn kernel_relay_selected(&self) -> bool {
+    pub(crate) fn enable_member_relay(&mut self) -> Result<()> {
+        if self.enrollment.is_none()
+            || self.access_gate.management_view.is_none()
+            || self.native_io.native.is_some()
+            || self.transports.neighbors.len() != 2
+            || !self.transports.require_hop_auth
+            || self.relay.is_some()
+        {
+            return Err(Error::Invalid("DCO_BAD_RELAY"));
+        }
+        self.relay = Some(Runtime {
+            backend: RelayBackend::Kernel,
+            active: None,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn kernel_relay_selected(&self) -> bool {
         self.relay
             .as_ref()
             .is_some_and(|relay| relay.backend == RelayBackend::Kernel)
@@ -137,6 +154,39 @@ impl Node {
         Ok((address, until))
     }
 
+    fn relay_deadline(&self, now: u64) -> Result<u64> {
+        let mut deadline = now.saturating_add(3000);
+        if let Some(enrollment) = &self.enrollment {
+            let view = self
+                .access_gate
+                .management_view
+                .as_ref()
+                .filter(|view| view.active())
+                .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
+            let wall = view.wall_at(Some(now)).max(enrollment.wall);
+            let local = self.id();
+            for member in self.transports.neighbors.keys().chain([&local]) {
+                let remaining = enrollment.members.remaining(member, wall, now)?;
+                let grant = view
+                    .state
+                    .member(member, wall)
+                    .ok_or(Error::Invalid("MANAGEMENT_PATH_MEMBER_DENIED"))?;
+                if *member == local {
+                    let ticket = enrollment.members.get(member, wall, now)?;
+                    if !grant.relay || !ticket.relay || ticket.data {
+                        return Err(Error::Invalid("DCO_RELAY_DENIED"));
+                    }
+                } else if !grant.data || !self.trust.member(member)?.data {
+                    return Err(Error::Invalid("MANAGEMENT_PATH_ROLE_DENIED"));
+                }
+                let governance = grant.expires.saturating_sub(wall).saturating_mul(1000);
+                deadline = deadline
+                    .min(now.saturating_add(remaining.min(governance).saturating_sub(1000)));
+            }
+        }
+        Ok(deadline)
+    }
+
     fn relay_routes(&self, now: u64) -> Result<Option<([Route; 2], u32)>> {
         let runtime = &self.path_runtime;
         if self.transports.neighbors.len() != 2
@@ -147,7 +197,7 @@ impl Node {
             return Err(Error::Invalid("DCO_RELAY_DENIED"));
         }
         let mut routes = [None; 2];
-        let mut deadline = now.saturating_add(3000);
+        let mut deadline = self.relay_deadline(now)?;
         let mut count = 0;
         for (label, binding) in runtime.paths.labels.bindings() {
             if binding.state != State::Active {
@@ -219,8 +269,16 @@ impl Node {
     }
 
     pub(super) fn poll_kernel_relay(&mut self, wall: u64, now: u64) -> Result<()> {
-        let Some((routes, seconds)) = self.relay_routes(now)? else {
-            return self.stop_kernel_relay(wall, now);
+        let (routes, seconds) = match self.relay_routes(now) {
+            Ok(Some(ready)) => ready,
+            Ok(None) => return self.stop_kernel_relay(wall, now),
+            Err(error @ Error::Invalid(_)) if self.enrollment.is_some() => {
+                if self.kernel_relay_active() {
+                    self.record_drop(error);
+                }
+                return self.stop_kernel_relay(wall, now);
+            }
+            Err(error) => return Err(error),
         };
         if let Some(active) = self.relay.as_mut().and_then(|relay| relay.active.as_mut()) {
             if active.binding.key.is_none() || active.routes != routes {

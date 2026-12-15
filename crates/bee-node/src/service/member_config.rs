@@ -1695,6 +1695,7 @@ pub(super) struct Config {
     pub statistics_mode: &'static str,
     pub statistics_endpoint: Option<String>,
     pub path_mode: ScheduleMode,
+    pub kernel_relay: bool,
     pub aggregate: Option<AggregateConfig>,
     pub exposure_enabled: bool,
     pub management: crate::management::Config,
@@ -1766,6 +1767,7 @@ impl Config {
             "tcp",
             "connectivity",
             "path_mode",
+            "kernel_relay",
             "aggregate",
             "management",
             "statistics",
@@ -2003,6 +2005,35 @@ impl Config {
         }
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
         let bootstraps = bootstraps(&cfg, network, local, &roots, &binds, initial)?;
+        let kernel_relay = cfg
+            .optional("kernel_relay")
+            .map(|field| field.flag())
+            .transpose()?
+            .unwrap_or(false);
+        if kernel_relay
+            && (mode != runtime::Mode::Userspace
+                || native
+                || !ticket.claims.relay
+                || ticket.claims.data
+                || !matches!(binds.as_slice(), [SocketAddr::V4(_)])
+                || bootstraps.len() != 2
+                || bootstraps
+                    .iter()
+                    .any(|(_, endpoints)| !matches!(endpoints.as_slice(), [SocketAddr::V4(_)]))
+                || tcp.is_some()
+                || routing.is_some()
+                || path_mode != ScheduleMode::Failover
+                || [
+                    "connectivity",
+                    "peering",
+                    "peering_dynamic",
+                    "peering_grants",
+                ]
+                .iter()
+                .any(|field| value.get(field).is_some()))
+        {
+            return Err(diagnostic("DCO_INCOMPATIBLE_CONFIG", "$.kernel_relay"));
+        }
         let peering = cfg
             .optional("peering")
             .map(|field| {
@@ -2113,6 +2144,7 @@ impl Config {
             statistics_mode,
             statistics_endpoint,
             path_mode,
+            kernel_relay,
             aggregate,
             exposure_enabled,
             management,

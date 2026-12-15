@@ -67,18 +67,7 @@ impl Binding {
         if serial == 0 || !socket.local_addr()?.is_ipv4() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let (command, required) = match mode {
-            Mode::Relay => (RELAY_SET, BOUND_CONTROL | 2),
-            Mode::Endpoint => (ENDPOINT_SET, BOUND_CONTROL | 4),
-        };
-        let family = u16::from_ne_bytes(attribute(
-            &request(CTRL, GET_FAMILY, &[(2, b"bee_dco\0")], false)?,
-            1,
-        )?);
-        let features = u32::from_ne_bytes(attribute(&request(family, CAPS_GET, &[], false)?, 1)?);
-        if features & (required | BIND_LEASE) != required | BIND_LEASE {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
+        let (family, command) = Self::resolve(mode)?;
         let binding = Self {
             socket,
             family,
@@ -87,6 +76,22 @@ impl Binding {
         };
         binding.control(command, Some(lease(seconds)?))?;
         Ok(binding)
+    }
+
+    pub(crate) fn resolve(mode: Mode) -> io::Result<(u16, u8)> {
+        let (command, required) = match mode {
+            Mode::Relay => (RELAY_SET, BOUND_CONTROL | BIND_LEASE | 2),
+            Mode::Endpoint => (ENDPOINT_SET, BOUND_CONTROL | BIND_LEASE | 4),
+        };
+        let family = u16::from_ne_bytes(attribute(
+            &request(CTRL, GET_FAMILY, &[(2, b"bee_dco\0")], false)?,
+            1,
+        )?);
+        let features = u32::from_ne_bytes(attribute(&request(family, CAPS_GET, &[], false)?, 1)?);
+        if features & required != required {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok((family, command))
     }
 
     pub fn socket(&self) -> &UdpSocket {

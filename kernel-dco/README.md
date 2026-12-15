@@ -2,7 +2,7 @@
 
 `bee_dco.ko` 是 Linux 树外实验模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 UDP socket 上中继 Bee DATA，或作为一个 IPv4 对端的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
 
-Linux 上的 `Node::bind_relay` 支持专用双向中继，`bee_node::dco::Binding` 提供显式控制接口。常规 `Node::bind` 和成员守护进程仍使用用户态后端。模块限在自有隔离 QEMU 客体中使用。旧的 `BEED` 明文路径不提供认证，不能用于 VPN 通信。
+Linux 上的 `Node::bind_relay` 支持专用双向中继，`bee_node::dco::Binding` 提供显式控制接口。常规 `Node::bind` 和成员守护进程默认使用用户态后端。纯中继成员可通过 [`kernel_relay`](../docs/member-daemon.md#内核中继) 启用自动授权。模块限在自有隔离 QEMU 客体中使用。旧的 `BEED` 明文路径不提供认证，不能用于 VPN 通信。
 
 ## 编译
 
