@@ -30,6 +30,7 @@ mod transit;
 pub(crate) const DYNAMIC_SESSION_LIMIT: usize = 64;
 const DYNAMIC_FIRST_LABEL: u16 = 0x8000;
 const NOISE_TIMEOUT_MS: u64 = 3_000;
+const FAILOVER_INTERVAL_MS: u64 = 1_000;
 const PUNCH_INTERVAL_MS: u64 = 3_000;
 
 /// 对端治理根签发、本地治理已批准的精确委派。只能通过 `Node::authorize_dynamic_peering` 取得。
@@ -179,6 +180,9 @@ pub struct DynamicPeeringEntry {
     pub established_at_ms: u64,
     pub last_active_ms: u64,
     keepalive: Keepalive,
+    // 直连具备备用路由时缩短保活周期，但过境许可同步仍按原周期执行。
+    has_backup: bool,
+    next_probe: u64,
     pub(super) trust: DynamicPeeringTrust,
     pub credential_expires: u64,
     pub expires_at_ms: u64,
@@ -241,6 +245,16 @@ pub(crate) struct DynamicLink {
 }
 
 impl DynamicLink {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn keepalive_status(&self) -> Option<serde_json::Value> {
+        let entry = self.active.as_ref()?;
+        Some(serde_json::json!({
+            "interval_ms": entry.keepalive_interval(),
+            "pending": entry.keepalive.pending.len(),
+            "deprioritized": entry.deprioritized(),
+        }))
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn status(&self, node: &Node, wall: u64, now: u64) -> super::PeeringLinkStatus<'_> {
         let role = match self.id.local_role {
@@ -436,12 +450,31 @@ impl Peering {
             .sum()
     }
 
-    fn dynamic_keepalive_mut(&mut self, key: &[u8; 32]) -> Result<&mut Keepalive> {
+    fn dynamic_active_mut(&mut self, key: &[u8; 32]) -> Result<&mut DynamicPeeringEntry> {
         self.dynamic_links
             .get_mut(key)
             .and_then(|link| link.active.as_mut())
-            .map(|entry| &mut entry.keepalive)
             .ok_or(Error::Invalid("PEERING_NOT_READY"))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn update_failover_probes(&mut self) {
+        // 只在路由或会话变化时重算。动态路由只允许直连和代发共享同一主机地址。
+        let mut imports = std::collections::BTreeMap::new();
+        for route in &self.routes {
+            for prefix in &route.import_prefixes {
+                *imports.entry(prefix.addr()).or_insert(0usize) += 1;
+            }
+        }
+        for link in self.dynamic_links.values_mut() {
+            let (Some(entry), Some(route)) = (&mut link.active, &link.route) else {
+                continue;
+            };
+            entry.has_backup = entry.session.grant.addresses.iter().any(|address| {
+                imports.get(&address.address).is_some_and(|&n| n > 1)
+                    && route.imports(address.address)
+            });
+        }
     }
 
     pub(super) fn dynamic_session(&self, context: PeerContextId) -> Option<&DynamicPeeringEntry> {
@@ -950,10 +983,9 @@ impl Node {
             .dynamic_links
             .iter()
             .filter_map(|(&key, link)| {
-                let probe = link
-                    .active
-                    .as_ref()
-                    .is_some_and(|entry| now >= entry.keepalive.next);
+                let probe = link.active.as_ref().is_some_and(|entry| {
+                    now >= entry.next_probe && (entry.has_backup || now >= entry.keepalive.next)
+                });
                 let dial = now >= link.next_attempt_ms
                     && (link.attempt.is_some()
                         || link.dial_dns()
@@ -978,7 +1010,13 @@ impl Node {
     }
 
     fn send_dynamic_keepalive(&mut self, key: [u8; 32], wall: u64, now: u64) -> Result<()> {
-        self.peering.dynamic_keepalive_mut(&key)?.next = now.saturating_add(KEEPALIVE_INTERVAL_MS);
+        let entry = self.peering.dynamic_active_mut(&key)?;
+        let interval = entry.keepalive_interval();
+        entry.next_probe = now.saturating_add(FAILOVER_INTERVAL_MS);
+        let sync = now >= entry.keepalive.next;
+        if sync {
+            entry.keepalive.next = now.saturating_add(KEEPALIVE_INTERVAL_MS);
+        }
         let entry = self.peering.dynamic_links[&key]
             .active
             .as_ref()
@@ -991,9 +1029,12 @@ impl Node {
         let payload = Keepalive::probe(entry.instance.handshake_id)?;
         let frame = self.encode_dynamic(id, &payload, wall)?;
         self.send_dynamic_peering(endpoint, id, &frame, now)?;
-        self.peering.dynamic_keepalive_mut(&key)?.sent(payload);
+        self.peering
+            .dynamic_active_mut(&key)?
+            .keepalive
+            .sent(payload, interval);
         #[cfg(target_os = "linux")]
-        {
+        if sync {
             self.send_transit_updates(key, wall, now)?;
             self.query_transit_revocations(key, wall, now)?;
         }
@@ -1228,6 +1269,7 @@ impl Node {
             entry.generation = generation;
         }
         entry.keepalive = Keepalive::new(now);
+        entry.next_probe = now.saturating_add(FAILOVER_INTERVAL_MS);
         entry.established_at_ms = now;
         entry.last_active_ms = now;
         let subject = entry.session.grant.subject;
@@ -1275,8 +1317,11 @@ impl Node {
         }
         self.trust.add_external(subject, false, true);
         #[cfg(target_os = "linux")]
-        if let Some(route) = route {
-            self.peering.routes.push(route);
+        {
+            if let Some(route) = route {
+                self.peering.routes.push(route);
+            }
+            self.peering.update_failover_probes();
         }
         Ok(())
     }
@@ -1748,6 +1793,7 @@ impl Node {
             self.peering.routes.retain(|route| {
                 route.context.bytes() != key || route.local_gateway != link.local_node
             });
+            self.peering.update_failover_probes();
         }
         let node = link.remote_node;
         if !self
@@ -1793,6 +1839,8 @@ impl Node {
             established_at_ms: now,
             last_active_ms: now,
             keepalive: Keepalive::new(now),
+            has_backup: false,
+            next_probe: now.saturating_add(FAILOVER_INTERVAL_MS),
             not_before: local_grant
                 .not_before
                 .max(session.grant.not_before)
@@ -1897,7 +1945,7 @@ impl Node {
                 endpoint.address,
             )?;
             let path = entry.instance.handshake_id;
-            let keepalive = self.peering.dynamic_keepalive_mut(&key)?;
+            let keepalive = &mut self.peering.dynamic_active_mut(&key)?.keepalive;
             if let Some(reply) = keepalive.receive(&payload, path, endpoint, frame.sequence, now)? {
                 let out = self.encode_dynamic(id, &reply, wall)?;
                 self.send_dynamic_peering(endpoint, id, &out, now)?;
@@ -2502,6 +2550,20 @@ fn same_grant_scope(a: &MemberGrant, b: &MemberGrant, rotated: bool) -> bool {
 }
 
 impl DynamicPeeringEntry {
+    fn keepalive_interval(&self) -> u64 {
+        if self.has_backup {
+            FAILOVER_INTERVAL_MS
+        } else {
+            KEEPALIVE_INTERVAL_MS
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn deprioritized(&self) -> bool {
+        // 当前刚发出的请求不算丢失，前三次都没有收到匹配应答才切换。
+        self.has_backup && self.keepalive.pending.len() > 3
+    }
+
     fn continues(&self, previous: &Self, link: &DynamicLink) -> bool {
         #[cfg(target_os = "linux")]
         let (local, remote) = link.rotated_grants(previous, self);

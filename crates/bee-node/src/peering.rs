@@ -431,11 +431,13 @@ impl Keepalive {
         })
     }
 
-    fn sent(&mut self, payload: Payload) {
+    fn sent(&mut self, payload: Payload, interval: u64) {
         let Payload::Probe { id, challenge, .. } = payload else {
             unreachable!()
         };
-        if self.pending.len() == 3 {
+        // 恢复常规间隔时，待确认窗口也收回到一个会话超时周期。
+        let limit = (KEEPALIVE_TIMEOUT_MS / interval).max(1) as usize;
+        while self.pending.len() >= limit {
             self.pending.pop_front();
         }
         self.pending.push_back((id, challenge));
@@ -1641,7 +1643,7 @@ impl Node {
         )?;
         let channel = peer.active.as_mut().expect("发送期间会话保持不变");
         channel.keepalive.next = now.saturating_add(KEEPALIVE_INTERVAL_MS);
-        channel.keepalive.sent(payload);
+        channel.keepalive.sent(payload, KEEPALIVE_INTERVAL_MS);
         peer.control.keepalive_sent += 1;
         Ok(())
     }

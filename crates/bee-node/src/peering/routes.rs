@@ -325,6 +325,7 @@ impl Node {
         }
         self.validate_peering_routes(&routes, &[])?;
         self.peering.routes = routes;
+        self.peering.update_failover_probes();
         Ok(())
     }
 
@@ -335,6 +336,7 @@ impl Node {
         }
         self.validate_peering_routes(std::slice::from_ref(&route), &[])?;
         self.peering.routes.push(route);
+        self.peering.update_failover_probes();
         Ok(())
     }
 
@@ -623,6 +625,7 @@ impl Node {
 
     pub(crate) fn remove_control_peering_route(&mut self, route: &PeeringRoute) {
         self.peering.routes.retain(|installed| installed != route);
+        self.peering.update_failover_probes();
     }
 
     pub(crate) fn peering_routes(&self) -> &[PeeringRoute] {
@@ -646,11 +649,10 @@ impl Node {
                     .any(|prefix| prefix.contains(remote))
             })
             .min_by_key(|route| {
-                let transit = self
-                    .peering
-                    .dynamic_session(route.context)
-                    .is_some_and(|entry| !granted(remote, &entry.session.grant));
-                (route.local_gateway != self.id(), transit)
+                let entry = self.peering.dynamic_session(route.context);
+                let transit = entry.is_some_and(|entry| !granted(remote, &entry.session.grant));
+                let degraded = !transit && entry.is_some_and(|entry| entry.deprioritized());
+                (degraded, route.local_gateway != self.id(), transit)
             })
     }
 

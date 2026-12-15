@@ -1465,6 +1465,9 @@ pub(crate) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
             }
             if let Some(link) = node.peering.dynamic_links.get(&route.context.bytes()) {
                 mapping["declaration"] = link.rotation_status(wall, now);
+                if let Some(keepalive) = link.keepalive_status() {
+                    mapping["keepalive"] = keepalive;
+                }
                 if let Some(transit) = link.transit_status(wall) {
                     mapping["transit"] = transit;
                 }
