@@ -984,7 +984,8 @@ impl Bridge {
             if self.host.is_none() {
                 self.stats.no_tun += count as u64;
             }
-            for _ in 0..32 {
+            // 转发暂停时也要消费一整批跨网包，避免旧报文占满与成员共用的收件队列。
+            for _ in 0..Node::UDP_RECEIVE_BATCH {
                 if node.receive_peering_ip(wall, now).is_none() {
                     break;
                 }
