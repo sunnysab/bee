@@ -528,65 +528,79 @@ observations_file="{work/'observed0-0'}"
             raise RuntimeError("NO_GATEWAY_TRAFFIC")
         report("echo", path=path, connections=3, tx_packets=packets)
 
-    def sample(self):
-        return [
-            self.info("member", "stats", "--socket", self.controls[i], "--json")["mesh"][
-                "udp_sockets"
-            ][0]
-            for i in MEMBERS
-        ]
+    def sample(self, started=None):
+        samples = []
+        for i in MEMBERS:
+            status = self.info("member", "stats", "--socket", self.controls[i], "--json")
+            observed = None if started is None else round((time.monotonic() - started) * 1000)
+            samples.append((observed, status["mesh"]["udp_sockets"][0]))
+        return samples
 
     def measure(self, listener, path):
         args = ["iperf3", "-p", "22223"]
-        samples = [self.sample()]
         with network(self.owners, DEST):
             sink = sp.Popen([*args, "-s", "-1", "-B", addr(DEST)], stdout=sp.DEVNULL)
         self.processes.append(sink)
         time.sleep(0.25)
         # iperf3 的 JSON 可能超过管道容量，先写入本轮的临时文件。
+        samples = [self.sample()]
         output = self.work / f"{path}.json"
         with network(self.owners, SOURCE), output.open("wb") as stream:
+            started = time.monotonic()
             sender = sp.Popen(
                 [*args, "-c", addr(DEST), "-B", addr(SOURCE), "-t", "8", "-J"], stdout=stream
             )
         self.processes.append(sender)
-        latencies = []
+        echoes = []
         with self.connect() as client, listener.accept()[0] as server:
             server.settimeout(3)
             while sender.poll() is None:
                 start = time.monotonic()
                 exchange(client, server, b"ping")
-                latencies.append((time.monotonic() - start) * 1000)
-                if len(latencies) % 3 == 0:
-                    samples.append(self.sample())
+                echoes.append(((time.monotonic() - start) * 1000, round((start - started) * 1000)))
+                if len(echoes) % 3 == 0:
+                    samples.append(self.sample(started))
                 time.sleep(max(0, 0.1 - (time.monotonic() - start)))
-        if sender.returncode or sink.wait(3) or not latencies:
+        if sender.returncode or sink.wait(3) or not echoes:
             raise RuntimeError("LOAD_FAILED")
         result = json.loads(output.read_bytes())["end"]
         mbps = result["sum_received"]["bits_per_second"] / 1e6
         if mbps <= 0:
             raise RuntimeError("NO_RECEIVED_DATA")
-        samples.append(self.sample())
+        samples.append(self.sample(started))
         queues = []
         for i in MEMBERS:
-            cookies = {s[i]["cookie"] for s in samples}
-            values = [s[i]["receive"] for s in samples]
+            times, sockets = zip(*(sample[i] for sample in samples))
+            cookies = {s["cookie"] for s in sockets}
+            values = [s["receive"] for s in sockets]
             if len(cookies) != 1 or None in cookies or None in values:
                 raise RuntimeError("SOCKET_SAMPLES_UNAVAILABLE")
+            peak = max(range(len(values)), key=lambda j: values[j]["memory_bytes"])
+            changes = [
+                times[j] for j in range(1, len(values))
+                if values[j]["drops"] != values[j - 1]["drops"]
+            ]
             queues.append(
                 dict(
                     member=i,
                     buffer_bytes=values[0]["buffer_bytes"],
-                    peak_bytes=max(v["memory_bytes"] for v in values),
+                    peak_bytes=values[peak]["memory_bytes"],
+                    peak_at_ms=times[peak],
+                    first_drop_observed_ms=changes[0] if changes else None,
+                    last_drop_observed_ms=changes[-1] if changes else None,
                     drops=(values[-1]["drops"] - values[0]["drops"]) % (1 << 32),
                 )
             )
+        latencies = [latency for latency, _ in echoes]
+        peak_ms, peak_at = max(echoes, key=lambda echo: echo[0])
         report(
             "load",
             path=path,
             received_mbps=round(mbps, 2),
             retransmits=result["sum_sent"]["retransmits"],
             echo_count=len(latencies),
+            echo_peak_ms=round(peak_ms, 2),
+            echo_peak_at_ms=peak_at,
             echo_median_ms=round(statistics.median(latencies), 2),
             echo_p95_ms=round(sorted(latencies)[(95 * len(latencies) - 1) // 100], 2),
             queues=queues,
