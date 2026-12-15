@@ -1,0 +1,694 @@
+#!/usr/bin/env python3
+"""在隔离的 Linux 网络中验证动态跨网代发、故障切换和撤销。"""
+
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import socket
+import statistics
+import subprocess as sp
+import tempfile
+import time
+
+SOURCE, RELAY, DEST = range(3)
+MEMBERS = (SOURCE, RELAY, DEST)
+AUTHORITIES = (SOURCE, DEST)
+AUDIENCE = "03" * 32
+
+
+def report(event, **values):
+    print(json.dumps(dict(event=event, **values)), flush=True)
+
+
+def run(*args):
+    return sp.run(args, check=True, stdout=sp.PIPE, timeout=7).stdout
+
+
+def authority(i):
+    return DEST if i == DEST else SOURCE
+
+
+def prefix(i):
+    return "10.96.0.0/24" if i == DEST else "10.95.0.0/24"
+
+
+def addr(i):
+    return ("10.95.0.1", "10.95.0.2", "10.96.0.1")[i]
+
+
+def outer(i):
+    return f"192.0.2.{11+i}"
+
+
+def endpoint(i):
+    return outer(i) + ":51820"
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(3)
+    except sp.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+@contextmanager
+def network(owners, i):
+    # 只切换本工具线程。创建的 TCP 套接字始终属于对应成员的网络。
+    with open("/proc/self/ns/net", "rb") as original, open(
+        f"/proc/{owners[i].pid}/ns/net", "rb"
+    ) as target:
+        os.setns(target.fileno(), os.CLONE_NEWNET)
+        try:
+            yield
+        finally:
+            os.setns(original.fileno(), os.CLONE_NEWNET)
+
+
+def topology(processes):
+    run("ip", "link", "set", "lo", "up")
+    run("ip", "link", "add", "sw", "type", "bridge")
+    run("ip", "link", "set", "sw", "up")
+    owners = []
+    for i in MEMBERS:
+        owner = sp.Popen(["unshare", "--net", "--", "sleep", "90"])
+        processes.append(owner)
+        owners.append(owner)
+        deadline = time.monotonic() + 2
+        while os.path.samefile(f"/proc/{owner.pid}/ns/net", "/proc/self/ns/net"):
+            if owner.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError("MEMBER_NAMESPACE_UNAVAILABLE")
+            time.sleep(0.01)
+        port = f"port{i}"
+        run(
+            "ip",
+            "link",
+            "add",
+            port,
+            "type",
+            "veth",
+            "peer",
+            "name",
+            "eth0",
+            "netns",
+            str(owner.pid),
+        )
+        run("ip", "link", "set", port, "master", "sw", "up")
+        with network(owners, i):
+            run("ip", "link", "set", "lo", "up")
+            run("ip", "link", "set", "eth0", "up")
+            run("ip", "addr", "add", outer(i) + "/24", "dev", "eth0")
+    return owners
+
+
+class Lab:
+    def __init__(self, bee, work, processes):
+        self.bee = bee
+        self.work = work
+        self.processes = processes
+        self.owners = topology(processes)
+        self.nodes = {}
+        self.members = [work / f"member{i}" for i in MEMBERS]
+        self.controls = [member / "member.sock" for member in self.members]
+        self.networks = [work / f"net{authority(i)}" for i in MEMBERS]
+        self.signers = [directory / "authority.identity" for directory in self.networks]
+        self.roots = {}
+        self.ids = {}
+        self.configs = {}
+
+    def info(self, *args):
+        return json.loads(run(self.bee, *args))
+
+    def status(self, i):
+        return self.info("member", "status", "--socket", self.controls[i], "--json")
+
+    def links(self, i):
+        return self.status(i)["peering"]["mappings"]
+
+    def admin(self, i):
+        return [
+            "--admin-key", self.signers[i],
+            "--socket", self.members[i] / "admin.sock",
+            "--json",
+        ]
+
+    def wait(self, label, check, timeout=12):
+        start = time.monotonic()
+        while time.monotonic() - start < timeout:
+            for i, p in self.nodes.items():
+                if p.poll() is not None:
+                    raise RuntimeError(f"MEMBER_EXITED:{i}:{p.returncode}")
+            if check():
+                report(label, elapsed_ms=round(1000 * (time.monotonic() - start)))
+                return
+            time.sleep(0.12)
+        for i in self.nodes:
+            if self.controls[i].is_socket():
+                report("timeout", stage=label, member=i, peering=self.status(i)["peering"])
+        raise RuntimeError(f"TIMEOUT:{label}")
+
+    def launch(self, group, mode):
+        for i in group:
+            config = self.members[i] / "member.toml"
+            config.write_text(self.configs[i])
+            with network(self.owners, i), (self.members[i] / "service.log").open("ab") as log:
+                p = sp.Popen(
+                    [self.bee, "member", "run", "--mode", mode, config], stdout=log, stderr=log
+                )
+            self.nodes[i] = p
+            self.processes.append(p)
+        self.wait(
+            mode,
+            lambda: all(
+                self.controls[i].is_socket()
+                and (i == RELAY or (self.members[i] / "admin.sock").is_socket())
+                for i in group
+            ),
+        )
+
+    def halt(self, i):
+        p = self.nodes.pop(i)
+        stop(p)
+        if p.returncode:
+            raise RuntimeError(f"MEMBER_STOP_FAILED:{i}:{p.returncode}")
+
+    def sync(self, op):
+        def committed():
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as ctl:
+                ctl.settimeout(2)
+                ctl.connect(str(self.controls[RELAY]))
+                ctl.sendall(
+                    json.dumps(
+                        {
+                            "v": 1,
+                            "id": "check",
+                            "method": "management.op_status",
+                            "params": {"op_id": op},
+                        }
+                    ).encode()
+                    + b"\n"
+                )
+                with ctl.makefile("rb") as reader:
+                    return json.loads(reader.readline()).get("result", {}).get("committed")
+
+        self.wait("relay_commit", committed)
+
+    def enroll(self):
+        for i in AUTHORITIES:
+            run(
+                self.bee,
+                "network",
+                "create",
+                "--name", f"lab{i}",
+                "--cidr", prefix(i),
+                self.networks[i],
+            )
+            self.roots[i] = self.info("identity", "show", self.signers[i])
+        for i in MEMBERS:
+            home = self.members[i]
+            home.mkdir(mode=0o700)
+            run(self.bee, "identity", "create", home / "identity")
+            self.ids[i] = self.info("identity", "show", home / "identity")
+            run(
+                self.bee,
+                "network",
+                "member",
+                "add",
+                "--network", self.networks[i],
+                "--public", self.ids[i]["public"],
+                "--address", addr(i),
+                "--out", self.work / f"issue{i}",
+                *(["--relay"] if i == RELAY else []),
+            )
+        # 同网所有成员都取得包含对方的治理快照。
+        packages = [self.work / f"package{i}" for i in MEMBERS]
+        for i in MEMBERS:
+            run(
+                self.bee,
+                "network",
+                "member",
+                "refresh",
+                "--network", self.networks[i],
+                "--public", self.ids[i]["public"],
+                "--out", packages[i],
+            )
+        for i in MEMBERS:
+            home = self.members[i]
+            bootstrap = []
+            if i != DEST:
+                other = RELAY if i == SOURCE else SOURCE
+                bootstrap = ["--bootstrap", packages[other] / "member.tckt", endpoint(other)]
+            run(
+                self.bee,
+                "member",
+                "join",
+                "--package", packages[i],
+                "--bind", endpoint(i),
+                *bootstrap,
+                "--local-socket",
+                home,
+            )
+            host = home / "host.toml"
+            run(
+                self.bee,
+                "member",
+                "host-config",
+                "--tun-name", "bee",
+                "--prefix", prefix(SOURCE),
+                "--prefix", prefix(DEST),
+                host,
+            )
+            config = f'host_config = "{host}"\n' + (home / "member.toml").read_text()
+            if i in AUTHORITIES:
+                config = f"""admin_socket = "{home/'admin.sock'}"
+admin_local_operator = true
+admin_public_key = "{self.roots[i]['public']}"
+""" + config.replace("[management]", f'[management]\nsigner_file = "{self.signers[i]}"')
+            self.configs[i] = config
+        self.launch(MEMBERS, "userspace")
+
+    def configure(self):
+        work = self.work
+        purpose = {SOURCE: "publisher-to-recipient", DEST: "recipient-to-publisher"}
+        pairs, digests, approvals = {}, {}, {}
+        for i, remote in ((SOURCE, DEST), (DEST, SOURCE)):
+            pairs[i] = [
+                "--local-network", self.roots[i]["network"],
+                "--remote-network", self.roots[remote]["network"],
+            ]
+            digests[i] = (
+                run(
+                    self.bee,
+                    "peering",
+                    "declaration",
+                    *pairs[i],
+                    "--purpose", purpose[i],
+                    "--remote-root", self.roots[remote]["public"],
+                    "--signer", self.signers[i],
+                    "--generation", "1",
+                    "--version", "1",
+                    "--valid-seconds", "900",
+                    "--credential-issuer", self.roots[i]["public"],
+                    "--source", prefix(SOURCE),
+                    "--destination", prefix(DEST),
+                    "--out", work / f"decl{i}",
+                )
+                .decode()
+                .strip()
+            )
+
+        for i, j in ((SOURCE, SOURCE), (SOURCE, DEST), (DEST, SOURCE)):
+            args = [
+                *pairs[i],
+                "--local-root" if i == j else "--remote-root",
+                self.roots[j]["public"],
+                "--audience", AUDIENCE,
+                "--purpose", purpose[j],
+                "--declaration-file", work / f"decl{j}",
+            ]
+            observations = work / f"observed{i}-{j}"
+            observe = [
+                "peering",
+                "observation",
+                *args,
+                "--socket", self.controls[i],
+                "--state-file", self.members[i] / "state/management.state",
+                "--out", observations,
+                "--json",
+            ]
+            self.info(*observe, "--initialize")
+            approvals[i, j] = [*args, "--declaration", digests[j]]
+            result = self.info(
+                "peering",
+                "approve",
+                *approvals[i, j],
+                "--observations-file", observations,
+                *self.admin(i),
+                "--signer", self.signers[i],
+                "--wait",
+            )
+            if not result["committed"] or not self.info(*observe)["permitted"]:
+                raise RuntimeError("DECLARATION_NOT_APPROVED")
+
+        self.issue_transit(approvals[SOURCE, SOURCE])
+        self.install_links(pairs, digests, purpose)
+
+    def issue_transit(self, approved):
+        work = self.work
+        self.scope = [
+            *approved,
+            "--source", addr(SOURCE) + "/32",
+            "--destination", addr(DEST) + "/32",
+            "--revision", "1",
+            *self.admin(SOURCE),
+        ]
+        approval = self.info(
+            "peering",
+            "transit-approve",
+            *self.scope,
+            "--observations-file", work / "observed0-0",
+            "--signer", self.signers[SOURCE],
+            "--wait",
+        )
+        if not approval["committed"]:
+            raise RuntimeError("TRANSIT_NOT_APPROVED")
+        self.approval = approval["op_id"]
+        self.sync(self.approval)
+        self.halt(SOURCE)
+        self.configs[SOURCE] += f"""
+[peering_grants]
+signer_file = "{self.signers[SOURCE]}"
+initialize = true
+[[peering_grants.delegations]]
+declaration_file = "{work/'decl0'}"
+observations_file = "{work/'observed0-0'}"
+audience = "{AUDIENCE}"
+"""
+        self.launch([SOURCE], "userspace")
+        self.permit = work / "permit"
+        signed = self.info(
+            "peering",
+            "transit-issue",
+            *self.scope,
+            "--holder", self.ids[RELAY]["node"],
+            "--out", self.permit,
+        )
+        for i in MEMBERS:
+            self.halt(i)
+        self.configs[SOURCE] = self.configs[SOURCE].replace(
+            "initialize = true\n[[peering_grants", "initialize = false\n[[peering_grants"
+        )
+        self.ticket_revision = str(signed["ticket_revision"])
+
+    def install_links(self, pairs, digests, purpose):
+        work = self.work
+        # 三个成员均只签发并刷新一次，使用与签发端核对过的票据修订号。
+        for i in MEMBERS:
+            own = authority(i)
+            remote = DEST if own == SOURCE else SOURCE
+            common = [
+                "--subject", self.ids[i]["public"],
+                "--generation", "1",
+                "--version", "1",
+                "--declaration", digests[own],
+                "--audience", AUDIENCE,
+                "--purpose", purpose[own],
+            ]
+            run(
+                self.bee,
+                "peering",
+                "grant",
+                *pairs[own],
+                *common,
+                "--issuer", self.signers[i],
+                "--ticket-revision", self.ticket_revision,
+                "--sequence", "1",
+                "--valid-seconds", "270",
+                "--address", addr(i) + ":1:18446744073709551615",
+                "--out", work / f"grant{i}",
+            )
+            run(
+                self.bee,
+                "peering",
+                "expectation",
+                *pairs[remote],
+                *common,
+                "--issuer", self.roots[own]["public"],
+                "--out", work / f"expected{i}",
+            )
+
+        def prefixes(i):
+            return [addr(k) + "/32" for k in ([RELAY, SOURCE] if i == RELAY else [i])]
+
+        for i, j in ((SOURCE, DEST), (RELAY, DEST), (DEST, SOURCE), (DEST, RELAY)):
+            own, remote = authority(i), authority(j)
+            self.configs[i] += f"""
+[[peering_dynamic]]
+remote_network="{self.roots[remote]['network']}"
+remote_root="{self.roots[remote]['public']}"
+declaration_file="{work/f'decl{remote}'}"
+observations_file="{work/f'observed{own}-{remote}'}"
+expectation_file="{work/f'expected{j}'}"
+grant_file="{work/f'grant{i}'}"
+transit_grants={json.dumps([str(self.permit)] if RELAY in (i,j) else [])}
+export_prefixes={json.dumps(prefixes(i))}
+import_prefixes={json.dumps(prefixes(j))}
+endpoints={json.dumps([endpoint(j)] if i!=DEST else [])}
+"""
+        self.configs[RELAY] += f"""
+[peering_dynamic.renewal]
+authority="{self.ids[SOURCE]['node']}"
+declaration_file="{work/'decl0'}"
+observations_file="{work/'observed0-0'}"
+"""
+
+    def firewall(self, load):
+        contexts = {link["context"] for link in self.links(DEST)}
+        if len(contexts) != 2:
+            raise RuntimeError("MISSING_MAPPING")
+        for i in AUTHORITIES:
+            for context in sorted(contexts):
+                result = self.info(
+                    "admin",
+                    "firewall",
+                    "set",
+                    "--context", context,
+                    "--new-rule",
+                    "--direction", "local-to-remote" if i == SOURCE else "remote-to-local",
+                    "--source", addr(SOURCE) + "/32",
+                    "--destination", addr(DEST) + "/32",
+                    "--protocol", "tcp",
+                    "--destination-ports", "22222-22223" if load else "22222",
+                    "--priority", "100",
+                    "--effect", "allow",
+                    "--permanent",
+                    "--signer", self.signers[i],
+                    "--wait",
+                    "--timeout", "4000",
+                    *self.admin(i),
+                )
+                if not result["committed"]:
+                    raise RuntimeError("RULE_NOT_COMMITTED")
+                if i == SOURCE:
+                    self.sync(result["op_id"])
+
+    def route(self, direct):
+        with network(self.owners, SOURCE):
+            run("ip", "route", "del" if direct else "add", "blackhole", outer(DEST) + "/32")
+
+    def ready(self, direct):
+        states = [self.status(i) for i in MEMBERS]
+        if not all(s["address_forwarding_ready"] for s in states):
+            return False
+        links = [s["peering"]["mappings"] for s in states]
+        active = [
+            {m["context"] for m in mappings if m["handshake"] == "established"}
+            for mappings in links
+        ]
+        return (
+            len(active[RELAY]) == 1
+            and len(active[SOURCE]) == int(direct)
+            and active[DEST] == active[SOURCE] | active[RELAY]
+            and any(m["local_gateway"] == self.ids[RELAY]["node"] for m in links[SOURCE])
+        )
+
+    def traffic(self, i):
+        return next(
+            m["traffic"]["tx_packets"] for m in self.links(i) if m["handshake"] == "established"
+        )
+
+    def connect(self):
+        with network(self.owners, SOURCE):
+            return socket.create_connection(
+                (addr(DEST), 22222), 3, source_address=(addr(SOURCE), 0)
+            )
+
+    def echo(self, listener, path, gateway):
+        before = self.traffic(gateway)
+        for index in range(3):
+            with self.connect() as client, listener.accept()[0] as server:
+                server.settimeout(3)
+                exchange(client, server, f"{path}-{index}".encode())
+        packets = self.traffic(gateway) - before
+        if packets <= 0:
+            raise RuntimeError("NO_GATEWAY_TRAFFIC")
+        report("echo", path=path, connections=3, tx_packets=packets)
+
+    def sample(self):
+        return [
+            self.info("member", "stats", "--socket", self.controls[i], "--json")["mesh"][
+                "udp_sockets"
+            ][0]
+            for i in MEMBERS
+        ]
+
+    def measure(self, listener, path):
+        args = ["iperf3", "-p", "22223"]
+        samples = [self.sample()]
+        with network(self.owners, DEST):
+            sink = sp.Popen([*args, "-s", "-1", "-B", addr(DEST)], stdout=sp.DEVNULL)
+        self.processes.append(sink)
+        time.sleep(0.25)
+        # iperf3 的 JSON 可能超过管道容量，先写入本轮的临时文件。
+        output = self.work / f"{path}.json"
+        with network(self.owners, SOURCE), output.open("wb") as stream:
+            sender = sp.Popen(
+                [*args, "-c", addr(DEST), "-B", addr(SOURCE), "-t", "8", "-J"], stdout=stream
+            )
+        self.processes.append(sender)
+        latencies = []
+        with self.connect() as client, listener.accept()[0] as server:
+            server.settimeout(3)
+            while sender.poll() is None:
+                start = time.monotonic()
+                exchange(client, server, b"ping")
+                latencies.append((time.monotonic() - start) * 1000)
+                if len(latencies) % 3 == 0:
+                    samples.append(self.sample())
+                time.sleep(max(0, 0.1 - (time.monotonic() - start)))
+        if sender.returncode or sink.wait(3) or not latencies:
+            raise RuntimeError("LOAD_FAILED")
+        result = json.loads(output.read_bytes())["end"]
+        mbps = result["sum_received"]["bits_per_second"] / 1e6
+        if mbps <= 0:
+            raise RuntimeError("NO_RECEIVED_DATA")
+        samples.append(self.sample())
+        queues = []
+        for i in MEMBERS:
+            cookies = {s[i]["cookie"] for s in samples}
+            values = [s[i]["receive"] for s in samples]
+            if len(cookies) != 1 or None in cookies or None in values:
+                raise RuntimeError("SOCKET_SAMPLES_UNAVAILABLE")
+            queues.append(
+                dict(
+                    member=i,
+                    buffer_bytes=values[0]["buffer_bytes"],
+                    peak_bytes=max(v["memory_bytes"] for v in values),
+                    drops=(values[-1]["drops"] - values[0]["drops"]) % (1 << 32),
+                )
+            )
+        report(
+            "load",
+            path=path,
+            received_mbps=round(mbps, 2),
+            retransmits=result["sum_sent"]["retransmits"],
+            echo_count=len(latencies),
+            echo_median_ms=round(statistics.median(latencies), 2),
+            echo_p95_ms=round(sorted(latencies)[(95 * len(latencies) - 1) // 100], 2),
+            queues=queues,
+        )
+
+    def revoke(self, listener):
+        result = self.info(
+            "peering",
+            "transit-revoke",
+            *self.scope,
+            "--expected-op", self.approval,
+            "--signer", self.signers[SOURCE],
+            "--wait",
+        )
+        if not result["committed"]:
+            raise RuntimeError("REVOCATION_NOT_COMMITTED")
+        self.sync(result["op_id"])
+        before = self.traffic(RELAY)
+        try:
+            client = self.connect()
+        except TimeoutError:
+            pass
+        else:
+            client.close()
+            raise RuntimeError("REVOKED_CONNECTION_ACCEPTED")
+        listener.setblocking(False)
+        try:
+            accepted, _ = listener.accept()
+        except BlockingIOError:
+            pass
+        else:
+            accepted.close()
+            raise RuntimeError("REVOKED_CONNECTION_DELIVERED")
+        if not all(self.status(i)["address_forwarding_ready"] for i in MEMBERS):
+            raise RuntimeError("FORWARDING_UNAVAILABLE")
+        if any(m["handshake"] == "established" for m in self.links(SOURCE)):
+            raise RuntimeError("DIRECT_PATH_RESTORED")
+        if self.traffic(RELAY) != before:
+            raise RuntimeError("REVOKED_TRAFFIC_FORWARDED")
+        report("revoked", relay_tx_delta=0)
+
+    def run(self, load):
+        self.enroll()
+        self.configure()
+        self.route(False)
+        self.launch(MEMBERS, "host")
+        self.wait("alternate", lambda: self.ready(False), 16)
+        self.firewall(load)
+        with network(self.owners, DEST):
+            listener = socket.create_server((addr(DEST), 22222))
+        with listener:
+            listener.settimeout(3)
+            self.echo(listener, "alternate", RELAY)
+            if load:
+                self.measure(listener, "alternate")
+            self.route(True)
+            self.wait("direct", lambda: self.ready(True), 15)
+            self.echo(listener, "direct", SOURCE)
+            if load:
+                self.measure(listener, "direct")
+            self.route(False)
+            self.wait("failover", lambda: self.ready(False), 37)
+            self.echo(listener, "failover", RELAY)
+            self.revoke(listener)
+
+
+def receive(stream, size):
+    data = bytearray()
+    while len(data) < size:
+        part = stream.recv(size - len(data))
+        if not part:
+            raise RuntimeError("INCOMPLETE_ECHO")
+        data.extend(part)
+    return data
+
+
+def exchange(client, server, data):
+    client.sendall(data)
+    if receive(server, len(data)) != data:
+        raise RuntimeError("REQUEST_MISMATCH")
+    server.sendall(data[::-1])
+    if receive(client, len(data)) != data[::-1]:
+        raise RuntimeError("REPLY_MISMATCH")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bee", required=True, type=Path)
+    parser.add_argument("--load", action="store_true", help="直连和代发分别运行 8 秒 iperf3")
+    args = parser.parse_args()
+    if (
+        os.getpid() != 1
+        or set(os.listdir("/sys/class/net")) != {"lo"}
+        or {name for _, name in socket.if_nameindex()} != {"lo"}
+    ):
+        raise RuntimeError("PRIVATE_PID_AND_NETWORK_NAMESPACES_REQUIRED")
+    if not any(
+        line.split()[4] == "/run" and " - tmpfs " in line
+        for line in Path("/proc/self/mountinfo").read_text().splitlines()
+    ):
+        raise RuntimeError("PRIVATE_RUN_TMPFS_REQUIRED")
+    os.umask(0o077)
+    bee = args.bee.resolve(strict=True)
+    with tempfile.TemporaryDirectory(dir="/run", prefix="bee-lab-") as work:
+        os.chdir(work)
+        processes = []
+        try:
+            Lab(bee, Path(work), processes).run(args.load)
+        finally:
+            for process in reversed(processes):
+                stop(process)
+
+
+if __name__ == "__main__":
+    main()

@@ -129,3 +129,30 @@ sudo -n timeout -k 3s 90s unshare -nmpf --mount-proc --propagation private --kil
 ```
 
 脚本在独立挂载的 `/run` 内生成临时身份。正常结束输出 `startup` 和 `reconnect` 两行 JSON。各时间均从当轮启动计时，单位为毫秒。`management_ms`、`ready_ms` 分别记录首次观察到治理就绪和本机地址可转发的时间。`session_ms`、`path_ms` 分别记录首次观察到会话表、路径表非空的时间，记录可能属于其他对端或上轮会话。`bootstrap_transport_ms`、`bootstrap_hop_ms` 和 `bootstrap_path_ms` 仅针对客户端到成员 0，分别记录首次看到未过期的 UDP 地址对验证、邻居密钥已安装和可用路径的时间。仅有地址对通过验证时，双向通信仍可能尚未恢复。`return_path_ms` 按客户端编号记录成员 0 首次看到通往该客户端的新路径的时间，排除本轮启动前仍在表中的路径 ID。两端独立采样，短暂出现的路径可能漏记，业务往返以回显为准。`send_ms` 是两端地址就绪后提交 ping 的时间，`reply_ms` 是收到回包并退出的时间。回显失败时，结合 `counters` 的等待、发送和接收计数定位。整轮超时时，检查缺失的阶段和 `final` 中的握手、会话及路径数。`echo_ms` 是发起 ping 到命令成功退出的时间。`peaks` 和 `final` 给出采样峰值及末次读数，包括常驻内存 KiB、文件描述符数和[成员资源用量](management-api.md#成员资源用量)。采样可能错过短时峰值。
+
+### Linux 动态跨网联调
+
+[跨网工具](../scripts/peering-lab.py)创建两个网络和三个成员。成员 0 和 1 在同一网络，成员 2 在另一网络。成员 0 可以直连成员 2，也可以通过成员 1 代发。工具使用真实 TUN 和用户态数据面，所有身份、签发材料、规则和服务状态都在独立的 `/run` 中生成，退出后随挂载命名空间释放。
+
+在自有 Linux 实验环境的可信工作树根目录运行。需要可用的 `/dev/net/tun`、系统 Python 3.12 或更新版本（使用 `os.setns`）、`uv`、`iproute2`、`util-linux`、`sudo` 和创建网络、PID、挂载命名空间的权限。命令将整轮运行限制在 90 秒内。不要在宿主网络直接启动脚本。
+
+```bash
+set -euo pipefail
+cargo build --release --locked -p bee-cli
+py=$(uv run --offline --no-project --python /usr/bin/python python -c 'import sys; print(sys.executable)')
+sudo -n timeout -k 3s 90s unshare -nmpf --mount-proc --propagation private --kill-child bash -c '
+  set -euo pipefail
+  mount -t sysfs sysfs /sys
+  mount -t tmpfs -o size=200m,mode=0700 tmpfs /run
+  exec "$1" -I -B scripts/peering-lab.py --bee target/release/bee
+' bash "$py"
+```
+
+输出为逐行 JSON。依次检查以下结果。
+
+- `alternate` 时成员 0 的命名空间内有一条阻断直连的路由。成员 1 使用本网签发的过境许可代发。
+- `direct` 时已恢复直连。`failover` 时工具再次阻断直连，等待保活超时和代发路径接管。`elapsed_ms` 从开始等待到观察到目标状态，包含采样间隔。
+- 每次切换后的 `echo` 要求从成员 0 到成员 2 的 TCP 22222 端口新建三条连接，逐条核对往返内容和预期网关的业务发送增量。
+- `revoked` 表示成员 1 已同步撤销操作，应用仍在监听，新的连接超时，接收端没有待接受的连接，代发会话的业务发送计数未增加。这个结果只验证本网撤销，不能证明没有本网治理视图的对端已获知撤销。
+
+安装 `iperf3` 后，在上述 `exec` 行末尾加 `--load`，可在代发和直连时分别运行 8 秒单流 TCP 负载，使用端口 22223。每条 `load` 包含接收吞吐量（Mbps）、发送端重传次数、同时进行的小 TCP 回显延迟中位数和 P95（毫秒）。`queues` 按成员给出 UDP 接收缓冲上限、采样内存峰值（字节）和本轮套接字丢包增量。采样可能遗漏短时峰值，结果只适用于当前实验环境。
