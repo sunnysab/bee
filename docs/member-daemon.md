@@ -17,8 +17,8 @@
 | `alias` | 本机别名，缺省为 `bee` |
 | `bind`、`listen_port`、`family_preference`、`interfaces` | Mesh UDP 监听与接口策略；支持 `IP:PORT` 或 `IFACE:PORT`，详见[连通性](member-connectivity.md) |
 | `bootstraps` | 对端票据路径及其外层 endpoint，详见[双成员快速开始](two-member-quickstart.md) |
-| `kernel_relay` | Linux 专用中继的实验选项，布尔值。省略时使用常规用户态成员。使用条件见[内核中继](#内核中继) |
-| `kernel_endpoint` | Linux 加密端点的实验选项，布尔值，默认关闭。使用条件见[内核端点](#内核端点) |
+| `kernel_relay` | Linux 专用中继支持布尔值或 [`"auto"`](#自动选择数据面)。省略时使用常规用户态成员。使用条件见[内核中继](#内核中继) |
+| `kernel_endpoint` | Linux 加密端点支持布尔值或 [`"auto"`](#自动选择数据面)，默认关闭。使用条件见[内核端点](#内核端点) |
 | `control_socket` | 必填的本地控制 socket 绝对路径 |
 | `host_config` | 可选的宿主配置绝对路径；仅 host 模式加载 |
 | `[management]` | 必填的治理状态配置：`state_file`、`root`、`epoch`、`realm`；可选 `signer_file` 和 `initialize` |
@@ -38,6 +38,23 @@
 `[management].signer_file` 指向本机治理根的身份文件，公钥必须匹配 `root`；配置后，本机可以对已授权提案签发治理根确认。省略时，提案需要由可连接的外部治理根确认。`admin_public_key` 和 CLI 的 `--admin-key` 用于管理 socket 认证，CLI 的 `--signer` 用于签署提案；它们不能替代成员进程的治理根签名配置。查看 `bee admin governance head` 的 `local_root` 可确认本机是否持有治理根签名器。身份文件须由成员运行用户拥有并限制访问。
 
 `--policy FILE` 以受保护的策略文件约束外层运输；省略时使用直接策略。配置本身不会代替成员、地址、服务或数据包授权。
+
+## 自动选择数据面
+
+仅限自有隔离 QEMU 客体中的 Linux 成员。使用 `--mode userspace`，按角色设置顶层字段 `kernel_relay = "auto"` 或 `kernel_endpoint = "auto"`。两者互斥。票据、邻居、监听地址、路径模式和策略仍须满足对应内核角色的要求，配置不兼容会拒绝启动。
+
+启动时，成员检查 `bee_dco` 是否支持当前角色和外层地址族。检查通过时选择内核，显式设为 `true` 时检查失败就报错。使用 `"auto"` 时，以下情况允许回到用户态。中继仍是专用中继，端点按普通用户态成员运行，不会创建 TUN，也不能通过 `bee0` 收发业务包。
+
+| `fallback_reason` | 原因 |
+| --- | --- |
+| `DCO_FAMILY_NOT_FOUND` | 找不到 `bee_dco` Generic Netlink family |
+| `DCO_FEATURES_UNSUPPORTED` | 缺少当前角色或地址族需要的能力 |
+| `DCO_PERMISSION_DENIED` | 系统拒绝能力查询 |
+| `DCO_CHECK_TIMEOUT` | 能力查询超时 |
+
+用 `bee member status` 或管理接口 `node.status` 查看对应的 `kernel_relay` 或 `kernel_endpoint`。已配置角色的 `requested` 为 `auto`、`kernel` 或 `userspace`，未配置角色为 `null`。`enabled` 表示实际选择了内核，`active` 表示已有绑定。未降级时 `fallback_reason` 为 `null`。
+
+能力检查不保证后续授权和绑定成功。异常响应、授权失败、解绑或重放窗口交接失败均不会触发自动降级。运行中不会定期重选。专用中继可通过 `config.reload` 再次提交 `kernel_relay = "auto"` 重新检查，端点需要重启。
 
 ## 内核端点
 
@@ -82,7 +99,7 @@ bootstraps = [
 ]
 ```
 
-中继只接受一个 IPv4 或 IPv6 监听地址，至少配置两个邻居，数量上限由 `limits.neighbors` 决定。每个邻居使用同一地址族内唯一的地址和端口组合，路径模式使用默认的 `failover`。省略 `--policy`、`tcp`、`connectivity`、`routing` 和跨网配置。可通过 `bootstraps` 热更新增删邻居。新增邻居须有可用的邻居槽位且地址未被占用，握手完成后才可转发。更换同一邻居的地址或票据、修改发现配置需要重启。内核能力不足时启动失败。
+中继只接受一个 IPv4 或 IPv6 监听地址，至少配置两个邻居，数量上限由 `limits.neighbors` 决定。每个邻居使用同一地址族内唯一的地址和端口组合，路径模式使用默认的 `failover`。省略 `--policy`、`tcp`、`connectivity`、`routing` 和跨网配置。可通过 `bootstraps` 热更新增删邻居。新增邻居须有可用的邻居槽位且地址未被占用，握手完成后才可转发。更换同一邻居的地址或票据、修改发现配置需要重启。显式设置 `kernel_relay = true` 时，内核能力不足会导致启动失败。
 
 ```sh
 bee member run --mode userspace /srv/bee/relay/member.toml

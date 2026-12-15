@@ -178,6 +178,8 @@ pub struct Node {
     #[cfg(target_os = "linux")]
     relay: Option<relay::Runtime>,
     #[cfg(target_os = "linux")]
+    pub(crate) dataplane: Option<crate::dco::Selection>,
+    #[cfg(target_os = "linux")]
     pub(crate) alias: String,
     #[cfg(target_os = "linux")]
     pub(crate) peer_names: BTreeMap<NodeId, String>,
@@ -497,6 +499,8 @@ impl Node {
             #[cfg(target_os = "linux")]
             relay: None,
             #[cfg(target_os = "linux")]
+            dataplane: None,
+            #[cfg(target_os = "linux")]
             alias: "bee".to_owned(),
             #[cfg(target_os = "linux")]
             peer_names: BTreeMap::new(),
@@ -793,6 +797,30 @@ impl Node {
 
     pub(crate) fn management_relay_allowed(&self, now: u64) -> bool {
         self.access_gate.management_relay_allowed(self.id(), now)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn endpoint_configured(&self) -> bool {
+        self.dataplane
+            .is_some_and(|selection| selection.mode == crate::dco::Mode::Endpoint)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn kernel_status(&self, mode: crate::dco::Mode) -> serde_json::Value {
+        let selection = self.dataplane.filter(|selection| selection.mode == mode);
+        let (enabled, active) = match mode {
+            crate::dco::Mode::Relay => (self.kernel_relay_selected(), self.kernel_relay_active()),
+            crate::dco::Mode::Endpoint => (
+                !self.kernel_endpoints.is_empty(),
+                self.kernel_endpoint_epochs().next().is_some(),
+            ),
+        };
+        serde_json::json!({
+            "enabled": enabled,
+            "active": active,
+            "requested": selection.map(|s| s.requested),
+            "fallback_reason": selection.and_then(|s| s.fallback_reason),
+        })
     }
 
     #[cfg(target_os = "linux")]

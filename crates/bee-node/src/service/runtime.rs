@@ -1183,12 +1183,10 @@ async fn serve(
     }
     let mut cfg = member_config::Config::load(config_path, permit_path, mode)?;
     super::output::set_log_level(cfg.log_level);
-    if cfg.relay_backend == Some(crate::dco::RelayBackend::Kernel) {
-        crate::dco::Binding::check_relay(cfg.binds[0].is_ipv6())?;
-    }
-    if cfg.kernel_endpoint {
-        crate::dco::Binding::check_endpoint(cfg.binds[0].is_ipv6())?;
-    }
+    let dataplane = cfg
+        .dataplane
+        .map(|(role, preference)| preference.select(role, cfg.binds[0].is_ipv6()))
+        .transpose()?;
     let host = match mode {
         Mode::Host => Some(super::host::load(cfg.host_config.as_deref())?),
         Mode::Userspace => None,
@@ -1219,6 +1217,7 @@ async fn serve(
     let mut stop_reply = None;
     let result = serve_config(
         cfg,
+        dataplane,
         signals,
         &mut inputs,
         &mut stop_reply,
@@ -1451,6 +1450,7 @@ fn host_tun_mtu(raw: Option<usize>, ipv6: bool) -> usize {
 
 async fn serve_config(
     cfg: member_config::Config,
+    dataplane: Option<crate::dco::Selection>,
     mut signals: Signals,
     inputs: &mut super::control::Server,
     stop_reply: &mut StopReply,
@@ -1482,8 +1482,6 @@ async fn serve_config(
         statistics_mode,
         statistics_endpoint,
         path_mode,
-        relay_backend,
-        kernel_endpoint,
         path_policy,
         governance,
         aggregate,
@@ -1639,11 +1637,13 @@ async fn serve_config(
         for (ticket, endpoints) in bootstraps {
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
         }
-        if let Some(backend) = relay_backend {
-            node.enable_member_relay(backend)?;
-        }
-        if kernel_endpoint {
-            node.enable_member_endpoint()?;
+        if let Some(selection) = dataplane {
+            match selection.mode {
+                crate::dco::Mode::Relay => node.enable_member_relay(selection.relay_backend())?,
+                crate::dco::Mode::Endpoint if selection.kernel() => node.enable_member_endpoint()?,
+                crate::dco::Mode::Endpoint => {}
+            }
+            node.dataplane = Some(selection);
         }
         configure_member_peering(node, peering, &service_dir, host_start)?;
         let mut links = Vec::with_capacity(peering_dynamic.len());
@@ -1968,8 +1968,8 @@ async fn serve_config(
                             // Same value the `ready` line reports, so `show`/`stats` can state how
                             // this node is bound instead of guessing from a local configuration.
                             "policy":node.policy_name(),
-                            "kernel_relay":{"enabled":node.kernel_relay_selected(),"active":node.kernel_relay_active()},
-                            "kernel_endpoint":{"enabled":kernel_endpoint,"active":node.kernel_endpoint_epochs().next().is_some()},
+                            "kernel_relay":node.kernel_status(crate::dco::Mode::Relay),
+                            "kernel_endpoint":node.kernel_status(crate::dco::Mode::Endpoint),
                             "kernel_dataplane":node.kernel_statistics(),
                             "members":node.trust.members.len(),
                             "peers":peer_status(&node,now),

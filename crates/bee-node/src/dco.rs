@@ -33,6 +33,7 @@ const BOUND_CONTROL: u32 = 8;
 const BIND_LEASE: u32 = 16;
 const TABLE_UPDATE: u32 = 32;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Relay,
     Endpoint,
@@ -44,12 +45,71 @@ pub enum RelayBackend {
     Kernel,
 }
 
-impl RelayBackend {
-    pub(crate) fn from_kernel(enabled: bool) -> Self {
-        if enabled {
-            Self::Kernel
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Preference {
+    Userspace,
+    Kernel,
+    Auto,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Selection {
+    pub mode: Mode,
+    pub requested: Preference,
+    pub fallback_reason: Option<&'static str>,
+}
+
+impl Preference {
+    pub(crate) fn parse(value: &serde_json::Value) -> Option<Self> {
+        match value {
+            serde_json::Value::Bool(true) => Some(Self::Kernel),
+            serde_json::Value::Bool(false) => Some(Self::Userspace),
+            serde_json::Value::String(s) if s == "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn select(self, mode: Mode, ipv6: bool) -> io::Result<Selection> {
+        let mut selection = Selection {
+            mode,
+            requested: self,
+            fallback_reason: None,
+        };
+        if self == Self::Userspace {
+            return Ok(selection);
+        }
+        let check = match mode {
+            Mode::Relay => Binding::check_relay(ipv6),
+            Mode::Endpoint => Binding::check_endpoint(ipv6),
+        };
+        // 仅在授权和绑定前降级，异常响应不能当作缺少能力。
+        if let Err(error) = check {
+            if self != Self::Auto {
+                return Err(error);
+            }
+            selection.fallback_reason = Some(match error.kind() {
+                io::ErrorKind::NotFound => "DCO_FAMILY_NOT_FOUND",
+                io::ErrorKind::Unsupported => "DCO_FEATURES_UNSUPPORTED",
+                io::ErrorKind::PermissionDenied => "DCO_PERMISSION_DENIED",
+                io::ErrorKind::TimedOut => "DCO_CHECK_TIMEOUT",
+                _ => return Err(error),
+            });
+        }
+        Ok(selection)
+    }
+}
+
+impl Selection {
+    pub(crate) fn kernel(self) -> bool {
+        self.requested != Preference::Userspace && self.fallback_reason.is_none()
+    }
+
+    pub(crate) fn relay_backend(self) -> RelayBackend {
+        if self.kernel() {
+            RelayBackend::Kernel
         } else {
-            Self::Userspace
+            RelayBackend::Userspace
         }
     }
 }

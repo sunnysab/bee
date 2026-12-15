@@ -138,6 +138,9 @@ impl<'a> Field<'a> {
     fn number(&self) -> Result<u64> {
         self.value.as_u64().ok_or_else(|| self.invalid())
     }
+    fn backend(&self) -> Result<crate::dco::Preference> {
+        crate::dco::Preference::parse(self.value).ok_or_else(|| self.invalid())
+    }
     fn flag(&self) -> Result<bool> {
         self.value.as_bool().ok_or_else(|| self.invalid())
     }
@@ -1602,7 +1605,7 @@ pub(super) fn hot_options(
             wall,
             node.dedicated_relay().then_some(node.limits.neighbors),
         )?;
-        if !node.kernel_endpoints.is_empty() && !compatible_endpoint_pins(&pins, &binds) {
+        if node.endpoint_configured() && !compatible_endpoint_pins(&pins, &binds) {
             return Err(diagnostic("DCO_INCOMPATIBLE_CONFIG", "$.bootstraps"));
         }
         Some(pins)
@@ -1719,8 +1722,7 @@ pub(super) struct Config {
     pub statistics_mode: &'static str,
     pub statistics_endpoint: Option<String>,
     pub path_mode: ScheduleMode,
-    pub relay_backend: Option<crate::dco::RelayBackend>,
-    pub kernel_endpoint: bool,
+    pub dataplane: Option<(crate::dco::Mode, crate::dco::Preference)>,
     pub aggregate: Option<AggregateConfig>,
     pub exposure_enabled: bool,
     pub management: crate::management::Config,
@@ -2039,10 +2041,12 @@ impl Config {
         let signer = signer_file.map(|path| identity::load(&path)).transpose()?;
         let relay_backend = cfg
             .optional("kernel_relay")
-            .map(|field| field.flag())
+            .map(|field| field.backend())
             .transpose()?
-            .filter(|enabled| *enabled || (ticket.claims.relay && !ticket.claims.data))
-            .map(crate::dco::RelayBackend::from_kernel);
+            .filter(|backend| {
+                *backend != crate::dco::Preference::Userspace
+                    || (ticket.claims.relay && !ticket.claims.data)
+            });
         let bootstraps = bootstraps(
             &cfg,
             network,
@@ -2052,11 +2056,12 @@ impl Config {
             initial,
             relay_backend.map(|_| limits.neighbors),
         )?;
-        let kernel_endpoint = cfg
+        let endpoint_backend = cfg
             .optional("kernel_endpoint")
-            .map(|field| field.flag())
+            .map(|field| field.backend())
             .transpose()?
-            .unwrap_or(false);
+            .filter(|backend| *backend != crate::dco::Preference::Userspace);
+        let kernel_endpoint = endpoint_backend.is_some();
         if (relay_backend.is_some() || kernel_endpoint)
             && (mode != runtime::Mode::Userspace
                 || native
@@ -2197,8 +2202,9 @@ impl Config {
             statistics_mode,
             statistics_endpoint,
             path_mode,
-            relay_backend,
-            kernel_endpoint,
+            dataplane: relay_backend
+                .map(|backend| (crate::dco::Mode::Relay, backend))
+                .or_else(|| endpoint_backend.map(|backend| (crate::dco::Mode::Endpoint, backend))),
             aggregate,
             exposure_enabled,
             management,

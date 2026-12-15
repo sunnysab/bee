@@ -61,7 +61,7 @@ fn changed_field(fields: &[&'static str]) -> Option<&'static str> {
 }
 
 struct Candidate {
-    relay_backend: Option<crate::dco::RelayBackend>,
+    relay_backend: Option<crate::dco::Selection>,
     document: DocumentMut,
     value: Value,
     fields: connectivity::ReloadFields,
@@ -211,7 +211,7 @@ impl Reload {
             return Err(Error::Invalid("RELOAD_BUSY"));
         }
         let mut patch = flatten(patch)?;
-        if (node.dedicated_relay() || !node.kernel_endpoints.is_empty())
+        if (node.dedicated_relay() || node.endpoint_configured())
             && patch.keys().any(|key| key.starts_with("connectivity."))
         {
             return Err(Error::Invalid("RESTART_REQUIRED"));
@@ -227,11 +227,11 @@ impl Reload {
                     if !node.dedicated_relay() {
                         return Err(Error::Invalid("RESTART_REQUIRED"));
                     }
-                    let enabled = value.as_bool().ok_or(BAD)?;
-                    if enabled {
-                        crate::dco::Binding::check_relay(node.transports.udp_local(0)?.is_ipv6())?;
-                    }
-                    relay_backend = Some(crate::dco::RelayBackend::from_kernel(enabled));
+                    let preference = crate::dco::Preference::parse(value).ok_or(BAD)?;
+                    relay_backend = Some(preference.select(
+                        crate::dco::Mode::Relay,
+                        node.transports.udp_local(0)?.is_ipv6(),
+                    )?);
                     replace(document.as_table_mut(), "kernel_relay", value)?;
                     changes.push("kernel_relay");
                 }
@@ -592,12 +592,14 @@ impl Reload {
                 reason.get_or_insert("BOOTSTRAP_ACTIVATION_FAILED");
             }
         }
-        if let Some(backend) = candidate.relay_backend {
+        if let Some(selection) = candidate.relay_backend {
             self.failed_relay = node
-                .set_relay_backend(backend, context.wall, context.now)
+                .set_relay_backend(selection.relay_backend(), context.wall, context.now)
                 .is_err();
             if self.failed_relay {
                 reason.get_or_insert("RELAY_ACTIVATION_FAILED");
+            } else {
+                node.dataplane = Some(selection);
             }
         }
         if candidate.fields.stun {
