@@ -6,7 +6,7 @@ pkgdesc='Bee Mesh member'
 arch=('x86_64' 'aarch64')
 url='https://github.com/sunnysab/bee'
 license=('GPL-3.0-only')
-depends_x86_64=('glibc>=2.39' 'systemd' 'iproute2' 'nftables')
+depends_x86_64=('glibc>=2.39' 'libgcc' 'systemd' 'iproute2' 'nftables')
 depends_aarch64=('systemd' 'iproute2' 'nftables')
 # 原包名是 bee。改名后靠 provides/replaces 让 `pacman -Syu` 把已装的 bee 换成
 # bee-cli；依赖 `bee` 的第三方配方仍由本包满足。
@@ -35,7 +35,7 @@ sha256sums_x86_64=("$(sum_of bee)")
 aarch64_sum=$(sum_of bee-aarch64)
 sha256sums_aarch64=("${aarch64_sum:-SKIP}")
 if [[ $CARCH == aarch64 && -z $aarch64_sum ]]; then
-    printf 'bee-cli: 缺少 aarch64 的 bee；先运行 scripts/package-arm64.sh 和 packaging/arch/prepare.sh\n' >&2
+    printf 'bee-cli: 缺少 aarch64 的 bee；先运行 scripts/package-arm64.sh 和 packaging/arch/prepare.sh --cli-only\n' >&2
     return 1
 fi
 

@@ -111,11 +111,17 @@ Arch 的用户态程序分成两个包，取代原来的单个 `bee`：
 WebKitGTK/pnpm 依赖塞进 CLI 的构建环境，两个包依赖与架构面（GUI 只有 x86_64）也不同，
 所以分成 `packaging/arch/bee-cli/` 与 `packaging/arch/bee-apiary/` 两个目录。
 
-前置：`base-devel`、`systemd`；`bee-cli` 另需 `iproute2` 和 `nftables`，x86_64 还需 glibc 2.39 以上；
+前置：`base-devel`、`systemd`；`bee-cli` 另需 `iproute2` 和 `nftables`，x86_64 还需 `libgcc` 和 glibc 2.39 以上；
 `bee-apiary` 运行时要 GTK3、WebKitGTK 4.1、polkit。
 
-两个 PKGBUILD 都是**预编译**配方，不编译 Rust/前端。构建产物与校验和由
-`packaging/arch/prepare.sh` 准备：
+两个 PKGBUILD 均使用预编译产物。只构建 CLI 时，在 x86_64 开发机的仓库根目录执行以下命令，无需安装前端工具或构建 Apiary。已有 `target/release/bee` 时可以省略 `--build`。如果设置了 `CARGO_TARGET_DIR`，构建和准备软件包时应使用同一个目录。
+
+```sh
+packaging/arch/prepare.sh --cli-only --build
+(cd packaging/arch/bee-cli && makepkg)
+```
+
+同时打包 CLI 和 Apiary 时执行以下命令。
 
 ```sh
 packaging/arch/prepare.sh --build     # cargo build + pnpm tauri build，然后复制输入并写入 SOURCES
