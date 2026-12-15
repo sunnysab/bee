@@ -153,36 +153,91 @@ impl Node {
         if runtime.bind_stale || !self.access_gate.local_packet_acl.is_empty() {
             return Ok(None);
         }
-        // 每条端点授权使用同一个相邻节点，两个方向必须是相反的已签名路径。
-        let Some((out, route, hops, hop, label, input)) =
-            runtime.source_paths.iter().find_map(|&id| {
-                let route = runtime.paths.route(id, now / 1000).ok()?;
-                let hops = runtime.paths.hops(id)?;
-                let hop = self.neighbor_epoch(route.next)?;
-                let mode = IngressMode::HopAuth { epoch: hop };
-                if route.peer != peer
-                    || route.epoch != epoch
-                    || route.mode != mode
-                    || !runtime.policy.live_neighbors.contains(&route.next)
-                {
-                    return None;
-                }
-                let (label, input) = runtime.paths.labels.bindings().find(|(_, b)| {
-                    b.state == State::Active
-                        && b.scope == SessionScope::Member(self.trust.network)
-                        && b.ingress == route.next
-                        && b.mode == mode
-                        && b.action == Action::Deliver { peer, epoch }
-                        && runtime
-                            .paths
-                            .hops(b.path)
-                            .is_some_and(|incoming| incoming.iter().rev().eq(hops))
-                })?;
-                Some((id, route, hops, hop, label, input))
+        let prefer_relay = matches!(
+            runtime.effective_path_rule(peer),
+            Some(bee_core::path_policy::Effective::Rule {
+                route: bee_core::path_policy::RoutePolicy::PreferRelay,
+                ..
             })
-        else {
+        );
+        let mut best = None;
+        let mut rejected = None;
+        for &out in &runtime.source_paths {
+            let Ok(route) = runtime.paths.route(out, now / 1000) else {
+                continue;
+            };
+            if route.peer != peer
+                || route.epoch != epoch
+                || !runtime.policy.live_neighbors.contains(&route.next)
+            {
+                continue;
+            }
+            let Some(hops) = runtime.paths.hops(out) else {
+                continue;
+            };
+            let Some(hop) = self.neighbor_epoch(route.next) else {
+                continue;
+            };
+            if route.mode != (IngressMode::HopAuth { epoch: hop }) {
+                continue;
+            }
+            for (label, input) in runtime.paths.labels.bindings() {
+                if input.state != State::Active
+                    || input.scope != SessionScope::Member(self.trust.network)
+                    || input.ingress != route.next
+                    || input.mode != route.mode
+                    || input.action != (Action::Deliver { peer, epoch })
+                    || !runtime
+                        .paths
+                        .hops(input.path)
+                        .is_some_and(|incoming| incoming.iter().rev().eq(hops))
+                {
+                    continue;
+                }
+                // 两端看到的收发方向相反，按同一节点顺序比较路径对，避免各自选中不同的中继。
+                let pair = if local < peer {
+                    (out, input.path)
+                } else {
+                    (input.path, out)
+                };
+                let rank = (prefer_relay && hops.len() == 2, hops.len(), pair);
+                if best.as_ref().is_some_and(|(current, _)| *current <= rank) {
+                    continue;
+                }
+                match self.authorize_pair(out, &route, label, input, now) {
+                    Ok(Some(grant)) => best = Some((rank, grant)),
+                    Ok(None) => {}
+                    Err(error @ Error::Invalid(_)) => rejected = Some(error),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        match (best, rejected) {
+            (Some((_, grant)), _) => Ok(Some(grant)),
+            (None, Some(error)) => Err(error),
+            (None, None) => Ok(None),
+        }
+    }
+
+    fn authorize_pair(
+        &self,
+        out: bee_core::PathId,
+        route: &bee_path::Outbound,
+        label: u16,
+        input: &bee_core::label::Binding,
+        now: u64,
+    ) -> Result<Option<(Grant, u32)>> {
+        let local = self.id();
+        let peer = route.peer;
+        let epoch = route.epoch;
+        let IngressMode::HopAuth { epoch: hop } = route.mode else {
             return Ok(None);
         };
+        let runtime = &self.path_runtime;
+        let hops = runtime
+            .paths
+            .hops(out)
+            .ok_or(Error::Invalid("UNKNOWN_PATH"))?;
         self.check_data_access(input.path, route.next, input.action, now)?;
         let (remote, until) = self.kernel_address(route.next, now)?;
         runtime.path_policy_family(input.path, Some(remote.is_ipv6()), local)?;
