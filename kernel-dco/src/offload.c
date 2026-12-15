@@ -33,6 +33,7 @@ struct bee_hop_record {
 } __packed;
 
 struct bee_direction {
+	refcount_t refs;
 	struct bee_hop_path path;
 	u8 tx_path[16], tx_generation[4];
 	struct hmac_sha256_key rx, tx;
@@ -45,12 +46,17 @@ struct bee_offload {
 	struct bee_endpoint *endpoint;
 	u64 expirations;
 	unsigned int count;
-	struct bee_direction directions[];
+	struct bee_direction *directions[];
 };
 
 void bee_offload_free(struct bee_offload *offload, bool installed)
 {
 	if (offload) {
+		unsigned int i;
+
+		for (i = 0; i < offload->count; i++)
+			if (refcount_dec_and_test(&offload->directions[i]->refs))
+				kfree_sensitive(offload->directions[i]);
 		if (installed)
 			key_revoke(offload->key);
 		key_put(offload->key);
@@ -59,7 +65,22 @@ void bee_offload_free(struct bee_offload *offload, bool installed)
 	}
 }
 
-struct bee_offload *bee_offload_create(u32 serial, bool endpoint)
+static int bee_compare_label(const void *key, const void *entry)
+{
+	const struct bee_direction *direction = *(struct bee_direction *const *)entry;
+
+	return *(const u16 *)key - ntohs(direction->path.incoming);
+}
+
+static struct bee_direction *bee_find_label(struct bee_offload *offload, u16 label)
+{
+	struct bee_direction **slot = __inline_bsearch(&label, offload->directions, offload->count,
+						      sizeof(*slot), bee_compare_label);
+
+	return slot ? *slot : NULL;
+}
+
+struct bee_offload *bee_offload_create(u32 serial, bool endpoint, struct bee_offload *old)
 {
 	const struct user_key_payload *payload;
 	const struct bee_hop_record *records;
@@ -69,6 +90,8 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint)
 	key_ref_t ref;
 	int err;
 
+	if (old && (old->endpoint || endpoint))
+		return ERR_PTR(-EINVAL);
 	ref = lookup_user_key(serial, 0, KEY_NEED_WRITE);
 	if (IS_ERR(ref))
 		return ERR_CAST(ref);
@@ -80,7 +103,7 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint)
 	err = -EINVAL;
 	if (key->type != &key_type_logon || !uid_eq(key->uid, current_fsuid()) ||
 	    !(endpoint ? str_has_prefix(key->description, "bee:endpoint:") :
-			 str_has_prefix(key->description, "bee:relay:")))
+			 str_has_prefix(key->description, old ? "bee:update:" : "bee:relay:")))
 		goto fail;
 	payload = user_key_payload_locked(key);
 	if (!payload || !payload->datalen)
@@ -119,11 +142,31 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint)
 		}
 	}
 	offload->key = key;
-	offload->count = count;
 	for (index = 0; index < count; index++) {
-		struct bee_direction *direction = &offload->directions[index];
+		struct bee_direction *direction;
 		const struct bee_endpoint_record *session = (const void *)(records + 1);
 
+		/* 两张表在 RCU 宽限期内共用同一把锁和重放窗口。 */
+		if (old) {
+			direction = bee_find_label(old, ntohs(records[index].path.incoming));
+			if (direction) {
+				if (memcmp(&direction->path, &records[index].path, sizeof(direction->path)) ||
+				    memchr_inv(records[index].rx, 0, 32) || memchr_inv(records[index].tx, 0, 32))
+					goto fail_table;
+				refcount_inc(&direction->refs);
+				offload->directions[offload->count++] = direction;
+				continue;
+			}
+			if (!memchr_inv(records[index].rx, 0, 32) || !memchr_inv(records[index].tx, 0, 32))
+				goto fail_table;
+		}
+		direction = kzalloc(sizeof(*direction), GFP_KERNEL);
+		if (!direction) {
+			err = -ENOMEM;
+			goto fail_table;
+		}
+		refcount_set(&direction->refs, 1);
+		offload->directions[offload->count++] = direction;
 		direction->path = records[index].path;
 		memcpy(direction->tx_path, endpoint ? session->tx_path : direction->path.path, 16);
 		memcpy(direction->tx_generation, endpoint ? session->tx_generation : direction->path.generation, 4);
@@ -133,10 +176,22 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint)
 	}
 	up_read(&key->sem);
 	return offload;
+fail_table:
+	up_read(&key->sem);
+	bee_offload_free(offload, false);
+	return ERR_PTR(err);
 fail:
 	up_read(&key->sem);
 	key_ref_put(ref);
 	return ERR_PTR(err);
+}
+
+int bee_offload_replace(struct bee_offload *old, struct bee_offload *next, u32 seconds)
+{
+	if (!bee_offload_active(old) || key_validate(next->key))
+		return -ETIME;
+	next->expirations = old->expirations;
+	return bee_lease_set(seconds, true);
 }
 
 void bee_offload_start(struct bee_offload *offload, u32 seconds)
@@ -201,7 +256,7 @@ static bool bee_hop_mac(const struct bee_direction *direction, struct sk_buff *s
 
 void bee_endpoint_xmit(struct bee_offload *offload, struct sk_buff *skb)
 {
-	const struct bee_direction *direction = &offload->directions[0];
+	const struct bee_direction *direction = offload->directions[0];
 	unsigned int len = skb->len;
 
 	if (!offload->endpoint || !bee_offload_active(offload) ||
@@ -218,13 +273,6 @@ void bee_endpoint_xmit(struct bee_offload *offload, struct sk_buff *skb)
 		atomic64_inc(&bee_stats.tx_udp_errors);
 	else
 		atomic64_inc(&bee_stats.tx_udp_sent);
-}
-
-static int bee_compare_label(const void *key, const void *entry)
-{
-	const struct bee_direction *direction = entry;
-
-	return *(const u16 *)key - ntohs(direction->path.incoming);
 }
 
 int bee_offload_receive(struct bee_offload *offload, struct sk_buff *skb)
@@ -246,8 +294,7 @@ int bee_offload_receive(struct bee_offload *offload, struct sk_buff *skb)
 		goto drop;
 	len = skb->len - sizeof(struct udphdr) - BEE_HOP_TAG;
 	label = bee_data_label(header, len);
-	direction = __inline_bsearch(&label, offload->directions, offload->count,
-				     sizeof(*direction), bee_compare_label);
+	direction = bee_find_label(offload, label);
 	if (!direction || (offload->endpoint ? (header[0] != 0x11 || !netif_running(bee_dev)) : header[1] <= 1) ||
 	    len + BEE_HOP_TAG > ntohs(direction->path.budget) ||
 	    ip_hdr(skb)->saddr != direction->path.source ||

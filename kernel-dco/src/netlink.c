@@ -24,6 +24,7 @@ enum {
 	BEE_DCO_CMD_KEY_INSTALL,
 	BEE_DCO_CMD_RELAY_SET,
 	BEE_DCO_CMD_ENDPOINT_SET,
+	BEE_DCO_CMD_RELAY_REPLACE,
 };
 enum {
 	BEE_DCO_A_PAYLOAD = BEE_DCO_A_MAX + 1,
@@ -43,7 +44,8 @@ enum {
 	BEE_DCO_A_KEY_SERIAL,
 	BEE_DCO_A_KEY_EPOCH,
 	BEE_DCO_A_KEY_INSTALLED,
-	BEE_DCO_A_EXT_MAX = BEE_DCO_A_KEY_INSTALLED,
+	BEE_DCO_A_NEXT_SERIAL,
+	BEE_DCO_A_EXT_MAX = BEE_DCO_A_NEXT_SERIAL,
 };
 
 #define BEE_KEY_LEN 32
@@ -99,6 +101,7 @@ static const struct nla_policy prefix_policy[BEE_DCO_PREFIX_A_MAX + 1] = {
 };
 
 static const struct nla_policy bee_policy[BEE_DCO_A_EXT_MAX + 1] = {
+	[BEE_DCO_A_NEXT_SERIAL] = { .type = NLA_U32 },
 	[BEE_DCO_A_KEY_SERIAL] = { .type = NLA_U32 },
 	[BEE_DCO_A_KEY_EPOCH] = { .type = NLA_U32 },
 	[BEE_DCO_A_PAYLOAD] = { .type = NLA_BINARY },
@@ -206,7 +209,7 @@ static int bee_caps_get(struct sk_buff *skb, struct genl_info *info)
 	if (!hdr || nla_put_u32(reply, BEE_DCO_A_FEATURES,
 				BEE_DCO_FEATURE_CONFIG | BEE_DCO_FEATURE_RELAY |
 				BEE_DCO_FEATURE_ENDPOINT | BEE_DCO_FEATURE_BOUND_CONTROL |
-				BEE_DCO_FEATURE_BIND_LEASE)) {
+				BEE_DCO_FEATURE_BIND_LEASE | BEE_DCO_FEATURE_RELAY_REPLACE)) {
 		nlmsg_free(reply);
 		return -EMSGSIZE;
 	}
@@ -567,12 +570,17 @@ static int bee_socket_control(struct sk_buff *skb, struct genl_info *info)
 	struct nlattr *fd = info->attrs[BEE_DCO_A_SOCKET_FD];
 	struct nlattr *seconds = info->attrs[BEE_DCO_A_LEASE_SECONDS];
 
-	if (!!seconds != (info->genlhdr->cmd == BEE_DCO_CMD_LEASE_SET) ||
+	struct nlattr *next = info->attrs[BEE_DCO_A_NEXT_SERIAL];
+
+	if (!!next != (info->genlhdr->cmd == BEE_DCO_CMD_RELAY_REPLACE) ||
+	    (next && (!serial || !nla_get_u32(next) || nla_get_u32(next) == nla_get_u32(serial))) ||
+	    !!seconds != (info->genlhdr->cmd != BEE_DCO_CMD_SOCKET_CLEAR) ||
 	    !!serial != !!fd || (serial && (!nla_get_u32(serial) || nla_get_u32(fd) > INT_MAX)))
 		return -EINVAL;
 	return bee_dco_socket_control(fd ? (int)nla_get_u32(fd) : -1,
 				      serial ? nla_get_u32(serial) : 0,
-				      seconds ? nla_get_u32(seconds) : 0);
+				      seconds ? nla_get_u32(seconds) : 0,
+				      next ? nla_get_u32(next) : 0);
 }
 
 static int bee_lease_get_cmd(struct sk_buff *skb, struct genl_info *info)
@@ -628,6 +636,8 @@ static int bee_config_cmd(struct sk_buff *skb, struct genl_info *info)
 }
 
 static const struct genl_small_ops bee_dco_ops[] = {
+	{ .cmd = BEE_DCO_CMD_RELAY_REPLACE, .doit = bee_socket_control,
+	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_ENDPOINT_SET, .doit = bee_config_cmd,
 	  .flags = GENL_ADMIN_PERM },
 	{ .cmd = BEE_DCO_CMD_RELAY_SET, .doit = bee_config_cmd,
