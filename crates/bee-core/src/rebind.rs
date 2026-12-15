@@ -603,6 +603,18 @@ impl Rebindings {
         before - self.candidates.len()
     }
 
+    /// 本地监听被替换后撤回旧候选和选路，保留代次下限及冷却期限。
+    pub fn invalidate_socket(&mut self, network: NetworkId, socket: u32) {
+        self.candidates.retain(|_, entry| {
+            entry.candidate.network != network || entry.candidate.socket != socket
+        });
+        for ((owner, _, index), seat) in &mut self.seats {
+            if *owner == network && *index == socket {
+                seat.active = false;
+            }
+        }
+    }
+
     /// Revocation or neighbour failure. The generation watermark of the live socket records
     /// survives, so a replayed reply cannot reopen a retired transport.
     pub fn invalidate_peer(&mut self, network: NetworkId, peer: NeighborId) -> usize {
@@ -1464,6 +1476,21 @@ mod tests {
         r.observe(obs(newer, 1_000), 2).unwrap();
         r.reserve_probe(newer.transport, 10, 2).unwrap();
         assert_eq!(r.commit(&newer, 2).unwrap().previous, None);
+        let mut other = challenge(5, 0x22);
+        other.socket += 1;
+        r.observe(obs(other, 1_000), 2).unwrap();
+        r.reserve_probe(other.transport, 10, 2).unwrap();
+        r.commit(&other, 2).unwrap();
+        r.invalidate_socket(other.network, other.socket);
+        let retired = r.current(other.network, other.peer, other.socket).unwrap();
+        assert!(!retired.active);
+        assert_eq!(retired.generation, other.generation);
+        assert!(r.pending(other.transport).is_err());
+        assert!(
+            r.current(newer.network, newer.peer, newer.socket)
+                .unwrap()
+                .active
+        );
         // A retired Hop epoch removes every candidate bound to it.
         r.observe(obs(challenge(4, 0x25), 1_000), 3).unwrap();
         assert_eq!(r.invalidate_epoch([0x44; 16]), 3);
