@@ -8,7 +8,7 @@ sudo -u bee bee doctor --config /etc/bee/member/member.toml --only ports
 sudo -u bee bee doctor --json
 ```
 
-`--only` 接受 `version`、`config`、`ports`、`governance`、`connectivity` 或 `firewall`。检查出现错误时退出码为 1，参数错误为 2，仅有警告时为 0。JSON 输出的 `schema` 为 `bee.doctor.v1`，`checks` 中每项包含 `name`、`status`（`ok`、`warning` 或 `error`）和 `detail`，顶层还包含 `errors` 和 `warnings` 数量。
+`--only` 接受 `version`、`config`、`ports`、`governance`、`connectivity`、`dataplane` 或 `firewall`。检查出现错误时退出码为 1，参数错误为 2，仅有警告时为 0。JSON 输出的 `schema` 为 `bee.doctor.v1`，`checks` 中每项包含 `name`、`status`（`ok`、`warning` 或 `error`）和 `detail`，顶层还包含 `errors` 和 `warnings` 数量。
 
 ## 检查范围
 
@@ -16,5 +16,6 @@ sudo -u bee bee doctor --json
 - 配置检查解析 TOML；运行服务时还有其他语义校验。监听检查比较配置的端口与对应控制 socket 返回的实际 UDP 监听；显式 IP 地址同时进行比较。接口名只比较端口，无法确认监听地址属于所声明的接口；显式地址使用端口 `0` 时只核对 IP，实际端口由系统分配。
 - 材料检查身份、成员票据、状态目录和配置中的治理状态文件是否存在，以及属主和权限；不读取身份私钥。成员票据检查受信根、签名、有效期及票据自身的撤销标志，并与运行中的成员身份和网络比较；不能确认是否存在之后发布的撤销票据。
 - 治理检查报告服务运行视图是否就绪和 head 序号；它不重新读取磁盘链，也不核对其他成员的 head。跨网声明使用运行状态中已有的声明有效期，未报告的声明无法判断并给出警告；无法读取治理运行视图时报告错误。
-- 连通性检查报告已有的活动路径及 DHT 状态，不主动探测 bootstrap 或证明 DHT bootstrap 成功。没有活动路径并不等于对端不可达。
-- 防火墙检查仅显示已有 STUN 观测和监听地址；请自行检查宿主防火墙、持久规则及外部 UDP 可达性。STUN 地址不证明入站可达。
+- 数据面检查显示用户态、内核端点或内核中继。选择内核后端后，核对内核返回的绑定状态和有效端点数。未建立授权时报告警告。
+- 连通性检查报告已有的活动路径、跨网网关握手和 DHT 状态，不主动探测 bootstrap 或证明 DHT bootstrap 成功。没有活动路径并不等于对端不可达。
+- 防火墙检查仅显示已有 STUN 观测和监听地址；请自行检查宿主防火墙、持久规则及外部 UDP 可达性。STUN 地址不证明入站可达。公网映射变化时，请核对对端网关上的地址。若业务包已经到达虚拟接口，应用仍未收到数据，检查该接口的宿主入站规则和应用监听地址。

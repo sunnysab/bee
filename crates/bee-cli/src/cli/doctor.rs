@@ -92,6 +92,7 @@ fn options(args: &[String]) -> Option<Options> {
                     "ports",
                     "governance",
                     "connectivity",
+                    "dataplane",
                     "firewall",
                 ]
                 .contains(&value)
@@ -114,7 +115,7 @@ fn options(args: &[String]) -> Option<Options> {
 pub(super) fn run(args: &[String]) -> ExitCode {
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         println!(
-            "Usage: bee doctor [--config FILE] [--socket PATH] [--only version|config|ports|governance|connectivity|firewall] [--json]\n\nRead-only checks for a running Linux member. Run as the member user to read protected files."
+            "Usage: bee doctor [--config FILE] [--socket PATH] [--only version|config|ports|governance|connectivity|dataplane|firewall] [--json]\n\nRead-only checks for a running Linux member. Run as the member user to read protected files."
         );
         return ExitCode::SUCCESS;
     }
@@ -402,6 +403,35 @@ fn legacy_status(socket: &Path) -> Result<Value, String> {
     Ok(value)
 }
 
+fn dataplane(status: &Value) -> (Level, String) {
+    let (role, mode) = match (
+        status["kernel_endpoint"]["enabled"].as_bool(),
+        status["kernel_relay"]["enabled"].as_bool(),
+    ) {
+        (Some(false), Some(false)) => return (Level::Ok, "使用用户态数据面".into()),
+        (Some(true), Some(false)) => ("端点", "endpoint"),
+        (Some(false), Some(true)) => ("中继", "relay"),
+        _ => return (Level::Warning, "无法确定运行中的数据面模式".into()),
+    };
+    let state = &status["kernel_dataplane"];
+    if let Some(error) = state["error"].as_str() {
+        return (Level::Warning, format!("内核{role}状态查询失败，{error}"));
+    }
+    if state["mode"] != mode || state["active"] != true {
+        return (
+            Level::Warning,
+            format!("已选择内核{role}，当前无有效绑定，请核对成员授权、邻居握手和路径"),
+        );
+    }
+    match mode {
+        "endpoint" => match state["active_endpoints"].as_u64() {
+            Some(n) if n > 0 => (Level::Ok, format!("内核端点已生效，有效对端 {n} 个")),
+            _ => (Level::Warning, "内核未报告有效端点".into()),
+        },
+        _ => (Level::Ok, "内核中继已生效".into()),
+    }
+}
+
 fn inspect(options: &Options) -> Report {
     let mut report = Report::new();
     if selected(options, "version") {
@@ -548,9 +578,36 @@ fn inspect(options: &Options) -> Report {
             }
         }
     }
+    if selected(options, "dataplane") {
+        let (level, detail) = match &status {
+            Ok(value) => dataplane(value),
+            Err(error) => (Level::Error, error.clone()),
+        };
+        report.add("dataplane", level, detail);
+    }
     if selected(options, "connectivity") {
         match &status {
             Ok(value) => {
+                for mapping in value["peering"]["mappings"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let context = mapping["context"].as_str().unwrap_or("unknown");
+                    let handshake = mapping["handshake"].as_str().unwrap_or("unknown");
+                    match handshake {
+                        "not_applicable" => continue,
+                        "established" => report.add(
+                            "peering_handshake",
+                            Level::Ok,
+                            format!("{context} 已建立跨网会话，业务收发需另行验证"),
+                        ),
+                        _ => {
+                            let reason = mapping["last_rejection"].as_str().unwrap_or("暂无");
+                            report.add("peering_handshake", Level::Warning, format!("{context} 握手状态 {handshake}，最近拒绝原因 {reason}。请核对两侧配置的端点与当前外层地址"));
+                        }
+                    }
+                }
                 let dht = &value["connectivity_summary"]["dht"];
                 if dht["enabled"] == true {
                     report.add(
@@ -649,7 +706,7 @@ fn inspect(options: &Options) -> Report {
         report.add(
             "firewall",
             Level::Warning,
-            format!("监听 {binds}，STUN 观测 {external:?}；请自行核对防火墙和外部 UDP 可达性"),
+            format!("监听 {binds}，STUN 观测 {external:?}。请核对外层 UDP 可达性和宿主对 Bee 虚拟接口的入站规则"),
         );
     }
     report
