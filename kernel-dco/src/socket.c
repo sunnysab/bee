@@ -148,7 +148,7 @@ bool bee_dco_data_xmit(struct sk_buff *skb)
 	return handled;
 }
 
-int bee_dco_socket_set(u32 fd, u32 serial, bool endpoint)
+int bee_dco_socket_set(u32 fd, u32 serial, u32 seconds, bool endpoint)
 {
 	struct udp_tunnel_sock_cfg cfg = {
 		.encap_type = BEE_UDP_ENCAP_TYPE,
@@ -199,6 +199,8 @@ int bee_dco_socket_set(u32 fd, u32 serial, bool endpoint)
 		bee_mc_loop = inet_test_bit(MC_LOOP, sk);
 		cfg.sk_user_data = sock;
 		bee_binding_serial = serial;
+		if (offload)
+			bee_offload_start(offload, seconds);
 		rcu_assign_pointer(bee_active_offload, offload);
 		setup_udp_tunnel_sock(sock_net(sk), sk, &cfg);
 		rcu_assign_pointer(bee_socket, sock);

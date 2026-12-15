@@ -2,7 +2,7 @@
 
 `bee_dco.ko` 是 Linux 树外实验模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 UDP socket 上中继 Bee DATA，或作为一个 IPv4 对端的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
 
-`bee-node` 仍使用用户态后端。模块没有接入节点的成员、路径策略、包 ACL 和撤销通知。实验控制程序负责授权，限在自有隔离 QEMU 客体中使用。旧的 `BEED` 明文路径不提供认证，不能用于 VPN 通信。
+Linux 上的 `bee_node::dco::Binding` 提供显式控制接口。`Node` 默认使用用户态后端，模块没有自动接入节点的成员、路径策略、包 ACL 和撤销通知。实验控制程序负责授权，限在自有隔离 QEMU 客体中使用。旧的 `BEED` 明文路径不提供认证，不能用于 VPN 通信。
 
 ## 编译
 
@@ -16,13 +16,28 @@ modinfo ./bee_dco.ko
 
 默认 `KDIR` 是当前运行内核的构建目录。只在自有 QEMU 客体加载和测试模块，容器和网络命名空间共享宿主内核。
 
+## Linux Rust 控制接口
+
+调用方提供已绑定的独占 IPv4 UDP socket 和下述专用密钥的序列号。控制请求同步等待内核回复，单次接收等待上限为 1 秒。成功绑定后，通过 `binding.socket()` 处理控制报文，只在授权仍然有效时续约。不要把这个 socket 同时交给用户态 DATA 处理器。
+
+```rust
+use bee_node::dco::{Binding, Mode};
+use std::{io, net::UdpSocket};
+
+fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
+    Binding::attach(socket, Mode::Relay, serial, 3)
+}
+```
+
+端点使用 `Mode::Endpoint`。调用 `binding.renew(3)?` 显式续约，调用 `binding.detach()?` 解除绑定并关闭持有的 socket。控制操作失败时检查返回的系统错误；超时意味着执行结果未知，禁止用同一会话重新安装或在用户态继续处理。直接丢弃对象会关闭持有的描述符，释放端口的时机见下文。
+
 ## Bee DATA 中继
 
-使用 Generic Netlink family `bee_dco`，版本为 1。配置命令要求管理员权限。`CAPS_GET` 返回的 `FEATURES` 位掩码中，`0x02` 表示支持 `RELAY_SET`，`0x08` 表示续约和解绑会校验绑定身份。中继和端点都要求 `0x08` 及对应的模式能力。缺少所需能力时保留用户态后端，禁止改用 `SOCKET_SET` 发送真实 DATA。
+使用 Generic Netlink family `bee_dco`，版本为 1。配置命令要求管理员权限。`CAPS_GET` 返回的 `FEATURES` 位掩码中，`0x02` 表示支持 `RELAY_SET`，`0x08` 表示续约和解绑会校验绑定身份，`0x10` 表示支持绑定时设置租约。中继和端点都要求 `0x08`、`0x10` 及对应的模式能力。缺少所需能力时保留用户态后端，禁止改用 `SOCKET_SET` 发送真实 DATA。
 
-1. 在客体中绑定专用 IPv4 UDP socket，使用 `LEASE_SET` 设置有效租约。控制程序只为已验证来源地址、路径、方向密钥和有效期的全新路径签发授权，租约不得超过授权剩余期限。
+1. 在客体中绑定专用 IPv4 UDP socket。控制程序只为已验证来源地址、路径、方向密钥和有效期的全新路径签发授权，租约不得超过授权剩余期限。
 2. 在调用进程可写且归其所有的密钥环中创建专用 `logon` 密钥，描述以 `bee:relay:` 开头。载荷是按入向标签严格递增排列的记录，每条 166 字节，无填充。双向中继分别安装两条记录。
-3. 发送 `RELAY_SET`（15），携带 `SOCKET_FD`（21）和 `KEY_SERIAL`（30），属性均为本机字节序 `u32`。命令一次性绑定整个表，活动期间重复绑定返回 `EBUSY`。此表独立于明文路径的 peer、路由和 `KEY_INSTALL`。
+3. 发送 `RELAY_SET`（15），携带 `SOCKET_FD`（21）、`LEASE_SECONDS`（22）和 `KEY_SERIAL`（30），属性均为本机字节序 `u32`。命令一次性绑定整个表并启动租约，活动期间重复绑定返回 `EBUSY`。此表独立于明文路径的 peer、路由和 `KEY_INSTALL`。
 4. 加密绑定生效后，续约（`LEASE_SET`）和解绑（`SOCKET_CLEAR`，11）都必须携带原 socket 的 `SOCKET_FD` 和原授权的 `KEY_SERIAL`。只接受同一 socket 对象和序列号，旧绑定的请求返回 `ESTALE`。已过期或撤销的授权不能续约（`ETIME`），仍可显式解绑。
 5. 解绑命令停用绑定，等待网络读者退出，撤销专用密钥并清除内存。该密钥只用于一次绑定。更换路径或密钥时使用新的认证上下文；禁止用新序列号重新导入旧上下文来重置窗口。控制程序不能同时在用户态处理已交给内核的 DATA。
 
@@ -68,7 +83,7 @@ Generic Netlink family 版本为 1，`SOCKET_SET` 命令号为 10，`SOCKET_CLEA
 
 ## 控制面租约
 
-租约默认关闭，`RELAY_SET` 和 `ENDPOINT_SET` 要求已启用且未过期的租约。`LEASE_SET` 命令号为 12，需要管理员权限；属性 `LEASE_SECONDS` 编号为 22，本机字节序 `u32`，取值为 1 至 60 秒。加密绑定只通过 `LEASE_SET` 续约，安装、解绑和修改明文配置均不延长已有加密授权。未绑定加密后端时，成功执行的明文配置命令仍按当前租约时长续约。查询和自测命令不会续约。
+租约默认关闭，`RELAY_SET` 和 `ENDPOINT_SET` 在安装成功时启动租约。`LEASE_SET` 命令号为 12，需要管理员权限；属性 `LEASE_SECONDS` 编号为 22，本机字节序 `u32`，取值为 1 至 60 秒。加密绑定只通过 `LEASE_SET` 续约，重复安装、解绑和修改明文配置均不延长已有加密授权。未绑定加密后端时，成功执行的明文配置命令仍按当前租约时长续约。查询和自测命令不会续约。
 
 `LEASE_GET` 命令号为 13，返回属性 `LEASE_SECONDS`（22，`u32`）、`LEASE_ACTIVE`（23，`u8`）、`LEASE_REMAINING_MS`（24，`u32`）和 `LEASE_EXPIRATIONS`（25，`u64`），多字节数值均为本机字节序。过期时 active 仍为 1，剩余时间为 0。`STATE_GET` 新增 `TX_LEASE_EXPIRED` 属性（26，`u64`），统计因租约过期而丢弃的发送包。
 

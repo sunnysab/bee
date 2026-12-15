@@ -5,7 +5,7 @@
 #include <linux/types.h>
 
 struct sk_buff;
-int bee_dco_socket_set(u32 fd, u32 serial, bool endpoint);
+int bee_dco_socket_set(u32 fd, u32 serial, u32 seconds, bool endpoint);
 bool bee_dco_data_xmit(struct sk_buff *skb);
 int bee_dco_socket_control(int fd, u32 serial, u32 seconds);
 void bee_dco_expire_offload(void);

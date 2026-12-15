@@ -61,7 +61,6 @@ void bee_offload_free(struct bee_offload *offload, bool installed)
 
 struct bee_offload *bee_offload_create(u32 serial, bool endpoint)
 {
-	struct bee_dco_lease_snapshot lease;
 	const struct user_key_payload *payload;
 	const struct bee_hop_record *records;
 	unsigned int count, index;
@@ -70,9 +69,6 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint)
 	key_ref_t ref;
 	int err;
 
-	bee_lease_get(&lease);
-	if (!lease.active || !lease.remaining_ms)
-		return ERR_PTR(-ETIME);
 	ref = lookup_user_key(serial, 0, KEY_NEED_WRITE);
 	if (IS_ERR(ref))
 		return ERR_CAST(ref);
@@ -124,7 +120,6 @@ struct bee_offload *bee_offload_create(u32 serial, bool endpoint)
 	}
 	offload->key = key;
 	offload->count = count;
-	offload->expirations = lease.expirations;
 	for (index = 0; index < count; index++) {
 		struct bee_direction *direction = &offload->directions[index];
 		const struct bee_endpoint_record *session = (const void *)(records + 1);
@@ -142,6 +137,15 @@ fail:
 	up_read(&key->sem);
 	key_ref_put(ref);
 	return ERR_PTR(err);
+}
+
+void bee_offload_start(struct bee_offload *offload, u32 seconds)
+{
+	struct bee_dco_lease_snapshot lease;
+
+	bee_lease_set(seconds, false);
+	bee_lease_get(&lease);
+	offload->expirations = lease.expirations;
 }
 
 bool bee_offload_active(const struct bee_offload *offload)

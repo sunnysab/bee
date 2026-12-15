@@ -1,0 +1,155 @@
+use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_GENERIC};
+use std::{io, net::UdpSocket, os::fd::AsRawFd};
+
+const CTRL: u16 = 16;
+const GET_FAMILY: u8 = 3;
+const CAPS_GET: u8 = 1;
+const SOCKET_CLEAR: u8 = 11;
+const LEASE_SET: u8 = 12;
+const RELAY_SET: u8 = 15;
+const ENDPOINT_SET: u8 = 16;
+const SOCKET_FD: u16 = 21;
+const LEASE_SECONDS: u16 = 22;
+const KEY_SERIAL: u16 = 30;
+const BOUND_CONTROL: u32 = 8;
+const BIND_LEASE: u32 = 16;
+
+pub enum Mode {
+    Relay,
+    Endpoint,
+}
+
+pub struct Binding {
+    socket: UdpSocket,
+    family: u16,
+    serial: u32,
+}
+
+impl Binding {
+    pub fn attach(socket: UdpSocket, mode: Mode, serial: u32, seconds: u32) -> io::Result<Self> {
+        if serial == 0 || !socket.local_addr()?.is_ipv4() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let (command, required) = match mode {
+            Mode::Relay => (RELAY_SET, BOUND_CONTROL | 2),
+            Mode::Endpoint => (ENDPOINT_SET, BOUND_CONTROL | 4),
+        };
+        let family = u16::from_ne_bytes(attribute(
+            &request(CTRL, GET_FAMILY, &[(2, b"bee_dco\0")], false)?,
+            1,
+        )?);
+        let features = u32::from_ne_bytes(attribute(&request(family, CAPS_GET, &[], false)?, 1)?);
+        if features & (required | BIND_LEASE) != required | BIND_LEASE {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let binding = Self {
+            socket,
+            family,
+            serial,
+        };
+        binding.control(command, Some(lease(seconds)?))?;
+        Ok(binding)
+    }
+
+    pub fn socket(&self) -> &UdpSocket {
+        &self.socket
+    }
+
+    pub fn renew(&self, seconds: u32) -> io::Result<()> {
+        self.control(LEASE_SET, Some(lease(seconds)?))
+    }
+
+    pub fn detach(self) -> io::Result<()> {
+        self.control(SOCKET_CLEAR, None)
+    }
+
+    fn control(&self, command: u8, seconds: Option<[u8; 4]>) -> io::Result<()> {
+        let fd = self.socket.as_raw_fd().to_ne_bytes();
+        let serial = self.serial.to_ne_bytes();
+        let mut attrs = vec![(SOCKET_FD, fd.as_slice()), (KEY_SERIAL, serial.as_slice())];
+        if let Some(seconds) = &seconds {
+            attrs.push((LEASE_SECONDS, seconds));
+        }
+        request(self.family, command, &attrs, true)?;
+        Ok(())
+    }
+}
+
+fn lease(seconds: u32) -> io::Result<[u8; 4]> {
+    if !(1..=60).contains(&seconds) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(seconds.to_ne_bytes())
+}
+
+fn attribute<const SIZE: usize>(mut bytes: &[u8], kind: u16) -> io::Result<[u8; SIZE]> {
+    while bytes.len() >= 4 {
+        let len = u16::from_ne_bytes([bytes[0], bytes[1]]) as usize;
+        if len < 4 || len.next_multiple_of(4) > bytes.len() {
+            break;
+        }
+        if u16::from_ne_bytes([bytes[2], bytes[3]]) == kind {
+            return bytes[4..len]
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidData.into());
+        }
+        bytes = &bytes[len.next_multiple_of(4)..];
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
+fn request(family: u16, command: u8, attrs: &[(u16, &[u8])], ack: bool) -> io::Result<Vec<u8>> {
+    let socket = Socket::new(NETLINK_GENERIC)?;
+    socket.set_non_blocking(true)?;
+    let mut message = vec![0; 20];
+    message[4..6].copy_from_slice(&family.to_ne_bytes());
+    message[6..8].copy_from_slice(&(if ack { 5u16 } else { 1 }).to_ne_bytes());
+    message[8..12].copy_from_slice(&1u32.to_ne_bytes());
+    message[16] = command;
+    message[17] = 1;
+    for (kind, value) in attrs {
+        message.extend((4 + value.len() as u16).to_ne_bytes());
+        message.extend(kind.to_ne_bytes());
+        message.extend_from_slice(value);
+        message.resize(message.len().next_multiple_of(4), 0);
+    }
+    let len = message.len() as u32;
+    message[..4].copy_from_slice(&len.to_ne_bytes());
+    let kernel = SocketAddr::new(0, 0);
+    if socket.send_to(&message, &kernel, 0)? != message.len() {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    let mut poll = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    match unsafe { libc::poll(&mut poll, 1, 1000) } {
+        -1 => return Err(io::Error::last_os_error()),
+        0 => return Err(io::ErrorKind::TimedOut.into()),
+        _ => {}
+    }
+    let mut reply = vec![0u8; 8192];
+    let (size, sender) = socket.recv_from(&mut reply.as_mut_slice(), 0)?;
+    if sender != kernel || size < 20 || reply[8..12] != 1u32.to_ne_bytes() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let len = u32::from_ne_bytes(reply[..4].try_into().unwrap()) as usize;
+    if len < 20 || len != size {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let kind = u16::from_ne_bytes([reply[4], reply[5]]);
+    if kind == libc::NLMSG_ERROR as u16 {
+        let status = i32::from_ne_bytes(reply[16..20].try_into().unwrap());
+        if (-4095..0).contains(&status) {
+            return Err(io::Error::from_raw_os_error(-status));
+        }
+        if ack && status == 0 {
+            return Ok(Vec::new());
+        }
+    } else if !ack && kind == family && reply[16] == if family == CTRL { 1 } else { command } {
+        reply.truncate(len);
+        return Ok(reply.split_off(20));
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}

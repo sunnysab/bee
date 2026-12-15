@@ -205,7 +205,8 @@ static int bee_caps_get(struct sk_buff *skb, struct genl_info *info)
 				BEE_DCO_CMD_CAPS_GET);
 	if (!hdr || nla_put_u32(reply, BEE_DCO_A_FEATURES,
 				BEE_DCO_FEATURE_CONFIG | BEE_DCO_FEATURE_RELAY |
-				BEE_DCO_FEATURE_ENDPOINT | BEE_DCO_FEATURE_BOUND_CONTROL)) {
+				BEE_DCO_FEATURE_ENDPOINT | BEE_DCO_FEATURE_BOUND_CONTROL |
+				BEE_DCO_FEATURE_BIND_LEASE)) {
 		nlmsg_free(reply);
 		return -EMSGSIZE;
 	}
@@ -547,14 +548,16 @@ void bee_dco_config_free(void)
 static int bee_socket_set(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nlattr *serial = info->attrs[BEE_DCO_A_KEY_SERIAL];
+	struct nlattr *seconds = info->attrs[BEE_DCO_A_LEASE_SECONDS];
 
 	if (!info->attrs[BEE_DCO_A_SOCKET_FD])
 		return -EINVAL;
-	if (!!serial != (info->genlhdr->cmd != BEE_DCO_CMD_SOCKET_SET) ||
+	if (!!seconds != !!serial || !!serial != (info->genlhdr->cmd != BEE_DCO_CMD_SOCKET_SET) ||
 	    (serial && !nla_get_u32(serial)))
 		return -EINVAL;
 	return bee_dco_socket_set(nla_get_u32(info->attrs[BEE_DCO_A_SOCKET_FD]),
 				  serial ? nla_get_u32(serial) : 0,
+				  seconds ? nla_get_u32(seconds) : 0,
 				  info->genlhdr->cmd == BEE_DCO_CMD_ENDPOINT_SET);
 }
 

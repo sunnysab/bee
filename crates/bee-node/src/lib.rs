@@ -68,6 +68,8 @@ mod bind;
 pub mod connectivity;
 #[cfg(target_os = "linux")]
 pub mod controller;
+#[cfg(target_os = "linux")]
+pub mod dco;
 #[cfg(all(test, target_os = "linux"))]
 mod device_fault_tests;
 #[cfg(test)]

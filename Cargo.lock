@@ -313,6 +313,7 @@ dependencies = [
  "libc",
  "mainline",
  "mimalloc",
+ "netlink-sys",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
