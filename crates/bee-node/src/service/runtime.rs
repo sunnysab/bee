@@ -2875,7 +2875,10 @@ mod tests {
         assert_eq!(entry.get("last_rejection"), Some(&Value::Null));
         assert_eq!(
             entry["traffic"],
-            json!({"tx_frames":0,"tx_bytes":0,"rx_frames":0,"rx_bytes":0})
+            json!({
+                "tx_frames":0,"tx_bytes":0,"rx_frames":0,"rx_bytes":0,
+                "tx_packets":0,"tx_fragmented_packets":0,"rx_packets":0,"rx_reassembled_packets":0
+            })
         );
         let lock = format!("peering-1-{}{remote_authority}.lock", hex(&context.bytes()));
         assert!(dir.0.join("service").join(&lock).is_file());
