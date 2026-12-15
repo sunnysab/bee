@@ -862,6 +862,10 @@ impl ObservedRouter {
 #[cfg(feature = "connectivity-mapping")]
 #[test]
 fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Result<()> {
+    // 提前返回或断言失败时，节点须在运行时等待阻塞线程前析构并通知发现线程停止。
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     let scratch = Scratch::new()?;
     // One real SDK server: all candidates use this observer, never a second bootstrap route.
     let testnet = mainline::Testnet::builder(1).build()?;
@@ -876,9 +880,6 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
     let mut nodes = pair(a, b)?;
     let node = &mut nodes[0];
     let own = mesh_addr(node)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     let answer = crate::connectivity::mapping::injected_discovery_watch(node, &runtime)?;
     node.enable_discovery(
         announcing_config(&scratch, b_id, bootstrap.clone()),
