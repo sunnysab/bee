@@ -1141,7 +1141,11 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
             .filter(|path| path.peer == peer.node)
             .peekable();
         if paths.peek().is_none() {
-            writeln!(out, "  route: none")?;
+            if peer.active_paths.is_some_and(|n| n > 0) {
+                writeln!(out, "  route: not reported")?;
+            } else {
+                writeln!(out, "  route: none")?;
+            }
         }
         for path in paths {
             if path.direct() {

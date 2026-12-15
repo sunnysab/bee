@@ -406,6 +406,11 @@ fn show_summarizes_observations_without_inventing_routes() {
     current["scheduler"]["paths"][1]["peer"] = json!(node(0xa1));
     current["diagnostics"]["reachable"][0]["active_paths"] = json!(2);
     current["diagnostics"]["reachable"][1]["active_paths"] = json!(0);
+    current["scheduler"]["paths_total"] = json!(3);
+    current["diagnostics"]["reachable"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"peer":node(0xd4),"active_paths":1}));
     current["connectivity"] = json!({
         "dht": {"enabled":true,"hints_count":0,"last_error":"DISCOVERY_LOOKUP_EMPTY",
                 "announce_enabled":true,"last_announce_error":"DHT_PUT_FAILED"},
@@ -429,6 +434,10 @@ fn show_summarizes_observations_without_inventing_routes() {
         "{text}"
     );
     assert!(peers.next().unwrap().contains("  route: none\n"), "{text}");
+    assert!(
+        peers.next().unwrap().contains("  route: not reported\n"),
+        "{text}"
+    );
     assert!(text.contains("dht: enabled hints=0 lookup_error=DISCOVERY_LOOKUP_EMPTY announce=enabled announce_error=DHT_PUT_FAILED"));
     assert!(text.contains("mapping: 192.168.2.5:47818 -> 198.51.100.1:47818 (gateway reported)"));
     assert_eq!(

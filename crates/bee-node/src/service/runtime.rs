@@ -730,27 +730,17 @@ pub(super) fn routing_view(node: &Node) -> Value {
     })
 }
 
-pub(super) fn peer_status(node: &Node, now: u64) -> Vec<Value> {
-    let mut peers: std::collections::BTreeSet<_> = node
-        .trust
+pub(super) fn peer_status(node: &Node) -> Vec<Value> {
+    let own = node.id();
+    node.trust
         .members
         .keys()
-        .copied()
-        .filter(|peer| *peer != node.id())
-        .collect();
-    peers.extend(
-        node.mesh_path_views(now)
-            .into_iter()
-            .take(64)
-            .map(|path| path.peer),
-    );
-    peers
-        .into_iter()
-        .map(|peer| json!({"node": hex(&peer), "name": node.peer_names.get(&peer)}))
+        .filter(|peer| **peer != own)
+        .map(|peer| json!({"node": hex(peer), "name": node.peer_names.get(peer)}))
         .collect()
 }
 
-fn diagnostics(node: &Node, now: u64) -> Result<Value> {
+fn diagnostics(node: &Node, now: u64, paths: &[crate::ReadyTransport]) -> Result<Value> {
     let neighbors = node
         .transports
         .neighbors
@@ -804,6 +794,10 @@ fn diagnostics(node: &Node, now: u64) -> Result<Value> {
     let resources = node.resources();
     // Active paths per remote member, so a relayed pair is visible as reachable rather than
     // being mistaken for "no neighbor" just because the hop is not a direct neighbor.
+    let mut counts = std::collections::BTreeMap::new();
+    for path in paths {
+        *counts.entry(path.peer).or_insert(0usize) += 1;
+    }
     let reachable = node
         .trust
         .members
@@ -812,7 +806,7 @@ fn diagnostics(node: &Node, now: u64) -> Result<Value> {
         .map(|peer| {
             json!({
                 "peer": hex(peer),
-                "active_paths": node.mesh_paths(*peer, now).len(),
+                "active_paths": counts.get(peer).copied().unwrap_or_default(),
             })
         })
         .collect::<Vec<_>>();
@@ -960,8 +954,7 @@ fn udp_sockets(node: &Node) -> Vec<Value> {
     }).collect()
 }
 
-fn scheduler_status(node: &Node, now: u64) -> Value {
-    let paths = node.mesh_path_views(now);
+fn scheduler_status(node: &Node, now: u64, paths: &[crate::ReadyTransport]) -> Value {
     let flows = node.mesh_flow_bindings();
     let (generation, state, blocked, fallback_count, bind_stale) = node.policy_status();
     json!({
@@ -2045,6 +2038,7 @@ async fn serve_config(
                 let op=text(&v,"op")?;match op {
                     "status"=>{
                         keys(&v,&["op"])?;
+                        let paths = node.mesh_path_views(now);
                         Ok(json!({
                             "event":"status",
                             "alias":node.alias,
@@ -2055,7 +2049,7 @@ async fn serve_config(
                             "kernel_endpoint":node.kernel_status(crate::dco::Mode::Endpoint),
                             "kernel_dataplane":node.kernel_statistics(),
                             "members":node.trust.members.len(),
-                            "peers":peer_status(&node,now),
+                            "peers":peer_status(&node),
                             "bridge":bridge.stats,
                             "mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons,
                                 "reassembly_expired":node.reassembler.expired_groups(),
@@ -2071,14 +2065,14 @@ async fn serve_config(
                                 // sticky-closed capability reports closed here.
                                 "closed":node.native_io.native.as_ref().is_some_and(|p|p.check().is_err()),
                             }),
-                            "scheduler":scheduler_status(&node,now),
+                            "scheduler":scheduler_status(&node,now,&paths),
                             "peering":peering_status(&node,wall,now),
                             "path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),
                             "path_metrics_total":node.resources().path_metrics,
                             "path_metrics_report_limit":64,
                             "path_metrics_transport_order":["udp4","udp6","tcp4","tcp6"],
                             "path_quality_source":"host_confirmed_application_probe",
-                            "diagnostics":diagnostics(&node,now)?,
+                            "diagnostics":diagnostics(&node,now,&paths)?,
                             "connectivity":super::connectivity::status(&mut node,now),
                             "topology":topology_view(&node,wall,now)?,
                         }))
@@ -2290,8 +2284,9 @@ async fn serve_config(
     guest_cleanup?;
     proxy_cleanup?;
     service_cleanup?;
+    let now = start.elapsed().as_millis() as u64;
     stopped_event = Some(
-        json!({"event":"stopped","scheduler":scheduler_status(&node,start.elapsed().as_millis() as u64),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),"bridge":bridge.stats,"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
+        json!({"event":"stopped","scheduler":scheduler_status(&node,now,&node.mesh_path_views(now)),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),"bridge":bridge.stats,"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
     );
     Ok(())
     }.await;
@@ -2535,10 +2530,10 @@ mod tests {
         let mut lab = crate::autonomy::tests::Lab::new(2);
         // Before any handshake nothing may be reported as a ready Neighbor, Hop epoch or Path.
         assert_eq!(
-            diagnostics(&lab.nodes[0], 0).unwrap()["neighbors"],
+            diagnostics(&lab.nodes[0], 0, &lab.nodes[0].mesh_path_views(0)).unwrap()["neighbors"],
             json!([])
         );
-        let view = diagnostics(&lab.nodes[1], 0).unwrap();
+        let view = diagnostics(&lab.nodes[1], 0, &lab.nodes[1].mesh_path_views(0)).unwrap();
         // A configured bootstrap is known, not yet authenticated or return-validated.
         let seeded = view["neighbors"].as_array().unwrap();
         assert_eq!(seeded.len(), 1);
@@ -2552,8 +2547,7 @@ mod tests {
         let remote = lab.nodes[0].id();
         lab.nodes[1].peer_names.insert(remote, "work".to_owned());
         assert!(
-            peer_status(&lab.nodes[1], 5000)
-                .contains(&json!({"node": hex(&remote), "name": "work"}))
+            peer_status(&lab.nodes[1]).contains(&json!({"node": hex(&remote), "name": "work"}))
         );
         let node = &lab.nodes[1];
         let sent = (
@@ -2566,7 +2560,7 @@ mod tests {
             node.path_runtime.paths.path_count(),
             node.session_count(),
         );
-        let view = diagnostics(node, 5000).unwrap();
+        let view = diagnostics(node, 5000, &node.mesh_path_views(5000)).unwrap();
         let topology = topology_view(node, 1005, 5000).unwrap();
         let mut peers = [hex(&lab.nodes[0].id()), hex(&node.id())];
         peers.sort();

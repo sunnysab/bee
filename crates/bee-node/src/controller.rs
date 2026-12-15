@@ -770,19 +770,30 @@ impl Node {
     pub fn path_mode(&self) -> Option<ScheduleMode> {
         Some(self.enrollment.as_ref()?.controller.manager.mode())
     }
+    // 控制器两轮更新之间，路径记录仍在，调度器或最后一个已验证出口可能已失效。
+    fn ready_peer_paths(&self, peer: NodeId, now: u64) -> impl Iterator<Item = ReadyTransport> {
+        let current = self.enrollment.as_ref().and_then(|state| {
+            let controller = &state.controller;
+            let target = controller.targets.get(&peer)?;
+            Some((&controller.manager, target, self.session_epoch(peer)?))
+        });
+        current
+            .into_iter()
+            .flat_map(move |(manager, target, epoch)| {
+                target
+                    .paths
+                    .iter()
+                    .filter(move |path| manager.path_usable(path.id, peer, epoch, now))
+                    .filter_map(move |path| path.transport(self, now).ok())
+            })
+    }
+
     pub fn mesh_path_views(&self, now: u64) -> Vec<ReadyTransport> {
         self.enrollment
-            .as_ref()
-            .map(|state| {
-                state
-                    .controller
-                    .targets
-                    .values()
-                    .flat_map(|target| &target.paths)
-                    .filter_map(|path| path.transport(self, now).ok())
-                    .collect()
-            })
-            .unwrap_or_default()
+            .iter()
+            .flat_map(|state| state.controller.targets.keys())
+            .flat_map(|&peer| self.ready_peer_paths(peer, now))
+            .collect()
     }
     pub(crate) fn bench_paths(&self, peer: NodeId, now: u64) -> Vec<ReadyTransport> {
         let Some(target) = self
@@ -895,33 +906,13 @@ impl Node {
     }
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn mesh_path_ready(&self, peer: NodeId, now: u64) -> bool {
-        let Some(epoch) = self.session_epoch(peer) else {
-            return false;
-        };
-        self.enrollment.as_ref().is_some_and(|state| {
-            let controller = &state.controller;
-            controller.targets.get(&peer).is_some_and(|target| {
-                target.paths.iter().any(|path| {
-                    // 两轮控制器更新之间，最后一个已验证出口可能已被撤下。
-                    controller.manager.path_usable(path.id, peer, epoch, now)
-                        && path.transport(self, now).is_ok()
-                })
-            })
-        })
+        self.ready_peer_paths(peer, now).next().is_some()
     }
 
     pub fn mesh_paths(&self, peer: NodeId, now: u64) -> Vec<PathId> {
-        self.enrollment
-            .as_ref()
-            .and_then(|e| e.controller.targets.get(&peer))
-            .map(|t| {
-                t.paths
-                    .iter()
-                    .filter(|p| self.is_active(p.id, now))
-                    .map(|p| p.id)
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.ready_peer_paths(peer, now)
+            .map(|view| view.path)
+            .collect()
     }
     /// Sends once; a failed/partial encryption is never retried invisibly on another path.
     pub fn send_mesh(

@@ -2737,6 +2737,7 @@ fn parallel_member_batch_keeps_fragments_and_later_packets_in_order() {
     ));
     assert_eq!(node.stats.wire_sent_data, sent);
     assert!(node.mesh_path_ready(peer, 10_100));
+    assert!(!node.mesh_paths(peer, 10_100).is_empty());
     #[cfg(target_os = "linux")]
     let graph = node.mesh_topology(WALL + 10, 10_100).unwrap();
     #[cfg(target_os = "linux")]
@@ -2744,6 +2745,12 @@ fn parallel_member_batch_keeps_fragments_and_later_packets_in_order() {
     let remaining = node.ready_data_endpoint(peer, 10_100, None).unwrap();
     node.withdraw_endpoint(peer, remaining);
     assert!(!node.mesh_path_ready(peer, 10_100));
+    assert!(node.mesh_paths(peer, 10_100).is_empty());
+    assert!(
+        node.mesh_path_views(10_100)
+            .iter()
+            .all(|view| view.peer != peer)
+    );
     #[cfg(target_os = "linux")]
     assert!(!node.gateway_reachable(&graph, peer, 10_100));
 }

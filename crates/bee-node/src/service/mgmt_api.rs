@@ -2515,7 +2515,7 @@ impl Dispatcher {
                 // `authorized()`: `node.status` is the one read that must still explain a
                 // frozen plane, and it is reachable from the member socket.
                 Ok(
-                    json!({"node_id":hex(&node.id()),"network_id":hex(&node.trust.network),"alias":node.alias,"ready":true,"peers":super::runtime::peer_status(node,now),
+                    json!({"node_id":hex(&node.id()),"network_id":hex(&node.trust.network),"alias":node.alias,"ready":true,"peers":super::runtime::peer_status(node),
                     "resources":node.resources().status(),"kernel_relay":node.kernel_status(crate::dco::Mode::Relay),
                     "kernel_endpoint":node.kernel_status(crate::dco::Mode::Endpoint),
                     "kernel_dataplane":node.kernel_statistics(),
