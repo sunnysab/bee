@@ -487,7 +487,11 @@ observations_file="{work/'observed0-0'}"
 
     def ready(self, direct):
         states = [self.status(i) for i in MEMBERS]
-        if not all(s["address_forwarding_ready"] for s in states):
+        # 转发表版本一致时，静态地址仍可能处于观察期，应用尚不能绑定。
+        if not all(
+            s["address_forwarding_ready"] and s["node_ipv4"] == addr(i)
+            for i, s in enumerate(states)
+        ):
             return False
         links = [s["peering"]["mappings"] for s in states]
         active = [
