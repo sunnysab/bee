@@ -199,6 +199,8 @@ enum WritePolicy {
     Pause,
     RenewApproval,
     AddAllow,
+    #[cfg(target_os = "linux")]
+    RemoveRule([u8; 32], bee_core::management::RuleId),
 }
 
 pub(crate) struct Plane {
@@ -232,6 +234,8 @@ pub(crate) struct Plane {
     worker: Option<JoinHandle<()>>,
     busy: bool,
     write_policy: WritePolicy,
+    #[cfg(target_os = "linux")]
+    bridge_firewall: bool,
     #[cfg(target_os = "linux")]
     pending_acl: Option<(NodeId, bee_core::management::ResourceId)>,
     #[cfg(target_os = "linux")]
@@ -416,6 +420,8 @@ impl Plane {
             busy: false,
             write_policy: WritePolicy::Pause,
             #[cfg(target_os = "linux")]
+            bridge_firewall: false,
+            #[cfg(target_os = "linux")]
             pending_acl: None,
             #[cfg(target_os = "linux")]
             policy_update_started: None,
@@ -575,8 +581,12 @@ impl Plane {
         let confirmed = self.ready.load(Ordering::Acquire)
             && (!self.routes_required
                 || self.routes_version == self.version.load(Ordering::Acquire));
-        // 全新放行规则只扩大权限，写盘期间继续用旧视图。覆盖、恢复和撤销仍先暂停。
+        // 全新放行规则只扩大权限，写盘期间继续用旧视图。只有内置桥接器能在提交前屏蔽待删规则。
         self.write_policy = match update.as_ref() {
+            #[cfg(target_os = "linux")]
+            Some(Action::RemoveFirewallRule(remove)) if confirmed && self.bridge_firewall => {
+                WritePolicy::RemoveRule(remove.context, remove.rule)
+            }
             Some(Action::PutFirewallRule(put))
                 if put.rule.effect == Effect::Allow
                     && self
@@ -1060,7 +1070,11 @@ impl Plane {
                     self.version.fetch_add(1, Ordering::AcqRel);
                 }
                 #[cfg(target_os = "linux")]
-                if self.write_policy == WritePolicy::AddAllow && self.routes_required {
+                if matches!(
+                    self.write_policy,
+                    WritePolicy::AddAllow | WritePolicy::RemoveRule(..)
+                ) && self.routes_required
+                {
                     self.policy_update_started = Some(Instant::now());
                 }
                 self.write_policy = WritePolicy::Pause;
@@ -1126,6 +1140,7 @@ impl Plane {
             }
             Ok(Err(failure)) => {
                 self.busy = false;
+                self.write_policy = WritePolicy::Pause;
                 #[cfg(target_os = "linux")]
                 {
                     self.pending_acl = None;
@@ -1586,6 +1601,27 @@ impl Node {
             .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
         plane.auto_claim_policy = policy;
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn require_bridge_forwarding(&mut self) -> Result<()> {
+        self.require_address_forwarding()?;
+        self.management_plane
+            .as_mut()
+            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?
+            .bridge_firewall = true;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pending_firewall_removal(
+        &self,
+        context: &[u8; 32],
+    ) -> Option<bee_core::management::RuleId> {
+        match &self.management_plane.as_ref()?.write_policy {
+            WritePolicy::RemoveRule(scope, rule) if scope == context => Some(*rule),
+            _ => None,
+        }
     }
 
     /// 只有当前治理地址视图经过逻辑转发表确认后，才允许成员业务数据。

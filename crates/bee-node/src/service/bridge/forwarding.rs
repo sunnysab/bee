@@ -49,6 +49,7 @@ pub(super) struct Forwarding {
 
 struct Policy {
     facts: (u64, ForwardingIdentity),
+    removing: Option<bee_core::management::RuleId>,
     version: u64,
     rules: Vec<FirewallRule>,
 }
@@ -79,26 +80,35 @@ impl Forwarding {
             .filter(|view| view.active())
             .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
         let facts = (view.version.load(Ordering::Acquire), session.identity);
+        let removing = node.pending_firewall_removal(&context.bytes());
         let new_rules = || {
             state
                 .configured_firewall_rules(&context.bytes())
                 .into_iter()
-                .map(|(rule, _)| rule)
+                .map(|(mut rule, _)| {
+                    // 写盘期间只收紧权限，保留原优先级和期限，避免提前放开被拒绝的流量。
+                    if Some(rule.rule) == removing {
+                        rule.effect = bee_core::management::Effect::Deny;
+                    }
+                    rule
+                })
                 .collect()
         };
         let policy = self.scopes.entry(context).or_insert_with(|| Policy {
             facts,
+            removing,
             version: 1,
             rules: new_rules(),
         });
-        if policy.facts != facts {
+        if policy.facts != facts || policy.removing != removing {
             policy.version = policy
                 .version
                 .checked_add(1)
                 .ok_or(Error::Invalid("PEERING_POLICY_VERSION_EXHAUSTED"))?;
             // 仅批准续期保持视图版本；规则、地址等其他治理变化均更新版本。
-            if policy.facts.0 != facts.0 {
+            if policy.facts.0 != facts.0 || policy.removing != removing {
                 policy.rules = new_rules();
+                policy.removing = removing;
             }
             policy.facts = facts;
         }
