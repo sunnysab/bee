@@ -169,10 +169,7 @@ impl Bridge {
         mut packet: Vec<u8>,
         clock @ (wall, now): (u64, u64),
     ) -> Result<()> {
-        let route = node
-            .peering_import(flow.destination)
-            .filter(|route| route.local_gateway == node.id())
-            .ok_or(Error::Invalid("PEERING_ROUTE_DENIED"))?;
+        let route = node.peering_egress(flow.source, flow.destination, wall)?;
         let own = node.id();
         let context = route.context;
         let egress = match ingress {
@@ -465,6 +462,9 @@ impl Bridge {
                 node.send_mesh(peer, ip_flow(&error)?, &error, 8, now)?;
             }
             ForwardTo::Peering(context) => {
+                if node.peering_egress(source, ip.source(), wall)?.context != context {
+                    return Err(Error::Invalid("PEERING_ROUTE_DENIED"));
+                }
                 let remote = node.peering_forwarding_session(context, wall, now)?.remote;
                 node.check_packet_acl(remote, true, &error, Some(now))?;
                 node.send_peering_ip(context, &error, wall, now)?;

@@ -3160,7 +3160,7 @@ mod tests {
                     let scope = TransitScope::for_declaration(
                         &local,
                         grant.audience,
-                        CidrPrefix::new([10, 1, 1, 0].into(), 24).unwrap(),
+                        CidrPrefix::new([10, 1, 0, 0].into(), 24).unwrap(),
                         remote_prefix[0],
                     )
                     .unwrap();
@@ -3178,7 +3178,7 @@ mod tests {
                         .sign(&root)
                         .unwrap(),
                     );
-                    import_prefixes.push(CidrPrefix::new([10, 1, 1, 1].into(), 32).unwrap());
+                    import_prefixes.push(CidrPrefix::new([10, 1, 0, 1].into(), 32).unwrap());
                 }
                 node.register_dynamic_link(DynamicLinkConfig {
                     transit_grants,
@@ -3217,15 +3217,35 @@ mod tests {
                 wall,
             )
         };
-        let source = [10, 1, 1, 1];
+        let source = [10, 1, 0, 1];
         let destination = [10, 2, 0, 1];
         transit(contexts[1], source, destination, WALL).unwrap();
         assert!(transit(contexts[0], source, destination, WALL).is_err());
         assert!(transit(contexts[1], [10, 1, 2, 1], destination, WALL).is_err());
         assert!(transit(contexts[1], source, [10, 2, 0, 2], WALL).is_err());
         assert!(transit(contexts[1], source, destination, WALL + 60).is_err());
+        let mut duplicate = gateway
+            .peering
+            .dynamic_session(contexts[1])
+            .unwrap()
+            .session
+            .grant
+            .clone();
+        duplicate.addresses[0].address = source.into();
+        let duplicate = duplicate.sign(&issuer).unwrap();
+        let relay_route = gateway.peering_import([10, 1, 0, 2].into()).unwrap();
+        assert!(matches!(
+            gateway.check_import_grant(relay_route, &duplicate, WALL),
+            Err(Error::Invalid("PEERING_IMPORT_NOT_GRANTED"))
+        ));
+        // 无论安装顺序如何，回程优先使用地址持有人的直连。
+        gateway.peering.routes.reverse();
+        assert_eq!(
+            gateway.peering_import(source.into()).unwrap().context,
+            contexts[0]
+        );
         let mut labels = Vec::new();
-        for (member, context) in [&mut a, &mut c].into_iter().zip(contexts) {
+        for (member, context) in [&mut a, &mut c].into_iter().zip(contexts.iter().copied()) {
             let member_label = member.peering.dynamic_session(context).unwrap().local_label;
             let gateway_label = gateway
                 .peering
@@ -3255,6 +3275,44 @@ mod tests {
         }
         labels.sort_unstable();
         assert_eq!(labels, [0x8000, 0x8001]);
+        let direct = gateway.peering.dynamic_links[&contexts[0].bytes()].id;
+        assert!(gateway.close_dynamic_peering_session(direct));
+        let fallback = gateway
+            .peering_egress(destination.into(), source.into(), WALL)
+            .unwrap()
+            .context;
+        assert_eq!(fallback, contexts[1]);
+        let mut reply = packet(20);
+        reply[12..16].copy_from_slice(&destination);
+        reply[16..20].copy_from_slice(&source);
+        gateway.send_peering_ip(fallback, &reply, WALL, 6).unwrap();
+        c.poll(WALL, 7).unwrap();
+        assert_eq!(c.receive_peering_ip(WALL, 7).unwrap().packet, reply);
+        assert!(
+            gateway
+                .peering_egress(destination.into(), source.into(), WALL + 60)
+                .is_err()
+        );
+        assert!(
+            gateway
+                .peering_egress([10, 2, 0, 2].into(), source.into(), WALL)
+                .is_err()
+        );
+        assert!(a.close_dynamic_peering_session(only_link(&a).id));
+        let retry = only_link(&a).next_attempt_ms;
+        let wall = WALL + retry / 1000;
+        for now in retry..retry + 6 {
+            a.poll(wall, now).unwrap();
+            gateway.poll(wall, now).unwrap();
+        }
+        assert_eq!(gateway.peering.dynamic_sessions().count(), 2);
+        assert_eq!(
+            gateway
+                .peering_egress(destination.into(), source.into(), wall)
+                .unwrap()
+                .context,
+            contexts[0]
+        );
     }
 
     fn pending_pair(dir: &Path) -> (Node, Node, PeerContextId) {

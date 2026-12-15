@@ -18,29 +18,57 @@ pub(crate) fn member_prefix(prefix: CidrPrefix) -> bool {
     prefix.prefix_len() == if prefix.addr().is_ipv4() { 32 } else { 128 }
 }
 
-fn granted(prefixes: &[CidrPrefix], grant: &MemberGrant) -> bool {
-    prefixes
-        .iter()
-        .all(|p| grant.addresses.iter().any(|a| a.address == p.addr()))
+fn granted(address: IpAddr, grant: &MemberGrant) -> bool {
+    grant.addresses.iter().any(|entry| entry.address == address)
+}
+
+#[derive(Default)]
+struct RouteSharing<'a> {
+    backups: BTreeMap<PeerContextId, PeerContextId>,
+    links: BTreeMap<PeerContextId, &'a DynamicLink>,
+}
+
+impl RouteSharing<'_> {
+    // 配置阶段只识别代发候选。握手时再核对实际成员凭据、签名和期限。
+    fn transit_pair(&self, left: PeerContextId, right: PeerContextId, prefix: CidrPrefix) -> bool {
+        let (Some(a), Some(b)) = (self.links.get(&left), self.links.get(&right)) else {
+            return false;
+        };
+        let (Some(first), Some(second)) = (&a.route, &b.route) else {
+            return false;
+        };
+        let delegated = |link: &DynamicLink| {
+            link.transit_grants.iter().any(|grant| {
+                grant.subject == link.trust.expected.subject
+                    && grant.issuer == link.id.remote_root
+                    && grant.scope.pair == link.id.pair
+                    && grant.scope.declaration == link.trust.expected.declaration
+                    && grant.scope.audience == link.trust.expected.audience
+                    && grant.scope.source.covers(&prefix)
+                    && first
+                        .export_prefixes
+                        .iter()
+                        .any(|p| grant.scope.destination.covers(p))
+            })
+        };
+        first.export_prefixes == second.export_prefixes
+            && a.id.pair == b.id.pair
+            && a.trust.expected.declaration == b.trust.expected.declaration
+            && a.trust.expected.audience == b.trust.expected.audience
+            && delegated(a) != delegated(b)
+    }
 }
 
 impl PeeringRoute {
-    pub(super) fn check_export_grant(&self, grant: &MemberGrant) -> Result<()> {
-        if !granted(&self.export_prefixes, grant) {
-            return Err(Error::Invalid("PEERING_EXPORT_NOT_GRANTED"));
-        }
-        Ok(())
-    }
-
     // 动态直连可共享精确导出；匹配的直连与备用路径可共享同侧精确前缀。
     fn check_prefixes(
         &self,
         prefixes: &mut Vec<(CidrPrefix, PeerContextId, bool, bool)>,
         dynamic: bool,
-        backups: &BTreeMap<PeerContextId, PeerContextId>,
+        sharing: &RouteSharing<'_>,
     ) -> Result<()> {
         // 备用路径沿用对应直连的主机导出，导入仍只能与该直连共享。
-        let direct = backups.get(&self.context);
+        let direct = sharing.backups.get(&self.context);
         let dynamic = dynamic || direct.is_some();
         for (side, opposite, export) in [
             (&self.export_prefixes, &self.import_prefixes, true),
@@ -64,7 +92,9 @@ impl PeeringRoute {
                             if export {
                                 return !(shared && *owner_shared);
                             }
-                            direct != Some(owner) && backups.get(owner) != Some(&self.context)
+                            direct != Some(owner)
+                                && sharing.backups.get(owner) != Some(&self.context)
+                                && !sharing.transit_pair(self.context, *owner, prefix)
                         })
                     || !opposite
                         .iter()
@@ -198,9 +228,14 @@ impl Node {
         // 备用路径的 context 包含备用网关，因此与本机直连 context 不同。
         // 只有能够由本机已登记链路和备用网关推导、且前缀完全一致的组合才可共存。
         let all_routes = self.peering.routes.iter().chain(routes.iter());
-        let mut backups = BTreeMap::new();
+        let mut sharing = RouteSharing::default();
+        for link in self.peering.dynamic_links.values().chain(candidates) {
+            if let Some(route) = &link.route {
+                sharing.links.insert(route.context, link);
+            }
+        }
         for fallback in all_routes.filter(|route| route.local_gateway != self.id()) {
-            for link in self.peering.dynamic_links.values().chain(candidates.iter()) {
+            for link in sharing.links.values() {
                 let Some(direct) = &link.route else { continue };
                 if direct.export_prefixes != fallback.export_prefixes
                     || direct.import_prefixes != fallback.import_prefixes
@@ -215,7 +250,7 @@ impl Node {
                     == Some(fallback.context)
                     && direct.context != fallback.context
                 {
-                    backups.insert(fallback.context, direct.context);
+                    sharing.backups.insert(fallback.context, direct.context);
                 }
             }
         }
@@ -223,7 +258,7 @@ impl Node {
             contexts.insert(route.context);
             let dynamic = self.peering.dynamic_session(route.context).is_some()
                 && !self.peering.peers.contains_key(&route.context.bytes());
-            route.check_prefixes(&mut prefixes, dynamic, &backups)?;
+            route.check_prefixes(&mut prefixes, dynamic, &sharing)?;
         }
         let pending = candidates
             .iter()
@@ -246,7 +281,7 @@ impl Node {
             }
             let dynamic =
                 candidate.or_else(|| registered.filter(|_| !self.peering.peers.contains_key(&key)));
-            route.check_prefixes(&mut prefixes, dynamic.is_some(), &backups)?;
+            route.check_prefixes(&mut prefixes, dynamic.is_some(), &sharing)?;
             if let Some(link) = dynamic {
                 self.check_direct_route(route, link, registered.is_none())?;
                 for &endpoint in &link.endpoints {
@@ -263,7 +298,7 @@ impl Node {
             .filter_map(|link| link.route.as_ref())
         {
             if !contexts.contains(&route.context) {
-                route.check_prefixes(&mut prefixes, true, &backups)?;
+                route.check_prefixes(&mut prefixes, true, &sharing)?;
             }
         }
         if self
@@ -290,18 +325,28 @@ impl Node {
         wall: u64,
     ) -> Result<()> {
         if route.import_prefixes.iter().all(|prefix| {
-            granted(std::slice::from_ref(prefix), grant)
-                || (member_prefix(*prefix)
-                    && route.export_prefixes.iter().any(|destination| {
-                        self.transit_authorizes(
-                            route.context,
-                            grant,
-                            prefix.addr(),
-                            destination.addr(),
-                            wall,
-                        )
-                        .is_ok()
-                    }))
+            if granted(prefix.addr(), grant) {
+                // 不能让两条已认证的直连同时声明同一导入地址。
+                return !self.peering.routes.iter().any(|other| {
+                    other.context != route.context
+                        && other.imports(prefix.addr())
+                        && self
+                            .peering
+                            .dynamic_session(other.context)
+                            .is_some_and(|entry| granted(prefix.addr(), &entry.session.grant))
+                });
+            }
+            member_prefix(*prefix)
+                && route.export_prefixes.iter().any(|destination| {
+                    self.transit_authorizes(
+                        route.context,
+                        grant,
+                        prefix.addr(),
+                        destination.addr(),
+                        wall,
+                    )
+                    .is_ok()
+                })
         }) {
             Ok(())
         } else {
@@ -315,12 +360,9 @@ impl Node {
         link: &DynamicLink,
         grant: &MemberGrant,
     ) -> Result<()> {
-        if route.check_export_grant(grant).is_ok()
-            || route.export_prefixes.iter().all(|prefix| {
-                granted(std::slice::from_ref(prefix), grant)
-                    || self.transit_covers_export(link, grant, *prefix)
-            })
-        {
+        if route.export_prefixes.iter().all(|prefix| {
+            granted(prefix.addr(), grant) || self.transit_covers_export(link, grant, *prefix)
+        }) {
             Ok(())
         } else {
             Err(Error::Invalid("PEERING_EXPORT_NOT_GRANTED"))
@@ -465,7 +507,34 @@ impl Node {
                     .iter()
                     .any(|prefix| prefix.contains(remote))
             })
-            .min_by_key(|route| route.local_gateway != self.id())
+            .min_by_key(|route| {
+                let transit = self
+                    .peering
+                    .dynamic_session(route.context)
+                    .is_some_and(|entry| !granted(remote, &entry.session.grant));
+                (route.local_gateway != self.id(), transit)
+            })
+    }
+
+    /// 回程包按原始代发方向核对许可，避免握手后已到期的许可继续承载回流。
+    pub(crate) fn peering_egress(
+        &self,
+        local: IpAddr,
+        remote: IpAddr,
+        wall: u64,
+    ) -> Result<&PeeringRoute> {
+        let route = self
+            .peering_import(remote)
+            .filter(|route| route.local_gateway == self.id())
+            .ok_or(Error::Invalid("PEERING_ROUTE_DENIED"))?;
+        if let Some(entry) = self.peering.dynamic_session(route.context) {
+            let grant = &entry.session.grant;
+            if !granted(remote, grant) {
+                self.transit_authorizes(route.context, grant, remote, local, wall)
+                    .map_err(|_| Error::Invalid("PEERING_IMPORT_NOT_GRANTED"))?;
+            }
+        }
+        Ok(route)
     }
 
     /// 三段中的成员段只放宽远端 IP 的归属；本网 IP 仍须属于该段的实际成员。
@@ -608,10 +677,10 @@ mod tests {
         b.import_prefixes = vec![CidrPrefix::new("fd50::2".parse().unwrap(), 128).unwrap()];
         for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
             let mut prefixes = Vec::new();
-            a.check_prefixes(&mut prefixes, first, &BTreeMap::new())
+            a.check_prefixes(&mut prefixes, first, &RouteSharing::default())
                 .unwrap();
             assert_eq!(
-                b.check_prefixes(&mut prefixes, second, &BTreeMap::new())
+                b.check_prefixes(&mut prefixes, second, &RouteSharing::default())
                     .is_ok(),
                 first && second
             );
@@ -626,39 +695,40 @@ mod tests {
         let mut backup = direct.clone();
         backup.context = route(2).context;
         backup.local_gateway = [43; 32];
-        let backups = BTreeMap::from([(backup.context, direct.context)]);
+        let mut sharing = RouteSharing::default();
+        sharing.backups.insert(backup.context, direct.context);
         for reverse in [false, true] {
             let mut prefixes = Vec::new();
             if reverse {
                 backup
-                    .check_prefixes(&mut prefixes, false, &backups)
+                    .check_prefixes(&mut prefixes, false, &sharing)
                     .unwrap();
                 direct
-                    .check_prefixes(&mut prefixes, true, &backups)
+                    .check_prefixes(&mut prefixes, true, &sharing)
                     .unwrap();
             } else {
                 direct
-                    .check_prefixes(&mut prefixes, true, &backups)
+                    .check_prefixes(&mut prefixes, true, &sharing)
                     .unwrap();
                 backup
-                    .check_prefixes(&mut prefixes, false, &backups)
+                    .check_prefixes(&mut prefixes, false, &sharing)
                     .unwrap();
             }
             let mut another = backup.clone();
             another.context = route(3).context;
             another.local_gateway = [44; 32];
             assert!(matches!(
-                another.check_prefixes(&mut prefixes, false, &backups),
+                another.check_prefixes(&mut prefixes, false, &sharing),
                 Err(Error::Invalid("BAD_PEERING_ROUTE_PREFIX"))
             ));
         }
         let mut prefixes = Vec::new();
         direct
-            .check_prefixes(&mut prefixes, true, &backups)
+            .check_prefixes(&mut prefixes, true, &sharing)
             .unwrap();
         assert!(
             backup
-                .check_prefixes(&mut prefixes, false, &BTreeMap::new())
+                .check_prefixes(&mut prefixes, false, &RouteSharing::default())
                 .is_err()
         );
     }
