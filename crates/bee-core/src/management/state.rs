@@ -1319,19 +1319,16 @@ impl State {
     }
 
     fn table_refusal(&self, action: &Action) -> Option<CapacityKind> {
-        let (len, limit, present, table) = match action {
-            Action::AddMember(member) => (
-                self.configured_member_count(),
-                MAX_MEMBERS,
-                self.members
+        match action {
+            Action::AddMember(member) => {
+                let present = self
+                    .members
                     .get(&member.node)
-                    .is_some_and(|entry| entry.removed.is_none()),
-                CapacityTable::Members,
-            ),
-            Action::ReserveAddress(claim) => {
-                if claim.kind != AddressClaimKind::Static {
-                    return None;
-                }
+                    .is_some_and(|entry| entry.removed.is_none());
+                (!present && self.configured_member_count() >= MAX_MEMBERS)
+                    .then_some(CapacityKind::Table(CapacityTable::Members))
+            }
+            Action::ReserveAddress(claim) if claim.kind == AddressClaimKind::Static => {
                 let existing = self
                     .claims
                     .iter()
@@ -1342,35 +1339,12 @@ impl State {
                             && entry.claim.realm == claim.realm
                     })
                     .count();
-                return (existing >= crate::ipam::MAX_STATIC_RESERVATIONS_PER_REALM)
-                    .then_some(CapacityKind::Table(CapacityTable::Claims));
+                (existing >= crate::ipam::MAX_STATIC_RESERVATIONS_PER_REALM)
+                    .then_some(CapacityKind::Table(CapacityTable::Claims))
             }
-            Action::PutFirewallRule(put) => {
-                let rules = self.firewall_by_context.get(&put.rule.context)?;
-                (
-                    rules.len(),
-                    MAX_FIREWALL_RULES_PER_CONTEXT,
-                    rules.contains(&put.rule.rule),
-                    CapacityTable::FirewallRules,
-                )
-            }
-            Action::GrantCapability(_)
-            | Action::RevokeCapability(_)
-            | Action::PutPacketAclRule(_)
-            | Action::PutAclRule(_)
-            | Action::SetGuestPolicy(_)
-            | Action::SetConnectivityPolicy(_)
-            | Action::SetIpPool(_)
-            | Action::PutPathPolicy(_)
-            | Action::PeeringApproval(_)
-            | Action::RemoveMember(_)
-            | Action::RemoveAclRule(_)
-            | Action::RemoveFirewallRule(_)
-            | Action::RemovePacketAclRule(_)
-            | Action::RemovePathPolicy(_)
-            | Action::ReleaseAddress(_) => return None,
-        };
-        (!present && len >= limit).then_some(CapacityKind::Table(table))
+            // 其余操作只占用治理材料和镜像的字节预算。
+            _ => None,
+        }
     }
 
     fn unindex_rule(&mut self, id: &RuleId) {

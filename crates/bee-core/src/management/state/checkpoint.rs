@@ -834,10 +834,6 @@ impl State {
         ensure(authored.len() == self.ops.len())?;
         ensure(
             self.configured_member_count() <= MAX_MEMBERS
-                && self
-                    .firewall_by_context
-                    .values()
-                    .all(|rules| rules.len() <= MAX_FIREWALL_RULES_PER_CONTEXT)
                 && reservations_fit(
                     self.claims
                         .values()
