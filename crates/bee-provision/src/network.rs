@@ -21,25 +21,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum CreateError {
-    Core(Error),
+    #[error("{0}")]
+    Core(#[from] Error),
+    #[error("NETWORK_CIDR_INVALID: {value}: {reason}")]
     Cidr { value: String, reason: String },
-}
-
-impl std::fmt::Display for CreateError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Core(error) => write!(f, "{error}"),
-            Self::Cidr { value, reason } => write!(f, "NETWORK_CIDR_INVALID: {value}: {reason}"),
-        }
-    }
-}
-
-impl From<Error> for CreateError {
-    fn from(error: Error) -> Self {
-        Self::Core(error)
-    }
 }
 
 impl From<std::io::Error> for CreateError {
