@@ -3,6 +3,7 @@ use super::{
     Backend, PeerView, SCHEMA, Snapshot, StatusView, TRANSPORTS, dataplane, flag, invalid, number,
     text,
 };
+use bee::PlatformStatus;
 use bee_core::Result;
 use serde_json::Value;
 use std::{io::Write, path::Path};
@@ -139,9 +140,9 @@ fn show_connectivity(status: &Value, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-fn show_dataplane(status: &Value, out: &mut impl Write) -> Result<()> {
-    let Some(view) = dataplane(status) else {
-        if status.get("kernel_endpoint").is_some() || status.get("kernel_relay").is_some() {
+fn show_dataplane(platform: &PlatformStatus, out: &mut impl Write) -> Result<()> {
+    let Some(view) = dataplane(platform) else {
+        if platform.kernel_endpoint.is_some() || platform.kernel_relay.is_some() {
             writeln!(out, "  数据面  未知")?;
         }
         return Ok(());
@@ -206,7 +207,7 @@ pub(super) fn show(
     writeln!(out, "Bee 成员状态")?;
     writeln!(out, "  控制入口  {}", socket.display())?;
     show_summary(view, out)?;
-    show_dataplane(status, out)?;
+    show_dataplane(&view.platform, out)?;
     writeln!(
         out,
         "  网桥  读取={} 写入={} 丢弃={} 已发送={} 排队={}",

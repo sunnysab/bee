@@ -2505,9 +2505,11 @@ impl Dispatcher {
                 status["alias"] = json!(node.alias);
                 status["ready"] = json!(true);
                 status["peers"] = Value::Array(super::runtime::peer_status(node));
-                status["kernel_relay"] = node.kernel_status(crate::dco::Mode::Relay, now);
-                status["kernel_endpoint"] = node.kernel_status(crate::dco::Mode::Endpoint, now);
-                status["kernel_dataplane"] = node.kernel_statistics().unwrap_or(Value::Null);
+                status["kernel_relay"] = json!(node.kernel_status(crate::dco::Mode::Relay, now));
+                status["kernel_endpoint"] = json!(node.kernel_status(crate::dco::Mode::Endpoint, now));
+                status["kernel_dataplane"] = node
+                    .kernel_statistics()
+                    .map_or(Value::Null, |value| json!(value));
                 status["kernel_route_version"] = json!(route_version);
                 status["business_materialized"] = json!(route_version.is_some());
                 status["management"] = management_status(node);

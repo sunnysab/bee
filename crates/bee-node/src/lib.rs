@@ -147,7 +147,10 @@ pub use node::{Node, ReadyTransport, Received, Resources, Stats};
 #[cfg(any(test, feature = "test-harness", target_os = "linux", windows))]
 pub(crate) use node::{address_fields, socket_address};
 #[cfg(any(target_os = "linux", windows))]
-pub use status::{NodeStatus, ResourceUsage};
+pub use status::{
+    KernelDataplaneMode, KernelDataplaneStatus, KernelPolicyStatus, KernelPreference, NodeStatus,
+    PlatformStatus, ResourceUsage,
+};
 #[cfg(test)]
 mod neighbor_tests;
 mod neighbor_transports;

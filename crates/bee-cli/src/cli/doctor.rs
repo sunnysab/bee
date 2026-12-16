@@ -389,6 +389,7 @@ fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool),
 /// 所有诊断项读取同一次 RPC 的结果，路径和治理扩展保留在原始响应中。
 struct Status {
     node: bee::NodeStatus,
+    platform: bee::PlatformStatus,
     details: Value,
 }
 
@@ -399,7 +400,13 @@ fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Status,
         .map_err(|error| format!("无法读取 {} 的运行状态，{error}", socket.display()))?;
     let node = bee::NodeStatus::deserialize(&details)
         .map_err(|_| format!("{} 返回的成员状态格式无效", socket.display()))?;
-    Ok(Status { node, details })
+    let platform = bee::PlatformStatus::deserialize(&details)
+        .map_err(|_| format!("{} 返回的平台状态格式无效", socket.display()))?;
+    Ok(Status {
+        node,
+        platform,
+        details,
+    })
 }
 
 fn legacy_status(socket: &Path) -> Result<Value, String> {
@@ -411,7 +418,7 @@ fn legacy_status(socket: &Path) -> Result<Value, String> {
     Ok(value)
 }
 
-fn dataplane(status: &Value) -> (Level, String) {
+fn dataplane(status: &bee::PlatformStatus) -> (Level, String) {
     use crate::inspect::Backend;
     let Some(view) = crate::inspect::dataplane(status) else {
         return (Level::Warning, "无法确定运行中的数据面模式".into());
@@ -699,6 +706,7 @@ fn inspect(options: &Options) -> Report {
             Ok(Status {
                 node,
                 details: value,
+                ..
             }) if value["management"]["enabled"] == true
                 && node.management_ready
                 && value["head"]["seq"]
@@ -794,14 +802,14 @@ fn inspect(options: &Options) -> Report {
             }
         }
     }
-    let status = status.map(|status| status.details);
     if selected(options, Section::Dataplane) {
         let (level, detail) = match &status {
-            Ok(value) => dataplane(value),
+            Ok(status) => dataplane(&status.platform),
             Err(error) => (Level::Error, error.clone()),
         };
         report.add("dataplane", level, detail);
     }
+    let status = status.map(|status| status.details);
     if selected(options, Section::Connectivity) {
         match &status {
             Ok(value) => {

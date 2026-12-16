@@ -6,7 +6,7 @@ use bee_core::{
     },
 };
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_GENERIC};
-use std::{io, net::UdpSocket, os::fd::AsRawFd};
+use std::{collections::BTreeMap, io, net::UdpSocket, os::fd::AsRawFd};
 
 const CTRL: u16 = 16;
 const GET_FAMILY: u8 = 3;
@@ -256,12 +256,12 @@ impl Binding {
     }
 
     /// 模块加载以来的累计值，解绑与重新授权不会清零。
-    pub fn statistics(&self) -> io::Result<serde_json::Value> {
+    pub fn statistics(&self) -> io::Result<crate::status::KernelDataplaneStatus> {
         let reply = request(self.family, STATE_GET, &[], false)?;
         let mode = match attribute(&reply, 34)? {
-            [0] => "unbound",
-            [1] => "relay",
-            [2] => "endpoint",
+            [0] => crate::status::KernelDataplaneMode::Unbound,
+            [1] => crate::status::KernelDataplaneMode::Relay,
+            [2] => crate::status::KernelDataplaneMode::Endpoint,
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
         let active = match attribute(&reply, 35)? {
@@ -269,7 +269,7 @@ impl Binding {
             [1] => true,
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
-        let mut counters = serde_json::Map::new();
+        let mut counters = BTreeMap::new();
         for (key, id) in [
             ("tx_packets", 10),
             ("tx_encapsulated", 11),
@@ -291,14 +291,17 @@ impl Binding {
             ("rx_replay", 41),
         ] {
             counters.insert(
-                key.into(),
-                u64::from_ne_bytes(attribute(&reply, id)?).into(),
+                key.to_owned(),
+                u64::from_ne_bytes(attribute(&reply, id)?),
             );
         }
-        let endpoints = u32::from_ne_bytes(attribute(&reply, 43)?);
-        Ok(
-            serde_json::json!({"mode":mode,"active":active,"active_endpoints":endpoints,"counters":counters}),
-        )
+        let active_endpoints = u64::from(u32::from_ne_bytes(attribute(&reply, 43)?));
+        Ok(crate::status::KernelDataplaneStatus::Available {
+            mode,
+            active,
+            active_endpoints,
+            counters,
+        })
     }
 
     pub fn renew(&self, seconds: u32) -> io::Result<()> {

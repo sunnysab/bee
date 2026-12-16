@@ -7,7 +7,10 @@ mod client;
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::management_rpc::Collection;
 #[cfg(any(target_os = "linux", windows))]
-pub use bee_node::{NodeStatus, ResourceUsage};
+pub use bee_node::{
+    KernelDataplaneMode, KernelDataplaneStatus, KernelPolicyStatus, KernelPreference, NodeStatus,
+    PlatformStatus, ResourceUsage,
+};
 #[cfg(any(target_os = "linux", windows))]
 pub use client::{Client, ClientError, Listing};
 

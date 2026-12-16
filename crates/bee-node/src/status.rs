@@ -2,7 +2,10 @@
 use crate::{Node, Resources, management_rpc::Hex};
 use bee_core::{NetworkId, NodeId};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 
 mod id {
     use super::*;
@@ -50,6 +53,80 @@ pub struct ResourceUsage {
     pub reassembly_reserved_bytes: usize,
     pub retained_packet_bytes: usize,
     pub path_metrics: usize,
+}
+
+/// 内核数据面角色的配置偏好。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KernelPreference {
+    Userspace,
+    Kernel,
+    Auto,
+}
+
+impl KernelPreference {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Userspace => "userspace",
+            Self::Kernel => "kernel",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// 内核数据面报告的模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KernelDataplaneMode {
+    Unbound,
+    Relay,
+    Endpoint,
+}
+
+/// 内核端点或中继策略的选择与生效状态。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelPolicyStatus {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub requested: Option<KernelPreference>,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub active_paths: Option<u64>,
+}
+
+/// 内核数据面状态查询结果。查询失败时只携带错误码。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum KernelDataplaneStatus {
+    Available {
+        mode: KernelDataplaneMode,
+        active: bool,
+        active_endpoints: u64,
+        #[serde(default)]
+        counters: BTreeMap<String, u64>,
+    },
+    Unavailable {
+        error: String,
+    },
+}
+
+/// `node.status` 响应中的平台数据面扩展视图。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformStatus {
+    #[serde(default)]
+    pub kernel_endpoint: Option<KernelPolicyStatus>,
+    #[serde(default)]
+    pub kernel_relay: Option<KernelPolicyStatus>,
+    #[serde(default)]
+    pub kernel_dataplane: Option<KernelDataplaneStatus>,
+    #[serde(default)]
+    pub kernel_route_version: Option<u64>,
+    #[serde(default)]
+    pub business_materialized: bool,
 }
 
 impl Resources {

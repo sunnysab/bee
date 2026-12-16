@@ -10,7 +10,12 @@
 mod display;
 mod document;
 
+use bee::{
+    KernelDataplaneMode, KernelDataplaneStatus, KernelPolicyStatus, KernelPreference,
+    PlatformStatus,
+};
 use bee_core::{Error, Result};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Write, path::Path};
 
@@ -301,6 +306,7 @@ struct PeerView<'a> {
 /// `status` 响应的只读整理结果，`show` 与 `stats` 共用同一份字段解读。
 struct StatusView<'a> {
     members: u64,
+    platform: PlatformStatus,
     bridge: &'a Value,
     mesh: &'a Value,
     native: bool,
@@ -318,6 +324,7 @@ struct StatusView<'a> {
 
 impl<'a> StatusView<'a> {
     fn parse(status: &'a Value, code: &'static str) -> Result<Self> {
+        let platform = PlatformStatus::deserialize(status).map_err(|_| invalid(code))?;
         // 这两块原样交给 `stats`，只校验它们是对象。
         let bridge = object(status, "bridge", code)?;
         let mesh = object(status, "mesh", code)?;
@@ -393,6 +400,7 @@ impl<'a> StatusView<'a> {
         }
         Ok(Self {
             members: number(status, "members", code)?,
+            platform,
             bridge,
             mesh,
             native: flag(capability, "native", code)?,
@@ -541,46 +549,63 @@ pub(crate) struct Dataplane<'a> {
 }
 
 // enabled 只表示选择结果。确认内核转发还要核对节点授权与同次查询的模块状态。
-pub(crate) fn dataplane(status: &Value) -> Option<Dataplane<'_>> {
-    let endpoint = &status["kernel_endpoint"];
-    let relay = &status["kernel_relay"];
-    let selected = |policy: &Value| {
-        Some(
-            policy["enabled"].as_bool()?
-                || !policy["requested"].is_null()
-                || !policy["fallback_reason"].is_null(),
-        )
+pub(crate) fn dataplane(platform: &PlatformStatus) -> Option<Dataplane<'_>> {
+    let endpoint = platform.kernel_endpoint.as_ref()?;
+    let relay = platform.kernel_relay.as_ref()?;
+    let selected = |policy: &KernelPolicyStatus| {
+        policy.enabled || policy.requested.is_some() || policy.fallback_reason.is_some()
     };
-    let (role, policy) = match (selected(endpoint)?, selected(relay)?) {
+    let (role, policy) = match (selected(endpoint), selected(relay)) {
         (true, true) => return None,
         (true, false) => ("endpoint", endpoint),
         (false, true) => ("relay", relay),
         (false, false) => ("member", endpoint),
     };
-    let kernel = &status["kernel_dataplane"];
-    let backend = if policy["enabled"] == false {
-        match policy["fallback_reason"].as_str() {
+    let kernel = platform.kernel_dataplane.as_ref();
+    let backend = if !policy.enabled {
+        match policy.fallback_reason.as_deref() {
             Some(code) => Backend::Fallback(code),
-            None if policy["requested"].is_null() || policy["requested"] == "userspace" => {
+            None if policy.requested.is_none()
+                || policy.requested == Some(KernelPreference::Userspace) =>
+            {
                 Backend::Userspace
             }
             None => return None,
         }
-    } else if let Some(error) = kernel["error"].as_str() {
+    } else if let Some(error) = kernel.and_then(|status| match status {
+        KernelDataplaneStatus::Available { .. } => None,
+        KernelDataplaneStatus::Unavailable { error } => Some(error.as_str()),
+    }) {
         Backend::Unavailable(error)
-    } else if policy["active"] != true || kernel["mode"] != role || kernel["active"] != true {
-        Backend::Pending
-    } else if role == "relay" {
-        Backend::Relay
     } else {
-        match kernel["active_endpoints"].as_u64() {
-            Some(n) if n > 0 => Backend::Endpoint(n),
-            _ => Backend::Pending,
+        let (active, mode, endpoints) = match kernel {
+            Some(KernelDataplaneStatus::Available {
+                mode,
+                active,
+                active_endpoints,
+                ..
+            }) => (*active, Some(*mode), Some(*active_endpoints)),
+            _ => (false, None, None),
+        };
+        let expected = match role {
+            "endpoint" => Some(KernelDataplaneMode::Endpoint),
+            "relay" => Some(KernelDataplaneMode::Relay),
+            _ => None,
+        };
+        if !policy.active || expected.is_none() || mode != expected || !active {
+            Backend::Pending
+        } else if role == "relay" {
+            Backend::Relay
+        } else {
+            match endpoints {
+                Some(n) if n > 0 => Backend::Endpoint(n),
+                _ => Backend::Pending,
+            }
         }
     };
     Some(Dataplane {
         role,
-        requested: policy["requested"].as_str(),
+        requested: policy.requested.map(KernelPreference::as_str),
         backend,
     })
 }

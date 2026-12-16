@@ -814,7 +814,11 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn kernel_status(&self, mode: crate::dco::Mode, now: u64) -> serde_json::Value {
+    pub(crate) fn kernel_status(
+        &self,
+        mode: crate::dco::Mode,
+        now: u64,
+    ) -> crate::status::KernelPolicyStatus {
         let selection = self.dataplane.filter(|selection| selection.mode == mode);
         let (enabled, active, active_paths) = match mode {
             crate::dco::Mode::Relay => (
@@ -827,22 +831,30 @@ impl Node {
                 (!self.kernel_endpoints.is_empty(), paths > 0, Some(paths))
             }
         };
-        serde_json::json!({
-            "enabled": enabled,
-            "active": active,
-            "requested": selection.map(|s| s.requested),
-            "fallback_reason": selection.and_then(|s| s.fallback_reason),
-            "active_paths": active_paths,
-        })
+        crate::status::KernelPolicyStatus {
+            enabled,
+            active,
+            requested: selection.map(|selection| match selection.requested {
+                crate::dco::Preference::Userspace => crate::status::KernelPreference::Userspace,
+                crate::dco::Preference::Kernel => crate::status::KernelPreference::Kernel,
+                crate::dco::Preference::Auto => crate::status::KernelPreference::Auto,
+            }),
+            fallback_reason: selection
+                .and_then(|selection| selection.fallback_reason)
+                .map(str::to_owned),
+            active_paths: active_paths.map(|paths| paths as u64),
+        }
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn kernel_statistics(&self) -> Option<serde_json::Value> {
+    pub(crate) fn kernel_statistics(&self) -> Option<crate::status::KernelDataplaneStatus> {
         let binding = self.relay_binding().or_else(|| self.endpoint_binding())?;
         Some(
             binding
                 .statistics()
-                .unwrap_or_else(|_| serde_json::json!({"error":"DCO_STATE_UNAVAILABLE"})),
+                .unwrap_or_else(|_| crate::status::KernelDataplaneStatus::Unavailable {
+                    error: "DCO_STATE_UNAVAILABLE".to_owned(),
+                }),
         )
     }
 
