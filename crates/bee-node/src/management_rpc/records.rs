@@ -1010,3 +1010,18 @@ pub enum Submission {
     Status(OperationStatus),
     Queued(QueuedSubmission),
 }
+
+/// Result of a committed service, guest, or exposure object write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectCommit {
+    #[serde(with = "hex_bytes")]
+    pub object_id: [u8; 32],
+    pub state: OperationState,
+}
+
+/// Result of `connectivity.dht_secret_rotate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRotation {
+    pub state: OperationState,
+    pub overlap_ms: u64,
+}

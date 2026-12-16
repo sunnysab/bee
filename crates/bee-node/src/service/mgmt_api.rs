@@ -1871,7 +1871,10 @@ impl Dispatcher {
                         let trail = self.trail(method, principal, attempt);
                         self.finish_execution(
                             trail,
-                            Ok(json!({"object_id":hex(&object_id),"state":"committed"})),
+                            encode(ObjectCommit {
+                                object_id,
+                                state: OperationState::Committed,
+                            }),
                             reply,
                             id,
                             key,
@@ -2457,7 +2460,10 @@ impl Dispatcher {
                 #[cfg(feature = "connectivity-dht")]
                 {
                     node.rotate_discovery_secret(overlap)?;
-                    Ok(json!({"state":"queued","overlap_ms":overlap}))
+                    encode(SecretRotation {
+                        state: OperationState::Queued,
+                        overlap_ms: overlap,
+                    })
                 }
                 #[cfg(not(feature = "connectivity-dht"))]
                 {

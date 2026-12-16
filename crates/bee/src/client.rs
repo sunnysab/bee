@@ -2,18 +2,18 @@
 use bee_core::{
     Error, NodeId, UncertainOperation,
     identity::Identity,
-    management::{Op, OpId, ResourceId},
+    management::{DhtMode, Op, OpId, ResourceId},
     network_config::NetworkConfig,
 };
 use bee_node::management_rpc::{
     AclEvaluation, AclRuleRecord, AddressClaimRecord, AddressRecord, CapabilityRecord, Collection,
     CommitRecord, ConfigReloadStatus, ConfigSnapshot, ConfigValidation,
-    ConnectivityPolicyRecord, ExposureStateChange, ExposureStatus, FirewallRuleRecord,
-    GovernanceHead, GovernanceView, GuestAddressPreparation, GuestGrantStatusRecord,
-    GuestResourceStatus, GuestStatus, ManagementSelf, MemberDetail, MemberRecord, Method,
-    NetworkExportChunk, OpDto, OperationStatus, PoolRecord, PrepareOp, PreparedOperation,
-    ProxyStateChange, ProxyStatus, ServiceCandidateRecord, ServiceDefinitionRecord,
-    ServiceDefinitionTemplate, StunStarted, Submission, PAGE_LIMIT, hex,
+    ConnectivityPolicyRecord, DhtModeName, ExposureStateChange, ExposureStatus,
+    FirewallRuleRecord, GovernanceHead, GovernanceView, GuestAddressPreparation,
+    GuestGrantStatusRecord, GuestResourceStatus, GuestStatus, ManagementSelf, MemberDetail,
+    MemberRecord, Method, NetworkExportChunk, OpDto, OperationStatus, PoolRecord, PrepareOp,
+    PreparedOperation, ProxyStateChange, ProxyStatus, SecretRotation, ServiceCandidateRecord,
+    ServiceDefinitionRecord, ServiceDefinitionTemplate, StunStarted, Submission, PAGE_LIMIT, hex,
 };
 use bee_node::status::{ConnectivitySummary, NodeStatusResponse};
 use serde::de::DeserializeOwned;
@@ -635,6 +635,69 @@ impl Connectivity<'_> {
         self.client.list_typed(Collection::ConnectivityPolicies)
     }
 
+    pub fn set_mapping(
+        &self,
+        config: MappingConfig,
+        base_generation: Option<u64>,
+    ) -> Result<ConfigReloadStatus, ClientError> {
+        let mut params = match config {
+            MappingConfig::Disable => json!({"enabled": false}),
+            MappingConfig::Enable {
+                local_addr,
+                gateway_addr,
+                interface,
+            } => json!({
+                "enabled": true,
+                "local_addr": local_addr,
+                "gateway_addr": gateway_addr,
+                "interface": interface,
+            }),
+        };
+        if let Some(generation) = base_generation {
+            params["base_generation"] = json!(generation.to_string());
+        }
+        self.client
+            .write_as(Method::ConnectivityMappingSet, params, None)
+    }
+
+    pub fn set_dht(
+        &self,
+        mode: DhtMode,
+        bootstrap: &[String],
+        base_generation: Option<u64>,
+    ) -> Result<ConfigReloadStatus, ClientError> {
+        let mut params = json!({"mode": DhtModeName::from(mode), "bootstrap": bootstrap});
+        if let Some(generation) = base_generation {
+            params["base_generation"] = json!(generation.to_string());
+        }
+        self.client
+            .write_as(Method::ConnectivityDhtSet, params, None)
+    }
+
+    pub fn replace_seeds(
+        &self,
+        seeds: &[[u8; 32]],
+        base_generation: u64,
+    ) -> Result<ConfigReloadStatus, ClientError> {
+        let seeds: Vec<_> = seeds.iter().map(|seed| hex(seed)).collect();
+        self.client.write_as(
+            Method::ConnectivitySeedsReplace,
+            json!({
+                "seeds": seeds,
+                "base_generation": base_generation.to_string(),
+            }),
+            None,
+        )
+    }
+
+    pub fn rotate_dht_secret(&self, overlap_ms: u64) -> Result<SecretRotation, ClientError> {
+        self.client.write_as(
+            Method::ConnectivityDhtSecretRotate,
+            json!({"overlap_ms": overlap_ms}),
+            None,
+        )
+    }
+
     pub fn status(&self) -> Result<ConnectivitySummary, ClientError> {
         self.client.call_as(Method::ConnectivityStatus, json!({}))
     }
@@ -650,6 +713,17 @@ impl Connectivity<'_> {
             None,
         )
     }
+}
+
+/// 端口映射本机配置。启用时必须同时提供完整的三元组。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MappingConfig {
+    Disable,
+    Enable {
+        local_addr: std::net::IpAddr,
+        gateway_addr: std::net::IpAddr,
+        interface: String,
+    },
 }
 
 /// 网络声明导出。

@@ -26,11 +26,11 @@ pub use bee_node::management_rpc::{
     GovernanceHead, GovernanceView, GuestAddressPreparation, GuestBindingStatus,
     GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget, GuestStatus,
     ManagementSelf, MemberDetail, MemberRecord, Method, NetworkExportChunk, NodeAclRuleRecord,
-    OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord, PoolRecord,
-    PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange, ProxyStatus,
-    QueuedSubmission, ServiceCandidateRecord, ServiceDefinitionRecord,
-    ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle, StunStartState,
-    StunStarted, Submission,
+    ObjectCommit, OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord,
+    PoolRecord, PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange,
+    ProxyStatus, QueuedSubmission, SecretRotation, ServiceCandidateRecord,
+    ServiceDefinitionRecord, ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle,
+    StunStartState, StunStarted, Submission,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::status::{
@@ -49,7 +49,7 @@ pub use bee_node::autonomy::{PunchCandidateStatus, PunchStatus};
 #[cfg(any(target_os = "linux", windows))]
 pub use client::{
     Acl, Client, ClientError, Config, Connectivity, Exposure, Firewall, Governance, Guest, Ipam,
-    Listing, Members, Network, NetworkExport, Proxy, Services,
+    Listing, MappingConfig, Members, Network, NetworkExport, Proxy, Services,
 };
 
 #[cfg(any(target_os = "linux", windows))]
