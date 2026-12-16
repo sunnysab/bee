@@ -1,4 +1,6 @@
 //! 本地管理 RPC 的逐操作授权与请求分派。
+mod declarations;
+
 use super::{
     admin_artifacts::{self, Authority, Rejoin},
     audit, connectivity,
@@ -7,7 +9,7 @@ use super::{
     request_journal::{self, Journal},
     runtime,
 };
-use crate::{Node, management_rpc::*, network_config};
+use crate::{Node, management_rpc::*};
 use bee_core::{
     Error, NodeId, Result,
     management::*,
@@ -3144,44 +3146,35 @@ impl Dispatcher {
             }
         } else {
             let state = state.ok_or(UNAVAILABLE)?;
+            // 只有地址和能力列表随时钟或本地状态变化，其他治理列表由链头绑定。
+            if !matches!(method, "ipam.addresses" | "management.capabilities") {
+                let binding = binding.finalize();
+                let start = self.offset(method, cursor.as_deref(), &binding, now)?;
+                let (items, more) =
+                    declarations::page(method, state, node.config_realm(), start, limit)?;
+                return self.page(Page {
+                    method,
+                    binding: &binding,
+                    items,
+                    start,
+                    more,
+                    view,
+                    now,
+                    wall,
+                });
+            }
             match method {
-                "management.commits" => {
-                    let binding = binding.finalize();
-                    let start = self.offset(method, cursor.as_deref(), &binding, now)?;
-                    let items = state.retained_commits(start, limit).into_iter().map(|commit| encode(CommitDto::try_from(commit.clone())?)).collect::<Result<Vec<_>>>()?;
-                    return self.page(Page { method, binding: &binding, items, start, more: start.saturating_add(limit) < state.retained_commit_count(), view, now, wall });
-                }
-                "members.list" => state.configured_members().into_iter().map(member_value).collect(),
-                "acl.rules" => acl_values(state)?,
-                "ipam.pools" => state.pools().into_iter().map(|p| json!({"pool":p.pool.to_string(),"realm":p.realm.to_string(),"address":p.address,"prefix_len":p.prefix_len,"kind":PoolKindName::from(p.kind),"lease_secs":p.lease_secs,"op":p.op.to_string()})).collect(),
-                "ipam.claims" => state.claims().into_iter().map(|c| json!({"claim":c.claim.to_string(),"realm":c.realm.to_string(),"pool":c.pool.to_string(),"node":hex(&c.node),"address":c.address,"kind":AddressClaimKindName::from(c.kind),"generation":c.generation.to_string(),"valid_until":c.valid_until.to_string(),"op":c.op.to_string()})).collect(),
                 "ipam.addresses" => {
                     let mut address_view = node.address_view().ok_or(UNAVAILABLE)?;
                     address_view.entries.sort_unstable_by_key(|entry| entry.id);
                     address_view.entries.into_iter().map(|a| json!({"claim":a.id.to_string(),"node":hex(&a.node),"pool":a.pool.to_string(),"address":a.address,"kind":AddressClaimKindName::from(a.kind),"phase":format!("{:?}",a.phase).to_ascii_lowercase(),"valid_until":a.valid_until.to_string(),"proof":hex(a.authority_proof.as_bytes())})).collect()
                 }
                 "management.capabilities" => state.configured_capabilities().map(|(id,g,revoked)| json!({"grant":id.to_string(),"subject":hex(&g.subject.0),"mask":g.mask,"scope":ScopeDto::from(g.scope),"not_before":g.not_before.to_string(),"expires":g.expires.to_string(),"revoked_by":revoked.map(|id|id.to_string()),"active":state.capability(&id,wall).is_some()})).collect(),
-                "management.connectivity_policies" => state.configured_connectivity_policies().into_iter().map(|p| json!({"node":hex(&p.node),"mapping_allow":p.mapping_allow,"dht_allow":DhtModeName::from(p.dht_allow),"op":p.op.to_string()})).collect(),
-                "management.firewall_rules" => state.configured_all_firewall_rules().into_iter().map(|(rule, op)| json!({"rule":FirewallRuleDto::from(rule),"op":op.to_string()})).collect(),
-                "network.export" => {
-                    let text = network_config::export_network_toml(state, state.network(), state.epoch(), node.config_realm())?;
-                    let mut items = Vec::new();
-                    let mut from = 0;
-                    while from < text.len() {
-                        let mut to = (from + EXPORT_CHUNK_BYTES).min(text.len());
-                        while !text.is_char_boundary(to) { to -= 1; }
-                        items.push(json!({"toml":&text[from..to]}));
-                        from = to;
-                    }
-                    items
-                }
                 _ => unreachable!("list method checked"),
             }
         };
-        if local || matches!(method, "ipam.addresses" | "management.capabilities") {
-            for item in &items {
-                binding.update(digest(item));
-            }
+        for item in &items {
+            binding.update(digest(item));
         }
         let binding = binding.finalize();
         let start = self.offset(method, cursor.as_deref(), &binding, now)?;
@@ -4054,18 +4047,6 @@ fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {
 fn member_value(m: MemberView) -> Value {
     json!({"node":hex(&m.node),"resource":node_resource(&m.node).to_string(),"principal":Value::Null,"expires":m.expires.to_string(),"relay":m.relay,"data":m.data,"group":m.group,"op":m.op.to_string()})
 }
-fn acl_values(state: &State) -> Result<Vec<Value>> {
-    let mut result: Vec<_> = state.rules().into_iter().map(|r| json!({"kind":"node","rule":r.rule.to_string(),"subject":hex(&r.subject),"resource":r.resource.to_string(),"effect":EffectName::from(r.effect),"valid_until":r.valid_until.to_string(),"op":r.op.to_string()})).collect();
-    for (rule, op) in state.configured_packet_acls() {
-        let mut row = encode(ActionDto::from(Action::PutPacketAclRule(rule)))?;
-        row.as_object_mut().expect("action object").remove("type");
-        row["kind"] = json!("packet");
-        row["op"] = json!(op.to_string());
-        result.push(row);
-    }
-    Ok(result)
-}
-
 fn path_values(node: &Node, now: u64) -> BTreeMap<bee_core::PathId, (NodeId, Value)> {
     let metrics: BTreeMap<_, _> = node.path_metrics().into_iter().collect();
     node.mesh_path_views(now).into_iter().map(|path| {

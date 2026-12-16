@@ -332,7 +332,7 @@ fn connectivity_policy_updates_in_place_and_is_independent_of_member_slots() {
         .unwrap();
     }
     assert_eq!(
-        state.configured_connectivity_policies().len(),
+        state.configured_connectivity_policies().count(),
         MAX_MEMBERS + 1
     );
     seq += 1;
@@ -356,7 +356,7 @@ fn connectivity_policy_updates_in_place_and_is_independent_of_member_slots() {
     state.accept(commit).unwrap();
     assert!(!state.is_unavailable());
     assert_eq!(
-        state.configured_connectivity_policies().len(),
+        state.configured_connectivity_policies().count(),
         MAX_MEMBERS + 2
     );
     assert!(state.connectivity_policy(&candidate, NOW + seq).is_none());

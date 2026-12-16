@@ -910,7 +910,6 @@ impl Committed {
                     .collect(),
                 connectivity_policies: state
                     .configured_connectivity_policies()
-                    .into_iter()
                     .map(|p| {
                         (
                             p.node,

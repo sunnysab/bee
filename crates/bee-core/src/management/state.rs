@@ -32,11 +32,37 @@ struct MemberEntry {
     removed: Option<OpId>,
 }
 
+impl MemberEntry {
+    fn view(&self) -> MemberView {
+        MemberView {
+            node: self.member.node,
+            expires: self.member.expires,
+            relay: self.member.relay,
+            data: self.member.data,
+            group: self.member.group,
+            op: self.op,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RuleEntry {
     rule: PutAclRule,
     op: OpId,
     deleted: Option<OpId>,
+}
+
+impl RuleEntry {
+    fn view(&self) -> RuleView {
+        RuleView {
+            rule: self.rule.rule,
+            subject: self.rule.subject,
+            resource: self.rule.resource,
+            effect: self.rule.effect,
+            valid_until: self.rule.valid_until,
+            op: self.op,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -59,11 +85,41 @@ struct PoolEntry {
     op: OpId,
 }
 
+impl PoolEntry {
+    fn view(&self) -> PoolView {
+        PoolView {
+            pool: self.pool.pool,
+            realm: self.pool.realm,
+            address: self.pool.address,
+            prefix_len: self.pool.prefix_len,
+            kind: self.pool.kind,
+            lease_secs: self.pool.lease_secs,
+            op: self.op,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AddressClaimEntry {
     claim: ReserveAddress,
     op: OpId,
     released: Option<OpId>,
+}
+
+impl AddressClaimEntry {
+    fn view(&self) -> AddressClaimView {
+        AddressClaimView {
+            claim: self.claim.claim,
+            realm: self.claim.realm,
+            pool: self.claim.pool,
+            node: self.claim.node,
+            address: self.claim.address,
+            kind: self.claim.kind,
+            generation: self.claim.generation,
+            valid_until: self.claim.valid_until,
+            op: self.op,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -72,10 +128,32 @@ struct GuestEntry {
     op: OpId,
 }
 
+impl GuestEntry {
+    fn view(&self) -> GuestPolicyView {
+        GuestPolicyView {
+            resource: self.policy.resource,
+            enabled: self.policy.enabled,
+            max_lease_secs: self.policy.max_lease_secs,
+            op: self.op,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ConnectivityEntry {
     policy: SetConnectivityPolicy,
     op: OpId,
+}
+
+impl ConnectivityEntry {
+    fn view(&self) -> ConnectivityPolicyView {
+        ConnectivityPolicyView {
+            node: self.policy.node,
+            mapping_allow: self.policy.mapping_allow,
+            dht_allow: self.policy.dht_allow,
+            op: self.op,
+        }
+    }
 }
 
 /// In-memory governance state. Fields stay private; callers only read materialized views
@@ -298,12 +376,7 @@ impl State {
         if self.unavailable {
             return None;
         }
-        self.guests.get(resource).map(|entry| GuestPolicyView {
-            resource: *resource,
-            enabled: entry.policy.enabled,
-            max_lease_secs: entry.policy.max_lease_secs,
-            op: entry.op,
-        })
+        self.guests.get(resource).map(GuestEntry::view)
     }
 
     /// One node's connectivity policy, only while that node is a currently valid member.
@@ -317,11 +390,13 @@ impl State {
 
     /// Committed policies, including those for nodes that are not currently members.
     /// Use [`Self::connectivity_policy`] for authorization.
-    pub fn configured_connectivity_policies(&self) -> Vec<ConnectivityPolicyView> {
+    pub fn configured_connectivity_policies(
+        &self,
+    ) -> impl Iterator<Item = ConnectivityPolicyView> + '_ {
         self.connectivity
-            .keys()
-            .filter_map(|node| self.configured_connectivity_policy(node))
-            .collect()
+            .values()
+            .filter(|_| !self.unavailable)
+            .map(ConnectivityEntry::view)
     }
 
     fn configured_connectivity_policy(&self, node: &NodeId) -> Option<ConnectivityPolicyView> {
@@ -329,12 +404,7 @@ impl State {
             return None;
         }
         let entry = self.connectivity.get(node)?;
-        Some(ConnectivityPolicyView {
-            node: *node,
-            mapping_allow: entry.policy.mapping_allow,
-            dht_allow: entry.policy.dht_allow,
-            op: entry.op,
-        })
+        Some(entry.view())
     }
 
     pub fn has_op(&self, id: &OpId) -> bool {
@@ -353,13 +423,9 @@ impl State {
             .collect()
     }
 
-    /// Page through retained commits without cloning the entire history.
-    pub fn retained_commits(&self, offset: usize, limit: usize) -> Vec<&Commit> {
-        self.commits
-            .values()
-            .skip(offset)
-            .take(limit.min(100))
-            .collect()
+    /// 仅遍历压缩后保留的提交，不复制提交内容。
+    pub fn retained_commits(&self) -> impl ExactSizeIterator<Item = &Commit> {
+        self.commits.values()
     }
 
     pub fn retained_commit_count(&self) -> usize {
@@ -431,7 +497,7 @@ impl State {
         self.termination
             .or_else(|| self.unavailable.then(|| self.classify()))
     }
-    /// Byte-budget usage from the same counters [`State::admits`] decides on.
+    /// Byte-budget usage from the same counters [`State::exhausted`] decides on.
     pub fn usage(&self) -> Usage {
         Usage {
             ops: self.ops.len(),
@@ -655,8 +721,9 @@ impl State {
     /// Use [`Self::member`] for authorization.
     pub fn configured_members(&self) -> Vec<MemberView> {
         self.members
-            .keys()
-            .filter_map(|node| self.configured_member(node))
+            .values()
+            .filter(|entry| !self.unavailable && entry.removed.is_none())
+            .map(MemberEntry::view)
             .collect()
     }
 
@@ -669,14 +736,7 @@ impl State {
         if entry.removed.is_some() {
             return None;
         }
-        Some(MemberView {
-            node: *node,
-            expires: entry.member.expires,
-            relay: entry.member.relay,
-            data: entry.member.data,
-            group: entry.member.group,
-            op: entry.op,
-        })
+        Some(entry.view())
     }
 
     /// 组授权仅用于节点间数据流量，不能授予服务资源。显式规则优先。
@@ -734,21 +794,18 @@ impl State {
         if entry.deleted.is_some() {
             return None;
         }
-        Some(RuleView {
-            rule: *rule,
-            subject: entry.rule.subject,
-            resource: entry.rule.resource,
-            effect: entry.rule.effect,
-            valid_until: entry.rule.valid_until,
-            op: entry.op,
-        })
+        Some(entry.view())
     }
 
     pub fn rules(&self) -> Vec<RuleView> {
+        self.iter_rules().collect()
+    }
+
+    pub fn iter_rules(&self) -> impl Iterator<Item = RuleView> + '_ {
         self.rules
-            .keys()
-            .filter_map(|rule| self.rule(rule))
-            .collect()
+            .values()
+            .filter(|entry| !self.unavailable && entry.deleted.is_none())
+            .map(RuleEntry::view)
     }
 
     pub fn has_active_packet_rules(&self, at: u64) -> bool {
@@ -787,15 +844,11 @@ impl State {
     }
 
     /// 当前所有已提交的防火墙规则及操作 ID，包括过期规则，不含已删除规则。
-    pub fn configured_all_firewall_rules(&self) -> Vec<(FirewallRule, OpId)> {
-        if self.unavailable {
-            return Vec::new();
-        }
+    pub fn configured_all_firewall_rules(&self) -> impl Iterator<Item = (&FirewallRule, OpId)> {
         self.firewall_rules
             .values()
-            .filter(|entry| entry.deleted.is_none())
-            .map(|entry| (entry.put.rule.clone(), entry.op))
-            .collect()
+            .filter(|entry| !self.unavailable && entry.deleted.is_none())
+            .map(|entry| (&entry.put.rule, entry.op))
     }
 
     /// 当前可查询的已提交规则及操作 ID，包括过期规则，不含已删除规则。
@@ -828,63 +881,41 @@ impl State {
             return None;
         }
         let entry = self.pools.get(pool)?;
-        Some(PoolView {
-            pool: *pool,
-            realm: entry.pool.realm,
-            address: entry.pool.address,
-            prefix_len: entry.pool.prefix_len,
-            kind: entry.pool.kind,
-            lease_secs: entry.pool.lease_secs,
-            op: entry.op,
-        })
+        Some(entry.view())
     }
 
     pub fn pools(&self) -> Vec<PoolView> {
+        self.iter_pools().collect()
+    }
+
+    pub fn iter_pools(&self) -> impl Iterator<Item = PoolView> + '_ {
         self.pools
-            .keys()
-            .filter_map(|pool| self.pool(pool))
-            .collect()
+            .values()
+            .filter(|_| !self.unavailable)
+            .map(PoolEntry::view)
     }
 
     /// Reserved claims; two static claims for one address are both kept for IPAM to judge.
     pub fn claims(&self) -> Vec<AddressClaimView> {
-        if self.unavailable {
-            return Vec::new();
-        }
+        self.iter_claims().collect()
+    }
+
+    pub fn iter_claims(&self) -> impl Iterator<Item = AddressClaimView> + '_ {
         self.claims
-            .iter()
-            .filter(|(_, entry)| entry.released.is_none())
-            .map(|(claim, entry)| AddressClaimView {
-                claim: *claim,
-                realm: entry.claim.realm,
-                pool: entry.claim.pool,
-                node: entry.claim.node,
-                address: entry.claim.address,
-                kind: entry.claim.kind,
-                generation: entry.claim.generation,
-                valid_until: entry.claim.valid_until,
-                op: entry.op,
-            })
-            .collect()
+            .values()
+            .filter(|entry| !self.unavailable && entry.released.is_none())
+            .map(AddressClaimEntry::view)
     }
 
     pub fn guest_policies(&self) -> Vec<GuestPolicyView> {
         if self.unavailable {
             return Vec::new();
         }
-        self.guests
-            .iter()
-            .map(|(resource, entry)| GuestPolicyView {
-                resource: *resource,
-                enabled: entry.policy.enabled,
-                max_lease_secs: entry.policy.max_lease_secs,
-                op: entry.op,
-            })
-            .collect()
+        self.guests.values().map(GuestEntry::view).collect()
     }
 
     /// Records a bounded latch reason. The row is part of the encoded image, which is why
-    /// [`State::admits`] always reserves one: a latch can then never leave a state the
+    /// [`State::exhausted`] always reserves one: a latch can then never leave a state the
     /// encoder refuses to write, and the reason survives a restart.
     fn diagnose(&mut self, kind: DiagnosticKind, subject: [u8; 32]) {
         if self.diagnostics.len() >= MAX_DIAGNOSTICS {
@@ -1640,16 +1671,9 @@ impl Salvage<'_> {
     pub fn members(&self) -> Vec<MemberView> {
         self.state
             .members
-            .iter()
-            .filter(|(_, entry)| entry.removed.is_none())
-            .map(|(node, entry)| MemberView {
-                node: *node,
-                expires: entry.member.expires,
-                relay: entry.member.relay,
-                data: entry.member.data,
-                group: entry.member.group,
-                op: entry.op,
-            })
+            .values()
+            .filter(|entry| entry.removed.is_none())
+            .map(MemberEntry::view)
             .collect()
     }
 
@@ -1657,16 +1681,9 @@ impl Salvage<'_> {
     pub fn rules(&self) -> Vec<RuleView> {
         self.state
             .rules
-            .iter()
-            .filter(|(_, entry)| entry.deleted.is_none())
-            .map(|(rule, entry)| RuleView {
-                rule: *rule,
-                subject: entry.rule.subject,
-                resource: entry.rule.resource,
-                effect: entry.rule.effect,
-                valid_until: entry.rule.valid_until,
-                op: entry.op,
-            })
+            .values()
+            .filter(|entry| entry.deleted.is_none())
+            .map(RuleEntry::view)
             .collect()
     }
 
@@ -1691,64 +1708,28 @@ impl Salvage<'_> {
 
     /// Declared address pools. There is no governance action to delete one.
     pub fn pools(&self) -> Vec<PoolView> {
-        self.state
-            .pools
-            .iter()
-            .map(|(pool, entry)| PoolView {
-                pool: *pool,
-                realm: entry.pool.realm,
-                address: entry.pool.address,
-                prefix_len: entry.pool.prefix_len,
-                kind: entry.pool.kind,
-                lease_secs: entry.pool.lease_secs,
-                op: entry.op,
-            })
-            .collect()
+        self.state.pools.values().map(PoolEntry::view).collect()
     }
 
     /// Non-released address reservations.
     pub fn claims(&self) -> Vec<AddressClaimView> {
         self.state
             .claims
-            .iter()
-            .filter(|(_, entry)| entry.released.is_none())
-            .map(|(claim, entry)| AddressClaimView {
-                claim: *claim,
-                realm: entry.claim.realm,
-                pool: entry.claim.pool,
-                node: entry.claim.node,
-                address: entry.claim.address,
-                kind: entry.claim.kind,
-                generation: entry.claim.generation,
-                valid_until: entry.claim.valid_until,
-                op: entry.op,
-            })
+            .values()
+            .filter(|entry| entry.released.is_none())
+            .map(AddressClaimEntry::view)
             .collect()
     }
 
     pub fn guest_policies(&self) -> Vec<GuestPolicyView> {
-        self.state
-            .guests
-            .iter()
-            .map(|(resource, entry)| GuestPolicyView {
-                resource: *resource,
-                enabled: entry.policy.enabled,
-                max_lease_secs: entry.policy.max_lease_secs,
-                op: entry.op,
-            })
-            .collect()
+        self.state.guests.values().map(GuestEntry::view).collect()
     }
 
     pub fn connectivity_policies(&self) -> Vec<ConnectivityPolicyView> {
         self.state
             .connectivity
-            .iter()
-            .map(|(node, entry)| ConnectivityPolicyView {
-                node: *node,
-                mapping_allow: entry.policy.mapping_allow,
-                dht_allow: entry.policy.dht_allow,
-                op: entry.op,
-            })
+            .values()
+            .map(ConnectivityEntry::view)
             .collect()
     }
 
