@@ -193,7 +193,7 @@ removed 1 epoch-bound file(s); start the member with the new [management].epoch 
 
 （`1` 是实测值：那台只存在 `management.state`。计数是实际删掉的文件数。）
 
-`epoch-apply` 会**重新读盘重算计划**，再逐文件复核备份哈希，全部通过才开始删。它们全部成功后才 `fsync` 各父目录。任一环失败都不会留下"删了一半"的状态：删除前已经把要删的集合验证过一遍。
+`epoch-apply` 在本次调用内重新读取治理上下文、链头、终止原因、容量和文件清单，按指定的目标纪元复查计划。它不会读取之前 `epoch-plan` 的输出。所有待删文件的备份哈希都通过校验后，才逐个删除原文件并同步父目录。操作期间须保持成员停机。删除和目录同步无法保证原子性，若中途出现 I/O 错误，可能已有部分文件被删除。此时保持停机，核对剩余文件和备份后再处理。
 
 它**不创建**新 epoch 的 state 文件；那由成员下次以 `initialize = true` 启动时完成（实测新 epoch 建出 `head=0` 的空链，旧 epoch 重开被 `MANAGEMENT_STATE_CONTEXT` 拒绝）。
 

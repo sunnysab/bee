@@ -212,8 +212,13 @@ fn a_complete_backup_lets_the_reset_remove_exactly_the_bound_files() {
     fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
 
     let plan = plan(&temp.state(), &backup, EPOCH + 1).unwrap();
-    assert_eq!(plan.files.len(), 2, "{:?}", plan.files);
-    for file in &plan.files {
+    assert_eq!(
+        plan.inspection.epoch_bound().count(),
+        2,
+        "{:?}",
+        plan.inspection.files
+    );
+    for file in plan.inspection.epoch_bound() {
         backup_file(&temp.state(), &backup, &file.path).unwrap();
     }
     assert!(matches!(

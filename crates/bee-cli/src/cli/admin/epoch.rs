@@ -90,11 +90,11 @@ fn print_plan(options: &Options) -> Result<()> {
         "epoch rotation plan\n  state_file   {}\n  from epoch   {}\n  to epoch     {}\n  backup dir   {}\n\n",
         plan.inspection.state_file.display(),
         plan.inspection.context.epoch,
-        options.epoch.unwrap_or_default(),
+        plan.target_epoch,
         plan.backup_dir.display()
     );
     text.push_str("  drop:\n");
-    for file in &plan.files {
+    for file in plan.inspection.epoch_bound() {
         text.push_str(&format!(
             "    - {} ({}, {} bytes)\n",
             file.path.display(),
@@ -123,10 +123,11 @@ fn print_plan(options: &Options) -> Result<()> {
 }
 
 fn backup(options: &Options) -> Result<()> {
-    let plan = build_plan(options)?;
+    let backup_dir = options.backup_dir.as_deref().ok_or(BAD)?;
+    let inspection = epoch::inspect_for_backup(&options.state_file, backup_dir)?;
     let mut copied = Vec::new();
-    for file in &plan.files {
-        let target = epoch::backup_file(&plan.inspection.state_file, &plan.backup_dir, &file.path)?;
+    for file in inspection.epoch_bound() {
+        let target = epoch::backup_file(&inspection.state_file, backup_dir, &file.path)?;
         let digest = epoch::verify_backup(&file.path, &target)?;
         copied.push(json!({
             "source":file.path.to_string_lossy(),
@@ -137,11 +138,11 @@ fn backup(options: &Options) -> Result<()> {
     let text = format!(
         "backed up {} file(s) to {}; each copy verified by SHA-256\n",
         copied.len(),
-        plan.backup_dir.display()
+        backup_dir.display()
     );
     emit(
         options,
-        &json!({"backup_dir":plan.backup_dir.to_string_lossy(),"files":copied}),
+        &json!({"backup_dir":backup_dir.to_string_lossy(),"files":copied}),
         &text,
     )
 }
@@ -165,21 +166,15 @@ fn apply(options: &Options) -> Result<()> {
         options,
         &json!({
             "removed":removed.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>(),
-            "epoch":options.epoch.unwrap_or_default().to_string(),
+            "epoch":plan.target_epoch.to_string(),
         }),
         &text,
     )
 }
 
-/// A plan needs a target epoch. `epoch-backup` does not name one, so it defaults to the next
-/// one: the plan's target only gates whether the store has latched and whether the epoch
-/// advances, and a backup does not depend on which epoch follows.
 fn build_plan(options: &Options) -> Result<ResetPlan> {
     let backup = options.backup_dir.as_deref().ok_or(BAD)?;
-    let epoch = match options.epoch {
-        Some(epoch) => epoch,
-        None => epoch::inspect(&options.state_file)?.context.epoch + 1,
-    };
+    let epoch = options.epoch.ok_or(BAD)?;
     Ok(epoch::plan(&options.state_file, backup, epoch)?)
 }
 
@@ -203,8 +198,9 @@ fn plan_json(plan: &ResetPlan) -> serde_json::Value {
     json!({
         "state_file":plan.inspection.state_file.to_string_lossy(),
         "current_epoch":plan.inspection.context.epoch.to_string(),
+        "target_epoch":plan.target_epoch.to_string(),
         "backup_dir":plan.backup_dir.to_string_lossy(),
-        "drop":plan.files.iter().map(|file| file.path.to_string_lossy()).collect::<Vec<_>>(),
+        "drop":plan.inspection.epoch_bound().map(|file| file.path.to_string_lossy()).collect::<Vec<_>>(),
         "keep":plan.inspection.preserved().map(|file| file.path.to_string_lossy()).collect::<Vec<_>>(),
     })
 }

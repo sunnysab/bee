@@ -68,7 +68,7 @@ pub struct BoundFile {
     pub size: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inspection {
     pub state_file: PathBuf,
     pub context: Context,
@@ -216,45 +216,41 @@ pub fn verify_backup(original: &Path, backup: &Path) -> Result<[u8; 32]> {
     Ok(original_digest)
 }
 
-/// The files a reset would unlink, in a stable order and with their digest recorded first.
-#[derive(Clone, Debug)]
+/// 离线轮换的目标纪元及检查结果。删除范围由检查结果中的文件类别决定。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResetPlan {
     pub inspection: Inspection,
     pub backup_dir: PathBuf,
-    pub files: Vec<BoundFile>,
+    pub target_epoch: u64,
 }
 
-/// Compute what a reset would do, without doing any of it.
-///
-/// This is the default; the destructive entry point requires the plan to be recomputed and a
-/// matching confirmation. The backup directory is required up front so a plan can never be
-/// mistaken for permission to delete without one.
-pub fn plan(state_file: &Path, backup_dir: &Path, epoch: u64) -> Result<ResetPlan> {
+/// 备份只依赖旧纪元，尚未选定新纪元时也可以备份。
+pub fn inspect_for_backup(state_file: &Path, backup_dir: &Path) -> Result<Inspection> {
     let inspection = inspect(state_file)?;
-    if epoch <= inspection.context.epoch {
-        return Err(Error::Invalid("MANAGEMENT_EPOCH_NOT_ADVANCED"));
-    }
     if inspection.rotation_reason().is_none() {
-        // A healthy store should be moved forward by governance, not by deleting its log.
         return Err(Error::Invalid("MANAGEMENT_STORE_HEALTHY"));
     }
     if !backup_dir.is_absolute() {
         return Err(Error::Invalid("BAD_BACKUP_DIRECTORY"));
     }
-    let files = inspection.epoch_bound().cloned().collect();
+    Ok(inspection)
+}
+
+/// 只读检查轮换条件，目标纪元必须递增。
+pub fn plan(state_file: &Path, backup_dir: &Path, target_epoch: u64) -> Result<ResetPlan> {
+    let inspection = inspect_for_backup(state_file, backup_dir)?;
+    if target_epoch <= inspection.context.epoch {
+        return Err(Error::Invalid("MANAGEMENT_EPOCH_NOT_ADVANCED"));
+    }
     Ok(ResetPlan {
         inspection,
         backup_dir: backup_dir.to_path_buf(),
-        files,
+        target_epoch,
     })
 }
 
-/// Apply a reset: verify every backup first, then unlink, then report.
-///
-/// The order is the whole safety property. Backups are checked against a freshly computed plan
-/// (so a changed file cannot slip between plan and delete), nothing is removed unless every
-/// digest matches, and the function never creates the new epoch's state — a member's next
-/// start does that with `initialize = true`.
+/// 成员须保持停机。先复查计划和全部备份，再逐个删除并同步父目录。
+/// 删除过程不具备原子性，新纪元的状态由成员下次初始化时创建。
 pub fn reset(
     approved: &ResetPlan,
     confirmation: &str,
@@ -267,7 +263,7 @@ pub fn reset(
     let current = plan(
         &approved.inspection.state_file,
         &approved.backup_dir,
-        approved.inspection.context.epoch + 1,
+        approved.target_epoch,
     )?;
     // Deleting every governance fact is irreversible. Only a capacity latch has no cheaper
     // recovery path; a fork, a disabled writer, or a corrupt file may. Require the operator
@@ -276,10 +272,10 @@ pub fn reset(
     if reason != Some("capacity") && force_reason != reason {
         return Err(Error::Invalid("MANAGEMENT_ROTATION_NOT_CAPACITY"));
     }
-    if current.files.len() != approved.files.len() {
+    if &current != approved {
         return Err(Error::Invalid("MANAGEMENT_RESET_PLAN_CHANGED"));
     }
-    for file in &current.files {
+    for file in current.inspection.epoch_bound() {
         let backup = backup_path(
             &approved.backup_dir,
             &current.inspection.state_file,
@@ -287,8 +283,8 @@ pub fn reset(
         );
         verify_backup(&file.path, &backup)?;
     }
-    let mut removed = Vec::with_capacity(current.files.len());
-    for file in &current.files {
+    let mut removed = Vec::new();
+    for file in current.inspection.epoch_bound() {
         fs::remove_file(&file.path)?;
         removed.push(file.path.clone());
     }
