@@ -253,7 +253,7 @@ fn peering_issuer_ticket_owner_and_reservation_checks() {
     );
     let mut state = State::new(NET, host().id(), REALM).unwrap();
     let mut input = fields(&f.lab.gov, POOL4, host().id(), "10.0.0.61");
-    input.authority_proof = f.lab.host_cap;
+    input.authority_proof = f.lab.host_cap.into();
     state
         .accept(
             AddressClaim::signed(&host(), input).unwrap(),

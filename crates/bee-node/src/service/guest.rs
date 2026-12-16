@@ -28,7 +28,7 @@ impl Plane {
     }
     pub(crate) fn address_leases(
         &mut self,
-        needed: &std::collections::BTreeSet<[u8; 32]>,
+        needed: &std::collections::BTreeSet<bee_core::ipam::AuthorityProof>,
         members: &Members,
         wall: u64,
         now: u64,

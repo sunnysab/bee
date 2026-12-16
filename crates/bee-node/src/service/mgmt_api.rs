@@ -3156,7 +3156,7 @@ impl Dispatcher {
                 "ipam.addresses" => {
                     let mut address_view = node.address_view().ok_or(UNAVAILABLE)?;
                     address_view.entries.sort_unstable_by_key(|entry| entry.id);
-                    address_view.entries.into_iter().map(|a| json!({"claim":a.id.to_string(),"node":hex(&a.node),"pool":a.pool.to_string(),"address":a.address,"kind":AddressClaimKindName::from(a.kind),"phase":format!("{:?}",a.phase).to_ascii_lowercase(),"valid_until":a.valid_until.to_string(),"proof":hex(&a.authority_proof)})).collect()
+                    address_view.entries.into_iter().map(|a| json!({"claim":a.id.to_string(),"node":hex(&a.node),"pool":a.pool.to_string(),"address":a.address,"kind":AddressClaimKindName::from(a.kind),"phase":format!("{:?}",a.phase).to_ascii_lowercase(),"valid_until":a.valid_until.to_string(),"proof":hex(a.authority_proof.as_bytes())})).collect()
                 }
                 "management.capabilities" => state.configured_capabilities().map(|(id,g,revoked)| json!({"grant":hex(&id),"subject":hex(&g.subject.0),"mask":g.mask,"scope":ScopeDto::from(g.scope),"not_before":g.not_before.to_string(),"expires":g.expires.to_string(),"revoked_by":revoked.map(|id|hex(&id)),"active":state.capability(&id,wall).is_some()})).collect(),
                 "management.connectivity_policies" => state.configured_connectivity_policies().into_iter().map(|p| json!({"node":hex(&p.node),"mapping_allow":p.mapping_allow,"dht_allow":DhtModeName::from(p.dht_allow),"op":hex(&p.op)})).collect(),

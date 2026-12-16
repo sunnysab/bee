@@ -127,7 +127,7 @@ fn reopen_reauthorizes_durable_ipam_when_only_governance_advanced() {
             &state,
             ipam::Allocation {
                 pool: [41; 16].try_into().unwrap(),
-                authority_proof: proof,
+                authority_proof: proof.into(),
             },
             None,
             WALL,

@@ -78,6 +78,30 @@ const VIP6: Cidr = Cidr(Prefix::covering(
     96,
 ));
 
+/// 地址授权依据。成员使用治理操作 ID，访客使用按授权和能力序号派生的摘要。
+/// 解释证明时必须同时检查声明类型和对应的授权记录。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct AuthorityProof([u8; 32]);
+
+impl AuthorityProof {
+    const EMPTY: Self = Self([0; 32]);
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    fn operation(self) -> OpId {
+        self.0
+    }
+}
+
+impl From<OpId> for AuthorityProof {
+    fn from(id: OpId) -> Self {
+        Self(id)
+    }
+}
+
 /// 节点为地址声明签名的字段，不含签名者公钥和签名。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AddressClaimFields {
@@ -90,7 +114,7 @@ pub struct AddressClaimFields {
     pub policy_epoch: u64,
     pub generation: u64,
     pub valid_until: u64,
-    pub authority_proof: OpId,
+    pub authority_proof: AuthorityProof,
 }
 
 /// 节点签名的 ADDR 地址声明，是否可用仍由治理状态和冲突仲裁决定。
@@ -105,7 +129,7 @@ pub struct AddressClaim {
     pub policy_epoch: u64,
     pub generation: u64,
     pub valid_until: u64,
-    pub authority_proof: OpId,
+    pub authority_proof: AuthorityProof,
     pub author_public: [u8; 32],
     pub signature: [u8; 64],
 }
@@ -174,7 +198,7 @@ impl AddressClaim {
             policy_epoch: u64::from_be_bytes(fixed(&bytes[94..102])),
             generation: u64::from_be_bytes(fixed(&bytes[102..110])),
             valid_until: u64::from_be_bytes(fixed(&bytes[110..118])),
-            authority_proof: fixed(&bytes[118..150]),
+            authority_proof: AuthorityProof(fixed(&bytes[118..150])),
             author_public: fixed(&bytes[150..182]),
             signature: fixed(&bytes[182..246]),
         };
@@ -220,7 +244,7 @@ impl AddressClaim {
         out.extend_from_slice(&self.policy_epoch.to_be_bytes());
         out.extend_from_slice(&self.generation.to_be_bytes());
         out.extend_from_slice(&self.valid_until.to_be_bytes());
-        out.extend_from_slice(&self.authority_proof);
+        out.extend_from_slice(self.authority_proof.as_bytes());
         out.extend_from_slice(&self.author_public);
         Ok(out)
     }
@@ -241,7 +265,7 @@ impl AddressClaim {
         if self.author_public == [0; 32] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_AUTHOR"));
         }
-        if self.authority_proof == [0; 32] {
+        if self.authority_proof == AuthorityProof::EMPTY {
             return Err(Error::Invalid("MANAGEMENT_ZERO_PROOF"));
         }
         if !matches!(
@@ -383,7 +407,7 @@ impl Cidr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Allocation {
     pub pool: PoolId,
-    pub authority_proof: OpId,
+    pub authority_proof: AuthorityProof,
 }
 
 /// Local candidate selection only; neither the preference nor its strictness is sent to peers.
@@ -476,7 +500,7 @@ fn validate_address(address: IpAddr) -> Result<()> {
 
 /// A Guest cap reference: BLAKE3 over its own domain plus network, GrantID and cap index.
 /// Domain separation keeps a cap reference from ever passing for a Root-sealed grant.
-pub fn guest_proof(network: NetworkId, grant: OpId, index: usize) -> Result<OpId> {
+pub fn guest_proof(network: NetworkId, grant: [u8; 32], index: usize) -> Result<AuthorityProof> {
     if network == [0; 6] || grant == [0; 32] || index >= MAX_CAP_INDEX {
         return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_PROOF"));
     }
@@ -485,7 +509,7 @@ pub fn guest_proof(network: NetworkId, grant: OpId, index: usize) -> Result<OpId
     hash.update(&network);
     hash.update(&grant);
     hash.update(&[index as u8]);
-    Ok(*hash.finalize().as_bytes())
+    Ok(AuthorityProof(*hash.finalize().as_bytes()))
 }
 
 /// Local address lifecycle. `Conflict` is terminal for a static reservation until
@@ -546,7 +570,7 @@ pub struct Entry {
     pub kind: AddressClaimKind,
     /// The Guest cap reference, or the Root grant of an ordinary Dynamic claim; a static
     /// reservation carries its governance op.
-    pub authority_proof: OpId,
+    pub authority_proof: AuthorityProof,
     pub generation: u64,
     pub policy_epoch: u64,
     pub valid_until: u64,
@@ -559,7 +583,7 @@ struct Key {
     pool: PoolId,
     family: u8,
     /// Guest cap reference; always zero for an ordinary Dynamic or a static key.
-    proof: OpId,
+    proof: AuthorityProof,
 }
 
 impl Key {
@@ -571,7 +595,7 @@ impl Key {
             proof: if claim.kind == AddressClaimKind::Guest {
                 claim.authority_proof
             } else {
-                [0; 32]
+                AuthorityProof::EMPTY
             },
         }
     }
@@ -637,7 +661,7 @@ pub struct GuestLease {
     /// cap reference and never depends on a renewed member or policy, so only it can
     /// prove that the whole cap, and its proof-scoped floor, are time-dead.
     grant_expires: u64,
-    proof: OpId,
+    proof: AuthorityProof,
 }
 
 impl GuestLease {
@@ -666,12 +690,12 @@ impl GuestLease {
         principal: management::PrincipalId,
         resource: management::ResourceId,
         (expires, grant_expires): (u64, u64),
-        proof: OpId,
+        proof: AuthorityProof,
     ) -> Result<Self> {
         if network == [0; 6]
             || node == [0; 32]
             || principal == management::PrincipalId([0; 32])
-            || proof == [0; 32]
+            || proof == AuthorityProof::EMPTY
             || expires == 0
             || expires == u64::MAX
             || grant_expires == 0
@@ -695,7 +719,7 @@ impl GuestLease {
         self.node
     }
 
-    pub fn proof(&self) -> OpId {
+    pub fn proof(&self) -> AuthorityProof {
         self.proof
     }
 
@@ -735,7 +759,7 @@ pub struct State {
     claims: BTreeMap<AddressClaimId, Slot>,
     floors: BTreeMap<Key, Floor>,
     /// Keyed by cap reference, so two caps of one Guest never share a lease fact.
-    leases: BTreeMap<OpId, GuestLease>,
+    leases: BTreeMap<AuthorityProof, GuestLease>,
 }
 
 impl State {
@@ -962,7 +986,7 @@ impl State {
     /// missing or contested family is pending, not guessed.
     pub fn guest_addresses(
         &self,
-        proof: OpId,
+        proof: AuthorityProof,
         node: NodeId,
         allocator: management::PrincipalId,
         governance: &management::State,
@@ -1150,7 +1174,7 @@ impl State {
                 )?;
                 Some(Allocation {
                     pool: pool.pool,
-                    authority_proof,
+                    authority_proof: authority_proof.into(),
                 })
             })
             .collect()
@@ -1252,7 +1276,7 @@ impl State {
             // Ordinary Dynamic still needs the exact Root grant it names.
             None => {
                 let grant = governance
-                    .capability(&allocation.authority_proof, wall)
+                    .capability(&allocation.authority_proof.operation(), wall)
                     .ok_or(Error::Invalid("MANAGEMENT_BAD_PROOF"))?;
                 if grant.subject != author {
                     return Err(Error::Invalid("MANAGEMENT_PROOF_SUBJECT"));
@@ -1330,7 +1354,7 @@ impl State {
         let proof = if kind == AddressClaimKind::Guest {
             allocation.authority_proof
         } else {
-            [0; 32]
+            AuthorityProof::EMPTY
         };
         let key = Key {
             node,
@@ -1403,7 +1427,7 @@ impl State {
             out.extend_from_slice(&key.node);
             out.extend_from_slice(key.pool.as_bytes());
             out.push(key.family);
-            out.extend_from_slice(&key.proof);
+            out.extend_from_slice(key.proof.as_bytes());
             out.extend_from_slice(&floor.generation.to_be_bytes());
             out.extend_from_slice(floor.id.as_bytes());
             out.push(floor.attempt);
@@ -1464,7 +1488,7 @@ impl State {
                 pool: PoolId::new(fixed(take(bytes, &mut at, 16)?))
                     .ok_or(Error::Invalid("MANAGEMENT_BAD_STORE"))?,
                 family: take(bytes, &mut at, 1)?[0],
-                proof: fixed(take(bytes, &mut at, 32)?),
+                proof: AuthorityProof(fixed(take(bytes, &mut at, 32)?)),
             };
             let generation = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
             let id = AddressClaimId::new(fixed(take(bytes, &mut at, 32)?))
@@ -1475,7 +1499,7 @@ impl State {
                 || !matches!(key.family, 4 | 6)
                 || generation == 0
                 || attempt > MAX_ATTEMPTS
-                || (key.proof == [0; 32] && bound != 0)
+                || (key.proof == AuthorityProof::EMPTY && bound != 0)
             {
                 return Err(Error::Invalid("MANAGEMENT_BAD_STORE"));
             }
@@ -1686,7 +1710,7 @@ impl State {
                     policy_epoch: self.policy_epoch(governance, view.pool).unwrap_or(0),
                     generation: view.generation,
                     valid_until: view.valid_until,
-                    authority_proof: view.op,
+                    authority_proof: view.op.into(),
                     author_public: [0; 32],
                     signature: [0; 64],
                 };
@@ -1797,10 +1821,12 @@ impl State {
         // Expired leases never authorize a claim again and never occupy the budget. This
         // changes no address view, so it does not bump `revision`.
         self.leases.retain(|_, lease| lease.expires > wall);
-        let expired: BTreeSet<OpId> = self
+        let expired: BTreeSet<AuthorityProof> = self
             .floors
             .iter()
-            .filter(|(key, floor)| key.proof != [0; 32] && floor.bound != 0 && floor.bound <= wall)
+            .filter(|(key, floor)| {
+                key.proof != AuthorityProof::EMPTY && floor.bound != 0 && floor.bound <= wall
+            })
             .map(|(key, _)| key.proof)
             .collect();
         for proof in expired {
@@ -2108,7 +2134,7 @@ impl State {
             }
             _ => {
                 let grant = governance
-                    .capability(&claim.authority_proof, wall)
+                    .capability(&claim.authority_proof.operation(), wall)
                     .ok_or(Error::Invalid("MANAGEMENT_BAD_PROOF"))?;
                 if grant.subject != principal {
                     return Err(Error::Invalid("MANAGEMENT_PROOF_SUBJECT"));
@@ -2304,8 +2330,8 @@ impl State {
             hash.update(key.pool.as_bytes());
             // Ordinary keys keep their frozen candidate stream; a Guest cap reference is
             // mixed in so two caps of one Guest never derive the same address.
-            if key.proof != [0; 32] {
-                hash.update(&key.proof);
+            if key.proof != AuthorityProof::EMPTY {
+                hash.update(key.proof.as_bytes());
             }
             hash.update(&[attempt]);
             let address = cidr.candidate(hash.finalize().as_bytes())?;

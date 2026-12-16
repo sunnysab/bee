@@ -229,7 +229,7 @@ pub(crate) struct Plane {
     clock: (u64, u64),
     resource_at: u64,
     resource_cursor: usize,
-    guest_requests: std::collections::BTreeSet<bee_core::management::OpId>,
+    guest_requests: std::collections::BTreeSet<ipam::AuthorityProof>,
     guest_leases: Vec<ipam::GuestLease>,
     #[cfg(target_os = "linux")]
     guest_cache: Option<(u64, u64, u64, [u8; 32])>,
@@ -1434,7 +1434,7 @@ impl Node {
         }
         let bytes: Vec<_> = needed
             .iter()
-            .flat_map(|proof| proof.iter().copied())
+            .flat_map(|proof| proof.as_bytes().iter().copied())
             .collect();
         // Absolute expiry and request cleanup must advance even when no records change.
         let stamp = (

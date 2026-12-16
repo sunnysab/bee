@@ -85,7 +85,7 @@ impl Occupancy {
         if reservations.next().is_some()
             || reservation.kind != AddressClaimKind::Static
             || reservation.node != member
-            || reservation.op != slot.claim.authority_proof
+            || slot.claim.authority_proof != reservation.op.into()
             || reservation.generation != slot.claim.generation
             || reservation.valid_until < expires
             || slot.claim.valid_until < expires

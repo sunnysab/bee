@@ -1707,7 +1707,7 @@ fn ticket_ipam_ready(view: &crate::ManagementView, expected: &[ReserveAddress]) 
                             && entry.kind == AddressClaimKind::Static
                             && entry.generation == claim.generation
                             && entry.valid_until == claim.valid_until
-                            && entry.authority_proof == claim.op
+                            && entry.authority_proof == claim.op.into()
                             && entry.phase == bee_core::ipam::Phase::Active
                     })
                     && view.addresses.owner_at(claim.address, &view.state, wall) == Some(claim.node)
