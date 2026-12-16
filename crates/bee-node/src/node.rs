@@ -198,7 +198,7 @@ pub struct Node {
     #[cfg(target_os = "linux")]
     pub(crate) routing: Option<bee_core::routing::Routes>,
     #[cfg(target_os = "linux")]
-    pub(crate) routing_store: Option<routing::Store>,
+    pub(crate) routing_store: Option<bee_platform::floors::FloorStore>,
     #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
     pub(crate) port_mapping: Option<connectivity::mapping::PortMapping>,
     /// Monotonic generation source of this Node's mapping slots; a new enable never reuses one.

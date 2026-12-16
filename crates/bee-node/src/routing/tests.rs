@@ -6,9 +6,11 @@ use bee_core::{
     control::{Envelope, Payload},
     identity::{Identity, Trust},
     routing::{
-        AcceptPolicy, AdvertiseMode, Config, PrefixGrant, RouteAdvertisement, RouteRecord,
+        AcceptPolicy, AdvertiseGroup, AdvertiseMode, Config, PrefixGrant, RouteAdvertisement,
+        RouteRecord,
     },
 };
+use bee_platform::floors::FloorStore;
 const WALL: u64 = 1_800_000_000;
 const NET: NetworkId = [7; 6];
 
@@ -113,7 +115,7 @@ fn version_floors_round_trip_through_the_store() {
         std::process::id(),
         u64::from_be_bytes(peer.public()[..8].try_into().unwrap())
     ));
-    let store = Store::open(&path).unwrap();
+    let store = FloorStore::open(&path).unwrap();
     assert!(store.load().unwrap().is_empty());
     store.save(routes.floors()).unwrap();
     let rows = store.load().unwrap();

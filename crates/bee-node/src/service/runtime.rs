@@ -1563,7 +1563,7 @@ async fn serve_config(
             || routing.accept.exit_node.is_some()
             || !routing.grants.is_empty();
         let store = receives
-            .then(|| crate::routing::Store::open(directory.join("routing.floors")))
+            .then(|| bee_platform::floors::FloorStore::open(directory.join("routing.floors")))
             .transpose()?;
         node.enable_routing(routing, store, 0)?;
     }
