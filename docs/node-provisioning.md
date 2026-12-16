@@ -128,7 +128,7 @@ bee ticket issue --authority FILE --network HEX --public HEX --out FILE \
   [--revision N] [--valid-seconds N] [--relay] [--no-data] [--revoked]
 ```
 
-必选参数按示例顺序给出。`--network` 为 12 个小写十六进制字符，`--public` 为 64 个小写十六进制字符。默认 revision 为 1，默认授予业务资格、不授予中继；`--valid-seconds` 取 1–3600，不给则签发长期票据。更新必须使用更大 revision 和新输出文件。签发撤销票据加 `--revoked --no-data`，不要加 `--relay`；生成文件并不自动将撤销传播给其他节点。
+各选项顺序不限。脚本读取签发摘要时请加 `--json`。`--network` 为 12 个小写十六进制字符，`--public` 为 64 个小写十六进制字符。默认 revision 为 1，默认授予业务资格、不授予中继；`--valid-seconds` 取 1–3600，不给则签发长期票据。更新必须使用更大 revision 和新输出文件。签发撤销票据加 `--revoked --no-data`，不要加 `--relay`；生成文件并不自动将撤销传播给其他节点。
 
 也可用 `bee ticket issue /absolute/admin/issue.toml`，输入为 0600 TOML：`authority_file`、`output_file`、`network`、`subject_public`、`revision`、`not_before`、`relay`、`data`、`revoked` 均必填。`not_before` 是已生效的 Unix 秒；`expires` 可省略、填 `"never"`，或填 `not_before` 后最多 3600 秒的未过期 Unix 秒整数。输出是 163 字节的票据文件，stdout 只有公开摘要。将票据交给对应设备，核对签发者、网络、主体和有效期。
 

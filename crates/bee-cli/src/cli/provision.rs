@@ -1,8 +1,8 @@
-use super::{bad_arguments, json_result};
+use super::json_result;
 use crate::provision;
 use clap::Parser;
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::ExitCode,
     sync::{
         Arc,
@@ -74,12 +74,6 @@ fn profile(args: &[String]) -> bee_core::Result<serde_json::Value> {
     })
 }
 
-pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
-    let result = match (command, args) {
-        ("issue", [path]) => provision::issue(Path::new(path)),
-        ("profile", _) => profile(args),
-        ("issue", _) => provision::issue_arguments(args),
-        _ => return bad_arguments(),
-    };
-    json_result("PROVISION_FAILED", result)
+pub(super) fn dispatch(args: &[String]) -> ExitCode {
+    json_result("PROVISION_FAILED", profile(args))
 }

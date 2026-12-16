@@ -443,6 +443,7 @@ dependencies = [
  "bee-local-config",
  "bee-node",
  "libc",
+ "serde",
  "sha2",
  "toml_edit",
 ]

@@ -68,16 +68,6 @@ static DOMAINS: &[Command] = &[
     ),
     #[cfg(target_os = "linux")]
     group(
-        "ticket",
-        "Issue membership tickets",
-        &[leaf(
-            "issue",
-            "<config.toml> | bee ticket issue --authority FILE --network HEX --public HEX --out FILE [--revision N] [--valid-seconds 1..3600] [--relay] [--no-data] [--revoked]",
-            "Issue a membership ticket for a device's public key",
-        )],
-    ),
-    #[cfg(target_os = "linux")]
-    group(
         "peering",
         "Prepare cross-network peering material",
         &[
@@ -573,9 +563,7 @@ pub(super) fn print(command: &Resolved<'_>) {
             "  --socket PATH    Socket override (defaults to /run/bee/home/admin.sock with\n                   --admin-key, /run/bee/home/member.sock otherwise)\n  --admin-key FILE Authenticate with this admin identity\n  --json           Emit machine-readable JSON"
         );
     }
-    if path == "bee ticket issue" {
-        println!("\n--valid-seconds is a duration of 1–3600 seconds; omitted means no expiry.");
-    } else if path == "bee network member refresh" {
+    if path == "bee network member refresh" {
         println!(
             "\nUse this after other members were added, so an earlier member learns about them.\n--out must be a new directory; an existing directory fails with File exists."
         );

@@ -358,6 +358,7 @@ dependencies = [
  "bee-local-config",
  "bee-node",
  "libc",
+ "serde",
  "sha2 0.11.2",
  "toml_edit",
 ]

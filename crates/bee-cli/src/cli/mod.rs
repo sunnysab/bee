@@ -22,6 +22,8 @@ mod output;
 mod peering;
 #[cfg(target_os = "linux")]
 mod provision;
+#[cfg(target_os = "linux")]
+mod ticket;
 #[cfg(any(target_os = "linux", feature = "test-harness"))]
 mod tools;
 mod version;
@@ -69,7 +71,8 @@ enum Command {
     Identity(identity::Command),
     /// 签发成员票据
     #[cfg(target_os = "linux")]
-    Ticket(help::Arguments),
+    #[command(subcommand)]
+    Ticket(ticket::Command),
     /// 准备跨网互联材料
     #[cfg(target_os = "linux")]
     Peering(help::Arguments),
@@ -129,7 +132,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         #[cfg(any(target_os = "linux", windows))]
         Some(Command::Identity(command)) => identity::run(command),
         #[cfg(target_os = "linux")]
-        Some(Command::Ticket(args)) => dispatch("ticket", &args.values),
+        Some(Command::Ticket(command)) => ticket::run(command),
         #[cfg(target_os = "linux")]
         Some(Command::Peering(args)) => dispatch("peering", &args.values),
         #[cfg(target_os = "linux")]
@@ -162,7 +165,7 @@ fn dispatch(domain: &str, args: &[String]) -> ExitCode {
         "network" if matches!(leaf, "add" | "refresh") => {
             network::member::dispatch(leaf, command.tail)
         }
-        "network" | "ticket" => provision::dispatch(leaf, command.tail),
+        "network" => provision::dispatch(command.tail),
         "peering" => peering::dispatch(leaf, command.tail),
         "admin" => admin::dispatch(args),
         _ => unreachable!("leaf without a command domain"),

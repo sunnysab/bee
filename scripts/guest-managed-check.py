@@ -157,7 +157,7 @@ def inner(binary, outer_fd):
         public = {'network': authority['network'], 'roots': [authority['public']]}
         member = {'node': identity['node'], 'identity_file': str(authority_file),
                   'ticket_file': str(ticket_file)}
-        report['steps']['member_ticket'] = json_command([binary, 'ticket', 'issue',
+        report['steps']['member_ticket'] = json_command([binary, 'ticket', 'issue', '--json',
             '--authority', authority_file, '--network', public['network'], '--public',
             identity['public'], '--out', ticket_file, '--valid-seconds', '600'])
         keeper = actor(['unshare', '--net', '--', sys.executable, '-B', BASE_PATH, '--hold'], 'member-keeper')

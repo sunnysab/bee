@@ -118,7 +118,7 @@ impl Declaration {
             }
         }
         if initialize {
-            provision::publish(out, &store.encode(), "bee-peering")?;
+            provision::publish(out, &store.encode())?;
         } else {
             store.save(out)?;
         }
@@ -212,7 +212,7 @@ pub(super) fn issue(client: &Client, args: &mut Args<'_>) -> Result<()> {
         scope.destination.addr(),
         provision::wall()?,
     )?;
-    provision::publish(&output, &bytes, "bee-transit")?;
+    provision::publish(&output, &bytes)?;
     client.output_mutation(&response)
 }
 
@@ -301,7 +301,7 @@ mod tests {
         .sign(&root)
         .unwrap();
         let bytes = declaration.encode().unwrap();
-        provision::publish(&file, &bytes, "bee-test").unwrap();
+        provision::publish(&file, &bytes).unwrap();
         let args = [
             "--remote-root",
             &hex(&root.public()),

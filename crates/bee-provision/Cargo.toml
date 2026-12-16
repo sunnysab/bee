@@ -14,6 +14,7 @@ toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+serde = { version = "1", features = ["derive"] }
 sha2 = { version = "0.11", default-features = false }
 
 [target.'cfg(windows)'.dependencies]

@@ -1,46 +1,18 @@
-//! Explicit offline identity creation and Authority ticket issuance.
-//!
-//! Two operator-facing shapes share the same checks: `ticket issue <config>` reads one TOML
-//! document, and `ticket issue --authority … --network … --public … --out …` takes the same
-//! fields as options, so a ticket can be signed without writing a TOML file by hand. Both build
-//! one `TicketClaims`, then sign, self-verify and publish through the same code.
-//!
-//! `network profile` writes the administrator document a device needs before `member join`. It pins the
-//! signing identity itself as the Authority, derives the NetworkID from that public key, and
-//! refuses to publish anything the existing `onboarding::Profile` checks would reject.
+//! 生成由管理员签发的可信网络配置。
 pub(crate) use crate::onboarding::wall;
 use crate::onboarding::{Profile, bind_addresses, resolve_bootstrap};
-use bee_core::{
-    Error, Result,
-    identity::{network_id, node_id},
-    membership::{TICKET_LEN, Ticket, TicketClaims},
-    transport::is_unicast_target,
-};
+use bee_core::{Error, Result, identity::network_id, transport::is_unicast_target};
 use bee_node::management_rpc::hex;
-use serde::Deserialize;
+pub(crate) use bee_provision::storage::{publish, read_protected};
 use serde_json::{Value, json};
 use std::{
-    ffi::CString,
-    fs::{File, OpenOptions},
-    io::{Read, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    },
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
-
-const MAX_CONFIG: usize = 64 * 1024;
-/// `--valid-seconds` bound: a short-lived ticket never outlives one hour.
-const MAX_VALID_SECONDS: u64 = 3600;
 const DEFAULT_ALIAS: &str = "bee";
 
 fn bad() -> Error {
     Error::Invalid("BAD_PROVISION_CONFIG")
-}
-
-fn bad_arguments() -> Error {
-    Error::Invalid("BAD_PROVISION_ARGUMENTS")
 }
 
 pub(crate) fn decode<const N: usize>(value: &str) -> Result<[u8; N]> {
@@ -52,242 +24,6 @@ fn absolute(path: &Path) -> Result<()> {
         return Err(bad());
     }
     Ok(())
-}
-
-fn read_config(path: &Path) -> Result<Vec<u8>> {
-    read_protected(path, MAX_CONFIG)
-}
-
-pub(crate) fn read_protected(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    // SAFETY: geteuid reads only this process's effective uid.
-    if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.permissions().mode() & 0o777 != 0o600
-        || metadata.len() > limit as u64
-    {
-        return Err(Error::Invalid("UNSAFE_PROVISION_CONFIG_FILE"));
-    }
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(bad());
-    }
-    Ok(bytes)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IssueConfig {
-    authority_file: PathBuf,
-    output_file: PathBuf,
-    network: String,
-    subject_public: String,
-    revision: u64,
-    not_before: u64,
-    #[serde(default = "never_expires", deserialize_with = "deserialize_expires")]
-    expires: u64,
-    relay: bool,
-    data: bool,
-    revoked: bool,
-}
-
-fn never_expires() -> u64 {
-    u64::MAX
-}
-
-fn deserialize_expires<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<u64, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Expires {
-        Integer(u64),
-        Text(String),
-    }
-    match Expires::deserialize(deserializer)? {
-        Expires::Integer(value) => Ok(value),
-        Expires::Text(value) if value == "never" => Ok(u64::MAX),
-        Expires::Text(_) => Err(serde::de::Error::custom("expected an integer or 'never'")),
-    }
-}
-
-/// Atomic, never-overwriting publication: one temporary file in the target directory, then
-/// `renameat2(NOREPLACE)` so a concurrent creation is an error instead of a replacement.
-pub(crate) fn publish(path: &Path, bytes: &[u8], prefix: &str) -> Result<()> {
-    let leaf = path
-        .as_os_str()
-        .as_bytes()
-        .rsplit(|byte| *byte == b'/')
-        .next()
-        .filter(|leaf| !leaf.is_empty() && *leaf != b"." && *leaf != b"..")
-        .ok_or_else(bad)?;
-    let parent = std::fs::canonicalize(path.parent().ok_or_else(bad)?)?;
-    let destination = parent.join(std::ffi::OsStr::from_bytes(leaf));
-    match std::fs::symlink_metadata(&destination) {
-        Ok(_) => {
-            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let temporary = parent.join(format!(
-        ".{prefix}-{}-{}",
-        std::process::id(),
-        hex(&bee_core::random::<16>()?),
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&temporary)?;
-    let mut published = false;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        let source = CString::new(temporary.as_os_str().as_bytes()).map_err(|_| bad())?;
-        let target = CString::new(destination.as_os_str().as_bytes()).map_err(|_| bad())?;
-        bee_node::fs::rename_noreplace(libc::AT_FDCWD, &source, libc::AT_FDCWD, &target)?;
-        published = true;
-        File::open(&parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|_| Error::Invalid("PROVISION_PUBLISH_UNCERTAIN"))?;
-        Ok(())
-    })();
-    if !published {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
-fn publish_ticket(path: &Path, bytes: &[u8]) -> Result<()> {
-    publish(path, bytes, "bee-ticket")
-}
-
-/// The one claim-to-ticket path both `ticket issue` shapes share.
-fn issue_claims(authority_file: &Path, output_file: &Path, claims: TicketClaims) -> Result<Value> {
-    absolute(authority_file)?;
-    absolute(output_file)?;
-    let authority = bee_node::identity::load(authority_file)?;
-    let (network, subject) = (claims.network, claims.subject);
-    let (revision, expires) = (claims.revision, claims.expires);
-    let (relay, data, revoked) = (claims.relay, claims.data, claims.revoked);
-    let ticket = Ticket::sign(claims, &authority)?;
-    ticket.verify(network, &[authority.public()], wall()?)?;
-    let bytes = ticket.encode()?;
-    debug_assert_eq!(bytes.len(), TICKET_LEN);
-    publish_ticket(output_file, &bytes)?;
-    Ok(json!({
-        "event": "ticket_issued",
-        "node": hex(&node_id(&subject)),
-        "public": hex(&subject),
-        "network": hex(&network),
-        "revision": revision,
-        "expires": expires,
-        "relay": relay,
-        "data": data,
-        "revoked": revoked,
-    }))
-}
-
-pub(crate) fn issue(path: &Path) -> Result<Value> {
-    absolute(path)?;
-    let config: IssueConfig =
-        bee_node::toml_config::deserialize(&read_config(path)?).map_err(|_| bad())?;
-    issue_claims(
-        &config.authority_file,
-        &config.output_file,
-        TicketClaims {
-            network: decode(&config.network)?,
-            subject: decode(&config.subject_public)?,
-            revision: config.revision,
-            not_before: config.not_before,
-            expires: config.expires,
-            relay: config.relay,
-            data: config.data,
-            revoked: config.revoked,
-        },
-    )
-}
-
-/// `ticket issue --authority FILE --network HEX --public HEX --out FILE`
-/// `[--revision N] [--valid-seconds N] [--relay] [--no-data] [--revoked]`.
-///
-/// The four required options are positional; every optional one may follow in any order, and a
-/// repeated, unknown or valueless option is a refused shape rather than a silently ignored one.
-pub(crate) fn issue_arguments(arguments: &[String]) -> Result<Value> {
-    let (authority, rest) = option(arguments, "--authority")?;
-    let (network, rest) = option(rest, "--network")?;
-    let (subject, rest) = option(rest, "--public")?;
-    let (output, rest) = option(rest, "--out")?;
-    let mut revision = None;
-    let mut valid_seconds = None;
-    let mut relay = false;
-    let mut without_data = false;
-    let mut revoked = false;
-    let mut index = 0;
-    while index < rest.len() {
-        let flag = rest[index].as_str();
-        index += 1;
-        match flag {
-            "--revision" if revision.is_none() => {
-                revision = Some(
-                    rest.get(index)
-                        .map(String::as_str)
-                        .ok_or_else(bad_arguments)?,
-                );
-                index += 1;
-            }
-            "--valid-seconds" if valid_seconds.is_none() => {
-                valid_seconds = Some(
-                    rest.get(index)
-                        .map(String::as_str)
-                        .ok_or_else(bad_arguments)?,
-                );
-                index += 1;
-            }
-            "--relay" if !relay => relay = true,
-            "--no-data" if !without_data => without_data = true,
-            "--revoked" if !revoked => revoked = true,
-            _ => return Err(bad_arguments()),
-        }
-    }
-    let revision = match revision {
-        None => 1,
-        Some(value) => value.parse::<u64>().map_err(|_| bad_arguments())?,
-    };
-    let now = wall()?;
-    let expires = match valid_seconds {
-        None => u64::MAX,
-        Some(value) => {
-            let seconds = value.parse::<u64>().map_err(|_| bad_arguments())?;
-            if !(1..=MAX_VALID_SECONDS).contains(&seconds) {
-                return Err(bad_arguments());
-            }
-            now.saturating_add(seconds)
-        }
-    };
-    issue_claims(
-        Path::new(authority),
-        Path::new(output),
-        TicketClaims {
-            network: decode(network)?,
-            subject: decode(subject)?,
-            revision,
-            not_before: now,
-            expires,
-            relay,
-            data: !without_data,
-            revoked,
-        },
-    )
 }
 
 /// One pinned bootstrap and its candidate addresses, plus one profile that pins this Authority.
@@ -353,7 +89,7 @@ fn publish_network_profile(path: &Path, bytes: &[u8]) -> Result<()> {
     {
         return Err(Error::Invalid("UNSAFE_PROVISION_CONFIG_FILE"));
     }
-    publish(path, bytes, "bee-network").map_err(|error| match error {
+    publish(path, bytes).map_err(|error| match error {
         Error::Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             Error::Invalid("NETWORK_PROFILE_EXISTS")
         }
@@ -449,12 +185,4 @@ pub(crate) fn network_profile(request: ProfileSpec) -> Result<Value> {
         "path": request.output.to_string_lossy(),
         "next": "hand this profile and its bootstrap ticket to the device, then run bee member join",
     }))
-}
-
-/// One `--name VALUE` option from the front of the list. Anything else is a refused shape.
-fn option<'a>(arguments: &'a [String], name: &str) -> Result<(&'a str, &'a [String])> {
-    match arguments {
-        [flag, value, rest @ ..] if flag.as_str() == name => Ok((value.as_str(), rest)),
-        _ => Err(bad_arguments()),
-    }
 }

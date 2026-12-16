@@ -93,7 +93,7 @@ fn run(command: &str, args: &[String]) -> Result<()> {
         }
         .sign(&signer)?;
         let bytes = declaration.encode()?;
-        provision::publish(&output, &bytes, "bee-peering")?;
+        provision::publish(&output, &bytes)?;
         println!("{}", hex(&peering_content_digest(&bytes)));
         return Ok(());
     }
@@ -162,7 +162,7 @@ fn run(command: &str, args: &[String]) -> Result<()> {
     if !options.is_empty() {
         return Err(bad());
     }
-    provision::publish(&output, &bytes, "bee-peering")
+    provision::publish(&output, &bytes)
 }
 
 pub(super) fn purpose(value: &str) -> Result<GrantPurpose> {

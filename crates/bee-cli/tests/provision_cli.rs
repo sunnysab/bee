@@ -179,7 +179,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
     }
     let cfg = config(dir, &a);
     write(&dir.join("issue.toml"), &toml_config(&cfg));
-    let issued = success(cli(&["ticket", "issue"], &dir.join("issue.toml")));
+    let issued = success(cli(&["ticket", "issue", "--json"], &dir.join("issue.toml")));
     assert_eq!(issued["event"], "ticket_issued");
     assert_eq!(issued["node"], a["node"]);
     assert_eq!(issued["public"], a["public"]);
@@ -249,7 +249,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
     assert_eq!(ticket.claims.expires, u64::MAX);
     assert!(!ticket.claims.relay);
     assert_eq!(mode(&dir.join("member.ticket")) & 0o077, 0);
-    rejected(cli(&["ticket", "issue"], &dir.join("issue.toml")));
+    rejected(cli(&["ticket", "issue", "--json"], &dir.join("issue.toml")));
     assert_eq!(bytes, fs::read(dir.join("member.ticket")).unwrap());
 }
 
@@ -265,7 +265,7 @@ fn omitted_expiry_is_a_long_lived_ticket() {
     cfg.as_object_mut().unwrap().remove("expires");
     let path = dir.join("issue.toml");
     write(&path, &toml_config(&cfg));
-    success(cli(&["ticket", "issue"], &path));
+    success(cli(&["ticket", "issue", "--json"], &path));
     let ticket = Ticket::decode(&fs::read(dir.join("member.ticket")).unwrap()).unwrap();
     assert_eq!(ticket.claims.expires, u64::MAX);
 }
@@ -331,7 +331,7 @@ fn invalid_issuance_does_not_publish_a_ticket_or_modify_the_authority() {
     for (index, bytes) in cases.into_iter().enumerate() {
         let path = dir.join(format!("invalid-{index}.toml"));
         write(&path, &bytes);
-        rejected(cli(&["ticket", "issue"], &path));
+        rejected(cli(&["ticket", "issue", "--json"], &path));
         assert!(!dir.join("member.ticket").exists());
         assert_eq!(original, fs::read(dir.join("authority")).unwrap());
     }
@@ -372,12 +372,15 @@ fn provisioning_rejects_unsafe_files_and_never_overwrites_existing_paths() {
     let cfg = config(dir, &public);
     write(&dir.join("issue.toml"), &toml_config(&cfg));
     symlink(dir.join("issue.toml"), dir.join("config-link")).unwrap();
-    rejected(cli(&["ticket", "issue"], &dir.join("config-link")));
+    rejected(cli(
+        &["ticket", "issue", "--json"],
+        &dir.join("config-link"),
+    ));
     set_mode(dir.join("issue.toml"), 0o644);
-    rejected(cli(&["ticket", "issue"], &dir.join("issue.toml")));
+    rejected(cli(&["ticket", "issue", "--json"], &dir.join("issue.toml")));
     set_mode(dir.join("issue.toml"), 0o600);
     symlink(dir.join("authority"), dir.join("member.ticket")).unwrap();
-    rejected(cli(&["ticket", "issue"], &dir.join("issue.toml")));
+    rejected(cli(&["ticket", "issue", "--json"], &dir.join("issue.toml")));
     assert_eq!(original, fs::read(dir.join("authority")).unwrap());
     assert!(
         fs::symlink_metadata(dir.join("member.ticket"))
@@ -387,7 +390,7 @@ fn provisioning_rejects_unsafe_files_and_never_overwrites_existing_paths() {
     );
     fs::remove_file(dir.join("member.ticket")).unwrap();
     directory(dir, "member.ticket");
-    rejected(cli(&["ticket", "issue"], &dir.join("issue.toml")));
+    rejected(cli(&["ticket", "issue", "--json"], &dir.join("issue.toml")));
     assert!(dir.join("member.ticket").is_dir());
 }
 
@@ -409,7 +412,7 @@ fn finite_and_revoked_tickets_keep_the_original_membership_rules() {
         cfg["output_file"] = json!(target);
         let path = dir.join(format!("config-{revoked}.toml"));
         write(&path, &toml_config(&cfg));
-        success(cli(&["ticket", "issue"], &path));
+        success(cli(&["ticket", "issue", "--json"], &path));
         let ticket = Ticket::decode(&fs::read(target).unwrap()).unwrap();
         let now = wall();
         let mut members = bee_core::membership::Members::new(
@@ -440,7 +443,11 @@ fn issue_options(authority: &Path, network: &str, subject: &Value) -> Vec<String
 }
 
 fn argument_list(values: &[String]) -> Vec<&OsStr> {
-    let mut arguments = vec![OsStr::new("ticket"), OsStr::new("issue")];
+    let mut arguments = vec![
+        OsStr::new("ticket"),
+        OsStr::new("issue"),
+        OsStr::new("--json"),
+    ];
     arguments.extend(values.iter().map(OsStr::new));
     arguments
 }
@@ -461,6 +468,8 @@ fn the_option_form_signs_a_ticket_the_original_verifier_accepts() {
     let network = "07".repeat(6);
     let target = dir.join("member.ticket");
     let mut options = issue_options(&dir.join("authority"), &network, &device);
+    // 允许 --network 出现在 --authority 之前。
+    options[..4].rotate_left(2);
     options.extend(["--out".into(), target.to_string_lossy().into_owned()]);
     let issued = success(argv(&argument_list(&options)));
     // 与 JSON 形式同名的九项字段和同样的取值含义。
@@ -569,8 +578,8 @@ fn the_option_form_honours_every_default_and_switch() {
         let (relay, data, revoked) = (case.relay, case.data, case.revoked);
         let target = dir.join(format!("ticket-{index}"));
         let mut options = issue_options(&authority, &network, &device);
-        options.extend(["--out".into(), target.to_string_lossy().into_owned()]);
         options.extend(extra.iter().map(|value| (*value).to_owned()));
+        options.extend(["--out".into(), target.to_string_lossy().into_owned()]);
         let issued = success(argv(&argument_list(&options)));
         assert_eq!(issued["revision"], json!(revision), "{extra:?}");
         assert_eq!(issued["relay"], json!(relay), "{extra:?}");
@@ -635,21 +644,7 @@ fn the_option_form_refuses_bad_shapes_and_bounds() {
             after_out(&["--out", second.to_str().unwrap()]),
         ),
         ("unknown option", after_out(&["--unknown", "value"])),
-        (
-            "--network before --authority",
-            [
-                "--network",
-                &network,
-                "--authority",
-                authority.to_str().unwrap(),
-                "--public",
-                device["public"].as_str().unwrap(),
-                "--out",
-                out,
-            ]
-            .map(str::to_owned)
-            .to_vec(),
-        ),
+        ("mixed config and flags", after_out(&["issue.toml"])),
         ("validity zero", after_out(&["--valid-seconds", "0"])),
         (
             "validity above 3600",
@@ -662,8 +657,8 @@ fn the_option_form_refuses_bad_shapes_and_bounds() {
         ),
         ("duplicate --relay", after_out(&["--relay", "--relay"])),
         (
-            "--relay before --out",
-            append(&base, &["--relay", "--out", out]),
+            "missing --out value after --relay",
+            append(&base, &["--relay", "--out"]),
         ),
         ("missing revision value", after_out(&["--revision"])),
         ("missing validity value", after_out(&["--valid-seconds"])),
@@ -682,13 +677,13 @@ fn the_option_form_refuses_bad_shapes_and_bounds() {
             append(&base, &["--out", "relative.ticket"]),
         ),
     ];
-    for ((name, args), error) in malformed
+    for ((name, args), code, error) in malformed
         .into_iter()
-        .map(|row| (row, "PROVISION_FAILED: BAD_PROVISION_ARGUMENTS"))
+        .map(|row| (row, 2, "BAD_ARGUMENTS"))
         .chain(
             bad_paths
                 .into_iter()
-                .map(|row| (row, "PROVISION_FAILED: BAD_PROVISION_CONFIG")),
+                .map(|row| (row, 1, "PROVISION_FAILED: BAD_PROVISION_CONFIG")),
         )
     {
         let output = bee_command()
@@ -696,9 +691,13 @@ fn the_option_form_refuses_bad_shapes_and_bounds() {
             .args(argument_list(&args))
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        assert_eq!(output.status.code(), Some(code), "{name}: {output:?}");
         assert!(output.stdout.is_empty(), "{name}: {output:?}");
-        assert_eq!(stderr(&output), error, "{name}: {args:?}");
+        assert_eq!(
+            stderr(&output).lines().next(),
+            Some(error),
+            "{name}: {args:?}"
+        );
         for path in [&target, &second, &dir.join("relative.ticket")] {
             assert!(!path.exists(), "{name}: published {}", path.display());
         }
