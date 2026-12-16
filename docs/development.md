@@ -5,6 +5,8 @@
 | [bee-wire](../crates/bee-wire) | DATA、CONTROL 分流、编解码与格式校验 |
 | [bee-core](../crates/bee-core) | 身份、握手、会话、逐跳认证、标签转发、治理和 IPAM 状态 |
 | [bee-path](../crates/bee-path) | 路径安装、租约与选择，不直接操作 socket |
+| [bee-interface](../crates/bee-interface) | 调用线程所在网络命名空间的网卡、地址与路由事实查询 |
+| [bee-local-config](../crates/bee-local-config) | 本地实例注册、受保护存储、配置模型与编解码 |
 | [bee-platform](../crates/bee-platform) | 设备接入、路由版本与设备代次、Windows Wintun、IP Helper 和命名管道、Linux UDP 选项、原子文件操作 |
 | [bee-node](../crates/bee-node) | Packet Owner、Tokio 执行域、传输、连通性与 Linux TUN |
 | [bee-provision](../crates/bee-provision) | 离线建网、签发、成员包验证与安装 |
@@ -23,16 +25,18 @@ bee = { path = "/absolute/path/to/bee/crates/bee" }
 下面的同步函数通过已启动成员的本地控制入口查询公开状态。Linux 使用配置中的 Unix socket，Windows 使用命名管道。请在 Tokio 异步任务之外调用，避免嵌套启动运行时。
 
 ```rust
-fn status(socket: &std::path::Path) -> Result<bee::NodeStatus, bee::ClientError> {
+fn status(socket: &std::path::Path) -> Result<bee::NodeStatusResponse, bee::ClientError> {
     bee::Client::new(socket).status()
 }
 ```
+
+`status()` 返回完整节点响应，包含节点、平台、管理面、跨网与连通性字段，缺少的扩展字段与关闭状态分别表达。其他常用查询通过强类型子接口访问，例如 `client.members().list()`、`client.members().get(&node_id)`、`client.firewall().list()`、`client.governance().head()`、`client.governance().op_status(&op_id)`、`client.acl().rules()`、`client.ipam().addresses()`、`client.services().list()`、`client.proxy().status(&service)`、`client.exposure().status(&exposure)`、`client.guest().grant_status(&resource)` 和 `client.config().get()`。治理提交使用 `client.governance().prepare(&op)` 与 `client.governance().submit(&op, token, key)`。
 
 在新设备上先调用 `bee::identity::create`，仅把返回的公钥提供给签发方。调用 `bee::member::join(bee::member::JoinOptions::new(package, directory))` 安装材料，确认返回的 `config_path` 后可用 `bee::member::run` 阻塞运行。安装成功只表示文件已写入。运行前须按平台准备设备权限，应用可达性仍需通过实际收发确认。
 
 票据入网可用 `bee::network::profile::create` 生成可信配置，再通过 `bee::member::Profile::load` 加载。设备端用 `initialize` 创建身份，并通过 `join_with_ticket` 安装成员配置。需要生成发现材料时为 `bee` 启用 `connectivity`，接入私有 DHT 时启用 `connectivity-dht`。
 
-管理操作使用 `Client::with_admin` 读取身份。按[管理协议](management-api.md)调用 `call` 查询或用 `write` 提交带幂等键的请求。使用 `client.list(bee::Collection::AclRules)` 一次读取同一视图的所有 ACL 记录，返回的 `Listing` 包含 `items` 和 `view`。分页中途视图变化或游标过期时，从第一页重新读取。遇到 `ClientError::WriteUnknown` 时保留方法、幂等键和原参数，先查询写入结果，避免重复提交。
+管理操作使用 `Client::with_admin` 读取身份。强类型子接口已经封装幂等键、游标和常见请求结构；尚未覆盖的方法仍可按[管理协议](management-api.md)调用底层 `call` 查询或用 `write` 提交带幂等键的请求。使用 `client.list(bee::Collection::AclRules)` 一次读取同一视图的所有 ACL 记录，返回的通用 `Listing<serde_json::Value>` 包含 `items` 和 `view`；强类型列表使用 `Listing<T, GovernanceView>`，其中 `items` 已是解析后的记录。分页中途视图变化或游标过期时，从第一页重新读取。遇到 `ClientError::WriteUnknown` 时保留方法、幂等键和原参数，先查询写入结果，避免重复提交。
 
 ## 构建与检查
 
