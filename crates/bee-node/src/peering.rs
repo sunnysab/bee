@@ -583,6 +583,11 @@ impl RemoteReady {
 }
 
 impl Peering {
+    fn schedule_initial_mtu_probe(&mut self, now: u64) {
+        // 给对端处理 READY 留出时间，不推迟其他路径已排定的探测。
+        self.next_mtu_tick = self.next_mtu_tick.min(now.saturating_add(100));
+    }
+
     pub(crate) fn observe_mapping(
         &mut self,
         socket: usize,
@@ -1883,6 +1888,7 @@ impl Node {
             }
             peer.rebind_pending = false;
             peer.active = Some(*ch);
+            self.peering.schedule_initial_mtu_probe(now);
             peer.control.sessions_established += 1;
         }
         Ok(())

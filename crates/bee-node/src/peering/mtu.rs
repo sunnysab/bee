@@ -3,7 +3,7 @@ use super::{Endpoint, Error, FRAME_BUDGET, Node, NodeId, Result};
 use crate::{
     PmtuKey,
     native_io::UdpPayload,
-    neighbor_transports::{Dplpmtud, PeeringMtu},
+    neighbor_transports::{Dplpmtud, PeeringMtu, PmtuPurpose},
 };
 use bee_core::session::NeighborSession;
 use bee_wire::pmtu::{Kind, Packet};
@@ -268,16 +268,21 @@ impl Node {
                     })
             }
             Kind::Ack => {
-                if self
-                    .transports
-                    .peering_mtu
-                    .get_mut(&key)
-                    .is_some_and(|state| state.discovery.ack(nonce, size, now))
-                {
-                    Ok(())
-                } else {
-                    Err(Error::Invalid("UNSOLICITED_PMTU_ACK"))
+                let Some(state) = self.transports.peering_mtu.get_mut(&key) else {
+                    return Some(Err(Error::Invalid("UNSOLICITED_PMTU_ACK")));
+                };
+                let discovery = &mut state.discovery;
+                let base = discovery
+                    .pending
+                    .is_some_and(|p| p.purpose == PmtuPurpose::Base);
+                if !discovery.ack(nonce, size, now) {
+                    return Some(Err(Error::Invalid("UNSOLICITED_PMTU_ACK")));
                 }
+                if base {
+                    discovery.next_at = now;
+                    self.peering.next_mtu_tick = now;
+                }
+                Ok(())
             }
         })
     }

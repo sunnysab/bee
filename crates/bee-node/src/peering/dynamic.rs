@@ -1306,6 +1306,7 @@ impl Node {
             });
         }
         link.next_attempt_ms = 0;
+        self.peering.schedule_initial_mtu_probe(now);
         #[cfg(target_os = "linux")]
         if let Some(fact) = previous_fact {
             self.withdraw_cross_link(&fact);
@@ -6297,9 +6298,13 @@ mod tests {
         a.transports.pmtu_socket_ready[0] = Some(a.transports.sockets[0].generation());
         for (now, size) in [
             (1000, bee_wire::DATA_FRAME_MIN),
-            (2000, bee_wire::DATA_FRAME_MAX),
+            (1001, bee_wire::DATA_FRAME_MAX),
         ] {
             a.poll_peering_mtu(WALL, now);
+            assert_eq!(
+                a.peering_mtu_status(context, now).unwrap()["frame_budget"],
+                bee_wire::DATA_FRAME_MIN
+            );
             let mut request = [0; bee_wire::DATA_FRAME_MAX];
             let (len, source) = b.transports.sockets[0].recv_from(&mut request).unwrap();
             assert_eq!(len, size);
