@@ -1867,25 +1867,6 @@ impl Node {
         let view = self.access_gate.management_view.as_ref()?;
         view.address_for(peer, ipv6, wall)
     }
-    pub(crate) fn management_service_allowed(
-        &self,
-        subject: NodeId,
-        resource: [u8; 16],
-        wall: u64,
-    ) -> bool {
-        self.access_gate
-            .management_view
-            .as_ref()
-            .is_none_or(|view| {
-                view.ready.load(Ordering::Acquire)
-                    && view
-                        .state
-                        .member(&subject, wall)
-                        .is_some_and(|member| member.data)
-                    && bee_core::management::ResourceId::new(resource)
-                        .is_some_and(|id| self.access_gate.acl_allows(view, subject, id, wall))
-            })
-    }
     pub fn managed_business_ready(&self) -> bool {
         self.access_gate
             .management_view

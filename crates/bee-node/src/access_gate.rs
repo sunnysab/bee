@@ -230,21 +230,6 @@ impl AccessGate {
         Ok(())
     }
 
-    pub(crate) fn acl_allows(
-        &self,
-        view: &ManagementView,
-        subject: NodeId,
-        resource: bee_core::management::ResourceId,
-        wall: u64,
-    ) -> bool {
-        // 待写入的变更只能收紧权限，放行仍须以已提交的治理视图为准。
-        #[cfg(target_os = "linux")]
-        if self.pending_acl == Some((subject, resource)) {
-            return false;
-        }
-        view.state.acl(&subject, &resource, wall) == bee_core::management::Access::Allow
-    }
-
     pub(crate) fn check_management_access(
         &self,
         local: NodeId,

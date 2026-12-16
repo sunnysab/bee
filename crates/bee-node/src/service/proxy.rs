@@ -53,8 +53,12 @@ impl Node {
                 .as_ref()
                 .is_some_and(|view| {
                     !view.ready.load(std::sync::atomic::Ordering::Acquire)
-                        || !self.access_gate.acl_allows(view, peer, resource, wall)
-                        || !self.access_gate.acl_allows(view, own, resource, wall)
+                        || !self
+                            .access_gate
+                            .service_resource_allowed(view, peer, resource, wall)
+                        || !self
+                            .access_gate
+                            .service_resource_allowed(view, own, resource, wall)
                 })
             {
                 return Ok(false);
@@ -161,9 +165,12 @@ impl Node {
                 .as_ref()
                 .is_some_and(|view| {
                     !view.ready.load(std::sync::atomic::Ordering::Acquire)
-                        || !self
-                            .access_gate
-                            .acl_allows(view, candidate.target, resource, wall)
+                        || !self.access_gate.service_resource_allowed(
+                            view,
+                            candidate.target,
+                            resource,
+                            wall,
+                        )
                 })
             {
                 continue;

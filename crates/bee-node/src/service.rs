@@ -55,6 +55,20 @@ use std::{
     },
 };
 
+impl crate::access_gate::AccessGate {
+    /// 服务只接受精确资源授权。正在持久化的 ACL 变更可以提前收紧，不能提前放行。
+    fn service_resource_allowed(
+        &self,
+        view: &crate::access_gate::ManagementView,
+        subject: NodeId,
+        resource: management::ResourceId,
+        wall: u64,
+    ) -> bool {
+        self.pending_acl != Some((subject, resource))
+            && view.state.acl(&subject, &resource, wall) == management::Access::Allow
+    }
+}
+
 pub const FEATURE: u64 = 1 << 16;
 const QUEUE: usize = 64;
 const EXPIRY_LOOKAHEAD_MS: u64 = 250;
@@ -1078,11 +1092,20 @@ impl Node {
     }
     /// ACL decision only: neither Grant consent nor a DATA/Path permission is implied.
     pub fn service_policy(&mut self, key: Key, wall: u64, now: u64) -> Result<Decision> {
-        if self.access_gate.management_view.is_some()
-            && (key.subject_kind != 1
-                || !self.management_service_allowed(key.subject, key.resource, wall))
-        {
-            return Ok(Decision::Denied);
+        if let Some(view) = &self.access_gate.management_view {
+            let allowed = key.subject_kind == 1
+                && view.ready.load(Ordering::Acquire)
+                && view
+                    .state
+                    .member(&key.subject, wall)
+                    .is_some_and(|member| member.data)
+                && management::ResourceId::new(key.resource).is_some_and(|resource| {
+                    self.access_gate
+                        .service_resource_allowed(view, key.subject, resource, wall)
+                });
+            if !allowed {
+                return Ok(Decision::Denied);
+            }
         }
         self.check_member_lease(self.id(), now, false)?;
         let e = self
