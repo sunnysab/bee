@@ -1,4 +1,4 @@
-//! Trusted local network registry shared by the bridge and node tooling.
+//! 本机实例注册表，供节点工具和管理桥共用。
 use crate::protected;
 use bee_core::membership::{TICKET_LEN, Ticket};
 use serde::Deserialize;
@@ -23,6 +23,7 @@ pub struct Network {
     pub network: String,
     pub member_config: PathBuf,
     pub enabled: bool,
+    pub is_default: bool,
     pub signer_file: Option<PathBuf>,
     pub member_socket: PathBuf,
     pub admin_socket: Option<PathBuf>,
@@ -54,6 +55,8 @@ struct RawNetwork {
     member_config: PathBuf,
     #[serde(default = "enabled")]
     enabled: bool,
+    #[serde(default, rename = "default")]
+    is_default: bool,
 }
 
 fn enabled() -> bool {
@@ -68,6 +71,163 @@ pub fn valid_instance(instance: &str) -> bool {
         && bytes
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+pub const DIRECTORY: &str = "/etc/bee/networks.d";
+
+/// 本机实例名与网络展示名称无关，默认使用网络 ID 的小写十六进制形式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instance(String);
+
+impl std::str::FromStr for Instance {
+    type Err = SelectionError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if !valid_instance(value) {
+            return Err(SelectionError::InvalidName);
+        }
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl Instance {
+    pub fn for_network(network: bee_core::NetworkId) -> Self {
+        use std::fmt::Write;
+        let mut name = String::with_capacity(network.len() * 2);
+        for byte in network {
+            write!(name, "{byte:02x}").expect("写入 String 不会失败");
+        }
+        Self(name)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn member_socket(&self) -> PathBuf {
+        Path::new("/run/bee").join(&self.0).join("member.sock")
+    }
+}
+
+#[derive(Debug)]
+pub enum SelectionError {
+    InvalidName,
+    ConflictingTargets,
+    Registry(io::Error),
+    InvalidEntry(PathBuf, String),
+    NotFound(String),
+    Disabled(String),
+    NoEnabled,
+    Ambiguous(Vec<String>),
+    NoAdmin(String),
+}
+
+impl std::fmt::Display for SelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConflictingTargets => write!(f, "不能同时指定实例和控制入口"),
+            Self::InvalidName => write!(
+                f,
+                "实例名须为 1 至 32 个小写字母、数字或连字符，不能以连字符开头"
+            ),
+            Self::Registry(error) => write!(f, "无法读取实例注册表 {DIRECTORY}，{error}"),
+            Self::InvalidEntry(path, reason) => {
+                write!(f, "实例注册项 {} 无法使用，{reason}", path.display())
+            }
+            Self::NotFound(name) => write!(f, "实例 {name} 未注册"),
+            Self::Disabled(name) => write!(f, "实例 {name} 已禁用"),
+            Self::NoEnabled => write!(f, "没有已启用的实例"),
+            Self::Ambiguous(names) => write!(
+                f,
+                "无法确定默认实例，请用 --instance 指定以下实例之一：{}",
+                names.join("、")
+            ),
+            Self::NoAdmin(name) => write!(f, "实例 {name} 没有配置管理入口"),
+        }
+    }
+}
+
+impl std::error::Error for SelectionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Registry(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl Registry {
+    /// 自动选择时拒绝不完整的注册表，避免把读取失败误当成只有一个实例。
+    pub fn select(&self, requested: Option<&Instance>) -> Result<&Network, SelectionError> {
+        if let Some(error) = self.errors.iter().find(|error| {
+            requested.is_none_or(|instance| {
+                error.path.file_stem().and_then(|s| s.to_str()) == Some(instance.as_str())
+                    || error.path == Path::new(DIRECTORY)
+            })
+        }) {
+            return Err(SelectionError::InvalidEntry(
+                error.path.clone(),
+                error.message.clone(),
+            ));
+        }
+        if let Some(instance) = requested {
+            let network = self
+                .networks
+                .iter()
+                .find(|network| network.instance == instance.as_str())
+                .ok_or_else(|| SelectionError::NotFound(instance.0.clone()))?;
+            if !network.enabled {
+                return Err(SelectionError::Disabled(instance.0.clone()));
+            }
+            return Ok(network);
+        }
+        let enabled: Vec<_> = self
+            .networks
+            .iter()
+            .filter(|network| network.enabled)
+            .collect();
+        match enabled.as_slice() {
+            [] => Err(SelectionError::NoEnabled),
+            [network] => Ok(network),
+            _ => {
+                let mut defaults = enabled.iter().copied().filter(|network| network.is_default);
+                if let (Some(network), None) = (defaults.next(), defaults.next()) {
+                    return Ok(network);
+                }
+                Err(SelectionError::Ambiguous(
+                    enabled
+                        .iter()
+                        .map(|network| network.instance.clone())
+                        .collect(),
+                ))
+            }
+        }
+    }
+}
+
+pub fn resolve(instance: Option<&Instance>) -> Result<Network, SelectionError> {
+    let registry = load(Path::new(DIRECTORY)).map_err(SelectionError::Registry)?;
+    registry.select(instance).cloned()
+}
+
+pub fn control_socket(
+    socket: Option<PathBuf>,
+    instance: Option<&Instance>,
+    admin: bool,
+) -> Result<PathBuf, SelectionError> {
+    if let Some(path) = socket {
+        if instance.is_some() {
+            return Err(SelectionError::ConflictingTargets);
+        }
+        return Ok(path);
+    }
+    let network = resolve(instance)?;
+    if admin {
+        network
+            .admin_socket
+            .ok_or(SelectionError::NoAdmin(network.instance))
+    } else {
+        Ok(network.member_socket)
+    }
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -168,6 +328,7 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
         network: raw.network,
         member_config: raw.member_config,
         enabled: raw.enabled,
+        is_default: raw.is_default,
         signer_file: raw.signer_file,
         member_socket,
         admin_socket,

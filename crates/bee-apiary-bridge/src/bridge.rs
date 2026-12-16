@@ -606,6 +606,7 @@ mod registry_tests {
             network: "01".repeat(6),
             member_config: "/tmp/member.toml".into(),
             enabled: true,
+            is_default: false,
             signer_file: None,
             member_socket: "/tmp/member.sock".into(),
             admin_socket: Some("/tmp/admin.sock".into()),
