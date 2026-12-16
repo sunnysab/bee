@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{Node, management_rpc::*};
 use bee_core::{
-    Error, NodeId, Result,
+    Error, NodeId, Result, RpcFailure,
     management::*,
     membership::{TICKET_LEN, Ticket},
     service::{
@@ -31,10 +31,10 @@ use std::{
 use tokio::{sync::oneshot::Sender, task::JoinHandle};
 
 type HmacSha256 = Hmac<Sha256>;
-pub(super) const BAD: Error = Error::Invalid("INVALID_ARGUMENT");
-const INTERNAL: Error = Error::Invalid("INTERNAL");
+pub(super) const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);
+const INTERNAL: Error = Error::Rpc(RpcFailure::Internal);
 pub(super) const UNAVAILABLE: Error = Error::Governance(GovernanceError::Unavailable);
-pub(super) const DENIED: Error = Error::Invalid("PERMISSION_DENIED");
+pub(super) const DENIED: Error = Error::Rpc(RpcFailure::PermissionDenied);
 const TOKEN_MS: u64 = 60_000;
 const PAGE_BYTES: usize = 224 * 1024;
 /// 订阅整体期限与连接层一致；到期清理等待中的 oneshot。
@@ -186,111 +186,6 @@ fn result(id: Value, value: Value) -> Value {
     json!({"v":1,"id":id,"result":value})
 }
 
-#[derive(Clone, Copy, Debug, thiserror::Error)]
-enum RpcFailure {
-    #[error("Request parameters are invalid")]
-    InvalidArgument,
-    #[error("The requested object does not exist")]
-    NotFound,
-    #[error("The request conflicts with the current state")]
-    Conflict,
-    #[error("A capacity or queue limit was reached")]
-    ResourceExhausted,
-    #[error("The operation is rate limited")]
-    RateLimited,
-    #[error("No signer or signing authority is available")]
-    SignerUnavailable,
-    #[error("No usable management view")]
-    ManagementUnavailable,
-    #[error("Method or feature unavailable")]
-    Unsupported,
-    #[error("Invalid signature or insufficient governance permission")]
-    PermissionDenied,
-    #[error("The supplied version is not current")]
-    StaleVersion,
-    #[error("Commit not observed before the deadline")]
-    WaitTimeout,
-    #[error("List changed or cursor expired; start again")]
-    CursorExpired,
-    #[error("This key was used with different parameters")]
-    IdempotencyConflict,
-    #[error("This configuration field cannot be changed live")]
-    RestartRequired,
-    #[error("The request exceeds the admin frame or package limit")]
-    RequestTooLarge,
-    #[error("A required prior operation is not synchronized yet")]
-    MissingDependency,
-    #[error("The new identity may have been published; inspect existing state only")]
-    RejoinPublishUncertain,
-    #[error("The request outcome is unknown")]
-    ResultUnknown,
-    #[error("The operation could not be completed")]
-    Internal,
-    #[error("The rejoin proof is invalid")]
-    RejoinBadProof,
-    #[error("The rejoin context does not match the current network or epoch")]
-    RejoinContextMismatch,
-    #[error("The identity has already been used")]
-    RejoinIdentityReused,
-    #[error("The rejoin session has expired")]
-    RejoinSessionExpired,
-    #[error("The rejoin target already exists")]
-    RejoinTargetExists,
-    #[error("A rejoin attempt is already in progress")]
-    RejoinBusy,
-    #[error("A configuration reload is already in progress")]
-    ReloadBusy,
-    #[error("Another service commit is in progress")]
-    ServiceCommitBusy,
-    #[error("The service sequence space is exhausted")]
-    ServiceSequenceExhausted,
-    #[error("The service state could not be persisted")]
-    ServicePersistenceFailed,
-    #[error("The management worker is unavailable")]
-    ManagementWorkerUnavailable,
-    #[error("The governance proposal queue is full")]
-    ManagementProposalQueueFull,
-    #[error("A governance write is already in progress")]
-    ManagementWriteBusy,
-}
-
-impl RpcFailure {
-    const fn code(self) -> &'static str {
-        match self {
-            Self::InvalidArgument => "INVALID_ARGUMENT",
-            Self::NotFound | Self::RejoinSessionExpired => "NOT_FOUND",
-            Self::Conflict
-            | Self::RejoinContextMismatch
-            | Self::RejoinIdentityReused
-            | Self::RejoinTargetExists => "CONFLICT",
-            Self::ResourceExhausted
-            | Self::RejoinBusy
-            | Self::ReloadBusy
-            | Self::ServiceCommitBusy
-            | Self::ServiceSequenceExhausted
-            | Self::ManagementProposalQueueFull
-            | Self::ManagementWriteBusy => "RESOURCE_EXHAUSTED",
-            Self::RateLimited => "RATE_LIMITED",
-            Self::SignerUnavailable => "SIGNER_UNAVAILABLE",
-            Self::ManagementUnavailable | Self::ManagementWorkerUnavailable => {
-                "MANAGEMENT_UNAVAILABLE"
-            }
-            Self::Unsupported => "UNSUPPORTED",
-            Self::PermissionDenied | Self::RejoinBadProof => "PERMISSION_DENIED",
-            Self::StaleVersion => "STALE_VERSION",
-            Self::WaitTimeout => "WAIT_TIMEOUT",
-            Self::CursorExpired => "CURSOR_EXPIRED",
-            Self::IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
-            Self::RestartRequired => "RESTART_REQUIRED",
-            Self::RequestTooLarge => "REQUEST_TOO_LARGE",
-            Self::MissingDependency => "MISSING_DEPENDENCY",
-            Self::RejoinPublishUncertain => "REJOIN_PUBLISH_UNCERTAIN",
-            Self::ResultUnknown => "RESULT_UNKNOWN",
-            Self::Internal | Self::ServicePersistenceFailed => "INTERNAL",
-        }
-    }
-}
-
 fn governance_code(reason: GovernanceError) -> RpcFailure {
     use GovernanceError::*;
     match reason {
@@ -323,6 +218,10 @@ fn governance_code(reason: GovernanceError) -> RpcFailure {
 fn failure(id: Value, failure: Error) -> Value {
     let reason = failure.code();
     let code = match failure {
+        Error::Rpc(reason) => {
+            let message = reason.to_string();
+            return error_with_reason(id, reason.code(), reason.reason(), &message);
+        }
         Error::Invalid("INVALID_ARGUMENT") => RpcFailure::InvalidArgument,
         Error::Invalid("IDEMPOTENCY_CONFLICT") => RpcFailure::IdempotencyConflict,
         Error::Invalid("STALE_VERSION") => RpcFailure::StaleVersion,
@@ -338,7 +237,7 @@ fn failure(id: Value, failure: Error) -> Value {
         Error::Invalid("INTERNAL") => RpcFailure::Internal,
         Error::Invalid("REQUEST_TOO_LARGE") => RpcFailure::RequestTooLarge,
         Error::Invalid("MANAGEMENT_WORKER_BUSY_OR_STOPPED" | "MANAGEMENT_WORKER_STOPPED") => {
-            RpcFailure::ManagementWorkerUnavailable
+            RpcFailure::ManagementWorkerBusyOrStopped
         }
         Error::Invalid(
             "SERVICE_STATE_UNAVAILABLE"
@@ -462,7 +361,7 @@ fn failure(id: Value, failure: Error) -> Value {
             RpcFailure::ManagementProposalQueueFull
         }
         Error::Invalid("MANAGEMENT_BUSY" | "MANAGEMENT_COMMIT_BUSY") => {
-            RpcFailure::ManagementWriteBusy
+            RpcFailure::ManagementBusy
         }
         Error::Invalid(
             "MANAGEMENT_HEAD_SEQUENCE_EXHAUSTED" | "MANAGEMENT_QUEUE_FULL",
