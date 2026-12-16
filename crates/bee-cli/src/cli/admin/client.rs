@@ -1,11 +1,13 @@
 //! 管理命令的分页、业务参数与结果展示。
 use super::{CliError, RESPONSE, Result, read_bounded};
 use bee::Method;
-use bee_core::{identity::Identity, management::OpId};
-use bee_node::{
-    management_rpc::hex,
-    network_config::{self, NetworkConfig, NetworkPlan},
+use bee_core::{
+    identity::Identity,
+    management::OpId,
+    network_config::{NetworkConfig, NetworkPlan, plan_network_declarations},
 };
+use bee_local_config::network_config::parse;
+use bee_node::management_rpc::hex;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Write, path::Path};
 
@@ -121,9 +123,9 @@ impl Client {
         Ok((text, list.view))
     }
     pub(super) fn plan(&self, source: &Path) -> Result<(NetworkPlan, Value)> {
-        let desired = NetworkConfig::parse(&read_bounded(source, NetworkConfig::MAX_BYTES)?)?;
+        let desired = parse(&read_bounded(source, NetworkConfig::MAX_BYTES)?)?;
         let (export, view) = self.export()?;
-        let current = NetworkConfig::parse(export.as_bytes())?;
+        let current = parse(export.as_bytes())?;
         let rules = self.rpc.list(bee::Collection::AclRules)?;
         if view != rules.view {
             return Err("CURSOR_EXPIRED".into());
@@ -142,7 +144,7 @@ impl Client {
             );
         }
         Ok((
-            network_config::plan_network_declarations(&desired, &current, &node, &packet)?,
+            plan_network_declarations(&desired, &current, &node, &packet)?,
             view,
         ))
     }

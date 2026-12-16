@@ -4,13 +4,11 @@ use anyhow::Result;
 use bee_core::{
     PeerContextId,
     management::{Effect, PacketProto},
+    network_config::{Cidr, PacketAclSpec, PacketSelector},
     prefix::Prefix,
     routing::{is_lan, reserved_destination},
 };
-use bee_node::{
-    management_rpc::{decode, hex},
-    network_config::{Cidr, PacketAclSpec, PacketSelector},
-};
+use bee_node::management_rpc::{decode, hex};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{net::IpAddr, num::NonZeroU16, path::Path};

@@ -123,7 +123,7 @@ fn redeem_writes_permanent_ticket_config_and_owner_bound_governance() {
 #[test]
 fn verified_package_produces_android_config_and_tunnel() {
     let fixture = Fixture::new();
-    let network = bee_node::network_config::NetworkConfig::parse(
+    let network = bee_local_config::network_config::parse(
         &fs::read(fixture.package.join("network.toml")).unwrap(),
     )
     .unwrap();
@@ -347,7 +347,7 @@ fn signed_default_route_pool_is_rejected() {
     use bee_core::management::{Action, Op, OperationClaims, PERMANENT, SetIpPool, State};
     let fixture = Fixture::new();
     let authority = bee_node::identity::load(&fixture.net.join("authority.identity")).unwrap();
-    let config = bee_node::network_config::NetworkConfig::parse(
+    let config = bee_local_config::network_config::parse(
         &fs::read(fixture.package.join("network.toml")).unwrap(),
     )
     .unwrap();

@@ -1,13 +1,18 @@
 use super::*;
-use crate::identity::Identity;
+use bee_core::{
+    NetworkId, NodeId,
+    encoding::hex,
+    identity::Identity,
+    network_config::plan_network_changes,
+};
 
 const NETWORK: NetworkId = [1; 6];
 const REALM: RealmId = RealmId::new([2; 16]).unwrap();
-const NODE: crate::NodeId = [3; 32];
+const NODE: NodeId = [3; 32];
 const POOL: PoolId = PoolId::new([4; 16]).unwrap();
 const CLAIM: AddressClaimId = AddressClaimId::new([5; 32]).unwrap();
 const RESOURCE: ResourceId = ResourceId::new([6; 16]).unwrap();
-const POLICY_ONLY: crate::NodeId = [7; 32];
+const POLICY_ONLY: NodeId = [7; 32];
 const EPOCH: u64 = u64::MAX;
 
 fn header() -> String {
@@ -53,8 +58,8 @@ fn full_toml() -> String {
     )
 }
 
-fn parse(text: &str) -> NetworkConfig {
-    NetworkConfig::parse(text.as_bytes()).unwrap()
+fn parse_text(text: &str) -> NetworkConfig {
+    super::parse(text.as_bytes()).unwrap()
 }
 
 fn apply_actions(state: &mut State, root: &Identity, actions: &[Action], at: u64) {
@@ -67,7 +72,7 @@ fn apply_actions(state: &mut State, root: &Identity, actions: &[Action], at: u64
                 author_seq: state.next_root_sequence().unwrap(),
                 issued: at,
                 expires: PERMANENT,
-                capability_proof: crate::management::OpId::NONE,
+                capability_proof: bee_core::management::OpId::NONE,
                 parents: match action {
                     Action::RemoveAclRule(remove) => vec![remove.expected],
                     Action::RemovePacketAclRule(remove) => vec![remove.expected],
@@ -86,7 +91,7 @@ fn apply_actions(state: &mut State, root: &Identity, actions: &[Action], at: u64
 fn export_parse_and_plan_are_stable_after_compaction() {
     let root = Identity::generate().unwrap();
     let mut state = State::new(NETWORK, root.public(), EPOCH).unwrap();
-    let desired = parse(&full_toml());
+    let desired = parse_text(&full_toml());
     assert_eq!(desired.description.as_deref(), Some("治理声明"));
     assert_eq!(
         desired.acl.values().next().unwrap().resource,
@@ -130,7 +135,7 @@ fn export_parse_and_plan_are_stable_after_compaction() {
         exported
     );
     assert!(exported.contains("本机 node.toml") && exported.contains("[[packet_acl]]"));
-    let roundtrip = parse(&exported);
+    let roundtrip = parse_text(&exported);
     assert_eq!(
         roundtrip,
         NetworkConfig {
@@ -153,13 +158,13 @@ fn export_parse_and_plan_are_stable_after_compaction() {
 fn dependent_addresses_are_released_before_members_and_new_reservations() {
     let root = Identity::generate().unwrap();
     let mut state = State::new(NETWORK, root.public(), EPOCH).unwrap();
-    let original = parse(&full_toml());
+    let original = parse_text(&full_toml());
     let plan = plan_network_changes(&original, &state).unwrap();
     apply_actions(&mut state, &root, &plan.actions, 10);
     let rule = *original.acl.keys().next().unwrap();
     let expected = state.rule(&rule).unwrap().op;
 
-    let mut desired = parse(&header());
+    let mut desired = parse_text(&header());
     let new_node = [10; 32];
     desired.members.insert(
         new_node,
@@ -233,7 +238,7 @@ fn dependent_addresses_are_released_before_members_and_new_reservations() {
 #[test]
 fn name_is_validated_document_metadata_not_a_governance_change() {
     for name in ["a", "Test-net_1.2", &"a".repeat(64)] {
-        let config = parse(&format!("{}name = '{name}'\n", header()));
+        let config = parse_text(&format!("{}name = '{name}'\n", header()));
         assert_eq!(config.name.as_deref(), Some(name));
         let root = Identity::generate().unwrap();
         let state = State::new(NETWORK, root.public(), EPOCH).unwrap();
@@ -244,12 +249,12 @@ fn name_is_validated_document_metadata_not_a_governance_change() {
                 .is_empty()
         );
         let exported = export_network_toml(&state, NETWORK, EPOCH, Some(REALM)).unwrap();
-        assert_eq!(parse(&exported).name, None);
+        assert_eq!(parse_text(&exported).name, None);
     }
     for name in ["", "-bad", "bad name", "é", &"a".repeat(65)] {
         let text = format!("{}name = '{name}'\n", header());
         assert!(matches!(
-            NetworkConfig::parse(text.as_bytes()),
+            parse(text.as_bytes()),
             Err(Error::Invalid("BAD_NETWORK_CONFIG_NAME"))
         ));
     }
@@ -281,7 +286,7 @@ fn duplicate_keys_and_unknown_fields_have_distinct_redacted_diagnostics() {
             "UNKNOWN_NETWORK_CONFIG_FIELD",
         ),
     ] {
-        let error = NetworkConfig::parse(format!("{}{suffix}", header()).as_bytes()).unwrap_err();
+        let error = parse(format!("{}{suffix}", header()).as_bytes()).unwrap_err();
         assert_eq!(error.to_string(), code);
     }
     for (suffix, code) in [
@@ -290,7 +295,7 @@ fn duplicate_keys_and_unknown_fields_have_distinct_redacted_diagnostics() {
     ] {
         let text = format!("{}{}{suffix}\n", header(), packet([9; 16], 10));
         assert_eq!(
-            NetworkConfig::parse(text.as_bytes())
+            parse(text.as_bytes())
                 .unwrap_err()
                 .to_string(),
             code
@@ -298,7 +303,7 @@ fn duplicate_keys_and_unknown_fields_have_distinct_redacted_diagnostics() {
     }
     let text = full_toml().replace("relay = false", "ticket_file = '/hidden'\nrelay = false");
     assert_eq!(
-        NetworkConfig::parse(text.as_bytes())
+        parse(text.as_bytes())
             .unwrap_err()
             .to_string(),
         "UNKNOWN_NETWORK_CONFIG_FIELD"
@@ -330,7 +335,7 @@ fn malformed_semantic_values_are_rejected() {
         ("id = 'node-to-peer'", "id = 'not a slug'"),
     ] {
         assert!(
-            NetworkConfig::parse(valid.replace(original, replacement).as_bytes()).is_err(),
+            parse(valid.replace(original, replacement).as_bytes()).is_err(),
             "accepted {replacement}"
         );
     }
@@ -345,10 +350,10 @@ fn malformed_semantic_values_are_rejected() {
     }
     let text = format!("{}{}{}", header(), packet([9; 16], 10), packet([9; 16], 20));
     assert!(matches!(
-        NetworkConfig::parse(text.as_bytes()),
+        parse(text.as_bytes()),
         Err(Error::Invalid("DUPLICATE_NETWORK_CONFIG_ENTRY"))
     ));
-    let rule = *parse(&valid).acl.keys().next().unwrap();
+    let rule = *parse_text(&valid).acl.keys().next().unwrap();
     let explicit = format!(
         "{valid}\n[[acl]]\nrule = '{}'\nsubject = '{}'\nresource = '{}'\neffect = 'deny'\nvalid_until = 30\n",
         rule.to_string(),
@@ -356,12 +361,12 @@ fn malformed_semantic_values_are_rejected() {
         RESOURCE.to_string()
     );
     assert!(matches!(
-        NetworkConfig::parse(explicit.as_bytes()),
+        parse(explicit.as_bytes()),
         Err(Error::Invalid("DUPLICATE_NETWORK_CONFIG_ENTRY"))
     ));
     let mut too_many = header();
     for i in 0..=MAX_MEMBERS {
-        use fmt::Write as _;
+        use std::fmt::Write as _;
         writeln!(
             too_many,
             "[[members]]\nnode = '{:064x}'\nexpires = 99\nrelay = false\ndata = true",
@@ -370,15 +375,15 @@ fn malformed_semantic_values_are_rejected() {
         .unwrap();
     }
     assert!(matches!(
-        NetworkConfig::parse(too_many.as_bytes()),
-        Err(Error::Capacity(crate::CapacityError::NetworkConfig))
+        parse(too_many.as_bytes()),
+        Err(Error::Capacity(bee_core::CapacityError::NetworkConfig))
     ));
 }
 
 #[test]
 fn planning_checks_context_and_changed_reservation_references() {
     let state = State::new(NETWORK, [1; 32], EPOCH).unwrap();
-    let mut desired = parse(&full_toml());
+    let mut desired = parse_text(&full_toml());
     desired.network = [2; 6];
     assert!(matches!(
         plan_network_changes(&desired, &state),
@@ -400,7 +405,7 @@ fn planning_checks_context_and_changed_reservation_references() {
 fn salvaged_export_of_a_latched_state_is_byte_identical_to_a_live_export() {
     let root = Identity::generate().unwrap();
     let mut state = State::new(NETWORK, root.public(), EPOCH).unwrap();
-    let desired = parse(&full_toml());
+    let desired = parse_text(&full_toml());
     let plan = plan_network_changes(&desired, &state).unwrap();
     apply_actions(&mut state, &root, &plan.actions, 10);
     let live = export_network_toml(&state, NETWORK, EPOCH, Some(REALM)).unwrap();
@@ -415,7 +420,7 @@ fn salvaged_export_of_a_latched_state_is_byte_identical_to_a_live_export() {
     );
     // And it parses back to declarations a fresh chain can plan against.
     assert_eq!(
-        parse(&live),
+        parse_text(&live),
         NetworkConfig {
             description: None,
             ..desired

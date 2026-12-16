@@ -105,7 +105,7 @@ fn salvage_toml_recovers_declarations_the_live_export_refuses() {
     let temp = Temp::new("salvage");
     let root = Identity::generate().unwrap();
     let mut state = seeded(&temp, &root, 2);
-    let live = crate::network_config::export_network_toml(
+    let live = bee_local_config::network_config::export_network_toml(
         &state,
         NET,
         EPOCH,
@@ -114,7 +114,7 @@ fn salvage_toml_recovers_declarations_the_live_export_refuses() {
     .unwrap();
     state.disable();
     assert!(
-        crate::network_config::export_network_toml(
+        bee_local_config::network_config::export_network_toml(
             &state,
             NET,
             EPOCH,
@@ -131,7 +131,7 @@ fn salvage_toml_recovers_declarations_the_live_export_refuses() {
         "salvage must reproduce the live export byte for byte"
     );
     assert!(text.contains("[[members]]"));
-    let parsed = crate::network_config::NetworkConfig::parse(text.as_bytes()).unwrap();
+    let parsed = bee_local_config::network_config::parse(text.as_bytes()).unwrap();
     assert_eq!(parsed.members.len(), 2);
     assert_eq!(parsed.network, NET);
     assert_eq!(parsed.epoch, EPOCH);
@@ -321,7 +321,7 @@ fn export_of_a_healthy_store_matches_the_live_path() {
     let state = seeded(&temp, &root, 4);
     assert_eq!(
         salvage_toml(&temp.state(), Some([9; 16].try_into().unwrap())).unwrap(),
-        crate::network_config::export_network_toml(
+        bee_local_config::network_config::export_network_toml(
             &state,
             NET,
             EPOCH,

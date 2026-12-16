@@ -19,4 +19,5 @@ pub use protected::ProtectedDir;
 pub use protected::{ConfigError, protected};
 #[cfg(all(test, unix))]
 mod test_support;
+pub mod network_config;
 pub mod toml_config;

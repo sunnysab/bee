@@ -151,7 +151,6 @@ mod neighbor_tests;
 mod neighbor_transports;
 #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
 mod netif;
-pub use bee_core::network_config;
 #[cfg(test)]
 mod packet_acl_tests;
 #[cfg(target_os = "linux")]

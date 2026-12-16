@@ -9,11 +9,11 @@ use bee_core::{
     firewall::Direction,
     identity::Identity,
     management::{self as gov, Action, OpId, OperationClaims, PERMANENT},
+    network_config::{Cidr, PacketAclSpec, PacketPorts, PacketProtocol},
 };
 use bee_node::{
     journal::Journal,
     management_rpc::{OpDto, PrefixName, PrepareOp, decode, hex, signing_input_base64},
-    network_config::{Cidr, PacketAclSpec, PacketPorts, PacketProtocol},
 };
 use serde_json::{Value, json};
 use std::{

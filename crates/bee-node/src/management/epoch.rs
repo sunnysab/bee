@@ -21,6 +21,7 @@ use bee_core::{
     Error, NetworkId, NodeId, Result,
     management::{RealmId, Termination},
 };
+use bee_local_config::network_config;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -149,7 +150,7 @@ pub fn inspect(state_file: &Path) -> Result<Inspection> {
 /// verified authorization. This function exists for the latched case, where that path refuses.
 pub fn salvage_toml(state_file: &Path, realm: Option<RealmId>) -> Result<String> {
     let (state, context) = Store::open_read_only(state_file)?;
-    crate::network_config::export_declarations(
+    network_config::export_declarations(
         state.salvage(),
         context.network,
         context.epoch,

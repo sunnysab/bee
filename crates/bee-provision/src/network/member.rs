@@ -13,6 +13,7 @@ use bee_core::{
     membership::{Ticket, TicketClaims},
 };
 use bee_core::network_config::NetworkConfig;
+use bee_local_config::network_config;
 use std::num::NonZeroU32;
 use std::{
     ffi::CString,
@@ -196,7 +197,7 @@ fn issue(
         NetworkConfig::MAX_BYTES,
         "UNSAFE_NETWORK_PROFILE_FILE",
     )?;
-    let config = NetworkConfig::parse(&original_config)?;
+    let config = network_config::parse(&original_config)?;
     if config.network != network_id(&authority.public()) {
         return Err(Error::Invalid("NETWORK_AUTHORITY_MISMATCH"));
     }

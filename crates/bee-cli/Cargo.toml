@@ -25,6 +25,7 @@ otel = ["bee-node/otel"]
 bee = { path = "../bee" }
 bee-node = { path = "../bee-node" }
 bee-core = { path = "../bee-core" }
+bee-local-config = { path = "../bee-local-config" }
 mimalloc = "0.1.52"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

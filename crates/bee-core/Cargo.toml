@@ -23,7 +23,6 @@ hkdf = "0.13"
 sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 ctutils = "0.4"
 serde = { version = "1", features = ["derive"] }
-toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

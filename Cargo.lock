@@ -263,6 +263,7 @@ dependencies = [
  "anyhow",
  "bee",
  "bee-core",
+ "bee-local-config",
  "bee-node",
  "bee-provision",
  "clap",
@@ -296,7 +297,6 @@ dependencies = [
  "sha2 0.11.2",
  "snow",
  "thiserror 2.0.21",
- "toml_edit",
  "zeroize",
 ]
 

@@ -6,7 +6,8 @@ use bee_core::{
     ipam::{Cidr, random_ula48, validate_pool},
     management::{Op, OperationClaims, PERMANENT, PoolId, PoolKind, SetIpPool, State},
 };
-use bee_core::network_config::{NetworkConfig, export_network_toml, plan_network_changes};
+use bee_core::network_config::{NetworkConfig, plan_network_changes};
+use bee_local_config::network_config::{export_network_toml, parse};
 use std::{
     collections::BTreeMap,
     ffi::CString,
@@ -293,6 +294,6 @@ fn export_config(state: &State, config: &NetworkConfig) -> Result<Vec<u8>> {
         doc["default_group"] = toml_edit::value(i64::from(group.get()));
     }
     let bytes = doc.to_string().into_bytes();
-    NetworkConfig::parse(&bytes)?;
+    parse(&bytes)?;
     Ok(bytes)
 }

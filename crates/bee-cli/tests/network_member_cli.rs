@@ -6,7 +6,7 @@ use bee_core::{
     management::{Access, AddressClaimKind, State, node_resource},
     membership::Ticket,
 };
-use bee_node::network_config::NetworkConfig;
+use bee_local_config::network_config::parse;
 use common::{OwnedDir, bee_command, hex, mode};
 use std::{fs, path::Path, process::Output};
 
@@ -42,7 +42,7 @@ fn refresh(net: &Path, public: &[u8; 32], out: &Path) -> Output {
 }
 
 fn snapshot(net: &Path) -> State {
-    let config = NetworkConfig::parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
+    let config = parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
     let root = bee_node::identity::load(&net.join("authority.identity")).unwrap();
     let mut state = State::new(config.network, root.public(), config.epoch).unwrap();
     state
@@ -64,7 +64,7 @@ fn packaged_snapshot_static_claims_match_network_reservations() {
     let second_output = add(&net, &second.public(), &package);
     assert!(second_output.status.success(), "{second_output:?}");
 
-    let config = NetworkConfig::parse(&fs::read(package.join("network.toml")).unwrap()).unwrap();
+    let config = parse(&fs::read(package.join("network.toml")).unwrap()).unwrap();
     let root = bee_node::identity::load(&net.join("authority.identity")).unwrap();
     let mut state = State::new(config.network, root.public(), config.epoch).unwrap();
     let snapshot = fs::read(package.join("governance.snap")).unwrap();
@@ -209,7 +209,7 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
     assert_eq!(certificate.issuer, invite.issuer);
     assert_eq!(certificate.claims.relay, invite.claims.relay);
     assert_eq!(certificate.claims.data, invite.claims.data);
-    let config = NetworkConfig::parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
+    let config = parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
     assert!(config.members.contains_key(&first.id()));
     assert_eq!(
         config
@@ -251,7 +251,7 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
         next.node_acl(&second.id(), &first.id(), 0).unwrap(),
         Access::Allow
     );
-    let config = NetworkConfig::parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
+    let config = parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
     assert!(config.acl.is_empty());
     assert_eq!(config.default_group, Some(std::num::NonZeroU32::MIN));
     assert!(
@@ -455,7 +455,7 @@ fn grouped_members_share_node_access_without_pairwise_rules_or_refresh_changes()
         }
     }
     let before = snapshot(&net);
-    let config = NetworkConfig::parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
+    let config = parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
     assert!(config.acl.is_empty());
     assert_eq!(config.members.len(), members.len());
     let result = refresh(&net, &members[0].public(), &dir.path().join("refreshed"));

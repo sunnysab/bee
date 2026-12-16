@@ -5,17 +5,18 @@ use crate::{
     MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, bind, enrollment,
     fs::read_protected as protected,
     identity,
-    network_config::{self, PacketAclSpec},
 };
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     identity::{Identity, node_id},
     membership::{TICKET_LEN, Ticket},
+    network_config::{PacketAclSpec, sort_packets},
     path_policy::{
         CompiledPathPolicy, PathFamily, PathPolicy, PathRule, PolicyAuthority, RoutePolicy,
     },
     policy::{DirectPolicy, TransportPolicy},
 };
+use bee_local_config::network_config;
 use bee_path::manager::{AggregateConfig, FlowKey, Manager, ScheduleMode};
 use serde_json::Value;
 use std::{
@@ -1625,7 +1626,7 @@ fn local_options(cfg: &Field<'_>) -> Result<(Option<PathBuf>, Vec<LocalPacketAcl
             specs.push(spec);
         }
     }
-    network_config::sort_packets(&mut specs);
+    sort_packets(&mut specs);
     Ok((admin_socket, specs))
 }
 

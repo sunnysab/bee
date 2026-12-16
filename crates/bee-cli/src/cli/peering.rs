@@ -5,13 +5,14 @@ use super::{
 use bee_core::{
     Error, Result,
     management::peering_content_digest,
+    network_config::Cidr,
     peering::{
         AddressScope, ExportDeclaration, GrantAddress, GrantExpectation, GrantPurpose,
         MEMBER_GRANT_MAX_TTL_SECS, MemberGrant,
     },
     routing::CidrPrefix,
 };
-use bee_node::{management_rpc::hex, network_config::Cidr};
+use bee_node::management_rpc::hex;
 use clap::{ArgAction, ArgMatches, Command};
 use std::{net::IpAddr, path::Path, process::ExitCode};
 

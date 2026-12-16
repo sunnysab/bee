@@ -3,9 +3,7 @@
 
 use crate::{Error, NetworkId, Result, management::*, prefix::Prefix};
 use serde::{Deserialize, Serialize, de};
-use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt, net::IpAddr, str::FromStr};
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
 const BAD: Error = Error::Invalid("BAD_NETWORK_CONFIG");
 
@@ -33,105 +31,7 @@ impl NetworkConfig {
     /// TOML 的标识符使用十六进制，还有字段名和注释，给 4 MiB 快照材料预留展开空间。
     pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 
-    /// Parse strict UTF-8 TOML. Diagnostics do not echo the document or its values.
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > Self::MAX_BYTES {
-            return Err(Error::Invalid("NETWORK_CONFIG_TOO_LARGE"));
-        }
-        let text =
-            std::str::from_utf8(bytes).map_err(|_| Error::Invalid("BAD_NETWORK_CONFIG_TOML"))?;
-        // Keep the immutable document for deserialization so TOML is only parsed once.
-        let doc = text.parse::<toml_edit::Document<_>>().map_err(|error| {
-            let message = error.message();
-            if message.contains("duplicate key")
-                || message.starts_with("cannot extend value of type ")
-            {
-                Error::Invalid("DUPLICATE_NETWORK_CONFIG_KEY")
-            } else {
-                Error::Invalid("BAD_NETWORK_CONFIG_TOML")
-            }
-        })?;
-        let raw: RawNetwork = toml_edit::de::from_document(doc).map_err(|error| {
-            if unknown_field(error.message()) {
-                Error::Invalid("UNKNOWN_NETWORK_CONFIG_FIELD")
-            } else {
-                BAD
-            }
-        })?;
-        let mut config = Self {
-            network: raw.network.0,
-            epoch: raw.epoch.0,
-            realm: raw.realm.map(|id| id.0),
-            name: raw.name,
-            description: raw.description,
-            default_group: raw.default_group,
-            members: index(
-                raw.members.into_iter().map(|m| AddMember {
-                    group: m.group,
-                    node: m.node.0,
-                    expires: m.expires.0,
-                    relay: m.relay,
-                    data: m.data,
-                }),
-                |m| m.node,
-            )?,
-            acl: index(
-                raw.acl
-                    .into_iter()
-                    .map(RawAcl::resolve)
-                    .collect::<Result<Vec<_>>>()?,
-                |r| r.rule,
-            )?,
-            packet_acl: raw.packet_acl,
-            ip_pools: index(
-                raw.ip_pools.into_iter().map(|p| SetIpPool {
-                    pool: p.pool.0,
-                    realm: p.realm.0,
-                    address: p.cidr.address(),
-                    prefix_len: p.cidr.prefix_len(),
-                    kind: p.kind,
-                    lease_secs: p.lease_secs,
-                }),
-                |p| p.pool,
-            )?,
-            ip_reservations: index(
-                raw.ip_reservations.into_iter().map(|c| ReserveAddress {
-                    claim: c.claim.0,
-                    realm: c.realm.0,
-                    pool: c.pool.0,
-                    node: c.node.0,
-                    address: c.address,
-                    kind: c.kind,
-                    generation: c.generation.0,
-                    valid_until: c.valid_until.0,
-                }),
-                |c| c.claim,
-            )?,
-            guest_policies: index(
-                raw.guest_policies.into_iter().map(|p| SetGuestPolicy {
-                    resource: p.resource.0,
-                    enabled: p.enabled,
-                    max_lease_secs: p.max_lease_secs,
-                }),
-                |p| p.resource,
-            )?,
-            connectivity_policies: index(
-                raw.connectivity_policies
-                    .into_iter()
-                    .map(|p| SetConnectivityPolicy {
-                        node: p.node.0,
-                        mapping_allow: p.mapping_allow,
-                        dht_allow: p.dht_allow,
-                    }),
-                |p| p.node,
-            )?,
-        };
-        config.validate()?;
-        sort_packets(&mut config.packet_acl);
-        Ok(config)
-    }
-
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.name.as_ref().is_some_and(|name| {
             name.is_empty()
                 || name.len() > 64
@@ -162,19 +62,6 @@ impl NetworkConfig {
     }
 }
 
-fn index<K: Ord, T>(
-    rows: impl IntoIterator<Item = T>,
-    key: impl Fn(&T) -> K,
-) -> Result<BTreeMap<K, T>> {
-    let mut map = BTreeMap::new();
-    for row in rows {
-        if map.insert(key(&row), row).is_some() {
-            return Err(Error::Invalid("DUPLICATE_NETWORK_CONFIG_ENTRY"));
-        }
-    }
-    Ok(map)
-}
-
 fn check_entries<K: Eq, T: Clone>(
     rows: &BTreeMap<K, T>,
     key: impl Fn(&T) -> K,
@@ -188,11 +75,6 @@ fn check_entries<K: Eq, T: Clone>(
         action(row.clone()).encode()?;
     }
     Ok(())
-}
-
-/// 判断 serde 错误信息是否来自未知字段。
-pub fn unknown_field(message: &str) -> bool {
-    message.starts_with("unknown field ")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -248,17 +130,7 @@ impl NumberText {
     }
 }
 
-struct Unsigned(u64);
 struct Term(u64);
-
-impl<'de> Deserialize<'de> for Unsigned {
-    fn deserialize<D: de::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        NumberText::deserialize(d)?
-            .number()
-            .map(Self)
-            .ok_or_else(|| de::Error::custom("invalid unsigned integer"))
-    }
-}
 
 impl<'de> Deserialize<'de> for Term {
     fn deserialize<D: de::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
@@ -278,154 +150,6 @@ impl<'de> Deserialize<'de> for Term {
 enum EffectName {
     Allow,
     Deny,
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "PoolKind", rename_all = "snake_case")]
-enum PoolKindName {
-    Member,
-    Guest,
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "AddressClaimKind", rename_all = "snake_case")]
-enum AddressClaimKindName {
-    Static,
-    Dynamic,
-    Guest,
-    Vip,
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "DhtMode", rename_all = "snake_case")]
-enum DhtModeName {
-    Off,
-    Lookup,
-    Announce,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawNetwork {
-    network: Hex<6>,
-    epoch: Unsigned,
-    realm: Option<crate::management::Identifier<RealmId>>,
-    name: Option<String>,
-    description: Option<String>,
-    default_group: Option<std::num::NonZeroU32>,
-    #[serde(default)]
-    members: Vec<RawMember>,
-    #[serde(default)]
-    acl: Vec<RawAcl>,
-    #[serde(default)]
-    packet_acl: Vec<PacketAclSpec>,
-    #[serde(default)]
-    ip_pools: Vec<RawPool>,
-    #[serde(default)]
-    ip_reservations: Vec<RawReservation>,
-    #[serde(default)]
-    guest_policies: Vec<RawGuest>,
-    #[serde(default)]
-    connectivity_policies: Vec<RawConnectivity>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawMember {
-    group: Option<std::num::NonZeroU32>,
-    node: Hex<32>,
-    expires: Term,
-    relay: bool,
-    data: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawAcl {
-    rule: Option<crate::management::Identifier<RuleId>>,
-    id: Option<String>,
-    subject: Hex<32>,
-    target_node: Option<Hex<32>>,
-    resource: Option<crate::management::Identifier<ResourceId>>,
-    #[serde(with = "EffectName")]
-    effect: Effect,
-    valid_until: Term,
-}
-
-impl RawAcl {
-    fn resolve(self) -> Result<PutAclRule> {
-        let rule = match (self.rule, self.id) {
-            (Some(rule), None) => rule.0,
-            (None, Some(id))
-                if (1..=128).contains(&id.len())
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) =>
-            {
-                let mut hash = Sha256::new();
-                hash.update(b"bee-network-config-rule-v1\0");
-                hash.update(id.as_bytes());
-                let mut bytes = [0; 16];
-                bytes.copy_from_slice(&hash.finalize()[..16]);
-                RuleId::try_from(bytes)?
-            }
-            _ => return Err(Error::Invalid("BAD_NETWORK_CONFIG_RULE_ID")),
-        };
-        let resource = match (self.target_node, self.resource) {
-            (Some(node), None) => node_resource(&node.0),
-            (None, Some(resource)) => resource.0,
-            _ => return Err(Error::Invalid("BAD_NETWORK_CONFIG_ACL_TARGET")),
-        };
-        Ok(PutAclRule {
-            rule,
-            subject: self.subject.0,
-            resource,
-            effect: self.effect,
-            valid_until: self.valid_until.0,
-        })
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawPool {
-    pool: crate::management::Identifier<PoolId>,
-    realm: crate::management::Identifier<RealmId>,
-    cidr: Cidr,
-    #[serde(with = "PoolKindName")]
-    kind: PoolKind,
-    lease_secs: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawReservation {
-    claim: crate::management::Identifier<AddressClaimId>,
-    realm: crate::management::Identifier<RealmId>,
-    pool: crate::management::Identifier<PoolId>,
-    node: Hex<32>,
-    address: IpAddr,
-    #[serde(with = "AddressClaimKindName")]
-    kind: AddressClaimKind,
-    generation: Unsigned,
-    valid_until: Term,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawGuest {
-    resource: crate::management::Identifier<ResourceId>,
-    enabled: bool,
-    max_lease_secs: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawConnectivity {
-    node: Hex<32>,
-    mapping_allow: bool,
-    #[serde(with = "DhtModeName")]
-    dht_allow: DhtMode,
 }
 
 /// An IPv4 or IPv6 prefix with no host bits set.
@@ -798,7 +522,7 @@ pub fn sort_packets(specs: &mut [PacketAclSpec]) {
     specs.sort_unstable_by_key(|spec| (spec.priority, spec.rule));
 }
 
-fn read_declarations(
+pub fn read_declarations(
     view: &Declarations<'_>,
     network: NetworkId,
     epoch: u64,
@@ -832,220 +556,6 @@ fn read_declarations(
             .map(|p| (p.node, p.clone()))
             .collect(),
     })
-}
-
-fn unsigned(n: u64) -> Item {
-    i64::try_from(n).map_or_else(|_| value(n.to_string()), value)
-}
-
-fn term(n: u64) -> Item {
-    if n == PERMANENT {
-        value("permanent")
-    } else {
-        unsigned(n)
-    }
-}
-
-fn effect_name(effect: Effect) -> &'static str {
-    match effect {
-        Effect::Allow => "allow",
-        Effect::Deny => "deny",
-    }
-}
-
-fn row<const N: usize>(fields: [(&str, Item); N]) -> Table {
-    fields
-        .into_iter()
-        .map(|(key, val)| (key.to_owned(), val))
-        .collect()
-}
-
-fn comment_prefix(comment: &str) -> String {
-    comment.lines().map(|line| format!("# {line}\n")).collect()
-}
-
-fn comment_section(table: &mut Table, comment: &str) {
-    table.decor_mut().set_prefix(comment_prefix(comment));
-}
-
-fn comment_field(table: &mut Table, name: &str, comment: &str) -> std::result::Result<(), ()> {
-    let mut item = table.key_mut(name).ok_or(())?;
-    item.leaf_decor_mut().set_prefix(comment_prefix(comment));
-    Ok(())
-}
-
-fn section(
-    doc: &mut DocumentMut,
-    key: &str,
-    comment: &str,
-    rows: impl IntoIterator<Item = Table>,
-) -> Result<()> {
-    let mut tables: ArrayOfTables = rows.into_iter().collect();
-    if let Some(first) = tables.get_mut(0) {
-        comment_section(first, &format!("\n{comment}"));
-        doc[key] = Item::ArrayOfTables(tables);
-    } else {
-        doc[key] = value(toml_edit::Array::new());
-        comment_field(doc.as_table_mut(), key, comment).map_err(|_| BAD)?;
-    }
-    Ok(())
-}
-
-/// Export committed declarations, including expired terms and inactive connectivity policies.
-/// Document metadata such as the name is not stored in governance and cannot be exported.
-pub fn export_network_toml(
-    state: &State,
-    network: NetworkId,
-    epoch: u64,
-    realm: Option<RealmId>,
-) -> Result<String> {
-    export_declarations(state.declarations()?, network, epoch, realm)
-}
-
-/// 在线导出和停机恢复使用同一格式。网络和纪元须与读取的治理上下文一致。
-pub fn export_declarations(
-    view: Declarations<'_>,
-    network: NetworkId,
-    epoch: u64,
-    realm: Option<RealmId>,
-) -> Result<String> {
-    let c = read_declarations(&view, network, epoch)?;
-    let mut doc = DocumentMut::new();
-    doc["network"] = value(hex(&network));
-    doc["epoch"] = unsigned(epoch);
-    if let Some(realm) = realm {
-        doc["realm"] = value(realm.to_string());
-    }
-    comment_field(doc.as_table_mut(), "network",
-        "Bee 网络治理声明。只有根确认的签名治理提交才会同步；此文件不会自动分发。\n监听地址、身份和票据路径、引导节点、STUN 服务器及控制套接字只写在本机 node.toml。",
-    ).map_err(|_| BAD)?;
-    section(
-        &mut doc,
-        "members",
-        "成员资格、过期时间和转发／数据权限。",
-        c.members.values().map(|m| {
-            let mut member = row([
-                ("node", value(hex(&m.node))),
-                ("expires", term(m.expires)),
-                ("relay", value(m.relay)),
-                ("data", value(m.data)),
-            ]);
-            if let Some(group) = m.group {
-                member["group"] = value(i64::from(group.get()));
-            }
-            member
-        }),
-    )?;
-    section(
-        &mut doc,
-        "acl",
-        "节点与资源的治理 ACL。节点目标导出为对应的资源 ID。",
-        c.acl.values().map(|r| {
-            row([
-                ("rule", value(r.rule.to_string())),
-                ("subject", value(hex(&r.subject))),
-                ("resource", value(r.resource.to_string())),
-                ("effect", value(effect_name(r.effect))),
-                ("valid_until", term(r.valid_until)),
-            ])
-        }),
-    )?;
-    let packet_rows = c
-        .packet_acl
-        .iter()
-        .map(|p| {
-            toml_edit::ser::to_document(p)
-                .map(DocumentMut::into_table)
-                .map_err(|_| BAD)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    section(
-        &mut doc,
-        "packet_acl",
-        "随治理提交同步的网络包过滤规则；本机规则只能进一步限制。",
-        packet_rows,
-    )?;
-    section(
-        &mut doc,
-        "ip_pools",
-        "地址池使用无主机位的网络前缀；省略既有地址池不会删除它。",
-        c.ip_pools.values().map(|p| {
-            row([
-                ("pool", value(p.pool.to_string())),
-                ("realm", value(p.realm.to_string())),
-                ("cidr", value(format!("{}/{}", p.address, p.prefix_len))),
-                (
-                    "kind",
-                    value(match p.kind {
-                        PoolKind::Member => "member",
-                        PoolKind::Guest => "guest",
-                    }),
-                ),
-                ("lease_secs", value(i64::from(p.lease_secs))),
-            ])
-        }),
-    )?;
-    section(
-        &mut doc,
-        "ip_reservations",
-        "网络地址保留记录；省略既有记录会计划释放。",
-        c.ip_reservations.values().map(|c| {
-            row([
-                ("claim", value(c.claim.to_string())),
-                ("realm", value(c.realm.to_string())),
-                ("pool", value(c.pool.to_string())),
-                ("node", value(hex(&c.node))),
-                ("address", value(c.address.to_string())),
-                (
-                    "kind",
-                    value(match c.kind {
-                        AddressClaimKind::Static => "static",
-                        AddressClaimKind::Dynamic => "dynamic",
-                        AddressClaimKind::Guest => "guest",
-                        AddressClaimKind::Vip => "vip",
-                    }),
-                ),
-                ("generation", unsigned(c.generation)),
-                ("valid_until", term(c.valid_until)),
-            ])
-        }),
-    )?;
-    section(
-        &mut doc,
-        "guest_policies",
-        "按资源配置访客租约；省略既有策略会恢复为禁用。",
-        c.guest_policies.values().map(|p| {
-            row([
-                ("resource", value(p.resource.to_string())),
-                ("enabled", value(p.enabled)),
-                ("max_lease_secs", value(i64::from(p.max_lease_secs))),
-            ])
-        }),
-    )?;
-    section(
-        &mut doc,
-        "connectivity_policies",
-        "治理允许的映射和 DHT 模式；本机仍需明确启用。",
-        c.connectivity_policies.values().map(|p| {
-            row([
-                ("node", value(hex(&p.node))),
-                ("mapping_allow", value(p.mapping_allow)),
-                (
-                    "dht_allow",
-                    value(match p.dht_allow {
-                        DhtMode::Off => "off",
-                        DhtMode::Lookup => "lookup",
-                        DhtMode::Announce => "announce",
-                    }),
-                ),
-            ])
-        }),
-    )?;
-    let text = doc.to_string();
-    if text.len() > NetworkConfig::MAX_BYTES {
-        return Err(Error::Invalid("NETWORK_CONFIG_TOO_LARGE"));
-    }
-    Ok(text)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1310,6 +820,3 @@ pub fn plan_network_declarations(
     .collect();
     Ok(NetworkPlan { actions, summary })
 }
-
-#[cfg(test)]
-mod tests;

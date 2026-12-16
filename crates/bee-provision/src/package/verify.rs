@@ -6,8 +6,8 @@ use bee_core::{
     identity::network_id,
     management::{AddressClaimKind, MAX_SNAPSHOT, RealmId, State},
 };
-use bee_local_config::identity;
 use bee_core::network_config::NetworkConfig;
+use bee_local_config::{identity, network_config};
 use std::{io::ErrorKind, net::IpAddr, path::Path};
 
 /// 验包摘要。治理快照和永久证书只供安装流程使用。
@@ -52,7 +52,7 @@ pub(super) fn verify_with_identity(
     if !package.is_absolute() {
         return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
     }
-    let config = NetworkConfig::parse(&protected(
+    let config = network_config::parse(&protected(
         &package.join("network.toml"),
         NetworkConfig::MAX_BYTES,
         "UNSAFE_NETWORK_PROFILE_FILE",

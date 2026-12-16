@@ -5,12 +5,12 @@ use crate::{
         ActionDto, AddressClaimKindName, CommitDto, DhtModeName, EXPORT_CHUNK_BYTES, EffectName,
         FirewallRuleDto, Method, PoolKindName, hex,
     },
-    network_config,
 };
 use bee_core::{
     Result,
     management::{Action, OpId, PacketFilterRule, RealmId, RuleView, State},
 };
+use bee_local_config::network_config;
 use serde_json::{Value, json};
 
 struct Window {

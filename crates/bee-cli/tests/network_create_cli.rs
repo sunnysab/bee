@@ -7,7 +7,7 @@ use bee_core::{
     identity::network_id,
     management::{PoolKind, State},
 };
-use bee_node::network_config::NetworkConfig;
+use bee_local_config::network_config::parse;
 use common::{OwnedDir, bee_command, mode};
 use std::{fs, os::unix::process::CommandExt, path::Path, process::Output};
 
@@ -33,7 +33,7 @@ fn rejected(output: &Output, message: &str) {
 }
 
 fn snapshot(dir: &Path) -> State {
-    let config = NetworkConfig::parse(&fs::read(dir.join("network.toml")).unwrap()).unwrap();
+    let config = parse(&fs::read(dir.join("network.toml")).unwrap()).unwrap();
     let authority = bee_node::identity::load(&dir.join("authority.identity")).unwrap();
     let network = network_id(&authority.public());
     assert_eq!(config.network, network);
@@ -73,7 +73,7 @@ fn creates_private_identity_config_and_verified_snapshot() {
     let document: toml_edit::DocumentMut = text.parse().unwrap();
     assert!(!document.contains_key("authority"));
     assert!(!document.contains_key("pools"));
-    let config = NetworkConfig::parse(text.as_bytes()).unwrap();
+    let config = parse(text.as_bytes()).unwrap();
     assert_eq!(config.name.as_deref(), Some("test-net"));
     assert_eq!(config.epoch, 1);
     assert_eq!(config.ip_pools.len(), 1);

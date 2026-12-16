@@ -1,5 +1,5 @@
 //! 网络声明的差异和逐项提交结果。保留配置节名，方便对照 TOML。
-use bee_node::network_config::NetworkPlanSummary;
+use bee_core::network_config::NetworkPlanSummary;
 use serde_json::Value;
 use std::io::{self, Write};
 

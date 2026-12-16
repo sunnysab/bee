@@ -4,6 +4,7 @@ use bee_core::{
     Error, Result,
     firewall::{Direction, FirewallRule},
     management::*,
+    network_config::{NetworkConfig, PacketProtocol, PacketSelector, serialize_selector},
     path_policy::{Enforcement, PathFamily, RoutePolicy},
     routing::CidrPrefix,
     service::{
@@ -16,8 +17,6 @@ use bee_core::{
 };
 use serde::{Deserialize, Serialize, de};
 use std::net::{IpAddr, SocketAddr};
-
-use crate::network_config::{PacketProtocol, PacketSelector, serialize_selector};
 
 /// `node.status` 响应中与平台数据面相关的强类型部分。
 #[cfg(target_os = "linux")]
@@ -282,7 +281,7 @@ impl Collection {
             Self::Addresses => bee_core::ipam::MAX_STATIC_RESERVATIONS_PER_REALM,
             // UTF-8 边界最多让每个非末尾分块少三个字节。
             Self::NetworkExport => {
-                crate::network_config::NetworkConfig::MAX_BYTES.div_ceil(EXPORT_CHUNK_BYTES - 3)
+                NetworkConfig::MAX_BYTES.div_ceil(EXPORT_CHUNK_BYTES - 3)
             }
             Self::Commits
             | Self::AclRules
