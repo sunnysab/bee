@@ -5,7 +5,7 @@ use bee_core::{
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -14,7 +14,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 #[cfg(target_os = "linux")]
-use std::{io::ErrorKind, net::SocketAddr};
+use std::net::SocketAddr;
 /// 成员配置读取与备份的上限；超过即拒绝，不把整份文件读进内存。
 pub const MAX_MEMBER_CONFIG: usize = 64 * 1024;
 pub use bee_core::encoding::hex;
@@ -217,6 +217,58 @@ pub fn checked_config_output(path: &Path) -> Result<()> {
     }
 }
 
+/// 尽力删除本次发布的文件和目录，并同步其父目录以确认清理结果。
+pub(crate) fn remove_and_sync(files: &[&Path], dirs: &[&Path]) -> std::io::Result<()> {
+    let mut failure = None;
+    for path in files {
+        if let Err(error) = remove_file_and_sync(path) {
+            failure.get_or_insert(error);
+        }
+    }
+    for path in dirs {
+        if let Err(error) = remove_dir_and_sync(path) {
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+pub(crate) fn publish_cleanup_error(
+    path: &Path,
+    error: Error,
+    cleanup: std::io::Result<()>,
+) -> Error {
+    match cleanup {
+        Ok(()) => error,
+        Err(cleanup) => UncertainOperation::ProvisionPublish
+            .caused_by_path_with_cleanup(path, error, cleanup),
+    }
+}
+
+fn parent_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn remove_file_and_sync(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    File::open(parent_of(path))?.sync_all()
+}
+
+fn remove_dir_and_sync(path: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    File::open(parent_of(path))?.sync_all()
+}
+
 pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or(Error::Invalid("BAD_ONBOARDING_PATH"))?;
     let temporary = parent.join(format!(
@@ -238,10 +290,13 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
             .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
         bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
         if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
-            if let Err(rollback) = fs::remove_file(path) {
-                return Err(UncertainOperation::ProvisionPublish.caused_by_path(path, rollback));
+            match remove_and_sync(&[path], &[]) {
+                Ok(()) => return Err(error.into()),
+                Err(cleanup) => {
+                    return Err(UncertainOperation::ProvisionPublish
+                        .caused_by_path_with_cleanup(path, error, cleanup));
+                }
             }
-            return Err(error.into());
         }
         Ok(())
     })();

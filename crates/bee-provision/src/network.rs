@@ -1,4 +1,5 @@
 pub(crate) mod member;
+use crate::device::remove_and_sync;
 use bee_core::{
     Error, Result, UncertainOperation, encoding::hex,
     identity::network_id,
@@ -274,14 +275,12 @@ pub fn create_network(
         };
     }
     if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
-        if let Err(rollback) = fs::remove_dir_all(output) {
-            return Err(
-                UncertainOperation::ProvisionPublish
-                    .caused_by_path(output, rollback)
-                    .into(),
-            );
-        }
-        return Err(error.into());
+        return match remove_and_sync(&[], &[output]) {
+            Ok(()) => Err(error.into()),
+            Err(cleanup) => Err(UncertainOperation::ProvisionPublish
+                .caused_by_path_with_cleanup(output, error, cleanup)
+                .into()),
+        };
     }
     Ok(NetworkCreated {
         directory: output.to_path_buf(),

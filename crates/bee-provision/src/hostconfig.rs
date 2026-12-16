@@ -1,4 +1,5 @@
 //! 生成宿主成员进程读取的 root 所有 TUN 策略。
+use crate::device::{publish_cleanup_error, remove_and_sync};
 use bee_platform::host::policy::{
     self as policy, Coexist, DEFAULT_PREFIXES, DEFAULT_TUN_NAME, MAX_COEXIST,
 };
@@ -70,9 +71,9 @@ fn render(tun_name: &str, prefixes: &[String], coexist: &[Coexist]) -> Result<Ve
 
 /// `O_EXCL` + 0644：只建立一次，不跟随符号链接，文件与目录一起落盘。
 ///
-/// 创建成功之后的任何失败都会尽力删掉自己刚建的那个文件：否则一份不完整的文档会留在原地，
-/// 之后每次重试都被 `HOST_CONFIG_EXISTS` 拦住。删除失败只忽略，不改返回的原始错误；打开时
-/// 报“已存在”那一路没有创建过任何文件，因此不进入这段清理。
+/// 创建成功之后的任何失败都会尽力删掉自己刚建的那个文件并同步目录；否则一份不完整的文档
+/// 会留在原地，之后每次重试都被 `HOST_CONFIG_EXISTS` 拦住。清理未确认时保留两个原因并返回
+/// 结果未知，避免误报为明确未留下文件；打开时报“已存在”那一路没有创建过文件，不进入清理。
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     policy::Config::verify_output_parent(path)
         .map_err(|_| Error::Invalid("UNSAFE_PROVISION_CONFIG_FILE"))?;
@@ -94,10 +95,15 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
         File::open(parent)?.sync_all()?;
         Ok(())
     })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(path);
+    if let Err(error) = written {
+        drop(file);
+        return Err(publish_cleanup_error(
+            path,
+            error,
+            remove_and_sync(&[path], &[]),
+        ));
     }
-    written
+    Ok(())
 }
 
 pub struct Options {

@@ -1,7 +1,9 @@
 //! Linux 使用独占目录准备治理状态，再发布票据和配置。
 use super::{JoinOptions, Materials, MemberInstallation, VerifiedPackage, text};
-use crate::device::{bind_addresses, checked_config_output, write_new};
-use bee_core::{Error, Result, UncertainOperation, encoding::hex, identity::Identity};
+use crate::device::{
+    bind_addresses, checked_config_output, publish_cleanup_error, remove_and_sync, write_new,
+};
+use bee_core::{Error, Result, encoding::hex, identity::Identity};
 use bee_local_config::management_store as management;
 use std::{
     ffi::CString,
@@ -81,6 +83,7 @@ pub(super) fn publish(
     {
         return Err(Error::Invalid("JOIN_CONFIG_EXISTS"));
     }
+    let ticket = cert.encode()?;
     let stage = directory.join(format!(".bee-join-{}", hex(&bee_core::random::<16>()?)));
     DirBuilder::new().mode(0o700).create(&stage)?;
     let result: Result<()> = (|| {
@@ -98,27 +101,27 @@ pub(super) fn publish(
         let to = CString::new(state_path.as_os_str().as_bytes())
             .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
         bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
-        let published = (|| {
-            write_new(ticket_path, &cert.encode()?)?;
-            if let Err(error) = write_new(config_path, config) {
-                let _ = fs::remove_file(ticket_path);
-                return Err(error);
-            }
-            if let Err(error) = File::open(directory).and_then(|dir| dir.sync_all()) {
-                if let Err(rollback) = fs::remove_file(ticket_path)
-                    .and_then(|()| fs::remove_file(config_path))
-                {
-                    return Err(UncertainOperation::ProvisionPublish
-                        .caused_by_path(directory, rollback));
-                }
-                return Err(error.into());
-            }
-            Ok(())
-        })();
-        if published.is_err() {
-            let _ = fs::remove_dir_all(&state_path);
+        if let Err(error) = write_new(ticket_path, &ticket) {
+            return Err(publish_cleanup_error(
+                directory,
+                error,
+                remove_and_sync(&[ticket_path], &[state_path.as_path()]),
+            ));
         }
-        published?;
+        if let Err(error) = write_new(config_path, config) {
+            return Err(publish_cleanup_error(
+                directory,
+                error,
+                remove_and_sync(&[config_path, ticket_path], &[state_path.as_path()]),
+            ));
+        }
+        if let Err(error) = File::open(directory).and_then(|dir| dir.sync_all()) {
+            return Err(publish_cleanup_error(
+                directory,
+                error.into(),
+                remove_and_sync(&[config_path, ticket_path], &[state_path.as_path()]),
+            ));
+        }
         Ok(())
     })();
     if result.is_err() {

@@ -95,6 +95,23 @@ impl UncertainOperation {
             }),
         }
     }
+
+    /// 发布后的清理失败同时保留原始失败原因和清理失败原因。
+    pub fn caused_by_path_with_cleanup(
+        self,
+        path: &std::path::Path,
+        source: impl std::error::Error + Send + Sync + 'static,
+        cleanup: impl std::error::Error + Send + Sync + 'static,
+    ) -> Error {
+        Error::OutcomeUnknown {
+            operation: self,
+            source: Box::new(PathContextWithCleanupError {
+                path: path.to_path_buf(),
+                source: Box::new(source),
+                cleanup: Box::new(cleanup),
+            }),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -103,6 +120,15 @@ struct PathContextError {
     path: std::path::PathBuf,
     #[source]
     source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{}: {} (cleanup: {})", path.display(), source, cleanup)]
+struct PathContextWithCleanupError {
+    path: std::path::PathBuf,
+    #[source]
+    source: Box<dyn std::error::Error + Send + Sync>,
+    cleanup: Box<dyn std::error::Error + Send + Sync>,
 }
 
 /// 不同来源的容量拒绝需要不同的处理方式。仅治理写入耗尽会触发治理停写。

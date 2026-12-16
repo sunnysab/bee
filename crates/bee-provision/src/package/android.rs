@@ -1,5 +1,7 @@
 use super::verify;
-use crate::device::{checked_directory, hex, path_text, write_new};
+use crate::device::{
+    checked_directory, hex, path_text, publish_cleanup_error, remove_and_sync, write_new,
+};
 use bee_core::{Error, NodeId, Result};
 use bee_core::network_config::Cidr;
 use std::{
@@ -150,23 +152,34 @@ pub fn join_android_package(
         let to = CString::new(state_path.as_os_str().as_bytes())
             .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
         bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
-        let published = (|| {
-            write_new(&config_path, config.as_bytes())?;
-            if let Err(error) = write_new(&tunnel_path, tunnel.as_bytes()) {
-                let _ = fs::remove_file(&config_path);
-                return Err(error);
-            }
-            if let Err(error) = File::open(&directory).and_then(|dir| dir.sync_all()) {
-                let _ = fs::remove_file(&config_path);
-                let _ = fs::remove_file(&tunnel_path);
-                return Err(error.into());
-            }
-            Ok(())
-        })();
-        if published.is_err() {
-            let _ = fs::remove_dir_all(&state_path);
+        if let Err(error) = write_new(&config_path, config.as_bytes()) {
+            return Err(publish_cleanup_error(
+                &directory,
+                error,
+                remove_and_sync(&[config_path.as_path()], &[state_path.as_path()]),
+            ));
         }
-        published
+        if let Err(error) = write_new(&tunnel_path, tunnel.as_bytes()) {
+            return Err(publish_cleanup_error(
+                &directory,
+                error,
+                remove_and_sync(
+                    &[config_path.as_path(), tunnel_path.as_path()],
+                    &[state_path.as_path()],
+                ),
+            ));
+        }
+        if let Err(error) = File::open(&directory).and_then(|dir| dir.sync_all()) {
+            return Err(publish_cleanup_error(
+                &directory,
+                error.into(),
+                remove_and_sync(
+                    &[config_path.as_path(), tunnel_path.as_path()],
+                    &[state_path.as_path()],
+                ),
+            ));
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&stage);

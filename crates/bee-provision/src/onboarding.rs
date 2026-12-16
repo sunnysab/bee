@@ -6,7 +6,7 @@
 //! 不从票据参数或 DNS 结果推断。
 use crate::device as common;
 use bee_core::{
-    Error, Result,
+    Error, Result, UncertainOperation,
     identity::{Identity, node_id},
     membership::Ticket,
     transport::is_unicast_target,
@@ -588,15 +588,17 @@ pub fn discovery(
     };
     if let Err(error) = DiscoverySeeds::create(&seeds_file, profile.network, device.id(), &[ticket])
     {
-        if created {
-            fs::remove_file(&secret_file)?;
-            File::open(&directory)?.sync_all()?;
-        }
-        return Err(match error {
+        let error = match error {
             Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
                 Error::Invalid("DISCOVERY_SEEDS_EXISTS")
             }
             other => other,
+        };
+        return Err(if created {
+            let cleanup = common::remove_and_sync(&[secret_file.as_path()], &[]);
+            common::publish_cleanup_error(&secret_file, error, cleanup)
+        } else {
+            error
         });
     }
     // 只报告路径和网络，密钥字节从不出现在输出里。
@@ -719,6 +721,10 @@ fn member_bytes(member: &Value) -> Result<Vec<u8>> {
 /// 新成员配置只建立一次：`O_EXCL`、0600、不跟随符号链接，并且内容与目录一起落盘。
 fn write_config(path: &Path, member: &Value) -> Result<()> {
     let bytes = member_bytes(member)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -729,14 +735,20 @@ fn write_config(path: &Path, member: &Value) -> Result<()> {
             ErrorKind::AlreadyExists => Error::Invalid("JOIN_CONFIG_EXISTS"),
             _ => Error::from(error),
         })?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    File::open(
-        path.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?
-    .sync_all()?;
+    let written = (|| {
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        drop(file);
+        return Err(common::publish_cleanup_error(
+            path,
+            error,
+            common::remove_and_sync(&[path], &[]),
+        ));
+    }
     Ok(())
 }
 
@@ -799,7 +811,8 @@ struct PublishedConfigError(#[source] Error);
 /// 整个命令拒绝，不会覆盖上一份证据。`state/`、`identity`、票据与发现材料都不在这里触碰。
 ///
 /// 失败时是否删掉本次备份取决于替换是否已经生效：`rename` 生效后旧文档就不在了，备份是
-/// 唯一的回滚依据，因此即使后面的目录 `fsync` 失败也必须保留它；只有替换尚未生效时才清理。
+/// 唯一的回滚依据，因此即使后面的目录 `fsync` 失败也必须保留它，并按结果未知返回；只有
+/// 替换尚未生效时才清理临时文件和备份。
 fn replace_config_file(path: &Path, mut member: Value, preserve_socket: bool) -> Result<()> {
     let parent = path
         .parent()
@@ -821,9 +834,9 @@ fn replace_config_file(path: &Path, mut member: Value, preserve_socket: bool) ->
             ErrorKind::AlreadyExists => Error::Invalid("JOIN_CONFIG_EXISTS"),
             _ => Error::from(error),
         })?;
-    // 替换是否已生效单独记录：它决定失败时能否清理备份，而闭包内部的 `?` 只携带错误。
+    let mut temporary_guard: Option<PathBuf> = None;
     let mut committed = false;
-    let replaced = (|| {
+    let replaced = (|| -> Result<()> {
         let old = protected(path, MAX_MEMBER_CONFIG, "JOIN_CONFIG_REQUIRED")?;
         if preserve_socket {
             let config = bee_local_config::toml_config::value_tree(&old)
@@ -850,32 +863,31 @@ fn replace_config_file(path: &Path, mut member: Value, preserve_socket: bool) ->
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&temporary)?;
-        let mut renamed = false;
-        let result = (|| {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            std::fs::rename(&temporary, path)?;
-            renamed = true;
-            File::open(parent)?.sync_all()?;
-            Ok(())
-        })();
-        if !renamed {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        committed = renamed;
-        result
+        temporary_guard = Some(temporary.clone());
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)?;
+        committed = true;
+        File::open(parent)?.sync_all()?;
+        Ok(())
     })();
+    drop(backup);
     match replaced {
-        // 替换尚未生效：旧文档仍原样在位，不留下一个只为失败运行存在的备份。
-        Err(error) if !committed => {
-            let _ = std::fs::remove_file(&previous);
-            Err(error)
-        }
-        // 替换已生效而后续目录 `fsync` 失败：旧文档已被覆盖，保留备份作为唯一回滚依据。
-        Err(error) => Err(Error::Io(std::io::Error::other(PublishedConfigError(
-            error,
-        )))),
         Ok(()) => Ok(()),
+        Err(error) => {
+            if committed {
+                return Err(UncertainOperation::ProvisionPublish
+                    .caused_by_path(path, PublishedConfigError(error)));
+            }
+            // 替换尚未生效：清理临时文件和本次备份；清理失败保留两个原因并报告结果未知。
+            let mut files = Vec::with_capacity(2);
+            if let Some(temporary) = temporary_guard.as_deref() {
+                files.push(temporary);
+            }
+            files.push(previous.as_path());
+            let cleanup = common::remove_and_sync(&files, &[]);
+            Err(common::publish_cleanup_error(path, error, cleanup))
+        }
     }
 }
 

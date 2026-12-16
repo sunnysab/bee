@@ -1,6 +1,6 @@
 //! Offline governance and certificate issuance for one member.
 use super::{hex, write_file};
-use crate::device::protected;
+use crate::device::{protected, remove_and_sync};
 use bee_core::{
     Error, Result, UncertainOperation,
     identity::{network_id, node_id},
@@ -394,7 +394,11 @@ fn issue(
     }
     if let Err(error) = exchange(&network_stage.0, &directory) {
         if within_network.is_none() {
-            let _ = fs::remove_dir_all(out);
+            return match remove_and_sync(&[], &[out]) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(UncertainOperation::ProvisionPublish
+                    .caused_by_path_with_cleanup(out, error, cleanup)),
+            };
         }
         return Err(error);
     }

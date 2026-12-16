@@ -1,11 +1,15 @@
 //! Windows 通过受保护的目录句柄发布配置，运行时使用命名管道。
 use super::{JoinOptions, Materials, MemberInstallation, VerifiedPackage};
 use crate::device::wall;
-use bee_core::{Error, Result, encoding::hex, identity::Identity};
+use bee_core::{Error, Result, UncertainOperation, encoding::hex, identity::Identity};
 use bee_local_config::ProtectedDir;
 use bee_local_config::management_store as management;
 use bee_node::enrollment;
-use std::{io::Write, net::SocketAddr, path::Path};
+use std::{
+    io::Write,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
 pub(super) const TICKET: &str = "state/member.tckt";
 pub(super) const INITIALIZE: bool = false;
@@ -78,6 +82,7 @@ pub(super) fn publish(
         Err(error) => return Err(error.into()),
     }
     let state_path = directory.join("state");
+    let ticket = certificate.encode()?;
     let governance = management::Config {
         state_file: state_path.join("management.state"),
         governance_public: root,
@@ -86,10 +91,11 @@ pub(super) fn publish(
         initialize: true,
     };
     let state_dir = ProtectedDir::create(&state_path)?;
+    let mut staging: Option<PathBuf> = None;
     let result: Result<()> = (|| {
         management::initialize_from_snapshot(&governance, network, device.id(), &snapshot)?;
         let mut file = state_dir.create_file(ticket_path.file_name().expect("fixed filename"))?;
-        file.write_all(&certificate.encode()?)?;
+        file.write_all(&ticket)?;
         file.sync_all()?;
         enrollment::initialize_join(
             &governance,
@@ -100,19 +106,31 @@ pub(super) fn publish(
         )?;
         let temporary = format!("bee-member-{}.staging", hex(&bee_core::random::<16>()?));
         let mut file = config_dir.create_staging_file(temporary.as_ref())?;
-        let published = file
-            .write_all(config)
-            .and_then(|()| config_dir.publish_file(&file, config_name));
-        if published.is_err() {
-            drop(file);
-            let _ = std::fs::remove_file(config_path.with_file_name(temporary));
-        }
-        published?;
+        staging = Some(config_path.with_file_name(temporary));
+        file.write_all(config)?;
+        config_dir.publish_file(&file, config_name)?;
+        staging = None;
         Ok(())
     })();
     drop(state_dir);
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(state_path);
+    if let Err(error) = result {
+        let mut cleanup = None;
+        if let Some(path) = staging
+            && let Err(error) = std::fs::remove_file(path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            cleanup.get_or_insert(error);
+        }
+        if let Err(error) = std::fs::remove_dir_all(&state_path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            cleanup.get_or_insert(error);
+        }
+        return Err(match cleanup {
+            None => error,
+            Some(cleanup) => UncertainOperation::ProvisionPublish
+                .caused_by_path_with_cleanup(&state_path, error, cleanup),
+        });
     }
-    result
+    Ok(())
 }
