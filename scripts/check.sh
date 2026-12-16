@@ -39,7 +39,7 @@ cargo test -p bee-cli --locked
 
 # Library and integration tests for the protocol and CLI crates: no host network needed.
 echo '== test (protocol and CLI, all features)'
-cargo test -p bee-core -p bee-path -p bee-wire -p bee-cli --all-features --locked
+cargo test -p bee-core -p bee-path -p bee-wire -p bee-provision -p bee-cli --all-features --locked
 
 # `bee-node` without extra features is the configuration every deployment shares.
 echo '== test (bee-node, default features)'

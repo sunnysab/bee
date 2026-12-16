@@ -38,11 +38,11 @@ pub(super) fn join_arguments(args: &[String]) -> Result<Value> {
             _ => return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
         };
     }
-    let joined = bee_cli::join_package_with_settings(
+    let joined = bee_provision::join_package_with_settings(
         Path::new(package),
         Path::new(directory),
         output,
-        bee_cli::JoinSettings {
+        bee_provision::JoinSettings {
             binds: &binds,
             bootstraps: &bootstraps,
             local_socket,

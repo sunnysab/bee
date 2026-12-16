@@ -1,4 +1,4 @@
-use crate::onboarding_common::{checked_directory, decode, protected, ticket_file, wall};
+use crate::device::{checked_directory, decode, protected, ticket_file, wall};
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 use bee_core::membership::Ticket;
 use bee_core::{
@@ -95,7 +95,7 @@ pub(crate) fn verify_with_identity(
     )?;
     let template = protected(
         &package.join("member.toml.template"),
-        crate::onboarding_common::MAX_MEMBER_CONFIG,
+        crate::device::MAX_MEMBER_CONFIG,
         "UNSAFE_MEMBER_CONFIG",
     )?;
     let text = std::str::from_utf8(&template).map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?;

@@ -74,7 +74,7 @@ fn join(args: &[String]) -> Result<Value> {
         }
         _ => return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
     };
-    let joined = bee_cli::join_package(Path::new(package), Path::new(directory), output)?;
+    let joined = bee_provision::join_package(Path::new(package), Path::new(directory), output)?;
     let hex = bee_node::management_rpc::hex;
     Ok(
         json!({"event":"joined","node":hex(&joined.node_id),"network":hex(&joined.network_id),

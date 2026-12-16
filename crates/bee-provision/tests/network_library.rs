@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use bee_cli::{MemberAdd, add_member, create_network, join_package, refresh_member};
+use bee_provision::{MemberAdd, add_member, create_network, join_package, refresh_member};
 use std::{fs, net::IpAddr, os::unix::fs::PermissionsExt};
 
 #[test]

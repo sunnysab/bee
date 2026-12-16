@@ -102,7 +102,7 @@ fn new_directory(path: &Path) -> Result<(), String> {
         Err(e) => Err(e.to_string()),
     }
 }
-fn issued(value: bee_cli::MemberPackage) -> IssuedPackage {
+fn issued(value: bee_provision::MemberPackage) -> IssuedPackage {
     IssuedPackage {
         directory: value.directory.to_string_lossy().into_owned(),
         node_id: hex(&value.node_id),
@@ -123,7 +123,7 @@ pub fn apiary_network_create(
     } else {
         vec![cidr.as_str()]
     };
-    let result = bee_cli::create_network(&name, &cidrs, &path).map_err(|e| e.to_string())?;
+    let result = bee_provision::create_network(&name, &cidrs, &path).map_err(|e| e.to_string())?;
     Ok(CreatedNetwork {
         directory: result.directory.to_string_lossy().into_owned(),
         network_id: hex(&result.network_id),
@@ -139,7 +139,7 @@ pub fn apiary_network_member_add(
 ) -> Result<IssuedPackage, String> {
     tree(&network)?;
     new_directory(&out)?;
-    let result = bee_cli::add_member(&bee_cli::MemberAdd {
+    let result = bee_provision::add_member(&bee_provision::MemberAdd {
         network: &network,
         public: public_key(&public)?,
         address: None,
@@ -201,7 +201,7 @@ pub fn apiary_network_member_refresh(
 ) -> Result<IssuedPackage, String> {
     tree(&network)?;
     new_directory(&out)?;
-    bee_cli::refresh_member(&network, public_key(&public)?, &out)
+    bee_provision::refresh_member(&network, public_key(&public)?, &out)
         .map(issued)
         .map_err(|e| e.to_string())
 }
@@ -209,7 +209,8 @@ pub fn apiary_network_member_refresh(
 pub fn apiary_member_join(package: PathBuf, directory: PathBuf) -> Result<JoinedMember, String> {
     tree(&package)?;
     tree(&directory)?;
-    let result = bee_cli::join_package(&package, &directory, None).map_err(|e| e.to_string())?;
+    let result =
+        bee_provision::join_package(&package, &directory, None).map_err(|e| e.to_string())?;
     Ok(JoinedMember {
         node_id: hex(&result.node_id),
         network_id: hex(&result.network_id),

@@ -27,7 +27,7 @@ pub(super) fn dispatch(args: &[String]) -> ExitCode {
         return bad_arguments();
     };
     let cidrs: Vec<_> = parsed.cidrs.iter().map(String::as_str).collect();
-    match bee_cli::create_network(&parsed.name, &cidrs, Path::new(&parsed.output)) {
+    match bee_provision::create_network(&parsed.name, &cidrs, Path::new(&parsed.output)) {
         Ok(created) => {
             for cidr in created.cidrs {
                 println!("CIDR: {cidr}");

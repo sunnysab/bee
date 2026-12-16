@@ -14,9 +14,9 @@ pub use android::{
 pub use verify::{VerifiedPackage, verify_package};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use crate::onboarding_common::hex;
+use crate::device::hex;
 #[cfg(target_os = "linux")]
-use crate::onboarding_common::{
+use crate::device::{
     CONTROL_SOCKET, MAX_ENDPOINTS, bind_addresses, checked_config_output, checked_directory,
     path_text,
 };
@@ -215,7 +215,7 @@ pub fn join_package_with_settings(
     doc["management"]["realm"] = toml_edit::value(hex(&realm));
     doc["management"]["initialize"] = toml_edit::value(false);
     let config = doc.to_string();
-    if config.len() > crate::onboarding_common::MAX_MEMBER_CONFIG {
+    if config.len() > crate::device::MAX_MEMBER_CONFIG {
         return Err(Error::Invalid("JOIN_CONFIG_INVALID"));
     }
     let stage = directory.join(format!(".bee-join-{}", hex(&bee_core::random::<16>()?)));

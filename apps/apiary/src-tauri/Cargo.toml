@@ -16,7 +16,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 async-trait = "0.1"
 bee-apiary-core = { path = "../../../crates/bee-apiary-core" }
-bee-cli = { path = "../../../crates/bee-cli", default-features = false }
+bee-provision = { path = "../../../crates/bee-provision" }
 bee-core = { path = "../../../crates/bee-core" }
 bee-node = { path = "../../../crates/bee-node", default-features = false }
 # 只用来读登录用户：getuid + getpwuid_r。系统里已有同版本，不引入新的传递依赖。

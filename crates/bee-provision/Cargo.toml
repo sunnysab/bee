@@ -1,0 +1,20 @@
+[package]
+name = "bee-provision"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bee-core = { path = "../bee-core" }
+bee-node = { path = "../bee-node" }
+toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sha2 = { version = "0.11", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+bee-local-config = { path = "../bee-local-config" }

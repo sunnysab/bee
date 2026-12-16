@@ -13,30 +13,30 @@ use std::{
 use std::{io::ErrorKind, net::SocketAddr, os::unix::ffi::OsStrExt};
 /// 由 `packaging/systemd/bee.service` 的 `RuntimeDirectory=bee/home` 提供的固定路径。
 #[cfg(target_os = "linux")]
-pub(crate) const CONTROL_SOCKET: &str = "/run/bee/home/member.sock";
+pub const CONTROL_SOCKET: &str = "/run/bee/home/member.sock";
 /// 成员配置读取与备份的上限；超过即拒绝，不把整份文件读进内存。
-pub(crate) const MAX_MEMBER_CONFIG: usize = 64 * 1024;
-pub(crate) use bee_node::management_rpc::hex;
+pub const MAX_MEMBER_CONFIG: usize = 64 * 1024;
+pub use bee_node::management_rpc::hex;
 
-pub(crate) fn decode<const N: usize>(value: &str) -> Option<[u8; N]> {
+pub fn decode<const N: usize>(value: &str) -> Option<[u8; N]> {
     bee_node::management_rpc::decode(value).ok()
 }
 
-pub(crate) fn wall() -> Result<u64> {
+pub fn wall() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Invalid("CLOCK"))?
         .as_secs())
 }
 
-pub(crate) fn path_text(path: &Path) -> String {
+pub fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 /// 读取一份写者独占的 TOML 文档：0600、不跟随符号链接、长度有界。
 ///
 /// 网络配置允许 root 或当前 euid 持有，这样管理员可以用 root 安装的数据包，也可以由实际
 /// 运行 daemon 的账户自己维护。
-pub(crate) fn protected(path: &Path, max: usize, code: &'static str) -> Result<Vec<u8>> {
+pub fn protected(path: &Path, max: usize, code: &'static str) -> Result<Vec<u8>> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -63,7 +63,7 @@ pub(crate) fn protected(path: &Path, max: usize, code: &'static str) -> Result<V
 }
 
 /// 票据文件必须恰好是 `TICKET_LEN` 字节的 0600 普通文件，且属于当前 euid。
-pub(crate) fn ticket_file(path: &Path) -> Result<Ticket> {
+pub fn ticket_file(path: &Path) -> Result<Ticket> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -88,10 +88,7 @@ pub(crate) fn ticket_file(path: &Path) -> Result<Ticket> {
 }
 #[cfg(target_os = "linux")]
 /// 只接受字面地址：单播、非 unspecified、端口非零。
-pub(crate) fn unicast(
-    address: SocketAddr,
-    loopback_only: bool,
-) -> std::result::Result<SocketAddr, ()> {
+pub fn unicast(address: SocketAddr, loopback_only: bool) -> std::result::Result<SocketAddr, ()> {
     if !bee_core::transport::is_unicast_target(address)
         || (loopback_only && !address.ip().is_loopback())
     {
@@ -102,16 +99,13 @@ pub(crate) fn unicast(
 
 #[cfg(target_os = "linux")]
 #[derive(PartialEq, Eq)]
-pub(crate) enum BindEntry<'a> {
+pub enum BindEntry<'a> {
     Address(SocketAddr),
     Interface(&'a str),
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn bind_entry(
-    text: &str,
-    loopback_only: bool,
-) -> std::result::Result<BindEntry<'_>, ()> {
+pub fn bind_entry(text: &str, loopback_only: bool) -> std::result::Result<BindEntry<'_>, ()> {
     if let Ok(socket) = text.parse::<SocketAddr>() {
         return unicast(socket, loopback_only).map(BindEntry::Address);
     }
@@ -129,12 +123,12 @@ pub(crate) fn bind_entry(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) const MAX_BIND: usize = 4;
+pub const MAX_BIND: usize = 4;
 #[cfg(target_os = "linux")]
-pub(crate) const MAX_ENDPOINTS: usize = 4;
+pub const MAX_ENDPOINTS: usize = 4;
 
 #[cfg(target_os = "linux")]
-pub(crate) fn bind_addresses<'a>(
+pub fn bind_addresses<'a>(
     values: impl ExactSizeIterator<Item = &'a str>,
     loopback_only: bool,
 ) -> std::result::Result<Vec<String>, usize> {
@@ -165,7 +159,7 @@ pub(crate) fn bind_addresses<'a>(
 }
 
 /// 检查并规范化调用方给出的目录：必须是当前 euid 所有的 0700 普通目录，不是符号链接。
-pub(crate) fn checked_directory(path: &Path) -> Result<PathBuf> {
+pub fn checked_directory(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
     }
@@ -191,7 +185,7 @@ pub(crate) fn checked_directory(path: &Path) -> Result<PathBuf> {
 /// 目标已存在时只能是普通文件：后面的新建与改写都用 `O_NOFOLLOW` 打开，这里提前给它一个
 /// 确定的错误码，不让符号链接或目录走成一次普通的 IO 失败。
 #[cfg(target_os = "linux")]
-pub(crate) fn checked_config_output(path: &Path) -> Result<()> {
+pub fn checked_config_output(path: &Path) -> Result<()> {
     // 规范写法：`/` 开头、不以分隔符结尾，每段非空且不是 `.` 或 `..`；重复的分隔符同样
     // 留下空段，因此一并拒绝。
     let bytes = path.as_os_str().as_bytes();

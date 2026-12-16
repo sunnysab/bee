@@ -4,7 +4,7 @@
 //! 和一张 Authority 签发的票据，写出身份与成员配置；不建立成员连接或 TUN。profile 里的域名
 //! 候选地址会触发一次有界的系统解析，解析结果只作候选地址，对端身份仍由 profile 钉住，
 //! 不从票据参数或 DNS 结果推断。
-mod common;
+use bee_provision::device as common;
 mod package;
 use bee_core::{
     Error, Result,

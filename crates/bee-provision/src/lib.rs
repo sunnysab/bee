@@ -1,13 +1,13 @@
-//! Offline network creation and member package operations.
+//! 离线建网、成员签发、验包与设备入网。
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[path = "device/unix.rs"]
+pub mod device;
+#[cfg(windows)]
+#[path = "device/windows.rs"]
+pub mod device;
 #[cfg(target_os = "linux")]
 mod network;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-#[path = "onboarding/common.rs"]
-mod onboarding_common;
-#[cfg(windows)]
-#[path = "onboarding/windows.rs"]
-mod onboarding_common;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod package;
 

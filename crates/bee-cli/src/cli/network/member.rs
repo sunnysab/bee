@@ -127,9 +127,9 @@ fn finish_member(
         })
     };
     if refresh {
-        bee_cli::refresh_member(Path::new(network), subject, &out)?;
+        bee_provision::refresh_member(Path::new(network), subject, &out)?;
     } else {
-        bee_cli::add_member(&bee_cli::MemberAdd {
+        bee_provision::add_member(&bee_provision::MemberAdd {
             network: Path::new(network),
             public: subject,
             address,

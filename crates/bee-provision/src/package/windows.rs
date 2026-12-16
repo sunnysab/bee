@@ -1,6 +1,6 @@
 //! 导入已验证的成员包，先建立受保护状态，最后发布运行配置。
 use super::{JoinedMember, verify};
-use crate::onboarding_common::{checked_directory, wall};
+use crate::device::{checked_directory, wall};
 use bee_core::{Error, Result};
 use bee_local_config::ProtectedDir;
 use bee_node::{enrollment, management, management_rpc::hex};
