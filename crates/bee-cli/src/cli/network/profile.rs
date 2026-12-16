@@ -62,7 +62,7 @@ impl Profile {
         })?;
         Ok(serde_json::json!({
             "event":"network_profile_created",
-            "network":hex(&created.network),
+            "network":hex(&created.network_id),
             "alias":created.alias,
             "authorities":[hex(&created.authority)],
             "bootstrap":{"public":hex(&request.bootstrap_public),"ticket_file":request.bootstrap_ticket},

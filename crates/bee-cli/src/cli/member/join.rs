@@ -100,7 +100,7 @@ impl Join {
                 },
             )?;
             return Ok(json!({
-                "event":"joined","node":hex(&joined.node),"network":hex(&joined.network),
+                "event":"joined","node":hex(&joined.node_id),"network":hex(&joined.network_id),
                 "member_config":joined.config_path,"bootstraps":joined.bootstraps,
                 "first_start":"start the member with the reported member_config path; join does not change service configuration",
             }));

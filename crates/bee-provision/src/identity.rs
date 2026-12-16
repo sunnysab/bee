@@ -7,7 +7,7 @@ use std::path::Path;
 
 pub struct PublicIdentity {
     pub public: [u8; 32],
-    pub node: NodeId,
+    pub node_id: NodeId,
     /// 仅当此身份作为建网根时才是实际的网络 ID。
     pub network_if_authority: NetworkId,
 }
@@ -17,7 +17,7 @@ impl From<Identity> for PublicIdentity {
         let public = identity.public();
         Self {
             public,
-            node: identity.id(),
+            node_id: identity.id(),
             network_if_authority: network_id(&public),
         }
     }

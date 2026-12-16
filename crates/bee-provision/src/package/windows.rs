@@ -1,5 +1,5 @@
 //! Windows 通过受保护的目录句柄发布配置，运行时使用命名管道。
-use super::{JoinOptions, MemberInstallation, VerifiedPackage};
+use super::{JoinOptions, Materials, MemberInstallation, VerifiedPackage};
 use crate::device::wall;
 use bee_core::{Error, Result, identity::Identity};
 use bee_local_config::ProtectedDir;
@@ -36,14 +36,14 @@ pub(super) fn control_socket(
     _directory: &Path,
     verified: &VerifiedPackage,
 ) -> Result<String> {
-    Ok(format!(r"\\.\pipe\bee-member-{}", hex(&verified.node)))
+    Ok(format!(r"\\.\pipe\bee-member-{}", hex(&verified.node_id)))
 }
 
 pub(super) fn publish(
     installation: &MemberInstallation,
     directory: &Path,
     device: &Identity,
-    verified: VerifiedPackage,
+    materials: Materials,
     config: &[u8],
 ) -> Result<()> {
     let MemberInstallation {
@@ -51,15 +51,18 @@ pub(super) fn publish(
         config_path,
         ..
     } = installation;
-    let VerifiedPackage {
-        network,
-        root,
-        epoch,
-        realm,
+    let Materials {
+        summary:
+            VerifiedPackage {
+                network_id: network,
+                root,
+                epoch,
+                realm,
+                ..
+            },
         snapshot,
         certificate,
-        ..
-    } = verified;
+    } = materials;
     let config_name = config_path
         .file_name()
         .ok_or(Error::Invalid("BAD_ONBOARDING_PATH"))?;

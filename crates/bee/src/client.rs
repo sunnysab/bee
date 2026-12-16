@@ -34,8 +34,8 @@ pub enum ClientError {
 /// 各平台共有的节点状态。缺少业务地址时返回 None。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeStatus {
-    pub node: NodeId,
-    pub network: NetworkId,
+    pub node_id: NodeId,
+    pub network_id: NetworkId,
     pub management_ready: bool,
     pub ipv4: Option<Ipv4Addr>,
     pub ipv6: Option<Ipv6Addr>,
@@ -79,8 +79,8 @@ impl Client {
         let response: StatusResponse = serde_json::from_value(self.call("node.status", json!({}))?)
             .map_err(|_| ClientError::InvalidResponse)?;
         Ok(NodeStatus {
-            node: response.node.0,
-            network: response.network.0,
+            node_id: response.node.0,
+            network_id: response.network.0,
             management_ready: response.management_ready,
             ipv4: response.node_ipv4,
             ipv6: response.node_ipv6,

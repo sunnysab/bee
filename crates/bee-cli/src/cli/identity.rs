@@ -32,7 +32,7 @@ pub(super) fn run(command: Command) -> ExitCode {
         }
     };
     let public = hex(&identity.public);
-    let node = hex(&identity.node);
+    let node = hex(&identity.node_id);
     let network = hex(&identity.network_if_authority);
     let mut out = std::io::stdout().lock();
     let written = if options.json {

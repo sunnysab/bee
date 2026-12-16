@@ -306,17 +306,17 @@ pub fn initialize(profile: &Profile, directory: &Path) -> Result<InitializedDevi
         other => other,
     })?;
     Ok(InitializedDevice {
-        node: device.id(),
+        node_id: device.id(),
         public: device.public(),
-        network,
+        network_id: network,
         identity_file: path,
     })
 }
 
 pub struct InitializedDevice {
-    pub node: bee_core::NodeId,
+    pub node_id: bee_core::NodeId,
     pub public: [u8; 32],
-    pub network: bee_core::NetworkId,
+    pub network_id: bee_core::NetworkId,
     pub identity_file: PathBuf,
 }
 
@@ -362,8 +362,8 @@ pub struct TicketJoin<'a> {
 }
 
 pub struct TicketInstallation {
-    pub node: bee_core::NodeId,
-    pub network: bee_core::NetworkId,
+    pub node_id: bee_core::NodeId,
+    pub network_id: bee_core::NetworkId,
     pub config_path: PathBuf,
     pub bootstraps: Vec<SocketAddr>,
 }
@@ -522,15 +522,15 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
         write_config(&config_path, &Value::Object(member))?;
     }
     Ok(TicketInstallation {
-        node: device.id(),
-        network: profile.network,
+        node_id: device.id(),
+        network_id: profile.network,
         config_path,
         bootstraps: endpoints,
     })
 }
 
 pub struct DiscoveryFiles {
-    pub network: bee_core::NetworkId,
+    pub network_id: bee_core::NetworkId,
     pub secret_file: PathBuf,
     pub seeds_file: PathBuf,
     pub bootstrap: Vec<String>,
@@ -601,7 +601,7 @@ pub fn discovery(
     }
     // 只报告路径和网络，密钥字节从不出现在输出里。
     Ok(DiscoveryFiles {
-        network: profile.network,
+        network_id: profile.network,
         secret_file,
         seeds_file,
         bootstrap: profile.dht_bootstrap.clone(),

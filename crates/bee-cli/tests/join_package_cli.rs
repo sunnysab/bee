@@ -131,11 +131,14 @@ fn verified_package_produces_android_config_and_tunnel() {
     let reservation = network
         .ip_reservations
         .values()
-        .find(|row| row.node == verified.node)
+        .find(|row| row.node == verified.node_id)
         .unwrap();
     let pool = &network.ip_pools[&reservation.pool];
     assert_eq!(verified.address, Some(reservation.address));
-    assert_eq!(verified.prefix_len, Some(pool.prefix_len));
+    assert_eq!(
+        verified.pool.map(|pool| pool.prefix_len()),
+        Some(pool.prefix_len)
+    );
     assert_eq!(verified.realm, network.realm.unwrap());
     assert_eq!(verified.epoch, network.epoch);
     let options = bee_provision::AndroidOptions {
@@ -200,7 +203,10 @@ fn verified_package_produces_android_config_and_tunnel() {
         fs::read(&joined.ticket_path).unwrap(),
         fs::read(fixture.package.join("member.tckt")).unwrap()
     );
-    assert_eq!(fs::read(&joined.snapshot_path).unwrap(), verified.snapshot);
+    assert_eq!(
+        fs::read(&joined.snapshot_path).unwrap(),
+        fs::read(fixture.package.join("governance.snap")).unwrap()
+    );
     assert!(!fixture.device.join("state/management.state").exists());
     eprintln!(
         "ANDROID CONFIG:\n{}TUNNEL CONFIG:\n{}",
@@ -375,7 +381,7 @@ fn signed_default_route_pool_is_rejected() {
     state.accept(commit).unwrap();
     rewrite(&path, &state.compact(&authority).unwrap());
     let verified = bee_provision::verify_package(&fixture.package, &fixture.device).unwrap();
-    assert_eq!(verified.prefix_len, Some(0));
+    assert_eq!(verified.pool.map(|pool| pool.prefix_len()), Some(0));
     let options = bee_provision::AndroidOptions {
         bind: vec!["192.0.2.10:51820".parse().unwrap()],
         ..Default::default()

@@ -1,4 +1,4 @@
-use super::verify::{self, VerifiedPackage};
+use super::verify::{self, Materials, VerifiedPackage};
 use crate::device::{MAX_MEMBER_CONFIG, checked_directory};
 use bee_core::{Error, Result};
 use bee_node::management_rpc::hex;
@@ -116,16 +116,14 @@ pub fn join(options: JoinOptions<'_>) -> Result<MemberInstallation> {
     let directory = checked_directory(options.directory)?;
     let identity_path = directory.join("identity");
     let device = verify::load_identity(&identity_path)?;
-    if !options.package.is_absolute() {
-        return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
-    }
     let config_path = options
         .config_output
         .map(Path::to_path_buf)
         .unwrap_or_else(|| directory.join("member.toml"));
     let state_path = directory.join("state");
     let ticket_path = directory.join(platform::TICKET);
-    let verified = verify::verify_with_identity(options.package, &device)?;
+    let materials = verify::verify_with_identity(options.package, &device)?;
+    let verified = &materials.summary;
     let mut doc = toml_edit::DocumentMut::new();
     doc["identity_file"] = value(text(&identity_path)?);
     let mut roots = toml_edit::Array::new();
@@ -133,7 +131,7 @@ pub fn join(options: JoinOptions<'_>) -> Result<MemberInstallation> {
     doc["roots"] = value(roots);
     doc["ticket_file"] = value(text(&ticket_path)?);
     doc["state_dir"] = value(text(&state_path)?);
-    doc["control_socket"] = value(platform::control_socket(&options, &directory, &verified)?);
+    doc["control_socket"] = value(platform::control_socket(&options, &directory, verified)?);
     doc["initialize"] = value(platform::INITIALIZE);
     options.apply(&mut doc, &ticket_path)?;
     doc["management"] = toml_edit::Item::Table(toml_edit::Table::new());
@@ -149,11 +147,17 @@ pub fn join(options: JoinOptions<'_>) -> Result<MemberInstallation> {
     }
     let installed = MemberInstallation {
         node_id: device.id(),
-        network_id: verified.network,
+        network_id: verified.network_id,
         address: verified.address,
         config_path,
         ticket_path,
     };
-    platform::publish(&installed, &directory, &device, verified, config.as_bytes())?;
+    platform::publish(
+        &installed,
+        &directory,
+        &device,
+        materials,
+        config.as_bytes(),
+    )?;
     Ok(installed)
 }

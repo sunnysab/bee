@@ -1,4 +1,4 @@
-use super::verify::verify_package;
+use super::verify;
 use crate::device::{checked_directory, hex, path_text, write_new};
 use bee_core::{Error, NodeId, Result};
 use bee_node::network_config::Cidr;
@@ -49,17 +49,18 @@ pub fn join_android_package(
     directory: &Path,
     options: &AndroidOptions,
 ) -> Result<AndroidJoined> {
-    let verified = verify_package(package, directory)?;
     let directory = checked_directory(directory)?;
+    let device = verify::load_identity(&directory.join("identity"))?;
+    let materials = verify::verify_with_identity(package, &device)?;
+    let verified = &materials.summary;
     let address = verified
         .address
         .ok_or(Error::Invalid("JOIN_STATIC_ADDRESS_REQUIRED"))?;
-    let prefix = verified
-        .prefix_len
+    let cidr = verified
+        .pool
         .ok_or(Error::Invalid("JOIN_STATIC_POOL_REQUIRED"))?;
-    let pool = verified
-        .pool_address
-        .ok_or(Error::Invalid("JOIN_STATIC_POOL_REQUIRED"))?;
+    let prefix = cidr.prefix_len();
+    let pool = cidr.addr();
     // Overlay routes must not capture nearly all device traffic. These conservative
     // floors exclude IPv4 prefixes wider than /8 and IPv6 prefixes wider than /16.
     const MIN_V4_PREFIX: u8 = 8;
@@ -141,8 +142,8 @@ pub fn join_android_package(
     let stage = directory.join(format!(".bee-join-{}", hex(&bee_core::random::<16>()?)));
     DirBuilder::new().mode(0o700).create(&stage)?;
     let result = (|| {
-        write_new(&stage.join("member.tckt"), &verified.certificate.encode()?)?;
-        write_new(&stage.join("governance.snap"), &verified.snapshot)?;
+        write_new(&stage.join("member.tckt"), &materials.certificate.encode()?)?;
+        write_new(&stage.join("governance.snap"), &materials.snapshot)?;
         File::open(&stage)?.sync_all()?;
         let from = CString::new(stage.as_os_str().as_bytes())
             .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;

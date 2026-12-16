@@ -198,8 +198,8 @@ pub(super) fn run(command: Command) -> ExitCode {
             "ONBOARDING_FAILED",
             json,
             load_profile(&profile).and_then(|profile|member::initialize(&profile,&directory)).map(|device|serde_json::json!({
-                "event":"initialized","node":hex(&device.node),"public":hex(&device.public),
-                "network":hex(&device.network),"identity_file":device.identity_file,
+                "event":"initialized","node":hex(&device.node_id),"public":hex(&device.public),
+                "network":hex(&device.network_id),"identity_file":device.identity_file,
                 "next":"request a ticket for this public key, then run bee member join",
             })),
         ),
@@ -214,7 +214,7 @@ pub(super) fn run(command: Command) -> ExitCode {
             "ONBOARDING_FAILED",
             json,
             load_profile(&profile).and_then(|profile|member::discovery(&profile,&directory,announce,secret.as_deref())).map(|files|serde_json::json!({
-                "event":"discovery_ready","network":hex(&files.network),"secret_file":files.secret_file,
+                "event":"discovery_ready","network":hex(&files.network_id),"secret_file":files.secret_file,
                 "seeds_file":files.seeds_file,"bootstrap":files.bootstrap,"announce":files.announce,
             })),
         ),

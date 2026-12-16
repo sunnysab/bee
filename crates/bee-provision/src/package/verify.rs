@@ -1,5 +1,4 @@
 use crate::device::{checked_directory, decode, protected, ticket_file, wall};
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
 use bee_core::membership::Ticket;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
@@ -9,33 +8,33 @@ use bee_core::{
 use bee_node::{identity, network_config::NetworkConfig};
 use std::{io::ErrorKind, net::IpAddr, path::Path};
 
-/// 已校验的网络与成员材料。成员可以没有静态地址。
+/// 验包摘要。治理快照和永久证书只供安装流程使用。
+#[derive(Debug, Clone)]
 pub struct VerifiedPackage {
-    pub network: NetworkId,
-    pub subject: [u8; 32],
-    pub node: NodeId,
+    pub network_id: NetworkId,
+    pub public: [u8; 32],
+    pub node_id: NodeId,
     pub address: Option<IpAddr>,
-    pub prefix_len: Option<u8>,
-    pub pool_address: Option<IpAddr>,
+    pub pool: Option<bee_core::routing::CidrPrefix>,
     pub realm: RealmId,
     pub root: [u8; 32],
     pub epoch: u64,
+}
+
+pub(super) struct Materials {
+    pub summary: VerifiedPackage,
     pub snapshot: Vec<u8>,
-    #[cfg(any(target_os = "linux", target_os = "android", windows))]
-    pub(crate) certificate: Ticket,
+    pub certificate: Ticket,
 }
 
 /// 按设备目录中已有的身份验包，不写入本地状态。
 pub fn verify_package(package: &Path, directory: &Path) -> Result<VerifiedPackage> {
     let directory = checked_directory(directory)?;
     let device = load_identity(&directory.join("identity"))?;
-    if !package.is_absolute() {
-        return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
-    }
-    verify_with_identity(package, &device)
+    Ok(verify_with_identity(package, &device)?.summary)
 }
 
-pub(crate) fn load_identity(path: &Path) -> Result<bee_core::identity::Identity> {
+pub(super) fn load_identity(path: &Path) -> Result<bee_core::identity::Identity> {
     match identity::load(path) {
         Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
             Err(Error::Invalid("JOIN_IDENTITY_REQUIRED"))
@@ -44,10 +43,13 @@ pub(crate) fn load_identity(path: &Path) -> Result<bee_core::identity::Identity>
     }
 }
 
-pub(crate) fn verify_with_identity(
+pub(super) fn verify_with_identity(
     package: &Path,
     device: &bee_core::identity::Identity,
-) -> Result<VerifiedPackage> {
+) -> Result<Materials> {
+    if !package.is_absolute() {
+        return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
+    }
     let config = NetworkConfig::parse(&protected(
         &package.join("network.toml"),
         2 * 1024 * 1024,
@@ -130,18 +132,20 @@ pub(crate) fn verify_with_identity(
             .iter()
             .find(|pool| pool.pool == claim.pool && pool.realm == realm)
     });
-    Ok(VerifiedPackage {
-        network: config.network,
-        subject: device.public(),
-        node: device.id(),
-        address: claim.map(|claim| claim.address),
-        prefix_len: pool.map(|pool| pool.prefix_len),
-        pool_address: pool.map(|pool| pool.address),
-        realm,
-        root,
-        epoch: config.epoch,
+    Ok(Materials {
+        summary: VerifiedPackage {
+            network_id: config.network,
+            public: device.public(),
+            node_id: device.id(),
+            address: claim.map(|claim| claim.address),
+            pool: pool
+                .map(|pool| bee_core::routing::CidrPrefix::new(pool.address, pool.prefix_len))
+                .transpose()?,
+            realm,
+            root,
+            epoch: config.epoch,
+        },
         snapshot,
-        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         certificate: cert,
     })
 }

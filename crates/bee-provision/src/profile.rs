@@ -96,7 +96,7 @@ pub enum ProfileError {
 }
 
 pub struct CreatedProfile {
-    pub network: bee_core::NetworkId,
+    pub network_id: bee_core::NetworkId,
     pub authority: [u8; 32],
     pub alias: String,
 }
@@ -171,7 +171,7 @@ pub fn create(request: &ProfileSpec) -> std::result::Result<CreatedProfile, Prof
     Profile::parse(&bytes).map_err(|_| Error::Invalid("NETWORK_PROFILE_INVALID"))?;
     publish_network_profile(&request.output, &bytes)?;
     Ok(CreatedProfile {
-        network,
+        network_id: network,
         authority: public,
         alias: request.alias.as_deref().unwrap_or(DEFAULT_ALIAS).to_owned(),
     })
