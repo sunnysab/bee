@@ -260,6 +260,7 @@ dependencies = [
 name = "bee-cli"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bee",
  "bee-core",
  "bee-node",

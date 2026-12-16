@@ -1,5 +1,6 @@
 //! 对照目标业务与本机配置、运行状态，不发起连接。
 use super::{Level, Report, Status, gateway_checks, legacy_status, peering_advice};
+use anyhow::Result;
 use bee_core::{
     PeerContextId,
     management::{Effect, PacketProto},
@@ -41,7 +42,7 @@ impl Target {
         &self,
         report: &mut Report,
         config: &Value,
-        status: Result<Status, String>,
+        status: Result<Status>,
         socket: Option<&Path>,
     ) {
         let (protocol, number) = match self.protocol {
@@ -66,7 +67,7 @@ impl Target {
                 report.add(
                     "node_status",
                     Level::Error,
-                    format!("{error}，请核对成员进程和控制套接字权限"),
+                    format!("{error:#}，请核对成员进程和控制套接字权限"),
                 );
                 None
             }
@@ -93,7 +94,7 @@ impl Target {
                 Err(error) => report.add(
                     "runtime",
                     Level::Error,
-                    format!("无法读取路由、路径和丢包状态，{error}"),
+                    format!("无法读取路由、路径和丢包状态，{error:#}"),
                 ),
             }
         }

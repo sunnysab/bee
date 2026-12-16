@@ -1,6 +1,7 @@
 //! 成员运行状态的只读检查。
 mod target;
 
+use anyhow::{Context, Result, anyhow, bail};
 use bee_core::membership::{TICKET_LEN, Ticket};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -59,10 +60,10 @@ impl Report {
             detail: detail.into(),
         });
     }
-    fn result(&mut self, name: &'static str, result: Result<String, String>) {
+    fn result(&mut self, name: &'static str, result: Result<String>) {
         match result {
             Ok(detail) => self.add(name, Level::Ok, detail),
-            Err(detail) => self.add(name, Level::Error, detail),
+            Err(error) => self.add(name, Level::Error, format!("{error:#}")),
         }
     }
 }
@@ -159,61 +160,62 @@ fn selected(options: &Options, section: Section) -> bool {
 }
 
 // 与成员读取材料一样，拒绝符号链接、宽权限和非普通文件；不读取私钥。
-fn protected_file(path: &Path, owner: Option<u32>, limit: u64) -> Result<(File, u32), String> {
+fn protected_file(path: &Path, owner: Option<u32>, limit: u64) -> Result<(File, u32)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+        .with_context(|| path.display().to_string())?;
     let meta = file
         .metadata()
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+        .with_context(|| path.display().to_string())?;
     if !meta.is_file() || meta.mode() & 0o077 != 0 || owner.is_some_and(|uid| uid != meta.uid()) {
-        return Err(format!("{}: 类型、属主或权限不符合要求", path.display()));
+        bail!("{}: 类型、属主或权限不符合要求", path.display());
     }
     if meta.len() > limit {
-        return Err(format!("{}: 文件过大", path.display()));
+        bail!("{}: 文件过大", path.display());
     }
     Ok((file, meta.uid()))
 }
-fn read_file(path: &Path, owner: Option<u32>, limit: u64) -> Result<(Vec<u8>, u32), String> {
+fn read_file(path: &Path, owner: Option<u32>, limit: u64) -> Result<(Vec<u8>, u32)> {
     let (file, uid) = protected_file(path, owner, limit)?;
     let mut bytes = Vec::new();
     file.take(limit + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+        .with_context(|| path.display().to_string())?;
     if bytes.len() as u64 > limit {
-        return Err(format!("{}: 文件过大", path.display()));
+        bail!("{}: 文件过大", path.display());
     }
     Ok((bytes, uid))
 }
-fn load_config(path: &Path) -> Result<(Value, u32), String> {
+fn load_config(path: &Path) -> Result<(Value, u32)> {
     let (bytes, uid) = read_file(path, None, 64 * 1024)?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| "配置不是 UTF-8".to_owned())?;
-    let value: Value = toml_edit::de::from_str(text).map_err(|_| "配置不是有效 TOML".to_owned())?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| anyhow!("配置不是 UTF-8"))?;
+    let value: Value =
+        toml_edit::de::from_str(text).map_err(|_| anyhow!("配置不是有效 TOML"))?;
     if !value.is_object() {
-        return Err("配置顶层不是表".into());
+        bail!("配置顶层不是表");
     }
     Ok((value, uid))
 }
-fn path_field<'a>(value: &'a Value, key: &str) -> Result<&'a Path, String> {
+fn path_field<'a>(value: &'a Value, key: &str) -> Result<&'a Path> {
     let text = value
         .get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("缺少或无效的 {key}"))?;
+        .ok_or_else(|| anyhow!("缺少或无效的 {key}"))?;
     Ok(Path::new(text))
 }
-fn material_checks(config: &Value, owner: u32) -> Result<String, String> {
+fn material_checks(config: &Value, owner: u32) -> Result<String> {
     let identity_path = path_field(config, "identity_file")?;
     let (identity, _) = protected_file(identity_path, Some(owner), 132)?;
     if identity
         .metadata()
-        .map_err(|error| format!("{}: {error}", identity_path.display()))?
+        .with_context(|| identity_path.display().to_string())?
         .len()
         != 132
     {
-        return Err(format!("{}: 身份文件长度无效", identity_path.display()));
+        bail!("{}: 身份文件长度无效", identity_path.display());
     }
     protected_file(
         path_field(config, "ticket_file")?,
@@ -221,10 +223,9 @@ fn material_checks(config: &Value, owner: u32) -> Result<String, String> {
         TICKET_LEN as u64,
     )?;
     let state = path_field(config, "state_dir")?;
-    let meta =
-        fs::symlink_metadata(state).map_err(|error| format!("{}: {error}", state.display()))?;
+    let meta = fs::symlink_metadata(state).with_context(|| state.display().to_string())?;
     if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
-        return Err(format!("{}: 目录属主或权限不符合要求", state.display()));
+        bail!("{}: 目录属主或权限不符合要求", state.display());
     }
     let management = path_field(
         config.get("management").unwrap_or(&Value::Null),
@@ -238,35 +239,34 @@ fn ticket_check(
     owner: u32,
     now: u64,
     status: Option<&bee::NodeStatus>,
-) -> Result<String, String> {
+) -> Result<String> {
     let path = path_field(config, "ticket_file")?;
     let (bytes, _) = read_file(path, Some(owner), TICKET_LEN as u64)?;
-    let ticket = Ticket::decode(&bytes).map_err(|error| format!("成员票据无效: {error}"))?;
+    let ticket = Ticket::decode(&bytes).context("成员票据无效")?;
     let roots = config
         .get("roots")
         .and_then(Value::as_array)
-        .ok_or("缺少 roots")?
+        .context("缺少 roots")?
         .iter()
         .map(|value| {
-            value
+            let text = value
                 .as_str()
-                .ok_or("无效的 roots".to_owned())
-                .and_then(|s| {
-                    bee_node::management_rpc::decode::<32>(s).map_err(|_| "无效的 roots".to_owned())
-                })
+                .ok_or_else(|| anyhow!("无效的 roots"))?;
+            bee_node::management_rpc::decode::<32>(text)
+                .map_err(|_| anyhow!("无效的 roots"))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>>>()?;
     ticket
         .verify(ticket.claims.network, &roots, now)
-        .map_err(|error| format!("成员票据验证失败: {error}"))?;
+        .context("成员票据验证失败")?;
     if ticket.claims.revoked {
-        return Err("成员票据已撤销".into());
+        bail!("成员票据已撤销");
     }
     let matched = if let Some(status) = status {
         if status.node_id != bee_core::identity::node_id(&ticket.claims.subject)
             || status.network_id != ticket.claims.network
         {
-            return Err("成员票据与运行中的成员身份或网络不一致".into());
+            bail!("成员票据与运行中的成员身份或网络不一致");
         }
         "已核对运行中的身份和网络"
     } else {
@@ -281,33 +281,39 @@ fn ticket_check(
 }
 type ExpectedBinds = (BTreeSet<u16>, BTreeSet<SocketAddr>, BTreeSet<u16>);
 
-fn expected_binds(config: &Value) -> Result<ExpectedBinds, String> {
+fn expected_binds(config: &Value) -> Result<ExpectedBinds> {
     let default = match config.get("listen_port") {
         None => DEFAULT_PORT,
         Some(value) => value
             .as_u64()
             .and_then(|v| u16::try_from(v).ok())
             .filter(|p| *p != 0)
-            .ok_or("无效的 listen_port")?,
+            .context("无效的 listen_port")?,
     };
     let (mut ports, mut addresses, mut interfaces) =
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let entries = match config.get("bind") {
         None => None,
-        Some(value) => Some(value.as_array().ok_or("bind 必须是数组")?),
+        Some(value) => Some(
+            value
+                .as_array()
+                .ok_or_else(|| anyhow!("bind 必须是数组"))?,
+        ),
     };
     if entries.is_none_or(Vec::is_empty) {
         ports.insert(default);
         interfaces.insert(default);
     } else if let Some(entries) = entries {
         for entry in entries {
-            let text = entry.as_str().ok_or("无效的 bind 项")?;
+            let text = entry
+                .as_str()
+                .ok_or_else(|| anyhow!("无效的 bind 项"))?;
             if let Ok(address) = text.parse::<SocketAddr>() {
                 ports.insert(address.port());
                 addresses.insert(address);
             } else {
                 if text.parse::<std::net::IpAddr>().is_ok() {
-                    return Err("bind 缺少端口".into());
+                    bail!("bind 缺少端口");
                 }
                 let (name, port) = match text.rsplit_once(':') {
                     Some((name, port)) => (
@@ -315,7 +321,7 @@ fn expected_binds(config: &Value) -> Result<ExpectedBinds, String> {
                         port.parse::<u16>()
                             .ok()
                             .filter(|p| *p != 0)
-                            .ok_or("bind 端口无效")?,
+                            .context("bind 端口无效")?,
                     ),
                     None => (text, default),
                 };
@@ -325,7 +331,7 @@ fn expected_binds(config: &Value) -> Result<ExpectedBinds, String> {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
                 {
-                    return Err("bind 接口名无效".into());
+                    bail!("bind 接口名无效");
                 }
                 ports.insert(port);
                 interfaces.insert(port);
@@ -334,21 +340,21 @@ fn expected_binds(config: &Value) -> Result<ExpectedBinds, String> {
     }
     Ok((ports, addresses, interfaces))
 }
-fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool), String> {
+fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool)> {
     let (expected, addresses, interface_ports) = expected_binds(config)?;
     let actual = status
         .get("bind")
         .and_then(Value::as_array)
-        .ok_or("运行状态缺少 bind")?
+        .context("运行状态缺少 bind")?
         .iter()
         .map(|value| {
             value
                 .as_str()
                 .and_then(|s| s.parse::<SocketAddr>().ok())
                 .filter(|address| address.port() != 0)
-                .ok_or("运行状态中的 bind 无效")
+                .ok_or_else(|| anyhow!("运行状态中的 bind 无效"))
         })
-        .collect::<Result<BTreeSet<_>, _>>()?;
+        .collect::<Result<BTreeSet<_>>>()?;
     let ephemeral = addresses
         .iter()
         .filter(|address| address.port() == 0)
@@ -376,9 +382,9 @@ fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool),
         })
         || (interface_ports.is_empty() && actual.len() != addresses.len());
     if mismatch {
-        return Err(format!(
+        bail!(
             "配置端口 {expected:?}、地址 {addresses:?}；运行中的监听 {actual:?}"
-        ));
+        );
     }
     Ok((
         format!("配置端口 {expected:?}，运行中的监听 {actual:?}"),
@@ -393,15 +399,15 @@ struct Status {
     details: Value,
 }
 
-fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Status, String> {
+fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Status> {
     let params = target.map_or_else(|| json!({}), |t| json!({"peering_target": t.ip}));
     let details = bee::Client::new(socket)
         .call(bee::Method::NodeStatus, params)
-        .map_err(|error| format!("无法读取 {} 的运行状态，{error}", socket.display()))?;
+        .map_err(|error| anyhow!("无法读取 {} 的运行状态，{error}", socket.display()))?;
     let node = bee::NodeStatus::deserialize(&details)
-        .map_err(|_| format!("{} 返回的成员状态格式无效", socket.display()))?;
+        .map_err(|_| anyhow!("{} 返回的成员状态格式无效", socket.display()))?;
     let platform = bee::PlatformStatus::deserialize(&details)
-        .map_err(|_| format!("{} 返回的平台状态格式无效", socket.display()))?;
+        .map_err(|_| anyhow!("{} 返回的平台状态格式无效", socket.display()))?;
     Ok(Status {
         node,
         platform,
@@ -409,11 +415,10 @@ fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Status,
     })
 }
 
-fn legacy_status(socket: &Path) -> Result<Value, String> {
-    let value =
-        bee_node::control(socket, r#"{"op":"status"}"#).map_err(|error| error.to_string())?;
+fn legacy_status(socket: &Path) -> Result<Value> {
+    let value = bee_node::control(socket, r#"{"op":"status"}"#)?;
     if value["event"] != "status" {
-        return Err("运行状态响应无效".into());
+        bail!("运行状态响应无效");
     }
     Ok(value)
 }
@@ -628,7 +633,7 @@ fn inspect(options: &Options) -> Report {
     let (config, owner) = match load_config(&path) {
         Ok(config) => config,
         Err(error) => {
-            report.add("config", Level::Error, error);
+            report.add("config", Level::Error, format!("{error:#}"));
             return report;
         }
     };
@@ -658,7 +663,7 @@ fn inspect(options: &Options) -> Report {
         target::Target { ip, protocol, port }
     });
     let status = socket
-        .ok_or_else(|| "缺少 control_socket；可用 --socket 指定".to_owned())
+        .context("缺少 control_socket；可用 --socket 指定")
         .and_then(|socket| node_status(socket, target.as_ref()));
     if let Some(target) = &target {
         target.inspect(&mut report, &config, status, socket);
@@ -667,7 +672,7 @@ fn inspect(options: &Options) -> Report {
     if selected(options, Section::Ports) {
         match status
             .as_ref()
-            .map_err(Clone::clone)
+            .map_err(|error| anyhow!("{error:#}"))
             .and_then(|s| compare_ports(&config, &s.details))
         {
             Ok((message, interface, ephemeral)) => {
@@ -687,7 +692,7 @@ fn inspect(options: &Options) -> Report {
                     );
                 }
             }
-            Err(error) => report.add("ports", Level::Error, error),
+            Err(error) => report.add("ports", Level::Error, format!("{error:#}")),
         }
     }
     if selected(options, Section::Governance) {
@@ -695,13 +700,12 @@ fn inspect(options: &Options) -> Report {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|v| v.as_secs())
-            .map_err(|e| e.to_string());
-        report.result(
-            "ticket",
-            now.as_ref().map_err(Clone::clone).and_then(|now| {
-                ticket_check(&config, owner, *now, status.as_ref().ok().map(|s| &s.node))
-            }),
-        );
+            .map_err(|error| anyhow!("{error}"));
+        let ticket = match &now {
+            Ok(now) => ticket_check(&config, owner, *now, status.as_ref().ok().map(|s| &s.node)),
+            Err(error) => Err(anyhow!("{error:#}")),
+        };
+        report.result("ticket", ticket);
         match &status {
             Ok(Status {
                 node,
@@ -731,7 +735,7 @@ fn inspect(options: &Options) -> Report {
             Err(error) => report.add(
                 "governance",
                 Level::Error,
-                format!("无法读取运行中的治理视图: {error}"),
+                format!("无法读取运行中的治理视图: {error:#}"),
             ),
         }
         if let (Ok(Status { details: value, .. }), Ok(now)) = (&status, now) {
@@ -805,7 +809,7 @@ fn inspect(options: &Options) -> Report {
     if selected(options, Section::Dataplane) {
         let (level, detail) = match &status {
             Ok(status) => dataplane(&status.platform),
-            Err(error) => (Level::Error, error.clone()),
+            Err(error) => (Level::Error, format!("{error:#}")),
         };
         report.add("dataplane", level, detail);
     }
@@ -958,7 +962,11 @@ fn inspect(options: &Options) -> Report {
                     ),
                 }
             }
-            Err(error) => report.add("connectivity", Level::Error, error.clone()),
+            Err(error) => report.add(
+                "connectivity",
+                Level::Error,
+                format!("{error:#}"),
+            ),
         }
     }
     if selected(options, Section::Firewall) {
