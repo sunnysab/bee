@@ -238,8 +238,14 @@ fn failure(id: Value, failure: Error) -> Value {
             | "GUEST_STATE_UNAVAILABLE"
             | "SERVICE_STATE_POISONED"
             | "SERVICE_COMMIT_STOPPED"
-            | "POLICY_UNAVAILABLE",
+            | "POLICY_UNAVAILABLE"
+            | "MANAGEMENT_WORKER_BUSY_OR_STOPPED"
+            | "MANAGEMENT_WORKER_STOPPED",
         ) => "MANAGEMENT_UNAVAILABLE",
+        Error::Invalid("SERVICE_SEQUENCE_EXHAUSTED") => "RESOURCE_EXHAUSTED",
+        Error::Invalid("SERVICE_PERSISTENCE_FAILED") => "INTERNAL",
+        Error::Invalid("REJOIN_BAD_PROOF") => "PERMISSION_DENIED",
+        Error::Invalid("REJOIN_CONTEXT_MISMATCH" | "REJOIN_IDENTITY_REUSED") => "CONFLICT",
         Error::Invalid(reason @ ("TRANSIT_ISSUER_DENIED" | "PEERING_ISSUER_UNAVAILABLE")) => {
             return error(id, "SIGNER_UNAVAILABLE", reason);
         }
