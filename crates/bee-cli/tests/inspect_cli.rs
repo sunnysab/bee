@@ -368,7 +368,7 @@ fn stats_json_is_one_stable_document() {
     assert_eq!(requests.len(), 2);
 }
 
-/// `show`／`stats` 把 daemon 报告的 `file` 策略原样呈现，而不是推断或回落到 `unknown`。
+/// `show`／`stats` 把 daemon 报告的 `file` 策略原样呈现，而不是推断或回落到“未知”。
 ///
 /// 两个子命令读同一份 `status` 回执，因此两者的策略名必须与 daemon 自己说的一致。
 #[test]
@@ -384,11 +384,11 @@ fn show_and_stats_name_the_policy_file_the_daemon_reports() {
     server.join().unwrap();
     let text = String::from_utf8_lossy(&shown.stdout).into_owned();
     assert!(
-        text.contains("  transport policy: file (declared host/endpoint allowlist)\n"),
+        text.contains("  传输策略  file（按主机和端点白名单）\n"),
         "{text}"
     );
     // 文本视图不把 `file` 退化成未知。
-    assert!(!text.contains("transport policy: unknown"), "{text}");
+    assert!(!text.contains("传输策略  未知"), "{text}");
 
     let server = control.serve(vec![
         line(&status(5_000, "file")),
@@ -426,27 +426,29 @@ fn show_summarizes_observations_without_inventing_routes() {
     assert!(result.status.success());
     assert_eq!(server.join().unwrap().len(), 2);
     let text = String::from_utf8(result.stdout).unwrap();
-    let mut peers = text.split("\npeer: ").skip(1);
+    let mut peers = text.split("\n对端  ").skip(1);
     let both = peers.next().unwrap();
-    assert!(both.contains("  route: direct\n"), "{text}");
+    assert!(both.contains("  路由  直连\n"), "{text}");
     assert!(
-        both.contains(&format!("  route: relay via {}\n", node(0xc3))),
+        both.contains(&format!("  路由  经中继 {}\n", node(0xc3))),
         "{text}"
     );
-    assert!(peers.next().unwrap().contains("  route: none\n"), "{text}");
+    assert!(peers.next().unwrap().contains("  路由  无\n"), "{text}");
     assert!(
-        peers.next().unwrap().contains("  route: not reported\n"),
+        peers.next().unwrap().contains("  路由  未报告明细\n"),
         "{text}"
     );
-    assert!(text.contains("dht: enabled hints=0 lookup_error=DISCOVERY_LOOKUP_EMPTY announce=enabled announce_error=DHT_PUT_FAILED"));
-    assert!(text.contains("mapping: 192.168.2.5:47818 -> 198.51.100.1:47818 (gateway reported)"));
+    assert!(text.contains(
+        "DHT  已启用 候选=0 查询错误=DISCOVERY_LOOKUP_EMPTY 公告=已启用 公告错误=DHT_PUT_FAILED"
+    ));
+    assert!(text.contains("端口映射  192.168.2.5:47818 -> 198.51.100.1:47818（网关报告）"));
     assert_eq!(
-        text.matches("stun: socket=0 external=198.51.100.1:47818")
+        text.matches("STUN  套接字=0 外部地址=198.51.100.1:47818")
             .count(),
         1
     );
-    assert!(text.contains("stun: socket=1 external=198.51.100.1:47819"));
-    assert!(text.contains("punch: rounds=2 with_proved_tuple=1"));
+    assert!(text.contains("STUN  套接字=1 外部地址=198.51.100.1:47819"));
+    assert!(text.contains("打洞  轮数=2 已验证轮数=1"));
 }
 
 #[test]
@@ -475,20 +477,16 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains(&format!(
-        "peering: {} role=gateway gateway={} handshake=handshaking",
+        "跨网连接  {} 角色=网关 网关={} 握手=握手中",
         node(0x33),
         node(0x22)
     )));
-    assert!(
-        text.contains("    peering DATA: tx_frames=13 tx_bytes=1300 rx_frames=11 rx_bytes=990")
-    );
-    assert!(text.contains("path_wait: pending=1 sent=2 avg_ms=635 max_ms=900 full=4 invalidated=3 send_failed=1 expired=2"));
-    assert!(text.contains("reassembly: expired=2 evicted=3"));
-    assert!(text.contains(
-        "peering IP: tx_packets=10 tx_fragmented_packets=3 rx_packets=9 rx_reassembled_packets=1"
-    ));
-    assert!(text.contains("peering control: sessions_established=4 continuous_rekeys=2 keepalive_sent=18 keepalive_acked=17"));
-    assert!(text.contains("last rejection: PEERING_REVISION_CONFLICT"));
+    assert!(text.contains("    跨网 DATA  发送帧=13 发送字节=1300 接收帧=11 接收字节=990"));
+    assert!(text.contains("路径等待  等待=1 已发送=2 平均等待(ms)=635 最长等待(ms)=900 队列满=4 失效=3 发送失败=1 过期=2"));
+    assert!(text.contains("分片重组  过期=2 淘汰=3"));
+    assert!(text.contains("跨网 IP  发送包=10 分片发送=3 接收包=9 重组接收=1"));
+    assert!(text.contains("跨网控制  已建立会话=4 连续换钥=2 已发保活=18 已确认保活=17"));
+    assert!(text.contains("最近拒绝原因  PEERING_REVISION_CONFLICT"));
     assert_eq!(server.join().unwrap().len(), 2);
 }
 
@@ -513,60 +511,52 @@ fn show_prints_one_block_per_peer_without_secrets() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(text.contains("interface: bee"), "{text}");
+    assert!(text.contains("Bee 成员状态"), "{text}");
     assert!(
-        text.contains("dataplane: role=endpoint requested=auto backend=kernel binding=unconfirmed"),
+        text.contains("数据面  角色=端点 偏好=自动 后端=内核 绑定=未确认"),
         "{text}"
     );
     assert!(
-        text.contains("  mesh: sent_data=7 delivered=8 dropped=0\n  mtu: frames_too_small=2\n"),
+        text.contains("  组网转发  发送数据=7 已交付=8 丢弃=0\n  MTU  帧空间不足=2\n"),
         "{text}"
     );
     // 每个对端一个块：假服务只给了两个 reachable 成员。
-    assert_eq!(text.matches("\npeer: ").count(), 2, "{text}");
-    let direct_block = "peer: work (a1a1a1a1…)\n";
-    let relay_block = "peer: b2b2b2b2b2b2b2b2…\n";
+    assert_eq!(text.matches("\n对端  ").count(), 2, "{text}");
+    let direct_block = "对端  work (a1a1a1a1…)\n";
+    let relay_block = "对端  b2b2b2b2b2b2b2b2…\n";
     assert!(text.contains(direct_block), "{text}");
     assert!(text.contains(relay_block), "{text}");
-    assert!(text.contains("  route: direct\n"), "{text}");
+    assert!(text.contains("  路由  直连\n"), "{text}");
+    assert!(text.contains("  传输策略  direct（无主机白名单"), "{text}");
     assert!(
-        text.contains("  transport policy: direct (no host allowlist"),
+        text.contains(&format!("  路由  经中继 {}\n", node(0xc3))),
+        "{text}"
+    );
+    assert!(text.contains("  配置地址  127.0.0.1:40001\n"), "{text}");
+    assert!(text.contains("  当前端点  127.0.0.1:40001\n"), "{text}");
+    assert!(text.contains("  已安装逐跳密钥  是\n"), "{text}");
+    assert!(
+        text.contains("本地=127.0.0.1:40000 网卡=eth0 远端=127.0.0.1:40001"),
         "{text}"
     );
     assert!(
-        text.contains(&format!("  route: relay via {}\n", node(0xc3))),
+        text.contains("本地=127.0.0.1:40000 远端=127.0.0.1:40002"),
         "{text}"
     );
-    assert!(text.contains("  configured: 127.0.0.1:40001\n"), "{text}");
+    assert!(text.contains(" 12 秒后过期"), "{text}");
     assert!(
-        text.contains("  live endpoints: 127.0.0.1:40001\n"),
-        "{text}"
-    );
-    assert!(text.contains("  hop epoch: yes\n"), "{text}");
-    assert!(
-        text.contains("local=127.0.0.1:40000 dev=eth0 remote=127.0.0.1:40001"),
+        text.contains("  本路径 DATA  发送帧=1 发送字节=100 接收帧=3 接收字节=270"),
         "{text}"
     );
     assert!(
-        text.contains("local=127.0.0.1:40000 remote=127.0.0.1:40002"),
+        text.contains("  本路径 DATA  发送帧=1 发送字节=100 接收帧=0 接收字节=0"),
         "{text}"
     );
-    assert!(text.contains(" expires in 12s"), "{text}");
+    assert!(text.contains("  观测流量  直连\n"), "{text}");
+    assert!(text.contains("  观测流量  中继\n"), "{text}");
+    // 没有探针样本时写未知，绝不给假值。
     assert!(
-        text.contains(
-            "  member DATA (this path): tx_frames=1 tx_bytes=100 rx_frames=3 rx_bytes=270"
-        ),
-        "{text}"
-    );
-    assert!(
-        text.contains("  member DATA (this path): tx_frames=1 tx_bytes=100 rx_frames=0 rx_bytes=0"),
-        "{text}"
-    );
-    assert!(text.contains("  observed: direct\n"), "{text}");
-    assert!(text.contains("  observed: relay\n"), "{text}");
-    // 没有探针样本时写 unknown，绝不给假值。
-    assert!(
-        text.contains("  application probe: rtt_us=unknown loss_ppm=unknown"),
+        text.contains("  应用探测  往返时间(μs)=未知 丢包率(ppm)=未知"),
         "{text}"
     );
     // 输出只有可观测字段，不含票据、cookie 或身份文件路径。
@@ -581,7 +571,7 @@ fn show_prints_one_block_per_peer_without_secrets() {
         let output = show(control.socket());
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
-        assert!(!text.contains(" dev="), "{text}");
+        assert!(!text.contains(" 网卡="), "{text}");
         assert_eq!(server.join().unwrap().len(), 2);
     }
 }
@@ -599,7 +589,7 @@ fn show_omits_mtu_when_counter_is_zero_or_missing() {
         let output = show(control.socket());
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
-        assert!(!text.contains("  mtu: frames_too_small="), "{text}");
+        assert!(!text.contains("  MTU  帧空间不足="), "{text}");
         server.join().unwrap();
     }
 }

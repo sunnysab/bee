@@ -2,25 +2,25 @@
 
 日常查询可由受信的 `bee` 组成员或 root 执行 `bee member status`、`bee member show` 与 `bee member stats --json`。`show` 概览对端、路由与路径流量；`stats` 的 `bee.stats.v1` 记录进程生命周期计数，查询不会清零。统计不可得时退出 5 且输出状态文档与 `statistics_error`。本地计数、监听和已安装路径都不证明业务已送达；按[连通性诊断](member-connectivity.md#诊断顺序)用双端业务往返确认。进程模式、停止与控制错误见[成员配置](member-daemon.md#控制权限与结果)。
 
-`show` 为每条已报告路径分别显示 `route: direct` 或 `route: relay via <节点 ID>`。同一对端可以同时有直连和中继。活动路径计数为零时显示 `route: none`。路径明细最多列出 64 条，对端仍有活动路径但缺少明细时显示 `route: not reported`。在 `bee.stats.v1` 中，`members_detail[].route` 只描述该对端的首条已报告路径。查看全部已报告的下一跳用 `paths[].next_hop`，判断实际发送路径要[比较发送帧增量](member-connectivity.md#诊断顺序)。
+`show` 为每条已报告路径分别显示 `路由  直连` 或 `路由  经中继 <节点 ID>`。同一对端可以同时有直连和中继。活动路径计数为零时显示 `路由  无`。路径明细最多列出 64 条，对端仍有活动路径但缺少明细时显示 `路由  未报告明细`。在 `bee.stats.v1` 中，`members_detail[].route` 只描述该对端的首条已报告路径。查看全部已报告的下一跳用 `paths[].next_hop`，判断实际发送路径要[比较发送帧增量](member-connectivity.md#诊断顺序)。
 
-`show` 在每条成员路径下列出 `member DATA`，在本机负责的跨网映射下单列 `peering DATA`。发送帧以实际发出为准，接收帧以通过 Hop/Label 校验为准；分片逐帧计数，字节含 Bee 帧头。成员路径按路径 ID 计数，回包可以使用不同的路径 ID。跨网计数按映射从进程启动累计；网关间的数据不会记在成员路径下。`bridge.reads`、`bridge.writes` 则按 TUN 收发的内层 IP 包计数。
+`show` 在每条成员路径下列出 `本路径 DATA`，在本机负责的跨网映射下单列 `跨网 DATA`。发送帧以实际发出为准，接收帧以通过 Hop/Label 校验为准；分片逐帧计数，字节含 Bee 帧头。成员路径按路径 ID 计数，回包可以使用不同的路径 ID。跨网计数按映射从进程启动累计；网关间的数据不会记在成员路径下。`bridge.reads`、`bridge.writes` 则按 TUN 收发的内层 IP 包计数。
 
-`bee member show` 的 `peering control` 对应 `bee member status --json` 中的 `peering.mappings[].control`，仅静态网关提供。计数按映射从进程启动累计。`sessions_established` 统计激活的会话，其中双方确认沿用原连接跟踪的换钥计入 `continuous_rekeys`。两项同时增加不代表业务断线。只有前者增加时，需要检查握手和路径变化，并用新连接复核。
+`bee member show` 的 `跨网控制` 对应 `bee member status --json` 中的 `peering.mappings[].control`，仅静态网关提供。计数按映射从进程启动累计。`sessions_established` 统计激活的会话，其中双方确认沿用原连接跟踪的换钥计入 `continuous_rekeys`。两项同时增加不代表业务断线。只有前者增加时，需要检查握手和路径变化，并用新连接复核。
 
 `keepalive_sent` 只统计成功发出的保活请求，`keepalive_acked` 只统计通过认证且与待确认请求匹配的应答。两者的累计差值包含已过期的请求。排查失联时，间隔超过 10 秒观察增量。如果请求持续增加但应答不再增加，检查对端服务、回程路径和映射。仅有 DATA 流量不能延长保活期限。
 
-`bee member show` 的 `peering IP` 按跨网映射统计完整 IP 包。`tx_packets` 只计全部帧都已发出的包，其中拆成多帧的包计入 `tx_fragmented_packets`。部分发送失败时，已发帧仍计入 `peering DATA`。`rx_packets` 统计成功解密并取得完整内容的包，其中完成分片重组的计入 `rx_reassembled_packets`。这些计数位于转发策略判断之前。对应 JSON 位于 `bee member status --json` 的 `peering.mappings[].traffic`。
+`bee member show` 的 `跨网 IP` 按跨网映射统计完整 IP 包。`tx_packets` 只计全部帧都已发出的包，其中拆成多帧的包计入 `tx_fragmented_packets`。部分发送失败时，已发帧仍计入 `跨网 DATA`。`rx_packets` 统计成功解密并取得完整内容的包，其中完成分片重组的计入 `rx_reassembled_packets`。这些计数位于转发策略判断之前。对应 JSON 位于 `bee member status --json` 的 `peering.mappings[].traffic`。
 
 `bee member stats --json` 中的 `mesh.reassembly_expired` 统计到期仍缺片的组数，`mesh.reassembly_evicted` 统计因容量限制被新包替换的组数。两者均为节点级累计值，合并同网和跨网流量，不含会话结束、撤权等主动清理。每个未完成组可能缺少多个分片，不能将组数直接换算成丢包率。
 
-`show` 的 `neighbor probe` 和 `stats --json` 的 `members_detail[].neighbor_probes` 按邻居端点、socket 和传输类型报告已有健康探测。`rtt_us` 是未重传的应用探测 RTT 的 7/8 EWMA，单调时钟以毫秒采样并换算为微秒；`loss_ppm` 是已完成探测周期中的超时比例，重传后收到确认仍算成功。它们不代表 DATA 包丢失率或多跳路径端到端质量；路径级 `paths[].rtt_us` 和 `paths[].loss_ppm` 没有端到端探测样本时保持 `null`。每个邻居最多保留 128 个端点的统计；邻居移除或进程重启后，其统计随之清除。
+`show` 的 `邻居探测` 和 `stats --json` 的 `members_detail[].neighbor_probes` 按邻居端点、socket 和传输类型报告已有健康探测。`rtt_us` 是未重传的应用探测 RTT 的 7/8 EWMA，单调时钟以毫秒采样并换算为微秒；`loss_ppm` 是已完成探测周期中的超时比例，重传后收到确认仍算成功。它们不代表 DATA 包丢失率或多跳路径端到端质量；路径级 `paths[].rtt_us` 和 `paths[].loss_ppm` 没有端到端探测样本时保持 `null`。每个邻居最多保留 128 个端点的统计；邻居移除或进程重启后，其统计随之清除。
 
 ## 数据面回退与恢复
 
 内核模块相关操作仅在自有隔离 QEMU 客体中进行，容器和网络命名空间不能代替客体。先以可读取配置和控制 socket 的账号执行 `bee doctor --only dataplane`，再用 `bee member status --json` 核对 `kernel_relay`、`kernel_endpoint` 和 `kernel_dataplane`；非默认实例须指定对应配置或 socket。字段含义及回退代码见[自动选择数据面](member-daemon.md#自动选择数据面)。
 
-在 `bee member show` 的 `dataplane` 行查看角色、配置偏好和选中的后端。自动回退时，`backend=userspace` 后显示 `fallback` 原因。内核后端只有在节点和内核都确认对应角色已绑定时才显示 `binding=active`，端点还要求内核报告至少一个有效对端。`binding=unconfirmed` 表示尚未确认有效绑定，`binding=unknown` 表示查询失败。`bee doctor --only dataplane` 使用相同的判断并给出处理建议。
+在 `bee member show` 的“数据面”行查看角色、配置偏好和选中的后端。自动回退时，`后端=用户态` 后显示回退原因。内核后端只有在节点和内核都确认对应角色已绑定时才显示 `绑定=已生效`，端点还要求内核报告至少一个有效对端。`绑定=未确认` 表示尚未确认有效绑定，`绑定=未知` 表示查询失败。`bee doctor --only dataplane` 使用相同的判断并给出处理建议。
 
 显式启用内核后端时，启动失败和热更新的能力检查失败会直接报告以下原因。热更新预检失败时原后端仍在运行。若重载返回 `degraded`，请检查 `config.reload_status` 及当前绑定状态。
 
@@ -62,13 +62,13 @@ bee doctor --target fd42::8 --udp 53 --json
 | `bridge.path_wait.pending` 增加，随后 `bridge.path_wait_expired` 增加 | 报文在[首包等待期限](member-connectivity.md#linux-主机模式的首包等待)内未发出。按目标 NodeID 查 `paths[].peer`，其他成员已有会话或路径不代表该目标可达。确认目标路径可用后，由应用重新发起请求。 |
 | 直连失效后，目标只有 `direct=true` 的路径 | 核对中继成员的票据、治理授权、两段邻居连通性和本地路径策略。若配置了仅直连，不能自动改走中继。 |
 | 同一目标同时有直连和中继路径 | 对照两端 `paths[].next_hop` 和各传输的 `tx_frames` 增量，按[中继回退和直连恢复](member-connectivity.md#核实中继回退和直连恢复)判断实际去程与回程。刚恢复的直连可能还在等新的探测应答。 |
-| 换址后 `hop_epoch_installed=true`，但 `validated_tuples=0` | 在 `members_detail` 中按相邻成员的 NodeID 检查。旧密钥仍在，当前 UDP 地址对尚未验证。用 `bee member show` 核对本机绑定地址及该邻居的 `live endpoints`，再检查接口和到对端的路由。没有邻居记录时这两个字段会省略。 |
+| 换址后 `hop_epoch_installed=true`，但 `validated_tuples=0` | 在 `members_detail` 中按相邻成员的 NodeID 检查。旧密钥仍在，当前 UDP 地址对尚未验证。用 `bee member show` 核对本机绑定地址及该邻居的 `当前端点`，再检查接口和到对端的路由。没有邻居记录时这两个字段会省略。 |
 | 两端均已验证相邻地址，但仅一个方向有路径 | 两端分别在 `paths` 中查找指向对方的路径。若经过中继，分别核对各自的 `next_hop`。只有去程路径时，请求可能已送达，回包仍在等待建路。对照两端的 `mesh.delivered` 与 `bridge.path_wait` 判断哪一端还在等待。 |
 | `mesh.drop_reasons.STALE_HOP_EPOCH` 增加 | 检查相邻节点是否重启或反复更换端点。已绑定旧逐跳密钥的待安装路径会在维护时终止。检查随后是否出现新的路径 ID 并实际收发。仅一次旧帧拒绝无法证明当前连接仍有故障。 |
 
 ## 动态跨网故障排查
 
-配置 `dns_endpoint` 的静态和动态映射会在 `bee member show` 显示 `peering dns`，对应 `bee member status --json` 的 `peering.mappings[].dns`。先看 `state`，再单独检查 `handshake` 和 `last_rejection`。解析失败时，已认证的会话仍可能正常收发。
+配置 `dns_endpoint` 的静态和动态映射会在 `bee member show` 显示 `跨网 DNS`，对应 `bee member status --json` 的 `peering.mappings[].dns`。先看 `state`，再单独检查 `handshake` 和 `last_rejection`。解析失败时，已认证的会话仍可能正常收发。
 
 | state | 含义与排查方法 |
 | --- | --- |
@@ -95,12 +95,12 @@ bee doctor --target fd42::8 --udp 53 --json
 
 在发送网关运行 `bee doctor --only connectivity` 和 `bee member show`。也可以用 `bee doctor --target 10.42.0.8 --tcp 443` 只看覆盖目标的跨网映射。按上下文核对 `peering_mtu` 警告，其他映射的故障不一定影响当前连接。
 
-- `budget=unusable` 表示该方向无法发送跨网 DATA。检查 `local_max`、`peer_max` 和 `cap`。Bee 至少需要 1200 字节的 UDP 载荷空间，外层 IP 和 UDP 头另计。例如 IPv4 出口 MTU 为 1200 字节时，通常只剩 1172 字节。核对 `socket` 对应的出口网卡和中间隧道，降低内层 TUN 的 MTU 无法提高外层上限。
-- `state=error` 或 `state=disabled` 且预算仍可用时，节点将重试基础帧探测。检查两端 UDP 收发与丢包。仅看到 `disabled/platform` 或 `disabled/capability` 表示缺少主动探测条件，仍可使用基础预算。
+- `帧预算=不可用` 表示该方向无法发送跨网 DATA。检查本地上限、对端上限和观测上限。Bee 至少需要 1200 字节的 UDP 载荷空间，外层 IP 和 UDP 头另计。例如 IPv4 出口 MTU 为 1200 字节时，通常只剩 1172 字节。核对 `socket` 对应的出口网卡和中间隧道，降低内层 TUN 的 MTU 无法提高外层上限。
+- `状态=error` 或 `状态=disabled` 且预算仍可用时，节点将重试基础帧探测。检查两端 UDP 收发与丢包。仅看到 `disabled/platform` 或 `disabled/capability` 表示缺少主动探测条件，仍可使用基础预算。
 
-若 `remote_mtu_blocked=yes`，请检查对端发送出口。动态直连有代发路径时，任一侧报告帧预算不足即可降低直连优先级。用 `bee doctor --target 10.42.0.8 --tcp 443` 复查优先映射，核对代发路径的每一段都能承载最小帧。
+若 `远端MTU受限=是`，请检查对端发送出口。动态直连有代发路径时，任一侧报告帧预算不足即可降低直连优先级。用 `bee doctor --target 10.42.0.8 --tcp 443` 复查优先映射，核对代发路径的每一段都能承载最小帧。
 
-修复外层链路后，等待节点刷新出口并重新探测。确认 `budget` 至少为 1200，再用同一目标和端口验证双向收发。回程要在另一端单独检查。详见[跨网数据帧与路径 MTU](peering.md#跨网数据帧与路径-mtu)。
+修复外层链路后，等待节点刷新出口并重新探测。确认帧预算至少为 1200，再用同一目标和端口验证双向收发。回程要在另一端单独检查。详见[跨网数据帧与路径 MTU](peering.md#跨网数据帧与路径-mtu)。
 
 ### 代发网关已连接，源成员却没有备用路由
 

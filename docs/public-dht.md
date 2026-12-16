@@ -158,7 +158,7 @@ bee member show
 ping -c 5 "$PEER_MESH_IP"
 ```
 
-查询端应有 `hints_count > 0`，`discovery_candidates_authenticated_total` 增长，`live endpoints` 显示发布端真实外部地址，并建立 `route: direct`。用双向 ping 或实际业务往返确认连通性。`hints_count` 是候选地址数量，不是 DHT 路由表大小。发布端可能只查到自己的公告，过滤后显示 `DISCOVERY_LOOKUP_EMPTY`，应单独核对公告成功计数。
+查询端应有 `hints_count > 0`，`discovery_candidates_authenticated_total` 增长，`当前端点` 显示发布端真实外部地址，并建立 `路由  直连`。用双向 ping 或实际业务往返确认连通性。`hints_count` 是候选地址数量，不是 DHT 路由表大小。发布端可能只查到自己的公告，过滤后显示 `DISCOVERY_LOOKUP_EMPTY`，应单独核对公告成功计数。
 
 公网地址变化时，核对发布端新的 STUN 观测和公告成功计数，再检查查询端是否向新地址完成认证。常规查询间隔为 60 秒，查询和公告本身也需要时间。地址变化重新获准后会提前查询并公告；距离上次尝试不足 5 秒时合并变化。公共 DHT 可能暂时保留旧记录。重启后的进程计数从头开始，新进程也可能读到上一个进程发布的地址。
 

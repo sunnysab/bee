@@ -10,61 +10,60 @@ use std::{io::Write, path::Path};
 impl StatusView {
     fn capability(&self) -> &'static str {
         match (self.native, self.native_closed) {
-            (false, _) => "absent",
-            (true, true) => "closed",
-            (true, false) => "open",
+            (false, _) => "未提供",
+            (true, true) => "关闭",
+            (true, false) => "开启",
         }
     }
 
     /// 文本视图里的一行：策略名与它所隐含的 allowlist 事实分开写。
     fn policy_line(&self) -> &'static str {
         match self.policy {
-            "direct" => "direct (no host allowlist; unicast targets only)",
-            "file" => "file (declared host/endpoint allowlist)",
-            _ => "unknown",
+            "direct" => "direct（无主机白名单，仅限单播）",
+            "file" => "file（按主机和端点白名单）",
+            _ => "未知",
         }
     }
 }
 
-/// 可选的计数：字段缺失就是 0，不从别处推算。
-fn count(value: &Value, key: &str) -> u64 {
-    value.get(key).and_then(Value::as_u64).unwrap_or(0)
+fn count(value: &Value, key: &str) -> String {
+    sample(value.get(key).and_then(Value::as_u64))
 }
 
-/// 没有样本时写 unknown；不拿 0 冒充 RTT 或丢包率。
+/// 没有样本时写未知；不拿 0 冒充 RTT 或丢包率。
 fn sample(value: Option<u64>) -> String {
-    value.map_or_else(|| "unknown".to_string(), |value| value.to_string())
+    value.map_or_else(|| "未知".to_string(), |value| value.to_string())
 }
 
 fn write_mtu_probe(out: &mut impl Write, mtu: &Value) -> Result<()> {
     writeln!(
         out,
-        " confirmed={} cap={} probe={} failures={} valid_for_ms={} event={}",
+        " 已确认={} 观测上限={} 探测={} 失败次数={} 有效期(ms)={} 事件={}",
         sample(mtu["confirmed_frame_bytes"].as_u64()),
         sample(mtu["observed_cap_bytes"].as_u64()),
         sample(mtu["probe_size_bytes"].as_u64()),
         sample(mtu["probe_count"].as_u64()),
         sample(mtu["valid_for_ms"].as_u64()),
-        mtu["last_event"].as_str().unwrap_or("unknown"),
+        mtu["last_event"].as_str().unwrap_or("未知"),
     )?;
     Ok(())
 }
 
 fn yes_no(value: bool) -> &'static str {
-    if value { "yes" } else { "no" }
+    if value { "是" } else { "否" }
 }
 
 /// 过期时间：有 daemon 的单调毫秒就写相对秒，否则照实写绝对刻度。
 fn expiry(expires_at_ms: u64, monotonic: Option<u64>) -> String {
     let Some(now) = monotonic else {
-        return format!("expires at {expires_at_ms}ms");
+        return format!("过期时刻 {expires_at_ms} ms（单调时钟）");
     };
     let remaining = i128::from(expires_at_ms) - i128::from(now);
     let seconds = remaining / 1000;
     if remaining >= 0 {
-        format!("expires in {seconds}s")
+        format!("{seconds} 秒后过期")
     } else {
-        format!("expired {}s ago", -seconds)
+        format!("已过期 {} 秒", -seconds)
     }
 }
 
@@ -72,29 +71,29 @@ fn show_connectivity(status: &Value, out: &mut impl Write) -> Result<()> {
     let Some(connectivity) = status.get("connectivity").filter(|v| v.is_object()) else {
         return Ok(());
     };
-    writeln!(out, "  connectivity:")?;
+    writeln!(out, "  连通性")?;
     let dht = &connectivity["dht"];
     if let Some(enabled) = dht["enabled"].as_bool() {
         let state = if dht["feature_available"].as_bool() == Some(false) {
-            "unavailable"
+            "不可用"
         } else if enabled {
-            "enabled"
+            "已启用"
         } else {
-            "disabled"
+            "已禁用"
         };
-        write!(out, "    dht: {state}")?;
+        write!(out, "    DHT  {state}")?;
         if enabled {
             if let Some(hints) = dht["hints_count"].as_u64() {
-                write!(out, " hints={hints}")?;
+                write!(out, " 候选={hints}")?;
             }
             if let Some(error) = dht["last_error"].as_str() {
-                write!(out, " lookup_error={error}")?;
+                write!(out, " 查询错误={error}")?;
             }
             if dht["announce_enabled"].as_bool() == Some(true) {
-                write!(out, " announce=enabled")?;
+                write!(out, " 公告=已启用")?;
             }
             if let Some(error) = dht["last_announce_error"].as_str() {
-                write!(out, " announce_error={error}")?;
+                write!(out, " 公告错误={error}")?;
             }
         }
         writeln!(out)?;
@@ -102,9 +101,9 @@ fn show_connectivity(status: &Value, out: &mut impl Write) -> Result<()> {
     if let Some(mapping) = connectivity.get("mapping") {
         match (mapping["local"].as_str(), mapping["external"].as_str()) {
             (Some(local), Some(external)) => {
-                writeln!(out, "    mapping: {local} -> {external} (gateway reported)")?;
+                writeln!(out, "    端口映射  {local} -> {external}（网关报告）")?;
             }
-            _ => writeln!(out, "    mapping: no active observation")?,
+            _ => writeln!(out, "    端口映射  暂无有效观测")?,
         }
     }
     if let Some(stun) = connectivity["stun"].as_array() {
@@ -117,10 +116,10 @@ fn show_connectivity(status: &Value, out: &mut impl Write) -> Result<()> {
             }
         }
         if endpoints.is_empty() {
-            writeln!(out, "    stun: no active observations")?;
+            writeln!(out, "    STUN  暂无有效观测")?;
         } else {
             for (socket, endpoint) in endpoints {
-                writeln!(out, "    stun: socket={socket} external={endpoint}")?;
+                writeln!(out, "    STUN  套接字={socket} 外部地址={endpoint}")?;
             }
         }
     }
@@ -135,11 +134,7 @@ fn show_connectivity(status: &Value, out: &mut impl Write) -> Result<()> {
                 })
             })
             .count();
-        writeln!(
-            out,
-            "    punch: rounds={} with_proved_tuple={proved}",
-            punch.len()
-        )?;
+        writeln!(out, "    打洞  轮数={} 已验证轮数={proved}", punch.len())?;
     }
     Ok(())
 }
@@ -147,26 +142,56 @@ fn show_connectivity(status: &Value, out: &mut impl Write) -> Result<()> {
 fn show_dataplane(status: &Value, out: &mut impl Write) -> Result<()> {
     let Some(view) = dataplane(status) else {
         if status.get("kernel_endpoint").is_some() || status.get("kernel_relay").is_some() {
-            writeln!(out, "  dataplane: unknown")?;
+            writeln!(out, "  数据面  未知")?;
         }
         return Ok(());
     };
-    write!(out, "  dataplane: role={}", view.role)?;
+    let role = match view.role {
+        "endpoint" => "端点",
+        "relay" => "中继",
+        _ => "成员",
+    };
+    write!(out, "  数据面  角色={role}")?;
     if let Some(requested) = view.requested {
-        write!(out, " requested={requested}")?;
+        let requested = match requested {
+            "auto" => "自动",
+            "kernel" => "内核",
+            "userspace" => "用户态",
+            other => other,
+        };
+        write!(out, " 偏好={requested}")?;
     }
     match view.backend {
-        Backend::Userspace => writeln!(out, " backend=userspace")?,
-        Backend::Fallback(code) => writeln!(out, " backend=userspace fallback={code}")?,
-        Backend::Pending => writeln!(out, " backend=kernel binding=unconfirmed")?,
-        Backend::Unavailable(error) => {
-            writeln!(out, " backend=kernel binding=unknown error={error}")?
-        }
-        Backend::Endpoint(n) => {
-            writeln!(out, " backend=kernel binding=active active_endpoints={n}")?
-        }
-        Backend::Relay => writeln!(out, " backend=kernel binding=active")?,
+        Backend::Userspace => writeln!(out, " 后端=用户态")?,
+        Backend::Fallback(code) => writeln!(out, " 后端=用户态 回退原因={code}")?,
+        Backend::Pending => writeln!(out, " 后端=内核 绑定=未确认")?,
+        Backend::Unavailable(error) => writeln!(out, " 后端=内核 绑定=未知 错误={error}")?,
+        Backend::Endpoint(n) => writeln!(out, " 后端=内核 绑定=已生效 有效端点={n}")?,
+        Backend::Relay => writeln!(out, " 后端=内核 绑定=已生效")?,
     }
+    Ok(())
+}
+
+fn show_summary(view: &StatusView, out: &mut impl Write) -> Result<()> {
+    let direct = view.direct_paths();
+    writeln!(out, "  成员数  {}", view.members)?;
+    writeln!(
+        out,
+        "  已报告路径  {} 条（直连 {direct}，中继 {}）",
+        view.paths.len(),
+        view.paths.len() - direct,
+    )?;
+    // status 最多报告 64 条路径；被截断时明说，免得读成只有这些。
+    if view.paths_total > view.paths.len() as u64 {
+        writeln!(
+            out,
+            "  路径明细  仅显示 {} 条，共 {} 条",
+            view.paths.len(),
+            view.paths_total
+        )?;
+    }
+    writeln!(out, "  原生传输  {}", view.capability())?;
+    writeln!(out, "  传输策略  {}", view.policy_line())?;
     Ok(())
 }
 
@@ -178,29 +203,13 @@ pub(super) fn show(
     out: &mut impl Write,
 ) -> Result<()> {
     const BAD: &str = "SHOW_BAD_STATUS";
-    let direct = view.direct_paths();
-    writeln!(out, "interface: bee")?;
-    writeln!(out, "  control socket: {}", socket.display())?;
-    writeln!(out, "  members: {}", view.members)?;
+    writeln!(out, "Bee 成员状态")?;
+    writeln!(out, "  控制入口  {}", socket.display())?;
+    show_summary(view, out)?;
     show_dataplane(status, out)?;
     writeln!(
         out,
-        "  routes: {} (direct {direct}, relay {})",
-        view.paths.len(),
-        view.paths.len() - direct,
-    )?;
-    // status 最多报告 64 条路径；被截断时明说，免得读成只有这些。
-    if view.paths_total > view.paths.len() as u64 {
-        writeln!(
-            out,
-            "  paths reported: {} of {}",
-            view.paths.len(),
-            view.paths_total
-        )?;
-    }
-    writeln!(
-        out,
-        "  bridge: reads={} writes={} dropped={} sent={} queued={}",
+        "  网桥  读取={} 写入={} 丢弃={} 已发送={} 排队={}",
         count(&view.bridge, "reads"),
         count(&view.bridge, "writes"),
         count(&view.bridge, "dropped"),
@@ -209,7 +218,7 @@ pub(super) fn show(
     )?;
     writeln!(
         out,
-        "  mesh: sent_data={} delivered={} dropped={}",
+        "  组网转发  发送数据={} 已交付={} 丢弃={}",
         count(&view.mesh, "sent_data"),
         count(&view.mesh, "delivered"),
         count(&view.mesh, "dropped"),
@@ -217,12 +226,12 @@ pub(super) fn show(
     if view.mesh.get("reassembly_expired").is_some() {
         writeln!(
             out,
-            "  reassembly: expired={} evicted={}",
+            "  分片重组  过期={} 淘汰={}",
             number(&view.mesh, "reassembly_expired", BAD)?,
             number(&view.mesh, "reassembly_evicted", BAD)?,
         )?;
     }
-    for name in ["path_wait", "aggregate_queue"] {
+    for (name, title) in [("path_wait", "路径等待"), ("aggregate_queue", "聚合队列")] {
         let Some(queue) = view.bridge.get(name) else {
             continue;
         };
@@ -230,7 +239,7 @@ pub(super) fn show(
         let total = number(queue, "total_wait_ms", BAD)?;
         write!(
             out,
-            "  {name}: pending={} sent={sent} avg_ms={} max_ms={} full={} invalidated={} send_failed={}",
+            "  {title}  等待={} 已发送={sent} 平均等待(ms)={} 最长等待(ms)={} 队列满={} 失效={} 发送失败={}",
             number(queue, "pending", BAD)?,
             sample(total.checked_div(sent)),
             number(queue, "max_wait_ms", BAD)?,
@@ -241,18 +250,18 @@ pub(super) fn show(
         if name == "path_wait" {
             write!(
                 out,
-                " expired={}",
+                " 过期={}",
                 number(&view.bridge, "path_wait_expired", BAD)?
             )?;
         }
         writeln!(out)?;
     }
-    let frames_too_small = count(&view.mesh["drop_reasons"], "MTU_TOO_SMALL");
-    if frames_too_small > 0 {
-        writeln!(out, "  mtu: frames_too_small={frames_too_small}")?;
+    if let Some(frames_too_small) = view.mesh["drop_reasons"]["MTU_TOO_SMALL"]
+        .as_u64()
+        .filter(|n| *n > 0)
+    {
+        writeln!(out, "  MTU  帧空间不足={frames_too_small}")?;
     }
-    writeln!(out, "  native capability: {}", view.capability())?;
-    writeln!(out, "  transport policy: {}", view.policy_line())?;
     show_connectivity(status, out)?;
     show_peering(status, out)?;
     for peer in &view.peers {
@@ -267,16 +276,25 @@ fn show_peering(status: &Value, out: &mut impl Write) -> Result<()> {
         for mapping in mappings {
             let context = text(mapping, "context", BAD)?;
             let gateway = text(mapping, "local_gateway", BAD)?;
-            let role = text(mapping, "role", BAD)?;
-            let handshake = text(mapping, "handshake", BAD)?;
+            let role = match text(mapping, "role", BAD)? {
+                "gateway" => "网关",
+                "member" => "成员",
+                other => other,
+            };
+            let handshake = match text(mapping, "handshake", BAD)? {
+                "handshaking" => "握手中",
+                "established" => "已建立",
+                "idle" => "空闲",
+                other => other,
+            };
             writeln!(
                 out,
-                "  peering: {context} role={role} gateway={gateway} handshake={handshake}"
+                "  跨网连接  {context} 角色={role} 网关={gateway} 握手={handshake}"
             )?;
             if let Some(keepalive) = mapping.get("keepalive") {
                 writeln!(
                     out,
-                    "    peering keepalive: interval_ms={} pending={} deprioritized={} local_mtu_blocked={} remote_mtu_blocked={}",
+                    "    跨网保活  间隔(ms)={} 等待={} 已降级={} 本地MTU受限={} 远端MTU受限={}",
                     number(keepalive, "interval_ms", BAD)?,
                     number(keepalive, "pending", BAD)?,
                     yes_no(flag(keepalive, "deprioritized", BAD)?),
@@ -286,9 +304,9 @@ fn show_peering(status: &Value, out: &mut impl Write) -> Result<()> {
             }
             if let Some(dns) = mapping.get("dns") {
                 let state = text(dns, "state", BAD)?;
-                write!(out, "    peering dns: state={state}")?;
+                write!(out, "    跨网 DNS  状态={state}")?;
                 if state == "ready" {
-                    write!(out, " candidates={}", number(dns, "candidates", BAD)?)?;
+                    write!(out, " 候选={}", number(dns, "candidates", BAD)?)?;
                 }
                 writeln!(out)?;
             }
@@ -296,7 +314,7 @@ fn show_peering(status: &Value, out: &mut impl Write) -> Result<()> {
                 let auto = flag(declaration, "auto_renew", BAD)?;
                 write!(
                     out,
-                    "    peering declaration: phase={} auto_renew={} local_expires={} remote_expires={}",
+                    "    跨网声明  阶段={} 自动续期={} 本地过期时间={} 远端过期时间={}",
                     text(declaration, "phase", BAD)?,
                     yes_no(auto),
                     number(declaration, "local_expires", BAD)?,
@@ -305,7 +323,7 @@ fn show_peering(status: &Value, out: &mut impl Write) -> Result<()> {
                 if auto {
                     write!(
                         out,
-                        " local_declaration_expires={}",
+                        " 本地声明过期时间={}",
                         number(declaration, "local_declaration_expires", BAD)?
                     )?;
                 }
@@ -314,7 +332,7 @@ fn show_peering(status: &Value, out: &mut impl Write) -> Result<()> {
             if let Some(transit) = mapping.get("transit") {
                 writeln!(
                     out,
-                    "    peering transit: configured={} earliest_expires={} expired={} withdrawn={} root_revoked={} pending_ack={}",
+                    "    跨网过境  已配置={} 最早过期时间={} 过期={} 已撤回={} 根已撤销={} 待确认={}",
                     number(transit, "configured", BAD)?,
                     number(transit, "earliest_expires", BAD)?,
                     number(transit, "expired", BAD)?,
@@ -326,7 +344,7 @@ fn show_peering(status: &Value, out: &mut impl Write) -> Result<()> {
             if let Some(control) = mapping.get("control") {
                 writeln!(
                     out,
-                    "    peering control: sessions_established={} continuous_rekeys={} keepalive_sent={} keepalive_acked={}",
+                    "    跨网控制  已建立会话={} 连续换钥={} 已发保活={} 已确认保活={}",
                     number(control, "sessions_established", BAD)?,
                     number(control, "continuous_rekeys", BAD)?,
                     number(control, "keepalive_sent", BAD)?,
@@ -336,7 +354,7 @@ fn show_peering(status: &Value, out: &mut impl Write) -> Result<()> {
             if let Some(traffic) = mapping.get("traffic").filter(|value| !value.is_null()) {
                 writeln!(
                     out,
-                    "    peering DATA: tx_frames={} tx_bytes={} rx_frames={} rx_bytes={}",
+                    "    跨网 DATA  发送帧={} 发送字节={} 接收帧={} 接收字节={}",
                     number(traffic, "tx_frames", BAD)?,
                     number(traffic, "tx_bytes", BAD)?,
                     number(traffic, "rx_frames", BAD)?,
@@ -345,7 +363,7 @@ fn show_peering(status: &Value, out: &mut impl Write) -> Result<()> {
                 if traffic.get("tx_packets").is_some() {
                     writeln!(
                         out,
-                        "    peering IP: tx_packets={} tx_fragmented_packets={} rx_packets={} rx_reassembled_packets={}",
+                        "    跨网 IP  发送包={} 分片发送={} 接收包={} 重组接收={}",
                         number(traffic, "tx_packets", BAD)?,
                         number(traffic, "tx_fragmented_packets", BAD)?,
                         number(traffic, "rx_packets", BAD)?,
@@ -356,20 +374,20 @@ fn show_peering(status: &Value, out: &mut impl Write) -> Result<()> {
             if let Some(mtu) = mapping.get("pmtu").filter(|value| value.is_object()) {
                 write!(
                     out,
-                    "    peering pmtu: {} socket={} state={} budget={} local_max={} peer_max={}",
+                    "    跨网 PMTU  {} 套接字={} 状态={} 帧预算={} 本地上限={} 对端上限={}",
                     text(mtu, "family", BAD)?,
                     sample(mtu["socket"].as_u64()),
                     text(mtu, "state", BAD)?,
                     mtu["frame_budget"]
                         .as_u64()
-                        .map_or_else(|| "unusable".into(), |n| n.to_string()),
+                        .map_or_else(|| "不可用".into(), |n| n.to_string()),
                     number(mtu, "local_max_bytes", BAD)?,
                     number(mtu, "peer_max_bytes", BAD)?,
                 )?;
                 write_mtu_probe(out, mtu)?;
             }
             if let Some(reason) = mapping["last_rejection"].as_str() {
-                writeln!(out, "    last rejection: {reason}")?;
+                writeln!(out, "    最近拒绝原因  {reason}")?;
             }
         }
     }
@@ -391,28 +409,28 @@ fn show_peer(
             .unwrap_or_else(|| node.clone())
     };
     if let Some(name) = &peer.name {
-        writeln!(out, "peer: {} ({})", name, short(8))?;
+        writeln!(out, "对端  {} ({})", name.escape_debug(), short(8))?;
     } else {
-        writeln!(out, "peer: {}", short(16))?;
+        writeln!(out, "对端  {}", short(16))?;
     }
     // 邻居事实只对真邻居存在；不是邻居就不写这些行，免得被读成"没有 hop epoch"。
     if let Some(neighbor) = view.neighbors.get(&peer.node) {
         if !neighbor.configured.is_empty() {
-            writeln!(out, "  configured: {}", neighbor.configured.join(", "))?;
+            writeln!(out, "  配置地址  {}", neighbor.configured.join(", "))?;
         }
         if !neighbor.live.is_empty() {
-            writeln!(out, "  live endpoints: {}", neighbor.live.join(", "))?;
+            writeln!(out, "  当前端点  {}", neighbor.live.join(", "))?;
         }
-        writeln!(out, "  hop epoch: {}", yes_no(neighbor.hop_epoch))?;
-        writeln!(out, "  validated tuples: {}", neighbor.validated_tuples)?;
+        writeln!(out, "  已安装逐跳密钥  {}", yes_no(neighbor.hop_epoch))?;
+        writeln!(out, "  已验证地址对  {}", neighbor.validated_tuples)?;
         for pmtu in &neighbor.pmtu {
             write!(
                 out,
-                "  pmtu: {} {} socket={} state={}",
+                "  PMTU  {} {} 套接字={} 状态={}",
                 pmtu["family"].as_str().unwrap_or("?"),
                 pmtu["address"].as_str().unwrap_or("?"),
                 sample(pmtu["socket"].as_u64()),
-                pmtu["state"].as_str().unwrap_or("unknown"),
+                pmtu["state"].as_str().unwrap_or("未知"),
             )?;
             write_mtu_probe(out, pmtu)?;
         }
@@ -420,7 +438,7 @@ fn show_peer(
             let metrics = &probe["metrics"];
             writeln!(
                 out,
-                "  neighbor probe: {} {} socket={} rtt_us={} loss_ppm={} probe={}/{}",
+                "  邻居探测  {} {} 套接字={} 往返时间(μs)={} 丢包率(ppm)={} 发出={} 收到={}",
                 probe["transport"].as_str().unwrap_or("?"),
                 probe["address"].as_str().unwrap_or("?"),
                 sample(probe["socket"].as_u64()),
@@ -432,7 +450,7 @@ fn show_peer(
         }
     }
     if let Some(active) = peer.active_paths {
-        writeln!(out, "  active paths: {active}")?;
+        writeln!(out, "  活动路径  {active}")?;
     }
     let mut paths = view
         .paths
@@ -441,28 +459,28 @@ fn show_peer(
         .peekable();
     if paths.peek().is_none() {
         if peer.active_paths.is_some_and(|n| n > 0) {
-            writeln!(out, "  route: not reported")?;
+            writeln!(out, "  路由  未报告明细")?;
         } else {
-            writeln!(out, "  route: none")?;
+            writeln!(out, "  路由  无")?;
         }
     }
     for path in paths {
         if path.direct() {
-            writeln!(out, "  route: direct")?;
+            writeln!(out, "  路由  直连")?;
         } else {
-            writeln!(out, "  route: relay via {}", path.next_hop)?;
+            writeln!(out, "  路由  经中继 {}", path.next_hop)?;
         }
         write!(
             out,
-            "  path: {} kind={} local={}",
+            "  路径  {} 类型={} 本地={}",
             path.path, path.kind, path.local,
         )?;
         if let Some(dev) = &path.dev {
-            write!(out, " dev={dev}")?;
+            write!(out, " 网卡={dev}")?;
         }
         writeln!(
             out,
-            " remote={} {}",
+            " 远端={} {}",
             path.remote,
             expiry(path.expires_at_ms, monotonic),
         )?;
@@ -481,17 +499,25 @@ fn show_peer(
             .sum();
         writeln!(
             out,
-            "  member DATA (this path): tx_frames={} tx_bytes={} rx_frames={} rx_bytes={}",
+            "  本路径 DATA  发送帧={} 发送字节={} 接收帧={} 接收字节={}",
             tx_frames, tx_bytes, metrics.rx_frames, metrics.rx_bytes,
         )?;
         writeln!(
             out,
-            "  application probe: rtt_us={} loss_ppm={}",
+            "  应用探测  往返时间(μs)={} 丢包率(ppm)={}",
             sample(metrics.rtt_us),
             sample(metrics.loss_ppm),
         )?;
         if !metrics.silent() {
-            writeln!(out, "  observed: {}", metrics.observed())?;
+            writeln!(
+                out,
+                "  观测流量  {}",
+                if metrics.via_relay {
+                    "中继"
+                } else {
+                    "直连"
+                }
+            )?;
         }
     }
     Ok(())
@@ -503,46 +529,37 @@ pub(super) fn stats(
     snapshot: &Snapshot<'_>,
     out: &mut impl Write,
 ) -> Result<()> {
-    let direct = view.direct_paths();
-    writeln!(out, "interface: bee")?;
-    writeln!(out, "  control socket: {}", socket.display())?;
-    writeln!(out, "  schema: {SCHEMA}")?;
-    writeln!(out, "  scope: process_lifetime (reset on process_restart)")?;
+    writeln!(out, "Bee 运行统计")?;
+    writeln!(out, "  控制入口  {}", socket.display())?;
+    writeln!(out, "  数据格式  {SCHEMA}")?;
+    writeln!(out, "  统计范围  当前进程（重启后清零）")?;
     match snapshot {
         Snapshot::Ready(statistics) => {
-            writeln!(out, "  event_time: {}", statistics.event_time)?;
-            writeln!(out, "  monotonic_ms: {}", statistics.monotonic_ms)?;
+            writeln!(out, "  事件时间  {}", statistics.event_time)?;
+            writeln!(out, "  单调时钟  {} ms", statistics.monotonic_ms)?;
         }
         Snapshot::Unavailable(reason) => {
-            writeln!(out, "  statistics: unavailable ({reason})")?;
+            writeln!(out, "  统计快照不可用（{}）", reason.escape_debug())?;
         }
     }
-    writeln!(out, "  members: {}", view.members)?;
-    writeln!(
-        out,
-        "  routes: {} (direct {direct}, relay {})",
-        view.paths.len(),
-        view.paths.len() - direct,
-    )?;
-    writeln!(out, "  native capability: {}", view.capability())?;
-    writeln!(out, "  transport policy: {}", view.policy_line())?;
+    show_summary(view, out)?;
     if let Some(sockets) = view.mesh.get("udp_sockets") {
         const BAD: &str = "STATS_BAD_STATUS";
         for socket in sockets.as_array().ok_or_else(|| invalid(BAD))? {
             write!(
                 out,
-                "  udp socket={} local={} cookie={} scope=socket_lifetime",
+                "  UDP 套接字={} 本地={} cookie={} 统计范围=套接字存续期",
                 number(socket, "socket", BAD)?,
-                socket["local"].as_str().unwrap_or("unknown"),
-                socket["cookie"].as_str().unwrap_or("unknown")
+                socket["local"].as_str().unwrap_or("未知"),
+                socket["cookie"].as_str().unwrap_or("未知")
             )?;
             let receive = &socket["receive"];
             if receive.is_null() {
-                writeln!(out, " receive=unavailable")?;
+                writeln!(out, " 接收统计不可用")?;
             } else {
                 writeln!(
                     out,
-                    " memory_bytes={} buffer_bytes={} socket_drops={}",
+                    " 占用字节={} 缓冲区字节={} 套接字丢包={}",
                     number(receive, "memory_bytes", BAD)?,
                     number(receive, "buffer_bytes", BAD)?,
                     number(receive, "drops", BAD)?
@@ -554,23 +571,23 @@ pub(super) fn stats(
         return Ok(());
     };
     for (title, values) in [
-        ("counters", &statistics.counters),
-        ("gauges", &statistics.gauges),
-        ("drops", &statistics.drops),
+        ("累计计数", &statistics.counters),
+        ("当前值", &statistics.gauges),
+        ("丢弃原因", &statistics.drops),
     ] {
         if values.is_empty() {
             continue;
         }
-        writeln!(out, "  {title}:")?;
+        writeln!(out, "  {title}")?;
         for (name, value) in values {
-            writeln!(out, "    {name}: {value}")?;
+            writeln!(out, "    {name}  {value}")?;
         }
     }
-    writeln!(out, "  transports:")?;
+    writeln!(out, "  各传输方式")?;
     for (name, counters) in TRANSPORTS.iter().zip(&statistics.transports) {
         writeln!(
             out,
-            "    {name} tx_frames={} tx_bytes={} rx_frames={} rx_bytes={}",
+            "    {name} 发送帧={} 发送字节={} 接收帧={} 接收字节={}",
             counters.tx_frames, counters.tx_bytes, counters.rx_frames, counters.rx_bytes,
         )?;
     }

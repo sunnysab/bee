@@ -12,7 +12,7 @@
 
 本机 TUN 发往同网成员或已选定跨网网关的普通流量，以及跨网网关向本网目标成员转交的报文，在成员会话或路径尚未就绪时最多等待 5 秒。所有目标合计最多暂存 32 个包、32 KiB，超限丢弃新包。出队前还要确认当前路径有可用出口。发送前重新核对成员权限、源和目标地址、路由及会话。已绑定的会话更换、路由版本变化或宿主路由失效都会丢弃相关待发包。进入发送流程后不会自动重发。来自跨网会话的报文保留原始来源和会话代次，出队时重新执行网关授权和防火墙检查，发送成功后才登记连接。聚合调度、普通子网转发和网关间握手不使用这个队列。
 
-Linux 上用 `bee member show` 查看 `path_wait`（等待建路）和 `aggregate_queue`（聚合调度）。`pending` 是当前包数，`sent` 是入队后成功发送的包数。`avg_ms` 和 `max_ms` 只计算成功发送的包，从首次入队计时，重复等待不会重置时间。`full` 表示入队容量不足，`invalidated` 表示发送前条件失效或队列被清空，`send_failed` 表示出队后复核或发送失败。`path_wait` 另列等待到期的 `expired`。查看 `bee member stats --json` 的 `bridge` 对象可获取各队列累计等待时间 `total_wait_ms` 和建路超时次数 `path_wait_expired`。
+Linux 上用 `bee member show` 查看“路径等待”和“聚合队列”。“等待”是当前排队包数，平均和最长等待时间只统计成功发送的包，从首次入队计时。队列满表示入队容量不足，失效表示发送前条件变化或队列被清空，发送失败表示出队后复核或发送失败。路径等待还会列出过期包数。脚本可读取 `bee member stats --json` 的 `bridge.path_wait` 和 `bridge.aggregate_queue`。累计等待时间为 `total_wait_ms`，建路超时次数为 `bridge.path_wait_expired`。
 
 接收端尚无可用业务地址且本机地址正在做冲突检查时，会暂缓响应以自己为终点的路径请求。主机模式下，本机地址和转发表首次就绪时，会提前安排仍处于退避期的初始建路请求重试。某个对端的首包进入等待队列时，也会提前安排发往该对端的初始建路重试。重试次数和安装期限不变。冷启动时首次响应可能晚于应用的超时。用 `bee member stats --json` 查看 `bridge` 下的排队包数、字节数和历史峰值，这些计数也包含聚合调度队列。
 
@@ -178,6 +178,6 @@ MTU 降级观察只作用于对应邻接、socket 代次和 Hop Epoch；邻接�
 3. 按业务对端 NodeID 查 `scheduler.paths[].peer`。`next_hop == peer` 是该条路径直连，其他值表示首跳走中继；同一对端可以同时有多条路径。`diagnostics.reachable[].active_paths` 和路径明细都只计当前会话中调度器可用且有已验证出口的路径。明细超过 64 条时，按对端查看计数，避免把未列出的路径误判为不可达。`kind` 是这条路径的承载；`topology.links` 只是互认的邻接。`tcp_enqueued_*` 只表示入队。
 4. 用端到端业务往返配合两端路径、流绑定与收发计数确认实际选择。不要把本机 ACK、发送计数、映射成功或 DHT 提示当成交付。测试拓扑及独立验证入口见[集成工具](../scripts/harness/README.md)。
 
-`bee member connectivity --json` 的 `punch[].candidates` 列出该轮已发过探测的组合：`socket` 和 `generation` 标识本地 socket，`address` 是实际探测的远端地址。`bee member show` 的 `with_proved_tuple` 统计其中至少一个组合收到有效签名应答的轮数。通过 Tailscale 的应答也计入。`route: direct` 表示 Bee 的下一跳就是目标成员，即使底层走 Tailscale 也会这样显示。要确认公网路径是否在用，查看对应 peer 的 `live endpoints`，再核对 `path` 的本地和远端地址。
+`bee member connectivity --json` 的 `punch[].candidates` 列出该轮已发过探测的组合：`socket` 和 `generation` 标识本地 socket，`address` 是实际探测的远端地址。`bee member show` 的 `已验证轮数` 统计其中至少一个组合收到有效签名应答的轮数。通过 Tailscale 的应答也计入。`路由  直连` 表示 Bee 的下一跳就是目标成员，即使底层走 Tailscale 也会这样显示。要确认公网路径是否在用，查看对应成员的“当前端点”，再核对“路径” 的本地和远端地址。
 
 停机或启动失败时本机先撤销公告资格与映射观察，再分别等待清理；失败应报告，不承诺后台任务有整体硬期限。协议机制的取舍见 [公共 DHT](adr/public-dht-discovery.md)。
