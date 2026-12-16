@@ -112,6 +112,7 @@ fn status(monotonic: u64, policy: &'static str) -> Value {
                 },
             ],
         },
+        "path_metrics_transport_order": ["udp4", "udp6", "tcp4", "tcp6"],
         "path_metrics": [
             {"path": direct_path, "metrics": metrics(3, false, Some(1_500))},
             {"path": relay_path, "metrics": metrics(2, true, None)},

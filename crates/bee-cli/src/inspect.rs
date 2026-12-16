@@ -221,7 +221,12 @@ impl Metrics {
             rtt_us: value.get("rtt_us").and_then(Value::as_u64),
             loss_ppm: value.get("loss_ppm").and_then(Value::as_u64),
             via_relay: flag(value, "via_relay", code)?,
-            transports: transports_of(array(value, "transports", code)?, "frames", code)?,
+            transports: transports_of(
+                array(value, "transports", code)?,
+                "tx_frames",
+                "rx_frames",
+                code,
+            )?,
         })
     }
 
@@ -242,19 +247,33 @@ impl Metrics {
     }
 }
 
-/// 四个传输槽依次对应 udp4/udp6/tcp4/tcp6；`frames` 是帧字段名的前缀，
-/// 路径指标叫 `tx_frames`，telemetry 叫 `tx_packets`。
-fn transports_of(values: &[Value], frames: &str, code: &'static str) -> Result<[Counters; 4]> {
+/// 控制响应中的数值按位置编码，顺序不一致时不能套用本机标签。
+fn check_transport_order(value: &Value, key: &str, code: &'static str) -> Result<()> {
+    if !array(value, key, code)?
+        .iter()
+        .map(Value::as_str)
+        .eq(TRANSPORTS.map(Some))
+    {
+        return Err(invalid(code));
+    }
+    Ok(())
+}
+
+fn transports_of(
+    values: &[Value],
+    tx_frames: &str,
+    rx_frames: &str,
+    code: &'static str,
+) -> Result<[Counters; 4]> {
     if values.len() != TRANSPORTS.len() {
         return Err(invalid(code));
     }
-    let (tx_frames, rx_frames) = (format!("tx_{frames}"), format!("rx_{frames}"));
     let mut counters = [Counters::ZERO; 4];
     for (slot, value) in counters.iter_mut().zip(values) {
         *slot = Counters {
-            tx_frames: number(value, &tx_frames, code)?,
+            tx_frames: number(value, tx_frames, code)?,
             tx_bytes: number(value, "tx_bytes", code)?,
-            rx_frames: number(value, &rx_frames, code)?,
+            rx_frames: number(value, rx_frames, code)?,
             rx_bytes: number(value, "rx_bytes", code)?,
         };
     }
@@ -308,6 +327,7 @@ impl<'a> StatusView<'a> {
             .iter()
             .map(|path| InstalledPath::parse(path, code))
             .collect::<Result<Vec<_>>>()?;
+        check_transport_order(status, "path_metrics_transport_order", code)?;
         let metrics = array(status, "path_metrics", code)?
             .iter()
             .map(|entry| {
@@ -443,6 +463,7 @@ struct StatisticsView {
 impl StatisticsView {
     fn parse(statistics: &Value, code: &'static str) -> Result<Self> {
         let snapshot = object(statistics, "snapshot", code)?;
+        check_transport_order(statistics, "transport_order", "STATS_SCHEMA_MISMATCH")?;
         Ok(Self {
             event_time: number(snapshot, "event_time", code)?,
             monotonic_ms: number(snapshot, "monotonic_ms", code)?,
@@ -458,7 +479,12 @@ impl StatisticsView {
                 array(snapshot, "drops", code)?,
                 array(statistics, "drop_reasons", code)?,
             )?,
-            transports: transports_of(array(snapshot, "transports", code)?, "packets", code)?,
+            transports: transports_of(
+                array(snapshot, "transports", code)?,
+                "tx_packets",
+                "rx_packets",
+                code,
+            )?,
         })
     }
 }
