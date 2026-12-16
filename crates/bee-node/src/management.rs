@@ -3,7 +3,6 @@ use bee_core::RpcFailure;
 #[cfg(target_os = "linux")]
 pub mod epoch;
 pub(crate) use bee_local_config::ipam_store;
-pub(crate) mod mode;
 #[cfg(target_os = "linux")]
 pub mod peering_grants;
 #[cfg(target_os = "linux")]
@@ -291,7 +290,7 @@ impl Plane {
         let addresses = Arc::new(restored.ok_or(Error::Invalid("IPAM_STATE_REQUIRED"))?);
         #[cfg(target_os = "linux")]
         let grants = peering_grants::PeeringGrantService::open(
-            &mode::normalize(&config)?.state_file,
+            &store::normalize(&config)?.state_file,
             network,
             false,
         )?;
@@ -1282,7 +1281,7 @@ impl Node {
         if self.enrollment.is_none() {
             return Err(Error::Invalid("MANAGEMENT_REQUIRES_ENROLLMENT"));
         }
-        mode::check_config(
+        store::check_config(
             &config,
             &self.enrollment.as_ref().expect("checked").management_config,
         )?;

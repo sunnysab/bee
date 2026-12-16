@@ -12,7 +12,8 @@
 //! a syscall observation or a runtime permit.
 #![cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]
 
-use crate::{Limits, Node, enrollment, journal::Journal, permit::HostPermit};
+use crate::{Limits, Node, enrollment, permit::HostPermit};
+use bee_local_config::journal::Journal;
 use bee_core::{
     Error, Result,
     identity::{Identity, network_id, node_id},

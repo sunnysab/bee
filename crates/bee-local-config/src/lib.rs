@@ -9,6 +9,8 @@ pub mod identity;
 pub mod network_registry;
 #[cfg(any(target_os = "linux", windows))]
 pub mod management_store;
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+pub mod journal;
 #[cfg(any(target_os = "linux", windows))]
 pub mod ipam_store;
 #[cfg(any(target_os = "linux", windows))]

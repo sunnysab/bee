@@ -2,6 +2,7 @@
 //! The memory syscall boundary is not physical I/O or a kernel device-unbind experiment.
 use super::*;
 use crate::native::socket_test::{self, Fault, Io, State};
+use bee_local_config::journal;
 use serde_json::{Value, json};
 use std::{cell::RefCell, os::fd::AsRawFd, rc::Rc, time::Instant};
 

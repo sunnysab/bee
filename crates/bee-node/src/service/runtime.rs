@@ -3051,7 +3051,13 @@ mod tests {
 
         // 二、只有 pristine 序号日志：仍需拒绝，且不补造授权 floor、不预留序号。
         drop(
-            crate::journal::Journal::open_member(&sequence, [7; 6], local.id(), true, &management)
+            bee_local_config::journal::Journal::open_member(
+                &sequence,
+                [7; 6],
+                local.id(),
+                true,
+                &management,
+            )
                 .unwrap(),
         );
         let pristine = std::fs::read(&sequence).unwrap();

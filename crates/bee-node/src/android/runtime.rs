@@ -4,7 +4,8 @@
 
 use bee_core::RpcFailure;
 use super::{config, view};
-use crate::{Limits, Node, journal::Journal};
+use crate::{Limits, Node};
+use bee_local_config::journal::Journal;
 use bee_core::management::GovernanceError;
 use bee_core::{
     EpochId, Error, NetworkId, NodeId, PathId, Result, identity::Trust, membership::Members,

@@ -9,9 +9,10 @@ use super::{
     network::Network,
 };
 use crate::{
-    fs::read_protected as protected, identity, journal::Journal, stream::Framed, tcp::Carrier,
+    fs::read_protected as protected, identity, stream::Framed, tcp::Carrier,
     tun::Tun,
 };
+use bee_local_config::journal::Journal;
 use bee_core::{
     Error, Result,
     control::{ControlSender, Payload},

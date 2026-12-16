@@ -1779,7 +1779,13 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     let journal_next = {
         let management = peer_management(&scratch, "b-sequence")?;
         let mut journal =
-            crate::journal::Journal::open_member(&sequence_b, network, b_id, false, &management)?;
+            bee_local_config::journal::Journal::open_member(
+                &sequence_b,
+                network,
+                b_id,
+                false,
+                &management,
+            )?;
         let reserved = journal.reserve(1)?;
         assert!(
             reserved.start > 1,

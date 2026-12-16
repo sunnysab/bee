@@ -93,8 +93,6 @@ pub use bee_local_config::identity;
 mod install_fault;
 #[cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]
 pub mod joint;
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
-pub mod journal;
 #[cfg(any(target_os = "linux", windows))]
 pub mod management;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]

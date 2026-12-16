@@ -54,6 +54,56 @@ pub struct Config {
     pub initialize: bool,
 }
 
+/// Normalize the governance context bound into a member sequence journal.
+pub fn normalize(config: &Config) -> Result<Config> {
+    if config.governance_public == [0; 32] || config.epoch == 0 {
+        return Err(Error::Invalid("MANAGEMENT_BINDING_INVALID"));
+    }
+    #[cfg(windows)]
+    {
+        // 保留已配置的绝对 DOS 路径。存储后端逐级校验祖先和文件，不接受重解析点。
+        // canonicalize 会先跟随重解析点，并返回 ProtectedDir 不接受的设备路径。
+        if !config.state_file.is_absolute() || config.state_file.file_name().is_none() {
+            return Err(Error::Invalid("MANAGEMENT_BINDING_INVALID"));
+        }
+        Ok(config.clone())
+    }
+    #[cfg(unix)]
+    {
+        let mut normalized = config.clone();
+        normalized.state_file = match std::fs::canonicalize(&config.state_file) {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = config
+                    .state_file
+                    .file_name()
+                    .ok_or(Error::Invalid("MANAGEMENT_BINDING_INVALID"))?;
+                let parent = config
+                    .state_file
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                std::fs::canonicalize(parent)?.join(name)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(normalized)
+    }
+}
+
+/// Reject a configuration that does not bind to the stored governance context.
+pub fn check_config(config: &Config, stored: &Config) -> Result<()> {
+    let config = normalize(config)?;
+    if config.governance_public != stored.governance_public
+        || config.epoch != stored.epoch
+        || config.realm != stored.realm
+        || config.state_file != stored.state_file
+    {
+        return Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"));
+    }
+    Ok(())
+}
+
 /// 从已验证快照初始化新成员的治理与 IPAM 持久存储。调用方只能在本函数成功后再发布包含它的目录。
 pub fn initialize_from_snapshot(
     config: &Config,

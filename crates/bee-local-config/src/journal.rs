@@ -1,4 +1,6 @@
 //! Bounded, locked reservation journal for persistent control/record sequences, never DATA nonces.
+#[cfg(any(target_os = "linux", windows))]
+use crate::management_store::{Config as ManagementConfig, normalize};
 use bee_core::{Error, NetworkId, NodeId, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,7 +11,7 @@ use std::{
 };
 
 #[cfg(windows)]
-use bee_local_config::ProtectedDir;
+use crate::ProtectedDir;
 #[cfg(unix)]
 use std::{
     fs::OpenOptions,
@@ -91,7 +93,7 @@ impl Journal {
 
     /// Opens an existing journal without initializing a missing store.
     #[cfg(any(test, target_os = "linux", target_os = "android"))]
-    pub(crate) fn open_existing(path: &Path, network: NetworkId, owner: NodeId) -> Result<Self> {
+    pub fn open_existing(path: &Path, network: NetworkId, owner: NodeId) -> Result<Self> {
         Self::open_inner(path, network, owner, false, None)
     }
 
@@ -100,12 +102,12 @@ impl Journal {
     /// Android 的成员日志没有可绑定的治理状态。
     #[cfg(any(target_os = "linux", windows))]
     #[cfg_attr(windows, allow(dead_code))]
-    pub(crate) fn open_member(
+    pub fn open_member(
         path: &Path,
         network: NetworkId,
         owner: NodeId,
         allow_create: bool,
-        management: &crate::management::Config,
+        management: &ManagementConfig,
     ) -> Result<Self> {
         Self::open_inner(path, network, owner, allow_create, Some(management))
     }
@@ -115,7 +117,7 @@ impl Journal {
         network: NetworkId,
         owner: NodeId,
         allow_create: bool,
-        #[cfg(any(target_os = "linux", windows))] management: Option<&crate::management::Config>,
+        #[cfg(any(target_os = "linux", windows))] management: Option<&ManagementConfig>,
         #[cfg(not(any(target_os = "linux", windows)))] management: Option<
             &std::convert::Infallible,
         >,
@@ -145,7 +147,7 @@ impl Journal {
         expected.extend_from_slice(&owner);
         #[cfg(any(target_os = "linux", windows))]
         if let Some(config) = management {
-            let config = crate::management::mode::normalize(config)?;
+            let config = normalize(config)?;
             #[cfg(unix)]
             let path = {
                 use std::os::unix::ffi::OsStrExt;
@@ -279,11 +281,11 @@ impl Journal {
         })
     }
     #[cfg(any(test, target_os = "linux", windows))]
-    pub(crate) fn was_created(&self) -> bool {
+    pub fn was_created(&self) -> bool {
         self.created
     }
     #[cfg(any(test, target_os = "linux", windows))]
-    pub(crate) fn is_pristine(&self) -> bool {
+    pub fn is_pristine(&self) -> bool {
         self.generation == 1 && self.next == 1
     }
 
@@ -406,7 +408,7 @@ mod windows_tests {
             .join(format!("bee-member-journal-{nonce:x}"));
         let protected = ProtectedDir::create(&dir).unwrap();
         let path = dir.join("sequence");
-        let config = crate::management::Config {
+        let config = crate::management_store::Config {
             state_file: dir.join("management.state"),
             governance_public: [3; 32],
             epoch: 1,
@@ -631,8 +633,8 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn management(t: &Temp) -> crate::management::Config {
-        crate::management::Config {
+    fn management(t: &Temp) -> crate::management_store::Config {
+        crate::management_store::Config {
             state_file: t.0.path().join("governance.state"),
             governance_public: [3; 32],
             epoch: 7,
@@ -766,8 +768,8 @@ mod epoch_rotation_tests {
         path
     }
 
-    fn config(dir: &Path, epoch: u64) -> crate::management::Config {
-        crate::management::Config {
+    fn config(dir: &Path, epoch: u64) -> crate::management_store::Config {
+        crate::management_store::Config {
             state_file: dir.join("management.state"),
             governance_public: [5; 32],
             epoch,

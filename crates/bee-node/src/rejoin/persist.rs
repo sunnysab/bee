@@ -1,6 +1,7 @@
 use bee_core::RpcFailure;
 use super::Session;
-use crate::{authorization, journal::Journal, management};
+use crate::{authorization, management};
+use bee_local_config::journal::Journal;
 use bee_core::{Error, NetworkId, NodeId, Result};
 use std::{
     ffi::CString,

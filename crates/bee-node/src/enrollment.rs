@@ -2,7 +2,8 @@
 use bee_core::RpcFailure;
 #[cfg(target_os = "linux")]
 use crate::permit::HostPermit;
-use crate::{Limits, Node, journal::Journal};
+use crate::{Limits, Node};
+use bee_local_config::journal::Journal;
 use bee_core::{
     Error, NodeId, Result,
     control::{ControlSender, Envelope, Payload},
@@ -262,7 +263,7 @@ impl Node {
         }
         let network = config.ticket.claims.network;
         config.ticket.verify(network, &config.authorities, wall)?;
-        let management = crate::management::mode::normalize(&config.management)?;
+        let management = crate::management::store::normalize(&config.management)?;
         let allow_create = startup.initialize;
         let mut journal = Journal::open_member(
             &config.sequence_file,

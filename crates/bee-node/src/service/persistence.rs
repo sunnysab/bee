@@ -7,7 +7,7 @@
 //! Tokio channel the worker fills with `blocking_send`.
 use bee_core::RpcFailure;
 use super::store::{Row, Store};
-use crate::journal::Journal;
+use bee_local_config::journal::Journal;
 use bee_core::{Error, Result};
 use std::{
     io,

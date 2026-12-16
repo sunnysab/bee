@@ -11,10 +11,8 @@ use bee_core::{
     management::{self as gov, Action, OpId, OperationClaims, PERMANENT},
     network_config::{Cidr, PacketAclSpec, PacketPorts, PacketProtocol},
 };
-use bee_node::{
-    journal::Journal,
-    management_rpc::{OpDto, PrefixName, PrepareOp, decode, hex, signing_input_base64},
-};
+use bee_local_config::journal::Journal;
+use bee_node::management_rpc::{OpDto, PrefixName, PrepareOp, decode, hex, signing_input_base64};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,

@@ -289,7 +289,7 @@ fn initialize_old_at(f: &Fixture, identity: &Identity, wall: u64) -> Published {
 
     // First construction at the final canonical path, using the same initializers as persist.
     // The signed governance state comes from the independent current root, not an old backup.
-    let _journal = crate::journal::Journal::open_member(
+    let _journal = bee_local_config::journal::Journal::open_member(
         &target.join("member.sequence"),
         f.context.network,
         identity.id(),
@@ -1323,7 +1323,7 @@ fn every_persistence_cutoff_prevents_startup_and_disallows_directory_reuse() {
             if at == "private_write" {
                 assert!(!path.join("identity").exists());
                 assert!(
-                    crate::journal::Journal::open_existing(
+                    bee_local_config::journal::Journal::open_existing(
                         &path.join("member.sequence"),
                         f.context.network,
                         node_id(

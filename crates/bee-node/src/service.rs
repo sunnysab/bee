@@ -30,7 +30,8 @@ pub mod runtime;
 mod store;
 pub mod tcp;
 mod transport;
-use crate::{Bucket, Node, journal::Journal};
+use crate::{Bucket, Node};
+use bee_local_config::journal::Journal;
 use bee_core::{
     Error, NodeId, Result,
     identity::{Identity, node_id},
