@@ -6,7 +6,8 @@ use super::{
     mapping,
     network::{Device, Network},
 };
-use crate::{Node, tun::Tun};
+use crate::Node;
+use bee_platform::tun::{MTU, Tun, create_exclusive_with_mtu};
 use bee_core::{Error, Result};
 use serde_json::{Value, json};
 use std::{
@@ -50,7 +51,7 @@ impl Member {
         #[cfg(not(target_os = "linux"))]
         let host = Host::bind_with_budget(bind, || Ok(budget))?;
         // Guest 通道没有协商 MTU，保持 IPv6 最低值。
-        let file = crate::tun::create_exclusive_with_mtu("bee-guest0", false, crate::tun::MTU)?;
+        let file = create_exclusive_with_mtu("bee-guest0", false, MTU)?;
         let device = Device::current()?;
         let tun = Tun::from_file(file, "bee-guest0", device.index(), false)?;
         Ok(Self {

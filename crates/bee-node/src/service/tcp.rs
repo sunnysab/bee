@@ -434,7 +434,7 @@ impl Inner {
                 // Entering a namespace is a blocking syscall pair, so it runs on the blocking
                 // pool: no runtime worker thread ever changes its own network namespace.
                 let stream = tokio::task::spawn_blocking(move || {
-                    crate::tun::in_owned_namespace(pid, inode, move || {
+                    bee_platform::tun::in_owned_namespace(pid, inode, move || {
                         Ok(TcpStream::connect_timeout(&addr, timeout)?)
                     })
                     .map_err(|error| io::Error::other(error.to_string()))

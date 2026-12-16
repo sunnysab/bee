@@ -363,7 +363,7 @@ fn peering_rejects_unauthorized_shapes_and_sends_time_exceeded() {
 
 #[test]
 fn peering_mtu_requires_member_fragmentation_at_the_default_floor() {
-    assert!(crate::peering::validate_forwarding_mtu(crate::tun::MTU, true).is_ok());
+    assert!(crate::peering::validate_forwarding_mtu(bee_platform::tun::MTU, true).is_ok());
     let mut lab = crate::autonomy::tests::Lab::new(2);
     let gateway = lab.nodes[1].id();
     let local = &mut lab.nodes[0];
@@ -385,7 +385,7 @@ fn ipv6_hop_limit_updates_and_time_exceeded_quotes_the_original() {
     let src: std::net::Ipv6Addr = "fd01::5".parse().unwrap();
     let dst: std::net::Ipv6Addr = "fd02::5".parse().unwrap();
     let router: std::net::Ipv6Addr = "fd02::1".parse().unwrap();
-    let mut packet = vec![0; crate::tun::MTU];
+    let mut packet = vec![0; bee_platform::tun::MTU];
     let len = ((packet.len() - 40) as u16).to_be_bytes();
     packet[0] = 0x60;
     packet[4..6].copy_from_slice(&len);
@@ -402,13 +402,18 @@ fn ipv6_hop_limit_updates_and_time_exceeded_quotes_the_original() {
         &packet,
         router.into(),
         src.into(),
-        crate::tun::MTU,
+        bee_platform::tun::MTU,
     )
     .unwrap();
-    assert_eq!(error.len(), crate::tun::MTU);
+    assert_eq!(error.len(), bee_platform::tun::MTU);
     assert_eq!(error[40..42], [3, 0]);
     let quote =
-        hop::quoted_error(PacketView::parse(&error).unwrap(), &error, crate::tun::MTU).unwrap();
+        hop::quoted_error(
+            PacketView::parse(&error).unwrap(),
+            &error,
+            bee_platform::tun::MTU,
+        )
+        .unwrap();
     assert_eq!(quote, packet);
     packet.resize(1428, 0);
     packet[7] = 64;
@@ -419,7 +424,7 @@ fn ipv6_hop_limit_updates_and_time_exceeded_quotes_the_original() {
         &packet,
         dst.into(),
         src.into(),
-        crate::tun::MTU,
+        bee_platform::tun::MTU,
     )
     .unwrap();
     assert_eq!(feedback[40..42], [2, 0]);
@@ -428,14 +433,19 @@ fn ipv6_hop_limit_updates_and_time_exceeded_quotes_the_original() {
         hop::quoted_error(
             PacketView::parse(&feedback).unwrap(),
             &feedback,
-            crate::tun::MTU
+            bee_platform::tun::MTU
         )
         .unwrap(),
         packet
     );
     error[42] ^= 1;
     assert!(
-        hop::quoted_error(PacketView::parse(&error).unwrap(), &error, crate::tun::MTU).is_none()
+        hop::quoted_error(
+            PacketView::parse(&error).unwrap(),
+            &error,
+            bee_platform::tun::MTU,
+        )
+        .is_none()
     );
 }
 

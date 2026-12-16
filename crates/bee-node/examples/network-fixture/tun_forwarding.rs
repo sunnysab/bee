@@ -4,10 +4,8 @@ use bee_core::{
     Error, Result,
     identity::{Identity, Trust},
 };
-use bee_node::{
-    Node,
-    tun::{Tun, in_owned_namespace},
-};
+use bee_node::Node;
+use bee_platform::tun::{Tun, in_owned_namespace};
 use serde_json::json;
 use std::{
     io::{BufRead, Read, Write},

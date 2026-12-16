@@ -1,6 +1,6 @@
 //! Fixed local TCP mapping in an already verified owned business namespace.
 use super::super::tcp;
-use crate::tun;
+use bee_platform::tun;
 use bee_core::Result;
 use std::{
     net::{SocketAddr, TcpListener},

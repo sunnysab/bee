@@ -3,7 +3,8 @@ use bee_core::RpcFailure;
 mod flow;
 mod forwarding;
 use self::forwarding::{ForwardTo, Forwarding, LocalIngress};
-use crate::{Node, Received, tun::Tun};
+use crate::{Node, Received};
+use bee_platform::tun::Tun;
 use bee_core::{EpochId, Error, NodeId, Result};
 use bee_path::manager::{AggregatePacing, FlowKey};
 #[cfg(not(feature = "fuzzing"))]

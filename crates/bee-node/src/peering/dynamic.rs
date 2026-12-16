@@ -4643,7 +4643,7 @@ mod tests {
 
     impl TcpSide {
         fn new(node: Node) -> Self {
-            let (device, tun) = crate::tun::Tun::test_pair().unwrap();
+            let (device, tun) = bee_platform::tun::Tun::test_pair().unwrap();
             let routes =
                 crate::management::routes::Routes::new(std::process::id(), 1, "test").unwrap();
             Self {

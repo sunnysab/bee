@@ -1,6 +1,6 @@
 //! Per-cap allocation facts and actual Guest-side owned TUN routes, never ordinary membership.
 use super::network::Network;
-use crate::tun;
+use bee_platform::tun;
 use bee_core::{
     identity::{Identity, node_id},
     ipam::{self, Allocation},

@@ -1,7 +1,7 @@
 //! Connects the host route guard policy to this node's live endpoints.
 use crate::Node;
 use bee_core::{Error, Result, routing::CidrPrefix};
-pub(crate) use bee_platform::host::guard::Guard;
+use bee_platform::host::guard::Guard;
 use std::{collections::BTreeSet, net::IpAddr};
 
 impl Node {

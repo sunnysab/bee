@@ -1,6 +1,6 @@
 //! Exact leaf addresses/routes on the dedicated nonpersistent TUN, never host networking.
 use super::super::host::{self, policy::Config};
-use crate::tun;
+use bee_platform::tun;
 use bee_core::{
     Error, Result,
     routing::CidrPrefix,

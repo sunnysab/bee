@@ -8,10 +8,8 @@ use super::{
     mapping,
     network::Network,
 };
-use crate::{
-    fs::read_protected as protected, identity, stream::Framed, tcp::Carrier,
-    tun::Tun,
-};
+use crate::{fs::read_protected as protected, identity, stream::Framed, tcp::Carrier};
+use bee_platform::tun::Tun;
 use bee_local_config::journal::Journal;
 use bee_core::{
     Error, Result,

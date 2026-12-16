@@ -562,7 +562,7 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        crate::tun::in_owned_namespace(pid, inode, || {
+        bee_platform::tun::in_owned_namespace(pid, inode, || {
             const DUMMY: &str = "beemtutest0";
             const TUN: &str = "bee-mtu-test0";
             let interfaces = discover()?;
@@ -589,14 +589,18 @@ mod tests {
             let mtu6 = member_tun_mtu(&interfaces, &binds6, &names, TUN).unwrap();
             assert!(mtu6 < mtu4);
             let file =
-                crate::tun::create_exclusive_with_mtu(TUN, false, mtu4.max(crate::tun::MTU))?;
+                bee_platform::tun::create_exclusive_with_mtu(
+                    TUN,
+                    false,
+                    mtu4.max(bee_platform::tun::MTU),
+                )?;
             let name = CString::new(TUN).unwrap();
             // SAFETY: CString 包含有效且以 NUL 结尾的固定接口名。
             let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
             assert_ne!(index, 0);
-            let mut tun = crate::tun::Tun::from_owned_file(file, TUN, index, false)?;
-            assert_eq!(tun.mtu(), mtu4.max(crate::tun::MTU));
-            let next = mtu6.max(crate::tun::MTU);
+            let mut tun = bee_platform::tun::Tun::from_owned_file(file, TUN, index, false)?;
+            assert_eq!(tun.mtu(), mtu4.max(bee_platform::tun::MTU));
+            let next = mtu6.max(bee_platform::tun::MTU);
             assert!(next < tun.mtu());
             assert_eq!(tun.set_owned_mtu(next)?, next);
             assert_eq!(tun.mtu(), next);

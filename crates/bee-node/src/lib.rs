@@ -141,8 +141,6 @@ mod neighbor_transports;
 mod netif;
 #[cfg(test)]
 mod packet_acl_tests;
-#[cfg(target_os = "linux")]
-pub use bee_platform::platform;
 use neighbor_transports::{NeighborTransports, RebindObservation};
 mod path_policy_runtime;
 pub mod peering;
@@ -181,8 +179,6 @@ pub mod telemetry;
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod test_support;
 pub use bee_local_config::toml_config;
-#[cfg(target_os = "linux")]
-pub mod tun;
 use admission::{Admission, MAX_OUTPUTS};
 pub use admission::{Limits, Rate};
 pub use bee_core::policy::{DirectPolicy, Limits as PolicyLimits, TransportPolicy};

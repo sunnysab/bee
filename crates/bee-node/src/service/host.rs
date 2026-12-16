@@ -2,7 +2,8 @@
 pub(crate) mod guard;
 pub(crate) use bee_platform::host::{TIMEOUT, policy, resource};
 
-use crate::{management::routes::Routes, tun::Tun};
+use crate::management::routes::Routes;
+use bee_platform::tun::Tun;
 use bee_core::Result;
 use std::{
     path::Path,
