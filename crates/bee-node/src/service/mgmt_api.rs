@@ -2514,19 +2514,22 @@ impl Dispatcher {
                     .get("peering_target")
                     .map(|value| value.as_str().ok_or(BAD)?.parse().map_err(|_| BAD))
                     .transpose()?;
-                // Every governance field below reads the published view directly, never
-                // `authorized()`: `node.status` is the one read that must still explain a
-                // frozen plane, and it is reachable from the member socket.
-                Ok(
-                    json!({"node_id":hex(&node.id()),"network_id":hex(&node.trust.network),"alias":node.alias,"ready":true,"peers":super::runtime::peer_status(node),
-                    "resources":node.resources().status(),"kernel_relay":node.kernel_status(crate::dco::Mode::Relay,now),
-                    "kernel_endpoint":node.kernel_status(crate::dco::Mode::Endpoint,now),
-                    "kernel_dataplane":node.kernel_statistics(),
-                    "management_ready":node.management_ready(),"address_forwarding_ready":node.managed_business_ready(),"kernel_route_version":node.kernel_route_version(),"business_materialized":node.kernel_route_version().is_some(),
-                    "management":management_status(node),"peering":super::runtime::peering_status(node,wall,now,target),
-                    "head":node.management_state().map(head_ref),"node_ipv4":node.business_ip(node.id(),false,wall),"node_ipv6":node.business_ip(node.id(),true,wall),
-                    "bind":node.addresses()?,"connectivity_summary":connectivity::status(node,now)}),
-                )
+                let mut status = json!(node.status(wall));
+                let route_version = node.kernel_route_version();
+                status["alias"] = json!(node.alias);
+                status["ready"] = json!(true);
+                status["peers"] = Value::Array(super::runtime::peer_status(node));
+                status["kernel_relay"] = node.kernel_status(crate::dco::Mode::Relay, now);
+                status["kernel_endpoint"] = node.kernel_status(crate::dco::Mode::Endpoint, now);
+                status["kernel_dataplane"] = node.kernel_statistics().unwrap_or(Value::Null);
+                status["kernel_route_version"] = json!(route_version);
+                status["business_materialized"] = json!(route_version.is_some());
+                status["management"] = management_status(node);
+                status["peering"] = super::runtime::peering_status(node, wall, now, target);
+                status["head"] = json!(node.management_state().map(head_ref));
+                status["bind"] = json!(node.addresses()?);
+                status["connectivity_summary"] = connectivity::status(node, now);
+                Ok(status)
             }
             "node.stop" => Err(BAD),
             "node.bench_start" => {

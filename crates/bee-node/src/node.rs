@@ -172,25 +172,6 @@ pub struct Resources {
     pub reassembly_reserved_bytes: usize,
 }
 
-#[cfg(any(target_os = "linux", windows))]
-impl Resources {
-    /// 成员控制接口只公开计数，不返回缓存的包内容。
-    pub(crate) fn status(&self) -> serde_json::Value {
-        serde_json::json!({
-            "handshakes": self.handshakes,
-            "sessions": self.sessions,
-            "hop_epochs": self.hop_epochs,
-            "paths": self.paths,
-            "labels": self.labels,
-            "pending": self.pending,
-            "reassembly_groups": self.reassembly_groups,
-            "reassembly_reserved_bytes": self.reassembly_reserved_bytes,
-            "retained_packet_bytes": self.retained_packet_bytes,
-            "path_metrics": self.path_metrics,
-        })
-    }
-}
-
 pub struct Node {
     #[cfg(target_os = "linux")]
     pub(crate) kernel_endpoints: Vec<kernel_endpoint::Peer>,

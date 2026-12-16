@@ -338,9 +338,12 @@ fn command(
         );
     }
     let status = || {
-        json!({"node":hex(&node.id()),"network":hex(&node.trust.network),"mode":mode.as_str(),"tun":host.map(Host::status),
-        "resources":node.resources().status(),"members":node.member_count(),"neighbors":node.live(now).len(),"management_ready":node.management_ready(),
-        "node_ipv4":node.business_ip(node.id(), false, wall),"node_ipv6":node.business_ip(node.id(), true, wall)})
+        let mut status = json!(node.status(wall));
+        status["mode"] = json!(mode.as_str());
+        status["tun"] = json!(host.map(Host::status));
+        status["members"] = json!(node.member_count());
+        status["neighbors"] = json!(node.live(now).len());
+        status
     };
     if value == json!({"op":"status"}) {
         let mut status = status();

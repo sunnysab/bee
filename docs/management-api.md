@@ -102,7 +102,9 @@ Linux 上，`member status`、`member connectivity`、`member show`、`member st
 
 ### 成员资源用量
 
-Linux 和 Windows 的 `bee member status --json` 与 `node.status` 共用 `resources`。各字段是查询时的非负整数，进程重启后重新统计。
+Linux 和 Windows 的 `bee member status --json` 与 `node.status` 均用 `node_id` 和 `network_id` 标识节点和网络。`node_ipv4`、`node_ipv6` 为已确认的本机业务地址，缺失时为 `null`。`management_ready` 表示治理视图可用，`address_forwarding_ready` 表示地址转发视图就绪。确认应用可达还需检查实际收发。
+
+Rust 客户端的 `Client::status()` 返回 `NodeStatus`。其中的 `resources` 对应 `ResourceUsage`，各字段是查询时的非负整数，进程重启后重新统计。
 
 - `handshakes`、`sessions` 统计握手和会话，包含跨网会话。换钥时新旧两代会分别占用资源。`hop_epochs` 是成员间逐跳密钥代数。
 - `paths`、`labels`、`path_metrics` 分别是路径表、标签表和路径指标的记录数。路径可能尚未就绪或正在退出，不能据此判断业务已恢复。

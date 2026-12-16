@@ -134,6 +134,8 @@ mod local_control;
 pub use local_control::{MAX_INPUT as CONTROL_REQUEST_LIMIT, control, control_admin};
 mod native_io;
 mod node;
+#[cfg(any(target_os = "linux", windows))]
+mod status;
 use native_io::NativeIo;
 /// 引用的记录只服务于 Linux 的 `IP_RECVERR` 错误队列比对；Android 没有错误队列。
 #[cfg(target_os = "linux")]
@@ -144,6 +146,8 @@ use node::{Cached, Pending};
 pub use node::{Node, ReadyTransport, Received, Resources, Stats};
 #[cfg(any(test, feature = "test-harness", target_os = "linux", windows))]
 pub(crate) use node::{address_fields, socket_address};
+#[cfg(any(target_os = "linux", windows))]
+pub use status::{NodeStatus, ResourceUsage};
 #[cfg(test)]
 mod neighbor_tests;
 mod neighbor_transports;

@@ -1,12 +1,8 @@
 //! 每次请求只提交一次。连接断开或结果未知时，由调用方决定如何查询结果。
-use bee_core::{Error, NetworkId, NodeId, UncertainOperation, identity::Identity};
-use bee_node::management_rpc::{Hex, hex};
-use serde::Deserialize;
+use bee_core::{Error, UncertainOperation, identity::Identity};
+use bee_node::{NodeStatus, management_rpc::hex};
 use serde_json::{Value, json};
-use std::{
-    net::{Ipv4Addr, Ipv6Addr},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -50,27 +46,6 @@ impl ClientError {
     }
 }
 
-/// 各平台共有的节点状态。缺少业务地址时返回 None。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NodeStatus {
-    pub node_id: NodeId,
-    pub network_id: NetworkId,
-    pub management_ready: bool,
-    pub ipv4: Option<Ipv4Addr>,
-    pub ipv6: Option<Ipv6Addr>,
-}
-
-#[derive(Deserialize)]
-struct StatusResponse {
-    #[cfg_attr(target_os = "linux", serde(rename = "node_id"))]
-    node: Hex<32>,
-    #[cfg_attr(target_os = "linux", serde(rename = "network_id"))]
-    network: Hex<6>,
-    management_ready: bool,
-    node_ipv4: Option<Ipv4Addr>,
-    node_ipv6: Option<Ipv6Addr>,
-}
-
 /// 本地同步管理客户端。使用成员 socket 或管理 socket，Windows 使用命名管道。
 pub struct Client {
     socket: PathBuf,
@@ -95,15 +70,8 @@ impl Client {
     }
 
     pub fn status(&self) -> Result<NodeStatus, ClientError> {
-        let response: StatusResponse = serde_json::from_value(self.call("node.status", json!({}))?)
-            .map_err(|_| ClientError::InvalidResponse)?;
-        Ok(NodeStatus {
-            node_id: response.node.0,
-            network_id: response.network.0,
-            management_ready: response.management_ready,
-            ipv4: response.node_ipv4,
-            ipv6: response.node_ipv6,
-        })
+        serde_json::from_value(self.call("node.status", json!({}))?)
+            .map_err(|_| ClientError::InvalidResponse)
     }
 
     /// 调用不需要幂等键的管理方法。

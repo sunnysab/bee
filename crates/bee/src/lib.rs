@@ -4,7 +4,9 @@ pub use bee_core::{Error, NetworkId, NodeId, UncertainOperation};
 #[cfg(any(target_os = "linux", windows))]
 mod client;
 #[cfg(any(target_os = "linux", windows))]
-pub use client::{Client, ClientError, NodeStatus};
+pub use bee_node::{NodeStatus, ResourceUsage};
+#[cfg(any(target_os = "linux", windows))]
+pub use client::{Client, ClientError};
 
 #[cfg(any(target_os = "linux", windows))]
 pub mod member;
