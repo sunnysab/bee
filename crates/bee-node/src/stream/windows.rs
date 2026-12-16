@@ -16,14 +16,9 @@ use std::{
     time::Duration,
 };
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("WINDOWS_INTERFACE_QUERY")]
 struct InterfaceUnavailable;
-impl std::fmt::Display for InterfaceUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WINDOWS_INTERFACE_QUERY")
-    }
-}
-impl std::error::Error for InterfaceUnavailable {}
 
 pub(crate) fn is_interface_unavailable(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock

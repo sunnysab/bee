@@ -92,19 +92,17 @@ fn is_fresh(snapshot: &Snapshot, now: Instant) -> bool {
         .is_some_and(|age| age < SNAPSHOT_MAX_AGE)
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum SnapshotPending {
+    #[error("Windows interface snapshot unavailable: AwaitingRefresh")]
     AwaitingRefresh,
+    #[error("Windows interface snapshot unavailable: Empty")]
     Empty,
+    #[error("Windows interface snapshot unavailable: Stale")]
     Stale,
+    #[error("Windows interface snapshot unavailable: Changed")]
     Changed,
 }
-impl std::fmt::Display for SnapshotPending {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Windows interface snapshot unavailable: {self:?}")
-    }
-}
-impl std::error::Error for SnapshotPending {}
 
 pub(crate) fn is_snapshot_unavailable(error: &Error) -> bool {
     matches!(error, Error::Io(error) if error.kind() == io::ErrorKind::WouldBlock
