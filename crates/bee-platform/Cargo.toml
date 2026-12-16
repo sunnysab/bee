@@ -13,14 +13,21 @@ bee-core = { path = "../bee-core" }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-tokio = { version = "1.54.1", default-features = false, features = ["time"] }
+tokio = { version = "1.54.1", default-features = false, features = ["time", "net"] }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt"] }
+windows = { version = "0.62.2", features = ["Wdk_Storage_FileSystem", "Win32_System_IO"] }

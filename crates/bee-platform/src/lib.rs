@@ -2,6 +2,8 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod fs;
 #[cfg(windows)]
+pub mod pipe;
+#[cfg(windows)]
 pub mod tun;
 
 #[cfg(unix)]

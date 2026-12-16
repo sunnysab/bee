@@ -1,12 +1,11 @@
 //! Windows 命名管道控制端点。
+use super::framing::{Stream, hangup};
 use super::{
     AdminAccess, CONNECTIONS, DEADLINE, Limits, MAX_STREAMS, MAX_WAITERS, Request, invalid,
     reap_finished, serve_connection,
 };
 use crate::Result;
-#[path = "windows/pipe.rs"]
-mod pipe;
-use super::framing::{Stream, hangup};
+use bee_platform::pipe;
 use serde_json::json;
 use std::{
     io,

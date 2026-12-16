@@ -188,7 +188,7 @@ fn peer_user(pid: u32) -> io::Result<User> {
 }
 
 /// 只在读到客户端数据后查询连接的有效账户。模拟身份不跨越任何 await。
-pub(crate) fn check_client(pipe: &NamedPipeServer) -> io::Result<()> {
+pub fn check_client(pipe: &NamedPipeServer) -> io::Result<()> {
     struct Revert;
     impl Drop for Revert {
         fn drop(&mut self) {
@@ -271,7 +271,7 @@ fn connect(path: &Path) -> io::Result<NamedPipeClient> {
 }
 
 // 两个公开端点各映射到固定名称集合；每个名称只创建一个首实例。
-pub(crate) fn slot_path(base: &Path, index: usize) -> io::Result<PathBuf> {
+fn slot_path(base: &Path, index: usize) -> io::Result<PathBuf> {
     checked_name(base)?;
     let name = base
         .to_str()
@@ -279,14 +279,14 @@ pub(crate) fn slot_path(base: &Path, index: usize) -> io::Result<PathBuf> {
     Ok(PathBuf::from(format!("{name}.{index}")))
 }
 
-pub(crate) fn create_slots(path: &Path, count: usize) -> io::Result<Vec<NamedPipeServer>> {
+pub fn create_slots(path: &Path, count: usize) -> io::Result<Vec<NamedPipeServer>> {
     (0..count)
         .map(|index| first_instance(&slot_path(path, index)?, 1))
         .collect()
 }
 
 /// 仅在尚未提交请求且目标实例忙时尝试下一个名称。
-pub(crate) fn connect_slots(path: &Path, count: usize) -> io::Result<NamedPipeClient> {
+pub fn connect_slots(path: &Path, count: usize) -> io::Result<NamedPipeClient> {
     for index in 0..count {
         match connect(&slot_path(path, index)?) {
             Ok(pipe) => return Ok(pipe),
