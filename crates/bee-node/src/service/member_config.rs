@@ -1606,7 +1606,7 @@ fn local_options(cfg: &Field<'_>) -> Result<(Option<PathBuf>, Vec<LocalPacketAcl
     let mut specs = Vec::new();
     let mut ids = BTreeSet::new();
     if let Some(packet_acl) = cfg.optional("packet_acl") {
-        for field in packet_acl.array(0..=bee_core::management::MAX_RULES)? {
+        for field in packet_acl.array(0..=usize::MAX)? {
             let spec: LocalPacketAclSpec =
                 serde_json::from_value(field.value.clone()).map_err(|error| {
                     if network_config::unknown_field(&error.to_string()) {

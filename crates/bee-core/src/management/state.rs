@@ -1285,12 +1285,6 @@ impl State {
                 self.members.contains_key(&member.node),
                 "members",
             ),
-            Action::PutAclRule(rule) => (
-                self.rules.len(),
-                MAX_RULES,
-                self.rules.contains_key(&rule.rule),
-                "rules",
-            ),
             Action::PutPacketAclRule(rule) => (
                 self.packet_rules.len(),
                 MAX_PACKET_RULES,
@@ -1308,12 +1302,6 @@ impl State {
                 MAX_CLAIMS,
                 self.claims.contains_key(&claim.claim),
                 "claims",
-            ),
-            Action::SetGuestPolicy(policy) => (
-                self.guests.len(),
-                MAX_GUEST_POLICIES,
-                self.guests.contains_key(&policy.resource),
-                "guest_policies",
             ),
             Action::SetConnectivityPolicy(policy) => (
                 self.connectivity.len(),
@@ -1341,12 +1329,14 @@ impl State {
                     .contains_key(&(put.rule.context, put.rule.rule)),
                 "firewall_rules",
             ),
-            Action::RemoveMember(_)
+            Action::PutAclRule(_)
+            | Action::SetGuestPolicy(_)
+            | Action::RemoveMember(_)
             | Action::RemoveAclRule(_)
             | Action::RemoveFirewallRule(_)
             | Action::RemovePacketAclRule(_)
             | Action::RemovePathPolicy(_)
-            | Action::ReleaseAddress(_) => (0, usize::MAX, true, ""),
+            | Action::ReleaseAddress(_) => return None,
         };
         (!present && len >= limit).then_some(CapacityKind::Table(table))
     }

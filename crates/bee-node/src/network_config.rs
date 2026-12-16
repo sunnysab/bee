@@ -140,24 +140,20 @@ impl NetworkConfig {
             return Err(BAD);
         }
         validate_packets(&self.packet_acl)?;
-        check_entries(&self.members, MAX_MEMBERS, |m| m.node, Action::AddMember)?;
-        check_entries(&self.acl, MAX_RULES, |r| r.rule, Action::PutAclRule)?;
-        check_entries(&self.ip_pools, MAX_POOLS, |p| p.pool, Action::SetIpPool)?;
-        check_entries(
-            &self.ip_reservations,
-            MAX_CLAIMS,
-            |c| c.claim,
-            Action::ReserveAddress,
-        )?;
-        check_entries(
-            &self.guest_policies,
-            MAX_GUEST_POLICIES,
-            |p| p.resource,
-            Action::SetGuestPolicy,
-        )?;
+        if self.members.len() > MAX_MEMBERS
+            || self.ip_pools.len() > MAX_POOLS
+            || self.ip_reservations.len() > MAX_CLAIMS
+            || self.connectivity_policies.len() > MAX_CONNECTIVITY_POLICIES
+        {
+            return Err(Error::Invalid("NETWORK_CONFIG_CAPACITY"));
+        }
+        check_entries(&self.members, |m| m.node, Action::AddMember)?;
+        check_entries(&self.acl, |r| r.rule, Action::PutAclRule)?;
+        check_entries(&self.ip_pools, |p| p.pool, Action::SetIpPool)?;
+        check_entries(&self.ip_reservations, |c| c.claim, Action::ReserveAddress)?;
+        check_entries(&self.guest_policies, |p| p.resource, Action::SetGuestPolicy)?;
         check_entries(
             &self.connectivity_policies,
-            MAX_CONNECTIVITY_POLICIES,
             |p| p.node,
             Action::SetConnectivityPolicy,
         )
@@ -179,13 +175,9 @@ fn index<K: Ord, T>(
 
 fn check_entries<K: Eq, T: Clone>(
     rows: &BTreeMap<K, T>,
-    max: usize,
     key: impl Fn(&T) -> K,
     action: impl Fn(T) -> Action,
 ) -> Result<()> {
-    if rows.len() > max {
-        return Err(Error::Invalid("NETWORK_CONFIG_CAPACITY"));
-    }
     for (id, row) in rows {
         if *id != key(row) {
             return Err(BAD);

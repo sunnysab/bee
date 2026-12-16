@@ -65,12 +65,10 @@ pub const MAX_COMMITS: usize = 28_339;
 pub const MAX_AUTHORS: usize = 128;
 pub const MAX_CAPABILITIES: usize = 512;
 pub use crate::membership::{MAX_MEMBER_SLOTS, MAX_MEMBERS};
-pub const MAX_RULES: usize = 1024;
 pub const MAX_PACKET_RULES: usize = 256;
 pub const MAX_FIREWALL_RULES: usize = 256;
 pub const MAX_POOLS: usize = 16;
 pub const MAX_CLAIMS: usize = 1024;
-pub const MAX_GUEST_POLICIES: usize = 64;
 /// One connectivity policy per node, never more nodes than members.
 pub const MAX_CONNECTIVITY_POLICIES: usize = MAX_MEMBERS;
 /// Directed path-policy keys, including deletion history retained for CAS.
