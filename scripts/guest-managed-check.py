@@ -150,7 +150,7 @@ def inner(binary, outer_fd):
         stage = 'identities_and_member_ticket'
         authority_file = work / 'authority.id'
         ticket_file = work / 'member.ticket'
-        authority = json_command([binary, 'identity', 'create', authority_file])
+        authority = json_command([binary, 'identity', 'create', '--json', authority_file])
         # The member also holds the Authority identity: service and IPAM writes are
         # signed by the member, while governance requires the Authority signer.
         identity = authority

@@ -209,12 +209,12 @@ class Lab:
                 "--cidr", prefix(i),
                 self.networks[i],
             )
-            self.roots[i] = self.info("identity", "show", self.signers[i])
+            self.roots[i] = self.info("identity", "show", "--json", self.signers[i])
         for i in MEMBERS:
             home = self.members[i]
             home.mkdir(mode=0o700)
             run(self.bee, "identity", "create", home / "identity")
-            self.ids[i] = self.info("identity", "show", home / "identity")
+            self.ids[i] = self.info("identity", "show", "--json", home / "identity")
             run(
                 self.bee,
                 "network",

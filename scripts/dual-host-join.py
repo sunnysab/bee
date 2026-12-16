@@ -340,7 +340,7 @@ def onboarding_plane():
              '--cidr', '172.29.0.0/24', '--cidr', 'fd42:6::/64', str(network_dir)])
     declaration = tomllib.loads((network_dir / 'network.toml').read_text())
     authority_file = network_dir / 'authority.identity'
-    authority = json.loads(checked([str(BINARY), 'identity', 'show', str(authority_file)]))
+    authority = json.loads(checked([str(BINARY), 'identity', 'show', '--json', str(authority_file)]))
     network = declaration['network']
     roots = [authority['public']]
     ports = [free_port(), free_port()]

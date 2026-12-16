@@ -13,42 +13,6 @@ pub(super) fn request(socket: &Path, stop: bool, admin: Option<&Path>, json: boo
     }
 }
 
-pub(super) fn identity(command: &str, args: &[String]) -> ExitCode {
-    let [path] = args else {
-        return super::bad_arguments();
-    };
-    let path = Path::new(path);
-    if !path.is_absolute() {
-        return super::bad_arguments();
-    }
-    super::json_result(
-        "IDENTITY_FAILED",
-        (|| {
-            let (identity, event) = match command {
-                "create" => {
-                    let parent = path
-                        .parent()
-                        .ok_or(Error::Invalid("UNSAFE_IDENTITY_FILE"))?;
-                    let _directory = match bee_local_config::ProtectedDir::open(parent) {
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            bee_local_config::ProtectedDir::create(parent)?
-                        }
-                        result => result?,
-                    };
-                    (bee_node::identity::create(path)?, "identity_created")
-                }
-                "show" => (bee_node::identity::load(path)?, "identity_info"),
-                _ => return Err(Error::Invalid("BAD_IDENTITY_COMMAND")),
-            };
-            let hex = bee_node::management_rpc::hex;
-            Ok(
-                json!({"event":event,"public":hex(&identity.public()),"node":hex(&identity.id()),
-            "network":hex(&bee_core::identity::network_id(&identity.public()))}),
-            )
-        })(),
-    )
-}
-
 fn execute(
     socket: &Path,
     stop: bool,

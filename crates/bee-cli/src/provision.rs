@@ -197,7 +197,8 @@ fn issue_claims(authority_file: &Path, output_file: &Path, claims: TicketClaims)
     }))
 }
 
-fn issue(path: &Path) -> Result<Value> {
+pub(crate) fn issue(path: &Path) -> Result<Value> {
+    absolute(path)?;
     let config: IssueConfig =
         bee_node::toml_config::deserialize(&read_config(path)?).map_err(|_| bad())?;
     issue_claims(
@@ -221,7 +222,7 @@ fn issue(path: &Path) -> Result<Value> {
 ///
 /// The four required options are positional; every optional one may follow in any order, and a
 /// repeated, unknown or valueless option is a refused shape rather than a silently ignored one.
-fn issue_arguments(arguments: &[String]) -> Result<Value> {
+pub(crate) fn issue_arguments(arguments: &[String]) -> Result<Value> {
     let (authority, rest) = option(arguments, "--authority")?;
     let (network, rest) = option(rest, "--network")?;
     let (subject, rest) = option(rest, "--public")?;
@@ -454,32 +455,6 @@ pub(crate) fn network_profile(request: ProfileSpec) -> Result<Value> {
 fn option<'a>(arguments: &'a [String], name: &str) -> Result<(&'a str, &'a [String])> {
     match arguments {
         [flag, value, rest @ ..] if flag.as_str() == name => Ok((value.as_str(), rest)),
-        _ => Err(bad_arguments()),
-    }
-}
-
-pub(super) fn run(mode: &str, path: &Path) -> Result<Value> {
-    absolute(path)?;
-    if mode == "issue" {
-        return issue(path);
-    }
-    let (identity, event) = match mode {
-        "create" => (bee_node::identity::create(path)?, "identity_created"),
-        "show" => (bee_node::identity::load(path)?, "identity_info"),
-        _ => return Err(bad()),
-    };
-    let public = identity.public();
-    Ok(json!({
-        "event": event,
-        "public": hex(&public),
-        "node": hex(&identity.id()),
-        "network": hex(&network_id(&public)),
-    }))
-}
-
-pub(super) fn arguments(mode: &str, arguments: &[String]) -> Result<Value> {
-    match mode {
-        "issue" => issue_arguments(arguments),
         _ => Err(bad_arguments()),
     }
 }

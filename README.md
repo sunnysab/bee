@@ -43,10 +43,10 @@ LAB=$(mktemp -d "$PWD/.tmp/bee.XXXXXX")
 mkdir -m 700 "$LAB/local" "$LAB/peer"
 "$BEE" network create --name demo --cidr 10.95.0.0/24 "$LAB/net"
 for member in local peer; do
-  public=$("$BEE" identity create "$LAB/$member/identity" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public"])')
+  public=$("$BEE" identity create --json "$LAB/$member/identity" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public"])')
   "$BEE" network member add --network "$LAB/net" --public "$public" --out "$LAB/$member-package"
 done
-local_key=$("$BEE" identity show "$LAB/local/identity" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public"])')
+local_key=$("$BEE" identity show --json "$LAB/local/identity" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public"])')
 "$BEE" network member refresh --network "$LAB/net" --public "$local_key" --out "$LAB/refreshed"
 "$BEE" member join --package "$LAB/refreshed" --bind 127.0.0.1:51820 \
   --bootstrap "$LAB/peer/member.tckt" 127.0.0.1:51821 --local-socket "$LAB/local"

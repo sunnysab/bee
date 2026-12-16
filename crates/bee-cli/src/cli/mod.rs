@@ -6,7 +6,10 @@ mod admin;
 mod doctor;
 #[cfg(target_os = "linux")]
 mod guest;
+#[cfg(any(target_os = "linux", feature = "test-harness"))]
 mod help;
+#[cfg(any(target_os = "linux", windows))]
+mod identity;
 #[cfg(any(target_os = "linux", windows))]
 mod member;
 #[cfg(windows)]
@@ -21,6 +24,7 @@ mod provision;
 mod tools;
 mod version;
 
+#[cfg(any(target_os = "linux", feature = "test-harness"))]
 fn bad_arguments() -> ExitCode {
     ExitCode::from(2)
 }
@@ -59,7 +63,8 @@ enum Command {
     Network(help::Arguments),
     /// 创建或查看身份
     #[cfg(any(target_os = "linux", windows))]
-    Identity(help::Arguments),
+    #[command(subcommand)]
+    Identity(identity::Command),
     /// 签发成员票据
     #[cfg(target_os = "linux")]
     Ticket(help::Arguments),
@@ -119,7 +124,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         #[cfg(target_os = "linux")]
         Some(Command::Network(args)) => dispatch("network", &args.values),
         #[cfg(any(target_os = "linux", windows))]
-        Some(Command::Identity(args)) => dispatch("identity", &args.values),
+        Some(Command::Identity(command)) => identity::run(command),
         #[cfg(target_os = "linux")]
         Some(Command::Ticket(args)) => dispatch("ticket", &args.values),
         #[cfg(target_os = "linux")]
@@ -131,6 +136,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     }
 }
 
+#[cfg(any(target_os = "linux", feature = "test-harness"))]
 fn dispatch(domain: &str, args: &[String]) -> ExitCode {
     let wants_help = args
         .iter()
@@ -155,10 +161,8 @@ fn dispatch(domain: &str, args: &[String]) -> ExitCode {
         "network" if matches!(leaf, "add" | "refresh") => {
             network::member::dispatch(leaf, command.tail)
         }
-        #[cfg(windows)]
-        "identity" => member_windows::identity(leaf, command.tail),
         #[cfg(target_os = "linux")]
-        "identity" | "network" | "ticket" => provision::dispatch(leaf, command.tail),
+        "network" | "ticket" => provision::dispatch(leaf, command.tail),
         #[cfg(target_os = "linux")]
         "peering" => peering::dispatch(leaf, command.tail),
         #[cfg(target_os = "linux")]

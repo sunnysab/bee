@@ -72,7 +72,7 @@ def experiment(bee, work, workers):
             run(*namespace(i), "ip", "link", "set", name, "up")
         run(*namespace(i), "ip", "addr", "add", outer(i) + "/24", "dev", "eth0")
         devices[i].mkdir(mode=0o700)
-        identity = json.loads(run(bee, "identity", "create", devices[i] / "identity"))
+        identity = json.loads(run(bee, "identity", "create", "--json", devices[i] / "identity"))
         key = identity["public"]
         node_ids.append(identity["node"])
         public.append(key)

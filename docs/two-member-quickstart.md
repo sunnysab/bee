@@ -16,8 +16,8 @@ mkdir -m 700 "$LAB/a" "$LAB/b"
 "$BEE" network create --name two --cidr 10.95.0.0/24 "$LAB/net"
 "$BEE" identity create "$LAB/a/identity"
 "$BEE" identity create "$LAB/b/identity"
-A_PUBLIC=$("$BEE" identity show "$LAB/a/identity" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public"])')
-B_PUBLIC=$("$BEE" identity show "$LAB/b/identity" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public"])')
+A_PUBLIC=$("$BEE" identity show --json "$LAB/a/identity" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public"])')
+B_PUBLIC=$("$BEE" identity show --json "$LAB/b/identity" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public"])')
 "$BEE" network member add --network "$LAB/net" --public "$A_PUBLIC" --out "$LAB/pkg-a"
 "$BEE" network member add --network "$LAB/net" --public "$B_PUBLIC" --out "$LAB/pkg-b"
 "$BEE" network member refresh --network "$LAB/net" --public "$A_PUBLIC" --out "$LAB/pkg-a2"

@@ -6,6 +6,8 @@ pub mod device;
 #[cfg(windows)]
 #[path = "device/windows.rs"]
 pub mod device;
+#[cfg(any(target_os = "linux", windows))]
+pub mod identity;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]

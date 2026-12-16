@@ -76,9 +76,9 @@ fn profile(args: &[String]) -> bee_core::Result<serde_json::Value> {
 
 pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
     let result = match (command, args) {
-        ("create" | "show" | "issue", [path]) => provision::run(command, Path::new(path)),
+        ("issue", [path]) => provision::issue(Path::new(path)),
         ("profile", _) => profile(args),
-        ("issue", _) => provision::arguments(command, args),
+        ("issue", _) => provision::issue_arguments(args),
         _ => return bad_arguments(),
     };
     json_result("PROVISION_FAILED", result)

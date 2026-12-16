@@ -122,8 +122,11 @@ async fn two_real_members_route_and_keep_idempotency_separate() {
         );
         let identity = member.join("identity");
         run(&bee, &["identity", "create", string(&identity)]);
-        let info: Value =
-            serde_json::from_str(&run(&bee, &["identity", "show", string(&identity)])).unwrap();
+        let info: Value = serde_json::from_str(&run(
+            &bee,
+            &["identity", "show", "--json", string(&identity)],
+        ))
+        .unwrap();
         run(
             &bee,
             &[
@@ -149,8 +152,11 @@ async fn two_real_members_route_and_keep_idempotency_separate() {
             ],
         );
         let authority = network.join("authority.identity");
-        let admin: Value =
-            serde_json::from_str(&run(&bee, &["identity", "show", string(&authority)])).unwrap();
+        let admin: Value = serde_json::from_str(&run(
+            &bee,
+            &["identity", "show", "--json", string(&authority)],
+        ))
+        .unwrap();
         let pid = lab.start(
             Command::new("unshare")
                 .args(["--net", "sleep", "120"])

@@ -66,23 +66,6 @@ static DOMAINS: &[Command] = &[
             ),
         ],
     ),
-    #[cfg(any(target_os = "linux", windows))]
-    group(
-        "identity",
-        "Create and inspect identities",
-        &[
-            leaf(
-                "create",
-                "<path>",
-                "Create a local identity without exporting its private key",
-            ),
-            leaf(
-                "show",
-                "<path>",
-                "Show an identity's public key and identifiers",
-            ),
-        ],
-    ),
     #[cfg(target_os = "linux")]
     group(
         "ticket",
