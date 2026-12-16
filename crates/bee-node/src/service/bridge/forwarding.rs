@@ -6,7 +6,7 @@ use crate::{
 use bee_core::{
     Error, NodeId, PeerContextId, Result, SessionScope,
     conntrack::{self, Conntrack, DynamicLease},
-    firewall::{self, Authorization, DenyReason, Direction, FirewallRule, Verdict},
+    firewall::{self, Authorization, DenyReason, Direction, RuleSet, Verdict},
     packet::PacketView,
 };
 use bee_path::manager::FlowKey;
@@ -51,7 +51,7 @@ struct Policy {
     facts: (u64, ForwardingIdentity),
     pending: Option<Arc<crate::management::PendingFirewall>>,
     version: u64,
-    rules: Vec<FirewallRule>,
+    rules: RuleSet,
 }
 
 impl Default for Forwarding {
@@ -71,7 +71,7 @@ impl Forwarding {
         session: ForwardingSession,
         instant: Instant,
         (wall, now): (u64, u64),
-    ) -> Result<(&mut Conntrack, &[FirewallRule], Authorization)> {
+    ) -> Result<(&mut Conntrack, &RuleSet, Authorization)> {
         let state = node.authorized_config()?;
         let view = node
             .access_gate

@@ -1,5 +1,6 @@
 use super::*;
 use bee_core::{
+    firewall::FirewallRule,
     identity::Identity,
     management::{self as gov, Action, Effect, PERMANENT},
     membership::{Ticket, TicketClaims},

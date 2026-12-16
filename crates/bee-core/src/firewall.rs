@@ -21,7 +21,7 @@ impl Direction {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FirewallRule {
     pub context: [u8; 32],
     pub rule: RuleId,
@@ -109,6 +109,8 @@ pub enum DenyReason {
     Capacity,
 }
 
+mod rules;
+pub use rules::RuleSet;
 mod related;
 pub use related::allows_related;
 
@@ -128,7 +130,7 @@ pub fn evaluate<'a>(
     scope: [u8; 32],
     packet: PacketView<'_>,
     direction: Direction,
-    rules: &[FirewallRule],
+    rules: &RuleSet,
     authorization: Authorization,
     now: Instant,
 ) -> Verdict<'a> {
@@ -143,26 +145,13 @@ pub fn evaluate<'a>(
     let Some(transport) = packet.firewall_transport() else {
         return Verdict::Deny(DenyReason::UntrackablePacket);
     };
-    if rules
-        .iter()
-        .any(|rule| rule.context == scope && !rule.is_valid())
-    {
+    if !rules.valid(scope) {
         return Verdict::Deny(DenyReason::InvalidRules);
     }
     let (flow, segment) = Flow::from_packet(scope, direction, packet, transport);
     table.reap(now);
     let (key, entry, reason) = table.classify(flow, segment, authorization, now);
-    let Some((rule, rule_cutoff)) = rules
-        .iter()
-        .filter(|rule| rule.matches(key))
-        .filter_map(|rule| {
-            let cutoff = table.rule_cutoff(rule);
-            cutoff
-                .is_none_or(|cutoff| now < cutoff)
-                .then_some((rule, cutoff))
-        })
-        .min_by_key(|(rule, _)| (rule.priority, rule.effect == Effect::Allow, rule.rule))
-    else {
+    let Some((rule, rule_cutoff)) = rules.select(table, key, now) else {
         return Verdict::Deny(DenyReason::NoMatchingRule);
     };
     if rule.effect == Effect::Deny {
@@ -310,7 +299,7 @@ mod tests {
             SCOPE,
             PacketView::parse(bytes).unwrap(),
             direction,
-            rules,
+            &RuleSet::from_iter(rules.iter().cloned()),
             AUTH,
             now,
         )
@@ -578,7 +567,7 @@ mod tests {
                 other_rules[0].context,
                 PacketView::parse(&reply).unwrap(),
                 REVERSE,
-                &other_rules,
+                &RuleSet::from_iter(other_rules),
                 AUTH,
                 now,
             ),
@@ -620,7 +609,7 @@ mod tests {
                 SCOPE,
                 PacketView::parse(&reply).unwrap(),
                 REVERSE,
-                &rules,
+                &RuleSet::from_iter(rules.iter().cloned()),
                 Authorization {
                     wall_now: AUTH.valid_until,
                     ..AUTH
@@ -651,7 +640,7 @@ mod tests {
                 SCOPE,
                 PacketView::parse(&udp(FORWARD, 30001)).unwrap(),
                 FORWARD,
-                &rules,
+                &RuleSet::from_iter(rules.iter().cloned()),
                 rollback,
                 start + Duration::from_secs(4),
             ),
@@ -666,7 +655,7 @@ mod tests {
                     SCOPE,
                     PacketView::parse(&udp(FORWARD, port)).unwrap(),
                     FORWARD,
-                    &rules,
+                    &RuleSet::from_iter(rules.iter().cloned()),
                     rollback,
                     cutoff,
                 ),
@@ -682,6 +671,7 @@ mod tests {
         let mut rules = [rule(17), rule(17)];
         let other_scope = [8; 32];
         rules[1].context = other_scope;
+        let rules = RuleSet::from_iter(rules);
         for (scope, port) in [(SCOPE, 30000), (other_scope, 30001)] {
             allowed(
                 evaluate(
@@ -759,6 +749,7 @@ mod tests {
         let active = dynamic(start, 2, 6);
         let mut rules = [rule(1), rule(17)];
         rules[0].valid_until = AUTH.wall_now + 4;
+        let rules = RuleSet::from_iter(rules);
         let mut table = Conntrack::new(4);
         for request in [
             echo(FORWARD, 20, 1),
@@ -827,7 +818,7 @@ mod tests {
     fn dynamic_renewal_does_not_refresh_tcp_idle_deadline() {
         let start = Instant::now();
         let mut table = Conntrack::new(1);
-        let rules = [rule(6)];
+        let rules = RuleSet::from_iter([rule(6)]);
         for (dir, flags, seq, ack, reason) in [
             (FORWARD, 2, 10, 0, AllowReason::NewFlow),
             (REVERSE, 0x12, 50, 11, AllowReason::Reply),
@@ -919,7 +910,7 @@ mod tests {
     #[test]
     fn conntrack_reaps_a_bounded_batch_and_caps_authorization_lifetime() {
         let now = Instant::now();
-        let rules = [rule(17)];
+        let rules = RuleSet::from_iter([rule(17)]);
         let mut table = Conntrack::new(100);
         for port in 1..=100 {
             allowed(

@@ -7,14 +7,12 @@ pub fn allows_related(
     scope: [u8; 32],
     packet: PacketView<'_>,
     direction: Direction,
-    rules: &[FirewallRule],
+    rules: &RuleSet,
     authorization: Authorization,
     now: Instant,
 ) -> bool {
     if scope == [0; 32]
-        || rules
-            .iter()
-            .any(|rule| rule.context == scope && !rule.is_valid())
+        || !rules.valid(scope)
         || table
             .observe_policy(scope, authorization, rules, now)
             .is_err()
@@ -28,10 +26,6 @@ pub fn allows_related(
     let (key, entry, _) = table.classify(flow, segment, authorization, now);
     entry.is_some()
         && rules
-            .iter()
-            .filter(|rule| {
-                rule.matches(key) && table.rule_cutoff(rule).is_none_or(|cutoff| now < cutoff)
-            })
-            .min_by_key(|rule| (rule.priority, rule.effect == Effect::Allow, rule.rule))
-            .is_some_and(|rule| rule.effect == Effect::Allow)
+            .select(table, key, now)
+            .is_some_and(|(rule, _)| rule.effect == Effect::Allow)
 }

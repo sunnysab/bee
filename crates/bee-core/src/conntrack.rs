@@ -1,13 +1,14 @@
 //! 按 peering 上下文和发起方向跟踪已投送的包，所有时间均由调用方提供。
 use crate::firewall::{
-    self, AllowReason, Authorization, DenyReason, Direction, FirewallRule, Verdict,
+    self, AllowReason, Authorization, DenyReason, Direction, FirewallRule, RuleSet, Verdict,
 };
 use crate::management::RuleId;
 use crate::packet::{AddressFamily, Echo, PacketView, TcpHeader, TransportView};
 use crate::peering::{NetworkPairId, PeerLinkId, Role};
 use crate::{NodeId, SessionScope};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const MAX_ENTRIES: usize = 4096;
@@ -376,6 +377,8 @@ struct ScopePolicy {
     version: u64,
     static_cutoff: Option<Instant>,
     dynamic_lease: Option<DynamicLease>,
+    // 同一规则集、同一墙钟秒内，后续包只能得到更晚的截止时间。
+    observed: Option<(Arc<[FirewallRule]>, u64, Instant)>,
     // 在连接回收后保留同一规则的期限。变更其他规则不延长这条规则。
     rule_cutoffs: HashMap<(RuleId, u64), Option<Instant>>,
 }
@@ -421,7 +424,7 @@ impl Conntrack {
         context: [u8; 32],
         packet: PacketView<'_>,
         direction: Direction,
-        rules: &[FirewallRule],
+        rules: &RuleSet,
         (authorization, now): (Authorization, Instant),
         ingress: Option<&'a SessionScope>,
     ) -> Verdict<'a> {
@@ -507,8 +510,8 @@ impl Conntrack {
         &mut self,
         scope: [u8; 32],
         version: u64,
-        before: &[FirewallRule],
-        after: &[FirewallRule],
+        before: &RuleSet,
+        after: &RuleSet,
         affected: &[IpAddr],
     ) {
         self.advance_policy(scope, version, Some(before), after, affected);
@@ -518,8 +521,8 @@ impl Conntrack {
         &mut self,
         scope: [u8; 32],
         version: u64,
-        before: Option<&[FirewallRule]>,
-        after: &[FirewallRule],
+        before: Option<&RuleSet>,
+        after: &RuleSet,
         affected: &[IpAddr],
     ) -> &mut ScopePolicy {
         let policy = self.policies.entry(scope).or_insert_with(|| ScopePolicy {
@@ -532,10 +535,9 @@ impl Conntrack {
         let changed = before
             .filter(|_| policy.version.checked_add(1) == Some(version))
             .map(|old| {
-                old.iter()
-                    .filter(|r| !after.contains(r))
-                    .chain(after.iter().filter(|r| !old.contains(r)))
-                    .collect::<Vec<_>>()
+                let old: HashSet<_> = old.entries.iter().collect();
+                let new: HashSet<_> = after.entries.iter().collect();
+                old.symmetric_difference(&new).copied().collect::<Vec<_>>()
             });
         if changed.is_none() {
             policy.static_cutoff = None;
@@ -560,11 +562,14 @@ impl Conntrack {
             false
         });
         policy.version = version;
-        policy.rule_cutoffs.retain(|&(id, deadline), _| {
-            after
-                .iter()
-                .any(|r| r.context == scope && r.rule == id && r.valid_until == deadline)
-        });
+        let retained: HashSet<_> = after
+            .entries
+            .iter()
+            .filter(|r| r.context == scope)
+            .map(|r| (r.rule, r.valid_until))
+            .collect();
+        policy.rule_cutoffs.retain(|key, _| retained.contains(key));
+        policy.observed = None;
         policy
     }
 
@@ -572,24 +577,29 @@ impl Conntrack {
         &mut self,
         scope: [u8; 32],
         auth: Authorization,
-        rules: &[FirewallRule],
+        rules: &RuleSet,
         now: Instant,
     ) -> Result<Option<Instant>, DenyReason> {
         let policy = self.advance_policy(scope, auth.version, None, rules, &[]);
         if auth.version < policy.version {
             return Err(DenyReason::AuthorizationExpired);
         }
-        let rules = rules.iter().filter(|rule| rule.context == scope);
-        for rule in rules {
-            shorten_cutoff(
-                policy
-                    .rule_cutoffs
-                    .entry((rule.rule, rule.valid_until))
-                    .or_default(),
-                rule.valid_until,
-                auth.wall_now,
-                now,
-            );
+        let observed = policy.observed.as_ref().is_some_and(|(entries, wall, at)| {
+            *wall == auth.wall_now && *at <= now && Arc::ptr_eq(entries, &rules.entries)
+        });
+        if !observed {
+            for rule in rules.entries.iter().filter(|rule| rule.context == scope) {
+                shorten_cutoff(
+                    policy
+                        .rule_cutoffs
+                        .entry((rule.rule, rule.valid_until))
+                        .or_default(),
+                    rule.valid_until,
+                    auth.wall_now,
+                    now,
+                );
+            }
+            policy.observed = Some((Arc::clone(&rules.entries), auth.wall_now, now));
         }
         if let Some(lease) = auth.dynamic_lease {
             if policy.static_cutoff.is_some()
@@ -820,7 +830,7 @@ mod tests {
             context,
             PacketView::parse(&udp(reverse, port)).unwrap(),
             direction,
-            &[rule],
+            &RuleSet::from_iter([rule]),
             (auth, now),
             (!reverse).then_some(scope),
         )
