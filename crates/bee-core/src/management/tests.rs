@@ -298,38 +298,23 @@ fn regression_unavailable_state_has_no_positive_authorization_views() {
 #[test]
 fn regression_capacity_rejects_signing_and_fail_closes_valid_received_overflow() {
     let mut state = fresh();
-    for index in 1..=MAX_POOLS {
-        let action = Action::SetIpPool(SetIpPool {
-            pool: [index as u8; 16].try_into().unwrap(),
-            realm: [1; 16].try_into().unwrap(),
-            address: "10.0.0.0".parse().unwrap(),
-            prefix_len: 24,
-            kind: PoolKind::Member,
-            lease_secs: 3600,
-        });
+    let member = |index: u64| {
+        let mut node = [0; 32];
+        node[..8].copy_from_slice(&index.to_be_bytes());
+        add_member(node, PERMANENT)
+    };
+    for index in 1..=MAX_MEMBERS as u64 {
         seal(
             &mut state,
             &root(),
-            claims(index as u64, NOW, OpId::NONE, vec![]),
-            action,
+            claims(index, NOW, OpId::NONE, vec![]),
+            member(index),
             NOW,
         )
         .unwrap();
     }
-    let action = Action::SetIpPool(SetIpPool {
-        pool: [99; 16].try_into().unwrap(),
-        realm: [1; 16].try_into().unwrap(),
-        address: "10.0.0.0".parse().unwrap(),
-        prefix_len: 24,
-        kind: PoolKind::Member,
-        lease_secs: 3600,
-    });
-    let op = Op::signed(
-        &root(),
-        claims(MAX_POOLS as u64 + 1, NOW, OpId::NONE, vec![]),
-        action,
-    )
-    .unwrap();
+    let next = MAX_MEMBERS as u64 + 1;
+    let op = Op::signed(&root(), claims(next, NOW, OpId::NONE, vec![]), member(next)).unwrap();
     assert!(matches!(
         state.prepare(op.clone(), &root(), NOW),
         Err(Error::Invalid("MANAGEMENT_CAPACITY"))

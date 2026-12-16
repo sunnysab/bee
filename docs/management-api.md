@@ -135,13 +135,13 @@ Rust 客户端的 `Client::status()` 返回 `NodeStatus`。其中的 `resources`
 - `ready`：与顶层 `management_ready` 同源（写入者空闲、物化完成、状态未冻结）。
 - `unavailable_reason`：`ok` / `busy` / `capacity` / `fork` / `corrupt` / `disabled`。
   - `busy` 是瞬时的（写入在途或有待物化的成员声明）；其余除 `ok` 外都是终态。
-  - `capacity`：一条合法且已授权、已封签的记录不再放得下编码预算或某张有界表（成员、报文 ACL、地址池、成员连接策略等共用这一个原因）。**不可回滚**，重启无效，唯一恢复路径是换 epoch。
+  - `capacity`：一条合法且已授权、已封签的记录不再放得下编码预算或某张有界表（成员、报文 ACL、地址声明、成员连接策略等共用这一个原因）。**不可回滚**，重启无效，唯一恢复路径是换 epoch。
   - `fork`：根签名的记录或检查点与已提交历史冲突。
   - `corrupt`：配置了治理面但状态文件无法打开或解码（启动即失败，不会降级运行）。`disabled`：未配置治理面，或宿主撤下了写入者。
 - `capacity`：四个数与写入闸门 `State::admits` 同源，前端自己算消耗条，不依赖后端推导的 op 上限。`material_used` 是闸门用的估算值（从最近一次压缩起，每条操作预留一行，覆盖已有记录时可能高估）；`image_used` 精确。`ops` 是已提交 op 数，`material_limit` / `image_limit` 是两个编码预算。
-- `exhausted` / `table`：只在 `unavailable_reason` 为 `capacity` 时有值，说明是哪一项耗尽：`"material"`、`"image"`，或 `"table"` 加 `table` 里的表名（`members`、`packet_rules`、`pools`、`connectivity_policies` 等）。`exhausted` 为 `null` 表示重启后无法还原具体原因——`GOVL` 只存了 `MANAGEMENT_CAPACITY` 一个短码；`table` 只在 `exhausted` 为 `"table"` 时非空。
+- `exhausted` / `table`：只在 `unavailable_reason` 为 `capacity` 时有值，说明是哪一项耗尽：`"material"`、`"image"`，或 `"table"` 加 `table` 里的表名（`members`、`packet_rules`、`claims`、`connectivity_policies` 等）。`exhausted` 为 `null` 表示重启后无法还原具体原因——`GOVL` 只存了 `MANAGEMENT_CAPACITY` 一个短码；`table` 只在 `exhausted` 为 `"table"` 时非空。
 
-节点 ACL、访客策略、路径策略与跨网批准共用治理编码预算。节点 ACL 按主体和资源查找，有效拒绝优先。报文 ACL 仍有独立的逐包处理上限。允许治理写入超过 1024 条节点 ACL、路径策略、跨网批准或 64 条访客策略之前，须先升级所有副本。旧节点可能拒绝后续提交或无法恢复检查点。
+节点 ACL、地址池、访客策略、路径策略与跨网批准共用治理编码预算。节点 ACL 按主体和资源查找，有效拒绝优先。报文 ACL 仍有独立的逐包处理上限。允许治理写入超过 1024 条节点 ACL、路径策略、跨网批准、64 条访客策略或 16 个地址池之前，须先升级所有副本。旧节点可能拒绝后续提交或无法恢复检查点。
 
 材料预算为 4 MiB，镜像使用 8 MiB 存储槽，扣除槽头后可用 8,388,564 字节。两者都必须留有空间。压缩会清除旧提交日志，按实际保留的事实行重新计算材料用量。每条操作的历史索引仍会保留。已进入 `capacity` 状态的节点不能再压缩，处理步骤见[运维](operations.md#治理日志容量与前向兼容)。
 

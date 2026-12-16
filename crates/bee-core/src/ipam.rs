@@ -448,18 +448,19 @@ pub fn validate_pool(address: IpAddr, prefix_len: u8) -> Result<Cidr> {
     Ok(cidr)
 }
 
-/// Same-realm pools must be disjoint; every pool is validated first.
+/// 同一地址域内按网段起点排序。若有重叠，至少一对相邻网段重叠。
 pub fn validate_pools(pools: &[PoolView]) -> Result<()> {
-    let mut seen: Vec<(RealmId, Cidr)> = Vec::with_capacity(pools.len());
+    let mut ranges = Vec::with_capacity(pools.len());
     for pool in pools {
-        let cidr = validate_pool(pool.address, pool.prefix_len)?;
-        if seen
-            .iter()
-            .any(|(realm, other)| *realm == pool.realm && other.overlaps(&cidr))
-        {
+        ranges.push((pool.realm, validate_pool(pool.address, pool.prefix_len)?));
+    }
+    ranges.sort_unstable_by_key(|(realm, cidr)| (*realm, cidr.address()));
+    for pair in ranges.windows(2) {
+        let (realm, cidr) = pair[0];
+        let (next_realm, next) = pair[1];
+        if realm == next_realm && cidr.overlaps(&next) {
             return Err(Error::Invalid("MANAGEMENT_POOL_OVERLAP"));
         }
-        seen.push((pool.realm, cidr));
     }
     Ok(())
 }

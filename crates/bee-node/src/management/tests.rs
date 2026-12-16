@@ -5,8 +5,8 @@ mod ipam_auto;
 mod partition;
 use crate::autonomy::tests::Lab;
 use bee_core::management::{
-    Action, AddMember, CapacityKind, Commit, Effect, MAX_POOLS, OpId, OperationClaims, PERMANENT,
-    PoolKind, PutAclRule, RemoveAclRule, SetIpPool, Termination, node_resource,
+    Action, AddMember, CapacityKind, Commit, Effect, MAX_MEMBERS, OpId, OperationClaims, PERMANENT,
+    PutAclRule, RemoveAclRule, Termination, node_resource,
 };
 use std::time::Duration;
 
@@ -1393,25 +1393,17 @@ fn drain_persist(plane: &mut Plane) {
     }
 }
 
-fn pool_action(index: u8) -> Action {
-    Action::SetIpPool(SetIpPool {
-        pool: [index; 16].try_into().unwrap(),
-        realm: [1; 16].try_into().unwrap(),
-        address: std::net::Ipv4Addr::new(10, 0, index, 0).into(),
-        prefix_len: 24,
-        kind: PoolKind::Member,
-        lease_secs: 3600,
-    })
-}
-
 #[test]
 fn local_root_capacity_refusal_persists_the_latch() {
     let lab = Lab::new(1);
     let root = Identity::generate().unwrap();
-    let operations: Vec<_> = (1..=MAX_POOLS)
-        .map(|index| op(&root, index as u64, pool_action(index as u8), vec![]))
-        .collect();
-    let overflow = op(&root, MAX_POOLS as u64 + 1, pool_action(99), vec![]);
+    let proposal = |index: u64| {
+        let mut node = [0; 32];
+        node[..8].copy_from_slice(&index.to_be_bytes());
+        op(&root, index, member(node), vec![])
+    };
+    let operations: Vec<_> = (1..=MAX_MEMBERS as u64).map(proposal).collect();
+    let overflow = proposal(MAX_MEMBERS as u64 + 1);
     let public = root.public();
     let (mut plane, path) = root_plane(&lab, root, "capacity-latch.state");
     for operation in operations {
@@ -1419,7 +1411,7 @@ fn local_root_capacity_refusal_persists_the_latch() {
         plane.tick(&[], WALL, 2000).unwrap();
         drain_persist(&mut plane);
     }
-    assert_eq!(plane.state.pools().len(), MAX_POOLS);
+    assert_eq!(plane.state.salvage().members().len(), MAX_MEMBERS);
     // Bypass `submit`, which already refuses at the same gate; `tick` must still turn the
     // refusal into a durable terminal state rather than silently dropping the op.
     plane.proposals.push_back(overflow);
@@ -1432,7 +1424,7 @@ fn local_root_capacity_refusal_persists_the_latch() {
     assert!(plane.state.is_unavailable());
     assert_eq!(
         plane.state.termination(),
-        Some(Termination::Capacity(CapacityKind::Table("pools")))
+        Some(Termination::Capacity(CapacityKind::Table("members")))
     );
     drop(plane);
     let reopened = store::Store::open(&path, [7; 6], lab.nodes[0].id(), public, 1, false).unwrap();

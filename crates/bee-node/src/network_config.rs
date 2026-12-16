@@ -141,7 +141,6 @@ impl NetworkConfig {
         }
         validate_packets(&self.packet_acl)?;
         if self.members.len() > MAX_MEMBERS
-            || self.ip_pools.len() > MAX_POOLS
             || self.ip_reservations.len() > MAX_CLAIMS
             || self.connectivity_policies.len() > MAX_CONNECTIVITY_POLICIES
         {

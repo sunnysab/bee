@@ -5,7 +5,8 @@
 use bee_core::{
     identity::Identity,
     management::{
-        Action, Commit, MAX_POOLS, Op, OperationClaims, PERMANENT, PoolKind, SetIpPool, State,
+        Action, AddMember, Commit, MAX_MEMBERS, Op, OperationClaims, PERMANENT, PoolKind,
+        SetIpPool, State,
     },
 };
 use bee_node::management::store::Store;
@@ -23,6 +24,8 @@ fn run(args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+const POOL_COUNT: usize = 17;
+
 struct Lab(PathBuf);
 impl Lab {
     fn new(label: &str) -> Self {
@@ -38,57 +41,52 @@ impl Lab {
     fn state(&self) -> PathBuf {
         self.0.join("management.state")
     }
-    /// A real capacity latch: fill the pool table, then force a valid seal it cannot retain.
+    /// 保留超过旧上限的地址池，填满成员表后提交一条合法但无法容纳的记录。
     fn latch(&self) -> Identity {
         let root = Identity::generate().unwrap();
         let (network, owner, epoch, wall) = ([7u8; 6], [3u8; 32], 1u64, 1_000u64);
         let mut state = State::new(network, root.public(), epoch).unwrap();
-        for index in 1..=MAX_POOLS {
-            let op = Op::signed(
+        let sign = |seq: usize, action| {
+            Op::signed(
                 &root,
                 OperationClaims {
                     network,
                     epoch,
-                    author_seq: index as u64,
+                    author_seq: seq as u64,
                     issued: wall,
                     expires: PERMANENT,
                     capability_proof: bee_core::management::OpId::NONE,
                     parents: Vec::new(),
                 },
-                Action::SetIpPool(SetIpPool {
-                    pool: [index as u8; 16].try_into().unwrap(),
-                    realm: [1; 16].try_into().unwrap(),
-                    address: "10.0.0.0".parse().unwrap(),
-                    prefix_len: 24,
-                    kind: PoolKind::Member,
-                    lease_secs: 3600,
-                }),
+                action,
             )
-            .unwrap();
-            let commit = state.prepare(op, &root, wall).unwrap();
-            state.accept(commit).unwrap();
-        }
-        let overflow = Op::signed(
-            &root,
-            OperationClaims {
-                network,
-                epoch,
-                author_seq: MAX_POOLS as u64 + 1,
-                issued: wall,
-                expires: PERMANENT,
-                capability_proof: bee_core::management::OpId::NONE,
-                parents: Vec::new(),
-            },
+            .unwrap()
+        };
+        let pools = (1..=POOL_COUNT).map(|index| {
             Action::SetIpPool(SetIpPool {
-                pool: [99; 16].try_into().unwrap(),
+                pool: [index as u8; 16].try_into().unwrap(),
                 realm: [1; 16].try_into().unwrap(),
-                address: "10.0.0.0".parse().unwrap(),
+                address: std::net::Ipv4Addr::new(10, 0, index as u8, 0).into(),
                 prefix_len: 24,
                 kind: PoolKind::Member,
                 lease_secs: 3600,
-            }),
-        )
-        .unwrap();
+            })
+        });
+        let member = |index: usize| {
+            let mut node = [0; 32];
+            node[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            Action::AddMember(AddMember {
+                node,
+                expires: PERMANENT,
+                relay: true,
+                data: true,
+            })
+        };
+        for (index, action) in pools.chain((1..=MAX_MEMBERS).map(member)).enumerate() {
+            let commit = state.prepare(sign(index + 1, action), &root, wall).unwrap();
+            state.accept(commit).unwrap();
+        }
+        let overflow = sign(POOL_COUNT + MAX_MEMBERS + 1, member(MAX_MEMBERS + 1));
         let (seq, id) = state.head();
         state
             .accept(Commit::signed(&root, overflow, seq + 1, id, wall).unwrap())
@@ -128,7 +126,7 @@ fn epoch_inspect_and_export_work_offline_on_a_latched_store() {
     let export = run(&["admin", "governance", "epoch-export", state]);
     assert!(export.status.success(), "{}", stderr(&export));
     let text = String::from_utf8(export.stdout).unwrap();
-    assert_eq!(text.matches("[[ip_pools]]").count(), MAX_POOLS, "{text}");
+    assert_eq!(text.matches("[[ip_pools]]").count(), POOL_COUNT, "{text}");
     assert!(text.contains("epoch = 1"), "{text}");
 }
 

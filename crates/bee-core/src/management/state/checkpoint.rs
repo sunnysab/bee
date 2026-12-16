@@ -846,7 +846,6 @@ impl State {
                 && self.members.len() <= MAX_MEMBERS
                 && self.packet_rules.len() <= MAX_PACKET_RULES
                 && self.firewall_rules.len() <= MAX_FIREWALL_RULES
-                && self.pools.len() <= MAX_POOLS
                 && self.claims.len() <= MAX_CLAIMS
                 && self.connectivity.len() <= MAX_CONNECTIVITY_POLICIES,
         )?;

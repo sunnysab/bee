@@ -1292,12 +1292,6 @@ impl State {
                 self.packet_rules.contains_key(&rule.rule),
                 "packet_rules",
             ),
-            Action::SetIpPool(pool) => (
-                self.pools.len(),
-                MAX_POOLS,
-                self.pools.contains_key(&pool.pool),
-                "pools",
-            ),
             Action::ReserveAddress(claim) => (
                 self.claims.len(),
                 MAX_CLAIMS,
@@ -1319,6 +1313,7 @@ impl State {
             ),
             Action::PutAclRule(_)
             | Action::SetGuestPolicy(_)
+            | Action::SetIpPool(_)
             | Action::PutPathPolicy(_)
             | Action::PeeringApproval(_)
             | Action::RemoveMember(_)
