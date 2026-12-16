@@ -113,7 +113,7 @@ fn generates_ula_by_default_and_reports_copyable_cidr() {
 }
 
 #[test]
-fn supports_ipv4_and_ipv6_pools_and_rejects_overlap_and_excess() {
+fn supports_multiple_ipv4_and_ipv6_pools_and_rejects_overlap() {
     let root = OwnedDir::new("bee-network-multi");
     let dir = root.path().join("network");
     success(&create(
@@ -129,12 +129,17 @@ fn supports_ipv4_and_ipv6_pools_and_rejects_overlap_and_excess() {
         &create(&overlap, "dual", &["10.88.0.0/24", "10.88.0.0/25"]),
         "must not overlap",
     );
-    let excess = root.path().join("excess");
-    rejected(
-        &create(&excess, "dual", &["10.1.0.0/24"; 5]),
-        "at most four",
-    );
-    assert!(!overlap.exists() && !excess.exists());
+    assert!(!overlap.exists());
+    let many = root.path().join("many");
+    let cidrs = [
+        "10.1.0.0/24",
+        "10.2.0.0/24",
+        "10.3.0.0/24",
+        "10.4.0.0/24",
+        "10.5.0.0/24",
+    ];
+    success(&create(&many, "many", &cidrs));
+    assert_eq!(snapshot(&many).pools().len(), cidrs.len());
 }
 
 #[test]

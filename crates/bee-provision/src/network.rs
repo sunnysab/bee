@@ -152,12 +152,6 @@ pub fn create_network(
     {
         return Err(Error::Invalid("NETWORK_NAME_INVALID").into());
     }
-    if cidrs.len() > 4 {
-        return Err(Error::Invalid(
-            "NETWORK_TOO_MANY_POOLS: at most four --cidr values are supported",
-        )
-        .into());
-    }
     let values = if cidrs.is_empty() {
         loop {
             let (address, prefix) = random_ula48()?;
@@ -168,16 +162,16 @@ pub fn create_network(
     } else {
         cidrs.iter().map(|value| (*value).to_owned()).collect()
     };
-    let mut parsed = Vec::new();
-    for value in &values {
-        let cidr = parse_cidr(value)?;
-        if parsed.iter().any(|other: &Cidr| cidr.overlaps(other)) {
-            return Err(CreateError::Cidr {
-                value: value.clone(),
-                reason: "pools in the same realm must not overlap".into(),
-            });
-        }
-        parsed.push(cidr);
+    let mut parsed = values
+        .iter()
+        .map(|value| parse_cidr(value))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    parsed.sort_unstable_by_key(Cidr::address);
+    if let Some(pair) = parsed.windows(2).find(|pair| pair[0].overlaps(&pair[1])) {
+        return Err(CreateError::Cidr {
+            value: format!("{}/{}", pair[1].address(), pair[1].prefix_len()),
+            reason: "pools in the same realm must not overlap".into(),
+        });
     }
     if !output.is_absolute()
         || !matches!(output.components().next_back(), Some(Component::Normal(_)))
@@ -268,6 +262,7 @@ pub fn create_network(
         "name = \"{name}\"\n{}",
         export_network_toml(&state, network, 1, Some(realm))?
     );
+    NetworkConfig::parse(config.as_bytes())?;
     let snapshot = state.compact(&authority)?;
     write_file(&temporary.0.join("network.toml"), config.as_bytes())?;
     write_file(&temporary.0.join("genesis.snap"), &snapshot)?;

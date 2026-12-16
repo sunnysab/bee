@@ -25,7 +25,7 @@ pub(super) struct Create {
     /// 网络显示名称
     #[arg(long, allow_hyphen_values = true)]
     name: String,
-    /// 地址池前缀，最多四项
+    /// 地址池前缀，可重复指定，网段不能重叠
     #[arg(long = "cidr", value_name = "CIDR")]
     cidrs: Vec<String>,
     /// 新建网络目录的绝对路径
