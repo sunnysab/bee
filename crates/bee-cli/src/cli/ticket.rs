@@ -1,10 +1,10 @@
+use bee::ticket;
 use bee_core::{
     Result,
     identity::node_id,
     membership::{Ticket, TicketClaims},
 };
 use bee_node::management_rpc::hex;
-use bee_provision::ticket;
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(clap::Subcommand)]

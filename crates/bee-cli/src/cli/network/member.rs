@@ -1,6 +1,6 @@
+use bee::network::MemberPackage;
 use bee_core::{Error, Result, identity::node_id};
 use bee_node::management_rpc::{decode, hex};
-use bee_provision::MemberPackage;
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
 #[derive(clap::Subcommand)]
@@ -73,7 +73,7 @@ impl Add {
         let out = self
             .out
             .unwrap_or_else(|| PathBuf::from(format!("member-{}", hex(&node_id(&public)))));
-        bee_provision::add_member(&bee_provision::MemberAdd {
+        bee::network::add_member(&bee::network::MemberAdd {
             network: &self.member.network,
             public,
             address,
@@ -93,7 +93,7 @@ pub(super) fn run(command: Command) -> ExitCode {
             member.json,
             member
                 .subject()
-                .and_then(|public| bee_provision::refresh_member(&member.network, public, &out)),
+                .and_then(|public| bee::network::refresh_member(&member.network, public, &out)),
         ),
     };
     let package = match result {

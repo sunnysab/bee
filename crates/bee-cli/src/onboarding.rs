@@ -4,13 +4,13 @@
 //! 和一张 Authority 签发的票据，写出身份与成员配置；不建立成员连接或 TUN。profile 里的域名
 //! 候选地址会触发一次有界的系统解析，解析结果只作候选地址，对端身份仍由 profile 钉住，
 //! 不从票据参数或 DNS 结果推断。
+use bee::network_registry::Instance;
 use bee_core::{
     Error, Result,
     identity::{Identity, node_id},
     membership::Ticket,
     transport::is_unicast_target,
 };
-use bee_local_config::network_registry::Instance;
 #[cfg(feature = "connectivity")]
 use bee_node::connectivity::{DiscoverySecret, DiscoverySeeds};
 use bee_node::identity;

@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/bee",
     "crates/bee-cli",
     "crates/bee-provision",
     "crates/bee-node",

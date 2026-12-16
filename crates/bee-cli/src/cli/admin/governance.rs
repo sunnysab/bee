@@ -55,9 +55,9 @@ impl<'a> SigningOptions<'a> {
     fn open(self, client: &Client) -> Result<Writer> {
         let author = bee_node::identity::load(Path::new(self.signer))?;
         if client
-            .admin
-            .as_ref()
-            .is_some_and(|admin| admin.public() != author.public())
+            .rpc
+            .admin_public_key()
+            .is_some_and(|key| key != author.public())
         {
             return Err("MANAGEMENT_SIGNER_ADMIN_MISMATCH".into());
         }

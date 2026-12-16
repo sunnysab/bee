@@ -10,35 +10,94 @@ pub(crate) struct Endpoint {
     /// 已启用的本机实例名
     #[cfg(target_os = "linux")]
     #[arg(long, conflicts_with = "socket", value_name = "NAME")]
-    pub(super) instance: Option<bee_local_config::network_registry::Instance>,
+    pub(super) instance: Option<bee::network_registry::Instance>,
 }
 
 impl Endpoint {
-    #[cfg(target_os = "linux")]
-    pub(super) fn resolve(
-        self,
-        admin: bool,
-    ) -> Result<PathBuf, bee_local_config::network_registry::SelectionError> {
-        bee_local_config::network_registry::control_socket(
-            self.socket,
-            self.instance.as_ref(),
-            admin,
-        )
+    fn resolve(self, admin: bool) -> Result<PathBuf, String> {
+        #[cfg(target_os = "linux")]
+        {
+            bee::network_registry::control_socket(self.socket, self.instance.as_ref(), admin)
+                .map_err(|error| {
+                    format!(
+                        "INSTANCE_SELECTION_FAILED: {error}。也可用 --socket 显式指定控制入口。"
+                    )
+                })
+        }
+        #[cfg(windows)]
+        {
+            let _ = admin;
+            self.socket
+                .ok_or_else(|| "MEMBER_SOCKET_REQUIRED".to_owned())
+        }
     }
 
     pub(crate) fn with_member(self, run: impl FnOnce(PathBuf) -> ExitCode) -> ExitCode {
-        #[cfg(target_os = "linux")]
         match self.resolve(false) {
             Ok(socket) => run(socket),
             Err(error) => {
-                eprintln!("INSTANCE_SELECTION_FAILED: {error}。也可用 --socket 显式指定控制入口。");
+                eprintln!("{error}");
                 ExitCode::FAILURE
             }
         }
-        #[cfg(windows)]
-        match self.socket {
-            Some(pipe) => run(pipe),
-            None => ExitCode::from(2),
+    }
+}
+
+#[derive(clap::Args)]
+pub(super) struct Connection {
+    #[command(flatten)]
+    pub endpoint: Endpoint,
+    /// 用于管理认证的身份文件
+    #[arg(long, value_name = "FILE")]
+    pub admin_key: Option<PathBuf>,
+    /// 输出 JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+pub(super) fn error_code(error: &bee::ClientError) -> u8 {
+    match error {
+        bee::ClientError::InvalidKey | bee::ClientError::TooLarge => 2,
+        bee::ClientError::Rejected { .. } => 3,
+        bee::ClientError::Unknown { .. } | bee::ClientError::WriteUnknown { .. } => 4,
+        bee::ClientError::Transport(_) | bee::ClientError::InvalidResponse => 1,
+    }
+}
+
+impl Connection {
+    pub(super) fn connect(self) -> Result<bee::Client, (String, u8)> {
+        let socket = self
+            .endpoint
+            .resolve(self.admin_key.is_some())
+            .map_err(|message| (message, 1))?;
+        let client = bee::Client::new(socket);
+        match self.admin_key {
+            Some(file) => client
+                .with_admin(&file)
+                .map_err(|error| (error.to_string(), error_code(&error))),
+            None => Ok(client),
+        }
+    }
+
+    pub(super) fn query(self, method: &str) -> ExitCode {
+        let json = self.json;
+        let result = self.connect().and_then(|client| {
+            client
+                .call(method, serde_json::json!({}))
+                .map_err(|error| (error.to_string(), error_code(&error)))
+        });
+        match result {
+            Ok(value) => match super::output::write(&value, json) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("无法输出查询结果，{error}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err((message, code)) => {
+                eprintln!("{message}");
+                ExitCode::from(code)
+            }
         }
     }
 }

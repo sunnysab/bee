@@ -41,7 +41,7 @@ pub(super) fn run(command: Command) -> ExitCode {
         } => {
             use bee_core::service::grant::guest_id;
             use bee_node::management_rpc::hex;
-            let created = bee_provision::identity::create(&path).map(|identity| {
+            let created = bee::identity::create(&path).map(|identity| {
                 serde_json::json!({
                     "event":"guest_key", "public":hex(&identity.public),
                     "guest":hex(&guest_id(network_id,&identity.public)),

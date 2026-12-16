@@ -31,6 +31,11 @@ impl From<&str> for CliError {
         Self(value.into(), if value == BAD { 2 } else { 1 })
     }
 }
+impl From<bee::ClientError> for CliError {
+    fn from(error: bee::ClientError) -> Self {
+        Self(error.to_string(), super::endpoint::error_code(&error))
+    }
+}
 impl From<bee_core::Error> for CliError {
     fn from(value: bee_core::Error) -> Self {
         Self(value.to_string(), 1)
@@ -76,7 +81,7 @@ impl<'a> Args<'a> {
     }
 
     fn client(&mut self) -> Result<Client> {
-        Connection {
+        let options = super::endpoint::Connection {
             admin_key: self.take("--admin-key").map(PathBuf::from),
             endpoint: super::Endpoint {
                 socket: self.take("--socket").map(PathBuf::from),
@@ -84,15 +89,17 @@ impl<'a> Args<'a> {
                     .take("--instance")
                     .map(str::parse)
                     .transpose()
-                    .map_err(
-                        |error: bee_local_config::network_registry::SelectionError| {
-                            CliError(error.to_string(), 2)
-                        },
-                    )?,
+                    .map_err(|error: bee::network_registry::SelectionError| {
+                        CliError(error.to_string(), 2)
+                    })?,
             },
             json: self.flag("--json"),
-        }
-        .client()
+        };
+        let json = options.json;
+        let rpc = options
+            .connect()
+            .map_err(|(message, code)| CliError(message, code))?;
+        Ok(Client { rpc, json })
     }
     fn take(&mut self, key: &str) -> Option<&'a str> {
         self.options.remove(key)
@@ -341,61 +348,6 @@ pub(super) fn dispatch(matches: &clap::ArgMatches) -> ExitCode {
     }
     args.words.splice(..0, [domain, action]);
     exit(args.client().and_then(|client| run_command(&client, args)))
-}
-
-#[derive(clap::Args)]
-pub(super) struct Connection {
-    #[command(flatten)]
-    endpoint: super::Endpoint,
-    /// 用于管理认证的身份文件
-    #[arg(long, value_name = "FILE")]
-    admin_key: Option<PathBuf>,
-    /// 输出 JSON
-    #[arg(long)]
-    json: bool,
-}
-
-impl Connection {
-    fn client(self) -> Result<Client> {
-        let socket = self
-            .endpoint
-            .resolve(self.admin_key.is_some())
-            .map_err(|error| {
-                CliError(
-                    format!(
-                        "INSTANCE_SELECTION_FAILED: {error}。也可用 --socket 显式指定控制入口。"
-                    ),
-                    1,
-                )
-            })?;
-        let admin = self
-            .admin_key
-            .as_deref()
-            .map(bee_node::identity::load)
-            .transpose()?;
-        Ok(Client {
-            socket,
-            admin,
-            json: self.json,
-        })
-    }
-}
-
-pub(super) enum Status {
-    Node,
-    Connectivity,
-}
-
-pub(super) fn read_status(status: Status, options: Connection) -> ExitCode {
-    let method = match status {
-        Status::Node => "node.status",
-        Status::Connectivity => "connectivity.status",
-    };
-    exit(
-        options
-            .client()
-            .and_then(|client| client.output(&client.call(method, json!({}))?)),
-    )
 }
 
 fn exit(result: Result<()>) -> ExitCode {

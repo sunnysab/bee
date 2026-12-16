@@ -58,7 +58,7 @@ struct Device {
     bootstrap: Vec<String>,
     /// 本机服务实例名，默认使用网络 ID
     #[arg(long, conflicts_with = "local_socket")]
-    instance: Option<bee_local_config::network_registry::Instance>,
+    instance: Option<bee::network_registry::Instance>,
     /// 在状态目录中创建 member.sock
     #[arg(long, requires = "package")]
     local_socket: bool,
@@ -103,7 +103,7 @@ impl Join {
             .package
             .as_deref()
             .ok_or(Error::Invalid("BAD_ONBOARDING_ARGUMENTS"))?;
-        let mut options = bee_provision::JoinOptions::new(package, &self.directory);
+        let mut options = bee::member::JoinOptions::new(package, &self.directory);
         options.config_output = self.config_output.as_deref();
         #[cfg(target_os = "linux")]
         let mut peers = Vec::new();
@@ -117,14 +117,14 @@ impl Join {
             }
             options.bootstraps = &peers;
             options.binds = &binds;
-            use bee_provision::ControlLocation;
+            use bee::member::ControlLocation;
             options.control = match self.device.instance.as_ref() {
                 Some(instance) => ControlLocation::Instance(instance),
                 None if self.device.local_socket => ControlLocation::Local,
                 None => ControlLocation::Network,
             };
         }
-        let joined = bee_provision::join(options)?;
+        let joined = bee::member::join(options)?;
         use bee_node::management_rpc::hex;
         Ok(
             json!({"event":"joined","node":hex(&joined.node_id),"network":hex(&joined.network_id),

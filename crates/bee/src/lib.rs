@@ -1,0 +1,26 @@
+//! Bee 应用接口。离线入网只安装本机材料，运行成员和连接本地管理入口是独立操作。
+pub use bee_core::{Error, NetworkId, NodeId};
+
+#[cfg(any(target_os = "linux", windows))]
+mod client;
+#[cfg(any(target_os = "linux", windows))]
+pub use client::{Client, ClientError, NodeStatus};
+
+#[cfg(any(target_os = "linux", windows))]
+pub mod member;
+#[cfg(any(target_os = "linux", windows))]
+pub use bee_provision::identity;
+
+#[cfg(target_os = "linux")]
+pub use bee_local_config::network_registry;
+#[cfg(target_os = "linux")]
+pub use bee_provision::ticket;
+
+/// Linux 离线建网和成员包签发。
+#[cfg(target_os = "linux")]
+pub mod network {
+    pub use bee_provision::{
+        CreateError, MemberAdd, MemberPackage, NetworkCreated, add_member,
+        create_network as create, refresh_member,
+    };
+}

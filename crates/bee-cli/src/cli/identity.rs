@@ -1,5 +1,5 @@
+use bee::identity;
 use bee_node::management_rpc::hex;
-use bee_provision::identity;
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
 #[derive(clap::Subcommand)]

@@ -8,7 +8,29 @@
 | [bee-platform](../crates/bee-platform) | 设备接入、路由版本与设备代次、Windows Wintun、IP Helper 和命名管道、Linux UDP 选项、原子文件操作 |
 | [bee-node](../crates/bee-node) | Packet Owner、Tokio 执行域、传输、连通性与 Linux TUN |
 | [bee-provision](../crates/bee-provision) | 离线建网、签发、成员包验证与安装 |
+| [bee](../crates/bee) | 应用入口、前台成员运行、本地管理客户端与节点状态 |
 | [bee-cli](../crates/bee-cli) | 命令行、部署入口和构建版本信息 |
+
+## Rust 应用接入
+
+应用可通过 `bee` 库创建身份、加入成员包、运行成员和查询状态。依赖路径相对于调用方的 Cargo.toml。Linux 上另有 `bee::network`、`bee::ticket` 和 `bee::network_registry`。库不依赖 Clap。
+
+```toml
+[dependencies]
+bee = { path = "/absolute/path/to/bee/crates/bee" }
+```
+
+下面的同步函数通过已启动成员的本地控制入口查询公开状态。Linux 使用配置中的 Unix socket，Windows 使用命名管道。请在 Tokio 异步任务之外调用，避免嵌套启动运行时。
+
+```rust
+fn status(socket: &std::path::Path) -> Result<bee::NodeStatus, bee::ClientError> {
+    bee::Client::new(socket).status()
+}
+```
+
+在新设备上先调用 `bee::identity::create`，仅把返回的公钥提供给签发方。调用 `bee::member::join(bee::member::JoinOptions::new(package, directory))` 安装材料，确认返回的 `config_path` 后可用 `bee::member::run` 阻塞运行。安装成功只表示文件已写入。运行前须按平台准备设备权限，应用可达性仍需通过实际收发确认。
+
+管理操作使用 `Client::with_admin` 读取身份。按[管理协议](management-api.md)调用 `call` 查询或用 `write` 提交带幂等键的请求。遇到 `ClientError::WriteUnknown` 时保留方法、幂等键和原参数，先查询写入结果，避免重复提交。
 
 ## 构建与检查
 

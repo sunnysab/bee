@@ -1,12 +1,11 @@
 mod join;
 
-#[cfg(target_os = "linux")]
-use super::admin;
+use super::endpoint::Connection;
 use super::{Endpoint, output::report, result};
 #[cfg(target_os = "linux")]
 use crate::{inspect, onboarding};
+use bee::member::{self, Mode};
 use bee_core::Error;
-use bee_node::service::runtime::{self, Mode};
 use std::{io::IsTerminal, path::PathBuf, process::ExitCode};
 
 #[derive(clap::Subcommand)]
@@ -29,21 +28,10 @@ pub(super) enum Command {
         /// 从注册表读取指定实例的成员配置
         #[cfg(target_os = "linux")]
         #[arg(long, conflicts_with = "config", value_name = "NAME")]
-        instance: Option<bee_local_config::network_registry::Instance>,
+        instance: Option<bee::network_registry::Instance>,
     },
     /// 查看节点状态
-    #[cfg(target_os = "linux")]
-    Status(admin::Connection),
-    /// 查看节点状态
-    #[cfg(windows)]
-    Status {
-        #[arg(long, value_name = "PIPE")]
-        socket: PathBuf,
-        #[arg(long, value_name = "FILE")]
-        admin_key: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
+    Status(Connection),
     /// 通过本地控制入口停止成员
     Stop {
         #[command(flatten)]
@@ -67,7 +55,7 @@ pub(super) enum Command {
     Bench(crate::bench_cli::Args),
     /// 查看本机连通性
     #[cfg(target_os = "linux")]
-    Connectivity(admin::Connection),
+    Connectivity(Connection),
     /// 根据可信网络配置创建设备身份
     #[cfg(target_os = "linux")]
     Init {
@@ -153,7 +141,7 @@ pub(super) fn run(command: Command) -> ExitCode {
             let config = match config {
                 Some(path) => path,
                 #[cfg(target_os = "linux")]
-                None => match bee_local_config::network_registry::resolve(instance.as_ref()) {
+                None => match bee::network_registry::resolve(instance.as_ref()) {
                     Ok(network) => network.member_config,
                     Err(error) => {
                         eprintln!("INSTANCE_SELECTION_FAILED: {error}");
@@ -167,29 +155,20 @@ pub(super) fn run(command: Command) -> ExitCode {
                 RunMode::Host => Mode::Host,
                 RunMode::Userspace => Mode::Userspace,
             };
-            #[cfg(target_os = "linux")]
-            let started = {
-                let path = if config.is_dir() {
-                    onboarding::checked_directory(&config).map(|dir| dir.join("member.toml"))
-                } else {
-                    Ok(config)
-                };
-                path.and_then(|path| runtime::run(&path, policy.as_deref(), mode))
-            };
             #[cfg(windows)]
-            let started = runtime::run(&config, mode);
-            result("MEMBER_FAILED", started)
+            let policy: Option<PathBuf> = None;
+            result(
+                "MEMBER_FAILED",
+                member::run(member::RunOptions {
+                    config: &config,
+                    policy: policy.as_deref(),
+                    mode,
+                }),
+            )
         }
+        Command::Status(options) => options.query("node.status"),
         #[cfg(target_os = "linux")]
-        Command::Status(options) => admin::read_status(admin::Status::Node, options),
-        #[cfg(windows)]
-        Command::Status {
-            socket,
-            admin_key,
-            json,
-        } => super::member_windows::request(&socket, admin_key.as_deref(), json),
-        #[cfg(target_os = "linux")]
-        Command::Connectivity(options) => admin::read_status(admin::Status::Connectivity, options),
+        Command::Connectivity(options) => options.query("connectivity.status"),
         Command::Stop { control, json } => control
             .with_member(|socket| super::endpoint::control(&socket, r#"{"op":"stop"}"#, json)),
         #[cfg(target_os = "linux")]

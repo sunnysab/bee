@@ -1,0 +1,18 @@
+[package]
+name = "bee"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bee 建网、成员入网、运行和本地管理接口"
+
+[dependencies]
+bee-core = { path = "../bee-core" }
+bee-node = { path = "../bee-node" }
+bee-provision = { path = "../bee-provision" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2.0.21"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bee-local-config = { path = "../bee-local-config" }

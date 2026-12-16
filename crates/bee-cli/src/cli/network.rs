@@ -45,7 +45,7 @@ pub(super) fn run(command: Command) -> ExitCode {
 
 fn create(options: Create) -> ExitCode {
     let cidrs: Vec<_> = options.cidrs.iter().map(String::as_str).collect();
-    let created = match bee_provision::create_network(&options.name, &cidrs, &options.output) {
+    let created = match bee::network::create(&options.name, &cidrs, &options.output) {
         Ok(created) => created,
         Err(error) => {
             eprintln!("NETWORK_CREATE_FAILED: {error}");

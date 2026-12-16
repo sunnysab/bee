@@ -14,8 +14,6 @@ mod identity;
 mod management;
 #[cfg(any(target_os = "linux", windows))]
 mod member;
-#[cfg(windows)]
-mod member_windows;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(any(target_os = "linux", windows))]

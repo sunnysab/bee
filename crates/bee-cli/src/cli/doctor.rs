@@ -98,7 +98,7 @@ pub(super) struct Options {
     config: Option<PathBuf>,
     /// 从注册表读取指定实例的配置和控制入口
     #[arg(long,conflicts_with_all=["socket","config"],value_name="NAME")]
-    instance: Option<bee_local_config::network_registry::Instance>,
+    instance: Option<bee::network_registry::Instance>,
     /// 覆盖配置中的本地控制入口
     #[arg(long, requires = "config", value_name = "PATH")]
     socket: Option<PathBuf>,
@@ -389,17 +389,9 @@ fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool),
 }
 fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Value, String> {
     let params = target.map_or_else(|| json!({}), |t| json!({"peering_target": t.ip}));
-    let request =
-        json!({"v":1,"id":"bee-doctor","method":"node.status","params":params}).to_string();
-    let response = bee_node::control(socket, &request)
-        .map_err(|error| format!("{}: {error}", socket.display()))?;
-    if response["v"] != 1 || response["id"] != "bee-doctor" || !response["result"].is_object() {
-        return Err(format!(
-            "无法读取运行状态: {}",
-            response.get("error").unwrap_or(&Value::Null)
-        ));
-    }
-    Ok(response["result"].clone())
+    bee::Client::new(socket)
+        .call("node.status", params)
+        .map_err(|error| format!("无法读取 {} 的运行状态，{error}", socket.display()))
 }
 fn legacy_status(socket: &Path) -> Result<Value, String> {
     let value =
@@ -605,7 +597,7 @@ fn inspect(options: &Options) -> Report {
     }
     let path = match &options.config {
         Some(path) => path.clone(),
-        None => match bee_local_config::network_registry::resolve(options.instance.as_ref()) {
+        None => match bee::network_registry::resolve(options.instance.as_ref()) {
             Ok(network) => network.member_config,
             Err(error) => {
                 report.add(

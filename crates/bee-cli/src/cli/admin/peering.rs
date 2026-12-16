@@ -177,7 +177,7 @@ pub(super) fn issue(client: &Client, args: &mut Args<'_>) -> Result<()> {
     let output = std::path::absolute(args.get("--out")?)?;
     let key = args.take("--key");
     args.finish()?;
-    if client.admin.is_none() || holder == [0; 32] || revision == 0 {
+    if client.rpc.admin_public_key().is_none() || holder == [0; 32] || revision == 0 {
         return Err(BAD.into());
     }
     let params = json!({

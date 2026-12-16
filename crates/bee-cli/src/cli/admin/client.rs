@@ -1,102 +1,27 @@
-//! Local typed RPC transport, pagination, and result delivery.
-use super::{BAD, CliError, REQUEST_LIMIT, RESPONSE, Result, check_hex, read_bounded};
+//! 管理命令的分页、业务参数与结果展示。
+use super::{CliError, RESPONSE, Result, check_hex, read_bounded};
 use bee_core::{identity::Identity, management::OpId};
 use bee_node::{
     management_rpc::{decode, hex},
     network_config::{self, NetworkConfig, NetworkPlan},
 };
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, io::Write, path::Path};
 
 pub(super) struct Client {
-    pub(super) socket: PathBuf,
-    pub(super) admin: Option<Identity>,
+    pub(super) rpc: bee::Client,
     pub(super) json: bool,
 }
 
 impl Client {
     pub(super) fn call(&self, method: &str, params: Value) -> Result<Value> {
-        self.exchange(json!({"v":1,"id":"bee-cli","method":method,"params":params}))
+        self.rpc.call(method, params).map_err(Into::into)
     }
 
     pub(super) fn write(&self, method: &str, params: Value, key: Option<&str>) -> Result<Value> {
-        let generated;
-        let key = match key {
-            Some(key) => request_key(key)?,
-            None => {
-                generated = hex(&bee_core::random::<16>()?);
-                &generated
-            }
-        };
-        let request =
-            json!({"v":1,"id":"bee-cli","method":method,"params":params,"idempotency_key":key});
-        self.exchange(request).map_err(|mut error| {
-            if error.1 == 4 {
-                error
-                    .0
-                    .push_str(&format!(" (method={method}, key={key:?})"));
-            }
-            error
-        })
+        self.rpc.write(method, params, key).map_err(Into::into)
     }
 
-    fn exchange(&self, request: Value) -> Result<Value> {
-        let request = request.to_string();
-        if request.len() >= REQUEST_LIMIT {
-            return Err(CliError("MANAGEMENT_REQUEST_TOO_LARGE".into(), 2));
-        }
-        let response = match &self.admin {
-            Some(admin) => bee_node::control_admin(&self.socket, &request, admin),
-            None => bee_node::control(&self.socket, &request),
-        }
-        .map_err(|error| {
-            let code = if matches!(error, bee_core::Error::Invalid("CONTROL_RESULT_UNKNOWN")) {
-                4
-            } else {
-                1
-            };
-            CliError(format!("MANAGEMENT_CONTROL_FAILED: {error}"), code)
-        })?;
-        if response["v"] != 1 {
-            return Err(RESPONSE.into());
-        }
-        if response.get("id") == Some(&Value::Null)
-            && response.get("result").is_none()
-            && response["error"]["code"] == "UNAUTHENTICATED"
-        {
-            let message = string(&response["error"], "message").unwrap_or("");
-            return Err(CliError(
-                format!("MANAGEMENT_REJECTED: UNAUTHENTICATED {message}"),
-                3,
-            ));
-        }
-        if response["id"] != "bee-cli" {
-            return Err(RESPONSE.into());
-        }
-        let Value::Object(mut response) = response else {
-            return Err(RESPONSE.into());
-        };
-        match (response.remove("result"), response.remove("error")) {
-            (Some(result), None) if result.is_object() => Ok(result),
-            (None, Some(error)) => {
-                let code = string(&error, "code")?;
-                let message = string(&error, "message").unwrap_or("");
-                if code == "RESULT_UNKNOWN" {
-                    Err(CliError(format!("MANAGEMENT_RESULT_UNKNOWN: {message}"), 4))
-                } else {
-                    Err(CliError(
-                        format!("MANAGEMENT_REJECTED: {code} {message}"),
-                        3,
-                    ))
-                }
-            }
-            _ => Err(RESPONSE.into()),
-        }
-    }
     pub(super) fn author_head(&self, author: &Identity, proof: &OpId) -> Result<Value> {
         let mut params = json!({"author_public":hex(&author.public())});
         if *proof != [0; 32] {
@@ -267,11 +192,7 @@ impl List {
     }
 }
 pub(super) fn request_key(key: &str) -> Result<&str> {
-    if (16..=128).contains(&key.len()) && key.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
-        Ok(key)
-    } else {
-        Err(BAD.into())
-    }
+    bee::Client::request_key(key).map_err(Into::into)
 }
 
 pub(super) fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {

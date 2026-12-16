@@ -1,0 +1,188 @@
+//! 每次请求只提交一次。连接断开或结果未知时，由调用方决定如何查询结果。
+use bee_core::{Error, NetworkId, NodeId, identity::Identity};
+use bee_node::management_rpc::{Hex, hex};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("MANAGEMENT_REQUEST_TOO_LARGE")]
+    TooLarge,
+    #[error("MANAGEMENT_BAD_ARGUMENTS")]
+    InvalidKey,
+    #[error("MANAGEMENT_CONTROL_FAILED: {0}")]
+    Transport(#[source] Error),
+    #[error("MANAGEMENT_BAD_RESPONSE")]
+    InvalidResponse,
+    #[error("MANAGEMENT_REJECTED: {code} {message}")]
+    Rejected { code: String, message: String },
+    #[error("MANAGEMENT_RESULT_UNKNOWN: {message}")]
+    Unknown { message: String },
+    #[error("MANAGEMENT_RESULT_UNKNOWN: method={method}, key={key:?}")]
+    WriteUnknown {
+        method: String,
+        key: String,
+        #[source]
+        source: Box<ClientError>,
+    },
+}
+
+/// 各平台共有的节点状态。缺少业务地址时返回 None。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeStatus {
+    pub node: NodeId,
+    pub network: NetworkId,
+    pub management_ready: bool,
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+}
+
+#[derive(Deserialize)]
+struct StatusResponse {
+    #[cfg_attr(target_os = "linux", serde(rename = "node_id"))]
+    node: Hex<32>,
+    #[cfg_attr(target_os = "linux", serde(rename = "network_id"))]
+    network: Hex<6>,
+    management_ready: bool,
+    node_ipv4: Option<Ipv4Addr>,
+    node_ipv6: Option<Ipv6Addr>,
+}
+
+/// 本地同步管理客户端。使用成员 socket 或管理 socket，Windows 使用命名管道。
+pub struct Client {
+    socket: PathBuf,
+    admin: Option<Identity>,
+}
+
+impl Client {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+            admin: None,
+        }
+    }
+
+    pub fn with_admin(mut self, file: &Path) -> Result<Self, ClientError> {
+        self.admin = Some(bee_node::identity::load(file).map_err(ClientError::Transport)?);
+        Ok(self)
+    }
+
+    pub fn admin_public_key(&self) -> Option<[u8; 32]> {
+        self.admin.as_ref().map(Identity::public)
+    }
+
+    pub fn status(&self) -> Result<NodeStatus, ClientError> {
+        let response: StatusResponse = serde_json::from_value(self.call("node.status", json!({}))?)
+            .map_err(|_| ClientError::InvalidResponse)?;
+        Ok(NodeStatus {
+            node: response.node.0,
+            network: response.network.0,
+            management_ready: response.management_ready,
+            ipv4: response.node_ipv4,
+            ipv6: response.node_ipv6,
+        })
+    }
+
+    /// 调用不需要幂等键的管理方法。
+    pub fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
+        self.exchange(method, params, None)
+    }
+
+    /// 写入操作可指定幂等键。提交后结果无法确认时，错误保留方法名和实际使用的键。
+    pub fn write(
+        &self,
+        method: &str,
+        params: Value,
+        key: Option<&str>,
+    ) -> Result<Value, ClientError> {
+        let generated;
+        let key = match key {
+            Some(key) => Self::request_key(key)?,
+            None => {
+                generated = hex(&bee_core::random::<16>().map_err(ClientError::Transport)?);
+                &generated
+            }
+        };
+        self.exchange(method, params, Some(key))
+            .map_err(|error| match error {
+                ClientError::Unknown { .. } | ClientError::InvalidResponse => {
+                    ClientError::WriteUnknown {
+                        method: method.to_owned(),
+                        key: key.to_owned(),
+                        source: Box::new(error),
+                    }
+                }
+                other => other,
+            })
+    }
+
+    pub fn request_key(key: &str) -> Result<&str, ClientError> {
+        if (16..=128).contains(&key.len()) && key.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+        {
+            Ok(key)
+        } else {
+            Err(ClientError::InvalidKey)
+        }
+    }
+
+    fn exchange(
+        &self,
+        method: &str,
+        params: Value,
+        key: Option<&str>,
+    ) -> Result<Value, ClientError> {
+        // 每个连接只提交一个请求，响应必须回显同一 ID。
+        const ID: &str = "bee-cli";
+        let mut request = json!({"v":1,"id":ID,"method":method,"params":params});
+        if let Some(key) = key {
+            request["idempotency_key"] = key.into();
+        }
+        let request = request.to_string();
+        if request.len() >= bee_node::CONTROL_REQUEST_LIMIT {
+            return Err(ClientError::TooLarge);
+        }
+        let mut response = match &self.admin {
+            Some(admin) => bee_node::control_admin(&self.socket, &request, admin),
+            None => bee_node::control(&self.socket, &request),
+        }
+        .map_err(|error| match error {
+            Error::Invalid("CONTROL_RESULT_UNKNOWN") => ClientError::Unknown {
+                message: error.to_string(),
+            },
+            other => ClientError::Transport(other),
+        })?;
+        if response["v"] != 1 {
+            return Err(ClientError::InvalidResponse);
+        }
+        // 管理认证在读取请求前完成，因此认证失败时尚无请求 ID。
+        let unauthenticated = response.get("id") == Some(&Value::Null)
+            && response.get("result").is_none()
+            && response["error"]["code"] == "UNAUTHENTICATED";
+        if response["id"] != ID && !unauthenticated {
+            return Err(ClientError::InvalidResponse);
+        }
+        let response = response
+            .as_object_mut()
+            .ok_or(ClientError::InvalidResponse)?;
+        match (response.remove("result"), response.remove("error")) {
+            (Some(result @ Value::Object(_)), None) => Ok(result),
+            (None, Some(error)) => {
+                let code = error["code"].as_str().ok_or(ClientError::InvalidResponse)?;
+                let message = error["message"].as_str().unwrap_or_default().to_owned();
+                if code == "RESULT_UNKNOWN" {
+                    Err(ClientError::Unknown { message })
+                } else {
+                    Err(ClientError::Rejected {
+                        code: code.to_owned(),
+                        message,
+                    })
+                }
+            }
+            _ => Err(ClientError::InvalidResponse),
+        }
+    }
+}
