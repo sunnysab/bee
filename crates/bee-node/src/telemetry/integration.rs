@@ -45,13 +45,13 @@ fn disabled_statistics_preserve_delivery_session_and_counter() {
 fn config_submit_rejection_is_counted_without_management() {
     use bee_core::{
         identity::Identity,
-        management::{Action, AddMember, Claims, Op, PERMANENT},
+        management::{Action, AddMember, Op, OperationClaims, PERMANENT},
     };
     let mut nodes = setup_hop(1, &[], false).unwrap();
     let root = Identity::generate().unwrap();
     let operation = Op::signed(
         &root,
-        Claims {
+        OperationClaims {
             network: nodes[0].trust.network,
             epoch: 1,
             author_seq: 1,

@@ -734,7 +734,7 @@ mod tests {
         parents.sort();
         Record::signed(
             who,
-            super::super::Claims {
+            super::super::RecordClaims {
                 kind: Kind::Policy,
                 network: NET,
                 issuer_revision: 1,

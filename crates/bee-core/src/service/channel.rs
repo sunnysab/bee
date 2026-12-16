@@ -646,7 +646,7 @@ mod tests {
     use crate::{
         membership::{Ticket, TicketClaims},
         service::{
-            Claims, Kind,
+            Kind, RecordClaims,
             grant::{Grant, Revocation},
             policy::{Effect, Event, Key},
         },
@@ -671,7 +671,7 @@ mod tests {
     ) -> Record {
         Record::signed(
             owner,
-            Claims {
+            RecordClaims {
                 kind,
                 network,
                 issuer_revision: 1,

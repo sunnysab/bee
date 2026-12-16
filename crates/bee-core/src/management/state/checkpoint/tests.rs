@@ -10,7 +10,7 @@ fn append(state: &mut State, action: Action) -> Commit {
     let at = NOW + seq;
     let op = Op::signed(
         &root(),
-        Claims {
+        OperationClaims {
             network: NET,
             epoch: 1,
             author_seq: seq,
@@ -167,7 +167,7 @@ fn old_or_tampered_signed_snapshots_cannot_restore_revoked_capabilities() {
     let peer = State::decode_store(&image, NET, root().public(), 1).unwrap();
     let op = Op::signed(
         &admin,
-        Claims {
+        OperationClaims {
             network: NET,
             epoch: 1,
             author_seq: 1,
@@ -255,7 +255,7 @@ fn local_recovery_keeps_fail_closed_flags_and_compacted_root_fork_detection() {
 fn commit_len(action: Action) -> usize {
     let op = Op::signed(
         &root(),
-        Claims {
+        OperationClaims {
             network: NET,
             epoch: 1,
             author_seq: 1,
@@ -288,7 +288,7 @@ fn signed(seq: u64, action: Action) -> Op {
     let at = NOW + seq;
     Op::signed(
         &root(),
-        Claims {
+        OperationClaims {
             network: NET,
             epoch: 1,
             author_seq: seq,
@@ -409,7 +409,7 @@ fn incremental_commit_bytes_match_the_encoded_image() {
         let at = NOW + seq;
         let op = Op::signed(
             &root(),
-            Claims {
+            OperationClaims {
                 network: NET,
                 epoch: 1,
                 author_seq: seq,
@@ -474,7 +474,7 @@ fn compaction_returns_the_whole_commit_budget() {
         let at = NOW + seq;
         let op = Op::signed(
             &root(),
-            Claims {
+            OperationClaims {
                 network: NET,
                 epoch: 1,
                 author_seq: seq,
@@ -518,7 +518,7 @@ fn restored_images_rebuild_the_commit_byte_counter() {
         let at = NOW + seq;
         let op = Op::signed(
             &root(),
-            Claims {
+            OperationClaims {
                 network: NET,
                 epoch: 1,
                 author_seq: seq,
@@ -737,7 +737,7 @@ fn parent_bearing_op_at_the_boundary_fails_closed_in_accept() {
     let at = NOW + 2;
     let op = Op::signed(
         &root(),
-        Claims {
+        OperationClaims {
             network: NET,
             epoch: 1,
             author_seq: 2,
@@ -809,7 +809,7 @@ fn capacity_latch_leaves_a_reason_and_a_diagnostic_across_restart() {
     let at = NOW + 2;
     let op = Op::signed(
         &root(),
-        Claims {
+        OperationClaims {
             network: NET,
             epoch: 1,
             author_seq: 2,

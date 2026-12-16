@@ -2332,14 +2332,14 @@ mod tests {
         transit: Option<bee_core::peering::transit::TransitScope>,
     ) {
         use bee_core::management::{
-            self as gov, Action, Claims, Op, PERMANENT, PeeringApproval, State,
+            self as gov, Action, Op, OperationClaims, PERMANENT, PeeringApproval, State,
         };
         let network = declaration.recipient;
         let mut state = State::new(network, root.public(), 1).unwrap();
         let mut apply = |action| {
             let op = Op::signed(
                 root,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: state.next_root_sequence().unwrap(),
@@ -2376,7 +2376,7 @@ mod tests {
                 pool: [1; 16],
                 node,
                 address: [10, network[0], 0, octet].into(),
-                kind: gov::ClaimKind::Static,
+                kind: gov::AddressClaimKind::Static,
                 generation: 1,
                 valid_until: PERMANENT,
             }));

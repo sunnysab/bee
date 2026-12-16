@@ -4,7 +4,7 @@ use bee_core::{
     Error,
     identity::Identity,
     management::{
-        Action, AddMember, Claims, GrantCapability, MANAGE_MEMBERS, Op, OpId, PERMANENT,
+        Action, AddMember, GrantCapability, MANAGE_MEMBERS, Op, OpId, OperationClaims, PERMANENT,
         RevokeCapability, Scope, principal_id,
     },
 };
@@ -49,7 +49,7 @@ fn propose(
 ) -> Result<State> {
     let op = Op::signed(
         signer,
-        Claims {
+        OperationClaims {
             network: NET,
             epoch: EPOCH,
             author_seq,

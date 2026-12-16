@@ -3,7 +3,7 @@ use bee_core::membership::Ticket;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     identity::network_id,
-    management::{ClaimKind, MAX_SNAPSHOT, RealmId, State},
+    management::{AddressClaimKind, MAX_SNAPSHOT, RealmId, State},
 };
 use bee_node::{identity, network_config::NetworkConfig};
 use std::{io::ErrorKind, net::IpAddr, path::Path};
@@ -125,7 +125,7 @@ pub(super) fn verify_with_identity(
         return Err(Error::Invalid("JOIN_REALM_MISMATCH"));
     }
     let claim = state.claims().into_iter().find(|claim| {
-        claim.node == device.id() && claim.realm == realm && claim.kind == ClaimKind::Static
+        claim.node == device.id() && claim.realm == realm && claim.kind == AddressClaimKind::Static
     });
     let pool = claim.as_ref().and_then(|claim| {
         pools

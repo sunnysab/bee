@@ -1185,7 +1185,7 @@ impl Node {
             .map(|view| {
                 view.entries
                     .into_iter()
-                    .filter(|entry| entry.kind != bee_core::management::ClaimKind::Guest)
+                    .filter(|entry| entry.kind != bee_core::management::AddressClaimKind::Guest)
                     .map(|entry| (entry.address, entry.node))
                     .collect()
             })

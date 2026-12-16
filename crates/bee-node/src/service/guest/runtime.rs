@@ -18,7 +18,7 @@ use bee_core::{
     identity::Identity,
     label::Labels,
     service::{
-        Claims, Kind, Record,
+        Kind, Record, RecordClaims,
         channel::VerifiedGuestContext,
         grant::{Capability, Consent, guest_id},
         guest::credential_version,
@@ -255,7 +255,7 @@ fn consent(
     };
     let record = Record::signed(
         identity,
-        Claims {
+        RecordClaims {
             kind: Kind::GuestConsent,
             network: proof.grant.claims.network,
             issuer_revision: 0,

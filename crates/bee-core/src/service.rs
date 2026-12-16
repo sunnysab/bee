@@ -83,7 +83,7 @@ impl Kind {
 /// Signed claims. `issuer_revision` is the membership revision of the signer, and is
 /// exactly zero only for `GuestConsent`, which no FullMember may issue.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Claims {
+pub struct RecordClaims {
     pub kind: Kind,
     pub network: NetworkId,
     /// membership revision at issue time; `0` only for `GuestConsent`.
@@ -99,7 +99,7 @@ pub struct Claims {
     pub expires: u64,
 }
 
-impl Claims {
+impl RecordClaims {
     fn validate(&self) -> Result<()> {
         if self.network == [0; 6] {
             return Err(Error::Invalid("ZERO_NETWORK"));
@@ -137,7 +137,7 @@ impl Claims {
 /// replay, renewal and authorization are deliberately absent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
-    pub claims: Claims,
+    pub claims: RecordClaims,
     /// Ed25519 public key that signed this object; the same key must verify it.
     pub origin: [u8; 32],
     /// Opaque type body, 1..=625 bytes; its format depends on the object kind.
@@ -148,7 +148,7 @@ pub struct Record {
 
 impl Record {
     /// Signs `body` with `identity`; `origin` becomes the signer's Ed25519 public key.
-    pub fn signed(identity: &Identity, claims: Claims, body: Vec<u8>) -> Result<Self> {
+    pub fn signed(identity: &Identity, claims: RecordClaims, body: Vec<u8>) -> Result<Self> {
         let mut record = Self {
             claims,
             origin: identity.public(),
@@ -189,7 +189,7 @@ impl Record {
             return Err(Error::Invalid("BAD_RECORD_LENGTH"));
         }
         let record = Self {
-            claims: Claims {
+            claims: RecordClaims {
                 kind: Kind::from_byte(bytes[4])?,
                 network: bytes[5..11].try_into().expect("width checked"),
                 issuer_revision: u64::from_be_bytes(
@@ -333,8 +333,8 @@ mod tests {
         }
     }
 
-    fn claims(kind: Kind) -> Claims {
-        Claims {
+    fn claims(kind: Kind) -> RecordClaims {
+        RecordClaims {
             kind,
             network: NET,
             issuer_revision: if kind == Kind::GuestConsent { 0 } else { 7 },

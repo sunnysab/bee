@@ -3,7 +3,8 @@
 use super::*;
 use bee_core::identity::Identity;
 use bee_core::management::{
-    Action, AddMember, Claims, Effect, PERMANENT, PacketAddrMatch, PacketFilterRule, PacketProto,
+    Action, AddMember, Effect, OperationClaims, PERMANENT, PacketAddrMatch, PacketFilterRule,
+    PacketProto,
 };
 
 const NET: NetworkId = [0x7a; 6];
@@ -12,8 +13,8 @@ const NOW: u64 = 1_800_000_000;
 const PEER_A: NodeId = [0x31; 32];
 const PEER_B: NodeId = [0x32; 32];
 
-fn claims(seq: u64) -> Claims {
-    Claims {
+fn claims(seq: u64) -> OperationClaims {
+    OperationClaims {
         network: NET,
         epoch: EPOCH,
         author_seq: seq,
@@ -243,7 +244,7 @@ fn packet_roundtrips_and_rejects_bad_lengths() {
         Message::Record(commits[0].clone()),
         Message::Ack { head: (1, id) },
         Message::Checkpoint(vec![1; 156]),
-        Message::Claim(vec![2; CLAIM_LEN]),
+        Message::AddressClaim(vec![2; CLAIM_LEN]),
         Message::Proposal(op),
         Message::SnapshotManifest {
             id: [3; 32],
@@ -578,7 +579,7 @@ fn relayed_seals_verify_and_a_digest_claim_never_disables() {
     assert!(effects.candidate.is_none());
 
     // IPAM is not enabled in this test, so a claim is refused instead of faked.
-    let claim = packet(Message::Claim(vec![3; CLAIM_LEN]));
+    let claim = packet(Message::AddressClaim(vec![3; CLAIM_LEN]));
     assert!(matches!(
         sync.receive(PEER_B, &claim, &state, NOW, NOW, true),
         Err(Error::Invalid("IPAM_NOT_ENABLED"))

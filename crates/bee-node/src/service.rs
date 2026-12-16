@@ -34,7 +34,7 @@ use bee_core::{
     management::{self, MANAGE_ACL, PUBLISH_SERVICES, Scope, principal_id},
     membership::{Members, Ticket},
     service::{
-        Claims, Kind, Record,
+        Kind, Record, RecordClaims,
         exposure::Lease,
         grant::{Grant, Revocation},
         policy::{self, Apply, Decision, Event, Key},
@@ -734,7 +734,7 @@ impl Plane {
             .ok_or(Error::Invalid("SERVICE_SEQUENCE_EXHAUSTED"))?;
         let r = Record::signed(
             identity,
-            Claims {
+            RecordClaims {
                 kind,
                 network: member.network,
                 issuer_revision: member.revision,

@@ -148,7 +148,7 @@ pub(super) fn prepare_management(
     identities: [Identity; 2],
     wall: u64,
 ) {
-    use bee_core::management::{self as gov, Action, Claims, Op, PERMANENT, State};
+    use bee_core::management::{self as gov, Action, Op, OperationClaims, PERMANENT, State};
 
     // Minimal durable counterpart of autonomy::tests::Lab::management_state:
     // keep its network, realm, pools and per-index addresses, without service capabilities.
@@ -156,7 +156,7 @@ pub(super) fn prepare_management(
     let mut apply = |action| {
         let op = Op::signed(
             root,
-            Claims {
+            OperationClaims {
                 network: [7; 6],
                 epoch: 1,
                 author_seq: state.next_root_sequence().unwrap(),
@@ -208,7 +208,7 @@ pub(super) fn prepare_management(
                 pool,
                 node: identity.id(),
                 address: address.parse().unwrap(),
-                kind: gov::ClaimKind::Static,
+                kind: gov::AddressClaimKind::Static,
                 generation: 1,
                 valid_until: PERMANENT,
             }));

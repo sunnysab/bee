@@ -35,7 +35,7 @@ fn remove(expected_op: OpId) -> Action {
 fn proposal(state: &State, author: &Identity, proof: OpId, action: Action) -> Op {
     Op::signed(
         author,
-        Claims {
+        OperationClaims {
             network: NET,
             epoch: 1,
             author_seq: state

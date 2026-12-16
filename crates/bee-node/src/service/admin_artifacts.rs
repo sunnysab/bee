@@ -107,12 +107,12 @@ pub(super) fn admit(params: Value, node: &mut Node, wall: u64, now: u64) -> Resu
 #[serde(deny_unknown_fields)]
 struct AuthorityInput {
     authority_ref: Hex<32>,
-    claims: Claims,
+    claims: TicketParameters,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Claims {
+struct TicketParameters {
     network: Hex<6>,
     subject: Hex<32>,
     revision: Decimal,

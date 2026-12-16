@@ -3,7 +3,7 @@ mod common;
 
 use bee_core::{
     identity::Identity,
-    management::{Access, ClaimKind, State, node_resource},
+    management::{Access, AddressClaimKind, State, node_resource},
     membership::Ticket,
 };
 use bee_node::network_config::NetworkConfig;
@@ -72,7 +72,7 @@ fn packaged_snapshot_static_claims_match_network_reservations() {
     let mut actual: Vec<_> = state
         .claims()
         .into_iter()
-        .filter(|claim| claim.kind == ClaimKind::Static)
+        .filter(|claim| claim.kind == AddressClaimKind::Static)
         .map(|claim| {
             println!(
                 "node={} address={} kind={:?} realm={}",
@@ -94,7 +94,7 @@ fn packaged_snapshot_static_claims_match_network_reservations() {
     let mut expected: Vec<_> = config
         .ip_reservations
         .values()
-        .filter(|claim| claim.kind == ClaimKind::Static)
+        .filter(|claim| claim.kind == AddressClaimKind::Static)
         .map(|claim| {
             (
                 claim.claim,
@@ -234,7 +234,7 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
         .find(|claim| claim.node == first.id())
         .unwrap();
     assert_eq!(claim.address.to_string(), "10.94.0.1");
-    assert_eq!(claim.kind, ClaimKind::Static);
+    assert_eq!(claim.kind, AddressClaimKind::Static);
     assert_eq!(claim.valid_until, u64::MAX);
     let output = add(&net, &second.public(), &dir.path().join("second"));
     assert!(output.status.success(), "{output:?}");

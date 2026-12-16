@@ -109,7 +109,7 @@ pub enum Message {
         head: (u64, CommitId),
     },
     Checkpoint(Vec<u8>),
-    Claim(Vec<u8>),
+    AddressClaim(Vec<u8>),
     Proposal(Op),
     SnapshotManifest {
         id: [u8; 32],
@@ -135,7 +135,7 @@ impl Message {
             Self::Record(_) => 4,
             Self::Ack { .. } => 5,
             Self::Checkpoint(_) => 6,
-            Self::Claim(_) => 7,
+            Self::AddressClaim(_) => 7,
             Self::Proposal(_) => 8,
             Self::SnapshotManifest { .. } => 9,
             Self::SnapshotFetch { .. } => 10,
@@ -208,7 +208,7 @@ impl Message {
                 }
                 blob(&mut out, bytes, CHECKPOINT_LEN)?;
             }
-            Self::Claim(bytes) => {
+            Self::AddressClaim(bytes) => {
                 if bytes.len() != CLAIM_LEN {
                     return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_LENGTH"));
                 }
@@ -277,7 +277,7 @@ impl Message {
                 if bytes.len() != CLAIM_LEN {
                     return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_LENGTH"));
                 }
-                Self::Claim(bytes.to_vec())
+                Self::AddressClaim(bytes.to_vec())
             }
             8 => Self::Proposal(Op::decode(r.bytes(MAX_OP)?)?),
             9 => {
@@ -687,7 +687,7 @@ impl Sync {
             | Message::PeeringGrantResponse { .. }
             | Message::TransitRenew { .. }
             | Message::TransitRenewed { .. } => Err(Error::Invalid("PEERING_DIRECT_ONLY")),
-            Message::Claim(_) => Err(Error::Invalid("IPAM_NOT_ENABLED")),
+            Message::AddressClaim(_) => Err(Error::Invalid("IPAM_NOT_ENABLED")),
             Message::Proposal(op) => {
                 op.verify(self.network, self.epoch, wall)?;
                 Ok(Effects {

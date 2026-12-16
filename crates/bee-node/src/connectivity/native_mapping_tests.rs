@@ -11,8 +11,8 @@ use bee_core::{
     Error, Result,
     identity::{Identity, network_id},
     management::{
-        Action, AddMember, ClaimKind, Claims, DhtMode, Op, PERMANENT, PoolKind, ReserveAddress,
-        SetConnectivityPolicy, SetIpPool,
+        Action, AddMember, AddressClaimKind, DhtMode, Op, OperationClaims, PERMANENT, PoolKind,
+        ReserveAddress, SetConnectivityPolicy, SetIpPool,
     },
     native::{Host, Limits, MappingProtocol, Spec},
 };
@@ -679,7 +679,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
             pool: [41; 16],
             node: node_id,
             address: "10.0.0.1".parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: member_expires,
         }),
@@ -695,7 +695,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         .map(|(i, action)| {
             Op::signed(
                 &root,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: i as u64 + 1,
@@ -1199,7 +1199,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
             pool: [41; 16],
             node: node_id,
             address: "10.0.0.1".parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: member_expires,
         }),
@@ -1215,7 +1215,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
         .map(|(i, action)| {
             Op::signed(
                 &root,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: i as u64 + 1,

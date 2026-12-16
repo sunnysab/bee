@@ -218,7 +218,9 @@ impl GrantIssuer {
         }
         let slot = ipam
             .owner_slot_at(address.address, governance, wall)
-            .filter(|slot| slot.claim.node == member && slot.claim.kind != super::ClaimKind::Guest)
+            .filter(|slot| {
+                slot.claim.node == member && slot.claim.kind != super::AddressClaimKind::Guest
+            })
             .ok_or(Error::Invalid("PEERING_ADDRESS_OWNER"))?;
         if slot.claim.generation != address.generation || slot.claim.valid_until != address.expires
         {

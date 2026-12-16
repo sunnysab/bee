@@ -345,7 +345,7 @@ mod tests {
         NetworkId, NodeId,
         identity::Identity,
         membership::{Ticket, TicketClaims},
-        service::{Claims, Kind, Record},
+        service::{Kind, Record, RecordClaims},
     };
     use std::{path::PathBuf, time::Duration};
 
@@ -384,7 +384,7 @@ mod tests {
     fn row(root: &Identity, subject: &Identity) -> Row {
         let record = Record::signed(
             subject,
-            Claims {
+            RecordClaims {
                 kind: Kind::Policy,
                 network: NET,
                 issuer_revision: 1,

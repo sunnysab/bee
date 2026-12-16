@@ -2,7 +2,7 @@
 use bee_core::{
     NetworkId, NodeId, Result,
     identity::Identity,
-    management::{self as gov, Action, Claims, Op, PERMANENT, State},
+    management::{self as gov, Action, Op, OperationClaims, PERMANENT, State},
     membership::{Ticket, TicketClaims},
 };
 use std::{net::Ipv4Addr, path::PathBuf};
@@ -40,7 +40,7 @@ pub(super) fn management_state(
     let mut apply = |action| -> Result<()> {
         let op = Op::signed(
             root,
-            Claims {
+            OperationClaims {
                 network,
                 epoch: 1,
                 author_seq: state.next_root_sequence()?,
@@ -85,7 +85,7 @@ pub(super) fn management_state(
             pool: [1; 16],
             node,
             address: address.into(),
-            kind: gov::ClaimKind::Static,
+            kind: gov::AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }))?;

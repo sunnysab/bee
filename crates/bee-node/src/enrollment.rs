@@ -657,8 +657,8 @@ mod tests {
     }
     fn prepare_pair(root: &Identity, temp: &TempDir, tickets: [&Ticket; 2]) {
         use bee_core::management::{
-            Action, AddMember, ClaimKind, Claims, Effect, Op, PERMANENT, PoolKind, PutAclRule,
-            ReserveAddress, SetIpPool, State, node_resource,
+            Action, AddMember, AddressClaimKind, Effect, Op, OperationClaims, PERMANENT, PoolKind,
+            PutAclRule, ReserveAddress, SetIpPool, State, node_resource,
         };
         let ids = tickets.map(|ticket| bee_core::identity::node_id(&ticket.claims.subject));
         let mut actions = vec![Action::SetIpPool(SetIpPool {
@@ -689,7 +689,7 @@ mod tests {
                 pool: [1; 16],
                 node: *id,
                 address: std::net::Ipv4Addr::new(10, 0, 0, index as u8 + 1).into(),
-                kind: ClaimKind::Static,
+                kind: AddressClaimKind::Static,
                 generation: 1,
                 valid_until: PERMANENT,
             }));
@@ -698,7 +698,7 @@ mod tests {
         for (index, action) in actions.into_iter().enumerate() {
             let op = Op::signed(
                 root,
-                Claims {
+                OperationClaims {
                     network: [7; 6],
                     epoch: 1,
                     author_seq: index as u64 + 1,

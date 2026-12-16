@@ -267,7 +267,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
     use crate::Node;
     use crate::connectivity::{DiscoverySeeds, test_fixtures::member_ticket};
     use bee_core::management::{
-        Action, AddMember, Claims, DhtMode, Op, PERMANENT, SetConnectivityPolicy,
+        Action, AddMember, DhtMode, Op, OperationClaims, PERMANENT, SetConnectivityPolicy,
     };
 
     const WALL: u64 = 1000;
@@ -307,7 +307,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
         .map(|(index, action)| {
             Op::signed(
                 &governance,
-                Claims {
+                OperationClaims {
                     network: spec.network_id,
                     epoch: 1,
                     author_seq: index as u64 + 1,

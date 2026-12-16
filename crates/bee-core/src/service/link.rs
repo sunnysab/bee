@@ -1426,7 +1426,7 @@ mod tests {
     use crate::{
         membership::{Members, Ticket, TicketClaims},
         service::{
-            Claims,
+            RecordClaims,
             channel::GuestVerifier,
             grant::guest_id,
             guest::State as Guests,
@@ -1448,7 +1448,7 @@ mod tests {
     fn record(owner: &Identity, kind: Kind, sequence: u64, body: Vec<u8>) -> Record {
         Record::signed(
             owner,
-            Claims {
+            RecordClaims {
                 kind,
                 network: NET,
                 issuer_revision: 1,

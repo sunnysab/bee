@@ -4,7 +4,9 @@
 
 use bee_core::{
     identity::Identity,
-    management::{Action, Claims, Commit, MAX_POOLS, Op, PERMANENT, PoolKind, SetIpPool, State},
+    management::{
+        Action, Commit, MAX_POOLS, Op, OperationClaims, PERMANENT, PoolKind, SetIpPool, State,
+    },
 };
 use bee_node::management::store::Store;
 use std::{
@@ -44,7 +46,7 @@ impl Lab {
         for index in 1..=MAX_POOLS {
             let op = Op::signed(
                 &root,
-                Claims {
+                OperationClaims {
                     network,
                     epoch,
                     author_seq: index as u64,
@@ -68,7 +70,7 @@ impl Lab {
         }
         let overflow = Op::signed(
             &root,
-            Claims {
+            OperationClaims {
                 network,
                 epoch,
                 author_seq: MAX_POOLS as u64 + 1,

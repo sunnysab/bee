@@ -1,5 +1,5 @@
 //! Public-seed regression vectors, not credentials or a live authorization transcript.
-use super::{Claims, Kind, Record};
+use super::{Kind, Record, RecordClaims};
 use crate::{identity::Identity, identity::node_id};
 
 const NET: [u8; 6] = [0x5a; 6];
@@ -22,7 +22,7 @@ fn sign(identity: &Identity, kind: Kind, seq: u64, body: Vec<u8>) -> Record {
     };
     Record::signed(
         identity,
-        Claims {
+        RecordClaims {
             kind,
             network: NET,
             issuer_revision: if kind == Kind::GuestConsent { 0 } else { 7 },

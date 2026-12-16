@@ -15,8 +15,8 @@ use bee_core::{
     control::{ControlSender, HEADER, Payload, UDP_MAX},
     identity::{Identity, Trust, network_id},
     management::{
-        Action, AddMember, ClaimKind, Claims, DhtMode, Effect, Op, PERMANENT, PoolKind, PutAclRule,
-        ReserveAddress, SetConnectivityPolicy, SetIpPool, node_resource,
+        Action, AddMember, AddressClaimKind, DhtMode, Effect, Op, OperationClaims, PERMANENT,
+        PoolKind, PutAclRule, ReserveAddress, SetConnectivityPolicy, SetIpPool, node_resource,
     },
     membership::Ticket,
     native::{Host, Limits, Spec},
@@ -198,7 +198,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
             pool: [41; 16],
             node: a_id,
             address: "10.0.0.1".parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }),
@@ -208,7 +208,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
             pool: [41; 16],
             node: b_id,
             address: "10.0.0.2".parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }),
@@ -219,7 +219,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
         .map(|(i, action)| {
             Op::signed(
                 &root_a,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: i as u64 + 1,
@@ -618,7 +618,7 @@ fn data_operations(root: &Identity, network: NetworkId, a: NodeId, b: NodeId) ->
             pool: [41; 16],
             node: a,
             address: "10.0.0.1".parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: WALL + 3600,
         }),
@@ -628,7 +628,7 @@ fn data_operations(root: &Identity, network: NetworkId, a: NodeId, b: NodeId) ->
             pool: [41; 16],
             node: b,
             address: "10.0.0.2".parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: WALL + 3600,
         }),
@@ -639,7 +639,7 @@ fn data_operations(root: &Identity, network: NetworkId, a: NodeId, b: NodeId) ->
         .map(|(i, action)| {
             Op::signed(
                 root,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: i as u64 + 1,

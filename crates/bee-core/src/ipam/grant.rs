@@ -5,7 +5,7 @@
 //! 这些条件时必须停签。`new` 仅用于确认从未签发过凭据的网络；丢失镜像时不得
 //! 新建空索引。调用方必须使用可信墙钟，并在重启时读取最近一次成功提交的镜像。
 
-use super::{ClaimKind, State};
+use super::{AddressClaimKind, State};
 use crate::management::{self, RealmId};
 use crate::{Error, NetworkId, NodeId, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,7 +83,7 @@ impl Occupancy {
             .next()
             .ok_or(Error::Invalid("PEERING_RESERVATION_REQUIRED"))?;
         if reservations.next().is_some()
-            || reservation.kind != ClaimKind::Static
+            || reservation.kind != AddressClaimKind::Static
             || reservation.node != member
             || reservation.op != slot.claim.authority_proof
             || reservation.generation != slot.claim.generation
@@ -204,7 +204,7 @@ impl Occupancy {
             if let Some((owner, until, reserved)) = occupied.get_mut(&key) {
                 if *reserved
                     || claim.node != *owner
-                    || claim.kind != ClaimKind::Static
+                    || claim.kind != AddressClaimKind::Static
                     || claim.valid_until < *until
                 {
                     return Err(Error::Invalid("PEERING_ADDRESS_OCCUPIED"));

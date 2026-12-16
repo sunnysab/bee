@@ -11,7 +11,9 @@ use crate::{
 };
 use bee_core::{
     identity::node_id,
-    management::{self as gov, Action, AddMember, Claims, Op, PERMANENT, RemoveMember, State},
+    management::{
+        self as gov, Action, AddMember, Op, OperationClaims, PERMANENT, RemoveMember, State,
+    },
     membership::TicketClaims,
 };
 use sha2::Digest;
@@ -70,7 +72,7 @@ fn add(node: NodeId) -> Action {
 fn proposal(root: &Identity, seq: u64, action: Action) -> Op {
     Op::signed(
         root,
-        Claims {
+        OperationClaims {
             network: NET,
             epoch: 1,
             author_seq: seq,
@@ -1377,7 +1379,7 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
                         pool: [71; 16],
                         node,
                         address: "10.90.0.1".parse().unwrap(),
-                        kind: gov::ClaimKind::Static,
+                        kind: gov::AddressClaimKind::Static,
                         generation: 1,
                         valid_until: PERMANENT,
                     }));
@@ -1643,7 +1645,7 @@ async fn connect_test_guest(
         control::ControlSender,
         label::Labels,
         service::{
-            Claims, Kind, Record,
+            Kind, Record, RecordClaims,
             grant::Consent,
             link::{Env, Link},
         },
@@ -1662,7 +1664,7 @@ async fn connect_test_guest(
     };
     let record = Record::signed(
         guest,
-        Claims {
+        RecordClaims {
             kind: Kind::GuestConsent,
             network: NET,
             issuer_revision: 0,
@@ -2194,7 +2196,7 @@ fn node_status_reports_management_capacity_without_authorization() {
             // expiry, and the op is otherwise identical.
             let op = Op::signed(
                 &lab.root,
-                Claims {
+                OperationClaims {
                     network: NET,
                     epoch: 1,
                     author_seq: seq,

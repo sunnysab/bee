@@ -252,8 +252,8 @@ names!(
 );
 names!(PoolKindName, PoolKind { Member, Guest });
 names!(
-    ClaimKindName,
-    ClaimKind {
+    AddressClaimKindName,
+    AddressClaimKind {
         Static,
         Dynamic,
         Guest,
@@ -356,7 +356,7 @@ actions! {
     PutAclRule => PutAclRule { rule: Hex<16>, subject: Hex<32>, resource: Hex<16>, effect: EffectName, valid_until: Decimal },
     RemoveAclRule => RemoveAclRule { rule: Hex<16>, expected: Hex<32> },
     SetIpPool => SetIpPool { pool: Hex<16>, realm: Hex<16>, address: IpAddr, prefix_len: u8, kind: PoolKindName, lease_secs: u32 },
-    ReserveAddress => ReserveAddress { claim: Hex<32>, realm: Hex<16>, pool: Hex<16>, node: Hex<32>, address: IpAddr, kind: ClaimKindName, generation: Decimal, valid_until: Decimal },
+    ReserveAddress => ReserveAddress { claim: Hex<32>, realm: Hex<16>, pool: Hex<16>, node: Hex<32>, address: IpAddr, kind: AddressClaimKindName, generation: Decimal, valid_until: Decimal },
     ReleaseAddress => ReleaseAddress { claim: Hex<32> },
     SetGuestPolicy => SetGuestPolicy { resource: Hex<16>, enabled: bool, max_lease_secs: u32 },
     SetConnectivityPolicy => SetConnectivityPolicy { node: Hex<32>, mapping_allow: bool, dht_allow: DhtModeName },
@@ -372,7 +372,7 @@ actions! {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ClaimsDto {
+pub struct OperationClaimsDto {
     pub network: Hex<6>,
     pub epoch: Decimal,
     pub author_seq: Decimal,
@@ -381,8 +381,8 @@ pub struct ClaimsDto {
     pub capability_proof: Hex<32>,
     pub parents: Vec<Hex<32>>,
 }
-impl From<Claims> for ClaimsDto {
-    fn from(claims: Claims) -> Self {
+impl From<OperationClaims> for OperationClaimsDto {
+    fn from(claims: OperationClaims) -> Self {
         Self {
             network: Hex(claims.network),
             epoch: Decimal(claims.epoch),
@@ -394,8 +394,8 @@ impl From<Claims> for ClaimsDto {
         }
     }
 }
-impl From<ClaimsDto> for Claims {
-    fn from(claims: ClaimsDto) -> Self {
+impl From<OperationClaimsDto> for OperationClaims {
+    fn from(claims: OperationClaimsDto) -> Self {
         Self {
             network: claims.network.0,
             epoch: claims.epoch.0,
@@ -411,7 +411,7 @@ impl From<ClaimsDto> for Claims {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrepareOp {
-    pub claims: ClaimsDto,
+    pub claims: OperationClaimsDto,
     pub author_public: Hex<32>,
     pub action: ActionDto,
 }
@@ -429,7 +429,7 @@ impl PrepareOp {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpDto {
-    pub claims: ClaimsDto,
+    pub claims: OperationClaimsDto,
     pub author_public: Hex<32>,
     pub action: ActionDto,
     pub signature: Hex<64>,

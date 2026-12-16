@@ -72,7 +72,13 @@ fn grant_to(subject: &Identity, mask: u16, scope: Scope, expires: u64) -> Action
 }
 
 /// Root-sealed bytes that skipped `prepare`, to prove `accept` re-checks permissions.
-fn forge(state: &State, author: &Identity, claims: Claims, action: Action, at: u64) -> Commit {
+fn forge(
+    state: &State,
+    author: &Identity,
+    claims: OperationClaims,
+    action: Action,
+    at: u64,
+) -> Commit {
     let op = Op::signed(author, claims, action).unwrap();
     Commit::signed(&root(), op, state.head().0 + 1, state.head().1, at).unwrap()
 }
@@ -119,7 +125,7 @@ fn scoped_regression_fixture() -> (State, OpId) {
             pool: a,
             node: [3; 32],
             address: "10.0.0.5".parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }),
@@ -187,7 +193,7 @@ fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_claim_id() {
         pool: [11; 16],
         node: [3; 32],
         address: "10.1.0.5".parse().unwrap(),
-        kind: ClaimKind::Static,
+        kind: AddressClaimKind::Static,
         generation: 2,
         valid_until: PERMANENT,
     });
@@ -463,7 +469,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
             pool: [0x61; 16],
             node: [0x21; 32],
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }),
@@ -1632,7 +1638,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
                 pool,
                 node,
                 address,
-                kind: ClaimKind::Static,
+                kind: AddressClaimKind::Static,
                 generation: 1,
                 valid_until: PERMANENT,
             }),
@@ -1655,7 +1661,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
             pool,
             node,
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5)),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }),
@@ -1675,7 +1681,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
             pool,
             node: [0x99; 32],
             address,
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }),

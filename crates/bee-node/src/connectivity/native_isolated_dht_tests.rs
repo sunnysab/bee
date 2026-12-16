@@ -24,9 +24,9 @@ use bee_core::{
     Error, NetworkId, Result,
     identity::{Identity, network_id},
     management::{
-        Action, AddMember, ClaimKind, Claims, DhtMode, Effect, GrantCapability, MANAGE_PEERING, Op,
-        PERMANENT, PoolKind, PutAclRule, RemoveMember, ReserveAddress, RevokeCapability, Scope,
-        SetConnectivityPolicy, SetIpPool, node_resource, principal_id,
+        Action, AddMember, AddressClaimKind, DhtMode, Effect, GrantCapability, MANAGE_PEERING, Op,
+        OperationClaims, PERMANENT, PoolKind, PutAclRule, RemoveMember, ReserveAddress,
+        RevokeCapability, Scope, SetConnectivityPolicy, SetIpPool, node_resource, principal_id,
     },
     membership::Ticket,
     native::{
@@ -733,7 +733,7 @@ fn seated(
         .map(|(index, action)| {
             Op::signed(
                 &root,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: index as u64 + 1,
@@ -1688,7 +1688,7 @@ fn ticket_ipam_ready(view: &crate::ManagementView, expected: &[ReserveAddress]) 
     let claims = view.state.claims();
     let entries = view.addresses.entries();
     expected.iter().all(|reservation| {
-        reservation.kind == ClaimKind::Static
+        reservation.kind == AddressClaimKind::Static
             && reservation.realm == view.addresses.realm()
             // Raw ids must match governance because static materialization derives its own id.
             && claims.iter().any(|claim| {
@@ -1697,14 +1697,14 @@ fn ticket_ipam_ready(view: &crate::ManagementView, expected: &[ReserveAddress]) 
                     && claim.node == reservation.node
                     && claim.pool == reservation.pool
                     && claim.address == reservation.address
-                    && claim.kind == ClaimKind::Static
+                    && claim.kind == AddressClaimKind::Static
                     && claim.generation == reservation.generation
                     && claim.valid_until == reservation.valid_until
                     && entries.iter().any(|entry| {
                         entry.node == claim.node
                             && entry.pool == claim.pool
                             && entry.address == claim.address
-                            && entry.kind == ClaimKind::Static
+                            && entry.kind == AddressClaimKind::Static
                             && entry.generation == claim.generation
                             && entry.valid_until == claim.valid_until
                             && entry.authority_proof == claim.op
@@ -1729,7 +1729,7 @@ fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()
         pool: [41; 16],
         node: [2; 32],
         address: "10.0.0.2".parse().unwrap(),
-        kind: ClaimKind::Static,
+        kind: AddressClaimKind::Static,
         generation: 1,
         valid_until: WALL + 3600,
     };
@@ -1746,7 +1746,7 @@ fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()
     let apply = |state: &mut bee_core::management::State, action| -> Result<()> {
         let op = Op::signed(
             &root,
-            Claims {
+            OperationClaims {
                 network,
                 epoch: 1,
                 author_seq: state.head().0 + 1,
@@ -1852,7 +1852,7 @@ fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()
             ..expected[1].clone()
         },
         ReserveAddress {
-            kind: ClaimKind::Dynamic,
+            kind: AddressClaimKind::Dynamic,
             ..expected[1].clone()
         },
         ReserveAddress {
@@ -2198,7 +2198,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             pool: [41; 16],
             node: local,
             address: "10.0.0.2".parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: wall + 3600,
         }),
@@ -2208,7 +2208,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             pool: [41; 16],
             node: peer,
             address: "10.0.0.1".parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: wall + 3600,
         }),
@@ -2230,7 +2230,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         .map(|(index, action)| {
             Op::signed(
                 &root,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: index as u64 + 1,
@@ -2375,7 +2375,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
             let deny = Op::signed(
                 &signer,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: head_before + 1,
@@ -2872,7 +2872,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             // same bytes the node already committed.
             let replay = Op::signed(
                 &signer,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: 1,
@@ -2914,7 +2914,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
             let grant = Op::signed(
                 &signer,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: 10,
@@ -2939,7 +2939,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             // its parent, and the committed plane really accepts it.
             let policy = Op::signed(
                 &ids_b[0],
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: 1,
@@ -2971,7 +2971,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             }
             let revoke = Op::signed(
                 &signer,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: 11,
@@ -2999,7 +2999,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             // check cannot answer first, so only the revoked grant can refuse it.
             let after = Op::signed(
                 &ids_b[0],
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: 2,
@@ -3103,7 +3103,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
             let removal = Op::signed(
                 &signer,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: 10,
@@ -3340,7 +3340,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
             let deny = Op::signed(
                 &signer,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: head_before + 1,
@@ -3483,7 +3483,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 pool: [41; 16],
                 node: local,
                 address: "10.0.0.2".parse().unwrap(),
-                kind: ClaimKind::Static,
+                kind: AddressClaimKind::Static,
                 generation: 1,
                 valid_until: wall + 3600,
             }),
@@ -3493,7 +3493,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 pool: [41; 16],
                 node: peer,
                 address: "10.0.0.1".parse().unwrap(),
-                kind: ClaimKind::Static,
+                kind: AddressClaimKind::Static,
                 generation: 1,
                 valid_until: wall + 3600,
             }),
@@ -3505,7 +3505,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 || {
                     Op::signed(
                         &crate::identity::load(&scratch.0.join("governance-key"))?,
-                        Claims {
+                        OperationClaims {
                             network,
                             epoch: 1,
                             author_seq: index as u64 + 1,

@@ -217,7 +217,7 @@ fn poll_until(
 fn acl_op(admin: &Identity, sequence: u64, grant: OpId, rule: u8, subject: NodeId) -> Op {
     Op::signed(
         admin,
-        Claims {
+        OperationClaims {
             network: [7; 6],
             epoch: 1,
             author_seq: sequence,

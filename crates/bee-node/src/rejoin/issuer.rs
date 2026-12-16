@@ -3,7 +3,7 @@ use crate::management::store::Store;
 use bee_core::{
     Error, NodeId, Result,
     identity::{Identity, node_id},
-    management::{Action, AddMember, Claims, Op, RemoveMember, State},
+    management::{Action, AddMember, Op, OperationClaims, RemoveMember, State},
     membership::Ticket,
 };
 use std::{path::PathBuf, time::Instant};
@@ -144,7 +144,7 @@ fn apply(
         .0
         .checked_add(1)
         .ok_or(Error::Invalid("MANAGEMENT_HEAD_SEQUENCE_EXHAUSTED"))?;
-    let claims = Claims {
+    let claims = OperationClaims {
         network: state.network(),
         epoch: state.epoch(),
         author_seq: state.next_root_sequence()?,

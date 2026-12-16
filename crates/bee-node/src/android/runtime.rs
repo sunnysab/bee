@@ -628,8 +628,8 @@ mod tests {
 
     fn members_exchange_packets_via_mock_tun(relayed: bool) {
         use bee_core::management::{
-            Action, AddMember, ClaimKind, Claims, Effect, Op, PERMANENT, PoolKind, PutAclRule,
-            ReserveAddress, SetIpPool, node_resource,
+            Action, AddMember, AddressClaimKind, Effect, Op, OperationClaims, PERMANENT, PoolKind,
+            PutAclRule, ReserveAddress, SetIpPool, node_resource,
         };
         let mut nodes = if relayed {
             crate::experiment::setup_hop(3, &[(0, 1), (1, 2)], false).unwrap()
@@ -668,7 +668,7 @@ mod tests {
                 pool,
                 node,
                 address: format!("10.94.0.{}", i + 1).parse().unwrap(),
-                kind: ClaimKind::Static,
+                kind: AddressClaimKind::Static,
                 generation: 1,
                 valid_until: PERMANENT,
             }));
@@ -683,7 +683,7 @@ mod tests {
         for (i, action) in actions.into_iter().enumerate() {
             let op = Op::signed(
                 &root,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: i as u64 + 1,

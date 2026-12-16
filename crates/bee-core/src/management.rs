@@ -38,7 +38,9 @@ pub use state::{Salvage, State};
 
 pub type OpId = [u8; 32];
 pub type CommitId = [u8; 32];
-pub type ClaimId = [u8; 32];
+/// 地址声明的标识符。动态声明由签名内容派生，静态预留由治理操作指定。
+pub type AddressClaimId = [u8; 32];
+/// 访问控制中的授权对象标识符，用于成员资源、服务和访客策略。
 pub type ResourceId = [u8; 16];
 pub type RealmId = [u8; 16];
 pub type PoolId = [u8; 16];
@@ -154,7 +156,7 @@ pub enum DhtMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub enum ClaimKind {
+pub enum AddressClaimKind {
     Static = 1,
     Dynamic = 2,
     Guest = 3,
@@ -239,19 +241,19 @@ pub struct SetIpPool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReserveAddress {
-    pub claim: ClaimId,
+    pub claim: AddressClaimId,
     pub realm: RealmId,
     pub pool: PoolId,
     pub node: NodeId,
     pub address: IpAddr,
-    pub kind: ClaimKind,
+    pub kind: AddressClaimKind,
     pub generation: u64,
     pub valid_until: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseAddress {
-    pub claim: ClaimId,
+    pub claim: AddressClaimId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -344,8 +346,9 @@ pub enum Action {
     PeeringApproval(PeeringApproval),
 }
 
+/// 治理操作的签名字段，包括网络、纪元、作者序号、有效期、授权证明和父操作。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Claims {
+pub struct OperationClaims {
     pub network: NetworkId,
     pub epoch: u64,
     /// Per-author anti-replay sequence; non-zero. Reuse with another op isolates the author.
@@ -361,7 +364,7 @@ pub struct Claims {
 /// A complete signed proposal. Valid bytes and a valid author signature are not authority.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Op {
-    pub claims: Claims,
+    pub claims: OperationClaims,
     pub author_public: [u8; 32],
     pub action: Action,
     pub signature: [u8; 64],
@@ -408,13 +411,13 @@ pub struct PoolView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaimView {
-    pub claim: ClaimId,
+pub struct AddressClaimView {
+    pub claim: AddressClaimId,
     pub realm: RealmId,
     pub pool: PoolId,
     pub node: NodeId,
     pub address: IpAddr,
-    pub kind: ClaimKind,
+    pub kind: AddressClaimKind,
     pub generation: u64,
     pub valid_until: u64,
     pub op: OpId,

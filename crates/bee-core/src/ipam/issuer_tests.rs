@@ -255,7 +255,12 @@ fn peering_issuer_ticket_owner_and_reservation_checks() {
     let mut input = fields(&f.lab.gov, POOL4, host().id(), "10.0.0.61");
     input.authority_proof = f.lab.host_cap;
     state
-        .accept(Claim::signed(&host(), input).unwrap(), &f.lab.gov, NOW, 0)
+        .accept(
+            AddressClaim::signed(&host(), input).unwrap(),
+            &f.lab.gov,
+            NOW,
+            0,
+        )
         .unwrap();
     state.tick(&f.lab.gov, NOW, OBSERVE_MS).unwrap();
     f.grant.addresses[0].generation = input.generation;
@@ -352,7 +357,7 @@ fn peering_issuer_rejects_unexpired_previous_holder() {
             pool: POOL4,
             node: peer().id(),
             address: f.grant.addresses[0].address,
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: NOW + 600,
         }),

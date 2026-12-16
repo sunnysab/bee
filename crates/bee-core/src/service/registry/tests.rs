@@ -1,7 +1,7 @@
 use super::*;
 use crate::identity::Identity;
 use crate::membership::TicketClaims;
-use crate::service::Claims;
+use crate::service::RecordClaims;
 
 const NET: NetworkId = [0x5a; 6];
 const OTHER_NET: NetworkId = [0x5b; 6];
@@ -34,7 +34,7 @@ fn assert_invalid<T>(result: Result<T>, code: &str) {
 fn signed(who: &Identity, kind: Kind, sequence: u64, expires: u64, body: Vec<u8>) -> Record {
     Record::signed(
         who,
-        Claims {
+        RecordClaims {
             kind,
             network: NET,
             issuer_revision: 1,
@@ -413,7 +413,7 @@ fn forged_wrong_network_and_owner_mismatch_are_rejected() {
     let body = Definition::decode_body(&definition.body).unwrap();
     let wrong_network = Record::signed(
         &lab.owner,
-        Claims {
+        RecordClaims {
             kind: Kind::ServiceDefinition,
             network: OTHER_NET,
             issuer_revision: 1,
@@ -1452,7 +1452,7 @@ fn endpoint_witness_tracks_the_longest_lived_fact_for_a_port() {
     // A refresh of the same instance keeps the same endpoint port and lives longer.
     let refreshed = Record::signed(
         &lab.a,
-        Claims {
+        RecordClaims {
             kind: Kind::ServiceInstance,
             network: NET,
             issuer_revision: 1,
@@ -1527,7 +1527,7 @@ fn updated_instance_keeps_old_port_restriction_after_restore() {
     registry.tick(WALL + 15, 15_000);
     let updated = Record::signed(
         &lab.a,
-        Claims {
+        RecordClaims {
             kind: Kind::ServiceInstance,
             network: NET,
             issuer_revision: 1,
@@ -1691,7 +1691,7 @@ fn endpoint_binding_capacity_rejects_the_excess_instance_and_prunes_on_expiry() 
     );
     let fresh = Record::signed(
         &lab.a,
-        Claims {
+        RecordClaims {
             issued: WALL + 31,
             not_before: WALL + 31,
             expires: WALL + 61,

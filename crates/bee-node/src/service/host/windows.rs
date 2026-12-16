@@ -1,6 +1,6 @@
 //! 只接入本机成员地址；Windows host 不提供 LAN 转发、NAT 或 Guest。
 use crate::{Node, service::flow::ip_flow};
-use bee_core::{EpochId, Error, NodeId, Result, management::ClaimKind};
+use bee_core::{EpochId, Error, NodeId, Result, management::AddressClaimKind};
 use bee_path::manager::FlowKey;
 pub(super) use bee_platform::tun::require_admin;
 use bee_platform::{
@@ -148,7 +148,7 @@ impl Host {
         let peers: BTreeMap<IpAddr, NodeId> = view
             .entries
             .into_iter()
-            .filter(|entry| entry.kind != ClaimKind::Guest)
+            .filter(|entry| entry.kind != AddressClaimKind::Guest)
             .map(|entry| (entry.address, entry.node))
             .collect();
         if peers.keys().any(|ip| match ip {

@@ -65,7 +65,7 @@ fn seal(state: &mut management::State, root: &Identity, sequence: &mut u64, acti
     *sequence += 1;
     let proposal = management::Op::signed(
         root,
-        management::Claims {
+        management::OperationClaims {
             network: NET,
             epoch: 1,
             author_seq: *sequence,
@@ -225,7 +225,7 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
         }
         addresses
             .accept(
-                ipam::Claim::signed(&owner, fields).unwrap(),
+                ipam::AddressClaim::signed(&owner, fields).unwrap(),
                 &governance,
                 WALL,
                 0,

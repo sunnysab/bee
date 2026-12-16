@@ -581,12 +581,12 @@ fn a_retry_on_the_wrong_local_socket_cannot_resign_or_validate_a_transaction() {
 
 #[test]
 fn service_codec_registration_does_not_enable_service_admission_or_transit() {
-    use bee_core::service::{Claims, Kind, Record};
+    use bee_core::service::{Kind, Record, RecordClaims};
     let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
     let source = nodes[0].addresses().unwrap()[0];
     let record = Record::signed(
         &nodes[0].identity,
-        Claims {
+        RecordClaims {
             kind: Kind::Policy,
             network: nodes[0].trust.network,
             issuer_revision: 1,

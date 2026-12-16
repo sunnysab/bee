@@ -3,7 +3,7 @@ use bee_core::{
     Error, Result,
     identity::network_id,
     ipam::{Cidr, random_ula48, validate_pool},
-    management::{Claims, Op, PERMANENT, PoolKind, SetIpPool, State},
+    management::{Op, OperationClaims, PERMANENT, PoolKind, SetIpPool, State},
 };
 use bee_node::network_config::{NetworkConfig, export_network_toml, plan_network_changes};
 use std::{
@@ -249,7 +249,7 @@ pub fn create_network(
     for action in plan.actions {
         let op = Op::signed(
             &authority,
-            Claims {
+            OperationClaims {
                 network,
                 epoch: 1,
                 author_seq: state.next_root_sequence()?,
@@ -276,7 +276,9 @@ pub fn create_network(
         .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
     let to = CString::new(output.as_os_str().as_bytes())
         .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
-    if let Err(error) = bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to) {
+    if let Err(error) =
+        bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)
+    {
         return if error.kind() == std::io::ErrorKind::AlreadyExists {
             Err(Error::Invalid("NETWORK_CREATE_PATH_EXISTS").into())
         } else {

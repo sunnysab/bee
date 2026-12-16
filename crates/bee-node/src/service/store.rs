@@ -487,7 +487,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
-    use bee_core::{identity::Identity, membership::TicketClaims, service::Claims};
+    use bee_core::{identity::Identity, membership::TicketClaims, service::RecordClaims};
 
     const NET: NetworkId = [7; 6];
     const OWNER: NodeId = [3; 32];
@@ -518,7 +518,7 @@ mod tests {
     fn row(root: &Identity, subject: &Identity, kind: Kind) -> Row {
         let record = Record::signed(
             subject,
-            Claims {
+            RecordClaims {
                 kind,
                 network: NET,
                 issuer_revision: if kind == Kind::GuestConsent { 0 } else { 1 },
@@ -819,7 +819,7 @@ mod tests {
             let mut row = row(&root, &subject, Kind::Policy);
             row.record = Record::signed(
                 &subject,
-                Claims {
+                RecordClaims {
                     sequence,
                     ..row.record.claims
                 },

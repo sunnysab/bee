@@ -725,7 +725,7 @@ impl Bridge {
         for entry in view
             .entries
             .into_iter()
-            .filter(|entry| entry.kind != bee_core::management::ClaimKind::Guest)
+            .filter(|entry| entry.kind != bee_core::management::AddressClaimKind::Guest)
         {
             addresses.insert(entry.address, entry.node);
             if entry.node == node.id() {

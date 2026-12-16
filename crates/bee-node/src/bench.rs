@@ -308,7 +308,8 @@ impl Node {
             .entries
             .iter()
             .find(|entry| {
-                entry.address == address && entry.kind != bee_core::management::ClaimKind::Guest
+                entry.address == address
+                    && entry.kind != bee_core::management::AddressClaimKind::Guest
             })
             .map(|entry| entry.node)
             .ok_or(Error::Invalid("BENCH_ADDRESS_UNKNOWN_OR_CONFLICT"))?;

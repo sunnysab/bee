@@ -3,7 +3,9 @@
 use bee_core::{
     identity::node_id,
     ipam,
-    management::{self, Action, AddMember, ClaimKind, Claims, Commit, Op, PERMANENT},
+    management::{
+        self, Action, AddMember, AddressClaimKind, Commit, Op, OperationClaims, PERMANENT,
+    },
 };
 use libfuzzer_sys::fuzz_target;
 use std::sync::LazyLock;
@@ -21,7 +23,7 @@ static GOVERNANCE: LazyLock<management::State> =
 static SEEDS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     let owner = node_id(&ROOT);
     let op = Op {
-        claims: Claims {
+        claims: OperationClaims {
             network: NET,
             epoch: 1,
             author_seq: 1,
@@ -46,13 +48,13 @@ static SEEDS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
         committed_at: WALL,
         signature: [0; 64],
     };
-    let claim = ipam::Claim {
+    let claim = ipam::AddressClaim {
         network: NET,
         realm: REALM,
         pool: [2; 16],
         node: owner,
         address: "10.0.0.1".parse().unwrap(),
-        kind: ClaimKind::Dynamic,
+        kind: AddressClaimKind::Dynamic,
         policy_epoch: 1,
         generation: 1,
         valid_until: WALL + 30,
@@ -81,9 +83,9 @@ fn check(data: &[u8]) {
         let mut state = (*GOVERNANCE).clone();
         let _ = state.accept(commit);
     }
-    if let Ok(claim) = ipam::Claim::decode(data) {
+    if let Ok(claim) = ipam::AddressClaim::decode(data) {
         assert_eq!(
-            ipam::Claim::decode(&claim.encode().unwrap()).unwrap(),
+            ipam::AddressClaim::decode(&claim.encode().unwrap()).unwrap(),
             claim
         );
         let _ = claim.verify();

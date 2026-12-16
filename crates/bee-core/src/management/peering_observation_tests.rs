@@ -1,6 +1,6 @@
 use super::*;
 use crate::identity::Identity;
-use crate::management::{Action, Claims, Op, PERMANENT, PeeringApproval};
+use crate::management::{Action, Op, OperationClaims, PERMANENT, PeeringApproval};
 
 fn root() -> Identity {
     Identity::fixture([1; 32], [2; 32], [3; 32])
@@ -45,7 +45,7 @@ fn approve(
     assert!(action.encode().unwrap().len() <= 256);
     let op = Op::signed(
         &root(),
-        Claims {
+        OperationClaims {
             network: [9; 6],
             epoch: 1,
             author_seq: state.next_root_sequence().unwrap(),

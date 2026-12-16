@@ -23,7 +23,7 @@ pub struct NetworkConfig {
     pub acl: BTreeMap<RuleId, PutAclRule>,
     pub packet_acl: Vec<PacketAclSpec>,
     pub ip_pools: BTreeMap<PoolId, SetIpPool>,
-    pub ip_reservations: BTreeMap<ClaimId, ReserveAddress>,
+    pub ip_reservations: BTreeMap<AddressClaimId, ReserveAddress>,
     pub guest_policies: BTreeMap<ResourceId, SetGuestPolicy>,
     pub connectivity_policies: BTreeMap<bee_core::NodeId, SetConnectivityPolicy>,
 }
@@ -293,8 +293,8 @@ enum PoolKindName {
 }
 
 #[derive(Deserialize)]
-#[serde(remote = "ClaimKind", rename_all = "snake_case")]
-enum ClaimKindName {
+#[serde(remote = "AddressClaimKind", rename_all = "snake_case")]
+enum AddressClaimKindName {
     Static,
     Dynamic,
     Guest,
@@ -406,8 +406,8 @@ struct RawReservation {
     pool: Hex<16>,
     node: Hex<32>,
     address: IpAddr,
-    #[serde(with = "ClaimKindName")]
-    kind: ClaimKind,
+    #[serde(with = "AddressClaimKindName")]
+    kind: AddressClaimKind,
     generation: Unsigned,
     valid_until: Term,
 }
@@ -1198,10 +1198,10 @@ fn render_document(
                 (
                     "kind",
                     value(match c.kind {
-                        ClaimKind::Static => "static",
-                        ClaimKind::Dynamic => "dynamic",
-                        ClaimKind::Guest => "guest",
-                        ClaimKind::Vip => "vip",
+                        AddressClaimKind::Static => "static",
+                        AddressClaimKind::Dynamic => "dynamic",
+                        AddressClaimKind::Guest => "guest",
+                        AddressClaimKind::Vip => "vip",
                     }),
                 ),
                 ("generation", unsigned(c.generation)),

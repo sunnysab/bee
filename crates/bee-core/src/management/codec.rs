@@ -306,10 +306,10 @@ impl Action {
                     node: nonzero(fixed::<32>(&body[64..96]), "MANAGEMENT_ZERO_NODE")?,
                     address: address(&body[96..113])?,
                     kind: match body[113] {
-                        1 => ClaimKind::Static,
-                        2 => ClaimKind::Dynamic,
-                        3 => ClaimKind::Guest,
-                        4 => ClaimKind::Vip,
+                        1 => AddressClaimKind::Static,
+                        2 => AddressClaimKind::Dynamic,
+                        3 => AddressClaimKind::Guest,
+                        4 => AddressClaimKind::Vip,
                         _ => return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND")),
                     },
                     generation: u64::from_be_bytes(fixed::<8>(&body[114..122])),
@@ -659,7 +659,7 @@ impl Op {
     }
 
     /// Signs the canonical bytes; the author public key is the signer's Ed25519 key.
-    pub fn signed(identity: &Identity, claims: Claims, action: Action) -> Result<Self> {
+    pub fn signed(identity: &Identity, claims: OperationClaims, action: Action) -> Result<Self> {
         let mut op = Self {
             claims,
             author_public: identity.public(),
@@ -727,7 +727,7 @@ impl Op {
             return Err(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"));
         }
         let op = Self {
-            claims: Claims {
+            claims: OperationClaims {
                 network: fixed::<6>(&bytes[6..12]),
                 epoch: u64::from_be_bytes(fixed::<8>(&bytes[12..20])),
                 author_seq: u64::from_be_bytes(fixed::<8>(&bytes[52..60])),

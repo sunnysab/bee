@@ -5,8 +5,8 @@ mod ipam_auto;
 mod partition;
 use crate::autonomy::tests::Lab;
 use bee_core::management::{
-    Action, AddMember, CapacityKind, Claims, Commit, Effect, MAX_POOLS, OpId, PERMANENT, PoolKind,
-    PutAclRule, RemoveAclRule, SetIpPool, Termination, node_resource,
+    Action, AddMember, CapacityKind, Commit, Effect, MAX_POOLS, OpId, OperationClaims, PERMANENT,
+    PoolKind, PutAclRule, RemoveAclRule, SetIpPool, Termination, node_resource,
 };
 use std::time::Duration;
 
@@ -300,7 +300,7 @@ fn snapshot_fetch_uses_the_replacement_checkpoint_at_the_same_base() {
 pub(super) fn op(root: &Identity, seq: u64, action: Action, parents: Vec<OpId>) -> Op {
     Op::signed(
         root,
-        Claims {
+        OperationClaims {
             network: [7; 6],
             epoch: 1,
             author_seq: seq,
@@ -322,7 +322,7 @@ fn member(node: NodeId) -> Action {
     })
 }
 fn address_actions(assignments: &[(NodeId, u8)]) -> Vec<Action> {
-    use bee_core::management::{ClaimKind, PoolKind, ReserveAddress, SetIpPool};
+    use bee_core::management::{AddressClaimKind, PoolKind, ReserveAddress, SetIpPool};
     let mut actions = vec![Action::SetIpPool(SetIpPool {
         pool: [41; 16],
         realm: [1; 16],
@@ -338,7 +338,7 @@ fn address_actions(assignments: &[(NodeId, u8)]) -> Vec<Action> {
             pool: [41; 16],
             node: *node,
             address: std::net::Ipv4Addr::new(10, 0, 0, *last).into(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }));
@@ -849,7 +849,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
                 pool: [41; 16],
                 node: ids[2],
                 address: "10.0.0.3".parse().unwrap(),
-                kind: bee_core::management::ClaimKind::Static,
+                kind: bee_core::management::AddressClaimKind::Static,
                 generation: 2,
                 valid_until: PERMANENT,
             }),
@@ -1130,7 +1130,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
                 .addresses
                 .active()
                 .iter()
-                .filter(|entry| entry.kind == bee_core::management::ClaimKind::Guest)
+                .filter(|entry| entry.kind == bee_core::management::AddressClaimKind::Guest)
                 .count()
                 == 4
     });
@@ -1144,7 +1144,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
             .unwrap()
             .entries
             .iter()
-            .all(|entry| entry.kind != bee_core::management::ClaimKind::Guest)
+            .all(|entry| entry.kind != bee_core::management::AddressClaimKind::Guest)
     );
     lab.nodes[0].management_plane.as_mut().unwrap().guest_cache = None;
     for _ in 0..8 {
@@ -1196,7 +1196,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
             .addresses
             .active()
             .iter()
-            .filter(|entry| entry.kind == bee_core::management::ClaimKind::Guest)
+            .filter(|entry| entry.kind == bee_core::management::AddressClaimKind::Guest)
             .count()
             == 2
     });

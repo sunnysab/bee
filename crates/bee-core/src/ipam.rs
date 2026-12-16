@@ -24,7 +24,8 @@ pub mod issuer;
 
 use crate::identity::{Identity, node_id};
 use crate::management::{
-    self, ALLOCATE_ADDRESSES, ClaimId, ClaimKind, OpId, PoolId, PoolKind, PoolView, RealmId, Scope,
+    self, ALLOCATE_ADDRESSES, AddressClaimId, AddressClaimKind, OpId, PoolId, PoolKind, PoolView,
+    RealmId, Scope,
 };
 use crate::prefix::Prefix;
 use crate::service::channel::VerifiedGuestContext;
@@ -77,30 +78,30 @@ const VIP6: Cidr = Cidr(Prefix::covering(
     96,
 ));
 
-/// The fields covered by the Node signature; the author key and signature are not here.
+/// 节点为地址声明签名的字段，不含签名者公钥和签名。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClaimFields {
+pub struct AddressClaimFields {
     pub network: NetworkId,
     pub realm: RealmId,
     pub pool: PoolId,
     pub node: NodeId,
     pub address: IpAddr,
-    pub kind: ClaimKind,
+    pub kind: AddressClaimKind,
     pub policy_epoch: u64,
     pub generation: u64,
     pub valid_until: u64,
     pub authority_proof: OpId,
 }
 
-/// One canonical `ADDR` address claim. Valid bytes and a valid signature are not authority.
+/// 节点签名的 ADDR 地址声明，是否可用仍由治理状态和冲突仲裁决定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Claim {
+pub struct AddressClaim {
     pub network: NetworkId,
     pub realm: RealmId,
     pub pool: PoolId,
     pub node: NodeId,
     pub address: IpAddr,
-    pub kind: ClaimKind,
+    pub kind: AddressClaimKind,
     pub policy_epoch: u64,
     pub generation: u64,
     pub valid_until: u64,
@@ -109,9 +110,9 @@ pub struct Claim {
     pub signature: [u8; 64],
 }
 
-impl Claim {
-    pub fn fields(&self) -> ClaimFields {
-        ClaimFields {
+impl AddressClaim {
+    pub fn fields(&self) -> AddressClaimFields {
+        AddressClaimFields {
             network: self.network,
             realm: self.realm,
             pool: self.pool,
@@ -126,7 +127,7 @@ impl Claim {
     }
 
     /// Signs and re-validates, so a trusted host cannot seal a structural violation.
-    pub fn signed(identity: &Identity, fields: ClaimFields) -> Result<Self> {
+    pub fn signed(identity: &Identity, fields: AddressClaimFields) -> Result<Self> {
         let mut claim = Self {
             network: fields.network,
             realm: fields.realm,
@@ -198,7 +199,7 @@ impl Claim {
     }
 
     /// BLAKE3 over the id domain and the complete signed claim, signature included.
-    pub fn id(&self) -> Result<ClaimId> {
+    pub fn id(&self) -> Result<AddressClaimId> {
         let mut hash = blake3::Hasher::new();
         hash.update(CLAIM_ID_DOMAIN);
         hash.update(&self.encode()?);
@@ -249,7 +250,10 @@ impl Claim {
         if self.authority_proof == [0; 32] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_PROOF"));
         }
-        if !matches!(self.kind, ClaimKind::Dynamic | ClaimKind::Guest) {
+        if !matches!(
+            self.kind,
+            AddressClaimKind::Dynamic | AddressClaimKind::Guest
+        ) {
             return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND"));
         }
         if self.generation == 0 {
@@ -262,12 +266,12 @@ impl Claim {
     }
 }
 
-fn kind(byte: u8) -> Result<ClaimKind> {
+fn kind(byte: u8) -> Result<AddressClaimKind> {
     match byte {
-        1 => Ok(ClaimKind::Static),
-        2 => Ok(ClaimKind::Dynamic),
-        3 => Ok(ClaimKind::Guest),
-        4 => Ok(ClaimKind::Vip),
+        1 => Ok(AddressClaimKind::Static),
+        2 => Ok(AddressClaimKind::Dynamic),
+        3 => Ok(AddressClaimKind::Guest),
+        4 => Ok(AddressClaimKind::Vip),
         _ => Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND")),
     }
 }
@@ -545,11 +549,11 @@ impl Phase {
 /// Minimal public projection of one retained record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
-    pub id: ClaimId,
+    pub id: AddressClaimId,
     pub node: NodeId,
     pub pool: PoolId,
     pub address: IpAddr,
-    pub kind: ClaimKind,
+    pub kind: AddressClaimKind,
     /// The Guest cap reference, or the Root grant of an ordinary Dynamic claim; a static
     /// reservation carries its governance op.
     pub authority_proof: OpId,
@@ -569,12 +573,12 @@ struct Key {
 }
 
 impl Key {
-    fn of(claim: &Claim) -> Self {
+    fn of(claim: &AddressClaim) -> Self {
         Self {
             node: claim.node,
             pool: claim.pool,
             family: family(&claim.address),
-            proof: if claim.kind == ClaimKind::Guest {
+            proof: if claim.kind == AddressClaimKind::Guest {
                 claim.authority_proof
             } else {
                 [0; 32]
@@ -592,7 +596,7 @@ enum Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Floor {
     generation: u64,
-    id: ClaimId,
+    id: AddressClaimId,
     attempt: u8,
     /// Immutable signed-Grant bound of a proof-scoped Guest floor: the `GuestLease`
     /// expiry every claim of that cap stays at or below. `0` means no bound, so legacy
@@ -602,8 +606,8 @@ struct Floor {
 
 #[derive(Clone, Copy, Debug)]
 struct Slot {
-    id: ClaimId,
-    claim: Claim,
+    id: AddressClaimId,
+    claim: AddressClaim,
     source: Source,
     phase: Phase,
     deadline: u64,
@@ -739,7 +743,7 @@ pub struct State {
     clock_base: u64,
     /// Bumped only when a record, terminal state, observation state or live address view changes.
     revision: u64,
-    claims: BTreeMap<ClaimId, Slot>,
+    claims: BTreeMap<AddressClaimId, Slot>,
     floors: BTreeMap<Key, Floor>,
     /// Keyed by cap reference, so two caps of one Guest never share a lease fact.
     leases: BTreeMap<OpId, GuestLease>,
@@ -822,7 +826,7 @@ impl State {
             .filter(|slot| slot.phase == Phase::Active)
         {
             // 活动成员项先进入候选视图，再统一核对归属，避免跳过无效项后发布部分视图。
-            if slot.claim.kind != ClaimKind::Guest {
+            if slot.claim.kind != AddressClaimKind::Guest {
                 entries.push(slot.entry());
             }
             if self.slot_authorized_at(slot, governance, wall) {
@@ -882,7 +886,7 @@ impl State {
                 slot.phase == Phase::Active
                     && slot.claim.node == node
                     && slot.claim.address.is_ipv6() == ipv6
-                    && slot.claim.kind != ClaimKind::Guest
+                    && slot.claim.kind != AddressClaimKind::Guest
             })
             .map(|slot| slot.claim.address)
             .filter(|address| self.member_owner_at(*address, governance, wall) == Some(node))
@@ -897,7 +901,7 @@ impl State {
         wall: u64,
     ) -> Option<NodeId> {
         self.owner_slot_at(address, governance, wall)
-            .filter(|slot| slot.claim.kind != ClaimKind::Guest)
+            .filter(|slot| slot.claim.kind != AddressClaimKind::Guest)
             .map(|slot| slot.claim.node)
     }
 
@@ -930,7 +934,7 @@ impl State {
             }
     }
 
-    pub fn signed_claims(&self) -> Vec<Claim> {
+    pub fn signed_claims(&self) -> Vec<AddressClaim> {
         self.claims
             .values()
             .filter(|slot| slot.source == Source::Signed && !slot.phase.terminal())
@@ -983,7 +987,7 @@ impl State {
         let mut v6 = Vec::new();
         for slot in self.claims.values() {
             if slot.phase != Phase::Active
-                || slot.claim.kind != ClaimKind::Guest
+                || slot.claim.kind != AddressClaimKind::Guest
                 || slot.claim.authority_proof != proof
                 || slot.claim.node != node
                 || management::principal_id(&slot.claim.author_public) != allocator
@@ -1007,7 +1011,7 @@ impl State {
     /// idempotent; a stale generation or a same-generation rewrite is rejected.
     pub fn accept(
         &mut self,
-        claim: Claim,
+        claim: AddressClaim,
         governance: &management::State,
         wall: u64,
         now: u64,
@@ -1032,7 +1036,7 @@ impl State {
         }
         let key = Key::of(&claim);
         if governance.claims().iter().any(|entry| {
-            entry.kind == ClaimKind::Static
+            entry.kind == AddressClaimKind::Static
                 && entry.node == claim.node
                 && entry.pool == claim.pool
                 && entry.valid_until > self.wall
@@ -1060,7 +1064,7 @@ impl State {
         }
         // A successor supersedes earlier pending claims. Only an unchanged ACTIVE
         // predecessor can keep serving until the new generation is ACTIVE.
-        let withdrawn: Vec<ClaimId> = self
+        let withdrawn: Vec<AddressClaimId> = self
             .claims
             .values()
             .filter(|slot| {
@@ -1079,7 +1083,7 @@ impl State {
         // Only a cap-scoped Guest floor carries a reclaim bound: the immutable signed
         // Grant expiry every claim of that proof stays at or below. A legacy floor
         // without a bound stays unbounded and is therefore never reclaimed.
-        let lease_bound = if claim.kind == ClaimKind::Guest {
+        let lease_bound = if claim.kind == AddressClaimKind::Guest {
             self.leases
                 .get(&claim.authority_proof)
                 .map_or(0, |lease| lease.grant_expires)
@@ -1176,7 +1180,7 @@ impl State {
         guest: Option<NodeId>,
         wall: u64,
         now: u64,
-    ) -> Result<Claim> {
+    ) -> Result<AddressClaim> {
         self.propose_claim(
             identity,
             governance,
@@ -1202,7 +1206,7 @@ impl State {
         valid_until: u64,
         wall: u64,
         now: u64,
-    ) -> Result<Claim> {
+    ) -> Result<AddressClaim> {
         self.propose_claim(
             identity,
             governance,
@@ -1229,7 +1233,7 @@ impl State {
         }: Proposal,
         wall: u64,
         now: u64,
-    ) -> Result<Claim> {
+    ) -> Result<AddressClaim> {
         if governance.is_unavailable() {
             return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
@@ -1242,11 +1246,11 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_REALM_MISMATCH"));
         }
         let kind = if guest.is_some() {
-            ClaimKind::Guest
+            AddressClaimKind::Guest
         } else {
-            ClaimKind::Dynamic
+            AddressClaimKind::Dynamic
         };
-        if (kind == ClaimKind::Guest) != (pool.kind == PoolKind::Guest) {
+        if (kind == AddressClaimKind::Guest) != (pool.kind == PoolKind::Guest) {
             return Err(Error::Invalid("MANAGEMENT_POOL_KIND"));
         }
         let cidr = validate_pool(pool.realm, pool.address, pool.prefix_len)?;
@@ -1337,7 +1341,7 @@ impl State {
         if expires <= wall {
             return Err(Error::Invalid("MANAGEMENT_CLAIM_EXPIRED"));
         }
-        let proof = if kind == ClaimKind::Guest {
+        let proof = if kind == AddressClaimKind::Guest {
             allocation.authority_proof
         } else {
             [0; 32]
@@ -1364,9 +1368,9 @@ impl State {
         let policy_epoch = self
             .policy_epoch(governance, allocation.pool)
             .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))?;
-        let claim = Claim::signed(
+        let claim = AddressClaim::signed(
             identity,
-            ClaimFields {
+            AddressClaimFields {
                 network: self.network,
                 realm: self.realm,
                 pool: allocation.pool,
@@ -1472,7 +1476,7 @@ impl State {
                 proof: fixed(take(bytes, &mut at, 32)?),
             };
             let generation = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
-            let id: ClaimId = fixed(take(bytes, &mut at, 32)?);
+            let id: AddressClaimId = fixed(take(bytes, &mut at, 32)?);
             let attempt = take(bytes, &mut at, 1)?[0];
             let bound = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
             if key.node == [0; 32]
@@ -1507,7 +1511,7 @@ impl State {
         }
         let mut restored = Vec::with_capacity(records);
         for _ in 0..records {
-            let claim = Claim::decode(take(bytes, &mut at, CLAIM_LEN)?)?;
+            let claim = AddressClaim::decode(take(bytes, &mut at, CLAIM_LEN)?)?;
             claim.verify()?;
             if claim.network != network || claim.realm != realm {
                 return Err(Error::Invalid("MANAGEMENT_STORE_CONTEXT"));
@@ -1636,7 +1640,7 @@ impl State {
         }
         self.observe();
         self.arbitrate();
-        let mut reserved: BTreeMap<Key, Vec<ClaimId>> = BTreeMap::new();
+        let mut reserved: BTreeMap<Key, Vec<AddressClaimId>> = BTreeMap::new();
         for slot in self
             .claims
             .values()
@@ -1676,13 +1680,13 @@ impl State {
     /// Statics only come from root-confirmed reservations that are still valid; a
     /// removed, re-pooled or non-member reservation narrows to `Released`.
     fn materialize(&mut self, governance: &management::State) -> Result<()> {
-        let mut live: BTreeMap<ClaimId, Claim> = BTreeMap::new();
+        let mut live: BTreeMap<AddressClaimId, AddressClaim> = BTreeMap::new();
         if !governance.is_unavailable() {
             for view in governance.claims() {
-                if view.kind != ClaimKind::Static || view.realm != self.realm {
+                if view.kind != AddressClaimKind::Static || view.realm != self.realm {
                     continue;
                 }
-                let claim = Claim {
+                let claim = AddressClaim {
                     network: governance.network(),
                     realm: view.realm,
                     pool: view.pool,
@@ -1707,7 +1711,7 @@ impl State {
                 }
             }
         }
-        let stale: Vec<ClaimId> = self
+        let stale: Vec<AddressClaimId> = self
             .claims
             .values()
             .filter(|slot| slot.source == Source::Static && !live.contains_key(&slot.id))
@@ -1739,7 +1743,7 @@ impl State {
         Ok(())
     }
 
-    fn static_valid(&self, claim: &Claim, governance: &management::State) -> bool {
+    fn static_valid(&self, claim: &AddressClaim, governance: &management::State) -> bool {
         if claim.realm != self.realm || claim.valid_until <= self.wall || claim.generation == 0 {
             return false;
         }
@@ -1764,7 +1768,7 @@ impl State {
     }
 
     fn settle(&mut self, governance: &management::State) {
-        let mut updates: Vec<(ClaimId, Phase)> = Vec::new();
+        let mut updates: Vec<(AddressClaimId, Phase)> = Vec::new();
         for slot in self.claims.values() {
             if slot.phase.terminal() {
                 continue;
@@ -1780,7 +1784,12 @@ impl State {
         }
     }
 
-    fn authorized(&self, claim: &Claim, source: Source, governance: &management::State) -> bool {
+    fn authorized(
+        &self,
+        claim: &AddressClaim,
+        source: Source,
+        governance: &management::State,
+    ) -> bool {
         if governance.is_unavailable() {
             return false;
         }
@@ -1814,17 +1823,18 @@ impl State {
             }
             // A still-live row keeps its floor until `settle` retires it.
             if self.claims.values().any(|slot| {
-                slot.claim.kind == ClaimKind::Guest
+                slot.claim.kind == AddressClaimKind::Guest
                     && slot.claim.authority_proof == proof
                     && !slot.phase.terminal()
             }) {
                 continue;
             }
-            let rows: Vec<ClaimId> = self
+            let rows: Vec<AddressClaimId> = self
                 .claims
                 .iter()
                 .filter(|(_, slot)| {
-                    slot.claim.kind == ClaimKind::Guest && slot.claim.authority_proof == proof
+                    slot.claim.kind == AddressClaimKind::Guest
+                        && slot.claim.authority_proof == proof
                 })
                 .map(|(id, _)| *id)
                 .collect();
@@ -1843,7 +1853,7 @@ impl State {
     }
 
     fn observe(&mut self) {
-        let pending: Vec<ClaimId> = self
+        let pending: Vec<AddressClaimId> = self
             .claims
             .values()
             .filter(|slot| slot.phase == Phase::Proposed)
@@ -1859,7 +1869,7 @@ impl State {
     /// observe again. Static/static freezes, static beats dynamic, dynamic ranks by
     /// policy epoch then smaller node then smaller claim id.
     fn arbitrate(&mut self) {
-        let mut groups: BTreeMap<IpAddr, Vec<ClaimId>> = BTreeMap::new();
+        let mut groups: BTreeMap<IpAddr, Vec<AddressClaimId>> = BTreeMap::new();
         let mut renewals = BTreeMap::new();
         for slot in self.claims.values().filter(|slot| slot.phase.live()) {
             if let Some(predecessor) = self.renewed_predecessor(slot) {
@@ -1868,7 +1878,7 @@ impl State {
                 groups.entry(slot.claim.address).or_default().push(slot.id);
             }
         }
-        let mut updates: Vec<(ClaimId, Phase, u64)> = Vec::new();
+        let mut updates: Vec<(AddressClaimId, Phase, u64)> = Vec::new();
         for ids in groups.values() {
             if ids.len() == 1 {
                 if self.claims[&ids[0]].phase == Phase::Conflict
@@ -1891,7 +1901,7 @@ impl State {
                 }
                 continue;
             }
-            let statics: Vec<ClaimId> = ids
+            let statics: Vec<AddressClaimId> = ids
                 .iter()
                 .copied()
                 .filter(|id| self.claims[id].source == Source::Static)
@@ -1937,7 +1947,7 @@ impl State {
     }
 
     fn promote(&mut self) {
-        let mut ready: Vec<ClaimId> = self
+        let mut ready: Vec<AddressClaimId> = self
             .claims
             .values()
             .filter(|slot| {
@@ -1954,8 +1964,8 @@ impl State {
                     && !self.claims.values().any(|other| {
                         other.phase == Phase::Active
                             && other.claim.node == slot.claim.node
-                            && (other.claim.kind == ClaimKind::Guest)
-                                == (slot.claim.kind == ClaimKind::Guest)
+                            && (other.claim.kind == AddressClaimKind::Guest)
+                                == (slot.claim.kind == AddressClaimKind::Guest)
                     }))
             {
                 continue;
@@ -1963,7 +1973,7 @@ impl State {
             let key = Key::of(&slot.claim);
             let generation = slot.claim.generation;
             self.set(id, Phase::Active, 0);
-            let superseded: Vec<ClaimId> = self
+            let superseded: Vec<AddressClaimId> = self
                 .claims
                 .values()
                 .filter(|other| {
@@ -1982,7 +1992,7 @@ impl State {
     }
 
     fn exhaust(&mut self) {
-        let exhausted: Vec<ClaimId> = self
+        let exhausted: Vec<AddressClaimId> = self
             .claims
             .values()
             .filter(|slot| {
@@ -2002,7 +2012,7 @@ impl State {
     /// Keeps one payload per generation lineage: the serving ACTIVE stays until its
     /// successor is ACTIVE, then older generations collapse into the floor.
     fn compact(&mut self) {
-        let mut by_key: BTreeMap<Key, Vec<(u64, ClaimId, Phase)>> = BTreeMap::new();
+        let mut by_key: BTreeMap<Key, Vec<(u64, AddressClaimId, Phase)>> = BTreeMap::new();
         for slot in self.claims.values() {
             if slot.source == Source::Signed {
                 by_key.entry(Key::of(&slot.claim)).or_default().push((
@@ -2012,7 +2022,7 @@ impl State {
                 ));
             }
         }
-        let mut dropped: Vec<ClaimId> = Vec::new();
+        let mut dropped: Vec<AddressClaimId> = Vec::new();
         for records in by_key.values() {
             let best = records.iter().map(|(generation, _, _)| *generation).max();
             let best_active = records
@@ -2031,7 +2041,7 @@ impl State {
         }
     }
 
-    fn set(&mut self, id: ClaimId, phase: Phase, deadline: u64) {
+    fn set(&mut self, id: AddressClaimId, phase: Phase, deadline: u64) {
         let changed = self
             .claims
             .get(&id)
@@ -2046,7 +2056,12 @@ impl State {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    fn authority(&self, claim: &Claim, governance: &management::State, wall: u64) -> Result<()> {
+    fn authority(
+        &self,
+        claim: &AddressClaim,
+        governance: &management::State,
+        wall: u64,
+    ) -> Result<()> {
         if governance.is_unavailable() {
             return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
@@ -2063,8 +2078,8 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_REALM_MISMATCH"));
         }
         let kind_matches = match claim.kind {
-            ClaimKind::Dynamic => pool.kind == PoolKind::Member,
-            ClaimKind::Guest => pool.kind == PoolKind::Guest,
+            AddressClaimKind::Dynamic => pool.kind == PoolKind::Member,
+            AddressClaimKind::Guest => pool.kind == PoolKind::Guest,
             _ => false,
         };
         if !kind_matches {
@@ -2084,7 +2099,7 @@ impl State {
         // A Guest cap reference is not a Root grant: the signing host must still hold
         // ALLOCATE_ADDRESSES on this exact pool in the current Root configuration.
         let mut limit = match claim.kind {
-            ClaimKind::Guest => {
+            AddressClaimKind::Guest => {
                 if !governance
                     .member(&node_id(&claim.author_public), wall)
                     .is_some_and(|member| member.data)
@@ -2130,7 +2145,7 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_CLAIM_TERM"));
         }
         match claim.kind {
-            ClaimKind::Dynamic => {
+            AddressClaimKind::Dynamic => {
                 if node_id(&claim.author_public) != claim.node {
                     return Err(Error::Invalid("MANAGEMENT_CLAIM_AUTHOR"));
                 }
@@ -2141,7 +2156,7 @@ impl State {
                     return Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"));
                 }
             }
-            ClaimKind::Guest => {
+            AddressClaimKind::Guest => {
                 let lease = self
                     .leases
                     .get(&claim.authority_proof)
@@ -2173,7 +2188,7 @@ impl State {
 
     /// A newer generation of the same key that keeps the same address and the same pool
     /// policy may let its ACTIVE predecessor serve until it is ACTIVE itself.
-    fn renewed_predecessor(&self, slot: &Slot) -> Option<ClaimId> {
+    fn renewed_predecessor(&self, slot: &Slot) -> Option<AddressClaimId> {
         if slot.source != Source::Signed || slot.phase != Phase::Tentative {
             return None;
         }
@@ -2191,7 +2206,7 @@ impl State {
             .map(|other| other.id)
     }
 
-    fn contended(&self, id: ClaimId) -> bool {
+    fn contended(&self, id: AddressClaimId) -> bool {
         let Some(own) = self.claims.get(&id) else {
             return false;
         };
@@ -2204,20 +2219,20 @@ impl State {
         })
     }
 
-    fn live_owner(&self, node: NodeId, kind: ClaimKind) -> bool {
+    fn live_owner(&self, node: NodeId, kind: AddressClaimKind) -> bool {
         self.claims.values().any(|slot| {
             slot.claim.node == node
                 && !slot.phase.terminal()
-                && (slot.claim.kind == ClaimKind::Guest) == (kind == ClaimKind::Guest)
+                && (slot.claim.kind == AddressClaimKind::Guest) == (kind == AddressClaimKind::Guest)
         })
     }
 
     /// Distinct live keys of one owner class; a renewal of an existing key adds none.
-    fn live_keys(&self, kind: ClaimKind) -> usize {
-        let guest = kind == ClaimKind::Guest;
+    fn live_keys(&self, kind: AddressClaimKind) -> usize {
+        let guest = kind == AddressClaimKind::Guest;
         let mut keys = BTreeSet::new();
         for slot in self.claims.values() {
-            if !slot.phase.terminal() && (slot.claim.kind == ClaimKind::Guest) == guest {
+            if !slot.phase.terminal() && (slot.claim.kind == AddressClaimKind::Guest) == guest {
                 keys.insert(slot.claim.node);
             }
         }
@@ -2225,12 +2240,12 @@ impl State {
     }
 
     /// ACTIVE entries of one owner class; a key never has two ACTIVE generations.
-    fn active_count(&self, kind: ClaimKind) -> usize {
-        let guest = kind == ClaimKind::Guest;
+    fn active_count(&self, kind: AddressClaimKind) -> usize {
+        let guest = kind == AddressClaimKind::Guest;
         self.claims
             .values()
             .filter(|slot| {
-                slot.phase == Phase::Active && (slot.claim.kind == ClaimKind::Guest) == guest
+                slot.phase == Phase::Active && (slot.claim.kind == AddressClaimKind::Guest) == guest
             })
             .map(|slot| slot.claim.node)
             .collect::<BTreeSet<_>>()
@@ -2328,8 +2343,8 @@ fn take<'a>(bytes: &'a [u8], at: &mut usize, len: usize) -> Result<&'a [u8]> {
     Ok(slice)
 }
 
-fn limit_of(kind: ClaimKind) -> usize {
-    if kind == ClaimKind::Guest {
+fn limit_of(kind: AddressClaimKind) -> usize {
+    if kind == AddressClaimKind::Guest {
         MAX_ACTIVE_GUEST
     } else {
         MAX_ACTIVE

@@ -6,7 +6,7 @@ use super::{
 };
 use bee_core::{
     identity::Identity,
-    management::{Action, Claims, OpId, PERMANENT},
+    management::{Action, OpId, OperationClaims, PERMANENT},
 };
 use bee_node::{
     journal::Journal,
@@ -126,7 +126,7 @@ impl Writer {
             }
             _ => {}
         }
-        let claims = Claims {
+        let claims = OperationClaims {
             network: self.network,
             epoch: self.epoch,
             author_seq: self
@@ -633,7 +633,7 @@ mod tests {
         let action = capability_action(&mut args, true).unwrap();
         args.finish().unwrap();
         let prepare = PrepareOp {
-            claims: Claims {
+            claims: OperationClaims {
                 network: [1; 6],
                 epoch: 2,
                 author_seq: 3,

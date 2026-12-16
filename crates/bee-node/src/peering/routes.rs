@@ -592,7 +592,7 @@ impl Node {
                 || !view.addresses.entries().iter().any(|entry| {
                     entry.address == address
                         && (entry.node == self.id()) == local
-                        && entry.kind == bee_core::management::ClaimKind::Static
+                        && entry.kind == bee_core::management::AddressClaimKind::Static
                         && entry.phase == bee_core::ipam::Phase::Tentative
                         && entry.valid_until > wall
                 })

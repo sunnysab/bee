@@ -855,7 +855,7 @@ mod registry_tests {
     #[test]
     fn each_signer_must_match_its_network_public_key() {
         use base64::{Engine, engine::general_purpose::STANDARD};
-        use bee_core::management::{Action, Claims, MAX_OP, PERMANENT, RemoveMember};
+        use bee_core::management::{Action, MAX_OP, OperationClaims, PERMANENT, RemoveMember};
 
         let directory =
             std::env::temp_dir().join(format!("bee-bridge-signers-{}", std::process::id()));
@@ -872,7 +872,7 @@ mod registry_tests {
         let state = network_signer(&item);
         assert!(state.ready());
         let mut op = Op {
-            claims: Claims {
+            claims: OperationClaims {
                 network: [1; 6],
                 epoch: 1,
                 author_seq: 1,

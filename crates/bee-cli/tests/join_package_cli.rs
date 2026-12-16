@@ -344,7 +344,7 @@ fn runtime_config_validation_rejects_invalid_bind_and_route() {
 
 #[test]
 fn signed_default_route_pool_is_rejected() {
-    use bee_core::management::{Action, Claims, Op, PERMANENT, SetIpPool, State};
+    use bee_core::management::{Action, Op, OperationClaims, PERMANENT, SetIpPool, State};
     let fixture = Fixture::new();
     let authority = bee_node::identity::load(&fixture.net.join("authority.identity")).unwrap();
     let config = bee_node::network_config::NetworkConfig::parse(
@@ -358,7 +358,7 @@ fn signed_default_route_pool_is_rejected() {
     let now = common::wall();
     let op = Op::signed(
         &authority,
-        Claims {
+        OperationClaims {
             network: config.network,
             epoch: config.epoch,
             author_seq: state.next_root_sequence().unwrap(),

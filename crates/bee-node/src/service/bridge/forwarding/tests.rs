@@ -44,7 +44,7 @@ fn seed_network(
     let mut apply = |action| {
         let op = gov::Op::signed(
             &root,
-            gov::Claims {
+            gov::OperationClaims {
                 network,
                 epoch: 1,
                 author_seq: state.next_root_sequence().unwrap(),
@@ -80,7 +80,7 @@ fn seed_network(
             pool,
             node,
             address: [10, net, 0, if i == 0 { 1 } else { 5 }].into(),
-            kind: gov::ClaimKind::Static,
+            kind: gov::AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }));

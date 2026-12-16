@@ -59,7 +59,7 @@ struct PoolEntry {
 }
 
 #[derive(Clone)]
-struct ClaimEntry {
+struct AddressClaimEntry {
     claim: ReserveAddress,
     op: OpId,
     released: Option<OpId>,
@@ -108,7 +108,7 @@ pub struct State {
     packet_rules: BTreeMap<RuleId, PacketRuleEntry>,
     firewall_rules: BTreeMap<([u8; 32], RuleId), FirewallRuleEntry>,
     pools: BTreeMap<PoolId, PoolEntry>,
-    claims: BTreeMap<ClaimId, ClaimEntry>,
+    claims: BTreeMap<AddressClaimId, AddressClaimEntry>,
     guests: BTreeMap<ResourceId, GuestEntry>,
     connectivity: BTreeMap<NodeId, ConnectivityEntry>,
     path_policies: BTreeMap<(NodeId, NodeId), PathPolicyEntry>,
@@ -799,14 +799,14 @@ impl State {
     }
 
     /// Reserved claims; two static claims for one address are both kept for IPAM to judge.
-    pub fn claims(&self) -> Vec<ClaimView> {
+    pub fn claims(&self) -> Vec<AddressClaimView> {
         if self.unavailable {
             return Vec::new();
         }
         self.claims
             .iter()
             .filter(|(_, entry)| entry.released.is_none())
-            .map(|(claim, entry)| ClaimView {
+            .map(|(claim, entry)| AddressClaimView {
                 claim: *claim,
                 realm: entry.claim.realm,
                 pool: entry.claim.pool,
@@ -1438,7 +1438,7 @@ impl State {
             Action::ReserveAddress(claim) => {
                 self.claims.insert(
                     claim.claim,
-                    ClaimEntry {
+                    AddressClaimEntry {
                         claim: claim.clone(),
                         op: id,
                         released: None,
@@ -1647,12 +1647,12 @@ impl Salvage<'_> {
     }
 
     /// Non-released address reservations.
-    pub fn claims(&self) -> Vec<ClaimView> {
+    pub fn claims(&self) -> Vec<AddressClaimView> {
         self.state
             .claims
             .iter()
             .filter(|(_, entry)| entry.released.is_none())
-            .map(|(claim, entry)| ClaimView {
+            .map(|(claim, entry)| AddressClaimView {
                 claim: *claim,
                 realm: entry.claim.realm,
                 pool: entry.claim.pool,

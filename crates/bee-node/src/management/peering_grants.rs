@@ -9,7 +9,7 @@ use bee_core::{
         issuer::{GrantIssuer, GrantRequest, Limits},
     },
     management::{
-        ClaimKind, PeeringObservationKey, PeeringObservationStore, PeeringVersion, State,
+        AddressClaimKind, PeeringObservationKey, PeeringObservationStore, PeeringVersion, State,
         peering_content_digest,
     },
     peering::{
@@ -111,7 +111,7 @@ impl LocalGrantDelegation {
             .into_iter()
             .find(|entry| {
                 entry.node == peer
-                    && entry.kind == ClaimKind::Static
+                    && entry.kind == AddressClaimKind::Static
                     && entry.address.is_ipv4()
                     && allowed.iter().any(|p| p.contains(entry.address))
             })

@@ -3,9 +3,9 @@
 use super::*;
 use crate::identity::Identity;
 use crate::management::{
-    self, ALLOCATE_ADDRESSES, Action, AddMember, ClaimId, ClaimKind, Claims, GrantCapability, OpId,
-    PERMANENT, PoolId, PoolKind, RealmId, ReleaseAddress, ReserveAddress, RevokeCapability, Scope,
-    SetGuestPolicy, SetIpPool,
+    self, ALLOCATE_ADDRESSES, Action, AddMember, AddressClaimId, AddressClaimKind, GrantCapability,
+    OpId, OperationClaims, PERMANENT, PoolId, PoolKind, RealmId, ReleaseAddress, ReserveAddress,
+    RevokeCapability, Scope, SetGuestPolicy, SetIpPool,
 };
 use crate::{Error, NetworkId, NodeId};
 use std::net::IpAddr;
@@ -20,8 +20,8 @@ const POOL_SMALL: PoolId = [0x24; 16];
 const POOL_GUEST6: PoolId = [0x25; 16];
 const GUEST_RESOURCE: management::ResourceId = [0x31; 16];
 const GUEST_GRANT: OpId = [0x32; 32];
-const STATIC_A: ClaimId = [0x41; 32];
-const STATIC_B: ClaimId = [0x42; 32];
+const STATIC_A: AddressClaimId = [0x41; 32];
+const STATIC_B: AddressClaimId = [0x42; 32];
 const STATIC_IP: &str = "10.0.0.200";
 const EPOCH: u64 = 1;
 
@@ -44,8 +44,8 @@ fn admin() -> Identity {
     Identity::fixture([16; 32], [17; 32], [18; 32])
 }
 
-fn op_claims(seq: u64) -> Claims {
-    Claims {
+fn op_claims(seq: u64) -> OperationClaims {
+    OperationClaims {
         network: NET,
         epoch: EPOCH,
         author_seq: seq,
@@ -162,14 +162,19 @@ fn allocation(pool: PoolId, authority_proof: OpId) -> Allocation {
     }
 }
 
-fn fields(gov: &management::State, pool: PoolId, node: NodeId, address: &str) -> ClaimFields {
-    ClaimFields {
+fn fields(
+    gov: &management::State,
+    pool: PoolId,
+    node: NodeId,
+    address: &str,
+) -> AddressClaimFields {
+    AddressClaimFields {
         network: NET,
         realm: REALM,
         pool,
         node,
         address: address.parse().unwrap(),
-        kind: ClaimKind::Dynamic,
+        kind: AddressClaimKind::Dynamic,
         policy_epoch: epoch(gov, pool),
         generation: 1,
         valid_until: NOW + 600,
@@ -231,53 +236,53 @@ fn claim_codec_is_exact_and_rejects_structural_violations() {
     let bytes = claim.encode().unwrap();
     assert_eq!(CLAIM_LEN, 246);
     assert_eq!(bytes.len(), CLAIM_LEN);
-    assert_eq!(Claim::decode(&bytes).unwrap(), claim);
+    assert_eq!(AddressClaim::decode(&bytes).unwrap(), claim);
     claim.verify().unwrap();
 
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(matches!(
-        Claim::decode(&trailing),
+        AddressClaim::decode(&trailing),
         Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_LENGTH"))
     ));
-    assert!(Claim::decode(&bytes[..CLAIM_LEN - 1]).is_err());
+    assert!(AddressClaim::decode(&bytes[..CLAIM_LEN - 1]).is_err());
     let mut schema = bytes.clone();
     schema[5] ^= 2;
     assert!(matches!(
-        Claim::decode(&schema),
+        AddressClaim::decode(&schema),
         Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_SCHEMA"))
     ));
     let mut tampered = bytes.clone();
     tampered[94] ^= 1;
-    assert!(Claim::decode(&tampered).unwrap().verify().is_err());
+    assert!(AddressClaim::decode(&tampered).unwrap().verify().is_err());
     let mut family = bytes.clone();
     family[76] = 5;
     assert!(matches!(
-        Claim::decode(&family),
+        AddressClaim::decode(&family),
         Err(Error::Invalid("MANAGEMENT_BAD_FAMILY"))
     ));
     let mut static_kind = bytes.clone();
-    static_kind[93] = ClaimKind::Static as u8;
+    static_kind[93] = AddressClaimKind::Static as u8;
     assert!(matches!(
-        Claim::decode(&static_kind),
+        AddressClaim::decode(&static_kind),
         Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND"))
     ));
 
     let mut bad = claim.fields();
-    bad.kind = ClaimKind::Vip;
-    assert!(Claim::signed(&host(), bad).is_err());
+    bad.kind = AddressClaimKind::Vip;
+    assert!(AddressClaim::signed(&host(), bad).is_err());
     let mut bad = claim.fields();
     bad.generation = 0;
-    assert!(Claim::signed(&host(), bad).is_err());
+    assert!(AddressClaim::signed(&host(), bad).is_err());
     let mut bad = claim.fields();
     bad.node = [0; 32];
-    assert!(Claim::signed(&host(), bad).is_err());
+    assert!(AddressClaim::signed(&host(), bad).is_err());
     let mut bad = claim.fields();
     bad.address = "127.0.0.1".parse().unwrap();
-    assert!(Claim::signed(&host(), bad).is_err());
+    assert!(AddressClaim::signed(&host(), bad).is_err());
     let mut bad = claim.fields();
     bad.address = "2001:db8::1".parse().unwrap();
-    assert!(Claim::signed(&host(), bad).is_err());
+    assert!(AddressClaim::signed(&host(), bad).is_err());
 }
 
 #[test]
@@ -299,7 +304,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     // A valid signature from a node that does not own the claim.
     let mut claimed = base;
     claimed.authority_proof = lab.host_cap;
-    let stolen = Claim::signed(&host(), claimed).unwrap();
+    let stolen = AddressClaim::signed(&host(), claimed).unwrap();
     assert!(matches!(
         state.accept(stolen, &lab.gov, NOW, 0),
         Err(Error::Invalid("MANAGEMENT_CLAIM_AUTHOR"))
@@ -308,7 +313,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     let mut claimed = base;
     claimed.node = host().id();
     claimed.authority_proof = lab.peer_cap;
-    let foreign = Claim::signed(&host(), claimed).unwrap();
+    let foreign = AddressClaim::signed(&host(), claimed).unwrap();
     assert!(matches!(
         state.accept(foreign, &lab.gov, NOW, 0),
         Err(Error::Invalid("MANAGEMENT_PROOF_SUBJECT"))
@@ -319,7 +324,12 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     claimed.node = host().id();
     claimed.authority_proof = lab.host_cap;
     assert!(matches!(
-        state.accept(Claim::signed(&host(), claimed).unwrap(), &lab.gov, NOW, 0),
+        state.accept(
+            AddressClaim::signed(&host(), claimed).unwrap(),
+            &lab.gov,
+            NOW,
+            0
+        ),
         Err(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))
     ));
     let mut claimed = base;
@@ -328,7 +338,12 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     claimed.node = host().id();
     claimed.authority_proof = lab.host_cap;
     assert!(matches!(
-        state.accept(Claim::signed(&host(), claimed).unwrap(), &lab.gov, NOW, 0),
+        state.accept(
+            AddressClaim::signed(&host(), claimed).unwrap(),
+            &lab.gov,
+            NOW,
+            0
+        ),
         Err(Error::Invalid("MANAGEMENT_POOL_KIND"))
     ));
     let mut claimed = base;
@@ -336,7 +351,12 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     claimed.node = host().id();
     claimed.authority_proof = lab.host_cap;
     assert!(matches!(
-        state.accept(Claim::signed(&host(), claimed).unwrap(), &lab.gov, NOW, 0),
+        state.accept(
+            AddressClaim::signed(&host(), claimed).unwrap(),
+            &lab.gov,
+            NOW,
+            0
+        ),
         Err(Error::Invalid("MANAGEMENT_STALE_POLICY_EPOCH"))
     ));
     let mut claimed = base;
@@ -344,7 +364,12 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     claimed.node = host().id();
     claimed.authority_proof = lab.host_cap;
     assert!(matches!(
-        state.accept(Claim::signed(&host(), claimed).unwrap(), &lab.gov, NOW, 0),
+        state.accept(
+            AddressClaim::signed(&host(), claimed).unwrap(),
+            &lab.gov,
+            NOW,
+            0
+        ),
         Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"))
     ));
     // A claim of one realm never enters another realm's view.
@@ -636,7 +661,7 @@ fn preferred_ip_respects_a_confirmed_reservation_before_the_first_tick() {
             pool: POOL4,
             node: host().id(),
             address,
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }),
@@ -703,7 +728,7 @@ fn preferred_renewal_cannot_use_its_old_deadline_after_a_merge() {
     let merged = OBSERVE_MS * 2;
     state
         .accept(
-            Claim::signed(&loser, rival).unwrap(),
+            AddressClaim::signed(&loser, rival).unwrap(),
             &lab.gov,
             NOW + 1,
             merged,
@@ -732,7 +757,7 @@ fn static_lab() -> (Lab, u64) {
                 pool: POOL4,
                 node: host().id(),
                 address: STATIC_IP.parse().unwrap(),
-                kind: ClaimKind::Static,
+                kind: AddressClaimKind::Static,
                 generation: 1,
                 valid_until: PERMANENT,
             }),
@@ -788,7 +813,7 @@ fn confirmed_static_capacity_failure_withdraws_the_old_active_view() {
             pool: POOL4,
             node: host().id(),
             address: STATIC_IP.parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }),
@@ -847,7 +872,7 @@ fn a_confirmed_static_pins_its_owner_and_replay_cannot_restore_dynamic() {
     let mut state = State::new(NET, host().id(), REALM).unwrap();
     let mut input = fields(&lab.gov, POOL4, host().id(), "10.0.0.61");
     input.authority_proof = lab.host_cap;
-    let dynamic = Claim::signed(&host(), input).unwrap();
+    let dynamic = AddressClaim::signed(&host(), input).unwrap();
     let id = dynamic.id().unwrap();
     state.accept(dynamic, &lab.gov, NOW, 0).unwrap();
     state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
@@ -860,7 +885,7 @@ fn a_confirmed_static_pins_its_owner_and_replay_cannot_restore_dynamic() {
             pool: POOL4,
             node: host().id(),
             address: "10.0.0.62".parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }),
@@ -882,7 +907,7 @@ fn a_confirmed_static_pins_its_owner_and_replay_cannot_restore_dynamic() {
     input.generation = 2;
     assert!(matches!(
         state.accept(
-            Claim::signed(&host(), input).unwrap(),
+            AddressClaim::signed(&host(), input).unwrap(),
             &lab.gov,
             NOW,
             OBSERVE_MS + 1
@@ -900,7 +925,7 @@ fn static_versions_replace_routes_without_colliding_with_signed_claim_ids() {
     let mut state = State::new(NET, host().id(), REALM).unwrap();
     let mut input = fields(&lab.gov, POOL4, peer().id(), "10.0.0.51");
     input.authority_proof = lab.peer_cap;
-    let dynamic = Claim::signed(&peer(), input).unwrap();
+    let dynamic = AddressClaim::signed(&peer(), input).unwrap();
     let reservation = dynamic.id().unwrap();
     state.accept(dynamic, &lab.gov, NOW, 0).unwrap();
     state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
@@ -911,7 +936,7 @@ fn static_versions_replace_routes_without_colliding_with_signed_claim_ids() {
             pool: POOL4,
             node: host().id(),
             address: address.parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation,
             valid_until: PERMANENT,
         })
@@ -955,7 +980,7 @@ fn merged_partition_withdraws_routes_and_renumbers_the_loser() {
     let mut rival_fields = fields(&lab.gov, POOL4, rival_identity.id(), "10.0.0.42");
     rival_fields.address = mine.address;
     rival_fields.authority_proof = rival_cap;
-    let rival = Claim::signed(&rival_identity, rival_fields).unwrap();
+    let rival = AddressClaim::signed(&rival_identity, rival_fields).unwrap();
     state.accept(rival, &lab.gov, NOW, OBSERVE_MS).unwrap();
 
     // Every conflicting route leaves the view; the smaller node keeps the address but
@@ -1002,7 +1027,7 @@ fn address_view_rejects_multiple_active_claims_at_one_address() {
     let address = "10.0.0.42";
     let mut input = fields(&lab.gov, POOL4, host().id(), address);
     input.authority_proof = lab.host_cap;
-    let claim = Claim::signed(&host(), input).unwrap();
+    let claim = AddressClaim::signed(&host(), input).unwrap();
     state.accept(claim, &lab.gov, NOW, 0).unwrap();
     state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
     let first = state.claims[&claim.id().unwrap()];
@@ -1012,7 +1037,7 @@ fn address_view_rejects_multiple_active_claims_at_one_address() {
     );
 
     // 直接构造查询快照，保留同址项的 Active 阶段，避免接收时的仲裁改变输入。
-    let active_slot = |claim: Claim| Slot {
+    let active_slot = |claim: AddressClaim| Slot {
         id: claim.id().unwrap(),
         claim,
         ..first
@@ -1020,7 +1045,7 @@ fn address_view_rejects_multiple_active_claims_at_one_address() {
     for (node, proof) in [(peer(), lab.peer_cap), (third(), lab.third_cap)] {
         let mut rival = fields(&lab.gov, POOL4, node.id(), address);
         rival.authority_proof = proof;
-        let slot = active_slot(Claim::signed(&node, rival).unwrap());
+        let slot = active_slot(AddressClaim::signed(&node, rival).unwrap());
         state.claims.insert(slot.id, slot);
         assert_eq!(
             state.validated_member_entries_at(&lab.gov, NOW),
@@ -1033,7 +1058,7 @@ fn address_view_rejects_multiple_active_claims_at_one_address() {
     // 同一成员的两代声明同时活动时，按节点去重也会漏掉冲突。
     state.claims.retain(|id, _| *id == first.id);
     input.generation += 1;
-    let renewal = active_slot(Claim::signed(&host(), input).unwrap());
+    let renewal = active_slot(AddressClaim::signed(&host(), input).unwrap());
     state.claims.insert(renewal.id, renewal);
     assert_eq!(state.validated_member_entries_at(&lab.gov, NOW), None);
 }
@@ -1073,7 +1098,7 @@ fn address_view_counts_authorized_guest_without_publishing_it() {
             pool: POOL_GUEST,
             node: peer().id(),
             address,
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }),
@@ -1101,12 +1126,17 @@ fn address_view_rejects_expired_or_revoked_signed_claims_before_tick() {
     let mut input = fields(&lab.gov, POOL4, host().id(), "10.0.0.33");
     input.authority_proof = lab.host_cap;
     input.valid_until = NOW + 10;
-    let claim = Claim::signed(&host(), input).unwrap();
+    let claim = AddressClaim::signed(&host(), input).unwrap();
     state.accept(claim, &lab.gov, NOW, 0).unwrap();
     let mut other = fields(&lab.gov, POOL4, peer().id(), "10.0.0.34");
     other.authority_proof = lab.peer_cap;
     state
-        .accept(Claim::signed(&peer(), other).unwrap(), &lab.gov, NOW, 0)
+        .accept(
+            AddressClaim::signed(&peer(), other).unwrap(),
+            &lab.gov,
+            NOW,
+            0,
+        )
         .unwrap();
     state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
     let active = state.active();
@@ -1155,7 +1185,7 @@ fn expiry_and_generation_floors_never_revive() {
     let mut short = fields(&lab.gov, POOL4, host().id(), "10.0.0.33");
     short.authority_proof = lab.host_cap;
     short.valid_until = NOW + 10;
-    let claim = Claim::signed(&host(), short).unwrap();
+    let claim = AddressClaim::signed(&host(), short).unwrap();
     state.accept(claim, &lab.gov, NOW, 0).unwrap();
     state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
     assert_eq!(state.owner(claim.address), Some(host().id()));
@@ -1172,7 +1202,12 @@ fn expiry_and_generation_floors_never_revive() {
     rewrite.address = "10.0.0.34".parse().unwrap();
     rewrite.valid_until = NOW + 600;
     assert!(matches!(
-        state.accept(Claim::signed(&host(), rewrite).unwrap(), &lab.gov, NOW, 0),
+        state.accept(
+            AddressClaim::signed(&host(), rewrite).unwrap(),
+            &lab.gov,
+            NOW,
+            0
+        ),
         Err(Error::Invalid("MANAGEMENT_GENERATION_EQUIVOCATION"))
     ));
     // A higher generation replaces the lineage; the old generation is stale forever.
@@ -1180,13 +1215,23 @@ fn expiry_and_generation_floors_never_revive() {
     renew.generation = 2;
     renew.valid_until = NOW + 600;
     state
-        .accept(Claim::signed(&host(), renew).unwrap(), &lab.gov, NOW, 0)
+        .accept(
+            AddressClaim::signed(&host(), renew).unwrap(),
+            &lab.gov,
+            NOW,
+            0,
+        )
         .unwrap();
     let mut stale = short;
     stale.address = "10.0.0.35".parse().unwrap();
     stale.valid_until = NOW + 600;
     assert!(matches!(
-        state.accept(Claim::signed(&host(), stale).unwrap(), &lab.gov, NOW, 0),
+        state.accept(
+            AddressClaim::signed(&host(), stale).unwrap(),
+            &lab.gov,
+            NOW,
+            0
+        ),
         Err(Error::Invalid("MANAGEMENT_STALE_GENERATION"))
     ));
 }
@@ -1268,11 +1313,16 @@ fn guest_lease_is_minted_locally_and_bounded() {
     let mut state = State::new(NET, host().id(), REALM).unwrap();
     // A peer-supplied Guest claim never counts without a locally verified lease.
     let mut claimed = fields(&lab.gov, POOL_GUEST, guest().id(), "10.9.0.5");
-    claimed.kind = ClaimKind::Guest;
+    claimed.kind = AddressClaimKind::Guest;
     claimed.valid_until = NOW + 120;
     claimed.authority_proof = cap(0);
     assert!(matches!(
-        state.accept(Claim::signed(&host(), claimed).unwrap(), &lab.gov, NOW, 0),
+        state.accept(
+            AddressClaim::signed(&host(), claimed).unwrap(),
+            &lab.gov,
+            NOW,
+            0
+        ),
         Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))
     ));
     assert!(matches!(
@@ -1332,7 +1382,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
         )
         .unwrap();
     assert_eq!(claim.node, guest().id());
-    assert_eq!(claim.kind, ClaimKind::Guest);
+    assert_eq!(claim.kind, AddressClaimKind::Guest);
     assert_eq!(claim.authority_proof, cap(0));
     // min(pool 300s, GuestPolicy 120s, lease 200s)
     assert_eq!(claim.valid_until, NOW + 120);
@@ -1349,7 +1399,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
     longer.generation = 2;
     assert!(matches!(
         state.accept(
-            Claim::signed(&host(), longer).unwrap(),
+            AddressClaim::signed(&host(), longer).unwrap(),
             &lab.gov,
             NOW,
             OBSERVE_MS
@@ -1361,12 +1411,12 @@ fn guest_lease_is_minted_locally_and_bounded() {
         .set_guest_leases(vec![lease, guest_lease(1, host().id(), NOW + 200)])
         .unwrap();
     let mut member_guest = fields(&lab.gov, POOL_GUEST, host().id(), "10.9.0.6");
-    member_guest.kind = ClaimKind::Guest;
+    member_guest.kind = AddressClaimKind::Guest;
     member_guest.valid_until = NOW + 60;
     member_guest.authority_proof = cap(1);
     assert!(matches!(
         state.accept(
-            Claim::signed(&host(), member_guest).unwrap(),
+            AddressClaim::signed(&host(), member_guest).unwrap(),
             &lab.gov,
             NOW,
             OBSERVE_MS
@@ -1519,12 +1569,17 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
         .set_guest_leases(vec![guest_lease(0, guest().id(), NOW + 200)])
         .unwrap();
     let mut base = fields(&lab.gov, POOL_GUEST, guest().id(), "10.9.0.9");
-    base.kind = ClaimKind::Guest;
+    base.kind = AddressClaimKind::Guest;
     base.valid_until = NOW + 60;
     base.authority_proof = cap(0);
     // Only the lease's allocator may sign for this cap reference.
     assert!(matches!(
-        state.accept(Claim::signed(&peer(), base).unwrap(), &lab.gov, NOW, 0),
+        state.accept(
+            AddressClaim::signed(&peer(), base).unwrap(),
+            &lab.gov,
+            NOW,
+            0
+        ),
         Err(Error::Invalid("MANAGEMENT_GUEST_ALLOCATOR"))
     ));
     assert!(matches!(
@@ -1542,12 +1597,22 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
     let mut unknown = base;
     unknown.authority_proof = cap(2);
     assert!(matches!(
-        state.accept(Claim::signed(&host(), unknown).unwrap(), &lab.gov, NOW, 0),
+        state.accept(
+            AddressClaim::signed(&host(), unknown).unwrap(),
+            &lab.gov,
+            NOW,
+            0
+        ),
         Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))
     ));
     // A signer outside the current managed member set never gets Guest authority.
     assert!(matches!(
-        state.accept(Claim::signed(&admin(), base).unwrap(), &lab.gov, NOW, 0),
+        state.accept(
+            AddressClaim::signed(&admin(), base).unwrap(),
+            &lab.gov,
+            NOW,
+            0
+        ),
         Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"))
     ));
     // A data member without allocate_addresses on this pool is refused as well.
@@ -1559,7 +1624,12 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
         }),
     );
     assert!(matches!(
-        state.accept(Claim::signed(&third(), base).unwrap(), &lab.gov, NOW, 0),
+        state.accept(
+            AddressClaim::signed(&third(), base).unwrap(),
+            &lab.gov,
+            NOW,
+            0
+        ),
         Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))
     ));
     assert!(matches!(
@@ -1577,7 +1647,12 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
     let mut dynamic = fields(&lab.gov, POOL4, peer().id(), "10.0.0.9");
     dynamic.authority_proof = cap(0);
     assert!(matches!(
-        state.accept(Claim::signed(&peer(), dynamic).unwrap(), &lab.gov, NOW, 0),
+        state.accept(
+            AddressClaim::signed(&peer(), dynamic).unwrap(),
+            &lab.gov,
+            NOW,
+            0
+        ),
         Err(Error::Invalid("MANAGEMENT_BAD_PROOF"))
     ));
 }
@@ -1921,7 +1996,7 @@ fn root_offline_and_admin_revocation_keep_a_confirmed_static() {
             pool: POOL4,
             node: host().id(),
             address: STATIC_IP.parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }),
@@ -2021,7 +2096,7 @@ fn peering_reserved_fixture() -> (Lab, State, IpAddr) {
             pool: POOL4,
             node: host().id(),
             address,
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: NOW + 600,
         }),
@@ -2225,7 +2300,7 @@ fn peering_grant_guarded_governance_release_and_reassignment() {
             pool: POOL4,
             node: peer().id(),
             address,
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: NOW + 600,
         }),
@@ -2245,7 +2320,12 @@ fn peering_grant_rejects_active_dynamic_address() {
     let mut input = fields(&lab.gov, POOL4, host().id(), "10.0.0.61");
     input.authority_proof = lab.host_cap;
     state
-        .accept(Claim::signed(&host(), input).unwrap(), &lab.gov, NOW, 0)
+        .accept(
+            AddressClaim::signed(&host(), input).unwrap(),
+            &lab.gov,
+            NOW,
+            0,
+        )
         .unwrap();
     state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
     assert_eq!(

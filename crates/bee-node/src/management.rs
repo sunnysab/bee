@@ -16,7 +16,7 @@ use crate::{Bucket, ManagementView, Node};
 use bee_core::{
     Error, NodeId, Result,
     identity::Identity,
-    ipam::{self, Claim},
+    ipam::{self, AddressClaim},
     management::{Commit, Op, State},
 };
 use std::{
@@ -234,8 +234,8 @@ pub(crate) struct Plane {
     #[cfg(target_os = "linux")]
     guest_cache: Option<(u64, u64, u64, [u8; 32])>,
     gossip_at: u64,
-    claims: VecDeque<(NodeId, Claim)>,
-    announcements: Vec<Claim>,
+    claims: VecDeque<(NodeId, AddressClaim)>,
+    announcements: Vec<AddressClaim>,
     materialization_failed: bool,
     routes_required: bool,
     routes_version: u64,
@@ -780,7 +780,7 @@ impl Plane {
             });
             ipam::validate_pools(&pools)?;
         }
-        if matches!(&op.action,bee_core::management::Action::ReserveAddress(claim) if claim.kind!=bee_core::management::ClaimKind::Static)
+        if matches!(&op.action,bee_core::management::Action::ReserveAddress(claim) if claim.kind!=bee_core::management::AddressClaimKind::Static)
         {
             return Err(Error::Invalid("MANAGEMENT_RESERVATION_KIND"));
         }
@@ -859,11 +859,11 @@ impl Plane {
             }
             _ => {}
         }
-        if let Message::Claim(bytes) = packet.message {
-            let claim = Claim::decode(&bytes)?;
+        if let Message::AddressClaim(bytes) = packet.message {
+            let claim = AddressClaim::decode(&bytes)?;
             claim.verify()?;
             if !self.busy
-                && (claim.kind != bee_core::management::ClaimKind::Guest
+                && (claim.kind != bee_core::management::AddressClaimKind::Guest
                     || self
                         .guest_leases
                         .iter()
@@ -904,7 +904,7 @@ impl Plane {
     fn has_pending_member_claims(&self) -> bool {
         self.claims
             .iter()
-            .any(|(_, claim)| claim.kind == bee_core::management::ClaimKind::Dynamic)
+            .any(|(_, claim)| claim.kind == bee_core::management::AddressClaimKind::Dynamic)
     }
 
     fn propose_member_addresses(
@@ -915,7 +915,7 @@ impl Plane {
         entries: &[ipam::Entry],
         wall: u64,
         now: u64,
-    ) -> (Vec<Claim>, Option<Error>) {
+    ) -> (Vec<AddressClaim>, Option<Error>) {
         let pools: Vec<_> = candidate
             .eligible_member_allocations(identity, &self.state, wall)
             .into_iter()
@@ -951,7 +951,7 @@ impl Plane {
                     entry.node == self.owner
                         && entry.pool == pool.pool
                         && entry.valid_until > wall
-                        && entry.kind == bee_core::management::ClaimKind::Static
+                        && entry.kind == bee_core::management::AddressClaimKind::Static
                 })
                 || entries
                     .iter()
@@ -1005,7 +1005,7 @@ impl Plane {
         policy: &AutoClaimPolicy,
         wall: u64,
         now: u64,
-    ) -> Result<Vec<Claim>> {
+    ) -> Result<Vec<AddressClaim>> {
         if self.disabled || self.state.is_unavailable() {
             return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
@@ -1161,7 +1161,7 @@ impl Plane {
                     let peer = peers[(self.resource_cursor / own.len()) % peers.len()];
                     let claim = own[self.resource_cursor % own.len()];
                     self.resource_cursor = self.resource_cursor.wrapping_add(1);
-                    let bytes = self.packet(Message::Claim(claim.encode()?))?;
+                    let bytes = self.packet(Message::AddressClaim(claim.encode()?))?;
                     self.queue(peer, bytes);
                 }
             }
@@ -1239,7 +1239,7 @@ impl Plane {
                     self.flood(peers, ack);
                 }
                 for claim in std::mem::take(&mut self.announcements) {
-                    let packet = self.packet(Message::Claim(claim.encode()?))?;
+                    let packet = self.packet(Message::AddressClaim(claim.encode()?))?;
                     let effects = Effects {
                         outbound: peers
                             .iter()
@@ -1431,7 +1431,7 @@ impl Node {
             .signed_claims()
             .into_iter()
             .chain(plane.claims.iter().map(|(_, claim)| *claim))
-            .filter(|claim| claim.kind == bee_core::management::ClaimKind::Guest)
+            .filter(|claim| claim.kind == bee_core::management::AddressClaimKind::Guest)
         {
             needed.insert(claim.authority_proof);
         }

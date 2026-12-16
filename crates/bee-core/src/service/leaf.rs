@@ -401,7 +401,7 @@ mod tests {
         identity::Identity,
         membership::{Members, Ticket, TicketClaims},
         service::{
-            Claims, Kind, Record,
+            Kind, Record, RecordClaims,
             channel::GuestVerifier,
             grant::{Consent, Grant, guest_id, guest_service_id},
             guest::State as GuestState,
@@ -421,7 +421,7 @@ mod tests {
     fn signed(who: &Identity, kind: Kind, sequence: u64, body: Vec<u8>) -> Record {
         Record::signed(
             who,
-            Claims {
+            RecordClaims {
                 kind,
                 network: NET,
                 issuer_revision: if kind == Kind::GuestConsent { 0 } else { 1 },

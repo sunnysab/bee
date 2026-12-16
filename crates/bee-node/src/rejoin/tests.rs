@@ -1,7 +1,7 @@
 use super::*;
 use crate::{Limits, Node, enrollment, management};
 use bee_core::{
-    management::{Action, AddMember, Claims, Op},
+    management::{Action, AddMember, Op, OperationClaims},
     membership::TicketClaims,
 };
 use std::{
@@ -61,7 +61,7 @@ impl Fixture {
         let mut state = store.state().unwrap().clone();
         let op = Op::signed(
             &root,
-            Claims {
+            OperationClaims {
                 network: context.network,
                 epoch: 1,
                 author_seq: 900,
@@ -140,7 +140,7 @@ impl Fixture {
         let mut state = store.state().unwrap().clone();
         let op = Op::signed(
             &self.root,
-            Claims {
+            OperationClaims {
                 network: self.context.network,
                 epoch: self.context.epoch,
                 author_seq: state.next_root_sequence().unwrap(),
@@ -438,7 +438,7 @@ fn old_fingerprint(directory: &Path) -> BTreeMap<PathBuf, OldEntry> {
 async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_resources() {
     use bee_core::{
         management::{
-            ALLOCATE_ADDRESSES, Access, ClaimKind, DhtMode, Effect, GrantCapability,
+            ALLOCATE_ADDRESSES, Access, AddressClaimKind, DhtMode, Effect, GrantCapability,
             PUBLISH_SERVICES, PoolKind, PutAclRule, ReserveAddress, Scope, SetConnectivityPolicy,
             SetIpPool, principal_id,
         },
@@ -493,7 +493,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
         pool,
         node: old_id,
         address: "10.42.0.7".parse().unwrap(),
-        kind: ClaimKind::Static,
+        kind: AddressClaimKind::Static,
         generation: 1,
         valid_until: u64::MAX,
     }));
@@ -718,7 +718,7 @@ fn naturally_expired_member_history_prevents_reissuing_the_same_request() {
     let mut state = store.state().unwrap().clone();
     let op = Op::signed(
         &f.root,
-        Claims {
+        OperationClaims {
             network: f.context.network,
             epoch: 1,
             author_seq: state.next_root_sequence().unwrap(),
@@ -963,7 +963,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
         });
         let op = Op::signed(
             &f.root,
-            Claims {
+            OperationClaims {
                 network: f.context.network,
                 epoch: 1,
                 author_seq: state.next_root_sequence().unwrap(),
@@ -997,7 +997,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     )
     .unwrap();
     let mut state = store.state().unwrap().clone();
-    use bee_core::management::{ClaimKind, PoolKind, ReserveAddress, SetIpPool};
+    use bee_core::management::{AddressClaimKind, PoolKind, ReserveAddress, SetIpPool};
     let mut resources = vec![Action::SetIpPool(SetIpPool {
         pool: [41; 16],
         realm: f.context.realm,
@@ -1013,7 +1013,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
             pool: [41; 16],
             node,
             address: std::net::Ipv4Addr::new(10, 0, 0, last).into(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: WALL + 3600,
         }));
@@ -1021,7 +1021,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     for action in resources {
         let op = Op::signed(
             &f.root,
-            Claims {
+            OperationClaims {
                 network: f.context.network,
                 epoch: 1,
                 author_seq: state.next_root_sequence().unwrap(),
@@ -1380,7 +1380,7 @@ fn failed_validation_leaves_governance_unchanged_and_removed_identity_cannot_be_
     let mut state = store.state().unwrap().clone();
     let op = Op::signed(
         &f.root,
-        Claims {
+        OperationClaims {
             network: f.context.network,
             epoch: 1,
             author_seq: state.next_root_sequence().unwrap(),
@@ -1422,7 +1422,7 @@ fn root_signed_wrong_head_digest_or_membership_is_still_rejected() {
         let mut state = f.state();
         let op = Op::signed(
             &f.root,
-            Claims {
+            OperationClaims {
                 network: f.context.network,
                 epoch: 1,
                 author_seq: state.next_root_sequence().unwrap(),
@@ -1445,7 +1445,7 @@ fn root_signed_wrong_head_digest_or_membership_is_still_rejected() {
         if field != "old_allowed" {
             let op = Op::signed(
                 &f.root,
-                Claims {
+                OperationClaims {
                     network: f.context.network,
                     epoch: 1,
                     author_seq: state.next_root_sequence().unwrap(),

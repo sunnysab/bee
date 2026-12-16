@@ -4,8 +4,8 @@ use bee_core::{
     Error, Result,
     identity::{Identity, network_id},
     management::{
-        Action, AddMember, ClaimKind, Claims, DhtMode, Effect, GrantCapability, Op, PERMANENT,
-        PERMISSIONS, PoolKind, PutAclRule, ReserveAddress, Scope, SetConnectivityPolicy,
+        Action, AddMember, AddressClaimKind, DhtMode, Effect, GrantCapability, Op, OperationClaims,
+        PERMANENT, PERMISSIONS, PoolKind, PutAclRule, ReserveAddress, Scope, SetConnectivityPolicy,
         SetGuestPolicy, SetIpPool, State, node_resource, principal_id,
     },
     membership::{Ticket, TicketClaims},
@@ -126,7 +126,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
                 pool,
                 node: *node,
                 address,
-                kind: ClaimKind::Static,
+                kind: AddressClaimKind::Static,
                 generation: 1,
                 valid_until: PERMANENT,
             }));
@@ -156,7 +156,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
     for (index, action) in actions.into_iter().enumerate() {
         let operation = Op::signed(
             &governance,
-            Claims {
+            OperationClaims {
                 network,
                 epoch: 1,
                 author_seq: index as u64 + 1,

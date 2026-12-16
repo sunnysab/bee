@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use bee_core::{
     identity::Identity,
-    management::{Action, AddMember, Claims, Op, PERMANENT, State},
+    management::{Action, AddMember, Op, OperationClaims, PERMANENT, State},
 };
 
 const NET: NetworkId = [7; 6];
@@ -39,7 +39,7 @@ fn seeded(temp: &Temp, root: &Identity, members: u8) -> State {
     for index in 0..members {
         let op = Op::signed(
             root,
-            Claims {
+            OperationClaims {
                 network: NET,
                 epoch: EPOCH,
                 author_seq: u64::from(index) + 1,

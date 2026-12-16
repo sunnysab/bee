@@ -100,7 +100,7 @@ fn saturation_record(
     let ticket = &node.enrollment.as_ref().unwrap().own;
     Record::signed(
         &node.identity,
-        Claims {
+        RecordClaims {
             kind,
             network: ticket.claims.network,
             issuer_revision: ticket.claims.revision,
@@ -414,7 +414,7 @@ fn guest_signed_identical_policy_is_rejected_without_admission_or_saved_rows() {
     let net = lab.nodes[0].trust.network;
     let raw = Record::signed(
         &guest,
-        Claims {
+        RecordClaims {
             kind: Kind::Policy,
             network: net,
             issuer_revision: 1,
@@ -2198,7 +2198,7 @@ fn guest_consent_is_never_accepted_from_ordinary_member_gossip() {
     };
     let r = Record::signed(
         &guest,
-        Claims {
+        RecordClaims {
             kind: Kind::GuestConsent,
             network: lab.nodes[1].trust.network,
             issuer_revision: 0,
@@ -2880,7 +2880,7 @@ fn granted_guest_signed_ordinary_udp_admin_gossip_route_and_path_controls_never_
     );
     let event = Record::signed(
         &guest,
-        Claims {
+        RecordClaims {
             kind: Kind::Policy,
             network: net,
             issuer_revision: 1,
@@ -3054,7 +3054,7 @@ fn signed_foreign_network_ticket_service_and_guest_grant_stay_domain_isolated() 
     ] {
         let record = Record::signed(
             &lab.nodes[0].identity,
-            Claims {
+            RecordClaims {
                 kind,
                 network: foreign,
                 issuer_revision: 1,
@@ -3196,7 +3196,7 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
     let consent = |sequence, revision, nonce| {
         Record::signed(
             &guest,
-            Claims {
+            RecordClaims {
                 kind: Kind::GuestConsent,
                 network: net,
                 issuer_revision: 0,

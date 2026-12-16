@@ -2750,12 +2750,14 @@ pub(crate) mod tests {
             relay_data: bool,
             extra: impl IntoIterator<Item = bee_core::management::Action>,
         ) -> bee_core::management::State {
-            use bee_core::management::{self as gov, Action, Claims, Op, PERMANENT, State};
+            use bee_core::management::{
+                self as gov, Action, Op, OperationClaims, PERMANENT, State,
+            };
             let mut state = State::new([7; 6], root.public(), 1).unwrap();
             let mut apply = |action| {
                 let op = Op::signed(
                     root,
-                    Claims {
+                    OperationClaims {
                         network: [7; 6],
                         epoch: 1,
                         author_seq: state.next_root_sequence().unwrap(),
@@ -2825,7 +2827,7 @@ pub(crate) mod tests {
                         pool,
                         node: identity.id(),
                         address: address.parse().unwrap(),
-                        kind: gov::ClaimKind::Static,
+                        kind: gov::AddressClaimKind::Static,
                         generation: 1,
                         valid_until: PERMANENT,
                     }));

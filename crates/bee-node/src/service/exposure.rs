@@ -472,7 +472,7 @@ mod tests {
     fn signed(who: &Identity, network: [u8; 6], lease: &Lease, sequence: u64) -> Record {
         Record::signed(
             who,
-            Claims {
+            RecordClaims {
                 kind: Kind::ExposureLease,
                 network,
                 issuer_revision: 1,
@@ -532,8 +532,8 @@ mod tests {
     #[test]
     fn exposure_uses_managed_proxy_backends_without_bypassing_receive_policy() {
         use bee_core::management::{
-            Action, AddMember, ClaimKind, GrantCapability, Op, PERMANENT, PoolKind, PutAclRule,
-            ReserveAddress, SetIpPool,
+            Action, AddMember, AddressClaimKind, GrantCapability, Op, PERMANENT, PoolKind,
+            PutAclRule, ReserveAddress, SetIpPool,
         };
         use bee_core::service::{
             policy::Effect,
@@ -554,7 +554,7 @@ mod tests {
         let mut apply = |action| {
             let op = Op::signed(
                 &lab.root,
-                management::Claims {
+                management::OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: state.head().0 + 1,
@@ -608,7 +608,7 @@ mod tests {
                 pool: [tag; 16],
                 node: target,
                 address: backend.parse::<SocketAddr>().unwrap().ip(),
-                kind: ClaimKind::Static,
+                kind: AddressClaimKind::Static,
                 generation: 1,
                 valid_until: PERMANENT,
             }));
@@ -769,7 +769,7 @@ mod tests {
         let good = signed(&a, net, &lease(1), 1);
         let bad = Record::signed(
             &a,
-            Claims {
+            RecordClaims {
                 issuer_revision: 2,
                 ..good.claims
             },

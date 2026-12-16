@@ -3771,13 +3771,13 @@ mod tests {
         exchange_over_tun(&mut sender, &mut receiver, None, retry + 6, 30002);
         let a = sender.node;
         // 在两条链路仍有效、过境许可尚未过期时撤销本地批准。
-        use bee_core::management::{Action, Claims, Op, PERMANENT};
+        use bee_core::management::{Action, Op, OperationClaims, PERMANENT};
         let state = c.authorized_config().unwrap();
         let key = scope.approval(1, [0; 32], true).unwrap().import_key;
         let current = state.peering_approval(&key).unwrap();
         let revoke = Op::signed(
             &root,
-            Claims {
+            OperationClaims {
                 network: local.publisher,
                 epoch: 1,
                 author_seq: state.next_root_sequence().unwrap(),
@@ -4923,7 +4923,7 @@ mod tests {
 
     #[test]
     fn rotation_preserves_packets_and_limits_the_previous_approval() {
-        use bee_core::management::{Action, Claims, Op, PERMANENT, PeeringApproval};
+        use bee_core::management::{Action, Op, OperationClaims, PERMANENT, PeeringApproval};
         use std::{fs, os::unix::fs::PermissionsExt};
         let dir = TempDir::new("bee-rotation");
         let root = Identity::generate().unwrap();
@@ -5030,7 +5030,7 @@ mod tests {
             .unwrap();
         let op = Op::signed(
             &root,
-            Claims {
+            OperationClaims {
                 network: local.publisher,
                 epoch: 1,
                 author_seq: state.next_root_sequence().unwrap(),

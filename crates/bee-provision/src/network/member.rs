@@ -5,8 +5,8 @@ use bee_core::{
     identity::{network_id, node_id},
     ipam::Cidr,
     management::{
-        Action, AddMember, ClaimKind, Claims, Effect, Op, PERMANENT, PoolKind, PutAclRule,
-        ReserveAddress, State, node_resource,
+        Action, AddMember, AddressClaimKind, Effect, Op, OperationClaims, PERMANENT, PoolKind,
+        PutAclRule, ReserveAddress, State, node_resource,
     },
     membership::{Ticket, TicketClaims},
 };
@@ -227,7 +227,7 @@ fn add(
     }
     if refresh
         && !state.claims().iter().any(|claim| {
-            claim.node == node && claim.realm == realm && claim.kind == ClaimKind::Static
+            claim.node == node && claim.realm == realm && claim.kind == AddressClaimKind::Static
         })
     {
         return Err(Error::Invalid("NETWORK_MEMBER_NO_ADDRESS"));
@@ -297,7 +297,7 @@ fn add(
                 pool,
                 node,
                 address,
-                kind: ClaimKind::Static,
+                kind: AddressClaimKind::Static,
                 generation: 1,
                 valid_until: PERMANENT,
             }),
@@ -311,7 +311,7 @@ fn add(
         for action in actions {
             let op = Op::signed(
                 &authority,
-                Claims {
+                OperationClaims {
                     network: config.network,
                     epoch: config.epoch,
                     author_seq: state.next_root_sequence()?,
@@ -329,7 +329,9 @@ fn add(
     let address = state
         .claims()
         .into_iter()
-        .find(|claim| claim.node == node && claim.realm == realm && claim.kind == ClaimKind::Static)
+        .find(|claim| {
+            claim.node == node && claim.realm == realm && claim.kind == AddressClaimKind::Static
+        })
         .ok_or(Error::Invalid("NETWORK_MEMBER_NO_ADDRESS"))?
         .address;
     let revision = reserve_revision(&directory, &node, refresh)?;

@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::management::{
-    self, Action, AddMember, Claims as GovernanceClaims, Effect as AclEffect, GrantCapability,
-    MANAGE_ACL, Op, OpId, PERMANENT, PrincipalId, PutAclRule, RevokeCapability, Scope,
-    SetGuestPolicy, principal_id,
+    self, Action, AddMember, Effect as AclEffect, GrantCapability, MANAGE_ACL, Op, OpId,
+    OperationClaims as GovernanceClaims, PERMANENT, PrincipalId, PutAclRule, RevokeCapability,
+    Scope, SetGuestPolicy, principal_id,
 };
 use crate::service::channel::{GuestVerifier, VerifiedGuestContext};
 use crate::{NodeId, identity::Identity, membership::TicketClaims};

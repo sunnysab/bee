@@ -13,7 +13,9 @@ use crate::{
 };
 use bee_core::{
     identity::{Identity, Trust, network_id},
-    management::{Action, AddMember, Claims, DhtMode, Op, PERMANENT, SetConnectivityPolicy, State},
+    management::{
+        Action, AddMember, DhtMode, Op, OperationClaims, PERMANENT, SetConnectivityPolicy, State,
+    },
 };
 use portmapper::MappingInfo;
 use std::{
@@ -93,7 +95,7 @@ fn policy_state(node: &Node, mapping_allow: bool, member_expires: u64, with_poli
     for (index, action) in actions.into_iter().enumerate() {
         let operation = Op::signed(
             &root,
-            Claims {
+            OperationClaims {
                 network: node.trust.network,
                 epoch: 1,
                 author_seq: index as u64 + 1,

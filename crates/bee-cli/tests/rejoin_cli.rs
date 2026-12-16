@@ -5,7 +5,7 @@ mod common;
 
 use bee_core::{
     identity::{Identity, node_id},
-    management::{Action, AddMember, Claims, Op, State},
+    management::{Action, AddMember, Op, OperationClaims, State},
     membership::{Ticket, TicketClaims},
 };
 use bee_node::rejoin::REQUEST_LEN;
@@ -35,7 +35,7 @@ fn initialize(dir: &Path) -> (Identity, [u8; 32], u64, Value) {
     let mut state = State::new([7; 6], root.public(), 1).unwrap();
     let op = Op::signed(
         &root,
-        Claims {
+        OperationClaims {
             network: [7; 6],
             epoch: 1,
             author_seq: 1,

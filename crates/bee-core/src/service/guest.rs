@@ -798,7 +798,7 @@ mod tests {
         identity::Identity,
         membership::TicketClaims,
         service::{
-            Claims,
+            RecordClaims,
             policy::{Effect, Event},
         },
     };
@@ -853,7 +853,7 @@ mod tests {
     fn revoke(owner: &Identity, seq: u64, kind: u8, id: Id) -> Record {
         Record::signed(
             owner,
-            Claims {
+            RecordClaims {
                 kind: Kind::Revocation,
                 network: NET,
                 issuer_revision: 7,
@@ -887,7 +887,7 @@ mod tests {
         event.parents = vec![old.id().unwrap()];
         let r = Record::signed(
             &owner,
-            Claims {
+            RecordClaims {
                 sequence: 30,
                 ..old.claims
             },
@@ -922,7 +922,7 @@ mod tests {
         p.accept(
             Record::signed(
                 &owner,
-                Claims {
+                RecordClaims {
                     sequence: 32,
                     ..epoch.claims
                 },
@@ -954,7 +954,7 @@ mod tests {
         c.mapping_nonce = [0xbb; 16];
         let next = Record::signed(
             &guest,
-            Claims {
+            RecordClaims {
                 sequence: 2,
                 ..first.claims.clone()
             },
@@ -973,7 +973,7 @@ mod tests {
         p.accept(
             Record::signed(
                 &owner,
-                Claims {
+                RecordClaims {
                     sequence: 36,
                     ..old.claims
                 },
@@ -998,7 +998,7 @@ mod tests {
         body.nonce = [0xdd; 16];
         let fresh = Record::signed(
             &owner,
-            Claims {
+            RecordClaims {
                 sequence: 37,
                 ..old.claims
             },
@@ -1023,7 +1023,7 @@ mod tests {
         body.guest_id = super::super::grant::guest_id(NET, &body.guest_public);
         let bad = Record::signed(
             &owner,
-            Claims {
+            RecordClaims {
                 sequence: 39,
                 ..old.claims
             },
@@ -1049,7 +1049,7 @@ mod tests {
         let c = fixture("consent");
         let r = Record::signed(
             &guest,
-            Claims {
+            RecordClaims {
                 expires: WALL + 100,
                 ..c.claims
             },
@@ -1080,7 +1080,7 @@ mod tests {
         event.parents.clear();
         let policy2 = Record::signed(
             &owner,
-            Claims {
+            RecordClaims {
                 sequence: 51,
                 ..policy1.claims.clone()
             },
@@ -1098,7 +1098,7 @@ mod tests {
         let original = fixture("grant");
         let grant = Record::signed(
             &owner,
-            Claims {
+            RecordClaims {
                 sequence: 52,
                 ..original.claims
             },
@@ -1123,7 +1123,7 @@ mod tests {
         p.accept(
             Record::signed(
                 &owner,
-                Claims {
+                RecordClaims {
                     sequence: 53,
                     ..policy1.claims
                 },
@@ -1254,7 +1254,7 @@ mod tests {
             grant.guest_id = super::super::grant::guest_id(NET, &grant.guest_public);
             let r = Record::signed(
                 &owner,
-                Claims {
+                RecordClaims {
                     sequence: 100 + n as u64,
                     ..record.claims.clone()
                 },

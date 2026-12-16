@@ -3,8 +3,8 @@
 #![cfg(target_os = "linux")]
 
 use bee_core::management::{
-    Action, AddMember, ClaimKind, Claims, DhtMode, Op, PERMANENT, PoolKind, ReserveAddress,
-    SetConnectivityPolicy, SetIpPool,
+    Action, AddMember, AddressClaimKind, DhtMode, Op, OperationClaims, PERMANENT, PoolKind,
+    ReserveAddress, SetConnectivityPolicy, SetIpPool,
 };
 use serde_json::{Value, json};
 use std::{
@@ -160,7 +160,7 @@ fn generate(path: &Path) -> Result<()> {
             pool: [41; 16],
             node: local,
             address: "10.19.0.1".parse()?,
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: PERMANENT,
         }),
@@ -176,7 +176,7 @@ fn generate(path: &Path) -> Result<()> {
         .map(|(index, action)| -> Result<Value> {
             let op = Op::signed(
                 &signer,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: index as u64 + 1,
@@ -317,7 +317,7 @@ fn assert_fixture(path: &Path, uid: u32) -> Result<()> {
                 assert_eq!((claim.pool, claim.realm), ([41; 16], [1; 16]));
                 assert_eq!(claim.node, local);
                 assert_eq!(claim.address.to_string(), "10.19.0.1");
-                assert_eq!(claim.kind, ClaimKind::Static);
+                assert_eq!(claim.kind, AddressClaimKind::Static);
                 assert_eq!(claim.generation, 1);
                 assert_eq!(claim.valid_until, PERMANENT);
             }

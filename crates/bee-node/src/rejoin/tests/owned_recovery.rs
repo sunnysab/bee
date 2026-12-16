@@ -3,9 +3,9 @@
 use super::*;
 use bee_core::{
     management::{
-        ALLOCATE_ADDRESSES, Access, ClaimKind, DhtMode, Effect, GrantCapability, PUBLISH_SERVICES,
-        PoolKind, PutAclRule, ReserveAddress, Scope, SetConnectivityPolicy, SetIpPool,
-        principal_id,
+        ALLOCATE_ADDRESSES, Access, AddressClaimKind, DhtMode, Effect, GrantCapability,
+        PUBLISH_SERVICES, PoolKind, PutAclRule, ReserveAddress, Scope, SetConnectivityPolicy,
+        SetIpPool, principal_id,
     },
     service::registry::{Definition, Delegate, Instance, service_id},
 };
@@ -760,7 +760,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
             pool,
             node: old_identity.id(),
             address: "10.42.0.7".parse()?,
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: u64::MAX,
         }),
@@ -1055,7 +1055,7 @@ fn verify_new(
     assert_eq!(claim.pool, facts.pool);
     assert_eq!(claim.realm, facts.context.realm);
     assert_eq!(claim.address.to_string(), "10.42.0.7");
-    assert_eq!(claim.kind, ClaimKind::Static);
+    assert_eq!(claim.kind, AddressClaimKind::Static);
     assert_eq!(claim.generation, 1);
     assert_eq!(claim.valid_until, u64::MAX);
     assert!(addresses.ok_or_else(invalid)?.entries.is_empty());

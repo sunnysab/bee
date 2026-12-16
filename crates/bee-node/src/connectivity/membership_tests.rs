@@ -28,7 +28,9 @@ fn member() -> Result<(Identity, Identity, Members, Ticket)> {
 #[test]
 fn native_member_fence_expires_with_management_member_before_enrollment_ticket() -> Result<()> {
     use crate::{Node, enrollment};
-    use bee_core::management::{Action, AddMember, Claims, Op, PERMANENT, SetConnectivityPolicy};
+    use bee_core::management::{
+        Action, AddMember, Op, OperationClaims, PERMANENT, SetConnectivityPolicy,
+    };
     use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
 
     struct Scratch(PathBuf);
@@ -90,7 +92,7 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
     .map(|(index, action)| {
         Op::signed(
             &root,
-            Claims {
+            OperationClaims {
                 network: [7; 6],
                 epoch: 1,
                 author_seq: index as u64 + 1,
@@ -267,8 +269,8 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
     use bee_core::{
         ipam,
         management::{
-            Action, AddMember, ClaimKind, Claims, Op, PERMANENT, PoolKind, ReserveAddress,
-            SetConnectivityPolicy, SetIpPool,
+            Action, AddMember, AddressClaimKind, Op, OperationClaims, PERMANENT, PoolKind,
+            ReserveAddress, SetConnectivityPolicy, SetIpPool,
         },
     };
     use std::{
@@ -335,7 +337,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
             pool: [41; 16],
             node: id,
             address: "10.0.0.2".parse().unwrap(),
-            kind: ClaimKind::Static,
+            kind: AddressClaimKind::Static,
             generation: 1,
             valid_until: WALL + 3600,
         }),
@@ -345,7 +347,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
     .map(|(index, action)| {
         Op::signed(
             &root,
-            Claims {
+            OperationClaims {
                 network: [7; 6],
                 epoch: 1,
                 author_seq: index as u64 + 1,

@@ -1,4 +1,4 @@
-use super::{Action, AddMember, Claims, Commit, Op, OpId, PERMANENT, State};
+use super::{Action, AddMember, Commit, Op, OpId, OperationClaims, PERMANENT, State};
 use crate::{NetworkId, NodeId, Result, identity::Identity};
 
 pub(super) const NET: NetworkId = [0x7a; 6];
@@ -8,9 +8,9 @@ pub(super) fn root() -> Identity {
     Identity::fixture([0x11; 32], [0x22; 32], [0x33; 32])
 }
 
-pub(super) fn claims(seq: u64, at: u64, proof: OpId, mut parents: Vec<OpId>) -> Claims {
+pub(super) fn claims(seq: u64, at: u64, proof: OpId, mut parents: Vec<OpId>) -> OperationClaims {
     parents.sort_unstable();
-    Claims {
+    OperationClaims {
         network: NET,
         epoch: EPOCH,
         author_seq: seq,
@@ -34,7 +34,7 @@ pub(super) fn add_member(node: NodeId, expires: u64) -> Action {
 pub(super) fn seal(
     state: &mut State,
     author: &Identity,
-    claims: Claims,
+    claims: OperationClaims,
     action: Action,
     at: u64,
 ) -> Result<Commit> {

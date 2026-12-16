@@ -44,7 +44,13 @@ fn grant_to(subject: &Identity, mask: u16, scope: Scope) -> Action {
 }
 
 /// Root-sealed bytes that skipped `prepare`, to prove `accept` re-checks authority.
-fn forge(state: &State, author: &Identity, claims: Claims, action: Action, at: u64) -> Commit {
+fn forge(
+    state: &State,
+    author: &Identity,
+    claims: OperationClaims,
+    action: Action,
+    at: u64,
+) -> Commit {
     let op = Op::signed(author, claims, action).unwrap();
     Commit::signed(&root(), op, state.head().0 + 1, state.head().1, at).unwrap()
 }

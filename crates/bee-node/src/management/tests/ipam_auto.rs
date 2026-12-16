@@ -75,7 +75,7 @@ fn flush(node: &mut Node, peers: &[NodeId], now: u64) {
     });
 }
 
-fn auto(node: &mut Node, now: u64) -> Result<Vec<Claim>> {
+fn auto(node: &mut Node, now: u64) -> Result<Vec<AddressClaim>> {
     with_plane(node, now, |plane, identity| {
         let policy = plane.auto_claim_policy;
         plane.auto_claim_addresses(identity, &policy, WALL, now)
@@ -91,7 +91,7 @@ fn view(node: &Node) -> Vec<(IpAddr, NodeId)> {
         .collect()
 }
 
-fn claim_on_wire(node: &mut Node, peer: NodeId, expected: Claim) -> Vec<u8> {
+fn claim_on_wire(node: &mut Node, peer: NodeId, expected: AddressClaim) -> Vec<u8> {
     let plane = node.management_plane.as_mut().unwrap();
     let index = plane
         .outgoing
@@ -100,7 +100,7 @@ fn claim_on_wire(node: &mut Node, peer: NodeId, expected: Claim) -> Vec<u8> {
             *target == peer
                 && matches!(
                     Packet::decode(bytes).unwrap().message,
-                    Message::Claim(bytes) if Claim::decode(&bytes).unwrap() == expected
+                    Message::AddressClaim(bytes) if AddressClaim::decode(&bytes).unwrap() == expected
                 )
         })
         .expect("durable addressed claim must be queued for the peer");

@@ -23,8 +23,8 @@ fn rule() -> PacketFilterRule {
         valid_until: NOW + 10,
     }
 }
-fn claims(seq: u64, proof: OpId, parents: Vec<OpId>) -> Claims {
-    Claims {
+fn claims(seq: u64, proof: OpId, parents: Vec<OpId>) -> OperationClaims {
+    OperationClaims {
         network: NET,
         epoch: 1,
         author_seq: seq,
@@ -38,7 +38,7 @@ fn apply(
     state: &mut State,
     root: &Identity,
     author: &Identity,
-    c: Claims,
+    c: OperationClaims,
     action: Action,
 ) -> Result<OpId> {
     let op = Op::signed(author, c, action)?;

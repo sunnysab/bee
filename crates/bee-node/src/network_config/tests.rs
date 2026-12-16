@@ -5,7 +5,7 @@ const NETWORK: NetworkId = [1; 6];
 const REALM: RealmId = [2; 16];
 const NODE: bee_core::NodeId = [3; 32];
 const POOL: PoolId = [4; 16];
-const CLAIM: ClaimId = [5; 32];
+const CLAIM: AddressClaimId = [5; 32];
 const RESOURCE: ResourceId = [6; 16];
 const POLICY_ONLY: bee_core::NodeId = [7; 32];
 const EPOCH: u64 = u64::MAX;
@@ -61,7 +61,7 @@ fn apply_actions(state: &mut State, root: &Identity, actions: &[Action], at: u64
     for action in actions {
         let op = Op::signed(
             root,
-            Claims {
+            OperationClaims {
                 network: state.network(),
                 epoch: state.epoch(),
                 author_seq: state.next_root_sequence().unwrap(),

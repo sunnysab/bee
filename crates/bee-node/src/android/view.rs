@@ -155,8 +155,8 @@ mod tests {
     use bee_core::{
         identity::Identity,
         management::{
-            Action, AddMember, ClaimKind, Claims, Effect, Op, PERMANENT, PoolKind, PutAclRule,
-            ReserveAddress, SetIpPool, node_resource,
+            Action, AddMember, AddressClaimKind, Effect, Op, OperationClaims, PERMANENT, PoolKind,
+            PutAclRule, ReserveAddress, SetIpPool, node_resource,
         },
     };
 
@@ -203,7 +203,7 @@ mod tests {
                 pool,
                 node,
                 address,
-                kind: ClaimKind::Static,
+                kind: AddressClaimKind::Static,
                 generation: 1,
                 valid_until: PERMANENT,
             }));
@@ -220,7 +220,7 @@ mod tests {
         for (index, action) in actions.into_iter().enumerate() {
             let op = Op::signed(
                 &root,
-                Claims {
+                OperationClaims {
                     network,
                     epoch: 1,
                     author_seq: index as u64 + 1,
