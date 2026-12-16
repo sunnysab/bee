@@ -6301,10 +6301,12 @@ mod tests {
             (1001, bee_wire::DATA_FRAME_MAX),
         ] {
             a.poll_peering_mtu(WALL, now);
-            assert_eq!(
-                a.peering_mtu_status(context, now).unwrap()["frame_budget"],
-                bee_wire::DATA_FRAME_MIN
-            );
+            let status = a.peering_mtu_status(context, now).unwrap();
+            assert_eq!(status["socket"], 0);
+            assert_eq!(status["frame_budget"], bee_wire::DATA_FRAME_MIN);
+            assert_eq!(status["probe_size_bytes"], size);
+            assert_eq!(status["probe_count"], 0);
+            assert_eq!(status["last_event"], "sent");
             let mut request = [0; bee_wire::DATA_FRAME_MAX];
             let (len, source) = b.transports.sockets[0].recv_from(&mut request).unwrap();
             assert_eq!(len, size);

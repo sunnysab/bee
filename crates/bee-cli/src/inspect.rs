@@ -534,6 +534,20 @@ fn sample(value: Option<u64>) -> String {
     value.map_or_else(|| "unknown".to_string(), |value| value.to_string())
 }
 
+fn write_mtu_probe(out: &mut impl Write, mtu: &Value) -> Result<()> {
+    writeln!(
+        out,
+        " confirmed={} cap={} probe={} failures={} valid_for_ms={} event={}",
+        sample(mtu["confirmed_frame_bytes"].as_u64()),
+        sample(mtu["observed_cap_bytes"].as_u64()),
+        sample(mtu["probe_size_bytes"].as_u64()),
+        sample(mtu["probe_count"].as_u64()),
+        sample(mtu["valid_for_ms"].as_u64()),
+        mtu["last_event"].as_str().unwrap_or("unknown"),
+    )?;
+    Ok(())
+}
+
 fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
@@ -1153,20 +1167,19 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
                 }
             }
             if let Some(mtu) = mapping.get("pmtu").filter(|value| value.is_object()) {
-                writeln!(
+                write!(
                     out,
-                    "    peering pmtu: {} state={} budget={} local_max={} peer_max={} confirmed={} cap={} probe={}",
+                    "    peering pmtu: {} socket={} state={} budget={} local_max={} peer_max={}",
                     text(mtu, "family", BAD)?,
+                    sample(mtu["socket"].as_u64()),
                     text(mtu, "state", BAD)?,
                     mtu["frame_budget"]
                         .as_u64()
                         .map_or_else(|| "unusable".into(), |n| n.to_string()),
                     number(mtu, "local_max_bytes", BAD)?,
                     number(mtu, "peer_max_bytes", BAD)?,
-                    sample(mtu["confirmed_frame_bytes"].as_u64()),
-                    sample(mtu["observed_cap_bytes"].as_u64()),
-                    sample(mtu["probe_size_bytes"].as_u64()),
                 )?;
+                write_mtu_probe(out, mtu)?;
             }
             if let Some(reason) = mapping["last_rejection"].as_str() {
                 writeln!(out, "    last rejection: {reason}")?;
@@ -1198,20 +1211,15 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
             writeln!(out, "  hop epoch: {}", yes_no(neighbor.hop_epoch))?;
             writeln!(out, "  validated tuples: {}", neighbor.validated_tuples)?;
             for pmtu in &neighbor.pmtu {
-                writeln!(
+                write!(
                     out,
-                    "  pmtu: {} {} socket={} state={} confirmed={} cap={} probe={} failures={} valid_for_ms={} event={}",
+                    "  pmtu: {} {} socket={} state={}",
                     pmtu["family"].as_str().unwrap_or("?"),
                     pmtu["address"].as_str().unwrap_or("?"),
                     sample(pmtu["socket"].as_u64()),
                     pmtu["state"].as_str().unwrap_or("unknown"),
-                    sample(pmtu["confirmed_frame_bytes"].as_u64()),
-                    sample(pmtu["observed_cap_bytes"].as_u64()),
-                    sample(pmtu["probe_size_bytes"].as_u64()),
-                    sample(pmtu["probe_count"].as_u64()),
-                    sample(pmtu["valid_for_ms"].as_u64()),
-                    pmtu["last_event"].as_str().unwrap_or("unknown"),
                 )?;
+                write_mtu_probe(out, pmtu)?;
             }
             for probe in &neighbor.probes {
                 let metrics = &probe["metrics"];

@@ -133,6 +133,32 @@ impl Node {
         self.transports
             .udp_pmtu_key(peer, endpoint, now, &self.session_engine.hop_preferred)
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn udp_mtu_status(
+        &self,
+        endpoint: Endpoint,
+        capable: bool,
+        state: Option<&crate::neighbor_transports::Dplpmtud>,
+        observed_cap: Option<usize>,
+        now: u64,
+    ) -> serde_json::Value {
+        let confirmed = state.and_then(|s| s.usable_confirmation(now));
+        serde_json::json!({
+            "direction": "tx",
+            "family": if endpoint.address.is_ipv6() { "ipv6" } else { "ipv4" },
+            "socket": endpoint.socket,
+            "state": if !self.transports.pmtu_platform_ready(endpoint.socket) { "disabled/platform" }
+                else if !capable { "disabled/capability" }
+                else { state.map_or("base", |s| s.phase.name()) },
+            "confirmed_frame_bytes": confirmed.map(|(size, _)| size),
+            "observed_cap_bytes": observed_cap,
+            "probe_size_bytes": state.and_then(|s| s.pending.map(|flight| flight.size)),
+            "probe_count": state.map_or(0, |s| s.failures),
+            "last_event": state.map(|s| s.last_event),
+            "valid_for_ms": confirmed.map(|(_, until)| until - now),
+        })
+    }
+
     pub(crate) fn pmtu_capability(&self, key: PmtuKey) -> Option<u16> {
         if !self.transports.pmtu_platform_ready(key.endpoint.socket) {
             return None;

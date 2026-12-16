@@ -761,26 +761,14 @@ fn diagnostics(node: &Node, now: u64, paths: &[crate::ReadyTransport]) -> Result
                     if until <= now { return None; }
                     let endpoint = crate::Endpoint { socket, address, tcp: false };
                     let key = node.udp_pmtu_key(*peer, endpoint, now)?;
-                    let platform = node.transports.pmtu_platform_ready(socket);
-                    let capability = node.pmtu_capability(key);
                     let state = node.transports.pmtud.get(&(*peer, endpoint))
                         .filter(|state| state.key == key);
-                    let confirmed = state.and_then(|state| state.usable_confirmation(now));
-                    Some(json!({
-                        "direction": "tx",
-                        "family": if address.is_ipv6() { "ipv6" } else { "ipv4" },
-                        "socket": socket,
-                        "address": address,
-                        "state": if !platform { "disabled/platform" }
-                            else if capability.is_none() { "disabled/capability" }
-                            else { state.map_or("base", |state| state.phase.name()) },
-                        "confirmed_frame_bytes": confirmed.map(|(size, _)| size),
-                        "observed_cap_bytes": node.observed_udp_limit(*peer, endpoint, now),
-                        "probe_size_bytes": state.and_then(|state| state.pending.map(|flight| flight.size)),
-                        "probe_count": state.map_or(0, |state| state.failures),
-                        "last_event": state.map(|state| state.last_event),
-                        "valid_for_ms": confirmed.map(|(_, expires)| expires.saturating_sub(now)),
-                    }))
+                    let mut status = node.udp_mtu_status(
+                        endpoint, node.pmtu_capability(key).is_some(), state,
+                        node.observed_udp_limit(*peer, endpoint, now), now,
+                    );
+                    status["address"] = json!(address);
+                    Some(status)
                 }).collect::<Vec<_>>(),
                 "hop_epoch_installed": node.neighbor_epoch(*peer).is_some(),
                 "live_validated_tuples": neighbor

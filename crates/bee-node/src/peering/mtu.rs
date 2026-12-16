@@ -113,23 +113,21 @@ impl Node {
             };
         let key = self.peering_key(peer, endpoint, hop)?;
         let path = self.transports.peering_mtu.get(&key);
-        let state = path.map(|p| &p.discovery);
-        let confirmed = state.and_then(|s| s.usable_confirmation(now));
-        Some(serde_json::json!({
-            "direction": "tx",
-            "family": if endpoint.address.is_ipv6() {"ipv6"} else {"ipv4"},
-            "state": if !self.transports.pmtu_platform_ready(endpoint.socket) {"disabled/platform"}
-                else if ceiling <= FRAME_BUDGET {"disabled/capability"}
-                else {state.map_or("base", |s| s.phase.name())},
-            "peer_max_bytes": ceiling,
-            "local_max_bytes": self.transports.link_limit(endpoint.socket),
-            "frame_budget": self.peering_budget(key, ceiling, now).ok(),
-            "confirmed_frame_bytes": confirmed.map(|(size, _)| size),
-            "valid_for_ms": confirmed.map(|(_, until)| until - now),
-            "observed_cap_bytes": path.and_then(|p| p.limit).filter(|(_, until)| now < *until).map(|(limit, _)| limit),
-            "probe_size_bytes": state.and_then(|s| s.pending.map(|flight| flight.size)),
-            "last_event": state.map(|s| s.last_event),
-        }))
+        let observed_cap = path
+            .and_then(|p| p.limit)
+            .filter(|(_, until)| now < *until)
+            .map(|(limit, _)| usize::from(limit));
+        let mut status = self.udp_mtu_status(
+            endpoint,
+            ceiling > FRAME_BUDGET,
+            path.map(|p| &p.discovery),
+            observed_cap,
+            now,
+        );
+        status["peer_max_bytes"] = ceiling.into();
+        status["local_max_bytes"] = self.transports.link_limit(endpoint.socket).into();
+        status["frame_budget"] = self.peering_budget(key, ceiling, now).ok().into();
+        Some(status)
     }
 
     pub(super) fn send_peering_frame(
