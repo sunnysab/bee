@@ -155,7 +155,7 @@ fn generate(path: &Path) -> Result<()> {
             lease_secs: 3600,
         }),
         Action::ReserveAddress(ReserveAddress {
-            claim: [1; 32],
+            claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
             realm: [1; 16],
             pool: [41; 16],
             node: local,
@@ -313,7 +313,7 @@ fn assert_fixture(path: &Path, uid: u32) -> Result<()> {
                 assert_eq!(pool.lease_secs, 3600);
             }
             (2, Action::ReserveAddress(claim)) => {
-                assert_eq!(claim.claim, [1; 32]);
+                assert_eq!(claim.claim.as_bytes(), &[1; 32]);
                 assert_eq!((claim.pool, claim.realm), ([41; 16], [1; 16]));
                 assert_eq!(claim.node, local);
                 assert_eq!(claim.address.to_string(), "10.19.0.1");

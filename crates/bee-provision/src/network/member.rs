@@ -279,10 +279,13 @@ fn add(
             }
         }
         let (pool, address) = chosen.ok_or(Error::Invalid("NETWORK_NO_ADDRESS"))?;
-        let mut claim = bee_core::random::<32>()?;
-        while claim == [0; 32] || claims.iter().any(|c| c.claim == claim) {
-            claim = bee_core::random::<32>()?;
-        }
+        let claim = loop {
+            if let Some(id) = bee_core::management::AddressClaimId::new(bee_core::random()?)
+                && !claims.iter().any(|entry| entry.claim == id)
+            {
+                break id;
+            }
+        };
         let peers = state.configured_members();
         let actions = [
             Action::AddMember(AddMember {

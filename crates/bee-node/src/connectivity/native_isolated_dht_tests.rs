@@ -1724,7 +1724,7 @@ fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()
     let network = [7; 6];
     let root = Identity::generate()?;
     let first = ReserveAddress {
-        claim: [1; 32],
+        claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
         realm: [1; 16],
         pool: [41; 16],
         node: [2; 32],
@@ -1736,7 +1736,7 @@ fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()
     let expected = [
         first.clone(),
         ReserveAddress {
-            claim: [2; 32],
+            claim: bee_core::management::AddressClaimId::new([2; 32]).unwrap(),
             node: [3; 32],
             address: "10.0.0.1".parse().unwrap(),
             ..first
@@ -1836,7 +1836,7 @@ fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()
     ));
     for wrong in [
         ReserveAddress {
-            claim: [9; 32],
+            claim: bee_core::management::AddressClaimId::new([9; 32]).unwrap(),
             ..expected[1].clone()
         },
         ReserveAddress {
@@ -2193,7 +2193,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             lease_secs: 3600,
         }),
         Action::ReserveAddress(ReserveAddress {
-            claim: [1; 32],
+            claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
             realm: [1; 16],
             pool: [41; 16],
             node: local,
@@ -2203,7 +2203,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             valid_until: wall + 3600,
         }),
         Action::ReserveAddress(ReserveAddress {
-            claim: [2; 32],
+            claim: bee_core::management::AddressClaimId::new([2; 32]).unwrap(),
             realm: [1; 16],
             pool: [41; 16],
             node: peer,
@@ -3478,7 +3478,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 lease_secs: 3600,
             }),
             Action::ReserveAddress(ReserveAddress {
-                claim: [1; 32],
+                claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
                 realm: [1; 16],
                 pool: [41; 16],
                 node: local,
@@ -3488,7 +3488,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 valid_until: wall + 3600,
             }),
             Action::ReserveAddress(ReserveAddress {
-                claim: [2; 32],
+                claim: bee_core::management::AddressClaimId::new([2; 32]).unwrap(),
                 realm: [1; 16],
                 pool: [41; 16],
                 node: peer,

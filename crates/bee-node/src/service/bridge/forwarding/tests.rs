@@ -75,7 +75,7 @@ fn seed_network(
             data: true,
         }));
         apply(Action::ReserveAddress(gov::ReserveAddress {
-            claim: [i as u8 + 1; 32],
+            claim: bee_core::management::AddressClaimId::new([i as u8 + 1; 32]).unwrap(),
             realm,
             pool,
             node,

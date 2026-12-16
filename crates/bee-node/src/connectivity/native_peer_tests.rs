@@ -193,7 +193,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
             lease_secs: 3600,
         }),
         Action::ReserveAddress(ReserveAddress {
-            claim: [1; 32],
+            claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
             realm: [1; 16],
             pool: [41; 16],
             node: a_id,
@@ -203,7 +203,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
             valid_until: PERMANENT,
         }),
         Action::ReserveAddress(ReserveAddress {
-            claim: [2; 32],
+            claim: bee_core::management::AddressClaimId::new([2; 32]).unwrap(),
             realm: [1; 16],
             pool: [41; 16],
             node: b_id,
@@ -613,7 +613,7 @@ fn data_operations(root: &Identity, network: NetworkId, a: NodeId, b: NodeId) ->
             lease_secs: 3600,
         }),
         Action::ReserveAddress(ReserveAddress {
-            claim: [1; 32],
+            claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
             realm: [1; 16],
             pool: [41; 16],
             node: a,
@@ -623,7 +623,7 @@ fn data_operations(root: &Identity, network: NetworkId, a: NodeId, b: NodeId) ->
             valid_until: WALL + 3600,
         }),
         Action::ReserveAddress(ReserveAddress {
-            claim: [2; 32],
+            claim: bee_core::management::AddressClaimId::new([2; 32]).unwrap(),
             realm: [1; 16],
             pool: [41; 16],
             node: b,

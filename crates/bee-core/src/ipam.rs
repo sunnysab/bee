@@ -203,7 +203,8 @@ impl AddressClaim {
         let mut hash = blake3::Hasher::new();
         hash.update(CLAIM_ID_DOMAIN);
         hash.update(&self.encode()?);
-        Ok(*hash.finalize().as_bytes())
+        AddressClaimId::new(*hash.finalize().as_bytes())
+            .ok_or(Error::Invalid("MANAGEMENT_ZERO_CLAIM"))
     }
 
     fn body(&self) -> Result<Vec<u8>> {
@@ -1419,7 +1420,7 @@ impl State {
             out.push(key.family);
             out.extend_from_slice(&key.proof);
             out.extend_from_slice(&floor.generation.to_be_bytes());
-            out.extend_from_slice(&floor.id);
+            out.extend_from_slice(floor.id.as_bytes());
             out.push(floor.attempt);
             out.extend_from_slice(&floor.bound.to_be_bytes());
         }
@@ -1476,14 +1477,14 @@ impl State {
                 proof: fixed(take(bytes, &mut at, 32)?),
             };
             let generation = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
-            let id: AddressClaimId = fixed(take(bytes, &mut at, 32)?);
+            let id = AddressClaimId::new(fixed(take(bytes, &mut at, 32)?))
+                .ok_or(Error::Invalid("MANAGEMENT_BAD_STORE"))?;
             let attempt = take(bytes, &mut at, 1)?[0];
             let bound = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
             if key.node == [0; 32]
                 || key.pool == [0; 16]
                 || !matches!(key.family, 4 | 6)
                 || generation == 0
-                || id == [0; 32]
                 || attempt > MAX_ATTEMPTS
                 || (key.proof == [0; 32] && bound != 0)
             {
@@ -1704,10 +1705,12 @@ impl State {
                     let mut hash = blake3::Hasher::new();
                     hash.update(b"mesh-static-claim-version-v1\0");
                     hash.update(&self.network);
-                    hash.update(&view.claim);
+                    hash.update(view.claim.as_bytes());
                     hash.update(&view.op);
                     hash.update(&claim.policy_epoch.to_be_bytes());
-                    live.insert(*hash.finalize().as_bytes(), claim);
+                    let id = AddressClaimId::new(*hash.finalize().as_bytes())
+                        .ok_or(Error::Invalid("MANAGEMENT_ZERO_CLAIM"))?;
+                    live.insert(id, claim);
                 }
             }
         }

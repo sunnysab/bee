@@ -5,7 +5,7 @@ const NETWORK: NetworkId = [1; 6];
 const REALM: RealmId = [2; 16];
 const NODE: bee_core::NodeId = [3; 32];
 const POOL: PoolId = [4; 16];
-const CLAIM: AddressClaimId = [5; 32];
+const CLAIM: AddressClaimId = AddressClaimId::new([5; 32]).unwrap();
 const RESOURCE: ResourceId = [6; 16];
 const POLICY_ONLY: bee_core::NodeId = [7; 32];
 const EPOCH: u64 = u64::MAX;
@@ -41,7 +41,7 @@ fn full_toml() -> String {
         hex(&POLICY_ONLY),
         hex(&POOL),
         hex(&REALM),
-        hex(&CLAIM),
+        CLAIM.to_string(),
         hex(&REALM),
         hex(&POOL),
         hex(&NODE),
@@ -178,7 +178,7 @@ fn removals_precede_member_changes_and_can_be_committed_in_order() {
     pool.lease_secs += 1;
     desired.ip_pools.insert(POOL, pool.clone());
     let mut claim = original.ip_reservations[&CLAIM].clone();
-    claim.claim = [11; 32];
+    claim.claim = AddressClaimId::new([11; 32]).unwrap();
     claim.node = new_node;
     desired.ip_reservations.insert(claim.claim, claim.clone());
     let head = state.head();

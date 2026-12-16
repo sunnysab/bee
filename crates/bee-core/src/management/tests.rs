@@ -120,7 +120,7 @@ fn scoped_regression_fixture() -> (State, OpId) {
             valid_until: PERMANENT,
         }),
         Action::ReserveAddress(ReserveAddress {
-            claim: [30; 32],
+            claim: crate::management::AddressClaimId::new([30; 32]).unwrap(),
             realm: [1; 16],
             pool: a,
             node: [3; 32],
@@ -188,7 +188,7 @@ fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_rule_id() {
 fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_claim_id() {
     let (mut state, proof) = scoped_regression_fixture();
     let action = Action::ReserveAddress(ReserveAddress {
-        claim: [30; 32],
+        claim: crate::management::AddressClaimId::new([30; 32]).unwrap(),
         realm: [1; 16],
         pool: [11; 16],
         node: [3; 32],
@@ -464,7 +464,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
             lease_secs: 3600,
         }),
         Action::ReserveAddress(ReserveAddress {
-            claim: [0x81; 32],
+            claim: crate::management::AddressClaimId::new([0x81; 32]).unwrap(),
             realm: [0x71; 16],
             pool: [0x61; 16],
             node: [0x21; 32],
@@ -473,7 +473,9 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
             generation: 1,
             valid_until: PERMANENT,
         }),
-        Action::ReleaseAddress(ReleaseAddress { claim: [0x81; 32] }),
+        Action::ReleaseAddress(ReleaseAddress {
+            claim: crate::management::AddressClaimId::new([0x81; 32]).unwrap(),
+        }),
         Action::SetGuestPolicy(SetGuestPolicy {
             resource: [0x52; 16],
             enabled: true,
@@ -1633,7 +1635,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
             &root(),
             claims(seq, NOW + seq, [0; 32], vec![]),
             Action::ReserveAddress(ReserveAddress {
-                claim,
+                claim: AddressClaimId::new(claim).unwrap(),
                 realm,
                 pool,
                 node,
@@ -1656,7 +1658,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
         &root(),
         claims(5, NOW + 5, [0; 32], vec![]),
         Action::ReserveAddress(ReserveAddress {
-            claim: [0x83; 32],
+            claim: crate::management::AddressClaimId::new([0x83; 32]).unwrap(),
             realm,
             pool,
             node,
@@ -1676,7 +1678,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
         &root(),
         claims(6, NOW + 6, [0; 32], vec![]),
         Action::ReserveAddress(ReserveAddress {
-            claim: [0x84; 32],
+            claim: crate::management::AddressClaimId::new([0x84; 32]).unwrap(),
             realm,
             pool,
             node: [0x99; 32],
@@ -1696,7 +1698,9 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
         &state,
         &root(),
         claims(7, NOW + 7, [0; 32], vec![]),
-        Action::ReleaseAddress(ReleaseAddress { claim: [0x85; 32] }),
+        Action::ReleaseAddress(ReleaseAddress {
+            claim: crate::management::AddressClaimId::new([0x85; 32]).unwrap(),
+        }),
         NOW + 7,
     );
     assert!(matches!(
@@ -1707,7 +1711,9 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
         &mut state,
         &root(),
         claims(8, NOW + 8, [0; 32], vec![]),
-        Action::ReleaseAddress(ReleaseAddress { claim: [0x81; 32] }),
+        Action::ReleaseAddress(ReleaseAddress {
+            claim: crate::management::AddressClaimId::new([0x81; 32]).unwrap(),
+        }),
         NOW + 8,
     )
     .unwrap();

@@ -603,7 +603,7 @@ mod tests {
                 lease_secs: 3600,
             }));
             apply(Action::ReserveAddress(ReserveAddress {
-                claim: [tag; 32],
+                claim: bee_core::management::AddressClaimId::new([tag; 32]).unwrap(),
                 realm,
                 pool: [tag; 16],
                 node: target,

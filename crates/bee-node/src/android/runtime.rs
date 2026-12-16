@@ -663,7 +663,7 @@ mod tests {
         }));
         for (i, node) in ids.into_iter().enumerate() {
             actions.push(Action::ReserveAddress(ReserveAddress {
-                claim: [i as u8 + 3; 32],
+                claim: bee_core::management::AddressClaimId::new([i as u8 + 3; 32]).unwrap(),
                 realm,
                 pool,
                 node,

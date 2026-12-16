@@ -2371,7 +2371,7 @@ mod tests {
                 data: true,
             }));
             apply(Action::ReserveAddress(gov::ReserveAddress {
-                claim: [octet; 32],
+                claim: bee_core::management::AddressClaimId::new([octet; 32]).unwrap(),
                 realm: [1; 16],
                 pool: [1; 16],
                 node,

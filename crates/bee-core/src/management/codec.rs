@@ -300,7 +300,8 @@ impl Action {
             8 => {
                 exact(body.len(), 130)?;
                 Ok(Self::ReserveAddress(ReserveAddress {
-                    claim: nonzero(fixed::<32>(&body[..32]), "MANAGEMENT_ZERO_CLAIM")?,
+                    claim: AddressClaimId::new(fixed(&body[..32]))
+                        .ok_or(Error::Invalid("MANAGEMENT_ZERO_CLAIM"))?,
                     realm: nonzero(fixed::<16>(&body[32..48]), "MANAGEMENT_ZERO_REALM")?,
                     pool: nonzero(fixed::<16>(&body[48..64]), "MANAGEMENT_ZERO_POOL")?,
                     node: nonzero(fixed::<32>(&body[64..96]), "MANAGEMENT_ZERO_NODE")?,
@@ -322,7 +323,8 @@ impl Action {
             9 => {
                 exact(body.len(), 32)?;
                 Ok(Self::ReleaseAddress(ReleaseAddress {
-                    claim: nonzero(fixed::<32>(body), "MANAGEMENT_ZERO_CLAIM")?,
+                    claim: AddressClaimId::new(fixed(body))
+                        .ok_or(Error::Invalid("MANAGEMENT_ZERO_CLAIM"))?,
                 }))
             }
             10 => {
@@ -551,7 +553,7 @@ impl Action {
             }
             Self::ReserveAddress(claim) => {
                 out.push(8);
-                out.extend_from_slice(&claim.claim);
+                out.extend_from_slice(claim.claim.as_bytes());
                 out.extend_from_slice(&claim.realm);
                 out.extend_from_slice(&claim.pool);
                 out.extend_from_slice(&claim.node);
@@ -562,7 +564,7 @@ impl Action {
             }
             Self::ReleaseAddress(release) => {
                 out.push(9);
-                out.extend_from_slice(&release.claim);
+                out.extend_from_slice(release.claim.as_bytes());
             }
             Self::SetGuestPolicy(policy) => {
                 out.push(10);

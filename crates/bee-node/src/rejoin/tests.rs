@@ -488,7 +488,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
         lease_secs: 3600,
     }));
     f.commit(Action::ReserveAddress(ReserveAddress {
-        claim: [0x54; 32],
+        claim: bee_core::management::AddressClaimId::new([0x54; 32]).unwrap(),
         realm: f.context.realm,
         pool,
         node: old_id,
@@ -1008,7 +1008,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     })];
     for (node, last) in [(new.owner, 1), (peer.owner, 2)] {
         resources.push(Action::ReserveAddress(ReserveAddress {
-            claim: [last; 32],
+            claim: bee_core::management::AddressClaimId::new([last; 32]).unwrap(),
             realm: f.context.realm,
             pool: [41; 16],
             node,

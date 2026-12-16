@@ -198,7 +198,7 @@ mod tests {
         }));
         for (node, address, claim) in [(a, ip_a, [3; 32]), (b, ip_b, [4; 32])] {
             actions.push(Action::ReserveAddress(ReserveAddress {
-                claim,
+                claim: bee_core::management::AddressClaimId::new(claim).unwrap(),
                 realm,
                 pool,
                 node,

@@ -39,7 +39,62 @@ pub use state::{Salvage, State};
 pub type OpId = [u8; 32];
 pub type CommitId = [u8; 32];
 /// 地址声明的标识符。动态声明由签名内容派生，静态预留由治理操作指定。
-pub type AddressClaimId = [u8; 32];
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct AddressClaimId([u8; 32]);
+
+impl AddressClaimId {
+    /// 全零值不标识任何地址声明。
+    pub const fn new(bytes: [u8; 32]) -> Option<Self> {
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] != 0 {
+                return Some(Self(bytes));
+            }
+            index += 1;
+        }
+        None
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for AddressClaimId {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for AddressClaimId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for AddressClaimId {
+    type Err = crate::Error;
+    fn from_str(value: &str) -> crate::Result<Self> {
+        let bad = || crate::Error::Invalid("MANAGEMENT_BAD_CLAIM_ID");
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(bad());
+        }
+        let mut bytes = [0; 32];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).map_err(|_| bad())?;
+        }
+        Self::new(bytes).ok_or(crate::Error::Invalid("MANAGEMENT_ZERO_CLAIM"))
+    }
+}
+
 /// 访问控制中的授权对象标识符，用于成员资源、服务和访客策略。
 pub type ResourceId = [u8; 16];
 pub type RealmId = [u8; 16];

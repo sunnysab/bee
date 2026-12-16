@@ -333,7 +333,7 @@ fn address_actions(assignments: &[(NodeId, u8)]) -> Vec<Action> {
     })];
     for (node, last) in assignments {
         actions.push(Action::ReserveAddress(ReserveAddress {
-            claim: [*last; 32],
+            claim: bee_core::management::AddressClaimId::new([*last; 32]).unwrap(),
             realm: [1; 16],
             pool: [41; 16],
             node: *node,
@@ -844,7 +844,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             root,
             10,
             Action::ReserveAddress(bee_core::management::ReserveAddress {
-                claim: [2; 32],
+                claim: bee_core::management::AddressClaimId::new([2; 32]).unwrap(),
                 realm: [1; 16],
                 pool: [41; 16],
                 node: ids[2],

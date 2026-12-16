@@ -674,7 +674,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
             lease_secs: 60,
         }),
         Action::ReserveAddress(ReserveAddress {
-            claim: [1; 32],
+            claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
             realm: [1; 16],
             pool: [41; 16],
             node: node_id,
@@ -1194,7 +1194,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
             lease_secs: 60,
         }),
         Action::ReserveAddress(ReserveAddress {
-            claim: [1; 32],
+            claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
             realm: [1; 16],
             pool: [41; 16],
             node: node_id,

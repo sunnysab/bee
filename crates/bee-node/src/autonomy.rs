@@ -2822,7 +2822,7 @@ pub(crate) mod tests {
                     let mut claim = [family; 32];
                     claim[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
                     apply(Action::ReserveAddress(gov::ReserveAddress {
-                        claim,
+                        claim: gov::AddressClaimId::new(claim).unwrap(),
                         realm: [1; 16],
                         pool,
                         node: identity.id(),

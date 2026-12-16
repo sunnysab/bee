@@ -1374,7 +1374,7 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
             if matches!(pools, GuestPools::Contested) {
                 for (claim, node) in [([81; 32], target), ([82; 32], identities[1].id())] {
                     actions.push(Action::ReserveAddress(gov::ReserveAddress {
-                        claim,
+                        claim: gov::AddressClaimId::new(claim).unwrap(),
                         realm: [1; 16],
                         pool: [71; 16],
                         node,

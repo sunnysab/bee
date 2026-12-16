@@ -401,7 +401,7 @@ struct RawPool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawReservation {
-    claim: Hex<32>,
+    claim: crate::management_rpc::AddressClaimIdDto,
     realm: Hex<16>,
     pool: Hex<16>,
     node: Hex<32>,
@@ -1190,7 +1190,7 @@ fn render_document(
         "网络地址保留记录；省略既有记录会计划释放。",
         c.ip_reservations.values().map(|c| {
             row([
-                ("claim", value(hex(&c.claim))),
+                ("claim", value(c.claim.to_string())),
                 ("realm", value(hex(&c.realm))),
                 ("pool", value(hex(&c.pool))),
                 ("node", value(hex(&c.node))),

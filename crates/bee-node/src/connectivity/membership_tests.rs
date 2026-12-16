@@ -332,7 +332,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
             lease_secs: 3600,
         }),
         Action::ReserveAddress(ReserveAddress {
-            claim: [1; 32],
+            claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
             realm: [1; 16],
             pool: [41; 16],
             node: id,

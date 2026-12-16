@@ -20,8 +20,8 @@ const POOL_SMALL: PoolId = [0x24; 16];
 const POOL_GUEST6: PoolId = [0x25; 16];
 const GUEST_RESOURCE: management::ResourceId = [0x31; 16];
 const GUEST_GRANT: OpId = [0x32; 32];
-const STATIC_A: AddressClaimId = [0x41; 32];
-const STATIC_B: AddressClaimId = [0x42; 32];
+const STATIC_A: AddressClaimId = AddressClaimId::new([0x41; 32]).unwrap();
+const STATIC_B: AddressClaimId = AddressClaimId::new([0x42; 32]).unwrap();
 const STATIC_IP: &str = "10.0.0.200";
 const EPOCH: u64 = 1;
 
@@ -796,7 +796,7 @@ fn confirmed_static_capacity_failure_withdraws_the_old_active_view() {
             },
             Floor {
                 generation: 1,
-                id: node,
+                id: AddressClaimId::new(node).unwrap(),
                 attempt: 0,
                 bound: 0,
             },
@@ -1782,7 +1782,7 @@ fn a_failed_proposal_publishes_no_placeholder_floor() {
         state
             .floors
             .values()
-            .all(|floor| floor.generation != 0 && floor.id != [0; 32])
+            .all(|floor| floor.generation != 0 && floor.id.as_bytes() != &[0; 32])
     );
     // The image stays decodable; a zero-generation placeholder made this impossible.
     let image = state.encode_store().unwrap();

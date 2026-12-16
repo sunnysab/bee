@@ -755,7 +755,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
     );
     f.commit_at(
         Action::ReserveAddress(ReserveAddress {
-            claim: [0x54; 32],
+            claim: bee_core::management::AddressClaimId::new([0x54; 32]).unwrap(),
             realm: f.context.realm,
             pool,
             node: old_identity.id(),
@@ -1051,7 +1051,7 @@ fn verify_new(
     let claim = &claims[0];
     assert_eq!(claim.node, facts.context.old_node);
     assert_ne!(claim.node, new_id);
-    assert_eq!(claim.claim, [0x54; 32]);
+    assert_eq!(claim.claim.as_bytes(), &[0x54; 32]);
     assert_eq!(claim.pool, facts.pool);
     assert_eq!(claim.realm, facts.context.realm);
     assert_eq!(claim.address.to_string(), "10.42.0.7");

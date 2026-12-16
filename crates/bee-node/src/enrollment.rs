@@ -684,7 +684,7 @@ mod tests {
                 valid_until: PERMANENT,
             }));
             actions.push(Action::ReserveAddress(ReserveAddress {
-                claim: [index as u8 + 1; 32],
+                claim: bee_core::management::AddressClaimId::new([index as u8 + 1; 32]).unwrap(),
                 realm: [1; 16],
                 pool: [1; 16],
                 node: *id,

@@ -78,6 +78,33 @@ impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
             .map_err(de::Error::custom)
     }
 }
+/// RPC 与 TOML 共享同一种地址声明标识符表示。
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct AddressClaimIdDto(pub AddressClaimId);
+
+impl TryFrom<String> for AddressClaimIdDto {
+    type Error = Error;
+    fn try_from(text: String) -> Result<Self> {
+        text.parse().map(Self)
+    }
+}
+impl From<AddressClaimIdDto> for String {
+    fn from(id: AddressClaimIdDto) -> Self {
+        id.0.to_string()
+    }
+}
+impl From<AddressClaimId> for AddressClaimIdDto {
+    fn from(id: AddressClaimId) -> Self {
+        Self(id)
+    }
+}
+impl From<AddressClaimIdDto> for AddressClaimId {
+    fn from(id: AddressClaimIdDto) -> Self {
+        id.0
+    }
+}
+
 impl From<PrincipalId> for Hex<32> {
     fn from(value: PrincipalId) -> Self {
         Self(value.0)
@@ -356,8 +383,8 @@ actions! {
     PutAclRule => PutAclRule { rule: Hex<16>, subject: Hex<32>, resource: Hex<16>, effect: EffectName, valid_until: Decimal },
     RemoveAclRule => RemoveAclRule { rule: Hex<16>, expected: Hex<32> },
     SetIpPool => SetIpPool { pool: Hex<16>, realm: Hex<16>, address: IpAddr, prefix_len: u8, kind: PoolKindName, lease_secs: u32 },
-    ReserveAddress => ReserveAddress { claim: Hex<32>, realm: Hex<16>, pool: Hex<16>, node: Hex<32>, address: IpAddr, kind: AddressClaimKindName, generation: Decimal, valid_until: Decimal },
-    ReleaseAddress => ReleaseAddress { claim: Hex<32> },
+    ReserveAddress => ReserveAddress { claim: AddressClaimIdDto, realm: Hex<16>, pool: Hex<16>, node: Hex<32>, address: IpAddr, kind: AddressClaimKindName, generation: Decimal, valid_until: Decimal },
+    ReleaseAddress => ReleaseAddress { claim: AddressClaimIdDto },
     SetGuestPolicy => SetGuestPolicy { resource: Hex<16>, enabled: bool, max_lease_secs: u32 },
     SetConnectivityPolicy => SetConnectivityPolicy { node: Hex<32>, mapping_allow: bool, dht_allow: DhtModeName },
     PutPacketAclRule => PacketFilterRule { rule: Hex<16>, priority: u16, src: Selector, dst: Selector, proto: PacketProtocol,
