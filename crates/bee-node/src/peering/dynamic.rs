@@ -1,6 +1,5 @@
 use super::{
-    FRAME_BUDGET, KEEPALIVE_INTERVAL_MS, Keepalive, Peering, PeeringRoute, RETRY_MS, RemoteReady,
-    peering_ready,
+    KEEPALIVE_INTERVAL_MS, Keepalive, Peering, PeeringRoute, RETRY_MS, RemoteReady, peering_ready,
 };
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 #[cfg(target_os = "linux")]
@@ -1609,7 +1608,8 @@ impl Node {
         let endpoint = entry.endpoint;
         let instance = entry.instance;
         let budget =
-            usize::from(FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget)).min(UDP_MAX);
+            usize::from(super::FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget))
+                .min(UDP_MAX);
         let frame = self.signer.encode_cross_link(
             &self.identity,
             instance.link.context()?.bytes(),
@@ -1662,8 +1662,9 @@ impl Node {
                 unreachable!()
             };
             entry.check_pending(self, wall, now)?;
-            let budget = usize::from(FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget))
-                .min(UDP_MAX);
+            let budget =
+                usize::from(super::FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget))
+                    .min(UDP_MAX);
             if bytes.len() > budget {
                 return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
             }
@@ -1694,7 +1695,8 @@ impl Node {
             .filter(|entry| self.live_dynamic_cross_link(entry, wall, now))
             .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
         let budget =
-            usize::from(FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget)).min(UDP_MAX);
+            usize::from(super::FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget))
+                .min(UDP_MAX);
         if bytes.len() > budget
             || endpoint != entry.endpoint
             || payload.handshake != entry.instance.handshake_id
