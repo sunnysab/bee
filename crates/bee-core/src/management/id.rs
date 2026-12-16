@@ -1,8 +1,7 @@
 //! 治理标识符在协议中使用固定长度字节，在文本中使用小写十六进制。
-use std::fmt;
-
 /// 错误只携带标识符种类和失败原因，不保留输入内容。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.code())]
 pub enum IdentifierError {
     MalformedCommit,
     MalformedOperation,
@@ -36,14 +35,6 @@ impl IdentifierError {
         }
     }
 }
-
-impl fmt::Display for IdentifierError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.code())
-    }
-}
-
-impl std::error::Error for IdentifierError {}
 
 macro_rules! identifier {
     ($(#[$meta:meta])* $name:ident, $size:literal, $bad:ident, $parse:expr) => {
