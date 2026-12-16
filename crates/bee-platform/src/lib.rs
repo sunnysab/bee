@@ -5,7 +5,7 @@ pub mod fs;
 pub mod pipe;
 #[cfg(any(unix, windows))]
 pub mod socket;
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 pub mod tun;
 #[cfg(target_os = "linux")]
 pub mod udp;
