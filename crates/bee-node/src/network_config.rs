@@ -795,136 +795,40 @@ pub(crate) fn sort_packets(specs: &mut [PacketAclSpec]) {
     specs.sort_unstable_by_key(|spec| (spec.priority, spec.rule));
 }
 
-struct Committed {
-    config: NetworkConfig,
-    rule_versions: BTreeMap<RuleId, OpId>,
-    packet_versions: BTreeMap<RuleId, OpId>,
-}
-
-impl Committed {
-    fn read(state: &State, network: NetworkId, epoch: u64) -> Result<Self> {
-        if state.is_unavailable() {
-            return Err(Error::Governance(
-                bee_core::management::GovernanceError::Unavailable,
-            ));
-        }
-        if network != state.network() || epoch != state.epoch() {
-            return Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"));
-        }
-        let (rule_versions, acl) = state
-            .iter_rules()
-            .map(|r| {
-                (
-                    (r.rule, r.op),
-                    (
-                        r.rule,
-                        PutAclRule {
-                            rule: r.rule,
-                            subject: r.subject,
-                            resource: r.resource,
-                            effect: r.effect,
-                            valid_until: r.valid_until,
-                        },
-                    ),
-                )
-            })
-            .unzip();
-        let (packet_versions, packet_acl) = state
-            .configured_packet_acls()
-            .map(|(rule, op)| ((rule.rule, op), PacketAclSpec::from(rule)))
-            .unzip();
-        Ok(Self {
-            rule_versions,
-            packet_versions,
-            config: NetworkConfig {
-                network,
-                epoch,
-                realm: None,
-                name: None,
-                description: None,
-                default_group: None,
-                packet_acl,
-                members: state
-                    .configured_members()
-                    .into_iter()
-                    .map(|m| {
-                        (
-                            m.node,
-                            AddMember {
-                                group: m.group,
-                                node: m.node,
-                                expires: m.expires,
-                                relay: m.relay,
-                                data: m.data,
-                            },
-                        )
-                    })
-                    .collect(),
-                acl,
-                ip_pools: state
-                    .iter_pools()
-                    .map(|p| {
-                        (
-                            p.pool,
-                            SetIpPool {
-                                pool: p.pool,
-                                realm: p.realm,
-                                address: p.address,
-                                prefix_len: p.prefix_len,
-                                kind: p.kind,
-                                lease_secs: p.lease_secs,
-                            },
-                        )
-                    })
-                    .collect(),
-                ip_reservations: state
-                    .iter_claims()
-                    .map(|c| {
-                        (
-                            c.claim,
-                            ReserveAddress {
-                                claim: c.claim,
-                                realm: c.realm,
-                                pool: c.pool,
-                                node: c.node,
-                                address: c.address,
-                                kind: c.kind,
-                                generation: c.generation,
-                                valid_until: c.valid_until,
-                            },
-                        )
-                    })
-                    .collect(),
-                guest_policies: state
-                    .guest_policies()
-                    .into_iter()
-                    .map(|p| {
-                        (
-                            p.resource,
-                            SetGuestPolicy {
-                                resource: p.resource,
-                                enabled: p.enabled,
-                                max_lease_secs: p.max_lease_secs,
-                            },
-                        )
-                    })
-                    .collect(),
-                connectivity_policies: state
-                    .configured_connectivity_policies()
-                    .map(|p| {
-                        (
-                            p.node,
-                            SetConnectivityPolicy {
-                                node: p.node,
-                                mapping_allow: p.mapping_allow,
-                                dht_allow: p.dht_allow,
-                            },
-                        )
-                    })
-                    .collect(),
-            },
-        })
+fn read_declarations(
+    view: &Declarations<'_>,
+    network: NetworkId,
+    epoch: u64,
+) -> Result<NetworkConfig> {
+    if network != view.network() || epoch != view.epoch() {
+        return Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"));
     }
+    let mut packet_acl: Vec<_> = view
+        .packet_rules()
+        .map(|(r, _)| PacketAclSpec::from(r))
+        .collect();
+    sort_packets(&mut packet_acl);
+    Ok(NetworkConfig {
+        network,
+        epoch,
+        realm: None,
+        name: None,
+        description: None,
+        default_group: None,
+        members: view.members().map(|m| (m.node, m.clone())).collect(),
+        acl: view.rules().map(|(r, _)| (r.rule, r.clone())).collect(),
+        packet_acl,
+        ip_pools: view.pools().map(|p| (p.pool, p.clone())).collect(),
+        ip_reservations: view.claims().map(|c| (c.claim, c.clone())).collect(),
+        guest_policies: view
+            .guest_policies()
+            .map(|p| (p.resource, p.clone()))
+            .collect(),
+        connectivity_policies: view
+            .connectivity_policies()
+            .map(|p| (p.node, p.clone()))
+            .collect(),
+    })
 }
 
 fn unsigned(n: u64) -> Item {
@@ -978,143 +882,17 @@ pub fn export_network_toml(
     epoch: u64,
     realm: Option<RealmId>,
 ) -> Result<String> {
-    let mut c = Committed::read(state, network, epoch)?.config;
-    sort_packets(&mut c.packet_acl);
-    render_document(&c, network, epoch, realm)
+    export_declarations(state.declarations()?, network, epoch, realm)
 }
 
-/// Render declarations salvaged from a latched state into the same document as an export.
-///
-/// A latched chain refuses every live accessor, so [`export_network_toml`] cannot read it.
-/// The bytes are identical for identical declarations; only the source view differs.
-pub fn export_salvaged_toml(
-    salvaged: Salvage<'_>,
+/// 在线导出和停机恢复使用同一格式。网络和纪元须与读取的治理上下文一致。
+pub(crate) fn export_declarations(
+    view: Declarations<'_>,
     network: NetworkId,
     epoch: u64,
     realm: Option<RealmId>,
 ) -> Result<String> {
-    let c = NetworkConfig {
-        network,
-        epoch,
-        realm: None,
-        name: None,
-        description: None,
-        default_group: None,
-        members: salvaged
-            .members()
-            .into_iter()
-            .map(|m| {
-                (
-                    m.node,
-                    AddMember {
-                        group: m.group,
-                        node: m.node,
-                        expires: m.expires,
-                        relay: m.relay,
-                        data: m.data,
-                    },
-                )
-            })
-            .collect(),
-        acl: salvaged
-            .rules()
-            .into_iter()
-            .map(|r| {
-                (
-                    r.rule,
-                    PutAclRule {
-                        rule: r.rule,
-                        subject: r.subject,
-                        resource: r.resource,
-                        effect: r.effect,
-                        valid_until: r.valid_until,
-                    },
-                )
-            })
-            .collect(),
-        packet_acl: {
-            let mut specs: Vec<PacketAclSpec> = salvaged
-                .packet_rules()
-                .into_iter()
-                .map(PacketAclSpec::from)
-                .collect();
-            sort_packets(&mut specs);
-            specs
-        },
-        ip_pools: salvaged
-            .pools()
-            .into_iter()
-            .map(|p| {
-                (
-                    p.pool,
-                    SetIpPool {
-                        pool: p.pool,
-                        realm: p.realm,
-                        address: p.address,
-                        prefix_len: p.prefix_len,
-                        kind: p.kind,
-                        lease_secs: p.lease_secs,
-                    },
-                )
-            })
-            .collect(),
-        ip_reservations: salvaged
-            .claims()
-            .into_iter()
-            .map(|c| {
-                (
-                    c.claim,
-                    ReserveAddress {
-                        claim: c.claim,
-                        realm: c.realm,
-                        pool: c.pool,
-                        node: c.node,
-                        address: c.address,
-                        kind: c.kind,
-                        generation: c.generation,
-                        valid_until: c.valid_until,
-                    },
-                )
-            })
-            .collect(),
-        guest_policies: salvaged
-            .guest_policies()
-            .into_iter()
-            .map(|g| {
-                (
-                    g.resource,
-                    SetGuestPolicy {
-                        resource: g.resource,
-                        enabled: g.enabled,
-                        max_lease_secs: g.max_lease_secs,
-                    },
-                )
-            })
-            .collect(),
-        connectivity_policies: salvaged
-            .connectivity_policies()
-            .into_iter()
-            .map(|p| {
-                (
-                    p.node,
-                    SetConnectivityPolicy {
-                        node: p.node,
-                        mapping_allow: p.mapping_allow,
-                        dht_allow: p.dht_allow,
-                    },
-                )
-            })
-            .collect(),
-    };
-    render_document(&c, network, epoch, realm)
-}
-
-fn render_document(
-    c: &NetworkConfig,
-    network: NetworkId,
-    epoch: u64,
-    realm: Option<RealmId>,
-) -> Result<String> {
+    let c = read_declarations(&view, network, epoch)?;
     let mut doc = DocumentMut::new();
     doc["network"] = value(hex(&network));
     doc["epoch"] = unsigned(epoch);
@@ -1324,11 +1102,10 @@ fn diff<K: Ord + AsRef<[u8]>, T: PartialEq + Clone>(
 /// members, node ACLs and reservations; it resets guest/connectivity policies to deny defaults.
 /// Omitted pools are retained because there is no governance action to delete a pool.
 pub fn plan_network_changes(desired: &NetworkConfig, current: &State) -> Result<NetworkPlan> {
-    let Committed {
-        config: current,
-        rule_versions,
-        packet_versions,
-    } = Committed::read(current, desired.network, desired.epoch)?;
+    let view = current.declarations()?;
+    let current = read_declarations(&view, desired.network, desired.epoch)?;
+    let rule_versions = view.rules().map(|(r, op)| (r.rule, op)).collect();
+    let packet_versions = view.packet_rules().map(|(r, op)| (r.rule, op)).collect();
     plan_network_declarations(desired, &current, &rule_versions, &packet_versions)
 }
 

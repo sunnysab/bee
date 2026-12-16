@@ -507,18 +507,17 @@ impl State {
             image_limit: checkpoint::IMAGE_BUDGET,
         }
     }
-    /// A latched state's committed declarations, read straight from the tables.
-    ///
-    /// Every normal accessor returns empty or `Deny` once [`State::is_unavailable`] latches,
-    /// deliberately: a latched chain must not authorize anything. That same guard also hides
-    /// the facts from the one offline operation that needs them, rebuilding governance under
-    /// a new epoch. This view skips only that guard. It never authorizes on its own — callers
-    /// must treat it as a starting point for a new root-signed chain, not as a decision.
-    ///
-    /// The tables are consistent because `accept` returns before `apply` when it latches, so a
-    /// latched state holds exactly the last commit it successfully applied.
-    pub fn salvage(&self) -> Salvage<'_> {
-        Salvage { state: self }
+    /// 仅允许从可用的治理状态导出或规划配置。
+    pub fn declarations(&self) -> Result<Declarations<'_>> {
+        if self.unavailable {
+            return Err(Error::Governance(GovernanceError::Unavailable));
+        }
+        Ok(Declarations { state: self })
+    }
+
+    /// 离线重建时读取停写前最后一次成功提交的声明。此入口不能用于授权。
+    pub fn salvage(&self) -> Declarations<'_> {
+        Declarations { state: self }
     }
 
     pub fn diagnostics(&self) -> &[Diagnostic] {
@@ -1612,50 +1611,42 @@ fn covers(outer: Scope, inner: Scope) -> bool {
     }
 }
 
-/// Read-only view of a latched state's committed declarations, for rebuilding governance
-/// under a new epoch. See [`State::salvage`] for why the normal accessors cannot serve this.
-///
-/// It borrows the state and allocates only the rows it returns, so it never copies a table it
-/// does not need. Empty results are ambiguous between "never set" and "all removed", exactly
-/// as the live accessors are: a removed row has no declaration to carry into the new epoch.
-pub struct Salvage<'a> {
+/// 已提交的声明原文，保留过期项，跳过已移除项。仅供配置导出和差异计算。
+pub struct Declarations<'a> {
     state: &'a State,
 }
 
-impl Salvage<'_> {
-    /// The state that was read, latched or not.
-    pub fn state(&self) -> &State {
-        self.state
+impl Declarations<'_> {
+    pub fn network(&self) -> NetworkId {
+        self.state.network()
     }
 
-    /// Committed, non-removed members, including expired entries.
-    pub fn members(&self) -> Vec<MemberView> {
+    pub fn epoch(&self) -> u64 {
+        self.state.epoch()
+    }
+
+    pub fn members(&self) -> impl Iterator<Item = &AddMember> {
         self.state
             .members
             .values()
             .filter(|entry| entry.removed.is_none())
-            .map(MemberEntry::view)
-            .collect()
+            .map(|entry| &entry.member)
     }
 
-    /// Committed, non-deleted node ACL rules, including expired terms.
-    pub fn rules(&self) -> Vec<RuleView> {
+    pub fn rules(&self) -> impl Iterator<Item = (&PutAclRule, OpId)> {
         self.state
             .rules
             .values()
             .filter(|entry| entry.deleted.is_none())
-            .map(RuleEntry::view)
-            .collect()
+            .map(|entry| (&entry.rule, entry.op))
     }
 
-    /// Committed, non-deleted packet ACL rules, including expired terms.
-    pub fn packet_rules(&self) -> Vec<&PacketFilterRule> {
+    pub fn packet_rules(&self) -> impl Iterator<Item = (&PacketFilterRule, OpId)> {
         self.state
             .packet_rules
             .values()
             .filter(|entry| entry.deleted.is_none())
-            .map(|entry| &entry.rule)
-            .collect()
+            .map(|entry| (&entry.rule, entry.op))
     }
 
     /// 重建治理代时可导出的防火墙规则，不含已删除规则。
@@ -1667,31 +1658,24 @@ impl Salvage<'_> {
             .map(|entry| &entry.put.rule)
     }
 
-    /// Declared address pools. There is no governance action to delete one.
-    pub fn pools(&self) -> Vec<PoolView> {
-        self.state.pools.values().map(PoolEntry::view).collect()
+    pub fn pools(&self) -> impl Iterator<Item = &SetIpPool> {
+        self.state.pools.values().map(|entry| &entry.pool)
     }
 
-    /// Non-released address reservations.
-    pub fn claims(&self) -> Vec<AddressClaimView> {
+    pub fn claims(&self) -> impl Iterator<Item = &ReserveAddress> {
         self.state
             .claims
             .values()
             .filter(|entry| entry.released.is_none())
-            .map(AddressClaimEntry::view)
-            .collect()
+            .map(|entry| &entry.claim)
     }
 
-    pub fn guest_policies(&self) -> Vec<GuestPolicyView> {
-        self.state.guests.values().map(GuestEntry::view).collect()
+    pub fn guest_policies(&self) -> impl Iterator<Item = &SetGuestPolicy> {
+        self.state.guests.values().map(|entry| &entry.policy)
     }
 
-    pub fn connectivity_policies(&self) -> Vec<ConnectivityPolicyView> {
-        self.state
-            .connectivity
-            .values()
-            .map(ConnectivityEntry::view)
-            .collect()
+    pub fn connectivity_policies(&self) -> impl Iterator<Item = &SetConnectivityPolicy> {
+        self.state.connectivity.values().map(|entry| &entry.policy)
     }
 
     /// Live directed path policies; removed keys carry no declaration to restore.

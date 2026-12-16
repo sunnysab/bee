@@ -149,7 +149,7 @@ pub fn inspect(state_file: &Path) -> Result<Inspection> {
 /// verified authorization. This function exists for the latched case, where that path refuses.
 pub fn salvage_toml(state_file: &Path, realm: Option<RealmId>) -> Result<String> {
     let (state, context) = Store::open_read_only(state_file)?;
-    crate::network_config::export_salvaged_toml(
+    crate::network_config::export_declarations(
         state.salvage(),
         context.network,
         context.epoch,

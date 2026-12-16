@@ -410,7 +410,7 @@ fn salvaged_export_of_a_latched_state_is_byte_identical_to_a_live_export() {
     latched.disable();
     assert!(export_network_toml(&latched, NETWORK, EPOCH, Some(REALM)).is_err());
     assert_eq!(
-        export_salvaged_toml(latched.salvage(), NETWORK, EPOCH, Some(REALM)).unwrap(),
+        export_declarations(latched.salvage(), NETWORK, EPOCH, Some(REALM)).unwrap(),
         live
     );
     // And it parses back to declarations a fresh chain can plan against.

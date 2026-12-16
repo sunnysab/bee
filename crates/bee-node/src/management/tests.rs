@@ -1421,7 +1421,7 @@ fn local_root_capacity_refusal_persists_the_latch() {
         plane.tick(&[], WALL, 2000).unwrap();
         drain_persist(&mut plane);
     }
-    assert_eq!(plane.state.salvage().members().len(), MAX_MEMBERS);
+    assert_eq!(plane.state.salvage().members().count(), MAX_MEMBERS);
     // Bypass `submit`, which already refuses at the same gate; `tick` must still turn the
     // refusal into a durable terminal state rather than silently dropping the op.
     plane.proposals.push_back(overflow);

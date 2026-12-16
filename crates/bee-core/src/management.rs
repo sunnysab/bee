@@ -40,7 +40,7 @@ use crate::path_policy::{Enforcement, PathFamily, RoutePolicy};
 use crate::{NetworkId, NodeId};
 use std::net::IpAddr;
 
-pub use state::{Salvage, State};
+pub use state::{Declarations, State};
 
 /// `u64::MAX` validity: the default for configuration, administrators and members.
 pub const PERMANENT: u64 = u64::MAX;
