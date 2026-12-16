@@ -1,5 +1,6 @@
 use bee_core::RpcFailure;
 use super::{Endpoint, Node, Pending, ReadyTransport};
+#[cfg(target_os = "linux")]
 use crate::status::MtuStatus;
 use crate::*;
 

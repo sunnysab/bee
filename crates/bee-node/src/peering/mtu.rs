@@ -4,8 +4,9 @@ use crate::{
     PmtuKey,
     native_io::UdpPayload,
     neighbor_transports::{Dplpmtud, PeeringMtu, PmtuPurpose},
-    status::PeeringPmtuStatus,
 };
+#[cfg(target_os = "linux")]
+use crate::status::PeeringPmtuStatus;
 use bee_core::session::NeighborSession;
 use bee_wire::pmtu::{Kind, Packet};
 use std::{collections::BTreeMap, net::SocketAddr};

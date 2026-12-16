@@ -2,6 +2,7 @@ use bee_core::RpcFailure;
 use super::{
     KEEPALIVE_INTERVAL_MS, Keepalive, Peering, PeeringRoute, RETRY_MS, RemoteReady, peering_ready,
 };
+#[cfg(target_os = "linux")]
 use crate::status::{PeeringKeepaliveStatus, PeeringRole};
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 #[cfg(target_os = "linux")]

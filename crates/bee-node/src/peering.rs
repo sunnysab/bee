@@ -1,10 +1,8 @@
 use bee_core::RpcFailure;
 use crate::native_io::UdpPayload;
-use crate::status::{
-    PeeringControlStatus, PeeringHandshakeState, PeeringRole, PeeringTrafficStatus,
-};
+use crate::status::{PeeringControlStatus, PeeringTrafficStatus};
 #[cfg(target_os = "linux")]
-use crate::status::GatewayDnsStatus;
+use crate::status::{GatewayDnsStatus, PeeringHandshakeState, PeeringRole};
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 use bee_core::{
     EpochId, Error, NodeId, PathId, PeerContextId, Result, SessionScope,

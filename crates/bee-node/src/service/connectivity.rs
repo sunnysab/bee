@@ -1,12 +1,16 @@
 //! Formal member entry wiring; optional backends keep their existing authority and ownership.
 use crate::Node;
 use crate::status::{
-    ConnectivitySummary, DirectProbeEventStatus, DhtAvailable, DhtStatus,
-    MappingObservationStatus, MappingSampleStatus, MappingSummaryStatus,
-    PunchAnnouncementRejectionStatus, StunObservationStatus,
+    ConnectivitySummary, DirectProbeEventStatus, DhtStatus, MappingObservationStatus,
+    MappingSampleStatus, MappingSummaryStatus, PunchAnnouncementRejectionStatus,
+    StunObservationStatus,
 };
+#[cfg(feature = "connectivity-dht")]
+use crate::status::DhtAvailable;
 use bee_core::{Error, Result};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(any(test, feature = "connectivity-mapping"))]
+use serde_json::json;
 use std::net::SocketAddr;
 
 #[derive(Default)]
