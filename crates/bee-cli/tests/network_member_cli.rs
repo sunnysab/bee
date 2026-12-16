@@ -79,7 +79,7 @@ fn packaged_snapshot_static_claims_match_network_reservations() {
                 hex(&claim.node),
                 claim.address,
                 claim.kind,
-                hex(&claim.realm)
+                hex(claim.realm.as_bytes())
             );
             (
                 claim.claim,

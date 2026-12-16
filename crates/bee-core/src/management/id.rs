@@ -95,3 +95,11 @@ impl PoolId {
         ResourceId(self.0)
     }
 }
+
+nonzero_id!(
+    /// 地址域限定地址池和租约的冲突检查范围。
+    RealmId,
+    16,
+    "MANAGEMENT_BAD_REALM_ID",
+    "MANAGEMENT_ZERO_REALM"
+);

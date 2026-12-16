@@ -635,7 +635,7 @@ mod tests {
             state_file: sequence.with_extension("management"),
             governance_public: root.public(),
             epoch: 1,
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             initialize: !sequence.with_extension("management").exists(),
         }
     }
@@ -663,7 +663,7 @@ mod tests {
         let ids = tickets.map(|ticket| bee_core::identity::node_id(&ticket.claims.subject));
         let mut actions = vec![Action::SetIpPool(SetIpPool {
             pool: [1; 16].try_into().unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
             kind: PoolKind::Member,
@@ -685,7 +685,7 @@ mod tests {
             }));
             actions.push(Action::ReserveAddress(ReserveAddress {
                 claim: bee_core::management::AddressClaimId::new([index as u8 + 1; 32]).unwrap(),
-                realm: [1; 16],
+                realm: [1; 16].try_into().unwrap(),
                 pool: [1; 16].try_into().unwrap(),
                 node: *id,
                 address: std::net::Ipv4Addr::new(10, 0, 0, index as u8 + 1).into(),

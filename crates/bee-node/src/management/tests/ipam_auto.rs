@@ -17,7 +17,7 @@ fn setup(count: usize, dual_stack: bool) -> Lab {
     if dual_stack {
         actions.push(Action::SetIpPool(SetIpPool {
             pool: [42; 16].try_into().unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             address: "fd01::".parse().unwrap(),
             prefix_len: 64,
             kind: PoolKind::Member,

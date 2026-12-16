@@ -39,7 +39,7 @@ pub(crate) struct Context {
     pub(crate) owner: [u8; 32],
     pub(crate) root: [u8; 32],
     pub(crate) epoch: u64,
-    pub(crate) realm: [u8; 16],
+    pub(crate) realm: bee_core::management::RealmId,
 }
 
 pub(crate) struct Store {
@@ -61,7 +61,7 @@ fn encode_prefix(context: &Context) -> [u8; PREFIX] {
     prefix[10..42].copy_from_slice(&context.owner);
     prefix[42..74].copy_from_slice(&context.root);
     prefix[74..82].copy_from_slice(&context.epoch.to_be_bytes());
-    prefix[82..].copy_from_slice(&context.realm);
+    prefix[82..].copy_from_slice(context.realm.as_bytes());
     prefix
 }
 
@@ -406,7 +406,7 @@ mod windows_tests {
         owner: [3; 32],
         root: [5; 32],
         epoch: 1,
-        realm: [2; 16],
+        realm: [2; 16].try_into().unwrap(),
     };
 
     fn test_directory() -> std::path::PathBuf {

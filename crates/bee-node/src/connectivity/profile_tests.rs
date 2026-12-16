@@ -80,7 +80,7 @@ impl Fixture {
             state_file: dir.0.join("management"),
             governance_public: self.root.public(),
             epoch: 1,
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             initialize: false,
         }
     }

@@ -634,7 +634,11 @@ fn management_config(
         state_file: value.child("state_file").absolute_path()?,
         governance_public: value.child("root").decode()?,
         epoch: value.child("epoch").number()?,
-        realm: value.child("realm").decode()?,
+        realm: value
+            .child("realm")
+            .text()?
+            .parse()
+            .map_err(|_| value.child("realm").invalid())?,
         initialize: value
             .optional("initialize")
             .map(|field| field.flag())

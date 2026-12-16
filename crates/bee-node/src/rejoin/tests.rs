@@ -45,7 +45,7 @@ impl Fixture {
             network: [7; 6],
             governance_public: root.public(),
             epoch: 1,
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             old_node,
             authorities: vec![root.public()],
         };

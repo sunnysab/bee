@@ -3149,8 +3149,8 @@ impl Dispatcher {
                 }
                 "members.list" => state.configured_members().into_iter().map(member_value).collect(),
                 "acl.rules" => acl_values(state)?,
-                "ipam.pools" => state.pools().into_iter().map(|p| json!({"pool":p.pool.to_string(),"realm":hex(&p.realm),"address":p.address,"prefix_len":p.prefix_len,"kind":PoolKindName::from(p.kind),"lease_secs":p.lease_secs,"op":hex(&p.op)})).collect(),
-                "ipam.claims" => state.claims().into_iter().map(|c| json!({"claim":c.claim.to_string(),"realm":hex(&c.realm),"pool":c.pool.to_string(),"node":hex(&c.node),"address":c.address,"kind":AddressClaimKindName::from(c.kind),"generation":c.generation.to_string(),"valid_until":c.valid_until.to_string(),"op":hex(&c.op)})).collect(),
+                "ipam.pools" => state.pools().into_iter().map(|p| json!({"pool":p.pool.to_string(),"realm":p.realm.to_string(),"address":p.address,"prefix_len":p.prefix_len,"kind":PoolKindName::from(p.kind),"lease_secs":p.lease_secs,"op":hex(&p.op)})).collect(),
+                "ipam.claims" => state.claims().into_iter().map(|c| json!({"claim":c.claim.to_string(),"realm":c.realm.to_string(),"pool":c.pool.to_string(),"node":hex(&c.node),"address":c.address,"kind":AddressClaimKindName::from(c.kind),"generation":c.generation.to_string(),"valid_until":c.valid_until.to_string(),"op":hex(&c.op)})).collect(),
                 "ipam.addresses" => {
                     let mut address_view = node.address_view().ok_or(UNAVAILABLE)?;
                     address_view.entries.sort_unstable_by_key(|entry| entry.id);
@@ -3990,7 +3990,7 @@ fn head(node: &Node, state: &State) -> Outcome {
     head["network"] = json!(hex(&state.network()));
     head["epoch"] = json!(state.epoch().to_string());
     head["governance_public"] = json!(hex(&state.root()));
-    head["realm"] = json!(node.config_realm().map(|id| hex(&id)));
+    head["realm"] = json!(node.config_realm().map(|id| id.to_string()));
     head["digest"] = json!(hex(&state.digest()?));
     head["ready"] = json!(node.management_ready());
     head["local_root"] = json!(node.config_root_local());

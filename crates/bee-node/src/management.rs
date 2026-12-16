@@ -300,9 +300,6 @@ impl Plane {
         now: u64,
         telemetry: Arc<crate::telemetry::Registry>,
     ) -> Result<Self> {
-        if config.realm == [0; 16] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_REALM"));
-        }
         if signer
             .as_ref()
             .is_some_and(|key| key.public() != config.governance_public)

@@ -2275,7 +2275,7 @@ mod tests {
                 management: crate::management::Config {
                     state_file: sequence_file.with_extension("management"),
                     governance_public: root,
-                    realm: [1; 16],
+                    realm: [1; 16].try_into().unwrap(),
                     epoch: 1,
                     initialize,
                 },
@@ -2356,7 +2356,7 @@ mod tests {
         };
         apply(Action::SetIpPool(gov::SetIpPool {
             pool: [1; 16].try_into().unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             address: [10, network[0], 0, 0].into(),
             prefix_len: 24,
             kind: gov::PoolKind::Member,
@@ -2372,7 +2372,7 @@ mod tests {
             }));
             apply(Action::ReserveAddress(gov::ReserveAddress {
                 claim: bee_core::management::AddressClaimId::new([octet; 32]).unwrap(),
-                realm: [1; 16],
+                realm: [1; 16].try_into().unwrap(),
                 pool: [1; 16].try_into().unwrap(),
                 node,
                 address: [10, network[0], 0, octet].into(),
@@ -2441,7 +2441,7 @@ mod tests {
                 &crate::management::Config {
                     state_file: dir.join(name).with_extension("management"),
                     governance_public: root.public(),
-                    realm: [1; 16],
+                    realm: [1; 16].try_into().unwrap(),
                     epoch: 1,
                     initialize: true,
                 },
@@ -3108,7 +3108,7 @@ mod tests {
                 management: crate::management::Config {
                     state_file: sequence_file.with_extension("management"),
                     governance_public: local_root,
-                    realm: [1; 16],
+                    realm: [1; 16].try_into().unwrap(),
                     epoch: 1,
                     initialize: false,
                 },

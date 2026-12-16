@@ -57,7 +57,7 @@ pub(super) fn management_state(
     };
     apply(Action::SetIpPool(gov::SetIpPool {
         pool: [1; 16].try_into().unwrap(),
-        realm: [1; 16],
+        realm: [1; 16].try_into().unwrap(),
         address: Ipv4Addr::new(10, 0, 0, 0).into(),
         prefix_len: 24,
         kind: gov::PoolKind::Member,
@@ -82,7 +82,7 @@ pub(super) fn management_state(
         apply(Action::ReserveAddress(gov::ReserveAddress {
             claim: gov::AddressClaimId::new(node)
                 .ok_or(bee_core::Error::Invalid("MANAGEMENT_ZERO_CLAIM"))?,
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             pool: [1; 16].try_into().unwrap(),
             node,
             address: address.into(),
@@ -116,7 +116,7 @@ pub(super) fn management_config(
         state_file,
         governance_public: state.root(),
         epoch: state.epoch(),
-        realm: [1; 16],
+        realm: [1; 16].try_into().unwrap(),
         initialize: true,
     };
     crate::management::initialize_rejoin(&config, state.network(), owner, state.clone())?;

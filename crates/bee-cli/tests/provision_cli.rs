@@ -210,7 +210,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
         state_file: dir.join("device-a/management"),
         governance_public: root,
         epoch: 1,
-        realm: [1; 16],
+        realm: [1; 16].try_into().unwrap(),
         initialize: true,
     };
     assert!(matches!(

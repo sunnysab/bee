@@ -79,7 +79,7 @@ fn creates_private_identity_config_and_verified_snapshot() {
     assert_eq!(config.ip_pools.len(), 1);
     let pool = config.ip_pools.values().next().unwrap();
     assert_eq!(Some(pool.realm), config.realm);
-    assert_ne!(pool.realm, [0; 16]);
+    assert_ne!(pool.realm.as_bytes(), &[0; 16]);
     assert_ne!(pool.pool.as_bytes(), &[0; 16]);
     assert_eq!(pool.address.to_string(), "10.88.0.0");
     assert_eq!(pool.prefix_len, 24);

@@ -94,7 +94,7 @@ fn parse_cidr(value: &str) -> std::result::Result<Cidr, CreateError> {
             }
         }
     }
-    validate_pool([1; 16], address, prefix).map_err(|error| {
+    validate_pool(address, prefix).map_err(|error| {
         let explanation = match error {
             Error::Invalid("MANAGEMENT_BAD_PREFIX") => "IPv6 prefix must be /48 or longer",
             Error::Invalid("MANAGEMENT_BAD_ADDRESS" | "MANAGEMENT_NOT_ULA") => match address {
@@ -161,7 +161,7 @@ pub fn create_network(
     let values = if cidrs.is_empty() {
         loop {
             let (address, prefix) = random_ula48()?;
-            if validate_pool([1; 16], address.into(), prefix).is_ok() {
+            if validate_pool(address.into(), prefix).is_ok() {
                 break vec![format!("{address}/{prefix}")];
             }
         }
@@ -205,7 +205,7 @@ pub fn create_network(
     fs::set_permissions(&authority_path, fs::Permissions::from_mode(0o600))?;
     File::open(&authority_path)?.sync_all()?;
     let network = network_id(&authority.public());
-    let realm = nonzero()?;
+    let realm = bee_core::management::RealmId::try_from(nonzero()?)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Invalid("CLOCK"))?

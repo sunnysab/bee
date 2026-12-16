@@ -224,7 +224,8 @@ fn a_managed_address_context_rejects_an_older_head_under_the_same_root() {
     governance.guest(lab.grant.capabilities[0].resource, true, LONG_LEASE);
     ceiling.publish(&governance, &mut lab.state);
     let mut ctx = context(&mut lab);
-    let addresses = crate::ipam::State::new(NET, ctx.member_id(), [1; 16]).unwrap();
+    let addresses =
+        crate::ipam::State::new(NET, ctx.member_id(), [1; 16].try_into().unwrap()).unwrap();
     assert!(matches!(
         ctx.bind_ipam(&addresses, &old, WALL, 0),
         Err(Error::Invalid("GUEST_ADDRESS_CONTEXT"))
@@ -449,7 +450,7 @@ fn only_a_managed_member_binds_ipam_addresses_and_a_hint_never_does() {
     ));
     assert!(ctx.guest_addresses().is_none());
     // No ACTIVE verified pair for this cap yet: binding fails closed instead of guessing.
-    let addresses = ipam::State::new(NET, ctx.member_id(), [5; 16]).unwrap();
+    let addresses = ipam::State::new(NET, ctx.member_id(), [5; 16].try_into().unwrap()).unwrap();
     assert!(
         ctx.bind_ipam(&addresses, &governance.state, WALL, 0)
             .is_err()

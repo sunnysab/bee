@@ -153,7 +153,7 @@ fn managed_with(extra: impl FnOnce(&[Identity]) -> Vec<Action>, delegate: bool) 
         assert!(view.ready.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(config.state_file, lab.dir.join(format!("{i}.management")));
         assert_eq!(config.epoch, view.state.epoch());
-        assert_eq!(config.realm, [1; 16]);
+        assert_eq!(config.realm.as_bytes(), &[1; 16]);
         assert_eq!(config.governance_public, view.state.root());
     }
     if delegate {
@@ -866,7 +866,7 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
                     network: NET,
                     governance_public: lab.root.public(),
                     epoch: 1,
-                    realm: [1; 16],
+                    realm: [1; 16].try_into().unwrap(),
                     old_node: old,
                     authorities: vec![lab.root.public()],
                 },
@@ -1364,7 +1364,7 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
                 }
                 actions.push(Action::SetIpPool(gov::SetIpPool {
                     pool: id.try_into().unwrap(),
-                    realm: [1; 16],
+                    realm: [1; 16].try_into().unwrap(),
                     address: address.parse().unwrap(),
                     prefix_len,
                     kind: gov::PoolKind::Guest,
@@ -1375,7 +1375,7 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
                 for (claim, node) in [([81; 32], target), ([82; 32], identities[1].id())] {
                     actions.push(Action::ReserveAddress(gov::ReserveAddress {
                         claim: gov::AddressClaimId::new(claim).unwrap(),
-                        realm: [1; 16],
+                        realm: [1; 16].try_into().unwrap(),
                         pool: [71; 16].try_into().unwrap(),
                         node,
                         address: "10.90.0.1".parse().unwrap(),

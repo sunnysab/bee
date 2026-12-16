@@ -334,7 +334,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
                 state_file: scratch.0.join("management"),
                 governance_public: governance.public(),
                 epoch: 1,
-                realm: [1; 16],
+                realm: [1; 16].try_into().unwrap(),
                 initialize: true,
             },
         },

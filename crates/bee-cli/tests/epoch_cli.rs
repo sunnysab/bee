@@ -57,7 +57,7 @@ impl Lab {
                 },
                 Action::SetIpPool(SetIpPool {
                     pool: [index as u8; 16].try_into().unwrap(),
-                    realm: [1; 16],
+                    realm: [1; 16].try_into().unwrap(),
                     address: "10.0.0.0".parse().unwrap(),
                     prefix_len: 24,
                     kind: PoolKind::Member,
@@ -81,7 +81,7 @@ impl Lab {
             },
             Action::SetIpPool(SetIpPool {
                 pool: [99; 16].try_into().unwrap(),
-                realm: [1; 16],
+                realm: [1; 16].try_into().unwrap(),
                 address: "10.0.0.0".parse().unwrap(),
                 prefix_len: 24,
                 kind: PoolKind::Member,

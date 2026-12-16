@@ -136,7 +136,7 @@ impl NetworkConfig {
         }) {
             return Err(Error::Invalid("BAD_NETWORK_CONFIG_NAME"));
         }
-        if self.network == [0; 6] || self.epoch == 0 || self.realm == Some([0; 16]) {
+        if self.network == [0; 6] || self.epoch == 0 {
             return Err(BAD);
         }
         validate_packets(&self.packet_acl)?;
@@ -314,7 +314,7 @@ enum DhtModeName {
 struct RawNetwork {
     network: Hex<6>,
     epoch: Unsigned,
-    realm: Option<Hex<16>>,
+    realm: Option<crate::management_rpc::Identifier<RealmId>>,
     name: Option<String>,
     description: Option<String>,
     #[serde(default)]
@@ -391,7 +391,7 @@ impl RawAcl {
 #[serde(deny_unknown_fields)]
 struct RawPool {
     pool: crate::management_rpc::Identifier<PoolId>,
-    realm: Hex<16>,
+    realm: crate::management_rpc::Identifier<RealmId>,
     cidr: Cidr,
     #[serde(with = "PoolKindName")]
     kind: PoolKind,
@@ -402,7 +402,7 @@ struct RawPool {
 #[serde(deny_unknown_fields)]
 struct RawReservation {
     claim: crate::management_rpc::Identifier<AddressClaimId>,
-    realm: Hex<16>,
+    realm: crate::management_rpc::Identifier<RealmId>,
     pool: crate::management_rpc::Identifier<PoolId>,
     node: Hex<32>,
     address: IpAddr,
@@ -1114,10 +1114,7 @@ fn render_document(
     doc["network"] = value(hex(&network));
     doc["epoch"] = unsigned(epoch);
     if let Some(realm) = realm {
-        if realm == [0; 16] {
-            return Err(BAD);
-        }
-        doc["realm"] = value(hex(&realm));
+        doc["realm"] = value(realm.to_string());
     }
     crate::toml_config::comment_field(doc.as_table_mut(), "network",
         "Bee 网络治理声明。只有根确认的签名治理提交才会同步；此文件不会自动分发。\n监听地址、身份和票据路径、引导节点、STUN 服务器及控制套接字只写在本机 node.toml。",
@@ -1171,7 +1168,7 @@ fn render_document(
         c.ip_pools.values().map(|p| {
             row([
                 ("pool", value(p.pool.to_string())),
-                ("realm", value(hex(&p.realm))),
+                ("realm", value(p.realm.to_string())),
                 ("cidr", value(format!("{}/{}", p.address, p.prefix_len))),
                 (
                     "kind",
@@ -1191,7 +1188,7 @@ fn render_document(
         c.ip_reservations.values().map(|c| {
             row([
                 ("claim", value(c.claim.to_string())),
-                ("realm", value(hex(&c.realm))),
+                ("realm", value(c.realm.to_string())),
                 ("pool", value(c.pool.to_string())),
                 ("node", value(hex(&c.node))),
                 ("address", value(c.address.to_string())),

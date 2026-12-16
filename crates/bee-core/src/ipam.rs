@@ -166,7 +166,7 @@ impl AddressClaim {
         };
         let claim = Self {
             network: fixed(&bytes[6..12]),
-            realm: fixed(&bytes[12..28]),
+            realm: RealmId::try_from(fixed::<16>(&bytes[12..28]))?,
             pool: PoolId::try_from(fixed::<16>(&bytes[28..44]))?,
             node: fixed(&bytes[44..76]),
             address,
@@ -213,7 +213,7 @@ impl AddressClaim {
         out.extend_from_slice(&CLAIM_MAGIC);
         out.extend_from_slice(&SCHEMA.to_be_bytes());
         out.extend_from_slice(&self.network);
-        out.extend_from_slice(&self.realm);
+        out.extend_from_slice(self.realm.as_bytes());
         out.extend_from_slice(self.pool.as_bytes());
         out.extend_from_slice(&self.node);
         out.extend_from_slice(&address_bytes(self.address));
@@ -235,9 +235,6 @@ impl AddressClaim {
     fn check(&self) -> Result<()> {
         if self.network == [0; 6] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
-        }
-        if self.realm == [0; 16] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_REALM"));
         }
         if self.node == [0; 32] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_NODE"));
@@ -403,12 +400,8 @@ struct Proposal {
     valid_until: u64,
 }
 
-/// Canonical pool check: one realm, canonical prefix, no VIP overlap, ULA-only IPv6 and
-/// at least `/48` for IPv6. Rejection is the caller's proposal pre-check.
-pub fn validate_pool(realm: RealmId, address: IpAddr, prefix_len: u8) -> Result<Cidr> {
-    if realm == [0; 16] {
-        return Err(Error::Invalid("MANAGEMENT_ZERO_REALM"));
-    }
+/// 检查规范前缀、VIP 重叠和 IPv6 ULA 范围。域内池间冲突由 validate_pools 检查。
+pub fn validate_pool(address: IpAddr, prefix_len: u8) -> Result<Cidr> {
     let cidr = Cidr::new(address, prefix_len)?;
     validate_address(address)?;
     match address {
@@ -436,7 +429,7 @@ pub fn validate_pool(realm: RealmId, address: IpAddr, prefix_len: u8) -> Result<
 pub fn validate_pools(pools: &[PoolView]) -> Result<()> {
     let mut seen: Vec<(RealmId, Cidr)> = Vec::with_capacity(pools.len());
     for pool in pools {
-        let cidr = validate_pool(pool.realm, pool.address, pool.prefix_len)?;
+        let cidr = validate_pool(pool.address, pool.prefix_len)?;
         if seen
             .iter()
             .any(|(realm, other)| *realm == pool.realm && other.overlaps(&cidr))
@@ -753,9 +746,6 @@ impl State {
         }
         if owner == [0; 32] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_OWNER"));
-        }
-        if realm == [0; 16] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_REALM"));
         }
         Ok(Self {
             network,
@@ -1250,7 +1240,7 @@ impl State {
         if (kind == AddressClaimKind::Guest) != (pool.kind == PoolKind::Guest) {
             return Err(Error::Invalid("MANAGEMENT_POOL_KIND"));
         }
-        let cidr = validate_pool(pool.realm, pool.address, pool.prefix_len)?;
+        let cidr = validate_pool(pool.address, pool.prefix_len)?;
         if preference
             .preferred
             .is_some_and(|ip| !cidr.contains(ip) || !cidr.usable(ip))
@@ -1406,7 +1396,7 @@ impl State {
         out.extend_from_slice(&STORE_SCHEMA.to_be_bytes());
         out.extend_from_slice(&self.network);
         out.extend_from_slice(&self.owner);
-        out.extend_from_slice(&self.realm);
+        out.extend_from_slice(self.realm.as_bytes());
         out.extend_from_slice(&self.wall.to_be_bytes());
         out.extend_from_slice(&self.clock.to_be_bytes());
         out.extend_from_slice(&(self.floors.len() as u16).to_be_bytes());
@@ -1454,7 +1444,11 @@ impl State {
         }
         let network: NetworkId = fixed(&bytes[6..12]);
         let stored_owner: NodeId = fixed(&bytes[12..44]);
-        let mut state = Self::new(network, stored_owner, fixed(&bytes[44..60]))?;
+        let mut state = Self::new(
+            network,
+            stored_owner,
+            RealmId::try_from(fixed::<16>(&bytes[44..60]))?,
+        )?;
         if network != governance.network() || state.owner != owner || state.realm != realm {
             return Err(Error::Invalid("MANAGEMENT_STORE_CONTEXT"));
         }
@@ -1752,7 +1746,7 @@ impl State {
         if pool.realm != self.realm {
             return false;
         }
-        let Ok(cidr) = validate_pool(pool.realm, pool.address, pool.prefix_len) else {
+        let Ok(cidr) = validate_pool(pool.address, pool.prefix_len) else {
             return false;
         };
         if !cidr.contains(claim.address) || !cidr.usable(claim.address) {
@@ -2087,7 +2081,7 @@ impl State {
         if self.policy_epoch(governance, claim.pool) != Some(claim.policy_epoch) {
             return Err(Error::Invalid("MANAGEMENT_STALE_POLICY_EPOCH"));
         }
-        let cidr = validate_pool(pool.realm, pool.address, pool.prefix_len)?;
+        let cidr = validate_pool(pool.address, pool.prefix_len)?;
         if !cidr.contains(claim.address) || !cidr.usable(claim.address) {
             return Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"));
         }
@@ -2307,7 +2301,7 @@ impl State {
             let mut hash = blake3::Hasher::new();
             hash.update(CANDIDATE_DOMAIN);
             hash.update(&self.network);
-            hash.update(&self.realm);
+            hash.update(self.realm.as_bytes());
             hash.update(&key.node);
             hash.update(key.pool.as_bytes());
             // Ordinary keys keep their frozen candidate stream; a Guest cap reference is

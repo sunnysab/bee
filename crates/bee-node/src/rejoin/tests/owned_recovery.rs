@@ -559,7 +559,7 @@ impl PublicContext {
             network: context.network,
             governance_public: context.governance_public,
             epoch: context.epoch,
-            realm: context.realm,
+            realm: *context.realm.as_bytes(),
             old_node: context.old_node,
             authorities: context.authorities.clone(),
         }
@@ -569,7 +569,7 @@ impl PublicContext {
             network: self.network,
             governance_public: self.governance_public,
             epoch: self.epoch,
-            realm: self.realm,
+            realm: self.realm.try_into().unwrap(),
             old_node: self.old_node,
             authorities: self.authorities.clone(),
         }
@@ -1048,7 +1048,7 @@ fn verify_new(
     assert_eq!(pools.len(), 1);
     let pool = &pools[0];
     assert_eq!(pool.pool.as_bytes(), &facts.pool);
-    assert_eq!(pool.realm, facts.context.realm);
+    assert_eq!(pool.realm.as_bytes(), &facts.context.realm);
     assert_eq!(pool.address.to_string(), "10.42.0.0");
     assert_eq!(pool.prefix_len, 24);
     assert_eq!(pool.kind, PoolKind::Member);
@@ -1060,7 +1060,7 @@ fn verify_new(
     assert_ne!(claim.node, new_id);
     assert_eq!(claim.claim.as_bytes(), &[0x54; 32]);
     assert_eq!(claim.pool.as_bytes(), &facts.pool);
-    assert_eq!(claim.realm, facts.context.realm);
+    assert_eq!(claim.realm.as_bytes(), &facts.context.realm);
     assert_eq!(claim.address.to_string(), "10.42.0.7");
     assert_eq!(claim.kind, AddressClaimKind::Static);
     assert_eq!(claim.generation, 1);

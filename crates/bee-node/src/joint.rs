@@ -1218,7 +1218,7 @@ impl Context {
             state_file: self.work.join(format!("management-{}", ROLES[role])),
             governance_public: self.root,
             epoch: 1,
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             initialize: true,
         }
     }

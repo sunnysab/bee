@@ -628,7 +628,7 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
             state_file: Path::new(&args[5]).with_extension("management"),
             governance_public: root.public(),
             epoch: 1,
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             initialize: true,
         },
     };

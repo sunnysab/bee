@@ -184,7 +184,7 @@ fn verified_package_produces_android_config_and_tunnel() {
     );
     assert_eq!(
         doc["management"]["realm"].as_str(),
-        Some(hex(&verified.realm).as_str())
+        Some(hex(verified.realm.as_bytes()).as_str())
     );
     assert_eq!(
         doc["management"]["epoch"].as_integer(),

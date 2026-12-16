@@ -549,7 +549,7 @@ mod tests {
         let public = node.identity.public();
         let namespace = [9; 16];
         let service = service_id(network, &public, &namespace);
-        let realm = [1; 16];
+        let realm = [1; 16].try_into().unwrap();
         let mut state = management::State::new(network, lab.root.public(), 1).unwrap();
         let mut apply = |action| {
             let op = Op::signed(

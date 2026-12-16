@@ -87,7 +87,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
     ] {
         actions.push(Action::SetIpPool(SetIpPool {
             pool: pool.try_into()?,
-            realm: [1; 16],
+            realm: [1; 16].try_into()?,
             address: address.parse().expect("fixture pool"),
             prefix_len,
             kind,
@@ -125,7 +125,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
                     [1 + 2 * index as u8 + family; 32],
                 )
                 .ok_or(Error::Invalid("MANAGEMENT_ZERO_CLAIM"))?,
-                realm: [1; 16],
+                realm: [1; 16].try_into()?,
                 pool: pool.try_into()?,
                 node: *node,
                 address,
@@ -179,7 +179,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
                 state_file: directory.join(format!("node{index}.management")),
                 governance_public: governance.public(),
                 epoch: 1,
-                realm: [1; 16],
+                realm: [1; 16].try_into()?,
                 initialize: true,
             },
             network,

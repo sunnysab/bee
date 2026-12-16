@@ -2,7 +2,7 @@ use super::*;
 use bee_core::identity::Identity;
 
 const NETWORK: NetworkId = [1; 6];
-const REALM: RealmId = [2; 16];
+const REALM: RealmId = RealmId::new([2; 16]).unwrap();
 const NODE: bee_core::NodeId = [3; 32];
 const POOL: PoolId = PoolId::new([4; 16]).unwrap();
 const CLAIM: AddressClaimId = AddressClaimId::new([5; 32]).unwrap();
@@ -15,7 +15,7 @@ fn header() -> String {
         "network = '{}'\nepoch = '{}'\nrealm = '{}'\n",
         hex(&NETWORK),
         EPOCH,
-        hex(&REALM)
+        REALM.to_string()
     )
 }
 
@@ -40,9 +40,9 @@ fn full_toml() -> String {
         hex(&NODE),
         hex(&POLICY_ONLY),
         POOL.to_string(),
-        hex(&REALM),
+        REALM.to_string(),
         CLAIM.to_string(),
-        hex(&REALM),
+        REALM.to_string(),
         POOL.to_string(),
         hex(&NODE),
         u64::MAX,

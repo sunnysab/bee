@@ -6,7 +6,7 @@ const CONTEXT: Context = Context {
     owner: [3; 32],
     root: [5; 32],
     epoch: 1,
-    realm: [2; 16],
+    realm: bee_core::management::RealmId::new([2; 16]).unwrap(),
 };
 
 struct Temp(TempDir);
@@ -150,7 +150,7 @@ fn missing_lock_context_and_permission_policy() {
             ..CONTEXT
         },
         Context {
-            realm: [8; 16],
+            realm: [8; 16].try_into().unwrap(),
             ..CONTEXT
         },
     ] {

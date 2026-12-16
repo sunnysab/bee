@@ -186,7 +186,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
         }),
         Action::SetIpPool(SetIpPool {
             pool: [41; 16].try_into().unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
             kind: PoolKind::Member,
@@ -194,7 +194,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
         }),
         Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             pool: [41; 16].try_into().unwrap(),
             node: a_id,
             address: "10.0.0.1".parse().unwrap(),
@@ -204,7 +204,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
         }),
         Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([2; 32]).unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             pool: [41; 16].try_into().unwrap(),
             node: b_id,
             address: "10.0.0.2".parse().unwrap(),
@@ -541,7 +541,7 @@ fn peer_management(scratch: &Scratch, sequence: &str) -> Result<crate::managemen
         )),
         governance_public: root.public(),
         epoch: 1,
-        realm: [1; 16],
+        realm: [1; 16].try_into().unwrap(),
         initialize: true,
     })
 }
@@ -606,7 +606,7 @@ fn data_operations(root: &Identity, network: NetworkId, a: NodeId, b: NodeId) ->
         }),
         Action::SetIpPool(SetIpPool {
             pool: [41; 16].try_into().unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
             kind: PoolKind::Member,
@@ -614,7 +614,7 @@ fn data_operations(root: &Identity, network: NetworkId, a: NodeId, b: NodeId) ->
         }),
         Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             pool: [41; 16].try_into().unwrap(),
             node: a,
             address: "10.0.0.1".parse().unwrap(),
@@ -624,7 +624,7 @@ fn data_operations(root: &Identity, network: NetworkId, a: NodeId, b: NodeId) ->
         }),
         Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([2; 32]).unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             pool: [41; 16].try_into().unwrap(),
             node: b,
             address: "10.0.0.2".parse().unwrap(),
@@ -2485,7 +2485,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
             state_file: scratch.0.join("management-b"),
             governance_public: root_public,
             epoch: 1,
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             initialize: true,
         },
         Some(root),

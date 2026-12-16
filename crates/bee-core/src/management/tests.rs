@@ -91,7 +91,7 @@ fn scoped_regression_fixture() -> (State, OpId) {
         add_member([3; 32], PERMANENT),
         Action::SetIpPool(SetIpPool {
             pool: a.try_into().unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
             kind: PoolKind::Member,
@@ -99,7 +99,7 @@ fn scoped_regression_fixture() -> (State, OpId) {
         }),
         Action::SetIpPool(SetIpPool {
             pool: b.try_into().unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             address: "10.1.0.0".parse().unwrap(),
             prefix_len: 24,
             kind: PoolKind::Member,
@@ -121,7 +121,7 @@ fn scoped_regression_fixture() -> (State, OpId) {
         }),
         Action::ReserveAddress(ReserveAddress {
             claim: crate::management::AddressClaimId::new([30; 32]).unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             pool: a.try_into().unwrap(),
             node: [3; 32],
             address: "10.0.0.5".parse().unwrap(),
@@ -192,7 +192,7 @@ fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_claim_id() {
     let (mut state, proof) = scoped_regression_fixture();
     let action = Action::ReserveAddress(ReserveAddress {
         claim: crate::management::AddressClaimId::new([30; 32]).unwrap(),
-        realm: [1; 16],
+        realm: [1; 16].try_into().unwrap(),
         pool: [11; 16].try_into().unwrap(),
         node: [3; 32],
         address: "10.1.0.5".parse().unwrap(),
@@ -301,7 +301,7 @@ fn regression_capacity_rejects_signing_and_fail_closes_valid_received_overflow()
     for index in 1..=MAX_POOLS {
         let action = Action::SetIpPool(SetIpPool {
             pool: [index as u8; 16].try_into().unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
             kind: PoolKind::Member,
@@ -318,7 +318,7 @@ fn regression_capacity_rejects_signing_and_fail_closes_valid_received_overflow()
     }
     let action = Action::SetIpPool(SetIpPool {
         pool: [99; 16].try_into().unwrap(),
-        realm: [1; 16],
+        realm: [1; 16].try_into().unwrap(),
         address: "10.0.0.0".parse().unwrap(),
         prefix_len: 24,
         kind: PoolKind::Member,
@@ -468,7 +468,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
         }),
         Action::SetIpPool(SetIpPool {
             pool: [0x61; 16].try_into().unwrap(),
-            realm: [0x71; 16],
+            realm: [0x71; 16].try_into().unwrap(),
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
             prefix_len: 24,
             kind: PoolKind::Member,
@@ -476,7 +476,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
         }),
         Action::ReserveAddress(ReserveAddress {
             claim: crate::management::AddressClaimId::new([0x81; 32]).unwrap(),
-            realm: [0x71; 16],
+            realm: [0x71; 16].try_into().unwrap(),
             pool: [0x61; 16].try_into().unwrap(),
             node: [0x21; 32],
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
@@ -684,7 +684,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     // IPv4 lives in the low four bytes of the 16-byte address, family is 4 or 6.
     let pool = Action::SetIpPool(SetIpPool {
         pool: [0x61; 16].try_into().unwrap(),
-        realm: [0x71; 16],
+        realm: [0x71; 16].try_into().unwrap(),
         address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
         prefix_len: 24,
         kind: PoolKind::Member,
@@ -709,7 +709,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     // A pool prefix holds no host bits; the same validation covers Rust values.
     let host_bits = Action::SetIpPool(SetIpPool {
         pool: [0x61; 16].try_into().unwrap(),
-        realm: [0x71; 16],
+        realm: [0x71; 16].try_into().unwrap(),
         address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         prefix_len: 24,
         kind: PoolKind::Member,
@@ -1613,7 +1613,7 @@ fn long_lived_configuration_outlives_the_signer_and_only_explicit_terms_expire()
 #[test]
 fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     let mut state = fresh();
-    let realm = [0x71; 16];
+    let realm = [0x71; 16].try_into().unwrap();
     let pool = PoolId::new([0x61; 16]).unwrap();
     let node = [0x21; 32];
     let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));

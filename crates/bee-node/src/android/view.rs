@@ -171,7 +171,7 @@ mod tests {
         let c = identity_c.id();
         let outsider = Identity::generate().unwrap().id();
         let network = [7; 6];
-        let realm = [1; 16];
+        let realm = [1; 16].try_into().unwrap();
         let pool = [2; 16];
         let wall = 1_800_000_000;
         let ip_a: IpAddr = "10.94.0.1".parse().unwrap();

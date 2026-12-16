@@ -640,7 +640,7 @@ mod tests {
         let root = bee_core::identity::Identity::generate().unwrap();
         let network = nodes[0].trust.network;
         let ids = [nodes[0].id(), nodes[remote].id()];
-        let realm = [1; 16];
+        let realm = [1; 16].try_into().unwrap();
         let pool = [2; 16];
         let wall = crate::experiment::WALL;
         let mut state = bee_core::management::State::new(network, root.public(), 1).unwrap();

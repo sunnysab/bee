@@ -139,7 +139,7 @@ pub fn join(options: JoinOptions<'_>) -> Result<MemberInstallation> {
     doc["management"]["root"] = value(hex(&verified.root));
     doc["management"]["epoch"] =
         value(i64::try_from(verified.epoch).map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?);
-    doc["management"]["realm"] = value(hex(&verified.realm));
+    doc["management"]["realm"] = value(verified.realm.to_string());
     doc["management"]["initialize"] = value(false);
     let config = doc.to_string();
     if config.len() > MAX_MEMBER_CONFIG {

@@ -137,7 +137,7 @@ fn management(dir: &std::path::Path, name: &str, root: [u8; 32]) -> bee_node::ma
         state_file,
         governance_public: root,
         epoch: 1,
-        realm: [1; 16],
+        realm: [1; 16].try_into().unwrap(),
         initialize,
     }
 }
@@ -174,7 +174,7 @@ pub(super) fn prepare_management(
     for (pool, address, prefix_len) in [([0xa1; 16], "10.0.0.0", 24), ([0xa2; 16], "fd00::", 64)] {
         apply(Action::SetIpPool(gov::SetIpPool {
             pool: pool.try_into().unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             address: address.parse().unwrap(),
             prefix_len,
             kind: gov::PoolKind::Member,
@@ -204,7 +204,7 @@ pub(super) fn prepare_management(
             claim[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
             apply(Action::ReserveAddress(gov::ReserveAddress {
                 claim: gov::AddressClaimId::new(claim).unwrap(),
-                realm: [1; 16],
+                realm: [1; 16].try_into().unwrap(),
                 pool: pool.try_into().unwrap(),
                 node: identity.id(),
                 address: address.parse().unwrap(),

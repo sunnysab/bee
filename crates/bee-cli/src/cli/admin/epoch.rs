@@ -18,7 +18,7 @@ struct Options {
     state_file: PathBuf,
     backup_dir: Option<PathBuf>,
     epoch: Option<u64>,
-    realm: Option<[u8; 16]>,
+    realm: Option<bee_core::management::RealmId>,
     output: Option<PathBuf>,
     confirm: Option<String>,
     force_reason: Option<String>,
@@ -32,7 +32,7 @@ fn run(command: &str, mut args: Args<'_>) -> Result<()> {
         epoch: args.take("--epoch").map(super::number).transpose()?,
         realm: args
             .take("--realm")
-            .map(bee_node::management_rpc::decode)
+            .map(str::parse)
             .transpose()
             .map_err(|_| BAD)?,
         output: args.take("--output").map(PathBuf::from),

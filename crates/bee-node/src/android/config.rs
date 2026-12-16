@@ -162,16 +162,8 @@ pub(super) fn hex32(text: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-pub(super) fn realm(text: &str) -> Result<[u8; 16]> {
-    if text.len() != 32 || !text.is_ascii() {
-        return Err(Error::Invalid("BAD_REALM_ID"));
-    }
-    let mut out = [0; 16];
-    for (index, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
-            .map_err(|_| Error::Invalid("BAD_REALM_ID"))?;
-    }
-    Ok(out)
+pub(super) fn realm(text: &str) -> Result<bee_core::management::RealmId> {
+    text.parse().map_err(|_| Error::Invalid("BAD_REALM_ID"))
 }
 
 #[cfg(any(

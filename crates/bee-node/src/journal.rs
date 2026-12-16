@@ -167,7 +167,7 @@ impl Journal {
             expected.reserve(MEMBER_CONTEXT + path.len());
             expected.extend_from_slice(&config.governance_public);
             expected.extend_from_slice(&config.epoch.to_be_bytes());
-            expected.extend_from_slice(&config.realm);
+            expected.extend_from_slice(config.realm.as_bytes());
             expected.extend_from_slice(&(path.len() as u16).to_be_bytes());
             expected.extend_from_slice(&path);
         }
@@ -410,7 +410,7 @@ mod windows_tests {
             state_file: dir.join("management.state"),
             governance_public: [3; 32],
             epoch: 1,
-            realm: [4; 16],
+            realm: [4; 16].try_into().unwrap(),
             initialize: false,
         };
         let mut journal = Journal::open_member(&path, [1; 6], [2; 32], true, &config).unwrap();
@@ -636,7 +636,7 @@ mod tests {
             state_file: t.0.path().join("governance.state"),
             governance_public: [3; 32],
             epoch: 7,
-            realm: [4; 16],
+            realm: [4; 16].try_into().unwrap(),
             initialize: true,
         }
     }
@@ -679,7 +679,7 @@ mod tests {
             match field {
                 0 => other.governance_public = [5; 32],
                 1 => other.epoch += 1,
-                2 => other.realm = [6; 16],
+                2 => other.realm = [6; 16].try_into().unwrap(),
                 _ => other.state_file = t.0.path().join("differentx.state"),
             }
             assert!(Journal::open_member(&path, [1; 6], [2; 32], false, &other).is_err());
@@ -771,7 +771,7 @@ mod epoch_rotation_tests {
             state_file: dir.join("management.state"),
             governance_public: [5; 32],
             epoch,
-            realm: [6; 16],
+            realm: [6; 16].try_into().unwrap(),
             initialize: true,
         }
     }

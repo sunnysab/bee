@@ -5,7 +5,7 @@ use bee_core::{Error, Result};
 use std::path::Path;
 
 pub(crate) fn normalize(config: &Config) -> Result<Config> {
-    if config.governance_public == [0; 32] || config.epoch == 0 || config.realm == [0; 16] {
+    if config.governance_public == [0; 32] || config.epoch == 0 {
         return Err(Error::Invalid("MANAGEMENT_BINDING_INVALID"));
     }
     #[cfg(windows)]

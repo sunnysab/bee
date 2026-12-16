@@ -57,7 +57,8 @@ pub(crate) fn binding(local: Ipv4Addr) -> GatewayBinding {
 /// The view `enable_management` publishes, built from a root-signed state.
 fn view(node: &Node, state: State, ready: bool, wall: u64) -> ManagementView {
     let mut addresses =
-        bee_core::ipam::State::new(node.trust.network, node.id(), [1; 16]).expect("ipam state");
+        bee_core::ipam::State::new(node.trust.network, node.id(), [1; 16].try_into().unwrap())
+            .expect("ipam state");
     // The mapping gate never reads the address projection; only the view needs one.
     let _ = addresses.tick(&state, wall, 0);
     ManagementView {

@@ -325,7 +325,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
         }),
         Action::SetIpPool(SetIpPool {
             pool: [41; 16].try_into().unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
             kind: PoolKind::Member,
@@ -333,7 +333,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
         }),
         Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             pool: [41; 16].try_into().unwrap(),
             node: id,
             address: "10.0.0.2".parse().unwrap(),

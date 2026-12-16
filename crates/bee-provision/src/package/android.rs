@@ -128,7 +128,7 @@ pub fn join_android_package(
     management["epoch"] = toml_edit::value(
         i64::try_from(verified.epoch).map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?,
     );
-    management["realm"] = toml_edit::value(hex(&verified.realm));
+    management["realm"] = toml_edit::value(verified.realm.to_string());
     config["management"] = toml_edit::Item::Table(management);
     let config = config.to_string();
     bee_node::validate_android_config(config.as_bytes())?;

@@ -148,7 +148,7 @@ fn generate(path: &Path) -> Result<()> {
         }),
         Action::SetIpPool(SetIpPool {
             pool: [41; 16].try_into().unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             address: "10.19.0.0".parse()?,
             prefix_len: 24,
             kind: PoolKind::Member,
@@ -156,7 +156,7 @@ fn generate(path: &Path) -> Result<()> {
         }),
         Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             pool: [41; 16].try_into().unwrap(),
             node: local,
             address: "10.19.0.1".parse()?,
@@ -308,7 +308,7 @@ fn assert_fixture(path: &Path, uid: u32) -> Result<()> {
             (1, Action::SetIpPool(pool)) => {
                 assert_eq!(
                     (pool.pool, pool.realm),
-                    ([41; 16].try_into().unwrap(), [1; 16])
+                    ([41; 16].try_into().unwrap(), [1; 16].try_into().unwrap())
                 );
                 assert_eq!(pool.address.to_string(), "10.19.0.0");
                 assert_eq!(pool.prefix_len, 24);
@@ -319,7 +319,7 @@ fn assert_fixture(path: &Path, uid: u32) -> Result<()> {
                 assert_eq!(claim.claim.as_bytes(), &[1; 32]);
                 assert_eq!(
                     (claim.pool, claim.realm),
-                    ([41; 16].try_into().unwrap(), [1; 16])
+                    ([41; 16].try_into().unwrap(), [1; 16].try_into().unwrap())
                 );
                 assert_eq!(claim.node, local);
                 assert_eq!(claim.address.to_string(), "10.19.0.1");

@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::management_rpc::{Hex, decode, hex};
+use crate::management_rpc::{Hex, Identifier, decode, hex};
 
 const BAD_CONFIG: Error = Error::Invalid("BAD_MEMBER_CONFIG");
 
@@ -44,7 +44,7 @@ struct Governance {
     state_file: PathBuf,
     root: Hex<32>,
     epoch: u64,
-    realm: Hex<16>,
+    realm: Identifier<bee_core::management::RealmId>,
     initialize: bool,
 }
 

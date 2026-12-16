@@ -37,7 +37,7 @@ fn seed_network(
     context: PeerContextId,
 ) -> (Node, Node, Identity) {
     let network = [net; 6];
-    let realm = [1; 16];
+    let realm = [1; 16].try_into().unwrap();
     let pool = [2; 16];
     let ids = [gateway.id(), leaf.id()];
     let mut state = gov::State::new(network, root.public(), 1).unwrap();

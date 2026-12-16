@@ -126,7 +126,7 @@ impl Occupancy {
         member: NodeId,
         wall: u64,
     ) -> Result<()> {
-        if realm == [0; 16] || member == [0; 32] || wall < self.wall {
+        if member == [0; 32] || wall < self.wall {
             return Err(Error::Invalid("PEERING_BAD_ASSIGNMENT"));
         }
         if self.issuances.values().any(|item| {
@@ -143,7 +143,7 @@ impl Occupancy {
     /// 释放治理保留项前调用。保留项必须一直存在到所有离线凭据过期，
     /// 以防未接入权威锁的普通动态 IPAM 选择该地址。
     pub fn check_release(&self, realm: RealmId, address: IpAddr, wall: u64) -> Result<()> {
-        if realm == [0; 16] || wall < self.wall {
+        if wall < self.wall {
             return Err(Error::Invalid("PEERING_BAD_ASSIGNMENT"));
         }
         if self
@@ -225,7 +225,7 @@ impl Occupancy {
         out.extend_from_slice(&self.wall.to_be_bytes());
         out.extend_from_slice(&(self.issuances.len() as u32).to_be_bytes());
         for (id, item) in &self.issuances {
-            out.extend_from_slice(&item.realm);
+            out.extend_from_slice(item.realm.as_bytes());
             match item.address {
                 IpAddr::V4(ip) => {
                     out.push(4);
@@ -258,7 +258,8 @@ impl Occupancy {
         let mut owners = BTreeMap::new();
         let mut ids = BTreeSet::new();
         for row in bytes[22..].as_chunks::<RECORD_LEN>().0 {
-            let realm: RealmId = row[..16].try_into().unwrap();
+            let realm = RealmId::new(row[..16].try_into().unwrap())
+                .ok_or(Error::Invalid("PEERING_BAD_OCCUPANCY_STORE"))?;
             let raw: [u8; 16] = row[17..33].try_into().unwrap();
             let address = match row[16] {
                 4 if raw[..12] == Ipv4Addr::UNSPECIFIED.to_ipv6_mapped().octets()[..12] => {
@@ -270,8 +271,7 @@ impl Occupancy {
             let member: NodeId = row[33..65].try_into().unwrap();
             let id: [u8; 32] = row[65..97].try_into().unwrap();
             let expires = u64::from_be_bytes(row[97..105].try_into().unwrap());
-            if realm == [0; 16]
-                || member == [0; 32]
+            if member == [0; 32]
                 || id == [0; 32]
                 || expires <= wall
                 || expires == u64::MAX

@@ -11,7 +11,7 @@ use crate::{Error, NetworkId, NodeId};
 use std::net::IpAddr;
 
 const NET: NetworkId = [0x5a; 6];
-const REALM: RealmId = [0x11; 16];
+const REALM: RealmId = RealmId::new([0x11; 16]).unwrap();
 const NOW: u64 = 1_800_000_000;
 const POOL4: PoolId = PoolId::new([0x21; 16]).unwrap();
 const POOL6: PoolId = PoolId::new([0x22; 16]).unwrap();
@@ -373,7 +373,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
         Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"))
     ));
     // A claim of one realm never enters another realm's view.
-    let mut other = State::new(NET, host().id(), [0x13; 16]).unwrap();
+    let mut other = State::new(NET, host().id(), [0x13; 16].try_into().unwrap()).unwrap();
     assert!(matches!(
         other.accept(good, &lab.gov, NOW, 0),
         Err(Error::Invalid("MANAGEMENT_BAD_REALM"))
@@ -405,8 +405,8 @@ fn dual_stack_candidates_observe_before_active() {
         )
         .unwrap();
     assert!(v4.address.is_ipv4() && v6.address.is_ipv6());
-    let pool4 = validate_pool(REALM, "10.0.0.0".parse().unwrap(), 24).unwrap();
-    let pool6 = validate_pool(REALM, "fd00:1::".parse().unwrap(), 64).unwrap();
+    let pool4 = validate_pool("10.0.0.0".parse().unwrap(), 24).unwrap();
+    let pool6 = validate_pool("fd00:1::".parse().unwrap(), 64).unwrap();
     assert!(pool4.contains(v4.address) && pool4.usable(v4.address));
     assert!(pool6.contains(v6.address) && pool6.usable(v6.address));
     assert!(state.active().is_empty());
@@ -437,7 +437,7 @@ fn member_allocation_discovery_filters_authority_realm_kind_and_time() {
         &mut seq,
         Action::SetIpPool(SetIpPool {
             pool: [0x10; 16].try_into().unwrap(),
-            realm: [0x12; 16],
+            realm: [0x12; 16].try_into().unwrap(),
             address: "10.8.0.0".parse().unwrap(),
             prefix_len: 24,
             kind: PoolKind::Member,
@@ -1252,7 +1252,17 @@ fn local_image_restores_floors_and_restarts_observation() {
         .unwrap();
     let image = state.encode_store().unwrap();
     assert!(State::decode_store(&image, &lab.gov, peer().id(), REALM, NOW, 0).is_err());
-    assert!(State::decode_store(&image, &lab.gov, host().id(), [0x13; 16], NOW, 0).is_err());
+    assert!(
+        State::decode_store(
+            &image,
+            &lab.gov,
+            host().id(),
+            [0x13; 16].try_into().unwrap(),
+            NOW,
+            0
+        )
+        .is_err()
+    );
     let mut restored = State::decode_store(&image, &lab.gov, host().id(), REALM, NOW, 500).unwrap();
     assert_eq!(restored.entries()[0].phase, Phase::Tentative);
     restored.tick(&lab.gov, NOW, 500 + OBSERVE_MS - 1).unwrap();
@@ -2027,42 +2037,42 @@ fn root_offline_and_admin_revocation_keep_a_confirmed_static() {
 #[test]
 fn pool_validation_rejects_vip_non_ula_and_overlaps() {
     assert!(matches!(
-        validate_pool(REALM, "198.18.0.0".parse().unwrap(), 16),
+        validate_pool("198.18.0.0".parse().unwrap(), 16),
         Err(Error::Invalid("MANAGEMENT_VIP_OVERLAP"))
     ));
     assert!(matches!(
-        validate_pool(REALM, "2001:db8::".parse().unwrap(), 64),
+        validate_pool("2001:db8::".parse().unwrap(), 64),
         Err(Error::Invalid("MANAGEMENT_BAD_ADDRESS"))
     ));
     assert!(matches!(
-        validate_pool(REALM, "fd6e:6d36::".parse().unwrap(), 64),
+        validate_pool("fd6e:6d36::".parse().unwrap(), 64),
         Err(Error::Invalid("MANAGEMENT_VIP_OVERLAP"))
     ));
     assert!(matches!(
-        validate_pool(REALM, "10.0.0.1".parse().unwrap(), 24),
+        validate_pool("10.0.0.1".parse().unwrap(), 24),
         Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"))
     ));
     assert!(matches!(
-        validate_pool([0; 16], "10.0.0.0".parse().unwrap(), 24),
+        RealmId::try_from([0; 16]),
         Err(Error::Invalid("MANAGEMENT_ZERO_REALM"))
     ));
     assert!(matches!(
-        validate_pool(REALM, "fd00:1::".parse().unwrap(), 40),
+        validate_pool("fd00:1::".parse().unwrap(), 40),
         Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"))
     ));
-    assert!(validate_pool(REALM, "fd00:1::".parse().unwrap(), 64).is_ok());
-    assert!(validate_pool(REALM, "10.0.0.0".parse().unwrap(), 31).is_ok());
-    assert!(validate_pool(REALM, "10.0.0.0".parse().unwrap(), 32).is_ok());
-    let single = validate_pool(REALM, "10.0.0.0".parse().unwrap(), 32).unwrap();
+    assert!(validate_pool("fd00:1::".parse().unwrap(), 64).is_ok());
+    assert!(validate_pool("10.0.0.0".parse().unwrap(), 31).is_ok());
+    assert!(validate_pool("10.0.0.0".parse().unwrap(), 32).is_ok());
+    let single = validate_pool("10.0.0.0".parse().unwrap(), 32).unwrap();
     assert!(single.usable("10.0.0.0".parse().unwrap()));
-    let pair = validate_pool(REALM, "10.0.0.0".parse().unwrap(), 31).unwrap();
+    let pair = validate_pool("10.0.0.0".parse().unwrap(), 31).unwrap();
     assert!(pair.usable("10.0.0.0".parse().unwrap()));
     assert!(pair.usable("10.0.0.1".parse().unwrap()));
 
     let (prefix, length) = random_ula48().unwrap();
     assert_eq!(length, 48);
     assert_eq!(prefix.octets()[0], 0xfd);
-    assert!(validate_pool(REALM, IpAddr::V6(prefix), 48).is_ok());
+    assert!(validate_pool(IpAddr::V6(prefix), 48).is_ok());
 
     let lab = lab();
     let mut pools = vec![

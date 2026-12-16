@@ -283,7 +283,7 @@ impl Action {
                 }
                 Ok(Self::SetIpPool(SetIpPool {
                     pool: PoolId::try_from(fixed::<16>(&body[..16]))?,
-                    realm: nonzero(fixed::<16>(&body[16..32]), "MANAGEMENT_ZERO_REALM")?,
+                    realm: RealmId::try_from(fixed::<16>(&body[16..32]))?,
                     address,
                     prefix_len,
                     kind: match body[50] {
@@ -302,7 +302,7 @@ impl Action {
                 Ok(Self::ReserveAddress(ReserveAddress {
                     claim: AddressClaimId::new(fixed(&body[..32]))
                         .ok_or(Error::Invalid("MANAGEMENT_ZERO_CLAIM"))?,
-                    realm: nonzero(fixed::<16>(&body[32..48]), "MANAGEMENT_ZERO_REALM")?,
+                    realm: RealmId::try_from(fixed::<16>(&body[32..48]))?,
                     pool: PoolId::try_from(fixed::<16>(&body[48..64]))?,
                     node: nonzero(fixed::<32>(&body[64..96]), "MANAGEMENT_ZERO_NODE")?,
                     address: address(&body[96..113])?,
@@ -545,7 +545,7 @@ impl Action {
             Self::SetIpPool(pool) => {
                 out.push(7);
                 out.extend_from_slice(pool.pool.as_bytes());
-                out.extend_from_slice(&pool.realm);
+                out.extend_from_slice(pool.realm.as_bytes());
                 out.extend_from_slice(&address_bytes(pool.address));
                 out.push(pool.prefix_len);
                 out.push(pool.kind as u8);
@@ -554,7 +554,7 @@ impl Action {
             Self::ReserveAddress(claim) => {
                 out.push(8);
                 out.extend_from_slice(claim.claim.as_bytes());
-                out.extend_from_slice(&claim.realm);
+                out.extend_from_slice(claim.realm.as_bytes());
                 out.extend_from_slice(claim.pool.as_bytes());
                 out.extend_from_slice(&claim.node);
                 out.extend_from_slice(&address_bytes(claim.address));

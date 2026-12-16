@@ -24,7 +24,7 @@ fn governed_lab(count: usize, public: [u8; 32], limits: crate::Limits) -> Lab {
         state_file: directory.join(format!("management-{index}.state")),
         governance_public: public,
         epoch: 1,
-        realm: [1; 16],
+        realm: [1; 16].try_into().unwrap(),
         initialize: true,
     })
 }
@@ -71,7 +71,7 @@ fn reopen_reauthorizes_durable_ipam_when_only_governance_advanced() {
     let identity = &lab.nodes[0].identity;
     let owner = identity.id();
     let network = [7; 6];
-    let realm = [1; 16];
+    let realm = [1; 16].try_into().unwrap();
     let state_file = lab.dir.join("recovery.state");
     let address_file = lab.dir.join("recovery.state.ipam");
     let config = Config {
@@ -325,7 +325,7 @@ fn address_actions(assignments: &[(NodeId, u8)]) -> Vec<Action> {
     use bee_core::management::{AddressClaimKind, PoolKind, ReserveAddress, SetIpPool};
     let mut actions = vec![Action::SetIpPool(SetIpPool {
         pool: [41; 16].try_into().unwrap(),
-        realm: [1; 16],
+        realm: [1; 16].try_into().unwrap(),
         address: "10.0.0.0".parse().unwrap(),
         prefix_len: 24,
         kind: PoolKind::Member,
@@ -334,7 +334,7 @@ fn address_actions(assignments: &[(NodeId, u8)]) -> Vec<Action> {
     for (node, last) in assignments {
         actions.push(Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([*last; 32]).unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             pool: [41; 16].try_into().unwrap(),
             node: *node,
             address: std::net::Ipv4Addr::new(10, 0, 0, *last).into(),
@@ -845,7 +845,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             10,
             Action::ReserveAddress(bee_core::management::ReserveAddress {
                 claim: bee_core::management::AddressClaimId::new([2; 32]).unwrap(),
-                realm: [1; 16],
+                realm: [1; 16].try_into().unwrap(),
                 pool: [41; 16].try_into().unwrap(),
                 node: ids[2],
                 address: "10.0.0.3".parse().unwrap(),
@@ -1009,7 +1009,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
         }),
         Action::SetIpPool(SetIpPool {
             pool: [91; 16].try_into().unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             address: "10.90.0.0".parse().unwrap(),
             prefix_len: 24,
             kind: PoolKind::Guest,
@@ -1017,7 +1017,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
         }),
         Action::SetIpPool(SetIpPool {
             pool: [92; 16].try_into().unwrap(),
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             address: "fd90::".parse().unwrap(),
             prefix_len: 64,
             kind: PoolKind::Guest,
@@ -1026,7 +1026,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
     ];
     actions.push(Action::SetIpPool(SetIpPool {
         pool: [93; 16].try_into().unwrap(),
-        realm: [1; 16],
+        realm: [1; 16].try_into().unwrap(),
         address: "10.91.0.0".parse().unwrap(),
         prefix_len: 24,
         kind: PoolKind::Guest,
@@ -1357,7 +1357,7 @@ fn root_plane(lab: &Lab, root: Identity, name: &str) -> (Plane, PathBuf) {
             state_file: path.clone(),
             governance_public: root.public(),
             epoch: 1,
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             initialize: true,
         },
         [7; 6],
@@ -1396,7 +1396,7 @@ fn drain_persist(plane: &mut Plane) {
 fn pool_action(index: u8) -> Action {
     Action::SetIpPool(SetIpPool {
         pool: [index; 16].try_into().unwrap(),
-        realm: [1; 16],
+        realm: [1; 16].try_into().unwrap(),
         address: std::net::Ipv4Addr::new(10, 0, index, 0).into(),
         prefix_len: 24,
         kind: PoolKind::Member,
@@ -1491,7 +1491,7 @@ fn pending_proposals_survive_missing_peers_and_are_retried_without_a_signer() {
             state_file: lab.dir.join("pending.state"),
             governance_public: root.public(),
             epoch: 1,
-            realm: [1; 16],
+            realm: [1; 16].try_into().unwrap(),
             initialize: true,
         },
         [7; 6],
@@ -1583,7 +1583,8 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
             .unwrap();
         state.accept(commit).unwrap();
     }
-    let mut addresses = bee_core::ipam::State::new([7; 6], own, [1; 16]).unwrap();
+    let mut addresses =
+        bee_core::ipam::State::new([7; 6], own, [1; 16].try_into().unwrap()).unwrap();
     addresses.tick(&state, WALL, 0).unwrap();
     addresses.tick(&state, WALL, 2000).unwrap();
     let ready = Arc::new(AtomicBool::new(true));

@@ -21,16 +21,17 @@ struct Anchors {
     old_node: [u8; 32],
     authorities: Vec<[u8; 32]>,
 }
-impl From<Anchors> for Context {
-    fn from(a: Anchors) -> Self {
-        Self {
+impl TryFrom<Anchors> for Context {
+    type Error = Error;
+    fn try_from(a: Anchors) -> Result<Self> {
+        Ok(Self {
             network: a.network,
             governance_public: a.governance_public,
             epoch: a.epoch,
-            realm: a.realm,
+            realm: a.realm.try_into()?,
             old_node: a.old_node,
             authorities: a.authorities,
-        }
+        })
     }
 }
 #[derive(Deserialize)]
@@ -225,7 +226,7 @@ pub fn run(config: &Path, issuer: bool) -> Result<()> {
 fn begin(config: &Path, deadline: Instant) -> Result<()> {
     let cfg: BeginConfig =
         crate::toml_config::deserialize(&protected(config, 65536)?).map_err(|_| bad())?;
-    let session = Session::begin(cfg.anchors.into())?;
+    let session = Session::begin(cfg.anchors.try_into()?)?;
     output(session.request(), deadline)?;
     let bundle = receive(deadline)?;
     session.complete(&bundle, wall()?, &cfg.target)?;
@@ -249,7 +250,7 @@ fn issue(config: &Path, deadline: Instant) -> Result<()> {
         IssueConfig {
             state_file: cfg.state_file,
             owner: cfg.owner,
-            context: cfg.anchors.into(),
+            context: cfg.anchors.try_into()?,
         },
         &governance,
         wall()?,

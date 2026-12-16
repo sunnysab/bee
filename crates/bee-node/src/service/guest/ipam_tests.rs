@@ -173,7 +173,7 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
             &mut sequence,
             Action::SetIpPool(SetIpPool {
                 pool: pool.try_into().unwrap(),
-                realm: [1; 16],
+                realm: [1; 16].try_into().unwrap(),
                 address: address.parse().unwrap(),
                 prefix_len,
                 kind: PoolKind::Guest,
@@ -196,7 +196,7 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
         .unwrap();
     assert_eq!(first.node(), second.node());
     assert_ne!(first.proof(), second.proof());
-    let mut addresses = ipam::State::new(NET, owner.id(), [1; 16]).unwrap();
+    let mut addresses = ipam::State::new(NET, owner.id(), [1; 16].try_into().unwrap()).unwrap();
     addresses.set_guest_leases(vec![first, second]).unwrap();
     for lease in [first, second] {
         for pool in [[91; 16], [92; 16]] {
@@ -216,7 +216,7 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
         }
     }
     let claims = addresses.signed_claims();
-    addresses = ipam::State::new(NET, owner.id(), [1; 16]).unwrap();
+    addresses = ipam::State::new(NET, owner.id(), [1; 16].try_into().unwrap()).unwrap();
     addresses.set_guest_leases(vec![first, second]).unwrap();
     for claim in claims {
         let mut fields = claim.fields();

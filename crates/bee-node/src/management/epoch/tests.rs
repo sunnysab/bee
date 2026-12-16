@@ -104,16 +104,27 @@ fn salvage_toml_recovers_declarations_the_live_export_refuses() {
     let temp = Temp::new("salvage");
     let root = Identity::generate().unwrap();
     let mut state = seeded(&temp, &root, 2);
-    let live =
-        crate::network_config::export_network_toml(&state, NET, EPOCH, Some([9; 16])).unwrap();
+    let live = crate::network_config::export_network_toml(
+        &state,
+        NET,
+        EPOCH,
+        Some([9; 16].try_into().unwrap()),
+    )
+    .unwrap();
     state.disable();
     assert!(
-        crate::network_config::export_network_toml(&state, NET, EPOCH, Some([9; 16])).is_err(),
+        crate::network_config::export_network_toml(
+            &state,
+            NET,
+            EPOCH,
+            Some([9; 16].try_into().unwrap())
+        )
+        .is_err(),
         "a latched state refuses the live export"
     );
     let mut store = Store::open(&temp.state(), NET, OWNER, root.public(), EPOCH, false).unwrap();
     store.commit(state).unwrap();
-    let text = salvage_toml(&temp.state(), Some([9; 16])).unwrap();
+    let text = salvage_toml(&temp.state(), Some([9; 16].try_into().unwrap())).unwrap();
     assert_eq!(
         text, live,
         "salvage must reproduce the live export byte for byte"
@@ -256,7 +267,7 @@ fn the_ipam_file_is_epoch_bound_so_a_rotation_drops_it_too() {
     let root = Identity::generate().unwrap();
     seeded(&temp, &root, 1);
     let ipam = temp.0.join("management.state.ipam");
-    let seed = bee_core::ipam::State::new(NET, OWNER, [9; 16])
+    let seed = bee_core::ipam::State::new(NET, OWNER, [9; 16].try_into().unwrap())
         .unwrap()
         .encode_store()
         .unwrap();
@@ -265,7 +276,7 @@ fn the_ipam_file_is_epoch_bound_so_a_rotation_drops_it_too() {
         owner: OWNER,
         root: root.public(),
         epoch,
-        realm: [9; 16],
+        realm: [9; 16].try_into().unwrap(),
     };
     let store = ipam_store::Store::open(&ipam, context(EPOCH), true, &seed).unwrap();
     drop(store);
@@ -303,7 +314,13 @@ fn export_of_a_healthy_store_matches_the_live_path() {
     let root = Identity::generate().unwrap();
     let state = seeded(&temp, &root, 4);
     assert_eq!(
-        salvage_toml(&temp.state(), Some([9; 16])).unwrap(),
-        crate::network_config::export_network_toml(&state, NET, EPOCH, Some([9; 16])).unwrap()
+        salvage_toml(&temp.state(), Some([9; 16].try_into().unwrap())).unwrap(),
+        crate::network_config::export_network_toml(
+            &state,
+            NET,
+            EPOCH,
+            Some([9; 16].try_into().unwrap())
+        )
+        .unwrap()
     );
 }

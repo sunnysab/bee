@@ -32,7 +32,7 @@ pub struct Context {
     pub network: NetworkId,
     pub governance_public: [u8; 32],
     pub epoch: u64,
-    pub realm: [u8; 16],
+    pub realm: bee_core::management::RealmId,
     pub old_node: NodeId,
     pub authorities: Vec<[u8; 32]>,
 }
@@ -42,7 +42,6 @@ impl Context {
         if self.network == [0; 6]
             || self.governance_public == [0; 32]
             || self.epoch == 0
-            || self.realm == [0; 16]
             || self.old_node == [0; 32]
             || self.authorities.is_empty()
             || self.authorities.len() > 4
@@ -203,7 +202,7 @@ impl Verified {
 pub(crate) struct Request {
     pub(crate) network: NetworkId,
     pub(crate) epoch: u64,
-    pub(crate) realm: [u8; 16],
+    pub(crate) realm: bee_core::management::RealmId,
     pub(crate) old_node: NodeId,
     pub(crate) new_public: [u8; 32],
     pub(crate) nonce: [u8; 32],
@@ -226,7 +225,7 @@ impl Request {
         out[4..6].copy_from_slice(&1u16.to_be_bytes());
         out[6..12].copy_from_slice(&self.network);
         out[12..20].copy_from_slice(&self.epoch.to_be_bytes());
-        out[20..36].copy_from_slice(&self.realm);
+        out[20..36].copy_from_slice(self.realm.as_bytes());
         out[36..68].copy_from_slice(&self.old_node);
         out[68..100].copy_from_slice(&self.new_public);
         out[100..132].copy_from_slice(&self.nonce);
@@ -239,7 +238,10 @@ impl Request {
         let request = Self {
             network: bytes[6..12].try_into().expect("fixed request prefix"),
             epoch: u64::from_be_bytes(bytes[12..20].try_into().expect("fixed request prefix")),
-            realm: bytes[20..36].try_into().expect("fixed request prefix"),
+            realm: bee_core::management::RealmId::new(
+                bytes[20..36].try_into().expect("fixed request prefix"),
+            )
+            .ok_or(Error::Invalid("REJOIN_CONTEXT_MISMATCH"))?,
             old_node: bytes[36..68].try_into().expect("fixed request prefix"),
             new_public: bytes[68..100].try_into().expect("fixed request prefix"),
             nonce: bytes[100..132].try_into().expect("fixed request prefix"),
@@ -415,7 +417,7 @@ mod codec_tests {
             network: [1; 6],
             governance_public: root.public(),
             epoch: 1,
-            realm: [2; 16],
+            realm: [2; 16].try_into().unwrap(),
             old_node: [3; 32],
             authorities: vec![root.public()],
         })
