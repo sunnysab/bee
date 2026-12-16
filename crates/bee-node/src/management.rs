@@ -6,7 +6,7 @@ pub(crate) mod mode;
 #[cfg(target_os = "linux")]
 pub mod peering_grants;
 #[cfg(target_os = "linux")]
-pub(crate) mod routes;
+pub(crate) use bee_platform::routes;
 pub mod store;
 pub(crate) mod sync;
 #[cfg(all(test, target_os = "linux"))]

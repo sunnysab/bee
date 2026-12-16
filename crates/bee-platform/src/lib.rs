@@ -2,7 +2,11 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod fs;
 #[cfg(target_os = "linux")]
-pub mod host_policy;
+pub mod host;
+#[cfg(target_os = "linux")]
+pub mod platform;
+#[cfg(target_os = "linux")]
+pub mod routes;
 #[cfg(windows)]
 pub mod pipe;
 #[cfg(any(unix, windows))]

@@ -368,6 +368,7 @@ name = "bee-platform"
 version = "0.1.0"
 dependencies = [
  "bee-core",
+ "bee-interface",
  "bee-local-config",
  "libc",
  "netlink-sys",

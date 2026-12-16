@@ -158,7 +158,7 @@ pub mod network_config;
 #[cfg(test)]
 mod packet_acl_tests;
 #[cfg(target_os = "linux")]
-pub mod platform;
+pub use bee_platform::platform;
 use neighbor_transports::{NeighborTransports, RebindObservation};
 mod path_policy_runtime;
 pub mod peering;

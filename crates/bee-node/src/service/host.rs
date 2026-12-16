@@ -1,17 +1,13 @@
 //! 当前 network namespace 中的宿主 TUN 与路由执行。
 pub(crate) mod guard;
-mod nat;
-pub(crate) use bee_platform::host_policy as policy;
-pub(crate) mod resource;
+pub(crate) use bee_platform::host::{TIMEOUT, policy, resource};
 
 use crate::{management::routes::Routes, tun::Tun};
 use bee_core::Result;
 use std::{
     path::Path,
-    time::{Duration, Instant},
+    time::Instant,
 };
-
-pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) fn load(path: Option<&Path>) -> Result<policy::Config> {
     match path {

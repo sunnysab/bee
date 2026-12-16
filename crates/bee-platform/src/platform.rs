@@ -1,11 +1,12 @@
 //! Linux 成员运行时对设备、治理路由和外层套接字的适配。
+use crate::routes::{Desired, Routes};
+use crate::{AddressPlan, Applied, Capabilities, DeviceSpec, Platform, capabilities};
 use bee_core::Result;
-use bee_platform::{AddressPlan, Applied, Capabilities, DeviceSpec, Platform, capabilities};
 use std::{collections::BTreeSet, net::UdpSocket};
 
 /// Linux 平台实现：设备来自 `tun`，地址与路由走 `ip`，socket 初始化就是本机的 PMTU 配置。
 pub struct Linux {
-    routes: crate::management::routes::Routes,
+    routes: Routes,
     generation: u64,
 }
 
@@ -16,7 +17,7 @@ impl Linux {
     /// `generation` 是这台设备的代次，换过设备就必须换一个代次，否则旧确认会继续生效。
     pub fn new(pid: u32, inode: u64, interface: &str, generation: u64) -> Result<Self> {
         Ok(Self {
-            routes: crate::management::routes::Routes::new(pid, inode, interface)?,
+            routes: Routes::new(pid, inode, interface)?,
             generation,
         })
     }
@@ -34,7 +35,7 @@ impl Platform for Linux {
     }
 
     fn apply_routes(&mut self, plan: &AddressPlan) -> Result<Applied> {
-        let desired = crate::management::routes::Desired {
+        let desired = Desired {
             version: plan.version,
             addresses: plan.addresses.clone(),
             routes: plan.routes.clone(),
@@ -58,7 +59,7 @@ impl Platform for Linux {
     }
 
     fn prepare_socket(&self, socket: &UdpSocket) -> Result<()> {
-        Ok(bee_platform::udp::configure_pmtu(socket)?)
+        Ok(crate::udp::configure_pmtu(socket)?)
     }
 
     fn capabilities(&self) -> Capabilities {

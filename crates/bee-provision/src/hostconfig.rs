@@ -1,5 +1,5 @@
 //! 生成宿主成员进程读取的 root 所有 TUN 策略。
-use bee_platform::host_policy::{
+use bee_platform::host::policy::{
     self as policy, Coexist, DEFAULT_PREFIXES, DEFAULT_TUN_NAME, MAX_COEXIST,
 };
 use bee_core::{Error, Result};

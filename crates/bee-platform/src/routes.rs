@@ -31,22 +31,22 @@ const POLL: Duration = Duration::from_millis(1);
 /// The complete intended state of one version. Only these completed sets are ever applied, so a
 /// caller can never ask for "this route plus whatever was there before".
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Desired {
-    pub(crate) version: u64,
+pub struct Desired {
+    pub version: u64,
     /// Host addresses (`/32`, `/128`) on the owned link. An address is never a prefix.
-    pub(crate) addresses: BTreeSet<IpAddr>,
+    pub addresses: BTreeSet<IpAddr>,
     /// Prefixes steered into the owned link, from `/0` through a host route.
-    pub(crate) routes: BTreeSet<CidrPrefix>,
+    pub routes: BTreeSet<CidrPrefix>,
     /// Prefixes whose traffic this node masquerades towards the underlay.
     ///
     /// These are the node's *own* published prefixes, taken from local configuration. A remote
     /// advertisement's `masquerade` bit never reaches this set: whether this host performs NAT is
     /// decided here, by the administrator, and not by whoever advertised a route.
-    pub(crate) masquerade: BTreeSet<CidrPrefix>,
+    pub masquerade: BTreeSet<CidrPrefix>,
     /// Whether the kernel may forward between the overlay link and the underlay. Set only while
     /// this node publishes a prefix; a node that merely consumes someone else's subnet leaves it
     /// false and needs no forwarding, no NAT and no wider route.
-    pub(crate) forward: bool,
+    pub forward: bool,
 }
 
 impl Desired {
@@ -105,7 +105,7 @@ enum Context {
         inode: u64,
     },
     Host {
-        resource: Box<crate::service::host::resource::Resource>,
+        resource: Box<crate::host::resource::Resource>,
         deadline: Instant,
     },
 }
@@ -128,7 +128,7 @@ impl Pinned {
     }
 }
 
-pub(crate) struct Routes {
+pub struct Routes {
     context: Context,
     interface: String,
     version: Option<u64>,
@@ -144,7 +144,7 @@ pub(crate) struct Routes {
 
 impl Routes {
     /// `interface` must be the constant TUN name; `pid`/`inode` are re-verified per operation.
-    pub(crate) fn new(pid: u32, inode: u64, interface: &str) -> Result<Self> {
+    pub fn new(pid: u32, inode: u64, interface: &str) -> Result<Self> {
         check_interface(interface)?;
         Ok(Self {
             context: Context::Owned { pid, inode },
@@ -158,7 +158,7 @@ impl Routes {
         })
     }
 
-    pub(crate) fn host(resource: crate::service::host::resource::Resource) -> Self {
+    pub fn host(resource: crate::host::resource::Resource) -> Self {
         Self {
             interface: resource.interface().to_owned(),
             context: Context::Host {
@@ -175,7 +175,7 @@ impl Routes {
     }
 
     /// 内核版本只随最终安装内容变化，与逻辑视图版本分别确认。
-    pub(crate) fn assign_host_version(&self, desired: &mut Desired) -> Result<()> {
+    pub fn assign_host_version(&self, desired: &mut Desired) -> Result<()> {
         desired.version = match &self.accepted {
             Some((version, pinned)) if pinned.matches(desired) => *version,
             Some((version, _)) => version
@@ -187,7 +187,7 @@ impl Routes {
     }
 
     /// Host requests share one deadline, including validation and every kernel operation.
-    pub(crate) fn apply_host(
+    pub fn apply_host(
         &mut self,
         desired: &Desired,
         endpoints: &BTreeSet<IpAddr>,
@@ -220,7 +220,7 @@ impl Routes {
         self.apply(desired)
     }
 
-    pub(crate) fn fence_host(&mut self, deadline: Instant) -> Result<()> {
+    pub fn fence_host(&mut self, deadline: Instant) -> Result<()> {
         let Context::Host {
             resource,
             deadline: current,
@@ -233,24 +233,24 @@ impl Routes {
         self.fence()
     }
 
-    pub(crate) fn check_host_device(&self) -> Result<()> {
+    pub fn check_host_device(&self) -> Result<()> {
         match &self.context {
             Context::Host { resource, .. } => resource.check(),
             Context::Owned { .. } => Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED")),
         }
     }
 
-    pub(crate) fn close_host(&mut self) -> Result<()> {
+    pub fn close_host(&mut self) -> Result<()> {
         match &mut self.context {
             Context::Host { resource, .. } => resource.close(),
             Context::Owned { .. } => Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED")),
         }
     }
 
-    pub(crate) fn host_check(
+    pub fn host_check(
         &self,
         endpoints: &BTreeSet<IpAddr>,
-    ) -> Result<crate::service::host::resource::MaterializedCheck> {
+    ) -> Result<crate::host::resource::MaterializedCheck> {
         let Context::Host { resource, .. } = &self.context else {
             return Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"));
         };
@@ -258,7 +258,7 @@ impl Routes {
     }
 
     /// Version of the last fully applied state; a failed `apply` never advances it.
-    pub(crate) fn version(&self) -> Option<u64> {
+    pub fn version(&self) -> Option<u64> {
         self.version
     }
 
@@ -266,7 +266,7 @@ impl Routes {
     /// then install new addresses, then new routes, then the gateway state. Each successful `ip`
     /// call updates the completed set immediately, so a failed call leaves the state at what the
     /// kernel accepted and retrying the same version resumes instead of replaying.
-    pub(crate) fn apply(&mut self, desired: &Desired) -> Result<()> {
+    pub fn apply(&mut self, desired: &Desired) -> Result<()> {
         desired.validate()?;
         self.check_version(desired)?;
         if self.version == Some(desired.version)
@@ -311,7 +311,7 @@ impl Routes {
     /// Masquerade is withdrawn together with the routes it serves. Kernel forwarding is not
     /// turned back off: other local services may rely on it, and the decision not to restore a
     /// previous value is documented rather than silently applied.
-    pub(crate) fn fence(&mut self) -> Result<()> {
+    pub fn fence(&mut self) -> Result<()> {
         for prefix in self.routes.iter().copied().collect::<Vec<_>>() {
             self.route(false, prefix)?;
         }

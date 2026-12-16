@@ -21,6 +21,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(result, "{byte:02x}");
+    }
+    result
+}
+
 /// `IFNAMSIZ` including the NUL. A local value instead of a `libc` constant: this is a number,
 /// not a layout, and the repo already keeps ABI values like this local.
 const IF_NAME_MAX: usize = 16;
@@ -47,7 +56,7 @@ const FORWARD_V4: &str = "/proc/sys/net/ipv4/ip_forward";
 const FORWARD_V6: &str = "/proc/sys/net/ipv6/conf/all/forwarding";
 
 /// One exact local link and the policy that bounds what may be installed on it.
-pub(crate) struct Resource {
+pub struct Resource {
     name: String,
     index: u32,
     /// `(st_dev, st_ino)` of `/proc/thread-self/ns/net` at creation time.
@@ -120,7 +129,7 @@ struct Snapshot {
 }
 
 /// 与宿主资源的可变状态分离，供后台线程核对一次已安装的内容。
-pub(crate) struct MaterializedCheck {
+pub struct MaterializedCheck {
     index: u32,
     name: String,
     addresses: BTreeSet<IpAddr>,
@@ -130,8 +139,8 @@ pub(crate) struct MaterializedCheck {
 }
 
 impl MaterializedCheck {
-    #[cfg(test)]
-    pub(crate) fn test_empty() -> Self {
+    #[doc(hidden)]
+    pub fn test_empty() -> Self {
         Self {
             index: 0,
             name: "test".to_owned(),
@@ -142,8 +151,8 @@ impl MaterializedCheck {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_conflict() -> Self {
+    #[doc(hidden)]
+    pub fn test_conflict() -> Self {
         let address = IpAddr::from([192, 0, 2, 1]);
         let mut check = Self::test_empty();
         check.addresses.insert(address);
@@ -151,7 +160,7 @@ impl MaterializedCheck {
         check
     }
 
-    pub(crate) fn run(self, deadline: Instant) -> Result<bool> {
+    pub fn run(self, deadline: Instant) -> Result<bool> {
         let snapshot = Snapshot::read(deadline, Some((self.index, &self.name)))?;
         conflicts(
             &snapshot.foreign(self.index, &self.name)?,
@@ -333,7 +342,7 @@ fn installed_route(entry: &Value, interface: &str, ipv6: bool) -> Result<Option<
     Ok(Some(CidrPrefix::new(address, width)?))
 }
 
-pub(in crate::service) fn check_guest_binding(
+pub fn check_guest_binding(
     config: &Config,
     addresses: &BTreeSet<IpAddr>,
     routes: &BTreeSet<CidrPrefix>,
@@ -415,12 +424,12 @@ fn rules(config: &Config, family: &str) -> impl Iterator<Item = Rule> {
 }
 
 impl Resource {
-    pub(super) fn index(&self) -> u32 {
+    pub fn index(&self) -> u32 {
         self.index
     }
 
     /// 创建同一进程持有的 TUN；不创建其他 Bee 进程。
-    pub(super) fn create(
+    pub fn create(
         config: Config,
         mtu: usize,
         deadline: Instant,
@@ -431,7 +440,7 @@ impl Resource {
         let nft = pin_nft()?;
         let nat_marker = format!(
             "bee-nat-v1-{}",
-            crate::service::runtime::hex(&bee_core::random::<16>()?)
+            hex(&bee_core::random::<16>()?)
         );
         let name = config.tun_name.clone();
         // The namespace recorded below must be the one the device was created in, so a change
@@ -574,14 +583,14 @@ impl Resource {
     }
 
     /// The recorded interface name, which is also the only `dev` argument ever accepted.
-    pub(crate) fn interface(&self) -> &str {
+    pub fn interface(&self) -> &str {
         &self.name
     }
 
     /// Namespace, name and ifindex are still the recorded ones and the watcher saw no anomaly.
     /// Consumes queued link notifications only; it never forks a snapshot. Root uses it for idle
     /// supervision between requests.
-    pub(crate) fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         self.consume()?;
         self.identity()?;
         // A removal that raced with the identity check must be seen before the next kernel
@@ -591,7 +600,7 @@ impl Resource {
 
     /// Confirms the whole requested view against the independent host policy and the current host
     /// state. Only here are the accepted sets replaced.
-    pub(crate) fn validate(
+    pub fn validate(
         &self,
         addresses: &BTreeSet<IpAddr>,
         routes: &BTreeSet<CidrPrefix>,
@@ -622,7 +631,7 @@ impl Resource {
         Ok(())
     }
 
-    pub(crate) fn materialized_check(
+    pub fn materialized_check(
         &self,
         addresses: &BTreeSet<IpAddr>,
         routes: &BTreeSet<CidrPrefix>,
@@ -643,7 +652,7 @@ impl Resource {
     /// The argv shape, the device and the accepted view are re-checked first; an install also
     /// re-reads the host state and re-checks the whole accepted view against it. Nothing is looked
     /// up through `PATH`, no shell is involved, and the re-check shares the request's deadline.
-    pub(crate) fn run(&self, kind: &'static str, args: &[String], deadline: Instant) -> Result<()> {
+    pub fn run(&self, kind: &'static str, args: &[String], deadline: Instant) -> Result<()> {
         let install = {
             let state = self.lock();
             if state.dead {
@@ -699,7 +708,7 @@ impl Resource {
     /// Converges kernel forwarding and the one NAT table to the gateway half of one version.
     ///
     /// 先取得本实例专用的 NAT 表，再启用转发；退出时按归属清理。
-    pub(crate) fn sync_gateway(
+    pub fn sync_gateway(
         &self,
         forward: bool,
         masquerade: &BTreeSet<CidrPrefix>,
@@ -987,7 +996,7 @@ fn execute_ip(
 }
 
 impl Resource {
-    pub(crate) fn close(&mut self) -> Result<()> {
+    pub fn close(&mut self) -> Result<()> {
         if self.closed {
             return Ok(());
         }
@@ -1104,7 +1113,7 @@ fn tool_path(bin: &'static str, sbin: &'static str) -> &'static str {
     }
 }
 
-pub(in crate::service) fn ip_path() -> &'static str {
+pub fn ip_path() -> &'static str {
     tool_path("/usr/bin/ip", "/usr/sbin/ip")
 }
 
@@ -1728,7 +1737,7 @@ fn covers(prefix: (IpAddr, u8), address: IpAddr) -> bool {
     }
 }
 
-pub(crate) fn check_endpoints(
+pub fn check_endpoints(
     addresses: &BTreeSet<IpAddr>,
     routes: &BTreeSet<CidrPrefix>,
     masquerade: &BTreeSet<CidrPrefix>,
