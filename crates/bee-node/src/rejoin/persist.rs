@@ -151,7 +151,7 @@ impl super::Verified {
         checkpoint("management", &target)?;
         management::initialize_rejoin(&management, network, owner, verified.state.clone())?;
         checkpoint("service", &target)?;
-        crate::service::initialize_rejoin(
+        bee_local_config::service_store::initialize_rejoin(
             &target.join("service"),
             network,
             owner,

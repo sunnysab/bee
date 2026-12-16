@@ -6,7 +6,7 @@
 //! is created here: the request side is a `std` sync channel, the reply side a bounded
 //! Tokio channel the worker fills with `blocking_send`.
 use bee_core::RpcFailure;
-use super::store::{Row, Store};
+use bee_local_config::service_store::{Row, Store};
 use bee_local_config::journal::Journal;
 use bee_core::{Error, Result};
 use std::{

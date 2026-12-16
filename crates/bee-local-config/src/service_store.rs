@@ -3,8 +3,8 @@
 //! The store persists already accepted public signed objects plus restore hints
 //! (observed expiry / historical parent). Typed service handling must still restore members,
 //! Policy/Grant/Consent state and verify any current lease before authorizing.
+use crate::journal::Journal;
 use bee_core::RpcFailure;
-use crate::fs::slot_checksum;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     membership::{TICKET_LEN, Ticket},
@@ -16,11 +16,20 @@ use bee_core::{
 use bee_wire::control::{SERVICE_OBJECT_MAX, SERVICE_OBJECT_MIN};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{File, OpenOptions},
+    fs::{DirBuilder, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
+
+fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    hash.update(prefix);
+    hash.update(bytes);
+    hash.finalize().into()
+}
 
 const PREFIX: usize = 42;
 const CAPACITY: usize = 4096;
@@ -36,16 +45,39 @@ const FLAG_ROW_EXPIRED: u8 = 1;
 const FLAG_ROW_HISTORICAL: u8 = 2;
 const FLAG_SLOT_UNAVAILABLE: u8 = 1;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Row {
-    pub(crate) record: Record,
-    /// Must be `None` exactly for `GuestConsent`.
-    pub(crate) ticket: Option<Ticket>,
-    pub(crate) expired: bool,
-    pub(crate) historical: bool,
+pub const SERVICE_SEQUENCE: &str = "service.sequence";
+pub const SERVICE_STATE: &str = "service.state";
+
+/// A rejoined identity starts with an empty service history and a fresh sequence space.
+pub fn initialize_rejoin(
+    directory: &Path,
+    network: NetworkId,
+    owner: NodeId,
+    authorities: &[[u8; 32]],
+) -> Result<()> {
+    DirBuilder::new().mode(0o700).create(directory)?;
+    let _journal = Journal::open(&directory.join(SERVICE_SEQUENCE), network, owner)?;
+    let _store = Store::open(
+        &directory.join(SERVICE_STATE),
+        network,
+        owner,
+        authorities.to_vec(),
+        true,
+    )?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
 }
 
-pub(crate) struct Store {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub record: Record,
+    /// Must be `None` exactly for `GuestConsent`.
+    pub ticket: Option<Ticket>,
+    pub expired: bool,
+    pub historical: bool,
+}
+
+pub struct Store {
     file: File,
     prefix: [u8; PREFIX],
     network: NetworkId,
@@ -223,7 +255,7 @@ fn encode_slot(
 impl Store {
     /// The caller supplies an owned, trusted directory. `initialize` requires a new file;
     /// otherwise a missing file is `SERVICE_STATE_REQUIRED` and an existing one is loaded.
-    pub(crate) fn open(
+    pub fn open(
         path: &Path,
         network: NetworkId,
         owner: NodeId,
@@ -332,30 +364,31 @@ impl Store {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn fail_writes_for_test(&mut self, path: &Path) -> Result<()> {
+    #[cfg(feature = "test-harness")]
+    #[doc(hidden)]
+    pub fn fail_writes_for_test(&mut self, path: &Path) -> Result<()> {
         self.file = File::open(path)?;
         Ok(())
     }
 
-    pub(crate) fn ensure_healthy(&self) -> Result<()> {
+    pub fn ensure_healthy(&self) -> Result<()> {
         if self.poisoned {
             return Err(Error::Rpc(RpcFailure::ServiceStatePoisoned));
         }
         Ok(())
     }
 
-    pub(super) fn generation(&self) -> Result<u64> {
+    pub fn generation(&self) -> Result<u64> {
         self.ensure_healthy()?;
         Ok(self.generation)
     }
 
-    pub(crate) fn rows(&self) -> Result<&[Row]> {
+    pub fn rows(&self) -> Result<&[Row]> {
         self.ensure_healthy()?;
         Ok(&self.rows)
     }
 
-    pub(crate) fn unavailable(&self) -> Result<bool> {
+    pub fn unavailable(&self) -> Result<bool> {
         self.ensure_healthy()?;
         Ok(self.unavailable)
     }
@@ -451,7 +484,7 @@ impl Store {
 
     /// Validates the whole candidate first. Any write/sync failure poisons the store and
     /// never publishes the candidate or falls back to the previously active slot.
-    pub(crate) fn commit(&mut self, rows: &[Row], unavailable: bool) -> Result<()> {
+    pub fn commit(&mut self, rows: &[Row], unavailable: bool) -> Result<()> {
         self.ensure_healthy()?;
         if self.unavailable && !unavailable {
             return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE_STICKY"));

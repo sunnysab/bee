@@ -320,6 +320,7 @@ name = "bee-local-config"
 version = "0.1.0"
 dependencies = [
  "bee-core",
+ "bee-wire",
  "libc",
  "serde",
  "serde_json",

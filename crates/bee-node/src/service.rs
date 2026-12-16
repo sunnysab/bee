@@ -27,10 +27,10 @@ pub mod proxy;
 mod registry;
 mod run;
 pub mod runtime;
-mod store;
 pub mod tcp;
 mod transport;
 use crate::{Bucket, Node};
+use bee_local_config::service_store::{self as store, SERVICE_SEQUENCE, SERVICE_STATE};
 use bee_local_config::journal::Journal;
 use bee_core::{
     Error, NodeId, Result,
@@ -47,7 +47,7 @@ use bee_core::{
 };
 use std::{
     collections::VecDeque,
-    fs::{self, DirBuilder, File},
+    fs::{self, DirBuilder},
     ops::Range,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::Path,
@@ -75,8 +75,6 @@ pub const FEATURE: u64 = 1 << 16;
 const QUEUE: usize = 64;
 const EXPIRY_LOOKAHEAD_MS: u64 = 250;
 
-const SERVICE_SEQUENCE: &str = "service.sequence";
-const SERVICE_STATE: &str = "service.state";
 const GUEST_BUDGET: &str = "guest.budget";
 
 /// Read-only startup check: a restore must find both required files. It creates
@@ -111,25 +109,6 @@ pub(crate) fn check_state(path: &Path, initialize: bool) -> Result<()> {
     Ok(())
 }
 
-/// A rejoined identity starts with an empty service history and a fresh sequence space.
-pub(crate) fn initialize_rejoin(
-    directory: &Path,
-    network: bee_core::NetworkId,
-    owner: NodeId,
-    authorities: &[[u8; 32]],
-) -> Result<()> {
-    DirBuilder::new().mode(0o700).create(directory)?;
-    let _journal = Journal::open(&directory.join(SERVICE_SEQUENCE), network, owner)?;
-    let _store = store::Store::open(
-        &directory.join(SERVICE_STATE),
-        network,
-        owner,
-        authorities.to_vec(),
-        true,
-    )?;
-    File::open(directory)?.sync_all()?;
-    Ok(())
-}
 /// Read-only management limit over the legacy service plane; never serialized into the service store.
 #[derive(Clone)]
 pub(crate) struct Management {

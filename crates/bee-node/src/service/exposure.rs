@@ -2,6 +2,7 @@
 use bee_core::RpcFailure;
 use super::*;
 use bee_core::service::exposure::Lease;
+use bee_local_config::service_store as store;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 const MAX_IDS: usize = 16;

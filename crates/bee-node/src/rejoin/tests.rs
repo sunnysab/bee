@@ -316,7 +316,7 @@ fn initialize_old_at(f: &Fixture, identity: &Identity, wall: u64) -> Published {
         f.state(),
     )
     .unwrap();
-    crate::service::initialize_rejoin(
+    bee_local_config::service_store::initialize_rejoin(
         &target.join("service"),
         f.context.network,
         identity.id(),
