@@ -632,6 +632,7 @@ static ROOT: Command = group(
                 ),
             ],
         ),
+        leaf("version", "[--verbose] [--json]", "查看版本及构建信息"),
     ],
 );
 
@@ -726,7 +727,7 @@ pub(super) fn print(command: &Resolved<'_>) {
     }
     println!("\nOptions:\n  -h, --help       Show help for this command");
     if name.is_empty() {
-        println!("  --version        Show build version and source identity");
+        println!("  -V, --version    显示版本号");
     }
     #[cfg(target_os = "linux")]
     if command.domain == "admin"

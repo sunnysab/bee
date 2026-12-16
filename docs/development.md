@@ -6,6 +6,7 @@
 | [bee-core](../crates/bee-core) | 身份、握手、会话、逐跳认证、标签转发、治理和 IPAM 状态 |
 | [bee-path](../crates/bee-path) | 路径安装、租约与选择，不直接操作 socket |
 | [bee-node](../crates/bee-node) | Packet Owner、Tokio 执行域、传输、连通性与 Linux TUN |
+| [bee-provision](../crates/bee-provision) | 离线建网、签发、成员包验证与安装 |
 | [bee-cli](../crates/bee-cli) | 命令行、部署入口和构建版本信息 |
 
 ## 构建与检查
@@ -28,7 +29,7 @@ target/debug/bee tools scenario --json all
 
 `tools scenario` 使用 loopback，不创建 TUN 或路由；`tools fixture` 生成本机测试身份和票据。`network-fixture`、`native-udp-probe` 与 `single-path-baseline` examples 需要 `test-harness`，`dht-private-lab` 还需要 `connectivity-dht`，`device-joint` 则需要 `isolated-kernel-fixture`。[模糊测试](../fuzz/README.md)使用独立 workspace 的 `fuzzing` feature。
 
-`bee --version` 与场景 JSON 使用编译期的版本、编译器、提交号和已跟踪文件变更标记；运行时不调用 Git。构建无法识别仓库时提交及变更字段为空，不借用外层工作区身份；dirty 标记不是产物哈希。
+`bee --version` 输出产品名和版本号。`bee version --verbose` 还显示构建时的提交号、目标平台和编译器，加 `--json` 可供脚本读取。运行时不调用 Git。源码归档或构建环境无法取得提交号时，详细文本显示“未知”，JSON 的 `commit` 为 `null`。提交号仅标识构建时的 HEAD，不检查工作区是否有改动。
 
 ### 在 Linux 上交叉打包 ARM64 CLI
 

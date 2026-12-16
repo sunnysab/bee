@@ -619,7 +619,7 @@ fn gateway_checks(report: &mut Report, mapping: &Value, context: &str) {
 fn inspect(options: &Options) -> Report {
     let mut report = Report::new();
     if options.target.is_none() && selected(options, "version") {
-        report.add("version", Level::Ok, crate::version_line());
+        report.add("version", Level::Ok, super::version::SUMMARY);
     }
     if options.only.as_deref() == Some("version") {
         return report;

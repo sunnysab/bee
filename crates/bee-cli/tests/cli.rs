@@ -147,6 +147,7 @@ fn help_lists_only_immediate_commands() {
             &[][..],
             &[
                 "member", "guest", "network", "identity", "ticket", "peering", "admin", "tools",
+                "version",
             ][..],
         ),
         (
@@ -393,32 +394,26 @@ fn version_line_ignores_runtime_directory_and_environment() {
     let stdout = String::from_utf8(from_root.stdout).unwrap();
     let line = stdout.trim_end();
     assert_eq!(line.lines().count(), 1, "{line}");
-    let prefix = format!("bee {} (", env!("CARGO_PKG_VERSION"));
-    assert!(line.starts_with(&prefix), "{line}");
-    assert!(line.ends_with(')'), "{line}");
-    // 编译器标识在构建时写入，运行时不必再跑 `rustc --version`。
-    if let Some(rustc) = option_env!("MESH_RUSTC_VERSION") {
-        assert!(line.contains(rustc), "{line}");
-    }
+    assert_eq!(line, concat!("bee ", env!("CARGO_PKG_VERSION")));
 
-    // 二进制报告的标识应当就是 build.rs 写进本包的那一份；拿不到时跳过交叉核对。
-    let Some(commit) = option_env!("MESH_GIT_COMMIT") else {
-        return;
+    let detailed = |directory: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_bee"))
+            .args(["version", "--verbose", "--json"])
+            .current_dir(directory)
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert!(result.stderr.is_empty());
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
     };
-    if commit.is_empty() {
-        // 源码归档或无可识别 Git 来源：明确写出，不假装有提交号。
-        assert!(line.contains("no build-time git source"), "{line}");
-        assert!(!line.contains("(commit "), "{line}");
-    } else {
-        let short = &commit[..commit.len().min(12)];
-        assert!(line.contains(&format!("(commit {short}")), "{line}");
-        assert!(!line.contains("no build-time git source"), "{line}");
-        match option_env!("MESH_GIT_DIRTY") {
-            // dirty 快照只说明 tracked 文件是否改动，不列文件名或哈希。
-            Some("dirty") => assert!(line.contains(", dirty;"), "{line}"),
-            Some("clean") => assert!(!line.contains("dirty"), "{line}"),
-            Some("unknown") => assert!(line.contains(", dirty unknown;"), "{line}"),
-            other => panic!("unexpected dirty state {other:?}"),
-        }
+    let info = detailed(".");
+    assert_eq!(info, detailed("/"));
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    mod built {
+        include!(concat!(env!("OUT_DIR"), "/version.rs"));
     }
+    assert_eq!(info["rustc"], built::RUSTC);
+    assert_eq!(info["target"], built::TARGET);
+    assert_eq!(info.get("commit"), Some(&serde_json::json!(built::COMMIT)));
 }

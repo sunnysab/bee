@@ -20,6 +20,7 @@ mod peering;
 mod provision;
 #[cfg(any(target_os = "linux", feature = "test-harness"))]
 mod tools;
+mod version;
 
 fn bad_arguments() -> ExitCode {
     ExitCode::from(2)
@@ -28,9 +29,10 @@ fn bad_arguments() -> ExitCode {
 pub(crate) const MEMBER_SOCKET: &str = "/run/bee/home/member.sock";
 
 pub(crate) fn run(args: &[String]) -> ExitCode {
-    if matches!(args, [version] if version == "--version") {
-        println!("{}", crate::version_line());
-        return ExitCode::SUCCESS;
+    if matches!(args, [version] if version == "--version" || version == "-V")
+        || args.first().is_some_and(|cmd| cmd == "version")
+    {
+        return version::run(args);
     }
 
     #[cfg(target_os = "linux")]

@@ -1,6 +1,6 @@
 use super::bad_arguments;
 #[cfg(feature = "test-harness")]
-use crate::{build_commit, build_dirty};
+use super::version;
 #[cfg(feature = "test-harness")]
 use bee_node::experiment::{SCENARIOS, run, run_structured};
 #[cfg(feature = "test-harness")]
@@ -114,10 +114,8 @@ fn run_scenarios(name: &str, structured: bool) -> std::process::ExitCode {
         "timestamp_utc": timestamp.as_secs(),
         "timestamp_format": "unix_seconds_utc",
         "version": env!("CARGO_PKG_VERSION"),
-        "commit": build_commit(),
-        // 与 `--version` 共用构建期快照，运行时不再调用 git。
-        "source_dirty": build_dirty(),
-        "rustc_version": env!("MESH_RUSTC_VERSION"),
+        "commit": version::COMMIT,
+        "rustc_version": version::RUSTC,
         "os_kernel": command_output("uname", &["-sr"]),
     });
     let mut passed = true;
