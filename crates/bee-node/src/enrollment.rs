@@ -30,31 +30,6 @@ pub struct Config {
     pub management: crate::management::Config,
 }
 
-/// 在尚未发布的成员状态目录中建立序号与授权文件；常驻入口只恢复已有文件。
-#[cfg(windows)]
-pub fn initialize_join(
-    config: &crate::management::Config,
-    sequence: &Path,
-    identity: &Identity,
-    ticket: Ticket,
-    wall: u64,
-) -> Result<()> {
-    let network = ticket.claims.network;
-    ticket.verify(network, &[config.governance_public], wall)?;
-    if ticket.claims.revoked || ticket.claims.subject != identity.public() {
-        return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
-    }
-    let owner = identity.id();
-    let journal = Journal::open_member(sequence, network, owner, true, config)?;
-    if !journal.was_created() {
-        return Err(Error::Invalid("STATE_PAIR_MISMATCH"));
-    }
-    let mut authorization_path = sequence.as_os_str().to_owned();
-    authorization_path.push(".auth");
-    authorization::Store::open(Path::new(&authorization_path), network, owner, true, true)?
-        .remember(ticket, true, true, false)
-}
-
 /// 创建许可与一个可选的只读启动检查，两者总是一起决定同一个成员入口。
 pub(crate) struct Startup {
     /// `true` 允许在缺失时新建序号日志和授权 floor；恢复入口传 `false`。

@@ -1,10 +1,13 @@
 //! Windows 通过受保护的目录句柄发布配置，运行时使用命名管道。
 use super::{JoinOptions, Materials, MemberInstallation, VerifiedPackage};
 use crate::device::wall;
-use bee_core::{Error, Result, UncertainOperation, encoding::hex, identity::Identity};
+use bee_core::{
+    Error, Result, UncertainOperation, encoding::hex, identity::Identity, membership::Ticket,
+};
 use bee_local_config::ProtectedDir;
+use bee_local_config::authorization;
+use bee_local_config::journal::Journal;
 use bee_local_config::management_store as management;
-use bee_node::enrollment;
 use std::{
     io::Write,
     net::SocketAddr,
@@ -97,7 +100,7 @@ pub(super) fn publish(
         let mut file = state_dir.create_file(ticket_path.file_name().expect("fixed filename"))?;
         file.write_all(&ticket)?;
         file.sync_all()?;
-        enrollment::initialize_join(
+        initialize_join(
             &governance,
             &state_path.join("member.sequence"),
             device,
@@ -133,4 +136,28 @@ pub(super) fn publish(
         });
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn initialize_join(
+    config: &management::Config,
+    sequence: &Path,
+    identity: &Identity,
+    ticket: Ticket,
+    wall: u64,
+) -> Result<()> {
+    let network = ticket.claims.network;
+    ticket.verify(network, &[config.governance_public], wall)?;
+    if ticket.claims.revoked || ticket.claims.subject != identity.public() {
+        return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
+    }
+    let owner = identity.id();
+    let journal = Journal::open_member(sequence, network, owner, true, config)?;
+    if !journal.was_created() {
+        return Err(Error::Invalid("STATE_PAIR_MISMATCH"));
+    }
+    let mut authorization_path = sequence.as_os_str().to_owned();
+    authorization_path.push(".auth");
+    authorization::Store::open(Path::new(&authorization_path), network, owner, true, true)?
+        .remember(ticket, true, true, false)
 }
