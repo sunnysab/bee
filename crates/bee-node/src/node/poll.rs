@@ -583,6 +583,7 @@ impl Node {
         }
         self.stats.dropped = self.stats.dropped.saturating_add(count);
         let reason = match error {
+            Error::OutcomeUnknown { operation, .. } => operation.code(),
             Error::Identifier(error) => error.code(),
             Error::Invalid(reason) => reason,
             Error::Wire(_) => "BAD_DATA",

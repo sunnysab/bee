@@ -209,9 +209,7 @@ fn failure(id: Value, failure: Error) -> Value {
             | "PERMISSION_DENIED"
             | "SIGNER_UNAVAILABLE"
             | "INTERNAL"
-            | "REQUEST_TOO_LARGE"
-            | "RESULT_UNKNOWN"
-            | "REJOIN_PUBLISH_UNCERTAIN"),
+            | "REQUEST_TOO_LARGE"),
         ) => code,
         Error::Invalid(
             "MANAGEMENT_NOT_ENABLED"
@@ -347,6 +345,11 @@ fn failure(id: Value, failure: Error) -> Value {
             | "DISCOVERY_POLICY_DENIED"
             | "PORT_MAPPING_POLICY_DENIED",
         ) => "PERMISSION_DENIED",
+        Error::OutcomeUnknown {
+            operation: bee_core::UncertainOperation::RejoinPublish,
+            ..
+        } => "REJOIN_PUBLISH_UNCERTAIN",
+        Error::OutcomeUnknown { .. } => "RESULT_UNKNOWN",
         Error::Identifier(reason) => return error(id, "INVALID_ARGUMENT", reason.code()),
         Error::Invalid(_) => "INVALID_ARGUMENT",
         _ => "INTERNAL",
@@ -481,7 +484,7 @@ fn audit_reason(code: &str) -> audit::Reason {
         "MANAGEMENT_UNAVAILABLE" => Reason::ManagementUnavailable,
         "MISSING_DEPENDENCY" => Reason::MissingDependency,
         "STALE_VERSION" => Reason::StaleVersion,
-        "RESULT_UNKNOWN" => Reason::ResultUnknown,
+        "RESULT_UNKNOWN" | "REJOIN_PUBLISH_UNCERTAIN" => Reason::ResultUnknown,
         "UNSUPPORTED" => Reason::Unsupported,
         _ => Reason::Internal,
     }
@@ -1807,13 +1810,8 @@ impl Dispatcher {
         key: String,
         wall: u64,
     ) {
-        if matches!(
-            &executed,
-            Err(Error::Invalid(
-                "RESULT_UNKNOWN" | "REJOIN_PUBLISH_UNCERTAIN"
-            ))
-        ) {
-            let response = failure(id.clone(), executed.expect_err("uncertain operation"));
+        if let Err(error @ Error::OutcomeUnknown { .. }) = executed {
+            let response = failure(id.clone(), error);
             let journal = self.journal.take().expect("keyed request has journal");
             self.persist_unknown(journal, trail, reply, id, response, wall);
             return;
@@ -2035,7 +2033,7 @@ impl Dispatcher {
                             Ok(value)
                         })
                     }
-                    Err(_) => Err(Error::Invalid("RESULT_UNKNOWN")),
+                    Err(error) => Err(bee_core::UncertainOperation::Management.caused_by(error)),
                 };
                 let trail = self.trail(method, principal, attempt);
                 self.finish_execution(trail, executed, reply, id, key, context.wall);

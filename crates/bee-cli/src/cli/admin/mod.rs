@@ -34,7 +34,8 @@ impl From<&str> for CliError {
 }
 impl From<bee::ClientError> for CliError {
     fn from(error: bee::ClientError) -> Self {
-        Self(error.to_string(), super::endpoint::error_code(&error))
+        let (message, code) = super::endpoint::client_failure(error);
+        Self(message, code)
     }
 }
 impl From<bee_core::Error> for CliError {

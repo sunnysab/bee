@@ -53,8 +53,40 @@ fn sync_directory(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// 结果无法确认的操作。调用方应先查询已有状态，不能当作明确拒绝重放。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UncertainOperation {
+    Control,
+    Management,
+    RejoinPublish,
+}
+
+impl UncertainOperation {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Control => "CONTROL_RESULT_UNKNOWN",
+            Self::Management => "RESULT_UNKNOWN",
+            Self::RejoinPublish => "REJOIN_PUBLISH_UNCERTAIN",
+        }
+    }
+
+    pub fn caused_by(self, source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
+        Error::OutcomeUnknown {
+            operation: self,
+            source: source.into(),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// 对外仅显示稳定错误码。底层原因可能含有路径或响应字段。
+    #[error("{}", operation.code())]
+    OutcomeUnknown {
+        operation: UncertainOperation,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     #[error(transparent)]
     Identifier(#[from] management::IdentifierError),
     #[error("{0}")]

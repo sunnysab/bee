@@ -1,5 +1,5 @@
 //! Bee 应用接口。离线入网只安装本机材料，运行成员和连接本地管理入口是独立操作。
-pub use bee_core::{Error, NetworkId, NodeId};
+pub use bee_core::{Error, NetworkId, NodeId, UncertainOperation};
 
 #[cfg(any(target_os = "linux", windows))]
 mod client;

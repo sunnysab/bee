@@ -231,6 +231,7 @@ fn handshake_state(established: bool, handshaking: bool) -> &'static str {
 
 fn rejection_code(error: &Error) -> &'static str {
     match error {
+        Error::OutcomeUnknown { operation, .. } => operation.code(),
         Error::Identifier(error) => error.code(),
         Error::Invalid(code) => code,
         Error::Wire(_) | Error::Control(_) => "BAD_PEERING_FRAME",

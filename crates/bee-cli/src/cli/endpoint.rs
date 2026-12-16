@@ -55,13 +55,23 @@ pub(super) struct Connection {
     pub json: bool,
 }
 
-pub(super) fn error_code(error: &bee::ClientError) -> u8 {
-    match error {
+pub(super) fn client_failure(error: bee::ClientError) -> (String, u8) {
+    let code = match &error {
         bee::ClientError::InvalidKey | bee::ClientError::TooLarge => 2,
         bee::ClientError::Rejected { .. } => 3,
         bee::ClientError::Unknown { .. } | bee::ClientError::WriteUnknown { .. } => 4,
         bee::ClientError::Transport(_) | bee::ClientError::InvalidResponse => 1,
-    }
+    };
+    let message = match error.uncertain_operation() {
+        Some(bee::UncertainOperation::RejoinPublish) => {
+            format!("{error}  身份文件可能已发布。请按原绝对路径核对现有状态，不要重新初始化。")
+        }
+        Some(_) if matches!(error, bee::ClientError::WriteUnknown { .. }) => {
+            format!("{error}  写入可能已生效，请先查询当前状态，不要更换幂等键重试。")
+        }
+        _ => error.to_string(),
+    };
+    (message, code)
 }
 
 impl Connection {
@@ -72,9 +82,7 @@ impl Connection {
             .map_err(|message| (message, 1))?;
         let client = bee::Client::new(socket);
         match self.admin_key {
-            Some(file) => client
-                .with_admin(&file)
-                .map_err(|error| (error.to_string(), error_code(&error))),
+            Some(file) => client.with_admin(&file).map_err(client_failure),
             None => Ok(client),
         }
     }
@@ -84,7 +92,7 @@ impl Connection {
         let result = self.connect().and_then(|client| {
             client
                 .call(method, serde_json::json!({}))
-                .map_err(|error| (error.to_string(), error_code(&error)))
+                .map_err(client_failure)
         });
         match result {
             Ok(value) => match super::output::write(&value, json) {
@@ -117,7 +125,7 @@ pub(super) fn control(socket: &std::path::Path, command: &str, json: bool) -> Ex
         }
         Err(error) => {
             eprintln!("CONTROL_FAILED: {error}");
-            if matches!(error, bee_core::Error::Invalid("CONTROL_RESULT_UNKNOWN")) {
+            if matches!(error, bee_core::Error::OutcomeUnknown { .. }) {
                 ExitCode::from(4)
             } else {
                 ExitCode::FAILURE

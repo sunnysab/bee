@@ -96,7 +96,7 @@ pub(super) fn admit(params: Value, node: &mut Node, wall: u64, now: u64) -> Resu
             .as_ref()
             .is_some_and(|e| e.authorization.ensure_healthy().is_err())
         {
-            return Err(Error::Invalid("RESULT_UNKNOWN"));
+            return Err(bee_core::UncertainOperation::Management.caused_by(err));
         }
         return Err(err);
     }
@@ -224,7 +224,7 @@ impl Authority {
         let encoded = ticket.encode()?;
         if let Err(error) = self.ledger.remember(ticket, false, false, false) {
             if self.ledger.ensure_healthy().is_err() {
-                return Err(Error::Invalid("RESULT_UNKNOWN"));
+                return Err(bee_core::UncertainOperation::Management.caused_by(error));
             }
             return Err(error);
         }

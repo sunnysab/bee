@@ -78,8 +78,7 @@ fn strings(value: &Value, key: &str) -> Vec<String> {
 
 /// 一条查询的失败：本地连接失败，或 owner 明确拒绝并给出了原因。
 struct Failure {
-    /// 本命令的稳定错误码，调用方据此决定退出码。
-    code: &'static str,
+    error: Error,
     /// owner 在 `command_error` 里给出的稳定原因；连接失败时没有。
     reason: Option<String>,
 }
@@ -89,7 +88,7 @@ impl Failure {
     fn into_reason(self) -> String {
         match self.reason {
             Some(reason) => reason,
-            None => self.code.to_string(),
+            None => self.error.to_string(),
         }
     }
 }
@@ -104,15 +103,15 @@ fn query(
     let command = json!({"op": op}).to_string();
     let value = bee_node::control(socket, &command).map_err(|error| Failure {
         // 提交后没拿到结果既不是连不上也不是被拒，原样上报，调用方才能给出"结果未知"。
-        code: match error {
-            Error::Invalid("CONTROL_RESULT_UNKNOWN") => "CONTROL_RESULT_UNKNOWN",
-            _ => failed,
+        error: match error {
+            Error::OutcomeUnknown { .. } => error,
+            _ => invalid(failed),
         },
         reason: None,
     })?;
     if value.get("event").and_then(Value::as_str) == Some("command_error") {
         return Err(Failure {
-            code: rejected,
+            error: invalid(rejected),
             reason: value
                 .get("reason")
                 .and_then(Value::as_str)
@@ -994,7 +993,7 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
         "SHOW_CONTROL_FAILED",
         "SHOW_CONTROL_REJECTED",
     )
-    .map_err(|failure| invalid(failure.code))?;
+    .map_err(|failure| failure.error)?;
     let view = StatusView::parse(&status, BAD)?;
     // 相对过期时间只能用 daemon 自己的单调时钟；有路径时才多查一次。
     let monotonic = if view.paths.is_empty() {
@@ -1314,7 +1313,7 @@ pub fn stats(socket: &Path, json: bool, out: &mut impl Write) -> Result<()> {
         "STATS_CONTROL_FAILED",
         "STATS_CONTROL_REJECTED",
     )
-    .map_err(|failure| invalid(failure.code))?;
+    .map_err(|failure| failure.error)?;
     let view = StatusView::parse(&status, BAD)?;
     match query(
         socket,

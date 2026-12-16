@@ -176,12 +176,9 @@ impl super::Verified {
         let identity_file = target.join("identity");
         checkpoint("publish", &target)?;
         publish_noreplace(&pending.0, &identity_file)?;
-        if checkpoint("published_sync", &target)
+        checkpoint("published_sync", &target)
             .and_then(|()| directory.sync_all().map_err(Error::from))
-            .is_err()
-        {
-            return Err(Error::Invalid("REJOIN_PUBLISH_UNCERTAIN"));
-        }
+            .map_err(|error| bee_core::UncertainOperation::RejoinPublish.caused_by(error))?;
         management.initialize = false;
         Ok(Published {
             identity_file,

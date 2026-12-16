@@ -819,7 +819,10 @@ fn publish_with_failed_final_sync(session: Session, bundle: &[u8], target: &Path
             }
             Ok(())
         }),
-        Err(Error::Invalid("REJOIN_PUBLISH_UNCERTAIN"))
+        Err(Error::OutcomeUnknown {
+            operation: bee_core::UncertainOperation::RejoinPublish,
+            ..
+        })
     ));
 }
 
@@ -1335,7 +1338,10 @@ fn every_persistence_cutoff_prevents_startup_and_disallows_directory_reuse() {
         if stage == "published_sync" {
             assert!(matches!(
                 result,
-                Err(Error::Invalid("REJOIN_PUBLISH_UNCERTAIN"))
+                Err(Error::OutcomeUnknown {
+                    operation: bee_core::UncertainOperation::RejoinPublish,
+                    ..
+                })
             ));
             assert!(crate::identity::load(&target.join("identity")).is_ok());
         } else {

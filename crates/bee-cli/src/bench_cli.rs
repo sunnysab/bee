@@ -30,24 +30,21 @@ const SCHEMA: &str = "bee.bench.v1";
 /// 与 `path_metrics_transport_order` 一致的顺序，也是唯一接受的通道名。
 const TRANSPORTS: [&str; 4] = ["udp4", "udp6", "tcp4", "tcp6"];
 
-/// 本命令的失败：本地参数或连接失败，或 owner 明确拒绝并给出了原因。
-pub struct Failure {
-    code: &'static str,
-    /// owner 在 `command_error` 里给出的稳定原因；本地失败时没有。
-    reason: Option<String>,
+pub enum Failure {
+    Control(Error),
+    Rejected(Option<String>),
+    Incomplete(String),
+    Output(std::io::Error),
+    StatusTimeout,
+    BadStatus,
 }
 
 impl Failure {
-    fn new(code: &'static str) -> Self {
-        Self { code, reason: None }
-    }
-
-    /// 调用方据此决定退出码：3 拒绝，4 结果未知，5 结果不完整，其余本地失败。
     pub fn exit_code(&self) -> u8 {
-        match self.code {
-            "BENCH_CONTROL_REJECTED" => 3,
-            "CONTROL_RESULT_UNKNOWN" => 4,
-            "BENCH_INCOMPLETE" => 5,
+        match self {
+            Self::Rejected(_) => 3,
+            Self::Control(Error::OutcomeUnknown { .. }) => 4,
+            Self::Incomplete(_) => 5,
             _ => 1,
         }
     }
@@ -55,9 +52,15 @@ impl Failure {
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.reason {
-            Some(reason) => write!(f, "{}: {reason}", self.code),
-            None => f.write_str(self.code),
+        match self {
+            Self::Control(error @ Error::OutcomeUnknown { .. }) => write!(f, "{error}"),
+            Self::Control(_) => f.write_str("BENCH_CONTROL_FAILED"),
+            Self::Rejected(None) => f.write_str("BENCH_CONTROL_REJECTED"),
+            Self::Rejected(Some(reason)) => write!(f, "BENCH_CONTROL_REJECTED: {reason}"),
+            Self::Incomplete(reason) => write!(f, "BENCH_INCOMPLETE: {reason}"),
+            Self::Output(error) => write!(f, "BENCH_OUTPUT_FAILED: {error}"),
+            Self::StatusTimeout => f.write_str("BENCH_STATUS_TIMEOUT"),
+            Self::BadStatus => f.write_str("BENCH_BAD_STATUS"),
         }
     }
 }
@@ -112,13 +115,10 @@ fn measure(args: &Measurement) -> Result<(), Failure> {
     } else {
         write_text(args, &report, &mut out)
     };
-    written.map_err(|_| Failure::new("BENCH_OUTPUT_FAILED"))?;
+    written.map_err(Failure::Output)?;
     // 完整结果已经交付；失败通道或缺失样本只影响退出码，不改成另一份报告。
     match shortfall(&report, args.channel.as_deref()) {
-        Some(reason) => Err(Failure {
-            code: "BENCH_INCOMPLETE",
-            reason: Some(reason),
-        }),
+        Some(reason) => Err(Failure::Incomplete(reason)),
         None => Ok(()),
     }
 }
@@ -234,22 +234,14 @@ fn start(args: &Measurement) -> Result<Started, Failure> {
 
 /// 发一条本地命令。明确拒绝与结果未知分开报告，调用方据此决定退出码，不重放。
 fn control(socket: &Path, command: &Value) -> Result<Value, Failure> {
-    let outcome = bee_node::control(socket, &command.to_string());
-    let value = outcome.map_err(|error| {
-        let code = match error {
-            Error::Invalid("CONTROL_RESULT_UNKNOWN") => "CONTROL_RESULT_UNKNOWN",
-            _ => "BENCH_CONTROL_FAILED",
-        };
-        Failure::new(code)
-    })?;
+    let value = bee_node::control(socket, &command.to_string()).map_err(Failure::Control)?;
     if value.get("event").and_then(Value::as_str) == Some("command_error") {
-        return Err(Failure {
-            code: "BENCH_CONTROL_REJECTED",
-            reason: value
+        return Err(Failure::Rejected(
+            value
                 .get("reason")
                 .and_then(Value::as_str)
-                .map(str::to_string),
-        });
+                .map(str::to_owned),
+        ));
     }
     Ok(value)
 }
@@ -265,7 +257,7 @@ fn wait(args: &Measurement, started: &Started) -> Result<Report, Failure> {
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(Failure::new("BENCH_STATUS_TIMEOUT"));
+            return Err(Failure::StatusTimeout);
         }
         thread::sleep(left.min(POLL_INTERVAL));
     }
@@ -480,7 +472,7 @@ impl Reply {
 }
 
 fn bad() -> Failure {
-    Failure::new("BENCH_BAD_STATUS")
+    Failure::BadStatus
 }
 
 /// 可选的对象：缺键与 null 都表示这次没有这一项；其它形态由各自的解析拒绝。

@@ -3,6 +3,7 @@ use crate::{
     Error, Result,
     management_rpc::{self, Hex},
 };
+use bee_core::UncertainOperation::Control;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -103,6 +104,10 @@ pub enum Subscription {
     },
     /// 上一帧已写完，等下一帧。`epoch`、`seq` 只取自该连接已收到的 owner 响应。
     Next { number: u64, epoch: u64, seq: u64 },
+}
+
+fn result_timeout(elapsed: tokio::time::error::Elapsed) -> Error {
+    Control.caused_by(elapsed)
 }
 
 fn invalid(reason: &'static str) -> Error {
@@ -685,7 +690,7 @@ async fn serve_connection(
                 ),
             )
             .await
-            .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?;
+            .map_err(result_timeout)?;
         };
         drop(slot);
         // 每次订阅分配一个新的内部编号：客户端自选的请求 `id` 可能重复，不能当作位置。
@@ -721,7 +726,7 @@ async fn serve_connection(
                     ),
                 )
                 .await
-                .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?;
+                .map_err(result_timeout)?;
             }
         }
     } else {
@@ -746,18 +751,16 @@ async fn serve_connection(
             }))
             .await
             .map_err(|_| invalid("CONTROL_STOPPING"))?;
-        let value = response
-            .await
-            .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?;
+        let value = response.await.map_err(|error| Control.caused_by(error))?;
         write_response(&stream, value).await
     })
     .await
-    .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?
+    .map_err(result_timeout)?
 }
 
 async fn write_response(stream: &impl Stream, value: Value) -> Result<()> {
     let mut bytes = ResponseBuffer(Vec::new());
-    serde_json::to_writer(&mut bytes, &value).map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?;
+    serde_json::to_writer(&mut bytes, &value).map_err(|error| Control.caused_by(error))?;
     bytes.0.push(b'\n');
     write_all(stream, &bytes.0).await?;
     Ok(())
@@ -768,7 +771,7 @@ async fn write_frame(stream: &impl Stream, value: &Value, deadline: Instant) -> 
     let at = (Instant::now() + DEADLINE).min(deadline);
     timeout_at(at, write_response(stream, value.clone()))
         .await
-        .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?
+        .map_err(result_timeout)?
 }
 
 /// 提交一条内部订阅动作并等 owner 回复。
@@ -999,8 +1002,7 @@ async fn client_exchange(
         command.as_bytes().to_vec()
     };
     request.push(b'\n');
-    // Even a failed write can have delivered the final bytes to the kernel. Conservatively
-    // report unknown after starting submission rather than inviting an unsafe retry.
+    // 写入报错时内核仍可能已收到完整请求。开始提交后，不能仅凭连接错误决定重试。
     let deadline = if wait {
         Instant::now() + WAIT_DEADLINE
     } else {
@@ -1010,11 +1012,11 @@ async fn client_exchange(
         write_all(&stream, &request).await?;
         let response = read_line(&stream, MAX_OUTPUT).await?;
         serde_json::from_slice(&response)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CONTROL_BAD_RESPONSE"))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     })
     .await
-    .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))?
-    .map_err(|_| invalid("CONTROL_RESULT_UNKNOWN"))
+    .map_err(result_timeout)?
+    .map_err(|error| Control.caused_by(error))
 }
 
 #[cfg(all(test, unix))]
@@ -1249,7 +1251,10 @@ mod tests {
             drop(request.reply);
             assert!(matches!(
                 waiting.await.unwrap(),
-                Err(Error::Invalid("CONTROL_RESULT_UNKNOWN"))
+                Err(Error::OutcomeUnknown {
+                    operation: Control,
+                    ..
+                })
             ));
             std::fs::remove_file(&path).unwrap();
             std::fs::write(&path, b"replacement").unwrap();
@@ -1292,7 +1297,10 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 waiting.await.unwrap(),
-                Err(Error::Invalid("CONTROL_RESULT_UNKNOWN"))
+                Err(Error::OutcomeUnknown {
+                    operation: Control,
+                    ..
+                })
             ));
             server.close().await.unwrap();
         });

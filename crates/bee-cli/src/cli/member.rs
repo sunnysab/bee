@@ -275,7 +275,7 @@ fn show_stats(socket: &std::path::Path, stats: bool, json: bool) -> ExitCode {
             eprintln!("{prefix}: {error}");
             ExitCode::from(match error {
                 Error::Invalid("SHOW_CONTROL_REJECTED" | "STATS_CONTROL_REJECTED") => 3,
-                Error::Invalid("CONTROL_RESULT_UNKNOWN") => 4,
+                Error::OutcomeUnknown { .. } => 4,
                 Error::Invalid("STATS_STATISTICS_UNAVAILABLE") => 5,
                 _ => 1,
             })

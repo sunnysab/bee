@@ -1,5 +1,5 @@
 //! 每次请求只提交一次。连接断开或结果未知时，由调用方决定如何查询结果。
-use bee_core::{Error, NetworkId, NodeId, identity::Identity};
+use bee_core::{Error, NetworkId, NodeId, UncertainOperation, identity::Identity};
 use bee_node::management_rpc::{Hex, hex};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,15 +20,34 @@ pub enum ClientError {
     InvalidResponse,
     #[error("MANAGEMENT_REJECTED: {code} {message}")]
     Rejected { code: String, message: String },
-    #[error("MANAGEMENT_RESULT_UNKNOWN: {message}")]
-    Unknown { message: String },
-    #[error("MANAGEMENT_RESULT_UNKNOWN: method={method}, key={key:?}")]
+    #[error("MANAGEMENT_RESULT_UNKNOWN: {}", operation.code())]
+    Unknown {
+        operation: UncertainOperation,
+        #[source]
+        source: Option<Error>,
+    },
+    #[error("MANAGEMENT_RESULT_UNKNOWN: method={method}, key={key:?}, cause={source}")]
     WriteUnknown {
         method: String,
         key: String,
         #[source]
         source: Box<ClientError>,
     },
+}
+
+impl ClientError {
+    /// 写入已发出但响应无效时，同样无法确认是否执行。
+    pub fn uncertain_operation(&self) -> Option<UncertainOperation> {
+        match self {
+            Self::Unknown { operation, .. } => Some(*operation),
+            Self::WriteUnknown { source, .. } => Some(
+                source
+                    .uncertain_operation()
+                    .unwrap_or(UncertainOperation::Management),
+            ),
+            _ => None,
+        }
+    }
 }
 
 /// 各平台共有的节点状态。缺少业务地址时返回 None。
@@ -150,8 +169,9 @@ impl Client {
             None => bee_node::control(&self.socket, &request),
         }
         .map_err(|error| match error {
-            Error::Invalid("CONTROL_RESULT_UNKNOWN") => ClientError::Unknown {
-                message: error.to_string(),
+            Error::OutcomeUnknown { operation, .. } => ClientError::Unknown {
+                operation,
+                source: Some(error),
             },
             other => ClientError::Transport(other),
         })?;
@@ -172,15 +192,20 @@ impl Client {
             (Some(result @ Value::Object(_)), None) => Ok(result),
             (None, Some(error)) => {
                 let code = error["code"].as_str().ok_or(ClientError::InvalidResponse)?;
-                let message = error["message"].as_str().unwrap_or_default().to_owned();
-                if code == "RESULT_UNKNOWN" {
-                    Err(ClientError::Unknown { message })
-                } else {
-                    Err(ClientError::Rejected {
-                        code: code.to_owned(),
-                        message,
-                    })
-                }
+                let operation = match code {
+                    "RESULT_UNKNOWN" => UncertainOperation::Management,
+                    "REJOIN_PUBLISH_UNCERTAIN" => UncertainOperation::RejoinPublish,
+                    _ => {
+                        return Err(ClientError::Rejected {
+                            code: code.to_owned(),
+                            message: error["message"].as_str().unwrap_or_default().to_owned(),
+                        });
+                    }
+                };
+                Err(ClientError::Unknown {
+                    operation,
+                    source: None,
+                })
             }
             _ => Err(ClientError::InvalidResponse),
         }

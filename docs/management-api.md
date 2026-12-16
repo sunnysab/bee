@@ -334,6 +334,8 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 
 每个写操作供调用方生成 16–128 个可打印 ASCII 字符作为 key。同网络、主体和方法的同 key 相同参数只回读已确认结果，不再执行；参数差异返回 `IDEMPOTENCY_CONFLICT`。受保护的 `state_dir/management-requests/records.json` 先同步 intent，再执行，已知 outcome 同步后回执。断开不取消已受理操作；重启不会重放未终结 intent，返回 `RESULT_UNKNOWN`。回读重新认证授权。日志最多 4096 项、10 MiB，终态保留 24 小时，未终结不逐出；同时间只处理一项带 key 的写。容量、暂态与可否复用 key 按 `retryable` 和可观察结果判定。结果未知时先核实资源、声明或监听，不能换 key 盲重试。
 
+重新入网时，若身份文件已发布但目录同步未确认，服务返回 `REJOIN_PUBLISH_UNCERTAIN`。CLI 以退出码 `4` 结束。请按[重新入网说明](member-rejoin.md)在原绝对路径核对现有状态，不要重新初始化。
+
 本页新增的非治理写命令可用 `--key KEY` 指定原 key；省略时 CLI 生成 32 位十六进制 key。这些写不是治理提案，不使用 `--signer`、`--proof` 或 `--wait`；签名或证明按各 RPC 要求提供。所有只读命令均不产生信封幂等 key。
 
 静态 `admin_audit = true` 启用 keyed 写审计，需要管理 socket。`admin_audit_dir` 缺省 `/var/log/bee/management-audit`，是规范绝对目录，父目录必须预先存在并受保护；审计目录 0700，日志和锁 0600，不能跟随符号链接。`admin_audit_rotate_segments` 可选 2–8（含活动段）；每段 ≤16 MiB，轮转不删除、不覆盖，达到总容量拒绝新的审计写。启动校验网络、节点、段头、序号、结构和尾部；已有目录里的日志缺失或损坏会拒绝启动，不补建、不截断。应和节点状态整套保存。
