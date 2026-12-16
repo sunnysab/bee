@@ -190,12 +190,9 @@ impl DiscoverySecret {
 /// Loading is synchronous startup IO: call it outside `Node::poll`, before applying to a Node.
 /// Structural loading grants no trust; the Node rechecks the full admission rules at application.
 pub struct DiscoverySeeds {
-    #[cfg(feature = "connectivity-dht")]
-    pub(super) network: NetworkId,
-    #[cfg(feature = "connectivity-dht")]
-    pub(super) owner: NodeId,
-    #[cfg(feature = "connectivity-dht")]
-    pub(super) tickets: Vec<Ticket>,
+    network: NetworkId,
+    owner: NodeId,
+    tickets: Vec<Ticket>,
     _lock: File,
 }
 
@@ -239,11 +236,8 @@ impl DiscoverySeeds {
             return Err(error);
         }
         Ok(Self {
-            #[cfg(feature = "connectivity-dht")]
             network,
-            #[cfg(feature = "connectivity-dht")]
             owner,
-            #[cfg(feature = "connectivity-dht")]
             tickets: tickets.to_vec(),
             _lock: lock,
         })
@@ -289,18 +283,26 @@ impl DiscoverySeeds {
             .collect::<Result<Vec<_>>>()?;
         check_seeds(network, owner, &tickets)?;
         Ok(Self {
-            #[cfg(feature = "connectivity-dht")]
             network,
-            #[cfg(feature = "connectivity-dht")]
             owner,
-            #[cfg(feature = "connectivity-dht")]
             tickets,
             _lock: lock,
         })
     }
 
-    #[cfg(feature = "connectivity-dht")]
-    pub(crate) fn select(&mut self, ids: &[NodeId]) -> Result<()> {
+    pub fn network(&self) -> NetworkId {
+        self.network
+    }
+
+    pub fn owner(&self) -> NodeId {
+        self.owner
+    }
+
+    pub fn tickets(&self) -> &[Ticket] {
+        &self.tickets
+    }
+
+    pub fn select(&mut self, ids: &[NodeId]) -> Result<()> {
         self.tickets
             .retain(|ticket| ids.binary_search(&node_id(&ticket.claims.subject)).is_ok());
         if self.tickets.len() == ids.len() {
@@ -485,3 +487,17 @@ pub(super) fn derive(secret: &[u8; 32], network: NetworkId) -> DiscoveryKey20 {
     key.copy_from_slice(&tag[..KEY_BYTES]);
     DiscoveryKey20(key)
 }
+
+/// Validates one complete discovery record without returning its secret material.
+pub fn decode_record(bytes: &[u8], network: NetworkId) -> Result<()> {
+    read_record(&mut &bytes[..], network).map(drop)
+}
+
+/// Derives the 20-byte Mainline key from a raw discovery secret.
+pub fn derive_key(secret: &[u8; 32], network: NetworkId) -> [u8; 20] {
+    *derive(secret, network).as_bytes()
+}
+
+#[cfg(test)]
+#[path = "discovery_tests.rs"]
+mod tests;

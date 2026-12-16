@@ -2858,7 +2858,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<(bee_core::membership::Members, Vec<NodeId>)> {
-        if seeds.network != self.trust.network || seeds.owner != self.id() {
+        if seeds.network() != self.trust.network || seeds.owner() != self.id() {
             return Err(Error::Invalid("DISCOVERY_SEEDS_CONTEXT"));
         }
         let state = self
@@ -2868,8 +2868,8 @@ impl Node {
         state.authorization.ensure_healthy()?;
         state.members.get(&self.id(), wall, now)?;
         let mut staged = state.members.clone();
-        let mut ids = Vec::with_capacity(seeds.tickets.len());
-        for ticket in &seeds.tickets {
+        let mut ids = Vec::with_capacity(seeds.tickets().len());
+        for ticket in seeds.tickets() {
             let id = bee_core::identity::node_id(&ticket.claims.subject);
             state.preflight_member_ticket(
                 ticket,
@@ -2913,7 +2913,7 @@ impl Node {
         config.seeds = ids;
         self.reap_discovery();
         let (_, config, _) = self.validate_discovery_start(config, &staged.trust(wall, now))?;
-        for ticket in seeds.tickets.iter().cloned() {
+        for ticket in seeds.tickets().iter().cloned() {
             self.admit_member_ticket(ticket, wall, now)?;
         }
         self.enable_discovery(config, runtime)

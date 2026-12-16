@@ -7,11 +7,9 @@ mod candidate_tests;
 #[cfg(feature = "connectivity-mapping")]
 pub mod mapping;
 #[cfg(feature = "connectivity")]
-mod secret;
-#[cfg(all(test, feature = "connectivity"))]
-mod secret_tests;
-#[cfg(feature = "connectivity")]
-pub use secret::{DISCOVERY_OVERLAP_MS_MAX, DiscoveryKey20, DiscoverySecret, DiscoverySeeds};
+pub use bee_local_config::discovery::{
+    DISCOVERY_OVERLAP_MS_MAX, DiscoveryKey20, DiscoverySecret, DiscoverySeeds,
+};
 
 /// Protected discovery-record decoders exposed for out-of-tree fuzzing only; not a stable API.
 ///
@@ -20,17 +18,17 @@ pub use secret::{DISCOVERY_OVERLAP_MS_MAX, DiscoveryKey20, DiscoverySecret, Disc
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
-    use super::secret;
     use bee_core::{NetworkId, Result};
+    use bee_local_config::discovery;
 
     /// Parses one `SECR` record from `bytes`; a shorter or longer input is rejected.
     pub fn decode_discovery_record(bytes: &[u8], network: NetworkId) -> Result<()> {
-        secret::read_record(&mut &bytes[..], network).map(drop)
+        discovery::decode_record(bytes, network)
     }
 
     /// Derives the 20-byte Mainline key from a raw secret; the key is never formatted.
     pub fn derive_discovery_key(secret_bytes: &[u8; 32], network: NetworkId) -> [u8; 20] {
-        *secret::derive(secret_bytes, network).as_bytes()
+        discovery::derive_key(secret_bytes, network)
     }
 }
 

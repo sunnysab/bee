@@ -321,6 +321,7 @@ version = "0.1.0"
 dependencies = [
  "bee-core",
  "bee-wire",
+ "hmac",
  "libc",
  "serde",
  "serde_json",
@@ -328,6 +329,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml_edit",
  "windows",
+ "zeroize",
 ]
 
 [[package]]

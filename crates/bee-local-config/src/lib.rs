@@ -7,6 +7,8 @@ pub mod identity;
 pub mod identity;
 #[cfg(target_os = "linux")]
 pub mod network_registry;
+#[cfg(target_os = "linux")]
+pub mod discovery;
 #[cfg(any(target_os = "linux", windows))]
 pub mod authorization;
 #[cfg(any(target_os = "linux", windows))]

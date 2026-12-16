@@ -1,6 +1,6 @@
 //! Regression tests for the protected discovery secret. Every fixture here is public and is not
 //! a usable credential for any real network.
-use super::secret::{
+use super::{
     DISCOVERY_OVERLAP_MS_MAX, DiscoverySecret, RECORD_BYTES, derive, read_record, write_record,
 };
 use bee_core::NetworkId;
