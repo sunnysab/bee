@@ -101,7 +101,7 @@ fn packet_rule_survives_record_and_snapshot_sync() {
     let root = Identity::generate().unwrap();
     let mut source = State::new(NET, root.public(), EPOCH).unwrap();
     let rule = PacketFilterRule {
-        rule: [4; 16],
+        rule: [4; 16].try_into().unwrap(),
         priority: 2,
         src: PacketAddrMatch::Any,
         dst: PacketAddrMatch::Any,

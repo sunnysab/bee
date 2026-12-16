@@ -106,14 +106,14 @@ fn scoped_regression_fixture() -> (State, OpId) {
             lease_secs: 3600,
         }),
         Action::PutAclRule(PutAclRule {
-            rule: [20; 16],
+            rule: [20; 16].try_into().unwrap(),
             subject: [3; 32],
             resource: a.try_into().unwrap(),
             effect: Effect::Allow,
             valid_until: PERMANENT,
         }),
         Action::PutAclRule(PutAclRule {
-            rule: [21; 16],
+            rule: [21; 16].try_into().unwrap(),
             subject: [3; 32],
             resource: a.try_into().unwrap(),
             effect: Effect::Deny,
@@ -162,7 +162,7 @@ fn scoped_regression_fixture() -> (State, OpId) {
 fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_rule_id() {
     let (mut state, proof) = scoped_regression_fixture();
     let action = Action::PutAclRule(PutAclRule {
-        rule: [21; 16],
+        rule: [21; 16].try_into().unwrap(),
         subject: [3; 32],
         resource: [11; 16].try_into().unwrap(),
         effect: Effect::Allow,
@@ -286,7 +286,7 @@ fn regression_unavailable_state_has_no_positive_authorization_views() {
         Access::Deny
     );
     assert!(state.capability(&proof, NOW).is_none());
-    assert!(state.rule(&[20; 16]).is_none());
+    assert!(state.rule(&[20; 16].try_into().unwrap()).is_none());
     assert!(state.pool(&[10; 16].try_into().unwrap()).is_none());
     assert!(state.rules().is_empty());
     assert!(state.pools().is_empty());
@@ -456,14 +456,14 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
         add_member([0x21; 32], PERMANENT),
         Action::RemoveMember(RemoveMember { node: [0x21; 32] }),
         Action::PutAclRule(PutAclRule {
-            rule: [0x51; 16],
+            rule: [0x51; 16].try_into().unwrap(),
             subject: [0x22; 32],
             resource: [0x52; 16].try_into().unwrap(),
             effect: Effect::Deny,
             valid_until: PERMANENT,
         }),
         Action::RemoveAclRule(RemoveAclRule {
-            rule: [0x51; 16],
+            rule: [0x51; 16].try_into().unwrap(),
             expected: [0x42; 32],
         }),
         Action::SetIpPool(SetIpPool {
@@ -1389,7 +1389,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
         &a,
         claims(1, NOW + 1, proof, vec![proof]),
         Action::PutAclRule(PutAclRule {
-            rule: [1; 16],
+            rule: [1; 16].try_into().unwrap(),
             subject,
             resource,
             effect: Effect::Allow,
@@ -1404,7 +1404,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
         &a,
         claims(2, NOW + 2, proof, vec![proof, allow_id]),
         Action::PutAclRule(PutAclRule {
-            rule: [2; 16],
+            rule: [2; 16].try_into().unwrap(),
             subject,
             resource,
             effect: Effect::Deny,
@@ -1422,7 +1422,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
         &a,
         claims(3, NOW + 3, proof, vec![proof, allow_id]),
         Action::RemoveAclRule(RemoveAclRule {
-            rule: [1; 16],
+            rule: [1; 16].try_into().unwrap(),
             expected: deny_id,
         }),
         NOW + 3,
@@ -1436,7 +1436,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
         &a,
         claims(4, NOW + 4, proof, vec![proof]),
         Action::RemoveAclRule(RemoveAclRule {
-            rule: [1; 16],
+            rule: [1; 16].try_into().unwrap(),
             expected: allow_id,
         }),
         NOW + 4,
@@ -1450,7 +1450,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
         &a,
         claims(5, NOW + 5, proof, vec![proof, allow_id]),
         Action::RemoveAclRule(RemoveAclRule {
-            rule: [1; 16],
+            rule: [1; 16].try_into().unwrap(),
             expected: allow_id,
         }),
         NOW + 5,
@@ -1463,7 +1463,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
         &a,
         claims(6, NOW + 6, proof, vec![proof, deny_id]),
         Action::RemoveAclRule(RemoveAclRule {
-            rule: [2; 16],
+            rule: [2; 16].try_into().unwrap(),
             expected: deny_id,
         }),
         NOW + 6,
@@ -1471,13 +1471,13 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
     .unwrap();
     // Deleting the Deny leaves absence, never an older Allow version.
     assert_eq!(state.acl(&subject, &resource, NOW + 6), Access::Absent);
-    assert!(state.rule(&[1; 16]).is_none());
+    assert!(state.rule(&[1; 16].try_into().unwrap()).is_none());
     let twice = forge(
         &state,
         &a,
         claims(7, NOW + 7, proof, vec![proof, deny_id]),
         Action::RemoveAclRule(RemoveAclRule {
-            rule: [2; 16],
+            rule: [2; 16].try_into().unwrap(),
             expected: deny_id,
         }),
         NOW + 7,
@@ -1509,7 +1509,7 @@ fn resource_scoped_permission_cannot_touch_another_resource() {
         &a,
         claims(1, NOW + 1, proof, vec![proof]),
         Action::PutAclRule(PutAclRule {
-            rule: [1; 16],
+            rule: [1; 16].try_into().unwrap(),
             subject,
             resource: theirs,
             effect: Effect::Allow,
@@ -1526,7 +1526,7 @@ fn resource_scoped_permission_cannot_touch_another_resource() {
         &a,
         claims(2, NOW + 2, proof, vec![proof]),
         Action::PutAclRule(PutAclRule {
-            rule: [2; 16],
+            rule: [2; 16].try_into().unwrap(),
             subject,
             resource: mine,
             effect: Effect::Allow,

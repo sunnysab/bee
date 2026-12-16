@@ -673,7 +673,7 @@ mod tests {
                 valid_until: PERMANENT,
             }));
             actions.push(Action::PutAclRule(PutAclRule {
-                rule: [i as u8 + 5; 16],
+                rule: [i as u8 + 5; 16].try_into().unwrap(),
                 subject: node,
                 resource: node_resource(&ids[1 - i]),
                 effect: Effect::Allow,

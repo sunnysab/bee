@@ -10,7 +10,7 @@ const NOW: u64 = 1000;
 
 fn rule() -> PacketFilterRule {
     PacketFilterRule {
-        rule: [1; 16],
+        rule: [1; 16].try_into().unwrap(),
         priority: 12,
         src: PacketAddrMatch::Node([2; 32]),
         dst: PacketAddrMatch::Cidr("2001:db8::".parse::<IpAddr>().unwrap(), 32),
@@ -111,7 +111,7 @@ fn packet_action_exact_layout_and_rejects_noncanonical_values() {
     bad.src_port_start = 0;
     assert!(Action::PutPacketAclRule(bad).encode().is_err());
     let remove = Action::RemovePacketAclRule(RemovePacketAclRule {
-        rule: [1; 16],
+        rule: [1; 16].try_into().unwrap(),
         expected: [4; 32],
     });
     assert_eq!(remove.encode().unwrap().len(), 49);
@@ -145,7 +145,10 @@ fn authorization_cas_expiry_and_snapshot_preserve_packet_rules() {
         Action::PutPacketAclRule(rule()),
     )
     .unwrap();
-    assert_eq!(state.packet_rule(&[1; 16]).unwrap().1, id);
+    assert_eq!(
+        state.packet_rule(&[1; 16].try_into().unwrap()).unwrap().1,
+        id
+    );
     let mut packet = vec![0; 60];
     packet[0] = 0x60;
     packet[4..6].copy_from_slice(&20u16.to_be_bytes());
@@ -176,7 +179,7 @@ fn authorization_cas_expiry_and_snapshot_preserve_packet_rules() {
         Access::Deny
     );
     let remove = Action::RemovePacketAclRule(RemovePacketAclRule {
-        rule: [1; 16],
+        rule: [1; 16].try_into().unwrap(),
         expected: id,
     });
     assert!(matches!(
@@ -197,7 +200,7 @@ fn authorization_cas_expiry_and_snapshot_preserve_packet_rules() {
         remove.clone(),
     )
     .unwrap();
-    assert!(restored.packet_rule(&[1; 16]).is_none());
+    assert!(restored.packet_rule(&[1; 16].try_into().unwrap()).is_none());
     assert!(matches!(
         apply(
             &mut restored,
@@ -210,7 +213,7 @@ fn authorization_cas_expiry_and_snapshot_preserve_packet_rules() {
     ));
     let snapshot = restored.compact(&root).unwrap();
     state.install_snapshot(&snapshot).unwrap();
-    assert!(state.packet_rule(&[1; 16]).is_none());
+    assert!(state.packet_rule(&[1; 16].try_into().unwrap()).is_none());
     assert!(state.has_op(&id) && state.has_op(&remove_id));
 }
 
@@ -237,7 +240,7 @@ fn packet_rule_removal_requires_latest_version() {
     )
     .unwrap();
     let stale = Action::RemovePacketAclRule(RemovePacketAclRule {
-        rule: [1; 16],
+        rule: [1; 16].try_into().unwrap(),
         expected: first,
     });
     assert!(matches!(
@@ -251,7 +254,7 @@ fn packet_rule_removal_requires_latest_version() {
         Err(Error::Invalid("MANAGEMENT_STALE_RULE_EXPECTED"))
     ));
     let removal = Action::RemovePacketAclRule(RemovePacketAclRule {
-        rule: [1; 16],
+        rule: [1; 16].try_into().unwrap(),
         expected: current,
     });
     apply(
@@ -262,17 +265,22 @@ fn packet_rule_removal_requires_latest_version() {
         removal,
     )
     .unwrap();
-    assert!(state.packet_rule(&[1; 16]).is_none());
+    assert!(state.packet_rule(&[1; 16].try_into().unwrap()).is_none());
 }
 
 #[test]
 fn packet_rule_capacity_includes_deleted_ids() {
+    let id_for = |n: u16| {
+        let mut bytes = *rule().rule.as_bytes();
+        bytes[..2].copy_from_slice(&n.to_be_bytes());
+        RuleId::new(bytes).unwrap()
+    };
     let root = Identity::generate().unwrap();
     let mut state = State::new(NET, root.public(), 1).unwrap();
     let mut first = [0; 32];
     for n in 1..=MAX_PACKET_RULES {
         let mut item = rule();
-        item.rule[..2].copy_from_slice(&(n as u16).to_be_bytes());
+        item.rule = id_for(n as u16);
         let id = apply(
             &mut state,
             &root,
@@ -285,8 +293,7 @@ fn packet_rule_capacity_includes_deleted_ids() {
             first = id;
         }
     }
-    let mut key = rule().rule;
-    key[..2].copy_from_slice(&1u16.to_be_bytes());
+    let key = id_for(1);
     apply(
         &mut state,
         &root,
@@ -299,7 +306,7 @@ fn packet_rule_capacity_includes_deleted_ids() {
     )
     .unwrap();
     let mut extra = rule();
-    extra.rule[..2].copy_from_slice(&257u16.to_be_bytes());
+    extra.rule = id_for(257);
     assert!(matches!(
         apply(
             &mut state,
@@ -361,7 +368,7 @@ fn firewall_put(expected_op: OpId) -> Action {
     Action::PutFirewallRule(PutFirewallRule {
         rule: FirewallRule {
             context: [8; 32],
-            rule: [3; 16],
+            rule: [3; 16].try_into().unwrap(),
             priority: 25,
             init_direction: Direction::LocalToRemote,
             src: CidrPrefix::new("10.1.0.0".parse().unwrap(), 24).unwrap(),
@@ -381,7 +388,7 @@ fn firewall_put(expected_op: OpId) -> Action {
 fn firewall_remove(expected_op: OpId) -> Action {
     Action::RemoveFirewallRule(RemoveFirewallRule {
         context: [8; 32],
-        rule: [3; 16],
+        rule: [3; 16].try_into().unwrap(),
         expected_op,
     })
 }
@@ -523,7 +530,7 @@ fn firewall_governance_requires_causal_version_and_recovers_removal() {
     assert!(restored.configured_firewall_rules(&[8; 32]).is_empty());
     assert_eq!(restored.salvage().firewall_rules().count(), 0);
     assert_eq!(
-        restored.firewall_rule_version(&[8; 32], &[3; 16]),
+        restored.firewall_rule_version(&[8; 32], &[3; 16].try_into().unwrap()),
         Some(removed)
     );
     assert!(matches!(

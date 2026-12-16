@@ -3360,7 +3360,7 @@ mod tests {
         };
         let valid = text(1, 2) + &text(2, 1);
         let specs = parse(&valid).unwrap();
-        assert_eq!(specs[0].rule, [2; 16]);
+        assert_eq!(specs[0].rule.as_bytes(), &[2; 16]);
         assert_eq!(specs[0].dst_ports.unwrap().last(), 8100);
         assert_eq!(specs[0].valid_until, bee_core::management::PERMANENT);
         for (invalid, expected) in [

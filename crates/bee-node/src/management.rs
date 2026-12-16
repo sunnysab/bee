@@ -69,13 +69,13 @@ fn governance_event(
         }),
         Action::PutFirewallRule(put) => serde_json::json!({
             "event":"firewall_rule_changed", "context":crate::management_rpc::hex(&put.rule.context),
-            "rule_id":crate::management_rpc::hex(&put.rule.rule),
+            "rule_id":put.rule.rule.to_string(),
             "effect":match put.rule.effect { Effect::Allow => "allow", Effect::Deny => "deny" },
             "outcome":outcome, "reason":reason
         }),
         Action::RemoveFirewallRule(remove) => serde_json::json!({
             "event":"firewall_rule_changed", "context":crate::management_rpc::hex(&remove.context),
-            "rule_id":crate::management_rpc::hex(&remove.rule), "effect":"removed", "outcome":outcome, "reason":reason
+            "rule_id":remove.rule.to_string(), "effect":"removed", "outcome":outcome, "reason":reason
         }),
         _ => serde_json::Value::Null,
     }

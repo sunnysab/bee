@@ -60,8 +60,7 @@ impl PacketFilterRule {
         fn range_valid(start: u16, end: u16) -> bool {
             (start == 0 && end == 0) || (start != 0 && start <= end)
         }
-        self.rule != [0; 16]
-            && self.valid_until != 0
+        self.valid_until != 0
             && addr_valid(self.src)
             && addr_valid(self.dst)
             && range_valid(self.src_port_start, self.src_port_end)

@@ -733,7 +733,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
     );
     f.commit_at(
         Action::PutAclRule(PutAclRule {
-            rule,
+            rule: rule.try_into().unwrap(),
             subject: old_identity.id(),
             resource: service.try_into().unwrap(),
             effect: Effect::Allow,
@@ -1004,7 +1004,9 @@ fn verify_new(
     assert!(state.has_member_history(&facts.context.old_node));
     assert!(state.member(&new_id, wall).is_some());
     assert_eq!(state.rules().len(), 1);
-    let rule = state.rule(&facts.rule).ok_or_else(invalid)?;
+    let rule = state
+        .rule(&facts.rule.try_into().unwrap())
+        .ok_or_else(invalid)?;
     assert_eq!(rule.subject, facts.context.old_node);
     assert_eq!(rule.resource.as_bytes(), &facts.service);
     assert_eq!(rule.effect, Effect::Allow);

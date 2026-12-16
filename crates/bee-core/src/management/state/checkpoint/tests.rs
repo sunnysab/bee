@@ -276,7 +276,7 @@ fn commit_len(action: Action) -> usize {
 
 fn rule(id: u8) -> Action {
     Action::PutAclRule(PutAclRule {
-        rule: [id; 16],
+        rule: [id; 16].try_into().unwrap(),
         subject: [7; 32],
         resource: [8; 16].try_into().unwrap(),
         effect: Effect::Allow,

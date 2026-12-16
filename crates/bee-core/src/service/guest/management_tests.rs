@@ -148,7 +148,7 @@ impl Governance {
     }
     fn acl(&mut self, subject: NodeId, resource: [u8; 16], effect: AclEffect) {
         self.seal(Action::PutAclRule(PutAclRule {
-            rule: [0x91; 16],
+            rule: [0x91; 16].try_into().unwrap(),
             subject,
             resource: resource.try_into().unwrap(),
             effect,

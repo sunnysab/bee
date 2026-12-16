@@ -47,6 +47,8 @@ impl From<bee_core::Error> for CliError {
                 MalformedResource => "资源 ID 应为 32 位小写十六进制字符串",
                 ZeroClaim => "地址声明 ID 不能全为零",
                 ZeroPool => "地址池 ID 不能全为零",
+                ZeroRule => "规则 ID 不能全为零",
+                MalformedRule => "规则 ID 应为 32 位小写十六进制字符串",
                 ZeroRealm => "地址域 ID 不能全为零",
                 ZeroResource => "资源 ID 不能全为零",
             };

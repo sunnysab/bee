@@ -110,18 +110,20 @@ fn issue_tickets(
     let certificate = Ticket::sign(ticket, authority)?.encode()?;
     Ok((invite, certificate))
 }
-fn member_acl(subject: [u8; 32], destination: [u8; 32]) -> Action {
+fn member_acl(subject: [u8; 32], destination: [u8; 32]) -> Result<Action> {
     let mut hash = Sha256::new();
     hash.update(b"bee-member-acl-v1\0");
     hash.update(subject);
     hash.update(destination);
-    Action::PutAclRule(PutAclRule {
-        rule: hash.finalize()[..16].try_into().expect("fixed rule size"),
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash.finalize()[..16]);
+    Ok(Action::PutAclRule(PutAclRule {
+        rule: bytes.try_into()?,
         subject,
         resource: node_resource(&destination),
         effect: Effect::Allow,
         valid_until: PERMANENT,
-    })
+    }))
 }
 
 /// Inputs for issuing a member package.
@@ -306,6 +308,7 @@ fn add(
             }),
         ]
         .into_iter()
+        .map(Ok)
         .chain(
             peers
                 .into_iter()
@@ -323,7 +326,7 @@ fn add(
                     capability_proof: [0; 32],
                     parents: Vec::new(),
                 },
-                action,
+                action?,
             )?;
             let commit = state.prepare(op, &authority, now)?;
             state.accept(commit)?;

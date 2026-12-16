@@ -4049,7 +4049,7 @@ fn member_value(m: MemberView) -> Value {
     json!({"node":hex(&m.node),"resource":node_resource(&m.node).to_string(),"principal":Value::Null,"expires":m.expires.to_string(),"relay":m.relay,"data":m.data,"op":hex(&m.op)})
 }
 fn acl_values(state: &State) -> Result<Vec<Value>> {
-    let mut result: Vec<_> = state.rules().into_iter().map(|r| json!({"kind":"node","rule":hex(&r.rule),"subject":hex(&r.subject),"resource":r.resource.to_string(),"effect":EffectName::from(r.effect),"valid_until":r.valid_until.to_string(),"op":hex(&r.op)})).collect();
+    let mut result: Vec<_> = state.rules().into_iter().map(|r| json!({"kind":"node","rule":r.rule.to_string(),"subject":hex(&r.subject),"resource":r.resource.to_string(),"effect":EffectName::from(r.effect),"valid_until":r.valid_until.to_string(),"op":hex(&r.op)})).collect();
     for (rule, op) in state.configured_packet_acls() {
         let mut row = encode(ActionDto::from(Action::PutPacketAclRule(rule)))?;
         row.as_object_mut().expect("action object").remove("type");

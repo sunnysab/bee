@@ -190,7 +190,7 @@ pub(super) fn prepare_management(
         }));
         let peer = &identities[1 - i];
         apply(Action::PutAclRule(gov::PutAclRule {
-            rule: [i as u8 + 1; 16],
+            rule: [i as u8 + 1; 16].try_into().unwrap(),
             subject: identity.id(),
             resource: gov::node_resource(&peer.id()),
             effect: gov::Effect::Allow,

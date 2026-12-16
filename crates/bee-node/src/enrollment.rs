@@ -677,7 +677,7 @@ mod tests {
                 data: true,
             }));
             actions.push(Action::PutAclRule(PutAclRule {
-                rule: [index as u8 + 1; 16],
+                rule: [index as u8 + 1; 16].try_into().unwrap(),
                 subject: *id,
                 resource: node_resource(&ids[1 - index]),
                 effect: Effect::Allow,

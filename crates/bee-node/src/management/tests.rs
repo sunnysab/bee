@@ -622,7 +622,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         &root,
         4,
         Action::PutAclRule(PutAclRule {
-            rule: [21; 16],
+            rule: [21; 16].try_into().unwrap(),
             subject: ids[1],
             resource: node_resource(&ids[2]),
             effect: Effect::Allow,
@@ -634,7 +634,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         &root,
         5,
         Action::PutAclRule(PutAclRule {
-            rule: [22; 16],
+            rule: [22; 16].try_into().unwrap(),
             subject: ids[2],
             resource: node_resource(&ids[1]),
             effect: Effect::Allow,
@@ -653,7 +653,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         &root,
         9,
         Action::RemoveAclRule(RemoveAclRule {
-            rule: [21; 16],
+            rule: [21; 16].try_into().unwrap(),
             expected: allowed,
         }),
         vec![allowed],
@@ -769,7 +769,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             root,
             12,
             Action::PutPacketAclRule(PacketFilterRule {
-                rule: [99; 16],
+                rule: [99; 16].try_into().unwrap(),
                 priority: 1,
                 src: PacketAddrMatch::Node(ids[1]),
                 dst: PacketAddrMatch::Node(ids[2]),
@@ -823,7 +823,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             root,
             13,
             Action::RemovePacketAclRule(bee_core::management::RemovePacketAclRule {
-                rule: [99; 16],
+                rule: [99; 16].try_into().unwrap(),
                 expected: deny_id,
             }),
             vec![deny_id],
@@ -1561,7 +1561,7 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
         member(own),
         member(peer),
         Action::PutAclRule(PutAclRule {
-            rule: [5; 16],
+            rule: [5; 16].try_into().unwrap(),
             subject: peer,
             resource: node_resource(&own),
             effect: Effect::Allow,
@@ -1620,7 +1620,7 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
         &root,
         state.head().0 + 1,
         Action::PutAclRule(PutAclRule {
-            rule: [6; 16],
+            rule: [6; 16].try_into().unwrap(),
             subject: peer,
             resource: node_resource(&own),
             effect: Effect::Deny,
@@ -1645,7 +1645,7 @@ fn governance_observation_distinguishes_commit_from_rejection() {
     use bee_core::management::{DhtMode, RemoveFirewallRule, SetConnectivityPolicy};
     let removal = Action::RemoveFirewallRule(RemoveFirewallRule {
         context: [3; 32],
-        rule: [4; 16],
+        rule: [4; 16].try_into().unwrap(),
         expected_op: [0; 32],
     });
     let committed = super::governance_event(&removal, "committed", None);

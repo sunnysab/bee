@@ -760,7 +760,7 @@ impl State {
             return Vec::new();
         }
         self.firewall_rules
-            .range((*context, [0; 16])..=(*context, [u8::MAX; 16]))
+            .range((*context, RuleId::MIN)..=(*context, RuleId::MAX))
             .filter(|(_, entry)| entry.deleted.is_none())
             .map(|(_, entry)| (entry.put.rule.clone(), entry.op))
             .collect()

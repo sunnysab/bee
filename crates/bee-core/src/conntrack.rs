@@ -798,7 +798,7 @@ mod tests {
         };
         let rule = FirewallRule {
             context,
-            rule: [1; 16],
+            rule: [1; 16].try_into().unwrap(),
             priority: 0,
             init_direction: Direction::RemoteToLocal,
             src: CidrPrefix::new([10, 2, 0, 0].into(), 24).unwrap(),

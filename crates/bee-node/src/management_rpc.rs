@@ -115,7 +115,7 @@ macro_rules! identifier_conversions {
         }
     )+};
 }
-identifier_conversions!(AddressClaimId, PoolId, RealmId, ResourceId);
+identifier_conversions!(AddressClaimId, PoolId, RealmId, ResourceId, RuleId);
 
 impl From<PrincipalId> for Hex<32> {
     fn from(value: PrincipalId) -> Self {
@@ -226,7 +226,7 @@ impl<'de> Deserialize<'de> for PrefixName {
 #[serde(deny_unknown_fields)]
 pub struct FirewallRuleDto {
     pub context: Hex<32>,
-    pub rule: Hex<16>,
+    pub rule: Identifier<RuleId>,
     pub priority: u16,
     pub init_direction: DirectionName,
     pub src: PrefixName,
@@ -245,7 +245,7 @@ impl From<FirewallRule> for FirewallRuleDto {
     fn from(rule: FirewallRule) -> Self {
         Self {
             context: Hex(rule.context),
-            rule: Hex(rule.rule),
+            rule: Identifier(rule.rule),
             priority: rule.priority,
             init_direction: rule.init_direction.into(),
             src: rule.src.into(),
@@ -392,20 +392,20 @@ actions! {
     RevokeCapability => RevokeCapability { grant: Hex<32> },
     AddMember => AddMember { node: Hex<32>, expires: Decimal, relay: bool, data: bool },
     RemoveMember => RemoveMember { node: Hex<32> },
-    PutAclRule => PutAclRule { rule: Hex<16>, subject: Hex<32>, resource: Identifier<ResourceId>, effect: EffectName, valid_until: Decimal },
-    RemoveAclRule => RemoveAclRule { rule: Hex<16>, expected: Hex<32> },
+    PutAclRule => PutAclRule { rule: Identifier<RuleId>, subject: Hex<32>, resource: Identifier<ResourceId>, effect: EffectName, valid_until: Decimal },
+    RemoveAclRule => RemoveAclRule { rule: Identifier<RuleId>, expected: Hex<32> },
     SetIpPool => SetIpPool { pool: Identifier<PoolId>, realm: Identifier<RealmId>, address: IpAddr, prefix_len: u8, kind: PoolKindName, lease_secs: u32 },
     ReserveAddress => ReserveAddress { claim: Identifier<AddressClaimId>, realm: Identifier<RealmId>, pool: Identifier<PoolId>, node: Hex<32>, address: IpAddr, kind: AddressClaimKindName, generation: Decimal, valid_until: Decimal },
     ReleaseAddress => ReleaseAddress { claim: Identifier<AddressClaimId> },
     SetGuestPolicy => SetGuestPolicy { resource: Identifier<ResourceId>, enabled: bool, max_lease_secs: u32 },
     SetConnectivityPolicy => SetConnectivityPolicy { node: Hex<32>, mapping_allow: bool, dht_allow: DhtModeName },
-    PutPacketAclRule => PacketFilterRule { rule: Hex<16>, priority: u16, src: Selector, dst: Selector, proto: PacketProtocol,
+    PutPacketAclRule => PacketFilterRule { rule: Identifier<RuleId>, priority: u16, src: Selector, dst: Selector, proto: PacketProtocol,
         src_port_start: u16, src_port_end: u16, dst_port_start: u16, dst_port_end: u16, effect: EffectName, valid_until: Decimal },
-    RemovePacketAclRule => RemovePacketAclRule { rule: Hex<16>, expected: Hex<32> },
+    RemovePacketAclRule => RemovePacketAclRule { rule: Identifier<RuleId>, expected: Hex<32> },
     PutPathPolicy => PutPathPolicy { node: Hex<32>, peer: Hex<32>, expected_op: Hex<32>, enforcement: EnforcementName, route: RoutePolicyName, family: PathFamilyName },
     RemovePathPolicy => RemovePathPolicy { node: Hex<32>, peer: Hex<32>, expected_op: Hex<32> },
     PutFirewallRule => PutFirewallRule { rule: FirewallRuleDto, expected_op: Hex<32> },
-    RemoveFirewallRule => RemoveFirewallRule { context: Hex<32>, rule: Hex<16>, expected_op: Hex<32> },
+    RemoveFirewallRule => RemoveFirewallRule { context: Hex<32>, rule: Identifier<RuleId>, expected_op: Hex<32> },
     PeeringApproval => PeeringApproval { import_key: Hex<32>, generation: Decimal, version: Decimal, digest: Hex<32>, limits: Hex<32>, expected_op: Hex<32>, enabled: bool },
 }
 

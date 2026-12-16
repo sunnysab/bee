@@ -2808,7 +2808,7 @@ pub(crate) mod tests {
                     rule[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
                     rule[8..].copy_from_slice(&(j as u64 + 1).to_be_bytes());
                     apply(Action::PutAclRule(gov::PutAclRule {
-                        rule,
+                        rule: rule.try_into().unwrap(),
                         subject: identity.id(),
                         resource: gov::node_resource(&peer.id()),
                         effect: gov::Effect::Allow,

@@ -171,14 +171,14 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
             dht_allow: DhtMode::Lookup,
         }),
         Action::PutAclRule(PutAclRule {
-            rule: [21; 16],
+            rule: [21; 16].try_into().unwrap(),
             subject: a_id,
             resource: node_resource(&b_id),
             effect: Effect::Allow,
             valid_until: PERMANENT,
         }),
         Action::PutAclRule(PutAclRule {
-            rule: [22; 16],
+            rule: [22; 16].try_into().unwrap(),
             subject: b_id,
             resource: node_resource(&a_id),
             effect: Effect::Allow,
@@ -591,14 +591,14 @@ fn data_operations(root: &Identity, network: NetworkId, a: NodeId, b: NodeId) ->
             data: true,
         }),
         Action::PutAclRule(PutAclRule {
-            rule: [21; 16],
+            rule: [21; 16].try_into().unwrap(),
             subject: a,
             resource: node_resource(&b),
             effect: Effect::Allow,
             valid_until: WALL + 3600,
         }),
         Action::PutAclRule(PutAclRule {
-            rule: [22; 16],
+            rule: [22; 16].try_into().unwrap(),
             subject: b,
             resource: node_resource(&a),
             effect: Effect::Allow,

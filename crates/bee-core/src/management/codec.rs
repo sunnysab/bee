@@ -253,7 +253,7 @@ impl Action {
             5 => {
                 exact(body.len(), 73)?;
                 Ok(Self::PutAclRule(PutAclRule {
-                    rule: nonzero(fixed::<16>(&body[..16]), "MANAGEMENT_ZERO_RULE")?,
+                    rule: RuleId::try_from(fixed::<16>(&body[..16]))?,
                     subject: nonzero(fixed::<32>(&body[16..48]), "MANAGEMENT_ZERO_SUBJECT")?,
                     resource: ResourceId::try_from(fixed::<16>(&body[48..64]))?,
                     effect: match body[64] {
@@ -270,7 +270,7 @@ impl Action {
             6 => {
                 exact(body.len(), 48)?;
                 Ok(Self::RemoveAclRule(RemoveAclRule {
-                    rule: nonzero(fixed::<16>(&body[..16]), "MANAGEMENT_ZERO_RULE")?,
+                    rule: RuleId::try_from(fixed::<16>(&body[..16]))?,
                     expected: nonzero(fixed::<32>(&body[16..48]), "MANAGEMENT_ZERO_EXPECTED")?,
                 }))
             }
@@ -354,7 +354,8 @@ impl Action {
             12 => {
                 exact(body.len(), 105)?;
                 let rule = PacketFilterRule {
-                    rule: fixed(&body[..16]),
+                    rule: RuleId::new(fixed(&body[..16]))
+                        .ok_or(Error::Invalid("MANAGEMENT_BAD_PACKET_RULE"))?,
                     priority: u16::from_be_bytes(fixed(&body[16..18])),
                     src: packet_address(&body[18..52])?,
                     dst: packet_address(&body[52..86])?,
@@ -378,7 +379,7 @@ impl Action {
             13 => {
                 exact(body.len(), 48)?;
                 Ok(Self::RemovePacketAclRule(RemovePacketAclRule {
-                    rule: nonzero(fixed(&body[..16]), "MANAGEMENT_ZERO_RULE")?,
+                    rule: RuleId::try_from(fixed::<16>(&body[..16]))?,
                     expected: nonzero(fixed(&body[16..48]), "MANAGEMENT_ZERO_EXPECTED")?,
                 }))
             }
@@ -423,7 +424,8 @@ impl Action {
                 exact(body.len(), 139)?;
                 let rule = FirewallRule {
                     context: fixed(&body[..32]),
-                    rule: fixed(&body[32..48]),
+                    rule: RuleId::new(fixed(&body[32..48]))
+                        .ok_or(Error::Invalid("MANAGEMENT_BAD_FIREWALL_RULE"))?,
                     priority: u16::from_be_bytes(fixed(&body[48..50])),
                     init_direction: match body[50] {
                         1 => Direction::LocalToRemote,
@@ -462,7 +464,7 @@ impl Action {
                 exact(body.len(), 80)?;
                 Ok(Self::RemoveFirewallRule(RemoveFirewallRule {
                     context: nonzero(fixed(&body[..32]), "MANAGEMENT_ZERO_CONTEXT")?,
-                    rule: nonzero(fixed(&body[32..48]), "MANAGEMENT_ZERO_RULE")?,
+                    rule: RuleId::try_from(fixed::<16>(&body[32..48]))?,
                     expected_op: nonzero(fixed(&body[48..80]), "MANAGEMENT_ZERO_EXPECTED")?,
                 }))
             }
@@ -529,7 +531,7 @@ impl Action {
             }
             Self::PutAclRule(rule) => {
                 out.push(5);
-                out.extend_from_slice(&rule.rule);
+                out.extend_from_slice(rule.rule.as_bytes());
                 out.extend_from_slice(&rule.subject);
                 out.extend_from_slice(rule.resource.as_bytes());
                 out.push(rule.effect as u8);
@@ -537,7 +539,7 @@ impl Action {
             }
             Self::RemoveAclRule(remove) => {
                 out.push(6);
-                out.extend_from_slice(&remove.rule);
+                out.extend_from_slice(remove.rule.as_bytes());
                 out.extend_from_slice(&remove.expected);
             }
             Self::SetIpPool(pool) => {
@@ -572,7 +574,7 @@ impl Action {
             }
             Self::PutPacketAclRule(rule) => {
                 out.push(12);
-                out.extend_from_slice(&rule.rule);
+                out.extend_from_slice(rule.rule.as_bytes());
                 out.extend_from_slice(&rule.priority.to_be_bytes());
                 out.extend_from_slice(&packet_address_bytes(rule.src));
                 out.extend_from_slice(&packet_address_bytes(rule.dst));
@@ -586,7 +588,7 @@ impl Action {
             }
             Self::RemovePacketAclRule(remove) => {
                 out.push(13);
-                out.extend_from_slice(&remove.rule);
+                out.extend_from_slice(remove.rule.as_bytes());
                 out.extend_from_slice(&remove.expected);
             }
             Self::SetConnectivityPolicy(policy) => {
@@ -626,7 +628,7 @@ impl Action {
                 let rule = &put.rule;
                 out.push(16);
                 out.extend_from_slice(&rule.context);
-                out.extend_from_slice(&rule.rule);
+                out.extend_from_slice(rule.rule.as_bytes());
                 out.extend_from_slice(&rule.priority.to_be_bytes());
                 out.push(rule.init_direction as u8);
                 for prefix in [rule.src, rule.dst] {
@@ -645,7 +647,7 @@ impl Action {
             Self::RemoveFirewallRule(remove) => {
                 out.push(17);
                 out.extend_from_slice(&remove.context);
-                out.extend_from_slice(&remove.rule);
+                out.extend_from_slice(remove.rule.as_bytes());
                 out.extend_from_slice(&remove.expected_op);
             }
         }

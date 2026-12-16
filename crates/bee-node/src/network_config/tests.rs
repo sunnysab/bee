@@ -19,7 +19,7 @@ fn header() -> String {
     )
 }
 
-fn packet(rule: RuleId, priority: u32) -> String {
+fn packet(rule: [u8; 16], priority: u32) -> String {
     format!(
         "\n[[packet_acl]]\nrule = '{}'\npriority = {priority}\nsrc = 'fd42::/64'\ndst = 'any'\nproto = 'tcp'\nsrc_ports = '1024-65535'\ndst_ports = 443\neffect = 'deny'\n",
         hex(&rule)
@@ -92,7 +92,7 @@ fn export_parse_and_plan_are_stable_after_compaction() {
         desired.acl.values().next().unwrap().resource,
         node_resource(&POLICY_ONLY)
     );
-    assert_eq!(desired.packet_acl[0].rule, [8; 16]);
+    assert_eq!(desired.packet_acl[0].rule.as_bytes(), &[8; 16]);
     let plan = plan_network_changes(&desired, &state).unwrap();
     assert!(matches!(
         plan.actions.as_slice(),
@@ -192,12 +192,12 @@ fn removals_precede_member_changes_and_can_be_committed_in_order() {
         [
             Action::RemoveAclRule(RemoveAclRule { rule, expected }),
             Action::RemovePacketAclRule(RemovePacketAclRule {
-                rule: [8; 16],
-                expected: state.packet_rule(&[8; 16]).unwrap().1,
+                rule: [8; 16].try_into().unwrap(),
+                expected: state.packet_rule(&[8; 16].try_into().unwrap()).unwrap().1,
             }),
             Action::RemovePacketAclRule(RemovePacketAclRule {
-                rule: [9; 16],
-                expected: state.packet_rule(&[9; 16]).unwrap().1,
+                rule: [9; 16].try_into().unwrap(),
+                expected: state.packet_rule(&[9; 16].try_into().unwrap()).unwrap().1,
             }),
             Action::ReleaseAddress(ReleaseAddress { claim: CLAIM }),
             Action::SetGuestPolicy(SetGuestPolicy {
@@ -354,7 +354,7 @@ fn malformed_semantic_values_are_rejected() {
     let rule = *parse(&valid).acl.keys().next().unwrap();
     let explicit = format!(
         "{valid}\n[[acl]]\nrule = '{}'\nsubject = '{}'\nresource = '{}'\neffect = 'deny'\nvalid_until = 30\n",
-        hex(&rule),
+        rule.to_string(),
         hex(&NODE),
         RESOURCE.to_string()
     );

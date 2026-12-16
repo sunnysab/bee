@@ -2384,7 +2384,7 @@ mod tests {
             for &(_, other) in members {
                 if node != other {
                     apply(Action::PutAclRule(gov::PutAclRule {
-                        rule: [octet; 16],
+                        rule: [octet; 16].try_into().unwrap(),
                         subject: node,
                         resource: gov::node_resource(&other),
                         effect: gov::Effect::Allow,
@@ -2407,7 +2407,7 @@ mod tests {
                 apply(Action::PutFirewallRule(gov::PutFirewallRule {
                     rule: FirewallRule {
                         context: context.bytes(),
-                        rule: [8; 16],
+                        rule: [8; 16].try_into().unwrap(),
                         priority: 10,
                         init_direction: if network == [1; 6] {
                             Direction::LocalToRemote

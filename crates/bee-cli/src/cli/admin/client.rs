@@ -171,8 +171,8 @@ impl Client {
                 _ => return Err(RESPONSE.into()),
             };
             map.insert(
-                decode(string(&rule, "rule")?)?,
-                decode(string(&rule, "op")?)?,
+                string(&rule, "rule")?.parse().map_err(|_| RESPONSE)?,
+                decode(string(&rule, "op")?).map_err(|_| RESPONSE)?,
             );
         }
         Ok((

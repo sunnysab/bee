@@ -44,7 +44,6 @@ impl FirewallRule {
         let no_ports = self.src_ports == (0, 0) && self.dst_ports == (0, 0);
         let valid_ports = |(first, last)| (first, last) == (0, 0) || (first != 0 && first <= last);
         self.context != [0; 32]
-            && self.rule != [0; 16]
             && self.valid_until != 0
             && ipv4 == self.dst.addr().is_ipv4()
             && self.icmp_code == 0
@@ -225,7 +224,7 @@ mod tests {
     fn rule(protocol: u8) -> FirewallRule {
         FirewallRule {
             context: SCOPE,
-            rule: [3; 16],
+            rule: [3; 16].try_into().unwrap(),
             priority: 10,
             init_direction: FORWARD,
             src: CidrPrefix::new("10.1.0.0".parse().unwrap(), 24).unwrap(),

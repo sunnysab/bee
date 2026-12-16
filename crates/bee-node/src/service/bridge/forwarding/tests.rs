@@ -85,7 +85,7 @@ fn seed_network(
             valid_until: PERMANENT,
         }));
         apply(Action::PutAclRule(gov::PutAclRule {
-            rule: [i as u8 + 1; 16],
+            rule: [i as u8 + 1; 16].try_into().unwrap(),
             subject: node,
             resource: gov::node_resource(&ids[1 - i]),
             effect: Effect::Allow,
@@ -95,7 +95,7 @@ fn seed_network(
     apply(Action::PutFirewallRule(gov::PutFirewallRule {
         rule: FirewallRule {
             context: context.bytes(),
-            rule: [8; 16],
+            rule: [8; 16].try_into().unwrap(),
             priority: 10,
             init_direction: if net == 1 {
                 Direction::LocalToRemote

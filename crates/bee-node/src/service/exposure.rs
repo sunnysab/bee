@@ -583,7 +583,7 @@ mod tests {
             expires: PERMANENT,
         }));
         apply(Action::PutAclRule(PutAclRule {
-            rule: [1; 16],
+            rule: [1; 16].try_into().unwrap(),
             subject: target,
             resource: service.try_into().unwrap(),
             effect: management::Effect::Allow,

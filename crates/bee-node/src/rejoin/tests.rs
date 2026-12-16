@@ -455,7 +455,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     let namespace = [0x51; 16];
     let service = service_id(f.context.network, &old_identity.public(), &namespace);
     let pool = bee_core::management::PoolId::new([0x52; 16]).unwrap();
-    let rule = [0x53; 16];
+    let rule = [0x53; 16].try_into().unwrap();
     let publish_grant = GrantCapability {
         subject: old_principal,
         mask: PUBLISH_SERVICES,
@@ -964,7 +964,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
         (2, peer.owner, new.identity.id()),
     ] {
         let action = Action::PutAclRule(bee_core::management::PutAclRule {
-            rule: [index; 16],
+            rule: [index; 16].try_into().unwrap(),
             subject,
             resource: bee_core::management::node_resource(&destination),
             effect: bee_core::management::Effect::Allow,

@@ -9,7 +9,7 @@
 
 mod codec;
 mod id;
-pub use id::{AddressClaimId, IdentifierError, PoolId, RealmId, ResourceId};
+pub use id::{AddressClaimId, IdentifierError, PoolId, RealmId, ResourceId, RuleId};
 mod packet_acl;
 mod peering;
 mod peering_observations;
@@ -40,7 +40,6 @@ pub use state::{Salvage, State};
 
 pub type OpId = [u8; 32];
 pub type CommitId = [u8; 32];
-pub type RuleId = [u8; 16];
 
 /// `u64::MAX` validity: the default for configuration, administrators and members.
 pub const PERMANENT: u64 = u64::MAX;

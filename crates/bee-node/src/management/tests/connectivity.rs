@@ -75,7 +75,7 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
         &root,
         4,
         Action::PutAclRule(PutAclRule {
-            rule: [31; 16],
+            rule: [31; 16].try_into().unwrap(),
             subject: ids[0],
             resource: node_resource(&ids[1]),
             effect: Effect::Allow,
@@ -122,7 +122,7 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
         &lab,
         5,
         Action::PutAclRule(PutAclRule {
-            rule: [32; 16],
+            rule: [32; 16].try_into().unwrap(),
             subject: ids[1],
             resource: node_resource(&ids[0]),
             effect: Effect::Allow,
@@ -267,7 +267,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
             dht_allow: DhtMode::Lookup,
         }),
         Action::PutAclRule(PutAclRule {
-            rule: [41; 16],
+            rule: [41; 16].try_into().unwrap(),
             subject: ids[0],
             resource: node_resource(&ids[1]),
             effect: Effect::Allow,

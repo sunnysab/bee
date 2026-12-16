@@ -2171,14 +2171,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         // DATA needs explicit rules and both sides evaluate one of the directions, so each node
         // carries both: peer→local and local→peer.
         Action::PutAclRule(PutAclRule {
-            rule: [21; 16],
+            rule: [21; 16].try_into().unwrap(),
             subject: peer,
             resource: node_resource(&local),
             effect: Effect::Allow,
             valid_until: PERMANENT,
         }),
         Action::PutAclRule(PutAclRule {
-            rule: [22; 16],
+            rule: [22; 16].try_into().unwrap(),
             subject: local,
             resource: node_resource(&peer),
             effect: Effect::Allow,
@@ -3456,14 +3456,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 dht_allow: DhtMode::Lookup,
             }),
             Action::PutAclRule(PutAclRule {
-                rule: [23; 16],
+                rule: [23; 16].try_into().unwrap(),
                 subject: peer,
                 resource: node_resource(&local),
                 effect: Effect::Allow,
                 valid_until: PERMANENT,
             }),
             Action::PutAclRule(PutAclRule {
-                rule: [24; 16],
+                rule: [24; 16].try_into().unwrap(),
                 subject: local,
                 resource: node_resource(&peer),
                 effect: Effect::Allow,

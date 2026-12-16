@@ -137,7 +137,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
             let mut rule = [0; 16];
             rule[..8].copy_from_slice(&(actions.len() as u64).to_be_bytes());
             actions.push(Action::PutAclRule(PutAclRule {
-                rule,
+                rule: rule.try_into()?,
                 subject: *node,
                 resource: node_resource(other),
                 effect: Effect::Allow,
@@ -147,7 +147,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
         let mut rule = [0; 16];
         rule[..8].copy_from_slice(&(actions.len() as u64).to_be_bytes());
         actions.push(Action::PutAclRule(PutAclRule {
-            rule,
+            rule: rule.try_into()?,
             subject: *node,
             resource: service.try_into()?,
             effect: Effect::Allow,

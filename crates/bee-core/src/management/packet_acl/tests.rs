@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 fn rule(effect: Effect, priority: u16) -> PacketFilterRule {
     PacketFilterRule {
-        rule: [1; 16],
+        rule: [1; 16].try_into().unwrap(),
         priority,
         src: PacketAddrMatch::Any,
         dst: PacketAddrMatch::Any,

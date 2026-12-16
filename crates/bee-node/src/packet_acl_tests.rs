@@ -5,7 +5,7 @@ use bee_core::management::{Effect, PERMANENT, PacketAddrMatch, PacketFilterRule,
 
 fn rule(proto: PacketProto) -> PacketFilterRule {
     PacketFilterRule {
-        rule: [1; 16],
+        rule: [1; 16].try_into().unwrap(),
         priority: 1,
         src: PacketAddrMatch::Any,
         dst: PacketAddrMatch::Any,

@@ -47,7 +47,7 @@ fn service_management_state(
             rule[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
             rule[8..12].copy_from_slice(&(j as u32 + 1).to_be_bytes());
             Action::PutAclRule(PutAclRule {
-                rule,
+                rule: rule.try_into().unwrap(),
                 subject: identity.id(),
                 resource: resource.try_into().unwrap(),
                 effect: Effect::Allow,

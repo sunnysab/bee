@@ -210,7 +210,7 @@ mod tests {
         }
         for (subject, target, rule) in [(a, b, [5; 16]), (b, a, [6; 16])] {
             actions.push(Action::PutAclRule(PutAclRule {
-                rule,
+                rule: rule.try_into().unwrap(),
                 subject,
                 resource: node_resource(&target),
                 effect: Effect::Allow,

@@ -2185,7 +2185,7 @@ fn node_status_reports_management_capacity_without_authorization() {
         loop {
             let seq = frozen.next_root_sequence().unwrap();
             let action = gov::Action::PutAclRule(gov::PutAclRule {
-                rule: [9; 16],
+                rule: [9; 16].try_into().unwrap(),
                 subject: lab.nodes[1].id(),
                 resource: [3; 16].try_into().unwrap(),
                 effect: bee_core::management::Effect::Allow,

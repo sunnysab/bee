@@ -227,7 +227,7 @@ fn acl_op(admin: &Identity, sequence: u64, grant: OpId, rule: u8, subject: NodeI
             parents: vec![grant],
         },
         Action::PutAclRule(PutAclRule {
-            rule: [rule; 16],
+            rule: [rule; 16].try_into().unwrap(),
             subject,
             resource: node_resource(&subject),
             effect: Effect::Allow,

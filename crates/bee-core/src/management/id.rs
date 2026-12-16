@@ -12,6 +12,8 @@ pub enum IdentifierError {
     ZeroPool,
     MalformedRealm,
     ZeroRealm,
+    MalformedRule,
+    ZeroRule,
 }
 
 impl IdentifierError {
@@ -25,6 +27,8 @@ impl IdentifierError {
             Self::ZeroPool => "MANAGEMENT_ZERO_POOL",
             Self::MalformedRealm => "MANAGEMENT_BAD_REALM_ID",
             Self::ZeroRealm => "MANAGEMENT_ZERO_REALM",
+            Self::MalformedRule => "MANAGEMENT_BAD_RULE_ID",
+            Self::ZeroRule => "MANAGEMENT_ZERO_RULE",
         }
     }
 }
@@ -141,3 +145,16 @@ nonzero_id!(
     MalformedRealm,
     ZeroRealm
 );
+
+nonzero_id!(
+    /// 节点 ACL、报文 ACL 和跨网防火墙规则的标识符。
+    RuleId,
+    16,
+    MalformedRule,
+    ZeroRule
+);
+
+impl RuleId {
+    pub(super) const MIN: Self = Self(1u128.to_be_bytes());
+    pub(super) const MAX: Self = Self([u8::MAX; 16]);
+}

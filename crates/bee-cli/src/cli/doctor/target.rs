@@ -381,7 +381,7 @@ impl Target {
             matched = true;
             report.add("packet_acl", Level::Warning, format!(
                 "本机配置含候选拒绝规则 {}，优先级 {}，源 {}，目标 {}。请核对节点身份、源端口、有效期和实际生效的规则顺序",
-                hex(&rule.rule), rule.priority, rule.src, rule.dst
+                rule.rule, rule.priority, rule.src, rule.dst
             ));
         }
         if !matched {

@@ -345,7 +345,7 @@ struct RawMember {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAcl {
-    rule: Option<Hex<16>>,
+    rule: Option<crate::management_rpc::Identifier<RuleId>>,
     id: Option<String>,
     subject: Hex<32>,
     target_node: Option<Hex<32>>,
@@ -368,7 +368,9 @@ impl RawAcl {
                 let mut hash = Sha256::new();
                 hash.update(b"bee-network-config-rule-v1\0");
                 hash.update(id.as_bytes());
-                hash.finalize()[..16].try_into().expect("fixed rule size")
+                let mut bytes = [0; 16];
+                bytes.copy_from_slice(&hash.finalize()[..16]);
+                RuleId::try_from(bytes)?
             }
             _ => return Err(Error::Invalid("BAD_NETWORK_CONFIG_RULE_ID")),
         };
@@ -661,7 +663,7 @@ pub struct PacketAclSpec {
 }
 
 fn serialize_hex<S: serde::Serializer>(id: &RuleId, s: S) -> std::result::Result<S::Ok, S::Error> {
-    s.serialize_str(&hex(id))
+    s.collect_str(id)
 }
 pub(crate) fn serialize_selector<S: serde::Serializer>(
     selector: &PacketSelector,
@@ -693,7 +695,7 @@ fn serialize_term<S: serde::Serializer>(n: &u64, s: S) -> std::result::Result<S:
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPacketAcl {
-    rule: Hex<16>,
+    rule: crate::management_rpc::Identifier<RuleId>,
     priority: u16,
     src: PacketSelector,
     dst: PacketSelector,
@@ -1139,7 +1141,7 @@ fn render_document(
         "节点与资源的治理 ACL。节点目标导出为对应的资源 ID。",
         c.acl.values().map(|r| {
             row([
-                ("rule", value(hex(&r.rule))),
+                ("rule", value(r.rule.to_string())),
                 ("subject", value(hex(&r.subject))),
                 ("resource", value(r.resource.to_string())),
                 ("effect", value(effect_name(r.effect))),

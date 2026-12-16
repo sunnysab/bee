@@ -199,7 +199,7 @@ fn packet_ports(text: &str) -> Result<PacketPorts> {
 fn packet_action(args: &mut Args<'_>) -> Result<Action> {
     let proto = args.get("--proto")?;
     let spec = PacketAclSpec {
-        rule: decode(args.get("--rule")?).map_err(|_| BAD)?,
+        rule: args.get("--rule")?.parse()?,
         priority: number(args.get("--priority")?)?,
         src: field(args.get("--src")?)?,
         dst: field(args.get("--dst")?)?,
@@ -275,7 +275,7 @@ fn firewall_action(args: &mut Args<'_>, remove: bool) -> Result<Action> {
     if remove {
         let action = Action::RemoveFirewallRule(gov::RemoveFirewallRule {
             context,
-            rule: decode(args.get("--rule")?).map_err(|_| BAD)?,
+            rule: args.get("--rule")?.parse()?,
             expected_op: existing_op(args.get("--expected-op")?)?,
         });
         action.encode().map_err(|_| BAD)?;
@@ -286,10 +286,8 @@ fn firewall_action(args: &mut Args<'_>, remove: bool) -> Result<Action> {
         args.take("--rule"),
         args.take("--expected-op"),
     ) {
-        (true, None, None) => (bee_core::random()?, [0; 32]),
-        (false, Some(rule), Some(expected)) => {
-            (decode(rule).map_err(|_| BAD)?, existing_op(expected)?)
-        }
+        (true, None, None) => (gov::RuleId::try_from(bee_core::random::<16>()?)?, [0; 32]),
+        (false, Some(rule), Some(expected)) => (rule.parse()?, existing_op(expected)?),
         _ => return Err(BAD.into()),
     };
     let src = bee_core::routing::CidrPrefix::from(field::<PrefixName>(args.get("--source")?)?);
@@ -372,7 +370,7 @@ fn governance_action(
             command @ ("approve" | "transit-approve" | "transit-revoke"),
         ] => return super::peering::approval(command, args, head),
         ["acl", "put"] => Action::PutAclRule(gov::PutAclRule {
-            rule: decode(args.get("--rule")?).map_err(|_| BAD)?,
+            rule: args.get("--rule")?.parse()?,
             subject: decode(args.get("--subject")?).map_err(|_| BAD)?,
             resource: args.get("--resource")?.parse()?,
             effect: effect(args)?,
@@ -381,7 +379,7 @@ fn governance_action(
         ["acl", "put-packet"] => return packet_action(args),
         ["acl", action @ ("remove" | "remove-packet")] => {
             let rule = args.get("--rule")?;
-            let rule_id = decode(rule).map_err(|_| BAD)?;
+            let rule_id = rule.parse()?;
             let packet = *action == "remove-packet";
             let expected = match args.take("--expected") {
                 Some(id) => decode(id).map_err(|_| BAD)?,
@@ -590,7 +588,7 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
     };
     let wait = writer.wait;
     let firewall_rule = match &action {
-        Action::PutFirewallRule(put) => Some(hex(&put.rule.rule)),
+        Action::PutFirewallRule(put) => Some(put.rule.rule.to_string()),
         _ => None,
     };
     let (_, mut result) = writer

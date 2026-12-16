@@ -94,7 +94,7 @@ pub(super) fn management_state(
             rule[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
             rule[8..].copy_from_slice(&(j as u64 + 1).to_be_bytes());
             apply(Action::PutAclRule(gov::PutAclRule {
-                rule,
+                rule: rule.try_into()?,
                 subject: node,
                 resource: gov::node_resource(&peer),
                 effect: gov::Effect::Allow,
