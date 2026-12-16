@@ -117,14 +117,19 @@ fn seed_network(
         expected_op: bee_core::management::OpId::NONE,
     }));
     let bind = |identity: Identity, suffix| {
-        let mut management = crate::management::Config {
+        let mut management = bee_local_config::management_store::Config {
             state_file: dir.join(format!("{net}-{suffix}.management")),
             governance_public: root.public(),
             realm,
             epoch: 1,
             initialize: true,
         };
-        crate::management::initialize_rejoin(&management, network, identity.id(), state.clone())
+        bee_local_config::management_store::initialize_rejoin(
+            &management,
+            network,
+            identity.id(),
+            state.clone(),
+        )
             .unwrap();
         management.initialize = false;
         let ticket = Ticket::sign(

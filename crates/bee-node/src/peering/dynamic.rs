@@ -4645,7 +4645,7 @@ mod tests {
         fn new(node: Node) -> Self {
             let (device, tun) = bee_platform::tun::Tun::test_pair().unwrap();
             let routes =
-                crate::management::routes::Routes::new(std::process::id(), 1, "test").unwrap();
+                bee_platform::routes::Routes::new(std::process::id(), 1, "test").unwrap();
             Self {
                 node,
                 bridge: crate::service::bridge::Bridge::host(device, routes),

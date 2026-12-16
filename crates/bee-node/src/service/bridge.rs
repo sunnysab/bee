@@ -443,7 +443,7 @@ impl Drop for HostCheck {
 }
 
 struct HostIo {
-    routes: crate::management::routes::Routes,
+    routes: bee_platform::routes::Routes,
     tun: Tun,
     send_cpu: crate::native::SendCpu,
     endpoints: BTreeSet<IpAddr>,
@@ -493,7 +493,7 @@ pub struct Bridge {
     pub stats: Stats,
 }
 impl Bridge {
-    pub(crate) fn host(tun: Tun, routes: crate::management::routes::Routes) -> Self {
+    pub(crate) fn host(tun: Tun, routes: bee_platform::routes::Routes) -> Self {
         Self {
             host: Some(HostIo {
                 routes,
@@ -827,7 +827,7 @@ impl Bridge {
         if conflicting > 0 {
             node.record_drop_count(Error::Invalid("ROUTE_LOCAL_CONFLICT"), conflicting);
         }
-        let mut desired = crate::management::routes::Desired {
+        let mut desired = bee_platform::routes::Desired {
             version: 0,
             addresses: local.iter().copied().collect(),
             routes,
@@ -1718,7 +1718,7 @@ mod tests {
         node.require_address_forwarding().unwrap();
         let version = node.address_view().unwrap().version;
         let (tun, _peer) = Tun::test_pair().unwrap();
-        let routes = crate::management::routes::Routes::new(std::process::id(), 1, "test").unwrap();
+        let routes = bee_platform::routes::Routes::new(std::process::id(), 1, "test").unwrap();
         let mut bridge = Bridge::host(tun, routes);
         let host = bridge.host.as_mut().unwrap();
         let deadline = Instant::now() + std::time::Duration::from_secs(5);

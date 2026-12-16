@@ -1214,8 +1214,8 @@ impl Context {
             gateway_mapping: None,
         }
     }
-    fn management(&self, role: usize) -> crate::management::Config {
-        crate::management::Config {
+    fn management(&self, role: usize) -> bee_local_config::management_store::Config {
+        bee_local_config::management_store::Config {
             state_file: self.work.join(format!("management-{}", ROLES[role])),
             governance_public: self.root,
             epoch: 1,

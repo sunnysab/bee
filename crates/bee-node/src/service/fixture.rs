@@ -174,8 +174,8 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
         state.accept(commit)?;
     }
     for (index, (owner, _, _, _)) in identities.iter().enumerate() {
-        crate::management::initialize_rejoin(
-            &crate::management::Config {
+        bee_local_config::management_store::initialize_rejoin(
+            &bee_local_config::management_store::Config {
                 state_file: directory.join(format!("node{index}.management")),
                 governance_public: governance.public(),
                 epoch: 1,

@@ -1,6 +1,6 @@
 //! Windows 的成员配置、前台循环和命名管道入口。
 use super::host::{self, Host};
-use crate::{Limits, Node, enrollment, local_control as control, management};
+use crate::{Limits, Node, enrollment, local_control as control};
 use bee_local_config::identity;
 use bee_core::{
     Error, Result,
@@ -183,7 +183,7 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
             ticket: own,
             authorities,
             sequence_file: config.state_dir.join("member.sequence"),
-            management: management::Config {
+            management: bee_local_config::management_store::Config {
                 state_file: config.management.state_file,
                 governance_public: config.management.root.into(),
                 epoch: config.management.epoch,

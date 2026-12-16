@@ -223,7 +223,7 @@ fn lan_member(
             ticket: ticket.clone(),
             authorities: vec![root.public()],
             sequence_file: scratch.0.join(name),
-            management: crate::management::Config {
+            management: bee_local_config::management_store::Config {
                 state_file: scratch.0.join(format!("{name}.management")),
                 governance_public: root.public(),
                 epoch: 1,

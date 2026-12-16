@@ -1,6 +1,7 @@
 use bee_core::RpcFailure;
 use bee_provision::rejoin::*;
-use crate::{Limits, Node, enrollment, management};
+use crate::{Limits, Node, enrollment};
+use bee_local_config::management_store as management;
 use bee_core::{
     Error, NodeId, Result,
     identity::{Identity, node_id},
@@ -58,7 +59,7 @@ impl Fixture {
             old_node,
             authorities: vec![root.public()],
         };
-        let mut store = management::store::Store::open(
+        let mut store = management::Store::open(
             &dir.join("root.state"),
             context.network,
             root.id(),
@@ -138,7 +139,7 @@ impl Fixture {
         self.commit_at(action, WALL)
     }
     fn commit_at(&self, action: Action, wall: u64) -> OpId {
-        let mut store = management::store::Store::open(
+        let mut store = management::Store::open(
             &self.dir.join("root.state"),
             self.context.network,
             self.root.id(),
@@ -170,7 +171,7 @@ impl Fixture {
         id
     }
     fn state(&self) -> State {
-        management::store::Store::open(
+        management::Store::open(
             &self.dir.join("root.state"),
             self.context.network,
             self.root.id(),
@@ -725,7 +726,7 @@ fn naturally_expired_member_history_prevents_reissuing_the_same_request() {
     let f = Fixture::new();
     let session = Session::begin(f.context.clone()).unwrap();
     let owner = session.node_id_for_test();
-    let mut store = management::store::Store::open(
+    let mut store = management::Store::open(
         &f.dir.join("root.state"),
         f.context.network,
         f.root.id(),
@@ -963,7 +964,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     let new = Session::begin(f.context.clone()).unwrap();
     // New identities receive no inherited ACL. The administrator explicitly grants this test's
     // two DATA directions as separate governance operations before signing the response.
-    let mut store = management::store::Store::open(
+    let mut store = management::Store::open(
         &f.dir.join("root.state"),
         f.context.network,
         f.root.id(),
@@ -1010,7 +1011,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     let new_ticket = f.ticket(&new);
     let new = new.complete(&bundle, WALL, &f.dir.join("new")).unwrap();
     // Address grants are separate administrator operations after enrollment, never inherited.
-    let mut store = management::store::Store::open(
+    let mut store = management::Store::open(
         &f.dir.join("root.state"),
         f.context.network,
         f.root.id(),
@@ -1072,7 +1073,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
         Err(Error::Rpc(RpcFailure::RejoinIdentityReused))
     ));
     // Deliver the verified current governance image to the other fixture before startup.
-    let mut store = management::store::Store::open(
+    let mut store = management::Store::open(
         &peer.management.state_file,
         f.context.network,
         peer.owner,
@@ -1083,7 +1084,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     .unwrap();
     store.commit(state).unwrap();
     drop(store);
-    let mut store = management::store::Store::open(
+    let mut store = management::Store::open(
         &new.management.state_file,
         f.context.network,
         new.owner,
@@ -1394,7 +1395,7 @@ fn failed_validation_leaves_governance_unchanged_and_removed_identity_cannot_be_
         WALL,
     )
     .unwrap();
-    let mut store = management::store::Store::open(
+    let mut store = management::Store::open(
         &f.dir.join("root.state"),
         f.context.network,
         f.root.id(),

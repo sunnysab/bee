@@ -12,7 +12,8 @@ use bee_core::{
         transit::{TRANSIT_GRANT_BYTES, TransitExpectation, TransitGrant, TransitScope},
     },
 };
-use bee_node::{management::store::Store, management_rpc::hex};
+use bee_local_config::management_store::Store;
+use bee_node::management_rpc::hex;
 use serde_json::{Value, json};
 use std::path::Path;
 

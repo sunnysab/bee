@@ -2312,7 +2312,7 @@ mod tests {
             crate::enrollment::Config {
                 ticket: ticket.clone(),
                 authorities: vec![root],
-                management: crate::management::Config {
+                management: bee_local_config::management_store::Config {
                     state_file: sequence_file.with_extension("management"),
                     governance_public: root,
                     realm: [1; 16].try_into().unwrap(),
@@ -2480,8 +2480,8 @@ mod tests {
             enabled: true,
         }));
         for &(name, node) in members {
-            crate::management::initialize_rejoin(
-                &crate::management::Config {
+            bee_local_config::management_store::initialize_rejoin(
+                &bee_local_config::management_store::Config {
                     state_file: dir.join(name).with_extension("management"),
                     governance_public: root.public(),
                     realm: [1; 16].try_into().unwrap(),
@@ -3148,7 +3148,7 @@ mod tests {
             crate::enrollment::Config {
                 ticket: local_ticket.clone(),
                 authorities: vec![local_root],
-                management: crate::management::Config {
+                management: bee_local_config::management_store::Config {
                     state_file: sequence_file.with_extension("management"),
                     governance_public: local_root,
                     realm: [1; 16].try_into().unwrap(),

@@ -819,7 +819,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
     );
     job.check()?;
     let current = f.state();
-    let mut store = management::store::Store::open(
+    let mut store = management::Store::open(
         &f.dir.join("old/management.state"),
         f.context.network,
         f.context.old_node,

@@ -9,7 +9,7 @@ use bee_core::{
         SetIpPool, State,
     },
 };
-use bee_node::management::store::Store;
+use bee_local_config::management_store::Store;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,

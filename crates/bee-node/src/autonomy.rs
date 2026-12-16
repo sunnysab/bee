@@ -2669,7 +2669,7 @@ pub(crate) mod tests {
             count: usize,
             seed: bool,
             limits: Limits,
-            config: impl Fn(usize, &std::path::Path) -> crate::management::Config,
+            config: impl Fn(usize, &std::path::Path) -> bee_local_config::management_store::Config,
         ) -> Self {
             Self::with_prepared_management(count, seed, limits, |_, identities, dir| {
                 (0..identities.len()).map(|i| config(i, dir)).collect()
@@ -2684,7 +2684,7 @@ pub(crate) mod tests {
                 &Identity,
                 &[Identity],
                 &std::path::Path,
-            ) -> Vec<crate::management::Config>,
+            ) -> Vec<bee_local_config::management_store::Config>,
         ) -> Self {
             Self::with_prepared_bindings(
                 (0..count).map(|_| Identity::generate().unwrap()).collect(),
@@ -2848,19 +2848,19 @@ pub(crate) mod tests {
             identities: &[Identity],
             dir: &std::path::Path,
             state: &bee_core::management::State,
-        ) -> Vec<crate::management::Config> {
+        ) -> Vec<bee_local_config::management_store::Config> {
             identities
                 .iter()
                 .enumerate()
                 .map(|(i, identity)| {
-                    let mut config = crate::management::Config {
+                    let mut config = bee_local_config::management_store::Config {
                         state_file: dir.join(format!("{i}.management")),
                         governance_public: root.public(),
                         epoch: 1,
                         realm: [1; 16].try_into().unwrap(),
                         initialize: true,
                     };
-                    crate::management::initialize_rejoin(
+                    bee_local_config::management_store::initialize_rejoin(
                         &config,
                         [7; 6],
                         identity.id(),
@@ -2882,7 +2882,7 @@ pub(crate) mod tests {
                 &Identity,
                 &[Identity],
                 &std::path::Path,
-            ) -> Vec<crate::management::Config>,
+            ) -> Vec<bee_local_config::management_store::Config>,
         ) -> Self {
             let root = Identity::generate().unwrap();
             let n = u64::from_be_bytes(bee_core::random().unwrap());

@@ -152,7 +152,14 @@ fn plan_and_reset_require_a_verified_backup_and_an_unlatched_store_is_refused() 
     // The epoch must actually advance.
     let state = temp.state();
     let mut latched =
-        crate::management::store::Store::open(&state, NET, OWNER, root.public(), EPOCH, false)
+        bee_local_config::management_store::Store::open(
+            &state,
+            NET,
+            OWNER,
+            root.public(),
+            EPOCH,
+            false,
+        )
             .unwrap();
     let mut next = latched.state().unwrap().clone();
     next.disable();
@@ -268,7 +275,7 @@ fn rotated_config_advances_the_epoch_and_keeps_everything_else() {
 
 #[test]
 fn the_ipam_file_is_epoch_bound_so_a_rotation_drops_it_too() {
-    use crate::management::ipam_store;
+    use bee_local_config::ipam_store;
     let temp = Temp::new("ipam");
     let root = Identity::generate().unwrap();
     seeded(&temp, &root, 1);

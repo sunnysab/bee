@@ -206,7 +206,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
         array32(b["public"].as_str().unwrap())
     );
     let wrong_sequence = dir.join("device-b/wrong-member.sequence");
-    let management = bee_node::management::Config {
+    let management = bee_local_config::management_store::Config {
         state_file: dir.join("device-a/management"),
         governance_public: root,
         epoch: 1,

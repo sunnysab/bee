@@ -27,7 +27,7 @@ pub struct Config {
     pub ticket: Ticket,
     pub authorities: Vec<[u8; 32]>,
     pub sequence_file: PathBuf,
-    pub management: crate::management::Config,
+    pub management: bee_local_config::management_store::Config,
 }
 
 /// 创建许可与一个可选的只读启动检查，两者总是一起决定同一个成员入口。
@@ -40,7 +40,7 @@ pub(crate) struct Startup {
     pub(crate) check: Option<fn(&Path) -> Result<()>>,
 }
 pub(crate) struct Enrollment {
-    pub(crate) management_config: crate::management::Config,
+    pub(crate) management_config: bee_local_config::management_store::Config,
     pub(crate) members: Members,
     pub(crate) authorization: authorization::Store,
     pub(crate) roots: Vec<[u8; 32]>,
@@ -239,7 +239,7 @@ impl Node {
         }
         let network = config.ticket.claims.network;
         config.ticket.verify(network, &config.authorities, wall)?;
-        let management = crate::management::store::normalize(&config.management)?;
+        let management = bee_local_config::management_store::normalize(&config.management)?;
         let allow_create = startup.initialize;
         let mut journal = Journal::open_member(
             &config.sequence_file,
@@ -609,8 +609,11 @@ mod tests {
         )
         .unwrap()
     }
-    fn management(root: &Identity, sequence: &Path) -> crate::management::Config {
-        crate::management::Config {
+    fn management(
+        root: &Identity,
+        sequence: &Path,
+    ) -> bee_local_config::management_store::Config {
+        bee_local_config::management_store::Config {
             state_file: sequence.with_extension("management"),
             governance_public: root.public(),
             epoch: 1,
@@ -694,7 +697,7 @@ mod tests {
             state.accept(commit).unwrap();
         }
         for (name, owner) in ["a", "r"].into_iter().zip(ids) {
-            crate::management::initialize_rejoin(
+            bee_local_config::management_store::initialize_rejoin(
                 &management(root, &temp.path().join(name)),
                 [7; 6],
                 owner,
@@ -738,7 +741,13 @@ mod tests {
         let sequence = temp.path().join("prepared");
         let config = management(&root, &sequence);
         let state = bee_core::management::State::new([7; 6], root.public(), 1).unwrap();
-        crate::management::initialize_rejoin(&config, [7; 6], identity.id(), state).unwrap();
+        bee_local_config::management_store::initialize_rejoin(
+            &config,
+            [7; 6],
+            identity.id(),
+            state,
+        )
+        .unwrap();
         assert!(!sequence.exists());
         let node = node(&root, identity, ticket, sequence.clone());
         assert!(sequence.exists());
@@ -1658,7 +1667,7 @@ mod tests {
                 ticket,
                 authorities: vec![root.public()],
                 sequence_file: sequence.clone(),
-                management: crate::management::Config {
+                management: bee_local_config::management_store::Config {
                     initialize: false,
                     ..config
                 },

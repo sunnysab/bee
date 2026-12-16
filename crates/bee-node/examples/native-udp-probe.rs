@@ -624,7 +624,7 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
         ticket: ticket.clone(),
         authorities: vec![root.public()],
         sequence_file: Path::new(&args[5]).to_path_buf(),
-        management: bee_node::management::Config {
+        management: bee_local_config::management_store::Config {
             state_file: Path::new(&args[5]).with_extension("management"),
             governance_public: root.public(),
             epoch: 1,

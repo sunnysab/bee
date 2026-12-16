@@ -61,8 +61,8 @@ mod test_support;
 fn management_config(
     state_file: std::path::PathBuf,
     governance_public: [u8; 32],
-) -> crate::management::Config {
-    crate::management::Config {
+) -> bee_local_config::management_store::Config {
+    bee_local_config::management_store::Config {
         state_file,
         governance_public,
         epoch: 1,

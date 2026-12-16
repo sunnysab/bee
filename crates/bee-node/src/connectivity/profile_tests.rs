@@ -74,9 +74,9 @@ impl Fixture {
             key,
         })
     }
-    fn management(&self, alias: &str) -> crate::management::Config {
+    fn management(&self, alias: &str) -> bee_local_config::management_store::Config {
         let dir = if alias == "a" { &self.a } else { &self.b };
-        crate::management::Config {
+        bee_local_config::management_store::Config {
             state_file: dir.0.join("management"),
             governance_public: self.root.public(),
             epoch: 1,

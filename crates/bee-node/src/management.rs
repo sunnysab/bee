@@ -1,13 +1,10 @@
 //! Management host plane. Only durable, complete states reach the data-path view.
 use bee_core::RpcFailure;
+use bee_local_config::{ipam_store, management_store as store, management_store::Config};
 #[cfg(target_os = "linux")]
 pub mod epoch;
-pub(crate) use bee_local_config::ipam_store;
 #[cfg(target_os = "linux")]
 pub mod peering_grants;
-#[cfg(target_os = "linux")]
-pub(crate) use bee_platform::routes;
-pub use bee_local_config::management_store as store;
 pub(crate) mod sync;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -87,10 +84,6 @@ pub struct AddressView {
     pub realm: bee_core::management::RealmId,
     pub entries: Vec<ipam::Entry>,
 }
-
-#[cfg(any(target_os = "linux", test))]
-pub(crate) use bee_local_config::management_store::initialize_rejoin;
-pub use bee_local_config::management_store::Config;
 
 /// Local policy for automatic Member claims. Guest leases and static reservations are independent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

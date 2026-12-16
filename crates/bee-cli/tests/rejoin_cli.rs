@@ -56,7 +56,7 @@ fn initialize(dir: &Path) -> (Identity, [u8; 32], u64, Value) {
     state
         .accept(state.prepare(op, &root, wall).unwrap())
         .unwrap();
-    let mut store = bee_node::management::store::Store::open(
+    let mut store = bee_local_config::management_store::Store::open(
         &dir.join("root.state"),
         [7; 6],
         root.id(),
@@ -228,7 +228,7 @@ fn live_cli_request_and_administrator_issue_publish_an_existing_only_identity() 
         subject
     );
     let new_node = node_id(&subject);
-    let store = bee_node::management::store::Store::open(
+    let store = bee_local_config::management_store::Store::open(
         &dir.join("new/management.state"),
         [7; 6],
         new_node,
@@ -261,7 +261,7 @@ fn issuer_output_enospc_keeps_the_commit_and_consumes_the_new_identity() {
     let subject = prepare_issue(dir, &anchors, &request, &root, wall);
     let new_node = node_id(&subject);
     let before_head = {
-        let store = bee_node::management::store::Store::open(
+        let store = bee_local_config::management_store::Store::open(
             &dir.join("root.state"),
             [7; 6],
             root.id(),
@@ -304,7 +304,7 @@ fn issuer_output_enospc_keeps_the_commit_and_consumes_the_new_identity() {
 
     // Reopening after child exit proves the changed membership and head are durable.
     let committed_head = {
-        let store = bee_node::management::store::Store::open(
+        let store = bee_local_config::management_store::Store::open(
             &dir.join("root.state"),
             [7; 6],
             root.id(),
@@ -339,7 +339,7 @@ fn issuer_output_enospc_keeps_the_commit_and_consumes_the_new_identity() {
         "retry did not report exact REJOIN_IDENTITY_REUSED"
     );
     assert!(retry.stdout.is_empty());
-    let store = bee_node::management::store::Store::open(
+    let store = bee_local_config::management_store::Store::open(
         &dir.join("root.state"),
         [7; 6],
         root.id(),

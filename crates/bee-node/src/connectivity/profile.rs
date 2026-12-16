@@ -72,7 +72,7 @@ impl NetworkProfile {
     pub fn start(
         self,
         runtime: &tokio::runtime::Handle,
-        management: crate::management::Config,
+        management: bee_local_config::management_store::Config,
         wall: u64,
         now: u64,
     ) -> Result<Node> {

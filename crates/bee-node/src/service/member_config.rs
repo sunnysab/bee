@@ -622,7 +622,7 @@ pub(super) fn statistics_config(value: Option<&Value>) -> Result<(&'static str, 
 fn management_config(
     value: Option<Field<'_>>,
     initialize: bool,
-) -> Result<(crate::management::Config, Option<PathBuf>)> {
+) -> Result<(bee_local_config::management_store::Config, Option<PathBuf>)> {
     let value = value.ok_or(Error::Invalid("MANAGEMENT_REQUIRED"))?;
     value.keys(&[
         "state_file",
@@ -632,7 +632,7 @@ fn management_config(
         "signer_file",
         "initialize",
     ])?;
-    let config = crate::management::Config {
+    let config = bee_local_config::management_store::Config {
         state_file: value.child("state_file").absolute_path()?,
         governance_public: value.child("root").decode()?,
         epoch: value.child("epoch").number()?,
@@ -1830,7 +1830,7 @@ pub(super) struct Config {
     pub dataplane: Option<(crate::dco::Mode, crate::dco::Preference)>,
     pub aggregate: Option<AggregateConfig>,
     pub exposure_enabled: bool,
-    pub management: crate::management::Config,
+    pub management: bee_local_config::management_store::Config,
     /// Route advertisement declaration; absent keeps the whole feature off.
     pub routing: Option<bee_core::routing::Config>,
     pub peering: Vec<PeeringMapping>,
@@ -3643,7 +3643,7 @@ mod tests {
             management.governance_public
         );
         drop(node);
-        let missing = crate::management::Config {
+        let missing = bee_local_config::management_store::Config {
             state_file: temp.0.join("missing.state"),
             ..management
         };

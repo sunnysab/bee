@@ -3040,7 +3040,7 @@ mod tests {
         let state = dir.0.join("state");
         std::fs::create_dir(&state).unwrap();
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let management = crate::management::Config {
+        let management = bee_local_config::management_store::Config {
             state_file: dir.0.join("management.state"),
             governance_public: authority.public(),
             epoch: 1,

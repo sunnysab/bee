@@ -534,9 +534,12 @@ fn peer_ticket(network: NetworkId, subject: [u8; 32], authority: &Identity) -> R
     member_ticket(network, subject, authority, WALL, WALL + 3600)
 }
 
-fn peer_management(scratch: &Scratch, sequence: &str) -> Result<crate::management::Config> {
+fn peer_management(
+    scratch: &Scratch,
+    sequence: &str,
+) -> Result<bee_local_config::management_store::Config> {
     let root = bee_local_config::identity::load(&scratch.0.join("governance-key"))?;
-    Ok(crate::management::Config {
+    Ok(bee_local_config::management_store::Config {
         state_file: scratch.0.join(format!(
             "management-{}",
             sequence.trim_end_matches("-sequence")
@@ -2491,7 +2494,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
     let operations = data_operations(&root, network, a_id, b_id)?;
     let (wall, now) = rounds.poll(&mut nodes, 0)?;
     nodes[1].enable_management(
-        crate::management::Config {
+        bee_local_config::management_store::Config {
             state_file: scratch.0.join("management-b"),
             governance_public: root_public,
             epoch: 1,

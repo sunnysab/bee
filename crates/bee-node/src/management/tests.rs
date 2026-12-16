@@ -1,5 +1,6 @@
 use bee_core::RpcFailure;
 use super::*;
+use bee_local_config::{ipam_store, management_store as store};
 #[cfg(feature = "connectivity-mapping")]
 mod connectivity;
 mod ipam_auto;

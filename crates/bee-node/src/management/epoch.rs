@@ -16,7 +16,7 @@
 //! Nothing here deletes on its own. [`plan`] is read-only, and [`reset`] requires an explicit
 //! confirmation string after verifying a backup it did not write.
 
-use super::store::{Context, Store};
+use bee_local_config::management_store::{Context, Store};
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     management::{RealmId, Termination},

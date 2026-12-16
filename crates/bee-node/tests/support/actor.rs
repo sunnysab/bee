@@ -128,12 +128,16 @@ fn snapshot(n: &Node, role: &str, peer: NodeId, wall: u64, now: u64) -> Value {
     })
 }
 
-fn management(dir: &std::path::Path, name: &str, root: [u8; 32]) -> bee_node::management::Config {
+fn management(
+    dir: &std::path::Path,
+    name: &str,
+    root: [u8; 32],
+) -> bee_local_config::management_store::Config {
     let state_file = dir.join(format!("{name}.management"));
     // A restart binds the same governance store the first process created, so
     // creation is only requested while the file is still absent.
     let initialize = !state_file.exists();
-    bee_node::management::Config {
+    bee_local_config::management_store::Config {
         state_file,
         governance_public: root,
         epoch: 1,
@@ -242,7 +246,7 @@ pub(super) fn prepare_management(
             )
             .unwrap(),
         );
-        bee_node::management::store::Store::open(
+        bee_local_config::management_store::Store::open(
             &dir.join(format!("{role}.management")),
             [7; 6],
             owner,

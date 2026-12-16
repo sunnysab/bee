@@ -332,7 +332,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
             ticket: own_ticket,
             authorities: vec![authority.public()],
             sequence_file: scratch.0.join("sequence"),
-            management: crate::management::Config {
+            management: bee_local_config::management_store::Config {
                 state_file: scratch.0.join("management"),
                 governance_public: governance.public(),
                 epoch: 1,

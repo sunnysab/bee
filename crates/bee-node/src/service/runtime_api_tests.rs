@@ -123,7 +123,7 @@ fn prepared_configs(
     identities: &[Identity],
     dir: &Path,
     extra: &[Action],
-) -> (Vec<crate::management::Config>, State) {
+) -> (Vec<bee_local_config::management_store::Config>, State) {
     let mut state = State::new(NET, root.public(), 1).unwrap();
     for peer in identities {
         seal(&mut state, root, add(peer.id()));
@@ -847,7 +847,7 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
             bee_provision::rejoin::Request::decode(&request).unwrap().new_public;
         let state_file = lab.dir.join("issuer.state");
         {
-            let mut store = crate::management::store::Store::open(
+            let mut store = bee_local_config::management_store::Store::open(
                 &state_file,
                 NET,
                 lab.root.id(),

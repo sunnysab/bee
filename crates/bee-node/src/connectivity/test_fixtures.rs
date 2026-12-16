@@ -111,15 +111,20 @@ pub(super) fn management_config(
     state: &State,
     owner: NodeId,
     state_file: PathBuf,
-) -> Result<crate::management::Config> {
-    let mut config = crate::management::Config {
+) -> Result<bee_local_config::management_store::Config> {
+    let mut config = bee_local_config::management_store::Config {
         state_file,
         governance_public: state.root(),
         epoch: state.epoch(),
         realm: [1; 16].try_into().unwrap(),
         initialize: true,
     };
-    crate::management::initialize_rejoin(&config, state.network(), owner, state.clone())?;
+    bee_local_config::management_store::initialize_rejoin(
+        &config,
+        state.network(),
+        owner,
+        state.clone(),
+    )?;
     config.initialize = false;
     Ok(config)
 }
