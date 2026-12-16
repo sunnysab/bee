@@ -206,6 +206,8 @@ Rust 客户端的 `Client::status()` 返回 `NodeStatus`。其中的 `resources`
 
 `bee admin acl evaluate SUBJECT node:DESTINATION` 查询两个节点之间的授权。RPC 必须同时提供 `target_node` 和对应的节点资源 ID。双方都必须是有效的数据成员。显式拒绝优先，没有显式规则时只有不同的同组成员默认互通。单独查询资源 ID 只评估显式规则。组内互通不会授予服务或访客资源权限，也不会绕过报文过滤。
 
+`bee admin network apply` 逐项提交。更新组号时先退出原组，完成 ACL 更新后再加入新组，避免交换组号时短暂互通。一次换组可能包含两次成员写入。若中途失败，成员可能处于未分组状态。检查已提交的操作和当前成员声明后再继续。
+
 `bee admin member add|remove` 保留 `--signer`、委派 `--proof` 和 `--wait [--timeout MS]`；`member list` 仍读 `members.list`，不发送 key。
 
 ### 能力授权与地址池

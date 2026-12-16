@@ -154,7 +154,7 @@ fn export_parse_and_plan_are_stable_after_compaction() {
 }
 
 #[test]
-fn removals_precede_member_changes_and_can_be_committed_in_order() {
+fn dependent_addresses_are_released_before_members_and_new_reservations() {
     let root = Identity::generate().unwrap();
     let mut state = State::new(NETWORK, root.public(), EPOCH).unwrap();
     let original = parse(&full_toml());
@@ -191,15 +191,6 @@ fn removals_precede_member_changes_and_can_be_committed_in_order() {
     assert_eq!(
         plan.actions,
         [
-            Action::RemoveAclRule(RemoveAclRule { rule, expected }),
-            Action::RemovePacketAclRule(RemovePacketAclRule {
-                rule: [8; 16].try_into().unwrap(),
-                expected: state.packet_rule(&[8; 16].try_into().unwrap()).unwrap().1,
-            }),
-            Action::RemovePacketAclRule(RemovePacketAclRule {
-                rule: [9; 16].try_into().unwrap(),
-                expected: state.packet_rule(&[9; 16].try_into().unwrap()).unwrap().1,
-            }),
             Action::ReleaseAddress(ReleaseAddress { claim: CLAIM }),
             Action::SetGuestPolicy(SetGuestPolicy {
                 resource: RESOURCE,
@@ -212,6 +203,15 @@ fn removals_precede_member_changes_and_can_be_committed_in_order() {
                 dht_allow: DhtMode::Off
             }),
             Action::RemoveMember(RemoveMember { node: NODE }),
+            Action::RemoveAclRule(RemoveAclRule { rule, expected }),
+            Action::RemovePacketAclRule(RemovePacketAclRule {
+                rule: [8; 16].try_into().unwrap(),
+                expected: state.packet_rule(&[8; 16].try_into().unwrap()).unwrap().1,
+            }),
+            Action::RemovePacketAclRule(RemovePacketAclRule {
+                rule: [9; 16].try_into().unwrap(),
+                expected: state.packet_rule(&[9; 16].try_into().unwrap()).unwrap().1,
+            }),
             Action::AddMember(desired.members[&new_node].clone()),
             Action::SetIpPool(pool),
             Action::ReserveAddress(claim),

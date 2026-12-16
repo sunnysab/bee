@@ -1488,18 +1488,43 @@ pub fn plan_network_declarations(
             return Err(Error::Invalid("NETWORK_CONFIG_RESERVATION_OUT_OF_POOL"));
         }
     }
-    // Withdraw dependent permissions/addresses before removing their members; install pools
-    // and membership declarations before new reservations. Each group is sorted by ID.
+    // 逐项提交时，先解除旧组关系，再变更规则，最后授予新组权限。
+    // 两人交换组号也不能在中间状态短暂同组。
+    let mut departures = Vec::new();
+    let mut ungrouped = Vec::new();
+    let mut grouped = Vec::new();
+    for action in members.upserts {
+        let Action::AddMember(member) = &action else {
+            unreachable!("member delta")
+        };
+        let previous = current.members.get(&member.node).and_then(|m| m.group);
+        if previous.is_some() && previous != member.group {
+            departures.push(Action::AddMember(AddMember {
+                group: None,
+                ..member.clone()
+            }));
+            if member.group.is_none() {
+                continue;
+            }
+        }
+        if member.group.is_some() {
+            grouped.push(action);
+        } else {
+            ungrouped.push(action);
+        }
+    }
     let actions = [
-        acl.removals,
-        packets.removals,
         reservations.removals,
         guests.removals,
         connectivity.removals,
         members.removals,
-        members.upserts,
+        departures,
+        acl.removals,
+        packets.removals,
+        ungrouped,
         acl.upserts,
         packets.upserts,
+        grouped,
         pools.upserts,
         reservations.upserts,
         guests.upserts,
