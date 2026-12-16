@@ -387,7 +387,7 @@ def prepare(public, bootstrap, ports):
         require(parsed['bootstrap']['public'] == members[1 - index]['public'],
                 f'PROFILE_BOOTSTRAP_PUBLIC:{index}')
         require(mode_of(path) == '0o600', f'PROFILE_MODE:{index}')
-        discovered = json.loads(checked([str(BINARY), 'member', 'discovery', str(path),
+        discovered = json.loads(checked([str(BINARY), 'member', 'discovery', '--json', str(path),
                                          str(directory)]))
         require(discovered['event'] == 'discovery_ready', f'DISCOVERY_EVENT:{index}')
         require(discovered['network'] == network, f'DISCOVERY_NETWORK:{index}')

@@ -15,7 +15,7 @@ guest_bind = "127.0.0.1:47823"
 ## 身份、授权与证明
 
 ```bash
-bee guest key-create NETWORK_ID /absolute/private/guest.id
+bee guest key-create --json NETWORK_ID /absolute/private/guest.id
 ```
 
 只交付公开密钥与 GuestID。一个 Guest 身份同时只允许一个当前 Grant，含 1–4 个唯一的 capability。管理员为每项资源和方向取得授权后签发，可用[本地管理 RPC](management-api.md#guest)操作。签发不会准备地址；受管 Guest 在目标成员上先为所选能力显式准备地址：
@@ -30,7 +30,7 @@ bee admin --admin-key /absolute/private/admin.id guest prepare-addresses --grant
 bee admin --admin-key /absolute/private/admin.id guest bundle --grant GRANT_ID --index 0 --output bundle.json
 ```
 
-将 `bundle.json` 中的证明对象（`bee-guest-bundle-v1`）交给 Guest；不指定 `--output` 时取 stdout 的 `bundle` 字段。此操作只读，不分配地址；未显式准备地址时不含 `guest_addresses`，只有管理员有全网 `ALLOCATE_ADDRESSES` 且已有 ACTIVE 地址对时才附带。证明包含所需签名、票据和策略祖先；通过可信渠道交付，不写标准日志。Guest 的网络和受信 Authority 必须独立配置，不信任证明包自报的根。
+将 `bundle.json` 中的证明对象（`bee-guest-bundle-v1`）交给 Guest；不指定 `--output` 时加 `--json`，取 stdout 的 `bundle` 字段。此操作只读，不分配地址；未显式准备地址时不含 `guest_addresses`，只有管理员有全网 `ALLOCATE_ADDRESSES` 且已有 ACTIVE 地址对时才附带。证明包含所需签名、票据和策略祖先；通过可信渠道交付，不写标准日志。Guest 的网络和受信 Authority 必须独立配置，不信任证明包自报的根。
 
 ## 启动和查看
 

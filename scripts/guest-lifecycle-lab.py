@@ -248,7 +248,7 @@ def scenario(ctx):
     epoch = publish(epoch_body)
     for name in ('A', 'B'):
         key_path = work / (name + '.id')
-        key = json.loads(base.checked([str(ctx['binary']), 'guest', 'key-create', public['network'], str(key_path)]))
+        key = json.loads(base.checked([str(ctx['binary']), 'guest', 'key-create', '--json', public['network'], str(key_path)]))
         resource = running[0].command({'op': 'guest_resource', 'guest': key['guest'],
                                       'local_service': guest.LOCAL}, 'guest_resource')['id']
         guest.authorize_guest_resource(ctx, resource)

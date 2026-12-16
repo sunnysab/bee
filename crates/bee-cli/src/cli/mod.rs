@@ -176,18 +176,3 @@ fn result(error_prefix: &str, result: bee_core::Result<()>) -> ExitCode {
         }
     }
 }
-
-#[cfg(any(target_os = "linux", windows))]
-fn json_result(error_prefix: &str, result: bee_core::Result<serde_json::Value>) -> ExitCode {
-    use std::io::Write;
-    match result {
-        Ok(value) => match writeln!(std::io::stdout().lock(), "{value}") {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
-        },
-        Err(error) => {
-            eprintln!("{error_prefix}: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}

@@ -14,8 +14,8 @@ mod mgmt_api;
 mod reload;
 mod request_journal;
 pub use guest::runtime::{
-    create_key as create_guest_key, run as run_guest, run_async as run_guest_async,
-    run_native as run_native_guest, run_native_async as run_native_guest_async,
+    run as run_guest, run_async as run_guest_async, run_native as run_native_guest,
+    run_native_async as run_native_guest_async,
 };
 pub mod guest_admission;
 mod member_config;

@@ -50,7 +50,7 @@ impl Fixture {
     }
     fn join(&self) -> Output {
         bee_command()
-            .args(["member", "join", "--package"])
+            .args(["member", "join", "--json", "--package"])
             .arg(&self.package)
             .arg(&self.device)
             .output()
@@ -73,7 +73,7 @@ fn redeem_writes_permanent_ticket_config_and_owner_bound_governance() {
     let peer = fixture.root.path().join("peer.tckt");
     let other = fixture.root.path().join("other.tckt");
     let output = bee_command()
-        .args(["member", "join", "--package"])
+        .args(["member", "join", "--json", "--package"])
         .arg(&fixture.package)
         .args(["--local-socket", "--bootstrap"])
         .arg(&peer)
@@ -475,7 +475,7 @@ fn failed_config_publication_can_be_retried() {
     common::set_mode(&output_dir, 0o500);
     let run = || {
         bee_command()
-            .args(["member", "join", "--package"])
+            .args(["member", "join", "--json", "--package"])
             .arg(&fixture.package)
             .arg("--config-output")
             .arg(&output)

@@ -120,6 +120,7 @@ impl Lab {
         cli(&[
             OsStr::new("member"),
             OsStr::new("discovery"),
+            OsStr::new("--json"),
             profile.as_os_str(),
             self.device.as_os_str(),
         ])
@@ -129,6 +130,7 @@ impl Lab {
         let mut args = vec![
             OsStr::new("member"),
             OsStr::new("join"),
+            OsStr::new("--json"),
             OsStr::new("--ticket"),
             self.device_ticket.as_os_str(),
             OsStr::new("--network"),
@@ -176,6 +178,7 @@ fn init_creates_one_identity_and_never_replaces_it() {
     let output = cli(&[
         OsStr::new("member"),
         OsStr::new("init"),
+        OsStr::new("--json"),
         profile.as_os_str(),
         lab.device.as_os_str(),
     ]);
@@ -202,6 +205,7 @@ fn init_creates_one_identity_and_never_replaces_it() {
     let error = rejected(cli(&[
         OsStr::new("member"),
         OsStr::new("init"),
+        OsStr::new("--json"),
         profile.as_os_str(),
         lab.device.as_os_str(),
     ]));
@@ -219,6 +223,7 @@ fn init_creates_one_identity_and_never_replaces_it() {
     let error = rejected(cli(&[
         OsStr::new("member"),
         OsStr::new("init"),
+        OsStr::new("--json"),
         profile.as_os_str(),
         other.as_os_str(),
     ]));
@@ -316,6 +321,7 @@ fn join_writes_one_protected_member_configuration() {
     let output = cli(&[
         OsStr::new("member"),
         OsStr::new("join"),
+        OsStr::new("--json"),
         OsStr::new("--ticket"),
         second_ticket.as_os_str(),
         OsStr::new("--network"),
@@ -408,10 +414,16 @@ fn missing_extra_or_conflicting_arguments_fail_before_any_file_is_written() {
     let profile_path = profile.as_os_str();
     for args in [
         vec![OsStr::new("member"), OsStr::new("init")],
-        vec![OsStr::new("member"), OsStr::new("init"), profile_path],
         vec![
             OsStr::new("member"),
             OsStr::new("init"),
+            OsStr::new("--json"),
+            profile_path,
+        ],
+        vec![
+            OsStr::new("member"),
+            OsStr::new("init"),
+            OsStr::new("--json"),
             profile_path,
             device,
             device,
@@ -420,12 +432,14 @@ fn missing_extra_or_conflicting_arguments_fail_before_any_file_is_written() {
         vec![
             OsStr::new("member"),
             OsStr::new("join"),
+            OsStr::new("--json"),
             OsStr::new("--ticket"),
             ticket_path,
         ],
         vec![
             OsStr::new("member"),
             OsStr::new("join"),
+            OsStr::new("--json"),
             OsStr::new("--network"),
             profile_path,
             device,
@@ -433,6 +447,7 @@ fn missing_extra_or_conflicting_arguments_fail_before_any_file_is_written() {
         vec![
             OsStr::new("member"),
             OsStr::new("join"),
+            OsStr::new("--json"),
             OsStr::new("--network"),
             profile_path,
             OsStr::new("--ticket"),
@@ -444,6 +459,7 @@ fn missing_extra_or_conflicting_arguments_fail_before_any_file_is_written() {
         vec![
             OsStr::new("member"),
             OsStr::new("join"),
+            OsStr::new("--json"),
             OsStr::new("--ticket"),
             ticket_path,
             OsStr::new("--network"),
@@ -452,6 +468,7 @@ fn missing_extra_or_conflicting_arguments_fail_before_any_file_is_written() {
         vec![
             OsStr::new("member"),
             OsStr::new("join"),
+            OsStr::new("--json"),
             OsStr::new("--ticket"),
             ticket_path,
             OsStr::new("--network"),
@@ -462,6 +479,7 @@ fn missing_extra_or_conflicting_arguments_fail_before_any_file_is_written() {
         vec![
             OsStr::new("member"),
             OsStr::new("join"),
+            OsStr::new("--json"),
             OsStr::new("--ticket"),
             ticket_path,
             OsStr::new("--network"),
@@ -640,6 +658,7 @@ fn discovery_reports_the_announce_opt_in_without_changing_its_material() {
     let error = rejected(cli(&[
         OsStr::new("member"),
         OsStr::new("discovery"),
+        OsStr::new("--json"),
         OsStr::new("--announce"),
         profile.as_os_str(),
         lab.device.as_os_str(),
@@ -697,6 +716,7 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
         cli(&[
             OsStr::new("member"),
             OsStr::new("discovery"),
+            OsStr::new("--json"),
             OsStr::new("--secret"),
             source.as_os_str(),
             profile.as_os_str(),
@@ -718,6 +738,7 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
     let error = rejected(cli(&[
         OsStr::new("member"),
         OsStr::new("discovery"),
+        OsStr::new("--json"),
         profile.as_os_str(),
         destination.as_os_str(),
     ]));
@@ -730,6 +751,7 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
     success(cli(&[
         OsStr::new("member"),
         OsStr::new("discovery"),
+        OsStr::new("--json"),
         OsStr::new("--secret"),
         installed.as_os_str(),
         profile.as_os_str(),

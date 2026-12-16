@@ -737,23 +737,6 @@ fn selected(mapping: Mapping, packet: &[u8]) -> bool {
         _ => false,
     }
 }
-pub fn create_key(network: &str, file: &Path) -> Result<()> {
-    let network = decode::<6>(network)?;
-    if !file.is_absolute() {
-        return Err(bad());
-    }
-    let identity = identity::create(file)?;
-    // This one-shot CLI has no packet loop; finish stdout before the process exits.
-    use std::io::Write as _;
-    let mut stdout = std::io::stdout().lock();
-    writeln!(
-        stdout,
-        "{}",
-        json!({"event":"guest_key","public":hex(&identity.public()),"guest":hex(&guest_id(network,&identity.public())),"authority_private_exported":false})
-    )?;
-    stdout.flush()?;
-    Ok(())
-}
 fn cap_source(value: &Value, native: bool) -> Result<Option<SocketAddr>> {
     if !native {
         keys(

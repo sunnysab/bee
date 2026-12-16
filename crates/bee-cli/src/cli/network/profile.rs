@@ -33,14 +33,7 @@ pub(in crate::cli) struct Profile {
 
 impl Profile {
     pub(super) fn run(self) -> ExitCode {
-        let json = self.json;
-        match self.create() {
-            Ok(value) => super::delivered(crate::cli::output::write(&value, json)),
-            Err(error) => {
-                eprintln!("PROVISION_FAILED: {error}");
-                ExitCode::FAILURE
-            }
-        }
+        crate::cli::output::report("PROVISION_FAILED", self.json, self.create())
     }
 
     fn create(self) -> bee_core::Result<serde_json::Value> {

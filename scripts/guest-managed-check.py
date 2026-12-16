@@ -235,7 +235,7 @@ def inner(binary, outer_fd):
         guests = []
         for serial in (1, 2):
             key_file = work / f'guest-{serial}.id'
-            guest = json_command([binary, 'guest', 'key-create', public['network'], key_file])
+            guest = json_command([binary, 'guest', 'key-create', '--json', public['network'], key_file])
             guest['key_file'] = key_file
             guests.append(guest)
         report['steps']['guest_identity'] = [{'public': guest['public'], 'guest': guest['guest']}

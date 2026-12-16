@@ -33,6 +33,9 @@ pub(in crate::cli) struct Join {
     device: Device,
     #[arg(value_name = "state-dir")]
     directory: PathBuf,
+    /// 输出 JSON
+    #[arg(long)]
+    pub(super) json: bool,
 }
 
 #[cfg(target_os = "linux")]

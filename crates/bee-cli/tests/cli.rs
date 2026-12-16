@@ -20,7 +20,7 @@ fn guest_key_cli_finishes_its_json_response_before_exiting() {
     let path = std::env::temp_dir().join(format!("bee-cli-guest-{}-{nonce:x}", std::process::id()));
     let network = "07".repeat(6);
     let output = Command::new(env!("CARGO_BIN_EXE_bee"))
-        .args(["guest", "key-create", &network])
+        .args(["guest", "key-create", "--json", &network])
         .arg(&path)
         .output()
         .unwrap();

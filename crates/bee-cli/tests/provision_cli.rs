@@ -101,7 +101,7 @@ fn host_config_rejects_bad_coexist_flags_before_writing() {
 fn host_config_writes_coexist_toml_only_when_requested() {
     let owned = OwnedDir::new("bee-host-config");
     let default = owned.path().join("default.toml");
-    success(cli(&["member", "host-config"], &default));
+    success(cli(&["member", "host-config", "--json"], &default));
     let text = fs::read_to_string(&default).unwrap();
     let document: toml_edit::DocumentMut = text.parse().unwrap();
     assert!(!document.contains_key("coexist"));
@@ -112,6 +112,7 @@ fn host_config_writes_coexist_toml_only_when_requested() {
             .args([
                 "member",
                 "host-config",
+                "--json",
                 "--coexist-fwmark",
                 "0x80000/0xff0000@5200",
                 "--coexist-fwmark",
@@ -978,6 +979,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     let joined = success(argv(&[
         OsStr::new("member"),
         OsStr::new("join"),
+        OsStr::new("--json"),
         OsStr::new("--ticket"),
         member_ticket.as_os_str(),
         OsStr::new("--network"),
@@ -1076,6 +1078,7 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
     let ready = success(argv(&[
         OsStr::new("member"),
         OsStr::new("discovery"),
+        OsStr::new("--json"),
         profile.as_os_str(),
         seed.as_os_str(),
     ]));
@@ -1090,6 +1093,7 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
     let joined = success(argv(&[
         OsStr::new("member"),
         OsStr::new("join"),
+        OsStr::new("--json"),
         OsStr::new("--ticket"),
         member_ticket.as_os_str(),
         OsStr::new("--network"),

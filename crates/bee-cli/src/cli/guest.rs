@@ -11,7 +11,18 @@ pub(super) enum Command {
         config: PathBuf,
     },
     /// 为指定网络创建访客身份
-    KeyCreate { network_id: String, path: PathBuf },
+    KeyCreate {
+        #[arg(value_parser=network)]
+        network_id: bee_core::NetworkId,
+        path: PathBuf,
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn network(value: &str) -> Result<bee_core::NetworkId, &'static str> {
+    bee_node::management_rpc::decode(value).map_err(|_| "网络 ID 必须是 12 个小写十六进制字符")
 }
 
 pub(super) fn run(command: Command) -> ExitCode {
@@ -23,9 +34,21 @@ pub(super) fn run(command: Command) -> ExitCode {
                 None => service::run_guest(&config),
             },
         ),
-        Command::KeyCreate { network_id, path } => super::result(
-            "GUEST_KEY_FAILED",
-            service::create_guest_key(&network_id, &path),
-        ),
+        Command::KeyCreate {
+            network_id,
+            path,
+            json,
+        } => {
+            use bee_core::service::grant::guest_id;
+            use bee_node::management_rpc::hex;
+            let created = bee_provision::identity::create(&path).map(|identity| {
+                serde_json::json!({
+                    "event":"guest_key", "public":hex(&identity.public),
+                    "guest":hex(&guest_id(network_id,&identity.public)),
+                    "authority_private_exported":false
+                })
+            });
+            super::output::report("GUEST_KEY_FAILED", json, created)
+        }
     }
 }

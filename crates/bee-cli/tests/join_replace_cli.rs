@@ -90,6 +90,7 @@ impl Lab {
         let mut args = vec![
             OsStr::new("member"),
             OsStr::new("join"),
+            OsStr::new("--json"),
             OsStr::new("--ticket"),
             self.device_ticket.as_os_str(),
             OsStr::new("--network"),

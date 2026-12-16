@@ -2,7 +2,7 @@ mod join;
 
 #[cfg(target_os = "linux")]
 use super::{MEMBER_SOCKET, admin, tools};
-use super::{json_result, result};
+use super::{output::report, result};
 #[cfg(target_os = "linux")]
 use crate::{inspect, onboarding};
 use bee_core::Error;
@@ -68,6 +68,9 @@ pub(super) enum Command {
         profile: PathBuf,
         #[arg(value_name = "state-dir")]
         directory: PathBuf,
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
     },
     /// 为可信引导节点创建发现材料
     #[cfg(target_os = "linux")]
@@ -81,6 +84,9 @@ pub(super) enum Command {
         profile: PathBuf,
         #[arg(value_name = "state-dir")]
         directory: PathBuf,
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
     },
     Join(join::Join),
     /// 写入由 root 持有的宿主 TUN 策略
@@ -97,6 +103,9 @@ pub(super) enum Command {
         marks: Vec<String>,
         /// 宿主策略文件的绝对路径
         output: PathBuf,
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
     },
     /// 离线更新托管成员的身份
     #[cfg(target_os = "linux")]
@@ -184,17 +193,25 @@ pub(super) fn run(command: Command) -> ExitCode {
         Command::Stats { control, json } => show_stats(&control.socket, true, json),
         Command::Bench(args) => crate::bench_cli::run(args),
         #[cfg(target_os = "linux")]
-        Command::Init { profile, directory } => {
-            json_result("ONBOARDING_FAILED", onboarding::init(&profile, &directory))
-        }
+        Command::Init {
+            profile,
+            directory,
+            json,
+        } => report(
+            "ONBOARDING_FAILED",
+            json,
+            onboarding::init(&profile, &directory),
+        ),
         #[cfg(target_os = "linux")]
         Command::Discovery {
             profile,
             directory,
             announce,
             secret,
-        } => json_result(
+            json,
+        } => report(
             "ONBOARDING_FAILED",
+            json,
             onboarding::discovery(&profile, &directory, announce, secret.as_deref()),
         ),
         Command::Join(options) => {
@@ -203,7 +220,7 @@ pub(super) fn run(command: Command) -> ExitCode {
                 Err(Error::Invalid(code)) if std::io::stderr().is_terminal() => options.hint(code),
                 _ => None,
             };
-            let status = json_result("ONBOARDING_FAILED", installed);
+            let status = report("ONBOARDING_FAILED", options.json, installed);
             if let Some(hint) = hint {
                 eprintln!("提示：{hint}");
             }
@@ -215,10 +232,12 @@ pub(super) fn run(command: Command) -> ExitCode {
             tun_name,
             prefixes,
             marks,
+            json,
         } => {
             use bee_node::hostconfig;
-            json_result(
+            report(
                 "PROVISION_FAILED",
+                json,
                 hostconfig::Options::new(output, tun_name, prefixes, &marks)
                     .and_then(hostconfig::create),
             )

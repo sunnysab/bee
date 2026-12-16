@@ -25,6 +25,8 @@ bee identity show /absolute/device/identity
 
 默认显示身份文件路径、公钥和标识符。脚本读取时请加 `--json`。JSON 中的 `public` 是签发所需公钥，`node` 是派生 NodeID。只有用某公钥作为创网根时，输出的 `network` 才是所建网络的 NetworkID；设备身份输出该字段不表示设备已加入网络。不要传输私钥。用入网 profile 创建设备身份的命令为 `bee member init <profile> <state-dir>`，它在该目录内创建 `identity`。
 
+`member init`、`member discovery`、`member join` 和 `member host-config` 默认显示文本。自动化脚本请显式指定 `--json`。
+
 ## 离线成员包
 
 `network member add` 和 `network member refresh` 先检查完整的命令行参数，再检查业务参数。存在未知参数时，命令优先报告未知参数；参数格式正确但地址无效时，仍返回 `NETWORK_BAD_ADDRESS`。

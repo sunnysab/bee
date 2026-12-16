@@ -307,7 +307,7 @@ def fixture_plane():
         write_toml(path, profile(public['network'], public['roots'],
                                  members[1 - index]['public'], members[1 - index]['ticket_file'],
                                  local_bind, [peer_bind]))
-        result = run([str(BINARY), 'member', 'join', '--ticket', member['ticket_file'],
+        result = run([str(BINARY), 'member', 'join', '--json', '--ticket', member['ticket_file'],
                       '--network', str(path), '--bootstrap-endpoint', peer_bind,
                       '--bind', local_bind, str(directory)])
         require(result.returncode == 0, f'JOIN_FAILED:{result.stderr[:400]}')
@@ -355,7 +355,7 @@ def onboarding_plane():
         path = WORK / f'onboard-init-profile-{index}.toml'
         write_toml(path, profile(network, roots, roots[0], str(WORK / 'absent.ticket'),
                                  f'127.0.0.1:{ports[index]}', [f'127.0.0.1:{ports[1 - index]}']))
-        first = run([str(BINARY), 'member', 'init', str(path), str(directory)])
+        first = run([str(BINARY), 'member', 'init', '--json', str(path), str(directory)])
         require(first.returncode == 0, f'INIT_FAILED:{first.stderr[:400]}')
         initialized = json.loads(first.stdout)
         require(initialized['event'] == 'initialized', 'INIT_EVENT')
@@ -364,7 +364,7 @@ def onboarding_plane():
         require(identity.is_file() and identity.stat().st_size == 132, 'INIT_IDENTITY_SIZE')
         require(identity.stat().st_mode & 0o777 == 0o600, 'INIT_IDENTITY_MODE')
         # 不替换既有身份，也不在 init 阶段引入任何 bootstrap 信任。
-        again = run([str(BINARY), 'member', 'init', str(path), str(directory)])
+        again = run([str(BINARY), 'member', 'init', '--json', str(path), str(directory)])
         require(again.returncode != 0, 'INIT_REPLACED_IDENTITY')
         require('INIT_IDENTITY_EXISTS' in again.stderr, 'INIT_WRONG_REFUSAL')
         require(not (directory / 'member.toml').exists(), 'INIT_WROTE_MEMBER_CONFIG')
@@ -388,7 +388,7 @@ def onboarding_plane():
 
     configs = []
     for index, device in enumerate(devices):
-        joined = json.loads(checked([str(BINARY), 'member', 'join', '--package',
+        joined = json.loads(checked([str(BINARY), 'member', 'join', '--json', '--package',
                                      str(device['package']), str(device['dir'])]))
         require(joined['event'] == 'joined' and joined['node'] == device['node']
                 and joined['network'] == network, 'ONBOARD_JOIN_EVENT')
@@ -497,7 +497,7 @@ def dns_fixture(plane, public):
                                  members[1]['ticket_file'], f'127.0.0.1:{plane.ports[0]}',
                                  endpoints))
         started = time.monotonic()
-        result = run([str(BINARY), 'member', 'join', '--ticket', members[0]['ticket_file'],
+        result = run([str(BINARY), 'member', 'join', '--json', '--ticket', members[0]['ticket_file'],
                       '--network', str(path), *extra, str(directory)])
         elapsed = time.monotonic() - started
         require(result.returncode != 0, f'DNS_BOOTSTRAP_ACCEPTED:{name}')
