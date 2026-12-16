@@ -4,8 +4,6 @@
 //! 和一张 Authority 签发的票据，写出身份与成员配置；不建立成员连接或 TUN。profile 里的域名
 //! 候选地址会触发一次有界的系统解析，解析结果只作候选地址，对端身份仍由 profile 钉住，
 //! 不从票据参数或 DNS 结果推断。
-use bee_provision::device as common;
-mod package;
 use bee_core::{
     Error, Result,
     identity::{Identity, node_id},
@@ -15,8 +13,9 @@ use bee_core::{
 #[cfg(feature = "connectivity")]
 use bee_node::connectivity::{DiscoverySecret, DiscoverySeeds};
 use bee_node::identity;
+use bee_provision::device as common;
 use common::{
-    CONTROL_SOCKET, MAX_BIND, MAX_ENDPOINTS, MAX_MEMBER_CONFIG, checked_config_output, decode, hex,
+    CONTROL_SOCKET, MAX_ENDPOINTS, MAX_MEMBER_CONFIG, checked_config_output, decode, hex,
     path_text, protected, ticket_file, unicast,
 };
 pub(crate) use common::{bind_addresses, checked_directory, wall};
@@ -342,7 +341,7 @@ fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticke
 
 /// `member join` 写出成员配置的位置。
 #[derive(Clone, Copy)]
-enum JoinTarget<'a> {
+pub(crate) enum JoinTarget<'a> {
     /// 状态目录里的 `member.toml`，旧用法不变。
     Member,
     /// 状态目录里的 `node.toml`，由 `--node-config` 选择。
@@ -351,9 +350,9 @@ enum JoinTarget<'a> {
     Path(&'a Path),
 }
 
-struct JoinOutput<'a> {
-    target: JoinTarget<'a>,
-    replace: bool,
+pub(crate) struct JoinOutput<'a> {
+    pub target: JoinTarget<'a>,
+    pub replace: bool,
 }
 
 /// 从既有身份、Authority 票据和管理员钉住的配置写出成员配置。
@@ -375,7 +374,7 @@ struct JoinOutput<'a> {
 /// 的 `node.toml`，`--config-output` 则用操作员给出的绝对路径。显式路径只要求书写即规范、
 /// 文件名可用、直属目录是当前账号所有的真实目录且无组和其他访问；不创建父链、不修改目录
 /// 权限，也不代表打包的服务会自动读取它。
-fn join(
+pub(crate) fn join(
     ticket_path: &Path,
     profile: &Path,
     bootstrap: Option<&str>,
@@ -608,32 +607,6 @@ pub fn discovery(
     Err(Error::Invalid("CONNECTIVITY_FEATURE_DISABLED"))
 }
 
-/// `discovery [--announce] <profile> <state-dir>`：可选开关只表达公告意愿，不改其它检查。
-pub fn discovery_arguments(args: &[String]) -> Result<Value> {
-    let mut announce = false;
-    let mut secret = None;
-    let mut index = 0;
-    while index < args.len() && args[index].starts_with("--") {
-        match args[index].as_str() {
-            "--announce" if !announce => {
-                announce = true;
-                index += 1;
-            }
-            "--secret" | "--import-secret" if secret.is_none() && index + 1 < args.len() => {
-                secret = Some(Path::new(&args[index + 1]));
-                index += 2;
-            }
-            _ => return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
-        }
-    }
-    match &args[index..] {
-        [profile, directory] => {
-            discovery(Path::new(profile), Path::new(directory), announce, secret)
-        }
-        _ => Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
-    }
-}
-
 fn member_bytes(member: &Value) -> Result<Vec<u8>> {
     let bad = || Error::Invalid("JOIN_CONFIG_INVALID");
     let mut doc = toml_edit::ser::to_document(member).map_err(|_| bad())?;
@@ -855,83 +828,6 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
             Err(error)
         }
         Ok(()) => Ok(()),
-    }
-}
-
-/// 解析 `member join` 自己的选项，顺序与帮助文本一致：`--ticket`、`--network`、可选 `--bootstrap`、
-/// 1～4 个 `--bind`（可整体省略）、可选 `--announce`、`--replace-config`，然后是互斥的
-/// `--node-config` 或 `--config-output PATH`，最后是状态目录。
-/// 缺失、重复的地址、多余或顺序错全部拒绝。
-pub fn join_arguments(args: &[String]) -> Result<Value> {
-    if args.first().is_some_and(|arg| arg == "--package") {
-        return package::join_arguments(args);
-    }
-    let (ticket, rest) = option(args, "--ticket")?;
-    let (profile, rest) = option(rest, "--network")?;
-    let (bootstrap, rest) = optional(rest, "--bootstrap")?;
-    let (binds, rest) = bind_options(rest)?;
-    let (rest, announce) = switch(rest, "--announce");
-    let (rest, replace) = switch(rest, "--replace-config");
-    // `--node-config` 是裸开关，`--config-output` 带一个值；两者同时出现时拒绝，不静默
-    // 选定其中一个。写在对方位置上的选项会落到尾部的形状检查或路径校验里失败。
-    let (rest, node_config) = switch(rest, "--node-config");
-    let (config_output, rest) = optional(rest, "--config-output")?;
-    if node_config && config_output.is_some() {
-        return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS"));
-    }
-    let [directory] = rest else {
-        return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS"));
-    };
-    let target = match config_output {
-        Some(path) => JoinTarget::Path(Path::new(path)),
-        None if node_config => JoinTarget::Node,
-        None => JoinTarget::Member,
-    };
-    join(
-        Path::new(ticket),
-        Path::new(profile),
-        bootstrap,
-        &binds,
-        announce,
-        JoinOutput { target, replace },
-        Path::new(directory),
-    )
-}
-
-fn bind_options(mut rest: &[String]) -> Result<(Vec<&str>, &[String])> {
-    let mut binds = Vec::new();
-    while let [flag, value, tail @ ..] = rest {
-        if flag != "--bind" {
-            break;
-        }
-        if binds.len() == MAX_BIND {
-            return Err(Error::Invalid("JOIN_BIND_ADDRESS"));
-        }
-        binds.push(value.as_str());
-        rest = tail;
-    }
-    Ok((binds, rest))
-}
-
-/// 裸开关只允许出现在它的固定位置；重复或错位都会落到尾部的形状检查里。
-fn switch<'a>(args: &'a [String], flag: &str) -> (&'a [String], bool) {
-    match args {
-        [first, rest @ ..] if first == flag => (rest, true),
-        _ => (args, false),
-    }
-}
-
-fn option<'a>(args: &'a [String], name: &str) -> Result<(&'a str, &'a [String])> {
-    match args {
-        [flag, value, rest @ ..] if flag.as_str() == name => Ok((value, rest)),
-        _ => Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
-    }
-}
-
-fn optional<'a>(args: &'a [String], name: &str) -> Result<(Option<&'a str>, &'a [String])> {
-    match args {
-        [flag, value, rest @ ..] if flag.as_str() == name => Ok((Some(value), rest)),
-        _ => Ok((None, args)),
     }
 }
 

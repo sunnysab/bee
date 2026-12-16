@@ -100,38 +100,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     written
 }
 
-/// 一个 `--name VALUE` 选项；出现在别的形状里就是参数错误。
-fn option<'a>(arguments: &'a [String], name: &str) -> Result<(Option<&'a str>, &'a [String])> {
-    match arguments {
-        [flag, value, rest @ ..] if flag.as_str() == name => Ok((Some(value.as_str()), rest)),
-        _ => Ok((None, arguments)),
-    }
-}
-
-/// 至多 `max` 次重复选项，保持提交顺序。
-fn repeated<'a>(
-    arguments: &'a [String],
-    name: &str,
-    max: usize,
-) -> Result<(Vec<&'a str>, &'a [String])> {
-    let mut values = Vec::new();
-    let mut rest = arguments;
-    loop {
-        match rest {
-            [flag, value, tail @ ..] if flag.as_str() == name => {
-                if values.len() == max {
-                    return Err(bad_arguments());
-                }
-                values.push(value.as_str());
-                rest = tail;
-            }
-            _ => break,
-        }
-    }
-    Ok((values, rest))
-}
-
-struct Options {
+pub struct Options {
     tun_name: String,
     prefixes: Vec<String>,
     coexist: Vec<Coexist>,
@@ -151,52 +120,45 @@ fn fwmark_option(text: &str) -> Result<Coexist> {
     })
 }
 
-fn parse(arguments: &[String]) -> Result<Options> {
-    let (tun_name, rest) = option(arguments, "--tun-name")?;
-    let (prefixes, mut rest) = repeated(rest, "--prefix", MAX_PREFIXES)?;
-    let mut coexist = Vec::new();
-    loop {
-        let (entry, tail) = match rest {
-            [flag, value, tail @ ..] if flag == "--coexist-fwmark" => (fwmark_option(value)?, tail),
-            _ => break,
-        };
-        coexist.push(entry);
-        if coexist.len() > MAX_COEXIST {
+impl Options {
+    /// 解析宿主策略字段，在写文件前检查选项上限、路由标记和路径。
+    pub fn new(
+        output: PathBuf,
+        tun_name: Option<String>,
+        prefixes: Vec<String>,
+        marks: &[String],
+    ) -> Result<Self> {
+        if prefixes.len() > MAX_PREFIXES || marks.len() > MAX_COEXIST {
             return Err(bad_arguments());
         }
-        rest = tail;
+        let coexist = marks
+            .iter()
+            .map(|mark| fwmark_option(mark))
+            .collect::<Result<Vec<_>>>()?;
+        policy::check_coexist(&coexist)?;
+        absolute(&output)?;
+        let prefixes = if prefixes.is_empty() {
+            DEFAULT_PREFIXES.map(str::to_owned).to_vec()
+        } else {
+            prefixes
+        };
+        Ok(Self {
+            tun_name: tun_name.unwrap_or_else(|| DEFAULT_TUN_NAME.to_owned()),
+            prefixes,
+            coexist,
+            output,
+        })
     }
-    policy::check_coexist(&coexist)?;
-    // 最后一个位置参数必须真的是路径：剩下一个选项名就是缺值，而不是把 `--prefix` 当输出。
-    let [output] = rest else {
-        return Err(bad_arguments());
-    };
-    if output.starts_with("--") {
-        return Err(bad_arguments());
-    }
-    let output = PathBuf::from(output);
-    absolute(&output)?;
-    let prefixes = if prefixes.is_empty() {
-        DEFAULT_PREFIXES.map(str::to_owned).to_vec()
-    } else {
-        prefixes.iter().map(|value| (*value).to_owned()).collect()
-    };
-    Ok(Options {
-        tun_name: tun_name.unwrap_or(DEFAULT_TUN_NAME).to_owned(),
-        prefixes,
-        coexist,
-        output,
-    })
 }
 
-/// Generates a host policy, optionally with fwmark prohibit selectors.
-pub fn run(arguments: &[String]) -> Result<Value> {
+/// 以 root 身份写入经过完整校验的宿主策略。
+pub fn create(options: Options) -> Result<Value> {
     let Options {
         tun_name,
         prefixes,
         coexist,
         output,
-    } = parse(arguments)?;
+    } = options;
     // SAFETY: geteuid 只读取本进程的有效用户 ID。
     if unsafe { libc::geteuid() } != 0 {
         return Err(Error::Invalid("HOST_CONFIG_REQUIRES_ROOT"));
@@ -313,69 +275,29 @@ mod tests {
     }
 
     #[test]
-    fn the_removed_member_config_option_is_rejected() {
-        let args = [
-            "--member-config",
-            "/etc/bee/member.toml",
-            "/etc/bee/host.toml",
-        ]
-        .map(str::to_owned);
-        assert!(parse(&args).is_err());
-    }
-
-    #[test]
-    fn argument_shapes_are_fixed_and_absolute() {
-        let base = ["--prefix", "172.29.0.0/16"];
-        let joined: Vec<String> = base.iter().map(|value| (*value).to_owned()).collect();
-        let mut with_output = joined.clone();
-        with_output.push("/etc/bee/host.toml".to_owned());
-        assert!(parse(&with_output).is_ok());
+    fn output_must_be_absolute_and_prefix_count_is_bounded() {
+        let prefixes = vec!["172.29.0.0/16".to_owned()];
+        let output = PathBuf::from("/etc/bee/host.toml");
+        assert!(Options::new(output.clone(), None, prefixes.clone(), &[]).is_ok());
         for name in ["", "host.toml", "./host.toml", "etc/bee/host.toml"] {
-            let mut arguments = with_output.clone();
-            *arguments.last_mut().expect("output") = name.to_owned();
-            assert_eq!(code(parse(&arguments).map(|_| ())), "BAD_PROVISION_CONFIG");
-        }
-        // 旧成员配置参数一律拒绝。
-        let mut relative_member = vec!["--member-config".to_owned(), "member.toml".to_owned()];
-        relative_member.extend(with_output.clone());
-        assert_eq!(
-            code(parse(&relative_member).map(|_| ())),
-            "BAD_PROVISION_ARGUMENTS"
-        );
-        // 缺输出、多输出、未知选项与重复的 `--prefix` 上限都只报参数错误。
-        for arguments in [
-            vec!["--prefix".to_owned()],
-            vec![
-                "/etc/bee/host.toml".to_owned(),
-                "/etc/bee/other.json".to_owned(),
-            ],
-            vec!["--unknown".to_owned(), "/etc/bee/host.toml".to_owned()],
-            vec!["/etc/bee/host.toml".to_owned(), "--prefix".to_owned()],
-        ] {
             assert_eq!(
-                code(parse(&arguments).map(|_| ())),
-                "BAD_PROVISION_ARGUMENTS"
+                code(Options::new(name.into(), None, prefixes.clone(), &[]).map(|_| ())),
+                "BAD_PROVISION_CONFIG"
             );
         }
-        let mut many = Vec::new();
-        for index in 0..=MAX_PREFIXES {
-            many.push("--prefix".to_owned());
-            many.push(format!("10.{index}.0.0/16"));
-        }
-        many.push("/etc/bee/host.toml".to_owned());
-        assert_eq!(code(parse(&many).map(|_| ())), "BAD_PROVISION_ARGUMENTS");
+        let many = (0..=MAX_PREFIXES)
+            .map(|index| format!("10.{index}.0.0/16"))
+            .collect();
+        assert_eq!(
+            code(Options::new(output, None, many, &[]).map(|_| ())),
+            "BAD_PROVISION_ARGUMENTS"
+        );
     }
 
     #[test]
     fn coexist_flags_render_a_valid_policy_without_needing_nss() {
-        let arguments = [
-            "--coexist-fwmark",
-            "0x20/255@5100",
-            "--coexist-fwmark",
-            "0x40/255@5200",
-            "/etc/bee/host.toml",
-        ];
-        let opts = parse(&arguments.map(str::to_owned)).unwrap();
+        let marks = ["0x20/255@5100", "0x40/255@5200"].map(str::to_owned);
+        let opts = Options::new("/etc/bee/host.toml".into(), None, vec![], &marks).unwrap();
         let bytes = render(&opts.tun_name, &opts.prefixes, &opts.coexist).unwrap();
         policy::Config::parse(&bytes).unwrap();
         let document = crate::toml_config::document(&bytes).unwrap();
@@ -390,7 +312,8 @@ mod tests {
 
     #[test]
     fn the_defaults_are_the_derived_member_segments() {
-        let opts = parse(&["/etc/bee/host.toml".to_owned()]).expect("the defaults parse");
+        let opts = Options::new("/etc/bee/host.toml".into(), None, vec![], &[])
+            .expect("the defaults parse");
         assert_eq!(opts.tun_name, DEFAULT_TUN_NAME);
         assert_eq!(opts.prefixes, default_prefixes());
         assert!(opts.coexist.is_empty());

@@ -86,29 +86,13 @@ impl<'a> Args<'a> {
                 _ => return Err(BAD.into()),
             }
         }
-        let admin = parsed
-            .take("--admin-key")
-            .map(|path| bee_node::identity::load(Path::new(path)))
-            .transpose()?;
-        let socket = parsed
-            .take("--socket")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(if admin.is_some() {
-                    "/run/bee/home/admin.sock"
-                } else {
-                    "/run/bee/home/member.sock"
-                })
-            });
-        let json = parsed.flag("--json");
-        Ok((
-            Client {
-                socket,
-                admin,
-                json,
-            },
-            parsed,
-        ))
+        let client = Connection {
+            admin_key: parsed.take("--admin-key").map(PathBuf::from),
+            socket: parsed.take("--socket").map(PathBuf::from),
+            json: parsed.flag("--json"),
+        }
+        .client()?;
+        Ok((client, parsed))
     }
     fn take(&mut self, key: &str) -> Option<&'a str> {
         self.options.remove(key)
@@ -375,23 +359,56 @@ pub(super) fn dispatch(args: &[String]) -> ExitCode {
     exit(Args::parse(args).and_then(|(client, args)| run_command(&client, args)))
 }
 
+#[derive(clap::Args)]
+pub(super) struct Connection {
+    /// 本地控制入口
+    #[arg(long, value_name = "PATH")]
+    socket: Option<PathBuf>,
+    /// 用于管理认证的身份文件
+    #[arg(long, value_name = "FILE")]
+    admin_key: Option<PathBuf>,
+    /// 输出 JSON
+    #[arg(long)]
+    json: bool,
+}
+
+impl Connection {
+    fn client(self) -> Result<Client> {
+        let admin = self
+            .admin_key
+            .as_deref()
+            .map(bee_node::identity::load)
+            .transpose()?;
+        let socket = self.socket.unwrap_or_else(|| {
+            if admin.is_some() {
+                PathBuf::from("/run/bee/home/admin.sock")
+            } else {
+                PathBuf::from(super::MEMBER_SOCKET)
+            }
+        });
+        Ok(Client {
+            socket,
+            admin,
+            json: self.json,
+        })
+    }
+}
+
 pub(super) enum Status {
     Node,
     Connectivity,
 }
 
-pub(super) fn read_status(status: Status, args: &[String]) -> ExitCode {
+pub(super) fn read_status(status: Status, options: Connection) -> ExitCode {
     let method = match status {
         Status::Node => "node.status",
         Status::Connectivity => "connectivity.status",
     };
-    exit(Args::parse(args).and_then(|(client, args)| {
-        if !args.words.is_empty() {
-            return Err(BAD.into());
-        }
-        args.finish()?;
-        client.output(&client.call(method, json!({}))?)
-    }))
+    exit(
+        options
+            .client()
+            .and_then(|client| client.output(&client.call(method, json!({}))?)),
+    )
 }
 
 fn exit(result: Result<()>) -> ExitCode {

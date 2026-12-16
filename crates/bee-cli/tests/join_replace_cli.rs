@@ -332,7 +332,7 @@ fn a_public_unicast_bind_and_bootstrap_replace_like_a_private_one() {
     success(lab.join(&[]));
     let old = fs::read(lab.config()).unwrap();
     let joined = success(lab.join(&[
-        OsStr::new("--bootstrap"),
+        OsStr::new("--bootstrap-endpoint"),
         OsStr::new(PUBLIC_BOOTSTRAP),
         OsStr::new("--bind"),
         OsStr::new(PUBLIC_BIND),

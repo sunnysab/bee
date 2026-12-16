@@ -308,7 +308,7 @@ def fixture_plane():
                                  members[1 - index]['public'], members[1 - index]['ticket_file'],
                                  local_bind, [peer_bind]))
         result = run([str(BINARY), 'member', 'join', '--ticket', member['ticket_file'],
-                      '--network', str(path), '--bootstrap', peer_bind,
+                      '--network', str(path), '--bootstrap-endpoint', peer_bind,
                       '--bind', local_bind, str(directory)])
         require(result.returncode == 0, f'JOIN_FAILED:{result.stderr[:400]}')
         joined = json.loads(result.stdout)
@@ -511,7 +511,7 @@ def dns_fixture(plane, public):
     require('BAD_NETWORK_PROFILE_ENDPOINTS' in by_profile['stderr_last'],
             'DNS_PROFILE_REASON:' + by_profile['stderr_last'])
     by_flag = case('flag', [f'127.0.0.1:{plane.ports[1]}'],
-                   ['--bootstrap', 'bee-bootstrap.invalid:6881'])
+                   ['--bootstrap-endpoint', 'bee-bootstrap.invalid:6881'])
     require('JOIN_BOOTSTRAP_ADDRESS' in by_flag['stderr_last'],
             'DNS_FLAG_REASON:' + by_flag['stderr_last'])
     CASES['dns_bootstrap_rejected'] = {'profile_endpoints': by_profile,

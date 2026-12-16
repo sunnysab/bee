@@ -74,11 +74,8 @@ fn missing_extra_or_relative_arguments_fail_before_any_file_is_written() {
             &["--unknown", "value", output][..],
             "BAD_PROVISION_ARGUMENTS",
         ),
-        // 输出路径出现在选项之前。
-        (
-            &[output, "--prefix", "172.29.0.0/16"][..],
-            "BAD_PROVISION_ARGUMENTS",
-        ),
+        // 输出路径之后仍须提供完整的选项值。
+        (&[output, "--prefix"][..], "BAD_PROVISION_ARGUMENTS"),
         // 两个位置参数。
         (&[output, output][..], "BAD_PROVISION_ARGUMENTS"),
         // 缺 `--prefix` 的值之后还跟着位置参数。
@@ -93,14 +90,25 @@ fn missing_extra_or_relative_arguments_fail_before_any_file_is_written() {
             &["--member-config", "member.toml", output][..],
             "BAD_PROVISION_ARGUMENTS",
         ),
-        // 只是把绝对路径写错位置也不行。
+        // 旧参数即使给出完整的绝对路径也应被拒绝。
+        (
+            &["--member-config", member.as_str(), output][..],
+            "BAD_PROVISION_ARGUMENTS",
+        ),
         (
             &["--member-config", member.as_str()][..],
             "BAD_PROVISION_ARGUMENTS",
         ),
     ] {
         let arguments: Vec<&OsStr> = arguments.iter().map(OsStr::new).collect();
-        assert_eq!(rejected(cli(&arguments)), expected, "{arguments:?}");
+        let result = cli(&arguments);
+        if expected == "BAD_PROVISION_ARGUMENTS" {
+            assert_eq!(result.status.code(), Some(2), "{arguments:?}");
+            assert!(result.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&result.stderr).starts_with("BAD_ARGUMENTS"));
+        } else {
+            assert_eq!(rejected(result), expected, "{arguments:?}");
+        }
         assert!(!dir.join("host.toml").exists(), "{arguments:?}");
     }
 }

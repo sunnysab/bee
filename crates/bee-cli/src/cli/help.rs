@@ -32,112 +32,7 @@ const fn leaf(name: &'static str, arguments: &'static str, summary: &'static str
     }
 }
 
-#[cfg(target_os = "linux")]
-const READ_ONLY: &str = "[--socket PATH] [--admin-key FILE] [--json]";
-
 static DOMAINS: &[Command] = &[
-    #[cfg(target_os = "linux")]
-    group(
-        "member",
-        "Run, inspect and enroll a member",
-        &[
-            leaf(
-                "run",
-                "[--mode host|userspace] [--policy FILE] <config-file|state-dir>",
-                "Run a foreground member (defaults to host; userspace does not open a TUN)",
-            ),
-            leaf("status", READ_ONLY, "Read node status"),
-            leaf(
-                "stop",
-                "[--socket PATH]",
-                "Stop a member through its local control socket",
-            ),
-            leaf(
-                "show",
-                "[--socket PATH]",
-                "Show peers, routes and path traffic",
-            ),
-            leaf(
-                "stats",
-                "[--socket PATH] [--json]",
-                "Print process-lifetime counters (bee.stats.v1 with --json)",
-            ),
-            leaf(
-                "bench",
-                "[--socket PATH] [--json] [--channel udp4|udp6|tcp4|tcp6] <NodeID|IPv4|IPv6>",
-                "Measure throughput to one permitted member",
-            ),
-            leaf("connectivity", READ_ONLY, "Read local connectivity status"),
-            leaf(
-                "init",
-                "<profile> <state-dir>",
-                "Create a device identity from a trusted network profile",
-            ),
-            leaf(
-                "discovery",
-                "[--announce] [--secret FILE] <profile> <state-dir>",
-                "Create discovery material for the pinned bootstrap",
-            ),
-            leaf(
-                "join",
-                "--package DIR [--bind IP:PORT|IFACE:PORT]... [--bootstrap TICKET IP:PORT]... [--local-socket] [--config-output PATH] <state-dir> | --ticket FILE --network PROFILE [--bootstrap HOST:PORT] [--bind IP:PORT|IFACE:PORT]... [--announce] [--replace-config] [--node-config | --config-output PATH] <state-dir>",
-                "Join with a package or a ticket and trusted profile; an old package still exposes its permanent certificate",
-            ),
-            leaf(
-                "host-config",
-                "[--tun-name NAME] [--prefix CIDR]... [--coexist-fwmark MARK/MASK@PRIO]... <output>",
-                "Write the root-owned host TUN configuration",
-            ),
-            group(
-                "rejoin",
-                "Renew the identity of a managed member offline",
-                &[
-                    leaf(
-                        "begin",
-                        "<config>",
-                        "Request a fresh identity for a managed member",
-                    ),
-                    leaf(
-                        "issue",
-                        "<config>",
-                        "Authorize a managed member's rejoin request",
-                    ),
-                ],
-            ),
-        ],
-    ),
-    #[cfg(windows)]
-    group(
-        "member",
-        "Join and run a member",
-        &[
-            leaf(
-                "join",
-                "--package DIR [--config-output PATH] <state-dir>",
-                "Join with an offline member package",
-            ),
-            leaf(
-                "run",
-                "[--mode host|userspace] <config>",
-                "Run a foreground member (default: userspace; host requires elevation)",
-            ),
-            leaf(
-                "status",
-                "--socket PIPE [--admin-key FILE] [--json]",
-                "Read node status",
-            ),
-            leaf(
-                "stop",
-                "--socket PIPE",
-                "Stop a member through its local control pipe",
-            ),
-            leaf(
-                "bench",
-                "--socket PIPE [--channel udp4|udp6|tcp4|tcp6] [--json] <NODE_ID|IP>",
-                "Measure a ready member path",
-            ),
-        ],
-    ),
     #[cfg(target_os = "linux")]
     group(
         "network",
@@ -715,9 +610,7 @@ pub(super) fn print(command: &Resolved<'_>) {
     }
     println!("\nOptions:\n  -h, --help       Show help for this command");
     #[cfg(target_os = "linux")]
-    if command.domain == "admin"
-        || command.domain == "member" && matches!(*name, "status" | "connectivity")
-    {
+    if command.domain == "admin" {
         println!(
             "  --socket PATH    Socket override (defaults to /run/bee/home/admin.sock with\n                   --admin-key, /run/bee/home/member.sock otherwise)\n  --admin-key FILE Authenticate with this admin identity\n  --json           Emit machine-readable JSON"
         );
@@ -747,19 +640,6 @@ pub(super) fn print(command: &Resolved<'_>) {
         println!(
             "\nPrincipal is a principal ID, not a NodeID. Times are Unix seconds; not-before defaults to now, expires to never.\nMask bits (combine by addition or bitwise OR):\n  MANAGE_MEMBERS {MANAGE_MEMBERS}\n  MANAGE_ACL {MANAGE_ACL}\n  ALLOCATE_ADDRESSES {ALLOCATE_ADDRESSES}\n  MANAGE_IP_POOLS {MANAGE_IP_POOLS}\n  PUBLISH_SERVICES {PUBLISH_SERVICES}\n  MANAGE_PEERING {MANAGE_PEERING}\n  DELEGATE_ADMIN {DELEGATE_ADMIN}"
         );
-    }
-    #[cfg(target_os = "linux")]
-    if command.domain == "member" {
-        match *name {
-            "run" => println!(
-                "\nAn absolute, owner-only (0700) state directory selects member.toml inside it. Pass custom configuration files directly.\n\nModes:\n  host       Open a TUN in the current network namespace. Requires CAP_NET_ADMIN and access to /dev/net/tun.\n  userspace  Run without a TUN or kernel routes.\n\nBoth modes stop through the local control socket or on SIGINT/SIGTERM."
-            ),
-            "join" => println!(
-                "  --package DIR          Use absolute package and state paths. Options between DIR and <state-dir> may appear in any order. Creates member.toml in the private (0700) state directory by default.\n  --bind IP:PORT|IFACE:PORT  Repeat up to four times for local listeners.\n  --bootstrap TICKET IP:PORT  With a package, repeat for up to four absolute ticket paths and four distinct literal endpoints per ticket.\n  --local-socket         With a package, use member.sock inside the state directory.\n  --replace-config       Ticket mode only. Save the old configuration as <name>.previous\n  --node-config          Write node.toml instead of member.toml\n  --config-output PATH   Write to this absolute, canonical file path instead; its parent\n                         must be a real directory owned by you with no group or other access.\n                         Mutually exclusive with --node-config; does not change service configuration."
-            ),
-            "bench" => print!("{}", crate::bench_cli::help_details()),
-            _ => {}
-        }
     }
     #[cfg(feature = "test-harness")]
     if command.domain == "tools" && *name == "scenario" {

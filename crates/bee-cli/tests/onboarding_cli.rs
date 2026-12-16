@@ -98,7 +98,7 @@ impl Lab {
     }
 
     /// 私有 DHT 使用自己签发的 bootstrap 票据，不与成员引导用的票据混用；地址固定落在
-    /// loopback 内，测试因此不需要命令行 `--bootstrap`。
+    /// loopback 内，测试因此不需要命令行 `--bootstrap-endpoint`。
     fn discovery_profile(&self, dht: Value) -> PathBuf {
         let mut value: Value =
             bee_node::toml_config::value_tree(&fs::read(self.profile(None)).unwrap()).unwrap();
@@ -237,7 +237,7 @@ fn join_writes_one_protected_member_configuration() {
     let profile = lab.profile(Some([PROFILE_BOOTSTRAP]));
     let value = success(lab.join(
         &profile,
-        &[OsStr::new("--bootstrap"), OsStr::new(BOOTSTRAP)],
+        &[OsStr::new("--bootstrap-endpoint"), OsStr::new(BOOTSTRAP)],
     ));
     assert_eq!(value["event"], "joined");
     assert_eq!(value["network"], hex(&NETWORK));
@@ -305,7 +305,7 @@ fn join_writes_one_protected_member_configuration() {
         }])
     );
 
-    // 省略 --bootstrap 时使用 profile 里钉住的候选地址。
+    // 省略 --bootstrap-endpoint 时使用 profile 里钉住的候选地址。
     let second = directory(lab.root(), "device-b");
     let identity = bee_node::identity::create(&second.join("identity")).unwrap();
     let second_ticket = lab.root().join("device-b.ticket");
@@ -382,11 +382,11 @@ fn join_rejects_wildcard_multicast_and_malformed_addresses() {
         ("--bind", "239.1.1.1:47817"),
         ("--bind", "127.0.0.1:0"),
         ("--bind", "192.0.2.1:47817"),
-        ("--bootstrap", "0.0.0.0:47818"),
-        ("--bootstrap", "239.1.1.1:47818"),
-        ("--bootstrap", "127.0.0.1:0"),
-        ("--bootstrap", "192.0.2.1:47818"),
-        ("--bootstrap", "not-an-address"),
+        ("--bootstrap-endpoint", "0.0.0.0:47818"),
+        ("--bootstrap-endpoint", "239.1.1.1:47818"),
+        ("--bootstrap-endpoint", "127.0.0.1:0"),
+        ("--bootstrap-endpoint", "192.0.2.1:47818"),
+        ("--bootstrap-endpoint", "not-an-address"),
     ] {
         let error = rejected(lab.join(&profile, &[OsStr::new(flag), OsStr::new(value)]));
         let expected = if flag == "--bind" {
@@ -400,7 +400,7 @@ fn join_rejects_wildcard_multicast_and_malformed_addresses() {
 }
 
 #[test]
-fn missing_extra_or_reordered_arguments_fail_before_any_file_is_written() {
+fn missing_extra_or_conflicting_arguments_fail_before_any_file_is_written() {
     let lab = Lab::new("arguments");
     let profile = lab.profile(None);
     let device = lab.device.as_os_str();
@@ -437,6 +437,8 @@ fn missing_extra_or_reordered_arguments_fail_before_any_file_is_written() {
             profile_path,
             OsStr::new("--ticket"),
             ticket_path,
+            OsStr::new("--package"),
+            device,
             device,
         ],
         vec![
@@ -469,8 +471,10 @@ fn missing_extra_or_reordered_arguments_fail_before_any_file_is_written() {
             device,
         ],
     ] {
-        let error = rejected(cli(&args));
-        assert_eq!(error, "BAD_ONBOARDING_ARGUMENTS");
+        let output = cli(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Usage:"));
     }
     assert!(!lab.device.join("member.toml").exists());
 }

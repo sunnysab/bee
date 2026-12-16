@@ -44,10 +44,9 @@ impl Failure {
         Self { code, reason: None }
     }
 
-    /// 调用方据此决定退出码：2 参数，3 拒绝，4 结果未知，5 结果不完整，其余本地失败。
+    /// 调用方据此决定退出码：3 拒绝，4 结果未知，5 结果不完整，其余本地失败。
     pub fn exit_code(&self) -> u8 {
         match self.code {
-            "BENCH_BAD_ARGUMENTS" | "BENCH_BAD_TARGET" | "BENCH_BAD_CHANNEL" => 2,
             "BENCH_CONTROL_REJECTED" => 3,
             "CONTROL_RESULT_UNKNOWN" => 4,
             "BENCH_INCOMPLETE" => 5,
@@ -65,10 +64,26 @@ impl fmt::Display for Failure {
     }
 }
 
-pub fn run(args: &[String]) -> Result<(), Failure> {
-    let args = arguments(args)?;
-    let started = start(&args)?;
-    let mut report = wait(&args, &started)?;
+pub(crate) fn run(mut args: Args) -> std::process::ExitCode {
+    args.target = match parse_target(&args.target) {
+        Ok(target) => target,
+        Err(message) => {
+            eprintln!("{message}");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    match measure(&args) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("BENCH_FAILED: {error}");
+            std::process::ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+fn measure(args: &Args) -> Result<(), Failure> {
+    let started = start(args)?;
+    let mut report = wait(args, &started)?;
     // 指定了单一通道时只呈现出那种传输的结果；其它传输不属于本次请求。
     if let Some(channel) = &args.channel {
         report
@@ -77,9 +92,9 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
     }
     let mut out = std::io::stdout().lock();
     let written = if args.json {
-        write_json(&args, &report, &mut out)
+        write_json(args, &report, &mut out)
     } else {
-        write_text(&args, &report, &mut out)
+        write_text(args, &report, &mut out)
     };
     written.map_err(|_| Failure::new("BENCH_OUTPUT_FAILED"))?;
     // 完整结果已经交付；失败通道或缺失样本只影响退出码，不改成另一份报告。
@@ -131,70 +146,50 @@ fn describe(channel: &Channel) -> String {
     text
 }
 
-struct Args {
+/// 沿已建立的路径测量到授权成员的吞吐量
+#[derive(clap::Args)]
+#[command(
+    after_help = "成员最多测量 30 秒，命令最多等待 35 秒。每轮单向发送至多 1024 块，共 1 MiB。
+速率按首块至末块计时，窗口不足 1 毫秒时不报告速率。短时结果不能代表链路容量。
+
+指标只统计去重后的数据块载荷，不计协议头和传输层重传。
+  rtt            本端应用层请求的往返时间，sent 和 received 为本轮请求计数
+  sent           本端交给发送路径的载荷，每个序号发送一次
+  offered_mbps   发送窗口内的投送速率
+  receive        对端按序号去重的载荷与接收窗口内的速率
+  lost_chunks    发送与接收的块数差，含丢包和接收窗口关闭后抵达的块
+  completed      结束原因，no_summary 表示未收到对端摘要，无法报告接收值
+  reply          本端观察到的回程末跳，varied 表示本轮出现过多个末跳
+
+退出码
+  0  测量完整      1  本地失败或等待超时    2  参数错误
+  3  成员拒绝      4  提交后结果未知        5  通道失败或样本不完整"
+)]
+pub(crate) struct Args {
+    /// 本地控制入口
+    #[arg(long, value_name = "PATH")]
+    #[cfg_attr(target_os = "linux", arg(default_value = MEMBER_SOCKET))]
     socket: PathBuf,
-    /// 已规范化的全 Node ID 或字面量 IP，交给 owner。
+    /// 完整节点 ID 或 IPv4、IPv6 地址，不解析名称
+    #[arg(value_name = "NODE_ID|IP")]
     target: String,
-    /// 只测这一种传输；缺省由 owner 依次测当前可用通道。
+    /// 仅测量指定传输通道，默认依次测量可用通道
+    #[arg(long, value_parser = TRANSPORTS)]
     channel: Option<String>,
+    /// 输出单行 bee.bench.v1 JSON
+    #[arg(long)]
     json: bool,
 }
 
-fn arguments(args: &[String]) -> Result<Args, Failure> {
-    let mut socket = None;
-    let mut channel = None;
-    let mut json = false;
-    let mut target = None;
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].as_str();
-        index += 1;
-        match arg {
-            "--json" if !json => json = true,
-            "--socket" if socket.is_none() => match args.get(index) {
-                Some(path) if !path.is_empty() => {
-                    socket = Some(PathBuf::from(path));
-                    index += 1;
-                }
-                _ => return Err(Failure::new("BENCH_BAD_ARGUMENTS")),
-            },
-            "--channel" if channel.is_none() => match args.get(index).map(String::as_str) {
-                Some(value) if TRANSPORTS.contains(&value) => {
-                    channel = Some(value.to_string());
-                    index += 1;
-                }
-                Some(_) => return Err(Failure::new("BENCH_BAD_CHANNEL")),
-                None => return Err(Failure::new("BENCH_BAD_ARGUMENTS")),
-            },
-            value if value.starts_with('-') => return Err(Failure::new("BENCH_BAD_ARGUMENTS")),
-            value if target.is_none() => target = Some(value),
-            _ => return Err(Failure::new("BENCH_BAD_ARGUMENTS")),
-        }
-    }
-    let target = target.ok_or_else(|| Failure::new("BENCH_BAD_ARGUMENTS"))?;
-    // 只接受真正的全 Node ID 或字面量 IP：不做名字解析，也不接受部分 ID。
-    let target = parse_target(target).ok_or_else(|| Failure::new("BENCH_BAD_TARGET"))?;
-    #[cfg(target_os = "linux")]
-    let socket = socket.unwrap_or_else(|| PathBuf::from(MEMBER_SOCKET));
-    #[cfg(windows)]
-    let socket = socket.ok_or_else(|| Failure::new("BENCH_BAD_ARGUMENTS"))?;
-    Ok(Args {
-        socket,
-        target,
-        channel,
-        json,
-    })
-}
-
 /// 全 Node ID 交给 owner 时用小写（成员标识本来就是小写 hex）；字面量 IP 统一成标准写法。
-fn parse_target(value: &str) -> Option<String> {
+fn parse_target(value: &str) -> Result<String, &'static str> {
     if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Some(value.to_ascii_lowercase());
+        return Ok(value.to_ascii_lowercase());
     }
     value
         .parse::<IpAddr>()
-        .ok()
         .map(|address| address.to_string())
+        .map_err(|_| "BENCH_BAD_TARGET：请指定完整节点 ID 或 IP 地址")
 }
 
 fn lower_hex(value: &str) -> bool {
@@ -762,49 +757,4 @@ fn write_json(args: &Args, report: &Report, out: &mut impl Write) -> std::io::Re
     let line = serde_json::to_string(&document(args, report))
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
     writeln!(out, "{line}")
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn help_details() -> String {
-    format!(
-        "  --channel NAME         Measure only one transport: udp4, udp6, tcp4 or tcp6
-  --json                 Print one {SCHEMA} document on a single line
-  --socket PATH          Local control socket (default {MEMBER_SOCKET})
-
-Measure how one permitted member answers over the paths this member already installed.
-The target is a full node ID or a literal IPv4/IPv6 address; names are not resolved.
-The daemon stops measuring after 30 seconds and this command waits up to 35 seconds.
-
-What the report means:
-  rtt            application probe round trips of this member; sent/received count
-                 requests in this round
-  bytes / mbps   unique Chunk payload only, excluding Bench, DATA, HopAuth and
-                 transport retransmits; not wire bytes and not a peak
-  sent           Chunk payload this member actually handed to the send path, with
-                 the first-to-last-block window; every sequence is sent once
-  offered_mbps   that same payload as a rate over the first-to-last-block window
-  receive        the same payload as counted by the peer, deduplicated by sequence,
-                 timed on the peer from its first to its last received block
-  lost_chunks    sent chunks minus counted chunks; includes real loss and chunks
-                 that arrived after the peer closed its receive window
-  completed      why the channel stopped: summary, no_summary, channel_timeout,
-                 run_timeout or send_error; no_summary means the peer never
-                 answered and no receive number is reported
-  reply          the return direction's inbound last hop observed by this member;
-                 it is not the peer's first hop
-  reply.varied   the same round saw more than one return inbound last hop
-
-Both rates cover one short window (at most 1 MiB in up to 1024 blocks). Treat them
-as repeatable numbers for this pair and path, not as a steady-state ceiling and not
-as link capacity; a run that finishes in under a millisecond reports no rate.
-
-Exit status:
-  0  measured and complete
-  1  local failure, including no answer within 35 seconds
-  2  bad arguments
-  3  rejected by the daemon
-  4  result unknown after submission
-  5  measured, but a channel failed or a sample is missing
-"
-    )
 }

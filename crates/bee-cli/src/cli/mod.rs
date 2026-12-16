@@ -7,11 +7,10 @@ mod doctor;
 #[cfg(target_os = "linux")]
 mod guest;
 mod help;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod member;
 #[cfg(windows)]
-#[path = "member_windows.rs"]
-mod member;
+mod member_windows;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]
@@ -49,7 +48,8 @@ struct Cli {
 enum Command {
     /// 管理成员、运行节点和查看连接
     #[cfg(any(target_os = "linux", windows))]
-    Member(help::Arguments),
+    #[command(subcommand)]
+    Member(member::Command),
     /// 运行访客或创建访客密钥
     #[cfg(target_os = "linux")]
     #[command(subcommand)]
@@ -82,11 +82,22 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         match Cli::try_parse_from(std::iter::once("bee").chain(args.iter().map(String::as_str))) {
             Ok(cli) => cli,
             Err(error) => {
-                if error.kind() == clap::error::ErrorKind::InvalidSubcommand {
-                    eprintln!("未知命令，请查看 bee --help。");
-                }
-                if error.use_stderr() && args.first().is_some_and(|arg| arg == "doctor") {
-                    eprintln!("DOCTOR_BAD_ARGUMENTS");
+                if error.use_stderr() {
+                    let code = match args {
+                        [group, ..] if group == "doctor" => "DOCTOR_BAD_ARGUMENTS",
+                        [group, action, ..] if group == "member" && action == "bench" => {
+                            if error.kind() == clap::error::ErrorKind::InvalidValue {
+                                "BENCH_BAD_CHANNEL"
+                            } else {
+                                "BENCH_BAD_ARGUMENTS"
+                            }
+                        }
+                        _ if error.kind() == clap::error::ErrorKind::InvalidSubcommand => {
+                            "未知命令"
+                        }
+                        _ => "BAD_ARGUMENTS",
+                    };
+                    eprintln!("{code}");
                 }
                 let _ = error.print();
                 return ExitCode::from(error.exit_code() as u8);
@@ -104,7 +115,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         #[cfg(target_os = "linux")]
         Some(Command::Guest(command)) => guest::run(command),
         #[cfg(any(target_os = "linux", windows))]
-        Some(Command::Member(args)) => dispatch("member", &args.values),
+        Some(Command::Member(command)) => member::run(command),
         #[cfg(target_os = "linux")]
         Some(Command::Network(args)) => dispatch("network", &args.values),
         #[cfg(any(target_os = "linux", windows))]
@@ -138,8 +149,6 @@ fn dispatch(domain: &str, args: &[String]) -> ExitCode {
     }
     let leaf = command.entry.name;
     match command.domain {
-        #[cfg(any(target_os = "linux", windows))]
-        "member" => member::dispatch(leaf, command.tail),
         #[cfg(target_os = "linux")]
         "network" if leaf == "create" => network::dispatch(command.tail),
         #[cfg(target_os = "linux")]
@@ -147,7 +156,7 @@ fn dispatch(domain: &str, args: &[String]) -> ExitCode {
             network::member::dispatch(leaf, command.tail)
         }
         #[cfg(windows)]
-        "identity" => member::identity(leaf, command.tail),
+        "identity" => member_windows::identity(leaf, command.tail),
         #[cfg(target_os = "linux")]
         "identity" | "network" | "ticket" => provision::dispatch(leaf, command.tail),
         #[cfg(target_os = "linux")]

@@ -64,7 +64,7 @@ fn member_cli_does_not_offer_network_fixture_modes() {
 #[test]
 fn subcommand_help_exits_zero_before_reading_inputs() {
     for (path, option) in [
-        (&["member", "run"][..], "--mode host|userspace"),
+        (&["member", "run"][..], "--mode <MODE>"),
         (&["member", "run"], "--policy"),
         (&["member", "status"], "--admin-key"),
         (&["member", "connectivity"], "--json"),

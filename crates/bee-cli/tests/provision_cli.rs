@@ -78,6 +78,13 @@ fn host_config_rejects_bad_coexist_flags_before_writing() {
             .arg(&file)
             .output()
             .unwrap();
+        if flags.last() == Some(&"--coexist-fwmark") {
+            assert_eq!(output.status.code(), Some(2));
+            assert!(output.stdout.is_empty());
+            assert!(stderr(&output).starts_with("BAD_ARGUMENTS"));
+            assert!(!file.exists());
+            continue;
+        }
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         assert!(

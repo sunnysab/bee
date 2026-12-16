@@ -183,14 +183,14 @@ fn member_mode_is_selected_by_args_not_config() {
             &["member", "run", "--mode", "daemon"],
             json!({"control_socket": socket}),
             2,
-            "--mode requires host or userspace",
+            "possible values: host, userspace",
         ),
         (
             2,
             &["member", "run", "--mode", "once"],
             json!({"control_socket": socket}),
             2,
-            "--mode requires host or userspace",
+            "possible values: host, userspace",
         ),
         (
             3,
