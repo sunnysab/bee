@@ -22,8 +22,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "linux")]
-use crate::cli::MEMBER_SOCKET;
 /// 轮询间隔远短于 daemon 的单项时限；总等待覆盖 daemon 的 30 秒上限。
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const WAIT_LIMIT: Duration = Duration::from_secs(35);
@@ -72,6 +70,24 @@ pub(crate) fn run(mut args: Args) -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
+    args.control.with_member(|socket| {
+        finish(Measurement {
+            socket,
+            target: args.target,
+            channel: args.channel,
+            json: args.json,
+        })
+    })
+}
+
+struct Measurement {
+    socket: PathBuf,
+    target: String,
+    channel: Option<String>,
+    json: bool,
+}
+
+fn finish(args: Measurement) -> std::process::ExitCode {
     match measure(&args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -81,7 +97,7 @@ pub(crate) fn run(mut args: Args) -> std::process::ExitCode {
     }
 }
 
-fn measure(args: &Args) -> Result<(), Failure> {
+fn measure(args: &Measurement) -> Result<(), Failure> {
     let started = start(args)?;
     let mut report = wait(args, &started)?;
     // 指定了单一通道时只呈现出那种传输的结果；其它传输不属于本次请求。
@@ -166,10 +182,8 @@ fn describe(channel: &Channel) -> String {
   3  成员拒绝      4  提交后结果未知        5  通道失败或样本不完整"
 )]
 pub(crate) struct Args {
-    /// 本地控制入口
-    #[arg(long, value_name = "PATH")]
-    #[cfg_attr(target_os = "linux", arg(default_value = MEMBER_SOCKET))]
-    socket: PathBuf,
+    #[command(flatten)]
+    control: crate::cli::Endpoint,
     /// 完整节点 ID 或 IPv4、IPv6 地址，不解析名称
     #[arg(value_name = "NODE_ID|IP")]
     target: String,
@@ -203,7 +217,7 @@ struct Started {
     peer: String,
 }
 
-fn start(args: &Args) -> Result<Started, Failure> {
+fn start(args: &Measurement) -> Result<Started, Failure> {
     let mut command = json!({"op": "bench_start", "target": args.target.as_str()});
     if let Some(channel) = &args.channel {
         command["channel"] = json!(channel);
@@ -244,7 +258,7 @@ fn control(socket: &Path, command: &Value) -> Result<Value, Failure> {
 }
 
 /// 轮询到 `done` 或总时限。每次响应都核对 run 与对端，不把别的运行结果当成本次结果。
-fn wait(args: &Args, started: &Started) -> Result<Report, Failure> {
+fn wait(args: &Measurement, started: &Started) -> Result<Report, Failure> {
     let deadline = Instant::now() + WAIT_LIMIT;
     loop {
         let command = json!({"op": "bench_status", "run_id": started.run_id.as_str()});
@@ -571,7 +585,7 @@ fn loss(rtt: &Rtt) -> String {
     format!("{:.3}%", loss * 100.0)
 }
 
-fn write_text(args: &Args, report: &Report, out: &mut impl Write) -> std::io::Result<()> {
+fn write_text(args: &Measurement, report: &Report, out: &mut impl Write) -> std::io::Result<()> {
     let failures = report
         .channels
         .iter()
@@ -736,7 +750,7 @@ struct Document<'a> {
     channels: &'a [Channel],
 }
 
-fn document<'a>(args: &'a Args, report: &'a Report) -> Document<'a> {
+fn document<'a>(args: &'a Measurement, report: &'a Report) -> Document<'a> {
     Document {
         schema: SCHEMA,
         event: "bench_status",
@@ -752,7 +766,7 @@ fn document<'a>(args: &'a Args, report: &'a Report) -> Document<'a> {
     }
 }
 
-fn write_json(args: &Args, report: &Report, out: &mut impl Write) -> std::io::Result<()> {
+fn write_json(args: &Measurement, report: &Report, out: &mut impl Write) -> std::io::Result<()> {
     // 一行纯 JSON；字段顺序由 `Document` 的声明给出。
     let line = serde_json::to_string(&document(args, report))
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;

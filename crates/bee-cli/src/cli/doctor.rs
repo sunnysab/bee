@@ -15,7 +15,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const DEFAULT_CONFIG: &str = "/etc/bee/member/member.toml";
 const DEFAULT_PORT: u16 = 51830;
 
 #[derive(Serialize)]
@@ -95,10 +94,13 @@ pub(super) struct Options {
     #[arg(long, group = "service", requires = "target", value_name = "PORT", value_parser = port)]
     udp: Option<std::num::NonZeroU16>,
     /// 成员配置文件
-    #[arg(long, default_value = DEFAULT_CONFIG, value_name = "FILE")]
-    config: PathBuf,
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// 从注册表读取指定实例的配置和控制入口
+    #[arg(long,conflicts_with_all=["socket","config"],value_name="NAME")]
+    instance: Option<bee_local_config::network_registry::Instance>,
     /// 覆盖配置中的本地控制入口
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, requires = "config", value_name = "PATH")]
     socket: Option<PathBuf>,
     /// 只检查指定项目，目标模式仅支持 connectivity
     #[arg(long, value_enum)]
@@ -601,7 +603,21 @@ fn inspect(options: &Options) -> Report {
     if options.only == Some(Section::Version) {
         return report;
     }
-    let (config, owner) = match load_config(&options.config) {
+    let path = match &options.config {
+        Some(path) => path.clone(),
+        None => match bee_local_config::network_registry::resolve(options.instance.as_ref()) {
+            Ok(network) => network.member_config,
+            Err(error) => {
+                report.add(
+                    "config",
+                    Level::Error,
+                    format!("{error}。也可用 --config 指定成员配置文件。"),
+                );
+                return report;
+            }
+        },
+    };
+    let (config, owner) = match load_config(&path) {
         Ok(config) => config,
         Err(error) => {
             report.add("config", Level::Error, error);
@@ -612,10 +628,7 @@ fn inspect(options: &Options) -> Report {
         report.add(
             "config",
             Level::Ok,
-            format!(
-                "{}：TOML 解析成功，未完整验证服务配置",
-                options.config.display()
-            ),
+            format!("{}：TOML 解析成功，未完整验证服务配置", path.display()),
         );
     }
     if options.only == Some(Section::Config) {

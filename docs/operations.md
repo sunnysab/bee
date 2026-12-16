@@ -34,7 +34,7 @@
 
 ## 按目标地址和端口诊断
 
-在 Linux 发起端以成员运行用户执行，确保能读取受保护的成员配置和本地控制套接字。默认配置为 `/etc/bee/member/member.toml`，可用 `--config FILE` 指定。默认读取配置中的 `control_socket`，用 `--socket PATH` 覆盖时请确认它属于同一成员。目标须为 IPv4 或 IPv6 地址，`--tcp` 和 `--udp` 二选一，目的端口范围为 1 至 65535。
+在 Linux 发起端以成员运行用户执行，确保能读取受保护的成员配置和本地控制套接字。默认通过注册表选择配置，可用 `--instance NAME` 选择实例或用 `--config FILE` 直接指定。默认读取配置中的 `control_socket`，用 `--socket PATH` 覆盖时请确认它属于同一成员。目标须为 IPv4 或 IPv6 地址，`--tcp` 和 `--udp` 二选一，目的端口范围为 1 至 65535。
 
 ```sh
 bee doctor --target 10.42.0.8 --tcp 443

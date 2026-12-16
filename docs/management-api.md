@@ -2,10 +2,15 @@
 
 版本 1 为 Linux Unix socket 上的逐行 JSON RPC。成员配置见[成员本地控制](member-daemon.md#控制权限与结果)。此页只描述下列本机方法；不提供远程管理、多个配置公钥、强同 UID 隔离、事件历史重放或 Guest 私钥导出。
 
+Linux 上，`member status`、`member connectivity`、`member show`、`member stats`、`member bench`、`member stop` 和在线管理命令可以用 `--socket PATH` 直接连接，也可以用 `--instance NAME` 选择已启用的实例。两个选项互斥。使用管理身份时，注册实例必须配置 `admin_socket`。显式指定路径会跳过注册表。
+
+未指定目标时读取 `/etc/bee/networks.d`，只启用一个实例时自动选中。多个实例同时启用时，可以在其中一个注册项写入 `default = true`。默认实例不唯一或存在无法验证的注册项时，命令会报错。读取注册表还须能够以成员运行用户的身份读取成员配置和票据。仅有控制套接字权限的用户请指定 `--socket`。离线治理轮换不读取注册表。
+
+
 ## 连接与消息
 
-- `member.sock`（缺省 `/run/bee/home/member.sock`）在打包服务中为 `bee:bee`、权限 `0660`，父目录为 `0755`；受信的 `bee` 组成员和 root 可连接，服务端不比较调用者 UID。版本化 API 支持 `node.status`、`connectivity.status`、无作者参数的 `management.head`、`management.op_status`、`members.get`、`acl.evaluate` 六项读取。成员控制还包含 `stop`，并非只读入口。
-- `admin.sock`（缺省 `/run/bee/home/admin.sock`，权限 `0600`）限制同 UID，且需证明持有 `admin_public_key` 对应私钥。服务端发送一行 `{"v":1,"network":"…","nonce":"…"}`；网络标识为 6 字节，CSPRNG nonce 为 32 字节，均以小写十六进制表示。客户端用 Ed25519 签名 `"bee-admin-request-v1\0" || network[6] || nonce[32] || SHA-256(request_bytes)[32]`，摘要不含末尾换行。发送 64 字节签名的十六进制、ASCII 空格、原始 JSON 请求、一字节 LF。请求原文不能含 CR/LF。私钥不通过 socket。每项权限从当前治理状态重新检查；同 UID 和配置公钥均不替代治理能力。使用管理 CLI 时 `--admin-key FILE` 选本地签名文件，`--socket PATH` 可覆盖默认地址。
+- `member.sock`（实例路径 `/run/bee/<实例名>/member.sock`）在打包服务中为 `bee:bee`、权限 `0660`，父目录为 `0755`；受信的 `bee` 组成员和 root 可连接，服务端不比较调用者 UID。版本化 API 支持 `node.status`、`connectivity.status`、无作者参数的 `management.head`、`management.op_status`、`members.get`、`acl.evaluate` 六项读取。成员控制还包含 `stop`，并非只读入口。
+- `admin.sock`（由成员配置指定，权限 `0600`）限制同 UID，且需证明持有 `admin_public_key` 对应私钥。服务端发送一行 `{"v":1,"network":"…","nonce":"…"}`；网络标识为 6 字节，CSPRNG nonce 为 32 字节，均以小写十六进制表示。客户端用 Ed25519 签名 `"bee-admin-request-v1\0" || network[6] || nonce[32] || SHA-256(request_bytes)[32]`，摘要不含末尾换行。发送 64 字节签名的十六进制、ASCII 空格、原始 JSON 请求、一字节 LF。请求原文不能含 CR/LF。私钥不通过 socket。每项权限从当前治理状态重新检查；同 UID 和配置公钥均不替代治理能力。使用管理 CLI 时 `--admin-key FILE` 选本地签名文件，`--socket PATH` 可覆盖默认地址。
 - 请求如 `{"v":1,"id":"check-1","method":"node.status","params":{}}`；需要幂等的请求另加 `idempotency_key`。`id` 为 1–128 UTF-8 字节，`method` 最多 64 字节；拒绝未知信封字段、重复键和不符合方法结构的参数。成功 `{"v":1,"id":"check-1","result":…}`；失败用 `error:{code,message,retryable,details?}`，超长 ID 的错误回帧使用 `null`。`code` 表示失败类别，`retryable` 表示此次请求能否按原参数重试；`WAIT_TIMEOUT` 的 `details` 是当前操作状态，无法获取时为 `null`。
 - 普通连接一请求一响应，最多八个连接，普通期限 5 秒。输入 ≤64 KiB、输出 ≤256 KiB，不交付截断的 JSON。定长标识符用小写十六进制，秒与较大的序号按字段用规范十进制字符串（无前导零，零写 `"0"`）。
 - 本页列出的 `bee admin` 命令可用 `--help` 查看完整参数，查询默认向 stdout 写入文本，脚本读取结构化结果时请显式指定 `--json`。退出码 `0` 表示结果已交付，`2` 为参数错误，`3` 为服务端明确拒绝，`4` 为结果未知或写结果无法交付，`5` 表示已输出结果但缺少票据、rejoin 请求或完整的终态 bench 测量。其他本机错误为 `1`。

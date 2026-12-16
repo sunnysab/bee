@@ -78,7 +78,18 @@ impl<'a> Args<'a> {
     fn client(&mut self) -> Result<Client> {
         Connection {
             admin_key: self.take("--admin-key").map(PathBuf::from),
-            socket: self.take("--socket").map(PathBuf::from),
+            endpoint: super::Endpoint {
+                socket: self.take("--socket").map(PathBuf::from),
+                instance: self
+                    .take("--instance")
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(
+                        |error: bee_local_config::network_registry::SelectionError| {
+                            CliError(error.to_string(), 2)
+                        },
+                    )?,
+            },
             json: self.flag("--json"),
         }
         .client()
@@ -334,9 +345,8 @@ pub(super) fn dispatch(matches: &clap::ArgMatches) -> ExitCode {
 
 #[derive(clap::Args)]
 pub(super) struct Connection {
-    /// 本地控制入口
-    #[arg(long, value_name = "PATH")]
-    socket: Option<PathBuf>,
+    #[command(flatten)]
+    endpoint: super::Endpoint,
     /// 用于管理认证的身份文件
     #[arg(long, value_name = "FILE")]
     admin_key: Option<PathBuf>,
@@ -347,18 +357,22 @@ pub(super) struct Connection {
 
 impl Connection {
     fn client(self) -> Result<Client> {
+        let socket = self
+            .endpoint
+            .resolve(self.admin_key.is_some())
+            .map_err(|error| {
+                CliError(
+                    format!(
+                        "INSTANCE_SELECTION_FAILED: {error}。也可用 --socket 显式指定控制入口。"
+                    ),
+                    1,
+                )
+            })?;
         let admin = self
             .admin_key
             .as_deref()
             .map(bee_node::identity::load)
             .transpose()?;
-        let socket = self.socket.unwrap_or_else(|| {
-            if admin.is_some() {
-                PathBuf::from("/run/bee/home/admin.sock")
-            } else {
-                PathBuf::from(super::MEMBER_SOCKET)
-            }
-        });
         Ok(Client {
             socket,
             admin,

@@ -1,8 +1,8 @@
 mod join;
 
+use super::{Endpoint, output::report, result};
 #[cfg(target_os = "linux")]
-use super::{MEMBER_SOCKET, admin, tools};
-use super::{output::report, result};
+use super::{admin, tools};
 #[cfg(target_os = "linux")]
 use crate::{inspect, onboarding};
 use bee_core::Error;
@@ -23,7 +23,13 @@ pub(super) enum Command {
         #[arg(long, value_name = "FILE")]
         policy: Option<PathBuf>,
         /// 成员配置文件，Linux 也可指定含 member.toml 的私有状态目录
-        config: PathBuf,
+        #[cfg_attr(target_os = "linux", arg(required_unless_present = "instance"))]
+        #[cfg_attr(windows, arg(required = true))]
+        config: Option<PathBuf>,
+        /// 从注册表读取指定实例的成员配置
+        #[cfg(target_os = "linux")]
+        #[arg(long, conflicts_with = "config", value_name = "NAME")]
+        instance: Option<bee_local_config::network_registry::Instance>,
     },
     /// 查看节点状态
     #[cfg(target_os = "linux")]
@@ -41,19 +47,19 @@ pub(super) enum Command {
     /// 通过本地控制入口停止成员
     Stop {
         #[command(flatten)]
-        control: Socket,
+        control: Endpoint,
         /// 输出 JSON
         #[arg(long)]
         json: bool,
     },
     /// 查看对端、路由和路径流量
     #[cfg(target_os = "linux")]
-    Show(Socket),
+    Show(Endpoint),
     /// 查看进程启动以来的计数
     #[cfg(target_os = "linux")]
     Stats {
         #[command(flatten)]
-        control: Socket,
+        control: Endpoint,
         /// 输出 bee.stats.v1 JSON
         #[arg(long)]
         json: bool,
@@ -113,14 +119,6 @@ pub(super) enum Command {
     Rejoin(Rejoin),
 }
 
-#[derive(clap::Args)]
-pub(super) struct Socket {
-    /// 本地控制入口
-    #[arg(long, value_name = "PATH")]
-    #[cfg_attr(target_os="linux", arg(default_value=MEMBER_SOCKET))]
-    socket: PathBuf,
-}
-
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub(super) enum RunMode {
     Host,
@@ -149,7 +147,22 @@ pub(super) fn run(command: Command) -> ExitCode {
             config,
             #[cfg(target_os = "linux")]
             policy,
+            #[cfg(target_os = "linux")]
+            instance,
         } => {
+            let config = match config {
+                Some(path) => path,
+                #[cfg(target_os = "linux")]
+                None => match bee_local_config::network_registry::resolve(instance.as_ref()) {
+                    Ok(network) => network.member_config,
+                    Err(error) => {
+                        eprintln!("INSTANCE_SELECTION_FAILED: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                #[cfg(windows)]
+                None => return ExitCode::from(2),
+            };
             let mode = match mode {
                 RunMode::Host => Mode::Host,
                 RunMode::Userspace => Mode::Userspace,
@@ -177,20 +190,22 @@ pub(super) fn run(command: Command) -> ExitCode {
         } => super::member_windows::request(&socket, false, admin_key.as_deref(), json),
         #[cfg(target_os = "linux")]
         Command::Connectivity(options) => admin::read_status(admin::Status::Connectivity, options),
-        Command::Stop { control, json } => {
+        Command::Stop { control, json } => control.with_member(|socket| {
             #[cfg(target_os = "linux")]
             {
-                tools::control(&control.socket, r#"{"op":"stop"}"#, json)
+                tools::control(&socket, r#"{"op":"stop"}"#, json)
             }
             #[cfg(windows)]
             {
-                super::member_windows::request(&control.socket, true, None, json)
+                super::member_windows::request(&socket, true, None, json)
             }
+        }),
+        #[cfg(target_os = "linux")]
+        Command::Show(control) => control.with_member(|socket| show_stats(&socket, false, false)),
+        #[cfg(target_os = "linux")]
+        Command::Stats { control, json } => {
+            control.with_member(|socket| show_stats(&socket, true, json))
         }
-        #[cfg(target_os = "linux")]
-        Command::Show(control) => show_stats(&control.socket, false, false),
-        #[cfg(target_os = "linux")]
-        Command::Stats { control, json } => show_stats(&control.socket, true, json),
         Command::Bench(args) => crate::bench_cli::run(args),
         #[cfg(target_os = "linux")]
         Command::Init {

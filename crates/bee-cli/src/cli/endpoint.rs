@@ -1,0 +1,44 @@
+//! 成员控制入口只在参数解析成功后解析，帮助与版本命令不读取本机文件。
+use std::{path::PathBuf, process::ExitCode};
+
+#[derive(clap::Args)]
+pub(crate) struct Endpoint {
+    /// 本地控制入口，显式指定时跳过实例注册表
+    #[arg(long, value_name = "PATH")]
+    #[cfg_attr(windows, arg(required = true))]
+    pub(super) socket: Option<PathBuf>,
+    /// 已启用的本机实例名
+    #[cfg(target_os = "linux")]
+    #[arg(long, conflicts_with = "socket", value_name = "NAME")]
+    pub(super) instance: Option<bee_local_config::network_registry::Instance>,
+}
+
+impl Endpoint {
+    #[cfg(target_os = "linux")]
+    pub(super) fn resolve(
+        self,
+        admin: bool,
+    ) -> Result<PathBuf, bee_local_config::network_registry::SelectionError> {
+        bee_local_config::network_registry::control_socket(
+            self.socket,
+            self.instance.as_ref(),
+            admin,
+        )
+    }
+
+    pub(crate) fn with_member(self, run: impl FnOnce(PathBuf) -> ExitCode) -> ExitCode {
+        #[cfg(target_os = "linux")]
+        match self.resolve(false) {
+            Ok(socket) => run(socket),
+            Err(error) => {
+                eprintln!("INSTANCE_SELECTION_FAILED: {error}。也可用 --socket 显式指定控制入口。");
+                ExitCode::FAILURE
+            }
+        }
+        #[cfg(windows)]
+        match self.socket {
+            Some(pipe) => run(pipe),
+            None => ExitCode::from(2),
+        }
+    }
+}

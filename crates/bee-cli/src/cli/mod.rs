@@ -4,6 +4,8 @@ use std::process::ExitCode;
 mod admin;
 #[cfg(target_os = "linux")]
 mod doctor;
+#[cfg(any(target_os = "linux", windows))]
+mod endpoint;
 #[cfg(target_os = "linux")]
 mod guest;
 #[cfg(any(target_os = "linux", windows))]
@@ -30,8 +32,8 @@ mod version;
 fn bad_arguments() -> ExitCode {
     ExitCode::from(2)
 }
-#[cfg(target_os = "linux")]
-pub(crate) const MEMBER_SOCKET: &str = "/run/bee/home/member.sock";
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) use endpoint::Endpoint;
 
 use clap::{CommandFactory, Parser};
 

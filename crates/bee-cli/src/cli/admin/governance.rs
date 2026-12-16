@@ -605,6 +605,8 @@ mod tests {
             "--timeout".to_owned(),
             "500".to_owned(),
             "--json".to_owned(),
+            "--socket".to_owned(),
+            "/unused/member.sock".to_owned(),
             "--principal".to_owned(),
             subject.clone(),
             "--mask".to_owned(),

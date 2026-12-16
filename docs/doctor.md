@@ -1,10 +1,10 @@
 # 成员自检
 
-`bee doctor` 在 Linux 上读取成员配置、材料和运行中的本地成员状态，不修改成员配置或治理状态。使用能够读取成员配置、材料和控制 socket 的账号执行；打包服务通常可用 `sudo -u bee`。默认配置为 `/etc/bee/member/member.toml`，其他实例使用 `--config` 指定文件；`--socket` 可覆盖配置中的 `control_socket`。
+`bee doctor` 在 Linux 上读取成员配置、材料和运行中的本地成员状态，不修改成员配置或治理状态。使用能够读取成员配置、材料和控制 socket 的账号执行；打包服务通常可用 `sudo -u bee`。默认按[实例注册表](management-api.md)选择配置。用 `--instance NAME` 指定实例，或用 `--config FILE` 直接指定配置。直接指定配置时可用 `--socket PATH` 覆盖其中的控制入口。
 
 ```bash
 sudo -u bee bee doctor
-sudo -u bee bee doctor --config /etc/bee/member/member.toml --only ports
+sudo -u bee bee doctor --instance office --only ports
 sudo -u bee bee doctor --only dataplane
 sudo -u bee bee doctor --only connectivity
 sudo -u bee bee doctor --json
