@@ -8,6 +8,8 @@ pub mod identity;
 #[cfg(target_os = "linux")]
 pub mod network_registry;
 #[cfg(any(target_os = "linux", windows))]
+pub mod authorization;
+#[cfg(any(target_os = "linux", windows))]
 pub mod management_store;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod journal;

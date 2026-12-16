@@ -3,6 +3,7 @@ use bee_core::RpcFailure;
 #[cfg(target_os = "linux")]
 use crate::permit::HostPermit;
 use crate::{Limits, Node};
+use bee_local_config::authorization;
 use bee_local_config::journal::Journal;
 use bee_core::{
     Error, NodeId, Result,
@@ -50,7 +51,7 @@ pub fn initialize_join(
     }
     let mut authorization_path = sequence.as_os_str().to_owned();
     authorization_path.push(".auth");
-    crate::authorization::Store::open(Path::new(&authorization_path), network, owner, true, true)?
+    authorization::Store::open(Path::new(&authorization_path), network, owner, true, true)?
         .remember(ticket, true, true, false)
 }
 
@@ -66,7 +67,7 @@ pub(crate) struct Startup {
 pub(crate) struct Enrollment {
     pub(crate) management_config: crate::management::Config,
     pub(crate) members: Members,
-    pub(crate) authorization: crate::authorization::Store,
+    pub(crate) authorization: authorization::Store,
     pub(crate) roots: Vec<[u8; 32]>,
     pub(crate) own: Ticket,
     journal: Journal,
@@ -274,7 +275,7 @@ impl Node {
         )?;
         let mut authorization_path = config.sequence_file.as_os_str().to_os_string();
         authorization_path.push(".auth");
-        let mut authorization = crate::authorization::Store::open(
+        let mut authorization = authorization::Store::open(
             std::path::Path::new(&authorization_path),
             network,
             identity.id(),

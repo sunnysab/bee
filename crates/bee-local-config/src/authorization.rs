@@ -1,20 +1,28 @@
 //! Durable receive-side authorization floors; signatures are verified by the caller.
 use bee_core::RpcFailure;
-#[cfg(unix)]
-use crate::fs::slot_checksum;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     identity::node_id,
     membership::{TICKET_LEN, Ticket},
 };
 #[cfg(windows)]
-use bee_local_config::ProtectedDir;
+use crate::ProtectedDir;
 use std::{
     collections::BTreeMap,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
+
+#[cfg(unix)]
+fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    hash.update(prefix);
+    hash.update(bytes);
+    hash.finalize().into()
+}
 
 #[cfg(unix)]
 use std::{
@@ -40,7 +48,7 @@ const LENGTH: usize = PREFIX + 2 * SLOT;
 const DOMAIN: &[u8] = b"mesh-authorization-store-v1\0";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Entry {
+pub struct Entry {
     pub ticket: Ticket,
     pub member: bool,
     pub proven: bool,
@@ -48,7 +56,7 @@ pub(crate) struct Entry {
     pub cached: bool,
 }
 
-pub(crate) struct Store {
+pub struct Store {
     file: File,
     #[cfg(windows)]
     _directory: ProtectedDir,
@@ -125,7 +133,7 @@ fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, BTreeMap<NodeId, 
 
 impl Store {
     /// The host owns the trusted parent directory and verifies ticket signatures before remember.
-    pub(crate) fn open(
+    pub fn open(
         path: &Path,
         network: NetworkId,
         owner: NodeId,
@@ -137,7 +145,7 @@ impl Store {
 
     #[cfg(target_os = "linux")]
     /// A separate purpose-bound revision ledger for one locally provisioned signing role.
-    pub(crate) fn open_authority(
+    pub fn open_authority(
         path: &Path,
         network: NetworkId,
         signer: NodeId,
@@ -251,25 +259,25 @@ impl Store {
         })
     }
 
-    pub(crate) fn ensure_healthy(&self) -> Result<()> {
+    pub fn ensure_healthy(&self) -> Result<()> {
         if self.poisoned {
             return Err(Error::Rpc(RpcFailure::AuthorizationStorePoisoned));
         }
         Ok(())
     }
 
-    pub(crate) fn entry(&self, node: &NodeId) -> Result<Option<&Entry>> {
+    pub fn entry(&self, node: &NodeId) -> Result<Option<&Entry>> {
         self.ensure_healthy()?;
         Ok(self.entries.get(node))
     }
 
-    pub(crate) fn entries(&self) -> Result<impl Iterator<Item = &Entry>> {
+    pub fn entries(&self) -> Result<impl Iterator<Item = &Entry>> {
         self.ensure_healthy()?;
         Ok(self.entries.values())
     }
 
     /// Only revision/equivocation checks; signature and context validation belong to remember/caller.
-    pub(crate) fn check_ticket(&self, ticket: &Ticket) -> Result<()> {
+    pub fn check_ticket(&self, ticket: &Ticket) -> Result<()> {
         self.ensure_healthy()?;
         if let Some(entry) = self.entries.get(&node_id(&ticket.claims.subject)) {
             if ticket.claims.revision < entry.ticket.claims.revision {
@@ -282,7 +290,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn denied(&self, ticket: &Ticket) -> bool {
+    pub fn denied(&self, ticket: &Ticket) -> bool {
         self.poisoned
             || self
                 .entries
@@ -292,7 +300,7 @@ impl Store {
                 })
     }
 
-    pub(crate) fn pending_proof(&self, ticket: &Ticket) -> bool {
+    pub fn pending_proof(&self, ticket: &Ticket) -> bool {
         !self.poisoned
             && self
                 .entries
@@ -305,7 +313,7 @@ impl Store {
                 })
     }
 
-    pub(crate) fn resources(&self) -> usize {
+    pub fn resources(&self) -> usize {
         self.entries.len()
     }
 
@@ -332,7 +340,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn remember(
+    pub fn remember(
         &mut self,
         ticket: Ticket,
         member: bool,
@@ -373,7 +381,7 @@ impl Store {
         self.persist(entries)
     }
 
-    pub(crate) fn deny(&mut self, id: NodeId) -> Result<()> {
+    pub fn deny(&mut self, id: NodeId) -> Result<()> {
         self.ensure_healthy()?;
         if self.entries.get(&id).is_none_or(|entry| entry.denied) {
             return Ok(());
@@ -385,7 +393,7 @@ impl Store {
         self.persist(entries)
     }
 
-    pub(crate) fn expire(&mut self, wall: u64) -> Result<()> {
+    pub fn expire(&mut self, wall: u64) -> Result<()> {
         self.ensure_healthy()?;
         if !self
             .entries
@@ -603,53 +611,14 @@ mod tests {
         assert!(store.denied(&ticket(1, 1)));
         assert!(!store.pending_proof(&ticket(1, 1)));
     }
-    #[test]
-    fn runtime_persistence_failure_blocks_next_poll_and_member_send_boundary() {
-        let mut lab = crate::autonomy::tests::Lab::new(2);
-        let destination = lab.nodes[0].id();
-        lab.nodes[1].connect_mesh(destination).unwrap();
-        lab.pump(0, 5000);
-        let peer = lab.nodes[1].id();
-        assert!(lab.nodes[1].session_epoch(destination).is_some());
-        assert!(!lab.nodes[1].mesh_paths(destination, 5000).is_empty());
-        let path = lab.nodes[1]
-            .install(vec![peer, destination], 30, 1005, 5000)
-            .unwrap();
-        lab.pump(5000, 5000);
-        assert!(lab.nodes[1].is_active(path, 5000));
-        let first = crate::autonomy::tests::Lab::ipv4(1, 0, b"positive control");
-        let second = crate::autonomy::tests::Lab::ipv4(1, 0, b"queued before persistence failure");
-        lab.nodes[1]
-            .send_packet(path, &first, 8, None, 5000)
-            .unwrap();
-        lab.nodes[1]
-            .send_packet(path, &second, 8, None, 5000)
-            .unwrap();
-        lab.pump(5000, 5000);
-        assert_eq!(lab.nodes[0].resources().inbox, 2);
-        let received = lab.nodes[0].receive_ip().unwrap();
-        assert_eq!(received.peer, peer);
-        assert_eq!(received.packet, first);
-        assert_eq!(lab.nodes[0].resources().inbox, 1);
-        assert_eq!(lab.nodes[0].inbox.front().unwrap().packet, second);
-        let receiver = &mut lab.nodes[0];
-        let e = receiver.enrollment.as_mut().unwrap();
-        // Replace only this owned test descriptor with a read-only one: write_all must fail.
-        e.authorization.file = File::open(lab.dir.join("0.auth")).unwrap();
-        assert!(e.authorization.deny(peer).is_err());
-        assert!(receiver.receive_ip().is_none());
-        assert_eq!(receiver.resources().inbox, 0);
-        let resources = receiver.autonomy_resources().unwrap();
-        assert!(!resources.authorization_healthy);
-        assert!(resources.durable_floors > 0);
-        assert!(matches!(
-            receiver.check_member_lease(peer, 1000, false),
-            Err(Error::Rpc(RpcFailure::AuthorizationStorePoisoned))
-        ));
-        assert!(matches!(
-            receiver.poll(1001, 1000),
-            Err(Error::Rpc(RpcFailure::AuthorizationStorePoisoned))
-        ));
+}
+
+#[cfg(feature = "test-harness")]
+impl Store {
+    #[doc(hidden)]
+    pub fn use_read_only_file_for_test(&mut self, path: &Path) -> Result<()> {
+        self.file = File::open(path)?;
+        Ok(())
     }
 }
 

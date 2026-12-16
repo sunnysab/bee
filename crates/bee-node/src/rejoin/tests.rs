@@ -297,7 +297,7 @@ fn initialize_old_at(f: &Fixture, identity: &Identity, wall: u64) -> Published {
         &published.management,
     )
     .unwrap();
-    let mut authorization = crate::authorization::Store::open(
+    let mut authorization = bee_local_config::authorization::Store::open(
         &target.join("member.sequence.auth"),
         f.context.network,
         identity.id(),
@@ -908,7 +908,7 @@ fn existing_only_rejoin_rejects_missing_companions_and_cross_owner_authorization
                 // This is a valid store for a different fresh owner, not a repaired checksum.
                 let donor = Identity::generate().unwrap();
                 let donor_path = f.dir.join("donor.auth");
-                let donor_store = crate::authorization::Store::open(
+                let donor_store = bee_local_config::authorization::Store::open(
                     &donor_path,
                     f.context.network,
                     donor.id(),

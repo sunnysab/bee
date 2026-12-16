@@ -89,5 +89,6 @@ windows = { version = "0.62.2", features = [
 
 [dev-dependencies]
 mimalloc = "0.1.52"
+bee-local-config = { path = "../bee-local-config", features = ["test-harness"] }
 # The UPnP fixture is judged by the same IGD client the product uses.
 igd-next = { version = "=0.18.0", path = "../../vendor/igd-next", features = ["aio_tokio"] }

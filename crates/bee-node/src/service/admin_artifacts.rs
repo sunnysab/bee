@@ -6,10 +6,10 @@ use super::{
 };
 use crate::{
     Node,
-    authorization::Store,
     management_rpc::{Decimal, Hex, decode_base64, hex, signing_input_base64},
     rejoin,
 };
+use bee_local_config::authorization::Store;
 use bee_core::{
     Error, Result,
     identity::{Identity, node_id, verify_signature},

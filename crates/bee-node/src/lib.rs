@@ -52,8 +52,8 @@ pub use android::test_snapshot_access;
 pub use android::validate_android_config;
 #[cfg(test)]
 mod audit_tests;
-#[cfg(any(target_os = "linux", windows))]
-mod authorization;
+#[cfg(all(test, unix))]
+mod authorization_runtime_tests;
 #[cfg(any(target_os = "linux", windows))]
 pub mod autonomy;
 #[cfg(any(target_os = "linux", windows))]
