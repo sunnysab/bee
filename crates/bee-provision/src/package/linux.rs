@@ -2,7 +2,7 @@
 use super::{JoinOptions, Materials, MemberInstallation, VerifiedPackage, text};
 use crate::device::{bind_addresses, checked_config_output, write_new};
 use bee_core::{Error, Result, UncertainOperation, encoding::hex, identity::Identity};
-use bee_node::management;
+use bee_local_config::management_store as management;
 use std::{
     ffi::CString,
     fs::{self, DirBuilder, File},

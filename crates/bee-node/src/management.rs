@@ -23,7 +23,6 @@ use bee_core::{
 use std::{
     collections::VecDeque,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -89,69 +88,9 @@ pub struct AddressView {
     pub entries: Vec<ipam::Entry>,
 }
 
-#[derive(Clone)]
-pub struct Config {
-    pub state_file: PathBuf,
-    pub governance_public: [u8; 32],
-    pub epoch: u64,
-    pub realm: bee_core::management::RealmId,
-    pub initialize: bool,
-}
-
-/// Initialize a new member's durable governance and IPAM stores from a verified snapshot.
-/// The caller must publish the containing directory only after this succeeds.
-pub fn initialize_from_snapshot(
-    config: &Config,
-    network: bee_core::NetworkId,
-    owner: NodeId,
-    snapshot: &[u8],
-) -> Result<()> {
-    let mut state = State::new(network, config.governance_public, config.epoch)?;
-    state.install_snapshot(snapshot)?;
-    initialize_rejoin(config, network, owner, state)
-}
-
-/// Import only a verified rejoin snapshot into a new owner's unpublished directory.
-pub(crate) fn initialize_rejoin(
-    config: &Config,
-    network: bee_core::NetworkId,
-    owner: NodeId,
-    state: State,
-) -> Result<()> {
-    if !config.initialize
-        || state.network() != network
-        || state.root() != config.governance_public
-        || state.epoch() != config.epoch
-        || state.is_unavailable()
-    {
-        return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
-    }
-    let mut store = store::Store::open(
-        &config.state_file,
-        network,
-        owner,
-        config.governance_public,
-        config.epoch,
-        true,
-    )?;
-    store.commit(state)?;
-    let seed = ipam::State::new(network, owner, config.realm)?;
-    let mut path = config.state_file.as_os_str().to_owned();
-    path.push(".ipam");
-    let addresses = ipam_store::Store::open(
-        std::path::Path::new(&path),
-        ipam_store::Context {
-            network,
-            owner,
-            root: config.governance_public,
-            epoch: config.epoch,
-            realm: config.realm,
-        },
-        true,
-        &seed.encode_store()?,
-    )?;
-    addresses.ensure_healthy()
-}
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use bee_local_config::management_store::initialize_rejoin;
+pub use bee_local_config::management_store::Config;
 
 /// Local policy for automatic Member claims. Guest leases and static reservations are independent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

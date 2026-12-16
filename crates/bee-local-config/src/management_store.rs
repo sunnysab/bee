@@ -15,13 +15,17 @@ fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
     hash.update(bytes);
     hash.finalize().into()
 }
-use bee_core::{Error, NetworkId, NodeId, Result, management::State};
+use bee_core::{
+    Error, NetworkId, NodeId, Result,
+    ipam,
+    management::{RealmId, State},
+};
 #[cfg(windows)]
 use crate::ProtectedDir;
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[cfg(unix)]
@@ -39,6 +43,69 @@ const SLOT: usize = 8 * 1024 * 1024;
 const MAX_IMAGE: usize = SLOT - HEADER - HASH;
 const LENGTH: usize = PREFIX + 2 * SLOT;
 const DOMAIN: &[u8] = b"mesh-management-store-v1\0";
+
+#[derive(Clone)]
+pub struct Config {
+    pub state_file: PathBuf,
+    pub governance_public: [u8; 32],
+    pub epoch: u64,
+    pub realm: RealmId,
+    pub initialize: bool,
+}
+
+/// 从已验证快照初始化新成员的治理与 IPAM 持久存储。调用方只能在本函数成功后再发布包含它的目录。
+pub fn initialize_from_snapshot(
+    config: &Config,
+    network: NetworkId,
+    owner: NodeId,
+    snapshot: &[u8],
+) -> Result<()> {
+    let mut state = State::new(network, config.governance_public, config.epoch)?;
+    state.install_snapshot(snapshot)?;
+    initialize_rejoin(config, network, owner, state)
+}
+
+/// 将已验证的重新入网快照导入新所有者的未发布目录。
+pub fn initialize_rejoin(
+    config: &Config,
+    network: NetworkId,
+    owner: NodeId,
+    state: State,
+) -> Result<()> {
+    if !config.initialize
+        || state.network() != network
+        || state.root() != config.governance_public
+        || state.epoch() != config.epoch
+        || state.is_unavailable()
+    {
+        return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+    }
+    let mut store = Store::open(
+        &config.state_file,
+        network,
+        owner,
+        config.governance_public,
+        config.epoch,
+        true,
+    )?;
+    store.commit(state)?;
+    let seed = ipam::State::new(network, owner, config.realm)?;
+    let mut path = config.state_file.as_os_str().to_owned();
+    path.push(".ipam");
+    let addresses = crate::ipam_store::Store::open(
+        Path::new(&path),
+        crate::ipam_store::Context {
+            network,
+            owner,
+            root: config.governance_public,
+            epoch: config.epoch,
+            realm: config.realm,
+        },
+        true,
+        &seed.encode_store()?,
+    )?;
+    addresses.ensure_healthy()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Context {

@@ -3,7 +3,8 @@ use super::{JoinOptions, Materials, MemberInstallation, VerifiedPackage};
 use crate::device::wall;
 use bee_core::{Error, Result, encoding::hex, identity::Identity};
 use bee_local_config::ProtectedDir;
-use bee_node::{enrollment, management};
+use bee_local_config::management_store as management;
+use bee_node::enrollment;
 use std::{io::Write, net::SocketAddr, path::Path};
 
 pub(super) const TICKET: &str = "state/member.tckt";

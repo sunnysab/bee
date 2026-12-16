@@ -9,6 +9,7 @@ use bee_core::management::{
     PutAclRule, RemoveAclRule, Termination, node_resource,
 };
 use std::time::Duration;
+use std::path::PathBuf;
 
 // Keep the existing name in the partition/connectivity submodules.
 use pump_until as drive;
