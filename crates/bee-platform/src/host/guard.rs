@@ -1,0 +1,102 @@
+//! Prevents host routes from capturing this member's real transport endpoints.
+use bee_core::{Error, Result, routing::CidrPrefix};
+use std::{collections::BTreeSet, net::IpAddr};
+
+const MAX_ENDPOINTS: usize = 512;
+const MAX_ROUTES: usize = 2048;
+
+#[derive(Default)]
+pub struct Guard {
+    routes: BTreeSet<CidrPrefix>,
+    endpoints: BTreeSet<IpAddr>,
+    failed: bool,
+}
+
+impl Guard {
+    pub fn endpoints(&self) -> &BTreeSet<IpAddr> {
+        &self.endpoints
+    }
+
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    pub fn covers(&self, address: IpAddr) -> bool {
+        self.routes.iter().any(|route| route.contains(address))
+    }
+
+    pub fn check(&mut self, address: IpAddr) -> Result<()> {
+        if self.covers(address) {
+            self.failed = true;
+        }
+        if self.failed {
+            Err(Error::Invalid("HOST_UNDERLAY_ROUTE_CONFLICT"))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn set_endpoints(&mut self, endpoints: BTreeSet<IpAddr>) -> Result<()> {
+        if endpoints.len() > MAX_ENDPOINTS {
+            return Err(Error::Invalid("HOST_ENDPOINTS_TOO_LARGE"));
+        }
+        for endpoint in &endpoints {
+            self.check(*endpoint)?;
+        }
+        self.endpoints = endpoints;
+        Ok(())
+    }
+
+    /// While materialization is pending, both old and requested destinations remain protected.
+    pub fn protect(
+        &mut self,
+        routes: BTreeSet<CidrPrefix>,
+        endpoints: &BTreeSet<IpAddr>,
+        pending: bool,
+    ) -> Result<()> {
+        if pending {
+            self.routes.extend(routes);
+        } else {
+            self.routes = routes;
+        }
+        if self.routes.len() > MAX_ROUTES {
+            self.failed = true;
+            return Err(Error::Invalid("HOST_ROUTES_TOO_LARGE"));
+        }
+        for endpoint in endpoints {
+            self.check(*endpoint)?;
+        }
+        if self.failed {
+            Err(Error::Invalid("HOST_UNDERLAY_ROUTE_CONFLICT"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_conflicts_are_sticky_and_unrelated_routes_are_allowed() {
+        let mut guard = Guard::default();
+        guard
+            .routes
+            .insert(CidrPrefix::new("10.42.0.0".parse().unwrap(), 24).unwrap());
+        assert!(guard.check("127.0.0.1".parse().unwrap()).is_ok());
+        assert!(guard.check("10.42.0.2".parse().unwrap()).is_err());
+        guard.routes.clear();
+        assert!(guard.check("127.0.0.1".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn endpoint_address_families_are_not_conflated() {
+        let mut guard = Guard::default();
+        guard
+            .routes
+            .insert(CidrPrefix::new("fd42::2".parse().unwrap(), 128).unwrap());
+        assert!(guard.check("10.42.0.2".parse().unwrap()).is_ok());
+        assert!(guard.check("fd42::2".parse().unwrap()).is_err());
+    }
+}

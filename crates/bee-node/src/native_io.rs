@@ -37,7 +37,7 @@ pub(super) struct NativeIo {
     #[cfg(windows)]
     host_tunnel_index: Option<u32>,
     #[cfg(target_os = "linux")]
-    pub(super) host_guard: Option<service::host::guard::Guard>,
+    pub(super) host_guard: Option<bee_platform::host::guard::Guard>,
 }
 
 impl NativeIo {

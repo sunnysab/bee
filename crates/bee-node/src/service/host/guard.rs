@@ -1,31 +1,8 @@
-//! Prevents host routes from capturing this member's real transport endpoints.
+//! Connects the host route guard policy to this node's live endpoints.
 use crate::Node;
 use bee_core::{Error, Result, routing::CidrPrefix};
+pub(crate) use bee_platform::host::guard::Guard;
 use std::{collections::BTreeSet, net::IpAddr};
-
-#[derive(Default)]
-pub(crate) struct Guard {
-    routes: BTreeSet<CidrPrefix>,
-    endpoints: BTreeSet<IpAddr>,
-    failed: bool,
-}
-
-impl Guard {
-    pub(crate) fn covers(&self, address: IpAddr) -> bool {
-        self.routes.iter().any(|route| route.contains(address))
-    }
-
-    fn check(&mut self, address: IpAddr) -> Result<()> {
-        if self.covers(address) {
-            self.failed = true;
-        }
-        if self.failed {
-            Err(Error::Invalid("HOST_UNDERLAY_ROUTE_CONFLICT"))
-        } else {
-            Ok(())
-        }
-    }
-}
 
 impl Node {
     pub(crate) fn enable_host_guard(&mut self) {
@@ -33,19 +10,12 @@ impl Node {
     }
 
     pub(crate) fn set_host_endpoints(&mut self, endpoints: BTreeSet<IpAddr>) -> Result<()> {
-        if endpoints.len() > 512 {
-            return Err(Error::Invalid("HOST_ENDPOINTS_TOO_LARGE"));
-        }
         let guard = self
             .native_io
             .host_guard
             .as_mut()
             .ok_or(Error::Invalid("HOST_GUARD_REQUIRED"))?;
-        for endpoint in &endpoints {
-            guard.check(*endpoint)?;
-        }
-        guard.endpoints = endpoints;
-        Ok(())
+        guard.set_endpoints(endpoints)
     }
 
     pub(crate) fn check_host_endpoint(&mut self, address: IpAddr) -> Result<()> {
@@ -60,7 +30,7 @@ impl Node {
             .native_io
             .host_guard
             .as_ref()
-            .is_some_and(|guard| guard.failed)
+            .is_some_and(Guard::failed)
         {
             Err(Error::Invalid("HOST_UNDERLAY_ROUTE_CONFLICT"))
         } else {
@@ -74,7 +44,7 @@ impl Node {
             .native_io
             .host_guard
             .as_ref()
-            .map(|guard| guard.endpoints.clone())
+            .map(|guard| guard.endpoints().clone())
             .unwrap_or_default();
         for socket in &self.transports.sockets {
             endpoints.insert(socket.local_addr()?.ip());
@@ -122,45 +92,7 @@ impl Node {
             .host_guard
             .as_mut()
             .ok_or(Error::Invalid("HOST_GUARD_REQUIRED"))?;
-        if pending {
-            guard.routes.extend(routes);
-        } else {
-            guard.routes = routes;
-        }
-        if guard.routes.len() > 2048 {
-            guard.failed = true;
-            return Err(Error::Invalid("HOST_ROUTES_TOO_LARGE"));
-        }
-        for endpoint in endpoints {
-            guard.check(endpoint)?;
-        }
+        guard.protect(routes, &endpoints, pending)?;
         self.check_host_routes()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn endpoint_conflicts_are_sticky_and_unrelated_routes_are_allowed() {
-        let mut guard = Guard::default();
-        guard
-            .routes
-            .insert(CidrPrefix::new("10.42.0.0".parse().unwrap(), 24).unwrap());
-        assert!(guard.check("127.0.0.1".parse().unwrap()).is_ok());
-        assert!(guard.check("10.42.0.2".parse().unwrap()).is_err());
-        guard.routes.clear();
-        assert!(guard.check("127.0.0.1".parse().unwrap()).is_err());
-    }
-
-    #[test]
-    fn endpoint_address_families_are_not_conflated() {
-        let mut guard = Guard::default();
-        guard
-            .routes
-            .insert(CidrPrefix::new("fd42::2".parse().unwrap(), 128).unwrap());
-        assert!(guard.check("10.42.0.2".parse().unwrap()).is_ok());
-        assert!(guard.check("fd42::2".parse().unwrap()).is_err());
     }
 }
