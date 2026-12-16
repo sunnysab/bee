@@ -11,9 +11,10 @@ pub use bee_core::{CapacityError, Error, NetworkId, NodeId, UncertainOperation};
 mod client;
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::management_rpc::{
-    CapabilityGrant, Collection, CommitRecord, FirewallRuleRecord, GovernanceHead, GovernanceView,
-    ManagementSelf, MemberDetail, MemberRecord, Method, OperationCommit, OperationState,
-    OperationStatus,
+    AclEvaluation, AclRuleRecord, AclVerdict, CapabilityGrant, Collection, CommitRecord,
+    FirewallRuleRecord, GovernanceHead, GovernanceView, ManagementSelf, MemberDetail,
+    MemberRecord, Method, NodeAclRuleRecord, OperationCommit, OperationState, OperationStatus,
+    PacketAclRuleRecord,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::status::{
@@ -30,7 +31,7 @@ pub use bee_node::status::{
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::autonomy::{PunchCandidateStatus, PunchStatus};
 #[cfg(any(target_os = "linux", windows))]
-pub use client::{Client, ClientError, Firewall, Governance, Listing, Members};
+pub use client::{Acl, Client, ClientError, Firewall, Governance, Listing, Members};
 
 #[cfg(any(target_os = "linux", windows))]
 pub mod member;

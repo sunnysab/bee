@@ -2601,7 +2601,15 @@ impl Dispatcher {
                     Access::Deny => "deny",
                     Access::Absent => "absent",
                 };
-                Ok(json!({"head":head_ref(state),"verdict":verdict}))
+                let verdict = match verdict {
+                    "allow" => AclVerdict::Allow,
+                    "deny" => AclVerdict::Deny,
+                    _ => AclVerdict::Absent,
+                };
+                encode(AclEvaluation {
+                    head: head_ref(state),
+                    verdict,
+                })
             }
             // 两个只读运行状态：只读本机当前运行表与既有租约索引。
             Method::ProxyStatus => {

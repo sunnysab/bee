@@ -1,14 +1,14 @@
 //! 根据已确认治理视图生成管理响应。游标与响应大小由分派器统一处理。
-use super::{BAD, INTERNAL, encode, member_value};
+use super::{BAD, encode, member_value};
 use crate::{
     management_rpc::{
-        ActionDto, AddressClaimKindName, CommitDto, DhtModeName, EXPORT_CHUNK_BYTES, EffectName,
-        FirewallRuleRecord, Method, PoolKindName, hex,
+        AclRuleRecord, AddressClaimKindName, CommitDto, DhtModeName, EXPORT_CHUNK_BYTES,
+        FirewallRuleRecord, Method, NodeAclRuleRecord, PacketAclRuleRecord, PoolKindName, hex,
     },
 };
 use bee_core::{
     Result,
-    management::{Action, OpId, PacketFilterRule, RealmId, RuleView, State},
+    management::{OpId, PacketFilterRule, RealmId, RuleView, State},
 };
 use bee_local_config::network_config;
 use serde_json::{Value, json};
@@ -39,22 +39,18 @@ enum Rule<'a> {
 
 fn rule_value(entry: Rule<'_>) -> Result<Value> {
     match entry {
-        Rule::Node(rule) => Ok(json!({
-            "kind": "node",
-            "rule": rule.rule.to_string(),
-            "subject": hex(&rule.subject),
-            "resource": rule.resource.to_string(),
-            "effect": EffectName::from(rule.effect),
-            "valid_until": rule.valid_until.to_string(),
-            "op": rule.op.to_string(),
+        Rule::Node(rule) => encode(AclRuleRecord::Node(NodeAclRuleRecord {
+            rule: rule.rule,
+            subject: rule.subject,
+            resource: rule.resource,
+            effect: rule.effect,
+            valid_until: rule.valid_until,
+            op: rule.op,
         })),
-        Rule::Packet(rule, op) => {
-            let mut row = encode(ActionDto::from(Action::PutPacketAclRule(rule.clone())))?;
-            row.as_object_mut().ok_or(INTERNAL)?.remove("type");
-            row["kind"] = json!("packet");
-            row["op"] = json!(op.to_string());
-            Ok(row)
-        }
+        Rule::Packet(rule, op) => encode(AclRuleRecord::Packet(PacketAclRuleRecord {
+            rule: rule.clone(),
+            op,
+        })),
     }
 }
 

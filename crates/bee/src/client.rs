@@ -1,8 +1,13 @@
 //! 每次请求只提交一次。连接断开或结果未知时，由调用方决定如何查询结果。
-use bee_core::{Error, NodeId, UncertainOperation, identity::Identity, management::OpId};
+use bee_core::{
+    Error, NodeId, UncertainOperation,
+    identity::Identity,
+    management::{OpId, ResourceId},
+};
 use bee_node::management_rpc::{
-    Collection, CommitRecord, FirewallRuleRecord, GovernanceHead, GovernanceView,
-    ManagementSelf, MemberDetail, MemberRecord, Method, OperationStatus, PAGE_LIMIT, hex,
+    AclEvaluation, AclRuleRecord, Collection, CommitRecord, FirewallRuleRecord, GovernanceHead,
+    GovernanceView, ManagementSelf, MemberDetail, MemberRecord, Method, OperationStatus,
+    PAGE_LIMIT, hex,
 };
 use bee_node::status::NodeStatusResponse;
 use serde::de::DeserializeOwned;
@@ -118,6 +123,11 @@ impl Client {
     /// 治理头、提交历史和操作状态查询接口。
     pub fn governance(&self) -> Governance<'_> {
         Governance { client: self }
+    }
+
+    /// 节点与报文 ACL 查询和评估接口。
+    pub fn acl(&self) -> Acl<'_> {
+        Acl { client: self }
     }
 
     /// 调用不需要幂等键的管理方法。
@@ -402,5 +412,33 @@ impl Governance<'_> {
                 "require_materialized": require_materialized,
             }),
         )
+    }
+}
+
+/// ACL 规则与权限评估。`acl.evaluate` 不需要管理员身份。
+#[derive(Clone, Copy)]
+pub struct Acl<'a> {
+    client: &'a Client,
+}
+
+impl Acl<'_> {
+    pub fn rules(&self) -> Result<Listing<AclRuleRecord, GovernanceView>, ClientError> {
+        self.client.list_typed(Collection::AclRules)
+    }
+
+    pub fn evaluate(
+        &self,
+        subject: &NodeId,
+        resource: &ResourceId,
+        target_node: Option<&NodeId>,
+    ) -> Result<AclEvaluation, ClientError> {
+        let mut params = json!({
+            "subject": hex(subject),
+            "resource": resource.to_string(),
+        });
+        if let Some(node) = target_node {
+            params["target_node"] = json!(hex(node));
+        }
+        self.client.call_as(Method::AclEvaluate, params)
     }
 }

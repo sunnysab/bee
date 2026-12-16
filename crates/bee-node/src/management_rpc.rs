@@ -20,9 +20,9 @@ use std::net::{IpAddr, SocketAddr};
 
 mod records;
 pub use records::{
-    CapabilityGrant, CommitRecord, FirewallRuleRecord, GovernanceHead, GovernanceView,
-    ManagementSelf, MemberDetail, MemberRecord, OperationCommit, OperationState,
-    OperationStatus,
+    AclEvaluation, AclRuleRecord, AclVerdict, CapabilityGrant, CommitRecord, FirewallRuleRecord,
+    GovernanceHead, GovernanceView, ManagementSelf, MemberDetail, MemberRecord,
+    NodeAclRuleRecord, OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord,
 };
 
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);
@@ -556,7 +556,7 @@ impl From<ScopeDto> for Scope {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Selector(#[serde(serialize_with = "serialize_selector")] PacketSelector);
 impl From<PacketAddrMatch> for Selector {
