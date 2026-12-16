@@ -1,5 +1,10 @@
 //! Bee 本机配置文件的读取与编辑。
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod identity;
+#[cfg(windows)]
+#[path = "identity/windows.rs"]
+pub mod identity;
 #[cfg(target_os = "linux")]
 pub mod network_registry;
 #[cfg(any(target_os = "linux", windows))]

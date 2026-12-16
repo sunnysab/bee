@@ -87,11 +87,8 @@ mod fixture_packet;
 mod fragment_tests;
 #[cfg(target_os = "linux")]
 mod fs;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub mod identity;
-#[cfg(windows)]
-#[path = "identity/windows.rs"]
-pub mod identity;
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+pub use bee_local_config::identity;
 #[cfg(test)]
 mod install_fault;
 #[cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]

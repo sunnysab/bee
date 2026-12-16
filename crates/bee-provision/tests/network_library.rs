@@ -16,7 +16,7 @@ fn member_package_exposes_address_and_refresh_revision() {
     let device = root.join("device");
     fs::create_dir(&device).unwrap();
     fs::set_permissions(&device, fs::Permissions::from_mode(0o700)).unwrap();
-    let identity = bee_node::identity::create(&device.join("identity")).unwrap();
+    let identity = bee_local_config::identity::create(&device.join("identity")).unwrap();
     let created = create_network(
         "test",
         &["10.94.0.0/24"],

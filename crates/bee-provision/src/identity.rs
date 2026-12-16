@@ -46,11 +46,11 @@ pub fn create(path: &Path) -> Result<PublicIdentity> {
             result => result?,
         }
     };
-    bee_node::identity::create(path).map(Into::into)
+    bee_local_config::identity::create(path).map(Into::into)
 }
 
 /// 读取既有身份，缺失或损坏时返回错误。
 pub fn inspect(path: &Path) -> Result<PublicIdentity> {
     check_path(path)?;
-    bee_node::identity::load(path).map(Into::into)
+    bee_local_config::identity::load(path).map(Into::into)
 }

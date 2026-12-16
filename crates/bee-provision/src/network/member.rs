@@ -189,7 +189,7 @@ fn issue(
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let authority = bee_node::identity::load(&directory.join("authority.identity"))?;
+    let authority = bee_local_config::identity::load(&directory.join("authority.identity"))?;
     let original_config = protected(
         &directory.join("network.toml"),
         NetworkConfig::MAX_BYTES,

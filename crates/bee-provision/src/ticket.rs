@@ -66,7 +66,7 @@ fn deserialize_expires<'de, D: serde::Deserializer<'de>>(
 pub fn issue(authority_file: &Path, output_file: &Path, claims: TicketClaims) -> Result<Ticket> {
     absolute(authority_file)?;
     absolute(output_file)?;
-    let authority = bee_node::identity::load(authority_file)?;
+    let authority = bee_local_config::identity::load(authority_file)?;
     let network = claims.network;
     let ticket = Ticket::sign(claims, &authority)?;
     ticket.verify(network, &[authority.public()], wall()?)?;

@@ -14,7 +14,7 @@ use bee_core::{
 use bee_local_config::network_registry::Instance;
 #[cfg(feature = "connectivity")]
 use bee_node::connectivity::{DiscoverySecret, DiscoverySeeds};
-use bee_node::identity;
+use bee_local_config::identity;
 use common::{
     MAX_ENDPOINTS, MAX_MEMBER_CONFIG, checked_config_output, decode, hex, path_text, protected,
     ticket_file, unicast,

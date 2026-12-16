@@ -126,7 +126,7 @@ pub fn create(request: &ProfileSpec) -> std::result::Result<CreatedProfile, Prof
     absolute(&request.authority)?;
     absolute(&request.output)?;
     // 网络 ID 由签发者公钥派生，避免配置与票据各自指定不同的网络。
-    let signer = bee_node::identity::load(&request.authority)?;
+    let signer = bee_local_config::identity::load(&request.authority)?;
     let public = signer.public();
     let network = network_id(&public);
     let source = network_profile_document(network, public, request);

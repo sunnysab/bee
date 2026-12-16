@@ -76,7 +76,7 @@ pub fn issue_from_file(config: &Path) -> Result<Vec<u8>> {
     let text = std::str::from_utf8(request_hex.strip_suffix(b"\n").unwrap_or(&request_hex))
         .map_err(|_| bad())?;
     let request = bee_node::management_rpc::decode::<REQUEST_LEN>(text).map_err(|_| bad())?;
-    let governance = bee_node::identity::load(&cfg.governance_identity_file)?;
+    let governance = bee_local_config::identity::load(&cfg.governance_identity_file)?;
     let ticket = Ticket::decode(&protected(&cfg.ticket_file, TICKET_LEN)?)?;
     issue(
         &request,

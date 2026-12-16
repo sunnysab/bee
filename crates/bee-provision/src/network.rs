@@ -196,7 +196,7 @@ pub fn create_network(
     let temporary = Temporary(temporary);
     fs::set_permissions(&temporary.0, fs::Permissions::from_mode(0o700))?;
     let authority_path = temporary.0.join("authority.identity");
-    let authority = bee_node::identity::create(&authority_path)?;
+    let authority = bee_local_config::identity::create(&authority_path)?;
     fs::set_permissions(&authority_path, fs::Permissions::from_mode(0o600))?;
     File::open(&authority_path)?.sync_all()?;
     let network = network_id(&authority.public());

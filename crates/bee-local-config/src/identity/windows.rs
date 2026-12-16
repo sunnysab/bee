@@ -1,6 +1,6 @@
 //! Windows 上的受保护身份文件。
+use crate::ProtectedDir;
 use bee_core::{Error, Result, identity::Identity};
-use bee_local_config::ProtectedDir;
 use std::{ffi::OsStr, fs::File, path::Path};
 
 fn directory_and_name(path: &Path) -> Result<(ProtectedDir, &OsStr)> {

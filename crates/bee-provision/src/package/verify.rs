@@ -5,7 +5,8 @@ use bee_core::{
     identity::network_id,
     management::{AddressClaimKind, MAX_SNAPSHOT, RealmId, State},
 };
-use bee_node::{identity, network_config::NetworkConfig};
+use bee_local_config::identity;
+use bee_node::network_config::NetworkConfig;
 use std::{io::ErrorKind, net::IpAddr, path::Path};
 
 /// 验包摘要。治理快照和永久证书只供安装流程使用。

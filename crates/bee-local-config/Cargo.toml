@@ -7,12 +7,12 @@ license.workspace = true
 description = "Bee 本机配置文件的读取与编辑"
 
 [dependencies]
+bee-core = { path = "../bee-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-bee-core = { path = "../bee-core" }
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
