@@ -1,3 +1,4 @@
+#[cfg(feature = "test-harness")]
 use super::bad_arguments;
 #[cfg(feature = "test-harness")]
 use super::version;
@@ -5,58 +6,77 @@ use super::version;
 use bee_node::experiment::{SCENARIOS, run, run_structured};
 #[cfg(feature = "test-harness")]
 use serde_json::json;
-use std::process::ExitCode;
 #[cfg(target_os = "linux")]
-use std::{io::Write, path::Path};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 #[cfg(feature = "test-harness")]
 use std::{
-    process::Command,
+    process::Command as Process,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
-    // Also used on non-Linux lab builds, where only scenario is available.
-    match (command, args) {
+#[derive(clap::Subcommand)]
+pub(super) enum Command {
+    /// 向本机成员提交控制请求。退出码 3 表示被拒绝，4 表示提交后结果未知
+    #[cfg(target_os = "linux")]
+    Control {
+        socket: PathBuf,
+        #[arg(value_name = "command-json")]
+        request: String,
+        /// 以 JSON 输出原始响应
+        #[arg(long)]
+        json: bool,
+    },
+    /// 创建 2 到 4 个本机测试身份
+    #[cfg(all(target_os = "linux", feature = "test-harness"))]
+    Fixture {
+        directory: PathBuf,
+        #[arg(value_name="count", value_parser=clap::value_parser!(u8).range(2..=4))]
+        count: u8,
+    },
+    /// 在本机回环接口运行指定场景，或用 all 运行全部场景
+    #[cfg(feature = "test-harness")]
+    #[command(after_help=format!("可选场景  {}", SCENARIOS.join(", ")))]
+    Scenario {
+        name: String,
+        /// 每个场景输出一行 JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub(super) fn dispatch(command: Command) -> ExitCode {
+    match command {
         #[cfg(target_os = "linux")]
-        ("control", [socket, command]) => control(Path::new(socket), command),
+        Command::Control {
+            socket,
+            request,
+            json,
+        } => control(&socket, &request, json),
         #[cfg(all(target_os = "linux", feature = "test-harness"))]
-        ("fixture", [directory, count]) => {
-            match count.parse::<usize>().ok().and_then(|count| {
-                bee_node::service::fixture::create(Path::new(directory), count).ok()
-            }) {
-                Some(()) => ExitCode::SUCCESS,
-                None => {
-                    eprintln!("FIXTURE_FAILED");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        Command::Fixture { directory, count } => super::result(
+            "FIXTURE_FAILED",
+            bee_node::service::fixture::create(&directory, usize::from(count)),
+        ),
         #[cfg(feature = "test-harness")]
-        ("scenario", args) => {
-            let (name, structured) = match args {
-                [name] => (name.as_str(), false),
-                [flag, name] | [name, flag] if flag == "--json" => (name.as_str(), true),
-                _ => return bad_arguments(),
-            };
-            if name == "all" || SCENARIOS.contains(&name) {
-                run_scenarios(name, structured)
+        Command::Scenario { name, json } => {
+            if name == "all" || SCENARIOS.contains(&name.as_str()) {
+                run_scenarios(&name, json)
             } else {
-                eprintln!("Unknown scenario. See 'bee tools scenario --help'.");
+                eprintln!("未知场景，请查看 bee tools scenario --help。");
                 bad_arguments()
             }
         }
-        _ => bad_arguments(),
     }
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn control(socket: &Path, command: &str) -> ExitCode {
-    // Distinguish an explicit rejection from an unknown result so callers do not retry a
-    // command that may already have taken effect.
+pub(super) fn control(socket: &Path, command: &str, json: bool) -> ExitCode {
+    // 区分明确拒绝和结果未知，避免调用方重放可能已生效的命令。
     match bee_node::service::runtime::control(socket, command) {
         Ok(value) => {
             let rejected = value["event"] == "command_error";
-            match writeln!(std::io::stdout().lock(), "{value}") {
+            match super::output::write(&value, json) {
                 Ok(()) => ExitCode::from(if rejected { 3 } else { 0 }),
                 Err(error) => {
                     eprintln!("CONTROL_RESULT_UNDELIVERED: {error}");
@@ -91,7 +111,7 @@ fn transport_policy(evidence: &serde_json::Value) -> &'static str {
 
 #[cfg(feature = "test-harness")]
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+    let output = Process::new(program).args(args).output().ok()?;
     output
         .status
         .success()

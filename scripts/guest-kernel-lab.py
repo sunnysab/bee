@@ -116,7 +116,7 @@ def install_guest_pools(ctx):
     admin, signer = fixture_admin(ctx)
     # 沿用 fixture 的池 ID 与租约，把两个 Guest 池放在实验已允许的叶节点网段。
     for pool, cidr in (('03' * 16, '10.240.0.0/24'), ('04' * 16, 'fd42:7::/64')):
-        submitted = json.loads(base.checked([*admin, 'ipam', 'set-pool', '--pool', pool,
+        submitted = json.loads(base.checked([*admin, '--json', 'ipam', 'set-pool', '--pool', pool,
                                              '--cidr', cidr, '--kind', 'guest', '--lease-secs', '3600',
                                              '--signer', signer]))
         wait_governance(ctx, submitted['op_id'])
@@ -133,7 +133,7 @@ def authorize_guest_resource(ctx, resource):
     plan = json.loads(base.checked([*admin, '--json', 'network', 'plan', str(path)]))
     require(plan['actions'] == [{'type': 'set_guest_policy', 'resource': resource,
                                  'enabled': True, 'max_lease_secs': 120}], 'UNEXPECTED_GUEST_POLICY_PLAN')
-    submitted = json.loads(base.checked([*admin, 'network', 'apply', str(path), '--signer', signer]))
+    submitted = json.loads(base.checked([*admin, '--json', 'network', 'apply', str(path), '--signer', signer]))
     require(len(submitted['operations']) == 1, 'GUEST_POLICY_NOT_SUBMITTED')
     wait_governance(ctx, submitted['operations'][0]['op_id'])
 
@@ -143,7 +143,7 @@ def wait_governance(ctx, op):
     control = running[0].control_argv[-1]
 
     def committed():
-        row = json.loads(base.checked([str(ctx['binary']), 'admin', '--socket', control,
+        row = json.loads(base.checked([str(ctx['binary']), 'admin', '--json', '--socket', control,
                                        'governance', 'op-status', op]))
         return row['commit']['commit_id'] if row['state'] == 'committed' else None
 

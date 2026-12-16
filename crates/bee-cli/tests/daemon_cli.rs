@@ -26,7 +26,7 @@ fn owned_directory() -> PathBuf {
 
 fn run_control(socket: &Path, command: &str) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_bee"))
-        .args(["tools", "control"])
+        .args(["tools", "control", "--json"])
         .arg(socket)
         .arg(command)
         .output()

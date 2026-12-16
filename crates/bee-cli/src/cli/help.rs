@@ -472,31 +472,6 @@ static DOMAINS: &[Command] = &[
             ),
         ],
     ),
-    #[cfg(any(target_os = "linux", feature = "test-harness"))]
-    group(
-        "tools",
-        "Low-level commands and optional local test tools",
-        &[
-            #[cfg(target_os = "linux")]
-            leaf(
-                "control",
-                "<socket> <command-json>",
-                "Submit a local control command (exit 3 rejected, 4 result unknown)",
-            ),
-            #[cfg(all(target_os = "linux", feature = "test-harness"))]
-            leaf(
-                "fixture",
-                "<dir> <count>",
-                "Create local test identities (2 to 4 nodes)",
-            ),
-            #[cfg(feature = "test-harness")]
-            leaf(
-                "scenario",
-                "[--json] <scenario|all>",
-                "Run a local loopback scenario or all scenarios",
-            ),
-        ],
-    ),
 ];
 
 pub(super) struct Resolved<'a> {
@@ -622,13 +597,6 @@ pub(super) fn print(command: &Resolved<'_>) {
         };
         println!(
             "\nPrincipal is a principal ID, not a NodeID. Times are Unix seconds; not-before defaults to now, expires to never.\nMask bits (combine by addition or bitwise OR):\n  MANAGE_MEMBERS {MANAGE_MEMBERS}\n  MANAGE_ACL {MANAGE_ACL}\n  ALLOCATE_ADDRESSES {ALLOCATE_ADDRESSES}\n  MANAGE_IP_POOLS {MANAGE_IP_POOLS}\n  PUBLISH_SERVICES {PUBLISH_SERVICES}\n  MANAGE_PEERING {MANAGE_PEERING}\n  DELEGATE_ADMIN {DELEGATE_ADMIN}"
-        );
-    }
-    #[cfg(feature = "test-harness")]
-    if command.domain == "tools" && *name == "scenario" {
-        println!(
-            "\nScenarios: {}",
-            bee_node::experiment::SCENARIOS.join(", ")
         );
     }
 }

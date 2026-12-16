@@ -96,7 +96,7 @@ def inner(binary, outer_netns_fd):
             raise RuntimeError('MEMBER_START_TIMEOUT')
 
         def control(op, event):
-            value = json.loads(checked([binary, 'tools', 'control', str(control_socket),
+            value = json.loads(checked([binary, 'tools', 'control', '--json', str(control_socket),
                                         json.dumps({'op': op})]))
             require(value.get('event') == event, f'UNEXPECTED_RESPONSE:{value}')
             return value
@@ -147,7 +147,7 @@ def inner(binary, outer_netns_fd):
                     'DUPLICATE_START_NOT_REJECTED')
             control('status', 'status')
             cases['concurrent_start_rejected_without_disturbing_owner'] = True
-            response = json.loads(checked([binary, 'member', 'stop', '--socket',
+            response = json.loads(checked([binary, 'member', 'stop', '--json', '--socket',
                                            str(control_socket)]))
             require(response.get('event') == 'stopped', f'BAD_STOP_RESPONSE:{response}')
             stopped(process)
@@ -171,7 +171,7 @@ def inner(binary, outer_netns_fd):
             spec.loader.exec_module(lab)
             service = public['service']
             body = lab.definition_body(service, list(reversed(public['members'])))
-            definition = json.loads(checked([binary, 'tools', 'control', str(control_socket),
+            definition = json.loads(checked([binary, 'tools', 'control', '--json', str(control_socket),
                 json.dumps({'op': 'definition', 'body': body.hex(),
                             'expires': int(time.time()) + 150})]))
             require(definition.get('event') == 'definition', f'BAD_DEFINITION:{definition}')

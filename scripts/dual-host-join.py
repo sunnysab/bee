@@ -164,7 +164,7 @@ class Plane:
 
     def control(self, index, command, event=None):
         socket_path = self.configs[index]['control_socket']
-        result = run([str(BINARY), 'tools', 'control', socket_path, json.dumps(command)])
+        result = run([str(BINARY), 'tools', 'control', '--json', socket_path, json.dumps(command)])
         require(result.returncode in (0, 3),
                 f'CONTROL_EXIT:{result.returncode}:{result.stderr[:400]}')
         value = json.loads(result.stdout)
@@ -424,7 +424,7 @@ def reserve_onboarding_ipv6(plane, governance):
         BASE.wait_until(lambda: plane.control(0, {'op': 'config_status'},
                                                'config_status')['acl_materialized'],
                         'onboarding governance materialized', timeout=20)
-        result = run([str(BINARY), 'admin', 'ipam', 'reserve', '--socket',
+        result = run([str(BINARY), 'admin', '--json', 'ipam', 'reserve', '--socket',
                       plane.configs[0]['admin_socket'], '--admin-key', str(authority_file),
                       '--signer', str(authority_file), '--claim', secrets.token_hex(32),
                       '--pool', pool, '--node-id', device['node'], '--address', address])
@@ -437,7 +437,7 @@ def reserve_onboarding_ipv6(plane, governance):
 
         def committed():
             # 用本机只读控制 socket 查提交结果；治理落盘期间 Admin 视图会暂时不可用。
-            row = json.loads(checked([str(BINARY), 'admin', '--socket',
+            row = json.loads(checked([str(BINARY), 'admin', '--json', '--socket',
                                       plane.configs[0]['control_socket'], 'governance', 'op-status', op]))
             return row if row['state'] == 'committed' else None
 

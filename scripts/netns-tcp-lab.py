@@ -526,7 +526,7 @@ class Actor:
 
 class MemberActor(Actor):
     def __init__(self, binary, keeper, config, control_socket, output, name):
-        self.control_argv = [str(binary), 'tools', 'control', str(control_socket)]
+        self.control_argv = [str(binary), 'tools', 'control', '--json', str(control_socket)]
         super().__init__(ns_command(keeper, str(binary), 'member', 'run', '--mode',
                                     'host', str(config)), output, name,
                          stdin=subprocess.DEVNULL)

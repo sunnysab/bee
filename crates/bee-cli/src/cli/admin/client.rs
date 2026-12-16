@@ -136,13 +136,7 @@ impl Client {
         Err("MANAGEMENT_PAGE_LIMIT".into())
     }
     pub(super) fn output(&self, value: &Value) -> Result<()> {
-        let text = if self.json {
-            serde_json::to_string(value)
-        } else {
-            serde_json::to_string_pretty(value)
-        }
-        .map_err(|_| RESPONSE)?;
-        writeln!(std::io::stdout().lock(), "{text}")?;
+        crate::cli::output::write(value, self.json)?;
         Ok(())
     }
     pub(super) fn output_mutation(&self, value: &Value) -> Result<()> {

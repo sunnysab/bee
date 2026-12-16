@@ -1,4 +1,4 @@
-use std::{io::Write, path::Path, process::ExitCode};
+use std::{path::Path, process::ExitCode};
 
 use bee_core::{Error, Result};
 use serde_json::{Value, json};
@@ -38,7 +38,7 @@ fn execute(
     })?;
     if stop {
         let rejected = response["event"] == "command_error";
-        writeln!(std::io::stdout().lock(), "{response}")
+        super::output::write(&response, json_output)
             .map_err(|error| (format!("CONTROL_RESULT_UNDELIVERED: {error}"), 4))?;
         return if rejected {
             Err(("CONTROL_REJECTED".into(), 3))
@@ -59,14 +59,7 @@ fn execute(
     }
     match (response.get("result"), response.get("error")) {
         (Some(value @ Value::Object(_)), None) => {
-            let output = if json_output {
-                serde_json::to_string(value)
-            } else {
-                serde_json::to_string_pretty(value)
-            }
-            .map_err(|_| ("MANAGEMENT_BAD_RESPONSE".into(), 1))?;
-            writeln!(std::io::stdout().lock(), "{output}")
-                .map_err(|error| (error.to_string(), 1))?;
+            super::output::write(value, json_output).map_err(|error| (error.to_string(), 1))?;
             Ok(())
         }
         (None, Some(error)) => {

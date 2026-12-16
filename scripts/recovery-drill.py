@@ -657,7 +657,7 @@ def start_member(runner, binary, private, plan, initialize, label, socket_direct
     member = runner.actor(['nsenter', f'--net=/proc/{info["pid"]}/ns/net', '--',
                            str(binary), 'member', 'run', '--mode', 'host', str(config_path)],
                           label + '-member',
-                          control=[str(binary), 'tools', 'control', str(control_socket)])
+                          control=[str(binary), 'tools', 'control', '--json', str(control_socket)])
     return member, keeper, info
 
 

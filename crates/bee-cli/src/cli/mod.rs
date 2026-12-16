@@ -6,7 +6,7 @@ mod admin;
 mod doctor;
 #[cfg(target_os = "linux")]
 mod guest;
-#[cfg(any(target_os = "linux", feature = "test-harness"))]
+#[cfg(target_os = "linux")]
 mod help;
 #[cfg(any(target_os = "linux", windows))]
 mod identity;
@@ -16,6 +16,8 @@ mod member;
 mod member_windows;
 #[cfg(target_os = "linux")]
 mod network;
+#[cfg(any(target_os = "linux", windows))]
+mod output;
 #[cfg(target_os = "linux")]
 mod peering;
 #[cfg(target_os = "linux")]
@@ -76,7 +78,8 @@ enum Command {
     Admin(help::Arguments),
     /// 使用本地控制与实验工具
     #[cfg(any(target_os = "linux", feature = "test-harness"))]
-    Tools(help::Arguments),
+    #[command(subcommand)]
+    Tools(tools::Command),
     Version(version::Version),
     #[cfg(target_os = "linux")]
     Doctor(doctor::Options),
@@ -132,11 +135,11 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         #[cfg(target_os = "linux")]
         Some(Command::Admin(args)) => dispatch("admin", &args.values),
         #[cfg(any(target_os = "linux", feature = "test-harness"))]
-        Some(Command::Tools(args)) => dispatch("tools", &args.values),
+        Some(Command::Tools(command)) => tools::dispatch(command),
     }
 }
 
-#[cfg(any(target_os = "linux", feature = "test-harness"))]
+#[cfg(target_os = "linux")]
 fn dispatch(domain: &str, args: &[String]) -> ExitCode {
     let wants_help = args
         .iter()
@@ -155,26 +158,13 @@ fn dispatch(domain: &str, args: &[String]) -> ExitCode {
     }
     let leaf = command.entry.name;
     match command.domain {
-        #[cfg(target_os = "linux")]
         "network" if leaf == "create" => network::dispatch(command.tail),
-        #[cfg(target_os = "linux")]
         "network" if matches!(leaf, "add" | "refresh") => {
             network::member::dispatch(leaf, command.tail)
         }
-        #[cfg(target_os = "linux")]
         "network" | "ticket" => provision::dispatch(leaf, command.tail),
-        #[cfg(target_os = "linux")]
         "peering" => peering::dispatch(leaf, command.tail),
-        #[cfg(target_os = "linux")]
         "admin" => admin::dispatch(args),
-        #[cfg(any(target_os = "linux", feature = "test-harness"))]
-        "tools" => tools::dispatch(leaf, command.tail),
-        #[cfg(windows)]
-        _ => {
-            eprintln!("COMMAND_UNSUPPORTED_ON_WINDOWS");
-            ExitCode::from(2)
-        }
-        #[cfg(not(windows))]
         _ => unreachable!("leaf without a command domain"),
     }
 }

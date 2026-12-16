@@ -598,7 +598,7 @@ impl Member {
     /// client itself is bounded, so a hung daemon cannot hold the test open.
     fn control_or(&self, command: Value) -> Value {
         let child = match Command::new(env!("CARGO_BIN_EXE_bee"))
-            .args(["tools", "control"])
+            .args(["tools", "control", "--json"])
             .arg(&self.socket)
             .arg(command.to_string())
             .stdin(Stdio::null())

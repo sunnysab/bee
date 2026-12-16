@@ -289,7 +289,7 @@ def inner(binary, deadline, outer_netns_fd):
 
         def control(index, command, event=None):
             result = subprocess.run(
-                [binary, 'tools', 'control', configs[index]['control_socket'], json.dumps(command)],
+                [binary, 'tools', 'control', '--json', configs[index]['control_socket'], json.dumps(command)],
                 capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
             require(result.returncode in (0, 3),
                     f'RELAY_FALLBACK:CONTROL_EXIT:{result.returncode}:{result.stderr[:400]}')

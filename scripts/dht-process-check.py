@@ -260,7 +260,7 @@ class Plane:
 
     def control(self, index, command, event=None):
         socket_path = self.configs[index]['control_socket']
-        result = run([str(BINARY), 'tools', 'control', socket_path, json.dumps(command)])
+        result = run([str(BINARY), 'tools', 'control', '--json', socket_path, json.dumps(command)])
         require(result.returncode in (0, 3),
                 f'CONTROL_EXIT:{result.returncode}:{result.stderr[:400]}')
         value = json.loads(result.stdout)

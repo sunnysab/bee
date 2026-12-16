@@ -39,7 +39,13 @@ pub(super) enum Command {
         json: bool,
     },
     /// 通过本地控制入口停止成员
-    Stop(Socket),
+    Stop {
+        #[command(flatten)]
+        control: Socket,
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// 查看对端、路由和路径流量
     #[cfg(target_os = "linux")]
     Show(Socket),
@@ -162,14 +168,14 @@ pub(super) fn run(command: Command) -> ExitCode {
         } => super::member_windows::request(&socket, false, admin_key.as_deref(), json),
         #[cfg(target_os = "linux")]
         Command::Connectivity(options) => admin::read_status(admin::Status::Connectivity, options),
-        Command::Stop(control) => {
+        Command::Stop { control, json } => {
             #[cfg(target_os = "linux")]
             {
-                tools::control(&control.socket, r#"{"op":"stop"}"#)
+                tools::control(&control.socket, r#"{"op":"stop"}"#, json)
             }
             #[cfg(windows)]
             {
-                super::member_windows::request(&control.socket, true, None, false)
+                super::member_windows::request(&control.socket, true, None, json)
             }
         }
         #[cfg(target_os = "linux")]

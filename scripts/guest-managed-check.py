@@ -188,14 +188,14 @@ def inner(binary, outer_fd):
         require(daemon.process.poll() is None, 'MEMBER_EXITED')
 
         def admin(*args):
-            return json_command([binary, 'admin', '--socket', admin_socket, '--admin-key',
+            return json_command([binary, 'admin', '--json', '--socket', admin_socket, '--admin-key',
                                  authority_file, *args])
 
         def poll(label, args, complete, pending):
             deadline = time.monotonic() + 60
             delay = 0.2
             attempts = report.setdefault('polls', {}).setdefault(label, [])
-            argv = [str(arg) for arg in (binary, 'admin', '--socket', admin_socket,
+            argv = [str(arg) for arg in (binary, 'admin', '--json', '--socket', admin_socket,
                                          '--admin-key', authority_file, *args)]
             while True:
                 remaining = deadline - time.monotonic()
@@ -261,7 +261,7 @@ def inner(binary, outer_fd):
             network.setdefault(section, []).append(entry)
             network_file = work / f'network-{index}.toml'
             write_private(network_file, config_toml(network))
-            plan = admin('--json', 'network', 'plan', str(network_file))
+            plan = admin('network', 'plan', str(network_file))
             require(len(plan['actions']) <= 1, 'NETWORK_PLAN_NOT_SINGLE_OPERATION:' + json.dumps(plan))
             submitted = admin('network', 'apply', str(network_file), '--signer', authority_file)
             operations = submitted['operations']
