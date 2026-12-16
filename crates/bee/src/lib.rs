@@ -16,7 +16,9 @@ pub use bee_node::management_rpc::{
     CapabilityGrant, CapabilityRecord, Collection, CommitRecord, ConnectivityPolicyRecord,
     FirewallRuleRecord, GovernanceHead, GovernanceView, ManagementSelf, MemberDetail,
     MemberRecord, Method, NetworkExportChunk, NodeAclRuleRecord, OperationCommit, OperationState,
-    OperationStatus, PacketAclRuleRecord, PoolRecord, StunStartState, StunStarted,
+    OperationStatus, PacketAclRuleRecord, PoolRecord, ServiceCandidateRecord,
+    ServiceDefinitionRecord, ServiceDefinitionTemplate, ServiceDelegateRecord, StunStartState,
+    StunStarted,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::status::{
@@ -35,7 +37,7 @@ pub use bee_node::autonomy::{PunchCandidateStatus, PunchStatus};
 #[cfg(any(target_os = "linux", windows))]
 pub use client::{
     Acl, Client, ClientError, Connectivity, Firewall, Governance, Ipam, Listing, Members, Network,
-    NetworkExport,
+    NetworkExport, Services,
 };
 
 #[cfg(any(target_os = "linux", windows))]

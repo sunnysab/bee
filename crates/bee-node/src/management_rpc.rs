@@ -24,7 +24,9 @@ pub use records::{
     CapabilityGrant, CapabilityRecord, CommitRecord, ConnectivityPolicyRecord,
     FirewallRuleRecord, GovernanceHead, GovernanceView, ManagementSelf, MemberDetail,
     MemberRecord, NetworkExportChunk, NodeAclRuleRecord, OperationCommit, OperationState,
-    OperationStatus, PacketAclRuleRecord, PoolRecord, StunStartState, StunStarted,
+    OperationStatus, PacketAclRuleRecord, PoolRecord, ServiceCandidateRecord,
+    ServiceDefinitionRecord, ServiceDefinitionTemplate, ServiceDelegateRecord, StunStartState,
+    StunStarted,
 };
 
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);

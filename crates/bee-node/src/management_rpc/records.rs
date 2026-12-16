@@ -730,3 +730,45 @@ pub struct StunStarted {
     pub socket: usize,
     pub server: SocketAddr,
 }
+
+/// Result of `services.definition_template`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceDefinitionTemplate {
+    #[serde(with = "hex_bytes")]
+    pub network: NetworkId,
+    #[serde(with = "hex_bytes")]
+    pub member_public: [u8; 32],
+    pub usage: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceDelegateRecord {
+    #[serde(with = "hex_bytes")]
+    pub node: NodeId,
+    pub port: u16,
+}
+
+/// One current service definition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceDefinitionRecord {
+    #[serde(with = "hex_bytes")]
+    pub object_id: [u8; 32],
+    #[serde(with = "hex_bytes")]
+    pub service: [u8; 16],
+    #[serde(with = "hex_bytes")]
+    pub namespace: [u8; 16],
+    pub virtual_port: u16,
+    pub delegates: Vec<ServiceDelegateRecord>,
+}
+
+/// One candidate target for a service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceCandidateRecord {
+    #[serde(with = "hex_bytes")]
+    pub node: NodeId,
+    pub port: u16,
+    #[serde(with = "hex_bytes")]
+    pub definition: [u8; 32],
+    #[serde(with = "hex_bytes")]
+    pub instance: [u8; 32],
+}

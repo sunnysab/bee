@@ -2690,11 +2690,11 @@ impl Dispatcher {
             }
             Method::ServicesDefinitionTemplate => {
                 fields(&params, &[])?;
-                Ok(json!({
-                    "network": hex(&node.trust.network),
-                    "member_public": hex(&node.identity.public()),
-                    "usage": "service = first 16 bytes of BLAKE3(\"mesh-service-id-v1\\0\" || network || member_public || namespace)",
-                }))
+                encode(ServiceDefinitionTemplate {
+                    network: node.trust.network,
+                    member_public: node.identity.public(),
+                    usage: "service = first 16 bytes of BLAKE3(\"mesh-service-id-v1\\0\" || network || member_public || namespace)".to_owned(),
+                })
             }
             Method::ServicesList | Method::ServicesCandidates => {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
@@ -2775,9 +2775,41 @@ impl Dispatcher {
             return Err(BAD);
         }
         let mut items: Vec<Value> = if let Some(service) = service {
-            context.node.service_candidates(service, wall, now)?.into_iter().map(|c| json!({"node":hex(&c.target),"port":c.port,"definition":hex(&c.definition),"instance":hex(&c.instance)})).collect()
+            context
+                .node
+                .service_candidates(service, wall, now)?
+                .into_iter()
+                .map(|candidate| {
+                    encode(ServiceCandidateRecord {
+                        node: candidate.target,
+                        port: candidate.port,
+                        definition: candidate.definition,
+                        instance: candidate.instance,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
         } else {
-            context.node.current_service_definitions(wall, now)?.into_iter().map(|(id, d)| json!({"object_id":hex(&id),"service":hex(&d.service),"namespace":hex(&d.namespace),"virtual_port":d.virtual_port,"delegates":d.delegates.into_iter().map(ServiceDelegateDto::from).collect::<Vec<_>>() })).collect()
+            context
+                .node
+                .current_service_definitions(wall, now)?
+                .into_iter()
+                .map(|(id, definition)| {
+                    encode(ServiceDefinitionRecord {
+                        object_id: id,
+                        service: definition.service,
+                        namespace: definition.namespace,
+                        virtual_port: definition.virtual_port,
+                        delegates: definition
+                            .delegates
+                            .into_iter()
+                            .map(|delegate| ServiceDelegateRecord {
+                                node: delegate.node,
+                                port: delegate.port,
+                            })
+                            .collect(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
         };
         items.sort_unstable_by_key(Value::to_string);
         let mut binding = Sha256::new();

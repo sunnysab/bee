@@ -9,7 +9,8 @@ use bee_node::management_rpc::{
     AclEvaluation, AclRuleRecord, AddressClaimRecord, AddressRecord, CapabilityRecord, Collection,
     CommitRecord, ConnectivityPolicyRecord, FirewallRuleRecord, GovernanceHead, GovernanceView,
     ManagementSelf, MemberDetail, MemberRecord, Method, NetworkExportChunk, OperationStatus,
-    PoolRecord, StunStarted, PAGE_LIMIT, hex,
+    PoolRecord, ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate,
+    StunStarted, PAGE_LIMIT, hex,
 };
 use bee_node::status::{ConnectivitySummary, NodeStatusResponse};
 use serde::de::DeserializeOwned;
@@ -147,6 +148,11 @@ impl Client {
         Network { client: self }
     }
 
+    /// 本机服务定义与候选查询接口。
+    pub fn services(&self) -> Services<'_> {
+        Services { client: self }
+    }
+
     /// 调用不需要幂等键的管理方法。
     pub fn call(&self, method: Method, params: Value) -> Result<Value, ClientError> {
         self.exchange(method, params, None)
@@ -167,16 +173,28 @@ impl Client {
     }
 
     fn list_pages(&self, collection: Collection) -> Result<Listing, ClientError> {
+        self.collect_pages(
+            collection.method(),
+            collection.max_items(),
+            matches!(collection, Collection::Neighbors | Collection::Paths),
+            |cursor, limit| json!({"cursor": cursor, "limit": limit}),
+        )
+    }
+
+    fn collect_pages(
+        &self,
+        method: Method,
+        max_items: usize,
+        allow_null_view: bool,
+        mut params: impl FnMut(Option<&str>, usize) -> Value,
+    ) -> Result<Listing, ClientError> {
         let mut items = Vec::new();
         let mut view = None;
         let mut cursor = None;
         let mut seen = std::collections::BTreeSet::new();
         loop {
             let mut page = self
-                .call(
-                    collection.method(),
-                    json!({"cursor":cursor,"limit":PAGE_LIMIT}),
-                )
+                .call(method, params(cursor.as_deref(), PAGE_LIMIT))
                 .map_err(|error| match error {
                     ClientError::Rejected { code, .. } if code == "CURSOR_EXPIRED" => {
                         ClientError::ViewChanged
@@ -191,7 +209,7 @@ impl Client {
                 Value::Object(fields) => {
                     fields.remove("observed_at");
                 }
-                Value::Null if matches!(collection, Collection::Neighbors | Collection::Paths) => {}
+                Value::Null if allow_null_view => {}
                 _ => return Err(ClientError::InvalidResponse),
             }
             if view.get_or_insert_with(|| current.clone()) != &current {
@@ -201,7 +219,7 @@ impl Client {
                 .get_mut("items")
                 .and_then(Value::as_array_mut)
                 .ok_or(ClientError::InvalidResponse)?;
-            if rows.len() > PAGE_LIMIT || items.len() + rows.len() > collection.max_items() {
+            if rows.len() > PAGE_LIMIT || items.len() + rows.len() > max_items {
                 return Err(ClientError::InvalidResponse);
             }
             let progressed = !rows.is_empty();
@@ -229,6 +247,33 @@ impl Client {
         V: DeserializeOwned,
     {
         let listing = self.list_pages(collection)?;
+        Self::decode_listing(listing)
+    }
+
+    fn paged_typed<T, V>(
+        &self,
+        method: Method,
+        base: Value,
+        max_items: usize,
+    ) -> Result<Listing<T, V>, ClientError>
+    where
+        T: DeserializeOwned,
+        V: DeserializeOwned,
+    {
+        let listing = self.collect_pages(method, max_items, false, |cursor, limit| {
+            let mut params = base.clone();
+            params["cursor"] = json!(cursor);
+            params["limit"] = json!(limit);
+            params
+        })?;
+        Self::decode_listing(listing)
+    }
+
+    fn decode_listing<T, V>(listing: Listing) -> Result<Listing<T, V>, ClientError>
+    where
+        T: DeserializeOwned,
+        V: DeserializeOwned,
+    {
         let items = listing
             .items
             .into_iter()
@@ -537,5 +582,39 @@ impl Network<'_> {
             toml,
             view: listing.view,
         })
+    }
+}
+
+/// 本机服务查询。
+#[derive(Clone, Copy)]
+pub struct Services<'a> {
+    client: &'a Client,
+}
+
+impl Services<'_> {
+    pub fn template(&self) -> Result<ServiceDefinitionTemplate, ClientError> {
+        self.client
+            .call_as(Method::ServicesDefinitionTemplate, json!({}))
+    }
+
+    pub fn list(
+        &self,
+    ) -> Result<Listing<ServiceDefinitionRecord, GovernanceView>, ClientError> {
+        self.client.paged_typed(
+            Method::ServicesList,
+            json!({}),
+            bee_core::service::registry::MAX_DEFINITIONS,
+        )
+    }
+
+    pub fn candidates(
+        &self,
+        service: &[u8; 16],
+    ) -> Result<Listing<ServiceCandidateRecord, GovernanceView>, ClientError> {
+        self.client.paged_typed(
+            Method::ServicesCandidates,
+            json!({"service": hex(service)}),
+            bee_core::service::registry::MAX_ENDPOINT_BINDINGS,
+        )
     }
 }
