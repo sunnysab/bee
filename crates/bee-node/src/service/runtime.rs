@@ -1132,20 +1132,6 @@ fn emit_startup(
     Ok(ready)
 }
 
-/// Submit one local command; no automatic replay after an uncertain result.
-pub fn control(socket: &Path, command: &str) -> Result<Value> {
-    crate::runtime::handle().block_on(super::control::client(socket, command))
-}
-
-/// 使用指定身份提交一条管理命令。
-pub fn control_admin(
-    socket: &Path,
-    command: &str,
-    identity: &bee_core::identity::Identity,
-) -> Result<Value> {
-    crate::runtime::handle().block_on(super::control::admin_client(socket, command, identity))
-}
-
 /// 恢复入口只检查服务目录、必需的 `service.sequence` 和 `service.state`。
 /// 不打开或重命名文件、不加锁、不建目录，也不证明整套状态的新鲜度。
 fn require_service_state(directory: &Path) -> Result<()> {

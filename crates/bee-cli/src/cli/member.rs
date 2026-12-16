@@ -1,8 +1,8 @@
 mod join;
 
-use super::{Endpoint, output::report, result};
 #[cfg(target_os = "linux")]
-use super::{admin, tools};
+use super::admin;
+use super::{Endpoint, output::report, result};
 #[cfg(target_os = "linux")]
 use crate::{inspect, onboarding};
 use bee_core::Error;
@@ -187,19 +187,11 @@ pub(super) fn run(command: Command) -> ExitCode {
             socket,
             admin_key,
             json,
-        } => super::member_windows::request(&socket, false, admin_key.as_deref(), json),
+        } => super::member_windows::request(&socket, admin_key.as_deref(), json),
         #[cfg(target_os = "linux")]
         Command::Connectivity(options) => admin::read_status(admin::Status::Connectivity, options),
-        Command::Stop { control, json } => control.with_member(|socket| {
-            #[cfg(target_os = "linux")]
-            {
-                tools::control(&socket, r#"{"op":"stop"}"#, json)
-            }
-            #[cfg(windows)]
-            {
-                super::member_windows::request(&socket, true, None, json)
-            }
-        }),
+        Command::Stop { control, json } => control
+            .with_member(|socket| super::endpoint::control(&socket, r#"{"op":"stop"}"#, json)),
         #[cfg(target_os = "linux")]
         Command::Show(control) => control.with_member(|socket| show_stats(&socket, false, false)),
         #[cfg(target_os = "linux")]

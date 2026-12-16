@@ -7,7 +7,7 @@ use bee_node::experiment::{SCENARIOS, run, run_structured};
 #[cfg(feature = "test-harness")]
 use serde_json::json;
 #[cfg(target_os = "linux")]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 #[cfg(feature = "test-harness")]
 use std::{
@@ -52,7 +52,7 @@ pub(super) fn dispatch(command: Command) -> ExitCode {
             socket,
             request,
             json,
-        } => control(&socket, &request, json),
+        } => super::endpoint::control(&socket, &request, json),
         #[cfg(all(target_os = "linux", feature = "test-harness"))]
         Command::Fixture { directory, count } => super::result(
             "FIXTURE_FAILED",
@@ -65,31 +65,6 @@ pub(super) fn dispatch(command: Command) -> ExitCode {
             } else {
                 eprintln!("未知场景，请查看 bee tools scenario --help。");
                 bad_arguments()
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn control(socket: &Path, command: &str, json: bool) -> ExitCode {
-    // 区分明确拒绝和结果未知，避免调用方重放可能已生效的命令。
-    match bee_node::service::runtime::control(socket, command) {
-        Ok(value) => {
-            let rejected = value["event"] == "command_error";
-            match super::output::write(&value, json) {
-                Ok(()) => ExitCode::from(if rejected { 3 } else { 0 }),
-                Err(error) => {
-                    eprintln!("CONTROL_RESULT_UNDELIVERED: {error}");
-                    ExitCode::from(4)
-                }
-            }
-        }
-        Err(error) => {
-            eprintln!("CONTROL_FAILED: {error}");
-            if matches!(error, bee_core::Error::Invalid("CONTROL_RESULT_UNKNOWN")) {
-                ExitCode::from(4)
-            } else {
-                ExitCode::FAILURE
             }
         }
     }

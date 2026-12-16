@@ -234,10 +234,7 @@ fn start(args: &Measurement) -> Result<Started, Failure> {
 
 /// 发一条本地命令。明确拒绝与结果未知分开报告，调用方据此决定退出码，不重放。
 fn control(socket: &Path, command: &Value) -> Result<Value, Failure> {
-    #[cfg(target_os = "linux")]
-    let outcome = bee_node::service::runtime::control(socket, &command.to_string());
-    #[cfg(windows)]
-    let outcome = bee_node::local_control::control(socket, &command.to_string());
+    let outcome = bee_node::control(socket, &command.to_string());
     let value = outcome.map_err(|error| {
         let code = match error {
             Error::Invalid("CONTROL_RESULT_UNKNOWN") => "CONTROL_RESULT_UNKNOWN",

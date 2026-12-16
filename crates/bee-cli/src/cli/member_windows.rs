@@ -3,8 +3,8 @@ use std::{path::Path, process::ExitCode};
 use bee_core::{Error, Result};
 use serde_json::{Value, json};
 
-pub(super) fn request(socket: &Path, stop: bool, admin: Option<&Path>, json: bool) -> ExitCode {
-    match execute(socket, stop, admin, json) {
+pub(super) fn request(socket: &Path, admin: Option<&Path>, json: bool) -> ExitCode {
+    match execute(socket, admin, json) {
         Ok(()) => ExitCode::SUCCESS,
         Err((message, code)) => {
             eprintln!("{message}");
@@ -15,7 +15,6 @@ pub(super) fn request(socket: &Path, stop: bool, admin: Option<&Path>, json: boo
 
 fn execute(
     socket: &Path,
-    stop: bool,
     admin: Option<&Path>,
     json_output: bool,
 ) -> std::result::Result<(), (String, u8)> {
@@ -23,11 +22,7 @@ fn execute(
         .map(bee_node::identity::load)
         .transpose()
         .map_err(|e| (e.to_string(), 1))?;
-    let request = if !stop {
-        json!({"v":1,"id":"bee-cli","method":"node.status","params":{}}).to_string()
-    } else {
-        r#"{"op":"stop"}"#.to_owned()
-    };
+    let request = json!({"v":1,"id":"bee-cli","method":"node.status","params":{}}).to_string();
     let response = control(socket, &request, identity.as_ref()).map_err(|error| {
         let code = if matches!(error, Error::Invalid("CONTROL_RESULT_UNKNOWN")) {
             4
@@ -36,16 +31,6 @@ fn execute(
         };
         (format!("CONTROL_FAILED: {error}"), code)
     })?;
-    if stop {
-        let rejected = response["event"] == "command_error";
-        super::output::write(&response, json_output)
-            .map_err(|error| (format!("CONTROL_RESULT_UNDELIVERED: {error}"), 4))?;
-        return if rejected {
-            Err(("CONTROL_REJECTED".into(), 3))
-        } else {
-            Ok(())
-        };
-    }
     if response["v"] == 1
         && response.get("id") == Some(&Value::Null)
         && response.get("result").is_none()
@@ -82,7 +67,7 @@ fn control(
     identity: Option<&bee_core::identity::Identity>,
 ) -> Result<Value> {
     match identity {
-        Some(identity) => bee_node::local_control::control_admin(path, request, identity),
-        None => bee_node::local_control::control(path, request),
+        Some(identity) => bee_node::control_admin(path, request, identity),
+        None => bee_node::control(path, request),
     }
 }

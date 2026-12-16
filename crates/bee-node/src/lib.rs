@@ -127,12 +127,11 @@ pub(crate) use permit::HostPermit;
 #[cfg(target_os = "android")]
 pub(crate) type HostPermit = std::convert::Infallible;
 mod crypto;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[path = "service/control.rs"]
 mod local_control;
-#[cfg(windows)]
-#[path = "service/control.rs"]
-pub mod local_control;
+#[cfg(any(target_os = "linux", windows))]
+pub use local_control::{MAX_INPUT as CONTROL_REQUEST_LIMIT, control, control_admin};
 mod native_io;
 mod node;
 use native_io::NativeIo;

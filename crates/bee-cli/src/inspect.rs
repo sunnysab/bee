@@ -102,7 +102,7 @@ fn query(
     rejected: &'static str,
 ) -> std::result::Result<Value, Failure> {
     let command = json!({"op": op}).to_string();
-    let value = bee_node::service::runtime::control(socket, &command).map_err(|error| Failure {
+    let value = bee_node::control(socket, &command).map_err(|error| Failure {
         // 提交后没拿到结果既不是连不上也不是被拒，原样上报，调用方才能给出"结果未知"。
         code: match error {
             Error::Invalid("CONTROL_RESULT_UNKNOWN") => "CONTROL_RESULT_UNKNOWN",

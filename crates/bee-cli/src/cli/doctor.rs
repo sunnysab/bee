@@ -391,7 +391,7 @@ fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Value, 
     let params = target.map_or_else(|| json!({}), |t| json!({"peering_target": t.ip}));
     let request =
         json!({"v":1,"id":"bee-doctor","method":"node.status","params":params}).to_string();
-    let response = bee_node::service::runtime::control(socket, &request)
+    let response = bee_node::control(socket, &request)
         .map_err(|error| format!("{}: {error}", socket.display()))?;
     if response["v"] != 1 || response["id"] != "bee-doctor" || !response["result"].is_object() {
         return Err(format!(
@@ -402,8 +402,8 @@ fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Value, 
     Ok(response["result"].clone())
 }
 fn legacy_status(socket: &Path) -> Result<Value, String> {
-    let value = bee_node::service::runtime::control(socket, r#"{"op":"status"}"#)
-        .map_err(|error| error.to_string())?;
+    let value =
+        bee_node::control(socket, r#"{"op":"status"}"#).map_err(|error| error.to_string())?;
     if value["event"] != "status" {
         return Err("运行状态响应无效".into());
     }

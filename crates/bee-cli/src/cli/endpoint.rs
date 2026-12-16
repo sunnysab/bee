@@ -42,3 +42,27 @@ impl Endpoint {
         }
     }
 }
+
+pub(super) fn control(socket: &std::path::Path, command: &str, json: bool) -> ExitCode {
+    // 区分明确拒绝和结果未知，避免调用方重放可能已生效的命令。
+    match bee_node::control(socket, command) {
+        Ok(value) => {
+            let rejected = value["event"] == "command_error";
+            match super::output::write(&value, json) {
+                Ok(()) => ExitCode::from(if rejected { 3 } else { 0 }),
+                Err(error) => {
+                    eprintln!("CONTROL_RESULT_UNDELIVERED: {error}");
+                    ExitCode::from(4)
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("CONTROL_FAILED: {error}");
+            if matches!(error, bee_core::Error::Invalid("CONTROL_RESULT_UNKNOWN")) {
+                ExitCode::from(4)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}

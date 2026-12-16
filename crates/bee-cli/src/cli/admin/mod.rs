@@ -21,7 +21,7 @@ use std::{
 const BAD: &str = "MANAGEMENT_BAD_ARGUMENTS";
 const RESPONSE: &str = "MANAGEMENT_BAD_RESPONSE";
 const TIMEOUT: u32 = 30_000;
-const REQUEST_LIMIT: usize = 64 * 1024;
+use bee_node::CONTROL_REQUEST_LIMIT as REQUEST_LIMIT;
 type Result<T, E = CliError> = std::result::Result<T, E>;
 
 #[derive(Debug)]

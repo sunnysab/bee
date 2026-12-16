@@ -50,8 +50,8 @@ impl Client {
             return Err(CliError("MANAGEMENT_REQUEST_TOO_LARGE".into(), 2));
         }
         let response = match &self.admin {
-            Some(admin) => bee_node::service::runtime::control_admin(&self.socket, &request, admin),
-            None => bee_node::service::runtime::control(&self.socket, &request),
+            Some(admin) => bee_node::control_admin(&self.socket, &request, admin),
+            None => bee_node::control(&self.socket, &request),
         }
         .map_err(|error| {
             let code = if matches!(error, bee_core::Error::Invalid("CONTROL_RESULT_UNKNOWN")) {

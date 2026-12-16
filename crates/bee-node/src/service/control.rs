@@ -45,7 +45,7 @@ use tokio::{
 #[cfg(windows)]
 pub use windows::Server;
 
-pub(super) const MAX_INPUT: usize = 64 * 1024;
+pub const MAX_INPUT: usize = 64 * 1024;
 const ADMIN_PREFIX: usize = 129;
 const MAX_CHALLENGE: usize = 512;
 const MAX_OUTPUT: usize = 256 * 1024;
@@ -900,13 +900,11 @@ fn frame_envelope(value: &Value) -> Option<(u64, u64)> {
 }
 
 /// 在同步调用方中提交一条本地命令。
-#[cfg(windows)]
 pub fn control(path: &Path, command: &str) -> Result<Value> {
     crate::runtime::handle().block_on(client(path, command))
 }
 
 /// 在同步调用方中以指定身份提交一条管理命令。
-#[cfg(windows)]
 pub fn control_admin(
     path: &Path,
     command: &str,
