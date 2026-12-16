@@ -413,7 +413,7 @@ impl State {
     /// `subject` is the conflicting public hash, so the reason survives a restart.
     pub fn disable_fork(&mut self, subject: [u8; 32]) {
         self.terminate(Termination::Fork);
-        self.diagnose("MANAGEMENT_ROOT_EQUIVOCATION", subject);
+        self.diagnose(DiagnosticKind::RootEquivocation, subject);
     }
 
     /// Latches an unretainable record and leaves a diagnostic naming what overflowed.
@@ -580,7 +580,7 @@ impl State {
                 return Ok(Apply::Duplicate);
             }
             self.terminate(Termination::Fork);
-            self.diagnose("MANAGEMENT_ROOT_EQUIVOCATION", *commit_id.as_bytes());
+            self.diagnose(DiagnosticKind::RootEquivocation, *commit_id.as_bytes());
             return Err(Error::Governance(GovernanceError::RootEquivocation));
         }
         if self.ops.contains_key(&id) {
@@ -594,7 +594,7 @@ impl State {
         }
         if let Err(error) = self.check_author(&commit.op, &id) {
             self.isolated.insert(commit.op.principal());
-            self.diagnose("MANAGEMENT_AUTHOR_EQUIVOCATION", *id.as_bytes());
+            self.diagnose(DiagnosticKind::AuthorEquivocation, *id.as_bytes());
             return Err(error);
         }
         self.check(&commit.op, commit.committed_at)?;
@@ -605,7 +605,7 @@ impl State {
             // after the fact; it costs one bounded row and never blocks the latch.
             self.terminate(Termination::Capacity(kind));
             let error = crate::CapacityError::Governance(kind);
-            self.diagnose(error.code(), *commit_id.as_bytes());
+            self.diagnose(DiagnosticKind::Capacity, *commit_id.as_bytes());
             return Err(error.into());
         }
         let bytes = 2 + super::codec::commit_len(&commit.op, action);
@@ -886,11 +886,11 @@ impl State {
     /// Records a bounded latch reason. The row is part of the encoded image, which is why
     /// [`State::admits`] always reserves one: a latch can then never leave a state the
     /// encoder refuses to write, and the reason survives a restart.
-    fn diagnose(&mut self, code: &'static str, subject: [u8; 32]) {
+    fn diagnose(&mut self, kind: DiagnosticKind, subject: [u8; 32]) {
         if self.diagnostics.len() >= MAX_DIAGNOSTICS {
             self.diagnostics.remove(0);
         }
-        self.diagnostics.push(Diagnostic { code, subject });
+        self.diagnostics.push(Diagnostic { kind, subject });
     }
 
     /// Authority of the author at `at`: the proof grant's mask and scope, or the root.

@@ -189,7 +189,7 @@ fn verified_root_conflicts_and_author_isolation_reach_the_durable_candidate() {
         .expect("isolation must not be lost on an unchanged head");
     assert_eq!(candidate.head(), state.head());
     assert_eq!(
-        candidate.diagnostics().last().unwrap().code,
+        candidate.diagnostics().last().unwrap().kind.code(),
         "MANAGEMENT_AUTHOR_EQUIVOCATION"
     );
     let image = candidate.encode_store().unwrap();

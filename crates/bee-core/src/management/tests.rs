@@ -1277,7 +1277,7 @@ fn author_equivocation_isolates_only_that_author() {
     ));
     assert_eq!(state.diagnostics().len(), 1);
     assert_eq!(
-        state.diagnostics()[0].code,
+        state.diagnostics()[0].kind.code(),
         "MANAGEMENT_AUTHOR_EQUIVOCATION"
     );
     assert_eq!(state.head().0, 2);
@@ -1351,7 +1351,10 @@ fn root_equivocation_fails_closed() {
         Err(Error::Governance(GovernanceError::RootEquivocation))
     ));
     assert!(state.is_unavailable());
-    assert_eq!(state.diagnostics()[0].code, "MANAGEMENT_ROOT_EQUIVOCATION");
+    assert_eq!(
+        state.diagnostics()[0].kind.code(),
+        "MANAGEMENT_ROOT_EQUIVOCATION"
+    );
     assert_eq!(state.head().0, 2);
     // Once unavailable, not even the genuine next commit is applied.
     assert!(state.accept(second).is_err());

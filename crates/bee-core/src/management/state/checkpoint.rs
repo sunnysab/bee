@@ -430,16 +430,12 @@ impl State {
         (self.material_size() + extra > MAX_MATERIAL).then_some(CapacityKind::Material)
     }
 
-    /// A restored image carries only the `unavailable` bit and its diagnostics, so the
-    /// reason is derived from the row written at the latch. Only a latch writes a diagnostic
-    /// (an isolated author does not), so the newest row names the cause; no row at all means
-    /// the host withdrew the plane itself. No new byte is added to `GOVL`.
+    /// 作者签名冲突只隔离该作者。无停写诊断时按宿主停用处理。
     pub(super) fn classify(&self) -> Termination {
-        match self.diagnostics.last().map(|row| row.code) {
-            Some("MANAGEMENT_ROOT_EQUIVOCATION") => Termination::Fork,
-            Some("MANAGEMENT_CAPACITY") => Termination::Capacity(CapacityKind::Unknown),
-            // A refused persist, or an image written before the capacity diagnostic existed.
-            _ => Termination::Disabled,
+        match self.diagnostics.last().map(|row| row.kind) {
+            Some(DiagnosticKind::RootEquivocation) => Termination::Fork,
+            Some(DiagnosticKind::Capacity) => Termination::Capacity(CapacityKind::Unknown),
+            Some(DiagnosticKind::AuthorEquivocation) | None => Termination::Disabled,
         }
     }
 
@@ -465,12 +461,7 @@ impl State {
         }
         count(&mut out, self.diagnostics.len())?;
         for diagnostic in &self.diagnostics {
-            out.push(match diagnostic.code {
-                "MANAGEMENT_ROOT_EQUIVOCATION" => 1,
-                "MANAGEMENT_AUTHOR_EQUIVOCATION" => 2,
-                "MANAGEMENT_CAPACITY" => 3,
-                _ => return Err(Error::Invalid("MANAGEMENT_BAD_DIAGNOSTIC")),
-            });
+            out.push(diagnostic.kind as u8);
             out.extend(diagnostic.subject);
         }
         if out.len() > MAX_IMAGE {
@@ -508,14 +499,14 @@ impl State {
             ensure(state.authors.contains_key(&id) && state.isolated.insert(id))?;
         }
         for _ in 0..r.count(MAX_DIAGNOSTICS)? {
-            let code = match r.array::<1>()?[0] {
-                1 => "MANAGEMENT_ROOT_EQUIVOCATION",
-                2 => "MANAGEMENT_AUTHOR_EQUIVOCATION",
-                3 => "MANAGEMENT_CAPACITY",
+            let kind = match r.array::<1>()?[0] {
+                1 => DiagnosticKind::RootEquivocation,
+                2 => DiagnosticKind::AuthorEquivocation,
+                3 => DiagnosticKind::Capacity,
                 _ => return Err(Error::Invalid("MANAGEMENT_BAD_DIAGNOSTIC")),
             };
             state.diagnostics.push(Diagnostic {
-                code,
+                kind,
                 subject: r.array()?,
             });
         }

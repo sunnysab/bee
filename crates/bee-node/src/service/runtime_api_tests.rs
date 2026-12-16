@@ -2234,7 +2234,7 @@ fn node_status_reports_management_capacity_without_authorization() {
             "the image budget never binds"
         );
         assert_eq!(
-            frozen.diagnostics().last().unwrap().code,
+            frozen.diagnostics().last().unwrap().kind.code(),
             "MANAGEMENT_CAPACITY",
             "the latch must name its cause"
         );
