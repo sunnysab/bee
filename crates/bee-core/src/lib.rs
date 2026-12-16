@@ -26,6 +26,7 @@ pub mod policy;
 pub mod prefix;
 mod replay;
 pub mod routing;
+mod rpc_failure;
 pub mod service;
 pub mod session;
 pub mod topology;
@@ -35,6 +36,7 @@ pub type NetworkId = [u8; 6];
 pub type PathId = [u8; 16];
 pub type EpochId = [u8; 16];
 pub use peering::{PeerContextId, SessionScope};
+pub use rpc_failure::RpcFailure;
 pub type Result<T> = std::result::Result<T, Error>;
 
 fn sync_directory(path: &std::path::Path) -> std::io::Result<()> {
@@ -170,6 +172,8 @@ pub enum Error {
     },
     #[error(transparent)]
     Identifier(#[from] management::IdentifierError),
+    #[error("{}", .0.reason())]
+    Rpc(#[from] RpcFailure),
     #[error("{0}")]
     Invalid(&'static str),
     #[error("wire: {0:?}")]
@@ -188,6 +192,7 @@ impl Error {
             Self::Governance(reason) => reason.code(),
             Self::Capacity(reason) => reason.code(),
             Self::Identifier(reason) => reason.code(),
+            Self::Rpc(reason) => reason.reason(),
             Self::OutcomeUnknown { operation, .. } => operation.code(),
             Self::Invalid(code) => code,
             Self::Wire(_) => "BAD_DATA",
