@@ -14,8 +14,8 @@ path = "src/main.rs"
 # that cannot discover or be reached is not a usable member, so the production entry point
 # builds them in unless a caller explicitly strips features.
 default = ["connectivity", "connectivity-dht", "connectivity-mapping"]
-connectivity = ["bee-node/connectivity"]
-connectivity-dht = ["connectivity", "bee-node/connectivity-dht"]
+connectivity = ["bee/connectivity"]
+connectivity-dht = ["connectivity", "bee/connectivity-dht"]
 connectivity-mapping = ["bee-node/connectivity-mapping"]
 test-harness = ["bee-node/test-harness"]
 isolated-kernel-fixture = ["bee-node/isolated-kernel-fixture"]

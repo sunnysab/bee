@@ -79,25 +79,31 @@ impl Join {
         let binds: Vec<_> = self.device.bind.iter().map(String::as_str).collect();
         #[cfg(target_os = "linux")]
         if let (Some(ticket), Some(profile)) = (&self.device.ticket, &self.device.network) {
-            use crate::onboarding::{self, JoinOutput, JoinTarget};
+            use bee::member::{self, JoinTarget, TicketJoin};
             let target = match self.config_output.as_deref() {
                 Some(path) => JoinTarget::Path(path),
                 None if self.device.node_config => JoinTarget::Node,
                 None => JoinTarget::Member,
             };
-            return onboarding::join(
-                ticket,
-                profile,
-                self.device.bootstrap_endpoint.as_deref(),
-                &binds,
-                self.device.announce,
-                JoinOutput {
+            let profile = super::load_profile(profile)?;
+            let joined = member::join_with_ticket(
+                &profile,
+                TicketJoin {
+                    ticket_path: ticket,
+                    directory: &self.directory,
+                    bootstrap: self.device.bootstrap_endpoint.as_deref(),
+                    binds: &binds,
+                    announce: self.device.announce,
                     target,
                     instance: self.device.instance.as_ref(),
                     replace: self.device.replace_config,
                 },
-                &self.directory,
-            );
+            )?;
+            return Ok(json!({
+                "event":"joined","node":hex(&joined.node),"network":hex(&joined.network),
+                "member_config":joined.config_path,"bootstraps":joined.bootstraps,
+                "first_start":"start the member with the reported member_config path; join does not change service configuration",
+            }));
         }
         let package = self
             .package

@@ -1,25 +1,25 @@
-//! `bee member init` and `bee member join` create a device identity and member configuration.
+//! 从可信网络配置创建设备身份、发现材料和本地成员配置。
 //!
 //! 管理员维护的网络配置钉住 Authority 与 bootstrap 身份。这两个入口只读取该文档、设备身份
 //! 和一张 Authority 签发的票据，写出身份与成员配置；不建立成员连接或 TUN。profile 里的域名
 //! 候选地址会触发一次有界的系统解析，解析结果只作候选地址，对端身份仍由 profile 钉住，
 //! 不从票据参数或 DNS 结果推断。
-use bee::network_registry::Instance;
+use crate::device as common;
 use bee_core::{
     Error, Result,
     identity::{Identity, node_id},
     membership::Ticket,
     transport::is_unicast_target,
 };
+use bee_local_config::network_registry::Instance;
 #[cfg(feature = "connectivity")]
 use bee_node::connectivity::{DiscoverySecret, DiscoverySeeds};
 use bee_node::identity;
-use bee_provision::device as common;
 use common::{
     MAX_ENDPOINTS, MAX_MEMBER_CONFIG, checked_config_output, decode, hex, path_text, protected,
     ticket_file, unicast,
 };
-pub(crate) use common::{bind_addresses, checked_directory, wall};
+use common::{bind_addresses, checked_directory, wall};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
@@ -36,9 +36,9 @@ const MAX_PROFILE: usize = 64 * 1024;
 const MAX_AUTHORITIES: usize = 4;
 const MAX_ALIAS: usize = 128;
 /// profile 可以为私有 DHT 钉住的最多受信 bootstrap 地址数，与成员配置的 `dht.bootstrap` 一致。
-const MAX_DHT_BOOTSTRAP: usize = 8;
+pub(crate) const MAX_DHT_BOOTSTRAP: usize = 8;
 
-/// Shape-check a hostname without performing DNS during provisioning.
+/// 仅校验主机名格式，不执行 DNS 查询。
 pub(crate) fn valid_dht_name(value: &str) -> bool {
     let Some((host, port)) = value.rsplit_once(':') else {
         return false;
@@ -93,7 +93,7 @@ struct RawBootstrap {
 /// `announce` 只在启用 DHT 后端时可读：没有该后端时 `member join`／`member discovery` 不会写出公告字段，
 /// 因此这里也保留字段却无人读取。`cfg_attr` 让 `--no-default-features` 构建，无需为一条
 /// 只在缺失特性下才出现的路径放宽任何 lint。
-pub(crate) struct Profile {
+pub struct Profile {
     alias: String,
     network: bee_core::NetworkId,
     authorities: Vec<[u8; 32]>,
@@ -105,7 +105,7 @@ pub(crate) struct Profile {
     announce: bool,
     endpoints: Vec<SocketAddr>,
     dht_bootstrap: Vec<String>,
-    /// 旧版文档里已被忽略的 `"scope"` 标签，`load` 用它决定是否在 stderr 提示一次。
+    /// 由调用方提示用户的旧版范围标签。
     ignored_scope: Option<&'static str>,
 }
 
@@ -149,25 +149,19 @@ fn bounded(mut endpoints: Vec<SocketAddr>) -> std::result::Result<Vec<SocketAddr
 
 impl Profile {
     /// 读取并校验管理员文档。任何失败都不写文件、不建目录。
-    fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path) -> Result<Self> {
         if !path.is_absolute() {
             return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
         }
-        let profile = Self::parse(&protected(
+        Self::parse(&protected(
             path,
             MAX_PROFILE,
             "UNSAFE_NETWORK_PROFILE_FILE",
-        )?)?;
-        // 旧版文档的 `"isolated"`／`"native"` 只是部署自己的名字，不再约束地址。在 stderr
-        // 留一行提示，stdout 仍是严格可解析的 JSON；只从 `load` 报告，生成器预校验自己写出
-        // 的字节时不会因为一份本来就不带 `scope` 的文档而报警。
-        if let Some(scope) = profile.ignored_scope {
-            eprintln!(
-                "PROFILE_SCOPE_IGNORED: profile declares legacy \"scope\": \"{scope}\"; \
-addresses are validated by unicast shape only"
-            );
-        }
-        Ok(profile)
+        )?)
+    }
+
+    pub fn ignored_scope(&self) -> Option<&'static str> {
+        self.ignored_scope
     }
 
     /// 校验一份已经读出的文档字节，检查项与 `load` 完全相同。生成器在写盘之前用它复核
@@ -298,8 +292,8 @@ addresses are validated by unicast shape only"
 }
 
 /// 建立设备身份。已存在的身份文件绝不被替换，也不重新生成密钥。
-pub fn init(profile: &Path, directory: &Path) -> Result<Value> {
-    let network = Profile::load(profile)?.network;
+pub fn initialize(profile: &Profile, directory: &Path) -> Result<InitializedDevice> {
+    let network = profile.network;
     let directory = checked_directory(directory)?;
     let path = directory.join("identity");
     if fs::symlink_metadata(&path).is_ok() {
@@ -311,14 +305,19 @@ pub fn init(profile: &Path, directory: &Path) -> Result<Value> {
         }
         other => other,
     })?;
-    Ok(json!({
-        "event": "initialized",
-        "node": hex(&device.id()),
-        "public": hex(&device.public()),
-        "network": hex(&network),
-        "identity_file": path_text(&path),
-        "next": "request a ticket for this public key, then run bee member join",
-    }))
+    Ok(InitializedDevice {
+        node: device.id(),
+        public: device.public(),
+        network,
+        identity_file: path,
+    })
+}
+
+pub struct InitializedDevice {
+    pub node: bee_core::NodeId,
+    pub public: [u8; 32],
+    pub network: bee_core::NetworkId,
+    pub identity_file: PathBuf,
 }
 
 /// 钉住的 bootstrap 身份只来自 profile：票据文件存在时用它证明该公钥仍由 Authority 授权。
@@ -342,7 +341,7 @@ fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticke
 
 /// `member join` 写出成员配置的位置。
 #[derive(Clone, Copy)]
-pub(crate) enum JoinTarget<'a> {
+pub enum JoinTarget<'a> {
     /// 状态目录里的 `member.toml`，旧用法不变。
     Member,
     /// 状态目录里的 `node.toml`，由 `--node-config` 选择。
@@ -351,10 +350,22 @@ pub(crate) enum JoinTarget<'a> {
     Path(&'a Path),
 }
 
-pub(crate) struct JoinOutput<'a> {
+pub struct TicketJoin<'a> {
+    pub ticket_path: &'a Path,
+    pub directory: &'a Path,
+    pub bootstrap: Option<&'a str>,
+    pub binds: &'a [&'a str],
+    pub announce: bool,
     pub target: JoinTarget<'a>,
     pub instance: Option<&'a Instance>,
     pub replace: bool,
+}
+
+pub struct TicketInstallation {
+    pub node: bee_core::NodeId,
+    pub network: bee_core::NetworkId,
+    pub config_path: PathBuf,
+    pub bootstraps: Vec<SocketAddr>,
 }
 
 /// 从既有身份、Authority 票据和管理员钉住的配置写出成员配置。
@@ -376,17 +387,16 @@ pub(crate) struct JoinOutput<'a> {
 /// 的 `node.toml`，`--config-output` 则用操作员给出的绝对路径。显式路径只要求书写即规范、
 /// 文件名可用、直属目录是当前账号所有的真实目录且无组和其他访问；不创建父链、不修改目录
 /// 权限，也不代表打包的服务会自动读取它。
-pub(crate) fn join(
-    ticket_path: &Path,
-    profile: &Path,
-    bootstrap: Option<&str>,
-    bind: &[&str],
-    // 只有 DHT 后端会把这个开关写进成员配置；没有它时该值不参与任何决定。
-    #[cfg_attr(not(feature = "connectivity-dht"), allow(unused_variables))] announce: bool,
-    output: JoinOutput<'_>,
-    directory: &Path,
-) -> Result<Value> {
-    let profile = Profile::load(profile)?;
+pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<TicketInstallation> {
+    let TicketJoin {
+        ticket_path,
+        directory,
+        bootstrap,
+        binds: bind,
+        ..
+    } = output;
+    #[cfg(feature = "connectivity-dht")]
+    let announce = output.announce;
     let directory = checked_directory(directory)?;
     // 显式路径是输入的一部分：和其它输入一样先校验完，再读身份或票据。
     if let JoinTarget::Path(path) = output.target {
@@ -415,7 +425,7 @@ pub(crate) fn join(
     // bootstrap 身份只来自 profile；票据文件存在时用它证明钉住的公钥仍由 Authority 授权。
     // profile 声明了受信的私有发现时，这份钉住必须可核验，缺票据就不写出成员配置；
     // 未声明私有发现时沿用既有行为，允许票据文件缺失。
-    if pinned_bootstrap(&profile, &device)?.is_none() && !profile.dht_bootstrap.is_empty() {
+    if pinned_bootstrap(profile, &device)?.is_none() && !profile.dht_bootstrap.is_empty() {
         return Err(Error::Invalid("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"));
     }
     let binds = if bind.is_empty() {
@@ -491,7 +501,7 @@ pub(crate) fn join(
         Err(error) => return Err(error.into()),
     }
     let mut member = member_document(
-        &profile,
+        profile,
         &identity_path,
         ticket_path,
         &state,
@@ -511,14 +521,20 @@ pub(crate) fn join(
     } else {
         write_config(&config_path, &Value::Object(member))?;
     }
-    Ok(json!({
-        "event": "joined",
-        "node": hex(&device.id()),
-        "network": hex(&profile.network),
-        "member_config": path_text(&config_path),
-        "bootstraps": endpoints.iter().map(SocketAddr::to_string).collect::<Vec<_>>(),
-        "first_start": "start the member with the reported member_config path; join does not change service configuration",
-    }))
+    Ok(TicketInstallation {
+        node: device.id(),
+        network: profile.network,
+        config_path,
+        bootstraps: endpoints,
+    })
+}
+
+pub struct DiscoveryFiles {
+    pub network: bee_core::NetworkId,
+    pub secret_file: PathBuf,
+    pub seeds_file: PathBuf,
+    pub bootstrap: Vec<String>,
+    pub announce: bool,
 }
 
 /// 建立受信节点私有的 DHT 发现材料：一份 100 字节密钥记录和一份只含钉住 bootstrap 的种子列表。
@@ -531,12 +547,11 @@ pub(crate) fn join(
 /// 失败时撤销本次创建的密钥；外部导入源和已有密钥从不删除。
 #[cfg(feature = "connectivity")]
 pub fn discovery(
-    profile: &Path,
+    profile: &Profile,
     directory: &Path,
     announce: bool,
     import: Option<&Path>,
-) -> Result<Value> {
-    let profile = Profile::load(profile)?;
+) -> Result<DiscoveryFiles> {
     let directory = checked_directory(directory)?;
     let identity_path = directory.join("identity");
     let device = match identity::load(&identity_path) {
@@ -550,7 +565,7 @@ pub fn discovery(
         return Err(Error::Invalid("DISCOVERY_PROFILE_REQUIRED"));
     }
     // 种子只收录一个身份可核验的受信 bootstrap：票据缺失或与 profile 不符都不建立材料。
-    let ticket = pinned_bootstrap(&profile, &device)?
+    let ticket = pinned_bootstrap(profile, &device)?
         .ok_or(Error::Invalid("DISCOVERY_BOOTSTRAP_IDENTITY_MISMATCH"))?;
     let secret_file = directory.join("discovery.secret");
     let seeds_file = directory.join("discovery.seeds");
@@ -585,14 +600,13 @@ pub fn discovery(
         });
     }
     // 只报告路径和网络，密钥字节从不出现在输出里。
-    Ok(json!({
-        "event": "discovery_ready",
-        "network": hex(&profile.network),
-        "secret_file": path_text(&secret_file),
-        "seeds_file": path_text(&seeds_file),
-        "bootstrap": profile.dht_bootstrap.to_vec(),
-        "announce": announce || profile.announce,
-    }))
+    Ok(DiscoveryFiles {
+        network: profile.network,
+        secret_file,
+        seeds_file,
+        bootstrap: profile.dht_bootstrap.clone(),
+        announce: announce || profile.announce,
+    })
 }
 
 #[cfg(feature = "connectivity")]
@@ -608,11 +622,11 @@ fn discovery_secret_error(error: Error) -> Error {
 /// 未启用 `connectivity` 时没有可用的发现材料实现，入口直接拒绝而不是假装成功。
 #[cfg(not(feature = "connectivity"))]
 pub fn discovery(
-    _profile: &Path,
+    _profile: &Profile,
     _directory: &Path,
     _announce: bool,
     _import: Option<&Path>,
-) -> Result<Value> {
+) -> Result<DiscoveryFiles> {
     Err(Error::Invalid("CONNECTIVITY_FEATURE_DISABLED"))
 }
 
@@ -764,6 +778,10 @@ fn member_document(
     member
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("JOIN_CONFIG_PREVIOUS_KEPT: {0}")]
+struct PublishedConfigError(#[source] Error);
+
 /// 显式改写既有本机配置：旧文档先备份成同目录的 `<name>.previous`，新文档在
 /// 同目录里新建、`fsync` 后 `rename` 覆盖，最后 `fsync` 目录。
 ///
@@ -846,10 +864,9 @@ fn replace_config_file(path: &Path, mut member: Value, preserve_socket: bool) ->
             Err(error)
         }
         // 替换已生效而后续目录 `fsync` 失败：旧文档已被覆盖，保留备份作为唯一回滚依据。
-        Err(error) => {
-            eprintln!("JOIN_CONFIG_PREVIOUS_KEPT: directory sync failed after replace");
-            Err(error)
-        }
+        Err(error) => Err(Error::Io(std::io::Error::other(PublishedConfigError(
+            error,
+        )))),
         Ok(()) => Ok(()),
     }
 }

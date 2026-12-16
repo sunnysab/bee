@@ -2,7 +2,6 @@ use super::{
     management::{connection, flag, option, required, signed},
     result,
 };
-use crate::provision;
 use bee_core::{
     Error, Result,
     management::peering_content_digest,
@@ -141,8 +140,8 @@ fn run(command: &str, args: &ArgMatches) -> Result<()> {
             .ok_or_else(bad)
             .map(|values| values.map(String::as_str))
     };
-    let local = provision::decode(get("--local-network")?)?;
-    let remote = provision::decode(get("--remote-network")?)?;
+    let local = crate::cli::decode(get("--local-network")?)?;
+    let remote = crate::cli::decode(get("--remote-network")?)?;
     if [local, remote].contains(&[0; 6]) || local == remote {
         return Err(Error::Invalid("BAD_PEERING_NETWORKS"));
     }
@@ -152,10 +151,10 @@ fn run(command: &str, args: &ArgMatches) -> Result<()> {
     let output = std::path::absolute(get("--out")?)?;
     if command == "declaration" {
         let signer = get("--signer")?;
-        let recipient_root = provision::decode(get("--remote-root")?)?;
+        let recipient_root = crate::cli::decode(get("--remote-root")?)?;
         let seconds = number(get("--valid-seconds")?)?;
         let mut credential_issuers = values("--credential-issuer")?
-            .map(provision::decode)
+            .map(crate::cli::decode)
             .collect::<Result<Vec<_>>>()?;
         let mut scope = AddressScope {
             sources: values("--source")?.map(prefix).collect::<Result<_>>()?,
@@ -167,7 +166,7 @@ fn run(command: &str, args: &ArgMatches) -> Result<()> {
         scope.sources.sort_unstable();
         scope.destinations.sort_unstable();
         let signer = bee_node::identity::load(Path::new(signer))?;
-        let now = provision::wall()?;
+        let now = bee_provision::unix_seconds()?;
         let declaration = ExportDeclaration {
             publisher: local,
             publisher_root: signer.public(),
@@ -186,7 +185,7 @@ fn run(command: &str, args: &ArgMatches) -> Result<()> {
         }
         .sign(&signer)?;
         let bytes = declaration.encode()?;
-        provision::publish(&output, &bytes)?;
+        bee_provision::storage::publish(&output, &bytes)?;
         let digest = hex(&peering_content_digest(&bytes));
         if args.get_flag("--json") {
             super::output::write(
@@ -199,15 +198,15 @@ fn run(command: &str, args: &ArgMatches) -> Result<()> {
         }
         return Ok(());
     }
-    let audience = provision::decode(get("--audience")?)?;
-    let declaration = provision::decode(get("--declaration")?)?;
-    let subject = provision::decode(get("--subject")?)?;
+    let audience = crate::cli::decode(get("--audience")?)?;
+    let declaration = crate::cli::decode(get("--declaration")?)?;
+    let subject = crate::cli::decode(get("--subject")?)?;
     if [audience, declaration, subject].contains(&[0; 32]) {
         return Err(bad());
     }
     let bytes = match command {
         "expectation" => {
-            let issuer = provision::decode(get("--issuer")?)?;
+            let issuer = crate::cli::decode(get("--issuer")?)?;
             if issuer == [0; 32] {
                 return Err(bad());
             }
@@ -232,7 +231,7 @@ fn run(command: &str, args: &ArgMatches) -> Result<()> {
             if seconds > MEMBER_GRANT_MAX_TTL_SECS {
                 return Err(bad());
             }
-            let now = provision::wall()?;
+            let now = bee_provision::unix_seconds()?;
             let expires = now.checked_add(seconds).ok_or_else(bad)?;
             let mut addresses = values("--address")?
                 .map(address)
@@ -260,7 +259,7 @@ fn run(command: &str, args: &ArgMatches) -> Result<()> {
         }
         _ => return Err(bad()),
     };
-    provision::publish(&output, &bytes)?;
+    bee_provision::storage::publish(&output, &bytes)?;
     super::output::write(&serde_json::json!({"path":output}), args.get_flag("--json"))?;
     Ok(())
 }
@@ -309,7 +308,7 @@ mod tests {
         let network: bee_core::NetworkId = [0, 1, 0x23, 0xab, 0xcd, 0xef];
         let encoded = hex(&network);
         assert_eq!(encoded, "000123abcdef");
-        assert_eq!(provision::decode(&encoded).unwrap(), network);
+        assert_eq!(crate::cli::decode(&encoded).unwrap(), network);
         for invalid in [
             "000123abcde",
             "000123abcdef0",
@@ -317,7 +316,7 @@ mod tests {
             "000123abcdeg",
             &"01".repeat(32),
         ] {
-            assert!(provision::decode::<6>(invalid).is_err());
+            assert!(crate::cli::decode::<6>(invalid).is_err());
         }
     }
 
@@ -326,7 +325,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "bee-peering-test-{}-{}",
             std::process::id(),
-            provision::wall().unwrap()
+            bee_provision::unix_seconds().unwrap()
         ));
         std::fs::create_dir(&dir).unwrap();
         let output = dir.join("expectation");

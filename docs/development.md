@@ -30,6 +30,8 @@ fn status(socket: &std::path::Path) -> Result<bee::NodeStatus, bee::ClientError>
 
 在新设备上先调用 `bee::identity::create`，仅把返回的公钥提供给签发方。调用 `bee::member::join(bee::member::JoinOptions::new(package, directory))` 安装材料，确认返回的 `config_path` 后可用 `bee::member::run` 阻塞运行。安装成功只表示文件已写入。运行前须按平台准备设备权限，应用可达性仍需通过实际收发确认。
 
+票据入网可用 `bee::network::profile::create` 生成可信配置，再通过 `bee::member::Profile::load` 加载。设备端用 `initialize` 创建身份，并通过 `join_with_ticket` 安装成员配置。需要生成发现材料时为 `bee` 启用 `connectivity`，接入私有 DHT 时启用 `connectivity-dht`。
+
 管理操作使用 `Client::with_admin` 读取身份。按[管理协议](management-api.md)调用 `call` 查询或用 `write` 提交带幂等键的请求。遇到 `ClientError::WriteUnknown` 时保留方法、幂等键和原参数，先查询写入结果，避免重复提交。
 
 ## 构建与检查

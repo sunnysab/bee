@@ -3,9 +3,11 @@ mod join;
 use super::endpoint::Connection;
 use super::{Endpoint, output::report, result};
 #[cfg(target_os = "linux")]
-use crate::{inspect, onboarding};
+use crate::inspect;
 use bee::member::{self, Mode};
 use bee_core::Error;
+#[cfg(target_os = "linux")]
+use bee_node::management_rpc::hex;
 use std::{io::IsTerminal, path::PathBuf, process::ExitCode};
 
 #[derive(clap::Subcommand)]
@@ -128,6 +130,15 @@ pub(super) enum Rejoin {
     },
 }
 
+#[cfg(target_os = "linux")]
+fn load_profile(path: &std::path::Path) -> bee_core::Result<member::Profile> {
+    let profile = member::Profile::load(path)?;
+    if let Some(scope) = profile.ignored_scope() {
+        eprintln!("PROFILE_SCOPE_IGNORED：配置中的旧 scope 值 {scope} 不限制地址范围。");
+    }
+    Ok(profile)
+}
+
 pub(super) fn run(command: Command) -> ExitCode {
     match command {
         Command::Run {
@@ -186,7 +197,11 @@ pub(super) fn run(command: Command) -> ExitCode {
         } => report(
             "ONBOARDING_FAILED",
             json,
-            onboarding::init(&profile, &directory),
+            load_profile(&profile).and_then(|profile|member::initialize(&profile,&directory)).map(|device|serde_json::json!({
+                "event":"initialized","node":hex(&device.node),"public":hex(&device.public),
+                "network":hex(&device.network),"identity_file":device.identity_file,
+                "next":"request a ticket for this public key, then run bee member join",
+            })),
         ),
         #[cfg(target_os = "linux")]
         Command::Discovery {
@@ -198,7 +213,10 @@ pub(super) fn run(command: Command) -> ExitCode {
         } => report(
             "ONBOARDING_FAILED",
             json,
-            onboarding::discovery(&profile, &directory, announce, secret.as_deref()),
+            load_profile(&profile).and_then(|profile|member::discovery(&profile,&directory,announce,secret.as_deref())).map(|files|serde_json::json!({
+                "event":"discovery_ready","network":hex(&files.network),"secret_file":files.secret_file,
+                "seeds_file":files.seeds_file,"bootstrap":files.bootstrap,"announce":files.announce,
+            })),
         ),
         Command::Join(options) => {
             let installed = options.install();

@@ -1,9 +1,6 @@
 //! 观察本网导出或对端导入的签名声明，并将批准绑定到已持久化的观察记录。
 use super::{Args, BAD, Result, client::Client};
-use crate::{
-    cli::peering::{prefix, purpose},
-    provision,
-};
+use crate::cli::peering::{prefix, purpose};
 use bee_core::{
     management::{
         Action, MAX_PEERING_OBSERVATIONS_BYTES, PeeringApproval, PeeringObservationKey,
@@ -29,24 +26,24 @@ struct Declaration {
 
 impl Declaration {
     fn read(args: &mut Args<'_>) -> Result<Self> {
-        let local = provision::decode(args.get("--local-network")?)?;
-        let remote = provision::decode(args.get("--remote-network")?)?;
+        let local = crate::cli::decode(args.get("--local-network")?)?;
+        let remote = crate::cli::decode(args.get("--remote-network")?)?;
         let (publisher, recipient, root) = match args.take("--local-root") {
-            Some(pin) => (local, remote, provision::decode(pin)?),
+            Some(pin) => (local, remote, crate::cli::decode(pin)?),
             None => (
                 remote,
                 local,
-                provision::decode(args.get("--remote-root")?)?,
+                crate::cli::decode(args.get("--remote-root")?)?,
             ),
         };
         let key = PeeringObservationKey {
             publisher,
             recipient,
             direction: purpose(args.get("--purpose")?)?,
-            scope: provision::decode(args.get("--audience")?)?,
+            scope: crate::cli::decode(args.get("--audience")?)?,
         };
         key.digest()?;
-        let bytes = provision::read_protected(
+        let bytes = bee_provision::storage::read_protected(
             Path::new(args.get("--declaration-file")?),
             EXPORT_DECLARATION_MAX_BYTES,
         )?;
@@ -57,7 +54,11 @@ impl Declaration {
         {
             return Err("PEERING_ISSUER_NOT_DELEGATED".into());
         }
-        declaration.verify_for_network(key.publisher, key.recipient, provision::wall()?)?;
+        declaration.verify_for_network(
+            key.publisher,
+            key.recipient,
+            bee_provision::unix_seconds()?,
+        )?;
         Ok(Self {
             local,
             local_root: if publisher == local {
@@ -118,7 +119,7 @@ impl Declaration {
             }
         }
         if initialize {
-            provision::publish(out, &store.encode())?;
+            bee_provision::storage::publish(out, &store.encode())?;
         } else {
             store.save(out)?;
         }
@@ -128,7 +129,7 @@ impl Declaration {
 
 fn load(path: &Path) -> Result<PeeringObservationStore> {
     Ok(PeeringObservationStore::decode(
-        &provision::read_protected(path, MAX_PEERING_OBSERVATIONS_BYTES)?,
+        &bee_provision::storage::read_protected(path, MAX_PEERING_OBSERVATIONS_BYTES)?,
     )?)
 }
 
@@ -168,11 +169,11 @@ pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
 
 pub(super) fn issue(client: &Client, args: &mut Args<'_>) -> Result<()> {
     let export = Declaration::read(args)?;
-    if export.digest != provision::decode(args.get("--declaration")?)? {
+    if export.digest != crate::cli::decode(args.get("--declaration")?)? {
         return Err("PEERING_DECLARATION_MISMATCH".into());
     }
     let scope = export.transit_scope(args)?;
-    let holder = provision::decode::<32>(args.get("--holder")?)?;
+    let holder = crate::cli::decode::<32>(args.get("--holder")?)?;
     let revision = super::number::<u64>(args.get("--revision")?)?;
     let output = std::path::absolute(args.get("--out")?)?;
     let key = args.take("--key");
@@ -194,7 +195,8 @@ pub(super) fn issue(client: &Client, args: &mut Args<'_>) -> Result<()> {
         .ok_or(super::RESPONSE)?
         .remove("grant")
         .ok_or_else(|| super::CliError("MANAGEMENT_ARTIFACT_UNAVAILABLE: grant".into(), 5))?;
-    let bytes = provision::decode::<TRANSIT_GRANT_BYTES>(encoded.as_str().ok_or(super::RESPONSE)?)?;
+    let bytes =
+        crate::cli::decode::<TRANSIT_GRANT_BYTES>(encoded.as_str().ok_or(super::RESPONSE)?)?;
     let grant = TransitGrant::decode(&bytes)?;
     grant.authorize(
         &TransitExpectation {
@@ -207,15 +209,15 @@ pub(super) fn issue(client: &Client, args: &mut Args<'_>) -> Result<()> {
         scope.peering(),
         scope.source.addr(),
         scope.destination.addr(),
-        provision::wall()?,
+        bee_provision::unix_seconds()?,
     )?;
-    provision::publish(&output, &bytes)?;
+    bee_provision::storage::publish(&output, &bytes)?;
     client.output_mutation(&response)
 }
 
 pub(super) fn approval(command: &str, args: &mut Args<'_>, head: &Value) -> Result<Action> {
     let import = Declaration::read(args)?;
-    let digest = provision::decode(args.get("--declaration")?)?;
+    let digest = crate::cli::decode(args.get("--declaration")?)?;
     if head["network"] != hex(&import.local)
         || head["governance_public"] != hex(&import.local_root)
         || import.digest != digest
@@ -229,7 +231,7 @@ pub(super) fn approval(command: &str, args: &mut Args<'_>, head: &Value) -> Resu
     }
     let expected_op = args
         .take("--expected-op")
-        .map(provision::decode)
+        .map(crate::cli::decode)
         .transpose()?
         .unwrap_or_default();
     if matches!(command, "transit-approve" | "transit-revoke") {
@@ -298,7 +300,7 @@ mod tests {
         .sign(&root)
         .unwrap();
         let bytes = declaration.encode().unwrap();
-        provision::publish(&file, &bytes).unwrap();
+        bee_provision::storage::publish(&file, &bytes).unwrap();
         let args = [
             "--remote-root",
             &hex(&root.public()),

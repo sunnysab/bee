@@ -1,9 +1,11 @@
 //! 生成由管理员签发的可信网络配置。
-pub(crate) use crate::onboarding::wall;
-use crate::onboarding::{Profile, bind_addresses, resolve_bootstrap};
+use crate::storage::publish;
+use crate::{
+    device::{MAX_BIND, MAX_ENDPOINTS, bind_addresses},
+    onboarding::{MAX_DHT_BOOTSTRAP, Profile, resolve_bootstrap},
+};
 use bee_core::{Error, Result, identity::network_id, transport::is_unicast_target};
 use bee_node::management_rpc::hex;
-pub(crate) use bee_provision::storage::{publish, read_protected};
 use serde_json::{Value, json};
 use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -15,10 +17,6 @@ fn bad() -> Error {
     Error::Invalid("BAD_PROVISION_CONFIG")
 }
 
-pub(crate) fn decode<const N: usize>(value: &str) -> Result<[u8; N]> {
-    bee_node::management_rpc::decode(value).map_err(|_| bad())
-}
-
 fn absolute(path: &Path) -> Result<()> {
     if !path.is_absolute() {
         return Err(bad());
@@ -26,9 +24,9 @@ fn absolute(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// One pinned bootstrap and its candidate addresses, plus one profile that pins this Authority.
+/// 为设备固定可信签发者和引导节点。
 /// `bind` 是本机监听地址，`endpoints` 是对端 bootstrap 的地址，两个字段互不推导。
-pub(crate) struct ProfileSpec {
+pub struct ProfileSpec {
     pub authority: PathBuf,
     pub bootstrap_public: [u8; 32],
     pub bootstrap_ticket: PathBuf,
@@ -39,19 +37,12 @@ pub(crate) struct ProfileSpec {
     pub output: PathBuf,
 }
 
-/// The same rule applied to a `HOST:PORT` that may name a literal address or a domain.
-///
-/// `onboarding::resolve` already accepts both when it reads a profile back, and the operator
-/// documentation calls `--endpoint` a `HOST:PORT`, so `network profile` resolves here too rather
-/// than rejecting a name the loader would accept. A name that does not resolve is still an
-/// invalid profile: the document has to name a peer this build can dial.
+/// 与读取配置时使用相同的地址与域名校验。
 fn usable_endpoint(text: &str) -> bool {
     resolve_bootstrap(text)
         .is_some_and(|addresses| addresses.iter().all(|address| is_unicast_target(*address)))
 }
 
-/// The document exactly as `onboarding::Profile` reads it: every field name and shape matches
-/// `RawProfile`, and nothing here is spelled another way.
 fn network_profile_document(
     network: bee_core::NetworkId,
     authority: [u8; 32],
@@ -74,13 +65,12 @@ fn network_profile_document(
     document
 }
 
-/// A generated profile never replaces an existing file, and every parent-directory rule matches
-/// the loader: a real directory owned by root or the operator, not writable by group or other.
+/// 发布前要求父目录归 root 或当前用户所有，组和其他用户不可写。
 fn publish_network_profile(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(bad)?;
     let metadata = std::fs::symlink_metadata(parent)
         .map_err(|_| Error::Invalid("UNSAFE_PROVISION_CONFIG_FILE"))?;
-    // SAFETY: geteuid reads only this process's effective uid.
+    // SAFETY: geteuid 仅读取当前进程的有效 UID。
     let allowed = metadata.uid() == 0 || metadata.uid() == unsafe { libc::geteuid() };
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
@@ -97,24 +87,33 @@ fn publish_network_profile(path: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
-/// `network profile --authority FILE --bootstrap-public HEX --bootstrap-ticket FILE`
-/// `--bind IP:PORT|IFACE:PORT [--bind IP:PORT|IFACE:PORT]… --endpoint HOST:PORT …`
-/// `[--dht-bootstrap IP:PORT]… [--alias NAME] <output>`.
-///
-/// `--bind` is this device's own listening address, while `--endpoint` is the pinned bootstrap's
-/// address: they are different machines, so the two are never derived from one another. The
-/// profile always pins a bootstrap, so at least one `--endpoint` is required and its absence is a
-/// refused argument shape rather than a profile that points the peer at itself.
-pub(crate) fn network_profile(request: ProfileSpec) -> Result<Value> {
+#[derive(Debug, thiserror::Error)]
+pub enum ProfileError {
+    #[error("NETWORK_PROFILE_INVALID")]
+    InvalidBind { index: usize },
+    #[error(transparent)]
+    Provision(#[from] Error),
+}
+
+pub struct CreatedProfile {
+    pub network: bee_core::NetworkId,
+    pub authority: [u8; 32],
+    pub alias: String,
+}
+
+/// 验证监听与引导地址，创建可信配置，不覆盖已有文件。
+pub fn create(request: &ProfileSpec) -> std::result::Result<CreatedProfile, ProfileError> {
     let bind = &request.binds;
     let endpoints = &request.endpoints;
     let dht_bootstrap = &request.dht_bootstrap;
-    // Binds describe local listeners, not the bootstrap's remote endpoints. Interface names
-    // remain unresolved until the member starts, possibly on a different host.
-    bind_addresses(bind.iter().map(String::as_str), false).map_err(|index| {
-        eprintln!("invalid --bind entry {}: {:?}", index + 1, bind[index]);
-        Error::Invalid("NETWORK_PROFILE_INVALID")
-    })?;
+    if !(1..=MAX_BIND).contains(&bind.len())
+        || !(1..=MAX_ENDPOINTS).contains(&endpoints.len())
+        || dht_bootstrap.len() > MAX_DHT_BOOTSTRAP
+    {
+        return Err(Error::Invalid("BAD_PROVISION_ARGUMENTS").into());
+    }
+    bind_addresses(bind.iter().map(String::as_str), false)
+        .map_err(|index| ProfileError::InvalidBind { index })?;
     if !endpoints.iter().all(|endpoint| usable_endpoint(endpoint))
         || !dht_bootstrap.iter().all(|dht| {
             dht.parse::<std::net::SocketAddrV4>()
@@ -122,16 +121,15 @@ pub(crate) fn network_profile(request: ProfileSpec) -> Result<Value> {
                 || crate::onboarding::valid_dht_name(dht)
         })
     {
-        return Err(Error::Invalid("NETWORK_PROFILE_INVALID"));
+        return Err(Error::Invalid("NETWORK_PROFILE_INVALID").into());
     }
     absolute(&request.authority)?;
     absolute(&request.output)?;
-    // The signing identity is this network's only Authority, so the NetworkID cannot be supplied
-    // from outside: it is derived from that public key exactly as `member join` will derive it.
+    // 网络 ID 由签发者公钥派生，避免配置与票据各自指定不同的网络。
     let signer = bee_node::identity::load(&request.authority)?;
     let public = signer.public();
     let network = network_id(&public);
-    let source = network_profile_document(network, public, &request);
+    let source = network_profile_document(network, public, request);
     let mut document = toml_edit::ser::to_document(&source).map_err(|_| bad())?;
     let bootstrap = std::mem::take(&mut document["bootstrap"])
         .into_table()
@@ -169,20 +167,12 @@ pub(crate) fn network_profile(request: ProfileSpec) -> Result<Value> {
     bee_node::toml_config::comment_field(bootstrap, "ticket_file", "引导节点票据的绝对路径。")
         .map_err(|_| bad())?;
     let bytes = document.to_string().into_bytes();
-    // Review the exact bytes before anything is created: a rejected profile leaves no file behind.
+    // 按设备端规则验证即将发布的完整文档。
     Profile::parse(&bytes).map_err(|_| Error::Invalid("NETWORK_PROFILE_INVALID"))?;
     publish_network_profile(&request.output, &bytes)?;
-    Ok(json!({
-        "event": "network_profile_created",
-        "network": hex(&network),
-        "alias": request.alias.as_deref().unwrap_or(DEFAULT_ALIAS),
-        "authorities": [hex(&public)],
-        "bootstrap": {
-            "public": hex(&request.bootstrap_public),
-            "ticket_file": request.bootstrap_ticket.to_string_lossy(),
-        },
-        "bootstrap_endpoints": request.endpoints,
-        "path": request.output.to_string_lossy(),
-        "next": "hand this profile and its bootstrap ticket to the device, then run bee member join",
-    }))
+    Ok(CreatedProfile {
+        network,
+        authority: public,
+        alias: request.alias.as_deref().unwrap_or(DEFAULT_ALIAS).to_owned(),
+    })
 }

@@ -19,11 +19,7 @@ pub struct RunOptions<'a> {
 pub fn run(options: RunOptions<'_>) -> bee_core::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let config = if options.config.is_dir() {
-            bee_provision::device::checked_directory(options.config)?.join("member.toml")
-        } else {
-            options.config.to_owned()
-        };
+        let config = bee_provision::member_config_path(options.config)?;
         runtime::run(&config, options.policy, options.mode)
     }
     #[cfg(windows)]
@@ -34,3 +30,9 @@ pub fn run(options: RunOptions<'_>) -> bee_core::Result<()> {
         runtime::run(options.config, options.mode)
     }
 }
+
+#[cfg(target_os = "linux")]
+pub use bee_provision::onboarding::{
+    DiscoveryFiles, InitializedDevice, JoinTarget, Profile, TicketInstallation, TicketJoin,
+    discovery, initialize, join_with_ticket,
+};

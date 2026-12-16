@@ -1,4 +1,5 @@
-use crate::provision;
+use bee::network::profile::{self, ProfileError, ProfileSpec};
+use bee_node::management_rpc::hex;
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(clap::Args)]
@@ -37,20 +38,37 @@ impl Profile {
     }
 
     fn create(self) -> bee_core::Result<serde_json::Value> {
-        if self.binds.len() > 4 || self.endpoints.len() > 4 || self.dht_bootstrap.len() > 8 {
-            return Err(bee_core::Error::Invalid("BAD_PROVISION_ARGUMENTS"));
-        }
-        let bootstrap_public = provision::decode(&self.bootstrap_public)
-            .map_err(|_| bee_core::Error::Invalid("NETWORK_PROFILE_INVALID"))?;
-        provision::network_profile(provision::ProfileSpec {
+        let request = ProfileSpec {
             authority: self.authority,
-            bootstrap_public,
+            bootstrap_public: crate::cli::decode(&self.bootstrap_public)
+                .map_err(|_| bee_core::Error::Invalid("NETWORK_PROFILE_INVALID"))?,
             bootstrap_ticket: self.bootstrap_ticket,
             binds: self.binds,
             endpoints: self.endpoints,
             dht_bootstrap: self.dht_bootstrap,
             alias: self.alias,
             output: self.output,
-        })
+        };
+        let created = profile::create(&request).map_err(|error| match error {
+            ProfileError::InvalidBind { index } => {
+                eprintln!(
+                    "第 {} 个 --bind 无效，值为 {:?}",
+                    index + 1,
+                    request.binds[index]
+                );
+                bee_core::Error::Invalid("NETWORK_PROFILE_INVALID")
+            }
+            ProfileError::Provision(error) => error,
+        })?;
+        Ok(serde_json::json!({
+            "event":"network_profile_created",
+            "network":hex(&created.network),
+            "alias":created.alias,
+            "authorities":[hex(&created.authority)],
+            "bootstrap":{"public":hex(&request.bootstrap_public),"ticket_file":request.bootstrap_ticket},
+            "bootstrap_endpoints":request.endpoints,
+            "path":request.output,
+            "next":"hand this profile and its bootstrap ticket to the device, then run bee member join",
+        }))
     }
 }

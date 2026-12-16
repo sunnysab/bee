@@ -138,12 +138,6 @@ pub fn bind_addresses<'a>(
     }
     let mut entries = Vec::with_capacity(values.len());
     for (index, text) in values.enumerate() {
-        if loopback_only && matches!(bind_entry(text, false), Ok(BindEntry::Interface(_))) {
-            eprintln!(
-                "loopback scope only accepts loopback addresses; interface form is unavailable"
-            );
-            return Err(index);
-        }
         let entry = bind_entry(text, loopback_only).map_err(|()| index)?;
         if entries.contains(&entry) {
             return Err(index);

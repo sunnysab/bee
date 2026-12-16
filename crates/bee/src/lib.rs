@@ -19,6 +19,7 @@ pub use bee_provision::ticket;
 /// Linux 离线建网和成员包签发。
 #[cfg(target_os = "linux")]
 pub mod network {
+    pub use bee_provision::profile;
     pub use bee_provision::{
         CreateError, MemberAdd, MemberPackage, NetworkCreated, add_member,
         create_network as create, refresh_member,

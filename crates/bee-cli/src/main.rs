@@ -3,10 +3,6 @@ mod bench_cli;
 mod cli;
 #[cfg(target_os = "linux")]
 mod inspect;
-#[cfg(target_os = "linux")]
-mod onboarding;
-#[cfg(target_os = "linux")]
-mod provision;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

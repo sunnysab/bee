@@ -2,16 +2,20 @@
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "device/unix.rs"]
-pub mod device;
+mod device;
 #[cfg(windows)]
 #[path = "device/windows.rs"]
-pub mod device;
+mod device;
 #[cfg(any(target_os = "linux", windows))]
 pub mod identity;
 #[cfg(target_os = "linux")]
 mod network;
+#[cfg(target_os = "linux")]
+pub mod onboarding;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod package;
+#[cfg(target_os = "linux")]
+pub mod profile;
 #[cfg(target_os = "linux")]
 pub mod storage;
 #[cfg(target_os = "linux")]
@@ -33,3 +37,16 @@ pub use package::{JoinOptions, MemberInstallation, join};
 
 #[cfg(target_os = "linux")]
 pub use package::ControlLocation;
+
+#[cfg(target_os = "linux")]
+pub use device::wall as unix_seconds;
+
+/// 目录入口只接受当前用户独占的设备目录。
+#[cfg(target_os = "linux")]
+pub fn member_config_path(path: &std::path::Path) -> bee_core::Result<std::path::PathBuf> {
+    if path.is_dir() {
+        Ok(device::checked_directory(path)?.join("member.toml"))
+    } else {
+        Ok(path.to_owned())
+    }
+}

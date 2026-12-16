@@ -68,13 +68,13 @@ impl Fields {
         else {
             return Err(bee_core::Error::Invalid("BAD_PROVISION_ARGUMENTS"));
         };
-        let now = bee_provision::device::wall()?;
+        let now = bee_provision::unix_seconds()?;
         ticket::issue(
             &authority,
             &out,
             TicketClaims {
-                network: crate::provision::decode(&network)?,
-                subject: crate::provision::decode(&public)?,
+                network: crate::cli::decode(&network)?,
+                subject: crate::cli::decode(&public)?,
                 revision: self.revision.unwrap_or(1),
                 not_before: now,
                 expires: self

@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Bee 建网、成员入网、运行和本地管理接口"
 
+[features]
+connectivity = ["bee-provision/connectivity"]
+connectivity-dht = ["connectivity", "bee-provision/connectivity-dht"]
+
 [dependencies]
 bee-core = { path = "../bee-core" }
 bee-node = { path = "../bee-node" }
