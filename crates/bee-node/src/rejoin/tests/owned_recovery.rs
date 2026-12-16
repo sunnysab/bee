@@ -537,7 +537,7 @@ impl Head {
     fn state(state: &State) -> Result<Self> {
         Ok(Self {
             height: state.head().0,
-            id: state.head().1,
+            id: *state.head().1.as_bytes(),
             digest: state.digest()?,
         })
     }
@@ -1203,7 +1203,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
     }
     let proof = Proof::decode(&bundle[6..6 + PROOF_LEN], facts.context.governance_public)?;
     assert_eq!(issued.head.height, proof.head.0);
-    assert_eq!(issued.head.id, proof.head.1);
+    assert_eq!(&issued.head.id, proof.head.1.as_bytes());
     assert_eq!(issued.head.digest, proof.digest);
     assert_eq!(issued.wall, proof.issued);
     let target = job.private.join("new").join(case.name());

@@ -284,7 +284,7 @@ pub(crate) struct Proof {
     pub(crate) request: Request,
     pub(crate) ticket_hash: [u8; 32],
     pub(crate) snapshot_hash: [u8; 32],
-    pub(crate) head: (u64, [u8; 32]),
+    pub(crate) head: (u64, bee_core::management::CommitId),
     pub(crate) digest: [u8; 32],
     pub(crate) issued: u64,
     pub(crate) expires: u64,
@@ -293,7 +293,8 @@ pub(crate) struct Proof {
 impl Proof {
     fn validate(&self) -> Result<()> {
         self.request.validate()?;
-        if self.expires == u64::MAX
+        if !self.head.1.valid_at(self.head.0)
+            || self.expires == u64::MAX
             || self.expires <= self.issued
             || self.expires - self.issued > SESSION_LIMIT.as_secs()
         {
@@ -328,7 +329,9 @@ impl Proof {
             snapshot_hash: bytes[164..196].try_into().expect("fixed proof length"),
             head: (
                 u64::from_be_bytes(bytes[196..204].try_into().expect("fixed proof length")),
-                bytes[204..236].try_into().expect("fixed proof length"),
+                bee_core::management::CommitId::from_bytes(
+                    bytes[204..236].try_into().expect("fixed proof length"),
+                ),
             ),
             digest: bytes[236..268].try_into().expect("fixed proof length"),
             issued: u64::from_be_bytes(bytes[268..276].try_into().expect("fixed proof length")),
@@ -346,7 +349,7 @@ impl Proof {
         out[132..164].copy_from_slice(&self.ticket_hash);
         out[164..196].copy_from_slice(&self.snapshot_hash);
         out[196..204].copy_from_slice(&self.head.0.to_be_bytes());
-        out[204..236].copy_from_slice(&self.head.1);
+        out[204..236].copy_from_slice(self.head.1.as_bytes());
         out[236..268].copy_from_slice(&self.digest);
         out[268..276].copy_from_slice(&self.issued.to_be_bytes());
         out[276..284].copy_from_slice(&self.expires.to_be_bytes());
@@ -452,7 +455,7 @@ mod codec_tests {
             request: Request::decode(session.request()).unwrap(),
             ticket_hash: [4; 32],
             snapshot_hash: [5; 32],
-            head: (1, [6; 32]),
+            head: (1, bee_core::management::CommitId::from_bytes([6; 32])),
             digest: [7; 32],
             issued: 100,
             expires: 160,

@@ -230,12 +230,12 @@ fn packet_roundtrips_and_rejects_bad_lengths() {
     let op = Op::signed(&root, claims(9), add_member([0x42; 32])).unwrap();
     let messages = vec![
         Message::Hello {
-            base: (0, [0; 32]),
+            base: (0, bee_core::management::CommitId::EMPTY),
             head: (1, id),
             digest: [1; 32],
         },
         Message::Diff {
-            base: (0, [0; 32]),
+            base: (0, bee_core::management::CommitId::EMPTY),
             head: (1, id),
             start: 1,
             count: 8,
@@ -284,16 +284,24 @@ fn packet_roundtrips_and_rejects_bad_lengths() {
         .encode()
         .is_err()
     );
-    let mut truncated = packet(Message::Ack { head: (0, [0; 32]) });
+    let mut truncated = packet(Message::Ack {
+        head: (0, bee_core::management::CommitId::EMPTY),
+    });
     truncated.pop();
     assert!(Packet::decode(&truncated).is_err());
-    let mut trailing = packet(Message::Ack { head: (0, [0; 32]) });
+    let mut trailing = packet(Message::Ack {
+        head: (0, bee_core::management::CommitId::EMPTY),
+    });
     trailing.push(0);
     assert!(Packet::decode(&trailing).is_err());
-    let mut unknown = packet(Message::Ack { head: (0, [0; 32]) });
+    let mut unknown = packet(Message::Ack {
+        head: (0, bee_core::management::CommitId::EMPTY),
+    });
     unknown[0] = 12;
     assert!(Packet::decode(&unknown).is_err());
-    let mut zero_network = packet(Message::Ack { head: (0, [0; 32]) });
+    let mut zero_network = packet(Message::Ack {
+        head: (0, bee_core::management::CommitId::EMPTY),
+    });
     zero_network[3..9].fill(0);
     assert!(Packet::decode(&zero_network).is_err());
     let mut oversize = packet(Message::Fetch { start: 1, count: 1 });
@@ -336,8 +344,8 @@ fn fake_progress_only_triggers_a_bounded_fetch() {
     let (state, _) = history(&root, 1);
     let mut sync = Sync::new(NET, EPOCH).unwrap();
     let hello = packet(Message::Hello {
-        base: (0, [0; 32]),
-        head: (100, [9; 32]),
+        base: (0, bee_core::management::CommitId::EMPTY),
+        head: (100, bee_core::management::CommitId::from_bytes([9; 32])),
         digest: [7; 32],
     });
     let effects = sync
@@ -354,7 +362,7 @@ fn fake_progress_only_triggers_a_bounded_fetch() {
     };
     assert_eq!((start, count), (2, 8));
     let ack = packet(Message::Ack {
-        head: (100, [9; 32]),
+        head: (100, bee_core::management::CommitId::from_bytes([9; 32])),
     });
     let effects = sync.receive(PEER_A, &ack, &state, NOW, NOW, true).unwrap();
     assert!(effects.candidate.is_none());

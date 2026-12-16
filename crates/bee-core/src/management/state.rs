@@ -133,7 +133,7 @@ impl State {
             epoch,
             unavailable: false,
             termination: None,
-            head: (0, [0; 32]),
+            head: (0, CommitId::EMPTY),
             head_at: 0,
             commits: BTreeMap::new(),
             commit_bytes: 0,
@@ -562,7 +562,7 @@ impl State {
                 return Ok(Apply::Duplicate);
             }
             self.terminate(Termination::Fork);
-            self.diagnose("MANAGEMENT_ROOT_EQUIVOCATION", commit_id);
+            self.diagnose("MANAGEMENT_ROOT_EQUIVOCATION", *commit_id.as_bytes());
             return Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"));
         }
         if self.ops.contains_key(&id) {
@@ -586,7 +586,7 @@ impl State {
             // The diagnostic names the seal that overflowed so `node.status` can explain it
             // after the fact; it costs one bounded row and never blocks the latch.
             self.terminate(Termination::Capacity(kind));
-            self.diagnose("MANAGEMENT_CAPACITY", commit_id);
+            self.diagnose("MANAGEMENT_CAPACITY", *commit_id.as_bytes());
             return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         let bytes = 2 + super::codec::commit_len(&commit.op, action);

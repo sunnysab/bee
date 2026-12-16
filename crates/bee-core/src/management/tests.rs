@@ -260,7 +260,7 @@ fn regression_same_op_with_a_different_seal_is_a_root_fork() {
         NOW,
     )
     .unwrap();
-    let fork = Commit::signed(&root(), first.op, 1, [0; 32], NOW + 1).unwrap();
+    let fork = Commit::signed(&root(), first.op, 1, CommitId::EMPTY, NOW + 1).unwrap();
     assert!(matches!(
         state.accept(fork),
         Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"))
@@ -277,7 +277,7 @@ fn regression_unavailable_state_has_no_positive_authorization_views() {
         add_member([42; 32], PERMANENT),
     )
     .unwrap();
-    let fork = Commit::signed(&root(), fork_op, 1, [0; 32], NOW).unwrap();
+    let fork = Commit::signed(&root(), fork_op, 1, CommitId::EMPTY, NOW).unwrap();
     assert!(state.accept(fork).is_err());
     assert!(state.is_unavailable());
     assert!(state.member(&[3; 32], NOW).is_none());
@@ -557,9 +557,9 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
         add_member([0x22; 32], PERMANENT),
     )
     .unwrap();
-    assert!(Commit::signed(&root(), op.clone(), 0, [0; 32], NOW).is_err());
-    assert!(Commit::signed(&root(), op.clone(), 1, [1; 32], NOW).is_err());
-    assert!(Commit::signed(&root(), op, 2, [0; 32], NOW).is_err());
+    assert!(Commit::signed(&root(), op.clone(), 0, CommitId::EMPTY, NOW).is_err());
+    assert!(Commit::signed(&root(), op.clone(), 1, CommitId::from_bytes([1; 32]), NOW).is_err());
+    assert!(Commit::signed(&root(), op, 2, CommitId::EMPTY, NOW).is_err());
 }
 
 #[test]
@@ -790,7 +790,7 @@ fn wrong_network_epoch_and_signature_never_commit() {
     )
     .unwrap();
     tampered.signature[0] ^= 1;
-    let sealed = Commit::signed(&root(), tampered, 1, [0; 32], NOW).unwrap();
+    let sealed = Commit::signed(&root(), tampered, 1, CommitId::EMPTY, NOW).unwrap();
     assert!(matches!(
         state.accept(sealed),
         Err(Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))
@@ -806,7 +806,7 @@ fn wrong_network_epoch_and_signature_never_commit() {
         )
         .unwrap(),
         1,
-        [0; 32],
+        CommitId::EMPTY,
         NOW,
     )
     .unwrap();
@@ -814,7 +814,7 @@ fn wrong_network_epoch_and_signature_never_commit() {
         state.accept(unauthorized),
         Err(Error::Invalid("MANAGEMENT_PROOF_REQUIRED"))
     ));
-    assert_eq!(state.head(), (0, [0; 32]));
+    assert_eq!(state.head(), (0, CommitId::EMPTY));
     assert!(state.member(&[0x21; 32], NOW).is_none());
 }
 
@@ -828,10 +828,10 @@ fn prepare_validates_without_publishing() {
     )
     .unwrap();
     let commit = state.prepare(op, &root(), NOW).unwrap();
-    assert_eq!(state.head(), (0, [0; 32]));
+    assert_eq!(state.head(), (0, CommitId::EMPTY));
     assert!(state.commits().is_empty());
     assert_eq!(commit.seq, 1);
-    assert_eq!(commit.previous, [0; 32]);
+    assert_eq!(commit.previous, CommitId::EMPTY);
     assert_eq!(state.accept(commit).unwrap(), Apply::Inserted);
     assert_eq!(state.head().0, 1);
     // Commit time never goes backwards.
@@ -1174,7 +1174,7 @@ fn missing_dependencies_wait_without_effect() {
         )
         .unwrap(),
         1,
-        [0; 32],
+        CommitId::EMPTY,
         NOW,
     )
     .unwrap();

@@ -412,11 +412,11 @@ impl Packet {
 }
 
 fn point(out: &mut Vec<u8>, value: (u64, CommitId)) -> Result<()> {
-    if (value.0 == 0) != (value.1 == [0; 32]) {
+    if !value.1.valid_at(value.0) {
         return Err(Error::Invalid("MANAGEMENT_BAD_HEAD"));
     }
     out.extend(value.0.to_be_bytes());
-    out.extend(value.1);
+    out.extend_from_slice(value.1.as_bytes());
     Ok(())
 }
 
@@ -468,8 +468,8 @@ impl<'a> Reader<'a> {
         Ok(u64::from_be_bytes(self.array()?))
     }
     fn point(&mut self) -> Result<(u64, CommitId)> {
-        let point = (self.u64()?, self.array()?);
-        if (point.0 == 0) != (point.1 == [0; 32]) {
+        let point = (self.u64()?, CommitId::from_bytes(self.array()?));
+        if !point.1.valid_at(point.0) {
             return Err(Error::Invalid("MANAGEMENT_BAD_HEAD"));
         }
         Ok(point)
@@ -675,7 +675,7 @@ impl Sync {
                 // Only a verified root-signed checkpoint may prove a digest conflict.
                 if seq == local.0 && (id != local.1 || digest != state.digest()?) {
                     let mut fork = state.clone();
-                    fork.disable_fork(id);
+                    fork.disable_fork(*id.as_bytes());
                     return Ok(Effects {
                         candidate: Some(fork),
                         ..Default::default()
@@ -892,7 +892,7 @@ impl Sync {
             }
             // Two different valid seals for one seq are a root fork.
             let mut fork = state.clone();
-            fork.disable_fork(id);
+            fork.disable_fork(*id.as_bytes());
             return Ok(Effects {
                 candidate: Some(fork),
                 ..Default::default()
@@ -1256,8 +1256,8 @@ mod snapshot_admission_tests {
             .unwrap()
         };
         let hello = encode(Message::Hello {
-            base: (1, [4; 32]),
-            head: (1, [4; 32]),
+            base: (1, bee_core::management::CommitId::from_bytes([4; 32])),
+            head: (1, bee_core::management::CommitId::from_bytes([4; 32])),
             digest: [0; 32],
         });
         let manifest = encode(Message::SnapshotManifest {

@@ -805,7 +805,7 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
             &mut lab,
             &mut rpc,
             "rejoin.prepare",
-            json!({"checkpoint_id":Hex(state.head().1)}),
+            json!({"checkpoint_id":state.head().1.to_string()}),
             Some(KEY),
         )
         .await;
@@ -821,7 +821,7 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
                 &mut lab,
                 &mut rpc,
                 "rejoin.prepare",
-                json!({"checkpoint_id":Hex(state.head().1)}),
+                json!({"checkpoint_id":state.head().1.to_string()}),
                 Some(KEY)
             )
             .await,
@@ -908,7 +908,7 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
             &mut lab,
             &mut rpc,
             "rejoin.prepare",
-            json!({"checkpoint_id":Hex(state.head().1)}),
+            json!({"checkpoint_id":state.head().1.to_string()}),
             Some(KEY),
         )
         .await;

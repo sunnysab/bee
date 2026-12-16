@@ -577,7 +577,7 @@ fn member_fence_has_exclusive_monotonic_deadline() {
     let fence = MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(1),
-        management_head: (1, [1; 32]),
+        management_head: (1, bee_core::management::CommitId::from_bytes([1; 32])),
         management_deadline: None,
         wall: 1000,
         sampled: now,
@@ -596,7 +596,7 @@ fn member_fence_renewal_withdraws_expired_generation_and_never_revives_hints() {
     let member = Arc::new(Mutex::new(MemberFence {
         revision: 1,
         deadline: now - Duration::from_secs(1),
-        management_head: (1, [1; 32]),
+        management_head: (1, bee_core::management::CommitId::from_bytes([1; 32])),
         management_deadline: None,
         wall: 1000,
         sampled: now,
@@ -609,7 +609,7 @@ fn member_fence_renewal_withdraws_expired_generation_and_never_revives_hints() {
     let same = MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(30),
-        management_head: (1, [1; 32]),
+        management_head: (1, bee_core::management::CommitId::from_bytes([1; 32])),
         management_deadline: None,
         wall: 1000,
         sampled: now,
@@ -652,7 +652,7 @@ fn refresh_crossing_old_deadline_must_retire_old_generation_and_guard() {
                 } else {
                     old_deadline
                 },
-                management_head: (2, [2; 32]),
+                management_head: (2, bee_core::management::CommitId::from_bytes([2; 32])),
                 management_deadline: management_renewal.then_some(old_deadline),
                 wall: 1000,
                 sampled: now,
@@ -661,7 +661,7 @@ fn refresh_crossing_old_deadline_must_retire_old_generation_and_guard() {
                 revision: if management_renewal { 1 } else { 2 },
                 deadline: now + Duration::from_secs(30),
                 management_head: if management_renewal {
-                    (3, [3; 32])
+                    (3, bee_core::management::CommitId::from_bytes([3; 32]))
                 } else {
                     original.management_head
                 },
@@ -762,7 +762,7 @@ fn guard_rechecks_generation_after_member_sample() {
     let member = Some(Arc::new(Mutex::new(MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(30),
-        management_head: (1, [1; 32]),
+        management_head: (1, bee_core::management::CommitId::from_bytes([1; 32])),
         management_deadline: None,
         wall: 1000,
         sampled: now,
@@ -797,12 +797,12 @@ fn refresh_applies_management_head_changes_and_withdraws_on_extension() {
     let original = MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(30),
-        management_head: (1, [1; 32]),
+        management_head: (1, bee_core::management::CommitId::from_bytes([1; 32])),
         management_deadline: Some(now + Duration::from_secs(10)),
         wall: 1000,
         sampled: now,
     };
-    let new_head = (2, [2; 32]);
+    let new_head = (2, bee_core::management::CommitId::from_bytes([2; 32]));
     let shorter = Some(now + Duration::from_secs(5));
     let replacement = MemberFence {
         revision: 2,
@@ -857,7 +857,7 @@ fn refresh_management_renewal_with_same_ticket_withdraws_before_recovery() {
     let original = MemberFence {
         revision: 1,
         deadline: now + Duration::from_secs(20),
-        management_head: (2, [2; 32]),
+        management_head: (2, bee_core::management::CommitId::from_bytes([2; 32])),
         management_deadline: Some(now - Duration::from_secs(1)),
         wall: 1000,
         sampled: now,
@@ -869,7 +869,7 @@ fn refresh_management_renewal_with_same_ticket_withdraws_before_recovery() {
     let epoch = discovery.permit_epoch.load(Ordering::Acquire);
     let renewed = MemberFence {
         deadline: now + Duration::from_secs(40),
-        management_head: (3, [3; 32]),
+        management_head: (3, bee_core::management::CommitId::from_bytes([3; 32])),
         management_deadline: Some(now + Duration::from_secs(30)),
         ..original
     };
@@ -899,7 +899,7 @@ fn new_management_head_cannot_revive_expired_same_ticket() {
     let original = MemberFence {
         revision: 1,
         deadline: now - Duration::from_secs(1),
-        management_head: (2, [2; 32]),
+        management_head: (2, bee_core::management::CommitId::from_bytes([2; 32])),
         management_deadline: None,
         wall: 1000,
         sampled: now,
@@ -908,7 +908,7 @@ fn new_management_head_cannot_revive_expired_same_ticket() {
     discovery.member = Some(Arc::clone(&member));
     assert!(!discovery.refresh_member(MemberFence {
         deadline: now + Duration::from_secs(30),
-        management_head: (3, [3; 32]),
+        management_head: (3, bee_core::management::CommitId::from_bytes([3; 32])),
         ..original
     }));
     assert_eq!(lock(&member).deadline, original.deadline);
@@ -921,7 +921,7 @@ fn management_head_rollback_and_same_sequence_fork_fail_closed() {
     let original = MemberFence {
         revision: 2,
         deadline: now + Duration::from_secs(20),
-        management_head: (2, [2; 32]),
+        management_head: (2, bee_core::management::CommitId::from_bytes([2; 32])),
         management_deadline: None,
         wall: 1000,
         sampled: now,
@@ -932,7 +932,7 @@ fn management_head_rollback_and_same_sequence_fork_fail_closed() {
         discovery.member = Some(Arc::clone(&member));
         let generation = discovery.generation.load(Ordering::Acquire);
         assert!(!discovery.refresh_member(MemberFence {
-            management_head: head,
+            management_head: (head.0, bee_core::management::CommitId::from_bytes(head.1)),
             ..original
         }));
         assert!(!discovery.allowed.load(Ordering::Acquire));
@@ -949,7 +949,7 @@ fn worker_member_lock_poison_and_contention_withdraw() {
         let original = MemberFence {
             revision: 1,
             deadline: now + Duration::from_secs(30),
-            management_head: (1, [1; 32]),
+            management_head: (1, bee_core::management::CommitId::from_bytes([1; 32])),
             management_deadline: None,
             wall: 1000,
             sampled: now,

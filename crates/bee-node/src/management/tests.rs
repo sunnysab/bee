@@ -1456,7 +1456,7 @@ fn local_root_accept_latch_is_persisted() {
         &root,
         op(&root, 1, member([9; 32]), vec![]),
         1,
-        [0; 32],
+        bee_core::management::CommitId::EMPTY,
         WALL,
     )
     .unwrap();

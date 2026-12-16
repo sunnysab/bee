@@ -100,7 +100,7 @@ fn digest(node: &Node) -> [u8; 32] {
         .expect("configuration digest")
 }
 
-fn commit_id(node: &Node, sequence: u64) -> Option<[u8; 32]> {
+fn commit_id(node: &Node, sequence: u64) -> Option<bee_core::management::CommitId> {
     node.management_state()
         .expect("management state")
         .commit_id(sequence)
@@ -737,7 +737,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
     println!(
         "MANAGEMENT_PARTITION_RESULT {{\"rounds\":10,\"restart_verified\":true,\"revocation_floor_verified\":true,\"replay_count\":100,\"bounded\":true,\"scope\":\"single_process_three_nodes_real_loopback_udp_kernel_drop\",\"head\":{},\"commit\":\"{}\",\"digest\":\"{}\"}}",
         head,
-        hex(&fingerprints[head as usize - 1]),
+        fingerprints[head as usize - 1],
         hex(&digests[0])
     );
 }

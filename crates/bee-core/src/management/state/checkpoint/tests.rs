@@ -94,7 +94,7 @@ fn compaction_keeps_connectivity_policy_and_a_missing_row_stays_denied() {
     tampered[at + action.len() - 1] = 0;
     let mut other = fresh();
     assert!(other.install_snapshot(&tampered).is_err());
-    assert_eq!(other.head(), (0, [0; 32]));
+    assert_eq!(other.head(), (0, CommitId::EMPTY));
 }
 
 #[test]
@@ -235,7 +235,7 @@ fn local_recovery_keeps_fail_closed_flags_and_compacted_root_fork_detection() {
         }),
     );
     state.compact(&root()).unwrap();
-    let fork = Commit::signed(&root(), first.op, 1, [0; 32], NOW + 20).unwrap();
+    let fork = Commit::signed(&root(), first.op, 1, CommitId::EMPTY, NOW + 20).unwrap();
     assert!(matches!(
         state.accept(fork),
         Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"))
@@ -267,7 +267,7 @@ fn commit_len(action: Action) -> usize {
         action,
     )
     .unwrap();
-    Commit::signed(&root(), op, 1, [0; 32], NOW)
+    Commit::signed(&root(), op, 1, CommitId::EMPTY, NOW)
         .unwrap()
         .encode()
         .unwrap()
@@ -313,7 +313,9 @@ fn preload(state: &mut State, rows: usize, action_len: usize) {
         id
     };
     state.ops = (0..rows).map(|i| (id(i), i as u64 + 1)).collect();
-    state.commit_ids = (0..rows).map(|i| (i as u64 + 1, id(i))).collect();
+    state.commit_ids = (0..rows)
+        .map(|i| (i as u64 + 1, CommitId::from_bytes(id(i))))
+        .collect();
     state.authors.insert(
         super::PrincipalId([9; 32]),
         (0..rows).map(|i| (i as u64 + 1, id(i))).collect(),
@@ -838,7 +840,7 @@ fn capacity_latch_leaves_a_reason_and_a_diagnostic_across_restart() {
         state.diagnostics().last().unwrap(),
         &Diagnostic {
             code: "MANAGEMENT_CAPACITY",
-            subject: commit_id,
+            subject: *commit_id.as_bytes(),
         }
     );
     // The image is still encodable, and the derived reason survives the round trip with no

@@ -889,7 +889,7 @@ impl Commit {
         let commit = Self {
             op: Op::decode(&bytes[6..op_end])?,
             seq: u64::from_be_bytes(fixed::<8>(&bytes[op_end..op_end + 8])),
-            previous: fixed::<32>(&bytes[op_end + 8..op_end + 40]),
+            previous: CommitId::from_bytes(fixed(&bytes[op_end + 8..op_end + 40])),
             committed_at: u64::from_be_bytes(fixed::<8>(&bytes[op_end + 40..op_end + 48])),
             signature: fixed::<64>(&bytes[op_end + 48..]),
         };
@@ -915,7 +915,7 @@ impl Commit {
         let mut hash = blake3::Hasher::new();
         hash.update(COMMIT_ID_DOMAIN);
         hash.update(&self.encode()?);
-        Ok(*hash.finalize().as_bytes())
+        Ok(CommitId::from_bytes(*hash.finalize().as_bytes()))
     }
 
     fn validate(&self) -> Result<()> {
@@ -926,7 +926,7 @@ impl Commit {
             return Err(Error::Invalid("MANAGEMENT_ZERO_COMMITTED_AT"));
         }
         // The first commit has no predecessor; every later one must reference one.
-        if (self.seq == 1) != (self.previous == [0; 32]) {
+        if !self.previous.valid_at(self.seq - 1) {
             return Err(Error::Invalid("MANAGEMENT_BAD_COMMIT_PREVIOUS"));
         }
         self.op.validate()
@@ -940,7 +940,7 @@ impl Commit {
         out.extend_from_slice(&(op.len() as u16).to_be_bytes());
         out.extend_from_slice(&op);
         out.extend_from_slice(&self.seq.to_be_bytes());
-        out.extend_from_slice(&self.previous);
+        out.extend_from_slice(self.previous.as_bytes());
         out.extend_from_slice(&self.committed_at.to_be_bytes());
         Ok(out)
     }

@@ -494,19 +494,19 @@ convert_fields!(OpDto, Op, claims, author_public, action, signature);
 pub struct CommitDto {
     pub op: OpDto,
     pub seq: Decimal,
-    pub previous: Hex<32>,
+    pub previous: Identifier<CommitId>,
     pub committed_at: Decimal,
     pub signature: Hex<64>,
-    pub commit_id: Hex<32>,
+    pub commit_id: Identifier<CommitId>,
 }
 impl TryFrom<Commit> for CommitDto {
     type Error = Error;
     fn try_from(commit: Commit) -> Result<Self> {
         Ok(Self {
-            commit_id: Hex(commit.id()?),
+            commit_id: Identifier(commit.id()?),
             op: commit.op.into(),
             seq: Decimal(commit.seq),
-            previous: Hex(commit.previous),
+            previous: Identifier(commit.previous),
             committed_at: Decimal(commit.committed_at),
             signature: Hex(commit.signature),
         })

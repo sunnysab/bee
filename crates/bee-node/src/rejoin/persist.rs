@@ -65,8 +65,8 @@ impl Session {
         bundle: &[u8],
         wall: u64,
         target: &Path,
-        (seq, id): (u64, [u8; 32]),
-    ) -> Result<(Published, (u64, [u8; 32]))> {
+        (seq, id): (u64, bee_core::management::CommitId),
+    ) -> Result<(Published, (u64, bee_core::management::CommitId))> {
         let verified = self.verify(bundle, wall)?;
         let head = verified.state.head();
         if head.0 < seq

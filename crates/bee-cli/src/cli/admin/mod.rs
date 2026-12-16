@@ -41,6 +41,7 @@ impl From<bee_core::Error> for CliError {
         if let bee_core::Error::Identifier(reason) = value {
             use bee_core::management::IdentifierError::*;
             let hint = match reason {
+                MalformedCommit => "提交 ID 应为 64 位小写十六进制字符串",
                 MalformedClaim => "地址声明 ID 应为 64 位小写十六进制字符串",
                 MalformedPool => "地址池 ID 应为 32 位小写十六进制字符串",
                 MalformedRealm => "地址域 ID 应为 32 位小写十六进制字符串",

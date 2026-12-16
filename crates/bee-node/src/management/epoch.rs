@@ -72,7 +72,7 @@ pub struct BoundFile {
 pub struct Inspection {
     pub state_file: PathBuf,
     pub context: Context,
-    pub head: (u64, [u8; 32]),
+    pub head: (u64, bee_core::management::CommitId),
     pub unavailable: bool,
     pub termination: Option<Termination>,
     pub usage: bee_core::management::Usage,
@@ -360,7 +360,7 @@ pub fn describe(inspection: &Inspection) -> serde_json::Value {
         "governance_public": hex(&inspection.context.root),
         "epoch": inspection.context.epoch.to_string(),
         "head_seq": inspection.head.0.to_string(),
-        "head_id": hex(&inspection.head.1),
+        "head_id": inspection.head.1.to_string(),
         "unavailable": inspection.unavailable,
         "unavailable_reason": inspection.rotation_reason(),
         "capacity": {

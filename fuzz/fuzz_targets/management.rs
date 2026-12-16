@@ -44,7 +44,7 @@ static SEEDS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     let commit = Commit {
         op: op.clone(),
         seq: 1,
-        previous: [0; 32],
+        previous: management::CommitId::EMPTY,
         committed_at: WALL,
         signature: [0; 64],
     };

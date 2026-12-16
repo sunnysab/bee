@@ -109,12 +109,14 @@ impl State {
         Ok(*hash.finalize().as_bytes())
     }
     pub fn base(&self) -> (u64, CommitId) {
-        self.checkpoint.as_ref().map_or((0, [0; 32]), |bytes| {
-            (
-                u64::from_be_bytes(bytes[20..28].try_into().expect("validated checkpoint")),
-                bytes[28..60].try_into().expect("validated checkpoint"),
-            )
-        })
+        self.checkpoint
+            .as_ref()
+            .map_or((0, CommitId::EMPTY), |bytes| {
+                (
+                    u64::from_be_bytes(bytes[20..28].try_into().expect("validated checkpoint")),
+                    CommitId::from_bytes(bytes[28..60].try_into().expect("validated checkpoint")),
+                )
+            })
     }
     /// First seq whose raw commit record is still retained locally.
     ///
@@ -141,7 +143,7 @@ impl State {
         out.extend(self.network);
         out.extend(self.epoch.to_be_bytes());
         out.extend(self.head.0.to_be_bytes());
-        out.extend(self.head.1);
+        out.extend_from_slice(self.head.1.as_bytes());
         out.extend(self.digest()?);
         sign(root, CHECKPOINT_DOMAIN, &mut out);
         Ok(out)
@@ -155,7 +157,8 @@ impl State {
         // The schema was validated above; start after its two bytes.
         let mut r = Reader(&bytes[6..92]);
         ensure(r.array::<6>()? == self.network && r.u64()? == self.epoch)?;
-        let result = (r.u64()?, r.array()?, r.array()?);
+        let result = (r.u64()?, CommitId::from_bytes(r.array()?), r.array()?);
+        ensure(result.1.valid_at(result.0))?;
         r.done()?;
         Ok(result)
     }
@@ -169,7 +172,7 @@ impl State {
         out.extend(self.network);
         out.extend(self.epoch.to_be_bytes());
         out.extend(self.head.0.to_be_bytes());
-        out.extend(self.head.1);
+        out.extend_from_slice(self.head.1.as_bytes());
         out.extend((data.len() as u32).to_be_bytes());
         out.extend(data);
         sign(root, SNAPSHOT_DOMAIN, &mut out);
@@ -203,7 +206,8 @@ impl State {
         // The schema was validated above; start after its two bytes.
         let mut r = Reader(&bytes[6..bytes.len() - 64]);
         ensure(r.array::<6>()? == network && r.u64()? == epoch)?;
-        let head = (r.u64()?, r.array()?);
+        let head = (r.u64()?, CommitId::from_bytes(r.array()?));
+        ensure(head.1.valid_at(head.0))?;
         let material = r.blob(MAX_MATERIAL)?;
         r.done()?;
         let mut state = Self::from_material(material, network, root, epoch, head)?;
@@ -533,7 +537,7 @@ impl State {
         count(&mut out, self.commit_ids.len())?;
         for (seq, id) in &self.commit_ids {
             out.extend(seq.to_be_bytes());
-            out.extend(id);
+            out.extend_from_slice(id.as_bytes());
         }
         count(&mut out, self.ops.len())?;
         for (id, seq) in &self.ops {
@@ -754,7 +758,8 @@ impl State {
         state.head_at = r.u64()?;
         for _ in 0..r.count(MAX_COMMITS)? {
             let seq = r.u64()?;
-            ensure(state.commit_ids.insert(seq, r.array()?).is_none())?;
+            let id = CommitId::from_bytes(r.array()?);
+            ensure(state.commit_ids.insert(seq, id).is_none())?;
         }
         for _ in 0..r.count(MAX_COMMITS)? {
             let id = r.array()?;
@@ -819,13 +824,13 @@ impl State {
             self.commit_ids
                 .iter()
                 .enumerate()
-                .all(|(i, (seq, id))| *seq == i as u64 + 1 && *id != [0; 32]),
+                .all(|(i, (seq, id))| *seq == i as u64 + 1 && id.valid_at(*seq)),
         )?;
         ensure(
             self.commit_ids
                 .last_key_value()
                 .map(|(n, id)| (*n, *id))
-                .unwrap_or((0, [0; 32]))
+                .unwrap_or((0, CommitId::EMPTY))
                 == self.head,
         )?;
         ensure((self.head.0 == 0) == (self.head_at == 0))?;

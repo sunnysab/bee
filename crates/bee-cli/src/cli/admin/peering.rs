@@ -148,7 +148,7 @@ pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
         || state.is_unavailable()
         || head["network"] != hex(&state.network())
         || head["digest"] != hex(&state.digest()?)
-        || head["commit_id"] != hex(&state.head().1)
+        || head["commit_id"] != state.head().1.to_string()
     {
         return Err("STALE_VERSION".into());
     }

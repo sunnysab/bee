@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct MemberFence {
     pub(crate) revision: u64,
     pub(crate) deadline: Instant,
-    pub(crate) management_head: (u64, [u8; 32]),
+    pub(crate) management_head: (u64, bee_core::management::CommitId),
     pub(crate) management_deadline: Option<Instant>,
     pub(crate) wall: u64,
     pub(crate) sampled: Instant,
@@ -202,7 +202,7 @@ mod tests {
         let old = MemberFence {
             revision: 1,
             deadline: at + Duration::from_secs(10),
-            management_head: (2, [2; 32]),
+            management_head: (2, bee_core::management::CommitId::from_bytes([2; 32])),
             management_deadline: Some(at + Duration::from_secs(5)),
             wall: 1000,
             sampled: at,
@@ -221,7 +221,7 @@ mod tests {
         let renewed = old
             .merge(
                 MemberFence {
-                    management_head: (3, [3; 32]),
+                    management_head: (3, bee_core::management::CommitId::from_bytes([3; 32])),
                     ..next
                 },
                 at,
@@ -245,7 +245,7 @@ mod tests {
         assert!(
             old.merge(
                 MemberFence {
-                    management_head: (1, [1; 32]),
+                    management_head: (1, bee_core::management::CommitId::from_bytes([1; 32])),
                     ..old
                 },
                 at
@@ -255,7 +255,7 @@ mod tests {
         assert!(
             old.merge(
                 MemberFence {
-                    management_head: (2, [3; 32]),
+                    management_head: (2, bee_core::management::CommitId::from_bytes([3; 32])),
                     ..old
                 },
                 at

@@ -4,6 +4,7 @@ use std::fmt;
 /// 错误只携带标识符种类和失败原因，不保留输入内容。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdentifierError {
+    MalformedCommit,
     MalformedClaim,
     ZeroClaim,
     MalformedResource,
@@ -19,6 +20,7 @@ pub enum IdentifierError {
 impl IdentifierError {
     pub const fn code(self) -> &'static str {
         match self {
+            Self::MalformedCommit => "MANAGEMENT_BAD_COMMIT_ID",
             Self::MalformedClaim => "MANAGEMENT_BAD_CLAIM_ID",
             Self::ZeroClaim => "MANAGEMENT_ZERO_CLAIM",
             Self::MalformedResource => "MANAGEMENT_BAD_RESOURCE_ID",
@@ -41,34 +43,16 @@ impl fmt::Display for IdentifierError {
 
 impl std::error::Error for IdentifierError {}
 
-macro_rules! nonzero_id {
-    ($(#[$meta:meta])* $name:ident, $size:literal, $bad:ident, $zero:ident) => {
+macro_rules! identifier {
+    ($(#[$meta:meta])* $name:ident, $size:literal, $bad:ident, $parse:expr) => {
         $(#[$meta])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[repr(transparent)]
         pub struct $name([u8; $size]);
 
         impl $name {
-            pub const fn new(bytes: [u8; $size]) -> Option<Self> {
-                let mut index = 0;
-                while index < bytes.len() {
-                    if bytes[index] != 0 {
-                        return Some(Self(bytes));
-                    }
-                    index += 1;
-                }
-                None
-            }
-
             pub const fn as_bytes(&self) -> &[u8; $size] {
                 &self.0
-            }
-        }
-
-        impl TryFrom<[u8; $size]> for $name {
-            type Error = crate::Error;
-            fn try_from(bytes: [u8; $size]) -> crate::Result<Self> {
-                Self::new(bytes).ok_or(IdentifierError::$zero.into())
             }
         }
 
@@ -102,10 +86,56 @@ macro_rules! nonzero_id {
                 for (index, byte) in bytes.iter_mut().enumerate() {
                     *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).map_err(|_| bad)?;
                 }
-                Self::try_from(bytes)
+                ($parse)(bytes)
             }
         }
     };
+}
+
+macro_rules! nonzero_id {
+    ($(#[$meta:meta])* $name:ident, $size:literal, $bad:ident, $zero:ident) => {
+        identifier!($(#[$meta])* $name, $size, $bad, Self::try_from);
+        impl $name {
+            pub const fn new(bytes: [u8; $size]) -> Option<Self> {
+                let mut index = 0;
+                while index < bytes.len() {
+                    if bytes[index] != 0 {
+                        return Some(Self(bytes));
+                    }
+                    index += 1;
+                }
+                None
+            }
+        }
+
+        impl TryFrom<[u8; $size]> for $name {
+            type Error = crate::Error;
+            fn try_from(bytes: [u8; $size]) -> crate::Result<Self> {
+                Self::new(bytes).ok_or(IdentifierError::$zero.into())
+            }
+        }
+    };
+}
+
+identifier!(
+    /// 治理提交的签名摘要。空链和首条提交的前驱使用 EMPTY。
+    CommitId,
+    32,
+    MalformedCommit,
+    |bytes| Ok(Self(bytes))
+);
+
+impl CommitId {
+    pub const EMPTY: Self = Self([0; 32]);
+
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// 只有尚无提交时，链头才允许使用全零值。
+    pub fn valid_at(self, sequence: u64) -> bool {
+        (sequence == 0) == (self == Self::EMPTY)
+    }
 }
 
 nonzero_id!(

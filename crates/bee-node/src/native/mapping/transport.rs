@@ -2700,7 +2700,7 @@ mod tests {
         let member = MemberFence {
             revision: 1,
             deadline: now + Duration::from_secs(60),
-            management_head: (1, [1; 32]),
+            management_head: (1, bee_core::management::CommitId::from_bytes([1; 32])),
             management_deadline: Some(now + Duration::from_secs(30)),
             wall: 1,
             sampled: now,
@@ -2752,7 +2752,7 @@ mod tests {
         let member = MemberFence {
             revision: 1,
             deadline: now + Duration::from_secs(60),
-            management_head: (1, [1; 32]),
+            management_head: (1, bee_core::management::CommitId::from_bytes([1; 32])),
             management_deadline: Some(now + Duration::from_secs(30)),
             wall: 1,
             sampled: now,
@@ -2849,7 +2849,7 @@ mod tests {
         MemberFence {
             revision: 1,
             deadline: now + Duration::from_secs(60),
-            management_head: (1, [1; 32]),
+            management_head: (1, bee_core::management::CommitId::from_bytes([1; 32])),
             management_deadline: Some(now + Duration::from_secs(30)),
             wall: 1,
             sampled: now,

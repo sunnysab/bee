@@ -218,7 +218,7 @@ fn text(inspection: &Inspection) -> String {
         hex(&inspection.context.root),
         inspection.context.epoch,
         inspection.head.0,
-        hex(&inspection.head.1),
+        inspection.head.1.to_string(),
         inspection.unavailable,
         inspection.rotation_reason().unwrap_or("none"),
     );

@@ -615,7 +615,7 @@ fn subscribed(stream: &Stream, state: &State) -> Emit {
                 "network": hex(&state.network()),
                 "epoch": state.epoch().to_string(),
                 "head_seq": seq.to_string(),
-                "head_id": hex(&head),
+                "head_id": head.to_string(),
             }),
         ),
     }
@@ -670,7 +670,7 @@ fn stream_emit(stream: &Stream, node: &Node, wall: u64) -> Emit {
             "network":hex(&state.network()),
             "epoch":state.epoch().to_string(),
             "seq":next.to_string(),
-            "commit_id":hex(&commit_id),
+            "commit_id":commit_id.to_string(),
         }),
     }
 }
@@ -2900,7 +2900,7 @@ impl Dispatcher {
         let (wall, now) = (context.wall, context.now);
         let state = authorized(context.node)?;
         let (seq, id) = state.head();
-        let view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":hex(&id),"digest":hex(&state.digest()?)});
+        let view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":id.to_string(),"digest":hex(&state.digest()?)});
         let (cursor, limit, service) = if method == "services.list" {
             let p: PageParams = typed(params)?;
             (p.cursor, p.limit, None)
@@ -2957,7 +2957,7 @@ impl Dispatcher {
         let (wall, now) = (context.wall, context.now);
         let state = authorized(context.node)?;
         let (seq, id) = state.head();
-        let view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":hex(&id),"digest":hex(&state.digest()?)});
+        let view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":id.to_string(),"digest":hex(&state.digest()?)});
         let resource = target.resource(&params, "resource")?;
         let mut params = params;
         params.as_object_mut().ok_or(BAD)?.remove("resource");
@@ -3093,7 +3093,7 @@ impl Dispatcher {
         };
         let view = state.map(|state| -> Result<Value> {
             let (seq, id) = state.head();
-            let mut view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":hex(&id),"digest":hex(&state.digest()?)});
+            let mut view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":id.to_string(),"digest":hex(&state.digest()?)});
             // 压缩清空原生日志但保留检查点：只报「保留窗口从哪开始」，让读取方能区分
             // 「压缩到 seq N」与「从未提交」。它进入视图摘要，所以压缩后旧游标必然过期。
             if method == "management.commits" {
@@ -3985,7 +3985,7 @@ fn committed(node: &Node) -> Result<&State> {
 }
 fn head_ref(state: &State) -> Value {
     let (seq, id) = state.head();
-    json!({"seq":seq.to_string(),"commit_id":hex(&id)})
+    json!({"seq":seq.to_string(),"commit_id":id.to_string()})
 }
 fn head(node: &Node, state: &State) -> Outcome {
     let mut head = head_ref(state);
@@ -4004,7 +4004,7 @@ fn op_status(node: &Node, id: &OpId) -> Outcome {
     let commit = seq.and_then(|seq| {
         state
             .commit_id(seq)
-            .map(|id| json!({"seq":seq.to_string(),"commit_id":hex(&id)}))
+            .map(|id| json!({"seq":seq.to_string(),"commit_id":id.to_string()}))
     });
     Ok(
         json!({"op_id":hex(id),"state":if seq.is_some() {"committed"} else if node.config_proposal_queued(id) {"queued"} else {"unknown"},

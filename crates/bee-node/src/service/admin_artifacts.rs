@@ -12,7 +12,7 @@ use crate::{
 use bee_core::{
     Error, Result,
     identity::{Identity, node_id, verify_signature},
-    management::{OpId, State},
+    management::{CommitId, State},
     membership::{TICKET_LEN, Ticket, TicketClaims},
 };
 use serde::Deserialize;
@@ -238,7 +238,7 @@ impl Authority {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Prepare {
-    checkpoint_id: Option<Hex<32>>,
+    checkpoint_id: Option<crate::management_rpc::Identifier<CommitId>>,
 }
 
 #[derive(Deserialize)]
@@ -257,7 +257,7 @@ struct Attempt {
     id: [u8; 16],
     admin: [u8; 32],
     session: rejoin::Session,
-    checkpoint: (u64, OpId),
+    checkpoint: (u64, CommitId),
     root: [u8; 32],
     epoch: u64,
 }
@@ -321,7 +321,7 @@ impl Rejoin {
         Ok(
             json!({"rejoin_id":Hex(id),"request":request,"state":"prepared","requirements":{
             "input_format":"RJNB","max_package_bytes":MAX_REJOIN_BYTES,"live_seconds":60,
-            "checkpoint_id":Hex(checkpoint.1)}}),
+            "checkpoint_id":checkpoint.1.to_string()}}),
         )
     }
 
@@ -358,7 +358,7 @@ impl Rejoin {
                     .complete_after(&bytes, wall, &target, attempt.checkpoint)?;
             Ok(
                 json!({"state":"published","owner":Hex(published.owner),"head":{
-                "seq":Decimal(head.0),"commit_id":Hex(head.1)},"directory":directory}),
+                "seq":Decimal(head.0),"commit_id":head.1.to_string()},"directory":directory}),
             )
         })
     }

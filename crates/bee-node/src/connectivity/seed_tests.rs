@@ -883,8 +883,8 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
         epoch: 1,
         round: 1,
         message: crate::management::sync::Message::Hello {
-            base: (0, [0; 32]),
-            head: (0, [0; 32]),
+            base: (0, bee_core::management::CommitId::EMPTY),
+            head: (0, bee_core::management::CommitId::EMPTY),
             digest: [0; 32],
         },
     }

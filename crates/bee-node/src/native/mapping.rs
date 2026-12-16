@@ -726,7 +726,7 @@ mod tests {
         MemberFence {
             revision: 1,
             deadline: now + Duration::from_secs(10),
-            management_head: (1, [1; 32]),
+            management_head: (1, bee_core::management::CommitId::from_bytes([1; 32])),
             management_deadline: Some(now + Duration::from_secs(10)),
             wall: 100,
             sampled: now,
@@ -1122,7 +1122,7 @@ mod tests {
         let old = p.begin(3, 3, pmp(60, 0), Some((2, true)), now).unwrap();
         let mut renewed = fence(later);
         renewed.revision = 3;
-        renewed.management_head = (2, [2; 32]);
+        renewed.management_head = (2, bee_core::management::CommitId::from_bytes([2; 32]));
         assert!(p.refresh(renewed, 2, true, later));
         assert!(!p.current(old, Some((2, true)), later));
     }
