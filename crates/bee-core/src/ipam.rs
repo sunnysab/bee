@@ -24,8 +24,8 @@ pub mod issuer;
 
 use crate::identity::{Identity, node_id};
 use crate::management::{
-    self, ALLOCATE_ADDRESSES, AddressClaimId, AddressClaimKind, OpId, PoolId, PoolKind, PoolView,
-    RealmId, Scope,
+    self, ALLOCATE_ADDRESSES, AddressClaimId, AddressClaimKind, GovernanceError, OpId, PoolId,
+    PoolKind, PoolView, RealmId, Scope,
 };
 use crate::prefix::Prefix;
 use crate::service::channel::VerifiedGuestContext;
@@ -1285,15 +1285,15 @@ impl State {
             None => {
                 let grant = governance
                     .capability(&allocation.authority_proof.operation(), wall)
-                    .ok_or(Error::Invalid("MANAGEMENT_BAD_PROOF"))?;
+                    .ok_or(Error::Governance(GovernanceError::InvalidProof))?;
                 if grant.subject != author {
-                    return Err(Error::Invalid("MANAGEMENT_PROOF_SUBJECT"));
+                    return Err(Error::Governance(GovernanceError::ProofSubjectMismatch));
                 }
                 if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
-                    return Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"));
+                    return Err(Error::Governance(GovernanceError::MissingPermission));
                 }
                 if !covers(grant.scope, Scope::Resource(allocation.pool.resource())) {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 let mut limit = grant.expires;
                 if let Some(expiry) = governance.permission_expiry(
@@ -1328,7 +1328,7 @@ impl State {
                         Scope::Resource(allocation.pool.resource()),
                         wall,
                     )
-                    .ok_or(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))?
+                    .ok_or(Error::Governance(GovernanceError::MissingPermission))?
             }
         };
         expires = expires.min(wall.saturating_add(u64::from(pool.lease_secs)));
@@ -2159,20 +2159,20 @@ impl State {
                         Scope::Resource(claim.pool.resource()),
                         wall,
                     )
-                    .ok_or(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))?
+                    .ok_or(Error::Governance(GovernanceError::MissingPermission))?
             }
             _ => {
                 let grant = governance
                     .capability(&claim.authority_proof.operation(), wall)
-                    .ok_or(Error::Invalid("MANAGEMENT_BAD_PROOF"))?;
+                    .ok_or(Error::Governance(GovernanceError::InvalidProof))?;
                 if grant.subject != principal {
-                    return Err(Error::Invalid("MANAGEMENT_PROOF_SUBJECT"));
+                    return Err(Error::Governance(GovernanceError::ProofSubjectMismatch));
                 }
                 if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
-                    return Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"));
+                    return Err(Error::Governance(GovernanceError::MissingPermission));
                 }
                 if !covers(grant.scope, Scope::Resource(claim.pool.resource())) {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 let mut limit = grant.expires;
                 if let Some(expiry) = governance.permission_expiry(

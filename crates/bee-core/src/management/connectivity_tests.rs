@@ -147,7 +147,7 @@ fn connectivity_policy_requires_manage_peering_scoped_to_that_node() {
             &root(),
             NOW + 1
         ),
-        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
+        Err(Error::Governance(GovernanceError::ScopeForbidden))
     ));
     let foreign_seal = forge(
         &state,
@@ -158,7 +158,7 @@ fn connectivity_policy_requires_manage_peering_scoped_to_that_node() {
     );
     assert!(matches!(
         state.accept(foreign_seal),
-        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
+        Err(Error::Governance(GovernanceError::ScopeForbidden))
     ));
     seal(
         &mut state,
@@ -190,7 +190,7 @@ fn connectivity_policy_requires_manage_peering_scoped_to_that_node() {
     );
     assert!(matches!(
         state.accept(unaudited),
-        Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))
+        Err(Error::Governance(GovernanceError::MissingPermission))
     ));
 
     // A network-scoped `MANAGE_PEERING` grant covers any node.

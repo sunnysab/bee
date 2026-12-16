@@ -3023,8 +3023,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             )?;
             let head_before = node.management_state().map_or(0, |state| state.head().0);
             let code = match node.submit_config(after, wall, 0) {
-                Err(Error::Invalid(code)) => code,
-                Err(_) => "OTHER",
+                Err(error) => error.code(),
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_REVOKED_ACCEPTED")),
             };
             node.poll(wall, started.elapsed().as_millis() as u64)?;

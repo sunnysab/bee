@@ -188,7 +188,7 @@ fn old_or_tampered_signed_snapshots_cannot_restore_revoked_capabilities() {
     .unwrap();
     assert!(matches!(
         peer.prepare(op, &root(), NOW + 100),
-        Err(Error::Invalid("MANAGEMENT_REVOKED_CAPABILITY"))
+        Err(Error::Governance(GovernanceError::RevokedCapability))
     ));
     let mut bad = current;
     let end = bad.len() - 1;

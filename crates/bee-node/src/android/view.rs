@@ -297,11 +297,15 @@ mod tests {
         );
         assert!(matches!(
             gate.check_management_access(b, outsider, false, Some(ipam::OBSERVE_MS)),
-            Err(Error::Invalid("MANAGEMENT_MEMBER_DATA_DENIED"))
+            Err(Error::Governance(
+                bee_core::management::GovernanceError::MemberDataDenied
+            ))
         ));
         assert!(matches!(
             gate.check_management_access(b, c, false, Some(ipam::OBSERVE_MS)),
-            Err(Error::Invalid("MANAGEMENT_ACL_DENIED"))
+            Err(Error::Governance(
+                bee_core::management::GovernanceError::AclDenied
+            ))
         ));
 
         // 根签名快照驱动实际 DATA 准入；ACL 没有授权的成员不得发送。
@@ -337,7 +341,9 @@ mod tests {
         assert!(check_data(&gate, a, forward, &[a, b, c]).is_ok());
         assert!(matches!(
             check_data(&gate, c, denied, &[c, b]),
-            Err(Error::Invalid("MANAGEMENT_ACL_DENIED"))
+            Err(Error::Governance(
+                bee_core::management::GovernanceError::AclDenied
+            ))
         ));
         let ready = gate.management_view.as_ref().unwrap().ready.clone();
         ready.store(false, Ordering::Release);

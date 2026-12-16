@@ -197,7 +197,9 @@ fn verified_root_conflicts_and_author_isolation_reach_the_durable_candidate() {
     let next = Op::signed(&root, claims(2), add_member([56; 32])).unwrap();
     assert!(matches!(
         restored.prepare(next, &root, NOW),
-        Err(Error::Invalid("MANAGEMENT_AUTHOR_ISOLATED"))
+        Err(Error::Governance(
+            bee_core::management::GovernanceError::AuthorIsolated
+        ))
     ));
 }
 

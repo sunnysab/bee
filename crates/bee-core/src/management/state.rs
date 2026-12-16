@@ -511,7 +511,7 @@ impl State {
             _ => false,
         };
         if missing_target {
-            return Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"));
+            return Err(Error::Governance(GovernanceError::MissingDependency));
         }
         self.check_action(op, at, mask, scope)?;
         self.check_parents(op)?;
@@ -536,15 +536,15 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
         if op.claims.network != self.network || op.claims.epoch != self.epoch {
-            return Err(Error::Invalid("MANAGEMENT_DENIED"));
+            return Err(Error::Governance(GovernanceError::Denied));
         }
         self.check_origin(op, at)
     }
 
     fn current_authority(&self, op: &Op, at: u64) -> Result<(u16, Scope)> {
         match self.authority(op, at) {
-            Err(Error::Invalid("MANAGEMENT_MISSING_DEPS")) => {
-                Err(Error::Invalid("MANAGEMENT_BAD_PROOF"))
+            Err(Error::Governance(GovernanceError::MissingDependency)) => {
+                Err(Error::Governance(GovernanceError::InvalidProof))
             }
             result => result,
         }
@@ -558,7 +558,7 @@ impl State {
         op.verify(self.network, self.epoch, at)?;
         let id = op.id()?;
         if self.ops.contains_key(&id) {
-            return Err(Error::Invalid("MANAGEMENT_OP_RESUBMITTED"));
+            return Err(Error::Governance(GovernanceError::AlreadySubmitted));
         }
         self.check_author(op, &id)?;
         self.check(op, at)?;
@@ -584,10 +584,10 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"));
         }
         if self.ops.contains_key(&id) {
-            return Err(Error::Invalid("MANAGEMENT_OP_RESUBMITTED"));
+            return Err(Error::Governance(GovernanceError::AlreadySubmitted));
         }
         if commit.seq > self.head.0 + 1 {
-            return Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"));
+            return Err(Error::Governance(GovernanceError::MissingDependency));
         }
         if commit.previous != self.head.1 {
             return Err(Error::Invalid("MANAGEMENT_PREVIOUS_MISMATCH"));
@@ -684,7 +684,7 @@ impl State {
         let data_member = |id: &NodeId| {
             self.member(id, at)
                 .filter(|member| member.data)
-                .ok_or(Error::Invalid("MANAGEMENT_MEMBER_DATA_DENIED"))
+                .ok_or(Error::Governance(GovernanceError::MemberDataDenied))
         };
         let source = data_member(subject)?;
         let target = data_member(destination)?;
@@ -899,13 +899,13 @@ impl State {
         let proof = op.claims.capability_proof;
         if proof == OpId::NONE {
             if author != principal_id(&self.root) {
-                return Err(Error::Invalid("MANAGEMENT_PROOF_REQUIRED"));
+                return Err(Error::Governance(GovernanceError::ProofRequired));
             }
             return Ok((PERMISSIONS, Scope::Network));
         }
         let grant = self.active_capability(&proof, at)?;
         if grant.grant.subject != author {
-            return Err(Error::Invalid("MANAGEMENT_PROOF_SUBJECT"));
+            return Err(Error::Governance(GovernanceError::ProofSubjectMismatch));
         }
         Ok((grant.grant.mask, grant.grant.scope))
     }
@@ -914,28 +914,28 @@ impl State {
         let target = match self.capabilities.get(grant) {
             Some(entry) => entry,
             None if self.ops.contains_key(grant) => {
-                return Err(Error::Invalid("MANAGEMENT_BAD_PROOF"));
+                return Err(Error::Governance(GovernanceError::InvalidProof));
             }
-            None => return Err(Error::Invalid("MANAGEMENT_MISSING_DEPS")),
+            None => return Err(Error::Governance(GovernanceError::MissingDependency)),
         };
         let mut cursor = *grant;
         for _ in 0..MAX_PROOF_DEPTH {
             let entry = self
                 .capabilities
                 .get(&cursor)
-                .ok_or(Error::Invalid("MANAGEMENT_PROOF_DEPTH"))?;
+                .ok_or(Error::Governance(GovernanceError::ProofDepthExceeded))?;
             if entry.revoked.is_some() {
-                return Err(Error::Invalid("MANAGEMENT_REVOKED_CAPABILITY"));
+                return Err(Error::Governance(GovernanceError::RevokedCapability));
             }
             if at < entry.grant.not_before || at >= entry.grant.expires {
-                return Err(Error::Invalid("MANAGEMENT_EXPIRED_CAPABILITY"));
+                return Err(Error::Governance(GovernanceError::ExpiredCapability));
             }
             if entry.proof == OpId::NONE {
                 return Ok(target);
             }
             cursor = entry.proof;
         }
-        Err(Error::Invalid("MANAGEMENT_PROOF_DEPTH"))
+        Err(Error::Governance(GovernanceError::ProofDepthExceeded))
     }
 
     fn chain_len(&self, grant: &OpId) -> usize {
@@ -1003,7 +1003,7 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_TIME_REGRESSION"));
         }
         if self.isolated.contains(&op.principal()) {
-            return Err(Error::Invalid("MANAGEMENT_AUTHOR_ISOLATED"));
+            return Err(Error::Governance(GovernanceError::AuthorIsolated));
         }
         Ok(())
     }
@@ -1011,7 +1011,7 @@ impl State {
     fn check_parents(&self, op: &Op) -> Result<()> {
         for parent in &op.claims.parents {
             if !self.ops.contains_key(parent) {
-                return Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"));
+                return Err(Error::Governance(GovernanceError::MissingDependency));
             }
         }
         Ok(())
@@ -1028,24 +1028,24 @@ impl State {
             Action::GrantCapability(grant) => {
                 require(mask, DELEGATE_ADMIN)?;
                 if !covers(scope, grant.scope) {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_ESCALATION"));
+                    return Err(Error::Governance(GovernanceError::ScopeEscalation));
                 }
                 let proof = op.claims.capability_proof;
                 if proof != OpId::NONE {
                     let parent = self
                         .capabilities
                         .get(&proof)
-                        .ok_or(Error::Invalid("MANAGEMENT_BAD_PROOF"))?;
+                        .ok_or(Error::Governance(GovernanceError::InvalidProof))?;
                     if grant.mask & !parent.grant.mask != 0 {
-                        return Err(Error::Invalid("MANAGEMENT_MASK_ESCALATION"));
+                        return Err(Error::Governance(GovernanceError::MaskEscalation));
                     }
                     if grant.not_before < parent.grant.not_before
                         || grant.expires > parent.grant.expires
                     {
-                        return Err(Error::Invalid("MANAGEMENT_TERM_ESCALATION"));
+                        return Err(Error::Governance(GovernanceError::TermEscalation));
                     }
                     if self.chain_len(&proof) + 1 > MAX_PROOF_DEPTH {
-                        return Err(Error::Invalid("MANAGEMENT_PROOF_DEPTH"));
+                        return Err(Error::Governance(GovernanceError::ProofDepthExceeded));
                     }
                 }
             }
@@ -1060,7 +1060,7 @@ impl State {
                 if op.principal() != principal_id(&self.root) {
                     require(mask, DELEGATE_ADMIN)?;
                     if !covers(scope, target.grant.scope) {
-                        return Err(Error::Invalid("MANAGEMENT_SCOPE_ESCALATION"));
+                        return Err(Error::Governance(GovernanceError::ScopeEscalation));
                     }
                     if !self.ancestor_issuer(revoke.grant, op.principal())? {
                         return Err(Error::Invalid("MANAGEMENT_NOT_ANCESTOR"));
@@ -1077,7 +1077,7 @@ impl State {
                     require(mask, MANAGE_ACL)?;
                 }
                 if !matches!(scope, Scope::Network) {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 if member.expires != PERMANENT && member.expires <= at {
                     return Err(Error::Invalid("MANAGEMENT_BAD_MEMBER_TERM"));
@@ -1086,7 +1086,7 @@ impl State {
             Action::RemoveMember(member) => {
                 require(mask, MANAGE_MEMBERS)?;
                 if !matches!(scope, Scope::Network) {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 match self.members.get(&member.node) {
                     None => return Err(Error::Invalid("MANAGEMENT_UNKNOWN_MEMBER")),
@@ -1101,10 +1101,10 @@ impl State {
                 if let Some(current) = self.rules.get(&rule.rule)
                     && !covers(scope, Scope::Resource(current.rule.resource))
                 {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 if !covers(scope, Scope::Resource(rule.resource)) {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 if rule.valid_until != PERMANENT && rule.valid_until <= at {
                     return Err(Error::Invalid("MANAGEMENT_BAD_RULE_TERM"));
@@ -1126,13 +1126,13 @@ impl State {
                 }
                 require(mask, MANAGE_ACL)?;
                 if !covers(scope, Scope::Resource(current.rule.resource)) {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
             }
             Action::PutPacketAclRule(rule) => {
                 require(mask, MANAGE_ACL)?;
                 if scope != Scope::Network {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 if rule.valid_until != PERMANENT && rule.valid_until <= at {
                     return Err(Error::Invalid("MANAGEMENT_BAD_RULE_TERM"));
@@ -1154,13 +1154,13 @@ impl State {
                 }
                 require(mask, MANAGE_ACL)?;
                 if scope != Scope::Network {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
             }
             Action::PutFirewallRule(put) => {
                 require(mask, MANAGE_ACL)?;
                 if scope != Scope::Network {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 if put.rule.valid_until != PERMANENT && put.rule.valid_until <= at {
                     return Err(Error::Invalid("MANAGEMENT_BAD_RULE_TERM"));
@@ -1173,7 +1173,7 @@ impl State {
             Action::RemoveFirewallRule(remove) => {
                 require(mask, MANAGE_ACL)?;
                 if scope != Scope::Network {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 let current = self
                     .firewall_rules
@@ -1185,7 +1185,7 @@ impl State {
             Action::SetIpPool(pool) => {
                 require(mask, MANAGE_IP_POOLS)?;
                 if !covers(scope, Scope::Resource(pool.pool.resource())) {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
             }
             Action::ReserveAddress(claim) => {
@@ -1193,10 +1193,10 @@ impl State {
                 if let Some(current) = self.claims.get(&claim.claim)
                     && !covers(scope, Scope::Resource(current.claim.pool.resource()))
                 {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 if !covers(scope, Scope::Resource(claim.pool.resource())) {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 let pool = self
                     .pools
@@ -1226,25 +1226,25 @@ impl State {
                 require(mask, ALLOCATE_ADDRESSES)?;
                 // The scope comes from the committed claim, never from the caller's guess.
                 if !covers(scope, Scope::Resource(entry.claim.pool.resource())) {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
             }
             Action::SetGuestPolicy(policy) => {
                 require(mask, MANAGE_ACL)?;
                 if !covers(scope, Scope::Resource(policy.resource)) {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
             }
             Action::SetConnectivityPolicy(policy) => {
                 require(mask, MANAGE_PEERING)?;
                 if !covers(scope, Scope::Resource(node_resource(&policy.node))) {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
             }
             Action::PeeringApproval(approval) => {
                 require(mask, MANAGE_PEERING)?;
                 if scope != Scope::Network {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 let current = self.peering_approvals.get(&approval.import_key);
                 if approval.expected_op != current.map_or(OpId::NONE, |entry| entry.op) {
@@ -1267,7 +1267,7 @@ impl State {
             Action::PutPathPolicy(policy) => {
                 require(mask, MANAGE_PEERING)?;
                 if scope != Scope::Network {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 super::codec::validate_path_pair(&policy.node, &policy.peer)?;
                 let current = self.path_policies.get(&(policy.node, policy.peer));
@@ -1280,7 +1280,7 @@ impl State {
             Action::RemovePathPolicy(remove) => {
                 require(mask, MANAGE_PEERING)?;
                 if scope != Scope::Network {
-                    return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 super::codec::validate_path_pair(&remove.node, &remove.peer)?;
                 if !self
@@ -1607,7 +1607,7 @@ fn check_firewall_version(op: &Op, expected: OpId, current: OpId) -> Result<()> 
 
 fn require(mask: u16, bits: u16) -> Result<()> {
     if mask & bits != bits {
-        Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))
+        Err(Error::Governance(GovernanceError::MissingPermission))
     } else {
         Ok(())
     }

@@ -172,7 +172,9 @@ fn packaged_snapshot_static_claims_match_network_reservations() {
             second_address,
             wall
         ),
-        Err(bee_core::Error::Invalid("MANAGEMENT_MEMBER_DATA_DENIED"))
+        Err(bee_core::Error::Governance(
+            bee_core::management::GovernanceError::MemberDataDenied
+        ))
     ));
     println!("CLI snapshot: A->B allowed, B->A allowed, unknown: MANAGEMENT_MEMBER_DATA_DENIED");
 }

@@ -301,13 +301,12 @@ fn failure(id: Value, failure: Error) -> Value {
             return error(id, "MANAGEMENT_UNAVAILABLE", reason);
         }
         Error::Invalid("RELOAD_BUSY") => "RESOURCE_EXHAUSTED",
-        Error::Invalid("MANAGEMENT_MISSING_DEPS") => "MISSING_DEPENDENCY",
+        Error::Governance(GovernanceError::MissingDependency) => "MISSING_DEPENDENCY",
+        Error::Governance(GovernanceError::AlreadySubmitted) => "CONFLICT",
+        Error::Governance(_) => "PERMISSION_DENIED",
         Error::Invalid(
             "MANAGEMENT_BAD_SIGNATURE"
             | "MANAGEMENT_BAD_ROOT_SEAL"
-            | "MANAGEMENT_DENIED"
-            | "MANAGEMENT_BAD_PROOF"
-            | "MANAGEMENT_AUTHOR_ISOLATED"
             | "MANAGEMENT_BAD_AUTHOR_KEY"
             | "MANAGEMENT_SERVICE_UNAUTHORIZED"
             | "UNAUTHORIZED_REVOCATION"
@@ -316,7 +315,6 @@ fn failure(id: Value, failure: Error) -> Value {
             | "REGISTRY_ISSUER_NOT_CURRENT"
             | "EXPOSURE_ISSUER_NOT_CURRENT",
         ) => "PERMISSION_DENIED",
-        Error::Invalid("MANAGEMENT_OP_RESUBMITTED") => "CONFLICT",
         Error::Invalid(
             "MANAGEMENT_BUSY" | "MANAGEMENT_COMMIT_BUSY" | "MANAGEMENT_PROPOSAL_QUEUE_FULL",
         ) => "RESOURCE_EXHAUSTED",
@@ -328,13 +326,6 @@ fn failure(id: Value, failure: Error) -> Value {
             | "MANAGEMENT_AUTHOR_EQUIVOCATION"
             | "MANAGEMENT_ROOT_EQUIVOCATION",
         ) => "CONFLICT",
-        Error::Invalid(
-            "MANAGEMENT_SCOPE_ESCALATION"
-            | "MANAGEMENT_MASK_ESCALATION"
-            | "MANAGEMENT_TERM_ESCALATION"
-            | "MANAGEMENT_PROOF_SUBJECT"
-            | "MANAGEMENT_PROOF_DEPTH",
-        ) => "PERMISSION_DENIED",
         Error::Invalid("MANAGEMENT_UNKNOWN_MEMBER") => "NOT_FOUND",
         Error::Invalid("MANAGEMENT_MEMBER_REMOVED" | "MANAGEMENT_CAPABILITY_REVOKED") => "CONFLICT",
         Error::Invalid("STUN_RATE_LIMITED") => "RATE_LIMITED",
@@ -2738,9 +2729,10 @@ impl Dispatcher {
                 })();
                 if let Err(error) = &submitted {
                     let reason = match error {
-                        Error::Capacity(_) | Error::Identifier(_) | Error::Invalid(_) => {
-                            error.code()
-                        }
+                        Error::Governance(_)
+                        | Error::Capacity(_)
+                        | Error::Identifier(_)
+                        | Error::Invalid(_) => error.code(),
                         _ => "GOVERNANCE_SUBMISSION_FAILED",
                     };
                     crate::management::log_governance_action(&action, "rejected", Some(reason));
@@ -3705,7 +3697,8 @@ fn authorize(
                 state
                     .check_unsigned_authorization(&op, wall)
                     .map_err(|err| match err {
-                        Error::Invalid("MANAGEMENT_MISSING_DEPS") => err,
+                        Error::Governance(GovernanceError::MissingDependency)
+                        | Error::Capacity(_) => err,
                         Error::Invalid("MANAGEMENT_UNKNOWN_MEMBER")
                             if method == "members.remove" =>
                         {
@@ -4198,13 +4191,13 @@ mod error_mapping_tests {
         }
         // 越权。
         for short in [
-            "MANAGEMENT_SCOPE_ESCALATION",
-            "MANAGEMENT_MASK_ESCALATION",
-            "MANAGEMENT_TERM_ESCALATION",
-            "MANAGEMENT_PROOF_SUBJECT",
-            "MANAGEMENT_PROOF_DEPTH",
+            GovernanceError::ScopeEscalation,
+            GovernanceError::MaskEscalation,
+            GovernanceError::TermEscalation,
+            GovernanceError::ProofSubjectMismatch,
+            GovernanceError::ProofDepthExceeded,
         ] {
-            let body = failure(json!("t"), Error::Invalid(short));
+            let body = failure(json!("t"), Error::Governance(short));
             assert_eq!(body["error"]["code"], json!("PERMISSION_DENIED"), "{short}");
         }
         // 成员不存在。

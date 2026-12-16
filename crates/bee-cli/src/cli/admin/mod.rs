@@ -40,6 +40,23 @@ impl From<bee::ClientError> for CliError {
 }
 impl From<bee_core::Error> for CliError {
     fn from(value: bee_core::Error) -> Self {
+        if let bee::Error::Governance(reason) = value {
+            use bee::GovernanceError::*;
+            let hint = match reason {
+                MissingDependency => "前置操作尚未同步，请等待治理同步完成后重试。",
+                AlreadySubmitted => "操作已提交，请按操作 ID 查询结果。",
+                MemberDataDenied => "请检查双方的成员有效期和数据权限。",
+                AclDenied => "请检查成员分组和显式访问规则。",
+                InvalidProof | ProofRequired | ProofSubjectMismatch | ProofDepthExceeded => {
+                    "请核对签名者、委托证明及授权链。"
+                }
+                ExpiredCapability | RevokedCapability => "授权已失效，请获取有效的委托证明。",
+                AuthorIsolated => "签名者已被隔离，请检查治理冲突记录。",
+                MissingPermission | ScopeForbidden | ScopeEscalation | MaskEscalation
+                | TermEscalation | Denied => "请核对签名者权限、资源范围和授权期限。",
+            };
+            return Self(format!("{reason}  {hint}"), 3);
+        }
         if let bee_core::Error::Capacity(reason) = value {
             use bee::CapacityError::*;
             let hint = match reason {

@@ -921,13 +921,17 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     let sent = lab.nodes[1].stats.sent_data;
     assert!(matches!(
         lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now),
-        Err(Error::Invalid("MANAGEMENT_ACL_DENIED"))
+        Err(Error::Governance(
+            bee_core::management::GovernanceError::AclDenied
+        ))
     ));
     assert_eq!(lab.nodes[1].stats.sent_data, sent);
     icmp[19] = 3;
     assert!(matches!(
         lab.nodes[1].send_packet(path, &icmp, 8, Some(false), now),
-        Err(Error::Invalid("MANAGEMENT_ACL_DENIED"))
+        Err(Error::Governance(
+            bee_core::management::GovernanceError::AclDenied
+        ))
     ));
     assert_eq!(lab.nodes[1].stats.sent_data, sent);
 
@@ -959,7 +963,9 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     for payload in [&bytes, &icmp] {
         assert!(matches!(
             lab.nodes[1].send_packet(path, payload, 8, Some(false), now + 11_000),
-            Err(Error::Invalid("MANAGEMENT_MEMBER_DATA_DENIED"))
+            Err(Error::Governance(
+                bee_core::management::GovernanceError::MemberDataDenied
+            ))
         ));
     }
     crate::runtime::handle()

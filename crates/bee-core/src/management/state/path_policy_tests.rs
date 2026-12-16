@@ -196,12 +196,12 @@ fn path_policy_requires_network_scoped_manage_peering_on_prepare_and_accept() {
         (
             MANAGE_PEERING,
             Scope::Resource(node_resource(&NODE)),
-            Some("MANAGEMENT_SCOPE_FORBIDDEN"),
+            Some(GovernanceError::ScopeForbidden),
         ),
         (
             MANAGE_ACL,
             Scope::Network,
-            Some("MANAGEMENT_MISSING_PERMISSION"),
+            Some(GovernanceError::MissingPermission),
         ),
         (MANAGE_PEERING, Scope::Network, None),
     ] {
@@ -222,12 +222,12 @@ fn path_policy_requires_network_scoped_manage_peering_on_prepare_and_accept() {
             if let Some(code) = expected {
                 assert!(matches!(
                     state.prepare(op.clone(), &root(), NOW),
-                    Err(Error::Invalid(actual)) if actual == code
+                    Err(Error::Governance(actual)) if actual == code
                 ));
                 let forged =
                     Commit::signed(&root(), op, state.head().0 + 1, state.head().1, NOW).unwrap();
                 assert!(
-                    matches!(state.clone().accept(forged), Err(Error::Invalid(actual)) if actual == code)
+                    matches!(state.clone().accept(forged), Err(Error::Governance(actual)) if actual == code)
                 );
             } else {
                 let mut candidate = state.clone();

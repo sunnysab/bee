@@ -105,6 +105,8 @@ impl CapacityError {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
+    Governance(#[from] management::GovernanceError),
+    #[error(transparent)]
     Capacity(#[from] CapacityError),
     /// 对外仅显示稳定错误码。底层原因可能含有路径或响应字段。
     #[error("{}", operation.code())]
@@ -130,6 +132,7 @@ impl Error {
     /// 用于日志、统计和控制响应的固定标识，不包含底层错误或用户输入。
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Governance(reason) => reason.code(),
             Self::Capacity(reason) => reason.code(),
             Self::Identifier(reason) => reason.code(),
             Self::OutcomeUnknown { operation, .. } => operation.code(),

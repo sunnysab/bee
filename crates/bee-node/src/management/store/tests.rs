@@ -194,7 +194,9 @@ fn revocation_floor_survives_reopen_and_stale_candidate_is_rejected() {
             vec![grant],
             add_member([5; 32])
         ),
-        Err(Error::Invalid("MANAGEMENT_REVOKED_CAPABILITY"))
+        Err(Error::Governance(
+            bee_core::management::GovernanceError::RevokedCapability
+        ))
     ));
     // A candidate from before the revocation cannot drop the local floor.
     let generation = store.generation();

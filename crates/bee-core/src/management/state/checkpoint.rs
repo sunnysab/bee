@@ -868,7 +868,7 @@ impl State {
                 let entry = self
                     .capabilities
                     .get(&cursor)
-                    .ok_or(Error::Invalid("MANAGEMENT_BAD_PROOF"))?;
+                    .ok_or(Error::Governance(GovernanceError::InvalidProof))?;
                 if entry.proof == OpId::NONE {
                     complete = true;
                     break;
@@ -883,7 +883,7 @@ impl State {
                 let parent = self
                     .capabilities
                     .get(&cap.proof)
-                    .ok_or(Error::Invalid("MANAGEMENT_BAD_PROOF"))?;
+                    .ok_or(Error::Governance(GovernanceError::InvalidProof))?;
                 ensure(
                     self.ops[&cap.proof] < self.ops[id]
                         && parent.grant.subject == cap.author

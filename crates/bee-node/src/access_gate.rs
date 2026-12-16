@@ -264,11 +264,15 @@ impl AccessGate {
         if self.pending_acl.is_some_and(|(source, resource)| {
             source == subject && resource == bee_core::management::node_resource(&destination)
         }) {
-            return Err(Error::Invalid("MANAGEMENT_ACL_DENIED"));
+            return Err(Error::Governance(
+                bee_core::management::GovernanceError::AclDenied,
+            ));
         }
         if view.state.node_acl(&subject, &destination, wall)? != bee_core::management::Access::Allow
         {
-            return Err(Error::Invalid("MANAGEMENT_ACL_DENIED"));
+            return Err(Error::Governance(
+                bee_core::management::GovernanceError::AclDenied,
+            ));
         }
         Ok(())
     }

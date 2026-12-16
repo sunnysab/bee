@@ -8,6 +8,8 @@
 //! stops new governance writes.
 
 mod codec;
+mod error;
+pub use error::GovernanceError;
 mod id;
 pub use id::{
     AddressClaimId, CommitId, IdentifierError, OpId, PoolId, RealmId, ResourceId, RuleId,

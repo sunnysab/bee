@@ -363,7 +363,7 @@ fn packet_rules_require_network_scope() {
             claims(1, proof, vec![proof]),
             Action::PutPacketAclRule(rule())
         ),
-        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
+        Err(Error::Governance(GovernanceError::ScopeForbidden))
     ));
     assert!(matches!(
         apply(
@@ -373,7 +373,7 @@ fn packet_rules_require_network_scope() {
             claims(1, proof, vec![proof]),
             firewall_put(OpId::NONE),
         ),
-        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
+        Err(Error::Governance(GovernanceError::ScopeForbidden))
     ));
 }
 

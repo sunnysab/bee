@@ -172,12 +172,12 @@ fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_rule_id() {
     let head = state.head();
     assert!(matches!(
         state.prepare(op.clone(), &root(), NOW),
-        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
+        Err(Error::Governance(GovernanceError::ScopeForbidden))
     ));
     let commit = Commit::signed(&root(), op, head.0 + 1, head.1, NOW).unwrap();
     assert!(matches!(
         state.accept(commit),
-        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
+        Err(Error::Governance(GovernanceError::ScopeForbidden))
     ));
     assert_eq!(state.head(), head);
     assert_eq!(
@@ -204,12 +204,12 @@ fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_claim_id() {
     let head = state.head();
     assert!(matches!(
         state.prepare(op.clone(), &root(), NOW),
-        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
+        Err(Error::Governance(GovernanceError::ScopeForbidden))
     ));
     let commit = Commit::signed(&root(), op, head.0 + 1, head.1, NOW).unwrap();
     assert!(matches!(
         state.accept(commit),
-        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
+        Err(Error::Governance(GovernanceError::ScopeForbidden))
     ));
     assert_eq!(state.head(), head);
     assert_eq!(state.claims()[0].pool.as_bytes(), &[10; 16]);
@@ -817,7 +817,7 @@ fn wrong_network_epoch_and_signature_never_commit() {
     .unwrap();
     assert!(matches!(
         state.accept(unauthorized),
-        Err(Error::Invalid("MANAGEMENT_PROOF_REQUIRED"))
+        Err(Error::Governance(GovernanceError::ProofRequired))
     ));
     assert_eq!(state.head(), (0, CommitId::EMPTY));
     assert!(state.member(&[0x21; 32], NOW).is_none());
@@ -915,7 +915,7 @@ fn an_administrator_commits_without_being_a_mesh_member() {
     );
     assert!(matches!(
         state.accept(denied),
-        Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))
+        Err(Error::Governance(GovernanceError::MissingPermission))
     ));
 }
 
@@ -953,7 +953,7 @@ fn grants_cannot_widen_mask_scope_or_term() {
     );
     assert!(matches!(
         state.accept(wider_mask),
-        Err(Error::Invalid("MANAGEMENT_MASK_ESCALATION"))
+        Err(Error::Governance(GovernanceError::MaskEscalation))
     ));
     let wider_scope = forge(
         &state,
@@ -964,7 +964,7 @@ fn grants_cannot_widen_mask_scope_or_term() {
     );
     assert!(matches!(
         state.accept(wider_scope),
-        Err(Error::Invalid("MANAGEMENT_SCOPE_ESCALATION"))
+        Err(Error::Governance(GovernanceError::ScopeEscalation))
     ));
     // A one-hour grant cannot be delegated for two hours.
     let limited = seal(
@@ -990,7 +990,7 @@ fn grants_cannot_widen_mask_scope_or_term() {
     );
     assert!(matches!(
         state.accept(longer),
-        Err(Error::Invalid("MANAGEMENT_TERM_ESCALATION"))
+        Err(Error::Governance(GovernanceError::TermEscalation))
     ));
     // An explicit short authorization really expires; nothing renews it implicitly.
     assert!(state.capability(&limited_proof, NOW + 3601).is_none());
@@ -1053,7 +1053,7 @@ fn proof_chain_depth_is_bounded() {
     );
     assert!(matches!(
         state.accept(fifth),
-        Err(Error::Invalid("MANAGEMENT_PROOF_DEPTH"))
+        Err(Error::Governance(GovernanceError::ProofDepthExceeded))
     ));
 }
 
@@ -1139,7 +1139,7 @@ fn revocation_tombstones_the_chain_but_keeps_committed_configuration() {
     );
     assert!(matches!(
         state.accept(after),
-        Err(Error::Invalid("MANAGEMENT_REVOKED_CAPABILITY"))
+        Err(Error::Governance(GovernanceError::RevokedCapability))
     ));
     // The tombstone is permanent and cannot be revoked twice.
     let again = forge(
@@ -1168,7 +1168,7 @@ fn missing_dependencies_wait_without_effect() {
     .unwrap();
     assert!(matches!(
         state.prepare(op, &root(), NOW),
-        Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"))
+        Err(Error::Governance(GovernanceError::MissingDependency))
     ));
     let sealed = Commit::signed(
         &root(),
@@ -1185,7 +1185,7 @@ fn missing_dependencies_wait_without_effect() {
     .unwrap();
     assert!(matches!(
         state.accept(sealed),
-        Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"))
+        Err(Error::Governance(GovernanceError::MissingDependency))
     ));
     // A gap in the root chain is a missing predecessor, not a new sequence.
     let first = seal(
@@ -1211,7 +1211,7 @@ fn missing_dependencies_wait_without_effect() {
     .unwrap();
     assert!(matches!(
         state.accept(jump),
-        Err(Error::Invalid("MANAGEMENT_MISSING_DEPS"))
+        Err(Error::Governance(GovernanceError::MissingDependency))
     ));
     assert_eq!(state.head().0, 1);
 }
@@ -1237,7 +1237,7 @@ fn one_hundred_replays_apply_once() {
         Commit::signed(&root(), commit.op.clone(), 2, commit.id().unwrap(), NOW + 1).unwrap();
     assert!(matches!(
         state.accept(resubmitted),
-        Err(Error::Invalid("MANAGEMENT_OP_RESUBMITTED"))
+        Err(Error::Governance(GovernanceError::AlreadySubmitted))
     ));
     assert_eq!(state.commits().len(), 1);
 }
@@ -1290,7 +1290,7 @@ fn author_equivocation_isolates_only_that_author() {
     );
     assert!(matches!(
         state.accept(later),
-        Err(Error::Invalid("MANAGEMENT_AUTHOR_ISOLATED"))
+        Err(Error::Governance(GovernanceError::AuthorIsolated))
     ));
     // An independent administrator is unaffected.
     let peer = other();
@@ -1524,7 +1524,7 @@ fn resource_scoped_permission_cannot_touch_another_resource() {
     );
     assert!(matches!(
         state.accept(foreign),
-        Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
+        Err(Error::Governance(GovernanceError::ScopeForbidden))
     ));
     seal(
         &mut state,

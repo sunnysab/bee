@@ -549,7 +549,12 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
         let index = replay % lab.nodes.len();
         let result = lab.nodes[index].submit_config(replayed.clone(), wall, now);
         assert!(
-            matches!(result, Err(Error::Invalid("MANAGEMENT_OP_RESUBMITTED"))),
+            matches!(
+                result,
+                Err(Error::Governance(
+                    bee_core::management::GovernanceError::AlreadySubmitted
+                ))
+            ),
             "replay {replay} on node {index} was accepted again: {result:?}"
         );
     }

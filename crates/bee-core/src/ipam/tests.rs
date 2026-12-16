@@ -317,7 +317,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     let foreign = AddressClaim::signed(&host(), claimed).unwrap();
     assert!(matches!(
         state.accept(foreign, &lab.gov, NOW, 0),
-        Err(Error::Invalid("MANAGEMENT_PROOF_SUBJECT"))
+        Err(Error::Governance(GovernanceError::ProofSubjectMismatch))
     ));
     // Unknown pool, wrong pool kind, stale policy epoch, address outside the pool.
     let mut claimed = base;
@@ -1642,7 +1642,7 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))
+        Err(Error::Governance(GovernanceError::MissingPermission))
     ));
     assert!(matches!(
         state.propose(
@@ -1653,7 +1653,7 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))
+        Err(Error::Governance(GovernanceError::MissingPermission))
     ));
     // The ordinary Dynamic path still needs its own exact Root grant.
     let mut dynamic = fields(&lab.gov, POOL4, peer().id(), "10.0.0.9");
@@ -1665,7 +1665,7 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_BAD_PROOF"))
+        Err(Error::Governance(GovernanceError::InvalidProof))
     ));
 }
 
