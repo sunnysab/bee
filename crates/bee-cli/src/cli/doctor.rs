@@ -527,10 +527,25 @@ fn gateway_checks(report: &mut Report, mapping: &Value, context: &str) {
             "{context} 基础帧探测未获确认。核对两端 UDP 收发、路径 MTU 和丢包。节点会自动重试，用 bee member show 查看 confirmed 和 event"
         ));
     }
-    if mapping["keepalive"]["deprioritized"] == true {
-        report.add("peering_keepalive", Level::Warning, format!(
-            "{context} 直连保活连续未获应答，已降低直连优先级。核对双向 UDP、备用网关过境许可和两端防火墙，恢复应答后自动优先使用直连"
+    let keepalive = &mapping["keepalive"];
+    if keepalive["remote_mtu_blocked"] == true {
+        report.add("peering_mtu", Level::Warning, format!(
+            "{context} 对端报告其发送方向无法承载最小 DATA 帧。请在对端用 bee member show 核对同一上下文的出口 MTU，恢复后等待下一次签名保活"
         ));
+    }
+    if keepalive["deprioritized"] == true {
+        let detail = if keepalive["local_mtu_blocked"] == true
+            || keepalive["remote_mtu_blocked"] == true
+        {
+            "直连帧预算不足，已降低直连优先级。核对代发网关的许可和防火墙，两端帧预算和保活均恢复后自动优先使用直连"
+        } else {
+            "直连保活连续未获应答，已降低直连优先级。核对双向 UDP、备用网关过境许可和两端防火墙，恢复应答后自动优先使用直连"
+        };
+        report.add(
+            "peering_keepalive",
+            Level::Warning,
+            format!("{context} {detail}"),
+        );
     }
     let Some(candidates) = mapping["gateway_candidates"].as_array() else {
         return;

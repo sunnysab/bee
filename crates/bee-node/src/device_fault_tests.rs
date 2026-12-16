@@ -557,6 +557,7 @@ fn transit_installer_and_inbound_labels_retire_without_network_abort() {
             path: [0; 16],
             challenge: [42; 16],
             candidate: 0,
+            mtu_blocked: false,
         },
         experiment::WALL,
         0,

@@ -1091,10 +1091,12 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
             if let Some(keepalive) = mapping.get("keepalive") {
                 writeln!(
                     out,
-                    "    peering keepalive: interval_ms={} pending={} deprioritized={}",
+                    "    peering keepalive: interval_ms={} pending={} deprioritized={} local_mtu_blocked={} remote_mtu_blocked={}",
                     number(keepalive, "interval_ms", BAD)?,
                     number(keepalive, "pending", BAD)?,
-                    yes_no(flag(keepalive, "deprioritized", BAD)?)
+                    yes_no(flag(keepalive, "deprioritized", BAD)?),
+                    yes_no(flag(keepalive, "local_mtu_blocked", BAD)?),
+                    yes_no(flag(keepalive, "remote_mtu_blocked", BAD)?)
                 )?;
             }
             if let Some(dns) = mapping.get("dns") {

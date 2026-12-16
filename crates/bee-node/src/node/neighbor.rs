@@ -425,6 +425,7 @@ impl Node {
             path: challenge.path,
             challenge: challenge.token,
             candidate: challenge.candidate_id,
+            mtu_blocked: false,
         };
         let socket = usize::try_from(challenge.socket).map_err(|_| Error::Invalid("NO_SOCKET"))?;
         // Cheapest possible gate first: a read-only credit check on the exact encoded length. Insufficient
@@ -706,6 +707,7 @@ impl Node {
                 path: [0; 16],
                 challenge,
                 candidate: 0,
+                mtu_blocked: false,
             };
             let packet = self.sign_packet(peer, peer, &payload, wall, now, Some(endpoint))?;
             let message_id = packet.bytes[9..25].try_into().expect("encoded header");

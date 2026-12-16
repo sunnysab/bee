@@ -418,7 +418,7 @@ impl Keepalive {
         }
     }
 
-    fn probe(path: PathId) -> Result<Payload> {
+    fn probe(path: PathId, mtu_blocked: bool) -> Result<Payload> {
         let id = bee_core::random()?;
         let challenge = bee_core::random()?;
         if id == [0; 16] || challenge == [0; 16] {
@@ -429,6 +429,7 @@ impl Keepalive {
             path,
             challenge,
             candidate: 0,
+            mtu_blocked,
         })
     }
 
@@ -458,6 +459,7 @@ impl Keepalive {
                 path,
                 challenge,
                 candidate,
+                ..
             } if *id != [0; 16]
                 && *challenge != [0; 16]
                 && *path == path_id
@@ -1637,7 +1639,7 @@ impl Node {
             return Ok(());
         };
         channel.keepalive.next = now.saturating_add(RETRY_MS);
-        let payload = Keepalive::probe(channel.id)?;
+        let payload = Keepalive::probe(channel.id, false)?;
         let endpoint = channel.endpoint;
         let output =
             self.signer
@@ -3016,6 +3018,7 @@ mod tests {
                     path,
                     challenge: [9; 16],
                     candidate: 0,
+                    mtu_blocked: false,
                 },
                 WALL,
             )

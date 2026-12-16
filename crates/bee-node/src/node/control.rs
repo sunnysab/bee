@@ -136,6 +136,7 @@ impl Node {
                 path,
                 challenge,
                 candidate,
+                ..
             } => {
                 if e.recipient != self.id() || e.origin != ingress {
                     return Err(Error::Invalid("BAD_PROBE"));

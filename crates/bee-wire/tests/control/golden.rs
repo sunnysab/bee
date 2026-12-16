@@ -156,6 +156,7 @@ fn minimal_samples() -> Vec<(&'static str, u8, Payload)> {
                 path: [0; 16],
                 challenge: [3; 16],
                 candidate: 0x0102_0304,
+                mtu_blocked: false,
             },
         ),
         (

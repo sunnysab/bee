@@ -71,6 +71,8 @@ pub const PMTU_CAPABILITY_TLV: u16 = 0x0002;
 pub const PUNCH_DRIFT_CHALLENGE_TLV: u16 = 0x0003;
 /// 静态网关换钥时双方签名确认的上一代 DATA 会话。
 pub const PEERING_PREVIOUS_EPOCH_TLV: u16 = 0x0004;
+/// 跨网 PROBE 的发送方向无法承载最小 DATA 帧。
+const PEERING_MTU_BLOCKED_TLV: u16 = 0x0005;
 /// `PATH_MTU_REPORT` 接受的非零容量范围，单位为字节。
 pub const PATH_CAPACITY_MIN: u16 = 1200;
 pub const PATH_CAPACITY_MAX: u16 = 1472;
@@ -299,6 +301,7 @@ pub enum Payload {
         path: PathId,
         challenge: [u8; 16],
         candidate: u32,
+        mtu_blocked: bool,
     },
     ProbeAck {
         id: [u8; 16],
@@ -654,11 +657,16 @@ impl Payload {
                 path,
                 challenge,
                 candidate,
+                mtu_blocked,
             } => {
                 b.extend(id);
                 b.extend(path);
                 b.extend(challenge);
                 b.extend(candidate.to_be_bytes());
+                if *mtu_blocked {
+                    tlv.extend(PEERING_MTU_BLOCKED_TLV.to_be_bytes());
+                    tlv.extend(0u16.to_be_bytes());
+                }
             }
             Self::ProbeAck {
                 id,
@@ -1063,6 +1071,7 @@ impl Payload {
                 path: c.array()?,
                 challenge: c.array()?,
                 candidate: c.u32()?,
+                mtu_blocked: false,
             },
             0x05 => {
                 let id = c.array()?;
@@ -1241,6 +1250,17 @@ impl Payload {
             return Err(ControlError::TrailingBytes);
         }
         payload.check()?;
+        if !peering
+            && matches!(
+                payload,
+                Self::Probe {
+                    mtu_blocked: true,
+                    ..
+                }
+            )
+        {
+            return Err(invalid("peering mtu scope"));
+        }
         if peering && matches!(payload, Self::Signal { mode, .. } if mode != SessionMode::Peering) {
             return Err(invalid("peering session mode"));
         }
@@ -1410,7 +1430,16 @@ impl Payload {
                 }
             }
             // Probe, ProbeAck and Error legitimately carry `NilPathID`.
-            Self::Probe { .. } => {}
+            Self::Probe {
+                path,
+                candidate,
+                mtu_blocked,
+                ..
+            } => {
+                if *mtu_blocked && (*path == [0; 16] || *candidate != 0) {
+                    return Err(invalid("peering mtu probe"));
+                }
+            }
             Self::ProbeAck {
                 family, port, ip, ..
             } => endpoint(*family, *port, ip)?,
@@ -1748,6 +1777,12 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
         let value = &rest[4..4 + len];
         rest = &rest[4 + len..];
         match (ty, &mut *payload) {
+            (PEERING_MTU_BLOCKED_TLV, Payload::Probe { mtu_blocked, .. }) if value.is_empty() => {
+                *mtu_blocked = true;
+            }
+            (PEERING_MTU_BLOCKED_TLV, _) => {
+                return Err(ControlError::Extensions("invalid peering mtu indication"));
+            }
             (
                 PUNCH_DRIFT_CHALLENGE_TLV,
                 Payload::Punch {

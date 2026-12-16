@@ -146,6 +146,7 @@ fn samples() -> Vec<Payload> {
             path: [0; 16],
             challenge: [3; 16],
             candidate: 9,
+            mtu_blocked: false,
         },
         Payload::ProbeAck {
             id: [1; 16],
@@ -468,6 +469,21 @@ fn offer_carries_path_mtu() {
 
 #[test]
 fn roundtrip_and_extensions_len() {
+    let blocked = Payload::Probe {
+        id: [1; 16],
+        path: [2; 16],
+        challenge: [3; 16],
+        candidate: 0,
+        mtu_blocked: true,
+    };
+    let mut bytes = blocked.encode().unwrap();
+    assert_eq!(&bytes[52..], &[0, 4, 0, 5, 0, 0]);
+    assert_eq!(Payload::decode_peering(0x04, &bytes), Ok(blocked));
+    assert!(Payload::decode(0x04, &bytes).is_err());
+    bytes[53] = 5;
+    bytes[57] = 1;
+    bytes.push(1);
+    assert!(Payload::decode_peering(0x04, &bytes).is_err());
     for p in samples() {
         let b = p.encode().unwrap();
         assert_eq!(Payload::decode(p.code(), &b).unwrap(), p, "{p:?}");
@@ -650,7 +666,8 @@ fn exact_layouts() {
             id: [0; 16],
             path: [0; 16],
             challenge: [0; 16],
-            candidate: 0
+            candidate: 0,
+            mtu_blocked: false,
         }
         .encode()
         .unwrap()
@@ -827,7 +844,7 @@ fn unknown_tlv_handling() {
     let mut bytes = ack.encode().unwrap();
     // Unknown non-critical TLVs are skipped and dropped on re-encode.
     bytes[17..19].copy_from_slice(&10u16.to_be_bytes());
-    bytes.extend([0x00, 0x05, 0x00, 0x02, 0xde, 0xad]);
+    bytes.extend([0x00, 0x06, 0x00, 0x02, 0xde, 0xad]);
     bytes.extend([0x00, 0x07, 0x00, 0x00]);
     let decoded = Payload::decode(0x0f, &bytes).unwrap();
     assert_eq!(decoded, ack);
@@ -1120,6 +1137,7 @@ fn field_semantics() {
                 path,
                 challenge: [1; 16],
                 candidate: 1,
+                mtu_blocked: false,
             },
             Payload::ProbeAck {
                 id: [1; 16],

@@ -182,6 +182,8 @@ pub struct DynamicPeeringEntry {
     keepalive: Keepalive,
     // 直连具备备用路由时缩短保活周期，但过境许可同步仍按原周期执行。
     has_backup: bool,
+    local_mtu_blocked: bool,
+    remote_mtu_blocked: bool,
     next_probe: u64,
     pub(super) trust: DynamicPeeringTrust,
     pub credential_expires: u64,
@@ -252,6 +254,8 @@ impl DynamicLink {
         Some(serde_json::json!({
             "interval_ms": entry.keepalive_interval(),
             "pending": entry.keepalive.pending.len(),
+            "local_mtu_blocked": entry.local_mtu_blocked,
+            "remote_mtu_blocked": entry.remote_mtu_blocked,
             "deprioritized": entry.deprioritized(),
         }))
     }
@@ -1035,7 +1039,15 @@ impl Node {
         }
         let endpoint = entry.endpoint;
         let id = entry.instance.link;
-        let payload = Keepalive::probe(entry.instance.handshake_id)?;
+        let path = self.peering_key(id.remote_node, endpoint, &entry.session.hop);
+        let mtu_blocked = path.zip(entry.remote_ready).is_some_and(|(path, ready)| {
+            matches!(
+                self.peering_budget(path, ready.budget, now),
+                Err(Error::Invalid("MTU_TOO_SMALL"))
+            )
+        });
+        let payload = Keepalive::probe(entry.instance.handshake_id, mtu_blocked)?;
+        self.peering.dynamic_active_mut(&key)?.local_mtu_blocked = mtu_blocked;
         let frame = self.encode_dynamic(id, &payload, wall)?;
         self.send_dynamic_peering(endpoint, id, &frame, now)?;
         self.peering
@@ -1845,6 +1857,8 @@ impl Node {
             last_active_ms: now,
             keepalive: Keepalive::new(now),
             has_backup: false,
+            local_mtu_blocked: false,
+            remote_mtu_blocked: false,
             next_probe: now.saturating_add(FAILOVER_INTERVAL_MS),
             not_before: local_grant
                 .not_before
@@ -1950,8 +1964,20 @@ impl Node {
                 endpoint.address,
             )?;
             let path = entry.instance.handshake_id;
-            let keepalive = &mut self.peering.dynamic_active_mut(&key)?.keepalive;
-            if let Some(reply) = keepalive.receive(&payload, path, endpoint, frame.sequence, now)? {
+            let entry = self.peering.dynamic_active_mut(&key)?;
+            if let Some(reply) =
+                entry
+                    .keepalive
+                    .receive(&payload, path, endpoint, frame.sequence, now)?
+            {
+                // 只有当前通道通过序号检查的新请求才能更新对端发送方向的状态。
+                entry.remote_mtu_blocked = matches!(
+                    payload,
+                    Payload::Probe {
+                        mtu_blocked: true,
+                        ..
+                    }
+                );
                 let out = self.encode_dynamic(id, &reply, wall)?;
                 self.send_dynamic_peering(endpoint, id, &out, now)?;
             }
@@ -2572,7 +2598,10 @@ impl DynamicPeeringEntry {
     #[cfg(target_os = "linux")]
     pub(super) fn deprioritized(&self) -> bool {
         // 当前刚发出的请求不算丢失，前三次都没有收到匹配应答才切换。
-        self.has_backup && self.keepalive.pending.len() > 3
+        self.has_backup
+            && (self.local_mtu_blocked
+                || self.remote_mtu_blocked
+                || self.keepalive.pending.len() > 3)
     }
 
     fn continues(&self, previous: &Self, link: &DynamicLink) -> bool {
@@ -5678,6 +5707,34 @@ mod tests {
         assert_eq!(
             only_link(&b).active.as_ref().unwrap().keepalive.next,
             2 + KEEPALIVE_INTERVAL_MS
+        );
+        // 较新的保活确认恢复后，先前签过名的 MTU 告警也不能重新降低优先级。
+        let instance = a.peering.dynamic_session(context).unwrap().instance;
+        let source = a.addresses().unwrap()[0];
+        let mut probe = |blocked| {
+            let payload = Keepalive::probe(instance.handshake_id, blocked).unwrap();
+            a.encode_dynamic(instance.link, &payload, WALL)
+                .unwrap()
+                .to_vec()
+        };
+        let mut blocked = probe(true);
+        let mut recovered = probe(false);
+        b.datagram_at(0, source, &mut blocked, WALL, due, true)
+            .unwrap();
+        let entry = b.peering.dynamic_session(context).unwrap();
+        assert!(entry.remote_mtu_blocked);
+        assert!(!entry.deprioritized());
+        b.datagram_at(0, source, &mut recovered, WALL, due, true)
+            .unwrap();
+        assert!(
+            b.datagram_at(0, source, &mut blocked, WALL, due, true)
+                .is_err()
+        );
+        assert!(
+            !b.peering
+                .dynamic_session(context)
+                .unwrap()
+                .remote_mtu_blocked
         );
         b.output = crate::Bucket::new(1, 1);
         assert!(matches!(

@@ -98,6 +98,8 @@ bee doctor --target fd42::8 --udp 53 --json
 - `budget=unusable` 表示该方向无法发送跨网 DATA。检查 `local_max`、`peer_max` 和 `cap`。Bee 至少需要 1200 字节的 UDP 载荷空间，外层 IP 和 UDP 头另计。例如 IPv4 出口 MTU 为 1200 字节时，通常只剩 1172 字节。核对 `socket` 对应的出口网卡和中间隧道，降低内层 TUN 的 MTU 无法提高外层上限。
 - `state=error` 或 `state=disabled` 且预算仍可用时，节点将重试基础帧探测。检查两端 UDP 收发与丢包。仅看到 `disabled/platform` 或 `disabled/capability` 表示缺少主动探测条件，仍可使用基础预算。
 
+若 `remote_mtu_blocked=yes`，请检查对端发送出口。动态直连有代发路径时，任一侧报告帧预算不足即可降低直连优先级。用 `bee doctor --target 10.42.0.8 --tcp 443` 复查优先映射，核对代发路径的每一段都能承载最小帧。
+
 修复外层链路后，等待节点刷新出口并重新探测。确认 `budget` 至少为 1200，再用同一目标和端口验证双向收发。回程要在另一端单独检查。详见[跨网数据帧与路径 MTU](peering.md#跨网数据帧与路径-mtu)。
 
 ### 代发网关已连接，源成员却没有备用路由

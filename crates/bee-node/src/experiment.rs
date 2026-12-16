@@ -872,6 +872,7 @@ mod control_v02_tests {
                 path: [0; 16],
                 challenge: [7; 16],
                 candidate: 0,
+                mtu_blocked: false,
             },
         };
         let responses = nodes[1]

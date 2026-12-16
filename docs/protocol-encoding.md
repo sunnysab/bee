@@ -148,7 +148,7 @@ SignatureInput = "mesh-control-v1\0" || version:u8 || message_type:u8
 - ACK 是逐跳传输确认，recipient 为实际上一跳（不一定是原签名者），被确认的 ID 是原信封 ID；它不等于业务成功。ACK 与 PROBE_ACK 不再被确认，READY 才证明状态提交。
 - 默认 hop_limit=8；转发只减 hop_limit，不改签名体。预设 NodeID→下一跳的控制路由不依赖 DATA Label。
 
-静态网关和动态跨网会话使用签名 PROBE / PROBE_ACK 确认双向可达。信封绑定跨网上下文、发送者和接收者，hop_limit 为 1。path 必须等于当前握手 ID，candidate 为 0。两端在已认证端点分别维护请求和应答的序号水位。应答须匹配本端尚未确认的 probe_id 和 challenge，确认时同时移除该请求及更早的请求。只保留最近三条已发送的请求。应答中的观测地址不改变会话端点。
+静态网关和动态跨网会话使用签名 PROBE / PROBE_ACK 确认双向可达。信封绑定跨网上下文、发送者和接收者，hop_limit 为 1。path 必须等于当前握手 ID，candidate 为 0。两端在已认证端点分别维护请求和应答的序号水位。应答须匹配本端尚未确认的 probe_id 和 challenge，确认时同时移除该请求及更早的请求。待确认窗口覆盖一个 30 秒超时周期。常规 10 秒间隔保留最近三条请求，动态跨网有备用路由时使用 1 秒间隔，最多保留三十条。应答中的观测地址不改变会话端点。
 
 ## CONTROL Payload
 
@@ -184,6 +184,7 @@ REQUEST 的 generation 位于固定字段末尾，必须非 0；PathID 非 0 且
 |---|---|---|
 | `0x0001` | E2E SESSION_READY（非关键，可选） | `version:u8=1`（1B）；双方的已验签 READY 均携带时才启用测速 |
 | `0x0004` | 静态 PeeringReady（非关键，可选） | `previous_epoch[16]`，须非零且不同于本次 DATA epoch。双方签名确认相同的上一代才可保留连接跟踪，动态成员拒绝该扩展 |
+| `0x0005` | 跨网 PROBE（非关键，可选） | 空值。发送端当前无法承载最小 DATA 帧。要求 path 非零、candidate 为零。仅动态会话用于选路 |
 | `0x8001` | READY | 对应 COMMIT/REFRESH 的 MessageID[16]，必须存在且非零 |
 | `0x8002` | SIGNAL（所有 Noise 步骤） | `SessionMode:u8`，1=EndToEnd、2=NeighborAuth，与 prologue 及已保存 HandshakeID 的模式一致 |
 | `0x8003` | OFFER | `IngressMode:u8 \|\| HopKeyEpochID[16]`，1=TrustedLab 且 epoch 全 0；2=HopAuth 且 epoch 必须匹配已认证邻接 |

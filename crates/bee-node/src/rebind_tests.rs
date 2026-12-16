@@ -71,6 +71,7 @@ fn lost_probe_then_recover() {
             path,
             challenge,
             candidate,
+            mtu_blocked: false,
         } => (*id, *path, *challenge, *candidate),
         other => panic!("expected a challenge PROBE, got {other:?}"),
     };
@@ -112,6 +113,7 @@ fn lost_probe_then_recover() {
             path,
             challenge,
             candidate,
+            mtu_blocked: false,
         } = envelope.payload
             && challenge != lost_token
         {
@@ -467,6 +469,7 @@ fn rb02_invalid_and_replayed_response() {
             path,
             challenge,
             candidate,
+            mtu_blocked: false,
         } => (*id, *path, *challenge, *candidate),
         other => panic!("expected a challenge PROBE, got {other:?}"),
     };
@@ -636,6 +639,7 @@ fn a_keyless_candidate_cannot_answer_with_another_member_or_a_forged_signature()
         path,
         challenge,
         candidate,
+        mtu_blocked: false,
     } = challenge
     else {
         panic!("probe")

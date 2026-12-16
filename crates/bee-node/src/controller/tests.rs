@@ -1528,6 +1528,7 @@ fn fill_pending(node: &mut Node, peer: NodeId) {
                 path: [0; 16],
                 challenge: [0x31; 16],
                 candidate: 0,
+                mtu_blocked: false,
             },
             WALL + 5,
             5000,
