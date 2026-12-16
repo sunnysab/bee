@@ -4050,7 +4050,7 @@ mod tests {
     }
 
     fn mapping(node: &Node, now: u64) -> serde_json::Value {
-        let status = crate::service::runtime::peering_status(node, WALL, now);
+        let status = crate::service::runtime::peering_status(node, WALL, now, None);
         assert_eq!(status["configured"], true);
         let mappings = status["mappings"].as_array().unwrap();
         assert_eq!(mappings.len(), 1);
@@ -4061,6 +4061,13 @@ mod tests {
     fn dynamic_status_tracks_both_roles_before_and_after_route_installation() {
         let dir = TempDir::new("bee-dynamic-status");
         let (mut a, mut b, context) = pending_pair(dir.path());
+        let target_route = |node: &Node, now| {
+            let target = Some([10, 2, 0, 1].into());
+            let status = crate::service::runtime::peering_status(node, WALL, now, target);
+            status["mappings"][0]["target_route"].clone()
+        };
+        assert_eq!(target_route(&a, 1), "pending");
+        assert!(target_route(&b, 1).is_null());
         for node in [&a, &b] {
             assert!(node.peering_routes().is_empty());
             let entry = mapping(node, 1);
@@ -4080,6 +4087,8 @@ mod tests {
         let bytes = deliver(&mut b, 3).len();
         let member = mapping(&a, 3);
         let gateway = mapping(&b, 3);
+        assert!(member.get("target_route").is_none());
+        assert_eq!(target_route(&a, 3), "preferred");
         for (entry, role) in [(&member, "member"), (&gateway, "gateway")] {
             assert_eq!(entry["role"], role);
             assert_eq!(entry["handshake"], "established");

@@ -1,5 +1,5 @@
 //! 对照目标业务与本机配置、运行状态，不发起连接。
-use super::{Level, Report, gateway_selection, legacy_status};
+use super::{Level, Report, gateway_selection, legacy_status, peering_advice};
 use bee_core::{
     PeerContextId,
     management::{Effect, PacketProto},
@@ -277,51 +277,82 @@ impl Target {
         } else {
             entries(dynamic)
         };
-        let mut matched = false;
+        let mappings = entries(&status["peering"]["mappings"]);
+        let mut configured = false;
         for mapping in entries(&config["peering"]).iter().chain(dynamic) {
             for prefix in entries(&mapping["import_prefixes"])
                 .iter()
                 .filter(|p| self.matches_prefix(p))
             {
-                matched = true;
-                report.add(
-                    "peering",
-                    Level::Ok,
-                    format!(
-                        "配置中匹配跨网导入前缀 {prefix}，远端网络 {}，配置的本侧网关 {}",
-                        mapping["remote_network"],
-                        mapping["local_gateway"].as_str().unwrap_or("未知")
-                    ),
-                );
-                let context = context_id(status, mapping);
-                let Some(runtime) = entries(&status["peering"]["mappings"])
-                    .iter()
-                    .find(|m| context.is_some() && m["context"].as_str() == context.as_deref())
-                else {
-                    report.add(
-                        "gateway",
-                        Level::Warning,
-                        "无法从配置与运行状态关联跨网上下文，请核对动态声明或静态网关配置",
-                    );
-                    continue;
-                };
-                let context = runtime["context"].as_str().unwrap_or("未知");
-                gateway_selection(report, runtime, context);
-                let handshake = runtime["handshake"].as_str().unwrap_or("未知");
-                let level = if matches!(handshake, "established" | "not_applicable") {
-                    Level::Ok
-                } else {
-                    Level::Warning
-                };
-                let reason = runtime["last_rejection"].as_str().unwrap_or("未报告");
-                report.add("gateway", level, format!(
-                    "上下文 {context}，本侧网关 {}，握手 {handshake}，该上下文最近拒绝原因 {reason}，不能归因到目标端口",
-                    runtime["local_gateway"]
-                ));
+                configured = true;
+                let network = mapping["remote_network"].as_str().unwrap_or("未知");
+                let mut detail = format!("配置中匹配跨网导入前缀 {prefix}，远端网络 {network}");
+                if let Some(gateway) = mapping["local_gateway"].as_str() {
+                    detail.push_str(&format!("，配置的本侧网关 {gateway}"));
+                }
+                report.add("peering", Level::Ok, detail);
+                if let Some(expected) = context_id(status, mapping)
+                    && !mappings
+                        .iter()
+                        .any(|m| m["context"] == expected && m["target_route"].is_string())
+                {
+                    report.add("gateway", Level::Warning, format!(
+                        "运行状态未见匹配目标的静态上下文 {expected}，请核对网关身份和已加载的导入前缀"
+                    ));
+                }
             }
         }
-        if !matched {
+        if !configured {
             report.add("peering", Level::Ok, "本机配置中未见匹配的跨网导入前缀");
+        }
+        let mut matched = false;
+        for runtime in mappings {
+            let Some(route) = runtime["target_route"].as_str() else {
+                continue;
+            };
+            matched = true;
+            let context = runtime["context"].as_str().unwrap_or("未知");
+            gateway_selection(report, runtime, context);
+            let handshake = runtime["handshake"].as_str().unwrap_or("未知");
+            let (selection, usable) = match route {
+                "preferred" => ("跨网导入优先映射", true),
+                "alternate" => ("其他已安装的跨网映射", true),
+                "pending" => ("跨网映射尚未安装", false),
+                "invalid_host" => ("目标不是可用的跨网主机地址，请核对导入前缀和目标 IP", false),
+                _ => ("跨网映射状态未知", false),
+            };
+            let ready = matches!(handshake, "established" | "not_applicable");
+            let level = if usable && ready {
+                Level::Ok
+            } else {
+                Level::Warning
+            };
+            let gateway = runtime["local_gateway"].as_str().unwrap_or("未知");
+            let mut detail = format!("{selection}，上下文 {context}，本侧网关 {gateway}");
+            if handshake == "not_applicable" {
+                detail.push_str("，请在网关检查跨网会话");
+            } else {
+                detail.push_str(&format!("，握手 {handshake}"));
+            }
+            if let Some(reason) = runtime["last_rejection"].as_str() {
+                detail.push_str(&format!("，最近拒绝原因 {reason}，不能归因到目标端口"));
+                if !ready {
+                    detail.push('。');
+                    detail.push_str(peering_advice(reason));
+                }
+            } else if !ready {
+                detail.push_str(
+                    "。等待握手完成，持续未建立时对照两端的 bee doctor --only connectivity",
+                );
+            }
+            report.add("gateway", level, detail);
+        }
+        if configured && !matched && status.is_object() {
+            report.add(
+                "gateway",
+                Level::Warning,
+                "运行状态没有匹配目标的跨网映射，请核对已加载的配置和声明",
+            );
         }
     }
 

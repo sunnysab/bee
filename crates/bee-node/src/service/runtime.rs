@@ -1411,10 +1411,11 @@ fn publish_rotation_grant(
     Ok(())
 }
 
-pub(crate) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
+pub(crate) fn peering_status(node: &Node, wall: u64, now: u64, target: Option<IpAddr>) -> Value {
+    let preferred = target.and_then(|ip| node.peering_import(ip));
     let mappings = node
         .peering_mappings()
-        .map(|route| {
+        .map(|(route, installed)| {
             let status = node.peering_link_status(route.context, wall, now);
             let mut mapping = json!({
                 "context": hex(&route.context.bytes()),
@@ -1424,6 +1425,19 @@ pub(crate) fn peering_status(node: &Node, wall: u64, now: u64) -> Value {
                 "last_rejection": status.last_rejection,
                 "traffic": status.traffic,
             });
+            if let Some(ip) =
+                target.filter(|ip| route.import_prefixes.iter().any(|p| p.contains(*ip)))
+            {
+                mapping["target_route"] = json!(if !route.imports(ip) {
+                    "invalid_host"
+                } else if !installed {
+                    "pending"
+                } else if preferred.is_some_and(|r| r.context == route.context) {
+                    "preferred"
+                } else {
+                    "alternate"
+                });
+            }
             if let Some(dns) = node.peering.gateway_dns.get(&route.context) {
                 mapping["dns"] = json!(dns);
             }
@@ -2057,7 +2071,7 @@ async fn serve_config(
                                 "closed":node.native_io.native.as_ref().is_some_and(|p|p.check().is_err()),
                             }),
                             "scheduler":scheduler_status(&node,now,&paths),
-                            "peering":peering_status(&node,wall,now),
+                            "peering":peering_status(&node,wall,now,None),
                             "path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),
                             "path_metrics_total":node.resources().path_metrics,
                             "path_metrics_report_limit":64,

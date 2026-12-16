@@ -2510,7 +2510,11 @@ impl Dispatcher {
         let node = &mut *context.node;
         match method {
             "node.status" => {
-                fields(&params, &[])?;
+                fields(&params, &["peering_target"])?;
+                let target = params
+                    .get("peering_target")
+                    .map(|value| value.as_str().ok_or(BAD)?.parse().map_err(|_| BAD))
+                    .transpose()?;
                 // Every governance field below reads the published view directly, never
                 // `authorized()`: `node.status` is the one read that must still explain a
                 // frozen plane, and it is reachable from the member socket.
@@ -2520,7 +2524,7 @@ impl Dispatcher {
                     "kernel_endpoint":node.kernel_status(crate::dco::Mode::Endpoint,now),
                     "kernel_dataplane":node.kernel_statistics(),
                     "management_ready":node.management_ready(),"address_forwarding_ready":node.managed_business_ready(),"kernel_route_version":node.kernel_route_version(),"business_materialized":node.kernel_route_version().is_some(),
-                    "management":management_status(node),"peering":super::runtime::peering_status(node,wall,now),
+                    "management":management_status(node),"peering":super::runtime::peering_status(node,wall,now,target),
                     "head":node.management_state().map(head_ref),"node_ipv4":node.business_ip(node.id(),false,wall),"node_ipv6":node.business_ip(node.id(),true,wall),
                     "bind":node.addresses()?,"connectivity_summary":connectivity::status(node,now)}),
                 )

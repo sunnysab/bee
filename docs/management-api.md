@@ -16,7 +16,7 @@
 
 | 方法 | 参数 | 使用 admin socket 所需权限及结果 |
 | --- | --- | --- |
-| `node.status` | `{}` | `DELEGATE_ADMIN`；节点、网络、监听、业务地址、治理与物化就绪状态，以及治理容量与不可用原因（无 admin 身份时也可从 member socket 读到同一块，见[治理容量与不可用原因](#治理容量与不可用原因)） |
+| `node.status` | `{peering_target?}` | `DELEGATE_ADMIN`；节点、网络、监听、业务地址、治理与物化就绪状态，以及治理容量与不可用原因（无 admin 身份时也可从 member socket 读到同一块，见[治理容量与不可用原因](#治理容量与不可用原因)） |
 | `connectivity.status` | `{}` | `MANAGE_PEERING`；本机发现、Mapping、STUN 与 Punch 观察，不证明可达 |
 | `management.head` | `{author_public?,capability_proof?}` | `DELEGATE_ADMIN`；本人查询可用当前有效的 `capability_proof`，返回 `next_author_seq`，不能查询他人的序号 |
 | `management.self` | `{}` | `DELEGATE_ADMIN`；只返回调用方自己的身份与授权，无参数可扩大范围 |
@@ -32,6 +32,23 @@
 | `observability.paths`、`observability.neighbors`、`observability.topology` | `page` | `DELEGATE_ADMIN`；本机已有路径、邻接及公告，不能替代远端观测 |
 | `observability.routing` | `page` | `DELEGATE_ADMIN`；本机路由广告的运行时观察。与 `config.get` 的 `[routing]` 声明不同，这是解析结果：一次快照、`items` 恒为 1 项、不分页。`items[0].routing` 为 `null` 表示本机未启用路由广告 |
 | `network.export` | `page` | `DELEGATE_ADMIN`、`MANAGE_MEMBERS`、`MANAGE_ACL`、`MANAGE_IP_POOLS`、`ALLOCATE_ADDRESSES`、`MANAGE_PEERING`；顺次拼接 `items[].toml`，得到治理声明，不是入网 profile |
+
+### 按目标查询跨网映射
+
+在 Linux 成员的控制套接字上发送下面的请求。可选参数 `peering_target` 只接受 IPv4 或 IPv6 地址字符串。查询使用本机当前路由表，不向目标发包。
+
+```json
+{"v":1,"id":"route","method":"node.status","params":{"peering_target":"10.42.0.8"}}
+```
+
+`result.peering.mappings[]` 保留全部映射。仅导入前缀覆盖目标的映射带有 `target_route`。省略参数时所有映射都省略该字段。
+
+| 值 | 含义 |
+| --- | --- |
+| `preferred` | 按本机跨网导入规则优先匹配的已安装映射。本网成员地址归属、网关选择和授权仍可能影响实际转发。 |
+| `alternate` | 其他已安装的匹配映射。 |
+| `pending` | 动态映射已配置，尚未安装到转发表。 |
+| `invalid_host` | 前缀覆盖目标，但目标属于保留地址或该前缀不可用的网络、广播地址。 |
 
 ### 提交日志的保留窗口
 

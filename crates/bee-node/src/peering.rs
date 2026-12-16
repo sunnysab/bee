@@ -812,7 +812,7 @@ impl Node {
 
     // 状态查询还要覆盖等待首次握手或重试的配置，转发仍只使用已发布的路由。
     #[cfg(target_os = "linux")]
-    pub(crate) fn peering_mappings(&self) -> impl Iterator<Item = &PeeringRoute> {
+    pub(crate) fn peering_mappings(&self) -> impl Iterator<Item = (&PeeringRoute, bool)> {
         let routes = self.peering_routes();
         let pending = self
             .peering
@@ -820,7 +820,10 @@ impl Node {
             .values()
             .filter_map(|link| link.route.as_ref())
             .filter(|route| !routes.iter().any(|r| r.context == route.context));
-        routes.iter().chain(pending)
+        routes
+            .iter()
+            .map(|r| (r, true))
+            .chain(pending.map(|r| (r, false)))
     }
 
     #[cfg(target_os = "linux")]

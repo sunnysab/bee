@@ -408,8 +408,10 @@ fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool),
         !ephemeral.is_empty(),
     ))
 }
-fn node_status(socket: &Path) -> Result<Value, String> {
-    let request = json!({"v":1,"id":"bee-doctor","method":"node.status","params":{}}).to_string();
+fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Value, String> {
+    let params = target.map_or_else(|| json!({}), |t| json!({"peering_target": t.ip}));
+    let request =
+        json!({"v":1,"id":"bee-doctor","method":"node.status","params":params}).to_string();
     let response = bee_node::service::runtime::control(socket, &request)
         .map_err(|error| format!("{}: {error}", socket.display()))?;
     if response["v"] != 1 || response["id"] != "bee-doctor" || !response["result"].is_object() {
@@ -624,7 +626,7 @@ fn inspect(options: &Options) -> Report {
     });
     let status = socket
         .ok_or_else(|| "缺少 control_socket；可用 --socket 指定".to_owned())
-        .and_then(node_status);
+        .and_then(|socket| node_status(socket, options.target.as_ref()));
     if let Some(target) = &options.target {
         target.inspect(&mut report, &config, status, socket);
         return report;
