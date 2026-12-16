@@ -144,7 +144,7 @@ impl NetworkConfig {
             return Err(BAD);
         }
         validate_packets(&self.packet_acl)?;
-        if self.members.len() > MAX_MEMBERS || self.ip_reservations.len() > MAX_CLAIMS {
+        if self.members.len() > MAX_MEMBERS || !reservations_fit(self.ip_reservations.values()) {
             return Err(Error::Invalid("NETWORK_CONFIG_CAPACITY"));
         }
         check_entries(&self.members, |m| m.node, Action::AddMember)?;

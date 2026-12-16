@@ -1329,12 +1329,23 @@ impl State {
                     .is_some_and(|entry| entry.deleted.is_none()),
                 "packet_rules",
             ),
-            Action::ReserveAddress(claim) => (
-                self.claims.len(),
-                MAX_CLAIMS,
-                self.claims.contains_key(&claim.claim),
-                "claims",
-            ),
+            Action::ReserveAddress(claim) => {
+                if claim.kind != AddressClaimKind::Static {
+                    return None;
+                }
+                let existing = self
+                    .claims
+                    .iter()
+                    .filter(|(id, entry)| {
+                        **id != claim.claim
+                            && entry.released.is_none()
+                            && entry.claim.kind == AddressClaimKind::Static
+                            && entry.claim.realm == claim.realm
+                    })
+                    .count();
+                return (existing >= crate::ipam::MAX_STATIC_RESERVATIONS_PER_REALM)
+                    .then_some(CapacityKind::Table("claims"));
+            }
             Action::PutFirewallRule(put) => {
                 let rules = self.firewall_by_context.get(&put.rule.context)?;
                 (

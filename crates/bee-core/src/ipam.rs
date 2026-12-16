@@ -51,9 +51,6 @@ const GUEST_PROOF_DOMAIN: &[u8] = b"mesh-guest-address-authority-v1\0";
 /// A GuestGrant carries at most four capabilities, so at most four cap references.
 const MAX_CAP_INDEX: usize = 4;
 
-/// Retained complete resources plus their safety floors; no eviction, capacity fails closed.
-/// The only exception is an expired proof-scoped Guest row and its bounded floor.
-pub const MAX_CLAIMS: usize = 1024;
 /// Distinct ACTIVE Guest owners, not the number of dual-stack entries.
 pub const MAX_ACTIVE_GUEST: usize = 32;
 /// Locally verified Guest lease facts: one per cap of at most 32 distinct Guests. An
@@ -65,6 +62,19 @@ pub const MAX_ATTEMPTS: u8 = 16;
 pub const OBSERVE_MS: u64 = 2000;
 /// Hard cap for one local image.
 pub const MAX_STORE: usize = 512 * 1024;
+
+// IPAM 存储格式的固定字段与两个 u16 计数。静态声明从治理状态恢复，
+// 在运行时与签名声明占用相同的记录预算，但不重复写入本地镜像。
+const STORE_FIXED: usize = 4 + 2 + 6 + 32 + 16 + 8 + 8 + 2 + 2;
+const FLOOR_BYTES: usize = 32 + 16 + 1 + 32 + 8 + 32 + 1 + 8;
+const RECORD_BYTES: usize = CLAIM_LEN + 1 + 8;
+pub const MAX_STATIC_RESERVATIONS_PER_REALM: usize = (MAX_STORE - STORE_FIXED) / RECORD_BYTES;
+const _: () = assert!((MAX_STORE - STORE_FIXED) / FLOOR_BYTES <= u16::MAX as usize);
+const _: () = assert!(MAX_STATIC_RESERVATIONS_PER_REALM <= u16::MAX as usize);
+
+fn store_size(floors: usize, records: usize) -> usize {
+    STORE_FIXED + floors * FLOOR_BYTES + records * RECORD_BYTES
+}
 
 /// VIP space owned by Service Registry ServiceIDs; a normal pool never overlaps it.
 const VIP4: Cidr = Cidr(Prefix::covering(
@@ -1061,9 +1071,8 @@ impl State {
                 return Err(Error::Invalid("MANAGEMENT_GENERATION_EQUIVOCATION"));
             }
         }
-        // Bounded total: one retained payload plus, for a new key, its safety floor.
-        let added = 1 + usize::from(!self.floors.contains_key(&key));
-        if self.claims.len() + self.floors.len() + added > MAX_CLAIMS {
+        let floors = self.floors.len() + usize::from(floor.is_none());
+        if store_size(floors, self.claims.len() + 1) > MAX_STORE {
             return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         if !self.live_owner(claim.node, claim.kind)
@@ -1413,7 +1422,11 @@ impl State {
             .filter(|slot| slot.source == Source::Signed)
             .collect();
         records.sort_by_key(|slot| slot.id);
-        let mut out = Vec::new();
+        let size = store_size(self.floors.len(), records.len());
+        if size > MAX_STORE {
+            return Err(Error::Invalid("MANAGEMENT_STORE_CAPACITY"));
+        }
+        let mut out = Vec::with_capacity(size);
         out.extend_from_slice(&STORE_MAGIC);
         out.extend_from_slice(&STORE_SCHEMA.to_be_bytes());
         out.extend_from_slice(&self.network);
@@ -1438,7 +1451,7 @@ impl State {
             out.push(slot.phase.code());
             out.extend_from_slice(&slot.deadline.to_be_bytes());
         }
-        if out.len() > MAX_STORE {
+        if out.len() != size {
             return Err(Error::Invalid("MANAGEMENT_STORE_CAPACITY"));
         }
         Ok(out)
@@ -1455,7 +1468,7 @@ impl State {
         wall: u64,
         now: u64,
     ) -> Result<Self> {
-        if bytes.len() < 4 + 2 + 6 + 32 + 16 + 8 + 8 + 2 + 2 || bytes.len() > MAX_STORE {
+        if bytes.len() < STORE_FIXED || bytes.len() > MAX_STORE {
             return Err(Error::Invalid("MANAGEMENT_BAD_STORE"));
         }
         if bytes[..4] != STORE_MAGIC {
@@ -1478,7 +1491,7 @@ impl State {
         state.clock = u64::from_be_bytes(fixed(&bytes[68..76]));
         let mut at = 76;
         let floors = usize::from(u16::from_be_bytes(fixed(take(bytes, &mut at, 2)?)));
-        if floors > MAX_CLAIMS {
+        if store_size(floors, 0) > MAX_STORE {
             return Err(Error::Invalid("MANAGEMENT_STORE_CAPACITY"));
         }
         for _ in 0..floors {
@@ -1519,7 +1532,7 @@ impl State {
             }
         }
         let records = usize::from(u16::from_be_bytes(fixed(take(bytes, &mut at, 2)?)));
-        if records > MAX_CLAIMS || floors + records > MAX_CLAIMS {
+        if store_size(floors, records) > MAX_STORE {
             return Err(Error::Invalid("MANAGEMENT_STORE_CAPACITY"));
         }
         let mut restored = Vec::with_capacity(records);
@@ -1739,7 +1752,7 @@ impl State {
             if self.claims.contains_key(&id) {
                 continue;
             }
-            if self.claims.len() + self.floors.len() >= MAX_CLAIMS {
+            if store_size(self.floors.len(), self.claims.len() + 1) > MAX_STORE {
                 return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
             }
             self.claims.insert(

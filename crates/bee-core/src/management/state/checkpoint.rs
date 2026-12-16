@@ -847,7 +847,12 @@ impl State {
                     .firewall_by_context
                     .values()
                     .all(|rules| rules.len() <= MAX_FIREWALL_RULES_PER_CONTEXT)
-                && self.claims.len() <= MAX_CLAIMS,
+                && reservations_fit(
+                    self.claims
+                        .values()
+                        .filter(|entry| entry.released.is_none())
+                        .map(|entry| &entry.claim),
+                ),
         )?;
         for (id, cap) in &self.capabilities {
             ensure(cap.revoked == self.revocations.get(id).copied())?;

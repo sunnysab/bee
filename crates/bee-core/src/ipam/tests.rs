@@ -785,7 +785,7 @@ fn confirmed_static_capacity_failure_withdraws_the_old_active_view() {
     state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
     assert_eq!(state.active().len(), 1);
     let mut index = 0u64;
-    while state.claims.len() + state.floors.len() < MAX_CLAIMS {
+    while store_size(state.floors.len() + 1, state.claims.len()) <= MAX_STORE {
         let mut node = [0x90; 32];
         node[..8].copy_from_slice(&index.to_be_bytes());
         index += 1;

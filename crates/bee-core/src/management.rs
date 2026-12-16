@@ -56,7 +56,6 @@ pub const MAX_COMMITS: usize = state::MAX_HISTORY_ROWS;
 pub use crate::membership::{MAX_MEMBER_SLOTS, MAX_MEMBERS};
 pub const MAX_PACKET_RULES: usize = 256;
 pub const MAX_FIREWALL_RULES_PER_CONTEXT: usize = 256;
-pub use crate::ipam::MAX_CLAIMS;
 pub const MAX_DIAGNOSTICS: usize = 64;
 pub const MAX_PROOF_DEPTH: usize = 4;
 
@@ -226,6 +225,21 @@ pub struct ReserveAddress {
     pub kind: AddressClaimKind,
     pub generation: u64,
     pub valid_until: u64,
+}
+
+/// 各地址域独立物化静态声明。动态声明和旧代记录的实际开销由节点另行核算。
+pub fn reservations_fit<'a>(claims: impl IntoIterator<Item = &'a ReserveAddress>) -> bool {
+    let mut counts = std::collections::BTreeMap::new();
+    for claim in claims {
+        if claim.kind == AddressClaimKind::Static {
+            let count = counts.entry(claim.realm).or_insert(0usize);
+            *count += 1;
+            if *count > crate::ipam::MAX_STATIC_RESERVATIONS_PER_REALM {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
