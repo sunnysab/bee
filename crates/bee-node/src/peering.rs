@@ -1,9 +1,10 @@
 use bee_core::RpcFailure;
 use crate::native_io::UdpPayload;
 use crate::status::{
-    GatewayDnsStatus, PeeringControlStatus, PeeringHandshakeState, PeeringRole,
-    PeeringTrafficStatus,
+    PeeringControlStatus, PeeringHandshakeState, PeeringRole, PeeringTrafficStatus,
 };
+#[cfg(target_os = "linux")]
+use crate::status::GatewayDnsStatus;
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 use bee_core::{
     EpochId, Error, NodeId, PathId, PeerContextId, Result, SessionScope,
@@ -137,6 +138,7 @@ pub(crate) enum GatewayDns {
     Ready { candidates: usize },
 }
 
+#[cfg(target_os = "linux")]
 impl GatewayDns {
     pub(crate) fn status(&self) -> GatewayDnsStatus {
         match *self {
