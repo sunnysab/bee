@@ -10,6 +10,11 @@ use crate::{
     identity::{Identity, node_id},
     prefix::{Prefix, address_bits},
 };
+mod state;
+pub use state::{
+    Config, FloorRow, MAX_FLOORS, Observation, PrefixGrant, Published, RouteKey, Routes,
+    RoutingNextHop, RoutingPlan, network_or_broadcast,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

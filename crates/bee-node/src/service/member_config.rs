@@ -948,7 +948,7 @@ fn gateway_dns_endpoint(field: Field<'_>) -> Result<(String, u16)> {
 fn peering_config(
     field: Field<'_>,
     local: (NetworkId, NodeId),
-    routing: Option<&crate::routing::Config>,
+    routing: Option<&bee_core::routing::Config>,
     binds: &[SocketAddr],
     bootstrap_endpoints: impl IntoIterator<Item = SocketAddr>,
     tcp: Option<&transport::Config>,
@@ -1140,7 +1140,7 @@ fn peering_config(
 }
 
 /// 声明本机发布、接收与授权规则。任何未知字段都会在各自层级被拒绝。
-fn routing_config(value: Field<'_>) -> Result<crate::routing::Config> {
+fn routing_config(value: Field<'_>) -> Result<bee_core::routing::Config> {
     value.keys(&[
         "interval_ms",
         "accept_subnets",
@@ -1192,7 +1192,7 @@ fn routing_config(value: Field<'_>) -> Result<crate::routing::Config> {
                 .iter()
                 .map(|item| {
                     item.keys(&["advertiser", "group", "prefix"])?;
-                    Ok(crate::routing::PrefixGrant {
+                    Ok(bee_core::routing::PrefixGrant {
                         advertiser: item.child("advertiser").decode::<32>()?,
                         group: bee_core::routing::AdvertiseGroup::new(item.child("group").text()?)
                             .map_err(|_| item.child("group").invalid())?,
@@ -1223,7 +1223,7 @@ fn routing_config(value: Field<'_>) -> Result<crate::routing::Config> {
                         "exclusive" => bee_core::routing::AdvertiseMode::Exclusive,
                         _ => return Err(item.child("mode").invalid()),
                     };
-                    Ok(crate::routing::Published {
+                    Ok(bee_core::routing::Published {
                         prefix: routing_prefix(&item.child("prefix"))?,
                         group: bee_core::routing::AdvertiseGroup::new(item.child("group").text()?)
                             .map_err(|_| item.child("group").invalid())?,
@@ -1251,7 +1251,7 @@ fn routing_config(value: Field<'_>) -> Result<crate::routing::Config> {
         })
         .transpose()?
         .unwrap_or_default();
-    let config = crate::routing::Config {
+    let config = bee_core::routing::Config {
         accept,
         grants,
         publish,
@@ -1827,7 +1827,7 @@ pub(super) struct Config {
     pub exposure_enabled: bool,
     pub management: crate::management::Config,
     /// Route advertisement declaration; absent keeps the whole feature off.
-    pub routing: Option<crate::routing::Config>,
+    pub routing: Option<bee_core::routing::Config>,
     pub peering: Vec<PeeringMapping>,
     /// 成员直连对端网关的独立配置；与静态 `[[peering]]` 互不覆盖。
     pub peering_dynamic: Vec<DynamicPeeringSpec>,
@@ -2327,7 +2327,7 @@ impl Config {
 mod routing_tests {
     use super::*;
 
-    fn routing(value: serde_json::Value) -> Result<crate::routing::Config> {
+    fn routing(value: serde_json::Value) -> Result<bee_core::routing::Config> {
         routing_config(Field {
             value: &value,
             path: "$.routing".into(),

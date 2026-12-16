@@ -196,7 +196,7 @@ pub struct Node {
     #[cfg(target_os = "linux")]
     pub(crate) service_plane: Option<service::Plane>,
     #[cfg(target_os = "linux")]
-    pub(crate) routing: Option<routing::Routes>,
+    pub(crate) routing: Option<bee_core::routing::Routes>,
     #[cfg(target_os = "linux")]
     pub(crate) routing_store: Option<routing::Store>,
     #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]

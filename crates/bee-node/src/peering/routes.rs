@@ -118,7 +118,7 @@ fn host(prefix: CidrPrefix, address: IpAddr) -> bool {
     prefix.contains(address)
         && !reserved_destination(address)
         && (prefix.prefix_len() >= if address.is_ipv4() { 31 } else { 127 }
-            || !crate::routing::network_or_broadcast(prefix, address))
+            || !bee_core::routing::network_or_broadcast(prefix, address))
 }
 
 // 提示只用于筛选候选。签名记录绑定发布者，握手摘要绑定当前双向邻接。

@@ -2044,7 +2044,7 @@ fn routing_observation_is_a_single_item_snapshot_that_survives_absence() {
         // 启用后返回同一份单元素快照，且带解析结果。
         lab.nodes[0]
             .enable_routing(
-                crate::routing::Config {
+                bee_core::routing::Config {
                     accept: bee_core::routing::AcceptPolicy {
                         accept_subnets: true,
                         ..bee_core::routing::AcceptPolicy::default()

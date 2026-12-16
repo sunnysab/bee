@@ -340,7 +340,7 @@ fn routed_peer(
     }
     if node.routing_enabled() {
         match node.routing_next_hop(destination) {
-            Some(crate::routing::RoutingNextHop::Peer(peer)) => Some(peer),
+            Some(bee_core::routing::RoutingNextHop::Peer(peer)) => Some(peer),
             _ => None,
         }
     } else {
@@ -388,7 +388,7 @@ fn inbound(
     let Some(prefix) = published else {
         return ForwardTo::Refused;
     };
-    if crate::routing::network_or_broadcast(prefix, destination) {
+    if bee_core::routing::network_or_broadcast(prefix, destination) {
         return ForwardTo::Refused;
     }
     ForwardTo::Lan
@@ -1466,12 +1466,10 @@ mod tests {
 
     #[test]
     fn peering_member_accepts_first_packet_only_from_the_configured_gateway() {
-        use crate::{
-            autonomy::tests::Lab,
-            peering::PeeringRoute,
-            routing::{Config, Published},
+        use crate::{autonomy::tests::Lab, peering::PeeringRoute};
+        use bee_core::routing::{
+            AdvertiseGroup, AdvertiseMode, CidrPrefix, Config, Published,
         };
-        use bee_core::routing::{AdvertiseGroup, AdvertiseMode, CidrPrefix};
 
         let mut lab = Lab::new(3);
         let [b1, b2, other] = [lab.nodes[0].id(), lab.nodes[1].id(), lab.nodes[2].id()];
@@ -1669,7 +1667,7 @@ mod tests {
         let cidr = |address: &str, len: u8| {
             bee_core::routing::CidrPrefix::new(address.parse().unwrap(), len).unwrap()
         };
-        let plan = crate::routing::RoutingPlan {
+        let plan = bee_core::routing::RoutingPlan {
             routes: BTreeSet::new(),
             masquerade: [cidr("0.0.0.0", 0), cidr("10.20.0.0", 24)]
                 .into_iter()
