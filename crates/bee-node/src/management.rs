@@ -274,6 +274,13 @@ impl Plane {
                 .is_some_and(|start| start.elapsed() < std::time::Duration::from_millis(50))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn awaiting_route_confirmation(&self) -> bool {
+        self.defer_udp_receive()
+            && self.ready.load(Ordering::Acquire)
+            && self.routes_version != self.version.load(Ordering::Acquire)
+    }
+
     pub(crate) fn poll_ready(
         &mut self,
         cx: &mut std::task::Context<'_>,

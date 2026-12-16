@@ -1334,6 +1334,17 @@ impl Node {
         if now < e.controller.next_tick {
             return Ok(());
         }
+        // 新治理视图已发布但桥接器尚未确认转发表时，网关检查会暂时拒绝所有路径。
+        // 保留本轮调度机会，沿用收包等待上限，确认后按新视图重新选路。
+        #[cfg(target_os = "linux")]
+        if !self.peering.dynamic_links.is_empty()
+            && self
+                .management_plane
+                .as_ref()
+                .is_some_and(|plane| plane.awaiting_route_confirmation())
+        {
+            return Ok(());
+        }
         e.controller.next_tick = now.saturating_add(200);
         let mut graph = e.autonomy.topology.snapshot(&e.members, wall, now);
         #[cfg(target_os = "linux")]
