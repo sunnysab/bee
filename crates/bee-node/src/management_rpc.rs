@@ -23,6 +23,64 @@ use crate::network_config::{PacketProtocol, PacketSelector, serialize_selector};
 
 const BAD: Error = Error::Invalid("INVALID_ARGUMENT");
 
+/// 分页响应可能因字节预算提前截断，客户端以实际返回的行数继续读取。
+pub const PAGE_LIMIT: usize = 100;
+pub(crate) const EXPORT_CHUNK_BYTES: usize = 16 * 1024;
+
+/// 不需要筛选参数的整表查询。写入方法不能通过分页接口调用。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Collection {
+    Commits,
+    Members,
+    AclRules,
+    Pools,
+    Claims,
+    Addresses,
+    ConnectivityPolicies,
+    FirewallRules,
+    NetworkExport,
+    Paths,
+    Neighbors,
+}
+
+impl Collection {
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Commits => "management.commits",
+            Self::Members => "members.list",
+            Self::AclRules => "acl.rules",
+            Self::Pools => "ipam.pools",
+            Self::Claims => "ipam.claims",
+            Self::Addresses => "ipam.addresses",
+            Self::ConnectivityPolicies => "management.connectivity_policies",
+            Self::FirewallRules => "management.firewall_rules",
+            Self::NetworkExport => "network.export",
+            Self::Paths => "observability.paths",
+            Self::Neighbors => "observability.neighbors",
+        }
+    }
+
+    /// 治理表每一行至少对应一次提交。运行时表和导出分块采用各自来源的上界。
+    pub fn max_items(self) -> usize {
+        match self {
+            Self::Paths => bee_path::MAX_PATHS,
+            Self::Neighbors => crate::admission::MAX_TRUST_MEMBERS,
+            Self::Members => MAX_MEMBERS,
+            Self::Addresses => bee_core::ipam::MAX_STATIC_RESERVATIONS_PER_REALM,
+            // UTF-8 边界最多让每个非末尾分块少三个字节。
+            Self::NetworkExport => {
+                crate::network_config::NetworkConfig::MAX_BYTES.div_ceil(EXPORT_CHUNK_BYTES - 3)
+            }
+            Self::Commits
+            | Self::AclRules
+            | Self::Pools
+            | Self::Claims
+            | Self::ConnectivityPolicies
+            | Self::FirewallRules => MAX_COMMITS,
+        }
+    }
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     use fmt::Write;
     let mut result = String::with_capacity(bytes.len() * 2);

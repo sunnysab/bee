@@ -256,19 +256,19 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
         return client.output(&client.call(method, json!({}))?);
     }
     let listing = match words.as_slice() {
-        ["governance", "commits"] => Some("management.commits"),
-        ["member", "list"] => Some("members.list"),
-        ["acl", "list"] => Some("acl.rules"),
-        ["ipam", "pools"] => Some("ipam.pools"),
-        ["ipam", "claims"] => Some("ipam.claims"),
-        ["ipam", "addresses"] => Some("ipam.addresses"),
-        ["connectivity", "list"] => Some("management.connectivity_policies"),
-        ["firewall", "list"] => Some("management.firewall_rules"),
+        ["governance", "commits"] => Some(bee::Collection::Commits),
+        ["member", "list"] => Some(bee::Collection::Members),
+        ["acl", "list"] => Some(bee::Collection::AclRules),
+        ["ipam", "pools"] => Some(bee::Collection::Pools),
+        ["ipam", "claims"] => Some(bee::Collection::Claims),
+        ["ipam", "addresses"] => Some(bee::Collection::Addresses),
+        ["connectivity", "list"] => Some(bee::Collection::ConnectivityPolicies),
+        ["firewall", "list"] => Some(bee::Collection::FirewallRules),
         _ => None,
     };
-    if let Some(method) = listing {
+    if let Some(collection) = listing {
         args.finish()?;
-        return client.output(&client.all(method)?.value());
+        return client.output(&client.rpc.list(collection)?.into());
     }
     let result = match words.as_slice() {
         ["node", "peers" | "paths"] => {

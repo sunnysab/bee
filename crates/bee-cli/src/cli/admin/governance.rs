@@ -387,7 +387,7 @@ fn governance_action(
             let expected = match args.take("--expected") {
                 Some(id) => id.parse()?,
                 None => {
-                    let list = client.all("acl.rules")?;
+                    let list = client.rpc.list(bee::Collection::AclRules)?;
                     let kind = if packet { "packet" } else { "node" };
                     let row = list
                         .items

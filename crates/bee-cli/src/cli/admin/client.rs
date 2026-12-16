@@ -29,37 +29,6 @@ impl Client {
         }
         self.call("management.head", params)
     }
-    pub(super) fn all(&self, method: &str) -> Result<List> {
-        let mut list = List {
-            items: Vec::new(),
-            view: Value::Null,
-        };
-        let mut cursor = Value::Null;
-        // Upper bound covers the largest core history at the default page size.
-        for page in 0..256 {
-            let mut result = self.call(method, json!({"cursor":cursor,"limit":50}))?;
-            let mut view = result["view"].take();
-            if let Some(view) = view.as_object_mut() {
-                view.remove("observed_at");
-            }
-            if page == 0 {
-                list.view = view;
-            } else if list.view != view {
-                return Err("CURSOR_EXPIRED".into());
-            }
-            list.items
-                .append(result["items"].as_array_mut().ok_or(RESPONSE)?);
-            let next = result.get("next_cursor").ok_or(RESPONSE)?;
-            if next.is_null() {
-                return Ok(list);
-            }
-            if !next.is_string() || next == &cursor {
-                return Err(RESPONSE.into());
-            }
-            cursor = next.clone();
-        }
-        Err("MANAGEMENT_PAGE_LIMIT".into())
-    }
     pub(super) fn output(&self, value: &Value) -> Result<()> {
         crate::cli::output::write(value, self.json)?;
         Ok(())
@@ -76,13 +45,13 @@ impl Client {
         })
     }
     pub(super) fn peers(&self, paths: bool) -> Result<()> {
-        let list = self.all(if paths {
-            "observability.paths"
+        let list = self.rpc.list(if paths {
+            bee::Collection::Paths
         } else {
-            "observability.neighbors"
+            bee::Collection::Neighbors
         })?;
         if self.json {
-            return self.output(&list.value());
+            return self.output(&list.into());
         }
         let mut out = std::io::stdout().lock();
         if paths {
@@ -145,7 +114,7 @@ impl Client {
         })
     }
     pub(super) fn export(&self) -> Result<(String, Value)> {
-        let list = self.all("network.export")?;
+        let list = self.rpc.list(bee::Collection::NetworkExport)?;
         let text = list
             .items
             .iter()
@@ -157,7 +126,7 @@ impl Client {
         let desired = NetworkConfig::parse(&read_bounded(source, NetworkConfig::MAX_BYTES)?)?;
         let (export, view) = self.export()?;
         let current = NetworkConfig::parse(export.as_bytes())?;
-        let rules = self.all("acl.rules")?;
+        let rules = self.rpc.list(bee::Collection::AclRules)?;
         if view != rules.view {
             return Err("CURSOR_EXPIRED".into());
         }
@@ -181,15 +150,6 @@ impl Client {
     }
 }
 
-pub(super) struct List {
-    pub(super) items: Vec<Value>,
-    view: Value,
-}
-impl List {
-    pub(super) fn value(self) -> Value {
-        json!({"items":self.items,"view":self.view,"next_cursor":null})
-    }
-}
 pub(super) fn request_key(key: &str) -> Result<&str> {
     bee::Client::request_key(key).map_err(Into::into)
 }

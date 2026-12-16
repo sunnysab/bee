@@ -1,6 +1,9 @@
 //! 每次请求只提交一次。连接断开或结果未知时，由调用方决定如何查询结果。
 use bee_core::{Error, UncertainOperation, identity::Identity};
-use bee_node::{NodeStatus, management_rpc::hex};
+use bee_node::{
+    NodeStatus,
+    management_rpc::{Collection, PAGE_LIMIT, hex},
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -12,6 +15,8 @@ pub enum ClientError {
     InvalidKey,
     #[error("MANAGEMENT_CONTROL_FAILED: {0}")]
     Transport(#[source] Error),
+    #[error("CURSOR_EXPIRED")]
+    ViewChanged,
     #[error("MANAGEMENT_BAD_RESPONSE")]
     InvalidResponse,
     #[error("MANAGEMENT_REJECTED: {code} {message}")]
@@ -46,6 +51,26 @@ impl ClientError {
     }
 }
 
+/// 同一治理视图内按服务端顺序合并的记录。未受管的本地查询可以没有治理视图。
+pub struct Listing {
+    pub items: Vec<Value>,
+    pub view: Value,
+}
+
+impl From<Listing> for Value {
+    fn from(list: Listing) -> Value {
+        Value::Object(
+            [
+                ("items".to_owned(), Value::Array(list.items)),
+                ("view".to_owned(), list.view),
+                ("next_cursor".to_owned(), Value::Null),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    }
+}
+
 /// 本地同步管理客户端。使用成员 socket 或管理 socket，Windows 使用命名管道。
 pub struct Client {
     socket: PathBuf,
@@ -77,6 +102,64 @@ impl Client {
     /// 调用不需要幂等键的管理方法。
     pub fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
         self.exchange(method, params, None)
+    }
+
+    /// 读取完整集合。视图变化时丢弃部分结果，由调用方决定是否重新查询。
+    pub fn list(&self, collection: Collection) -> Result<Listing, ClientError> {
+        let mut items = Vec::new();
+        let mut view = None;
+        let mut cursor = None;
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            let mut page = self
+                .call(
+                    collection.method(),
+                    json!({"cursor":cursor,"limit":PAGE_LIMIT}),
+                )
+                .map_err(|error| match error {
+                    ClientError::Rejected { code, .. } if code == "CURSOR_EXPIRED" => {
+                        ClientError::ViewChanged
+                    }
+                    other => other,
+                })?;
+            let mut current = page
+                .get_mut("view")
+                .ok_or(ClientError::InvalidResponse)?
+                .take();
+            match &mut current {
+                Value::Object(fields) => {
+                    fields.remove("observed_at");
+                }
+                Value::Null if matches!(collection, Collection::Neighbors | Collection::Paths) => {}
+                _ => return Err(ClientError::InvalidResponse),
+            }
+            if view.get_or_insert_with(|| current.clone()) != &current {
+                return Err(ClientError::ViewChanged);
+            }
+            let rows = page
+                .get_mut("items")
+                .and_then(Value::as_array_mut)
+                .ok_or(ClientError::InvalidResponse)?;
+            if rows.len() > PAGE_LIMIT || items.len() + rows.len() > collection.max_items() {
+                return Err(ClientError::InvalidResponse);
+            }
+            let progressed = !rows.is_empty();
+            items.append(rows);
+            match page.get_mut("next_cursor").map(Value::take) {
+                Some(Value::Null) => {
+                    return Ok(Listing {
+                        items,
+                        view: current,
+                    });
+                }
+                Some(Value::String(next))
+                    if progressed && !next.is_empty() && seen.insert(next.clone()) =>
+                {
+                    cursor = Some(next);
+                }
+                _ => return Err(ClientError::InvalidResponse),
+            }
+        }
     }
 
     /// 写入操作可指定幂等键。提交后结果无法确认时，错误保留方法名和实际使用的键。

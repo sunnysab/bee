@@ -58,11 +58,14 @@ pub(super) struct Connection {
 pub(super) fn client_failure(error: bee::ClientError) -> (String, u8) {
     let code = match &error {
         bee::ClientError::InvalidKey | bee::ClientError::TooLarge => 2,
-        bee::ClientError::Rejected { .. } => 3,
+        bee::ClientError::Rejected { .. } | bee::ClientError::ViewChanged => 3,
         bee::ClientError::Unknown { .. } | bee::ClientError::WriteUnknown { .. } => 4,
         bee::ClientError::Transport(_) | bee::ClientError::InvalidResponse => 1,
     };
     let message = match error.uncertain_operation() {
+        None if matches!(error, bee::ClientError::ViewChanged) => {
+            "CURSOR_EXPIRED  查询期间视图已变化或游标已过期，请重新查询。".to_owned()
+        }
         Some(bee::UncertainOperation::RejoinPublish) => {
             format!("{error}  身份文件可能已发布。请按原绝对路径核对现有状态，不要重新初始化。")
         }

@@ -4,7 +4,7 @@ use super::Bucket;
 use bee_core::{Error, Result};
 use std::{collections::BTreeMap, net::IpAddr};
 
-const MAX_MEMBERS: usize = 4096;
+pub(crate) const MAX_TRUST_MEMBERS: usize = 4096;
 pub(crate) const MAX_OUTPUTS: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
@@ -136,7 +136,7 @@ impl Limits {
                 return Err(Error::Invalid("BAD_RATE_LIMITS"));
             }
         }
-        if members > MAX_MEMBERS {
+        if members > MAX_TRUST_MEMBERS {
             return Err(Error::Invalid("MEMBER_RESOURCE_LIMITED"));
         }
         Ok(())

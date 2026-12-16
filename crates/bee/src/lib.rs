@@ -5,9 +5,11 @@ pub use bee_core::{CapacityError, Error, NetworkId, NodeId, UncertainOperation};
 #[cfg(any(target_os = "linux", windows))]
 mod client;
 #[cfg(any(target_os = "linux", windows))]
+pub use bee_node::management_rpc::Collection;
+#[cfg(any(target_os = "linux", windows))]
 pub use bee_node::{NodeStatus, ResourceUsage};
 #[cfg(any(target_os = "linux", windows))]
-pub use client::{Client, ClientError};
+pub use client::{Client, ClientError, Listing};
 
 #[cfg(any(target_os = "linux", windows))]
 pub mod member;

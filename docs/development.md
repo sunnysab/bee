@@ -32,7 +32,7 @@ fn status(socket: &std::path::Path) -> Result<bee::NodeStatus, bee::ClientError>
 
 票据入网可用 `bee::network::profile::create` 生成可信配置，再通过 `bee::member::Profile::load` 加载。设备端用 `initialize` 创建身份，并通过 `join_with_ticket` 安装成员配置。需要生成发现材料时为 `bee` 启用 `connectivity`，接入私有 DHT 时启用 `connectivity-dht`。
 
-管理操作使用 `Client::with_admin` 读取身份。按[管理协议](management-api.md)调用 `call` 查询或用 `write` 提交带幂等键的请求。遇到 `ClientError::WriteUnknown` 时保留方法、幂等键和原参数，先查询写入结果，避免重复提交。
+管理操作使用 `Client::with_admin` 读取身份。按[管理协议](management-api.md)调用 `call` 查询或用 `write` 提交带幂等键的请求。使用 `client.list(bee::Collection::AclRules)` 一次读取同一视图的所有 ACL 记录，返回的 `Listing` 包含 `items` 和 `view`。分页中途视图变化或游标过期时，从第一页重新读取。遇到 `ClientError::WriteUnknown` 时保留方法、幂等键和原参数，先查询写入结果，避免重复提交。
 
 ## 构建与检查
 

@@ -3109,7 +3109,7 @@ impl Dispatcher {
         binding.update(digest(&view));
         let PageParams { cursor, limit } = typed(params)?;
         let limit = usize::from(limit.unwrap_or(50));
-        if !(1..=100).contains(&limit) {
+        if !(1..=PAGE_LIMIT).contains(&limit) {
             return Err(BAD);
         }
         let items = if local {
@@ -3168,7 +3168,7 @@ impl Dispatcher {
                     let mut items = Vec::new();
                     let mut from = 0;
                     while from < text.len() {
-                        let mut to = (from + 16_384).min(text.len());
+                        let mut to = (from + EXPORT_CHUNK_BYTES).min(text.len());
                         while !text.is_char_boundary(to) { to -= 1; }
                         items.push(json!({"toml":&text[from..to]}));
                         from = to;
