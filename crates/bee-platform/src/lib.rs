@@ -3,6 +3,8 @@
 pub mod fs;
 #[cfg(windows)]
 pub mod pipe;
+#[cfg(any(unix, windows))]
+pub mod socket;
 #[cfg(windows)]
 pub mod tun;
 #[cfg(target_os = "linux")]

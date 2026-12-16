@@ -369,6 +369,7 @@ version = "0.1.0"
 dependencies = [
  "bee-core",
  "libc",
+ "netlink-sys",
  "tokio",
  "windows",
 ]

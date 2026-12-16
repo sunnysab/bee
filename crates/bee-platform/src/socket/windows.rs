@@ -105,7 +105,7 @@ where
     }
 }
 impl<T: Socket> Io<T> {
-    pub(crate) fn new(inner: T) -> Self {
+    pub fn new(inner: T) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let generation = NEXT.fetch_add(1, Ordering::Relaxed);
         assert!(generation != u64::MAX, "descriptor generation exhausted");
@@ -116,13 +116,13 @@ impl<T: Socket> Io<T> {
             registration: None,
         }
     }
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation
     }
-    pub(crate) fn lifetime(&self) -> std::sync::Weak<()> {
+    pub fn lifetime(&self) -> std::sync::Weak<()> {
         Arc::downgrade(&self.lifetime)
     }
-    pub(crate) fn weak_socket(&self) -> std::sync::Weak<T> {
+    pub fn weak_socket(&self) -> std::sync::Weak<T> {
         Arc::downgrade(&self.inner)
     }
 
@@ -216,13 +216,13 @@ impl<T: Socket> Io<T> {
         changed.notify_one();
         Poll::Pending
     }
-    pub(crate) fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    pub fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.poll(cx, true)
     }
-    pub(crate) fn poll_write_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    pub fn poll_write_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.poll(cx, false)
     }
-    pub(crate) fn try_io<R>(
+    pub fn try_io<R>(
         &self,
         interest: Interest,
         operation: impl FnOnce(&T) -> io::Result<R>,
@@ -249,7 +249,7 @@ impl<T: Socket> Io<T> {
         }
         result
     }
-    pub(crate) fn try_core<R>(
+    pub fn try_core<R>(
         &self,
         interest: Interest,
         operation: impl FnOnce(&T) -> bee_core::Result<R>,
