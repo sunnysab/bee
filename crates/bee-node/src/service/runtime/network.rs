@@ -112,7 +112,7 @@ fn replace_socket(
     native::bind_mesh_device(&socket, &link.name, link.index)?;
     native::configure_mesh_buffers(&socket);
     let socket = Io::new(socket);
-    let ready = native::configure_mesh_pmtu(&socket)
+    let ready = bee_platform::udp::configure_pmtu(&socket)
         .is_ok()
         .then_some(socket.generation());
     node.replace_direct_socket(index, socket)?;
@@ -218,7 +218,7 @@ fn advance_neighbor_retries(node: &mut Node, reachable: &BTreeSet<(u32, IpAddr)>
             continue;
         };
         if socket.generation() == generation
-            && let Some(index) = native::bound_udp_interface(socket)
+            && let Some(index) = bee_platform::udp::bound_interface(socket)
             && reachable.contains(&(index, retry.packet.address.ip()))
         {
             // 给刚完成地址解析、由内核排队送出的上一包留出首轮应答时间。

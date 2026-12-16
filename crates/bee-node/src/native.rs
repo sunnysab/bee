@@ -328,27 +328,6 @@ fn set_device(fd: RawFd, name: &CString, index: u32) -> Result<()> {
     check_device(fd, name, index)
 }
 
-/// 返回内核记录的 socket 绑定设备索引；未绑定或不可读取时不推断设备。
-pub(crate) fn bound_udp_interface(socket: &UdpSocket) -> Option<u32> {
-    let mut index: libc::c_int = 0;
-    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: index and length are writable buffers of the required size.
-    if unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_BINDTOIFINDEX,
-            std::ptr::from_mut(&mut index).cast(),
-            &mut length,
-        )
-    } < 0
-        || length as usize != size_of::<libc::c_int>()
-    {
-        return None;
-    }
-    u32::try_from(index).ok().filter(|index| *index != 0)
-}
-
 fn direct_interface_index(
     local: std::net::IpAddr,
     addresses: &[bee_interface::AddressInfo],
@@ -750,60 +729,15 @@ pub(crate) fn send_batch(
     Ok(n as usize)
 }
 
-/// Enable error attribution on the actual unconnected Mesh socket. PROBE keeps DF set but
-/// leaves acceptance of ICMP PMTU changes to Mesh instead of the kernel route cache.
-pub(crate) fn configure_mesh_pmtu(socket: &UdpSocket) -> io::Result<()> {
-    let ipv6 = socket.local_addr()?.is_ipv6();
-    // IPv6 sockets can also use the kernel's IPv4 route for IPv4-mapped peers.
-    let mut options = [(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_RECVERR)]
-        .into_iter()
-        .chain(ipv6.then_some((
-            libc::IPPROTO_IPV6,
-            libc::IPV6_MTU_DISCOVER,
-            libc::IPV6_RECVERR,
-        )))
-        .flat_map(|(level, discover, errors)| {
-            [
-                (level, discover, libc::IP_PMTUDISC_PROBE),
-                (level, errors, 1),
-            ]
-        });
-    options.try_for_each(|(level, option, value)| set_udp_option(socket, level, option, value))
-}
-
 // Linux 将请求值加倍计入内核开销，并按系统上限截断。调优失败时沿用系统默认值。
 pub(crate) fn configure_mesh_buffers(socket: &UdpSocket) {
-    for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
-        let _ = set_udp_option(socket, libc::SOL_SOCKET, option, 2 * 1024 * 1024);
-    }
+    let _ = bee_platform::udp::set_receive_buffer(socket, 2 * 1024 * 1024);
+    let _ = bee_platform::udp::set_send_buffer(socket, 2 * 1024 * 1024);
 }
 
 pub(crate) fn configure_gateway_receive_buffer(socket: &UdpSocket) {
     // 网关在同一 socket 接收成员流量和跨网分片。只提高接收上限，不改变宿主 sysctl。
-    let _ = set_udp_option(socket, libc::SOL_SOCKET, libc::SO_RCVBUF, 16 * 1024 * 1024);
-}
-
-fn set_udp_option(
-    socket: &UdpSocket,
-    level: libc::c_int,
-    option: libc::c_int,
-    value: libc::c_int,
-) -> io::Result<()> {
-    // SAFETY: the owned descriptor is live and value is one c_int of the exact option size.
-    if unsafe {
-        libc::setsockopt(
-            socket.as_raw_fd(),
-            level,
-            option,
-            std::ptr::from_ref(&value).cast(),
-            size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    } < 0
-    {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    let _ = bee_platform::udp::set_receive_buffer(socket, 16 * 1024 * 1024);
 }
 
 // The cleartext DATA header is not proof: require another 128 bits from the AEAD ciphertext/tag.
@@ -1320,7 +1254,7 @@ mod tests {
         // Both connections live in this one namespace, so the namespace cookie cannot tell them
         // apart and must never stand in for the socket cookie.
         let observer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        set_udp_option(&observer, libc::SOL_SOCKET, libc::SO_RCVBUF, 4096).unwrap();
+        bee_platform::udp::set_receive_buffer(&observer, 4096).unwrap();
         let empty = udp_receive(&observer).unwrap();
         assert_eq!(empty.memory_bytes, 0);
         assert!(empty.buffer_bytes > 0);

@@ -58,7 +58,7 @@ impl Platform for Linux {
     }
 
     fn prepare_socket(&self, socket: &UdpSocket) -> Result<()> {
-        Ok(crate::native::configure_mesh_pmtu(socket)?)
+        Ok(bee_platform::udp::configure_pmtu(socket)?)
     }
 
     fn capabilities(&self) -> Capabilities {

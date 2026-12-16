@@ -478,7 +478,7 @@ impl Node {
             #[cfg(target_os = "linux")]
             let pmtu_ready = {
                 native::configure_mesh_buffers(&socket);
-                let configured = native::configure_mesh_pmtu(&socket).is_ok();
+                let configured = bee_platform::udp::configure_pmtu(&socket).is_ok();
                 // 无法确定 DirectPolicy 的出口时只停用主动测量，继续使用原 UDP socket。
                 configured
                     && match &permit {
@@ -726,7 +726,7 @@ impl Node {
             .zip(&mut self.transports.pmtu_socket_ready)
         {
             if tun_index == 0
-                || native::bound_udp_interface(socket).is_none_or(|index| index == tun_index)
+                || bee_platform::udp::bound_interface(socket).is_none_or(|index| index == tun_index)
             {
                 *ready = None;
             }
@@ -991,7 +991,7 @@ mod node_flow_tests {
             let mut trust = Trust::new(bee_core::identity::network_id(&identity.public()));
             trust.add(identity.public(), true, true);
             let mut node = Node::bind(identity, trust, &["127.0.0.1:0".parse().unwrap()]).unwrap();
-            let index = native::bound_udp_interface(&node.transports.sockets[0]).unwrap();
+            let index = bee_platform::udp::bound_interface(&node.transports.sockets[0]).unwrap();
             assert!(node.transports.pmtu_platform_ready(0));
             let tun_index = if mode == 1 { index + 1 } else { index };
             if mode == 2 {
@@ -1001,7 +1001,7 @@ mod node_flow_tests {
                 node.transports.pmtu_socket_ready[0] =
                     Some(node.transports.sockets[0].generation());
                 assert_eq!(
-                    native::bound_udp_interface(&node.transports.sockets[0]),
+                    bee_platform::udp::bound_interface(&node.transports.sockets[0]),
                     None
                 );
             }

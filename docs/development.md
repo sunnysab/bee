@@ -5,7 +5,7 @@
 | [bee-wire](../crates/bee-wire) | DATA、CONTROL 分流、编解码与格式校验 |
 | [bee-core](../crates/bee-core) | 身份、握手、会话、逐跳认证、标签转发、治理和 IPAM 状态 |
 | [bee-path](../crates/bee-path) | 路径安装、租约与选择，不直接操作 socket |
-| [bee-platform](../crates/bee-platform) | 设备接入、路由版本与设备代次、Windows Wintun 与 IP Helper、原子文件操作 |
+| [bee-platform](../crates/bee-platform) | 设备接入、路由版本与设备代次、Windows Wintun、IP Helper 和命名管道、Linux UDP 选项、原子文件操作 |
 | [bee-node](../crates/bee-node) | Packet Owner、Tokio 执行域、传输、连通性与 Linux TUN |
 | [bee-provision](../crates/bee-provision) | 离线建网、签发、成员包验证与安装 |
 | [bee-cli](../crates/bee-cli) | 命令行、部署入口和构建版本信息 |

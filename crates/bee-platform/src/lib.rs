@@ -5,6 +5,8 @@ pub mod fs;
 pub mod pipe;
 #[cfg(windows)]
 pub mod tun;
+#[cfg(target_os = "linux")]
+pub mod udp;
 
 #[cfg(unix)]
 use bee_core::Result;

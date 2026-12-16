@@ -1547,7 +1547,7 @@ fn replace_udp_slot_with_same_tuple(node: &mut Node) -> (u64, u64) {
     drop(old);
     let replacement = UdpSocket::bind(address).unwrap();
     replacement.set_nonblocking(true).unwrap();
-    native::configure_mesh_pmtu(&replacement).unwrap();
+    bee_platform::udp::configure_pmtu(&replacement).unwrap();
     assert!(native::bind_direct_pmtu_device(&replacement));
     node.transports.sockets[0] = replacement.into();
     let generation = node.transports.sockets[0].generation();
