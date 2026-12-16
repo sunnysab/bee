@@ -376,7 +376,9 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
         }
         if history.len() > MAX_COMMITS {
-            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
+            return Err(Error::Capacity(crate::CapacityError::Governance(
+                CapacityKind::Material,
+            )));
         }
         if history.len() < self.head.0 as usize {
             return Err(Error::Invalid("MANAGEMENT_STALE_SNAPSHOT"));
@@ -602,8 +604,9 @@ impl State {
             // The diagnostic names the seal that overflowed so `node.status` can explain it
             // after the fact; it costs one bounded row and never blocks the latch.
             self.terminate(Termination::Capacity(kind));
-            self.diagnose("MANAGEMENT_CAPACITY", *commit_id.as_bytes());
-            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
+            let error = crate::CapacityError::Governance(kind);
+            self.diagnose(error.code(), *commit_id.as_bytes());
+            return Err(error.into());
         }
         let bytes = 2 + super::codec::commit_len(&commit.op, action);
         Ok(self.apply(
@@ -1291,21 +1294,14 @@ impl State {
         Ok(())
     }
 
-    /// Bounded tables are checked before any insertion; no index may exceed its limit.
-    /// The log itself is bounded by the encoded image size, not by an op count: the decode
-    /// ceilings are sized so they cannot fire before this gate does.
+    /// 提案和封签提交使用同一套容量判定，只有收到合法封签后的拒绝会冻结状态。
     fn capacity(&self, op: &Op, action_len: usize) -> Result<()> {
-        if !self.admits(op.principal(), op.claims.parents.len(), action_len)
-            || self.table_refusal(&op.action).is_some()
-        {
-            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
+        if let Some(kind) = self.capacity_refusal(op, action_len) {
+            return Err(crate::CapacityError::Governance(kind).into());
         }
         Ok(())
     }
 
-    /// The same refusal as [`Self::capacity`], with the exhausted budget or table named for
-    /// the latch. Structural rejects are not capacity and return `None`; `accept` verifies
-    /// the seal before this gate, so they cannot reach here.
     fn capacity_refusal(&self, op: &Op, action_len: usize) -> Option<CapacityKind> {
         self.exhausted(op.principal(), op.claims.parents.len(), action_len)
             .or_else(|| self.table_refusal(&op.action))
@@ -1319,7 +1315,7 @@ impl State {
                 self.members
                     .get(&member.node)
                     .is_some_and(|entry| entry.removed.is_none()),
-                "members",
+                CapacityTable::Members,
             ),
             Action::PutPacketAclRule(rule) => (
                 self.packet_filters.len(),
@@ -1327,7 +1323,7 @@ impl State {
                 self.packet_rules
                     .get(&rule.rule)
                     .is_some_and(|entry| entry.deleted.is_none()),
-                "packet_rules",
+                CapacityTable::PacketRules,
             ),
             Action::ReserveAddress(claim) => {
                 if claim.kind != AddressClaimKind::Static {
@@ -1344,7 +1340,7 @@ impl State {
                     })
                     .count();
                 return (existing >= crate::ipam::MAX_STATIC_RESERVATIONS_PER_REALM)
-                    .then_some(CapacityKind::Table("claims"));
+                    .then_some(CapacityKind::Table(CapacityTable::Claims));
             }
             Action::PutFirewallRule(put) => {
                 let rules = self.firewall_by_context.get(&put.rule.context)?;
@@ -1352,7 +1348,7 @@ impl State {
                     rules.len(),
                     MAX_FIREWALL_RULES_PER_CONTEXT,
                     rules.contains(&put.rule.rule),
-                    "firewall_rules",
+                    CapacityTable::FirewallRules,
                 )
             }
             Action::GrantCapability(_)

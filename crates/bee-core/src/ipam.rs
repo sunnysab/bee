@@ -981,7 +981,7 @@ impl State {
             }
         }
         if replaced.len() > MAX_LEASES || nodes.len() > MAX_ACTIVE_GUEST {
-            return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
+            return Err(Error::Capacity(crate::CapacityError::GuestLeases));
         }
         if replaced != self.leases {
             self.revision = self.revision.wrapping_add(1);
@@ -1073,12 +1073,12 @@ impl State {
         }
         let floors = self.floors.len() + usize::from(floor.is_none());
         if store_size(floors, self.claims.len() + 1) > MAX_STORE {
-            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
+            return Err(Error::Capacity(crate::CapacityError::AddressState));
         }
         if !self.live_owner(claim.node, claim.kind)
             && self.live_owner_count(claim.kind) >= limit_of(claim.kind)
         {
-            return Err(Error::Invalid("MANAGEMENT_ACTIVE_CAPACITY"));
+            return Err(Error::Capacity(crate::CapacityError::AddressOwners));
         }
         // A successor supersedes earlier pending claims. Only an unchanged ACTIVE
         // predecessor can keep serving until the new generation is ACTIVE.
@@ -1424,7 +1424,7 @@ impl State {
         records.sort_by_key(|slot| slot.id);
         let size = store_size(self.floors.len(), records.len());
         if size > MAX_STORE {
-            return Err(Error::Invalid("MANAGEMENT_STORE_CAPACITY"));
+            return Err(Error::Capacity(crate::CapacityError::AddressStore));
         }
         let mut out = Vec::with_capacity(size);
         out.extend_from_slice(&STORE_MAGIC);
@@ -1452,7 +1452,7 @@ impl State {
             out.extend_from_slice(&slot.deadline.to_be_bytes());
         }
         if out.len() != size {
-            return Err(Error::Invalid("MANAGEMENT_STORE_CAPACITY"));
+            return Err(Error::Capacity(crate::CapacityError::AddressStore));
         }
         Ok(out)
     }
@@ -1492,7 +1492,7 @@ impl State {
         let mut at = 76;
         let floors = usize::from(u16::from_be_bytes(fixed(take(bytes, &mut at, 2)?)));
         if store_size(floors, 0) > MAX_STORE {
-            return Err(Error::Invalid("MANAGEMENT_STORE_CAPACITY"));
+            return Err(Error::Capacity(crate::CapacityError::AddressStore));
         }
         for _ in 0..floors {
             let key = Key {
@@ -1533,7 +1533,7 @@ impl State {
         }
         let records = usize::from(u16::from_be_bytes(fixed(take(bytes, &mut at, 2)?)));
         if store_size(floors, records) > MAX_STORE {
-            return Err(Error::Invalid("MANAGEMENT_STORE_CAPACITY"));
+            return Err(Error::Capacity(crate::CapacityError::AddressStore));
         }
         let mut restored = Vec::with_capacity(records);
         for _ in 0..records {
@@ -1753,7 +1753,7 @@ impl State {
                 continue;
             }
             if store_size(self.floors.len(), self.claims.len() + 1) > MAX_STORE {
-                return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
+                return Err(Error::Capacity(crate::CapacityError::AddressState));
             }
             self.claims.insert(
                 id,

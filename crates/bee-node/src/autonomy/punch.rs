@@ -1806,13 +1806,11 @@ impl Node {
             }
             let error = match &result {
                 Ok(()) => None,
-                Err(Error::OutcomeUnknown { operation, .. }) => Some(operation.code()),
-                Err(Error::Identifier(error)) => Some(error.code()),
-                Err(Error::Invalid(reason)) => Some(*reason),
                 Err(Error::Wire(_)) => Some("wire"),
                 Err(Error::Control(_)) => Some("control"),
                 Err(Error::Noise(_)) => Some("noise"),
                 Err(Error::Io(_)) => Some("io"),
+                Err(error) => Some(error.code()),
             };
             events.push_back(DirectProbeEvent {
                 peer,

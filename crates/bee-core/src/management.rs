@@ -490,8 +490,27 @@ pub enum CapacityKind {
     Material,
     /// The encoded image budget.
     Image,
-    /// A bounded table, named for operators (`members`, `pools`, `path_policies`, ...).
-    Table(&'static str),
+    /// 需要单独限制当前生效规模的表。
+    Table(CapacityTable),
     /// Restored from disk; the short diagnostic cannot recover the finer cause.
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapacityTable {
+    Members,
+    PacketRules,
+    Claims,
+    FirewallRules,
+}
+
+impl CapacityTable {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Members => "members",
+            Self::PacketRules => "packet_rules",
+            Self::Claims => "claims",
+            Self::FirewallRules => "firewall_rules",
+        }
+    }
 }

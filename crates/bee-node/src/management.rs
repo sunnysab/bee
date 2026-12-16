@@ -1285,7 +1285,7 @@ impl Plane {
                         // `prepare` is pure: a full budget refuses the proposal without
                         // recording why. The op is already off the queue, so latch through
                         // `accept` — the one place that owns the diagnostic and reason.
-                        Err(Error::Invalid("MANAGEMENT_CAPACITY")) => {
+                        Err(Error::Capacity(bee_core::CapacityError::Governance(_))) => {
                             let (sequence, previous) = self.state.head();
                             let commit = Commit::signed(root, op, sequence + 1, previous, wall)?;
                             self.settle(commit)?;
@@ -1505,7 +1505,7 @@ impl Node {
         if plane.guest_requests.len() >= ipam::MAX_LEASES
             && !plane.guest_requests.contains(&lease.proof())
         {
-            return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
+            return Err(Error::Capacity(bee_core::CapacityError::GuestLeases));
         }
         let owners: std::collections::BTreeSet<_> = plane
             .guest_leases
@@ -1514,7 +1514,7 @@ impl Node {
             .map(ipam::GuestLease::node)
             .collect();
         if owners.len() >= ipam::MAX_ACTIVE_GUEST && !owners.contains(&lease.node()) {
-            return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
+            return Err(Error::Capacity(bee_core::CapacityError::GuestLeases));
         }
         if !plane
             .guest_leases
@@ -1522,7 +1522,7 @@ impl Node {
             .any(|known| known.proof() == lease.proof())
         {
             if plane.guest_leases.len() >= ipam::MAX_LEASES {
-                return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
+                return Err(Error::Capacity(bee_core::CapacityError::GuestLeases));
             }
             plane.guest_leases.push(lease);
         }

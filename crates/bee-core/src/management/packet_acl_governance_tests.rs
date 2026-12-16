@@ -305,7 +305,9 @@ fn packet_rule_capacity_reuses_deleted_slots_and_keeps_history() {
             claims(next, OpId::NONE, vec![]),
             Action::PutPacketAclRule(extra.clone())
         ),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+        Err(Error::Capacity(crate::CapacityError::Governance(
+            CapacityKind::Table(CapacityTable::PacketRules)
+        )))
     ));
     apply(
         &mut state,

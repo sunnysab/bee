@@ -1419,14 +1419,21 @@ fn local_root_capacity_refusal_persists_the_latch() {
     plane.proposals.push_back(overflow);
     let error = plane.tick(&[], WALL, 3000).unwrap_err();
     assert!(
-        matches!(error, Error::Invalid("MANAGEMENT_CAPACITY")),
+        matches!(
+            error,
+            Error::Capacity(bee_core::CapacityError::Governance(CapacityKind::Table(
+                bee_core::management::CapacityTable::Members
+            )))
+        ),
         "{error:?}"
     );
     drain_persist(&mut plane);
     assert!(plane.state.is_unavailable());
     assert_eq!(
         plane.state.termination(),
-        Some(Termination::Capacity(CapacityKind::Table("members")))
+        Some(Termination::Capacity(CapacityKind::Table(
+            bee_core::management::CapacityTable::Members
+        )))
     );
     drop(plane);
     let reopened = store::Store::open(&path, [7; 6], lab.nodes[0].id(), public, 1, false).unwrap();

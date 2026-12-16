@@ -5,7 +5,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 
 const MAX_MATERIAL: usize = MAX_SNAPSHOT - 128;
 const MAX_IMAGE: usize = 8 * 1024 * 1024 - 44;
-/// The two write budgets as reported by [`State::usage`]; the gate in [`State::admits`] and
+/// The two write budgets as reported by [`State::usage`]; the gate in [`State::exhausted`] and
 /// the reported limit must be the same numbers or a client would draw a false meter.
 pub(super) const MATERIAL_BUDGET: usize = MAX_MATERIAL;
 pub(super) const IMAGE_BUDGET: usize = MAX_IMAGE;
@@ -47,7 +47,7 @@ fn ensure(condition: bool) -> Result<()> {
 fn count(out: &mut Vec<u8>, value: usize) -> Result<()> {
     out.extend(
         u16::try_from(value)
-            .map_err(|_| Error::Invalid("MANAGEMENT_CAPACITY"))?
+            .map_err(|_| Error::Capacity(crate::CapacityError::Governance(CapacityKind::Unknown)))?
             .to_be_bytes(),
     );
     Ok(())
@@ -71,14 +71,18 @@ impl<'a> Reader<'a> {
     fn count(&mut self, max: usize) -> Result<usize> {
         let n = usize::from(u16::from_be_bytes(self.array()?));
         if n > max {
-            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
+            return Err(Error::Capacity(crate::CapacityError::Governance(
+                CapacityKind::Unknown,
+            )));
         }
         Ok(n)
     }
     fn blob(&mut self, max: usize) -> Result<&'a [u8]> {
         let n = u32::from_be_bytes(self.array()?) as usize;
         if n > max {
-            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
+            return Err(Error::Capacity(crate::CapacityError::Governance(
+                CapacityKind::Unknown,
+            )));
         }
         self.take(n)
     }
@@ -401,16 +405,7 @@ impl State {
         self.history_size() + self.fact_bytes
     }
 
-    /// 镜像按含父操作的封签长度计费。材料按检查点的实际内容加后续操作逐行估算。
-    pub(super) fn admits(&self, author: PrincipalId, parents: usize, action_len: usize) -> bool {
-        if !matches!(action_len, 1..=MAX_ACTION) || parents > MAX_PARENTS {
-            return false;
-        }
-        self.exhausted(author, parents, action_len).is_none()
-    }
-
-    /// Which encoded budget refuses a structurally valid record. Image is checked first,
-    /// mirroring the order [`Self::admits`] has always used.
+    /// 先检查镜像，再检查材料。调用前已验证操作和父项长度。
     pub(super) fn exhausted(
         &self,
         author: PrincipalId,
@@ -479,7 +474,9 @@ impl State {
             out.extend(diagnostic.subject);
         }
         if out.len() > MAX_IMAGE {
-            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
+            return Err(Error::Capacity(crate::CapacityError::Governance(
+                CapacityKind::Image,
+            )));
         }
         Ok(out)
     }
@@ -736,7 +733,9 @@ impl State {
             out.extend(bytes);
         }
         if out.len() > MAX_MATERIAL {
-            return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
+            return Err(Error::Capacity(crate::CapacityError::Governance(
+                CapacityKind::Material,
+            )));
         }
         Ok(out)
     }
@@ -769,7 +768,9 @@ impl State {
             let length = r.count(MAX_COMMITS)?;
             author_entries += length;
             if author_entries > MAX_COMMITS {
-                return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
+                return Err(Error::Capacity(crate::CapacityError::Governance(
+                    CapacityKind::Material,
+                )));
             }
             for _ in 0..length {
                 let seq = r.u64()?;

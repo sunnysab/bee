@@ -50,7 +50,7 @@ impl Plane {
                 if let Ok(lease) = self.address_lease(row.record.id()?, index, members, wall, now) {
                     leases.insert(lease.proof(), lease);
                     if leases.len() > 128 {
-                        return Err(Error::Invalid("MANAGEMENT_GUEST_CAPACITY"));
+                        return Err(Error::Capacity(bee_core::CapacityError::GuestLeases));
                     }
                 }
             }

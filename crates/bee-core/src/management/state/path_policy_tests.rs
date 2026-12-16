@@ -254,14 +254,23 @@ fn path_policy_tombstones_preserve_versions_and_writes_obey_material_budget() {
     let overflow = proposal(&state, &root(), OpId::NONE, put(current));
     assert!(matches!(
         state.check_unsigned_authorization(&overflow, NOW),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+        Err(Error::Capacity(crate::CapacityError::Governance(
+            CapacityKind::Material
+        )))
     ));
-    rejected(&state, put(current), "MANAGEMENT_CAPACITY");
+    assert!(matches!(
+        state.prepare(overflow.clone(), &root(), NOW),
+        Err(Error::Capacity(crate::CapacityError::Governance(
+            CapacityKind::Material
+        )))
+    ));
     let (seq, id) = state.head();
     let commit = Commit::signed(&root(), overflow, seq + 1, id, NOW).unwrap();
     assert!(matches!(
         state.accept(commit),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+        Err(Error::Capacity(crate::CapacityError::Governance(
+            CapacityKind::Material
+        )))
     ));
     assert!(state.is_unavailable());
     assert_eq!(

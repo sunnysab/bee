@@ -343,7 +343,7 @@ fn size_gate_never_underestimates_the_encoded_image() {
         let author = op.principal();
         let commit = state.prepare(op, &root(), at).unwrap();
         assert!(
-            state.admits(author, 0, action_len),
+            state.exhausted(author, 0, action_len).is_none(),
             "the gate admitted the op"
         );
         state.accept(commit).unwrap();
@@ -373,7 +373,10 @@ fn size_gate_admits_exactly_what_fits_and_then_fails_closed() {
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         preload(&mut state, mid, action_len);
-        if state.admits(super::PrincipalId([9; 32]), 0, action_len) {
+        if state
+            .exhausted(super::PrincipalId([9; 32]), 0, action_len)
+            .is_none()
+        {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -382,12 +385,16 @@ fn size_gate_admits_exactly_what_fits_and_then_fails_closed() {
     let fits = lo;
     preload(&mut state, fits, action_len);
     assert!(
-        state.admits(super::PrincipalId([9; 32]), 0, action_len),
+        state
+            .exhausted(super::PrincipalId([9; 32]), 0, action_len)
+            .is_none(),
         "the recovering row is admitted"
     );
     preload(&mut state, fits + 1, action_len);
     assert!(
-        !state.admits(super::PrincipalId([9; 32]), 0, action_len),
+        state
+            .exhausted(super::PrincipalId([9; 32]), 0, action_len)
+            .is_some(),
         "one more row is refused"
     );
     eprintln!("size gate admits {fits} rows of a {action_len}-byte action");
@@ -399,7 +406,9 @@ fn size_gate_admits_exactly_what_fits_and_then_fails_closed() {
     let commit = Commit::signed(&root(), op, head.0 + 1, head.1, NOW).unwrap();
     assert!(matches!(
         state.accept(commit),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+        Err(Error::Capacity(crate::CapacityError::Governance(
+            CapacityKind::Image
+        )))
     ));
     assert!(
         state.is_unavailable(),
@@ -651,11 +660,15 @@ fn size_gate_counts_every_parent_of_a_sealed_commit() {
     let plain = 2 + COMMIT_FIXED + action_len + DIAGNOSTIC_ROW;
     state.commit_bytes = MAX_IMAGE - state.image_size() - plain - 1;
     assert!(
-        state.admits(super::PrincipalId([9; 32]), 0, action_len),
+        state
+            .exhausted(super::PrincipalId([9; 32]), 0, action_len)
+            .is_none(),
         "without parents the commit still fits"
     );
     assert!(
-        !state.admits(super::PrincipalId([9; 32]), MAX_PARENTS, action_len),
+        state
+            .exhausted(super::PrincipalId([9; 32]), MAX_PARENTS, action_len)
+            .is_some(),
         "a full parent list overflows the image and must be refused"
     );
 }
@@ -672,7 +685,9 @@ fn a_latch_at_the_image_boundary_still_encodes_its_reason() {
     let plain = 2 + COMMIT_FIXED + action_len + DIAGNOSTIC_ROW;
     state.commit_bytes = MAX_IMAGE - state.image_size() - plain + 1;
     assert!(
-        !state.admits(super::PrincipalId([9; 32]), 0, action_len),
+        state
+            .exhausted(super::PrincipalId([9; 32]), 0, action_len)
+            .is_some(),
         "no further commit fits beside the reserve"
     );
     state.disable_fork([7; 32]);
@@ -728,11 +743,13 @@ fn restored_snapshot_accounts_the_facts_it_was_encoded_from() {
     assert_eq!(reloaded.commit_bytes, 0);
     // The gate must see the restored budget, not a revived one.
     assert!(
-        !reloaded.admits(
-            super::PrincipalId([9; 32]),
-            0,
-            MAX_MATERIAL - reloaded.material_size() + 1
-        ),
+        reloaded
+            .exhausted(
+                super::PrincipalId([9; 32]),
+                0,
+                MAX_MATERIAL - reloaded.material_size() + 1
+            )
+            .is_some(),
         "a restored node must refuse an op that exceeds its remaining material budget"
     );
 }
@@ -766,7 +783,9 @@ fn parent_bearing_op_at_the_boundary_fails_closed_in_accept() {
     state.commit_bytes += MAX_IMAGE - state.image_size() - plain - 1;
     assert!(matches!(
         state.prepare(op, &root(), at),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+        Err(Error::Capacity(crate::CapacityError::Governance(
+            CapacityKind::Image
+        )))
     ));
 }
 
@@ -806,7 +825,7 @@ fn usage_reports_the_counters_the_gate_decides_on() {
     let image_extra = 2 + COMMIT_FIXED + action_len;
     let fits = usage.material_used + material_extra <= usage.material_limit
         && usage.image_used + image_extra <= usage.image_limit;
-    assert_eq!(fits, state.admits(author, 0, action_len));
+    assert_eq!(fits, state.exhausted(author, 0, action_len).is_none());
 }
 
 /// A capacity refusal must leave a diagnostic and name its reason, and both must survive a
@@ -839,7 +858,9 @@ fn capacity_latch_leaves_a_reason_and_a_diagnostic_across_restart() {
     state.commit_bytes += MAX_IMAGE - state.image_size() - 2 - COMMIT_FIXED - action_len + 1;
     assert!(matches!(
         state.accept(commit),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+        Err(Error::Capacity(crate::CapacityError::Governance(
+            CapacityKind::Image
+        )))
     ));
     assert!(state.is_unavailable());
     assert_eq!(

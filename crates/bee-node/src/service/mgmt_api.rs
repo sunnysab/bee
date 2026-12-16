@@ -237,7 +237,6 @@ fn failure(id: Value, failure: Error) -> Value {
         Error::Invalid(reason @ ("PEERING_BAD_VIEW" | "PEERING_CLOCK_ROLLBACK")) => {
             return error(id, "MANAGEMENT_UNAVAILABLE", reason);
         }
-        Error::Invalid("MANAGEMENT_GUEST_CAPACITY") => "RESOURCE_EXHAUSTED",
         Error::Invalid("MANAGEMENT_GUEST_DUAL_STACK_REQUIRED") => "CONFLICT",
         Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT") => "PERMISSION_DENIED",
         Error::Invalid("SERVICE_NOT_ENABLED" | "SERVICE_REQUIRES_ENROLLMENT") => {
@@ -322,7 +321,6 @@ fn failure(id: Value, failure: Error) -> Value {
             "MANAGEMENT_BUSY" | "MANAGEMENT_COMMIT_BUSY" | "MANAGEMENT_PROPOSAL_QUEUE_FULL",
         ) => "RESOURCE_EXHAUSTED",
         // 治理写入的容量与版本类拒绝：界面据此区分「额度满」与「参数错」。
-        Error::Invalid("MANAGEMENT_CAPACITY") => "RESOURCE_EXHAUSTED",
         Error::Invalid(
             "MANAGEMENT_STALE_RULE_EXPECTED"
             | "MANAGEMENT_RULE_EXPECTED_NOT_PARENT"
@@ -350,6 +348,7 @@ fn failure(id: Value, failure: Error) -> Value {
             ..
         } => "REJOIN_PUBLISH_UNCERTAIN",
         Error::OutcomeUnknown { .. } => "RESULT_UNKNOWN",
+        Error::Capacity(reason) => return error(id, "RESOURCE_EXHAUSTED", reason.code()),
         Error::Identifier(reason) => return error(id, "INVALID_ARGUMENT", reason.code()),
         Error::Invalid(_) => "INVALID_ARGUMENT",
         _ => "INTERNAL",
@@ -2739,8 +2738,9 @@ impl Dispatcher {
                 })();
                 if let Err(error) = &submitted {
                     let reason = match error {
-                        Error::Identifier(reason) => reason.code(),
-                        Error::Invalid(code) => *code,
+                        Error::Capacity(_) | Error::Identifier(_) | Error::Invalid(_) => {
+                            error.code()
+                        }
                         _ => "GOVERNANCE_SUBMISSION_FAILED",
                     };
                     crate::management::log_governance_action(&action, "rejected", Some(reason));
@@ -3973,7 +3973,7 @@ pub(super) fn management_status(node: &Node) -> Value {
         )) => (Some("image"), None),
         Some(bee_core::management::Termination::Capacity(
             bee_core::management::CapacityKind::Table(table),
-        )) => (Some("table"), Some(table)),
+        )) => (Some("table"), Some(table.name())),
         _ => (None, None),
     };
     let capacity = usage.map_or(Value::Null, |usage| {
@@ -4177,7 +4177,12 @@ mod error_mapping_tests {
     #[test]
     fn governance_refusals_keep_their_meaning_in_the_top_level_code() {
         // 容量：界面唯一能区分「额度满」与「参数错」的信号。
-        let exhausted = failure(json!("t"), Error::Invalid("MANAGEMENT_CAPACITY"));
+        let exhausted = failure(
+            json!("t"),
+            Error::Capacity(bee_core::CapacityError::Governance(
+                bee_core::management::CapacityKind::Material,
+            )),
+        );
         assert_eq!(exhausted["error"]["code"], json!("RESOURCE_EXHAUSTED"));
         assert_eq!(exhausted["error"]["retryable"], json!(true), "容量可重试");
         // 版本/祖先冲突。

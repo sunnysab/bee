@@ -28,8 +28,7 @@ fn log_rejected(field: Option<&str>, reason: &str) {
 
 fn error_code(error: &Error) -> &'static str {
     match error {
-        Error::Identifier(reason) => reason.code(),
-        Error::Invalid(code) => code,
+        Error::Capacity(_) | Error::Identifier(_) | Error::Invalid(_) => error.code(),
         _ => "CONFIG_RELOAD_FAILED",
     }
 }

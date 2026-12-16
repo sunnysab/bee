@@ -343,14 +343,18 @@ fn regression_capacity_rejects_signing_and_fail_closes_valid_received_overflow()
     let op = Op::signed(&root(), claims(next, NOW, OpId::NONE, vec![]), member(next)).unwrap();
     assert!(matches!(
         state.prepare(op.clone(), &root(), NOW),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+        Err(Error::Capacity(crate::CapacityError::Governance(
+            CapacityKind::Table(CapacityTable::Members)
+        )))
     ));
     assert!(!state.is_unavailable());
     let head = state.head();
     let commit = Commit::signed(&root(), op, head.0 + 1, head.1, NOW).unwrap();
     assert!(matches!(
         state.accept(commit),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+        Err(Error::Capacity(crate::CapacityError::Governance(
+            CapacityKind::Table(CapacityTable::Members)
+        )))
     ));
     assert!(state.is_unavailable());
     assert_eq!(state.head(), head);

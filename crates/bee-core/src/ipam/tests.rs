@@ -822,7 +822,7 @@ fn confirmed_static_capacity_failure_withdraws_the_old_active_view() {
     );
     assert!(matches!(
         state.tick(&lab.gov, NOW, OBSERVE_MS + 1),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+        Err(Error::Capacity(crate::CapacityError::AddressState))
     ));
     assert!(state.active().is_empty());
     assert_eq!(state.floors.len(), floors);
@@ -833,7 +833,7 @@ fn confirmed_static_capacity_failure_withdraws_the_old_active_view() {
     let image = state.encode_store().unwrap();
     assert!(matches!(
         State::decode_store(&image, &lab.gov, host().id(), REALM, NOW, 0),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+        Err(Error::Capacity(crate::CapacityError::AddressState))
     ));
 }
 

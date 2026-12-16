@@ -40,6 +40,24 @@ impl From<bee::ClientError> for CliError {
 }
 impl From<bee_core::Error> for CliError {
     fn from(value: bee_core::Error) -> Self {
+        if let bee_core::Error::Capacity(reason) = value {
+            use bee::CapacityError::*;
+            let hint = match reason {
+                Governance(bee::CapacityKind::Table(table)) => {
+                    format!("治理表 {} 已满，请核对当前配置。", table.name())
+                }
+                Governance(_) => "治理存储空间不足，请查看节点状态中的容量和停写原因。".to_owned(),
+                NetworkConfig => {
+                    "网络配置超过容量，请核对成员、地址预留和报文规则数量。".to_owned()
+                }
+                AddressState | AddressStore => {
+                    "地址状态空间不足，请核对声明和保留的历史记录。".to_owned()
+                }
+                AddressOwners => "可用的地址持有人名额已满。".to_owned(),
+                GuestLeases => "访客租约已满，请核对现有租约和有效期。".to_owned(),
+            };
+            return Self(format!("{reason}  {hint}"), 1);
+        }
         if let bee_core::Error::Identifier(reason) = value {
             use bee_core::management::IdentifierError::*;
             let hint = match reason {

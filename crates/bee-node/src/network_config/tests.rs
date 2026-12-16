@@ -375,7 +375,7 @@ fn malformed_semantic_values_are_rejected() {
     }
     assert!(matches!(
         NetworkConfig::parse(too_many.as_bytes()),
-        Err(Error::Invalid("NETWORK_CONFIG_CAPACITY"))
+        Err(Error::Capacity(bee_core::CapacityError::NetworkConfig))
     ));
 }
 

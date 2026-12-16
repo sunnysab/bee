@@ -582,15 +582,7 @@ impl Node {
             return;
         }
         self.stats.dropped = self.stats.dropped.saturating_add(count);
-        let reason = match error {
-            Error::OutcomeUnknown { operation, .. } => operation.code(),
-            Error::Identifier(error) => error.code(),
-            Error::Invalid(reason) => reason,
-            Error::Wire(_) => "BAD_DATA",
-            Error::Control(_) => "BAD_CONTROL_PAYLOAD",
-            Error::Noise(_) => "NOISE_INVALID",
-            Error::Io(_) => "IO_ERROR",
-        };
+        let reason = error.code();
         self.telemetry.record_drop_count(reason, count);
         self.stats.last_drop = Some(reason);
         let total = self.stats.drop_reasons.entry(reason).or_default();

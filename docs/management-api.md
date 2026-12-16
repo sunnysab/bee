@@ -138,7 +138,7 @@ Rust 客户端的 `Client::status()` 返回 `NodeStatus`。其中的 `resources`
   - `capacity`：一条合法且已授权、已封签的记录不再放得下编码预算或某张有界表（成员、报文 ACL、地址声明、跨网防火墙等共用这一个原因）。**不可回滚**，重启无效，唯一恢复路径是换 epoch。
   - `fork`：根签名的记录或检查点与已提交历史冲突。
   - `corrupt`：配置了治理面但状态文件无法打开或解码（启动即失败，不会降级运行）。`disabled`：未配置治理面，或宿主撤下了写入者。
-- `capacity`：四个数与写入闸门 `State::admits` 同源，前端自己算消耗条，不依赖后端推导的 op 上限。`material_used` 是闸门用的估算值（从最近一次压缩起，每条操作预留一行，覆盖已有记录时可能高估）；`image_used` 精确。`ops` 是已提交 op 数，`material_limit` / `image_limit` 是两个编码预算。
+- `capacity`：四个数与写入闸门 `State::exhausted` 同源，前端自己算消耗条，不依赖后端推导的 op 上限。`material_used` 是闸门用的估算值（从最近一次压缩起，每条操作预留一行，覆盖已有记录时可能高估）；`image_used` 精确。`ops` 是已提交 op 数，`material_limit` / `image_limit` 是两个编码预算。
 - `exhausted` / `table`：只在 `unavailable_reason` 为 `capacity` 时有值，说明是哪一项耗尽：`"material"`、`"image"`，或 `"table"` 加 `table` 里的表名（`members`、`packet_rules`、`claims`、`firewall_rules` 等）。`exhausted` 为 `null` 表示重启后无法还原具体原因——`GOVL` 只存了 `MANAGEMENT_CAPACITY` 一个短码；`table` 只在 `exhausted` 为 `"table"` 时非空。
 
 治理作者、委托授权与撤销、节点 ACL、地址池、访客策略、连接策略、路径策略与跨网批准共用治理编码预算。节点 ACL 按主体和资源查找，有效拒绝优先。
@@ -159,7 +159,7 @@ Rust 客户端的 `Client::status()` 返回 `NodeStatus`。其中的 `resources`
 
 | 短码 | 顶层码 |
 | --- | --- |
-| `MANAGEMENT_CAPACITY` | `RESOURCE_EXHAUSTED`（可重试；额度用尽） |
+| `MANAGEMENT_CAPACITY`、`MANAGEMENT_STORE_CAPACITY`、`MANAGEMENT_ACTIVE_CAPACITY`、`MANAGEMENT_GUEST_CAPACITY`、`NETWORK_CONFIG_CAPACITY` | `RESOURCE_EXHAUSTED`。先核对具体容量和治理状态，已停写时重试无效 |
 | `MANAGEMENT_STALE_RULE_EXPECTED`、`MANAGEMENT_RULE_EXPECTED_NOT_PARENT`、`MANAGEMENT_NOT_ANCESTOR`、`MANAGEMENT_AUTHOR_EQUIVOCATION`、`MANAGEMENT_ROOT_EQUIVOCATION`、`MANAGEMENT_MEMBER_REMOVED`、`MANAGEMENT_CAPABILITY_REVOKED` | `CONFLICT`（目标版本已变或已失效） |
 | `MANAGEMENT_SCOPE_ESCALATION`、`MANAGEMENT_MASK_ESCALATION`、`MANAGEMENT_TERM_ESCALATION`、`MANAGEMENT_PROOF_SUBJECT`、`MANAGEMENT_PROOF_DEPTH` | `PERMISSION_DENIED`（越权） |
 | `MANAGEMENT_UNKNOWN_MEMBER` | `NOT_FOUND` |

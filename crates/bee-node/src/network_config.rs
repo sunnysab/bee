@@ -145,7 +145,7 @@ impl NetworkConfig {
         }
         validate_packets(&self.packet_acl)?;
         if self.members.len() > MAX_MEMBERS || !reservations_fit(self.ip_reservations.values()) {
-            return Err(Error::Invalid("NETWORK_CONFIG_CAPACITY"));
+            return Err(Error::Capacity(bee_core::CapacityError::NetworkConfig));
         }
         check_entries(&self.members, |m| m.node, Action::AddMember)?;
         check_entries(&self.acl, |r| r.rule, Action::PutAclRule)?;
@@ -780,7 +780,7 @@ impl From<PacketFilterRule> for PacketAclSpec {
 
 fn validate_packets(specs: &[PacketAclSpec]) -> Result<()> {
     if specs.len() > MAX_PACKET_RULES {
-        return Err(Error::Invalid("NETWORK_CONFIG_CAPACITY"));
+        return Err(Error::Capacity(bee_core::CapacityError::NetworkConfig));
     }
     let mut ids = std::collections::BTreeSet::new();
     for spec in specs {
