@@ -1,6 +1,6 @@
 //! 通过 IP Helper 物化当前设备的成员地址和 on-link 主机路由。
 use super::{MTU, device::Device};
-use crate::platform::{AddressPlan, Applied};
+use crate::{AddressPlan, Applied};
 use bee_core::routing::CidrPrefix;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,7 +20,7 @@ pub(super) struct Routes {
     routes: BTreeSet<CidrPrefix>,
 }
 
-pub(super) fn host_prefix(ip: IpAddr) -> CidrPrefix {
+pub fn host_prefix(ip: IpAddr) -> CidrPrefix {
     CidrPrefix::new(ip, if ip.is_ipv4() { 32 } else { 128 }).expect("IP host prefix")
 }
 

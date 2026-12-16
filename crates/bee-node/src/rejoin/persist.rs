@@ -46,7 +46,7 @@ fn publish_noreplace(source: &Path, destination: &Path) -> Result<()> {
         .map_err(|_| Error::Invalid("REJOIN_TARGET_EXISTS"))?;
     let destination = CString::new(destination.as_os_str().as_bytes())
         .map_err(|_| Error::Invalid("REJOIN_TARGET_EXISTS"))?;
-    crate::fs::rename_noreplace(libc::AT_FDCWD, &source, libc::AT_FDCWD, &destination)?;
+    bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &source, libc::AT_FDCWD, &destination)?;
     Ok(())
 }
 

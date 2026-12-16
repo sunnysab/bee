@@ -3,11 +3,12 @@
 //! 配置的形状与校验在 [`super::config`]；这里只关心节点怎么活。
 
 use super::{config, view};
-use crate::{Limits, Node, journal::Journal, platform};
+use crate::{Limits, Node, journal::Journal};
 use bee_core::{
     EpochId, Error, NetworkId, NodeId, PathId, Result, identity::Trust, membership::Members,
     policy::DirectPolicy,
 };
+use bee_platform as platform;
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::fd::{AsRawFd, OwnedFd},

@@ -79,7 +79,7 @@ pub(crate) fn publish_new(path: &Path, bytes: &[u8], prefix: &str) -> Result<()>
         file.sync_all()?;
         let source = CString::new(temporary.as_os_str().as_bytes()).map_err(|_| bad())?;
         let target = CString::new(destination.as_os_str().as_bytes()).map_err(|_| bad())?;
-        bee_node::fs::rename_noreplace(libc::AT_FDCWD, &source, libc::AT_FDCWD, &target)?;
+        bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &source, libc::AT_FDCWD, &target)?;
         published = true;
         File::open(&parent)
             .and_then(|directory| directory.sync_all())

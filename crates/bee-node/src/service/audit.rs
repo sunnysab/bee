@@ -599,7 +599,7 @@ impl Audit {
         self.file.sync_all()?;
         let source = CString::new(FILE).map_err(|_| CORRUPT)?;
         let destination = CString::new(segment_name(self.segment)).map_err(|_| CORRUPT)?;
-        crate::fs::rename_noreplace(
+        bee_platform::fs::rename_noreplace(
             self.dir.as_raw_fd(),
             &source,
             self.dir.as_raw_fd(),

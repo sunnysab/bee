@@ -53,7 +53,7 @@ fn exchange(from: &Path, to: &Path) -> Result<()> {
         .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
     let to = CString::new(to.as_os_str().as_bytes())
         .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
-    bee_node::fs::rename_exchange(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
+    bee_platform::fs::rename_exchange(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
     Ok(())
 }
 
@@ -62,7 +62,7 @@ fn publish_directory(from: &Path, to: &Path) -> Result<()> {
         .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
     let to = CString::new(to.as_os_str().as_bytes())
         .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
-    bee_node::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
+    bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
     Ok(())
 }
 

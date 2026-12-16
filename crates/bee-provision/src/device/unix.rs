@@ -242,7 +242,7 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
             .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
         let to = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
-        bee_node::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
+        bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
         if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
             let _ = fs::remove_file(path);
             return Err(error.into());

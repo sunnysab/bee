@@ -92,7 +92,7 @@ pub(super) fn publish(
             .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
         let to = CString::new(state_path.as_os_str().as_bytes())
             .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
-        bee_node::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
+        bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
         let published = (|| {
             write_new(ticket_path, &cert.encode()?)?;
             if let Err(error) = write_new(config_path, config) {

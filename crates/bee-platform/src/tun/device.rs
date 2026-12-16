@@ -101,7 +101,7 @@ impl Api {
     }
 }
 
-pub(crate) fn require_admin() -> io::Result<()> {
+pub fn require_admin() -> io::Result<()> {
     let mut sid = [0u32; 17]; // SECURITY_MAX_SID_SIZE，按 DWORD 对齐。
     let mut size = size_of_val(&sid) as u32;
     let sid = PSID(sid.as_mut_ptr().cast());

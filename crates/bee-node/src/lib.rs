@@ -85,8 +85,8 @@ pub mod experiment;
 mod fixture_packet;
 #[cfg(test)]
 mod fragment_tests;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub mod fs;
+#[cfg(target_os = "linux")]
+mod fs;
 #[cfg(target_os = "linux")]
 pub mod hostconfig;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -153,7 +153,7 @@ mod netif;
 pub mod network_config;
 #[cfg(test)]
 mod packet_acl_tests;
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
+#[cfg(target_os = "linux")]
 pub mod platform;
 use neighbor_transports::{NeighborTransports, RebindObservation};
 mod path_policy_runtime;

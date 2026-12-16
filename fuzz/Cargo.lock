@@ -225,6 +225,7 @@ dependencies = [
  "bee-interface",
  "bee-local-config",
  "bee-path",
+ "bee-platform",
  "bee-wire",
  "hmac",
  "jni",
@@ -247,6 +248,16 @@ name = "bee-path"
 version = "0.1.0"
 dependencies = [
  "bee-core",
+]
+
+[[package]]
+name = "bee-platform"
+version = "0.1.0"
+dependencies = [
+ "bee-core",
+ "libc",
+ "tokio",
+ "windows",
 ]
 
 [[package]]

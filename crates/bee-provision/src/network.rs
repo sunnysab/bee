@@ -276,7 +276,7 @@ pub fn create_network(
         .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
     let to = CString::new(output.as_os_str().as_bytes())
         .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
-    if let Err(error) = bee_node::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to) {
+    if let Err(error) = bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to) {
         return if error.kind() == std::io::ErrorKind::AlreadyExists {
             Err(Error::Invalid("NETWORK_CREATE_PATH_EXISTS").into())
         } else {

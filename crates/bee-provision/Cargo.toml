@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+bee-platform = { path = "../bee-platform" }
 bee-core = { path = "../bee-core" }
 bee-node = { path = "../bee-node" }
 toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }

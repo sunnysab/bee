@@ -43,6 +43,7 @@ isolated-kernel-fixture = ["bee-core/isolated-kernel-fixture"]
 otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
 
 [dependencies]
+bee-platform = { path = "../bee-platform" }
 bee-core = { path = "../bee-core" }
 base64 = "0.23.1"
 bee-interface = { path = "../bee-interface" }
@@ -82,9 +83,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
-    "Win32_System_Com",
     "Win32_System_IO",
-    "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }

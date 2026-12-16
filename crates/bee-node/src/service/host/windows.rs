@@ -1,21 +1,15 @@
 //! 只接入本机成员地址；Windows host 不提供 LAN 转发、NAT 或 Guest。
-#[path = "windows/device.rs"]
-mod device;
-#[path = "windows/routes.rs"]
-mod routes;
-
-use self::{device::Device, routes::Routes};
-use crate::{
-    Node,
-    platform::{AddressPlan, Applied},
-    service::flow::ip_flow,
-};
+use crate::{Node, service::flow::ip_flow};
 use bee_core::{EpochId, Error, NodeId, Result, management::ClaimKind};
 use bee_path::manager::FlowKey;
+pub(super) use bee_platform::tun::require_admin;
+use bee_platform::{
+    AddressPlan, Applied,
+    tun::{MTU, Tunnel, host_prefix},
+};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, future::pending, io, net::IpAddr};
 
-const MTU: usize = bee_core::packetizer::DEFAULT_INNER_MTU;
 const BATCH: usize = 32;
 const PATH_WAIT_MS: u64 = 5_000;
 const MAX_WAITING_PACKETS: usize = 32;
@@ -30,11 +24,8 @@ struct WaitingPacket {
     packet: Vec<u8>,
 }
 
-pub(super) use device::require_admin;
-
 pub(super) struct Host {
-    device: Device,
-    routes: Routes,
+    device: Tunnel,
     plan: AddressPlan,
     applied: Option<Applied>,
     next_check: u64,
@@ -46,13 +37,11 @@ pub(super) struct Host {
 
 impl Host {
     pub fn open(node: &mut Node) -> Result<Self> {
-        let device = Device::create()?;
-        routes::configure(&device)?;
-        node.native_io.protect_windows_host(device.index)?;
+        let device = Tunnel::create()?;
+        node.native_io.protect_windows_host(device.index())?;
         node.require_address_forwarding()?;
         Ok(Self {
             device,
-            routes: Routes::default(),
             plan: AddressPlan::default(),
             applied: None,
             next_check: 0,
@@ -64,7 +53,7 @@ impl Host {
     }
 
     pub fn status(&self) -> Value {
-        json!({"name":self.device.name,"index":self.device.index,"mtu":MTU,
+        json!({"name":self.device.name(),"index":self.device.index(),"mtu":MTU,
             "ring_full_drops":self.ring_full,
             "waiting_packets":self.waiting.len(),"waiting_bytes":self.waiting_bytes,
             "applied":self.applied.map(|a| json!({"version":a.version,"generation":a.generation}))})
@@ -79,7 +68,7 @@ impl Host {
 
     pub fn close(mut self, node: &mut Node) -> Result<()> {
         node.withdraw_address_forwarding();
-        Ok(self.routes.fence(&self.device)?)
+        Ok(self.device.fence()?)
     }
 
     fn discard_waiting(&mut self, node: &mut Node) {
@@ -107,15 +96,15 @@ impl Host {
                 .ok_or(Error::Invalid("WINDOWS_HOST_ROUTE_VERSION"))?;
             node.withdraw_address_forwarding();
             self.applied = None;
-            self.routes.apply(&self.device, &plan)?;
+            self.device.apply(&plan)?;
             self.plan = plan;
             self.dad_deadline = now.saturating_add(5_000);
             self.next_check = now;
         }
         if now >= self.next_check {
             self.applied = self
-                .routes
-                .verify(&self.device, &self.plan)
+                .device
+                .verify(&self.plan)
                 .inspect_err(|_| node.withdraw_address_forwarding())?;
             self.next_check = now.saturating_add(if self.applied.is_some() { 1_000 } else { 50 });
             if self.applied.is_none() && now >= self.dad_deadline {
@@ -124,7 +113,7 @@ impl Host {
         }
         let applied = self
             .applied
-            .is_some_and(|a| a.matches(self.plan.version, self.device.generation));
+            .is_some_and(|a| a.matches(self.plan.version, self.device.generation()));
         if applied {
             node.confirm_address_forwarding(view_version)?;
         } else {
@@ -142,7 +131,7 @@ impl Host {
                 || !self.plan.routes.is_empty()
             {
                 self.applied = None;
-                self.routes.fence(&self.device)?;
+                self.device.fence()?;
                 self.plan.version = self
                     .plan
                     .version
@@ -181,7 +170,7 @@ impl Host {
         plan.routes = peers
             .iter()
             .filter(|&(&ip, &peer)| peer != own && if ip.is_ipv4() { ipv4 } else { ipv6 })
-            .map(|(&ip, _)| routes::host_prefix(ip))
+            .map(|(&ip, _)| host_prefix(ip))
             .collect();
         if !self.materialize(node, plan, view.version, now)? {
             self.discard_waiting(node);

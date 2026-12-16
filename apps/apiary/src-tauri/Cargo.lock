@@ -413,6 +413,7 @@ dependencies = [
  "bee-interface",
  "bee-local-config",
  "bee-path",
+ "bee-platform",
  "bee-wire",
  "hmac",
  "jni",
@@ -436,12 +437,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bee-platform"
+version = "0.1.0"
+dependencies = [
+ "bee-core",
+ "libc",
+ "tokio",
+ "windows",
+]
+
+[[package]]
 name = "bee-provision"
 version = "0.1.0"
 dependencies = [
  "bee-core",
  "bee-local-config",
  "bee-node",
+ "bee-platform",
  "libc",
  "serde",
  "sha2",
