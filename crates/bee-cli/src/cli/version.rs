@@ -1,4 +1,3 @@
-use clap::Parser;
 use std::{
     io::{self, Write},
     process::ExitCode,
@@ -9,9 +8,8 @@ include!(concat!(env!("OUT_DIR"), "/version.rs"));
 pub const SUMMARY: &str = concat!("bee ", env!("CARGO_PKG_VERSION"));
 
 /// 查看 Bee 版本及构建信息。
-#[derive(Parser)]
-#[command(name = "bee version")]
-struct Version {
+#[derive(clap::Args, Default)]
+pub(super) struct Version {
     /// 同时显示提交、目标平台和编译器。
     #[arg(long, short)]
     verbose: bool,
@@ -20,14 +18,7 @@ struct Version {
     json: bool,
 }
 
-pub(super) fn run(args: &[String]) -> ExitCode {
-    let options = match Version::try_parse_from(args) {
-        Ok(options) => options,
-        Err(error) => {
-            let _ = error.print();
-            return ExitCode::from(error.exit_code() as u8);
-        }
-    };
+pub(super) fn run(options: Version) -> ExitCode {
     match options.write(&mut io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

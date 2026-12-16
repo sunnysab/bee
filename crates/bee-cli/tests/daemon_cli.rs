@@ -204,7 +204,7 @@ fn member_mode_is_selected_by_args_not_config() {
             &["member", "supervise"],
             json!({"control_socket": socket}),
             2,
-            "Unknown command",
+            "未知命令",
         ),
     ] {
         let config = directory.join(format!("{index}.toml"));
@@ -233,7 +233,7 @@ fn member_mode_is_selected_by_args_not_config() {
     ] {
         let result = bounded_bee(&[entry]).output().unwrap();
         assert_eq!(result.status.code(), Some(2), "{entry}: {result:?}");
-        assert!(String::from_utf8_lossy(&result.stderr).contains("Unknown command"));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("未知命令"));
     }
     fs::remove_dir_all(directory).unwrap();
 }

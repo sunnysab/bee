@@ -1,28 +1,31 @@
-use super::{bad_arguments, result};
 use bee_node::service;
-use std::{path::Path, process::ExitCode};
+use std::{path::PathBuf, process::ExitCode};
 
-pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
-    match (command, args) {
-        ("run", [config]) if !config.starts_with("--") => {
-            result("GUEST_FAILED", service::run_guest(Path::new(config)))
-        }
-        ("run", [flag, policy, config])
-            if flag == "--policy" && !policy.starts_with("--") && !config.starts_with("--") =>
-        {
-            result(
-                "GUEST_FAILED",
-                service::run_native_guest(Path::new(config), Path::new(policy)),
-            )
-        }
-        ("key-create", [network, path]) => result(
-            "GUEST_KEY_FAILED",
-            service::create_guest_key(network, Path::new(path)),
+#[derive(clap::Subcommand)]
+pub(super) enum Command {
+    /// 按配置启动访客
+    Run {
+        /// 使用指定的本地传输策略
+        #[arg(long, value_name = "FILE")]
+        policy: Option<PathBuf>,
+        config: PathBuf,
+    },
+    /// 为指定网络创建访客身份
+    KeyCreate { network_id: String, path: PathBuf },
+}
+
+pub(super) fn run(command: Command) -> ExitCode {
+    match command {
+        Command::Run { config, policy } => super::result(
+            "GUEST_FAILED",
+            match policy {
+                Some(policy) => service::run_native_guest(&config, &policy),
+                None => service::run_guest(&config),
+            },
         ),
-        ("run", _) => {
-            eprintln!("GUEST_BAD_ARGUMENTS");
-            bad_arguments()
-        }
-        _ => bad_arguments(),
+        Command::KeyCreate { network_id, path } => super::result(
+            "GUEST_KEY_FAILED",
+            service::create_guest_key(&network_id, &path),
+        ),
     }
 }

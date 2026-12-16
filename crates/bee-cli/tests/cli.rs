@@ -147,7 +147,7 @@ fn help_lists_only_immediate_commands() {
             &[][..],
             &[
                 "member", "guest", "network", "identity", "ticket", "peering", "admin", "tools",
-                "version",
+                "version", "doctor",
             ][..],
         ),
         (

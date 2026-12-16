@@ -68,87 +68,64 @@ impl Report {
     }
 }
 
-struct Options {
-    target: Option<target::Target>,
-    config: PathBuf,
-    socket: Option<PathBuf>,
-    only: Option<String>,
-    json: bool,
-}
-fn options(args: &[String]) -> Option<Options> {
-    let (mut ip, mut service) = (None, None);
-    let (mut config, mut socket, mut only, mut json) = (None, None, None, false);
-    let mut args = args.iter().map(String::as_str);
-    while let Some(arg) = args.next() {
-        match arg {
-            "--target" if ip.is_none() => ip = Some(args.next()?.parse().ok()?),
-            "--tcp" | "--udp" if service.is_none() => {
-                let port = args.next()?;
-                if !port.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                let protocol = if arg == "--tcp" {
-                    bee_core::management::PacketProto::Tcp
-                } else {
-                    bee_core::management::PacketProto::Udp
-                };
-                service = Some((protocol, port.parse().ok()?));
-            }
-            "--json" if !json => json = true,
-            "--config" if config.is_none() => {
-                config = Some(PathBuf::from(args.next().filter(|v| !v.starts_with('-'))?))
-            }
-            "--socket" if socket.is_none() => {
-                socket = Some(PathBuf::from(args.next().filter(|v| !v.starts_with('-'))?))
-            }
-            "--only" if only.is_none() => {
-                let value = args.next()?;
-                if ![
-                    "version",
-                    "config",
-                    "ports",
-                    "governance",
-                    "connectivity",
-                    "dataplane",
-                    "firewall",
-                ]
-                .contains(&value)
-                {
-                    return None;
-                }
-                only = Some(value.to_owned());
-            }
-            _ => return None,
-        }
-    }
-    Some(Options {
-        target: match (ip, service) {
-            (None, None) => None,
-            (Some(ip), Some((protocol, port)))
-                if only.as_deref().is_none_or(|v| v == "connectivity") =>
-            {
-                Some(target::Target { ip, protocol, port })
-            }
-            _ => return None,
-        },
-        config: config.unwrap_or_else(|| DEFAULT_CONFIG.into()),
-        socket,
-        only,
-        json,
-    })
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum Section {
+    Version,
+    Config,
+    Ports,
+    Governance,
+    Connectivity,
+    Dataplane,
+    Firewall,
 }
 
-pub(super) fn run(args: &[String]) -> ExitCode {
-    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!(
-            "Usage: bee doctor [--config FILE] [--socket PATH] [--only version|config|ports|governance|connectivity|dataplane|firewall] [--json]\n       bee doctor --target IP (--tcp PORT | --udp PORT) [--config FILE] [--socket PATH] [--json]\n\nRead-only checks for a running Linux member. Run as the member user to read protected files. Target mode reads local state without probing the destination."
-        );
-        return ExitCode::SUCCESS;
-    }
-    let Some(options) = options(args) else {
-        eprintln!("DOCTOR_BAD_ARGUMENTS: see 'bee doctor --help'");
+/// 只读检查成员配置与运行状态
+#[derive(clap::Args)]
+#[command(
+    after_help = "请以成员运行用户的身份读取受保护的文件。指定目标时只检查本机状态，不向目标发包。"
+)]
+pub(super) struct Options {
+    /// 目标 IP，须指定 TCP 或 UDP 端口
+    #[arg(long, requires = "service", value_name = "IP")]
+    target: Option<std::net::IpAddr>,
+    /// 目标 TCP 端口
+    #[arg(long, group = "service", requires = "target", value_name = "PORT", value_parser = port)]
+    tcp: Option<std::num::NonZeroU16>,
+    /// 目标 UDP 端口
+    #[arg(long, group = "service", requires = "target", value_name = "PORT", value_parser = port)]
+    udp: Option<std::num::NonZeroU16>,
+    /// 成员配置文件
+    #[arg(long, default_value = DEFAULT_CONFIG, value_name = "FILE")]
+    config: PathBuf,
+    /// 覆盖配置中的本地控制入口
+    #[arg(long, value_name = "PATH")]
+    socket: Option<PathBuf>,
+    /// 只检查指定项目，目标模式仅支持 connectivity
+    #[arg(long, value_enum)]
+    only: Option<Section>,
+    /// 输出 JSON
+    #[arg(long)]
+    json: bool,
+}
+
+fn port(value: &str) -> Result<std::num::NonZeroU16, &'static str> {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| value.parse().ok())
+        .flatten()
+        .ok_or("端口须为 1 到 65535 的十进制整数")
+}
+
+pub(super) fn run(options: Options) -> ExitCode {
+    if options.target.is_some()
+        && options
+            .only
+            .is_some_and(|section| section != Section::Connectivity)
+    {
+        eprintln!("DOCTOR_BAD_ARGUMENTS：指定目标时只能检查 connectivity");
         return super::bad_arguments();
-    };
+    }
     let report = inspect(&options);
     if options.json {
         match serde_json::to_string(&report) {
@@ -175,8 +152,8 @@ pub(super) fn run(args: &[String]) -> ExitCode {
         ExitCode::FAILURE
     }
 }
-fn selected(options: &Options, name: &str) -> bool {
-    options.only.as_deref().is_none_or(|only| only == name)
+fn selected(options: &Options, section: Section) -> bool {
+    options.only.is_none_or(|only| only == section)
 }
 
 // 与成员读取材料一样，拒绝符号链接、宽权限和非普通文件；不读取私钥。
@@ -618,10 +595,10 @@ fn gateway_checks(report: &mut Report, mapping: &Value, context: &str) {
 
 fn inspect(options: &Options) -> Report {
     let mut report = Report::new();
-    if options.target.is_none() && selected(options, "version") {
+    if options.target.is_none() && selected(options, Section::Version) {
         report.add("version", Level::Ok, super::version::SUMMARY);
     }
-    if options.only.as_deref() == Some("version") {
+    if options.only == Some(Section::Version) {
         return report;
     }
     let (config, owner) = match load_config(&options.config) {
@@ -631,7 +608,7 @@ fn inspect(options: &Options) -> Report {
             return report;
         }
     };
-    if options.target.is_none() && selected(options, "config") {
+    if options.target.is_none() && selected(options, Section::Config) {
         report.add(
             "config",
             Level::Ok,
@@ -641,7 +618,7 @@ fn inspect(options: &Options) -> Report {
             ),
         );
     }
-    if options.only.as_deref() == Some("config") {
+    if options.only == Some(Section::Config) {
         return report;
     }
     let socket = options.socket.as_deref().or_else(|| {
@@ -650,14 +627,23 @@ fn inspect(options: &Options) -> Report {
             .and_then(Value::as_str)
             .map(Path::new)
     });
+    use bee_core::management::PacketProto;
+    let target = options.target.map(|ip| {
+        let (protocol, port) = match (options.tcp, options.udp) {
+            (Some(port), None) => (PacketProto::Tcp, port),
+            (None, Some(port)) => (PacketProto::Udp, port),
+            _ => unreachable!("Clap 要求目标恰好指定一个端口"),
+        };
+        target::Target { ip, protocol, port }
+    });
     let status = socket
         .ok_or_else(|| "缺少 control_socket；可用 --socket 指定".to_owned())
-        .and_then(|socket| node_status(socket, options.target.as_ref()));
-    if let Some(target) = &options.target {
+        .and_then(|socket| node_status(socket, target.as_ref()));
+    if let Some(target) = &target {
         target.inspect(&mut report, &config, status, socket);
         return report;
     }
-    if selected(options, "ports") {
+    if selected(options, Section::Ports) {
         match status
             .as_ref()
             .map_err(Clone::clone)
@@ -683,7 +669,7 @@ fn inspect(options: &Options) -> Report {
             Err(error) => report.add("ports", Level::Error, error),
         }
     }
-    if selected(options, "governance") {
+    if selected(options, Section::Governance) {
         report.result("materials", material_checks(&config, owner));
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -792,14 +778,14 @@ fn inspect(options: &Options) -> Report {
             }
         }
     }
-    if selected(options, "dataplane") {
+    if selected(options, Section::Dataplane) {
         let (level, detail) = match &status {
             Ok(value) => dataplane(value),
             Err(error) => (Level::Error, error.clone()),
         };
         report.add("dataplane", level, detail);
     }
-    if selected(options, "connectivity") {
+    if selected(options, Section::Connectivity) {
         match &status {
             Ok(value) => {
                 for mapping in value["peering"]["mappings"]
@@ -950,7 +936,7 @@ fn inspect(options: &Options) -> Report {
             Err(error) => report.add("connectivity", Level::Error, error.clone()),
         }
     }
-    if selected(options, "firewall") {
+    if selected(options, Section::Firewall) {
         let external = status
             .as_ref()
             .ok()
