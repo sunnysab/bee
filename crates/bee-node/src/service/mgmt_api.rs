@@ -281,6 +281,12 @@ fn failure(id: Value, failure: Error) -> Value {
         Error::Invalid("BENCH_NO_READY_PATH" | "BENCH_CHANNEL_UNAVAILABLE" | "BENCH_BUSY") => {
             "CONFLICT"
         }
+        Error::Invalid(
+            "BENCH_ADDRESS_UNCONFIRMED"
+            | "BENCH_ADDRESS_UNKNOWN_OR_CONFLICT"
+            | "BENCH_NO_RETURN_PATH"
+            | "BENCH_PATH_CHANGED",
+        ) => "CONFLICT",
         Error::Invalid("DATA_DENIED" | "NOT_AUTHORIZED" | "LOCAL_MEMBER_REVOKED") => {
             "PERMISSION_DENIED"
         }
@@ -291,6 +297,13 @@ fn failure(id: Value, failure: Error) -> Value {
         Error::Invalid("REJOIN_SESSION_EXPIRED") => "NOT_FOUND",
         Error::Invalid(
             "REJOIN_BUSY" | "AUTHORIZATION_STORE_FULL" | "GUEST_PROOF_RESOURCE_LIMIT",
+        ) => "RESOURCE_EXHAUSTED",
+        Error::Invalid(
+            "GUEST_BUDGET_EXHAUSTED"
+            | "GUEST_BUDGET_FULL"
+            | "GUEST_RATE_TABLE_FULL"
+            | "GUEST_TOTAL_FLOW_LIMIT"
+            | "EXPOSURE_RESTORE_CAPACITY",
         ) => "RESOURCE_EXHAUSTED",
         Error::Invalid(
             "GUEST_MANAGEMENT_UNAVAILABLE"
@@ -329,6 +342,14 @@ fn failure(id: Value, failure: Error) -> Value {
             return error(id, "MANAGEMENT_UNAVAILABLE", reason);
         }
         Error::Invalid("RELOAD_BUSY") => "RESOURCE_EXHAUSTED",
+        Error::Invalid("PEERING_ISSUER_RATE_LIMITED") => "RATE_LIMITED",
+        Error::Invalid("TRANSIT_TIME_DENIED") => "CONFLICT",
+        Error::Invalid(
+            "PEERING_CERT_EXPIRED"
+            | "PEERING_GRANT_EXPIRED"
+            | "PEERING_DELEGATION_EXPIRED"
+            | "PEERING_LOCAL_TICKET_DENIED",
+        ) => "PERMISSION_DENIED",
         Error::Governance(reason) => governance_code(reason),
         Error::Invalid(
             "MANAGEMENT_BAD_SIGNATURE"
@@ -342,7 +363,11 @@ fn failure(id: Value, failure: Error) -> Value {
             | "EXPOSURE_ISSUER_NOT_CURRENT",
         ) => "PERMISSION_DENIED",
         Error::Invalid(
-            "MANAGEMENT_BUSY" | "MANAGEMENT_COMMIT_BUSY" | "MANAGEMENT_PROPOSAL_QUEUE_FULL",
+            "MANAGEMENT_BUSY"
+            | "MANAGEMENT_COMMIT_BUSY"
+            | "MANAGEMENT_PROPOSAL_QUEUE_FULL"
+            | "MANAGEMENT_HEAD_SEQUENCE_EXHAUSTED"
+            | "MANAGEMENT_QUEUE_FULL",
         ) => "RESOURCE_EXHAUSTED",
         Error::Invalid("STUN_RATE_LIMITED") => "RATE_LIMITED",
         Error::Invalid(
