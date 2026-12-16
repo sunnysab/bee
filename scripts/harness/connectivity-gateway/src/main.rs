@@ -146,7 +146,7 @@ fn binding(local: Ipv4Addr, gateway: Ipv4Addr, interface: &str) -> GatewayBindin
 
 fn node(local: Ipv4Addr) -> Result<Node, Box<dyn Error>> {
     let identity = Identity::generate()?;
-    let mut trust = Trust::new([0x6a; 32]);
+    let mut trust = Trust::new([0x6a; 6]);
     trust.add(identity.public(), false, true);
     // The probe binds the production policy: the fixture only needs shape checks, and its own
     // namespace is what keeps the addresses private.
@@ -677,7 +677,7 @@ async fn owned_node(
     if entries.len() != 2 {
         return Err("EXPECTED_TWO_OWNED_PEERS".into());
     }
-    let mut trust = Trust::new([0x6a; 32]);
+    let mut trust = Trust::new([0x6a; 6]);
     trust.add(identity.public(), false, true);
     let mut peers: Vec<OwnedPeer> = Vec::new();
     for entry in entries {
