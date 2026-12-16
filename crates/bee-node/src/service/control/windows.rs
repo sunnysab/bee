@@ -1,8 +1,7 @@
 //! Windows 命名管道控制端点。
 use super::framing::{Stream, hangup};
 use super::{
-    AdminAccess, CONNECTIONS, DEADLINE, Limits, MAX_STREAMS, MAX_WAITERS, Request, invalid,
-    reap_finished, serve_connection,
+    AdminAccess, CONNECTIONS, DEADLINE, Request, invalid, read_request, reap_finished, submit,
 };
 use crate::Result;
 use bee_platform::pipe;
@@ -14,17 +13,13 @@ use std::{
 };
 use tokio::{
     net::windows::named_pipe::{NamedPipeClient, NamedPipeServer},
-    sync::{Semaphore, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
 
-fn slot_count(admin: bool) -> usize {
-    CONNECTIONS + if admin { MAX_WAITERS + MAX_STREAMS } else { 0 }
-}
-
-pub(super) fn connect_slots(path: &Path, admin: bool) -> std::io::Result<NamedPipeClient> {
-    pipe::connect_slots(path, slot_count(admin))
+pub(super) fn connect_slots(path: &Path) -> std::io::Result<NamedPipeClient> {
+    pipe::connect_slots(path, CONNECTIONS)
 }
 
 pub struct Server {
@@ -36,10 +31,10 @@ pub struct Server {
 impl Server {
     pub fn bind_pair(member: &Path, admin: Option<(&Path, AdminAccess)>) -> Result<Self> {
         // 全部名称先固定；任一失败时自动关闭已创建的句柄，不开始处理请求。
-        let member_pipes = pipe::create_slots(member, slot_count(false))?;
+        let member_pipes = pipe::create_slots(member, CONNECTIONS)?;
         let admin_pipes = admin
             .map(|(path, access)| {
-                pipe::create_slots(path, slot_count(true)).map(|pipes| (pipes, access))
+                pipe::create_slots(path, CONNECTIONS).map(|pipes| (pipes, access))
             })
             .transpose()?;
         let (sender, receiver) = mpsc::channel(16);
@@ -48,13 +43,9 @@ impl Server {
             accept: Vec::new(),
             tasks: Arc::new(Mutex::new(Vec::new())),
         };
-        let limits = Limits {
-            waits: Arc::new(Semaphore::new(MAX_WAITERS)),
-            streams: Arc::new(Semaphore::new(MAX_STREAMS)),
-        };
-        server.listen(member_pipes, None, sender.clone(), limits.clone());
+        server.listen(member_pipes, None, sender.clone());
         if let Some((pipes, access)) = admin_pipes {
-            server.listen(pipes, Some(access), sender, limits);
+            server.listen(pipes, Some(access), sender);
         }
         Ok(server)
     }
@@ -64,35 +55,25 @@ impl Server {
         pipes: Vec<NamedPipeServer>,
         admin: Option<AdminAccess>,
         sender: mpsc::Sender<Option<Request>>,
-        limits: Limits,
     ) {
-        let slots = Arc::new(Semaphore::new(CONNECTIONS));
+        // 每个管道实例同时只处理一个请求，等待客户端关闭后才接受下一条连接。
         for pipe in pipes {
             let pipe = Arc::new(pipe);
             let sender = sender.clone();
-            let limits = limits.clone();
-            let slots = slots.clone();
             let tasks = self.tasks.clone();
             self.accept.push(tokio::spawn(async move {
                 loop {
                     pipe.connect().await?;
                     reap_finished(&tasks).await?;
-                    let slot = match slots.clone().try_acquire_owned() {
-                        Ok(slot) => slot,
-                        _ => {
-                            pipe.disconnect()?;
-                            continue;
-                        }
-                    };
                     let connection = pipe.clone();
                     let sender = sender.clone();
-                    let limits = limits.clone();
                     let (done, completed) = oneshot::channel();
                     let task = tokio::spawn(async move {
                         let deadline = Instant::now() + DEADLINE;
                         let peer = Peer(&connection);
-                        let _ =
-                            serve_connection(&peer, sender, admin, slot, limits, deadline).await;
+                        if let Ok(bytes) = read_request(&peer, admin, deadline).await {
+                            let _ = submit(&peer, sender, admin, bytes, deadline).await;
+                        }
                         // DisconnectNamedPipe 会丢弃尚未读取的响应。给客户端一个有界窗口，
                         // 让它读完并关闭，然后才复用该实例。
                         let _ = timeout_at(Instant::now() + DEADLINE, hangup(&peer)).await;
@@ -224,11 +205,10 @@ mod tests {
         let access = AdminAccess {
             network: [1; 6],
             public: identity.public(),
-            local_operator: true,
         };
         let mut server = Server::bind_pair(&member, Some((&admin, access))).unwrap();
 
-        let unsigned = connect_slots(&admin, true).unwrap();
+        let unsigned = connect_slots(&admin).unwrap();
         let challenge = timeout(DEADLINE, read_line(&unsigned, 512))
             .await
             .unwrap()
@@ -267,7 +247,7 @@ mod tests {
             assert_eq!(response.unwrap()["event"], "status");
         }
         server.close().await.unwrap();
-        assert!(connect_slots(&member, false).is_err());
+        assert!(connect_slots(&member).is_err());
         let mut restarted = Server::bind_pair(&member, Some((&admin, access))).unwrap();
         restarted.close().await.unwrap();
     }

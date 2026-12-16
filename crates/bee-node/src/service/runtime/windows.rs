@@ -171,7 +171,6 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
     let admin = config.admin_public.map(|public| control::AdminAccess {
         network,
         public: public.into(),
-        local_operator: false,
     });
     let mut server = control::Server::bind_pair(
         &config.control_socket,
@@ -302,9 +301,6 @@ fn command(
     host: Option<&Host>,
 ) -> Option<Value> {
     let invalid = || json!({"event":"command_error","reason":"BAD_SERVICE_CONFIG_OR_COMMAND"});
-    if request.subscription.is_some() {
-        return Some(invalid());
-    }
     let Ok(value) = serde_json::from_slice::<Value>(&request.bytes) else {
         return Some(invalid());
     };
@@ -359,6 +355,17 @@ fn command(
     Some(
         if value == json!({"v":1,"id":id,"method":"node.status","params":{}}) {
             json!({"v":1,"id":id,"result":status()})
+        } else if value["v"] == 1
+            && matches!(
+                value["method"].as_str(),
+                Some("events.subscribe" | "management.wait_commit")
+            )
+        {
+            control::error(
+                id.clone(),
+                "UNSUPPORTED",
+                "Streaming and commit waits are unavailable on Windows",
+            )
         } else {
             control::error(
                 id.clone(),
