@@ -1,6 +1,8 @@
 //! 设备、地址与路由的系统接口。平台确认同时绑定配置版本和设备代次。
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod fs;
+#[cfg(target_os = "linux")]
+pub mod host_policy;
 #[cfg(windows)]
 pub mod pipe;
 #[cfg(any(unix, windows))]

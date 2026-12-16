@@ -1,7 +1,7 @@
 //! 当前 network namespace 中的宿主 TUN 与路由执行。
 pub(crate) mod guard;
 mod nat;
-pub(crate) mod policy;
+pub(crate) use bee_platform::host_policy as policy;
 pub(crate) mod resource;
 
 use crate::{management::routes::Routes, tun::Tun};

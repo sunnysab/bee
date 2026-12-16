@@ -368,9 +368,13 @@ name = "bee-platform"
 version = "0.1.0"
 dependencies = [
  "bee-core",
+ "bee-local-config",
  "libc",
  "netlink-sys",
+ "serde",
+ "serde_json",
  "tokio",
+ "toml_edit",
  "tun-rs",
  "windows",
 ]

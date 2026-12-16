@@ -22,15 +22,15 @@ const NAME_MAX: usize = 15;
 /// Unchanged from the existing protected member configuration.
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_PREFIXES: usize = 16;
-pub(crate) const MAX_COEXIST: usize = 8;
+pub const MAX_COEXIST: usize = 8;
 /// One link never needs more addresses, routes or endpoints than this.
 const MAX_ENTRIES: usize = 512;
 const ROOT_UID: u32 = 0;
 /// Directories may not be writable by group or other users.
 const SHARED_WRITE: u32 = 0o022;
-pub(crate) const DEFAULT_TUN_NAME: &str = "bee";
-pub(crate) const DEFAULT_PREFIXES: [&str; 2] = ["172.29.0.0/16", "fd42:6::/64"];
-pub(crate) const DEFAULT_CONFIG_PATH: &str = "/etc/bee/host.toml";
+pub const DEFAULT_TUN_NAME: &str = "bee";
+pub const DEFAULT_PREFIXES: [&str; 2] = ["172.29.0.0/16", "fd42:6::/64"];
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/bee/host.toml";
 const REMOVED_FIELDS: [&str; 3] = ["member_config", "runtime_uid", "runtime_gid"];
 
 const HOST_CONFIG_PATH: &str = "HOST_CONFIG_PATH";
@@ -70,9 +70,9 @@ const HOST_EXECUTABLE_MODE: &str = "HOST_EXECUTABLE_MODE";
 /// The address is stored with its host bits already cleared, so `contains` is a plain mask
 /// comparison and no caller can widen the administrator's choice by reusing this type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Prefix {
-    pub(super) address: IpAddr,
-    pub(super) length: u8,
+pub struct Prefix {
+    pub address: IpAddr,
+    pub length: u8,
 }
 
 impl std::fmt::Display for Prefix {
@@ -146,16 +146,16 @@ fn private_v4(address: Ipv4Addr, length: u8) -> bool {
 /// One fwmark selector, applied separately to each allowed destination prefix.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Coexist {
+pub struct Coexist {
     #[serde(deserialize_with = "deserialize_mark")]
-    pub(crate) fwmark: u32,
+    pub fwmark: u32,
     #[serde(deserialize_with = "deserialize_mark")]
-    pub(crate) mask: u32,
-    pub(crate) priority: u32,
+    pub mask: u32,
+    pub priority: u32,
 }
 
 /// Mark text is ASCII decimal or 0x-prefixed hexadecimal, without signs or separators.
-pub(crate) fn parse_mark(text: &str) -> Option<u32> {
+pub fn parse_mark(text: &str) -> Option<u32> {
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         if hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return u32::from_str_radix(hex, 16).ok();
@@ -182,7 +182,7 @@ fn deserialize_mark<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-pub(crate) fn check_coexist(entries: &[Coexist]) -> Result<()> {
+pub fn check_coexist(entries: &[Coexist]) -> Result<()> {
     if entries.len() > MAX_COEXIST {
         return Err(Error::Invalid("HOST_COEXIST_COUNT"));
     }
@@ -220,17 +220,17 @@ fn deserialize_gso<'de, D: serde::Deserializer<'de>>(
 
 /// One parsed `HOST_CONFIG`.
 #[derive(Clone)]
-pub(crate) struct Config {
-    pub(crate) tun_name: String,
-    pub(super) allowed_prefixes: Vec<Prefix>,
-    pub(super) coexist: Vec<Coexist>,
+pub struct Config {
+    pub tun_name: String,
+    pub allowed_prefixes: Vec<Prefix>,
+    pub coexist: Vec<Coexist>,
     /// 缺省为自动协商，显式值指定是否强制启用。
-    pub(super) tun_gso: Option<bool>,
+    pub tun_gso: Option<bool>,
 }
 
 impl Config {
     /// 路由功能可能允许转发授权网段之外的 IPv6，需保留 IPv6 的最小 MTU。
-    pub(crate) fn supports_ipv6(&self, routing_enabled: bool) -> bool {
+    pub fn supports_ipv6(&self, routing_enabled: bool) -> bool {
         routing_enabled
             || self
                 .allowed_prefixes
@@ -238,7 +238,7 @@ impl Config {
                 .any(|prefix| prefix.address.is_ipv6())
     }
 
-    pub(super) fn defaults() -> Result<Self> {
+    pub fn defaults() -> Result<Self> {
         Ok(Self {
             tun_name: DEFAULT_TUN_NAME.to_owned(),
             allowed_prefixes: DEFAULT_PREFIXES
@@ -251,24 +251,25 @@ impl Config {
     }
 
     /// 不跟随路径中的符号链接；只接受 root 拥有且不能被其他用户改写的文件。
-    pub(super) fn load(path: &Path) -> Result<Self> {
+    pub fn load(path: &Path) -> Result<Self> {
         if !path.is_absolute() {
             return Err(Error::Invalid(HOST_CONFIG_PATH));
         }
         Self::parse(&read(open_config(path)?)?)
     }
 
-    pub(crate) fn verify_output_parent(path: &Path) -> Result<()> {
+    pub fn verify_output_parent(path: &Path) -> Result<()> {
         pin_parent(path, HOST_CONFIG_PATH).map(|_| ())
     }
 
     /// 在读取成员身份或创建状态之前检查宿主策略，包括已移除的旧键。
-    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_BYTES {
             return Err(Error::Invalid(HOST_CONFIG_SIZE));
         }
         let document =
-            crate::toml_config::document(bytes).map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
+            bee_local_config::toml_config::document(bytes)
+                .map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
         let removed: Vec<_> = REMOVED_FIELDS
             .into_iter()
             .filter(|field| document.get(field).is_some())
@@ -281,7 +282,8 @@ impl Config {
             .into());
         }
         let raw: Raw =
-            crate::toml_config::deserialize(bytes).map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
+            bee_local_config::toml_config::deserialize(bytes)
+                .map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
         check_coexist(&raw.coexist)?;
         Ok(Self {
             tun_name: tun_name(&raw.tun_name)?,
@@ -294,7 +296,7 @@ impl Config {
     /// Trust boundary for the address half of one view: the parent checks the whole set before
     /// touching the kernel, and never installs an address that is also a route or a real underlay
     /// endpoint. The gateway half is checked separately by [`Self::check_gateway`].
-    pub(super) fn check_addresses(
+    pub fn check_addresses(
         &self,
         addresses: &BTreeSet<IpAddr>,
         routes: &BTreeSet<CidrPrefix>,
@@ -322,7 +324,7 @@ impl Config {
         Ok(())
     }
 
-    pub(super) fn check_guest_addresses(
+    pub fn check_guest_addresses(
         &self,
         addresses: impl Iterator<Item = IpAddr>,
     ) -> Result<()> {
@@ -349,7 +351,7 @@ impl Config {
     /// A transit prefix learned from an advertisement is outside the administrator's private
     /// grant by nature, so it is admitted only when this node actually acts as a gateway. Every
     /// other prefix must stay inside `allowed_prefixes`, exactly as before.
-    pub(super) fn check_gateway(
+    pub fn check_gateway(
         &self,
         routes: &BTreeSet<CidrPrefix>,
         masquerade: &BTreeSet<CidrPrefix>,
@@ -457,7 +459,7 @@ fn pin_parent<'a>(path: &'a Path, code: &'static str) -> Result<(File, &'a OsStr
 /// the caller can hand exactly this object to exec. The parent calls this only with the path it
 /// read from `/proc/self/exe` and still compares the descriptor's device and inode with its own
 /// running image.
-pub(super) fn executable(path: &Path) -> Result<File> {
+pub fn executable(path: &Path) -> Result<File> {
     let (directory, name) = pin_parent(path, HOST_EXECUTABLE_PATH).map_err(executable_error)?;
     // The same flags as the document: no symlink is followed, nothing can block, and a privileged
     // parent never acquires a terminal from the path it is about to exec.
@@ -685,7 +687,7 @@ mod tests {
         assert!(config.allowed_prefixes[1].contains(v6));
         assert!(!config.allowed_prefixes[1].contains("fc00::1".parse().unwrap()));
 
-        let mut unknown: Value = crate::toml_config::value_tree(&standard()).unwrap();
+        let mut unknown: Value = bee_local_config::toml_config::value_tree(&standard()).unwrap();
         unknown["business_pid"] = json!(1);
         assert_eq!(
             code(Config::parse(
