@@ -842,7 +842,7 @@ impl State {
         ensure(authored.len() == self.ops.len())?;
         ensure(
             self.members.len() <= MAX_MEMBERS
-                && self.packet_rules.len() <= MAX_PACKET_RULES
+                && self.packet_filters.len() <= MAX_PACKET_RULES
                 && self.firewall_rules.len() <= MAX_FIREWALL_RULES
                 && self.claims.len() <= MAX_CLAIMS
                 && self.connectivity.len() <= MAX_CONNECTIVITY_POLICIES,

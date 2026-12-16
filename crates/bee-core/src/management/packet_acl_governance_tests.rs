@@ -269,7 +269,7 @@ fn packet_rule_removal_requires_latest_version() {
 }
 
 #[test]
-fn packet_rule_capacity_includes_deleted_ids() {
+fn packet_rule_capacity_reuses_deleted_slots_and_keeps_history() {
     let id_for = |n: u16| {
         let mut bytes = *rule().rule.as_bytes();
         bytes[..2].copy_from_slice(&n.to_be_bytes());
@@ -294,32 +294,43 @@ fn packet_rule_capacity_includes_deleted_ids() {
         }
     }
     let key = id_for(1);
+    let next = MAX_PACKET_RULES as u64 + 1;
+    let mut extra = rule();
+    extra.rule = id_for(next as u16);
+    assert!(matches!(
+        apply(
+            &mut state,
+            &root,
+            &root,
+            claims(next, OpId::NONE, vec![]),
+            Action::PutPacketAclRule(extra.clone())
+        ),
+        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+    ));
     apply(
         &mut state,
         &root,
         &root,
-        claims(257, OpId::NONE, vec![first]),
+        claims(next, OpId::NONE, vec![first]),
         Action::RemovePacketAclRule(RemovePacketAclRule {
             rule: key,
             expected: first,
         }),
     )
     .unwrap();
-    let mut extra = rule();
-    extra.rule = id_for(257);
-    assert!(matches!(
-        apply(
-            &mut state,
-            &root,
-            &root,
-            claims(258, OpId::NONE, vec![]),
-            Action::PutPacketAclRule(extra)
-        ),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
-    ));
+    apply(
+        &mut state,
+        &root,
+        &root,
+        claims(next + 1, OpId::NONE, vec![]),
+        Action::PutPacketAclRule(extra),
+    )
+    .unwrap();
     let snapshot = state.compact(&root).unwrap();
     let mut restored = State::new(NET, root.public(), 1).unwrap();
     restored.install_snapshot(&snapshot).unwrap();
+    assert!(restored.packet_rule(&key).is_none());
+    assert_eq!(restored.configured_packet_acls().len(), MAX_PACKET_RULES);
     assert_eq!(state.digest().unwrap(), restored.digest().unwrap());
 }
 

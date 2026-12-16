@@ -89,6 +89,16 @@ pub fn evaluate_packet_rules(
     if rules.iter().any(|rule| !rule.is_valid()) {
         return Access::Deny;
     }
+    evaluate_validated(rules, src_node, dst_node, packet)
+}
+
+/// 已经通过配置校验的规则可直接逐条匹配，无需为每个报文复制规则。
+pub(super) fn evaluate_validated<'a>(
+    rules: impl IntoIterator<Item = &'a PacketFilterRule>,
+    src_node: NodeId,
+    dst_node: NodeId,
+    packet: &[u8],
+) -> Access {
     let Ok(packet) = PacketView::parse(packet) else {
         return Access::Deny;
     };

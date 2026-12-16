@@ -110,6 +110,8 @@ pub struct State {
     /// 仅索引未删除的规则。恢复检查点和重放提交均通过 materialize 重建。
     acl_index: BTreeMap<(NodeId, ResourceId), BTreeSet<RuleId>>,
     packet_rules: BTreeMap<RuleId, PacketRuleEntry>,
+    /// 逐包匹配只遍历未删除的规则，保留过期时间供查询时判断。
+    packet_filters: Vec<PacketFilterRule>,
     firewall_rules: BTreeMap<([u8; 32], RuleId), FirewallRuleEntry>,
     pools: BTreeMap<PoolId, PoolEntry>,
     claims: BTreeMap<AddressClaimId, AddressClaimEntry>,
@@ -154,6 +156,7 @@ impl State {
             rules: BTreeMap::new(),
             acl_index: BTreeMap::new(),
             packet_rules: BTreeMap::new(),
+            packet_filters: Vec::new(),
             firewall_rules: BTreeMap::new(),
             pools: BTreeMap::new(),
             claims: BTreeMap::new(),
@@ -714,26 +717,21 @@ impl State {
     }
 
     pub fn has_active_packet_rules(&self, at: u64) -> bool {
-        self.packet_rules
-            .values()
-            .any(|entry| entry.deleted.is_none() && at < entry.rule.valid_until)
+        self.packet_filters.iter().any(|rule| at < rule.valid_until)
     }
 
-    /// Evaluate currently valid packet rules; an unavailable state denies.
+    /// 治理不可用时拒绝报文，已删除的历史规则不参与匹配。
     pub fn packet_acl(&self, src: NodeId, dst: NodeId, packet: &[u8], at: u64) -> Access {
         if self.unavailable {
             return Access::Deny;
         }
-        let rules: Vec<_> = self
-            .packet_rules
-            .values()
-            .filter(|entry| entry.deleted.is_none() && at < entry.rule.valid_until)
-            .map(|entry| entry.rule.clone())
-            .collect();
-        evaluate_packet_rules(&rules, src, dst, packet)
+        let rules = self
+            .packet_filters
+            .iter()
+            .filter(|rule| at < rule.valid_until);
+        packet_acl::evaluate_validated(rules, src, dst, packet)
     }
 
-    /// Current packet rule and its version, including expired rules.
     /// All committed packet rules and their versions, including expired rules.
     pub fn configured_packet_acls(&self) -> Vec<(PacketFilterRule, OpId)> {
         self.packet_rules
@@ -1279,9 +1277,11 @@ impl State {
                 "members",
             ),
             Action::PutPacketAclRule(rule) => (
-                self.packet_rules.len(),
+                self.packet_filters.len(),
                 MAX_PACKET_RULES,
-                self.packet_rules.contains_key(&rule.rule),
+                self.packet_rules
+                    .get(&rule.rule)
+                    .is_some_and(|entry| entry.deleted.is_none()),
                 "packet_rules",
             ),
             Action::ReserveAddress(claim) => (
@@ -1393,6 +1393,12 @@ impl State {
                 }
             }
             Action::PutPacketAclRule(rule) => {
+                if let Some(current) = self.packet_filters.iter_mut().find(|r| r.rule == rule.rule)
+                {
+                    current.clone_from(rule);
+                } else {
+                    self.packet_filters.push(rule.clone());
+                }
                 self.packet_rules.insert(
                     rule.rule,
                     PacketRuleEntry {
@@ -1403,6 +1409,7 @@ impl State {
                 );
             }
             Action::RemovePacketAclRule(remove) => {
+                self.packet_filters.retain(|rule| rule.rule != remove.rule);
                 if let Some(entry) = self.packet_rules.get_mut(&remove.rule) {
                     entry.deleted = Some(id);
                 }
