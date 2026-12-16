@@ -145,12 +145,8 @@ fn export_parse_and_plan_are_stable_after_compaction() {
     assert_eq!(json["to_add"], serde_json::json!([]));
     assert_eq!(json["packet_acl_specs"][0]["rule"], hex(&[8; 16]));
     assert_eq!(json["packet_acl_specs"][0]["valid_until"], "permanent");
-    assert!(
-        clean
-            .summary
-            .to_string()
-            .contains("2 desired packet ACL rules")
-    );
+    assert_eq!(clean.summary.packet_acl_specs.len(), 2);
+    assert_eq!(json["packet_acl_specs"].as_array().unwrap().len(), 2);
 }
 
 #[test]

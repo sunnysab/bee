@@ -464,6 +464,10 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
     args.finish()?;
     let (plan, view) = client.plan(Path::new(file))?;
     if plan.actions.is_empty() {
+        if !client.json {
+            super::display::network_apply(&plan.summary, &[])?;
+            return Ok(());
+        }
         return client.output(&json!({"state":"unchanged","operations":[],"summary":plan.summary}));
     }
     let mut writer = signing.open(client)?;
@@ -493,7 +497,15 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
             }
             outcomes.push(result);
         }
-        client.output_mutation(&json!({"state":outcomes.last().and_then(|last|last["state"].as_str()),"operations":outcomes,"summary":plan.summary}))
+        if client.json {
+            let state = outcomes.last().and_then(|last| last["state"].as_str());
+            client.output_mutation(
+                &json!({"state":state,"operations":outcomes,"summary":plan.summary}),
+            )
+        } else {
+            super::display::network_apply(&plan.summary, &outcomes)
+                .map_err(|error| CliError(format!("MANAGEMENT_RESULT_UNDELIVERED: {error}"), 4))
+        }
     })();
     result.map_err(|mut error: CliError| {
         if !submitted.is_empty() {

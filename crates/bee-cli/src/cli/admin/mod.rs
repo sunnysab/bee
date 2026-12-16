@@ -1,6 +1,7 @@
 //! 在本地管理请求发出前解析业务字段。
 mod client;
 pub(super) mod commands;
+mod display;
 mod epoch;
 mod governance;
 mod operations;
@@ -379,7 +380,7 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             args.finish()?;
             let (plan, view) = client.plan(Path::new(file))?;
             if !client.json {
-                write!(std::io::stdout().lock(), "{}", plan.summary)?;
+                display::network_plan(&mut std::io::stdout().lock(), &plan.summary)?;
                 return Ok(());
             }
             json!({"view":view,"summary":plan.summary,"actions":plan.actions.into_iter().map(ActionDto::from).collect::<Vec<_>>()})

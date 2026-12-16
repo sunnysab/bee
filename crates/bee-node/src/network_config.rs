@@ -1275,30 +1275,6 @@ pub struct PlanEntry {
     pub id: String,
 }
 
-impl fmt::Display for NetworkPlanSummary {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "{} to add, {} to update, {} to remove, {} unchanged; {} desired packet ACL rules",
-            self.to_add.len(),
-            self.to_update.len(),
-            self.to_remove.len(),
-            self.unchanged.len(),
-            self.packet_acl_specs.len()
-        )?;
-        for (label, entries) in [
-            ("add", &self.to_add),
-            ("update", &self.to_update),
-            ("remove", &self.to_remove),
-        ] {
-            for entry in entries {
-                writeln!(f, "{label} {} {}", entry.section, entry.id)?;
-            }
-        }
-        Ok(())
-    }
-}
-
 #[derive(Default)]
 struct Delta {
     removals: Vec<Action>,

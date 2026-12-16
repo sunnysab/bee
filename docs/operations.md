@@ -181,7 +181,7 @@ Linux 用户态节点在以下情况下短暂推迟读取 UDP。
 
 `network-<id>.toml` 描述 `network`（12 位小写十六进制）、`epoch`、可选 `realm`（16 字节十六进制）及网络范围成员、ACL、地址池与保留、Guest 和连通性策略。它不是 `bee member join --network` 所读取的入网 profile，也不含本机端口、引导路径和 socket。有效期可写 `"permanent"`、Unix 秒整数或规范十进制字符串；超出 TOML 有符号范围的 epoch / generation 使用十进制字符串。ACL 选一个 `rule`（16 字节 hex）或稳定 `id`（1–128 个 ASCII 字母数字、`_-.`），及一个 `target_node` 或 `resource`；地址池 CIDR 无主机位。
 
-从确认状态导出或生成差异时，检查 `to_add`、`to_update`、`to_remove`、`unchanged`。省略成员、ACL 或保留可计划移除；省略 Guest / 连通性策略将禁用，省略地址池保留。声明里的 `packet_acl` 单列，不会转换为节点/资源 ACL。计划不是签名或提交，跨节点传播只认治理根确认的签名事实。导出接口见[管理 API](management-api.md)。
+`network plan` 默认按变更类型列出配置节名和标识。使用 `--json` 时检查 `to_add`、`to_update`、`to_remove`、`unchanged`。省略成员、ACL 或保留可计划移除；省略 Guest / 连通性策略将禁用，省略地址池保留。声明里的 `packet_acl` 单列，不会转换为节点/资源 ACL。`network apply` 默认逐项显示操作 ID 和提交状态。已排队的操作仍需查询确认。治理视图就绪和内核路由版本可用都不能单独证明应用已经连通。生成计划不会签名或提交，跨节点传播只认治理根确认的签名事实。导出接口见[管理 API](management-api.md)。
 
 ## 持久文件及容量
 
