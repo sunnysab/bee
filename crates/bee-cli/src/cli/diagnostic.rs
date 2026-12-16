@@ -88,6 +88,58 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "MANAGEMENT_ZERO_REALM" => "地址域 ID 不能全为零",
         "MANAGEMENT_ZERO_RESOURCE" => "资源 ID 不能全为零",
 
+        // 成员运行配置与持久状态。
+        "BAD_SERVICE_CONFIG_OR_COMMAND" => {
+            "请核对成员配置文件 node.toml 的字段、类型和取值范围。"
+        }
+        "BAD_CONNECTIVITY_CONFIG" => {
+            "请核对成员配置中的连通性、端口映射和 DHT 设置。"
+        }
+        "BAD_PATH_MODE" => "path_mode 只支持 failover、flow_balance 或 aggregate。",
+        "BAD_AGGREGATE_CONFIG" | "AGGREGATE_NOT_CONFIGURED" => {
+            "path_mode 为 aggregate 时必须提供合法的 aggregate 配置，其他模式不应配置该项。"
+        }
+        "BAD_RESOURCE_LIMITS" => "请核对成员配置中的资源限制、队列和容量取值。",
+        "BAD_BIND_ADDRESSES" => "请核对 --bind 或配置中的监听地址、接口名和端口。",
+        "BIND_AUTO_EMPTY" => {
+            "自动选择监听地址时没有可用地址，请显式配置 --bind 或检查本机接口。"
+        }
+        "NO_SOCKET_FAMILY" => {
+            "本机缺少所需地址族的监听套接字，请核对 bind 配置和平台支持。"
+        }
+        "SELF_TICKET_MISMATCH" => "成员票据主体与本机身份不一致，请重新申请匹配的成员票据。",
+        "STATE_PAIR_MISMATCH" | "SERVICE_STATE_PAIR_MISMATCH" => {
+            "状态目录中的序号日志与状态文件不配对，请核对目录内容或重新初始化。"
+        }
+        "SEQUENCE_EXHAUSTED" => "成员序号已耗尽，请重新入网以建立新的序号空间。",
+        "AUTHORIZATION_STORE_REQUIRED"
+        | "MANAGEMENT_STATE_REQUIRED"
+        | "SERVICE_STATE_REQUIRED" => {
+            "恢复启动缺少所需的持久状态文件，请核对状态目录或重新入网。"
+        }
+        "MEMBER_RESTORE_REQUIRED" => {
+            "恢复启动所需的首次启动标记或状态不可用，请核对状态目录权限和内容。"
+        }
+        "UNSAFE_FIRST_START_MARKER" => {
+            "首次启动标记不是受保护的普通文件，请核对服务状态目录。"
+        }
+        "UNSAFE_SERVICE_DIRECTORY" => "服务状态目录必须属于当前用户且仅本人可访问。",
+        "UNSAFE_ADMIN_SOCKET" | "UNSAFE_CONTROL_SOCKET" => {
+            "控制入口路径必须属于当前用户、权限符合要求且不是符号链接。"
+        }
+        "PEERING_STALE_GRANT" => "跨网授权版本已过期，请重新签发并部署最新授权。",
+        "PEERING_GRANT_SYNC_FAILED" => {
+            "跨网授权同步失败，请核对两端配置、授权文件和角色。"
+        }
+        "EXPOSURE_DISABLED" => "当前成员配置未启用 Exposure，请核对 exposure_enabled。",
+        "EXPOSURE_REQUIRES_HOST_MODE" | "GUEST_HOST_REQUIRES_HOST_MODE"
+        | "PROXY_REQUIRES_HOST_MODE" => {
+            "该功能需要 host 模式，请使用 --mode host 或调整成员配置。"
+        }
+        "EXPOSURE_LISTEN_CONFLICT" => {
+            "Exposure 监听地址与现有服务冲突，请改用其他地址或端口。"
+        }
+
         // 结果未确认时先核对现状，避免重放已经生效的写入。
         "CONTROL_RESULT_UNKNOWN" | "RESULT_UNKNOWN" => {
             "操作结果未确认；请先查询当前状态，不要更换幂等键重放。"
