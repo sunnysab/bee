@@ -2,7 +2,7 @@
 mod target;
 
 use bee_core::membership::{TICKET_LEN, Ticket};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -237,7 +237,7 @@ fn ticket_check(
     config: &Value,
     owner: u32,
     now: u64,
-    status: Option<&Value>,
+    status: Option<&bee::NodeStatus>,
 ) -> Result<String, String> {
     let path = path_field(config, "ticket_file")?;
     let (bytes, _) = read_file(path, Some(owner), TICKET_LEN as u64)?;
@@ -263,10 +263,9 @@ fn ticket_check(
         return Err("成员票据已撤销".into());
     }
     let matched = if let Some(status) = status {
-        let node =
-            bee_node::management_rpc::hex(&bee_core::identity::node_id(&ticket.claims.subject));
-        let network = bee_node::management_rpc::hex(&ticket.claims.network);
-        if status["node_id"] != node || status["network_id"] != network {
+        if status.node_id != bee_core::identity::node_id(&ticket.claims.subject)
+            || status.network_id != ticket.claims.network
+        {
             return Err("成员票据与运行中的成员身份或网络不一致".into());
         }
         "已核对运行中的身份和网络"
@@ -387,12 +386,22 @@ fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool),
         !ephemeral.is_empty(),
     ))
 }
-fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Value, String> {
-    let params = target.map_or_else(|| json!({}), |t| json!({"peering_target": t.ip}));
-    bee::Client::new(socket)
-        .call("node.status", params)
-        .map_err(|error| format!("无法读取 {} 的运行状态，{error}", socket.display()))
+/// 所有诊断项读取同一次 RPC 的结果，路径和治理扩展保留在原始响应中。
+struct Status {
+    node: bee::NodeStatus,
+    details: Value,
 }
+
+fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Status, String> {
+    let params = target.map_or_else(|| json!({}), |t| json!({"peering_target": t.ip}));
+    let details = bee::Client::new(socket)
+        .call("node.status", params)
+        .map_err(|error| format!("无法读取 {} 的运行状态，{error}", socket.display()))?;
+    let node = bee::NodeStatus::deserialize(&details)
+        .map_err(|_| format!("{} 返回的成员状态格式无效", socket.display()))?;
+    Ok(Status { node, details })
+}
+
 fn legacy_status(socket: &Path) -> Result<Value, String> {
     let value =
         bee_node::control(socket, r#"{"op":"status"}"#).map_err(|error| error.to_string())?;
@@ -652,7 +661,7 @@ fn inspect(options: &Options) -> Report {
         match status
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|s| compare_ports(&config, s))
+            .and_then(|s| compare_ports(&config, &s.details))
         {
             Ok((message, interface, ephemeral)) => {
                 report.add("ports", Level::Ok, message);
@@ -682,18 +691,20 @@ fn inspect(options: &Options) -> Report {
             .map_err(|e| e.to_string());
         report.result(
             "ticket",
-            now.as_ref()
-                .map_err(Clone::clone)
-                .and_then(|now| ticket_check(&config, owner, *now, status.as_ref().ok())),
+            now.as_ref().map_err(Clone::clone).and_then(|now| {
+                ticket_check(&config, owner, *now, status.as_ref().ok().map(|s| &s.node))
+            }),
         );
         match &status {
-            Ok(value)
-                if value["management"]["enabled"] == true
-                    && value["management_ready"] == true
-                    && value["head"]["seq"]
-                        .as_str()
-                        .and_then(|sequence| sequence.parse::<u64>().ok())
-                        .is_some() =>
+            Ok(Status {
+                node,
+                details: value,
+            }) if value["management"]["enabled"] == true
+                && node.management_ready
+                && value["head"]["seq"]
+                    .as_str()
+                    .and_then(|sequence| sequence.parse::<u64>().ok())
+                    .is_some() =>
             {
                 report.add(
                     "governance",
@@ -704,7 +715,7 @@ fn inspect(options: &Options) -> Report {
                     ),
                 );
             }
-            Ok(value) => report.add(
+            Ok(Status { details: value, .. }) => report.add(
                 "governance",
                 Level::Error,
                 format!("治理运行视图不可用: {}", value["management"]),
@@ -715,7 +726,7 @@ fn inspect(options: &Options) -> Report {
                 format!("无法读取运行中的治理视图: {error}"),
             ),
         }
-        if let (Ok(value), Ok(now)) = (&status, now) {
+        if let (Ok(Status { details: value, .. }), Ok(now)) = (&status, now) {
             if let Some(mappings) = value["peering"]["mappings"].as_array() {
                 if mappings.is_empty()
                     && (config.get("peering").is_some() || config.get("peering_dynamic").is_some())
@@ -783,6 +794,7 @@ fn inspect(options: &Options) -> Report {
             }
         }
     }
+    let status = status.map(|status| status.details);
     if selected(options, Section::Dataplane) {
         let (level, detail) = match &status {
             Ok(value) => dataplane(value),

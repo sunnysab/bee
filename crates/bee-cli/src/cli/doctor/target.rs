@@ -1,5 +1,5 @@
 //! 对照目标业务与本机配置、运行状态，不发起连接。
-use super::{Level, Report, gateway_checks, legacy_status, peering_advice};
+use super::{Level, Report, Status, gateway_checks, legacy_status, peering_advice};
 use bee_core::{
     PeerContextId,
     management::{Effect, PacketProto},
@@ -24,9 +24,9 @@ fn entries(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
-fn context_id(status: &Value, mapping: &Value) -> Option<String> {
+fn context_id(status: &bee::NodeStatus, mapping: &Value) -> Option<String> {
     let local = (
-        decode(status["network_id"].as_str()?).ok()?,
+        status.network_id,
         decode(mapping["local_gateway"].as_str()?).ok()?,
     );
     let remote = (
@@ -41,7 +41,7 @@ impl Target {
         &self,
         report: &mut Report,
         config: &Value,
-        status: Result<Value, String>,
+        status: Result<Status, String>,
         socket: Option<&Path>,
     ) {
         let (protocol, number) = match self.protocol {
@@ -57,39 +57,21 @@ impl Target {
                 self.ip, self.port
             ),
         );
-        let status = status.unwrap_or_else(|error| {
-            report.add(
-                "node_status",
-                Level::Error,
-                format!("{error}，请核对成员进程和控制套接字权限"),
-            );
-            Value::Null
-        });
-        let (family, field) = if self.ip.is_ipv4() {
-            ("IPv4", "node_ipv4")
-        } else {
-            ("IPv6", "node_ipv6")
+        let status = match status {
+            Ok(status) => {
+                self.address(report, &status.node);
+                Some(status)
+            }
+            Err(error) => {
+                report.add(
+                    "node_status",
+                    Level::Error,
+                    format!("{error}，请核对成员进程和控制套接字权限"),
+                );
+                None
+            }
         };
-        if status[field] == self.ip.to_string() {
-            report.add(
-                "address",
-                Level::Ok,
-                "目标是本机报告的业务地址，请核对本机服务监听",
-            );
-        } else if status["address_forwarding_ready"] == false {
-            report.add(
-                "address",
-                Level::Warning,
-                "本机地址转发未就绪，请核对成员地址分配和治理状态",
-            );
-        } else if status["address_forwarding_ready"] == true && status[field].is_null() {
-            report.add(
-                "address",
-                Level::Warning,
-                format!("本机尚无可用的 {family} 业务地址。若从本机发起连接，请用 bee member status --json 查看 {field}。启动后等待地址确认，持续为空时核对地址池和成员分配"),
-            );
-        }
-        self.peering(report, config, &status);
+        self.peering(report, config, status.as_ref());
         self.acl(report, config);
         if let Some(socket) = socket {
             match legacy_status(socket) {
@@ -270,14 +252,42 @@ impl Target {
         }
     }
 
-    fn peering(&self, report: &mut Report, config: &Value, status: &Value) {
+    fn address(&self, report: &mut Report, node: &bee::NodeStatus) {
+        let (family, field, address) = match self.ip {
+            IpAddr::V4(_) => ("IPv4", "node_ipv4", node.ipv4.map(IpAddr::V4)),
+            IpAddr::V6(_) => ("IPv6", "node_ipv6", node.ipv6.map(IpAddr::V6)),
+        };
+        if address == Some(self.ip) {
+            report.add(
+                "address",
+                Level::Ok,
+                "目标是本机报告的业务地址，请核对本机服务监听",
+            );
+        } else if !node.address_forwarding_ready {
+            report.add(
+                "address",
+                Level::Warning,
+                "本机地址转发未就绪，请核对成员地址分配和治理状态",
+            );
+        } else if address.is_none() {
+            report.add(
+                "address",
+                Level::Warning,
+                format!("本机尚无可用的 {family} 业务地址。若从本机发起连接，请用 bee member status --json 查看 {field}。启动后等待地址确认，持续为空时核对地址池和成员分配"),
+            );
+        }
+    }
+
+    fn peering(&self, report: &mut Report, config: &Value, status: Option<&Status>) {
         let dynamic = &config["peering_dynamic"];
         let dynamic = if dynamic.is_object() {
             std::slice::from_ref(dynamic)
         } else {
             entries(dynamic)
         };
-        let mappings = entries(&status["peering"]["mappings"]);
+        let mappings = status
+            .map(|s| entries(&s.details["peering"]["mappings"]))
+            .unwrap_or_default();
         let mut configured = false;
         for mapping in entries(&config["peering"]).iter().chain(dynamic) {
             for prefix in entries(&mapping["import_prefixes"])
@@ -291,7 +301,7 @@ impl Target {
                     detail.push_str(&format!("，配置的本侧网关 {gateway}"));
                 }
                 report.add("peering", Level::Ok, detail);
-                if let Some(expected) = context_id(status, mapping)
+                if let Some(expected) = status.and_then(|s| context_id(&s.node, mapping))
                     && !mappings
                         .iter()
                         .any(|m| m["context"] == expected && m["target_route"].is_string())
@@ -347,7 +357,7 @@ impl Target {
             }
             report.add("gateway", level, detail);
         }
-        if configured && !matched && status.is_object() {
+        if configured && !matched && status.is_some() {
             report.add(
                 "gateway",
                 Level::Warning,
