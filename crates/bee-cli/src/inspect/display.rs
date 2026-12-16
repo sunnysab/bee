@@ -7,7 +7,7 @@ use bee_core::Result;
 use serde_json::Value;
 use std::{io::Write, path::Path};
 
-impl StatusView {
+impl StatusView<'_> {
     fn capability(&self) -> &'static str {
         match (self.native, self.native_closed) {
             (false, _) => "未提供",
@@ -210,25 +210,25 @@ pub(super) fn show(
     writeln!(
         out,
         "  网桥  读取={} 写入={} 丢弃={} 已发送={} 排队={}",
-        count(&view.bridge, "reads"),
-        count(&view.bridge, "writes"),
-        count(&view.bridge, "dropped"),
-        count(&view.bridge, "sent"),
-        count(&view.bridge, "queued_packets"),
+        count(view.bridge, "reads"),
+        count(view.bridge, "writes"),
+        count(view.bridge, "dropped"),
+        count(view.bridge, "sent"),
+        count(view.bridge, "queued_packets"),
     )?;
     writeln!(
         out,
         "  组网转发  发送数据={} 已交付={} 丢弃={}",
-        count(&view.mesh, "sent_data"),
-        count(&view.mesh, "delivered"),
-        count(&view.mesh, "dropped"),
+        count(view.mesh, "sent_data"),
+        count(view.mesh, "delivered"),
+        count(view.mesh, "dropped"),
     )?;
     if view.mesh.get("reassembly_expired").is_some() {
         writeln!(
             out,
             "  分片重组  过期={} 淘汰={}",
-            number(&view.mesh, "reassembly_expired", BAD)?,
-            number(&view.mesh, "reassembly_evicted", BAD)?,
+            number(view.mesh, "reassembly_expired", BAD)?,
+            number(view.mesh, "reassembly_evicted", BAD)?,
         )?;
     }
     for (name, title) in [("path_wait", "路径等待"), ("aggregate_queue", "聚合队列")] {
@@ -251,7 +251,7 @@ pub(super) fn show(
             write!(
                 out,
                 " 过期={}",
-                number(&view.bridge, "path_wait_expired", BAD)?
+                number(view.bridge, "path_wait_expired", BAD)?
             )?;
         }
         writeln!(out)?;
@@ -401,20 +401,20 @@ fn show_peer(
     out: &mut impl Write,
 ) -> Result<()> {
     writeln!(out)?;
-    let node = &peer.node;
+    let node = peer.node;
     let short = |len| {
         node.get(..len)
             .filter(|prefix| prefix.is_ascii())
             .map(|prefix| format!("{prefix}…"))
-            .unwrap_or_else(|| node.clone())
+            .unwrap_or_else(|| node.to_owned())
     };
-    if let Some(name) = &peer.name {
+    if let Some(name) = peer.name {
         writeln!(out, "对端  {} ({})", name.escape_debug(), short(8))?;
     } else {
         writeln!(out, "对端  {}", short(16))?;
     }
     // 邻居事实只对真邻居存在；不是邻居就不写这些行，免得被读成"没有 hop epoch"。
-    if let Some(neighbor) = view.neighbors.get(&peer.node) {
+    if let Some(neighbor) = view.neighbors.get(peer.node) {
         if !neighbor.configured.is_empty() {
             writeln!(out, "  配置地址  {}", neighbor.configured.join(", "))?;
         }
@@ -423,7 +423,7 @@ fn show_peer(
         }
         writeln!(out, "  已安装逐跳密钥  {}", yes_no(neighbor.hop_epoch))?;
         writeln!(out, "  已验证地址对  {}", neighbor.validated_tuples)?;
-        for pmtu in &neighbor.pmtu {
+        for pmtu in neighbor.pmtu {
             write!(
                 out,
                 "  PMTU  {} {} 套接字={} 状态={}",
@@ -434,7 +434,7 @@ fn show_peer(
             )?;
             write_mtu_probe(out, pmtu)?;
         }
-        for probe in &neighbor.probes {
+        for probe in neighbor.probes {
             let metrics = &probe["metrics"];
             writeln!(
                 out,
@@ -475,7 +475,7 @@ fn show_peer(
             "  路径  {} 类型={} 本地={}",
             path.path, path.kind, path.local,
         )?;
-        if let Some(dev) = &path.dev {
+        if let Some(dev) = path.dev {
             write!(out, " 网卡={dev}")?;
         }
         writeln!(
@@ -484,7 +484,7 @@ fn show_peer(
             path.remote,
             expiry(path.expires_at_ms, monotonic),
         )?;
-        let Some(metrics) = view.metrics.get(&path.path) else {
+        let Some(metrics) = view.metrics.get(path.path) else {
             continue;
         };
         let tx_frames: u64 = metrics

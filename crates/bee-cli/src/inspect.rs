@@ -60,17 +60,11 @@ fn text<'a>(value: &'a Value, key: &str, code: &'static str) -> Result<&'a str> 
 }
 
 /// 可选的字符串数组：缺失当空列表，不打印占位。
-fn strings(value: &Value, key: &str) -> Vec<String> {
+fn strings<'a>(value: &'a Value, key: &str) -> Vec<&'a str> {
     value
         .get(key)
         .and_then(Value::as_array)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
+        .map(|values| values.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default()
 }
 
@@ -134,32 +128,31 @@ fn statistics_monotonic(socket: &Path) -> Option<u64> {
 }
 
 /// `scheduler.paths[]` 的一项：已安装路径的 status 视图。
-struct InstalledPath {
-    path: String,
-    peer: String,
-    next_hop: String,
+struct InstalledPath<'a> {
+    path: &'a str,
+    peer: &'a str,
+    next_hop: &'a str,
     kind: String,
-    local: String,
-    dev: Option<String>,
-    remote: String,
+    local: &'a str,
+    dev: Option<&'a str>,
+    remote: &'a str,
     expires_at_ms: u64,
 }
 
-impl InstalledPath {
-    fn parse(value: &Value, code: &'static str) -> Result<Self> {
+impl<'a> InstalledPath<'a> {
+    fn parse(value: &'a Value, code: &'static str) -> Result<Self> {
         Ok(Self {
-            path: text(value, "path", code)?.to_string(),
-            peer: text(value, "peer", code)?.to_string(),
-            next_hop: text(value, "next_hop", code)?.to_string(),
+            path: text(value, "path", code)?,
+            peer: text(value, "peer", code)?,
+            next_hop: text(value, "next_hop", code)?,
             // status 用 Debug 名字给出传输种类，输出统一成小写。
             kind: text(value, "kind", code)?.to_ascii_lowercase(),
-            local: text(value, "local", code)?.to_string(),
+            local: text(value, "local", code)?,
             dev: value
                 .get("dev")
                 .and_then(Value::as_str)
-                .filter(|dev| !dev.is_empty())
-                .map(str::to_owned),
-            remote: text(value, "remote", code)?.to_string(),
+                .filter(|dev| !dev.is_empty()),
+            remote: text(value, "remote", code)?,
             expires_at_ms: number(value, "expires_at_ms", code)?,
         })
     }
@@ -269,47 +262,46 @@ fn transports_of(values: &[Value], frames: &str, code: &'static str) -> Result<[
 }
 
 /// `diagnostics.neighbors[]` 的一项：只对真邻居存在。
-struct Neighbor {
-    configured: Vec<String>,
-    live: Vec<String>,
+struct Neighbor<'a> {
+    configured: Vec<&'a str>,
+    live: Vec<&'a str>,
     hop_epoch: bool,
     validated_tuples: u64,
-    probes: Vec<Value>,
-    pmtu: Vec<Value>,
+    probes: &'a [Value],
+    pmtu: &'a [Value],
 }
 
 /// 一个远端成员。`active_paths` 为 `None` 表示它只出现在 `scheduler.paths` 里，
 /// 不是 `diagnostics.reachable` 成员，因此没有成员级计数可写。
-struct PeerView {
-    node: String,
-    name: Option<String>,
+struct PeerView<'a> {
+    node: &'a str,
+    name: Option<&'a str>,
     active_paths: Option<u64>,
 }
 
 /// `status` 响应的只读整理结果，`show` 与 `stats` 共用同一份字段解读。
-struct StatusView {
+struct StatusView<'a> {
     members: u64,
-    bridge: Value,
-    mesh: Value,
+    bridge: &'a Value,
+    mesh: &'a Value,
     native: bool,
     native_closed: bool,
-    /// Which transport policy the daemon runs: `"file"` for a verified host policy document,
-    /// `"direct"` for the production policy that carries no allowlist.
+    /// 只读取节点报告的传输策略，不从原生传输能力推断。
     policy: &'static str,
-    mode: Option<String>,
+    mode: Option<&'a str>,
     paths_total: u64,
     flows_total: u64,
-    paths: Vec<InstalledPath>,
-    metrics: BTreeMap<String, Metrics>,
-    neighbors: BTreeMap<String, Neighbor>,
-    peers: Vec<PeerView>,
+    paths: Vec<InstalledPath<'a>>,
+    metrics: BTreeMap<&'a str, Metrics>,
+    neighbors: BTreeMap<&'a str, Neighbor<'a>>,
+    peers: Vec<PeerView<'a>>,
 }
 
-impl StatusView {
-    fn parse(status: &Value, code: &'static str) -> Result<Self> {
+impl<'a> StatusView<'a> {
+    fn parse(status: &'a Value, code: &'static str) -> Result<Self> {
         // 这两块原样交给 `stats`，只校验它们是对象。
-        let bridge = object(status, "bridge", code)?.clone();
-        let mesh = object(status, "mesh", code)?.clone();
+        let bridge = object(status, "bridge", code)?;
+        let mesh = object(status, "mesh", code)?;
         let capability = object(status, "capability", code)?;
         let scheduler = object(status, "scheduler", code)?;
         let paths = array(scheduler, "paths", code)?
@@ -320,7 +312,7 @@ impl StatusView {
             .iter()
             .map(|entry| {
                 Ok((
-                    text(entry, "path", code)?.to_string(),
+                    text(entry, "path", code)?,
                     Metrics::parse(object(entry, "metrics", code)?, code)?,
                 ))
             })
@@ -330,7 +322,7 @@ impl StatusView {
             .iter()
             .map(|neighbor| {
                 Ok((
-                    text(neighbor, "peer", code)?.to_string(),
+                    text(neighbor, "peer", code)?,
                     Neighbor {
                         configured: strings(neighbor, "configured"),
                         live: strings(neighbor, "live_endpoints"),
@@ -339,45 +331,44 @@ impl StatusView {
                         probes: neighbor
                             .get("probes")
                             .and_then(Value::as_array)
-                            .cloned()
+                            .map(Vec::as_slice)
                             .unwrap_or_default(),
                         pmtu: neighbor
                             .get("pmtu")
                             .and_then(Value::as_array)
-                            .cloned()
+                            .map(Vec::as_slice)
                             .unwrap_or_default(),
                     },
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let mut peers = array(diagnostics, "reachable", code)?
-            .iter()
-            .map(|reachable| {
-                Ok(PeerView {
-                    node: text(reachable, "peer", code)?.to_string(),
-                    name: None,
-                    active_paths: Some(number(reachable, "active_paths", code)?),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // paths 里出现、却不在 reachable 的对端仍要列出，中继下一跳不会从 show 里消失。
-        for path in &paths {
-            if !peers.iter().any(|peer| peer.node == path.peer) {
-                peers.push(PeerView {
-                    node: path.peer.clone(),
-                    name: None,
-                    active_paths: None,
-                });
+        let mut names = BTreeMap::new();
+        if let Some(entries) = status.get("peers").and_then(Value::as_array) {
+            for entry in entries {
+                if let Some(node) = entry["node"].as_str() {
+                    names.entry(node).or_insert_with(|| entry["name"].as_str());
+                }
             }
         }
-        if let Some(names) = status.get("peers").and_then(Value::as_array) {
-            for peer in &mut peers {
-                peer.name = names
-                    .iter()
-                    .find(|entry| entry.get("node").and_then(Value::as_str) == Some(&peer.node))
-                    .and_then(|entry| entry.get("name"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+        let mut peers = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        // 先保留可达成员的报告顺序，再补上只出现在路径明细中的对端。
+        for reachable in array(diagnostics, "reachable", code)? {
+            let node = text(reachable, "peer", code)?;
+            seen.insert(node);
+            peers.push(PeerView {
+                node,
+                name: names.get(node).copied().flatten(),
+                active_paths: Some(number(reachable, "active_paths", code)?),
+            });
+        }
+        for path in &paths {
+            if seen.insert(path.peer) {
+                peers.push(PeerView {
+                    node: path.peer,
+                    name: names.get(path.peer).copied().flatten(),
+                    active_paths: None,
+                });
             }
         }
         Ok(Self {
@@ -394,10 +385,7 @@ impl StatusView {
                 _ => "unknown",
             },
             // 没有控制器配置时 status 给 null，这里只说没有模式，不猜一个默认值。
-            mode: scheduler
-                .get("mode")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            mode: scheduler.get("mode").and_then(Value::as_str),
             paths_total: number(scheduler, "paths_total", code)?,
             flows_total: number(scheduler, "flows_total", code)?,
             paths,
@@ -428,7 +416,7 @@ impl StatusView {
     fn observed(&self, peer: &str) -> &'static str {
         let mut observed = "none";
         for path in self.paths.iter().filter(|path| path.peer == peer) {
-            if let Some(metrics) = self.metrics.get(&path.path)
+            if let Some(metrics) = self.metrics.get(path.path)
                 && !metrics.silent()
             {
                 match metrics.observed() {

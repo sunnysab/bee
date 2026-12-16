@@ -180,11 +180,11 @@ fn path_stats<'a>(
     path: &'a InstalledPath,
     monotonic: Option<u64>,
 ) -> PathStats<'a> {
-    let metrics = view.metrics_of(&path.path);
+    let metrics = view.metrics_of(path.path);
     PathStats {
-        path: &path.path,
-        peer: &path.peer,
-        next_hop: &path.next_hop,
+        path: path.path,
+        peer: path.peer,
+        next_hop: path.next_hop,
         direct: path.direct(),
         kind: &path.kind,
         expires_in_ms: monotonic.map(|now| expires_in(path.expires_at_ms, now)),
@@ -200,15 +200,15 @@ fn path_stats<'a>(
 /// 一个 reachable 成员的详情；只出现在 paths 里的对端没有成员计数，不在这里编造。
 fn member_stats<'a>(view: &'a StatusView, peer: &'a PeerView) -> Option<MemberStats<'a>> {
     let active_paths = peer.active_paths?;
-    let neighbor = view.neighbors.get(&peer.node);
+    let neighbor = view.neighbors.get(peer.node);
     Some(MemberStats {
-        node: &peer.node,
+        node: peer.node,
         active_paths,
         hop_epoch_installed: neighbor.map(|neighbor| neighbor.hop_epoch),
         validated_tuples: neighbor.map(|neighbor| neighbor.validated_tuples),
-        neighbor_probes: neighbor.map(|neighbor| neighbor.probes.as_slice()),
-        route: view.route(&peer.node),
-        observed: view.observed(&peer.node),
+        neighbor_probes: neighbor.map(|neighbor| neighbor.probes),
+        route: view.route(peer.node),
+        observed: view.observed(peer.node),
     })
 }
 
@@ -230,10 +230,10 @@ fn document<'a>(view: &'a StatusView, snapshot: &'a Snapshot<'_>) -> Document<'a
             closed: view.native_closed,
             policy: view.policy,
         },
-        bridge: &view.bridge,
-        mesh: &view.mesh,
+        bridge: view.bridge,
+        mesh: view.mesh,
         scheduler: SchedulerStats {
-            mode: view.mode.as_deref().unwrap_or("none"),
+            mode: view.mode.unwrap_or("none"),
             paths_total: view.paths_total,
             flows_total: view.flows_total,
             direct_paths: direct as u64,
