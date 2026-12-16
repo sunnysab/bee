@@ -1,4 +1,4 @@
-# bee.service 启动前需要 bee 账户和状态目录；安装和升级时按相同规则创建。
+# bee@.service 启动前需要 bee 账户和状态目录；安装和升级时按相同规则创建。
 
 # 逐条核对 tmpfiles 的期望：存在、是普通目录、属主与权限一致。任一项不符都打印实际值
 # 并返回非零，不让安装「看起来成功」。
@@ -21,6 +21,7 @@ verify_directories() {
         fi
     done <<'PATHS'
 /etc/bee root:root 755
+/etc/bee/networks.d root:root 755
 /etc/bee/member bee:bee 700
 /var/lib/bee bee:bee 700
 /run/bee bee:bee 755
@@ -38,11 +39,8 @@ prepare_member() {
 post_install() {
     prepare_member || return 1
     echo 'Bee CLI 已安装，但服务未启用、未启动。'
-    echo '已建好 /etc/bee/member（bee:bee 0700）与 /var/lib/bee。准备好成员配置与状态后执行'
-    echo '  sudo systemctl enable --now bee.service'
-    if [[ -f /usr/share/doc/bee-apiary/apiary-install.md ]]; then
-        echo '身份、管理员密钥与 member.toml 的完整引导见 /usr/share/doc/bee-apiary/apiary-install.md。'
-    fi
+    echo '请先准备成员配置、状态和 /etc/bee/networks.d/实例名.toml，再启用对应实例。'
+    echo '  sudo systemctl enable --now bee@实例名.service'
 }
 
 post_upgrade() {
@@ -51,8 +49,10 @@ post_upgrade() {
 }
 
 pre_remove() {
-    systemctl stop bee.service >/dev/null 2>&1 || true
-    systemctl disable bee.service >/dev/null 2>&1 || true
+    if [[ -d /run/systemd/system ]]; then
+        systemctl stop 'bee@*.service' || return 1
+        systemctl disable bee@.service || return 1
+    fi
 }
 
 post_remove() {

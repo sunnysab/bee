@@ -87,7 +87,7 @@ Linux 上，`member status`、`member connectivity`、`member show`、`member st
 }
 ```
 
-`version` 是解析版本，`materialized` 是数据面已安装的版本；`materialized < version` 表示内核转发表尚未跟上。`refused` 的键是固定的六个拒绝原因，不含 peer 或前缀。该视图只读，不触发探测、不改路由，也不代表远端状态。修改 `[routing]` 仍需重启 `bee.service`（`config.reload` 对 `routing` 返回 `RESTART_REQUIRED`）。
+`version` 是解析版本，`materialized` 是数据面已安装的版本；`materialized < version` 表示内核转发表尚未跟上。`refused` 的键是固定的六个拒绝原因，不含 peer 或前缀。该视图只读，不触发探测、不改路由，也不代表远端状态。修改 `[routing]` 仍需重启 `bee@office.service`（`config.reload` 对 `routing` 返回 `RESTART_REQUIRED`）。
 
 ### 成员行的派生字段
 

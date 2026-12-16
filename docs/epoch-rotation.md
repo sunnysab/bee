@@ -1,5 +1,7 @@
 # 换 epoch
 
+以下 systemd 命令以已注册的 `office` 实例为例，请替换为本机的实例名。
+
 治理链有硬容量上限。撞顶后节点**无法自救**，唯一出路是换 epoch。本文说明何时该换、换会丢什么、每一步怎么做，以及工具能自动化到哪一步。容量本身的计算见[运行与持久状态](operations.md#治理日志容量与前向兼容)。
 
 ## 什么时候需要换 epoch
@@ -71,10 +73,10 @@ bee member status --json | jq '.management'
 ### 1. 停全网成员
 
 ```bash
-sudo systemctl stop bee.service
+sudo systemctl stop bee@office.service
 ```
 
-确认进程真的退出（`systemctl status bee.service` 显示 inactive，且没有残留 `bee` 进程）。系统调用可能阻塞，停止响应超时不等于停止成功。
+确认进程真的退出（`systemctl status bee@office.service` 显示 inactive，且没有残留 `bee` 进程）。系统调用可能阻塞，停止响应超时不等于停止成功。
 
 ### 2. 每台先只读核对
 
@@ -242,7 +244,7 @@ sed -i 's/^epoch = .*/epoch = <NEW>/' /root/epoch-<OLD>/network.toml
 逐台以新配置启动：
 
 ```bash
-sudo systemctl start bee.service
+sudo systemctl start bee@office.service
 bee member status --json | jq '.management'
 ```
 
@@ -283,7 +285,7 @@ bee admin ipam pools               # 重建后的地址池
 
 只有在**备份完好**时才能回滚。工具删掉的是 epoch 绑定文件，备份目录里是它们的字节副本。
 
-1. 停成员：`sudo systemctl stop bee.service`
+1. 停成员：`sudo systemctl stop bee@office.service`
 2. 把 `epoch-apply` 删掉的文件按原相对路径拷贝回去：
 
    ```bash

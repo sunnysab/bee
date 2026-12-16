@@ -55,7 +55,7 @@ units=${scripts_dir%/*}/packaging/systemd
 tmpfiles_source=${scripts_dir%/*}/packaging/tmpfiles/bee-cli.conf
 tmpfiles_target=/usr/lib/tmpfiles.d/bee-cli.conf
 previous_tmpfiles=$tmpfiles_target.previous
-unit_names=(bee.service)
+unit_names=(bee@.service)
 unit_dir=/usr/lib/systemd/system
 exec_dir=/usr/local/libexec/bee
 bin_dir=/usr/local/bin
@@ -138,6 +138,13 @@ for path in "${install_dirs[@]}"; do
         root_dir "$path"
     fi
 done
+if [[ -e $config_dir/networks.d || -L $config_dir/networks.d ]]; then
+    root_dir "$config_dir/networks.d"
+    [[ $(stat -c '%u:%g:%a' -- "$config_dir/networks.d") == 0:0:755 ]] ||
+        fail "注册表目录必须为 root:root 0755：$config_dir/networks.d"
+elif (( ! upgrade )); then
+    install_dirs+=("$config_dir/networks.d")
+fi
 
 # 目标不存在时返回 1；存在但不是 root 所有的约定权限普通文件则立即拒绝。
 check_installed_file() {
@@ -267,13 +274,13 @@ unit_is_active() {
 
 if (( upgrade )); then
     running=()
-    for unit in bee.service bee-host.socket; do
+    for unit in 'bee@*.service' bee.service bee-host.socket; do
         if unit_is_active "$unit"; then
             running+=("$unit")
         fi
     done
     if (( ${#running[@]} )); then
-        fail "以下单元仍在运行：${running[*]}。请先执行 systemctl stop bee.service bee-host.socket，再以 --upgrade 重试。"
+        fail "以下单元仍在运行：${running[*]}。请先停止这些实例与单元，再以 --upgrade 重试。"
     fi
     if (( systemctl_unreachable )); then
         printf '未检出运行中的 systemd，已假定 bee 单元未运行；替换后仍会执行 systemctl daemon-reload，若 systemd 不可用会报错。\n' >&2
@@ -472,6 +479,7 @@ if (( upgrade )); then
     }
 
     printf '已升级 Bee：已替换 bee、服务单元与 %s，已执行 systemctl daemon-reload，未启动服务。\n' "$wrapper"
+    printf '请按打包指南核对已有实例注册表和服务路径，旧单元和成员材料不会自动迁移。\n'
     printf '未改动 bee 账户、%s 与 %s。\n' "$config_dir" "$state_dir"
     if [[ -e $previous_binary ]]; then
         printf '旧二进制路径：%s\n' "$previous_binary"
@@ -486,5 +494,5 @@ if (( upgrade )); then
 else
     printf '已安装 Bee，未启动或启用服务。\n服务账户：bee（UID %s，GID %s）。\n' "$uid" "$gid"
     printf '命令：bee 已在 PATH 中（%s），它执行 %s/bee。\n' "$wrapper" "$exec_dir"
-    printf '请准备 /etc/bee/member/member.toml 和已有成员状态，并根据需要更新 /etc/bee/host.toml，再执行 systemctl daemon-reload 并启动 bee.service。\n'
+    printf '请准备 /etc/bee/member/实例名/member.toml、成员状态和 /etc/bee/networks.d/实例名.toml，再执行 systemctl daemon-reload 并启动 bee@实例名.service。\n'
 fi

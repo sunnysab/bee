@@ -1,8 +1,8 @@
 # 原生软件包
 
-这两套配方使用 v0.1.0 预编译二进制，不编译 Rust：x86_64（Debian 称为 amd64）动态链接 glibc，要求 glibc 2.39 以上；aarch64（Debian 称为 arm64）以 musl 静态链接，不依赖 glibc。musl 使用内置域名解析器，不读取 `/etc/nsswitch.conf`。使用此静态二进制打包的 arm64 `.deb` 不会因为在 Ubuntu 22.04 上打包而产生 glibc 2.35 依赖；如果另行使用在该系统动态链接的二进制，则须另行检查并说明其 glibc 下限。需要运行 systemd、`/dev/net/tun`、`CAP_NET_ADMIN` 以及 `iproute2` 和 `nftables`。宿主模式启动时需要 `ip` 和 `nft`，无需启用 nftables 服务。Bee 只在 `/usr/bin` 和 `/usr/sbin` 查找工具，要求实际使用的文件和父目录归 root 所有、不是符号链接且组和其他用户不可写。更多网络与主机要求见[部署指南](../docs/deployment.md)。
+两套配方均使用当前源码构建的预编译二进制，要求支持 `member run --instance`：x86_64（Debian 称为 amd64）动态链接 glibc，要求 glibc 2.39 以上；aarch64（Debian 称为 arm64）以 musl 静态链接，不依赖 glibc。musl 使用内置域名解析器，不读取 `/etc/nsswitch.conf`。使用此静态二进制打包的 arm64 `.deb` 不会因为在 Ubuntu 22.04 上打包而产生 glibc 2.35 依赖；如果另行使用在该系统动态链接的二进制，则须另行检查并说明其 glibc 下限。需要运行 systemd、`/dev/net/tun`、`CAP_NET_ADMIN` 以及 `iproute2` 和 `nftables`。宿主模式启动时需要 `ip` 和 `nft`，无需启用 nftables 服务。Bee 只在 `/usr/bin` 和 `/usr/sbin` 查找工具，要求实际使用的文件和父目录归 root 所有、不是符号链接且组和其他用户不可写。更多网络与主机要求见[部署指南](../docs/deployment.md)。
 
-这两个包均不启用、不启动服务，也不在升级时主动重启已经运行的服务。安装钩子运行 `systemd-sysusers` 创建 `bee` 系统账户、按 tmpfiles 规则建好 `/etc/bee`、`/etc/bee/member` 与 `/var/lib/bee` 并核对属主和权限，然后执行 `systemctl daemon-reload`；需要运行中的 systemd。`/etc/bee/member` 必须存在：`bee.service` 的 `ProtectSystem=strict` 只把它列为 `ReadWritePaths`，缺目录时 systemd 以 `226/NAMESPACE` 拒绝启动。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
+两个包都创建服务账户和公共目录，不启用、不启动服务，升级时不自动重启。服务模板使用 `ProtectSystem=strict`。请在启动前创建对应的 `/etc/bee/member/<实例名>`，否则 systemd 可能以 `226/NAMESPACE` 拒绝启动。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
 
 ## Linux 内核模块
 
@@ -93,7 +93,7 @@ modinfo -F sig_hashalgo bee_dco
 
 核对路径和内核版本。要求签名时，签名信息缺失或与预期不符就停止。元数据只能说明文件携带的签名信息。确认没有旧模块驻留、没有同名网卡后，用 `modprobe bee_dco` 加载，再用 `ip link show bee0` 检查设备。若内核拒绝密钥，查看客体内核日志，核对证书信任、签名和模块完整性。只有在强制验签的目标内核上成功加载，才能确认该环境接受签名。
 
-包未配置开机加载。需要随客体启动时，可在客体专用的 `/etc/modules-load.d/bee-dco.conf` 中单独写一行 `bee_dco`。加载模块只创建设备，成员须按[自动选择数据面](../docs/member-daemon.md#自动选择数据面)以 `--mode userspace` 启动并核对 `bee member status` 的 `enabled` 和 `active`。默认 `bee.service` 使用 `--mode host`。
+包未配置开机加载。需要随客体启动时，可在客体专用的 `/etc/modules-load.d/bee-dco.conf` 中单独写一行 `bee_dco`。加载模块只创建设备，成员须按[自动选择数据面](../docs/member-daemon.md#自动选择数据面)以 `--mode userspace` 启动并核对 `bee member status` 的 `enabled` 和 `active`。默认 `bee@.service` 使用 `--mode host`。
 
 升级、切换包或移除前，先停止使用该模块的成员和控制程序，确认绑定已释放，再执行 `modprobe -r bee_dco`，确认 `/sys/module/bee_dco` 已消失。若模块仍被占用，停止操作并检查引用，禁止强制卸载。永久停用时撤销自行添加的开机加载项，再按表移除软件包。升级后重新核对模块并加载，磁盘文件更新不会替换运行中的模块。
 
@@ -113,7 +113,7 @@ Arch 的用户态程序分成两个包，取代原来的单个 `bee`：
 
 | 包 | 内容 |
 | --- | --- |
-| `bee-cli` | `bee` 二进制、`bee.service`、`bee` 系统账户与 `/etc/bee`、`/etc/bee/member`、`/var/lib/bee`、`/run/bee` 的 tmpfiles、许可证 |
+| `bee-cli` | `bee` 二进制、`bee@.service`、`bee` 系统账户与 `/etc/bee`、`/etc/bee/member`、`/var/lib/bee`、`/run/bee` 的 tmpfiles、许可证 |
 | `bee-apiary` | `apiary` GUI、`bee-apiary-bridge`、`bee-apiary.socket`、`bee-apiary@.service`、`apiary` 组与 `/run/apiary` 的 tmpfiles、polkit 规则、`.desktop` 与各档图标、[安装指南](../docs/apiary-install.md) |
 
 `bee-apiary` 依赖 `bee-cli`（桥以 `bee` 账户运行，`apiary.conf` 用 `m bee apiary` 建立
@@ -158,49 +158,77 @@ arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；�
 安装：
 
 ```sh
-sudo pacman -U bee-cli-0.1.0-4-x86_64.pkg.tar.zst bee-apiary-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U bee-cli-0.1.0-5-x86_64.pkg.tar.zst bee-apiary-0.1.0-1-x86_64.pkg.tar.zst
 ```
 
-`bee-cli` 将服务单元作为受 pacman `backup` 保护的 `/etc/systemd/system/bee.service` 安装，并在 `/usr/lib/systemd/system/bee.service` 提供指向它的链接，兼容已有启用链接。包提供 `/usr/lib/sysusers.d/bee.conf` 和 `/usr/lib/tmpfiles.d/bee-cli.conf`。安装、升级与开机使用同一份账户和目录规则，开机时会重建位于 tmpfs 的 `/run/bee`。
-两个包都不启用、不启动服务；`bee-cli` 的钩子创建账户、按 tmpfiles 建好 `/etc/bee`、`/etc/bee/member` 与 `/var/lib/bee` 并核对属主权限。systemd 的 pacman 钩子负责 `daemon-reload`。
-`bee-apiary` 的钩子创建 `apiary` 组、建好 `/run/apiary` 并提示把用户加组。之后的人工
-步骤（含每步验证）见[docs/apiary-install.md](../docs/apiary-install.md)。
-
-与安装脚本的差异：软件包不校验既有 `bee` 账户或路径，也不备份被替换的旧二进制和单元；
-用 `scripts/install-bee.sh` 装过的机器上，那些文件不属于任何包，首次 `pacman -U` 需要
-`--overwrite` 接管 `/usr/local/bin/bee`、`/usr/local/libexec/bee/bee`、`/etc/systemd/system/bee.service`、`/usr/lib/systemd/system/bee.service` 和 `/usr/lib/tmpfiles.d/bee-cli.conf` 中与现有手工安装冲突的路径。
+`bee-cli` 把程序安装到 `/usr/bin/bee`，模板安装到 `/usr/lib/systemd/system/bee@.service`。本机定制请使用 `systemctl edit bee@实例名.service`，避免升级时覆盖。账户和目录规则分别安装在 `/usr/lib/sysusers.d/bee.conf` 和 `/usr/lib/tmpfiles.d/bee-cli.conf`，由 pacman 钩子重新加载 systemd 配置。
 
 ## Debian / Ubuntu
 
-前置：amd64 或 arm64，`dpkg-dev`、`debhelper`（提供 debhelper compat 13）和 `make`；目标机需 systemd、iproute2 和 nftables，amd64 还需 glibc 2.39 以上。使用完整、匹配发布版本的仓库，在仓库根目录运行；不要覆盖已有的 `bee-prebuilt-amd64`、`bee-prebuilt-arm64` 或根目录 `debian/`。如需重打包，从已下载的对应 `.deb` 提取并校验二进制；规则按 `DEB_HOST_ARCH` 选择 `bee-prebuilt-amd64` 或 `bee-prebuilt-arm64`：
+在目标架构上安装 `dpkg-dev`、`debhelper`（compat 13）、`make` 和 Rust 工具链。使用干净工作树，在仓库根目录执行以下命令。ARM64 使用[交叉构建脚本](../scripts/package-arm64.sh)生成 musl 产物，需先按该脚本说明准备工具链。
 
-```sh
-case "$(dpkg-architecture -qDEB_HOST_ARCH)" in
-  amd64) hash=6fccea771c7c964f1df009a1af50ecfce219b912cb54a1785ef82b7db11961ee; arch=amd64 ;;
-  arm64) hash=57417d1c2bfd5972484fb11992f278ba3ac1f2af9fb5a023262fd8f990d39eaf; arch=arm64 ;;
-  *) echo '不支持的架构' >&2; exit 1 ;;
+```bash
+set -euo pipefail
+arch=$(dpkg-architecture -qDEB_HOST_ARCH)
+case "$arch" in
+  amd64)
+    cargo build --release --locked -p bee-cli
+    binary=${CARGO_TARGET_DIR:-target}/release/bee
+    ;;
+  arm64)
+    scripts/package-arm64.sh
+    binary=${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-musl/release/bee
+    ;;
+  *) exit 1 ;;
 esac
-dpkg-deb --fsys-tarfile "bee_0.1.0_$arch.deb" | tar -xO ./usr/lib/bee/bee > "bee-prebuilt-$arch"
-printf '%s  %s\n' "$hash" "bee-prebuilt-$arch" | sha256sum -c - || exit 1
+test ! -e "bee-prebuilt-$arch"
+test ! -e debian
+install -m755 "$binary" "bee-prebuilt-$arch"
 cp -a packaging/debian debian
 dpkg-buildpackage -b -us -uc
 ```
 
-生成的 `.deb` 在仓库的父目录。此配方只面向二进制包构建，预编译二进制与匹配版本的仓库单元必须由构建者提供，不生成可独立重建的 Debian 源码包。确认后用系统包管理器手动安装；这些检查不涵盖安装后服务运行。
-
-Debian 包遵循 `/usr` 布局：程序放在 `/usr/lib/bee/bee`，命令是 `/usr/bin/bee`；服务单元也使用 `/usr/lib/bee/bee`。安装时先创建系统账户，再用 `/usr/lib/tmpfiles.d/bee.conf` 创建成员配置目录、状态目录和运行目录。Arch 包与脚本使用 `/usr/local/libexec/bee/bee` 和 `/usr/local/bin/bee`。Debian 的 systemd 单元位于 `/usr/lib/systemd/system`；Arch 的 `bee.service` 位于 `/etc/systemd/system`，并由 `/usr/lib/systemd/system` 中的链接指向。配置与状态路径不变。不要把软件包与 `scripts/install-bee.sh` 当作可互换的覆盖升级方式：脚本只识别自己的 `/usr/local` 布局和受保护路径。
+Debian 包将程序放到 `/usr/lib/bee/bee`，由 `/usr/bin/bee` 链接。模板位于 `/usr/lib/systemd/system/bee@.service`。安装时由 sysusers 创建账户，按 `/usr/lib/tmpfiles.d/bee.conf` 建立目录。生成的二进制包位于仓库的父目录。
 
 ## 安装后的人工步骤
 
-`bee-cli` 的 tmpfiles 规则 `/usr/lib/tmpfiles.d/bee-cli.conf` 建立 `/etc/bee`（`root:root 0755`）、`/etc/bee/member` 与 `/var/lib/bee`（`bee:bee 0700`）以及 `/run/bee`（`bee:bee 0755`）。安装钩子在 `post_install` 与 `post_upgrade` 都执行一次并逐项核对；手工安装脚本安装同一规则，只对 `/run/bee` 执行 tmpfiles。`bee.service` 的 `StateDirectory`、`RuntimeDirectory`、`LogsDirectory` 分别管理 `/var/lib/bee`、`/run/bee/home`、`/var/log/bee`，不创建 `/etc/bee/member`。
+手工安装使用 `scripts/install-bee.sh`，程序在 `/usr/local/libexec/bee/bee`，包装命令在 `/usr/local/bin/bee`。不要将手工安装与原生包混装，先用 `type -a bee` 和 `systemctl cat bee@.service` 确认实际程序和模板来源。
 
-只有在需要自建路径（例如把成员配置放到别处）时才手工建目录，且已有目录先核查属主、
-权限和内容，不要盲目覆盖或重设：
+以下以新实例 `office` 为例。安装会准备 `/etc/bee/networks.d`（root 所有，0755）、`/etc/bee/member` 和 `/var/lib/bee`（bee 所有，0700），并通过 tmpfiles 创建 `/run/bee`（bee 所有，0755）。只有在新实例目录尚不存在时才执行下面的初始化。已有实例保留身份、票据、治理状态和序号。
 
-```sh
-sudo install -d -o root -g root -m 0755 /etc/bee
-sudo install -d -o bee -g bee -m 0700 /etc/bee/member /var/lib/bee
-sudo -u bee bee identity create /var/lib/bee/identity
+```bash
+set -euo pipefail
+sudo -u bee mkdir -m 0700 /etc/bee/member/office /var/lib/bee/office
+sudo -u bee bee identity create /var/lib/bee/office/identity
 ```
 
-确保 `/etc/bee` 可由 `bee` 遍历、不可由组或其他用户写入，两个私有目录均属于 `bee:bee` 且为 0700。通过可信渠道完成设备票据及对端 profile 的签发和配置，再按[部署指南](../docs/deployment.md#准备并接入两台设备)执行 `bee member join` 和 `bee member host-config`，生成 `/etc/bee/member/member.toml`、`/etc/bee/host.toml` 及所需状态。仅在这些准备工作完成后，管理员手动执行 `sudo systemctl enable --now bee.service`；该单元在当前网络命名空间中运行。随后按部署指南检查服务、接口、路由和两端业务连通性。
+按[入网指南](../docs/node-provisioning.md)向管理员提供公钥，取得成员包并放在服务账户可读的受保护目录。将下例中的包路径替换为真实路径，确认引导节点与网段符合部署要求。
+
+```bash
+sudo -u bee bee member join --package /absolute/path/to/package --instance office \
+  --config-output /etc/bee/member/office/member.toml /var/lib/bee/office
+```
+
+以 root 身份新建 `/etc/bee/networks.d/office.toml`，属主 root:root，权限 0644。将示例网络 ID 换成入网结果的 `network`，不能用设备身份的派生网络 ID 代替。
+
+```toml
+instance = "office"
+name = "办公网络"
+network = "0123456789ab"
+member_config = "/etc/bee/member/office/member.toml"
+enabled = true
+default = true
+```
+
+同一网络只能注册一次，多个已启用实例只应有一个默认项。模板通过注册表选择配置，服务运行目录、持久状态和日志目录分别为 `/run/bee/office`、`/var/lib/bee/office` 和 `/var/log/bee/office`。各实例共享服务账户和宿主网络命名空间，使用不同的 TUN 名称、监听地址和无冲突的路由。按[部署指南](../docs/deployment.md)准备宿主策略，确认主机允许创建接口和路由后再启动。
+
+```bash
+sudo -u bee bee doctor --instance office --only config
+sudo systemctl daemon-reload
+sudo systemctl enable --now bee@office.service
+sudo -u bee bee member status --instance office
+```
+
+升级前先停止旧服务并核对原配置中的身份、票据、控制入口和状态目录。旧 `bee.service`、启用链接、配置与状态不会自动转换为实例注册项。手工安装升级不修改已有配置目录。若缺少注册表目录，请按上述权限新建。沿用既有状态时须确认服务对原路径具有必要写权限，必要时使用实例 drop-in 明确授权。禁止新旧服务同时打开同一状态目录。
+
+卸载时先停止并禁用已启用的实例。包和手工卸载脚本保留配置与持久状态。手工安装只用配套的 `scripts/uninstall-bee.sh` 卸载。

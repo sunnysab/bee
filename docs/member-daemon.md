@@ -8,7 +8,7 @@
 
 建议使用 `bee member join` 生成配置，参见[入网材料](node-provisioning.md)。成员配置是当前运行用户所有、对组和其他用户关闭的普通文件，不跟随符号链接，大小至多 64 KiB；未知或重复字段会被拒绝。路径使用绝对路径。`member.toml` 是本地配置，不是网络 profile 或治理声明。
 
-运行的成员读取启动命令指定的文件。随包 `bee.service` 使用 `/etc/bee/member/member.toml`；`join` 默认却写到状态目录，除非使用 `--config-output` 指定服务路径。修改前用 `systemctl cat bee.service` 核对 `ExecStart`，同时检查是否存在 drop-in；以实际服务路径为准，不要假定状态目录里的同名文件会被读取。修改服务使用的配置后，按维护窗口执行 `sudo systemctl restart bee.service` 使配置重新加载；重启会中断现有会话。
+运行的成员读取启动命令指定的文件。随包模板通过 `bee member run --instance NAME` 读取[注册表](management-api.md)中的 `member_config`，下例使用 `office` 实例；`join` 默认却写到状态目录，除非使用 `--config-output` 指定服务路径。修改前用 `systemctl cat bee@office.service` 核对 `ExecStart`，同时检查是否存在 drop-in；以实际服务路径为准，不要假定状态目录里的同名文件会被读取。修改服务使用的配置后，按维护窗口执行 `sudo systemctl restart bee@office.service` 使配置重新加载；重启会中断现有会话。
 
 | 字段 | 用途 |
 | --- | --- |
@@ -155,7 +155,7 @@ sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.
 
 ## 诊断 host 启动
 
-打包的 `bee.service` 使用 `Type=notify`。host 进程确认本机 TUN 上已有可用成员地址和内核路由后，向 systemd 发送 `READY=1`。前台运行时若未设置 `NOTIFY_SOCKET`，不发送通知。通知仅代表本地就绪，普通服务重启仍会关闭 TUN 和已有会话。
+打包的 `bee@.service` 使用 `Type=notify`。host 进程确认本机 TUN 上已有可用成员地址和内核路由后，向 systemd 发送 `READY=1`。前台运行时若未设置 `NOTIFY_SOCKET`，不发送通知。通知仅代表本地就绪，普通服务重启仍会关闭 TUN 和已有会话。
 
 诊断时在原有启动命令前设置 `BEE_MEMBER_STARTUP_TRACE=1`。成员向 stdout 输出 `member_startup` JSON 事件，其中 `unix_us` 为调用点记录的 Unix 微秒。默认不输出这些事件。事件通道满或 stdout 已关闭时，可以缺少观测记录；成员运行不受影响。
 

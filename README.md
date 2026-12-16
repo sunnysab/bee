@@ -29,7 +29,7 @@ DEVICE="$PWD/device"
 
 入网成功后，输出的 `member_config` 是配置文件的实际路径。成员包入网不会覆盖已有配置、票据或状态目录。启动时传入成员目录的绝对路径只读取其中的 `member.toml`。用 `--config-output` 自定义位置时，启动直接传配置文件路径。再次启动只需执行 `member run`。
 
-成员在前台运行，按 Ctrl+C 停止。另开终端在仓库根目录执行 `target/release/bee member status --socket "$PWD/device/member.sock" --json` 查看状态。`--local-socket` 把控制套接字放在成员目录，省略时使用 `/run/bee/home/member.sock`。省略 `--mode` 会使用需要 TUN 权限的 host 模式。
+成员在前台运行，按 Ctrl+C 停止。另开终端在仓库根目录执行 `target/release/bee member status --socket "$PWD/device/member.sock" --json` 查看状态。`--local-socket` 把控制套接字放在成员目录，省略时使用 `/run/bee/<实例名>/member.sock`，实例名默认为网络 ID。省略 `--mode` 会使用需要 TUN 权限的 host 模式。
 
 ### 本机双成员互连
 

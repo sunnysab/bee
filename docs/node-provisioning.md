@@ -162,6 +162,6 @@ profile 本身须是 root 或调用方所有、权限 0600、≤64 KiB 的普通
 
 `join` 验证本机票据、网络与身份，检查 bootstrap 公钥及已有票据；启用发现时 bootstrap 票据和发现材料必须存在。它将 profile 的 `alias` 写入成员 TOML 顶层，只生成本机配置，不启动进程或修改治理。缺省输出 `<state-dir>/member.toml`；`--node-config` 改用 `node.toml`，`--config-output PATH` 允许指定规范的绝对路径，两者互斥。直接运行所需字段见[成员配置](member-daemon.md)。
 
-`--config-output` 仅决定文件写到哪里，不修改 systemd 单元，也不重启服务。随包 `bee.service` 的 `ExecStart` 读取 `/etc/bee/member/member.toml`；使用该单元时，应在首次入网时指定 `--config-output /etc/bee/member/member.toml`，并以 `bee` 用户执行。该选项的直属父目录须已存在、属于执行用户且不允许组和其他用户访问。离线成员包方式同样支持该选项，缺省也写入 `<state-dir>/member.toml`。不同路径的文件彼此独立，修改状态目录里的文件不会改变服务读取的配置。已有目标文件时不要直接重复首次入网；票据方式可用 `--replace-config` 替换目标配置并将旧文件保存为 `<name>.previous`，离线成员包方式不支持该选项。
+`--config-output` 仅决定文件写到哪里，不修改 systemd 单元，也不重启服务。随包模板通过注册表选取成员配置。以 `office` 为例，入网时指定 `--instance office --config-output /etc/bee/member/office/member.toml`，以 `bee` 身份执行，再按[原生软件包指南](../packaging/README.md#安装后的人工步骤)建立注册项。该选项的直属父目录须已存在、属于执行用户且不允许组和其他用户访问。离线成员包方式同样支持该选项，缺省也写入 `<state-dir>/member.toml`。不同路径的文件彼此独立，修改状态目录里的文件不会改变服务读取的配置。已有目标文件时不要直接重复首次入网；票据方式可用 `--replace-config` 替换目标配置并将旧文件保存为 `<name>.previous`，离线成员包方式不支持该选项。
 
 配置、票据和身份必须具有各自要求的属主和权限。不覆盖是默认行为；遇到 `PROVISION_PUBLISH_UNCERTAIN`，目标可能已经完整发布，核验实际文件，不要盲目重试或覆盖。旧身份状态丢失不是票据续签能修复的问题，见[备份与恢复](operations.md)。

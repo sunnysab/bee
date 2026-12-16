@@ -38,7 +38,7 @@ copy_source() {
     install -Dm644 -- "$1" "$2"
 }
 
-copy_source "$repo/packaging/systemd/bee.service"         "$here/bee-cli/bee.service"
+copy_source "$repo/packaging/systemd/bee@.service"         "$here/bee-cli/bee@.service"
 copy_source "$repo/packaging/sysusers/bee.conf"           "$here/bee-cli/bee.sysusers"
 copy_source "$repo/packaging/tmpfiles/bee-cli.conf"       "$here/bee-cli/bee-cli.conf"
 copy_source "$repo/LICENSE"                           "$here/bee-cli/LICENSE"
@@ -52,7 +52,7 @@ fi
 install -Dm755 -- "$x86_64_bee" "$here/bee-cli/bee"
 (
     cd "$here/bee-cli"
-    inputs=(bee bee.service bee.sysusers bee-cli.conf LICENSE)
+    inputs=(bee bee@.service bee.sysusers bee-cli.conf LICENSE)
     if [[ -x $aarch64_bee ]]; then
         install -m755 -- "$aarch64_bee" bee-aarch64
         inputs+=(bee-aarch64)

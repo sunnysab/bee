@@ -1,8 +1,8 @@
 [Unit]
-Description=Bee Mesh member
+Description=Bee Mesh member %i
 After=network-online.target
 Wants=network-online.target
-# 连续失败后由管理员排查；修复后执行 systemctl reset-failed bee.service，再启动。
+# 连续失败后由管理员排查；修复后执行 systemctl reset-failed bee@%i.service，再启动。
 StartLimitIntervalSec=60s
 StartLimitBurst=3
 
@@ -10,13 +10,13 @@ StartLimitBurst=3
 Type=notify
 # 成员在当前网络命名空间中管理 TUN 与路由。
 User=bee
-ExecStart=/usr/local/libexec/bee/bee member run --mode host /etc/bee/member/member.toml
-RuntimeDirectory=bee/home
+ExecStart=/usr/local/libexec/bee/bee member run --mode host --instance %i
+RuntimeDirectory=bee/%i
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=no
-StateDirectory=bee
+StateDirectory=bee/%i
 StateDirectoryMode=0700
-LogsDirectory=bee
+LogsDirectory=bee/%i
 LogsDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=yes
@@ -24,7 +24,7 @@ CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=CAP_NET_ADMIN
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/etc/bee/member
+ReadWritePaths=/etc/bee/member/%i
 TimeoutStopSec=30s
 Restart=on-failure
 RestartSec=2s

@@ -7,8 +7,8 @@ if [ "$1" = configure ]; then
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
     fi
-    echo 'Bee is installed but not enabled or started.'
-    echo 'Prepare the bee state and member configuration, then create an identity; see the packaging documentation.'
+    echo 'Bee 已安装，未启用或启动实例。'
+    echo '请先准备成员配置、状态和 /etc/bee/networks.d/实例名.toml，再启用 bee@实例名.service。'
 fi
 
 #DEBHELPER#

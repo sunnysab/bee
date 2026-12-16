@@ -38,7 +38,7 @@ mkdir -p -- "$unit_dir" "$state_dir/service" "$config_dir" "$root/bin" "$bin_dir
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\nexit 0\n' "$log" > "$root/bin/systemctl"
 chmod 0755 -- "$root/bin/systemctl"
 
-for unit in bee.service bee-host.socket bee-host@.service unrelated.service; do
+for unit in bee@.service bee.service bee-host.socket bee-host@.service unrelated.service; do
     printf '[Unit]\nDescription=%s\n' "$unit" > "$unit_dir/$unit"
     chmod 0644 -- "$unit_dir/$unit"
 done
@@ -75,7 +75,7 @@ make_previous() {
     printf 'old\n' > "$exec_dir/bee.previous"
     chmod 0755 -- "$exec_dir/bee.previous"
     local unit
-    for unit in bee.service bee-host.socket bee-host@.service; do
+    for unit in bee@.service bee.service bee-host.socket bee-host@.service; do
         printf '[Unit]\nDescription=old %s\n' "$unit" > "$unit_dir/$unit.previous"
         chmod 0644 -- "$unit_dir/$unit.previous"
     done
@@ -120,7 +120,7 @@ expect_failure() {
 run_uninstall first || { cat -- "$root/out.first" >&2; fail '首次卸载返回非零。'; }
 [[ ! -e $tmpfiles_dir/bee-cli.conf ]] || fail 'tmpfiles 配置未删除'
 cat -- "$root/out.first"
-for unit in bee.service bee-host.socket bee-host@.service; do
+for unit in bee@.service bee.service bee-host.socket bee-host@.service; do
     [[ ! -e $unit_dir/$unit ]] || fail "单元未删除：$unit_dir/$unit"
 done
 [[ ! -e $exec_dir/bee ]] || fail "bee 未删除：$exec_dir/bee"
@@ -153,7 +153,7 @@ rm -f -- "$exec_dir/bee"
 # 7. 单元权限不符时拒绝，且文件保留
 make_binary
 make_wrapper
-for unit in bee.service bee-host.socket bee-host@.service; do
+for unit in bee@.service bee.service bee-host.socket bee-host@.service; do
     printf '[Unit]\nDescription=%s\n' "$unit" > "$unit_dir/$unit"
     chmod 0644 -- "$unit_dir/$unit"
 done
@@ -189,7 +189,7 @@ cat -- "$root/out.previous"
 [[ ! -e $exec_dir/bee.previous ]] || fail "升级备份未删除：$exec_dir/bee.previous"
 [[ ! -e $tmpfiles_dir/bee-cli.conf.previous ]] || fail 'tmpfiles 升级备份未删除'
 [[ ! -e $bin_dir/bee ]] || fail "包装脚本未删除：$bin_dir/bee"
-for unit in bee.service bee-host.socket bee-host@.service; do
+for unit in bee@.service bee.service bee-host.socket bee-host@.service; do
     [[ ! -e $unit_dir/$unit.previous ]] || fail "升级备份未删除：$unit_dir/$unit.previous"
 done
 [[ ! -e $exec_dir ]] || fail "清空升级备份后执行目录未删除：$exec_dir"
@@ -219,7 +219,7 @@ chmod 0644 -- "$tmpfiles_dir/bee-cli.conf.previous"
 rm -f -- "$unit_dir"/*.previous "$exec_dir"/bee.previous "$tmpfiles_dir"/bee-cli.conf.previous
 
 # 12. systemd 不可用时（容器）直接移除单元而不失败
-for unit in bee.service bee-host.socket bee-host@.service; do
+for unit in bee@.service bee.service bee-host.socket bee-host@.service; do
     printf '[Unit]\nDescription=%s\n' "$unit" > "$unit_dir/$unit"
     chmod 0644 -- "$unit_dir/$unit"
 done
@@ -230,7 +230,7 @@ printf '#!/bin/sh\nprintf "System has not been booted with systemd as init syste
 chmod 0755 -- "$root/bin/systemctl"
 run_uninstall nosystemd || { cat -- "$root/out.nosystemd" >&2; fail '未检出 systemd 时应成功。'; }
 cat -- "$root/out.nosystemd"
-for unit in bee.service bee-host.socket bee-host@.service; do
+for unit in bee@.service bee.service bee-host.socket bee-host@.service; do
     [[ ! -e $unit_dir/$unit ]] || fail "systemd 不可用时单元未删除：$unit_dir/$unit"
 done
 [[ ! -e $exec_dir/bee ]] || fail 'systemd 不可用时 bee 未删除。'
@@ -251,7 +251,7 @@ fi
 rmdir -- "$root/run-bee"
 
 # 14. systemctl 其他失败必须报错退出，且不动文件
-for unit in bee.service bee-host.socket bee-host@.service; do
+for unit in bee@.service bee.service bee-host.socket bee-host@.service; do
     printf '[Unit]\nDescription=%s\n' "$unit" > "$unit_dir/$unit"
     chmod 0644 -- "$unit_dir/$unit"
 done
@@ -262,7 +262,7 @@ printf '#!/bin/sh\nprintf "Failed to connect to bus: Permission denied\\n" >&2\n
     > "$root/bin/systemctl"
 chmod 0755 -- "$root/bin/systemctl"
 expect_failure 'systemctl 非 systemd 未启动的失败'
-for unit in bee.service bee-host.socket bee-host@.service; do
+for unit in bee@.service bee.service bee-host.socket bee-host@.service; do
     [[ -f $unit_dir/$unit ]] || fail "systemctl 失败后单元被删除：$unit_dir/$unit"
     [[ -f $unit_dir/$unit.previous ]] || fail "systemctl 失败后单元备份被删除：$unit_dir/$unit.previous"
 done

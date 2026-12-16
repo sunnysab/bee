@@ -1,12 +1,14 @@
 # 用公共 DHT 发现动态公网地址
 
+以下 systemd 命令以已注册的 `office` 实例为例，请替换为本机的实例名。
+
 本文适用于已加入同一个 Bee 网络的两个 Linux 成员。发布端有动态公网 IPv4，能在 Mesh UDP 端口接收入站；查询端可以主动向它发包。双方都能从所选接口访问公共 Mainline DHT。查询端只需知道发布端的受信身份，不用在 `member.toml` 里填写它的公网地址。
 
 公共 DHT 只交换地址。**它不能转发业务，也不能保证两个严格 NAT 之间可以直连。** 要求隐藏成员公网地址、无法访问公共 DHT 或需要限制信息传播范围时，请使用[自建 DHT 入口或同网中继](member-connectivity.md)。
 
 ## 1. 确认条件
 
-- 先按[部署指南](deployment.md)安装默认构建的 `bee`。本文使用 DirectPolicy、已有治理状态和 `bee.service`。使用 `--policy FILE` 的节点受 HostPermit 限制，不能直接套用主机名列表，详见[后端配置差异](member-connectivity.md#dht-查询与公告)。
+- 先按[部署指南](deployment.md)安装默认构建的 `bee`。本文使用 DirectPolicy、已有治理状态和 `bee@office.service`。使用 `--policy FILE` 的节点受 HostPermit 限制，不能直接套用主机名列表，详见[后端配置差异](member-connectivity.md#dht-查询与公告)。
 - 保留现有入口，直到两端均收到最新治理提交、发布端已成功公告。安排独立于 Bee 的管理连接，再执行停机和冷启动检查。
 - 以下示例使用 Bash、GNU coreutils、OpenSSH 和 `jq`，假设 `bee` 在 PATH 中。除治理命令、跨机传输和 `systemctl` 外，在各自成员的运行账号下执行。`/var/lib/bee/device` 是该设备存放 `identity` 的私有目录，权限 `0700`；按实际路径替换。它与成员配置中的 `state_dir` 可以不同。
 - 确保两端持有对方的当前有效成员票据。用 `bee identity show /var/lib/bee/device/identity` 获取本机公钥，经可信渠道核对对端公钥和 NodeID。身份私钥只留在本机。
@@ -109,7 +111,7 @@ bootstrap = [
 重启发布端，确认 `mapping_samples` 显示预期的公网 Mesh 地址，且 `dht_announce_success_total` 增长：
 
 ```bash
-sudo systemctl restart bee.service
+sudo systemctl restart bee@office.service
 bee member connectivity --json
 bee member stats --json | jq '.counters[] | select(.name | startswith("dht_"))'
 ```
@@ -141,10 +143,10 @@ bootstraps = []
 按顺序重启两端时，仍在运行的一端可能记得旧地址。要验证真正的冷启动，在允许短暂中断且具有独立管理连接的条件下，按下面的顺序分别在指定主机操作。
 
 ```bash
-sudo systemctl stop bee.service     # 查询端
-sudo systemctl restart bee.service  # 发布端
+sudo systemctl stop bee@office.service     # 查询端
+sudo systemctl restart bee@office.service  # 发布端
 bee member show                     # 发布端：确认没有到查询端的活动路径
-sudo systemctl start bee.service    # 查询端
+sudo systemctl start bee@office.service    # 查询端
 ```
 
 在两端分别运行以下命令，将 `PEER_MESH_IP` 设为对方的 Bee 业务地址：

@@ -49,7 +49,7 @@ done
 command -v "$systemctl" >/dev/null || fail "缺少命令：$systemctl"
 [[ $(id -u) == 0 ]] || fail '请以 root 卸载。'
 
-unit_names=(bee.service bee-host.socket bee-host@.service)
+unit_names=(bee@.service bee.service bee-host.socket bee-host@.service)
 unit_paths=()
 unit_previous_paths=()
 for unit in "${unit_names[@]}"; do
@@ -104,6 +104,10 @@ systemctl_call() {
     fail "$systemctl $* 失败：${detail:-无输出}"
 }
 
+if [[ -f $unit_dir/bee@.service ]]; then
+    systemctl_call stop 'bee@*.service'
+    systemctl_call disable bee@.service
+fi
 systemctl_call disable --now bee.service
 systemctl_call disable --now bee-host.socket
 
