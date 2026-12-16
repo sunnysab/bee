@@ -1,7 +1,7 @@
 use super::verify;
 use crate::device::{checked_directory, hex, path_text, write_new};
 use bee_core::{Error, NodeId, Result};
-use bee_node::network_config::Cidr;
+use bee_core::network_config::Cidr;
 use std::{
     ffi::CString,
     fs::{self, DirBuilder, File},

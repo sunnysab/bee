@@ -5,7 +5,7 @@ use bee_core::{
     ipam::{Cidr, random_ula48, validate_pool},
     management::{Op, OperationClaims, PERMANENT, PoolId, PoolKind, SetIpPool, State},
 };
-use bee_node::network_config::{NetworkConfig, export_network_toml, plan_network_changes};
+use bee_core::network_config::{NetworkConfig, export_network_toml, plan_network_changes};
 use std::{
     collections::BTreeMap,
     ffi::CString,

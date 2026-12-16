@@ -22,9 +22,14 @@ hmac = { version = "0.13", features = ["zeroize"] }
 hkdf = "0.13"
 sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 ctutils = "0.4"
+serde = { version = "1", features = ["derive"] }
+toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))'.dependencies]
 aws-lc-rs = { version = "1.16.0", default-features = false, features = ["aws-lc-sys"] }
+
+[dev-dependencies]
+serde_json = "1"

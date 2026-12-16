@@ -17,6 +17,7 @@ pub mod label;
 pub mod management;
 pub mod membership;
 pub mod native;
+pub mod network_config;
 pub mod packet;
 pub mod packetizer;
 pub mod path_policy;

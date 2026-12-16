@@ -37,8 +37,9 @@ mod tests;
 
 pub use crate::firewall::FirewallRule;
 use crate::path_policy::{Enforcement, PathFamily, RoutePolicy};
-use crate::{NetworkId, NodeId};
-use std::net::IpAddr;
+use crate::{Error, NetworkId, NodeId};
+use serde::{Deserialize, Serialize, de};
+use std::{fmt, net::IpAddr};
 
 pub use state::{Declarations, State};
 
@@ -69,6 +70,45 @@ pub const MANAGE_PEERING: u16 = 32;
 pub const DELEGATE_ADMIN: u16 = 64;
 /// The only permission bits that exist; a mask must be a non-empty subset of this.
 pub const PERMISSIONS: u16 = 0x7f;
+
+/// RPC 与 TOML 共用领域类型的文本表示。
+#[derive(Clone, Copy)]
+pub struct Identifier<T>(pub T);
+
+impl<T: fmt::Display> Serialize for Identifier<T> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
+    }
+}
+
+impl<'de, T: std::str::FromStr<Err = Error>> Deserialize<'de> for Identifier<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map(Self)
+            .map_err(de::Error::custom)
+    }
+}
+
+impl<T> From<T> for Identifier<T> {
+    fn from(id: T) -> Self {
+        Self(id)
+    }
+}
+
+macro_rules! identifier_conversions {
+    ($($id:ty),+) => {$(
+        impl From<Identifier<$id>> for $id {
+            fn from(id: Identifier<$id>) -> Self { id.0 }
+        }
+    )+};
+}
+identifier_conversions!(OpId, AddressClaimId, PoolId, RealmId, ResourceId, RuleId);
 
 /// BLAKE3(`mesh-principal-v1\0` || Ed25519 public key). Never a `NodeId`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

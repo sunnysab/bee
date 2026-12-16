@@ -1,7 +1,7 @@
 //! Declarative network settings. Parsing, export and planning are read-only; only signed,
 //! root-confirmed governance commits synchronize changes. Host settings belong in `node.toml`.
 
-use bee_core::{Error, NetworkId, Result, management::*, prefix::Prefix};
+use crate::{Error, NetworkId, Result, management::*, prefix::Prefix};
 use serde::{Deserialize, Serialize, de};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt, net::IpAddr, str::FromStr};
@@ -20,13 +20,13 @@ pub struct NetworkConfig {
     pub description: Option<String>,
     /// 仅供离线签发时选择组号，运行时只读取签名成员声明。
     pub default_group: Option<std::num::NonZeroU32>,
-    pub members: BTreeMap<bee_core::NodeId, AddMember>,
+    pub members: BTreeMap<crate::NodeId, AddMember>,
     pub acl: BTreeMap<RuleId, PutAclRule>,
     pub packet_acl: Vec<PacketAclSpec>,
     pub ip_pools: BTreeMap<PoolId, SetIpPool>,
     pub ip_reservations: BTreeMap<AddressClaimId, ReserveAddress>,
     pub guest_policies: BTreeMap<ResourceId, SetGuestPolicy>,
-    pub connectivity_policies: BTreeMap<bee_core::NodeId, SetConnectivityPolicy>,
+    pub connectivity_policies: BTreeMap<crate::NodeId, SetConnectivityPolicy>,
 }
 
 impl NetworkConfig {
@@ -147,7 +147,7 @@ impl NetworkConfig {
         }
         validate_packets(&self.packet_acl)?;
         if self.members.len() > MAX_MEMBERS || !reservations_fit(self.ip_reservations.values()) {
-            return Err(Error::Capacity(bee_core::CapacityError::NetworkConfig));
+            return Err(Error::Capacity(crate::CapacityError::NetworkConfig));
         }
         check_entries(&self.members, |m| m.node, Action::AddMember)?;
         check_entries(&self.acl, |r| r.rule, Action::PutAclRule)?;
@@ -190,7 +190,8 @@ fn check_entries<K: Eq, T: Clone>(
     Ok(())
 }
 
-pub(crate) fn unknown_field(message: &str) -> bool {
+/// 判断 serde 错误信息是否来自未知字段。
+pub fn unknown_field(message: &str) -> bool {
     message.starts_with("unknown field ")
 }
 
@@ -308,7 +309,7 @@ enum DhtModeName {
 struct RawNetwork {
     network: Hex<6>,
     epoch: Unsigned,
-    realm: Option<crate::management_rpc::Identifier<RealmId>>,
+    realm: Option<crate::management::Identifier<RealmId>>,
     name: Option<String>,
     description: Option<String>,
     default_group: Option<std::num::NonZeroU32>,
@@ -341,11 +342,11 @@ struct RawMember {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAcl {
-    rule: Option<crate::management_rpc::Identifier<RuleId>>,
+    rule: Option<crate::management::Identifier<RuleId>>,
     id: Option<String>,
     subject: Hex<32>,
     target_node: Option<Hex<32>>,
-    resource: Option<crate::management_rpc::Identifier<ResourceId>>,
+    resource: Option<crate::management::Identifier<ResourceId>>,
     #[serde(with = "EffectName")]
     effect: Effect,
     valid_until: Term,
@@ -388,8 +389,8 @@ impl RawAcl {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPool {
-    pool: crate::management_rpc::Identifier<PoolId>,
-    realm: crate::management_rpc::Identifier<RealmId>,
+    pool: crate::management::Identifier<PoolId>,
+    realm: crate::management::Identifier<RealmId>,
     cidr: Cidr,
     #[serde(with = "PoolKindName")]
     kind: PoolKind,
@@ -399,9 +400,9 @@ struct RawPool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawReservation {
-    claim: crate::management_rpc::Identifier<AddressClaimId>,
-    realm: crate::management_rpc::Identifier<RealmId>,
-    pool: crate::management_rpc::Identifier<PoolId>,
+    claim: crate::management::Identifier<AddressClaimId>,
+    realm: crate::management::Identifier<RealmId>,
+    pool: crate::management::Identifier<PoolId>,
     node: Hex<32>,
     address: IpAddr,
     #[serde(with = "AddressClaimKindName")]
@@ -413,7 +414,7 @@ struct RawReservation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawGuest {
-    resource: crate::management_rpc::Identifier<ResourceId>,
+    resource: crate::management::Identifier<ResourceId>,
     enabled: bool,
     max_lease_secs: u32,
 }
@@ -491,7 +492,7 @@ impl<'de> Deserialize<'de> for Cidr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacketSelector {
     Any,
-    Node(bee_core::NodeId),
+    Node(crate::NodeId),
     Prefix(Cidr),
 }
 
@@ -661,7 +662,8 @@ pub struct PacketAclSpec {
 fn serialize_hex<S: serde::Serializer>(id: &RuleId, s: S) -> std::result::Result<S::Ok, S::Error> {
     s.collect_str(id)
 }
-pub(crate) fn serialize_selector<S: serde::Serializer>(
+/// 将包选择器序列化为规范文本。
+pub fn serialize_selector<S: serde::Serializer>(
     selector: &PacketSelector,
     s: S,
 ) -> std::result::Result<S::Ok, S::Error> {
@@ -691,7 +693,7 @@ fn serialize_term<S: serde::Serializer>(n: &u64, s: S) -> std::result::Result<S:
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPacketAcl {
-    rule: crate::management_rpc::Identifier<RuleId>,
+    rule: crate::management::Identifier<RuleId>,
     priority: u16,
     src: PacketSelector,
     dst: PacketSelector,
@@ -791,7 +793,8 @@ fn validate_packets(specs: &[PacketAclSpec]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn sort_packets(specs: &mut [PacketAclSpec]) {
+/// 按优先级和规则 ID 排序报文 ACL。
+pub fn sort_packets(specs: &mut [PacketAclSpec]) {
     specs.sort_unstable_by_key(|spec| (spec.priority, spec.rule));
 }
 
@@ -857,6 +860,20 @@ fn row<const N: usize>(fields: [(&str, Item); N]) -> Table {
         .collect()
 }
 
+fn comment_prefix(comment: &str) -> String {
+    comment.lines().map(|line| format!("# {line}\n")).collect()
+}
+
+fn comment_section(table: &mut Table, comment: &str) {
+    table.decor_mut().set_prefix(comment_prefix(comment));
+}
+
+fn comment_field(table: &mut Table, name: &str, comment: &str) -> std::result::Result<(), ()> {
+    let mut item = table.key_mut(name).ok_or(())?;
+    item.leaf_decor_mut().set_prefix(comment_prefix(comment));
+    Ok(())
+}
+
 fn section(
     doc: &mut DocumentMut,
     key: &str,
@@ -865,11 +882,11 @@ fn section(
 ) -> Result<()> {
     let mut tables: ArrayOfTables = rows.into_iter().collect();
     if let Some(first) = tables.get_mut(0) {
-        crate::toml_config::comment_section(first, &format!("\n{comment}"));
+        comment_section(first, &format!("\n{comment}"));
         doc[key] = Item::ArrayOfTables(tables);
     } else {
         doc[key] = value(toml_edit::Array::new());
-        crate::toml_config::comment_field(doc.as_table_mut(), key, comment).map_err(|_| BAD)?;
+        comment_field(doc.as_table_mut(), key, comment).map_err(|_| BAD)?;
     }
     Ok(())
 }
@@ -886,7 +903,7 @@ pub fn export_network_toml(
 }
 
 /// 在线导出和停机恢复使用同一格式。网络和纪元须与读取的治理上下文一致。
-pub(crate) fn export_declarations(
+pub fn export_declarations(
     view: Declarations<'_>,
     network: NetworkId,
     epoch: u64,
@@ -899,7 +916,7 @@ pub(crate) fn export_declarations(
     if let Some(realm) = realm {
         doc["realm"] = value(realm.to_string());
     }
-    crate::toml_config::comment_field(doc.as_table_mut(), "network",
+    comment_field(doc.as_table_mut(), "network",
         "Bee 网络治理声明。只有根确认的签名治理提交才会同步；此文件不会自动分发。\n监听地址、身份和票据路径、引导节点、STUN 服务器及控制套接字只写在本机 node.toml。",
     ).map_err(|_| BAD)?;
     section(

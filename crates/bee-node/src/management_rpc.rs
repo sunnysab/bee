@@ -14,10 +14,7 @@ use bee_core::{
     },
 };
 use serde::{Deserialize, Serialize, de};
-use std::{
-    fmt,
-    net::{IpAddr, SocketAddr},
-};
+use std::net::{IpAddr, SocketAddr};
 
 use crate::network_config::{PacketProtocol, PacketSelector, serialize_selector};
 
@@ -117,44 +114,7 @@ impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
             .map_err(de::Error::custom)
     }
 }
-/// RPC 与 TOML 共用领域类型的文本表示。
-#[derive(Clone, Copy)]
-pub struct Identifier<T>(pub T);
-
-impl<T: fmt::Display> Serialize for Identifier<T> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.collect_str(&self.0)
-    }
-}
-
-impl<'de, T: std::str::FromStr<Err = Error>> Deserialize<'de> for Identifier<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map(Self)
-            .map_err(de::Error::custom)
-    }
-}
-
-impl<T> From<T> for Identifier<T> {
-    fn from(id: T) -> Self {
-        Self(id)
-    }
-}
-
-macro_rules! identifier_conversions {
-    ($($id:ty),+) => {$(
-        impl From<Identifier<$id>> for $id {
-            fn from(id: Identifier<$id>) -> Self { id.0 }
-        }
-    )+};
-}
-identifier_conversions!(OpId, AddressClaimId, PoolId, RealmId, ResourceId, RuleId);
+pub use bee_core::management::Identifier;
 
 impl From<PrincipalId> for Hex<32> {
     fn from(value: PrincipalId) -> Self {

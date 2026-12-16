@@ -11,7 +11,7 @@ use bee_core::{
     },
     membership::{Ticket, TicketClaims},
 };
-use bee_node::network_config::NetworkConfig;
+use bee_core::network_config::NetworkConfig;
 use std::num::NonZeroU32;
 use std::{
     ffi::CString,

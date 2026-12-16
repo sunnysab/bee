@@ -289,9 +289,12 @@ dependencies = [
  "hkdf",
  "hmac",
  "libc",
+ "serde",
+ "serde_json",
  "sha2 0.11.2",
  "snow",
  "thiserror 2.0.21",
+ "toml_edit",
  "zeroize",
 ]
 

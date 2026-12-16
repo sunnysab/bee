@@ -1,13 +1,13 @@
 use super::*;
-use bee_core::identity::Identity;
+use crate::identity::Identity;
 
 const NETWORK: NetworkId = [1; 6];
 const REALM: RealmId = RealmId::new([2; 16]).unwrap();
-const NODE: bee_core::NodeId = [3; 32];
+const NODE: crate::NodeId = [3; 32];
 const POOL: PoolId = PoolId::new([4; 16]).unwrap();
 const CLAIM: AddressClaimId = AddressClaimId::new([5; 32]).unwrap();
 const RESOURCE: ResourceId = ResourceId::new([6; 16]).unwrap();
-const POLICY_ONLY: bee_core::NodeId = [7; 32];
+const POLICY_ONLY: crate::NodeId = [7; 32];
 const EPOCH: u64 = u64::MAX;
 
 fn header() -> String {
@@ -67,7 +67,7 @@ fn apply_actions(state: &mut State, root: &Identity, actions: &[Action], at: u64
                 author_seq: state.next_root_sequence().unwrap(),
                 issued: at,
                 expires: PERMANENT,
-                capability_proof: bee_core::management::OpId::NONE,
+                capability_proof: crate::management::OpId::NONE,
                 parents: match action {
                     Action::RemoveAclRule(remove) => vec![remove.expected],
                     Action::RemovePacketAclRule(remove) => vec![remove.expected],
@@ -371,7 +371,7 @@ fn malformed_semantic_values_are_rejected() {
     }
     assert!(matches!(
         NetworkConfig::parse(too_many.as_bytes()),
-        Err(Error::Capacity(bee_core::CapacityError::NetworkConfig))
+        Err(Error::Capacity(crate::CapacityError::NetworkConfig))
     ));
 }
 
