@@ -220,7 +220,7 @@ fn load(p: Published) -> Result<Node> {
 
 fn load_at(p: Published, wall: u64, now: u64) -> Result<Node> {
     let mut node = Node::bind_member_policy(
-        crate::identity::load(&p.identity_file)?,
+        bee_local_config::identity::load(&p.identity_file)?,
         enrollment::Config {
             ticket: Ticket::decode(&std::fs::read(p.ticket_file)?)?,
             authorities: p.authorities,
@@ -846,7 +846,7 @@ async fn uncertain_publication_can_reopen_complete_existing_only_state() {
     let root_bytes = std::fs::read(f.dir.join("root.state")).unwrap();
     publish_with_failed_final_sync(session, &bundle, &target);
     assert_eq!(
-        crate::identity::load(&target.join("identity"))
+        bee_local_config::identity::load(&target.join("identity"))
             .unwrap()
             .id(),
         owner
@@ -889,7 +889,7 @@ fn existing_only_rejoin_rejects_missing_companions_and_cross_owner_authorization
             };
             assert!(!published.management.initialize);
             assert_eq!(
-                crate::identity::load(&published.identity_file)
+                bee_local_config::identity::load(&published.identity_file)
                     .unwrap()
                     .id(),
                 owner
@@ -1353,11 +1353,11 @@ fn every_persistence_cutoff_prevents_startup_and_disallows_directory_reuse() {
                     ..
                 })
             ));
-            assert!(crate::identity::load(&target.join("identity")).is_ok());
+            assert!(bee_local_config::identity::load(&target.join("identity")).is_ok());
         } else {
             assert!(matches!(result, Err(Error::Io(_))), "{stage}");
             assert!(
-                crate::identity::load(&target.join("identity")).is_err(),
+                bee_local_config::identity::load(&target.join("identity")).is_err(),
                 "{stage}"
             );
             assert!(!target.join(".identity.pending").exists());

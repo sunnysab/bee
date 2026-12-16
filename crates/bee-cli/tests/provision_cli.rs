@@ -215,7 +215,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
     };
     assert!(matches!(
         bee_node::Node::bind_member(
-            bee_node::identity::load(&dir.join("device-b/identity")).unwrap(),
+            bee_local_config::identity::load(&dir.join("device-b/identity")).unwrap(),
             bee_node::enrollment::Config {
                 ticket: ticket.clone(),
                 authorities: vec![root],
@@ -232,7 +232,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
     assert!(!wrong_sequence.exists());
     assert!(!wrong_sequence.with_extension("sequence.auth").exists());
     let member = bee_node::Node::bind_member(
-        bee_node::identity::load(&dir.join("device-a/identity")).unwrap(),
+        bee_local_config::identity::load(&dir.join("device-a/identity")).unwrap(),
         bee_node::enrollment::Config {
             ticket: ticket.clone(),
             authorities: vec![root],
@@ -775,7 +775,7 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
     for count in 2..=binds.len() {
         let path = dir.join(format!("network-{count}.toml"));
         success(argv(&profile_arguments(&options(&binds[..count]), &path)));
-        let profile = bee_node::toml_config::value_tree(&fs::read(path).unwrap()).unwrap();
+        let profile = bee_local_config::toml_config::value_tree(&fs::read(path).unwrap()).unwrap();
         assert_eq!(profile["bind"], json!(&binds[..count]));
     }
     let reordered: Vec<_> = options(&binds[..2])
@@ -788,7 +788,7 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
         .collect();
     let path = dir.join("network-reordered.toml");
     success(argv(&profile_arguments(&reordered, &path)));
-    let profile = bee_node::toml_config::value_tree(&fs::read(path).unwrap()).unwrap();
+    let profile = bee_local_config::toml_config::value_tree(&fs::read(path).unwrap()).unwrap();
     assert_eq!(profile["bind"], json!([binds[1], binds[0]]));
 
     for (flag, maximum, address) in [
@@ -851,7 +851,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     ));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
     let network = network_id(&authority["public"]);
-    let signer = bee_node::identity::load(&dir.join("authority")).unwrap();
+    let signer = bee_local_config::identity::load(&dir.join("authority")).unwrap();
     let seed = directory(dir, "device");
     let device = success(cli(
         &["identity", "create", "--json"],
@@ -939,7 +939,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
             .file_type()
             .is_symlink()
     );
-    let document: Value = bee_node::toml_config::value_tree(&bytes).unwrap();
+    let document: Value = bee_local_config::toml_config::value_tree(&bytes).unwrap();
     // 字段名与既有的管理员文档一字不差，没有多余或改名的键。
     let mut keys: Vec<_> = document.as_object().unwrap().keys().cloned().collect();
     keys.sort();
@@ -990,7 +990,8 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     assert_eq!(joined["network"], json!(hex(&network)));
     assert_eq!(joined["bootstraps"], json!([PROFILE_ENDPOINT]));
     let member: Value =
-        bee_node::toml_config::value_tree(&fs::read(seed.join("member.toml")).unwrap()).unwrap();
+        bee_local_config::toml_config::value_tree(&fs::read(seed.join("member.toml")).unwrap())
+            .unwrap();
     assert_eq!(member["bind"], json!([PROFILE_BIND]));
     // 成员配置不再写 `scope`：部署范围不是成员可以声明的属性。
     assert!(member.get("scope").is_none());
@@ -1030,7 +1031,7 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
     ));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
     let network = network_id(&authority["public"]);
-    let signer = bee_node::identity::load(&dir.join("authority")).unwrap();
+    let signer = bee_local_config::identity::load(&dir.join("authority")).unwrap();
     let seed = directory(dir, "device");
     let device = success(cli(
         &["identity", "create", "--json"],
@@ -1068,7 +1069,8 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
     assert_eq!(created["event"], "network_profile_created");
     assert_eq!(created["bootstrap_endpoints"], json!([PUBLIC_ENDPOINT]));
     assert!(created.get("scope").is_none());
-    let document: Value = bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
+    let document: Value =
+        bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     assert_eq!(document["bind"], json!([PUBLIC_BIND]));
     assert_eq!(document["bootstrap_endpoints"], json!([PUBLIC_ENDPOINT]));
     assert_eq!(document["dht_bootstrap"], json!([PUBLIC_ENDPOINT]));
@@ -1103,7 +1105,8 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
     assert_eq!(joined["event"], "joined");
     assert_eq!(joined["bootstraps"], json!([PUBLIC_ENDPOINT]));
     let member: Value =
-        bee_node::toml_config::value_tree(&fs::read(seed.join("member.toml")).unwrap()).unwrap();
+        bee_local_config::toml_config::value_tree(&fs::read(seed.join("member.toml")).unwrap())
+            .unwrap();
     assert_eq!(member["bind"], json!([PUBLIC_BIND]));
     assert!(member.get("scope").is_none());
     assert_eq!(
@@ -1130,7 +1133,7 @@ fn a_network_profile_endpoint_may_name_a_host_the_join_loader_resolves() {
         &dir.join("bootstrap"),
     ));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
-    let signer = bee_node::identity::load(&dir.join("authority")).unwrap();
+    let signer = bee_local_config::identity::load(&dir.join("authority")).unwrap();
     write(
         &bootstrap_ticket,
         &Ticket::sign(
@@ -1163,7 +1166,8 @@ fn a_network_profile_endpoint_may_name_a_host_the_join_loader_resolves() {
     assert_eq!(created["event"], "network_profile_created");
     // 写出的文档保持操作员给出的写法，不替他们改成解析结果。
     assert_eq!(created["bootstrap_endpoints"], json!([hostname]));
-    let document: Value = bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
+    let document: Value =
+        bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     assert_eq!(document["bootstrap_endpoints"], json!([hostname]));
 
     // 一个解不出来的名字与一个根本不是地址的词都不是可用的 profile，且不留文件。

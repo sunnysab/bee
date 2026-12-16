@@ -166,7 +166,7 @@ fn run(command: &str, args: &ArgMatches) -> Result<()> {
         credential_issuers.sort_unstable();
         scope.sources.sort_unstable();
         scope.destinations.sort_unstable();
-        let signer = bee_node::identity::load(Path::new(signer))?;
+        let signer = bee_local_config::identity::load(Path::new(signer))?;
         let now = bee_provision::unix_seconds()?;
         let declaration = ExportDeclaration {
             publisher: local,
@@ -225,7 +225,7 @@ fn run(command: &str, args: &ArgMatches) -> Result<()> {
             .encode()
         }
         "grant" => {
-            let issuer = bee_node::identity::load(Path::new(get("--issuer")?))?;
+            let issuer = bee_local_config::identity::load(Path::new(get("--issuer")?))?;
             let ticket_revision = number(get("--ticket-revision")?)?;
             let sequence = number(get("--sequence")?)?;
             let seconds = number(get("--valid-seconds")?)?;

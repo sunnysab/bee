@@ -17,7 +17,7 @@ impl Fixture {
         let net = root.path().join("net");
         let package = root.path().join("package");
         let device = directory(root.path(), "device");
-        let identity = bee_node::identity::create(&device.join("identity")).unwrap();
+        let identity = bee_local_config::identity::create(&device.join("identity")).unwrap();
         let output = bee_command()
             .args([
                 "network",
@@ -346,7 +346,8 @@ fn runtime_config_validation_rejects_invalid_bind_and_route() {
 fn signed_default_route_pool_is_rejected() {
     use bee_core::management::{Action, Op, OperationClaims, PERMANENT, SetIpPool, State};
     let fixture = Fixture::new();
-    let authority = bee_node::identity::load(&fixture.net.join("authority.identity")).unwrap();
+    let authority =
+        bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
     let config = bee_local_config::network_config::parse(
         &fs::read(fixture.package.join("network.toml")).unwrap(),
     )
@@ -396,7 +397,8 @@ fn signed_default_route_pool_is_rejected() {
 #[test]
 fn certificate_with_different_not_before_is_rejected() {
     let fixture = Fixture::new();
-    let authority = bee_node::identity::load(&fixture.net.join("authority.identity")).unwrap();
+    let authority =
+        bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
     let path = fixture.package.join("member.tckt");
     let mut claims = Ticket::decode(&fs::read(&path).unwrap()).unwrap().claims;
     claims.not_before -= 1;
@@ -409,7 +411,8 @@ fn certificate_with_different_not_before_is_rejected() {
 #[test]
 fn expired_invite_is_rejected() {
     let fixture = Fixture::new();
-    let authority = bee_node::identity::load(&fixture.net.join("authority.identity")).unwrap();
+    let authority =
+        bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
     let path = fixture.package.join("invite.tckt");
     let mut claims = Ticket::decode(&fs::read(&path).unwrap()).unwrap().claims;
     claims.not_before = common::wall() - 7200;
@@ -433,7 +436,8 @@ fn missing_certificate_is_rejected() {
 #[test]
 fn wrong_revision_is_rejected() {
     let fixture = Fixture::new();
-    let authority = bee_node::identity::load(&fixture.net.join("authority.identity")).unwrap();
+    let authority =
+        bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
     let path = fixture.package.join("member.tckt");
     let mut claims = Ticket::decode(&fs::read(&path).unwrap()).unwrap().claims;
     claims.revision += 1;

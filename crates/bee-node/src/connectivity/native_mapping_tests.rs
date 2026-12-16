@@ -650,7 +650,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
     let at = wall()?;
     let member_expires = (at + 60).min(expires);
     let ticket = member_ticket(network, ids[0].public(), &authority, at, member_expires)?;
-    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
+    let root = bee_local_config::identity::create(&scratch.0.join("governance-key"))?;
     let root_public = root.public();
     let node_id = ids[0].id();
     let actions = [
@@ -1171,7 +1171,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
     let at = wall()?;
     let member_expires = (at + 60).min(expires);
     let ticket = member_ticket(network, ids[0].public(), &authority, at, member_expires)?;
-    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
+    let root = bee_local_config::identity::create(&scratch.0.join("governance-key"))?;
     let root_public = root.public();
     let node_id = ids[0].id();
     let actions = [

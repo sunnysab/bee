@@ -410,7 +410,7 @@ fn fixture(dir: &Path) -> Fixture {
             let ticket = PathBuf::from(member["ticket_file"].as_str().unwrap());
             NodeFiles {
                 role,
-                id: bee_node::identity::load(&identity).unwrap().id(),
+                id: bee_local_config::identity::load(&identity).unwrap().id(),
                 grant: Ticket::decode(&fs::read(&ticket).unwrap()).unwrap(),
                 identity,
                 ticket,
@@ -591,7 +591,7 @@ struct Member {
 
 impl Member {
     fn config(&self) -> Value {
-        bee_node::toml_config::value_tree(&fs::read(&self.config).unwrap()).unwrap()
+        bee_local_config::toml_config::value_tree(&fs::read(&self.config).unwrap()).unwrap()
     }
 
     /// Exit code 3 is an explicit refusal carried by the delivered JSON; 0 is acceptance. The

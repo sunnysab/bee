@@ -1780,7 +1780,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
 
     let identities = ROLES
         .iter()
-        .map(|role| crate::identity::create(&work.join(format!("identity-{role}"))))
+        .map(|role| bee_local_config::identity::create(&work.join(format!("identity-{role}"))))
         .collect::<Result<Vec<_>>>()?;
     let keys = [
         identities[0].public(),
@@ -2303,7 +2303,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         "JOURNAL_GENERATION_UNCHANGED",
     )?;
     let rebuilt = Node::bind_native_member(
-        crate::identity::load(&context.work.join("identity-R"))?,
+        bee_local_config::identity::load(&context.work.join("identity-R"))?,
         enrollment::Config {
             ticket: tickets[1].clone(),
             authorities: vec![context.root],

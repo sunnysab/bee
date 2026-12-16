@@ -43,7 +43,7 @@ fn refresh(net: &Path, public: &[u8; 32], out: &Path) -> Output {
 
 fn snapshot(net: &Path) -> State {
     let config = parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
-    let root = bee_node::identity::load(&net.join("authority.identity")).unwrap();
+    let root = bee_local_config::identity::load(&net.join("authority.identity")).unwrap();
     let mut state = State::new(config.network, root.public(), config.epoch).unwrap();
     state
         .install_snapshot(&fs::read(net.join("genesis.snap")).unwrap())
@@ -65,7 +65,7 @@ fn packaged_snapshot_static_claims_match_network_reservations() {
     assert!(second_output.status.success(), "{second_output:?}");
 
     let config = parse(&fs::read(package.join("network.toml")).unwrap()).unwrap();
-    let root = bee_node::identity::load(&net.join("authority.identity")).unwrap();
+    let root = bee_local_config::identity::load(&net.join("authority.identity")).unwrap();
     let mut state = State::new(config.network, root.public(), config.epoch).unwrap();
     let snapshot = fs::read(package.join("governance.snap")).unwrap();
     state.install_snapshot(&snapshot).unwrap();

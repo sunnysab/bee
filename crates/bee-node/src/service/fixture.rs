@@ -1,5 +1,5 @@
 //! Explicit fresh local test identities. Authority secret stays in this process's RAM.
-use crate::identity;
+use bee_local_config::identity;
 use bee_core::{
     Error, Result,
     identity::{Identity, network_id},

@@ -70,7 +70,7 @@ fn hex<const N: usize>(value: &str) -> Result<[u8; N]> {
 }
 fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     require(bytes.len() <= MAX_JSON, "NATIVE_JSON_SIZE")?;
-    crate::toml_config::deserialize(bytes).map_err(|_| Error::Invalid("NATIVE_JSON"))
+    bee_local_config::toml_config::deserialize(bytes).map_err(|_| Error::Invalid("NATIVE_JSON"))
 }
 fn ip(value: &str) -> Result<IpAddr> {
     value.parse().map_err(|_| Error::Invalid("NATIVE_IP"))

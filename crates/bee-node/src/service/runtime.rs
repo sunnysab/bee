@@ -2341,7 +2341,8 @@ mod tests {
         member_config::{parse_aggregate, parse_path_mode, statistics_config},
         *,
     };
-    use crate::{fs::read_protected as protected, identity};
+    use crate::fs::read_protected as protected;
+    use bee_local_config::identity;
     use bee_core::membership::{TICKET_LEN, TicketClaims};
     use std::path::PathBuf;
 

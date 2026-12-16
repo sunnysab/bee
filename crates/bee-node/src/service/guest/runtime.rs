@@ -8,7 +8,8 @@ use super::{
     mapping,
     network::Network,
 };
-use crate::{fs::read_protected as protected, identity, stream::Framed, tcp::Carrier};
+use crate::{fs::read_protected as protected, stream::Framed, tcp::Carrier};
+use bee_local_config::identity;
 use bee_platform::tun::Tun;
 use bee_local_config::journal::Journal;
 use bee_core::{
@@ -792,7 +793,7 @@ pub async fn run_native_async(path: &Path, permit_path: &Path) -> Result<()> {
 }
 
 fn parse_config(bytes: &[u8]) -> Result<Value> {
-    let cfg = crate::toml_config::value_tree(bytes).map_err(|_| bad())?;
+    let cfg = bee_local_config::toml_config::value_tree(bytes).map_err(|_| bad())?;
     keys(
         &cfg,
         &[

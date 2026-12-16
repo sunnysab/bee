@@ -153,7 +153,7 @@ pub(super) fn build_node(
     config: &config::Config,
     protect: impl FnMut(i32) -> bool,
 ) -> Result<(Node, Vec<NodeId>, Journal)> {
-    let identity = crate::identity::load(&config.identity_file)?;
+    let identity = bee_local_config::identity::load(&config.identity_file)?;
     let own = config::read_ticket(&config.ticket_file)?;
     let roots = config
         .roots

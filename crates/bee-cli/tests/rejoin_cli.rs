@@ -29,7 +29,7 @@ impl Drop for RejoinChild {
 }
 
 fn initialize(dir: &Path) -> (Identity, [u8; 32], u64, Value) {
-    let root = bee_node::identity::create(&dir.join("root.identity")).unwrap();
+    let root = bee_local_config::identity::create(&dir.join("root.identity")).unwrap();
     let old = Identity::generate().unwrap().id();
     let wall = wall();
     let mut state = State::new([7; 6], root.public(), 1).unwrap();
@@ -222,7 +222,7 @@ fn live_cli_request_and_administrator_issue_publish_an_existing_only_identity() 
     };
     assert!(status.success());
     assert_eq!(
-        bee_node::identity::load(&dir.join("new/identity"))
+        bee_local_config::identity::load(&dir.join("new/identity"))
             .unwrap()
             .public(),
         subject

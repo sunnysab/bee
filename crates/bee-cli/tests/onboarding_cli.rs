@@ -41,20 +41,22 @@ impl Lab {
     fn new(label: &str) -> Self {
         let owned = OwnedDir::new(&format!("bee-onboarding-{label}"));
         let root = owned.path();
-        let authority = bee_node::identity::create(&root.join("authority")).unwrap();
-        let home = bee_node::identity::create(&directory(root, "home").join("identity")).unwrap();
+        let authority = bee_local_config::identity::create(&root.join("authority")).unwrap();
+        let home =
+            bee_local_config::identity::create(&directory(root, "home").join("identity")).unwrap();
         write(
             &root.join("home/home.ticket"),
             &ticket(&authority, home.public(), false),
         );
         let bootstrap =
-            bee_node::identity::create(&directory(root, "bootstrap").join("identity")).unwrap();
+            bee_local_config::identity::create(&directory(root, "bootstrap").join("identity"))
+                .unwrap();
         write(
             &root.join("bootstrap.ticket"),
             &ticket(&authority, bootstrap.public(), false),
         );
         let device = directory(root, "device");
-        let identity = bee_node::identity::create(&device.join("identity")).unwrap();
+        let identity = bee_local_config::identity::create(&device.join("identity")).unwrap();
         let device_ticket = root.join("device.ticket");
         write(
             &device_ticket,
@@ -101,7 +103,8 @@ impl Lab {
     /// loopback 内，测试因此不需要命令行 `--bootstrap-endpoint`。
     fn discovery_profile(&self, dht: Value) -> PathBuf {
         let mut value: Value =
-            bee_node::toml_config::value_tree(&fs::read(self.profile(None)).unwrap()).unwrap();
+            bee_local_config::toml_config::value_tree(&fs::read(self.profile(None)).unwrap())
+                .unwrap();
         value["bootstrap"] = json!({
             "public": hex(&self.bootstrap.public()),
             "ticket_file": self.root().join("bootstrap.ticket"),
@@ -194,7 +197,7 @@ fn init_creates_one_identity_and_never_replaces_it() {
         "request a ticket for this public key, then run bee member join"
     );
     assert_eq!(value.as_object().unwrap().len(), 6);
-    let identity = bee_node::identity::load(&lab.device.join("identity")).unwrap();
+    let identity = bee_local_config::identity::load(&lab.device.join("identity")).unwrap();
     assert_eq!(value["public"], hex(&identity.public()));
     assert_eq!(value["node"], hex(&identity.id()));
     assert_eq!(mode(&lab.device.join("identity")), 0o600);
@@ -214,7 +217,7 @@ fn init_creates_one_identity_and_never_replaces_it() {
 
     // 身份文件位置上的符号链接同样不会被跟随或替换。
     let other = directory(lab.root(), "other");
-    let other_identity = bee_node::identity::create(&other.join("identity")).unwrap();
+    let other_identity = bee_local_config::identity::create(&other.join("identity")).unwrap();
     symlink(
         other.join("identity"),
         lab.device.join("identity").with_file_name("link"),
@@ -230,7 +233,7 @@ fn init_creates_one_identity_and_never_replaces_it() {
     assert!(error.ends_with("INIT_IDENTITY_EXISTS"), "{error}");
     assert_eq!(
         other_identity.id(),
-        bee_node::identity::load(&other.join("identity"))
+        bee_local_config::identity::load(&other.join("identity"))
             .unwrap()
             .id()
     );
@@ -281,7 +284,7 @@ fn join_writes_one_protected_member_configuration() {
     ] {
         assert!(text.contains(comment), "missing {comment}");
     }
-    let config: Value = bee_node::toml_config::value_tree(&bytes).unwrap();
+    let config: Value = bee_local_config::toml_config::value_tree(&bytes).unwrap();
     assert_eq!(config["alias"], "lab-home");
     assert_eq!(config["initialize"], json!(true));
     assert_eq!(
@@ -315,7 +318,7 @@ fn join_writes_one_protected_member_configuration() {
 
     // 省略 --bootstrap-endpoint 时使用 profile 里钉住的候选地址。
     let second = directory(lab.root(), "device-b");
-    let identity = bee_node::identity::create(&second.join("identity")).unwrap();
+    let identity = bee_local_config::identity::create(&second.join("identity")).unwrap();
     let second_ticket = lab.root().join("device-b.ticket");
     write(
         &second_ticket,
@@ -348,12 +351,13 @@ fn join_rejects_tickets_and_bootstraps_that_do_not_match_the_pinned_identities()
     assert!(!lab.device.join("member.toml").exists());
 
     // 恢复本设备自己的票据，改让 profile 钉住另一个 bootstrap 公钥。
-    let identity = bee_node::identity::load(&lab.device.join("identity")).unwrap();
+    let identity = bee_local_config::identity::load(&lab.device.join("identity")).unwrap();
     rewrite(
         &lab.device_ticket,
         &ticket(&lab.authority, identity.public(), false),
     );
-    let mut value: Value = bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
+    let mut value: Value =
+        bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     value["bootstrap"]["public"] = json!(hex(&lab.authority.public()));
     rewrite(
         &profile,
@@ -562,7 +566,7 @@ fn join_wires_the_private_dht_only_after_the_discovery_material_exists() {
     ] {
         assert!(text.contains(comment), "missing {comment}");
     }
-    let config: Value = bee_node::toml_config::value_tree(&bytes).unwrap();
+    let config: Value = bee_local_config::toml_config::value_tree(&bytes).unwrap();
     let dht = &config["connectivity"]["dht"];
     assert_eq!(config["alias"], "lab-home");
     assert_eq!(dht["announce"], json!(false));
@@ -604,7 +608,7 @@ fn the_announce_opt_in_reaches_the_member_dht_configuration() {
         let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
         if profile_announce {
             let mut value: Value =
-                bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
+                bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
             value["announce"] = json!(true);
             rewrite(
                 &profile,
@@ -619,7 +623,9 @@ fn the_announce_opt_in_reaches_the_member_dht_configuration() {
         };
         success(lab.join(&profile, &extra));
         let config: Value =
-            bee_node::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap())
+            bee_local_config::toml_config::value_tree(
+                &fs::read(lab.device.join("member.toml")).unwrap(),
+            )
                 .unwrap();
         let dht = &config["connectivity"]["dht"];
         assert_eq!(
@@ -674,7 +680,7 @@ fn profiles_without_a_trusted_dht_bootstrap_keep_the_previous_member_configurati
     let lab = Lab::new("no-dht");
     success(lab.join(&lab.profile(Some([PROFILE_BOOTSTRAP])), &[]));
     let config: Value =
-        bee_node::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap())
+        bee_local_config::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap())
             .unwrap();
     assert!(config.get("connectivity").is_none());
     assert_eq!(config["alias"], "lab-home");
@@ -714,7 +720,7 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
     success(lab.discovery(&profile));
     let source = lab.device.join("discovery.secret");
     let destination = directory(lab.root(), "second-device");
-    bee_node::identity::create(&destination.join("identity")).unwrap();
+    bee_local_config::identity::create(&destination.join("identity")).unwrap();
     let run = || {
         cli(&[
             OsStr::new("member"),
@@ -768,7 +774,8 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
 fn dht_profile_preserves_dns_names_for_member_discovery() {
     let lab = Lab::new("discovery-dns");
     let profile = lab.discovery_profile(json!(["router.example:6881"]));
-    let mut value = bee_node::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
+    let mut value =
+        bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     value.as_object_mut().unwrap().remove("scope");
     rewrite(
         &profile,
@@ -777,7 +784,7 @@ fn dht_profile_preserves_dns_names_for_member_discovery() {
     success(lab.discovery(&profile));
     success(lab.join(&profile, &[]));
     let config =
-        bee_node::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap())
+        bee_local_config::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap())
             .unwrap();
     assert_eq!(
         config["connectivity"]["dht"]["bootstrap"],

@@ -362,7 +362,8 @@ impl Reload {
         if rendered.len() > member_config::MAX_CONFIG_BYTES {
             return Err(BAD);
         }
-        let value = crate::toml_config::value_tree(rendered.as_bytes()).map_err(|_| BAD)?;
+        let value =
+            bee_local_config::toml_config::value_tree(rendered.as_bytes()).map_err(|_| BAD)?;
         let (acl, connectivity, bootstraps) = member_config::hot_options(
             &value,
             node,
@@ -452,7 +453,7 @@ impl Reload {
         let reload_id = runtime::hex(&bee_core::random::<16>()?);
         if durable {
             // 持久候选只应用本次 patch，运行时 overlay 继续保留在有效候选中。
-            let disk = crate::toml_config::document(&self.disk).map_err(|_| BAD)?;
+            let disk = bee_local_config::toml_config::document(&self.disk).map_err(|_| BAD)?;
             let persisted = self.prepare(
                 self.generation,
                 patch,

@@ -2,10 +2,9 @@
 use bee_core::RpcFailure;
 use super::{connectivity, runtime, transport};
 use crate::{
-    MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, bind, enrollment,
-    fs::read_protected as protected,
-    identity,
+    MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, bind, enrollment, fs::read_protected as protected,
 };
+use bee_local_config::identity;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     identity::{Identity, node_id},
@@ -63,7 +62,8 @@ fn parse_toml(bytes: &[u8]) -> Result<(DocumentMut, Value)> {
             bad()
         }
     })?;
-    let value = crate::toml_config::value_tree_from_document(&document).map_err(|_| bad())?;
+    let value = bee_local_config::toml_config::value_tree_from_document(&document)
+        .map_err(|_| bad())?;
     Ok((document, value))
 }
 

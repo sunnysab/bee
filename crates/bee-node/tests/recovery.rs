@@ -132,7 +132,7 @@ fn generate(path: &Path) -> Result<()> {
     bee_node::service::fixture::create(path, 2)?;
     // Only this invocation's freshly created identity is loaded. It is also the management
     // root/signer; the fixture's separate ticket authority remains unexported in RAM.
-    let signer = bee_node::identity::load(&path.join("node0.id"))?;
+    let signer = bee_local_config::identity::load(&path.join("node0.id"))?;
     let public: Value = serde_json::from_slice(&fs::read(path.join("public.json"))?)?;
     let network: [u8; 6] = unhex(public["network"].as_str().ok_or_else(invalid)?)?
         .try_into()

@@ -41,15 +41,16 @@ impl Lab {
     fn new(label: &str) -> Self {
         let owned = OwnedDir::new(&format!("bee-replace-{label}"));
         let root = owned.path();
-        let authority = bee_node::identity::create(&root.join("authority")).unwrap();
+        let authority = bee_local_config::identity::create(&root.join("authority")).unwrap();
         let bootstrap =
-            bee_node::identity::create(&directory(root, "bootstrap").join("identity")).unwrap();
+            bee_local_config::identity::create(&directory(root, "bootstrap").join("identity"))
+                .unwrap();
         write(
             &root.join("bootstrap.ticket"),
             &ticket(&authority, bootstrap.public(), false),
         );
         let device = directory(root, "device");
-        let identity = bee_node::identity::create(&device.join("identity")).unwrap();
+        let identity = bee_local_config::identity::create(&device.join("identity")).unwrap();
         let device_ticket = root.join("device.ticket");
         write(
             &device_ticket,
@@ -139,7 +140,8 @@ fn bind_flags<'a>(binds: &[&'a str]) -> Vec<&'a OsStr> {
 }
 
 fn member_binds(lab: &Lab) -> Value {
-    let member = bee_node::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
+    let member =
+        bee_local_config::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
     member["bind"].clone()
 }
 
@@ -163,7 +165,8 @@ fn node_config_selects_local_filename_and_keeps_legacy_config_intact() {
     assert_eq!(fs::read_to_string(previous).unwrap(), original);
     assert_eq!(fs::read(lab.config()).unwrap(), legacy);
     assert!(!lab.device.join("member.toml.previous").exists());
-    let replacement = bee_node::toml_config::value_tree(&fs::read(&path).unwrap()).unwrap();
+    let replacement =
+        bee_local_config::toml_config::value_tree(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(replacement["bind"], json!([OTHER_BIND]));
 }
 
@@ -197,7 +200,8 @@ fn join_and_replace_config_use_all_overrides_in_order() {
 #[test]
 fn join_inherits_profile_binds_and_refuses_duplicate_profiles_even_with_overrides() {
     let lab = Lab::new("profile-binds");
-    let mut profile = bee_node::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
+    let mut profile =
+        bee_local_config::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
     let binds = [BIND, OTHER_BIND, "172.29.0.3:47817", "192.168.50.5:47817"];
     profile["bind"] = json!(["[2001:db8::1]:47817", "[2001:0db8:0:0:0:0:0:1]:47817"]);
     rewrite(
@@ -237,7 +241,7 @@ fn replace_config_keeps_the_old_document_and_the_whole_state_directory() {
     write(&state.join("member.sequence"), b"sequence\n");
     let before_state = state_snapshot(&state);
     let old = fs::read(&config_path).unwrap();
-    let mut expected: Value = bee_node::toml_config::value_tree(&old).unwrap();
+    let mut expected: Value = bee_local_config::toml_config::value_tree(&old).unwrap();
     assert_eq!(expected["bind"], json!([BIND]));
 
     // 同样的绑定改动，省略开关时不能覆盖也不能创建备份。
@@ -254,7 +258,7 @@ fn replace_config_keeps_the_old_document_and_the_whole_state_directory() {
     let new = fs::read(&config_path).unwrap();
     let text = std::str::from_utf8(&new).unwrap();
     assert!(text.contains("# Bee 成员配置") && text.contains("# 受信的引导节点"));
-    let new_value: Value = bee_node::toml_config::value_tree(&new).unwrap();
+    let new_value: Value = bee_local_config::toml_config::value_tree(&new).unwrap();
     // 内容与首次 join 同构：只有一个字段变了。
     expected["bind"] = json!([OTHER_BIND]);
     assert_eq!(new_value, expected);
@@ -273,13 +277,13 @@ fn replace_config_keeps_the_old_document_and_the_whole_state_directory() {
     // Authority 与 bootstrap 的身份同样原样。
     assert_eq!(
         lab.authority.public(),
-        bee_node::identity::load(&lab.root().join("authority"))
+        bee_local_config::identity::load(&lab.root().join("authority"))
             .unwrap()
             .public()
     );
     assert_eq!(
         lab.bootstrap.public(),
-        bee_node::identity::load(&lab.root().join("bootstrap/identity"))
+        bee_local_config::identity::load(&lab.root().join("bootstrap/identity"))
             .unwrap()
             .public()
     );
@@ -296,7 +300,7 @@ fn the_switch_keeps_every_existing_check() {
     let lab = Lab::new("checks");
     success(lab.join(&[]));
     let before = fs::read(lab.config()).unwrap();
-    let identity = bee_node::identity::load(&lab.device.join("identity")).unwrap();
+    let identity = bee_local_config::identity::load(&lab.device.join("identity")).unwrap();
     // 已撤销的票据仍然被拒：改写开关不为它开新分支。
     rewrite(
         &lab.device_ticket,
@@ -341,11 +345,11 @@ fn a_public_unicast_bind_and_bootstrap_replace_like_a_private_one() {
     ]));
     assert_eq!(joined["event"], "joined");
     assert_eq!(joined["bootstraps"], json!([PUBLIC_BOOTSTRAP]));
-    let mut expected: Value = bee_node::toml_config::value_tree(&old).unwrap();
+    let mut expected: Value = bee_local_config::toml_config::value_tree(&old).unwrap();
     expected["bind"] = json!([PUBLIC_BIND]);
     expected["bootstraps"][0]["endpoints"] = json!([PUBLIC_BOOTSTRAP]);
     let replaced: Value =
-        bee_node::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
+        bee_local_config::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
     assert_eq!(replaced, expected);
     assert!(replaced.get("scope").is_none());
     assert_eq!(
@@ -359,7 +363,7 @@ fn a_public_unicast_bind_and_bootstrap_replace_like_a_private_one() {
 fn a_legacy_loopback_scope_label_still_constrains_the_address() {
     let lab = Lab::new("legacy-loopback");
     let mut value: Value =
-        bee_node::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
+        bee_local_config::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
     value["scope"] = json!("loopback");
     value["bind"] = json!(["127.0.0.1:47817"]);
     value["bootstrap_endpoints"] = json!(["127.0.0.2:47818"]);
@@ -382,7 +386,7 @@ fn a_legacy_loopback_scope_label_still_constrains_the_address() {
 fn a_legacy_isolated_scope_label_does_not_restrict_the_address() {
     let lab = Lab::new("legacy-isolated");
     let mut value: Value =
-        bee_node::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
+        bee_local_config::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
     value["scope"] = json!("isolated");
     rewrite(
         &lab.profile,
@@ -399,7 +403,7 @@ fn a_legacy_isolated_scope_label_does_not_restrict_the_address() {
     assert!(stderr.contains("PROFILE_SCOPE_IGNORED"), "{stderr}");
     assert!(stderr.contains("isolated"), "{stderr}");
     let config: Value =
-        bee_node::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
+        bee_local_config::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
     assert_eq!(config["bind"], json!(["203.0.113.7:47817"]));
     assert!(config.get("scope").is_none());
 }
@@ -409,7 +413,7 @@ fn a_legacy_isolated_scope_label_does_not_restrict_the_address() {
 fn a_legacy_native_scope_label_is_reported_but_not_enforced() {
     let lab = Lab::new("legacy-native");
     let mut value: Value =
-        bee_node::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
+        bee_local_config::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
     value["scope"] = json!("native");
     rewrite(
         &lab.profile,

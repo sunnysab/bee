@@ -1,7 +1,8 @@
 //! Exact local selection of operator-provisioned lab discovery records.
 //! `start` requires caller-supplied governance context; the profile does not carry it.
 use super::{DiscoverySeeds, discovery};
-use crate::{Limits, Node, enrollment, fs::read_protected as protected, identity};
+use crate::{Limits, Node, enrollment, fs::read_protected as protected};
+use bee_local_config::identity;
 use bee_core::{
     Error, Result,
     membership::{TICKET_LEN, Ticket},

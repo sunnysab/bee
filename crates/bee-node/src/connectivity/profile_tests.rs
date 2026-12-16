@@ -23,8 +23,8 @@ impl Fixture {
         let a = Scratch::new()?;
         let b = Scratch::new()?;
         let root = Identity::generate()?;
-        let ai = crate::identity::create(&a.0.join("identity"))?;
-        let bi = crate::identity::create(&b.0.join("identity"))?;
+        let ai = bee_local_config::identity::create(&a.0.join("identity"))?;
+        let bi = bee_local_config::identity::create(&b.0.join("identity"))?;
         let network = network_id(&root.public());
         let ticket =
             |identity: &Identity| member_ticket(network, identity.public(), &root, WALL, WALL + 60);

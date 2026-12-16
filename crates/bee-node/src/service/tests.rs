@@ -712,7 +712,7 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
     lab.nodes.clear();
     lab.nodes.push(
         Node::bind_member(
-            crate::identity::load(&identity_file).unwrap(),
+            bee_local_config::identity::load(&identity_file).unwrap(),
             crate::enrollment::Config {
                 ticket,
                 authorities: vec![lab.root.public()],

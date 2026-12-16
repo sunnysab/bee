@@ -245,7 +245,10 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             let generation = args.take("--base-generation");
             args.finish()?;
             let value =
-                bee_node::toml_config::value_tree(&read_bounded(Path::new(path), 64 * 1024)?)
+                bee_local_config::toml_config::value_tree(&read_bounded(
+                    Path::new(path),
+                    64 * 1024,
+                )?)
                     .map_err(|_| BAD)?;
             let generation = match generation {
                 Some(generation) => json!(number::<u64>(generation)?.to_string()),

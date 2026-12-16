@@ -316,7 +316,7 @@ fn an_invalid_policy_file_fails_while_loading_it() {
     let authority = Identity::generate().unwrap();
     let network = network_id(&authority.public());
     let identity_path = directory.join("member.id");
-    let identity = bee_node::identity::create(&identity_path).unwrap();
+    let identity = bee_local_config::identity::create(&identity_path).unwrap();
     let ticket_path = directory.join("member.ticket");
     let ticket = common::onboarding::ticket(&authority, network, identity.public(), false);
     common::write(&ticket_path, &ticket);

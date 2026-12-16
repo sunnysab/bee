@@ -222,7 +222,7 @@ fn ticket_revoke_waits_for_committed_removal_before_flood() {
     for (commit, ticket_ok) in [(true, true), (false, false), (true, false)] {
         let dir = OwnedDir::new("bee-revoke-governance");
         let signer = dir.path().join("signer");
-        let root = bee_node::identity::create(&signer).unwrap();
+        let root = bee_local_config::identity::create(&signer).unwrap();
         let subject = bee_core::identity::Identity::generate().unwrap();
         let subject_public = subject.public();
         let network = [7u8; 6];

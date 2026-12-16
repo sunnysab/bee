@@ -82,8 +82,6 @@ mod fixture_packet;
 mod fragment_tests;
 #[cfg(target_os = "linux")]
 mod fs;
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
-pub use bee_local_config::identity;
 #[cfg(test)]
 mod install_fault;
 #[cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]
@@ -178,7 +176,6 @@ mod tcp_tests;
 pub mod telemetry;
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod test_support;
-pub use bee_local_config::toml_config;
 use admission::{Admission, MAX_OUTPUTS};
 pub use admission::{Limits, Rate};
 pub use bee_core::policy::{DirectPolicy, Limits as PolicyLimits, TransportPolicy};

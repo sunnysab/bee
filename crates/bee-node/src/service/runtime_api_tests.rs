@@ -894,7 +894,7 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
             .dir
             .join(imported["result"]["directory"].as_str().unwrap());
         assert_eq!(
-            crate::identity::load(&subdir.join("identity"))
+            bee_local_config::identity::load(&subdir.join("identity"))
                 .unwrap()
                 .public(),
             request_subject

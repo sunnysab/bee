@@ -20,7 +20,7 @@ fn grant_cli_signs_expected_grant() {
     ));
     std::fs::create_dir(&dir).unwrap();
     let issuer_path = dir.join("issuer");
-    let issuer = bee_node::identity::create(&issuer_path).unwrap();
+    let issuer = bee_local_config::identity::create(&issuer_path).unwrap();
     let subject = Identity::generate().unwrap().public();
     let public = subject
         .iter()
@@ -101,7 +101,7 @@ fn grant_cli_signs_expected_grant() {
 fn declaration_round_trip_and_rejected_arguments() {
     use bee_core::{management::peering_content_digest, peering::ExportDeclaration};
     let dir = common::OwnedDir::new("ped");
-    let signer = bee_node::identity::create(&dir.path().join("root")).unwrap();
+    let signer = bee_local_config::identity::create(&dir.path().join("root")).unwrap();
     let delegate = Identity::generate().unwrap().public();
     let issuer = common::hex(&delegate);
     let root = common::hex(&signer.public());

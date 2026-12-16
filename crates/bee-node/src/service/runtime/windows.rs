@@ -1,6 +1,7 @@
 //! Windows 的成员配置、前台循环和命名管道入口。
 use super::host::{self, Host};
-use crate::{Limits, Node, enrollment, identity, local_control as control, management};
+use crate::{Limits, Node, enrollment, local_control as control, management};
+use bee_local_config::identity;
 use bee_core::{
     Error, Result,
     membership::{TICKET_LEN, Ticket},
@@ -64,7 +65,7 @@ fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
 
 fn load_config(path: &Path) -> Result<Config> {
     let bytes = protected(path, 64 * 1024)?;
-    let value = crate::toml_config::value_tree(&bytes).map_err(|_| BAD_CONFIG)?;
+    let value = bee_local_config::toml_config::value_tree(&bytes).map_err(|_| BAD_CONFIG)?;
     let config: Config = serde_json::from_value(value).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,

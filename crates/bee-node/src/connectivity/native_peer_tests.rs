@@ -120,8 +120,8 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
         peer_ticket(network, b.public(), &authority)?,
     );
     let root_path = scratch.0.join("governance-key");
-    let root_a = crate::identity::create(&root_path)?;
-    let root_b = crate::identity::load(&root_path)?;
+    let root_a = bee_local_config::identity::create(&root_path)?;
+    let root_b = bee_local_config::identity::load(&root_path)?;
     let root_public = root_a.public();
     assert_eq!(root_public, root_b.public());
     let started = Instant::now();
@@ -535,7 +535,7 @@ fn peer_ticket(network: NetworkId, subject: [u8; 32], authority: &Identity) -> R
 }
 
 fn peer_management(scratch: &Scratch, sequence: &str) -> Result<crate::management::Config> {
-    let root = crate::identity::load(&scratch.0.join("governance-key"))?;
+    let root = bee_local_config::identity::load(&scratch.0.join("governance-key"))?;
     Ok(crate::management::Config {
         state_file: scratch.0.join(format!(
             "management-{}",
@@ -1489,7 +1489,7 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
     );
     let a_mesh: SocketAddr = "11.0.0.1:47817".parse().unwrap();
     let b_mesh: SocketAddr = "11.0.0.2:47819".parse().unwrap();
-    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
+    let root = bee_local_config::identity::create(&scratch.0.join("governance-key"))?;
     let bind = |identity, ticket, address, permit, sequence| {
         bind_peer(
             &scratch, &authority, sequence, identity, ticket, address, permit,
@@ -1644,7 +1644,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     let scratch = Scratch::new()?;
     // The second peer's identity is created on disk exactly once; the restart may only load it.
     let b_path = scratch.0.join("b-identity");
-    let b_created = crate::identity::create(&b_path)?;
+    let b_created = bee_local_config::identity::create(&b_path)?;
     let ids = [Identity::generate()?, b_created, Identity::generate()?];
     let network = network_id(&ids[0].public());
     let b_id = ids[1].id();
@@ -1661,7 +1661,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     let b_mesh: SocketAddr = "11.0.0.2:47819".parse().unwrap();
     let sequence_b = scratch.0.join("b-sequence");
     let key_path = scratch.0.join("governance-key");
-    let root = crate::identity::create(&key_path)?;
+    let root = bee_local_config::identity::create(&key_path)?;
     let mut nodes = vec![
         bind_peer(
             &scratch,
@@ -1796,7 +1796,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     let identity_after = std::fs::read(&b_path)?;
     let identity_same = identity_after == identity_before;
     assert!(identity_same, "the restart must load the same 132 bytes");
-    let b_loaded = crate::identity::load(&b_path)?;
+    let b_loaded = bee_local_config::identity::load(&b_path)?;
     assert_eq!(b_loaded.id(), b_id, "the same Node identity");
     let (wall, now) = rounds.poll(&mut nodes, 1000)?;
     nodes.push(Node::bind_native_member(
@@ -2060,7 +2060,7 @@ fn owned_native_peer_rate_ladder_exact() -> Result<()> {
     );
     let a_mesh: SocketAddr = "11.0.0.1:47817".parse().unwrap();
     let b_mesh: SocketAddr = "11.0.0.2:47819".parse().unwrap();
-    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
+    let root = bee_local_config::identity::create(&scratch.0.join("governance-key"))?;
     let mut nodes = vec![
         bind_peer(
             &scratch,
@@ -2486,7 +2486,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
         1,
         "neighbor authentication deadline",
     )?;
-    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
+    let root = bee_local_config::identity::create(&scratch.0.join("governance-key"))?;
     let root_public = root.public();
     let operations = data_operations(&root, network, a_id, b_id)?;
     let (wall, now) = rounds.poll(&mut nodes, 0)?;

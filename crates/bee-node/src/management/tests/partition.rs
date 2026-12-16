@@ -657,7 +657,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
     for index in 0..3 {
         lab.nodes.push(
             Node::bind_member(
-                crate::identity::load(&keys[index]).unwrap(),
+                bee_local_config::identity::load(&keys[index]).unwrap(),
                 crate::enrollment::Config {
                     ticket: tickets[index].clone(),
                     authorities: authorities.clone(),

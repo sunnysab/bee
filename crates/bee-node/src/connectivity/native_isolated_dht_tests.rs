@@ -714,7 +714,7 @@ fn seated(
 ) -> Result<Node> {
     let (wall, started) = clock;
     let local = identity.id();
-    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
+    let root = bee_local_config::identity::create(&scratch.0.join("governance-key"))?;
     let actions = [
         Action::AddMember(AddMember {
             group: None,
@@ -2142,7 +2142,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     let observer = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 47821))?;
     let observer_source = SocketAddr::V4(observer.local_addr()?.to_string().parse().unwrap());
 
-    let root = crate::identity::create(&scratch.0.join("governance-key"))?;
+    let root = bee_local_config::identity::create(&scratch.0.join("governance-key"))?;
     // Twelve seconds still expires inside the case but leaves the real PUT setup a real margin.
     let member_expires = if mode == ChainMode::MemberExpired {
         wall + 12
@@ -2378,7 +2378,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 .ok_or(Error::Invalid("NATIVE_CHAIN_POLICY_HEAD"))?;
             // The governance key was moved into the node at enable time; the same file is the
             // authority for this op.
-            let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
+            let signer = bee_local_config::identity::load(&scratch.0.join("governance-key"))?;
             let deny = Op::signed(
                 &signer,
                 OperationClaims {
@@ -2873,7 +2873,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Ok(());
         }
         if mode == ChainMode::ReplayRejected {
-            let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
+            let signer = bee_local_config::identity::load(&scratch.0.join("governance-key"))?;
             // The very first committed op, rebuilt: Ed25519 signing is deterministic, so this is the
             // same bytes the node already committed.
             let replay = Op::signed(
@@ -2918,7 +2918,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         if mode == ChainMode::RevokeCapability {
             // The root already holds every permission bit, so no new product entity is needed: one
             // root-signed grant is a committed op whose id is the proof a later peer op carries.
-            let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
+            let signer = bee_local_config::identity::load(&scratch.0.join("governance-key"))?;
             let grant = Op::signed(
                 &signer,
                 OperationClaims {
@@ -3106,7 +3106,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Ok(());
         }
         if mode == ChainMode::MemberRemoved {
-            let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
+            let signer = bee_local_config::identity::load(&scratch.0.join("governance-key"))?;
             let removal = Op::signed(
                 &signer,
                 OperationClaims {
@@ -3343,7 +3343,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 .unwrap_or(0);
             let announces_before = announces.load(Ordering::Relaxed);
             let requests_before = hits.load(Ordering::Relaxed);
-            let signer = crate::identity::load(&scratch.0.join("governance-key"))?;
+            let signer = bee_local_config::identity::load(&scratch.0.join("governance-key"))?;
             let deny = Op::signed(
                 &signer,
                 OperationClaims {
@@ -3427,7 +3427,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             },
         )?;
         let [identity_b, _b1, _b2] = ids_b;
-        let root_b = crate::identity::load(&scratch.0.join("governance-key"))?;
+        let root_b = bee_local_config::identity::load(&scratch.0.join("governance-key"))?;
         let mut node_b = Node::bind_native_member(
             identity_b,
             crate::enrollment::Config {
@@ -3512,7 +3512,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 index,
                 || {
                     Op::signed(
-                        &crate::identity::load(&scratch.0.join("governance-key"))?,
+                        &bee_local_config::identity::load(&scratch.0.join("governance-key"))?,
                         OperationClaims {
                             network,
                             epoch: 1,

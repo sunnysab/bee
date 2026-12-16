@@ -99,7 +99,7 @@ impl Client {
     }
 
     pub fn with_admin(mut self, file: &Path) -> Result<Self, ClientError> {
-        self.admin = Some(bee_node::identity::load(file).map_err(ClientError::Transport)?);
+        self.admin = Some(bee_local_config::identity::load(file).map_err(ClientError::Transport)?);
         Ok(self)
     }
 

@@ -274,7 +274,7 @@ pub(super) fn run() {
     let other = ticket(&dir, peer_role);
     let peer = bee_core::identity::node_id(&other.claims.subject);
     let root: [u8; 32] = fs::read(dir.join("root.pub")).unwrap().try_into().unwrap();
-    let identity = bee_node::identity::load(&dir.join(format!("{role}.id"))).unwrap();
+    let identity = bee_local_config::identity::load(&dir.join(format!("{role}.id"))).unwrap();
     let mut n = Node::bind_member(
         identity,
         Config {

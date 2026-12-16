@@ -50,7 +50,7 @@ impl<'a> SigningOptions<'a> {
         })
     }
     fn open(self, client: &Client) -> Result<Writer> {
-        let author = bee_node::identity::load(Path::new(self.signer))?;
+        let author = bee_local_config::identity::load(Path::new(self.signer))?;
         if client
             .rpc
             .admin_public_key()

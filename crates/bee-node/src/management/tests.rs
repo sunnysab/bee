@@ -1268,7 +1268,7 @@ fn managed_binding_requires_the_original_member_state_pair() {
     .collect();
     let restore = || {
         Node::bind_member_policy(
-            crate::identity::load(&key).unwrap(),
+            bee_local_config::identity::load(&key).unwrap(),
             crate::enrollment::Config {
                 ticket: ticket.clone(),
                 authorities: vec![lab.root.public()],

@@ -34,7 +34,7 @@ fn rejected(output: &Output, message: &str) {
 
 fn snapshot(dir: &Path) -> State {
     let config = parse(&fs::read(dir.join("network.toml")).unwrap()).unwrap();
-    let authority = bee_node::identity::load(&dir.join("authority.identity")).unwrap();
+    let authority = bee_local_config::identity::load(&dir.join("authority.identity")).unwrap();
     let network = network_id(&authority.public());
     assert_eq!(config.network, network);
     let bytes = fs::read(dir.join("genesis.snap")).unwrap();
