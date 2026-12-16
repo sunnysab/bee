@@ -22,11 +22,13 @@ mod records;
 pub use records::{
     AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase, AddressRecord,
     CapabilityGrant, CapabilityRecord, CommitRecord, ConnectivityPolicyRecord,
-    FirewallRuleRecord, GovernanceHead, GovernanceView, ManagementSelf, MemberDetail,
-    MemberRecord, NetworkExportChunk, NodeAclRuleRecord, OperationCommit, OperationState,
-    OperationStatus, PacketAclRuleRecord, PoolRecord, ServiceCandidateRecord,
-    ServiceDefinitionRecord, ServiceDefinitionTemplate, ServiceDelegateRecord, StunStartState,
-    StunStarted,
+    ExposureStateChange, ExposureStatus, FirewallRuleRecord, GovernanceHead, GovernanceView,
+    GuestAddressPreparation, GuestBindingStatus, GuestGrantStatusRecord, GuestResourceStatus,
+    GuestRevocationTarget, GuestStatus, ManagementSelf, MemberDetail, MemberRecord,
+    NetworkExportChunk, NodeAclRuleRecord, OperationCommit, OperationState, OperationStatus,
+    PacketAclRuleRecord, PoolRecord, PreparationState, ProxyBackendStatus, ProxyStateChange,
+    ProxyStatus, ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate,
+    ServiceDelegateRecord, ServiceLifecycle, StunStartState, StunStarted,
 };
 
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);

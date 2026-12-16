@@ -2381,7 +2381,9 @@ impl Dispatcher {
                 node.typed_bench_status(id)
             }
             Method::GuestResource => {
-                Ok(json!({"resource_id":hex(&guest_resource(&params, node.trust.network)?)}))
+                encode(GuestResourceStatus {
+                    resource_id: guest_resource(&params, node.trust.network)?,
+                })
             }
             Method::GuestBundle => {
                 let p = guest_bundle(params)?;
@@ -2400,7 +2402,13 @@ impl Dispatcher {
                 let p = guest_bundle(params)?;
                 let prepared =
                     node.prepare_guest_addresses(p.grant.0, usize::from(p.index), wall, now)?;
-                Ok(json!({"state":if prepared { "active" } else { "pending" }}))
+                encode(GuestAddressPreparation {
+                    state: if prepared {
+                        PreparationState::Active
+                    } else {
+                        PreparationState::Pending
+                    },
+                })
             }
             Method::PeeringTransitIssue => typed::<TransitIssue>(params)?.issue(node, wall, now),
             Method::TicketsInspect => admin_artifacts::inspect(params, node, wall),
@@ -2620,20 +2628,40 @@ impl Dispatcher {
                 fields(&params, &["service"])?;
                 let service = target.resource(&params, "service")?;
                 if let Some(view) = running.proxy(&service) {
-                    return Ok(view);
+                    return encode(view);
                 }
                 // 授权已确认；此处才检查该服务是否有可证明的已发布定义，未知与无权一致。
                 if !node.service_definition_published(service, wall)? {
                     return Err(DENIED);
                 }
-                Ok(json!({"service":hex(&service),"running":false}))
+                encode(ProxyStatus {
+                    service,
+                    running: false,
+                    listen: None,
+                    active: None,
+                    accepted: None,
+                    rejected: None,
+                    bytes: None,
+                    selections: None,
+                    healthy: None,
+                    backends: None,
+                })
             }
             Method::ExposureStatus => {
                 fields(&params, &["exposure"])?;
                 let id = target.resource(&params, "exposure")?;
                 let service = exposure_service(&id, node, running, wall)?;
-                Ok(running.exposure(&id).unwrap_or_else(|| {
-                    json!({"exposure":hex(&id),"service":hex(&service),"running":false,"listening":false})
+                encode(running.exposure(&id).unwrap_or(ExposureStatus {
+                    exposure: id,
+                    service,
+                    running: false,
+                    listening: false,
+                    listen: None,
+                    active: None,
+                    accepted: None,
+                    rejected: None,
+                    bytes: None,
+                    selections: None,
                 }))
             }
             // 只读当前本机已配置的转发绑定：按该精确服务资源（kind 1）过滤 Host 快照与已安装
@@ -2649,9 +2677,12 @@ impl Dispatcher {
                 let bindings = running
                     .guest_bindings(&resource)
                     .into_iter()
-                    .map(|(object_id, index)| json!({"object_id":hex(&object_id),"index":index}))
+                    .map(|(object_id, index)| GuestBindingStatus { object_id, index })
                     .collect::<Vec<_>>();
-                Ok(json!({"resource":hex(&resource),"bindings":bindings}))
+                encode(GuestStatus {
+                    resource,
+                    bindings,
+                })
             }
             // Exposure 启停只改本机运行表。启动沿用授权时同一映射：plan、来源、期限和原生
             // permit 都由既有 owner 路径给出，plan 解析出的服务与授权范围不同即拒绝。
@@ -2662,14 +2693,20 @@ impl Dispatcher {
                 context
                     .running
                     .bind_exposure(node, id, Some(service), wall, now)?;
-                Ok(json!({"exposure":hex(&id),"state":"started"}))
+                encode(ExposureStateChange {
+                    exposure: id,
+                    state: ServiceLifecycle::Started,
+                })
             }
             // 已知但不在运行表时原位返回同一结果；未知仍由第一道授权按既有状态语义拒绝。
             Method::ExposureStop => {
                 fields(&params, &["exposure"])?;
                 let id = target.resource(&params, "exposure")?;
                 context.running.stop_exposure(id);
-                Ok(json!({"exposure":hex(&id),"state":"stopped"}))
+                encode(ExposureStateChange {
+                    exposure: id,
+                    state: ServiceLifecycle::Stopped,
+                })
             }
             // 本机代理启停只改运行表：监听地址与 backend 全由既有 plan 派生，不接受自报。
             Method::ProxyStart => {
@@ -2679,14 +2716,22 @@ impl Dispatcher {
                 let listen = context
                     .running
                     .bind_proxy(node, service, family6, wall, now)?;
-                Ok(json!({"service":hex(&service),"listen":listen,"state":"started"}))
+                encode(ProxyStateChange {
+                    service,
+                    state: ServiceLifecycle::Started,
+                    listen: Some(listen),
+                })
             }
             // 已授权但当前不在运行表时同样报告 `stopped`：不以未命中运行表拒绝。
             Method::ProxyStop => {
                 fields(&params, &["service"])?;
                 let service = target.resource(&params, "service")?;
                 let _ = context.running.stop_proxy(service);
-                Ok(json!({"service":hex(&service),"state":"stopped"}))
+                encode(ProxyStateChange {
+                    service,
+                    state: ServiceLifecycle::Stopped,
+                    listen: None,
+                })
             }
             Method::ServicesDefinitionTemplate => {
                 fields(&params, &[])?;
@@ -2865,16 +2910,16 @@ impl Dispatcher {
         let items: Vec<Value> = rows
             .into_iter()
             .map(|row| {
-                json!({
-                    "object_id":hex(&row.object_id),
-                    "resource":hex(&resource),
-                    "expires":row.expires.to_string(),
-                    "expired":row.expired,
-                    "revocation":row.revocation,
-                    "revoked_by":row.revoked_by.map(|id| hex(&id)),
+                encode(GuestGrantStatusRecord {
+                    object_id: row.object_id,
+                    resource,
+                    expires: row.expires,
+                    expired: row.expired,
+                    revocation: row.revocation,
+                    revoked_by: row.revoked_by,
                 })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let mut binding = Sha256::new();
         binding.update(admin.network);
         binding.update(admin.public);

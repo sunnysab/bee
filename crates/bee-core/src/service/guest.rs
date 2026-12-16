@@ -20,7 +20,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
-const MAX_GRANTS: usize = 256;
+pub const MAX_GRANTS: usize = 256;
 const MAX_REVOKES: usize = 1024;
 const MAX_CONSENTS: usize = 1024;
 pub type Id = [u8; 32];

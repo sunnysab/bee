@@ -153,7 +153,7 @@ pub(crate) struct GrantStatus {
     /// 声明的有效期已经结束：`State` 已保存的过期标记，或本次请求的墙钟已越过 `expires`。
     pub expired: bool,
     /// 能证明的撤销目标类别：`grant` 为这条声明本身，`guest` 为它声明的访客身份。
-    pub revocation: Option<&'static str>,
+    pub revocation: Option<crate::management_rpc::GuestRevocationTarget>,
     /// 证明这条撤销的撤销记录对象 ID。
     pub revoked_by: Option<[u8; 32]>,
 }
@@ -210,9 +210,15 @@ impl Node {
             }
             let object_id = row.record.id().map_err(unreadable)?;
             let (revocation, revoked_by) = if let Some(by) = revoked_grants.get(&object_id) {
-                (Some("grant"), Some(*by))
+                (
+                    Some(crate::management_rpc::GuestRevocationTarget::Grant),
+                    Some(*by),
+                )
             } else if let Some(by) = revoked_guests.get(&grant.guest_id) {
-                (Some("guest"), Some(*by))
+                (
+                    Some(crate::management_rpc::GuestRevocationTarget::Guest),
+                    Some(*by),
+                )
             } else {
                 (None, None)
             };

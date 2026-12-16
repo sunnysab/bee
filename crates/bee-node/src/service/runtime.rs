@@ -10,6 +10,7 @@ use crate::status::{
     PeerGatewayCandidate, PeerStatus, PeeringHandshakeState, PeeringMapping, PeeringStatus,
     PeeringTargetRoute,
 };
+use crate::management_rpc::{ExposureStatus, ProxyBackendStatus, ProxyStatus};
 use bee_core::NodeId;
 use gateway::GatewayResolver;
 use serde_json::{Value, json};
@@ -415,42 +416,48 @@ impl<'a> Running<'a> {
             .map_or_else(Vec::new, |guest| guest.resource_bindings(resource))
     }
 
-    pub(super) fn proxy(&self, service: &[u8; 16]) -> Option<Value> {
+    pub(super) fn proxy(&self, service: &[u8; 16]) -> Option<ProxyStatus> {
         let managed = self.proxies.get(service)?;
         let stats = managed.proxy.stats();
-        Some(json!({
-            "service":hex(service),
-            "running":true,
-            "listen":managed.plan.listen,
-            "active":stats.active,
-            "accepted":stats.accepted,
-            "rejected":stats.rejected,
-            "bytes":stats.bytes,
-            "selections":stats.backend_selections,
-            "healthy":stats.healthy_backends,
-            "backends":stats.backends.iter().map(|backend| json!({
-                "addr":backend.addr,
-                "healthy":backend.healthy,
-                "selected":backend.selected,
-            })).collect::<Vec<_>>(),
-        }))
+        Some(ProxyStatus {
+            service: *service,
+            running: true,
+            listen: Some(managed.plan.listen),
+            active: Some(stats.active),
+            accepted: Some(stats.accepted),
+            rejected: Some(stats.rejected),
+            bytes: Some(stats.bytes),
+            selections: Some(stats.backend_selections),
+            healthy: Some(stats.healthy_backends),
+            backends: Some(
+                stats
+                    .backends
+                    .iter()
+                    .map(|backend| ProxyBackendStatus {
+                        addr: backend.addr,
+                        healthy: backend.healthy,
+                        selected: backend.selected,
+                    })
+                    .collect(),
+            ),
+        })
     }
     /// 该 Exposure 当前的运行项；未运行时为 `None`。
-    pub(super) fn exposure(&self, id: &[u8; 16]) -> Option<Value> {
+    pub(super) fn exposure(&self, id: &[u8; 16]) -> Option<ExposureStatus> {
         let entry = self.exposures.get(id)?;
         let stats = entry.proxy.stats();
-        Some(json!({
-            "exposure":hex(id),
-            "service":hex(&entry.plan.lease.service),
-            "running":true,
-            "listening":true,
-            "listen":entry.plan.lease.listen,
-            "active":stats.active,
-            "accepted":stats.accepted,
-            "rejected":stats.rejected,
-            "bytes":stats.bytes,
-            "selections":stats.backend_selections,
-        }))
+        Some(ExposureStatus {
+            exposure: *id,
+            service: entry.plan.lease.service,
+            running: true,
+            listening: true,
+            listen: Some(entry.plan.lease.listen),
+            active: Some(stats.active),
+            accepted: Some(stats.accepted),
+            rejected: Some(stats.rejected),
+            bytes: Some(stats.bytes),
+            selections: Some(stats.backend_selections),
+        })
     }
     /// 运行项租约声明的服务资源；未运行时为 `None`。
     pub(super) fn exposure_service(&self, id: &[u8; 16]) -> Option<[u8; 16]> {

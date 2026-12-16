@@ -7,9 +7,11 @@ use bee_core::{
 };
 use bee_node::management_rpc::{
     AclEvaluation, AclRuleRecord, AddressClaimRecord, AddressRecord, CapabilityRecord, Collection,
-    CommitRecord, ConnectivityPolicyRecord, FirewallRuleRecord, GovernanceHead, GovernanceView,
-    ManagementSelf, MemberDetail, MemberRecord, Method, NetworkExportChunk, OperationStatus,
-    PoolRecord, ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate,
+    CommitRecord, ConnectivityPolicyRecord, ExposureStateChange, ExposureStatus,
+    FirewallRuleRecord, GovernanceHead, GovernanceView, GuestAddressPreparation,
+    GuestGrantStatusRecord, GuestResourceStatus, GuestStatus, ManagementSelf, MemberDetail,
+    MemberRecord, Method, NetworkExportChunk, OperationStatus, PoolRecord, ProxyStateChange,
+    ProxyStatus, ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate,
     StunStarted, PAGE_LIMIT, hex,
 };
 use bee_node::status::{ConnectivitySummary, NodeStatusResponse};
@@ -151,6 +153,21 @@ impl Client {
     /// 本机服务定义与候选查询接口。
     pub fn services(&self) -> Services<'_> {
         Services { client: self }
+    }
+
+    /// 本机代理运行状态与启停接口。
+    pub fn proxy(&self) -> Proxy<'_> {
+        Proxy { client: self }
+    }
+
+    /// Exposure 运行状态与启停接口。
+    pub fn exposure(&self) -> Exposure<'_> {
+        Exposure { client: self }
+    }
+
+    /// 访客资源、绑定与授权声明查询接口。
+    pub fn guest(&self) -> Guest<'_> {
+        Guest { client: self }
     }
 
     /// 调用不需要幂等键的管理方法。
@@ -646,6 +663,111 @@ impl Services<'_> {
             Method::ServicesCandidates,
             json!({"service": hex(service)}),
             bee_core::service::registry::MAX_ENDPOINT_BINDINGS,
+        )
+    }
+}
+
+/// 本机代理控制。启动和停止是带幂等键的写操作。
+#[derive(Clone, Copy)]
+pub struct Proxy<'a> {
+    client: &'a Client,
+}
+
+impl Proxy<'_> {
+    pub fn status(&self, service: &[u8; 16]) -> Result<ProxyStatus, ClientError> {
+        self.client
+            .call_as(Method::ProxyStatus, json!({"service": hex(service)}))
+    }
+
+    pub fn start(
+        &self,
+        service: &[u8; 16],
+        ipv6: bool,
+    ) -> Result<ProxyStateChange, ClientError> {
+        self.client.write_as(
+            Method::ProxyStart,
+            json!({"service": hex(service), "ipv6": ipv6}),
+            None,
+        )
+    }
+
+    pub fn stop(&self, service: &[u8; 16]) -> Result<ProxyStateChange, ClientError> {
+        self.client
+            .write_as(Method::ProxyStop, json!({"service": hex(service)}), None)
+    }
+}
+
+/// Exposure 运行控制。启动和停止是带幂等键的写操作。
+#[derive(Clone, Copy)]
+pub struct Exposure<'a> {
+    client: &'a Client,
+}
+
+impl Exposure<'_> {
+    pub fn status(&self, exposure: &[u8; 16]) -> Result<ExposureStatus, ClientError> {
+        self.client
+            .call_as(Method::ExposureStatus, json!({"exposure": hex(exposure)}))
+    }
+
+    pub fn start(&self, exposure: &[u8; 16]) -> Result<ExposureStateChange, ClientError> {
+        self.client.write_as(
+            Method::ExposureStart,
+            json!({"exposure": hex(exposure)}),
+            None,
+        )
+    }
+
+    pub fn stop(&self, exposure: &[u8; 16]) -> Result<ExposureStateChange, ClientError> {
+        self.client.write_as(
+            Method::ExposureStop,
+            json!({"exposure": hex(exposure)}),
+            None,
+        )
+    }
+}
+
+/// 访客资源与授权查询。
+#[derive(Clone, Copy)]
+pub struct Guest<'a> {
+    client: &'a Client,
+}
+
+impl Guest<'_> {
+    pub fn resource(
+        &self,
+        guest: &[u8; 32],
+        local_service: &[u8; 16],
+    ) -> Result<GuestResourceStatus, ClientError> {
+        self.client.call_as(
+            Method::GuestResource,
+            json!({"guest": hex(guest), "local_service": hex(local_service)}),
+        )
+    }
+
+    pub fn status(&self, resource: &[u8; 16]) -> Result<GuestStatus, ClientError> {
+        self.client
+            .call_as(Method::GuestStatus, json!({"resource": hex(resource)}))
+    }
+
+    pub fn grant_status(
+        &self,
+        resource: &[u8; 16],
+    ) -> Result<Listing<GuestGrantStatusRecord, GovernanceView>, ClientError> {
+        self.client.paged_typed(
+            Method::GuestGrantStatus,
+            json!({"resource": hex(resource)}),
+            bee_core::service::guest::MAX_GRANTS,
+        )
+    }
+
+    pub fn prepare_addresses(
+        &self,
+        grant: &[u8; 32],
+        index: u8,
+    ) -> Result<GuestAddressPreparation, ClientError> {
+        self.client.call_as(
+            Method::GuestPrepareAddresses,
+            json!({"grant": hex(grant), "index": index}),
         )
     }
 }

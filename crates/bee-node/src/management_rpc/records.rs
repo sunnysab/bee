@@ -772,3 +772,139 @@ pub struct ServiceCandidateRecord {
     #[serde(with = "hex_bytes")]
     pub instance: [u8; 32],
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceLifecycle {
+    Started,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyBackendStatus {
+    pub addr: SocketAddr,
+    pub healthy: bool,
+    pub selected: u64,
+}
+
+/// Current local proxy status. Runtime counters are present only while running.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyStatus {
+    #[serde(with = "hex_bytes")]
+    pub service: [u8; 16],
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selections: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthy: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backends: Option<Vec<ProxyBackendStatus>>,
+}
+
+/// Result of `proxy.start` and `proxy.stop`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyStateChange {
+    #[serde(with = "hex_bytes")]
+    pub service: [u8; 16],
+    pub state: ServiceLifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<SocketAddr>,
+}
+
+/// Current local exposure status. Runtime counters are present only while running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExposureStatus {
+    #[serde(with = "hex_bytes")]
+    pub exposure: [u8; 16],
+    #[serde(with = "hex_bytes")]
+    pub service: [u8; 16],
+    pub running: bool,
+    pub listening: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selections: Option<u64>,
+}
+
+/// Result of `exposure.start` and `exposure.stop`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExposureStateChange {
+    #[serde(with = "hex_bytes")]
+    pub exposure: [u8; 16],
+    pub state: ServiceLifecycle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestBindingStatus {
+    #[serde(with = "hex_bytes")]
+    pub object_id: [u8; 32],
+    pub index: usize,
+}
+
+/// Current local guest bindings for one service resource.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestStatus {
+    #[serde(with = "hex_bytes")]
+    pub resource: [u8; 16],
+    pub bindings: Vec<GuestBindingStatus>,
+}
+
+/// Result of `guest.resource`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestResourceStatus {
+    #[serde(with = "hex_bytes")]
+    pub resource_id: [u8; 16],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestRevocationTarget {
+    Grant,
+    Guest,
+}
+
+/// One guest grant affecting an exact service resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestGrantStatusRecord {
+    #[serde(with = "hex_bytes")]
+    pub object_id: [u8; 32],
+    #[serde(with = "hex_bytes")]
+    pub resource: [u8; 16],
+    #[serde(with = "decimal_text")]
+    pub expires: u64,
+    pub expired: bool,
+    pub revocation: Option<GuestRevocationTarget>,
+    #[serde(with = "optional_hex_bytes")]
+    pub revoked_by: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreparationState {
+    Active,
+    Pending,
+}
+
+/// Result of `guest.prepare_addresses`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestAddressPreparation {
+    pub state: PreparationState,
+}
