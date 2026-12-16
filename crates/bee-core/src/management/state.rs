@@ -103,6 +103,7 @@ pub struct State {
     authors: BTreeMap<PrincipalId, BTreeMap<u64, OpId>>,
     isolated: BTreeSet<PrincipalId>,
     capabilities: BTreeMap<OpId, Capability>,
+    grants_by_subject: BTreeMap<PrincipalId, BTreeSet<OpId>>,
     revocations: BTreeMap<OpId, OpId>,
     members: BTreeMap<NodeId, MemberEntry>,
     rules: BTreeMap<RuleId, RuleEntry>,
@@ -147,6 +148,7 @@ impl State {
             authors: BTreeMap::new(),
             isolated: BTreeSet::new(),
             capabilities: BTreeMap::new(),
+            grants_by_subject: BTreeMap::new(),
             revocations: BTreeMap::new(),
             members: BTreeMap::new(),
             rules: BTreeMap::new(),
@@ -218,23 +220,40 @@ impl State {
             .ok_or(Error::Invalid("MANAGEMENT_AUTHOR_SEQUENCE_EXHAUSTED"))
     }
 
+    fn matching_grants(
+        &self,
+        principal: PrincipalId,
+        permission: u16,
+        scope: Scope,
+        at: u64,
+    ) -> impl Iterator<Item = (OpId, &GrantCapability)> {
+        self.grants_by_subject
+            .get(&principal)
+            .into_iter()
+            .flatten()
+            .filter_map(move |id| {
+                let grant = &self.capabilities[id].grant;
+                (grant.mask & permission == permission
+                    && covers(grant.scope, scope)
+                    && self.active_capability(id, at).is_ok())
+                .then_some((*id, grant))
+            })
+    }
+
     pub fn permits(&self, principal: PrincipalId, permission: u16, scope: Scope, at: u64) -> bool {
-        if self.unavailable
-            || self.isolated.contains(&principal)
-            || permission == 0
-            || permission & !PERMISSIONS != 0
-        {
-            return false;
-        }
-        if principal == principal_id(&self.root) {
-            return true;
-        }
-        self.capabilities.iter().any(|(id, entry)| {
-            entry.grant.subject == principal
-                && entry.grant.mask & permission == permission
-                && covers(entry.grant.scope, scope)
-                && self.active_capability(id, at).is_ok()
-        })
+        self.can_request(principal, permission)
+            && (principal == principal_id(&self.root)
+                || self
+                    .matching_grants(principal, permission, scope, at)
+                    .next()
+                    .is_some())
+    }
+
+    fn can_request(&self, principal: PrincipalId, permission: u16) -> bool {
+        !self.unavailable
+            && !self.isolated.contains(&principal)
+            && permission != 0
+            && permission & !PERMISSIONS == 0
     }
 
     pub fn permission_expiry(
@@ -244,21 +263,14 @@ impl State {
         scope: Scope,
         at: u64,
     ) -> Option<u64> {
-        if !self.permits(principal, permission, scope, at) {
+        if !self.can_request(principal, permission) {
             return None;
         }
         if principal == principal_id(&self.root) {
             return Some(PERMANENT);
         }
-        self.capabilities
-            .iter()
-            .filter(|(id, entry)| {
-                entry.grant.subject == principal
-                    && entry.grant.mask & permission == permission
-                    && covers(entry.grant.scope, scope)
-                    && self.active_capability(id, at).is_ok()
-            })
-            .map(|(_, entry)| entry.grant.expires)
+        self.matching_grants(principal, permission, scope, at)
+            .map(|(_, grant)| grant.expires)
             .max()
     }
 
@@ -272,15 +284,9 @@ impl State {
         if self.unavailable || self.isolated.contains(&principal) {
             return None;
         }
-        self.capabilities
-            .iter()
-            .find(|(id, entry)| {
-                entry.grant.subject == principal
-                    && entry.grant.mask & permission == permission
-                    && covers(entry.grant.scope, scope)
-                    && self.capability(id, at).is_some()
-            })
-            .map(|(id, _)| *id)
+        self.matching_grants(principal, permission, scope, at)
+            .next()
+            .map(|(id, _)| id)
     }
 
     pub fn guest_policy(&self, resource: &ResourceId) -> Option<GuestPolicyView> {
@@ -504,7 +510,8 @@ impl State {
         self.check_parents(op)?;
         // The preflight also reports a full budget or table, so a caller does not sign a
         // proposal that `accept` must refuse. It never latches: this state is not advanced.
-        self.capacity(op, &op.id()?, op.action.encode()?.len())
+        op.encode()?;
+        self.capacity(op, op.action.encode()?.len())
     }
 
     /// 重新检查已记录提案的原 proof 当前是否仍有效且属于原作者。
@@ -548,7 +555,7 @@ impl State {
         }
         self.check_author(op, &id)?;
         self.check(op, at)?;
-        self.capacity(op, &id, op.action.encode()?.len())
+        self.capacity(op, op.action.encode()?.len())
     }
 
     /// Valid equivocation and capacity failures retain fail-closed diagnostics;
@@ -585,7 +592,7 @@ impl State {
         }
         self.check(&commit.op, commit.committed_at)?;
         let action = commit.op.action.encode()?.len();
-        if let Some(kind) = self.capacity_refusal(&commit.op, &id, action) {
+        if let Some(kind) = self.capacity_refusal(&commit.op, action) {
             // A valid, authorized record that cannot be retained is persisting-unavailable.
             // The diagnostic names the seal that overflowed so `node.status` can explain it
             // after the fact; it costs one bounded row and never blocks the latch.
@@ -1246,9 +1253,9 @@ impl State {
     /// Bounded tables are checked before any insertion; no index may exceed its limit.
     /// The log itself is bounded by the encoded image size, not by an op count: the decode
     /// ceilings are sized so they cannot fire before this gate does.
-    fn capacity(&self, op: &Op, id: &OpId, action_len: usize) -> Result<()> {
+    fn capacity(&self, op: &Op, action_len: usize) -> Result<()> {
         if !self.admits(op.principal(), op.claims.parents.len(), action_len)
-            || self.table_refusal(op, id).is_some()
+            || self.table_refusal(&op.action).is_some()
         {
             return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
@@ -1258,28 +1265,13 @@ impl State {
     /// The same refusal as [`Self::capacity`], with the exhausted budget or table named for
     /// the latch. Structural rejects are not capacity and return `None`; `accept` verifies
     /// the seal before this gate, so they cannot reach here.
-    fn capacity_refusal(&self, op: &Op, id: &OpId, action_len: usize) -> Option<CapacityKind> {
+    fn capacity_refusal(&self, op: &Op, action_len: usize) -> Option<CapacityKind> {
         self.exhausted(op.principal(), op.claims.parents.len(), action_len)
-            .or_else(|| self.table_refusal(op, id))
+            .or_else(|| self.table_refusal(&op.action))
     }
 
-    fn table_refusal(&self, op: &Op, id: &OpId) -> Option<CapacityKind> {
-        if !self.authors.contains_key(&op.principal()) && self.authors.len() >= MAX_AUTHORS {
-            return Some(CapacityKind::Table("authors"));
-        }
-        let (len, limit, present, table) = match &op.action {
-            Action::GrantCapability(_) => (
-                self.capabilities.len(),
-                MAX_CAPABILITIES,
-                self.capabilities.contains_key(id),
-                "capabilities",
-            ),
-            Action::RevokeCapability(revoke) => (
-                self.revocations.len(),
-                MAX_REVOCATIONS,
-                self.revocations.contains_key(&revoke.grant),
-                "revocations",
-            ),
+    fn table_refusal(&self, action: &Action) -> Option<CapacityKind> {
+        let (len, limit, present, table) = match action {
             Action::AddMember(member) => (
                 self.members.len(),
                 MAX_MEMBERS,
@@ -1311,7 +1303,9 @@ impl State {
                     .contains_key(&(put.rule.context, put.rule.rule)),
                 "firewall_rules",
             ),
-            Action::PutAclRule(_)
+            Action::GrantCapability(_)
+            | Action::RevokeCapability(_)
+            | Action::PutAclRule(_)
             | Action::SetGuestPolicy(_)
             | Action::SetIpPool(_)
             | Action::PutPathPolicy(_)
@@ -1342,6 +1336,10 @@ impl State {
     fn materialize(&mut self, action: &Action, id: OpId, author: PrincipalId, proof: OpId) {
         match action {
             Action::GrantCapability(grant) => {
+                self.grants_by_subject
+                    .entry(grant.subject)
+                    .or_default()
+                    .insert(id);
                 self.capabilities.insert(
                     id,
                     Capability {

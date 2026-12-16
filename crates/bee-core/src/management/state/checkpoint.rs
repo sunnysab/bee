@@ -506,7 +506,7 @@ impl State {
         let flags = r.array::<1>()?[0];
         ensure(flags <= 1)?;
         state.unavailable = flags == 1;
-        for _ in 0..r.count(MAX_AUTHORS)? {
+        for _ in 0..r.count(state.authors.len())? {
             let id = PrincipalId(r.array()?);
             ensure(state.authors.contains_key(&id) && state.isolated.insert(id))?;
         }
@@ -762,7 +762,7 @@ impl State {
             ensure(state.ops.insert(id, seq).is_none())?;
         }
         let mut author_entries = 0;
-        for _ in 0..r.count(MAX_AUTHORS)? {
+        for _ in 0..r.count(state.ops.len())? {
             let id = PrincipalId(r.array()?);
             ensure(id.0 != [0; 32])?;
             let mut entries = BTreeMap::new();
@@ -841,9 +841,7 @@ impl State {
         }
         ensure(authored.len() == self.ops.len())?;
         ensure(
-            self.capabilities.len() <= MAX_CAPABILITIES
-                && self.revocations.len() <= MAX_REVOCATIONS
-                && self.members.len() <= MAX_MEMBERS
+            self.members.len() <= MAX_MEMBERS
                 && self.packet_rules.len() <= MAX_PACKET_RULES
                 && self.firewall_rules.len() <= MAX_FIREWALL_RULES
                 && self.claims.len() <= MAX_CLAIMS

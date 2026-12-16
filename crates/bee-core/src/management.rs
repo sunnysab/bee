@@ -53,15 +53,12 @@ pub const MAX_ACTION: usize = 256;
 
 /// 每次提交永久占用提交指纹、操作序号和作者序号三行。压缩后仍需解码全部历史。
 pub const MAX_COMMITS: usize = state::MAX_HISTORY_ROWS;
-pub const MAX_AUTHORS: usize = 128;
-pub const MAX_CAPABILITIES: usize = 512;
 pub use crate::membership::{MAX_MEMBER_SLOTS, MAX_MEMBERS};
 pub const MAX_PACKET_RULES: usize = 256;
 pub const MAX_FIREWALL_RULES: usize = 256;
 pub const MAX_CLAIMS: usize = 1024;
 /// One connectivity policy per node, never more nodes than members.
 pub const MAX_CONNECTIVITY_POLICIES: usize = MAX_MEMBERS;
-pub const MAX_REVOCATIONS: usize = 512;
 pub const MAX_DIAGNOSTICS: usize = 64;
 pub const MAX_PROOF_DEPTH: usize = 4;
 
