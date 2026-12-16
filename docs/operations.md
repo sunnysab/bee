@@ -91,6 +91,15 @@ bee doctor --target fd42::8 --udp 53 --json
 | `PEERING_EXPORT_NOT_LOCAL` | 启动时静态地址还在观察期，节点会在原握手期限内重试。持续出现时检查导出地址是否有唯一持有人、是否与本机成员凭据一致。代发地址应属于过境许可对应的本网成员。 |
 | `PEERING_IMPORT_NOT_GRANTED`、`PEERING_EXPORT_NOT_GRANTED` | 核对导入、导出地址与成员凭据。代发还要核对双方加载的过境许可、原始源和目的地址、持有人票据修订号、治理批准与期限。 |
 
+### 跨网握手已建立，业务包仍然发不出去
+
+在发送网关运行 `bee doctor --only connectivity` 和 `bee member show`。也可以用 `bee doctor --target 10.42.0.8 --tcp 443` 只看覆盖目标的跨网映射。按上下文核对 `peering_mtu` 警告，其他映射的故障不一定影响当前连接。
+
+- `budget=unusable` 表示该方向无法发送跨网 DATA。检查 `local_max`、`peer_max` 和 `cap`。Bee 至少需要 1200 字节的 UDP 载荷空间，外层 IP 和 UDP 头另计。例如 IPv4 出口 MTU 为 1200 字节时，通常只剩 1172 字节。核对 `socket` 对应的出口网卡和中间隧道，降低内层 TUN 的 MTU 无法提高外层上限。
+- `state=error` 或 `state=disabled` 且预算仍可用时，节点将重试基础帧探测。检查两端 UDP 收发与丢包。仅看到 `disabled/platform` 或 `disabled/capability` 表示缺少主动探测条件，仍可使用基础预算。
+
+修复外层链路后，等待节点刷新出口并重新探测。确认 `budget` 至少为 1200，再用同一目标和端口验证双向收发。回程要在另一端单独检查。详见[跨网数据帧与路径 MTU](peering.md#跨网数据帧与路径-mtu)。
+
 ### 代发网关已连接，源成员却没有备用路由
 
 在源成员、代发网关和接收端分别执行以下只读命令。使用自定义配置或控制套接字时，给 `doctor` 传入 `--config`，给成员查询命令传入 `--socket`。

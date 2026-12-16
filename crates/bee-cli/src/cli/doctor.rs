@@ -515,7 +515,18 @@ fn peering_advice(reason: &str) -> &'static str {
     }
 }
 
-fn gateway_selection(report: &mut Report, mapping: &Value, context: &str) {
+fn gateway_checks(report: &mut Report, mapping: &Value, context: &str) {
+    let mtu = &mapping["pmtu"];
+    if mtu.get("frame_budget") == Some(&Value::Null) {
+        let socket = &mtu["socket"];
+        report.add("peering_mtu", Level::Warning, format!(
+            "{context} 出口 socket={socket} 无法发送跨网 DATA，UDP 载荷上限低于 1200 字节。用 bee member show 核对 local_max、peer_max 和 cap，检查出口网卡与中间隧道的 MTU。恢复后确认 budget 至少为 1200"
+        ));
+    } else if matches!(mtu["state"].as_str(), Some("error" | "disabled")) {
+        report.add("peering_mtu", Level::Warning, format!(
+            "{context} 基础帧探测未获确认。核对两端 UDP 收发、路径 MTU 和丢包。节点会自动重试，用 bee member show 查看 confirmed 和 event"
+        ));
+    }
     if mapping["keepalive"]["deprioritized"] == true {
         report.add("peering_keepalive", Level::Warning, format!(
             "{context} 直连保活连续未获应答，已降低直连优先级。核对双向 UDP、备用网关过境许可和两端防火墙，恢复应答后自动优先使用直连"
@@ -807,7 +818,7 @@ fn inspect(options: &Options) -> Report {
                         };
                         report.add("peering_dns", level, format!("{context} {detail}"));
                     }
-                    gateway_selection(&mut report, mapping, context);
+                    gateway_checks(&mut report, mapping, context);
                     let transit = &mapping["transit"];
                     if let Some(count) = transit["withdrawn"].as_u64().filter(|&n| n > 0) {
                         let revoked = transit["root_revoked"].as_u64().unwrap_or(0);

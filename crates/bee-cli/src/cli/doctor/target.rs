@@ -1,5 +1,5 @@
 //! 对照目标业务与本机配置、运行状态，不发起连接。
-use super::{Level, Report, gateway_selection, legacy_status, peering_advice};
+use super::{Level, Report, gateway_checks, legacy_status, peering_advice};
 use bee_core::{
     PeerContextId,
     management::{Effect, PacketProto},
@@ -312,7 +312,7 @@ impl Target {
             };
             matched = true;
             let context = runtime["context"].as_str().unwrap_or("未知");
-            gateway_selection(report, runtime, context);
+            gateway_checks(report, runtime, context);
             let handshake = runtime["handshake"].as_str().unwrap_or("未知");
             let (selection, usable) = match route {
                 "preferred" => ("跨网导入优先映射", true),
