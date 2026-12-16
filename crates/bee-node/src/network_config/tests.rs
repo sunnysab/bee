@@ -4,7 +4,7 @@ use bee_core::identity::Identity;
 const NETWORK: NetworkId = [1; 6];
 const REALM: RealmId = [2; 16];
 const NODE: bee_core::NodeId = [3; 32];
-const POOL: PoolId = [4; 16];
+const POOL: PoolId = PoolId::new([4; 16]).unwrap();
 const CLAIM: AddressClaimId = AddressClaimId::new([5; 32]).unwrap();
 const RESOURCE: ResourceId = ResourceId::new([6; 16]).unwrap();
 const POLICY_ONLY: bee_core::NodeId = [7; 32];
@@ -39,11 +39,11 @@ fn full_toml() -> String {
         hex(&NODE),
         hex(&NODE),
         hex(&POLICY_ONLY),
-        hex(&POOL),
+        POOL.to_string(),
         hex(&REALM),
         CLAIM.to_string(),
         hex(&REALM),
-        hex(&POOL),
+        POOL.to_string(),
         hex(&NODE),
         u64::MAX,
         RESOURCE.to_string(),

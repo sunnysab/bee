@@ -708,7 +708,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
     assert_ne!(f.root.id(), old_identity.id());
     let namespace = [0x51; 16];
     let service = service_id(f.context.network, &old_identity.public(), &namespace);
-    let pool = [0x52; 16];
+    let pool = bee_core::management::PoolId::new([0x52; 16]).unwrap();
     let rule = [0x53; 16];
     let publish_op = f.commit_at(
         Action::GrantCapability(GrantCapability {
@@ -725,7 +725,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
         Action::GrantCapability(GrantCapability {
             subject: principal_id(&old_identity.public()),
             mask: ALLOCATE_ADDRESSES,
-            scope: Scope::Resource(pool.try_into().unwrap()),
+            scope: Scope::Resource(pool.resource()),
             not_before: clock.wall()?,
             expires: u64::MAX,
         }),
@@ -776,7 +776,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
         old_public,
         service,
         namespace,
-        pool,
+        pool: *pool.as_bytes(),
         rule,
         publish_op,
         allocate_op,
@@ -1047,7 +1047,7 @@ fn verify_new(
     let pools = state.pools();
     assert_eq!(pools.len(), 1);
     let pool = &pools[0];
-    assert_eq!(pool.pool, facts.pool);
+    assert_eq!(pool.pool.as_bytes(), &facts.pool);
     assert_eq!(pool.realm, facts.context.realm);
     assert_eq!(pool.address.to_string(), "10.42.0.0");
     assert_eq!(pool.prefix_len, 24);
@@ -1059,7 +1059,7 @@ fn verify_new(
     assert_eq!(claim.node, facts.context.old_node);
     assert_ne!(claim.node, new_id);
     assert_eq!(claim.claim.as_bytes(), &[0x54; 32]);
-    assert_eq!(claim.pool, facts.pool);
+    assert_eq!(claim.pool.as_bytes(), &facts.pool);
     assert_eq!(claim.realm, facts.context.realm);
     assert_eq!(claim.address.to_string(), "10.42.0.7");
     assert_eq!(claim.kind, AddressClaimKind::Static);

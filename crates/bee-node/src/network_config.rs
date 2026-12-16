@@ -390,7 +390,7 @@ impl RawAcl {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPool {
-    pool: Hex<16>,
+    pool: crate::management_rpc::Identifier<PoolId>,
     realm: Hex<16>,
     cidr: Cidr,
     #[serde(with = "PoolKindName")]
@@ -403,7 +403,7 @@ struct RawPool {
 struct RawReservation {
     claim: crate::management_rpc::Identifier<AddressClaimId>,
     realm: Hex<16>,
-    pool: Hex<16>,
+    pool: crate::management_rpc::Identifier<PoolId>,
     node: Hex<32>,
     address: IpAddr,
     #[serde(with = "AddressClaimKindName")]
@@ -1170,7 +1170,7 @@ fn render_document(
         "地址池使用无主机位的网络前缀；省略既有地址池不会删除它。",
         c.ip_pools.values().map(|p| {
             row([
-                ("pool", value(hex(&p.pool))),
+                ("pool", value(p.pool.to_string())),
                 ("realm", value(hex(&p.realm))),
                 ("cidr", value(format!("{}/{}", p.address, p.prefix_len))),
                 (
@@ -1192,7 +1192,7 @@ fn render_document(
             row([
                 ("claim", value(c.claim.to_string())),
                 ("realm", value(hex(&c.realm))),
-                ("pool", value(hex(&c.pool))),
+                ("pool", value(c.pool.to_string())),
                 ("node", value(hex(&c.node))),
                 ("address", value(c.address.to_string())),
                 (

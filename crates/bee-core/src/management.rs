@@ -9,7 +9,7 @@
 
 mod codec;
 mod id;
-pub use id::{AddressClaimId, ResourceId};
+pub use id::{AddressClaimId, PoolId, ResourceId};
 mod packet_acl;
 mod peering;
 mod peering_observations;
@@ -41,7 +41,6 @@ pub use state::{Salvage, State};
 pub type OpId = [u8; 32];
 pub type CommitId = [u8; 32];
 pub type RealmId = [u8; 16];
-pub type PoolId = [u8; 16];
 pub type RuleId = [u8; 16];
 
 /// `u64::MAX` validity: the default for configuration, administrators and members.

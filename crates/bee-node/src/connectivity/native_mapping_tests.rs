@@ -666,7 +666,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
             dht_allow: DhtMode::Off,
         }),
         Action::SetIpPool(SetIpPool {
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             realm: [1; 16],
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
@@ -676,7 +676,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
             realm: [1; 16],
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             node: node_id,
             address: "10.0.0.1".parse().unwrap(),
             kind: AddressClaimKind::Static,
@@ -1186,7 +1186,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
             dht_allow: DhtMode::Off,
         }),
         Action::SetIpPool(SetIpPool {
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             realm: [1; 16],
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
@@ -1196,7 +1196,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
         Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
             realm: [1; 16],
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             node: node_id,
             address: "10.0.0.1".parse().unwrap(),
             kind: AddressClaimKind::Static,

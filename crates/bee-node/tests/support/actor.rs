@@ -173,7 +173,7 @@ pub(super) fn prepare_management(
     };
     for (pool, address, prefix_len) in [([0xa1; 16], "10.0.0.0", 24), ([0xa2; 16], "fd00::", 64)] {
         apply(Action::SetIpPool(gov::SetIpPool {
-            pool,
+            pool: pool.try_into().unwrap(),
             realm: [1; 16],
             address: address.parse().unwrap(),
             prefix_len,
@@ -205,7 +205,7 @@ pub(super) fn prepare_management(
             apply(Action::ReserveAddress(gov::ReserveAddress {
                 claim: gov::AddressClaimId::new(claim).unwrap(),
                 realm: [1; 16],
-                pool,
+                pool: pool.try_into().unwrap(),
                 node: identity.id(),
                 address: address.parse().unwrap(),
                 kind: gov::AddressClaimKind::Static,

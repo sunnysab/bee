@@ -80,7 +80,7 @@ fn creates_private_identity_config_and_verified_snapshot() {
     let pool = config.ip_pools.values().next().unwrap();
     assert_eq!(Some(pool.realm), config.realm);
     assert_ne!(pool.realm, [0; 16]);
-    assert_ne!(pool.pool, [0; 16]);
+    assert_ne!(pool.pool.as_bytes(), &[0; 16]);
     assert_eq!(pool.address.to_string(), "10.88.0.0");
     assert_eq!(pool.prefix_len, 24);
     let state = snapshot(&dir);

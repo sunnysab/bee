@@ -454,7 +454,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     assert_eq!(f.context.authorities, vec![f.root.public()]);
     let namespace = [0x51; 16];
     let service = service_id(f.context.network, &old_identity.public(), &namespace);
-    let pool = [0x52; 16];
+    let pool = bee_core::management::PoolId::new([0x52; 16]).unwrap();
     let rule = [0x53; 16];
     let publish_grant = GrantCapability {
         subject: old_principal,
@@ -467,7 +467,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     let allocate_grant = GrantCapability {
         subject: old_principal,
         mask: ALLOCATE_ADDRESSES,
-        scope: Scope::Resource(pool.try_into().unwrap()),
+        scope: Scope::Resource(pool.resource()),
         not_before: WALL,
         expires: u64::MAX,
     };
@@ -1008,7 +1008,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     let mut state = store.state().unwrap().clone();
     use bee_core::management::{AddressClaimKind, PoolKind, ReserveAddress, SetIpPool};
     let mut resources = vec![Action::SetIpPool(SetIpPool {
-        pool: [41; 16],
+        pool: [41; 16].try_into().unwrap(),
         realm: f.context.realm,
         address: "10.0.0.0".parse().unwrap(),
         prefix_len: 24,
@@ -1019,7 +1019,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
         resources.push(Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([last; 32]).unwrap(),
             realm: f.context.realm,
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             node,
             address: std::net::Ipv4Addr::new(10, 0, 0, last).into(),
             kind: AddressClaimKind::Static,

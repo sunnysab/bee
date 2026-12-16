@@ -324,7 +324,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
             dht_allow: DhtMode::Lookup,
         }),
         Action::SetIpPool(SetIpPool {
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             realm: [1; 16],
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
@@ -334,7 +334,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
         Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
             realm: [1; 16],
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             node: id,
             address: "10.0.0.2".parse().unwrap(),
             kind: AddressClaimKind::Static,

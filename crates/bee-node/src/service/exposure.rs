@@ -595,7 +595,7 @@ mod tests {
         ];
         for (tag, subnet, prefix_len, backend, _) in families {
             apply(Action::SetIpPool(SetIpPool {
-                pool: [tag; 16],
+                pool: [tag; 16].try_into().unwrap(),
                 realm,
                 address: subnet.parse().unwrap(),
                 prefix_len,
@@ -605,7 +605,7 @@ mod tests {
             apply(Action::ReserveAddress(ReserveAddress {
                 claim: bee_core::management::AddressClaimId::new([tag; 32]).unwrap(),
                 realm,
-                pool: [tag; 16],
+                pool: [tag; 16].try_into().unwrap(),
                 node: target,
                 address: backend.parse::<SocketAddr>().unwrap().ip(),
                 kind: AddressClaimKind::Static,

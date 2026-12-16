@@ -60,7 +60,7 @@ fn seed_network(
         state.accept(commit).unwrap();
     };
     apply(Action::SetIpPool(gov::SetIpPool {
-        pool,
+        pool: pool.try_into().unwrap(),
         realm,
         address: prefix(net).addr(),
         prefix_len: 24,
@@ -77,7 +77,7 @@ fn seed_network(
         apply(Action::ReserveAddress(gov::ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([i as u8 + 1; 32]).unwrap(),
             realm,
-            pool,
+            pool: pool.try_into().unwrap(),
             node,
             address: [10, net, 0, if i == 0 { 1 } else { 5 }].into(),
             kind: gov::AddressClaimKind::Static,

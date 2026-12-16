@@ -56,7 +56,7 @@ pub(super) fn management_state(
         Ok(())
     };
     apply(Action::SetIpPool(gov::SetIpPool {
-        pool: [1; 16],
+        pool: [1; 16].try_into().unwrap(),
         realm: [1; 16],
         address: Ipv4Addr::new(10, 0, 0, 0).into(),
         prefix_len: 24,
@@ -83,7 +83,7 @@ pub(super) fn management_state(
             claim: gov::AddressClaimId::new(node)
                 .ok_or(bee_core::Error::Invalid("MANAGEMENT_ZERO_CLAIM"))?,
             realm: [1; 16],
-            pool: [1; 16],
+            pool: [1; 16].try_into().unwrap(),
             node,
             address: address.into(),
             kind: gov::AddressClaimKind::Static,

@@ -167,7 +167,7 @@ impl AddressClaim {
         let claim = Self {
             network: fixed(&bytes[6..12]),
             realm: fixed(&bytes[12..28]),
-            pool: fixed(&bytes[28..44]),
+            pool: PoolId::try_from(fixed::<16>(&bytes[28..44]))?,
             node: fixed(&bytes[44..76]),
             address,
             kind: kind(bytes[93])?,
@@ -214,7 +214,7 @@ impl AddressClaim {
         out.extend_from_slice(&SCHEMA.to_be_bytes());
         out.extend_from_slice(&self.network);
         out.extend_from_slice(&self.realm);
-        out.extend_from_slice(&self.pool);
+        out.extend_from_slice(self.pool.as_bytes());
         out.extend_from_slice(&self.node);
         out.extend_from_slice(&address_bytes(self.address));
         out.push(self.kind as u8);
@@ -238,9 +238,6 @@ impl AddressClaim {
         }
         if self.realm == [0; 16] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_REALM"));
-        }
-        if self.pool == [0; 16] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_POOL"));
         }
         if self.node == [0; 32] {
             return Err(Error::Invalid("MANAGEMENT_ZERO_NODE"));
@@ -1159,7 +1156,7 @@ impl State {
                 let authority_proof = governance.capability_for(
                     principal,
                     ALLOCATE_ADDRESSES,
-                    Scope::Resource(pool.pool.try_into().ok()?),
+                    Scope::Resource(pool.pool.resource()),
                     wall,
                 )?;
                 Some(Allocation {
@@ -1274,14 +1271,14 @@ impl State {
                 if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
                     return Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"));
                 }
-                if !covers(grant.scope, Scope::Resource(allocation.pool.try_into()?)) {
+                if !covers(grant.scope, Scope::Resource(allocation.pool.resource())) {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 let mut limit = grant.expires;
                 if let Some(expiry) = governance.permission_expiry(
                     author,
                     ALLOCATE_ADDRESSES,
-                    Scope::Resource(allocation.pool.try_into()?),
+                    Scope::Resource(allocation.pool.resource()),
                     wall,
                 ) {
                     limit = limit.min(expiry);
@@ -1307,7 +1304,7 @@ impl State {
                     .permission_expiry(
                         author,
                         ALLOCATE_ADDRESSES,
-                        Scope::Resource(allocation.pool.try_into()?),
+                        Scope::Resource(allocation.pool.resource()),
                         wall,
                     )
                     .ok_or(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))?
@@ -1415,7 +1412,7 @@ impl State {
         out.extend_from_slice(&(self.floors.len() as u16).to_be_bytes());
         for (key, floor) in &self.floors {
             out.extend_from_slice(&key.node);
-            out.extend_from_slice(&key.pool);
+            out.extend_from_slice(key.pool.as_bytes());
             out.push(key.family);
             out.extend_from_slice(&key.proof);
             out.extend_from_slice(&floor.generation.to_be_bytes());
@@ -1471,7 +1468,8 @@ impl State {
         for _ in 0..floors {
             let key = Key {
                 node: fixed(take(bytes, &mut at, 32)?),
-                pool: fixed(take(bytes, &mut at, 16)?),
+                pool: PoolId::new(fixed(take(bytes, &mut at, 16)?))
+                    .ok_or(Error::Invalid("MANAGEMENT_BAD_STORE"))?,
                 family: take(bytes, &mut at, 1)?[0],
                 proof: fixed(take(bytes, &mut at, 32)?),
             };
@@ -1481,7 +1479,6 @@ impl State {
             let attempt = take(bytes, &mut at, 1)?[0];
             let bound = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
             if key.node == [0; 32]
-                || key.pool == [0; 16]
                 || !matches!(key.family, 4 | 6)
                 || generation == 0
                 || attempt > MAX_ATTEMPTS
@@ -2112,7 +2109,7 @@ impl State {
                     .permission_expiry(
                         principal,
                         ALLOCATE_ADDRESSES,
-                        Scope::Resource(claim.pool.try_into()?),
+                        Scope::Resource(claim.pool.resource()),
                         wall,
                     )
                     .ok_or(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))?
@@ -2127,14 +2124,14 @@ impl State {
                 if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
                     return Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"));
                 }
-                if !covers(grant.scope, Scope::Resource(claim.pool.try_into()?)) {
+                if !covers(grant.scope, Scope::Resource(claim.pool.resource())) {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 let mut limit = grant.expires;
                 if let Some(expiry) = governance.permission_expiry(
                     principal,
                     ALLOCATE_ADDRESSES,
-                    Scope::Resource(claim.pool.try_into()?),
+                    Scope::Resource(claim.pool.resource()),
                     wall,
                 ) {
                     limit = limit.min(expiry);
@@ -2312,7 +2309,7 @@ impl State {
             hash.update(&self.network);
             hash.update(&self.realm);
             hash.update(&key.node);
-            hash.update(&key.pool);
+            hash.update(key.pool.as_bytes());
             // Ordinary keys keep their frozen candidate stream; a Guest cap reference is
             // mixed in so two caps of one Guest never derive the same address.
             if key.proof != [0; 32] {

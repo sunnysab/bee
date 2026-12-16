@@ -662,7 +662,7 @@ mod tests {
         };
         let ids = tickets.map(|ticket| bee_core::identity::node_id(&ticket.claims.subject));
         let mut actions = vec![Action::SetIpPool(SetIpPool {
-            pool: [1; 16],
+            pool: [1; 16].try_into().unwrap(),
             realm: [1; 16],
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
@@ -686,7 +686,7 @@ mod tests {
             actions.push(Action::ReserveAddress(ReserveAddress {
                 claim: bee_core::management::AddressClaimId::new([index as u8 + 1; 32]).unwrap(),
                 realm: [1; 16],
-                pool: [1; 16],
+                pool: [1; 16].try_into().unwrap(),
                 node: *id,
                 address: std::net::Ipv4Addr::new(10, 0, 0, index as u8 + 1).into(),
                 kind: AddressClaimKind::Static,

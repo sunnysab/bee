@@ -126,7 +126,7 @@ fn reopen_reauthorizes_durable_ipam_when_only_governance_advanced() {
             identity,
             &state,
             ipam::Allocation {
-                pool: [41; 16],
+                pool: [41; 16].try_into().unwrap(),
                 authority_proof: proof,
             },
             None,
@@ -324,7 +324,7 @@ fn member(node: NodeId) -> Action {
 fn address_actions(assignments: &[(NodeId, u8)]) -> Vec<Action> {
     use bee_core::management::{AddressClaimKind, PoolKind, ReserveAddress, SetIpPool};
     let mut actions = vec![Action::SetIpPool(SetIpPool {
-        pool: [41; 16],
+        pool: [41; 16].try_into().unwrap(),
         realm: [1; 16],
         address: "10.0.0.0".parse().unwrap(),
         prefix_len: 24,
@@ -335,7 +335,7 @@ fn address_actions(assignments: &[(NodeId, u8)]) -> Vec<Action> {
         actions.push(Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([*last; 32]).unwrap(),
             realm: [1; 16],
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             node: *node,
             address: std::net::Ipv4Addr::new(10, 0, 0, *last).into(),
             kind: AddressClaimKind::Static,
@@ -846,7 +846,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             Action::ReserveAddress(bee_core::management::ReserveAddress {
                 claim: bee_core::management::AddressClaimId::new([2; 32]).unwrap(),
                 realm: [1; 16],
-                pool: [41; 16],
+                pool: [41; 16].try_into().unwrap(),
                 node: ids[2],
                 address: "10.0.0.3".parse().unwrap(),
                 kind: bee_core::management::AddressClaimKind::Static,
@@ -1008,7 +1008,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
             max_lease_secs: 300,
         }),
         Action::SetIpPool(SetIpPool {
-            pool: [91; 16],
+            pool: [91; 16].try_into().unwrap(),
             realm: [1; 16],
             address: "10.90.0.0".parse().unwrap(),
             prefix_len: 24,
@@ -1016,7 +1016,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
             lease_secs: 300,
         }),
         Action::SetIpPool(SetIpPool {
-            pool: [92; 16],
+            pool: [92; 16].try_into().unwrap(),
             realm: [1; 16],
             address: "fd90::".parse().unwrap(),
             prefix_len: 64,
@@ -1025,7 +1025,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
         }),
     ];
     actions.push(Action::SetIpPool(SetIpPool {
-        pool: [93; 16],
+        pool: [93; 16].try_into().unwrap(),
         realm: [1; 16],
         address: "10.91.0.0".parse().unwrap(),
         prefix_len: 24,
@@ -1395,7 +1395,7 @@ fn drain_persist(plane: &mut Plane) {
 
 fn pool_action(index: u8) -> Action {
     Action::SetIpPool(SetIpPool {
-        pool: [index; 16],
+        pool: [index; 16].try_into().unwrap(),
         realm: [1; 16],
         address: std::net::Ipv4Addr::new(10, 0, index, 0).into(),
         prefix_len: 24,

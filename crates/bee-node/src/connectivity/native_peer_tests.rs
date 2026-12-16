@@ -185,7 +185,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
             valid_until: PERMANENT,
         }),
         Action::SetIpPool(SetIpPool {
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             realm: [1; 16],
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
@@ -195,7 +195,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
         Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
             realm: [1; 16],
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             node: a_id,
             address: "10.0.0.1".parse().unwrap(),
             kind: AddressClaimKind::Static,
@@ -205,7 +205,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
         Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([2; 32]).unwrap(),
             realm: [1; 16],
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             node: b_id,
             address: "10.0.0.2".parse().unwrap(),
             kind: AddressClaimKind::Static,
@@ -605,7 +605,7 @@ fn data_operations(root: &Identity, network: NetworkId, a: NodeId, b: NodeId) ->
             valid_until: WALL + 3600,
         }),
         Action::SetIpPool(SetIpPool {
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             realm: [1; 16],
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
@@ -615,7 +615,7 @@ fn data_operations(root: &Identity, network: NetworkId, a: NodeId, b: NodeId) ->
         Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([1; 32]).unwrap(),
             realm: [1; 16],
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             node: a,
             address: "10.0.0.1".parse().unwrap(),
             kind: AddressClaimKind::Static,
@@ -625,7 +625,7 @@ fn data_operations(root: &Identity, network: NetworkId, a: NodeId, b: NodeId) ->
         Action::ReserveAddress(ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([2; 32]).unwrap(),
             realm: [1; 16],
-            pool: [41; 16],
+            pool: [41; 16].try_into().unwrap(),
             node: b,
             address: "10.0.0.2".parse().unwrap(),
             kind: AddressClaimKind::Static,

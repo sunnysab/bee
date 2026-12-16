@@ -3,7 +3,7 @@ use bee_core::{
     Error, Result,
     identity::network_id,
     ipam::{Cidr, random_ula48, validate_pool},
-    management::{Op, OperationClaims, PERMANENT, PoolKind, SetIpPool, State},
+    management::{Op, OperationClaims, PERMANENT, PoolId, PoolKind, SetIpPool, State},
 };
 use bee_node::network_config::{NetworkConfig, export_network_toml, plan_network_changes};
 use std::{
@@ -213,7 +213,7 @@ pub fn create_network(
     let mut ip_pools = BTreeMap::new();
     for cidr in &parsed {
         let pool = loop {
-            let pool = nonzero()?;
+            let pool = PoolId::try_from(nonzero()?)?;
             if !ip_pools.contains_key(&pool) {
                 break pool;
             }

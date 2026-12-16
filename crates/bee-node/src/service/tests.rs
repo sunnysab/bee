@@ -2336,7 +2336,7 @@ fn guest_carrier_fixture_with_guest(
                 .into_iter()
                 .map(|(pool, address, prefix_len)| {
                     Action::SetIpPool(SetIpPool {
-                        pool,
+                        pool: pool.try_into().unwrap(),
                         realm: [1; 16],
                         address: address.parse().unwrap(),
                         prefix_len,

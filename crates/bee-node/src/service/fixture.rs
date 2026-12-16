@@ -86,7 +86,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
         ([4; 16], "fd42:6:0:1::", 64, PoolKind::Guest),
     ] {
         actions.push(Action::SetIpPool(SetIpPool {
-            pool,
+            pool: pool.try_into()?,
             realm: [1; 16],
             address: address.parse().expect("fixture pool"),
             prefix_len,
@@ -95,7 +95,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
         }));
     }
     actions.push(Action::SetGuestPolicy(SetGuestPolicy {
-        resource: service.try_into().unwrap(),
+        resource: service.try_into()?,
         enabled: true,
         max_lease_secs: 3600,
     }));
@@ -126,7 +126,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
                 )
                 .ok_or(Error::Invalid("MANAGEMENT_ZERO_CLAIM"))?,
                 realm: [1; 16],
-                pool,
+                pool: pool.try_into()?,
                 node: *node,
                 address,
                 kind: AddressClaimKind::Static,
@@ -150,7 +150,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
         actions.push(Action::PutAclRule(PutAclRule {
             rule,
             subject: *node,
-            resource: service.try_into().unwrap(),
+            resource: service.try_into()?,
             effect: Effect::Allow,
             valid_until: PERMANENT,
         }));

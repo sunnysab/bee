@@ -2355,7 +2355,7 @@ mod tests {
             state.accept(commit).unwrap();
         };
         apply(Action::SetIpPool(gov::SetIpPool {
-            pool: [1; 16],
+            pool: [1; 16].try_into().unwrap(),
             realm: [1; 16],
             address: [10, network[0], 0, 0].into(),
             prefix_len: 24,
@@ -2373,7 +2373,7 @@ mod tests {
             apply(Action::ReserveAddress(gov::ReserveAddress {
                 claim: bee_core::management::AddressClaimId::new([octet; 32]).unwrap(),
                 realm: [1; 16],
-                pool: [1; 16],
+                pool: [1; 16].try_into().unwrap(),
                 node,
                 address: [10, network[0], 0, octet].into(),
                 kind: gov::AddressClaimKind::Static,

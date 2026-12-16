@@ -90,7 +90,7 @@ fn scoped_regression_fixture() -> (State, OpId) {
     let actions = [
         add_member([3; 32], PERMANENT),
         Action::SetIpPool(SetIpPool {
-            pool: a,
+            pool: a.try_into().unwrap(),
             realm: [1; 16],
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
@@ -98,7 +98,7 @@ fn scoped_regression_fixture() -> (State, OpId) {
             lease_secs: 3600,
         }),
         Action::SetIpPool(SetIpPool {
-            pool: b,
+            pool: b.try_into().unwrap(),
             realm: [1; 16],
             address: "10.1.0.0".parse().unwrap(),
             prefix_len: 24,
@@ -122,7 +122,7 @@ fn scoped_regression_fixture() -> (State, OpId) {
         Action::ReserveAddress(ReserveAddress {
             claim: crate::management::AddressClaimId::new([30; 32]).unwrap(),
             realm: [1; 16],
-            pool: a,
+            pool: a.try_into().unwrap(),
             node: [3; 32],
             address: "10.0.0.5".parse().unwrap(),
             kind: AddressClaimKind::Static,
@@ -193,7 +193,7 @@ fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_claim_id() {
     let action = Action::ReserveAddress(ReserveAddress {
         claim: crate::management::AddressClaimId::new([30; 32]).unwrap(),
         realm: [1; 16],
-        pool: [11; 16],
+        pool: [11; 16].try_into().unwrap(),
         node: [3; 32],
         address: "10.1.0.5".parse().unwrap(),
         kind: AddressClaimKind::Static,
@@ -212,7 +212,7 @@ fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_claim_id() {
         Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
     ));
     assert_eq!(state.head(), head);
-    assert_eq!(state.claims()[0].pool, [10; 16]);
+    assert_eq!(state.claims()[0].pool.as_bytes(), &[10; 16]);
 }
 
 #[test]
@@ -287,7 +287,7 @@ fn regression_unavailable_state_has_no_positive_authorization_views() {
     );
     assert!(state.capability(&proof, NOW).is_none());
     assert!(state.rule(&[20; 16]).is_none());
-    assert!(state.pool(&[10; 16]).is_none());
+    assert!(state.pool(&[10; 16].try_into().unwrap()).is_none());
     assert!(state.rules().is_empty());
     assert!(state.pools().is_empty());
     assert!(state.claims().is_empty());
@@ -300,7 +300,7 @@ fn regression_capacity_rejects_signing_and_fail_closes_valid_received_overflow()
     let mut state = fresh();
     for index in 1..=MAX_POOLS {
         let action = Action::SetIpPool(SetIpPool {
-            pool: [index as u8; 16],
+            pool: [index as u8; 16].try_into().unwrap(),
             realm: [1; 16],
             address: "10.0.0.0".parse().unwrap(),
             prefix_len: 24,
@@ -317,7 +317,7 @@ fn regression_capacity_rejects_signing_and_fail_closes_valid_received_overflow()
         .unwrap();
     }
     let action = Action::SetIpPool(SetIpPool {
-        pool: [99; 16],
+        pool: [99; 16].try_into().unwrap(),
         realm: [1; 16],
         address: "10.0.0.0".parse().unwrap(),
         prefix_len: 24,
@@ -467,7 +467,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
             expected: [0x42; 32],
         }),
         Action::SetIpPool(SetIpPool {
-            pool: [0x61; 16],
+            pool: [0x61; 16].try_into().unwrap(),
             realm: [0x71; 16],
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
             prefix_len: 24,
@@ -477,7 +477,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
         Action::ReserveAddress(ReserveAddress {
             claim: crate::management::AddressClaimId::new([0x81; 32]).unwrap(),
             realm: [0x71; 16],
-            pool: [0x61; 16],
+            pool: [0x61; 16].try_into().unwrap(),
             node: [0x21; 32],
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
             kind: AddressClaimKind::Static,
@@ -683,7 +683,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     assert_eq!(member.len(), 43);
     // IPv4 lives in the low four bytes of the 16-byte address, family is 4 or 6.
     let pool = Action::SetIpPool(SetIpPool {
-        pool: [0x61; 16],
+        pool: [0x61; 16].try_into().unwrap(),
         realm: [0x71; 16],
         address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)),
         prefix_len: 24,
@@ -708,7 +708,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     }
     // A pool prefix holds no host bits; the same validation covers Rust values.
     let host_bits = Action::SetIpPool(SetIpPool {
-        pool: [0x61; 16],
+        pool: [0x61; 16].try_into().unwrap(),
         realm: [0x71; 16],
         address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         prefix_len: 24,
@@ -1614,7 +1614,7 @@ fn long_lived_configuration_outlives_the_signer_and_only_explicit_terms_expire()
 fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     let mut state = fresh();
     let realm = [0x71; 16];
-    let pool = [0x61; 16];
+    let pool = PoolId::new([0x61; 16]).unwrap();
     let node = [0x21; 32];
     let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
     seal(

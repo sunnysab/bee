@@ -3149,12 +3149,12 @@ impl Dispatcher {
                 }
                 "members.list" => state.configured_members().into_iter().map(member_value).collect(),
                 "acl.rules" => acl_values(state)?,
-                "ipam.pools" => state.pools().into_iter().map(|p| json!({"pool":hex(&p.pool),"realm":hex(&p.realm),"address":p.address,"prefix_len":p.prefix_len,"kind":PoolKindName::from(p.kind),"lease_secs":p.lease_secs,"op":hex(&p.op)})).collect(),
-                "ipam.claims" => state.claims().into_iter().map(|c| json!({"claim":c.claim.to_string(),"realm":hex(&c.realm),"pool":hex(&c.pool),"node":hex(&c.node),"address":c.address,"kind":AddressClaimKindName::from(c.kind),"generation":c.generation.to_string(),"valid_until":c.valid_until.to_string(),"op":hex(&c.op)})).collect(),
+                "ipam.pools" => state.pools().into_iter().map(|p| json!({"pool":p.pool.to_string(),"realm":hex(&p.realm),"address":p.address,"prefix_len":p.prefix_len,"kind":PoolKindName::from(p.kind),"lease_secs":p.lease_secs,"op":hex(&p.op)})).collect(),
+                "ipam.claims" => state.claims().into_iter().map(|c| json!({"claim":c.claim.to_string(),"realm":hex(&c.realm),"pool":c.pool.to_string(),"node":hex(&c.node),"address":c.address,"kind":AddressClaimKindName::from(c.kind),"generation":c.generation.to_string(),"valid_until":c.valid_until.to_string(),"op":hex(&c.op)})).collect(),
                 "ipam.addresses" => {
                     let mut address_view = node.address_view().ok_or(UNAVAILABLE)?;
                     address_view.entries.sort_unstable_by_key(|entry| entry.id);
-                    address_view.entries.into_iter().map(|a| json!({"claim":a.id.to_string(),"node":hex(&a.node),"pool":hex(&a.pool),"address":a.address,"kind":AddressClaimKindName::from(a.kind),"phase":format!("{:?}",a.phase).to_ascii_lowercase(),"valid_until":a.valid_until.to_string(),"proof":hex(&a.authority_proof)})).collect()
+                    address_view.entries.into_iter().map(|a| json!({"claim":a.id.to_string(),"node":hex(&a.node),"pool":a.pool.to_string(),"address":a.address,"kind":AddressClaimKindName::from(a.kind),"phase":format!("{:?}",a.phase).to_ascii_lowercase(),"valid_until":a.valid_until.to_string(),"proof":hex(&a.authority_proof)})).collect()
                 }
                 "management.capabilities" => state.configured_capabilities().map(|(id,g,revoked)| json!({"grant":hex(&id),"subject":hex(&g.subject.0),"mask":g.mask,"scope":ScopeDto::from(g.scope),"not_before":g.not_before.to_string(),"expires":g.expires.to_string(),"revoked_by":revoked.map(|id|hex(&id)),"active":state.capability(&id,wall).is_some()})).collect(),
                 "management.connectivity_policies" => state.configured_connectivity_policies().into_iter().map(|p| json!({"node":hex(&p.node),"mapping_allow":p.mapping_allow,"dht_allow":DhtModeName::from(p.dht_allow),"op":hex(&p.op)})).collect(),

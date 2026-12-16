@@ -654,7 +654,7 @@ mod tests {
             }));
         }
         actions.push(Action::SetIpPool(SetIpPool {
-            pool,
+            pool: pool.try_into().unwrap(),
             realm,
             address: "10.94.0.0".parse().unwrap(),
             prefix_len: 24,
@@ -665,7 +665,7 @@ mod tests {
             actions.push(Action::ReserveAddress(ReserveAddress {
                 claim: bee_core::management::AddressClaimId::new([i as u8 + 3; 32]).unwrap(),
                 realm,
-                pool,
+                pool: pool.try_into().unwrap(),
                 node,
                 address: format!("10.94.0.{}", i + 1).parse().unwrap(),
                 kind: AddressClaimKind::Static,

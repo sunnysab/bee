@@ -1363,7 +1363,7 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
                     break;
                 }
                 actions.push(Action::SetIpPool(gov::SetIpPool {
-                    pool: id,
+                    pool: id.try_into().unwrap(),
                     realm: [1; 16],
                     address: address.parse().unwrap(),
                     prefix_len,
@@ -1376,7 +1376,7 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
                     actions.push(Action::ReserveAddress(gov::ReserveAddress {
                         claim: gov::AddressClaimId::new(claim).unwrap(),
                         realm: [1; 16],
-                        pool: [71; 16],
+                        pool: [71; 16].try_into().unwrap(),
                         node,
                         address: "10.90.0.1".parse().unwrap(),
                         kind: gov::AddressClaimKind::Static,

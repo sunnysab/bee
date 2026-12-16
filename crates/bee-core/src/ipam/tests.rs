@@ -13,11 +13,11 @@ use std::net::IpAddr;
 const NET: NetworkId = [0x5a; 6];
 const REALM: RealmId = [0x11; 16];
 const NOW: u64 = 1_800_000_000;
-const POOL4: PoolId = [0x21; 16];
-const POOL6: PoolId = [0x22; 16];
-const POOL_GUEST: PoolId = [0x23; 16];
-const POOL_SMALL: PoolId = [0x24; 16];
-const POOL_GUEST6: PoolId = [0x25; 16];
+const POOL4: PoolId = PoolId::new([0x21; 16]).unwrap();
+const POOL6: PoolId = PoolId::new([0x22; 16]).unwrap();
+const POOL_GUEST: PoolId = PoolId::new([0x23; 16]).unwrap();
+const POOL_SMALL: PoolId = PoolId::new([0x24; 16]).unwrap();
+const POOL_GUEST6: PoolId = PoolId::new([0x25; 16]).unwrap();
 const GUEST_RESOURCE: management::ResourceId = management::ResourceId::new([0x31; 16]).unwrap();
 const GUEST_GRANT: OpId = [0x32; 32];
 const STATIC_A: AddressClaimId = AddressClaimId::new([0x41; 32]).unwrap();
@@ -320,7 +320,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     ));
     // Unknown pool, wrong pool kind, stale policy epoch, address outside the pool.
     let mut claimed = base;
-    claimed.pool = [0x2f; 16];
+    claimed.pool = [0x2f; 16].try_into().unwrap();
     claimed.node = host().id();
     claimed.authority_proof = lab.host_cap;
     assert!(matches!(
@@ -436,7 +436,7 @@ fn member_allocation_discovery_filters_authority_realm_kind_and_time() {
         &mut lab.gov,
         &mut seq,
         Action::SetIpPool(SetIpPool {
-            pool: [0x10; 16],
+            pool: [0x10; 16].try_into().unwrap(),
             realm: [0x12; 16],
             address: "10.8.0.0".parse().unwrap(),
             prefix_len: 24,
@@ -457,7 +457,7 @@ fn member_allocation_discovery_filters_authority_realm_kind_and_time() {
         Action::GrantCapability(GrantCapability {
             subject: management::principal_id(&admin().public()),
             mask: ALLOCATE_ADDRESSES,
-            scope: Scope::Resource(POOL6.try_into().unwrap()),
+            scope: Scope::Resource(POOL6.resource()),
             not_before: NOW + 1,
             expires: NOW + 100,
         }),
@@ -2073,7 +2073,7 @@ fn pool_validation_rejects_vip_non_ula_and_overlaps() {
     ];
     assert!(validate_pools(&pools).is_ok());
     let mut overlapping = lab.gov.pool(&POOL4).unwrap();
-    overlapping.pool = [0x2e; 16];
+    overlapping.pool = [0x2e; 16].try_into().unwrap();
     overlapping.address = "10.0.0.128".parse().unwrap();
     overlapping.prefix_len = 25;
     pools.push(overlapping);

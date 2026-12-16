@@ -115,7 +115,7 @@ macro_rules! identifier_conversions {
         }
     )+};
 }
-identifier_conversions!(AddressClaimId, ResourceId);
+identifier_conversions!(AddressClaimId, PoolId, ResourceId);
 
 impl From<PrincipalId> for Hex<32> {
     fn from(value: PrincipalId) -> Self {
@@ -394,8 +394,8 @@ actions! {
     RemoveMember => RemoveMember { node: Hex<32> },
     PutAclRule => PutAclRule { rule: Hex<16>, subject: Hex<32>, resource: Identifier<ResourceId>, effect: EffectName, valid_until: Decimal },
     RemoveAclRule => RemoveAclRule { rule: Hex<16>, expected: Hex<32> },
-    SetIpPool => SetIpPool { pool: Hex<16>, realm: Hex<16>, address: IpAddr, prefix_len: u8, kind: PoolKindName, lease_secs: u32 },
-    ReserveAddress => ReserveAddress { claim: Identifier<AddressClaimId>, realm: Hex<16>, pool: Hex<16>, node: Hex<32>, address: IpAddr, kind: AddressClaimKindName, generation: Decimal, valid_until: Decimal },
+    SetIpPool => SetIpPool { pool: Identifier<PoolId>, realm: Hex<16>, address: IpAddr, prefix_len: u8, kind: PoolKindName, lease_secs: u32 },
+    ReserveAddress => ReserveAddress { claim: Identifier<AddressClaimId>, realm: Hex<16>, pool: Identifier<PoolId>, node: Hex<32>, address: IpAddr, kind: AddressClaimKindName, generation: Decimal, valid_until: Decimal },
     ReleaseAddress => ReleaseAddress { claim: Identifier<AddressClaimId> },
     SetGuestPolicy => SetGuestPolicy { resource: Identifier<ResourceId>, enabled: bool, max_lease_secs: u32 },
     SetConnectivityPolicy => SetConnectivityPolicy { node: Hex<32>, mapping_allow: bool, dht_allow: DhtModeName },

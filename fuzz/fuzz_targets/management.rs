@@ -51,7 +51,7 @@ static SEEDS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     let claim = ipam::AddressClaim {
         network: NET,
         realm: REALM,
-        pool: [2; 16],
+        pool: [2; 16].try_into().unwrap(),
         node: owner,
         address: "10.0.0.1".parse().unwrap(),
         kind: AddressClaimKind::Dynamic,

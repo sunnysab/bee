@@ -1083,7 +1083,7 @@ impl Plane {
                     || !self.state.permits(
                         lease.allocator(),
                         bee_core::management::ALLOCATE_ADDRESSES,
-                        bee_core::management::Scope::Resource(pool.pool.try_into()?),
+                        bee_core::management::Scope::Resource(pool.pool.resource()),
                         wall,
                     )
                 {
@@ -1561,7 +1561,7 @@ impl Node {
                 && plane.state.permits(
                     signer,
                     bee_core::management::ALLOCATE_ADDRESSES,
-                    bee_core::management::Scope::Resource(pool.pool.try_into()?),
+                    bee_core::management::Scope::Resource(pool.pool.resource()),
                     wall,
                 )
             {

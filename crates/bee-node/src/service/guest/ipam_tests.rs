@@ -172,7 +172,7 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
             &root,
             &mut sequence,
             Action::SetIpPool(SetIpPool {
-                pool,
+                pool: pool.try_into().unwrap(),
                 realm: [1; 16],
                 address: address.parse().unwrap(),
                 prefix_len,
@@ -205,7 +205,7 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
                     &owner,
                     &governance,
                     Allocation {
-                        pool,
+                        pool: pool.try_into().unwrap(),
                         authority_proof: lease.proof(),
                     },
                     Some(lease.node()),

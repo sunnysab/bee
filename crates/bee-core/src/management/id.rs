@@ -80,3 +80,18 @@ nonzero_id!(
     "MANAGEMENT_BAD_RESOURCE_ID",
     "MANAGEMENT_ZERO_RESOURCE"
 );
+
+nonzero_id!(
+    /// 地址池在所属网络中的标识符。
+    PoolId,
+    16,
+    "MANAGEMENT_BAD_POOL_ID",
+    "MANAGEMENT_ZERO_POOL"
+);
+
+impl PoolId {
+    /// 地址分配授权按地址池的原始标识符限定范围。
+    pub const fn resource(self) -> ResourceId {
+        ResourceId(self.0)
+    }
+}
