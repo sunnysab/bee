@@ -3,8 +3,8 @@ use super::{BAD, encode, member_value};
 use crate::{
     management_rpc::{
         AclRuleRecord, AddressClaimRecord, CommitDto, ConnectivityPolicyRecord,
-        EXPORT_CHUNK_BYTES, FirewallRuleRecord, Method, NodeAclRuleRecord,
-        PacketAclRuleRecord, PoolRecord,
+        EXPORT_CHUNK_BYTES, FirewallRuleRecord, Method, NetworkExportChunk,
+        NodeAclRuleRecord, PacketAclRuleRecord, PoolRecord,
     },
 };
 use bee_core::{
@@ -12,7 +12,7 @@ use bee_core::{
     management::{OpId, PacketFilterRule, RealmId, RuleView, State},
 };
 use bee_local_config::network_config;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 struct Window {
     start: usize,
@@ -110,7 +110,11 @@ pub(super) fn page(
                 remaining = rest;
                 Some(chunk)
             });
-            page.encode(chunks, |chunk| Ok(json!({"toml":chunk})))
+            page.encode(chunks, |chunk| {
+                encode(NetworkExportChunk {
+                    toml: chunk.to_owned(),
+                })
+            })
         }
         _ => Err(BAD),
     }

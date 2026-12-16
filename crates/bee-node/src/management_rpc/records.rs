@@ -710,3 +710,23 @@ pub struct CapabilityRecord {
     pub revoked_by: Option<OpId>,
     pub active: bool,
 }
+
+/// One chunk of the network export TOML document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkExportChunk {
+    pub toml: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StunStartState {
+    Started,
+}
+
+/// Result of `connectivity.stun`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StunStarted {
+    pub state: StunStartState,
+    pub socket: usize,
+    pub server: SocketAddr,
+}

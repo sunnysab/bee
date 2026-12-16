@@ -2430,7 +2430,11 @@ impl Dispatcher {
                     usize::try_from(runtime::number(&params, "socket")?).map_err(|_| BAD)?;
                 let server = runtime::text(&params, "server")?.parse().map_err(|_| BAD)?;
                 node.begin_stun(socket, server, now)?;
-                Ok(json!({"state":"started","socket":socket,"server":server}))
+                encode(StunStarted {
+                    state: StunStartState::Started,
+                    socket,
+                    server,
+                })
             }
             Method::ConnectivityDhtSecretRotate => {
                 fields(&params, &["overlap_ms"])?;

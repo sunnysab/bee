@@ -23,8 +23,8 @@ pub use records::{
     AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase, AddressRecord,
     CapabilityGrant, CapabilityRecord, CommitRecord, ConnectivityPolicyRecord,
     FirewallRuleRecord, GovernanceHead, GovernanceView, ManagementSelf, MemberDetail,
-    MemberRecord, NodeAclRuleRecord, OperationCommit, OperationState, OperationStatus,
-    PacketAclRuleRecord, PoolRecord,
+    MemberRecord, NetworkExportChunk, NodeAclRuleRecord, OperationCommit, OperationState,
+    OperationStatus, PacketAclRuleRecord, PoolRecord, StunStartState, StunStarted,
 };
 
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);

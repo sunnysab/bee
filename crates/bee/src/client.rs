@@ -3,14 +3,15 @@ use bee_core::{
     Error, NodeId, UncertainOperation,
     identity::Identity,
     management::{OpId, ResourceId},
+    network_config::NetworkConfig,
 };
 use bee_node::management_rpc::{
     AclEvaluation, AclRuleRecord, AddressClaimRecord, AddressRecord, CapabilityRecord, Collection,
     CommitRecord, ConnectivityPolicyRecord, FirewallRuleRecord, GovernanceHead, GovernanceView,
-    ManagementSelf, MemberDetail, MemberRecord, Method, OperationStatus, PoolRecord, PAGE_LIMIT,
-    hex,
+    ManagementSelf, MemberDetail, MemberRecord, Method, NetworkExportChunk, OperationStatus,
+    PoolRecord, StunStarted, PAGE_LIMIT, hex,
 };
-use bee_node::status::NodeStatusResponse;
+use bee_node::status::{ConnectivitySummary, NodeStatusResponse};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -139,6 +140,11 @@ impl Client {
     /// 连通性策略查询接口。
     pub fn connectivity(&self) -> Connectivity<'_> {
         Connectivity { client: self }
+    }
+
+    /// 网络导出查询接口。
+    pub fn network(&self) -> Network<'_> {
+        Network { client: self }
     }
 
     /// 调用不需要幂等键的管理方法。
@@ -489,5 +495,47 @@ impl Connectivity<'_> {
         &self,
     ) -> Result<Listing<ConnectivityPolicyRecord, GovernanceView>, ClientError> {
         self.client.list_typed(Collection::ConnectivityPolicies)
+    }
+
+    pub fn status(&self) -> Result<ConnectivitySummary, ClientError> {
+        self.client.call_as(Method::ConnectivityStatus, json!({}))
+    }
+
+    pub fn stun(&self, socket: usize, server: std::net::SocketAddr) -> Result<StunStarted, ClientError> {
+        self.client.call_as(
+            Method::ConnectivityStun,
+            json!({"socket": socket, "server": server.to_string()}),
+        )
+    }
+}
+
+/// 网络声明导出。
+#[derive(Clone, Copy)]
+pub struct Network<'a> {
+    client: &'a Client,
+}
+
+/// 完整网络导出文档及其治理视图。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkExport {
+    pub toml: String,
+    pub view: GovernanceView,
+}
+
+impl Network<'_> {
+    pub fn export(&self) -> Result<NetworkExport, ClientError> {
+        let listing: Listing<NetworkExportChunk, GovernanceView> =
+            self.client.list_typed(Collection::NetworkExport)?;
+        let mut toml = String::new();
+        for chunk in listing.items {
+            if toml.len().saturating_add(chunk.toml.len()) > NetworkConfig::MAX_BYTES {
+                return Err(ClientError::InvalidResponse);
+            }
+            toml.push_str(&chunk.toml);
+        }
+        Ok(NetworkExport {
+            toml,
+            view: listing.view,
+        })
     }
 }
