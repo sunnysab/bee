@@ -781,9 +781,6 @@ impl From<PacketFilterRule> for PacketAclSpec {
 }
 
 fn validate_packets(specs: &[PacketAclSpec]) -> Result<()> {
-    if specs.len() > MAX_PACKET_RULES {
-        return Err(Error::Capacity(bee_core::CapacityError::NetworkConfig));
-    }
     let mut ids = std::collections::BTreeSet::new();
     for spec in specs {
         spec.validate()?;

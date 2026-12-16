@@ -269,7 +269,7 @@ fn packet_rule_removal_requires_latest_version() {
 }
 
 #[test]
-fn packet_rule_capacity_reuses_deleted_slots_and_keeps_history() {
+fn packet_rules_exceed_old_limit_and_keep_deletion_history() {
     let id_for = |n: u16| {
         let mut bytes = *rule().rule.as_bytes();
         bytes[..2].copy_from_slice(&n.to_be_bytes());
@@ -278,7 +278,7 @@ fn packet_rule_capacity_reuses_deleted_slots_and_keeps_history() {
     let root = Identity::generate().unwrap();
     let mut state = State::new(NET, root.public(), 1).unwrap();
     let mut first = OpId::NONE;
-    for n in 1..=MAX_PACKET_RULES {
+    for n in 1..=257 {
         let mut item = rule();
         item.rule = id_for(n as u16);
         let id = apply(
@@ -294,45 +294,34 @@ fn packet_rule_capacity_reuses_deleted_slots_and_keeps_history() {
         }
     }
     let key = id_for(1);
-    let next = MAX_PACKET_RULES as u64 + 1;
     let mut extra = rule();
-    extra.rule = id_for(next as u16);
-    assert!(matches!(
-        apply(
-            &mut state,
-            &root,
-            &root,
-            claims(next, OpId::NONE, vec![]),
-            Action::PutPacketAclRule(extra.clone())
-        ),
-        Err(Error::Capacity(crate::CapacityError::Governance(
-            CapacityKind::Table(CapacityTable::PacketRules)
-        )))
-    ));
+    extra.rule = id_for(258);
+    let extra_id = apply(
+        &mut state,
+        &root,
+        &root,
+        claims(258, OpId::NONE, vec![]),
+        Action::PutPacketAclRule(extra.clone()),
+    )
+    .unwrap();
+    assert_eq!(state.configured_packet_acls().len(), 258);
     apply(
         &mut state,
         &root,
         &root,
-        claims(next, OpId::NONE, vec![first]),
+        claims(259, OpId::NONE, vec![first]),
         Action::RemovePacketAclRule(RemovePacketAclRule {
             rule: key,
             expected: first,
         }),
     )
     .unwrap();
-    apply(
-        &mut state,
-        &root,
-        &root,
-        claims(next + 1, OpId::NONE, vec![]),
-        Action::PutPacketAclRule(extra),
-    )
-    .unwrap();
     let snapshot = state.compact(&root).unwrap();
     let mut restored = State::new(NET, root.public(), 1).unwrap();
     restored.install_snapshot(&snapshot).unwrap();
     assert!(restored.packet_rule(&key).is_none());
-    assert_eq!(restored.configured_packet_acls().len(), MAX_PACKET_RULES);
+    assert_eq!(restored.configured_packet_acls().len(), 257);
+    assert_eq!(restored.packet_rule(&extra.rule), Some((extra, extra_id)));
     assert_eq!(state.digest().unwrap(), restored.digest().unwrap());
 }
 

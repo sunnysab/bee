@@ -1,6 +1,7 @@
 //! Stateless inspection and matching of inner IP packets.
 use super::{Access, Effect, NodeId, RuleId};
 use crate::packet::PacketView;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 #[cfg(test)]
@@ -89,60 +90,147 @@ pub fn evaluate_packet_rules(
     if rules.iter().any(|rule| !rule.is_valid()) {
         return Access::Deny;
     }
-    evaluate_validated(rules, src_node, dst_node, packet)
+    let Some(packet) = Packet::parse(src_node, dst_node, packet) else {
+        return Access::Deny;
+    };
+    decision(
+        rules
+            .iter()
+            .filter(|rule| packet.matches(rule))
+            .min_by_key(|rule| order(rule)),
+    )
 }
 
-/// 已经通过配置校验的规则可直接逐条匹配，无需为每个报文复制规则。
-pub(super) fn evaluate_validated<'a>(
-    rules: impl IntoIterator<Item = &'a PacketFilterRule>,
-    src_node: NodeId,
-    dst_node: NodeId,
-    packet: &[u8],
-) -> Access {
-    let Ok(packet) = PacketView::parse(packet) else {
-        return Access::Deny;
-    };
-    let Some(transport) = packet.acl_transport() else {
-        return Access::Deny;
-    };
-    let protocol = transport.protocol();
-    let ports = transport.ports();
-    let mut result: Option<(u16, Effect)> = None;
-    for rule in rules {
-        let proto_matches = match rule.proto {
-            PacketProto::Any => true,
-            PacketProto::Tcp => protocol == 6,
-            PacketProto::Udp => protocol == 17,
-            PacketProto::Icmp => protocol == 1,
-            PacketProto::Icmpv6 => protocol == 58,
-            PacketProto::Other(proto) => protocol == proto,
-        };
+fn protocol(proto: PacketProto) -> Option<u8> {
+    match proto {
+        PacketProto::Any => None,
+        PacketProto::Tcp => Some(6),
+        PacketProto::Udp => Some(17),
+        PacketProto::Icmp => Some(1),
+        PacketProto::Icmpv6 => Some(58),
+        PacketProto::Other(number) => Some(number),
+    }
+}
+
+struct Packet {
+    src: NodeId,
+    dst: NodeId,
+    source: IpAddr,
+    destination: IpAddr,
+    protocol: u8,
+    ports: Option<(u16, u16)>,
+}
+
+impl Packet {
+    fn parse(src: NodeId, dst: NodeId, bytes: &[u8]) -> Option<Self> {
+        let packet = PacketView::parse(bytes).ok()?;
+        let transport = packet.acl_transport()?;
+        Some(Self {
+            src,
+            dst,
+            source: packet.source(),
+            destination: packet.destination(),
+            protocol: transport.protocol(),
+            ports: transport.ports(),
+        })
+    }
+
+    fn matches(&self, rule: &PacketFilterRule) -> bool {
         let port_matches =
             |start, end, port| (start == 0 && end == 0) || (start..=end).contains(&port);
-        let ports_match = match ports {
+        let ports_match = match self.ports {
             Some((src, dst)) => {
                 port_matches(rule.src_port_start, rule.src_port_end, src)
                     && port_matches(rule.dst_port_start, rule.dst_port_end, dst)
             }
             None => rule.src_port_start == 0 && rule.dst_port_start == 0,
         };
-        if proto_matches
-            && ports_match
-            && addr_matches(rule.src, src_node, packet.source())
-            && addr_matches(rule.dst, dst_node, packet.destination())
-            && result.is_none_or(|(priority, effect)| {
-                rule.priority < priority
-                    || (rule.priority == priority
-                        && effect == Effect::Allow
-                        && rule.effect == Effect::Deny)
-            })
-        {
-            result = Some((rule.priority, rule.effect));
-        }
+        ports_match
+            && protocol(rule.proto).is_none_or(|proto| proto == self.protocol)
+            && addr_matches(rule.src, self.src, self.source)
+            && addr_matches(rule.dst, self.dst, self.destination)
     }
-    match result {
-        Some((_, Effect::Allow)) => Access::Allow,
-        Some((_, Effect::Deny)) => Access::Deny,
+}
+
+fn decision(rule: Option<&PacketFilterRule>) -> Access {
+    match rule.map(|rule| rule.effect) {
+        Some(Effect::Allow) => Access::Allow,
+        Some(Effect::Deny) => Access::Deny,
         None => Access::Absent,
+    }
+}
+
+type Group = (Option<NodeId>, Option<NodeId>, Option<u8>);
+type Order = (u16, bool, RuleId);
+
+fn group(rule: &PacketFilterRule) -> Group {
+    let node = |addr| match addr {
+        PacketAddrMatch::Node(id) => Some(id),
+        PacketAddrMatch::Any | PacketAddrMatch::Cidr(..) => None,
+    };
+    (node(rule.src), node(rule.dst), protocol(rule.proto))
+}
+
+/// 优先级数值越小越靠前，同级拒绝在允许之前。规则 ID 区分同级同效果的条目。
+fn order(rule: &PacketFilterRule) -> Order {
+    (rule.priority, rule.effect == Effect::Allow, rule.rule)
+}
+
+/// 仅索引未删除的规则。CIDR 放在对应方向的通配组，匹配时再核对地址和端口。
+#[derive(Clone, Default)]
+pub(super) struct Index {
+    groups: BTreeMap<Group, BTreeMap<Order, PacketFilterRule>>,
+    expiry: BTreeSet<(u64, RuleId)>,
+}
+
+impl Index {
+    pub(super) fn insert(&mut self, rule: &PacketFilterRule) {
+        self.groups
+            .entry(group(rule))
+            .or_default()
+            .insert(order(rule), rule.clone());
+        self.expiry.insert((rule.valid_until, rule.rule));
+    }
+
+    pub(super) fn remove(&mut self, rule: &PacketFilterRule) {
+        let key = group(rule);
+        if let Some(rules) = self.groups.get_mut(&key) {
+            rules.remove(&order(rule));
+            if rules.is_empty() {
+                self.groups.remove(&key);
+            }
+        }
+        self.expiry.remove(&(rule.valid_until, rule.rule));
+    }
+
+    pub(super) fn active(&self, at: u64) -> bool {
+        self.expiry.last().is_some_and(|(until, _)| at < *until)
+    }
+
+    pub(super) fn evaluate(&self, src: NodeId, dst: NodeId, bytes: &[u8], at: u64) -> Access {
+        let Some(packet) = Packet::parse(src, dst, bytes) else {
+            return Access::Deny;
+        };
+        // 每个维度只可能命中精确值或通配。各组有序，只需比较每组首个命中项。
+        let mut best = None;
+        for source in [Some(src), None] {
+            for destination in [Some(dst), None] {
+                for proto in [Some(packet.protocol), None] {
+                    let Some(rules) = self.groups.get(&(source, destination, proto)) else {
+                        continue;
+                    };
+                    for (key, rule) in rules {
+                        if best.is_some_and(|current| *key >= order(current)) {
+                            break;
+                        }
+                        if at < rule.valid_until && packet.matches(rule) {
+                            best = Some(rule);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        decision(best)
     }
 }

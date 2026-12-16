@@ -189,7 +189,7 @@ pub struct State {
     acl_index: BTreeMap<(NodeId, ResourceId), BTreeSet<RuleId>>,
     packet_rules: BTreeMap<RuleId, PacketRuleEntry>,
     /// 逐包匹配只遍历未删除的规则，保留过期时间供查询时判断。
-    packet_filters: Vec<PacketFilterRule>,
+    packet_filters: packet_acl::Index,
     firewall_rules: BTreeMap<([u8; 32], RuleId), FirewallRuleEntry>,
     firewall_by_context: BTreeMap<[u8; 32], BTreeSet<RuleId>>,
     pools: BTreeMap<PoolId, PoolEntry>,
@@ -235,7 +235,7 @@ impl State {
             rules: BTreeMap::new(),
             acl_index: BTreeMap::new(),
             packet_rules: BTreeMap::new(),
-            packet_filters: Vec::new(),
+            packet_filters: packet_acl::Index::default(),
             firewall_rules: BTreeMap::new(),
             firewall_by_context: BTreeMap::new(),
             pools: BTreeMap::new(),
@@ -809,7 +809,7 @@ impl State {
     }
 
     pub fn has_active_packet_rules(&self, at: u64) -> bool {
-        self.packet_filters.iter().any(|rule| at < rule.valid_until)
+        self.packet_filters.active(at)
     }
 
     /// 治理不可用时拒绝报文，已删除的历史规则不参与匹配。
@@ -817,11 +817,7 @@ impl State {
         if self.unavailable {
             return Access::Deny;
         }
-        let rules = self
-            .packet_filters
-            .iter()
-            .filter(|rule| at < rule.valid_until);
-        packet_acl::evaluate_validated(rules, src, dst, packet)
+        self.packet_filters.evaluate(src, dst, packet, at)
     }
 
     /// All committed packet rules and their versions, including expired rules.
@@ -1332,14 +1328,6 @@ impl State {
                     .is_some_and(|entry| entry.removed.is_none()),
                 CapacityTable::Members,
             ),
-            Action::PutPacketAclRule(rule) => (
-                self.packet_filters.len(),
-                MAX_PACKET_RULES,
-                self.packet_rules
-                    .get(&rule.rule)
-                    .is_some_and(|entry| entry.deleted.is_none()),
-                CapacityTable::PacketRules,
-            ),
             Action::ReserveAddress(claim) => {
                 if claim.kind != AddressClaimKind::Static {
                     return None;
@@ -1368,6 +1356,7 @@ impl State {
             }
             Action::GrantCapability(_)
             | Action::RevokeCapability(_)
+            | Action::PutPacketAclRule(_)
             | Action::PutAclRule(_)
             | Action::SetGuestPolicy(_)
             | Action::SetConnectivityPolicy(_)
@@ -1457,12 +1446,10 @@ impl State {
                 }
             }
             Action::PutPacketAclRule(rule) => {
-                if let Some(current) = self.packet_filters.iter_mut().find(|r| r.rule == rule.rule)
-                {
-                    current.clone_from(rule);
-                } else {
-                    self.packet_filters.push(rule.clone());
+                if let Some(previous) = self.packet_rules.get(&rule.rule) {
+                    self.packet_filters.remove(&previous.rule);
                 }
+                self.packet_filters.insert(rule);
                 self.packet_rules.insert(
                     rule.rule,
                     PacketRuleEntry {
@@ -1473,8 +1460,8 @@ impl State {
                 );
             }
             Action::RemovePacketAclRule(remove) => {
-                self.packet_filters.retain(|rule| rule.rule != remove.rule);
                 if let Some(entry) = self.packet_rules.get_mut(&remove.rule) {
+                    self.packet_filters.remove(&entry.rule);
                     entry.deleted = Some(id);
                 }
             }

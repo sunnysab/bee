@@ -834,7 +834,6 @@ impl State {
         ensure(authored.len() == self.ops.len())?;
         ensure(
             self.configured_member_count() <= MAX_MEMBERS
-                && self.packet_filters.len() <= MAX_PACKET_RULES
                 && self
                     .firewall_by_context
                     .values()
