@@ -105,6 +105,8 @@ pub struct State {
     revocations: BTreeMap<OpId, OpId>,
     members: BTreeMap<NodeId, MemberEntry>,
     rules: BTreeMap<RuleId, RuleEntry>,
+    /// 仅索引未删除的规则。恢复检查点和重放提交均通过 materialize 重建。
+    acl_index: BTreeMap<(NodeId, ResourceId), BTreeSet<RuleId>>,
     packet_rules: BTreeMap<RuleId, PacketRuleEntry>,
     firewall_rules: BTreeMap<([u8; 32], RuleId), FirewallRuleEntry>,
     pools: BTreeMap<PoolId, PoolEntry>,
@@ -147,6 +149,7 @@ impl State {
             revocations: BTreeMap::new(),
             members: BTreeMap::new(),
             rules: BTreeMap::new(),
+            acl_index: BTreeMap::new(),
             packet_rules: BTreeMap::new(),
             firewall_rules: BTreeMap::new(),
             pools: BTreeMap::new(),
@@ -655,13 +658,13 @@ impl State {
         if self.unavailable {
             return Access::Deny;
         }
+        let Some(ids) = self.acl_index.get(&(*subject, *resource)) else {
+            return Access::Absent;
+        };
         let mut allowed = false;
-        for entry in self.rules.values() {
-            if entry.deleted.is_some()
-                || entry.rule.subject != *subject
-                || entry.rule.resource != *resource
-                || at >= entry.rule.valid_until
-            {
+        for id in ids {
+            let entry = &self.rules[id];
+            if at >= entry.rule.valid_until {
                 continue;
             }
             match entry.rule.effect {
@@ -1348,6 +1351,19 @@ impl State {
         (!present && len >= limit).then_some(CapacityKind::Table(table))
     }
 
+    fn unindex_rule(&mut self, id: &RuleId) {
+        let Some(entry) = self.rules.get(id) else {
+            return;
+        };
+        let key = (entry.rule.subject, entry.rule.resource);
+        if let Some(ids) = self.acl_index.get_mut(&key) {
+            ids.remove(id);
+            if ids.is_empty() {
+                self.acl_index.remove(&key);
+            }
+        }
+    }
+
     fn materialize(&mut self, action: &Action, id: OpId, author: PrincipalId, proof: OpId) {
         match action {
             Action::GrantCapability(grant) => {
@@ -1383,6 +1399,11 @@ impl State {
                 }
             }
             Action::PutAclRule(rule) => {
+                self.unindex_rule(&rule.rule);
+                self.acl_index
+                    .entry((rule.subject, rule.resource))
+                    .or_default()
+                    .insert(rule.rule);
                 self.rules.insert(
                     rule.rule,
                     RuleEntry {
@@ -1393,6 +1414,7 @@ impl State {
                 );
             }
             Action::RemoveAclRule(remove) => {
+                self.unindex_rule(&remove.rule);
                 if let Some(entry) = self.rules.get_mut(&remove.rule) {
                     entry.deleted = Some(id);
                 }
