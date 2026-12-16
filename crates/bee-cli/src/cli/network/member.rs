@@ -112,15 +112,7 @@ pub(super) fn run(command: Command) -> ExitCode {
     };
     let package = match result {
         Ok(package) => package,
-        Err(error) => {
-            let exit = if matches!(error, Error::OutcomeUnknown { .. }) {
-                4
-            } else {
-                1
-            };
-            eprintln!("{code}: {error}");
-            return ExitCode::from(exit);
-        }
+        Err(error) => return super::super::diagnostic::fail(code, &error),
     };
     if json {
         super::delivered(crate::cli::output::write(

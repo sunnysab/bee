@@ -137,47 +137,4 @@ impl Join {
             "member_config":joined.config_path,"ticket_file":joined.ticket_path}),
         )
     }
-    pub(super) fn hint(&self, code: &str) -> Option<&'static str> {
-        Some(match code {
-            "BAD_ONBOARDING_ARGUMENTS" => "请查看 bee member join --help，选择成员包或票据模式。",
-            "BAD_ONBOARDING_PATH" => "状态目录、输入文件和输出文件都需要绝对路径。",
-            "UNSAFE_STATE_DIRECTORY" => {
-                "请用 ls -ld 检查状态目录，应为当前用户所有的真实目录，权限为 0700。"
-            }
-            "JOIN_BIND_ADDRESS" => {
-                "最多指定四个不同的 --bind IP:PORT 或 --bind IFACE:PORT，地址须符合网络范围。"
-            }
-            "JOIN_BOOTSTRAP_ADDRESS" if self.package.is_some() => {
-                "请为每个 --bootstrap TICKET IP:PORT 指定不同的单播地址，IPv6 地址用方括号括起。"
-            }
-            "JOIN_BOOTSTRAP_ADDRESS" => {
-                "请用 --bootstrap-endpoint HOST:PORT 指定网络配置允许的引导地址。"
-            }
-            "JOIN_BOOTSTRAP_IDENTITY_MISMATCH" => "请核对引导票据与网络配置中的公钥和签发机构。",
-            "JOIN_DISCOVERY_REQUIRED" => {
-                "请检查本机的 discovery.secret 和 discovery.seeds，详见 bee member discovery --help。"
-            }
-            "JOIN_BOOTSTRAP_LIMIT" => "最多指定四张引导票据，每张票据最多四个地址。",
-            "SELF_ENDPOINT_HINT" | "SELF_BOOTSTRAP_TICKET" => {
-                "请用其他成员的票据和地址作为引导信息。"
-            }
-            "JOIN_CONTROL_SOCKET" if self.package.is_some() => {
-                "请确认 member.sock 未被占用且路径长度符合限制，也可以省略 --local-socket 使用服务默认入口。"
-            }
-            "JOIN_CONFIG_EXISTS" if self.package.is_some() => {
-                "请保留现有状态，检查配置、member.tckt 和状态目录是否已存在，确认设备路径后再重试。"
-            }
-            "JOIN_CONFIG_EXISTS" => {
-                "请检查配置及其 .previous 文件。使用 --replace-config 前请查看 bee member join --help。"
-            }
-            "JOIN_IDENTITY_REQUIRED" => "请选择包含本机原始 identity 文件的状态目录。",
-            "JOIN_CERTIFICATE_REQUIRED" | "JOIN_CERTIFICATE_MISMATCH" if self.package.is_some() => {
-                "请使用 invite.tckt 与 member.tckt 匹配的完整成员包，必要时请管理员运行 bee network member refresh。"
-            }
-            "JOIN_TICKET_MISMATCH" => {
-                "请核对设备公钥和网络密钥。若票据已撤销或身份不符，请管理员为本机重新签发票据。"
-            }
-            _ => return None,
-        })
-    }
 }

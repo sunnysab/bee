@@ -95,15 +95,7 @@ pub(super) fn run(Command::Issue(args): Command) -> ExitCode {
     };
     let claims = match issued {
         Ok(ticket) => ticket.claims,
-        Err(error) => {
-            eprintln!("PROVISION_FAILED: {error}");
-            let code = if matches!(error, bee_core::Error::OutcomeUnknown { .. }) {
-                4
-            } else {
-                1
-            };
-            return ExitCode::from(code);
-        }
+        Err(error) => return super::diagnostic::fail("PROVISION_FAILED", &error),
     };
     let summary = serde_json::json!({
         "event":"ticket_issued","node":hex(&node_id(&claims.subject)),

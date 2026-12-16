@@ -41,46 +41,9 @@ impl From<bee::ClientError> for CliError {
 }
 impl From<bee_core::Error> for CliError {
     fn from(value: bee_core::Error) -> Self {
-        if let bee::Error::Governance(reason) = value {
-            use bee::GovernanceError::*;
-            let hint = match reason {
-                NotEnabled => "当前实例未启用治理，请核对实例和管理配置。",
-                Unavailable => "治理状态不可用，请查看节点状态中的停写原因。",
-                ViewUnavailable => "节点尚无可用的治理视图，请核对治理同步和路由状态。",
-                MissingDependency => "前置操作尚未同步，请等待治理同步完成后重试。",
-                StaleRule
-                | MissingRuleParent
-                | RuleRemoved
-                | FirewallVersionConflict
-                | PeeringVersionConflict
-                | PathVersionConflict => "规则或策略版本不匹配，请重新查询后再提交。",
-                UnknownMember | MemberRemoved => "成员不存在或已被移除，请核对节点 ID。",
-                UnknownRule => "规则不存在，请核对规则 ID。",
-                ClaimReleased => "地址预留已释放，请查询当前地址声明。",
-                AlreadyRevoked => "委托授权已撤销。",
-                NotAncestor => "只能撤销自身委托链中的授权。",
-                PreviousMismatch | SnapshotConflict | StaleSnapshot => {
-                    "治理历史不一致，请核对当前链头和快照。"
-                }
-                AuthorEquivocation | RootEquivocation => {
-                    "检测到签名冲突，请停止写入并核对治理记录。"
-                }
-                AlreadySubmitted => "操作已提交，请按操作 ID 查询结果。",
-                MemberDataDenied => "请检查双方的成员有效期和数据权限。",
-                AclDenied => "请检查成员分组和显式访问规则。",
-                InvalidProof | ProofRequired | ProofSubjectMismatch | ProofDepthExceeded => {
-                    "请核对签名者、委托证明及授权链。"
-                }
-                ExpiredCapability | RevokedCapability => "授权已失效，请获取有效的委托证明。",
-                AuthorIsolated => "签名者已被隔离，请检查治理冲突记录。",
-                MissingPermission | ScopeForbidden | ScopeEscalation | MaskEscalation
-                | TermEscalation | Denied => "请核对签名者权限、资源范围和授权期限。",
-            };
-            return Self(format!("{reason}  {hint}"), 3);
-        }
-        if let bee_core::Error::Capacity(reason) = value {
+        if let bee_core::Error::Capacity(reason) = &value {
             use bee::CapacityError::*;
-            let hint = match reason {
+            let hint = match *reason {
                 Governance(bee::CapacityKind::Table(table)) => {
                     format!("治理表 {} 已满，请核对当前配置。", table.name())
                 }
@@ -94,27 +57,19 @@ impl From<bee_core::Error> for CliError {
                 AddressOwners => "可用的地址持有人名额已满。".to_owned(),
                 GuestLeases => "访客租约已满，请核对现有租约和有效期。".to_owned(),
             };
-            return Self(format!("{reason}  {hint}"), 1);
+            return Self(format!("{value}  {hint}"), 1);
         }
-        if let bee_core::Error::Identifier(reason) = value {
-            use bee_core::management::IdentifierError::*;
-            let hint = match reason {
-                MalformedOperation => "操作 ID 应为 64 位小写十六进制字符串",
-                MalformedCommit => "提交 ID 应为 64 位小写十六进制字符串",
-                MalformedClaim => "地址声明 ID 应为 64 位小写十六进制字符串",
-                MalformedPool => "地址池 ID 应为 32 位小写十六进制字符串",
-                MalformedRealm => "地址域 ID 应为 32 位小写十六进制字符串",
-                MalformedResource => "资源 ID 应为 32 位小写十六进制字符串",
-                ZeroClaim => "地址声明 ID 不能全为零",
-                ZeroPool => "地址池 ID 不能全为零",
-                ZeroRule => "规则 ID 不能全为零",
-                MalformedRule => "规则 ID 应为 32 位小写十六进制字符串",
-                ZeroRealm => "地址域 ID 不能全为零",
-                ZeroResource => "资源 ID 不能全为零",
-            };
-            return Self(format!("{reason}  {hint}"), 2);
-        }
-        Self(value.to_string(), 1)
+        let exit = match &value {
+            bee::Error::Governance(_) => 3,
+            bee::Error::Identifier(_) => 2,
+            bee::Error::OutcomeUnknown { .. } => 4,
+            _ => 1,
+        };
+        let message = match super::diagnostic::hint(value.code()) {
+            Some(hint) => format!("{value}  {hint}"),
+            None => value.to_string(),
+        };
+        Self(message, exit)
     }
 }
 impl From<std::io::Error> for CliError {

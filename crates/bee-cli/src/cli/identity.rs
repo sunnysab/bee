@@ -26,15 +26,7 @@ pub(super) fn run(command: Command) -> ExitCode {
     };
     let identity = match result {
         Ok(identity) => identity,
-        Err(error) => {
-            eprintln!("PROVISION_FAILED: {error}");
-            let code = if matches!(error, bee::Error::OutcomeUnknown { .. }) {
-                4
-            } else {
-                1
-            };
-            return ExitCode::from(code);
-        }
+        Err(error) => return super::diagnostic::fail("PROVISION_FAILED", &error),
     };
     let public = hex(&identity.public);
     let node = hex(&identity.node_id);

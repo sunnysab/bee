@@ -1,0 +1,217 @@
+//! 命令错误的中文恢复提示和退出码。管道或文件输出只保留稳定错误码行。
+use bee_core::Error;
+use std::{
+    io::{IsTerminal, Write},
+    process::ExitCode,
+};
+
+pub(super) fn hint(code: &str) -> Option<&'static str> {
+    Some(match code {
+        // 管理 RPC 的治理、容量和标识符错误。
+        "MANAGEMENT_NOT_ENABLED" => "当前实例未启用治理，请核对实例和管理配置。",
+        "MANAGEMENT_UNAVAILABLE" => "治理状态不可用，请查看节点状态中的停写原因。",
+        "MANAGEMENT_VIEW_UNAVAILABLE" => "节点尚无可用的治理视图，请核对治理同步和路由状态。",
+        "MANAGEMENT_MISSING_DEPS" => "前置操作尚未同步，请等待治理同步完成后重试。",
+        "MANAGEMENT_STALE_RULE_EXPECTED"
+        | "MANAGEMENT_RULE_EXPECTED_NOT_PARENT"
+        | "MANAGEMENT_RULE_REMOVED"
+        | "FIREWALL_RULE_VERSION_CONFLICT"
+        | "PEERING_VERSION_CONFLICT"
+        | "PATH_POLICY_VERSION_CONFLICT" => "规则或策略版本不匹配，请重新查询后再提交。",
+        "MANAGEMENT_UNKNOWN_MEMBER" | "MANAGEMENT_MEMBER_REMOVED" => {
+            "成员不存在或已被移除，请核对节点 ID。"
+        }
+        "MANAGEMENT_UNKNOWN_RULE" => "规则不存在，请核对规则 ID。",
+        "MANAGEMENT_CLAIM_RELEASED" => "地址预留已释放，请查询当前地址声明。",
+        "MANAGEMENT_CAPABILITY_REVOKED" => "委托授权已撤销。",
+        "MANAGEMENT_NOT_ANCESTOR" => "只能撤销自身委托链中的授权。",
+        "MANAGEMENT_PREVIOUS_MISMATCH"
+        | "MANAGEMENT_SNAPSHOT_CONFLICT"
+        | "MANAGEMENT_STALE_SNAPSHOT" => "治理历史不一致，请核对当前链头和快照。",
+        "MANAGEMENT_AUTHOR_EQUIVOCATION" | "MANAGEMENT_ROOT_EQUIVOCATION" => {
+            "检测到签名冲突，请停止写入并核对治理记录。"
+        }
+        "MANAGEMENT_OP_RESUBMITTED" => "操作已提交，请按操作 ID 查询结果。",
+        "MANAGEMENT_MEMBER_DATA_DENIED" => "请检查双方的成员有效期和数据权限。",
+        "MANAGEMENT_ACL_DENIED" => "请检查成员分组和显式访问规则。",
+        "MANAGEMENT_BAD_PROOF"
+        | "MANAGEMENT_PROOF_REQUIRED"
+        | "MANAGEMENT_PROOF_SUBJECT"
+        | "MANAGEMENT_PROOF_DEPTH" => "请核对签名者、委托证明及授权链。",
+        "MANAGEMENT_EXPIRED_CAPABILITY" | "MANAGEMENT_REVOKED_CAPABILITY" => {
+            "授权已失效，请获取有效的委托证明。"
+        }
+        "MANAGEMENT_AUTHOR_ISOLATED" => "签名者已被隔离，请检查治理冲突记录。",
+        "MANAGEMENT_MISSING_PERMISSION"
+        | "MANAGEMENT_SCOPE_FORBIDDEN"
+        | "MANAGEMENT_SCOPE_ESCALATION"
+        | "MANAGEMENT_MASK_ESCALATION"
+        | "MANAGEMENT_TERM_ESCALATION"
+        | "MANAGEMENT_DENIED" => "请核对签名者权限、资源范围和授权期限。",
+        "MANAGEMENT_CAPACITY" => "治理或地址状态空间不足，请查看节点状态中的容量和停写原因。",
+        "MANAGEMENT_STORE_CAPACITY" => "地址状态存储空间不足，请核对声明和保留的历史记录。",
+        "MANAGEMENT_ACTIVE_CAPACITY" => "可用的地址持有人名额已满。",
+        "MANAGEMENT_GUEST_CAPACITY" => "访客租约已满，请核对现有租约和有效期。",
+        "NETWORK_CONFIG_CAPACITY" => {
+            "网络配置超过容量，请核对成员、地址预留和报文规则数量。"
+        }
+        "MANAGEMENT_BAD_OP_ID" => "操作 ID 应为 64 位小写十六进制字符串",
+        "MANAGEMENT_BAD_COMMIT_ID" => "提交 ID 应为 64 位小写十六进制字符串",
+        "MANAGEMENT_BAD_CLAIM_ID" => "地址声明 ID 应为 64 位小写十六进制字符串",
+        "MANAGEMENT_BAD_POOL_ID" => "地址池 ID 应为 32 位小写十六进制字符串",
+        "MANAGEMENT_BAD_REALM_ID" => "地址域 ID 应为 32 位小写十六进制字符串",
+        "MANAGEMENT_BAD_RESOURCE_ID" => "资源 ID 应为 32 位小写十六进制字符串",
+        "MANAGEMENT_BAD_RULE_ID" => "规则 ID 应为 32 位小写十六进制字符串",
+        "MANAGEMENT_ZERO_CLAIM" => "地址声明 ID 不能全为零",
+        "MANAGEMENT_ZERO_POOL" => "地址池 ID 不能全为零",
+        "MANAGEMENT_ZERO_RULE" => "规则 ID 不能全为零",
+        "MANAGEMENT_ZERO_REALM" => "地址域 ID 不能全为零",
+        "MANAGEMENT_ZERO_RESOURCE" => "资源 ID 不能全为零",
+
+        // 结果未确认时先核对现状，避免重放已经生效的写入。
+        "CONTROL_RESULT_UNKNOWN" | "RESULT_UNKNOWN" => {
+            "操作结果未确认；请先查询当前状态，不要更换幂等键重放。"
+        }
+        "PROVISION_PUBLISH_UNCERTAIN" => {
+            "目标文件可能已经写入；请先核验实际文件，不要重新初始化或盲目覆盖。"
+        }
+        "REJOIN_PUBLISH_UNCERTAIN" => {
+            "身份文件可能已发布；请按原绝对路径核对现有状态，不要重新初始化。"
+        }
+
+        // 离线建网、签发和入网。
+        "BAD_PROVISION_ARGUMENTS" => "请核对命令参数和取值范围，查看对应命令的 --help。",
+        "BAD_PROVISION_CONFIG" => "请核对受保护的 TOML 配置文件字段、权限和格式。",
+        "UNSAFE_PROVISION_CONFIG_FILE"
+        | "UNSAFE_SERVICE_CONFIG_FILE"
+        | "UNSAFE_NETWORK_PROFILE_FILE"
+        | "UNSAFE_GOVERNANCE_SNAPSHOT"
+        | "UNSAFE_MEMBER_CONFIG"
+        | "UNSAFE_IDENTITY_FILE"
+        | "UNSAFE_TICKET_FILE"
+        | "UNSAFE_STATE_DIRECTORY"
+        | "UNSAFE_CONFIG_OUTPUT_DIRECTORY"
+        | "UNSAFE_CONFIG_OUTPUT_FILE" => {
+            "请确认文件属于当前用户、权限符合要求且不是符号链接。"
+        }
+        "BAD_ONBOARDING_PATH" | "BAD_CONFIG_OUTPUT_PATH" => {
+            "请使用绝对路径，并确认父目录存在且属于当前用户。"
+        }
+        "BAD_ONBOARDING_ARGUMENTS" => "请查看 bee member join --help，选择成员包或票据模式。",
+        "JOIN_BIND_ADDRESS" => {
+            "最多指定四个不同的 --bind IP:PORT 或 --bind IFACE:PORT，地址须符合网络范围。"
+        }
+        "JOIN_BOOTSTRAP_ADDRESS" => {
+            "请为每个 --bootstrap TICKET IP:PORT 指定不同的单播地址，IPv6 地址用方括号括起，或改用 --bootstrap-endpoint。"
+        }
+        "JOIN_BOOTSTRAP_IDENTITY_MISMATCH" => "请核对引导票据与网络配置中的公钥和签发机构。",
+        "JOIN_DISCOVERY_REQUIRED" => {
+            "请检查本机的 discovery.secret 和 discovery.seeds，详见 bee member discovery --help。"
+        }
+        "JOIN_BOOTSTRAP_LIMIT" => "最多指定四张引导票据，每张票据最多四个地址。",
+        "SELF_ENDPOINT_HINT" | "SELF_BOOTSTRAP_TICKET" => {
+            "请用其他成员的票据和地址作为引导信息。"
+        }
+        "JOIN_CONTROL_SOCKET" => {
+            "请确认成员控制套接字未被占用且路径长度符合限制，也可以使用服务默认入口。"
+        }
+        "JOIN_CONFIG_EXISTS" => {
+            "请核对配置、票据和状态目录是否已存在；覆盖既有配置前请查看 bee member join --help。"
+        }
+        "JOIN_IDENTITY_REQUIRED" => "请选择包含本机原始 identity 文件的状态目录。",
+        "JOIN_CERTIFICATE_REQUIRED" | "JOIN_CERTIFICATE_MISMATCH" => {
+            "请使用 invite.tckt 与 member.tckt 匹配的完整成员包，必要时请管理员运行 bee network member refresh。"
+        }
+        "JOIN_TICKET_MISMATCH" => {
+            "请核对设备公钥和网络密钥。若票据已撤销或身份不符，请管理员为本机重新签发票据。"
+        }
+        "UNKNOWN_AUTHORITY" => "票据签发者不是该网络的受信 Authority，请核对网络配置中的 authorities。",
+        "JOIN_STATIC_ADDRESS_REQUIRED"
+        | "JOIN_STATIC_POOL_REQUIRED"
+        | "JOIN_MEMBER_PERMISSION"
+        | "JOIN_REALM_MISMATCH"
+        | "JOIN_GOVERNANCE_ROOT_MISMATCH"
+        | "JOIN_MEMBER_REQUIRED"
+        | "JOIN_CONFIG_INVALID"
+        | "NETWORK_REALM_REQUIRED"
+        | "BAD_NETWORK_CONFIG_TOML" => "请核对成员包、可信网络配置和治理快照是否一致。",
+        "NETWORK_NAME_INVALID" => "网络名称须为 1 至 64 个 ASCII 字母、数字或 ._-，且不能以连字符开头。",
+        "NETWORK_CREATE_PATH_INVALID" => "网络目录须使用不存在的绝对路径，且不能包含 . 或 .. 片段。",
+        "NETWORK_CREATE_PATH_EXISTS" | "NETWORK_PROFILE_EXISTS" => {
+            "目标路径已存在；不会覆盖已有网络或配置，请更换输出路径。"
+        }
+        "NETWORK_PROFILE_INVALID" => "请检查网络配置中的地址、引导票据、公钥和输出路径；--bind 最多四项且不能重复。",
+        "NETWORK_BAD_ADDRESS" => "请提供有效的单播 IP 地址。",
+        "NETWORK_MEMBER_EXISTS" => "该成员已在网络配置中；如需更新，请使用 refresh 或管理命令。",
+        "NETWORK_MEMBER_NOT_FOUND" => "请使用网络配置中已登记的成员公钥。",
+        "NETWORK_MEMBER_NO_ADDRESS" => "该成员尚未分配地址，请先生成或刷新成员包。",
+        "NETWORK_MEMBER_PACKAGE_PATH" => "成员包输出目录不能是只含 . 或 .. 的名称。",
+        "NETWORK_BAD_REVISION" | "NETWORK_REVISION_EXHAUSTED" => {
+            "请核对网络成员修订号文件；修订号必须递增且不能耗尽。"
+        }
+        "BAD_PUBLIC_KEY" | "BAD_SIGNATURE" => "请核对公钥和签名材料是否为匹配的小写十六进制。",
+        "REVOKED_WITH_RIGHTS" => "撤销票据不能同时授予中继或数据权限。",
+        "BAD_TICKET_LENGTH"
+        | "BAD_TICKET_MAGIC"
+        | "BAD_TICKET_NETWORK"
+        | "BAD_TICKET_FLAGS"
+        | "BAD_TICKET_VALIDITY"
+        | "TICKET_TTL_TOO_LONG"
+        | "TICKET_NOT_VALID_NOW"
+        | "ZERO_NETWORK"
+        | "ZERO_SUBJECT"
+        | "ZERO_REVISION" => "请核对成员票据的网络、主体、修订号、有效期和权限组合。",
+        "IDENTITY_FILE_LOCKED" => "身份文件被其他进程占用，请等待当前操作结束后重试。",
+        "BAD_IDENTITY_LENGTH"
+        | "BAD_IDENTITY_MAGIC"
+        | "CORRUPT_IDENTITY"
+        | "IDENTITY_DH_MISMATCH"
+        | "IDENTITY_MISMATCH" => "身份文件格式无效或已损坏，请核对路径及备份。",
+        "INIT_IDENTITY_EXISTS" => "目标身份文件已存在；不会覆盖已有身份，请更换路径或保留现有文件。",
+        "DISCOVERY_PROFILE_REQUIRED"
+        | "DISCOVERY_IDENTITY_REQUIRED"
+        | "DISCOVERY_BOOTSTRAP_IDENTITY_MISMATCH"
+        | "DISCOVERY_SECRET_EXISTS"
+        | "DISCOVERY_SEEDS_EXISTS" => {
+            "请先核对网络配置的 DHT 引导节点、设备身份和已有发现材料，再运行 bee member discovery。"
+        }
+        "CLOCK" => "系统时钟早于 Unix 纪元或不可靠，请检查系统时间。",
+        "MEMBERSHIP_FULL" => "成员表已满；请移除过期成员或调整容量后再试。",
+        "NETWORK_NO_ADDRESS" => "网络中还没有可用成员地址，请先入网或刷新成员包。",
+        "CONNECTIVITY_FEATURE_DISABLED" => "当前构建未包含连通性功能，请使用启用 connectivity 的版本。",
+        _ => return None,
+    })
+}
+
+pub(super) fn exit_code(error: &Error) -> u8 {
+    match error {
+        Error::OutcomeUnknown { .. } => 4,
+        _ => 1,
+    }
+}
+
+pub(super) fn print_hint(code: &str) {
+    if !std::io::stderr().is_terminal() {
+        return;
+    }
+    if let Some(hint) = hint(code) {
+        let _ = writeln!(std::io::stderr(), "提示：{hint}");
+    }
+}
+
+pub(super) fn fail(prefix: &str, error: &Error) -> ExitCode {
+    eprintln!("{prefix}: {error}");
+    print_hint(error.code());
+    ExitCode::from(exit_code(error))
+}
+
+pub(super) fn fail_display(
+    prefix: &str,
+    code: &str,
+    message: impl std::fmt::Display,
+    exit: u8,
+) -> ExitCode {
+    eprintln!("{prefix}: {message}");
+    print_hint(code);
+    ExitCode::from(exit)
+}

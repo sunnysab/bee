@@ -9,12 +9,11 @@ use super::{Endpoint, output::report, result};
 use crate::inspect;
 #[cfg(target_os = "linux")]
 use bee::member;
-use bee_core::Error;
 #[cfg(target_os = "linux")]
 use bee_node::management_rpc::hex;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
-use std::{io::IsTerminal, process::ExitCode};
+use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
 #[derive(clap::Args)]
@@ -167,18 +166,7 @@ pub(super) fn run(command: Command) -> ExitCode {
                 "seeds_file":files.seeds_file,"bootstrap":files.bootstrap,"announce":files.announce,
             })),
         ),
-        Command::Join(options) => {
-            let installed = options.install();
-            let hint = match &installed {
-                Err(Error::Invalid(code)) if std::io::stderr().is_terminal() => options.hint(code),
-                _ => None,
-            };
-            let status = report("ONBOARDING_FAILED", options.json, installed);
-            if let Some(hint) = hint {
-                eprintln!("提示：{hint}");
-            }
-            status
-        }
+        Command::Join(options) => report("ONBOARDING_FAILED", options.json, options.install()),
         #[cfg(target_os = "linux")]
         Command::HostConfig {
             output,

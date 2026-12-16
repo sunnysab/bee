@@ -91,15 +91,7 @@ pub(super) fn report(
     use std::process::ExitCode;
     let mut value = match result {
         Ok(value) => value,
-        Err(error) => {
-            eprintln!("{error_prefix}: {error}");
-            let code = if matches!(error, bee_core::Error::OutcomeUnknown { .. }) {
-                4
-            } else {
-                1
-            };
-            return ExitCode::from(code);
-        }
+        Err(error) => return super::diagnostic::fail(error_prefix, &error),
     };
     if !json && let Some(fields) = value.as_object_mut() {
         let hint = match fields.get("event").and_then(Value::as_str) {

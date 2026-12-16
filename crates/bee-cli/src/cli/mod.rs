@@ -4,6 +4,7 @@ use std::process::ExitCode;
 mod admin;
 #[cfg(target_os = "linux")]
 mod doctor;
+mod diagnostic;
 #[cfg(any(target_os = "linux", windows))]
 mod endpoint;
 #[cfg(target_os = "linux")]
@@ -140,15 +141,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
 fn result(error_prefix: &str, result: bee_core::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error_prefix}: {error}");
-            let code = if matches!(error, bee_core::Error::OutcomeUnknown { .. }) {
-                4
-            } else {
-                1
-            };
-            ExitCode::from(code)
-        }
+        Err(error) => diagnostic::fail(error_prefix, &error),
     }
 }
 

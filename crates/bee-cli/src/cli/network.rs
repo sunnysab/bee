@@ -56,16 +56,13 @@ fn create(options: Create) -> ExitCode {
     let created = match bee::network::create(&options.name, &cidrs, group, &options.output) {
         Ok(created) => created,
         Err(error) => {
-            let code = if matches!(
-                &error,
-                bee::network::CreateError::Core(bee::Error::OutcomeUnknown { .. })
-            ) {
-                4
-            } else {
-                1
+            let (code, exit) = match &error {
+                bee::network::CreateError::Core(error) => {
+                    (error.code(), super::diagnostic::exit_code(error))
+                }
+                bee::network::CreateError::Cidr { .. } => ("NETWORK_CIDR_INVALID", 1),
             };
-            eprintln!("NETWORK_CREATE_FAILED: {error}");
-            return ExitCode::from(code);
+            return super::diagnostic::fail_display("NETWORK_CREATE_FAILED", code, &error, exit);
         }
     };
     if options.json {
