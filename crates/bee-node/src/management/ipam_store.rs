@@ -406,7 +406,7 @@ mod windows_tests {
         owner: [3; 32],
         root: [5; 32],
         epoch: 1,
-        realm: [2; 16].try_into().unwrap(),
+        realm: bee_core::management::RealmId::new([2; 16]).unwrap(),
     };
 
     fn test_directory() -> std::path::PathBuf {
