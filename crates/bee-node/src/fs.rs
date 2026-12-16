@@ -10,8 +10,5 @@ pub(crate) fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 
 }
 
 pub(crate) fn read_protected(path: &std::path::Path, max: usize) -> bee_core::Result<Vec<u8>> {
-    bee_local_config::protected(path, max).map_err(|error| match error {
-        bee_local_config::ConfigError::Invalid(code) => bee_core::Error::Invalid(code),
-        bee_local_config::ConfigError::Io(error) => bee_core::Error::Io(error),
-    })
+    bee_local_config::protected(path, max).map_err(Into::into)
 }

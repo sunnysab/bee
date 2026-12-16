@@ -17,6 +17,8 @@ mod package;
 #[cfg(target_os = "linux")]
 pub mod profile;
 #[cfg(target_os = "linux")]
+pub mod rejoin;
+#[cfg(target_os = "linux")]
 pub mod storage;
 #[cfg(target_os = "linux")]
 pub mod ticket;

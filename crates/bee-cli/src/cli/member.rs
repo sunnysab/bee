@@ -1,4 +1,6 @@
 mod join;
+#[cfg(target_os = "linux")]
+mod rejoin;
 mod run;
 
 use super::endpoint::Connection;
@@ -107,22 +109,7 @@ pub(super) enum Command {
     /// 离线更新托管成员的身份
     #[cfg(target_os = "linux")]
     #[command(subcommand)]
-    Rejoin(Rejoin),
-}
-
-#[cfg(target_os = "linux")]
-#[derive(clap::Subcommand)]
-pub(super) enum Rejoin {
-    /// 请求新身份
-    Begin {
-        #[arg(value_name = "config")]
-        config: PathBuf,
-    },
-    /// 批准成员重新入网
-    Issue {
-        #[arg(value_name = "config")]
-        config: PathBuf,
-    },
+    Rejoin(rejoin::Command),
 }
 
 #[cfg(target_os = "linux")]
@@ -209,15 +196,6 @@ pub(super) fn run(command: Command) -> ExitCode {
             )
         }
         #[cfg(target_os = "linux")]
-        Command::Rejoin(action) => {
-            let (config, issue) = match action {
-                Rejoin::Begin { config } => (config, false),
-                Rejoin::Issue { config } => (config, true),
-            };
-            match bee_node::rejoin::cli::run(&config, issue) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(_) => ExitCode::FAILURE,
-            }
-        }
+        Command::Rejoin(action) => action.execute(),
     }
 }

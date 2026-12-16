@@ -3,7 +3,7 @@ use bee_node::service::runtime;
 
 pub use bee_node::service::runtime::{Mode, RunOptions};
 #[cfg(target_os = "linux")]
-pub use bee_provision::ControlLocation;
+pub use bee_provision::{ControlLocation, rejoin};
 pub use bee_provision::{JoinOptions, MemberInstallation, VerifiedPackage, join, verify_package};
 
 /// 阻塞运行至成员停止。请在 Tokio 异步任务之外调用。

@@ -1,64 +1,30 @@
-//! Explicit local administrator workflow; the only interchange is public signed bytes.
-use super::{Context, IssueConfig, MAX_BUNDLE, REQUEST_LEN, Session};
-use crate::{fs::read_protected as protected, management_rpc::hex};
-use bee_core::{
-    Error, Result,
-    membership::{TICKET_LEN, Ticket},
-};
-use serde::Deserialize;
-use std::{
-    path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+//! 同一活会话内交换两行公开签名材料。输入、输出和诊断共享截止时间。
+use bee::member::rejoin::{self, MAX_BUNDLE, SESSION_LIMIT};
+use bee_core::{Error, Result};
+use bee_node::management_rpc::hex;
+use std::{path::PathBuf, process::ExitCode, time::Instant};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Anchors {
-    network: bee_core::NetworkId,
-    governance_public: [u8; 32],
-    epoch: u64,
-    realm: [u8; 16],
-    old_node: [u8; 32],
-    authorities: Vec<[u8; 32]>,
+#[derive(clap::Subcommand)]
+pub(crate) enum Command {
+    /// 生成公开申请，等待原始十六进制证明
+    Begin(Options),
+    /// 使用当前治理状态签发证明
+    Issue(Options),
 }
-impl TryFrom<Anchors> for Context {
-    type Error = Error;
-    fn try_from(a: Anchors) -> Result<Self> {
-        Ok(Self {
-            network: a.network,
-            governance_public: a.governance_public,
-            epoch: a.epoch,
-            realm: a.realm.try_into()?,
-            old_node: a.old_node,
-            authorities: a.authorities,
-        })
-    }
+
+#[derive(clap::Args)]
+pub(crate) struct Options {
+    #[arg(value_name = "config")]
+    config: PathBuf,
+    /// 将输出包装为单行 JSON，不改变 stdin 和请求文件格式
+    #[arg(long)]
+    json: bool,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BeginConfig {
-    anchors: Anchors,
-    target: PathBuf,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IssuerConfig {
-    anchors: Anchors,
-    state_file: PathBuf,
-    owner: [u8; 32],
-    governance_identity_file: PathBuf,
-    ticket_file: PathBuf,
-    request_file: PathBuf,
-}
+
 fn bad() -> Error {
     Error::Invalid("REJOIN_BAD_PROOF")
 }
-fn wall() -> Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| bad())?
-        .as_secs())
-}
+
 fn unhex(bytes: &[u8], max: usize) -> Result<Vec<u8>> {
     if bytes.len() > max * 2 || !bytes.len().is_multiple_of(2) {
         return Err(bad());
@@ -83,20 +49,20 @@ struct DescriptorFlags {
 }
 impl Drop for DescriptorFlags {
     fn drop(&mut self) {
-        // SAFETY: restore the status flags of the caller-owned descriptor; never close it.
+        // SAFETY: 仅恢复调用方描述符的状态标志，不关闭描述符。
         unsafe {
             libc::fcntl(self.fd, libc::F_SETFL, self.original);
         }
     }
 }
 fn write_until(fd: i32, mut bytes: &[u8], deadline: Instant) -> Result<()> {
-    // SAFETY: fcntl reads/modifies status flags and does not retain any pointer.
+    // SAFETY: fcntl 只读取或修改状态标志，不保留指针。
     let original = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if original < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     let _restore = DescriptorFlags { fd, original };
-    // SAFETY: fd is a caller-owned descriptor. O_NONBLOCK bounds writes to full pipes.
+    // SAFETY: 描述符由调用方持有，非阻塞写入避免管道满时越过截止时间。
     if unsafe { libc::fcntl(fd, libc::F_SETFL, original | libc::O_NONBLOCK) } < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -104,7 +70,7 @@ fn write_until(fd: i32, mut bytes: &[u8], deadline: Instant) -> Result<()> {
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or(Error::Invalid("REJOIN_SESSION_EXPIRED"))?;
-        // SAFETY: bytes is a live readable buffer of the supplied length.
+        // SAFETY: bytes 在调用期间可读，长度与传入值一致。
         let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
         if count > 0 {
             bytes = &bytes[count as usize..];
@@ -125,7 +91,7 @@ fn write_until(fd: i32, mut bytes: &[u8], deadline: Instant) -> Result<()> {
             events: libc::POLLOUT,
             revents: 0,
         };
-        // SAFETY: poll points to one initialized pollfd for this call.
+        // SAFETY: 传入一个已初始化的 pollfd。
         let result = unsafe {
             libc::poll(
                 &mut poll,
@@ -142,13 +108,20 @@ fn write_until(fd: i32, mut bytes: &[u8], deadline: Instant) -> Result<()> {
     }
     Ok(())
 }
-fn output(bytes: &[u8], deadline: Instant) -> Result<()> {
-    let mut line = hex(bytes).into_bytes();
-    line.push(b'\n');
-    write_until(libc::STDOUT_FILENO, &line, deadline)
+impl Options {
+    fn output(&self, field: &str, bytes: &[u8], deadline: Instant) -> Result<()> {
+        let text = hex(bytes);
+        let mut line = if self.json {
+            serde_json::json!({(field): text}).to_string().into_bytes()
+        } else {
+            text.into_bytes()
+        };
+        line.push(b'\n');
+        write_until(libc::STDOUT_FILENO, &line, deadline)
+    }
 }
 
-/// Read exactly one bounded hexadecimal line, with the live session's real deadline.
+/// 严格读取一行有界的十六进制证明。
 fn receive(deadline: Instant) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     loop {
@@ -160,7 +133,7 @@ fn receive(deadline: Instant) -> Result<Vec<u8>> {
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: fd points to one initialized pollfd for the duration of this call.
+        // SAFETY: 调用期间传入的 pollfd 已初始化且有效。
         let ready = unsafe {
             libc::poll(
                 &mut fd,
@@ -179,7 +152,7 @@ fn receive(deadline: Instant) -> Result<Vec<u8>> {
             return Err(Error::Invalid("REJOIN_SESSION_EXPIRED"));
         }
         let mut chunk = [0u8; 4096];
-        // SAFETY: chunk is a writable buffer of exactly the supplied length.
+        // SAFETY: chunk 在调用期间可写且长度与传入值一致。
         let count =
             unsafe { libc::read(libc::STDIN_FILENO, chunk.as_mut_ptr().cast(), chunk.len()) };
         if count < 0 {
@@ -207,55 +180,38 @@ fn receive(deadline: Instant) -> Result<Vec<u8>> {
     }
 }
 
-/// Run a one-shot CLI exchange, bounding both public output and error diagnostics.
-pub fn run(config: &Path, issuer: bool) -> Result<()> {
-    let deadline = Instant::now() + super::SESSION_LIMIT;
-    let result = if issuer {
-        issue(config, deadline)
-    } else {
-        begin(config, deadline)
-    };
-    if let Err(error) = &result {
-        let line = format!("REJOIN_FAILED: {error}\n");
-        let _ = write_until(libc::STDERR_FILENO, line.as_bytes(), deadline);
+impl Command {
+    pub(super) fn execute(self) -> ExitCode {
+        let deadline = Instant::now() + SESSION_LIMIT;
+        match self.exchange(deadline) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                let uncertain = matches!(error, Error::OutcomeUnknown { .. });
+                let mut line = format!("REJOIN_FAILED: {error}\n");
+                if uncertain {
+                    line.push_str("身份文件可能已发布。请核对原目录，不要重新初始化。\n");
+                }
+                let _ = write_until(libc::STDERR_FILENO, line.as_bytes(), deadline);
+                ExitCode::from(if uncertain { 4 } else { 1 })
+            }
+        }
     }
-    result
-}
 
-/// Print RJNQ as one hex line, accept one RJNB line, and publish only a complete new state.
-fn begin(config: &Path, deadline: Instant) -> Result<()> {
-    let cfg: BeginConfig =
-        crate::toml_config::deserialize(&protected(config, 65536)?).map_err(|_| bad())?;
-    let session = Session::begin(cfg.anchors.try_into()?)?;
-    output(session.request(), deadline)?;
-    let bundle = receive(deadline)?;
-    session.complete(&bundle, wall()?, &cfg.target)?;
-    Ok(())
-}
-
-/// Issue once from the administrator-selected current store. Never accepts a supplied snapshot.
-fn issue(config: &Path, deadline: Instant) -> Result<()> {
-    let cfg: IssuerConfig =
-        crate::toml_config::deserialize(&protected(config, 65536)?).map_err(|_| bad())?;
-    let request_hex = protected(&cfg.request_file, REQUEST_LEN * 2 + 1)?;
-    let request = unhex(
-        request_hex.strip_suffix(b"\n").unwrap_or(&request_hex),
-        REQUEST_LEN,
-    )?;
-    let governance = crate::identity::load(&cfg.governance_identity_file)?;
-    let ticket = Ticket::decode(&protected(&cfg.ticket_file, TICKET_LEN)?)?;
-    let bundle = super::issue(
-        &request,
-        ticket,
-        IssueConfig {
-            state_file: cfg.state_file,
-            owner: cfg.owner,
-            context: cfg.anchors.try_into()?,
-        },
-        &governance,
-        wall()?,
-    )?;
-    output(&bundle, deadline)
+    fn exchange(self, deadline: Instant) -> Result<()> {
+        match self {
+            Self::Begin(options) => {
+                let (session, target) = rejoin::begin_from_file(&options.config)?;
+                options.output("request", session.request(), deadline)?;
+                let bundle = receive(deadline)?;
+                session.complete(&bundle, bee_provision::unix_seconds()?, &target)?;
+                Ok(())
+            }
+            Self::Issue(options) => {
+                let bundle = rejoin::issue_from_file(&options.config)?;
+                options.output("bundle", &bundle, deadline)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -269,7 +225,7 @@ mod tests {
 
     #[test]
     fn production_session_limit_is_sixty_seconds() {
-        assert_eq!(super::super::SESSION_LIMIT, Duration::from_secs(60));
+        assert_eq!(SESSION_LIMIT, Duration::from_secs(60));
     }
 
     #[test]
@@ -279,12 +235,12 @@ mod tests {
 
     fn assert_full_pipe_expires_after(wait: Duration) {
         let mut fds = [-1; 2];
-        // SAFETY: fds has exactly two writable descriptor slots.
+        // SAFETY: fds 提供两个可写的描述符槽。
         assert_eq!(
             unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
             0
         );
-        // SAFETY: pipe2 just returned ownership of two distinct valid descriptors.
+        // SAFETY: pipe2 成功返回两个不同的有效描述符，所有权交给 File。
         let (_reader, mut writer) = unsafe {
             (
                 std::fs::File::from_raw_fd(fds[0]),

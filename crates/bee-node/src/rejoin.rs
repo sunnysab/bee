@@ -8,7 +8,6 @@ use bee_core::{
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
-pub mod cli;
 mod issuer;
 mod persist;
 pub use issuer::{IssueConfig, issue};
@@ -22,7 +21,7 @@ const REQUEST_PREFIX: usize = REQUEST_LEN - 64;
 const PROOF_PREFIX: usize = PROOF_LEN - 64;
 const BUNDLE_PREFIX: usize = 6 + PROOF_LEN + TICKET_LEN + 4;
 pub const MAX_BUNDLE: usize = BUNDLE_PREFIX + MAX_SNAPSHOT;
-const SESSION_LIMIT: Duration = Duration::from_secs(60);
+pub const SESSION_LIMIT: Duration = Duration::from_secs(60);
 const REQUEST_DOMAIN: &[u8] = b"mesh-member-rejoin-request-v1\0";
 const PROOF_DOMAIN: &[u8] = b"mesh-member-rejoin-v1\0";
 

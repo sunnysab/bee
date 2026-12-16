@@ -37,6 +37,16 @@ impl std::error::Error for ConfigError {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl From<ConfigError> for bee_core::Error {
+    fn from(error: ConfigError) -> Self {
+        match error {
+            ConfigError::Invalid(code) => Self::Invalid(code),
+            ConfigError::Io(error) => Self::Io(error),
+        }
+    }
+}
+
 impl From<io::Error> for ConfigError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
