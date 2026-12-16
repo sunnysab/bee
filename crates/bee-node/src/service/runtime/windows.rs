@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
-    io::{self, Write},
+    io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
@@ -98,7 +98,7 @@ fn ticket(path: &Path) -> Result<Ticket> {
 }
 
 fn emit(value: Value) -> Result<()> {
-    writeln!(io::stdout().lock(), "{value}")?;
+    super::output::write_event(&value)?;
     Ok(())
 }
 

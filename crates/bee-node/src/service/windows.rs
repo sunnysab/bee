@@ -4,6 +4,7 @@ mod flow;
 #[path = "host/windows.rs"]
 mod host;
 pub(crate) mod output;
+pub use output::set_event_writer;
 mod run;
 #[path = "runtime/windows.rs"]
 pub mod runtime;

@@ -35,7 +35,7 @@ bee admin --admin-key /absolute/private/admin.id guest bundle --grant GRANT_ID -
 ## 启动和查看
 
 ```bash
-bee guest run [--policy FILE] <config>
+bee guest run [--policy FILE] [--json] <config>
 ```
 
 配置是同 UID 的 0600 普通 TOML（≤64 KiB），不跟随符号链接。路径为绝对路径：
@@ -50,6 +50,8 @@ bee guest run [--policy FILE] <config>
 | `capabilities[].local_service`、`capabilities[].backend` | 仅 Member→Guest 方向：Guest 本地显式服务 ID（16 字节小写十六进制）和 loopback 后端；端口等于签名的 TargetPort |
 | `capabilities[].credential_pin` | 可选的目标 Member Ed25519 公钥，32 字节小写十六进制；其派生 NodeID 必须等于该能力的 `member`。配置后从目标成员拉取凭证续期 |
 | `capabilities[].credential_source` | 使用主机策略的原生模式下，配置 `credential_pin` 时必填的凭证拉取本地 socket 地址；须为非零端口的精确地址，且不同于数据连接的 `source` |
+
+访客事件默认输出文本。脚本读取 stdout 时使用 `--json`，每个事件占一行。输入格式与输出选项独立。
 
 Guest stdin 接受逐行 JSON：`{"op":"status"}`、`{"op":"stop_cap","index":0}`、`{"op":"stop"}`。`status` 给出 `member4/member6`、`guest4/guest6` 和签名端口；Guest→Member 访问该 cap 的 Member leaf 与端口，Member→Guest 仅由授权 Member 连接对应 Guest leaf 与端口。反向需要 Guest 明确配置后端并创建 Consent；缺映射时不产生 Consent。`stop_cap` 只停对应项，不授予反向权利。
 

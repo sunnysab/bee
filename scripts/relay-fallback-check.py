@@ -628,7 +628,7 @@ def inner(binary, deadline, outer_netns_fd):
                 write_toml(path, configs[index])
                 actor = base.Actor(base.ns_command(
                     keepers[index], 'sh', '-c', 'exec "$@" </dev/null', 'relay-fallback',
-                    binary, 'member', 'run', '--mode', 'host', str(path)), work, f'member-{index}')
+                    binary, 'member', 'run', '--json', '--mode', 'host', str(path)), work, f'member-{index}')
                 actors.append(actor)
                 daemons[index] = actor
                 actor.process.stdin.close()

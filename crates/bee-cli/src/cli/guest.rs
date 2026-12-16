@@ -5,6 +5,9 @@ use std::{path::PathBuf, process::ExitCode};
 pub(super) enum Command {
     /// 按配置启动访客
     Run {
+        /// 每个运行事件输出一行 JSON
+        #[arg(long)]
+        json: bool,
         /// 使用指定的本地传输策略
         #[arg(long, value_name = "FILE")]
         policy: Option<PathBuf>,
@@ -27,12 +30,16 @@ fn network(value: &str) -> Result<bee_core::NetworkId, &'static str> {
 
 pub(super) fn run(command: Command) -> ExitCode {
     match command {
-        Command::Run { config, policy } => super::result(
+        Command::Run {
+            config,
+            policy,
+            json,
+        } => super::result(
             "GUEST_FAILED",
-            match policy {
+            super::output::events(json).and_then(|()| match policy {
                 Some(policy) => service::run_native_guest(&config, &policy),
                 None => service::run_guest(&config),
-            },
+            }),
         ),
         Command::KeyCreate {
             network_id,

@@ -144,7 +144,7 @@ class Plane:
     def start(self, index, initialize=False, name='run'):
         config, path = self.write_config(index, initialize, name)
         actor = BASE.Actor(ns_command(self.slots[index], 'sh', '-c', 'exec "$@" </dev/null',
-                                      self.tag, str(BINARY), 'member', 'run', '--mode', 'host',
+                                      self.tag, str(BINARY), 'member', 'run', '--json', '--mode', 'host',
                                       str(path)), WORK, f'{self.tag}-member-{index}-{name}')
         ACTORS.append(actor)
         actor.process.stdin.close()

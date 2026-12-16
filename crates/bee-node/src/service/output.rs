@@ -5,11 +5,28 @@ use serde_json::Value;
 use std::{
     io::Write,
     sync::{
-        LazyLock,
+        LazyLock, OnceLock,
         atomic::{AtomicU8, Ordering},
     },
 };
 use tokio::sync::{mpsc, oneshot};
+
+/// 前台进程的事件输出由 CLI 选择。工作线程与主循环共享同一输出格式。
+type EventWriter = fn(&Value) -> std::io::Result<()>;
+static WRITER: OnceLock<EventWriter> = OnceLock::new();
+
+/// 在进程开始交付事件前调用一次。未指定时直接交付原始 JSON 行。
+pub fn set_event_writer(writer: EventWriter) -> Result<()> {
+    WRITER
+        .set(writer)
+        .map_err(|_| Error::Invalid("EVENT_WRITER_ALREADY_SET"))
+}
+
+pub(super) fn write_event(value: &Value) -> std::io::Result<()> {
+    let writer = WRITER.get_or_init(|| |value| writeln!(std::io::stdout().lock(), "{value}"));
+    writer(value)?;
+    std::io::stdout().lock().flush()
+}
 
 enum Event {
     Value(Value),
@@ -27,12 +44,7 @@ fn sender() -> &'static mpsc::Sender<Event> {
                 while let Some(event) = receiver.blocking_recv() {
                     match event {
                         Event::Value(value) => {
-                            let stdout = std::io::stdout();
-                            let mut stdout = stdout.lock();
-                            if writeln!(stdout, "{value}")
-                                .and_then(|_| stdout.flush())
-                                .is_err()
-                            {
+                            if write_event(&value).is_err() {
                                 break;
                             }
                         }

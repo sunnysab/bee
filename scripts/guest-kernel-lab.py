@@ -270,7 +270,7 @@ def scenario(ctx, faults=False):
     path = work / 'guest.toml'
     path.write_text(config_toml(config), encoding='utf-8')
     path.chmod(0o600)
-    actor = base.Actor(base.ns_command(keepers[1], str(ctx['binary']), 'guest', 'run', str(path)), output, 'guest')
+    actor = base.Actor(base.ns_command(keepers[1], str(ctx['binary']), 'guest', 'run', '--json', str(path)), output, 'guest')
     actors.append(actor)
     cases['guest_process'] = actor.wait('guest_ready')
 

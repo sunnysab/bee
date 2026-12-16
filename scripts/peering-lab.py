@@ -158,7 +158,7 @@ class Lab:
             config.write_text(self.configs[i])
             with network(self.owners, i), (self.members[i] / "service.log").open("ab") as log:
                 p = sp.Popen(
-                    [self.bee, "member", "run", "--mode", mode, config], stdout=log, stderr=log
+                    [self.bee, "member", "run", "--json", "--mode", mode, config], stdout=log, stderr=log
                 )
             self.nodes[i] = p
             self.processes.append(p)

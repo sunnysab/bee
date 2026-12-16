@@ -1,6 +1,6 @@
 # 成员配置、运行与本地控制
 
-`bee member run [--mode host|userspace] [--policy FILE] <member.toml>` 在 Linux 前台运行一个成员，缺省为 `host`。host 模式在进程当前 network namespace 创建 TUN，需要 `/dev/net/tun` 和 `CAP_NET_ADMIN`；userspace 模式不打开 TUN，也不安装内核路由。两个模式均通过本地控制 socket、SIGINT 或 SIGTERM 停止。隔离环境需要在启动进程之前选择其 network namespace。
+`bee member run [--mode host|userspace] [--policy FILE] [--json] [--trace-startup] <member.toml>` 在 Linux 前台运行一个成员，缺省为 `host`。host 模式在进程当前 network namespace 创建 TUN，需要 `/dev/net/tun` 和 `CAP_NET_ADMIN`；userspace 模式不打开 TUN，也不安装内核路由。两个模式均通过本地控制 socket、SIGINT 或 SIGTERM 停止。隔离环境需要在启动进程之前选择其 network namespace。
 
 [双成员快速开始](two-member-quickstart.md)演示 userspace 运行，[部署指南](deployment.md)介绍 host 模式。Guest 使用[独立配置](guest-runtime.md)。
 
@@ -33,7 +33,7 @@
 | `routing` | 可选路由广告及授权；需要转发或 masquerade 的场景应核实 host 权限 |
 | `peering`、`peering_dynamic` | 静态跨网映射或动态成员到网关的委派，两者互斥，见[跨网 peering](peering.md) |
 
-状态转换日志以单行 JSON 写入标准输出，交给 journald 时可用 `journalctl -u bee` 查看。日志使用有界队列，输出拥塞时可能丢失；早期事件没有 `level` 字段。`log_level` 只过滤带等级的新事件，`debug` 默认关闭。
+前台运行默认将事件以文本写入标准输出。加 `--json` 后，每个事件输出一行 JSON。随包的 systemd 模板显式指定 `--json`，可用 `journalctl -u bee@office.service` 查看 office 实例的事件。日志队列有容量限制，输出拥塞时可能丢失事件。早期事件没有 `level` 字段。`log_level` 只过滤带等级的新事件，`debug` 默认关闭。
 
 `[management].signer_file` 指向本机治理根的身份文件，公钥必须匹配 `root`；配置后，本机可以对已授权提案签发治理根确认。省略时，提案需要由可连接的外部治理根确认。`admin_public_key` 和 CLI 的 `--admin-key` 用于管理 socket 认证，CLI 的 `--signer` 用于签署提案；它们不能替代成员进程的治理根签名配置。查看 `bee admin governance head` 的 `local_root` 可确认本机是否持有治理根签名器。身份文件须由成员运行用户拥有并限制访问。
 
@@ -157,7 +157,7 @@ sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.
 
 打包的 `bee@.service` 使用 `Type=notify`。host 进程确认本机 TUN 上已有可用成员地址和内核路由后，向 systemd 发送 `READY=1`。前台运行时若未设置 `NOTIFY_SOCKET`，不发送通知。通知仅代表本地就绪，普通服务重启仍会关闭 TUN 和已有会话。
 
-诊断时为 `bee member run` 添加 `--trace-startup`。成员向 stdout 输出 `member_startup` JSON 事件，其中 `unix_us` 为调用点记录的 Unix 微秒。默认不输出这些事件。事件通道满或 stdout 已关闭时，可以缺少观测记录；成员运行不受影响。
+诊断时为 `bee member run` 添加 `--trace-startup --json`。成员向 stdout 输出 `member_startup` JSON 事件，其中 `unix_us` 为调用点记录的 Unix 微秒。默认不输出这些事件。事件通道满或 stdout 已关闭时，可以缺少观测记录；成员运行不受影响。
 
 | `stage` | 观测点 |
 | --- | --- |

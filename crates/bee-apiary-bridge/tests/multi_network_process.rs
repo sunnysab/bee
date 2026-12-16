@@ -212,7 +212,14 @@ async fn two_real_members_route_and_keep_idempotency_separate() {
             Command::new("nsenter")
                 .args(["--target", &pid.to_string(), "--net"])
                 .arg(&bee)
-                .args(["member", "run", "--mode", "userspace", string(&config)])
+                .args([
+                    "member",
+                    "run",
+                    "--json",
+                    "--mode",
+                    "userspace",
+                    string(&config),
+                ])
                 .stdout(Stdio::from(log))
                 .stderr(Stdio::from(stderr)),
         );

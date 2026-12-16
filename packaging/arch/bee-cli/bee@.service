@@ -10,7 +10,7 @@ StartLimitBurst=3
 Type=notify
 # 成员在当前网络命名空间中管理 TUN 与路由。
 User=bee
-ExecStart=/usr/local/libexec/bee/bee member run --mode host --instance %i
+ExecStart=/usr/local/libexec/bee/bee member run --json --mode host --instance %i
 RuntimeDirectory=bee/%i
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=no

@@ -73,7 +73,7 @@ def inner(binary, outer_netns_fd):
             else:
                 output = log
             try:
-                process = subprocess.Popen([binary, 'member', 'run', '--mode', 'userspace',
+                process = subprocess.Popen([binary, 'member', 'run', '--json', '--mode', 'userspace',
                                             str(config_path)], stdin=subprocess.DEVNULL,
                                            stdout=output, stderr=log)
             finally:
@@ -119,7 +119,7 @@ def inner(binary, outer_netns_fd):
             invalid_path = work / 'invalid.toml'
             invalid_path.write_text(config_toml(dict(config, bootstraps={})))
             invalid_path.chmod(0o600)
-            invalid = subprocess.run([binary, 'member', 'run', '--mode', 'userspace',
+            invalid = subprocess.run([binary, 'member', 'run', '--json', '--mode', 'userspace',
                                       str(invalid_path)], stdin=subprocess.DEVNULL,
                                      capture_output=True, text=True, timeout=15)
             require(invalid.returncode != 0 and '$.bootstraps' in invalid.stderr,
@@ -140,7 +140,7 @@ def inner(binary, outer_netns_fd):
             require([reply['event'] for reply in replies] == [item[1] for item in operations],
                     'REPLIES_CROSSED')
             cases['status_and_concurrent_controls'] = True
-            duplicate = subprocess.run([binary, 'member', 'run', '--mode', 'userspace',
+            duplicate = subprocess.run([binary, 'member', 'run', '--json', '--mode', 'userspace',
                                         str(config_path)], stdin=subprocess.DEVNULL,
                                        capture_output=True, text=True, timeout=15)
             require(duplicate.returncode != 0 and control_socket.is_socket(),
@@ -209,7 +209,7 @@ def inner(binary, outer_netns_fd):
             process.kill()
             require(process.wait(timeout=5) == -signal.SIGKILL, 'SIGKILL_NEGATIVE_FAILED')
             require(control_socket.is_socket(), 'SIGKILL_SOCKET_MISSING')
-            duplicate = subprocess.run([binary, 'member', 'run', '--mode', 'userspace',
+            duplicate = subprocess.run([binary, 'member', 'run', '--json', '--mode', 'userspace',
                                         str(config_path)], stdin=subprocess.DEVNULL,
                                        capture_output=True, text=True, timeout=15)
             require(duplicate.returncode != 0 and control_socket.is_socket(),

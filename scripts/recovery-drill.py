@@ -655,7 +655,7 @@ def start_member(runner, binary, private, plan, initialize, label, socket_direct
     config_path = runner.private / (label + '-config.toml')
     save_config(config_path, config)
     member = runner.actor(['nsenter', f'--net=/proc/{info["pid"]}/ns/net', '--',
-                           str(binary), 'member', 'run', '--mode', 'host', str(config_path)],
+                           str(binary), 'member', 'run', '--json', '--mode', 'host', str(config_path)],
                           label + '-member',
                           control=[str(binary), 'tools', 'control', '--json', str(control_socket)])
     return member, keeper, info
@@ -932,7 +932,7 @@ def execute(args, socket_directory):
         pins = {'member': pinned(args.binary, args.binary_sha256),
                 'fixture': pinned(args.fixture_binary, args.fixture_sha256)}
         report.update({'source_sha256': source, 'binary_sha256': pins,
-                       'binary_argv': {'member_prefix': [str(args.binary), 'member', 'run', '--mode', 'host'],
+                       'binary_argv': {'member_prefix': [str(args.binary), 'member', 'run', '--json', '--mode', 'host'],
                                        'fixture': [str(args.fixture_binary), '--exact',
                                                    'prepare_recovery_fixture', '--nocapture']}})
         ns = namespace_facts(runner)

@@ -10,6 +10,9 @@ enum RunMode {
 
 #[derive(clap::Args)]
 pub(crate) struct Options {
+    /// 每个运行事件输出一行 JSON
+    #[arg(long)]
+    json: bool,
     /// host 使用系统 TUN，需要管理权限。userspace 不创建 TUN 和内核路由
     #[arg(long, value_enum)]
     #[cfg_attr(target_os = "linux", arg(default_value = "host"))]
@@ -60,6 +63,9 @@ impl Options {
             #[cfg(target_os = "linux")]
             trace_startup: self.trace_startup,
         };
-        super::result("MEMBER_FAILED", member::run(options))
+        super::result(
+            "MEMBER_FAILED",
+            super::super::output::events(self.json).and_then(|()| member::run(options)),
+        )
     }
 }

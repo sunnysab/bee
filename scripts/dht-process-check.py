@@ -239,7 +239,7 @@ class Plane:
     def start(self, index):
         path = self.directories[index] / 'member.toml'
         actor = BASE.Actor(ns_command(self.slots[index], 'sh', '-c', 'exec "$@" </dev/null',
-                                      'dht-process-check', str(BINARY), 'member', 'run',
+                                      'dht-process-check', str(BINARY), 'member', 'run', '--json',
                                       '--mode', 'host', str(path)), WORK, f'dht-member-{index}')
         ACTORS.append(actor)
         actor.process.stdin.close()

@@ -20,6 +20,7 @@ pub use guest::runtime::{
 pub mod guest_admission;
 mod member_config;
 pub(crate) mod output;
+pub use output::set_event_writer;
 mod persistence;
 pub mod proxy;
 mod registry;

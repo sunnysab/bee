@@ -10,6 +10,40 @@ pub(super) fn write(value: &Value, json: bool) -> io::Result<()> {
     text(&mut out, value, 0)
 }
 
+/// 前台成员和访客持续输出事件。一次性命令不改变进程事件出口。
+pub(super) fn events(json: bool) -> bee_core::Result<()> {
+    if json {
+        return Ok(());
+    }
+    bee_node::service::set_event_writer(|value| {
+        let mut out = io::stdout().lock();
+        let Some(fields) = value.as_object() else {
+            return text(&mut out, value, 0);
+        };
+        let event = fields
+            .get("event")
+            .and_then(Value::as_str)
+            .unwrap_or("事件");
+        let title = match event {
+            "ready" => "成员已就绪",
+            "stopped" => "成员已停止",
+            "guest_ready" => "访客已就绪",
+            "guest_stopped" => "访客已停止",
+            "member_startup" => "成员启动",
+            "command_error" => "命令执行失败",
+            other => other,
+        };
+        writeln!(out, "{}", title.escape_debug())?;
+        for (key, value) in fields {
+            if key != "event" {
+                write!(out, "  {}", key.escape_debug())?;
+                item(&mut out, value, 2)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 fn text(out: &mut impl Write, value: &Value, indent: usize) -> io::Result<()> {
     match value {
         Value::Object(fields) if !fields.is_empty() => {

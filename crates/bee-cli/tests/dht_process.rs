@@ -949,11 +949,11 @@ impl Cell {
                 .arg("if [ -d /etc/bee ]; then mount -t tmpfs -o size=64k tmpfs /etc/bee; fi; exec \"$@\"")
                 .arg("dht-process")
                 .arg(env!("CARGO_BIN_EXE_bee"))
-                .args(["member", "run", "--mode", "host"]);
+                .args(["member", "run", "--json", "--mode", "host"]);
             command
         } else {
             let mut command = Command::new(env!("CARGO_BIN_EXE_bee"));
-            command.args(["member", "run", "--mode", "userspace"]);
+            command.args(["member", "run", "--json", "--mode", "userspace"]);
             command
         };
         let child = command

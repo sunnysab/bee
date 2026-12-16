@@ -527,7 +527,7 @@ class Actor:
 class MemberActor(Actor):
     def __init__(self, binary, keeper, config, control_socket, output, name):
         self.control_argv = [str(binary), 'tools', 'control', '--json', str(control_socket)]
-        super().__init__(ns_command(keeper, str(binary), 'member', 'run', '--mode',
+        super().__init__(ns_command(keeper, str(binary), 'member', 'run', '--json', '--mode',
                                     'host', str(config)), output, name,
                          stdin=subprocess.DEVNULL)
 
@@ -1194,11 +1194,11 @@ def self_test():
                 return -15
 
         for role, args, expected in (
-            ('host', ns_command({'pid': 123}, '/tmp/bee', 'member', 'run', '--mode',
+            ('host', ns_command({'pid': 123}, '/tmp/bee', 'member', 'run', '--json', '--mode',
                                 'host', 'config'), 'FAIL_CLEANUP'),
-            ('userspace', ['/tmp/bee', 'member', 'run', '--mode', 'userspace',
+            ('userspace', ['/tmp/bee', 'member', 'run', '--json', '--mode', 'userspace',
                            'config'], 'FAIL_CLEANUP'),
-            ('guest', ['/tmp/bee', 'guest', 'run', 'config'], 'FAIL_CLEANUP'),
+            ('guest', ['/tmp/bee', 'guest', 'run', '--json', 'config'], 'FAIL_CLEANUP'),
             ('backend', ['python3', '-B', 'backend.py'], 'PASS_TEST'),
         ):
             role_work = parent / (role + '-work')

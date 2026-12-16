@@ -118,7 +118,7 @@ def experiment(bee, work, workers):
         start = time.monotonic()
         for i in group:
             with (devices[i] / "service.log").open("ab") as log:
-                nodes[i] = subprocess.Popen([*namespace(i), bee, "member", "run",
+                nodes[i] = subprocess.Popen([*namespace(i), bee, "member", "run", "--json",
                                              "--mode", "host", devices[i]], stdout=log, stderr=log)
 
         def echo(i):

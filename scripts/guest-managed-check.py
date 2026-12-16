@@ -178,7 +178,7 @@ def inner(binary, outer_fd):
                                  'signer_file': str(authority_file)}}
         config_file = work / 'member.toml'
         write_private(config_file, config_toml(config))
-        daemon = actor(base.ns_command(member_ns, str(binary), 'member', 'run',
+        daemon = actor(base.ns_command(member_ns, str(binary), 'member', 'run', '--json',
                                        '--mode', 'host', str(config_file)), 'member')
         while True:
             startup = daemon.wait()
@@ -331,7 +331,7 @@ def inner(binary, outer_fd):
                                               'credential_pin': identity['public']}]}
             guest_path = work / f'guest-{serial}.toml'
             write_private(guest_path, config_toml(guest_config))
-            process = actor(base.ns_command(member_ns, str(binary), 'guest', 'run',
+            process = actor(base.ns_command(member_ns, str(binary), 'guest', 'run', '--json',
                                             str(guest_path)), f'guest-{serial}')
             process.wait('guest_ready')
             def ready():
