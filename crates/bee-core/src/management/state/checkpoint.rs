@@ -196,7 +196,7 @@ impl State {
     }
     pub fn install_snapshot(&mut self, bytes: &[u8]) -> Result<()> {
         if self.unavailable {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::Unavailable));
         }
         let mut incoming = Self::decode_snapshot(bytes, self.network, self.root, self.epoch)?;
         incoming.isolated.extend(self.isolated.iter().copied());

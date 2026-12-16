@@ -1373,7 +1373,7 @@ fn root_equivocation_fails_closed() {
     .unwrap();
     assert!(matches!(
         state.accept(next),
-        Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"))
+        Err(Error::Governance(GovernanceError::Unavailable))
     ));
 }
 

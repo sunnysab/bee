@@ -40,7 +40,9 @@ impl Node {
     ) -> Result<&super::LocalGrantDelegation> {
         self.management_plane
             .as_ref()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?
+            .ok_or(Error::Governance(
+                bee_core::management::GovernanceError::NotEnabled,
+            ))?
             .transit_delegation(audience, digest)
     }
 
@@ -55,7 +57,9 @@ impl Node {
     ) -> Result<TransitGrant> {
         self.management_plane
             .as_ref()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?
+            .ok_or(Error::Governance(
+                bee_core::management::GovernanceError::NotEnabled,
+            ))?
             .sign_transit(self, holder, scope, None, wall, now)
     }
 }

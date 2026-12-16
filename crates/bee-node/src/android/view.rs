@@ -2,6 +2,7 @@
 //! governance changes; importing a refreshed member package is required to update it.
 
 use crate::access_gate::ManagementView;
+use bee_core::management::GovernanceError;
 use bee_core::{Error, NetworkId, NodeId, Result, ipam, management};
 use std::{
     net::IpAddr,
@@ -79,7 +80,7 @@ pub(super) fn advance(view: &mut ManagementView, wall: u64, now: u64) -> Result<
 /// Select a destination only from conflict-free, active, still-authorized IPAM claims.
 pub(super) fn destination(view: &ManagementView, address: IpAddr, now: u64) -> Result<NodeId> {
     if !view.active() {
-        return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+        return Err(Error::Governance(GovernanceError::ViewUnavailable));
     }
     view.addresses
         .owner_at(address, &view.state, view.wall_at(Some(now)))
@@ -106,7 +107,7 @@ pub(super) fn packet_destination(
     let view = gate
         .management_view
         .as_ref()
-        .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
+        .ok_or(Error::Governance(GovernanceError::ViewUnavailable))?;
     let peer = destination(view, address, now)?;
     if peer == local {
         return Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"));
@@ -297,15 +298,11 @@ mod tests {
         );
         assert!(matches!(
             gate.check_management_access(b, outsider, false, Some(ipam::OBSERVE_MS)),
-            Err(Error::Governance(
-                bee_core::management::GovernanceError::MemberDataDenied
-            ))
+            Err(Error::Governance(GovernanceError::MemberDataDenied))
         ));
         assert!(matches!(
             gate.check_management_access(b, c, false, Some(ipam::OBSERVE_MS)),
-            Err(Error::Governance(
-                bee_core::management::GovernanceError::AclDenied
-            ))
+            Err(Error::Governance(GovernanceError::AclDenied))
         ));
 
         // 根签名快照驱动实际 DATA 准入；ACL 没有授权的成员不得发送。
@@ -341,15 +338,13 @@ mod tests {
         assert!(check_data(&gate, a, forward, &[a, b, c]).is_ok());
         assert!(matches!(
             check_data(&gate, c, denied, &[c, b]),
-            Err(Error::Governance(
-                bee_core::management::GovernanceError::AclDenied
-            ))
+            Err(Error::Governance(GovernanceError::AclDenied))
         ));
         let ready = gate.management_view.as_ref().unwrap().ready.clone();
         ready.store(false, Ordering::Release);
         assert!(matches!(
             check_data(&gate, a, deliver, &[a, b]),
-            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
+            Err(Error::Governance(GovernanceError::ViewUnavailable))
         ));
         ready.store(true, Ordering::Release);
         assert!(check_data(&gate, a, deliver, &[a, b]).is_ok());
@@ -362,11 +357,11 @@ mod tests {
             current.management_failed = true;
             assert!(matches!(
                 check_data(current, a, deliver, &[a, b]),
-                Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
+                Err(Error::Governance(GovernanceError::ViewUnavailable))
             ));
             assert!(matches!(
                 check_data(current, a, forward, &[a, b, c]),
-                Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
+                Err(Error::Governance(GovernanceError::ViewUnavailable))
             ));
             current.management_failed = false;
             assert!(check_data(current, a, deliver, &[a, b]).is_ok());

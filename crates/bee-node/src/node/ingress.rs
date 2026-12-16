@@ -586,7 +586,9 @@ impl Node {
                 if matches!(envelope.payload, Payload::Management { .. })
                     && self.access_gate.management_view.is_none()
                 {
-                    return Err(Error::Invalid("MANAGEMENT_NOT_ENABLED"));
+                    return Err(Error::Governance(
+                        bee_core::management::GovernanceError::NotEnabled,
+                    ));
                 }
                 if matches!(envelope.payload, Payload::ServiceObject { .. }) && !service_enabled {
                     return Err(Error::Invalid("SERVICE_NOT_ENABLED"));

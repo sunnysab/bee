@@ -138,7 +138,9 @@ pub(crate) struct Management {
 impl Management {
     fn active(&self) -> Result<&management::State> {
         if !self.ready.load(Ordering::Acquire) || self.state.is_unavailable() {
-            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+            return Err(Error::Governance(
+                bee_core::management::GovernanceError::ViewUnavailable,
+            ));
         }
         Ok(self.state.as_ref())
     }

@@ -71,7 +71,9 @@ fn config_submit_rejection_is_counted_without_management() {
     .unwrap();
     assert!(matches!(
         nodes[0].submit_config(operation, WALL, 0),
-        Err(bee_core::Error::Invalid("MANAGEMENT_NOT_ENABLED"))
+        Err(bee_core::Error::Governance(
+            bee_core::management::GovernanceError::NotEnabled
+        ))
     ));
     assert_eq!(
         nodes[0].statistics_snapshot(WALL, 0).counters[Counter::ConfigSubmitRejected as usize],

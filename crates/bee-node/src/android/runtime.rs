@@ -4,6 +4,7 @@
 
 use super::{config, view};
 use crate::{Limits, Node, journal::Journal};
+use bee_core::management::GovernanceError;
 use bee_core::{
     EpochId, Error, NetworkId, NodeId, PathId, Result, identity::Trust, membership::Members,
     policy::DirectPolicy,
@@ -400,7 +401,7 @@ fn observing_destination(node: &Node, packet: &[u8], now: u64) -> Result<NodeId>
         .access_gate
         .management_view
         .as_ref()
-        .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
+        .ok_or(Error::Governance(GovernanceError::ViewUnavailable))?;
     let entries = view.addresses.entries();
     let owner = |address| {
         entries
@@ -550,7 +551,7 @@ fn run(
                 node.access_gate
                     .management_view
                     .as_mut()
-                    .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?,
+                    .ok_or(Error::Governance(GovernanceError::ViewUnavailable))?,
                 wall,
                 now,
             )?;

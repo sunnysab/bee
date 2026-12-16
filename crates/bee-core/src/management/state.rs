@@ -373,7 +373,7 @@ impl State {
     /// Checkpoint decoding/persistence belongs to the host; this verifies the history itself.
     pub fn merge_history(&mut self, history: &[Commit]) -> Result<()> {
         if self.unavailable {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::Unavailable));
         }
         if history.len() > MAX_COMMITS {
             return Err(Error::Capacity(crate::CapacityError::Governance(
@@ -463,7 +463,7 @@ impl State {
     /// publishing it or advancing this state. Persist the returned commit elsewhere.
     pub fn prepare(&self, op: Op, root: &Identity, at: u64) -> Result<Commit> {
         if self.unavailable {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::Unavailable));
         }
         if root.public() != self.root {
             return Err(Error::Invalid("MANAGEMENT_BAD_ROOT"));
@@ -533,7 +533,7 @@ impl State {
 
     fn check_header(&self, op: &Op, at: u64) -> Result<()> {
         if self.unavailable {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::Unavailable));
         }
         if op.claims.network != self.network || op.claims.epoch != self.epoch {
             return Err(Error::Governance(GovernanceError::Denied));
@@ -553,7 +553,7 @@ impl State {
     /// Nodes may check a proposal before relaying it; this does not confirm or apply it.
     pub fn validate_proposal(&self, op: &Op, at: u64) -> Result<()> {
         if self.unavailable {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::Unavailable));
         }
         op.verify(self.network, self.epoch, at)?;
         let id = op.id()?;
@@ -570,7 +570,7 @@ impl State {
     /// A missing dependency returns `MANAGEMENT_MISSING_DEPS` for the caller's bounded retry wait.
     pub fn accept(&mut self, commit: Commit) -> Result<Apply> {
         if self.unavailable {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::Unavailable));
         }
         commit.verify(&self.root, self.network, self.epoch)?;
         let id = commit.op.id()?;

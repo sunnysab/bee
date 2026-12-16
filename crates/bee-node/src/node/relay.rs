@@ -251,7 +251,9 @@ impl Node {
                 .management_view
                 .as_ref()
                 .filter(|view| view.active())
-                .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
+                .ok_or(Error::Governance(
+                    bee_core::management::GovernanceError::ViewUnavailable,
+                ))?;
             let wall = view.wall_at(Some(now)).max(enrollment.wall);
             let local = self.id();
             for (index, member) in hops.iter().enumerate() {

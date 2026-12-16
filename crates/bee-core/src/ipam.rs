@@ -1036,7 +1036,7 @@ impl State {
         now: u64,
     ) -> Result<()> {
         if governance.is_unavailable() {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::Unavailable));
         }
         self.wall = self.wall.max(wall);
         self.clock = self.clock.max(self.clock_base.saturating_add(now));
@@ -1253,7 +1253,7 @@ impl State {
         now: u64,
     ) -> Result<AddressClaim> {
         if governance.is_unavailable() {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::Unavailable));
         }
         let wall = wall.max(self.wall);
         let now = now.max(self.clock.saturating_sub(self.clock_base));
@@ -2109,7 +2109,7 @@ impl State {
         wall: u64,
     ) -> Result<()> {
         if governance.is_unavailable() {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::Unavailable));
         }
         if claim.network != self.network {
             return Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"));

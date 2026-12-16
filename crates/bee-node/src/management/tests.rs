@@ -974,7 +974,9 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     for payload in [&bytes, &icmp] {
         assert!(matches!(
             lab.nodes[1].send_packet(path, payload, 8, Some(false), now),
-            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
+            Err(Error::Governance(
+                bee_core::management::GovernanceError::ViewUnavailable
+            ))
         ));
     }
     assert_eq!(lab.nodes[1].stats.sent_data, sent);

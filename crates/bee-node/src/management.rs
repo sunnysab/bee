@@ -13,6 +13,7 @@ pub(crate) mod sync;
 mod tests;
 
 use crate::{Bucket, ManagementView, Node};
+use bee_core::management::GovernanceError;
 use bee_core::{
     Error, NodeId, Result,
     identity::Identity,
@@ -504,9 +505,7 @@ impl Plane {
                 if candidate.is_unavailable()
                     || matches!(
                         error,
-                        Error::Governance(
-                            bee_core::management::GovernanceError::AuthorEquivocation
-                        )
+                        Error::Governance(GovernanceError::AuthorEquivocation)
                     )
                 {
                     self.persist(candidate)?;
@@ -1009,7 +1008,7 @@ impl Plane {
         now: u64,
     ) -> Result<Vec<AddressClaim>> {
         if self.disabled || self.state.is_unavailable() {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::Unavailable));
         }
         if self.busy {
             return Err(Error::Invalid("MANAGEMENT_COMMIT_BUSY"));
@@ -1275,7 +1274,7 @@ impl Plane {
             Err(TryRecvError::Empty) => {}
         }
         if self.disabled {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::Unavailable));
         }
         if !self.busy
             && now >= self.proposal_at
@@ -1426,7 +1425,7 @@ impl Node {
         let plane = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         let mut needed = plane.guest_requests.clone();
         for claim in plane
             .addresses
@@ -1503,9 +1502,9 @@ impl Node {
         let plane = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         if plane.owner != owner || plane.disabled {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::Unavailable));
         }
         if plane.guest_requests.len() >= ipam::MAX_LEASES
             && !plane.guest_requests.contains(&lease.proof())
@@ -1554,7 +1553,7 @@ impl Node {
         let plane = self
             .management_plane
             .as_ref()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         let signer = bee_core::management::principal_id(&self.identity.public());
         let mut families = [false; 2];
         for pool in plane.state.pools() {
@@ -1577,7 +1576,7 @@ impl Node {
             Ok(Some(_)) => Ok(true),
             Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING")) => Ok(false),
             Err(error) => Err(error),
-            Ok(None) => Err(Error::Invalid("MANAGEMENT_NOT_ENABLED")),
+            Ok(None) => Err(Error::Governance(GovernanceError::NotEnabled)),
         }
     }
 
@@ -1592,9 +1591,9 @@ impl Node {
         let plane = self
             .management_plane
             .as_ref()
-            .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
+            .ok_or(Error::Governance(GovernanceError::ViewUnavailable))?;
         if plane.busy || plane.disabled || plane.owner != self.id() {
-            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::ViewUnavailable));
         }
         let proof = ipam::guest_proof(self.trust.network, grant, index)?;
         let principal = bee_core::management::principal_id(&self.identity.public());
@@ -1628,7 +1627,7 @@ impl Node {
         let plane = self
             .management_plane
             .as_ref()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         context.bind_ipam(&plane.addresses, &plane.state, wall, now)
     }
     /// Staged admission needs the same verified pair before any Noise allocation reaches a
@@ -1649,9 +1648,9 @@ impl Node {
         let plane = self
             .management_plane
             .as_ref()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         if plane.owner != self.id() || plane.disabled {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::Unavailable));
         }
         // `bind_ipam` itself re-checks the current management head, the address owner and the
         // ACTIVE same-cap dual stack, and reports anything else as pending.
@@ -1690,7 +1689,7 @@ impl Node {
                     .map(|_| ())
                     .map_err(|failure| failure.error)
             } else if plane.disabled {
-                Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"))
+                Err(Error::Governance(GovernanceError::Unavailable))
             } else {
                 Ok(())
             };
@@ -1714,7 +1713,7 @@ impl Node {
         let plane = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         plane.auto_claim_policy = policy;
         Ok(())
     }
@@ -1725,7 +1724,7 @@ impl Node {
         let plane = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         plane.bridge_firewall = true;
         plane.host_node_acl = host_node_acl;
         Ok(())
@@ -1743,7 +1742,7 @@ impl Node {
     pub fn require_address_forwarding(&mut self) -> Result<()> {
         self.check_management_available()?;
         if self.management_plane.is_none() {
-            return Err(Error::Invalid("MANAGEMENT_NOT_ENABLED"));
+            return Err(Error::Governance(GovernanceError::NotEnabled));
         }
         #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
         if self
@@ -1756,7 +1755,7 @@ impl Node {
         let plane = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         plane.routes_required = true;
         if let Some(view) = &mut self.access_gate.management_view {
             view.routes_required = true;
@@ -1783,7 +1782,7 @@ impl Node {
         let plane = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         if !plane.ready.load(Ordering::Acquire) || plane.version.load(Ordering::Acquire) != version
         {
             return Err(Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"));
@@ -1823,7 +1822,7 @@ impl Node {
         let plane = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         if !plane.ready.load(Ordering::Acquire) || plane.version.load(Ordering::Acquire) != address
         {
             return Err(Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"));
@@ -1884,7 +1883,7 @@ impl Node {
         let plane = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         if signer.public() != plane.state.root() {
             return Err(Error::Invalid("MANAGEMENT_SIGNER_CONTEXT"));
         }
@@ -1908,7 +1907,7 @@ impl Node {
         let result = self
             .management_plane
             .as_mut()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))
             .and_then(|plane| plane.submit(op, &peers, wall));
         self.telemetry.add(
             if result.is_ok() {
@@ -2150,7 +2149,7 @@ impl Node {
         let mut plane = self
             .management_plane
             .take()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         let result = plane.receive(self, peer, bytes, &peers, wall, now);
         self.publish_management_view(&plane, wall, now);
         self.management_plane = Some(plane);

@@ -31,7 +31,7 @@ use tokio::{sync::oneshot::Sender, task::JoinHandle};
 type HmacSha256 = Hmac<Sha256>;
 pub(super) const BAD: Error = Error::Invalid("INVALID_ARGUMENT");
 const INTERNAL: Error = Error::Invalid("INTERNAL");
-pub(super) const UNAVAILABLE: Error = Error::Invalid("MANAGEMENT_UNAVAILABLE");
+pub(super) const UNAVAILABLE: Error = Error::Governance(GovernanceError::Unavailable);
 pub(super) const DENIED: Error = Error::Invalid("PERMISSION_DENIED");
 const TOKEN_MS: u64 = 60_000;
 const PAGE_BYTES: usize = 224 * 1024;
@@ -192,6 +192,35 @@ fn result(id: Value, value: Value) -> Value {
     json!({"v":1,"id":id,"result":value})
 }
 
+fn governance_code(reason: GovernanceError) -> &'static str {
+    use GovernanceError::*;
+    match reason {
+        NotEnabled | Unavailable | ViewUnavailable => "MANAGEMENT_UNAVAILABLE",
+        MissingDependency => "MISSING_DEPENDENCY",
+        UnknownMember | UnknownRule => "NOT_FOUND",
+        AlreadySubmitted
+        | StaleRule
+        | MissingRuleParent
+        | RuleRemoved
+        | MemberRemoved
+        | ClaimReleased
+        | AlreadyRevoked
+        | NotAncestor
+        | PreviousMismatch
+        | SnapshotConflict
+        | StaleSnapshot
+        | AuthorEquivocation
+        | RootEquivocation
+        | PathVersionConflict
+        | FirewallVersionConflict
+        | PeeringVersionConflict => "CONFLICT",
+        InvalidProof | MemberDataDenied | AclDenied | ProofRequired | ProofSubjectMismatch
+        | ProofDepthExceeded | ExpiredCapability | RevokedCapability | ScopeForbidden
+        | ScopeEscalation | MaskEscalation | TermEscalation | Denied | AuthorIsolated
+        | MissingPermission => "PERMISSION_DENIED",
+    }
+}
+
 fn failure(id: Value, failure: Error) -> Value {
     let code = match failure {
         Error::Invalid(
@@ -204,7 +233,6 @@ fn failure(id: Value, failure: Error) -> Value {
             | "RESTART_REQUIRED"
             | "NOT_FOUND"
             | "CONFLICT"
-            | "MANAGEMENT_UNAVAILABLE"
             | "UNSUPPORTED"
             | "PERMISSION_DENIED"
             | "SIGNER_UNAVAILABLE"
@@ -212,9 +240,7 @@ fn failure(id: Value, failure: Error) -> Value {
             | "REQUEST_TOO_LARGE"),
         ) => code,
         Error::Invalid(
-            "MANAGEMENT_NOT_ENABLED"
-            | "MANAGEMENT_VIEW_UNAVAILABLE"
-            | "SERVICE_STATE_UNAVAILABLE"
+            "SERVICE_STATE_UNAVAILABLE"
             | "GUEST_STATE_UNAVAILABLE"
             | "SERVICE_STATE_POISONED"
             | "SERVICE_COMMIT_STOPPED"
@@ -301,29 +327,7 @@ fn failure(id: Value, failure: Error) -> Value {
             return error(id, "MANAGEMENT_UNAVAILABLE", reason);
         }
         Error::Invalid("RELOAD_BUSY") => "RESOURCE_EXHAUSTED",
-        Error::Governance(GovernanceError::MissingDependency) => "MISSING_DEPENDENCY",
-        Error::Governance(GovernanceError::UnknownMember | GovernanceError::UnknownRule) => {
-            "NOT_FOUND"
-        }
-        Error::Governance(
-            GovernanceError::AlreadySubmitted
-            | GovernanceError::StaleRule
-            | GovernanceError::MissingRuleParent
-            | GovernanceError::RuleRemoved
-            | GovernanceError::MemberRemoved
-            | GovernanceError::ClaimReleased
-            | GovernanceError::AlreadyRevoked
-            | GovernanceError::NotAncestor
-            | GovernanceError::PreviousMismatch
-            | GovernanceError::SnapshotConflict
-            | GovernanceError::StaleSnapshot
-            | GovernanceError::AuthorEquivocation
-            | GovernanceError::RootEquivocation
-            | GovernanceError::PathVersionConflict
-            | GovernanceError::FirewallVersionConflict
-            | GovernanceError::PeeringVersionConflict,
-        ) => "CONFLICT",
-        Error::Governance(_) => "PERMISSION_DENIED",
+        Error::Governance(reason) => governance_code(reason),
         Error::Invalid(
             "MANAGEMENT_BAD_SIGNATURE"
             | "MANAGEMENT_BAD_ROOT_SEAL"
@@ -593,12 +597,12 @@ fn stream_authorize(stream: &Stream, node: &Node, wall: u64) -> std::result::Res
         return Err(match (pause, err) {
             (
                 true,
-                Error::Invalid(
-                    "MANAGEMENT_UNAVAILABLE"
-                    | "MANAGEMENT_VIEW_UNAVAILABLE"
-                    | "MANAGEMENT_NOT_ENABLED"
-                    | "POLICY_UNAVAILABLE",
-                ),
+                Error::Governance(
+                    GovernanceError::Unavailable
+                    | GovernanceError::ViewUnavailable
+                    | GovernanceError::NotEnabled,
+                )
+                | Error::Invalid("POLICY_UNAVAILABLE"),
             ) => Emit::Wait,
             (_, err) => Emit::Close(err),
         });
@@ -3709,7 +3713,8 @@ fn authorize(
                     .map_err(|err| match err {
                         // 仅返回已通过对应权限和范围校验的对象冲突。
                         Error::Governance(
-                            GovernanceError::MissingDependency
+                            GovernanceError::Unavailable
+                            | GovernanceError::MissingDependency
                             | GovernanceError::StaleRule
                             | GovernanceError::MissingRuleParent
                             | GovernanceError::RuleRemoved

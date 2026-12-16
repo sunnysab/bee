@@ -286,7 +286,9 @@ fn native_discovery_uses_the_named_mesh_socket_before_requiring_a_member_fence()
                     allowed.options.read_only = read_only;
                     assert!(matches!(
                         node.validate_discovery_start(allowed, &node.trust),
-                        Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
+                        Err(Error::Governance(
+                            bee_core::management::GovernanceError::ViewUnavailable
+                        ))
                     ));
                 }
                 let mut refused = config(Some(1));

@@ -111,7 +111,9 @@ impl Node {
             .access_gate
             .management_view
             .as_ref()
-            .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
+            .ok_or(Error::Governance(
+                bee_core::management::GovernanceError::ViewUnavailable,
+            ))?;
         let management_member = view
             .active()
             .then(|| view.state.member(&self.id(), wall))

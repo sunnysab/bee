@@ -78,7 +78,9 @@ impl Forwarding {
             .management_view
             .as_ref()
             .filter(|view| view.active())
-            .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
+            .ok_or(Error::Governance(
+                bee_core::management::GovernanceError::ViewUnavailable,
+            ))?;
         let facts = (view.version.load(Ordering::Acquire), session.identity);
         let pending = node.pending_firewall(&context.bytes());
         let new_rules = || {

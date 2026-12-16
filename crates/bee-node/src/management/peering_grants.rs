@@ -352,10 +352,9 @@ impl Node {
                 return Err(Error::Invalid("PEERING_DUPLICATE_DELEGATION"));
             }
         }
-        let plane = self
-            .management_plane
-            .as_mut()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+        let plane = self.management_plane.as_mut().ok_or(Error::Governance(
+            bee_core::management::GovernanceError::NotEnabled,
+        ))?;
         if plane.grants.is_none() && initialize {
             let config = &self
                 .enrollment
@@ -465,7 +464,9 @@ impl Node {
             .access_gate
             .management_view
             .as_ref()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?
+            .ok_or(Error::Governance(
+                bee_core::management::GovernanceError::NotEnabled,
+            ))?
             .state;
         let Some(link) = self.peering.dynamic_links.get_mut(&context.bytes()) else {
             return Ok(());

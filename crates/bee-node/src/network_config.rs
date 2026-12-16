@@ -805,7 +805,9 @@ struct Committed {
 impl Committed {
     fn read(state: &State, network: NetworkId, epoch: u64) -> Result<Self> {
         if state.is_unavailable() {
-            return Err(Error::Invalid("MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Governance(
+                bee_core::management::GovernanceError::Unavailable,
+            ));
         }
         if network != state.network() || epoch != state.epoch() {
             return Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"));

@@ -465,7 +465,9 @@ impl Node {
             .access_gate
             .management_view
             .as_ref()
-            .ok_or(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))?;
+            .ok_or(Error::Governance(
+                bee_core::management::GovernanceError::ViewUnavailable,
+            ))?;
         let enrollment = self
             .enrollment
             .as_ref()

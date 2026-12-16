@@ -443,7 +443,9 @@ fn data_denials_do_not_consume_the_frame_or_hop_replay_window() {
         node.access_gate.management_failed = true;
         assert!(matches!(
             node.datagram(from, &mut frame, WALL, 40, true),
-            Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"))
+            Err(Error::Governance(
+                bee_core::management::GovernanceError::ViewUnavailable
+            ))
         ));
         node.access_gate.management_failed = false;
         assert_eq!(frame, original);

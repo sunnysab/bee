@@ -576,7 +576,9 @@ impl Node {
             .access_gate
             .management_view
             .as_ref()
-            .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+            .ok_or(Error::Governance(
+                bee_core::management::GovernanceError::NotEnabled,
+            ))?;
         let wall = view.wall_at(None);
         for prefix in &route.export_prefixes {
             let address = prefix.addr();

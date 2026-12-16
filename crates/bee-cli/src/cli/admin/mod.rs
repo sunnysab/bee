@@ -43,6 +43,9 @@ impl From<bee_core::Error> for CliError {
         if let bee::Error::Governance(reason) = value {
             use bee::GovernanceError::*;
             let hint = match reason {
+                NotEnabled => "当前实例未启用治理，请核对实例和管理配置。",
+                Unavailable => "治理状态不可用，请查看节点状态中的停写原因。",
+                ViewUnavailable => "节点尚无可用的治理视图，请核对治理同步和路由状态。",
                 MissingDependency => "前置操作尚未同步，请等待治理同步完成后重试。",
                 StaleRule
                 | MissingRuleParent

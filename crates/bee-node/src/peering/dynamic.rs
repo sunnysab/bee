@@ -599,7 +599,9 @@ impl Node {
                     .access_gate
                     .management_view
                     .as_ref()
-                    .ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;
+                    .ok_or(Error::Governance(
+                        bee_core::management::GovernanceError::NotEnabled,
+                    ))?;
                 declaration.verify_for_network(
                     id.local_network,
                     id.remote_network,

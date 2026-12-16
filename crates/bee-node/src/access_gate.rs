@@ -1,3 +1,4 @@
+use bee_core::management::GovernanceError;
 use bee_core::{Error, NodeId, Result, identity::Trust, label::Action};
 
 pub(crate) struct ManagementView {
@@ -69,7 +70,7 @@ impl AccessGate {
 
     pub(crate) fn check_management_available(&self) -> Result<()> {
         if self.management_failed {
-            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::ViewUnavailable));
         }
         Ok(())
     }
@@ -84,7 +85,7 @@ impl AccessGate {
         plane_enabled: bool,
     ) -> Result<()> {
         if plane_enabled && self.management_view.is_none() {
-            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::ViewUnavailable));
         }
         if let Some(view) = &self.management_view {
             let wall = view.wall_at(Some(now)).max(wall);
@@ -92,7 +93,7 @@ impl AccessGate {
                 || view.state.member(&local, wall).is_none()
                 || view.state.member(&peer, wall).is_none()
             {
-                return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+                return Err(Error::Governance(GovernanceError::ViewUnavailable));
             }
         }
         Ok(())
@@ -208,7 +209,7 @@ impl AccessGate {
             return Ok(());
         };
         if !view.active() {
-            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::ViewUnavailable));
         }
         if hops.len() < 2 {
             return Err(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"));
@@ -242,7 +243,7 @@ impl AccessGate {
             return Ok(());
         };
         if !view.active() {
-            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::ViewUnavailable));
         }
         let wall = view.wall_at(now);
         let (subject, destination) = if outgoing {
@@ -264,15 +265,11 @@ impl AccessGate {
         if self.pending_acl.is_some_and(|(source, resource)| {
             source == subject && resource == bee_core::management::node_resource(&destination)
         }) {
-            return Err(Error::Governance(
-                bee_core::management::GovernanceError::AclDenied,
-            ));
+            return Err(Error::Governance(GovernanceError::AclDenied));
         }
         if view.state.node_acl(&subject, &destination, wall)? != bee_core::management::Access::Allow
         {
-            return Err(Error::Governance(
-                bee_core::management::GovernanceError::AclDenied,
-            ));
+            return Err(Error::Governance(GovernanceError::AclDenied));
         }
         Ok(())
     }
@@ -289,7 +286,7 @@ impl AccessGate {
             return Ok(());
         };
         if !view.active() {
-            return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+            return Err(Error::Governance(GovernanceError::ViewUnavailable));
         }
         bee_core::session::validate_ip(packet)?;
         let (source, destination) = if packet[0] >> 4 == 4 {
@@ -380,7 +377,7 @@ impl AccessGate {
         }
         if let Some(view) = &self.management_view {
             if !view.active() {
-                return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
+                return Err(Error::Governance(GovernanceError::ViewUnavailable));
             }
             let wall = view.wall_at(now);
             if view.state.has_active_packet_rules(wall)
