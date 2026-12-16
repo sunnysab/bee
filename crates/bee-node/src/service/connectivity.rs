@@ -122,7 +122,7 @@ impl Config {
             #[cfg(not(feature = "connectivity-mapping"))]
             {
                 let _ = mapping;
-                return Err(Error::Invalid("CONNECTIVITY_MAPPING_FEATURE_DISABLED"));
+                return Err(Error::Rpc(bee_core::RpcFailure::ConnectivityMappingFeatureDisabled));
             }
             #[cfg(feature = "connectivity-mapping")]
             {
@@ -162,7 +162,7 @@ impl Config {
             #[cfg(not(feature = "connectivity-dht"))]
             {
                 let _ = dht;
-                return Err(Error::Invalid("CONNECTIVITY_DHT_FEATURE_DISABLED"));
+                return Err(Error::Rpc(bee_core::RpcFailure::ConnectivityDhtFeatureDisabled));
             }
             #[cfg(feature = "connectivity-dht")]
             {
@@ -1092,7 +1092,7 @@ mod tests {
     fn unavailable_mapping_is_not_silently_ignored() {
         assert!(matches!(
             Config::parse(Some(&json!({"mapping":{}}))),
-            Err(Error::Invalid("CONNECTIVITY_MAPPING_FEATURE_DISABLED"))
+            Err(Error::Rpc(bee_core::RpcFailure::ConnectivityMappingFeatureDisabled))
         ));
     }
 
@@ -1101,7 +1101,7 @@ mod tests {
     fn unavailable_dht_is_not_silently_ignored() {
         assert!(matches!(
             Config::parse(Some(&json!({"dht":{}}))),
-            Err(Error::Invalid("CONNECTIVITY_DHT_FEATURE_DISABLED"))
+            Err(Error::Rpc(bee_core::RpcFailure::ConnectivityDhtFeatureDisabled))
         ));
     }
 

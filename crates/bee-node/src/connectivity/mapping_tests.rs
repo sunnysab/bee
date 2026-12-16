@@ -5,6 +5,7 @@
 //! same `ManagementView` production code builds, from a root-signed state, and never widen a gate.
 //! The expiry tests drive their own watch channel, so a backend answer and its timing are injected
 //! instead of awaited, and no test sleeps.
+use bee_core::RpcFailure;
 use super::*;
 use crate::{
     ManagementView, Node,
@@ -592,7 +593,7 @@ fn a_confirmed_mapping_stop_does_not_hide_the_policy_denial() {
     assert!(node.port_mapping.is_none());
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), handle),
-        Err(Error::Invalid("PORT_MAPPING_POLICY_DENIED"))
+        Err(Error::Rpc(RpcFailure::PortMappingPolicyDenied))
     ));
     assert!(
         node.port_mapping.is_none(),

@@ -1,4 +1,5 @@
 //! Root-signed compact checkpoints and local recovery images; no secret material.
+use crate::RpcFailure;
 use super::*;
 use crate::identity::Identity;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -98,9 +99,9 @@ fn verify_signature(root: &[u8; 32], domain: &[u8], bytes: &[u8]) -> Result<()> 
     let key =
         VerifyingKey::from_bytes(root).map_err(|_| Error::Invalid("MANAGEMENT_BAD_ROOT_KEY"))?;
     let signature = Signature::from_slice(&bytes[end..])
-        .map_err(|_| Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::ManagementBadSignature))?;
     key.verify_strict(&input, &signature)
-        .map_err(|_| Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))
+        .map_err(|_| Error::Rpc(RpcFailure::ManagementBadSignature))
 }
 fn sign(root: &Identity, domain: &[u8], out: &mut Vec<u8>) {
     let mut input = domain.to_vec();

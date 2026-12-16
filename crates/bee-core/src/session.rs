@@ -1,4 +1,5 @@
 //! Noise authentication and per-Epoch end-to-end DATA state.
+use crate::RpcFailure;
 use crate::control::FUTURE_ISSUE_SKEW_SECS;
 use crate::fragment::AuthenticatedFragment;
 use crate::identity::{Identity, NOISE, Trust};
@@ -167,7 +168,7 @@ impl Handshake {
             return Err(Error::Invalid("BAD_HANDSHAKE_CONTEXT"));
         }
         if mode == Mode::EndToEnd && (!remote.data || !own.data) {
-            return Err(Error::Invalid("DATA_DENIED"));
+            return Err(Error::Rpc(RpcFailure::DataDenied));
         }
         Self::build_scoped(
             local,
@@ -297,7 +298,7 @@ impl Handshake {
         self.read_payload(message, |certificate, expected, remote| {
             trust.verify_certificate(certificate, expected, remote, now)?;
             if mode == Mode::EndToEnd && !trust.member(&expected)?.data {
-                return Err(Error::Invalid("DATA_DENIED"));
+                return Err(Error::Rpc(RpcFailure::DataDenied));
             }
             Ok(u64::MAX)
         })
@@ -722,7 +723,7 @@ impl DynamicPeeringHandshake {
         if !(grant.not_before..grant.expires).contains(&wall)
             || !(certificate_not_before..certificate_expires).contains(&wall)
         {
-            return Err(Error::Invalid("PEERING_GRANT_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::PeeringGrantExpired));
         }
         let local_boot = self.state.local_boot;
         let peer_boot = self.state.peer_boot;
@@ -1218,7 +1219,7 @@ impl Session {
         // false positive; refusing it here names the missing capability.
         if bee_wire::bench::is_bench(&plaintext) {
             if !self.bench_enabled() {
-                return Err(Error::Invalid("BENCH_UNSUPPORTED"));
+                return Err(Error::Rpc(RpcFailure::BenchUnsupported));
             }
             return Ok(E2ePayload::Bench(BenchMessage::decode(&plaintext)?));
         }

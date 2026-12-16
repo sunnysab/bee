@@ -5,6 +5,7 @@
 //! authorization verdict: permissions, causal dependencies and replay belong to
 //! [`State`](super::State).
 
+use crate::RpcFailure;
 use super::*;
 use crate::firewall::Direction;
 use crate::identity::Identity;
@@ -794,11 +795,11 @@ impl Op {
             return Err(Error::Invalid("MANAGEMENT_EXPIRED"));
         }
         let key = VerifyingKey::from_bytes(&self.author_public)
-            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_AUTHOR_KEY"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::ManagementBadAuthorKey))?;
         let signature = Signature::from_slice(&self.signature)
-            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::ManagementBadSignature))?;
         key.verify_strict(&self.input()?, &signature)
-            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))
+            .map_err(|_| Error::Rpc(RpcFailure::ManagementBadSignature))
     }
 
     /// BLAKE3 over the id domain and the full signed op, signature included.
@@ -935,9 +936,9 @@ impl Commit {
         let key = VerifyingKey::from_bytes(root)
             .map_err(|_| Error::Invalid("MANAGEMENT_BAD_ROOT_KEY"))?;
         let signature = Signature::from_slice(&self.signature)
-            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::ManagementBadSignature))?;
         key.verify_strict(&self.input()?, &signature)
-            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::ManagementBadSignature))?;
         self.op.verify(network, epoch, self.committed_at)
     }
 

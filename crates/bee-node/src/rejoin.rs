@@ -1,4 +1,5 @@
 //! Explicit fresh-identity re-enrollment; no recoverable session or private-key export.
+use bee_core::RpcFailure;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     identity::{Identity, Trust, node_id},
@@ -45,11 +46,11 @@ impl Context {
             || self.authorities.is_empty()
             || self.authorities.len() > 4
         {
-            return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+            return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
         }
         for (index, authority) in self.authorities.iter().enumerate() {
             if *authority == [0; 32] || self.authorities[..index].contains(authority) {
-                return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+                return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
             }
         }
         Ok(())
@@ -100,18 +101,18 @@ impl Session {
     pub(crate) fn verify(self, bytes: &[u8], wall: u64) -> Result<Verified> {
         let received = Instant::now();
         if received.duration_since(self.started) >= SESSION_LIMIT {
-            return Err(Error::Invalid("REJOIN_SESSION_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::RejoinSessionExpired));
         }
         if bytes.len() < BUNDLE_PREFIX
             || bytes.len() > MAX_BUNDLE
             || &bytes[..4] != b"RJNB"
             || bytes[4..6] != 1u16.to_be_bytes()
         {
-            return Err(Error::Invalid("REJOIN_BAD_PROOF"));
+            return Err(Error::Rpc(RpcFailure::RejoinBadProof));
         }
         let proof = Proof::decode(&bytes[6..6 + PROOF_LEN], self.context.governance_public)?;
         if proof.request != self.request {
-            return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+            return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
         }
         proof.check_time(wall)?;
         let ticket_end = 6 + PROOF_LEN + TICKET_LEN;
@@ -122,11 +123,11 @@ impl Session {
                 .expect("fixed bundle prefix"),
         ) as usize;
         if snapshot_len > MAX_SNAPSHOT || snapshot_len != bytes.len() - BUNDLE_PREFIX {
-            return Err(Error::Invalid("REJOIN_BAD_PROOF"));
+            return Err(Error::Rpc(RpcFailure::RejoinBadProof));
         }
         let snapshot = &bytes[BUNDLE_PREFIX..];
         if hash(ticket_bytes) != proof.ticket_hash || hash(snapshot) != proof.snapshot_hash {
-            return Err(Error::Invalid("REJOIN_BAD_PROOF"));
+            return Err(Error::Rpc(RpcFailure::RejoinBadProof));
         }
         let ticket = Ticket::decode(ticket_bytes)?;
         ticket.verify(self.context.network, &self.context.authorities, wall)?;
@@ -134,7 +135,7 @@ impl Session {
             || ticket.claims.revoked
             || ticket.claims.expires == u64::MAX
         {
-            return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+            return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
         }
         let mut state = State::new(
             self.context.network,
@@ -143,16 +144,16 @@ impl Session {
         )?;
         state.install_snapshot(snapshot)?;
         if state.head() != proof.head || state.digest()? != proof.digest {
-            return Err(Error::Invalid("REJOIN_BAD_PROOF"));
+            return Err(Error::Rpc(RpcFailure::RejoinBadProof));
         }
         if state.member(&self.context.old_node, wall).is_some() {
-            return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+            return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
         }
         let member = state
             .member(&self.identity.id(), wall)
-            .ok_or(Error::Invalid("REJOIN_CONTEXT_MISMATCH"))?;
+            .ok_or(Error::Rpc(RpcFailure::RejoinContextMismatch))?;
         if member.relay != ticket.claims.relay || member.data != ticket.claims.data {
-            return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+            return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
         }
         let verified = Verified {
             identity: self.identity,
@@ -186,12 +187,12 @@ impl Verified {
         let wall = self
             .received_wall
             .checked_add(self.received.elapsed().as_secs())
-            .ok_or(Error::Invalid("REJOIN_SESSION_EXPIRED"))?;
+            .ok_or(Error::Rpc(RpcFailure::RejoinSessionExpired))?;
         if self.started.elapsed() >= SESSION_LIMIT || wall >= self.expires {
-            return Err(Error::Invalid("REJOIN_SESSION_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::RejoinSessionExpired));
         }
         if wall >= self.ticket.claims.expires {
-            return Err(Error::Invalid("TICKET_NOT_VALID_NOW"));
+            return Err(Error::Rpc(RpcFailure::TicketNotValidNow));
         }
         Ok(())
     }
@@ -215,7 +216,7 @@ impl Request {
             || self.new_public == [0; 32]
             || node_id(&self.new_public) == self.old_node
         {
-            return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+            return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
         }
         Ok(())
     }
@@ -232,7 +233,7 @@ impl Request {
 
     fn read_prefix(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < REQUEST_PREFIX || bytes[4..6] != 1u16.to_be_bytes() {
-            return Err(Error::Invalid("REJOIN_BAD_PROOF"));
+            return Err(Error::Rpc(RpcFailure::RejoinBadProof));
         }
         let request = Self {
             network: bytes[6..12].try_into().expect("fixed request prefix"),
@@ -240,7 +241,7 @@ impl Request {
             realm: bee_core::management::RealmId::new(
                 bytes[20..36].try_into().expect("fixed request prefix"),
             )
-            .ok_or(Error::Invalid("REJOIN_CONTEXT_MISMATCH"))?,
+            .ok_or(Error::Rpc(RpcFailure::RejoinContextMismatch))?,
             old_node: bytes[36..68].try_into().expect("fixed request prefix"),
             new_public: bytes[68..100].try_into().expect("fixed request prefix"),
             nonce: bytes[100..132].try_into().expect("fixed request prefix"),
@@ -251,7 +252,7 @@ impl Request {
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != REQUEST_LEN || &bytes[..4] != b"RJNQ" {
-            return Err(Error::Invalid("REJOIN_BAD_PROOF"));
+            return Err(Error::Rpc(RpcFailure::RejoinBadProof));
         }
         let request = Self::read_prefix(bytes)?;
         verify_signature(
@@ -267,7 +268,7 @@ impl Request {
     pub(crate) fn encode(&self, identity: &Identity) -> Result<[u8; REQUEST_LEN]> {
         self.validate()?;
         if identity.public() != self.new_public {
-            return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+            return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
         }
         let mut out = [0; REQUEST_LEN];
         out[..4].copy_from_slice(b"RJNQ");
@@ -297,7 +298,7 @@ impl Proof {
             || self.expires <= self.issued
             || self.expires - self.issued > SESSION_LIMIT.as_secs()
         {
-            return Err(Error::Invalid("REJOIN_BAD_PROOF"));
+            return Err(Error::Rpc(RpcFailure::RejoinBadProof));
         }
         Ok(())
     }
@@ -305,14 +306,14 @@ impl Proof {
     pub(crate) fn check_time(&self, wall: u64) -> Result<()> {
         self.validate()?;
         if wall < self.issued || wall >= self.expires {
-            return Err(Error::Invalid("REJOIN_SESSION_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::RejoinSessionExpired));
         }
         Ok(())
     }
 
     pub(crate) fn decode(bytes: &[u8], root_public: [u8; 32]) -> Result<Self> {
         if bytes.len() != PROOF_LEN || &bytes[..4] != b"RJNP" {
-            return Err(Error::Invalid("REJOIN_BAD_PROOF"));
+            return Err(Error::Rpc(RpcFailure::RejoinBadProof));
         }
         let request = Request::read_prefix(bytes)?;
         verify_signature(
@@ -365,14 +366,14 @@ pub(crate) fn encode_bundle(
     snapshot: &[u8],
 ) -> Result<Vec<u8>> {
     if snapshot.len() > MAX_SNAPSHOT {
-        return Err(Error::Invalid("REJOIN_BAD_PROOF"));
+        return Err(Error::Rpc(RpcFailure::RejoinBadProof));
     }
     let ticket = ticket.encode()?;
     if ticket.len() != TICKET_LEN
         || hash(&ticket) != proof.ticket_hash
         || hash(snapshot) != proof.snapshot_hash
     {
-        return Err(Error::Invalid("REJOIN_BAD_PROOF"));
+        return Err(Error::Rpc(RpcFailure::RejoinBadProof));
     }
     let mut out = Vec::with_capacity(BUNDLE_PREFIX + snapshot.len());
     out.extend(b"RJNB");

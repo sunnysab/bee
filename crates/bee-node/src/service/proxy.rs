@@ -1,4 +1,5 @@
 //! Converts current signed discovery and local ACL into a narrow, expiring TCP forwarding plan.
+use bee_core::RpcFailure;
 use super::*;
 use std::{
     collections::BTreeMap,
@@ -39,11 +40,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         p.advance(wall, now)?;
         for service in p.registry.endpoint_restrictions(own, port) {
             let resource = service.try_into()?;
@@ -127,11 +128,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         let (_, definition) = p
             .registry
             .definition(&service, &e.members, wall, now)

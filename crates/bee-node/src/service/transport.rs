@@ -570,6 +570,7 @@ impl Transport {
                 let classification = match &probed {
                     Ok(_) => "accepted".to_string(),
                     Err(Error::Invalid(code)) => format!("invalid:{code}"),
+                    Err(Error::Rpc(failure)) => format!("invalid:{}", failure.reason()),
                     Err(Error::Io(error)) => format!("io:{:?}", error.raw_os_error()),
                     Err(_) => "other".to_string(),
                 };
@@ -755,6 +756,7 @@ impl Transport {
                         )
                         .map_err(|error| match error {
                             Error::Invalid(code) => format!("attach:{code}"),
+                            Error::Rpc(failure) => format!("attach:{}", failure.reason()),
                             Error::Io(io) => format!("attach:io:{:?}", io.raw_os_error()),
                             _ => "attach:other".into(),
                         })

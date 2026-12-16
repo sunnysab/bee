@@ -4,6 +4,7 @@
 //! Ticket、治理视图和地址独占检查。调用方必须先取得有效的受限签发者许可，
 //! 并将该许可、声明、地址租约和撤销状态的截止时间共同用于会话。
 
+use crate::RpcFailure;
 use crate::{
     Error, NetworkId, NodeId, Result,
     identity::{self, Identity},
@@ -75,9 +76,9 @@ impl MemberGrant {
             return Err(Error::Invalid("PEERING_BAD_GRANT"));
         }
         let subject = ed25519_dalek::VerifyingKey::from_bytes(&self.subject)
-            .map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
         if subject.is_weak() {
-            return Err(Error::Invalid("BAD_PUBLIC_KEY"));
+            return Err(Error::Rpc(RpcFailure::BadPublicKey));
         }
         let mut last = 0;
         for entry in &self.addresses {
@@ -107,12 +108,12 @@ impl MemberGrant {
     pub fn verify_signature_at(&self, wall: u64) -> Result<()> {
         self.validate()?;
         if !(self.not_before..self.expires).contains(&wall) {
-            return Err(Error::Invalid("PEERING_GRANT_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::PeeringGrantExpired));
         }
         let key = ed25519_dalek::VerifyingKey::from_bytes(&self.issuer)
-            .map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
         if key.is_weak() {
-            return Err(Error::Invalid("BAD_PUBLIC_KEY"));
+            return Err(Error::Rpc(RpcFailure::BadPublicKey));
         }
         identity::verify_signature(&self.issuer, &self.signing_input(), &self.signature)
     }

@@ -414,7 +414,7 @@ impl Node {
         let (seconds, key_deadline_ms) = match self.relay_routes(now, retained, &mut routes) {
             Ok(Some(ready)) => ready,
             Ok(None) => return self.stop_kernel_relay(wall, now),
-            Err(error @ Error::Invalid(_)) if self.enrollment.is_some() => {
+            Err(error @ (Error::Invalid(_) | Error::Rpc(_))) if self.enrollment.is_some() => {
                 if self.kernel_relay_active() {
                     self.record_drop(error);
                 }

@@ -6,6 +6,7 @@
 //! [`Labels`] stays the only gate between a path transaction and the DATA plane.
 //! `start`/`handle`/`tick`/`release` are idempotent per `path + generation` and
 //! never reallocate a live label.
+use bee_core::RpcFailure;
 use bee_core::control::{Envelope, FUTURE_ISSUE_SKEW_SECS, IngressMode, Payload, Request};
 use bee_core::identity::Trust;
 use bee_core::label::{Action, Binding, Labels};
@@ -971,7 +972,7 @@ impl Installer {
         }
         // ACL, adjacency and Session can be revoked between ticks; re-check per message.
         if !self.authorized(&hops, pindex, epoch, access) {
-            return Err(Error::Invalid("NOT_AUTHORIZED"));
+            return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         if *label == 0 {
             return Err(Error::Invalid("INVALID_LABEL"));
@@ -1104,7 +1105,7 @@ impl Installer {
         }
         // Activation is state-changing: re-check ACL, adjacency and Session now.
         if !self.authorized(&hops, pindex, epoch, access) {
-            return Err(Error::Invalid("NOT_AUTHORIZED"));
+            return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         match phase {
             Phase::Dead | Phase::Draining => return Err(Error::Invalid("PATH_DEAD")),
@@ -1189,7 +1190,7 @@ impl Installer {
             return Err(Error::Invalid("BAD_INGRESS"));
         }
         if !self.authorized(&hops, pindex, epoch, access) {
-            return Err(Error::Invalid("NOT_AUTHORIZED"));
+            return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         match phase {
             Phase::Dead | Phase::Draining => return Err(Error::Invalid("PATH_DEAD")),
@@ -1285,7 +1286,7 @@ impl Installer {
         }
         // Extending a lease is state-changing; revoked ACL/adjacency/Session must fail.
         if !self.authorized(&hops, pindex, epoch, access) {
-            return Err(Error::Invalid("NOT_AUTHORIZED"));
+            return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         if phase != Phase::Active {
             return Err(Error::Invalid("PATH_NOT_ACTIVE"));
@@ -1872,7 +1873,7 @@ impl Installer {
             let m = access.trust.member(hop)?;
             if i == 0 || i == n - 1 {
                 if !m.data {
-                    return Err(Error::Invalid("DATA_DENIED"));
+                    return Err(Error::Rpc(RpcFailure::DataDenied));
                 }
             } else if !m.relay {
                 return Err(Error::Invalid("RELAY_DENIED"));
@@ -3115,11 +3116,11 @@ mod retention_tests {
         f.trust.members.get_mut(&f.source).unwrap().data = false;
         assert!(matches!(
             installer.check_start(&f.request(2), &f.access()),
-            Err(Error::Invalid("DATA_DENIED"))
+            Err(Error::Rpc(RpcFailure::DataDenied))
         ));
         assert!(matches!(
             installer.start(f.request(2), 0, &f.access()),
-            Err(Error::Invalid("DATA_DENIED"))
+            Err(Error::Rpc(RpcFailure::DataDenied))
         ));
         f.trust.members.get_mut(&f.source).unwrap().data = true;
         f.epochs.clear();

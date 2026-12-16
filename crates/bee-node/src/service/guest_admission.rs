@@ -1,4 +1,5 @@
 //! Dedicated Guest initial admission; no ordinary Trust, membership or Gossip projection.
+use bee_core::RpcFailure;
 use super::*;
 use bee_core::control::SessionMode;
 use bee_core::service::{
@@ -28,7 +29,7 @@ fn scope(
 ) -> Result<()> {
     let cap = context.capability();
     if context.member_id() != own {
-        return Err(Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT"));
+        return Err(Error::Rpc(RpcFailure::GuestWrongMemberEndpoint));
     }
     if cap.direction == 2
         && !registry
@@ -73,11 +74,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         p.advance(wall, now)?;
         let mut context = GuestVerifier::new(&mut p.guests, &e.members, &mut p.policy).authorize(
             grant,
@@ -110,7 +111,7 @@ impl Node {
     ) -> Result<Initial> {
         self.check_member_lease(self.id(), now, true)?;
         if self.service_plane.is_none() {
-            return Err(Error::Invalid("SERVICE_NOT_ENABLED"));
+            return Err(Error::Rpc(RpcFailure::ServiceNotEnabled));
         }
         self.stats.unverified_input_bytes = self
             .stats
@@ -198,11 +199,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         p.advance(wall, now)?;
         let mut charge = || {
             self.admission.signature(now)?;
@@ -216,7 +217,7 @@ impl Node {
             return Err(Error::Invalid("GUEST_GRANT_BINDING"));
         }
         if guests.accept_if(record, &e.members, wall, now, &mut charge)? == Apply::CapacityDenied {
-            return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::GuestStateUnavailable));
         }
         let index = usize::from(admission.cap_index);
         let cap = guests.capability(
@@ -237,7 +238,7 @@ impl Node {
                 let consent = Consent::decode_body(&record.body)?;
                 if guests.accept_if(record, &e.members, wall, now, charge)? == Apply::CapacityDenied
                 {
-                    return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
+                    return Err(Error::Rpc(RpcFailure::GuestStateUnavailable));
                 }
                 Some(consent.local_service)
             }

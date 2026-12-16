@@ -1,4 +1,5 @@
 //! Protected operator pins plus the real worker and authenticated UDP/DATA chain.
+use bee_core::RpcFailure;
 use super::*;
 use crate::{
     Limits,
@@ -695,11 +696,11 @@ fn one_discovery_key_shared_by_two_memberships_authorizes_neither_side() -> Resu
     // discovered-Neighbor entry before any tuple, Handshake or Neighbor is created.
     assert!(matches!(
         nodes[1].begin_discovered_neighbor(a_id, SocketAddr::from(a_addr), WALL, 0),
-        Err(Error::Invalid("NOT_AUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     assert!(matches!(
         nodes[0].begin_discovered_neighbor(b_id, SocketAddr::from(b_addr), WALL, 0),
-        Err(Error::Invalid("NOT_AUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     pump(&mut nodes, 0)?;
     for (index, peer) in [b_id, a_id].into_iter().enumerate() {
@@ -763,7 +764,7 @@ fn a_network_name_without_ticket_seed_or_secret_starts_no_discovery() -> Result<
     let stranger = bee_core::identity::node_id(&Identity::generate()?.public());
     assert!(matches!(
         node.enable_discovery(options(vec![stranger], scratch.record()), runtime.handle()),
-        Err(Error::Invalid("NOT_AUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     assert!(!node.discovery_enabled() && node.discovery_cleanup.is_none());
     assert!(
@@ -900,7 +901,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     // frame is posted on its real bound socket, exactly as a foreign host would send it.
     assert!(matches!(
         nodes[4].add_peer(owner_id, vec![owner_addr]),
-        Err(Error::Invalid("NOT_AUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     let refused = nodes[0]
         .stats
@@ -924,7 +925,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     // identity that is not a member is refused before any signature, payload or management state.
     assert!(matches!(
         bee_core::control::Envelope::decode(&frame, &nodes[0].trust, WALL),
-        Err(Error::Invalid("NOT_AUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     assert_eq!(
         fingerprint(nodes[0].authorized_config()?),
@@ -997,7 +998,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     let a_addresses = nodes[1].addresses()?;
     assert!(matches!(
         nodes[4].add_peer(a_id, a_addresses),
-        Err(Error::Invalid("NOT_AUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     assert!(nodes[4].begin_session(a_id, WALL, now).is_err());
     // Positive control after the attacks: member DATA still crosses the same Relay.

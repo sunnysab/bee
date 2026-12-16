@@ -413,7 +413,7 @@ pub(super) fn run() {
                 "floor" => {
                     let rejected = matches!(
                         n.admit_member_ticket(ticket(&dir, "b"), wall(), now),
-                        Err(bee_core::Error::Invalid("STALE_REVISION"))
+                        Err(bee_core::Error::Rpc(bee_core::RpcFailure::StaleRevision))
                     );
                     emit(
                         json!({"event":"floor","stale_rejected":rejected,"sessions":n.session_count(),"hops":n.resources().hop_epochs}),

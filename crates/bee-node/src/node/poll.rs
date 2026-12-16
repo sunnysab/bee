@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::Node;
 use crate::*;
 
@@ -253,7 +254,7 @@ impl Node {
         enrollment?;
         #[cfg(target_os = "linux")]
         if let Err(error) = self.service_advance(wall, now)
-            && !matches!(error, Error::Invalid("SERVICE_COMMIT_BUSY"))
+            && !matches!(error, Error::Rpc(RpcFailure::ServiceCommitBusy))
         {
             self.stats.control_errors += 1;
             self.record_drop(error);
@@ -528,7 +529,7 @@ impl Node {
         self.poll_peering_mtu(wall, now);
         #[cfg(target_os = "linux")]
         if let Err(error) = self.service_tick(wall, now)
-            && !matches!(error, Error::Invalid("SERVICE_COMMIT_BUSY"))
+            && !matches!(error, Error::Rpc(RpcFailure::ServiceCommitBusy))
         {
             self.stats.control_errors += 1;
             self.record_drop(error);

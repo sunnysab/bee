@@ -1,6 +1,7 @@
 //! 双边 peering 的短期代发许可。它只授权指定方向的地址范围，成员身份、
 //! 原始发包者的地址归属和会话认证仍由各自的检查负责。
 
+use crate::RpcFailure;
 use super::{ExportDeclaration, NetworkPairId, scope};
 use crate::{
     Error, NodeId, Result,
@@ -64,7 +65,7 @@ impl TransitScope {
         if !limits.sources.iter().any(|p| p.covers(&source))
             || !limits.destinations.iter().any(|p| p.covers(&destination))
         {
-            return Err(Error::Invalid("TRANSIT_SCOPE_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitScopeDenied));
         }
         Ok(Self {
             pair,
@@ -127,7 +128,7 @@ impl TransitScope {
     ) -> Result<PeeringApproval> {
         self.validate()?;
         if revision == 0 {
-            return Err(Error::Invalid("TRANSIT_REVISION_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitRevisionDenied));
         }
         let key = self.approval_key();
         Ok(PeeringApproval {
@@ -151,7 +152,7 @@ impl TransitScope {
                 a.enabled && a.generation == 1 && a.digest == self.declaration && a.limits == key
             })
             .map(|a| a.version)
-            .ok_or(Error::Invalid("TRANSIT_APPROVAL_DENIED"))
+            .ok_or(Error::Rpc(RpcFailure::TransitApprovalDenied))
     }
 }
 
@@ -327,24 +328,24 @@ impl TransitGrant {
         wall: u64,
     ) -> Result<()> {
         if self.issuer != expected.issuer {
-            return Err(Error::Invalid("TRANSIT_ISSUER_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitIssuerDenied));
         }
         if self.scope.pair != expected.scope.pair || self.scope.peering() != peering {
             return Err(Error::Invalid("TRANSIT_PEERING_DENIED"));
         }
         if self.scope != expected.scope {
-            return Err(Error::Invalid("TRANSIT_SCOPE_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitScopeDenied));
         }
         if self.node_id() != peer {
-            return Err(Error::Invalid("TRANSIT_HOLDER_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitHolderDenied));
         }
         if expected.revision != Some(self.revision)
             || self.ticket_revision != expected.ticket_revision
         {
-            return Err(Error::Invalid("TRANSIT_REVISION_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitRevisionDenied));
         }
         if !(self.not_before..self.expires).contains(&wall) {
-            return Err(Error::Invalid("TRANSIT_TIME_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitTimeDenied));
         }
         if !self.scope.source.contains(source) {
             return Err(Error::Invalid("TRANSIT_SOURCE_DENIED"));
@@ -452,7 +453,7 @@ impl TransitWithdrawal {
 
     pub fn verify(&self, grant: &TransitGrant) -> Result<()> {
         if !self.matches(grant) {
-            return Err(Error::Invalid("TRANSIT_SCOPE_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitScopeDenied));
         }
         let (signer, domain) = if self.root {
             (&grant.issuer, REVOKE_DOMAIN)

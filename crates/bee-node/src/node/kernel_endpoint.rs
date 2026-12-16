@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::Node;
 use crate::dco::{Binding, Mode};
 use bee_core::{
@@ -43,11 +44,10 @@ impl Grant {
 
 fn is_local_install_error(error: &Error) -> bool {
     match error {
+        Error::Rpc(RpcFailure::NotAuthorized | RpcFailure::DataDenied) => true,
         Error::Invalid(
             "NO_SESSION"
             | "HOP_KEY_NOT_FOUND"
-            | "NOT_AUTHORIZED"
-            | "DATA_DENIED"
             | "DCO_RELAY_DENIED"
             | "DCO_BAD_ENDPOINT"
             | "DCO_SESSION_IN_USE"
@@ -241,7 +241,7 @@ impl Node {
             }
             let grant = match self.endpoint_grant(entry.peer, now) {
                 Ok(grant) => grant,
-                Err(Error::Invalid(_)) => None,
+                Err(Error::Invalid(_) | Error::Rpc(_)) => None,
                 Err(error) => {
                     self.revoke_kernel_endpoint();
                     self.record_drop(error);
@@ -385,7 +385,7 @@ impl Node {
                 match self.authorize_pair(out, &route, label, input, now) {
                     Ok(Some((grant, seconds))) => candidates.push((rank, grant, seconds)),
                     Ok(None) => {}
-                    Err(error @ Error::Invalid(_)) => rejected = Some(error),
+                    Err(error @ (Error::Invalid(_) | Error::Rpc(_))) => rejected = Some(error),
                     Err(error) => return Err(error),
                 }
             }
@@ -471,7 +471,7 @@ impl Node {
         let enrollment = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         let wall = view.wall_at(Some(now)).max(enrollment.wall);
         let pair = |ipv6| {
             view.address_for(local, ipv6, wall)
@@ -578,7 +578,7 @@ impl Node {
         let (grants, seconds) = match self.endpoint_grant(peer, now) {
             Ok(Some(grant)) => grant,
             Ok(None) => return self.stop_endpoint(index, wall, now),
-            Err(error @ Error::Invalid(_)) => {
+            Err(error @ (Error::Invalid(_) | Error::Rpc(_))) => {
                 if self.kernel_endpoints[index].active.is_some() {
                     self.record_drop(error);
                 }

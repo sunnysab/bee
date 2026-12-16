@@ -1,5 +1,6 @@
 //! 跨网成员凭据的单写入者签发协调器。
 
+use crate::RpcFailure;
 use super::{State, grant::Occupancy};
 use crate::{
     Error, NetworkId, NodeId, Result,
@@ -174,7 +175,7 @@ impl GrantIssuer {
 
     pub fn issue(&mut self, request: GrantRequest<'_>) -> Result<SignedGrant> {
         if self.failed {
-            return Err(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerUnavailable));
         }
         let GrantRequest {
             ipam,
@@ -212,9 +213,9 @@ impl GrantIssuer {
         let member = grant.node_id();
         let current_member = governance
             .member(&member, wall)
-            .ok_or(Error::Invalid("PEERING_MEMBER_INACTIVE"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
         if !current_member.data || !current_member.relay || current_member.expires < grant.expires {
-            return Err(Error::Invalid("PEERING_MEMBER_INACTIVE"));
+            return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
         }
         let slot = ipam
             .owner_slot_at(address.address, governance, wall)
@@ -294,7 +295,7 @@ impl GrantIssuer {
     /// signer 是调用方确认有权发布该撤销的签发者。局部范围缩权按整对象拒绝。
     pub fn revoke(&mut self, withdrawal: &Withdrawal, signer: &Identity) -> Result<()> {
         if self.failed {
-            return Err(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerUnavailable));
         }
         let k = key(RevocationTarget {
             pair: withdrawal.pair,
@@ -327,7 +328,7 @@ impl GrantIssuer {
     /// 撤销保守地持续生效；当前接口不提供重新授权，较新代次也不会自动解除。
     pub fn is_revoked(&self, target: RevocationTarget, generation: u64) -> Result<bool> {
         if self.failed {
-            return Err(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerUnavailable));
         }
         if generation == 0 {
             return Err(BAD);

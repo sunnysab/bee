@@ -6,6 +6,7 @@
 //! rotated-out key may keep existing on other nodes; BEP5 expiration is not asserted, and holding a
 //! key is never treated as authorization. Every secret in this file is a generated dummy that is
 //! never printed, and no user configuration is read.
+use bee_core::RpcFailure;
 use super::{DISCOVERY_OVERLAP_MS_MAX, DiscoverySecret, dht::DhtBackend, discovery_tests::testnet};
 use crate::{Node, experiment::WALL};
 use bee_core::{
@@ -133,7 +134,7 @@ fn a_rotated_key_only_survives_its_window_and_a_foreign_key_never_matches() -> R
     let stranger = Identity::generate()?;
     assert!(matches!(
         node.begin_discovered_neighbor(stranger.id(), SocketAddr::V4(mesh), WALL, 0),
-        Err(Error::Invalid("NOT_AUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     assert_eq!(node.trust.members.len(), 1, "a lookup creates no member");
 

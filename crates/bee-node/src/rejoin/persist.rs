@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::Session;
 use crate::{authorization, journal::Journal, management};
 use bee_core::{Error, NetworkId, NodeId, Result};
@@ -43,9 +44,9 @@ fn new_file(path: &Path) -> Result<File> {
 
 fn publish_noreplace(source: &Path, destination: &Path) -> Result<()> {
     let source = CString::new(source.as_os_str().as_bytes())
-        .map_err(|_| Error::Invalid("REJOIN_TARGET_EXISTS"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::RejoinTargetExists))?;
     let destination = CString::new(destination.as_os_str().as_bytes())
-        .map_err(|_| Error::Invalid("REJOIN_TARGET_EXISTS"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::RejoinTargetExists))?;
     bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &source, libc::AT_FDCWD, &destination)?;
     Ok(())
 }
@@ -76,7 +77,7 @@ impl Session {
                 .commit_id(seq)
                 .is_some_and(|known| known != id)
         {
-            return Err(Error::Invalid("STALE_VERSION"));
+            return Err(Error::Rpc(RpcFailure::StaleVersion));
         }
         Ok((verified.publish(target, |_, _| Ok(()))?, head))
     }
@@ -105,7 +106,7 @@ impl super::Verified {
             .rsplit(|byte| *byte == b'/')
             .next()
             .filter(|part| !part.is_empty() && *part != b"." && *part != b"..")
-            .ok_or(Error::Invalid("REJOIN_TARGET_EXISTS"))?;
+            .ok_or(Error::Rpc(RpcFailure::RejoinTargetExists))?;
         let parent = std::fs::canonicalize(
             target
                 .parent()
@@ -116,7 +117,7 @@ impl super::Verified {
         match DirBuilder::new().mode(0o700).create(&target) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(Error::Invalid("REJOIN_TARGET_EXISTS"));
+                return Err(Error::Rpc(RpcFailure::RejoinTargetExists));
             }
             Err(error) => return Err(error.into()),
         }

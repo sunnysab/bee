@@ -18,6 +18,7 @@
 //! its own blocking thread. A stop is signalled synchronously (hints and approvals of the old
 //! generation are void at once) and the caller gets a ticket that owns nothing of the Node, so
 //! business polling never waits for the SDK's blocking join.
+use bee_core::RpcFailure;
 #[cfg(test)]
 #[path = "batch_tests.rs"]
 mod batch_tests;
@@ -203,7 +204,7 @@ impl Config {
             return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
         }
         if !unicast(address) {
-            return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
+            return Err(Error::Rpc(RpcFailure::DhtBootstrapNotPermitted));
         }
         if !bootstrap.contains(&address) {
             if bootstrap.len() >= MAX_BOOTSTRAP {
@@ -255,7 +256,7 @@ impl Config {
             // A public rendezvous and a private bootstrap may be mixed in one list: both only
             // have to be tuples the backend's own request filter would admit.
             if !unicast(*address) {
-                return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
+                return Err(Error::Rpc(RpcFailure::DhtBootstrapNotPermitted));
             }
         }
         for name in &self.bootstrap_names {
@@ -278,7 +279,7 @@ impl Config {
             if let Ok(ip) = host.parse::<Ipv4Addr>()
                 && !unicast(SocketAddrV4::new(ip, port))
             {
-                return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
+                return Err(Error::Rpc(RpcFailure::DhtBootstrapNotPermitted));
             }
         }
         let mut seen = BTreeSet::new();
@@ -2155,7 +2156,8 @@ impl Worker {
                 }
                 match resolved {
                     Ok(bootstrap) => self.bootstrap = bootstrap,
-                    Err(Error::Invalid(code)) => {
+                    Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) => {
+                        let code = error.code();
                         self.telemetry
                             .add(crate::telemetry::Counter::DhtBootstrapFailures, 1);
                         self.publish_at(generation, Vec::new(), Some(code));
@@ -2697,6 +2699,7 @@ impl Worker {
         // exact reason is what makes an announce diagnosable after the fact.
         let error = outcome.err().map(|error| match error {
             Error::Invalid(code) => code,
+            Error::Rpc(failure) => failure.reason(),
             _ => "DISCOVERY_ANNOUNCE_FAILED",
         });
         self.publish_announce(generation, error);
@@ -2861,7 +2864,7 @@ impl Node {
         let state = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         state.authorization.ensure_healthy()?;
         state.members.get(&self.id(), wall, now)?;
         let mut staged = state.members.clone();
@@ -2887,7 +2890,7 @@ impl Node {
                 .map_or(wall, |view| view.wall_at(Some(now)).max(wall));
             for id in std::iter::once(self.id()).chain(ids.iter().copied()) {
                 if view.member(&id, at).is_none() {
-                    return Err(Error::Invalid("NOT_AUTHORIZED"));
+                    return Err(Error::Rpc(RpcFailure::NotAuthorized));
                 }
             }
         }
@@ -3014,7 +3017,7 @@ impl Node {
                     .discovery_gate(at)
                     .is_some_and(|(healthy, dht)| policy_allows(healthy, dht)))
         {
-            return Err(Error::Invalid("DISCOVERY_POLICY_DENIED"));
+            return Err(Error::Rpc(RpcFailure::DiscoveryPolicyDenied));
         }
         Ok((local, config, native))
     }
@@ -3244,7 +3247,7 @@ impl Node {
                 lease
                     .as_ref()
                     .map(|_| ())
-                    .map_err(|_| Error::Invalid("NOT_AUTHORIZED")),
+                    .map_err(|_| Error::Rpc(RpcFailure::NotAuthorized)),
             )
         } else {
             self.discovery_permitted(now)

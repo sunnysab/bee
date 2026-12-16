@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use crate::native_io::UdpPayload;
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 use bee_core::{
@@ -716,7 +717,7 @@ impl Node {
             || !claims.data
             || !self.trust.member(&self.id())?.data
         {
-            return Err(Error::Invalid("PEERING_LOCAL_TICKET_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PeeringLocalTicketDenied));
         }
         let local = (self.trust.network, self.id());
         let state_dir = state_dir.canonicalize()?;
@@ -1056,7 +1057,7 @@ impl Node {
             .ok_or(Error::Invalid("PEERING_NOT_CONFIGURED"))?;
         let local = self.id();
         if !self.trust.member(&local)?.data {
-            return Err(Error::Invalid("PEERING_LOCAL_TICKET_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PeeringLocalTicketDenied));
         }
         #[cfg(target_os = "linux")]
         if let Some(enrollment) = &self.enrollment {
@@ -1065,15 +1066,15 @@ impl Node {
             let ticket = enrollment
                 .members
                 .ticket(&local)
-                .ok_or(Error::Invalid("PEERING_LOCAL_TICKET_DENIED"))?;
+                .ok_or(Error::Rpc(RpcFailure::PeeringLocalTicketDenied))?;
             if !ticket.claims.data || ticket.claims.subject != self.identity.public() {
-                return Err(Error::Invalid("PEERING_LOCAL_TICKET_DENIED"));
+                return Err(Error::Rpc(RpcFailure::PeeringLocalTicketDenied));
             }
             return Ok((ticket, now.saturating_add(remaining)));
         }
         let claims = &own.ticket.claims;
         if now >= own.deadline || !(claims.not_before..claims.expires).contains(&wall) {
-            return Err(Error::Invalid("PEERING_LOCAL_TICKET_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PeeringLocalTicketDenied));
         }
         Ok((&own.ticket, own.deadline))
     }

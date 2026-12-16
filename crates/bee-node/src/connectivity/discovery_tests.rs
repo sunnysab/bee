@@ -1,6 +1,7 @@
 //! Bounded admission of published addresses plus runtime fixtures that prove the worker — not the
 //! test thread — performs the lookup. Every value here is a public dummy; the only secret is a
 //! throwaway record inside a caller-owned private directory.
+use bee_core::RpcFailure;
 use super::{
     DiscoverySecret,
     dht::DhtBackend,
@@ -1256,7 +1257,7 @@ fn a_bootstrap_name_without_a_dialable_shape_is_refused_before_any_worker() -> R
     };
     assert!(matches!(
         nodes[0].enable_discovery(config, runtime.handle()),
-        Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"))
+        Err(Error::Rpc(RpcFailure::DhtBootstrapNotPermitted))
     ));
     // A public literal is an ordinary rendezvous: it is a routing candidate, not a policy
     // violation, and the request filter still bounds every later query.

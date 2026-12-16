@@ -1,4 +1,5 @@
 //! 只轮换同一代、相同权限的签名声明。观察记录仍须由运维显式解除拒绝。
+use bee_core::RpcFailure;
 use super::*;
 use bee_core::{
     management::{MAX_PEERING_OBSERVATIONS_BYTES, PeeringApprovalEntry, State},
@@ -7,7 +8,7 @@ use bee_core::{
 use std::path::{Path, PathBuf};
 
 const WINDOW_SECS: u64 = MEMBER_GRANT_MAX_TTL_SECS + 60;
-const DENIED: Error = Error::Invalid("PEERING_APPROVAL_REQUIRED");
+const DENIED: Error = Error::Rpc(RpcFailure::PeeringApprovalRequired);
 
 #[derive(Default)]
 pub(super) struct Rotation {

@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::{Endpoint, Node, Pending, ReadyTransport};
 use crate::*;
 
@@ -483,7 +484,7 @@ impl Node {
     ) -> Result<ReadyTransport> {
         let route = self.path_runtime.paths.route(path, now / 1000)?;
         if !self.trust.member(&self.id())?.data || !self.trust.member(&route.peer)?.data {
-            return Err(Error::Invalid("DATA_DENIED"));
+            return Err(Error::Rpc(RpcFailure::DataDenied));
         }
         let next = self.trust.member(&route.next)?;
         if route.next != route.peer && !next.relay {

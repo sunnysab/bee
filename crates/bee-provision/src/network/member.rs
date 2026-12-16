@@ -1,4 +1,5 @@
 //! Offline governance and certificate issuance for one member.
+use bee_core::RpcFailure;
 use super::{hex, write_file};
 use crate::device::{protected, remove_and_sync};
 use bee_core::{
@@ -143,7 +144,7 @@ pub struct MemberPackage {
 /// Adds a member and publishes its package.
 pub fn add_member(spec: &MemberAdd<'_>) -> Result<MemberPackage> {
     if spec.public == [0; 32] {
-        return Err(Error::Invalid("BAD_PUBLIC_KEY"));
+        return Err(Error::Rpc(RpcFailure::BadPublicKey));
     }
     if !(1..=3600).contains(&spec.valid_seconds) {
         return Err(Error::Invalid("BAD_PROVISION_ARGUMENTS"));
@@ -154,7 +155,7 @@ pub fn add_member(spec: &MemberAdd<'_>) -> Result<MemberPackage> {
 /// 刷新票据和快照，不改变成员授权。
 pub fn refresh_member(network: &Path, public: [u8; 32], out: &Path) -> Result<MemberPackage> {
     if public == [0; 32] {
-        return Err(Error::Invalid("BAD_PUBLIC_KEY"));
+        return Err(Error::Rpc(RpcFailure::BadPublicKey));
     }
     issue(network, public, out, None)
 }

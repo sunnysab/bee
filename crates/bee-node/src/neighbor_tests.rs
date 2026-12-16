@@ -3,6 +3,7 @@
 //! Missing adjacency and an undersized carrier are two different local faults. Every relevant
 //! Neighbor is resolved first, so an unknown Neighbor can never be reported as an MTU violation,
 //! and the budget comparison happens only on Neighbors that really exist.
+use bee_core::RpcFailure;
 use crate::experiment::{WALL, ipv4, path, pump, session, setup_hop};
 use bee_core::{
     Error, NodeId,
@@ -175,7 +176,7 @@ fn satisfied_budget_never_activates_an_unauthorized_path() {
     let hops = vec![nodes[0].id(), nodes[1].id(), target];
     let result = nodes[0].install(hops, 60, WALL, 0);
     assert!(
-        matches!(result, Err(Error::Invalid("DATA_DENIED"))),
+        matches!(result, Err(Error::Rpc(RpcFailure::DataDenied))),
         "actual: {result:?}"
     );
     assert_eq!(nodes[0].resources().paths, 0);

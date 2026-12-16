@@ -1,4 +1,5 @@
 //! Member-issued Guest metadata and explicitly isolated runtime components.
+use bee_core::RpcFailure;
 pub(super) mod budget;
 pub(super) mod bundle;
 pub(super) mod host;
@@ -70,7 +71,7 @@ impl Plane {
             self.persist_all(self.policy.clone(), guests)?;
         }
         if result == Apply::CapacityDenied {
-            return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::GuestStateUnavailable));
         }
         Ok(result)
     }
@@ -94,11 +95,11 @@ impl Plane {
             let scope = Scope::Resource(resource);
             let issuer = state
                 .permission_expiry(principal, MANAGE_ACL, scope, wall)
-                .ok_or(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))?;
+                .ok_or(Error::Rpc(RpcFailure::ManagementServiceUnauthorized))?;
             let policy = state
                 .guest_policy(&resource)
                 .filter(|policy| policy.enabled)
-                .ok_or(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))?;
+                .ok_or(Error::Rpc(RpcFailure::ManagementServiceUnauthorized))?;
             ceiling = ceiling
                 .min(issuer)
                 .min(wall.saturating_add(u64::from(policy.max_lease_secs)));
@@ -131,7 +132,7 @@ impl Plane {
         let accepted = guests.accept(r.clone(), m, wall, now)?;
         if accepted == Apply::CapacityDenied {
             self.persist_all(self.policy.clone(), guests)?;
-            return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::GuestStateUnavailable));
         }
         let mut policy = self.policy.clone();
         for index in 0..grant.capabilities.len() {
@@ -171,12 +172,12 @@ impl Node {
         let plane = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         if plane.guests.unavailable() {
-            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
         // 读取存储事实时的解码与对象 ID 异常只收敛在这一边界：不伪装成“没有声明”或“未撤销”。
-        let unreadable = |_: Error| Error::Invalid("SERVICE_STATE_UNAVAILABLE");
+        let unreadable = |_: Error| Error::Rpc(RpcFailure::ServiceStateUnavailable);
         let rows = plane.guests.snapshot();
         let mut revoked_grants = std::collections::BTreeMap::new();
         let mut revoked_guests = std::collections::BTreeMap::new();
@@ -252,11 +253,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         let r = p.issue_guest(&self.identity, &e.members, grant, expires, wall, now)?;
         let id = r.id()?;
         p.enqueue(id, &peers, None)?;
@@ -290,11 +291,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         let r = p.make_record(
             &self.identity,
             &e.members,
@@ -317,9 +318,9 @@ impl Node {
         let plane = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         if plane.guests.unavailable() {
-            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
         if revoke.target_kind == 2 {
             return Ok(vec![(MANAGE_ACL, Scope::Network)]);
@@ -345,11 +346,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         p.advance(wall, now)?;
         p.guests
             .capability(id, index, &e.members, &mut p.policy, wall, now)

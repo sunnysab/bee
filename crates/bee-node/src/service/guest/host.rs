@@ -1,4 +1,5 @@
 //! Guest TCP consumer. Call `close` before dropping the host so owned labels retire.
+use bee_core::RpcFailure;
 use super::{budget::Ledger, bundle::refresh as credentials};
 use crate::{Bucket, Node, service::guest_admission::Initial, stream::Framed, tcp::Carrier};
 use bee_core::{
@@ -372,7 +373,7 @@ impl Host {
         let share = active.context.rate_share();
         if !self.rates.contains_key(&key) {
             if self.rates.len() >= ACCOUNTS {
-                return Err(Error::Invalid("GUEST_RATE_TABLE_FULL"));
+                return Err(Error::Rpc(RpcFailure::GuestRateTableFull));
             }
             self.rates.insert(
                 key,
@@ -407,7 +408,7 @@ impl Host {
         now: u64,
     ) -> Result<()> {
         let initial = match node.guest_initial(client.peer, frame, wall, now) {
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => {
+            Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => {
                 client.pending_initial = Some(frame.to_vec());
                 return Ok(());
             }
@@ -466,7 +467,7 @@ impl Host {
         let (billing, versions) = node
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?
             .guests
             .billing_scope(binding.grant)?;
         let same_cap = |a: &Active| {
@@ -635,7 +636,7 @@ impl Host {
         }
         active.update(node, wall, now)?;
         if self.total_flows() + active.flows > FLOWS {
-            return Err(Error::Invalid("GUEST_TOTAL_FLOW_LIMIT"));
+            return Err(Error::Rpc(RpcFailure::GuestTotalFlowLimit));
         }
         while let Some(length) = active
             .link
@@ -658,7 +659,7 @@ impl Host {
             };
             active.update(node, wall, now)?;
             if self.total_flows() + active.flows > FLOWS {
-                return Err(Error::Invalid("GUEST_TOTAL_FLOW_LIMIT"));
+                return Err(Error::Rpc(RpcFailure::GuestTotalFlowLimit));
             }
             self.received.push_back((active.key(), packet));
         }
@@ -848,7 +849,8 @@ impl Host {
         }
         match self.activate(client, node, wall, now) {
             Ok(()) => {}
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY" | "MANAGEMENT_GUEST_ADDRESS_PENDING")) => {
+            Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
+            | Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING")) => {
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -859,7 +861,7 @@ impl Host {
                 return Err(Error::Invalid("GUEST_HANDSHAKE_DEADLINE"));
             }
             if self.total_flows() + active.flows > FLOWS {
-                return Err(Error::Invalid("GUEST_TOTAL_FLOW_LIMIT"));
+                return Err(Error::Rpc(RpcFailure::GuestTotalFlowLimit));
             }
             active.drain(node, &mut client.io, wall, now)?;
         } else if now.saturating_sub(client.accepted) >= DEADLINE {
@@ -901,7 +903,7 @@ impl Host {
             };
             let mut client = self.clients.remove(index);
             match operation(self, &mut client, node, wall, now) {
-                Ok(()) | Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => self.clients.push(client),
+                Ok(()) | Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => self.clients.push(client),
                 Err(_) if client.pull.is_some() => {}
                 Err(error) => {
                     self.failure(&error);
@@ -966,14 +968,14 @@ impl Host {
             }
             active.update(node, wall, now)?;
             if self.total_flows() + active.flows > FLOWS {
-                return Err(Error::Invalid("GUEST_TOTAL_FLOW_LIMIT"));
+                return Err(Error::Rpc(RpcFailure::GuestTotalFlowLimit));
             }
             // No encrypted frame is moved to the socket queue until this sync reservation succeeds.
             self.charge(active, packet.len())?;
             active.drain(node, &mut client.io, wall, now)
         })();
         let result = match result {
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => {
+            Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => {
                 self.clients.insert(index, client);
                 self.pause_pending(node);
                 Ok(())
@@ -1156,7 +1158,7 @@ mod tests {
             "clients must be available for revalidation after commit"
         );
         host.poll_clients(node, 1002, 2000, |_, _, _, _, _| {
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
+            Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
         })
         .unwrap();
         assert_eq!(

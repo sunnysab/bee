@@ -5,6 +5,7 @@
 //! does not admit, so a poisoned node table cannot turn this node into a prober of loopback or
 //! private UDP services. Keys are handed in by the caller and are never logged; no peer, path or
 //! scheduling state is kept here.
+use bee_core::RpcFailure;
 use crate::native::dht::IoStatus;
 pub(super) use bee_core::native::public_dht_target as public_target;
 use bee_core::{
@@ -126,7 +127,7 @@ impl DhtBackend {
             return Err(Error::Invalid("DHT_LOCAL_ADDRESS_NOT_PERMITTED"));
         }
         if bootstrap.iter().any(|address| !unicast(*address)) {
-            return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
+            return Err(Error::Rpc(RpcFailure::DhtBootstrapNotPermitted));
         }
         // Naming a non-public bootstrap is the operator's explicit opt-in for a private testnet;
         // it also decides which target rule every request of this backend has to pass.
@@ -219,7 +220,7 @@ impl DhtBackend {
         let isolated = permit.core().isolated_dht_role();
         for target in bootstrap {
             if !isolated && !public_target(*target) {
-                return Err(Error::Invalid("DHT_BOOTSTRAP_NOT_PERMITTED"));
+                return Err(Error::Rpc(RpcFailure::DhtBootstrapNotPermitted));
             }
             permit.core().check_dht_endpoint(*target)?;
         }

@@ -6,6 +6,7 @@
 //! 纯解析与判定不依赖平台，因此在宿主测试轮次也会编译并执行；真正建节点与线程的部分留在
 //! [`super`]，只在 Android 目标上存在。
 
+use bee_core::RpcFailure;
 use bee_core::{Error, Result};
 #[cfg(any(
     target_os = "android",
@@ -94,7 +95,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Config> {
         .collect::<Result<Vec<_>>>()?;
     let root = hex32(&config.management.root)?;
     if !roots.contains(&root) {
-        return Err(Error::Invalid("UNKNOWN_AUTHORITY"));
+        return Err(Error::Rpc(RpcFailure::UnknownAuthority));
     }
     bee_core::membership::Members::new(bee_core::identity::network_id(&root), roots)?;
     realm(&config.management.realm)?;

@@ -1,4 +1,5 @@
 //! Signed Guest-only CONTROL over a bounded reliable carrier, never member admission.
+use crate::RpcFailure;
 use crate::{
     Error, NetworkId, NodeId, PathId, Result,
     control::{Envelope, FUTURE_ISSUE_SKEW_SECS},
@@ -181,13 +182,13 @@ pub fn decode_if(
         return Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"));
     }
     let key =
-        VerifyingKey::from_bytes(&expected_public).map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
+        VerifyingKey::from_bytes(&expected_public).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
     before_verify()?;
     key.verify_strict(
         &parsed.signature_input(),
         &Signature::from_bytes(parsed.signature),
     )
-    .map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
+    .map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
     let (payload, admission) =
         if parsed.header.message_type == 1 && parsed.payload.get(16) == Some(&1) {
             let (payload, admission) =

@@ -1,5 +1,6 @@
 //! Managed Guest policy: the governance ceiling only narrows the service Guest facts.
 
+use crate::RpcFailure;
 use super::*;
 use crate::management::{
     self, Action, AddMember, Effect as AclEffect, GrantCapability, MANAGE_ACL, Op, OpId,
@@ -251,12 +252,12 @@ fn a_full_member_without_root_scope_cannot_issue_or_use_guest() {
     empty.apply(&mut lab.state);
     assert!(matches!(
         capability(&mut lab, 0),
-        Err(Error::Invalid("GUEST_MANAGEMENT_ISSUER_NOT_PERMITTED"))
+        Err(Error::Rpc(RpcFailure::GuestManagementIssuerNotPermitted))
     ));
     empty.ready.store(false, Ordering::Release);
     assert!(matches!(
         capability(&mut lab, 0),
-        Err(Error::Invalid("GUEST_MANAGEMENT_UNAVAILABLE"))
+        Err(Error::Rpc(RpcFailure::GuestManagementUnavailable))
     ));
 }
 
@@ -278,7 +279,7 @@ fn a_resource_scope_cannot_cover_another_service() {
     assert!(capability(&mut lab, 0).is_ok());
     assert!(matches!(
         capability(&mut lab, 1),
-        Err(Error::Invalid("GUEST_MANAGEMENT_ISSUER_NOT_PERMITTED"))
+        Err(Error::Rpc(RpcFailure::GuestManagementIssuerNotPermitted))
     ));
 }
 
@@ -322,7 +323,7 @@ fn ready_version_change_and_root_disable_invalidate_an_old_opaque_context() {
     ceiling.ready.store(false, Ordering::Release);
     assert!(matches!(
         ctx.allocation_lease(WALL, 0),
-        Err(Error::Invalid("GUEST_MANAGEMENT_UNAVAILABLE"))
+        Err(Error::Rpc(RpcFailure::GuestManagementUnavailable))
     ));
     ceiling.ready.store(true, Ordering::Release);
     ctx.allocation_lease(WALL, 0).unwrap();
@@ -352,7 +353,7 @@ fn a_disabled_root_state_withdraws_the_ceiling() {
     ceiling.apply(&mut lab.state);
     assert!(matches!(
         capability(&mut lab, 0),
-        Err(Error::Invalid("GUEST_MANAGEMENT_UNAVAILABLE"))
+        Err(Error::Rpc(RpcFailure::GuestManagementUnavailable))
     ));
 }
 
@@ -371,7 +372,7 @@ fn a_revoked_delegation_or_explicit_guest_deny_withdraws_the_capability() {
     ceiling.publish(&governance, &mut lab.state);
     assert!(matches!(
         capability(&mut lab, 0),
-        Err(Error::Invalid("GUEST_MANAGEMENT_ACL_DENY"))
+        Err(Error::Rpc(RpcFailure::GuestManagementAclDeny))
     ));
 
     // Revoking the delegation itself withdraws the same capability.
@@ -397,7 +398,7 @@ fn a_revoked_delegation_or_explicit_guest_deny_withdraws_the_capability() {
     ceiling.publish(&governance, &mut lab.state);
     assert!(matches!(
         capability(&mut lab, 0),
-        Err(Error::Invalid("GUEST_MANAGEMENT_ISSUER_NOT_PERMITTED"))
+        Err(Error::Rpc(RpcFailure::GuestManagementIssuerNotPermitted))
     ));
     assert!(capability(&mut lab, 1).is_ok());
 }
@@ -482,7 +483,7 @@ fn guest_lease_expiry_and_delegation_expiry_never_exceed_their_bounds() {
     authorize(&mut lab, &mut governance, PERMANENT, 60);
     assert!(matches!(
         capability(&mut lab, 0),
-        Err(Error::Invalid("GUEST_MANAGEMENT_LEASE_EXCEEDED"))
+        Err(Error::Rpc(RpcFailure::GuestManagementLeaseExceeded))
     ));
 
     // A delegation that ends before the Grant record withdraws it, and its expiry is final.
@@ -491,12 +492,12 @@ fn guest_lease_expiry_and_delegation_expiry_never_exceed_their_bounds() {
     authorize(&mut lab, &mut governance, WALL + 60, LONG_LEASE);
     assert!(matches!(
         capability(&mut lab, 0),
-        Err(Error::Invalid("GUEST_MANAGEMENT_LEASE_EXCEEDED"))
+        Err(Error::Rpc(RpcFailure::GuestManagementLeaseExceeded))
     ));
     lab.state.tick(WALL + 61, 61_000);
     assert!(matches!(
         capability(&mut lab, 0),
-        Err(Error::Invalid("GUEST_MANAGEMENT_ISSUER_NOT_PERMITTED"))
+        Err(Error::Rpc(RpcFailure::GuestManagementIssuerNotPermitted))
     ));
 
     // A disabled GuestPolicy can never be bypassed by the service Grant alone.
@@ -515,6 +516,6 @@ fn guest_lease_expiry_and_delegation_expiry_never_exceed_their_bounds() {
     Ceiling::bind(&governance.state).apply(&mut lab.state);
     assert!(matches!(
         capability(&mut lab, 0),
-        Err(Error::Invalid("GUEST_MANAGEMENT_POLICY_DISABLED"))
+        Err(Error::Rpc(RpcFailure::GuestManagementPolicyDisabled))
     ));
 }

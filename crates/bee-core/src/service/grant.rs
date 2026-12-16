@@ -425,7 +425,7 @@ mod tests {
 
     fn assert_invalid<T: std::fmt::Debug>(result: Result<T>, code: &str) {
         assert!(
-            matches!(&result, Err(Error::Invalid(msg)) if *msg == code),
+            matches!(&result, Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) && error.code() == code),
             "{code}: {result:?}"
         );
     }

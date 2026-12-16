@@ -5,6 +5,7 @@
 //! result; a busy worker rejects new candidates instead of queueing them. No Tokio runtime
 //! is created here: the request side is a `std` sync channel, the reply side a bounded
 //! Tokio channel the worker fills with `blocking_send`.
+use bee_core::RpcFailure;
 use super::store::{Row, Store};
 use crate::journal::Journal;
 use bee_core::{Error, Result};
@@ -174,28 +175,28 @@ impl Persistence {
     fn enqueue(&mut self, request: Request) -> Result<()> {
         self.ensure_healthy()?;
         let Some(sender) = self.requests.as_ref() else {
-            return Err(Error::Invalid("SERVICE_COMMIT_STOPPED"));
+            return Err(Error::Rpc(RpcFailure::ServiceCommitStopped));
         };
         match sender.try_send(request) {
             Ok(()) => {
                 self.busy = true;
                 Ok(())
             }
-            Err(TrySendError::Full(_)) => Err(Error::Invalid("SERVICE_COMMIT_BUSY")),
-            Err(TrySendError::Disconnected(_)) => Err(Error::Invalid("SERVICE_COMMIT_STOPPED")),
+            Err(TrySendError::Full(_)) => Err(Error::Rpc(RpcFailure::ServiceCommitBusy)),
+            Err(TrySendError::Disconnected(_)) => Err(Error::Rpc(RpcFailure::ServiceCommitStopped)),
         }
     }
 
     /// A busy worker hides the mirror too: an old generation must not authorize anything.
     pub(super) fn ensure_healthy(&self) -> Result<()> {
         if self.busy {
-            return Err(Error::Invalid("SERVICE_COMMIT_BUSY"));
+            return Err(Error::Rpc(RpcFailure::ServiceCommitBusy));
         }
         if self.poisoned {
-            return Err(Error::Invalid("SERVICE_STATE_POISONED"));
+            return Err(Error::Rpc(RpcFailure::ServiceStatePoisoned));
         }
         if !self.healthy.load(Ordering::Acquire) {
-            return Err(Error::Invalid("SERVICE_COMMIT_STOPPED"));
+            return Err(Error::Rpc(RpcFailure::ServiceCommitStopped));
         }
         Ok(())
     }
@@ -226,7 +227,7 @@ impl Persistence {
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(None),
             Err(_) => {
                 self.busy = false;
-                return Err(Error::Invalid("SERVICE_COMMIT_STOPPED"));
+                return Err(Error::Rpc(RpcFailure::ServiceCommitStopped));
             }
         };
         self.busy = false;
@@ -272,12 +273,12 @@ impl Persistence {
         let (reply, result) = mpsc::sync_channel(1);
         self.requests
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_COMMIT_STOPPED"))?
+            .ok_or(Error::Rpc(RpcFailure::ServiceCommitStopped))?
             .try_send(Request::FailWrites(path.to_path_buf(), reply))
-            .map_err(|_| Error::Invalid("SERVICE_COMMIT_STOPPED"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::ServiceCommitStopped))?;
         result
             .recv_timeout(std::time::Duration::from_secs(2))
-            .map_err(|_| Error::Invalid("SERVICE_COMMIT_STOPPED"))?
+            .map_err(|_| Error::Rpc(RpcFailure::ServiceCommitStopped))?
     }
 
     /// Drains the single in-flight reply so the bounded reply channel can never pin the
@@ -297,7 +298,7 @@ impl Persistence {
                 .map_err(|_| Error::Invalid("SERVICE_COMMIT_WORKER_PANIC"))?;
         }
         if self.poisoned {
-            return Err(Error::Invalid("SERVICE_STATE_POISONED"));
+            return Err(Error::Rpc(RpcFailure::ServiceStatePoisoned));
         }
         Ok(())
     }
@@ -440,27 +441,27 @@ mod tests {
         assert!(persistence.busy());
         assert!(matches!(
             persistence.rows(),
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
+            Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
         ));
         assert!(matches!(
             persistence.unavailable(),
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
+            Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
         ));
         assert!(matches!(
             persistence.ensure_healthy(),
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
+            Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
         ));
         assert!(matches!(
             persistence.generation(),
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
+            Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
         ));
         assert!(matches!(
             persistence.submit(vec![fact.clone()], false),
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
+            Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
         ));
         assert!(matches!(
             persistence.reserve(8),
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
+            Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
         ));
         persistence.gate.release();
         assert!(matches!(
@@ -519,19 +520,19 @@ mod tests {
         assert!(!persistence.busy());
         assert!(matches!(
             persistence.ensure_healthy(),
-            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+            Err(Error::Rpc(RpcFailure::ServiceStatePoisoned))
         ));
         assert!(matches!(
             persistence.rows(),
-            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+            Err(Error::Rpc(RpcFailure::ServiceStatePoisoned))
         ));
         assert!(matches!(
             persistence.generation(),
-            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+            Err(Error::Rpc(RpcFailure::ServiceStatePoisoned))
         ));
         assert!(matches!(
             persistence.submit(vec![fact.clone()], false),
-            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+            Err(Error::Rpc(RpcFailure::ServiceStatePoisoned))
         ));
         // A poisoned worker still closes the files and only then reports the failure.
         assert!(persistence.shutdown().await.is_err());

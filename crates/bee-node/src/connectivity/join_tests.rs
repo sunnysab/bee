@@ -6,6 +6,7 @@
 //! inside `Node::poll`. The DHT only ever supplies an address: `Trust` keeps every identity
 //! decision, and no address observation writes `configured`, creates a member or grants a Hop key,
 //! Session, Path or business permission. All fixture values are public dummies.
+use bee_core::RpcFailure;
 use super::{
     DiscoverySecret,
     dht::DhtBackend,
@@ -173,7 +174,7 @@ fn a_protected_key_and_a_private_dht_seed_exactly_one_authenticated_data_path() 
     let stranger = Identity::generate()?;
     assert!(matches!(
         nodes[0].begin_discovered_neighbor(stranger.id(), SocketAddr::from(mesh), WALL, 0),
-        Err(Error::Invalid("NOT_AUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     assert_eq!(
         nodes[0].trust.members.len(),

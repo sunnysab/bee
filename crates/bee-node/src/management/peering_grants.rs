@@ -1,4 +1,5 @@
 //! 本网签发与申请共用已认证的管理直邻。签发占用与治理、IPAM 候选提交由 Plane 串行处理。
+use bee_core::RpcFailure;
 use super::{Message, Plane, sync::PeeringGrantRequest};
 use crate::Node;
 use bee_core::{
@@ -44,7 +45,7 @@ impl LocalGrantDelegation {
             || d.publisher_root != state.root()
             || !d.credential_issuers.contains(&issuer)
         {
-            return Err(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"));
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
         }
         d.verify_for_network(state.network(), d.recipient, wall)?;
         let observations = PeeringObservationStore::decode(&crate::fs::read_protected(
@@ -63,7 +64,7 @@ impl LocalGrantDelegation {
                 .peering_approval(&key.digest()?)
                 .is_none_or(|entry| entry.approval.limits != digest)
         {
-            return Err(Error::Invalid("PEERING_APPROVAL_REQUIRED"));
+            return Err(Error::Rpc(RpcFailure::PeeringApprovalRequired));
         }
         Ok(observations)
     }
@@ -78,7 +79,7 @@ impl LocalGrantDelegation {
     ) -> Result<Option<[u8; 32]>> {
         let approval = state
             .peering_approval(&self.key().digest()?)
-            .ok_or(Error::Invalid("PEERING_APPROVAL_REQUIRED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringApprovalRequired))?;
         if approval.approval.version == self.declaration.version {
             return Ok(None);
         }
@@ -106,7 +107,7 @@ impl LocalGrantDelegation {
         };
         let entries = ipam
             .validated_member_entries_at(state, wall)
-            .ok_or(Error::Invalid("PEERING_BAD_VIEW"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringBadView))?;
         let entry = entries
             .into_iter()
             .find(|entry| {
@@ -193,21 +194,21 @@ impl Plane {
             || self.materialization_failed
             || self.has_pending_member_claims()
         {
-            return Err(Error::Invalid("PEERING_BAD_VIEW"));
+            return Err(Error::Rpc(RpcFailure::PeeringBadView));
         }
         let view = node.grant_view(wall, now)?;
         let state = view.state.as_ref();
         let service = self
             .grants
             .as_mut()
-            .ok_or(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringIssuerUnavailable))?;
         if !service.requests.take(1, now) {
-            return Err(Error::Invalid("PEERING_ISSUER_RATE_LIMITED"));
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerRateLimited));
         }
         let (signer, delegations) = service
             .signing
             .as_ref()
-            .ok_or(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringIssuerUnavailable))?;
         // 本地凭据仅代表认证主体自身，不能借另一个网关 ID 绕过撤销。
         if request.gateway != peer {
             return Err(Error::Invalid("PEERING_GATEWAY_DENIED"));
@@ -219,7 +220,7 @@ impl Plane {
                     && item.declaration.direction == request.purpose
                     && item.audience == request.audience
             })
-            .ok_or(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
         let d = &delegation.declaration;
         if peering_content_digest(&d.encode()?) != request.declaration {
             return Err(Error::Invalid("PEERING_DECLARATION_MISMATCH"));
@@ -229,7 +230,7 @@ impl Plane {
         let enrollment = node
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         let ticket = enrollment
             .members
             .ticket(&peer)
@@ -239,7 +240,7 @@ impl Plane {
         }
         let member = state
             .member(&peer, wall)
-            .ok_or(Error::Invalid("PEERING_MEMBER_INACTIVE"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
         let address = delegation.address(&self.addresses, state, peer, wall)?;
         let ttl =
             MEMBER_GRANT_MAX_TTL_SECS.min(enrollment.members.remaining(&peer, wall, now)? / 1000);
@@ -289,7 +290,7 @@ impl Plane {
         now: u64,
     ) -> Result<()> {
         if self.outgoing.len() >= super::QUEUE {
-            return Err(Error::Invalid("MANAGEMENT_QUEUE_FULL"));
+            return Err(Error::Rpc(RpcFailure::ManagementQueueFull));
         }
         let grant = self.issue_member_grant(node, peer, &request, wall, now)?;
         let packet = self.packet(Message::PeeringGrantResponse {
@@ -326,7 +327,7 @@ impl Node {
             .as_ref()
             .expect("authorized view");
         if now < view.now || wall < view.wall_at(Some(now)) {
-            return Err(Error::Invalid("PEERING_CLOCK_ROLLBACK"));
+            return Err(Error::Rpc(RpcFailure::PeeringClockRollback));
         }
         Ok(view)
     }
@@ -341,7 +342,7 @@ impl Node {
     ) -> Result<()> {
         let state = self.authorized_config()?;
         if !self.config_root_local() || delegations.is_empty() || delegations.len() > 32 {
-            return Err(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerUnavailable));
         }
         for (i, item) in delegations.iter().enumerate() {
             item.check(state, signer.public(), wall)?;
@@ -359,7 +360,7 @@ impl Node {
             let config = &self
                 .enrollment
                 .as_ref()
-                .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+                .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?
                 .management_config;
             plane.grants = PeeringGrantService::open(&config.state_file, self.trust.network, true)?;
         }
@@ -410,7 +411,7 @@ impl Node {
                             || !items.iter().any(|item| item.key() == delegation.key())
                     }))
         {
-            return Err(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerUnavailable));
         }
         delegation.check(self.authorized_config()?, grant.issuer, wall)?;
         let expected = self.local_expectation(&delegation, grant.issuer)?;
@@ -539,12 +540,12 @@ impl Node {
         let members = &self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?
             .members;
         let ticket = members.get(&local, wall, now)?;
         let member = state
             .member(&local, wall)
-            .ok_or(Error::Invalid("PEERING_MEMBER_INACTIVE"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
         let address = delegation.address(&view.addresses, state, local, wall)?;
         if !ticket.relay
             || !member.data

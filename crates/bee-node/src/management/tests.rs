@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::*;
 #[cfg(feature = "connectivity-mapping")]
 mod connectivity;
@@ -1555,7 +1556,7 @@ fn managed_service_coexistence_never_restores_all_member_administration() {
                 WALL,
                 0
             )),
-            Err(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))
+            Err(Error::Rpc(RpcFailure::ManagementServiceUnauthorized))
         ));
     }
 }

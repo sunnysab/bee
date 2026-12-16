@@ -1,5 +1,6 @@
 //! Same-socket STUN behaviour: real loopback UDP framing plus simulated clocks. These tests do
 //! not claim a NAT or public-internet result.
+use bee_core::RpcFailure;
 use super::*;
 use bee_wire::stun as wire_stun;
 use std::{thread, time::Duration};
@@ -464,7 +465,7 @@ fn pending_observations_resource_and_request_rate_are_hard_caps() {
     assert_eq!(node.resources().stun_pending, 7);
     assert!(matches!(
         node.begin_stun(0, sinks[8].0, 0),
-        Err(Error::Invalid("STUN_RATE_LIMITED"))
+        Err(Error::Rpc(RpcFailure::StunRateLimited))
     ));
     node.begin_stun(0, sinks[8].0, 1_000).unwrap();
     assert_eq!(node.resources().stun_pending, 8);

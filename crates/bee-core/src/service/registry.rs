@@ -16,6 +16,7 @@
 //! list is not a health verdict and grants no business permission; the caller must
 //! still check Policy/Path and the live connection. `decode_body` validates bytes only,
 //! never membership, ownership or authority.
+use crate::RpcFailure;
 use super::{Kind, Record, array, non_zero};
 use crate::identity::node_id;
 use crate::membership::{Members, Ticket};
@@ -544,15 +545,15 @@ impl Registry {
         record.check_time(wall)?;
         let member = members
             .get(&node_id(&record.origin), wall, now)
-            .map_err(|_| Error::Invalid("REGISTRY_ISSUER_NOT_CURRENT"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::RegistryIssuerNotCurrent))?;
         if member.network != network
             || member.subject != record.origin
             || member.revision != record.claims.issuer_revision
         {
-            return Err(Error::Invalid("REGISTRY_ISSUER_NOT_CURRENT"));
+            return Err(Error::Rpc(RpcFailure::RegistryIssuerNotCurrent));
         }
         if require_data && !member.data {
-            return Err(Error::Invalid("PUBLISHER_NOT_DATA"));
+            return Err(Error::Rpc(RpcFailure::PublisherNotData));
         }
         let ticket = members
             .ticket(&node_id(&record.origin))
@@ -658,7 +659,7 @@ impl Registry {
             (definition.id, delegated)
         };
         if !delegated {
-            return Err(Error::Invalid("INSTANCE_NOT_DELEGATED"));
+            return Err(Error::Rpc(RpcFailure::InstanceNotDelegated));
         }
         let id = record.id()?;
         if self.is_revoked(5, &id) || self.is_revoked(6, &definition_id) {
@@ -695,7 +696,7 @@ impl Registry {
         let key = (revocation.target_kind, revocation.target);
         match self.revocation_authorized(key, &record.origin) {
             None => return Err(Error::Invalid("UNKNOWN_TARGET")),
-            Some(false) => return Err(Error::Invalid("UNAUTHORIZED_REVOCATION")),
+            Some(false) => return Err(Error::Rpc(RpcFailure::UnauthorizedRevocation)),
             Some(true) => {}
         }
         if self.is_revoked(key.0, &key.1) {
@@ -1188,7 +1189,7 @@ impl Registry {
                     }
                     registry.revoked.insert(key, fact);
                 }
-                Some(false) => return Err(Error::Invalid("UNAUTHORIZED_REVOCATION")),
+                Some(false) => return Err(Error::Rpc(RpcFailure::UnauthorizedRevocation)),
                 Some(true) => {
                     anchored.insert(key, fact);
                 }

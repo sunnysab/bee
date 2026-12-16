@@ -1,4 +1,5 @@
 //! Distributed signed service discovery; TCP health and connection ACLs remain separate.
+use bee_core::RpcFailure;
 use super::*;
 use bee_core::service::{
     grant::Revocation,
@@ -136,9 +137,9 @@ impl Node {
         let plane = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         if plane.store.unavailable()? {
-            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
         Ok(())
     }
@@ -148,9 +149,9 @@ impl Node {
         let plane = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         if plane.store.unavailable()? {
-            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
         for row in plane.store.rows()? {
             if row.record.id()? == object_id {
@@ -170,13 +171,13 @@ impl Node {
         let enrollment = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let plane = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         if plane.store.unavailable()? || plane.registry.unavailable() {
-            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
         let services = plane
             .registry
@@ -206,18 +207,18 @@ impl Node {
     ) -> Result<bool> {
         // 与写入路径共用同一健康判断：写入 worker 毒化后不再回答已发布事实。
         self.service_store_healthy()
-            .map_err(|_| Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::ServiceStateUnavailable))?;
         let plane = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceStateUnavailable))?;
         if plane.registry.unavailable() {
-            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
         let mut matched = Vec::new();
         for fact in plane.registry.snapshot().definitions {
             let definition = Definition::decode_body(&fact.record.body)
-                .map_err(|_| Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+                .map_err(|_| Error::Rpc(RpcFailure::ServiceStateUnavailable))?;
             if definition.service == service {
                 matched.push(fact);
             }
@@ -231,7 +232,7 @@ impl Node {
         let id = fact
             .record
             .id()
-            .map_err(|_| Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::ServiceStateUnavailable))?;
         Ok(!plane.registry.is_revoked(6, &id))
     }
 
@@ -243,9 +244,9 @@ impl Node {
         let plane = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         if plane.store.unavailable()? || plane.registry.unavailable() {
-            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
         let resources = plane.revoked_resources(revoke);
         let Some((resource, mask)) = resources.first().copied() else {
@@ -282,11 +283,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         let r = p.publish_registry(
             &self.identity,
             &e.members,
@@ -322,11 +323,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         if !p
             .local_instances
             .contains_key(&(instance.service, instance.id))
@@ -378,11 +379,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         let r = p.publish_registry(
             &self.identity,
             &e.members,
@@ -411,7 +412,7 @@ impl Node {
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         p.store.ensure_healthy()?;
         p.local_instances.remove(&(service, instance));
         Ok(())
@@ -427,11 +428,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         p.advance(wall, now)?;
         Ok(p.registry.candidates(&service, &e.members, wall, now))
     }

@@ -2706,7 +2706,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 return Err(Error::Invalid("NATIVE_CHAIN_TICKET_NOT_WITHDRAWN"));
             }
             let code = match node.admit_member_ticket(old_ticket, wall, now) {
-                Err(Error::Invalid(code @ "STALE_REVISION")) => code,
+                Err(error) if error.code() == "STALE_REVISION" => "STALE_REVISION",
                 Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_TICKET_STALE_CODE")),
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_TICKET_STALE_ACCEPTED")),
             };
@@ -2897,7 +2897,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             )?;
             let head_before = node.management_state().map_or(0, |state| state.head().0);
             let code = match node.submit_config(replay, wall, 0) {
-                Err(Error::Invalid(code)) => code,
+                Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) => error.code(),
                 Err(_) => "OTHER",
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_REPLAY_ACCEPTED")),
             };
@@ -3609,7 +3609,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     wall,
                     now,
                 ) {
-                    Err(Error::Invalid(code @ "NOT_AUTHORIZED")) => code,
+                    Err(error) if error.code() == "NOT_AUTHORIZED" => "NOT_AUTHORIZED",
                     Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_STRANGER_CODE")),
                     Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_STRANGER_ACCEPTED")),
                 },

@@ -21,6 +21,7 @@
 //! use bee_core::service::channel::VerifiedGuestContext;
 //! fn escape(ctx: VerifiedGuestContext) { let _ = ctx.into_trust(); }
 //! ```
+use crate::RpcFailure;
 use super::{
     Record,
     grant::{Capability, guest_id},
@@ -275,7 +276,7 @@ impl<'a> GuestVerifier<'a> {
         self.bound_record(&record, wall, now_ms, &mut deadline, &mut expires)?;
         let member = self.members.get(&cap.member, wall, now_ms)?;
         if member.network != network || !member.data {
-            return Err(Error::Invalid("GUEST_CAP_MEMBER_NOT_DATA"));
+            return Err(Error::Rpc(RpcFailure::GuestCapMemberNotData));
         }
         deadline = deadline.min(
             self.members

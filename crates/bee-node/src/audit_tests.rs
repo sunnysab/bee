@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::*;
 use crate::experiment::{WALL, pump, session, setup_hop};
 
@@ -629,7 +630,7 @@ fn service_codec_registration_does_not_enable_service_admission_or_transit() {
             .unwrap();
         assert!(matches!(
             nodes[1].datagram(source, &mut frame, WALL, 0, true),
-            Err(Error::Invalid("SERVICE_NOT_ENABLED"))
+            Err(Error::Rpc(RpcFailure::ServiceNotEnabled))
         ));
         assert_eq!(snapshot(&nodes[1]), before);
         assert_eq!(nodes[1].path_runtime.routes, routes);

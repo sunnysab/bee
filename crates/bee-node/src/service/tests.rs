@@ -1,4 +1,5 @@
 //! Opt-in Node integration checks. These are real loopback CONTROL/Noise, not physical evidence.
+use bee_core::RpcFailure;
 use super::*;
 use crate::autonomy::tests::Lab;
 use bee_core::service::policy::Effect;
@@ -195,7 +196,7 @@ fn paused_service_commit_never_blocks_packet_poll_or_publishes_permission() {
     assert!(node.service_pending());
     assert!(matches!(
         member_policy(node, WALL + 2, 2000),
-        Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
+        Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
     ));
     let address = node.addresses().unwrap()[0];
     let sender = std::net::UdpSocket::bind(if address.is_ipv6() {
@@ -273,7 +274,7 @@ fn expiry_lookahead_keeps_steady_ticks_cheap_without_delaying_durable_expiry() {
         .unwrap()
         .store
         .release_for_test();
-    assert!(matches!(result, Err(Error::Invalid("SERVICE_COMMIT_BUSY"))));
+    assert!(matches!(result, Err(Error::Rpc(RpcFailure::ServiceCommitBusy))));
     crate::runtime::handle()
         .block_on(node.flush_service())
         .unwrap();
@@ -330,7 +331,7 @@ fn records_received_during_commit_are_bounded_and_revalidated_before_publication
     assert!(node.service_plane.as_ref().unwrap().queue.is_empty());
     assert!(matches!(
         member_policy(node, WALL + 2, 2000),
-        Err(Error::Invalid("SERVICE_COMMIT_BUSY"))
+        Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
     ));
     node.service_plane
         .as_ref()
@@ -439,7 +440,7 @@ fn guest_signed_identical_policy_is_rejected_without_admission_or_saved_rows() {
     let member_count = lab.nodes[1].trust.members.len();
     assert!(matches!(
         lab.nodes[1].receive_service_record(ingress, &raw, None, WALL + 2, 2000),
-        Err(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::ManagementServiceUnauthorized))
     ));
     assert_eq!(
         lab.nodes[1].service_resources().unwrap().policy_events,
@@ -594,7 +595,7 @@ fn saturated_policy_persists_a_signed_negative_without_falling_back_to_group_all
 
     assert!(matches!(
         node.receive_service_record(node.id(), &revoke.encode().unwrap(), None, wall, now),
-        Err(Error::Invalid("POLICY_UNAVAILABLE"))
+        Err(Error::Rpc(RpcFailure::PolicyUnavailable))
     ));
     rt.block_on(node.flush_service()).unwrap();
     assert_eq!(
@@ -637,7 +638,7 @@ fn saturated_policy_persists_a_signed_negative_without_falling_back_to_group_all
     );
     assert!(matches!(
         node.receive_service_record(node.id(), &allow.encode().unwrap(), None, wall, now),
-        Err(Error::Invalid("POLICY_UNAVAILABLE"))
+        Err(Error::Rpc(RpcFailure::PolicyUnavailable))
     ));
     rt.block_on(node.flush_service()).unwrap();
     assert_eq!(
@@ -1176,7 +1177,7 @@ fn global_unavailable_closes_frontier_queries_and_is_reported_even_without_polic
     assert!(lab.nodes[0].service_resources().unwrap().unavailable);
     assert!(matches!(
         lab.nodes[0].policy_frontier(key(), WALL + 2, 2000),
-        Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"))
+        Err(Error::Rpc(RpcFailure::ServiceStateUnavailable))
     ));
     assert!(member_policy(&mut lab.nodes[0], WALL + 2, 2000).is_err());
 }
@@ -2510,7 +2511,7 @@ fn data_member_outside_the_grant_cannot_be_guest_endpoint() {
     let labels = node.path_runtime.paths.labels.occupied();
     assert!(matches!(
         node.guest_context(grant, 0, None, WALL + 3, 3500),
-        Err(Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT"))
+        Err(Error::Rpc(RpcFailure::GuestWrongMemberEndpoint))
     ));
     assert_eq!(node.session_count(), sessions);
     assert_eq!(node.path_runtime.paths.labels.occupied(), labels);

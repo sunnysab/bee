@@ -1,4 +1,5 @@
 //! Signed public-object flooding over real direct Neighbors; never a Label installer.
+use bee_core::RpcFailure;
 mod punch;
 mod reflection;
 pub use punch::{PunchCandidateStatus, PunchStatus};
@@ -181,10 +182,10 @@ impl State {
         let id = bee_core::identity::node_id(&ticket.claims.subject);
         if let Some(prior) = self.tickets.get(&id) {
             if prior.claims.revision > ticket.claims.revision {
-                return Err(Error::Invalid("STALE_REVISION"));
+                return Err(Error::Rpc(RpcFailure::StaleRevision));
             }
             if prior.claims.revision == ticket.claims.revision && prior != ticket {
-                return Err(Error::Invalid("REVISION_CONFLICT"));
+                return Err(Error::Rpc(RpcFailure::RevisionConflict));
             }
         }
         Ok(())
@@ -520,7 +521,7 @@ impl Node {
         let e = self
             .enrollment
             .as_mut()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         let expires = e
             .members
             .get(&peer, wall, now)?
@@ -575,7 +576,7 @@ impl Node {
         let state = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         let mut members = state.members.clone();
         let own = self.addresses()?;
         let old: BTreeSet<NodeId> = state
@@ -632,13 +633,13 @@ impl Node {
                 // The same peer may keep its Neighbor only for an identical declaration; a
                 // changed ticket or endpoint would need a teardown followed by a fresh add.
                 if !self.bootstrap_pin_unchanged(state, id, ticket, addresses) {
-                    return Err(Error::Invalid("RESTART_REQUIRED"));
+                    return Err(Error::Rpc(RpcFailure::RestartRequired));
                 }
             } else {
                 // `add_bootstrap` refuses an existing Neighbor after admission; refuse while the
                 // rejection is still free of persistent or transport state.
                 if self.transports.neighbors.contains_key(&id) {
-                    return Err(Error::Invalid("RESTART_REQUIRED"));
+                    return Err(Error::Rpc(RpcFailure::RestartRequired));
                 }
                 additions += 1;
             }
@@ -650,12 +651,12 @@ impl Node {
                         .iter()
                         .any(|address| neighbor.endpoints.contains(address))
                 {
-                    return Err(Error::Invalid("RESTART_REQUIRED"));
+                    return Err(Error::Rpc(RpcFailure::RestartRequired));
                 }
             }
         }
         if self.transports.neighbors.len().saturating_add(additions) > self.limits.neighbors {
-            return Err(Error::Invalid("RESTART_REQUIRED"));
+            return Err(Error::Rpc(RpcFailure::RestartRequired));
         }
         Ok(())
     }
@@ -810,17 +811,17 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         ticket.verify(self.trust.network, &e.roots, wall)?;
         e.authorization.check_ticket(&ticket)?;
         e.autonomy.check_ticket(&ticket)?;
         let id = bee_core::identity::node_id(&ticket.claims.subject);
         if let Some(prior) = e.members.ticket(&id) {
             if prior.claims.revision > ticket.claims.revision {
-                return Err(Error::Invalid("STALE_REVISION"));
+                return Err(Error::Rpc(RpcFailure::StaleRevision));
             }
             if prior.claims.revision == ticket.claims.revision && prior != &ticket {
-                return Err(Error::Invalid("REVISION_CONFLICT"));
+                return Err(Error::Rpc(RpcFailure::RevisionConflict));
             }
         }
         if e.autonomy.tickets.get(&id) == Some(&ticket) {
@@ -941,6 +942,7 @@ impl Node {
                 stage: "received",
                 error: result.as_ref().err().map(|error| match error {
                     Error::Invalid(reason) => *reason,
+                    Error::Rpc(failure) => failure.reason(),
                     _ => "RECORD_ERROR",
                 }),
             });
@@ -961,7 +963,7 @@ impl Node {
             let e = self
                 .enrollment
                 .as_mut()
-                .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+                .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
             if e.autonomy.topology.insert_forwarded_cross_link(
                 record.clone(),
                 &e.members,
@@ -987,7 +989,7 @@ impl Node {
         if !self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?
             .autonomy
             .topology
             .check_sequence(&record)?
@@ -1077,7 +1079,7 @@ impl Node {
         let e = self
             .enrollment
             .as_mut()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         if !e
             .autonomy
             .topology
@@ -1275,7 +1277,7 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         let expires = e.own.claims.expires.min(wall.saturating_add(30));
         let record = Record::sign(
             body,
@@ -1323,7 +1325,7 @@ impl Node {
         let state = self
             .enrollment
             .as_mut()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         if session.local_boot != state.autonomy.boot {
             return Err(Error::Invalid("CROSS_PEERING_MISMATCH"));
         }
@@ -1395,7 +1397,7 @@ impl Node {
         let expires = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?
             .own
             .claims
             .expires
@@ -1755,6 +1757,7 @@ impl Node {
                         None,
                     ),
                     Err(Error::Invalid(reason)) => (None, "send_failed", Some(*reason)),
+                    Err(Error::Rpc(failure)) => (None, "send_failed", Some(failure.reason())),
                     Err(_) => (None, "send_failed", Some("SEND_ERROR")),
                 };
                 let event = NodeGossipEvent {
@@ -4222,7 +4225,7 @@ pub(crate) mod tests {
         let intermediate = Ticket::sign(claims, &lab.root).unwrap();
         assert!(matches!(
             lab.nodes[0].admit_member_ticket(intermediate.clone(), WALL + 2, 2000),
-            Err(Error::Invalid("STALE_REVISION"))
+            Err(Error::Rpc(RpcFailure::StaleRevision))
         ));
         let record = Record::sign(
             Body::Node {
@@ -4243,7 +4246,7 @@ pub(crate) mod tests {
         let ingress = lab.nodes[1].id();
         assert!(matches!(
             lab.nodes[0].receive_autonomy(ingress, &record.encode().unwrap(), WALL + 2, 2000),
-            Err(Error::Invalid("STALE_REVISION"))
+            Err(Error::Rpc(RpcFailure::StaleRevision))
         ));
         assert!(lab.nodes[0].trust.member(&subject).is_err());
         assert_eq!(
@@ -4374,7 +4377,7 @@ pub(crate) mod tests {
         let stale = Ticket::sign(claims, &lab.root).unwrap();
         assert!(matches!(
             reopened.admit_member_ticket(stale, WALL + 1, 2),
-            Err(Error::Invalid("STALE_REVISION"))
+            Err(Error::Rpc(RpcFailure::StaleRevision))
         ));
         assert!(reopened.admit_member_ticket(latest, WALL + 1, 2).unwrap());
         assert!(!reopened.trust.member(&peer).unwrap().relay);

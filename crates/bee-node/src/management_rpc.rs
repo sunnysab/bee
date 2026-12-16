@@ -1,4 +1,5 @@
 //! 签名对象的结构化 JSON 适配；wire 编解码仍以 Core 为准。
+use bee_core::RpcFailure;
 use bee_core::{
     Error, Result,
     firewall::{Direction, FirewallRule},
@@ -36,7 +37,7 @@ pub(crate) struct NodeStatusResponse {
     pub connectivity_summary: serde_json::Value,
 }
 
-const BAD: Error = Error::Invalid("INVALID_ARGUMENT");
+const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);
 
 /// 管理 RPC 的固定方法名；wire 文本保持现状，内部只按枚举分派和授权。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::{
     KEEPALIVE_INTERVAL_MS, Keepalive, Peering, PeeringRoute, RETRY_MS, RemoteReady, peering_ready,
 };
@@ -48,7 +49,7 @@ impl DynamicPeeringTrust {
             .peering_approval(&self.approval_key)
             .is_some_and(|entry| entry.op == self.approval_op && entry.approval.enabled)
         {
-            return Err(Error::Invalid("PEERING_APPROVAL_REQUIRED"));
+            return Err(Error::Rpc(RpcFailure::PeeringApprovalRequired));
         }
         Ok(())
     }
@@ -71,7 +72,7 @@ impl DynamicPeeringTrust {
         if !(self.declaration.not_before..self.declaration.expires).contains(&wall)
             || grant.not_before < self.declaration.not_before
         {
-            return Err(Error::Invalid("PEERING_DELEGATION_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::PeeringDelegationExpired));
         }
         #[cfg(target_os = "linux")]
         {
@@ -672,7 +673,7 @@ impl Node {
             || declaration.publisher_root != remote_root
             || declaration.recipient_root != self.authorized_config()?.root()
         {
-            return Err(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"));
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
         }
         declaration.verify_for_network(expected.publisher, expected.recipient, wall)?;
         if declaration.direction != expected.purpose
@@ -681,7 +682,7 @@ impl Node {
             || peering_content_digest(&declaration.encode()?) != expected.declaration
             || !declaration.credential_issuers.contains(&expected.issuer)
         {
-            return Err(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"));
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
         }
         let key = PeeringObservationKey {
             publisher: expected.publisher,
@@ -697,12 +698,12 @@ impl Node {
         if observations.highest_seen(key) != Some((version, expected.declaration, false))
             || !observations.permits(key, governance)
         {
-            return Err(Error::Invalid("PEERING_APPROVAL_REQUIRED"));
+            return Err(Error::Rpc(RpcFailure::PeeringApprovalRequired));
         }
         let approval_key = key.digest()?;
         let approval_op = governance
             .peering_approval(&approval_key)
-            .ok_or(Error::Invalid("PEERING_APPROVAL_REQUIRED"))?
+            .ok_or(Error::Rpc(RpcFailure::PeeringApprovalRequired))?
             .op;
         Ok(DynamicPeeringTrust {
             expected,
@@ -733,7 +734,7 @@ impl Node {
         }
         trust.check_live_approval(self, wall, now)?;
         if !(trust.declaration.not_before..trust.declaration.expires).contains(&wall) {
-            return Err(Error::Invalid("PEERING_DELEGATION_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::PeeringDelegationExpired));
         }
         let instance = SessionInstance {
             link,
@@ -1149,7 +1150,7 @@ impl Node {
                     || !(noise.trust.declaration.not_before..noise.trust.declaration.expires)
                         .contains(&wall)
                 {
-                    return Err(Error::Invalid("PEERING_GRANT_EXPIRED"));
+                    return Err(Error::Rpc(RpcFailure::PeeringGrantExpired));
                 }
                 noise.endpoint
             }
@@ -2065,7 +2066,7 @@ impl Node {
                 }
                 let local_grant = link.local_grant.clone();
                 if !(local_grant.not_before..local_grant.expires).contains(&wall) {
-                    return Err(Error::Invalid("PEERING_GRANT_EXPIRED"));
+                    return Err(Error::Rpc(RpcFailure::PeeringGrantExpired));
                 }
                 let grant = MemberGrant::decode(grant)?;
                 #[cfg(target_os = "linux")]
@@ -2870,26 +2871,26 @@ mod tests {
         bee_core::peering::verify_for_network(&grant, &expected, WALL).unwrap();
         assert!(matches!(
             b.authorize_dynamic_peering(expected, pin, local.clone(), &store, WALL),
-            Err(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"))
+            Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))
         ));
         let delegated = dynamic_grant(&a.identity, &authorized, &local);
         let expected = dynamic_expectation(&delegated);
         assert!(matches!(
             b.authorize_dynamic_peering(expected, authorized.public(), local.clone(), &store, WALL),
-            Err(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"))
+            Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))
         ));
         store
             .deny(observation_key(&local), b.authorized_config().unwrap())
             .unwrap();
         assert!(matches!(
             b.authorize_dynamic_peering(expected, pin, local.clone(), &store, WALL),
-            Err(Error::Invalid("PEERING_APPROVAL_REQUIRED"))
+            Err(Error::Rpc(RpcFailure::PeeringApprovalRequired))
         ));
         let mut bad = local;
         bad.signature[0] ^= 1;
         assert!(matches!(
             b.authorize_dynamic_peering(expected, pin, bad, &store, WALL),
-            Err(Error::Invalid("BAD_SIGNATURE"))
+            Err(Error::Rpc(RpcFailure::BadSignature))
         ));
     }
 
@@ -5377,7 +5378,7 @@ mod tests {
         fs::write(&file, invalid.encode().unwrap()).unwrap();
         assert!(matches!(
             refresh_grant_file(&mut a, context, &file, WALL + 140),
-            Err(Error::Invalid("BAD_SIGNATURE"))
+            Err(Error::Rpc(RpcFailure::BadSignature))
         ));
         assert_eq!(only_link(&a).local_grant.sequence, old.sequence);
         fs::write(&file, next.encode().unwrap()).unwrap();

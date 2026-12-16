@@ -1,6 +1,7 @@
 //! 本网治理根按单独批准的过境范围签发。首次由本地管理面签发，续签限已认证的持有人。
 //! 代发成员可由路径选择结果指定，成员地址签发密钥没有过境签发权。
 
+use bee_core::RpcFailure;
 use super::{Message, Plane};
 use crate::Node;
 use bee_core::{
@@ -74,7 +75,7 @@ impl Plane {
             .grants
             .as_ref()
             .and_then(|service| service.signing.as_ref())
-            .ok_or(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringIssuerUnavailable))?;
         delegations
             .iter()
             .find(|item| {
@@ -84,7 +85,7 @@ impl Plane {
                         .encode()
                         .is_ok_and(|encoded| peering_content_digest(&encoded) == digest)
             })
-            .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))
+            .ok_or(Error::Rpc(RpcFailure::TransitScopeDenied))
     }
 
     pub(in crate::management) fn renew_transit(
@@ -101,9 +102,9 @@ impl Plane {
         let service = self
             .grants
             .as_mut()
-            .ok_or(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringIssuerUnavailable))?;
         if !service.requests.take(1, now) {
-            return Err(Error::Invalid("PEERING_ISSUER_RATE_LIMITED"));
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerRateLimited));
         }
         self.sign_transit(node, peer, prior.scope, Some(prior), wall, now)
     }
@@ -123,29 +124,29 @@ impl Plane {
             || self.materialization_failed
             || self.has_pending_member_claims()
         {
-            return Err(Error::Invalid("PEERING_BAD_VIEW"));
+            return Err(Error::Rpc(RpcFailure::PeeringBadView));
         }
         let root = self
             .signer
             .as_ref()
             .filter(|key| key.public() == state.root())
-            .ok_or(Error::Invalid("TRANSIT_ISSUER_DENIED"))?;
+            .ok_or(Error::Rpc(RpcFailure::TransitIssuerDenied))?;
         let revision = scope.approved_revision(state)?;
         let service = self
             .grants
             .as_ref()
-            .ok_or(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringIssuerUnavailable))?;
         let (member_signer, _) = service
             .signing
             .as_ref()
-            .ok_or(Error::Invalid("PEERING_ISSUER_UNAVAILABLE"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringIssuerUnavailable))?;
         let delegation = self.transit_delegation(scope.audience, scope.declaration)?;
         delegation.check(state, member_signer.public(), wall)?;
         let d = &delegation.declaration;
         if TransitScope::for_declaration(d, scope.audience, scope.source, scope.destination)?
             != scope
         {
-            return Err(Error::Invalid("TRANSIT_SCOPE_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitScopeDenied));
         }
         for target in [
             WithdrawalTarget::Gateway(holder),
@@ -158,21 +159,21 @@ impl Plane {
                 },
                 d.generation,
             )? {
-                return Err(Error::Invalid("TRANSIT_REVISION_DENIED"));
+                return Err(Error::Rpc(RpcFailure::TransitRevisionDenied));
             }
         }
         node.check_member_lease(holder, now, false)?;
         let enrollment = node
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         let member = state
             .member(&holder, wall)
             .filter(|m| m.relay && m.data)
-            .ok_or(Error::Invalid("PEERING_MEMBER_INACTIVE"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
         let claims = enrollment.members.get(&holder, wall, now)?;
         if !claims.relay || !claims.data || identity::node_id(&claims.subject) != holder {
-            return Err(Error::Invalid("TRANSIT_HOLDER_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitHolderDenied));
         }
         if let Some(prior) = prior {
             prior.authorize(
@@ -197,7 +198,7 @@ impl Plane {
             .min(claims.expires)
             .min(d.expires);
         if expires <= wall || prior.is_some_and(|old| old.expires >= expires) {
-            return Err(Error::Invalid("TRANSIT_TIME_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitTimeDenied));
         }
         TransitGrant {
             scope,

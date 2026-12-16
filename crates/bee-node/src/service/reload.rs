@@ -1,4 +1,5 @@
 //! Owner-side compare-and-swap of the local TOML declaration.
+use bee_core::RpcFailure;
 use super::{connectivity, member_config, runtime};
 use crate::{Node, fs::read_protected as protected};
 use bee_core::{Error, Result};
@@ -15,7 +16,7 @@ use std::{
 };
 use toml_edit::{DocumentMut, Item, Table};
 
-const BAD: Error = Error::Invalid("INVALID_ARGUMENT");
+const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);
 const HISTORY: usize = 64;
 
 fn log_rejected(field: Option<&str>, reason: &str) {
@@ -28,9 +29,11 @@ fn log_rejected(field: Option<&str>, reason: &str) {
 
 fn error_code(error: &Error) -> &'static str {
     match error {
-        Error::Governance(_) | Error::Capacity(_) | Error::Identifier(_) | Error::Invalid(_) => {
-            error.code()
-        }
+        Error::Governance(_)
+        | Error::Capacity(_)
+        | Error::Identifier(_)
+        | Error::Invalid(_)
+        | Error::Rpc(_) => error.code(),
         _ => "CONFIG_RELOAD_FAILED",
     }
 }
@@ -194,7 +197,7 @@ impl Reload {
             .iter()
             .find(|status| status["reload_id"] == id)
             .cloned()
-            .ok_or(Error::Invalid("NOT_FOUND"))
+            .ok_or(Error::Rpc(RpcFailure::NotFound))
     }
 
     fn prepare(
@@ -207,16 +210,16 @@ impl Reload {
         now: u64,
     ) -> Result<Candidate> {
         if generation != self.generation {
-            return Err(Error::Invalid("STALE_VERSION"));
+            return Err(Error::Rpc(RpcFailure::StaleVersion));
         }
         if self.writing || self.pending.is_some() {
-            return Err(Error::Invalid("RELOAD_BUSY"));
+            return Err(Error::Rpc(RpcFailure::ReloadBusy));
         }
         let mut patch = flatten(patch)?;
         if (node.dedicated_relay() || node.endpoint_configured())
             && patch.keys().any(|key| key.starts_with("connectivity."))
         {
-            return Err(Error::Invalid("RESTART_REQUIRED"));
+            return Err(Error::Rpc(RpcFailure::RestartRequired));
         }
         let mut document = base.clone();
         let mut changes = Vec::new();
@@ -233,7 +236,7 @@ impl Reload {
                         "kernel_endpoint" if node.endpoint_configured() => {
                             ("kernel_endpoint", crate::dco::Mode::Endpoint)
                         }
-                        _ => return Err(Error::Invalid("RESTART_REQUIRED")),
+                        _ => return Err(Error::Rpc(RpcFailure::RestartRequired)),
                     };
                     let preference = crate::dco::Preference::parse(value).ok_or(BAD)?;
                     dataplane =
@@ -312,7 +315,7 @@ impl Reload {
                                         replace(dht, key, new)?
                                     }
                                     "mode" | "bootstrap" => return Err(BAD),
-                                    _ => return Err(Error::Invalid("RESTART_REQUIRED")),
+                                    _ => return Err(Error::Rpc(RpcFailure::RestartRequired)),
                                 }
                             }
                             fields.dht = true;
@@ -352,7 +355,7 @@ impl Reload {
                         }
                     }
                 }
-                _ => return Err(Error::Invalid("RESTART_REQUIRED")),
+                _ => return Err(Error::Rpc(RpcFailure::RestartRequired)),
             }
         }
         let rendered = document.to_string();
@@ -371,7 +374,7 @@ impl Reload {
             s.mode == crate::dco::Mode::Endpoint && s.requested != crate::dco::Preference::Userspace
         }) && !acl.is_empty()
         {
-            return Err(Error::Invalid("DCO_INCOMPATIBLE_CONFIG"));
+            return Err(Error::Rpc(RpcFailure::DcoIncompatibleConfig));
         }
         connectivity.preflight_reload(node, fields.dht, fields.stun, (wall, now))?;
         if let Some(pins) = &bootstraps {
@@ -445,7 +448,7 @@ impl Reload {
         let generation = self
             .generation
             .checked_add(1)
-            .ok_or(Error::Invalid("RESOURCE_EXHAUSTED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ResourceExhausted))?;
         let reload_id = runtime::hex(&bee_core::random::<16>()?);
         if durable {
             // 持久候选只应用本次 patch，运行时 overlay 继续保留在有效候选中。
@@ -510,10 +513,10 @@ impl Reload {
                     changed_field(&prepared.candidate.changes),
                     error_code(&error),
                 );
-                if matches!(error, Error::Invalid("STALE_VERSION")) {
+                if matches!(error, Error::Rpc(RpcFailure::StaleVersion)) {
                     self.source_changed = true;
                 }
-                if !matches!(error, Error::Invalid("RELOAD_BUSY")) {
+                if !matches!(error, Error::Rpc(RpcFailure::ReloadBusy)) {
                     self.disk_synced = false;
                 }
                 return Err(error);
@@ -780,7 +783,7 @@ pub(super) fn flatten(patch: &Value) -> Result<BTreeMap<String, Value>> {
                 | "connectivity.seeds"
         )
     }) {
-        return Err(Error::Invalid("RESTART_REQUIRED"));
+        return Err(Error::Rpc(RpcFailure::RestartRequired));
     }
     Ok(fields)
 }
@@ -862,13 +865,13 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
             if error.kind() == std::io::ErrorKind::NotFound
                 || error.raw_os_error() == Some(libc::ELOOP)
             {
-                Error::Invalid("STALE_VERSION")
+                Error::Rpc(RpcFailure::StaleVersion)
             } else {
                 error.into()
             }
         })?;
     current.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => Error::Invalid("RELOAD_BUSY"),
+        std::fs::TryLockError::WouldBlock => Error::Rpc(RpcFailure::ReloadBusy),
         std::fs::TryLockError::Error(error) => error.into(),
     })?;
     let original = current.metadata()?;
@@ -896,7 +899,7 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
         }
     };
     if !unchanged()? {
-        return Err(Error::Invalid("STALE_VERSION"));
+        return Err(Error::Rpc(RpcFailure::StaleVersion));
     }
     let temporary = anchored.join(format!(
         ".bee-config-{}",
@@ -911,7 +914,7 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
         file.write_all(bytes)?;
         file.sync_all()?;
         if !unchanged()? {
-            return Err(Error::Invalid("STALE_VERSION"));
+            return Err(Error::Rpc(RpcFailure::StaleVersion));
         }
         fs::rename(&temporary, &target)?;
         Ok(())

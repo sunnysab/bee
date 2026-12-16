@@ -3,7 +3,7 @@ use crate::{
     Error, Result,
     management_rpc::{self, Hex},
 };
-use bee_core::UncertainOperation::Control;
+use bee_core::{RpcFailure, UncertainOperation::Control};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -713,7 +713,7 @@ async fn client_inner(
     identity: Option<&bee_core::identity::Identity>,
 ) -> Result<Value> {
     if identity.is_some() && command.len() >= MAX_INPUT {
-        return Err(invalid("REQUEST_TOO_LARGE"));
+        return Err(RpcFailure::RequestTooLarge.into());
     }
     if command.len() >= MAX_INPUT || command.contains('\n') || command.contains('\r') {
         return Err(invalid("BAD_CONTROL_COMMAND"));

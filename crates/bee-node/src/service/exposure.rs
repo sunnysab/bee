@@ -1,4 +1,5 @@
 //! Bounded signed Exposure metadata and local authorization, never an automatic listener.
+use bee_core::RpcFailure;
 use super::*;
 use bee_core::service::exposure::Lease;
 use std::collections::BTreeMap;
@@ -125,7 +126,7 @@ impl Table {
             || r.claims.issued < member.not_before
             || r.claims.issued >= member.expires
         {
-            return Err(Error::Invalid("EXPOSURE_ISSUER_NOT_CURRENT"));
+            return Err(Error::Rpc(RpcFailure::ExposureIssuerNotCurrent));
         }
         let lease = Lease::decode_body(&r.body)?;
         if self
@@ -159,7 +160,7 @@ impl Table {
         now: u64,
     ) -> Result<Self> {
         if rows.len() > MAX_IDS * 4 {
-            return Err(Error::Invalid("EXPOSURE_RESTORE_CAPACITY"));
+            return Err(Error::Rpc(RpcFailure::ExposureRestoreCapacity));
         }
         let mut table = Self::new(network);
         for row in rows {
@@ -220,7 +221,7 @@ impl Table {
         r.check_time(self.wall)?;
         let member = m.get(&node_id(&r.origin), self.wall, self.clock)?;
         if member.subject != r.origin || member.revision != r.claims.issuer_revision {
-            return Err(Error::Invalid("EXPOSURE_ISSUER_NOT_CURRENT"));
+            return Err(Error::Rpc(RpcFailure::ExposureIssuerNotCurrent));
         }
         Ok((r.clone(), Lease::decode_body(&r.body)?, slot.deadline))
     }
@@ -246,7 +247,7 @@ impl Table {
         }
         Lease::decode_body(&row.record.body)
             .map(|lease| lease.service)
-            .map_err(|_| Error::Invalid("SERVICE_STATE_UNAVAILABLE"))
+            .map_err(|_| Error::Rpc(RpcFailure::ServiceStateUnavailable))
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,11 +310,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         p.advance(wall, now)?;
         let r = p.make_record(
             &self.identity,
@@ -335,11 +336,11 @@ impl Node {
     pub(super) fn exposure_lease_service(&self, id: [u8; 16], wall: u64) -> Result<[u8; 16]> {
         // 与写入路径共用同一健康判断：写入 worker 毒化后不再回答已发布事实。
         self.service_store_healthy()
-            .map_err(|_| Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::ServiceStateUnavailable))?;
         let plane = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceStateUnavailable))?;
         plane.exposures.lease_service(id, wall)
     }
     /// Authenticates the descriptor and current ACL; caller still needs explicit local bind permission.
@@ -349,11 +350,11 @@ impl Node {
             let e = self
                 .enrollment
                 .as_ref()
-                .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+                .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
             let p = self
                 .service_plane
                 .as_mut()
-                .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+                .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
             p.advance(wall, now)?;
             if p.guests.exposure_retired(id) {
                 return Err(Error::Invalid("EXPOSURE_RETIRED"));

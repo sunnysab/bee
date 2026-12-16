@@ -1,4 +1,5 @@
 //! Ed25519 identity certificates binding the Noise static key to a member.
+use crate::RpcFailure;
 use crate::{Error, NetworkId, NodeId, Result, random};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -26,10 +27,10 @@ fn hash_id(domain: &[u8], value: &[u8]) -> [u8; 32] {
 }
 
 pub fn verify_signature(public: &[u8; 32], input: &[u8], signature: &[u8]) -> Result<()> {
-    let key = VerifyingKey::from_bytes(public).map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
-    let sig = Signature::from_slice(signature).map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
+    let key = VerifyingKey::from_bytes(public).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+    let sig = Signature::from_slice(signature).map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
     key.verify_strict(input, &sig)
-        .map_err(|_| Error::Invalid("BAD_SIGNATURE"))
+        .map_err(|_| Error::Rpc(RpcFailure::BadSignature))
 }
 
 pub struct Identity {
@@ -182,12 +183,12 @@ impl Trust {
         self.external.contains_key(id)
     }
     pub fn member(&self, id: &NodeId) -> Result<&Member> {
-        self.members.get(id).ok_or(Error::Invalid("NOT_AUTHORIZED"))
+        self.members.get(id).ok_or(Error::Rpc(RpcFailure::NotAuthorized))
     }
     pub fn external(&self, id: &NodeId) -> Result<&Member> {
         self.external
             .get(id)
-            .ok_or(Error::Invalid("NOT_AUTHORIZED"))
+            .ok_or(Error::Rpc(RpcFailure::NotAuthorized))
     }
     pub fn known(&self, id: &NodeId) -> Option<&Member> {
         self.members.get(id).or_else(|| self.external.get(id))
@@ -265,11 +266,11 @@ mod tests {
         );
         assert!(matches!(
             trust.verify(external.public(), message, &external.sign(message)),
-            Err(Error::Invalid("NOT_AUTHORIZED"))
+            Err(Error::Rpc(RpcFailure::NotAuthorized))
         ));
         assert!(matches!(
             trust.member(&external.id()),
-            Err(Error::Invalid("NOT_AUTHORIZED"))
+            Err(Error::Rpc(RpcFailure::NotAuthorized))
         ));
         assert_eq!(
             trust.external(&external.id()).unwrap().public,

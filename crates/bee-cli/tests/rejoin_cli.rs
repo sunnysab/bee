@@ -329,7 +329,7 @@ fn issuer_output_enospc_keeps_the_commit_and_consumes_the_new_identity() {
     assert_ne!(retry.status.code(), Some(137), "retry was killed");
     let reused = format!(
         "REJOIN_FAILED: {}",
-        bee_core::Error::Invalid("REJOIN_IDENTITY_REUSED")
+        bee_core::Error::Rpc(bee_core::RpcFailure::RejoinIdentityReused)
     );
     assert!(
         std::str::from_utf8(&retry.stderr)

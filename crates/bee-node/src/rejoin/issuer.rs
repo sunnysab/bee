@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::{Context, Proof, Request, encode_bundle, hash};
 use crate::management::store::Store;
 use bee_core::{
@@ -36,19 +37,19 @@ pub fn issue(
         || request.realm != context.realm
         || request.old_node != context.old_node
     {
-        return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
     }
     ticket.verify(context.network, &context.authorities, wall)?;
     if ticket.claims.subject != request.new_public
         || ticket.claims.revoked
         || ticket.claims.expires == u64::MAX
     {
-        return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
     }
     let expires = wall
         .checked_add(60)
         .filter(|expires| *expires != u64::MAX)
-        .ok_or(Error::Invalid("REJOIN_SESSION_EXPIRED"))?;
+        .ok_or(Error::Rpc(RpcFailure::RejoinSessionExpired))?;
     let mut store = Store::open(
         &config.state_file,
         context.network,
@@ -63,11 +64,11 @@ pub fn issue(
         || current.root() != context.governance_public
         || current.epoch() != context.epoch
     {
-        return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
     }
     let new_node = node_id(&request.new_public);
     if current.has_member_history(&new_node) {
-        return Err(Error::Invalid("REJOIN_IDENTITY_REUSED"));
+        return Err(Error::Rpc(RpcFailure::RejoinIdentityReused));
     }
 
     // Check both operations on a private candidate before making either durable.
@@ -126,9 +127,9 @@ fn ensure_live(
     let elapsed = started.elapsed();
     let now = wall
         .checked_add(elapsed.as_secs())
-        .ok_or(Error::Invalid("REJOIN_SESSION_EXPIRED"))?;
+        .ok_or(Error::Rpc(RpcFailure::RejoinSessionExpired))?;
     if elapsed >= super::SESSION_LIMIT || now >= expires {
-        return Err(Error::Invalid("REJOIN_SESSION_EXPIRED"));
+        return Err(Error::Rpc(RpcFailure::RejoinSessionExpired));
     }
     ticket.verify(context.network, &context.authorities, now)
 }
@@ -144,7 +145,7 @@ fn apply(
         .head()
         .0
         .checked_add(1)
-        .ok_or(Error::Invalid("MANAGEMENT_HEAD_SEQUENCE_EXHAUSTED"))?;
+        .ok_or(Error::Rpc(RpcFailure::ManagementHeadSequenceExhausted))?;
     let claims = OperationClaims {
         network: state.network(),
         epoch: state.epoch(),

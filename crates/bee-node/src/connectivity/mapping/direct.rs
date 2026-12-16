@@ -140,7 +140,7 @@ mod tests {
     /// The stable error code of one refusal, so a test names the predicate that failed.
     fn code<T>(result: Result<T>) -> &'static str {
         match result.err() {
-            Some(Error::Invalid(code)) => code,
+            Some(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) => error.code(),
             other => panic!("expected a refusal, got {other:?}"),
         }
     }

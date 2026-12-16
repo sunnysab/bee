@@ -1,4 +1,5 @@
 //! Minimal public Guest proof closure; never ordinary Guest membership or a directory dump.
+use bee_core::RpcFailure;
 use super::super::{
     runtime::{decode, hex, keys, number, text},
     *,
@@ -253,10 +254,10 @@ impl Node {
         let plane = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceStateUnavailable))?;
         self.service_store_healthy()?;
         if plane.guests.unavailable() || plane.policy.unavailable() {
-            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
         plane
             .guests
@@ -275,11 +276,11 @@ impl Node {
         let plane = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_STATE_UNAVAILABLE"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceStateUnavailable))?;
         self.service_store_healthy()?;
         self.check_member_lease(self.id(), now, false)?;
         if plane.guests.unavailable() || plane.policy.unavailable() {
-            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
         let members = &self.enrollment.as_ref().ok_or_else(bad)?.members;
         plane
@@ -312,7 +313,7 @@ impl Node {
                 continue;
             }
             if selected.len() >= MAX_POLICIES {
-                return Err(Error::Invalid("GUEST_PROOF_RESOURCE_LIMIT"));
+                return Err(Error::Rpc(RpcFailure::GuestProofResourceLimit));
             }
             let row = plane.policy.proof_row(&id).ok_or_else(bad)?;
             pending.extend(Event::decode_body(&row.record.body)?.parents);
@@ -324,7 +325,7 @@ impl Node {
         ]);
         needed.extend(selected.values().map(|r| node_id(&r.record.origin)));
         if needed.len() > MAX_TICKETS {
-            return Err(Error::Invalid("GUEST_PROOF_RESOURCE_LIMIT"));
+            return Err(Error::Rpc(RpcFailure::GuestProofResourceLimit));
         }
         let tickets = needed
             .into_iter()
@@ -343,7 +344,7 @@ impl Node {
             bundle["guest_addresses"] = json!({"ipv4":ipv4.to_string(),"ipv6":ipv6.to_string()});
         }
         if bundle.to_string().len() > bee_wire::guest::refresh::MAX_BUNDLE {
-            return Err(Error::Invalid("GUEST_PROOF_RESOURCE_LIMIT"));
+            return Err(Error::Rpc(RpcFailure::GuestProofResourceLimit));
         }
         Ok(bundle)
     }

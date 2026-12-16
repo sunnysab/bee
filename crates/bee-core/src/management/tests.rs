@@ -1,5 +1,6 @@
 //! Core positive and negative cases for the governance chain; no network, no files.
 
+use crate::RpcFailure;
 use super::{
     test_support::{EPOCH, NET, add_member, claims, root, seal},
     *,
@@ -578,7 +579,7 @@ fn signature_domains_are_separated_and_ids_cover_the_signature() {
     bare.signature = author.sign(&unsigned);
     assert!(matches!(
         bare.verify(NET, EPOCH, NOW),
-        Err(Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))
+        Err(Error::Rpc(RpcFailure::ManagementBadSignature))
     ));
 
     let mut state = fresh();
@@ -597,7 +598,7 @@ fn signature_domains_are_separated_and_ids_cover_the_signature() {
     bare_commit.signature = root().sign(&body);
     assert!(matches!(
         bare_commit.verify(&root().public(), NET, EPOCH),
-        Err(Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))
+        Err(Error::Rpc(RpcFailure::ManagementBadSignature))
     ));
 
     // Ops and seals both hash their signatures.
@@ -798,7 +799,7 @@ fn wrong_network_epoch_and_signature_never_commit() {
     let sealed = Commit::signed(&root(), tampered, 1, CommitId::EMPTY, NOW).unwrap();
     assert!(matches!(
         state.accept(sealed),
-        Err(Error::Invalid("MANAGEMENT_BAD_SIGNATURE"))
+        Err(Error::Rpc(RpcFailure::ManagementBadSignature))
     ));
 
     // A root seal never substitutes for the op's own authorization.

@@ -5,6 +5,7 @@
 //! semantics, or the meaning of the body, and never return an "authorized" result.
 //! Replay floors, issuer revision anchoring, revocation tombstones and renewal belong
 //! to the service store, not to this codec. Typed body validation belongs to the service policy and registry.
+use crate::RpcFailure;
 pub mod channel;
 pub mod exposure;
 pub mod grant;
@@ -229,10 +230,10 @@ impl Record {
         let key =
             VerifyingKey::from_bytes(&self.origin).map_err(|_| Error::Invalid("BAD_ORIGIN_KEY"))?;
         let signature =
-            Signature::from_slice(&self.signature).map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
+            Signature::from_slice(&self.signature).map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
         before_verify()?;
         key.verify_strict(&self.input(), &signature)
-            .map_err(|_| Error::Invalid("BAD_SIGNATURE"))
+            .map_err(|_| Error::Rpc(RpcFailure::BadSignature))
     }
 
     /// Object ID: BLAKE3 over the ID domain plus the full encoded bytes, signature
@@ -366,7 +367,7 @@ mod tests {
             edited[PREFIX_LEN] ^= 1;
             assert!(matches!(
                 Record::decode(&edited).unwrap().verify_signature(NET),
-                Err(Error::Invalid("BAD_SIGNATURE"))
+                Err(Error::Rpc(RpcFailure::BadSignature))
             ));
 
             let mut signature = bytes.clone();
@@ -374,7 +375,7 @@ mod tests {
             let tampered = Record::decode(&signature).unwrap();
             assert!(matches!(
                 tampered.verify_signature(NET),
-                Err(Error::Invalid("BAD_SIGNATURE"))
+                Err(Error::Rpc(RpcFailure::BadSignature))
             ));
 
             // The ID covers the signature, so any byte change changes it, and it is
@@ -501,7 +502,7 @@ mod tests {
         assert_eq!(bumped.claims.sequence, 8);
         assert!(matches!(
             bumped.verify_signature(NET),
-            Err(Error::Invalid("BAD_SIGNATURE"))
+            Err(Error::Rpc(RpcFailure::BadSignature))
         ));
 
         for kind in [0u8, 8] {
@@ -690,13 +691,13 @@ mod tests {
         swapped.signature = instance.signature;
         assert!(matches!(
             swapped.verify_signature(NET),
-            Err(Error::Invalid("BAD_SIGNATURE"))
+            Err(Error::Rpc(RpcFailure::BadSignature))
         ));
         let mut swapped = instance.clone();
         swapped.signature = definition.signature;
         assert!(matches!(
             swapped.verify_signature(NET),
-            Err(Error::Invalid("BAD_SIGNATURE"))
+            Err(Error::Rpc(RpcFailure::BadSignature))
         ));
         assert_ne!(definition.id().unwrap(), instance.id().unwrap());
 
@@ -711,7 +712,7 @@ mod tests {
         assert_eq!(relabelled.claims.kind, Kind::Revocation);
         assert!(matches!(
             relabelled.verify_signature(NET),
-            Err(Error::Invalid("BAD_SIGNATURE"))
+            Err(Error::Rpc(RpcFailure::BadSignature))
         ));
     }
 }

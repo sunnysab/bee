@@ -1,5 +1,6 @@
 //! The discovered entry must buy an attempt, never an authorization: real loopback Nodes, and the
 //! only address used is the one the responder actually bound.
+use bee_core::RpcFailure;
 use crate::{
     Node,
     experiment::{WALL, ipv4, path, pump, session},
@@ -108,7 +109,7 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
     let stranger = Identity::generate()?;
     assert!(matches!(
         nodes[0].begin_discovered_neighbor(stranger.id(), b_address, WALL, 0),
-        Err(Error::Invalid("NOT_AUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     // A wildcard, a group and a port-0 tuple are never dialable, so no lookup result can name
     // one; a concrete unicast address is an ordinary candidate the policy admits.

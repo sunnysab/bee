@@ -3,6 +3,7 @@
 //! A ticket says an Authority authorizes a subject for this NetworkID with the given
 //! rights; it is not a live adjacency, a DATA key, or a Path grant. Gossip alone never
 //! grants membership. See `docs/adr/0009-autonomous-control-plane.md`.
+use crate::RpcFailure;
 use crate::identity::{Identity, Trust, node_id};
 use crate::{Error, NetworkId, NodeId, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -145,23 +146,23 @@ impl Ticket {
     pub fn verify(&self, network: NetworkId, authorities: &[[u8; 32]], wall: u64) -> Result<()> {
         self.claims.validate()?;
         if self.claims.network != network {
-            return Err(Error::Invalid("BAD_TICKET_NETWORK"));
+            return Err(Error::Rpc(RpcFailure::BadTicketNetwork));
         }
         if authorities.is_empty() || authorities.len() > MAX_AUTHORITIES {
             return Err(Error::Invalid("BAD_AUTHORITY_SET"));
         }
         if !authorities.contains(&self.issuer) {
-            return Err(Error::Invalid("UNKNOWN_AUTHORITY"));
+            return Err(Error::Rpc(RpcFailure::UnknownAuthority));
         }
         if wall < self.claims.not_before || wall >= self.claims.expires {
-            return Err(Error::Invalid("TICKET_NOT_VALID_NOW"));
+            return Err(Error::Rpc(RpcFailure::TicketNotValidNow));
         }
         let key =
-            VerifyingKey::from_bytes(&self.issuer).map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
+            VerifyingKey::from_bytes(&self.issuer).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
         let signature =
-            Signature::from_slice(&self.signature).map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
+            Signature::from_slice(&self.signature).map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
         key.verify_strict(&self.input(), &signature)
-            .map_err(|_| Error::Invalid("BAD_SIGNATURE"))
+            .map_err(|_| Error::Rpc(RpcFailure::BadSignature))
     }
 }
 
@@ -277,10 +278,10 @@ impl Members {
             .map(|entry| (entry.ticket.claims.revision, entry.ticket == ticket));
         if let Some((revision, identical)) = existing {
             return match ticket.claims.revision.cmp(&revision) {
-                Ordering::Less => Err(Error::Invalid("STALE_REVISION")),
+                Ordering::Less => Err(Error::Rpc(RpcFailure::StaleRevision)),
                 Ordering::Equal => {
                     if !identical {
-                        return Err(Error::Invalid("REVISION_CONFLICT"));
+                        return Err(Error::Rpc(RpcFailure::RevisionConflict));
                     }
                     let activate = self.entries.get(&id).is_some_and(|entry| {
                         entry.pending && !entry.reported && entry.within_lease(wall, now)
@@ -319,10 +320,10 @@ impl Members {
             let revision = retired.revision;
             let retired_digest = retired.digest;
             return match ticket.claims.revision.cmp(&revision) {
-                Ordering::Less => Err(Error::Invalid("STALE_REVISION")),
+                Ordering::Less => Err(Error::Rpc(RpcFailure::StaleRevision)),
                 Ordering::Equal => {
                     if digest != retired_digest {
-                        return Err(Error::Invalid("REVISION_CONFLICT"));
+                        return Err(Error::Rpc(RpcFailure::RevisionConflict));
                     }
                     // A reaped ticket is already known invalid; replay never revives it.
                     self.clock = now;
@@ -424,9 +425,9 @@ impl Members {
         let entry = self
             .entries
             .get(id)
-            .ok_or(Error::Invalid("NOT_AUTHORIZED"))?;
+            .ok_or(Error::Rpc(RpcFailure::NotAuthorized))?;
         if !entry.live(wall, now) {
-            return Err(Error::Invalid("NOT_AUTHORIZED"));
+            return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         Ok(&entry.ticket.claims)
     }
@@ -662,7 +663,7 @@ mod tests {
         assert!(m.get(&id, 1000, 1).is_err());
         assert!(matches!(
             m.apply(Ticket::sign(claims([9; 32], 2), &root).unwrap(), 1000, 1),
-            Err(Error::Invalid("STALE_REVISION"))
+            Err(Error::Rpc(RpcFailure::StaleRevision))
         ));
     }
     #[test]
@@ -778,7 +779,7 @@ mod tests {
         assert!(restored.get(&id, later, monotonic).is_err());
         assert!(matches!(
             restored.apply(ticket.clone(), later, monotonic),
-            Err(Error::Invalid("STALE_REVISION"))
+            Err(Error::Rpc(RpcFailure::StaleRevision))
         ));
         let mut after_restart = table();
         after_restart
@@ -795,11 +796,11 @@ mod tests {
         let ticket = Ticket::sign(claims([9; 32], 7), &root).unwrap();
         assert!(matches!(
             ticket.verify([4; 6], &[root.public()], 1000),
-            Err(Error::Invalid("BAD_TICKET_NETWORK"))
+            Err(Error::Rpc(RpcFailure::BadTicketNetwork))
         ));
         assert!(matches!(
             ticket.verify(NET, &[other.public()], 1000),
-            Err(Error::Invalid("UNKNOWN_AUTHORITY"))
+            Err(Error::Rpc(RpcFailure::UnknownAuthority))
         ));
         assert!(matches!(
             ticket.verify(NET, &[], 1000),
@@ -807,11 +808,11 @@ mod tests {
         ));
         assert!(matches!(
             ticket.verify(NET, &[root.public()], 999),
-            Err(Error::Invalid("TICKET_NOT_VALID_NOW"))
+            Err(Error::Rpc(RpcFailure::TicketNotValidNow))
         ));
         assert!(matches!(
             ticket.verify(NET, &[root.public()], 1060),
-            Err(Error::Invalid("TICKET_NOT_VALID_NOW"))
+            Err(Error::Rpc(RpcFailure::TicketNotValidNow))
         ));
 
         let zero_revision = claims([9; 32], 0);
@@ -887,7 +888,7 @@ mod tests {
         assert!(members.get(&id, 1000, 59_999).is_ok());
         assert!(matches!(
             members.get(&id, 1000, 60_000),
-            Err(Error::Invalid("NOT_AUTHORIZED"))
+            Err(Error::Rpc(RpcFailure::NotAuthorized))
         ));
         assert!(members.trust(1000, 59_999).member(&id).is_ok());
         assert!(members.trust(1000, 60_000).member(&id).is_err());
@@ -912,14 +913,14 @@ mod tests {
         let stale = Ticket::sign(claims([9; 32], 1), &root).unwrap();
         assert!(matches!(
             members.apply(stale, 1000, 1),
-            Err(Error::Invalid("STALE_REVISION"))
+            Err(Error::Rpc(RpcFailure::StaleRevision))
         ));
         let mut conflicting = claims([9; 32], 2);
         conflicting.expires = 1070;
         let conflicting = Ticket::sign(conflicting, &root).unwrap();
         assert!(matches!(
             members.apply(conflicting, 1000, 1),
-            Err(Error::Invalid("REVISION_CONFLICT"))
+            Err(Error::Rpc(RpcFailure::RevisionConflict))
         ));
         assert!(members.get(&id, 1000, 1).is_ok());
         assert_eq!(members.resources(), 1);
@@ -929,7 +930,7 @@ mod tests {
         let foreign = Ticket::sign(foreign, &root).unwrap();
         assert!(matches!(
             members.apply(foreign, 1000, 1),
-            Err(Error::Invalid("BAD_TICKET_NETWORK"))
+            Err(Error::Rpc(RpcFailure::BadTicketNetwork))
         ));
         assert_eq!(members.resources(), 1);
     }
@@ -964,7 +965,7 @@ mod tests {
         let stale = Ticket::sign(claims([9; 32], 1), &root).unwrap();
         assert!(matches!(
             members.apply(stale, 1050, 1_000_000),
-            Err(Error::Invalid("STALE_REVISION"))
+            Err(Error::Rpc(RpcFailure::StaleRevision))
         ));
         assert!(members.ticket(&id).unwrap().claims.revoked);
         // A new explicit Authority grant is a new authorization, not replay resurrection.
@@ -973,7 +974,7 @@ mod tests {
         assert!(members.get(&id, 1000, 1_000_000).is_ok());
         assert!(matches!(
             members.apply(revoked, 1050, 1_000_000),
-            Err(Error::Invalid("STALE_REVISION"))
+            Err(Error::Rpc(RpcFailure::StaleRevision))
         ));
         assert_eq!(members.resources(), 1);
     }
@@ -1009,7 +1010,7 @@ mod tests {
         assert!(members.get(&id, 1000, 19_999).is_ok());
         assert!(matches!(
             members.get(&id, 1000, 20_000),
-            Err(Error::Invalid("NOT_AUTHORIZED"))
+            Err(Error::Rpc(RpcFailure::NotAuthorized))
         ));
         assert!(members.expire(1000, 19_999).is_empty());
         assert_eq!(members.expire(1000, 20_000), vec![id]);
@@ -1084,7 +1085,7 @@ mod tests {
         conflicting.expires = 1070;
         assert!(matches!(
             members.apply(Ticket::sign(conflicting, &root).unwrap(), 1000, now),
-            Err(Error::Invalid("REVISION_CONFLICT"))
+            Err(Error::Rpc(RpcFailure::RevisionConflict))
         ));
         // A strictly newer grant remains an explicit reauthorization.
         let next = Ticket::sign(claims([9; 32], 2), &root).unwrap();
@@ -1114,7 +1115,7 @@ mod tests {
         let stale = Ticket::sign(claims([9; 32], 1), &root).unwrap();
         assert!(matches!(
             members.apply(stale, 1000, now),
-            Err(Error::Invalid("STALE_REVISION"))
+            Err(Error::Rpc(RpcFailure::StaleRevision))
         ));
 
         let mut permanent = claims([10; 32], 1);

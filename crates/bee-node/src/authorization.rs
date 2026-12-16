@@ -1,4 +1,5 @@
 //! Durable receive-side authorization floors; signatures are verified by the caller.
+use bee_core::RpcFailure;
 #[cfg(unix)]
 use crate::fs::slot_checksum;
 use bee_core::{
@@ -64,7 +65,7 @@ fn encode(
     entries: &BTreeMap<NodeId, Entry>,
 ) -> Result<Vec<u8>> {
     if entries.len() > CAPACITY {
-        return Err(Error::Invalid("AUTHORIZATION_STORE_FULL"));
+        return Err(Error::Rpc(RpcFailure::AuthorizationStoreFull));
     }
     let mut bytes = vec![0; SLOT];
     bytes[..8].copy_from_slice(&generation.to_be_bytes());
@@ -252,7 +253,7 @@ impl Store {
 
     pub(crate) fn ensure_healthy(&self) -> Result<()> {
         if self.poisoned {
-            return Err(Error::Invalid("AUTHORIZATION_STORE_POISONED"));
+            return Err(Error::Rpc(RpcFailure::AuthorizationStorePoisoned));
         }
         Ok(())
     }
@@ -272,10 +273,10 @@ impl Store {
         self.ensure_healthy()?;
         if let Some(entry) = self.entries.get(&node_id(&ticket.claims.subject)) {
             if ticket.claims.revision < entry.ticket.claims.revision {
-                return Err(Error::Invalid("STALE_REVISION"));
+                return Err(Error::Rpc(RpcFailure::StaleRevision));
             }
             if ticket.claims.revision == entry.ticket.claims.revision && *ticket != entry.ticket {
-                return Err(Error::Invalid("REVISION_CONFLICT"));
+                return Err(Error::Rpc(RpcFailure::RevisionConflict));
             }
         }
         Ok(())
@@ -341,7 +342,7 @@ impl Store {
         self.check_ticket(&ticket)?;
         ticket.encode()?;
         if ticket.claims.network != self.prefix[4..10] {
-            return Err(Error::Invalid("BAD_TICKET_NETWORK"));
+            return Err(Error::Rpc(RpcFailure::BadTicketNetwork));
         }
         let id = node_id(&ticket.claims.subject);
         let mut next = Entry {
@@ -356,13 +357,13 @@ impl Store {
             next.cached |= old.cached;
             if next.ticket == old.ticket {
                 if old.denied && proven {
-                    return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
+                    return Err(Error::Rpc(RpcFailure::LocalMemberRevoked));
                 }
                 next.proven |= old.proven;
                 next.denied |= old.denied;
             }
         } else if self.entries.len() == CAPACITY {
-            return Err(Error::Invalid("AUTHORIZATION_STORE_FULL"));
+            return Err(Error::Rpc(RpcFailure::AuthorizationStoreFull));
         }
         if self.entries.get(&id) == Some(&next) {
             return Ok(());
@@ -454,7 +455,7 @@ mod tests {
         assert!(store.denied(&first));
         assert!(matches!(
             store.remember(first.clone(), false, true, false),
-            Err(Error::Invalid("LOCAL_MEMBER_REVOKED"))
+            Err(Error::Rpc(RpcFailure::LocalMemberRevoked))
         ));
         store.remember(first.clone(), false, false, false).unwrap();
         assert!(store.denied(&first));
@@ -499,7 +500,7 @@ mod tests {
         assert!(store.denied(&permanent));
         assert!(matches!(
             store.remember(permanent, false, true, false),
-            Err(Error::Invalid("LOCAL_MEMBER_REVOKED"))
+            Err(Error::Rpc(RpcFailure::LocalMemberRevoked))
         ));
     }
 
@@ -576,7 +577,7 @@ mod tests {
         assert_eq!(store.resources(), CAPACITY);
         assert!(matches!(
             store.remember(ticket(999, 1), true, false, false),
-            Err(Error::Invalid("AUTHORIZATION_STORE_FULL"))
+            Err(Error::Rpc(RpcFailure::AuthorizationStoreFull))
         ));
         store.expire(100).unwrap();
         drop(store);
@@ -643,11 +644,11 @@ mod tests {
         assert!(resources.durable_floors > 0);
         assert!(matches!(
             receiver.check_member_lease(peer, 1000, false),
-            Err(Error::Invalid("AUTHORIZATION_STORE_POISONED"))
+            Err(Error::Rpc(RpcFailure::AuthorizationStorePoisoned))
         ));
         assert!(matches!(
             receiver.poll(1001, 1000),
-            Err(Error::Invalid("AUTHORIZATION_STORE_POISONED"))
+            Err(Error::Rpc(RpcFailure::AuthorizationStorePoisoned))
         ));
     }
 }

@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::{Cached, Datagram, Endpoint, Node, Pending};
 #[cfg(target_os = "linux")]
 use crate::validated_native_direct;
@@ -591,7 +592,7 @@ impl Node {
                     ));
                 }
                 if matches!(envelope.payload, Payload::ServiceObject { .. }) && !service_enabled {
-                    return Err(Error::Invalid("SERVICE_NOT_ENABLED"));
+                    return Err(Error::Rpc(RpcFailure::ServiceNotEnabled));
                 }
                 let peer = if initial || introduces_member {
                     if known.is_some_and(|peer| peer != envelope.origin) {

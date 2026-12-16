@@ -19,6 +19,7 @@
 //! bytes and claim schema stay unchanged: only a Guest `authority_proof` moved from a
 //! Root grant to that cap reference.
 
+use crate::RpcFailure;
 pub mod grant;
 pub mod issuer;
 
@@ -223,7 +224,7 @@ impl AddressClaim {
     /// Structural validity plus the author signature over the exact signed bytes.
     pub fn verify(&self) -> Result<()> {
         let key = VerifyingKey::from_bytes(&self.author_public)
-            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_AUTHOR_KEY"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::ManagementBadAuthorKey))?;
         let signature = Signature::from_slice(&self.signature)
             .map_err(|_| Error::Invalid("MANAGEMENT_BAD_CLAIM_SIGNATURE"))?;
         key.verify_strict(&self.input()?, &signature)

@@ -5,6 +5,7 @@
 //! slots reserved for `Deny`/`Revoke`, while a full global or per-key budget denies only
 //! that item. No capacity path sets the global `unavailable` flag. That flag is restored
 //! only from persistence corruption and then keeps the whole plane fail closed.
+use crate::RpcFailure;
 use super::{Kind, Record};
 use crate::{
     Error, NetworkId, Result,
@@ -381,7 +382,7 @@ impl State {
         restoring: bool,
     ) -> Result<Apply> {
         if self.unavailable {
-            return Err(Error::Invalid("POLICY_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::PolicyUnavailable));
         }
         let id = fact.record.id()?;
         if let Some(old) = self.entries.get(&id) {
@@ -1092,7 +1093,7 @@ mod tests {
         assert_eq!(restored.decision(key(), &m, WALL, 0), Decision::Unavailable);
         assert!(matches!(
             restored.accept(event(&a[1], 1, Effect::Allow, vec![]), &m, WALL, 0),
-            Err(Error::Invalid("POLICY_UNAVAILABLE"))
+            Err(Error::Rpc(RpcFailure::PolicyUnavailable))
         ));
 
         let row = s.snapshot().pop().unwrap();

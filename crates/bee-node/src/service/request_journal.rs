@@ -1,4 +1,5 @@
 //! 本地管理请求的有界持久记录。
+use bee_core::RpcFailure;
 use super::{mgmt_api::Unique, runtime};
 use crate::fs::read_protected as protected;
 use bee_core::{Error, Result};
@@ -279,7 +280,7 @@ impl Journal {
             record.outcome.is_none() || wall < record.created.saturating_add(WINDOW)
         });
         if self.contents.records.len() >= LIMIT {
-            return Err(Error::Invalid("RESOURCE_EXHAUSTED"));
+            return Err(Error::Rpc(RpcFailure::ResourceExhausted));
         }
         if self.contents.records.contains_key(&key) {
             return Err(CORRUPT);

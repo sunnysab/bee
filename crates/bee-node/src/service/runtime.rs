@@ -1,4 +1,5 @@
 //! 常驻成员运行时，在部署方指定的 namespace 中运行。
+use bee_core::RpcFailure;
 mod gateway;
 mod network;
 mod transit;
@@ -255,7 +256,7 @@ fn maintain_proxies(
             Ok(plan) if !plan.backends.is_empty() => {
                 managed.apply(plan, Instant::now() + Duration::from_secs(2));
             }
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => managed.proxy.pause(),
+            Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => managed.proxy.pause(),
             _ => managed.proxy.disable(),
         }
     }
@@ -494,7 +495,7 @@ fn maintain_exposures(
             Ok(()) => {
                 entries.insert(id, entry);
             }
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => {
+            Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => {
                 entry.proxy.pause();
                 entries.insert(id, entry);
             }
@@ -1312,7 +1313,7 @@ fn configure_member_peering(
         let enrollment = node
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("PEERING_LOCAL_TICKET_DENIED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringLocalTicketDenied))?;
         let ticket = enrollment.own.clone();
         let roots = enrollment.roots.clone();
         node.configure_peering(
@@ -2156,7 +2157,7 @@ async fn serve_config(
                     next_proxy_refresh = now;
                 }
                 if node.service_pending() {
-                    if matches!(&command, Err(Error::Invalid("SERVICE_COMMIT_BUSY"))) {
+                    if matches!(&command, Err(Error::Rpc(RpcFailure::ServiceCommitBusy))) {
                         queued_command = Some(Some(super::control::Request {
                             bytes,
                             reply,
@@ -2253,7 +2254,7 @@ async fn serve_config(
     if let Some((response, reply)) = deferred_response {
         let response = match &service_cleanup {
             Ok(()) => response,
-            Err(_) => Err(Error::Invalid("SERVICE_PERSISTENCE_FAILED")),
+            Err(_) => Err(Error::Rpc(RpcFailure::ServicePersistenceFailed)),
         };
         reply_to(reply, response);
     }

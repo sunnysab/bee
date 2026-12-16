@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::*;
 use crate::{Limits, Node, enrollment, management};
 use bee_core::management::OpId;
@@ -696,7 +697,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     assert_eq!(count, 0);
     assert!(matches!(
         publication,
-        Err(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::ManagementServiceUnauthorized))
     ));
     assert!(candidates.is_empty());
     let resources = resources.unwrap();
@@ -769,7 +770,7 @@ fn naturally_expired_member_history_prevents_reissuing_the_same_request() {
         .unwrap();
     assert!(matches!(
         issue(session.request(), ticket, f.config(), &f.root, WALL + 2),
-        Err(Error::Invalid("REJOIN_IDENTITY_REUSED"))
+        Err(Error::Rpc(RpcFailure::RejoinIdentityReused))
     ));
     assert_eq!(std::fs::read(f.dir.join("root.state")).unwrap(), before);
 }
@@ -1061,7 +1062,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     assert_eq!(state.next_root_sequence().unwrap(), 909);
     assert!(matches!(
         issue(&request, new_ticket, f.config(), &f.root, WALL),
-        Err(Error::Invalid("REJOIN_IDENTITY_REUSED"))
+        Err(Error::Rpc(RpcFailure::RejoinIdentityReused))
     ));
     // Deliver the verified current governance image to the other fixture before startup.
     let mut store = management::store::Store::open(
@@ -1250,7 +1251,7 @@ fn stale_context_mutations_and_expiry_never_create_a_target() {
         Session::begin(f.context.clone())
             .unwrap()
             .complete(&cached, WALL, &target),
-        Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"))
+        Err(Error::Rpc(RpcFailure::RejoinContextMismatch))
     ));
     assert!(!target.exists());
     for offset in [
@@ -1276,7 +1277,7 @@ fn stale_context_mutations_and_expiry_never_create_a_target() {
     session.started = Instant::now() - SESSION_LIMIT;
     assert!(matches!(
         session.complete(&bundle, WALL, &target),
-        Err(Error::Invalid("REJOIN_SESSION_EXPIRED"))
+        Err(Error::Rpc(RpcFailure::RejoinSessionExpired))
     ));
     assert!(!target.exists());
     let (session, mut bundle) = f.attempt();
@@ -1357,7 +1358,7 @@ fn every_persistence_cutoff_prevents_startup_and_disallows_directory_reuse() {
         let (retry, response) = f.attempt();
         assert!(matches!(
             retry.complete(&response, WALL, &target),
-            Err(Error::Invalid("REJOIN_TARGET_EXISTS"))
+            Err(Error::Rpc(RpcFailure::RejoinTargetExists))
         ));
     }
     assert_eq!(std::fs::read(old.join("sentinel")).unwrap(), old_bytes);
@@ -1425,7 +1426,7 @@ fn failed_validation_leaves_governance_unchanged_and_removed_identity_cannot_be_
             &f.root,
             WALL
         ),
-        Err(Error::Invalid("REJOIN_IDENTITY_REUSED"))
+        Err(Error::Rpc(RpcFailure::RejoinIdentityReused))
     ));
     drop(bundle);
 }

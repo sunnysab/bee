@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use bee_core::management::GovernanceError;
 use bee_core::{Error, NodeId, Result, identity::Trust, label::Action};
 
@@ -141,7 +142,7 @@ impl AccessGate {
         let own = state.members.get(&local, state.wall, now)?;
         let remote = state.members.get(&peer, state.wall, now)?;
         if data && (!own.data || !remote.data) {
-            return Err(Error::Invalid("DATA_DENIED"));
+            return Err(Error::Rpc(RpcFailure::DataDenied));
         }
         Ok(())
     }
@@ -184,7 +185,7 @@ impl AccessGate {
                 if let Some(hops) = hops {
                     for endpoint in [hops.first(), hops.last()].into_iter().flatten() {
                         if !trust.member(endpoint)?.data {
-                            return Err(Error::Invalid("DATA_DENIED"));
+                            return Err(Error::Rpc(RpcFailure::DataDenied));
                         }
                         // The local node is a relay, so it need not have DATA permission.
                         #[cfg(any(target_os = "linux", windows))]
@@ -197,7 +198,7 @@ impl AccessGate {
                 #[cfg(any(target_os = "linux", windows))]
                 self.check_member_lease(enrollment, local, source, now, true)?;
                 if !trust.member(&source)?.data || !trust.member(&local)?.data {
-                    return Err(Error::Invalid("DATA_DENIED"));
+                    return Err(Error::Rpc(RpcFailure::DataDenied));
                 }
             }
         }
@@ -330,7 +331,7 @@ impl AccessGate {
         peer: NodeId,
         now: u64,
     ) -> Result<()> {
-        let denied = Error::Invalid("BENCH_MANAGED_IP_POLICY_REQUIRED");
+        let denied = Error::Rpc(RpcFailure::BenchManagedIpPolicyRequired);
         if !self.local_packet_acl.is_empty() {
             return Err(denied);
         }
@@ -343,7 +344,7 @@ impl AccessGate {
                 view.address_for(local, ipv6, wall).is_some()
                     && view.address_for(peer, ipv6, wall).is_some()
             }) {
-                return Err(Error::Invalid("BENCH_ADDRESS_UNCONFIRMED"));
+                return Err(Error::Rpc(RpcFailure::BenchAddressUnconfirmed));
             }
         }
         Ok(())

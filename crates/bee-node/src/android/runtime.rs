@@ -2,6 +2,7 @@
 //!
 //! 配置的形状与校验在 [`super::config`]；这里只关心节点怎么活。
 
+use bee_core::RpcFailure;
 use super::{config, view};
 use crate::{Limits, Node, journal::Journal};
 use bee_core::management::GovernanceError;
@@ -160,7 +161,7 @@ pub(super) fn build_node(
         .collect::<Result<Vec<_>>>()?;
     let root = config::hex32(&config.management.root)?;
     if !roots.contains(&root) {
-        return Err(Error::Invalid("UNKNOWN_AUTHORITY"));
+        return Err(Error::Rpc(RpcFailure::UnknownAuthority));
     }
     let network: NetworkId = own.claims.network;
     let mut members = Members::new(network, roots)?;

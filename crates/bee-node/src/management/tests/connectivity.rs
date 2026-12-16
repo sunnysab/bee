@@ -6,6 +6,7 @@
 //! state and a suspended publication can only be asserted through the slot refusing a second
 //! enable, never through a mapping answer. The DHT case explicitly injects one answer through the
 //! existing mapping fixture and makes no real-gateway claim.
+use bee_core::RpcFailure;
 use super::*;
 #[cfg(feature = "connectivity-dht")]
 use crate::{
@@ -240,7 +241,7 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     });
     assert!(matches!(
         lab.nodes[0].enable_port_mapping(binding(*local.ip()), &handle),
-        Err(Error::Invalid("PORT_MAPPING_POLICY_DENIED"))
+        Err(Error::Rpc(RpcFailure::PortMappingPolicyDenied))
     ));
     assert!(
         lab.nodes[0].port_mapping.is_none(),

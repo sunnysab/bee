@@ -1,4 +1,5 @@
 //! Actorless regression tests for the shared Native participation decision.
+use bee_core::RpcFailure;
 use super::{
     MemberFence, batch_valid, lock, managed_policy_allows, member_fence_current,
     native_participation_allows, wait_tests::diagnostic_fixture,
@@ -232,7 +233,7 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
     assert!(!ticket_renewed.current_at(renewed.management_deadline.unwrap()));
     assert!(matches!(
         node.admit_member_ticket(old_ticket, WALL + 3, 3000),
-        Err(Error::Invalid("STALE_REVISION"))
+        Err(Error::Rpc(RpcFailure::StaleRevision))
     ));
     let state = node.enrollment.as_ref().unwrap();
     assert_eq!(state.own, ticket);
@@ -557,7 +558,7 @@ fn native_participation_refuses_signed_revocation_despite_live_management_policy
 
 #[test]
 fn native_participation_fails_closed_on_authorization_store_error() {
-    let unhealthy = Err(Error::Invalid("AUTHORIZATION_STORE_POISONED"));
+    let unhealthy = Err(Error::Rpc(RpcFailure::AuthorizationStorePoisoned));
     assert!(!native_participation_allows(
         Some((true, Some(DhtMode::Lookup))),
         unhealthy

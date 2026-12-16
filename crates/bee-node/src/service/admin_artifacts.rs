@@ -1,4 +1,5 @@
 //! Admin-only adapters for Authority tickets and the fresh-identity rejoin owner.
+use bee_core::RpcFailure;
 use super::{
     control::MAX_INPUT,
     mgmt_api::{BAD, DENIED, UNAVAILABLE, typed},
@@ -20,7 +21,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-const SIGNER_UNAVAILABLE: Error = Error::Invalid("SIGNER_UNAVAILABLE");
+const SIGNER_UNAVAILABLE: Error = Error::Rpc(RpcFailure::SignerUnavailable);
 const TICKET_POP_DOMAIN: &[u8] = b"bee-admin-ticket-admit-v1\0";
 // Keep space for the largest request ID, replay key and fixed import envelope.
 const MAX_REJOIN_BYTES: usize = (MAX_INPUT - 768) / 4 * 3;
@@ -292,11 +293,11 @@ impl Rejoin {
         let p: Prepare = typed(params)?;
         let checkpoint = state.head();
         if p.checkpoint_id.is_some_and(|id| id.0 != checkpoint.1) {
-            return Err(Error::Invalid("STALE_VERSION"));
+            return Err(Error::Rpc(RpcFailure::StaleVersion));
         }
         self.expire();
         if self.attempt.is_some() {
-            return Err(Error::Invalid("REJOIN_BUSY"));
+            return Err(Error::Rpc(RpcFailure::RejoinBusy));
         }
         let realm = node.config_realm().ok_or(UNAVAILABLE)?;
         let enrollment = node.enrollment.as_ref().ok_or(UNAVAILABLE)?;
@@ -334,7 +335,7 @@ impl Rejoin {
     ) -> Result<impl FnOnce() -> Result<Value> + use<>> {
         let Import { rejoin_id, package } = typed(params)?;
         if package.len() > MAX_REJOIN_BYTES.div_ceil(3) * 4 {
-            return Err(Error::Invalid("REQUEST_TOO_LARGE"));
+            return Err(Error::Rpc(RpcFailure::RequestTooLarge));
         }
         let bytes = decode_base64(&package, MAX_REJOIN_BYTES)?;
         self.expire();
@@ -343,10 +344,10 @@ impl Rejoin {
             .as_ref()
             .filter(|a| a.id == rejoin_id.0 && a.admin == admin)
         else {
-            return Err(Error::Invalid("NOT_FOUND"));
+            return Err(Error::Rpc(RpcFailure::NotFound));
         };
         if attempt.root != state.root() || attempt.epoch != state.epoch() {
-            return Err(Error::Invalid("STALE_VERSION"));
+            return Err(Error::Rpc(RpcFailure::StaleVersion));
         }
         let attempt = self.attempt.take().expect("checked attempt");
         let directory = format!("rejoin-{}", hex(&attempt.id));

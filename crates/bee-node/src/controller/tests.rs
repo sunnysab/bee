@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::*;
 use crate::autonomy::tests::Lab;
 use crate::telemetry::Counter;
@@ -1609,7 +1610,7 @@ fn install_admission_failures_do_not_allocate_sign_or_send() {
             node.trust.members.get_mut(&source).unwrap().data = false;
             let denied = node.install(vec![source, peer], 60, WALL + 5, 5000);
             assert!(
-                matches!(denied, Err(Error::Invalid("DATA_DENIED"))),
+                matches!(denied, Err(Error::Rpc(RpcFailure::DataDenied))),
                 "{stage:?} authorization before admission: {denied:?}"
             );
             node.trust.members.get_mut(&source).unwrap().data = true;

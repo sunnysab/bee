@@ -1,4 +1,5 @@
 //! Private member deadline snapshots; no socket or actor authority.
+use bee_core::RpcFailure;
 use crate::Node;
 use bee_core::{Error, Result};
 use std::time::{Duration, Instant};
@@ -33,7 +34,7 @@ impl MemberFence {
             || (next.management_head.0 == self.management_head.0
                 && next.management_head.1 != self.management_head.1)
         {
-            return Err(Error::Invalid("NOT_AUTHORIZED"));
+            return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         let (wall, sampled) = if self.wall_at(at) >= next.wall_at(at) {
             (self.wall, self.sampled)
@@ -98,7 +99,7 @@ impl Node {
         let mut anchor = self
             .native_member_anchor
             .try_lock()
-            .map_err(|_| Error::Invalid("NOT_AUTHORIZED"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::NotAuthorized))?;
         let sampled = Instant::now();
         let now = self.native_member_now(now);
         let wall = self
@@ -118,7 +119,7 @@ impl Node {
             .active()
             .then(|| view.state.member(&self.id(), wall))
             .flatten()
-            .ok_or(Error::Invalid("NOT_AUTHORIZED"))?;
+            .ok_or(Error::Rpc(RpcFailure::NotAuthorized))?;
         let management_deadline = if management_member.expires == bee_core::management::PERMANENT {
             None
         } else {
@@ -126,25 +127,25 @@ impl Node {
                 .expires
                 .checked_sub(wall)
                 .and_then(|seconds| seconds.checked_mul(1000))
-                .ok_or(Error::Invalid("NOT_AUTHORIZED"))?
+                .ok_or(Error::Rpc(RpcFailure::NotAuthorized))?
                 .saturating_sub(999);
             Some(
                 sampled
                     .checked_add(Duration::from_millis(millis))
-                    .ok_or(Error::Invalid("NOT_AUTHORIZED"))?,
+                    .ok_or(Error::Rpc(RpcFailure::NotAuthorized))?,
             )
         };
         let state = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         state.authorization.ensure_healthy()?;
         let ticket = state
             .members
             .ticket(&self.id())
-            .ok_or(Error::Invalid("NOT_AUTHORIZED"))?;
+            .ok_or(Error::Rpc(RpcFailure::NotAuthorized))?;
         if ticket != &state.own || state.authorization.denied(ticket) {
-            return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
+            return Err(Error::Rpc(RpcFailure::LocalMemberRevoked));
         }
         self.trust.member(&self.id())?;
         let remaining = state.members.remaining(&self.id(), wall, now)?;
@@ -174,7 +175,7 @@ impl Node {
         };
         anchor.fence = Some(merged);
         if !merged.current_at(Instant::now()) {
-            return Err(Error::Invalid("NOT_AUTHORIZED"));
+            return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         Ok(merged)
     }

@@ -2,6 +2,7 @@
 //!
 //! Secret material, derived keys and the seed collection do not implement `Debug`, `Display` or
 //! serde. Nothing here logs, counts or exports credentials.
+use bee_core::RpcFailure;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     identity::node_id,
@@ -305,7 +306,7 @@ impl DiscoverySeeds {
         if self.tickets.len() == ids.len() {
             Ok(())
         } else {
-            Err(Error::Invalid("DISCOVERY_SEED_NOT_PINNED"))
+            Err(Error::Rpc(RpcFailure::DiscoverySeedNotPinned))
         }
     }
 }

@@ -1,3 +1,4 @@
+use crate::RpcFailure;
 use super::{Handshake, NeighborSession, REKEY_SECS, Session};
 use crate::{Error, NodeId, PathId, Result, SessionScope, identity::Trust, random};
 use std::{
@@ -190,7 +191,7 @@ impl DirectEndpoint {
             return Err(Error::Invalid("DCO_BAD_ENDPOINT"));
         }
         if !trust.member(&self.local)?.data || !trust.member(&self.peer)?.data {
-            return Err(Error::Invalid("DATA_DENIED"));
+            return Err(Error::Rpc(RpcFailure::DataDenied));
         }
         if next != self.peer && (!trust.member(&next)?.relay || self.ttl < 2) {
             return Err(Error::Invalid("DCO_RELAY_DENIED"));

@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use bee::network::{MemberAccess, MemberPackage};
 use bee_core::{Error, Result, identity::node_id};
 use bee_node::management_rpc::{decode, hex};
@@ -32,7 +33,7 @@ pub(in crate::cli) struct Member {
 
 impl Member {
     fn subject(&self) -> Result<[u8; 32]> {
-        decode(&self.public.to_ascii_lowercase()).map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))
+        decode(&self.public.to_ascii_lowercase()).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))
     }
 }
 

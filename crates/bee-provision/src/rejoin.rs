@@ -1,4 +1,5 @@
 //! 从受保护的本地配置启动重新入网会话或签发证明。
+use bee_core::RpcFailure;
 use bee_core::{
     Error, Result,
     membership::{TICKET_LEN, Ticket},
@@ -56,7 +57,7 @@ struct IssuerConfig {
 }
 
 fn bad() -> Error {
-    Error::Invalid("REJOIN_BAD_PROOF")
+    Error::Rpc(RpcFailure::RejoinBadProof)
 }
 
 /// 创建仅在当前进程存活的申请，并返回配置指定的发布目录。

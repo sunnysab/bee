@@ -992,7 +992,7 @@ pub(crate) mod tests {
     /// The stable error code of one refusal, so a test names the predicate that failed.
     pub(super) fn code<T>(result: Result<T>) -> &'static str {
         match result.err() {
-            Some(Error::Invalid(code)) => code,
+            Some(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) => error.code(),
             // A success is reported as such instead of panicking, so a test can assert the
             // absence of a refusal where that is the expected outcome.
             None => "OK",

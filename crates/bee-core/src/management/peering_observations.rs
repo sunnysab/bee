@@ -3,6 +3,7 @@
 //! 调用方先验证声明签名及签发资格，传入稳定的声明范围标识；更新后必须先
 //! 持久化本状态，再发布任何授权视图。读取或持久化失败时须关闭对应关系。
 
+use crate::RpcFailure;
 use super::{OpId, State};
 use crate::peering::GrantPurpose;
 use crate::{Error, Result};
@@ -151,7 +152,7 @@ impl PeeringObservationStore {
         let (floor, op) = entry.denied.ok_or(Error::Invalid("PEERING_NO_DENIAL"))?;
         let approval = governance
             .peering_approval(&key)
-            .ok_or(Error::Invalid("PEERING_APPROVAL_REQUIRED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringApprovalRequired))?;
         let a = &approval.approval;
         if entry.paused
             || !a.enabled

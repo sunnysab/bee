@@ -1,4 +1,5 @@
 //! Demand-driven Planner → existing Noise/Installer → READY Manager integration.
+use bee_core::RpcFailure;
 use crate::{Node, ReadyTransport};
 #[cfg(target_os = "linux")]
 use bee_core::PeerContextId;
@@ -724,7 +725,7 @@ impl Node {
             let state = &mut node
                 .enrollment
                 .as_mut()
-                .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+                .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?
                 .controller;
             state.manager.set_mode(mode)
         })
@@ -744,7 +745,7 @@ impl Node {
             let state = &mut node
                 .enrollment
                 .as_mut()
-                .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+                .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?
                 .controller;
             state.manager.configure_aggregate(config)
         })
@@ -838,7 +839,7 @@ impl Node {
         let state = &mut self
             .enrollment
             .as_mut()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?
             .controller;
         if state.targets.contains_key(&peer) {
             return Ok(());
@@ -871,7 +872,7 @@ impl Node {
         let e = self
             .enrollment
             .as_mut()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         let Some(target) = e.controller.targets.remove(&peer) else {
             return Ok(());
         };

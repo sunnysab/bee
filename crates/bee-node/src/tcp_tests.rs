@@ -1,4 +1,5 @@
 //! TCP attach seams: explicit protocol/monotonic clocks, edge-only cleanup and late ABORT bounds.
+use bee_core::RpcFailure;
 use crate::{
     Node,
     experiment::{WALL, ipv4, path, pump, session, setup_hop},
@@ -531,7 +532,7 @@ fn repeated_replacement_cleans_only_the_replaced_edge_and_stays_bounded() {
     let (client, _client) = stream::lab_pair(500).unwrap();
     assert!(matches!(
         nodes[0].attach_tcp([9; 32], 0, r_addr, client, WALL, 500),
-        Err(Error::Invalid("NOT_AUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     let (client, _client) = stream::lab_pair(500).unwrap();
     let stranger = SocketAddr::from(([127, 0, 0, 1], 1));

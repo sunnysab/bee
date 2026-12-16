@@ -1,4 +1,5 @@
 //! 同一活会话内交换两行公开签名材料。输入、输出和诊断共享截止时间。
+use bee_core::RpcFailure;
 use bee::member::rejoin::{self, MAX_BUNDLE, SESSION_LIMIT};
 use bee_core::{Error, Result};
 use bee_node::management_rpc::hex;
@@ -22,7 +23,7 @@ pub(crate) struct Options {
 }
 
 fn bad() -> Error {
-    Error::Invalid("REJOIN_BAD_PROOF")
+    Error::Rpc(RpcFailure::RejoinBadProof)
 }
 
 fn unhex(bytes: &[u8], max: usize) -> Result<Vec<u8>> {
@@ -69,7 +70,7 @@ fn write_until(fd: i32, mut bytes: &[u8], deadline: Instant) -> Result<()> {
     while !bytes.is_empty() {
         let remaining = deadline
             .checked_duration_since(Instant::now())
-            .ok_or(Error::Invalid("REJOIN_SESSION_EXPIRED"))?;
+            .ok_or(Error::Rpc(RpcFailure::RejoinSessionExpired))?;
         // SAFETY: bytes 在调用期间可读，长度与传入值一致。
         let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
         if count > 0 {
@@ -127,7 +128,7 @@ fn receive(deadline: Instant) -> Result<Vec<u8>> {
     loop {
         let remaining = deadline
             .checked_duration_since(Instant::now())
-            .ok_or(Error::Invalid("REJOIN_SESSION_EXPIRED"))?;
+            .ok_or(Error::Rpc(RpcFailure::RejoinSessionExpired))?;
         let mut fd = libc::pollfd {
             fd: libc::STDIN_FILENO,
             events: libc::POLLIN,
@@ -149,7 +150,7 @@ fn receive(deadline: Instant) -> Result<Vec<u8>> {
             return Err(error.into());
         }
         if ready == 0 {
-            return Err(Error::Invalid("REJOIN_SESSION_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::RejoinSessionExpired));
         }
         let mut chunk = [0u8; 4096];
         // SAFETY: chunk 在调用期间可写且长度与传入值一致。
@@ -261,7 +262,7 @@ mod tests {
         let result = write_until(writer.as_raw_fd(), b"public request\n", started + wait);
         assert!(matches!(
             result,
-            Err(Error::Invalid("REJOIN_SESSION_EXPIRED"))
+            Err(Error::Rpc(RpcFailure::RejoinSessionExpired))
         ));
         assert!(started.elapsed() >= wait);
     }

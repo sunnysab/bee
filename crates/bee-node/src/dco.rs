@@ -1,4 +1,5 @@
 use bee_core::{
+    RpcFailure,
     identity::Trust,
     session::{
         Handshake,
@@ -87,17 +88,17 @@ impl Preference {
         };
         // 仅在授权和绑定前降级，异常响应不能当作缺少能力。
         if let Err(error) = check {
-            let reason = match error.kind() {
-                io::ErrorKind::NotFound => "DCO_FAMILY_NOT_FOUND",
-                io::ErrorKind::Unsupported => "DCO_FEATURES_UNSUPPORTED",
-                io::ErrorKind::PermissionDenied => "DCO_PERMISSION_DENIED",
-                io::ErrorKind::TimedOut => "DCO_CHECK_TIMEOUT",
+            let failure = match error.kind() {
+                io::ErrorKind::NotFound => RpcFailure::DcoFamilyNotFound,
+                io::ErrorKind::Unsupported => RpcFailure::DcoFeaturesUnsupported,
+                io::ErrorKind::PermissionDenied => RpcFailure::DcoPermissionDenied,
+                io::ErrorKind::TimedOut => RpcFailure::DcoCheckTimeout,
                 _ => return Err(error.into()),
             };
             if self != Self::Auto {
-                return Err(bee_core::Error::Invalid(reason));
+                return Err(failure.into());
             }
-            selection.fallback_reason = Some(reason);
+            selection.fallback_reason = Some(failure.reason());
         }
         Ok(selection)
     }

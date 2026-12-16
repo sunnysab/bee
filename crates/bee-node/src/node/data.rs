@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::{Endpoint, Node, Received};
 use crate::{
     Action, E2ePayload, EpochId, Error, Ingress, IngressMode, NodeId, PathId, Result, SessionScope,
@@ -293,7 +294,7 @@ impl Node {
                         #[cfg(not(any(target_os = "linux", windows)))]
                         {
                             let _ = message;
-                            return Err(Error::Invalid("BENCH_UNSUPPORTED"));
+                            return Err(Error::Rpc(RpcFailure::BenchUnsupported));
                         }
                     }
                 };
@@ -487,7 +488,7 @@ impl Node {
             return Err(Error::Invalid("MODE_DOWNGRADE"));
         }
         if !self.trust.member(&route.peer)?.data || !self.trust.member(&self.id())?.data {
-            return Err(Error::Invalid("DATA_DENIED"));
+            return Err(Error::Rpc(RpcFailure::DataDenied));
         }
         self.transports
             .neighbors

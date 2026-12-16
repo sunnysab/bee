@@ -217,173 +217,25 @@ fn governance_code(reason: GovernanceError) -> RpcFailure {
 
 fn failure(id: Value, failure: Error) -> Value {
     let reason = failure.code();
-    let code = match failure {
-        Error::Rpc(reason) => {
-            let message = reason.to_string();
-            return error_with_reason(id, reason.code(), reason.reason(), &message);
+    let category = match failure {
+        Error::Rpc(failure) => {
+            let message = failure.to_string();
+            return error_with_reason(id, failure.code(), failure.reason(), &message);
         }
-        Error::Invalid("INVALID_ARGUMENT") => RpcFailure::InvalidArgument,
-        Error::Invalid("IDEMPOTENCY_CONFLICT") => RpcFailure::IdempotencyConflict,
-        Error::Invalid("STALE_VERSION") => RpcFailure::StaleVersion,
-        Error::Invalid("WAIT_TIMEOUT") => RpcFailure::WaitTimeout,
-        Error::Invalid("CURSOR_EXPIRED") => RpcFailure::CursorExpired,
-        Error::Invalid("RESOURCE_EXHAUSTED") => RpcFailure::ResourceExhausted,
-        Error::Invalid("RESTART_REQUIRED") => RpcFailure::RestartRequired,
-        Error::Invalid("NOT_FOUND") => RpcFailure::NotFound,
-        Error::Invalid("CONFLICT") => RpcFailure::Conflict,
-        Error::Invalid("UNSUPPORTED") => RpcFailure::Unsupported,
-        Error::Invalid("PERMISSION_DENIED") => RpcFailure::PermissionDenied,
-        Error::Invalid("SIGNER_UNAVAILABLE") => RpcFailure::SignerUnavailable,
-        Error::Invalid("INTERNAL") => RpcFailure::Internal,
-        Error::Invalid("REQUEST_TOO_LARGE") => RpcFailure::RequestTooLarge,
-        Error::Invalid("MANAGEMENT_WORKER_BUSY_OR_STOPPED" | "MANAGEMENT_WORKER_STOPPED") => {
-            RpcFailure::ManagementWorkerBusyOrStopped
-        }
-        Error::Invalid(
-            "SERVICE_STATE_UNAVAILABLE"
-            | "GUEST_STATE_UNAVAILABLE"
-            | "SERVICE_STATE_POISONED"
-            | "SERVICE_COMMIT_STOPPED"
-            | "POLICY_UNAVAILABLE",
-        ) => RpcFailure::ManagementUnavailable,
-        Error::Invalid("SERVICE_SEQUENCE_EXHAUSTED") => RpcFailure::ServiceSequenceExhausted,
-        Error::Invalid("SERVICE_PERSISTENCE_FAILED") => RpcFailure::ServicePersistenceFailed,
-        Error::Invalid("REJOIN_BAD_PROOF") => RpcFailure::RejoinBadProof,
-        Error::Invalid("REJOIN_CONTEXT_MISMATCH") => RpcFailure::RejoinContextMismatch,
-        Error::Invalid("REJOIN_IDENTITY_REUSED") => RpcFailure::RejoinIdentityReused,
-        Error::Invalid("TRANSIT_ISSUER_DENIED" | "PEERING_ISSUER_UNAVAILABLE") => {
-            RpcFailure::SignerUnavailable
-        }
-        Error::Invalid(
-            "TRANSIT_APPROVAL_DENIED"
-            | "TRANSIT_SCOPE_DENIED"
-            | "TRANSIT_REVISION_DENIED"
-            | "TRANSIT_HOLDER_DENIED"
-            | "PEERING_MEMBER_INACTIVE"
-            | "PEERING_APPROVAL_REQUIRED"
-            | "PEERING_ISSUER_NOT_DELEGATED",
-        ) => RpcFailure::PermissionDenied,
-        Error::Invalid("PEERING_BAD_VIEW" | "PEERING_CLOCK_ROLLBACK") => {
-            RpcFailure::ManagementUnavailable
-        }
-        Error::Invalid("MANAGEMENT_GUEST_DUAL_STACK_REQUIRED") => RpcFailure::Conflict,
-        Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT") => RpcFailure::PermissionDenied,
-        Error::Invalid("SERVICE_NOT_ENABLED" | "SERVICE_REQUIRES_ENROLLMENT") => {
-            RpcFailure::SignerUnavailable
-        }
-        Error::Invalid("SERVICE_COMMIT_BUSY") => RpcFailure::ServiceCommitBusy,
-        Error::Invalid("BENCH_RUN_NOT_FOUND" | "DISCOVERY_SEED_NOT_PINNED") => RpcFailure::NotFound,
-        Error::Invalid(
-            "BENCH_MANAGED_IP_POLICY_REQUIRED"
-            | "BENCH_UNSUPPORTED"
-            | "CONNECTIVITY_DHT_FEATURE_DISABLED"
-            | "CONNECTIVITY_MAPPING_FEATURE_DISABLED",
-        ) => RpcFailure::Unsupported,
-        Error::Invalid("BENCH_NO_READY_PATH" | "BENCH_CHANNEL_UNAVAILABLE" | "BENCH_BUSY") => {
-            RpcFailure::Conflict
-        }
-        Error::Invalid(
-            "BENCH_ADDRESS_UNCONFIRMED"
-            | "BENCH_ADDRESS_UNKNOWN_OR_CONFLICT"
-            | "BENCH_NO_RETURN_PATH"
-            | "BENCH_PATH_CHANGED",
-        ) => RpcFailure::Conflict,
-        Error::Invalid("DATA_DENIED" | "NOT_AUTHORIZED" | "LOCAL_MEMBER_REVOKED") => {
-            RpcFailure::PermissionDenied
-        }
-        Error::Invalid("STALE_REVISION" | "GUEST_GRANT_SUPERSEDED") => RpcFailure::StaleVersion,
-        Error::Invalid("REVISION_CONFLICT" | "GUEST_GRANT_CONFLICT") => RpcFailure::Conflict,
-        Error::Invalid("REJOIN_TARGET_EXISTS") => RpcFailure::RejoinTargetExists,
-        Error::Invalid("REJOIN_SESSION_EXPIRED") => RpcFailure::RejoinSessionExpired,
-        Error::Invalid("REJOIN_BUSY") => RpcFailure::RejoinBusy,
-        Error::Invalid("AUTHORIZATION_STORE_FULL" | "GUEST_PROOF_RESOURCE_LIMIT") => {
-            RpcFailure::ResourceExhausted
-        }
-        Error::Invalid(
-            "GUEST_BUDGET_EXHAUSTED"
-            | "GUEST_BUDGET_FULL"
-            | "GUEST_RATE_TABLE_FULL"
-            | "GUEST_TOTAL_FLOW_LIMIT"
-            | "EXPOSURE_RESTORE_CAPACITY",
-        ) => RpcFailure::ResourceExhausted,
-        Error::Invalid(
-            "GUEST_MANAGEMENT_UNAVAILABLE"
-            | "AUTHORIZATION_STORE_POISONED"
-            | "MEMBERSHIP_NOT_ENABLED",
-        ) => RpcFailure::ManagementUnavailable,
-        Error::Invalid(
-            "BAD_TICKET_NETWORK"
-            | "UNKNOWN_AUTHORITY"
-            | "BAD_SIGNATURE"
-            | "BAD_PUBLIC_KEY"
-            | "TICKET_NOT_VALID_NOW"
-            | "GRANT_EXPIRED"
-            | "GRANT_REVOKED"
-            | "GRANT_ISSUER_NOT_CURRENT"
-            | "GUEST_KEY_HAS_MEMBER_HISTORY"
-            | "GUEST_EPOCH_NOT_CURRENT"
-            | "GUEST_CAP_MEMBER_NOT_DATA"
-            | "GUEST_CAP_POLICY_NOT_CURRENT"
-            | "GUEST_MANAGEMENT_ISSUER_NOT_PERMITTED"
-            | "GUEST_MANAGEMENT_POLICY_DISABLED"
-            | "GUEST_MANAGEMENT_LEASE_EXCEEDED"
-            | "GUEST_MANAGEMENT_MEMBER_NOT_DATA"
-            | "GUEST_MANAGEMENT_ACL_DENY",
-        ) => RpcFailure::PermissionDenied,
-        Error::Invalid("DCO_FAMILY_NOT_FOUND" | "DCO_FEATURES_UNSUPPORTED") => {
-            RpcFailure::Unsupported
-        }
-        Error::Invalid("DCO_INCOMPATIBLE_CONFIG") => RpcFailure::InvalidArgument,
-        Error::Invalid("DCO_PERMISSION_DENIED") => RpcFailure::PermissionDenied,
-        Error::Invalid("DCO_CHECK_TIMEOUT") => RpcFailure::ManagementUnavailable,
-        Error::Invalid("RELOAD_BUSY") => RpcFailure::ReloadBusy,
-        Error::Invalid("PEERING_ISSUER_RATE_LIMITED") => RpcFailure::RateLimited,
-        Error::Invalid("TRANSIT_TIME_DENIED") => RpcFailure::Conflict,
-        Error::Invalid(
-            "PEERING_CERT_EXPIRED"
-            | "PEERING_GRANT_EXPIRED"
-            | "PEERING_DELEGATION_EXPIRED"
-            | "PEERING_LOCAL_TICKET_DENIED",
-        ) => RpcFailure::PermissionDenied,
         Error::Governance(reason) => governance_code(reason),
-        Error::Invalid(
-            "MANAGEMENT_BAD_SIGNATURE"
-            | "MANAGEMENT_BAD_ROOT_SEAL"
-            | "MANAGEMENT_BAD_AUTHOR_KEY"
-            | "MANAGEMENT_SERVICE_UNAUTHORIZED"
-            | "UNAUTHORIZED_REVOCATION"
-            | "INSTANCE_NOT_DELEGATED"
-            | "PUBLISHER_NOT_DATA"
-            | "REGISTRY_ISSUER_NOT_CURRENT"
-            | "EXPOSURE_ISSUER_NOT_CURRENT",
-        ) => RpcFailure::PermissionDenied,
-        Error::Invalid("MANAGEMENT_PROPOSAL_QUEUE_FULL") => {
-            RpcFailure::ManagementProposalQueueFull
-        }
-        Error::Invalid("MANAGEMENT_BUSY" | "MANAGEMENT_COMMIT_BUSY") => {
-            RpcFailure::ManagementBusy
-        }
-        Error::Invalid(
-            "MANAGEMENT_HEAD_SEQUENCE_EXHAUSTED" | "MANAGEMENT_QUEUE_FULL",
-        ) => RpcFailure::ResourceExhausted,
-        Error::Invalid("STUN_RATE_LIMITED") => RpcFailure::RateLimited,
-        Error::Invalid(
-            "DHT_BOOTSTRAP_NOT_PERMITTED"
-            | "DISCOVERY_POLICY_DENIED"
-            | "PORT_MAPPING_POLICY_DENIED",
-        ) => RpcFailure::PermissionDenied,
+        Error::Capacity(_) => RpcFailure::ResourceExhausted,
+        Error::Identifier(_) | Error::Invalid(_) => RpcFailure::InvalidArgument,
         Error::OutcomeUnknown {
             operation: bee_core::UncertainOperation::RejoinPublish,
             ..
         } => RpcFailure::RejoinPublishUncertain,
         Error::OutcomeUnknown { .. } => RpcFailure::ResultUnknown,
-        Error::Capacity(_) => RpcFailure::ResourceExhausted,
-        Error::Identifier(_) => RpcFailure::InvalidArgument,
-        Error::Invalid(_) => RpcFailure::InvalidArgument,
-        _ => RpcFailure::Internal,
+        Error::Io(_) | Error::Wire(_) | Error::Control(_) | Error::Noise(_) => {
+            RpcFailure::Internal
+        }
     };
-    let message = code.to_string();
-    error_with_reason(id, code.code(), reason, &message)
+    let message = category.to_string();
+    error_with_reason(id, category.code(), reason, &message)
 }
 
 pub(super) struct Context<'a> {
@@ -514,7 +366,7 @@ fn close_attempt(
     let (Some(log), Some(attempt)) = (log.as_mut(), attempt) else {
         return;
     };
-    let reason = if matches!(error, Error::Invalid("RESOURCE_EXHAUSTED")) {
+    let reason = if matches!(error, Error::Rpc(RpcFailure::ResourceExhausted)) {
         audit::Reason::ResourceExhausted
     } else {
         audit::Reason::Internal
@@ -610,7 +462,7 @@ fn stream_authorize(stream: &Stream, node: &Node, wall: u64) -> std::result::Res
                     | GovernanceError::ViewUnavailable
                     | GovernanceError::NotEnabled,
                 )
-                | Error::Invalid("POLICY_UNAVAILABLE"),
+                | Error::Rpc(RpcFailure::PolicyUnavailable),
             ) => Emit::Wait,
             (_, err) => Emit::Close(err),
         });
@@ -652,7 +504,7 @@ fn stream_emit(stream: &Stream, node: &Node, wall: u64) -> Emit {
         return subscribed(stream, state);
     }
     if state.epoch() != stream.epoch {
-        return Emit::Close(Error::Invalid("CURSOR_EXPIRED"));
+        return Emit::Close(Error::Rpc(RpcFailure::CursorExpired));
     }
     let next = stream.seq.saturating_add(1);
     let (head, _) = state.head();
@@ -660,7 +512,7 @@ fn stream_emit(stream: &Stream, node: &Node, wall: u64) -> Emit {
         return Emit::Wait;
     }
     if head.saturating_sub(stream.seq) > STREAM_LAG {
-        return Emit::Close(Error::Invalid("CURSOR_EXPIRED"));
+        return Emit::Close(Error::Rpc(RpcFailure::CursorExpired));
     }
     // 只取 `State::commits_from` 与 `State::commit_id` 里已经发布的记录，不把当前
     // digest 或物化状态冒充历史条目。
@@ -670,11 +522,11 @@ fn stream_emit(stream: &Stream, node: &Node, wall: u64) -> Emit {
         .next()
         .filter(|commit| commit.seq == next);
     let Some(commit) = commit else {
-        return Emit::Close(Error::Invalid("CURSOR_EXPIRED"));
+        return Emit::Close(Error::Rpc(RpcFailure::CursorExpired));
     };
     let commit_id = match (state.commit_id(next), commit.id()) {
         (Some(persisted), Ok(computed)) if persisted == computed => persisted,
-        _ => return Emit::Close(Error::Invalid("CURSOR_EXPIRED")),
+        _ => return Emit::Close(Error::Rpc(RpcFailure::CursorExpired)),
     };
     Emit::Frame {
         next,
@@ -858,7 +710,7 @@ impl TransitIssue {
             self.destination.into(),
         )?;
         if scope.approved_revision(authorized(node)?)? != self.revision.0 {
-            return Err(Error::Invalid("STALE_VERSION"));
+            return Err(Error::Rpc(RpcFailure::StaleVersion));
         }
         let grant = node.issue_transit_grant(self.holder.0, scope, wall, now)?;
         Ok(json!({
@@ -935,14 +787,14 @@ fn connectivity_patch(method: Method, params: Value, reload: &Reload) -> Result<
                 _ => return Err(BAD),
             };
             if !cfg!(feature = "connectivity-mapping") {
-                return Err(Error::Invalid("UNSUPPORTED"));
+                return Err(Error::Rpc(RpcFailure::Unsupported));
             }
             ("connectivity.mapping", value, p.base_generation)
         }
         Method::ConnectivityDhtSet => {
             let p: DhtSet = typed(params)?;
             if !cfg!(feature = "connectivity-dht") {
-                return Err(Error::Invalid("UNSUPPORTED"));
+                return Err(Error::Rpc(RpcFailure::Unsupported));
             }
             (
                 "connectivity.dht",
@@ -953,7 +805,7 @@ fn connectivity_patch(method: Method, params: Value, reload: &Reload) -> Result<
         Method::ConnectivitySeedsReplace => {
             let p: SeedsReplace = typed(params)?;
             if !cfg!(feature = "connectivity-dht") {
-                return Err(Error::Invalid("UNSUPPORTED"));
+                return Err(Error::Rpc(RpcFailure::Unsupported));
             }
             (
                 "connectivity.seeds",
@@ -1187,7 +1039,7 @@ impl Dispatcher {
     /// UNSUPPORTED，包括历史结果回读。停止只移出运行表，不受这个开关限制。
     fn exposure_available(&self, method: Method) -> Result<()> {
         if method.is_exposure_write() && !self.exposure_enabled {
-            return Err(Error::Invalid("UNSUPPORTED"));
+            return Err(Error::Rpc(RpcFailure::Unsupported));
         }
         Ok(())
     }
@@ -1311,7 +1163,7 @@ impl Dispatcher {
         } = request;
         let id = json!(id);
         let Some(method) = Method::parse(&method) else {
-            let _ = reply.send(failure(id, Error::Invalid("UNSUPPORTED")));
+            let _ = reply.send(failure(id, Error::Rpc(RpcFailure::Unsupported)));
             return None;
         };
         // 禁用发生在检查历史结果之前：已落盘的终态也不能越过本机开关。
@@ -1372,7 +1224,7 @@ impl Dispatcher {
         }
         if method == Method::EventsSubscribe {
             let Some(subscription) = subscription else {
-                let _ = reply.send(failure(id, Error::Invalid("INVALID_ARGUMENT")));
+                let _ = reply.send(failure(id, Error::Rpc(RpcFailure::InvalidArgument)));
                 return None;
             };
             self.subscribe(
@@ -1390,7 +1242,7 @@ impl Dispatcher {
             .and_then(|key| self.recorded(key, journal_wall));
         if let Some(cached) = recorded_entry {
             let response = if Some(cached.digest) != digest {
-                failure(id, Error::Invalid("IDEMPOTENCY_CONFLICT"))
+                failure(id, Error::Rpc(RpcFailure::IdempotencyConflict))
             } else if let Some(mut response) = cached.outcome.clone() {
                 response["id"] = id;
                 if method == Method::RejoinPrepare
@@ -1430,7 +1282,7 @@ impl Dispatcher {
         }
         if let Some((key, digest)) = identity.zip(digest) {
             if self.pending.is_some() {
-                let _ = reply.send(failure(id, Error::Invalid("RESOURCE_EXHAUSTED")));
+                let _ = reply.send(failure(id, Error::Rpc(RpcFailure::ResourceExhausted)));
                 return None;
             }
             let Some(mut journal) = self.journal.take() else {
@@ -1579,13 +1431,13 @@ impl Dispatcher {
                     && (matches!(&self.pending, Some(Pending::Intent { request, .. }) if request.key != key)
                         || matches!(&self.pending, Some(Pending::Outcome { .. }))));
             return Err(if readable {
-                Error::Invalid("NOT_FOUND")
+                Error::Rpc(RpcFailure::NotFound)
             } else {
                 UNAVAILABLE
             });
         };
         if entry.digest != digest {
-            return Err(Error::Invalid("IDEMPOTENCY_CONFLICT"));
+            return Err(Error::Rpc(RpcFailure::IdempotencyConflict));
         }
         if let Some(response) = &entry.outcome {
             if let Some(value) = response.get("result") {
@@ -1649,7 +1501,7 @@ impl Dispatcher {
                     let trail = self.trail(method, principal, attempt);
                     self.finish_execution(
                         trail,
-                        Err(Error::Invalid("SERVICE_COMMIT_BUSY")),
+                        Err(Error::Rpc(RpcFailure::ServiceCommitBusy)),
                         reply,
                         id,
                         key,
@@ -1719,7 +1571,7 @@ impl Dispatcher {
                         let mut authority = self
                             .authority
                             .take()
-                            .ok_or(Error::Invalid("SIGNER_UNAVAILABLE"))?;
+                            .ok_or(Error::Rpc(RpcFailure::SignerUnavailable))?;
                         Ok(tokio::task::spawn_blocking(move || {
                             let result = authority.sign(reference, claims, wall);
                             (Some(authority), result)
@@ -1807,14 +1659,14 @@ impl Dispatcher {
                 // 服务与访客对象共用一个存储 worker；忙碌是可重试的暂时状态。
                 let retryable = matches!(
                     (trail.method, &err),
-                    (Method::ConnectivityStun, Error::Invalid("STUN_RATE_LIMITED"))
-                        | (Method::RejoinPrepare, Error::Invalid("REJOIN_BUSY"))
+                    (Method::ConnectivityStun, Error::Rpc(RpcFailure::StunRateLimited))
+                        | (Method::RejoinPrepare, Error::Rpc(RpcFailure::RejoinBusy))
                 ) || (trail.method.is_reload()
-                    && matches!(&err, Error::Invalid("RELOAD_BUSY")))
+                    && matches!(&err, Error::Rpc(RpcFailure::ReloadBusy)))
                     || (trail.method.is_proposal()
-                        && matches!(&err, Error::Invalid("MANAGEMENT_PROPOSAL_QUEUE_FULL")))
+                        && matches!(&err, Error::Rpc(RpcFailure::ManagementProposalQueueFull)))
                     || (trail.method.is_object_write()
-                        && matches!(&err, Error::Invalid("SERVICE_COMMIT_BUSY")));
+                        && matches!(&err, Error::Rpc(RpcFailure::ServiceCommitBusy)));
                 // Exposure 启动与租约声明共用已知拒绝映射：容量是终态资源拒绝，退役以及
                 // 授权范围与 plan 解析出的服务不一致都是冲突。
                 let err = if matches!(
@@ -1838,11 +1690,11 @@ impl Dispatcher {
                             | "SERVICE_INSTANCE_CAPACITY"
                             | "LOCAL_SERVICE_BUDGET"
                             | "REVOCATION_ANCHOR_CAPACITY",
-                        ) => Error::Invalid("RESOURCE_EXHAUSTED"),
+                        ) => Error::Rpc(RpcFailure::ResourceExhausted),
                         Error::Invalid("REGISTRY_UNAVAILABLE") => UNAVAILABLE,
-                        Error::Invalid("UNKNOWN_TARGET") => Error::Invalid("NOT_FOUND"),
+                        Error::Invalid("UNKNOWN_TARGET") => Error::Rpc(RpcFailure::NotFound),
                         Error::Invalid("INSTANCE_DEFINITION_STALE") => {
-                            Error::Invalid("STALE_VERSION")
+                            Error::Rpc(RpcFailure::StaleVersion)
                         }
                         other => other,
                     }
@@ -1929,7 +1781,7 @@ impl Dispatcher {
                         Ok(attempt) => self.finish_intent(request, attempt, context),
                         Err(err) => {
                             self.records = self.journal.as_ref().map(Journal::view);
-                            let response = if matches!(err, Error::Invalid("RESOURCE_EXHAUSTED")) {
+                            let response = if matches!(err, Error::Rpc(RpcFailure::ResourceExhausted)) {
                                 failure(request.id, err)
                             } else {
                                 error(request.id, "INTERNAL", "Request was not sent to the owner")
@@ -2120,7 +1972,7 @@ impl Dispatcher {
                                 }
                                 error(request.id, "RESULT_UNKNOWN", "Daemon is stopping")
                             }
-                            Err(err @ Error::Invalid("RESOURCE_EXHAUSTED")) => {
+                            Err(err @ Error::Rpc(RpcFailure::ResourceExhausted)) => {
                                 failure(request.id, err)
                             }
                             Err(_) => {
@@ -2251,7 +2103,7 @@ impl Dispatcher {
             {
                 let _ = waiter
                     .reply
-                    .send(failure(waiter.id, Error::Invalid("RESOURCE_EXHAUSTED")));
+                    .send(failure(waiter.id, Error::Rpc(RpcFailure::ResourceExhausted)));
             } else {
                 self.waiters.push(waiter);
             }
@@ -2291,7 +2143,7 @@ impl Dispatcher {
                 && !stream.reply.as_ref().is_some_and(Sender::is_closed)
         });
         if self.streams.len() >= MAX_STREAMS {
-            let _ = reply.send(failure(id, Error::Invalid("RESOURCE_EXHAUSTED")));
+            let _ = reply.send(failure(id, Error::Rpc(RpcFailure::ResourceExhausted)));
             return;
         }
         let index = self.streams.len();
@@ -2615,7 +2467,7 @@ impl Dispatcher {
                 }
                 #[cfg(not(feature = "connectivity-dht"))]
                 {
-                    Err(Error::Invalid("UNSUPPORTED"))
+                    Err(Error::Rpc(RpcFailure::Unsupported))
                 }
             }
             Method::ConfigGet => {
@@ -2746,7 +2598,7 @@ impl Dispatcher {
                 let state = authorized(node)?;
                 let member = state
                     .member(&key(&params, "node")?, wall)
-                    .ok_or(Error::Invalid("NOT_FOUND"))?;
+                    .ok_or(Error::Rpc(RpcFailure::NotFound))?;
                 Ok(json!({"head":head_ref(state),"member":member_value(member)}))
             }
             Method::AclEvaluate => {
@@ -2905,7 +2757,7 @@ impl Dispatcher {
             | Method::GuestRevoke
             | Method::TicketsIssue
             | Method::TicketsRevoke
-            | Method::RejoinImport => Err(Error::Invalid("UNSUPPORTED")),
+            | Method::RejoinImport => Err(Error::Rpc(RpcFailure::Unsupported)),
         }
     }
 
@@ -3045,7 +2897,7 @@ impl Dispatcher {
                 // 审计曾启用但写入句柄已丢失：不把不可用解释为空日志。
                 Err(UNAVAILABLE)
             } else {
-                Err(Error::Invalid("UNSUPPORTED"))
+                Err(Error::Rpc(RpcFailure::Unsupported))
             };
         };
         // 窗口为空时边界为 null/null；内部用 0 表示没有可跟的序号。
@@ -3055,7 +2907,7 @@ impl Dispatcher {
         if after_seq.is_some_and(|seq| seq.0 < oldest.saturating_sub(1)) {
             // 0 允许作为起点；只有比 `oldest - 1` 更早才能确认那一段已不可见。
             // 不带 `after_seq` 的查询始终从整个可见窗口开始；大于 `latest` 返回空页。
-            return Err(Error::Invalid("CURSOR_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::CursorExpired));
         }
         let mut binding = Sha256::new();
         binding.update(admin.network);
@@ -3071,7 +2923,7 @@ impl Dispatcher {
             .count();
         let start = self.offset(method, cursor.as_deref(), &binding, now)?;
         if start > matched {
-            return Err(Error::Invalid("CURSOR_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::CursorExpired));
         }
         let items = audit
             .retained()
@@ -3217,7 +3069,7 @@ impl Dispatcher {
             .map(|cursor| {
                 self.token_body(method.as_str().as_bytes(), binding, cursor, now)
                     .map(|offset| offset as usize)
-                    .ok_or(Error::Invalid("CURSOR_EXPIRED"))
+                    .ok_or(Error::Rpc(RpcFailure::CursorExpired))
             })
             .transpose()
             .map(Option::unwrap_or_default)
@@ -3234,7 +3086,7 @@ impl Dispatcher {
             .count();
         if count < page.items.len() {
             if count == 0 {
-                return Err(Error::Invalid("RESOURCE_EXHAUSTED"));
+                return Err(Error::Rpc(RpcFailure::ResourceExhausted));
             }
             page.items.truncate(count);
             page.more = true;
@@ -3385,9 +3237,9 @@ fn exposure_lease(params: &Value, node: &Node, wall: u64, recorded: bool) -> Res
 /// 服务不一致都是冲突。
 fn exposure_failure(err: Error) -> Error {
     match err {
-        Error::Invalid("EXPOSURE_CAPACITY") => Error::Invalid("RESOURCE_EXHAUSTED"),
+        Error::Invalid("EXPOSURE_CAPACITY") => Error::Rpc(RpcFailure::ResourceExhausted),
         Error::Invalid("EXPOSURE_RETIRED" | "EXPOSURE_VERSION_CHANGED") => {
-            Error::Invalid("CONFLICT")
+            Error::Rpc(RpcFailure::Conflict)
         }
         other => other,
     }
@@ -3400,14 +3252,14 @@ fn exposure_failure(err: Error) -> Error {
 /// 保持当前终态策略。
 fn proxy_failure(err: Error) -> Error {
     match err {
-        Error::Invalid("SERVICE_PROXY_CAPACITY") => Error::Invalid("RESOURCE_EXHAUSTED"),
+        Error::Invalid("SERVICE_PROXY_CAPACITY") => Error::Rpc(RpcFailure::ResourceExhausted),
         Error::Invalid(
             "SERVICE_PROXY_RESOURCE_OR_DUPLICATE"
             | "VIP_CONFLICT"
             | "SERVICE_PROXY_ADDRESS_CONFLICT",
-        ) => Error::Invalid("CONFLICT"),
+        ) => Error::Rpc(RpcFailure::Conflict),
         Error::Io(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            Error::Invalid("CONFLICT")
+            Error::Rpc(RpcFailure::Conflict)
         }
         Error::Invalid("SERVICE_ACL_DENIED" | "SERVICE_DEFINITION_UNAVAILABLE") => DENIED,
         other => other,
@@ -3501,7 +3353,7 @@ fn authorize(
     let (params, target) = input;
     let Some(admin) = admin else {
         if !method.is_public_read() {
-            return Err(Error::Invalid("UNSUPPORTED"));
+            return Err(Error::Rpc(RpcFailure::Unsupported));
         }
         if method == Method::ManagementHead
             && (params.get("author_public").is_some() || params.get("capability_proof").is_some())
@@ -3981,7 +3833,7 @@ fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {
     if now < waiter.deadline {
         return None;
     }
-    let mut response = failure(waiter.id.clone(), Error::Invalid("WAIT_TIMEOUT"));
+    let mut response = failure(waiter.id.clone(), Error::Rpc(RpcFailure::WaitTimeout));
     response["error"]["details"] = if pending {
         Value::Null
     } else {

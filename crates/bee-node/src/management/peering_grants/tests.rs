@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::*;
 use crate::{autonomy::tests::Lab, management::sync::Packet};
 use bee_core::{
@@ -137,7 +138,7 @@ fn fixture(local: bool) -> (Lab, MemberGrant) {
             true,
             WALL
         ),
-        Err(Error::Invalid("PEERING_ISSUER_NOT_DELEGATED"))
+        Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))
     ));
     service
         .enable_peering_grants(signer, vec![delegation(d.clone(), &lab.dir)], true, WALL)
@@ -279,7 +280,7 @@ fn self_issuance_protects_the_reservation_and_respects_live_denial() {
     observations.save(file).unwrap();
     assert!(matches!(
         node.install_local_grant(context, issued, WALL + 5, 5000),
-        Err(Error::Invalid("PEERING_APPROVAL_REQUIRED"))
+        Err(Error::Rpc(RpcFailure::PeeringApprovalRequired))
     ));
 }
 
@@ -455,7 +456,7 @@ fn transit_requires_separate_approval_and_honors_revocation() {
         TransitScope::for_declaration(&d.declaration, d.audience, source, destination).unwrap();
     assert!(matches!(
         node.issue_transit_grant(holder, scope, WALL + 5, 5000),
-        Err(Error::Invalid("TRANSIT_APPROVAL_DENIED"))
+        Err(Error::Rpc(RpcFailure::TransitApprovalDenied))
     ));
     let approval = scope
         .approval(1, bee_core::management::OpId::NONE, true)
@@ -553,7 +554,7 @@ fn transit_requires_separate_approval_and_honors_revocation() {
     let node = &mut lab.nodes[0];
     assert!(matches!(
         node.receive_management(holder, &renewal, WALL + 12, 12_000),
-        Err(Error::Invalid("TRANSIT_APPROVAL_DENIED"))
+        Err(Error::Rpc(RpcFailure::TransitApprovalDenied))
     ));
     expected.revision = scope
         .approved_revision(node.authorized_config().unwrap())
@@ -561,6 +562,6 @@ fn transit_requires_separate_approval_and_honors_revocation() {
     assert!(query(&expected).is_err());
     assert!(matches!(
         node.issue_transit_grant(holder, scope, WALL + 12, 12_000),
-        Err(Error::Invalid("TRANSIT_APPROVAL_DENIED"))
+        Err(Error::Rpc(RpcFailure::TransitApprovalDenied))
     ));
 }

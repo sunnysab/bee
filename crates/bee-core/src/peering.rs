@@ -1,3 +1,4 @@
+use crate::RpcFailure;
 mod declaration;
 mod grant;
 mod link;
@@ -286,7 +287,7 @@ impl PeeringTrust {
         let claims = &ticket.claims;
         let expires = cert_expires.min(claims.expires);
         if expires <= wall {
-            return Err(Error::Invalid("PEERING_CERT_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::PeeringCertExpired));
         }
         let monotonic = |expires: u64| now.saturating_add((expires - wall).saturating_mul(1000));
         let ticket_deadline = self

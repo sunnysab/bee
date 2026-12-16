@@ -1,4 +1,5 @@
 //! Owner-polled rendezvous. A challenge hit hands a tuple to Cookie/Noise, never to routing.
+use bee_core::RpcFailure;
 use super::*;
 use crate::{Datagram, Endpoint};
 use bee_core::control::{Candidate, Envelope};
@@ -1396,14 +1397,14 @@ impl Node {
         }
         check?;
         if !self.trust.member(&e.origin)?.data || !self.trust.member(&self.id())?.data {
-            return Err(Error::Invalid("DATA_DENIED"));
+            return Err(Error::Rpc(RpcFailure::DataDenied));
         }
         // Receiving a request never issues dial credit: only Directory may open a local round.
         // A bounded pending proposal lets the owner's next fair candidate join the same round.
         let p = &mut self
             .enrollment
             .as_mut()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?
             .autonomy
             .punch;
         let fresh_request = *phase == 0
@@ -1540,7 +1541,7 @@ impl Node {
         let p = &mut self
             .enrollment
             .as_mut()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?
             .autonomy
             .punch;
         p.expire_deferred(wall, now);
@@ -1907,7 +1908,7 @@ impl Node {
         self.check_member_lease(self.id(), now, false)?;
         self.check_discovery_management(peer, wall, now)?;
         if !self.trust.member(&peer)?.data || !self.trust.member(&self.id())?.data {
-            return Err(Error::Invalid("DATA_DENIED"));
+            return Err(Error::Rpc(RpcFailure::DataDenied));
         }
         *stage = "announcement";
         self.punch_check_entries(peer, *announcement, entries, wall, now, None)?;

@@ -1,4 +1,5 @@
 //! 已认证的动态通道承载许可续期、持有人停用和独立的治理根撤销查询。
+use bee_core::RpcFailure;
 use super::{DynamicLink, Node};
 use bee_core::{
     Error, Result,
@@ -59,7 +60,7 @@ impl DynamicLink {
         }
         found
             .then_some(())
-            .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))
+            .ok_or(Error::Rpc(RpcFailure::TransitScopeDenied))
     }
 
     fn remember_withdrawal(&mut self, index: usize, withdrawal: TransitWithdrawal) {
@@ -219,7 +220,7 @@ impl Node {
                 .peekable();
             let (_, _, grant) = matches
                 .peek()
-                .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))?;
+                .ok_or(Error::Rpc(RpcFailure::TransitScopeDenied))?;
             // 同一组候选已核对同一治理根，签名绑定整个批准版本，不依赖特定持有人。
             withdrawal.verify(grant)?;
             let slots: Vec<_> = matches.map(|(other, i, _)| (other, i)).collect();
@@ -355,7 +356,7 @@ impl Node {
             .transit_grants
             .iter()
             .position(|current| current.same_authorization(&grant))
-            .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))?;
+            .ok_or(Error::Rpc(RpcFailure::TransitScopeDenied))?;
         if link.transit_withdrawals.contains_key(&index) {
             return Err(Error::Invalid("TRANSIT_WITHDRAWN"));
         }
@@ -437,7 +438,7 @@ impl Node {
                 config
                     .local_declaration
                     .as_deref()
-                    .ok_or(Error::Invalid("TRANSIT_SCOPE_DENIED"))?,
+                    .ok_or(Error::Rpc(RpcFailure::TransitScopeDenied))?,
                 config.local_grant.audience,
                 id.local_root,
                 id.local_node,

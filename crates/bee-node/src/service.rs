@@ -1,4 +1,5 @@
 //! Opt-in service control plane. Durable admission precedes publication or a positive ACL answer.
+use bee_core::RpcFailure;
 mod admin_artifacts;
 mod audit;
 pub mod bridge;
@@ -482,7 +483,7 @@ impl Plane {
     fn advance(&mut self, wall: u64, now: u64) -> Result<()> {
         self.advance_state(wall, now)?;
         if !self.incoming.is_empty() {
-            return Err(Error::Invalid("SERVICE_COMMIT_BUSY"));
+            return Err(Error::Rpc(RpcFailure::ServiceCommitBusy));
         }
         Ok(())
     }
@@ -491,7 +492,7 @@ impl Plane {
         self.complete()?;
         self.store.ensure_healthy()?;
         if self.store.unavailable()? {
-            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
         if !self
             .checked_expiry_through
@@ -576,7 +577,7 @@ impl Plane {
             self.persist(candidate)?;
         }
         if result == Apply::CapacityDenied {
-            return Err(Error::Invalid("POLICY_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::PolicyUnavailable));
         }
         Ok(result)
     }
@@ -593,7 +594,7 @@ impl Plane {
         {
             return Ok(());
         }
-        Err(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::ManagementServiceUnauthorized))
     }
     /// Exact (mask, scope) proof for this record, derived from its typed body only.
     fn scoped(&self, state: &management::State, r: &Record, wall: u64) -> bool {
@@ -746,12 +747,12 @@ impl Plane {
         let member = members.get(&identity.id(), wall, now)?;
         if self.sequence.is_empty() {
             self.store.reserve(64)?;
-            return Err(Error::Invalid("SERVICE_COMMIT_BUSY"));
+            return Err(Error::Rpc(RpcFailure::ServiceCommitBusy));
         }
         let sequence = self
             .sequence
             .next()
-            .ok_or(Error::Invalid("SERVICE_SEQUENCE_EXHAUSTED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceSequenceExhausted))?;
         let r = Record::signed(
             identity,
             RecordClaims {
@@ -907,7 +908,7 @@ impl Plane {
                 || self.registry.unavailable()
                 || self.store.unavailable().unwrap_or(true),
             healthy: match self.store.ensure_healthy() {
-                Ok(()) | Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => true,
+                Ok(()) | Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => true,
                 Err(_) => false,
             },
             pending: self.store.busy() || !self.incoming.is_empty(),
@@ -932,7 +933,7 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let mut p = Plane::open(
             path,
             &e.members,
@@ -963,7 +964,7 @@ impl Node {
             self.flush_service().await?;
             match self.service_advance(wall, now) {
                 Ok(()) => {}
-                Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => {}
+                Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => {}
                 Err(error) => return Err(error),
             }
             if !self.service_pending() {
@@ -986,7 +987,7 @@ impl Node {
         let plane = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         if plane.sequence.is_empty() {
             plane.store.reserve(64)?;
             Ok(true)
@@ -1031,7 +1032,7 @@ impl Node {
         let plane = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         Ok(plane.store.rows()?.len())
     }
 
@@ -1082,11 +1083,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         let r = p.sign(&self.identity, &e.members, event, expires, wall, now)?;
         let id = r.id()?;
         p.enqueue(id, &peers, None)?;
@@ -1113,11 +1114,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         p.advance(wall, now)?;
         Ok(p.policy.authorize(key, &e.members, wall, now))
     }
@@ -1126,14 +1127,14 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         p.store.ensure_healthy()?;
         if p.store.unavailable()? {
-            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
         Ok(p.policy.frontier(key, &e.members, wall, now))
     }
@@ -1154,7 +1155,7 @@ impl Node {
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         if p.store.busy() || !p.incoming.is_empty() {
             if p.incoming.len() >= QUEUE {
                 return Err(Error::Invalid("SERVICE_RECEIVE_QUEUE_FULL"));
@@ -1163,7 +1164,7 @@ impl Node {
             return Ok(());
         }
         match self.accept_service_record(ingress, r.clone(), ticket.clone(), wall, now) {
-            Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => {
+            Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => {
                 self.service_plane
                     .as_mut()
                     .expect("checked service")
@@ -1189,11 +1190,11 @@ impl Node {
         let e = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("SERVICE_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
         let p = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         let accepted = p.accept(r, ticket, &e.members, wall, now)?;
         if accepted != Apply::Duplicate {
             p.enqueue(id, &peers, Some(ingress))?;
@@ -1215,7 +1216,7 @@ impl Node {
                 break;
             };
             match self.accept_service_record(ingress, record.clone(), ticket.clone(), wall, now) {
-                Err(Error::Invalid("SERVICE_COMMIT_BUSY")) => {
+                Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => {
                     self.service_plane
                         .as_mut()
                         .expect("checked service")

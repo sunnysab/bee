@@ -1,3 +1,4 @@
+use crate::RpcFailure;
 use super::NetworkPairId;
 use crate::peering::{AddressScope, GrantPurpose, PeeringScope, effective_scope};
 use crate::{
@@ -20,9 +21,9 @@ fn ordered<T: Ord>(items: &[T]) -> bool {
 }
 fn key(public: &[u8; 32]) -> Result<()> {
     let key = ed25519_dalek::VerifyingKey::from_bytes(public)
-        .map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
     if key.is_weak() {
-        return Err(Error::Invalid("BAD_PUBLIC_KEY"));
+        return Err(Error::Rpc(RpcFailure::BadPublicKey));
     }
     Ok(())
 }

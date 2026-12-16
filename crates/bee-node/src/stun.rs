@@ -1,6 +1,7 @@
 //! Same-socket STUN Binding observation. A mapped address is a local fact: it is never
 //! membership, reachability, PATH_READY or a destination, so nothing here touches Neighbors,
 //! sessions, Labels, Counters or Core Candidates.
+use bee_core::RpcFailure;
 use super::{Bucket, Node};
 use bee_core::{Error, Result, random, transport::is_unicast_target};
 use bee_wire::{FrameKind, classify_with_stun, stun as wire_stun};
@@ -402,7 +403,7 @@ impl Node {
         }
         let now = self.stun.clock(now);
         if !self.stun.requests.take(1, now) {
-            return Err(Error::Invalid("STUN_RATE_LIMITED"));
+            return Err(Error::Rpc(RpcFailure::StunRateLimited));
         }
         let mut transaction: [u8; wire_stun::TRANSACTION_LEN] = random()?;
         for _ in 1..TRANSACTION_ID_ATTEMPTS {

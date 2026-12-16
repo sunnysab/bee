@@ -1,4 +1,5 @@
 //! Opt-in, Cookie-gated membership admission; endpoint discovery never installs a Label.
+use bee_core::RpcFailure;
 #[cfg(target_os = "linux")]
 use crate::permit::HostPermit;
 use crate::{Limits, Node, journal::Journal};
@@ -101,14 +102,14 @@ impl Enrollment {
         self.authorization.check_ticket(ticket)?;
         self.autonomy.check_ticket(ticket)?;
         if self.authorization.denied(ticket) && !ticket.claims.revoked {
-            return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
+            return Err(Error::Rpc(RpcFailure::LocalMemberRevoked));
         }
         let pending = self.authorization.pending_proof(ticket);
         let changed = next.apply(ticket.clone(), wall, now)?;
         let id = bee_core::identity::node_id(&ticket.claims.subject);
         let active = next.get(&id, wall, now).is_ok();
         if active && !changed && !prior && !pending {
-            return Err(Error::Invalid("LOCAL_MEMBER_REVOKED"));
+            return Err(Error::Rpc(RpcFailure::LocalMemberRevoked));
         }
         Ok((changed, active))
     }
@@ -396,7 +397,7 @@ impl Node {
             let state = self
                 .enrollment
                 .as_mut()
-                .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+                .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
             state.observe_time(now);
             let mut next = state.members.clone();
             let (changed, active) = state
@@ -405,6 +406,7 @@ impl Node {
                     crate::service::output::emit_level("warn", || {
                         let reason = match error {
                             Error::Invalid(code) => *code,
+                            Error::Rpc(failure) => failure.reason(),
                             _ => "MEMBER_TICKET_REJECTED",
                         };
                         serde_json::json!({"event":"ticket_rejected",
@@ -484,7 +486,7 @@ impl Node {
         let state = self
             .enrollment
             .as_mut()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         if state.records.start >= state.records.end {
             state.records = state.journal.reserve(LEASE)?;
         }
@@ -1357,7 +1359,7 @@ mod tests {
             _ => unreachable!(),
         };
         assert!(
-            matches!(result, Err(Error::Invalid(code)) if code == expected),
+            matches!(result, Err(ref error) if error.code() == expected),
             "{result:?}"
         );
         assert_eq!(receiver.stats.noise_started, started);
@@ -1591,7 +1593,7 @@ mod tests {
         );
         assert!(matches!(
             nodes[0].begin_session(r, WALL, 2),
-            Err(Error::Invalid("DATA_DENIED"))
+            Err(Error::Rpc(RpcFailure::DataDenied))
         ));
     }
     #[test]
@@ -1636,7 +1638,7 @@ mod tests {
         nodes[1].revoke_member(a, WALL, 1);
         assert!(matches!(
             nodes[1].admit_member_ticket(ticket.clone(), WALL, 1),
-            Err(Error::Invalid("LOCAL_MEMBER_REVOKED"))
+            Err(Error::Rpc(RpcFailure::LocalMemberRevoked))
         ));
         assert!(nodes[1].trust.member(&a).is_err());
         let mut claims = ticket.claims;
@@ -1769,7 +1771,7 @@ mod tests {
         assert!(receiver.trust.member(&a).is_err());
         assert!(matches!(
             receiver.admit_member_ticket(ticket.clone(), WALL, 0),
-            Err(Error::Invalid("LOCAL_MEMBER_REVOKED"))
+            Err(Error::Rpc(RpcFailure::LocalMemberRevoked))
         ));
         let mut claims = ticket.claims;
         claims.revision = 2;

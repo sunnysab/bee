@@ -1,4 +1,5 @@
 //! 成员配置的无写入预检。控制命令继续使用自己的校验入口。
+use bee_core::RpcFailure;
 use super::{connectivity, runtime, transport};
 use crate::{
     MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, bind, enrollment,
@@ -1040,6 +1041,7 @@ fn peering_config(
                             .check_peer(bee_core::native::Protocol::Udp, remote.1, address)
                             .map_err(|error| match error {
                                 Error::Invalid(code) => field.error(code),
+                                Error::Rpc(failure) => field.error(failure.reason()),
                                 other => other,
                             })?;
                     }
@@ -1469,6 +1471,7 @@ fn path_policy_config(
     }
     let compiled = policy.compile().map_err(|error| match error {
         Error::Invalid(code) => field.error(code),
+        Error::Rpc(failure) => field.error(failure.reason()),
         other => other,
     })?;
     Ok((Some(compiled), governance))
@@ -1539,6 +1542,7 @@ fn expand_binds(
                     bind::select(table.as_ref().expect("loaded above"), Some(name), port).map_err(
                         |error| match error {
                             Error::Invalid(code) => field.error(code),
+                            Error::Rpc(failure) => field.error(failure.reason()),
                             other => other,
                         },
                     )?
@@ -1672,7 +1676,7 @@ pub(super) fn hot_options(
         let enrollment = node
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MEMBERSHIP_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         let pins = bootstraps(
             &cfg,
             node.trust.network,
@@ -2211,7 +2215,7 @@ impl Config {
                     .filter(|mapping| mapping.gateway.is_some())
                     .count();
                 if gateways != 0 && !ticket.claims.data {
-                    return Err(Error::Invalid("PEERING_LOCAL_TICKET_DENIED"));
+                    return Err(Error::Rpc(RpcFailure::PeeringLocalTicketDenied));
                 }
                 if gateways > limits.sessions.min(limits.handshakes) {
                     return Err(Error::Invalid("PEERING_HANDSHAKE_RESOURCE_LIMITED"));
@@ -2530,7 +2534,7 @@ mod routing_tests {
         let patch = serde_json::json!({"routing": {"accept_subnets": true}});
         assert!(matches!(
             crate::service::reload::flatten(&patch),
-            Err(Error::Invalid("RESTART_REQUIRED"))
+            Err(Error::Rpc(RpcFailure::RestartRequired))
         ));
         // 白名单字段仍然可热重载，说明拒绝来自字段表而不是整个 patch 被拒。
         assert!(crate::service::reload::flatten(&serde_json::json!({"packet_acl": []})).is_ok());

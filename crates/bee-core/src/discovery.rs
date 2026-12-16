@@ -3,6 +3,8 @@
 //! A hint is only a *pending probe address*: it never grants identity, reachability,
 //! a Hop key, a Session, or a validated Link. Identity comes from `membership`, and
 //! every successful probe still has to pass the existing Cookie/Noise/READY gates.
+#[cfg(test)]
+use crate::RpcFailure;
 use crate::membership::Members;
 use crate::native::{NativePermit, Protocol};
 use crate::transport::TransportKind;
@@ -913,7 +915,7 @@ mod tests {
                 wall,
                 0
             ),
-            Err(Error::Invalid("NOT_AUTHORIZED"))
+            Err(Error::Rpc(RpcFailure::NotAuthorized))
         ));
         assert!(
             directory
@@ -1128,13 +1130,13 @@ mod tests {
         // Not a member at all.
         assert!(matches!(
             directory.update(update([8; 32], 1, vec![]), &members, 1000, 0),
-            Err(Error::Invalid("NOT_AUTHORIZED"))
+            Err(Error::Rpc(RpcFailure::NotAuthorized))
         ));
         // The peer's ticket expired, so it may no longer publish hints.
         assert!(members.get(&peer, 1060, 0).is_err());
         assert!(matches!(
             directory.update(update(peer, 2, vec![]), &members, 1060, 0),
-            Err(Error::Invalid("NOT_AUTHORIZED"))
+            Err(Error::Rpc(RpcFailure::NotAuthorized))
         ));
         // Zero sequence, already expired, and too long a validity window.
         let mut zero = update(peer, 2, vec![]);

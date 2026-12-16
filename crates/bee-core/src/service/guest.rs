@@ -1,5 +1,6 @@
 //! Guest capability facts, not a session or a FullMember admission path.
 //! Positive checks still require the session layer's held-key proof and Guest-local mapping.
+use crate::RpcFailure;
 use super::{
     Kind, Record,
     grant::{Capability, Consent, Grant, Revocation, guest_service_id},
@@ -58,7 +59,7 @@ impl Management {
     /// Any pending persist or verified safety failure withdraws the whole limit.
     pub(crate) fn current(&self) -> Result<&management::State> {
         if !self.ready.load(Ordering::Acquire) || self.state.is_unavailable() {
-            return Err(Error::Invalid("GUEST_MANAGEMENT_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::GuestManagementUnavailable));
         }
         Ok(self.state.as_ref())
     }
@@ -229,7 +230,7 @@ impl State {
         member: Id,
     ) -> Result<(Id, Option<CredentialRevocation>)> {
         if self.unavailable {
-            return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::GuestStateUnavailable));
         }
         let (anchor, grant) = self
             .grant(id)
@@ -266,7 +267,7 @@ impl State {
         }
         let guest_revoked = self.revoked(2, grant.guest_id);
         if conflict && !guest_revoked {
-            return Err(Error::Invalid("GUEST_GRANT_CONFLICT"));
+            return Err(Error::Rpc(RpcFailure::GuestGrantConflict));
         }
         let revoked = if guest_revoked {
             Some(CredentialRevocation::Guest)
@@ -333,19 +334,19 @@ impl State {
         (wall, now): (u64, u64),
     ) -> Result<()> {
         if self.unavailable {
-            return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::GuestStateUnavailable));
         }
         if e.fact.expired || now >= e.deadline || e.fact.record.check_time(wall).is_err() {
-            return Err(Error::Invalid("GRANT_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::GrantExpired));
         }
         if !Self::current(&e.fact.record, m, wall, now) {
-            return Err(Error::Invalid("GRANT_ISSUER_NOT_CURRENT"));
+            return Err(Error::Rpc(RpcFailure::GrantIssuerNotCurrent));
         }
         if m.has_history(&node_id(&g.guest_public)) {
-            return Err(Error::Invalid("GUEST_KEY_HAS_MEMBER_HISTORY"));
+            return Err(Error::Rpc(RpcFailure::GuestKeyHasMemberHistory));
         }
         if self.revoked(1, id) || self.revoked(2, g.guest_id) {
-            return Err(Error::Invalid("GRANT_REVOKED"));
+            return Err(Error::Rpc(RpcFailure::GrantRevoked));
         }
         Ok(())
     }
@@ -382,7 +383,7 @@ impl State {
             Kind::GuestGrant => {
                 let g = Grant::decode_body(&r.body, self.network)?;
                 if m.has_history(&node_id(&g.guest_public)) {
-                    return Err(Error::Invalid("GUEST_KEY_HAS_MEMBER_HISTORY"));
+                    return Err(Error::Rpc(RpcFailure::GuestKeyHasMemberHistory));
                 }
             }
             Kind::Revocation => {
@@ -436,7 +437,7 @@ impl State {
     }
     fn insert(&mut self, mut fact: Snapshot) -> Result<Apply> {
         if self.unavailable {
-            return Err(Error::Invalid("GUEST_STATE_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::GuestStateUnavailable));
         }
         let id = fact.record.id()?;
         if self.facts.contains_key(&id) {
@@ -539,7 +540,7 @@ impl State {
         self.member_base(id, e, &g, m, clocks)?;
         let epoch = authorize(Key::guest_epoch());
         if epoch != Decision::Allow(g.guest_epoch) {
-            return Err(Error::Invalid("GUEST_EPOCH_NOT_CURRENT"));
+            return Err(Error::Rpc(RpcFailure::GuestEpochNotCurrent));
         }
         let lineage = self
             .management
@@ -561,7 +562,7 @@ impl State {
                 })
             {
                 if credential_version(&entry.fact.record) >= credential_version(&e.fact.record) {
-                    return Err(Error::Invalid("GUEST_GRANT_SUPERSEDED"));
+                    return Err(Error::Rpc(RpcFailure::GuestGrantSuperseded));
                 }
                 continue;
             }
@@ -582,14 +583,14 @@ impl State {
             }
         }
         if live != 1 {
-            return Err(Error::Invalid("GUEST_GRANT_CONFLICT"));
+            return Err(Error::Rpc(RpcFailure::GuestGrantConflict));
         }
         let cap = *g
             .capabilities
             .get(index)
             .ok_or(Error::Invalid("BAD_CAP_INDEX"))?;
         if !m.get(&cap.member, clocks.0, clocks.1).is_ok_and(|c| c.data) {
-            return Err(Error::Invalid("GUEST_CAP_MEMBER_NOT_DATA"));
+            return Err(Error::Rpc(RpcFailure::GuestCapMemberNotData));
         }
         let key = Key {
             resource_kind: cap.resource_kind,
@@ -604,7 +605,7 @@ impl State {
             direction: cap.direction,
         };
         if authorize(key) != Decision::Allow(cap.policy_head) {
-            return Err(Error::Invalid("GUEST_CAP_POLICY_NOT_CURRENT"));
+            return Err(Error::Rpc(RpcFailure::GuestCapPolicyNotCurrent));
         }
         self.managed(&e.fact.record, &g, &cap, clocks.0)?;
         Ok(cap)
@@ -662,30 +663,30 @@ impl State {
         let scope = Scope::Resource(resource);
         let issuer = principal_id(&record.origin);
         if !state.permits(issuer, MANAGE_ACL, scope, wall) {
-            return Err(Error::Invalid("GUEST_MANAGEMENT_ISSUER_NOT_PERMITTED"));
+            return Err(Error::Rpc(RpcFailure::GuestManagementIssuerNotPermitted));
         }
         let expiry = state
             .permission_expiry(issuer, MANAGE_ACL, scope, wall)
-            .ok_or(Error::Invalid("GUEST_MANAGEMENT_ISSUER_NOT_PERMITTED"))?;
+            .ok_or(Error::Rpc(RpcFailure::GuestManagementIssuerNotPermitted))?;
         let policy = state
             .guest_policy(&resource)
             .filter(|policy| policy.enabled)
-            .ok_or(Error::Invalid("GUEST_MANAGEMENT_POLICY_DISABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::GuestManagementPolicyDisabled))?;
         let ceiling = record
             .claims
             .issued
             .saturating_add(u64::from(policy.max_lease_secs));
         if record.claims.expires > expiry || record.claims.expires > ceiling {
-            return Err(Error::Invalid("GUEST_MANAGEMENT_LEASE_EXCEEDED"));
+            return Err(Error::Rpc(RpcFailure::GuestManagementLeaseExceeded));
         }
         if !state
             .member(&cap.member, wall)
             .is_some_and(|member| member.data)
         {
-            return Err(Error::Invalid("GUEST_MANAGEMENT_MEMBER_NOT_DATA"));
+            return Err(Error::Rpc(RpcFailure::GuestManagementMemberNotData));
         }
         if state.acl(&node_id(&grant.guest_public), &resource, wall) == Access::Deny {
-            return Err(Error::Invalid("GUEST_MANAGEMENT_ACL_DENY"));
+            return Err(Error::Rpc(RpcFailure::GuestManagementAclDeny));
         }
         Ok(())
     }
@@ -988,7 +989,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             s.capability(id, 0, &m, &mut p, WALL, 0),
-            Err(Error::Invalid("GUEST_EPOCH_NOT_CURRENT"))
+            Err(Error::Rpc(RpcFailure::GuestEpochNotCurrent))
         ));
     }
     #[test]
@@ -1010,7 +1011,7 @@ mod tests {
         s.accept(fresh, &m, WALL, 0).unwrap();
         assert!(matches!(
             s.capability(id, 0, &m, &mut p, WALL, 0),
-            Err(Error::Invalid("GUEST_GRANT_CONFLICT"))
+            Err(Error::Rpc(RpcFailure::GuestGrantConflict))
         ));
         s.accept(revoke(&owner, 38, 1, id), &m, WALL, 0).unwrap();
         assert!(s.capability(new, 0, &m, &mut p, WALL, 0).is_ok());
@@ -1033,7 +1034,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             s.accept(bad, &m, WALL, 0),
-            Err(Error::Invalid("GUEST_KEY_HAS_MEMBER_HISTORY"))
+            Err(Error::Rpc(RpcFailure::GuestKeyHasMemberHistory))
         ));
         let c = fixture("consent");
         let mut body = Consent::decode_body(&c.body).unwrap();
@@ -1210,7 +1211,7 @@ mod tests {
         let mut state = State::new(NET).unwrap();
         assert!(matches!(
             state.accept(fixture("grant"), &m, WALL, 3_600_000),
-            Err(Error::Invalid("GUEST_KEY_HAS_MEMBER_HISTORY"))
+            Err(Error::Rpc(RpcFailure::GuestKeyHasMemberHistory))
         ));
     }
 
@@ -1277,7 +1278,7 @@ mod tests {
         );
         assert!(matches!(
             s.capability(id, 0, &m, &mut p, WALL, 0),
-            Err(Error::Invalid("GRANT_REVOKED"))
+            Err(Error::Rpc(RpcFailure::GrantRevoked))
         ));
     }
 }

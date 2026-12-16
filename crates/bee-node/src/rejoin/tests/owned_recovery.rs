@@ -1,5 +1,6 @@
 //! Private libtest phases for the separately authorized loopback recovery drill.
 //! The ordinary invocation checks protocol boundaries only; it performs no recovery drill.
+use bee_core::RpcFailure;
 use super::*;
 use bee_core::{
     management::{
@@ -1075,7 +1076,7 @@ fn verify_new(
     assert_eq!(count, 0);
     assert!(matches!(
         publication,
-        Err(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::ManagementServiceUnauthorized))
     ));
     assert!(candidates.is_empty());
     let resources = resources.ok_or_else(invalid)?;

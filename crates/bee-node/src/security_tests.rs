@@ -5,6 +5,7 @@
 //! invariant than the runtime does. The single raw-IP case is `#[ignore]`d and
 //! refuses to run without an explicit `BEE_LAB_RAW_INJECTION=1` opt-in inside an
 //! isolated user/net namespace.
+use bee_core::RpcFailure;
 #[path = "abuse_tests.rs"]
 mod abuse_tests;
 
@@ -452,7 +453,7 @@ fn data_denials_do_not_consume_the_frame_or_hop_replay_window() {
         let member = node.trust.members.remove(&source).unwrap();
         assert!(matches!(
             node.datagram(from, &mut frame, WALL, 40, true),
-            Err(Error::Invalid("NOT_AUTHORIZED"))
+            Err(Error::Rpc(RpcFailure::NotAuthorized))
         ));
         node.trust.members.insert(source, member);
         assert_eq!(frame, original);

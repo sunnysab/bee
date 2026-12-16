@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use crate::device::{checked_directory, decode, protected, ticket_file, wall};
 use bee_core::membership::Ticket;
 use bee_core::{
@@ -64,7 +65,7 @@ pub(super) fn verify_with_identity(
         return Err(Error::Invalid("JOIN_TICKET_MISMATCH"));
     }
     if network_id(&invite.issuer) != config.network {
-        return Err(Error::Invalid("UNKNOWN_AUTHORITY"));
+        return Err(Error::Rpc(RpcFailure::UnknownAuthority));
     }
     let now = wall()?;
     invite.verify(config.network, &[invite.issuer], now)?;

@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::*;
 use crate::session_engine::HalfOpen;
 use bee_core::label::Binding;
@@ -140,7 +141,7 @@ fn retry_precedes_membership_signature_noise_and_state() {
     let mut frame = signal(&node, &outsider, [1; 16], retry.cookie, vec![1; 32]);
     assert!(matches!(
         node.datagram(address, &mut frame, WALL, 0, true),
-        Err(Error::Invalid("NOT_AUTHORIZED"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     assert_eq!(node.stats.signature_checks, 1);
     assert_eq!(node.stats.noise_started, 0);
@@ -193,7 +194,7 @@ fn valid_cookie_does_not_excuse_bad_signature_or_invalid_noise() {
     *bad_signature.last_mut().unwrap() ^= 1;
     assert!(matches!(
         node.datagram(address, &mut bad_signature, WALL, 0, true),
-        Err(Error::Invalid("BAD_SIGNATURE"))
+        Err(Error::Rpc(RpcFailure::BadSignature))
     ));
     empty(&node);
     let cookie = node

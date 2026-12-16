@@ -6,6 +6,7 @@
 //!
 //! 发送端与接收端都只按首块到末块这段窗口计时。时长在线上以整毫秒传，窗口不足一毫秒时
 //! 不给速率；短窗口不是稳态结果，也不是链路容量。
+use bee_core::RpcFailure;
 use crate::{IngressMode, Node, ReadyTransport, TransportKind};
 use bee_core::{EpochId, Error, NodeId, Result};
 use bee_wire::bench::{BenchMessage, MAX_CHUNK, Receive};
@@ -16,7 +17,7 @@ use std::{
 };
 
 pub(crate) fn channel(name: &str) -> Result<TransportKind> {
-    TransportKind::from_name(name).ok_or(Error::Invalid("BENCH_BAD_CHANNEL"))
+    Ok(TransportKind::from_name(name).ok_or(RpcFailure::BenchBadChannel)?)
 }
 
 const MAX_CHANNELS: usize = 4;
@@ -99,7 +100,7 @@ impl Node {
         self.check_bench_access(expected.peer, now)?;
         let actual = self.path_transport(expected.path, expected.remote_addr.is_ipv6(), now)?;
         if !same_transport(expected, &actual) {
-            return Err(Error::Invalid("BENCH_PATH_CHANGED"));
+            return Err(Error::Rpc(RpcFailure::BenchPathChanged));
         }
         let route = self.path_runtime.paths.route(expected.path, now / 1000)?;
         let IngressMode::HopAuth { epoch } = route.mode else {
@@ -297,7 +298,7 @@ impl Node {
     pub(crate) fn bench_resolve(&self, address: std::net::IpAddr, now: u64) -> Result<NodeId> {
         let view = self
             .address_view()
-            .ok_or(Error::Invalid("BENCH_ADDRESS_UNCONFIRMED"))?;
+            .ok_or(Error::Rpc(RpcFailure::BenchAddressUnconfirmed))?;
         let peer = view
             .entries
             .iter()
@@ -306,7 +307,7 @@ impl Node {
                     && entry.kind != bee_core::management::AddressClaimKind::Guest
             })
             .map(|entry| entry.node)
-            .ok_or(Error::Invalid("BENCH_ADDRESS_UNKNOWN_OR_CONFLICT"))?;
+            .ok_or(Error::Rpc(RpcFailure::BenchAddressUnknownOrConflict))?;
         if peer == self.id() {
             return Err(Error::Invalid("BAD_ENDPOINT"));
         }
@@ -325,7 +326,7 @@ impl Node {
             || !self.trust.member(&peer)?.data
             || !self.trust.member(&self.id())?.data
         {
-            return Err(Error::Invalid("DATA_DENIED"));
+            return Err(Error::Rpc(RpcFailure::DataDenied));
         }
         self.check_native()?;
         self.check_member_lease(self.id(), now, true)?;
@@ -337,11 +338,12 @@ impl Node {
             paths.retain(|path| path.kind == kind);
         }
         if paths.is_empty() {
-            return Err(Error::Invalid(if requested.is_some() {
-                "BENCH_CHANNEL_UNAVAILABLE"
+            let failure = if requested.is_some() {
+                RpcFailure::BenchChannelUnavailable
             } else {
-                "BENCH_NO_READY_PATH"
-            }));
+                RpcFailure::BenchNoReadyPath
+            };
+            return Err(failure.into());
         }
         if paths.iter().any(|path| {
             !self
@@ -350,7 +352,7 @@ impl Node {
                 .get(&(peer, path.epoch))
                 .is_some_and(|session| session.bench_enabled())
         }) {
-            return Err(Error::Invalid("BENCH_UNSUPPORTED"));
+            return Err(Error::Rpc(RpcFailure::BenchUnsupported));
         }
         paths.truncate(MAX_CHANNELS);
         let id = u32::from_be_bytes(bee_core::random::<4>()?);
@@ -360,22 +362,21 @@ impl Node {
             selected.push((path, wire_run));
         }
         self.bench
-            .start(id, peer, selected, now)
-            .map_err(Error::Invalid)?;
+            .start(id, peer, selected, now)?;
         Ok(json!({"event":"bench_started","run_id":format!("{id:08x}"),"peer":hex(&peer)}))
     }
 
     pub(crate) fn bench_status(&self, id: u32) -> Result<Value> {
         self.bench
             .status(id, false)
-            .ok_or(Error::Invalid("BENCH_RUN_NOT_FOUND"))
+            .ok_or(Error::Rpc(RpcFailure::BenchRunNotFound))
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn typed_bench_status(&self, id: u32) -> Result<Value> {
         self.bench
             .status(id, true)
-            .ok_or(Error::Invalid("BENCH_RUN_NOT_FOUND"))
+            .ok_or(Error::Rpc(RpcFailure::BenchRunNotFound))
     }
 
     /// 仅由已验证 HopAuth 和 E2E 的 DATA Deliver 调用。
@@ -393,7 +394,7 @@ impl Node {
         self.check_member_lease(source, now, true)?;
         self.check_bench_access(source, now)?;
         if !self.trust.member(&self.id())?.data || !self.trust.member(&source)?.data {
-            return Err(Error::Invalid("DATA_DENIED"));
+            return Err(Error::Rpc(RpcFailure::DataDenied));
         }
         let incoming = ReplyPath {
             transport: kind,
@@ -407,7 +408,7 @@ impl Node {
             paths.sort_by_key(|path| (path.kind != kind || path.next_hop != ingress, path.path));
             let path = paths
                 .first()
-                .ok_or(Error::Invalid("BENCH_NO_RETURN_PATH"))?;
+                .ok_or(Error::Rpc(RpcFailure::BenchNoReturnPath))?;
             self.send_bench_locked(path, &reply, now)?;
         }
         Ok(())
@@ -419,6 +420,7 @@ impl Node {
             self.send_bench_locked(path, message, now)
                 .map_err(|error| match error {
                     Error::Invalid(reason) => reason,
+                    Error::Rpc(failure) => failure.reason(),
                     _ => "BENCH_SEND_FAILED",
                 })
         });
@@ -459,16 +461,16 @@ impl State {
         peer: NodeId,
         paths: Vec<(ReadyTransport, u32)>,
         now: u64,
-    ) -> std::result::Result<(), &'static str> {
+    ) -> std::result::Result<(), RpcFailure> {
         if id == 0 || paths.is_empty() || paths.len() > MAX_CHANNELS {
-            return Err("BENCH_NO_CHANNEL");
+            return Err(RpcFailure::BenchNoChannel);
         }
         if self
             .run
             .as_ref()
             .is_some_and(|run| run.current < run.channels.len())
         {
-            return Err("BENCH_BUSY");
+            return Err(RpcFailure::BenchBusy);
         }
         for (index, (path, wire_run)) in paths.iter().enumerate() {
             if path.peer != peer
@@ -477,7 +479,7 @@ impl State {
                     .iter()
                     .any(|(prior, prior_run)| prior.path == path.path || prior_run == wire_run)
             {
-                return Err("BENCH_BAD_CHANNEL");
+                return Err(RpcFailure::BenchBadChannel);
             }
         }
         let channels = paths

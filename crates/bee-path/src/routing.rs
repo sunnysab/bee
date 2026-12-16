@@ -10,6 +10,7 @@
 //! the runtime must still install it through the existing PATH state machine and let
 //! each hop confirm its own local adjacency, ACL, HopAuth epoch and READY. The first-hop
 //! transport list is a per-hop preference set, never a claim of aggregated bandwidth.
+use bee_core::RpcFailure;
 use bee_core::path_policy::{Family, Origin, PathFamily, RoutePolicy, allows_family};
 use bee_core::topology::{CrossAdjacency, GraphSnapshot};
 use bee_core::{Error, NetworkId, NodeId, Result, transport::TransportKind};
@@ -177,7 +178,7 @@ impl Planner {
             return Ok(None);
         };
         if !source_view.data || !target_view.data {
-            return Err(Error::Invalid("DATA_DENIED"));
+            return Err(Error::Rpc(RpcFailure::DataDenied));
         }
         Adjacency::build(graph, source, target, family).map(Some)
     }
@@ -763,12 +764,12 @@ mod tests {
         };
         assert!(matches!(
             planner().plan(&revoked, id(1), id(2), PlanConstraints::default()),
-            Err(Error::Invalid("DATA_DENIED"))
+            Err(Error::Rpc(RpcFailure::DataDenied))
         ));
         // A revoked source is refused the same way, even with a reachable target.
         assert!(matches!(
             planner().plan(&revoked, id(2), id(1), PlanConstraints::default()),
-            Err(Error::Invalid("DATA_DENIED"))
+            Err(Error::Rpc(RpcFailure::DataDenied))
         ));
         // A source that is not in the snapshot cannot be routed from.
         assert!(plan(&graph(&[2], 1, 2, Vec::new()), 1, 2).is_empty());

@@ -7,6 +7,7 @@
 //! checks its held mesh FD and current host authority. An answer is also
 //! bounded in time: only a genuinely new backend value refreshes it, and a poll that re-reads the
 //! same value never extends that window.
+use bee_core::RpcFailure;
 use crate::Node;
 use bee_core::{Error, Result};
 use portmapper::{
@@ -616,7 +617,9 @@ impl Node {
             Ok(()) => self
                 .telemetry
                 .add(crate::telemetry::Counter::PortMappingEnableAccepted, 1),
-            Err(Error::Invalid(code)) => self.telemetry.record_mapping_failure(code),
+            Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) => {
+                self.telemetry.record_mapping_failure(error.code())
+            }
             Err(_) => self.telemetry.record_mapping_failure(""),
         }
         result
@@ -1226,7 +1229,7 @@ impl Node {
             .connectivity_policy(&self.id(), wall)
             .ok_or(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))?;
         if !policy.mapping_allow {
-            return Err(Error::Invalid("PORT_MAPPING_POLICY_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PortMappingPolicyDenied));
         }
         if !view.active() {
             if self.management_ready() || self.management_pending() {

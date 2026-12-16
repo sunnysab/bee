@@ -3,6 +3,7 @@
 //! The store persists already accepted public signed objects plus restore hints
 //! (observed expiry / historical parent). Typed service handling must still restore members,
 //! Policy/Grant/Consent state and verify any current lease before authorizing.
+use bee_core::RpcFailure;
 use crate::fs::slot_checksum;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
@@ -339,7 +340,7 @@ impl Store {
 
     pub(crate) fn ensure_healthy(&self) -> Result<()> {
         if self.poisoned {
-            return Err(Error::Invalid("SERVICE_STATE_POISONED"));
+            return Err(Error::Rpc(RpcFailure::ServiceStatePoisoned));
         }
         Ok(())
     }
@@ -984,15 +985,15 @@ mod tests {
         assert!(store.commit(&[fact.clone(), extra], false).is_err());
         assert!(matches!(
             store.rows(),
-            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+            Err(Error::Rpc(RpcFailure::ServiceStatePoisoned))
         ));
         assert!(matches!(
             store.unavailable(),
-            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+            Err(Error::Rpc(RpcFailure::ServiceStatePoisoned))
         ));
         assert!(matches!(
             store.commit(&[fact], false),
-            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+            Err(Error::Rpc(RpcFailure::ServiceStatePoisoned))
         ));
         drop(store);
         let store = open(&temp, &root, false).unwrap();
@@ -1013,11 +1014,11 @@ mod tests {
         assert!(store.commit(&[fact.clone(), extra], false).is_err());
         assert!(matches!(
             store.rows(),
-            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+            Err(Error::Rpc(RpcFailure::ServiceStatePoisoned))
         ));
         assert!(matches!(
             store.commit(&[fact], false),
-            Err(Error::Invalid("SERVICE_STATE_POISONED"))
+            Err(Error::Rpc(RpcFailure::ServiceStatePoisoned))
         ));
         drop(store);
         let store = open(&temp, &root, false).unwrap();

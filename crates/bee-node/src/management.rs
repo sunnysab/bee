@@ -1,4 +1,5 @@
 //! Management host plane. Only durable, complete states reach the data-path view.
+use bee_core::RpcFailure;
 #[cfg(target_os = "linux")]
 pub mod epoch;
 pub(crate) use bee_local_config::ipam_store;
@@ -577,7 +578,7 @@ impl Plane {
             )?;
         }
         if self.busy {
-            return Err(Error::Invalid("MANAGEMENT_COMMIT_BUSY"));
+            return Err(Error::Rpc(RpcFailure::ManagementCommitBusy));
         }
         use bee_core::management::{Action, Effect};
         let update = candidate
@@ -652,8 +653,8 @@ impl Plane {
         let result = match self.sender.as_ref() {
             Some(sender) => sender
                 .try_send(candidate)
-                .map_err(|_| Error::Invalid("MANAGEMENT_WORKER_BUSY_OR_STOPPED")),
-            None => Err(Error::Invalid("MANAGEMENT_WORKER_STOPPED")),
+                .map_err(|_| Error::Rpc(RpcFailure::ManagementWorkerBusyOrStopped)),
+            None => Err(Error::Rpc(RpcFailure::ManagementWorkerStopped)),
         };
         if let Err(error) = result {
             self.ready.store(false, Ordering::Release);
@@ -738,7 +739,7 @@ impl Plane {
             return Ok(());
         }
         if self.proposals.len() == QUEUE {
-            return Err(Error::Invalid("MANAGEMENT_PROPOSAL_QUEUE_FULL"));
+            return Err(Error::Rpc(RpcFailure::ManagementProposalQueueFull));
         }
         self.proposals.push_back(op.clone());
         if self.signer.is_none() {
@@ -775,7 +776,7 @@ impl Plane {
             #[cfg(target_os = "linux")]
             Message::TransitRenew { request_id, prior } => {
                 if self.outgoing.len() >= QUEUE {
-                    return Err(Error::Invalid("MANAGEMENT_QUEUE_FULL"));
+                    return Err(Error::Rpc(RpcFailure::ManagementQueueFull));
                 }
                 let grant = self.renew_transit(node, peer, &prior, wall, now)?;
                 let reply = self.packet(Message::TransitRenewed {
@@ -950,7 +951,7 @@ impl Plane {
             return Err(Error::Governance(GovernanceError::Unavailable));
         }
         if self.busy {
-            return Err(Error::Invalid("MANAGEMENT_COMMIT_BUSY"));
+            return Err(Error::Rpc(RpcFailure::ManagementCommitBusy));
         }
         if identity.id() != self.owner {
             return Err(Error::Invalid("MANAGEMENT_CLAIM_AUTHOR"));
@@ -1208,7 +1209,7 @@ impl Plane {
             Err(TryRecvError::Disconnected) => {
                 self.disabled = true;
                 self.ready.store(false, Ordering::Release);
-                return Err(Error::Invalid("MANAGEMENT_WORKER_STOPPED"));
+                return Err(Error::Rpc(RpcFailure::ManagementWorkerStopped));
             }
             Err(TryRecvError::Empty) => {}
         }
@@ -1433,10 +1434,10 @@ impl Node {
         let service = self
             .service_plane
             .as_mut()
-            .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         let lease = service.address_lease(grant, index, &enrollment.members, wall, now)?;
         if lease.allocator() != principal {
-            return Err(Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT"));
+            return Err(Error::Rpc(RpcFailure::GuestWrongMemberEndpoint));
         }
         let plane = self
             .management_plane
@@ -1509,7 +1510,7 @@ impl Node {
             }
         }
         if families != [true; 2] {
-            return Err(Error::Invalid("MANAGEMENT_GUEST_DUAL_STACK_REQUIRED"));
+            return Err(Error::Rpc(RpcFailure::ManagementGuestDualStackRequired));
         }
         match self.guest_address_pair(grant, index, wall, now) {
             Ok(Some(_)) => Ok(true),
@@ -1624,7 +1625,7 @@ impl Node {
                 plane
                     .completed
                     .blocking_recv()
-                    .ok_or(Error::Invalid("MANAGEMENT_WORKER_STOPPED"))?
+                    .ok_or(Error::Rpc(RpcFailure::ManagementWorkerStopped))?
                     .map(|_| ())
                     .map_err(|failure| failure.error)
             } else if plane.disabled {
@@ -1638,11 +1639,11 @@ impl Node {
                 .take()
                 .map(|worker| worker.join())
                 .transpose()
-                .map_err(|_| Error::Invalid("MANAGEMENT_WORKER_STOPPED"));
+                .map_err(|_| Error::Rpc(RpcFailure::ManagementWorkerStopped));
             persisted.and(joined.map(|_| ()))
         })
         .await
-        .map_err(|_| Error::Invalid("MANAGEMENT_WORKER_STOPPED"))?
+        .map_err(|_| Error::Rpc(RpcFailure::ManagementWorkerStopped))?
     }
 
     /// Sets the local policy used for future Member proposals and renewals. Disabling

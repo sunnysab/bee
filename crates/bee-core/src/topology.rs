@@ -9,6 +9,7 @@
 //! 本网记录及跨网邻接由已认证的成员邻居传播；直连跨网记录绑定 peering 会话。
 //! 拓扑记录仅表明邻接，不授予成员资格或转发权限。Noise 握手摘要是公开材料，
 //! Hop 和会话密钥不出现在记录内。
+use crate::RpcFailure;
 use crate::discovery::EndpointHint;
 use crate::identity::{Identity, node_id};
 use crate::membership::Members;
@@ -443,11 +444,11 @@ impl Record {
         let key =
             VerifyingKey::from_bytes(&self.public).map_err(|_| Error::Invalid("BAD_ORIGIN_KEY"))?;
         let signature =
-            Signature::from_slice(&self.signature).map_err(|_| Error::Invalid("BAD_SIGNATURE"))?;
+            Signature::from_slice(&self.signature).map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
         let mut input = DOMAIN.to_vec();
         input.extend(self.unsigned()?);
         key.verify_strict(&input, &signature)
-            .map_err(|_| Error::Invalid("BAD_SIGNATURE"))
+            .map_err(|_| Error::Rpc(RpcFailure::BadSignature))
     }
 
     fn verify_parts(&self, members: &Members, wall: u64, now: u64) -> Result<(Grant, Option<u64>)> {
@@ -878,7 +879,7 @@ impl Topology {
         let node = match &record.body {
             Body::Gateways { boot, .. } => {
                 if !grant.data {
-                    return Err(Error::Invalid("DATA_DENIED"));
+                    return Err(Error::Rpc(RpcFailure::DataDenied));
                 }
                 if !self.check_sequence(&record)? {
                     return Ok(false);
@@ -2021,13 +2022,13 @@ mod tests {
         tampered[last] ^= 1;
         assert!(matches!(
             Record::decode(&tampered).unwrap().check_received(100),
-            Err(Error::Invalid("BAD_SIGNATURE"))
+            Err(Error::Rpc(RpcFailure::BadSignature))
         ));
         let mut swapped = signed.encode().unwrap();
         swapped[PREFIX_LEN + 96] = STATUS_DOWN;
         assert!(matches!(
             Record::decode(&swapped).unwrap().check_received(100),
-            Err(Error::Invalid("BAD_SIGNATURE"))
+            Err(Error::Rpc(RpcFailure::BadSignature))
         ));
     }
 

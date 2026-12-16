@@ -5,6 +5,7 @@
 //! 这些条件时必须停签。`new` 仅用于确认从未签发过凭据的网络；丢失镜像时不得
 //! 新建空索引。调用方必须使用可信墙钟，并在重启时读取最近一次成功提交的镜像。
 
+use crate::RpcFailure;
 use super::{AddressClaimKind, State};
 use crate::management::{self, RealmId};
 use crate::{Error, NetworkId, NodeId, Result};
@@ -70,7 +71,7 @@ impl Occupancy {
             || governance.network() != self.network
             || ipam.network() != self.network
         {
-            return Err(Error::Invalid("PEERING_BAD_VIEW"));
+            return Err(Error::Rpc(RpcFailure::PeeringBadView));
         }
         let slot = ipam
             .owner_slot_at(address, governance, wall)
@@ -164,14 +165,14 @@ impl Occupancy {
         wall: u64,
     ) -> Result<()> {
         if governance.network() != self.network || ipam.network() != self.network {
-            return Err(Error::Invalid("PEERING_BAD_VIEW"));
+            return Err(Error::Rpc(RpcFailure::PeeringBadView));
         }
         // 治理停用会隐藏全部声明并禁止分配，必须允许写入这个拒绝状态。
         if governance.is_unavailable() {
             return Ok(());
         }
         if wall < self.wall {
-            return Err(Error::Invalid("PEERING_BAD_VIEW"));
+            return Err(Error::Rpc(RpcFailure::PeeringBadView));
         }
         let mut occupied = BTreeMap::new();
         for row in self.issuances.values().filter(|row| row.expires > wall) {

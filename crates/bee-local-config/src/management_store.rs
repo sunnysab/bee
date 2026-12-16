@@ -7,6 +7,7 @@
 //! is retryable; a short write or a failed sync leaves the outcome ambiguous and requires
 //! a locked reopen. The caller owns a trusted parent directory and runs this file work on
 //! a bounded background worker.
+use bee_core::RpcFailure;
 fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -78,7 +79,7 @@ pub fn initialize_rejoin(
         || state.epoch() != config.epoch
         || state.is_unavailable()
     {
-        return Err(Error::Invalid("REJOIN_CONTEXT_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
     }
     let mut store = Store::open(
         &config.state_file,

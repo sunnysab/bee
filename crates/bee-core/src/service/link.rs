@@ -34,7 +34,7 @@ use super::{
     leaf::{Endpoint, Guard},
 };
 use crate::{
-    Error, NetworkId, NodeId, PathId, Result,
+    Error, NetworkId, NodeId, PathId, Result, RpcFailure,
     control::{ControlReplay, ControlSender, Envelope, IngressMode, Payload, Request, SessionMode},
     identity::{Identity, node_id},
     label::{Action, Binding, Labels, State},
@@ -1375,7 +1375,8 @@ fn stale(error: &Error) -> bool {
 /// A verified context is an operation precondition, not a property of one frame or packet.
 fn context_failure(error: &Error) -> bool {
     match error {
-        Error::Invalid("GUEST_CHANNEL_BINDING_MISMATCH" | "GUEST_MANAGEMENT_UNAVAILABLE") => true,
+        Error::Rpc(RpcFailure::GuestManagementUnavailable) => true,
+        Error::Invalid("GUEST_CHANNEL_BINDING_MISMATCH") => true,
         Error::Invalid(label) => label.starts_with("GUEST_CONTEXT_"),
         _ => false,
     }
