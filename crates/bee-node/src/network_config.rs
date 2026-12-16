@@ -763,8 +763,8 @@ impl From<&PacketAclSpec> for PacketFilterRule {
     }
 }
 
-impl From<PacketFilterRule> for PacketAclSpec {
-    fn from(rule: PacketFilterRule) -> Self {
+impl From<&PacketFilterRule> for PacketAclSpec {
+    fn from(rule: &PacketFilterRule) -> Self {
         let ports = |first, last| (first != 0).then_some(PacketPorts { first, last });
         Self {
             rule: rule.rule,
@@ -811,11 +811,31 @@ impl Committed {
         if network != state.network() || epoch != state.epoch() {
             return Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"));
         }
-        let rules = state.rules();
-        let packets = state.configured_packet_acls();
+        let (rule_versions, acl) = state
+            .iter_rules()
+            .map(|r| {
+                (
+                    (r.rule, r.op),
+                    (
+                        r.rule,
+                        PutAclRule {
+                            rule: r.rule,
+                            subject: r.subject,
+                            resource: r.resource,
+                            effect: r.effect,
+                            valid_until: r.valid_until,
+                        },
+                    ),
+                )
+            })
+            .unzip();
+        let (packet_versions, packet_acl) = state
+            .configured_packet_acls()
+            .map(|(rule, op)| ((rule.rule, op), PacketAclSpec::from(rule)))
+            .unzip();
         Ok(Self {
-            rule_versions: rules.iter().map(|r| (r.rule, r.op)).collect(),
-            packet_versions: packets.iter().map(|(r, op)| (r.rule, *op)).collect(),
+            rule_versions,
+            packet_versions,
             config: NetworkConfig {
                 network,
                 epoch,
@@ -823,7 +843,7 @@ impl Committed {
                 name: None,
                 description: None,
                 default_group: None,
-                packet_acl: packets.into_iter().map(|(r, _)| r.into()).collect(),
+                packet_acl,
                 members: state
                     .configured_members()
                     .into_iter()
@@ -840,24 +860,9 @@ impl Committed {
                         )
                     })
                     .collect(),
-                acl: rules
-                    .into_iter()
-                    .map(|r| {
-                        (
-                            r.rule,
-                            PutAclRule {
-                                rule: r.rule,
-                                subject: r.subject,
-                                resource: r.resource,
-                                effect: r.effect,
-                                valid_until: r.valid_until,
-                            },
-                        )
-                    })
-                    .collect(),
+                acl,
                 ip_pools: state
-                    .pools()
-                    .into_iter()
+                    .iter_pools()
                     .map(|p| {
                         (
                             p.pool,
@@ -873,8 +878,7 @@ impl Committed {
                     })
                     .collect(),
                 ip_reservations: state
-                    .claims()
-                    .into_iter()
+                    .iter_claims()
                     .map(|c| {
                         (
                             c.claim,
@@ -1032,7 +1036,7 @@ pub fn export_salvaged_toml(
             let mut specs: Vec<PacketAclSpec> = salvaged
                 .packet_rules()
                 .into_iter()
-                .map(|rule| rule.clone().into())
+                .map(PacketAclSpec::from)
                 .collect();
             sort_packets(&mut specs);
             specs

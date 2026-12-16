@@ -820,12 +820,12 @@ impl State {
         self.packet_filters.evaluate(src, dst, packet, at)
     }
 
-    /// All committed packet rules and their versions, including expired rules.
-    pub fn configured_packet_acls(&self) -> Vec<(PacketFilterRule, OpId)> {
+    /// 按规则 ID 遍历未删除的已提交规则，包含已过期的规则。
+    pub fn configured_packet_acls(&self) -> impl Iterator<Item = (&PacketFilterRule, OpId)> {
         self.packet_rules
-            .keys()
-            .filter_map(|id| self.packet_rule(id))
-            .collect()
+            .values()
+            .filter(|entry| !self.unavailable && entry.deleted.is_none())
+            .map(|entry| (&entry.rule, entry.op))
     }
 
     pub fn packet_rule(&self, id: &RuleId) -> Option<(PacketFilterRule, OpId)> {

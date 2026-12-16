@@ -32,12 +32,12 @@ impl Window {
         Ok((items, rows.next().is_some()))
     }
 }
-enum Rule {
+enum Rule<'a> {
     Node(RuleView),
-    Packet(PacketFilterRule, OpId),
+    Packet(&'a PacketFilterRule, OpId),
 }
 
-fn rule_value(entry: Rule) -> Result<Value> {
+fn rule_value(entry: Rule<'_>) -> Result<Value> {
     match entry {
         Rule::Node(rule) => Ok(json!({
             "kind": "node",
@@ -49,7 +49,7 @@ fn rule_value(entry: Rule) -> Result<Value> {
             "op": rule.op.to_string(),
         })),
         Rule::Packet(rule, op) => {
-            let mut row = encode(ActionDto::from(Action::PutPacketAclRule(rule)))?;
+            let mut row = encode(ActionDto::from(Action::PutPacketAclRule(rule.clone())))?;
             row.as_object_mut().ok_or(INTERNAL)?.remove("type");
             row["kind"] = json!("packet");
             row["op"] = json!(op.to_string());
@@ -78,7 +78,6 @@ pub(super) fn page(
             let nodes = state.iter_rules().map(Rule::Node);
             let packets = state
                 .configured_packet_acls()
-                .into_iter()
                 .map(|(rule, op)| Rule::Packet(rule, op));
             page.encode(nodes.chain(packets), rule_value)
         }

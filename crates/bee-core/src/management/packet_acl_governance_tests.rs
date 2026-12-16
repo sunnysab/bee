@@ -304,7 +304,7 @@ fn packet_rules_exceed_old_limit_and_keep_deletion_history() {
         Action::PutPacketAclRule(extra.clone()),
     )
     .unwrap();
-    assert_eq!(state.configured_packet_acls().len(), 258);
+    assert_eq!(state.configured_packet_acls().count(), 258);
     apply(
         &mut state,
         &root,
@@ -320,7 +320,7 @@ fn packet_rules_exceed_old_limit_and_keep_deletion_history() {
     let mut restored = State::new(NET, root.public(), 1).unwrap();
     restored.install_snapshot(&snapshot).unwrap();
     assert!(restored.packet_rule(&key).is_none());
-    assert_eq!(restored.configured_packet_acls().len(), 257);
+    assert_eq!(restored.configured_packet_acls().count(), 257);
     assert_eq!(restored.packet_rule(&extra.rule), Some((extra, extra_id)));
     assert_eq!(state.digest().unwrap(), restored.digest().unwrap());
 }
