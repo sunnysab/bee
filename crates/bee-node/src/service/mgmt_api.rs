@@ -1667,37 +1667,8 @@ impl Dispatcher {
                         && matches!(&err, Error::Rpc(RpcFailure::ManagementProposalQueueFull)))
                     || (trail.method.is_object_write()
                         && matches!(&err, Error::Rpc(RpcFailure::ServiceCommitBusy)));
-                // Exposure 启动与租约声明共用已知拒绝映射：容量是终态资源拒绝，退役以及
-                // 授权范围与 plan 解析出的服务不一致都是冲突。
-                let err = if matches!(
-                    trail.method,
-                    Method::ExposureLease | Method::ExposureStart
-                ) {
-                    exposure_failure(err)
-                } else if trail.method == Method::ProxyStart {
+                let err = if trail.method == Method::ProxyStart {
                     proxy_failure(err)
-                } else if matches!(
-                    trail.method,
-                    Method::ServicesDefinitionPut
-                        | Method::ServicesInstancePut
-                        | Method::ServicesWithdraw
-                        | Method::ServicesPolicyPut
-                ) {
-                    match err {
-                        Error::Invalid(
-                            "DEFINITION_CAPACITY"
-                            | "INSTANCE_CAPACITY"
-                            | "SERVICE_INSTANCE_CAPACITY"
-                            | "LOCAL_SERVICE_BUDGET"
-                            | "REVOCATION_ANCHOR_CAPACITY",
-                        ) => Error::Rpc(RpcFailure::ResourceExhausted),
-                        Error::Invalid("REGISTRY_UNAVAILABLE") => UNAVAILABLE,
-                        Error::Invalid("UNKNOWN_TARGET") => Error::Rpc(RpcFailure::NotFound),
-                        Error::Invalid("INSTANCE_DEFINITION_STALE") => {
-                            Error::Rpc(RpcFailure::StaleVersion)
-                        }
-                        other => other,
-                    }
                 } else {
                     err
                 };
@@ -2585,7 +2556,8 @@ impl Dispatcher {
                         Error::Governance(_)
                         | Error::Capacity(_)
                         | Error::Identifier(_)
-                        | Error::Invalid(_) => error.code(),
+                        | Error::Invalid(_)
+                        | Error::Rpc(_) => error.code(),
                         _ => "GOVERNANCE_SUBMISSION_FAILED",
                     };
                     crate::management::log_governance_action(&action, "rejected", Some(reason));
@@ -3233,35 +3205,12 @@ fn exposure_lease(params: &Value, node: &Node, wall: u64, recorded: bool) -> Res
     Ok((lease, expires))
 }
 
-/// Exposure 声明的已知拒绝：容量是终态资源拒绝，已撤销的租约 ID 和授权范围与 plan 解析出的
-/// 服务不一致都是冲突。
-fn exposure_failure(err: Error) -> Error {
-    match err {
-        Error::Invalid("EXPOSURE_CAPACITY") => Error::Rpc(RpcFailure::ResourceExhausted),
-        Error::Invalid("EXPOSURE_RETIRED" | "EXPOSURE_VERSION_CHANGED") => {
-            Error::Rpc(RpcFailure::Conflict)
-        }
-        other => other,
-    }
-}
-
-/// 本机代理启动的已知拒绝：运行表容量（含退役队列已满）是终态资源拒绝；同一服务重复、VIP
-/// 冲突、地址派生冲突和监听已被占用都是冲突；ACL 拒绝与服务定义不可用与授权失败不区分，
-/// 一律 `PERMISSION_DENIED`，不泄露具体原因。均在同一个既有启动路径上拒绝，授权阶段不提前查
-/// 对象是否存在。`SERVICE_COMMIT_BUSY` 不在其中：启动 plan 可能已要求向其他节点建连，
-/// 保持当前终态策略。
+/// 本机代理启动时监听已被占用属于状态冲突；其余已知拒绝在产生点已是强类型错误。
 fn proxy_failure(err: Error) -> Error {
     match err {
-        Error::Invalid("SERVICE_PROXY_CAPACITY") => Error::Rpc(RpcFailure::ResourceExhausted),
-        Error::Invalid(
-            "SERVICE_PROXY_RESOURCE_OR_DUPLICATE"
-            | "VIP_CONFLICT"
-            | "SERVICE_PROXY_ADDRESS_CONFLICT",
-        ) => Error::Rpc(RpcFailure::Conflict),
         Error::Io(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
             Error::Rpc(RpcFailure::Conflict)
         }
-        Error::Invalid("SERVICE_ACL_DENIED" | "SERVICE_DEFINITION_UNAVAILABLE") => DENIED,
         other => other,
     }
 }
@@ -3279,18 +3228,7 @@ fn exposure_service(
 ) -> Result<[u8; 16]> {
     match running.exposure_service(id) {
         Some(service) => Ok(service),
-        None => node
-            .exposure_lease_service(*id, wall)
-            .map_err(exposure_status_failure),
-    }
-}
-
-/// 只读状态查询无法证明唯一有效 Service scope 时与无权一致：不向认证者透露租约是否存在、
-/// 过期或冲突。只有读取事实存储本身的失败才保持 `MANAGEMENT_UNAVAILABLE`。
-fn exposure_status_failure(err: Error) -> Error {
-    match err {
-        Error::Invalid("EXPOSURE_UNKNOWN" | "EXPOSURE_EXPIRED" | "EXPOSURE_CONFLICT") => DENIED,
-        other => other,
+        None => node.exposure_lease_service(*id, wall),
     }
 }
 
@@ -3576,12 +3514,7 @@ fn authorize(
         ),
         Method::GuestBundle => {
             let p = guest_bundle(params.clone())?;
-            let descriptor =
-                node.guest_bundle_descriptor(p.grant.0)
-                    .map_err(|error| match error {
-                        Error::Invalid("GRANT_UNKNOWN" | "NOT_GUEST_GRANT") => DENIED,
-                        other => other,
-                    })?;
+            let descriptor = node.guest_bundle_descriptor(p.grant.0)?;
             if !descriptor.capabilities.iter().all(|cap| {
                 bee_core::management::ResourceId::new(cap.resource)
                     .is_some_and(|id| permits(MANAGE_ACL, Scope::Resource(id)))
@@ -3598,12 +3531,7 @@ fn authorize(
             if !network(ALLOCATE_ADDRESSES) {
                 return Err(DENIED);
             }
-            let descriptor =
-                node.guest_bundle_descriptor(p.grant.0)
-                    .map_err(|error| match error {
-                        Error::Invalid("GRANT_UNKNOWN" | "NOT_GUEST_GRANT") => DENIED,
-                        other => other,
-                    })?;
+            let descriptor = node.guest_bundle_descriptor(p.grant.0)?;
             descriptor
                 .capabilities
                 .get(usize::from(p.index))

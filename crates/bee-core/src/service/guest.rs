@@ -204,9 +204,9 @@ impl State {
         self.unavailable || self.revoked(3, target)
     }
     fn grant(&self, id: Id) -> Result<(&Entry, Grant)> {
-        let e = self.facts.get(&id).ok_or(Error::Invalid("GRANT_UNKNOWN"))?;
+        let e = self.facts.get(&id).ok_or(Error::Rpc(RpcFailure::GrantUnknown))?;
         if e.fact.record.claims.kind != Kind::GuestGrant {
-            return Err(Error::Invalid("NOT_GUEST_GRANT"));
+            return Err(Error::Rpc(RpcFailure::NotGuestGrant));
         }
         Ok((e, Grant::decode_body(&e.fact.record.body, self.network)?))
     }

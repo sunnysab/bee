@@ -1435,7 +1435,7 @@ fn saturated_registry_persists_anchored_revocation_and_endpoint_floor_across_res
 
     assert!(matches!(
         node.receive_service_record(target, &revoke.encode().unwrap(), None, wall, now),
-        Err(Error::Invalid("REGISTRY_UNAVAILABLE"))
+        Err(Error::Rpc(RpcFailure::RegistryUnavailable))
     ));
     rt.block_on(node.flush_service()).unwrap();
     reopen_service(node, &dir, wall, now);

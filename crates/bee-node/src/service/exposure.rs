@@ -60,7 +60,7 @@ impl Table {
         let origin = row.record.origin;
         let sequence = row.record.claims.sequence;
         if !self.entries.contains_key(&lease.id) && self.entries.len() >= MAX_IDS {
-            return Err(Error::Invalid("EXPOSURE_CAPACITY"));
+            return Err(Error::Rpc(RpcFailure::ExposureCapacity));
         }
         let group = self.entries.entry(lease.id).or_default();
         if !group.contains_key(&origin) && group.len() == 2 {
@@ -135,7 +135,7 @@ impl Table {
             .and_then(|group| group.get(&r.origin))
             .is_some_and(|slot| slot.expired && r.claims.sequence <= slot.sequence)
         {
-            return Err(Error::Invalid("EXPOSURE_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::ExposureExpired));
         }
         let ticket = m
             .ticket(&node_id(&r.origin))
@@ -205,18 +205,18 @@ impl Table {
         let group = self
             .entries
             .get(&id)
-            .ok_or(Error::Invalid("EXPOSURE_UNKNOWN"))?;
+            .ok_or(Error::Rpc(RpcFailure::ExposureUnknown))?;
         if group.len() != 1 {
-            return Err(Error::Invalid("EXPOSURE_CONFLICT"));
+            return Err(Error::Rpc(RpcFailure::ExposureConflict));
         }
         let slot = group.first_key_value().expect("one origin").1;
         if slot.rows.len() != 1 {
-            return Err(Error::Invalid("EXPOSURE_CONFLICT"));
+            return Err(Error::Rpc(RpcFailure::ExposureConflict));
         }
         let row = &slot.rows[0];
         let r = &row.record;
         if slot.expired {
-            return Err(Error::Invalid("EXPOSURE_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::ExposureExpired));
         }
         r.check_time(self.wall)?;
         let member = m.get(&node_id(&r.origin), self.wall, self.clock)?;
@@ -233,17 +233,17 @@ impl Table {
         let group = self
             .entries
             .get(&id)
-            .ok_or(Error::Invalid("EXPOSURE_UNKNOWN"))?;
+            .ok_or(Error::Rpc(RpcFailure::ExposureUnknown))?;
         if group.len() != 1 {
-            return Err(Error::Invalid("EXPOSURE_CONFLICT"));
+            return Err(Error::Rpc(RpcFailure::ExposureConflict));
         }
         let (_, slot) = group.first_key_value().expect("one origin");
         if slot.rows.len() != 1 {
-            return Err(Error::Invalid("EXPOSURE_CONFLICT"));
+            return Err(Error::Rpc(RpcFailure::ExposureConflict));
         }
         let row = &slot.rows[0];
         if slot.expired || row.expired || row.record.claims.expires <= wall {
-            return Err(Error::Invalid("EXPOSURE_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::ExposureExpired));
         }
         Lease::decode_body(&row.record.body)
             .map(|lease| lease.service)
@@ -268,7 +268,7 @@ impl Plane {
     ) -> Result<Apply> {
         let lease = Lease::decode_body(&r.body)?;
         if self.guests.exposure_retired(lease.id) {
-            return Err(Error::Invalid("EXPOSURE_RETIRED"));
+            return Err(Error::Rpc(RpcFailure::ExposureRetired));
         }
         let mut exposures = self.exposures.clone();
         let result = exposures.accept(r, m, wall, now)?;
@@ -357,7 +357,7 @@ impl Node {
                 .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
             p.advance(wall, now)?;
             if p.guests.exposure_retired(id) {
-                return Err(Error::Invalid("EXPOSURE_RETIRED"));
+                return Err(Error::Rpc(RpcFailure::ExposureRetired));
             }
             let tuple = p.exposures.resolve(id, &e.members, wall, now)?;
             let external = Key {

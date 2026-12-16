@@ -1,3 +1,4 @@
+use bee_core::RpcFailure;
 use super::{Bridge, HostIo, ip_flow};
 use crate::{
     Node, Received,
@@ -316,7 +317,7 @@ impl Bridge {
             if flow.protocol == 6
                 && !node.service_external_tcp_allowed(flow.destination_port, wall, now)?
             {
-                return Err(Error::Invalid("SERVICE_ACL_DENIED"));
+                return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
             }
         }
         let instant = Instant::now();

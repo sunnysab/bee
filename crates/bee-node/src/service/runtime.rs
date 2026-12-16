@@ -26,8 +26,8 @@ fn bad() -> Error {
 /// legacy 入口在这里还原原响应，触发条件与位置不变；typed 入口自己映射。
 fn legacy_proxy_error(error: Error) -> Error {
     match error {
-        Error::Invalid("SERVICE_PROXY_CAPACITY") => {
-            Error::Invalid("SERVICE_PROXY_RESOURCE_OR_DUPLICATE")
+        Error::Rpc(RpcFailure::ServiceProxyCapacity) => {
+            Error::Rpc(RpcFailure::ServiceProxyResourceOrDuplicate)
         }
         other => other,
     }
@@ -307,10 +307,10 @@ impl<'a> Running<'a> {
             return Err(Error::Invalid("PROXY_REQUIRES_HOST_MODE"));
         }
         if self.proxies.len() >= 16 || self.retiring.full() {
-            return Err(Error::Invalid("SERVICE_PROXY_CAPACITY"));
+            return Err(Error::Rpc(RpcFailure::ServiceProxyCapacity));
         }
         if self.proxies.contains_key(&service) {
-            return Err(Error::Invalid("SERVICE_PROXY_RESOURCE_OR_DUPLICATE"));
+            return Err(Error::Rpc(RpcFailure::ServiceProxyResourceOrDuplicate));
         }
         let plan = node.service_proxy_plan(service, family6, wall, now)?;
         if self
@@ -318,7 +318,7 @@ impl<'a> Running<'a> {
             .values()
             .any(|managed| managed.plan.listen == plan.listen)
         {
-            return Err(Error::Invalid("VIP_CONFLICT"));
+            return Err(Error::Rpc(RpcFailure::VipConflict));
         }
         let listen = plan.listen;
         let proxy =
@@ -375,7 +375,7 @@ impl<'a> Running<'a> {
         }
         let plan = node.exposure_plan(id, wall, now)?;
         if scope.is_some_and(|scope| scope != plan.lease.service) {
-            return Err(Error::Invalid("EXPOSURE_VERSION_CHANGED"));
+            return Err(Error::Rpc(RpcFailure::ExposureVersionChanged));
         }
         if self
             .exposures
@@ -459,7 +459,7 @@ fn exposure_deadline(plan: &super::exposure::Plan, now: u64) -> Result<Instant> 
         .ok_or_else(bad)?;
     let left = expiry
         .duration_since(SystemTime::now())
-        .map_err(|_| Error::Invalid("EXPOSURE_EXPIRED"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::ExposureExpired))?;
     Ok(Instant::now()
         + left
             .min(Duration::from_millis(500))
@@ -477,7 +477,7 @@ fn maintain_exposures(
         let valid = (|| -> Result<()> {
             let plan = node.exposure_plan(id, wall, now)?;
             if plan.object != entry.plan.object || plan.lease != entry.plan.lease {
-                return Err(Error::Invalid("EXPOSURE_VERSION_CHANGED"));
+                return Err(Error::Rpc(RpcFailure::ExposureVersionChanged));
             }
             let deadline = exposure_deadline(&plan, now)?;
             if plan.backends == entry.plan.backends {

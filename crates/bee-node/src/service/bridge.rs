@@ -1,4 +1,5 @@
 //! Complete member IP packets between an owned business TUN and existing authenticated end-to-end paths.
+use bee_core::RpcFailure;
 mod flow;
 mod forwarding;
 use self::forwarding::{ForwardTo, Forwarding, LocalIngress};
@@ -1402,7 +1403,7 @@ impl Bridge {
                 };
                 let error = match allowed {
                     Ok(true) => None,
-                    Ok(false) => Some(Error::Invalid("SERVICE_ACL_DENIED")),
+                    Ok(false) => Some(Error::Rpc(RpcFailure::ServiceAclDenied)),
                     Err(error) => Some(error),
                 };
                 if let Some(error) = error {

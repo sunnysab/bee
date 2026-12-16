@@ -123,7 +123,7 @@ impl Node {
         let policy_head = match self.service_policy(key, wall, now)? {
             Decision::Absent => None,
             Decision::Allow(id) => Some(id),
-            _ => return Err(Error::Invalid("SERVICE_ACL_DENIED")),
+            _ => return Err(Error::Rpc(RpcFailure::ServiceAclDenied)),
         };
         let e = self
             .enrollment
@@ -136,7 +136,7 @@ impl Node {
         let (_, definition) = p
             .registry
             .definition(&service, &e.members, wall, now)
-            .ok_or(Error::Invalid("SERVICE_DEFINITION_UNAVAILABLE"))?;
+            .ok_or(Error::Rpc(RpcFailure::ServiceDefinitionUnavailable))?;
         let vip: IpAddr = if ipv6 {
             bee_core::service::registry::vip6(&service).into()
         } else {
@@ -189,7 +189,7 @@ impl Node {
                     .insert(address, candidate.target)
                     .is_some_and(|old| old != candidate.target)
             {
-                return Err(Error::Invalid("SERVICE_PROXY_ADDRESS_CONFLICT"));
+                return Err(Error::Rpc(RpcFailure::ServiceProxyAddressConflict));
             }
             backends.push(SocketAddr::new(address, candidate.port));
         }

@@ -58,7 +58,7 @@ impl Plane {
         match result {
             registry::Apply::Duplicate => Ok(Apply::Duplicate),
             registry::Apply::Conflict => Ok(Apply::Conflict),
-            registry::Apply::CapacityDenied => Err(Error::Invalid("REGISTRY_UNAVAILABLE")),
+            registry::Apply::CapacityDenied => Err(Error::Rpc(RpcFailure::RegistryUnavailable)),
             _ => Ok(Apply::Inserted),
         }
     }
@@ -333,7 +333,7 @@ impl Node {
             .contains_key(&(instance.service, instance.id))
             && p.local_instances.len() >= 16
         {
-            return Err(Error::Invalid("LOCAL_SERVICE_BUDGET"));
+            return Err(Error::Rpc(RpcFailure::LocalServiceBudget));
         }
         let r = p.publish_registry(
             &self.identity,

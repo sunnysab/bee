@@ -583,7 +583,7 @@ impl Registry {
         now: u64,
     ) -> Result<Apply> {
         if self.unavailable {
-            return Err(Error::Invalid("REGISTRY_UNAVAILABLE"));
+            return Err(Error::Rpc(RpcFailure::RegistryUnavailable));
         }
         let now = now.max(self.clock);
         self.clock = now;
@@ -650,7 +650,7 @@ impl Registry {
                 return Err(Error::Invalid("INSTANCE_DEFINITION_INVALID"));
             }
             if definition.id != body.definition {
-                return Err(Error::Invalid("INSTANCE_DEFINITION_STALE"));
+                return Err(Error::Rpc(RpcFailure::InstanceDefinitionStale));
             }
             let delegated = definition.body.delegates.contains(&Delegate {
                 node: body.target,
@@ -695,7 +695,7 @@ impl Registry {
         let ticket = Self::proof_current(self.network, &record, members, wall, now, false)?;
         let key = (revocation.target_kind, revocation.target);
         match self.revocation_authorized(key, &record.origin) {
-            None => return Err(Error::Invalid("UNKNOWN_TARGET")),
+            None => return Err(Error::Rpc(RpcFailure::UnknownTarget)),
             Some(false) => return Err(Error::Rpc(RpcFailure::UnauthorizedRevocation)),
             Some(true) => {}
         }
@@ -768,7 +768,7 @@ impl Registry {
         if !self.denied_targets.is_empty() && displaced.len() > self.anchored_tombstones.len() {
             // The Store requires every signed revocation to stay. Reject this update
             // instead of dropping a denial or pinning an expired endpoint witness.
-            return Err(Error::Invalid("REVOCATION_ANCHOR_CAPACITY"));
+            return Err(Error::Rpc(RpcFailure::RevocationAnchorCapacity));
         }
         Ok(displaced)
     }
@@ -811,7 +811,7 @@ impl Registry {
             return Ok(apply);
         }
         if self.definitions.len() >= MAX_DEFINITIONS {
-            return Err(Error::Invalid("DEFINITION_CAPACITY"));
+            return Err(Error::Rpc(RpcFailure::DefinitionCapacity));
         }
         let mut slot = Slot::new();
         let apply = slot.insert(fact, wall, now, expired)?;
@@ -841,7 +841,7 @@ impl Registry {
             self.displaced_anchors(5, slot, &fact)?
         } else {
             if self.instances.len() >= MAX_INSTANCES {
-                return Err(Error::Invalid("INSTANCE_CAPACITY"));
+                return Err(Error::Rpc(RpcFailure::InstanceCapacity));
             }
             if self
                 .instances
@@ -850,7 +850,7 @@ impl Registry {
                 .count()
                 >= MAX_SERVICE_INSTANCES
             {
-                return Err(Error::Invalid("SERVICE_INSTANCE_CAPACITY"));
+                return Err(Error::Rpc(RpcFailure::ServiceInstanceCapacity));
             }
             Vec::new()
         };
