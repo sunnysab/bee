@@ -725,7 +725,8 @@ impl TryFrom<RawPacketAcl> for PacketAclSpec {
 }
 
 impl PacketAclSpec {
-    fn validate(&self) -> Result<()> {
+    /// 核对地址族、协议、端口范围和治理规则的共同约束。
+    pub fn validate(&self) -> Result<()> {
         let family = |selector| match selector {
             PacketSelector::Prefix(cidr) => Some(cidr.address().is_ipv4()),
             _ => None,

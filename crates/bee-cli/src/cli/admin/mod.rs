@@ -38,6 +38,20 @@ impl From<bee::ClientError> for CliError {
 }
 impl From<bee_core::Error> for CliError {
     fn from(value: bee_core::Error) -> Self {
+        if let bee_core::Error::Identifier(reason) = value {
+            use bee_core::management::IdentifierError::*;
+            let hint = match reason {
+                MalformedClaim => "地址声明 ID 应为 64 位小写十六进制字符串",
+                MalformedPool => "地址池 ID 应为 32 位小写十六进制字符串",
+                MalformedRealm => "地址域 ID 应为 32 位小写十六进制字符串",
+                MalformedResource => "资源 ID 应为 32 位小写十六进制字符串",
+                ZeroClaim => "地址声明 ID 不能全为零",
+                ZeroPool => "地址池 ID 不能全为零",
+                ZeroRealm => "地址域 ID 不能全为零",
+                ZeroResource => "资源 ID 不能全为零",
+            };
+            return Self(format!("{reason}  {hint}"), 2);
+        }
         Self(value.to_string(), 1)
     }
 }

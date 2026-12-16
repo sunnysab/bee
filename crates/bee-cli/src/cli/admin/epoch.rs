@@ -32,9 +32,8 @@ fn run(command: &str, mut args: Args<'_>) -> Result<()> {
         epoch: args.take("--epoch").map(super::number).transpose()?,
         realm: args
             .take("--realm")
-            .map(str::parse)
-            .transpose()
-            .map_err(|_| BAD)?,
+            .map(str::parse::<bee_core::management::RealmId>)
+            .transpose()?,
         output: args.take("--output").map(PathBuf::from),
         confirm: args.take("--confirm").map(str::to_owned),
         force_reason: args.take("--force-reason").map(str::to_owned),
