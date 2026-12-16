@@ -23,6 +23,7 @@ pub(super) fn claims(seq: u64, at: u64, proof: OpId, mut parents: Vec<OpId>) -> 
 
 pub(super) fn add_member(node: NodeId, expires: u64) -> Action {
     Action::AddMember(AddMember {
+        group: None,
         node,
         expires,
         relay: true,

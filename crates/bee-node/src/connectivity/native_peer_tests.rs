@@ -149,12 +149,14 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
     nodes[1].admit_member_ticket(ticket_a, WALL, 0)?;
     let actions = vec![
         Action::AddMember(AddMember {
+            group: None,
             node: a_id,
             expires: PERMANENT,
             relay: true,
             data: true,
         }),
         Action::AddMember(AddMember {
+            group: None,
             node: b_id,
             expires: PERMANENT,
             relay: true,
@@ -579,12 +581,14 @@ fn bind_peer(
 fn data_operations(root: &Identity, network: NetworkId, a: NodeId, b: NodeId) -> Result<Vec<Op>> {
     let actions = vec![
         Action::AddMember(AddMember {
+            group: None,
             node: a,
             expires: WALL + 3600,
             relay: true,
             data: true,
         }),
         Action::AddMember(AddMember {
+            group: None,
             node: b,
             expires: WALL + 3600,
             relay: true,

@@ -47,6 +47,7 @@ fn connectivity(node: [u8; 32]) -> Action {
 #[test]
 fn compaction_keeps_connectivity_policy_and_a_missing_row_stays_denied() {
     let member = Action::AddMember(AddMember {
+        group: None,
         node: [5; 32],
         expires: PERMANENT,
         relay: true,
@@ -177,6 +178,7 @@ fn old_or_tampered_signed_snapshots_cannot_restore_revoked_capabilities() {
             parents: vec![proof],
         },
         Action::AddMember(AddMember {
+            group: None,
             node: [5; 32],
             expires: PERMANENT,
             relay: true,
@@ -228,6 +230,7 @@ fn local_recovery_keeps_fail_closed_flags_and_compacted_root_fork_detection() {
     let first = append(
         &mut state,
         Action::AddMember(AddMember {
+            group: None,
             node: [5; 32],
             expires: PERMANENT,
             relay: true,
@@ -426,6 +429,7 @@ fn incremental_commit_bytes_match_the_encoded_image() {
             },
             if id == 6 {
                 Action::AddMember(AddMember {
+                    group: None,
                     node: [5; 32],
                     expires: PERMANENT,
                     relay: true,
@@ -565,6 +569,7 @@ fn decode_ceiling_is_above_anything_the_size_gate_admits() {
     for action in [
         rule(1),
         Action::AddMember(AddMember {
+            group: None,
             node: [5; 32],
             expires: PERMANENT,
             relay: true,

@@ -2786,6 +2786,7 @@ pub(crate) mod tests {
             }
             for (i, identity) in identities.iter().enumerate() {
                 apply(Action::AddMember(gov::AddMember {
+                    group: None,
                     node: identity.id(),
                     expires: PERMANENT,
                     relay: true,
@@ -4442,6 +4443,7 @@ pub(crate) mod tests {
                     true,
                     [bee_core::management::Action::AddMember(
                         bee_core::management::AddMember {
+                            group: None,
                             node: stranger.id(),
                             expires: bee_core::management::PERMANENT,
                             relay: true,

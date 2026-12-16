@@ -30,7 +30,7 @@ Linux 上，`member status`、`member connectivity`、`member show`、`member st
 | `management.capabilities` | `page` | `DELEGATE_ADMIN`；能力授权、范围、有效性与撤销引用 |
 | `management.connectivity_policies` | `page` | `MANAGE_PEERING`；节点的映射与 DHT 治理开关 |
 | `members.get`、`members.list` | `{node}`；`page` | `MANAGE_MEMBERS`；分别读当前成员与配置表。`get` 无当前记录时 `NOT_FOUND` |
-| `acl.rules`、`acl.evaluate` | `page`；`{subject,resource}` | `MANAGE_ACL`；后者只需精确 resource，返回 `allow` / `deny` / `absent`，不代替连接或服务策略验证 |
+| `acl.rules`、`acl.evaluate` | `page`；`{subject,resource,target_node?}` | `MANAGE_ACL`；后者只需精确 resource，返回 `allow` / `deny` / `absent`，不代替连接或服务策略验证 |
 | `ipam.pools` | `page` | `MANAGE_IP_POOLS`；治理池 |
 | `ipam.claims`、`ipam.addresses` | `page` | `ALLOCATE_ADDRESSES`；分别读治理声明和本机地址视图，不代表全网状态或业务可用 |
 | `observability.statistics` | `{}` | `DELEGATE_ADMIN`；读本机已有遥测，不主动采样 |
@@ -201,6 +201,10 @@ Rust 客户端的 `Client::status()` 返回 `NodeStatus`。其中的 `resources`
 ### 成员治理
 
 `members.add`、`members.remove` 都接收 `{signed_op}`，分别只接受 `add_member`、`remove_member` 的签名操作。要求全网 `MANAGE_MEMBERS`，操作签名者必须是当前认证管理员，治理状态仍校验签名、能力证明及操作约束。两者均需幂等 key；新受理返回 `{op_id,state:"queued",committed:false}`，已有提交则返回与 `management.op_status` 相同的状态。写入成功不等于业务已生效。
+
+`bee admin member add --data --group 1` 将成员加入互通组。组号为非零的 32 位无符号整数。写入带组的成员声明或更新已有分组成员，需要同时具备全网 `MANAGE_MEMBERS` 与 `MANAGE_ACL` 权限。更新时省略 `--group` 会移出原组。删除成员仍使用成员管理权限。重新入网的新身份不继承旧身份的组授权。
+
+`bee admin acl evaluate SUBJECT node:DESTINATION` 查询两个节点之间的授权。RPC 必须同时提供 `target_node` 和对应的节点资源 ID。双方都必须是有效的数据成员。显式拒绝优先，没有显式规则时只有不同的同组成员默认互通。单独查询资源 ID 只评估显式规则。组内互通不会授予服务或访客资源权限，也不会绕过报文过滤。
 
 `bee admin member add|remove` 保留 `--signer`、委派 `--proof` 和 `--wait [--timeout MS]`；`member list` 仍读 `members.list`，不发送 key。
 

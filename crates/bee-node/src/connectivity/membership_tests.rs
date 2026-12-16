@@ -70,6 +70,7 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
     assert!(node.native_member_anchor.lock().unwrap().fence.is_none());
     let operations = [
         Action::AddMember(AddMember {
+            group: None,
             node: id,
             expires: WALL + 2,
             relay: true,
@@ -81,6 +82,7 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
             dht_allow: DhtMode::Lookup,
         }),
         Action::AddMember(AddMember {
+            group: None,
             node: id,
             expires: WALL + 60,
             relay: true,
@@ -313,6 +315,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
     )?;
     let operations = [
         Action::AddMember(AddMember {
+            group: None,
             node: id,
             expires: WALL + 60,
             relay: true,

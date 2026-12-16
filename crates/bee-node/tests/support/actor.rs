@@ -183,6 +183,7 @@ pub(super) fn prepare_management(
     }
     for (i, identity) in identities.iter().enumerate() {
         apply(Action::AddMember(gov::AddMember {
+            group: None,
             node: identity.id(),
             expires: PERMANENT,
             relay: true,

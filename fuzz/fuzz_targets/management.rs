@@ -34,6 +34,7 @@ static SEEDS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
         },
         author_public: ROOT,
         action: Action::AddMember(AddMember {
+            group: None,
             node: owner,
             expires: PERMANENT,
             relay: true,

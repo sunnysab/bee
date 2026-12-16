@@ -655,6 +655,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
     let node_id = ids[0].id();
     let actions = [
         Action::AddMember(AddMember {
+            group: None,
             node: node_id,
             expires: member_expires,
             relay: true,
@@ -1175,6 +1176,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
     let node_id = ids[0].id();
     let actions = [
         Action::AddMember(AddMember {
+            group: None,
             node: node_id,
             expires: member_expires,
             relay: true,

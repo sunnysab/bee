@@ -141,6 +141,7 @@ fn generate(path: &Path) -> Result<()> {
     let issued = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let actions = [
         Action::AddMember(AddMember {
+            group: None,
             node: local,
             expires: PERMANENT,
             relay: true,

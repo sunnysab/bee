@@ -51,6 +51,9 @@ pub(in crate::cli) fn command() -> Command {
                 required("--node-id", "HEX"),
                 flag("--relay"),
                 flag("--data"),
+                option("--group", "ID")
+                    .requires("--data")
+                    .help("非零互通组号，需要全网 ACL 管理权限"),
                 option("--expires", "UNIX_SECONDS|permanent")
                     .help("到期 Unix 秒数，省略时永久有效"),
             ]),
@@ -239,7 +242,8 @@ fn acl() -> Command {
     };
     group("acl", "管理访问控制规则").subcommands([
         action("list", "列出访问控制规则"),
-        action("evaluate", "判断主体能否访问资源").args([first("SUBJECT"), second("RESOURCE")]),
+        action("evaluate", "判断资源访问权限，节点互通使用 node:节点ID")
+            .args([first("SUBJECT"), second("RESOURCE")]),
         put("put", "设置节点访问规则")
             .args([required("--subject", "HEX"), required("--resource", "ID")]),
         put(

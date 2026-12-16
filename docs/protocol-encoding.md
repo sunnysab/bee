@@ -347,7 +347,7 @@ Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network
 | --- | --- | --- |
 | 1 | GrantCapability | `subject[32], mask:u16, scope[17], not_before:u64, expires:u64` |
 | 2 | RevokeCapability | `grant[32]` |
-| 3 | AddMember | `node[32], expires:u64, relay:u8, data:u8` |
+| 3 | AddMember（无组） | `node[32], expires:u64, relay:u8, data:u8` |
 | 4 | RemoveMember | `node[32]` |
 | 5 | PutAclRule | `rule[16], subject[32], resource[16], effect:u8, valid_until:u64` |
 | 6 | RemoveAclRule | `rule[16], expected[32]` |
@@ -358,6 +358,7 @@ Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network
 | 11 | SetConnectivityPolicy | `node[32], mapping_allow:u8, dht_allow:u8`；DHT 0 Off、1 Lookup、2 Announce |
 | 12 | PutPacketAclRule | `rule[16], priority:u16, src[34], dst[34], proto[2], src_start:u16, src_end:u16, dst_start:u16, dst_end:u16, effect:u8, valid_until:u64` |
 | 13 | RemovePacketAclRule | `rule[16], expected[32]`（当前版本，须为父） |
+| 19 | AddMember（组内互通） | `node[32], expires:u64, relay:u8, data:u8, group:u32`，data 必须为 1，group 非零 |
 
 治理 ACL effect 1 Allow、2 Deny。包地址为 `0 || zero[33]`、`1 || node[32] || zero[1]` 或 `2 || family:u8 || address[16] || prefix:u8 || zero[15]`；协议两字节为 `(0,0)` Any、`(1,0)` TCP、`(2,0)` UDP、`(3,0)` ICMP、`(4,0)` ICMPv6、`(5,n)` Other(n)。端口 `(0,0)` 匹配任意，否则要求 TCP/UDP 且 `1 <= start <= end`。按 priority 升序，同优先级 Deny 胜出；无匹配不扩大既有授权。
 

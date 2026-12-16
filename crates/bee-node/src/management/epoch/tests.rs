@@ -49,6 +49,7 @@ fn seeded(temp: &Temp, root: &Identity, members: u8) -> State {
                 parents: Vec::new(),
             },
             Action::AddMember(AddMember {
+                group: None,
                 node: [index + 1; 32],
                 expires: PERMANENT,
                 relay: true,

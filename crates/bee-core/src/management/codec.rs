@@ -232,16 +232,29 @@ impl Action {
                     grant: OpId::from_bytes(nonzero(fixed::<32>(body), "MANAGEMENT_ZERO_GRANT")?),
                 }))
             }
-            3 => {
-                exact(body.len(), 42)?;
+            3 | 19 => {
+                let grouped = *tag == 19;
+                exact(body.len(), if grouped { 46 } else { 42 })?;
+                let data = flag(body[41])?;
+                let group = if grouped {
+                    let id = u32::from_be_bytes(fixed(&body[42..46]));
+                    Some(
+                        std::num::NonZeroU32::new(id)
+                            .filter(|_| data)
+                            .ok_or(Error::Invalid("MANAGEMENT_BAD_MEMBER_GROUP"))?,
+                    )
+                } else {
+                    None
+                };
                 Ok(Self::AddMember(AddMember {
+                    group,
                     node: nonzero(fixed::<32>(&body[..32]), "MANAGEMENT_ZERO_NODE")?,
                     expires: match u64::from_be_bytes(fixed::<8>(&body[32..40])) {
                         0 => return Err(Error::Invalid("MANAGEMENT_BAD_MEMBER_TERM")),
                         expires => expires,
                     },
                     relay: flag(body[40])?,
-                    data: flag(body[41])?,
+                    data,
                 }))
             }
             4 => {
@@ -528,11 +541,14 @@ impl Action {
                 out.extend_from_slice(revoke.grant.as_bytes());
             }
             Self::AddMember(member) => {
-                out.push(3);
+                out.push(if member.group.is_some() { 19 } else { 3 });
                 out.extend_from_slice(&member.node);
                 out.extend_from_slice(&member.expires.to_be_bytes());
                 out.push(u8::from(member.relay));
                 out.push(u8::from(member.data));
+                if let Some(group) = member.group {
+                    out.extend_from_slice(&group.get().to_be_bytes());
+                }
             }
             Self::RemoveMember(member) => {
                 out.push(4);

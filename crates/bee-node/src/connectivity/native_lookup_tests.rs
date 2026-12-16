@@ -284,12 +284,14 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
     let governance = Identity::generate()?;
     let actions = [
         Action::AddMember(AddMember {
+            group: None,
             node: own_id,
             expires: PERMANENT,
             relay: true,
             data: true,
         }),
         Action::AddMember(AddMember {
+            group: None,
             node: seed_id,
             expires: PERMANENT,
             relay: true,

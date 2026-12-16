@@ -2757,13 +2757,22 @@ impl Dispatcher {
                 Ok(json!({"head":head_ref(state),"member":member_value(member)}))
             }
             "acl.evaluate" => {
-                fields(&params, &["subject", "resource"])?;
+                fields(&params, &["subject", "resource", "target_node"])?;
                 let state = authorized(node)?;
-                let verdict = match state.acl(
-                    &key(&params, "subject")?,
-                    &target.resource(&params, "resource")?.try_into()?,
-                    wall,
-                ) {
+                let subject = key(&params, "subject")?;
+                let resource = target.resource(&params, "resource")?.try_into()?;
+                let access = if params.get("target_node").is_some() {
+                    let destination = key(&params, "target_node")?;
+                    if node_resource(&destination) != resource {
+                        return Err(BAD);
+                    }
+                    state
+                        .node_acl(&subject, &destination, wall)
+                        .unwrap_or(Access::Deny)
+                } else {
+                    state.acl(&subject, &resource, wall)
+                };
+                let verdict = match access {
                     Access::Allow => "allow",
                     Access::Deny => "deny",
                     Access::Absent => "absent",
@@ -4047,7 +4056,7 @@ fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {
 /// 只存 NodeID，而 `NodeId = BLAKE3("mesh-node-id-v1\0" ‖ 公钥)` 是单向的，从 NodeID
 /// 推不出公钥，也就推不出 `principal_id(公钥)`。字段保留在响应里是为形状稳定，不是占位。
 fn member_value(m: MemberView) -> Value {
-    json!({"node":hex(&m.node),"resource":node_resource(&m.node).to_string(),"principal":Value::Null,"expires":m.expires.to_string(),"relay":m.relay,"data":m.data,"op":m.op.to_string()})
+    json!({"node":hex(&m.node),"resource":node_resource(&m.node).to_string(),"principal":Value::Null,"expires":m.expires.to_string(),"relay":m.relay,"data":m.data,"group":m.group,"op":m.op.to_string()})
 }
 fn acl_values(state: &State) -> Result<Vec<Value>> {
     let mut result: Vec<_> = state.rules().into_iter().map(|r| json!({"kind":"node","rule":r.rule.to_string(),"subject":hex(&r.subject),"resource":r.resource.to_string(),"effect":EffectName::from(r.effect),"valid_until":r.valid_until.to_string(),"op":r.op.to_string()})).collect();

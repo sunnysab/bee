@@ -291,6 +291,7 @@ fn add(
         let peers = state.configured_members();
         let actions = [
             Action::AddMember(AddMember {
+                group: None,
                 node,
                 expires: PERMANENT,
                 relay,

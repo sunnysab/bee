@@ -674,14 +674,12 @@ impl Node {
                             .hops
                             .last()
                             .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?;
-                        if !self.access_gate.acl_allows(
+                        self.access_gate.check_node_acl(
                             view,
                             *source,
-                            bee_core::management::node_resource(target),
+                            *target,
                             view.wall_at(Some(now)),
-                        ) {
-                            return Err(Error::Invalid("MANAGEMENT_ACL_DENIED"));
-                        }
+                        )?;
                         // 地址观察期内暂不确认终点请求，让发起方在同一握手中重传。
                         #[cfg(target_os = "linux")]
                         if self.native_io.host_guard.is_some()

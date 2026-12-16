@@ -62,6 +62,7 @@ impl NetworkConfig {
             description: raw.description,
             members: index(
                 raw.members.into_iter().map(|m| AddMember {
+                    group: m.group,
                     node: m.node.0,
                     expires: m.expires.0,
                     relay: m.relay,
@@ -327,6 +328,7 @@ struct RawNetwork {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawMember {
+    group: Option<std::num::NonZeroU32>,
     node: Hex<32>,
     expires: Term,
     relay: bool,
@@ -826,6 +828,7 @@ impl Committed {
                         (
                             m.node,
                             AddMember {
+                                group: m.group,
                                 node: m.node,
                                 expires: m.expires,
                                 relay: m.relay,
@@ -997,6 +1000,7 @@ pub fn export_salvaged_toml(
                 (
                     m.node,
                     AddMember {
+                        group: m.group,
                         node: m.node,
                         expires: m.expires,
                         relay: m.relay,
@@ -1118,12 +1122,16 @@ fn render_document(
         "members",
         "成员资格、过期时间和转发／数据权限。",
         c.members.values().map(|m| {
-            row([
+            let mut member = row([
                 ("node", value(hex(&m.node))),
                 ("expires", term(m.expires)),
                 ("relay", value(m.relay)),
                 ("data", value(m.data)),
-            ])
+            ]);
+            if let Some(group) = m.group {
+                member["group"] = value(i64::from(group.get()));
+            }
+            member
         }),
     )?;
     section(

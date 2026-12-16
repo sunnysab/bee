@@ -61,6 +61,7 @@ fn config_submit_rejection_is_counted_without_management() {
             parents: vec![],
         },
         Action::AddMember(AddMember {
+            group: None,
             node: nodes[0].id(),
             expires: PERMANENT,
             relay: true,

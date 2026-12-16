@@ -181,6 +181,7 @@ mod tests {
             .into_iter()
             .map(|node| {
                 Action::AddMember(AddMember {
+                    group: None,
                     node,
                     expires: PERMANENT,
                     relay: true,

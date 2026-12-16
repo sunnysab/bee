@@ -80,6 +80,7 @@ fn lab() -> Lab {
             &mut gov,
             &mut seq,
             Action::AddMember(AddMember {
+                group: None,
                 node: member.id(),
                 expires: PERMANENT,
                 relay: true,
@@ -464,6 +465,7 @@ fn member_allocation_discovery_filters_authority_realm_kind_and_time() {
     );
     let add_admin = |data, expires| {
         Action::AddMember(AddMember {
+            group: None,
             node: admin().id(),
             expires,
             relay: true,

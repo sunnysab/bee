@@ -671,6 +671,7 @@ mod tests {
         })];
         for (index, id) in ids.iter().enumerate() {
             actions.push(Action::AddMember(AddMember {
+                group: None,
                 node: *id,
                 expires: PERMANENT,
                 relay: true,

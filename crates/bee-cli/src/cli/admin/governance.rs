@@ -566,6 +566,7 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
         ["member", "add"] => Some((
             "members.add",
             Action::AddMember(gov::AddMember {
+                group: args.take("--group").map(number).transpose()?,
                 node: decode(args.get("--node-id")?).map_err(|_| BAD)?,
                 relay: args.flag("--relay"),
                 data: args.flag("--data"),

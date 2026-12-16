@@ -136,6 +136,7 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
         &root,
         &mut sequence,
         Action::AddMember(AddMember {
+            group: None,
             node: owner.id(),
             expires: PERMANENT,
             relay: true,

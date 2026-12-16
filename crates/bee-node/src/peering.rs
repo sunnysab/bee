@@ -2367,6 +2367,7 @@ mod tests {
         for (i, &(_, node)) in members.iter().enumerate() {
             let octet = i as u8 + 1;
             apply(Action::AddMember(gov::AddMember {
+                group: None,
                 node,
                 expires: PERMANENT,
                 relay: i != 0,

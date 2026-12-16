@@ -72,6 +72,7 @@ impl Fixture {
                 parents: vec![],
             },
             Action::AddMember(AddMember {
+                group: None,
                 node: context.old_node,
                 expires: u64::MAX,
                 relay: true,
@@ -738,6 +739,7 @@ fn naturally_expired_member_history_prevents_reissuing_the_same_request() {
             parents: vec![],
         },
         Action::AddMember(AddMember {
+            group: None,
             node: owner,
             expires: WALL + 1,
             relay: true,
@@ -1448,6 +1450,7 @@ fn root_signed_wrong_head_digest_or_membership_is_still_rejected() {
                 parents: vec![],
             },
             Action::AddMember(AddMember {
+                group: None,
                 node: session.identity.id(),
                 expires: WALL + 3600,
                 relay: field != "roles",

@@ -27,6 +27,7 @@ fn claims(seq: u64) -> OperationClaims {
 
 fn add_member(node: NodeId) -> Action {
     Action::AddMember(AddMember {
+        group: None,
         node,
         expires: PERMANENT,
         relay: true,

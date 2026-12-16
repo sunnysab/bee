@@ -315,6 +315,7 @@ pub(super) fn op(root: &Identity, seq: u64, action: Action, parents: Vec<OpId>) 
 }
 fn member(node: NodeId) -> Action {
     Action::AddMember(AddMember {
+        group: None,
         node,
         expires: PERMANENT,
         relay: true,
@@ -945,6 +946,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             root,
             11,
             Action::AddMember(AddMember {
+                group: None,
                 node: ids[1],
                 expires,
                 relay: true,

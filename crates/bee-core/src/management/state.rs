@@ -662,8 +662,29 @@ impl State {
             expires: entry.member.expires,
             relay: entry.member.relay,
             data: entry.member.data,
+            group: entry.member.group,
             op: entry.op,
         })
+    }
+
+    /// 组授权仅用于节点间数据流量，不能授予服务资源。显式规则优先。
+    pub fn node_acl(&self, subject: &NodeId, destination: &NodeId, at: u64) -> Result<Access> {
+        let data_member = |id: &NodeId| {
+            self.member(id, at)
+                .filter(|member| member.data)
+                .ok_or(Error::Invalid("MANAGEMENT_MEMBER_DATA_DENIED"))
+        };
+        let source = data_member(subject)?;
+        let target = data_member(destination)?;
+        let access = self.acl(subject, &node_resource(destination), at);
+        if access == Access::Absent
+            && subject != destination
+            && source.group.is_some()
+            && source.group == target.group
+        {
+            return Ok(Access::Allow);
+        }
+        Ok(access)
     }
 
     /// Exact (subject, resource) lookup: any valid Deny wins, and absence denies.
@@ -1036,6 +1057,13 @@ impl State {
             }
             Action::AddMember(member) => {
                 require(mask, MANAGE_MEMBERS)?;
+                if member.group.is_some()
+                    || self
+                        .configured_member(&member.node)
+                        .is_some_and(|m| m.group.is_some())
+                {
+                    require(mask, MANAGE_ACL)?;
+                }
                 if !matches!(scope, Scope::Network) {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
@@ -1608,6 +1636,7 @@ impl Salvage<'_> {
                 expires: entry.member.expires,
                 relay: entry.member.relay,
                 data: entry.member.data,
+                group: entry.member.group,
                 op: entry.op,
             })
             .collect()

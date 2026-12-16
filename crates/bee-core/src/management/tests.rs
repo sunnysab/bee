@@ -647,6 +647,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
 
     // Booleans are only 0 or 1.
     let member = Action::AddMember(AddMember {
+        group: None,
         node: [0x21; 32],
         expires: PERMANENT,
         relay: true,

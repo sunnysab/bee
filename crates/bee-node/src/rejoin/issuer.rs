@@ -89,6 +89,7 @@ pub fn issue(
         wall,
         expires,
         Action::AddMember(AddMember {
+            group: None,
             node: new_node,
             expires: ticket.claims.expires,
             relay: ticket.claims.relay,

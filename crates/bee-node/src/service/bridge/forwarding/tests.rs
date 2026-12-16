@@ -69,6 +69,7 @@ fn seed_network(
     }));
     for (i, &node) in ids.iter().enumerate() {
         apply(Action::AddMember(gov::AddMember {
+            group: None,
             node,
             expires: PERMANENT,
             relay: true,

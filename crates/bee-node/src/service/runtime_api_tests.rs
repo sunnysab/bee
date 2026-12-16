@@ -62,6 +62,7 @@ fn check_error(response: &Value, code: &str) {
 
 fn add(node: NodeId) -> Action {
     Action::AddMember(AddMember {
+        group: None,
         node,
         expires: PERMANENT,
         relay: true,

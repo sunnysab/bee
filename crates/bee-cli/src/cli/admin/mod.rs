@@ -291,12 +291,15 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
         }
         ["acl", "evaluate", subject, resource] => {
             check_hex::<32>(subject)?;
-            let resource = resource.parse::<ResourceId>()?.to_string();
+            let params = if let Some(node) = resource.strip_prefix("node:") {
+                let destination = decode(node).map_err(|_| BAD)?;
+                let id = bee_core::management::node_resource(&destination);
+                json!({"subject":subject,"resource":id.to_string(),"target_node":node})
+            } else {
+                json!({"subject":subject,"resource":resource.parse::<ResourceId>()?.to_string()})
+            };
             args.finish()?;
-            client.call(
-                "acl.evaluate",
-                json!({"subject":subject,"resource":resource}),
-            )?
+            client.call("acl.evaluate", params)?
         }
         ["network", "export"] => {
             let output = args.take("--output");

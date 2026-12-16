@@ -260,28 +260,29 @@ impl AccessGate {
             return Err(Error::Invalid("MANAGEMENT_VIEW_UNAVAILABLE"));
         }
         let wall = view.wall_at(now);
-        if !view
-            .state
-            .member(&local, wall)
-            .is_some_and(|member| member.data)
-            || !view
-                .state
-                .member(&peer, wall)
-                .is_some_and(|member| member.data)
-        {
-            return Err(Error::Invalid("MANAGEMENT_MEMBER_DATA_DENIED"));
-        }
         let (subject, destination) = if outgoing {
             (local, peer)
         } else {
             (peer, local)
         };
-        if !self.acl_allows(
-            view,
-            subject,
-            bee_core::management::node_resource(&destination),
-            wall,
-        ) {
+        self.check_node_acl(view, subject, destination, wall)
+    }
+
+    pub(crate) fn check_node_acl(
+        &self,
+        view: &ManagementView,
+        subject: NodeId,
+        destination: NodeId,
+        wall: u64,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.pending_acl.is_some_and(|(source, resource)| {
+            source == subject && resource == bee_core::management::node_resource(&destination)
+        }) {
+            return Err(Error::Invalid("MANAGEMENT_ACL_DENIED"));
+        }
+        if view.state.node_acl(&subject, &destination, wall)? != bee_core::management::Access::Allow
+        {
             return Err(Error::Invalid("MANAGEMENT_ACL_DENIED"));
         }
         Ok(())

@@ -570,6 +570,7 @@ mod tests {
             state.accept(commit).unwrap();
         };
         apply(Action::AddMember(AddMember {
+            group: None,
             node: target,
             expires: PERMANENT,
             relay: true,

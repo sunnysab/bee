@@ -168,6 +168,7 @@ fn removals_precede_member_changes_and_can_be_committed_in_order() {
     desired.members.insert(
         new_node,
         AddMember {
+            group: None,
             node: new_node,
             expires: PERMANENT,
             relay: true,

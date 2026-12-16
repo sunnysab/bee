@@ -390,7 +390,7 @@ macro_rules! actions {
 actions! {
     GrantCapability => GrantCapability { subject: Hex<32>, mask: u16, scope: ScopeDto, not_before: Decimal, expires: Decimal },
     RevokeCapability => RevokeCapability { grant: Identifier<OpId> },
-    AddMember => AddMember { node: Hex<32>, expires: Decimal, relay: bool, data: bool },
+    AddMember => AddMember { group: Option<std::num::NonZeroU32>, node: Hex<32>, expires: Decimal, relay: bool, data: bool },
     RemoveMember => RemoveMember { node: Hex<32> },
     PutAclRule => PutAclRule { rule: Identifier<RuleId>, subject: Hex<32>, resource: Identifier<ResourceId>, effect: EffectName, valid_until: Decimal },
     RemoveAclRule => RemoveAclRule { rule: Identifier<RuleId>, expected: Identifier<OpId> },

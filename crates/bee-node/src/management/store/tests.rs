@@ -30,6 +30,7 @@ fn open(temp: &Temp, root: &Identity, initialize: bool) -> Result<Store> {
 
 fn add_member(node: NodeId) -> Action {
     Action::AddMember(AddMember {
+        group: None,
         node,
         expires: PERMANENT,
         relay: true,

@@ -717,6 +717,7 @@ fn seated(
     let root = crate::identity::create(&scratch.0.join("governance-key"))?;
     let actions = [
         Action::AddMember(AddMember {
+            group: None,
             node: local,
             expires: wall + 60,
             relay: true,
@@ -1764,12 +1765,14 @@ fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()
     };
     for action in [
         Action::AddMember(AddMember {
+            group: None,
             node: expected[0].node,
             expires: WALL + 60,
             relay: true,
             data: true,
         }),
         Action::AddMember(AddMember {
+            group: None,
             node: expected[1].node,
             expires: WALL + 60,
             relay: true,
@@ -2148,6 +2151,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     };
     let actions = [
         Action::AddMember(AddMember {
+            group: None,
             node: local,
             expires: member_expires,
             relay: true,
@@ -2159,6 +2163,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             dht_allow: DhtMode::Announce,
         }),
         Action::AddMember(AddMember {
+            group: None,
             node: peer,
             expires: wall + 3600,
             relay: true,
@@ -2883,6 +2888,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     parents: vec![],
                 },
                 Action::AddMember(AddMember {
+                    group: None,
                     node: local,
                     expires: wall + 60,
                     relay: true,
@@ -3440,12 +3446,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         node_b.attach_management_signer(root_b)?;
         let actions_b = [
             Action::AddMember(AddMember {
+                group: None,
                 node: local,
                 expires: wall + 3600,
                 relay: true,
                 data: true,
             }),
             Action::AddMember(AddMember {
+                group: None,
                 node: peer,
                 expires: wall + 3600,
                 relay: true,

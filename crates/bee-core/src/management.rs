@@ -156,6 +156,8 @@ pub struct RevokeCapability {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddMember {
+    /// 同组数据成员之间默认互通。未分组时只使用显式规则。
+    pub group: Option<std::num::NonZeroU32>,
     pub node: NodeId,
     pub expires: u64,
     pub relay: bool,
@@ -359,6 +361,8 @@ pub struct Commit {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberView {
+    /// 同组数据成员之间默认互通。未分组时只使用显式规则。
+    pub group: Option<std::num::NonZeroU32>,
     pub node: NodeId,
     pub expires: u64,
     pub relay: bool,

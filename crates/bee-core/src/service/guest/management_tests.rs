@@ -124,6 +124,7 @@ impl Governance {
     }
     fn member(&mut self, node: NodeId) {
         self.seal(Action::AddMember(AddMember {
+            group: None,
             node,
             expires: PERMANENT,
             relay: true,

@@ -65,6 +65,7 @@ pub(super) fn management_state(
     }))?;
     for (i, &(node, address)) in members.iter().enumerate() {
         apply(Action::AddMember(gov::AddMember {
+            group: None,
             node,
             expires: PERMANENT,
             relay: true,

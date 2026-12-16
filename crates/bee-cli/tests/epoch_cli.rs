@@ -76,6 +76,7 @@ impl Lab {
             let mut node = [0; 32];
             node[..8].copy_from_slice(&(index as u64).to_be_bytes());
             Action::AddMember(AddMember {
+                group: None,
                 node,
                 expires: PERMANENT,
                 relay: true,

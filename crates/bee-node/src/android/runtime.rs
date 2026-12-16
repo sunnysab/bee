@@ -647,6 +647,7 @@ mod tests {
         let mut actions = Vec::new();
         for node in nodes.iter().map(Node::id) {
             actions.push(Action::AddMember(AddMember {
+                group: None,
                 node,
                 expires: PERMANENT,
                 relay: true,

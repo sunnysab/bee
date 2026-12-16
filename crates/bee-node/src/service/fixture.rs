@@ -101,6 +101,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
     }));
     for (index, (node, public, ipv4, ipv6)) in identities.iter().enumerate() {
         actions.push(Action::AddMember(AddMember {
+            group: None,
             node: *node,
             expires: PERMANENT,
             relay: true,

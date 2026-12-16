@@ -45,6 +45,7 @@ fn initialize(dir: &Path) -> (Identity, [u8; 32], u64, Value) {
             parents: vec![],
         },
         Action::AddMember(AddMember {
+            group: None,
             node: old,
             expires: u64::MAX,
             relay: true,

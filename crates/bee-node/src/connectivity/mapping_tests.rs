@@ -81,6 +81,7 @@ fn policy_state(node: &Node, mapping_allow: bool, member_expires: u64, with_poli
     let root = Identity::generate().expect("root");
     let mut state = State::new(node.trust.network, root.public(), 1).expect("state");
     let mut actions = vec![Action::AddMember(AddMember {
+        group: None,
         node: node.id(),
         expires: member_expires,
         relay: true,
