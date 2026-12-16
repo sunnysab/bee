@@ -3,7 +3,7 @@ use super::{BAD, INTERNAL, encode, member_value};
 use crate::{
     management_rpc::{
         ActionDto, AddressClaimKindName, CommitDto, DhtModeName, EXPORT_CHUNK_BYTES, EffectName,
-        FirewallRuleDto, PoolKindName, hex,
+        FirewallRuleDto, Method, PoolKindName, hex,
     },
     network_config,
 };
@@ -60,7 +60,7 @@ fn rule_value(entry: Rule<'_>) -> Result<Value> {
 
 /// 先跳过前页，再编码当前页。多读一行判断后续是否还有数据，不为它构造 JSON。
 pub(super) fn page(
-    method: &str,
+    method: Method,
     state: &State,
     realm: Option<RealmId>,
     start: usize,
@@ -68,20 +68,20 @@ pub(super) fn page(
 ) -> Result<(Vec<Value>, bool)> {
     let page = Window { start, limit };
     match method {
-        "management.commits" => page.encode(state.retained_commits(), |commit| {
+        Method::ManagementCommits => page.encode(state.retained_commits(), |commit| {
             encode(CommitDto::try_from(commit.clone())?)
         }),
-        "members.list" => page.encode(state.configured_members(), |member| {
+        Method::MembersList => page.encode(state.configured_members(), |member| {
             Ok(member_value(member))
         }),
-        "acl.rules" => {
+        Method::AclRules => {
             let nodes = state.iter_rules().map(Rule::Node);
             let packets = state
                 .configured_packet_acls()
                 .map(|(rule, op)| Rule::Packet(rule, op));
             page.encode(nodes.chain(packets), rule_value)
         }
-        "ipam.pools" => page.encode(state.iter_pools(), |p| {
+        Method::IpamPools => page.encode(state.iter_pools(), |p| {
             Ok(json!({
                 "pool": p.pool.to_string(),
                 "realm": p.realm.to_string(),
@@ -92,7 +92,7 @@ pub(super) fn page(
                 "op": p.op.to_string(),
             }))
         }),
-        "ipam.claims" => page.encode(state.iter_claims(), |c| {
+        Method::IpamClaims => page.encode(state.iter_claims(), |c| {
             Ok(json!({
                 "claim": c.claim.to_string(),
                 "realm": c.realm.to_string(),
@@ -105,7 +105,7 @@ pub(super) fn page(
                 "op": c.op.to_string(),
             }))
         }),
-        "management.connectivity_policies" => {
+        Method::ManagementConnectivityPolicies => {
             page.encode(state.configured_connectivity_policies(), |p| {
                 Ok(json!({
                     "node": hex(&p.node),
@@ -115,12 +115,12 @@ pub(super) fn page(
                 }))
             })
         }
-        "management.firewall_rules" => {
+        Method::ManagementFirewallRules => {
             page.encode(state.configured_all_firewall_rules(), |(rule, op)| {
                 Ok(json!({"rule": FirewallRuleDto::from(rule.clone()), "op": op.to_string()}))
             })
         }
-        "network.export" => {
+        Method::NetworkExport => {
             let text =
                 network_config::export_network_toml(state, state.network(), state.epoch(), realm)?;
             let mut remaining = text.as_str();

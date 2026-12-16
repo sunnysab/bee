@@ -149,6 +149,45 @@ audit_methods! {
     ProxyStop => "proxy.stop",
 }
 
+impl Method {
+    /// 管理 RPC 方法中会进入审计日志的 keyed 写；其余方法返回 `None`。
+    pub(super) fn from_rpc(method: crate::management_rpc::Method) -> Option<Self> {
+        use crate::management_rpc::Method as Rpc;
+        Some(match method {
+            Rpc::NodeDisconnect => Self::NodeDisconnect,
+            Rpc::NodeStop => Self::NodeStop,
+            Rpc::ConnectivityStun => Self::ConnectivityStun,
+            Rpc::ConnectivityDhtSecretRotate => Self::ConnectivityDhtSecretRotate,
+            Rpc::ConnectivityMappingSet => Self::ConnectivityMappingSet,
+            Rpc::ConnectivityDhtSet => Self::ConnectivityDhtSet,
+            Rpc::ConnectivitySeedsReplace => Self::ConnectivitySeedsReplace,
+            Rpc::NodeBenchStart => Self::NodeBenchStart,
+            Rpc::TicketsAdmit => Self::TicketsAdmit,
+            Rpc::PeeringTransitIssue => Self::PeeringTransitIssue,
+            Rpc::TicketsIssue => Self::TicketsIssue,
+            Rpc::TicketsRevoke => Self::TicketsRevoke,
+            Rpc::RejoinPrepare => Self::RejoinPrepare,
+            Rpc::RejoinImport => Self::RejoinImport,
+            Rpc::ManagementSubmitOp => Self::ManagementSubmitOp,
+            Rpc::MembersAdd => Self::MembersAdd,
+            Rpc::MembersRemove => Self::MembersRemove,
+            Rpc::ConfigReload => Self::ConfigReload,
+            Rpc::ServicesDefinitionPut => Self::ServicesDefinitionPut,
+            Rpc::ServicesInstancePut => Self::ServicesInstancePut,
+            Rpc::ServicesPolicyPut => Self::ServicesPolicyPut,
+            Rpc::ServicesWithdraw => Self::ServicesWithdraw,
+            Rpc::GuestGrant => Self::GuestGrant,
+            Rpc::GuestRevoke => Self::GuestRevoke,
+            Rpc::ExposureStart => Self::ExposureStart,
+            Rpc::ExposureStop => Self::ExposureStop,
+            Rpc::ExposureLease => Self::ExposureLease,
+            Rpc::ProxyStart => Self::ProxyStart,
+            Rpc::ProxyStop => Self::ProxyStop,
+            _ => return None,
+        })
+    }
+}
+
 impl Serialize for Method {
     fn serialize<S: serde::Serializer>(
         &self,

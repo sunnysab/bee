@@ -150,10 +150,10 @@ pub(super) fn parse(bytes: &[u8], typed_only: bool) -> Option<std::result::Resul
                 )
             })
             .and_then(|request| {
+                let method = Method::parse(&request.method);
                 // An explicit null must not bypass the no-key contract on admin reads.
                 if typed_only
-                    && known_method(&request.method)
-                    && audit::Method::parse(&request.method).is_none()
+                    && method.is_some_and(|method| audit::Method::from_rpc(method).is_none())
                     && envelope.get("idempotency_key").is_some_and(Value::is_null)
                 {
                     return Err(error(
@@ -163,15 +163,7 @@ pub(super) fn parse(bytes: &[u8], typed_only: bool) -> Option<std::result::Resul
                     ));
                 }
                 if !typed_only
-                    && !matches!(
-                        request.method.as_str(),
-                        "node.status"
-                            | "connectivity.status"
-                            | "management.head"
-                            | "management.op_status"
-                            | "members.get"
-                            | "acl.evaluate"
-                    )
+                    && !method.is_some_and(Method::is_public_read)
                 {
                     Err(error(
                         json!(request.id),
@@ -424,7 +416,7 @@ pub(super) struct Trail {
     audit: Option<audit::Audit>,
     attempt: Option<u64>,
     principal: [u8; 32],
-    method: String,
+    method: Method,
 }
 
 impl Trail {
@@ -474,8 +466,8 @@ impl Trail {
     }
 
     fn append(&mut self, wall: u64, terminal: audit::Terminal) -> Result<()> {
-        let method =
-            audit::Method::parse(&self.method).expect("keyed method is in the fixed audit set");
+        let method = audit::Method::from_rpc(self.method)
+            .expect("keyed method is in the fixed audit set");
         let Some(audit) = self.audit.as_mut() else {
             return Ok(());
         };
@@ -612,7 +604,7 @@ enum Emit {
 /// “提交进行中暂不发”只适用于已经登记过的后续帧：首帧的初始授权不可用立即失败。
 fn stream_authorize(stream: &Stream, node: &Node, wall: u64) -> std::result::Result<(), Emit> {
     if let Err(err) = authorize(
-        "events.subscribe",
+        Method::EventsSubscribe,
         (&subscribe_value(), &mut Authorized::default()),
         Some(stream.admin),
         node,
@@ -785,7 +777,7 @@ impl Authorized {
 }
 
 struct PendingRequest {
-    method: String,
+    method: Method,
     params: Value,
     authorized: Authorized,
     id: Value,
@@ -810,7 +802,7 @@ enum Pending {
     },
     Service {
         object_id: [u8; 32],
-        method: String,
+        method: Method,
         principal: [u8; 32],
         attempt: Option<u64>,
         reply: Sender<Value>,
@@ -819,7 +811,7 @@ enum Pending {
     },
     Artifact {
         worker: JoinHandle<(Option<Authority>, Outcome)>,
-        method: String,
+        method: Method,
         principal: [u8; 32],
         attempt: Option<u64>,
         reply: Sender<Value>,
@@ -888,22 +880,16 @@ impl TransitIssue {
     }
 }
 
-fn proposal_method(method: &str) -> bool {
-    matches!(
-        method,
-        "management.submit_op" | "members.add" | "members.remove"
-    )
-}
-
-fn parse_submit(method: &str, params: Value) -> Result<(Op, Option<String>)> {
-    if method == "management.submit_op" {
+fn parse_submit(method: Method, params: Value) -> Result<(Op, Option<String>)> {
+    if method == Method::ManagementSubmitOp {
         let Submit { op, prepare_token } = typed(params)?;
         return Ok((op.into(), prepare_token));
     }
     let MemberSubmit { signed_op } = typed(params)?;
     let op: Op = signed_op.into();
     match (method, &op.action) {
-        ("members.add", Action::AddMember(_)) | ("members.remove", Action::RemoveMember(_)) => {
+        (Method::MembersAdd, Action::AddMember(_))
+        | (Method::MembersRemove, Action::RemoveMember(_)) => {
             Ok((op, None))
         }
         _ => Err(BAD),
@@ -943,9 +929,9 @@ struct SeedsReplace {
     base_generation: Decimal,
 }
 
-fn connectivity_patch(method: &str, params: Value, reload: &Reload) -> Result<(u64, Value)> {
+fn connectivity_patch(method: Method, params: Value, reload: &Reload) -> Result<(u64, Value)> {
     let (field, value, base) = match method {
-        "connectivity.mapping_set" => {
+        Method::ConnectivityMappingSet => {
             let p: MappingSet = typed(params)?;
             let value = match (p.enabled, p.local_addr, p.gateway_addr, p.interface) {
                 (false, None, None, None) => Value::Null,
@@ -964,7 +950,7 @@ fn connectivity_patch(method: &str, params: Value, reload: &Reload) -> Result<(u
             }
             ("connectivity.mapping", value, p.base_generation)
         }
-        "connectivity.dht_set" => {
+        Method::ConnectivityDhtSet => {
             let p: DhtSet = typed(params)?;
             if !cfg!(feature = "connectivity-dht") {
                 return Err(Error::Invalid("UNSUPPORTED"));
@@ -975,7 +961,7 @@ fn connectivity_patch(method: &str, params: Value, reload: &Reload) -> Result<(u
                 p.base_generation,
             )
         }
-        "connectivity.seeds_replace" => {
+        Method::ConnectivitySeedsReplace => {
             let p: SeedsReplace = typed(params)?;
             if !cfg!(feature = "connectivity-dht") {
                 return Err(Error::Invalid("UNSUPPORTED"));
@@ -992,17 +978,6 @@ fn connectivity_patch(method: &str, params: Value, reload: &Reload) -> Result<(u
         base.map_or_else(|| reload.generation(), |base| base.0),
         json!({field:value}),
     ))
-}
-
-fn reload_method(method: &str) -> bool {
-    method == "config.reload" || connectivity_reload_method(method)
-}
-
-fn connectivity_reload_method(method: &str) -> bool {
-    matches!(
-        method,
-        "connectivity.mapping_set" | "connectivity.dht_set" | "connectivity.seeds_replace"
-    )
 }
 
 #[derive(Deserialize)]
@@ -1221,8 +1196,8 @@ impl Dispatcher {
 
     /// Exposure 写入入口是否可用：禁用时租约声明和监听启动在授权、写 intent 之前就得到
     /// UNSUPPORTED，包括历史结果回读。停止只移出运行表，不受这个开关限制。
-    fn exposure_available(&self, method: &str) -> Result<()> {
-        if matches!(method, "exposure.lease" | "exposure.start") && !self.exposure_enabled {
+    fn exposure_available(&self, method: Method) -> Result<()> {
+        if method.is_exposure_write() && !self.exposure_enabled {
             return Err(Error::Invalid("UNSUPPORTED"));
         }
         Ok(())
@@ -1238,7 +1213,7 @@ impl Dispatcher {
         self.audit_enabled = true;
     }
 
-    fn trail(&mut self, method: String, principal: [u8; 32], attempt: Option<u64>) -> Trail {
+    fn trail(&mut self, method: Method, principal: [u8; 32], attempt: Option<u64>) -> Trail {
         Trail {
             audit: self.audit.take(),
             attempt,
@@ -1346,8 +1321,12 @@ impl Dispatcher {
             ..
         } = request;
         let id = json!(id);
+        let Some(method) = Method::parse(&method) else {
+            let _ = reply.send(failure(id, Error::Invalid("UNSUPPORTED")));
+            return None;
+        };
         // 禁用发生在检查历史结果之前：已落盘的终态也不能越过本机开关。
-        if let Err(err) = self.exposure_available(&method) {
+        if let Err(err) = self.exposure_available(method) {
             let _ = reply.send(failure(id, err));
             return None;
         }
@@ -1357,17 +1336,17 @@ impl Dispatcher {
         }
         let identity = idempotency_key.as_ref().and_then(|key| {
             admin
-                .map(|admin| request_journal::identity(&admin.network, &admin.public, &method, key))
+                .map(|admin| request_journal::identity(&admin.network, &admin.public, method.as_str(), key))
         });
         let digest = identity.as_ref().map(|_| digest(&params));
-        let recorded = (proposal_method(&method) || object_write_method(&method))
+        let recorded = (method.is_proposal() || method.is_object_write())
             && identity.as_ref().zip(digest).is_some_and(|(key, digest)| {
                 self.recorded(key, journal_wall)
                     .is_some_and(|record| record.digest == digest)
             });
         let mut target = Authorized::default();
         if let Err(err) = authorize(
-            &method,
+            method,
             (&params, &mut target),
             admin,
             context.node,
@@ -1378,7 +1357,7 @@ impl Dispatcher {
             let _ = reply.send(failure(id, err));
             return None;
         }
-        let keyed = audit::Method::parse(&method).is_some();
+        let keyed = audit::Method::from_rpc(method).is_some();
         if keyed != idempotency_key.is_some() {
             let _ = reply.send(error(
                 id,
@@ -1391,7 +1370,7 @@ impl Dispatcher {
             ));
             return None;
         }
-        if method == "management.wait_commit" {
+        if method == Method::ManagementWaitCommit {
             self.wait(
                 params,
                 id,
@@ -1402,7 +1381,7 @@ impl Dispatcher {
             );
             return None;
         }
-        if method == "events.subscribe" {
+        if method == Method::EventsSubscribe {
             let Some(subscription) = subscription else {
                 let _ = reply.send(failure(id, Error::Invalid("INVALID_ARGUMENT")));
                 return None;
@@ -1425,7 +1404,7 @@ impl Dispatcher {
                 failure(id, Error::Invalid("IDEMPOTENCY_CONFLICT"))
             } else if let Some(mut response) = cached.outcome.clone() {
                 response["id"] = id;
-                if method == "rejoin.prepare"
+                if method == Method::RejoinPrepare
                     && let Some(admin) = admin
                     && let Some(rejoin_id) = response["result"]["rejoin_id"]
                         .as_str()
@@ -1436,12 +1415,12 @@ impl Dispatcher {
                 {
                     response["result"]["request"] = json!(encoded);
                 }
-                if matches!(method.as_str(), "tickets.issue" | "tickets.revoke")
+                if matches!(method, Method::TicketsIssue | Method::TicketsRevoke)
                     && let Some(authority) = &self.authority
                     && let Some(digest) = response["result"]["ticket_sha256"].as_str()
                     && let Ok((reference, claims)) = admin_artifacts::issuance(
                         params,
-                        method == "tickets.revoke",
+                        method == Method::TicketsRevoke,
                         context.node.trust.network,
                     )
                     && let Some(ticket) =
@@ -1466,13 +1445,13 @@ impl Dispatcher {
                 return None;
             }
             let Some(mut journal) = self.journal.take() else {
-                if self.audit_enabled && method == "node.stop" {
+                if self.audit_enabled && method == Method::NodeStop {
                     if fields(&params, &[]).is_err() {
                         let _ = reply.send(failure(id, BAD));
                         return None;
                     }
                     if let Err(err) = authorize(
-                        &method,
+                        method,
                         (&params, &mut target),
                         admin,
                         context.node,
@@ -1490,10 +1469,10 @@ impl Dispatcher {
             };
             let worker_key = key.clone();
             let principal = principal_id(&admin.expect("keyed write requires an admin").public).0;
-            let audit_method =
-                audit::Method::parse(&method).expect("keyed method is in the fixed audit set");
+            let audit_method = audit::Method::from_rpc(method)
+                .expect("keyed method is in the fixed audit set");
             let mut audit = self.audit.take();
-            let stopping = method == "node.stop";
+            let stopping = method == Method::NodeStop;
             let worker = tokio::task::spawn_blocking(move || {
                 // attempt 必须先于 journal intent 和副作用持久化。
                 let attempt = match audit.as_mut() {
@@ -1548,7 +1527,7 @@ impl Dispatcher {
             });
             return None;
         }
-        let executed = if method == "requests.get" {
+        let executed = if method == Method::RequestsGet {
             self.request_status(
                 params,
                 admin.expect("lookup requires admin"),
@@ -1556,7 +1535,7 @@ impl Dispatcher {
                 context,
             )
         } else {
-            self.execute(&method, params, &mut target, admin, context)
+            self.execute(method, params, &mut target, admin, context)
         };
         let response = match executed {
             Ok(value) => result(id.clone(), value),
@@ -1578,19 +1557,25 @@ impl Dispatcher {
             idempotency_key,
             params,
         } = typed(params)?;
-        if audit::Method::parse(&method).is_none()
-            || !valid_request_key(&idempotency_key)
-            || !params.is_object()
-        {
+        let Some(method) = Method::parse(&method)
+            .filter(|method| audit::Method::from_rpc(*method).is_some())
+        else {
+            return Err(BAD);
+        };
+        if !valid_request_key(&idempotency_key) || !params.is_object() {
             return Err(BAD);
         }
-        self.exposure_available(&method)?;
-        let key =
-            request_journal::identity(&admin.network, &admin.public, &method, &idempotency_key);
+        self.exposure_available(method)?;
+        let key = request_journal::identity(
+            &admin.network,
+            &admin.public,
+            method.as_str(),
+            &idempotency_key,
+        );
         let digest = digest(&params);
         let entry = self.recorded(&key, journal_wall);
         authorize(
-            &method,
+            method,
             (&params, &mut Authorized::default()),
             Some(admin),
             context.node,
@@ -1644,7 +1629,7 @@ impl Dispatcher {
         let principal = principal_id(&admin.expect("keyed write requires an admin").public).0;
         context.wall = management_wall(context.node, context.wall, context.now);
         let authorization = authorize(
-            &method,
+            method,
             (&params, &mut target),
             admin,
             context.node,
@@ -1652,8 +1637,8 @@ impl Dispatcher {
             false,
             Some(&context.running),
         )
-        .and_then(|()| self.exposure_available(&method));
-        if authorization.is_ok() && method == "node.stop" && fields(&params, &[]).is_ok() {
+        .and_then(|()| self.exposure_available(method));
+        if authorization.is_ok() && method == Method::NodeStop && fields(&params, &[]).is_ok() {
             let trail = self.trail(method, principal, attempt);
             return Some((
                 reply,
@@ -1662,7 +1647,7 @@ impl Dispatcher {
                 key,
             ));
         }
-        if object_write_method(&method) {
+        if method.is_object_write() {
             if let Err(err) = authorization {
                 let trail = self.trail(method, principal, attempt);
                 self.finish_execution(trail, Err(err), reply, id, key, context.wall);
@@ -1689,7 +1674,7 @@ impl Dispatcher {
                     return None;
                 }
             }
-            let submitted = submit_object(&method, params, context);
+            let submitted = submit_object(method, params, context);
             match submitted {
                 Ok(object_id) => {
                     self.pending = Some(Pending::Service {
@@ -1729,18 +1714,18 @@ impl Dispatcher {
         }
         if authorization.is_ok()
             && matches!(
-                method.as_str(),
-                "tickets.issue" | "tickets.revoke" | "rejoin.import"
+                method,
+                Method::TicketsIssue | Method::TicketsRevoke | Method::RejoinImport
             )
         {
             let wall = context.wall;
-            let worker = if method == "rejoin.import" {
+            let worker = if method == Method::RejoinImport {
                 authorized(context.node)
                     .and_then(|state| self.rejoin.import(params, state, principal, wall))
                     .map(|publish| tokio::task::spawn_blocking(move || (None, publish())))
             } else {
                 let network = context.node.trust.network;
-                admin_artifacts::issuance(params, method == "tickets.revoke", network).and_then(
+                admin_artifacts::issuance(params, method == Method::TicketsRevoke, network).and_then(
                     |(reference, claims)| {
                         let mut authority = self
                             .authority
@@ -1773,7 +1758,7 @@ impl Dispatcher {
             return None;
         }
         let executed = authorization.and_then(|()| {
-            if method == "config.reload" {
+            if method == Method::ConfigReload {
                 fields(&params, &["base_generation", "patch", "durable"])?;
                 let applied = self.reload.as_mut().ok_or(INTERNAL)?.apply(
                     integer(&params, "base_generation")?,
@@ -1782,12 +1767,12 @@ impl Dispatcher {
                     context,
                 )?;
                 Ok(applied)
-            } else if connectivity_reload_method(&method) {
+            } else if method.is_connectivity_reload() {
                 let reload = self.reload.as_mut().ok_or(INTERNAL)?;
-                let (generation, patch) = connectivity_patch(&method, params, reload)?;
+                let (generation, patch) = connectivity_patch(method, params, reload)?;
                 reload.apply(generation, &patch, false, context)
             } else {
-                self.execute(&method, params, &mut target, admin, context)
+                self.execute(method, params, &mut target, admin, context)
                     .map(reload::Apply::Complete)
             }
         });
@@ -1832,27 +1817,30 @@ impl Dispatcher {
             Err(err) => {
                 // 服务与访客对象共用一个存储 worker；忙碌是可重试的暂时状态。
                 let retryable = matches!(
-                    (trail.method.as_str(), &err),
-                    ("connectivity.stun", Error::Invalid("STUN_RATE_LIMITED"))
-                        | ("rejoin.prepare", Error::Invalid("REJOIN_BUSY"))
-                ) || (reload_method(&trail.method)
+                    (trail.method, &err),
+                    (Method::ConnectivityStun, Error::Invalid("STUN_RATE_LIMITED"))
+                        | (Method::RejoinPrepare, Error::Invalid("REJOIN_BUSY"))
+                ) || (trail.method.is_reload()
                     && matches!(&err, Error::Invalid("RELOAD_BUSY")))
-                    || (proposal_method(&trail.method)
+                    || (trail.method.is_proposal()
                         && matches!(&err, Error::Invalid("MANAGEMENT_PROPOSAL_QUEUE_FULL")))
-                    || (object_write_method(&trail.method)
+                    || (trail.method.is_object_write()
                         && matches!(&err, Error::Invalid("SERVICE_COMMIT_BUSY")));
                 // Exposure 启动与租约声明共用已知拒绝映射：容量是终态资源拒绝，退役以及
                 // 授权范围与 plan 解析出的服务不一致都是冲突。
-                let err = if matches!(trail.method.as_str(), "exposure.lease" | "exposure.start") {
+                let err = if matches!(
+                    trail.method,
+                    Method::ExposureLease | Method::ExposureStart
+                ) {
                     exposure_failure(err)
-                } else if matches!(trail.method.as_str(), "proxy.start") {
+                } else if trail.method == Method::ProxyStart {
                     proxy_failure(err)
                 } else if matches!(
-                    trail.method.as_str(),
-                    "services.definition_put"
-                        | "services.instance_put"
-                        | "services.withdraw"
-                        | "services.policy_put"
+                    trail.method,
+                    Method::ServicesDefinitionPut
+                        | Method::ServicesInstancePut
+                        | Method::ServicesWithdraw
+                        | Method::ServicesPolicyPut
                 ) {
                     match err {
                         Error::Invalid(
@@ -1888,14 +1876,14 @@ impl Dispatcher {
         let mut saved = response.clone();
         saved["id"] = Value::Null;
         if let Some(value) = saved.get_mut("result").and_then(Value::as_object_mut) {
-            match trail.method.as_str() {
-                "peering.transit_issue" => {
+            match trail.method {
+                Method::PeeringTransitIssue => {
                     value.remove("grant");
                 }
-                "tickets.issue" | "tickets.revoke" => {
+                Method::TicketsIssue | Method::TicketsRevoke => {
                     value.remove("ticket");
                 }
-                "rejoin.prepare" => {
+                Method::RejoinPrepare => {
                     value.remove("request");
                 }
                 _ => {}
@@ -1988,13 +1976,13 @@ impl Dispatcher {
                             .as_mut()
                             .expect("重载状态存在")
                             .finish_write(*prepared, written, context);
-                        let trail = self.trail("config.reload".to_owned(), principal, attempt);
+                        let trail = self.trail(Method::ConfigReload, principal, attempt);
                         self.finish_execution(trail, executed, reply, id, key, context.wall);
                     }
                     Err(_) => {
                         self.reload.as_mut().expect("重载状态存在").unknown_write();
                         if self.audit_enabled && self.audit.is_some() {
-                            let trail = self.trail("config.reload".to_owned(), principal, attempt);
+                            let trail = self.trail(Method::ConfigReload, principal, attempt);
                             let journal = self.journal.take();
                             self.observe_unknown(
                                 journal,
@@ -2029,7 +2017,7 @@ impl Dispatcher {
                             self.authority = Some(authority);
                         }
                         result.and_then(|value| {
-                            if method == "tickets.revoke" {
+                            if method == Method::TicketsRevoke {
                                 let encoded = value["ticket"].as_str().ok_or(INTERNAL)?;
                                 let bytes = decode_base64(encoded, TICKET_LEN)?;
                                 let ticket = Ticket::decode(&bytes)?;
@@ -2165,7 +2153,7 @@ impl Dispatcher {
             }) => {
                 let _ = worker.await;
                 self.reload.as_mut().expect("重载状态存在").unknown_write();
-                let trail = self.trail("config.reload".to_owned(), principal, attempt);
+                let trail = self.trail(Method::ConfigReload, principal, attempt);
                 warn_observation(self.observe(trail, false).await);
                 let _ = reply.send(error(id, "RESULT_UNKNOWN", "Daemon is stopping"));
             }
@@ -2437,7 +2425,7 @@ impl Dispatcher {
             if waiter.reply.is_closed() {
                 self.waiters.swap_remove(index);
             } else if let Err(err) = authorize(
-                "management.wait_commit",
+                Method::ManagementWaitCommit,
                 (&json!({}), &mut Authorized::default()),
                 Some(waiter.admin),
                 node,
@@ -2509,7 +2497,7 @@ impl Dispatcher {
 
     fn execute(
         &mut self,
-        method: &str,
+        method: Method,
         params: Value,
         target: &mut Authorized,
         admin: Option<AdminAccess>,
@@ -2519,7 +2507,7 @@ impl Dispatcher {
         let running = &context.running;
         let node = &mut *context.node;
         match method {
-            "node.status" => {
+            Method::NodeStatus => {
                 fields(&params, &["peering_target"])?;
                 let target = params
                     .get("peering_target")
@@ -2539,8 +2527,8 @@ impl Dispatcher {
                 })
                 .map_err(|_| INTERNAL)
             }
-            "node.stop" => Err(BAD),
-            "node.bench_start" => {
+            Method::NodeStop => Err(BAD),
+            Method::NodeBenchStart => {
                 let p: BenchStart = typed(params)?;
                 let channel = p
                     .channel
@@ -2561,7 +2549,7 @@ impl Dispatcher {
                 let started = node.bench_start(peer, channel, now)?;
                 Ok(json!({"run_id":started["run_id"],"state":"started"}))
             }
-            "node.bench_status" => {
+            Method::NodeBenchStatus => {
                 let p: BenchStatus = typed(params)?;
                 let id = u32::from_be_bytes(p.run_id.0);
                 if id == 0 {
@@ -2569,10 +2557,10 @@ impl Dispatcher {
                 }
                 node.typed_bench_status(id)
             }
-            "guest.resource" => {
+            Method::GuestResource => {
                 Ok(json!({"resource_id":hex(&guest_resource(&params, node.trust.network)?)}))
             }
-            "guest.bundle" => {
+            Method::GuestBundle => {
                 let p = guest_bundle(params)?;
                 let state = authorized(node)?;
                 let include_addresses = state.permits(
@@ -2585,22 +2573,22 @@ impl Dispatcher {
                     json!({"bundle":node.guest_bundle_read(p.grant.0, usize::from(p.index), wall, now, include_addresses)?}),
                 )
             }
-            "guest.prepare_addresses" => {
+            Method::GuestPrepareAddresses => {
                 let p = guest_bundle(params)?;
                 let prepared =
                     node.prepare_guest_addresses(p.grant.0, usize::from(p.index), wall, now)?;
                 Ok(json!({"state":if prepared { "active" } else { "pending" }}))
             }
-            "peering.transit_issue" => typed::<TransitIssue>(params)?.issue(node, wall, now),
-            "tickets.inspect" => admin_artifacts::inspect(params, node, wall),
-            "tickets.admit" => admin_artifacts::admit(params, node, wall, now),
-            "rejoin.prepare" => self.rejoin.prepare(
+            Method::PeeringTransitIssue => typed::<TransitIssue>(params)?.issue(node, wall, now),
+            Method::TicketsInspect => admin_artifacts::inspect(params, node, wall),
+            Method::TicketsAdmit => admin_artifacts::admit(params, node, wall, now),
+            Method::RejoinPrepare => self.rejoin.prepare(
                 params,
                 node,
                 authorized(node)?,
                 principal_id(&admin.ok_or(DENIED)?.public).0,
             ),
-            "node.disconnect" => {
+            Method::NodeDisconnect => {
                 fields(&params, &["peer"])?;
                 let peer = target.peer(&params)?;
                 if peer == node.id() {
@@ -2609,11 +2597,11 @@ impl Dispatcher {
                 node.disconnect_mesh(peer, wall, now)?;
                 Ok(json!({"peer":hex(&peer),"state":"requested"}))
             }
-            "connectivity.status" => {
+            Method::ConnectivityStatus => {
                 fields(&params, &[])?;
                 Ok(connectivity::status(node, now))
             }
-            "connectivity.stun" => {
+            Method::ConnectivityStun => {
                 fields(&params, &["socket", "server"])?;
                 let socket =
                     usize::try_from(runtime::number(&params, "socket")?).map_err(|_| BAD)?;
@@ -2621,7 +2609,7 @@ impl Dispatcher {
                 node.begin_stun(socket, server, now)?;
                 Ok(json!({"state":"started","socket":socket,"server":server}))
             }
-            "connectivity.dht_secret_rotate" => {
+            Method::ConnectivityDhtSecretRotate => {
                 fields(&params, &["overlap_ms"])?;
                 let overlap = params
                     .get("overlap_ms")
@@ -2641,13 +2629,13 @@ impl Dispatcher {
                     Err(Error::Invalid("UNSUPPORTED"))
                 }
             }
-            "config.get" => {
+            Method::ConfigGet => {
                 fields(&params, &[])?;
                 let mut value = self.reload.as_ref().ok_or(INTERNAL)?.get();
                 value["head"] = json!(node.management_state().map(head_ref));
                 Ok(value)
             }
-            "config.validate" => {
+            Method::ConfigValidate => {
                 fields(&params, &["base_generation", "patch"])?;
                 self.reload.as_ref().ok_or(INTERNAL)?.validate(
                     integer(&params, "base_generation")?,
@@ -2657,14 +2645,14 @@ impl Dispatcher {
                     now,
                 )
             }
-            "config.reload_status" => {
+            Method::ConfigReloadStatus => {
                 fields(&params, &["reload_id"])?;
                 self.reload
                     .as_ref()
                     .ok_or(INTERNAL)?
                     .status(runtime::text(&params, "reload_id")?)
             }
-            "management.head" => {
+            Method::ManagementHead => {
                 fields(&params, &["author_public", "capability_proof"])?;
                 let state = authorized(node)?;
                 let mut head = head(node, state)?;
@@ -2681,7 +2669,7 @@ impl Dispatcher {
                 }
                 Ok(head)
             }
-            "management.self" => {
+            Method::ManagementSelf => {
                 fields(&params, &[])?;
                 let state = authorized(node)?;
                 let admin = admin.ok_or(DENIED)?;
@@ -2714,11 +2702,11 @@ impl Dispatcher {
                     "grants": grants,
                 }))
             }
-            "management.op_status" => {
+            Method::ManagementOpStatus => {
                 fields(&params, &["op_id"])?;
                 op_status(node, &OpId::from_bytes(key(&params, "op_id")?))
             }
-            "management.prepare_op" => {
+            Method::ManagementPrepareOp => {
                 let op = typed::<PrepareOp>(params)?.into_unsigned();
                 let state = authorized(node)?;
                 if op.claims.network != state.network() || op.claims.epoch != state.epoch() {
@@ -2729,7 +2717,7 @@ impl Dispatcher {
                     "prepare_token":self.new_token(b"prepare", &Sha256::digest(&input), now, 0),
                     "expires_at":wall.saturating_add(TOKEN_MS/1000).to_string()}))
             }
-            "management.submit_op" | "members.add" | "members.remove" => {
+            Method::ManagementSubmitOp | Method::MembersAdd | Method::MembersRemove => {
                 let (op, prepare_token) = parse_submit(method, params)?;
                 let state = authorized(node)?;
                 let id = op.id()?;
@@ -2764,7 +2752,7 @@ impl Dispatcher {
                 submitted?;
                 Ok(json!({"op_id":id.to_string(),"state":"queued","committed":false}))
             }
-            "members.get" => {
+            Method::MembersGet => {
                 fields(&params, &["node"])?;
                 let state = authorized(node)?;
                 let member = state
@@ -2772,7 +2760,7 @@ impl Dispatcher {
                     .ok_or(Error::Invalid("NOT_FOUND"))?;
                 Ok(json!({"head":head_ref(state),"member":member_value(member)}))
             }
-            "acl.evaluate" => {
+            Method::AclEvaluate => {
                 fields(&params, &["subject", "resource", "target_node"])?;
                 let state = authorized(node)?;
                 let subject = key(&params, "subject")?;
@@ -2796,7 +2784,7 @@ impl Dispatcher {
                 Ok(json!({"head":head_ref(state),"verdict":verdict}))
             }
             // 两个只读运行状态：只读本机当前运行表与既有租约索引。
-            "proxy.status" => {
+            Method::ProxyStatus => {
                 fields(&params, &["service"])?;
                 let service = target.resource(&params, "service")?;
                 if let Some(view) = running.proxy(&service) {
@@ -2808,7 +2796,7 @@ impl Dispatcher {
                 }
                 Ok(json!({"service":hex(&service),"running":false}))
             }
-            "exposure.status" => {
+            Method::ExposureStatus => {
                 fields(&params, &["exposure"])?;
                 let id = target.resource(&params, "exposure")?;
                 let service = exposure_service(&id, node, running, wall)?;
@@ -2819,7 +2807,7 @@ impl Dispatcher {
             // 只读当前本机已配置的转发绑定：按该精确服务资源（kind 1）过滤 Host 快照与已安装
             // 网络的交集。不报告 host 全局状态、地址、访客身份或公钥、密钥、日志、同一 Grant
             // 的其他能力项；配置已安装不保证可连通。
-            "guest.status" => {
+            Method::GuestStatus => {
                 // 管理或服务写入在途时运行表可能尚未重建，不把过时快照当作当前配置态。
                 if node.management_pending() || node.service_pending() {
                     return Err(UNAVAILABLE);
@@ -2835,7 +2823,7 @@ impl Dispatcher {
             }
             // Exposure 启停只改本机运行表。启动沿用授权时同一映射：plan、来源、期限和原生
             // permit 都由既有 owner 路径给出，plan 解析出的服务与授权范围不同即拒绝。
-            "exposure.start" => {
+            Method::ExposureStart => {
                 fields(&params, &["exposure"])?;
                 let id = target.resource(&params, "exposure")?;
                 let service = exposure_service(&id, node, &context.running, wall)?;
@@ -2845,14 +2833,14 @@ impl Dispatcher {
                 Ok(json!({"exposure":hex(&id),"state":"started"}))
             }
             // 已知但不在运行表时原位返回同一结果；未知仍由第一道授权按既有状态语义拒绝。
-            "exposure.stop" => {
+            Method::ExposureStop => {
                 fields(&params, &["exposure"])?;
                 let id = target.resource(&params, "exposure")?;
                 context.running.stop_exposure(id);
                 Ok(json!({"exposure":hex(&id),"state":"stopped"}))
             }
             // 本机代理启停只改运行表：监听地址与 backend 全由既有 plan 派生，不接受自报。
-            "proxy.start" => {
+            Method::ProxyStart => {
                 fields(&params, &["service", "ipv6"])?;
                 let service = target.resource(&params, "service")?;
                 let family6 = params.get("ipv6").and_then(Value::as_bool).ok_or(BAD)?;
@@ -2862,13 +2850,13 @@ impl Dispatcher {
                 Ok(json!({"service":hex(&service),"listen":listen,"state":"started"}))
             }
             // 已授权但当前不在运行表时同样报告 `stopped`：不以未命中运行表拒绝。
-            "proxy.stop" => {
+            Method::ProxyStop => {
                 fields(&params, &["service"])?;
                 let service = target.resource(&params, "service")?;
                 let _ = context.running.stop_proxy(service);
                 Ok(json!({"service":hex(&service),"state":"stopped"}))
             }
-            "services.definition_template" => {
+            Method::ServicesDefinitionTemplate => {
                 fields(&params, &[])?;
                 Ok(json!({
                     "network": hex(&node.trust.network),
@@ -2876,16 +2864,16 @@ impl Dispatcher {
                     "usage": "service = first 16 bytes of BLAKE3(\"mesh-service-id-v1\\0\" || network || member_public || namespace)",
                 }))
             }
-            "services.list" | "services.candidates" => {
+            Method::ServicesList | Method::ServicesCandidates => {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
             }
-            "audit.list" => self.audit_list(params, admin.ok_or(DENIED)?, wall, now),
-            "guest.grant_status" => {
+            Method::AuditList => self.audit_list(params, admin.ok_or(DENIED)?, wall, now),
+            Method::GuestGrantStatus => {
                 self.grant_status(params, target, admin.ok_or(DENIED)?, context)
             }
             // 本机固定形状的统计快照：直接读固定原子表，不触发主动采样，也不报告
             // endpoint、relay punch 事件或任何 peer、flow 个体内容。
-            "observability.statistics" => {
+            Method::ObservabilityStatistics => {
                 fields(&params, &[])?;
                 let snapshot = node.statistics_registry().snapshot(wall, now);
                 Ok(json!({
@@ -2897,28 +2885,44 @@ impl Dispatcher {
                     "transport_order":bee_core::transport::TransportKind::NAMES,
                 }))
             }
-            "management.commits"
-            | "management.firewall_rules"
-            | "members.list"
-            | "acl.rules"
-            | "ipam.pools"
-            | "ipam.claims"
-            | "ipam.addresses"
-            | "management.capabilities"
-            | "management.connectivity_policies"
-            | "observability.paths"
-            | "observability.neighbors"
-            | "observability.topology"
-            | "observability.routing"
-            | "observability.nodes"
-            | "network.export" => self.list(method, params, admin.ok_or(DENIED)?, context),
-            _ => Err(Error::Invalid("UNSUPPORTED")),
+            Method::ManagementCommits
+            | Method::ManagementFirewallRules
+            | Method::MembersList
+            | Method::AclRules
+            | Method::IpamPools
+            | Method::IpamClaims
+            | Method::IpamAddresses
+            | Method::ManagementCapabilities
+            | Method::ManagementConnectivityPolicies
+            | Method::ObservabilityPaths
+            | Method::ObservabilityNeighbors
+            | Method::ObservabilityTopology
+            | Method::ObservabilityRouting
+            | Method::ObservabilityNodes
+            | Method::NetworkExport => self.list(method, params, admin.ok_or(DENIED)?, context),
+            Method::RequestsGet
+            | Method::ManagementWaitCommit
+            | Method::EventsSubscribe
+            | Method::ConnectivityMappingSet
+            | Method::ConnectivityDhtSet
+            | Method::ConnectivitySeedsReplace
+            | Method::ConfigReload
+            | Method::ServicesDefinitionPut
+            | Method::ServicesInstancePut
+            | Method::ServicesPolicyPut
+            | Method::ServicesWithdraw
+            | Method::ExposureLease
+            | Method::GuestGrant
+            | Method::GuestRevoke
+            | Method::TicketsIssue
+            | Method::TicketsRevoke
+            | Method::RejoinImport => Err(Error::Invalid("UNSUPPORTED")),
         }
     }
 
     fn service_list(
         &self,
-        method: &str,
+        method: Method,
         params: Value,
         admin: AdminAccess,
         context: &mut Context<'_>,
@@ -2927,7 +2931,7 @@ impl Dispatcher {
         let state = authorized(context.node)?;
         let (seq, id) = state.head();
         let view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":id.to_string(),"digest":hex(&state.digest()?)});
-        let (cursor, limit, service) = if method == "services.list" {
+        let (cursor, limit, service) = if method == Method::ServicesList {
             let p: PageParams = typed(params)?;
             (p.cursor, p.limit, None)
         } else {
@@ -3016,7 +3020,7 @@ impl Dispatcher {
             binding.update(digest(item));
         }
         let binding = binding.finalize();
-        let method = "guest.grant_status";
+        let method = Method::GuestGrantStatus;
         let start = self.offset(method, cursor.as_deref(), &binding, now)?;
         let more = start.saturating_add(limit) < items.len();
         self.page(Page {
@@ -3037,7 +3041,7 @@ impl Dispatcher {
     /// 游标绑定认证网络、管理员公钥、方法、当前窗口边界和 `after_seq`；窗口一变化就
     /// `CURSOR_EXPIRED`，不另存快照。日志还没有任何记录时边界为 `null`/`null`。
     fn audit_list(&self, params: Value, admin: AdminAccess, wall: u64, now: u64) -> Outcome {
-        let method = "audit.list";
+        let method = Method::AuditList;
         let AuditParams {
             cursor,
             limit,
@@ -3103,14 +3107,14 @@ impl Dispatcher {
 
     fn list(
         &self,
-        method: &str,
+        method: Method,
         params: Value,
         admin: AdminAccess,
         context: &Context<'_>,
     ) -> Outcome {
         let node = &*context.node;
         let (wall, now) = (context.wall, context.now);
-        let local = method.starts_with("observability.");
+        let local = method.is_observability();
         let state = if local {
             node.management_state()
                 .filter(|state| !state.is_unavailable())
@@ -3122,7 +3126,7 @@ impl Dispatcher {
             let mut view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":id.to_string(),"digest":hex(&state.digest()?)});
             // 压缩清空原生日志但保留检查点：只报「保留窗口从哪开始」，让读取方能区分
             // 「压缩到 seq N」与「从未提交」。它进入视图摘要，所以压缩后旧游标必然过期。
-            if method == "management.commits" {
+            if method == Method::ManagementCommits {
                 view["retained_from"] = json!(state.retained_from().to_string());
             }
             Ok(view)
@@ -3138,12 +3142,12 @@ impl Dispatcher {
         }
         let items = if local {
             match method {
-                "observability.paths" => path_values(node, now)
+                Method::ObservabilityPaths => path_values(node, now)
                     .into_values()
                     .map(|(_, value)| value)
                     .collect(),
-                "observability.neighbors" => neighbor_values(node, wall, now),
-                "observability.nodes" => {
+                Method::ObservabilityNeighbors => neighbor_values(node, wall, now),
+                Method::ObservabilityNodes => {
                     let state = state.ok_or(UNAVAILABLE)?;
                     let mut nodes = BTreeMap::new();
                     nodes.insert(node.id(), json!({
@@ -3163,13 +3167,13 @@ impl Dispatcher {
                     nodes.into_values().collect()
                 }
                 // 一次性快照：item 恒为 1，`routing` 为 null 表示本机未启用路由广告。
-                "observability.routing" => vec![json!({"routing": runtime::routing_view(node)})],
+                Method::ObservabilityRouting => vec![json!({"routing": runtime::routing_view(node)})],
                 _ => topology_values(node, wall, now)?,
             }
         } else {
             let state = state.ok_or(UNAVAILABLE)?;
             // 只有地址和能力列表随时钟或本地状态变化，其他治理列表由链头绑定。
-            if !matches!(method, "ipam.addresses" | "management.capabilities") {
+            if method.is_declaration_page() {
                 let binding = binding.finalize();
                 let start = self.offset(method, cursor.as_deref(), &binding, now)?;
                 let (items, more) =
@@ -3186,12 +3190,12 @@ impl Dispatcher {
                 });
             }
             match method {
-                "ipam.addresses" => {
+                Method::IpamAddresses => {
                     let mut address_view = node.address_view().ok_or(UNAVAILABLE)?;
                     address_view.entries.sort_unstable_by_key(|entry| entry.id);
                     address_view.entries.into_iter().map(|a| json!({"claim":a.id.to_string(),"node":hex(&a.node),"pool":a.pool.to_string(),"address":a.address,"kind":AddressClaimKindName::from(a.kind),"phase":format!("{:?}",a.phase).to_ascii_lowercase(),"valid_until":a.valid_until.to_string(),"proof":hex(a.authority_proof.as_bytes())})).collect()
                 }
-                "management.capabilities" => state.configured_capabilities().map(|(id,g,revoked)| json!({"grant":id.to_string(),"subject":hex(&g.subject.0),"mask":g.mask,"scope":ScopeDto::from(g.scope),"not_before":g.not_before.to_string(),"expires":g.expires.to_string(),"revoked_by":revoked.map(|id|id.to_string()),"active":state.capability(&id,wall).is_some()})).collect(),
+                Method::ManagementCapabilities => state.configured_capabilities().map(|(id,g,revoked)| json!({"grant":id.to_string(),"subject":hex(&g.subject.0),"mask":g.mask,"scope":ScopeDto::from(g.scope),"not_before":g.not_before.to_string(),"expires":g.expires.to_string(),"revoked_by":revoked.map(|id|id.to_string()),"active":state.capability(&id,wall).is_some()})).collect(),
                 _ => unreachable!("list method checked"),
             }
         };
@@ -3215,14 +3219,14 @@ impl Dispatcher {
 
     fn offset(
         &self,
-        method: &str,
+        method: Method,
         cursor: Option<&str>,
         binding: &[u8],
         now: u64,
     ) -> Result<usize> {
         cursor
             .map(|cursor| {
-                self.token_body(method.as_bytes(), binding, cursor, now)
+                self.token_body(method.as_str().as_bytes(), binding, cursor, now)
                     .map(|offset| offset as usize)
                     .ok_or(Error::Invalid("CURSOR_EXPIRED"))
             })
@@ -3251,7 +3255,7 @@ impl Dispatcher {
         }
         let cursor = page.more.then(|| {
             self.new_token(
-                page.method.as_bytes(),
+                page.method.as_str().as_bytes(),
                 page.binding,
                 page.now,
                 (page.start + count) as u32,
@@ -3262,7 +3266,7 @@ impl Dispatcher {
 }
 
 struct Page<'a> {
-    method: &'a str,
+    method: Method,
     binding: &'a [u8],
     items: Vec<Value>,
     start: usize,
@@ -3301,19 +3305,6 @@ fn digest(value: &Value) -> [u8; 32] {
     canonical(value, &mut hash);
     hash.finalize().into()
 }
-/// 服务、访客与 Exposure 对象写入：共用持久 intent、序号预留和存储确认路径。
-fn object_write_method(method: &str) -> bool {
-    matches!(
-        method,
-        "services.definition_put"
-            | "services.instance_put"
-            | "services.withdraw"
-            | "services.policy_put"
-            | "guest.grant"
-            | "guest.revoke"
-            | "exposure.lease"
-    )
-}
 fn service_definition(
     dto: ServiceDefinitionPut,
     node: &Node,
@@ -3334,7 +3325,7 @@ fn service_definition(
 }
 
 fn service_scope(
-    method: &str,
+    method: Method,
     params: &Value,
     node: &Node,
     wall: u64,
@@ -3343,7 +3334,7 @@ fn service_scope(
     // 服务存储必须可用；管理账号的授权不替代本机成员的签名权限。
     node.service_store_healthy()?;
     match method {
-        "services.definition_put" => {
+        Method::ServicesDefinitionPut => {
             let dto: ServiceDefinitionPut = typed(params.clone())?;
             let (definition, expires) = service_definition(dto, node)?;
             definition.encode_body().map_err(|_| BAD)?;
@@ -3352,7 +3343,7 @@ fn service_scope(
             }
             Ok(Scope::Resource(definition.service.try_into()?))
         }
-        "services.instance_put" => {
+        Method::ServicesInstancePut => {
             let dto: ServiceInstancePut = typed(params.clone())?;
             let instance: registry::Instance = dto.instance.into();
             instance.encode_body().map_err(|_| BAD)?;
@@ -3361,7 +3352,7 @@ fn service_scope(
             }
             Ok(Scope::Resource(instance.service.try_into()?))
         }
-        "services.withdraw" => {
+        Method::ServicesWithdraw => {
             let dto: ServiceWithdraw = typed(params.clone())?;
             let revoke: bee_core::service::grant::Revocation = dto.into();
             revoke.encode_body().map_err(|_| BAD)?;
@@ -3462,44 +3453,44 @@ fn exposure_status_failure(err: Error) -> Error {
     }
 }
 
-fn submit_object(method: &str, params: Value, context: &mut Context<'_>) -> Result<[u8; 32]> {
+fn submit_object(method: Method, params: Value, context: &mut Context<'_>) -> Result<[u8; 32]> {
     let (wall, now) = (context.wall, context.now);
     match method {
-        "exposure.lease" => {
+        Method::ExposureLease => {
             let dto: ExposureLeasePut = typed(params)?;
             let (lease, expires) = dto.lease.into_parts()?;
             context
                 .node
                 .submit_exposure_lease(lease, expires, wall, now)
         }
-        "guest.grant" => {
+        Method::GuestGrant => {
             let dto: GuestGrantPut = typed(params)?;
             let (grant, expires) = dto.grant.into_parts()?;
             context.node.submit_guest_grant(grant, expires, wall, now)
         }
-        "guest.revoke" => {
+        Method::GuestRevoke => {
             let dto: GuestRevoke = typed(params)?;
             context.node.submit_guest_revocation(dto.into(), wall, now)
         }
-        "services.definition_put" => {
+        Method::ServicesDefinitionPut => {
             let dto: ServiceDefinitionPut = typed(params)?;
             let (definition, expires) = service_definition(dto, context.node)?;
             context
                 .node
                 .submit_service_definition(definition, expires, wall, now)
         }
-        "services.instance_put" => {
+        Method::ServicesInstancePut => {
             let dto: ServiceInstancePut = typed(params)?;
             context
                 .node
                 .submit_service_instance(dto.instance.into(), wall, now)
         }
-        "services.policy_put" => {
+        Method::ServicesPolicyPut => {
             let (event, expires, _) =
                 typed::<crate::management_rpc::PolicyPut>(params)?.into_scoped_parts()?;
             context.node.submit_policy(event, expires, wall, now)
         }
-        "services.withdraw" => {
+        Method::ServicesWithdraw => {
             let dto: ServiceWithdraw = typed(params)?;
             context
                 .node
@@ -3509,57 +3500,8 @@ fn submit_object(method: &str, params: Value, context: &mut Context<'_>) -> Resu
     }
 }
 
-fn known_method(method: &str) -> bool {
-    matches!(
-        method,
-        "node.status"
-            | "node.bench_status"
-            | "connectivity.status"
-            | "config.get"
-            | "config.validate"
-            | "config.reload_status"
-            | "management.head"
-            | "management.self"
-            | "management.op_status"
-            | "management.prepare_op"
-            | "management.wait_commit"
-            | "members.get"
-            | "acl.evaluate"
-            | "management.commits"
-            | "management.firewall_rules"
-            | "members.list"
-            | "acl.rules"
-            | "ipam.pools"
-            | "ipam.claims"
-            | "ipam.addresses"
-            | "management.capabilities"
-            | "management.connectivity_policies"
-            | "observability.paths"
-            | "observability.neighbors"
-            | "observability.topology"
-            | "observability.routing"
-            | "observability.statistics"
-            | "observability.nodes"
-            | "requests.get"
-            | "network.export"
-            | "services.definition_template"
-            | "services.list"
-            | "services.candidates"
-            | "audit.list"
-            | "events.subscribe"
-            | "guest.grant_status"
-            | "proxy.status"
-            | "exposure.status"
-            | "guest.status"
-            | "guest.resource"
-            | "guest.bundle"
-            | "guest.prepare_addresses"
-            | "tickets.inspect"
-    ) || audit::Method::parse(method).is_some()
-}
-
 fn authorize(
-    method: &str,
+    method: Method,
     input: (&Value, &mut Authorized),
     admin: Option<AdminAccess>,
     node: &Node,
@@ -3568,22 +3510,11 @@ fn authorize(
     running: Option<&runtime::Running<'_>>,
 ) -> Result<()> {
     let (params, target) = input;
-    if !known_method(method) {
-        return Err(Error::Invalid("UNSUPPORTED"));
-    }
     let Some(admin) = admin else {
-        if !matches!(
-            method,
-            "node.status"
-                | "connectivity.status"
-                | "management.head"
-                | "management.op_status"
-                | "members.get"
-                | "acl.evaluate"
-        ) {
+        if !method.is_public_read() {
             return Err(Error::Invalid("UNSUPPORTED"));
         }
-        if method == "management.head"
+        if method == Method::ManagementHead
             && (params.get("author_public").is_some() || params.get("capability_proof").is_some())
         {
             return Err(BAD);
@@ -3593,15 +3524,15 @@ fn authorize(
     if admin.network != node.trust.network {
         return Err(DENIED);
     }
-    if method == "node.stop" && !admin.local_operator {
+    if method == Method::NodeStop && !admin.local_operator {
         return Err(DENIED);
     }
     let state = match authorized(node) {
         Ok(state) => state,
-        Err(_) if method == "node.stop" && admin.local_operator => return Ok(()),
+        Err(_) if method == Method::NodeStop && admin.local_operator => return Ok(()),
         // 写盘期间只用已提交的权限判断能否排队，返回状态前由 tick 按新视图重新鉴权。
         Err(_)
-            if method == "management.wait_commit"
+            if method == Method::ManagementWaitCommit
                 && node.management_pending()
                 && !node.management_materialization_failed() =>
         {
@@ -3624,30 +3555,30 @@ fn authorize(
         }
     };
     let permitted = match method {
-        "node.disconnect" => permits(
+        Method::NodeDisconnect => permits(
             MANAGE_PEERING,
             Scope::Resource(node_resource(&target.peer(params)?)),
         ),
-        "connectivity.status"
-        | "management.connectivity_policies"
-        | "management.firewall_rules" => network(MANAGE_PEERING),
-        "node.stop"
-        | "node.bench_start"
-        | "node.bench_status"
-        | "connectivity.stun"
-        | "connectivity.dht_secret_rotate"
-        | "connectivity.mapping_set"
-        | "connectivity.dht_set"
-        | "connectivity.seeds_replace"
-        | "peering.transit_issue" => {
+        Method::ConnectivityStatus
+        | Method::ManagementConnectivityPolicies
+        | Method::ManagementFirewallRules => network(MANAGE_PEERING),
+        Method::NodeStop
+        | Method::NodeBenchStart
+        | Method::NodeBenchStatus
+        | Method::ConnectivityStun
+        | Method::ConnectivityDhtSecretRotate
+        | Method::ConnectivityMappingSet
+        | Method::ConnectivityDhtSet
+        | Method::ConnectivitySeedsReplace
+        | Method::PeeringTransitIssue => {
             local()?;
             network(MANAGE_PEERING)
         }
-        "config.get" | "config.reload_status" => {
+        Method::ConfigGet | Method::ConfigReloadStatus => {
             local()?;
             network(MANAGE_PEERING) && network(MANAGE_ACL)
         }
-        "config.validate" | "config.reload" => {
+        Method::ConfigValidate | Method::ConfigReload => {
             local()?;
             if !network(MANAGE_PEERING) {
                 return Err(DENIED);
@@ -3655,20 +3586,22 @@ fn authorize(
             let patch = reload::flatten(params.get("patch").ok_or(BAD)?)?;
             !patch.contains_key("packet_acl") || network(MANAGE_ACL)
         }
-        "members.get" | "members.list" => network(MANAGE_MEMBERS),
-        "tickets.inspect" | "tickets.issue" | "tickets.revoke" => network(MANAGE_MEMBERS),
-        "tickets.admit" | "rejoin.prepare" | "rejoin.import" => {
+        Method::MembersGet | Method::MembersList => network(MANAGE_MEMBERS),
+        Method::TicketsInspect | Method::TicketsIssue | Method::TicketsRevoke => {
+            network(MANAGE_MEMBERS)
+        }
+        Method::TicketsAdmit | Method::RejoinPrepare | Method::RejoinImport => {
             local()?;
             network(MANAGE_MEMBERS)
         }
-        "acl.evaluate" => permits(
+        Method::AclEvaluate => permits(
             MANAGE_ACL,
             Scope::Resource(target.resource(params, "resource")?.try_into()?),
         ),
-        "acl.rules" => network(MANAGE_ACL),
-        "ipam.pools" => network(MANAGE_IP_POOLS),
-        "ipam.addresses" | "ipam.claims" => network(ALLOCATE_ADDRESSES),
-        "management.head" => {
+        Method::AclRules => network(MANAGE_ACL),
+        Method::IpamPools => network(MANAGE_IP_POOLS),
+        Method::IpamAddresses | Method::IpamClaims => network(ALLOCATE_ADDRESSES),
+        Method::ManagementHead => {
             if params.get("author_public").is_some() {
                 let public = target.author_public(params)?;
                 if public != admin.public {
@@ -3691,12 +3624,17 @@ fn authorize(
         // Any authenticated admin may read its own identity: the response is filtered to the
         // caller's own principal and takes no parameters, so it widens no exposure. Requiring
         // a capability here would hide "what may I do" from exactly the admins who need it.
-        "management.self" => true,
-        "management.prepare_op" | "management.submit_op" | "members.add" | "members.remove" => {
-            if matches!(method, "members.add" | "members.remove") && !network(MANAGE_MEMBERS) {
+        Method::ManagementSelf => true,
+        Method::ManagementPrepareOp
+        | Method::ManagementSubmitOp
+        | Method::MembersAdd
+        | Method::MembersRemove => {
+            if matches!(method, Method::MembersAdd | Method::MembersRemove)
+                && !network(MANAGE_MEMBERS)
+            {
                 return Err(DENIED);
             }
-            let op = if method == "management.prepare_op" {
+            let op = if method == Method::ManagementPrepareOp {
                 typed::<PrepareOp>(params.clone())?.into_unsigned()
             } else {
                 parse_submit(method, params.clone())?.0
@@ -3704,7 +3642,7 @@ fn authorize(
             if op.author_public != admin.public {
                 return Err(DENIED);
             }
-            if proposal_method(method) && (recorded || state.has_op(&op.id()?)) {
+            if method.is_proposal() && (recorded || state.has_op(&op.id()?)) {
                 state
                     .recheck_recorded_proposal_authority(&op, wall)
                     .map_err(|_| DENIED)?;
@@ -3726,8 +3664,10 @@ fn authorize(
                         | Error::Capacity(_) => err,
                         Error::Governance(
                             GovernanceError::UnknownMember | GovernanceError::MemberRemoved,
-                        ) if method == "members.remove" => err,
-                        Error::Invalid("MANAGEMENT_BAD_MEMBER_TERM") if method == "members.add" => {
+                        ) if method == Method::MembersRemove => err,
+                        Error::Invalid("MANAGEMENT_BAD_MEMBER_TERM")
+                            if method == Method::MembersAdd =>
+                        {
                             BAD
                         }
                         _ => DENIED,
@@ -3735,12 +3675,12 @@ fn authorize(
             }
             true
         }
-        "services.definition_put" | "services.instance_put" | "services.withdraw" => {
+        Method::ServicesDefinitionPut | Method::ServicesInstancePut | Method::ServicesWithdraw => {
             let scope = service_scope(method, params, node, wall, recorded)?;
             let signer = principal_id(&node.identity.public());
             permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
         }
-        "services.policy_put" => {
+        Method::ServicesPolicyPut => {
             node.service_store_healthy()?;
             let (event, expires, scope) =
                 typed::<crate::management_rpc::PolicyPut>(params.clone())?.into_scoped_parts()?;
@@ -3755,45 +3695,45 @@ fn authorize(
         }
         // 两个只读运行状态：授权只看治理 `PUBLISH_SERVICES` 的精确服务范围，未知与无权一致。
         // 运行项本身不解宽任何权限，也不代表服务可连通。
-        "proxy.status" => permits(
+        Method::ProxyStatus => permits(
             PUBLISH_SERVICES,
             Scope::Resource(target.resource(params, "service")?.try_into()?),
         ),
         // 本机代理启停：管理员在精确服务资源上持有 `PUBLISH_SERVICES` 即可。启动的本机成员
         // 租约、治理 ACL、策略、监听地址和后端判定全留在既有 `service_proxy_plan` 路径，
         // 授权不提前检查对象是否存在。
-        "proxy.start" | "proxy.stop" => permits(
+        Method::ProxyStart | Method::ProxyStop => permits(
             PUBLISH_SERVICES,
             Scope::Resource(target.resource(params, "service")?.try_into()?),
         ),
-        "exposure.status" => {
+        Method::ExposureStatus => {
             let running = running.ok_or(DENIED)?;
             let id = target.resource(params, "exposure")?;
             let service = exposure_service(&id, node, running, wall)?;
             permits(PUBLISH_SERVICES, Scope::Resource(service.try_into()?))
         }
-        "services.list" | "services.definition_template" => network(PUBLISH_SERVICES),
+        Method::ServicesList | Method::ServicesDefinitionTemplate => network(PUBLISH_SERVICES),
         // 审计摘要窗口只读 admin socket 的本机日志：逐页按当前状态要求全网 DELEGATE_ADMIN。
-        "audit.list" => network(DELEGATE_ADMIN),
+        Method::AuditList => network(DELEGATE_ADMIN),
         // 本机单类提交事件订阅：首帧与每帧发放都按当前全网 `DELEGATE_ADMIN` 鉴权。
-        "events.subscribe" => network(DELEGATE_ADMIN),
+        Method::EventsSubscribe => network(DELEGATE_ADMIN),
         // The query performs the looked-up method's authorization before reading its outcome.
-        "requests.get" => true,
+        Method::RequestsGet => true,
         // 访客授权声明查询只覆盖该精确资源：逐页仍按当前状态要求同一资源上的 `MANAGE_ACL`。
-        "guest.grant_status" => permits(
+        Method::GuestGrantStatus => permits(
             MANAGE_ACL,
             Scope::Resource(target.resource(params, "resource")?.try_into()?),
         ),
         // 访客运行绑定查询同范围：只看该精确服务资源（kind 1）当前下发的绑定。
-        "guest.status" => permits(
+        Method::GuestStatus => permits(
             MANAGE_ACL,
             Scope::Resource(target.resource(params, "resource")?.try_into()?),
         ),
-        "guest.resource" => permits(
+        Method::GuestResource => permits(
             MANAGE_ACL,
             Scope::Resource(guest_resource(params, state.network())?.try_into()?),
         ),
-        "guest.bundle" => {
+        Method::GuestBundle => {
             let p = guest_bundle(params.clone())?;
             let descriptor =
                 node.guest_bundle_descriptor(p.grant.0)
@@ -3812,7 +3752,7 @@ fn authorize(
             }
             true
         }
-        "guest.prepare_addresses" => {
+        Method::GuestPrepareAddresses => {
             let p = guest_bundle(params.clone())?;
             if !network(ALLOCATE_ADDRESSES) {
                 return Err(DENIED);
@@ -3832,12 +3772,12 @@ fn authorize(
                             .is_some_and(|id| permits(MANAGE_ACL, Scope::Resource(id)))
                 })
         }
-        "services.candidates" => {
+        Method::ServicesCandidates => {
             let p: CandidateParams = typed(params.clone())?;
             permits(PUBLISH_SERVICES, Scope::Resource(p.service.0.try_into()?))
         }
         // 管理调用者对每个能力项的精确资源分别重新检查，不要求全网范围。
-        "guest.grant" => {
+        Method::GuestGrant => {
             let (grant, _) = guest_grant(params, node, wall, recorded)?;
             grant.capabilities.iter().all(|cap| {
                 bee_core::management::ResourceId::new(cap.resource)
@@ -3846,7 +3786,7 @@ fn authorize(
         }
         // 访客撤销：已知 Grant 按现有能力项的精确资源，Guest 和本地未知目标要求全网范围。
         // 管理员与本机成员签名者都在当前状态上分别重验，已存在的同一撤销记录也不例外。
-        "guest.revoke" => {
+        Method::GuestRevoke => {
             let revoke: Revocation = typed::<GuestRevoke>(params.clone())?.into();
             revoke.encode_body().map_err(|_| BAD)?;
             let scopes = node.guest_revocation_scopes(&revoke)?;
@@ -3857,7 +3797,7 @@ fn authorize(
         }
         // 本机 Exposure 租约声明只保存声明：管理员与本机成员签名者分别需要该租约所声明服务
         // 资源的 `PUBLISH_SERVICES`，与 ExposureID 无关。
-        "exposure.lease" => {
+        Method::ExposureLease => {
             let (lease, _) = exposure_lease(params, node, wall, recorded)?;
             let scope = Scope::Resource(lease.service.try_into()?);
             let signer = principal_id(&node.identity.public());
@@ -3866,7 +3806,7 @@ fn authorize(
         // 启动要求管理员和实际本机成员签名者都在该 ExposureID 唯一可证明的服务资源上持有
         // `PUBLISH_SERVICES`。映射与 `exposure.status` 相同：未知、过期和歧义与无权一致，
         // 读取运行表和已验签租约索引都不推进时钟。
-        "exposure.start" => {
+        Method::ExposureStart => {
             let running = running.ok_or(DENIED)?;
             let service =
                 exposure_service(&target.resource(params, "exposure")?, node, running, wall)?;
@@ -3876,13 +3816,13 @@ fn authorize(
         }
         // 停止只要求管理员在同一映射上持有 `PUBLISH_SERVICES`：不要求本机签名者，也没有
         // `local_operator` 例外；治理视图不可用时整条请求不可用。
-        "exposure.stop" => {
+        Method::ExposureStop => {
             let running = running.ok_or(DENIED)?;
             let service =
                 exposure_service(&target.resource(params, "exposure")?, node, running, wall)?;
             permits(PUBLISH_SERVICES, Scope::Resource(service.try_into()?))
         }
-        "network.export" => [
+        Method::NetworkExport => [
             DELEGATE_ADMIN,
             MANAGE_MEMBERS,
             MANAGE_ACL,
@@ -3892,18 +3832,17 @@ fn authorize(
         ]
         .into_iter()
         .all(network),
-        "node.status"
-        | "management.op_status"
-        | "management.wait_commit"
-        | "management.commits"
-        | "management.capabilities"
-        | "observability.paths"
-        | "observability.neighbors"
-        | "observability.topology"
-        | "observability.routing"
-        | "observability.statistics"
-        | "observability.nodes" => network(DELEGATE_ADMIN),
-        _ => false,
+        Method::NodeStatus
+        | Method::ManagementOpStatus
+        | Method::ManagementWaitCommit
+        | Method::ManagementCommits
+        | Method::ManagementCapabilities
+        | Method::ObservabilityPaths
+        | Method::ObservabilityNeighbors
+        | Method::ObservabilityTopology
+        | Method::ObservabilityRouting
+        | Method::ObservabilityStatistics
+        | Method::ObservabilityNodes => network(DELEGATE_ADMIN),
     };
     if permitted { Ok(()) } else { Err(DENIED) }
 }

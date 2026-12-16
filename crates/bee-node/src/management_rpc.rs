@@ -38,6 +38,335 @@ pub(crate) struct NodeStatusResponse {
 
 const BAD: Error = Error::Invalid("INVALID_ARGUMENT");
 
+/// 管理 RPC 的固定方法名；wire 文本保持现状，内部只按枚举分派和授权。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Method {
+    NodeStatus,
+    NodeStop,
+    NodeDisconnect,
+    NodeBenchStart,
+    NodeBenchStatus,
+    ConnectivityStatus,
+    ConnectivityStun,
+    ConnectivityDhtSecretRotate,
+    ConnectivityMappingSet,
+    ConnectivityDhtSet,
+    ConnectivitySeedsReplace,
+    ConfigGet,
+    ConfigValidate,
+    ConfigReload,
+    ConfigReloadStatus,
+    ManagementHead,
+    ManagementSelf,
+    ManagementOpStatus,
+    ManagementPrepareOp,
+    ManagementSubmitOp,
+    ManagementWaitCommit,
+    ManagementCommits,
+    ManagementFirewallRules,
+    ManagementCapabilities,
+    ManagementConnectivityPolicies,
+    MembersGet,
+    MembersList,
+    MembersAdd,
+    MembersRemove,
+    AclEvaluate,
+    AclRules,
+    IpamPools,
+    IpamClaims,
+    IpamAddresses,
+    ObservabilityPaths,
+    ObservabilityNeighbors,
+    ObservabilityTopology,
+    ObservabilityRouting,
+    ObservabilityStatistics,
+    ObservabilityNodes,
+    RequestsGet,
+    NetworkExport,
+    ServicesDefinitionTemplate,
+    ServicesDefinitionPut,
+    ServicesInstancePut,
+    ServicesPolicyPut,
+    ServicesWithdraw,
+    ServicesList,
+    ServicesCandidates,
+    AuditList,
+    EventsSubscribe,
+    GuestGrantStatus,
+    GuestGrant,
+    GuestRevoke,
+    GuestStatus,
+    GuestResource,
+    GuestBundle,
+    GuestPrepareAddresses,
+    ProxyStatus,
+    ProxyStart,
+    ProxyStop,
+    ExposureStatus,
+    ExposureStart,
+    ExposureStop,
+    ExposureLease,
+    PeeringTransitIssue,
+    TicketsInspect,
+    TicketsAdmit,
+    TicketsIssue,
+    TicketsRevoke,
+    RejoinPrepare,
+    RejoinImport,
+}
+
+impl Method {
+    /// 协议方法名到固定枚举的映射；未知方法一律拒绝。
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "node.status" => Self::NodeStatus,
+            "node.stop" => Self::NodeStop,
+            "node.disconnect" => Self::NodeDisconnect,
+            "node.bench_start" => Self::NodeBenchStart,
+            "node.bench_status" => Self::NodeBenchStatus,
+            "connectivity.status" => Self::ConnectivityStatus,
+            "connectivity.stun" => Self::ConnectivityStun,
+            "connectivity.dht_secret_rotate" => Self::ConnectivityDhtSecretRotate,
+            "connectivity.mapping_set" => Self::ConnectivityMappingSet,
+            "connectivity.dht_set" => Self::ConnectivityDhtSet,
+            "connectivity.seeds_replace" => Self::ConnectivitySeedsReplace,
+            "config.get" => Self::ConfigGet,
+            "config.validate" => Self::ConfigValidate,
+            "config.reload" => Self::ConfigReload,
+            "config.reload_status" => Self::ConfigReloadStatus,
+            "management.head" => Self::ManagementHead,
+            "management.self" => Self::ManagementSelf,
+            "management.op_status" => Self::ManagementOpStatus,
+            "management.prepare_op" => Self::ManagementPrepareOp,
+            "management.submit_op" => Self::ManagementSubmitOp,
+            "management.wait_commit" => Self::ManagementWaitCommit,
+            "management.commits" => Self::ManagementCommits,
+            "management.firewall_rules" => Self::ManagementFirewallRules,
+            "management.capabilities" => Self::ManagementCapabilities,
+            "management.connectivity_policies" => Self::ManagementConnectivityPolicies,
+            "members.get" => Self::MembersGet,
+            "members.list" => Self::MembersList,
+            "members.add" => Self::MembersAdd,
+            "members.remove" => Self::MembersRemove,
+            "acl.evaluate" => Self::AclEvaluate,
+            "acl.rules" => Self::AclRules,
+            "ipam.pools" => Self::IpamPools,
+            "ipam.claims" => Self::IpamClaims,
+            "ipam.addresses" => Self::IpamAddresses,
+            "observability.paths" => Self::ObservabilityPaths,
+            "observability.neighbors" => Self::ObservabilityNeighbors,
+            "observability.topology" => Self::ObservabilityTopology,
+            "observability.routing" => Self::ObservabilityRouting,
+            "observability.statistics" => Self::ObservabilityStatistics,
+            "observability.nodes" => Self::ObservabilityNodes,
+            "requests.get" => Self::RequestsGet,
+            "network.export" => Self::NetworkExport,
+            "services.definition_template" => Self::ServicesDefinitionTemplate,
+            "services.definition_put" => Self::ServicesDefinitionPut,
+            "services.instance_put" => Self::ServicesInstancePut,
+            "services.policy_put" => Self::ServicesPolicyPut,
+            "services.withdraw" => Self::ServicesWithdraw,
+            "services.list" => Self::ServicesList,
+            "services.candidates" => Self::ServicesCandidates,
+            "audit.list" => Self::AuditList,
+            "events.subscribe" => Self::EventsSubscribe,
+            "guest.grant_status" => Self::GuestGrantStatus,
+            "guest.grant" => Self::GuestGrant,
+            "guest.revoke" => Self::GuestRevoke,
+            "guest.status" => Self::GuestStatus,
+            "guest.resource" => Self::GuestResource,
+            "guest.bundle" => Self::GuestBundle,
+            "guest.prepare_addresses" => Self::GuestPrepareAddresses,
+            "proxy.status" => Self::ProxyStatus,
+            "proxy.start" => Self::ProxyStart,
+            "proxy.stop" => Self::ProxyStop,
+            "exposure.status" => Self::ExposureStatus,
+            "exposure.start" => Self::ExposureStart,
+            "exposure.stop" => Self::ExposureStop,
+            "exposure.lease" => Self::ExposureLease,
+            "peering.transit_issue" => Self::PeeringTransitIssue,
+            "tickets.inspect" => Self::TicketsInspect,
+            "tickets.admit" => Self::TicketsAdmit,
+            "tickets.issue" => Self::TicketsIssue,
+            "tickets.revoke" => Self::TicketsRevoke,
+            "rejoin.prepare" => Self::RejoinPrepare,
+            "rejoin.import" => Self::RejoinImport,
+            _ => return None,
+        })
+    }
+
+    /// 稳定协议方法名；日志、幂等键和分页令牌都绑定这段文本。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NodeStatus => "node.status",
+            Self::NodeStop => "node.stop",
+            Self::NodeDisconnect => "node.disconnect",
+            Self::NodeBenchStart => "node.bench_start",
+            Self::NodeBenchStatus => "node.bench_status",
+            Self::ConnectivityStatus => "connectivity.status",
+            Self::ConnectivityStun => "connectivity.stun",
+            Self::ConnectivityDhtSecretRotate => "connectivity.dht_secret_rotate",
+            Self::ConnectivityMappingSet => "connectivity.mapping_set",
+            Self::ConnectivityDhtSet => "connectivity.dht_set",
+            Self::ConnectivitySeedsReplace => "connectivity.seeds_replace",
+            Self::ConfigGet => "config.get",
+            Self::ConfigValidate => "config.validate",
+            Self::ConfigReload => "config.reload",
+            Self::ConfigReloadStatus => "config.reload_status",
+            Self::ManagementHead => "management.head",
+            Self::ManagementSelf => "management.self",
+            Self::ManagementOpStatus => "management.op_status",
+            Self::ManagementPrepareOp => "management.prepare_op",
+            Self::ManagementSubmitOp => "management.submit_op",
+            Self::ManagementWaitCommit => "management.wait_commit",
+            Self::ManagementCommits => "management.commits",
+            Self::ManagementFirewallRules => "management.firewall_rules",
+            Self::ManagementCapabilities => "management.capabilities",
+            Self::ManagementConnectivityPolicies => "management.connectivity_policies",
+            Self::MembersGet => "members.get",
+            Self::MembersList => "members.list",
+            Self::MembersAdd => "members.add",
+            Self::MembersRemove => "members.remove",
+            Self::AclEvaluate => "acl.evaluate",
+            Self::AclRules => "acl.rules",
+            Self::IpamPools => "ipam.pools",
+            Self::IpamClaims => "ipam.claims",
+            Self::IpamAddresses => "ipam.addresses",
+            Self::ObservabilityPaths => "observability.paths",
+            Self::ObservabilityNeighbors => "observability.neighbors",
+            Self::ObservabilityTopology => "observability.topology",
+            Self::ObservabilityRouting => "observability.routing",
+            Self::ObservabilityStatistics => "observability.statistics",
+            Self::ObservabilityNodes => "observability.nodes",
+            Self::RequestsGet => "requests.get",
+            Self::NetworkExport => "network.export",
+            Self::ServicesDefinitionTemplate => "services.definition_template",
+            Self::ServicesDefinitionPut => "services.definition_put",
+            Self::ServicesInstancePut => "services.instance_put",
+            Self::ServicesPolicyPut => "services.policy_put",
+            Self::ServicesWithdraw => "services.withdraw",
+            Self::ServicesList => "services.list",
+            Self::ServicesCandidates => "services.candidates",
+            Self::AuditList => "audit.list",
+            Self::EventsSubscribe => "events.subscribe",
+            Self::GuestGrantStatus => "guest.grant_status",
+            Self::GuestGrant => "guest.grant",
+            Self::GuestRevoke => "guest.revoke",
+            Self::GuestStatus => "guest.status",
+            Self::GuestResource => "guest.resource",
+            Self::GuestBundle => "guest.bundle",
+            Self::GuestPrepareAddresses => "guest.prepare_addresses",
+            Self::ProxyStatus => "proxy.status",
+            Self::ProxyStart => "proxy.start",
+            Self::ProxyStop => "proxy.stop",
+            Self::ExposureStatus => "exposure.status",
+            Self::ExposureStart => "exposure.start",
+            Self::ExposureStop => "exposure.stop",
+            Self::ExposureLease => "exposure.lease",
+            Self::PeeringTransitIssue => "peering.transit_issue",
+            Self::TicketsInspect => "tickets.inspect",
+            Self::TicketsAdmit => "tickets.admit",
+            Self::TicketsIssue => "tickets.issue",
+            Self::TicketsRevoke => "tickets.revoke",
+            Self::RejoinPrepare => "rejoin.prepare",
+            Self::RejoinImport => "rejoin.import",
+        }
+    }
+
+    /// 无管理员身份即可查询的只读方法。
+    pub fn is_public_read(self) -> bool {
+        matches!(
+            self,
+            Self::NodeStatus
+                | Self::ConnectivityStatus
+                | Self::ManagementHead
+                | Self::ManagementOpStatus
+                | Self::MembersGet
+                | Self::AclEvaluate
+        )
+    }
+
+    /// 通过治理提交或成员签名的治理写方法。
+    pub fn is_proposal(self) -> bool {
+        matches!(
+            self,
+            Self::ManagementSubmitOp | Self::MembersAdd | Self::MembersRemove
+        )
+    }
+
+    /// 共用持久 intent、序号预留和存储确认路径的对象写方法。
+    pub fn is_object_write(self) -> bool {
+        matches!(
+            self,
+            Self::ServicesDefinitionPut
+                | Self::ServicesInstancePut
+                | Self::ServicesWithdraw
+                | Self::ServicesPolicyPut
+                | Self::GuestGrant
+                | Self::GuestRevoke
+                | Self::ExposureLease
+        )
+    }
+
+    /// 走配置重载快捷路径的连通性方法。
+    pub fn is_connectivity_reload(self) -> bool {
+        matches!(
+            self,
+            Self::ConnectivityMappingSet
+                | Self::ConnectivityDhtSet
+                | Self::ConnectivitySeedsReplace
+        )
+    }
+
+    /// 经配置重载路径落盘的方法。
+    pub fn is_reload(self) -> bool {
+        self == Self::ConfigReload || self.is_connectivity_reload()
+    }
+
+    /// 受 Exposure 本机开关约束的写方法。
+    pub fn is_exposure_write(self) -> bool {
+        matches!(self, Self::ExposureLease | Self::ExposureStart)
+    }
+
+    /// 只读本机运行状态的 observability 方法。
+    pub fn is_observability(self) -> bool {
+        matches!(
+            self,
+            Self::ObservabilityPaths
+                | Self::ObservabilityNeighbors
+                | Self::ObservabilityTopology
+                | Self::ObservabilityRouting
+                | Self::ObservabilityStatistics
+                | Self::ObservabilityNodes
+        )
+    }
+
+    /// 由治理声明分页器编码的整表方法。
+    pub fn is_declaration_page(self) -> bool {
+        matches!(
+            self,
+            Self::ManagementCommits
+                | Self::MembersList
+                | Self::AclRules
+                | Self::IpamPools
+                | Self::IpamClaims
+                | Self::ManagementConnectivityPolicies
+                | Self::ManagementFirewallRules
+                | Self::NetworkExport
+        )
+    }
+
+    /// 由统一分页路径处理的整表方法。
+    pub fn is_list(self) -> bool {
+        self.is_observability()
+            || self.is_declaration_page()
+            || matches!(
+                self,
+                Self::IpamAddresses | Self::ManagementCapabilities
+            )
+    }
+}
+
 /// 分页响应可能因字节预算提前截断，客户端以实际返回的行数继续读取。
 pub const PAGE_LIMIT: usize = 100;
 pub(crate) const EXPORT_CHUNK_BYTES: usize = 16 * 1024;
