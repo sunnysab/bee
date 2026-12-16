@@ -125,7 +125,10 @@ impl DirectEndpoint {
         {
             return Err(Error::Invalid("DCO_SESSION_IN_USE"));
         }
-        if data.aad.scope != scope || data.epoch != data.aad.epoch {
+        if data.scope != scope
+            || data.aad.scope_bytes != scope.bytes()
+            || data.epoch != data.aad.epoch
+        {
             return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
         }
         let age = monotonic_secs

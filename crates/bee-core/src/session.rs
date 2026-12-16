@@ -75,7 +75,8 @@ pub fn epoch_context(hash: &[u8]) -> EpochId {
 
 #[derive(Clone, Copy)]
 struct DataAad {
-    scope: SessionScope,
+    // 作用域在握手完成时固定。逐帧任务只需认证编码，不重复散列完整的跨网身份。
+    scope_bytes: [u8; 32],
     initiator: NodeId,
     responder: NodeId,
     send_direction: u8,
@@ -86,7 +87,7 @@ impl DataAad {
     fn encode(&self, prefix: u8, direction: u8) -> [u8; bee_dataplane::AAD_LEN] {
         bee_dataplane::data_aad(
             prefix,
-            &self.scope.bytes(),
+            &self.scope_bytes,
             &self.initiator,
             &self.responder,
             direction,
@@ -437,8 +438,9 @@ impl Handshake {
             hash,
             send: Arc::new(DataKey::new(send)?),
             recv: Arc::new(DataKey::new(recv)?),
+            scope: self.scope,
             aad: DataAad {
-                scope: self.scope,
+                scope_bytes: self.scope.bytes(),
                 initiator: self.initiator,
                 responder: self.responder,
                 send_direction: direction,
@@ -800,6 +802,7 @@ pub struct Session {
     pub hash: [u8; 32],
     send: Arc<DataKey>,
     recv: Arc<DataKey>,
+    scope: SessionScope,
     aad: DataAad,
     counter: AtomicU64,
     replay: Replay,
@@ -943,7 +946,7 @@ impl Session {
     /// Check both READY capabilities without freezing either one.
     pub fn check_capabilities(&self, fragmentation: bool, bench: bool) -> Result<()> {
         if bench {
-            match self.aad.scope {
+            match self.scope {
                 SessionScope::Member(_) => {}
                 SessionScope::Peering(_) | SessionScope::Dynamic(_) => {
                     // 跨网会话不支持 Bench 能力。
@@ -1092,7 +1095,7 @@ impl Session {
     }
 
     fn seal_transit(&self, plaintext: &[u8], label: u16, now: u64) -> Result<Vec<u8>> {
-        if !matches!(self.aad.scope, SessionScope::Dynamic(_)) {
+        if !matches!(self.scope, SessionScope::Dynamic(_)) {
             return Err(Error::Invalid("TRANSIT_WRONG_SESSION"));
         }
         self.seal(
@@ -1219,17 +1222,17 @@ impl Session {
             }
             return Ok(E2ePayload::Bench(BenchMessage::decode(&plaintext)?));
         }
-        if matches!(self.aad.scope, SessionScope::Dynamic(_)) && plaintext.starts_with(b"PTQ1") {
+        if matches!(self.scope, SessionScope::Dynamic(_)) && plaintext.starts_with(b"PTQ1") {
             return Ok(E2ePayload::TransitQuery(TransitQuery::decode(&plaintext)?));
         }
-        if matches!(self.aad.scope, SessionScope::Dynamic(_))
+        if matches!(self.scope, SessionScope::Dynamic(_))
             && TransitWithdrawal::is_notice(&plaintext)
         {
             return Ok(E2ePayload::TransitWithdrawal(TransitWithdrawal::decode(
                 &plaintext,
             )?));
         }
-        if matches!(self.aad.scope, SessionScope::Dynamic(_)) && plaintext.starts_with(b"PTG1") {
+        if matches!(self.scope, SessionScope::Dynamic(_)) && plaintext.starts_with(b"PTG1") {
             return Ok(E2ePayload::Transit(Box::new(TransitGrant::decode(
                 &plaintext,
             )?)));
@@ -1901,7 +1904,7 @@ mod handshake_tests {
                 .unwrap();
             i.write().unwrap();
             i.finish(pin, wall, now).map(|session| {
-                assert_eq!(session.data.aad.scope, SessionScope::Peering(pin.context()));
+                assert_eq!(session.data.scope, SessionScope::Peering(pin.context()));
                 session.gateway
             })
         };
@@ -2306,9 +2309,11 @@ mod dynamic_peering_tests {
         let b = b.finish(200, 1000).unwrap();
         assert_eq!(a.grant, bg);
         assert_eq!(b.grant, ag);
-        assert_eq!(a.data.aad.scope, SessionScope::Dynamic(f.ai.link));
-        assert_eq!(b.data.aad.scope, SessionScope::Dynamic(f.bi.link));
-        assert_eq!(a.data.aad.scope.bytes(), b.data.aad.scope.bytes());
+        assert_eq!(a.data.scope, SessionScope::Dynamic(f.ai.link));
+        assert_eq!(b.data.scope, SessionScope::Dynamic(f.bi.link));
+        assert_eq!(a.data.scope.bytes(), b.data.scope.bytes());
+        assert_eq!(a.data.aad.scope_bytes, a.data.scope.bytes());
+        assert_eq!(b.data.aad.scope_bytes, b.data.scope.bytes());
         assert_eq!(a.link.pair, b.link.pair);
         assert_eq!(a.link.local_network, b.link.remote_network);
         assert_eq!(a.link.remote_network, b.link.local_network);
