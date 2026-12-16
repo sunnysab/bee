@@ -388,19 +388,19 @@ pub enum Collection {
 }
 
 impl Collection {
-    pub fn method(self) -> &'static str {
+    pub fn method(self) -> Method {
         match self {
-            Self::Commits => "management.commits",
-            Self::Members => "members.list",
-            Self::AclRules => "acl.rules",
-            Self::Pools => "ipam.pools",
-            Self::Claims => "ipam.claims",
-            Self::Addresses => "ipam.addresses",
-            Self::ConnectivityPolicies => "management.connectivity_policies",
-            Self::FirewallRules => "management.firewall_rules",
-            Self::NetworkExport => "network.export",
-            Self::Paths => "observability.paths",
-            Self::Neighbors => "observability.neighbors",
+            Self::Commits => Method::ManagementCommits,
+            Self::Members => Method::MembersList,
+            Self::AclRules => Method::AclRules,
+            Self::Pools => Method::IpamPools,
+            Self::Claims => Method::IpamClaims,
+            Self::Addresses => Method::IpamAddresses,
+            Self::ConnectivityPolicies => Method::ManagementConnectivityPolicies,
+            Self::FirewallRules => Method::ManagementFirewallRules,
+            Self::NetworkExport => Method::NetworkExport,
+            Self::Paths => Method::ObservabilityPaths,
+            Self::Neighbors => Method::ObservabilityNeighbors,
         }
     }
 

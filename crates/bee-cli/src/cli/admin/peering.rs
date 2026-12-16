@@ -1,5 +1,6 @@
 //! 观察本网导出或对端导入的签名声明，并将批准绑定到已持久化的观察记录。
 use super::{Args, BAD, Result, client::Client};
+use bee::Method;
 use crate::cli::peering::{prefix, purpose};
 use bee_core::{
     management::{
@@ -144,7 +145,7 @@ pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
     args.finish()?;
     // 运行中的成员可能正在提交治理变更，只使用与在线治理头一致的完整状态。
     let (state, _) = Store::open_read_only(path)?;
-    let head = client.call("management.head", json!({}))?;
+    let head = client.call(Method::ManagementHead, json!({}))?;
     if state.network() != import.local
         || import.local_root != state.root()
         || state.is_unavailable()
@@ -191,7 +192,7 @@ pub(super) fn issue(client: &Client, args: &mut Args<'_>) -> Result<()> {
         "destination": scope.destination.to_string(),
         "revision": revision.to_string(),
     });
-    let mut response = client.write("peering.transit_issue", params, key)?;
+    let mut response = client.write(Method::PeeringTransitIssue, params, key)?;
     let encoded = response
         .as_object_mut()
         .ok_or(super::RESPONSE)?

@@ -4,6 +4,7 @@ use super::{
     client::{Client, request_key},
     number, read_bounded,
 };
+use bee::Method;
 use bee_core::membership::{TICKET_LEN, Ticket};
 use bee_node::management_rpc::{decode, hex, signing_input_base64};
 use serde::{Deserialize, Deserializer, de};
@@ -18,7 +19,7 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
         ["connectivity", "mapping-set"] => {
             let mut params = mapping(args)?;
             generation(args, &mut params)?;
-            return write(client, args, "connectivity.mapping_set", params, None);
+            return write(client, args, Method::ConnectivityMappingSet, params, None);
         }
         ["connectivity", "dht-set", bootstrap @ ..] => {
             let mode = args.get("--mode")?;
@@ -30,7 +31,7 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
             }
             let mut params = json!({"mode":mode,"bootstrap":bootstrap});
             generation(args, &mut params)?;
-            return write(client, args, "connectivity.dht_set", params, None);
+            return write(client, args, Method::ConnectivityDhtSet, params, None);
         }
         ["connectivity", "seeds-replace", seeds @ ..] => {
             let base = args.get("--base-generation")?;
@@ -44,14 +45,14 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
             return write(
                 client,
                 args,
-                "connectivity.seeds_replace",
+                Method::ConnectivitySeedsReplace,
                 json!({"base_generation":base,"seeds":seeds}),
                 None,
             );
         }
         ["tickets", "inspect", file] => {
             args.finish()?;
-            client.call("tickets.inspect", json!({"ticket":ticket(file)?}))?
+            client.call(Method::TicketsInspect, json!({"ticket":ticket(file)?}))?
         }
         ["tickets", "admit", file] => {
             let proof = args.get("--subject-proof")?;
@@ -62,14 +63,14 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
             return write(
                 client,
                 args,
-                "tickets.admit",
+                Method::TicketsAdmit,
                 json!({"ticket":ticket(file)?,"subject_proof":hex(&proof)}),
                 None,
             );
         }
         ["tickets", "issue"] => {
             let params = authority_claims(args, false)?;
-            return write(client, args, "tickets.issue", params, Some("ticket"));
+            return write(client, args, Method::TicketsIssue, params, Some("ticket"));
         }
         ["tickets", "revoke"] => {
             let params = authority_claims(args, true)?;
@@ -81,7 +82,7 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
                 check_hex::<32>(checkpoint)?;
                 params["checkpoint_id"] = json!(checkpoint);
             }
-            return write(client, args, "rejoin.prepare", params, Some("request"));
+            return write(client, args, Method::RejoinPrepare, params, Some("request"));
         }
         ["rejoin", "import", file] => {
             let id = args.get("--rejoin-id")?;
@@ -89,7 +90,7 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
             return write(
                 client,
                 args,
-                "rejoin.import",
+                Method::RejoinImport,
                 json!({"rejoin_id":id,"package":rejoin_package(file)?}),
                 None,
             );
@@ -111,7 +112,7 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
             args.finish()?;
             let params = request_params(file)?;
             client.call(
-                "requests.get",
+                Method::RequestsGet,
                 json!({"method":method,"idempotency_key":key,"params":params}),
             )?
         }
@@ -122,7 +123,7 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
             nonzero_hex::<16>(service)?;
             args.finish()?;
             client.call(
-                "guest.resource",
+                Method::GuestResource,
                 json!({"guest":guest,"local_service":service}),
             )?
         }
@@ -142,7 +143,7 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
             return write(
                 client,
                 args,
-                "services.policy_put",
+                Method::ServicesPolicyPut,
                 Value::Object(params),
                 None,
             );
@@ -151,7 +152,7 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
             return write(
                 client,
                 args,
-                "guest.grant",
+                Method::GuestGrant,
                 json!({"grant":request_params(file)?}),
                 None,
             );
@@ -161,7 +162,7 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
             return write(
                 client,
                 args,
-                "guest.revoke",
+                Method::GuestRevoke,
                 json!({"kind":kind,"target":target}),
                 None,
             );
@@ -169,7 +170,7 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
         ["guest", "prepare-addresses"] => {
             let params = guest_selection(args)?;
             args.finish()?;
-            client.call("guest.prepare_addresses", params)?
+            client.call(Method::GuestPrepareAddresses, params)?
         }
         ["guest", "bundle"] => return guest_bundle(client, args),
         ["bench", "start", target] => {
@@ -181,14 +182,14 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
             if let Some(channel) = args.take("--channel") {
                 params["channel"] = json!(channel);
             }
-            return write(client, args, "node.bench_start", params, None);
+            return write(client, args, Method::NodeBenchStart, params, None);
         }
         ["bench", "status", id] => return bench_status(client, args, id),
         ["observability", "nodes"] => {
             let mut params = json!({});
             args.page(&mut params)?;
             args.finish()?;
-            client.call("observability.nodes", params)?
+            client.call(Method::ObservabilityNodes, params)?
         }
         _ => return Err(BAD.into()),
     };
@@ -198,7 +199,7 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
 fn write(
     client: &Client,
     args: &mut Args<'_>,
-    method: &str,
+    method: Method,
     params: Value,
     artifact: Option<&str>,
 ) -> Result<()> {
@@ -338,7 +339,7 @@ fn guest_bundle(client: &Client, args: &mut Args<'_>) -> Result<()> {
     let params = guest_selection(args)?;
     let output = args.take("--output");
     args.finish()?;
-    let result = client.call("guest.bundle", params)?;
+    let result = client.call(Method::GuestBundle, params)?;
     let bundle = result["bundle"].as_object().ok_or(RESPONSE)?;
     if let Some(path) = output {
         let mut file = OpenOptions::new()
@@ -358,7 +359,7 @@ fn guest_bundle(client: &Client, args: &mut Args<'_>) -> Result<()> {
 fn bench_status(client: &Client, args: &mut Args<'_>, id: &str) -> Result<()> {
     nonzero_hex::<4>(id)?;
     args.finish()?;
-    let result = client.call("node.bench_status", json!({"run_id":id}))?;
+    let result = client.call(Method::NodeBenchStatus, json!({"run_id":id}))?;
     let measurements = result["measurements"].as_array().ok_or(RESPONSE)?;
     let incomplete = match result["state"].as_str() {
         Some("running") => false,

@@ -4,6 +4,7 @@ use super::{
     client::{Client, string},
     number, timeout,
 };
+use bee::Method;
 use bee_core::{
     firewall::Direction,
     identity::Identity,
@@ -95,7 +96,7 @@ impl Writer {
     fn submit(
         &mut self,
         client: &Client,
-        method: &str,
+        method: Method,
         action: Action,
         wait: bool,
     ) -> Result<(OpId, Value)> {
@@ -141,8 +142,8 @@ impl Writer {
             author_public: self.author.public().into(),
             action: action.into(),
         };
-        let prepared = if method == "management.submit_op" {
-            Some(client.call("management.prepare_op", json!(prepare))?)
+        let prepared = if method == Method::ManagementSubmitOp {
+            Some(client.call(Method::ManagementPrepareOp, json!(prepare))?)
         } else {
             None
         };
@@ -484,7 +485,8 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
         while let Some(action) = actions.next() {
             let more = actions.peek().is_some();
             let wait = writer.wait || more;
-            let (id, result) = writer.submit(client, "management.submit_op", action, wait)?;
+            let (id, result) =
+                writer.submit(client, Method::ManagementSubmitOp, action, wait)?;
             submitted.push(id.to_string());
             if more {
                 let head = client.author_head(&writer.author, &writer.proof)?;
@@ -532,7 +534,7 @@ pub(super) fn revoke_member(client: &Client, args: &mut Args<'_>, params: Value)
         return Err(BAD.into());
     }
     let action = Action::RemoveMember(bee_core::management::RemoveMember { node });
-    let governance = match writer.submit(client, "members.remove", action, true) {
+    let governance = match writer.submit(client, Method::MembersRemove, action, true) {
         Ok((_, governance)) if governance["committed"] == true => governance,
         Ok(_) => return Err(RESPONSE.into()),
         Err(error) => {
@@ -543,7 +545,7 @@ pub(super) fn revoke_member(client: &Client, args: &mut Args<'_>, params: Value)
             return Err(error);
         }
     };
-    match client.write("tickets.revoke", params, key) {
+    match client.write(Method::TicketsRevoke, params, key) {
         Ok(ticket) if ticket["ticket"].is_string() => {
             client.output_mutation(&json!({"governance":governance,"ticket":ticket}))
         }
@@ -570,13 +572,13 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
     let signing = SigningOptions::parse(args)?;
     let local = match words {
         ["governance", "grant-capability"] => {
-            Some(("management.submit_op", capability_action(args, true)?))
+            Some((Method::ManagementSubmitOp, capability_action(args, true)?))
         }
         ["governance", "revoke-capability"] => {
-            Some(("management.submit_op", capability_action(args, false)?))
+            Some((Method::ManagementSubmitOp, capability_action(args, false)?))
         }
         ["member", "add"] => Some((
-            "members.add",
+            Method::MembersAdd,
             Action::AddMember(gov::AddMember {
                 group: args.take("--group").map(number).transpose()?,
                 node: decode(args.get("--node-id")?).map_err(|_| BAD)?,
@@ -586,7 +588,7 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
             }),
         )),
         ["member", "remove"] => Some((
-            "members.remove",
+            Method::MembersRemove,
             Action::RemoveMember(gov::RemoveMember {
                 node: decode(args.get("--node-id")?).map_err(|_| BAD)?,
             }),
@@ -600,7 +602,7 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
         let writer = signing.open(client)?;
         let action = governance_action(client, args, words, &writer.head)?;
         args.finish()?;
-        (writer, "management.submit_op", action)
+        (writer, Method::ManagementSubmitOp, action)
     };
     let wait = writer.wait;
     let firewall_rule = match &action {

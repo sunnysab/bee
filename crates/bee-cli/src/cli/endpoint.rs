@@ -90,7 +90,7 @@ impl Connection {
         }
     }
 
-    pub(super) fn query(self, method: &str) -> ExitCode {
+    pub(super) fn query(self, method: bee::Method) -> ExitCode {
         let json = self.json;
         let result = self.connect().and_then(|client| {
             client

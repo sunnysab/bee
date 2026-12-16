@@ -5,7 +5,7 @@ pub use bee_core::{CapacityError, Error, NetworkId, NodeId, UncertainOperation};
 #[cfg(any(target_os = "linux", windows))]
 mod client;
 #[cfg(any(target_os = "linux", windows))]
-pub use bee_node::management_rpc::Collection;
+pub use bee_node::management_rpc::{Collection, Method};
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::{
     KernelDataplaneMode, KernelDataplaneStatus, KernelPolicyStatus, KernelPreference, NodeStatus,

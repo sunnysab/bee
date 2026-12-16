@@ -2,7 +2,7 @@
 use bee_core::{Error, UncertainOperation, identity::Identity};
 use bee_node::{
     NodeStatus,
-    management_rpc::{Collection, PAGE_LIMIT, hex},
+    management_rpc::{Collection, Method, PAGE_LIMIT, hex},
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -95,12 +95,12 @@ impl Client {
     }
 
     pub fn status(&self) -> Result<NodeStatus, ClientError> {
-        serde_json::from_value(self.call("node.status", json!({}))?)
+        serde_json::from_value(self.call(Method::NodeStatus, json!({}))?)
             .map_err(|_| ClientError::InvalidResponse)
     }
 
     /// 调用不需要幂等键的管理方法。
-    pub fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
+    pub fn call(&self, method: Method, params: Value) -> Result<Value, ClientError> {
         self.exchange(method, params, None)
     }
 
@@ -165,7 +165,7 @@ impl Client {
     /// 写入操作可指定幂等键。提交后结果无法确认时，错误保留方法名和实际使用的键。
     pub fn write(
         &self,
-        method: &str,
+        method: Method,
         params: Value,
         key: Option<&str>,
     ) -> Result<Value, ClientError> {
@@ -181,7 +181,7 @@ impl Client {
             .map_err(|error| match error {
                 ClientError::Unknown { .. } | ClientError::InvalidResponse => {
                     ClientError::WriteUnknown {
-                        method: method.to_owned(),
+                        method: method.as_str().to_owned(),
                         key: key.to_owned(),
                         source: Box::new(error),
                     }
@@ -201,13 +201,13 @@ impl Client {
 
     fn exchange(
         &self,
-        method: &str,
+        method: Method,
         params: Value,
         key: Option<&str>,
     ) -> Result<Value, ClientError> {
         // 每个连接只提交一个请求，响应必须回显同一 ID。
         const ID: &str = "bee-cli";
-        let mut request = json!({"v":1,"id":ID,"method":method,"params":params});
+        let mut request = json!({"v":1,"id":ID,"method":method.as_str(),"params":params});
         if let Some(key) = key {
             request["idempotency_key"] = key.into();
         }

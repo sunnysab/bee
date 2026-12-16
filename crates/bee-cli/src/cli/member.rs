@@ -124,9 +124,9 @@ fn load_profile(path: &std::path::Path) -> bee_core::Result<member::Profile> {
 pub(super) fn run(command: Command) -> ExitCode {
     match command {
         Command::Run(options) => options.execute(),
-        Command::Status(options) => options.query("node.status"),
+        Command::Status(options) => options.query(bee::Method::NodeStatus),
         #[cfg(target_os = "linux")]
-        Command::Connectivity(options) => options.query("connectivity.status"),
+        Command::Connectivity(options) => options.query(bee::Method::ConnectivityStatus),
         Command::Stop { control, json } => control
             .with_member(|socket| super::endpoint::control(&socket, r#"{"op":"stop"}"#, json)),
         #[cfg(target_os = "linux")]

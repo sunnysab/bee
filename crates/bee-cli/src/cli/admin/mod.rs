@@ -8,6 +8,7 @@ mod operations;
 mod peering;
 
 use self::client::Client;
+use bee::Method;
 use bee_core::management::{OpId, ResourceId};
 use bee_node::management_rpc::{ActionDto, decode};
 use serde_json::json;
@@ -199,11 +200,11 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
 fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
     let words = std::mem::take(&mut args.words);
     let read = match words.as_slice() {
-        ["config", "get"] => Some("config.get"),
-        ["governance", "head"] => Some("management.head"),
+        ["config", "get"] => Some(Method::ConfigGet),
+        ["governance", "head"] => Some(Method::ManagementHead),
         ["node", "stop"] => {
             args.finish()?;
-            return client.output_mutation(&client.write("node.stop", json!({}), None)?);
+            return client.output_mutation(&client.write(Method::NodeStop, json!({}), None)?);
         }
         _ => None,
     };
@@ -234,7 +235,7 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
         ["node", "disconnect", node] => {
             check_hex::<32>(node)?;
             args.finish()?;
-            let result = client.write("node.disconnect", json!({"peer":node}), None)?;
+            let result = client.write(Method::NodeDisconnect, json!({"peer":node}), None)?;
             return client.output_mutation(&result);
         }
         ["config", command @ ("validate" | "reload"), path] => {
@@ -246,24 +247,24 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
                     .map_err(|_| BAD)?;
             let generation = match generation {
                 Some(generation) => json!(number::<u64>(generation)?.to_string()),
-                None => client.call("config.get", json!({}))?["generation"].clone(),
+                None => client.call(Method::ConfigGet, json!({}))?["generation"].clone(),
             };
             let mut params = json!({"base_generation":generation,"patch":value});
             if *command == "reload" {
                 params["durable"] = json!(durable);
-                let result = client.write("config.reload", params, None)?;
+                let result = client.write(Method::ConfigReload, params, None)?;
                 return client.output_mutation(&result);
             }
-            client.call("config.validate", params)?
+            client.call(Method::ConfigValidate, params)?
         }
         ["config", "reload-status", id] => {
             args.finish()?;
-            client.call("config.reload_status", json!({"reload_id":id}))?
+            client.call(Method::ConfigReloadStatus, json!({"reload_id":id}))?
         }
         ["governance", "op-status", id] => {
             let id: OpId = id.parse()?;
             args.finish()?;
-            client.call("management.op_status", json!({"op_id":id.to_string()}))?
+            client.call(Method::ManagementOpStatus, json!({"op_id":id.to_string()}))?
         }
         ["governance", "wait", id] => {
             let timeout = timeout(&mut args)?;
@@ -283,7 +284,7 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             args.page(&mut params)?;
             args.finish()?;
             // 只取一页：原样打印 items、view 和 next_cursor，不续页。
-            client.call("audit.list", params)?
+            client.call(Method::AuditList, params)?
         }
         ["guest", "grants"] => {
             let resource = args.get("--resource")?;
@@ -292,13 +293,13 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             args.page(&mut params)?;
             args.finish()?;
             // 只取一页：原样打印 items、view 和 next_cursor，不续页。
-            client.call("guest.grant_status", params)?
+            client.call(Method::GuestGrantStatus, params)?
         }
         ["guest", "bindings"] => {
             let resource = args.get("--resource")?;
             let resource = resource.parse::<ResourceId>()?.to_string();
             args.finish()?;
-            client.call("guest.status", json!({"resource":resource}))?
+            client.call(Method::GuestStatus, json!({"resource":resource}))?
         }
         ["acl", "evaluate", subject, resource] => {
             check_hex::<32>(subject)?;
@@ -310,7 +311,7 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
                 json!({"subject":subject,"resource":resource.parse::<ResourceId>()?.to_string()})
             };
             args.finish()?;
-            client.call("acl.evaluate", params)?
+            client.call(Method::AclEvaluate, params)?
         }
         ["network", "export"] => {
             let output = args.take("--output");

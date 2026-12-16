@@ -396,7 +396,7 @@ struct Status {
 fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Status, String> {
     let params = target.map_or_else(|| json!({}), |t| json!({"peering_target": t.ip}));
     let details = bee::Client::new(socket)
-        .call("node.status", params)
+        .call(bee::Method::NodeStatus, params)
         .map_err(|error| format!("无法读取 {} 的运行状态，{error}", socket.display()))?;
     let node = bee::NodeStatus::deserialize(&details)
         .map_err(|_| format!("{} 返回的成员状态格式无效", socket.display()))?;

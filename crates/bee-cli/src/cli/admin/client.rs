@@ -1,5 +1,6 @@
 //! 管理命令的分页、业务参数与结果展示。
 use super::{CliError, RESPONSE, Result, read_bounded};
+use bee::Method;
 use bee_core::{identity::Identity, management::OpId};
 use bee_node::{
     management_rpc::hex,
@@ -14,11 +15,11 @@ pub(super) struct Client {
 }
 
 impl Client {
-    pub(super) fn call(&self, method: &str, params: Value) -> Result<Value> {
+    pub(super) fn call(&self, method: Method, params: Value) -> Result<Value> {
         self.rpc.call(method, params).map_err(Into::into)
     }
 
-    pub(super) fn write(&self, method: &str, params: Value, key: Option<&str>) -> Result<Value> {
+    pub(super) fn write(&self, method: Method, params: Value, key: Option<&str>) -> Result<Value> {
         self.rpc.write(method, params, key).map_err(Into::into)
     }
 
@@ -27,7 +28,7 @@ impl Client {
         if *proof != OpId::NONE {
             params["capability_proof"] = json!(proof.to_string());
         }
-        self.call("management.head", params)
+        self.call(Method::ManagementHead, params)
     }
     pub(super) fn output(&self, value: &Value) -> Result<()> {
         crate::cli::output::write(value, self.json)?;
@@ -100,7 +101,7 @@ impl Client {
     }
     pub(super) fn wait(&self, id: OpId, timeout: u32, materialized: bool) -> Result<Value> {
         self.call(
-            "management.wait_commit",
+            Method::ManagementWaitCommit,
             json!({"op_id":id.to_string(),"timeout_ms":timeout,"require_materialized":materialized}),
         )
         .map_err(|mut error| {
