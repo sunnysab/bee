@@ -498,7 +498,7 @@ fn show_prints_one_block_per_peer_without_secrets() {
     current["scheduler"]["paths"][0]["dev"] = json!("eth0");
     current["kernel_endpoint"] =
         json!({"enabled":true,"requested":"auto","active":true,"active_paths":2});
-    current["kernel_relay"] = json!({"enabled":false});
+    current["kernel_relay"] = json!({"enabled":false,"active":false});
     current["kernel_dataplane"] = json!({"mode":"endpoint","active":false,"active_endpoints":0});
     current["path_metrics"][1]["metrics"]["rx_verified_frames"] = json!(0);
     current["path_metrics"][1]["metrics"]["rx_verified_bytes"] = json!(0);

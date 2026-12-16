@@ -86,15 +86,10 @@ pub enum KernelDataplaneMode {
 /// 内核端点或中继策略的选择与生效状态。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelPolicyStatus {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
     pub active: bool,
-    #[serde(default)]
     pub requested: Option<KernelPreference>,
-    #[serde(default)]
     pub fallback_reason: Option<String>,
-    #[serde(default)]
     pub active_paths: Option<u64>,
 }
 
@@ -117,16 +112,12 @@ pub enum KernelDataplaneStatus {
 /// `node.status` 响应中的平台数据面扩展视图。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformStatus {
-    #[serde(default)]
     pub kernel_endpoint: Option<KernelPolicyStatus>,
-    #[serde(default)]
     pub kernel_relay: Option<KernelPolicyStatus>,
-    #[serde(default)]
     pub kernel_dataplane: Option<KernelDataplaneStatus>,
-    #[serde(default)]
     pub kernel_route_version: Option<u64>,
-    #[serde(default)]
-    pub business_materialized: bool,
+    /// `null` 表示节点未报告，`false` 表示未物化，`true` 表示已物化。
+    pub business_materialized: Option<bool>,
 }
 
 impl Resources {
@@ -176,7 +167,7 @@ impl Node {
             kernel_relay: Some(self.kernel_status(crate::dco::Mode::Relay, now)),
             kernel_dataplane: self.kernel_statistics(),
             kernel_route_version: route_version,
-            business_materialized: route_version.is_some(),
+            business_materialized: Some(route_version.is_some()),
         }
     }
 }
