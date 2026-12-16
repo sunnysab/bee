@@ -12,3 +12,6 @@ pub use android::{
 #[cfg(any(target_os = "linux", windows))]
 pub use member::{JoinOptions, MemberInstallation, join};
 pub use verify::{VerifiedPackage, verify_package};
+
+#[cfg(target_os = "linux")]
+pub use member::ControlLocation;

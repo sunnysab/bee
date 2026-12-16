@@ -33,7 +33,7 @@ toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
 
 clap = { version = "4.6.10", features = ["derive"] }
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 bee-local-config = { path = "../bee-local-config" }
 
 [dev-dependencies]

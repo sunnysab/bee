@@ -10,13 +10,14 @@ use bee_core::{
     membership::Ticket,
     transport::is_unicast_target,
 };
+use bee_local_config::network_registry::Instance;
 #[cfg(feature = "connectivity")]
 use bee_node::connectivity::{DiscoverySecret, DiscoverySeeds};
 use bee_node::identity;
 use bee_provision::device as common;
 use common::{
-    CONTROL_SOCKET, MAX_ENDPOINTS, MAX_MEMBER_CONFIG, checked_config_output, decode, hex,
-    path_text, protected, ticket_file, unicast,
+    MAX_ENDPOINTS, MAX_MEMBER_CONFIG, checked_config_output, decode, hex, path_text, protected,
+    ticket_file, unicast,
 };
 pub(crate) use common::{bind_addresses, checked_directory, wall};
 use serde::Deserialize;
@@ -352,6 +353,7 @@ pub(crate) enum JoinTarget<'a> {
 
 pub(crate) struct JoinOutput<'a> {
     pub target: JoinTarget<'a>,
+    pub instance: Option<&'a Instance>,
     pub replace: bool,
 }
 
@@ -488,7 +490,7 @@ pub(crate) fn join(
         }
         Err(error) => return Err(error.into()),
     }
-    let member = member_document(
+    let mut member = member_document(
         &profile,
         &identity_path,
         ticket_path,
@@ -497,8 +499,15 @@ pub(crate) fn join(
         &endpoints,
         dht,
     );
+    if let Some(instance) = output.instance {
+        member.insert("control_socket".into(), json!(instance.member_socket()));
+    }
     if output.replace && existing {
-        replace_config_file(&config_path, &Value::Object(member))?;
+        replace_config_file(
+            &config_path,
+            Value::Object(member),
+            output.instance.is_none(),
+        )?;
     } else {
         write_config(&config_path, &Value::Object(member))?;
     }
@@ -748,7 +757,10 @@ fn member_document(
         member.insert("connectivity".into(), dht);
     }
     member.insert("initialize".into(), json!(true));
-    member.insert("control_socket".into(), json!(CONTROL_SOCKET));
+    member.insert(
+        "control_socket".into(),
+        json!(Instance::for_network(profile.network).member_socket()),
+    );
     member
 }
 
@@ -762,7 +774,7 @@ fn member_document(
 ///
 /// 失败时是否删掉本次备份取决于替换是否已经生效：`rename` 生效后旧文档就不在了，备份是
 /// 唯一的回滚依据，因此即使后面的目录 `fsync` 失败也必须保留它；只有替换尚未生效时才清理。
-fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
+fn replace_config_file(path: &Path, mut member: Value, preserve_socket: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -773,7 +785,6 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
         .to_os_string();
     previous_name.push(".previous");
     let previous = path.with_file_name(previous_name);
-    let bytes = member_bytes(member)?;
     let mut backup = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -788,6 +799,18 @@ fn replace_config_file(path: &Path, member: &Value) -> Result<()> {
     let mut committed = false;
     let replaced = (|| {
         let old = protected(path, MAX_MEMBER_CONFIG, "JOIN_CONFIG_REQUIRED")?;
+        if preserve_socket {
+            let config = bee_node::toml_config::value_tree(&old)
+                .map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?;
+            if let Some(socket) = config.get("control_socket") {
+                let path = socket
+                    .as_str()
+                    .filter(|s| Path::new(s).is_absolute())
+                    .ok_or(Error::Invalid("JOIN_CONTROL_SOCKET"))?;
+                member["control_socket"] = json!(path);
+            }
+        }
+        let bytes = member_bytes(&member)?;
         backup.write_all(&old)?;
         backup.sync_all()?;
         let temporary = parent.join(format!(

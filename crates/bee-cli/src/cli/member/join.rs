@@ -56,6 +56,9 @@ struct Device {
     /// 引导票据与对端地址，可重复指定
     #[arg(long, requires="package", num_args=2, value_names=["TICKET","IP:PORT"])]
     bootstrap: Vec<String>,
+    /// 本机服务实例名，默认使用网络 ID
+    #[arg(long, conflicts_with = "local_socket")]
+    instance: Option<bee_local_config::network_registry::Instance>,
     /// 在状态目录中创建 member.sock
     #[arg(long, requires = "package")]
     local_socket: bool,
@@ -90,6 +93,7 @@ impl Join {
                 self.device.announce,
                 JoinOutput {
                     target,
+                    instance: self.device.instance.as_ref(),
                     replace: self.device.replace_config,
                 },
                 &self.directory,
@@ -113,7 +117,12 @@ impl Join {
             }
             options.bootstraps = &peers;
             options.binds = &binds;
-            options.local_socket = self.device.local_socket;
+            use bee_provision::ControlLocation;
+            options.control = match self.device.instance.as_ref() {
+                Some(instance) => ControlLocation::Instance(instance),
+                None if self.device.local_socket => ControlLocation::Local,
+                None => ControlLocation::Network,
+            };
         }
         let joined = bee_provision::join(options)?;
         use bee_node::management_rpc::hex;

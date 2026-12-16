@@ -1,6 +1,6 @@
 //! Linux 使用独占目录准备治理状态，再发布票据和配置。
 use super::{JoinOptions, MemberInstallation, VerifiedPackage, text};
-use crate::device::{CONTROL_SOCKET, bind_addresses, checked_config_output, write_new};
+use crate::device::{bind_addresses, checked_config_output, write_new};
 use bee_core::{Error, Result, identity::Identity};
 use bee_node::{management, management_rpc::hex};
 use std::{
@@ -23,13 +23,21 @@ pub(super) fn listeners(binds: &[&str]) -> Result<Vec<String>> {
 pub(super) fn control_socket(
     options: &JoinOptions<'_>,
     directory: &Path,
-    _node: bee_core::NodeId,
+    verified: &VerifiedPackage,
 ) -> Result<String> {
     if let Some(config_path) = options.config_output {
         checked_config_output(config_path)?;
     }
-    if !options.local_socket {
-        return Ok(CONTROL_SOCKET.to_owned());
+    use super::ControlLocation;
+    use bee_local_config::network_registry::Instance;
+    match options.control {
+        ControlLocation::Network => {
+            return Ok(text(&Instance::for_network(verified.network).member_socket())?.to_owned());
+        }
+        ControlLocation::Instance(instance) => {
+            return Ok(text(&instance.member_socket())?.to_owned());
+        }
+        ControlLocation::Local => {}
     }
     let path = directory.join("member.sock");
     if options.config_output == Some(path.as_path()) || fs::symlink_metadata(&path).is_ok() {

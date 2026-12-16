@@ -28,6 +28,13 @@ pub struct MemberInstallation {
     pub ticket_path: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
+pub enum ControlLocation<'a> {
+    Network,
+    Instance(&'a bee_local_config::network_registry::Instance),
+    Local,
+}
+
 /// 成员设备上的监听地址、引导对端和控制套接字位置。
 pub struct JoinOptions<'a> {
     pub package: &'a Path,
@@ -37,8 +44,9 @@ pub struct JoinOptions<'a> {
     pub binds: &'a [&'a str],
     /// 同一票据路径的多个候选合并为一个引导节点。
     pub bootstraps: &'a [(&'a Path, std::net::SocketAddr)],
-    /// Linux 可将控制套接字放到成员目录。Windows 固定使用命名管道。
-    pub local_socket: bool,
+    /// Linux 默认用网络 ID 命名实例。Windows 固定使用按节点 ID 命名的管道。
+    #[cfg(target_os = "linux")]
+    pub control: ControlLocation<'a>,
 }
 
 impl<'a> JoinOptions<'a> {
@@ -49,7 +57,8 @@ impl<'a> JoinOptions<'a> {
             config_output: None,
             binds: &[],
             bootstraps: &[],
-            local_socket: false,
+            #[cfg(target_os = "linux")]
+            control: ControlLocation::Network,
         }
     }
 
@@ -124,11 +133,7 @@ pub fn join(options: JoinOptions<'_>) -> Result<MemberInstallation> {
     doc["roots"] = value(roots);
     doc["ticket_file"] = value(text(&ticket_path)?);
     doc["state_dir"] = value(text(&state_path)?);
-    doc["control_socket"] = value(platform::control_socket(
-        &options,
-        &directory,
-        verified.node,
-    )?);
+    doc["control_socket"] = value(platform::control_socket(&options, &directory, &verified)?);
     doc["initialize"] = value(platform::INITIALIZE);
     options.apply(&mut doc, &ticket_path)?;
     doc["management"] = toml_edit::Item::Table(toml_edit::Table::new());

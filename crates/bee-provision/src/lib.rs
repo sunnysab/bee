@@ -30,3 +30,6 @@ pub use network::member::{MemberAdd, MemberPackage, add_member, refresh_member};
 pub use network::{CreateError, NetworkCreated, create_network};
 #[cfg(any(target_os = "linux", windows))]
 pub use package::{JoinOptions, MemberInstallation, join};
+
+#[cfg(target_os = "linux")]
+pub use package::ControlLocation;

@@ -27,6 +27,8 @@ bee identity show /absolute/device/identity
 
 `member init`、`member discovery`、`member join` 和 `member host-config` 默认显示文本。自动化脚本请显式指定 `--json`。
 
+Linux 上，`member join --instance NAME` 将新配置的控制入口设为 `/run/bee/NAME/member.sock`。实例名由 1 到 32 个小写字母、数字或连字符组成，首字符不能是连字符。未指定时使用网络 ID 的 12 位小写十六进制文本。票据模式下使用 `--replace-config` 更新已有配置时，省略 `--instance` 会保留原控制入口。成员包模式的 `--local-socket` 与 `--instance` 互斥。入网只写设备文件，不会注册或启动系统服务。
+
 ## 离线成员包
 
 `network member add` 和 `network member refresh` 先检查完整的命令行参数，再检查业务参数。存在未知参数时，命令优先报告未知参数；参数格式正确但地址无效时，仍返回 `NETWORK_BAD_ADDRESS`。

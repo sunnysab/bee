@@ -32,14 +32,11 @@ pub(super) fn listeners(binds: &[&str]) -> Result<Vec<String>> {
 }
 
 pub(super) fn control_socket(
-    options: &JoinOptions<'_>,
+    _options: &JoinOptions<'_>,
     _directory: &Path,
-    node: bee_core::NodeId,
+    verified: &VerifiedPackage,
 ) -> Result<String> {
-    if options.local_socket {
-        return Err(Error::Invalid("JOIN_CONTROL_SOCKET"));
-    }
-    Ok(format!(r"\\.\pipe\bee-member-{}", hex(&node)))
+    Ok(format!(r"\\.\pipe\bee-member-{}", hex(&verified.node)))
 }
 
 pub(super) fn publish(
