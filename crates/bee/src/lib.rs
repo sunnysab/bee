@@ -1,10 +1,16 @@
 //! Bee 应用接口。离线入网只安装本机材料，运行成员和连接本地管理入口是独立操作。
 pub use bee_core::firewall::{Direction, FirewallRule};
+pub use bee_core::identity::Identity;
 pub use bee_core::management::{
-    Action, AddressClaimId, AddressClaimKind, CapacityKind, CapacityTable, Commit, CommitId,
-    DhtMode, Effect, GovernanceError, Op, OpId, OperationClaims, PoolId, PoolKind, PrincipalId,
-    RealmId, ResourceId, RuleId, Scope,
+    Action, AddMember, AddressClaimId, AddressClaimKind, CapacityKind, CapacityTable, Commit,
+    CommitId, DhtMode, Effect, GrantCapability, GovernanceError, Op, OpId, OperationClaims,
+    PacketAddrMatch, PacketFilterRule, PacketProto, PeeringApproval, PoolId, PoolKind, PrincipalId,
+    PutAclRule, PutFirewallRule, PutPathPolicy, RealmId, ReleaseAddress, RemoveAclRule,
+    RemoveFirewallRule, RemoveMember, RemovePacketAclRule, RemovePathPolicy, ReserveAddress,
+    ResourceId, RevokeCapability, RuleId, Scope, SetConnectivityPolicy, SetGuestPolicy, SetIpPool,
+    PERMANENT,
 };
+pub use bee_core::path_policy::{Enforcement, PathFamily, RoutePolicy};
 pub use bee_core::routing::CidrPrefix;
 pub use bee_core::{CapacityError, Error, NetworkId, NodeId, UncertainOperation};
 
@@ -21,9 +27,10 @@ pub use bee_node::management_rpc::{
     GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget, GuestStatus,
     ManagementSelf, MemberDetail, MemberRecord, Method, NetworkExportChunk, NodeAclRuleRecord,
     OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord, PoolRecord,
-    PreparationState, ProxyBackendStatus, ProxyStateChange, ProxyStatus, ServiceCandidateRecord,
-    ServiceDefinitionRecord, ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle,
-    StunStartState, StunStarted,
+    PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange, ProxyStatus,
+    QueuedSubmission, ServiceCandidateRecord, ServiceDefinitionRecord,
+    ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle, StunStartState,
+    StunStarted, Submission,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::status::{

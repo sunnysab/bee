@@ -2541,9 +2541,11 @@ impl Dispatcher {
                     return Err(BAD);
                 }
                 let input = op.signing_input()?;
-                Ok(json!({"signing_input_base64":signing_input_base64(&input),
-                    "prepare_token":self.new_token(b"prepare", &Sha256::digest(&input), now, 0),
-                    "expires_at":wall.saturating_add(TOKEN_MS/1000).to_string()}))
+                encode(PreparedOperation {
+                    signing_input_base64: signing_input_base64(&input),
+                    prepare_token: self.new_token(b"prepare", &Sha256::digest(&input), now, 0),
+                    expires_at: wall.saturating_add(TOKEN_MS / 1000),
+                })
             }
             Method::ManagementSubmitOp | Method::MembersAdd | Method::MembersRemove => {
                 let (op, prepare_token) = parse_submit(method, params)?;
@@ -2579,7 +2581,11 @@ impl Dispatcher {
                     crate::management::log_governance_action(&action, "rejected", Some(reason));
                 }
                 submitted?;
-                Ok(json!({"op_id":id.to_string(),"state":"queued","committed":false}))
+                encode(QueuedSubmission {
+                    op_id: id,
+                    state: OperationState::Queued,
+                    committed: false,
+                })
             }
             Method::MembersGet => {
                 fields(&params, &["node"])?;

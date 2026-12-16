@@ -2,7 +2,7 @@
 use bee_core::{
     Error, NodeId, UncertainOperation,
     identity::Identity,
-    management::{OpId, ResourceId},
+    management::{Op, OpId, ResourceId},
     network_config::NetworkConfig,
 };
 use bee_node::management_rpc::{
@@ -11,9 +11,9 @@ use bee_node::management_rpc::{
     ConnectivityPolicyRecord, ExposureStateChange, ExposureStatus, FirewallRuleRecord,
     GovernanceHead, GovernanceView, GuestAddressPreparation, GuestGrantStatusRecord,
     GuestResourceStatus, GuestStatus, ManagementSelf, MemberDetail, MemberRecord, Method,
-    NetworkExportChunk, OperationStatus, PoolRecord, ProxyStateChange, ProxyStatus,
-    ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate, StunStarted,
-    PAGE_LIMIT, hex,
+    NetworkExportChunk, OpDto, OperationStatus, PoolRecord, PrepareOp, PreparedOperation,
+    ProxyStateChange, ProxyStatus, ServiceCandidateRecord, ServiceDefinitionRecord,
+    ServiceDefinitionTemplate, StunStarted, Submission, PAGE_LIMIT, hex,
 };
 use bee_node::status::{ConnectivitySummary, NodeStatusResponse};
 use serde::de::DeserializeOwned;
@@ -457,6 +457,24 @@ impl Members<'_> {
         )
         .map_err(|_| ClientError::InvalidResponse)
     }
+
+    /// 提交已签名的新增成员操作；操作动作必须是 `AddMember`。
+    pub fn add(&self, op: &Op, key: Option<&str>) -> Result<Submission, ClientError> {
+        self.client.write_as(
+            Method::MembersAdd,
+            json!({"signed_op": OpDto::from(op.clone())}),
+            key,
+        )
+    }
+
+    /// 提交已签名的移除成员操作；操作动作必须是 `RemoveMember`。
+    pub fn remove(&self, op: &Op, key: Option<&str>) -> Result<Submission, ClientError> {
+        self.client.write_as(
+            Method::MembersRemove,
+            json!({"signed_op": OpDto::from(op.clone())}),
+            key,
+        )
+    }
 }
 
 /// 跨网防火墙查询。
@@ -526,6 +544,32 @@ impl Governance<'_> {
                 "timeout_ms": timeout_ms,
                 "require_materialized": require_materialized,
             }),
+        )
+    }
+
+    /// 请求服务端准备治理提案签名输入和一次性 token。
+    pub fn prepare(&self, op: &Op) -> Result<PreparedOperation, ClientError> {
+        let dto = OpDto::from(op.clone());
+        let prepare = PrepareOp {
+            claims: dto.claims,
+            author_public: dto.author_public,
+            action: dto.action,
+        };
+        self.client
+            .call_as(Method::ManagementPrepareOp, json!(prepare))
+    }
+
+    /// 提交已签名的治理操作。`prepare_token` 来自 `prepare`。
+    pub fn submit(
+        &self,
+        op: &Op,
+        prepare_token: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<Submission, ClientError> {
+        self.client.write_as(
+            Method::ManagementSubmitOp,
+            json!({"op": OpDto::from(op.clone()), "prepare_token": prepare_token}),
+            key,
         )
     }
 }

@@ -983,3 +983,30 @@ pub struct ConfigReloadStatus {
     pub error: Option<String>,
     pub effective: ConfigEffective,
 }
+
+/// Result of `management.prepare_op`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedOperation {
+    pub signing_input_base64: String,
+    pub prepare_token: String,
+    #[serde(with = "decimal_text")]
+    pub expires_at: u64,
+}
+
+/// Accepted governance operation that has not committed yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedSubmission {
+    #[serde(with = "identifier_text")]
+    pub op_id: OpId,
+    pub state: OperationState,
+    pub committed: bool,
+}
+
+/// Result of submitting a governance operation. Duplicate submissions may resolve to the
+/// full current operation status while new submissions are only accepted into the queue.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Submission {
+    Status(OperationStatus),
+    Queued(QueuedSubmission),
+}

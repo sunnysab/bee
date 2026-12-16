@@ -28,9 +28,10 @@ pub use records::{
     GuestBindingStatus, GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget,
     GuestStatus, ManagementSelf, MemberDetail, MemberRecord, NetworkExportChunk,
     NodeAclRuleRecord, OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord,
-    PoolRecord, PreparationState, ProxyBackendStatus, ProxyStateChange, ProxyStatus,
-    ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate,
-    ServiceDelegateRecord, ServiceLifecycle, StunStartState, StunStarted,
+    PoolRecord, PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange,
+    ProxyStatus, QueuedSubmission, ServiceCandidateRecord, ServiceDefinitionRecord,
+    ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle, StunStartState,
+    StunStarted, Submission,
 };
 
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);
