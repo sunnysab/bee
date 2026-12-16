@@ -35,39 +35,6 @@ const fn leaf(name: &'static str, arguments: &'static str, summary: &'static str
 static DOMAINS: &[Command] = &[
     #[cfg(target_os = "linux")]
     group(
-        "network",
-        "Create a network or provision a network profile",
-        &[
-            leaf(
-                "create",
-                "--name NAME [--cidr CIDR]... <absolute-output-directory>",
-                "Create a network with up to four pools (defaults to a random IPv6 ULA /48)",
-            ),
-            leaf(
-                "profile",
-                "--authority FILE --bootstrap-public HEX --bootstrap-ticket FILE --bind IP:PORT|IFACE:PORT... --endpoint HOST:PORT... [--dht-bootstrap ROUTER]... [--alias NAME] <output>",
-                "Write a trusted network profile (1–4 binds, IP:PORT or IFACE:PORT; up to 4 endpoints and 8 DHT routers)",
-            ),
-            group(
-                "member",
-                "Create and refresh offline member packages",
-                &[
-                    leaf(
-                        "add",
-                        "--network DIR --public HEX [--address IP] [--relay] [--no-data] [--valid-seconds SECONDS] [--out DIR]",
-                        "Issue a member package and mutual allow ACLs; an old package still grants its permanent certificate",
-                    ),
-                    leaf(
-                        "refresh",
-                        "--network DIR --public HEX --out DIR",
-                        "Refresh an earlier member's package after adding members; --out must be a new directory",
-                    ),
-                ],
-            ),
-        ],
-    ),
-    #[cfg(target_os = "linux")]
-    group(
         "peering",
         "Prepare cross-network peering material",
         &[
@@ -563,11 +530,7 @@ pub(super) fn print(command: &Resolved<'_>) {
             "  --socket PATH    Socket override (defaults to /run/bee/home/admin.sock with\n                   --admin-key, /run/bee/home/member.sock otherwise)\n  --admin-key FILE Authenticate with this admin identity\n  --json           Emit machine-readable JSON"
         );
     }
-    if path == "bee network member refresh" {
-        println!(
-            "\nUse this after other members were added, so an earlier member learns about them.\n--out must be a new directory; an existing directory fails with File exists."
-        );
-    } else if path == "bee admin member add" {
+    if path == "bee admin member add" {
         println!(
             "\n--expires is a Unix timestamp in seconds or permanent; omitted means permanent."
         );

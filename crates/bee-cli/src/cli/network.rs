@@ -1,41 +1,81 @@
-use super::bad_arguments;
-use clap::Parser;
-use std::{path::Path, process::ExitCode};
+mod member;
+mod profile;
 
-#[derive(Parser)]
-#[command(disable_help_flag = true, disable_version_flag = true)]
-struct Create {
-    #[arg(long, allow_hyphen_values = true)]
-    name: String,
-    #[arg(long = "cidr", allow_hyphen_values = true)]
-    cidrs: Vec<String>,
-    output: String,
+use bee_node::management_rpc::hex;
+use serde_json::json;
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
+
+#[derive(clap::Subcommand)]
+pub(super) enum Command {
+    /// 创建网络，默认使用随机 IPv6 ULA /48 地址池
+    Create(Create),
+    /// 生成包含可信引导节点的网络配置
+    Profile(profile::Profile),
+    /// 签发或刷新离线成员包
+    #[command(subcommand)]
+    Member(member::Command),
 }
 
-pub(super) mod member;
+#[derive(clap::Parser)]
+pub(super) struct Create {
+    /// 网络显示名称
+    #[arg(long, allow_hyphen_values = true)]
+    name: String,
+    /// 地址池前缀，最多四项
+    #[arg(long = "cidr", value_name = "CIDR")]
+    cidrs: Vec<String>,
+    /// 新建网络目录的绝对路径
+    output: PathBuf,
+    /// 输出 JSON
+    #[arg(long)]
+    json: bool,
+}
 
-pub(super) fn dispatch(args: &[String]) -> ExitCode {
-    if args
-        .iter()
-        .any(|arg| arg == "--" || (arg.starts_with("--") && arg.contains('=')))
-    {
-        return bad_arguments();
+pub(super) fn run(command: Command) -> ExitCode {
+    match command {
+        Command::Member(action) => member::run(action),
+        Command::Profile(options) => options.run(),
+        Command::Create(options) => create(options),
     }
-    let Ok(parsed) =
-        Create::try_parse_from(std::iter::once("create").chain(args.iter().map(String::as_str)))
-    else {
-        return bad_arguments();
-    };
-    let cidrs: Vec<_> = parsed.cidrs.iter().map(String::as_str).collect();
-    match bee_provision::create_network(&parsed.name, &cidrs, Path::new(&parsed.output)) {
-        Ok(created) => {
-            for cidr in created.cidrs {
-                println!("CIDR: {cidr}");
-            }
-            ExitCode::SUCCESS
-        }
+}
+
+fn create(options: Create) -> ExitCode {
+    let cidrs: Vec<_> = options.cidrs.iter().map(String::as_str).collect();
+    let created = match bee_provision::create_network(&options.name, &cidrs, &options.output) {
+        Ok(created) => created,
         Err(error) => {
             eprintln!("NETWORK_CREATE_FAILED: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if options.json {
+        delivered(super::output::write(
+            &json!({
+                "event":"network_created","network":hex(&created.network_id),
+                "authority_public":hex(&created.authority_public),"directory":created.directory,"cidrs":created.cidrs
+            }),
+            true,
+        ))
+    } else {
+        let mut out = io::stdout().lock();
+        delivered(
+            created
+                .cidrs
+                .iter()
+                .try_for_each(|cidr| writeln!(out, "CIDR: {cidr}")),
+        )
+    }
+}
+
+fn delivered(result: io::Result<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("操作已完成，无法输出结果。请检查目标目录。{error}");
             ExitCode::FAILURE
         }
     }
@@ -44,6 +84,7 @@ pub(super) fn dispatch(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     #[test]
     fn create_keeps_hyphenated_values_for_business_validation() {

@@ -21,8 +21,6 @@ mod output;
 #[cfg(target_os = "linux")]
 mod peering;
 #[cfg(target_os = "linux")]
-mod provision;
-#[cfg(target_os = "linux")]
 mod ticket;
 #[cfg(any(target_os = "linux", feature = "test-harness"))]
 mod tools;
@@ -64,7 +62,8 @@ enum Command {
     Guest(guest::Command),
     /// 创建网络、配置网络和签发成员包
     #[cfg(target_os = "linux")]
-    Network(help::Arguments),
+    #[command(subcommand)]
+    Network(network::Command),
     /// 创建或查看身份
     #[cfg(any(target_os = "linux", windows))]
     #[command(subcommand)]
@@ -128,7 +127,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         #[cfg(any(target_os = "linux", windows))]
         Some(Command::Member(command)) => member::run(command),
         #[cfg(target_os = "linux")]
-        Some(Command::Network(args)) => dispatch("network", &args.values),
+        Some(Command::Network(command)) => network::run(command),
         #[cfg(any(target_os = "linux", windows))]
         Some(Command::Identity(command)) => identity::run(command),
         #[cfg(target_os = "linux")]
@@ -161,11 +160,6 @@ fn dispatch(domain: &str, args: &[String]) -> ExitCode {
     }
     let leaf = command.entry.name;
     match command.domain {
-        "network" if leaf == "create" => network::dispatch(command.tail),
-        "network" if matches!(leaf, "add" | "refresh") => {
-            network::member::dispatch(leaf, command.tail)
-        }
-        "network" => provision::dispatch(command.tail),
         "peering" => peering::dispatch(leaf, command.tail),
         "admin" => admin::dispatch(args),
         _ => unreachable!("leaf without a command domain"),

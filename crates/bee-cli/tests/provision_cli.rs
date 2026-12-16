@@ -730,7 +730,11 @@ fn profile_options(
 }
 
 fn profile_arguments<'a>(options: &'a [String], output: &'a Path) -> Vec<&'a OsStr> {
-    let mut arguments = vec![OsStr::new("network"), OsStr::new("profile")];
+    let mut arguments = vec![
+        OsStr::new("network"),
+        OsStr::new("profile"),
+        OsStr::new("--json"),
+    ];
     arguments.extend(options.iter().map(OsStr::new));
     arguments.push(output.as_os_str());
     arguments
@@ -1227,9 +1231,9 @@ fn a_generated_network_profile_refuses_non_unicast_or_portless_addresses() {
         None,
     );
     let output = argv(&profile_arguments(&options, &profile));
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
-    assert_eq!(stderr(&output), "PROVISION_FAILED: BAD_PROVISION_ARGUMENTS");
+    assert!(stderr(&output).starts_with("BAD_ARGUMENTS"));
     assert!(!profile.exists());
     // 缺任一必填项、多一个位置参数、未知选项都只报参数错误。
     for options in [
@@ -1255,12 +1259,8 @@ fn a_generated_network_profile_refuses_non_unicast_or_portless_addresses() {
         ],
     ] {
         let output = argv(&profile_arguments(&options, &profile));
-        assert_eq!(output.status.code(), Some(1), "{options:?}");
-        assert_eq!(
-            stderr(&output),
-            "PROVISION_FAILED: BAD_PROVISION_ARGUMENTS",
-            "{options:?}"
-        );
+        assert_eq!(output.status.code(), Some(2), "{options:?}");
+        assert!(stderr(&output).starts_with("BAD_ARGUMENTS"), "{options:?}");
         assert!(!profile.exists());
     }
 }

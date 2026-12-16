@@ -1,150 +1,138 @@
 use bee_core::{Error, Result, identity::node_id};
-use clap::Parser;
-use std::{
-    net::IpAddr,
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+use bee_node::management_rpc::{decode, hex};
+use bee_provision::MemberPackage;
+use std::{io::Write, path::PathBuf, process::ExitCode};
 
-pub(in crate::cli) fn dispatch(command: &str, args: &[String]) -> ExitCode {
-    match add_arguments(args, command == "refresh") {
-        Ok(path) => {
-            println!("member package: {}", path.display());
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!(
-                "NETWORK_MEMBER_{}_FAILED: {error}",
-                command.to_ascii_uppercase()
-            );
-            ExitCode::FAILURE
-        }
+#[derive(clap::Subcommand)]
+pub(in crate::cli) enum Command {
+    /// 签发成员包并添加双向访问规则，旧包仍持有永久证书
+    Add(Add),
+    /// 添加其他成员后为原成员刷新离线包
+    Refresh {
+        #[command(flatten)]
+        member: Member,
+        /// 新的成员包目录，已有目录不会被覆盖
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+    },
+}
+
+#[derive(clap::Args)]
+pub(in crate::cli) struct Member {
+    /// 网络目录
+    #[arg(long, value_name = "DIR")]
+    network: PathBuf,
+    /// 设备公钥
+    #[arg(long, value_name = "HEX")]
+    public: String,
+    /// 输出 JSON
+    #[arg(long)]
+    json: bool,
+}
+
+impl Member {
+    fn subject(&self) -> Result<[u8; 32]> {
+        decode(&self.public.to_ascii_lowercase()).map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))
     }
 }
 
-#[derive(Parser)]
-#[command(disable_help_flag = true, disable_version_flag = true)]
-struct MemberArgs {
-    #[arg(long, allow_hyphen_values = true)]
-    network: Option<String>,
-    #[arg(long, allow_hyphen_values = true)]
-    public: Option<String>,
-    #[arg(long, allow_hyphen_values = true)]
+#[derive(clap::Parser)]
+pub(in crate::cli) struct Add {
+    #[command(flatten)]
+    member: Member,
+    /// 为成员分配的 IP 地址
+    #[arg(long, value_name = "IP")]
     address: Option<String>,
-    #[arg(long, allow_hyphen_values = true)]
-    out: Option<PathBuf>,
+    /// 授予中继资格
     #[arg(long)]
     relay: bool,
+    /// 不授予业务通信资格
     #[arg(long)]
     no_data: bool,
-    #[arg(long, allow_hyphen_values = true)]
-    valid_seconds: Option<String>,
-}
-
-fn add_arguments(args: &[String], refresh: bool) -> std::result::Result<PathBuf, String> {
-    let parsed = MemberArgs::try_parse_from(
-        std::iter::once("member").chain(args.iter().map(String::as_str)),
-    )
-    .map_err(|error| error.to_string())?;
-    finish_arguments(parsed, refresh).map_err(|error| error.to_string())
-}
-
-fn finish_arguments(parsed: MemberArgs, refresh: bool) -> Result<PathBuf> {
-    if refresh
-        && (parsed.address.is_some()
-            || parsed.relay
-            || parsed.no_data
-            || parsed.valid_seconds.is_some())
-    {
-        return Err(Error::Invalid("BAD_PROVISION_ARGUMENTS"));
-    }
-    let address = parsed
-        .address
-        .as_deref()
-        .map(|value| {
-            value
-                .parse::<IpAddr>()
-                .map_err(|_| Error::Invalid("NETWORK_BAD_ADDRESS"))
-        })
-        .transpose()?;
-    let valid = parsed
-        .valid_seconds
-        .as_deref()
-        .map(str::parse)
-        .transpose()
-        .map_err(|_| Error::Invalid("BAD_PROVISION_ARGUMENTS"))?;
-    finish_member(
-        parsed.network.as_deref(),
-        parsed.public.as_deref(),
-        address,
-        parsed.out,
-        parsed.relay,
-        !parsed.no_data,
-        valid,
-        refresh,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finish_member(
-    network: Option<&str>,
-    public: Option<&str>,
-    address: Option<IpAddr>,
+    /// 邀请有效期为 1 到 3600 秒
+    #[arg(long, default_value = "3600")]
+    valid_seconds: String,
+    /// 新的成员包目录，默认按节点 ID 命名
+    #[arg(long, value_name = "DIR")]
     out: Option<PathBuf>,
-    relay: bool,
-    data: bool,
-    valid: Option<u64>,
-    refresh: bool,
-) -> Result<PathBuf> {
-    let valid = valid.unwrap_or(3600);
-    if !(1..=3600).contains(&valid) {
-        return Err(Error::Invalid("BAD_PROVISION_ARGUMENTS"));
-    }
-    let text = public.ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?;
-    if text.len() != 64 || !text.is_ascii() {
-        return Err(Error::Invalid("BAD_PUBLIC_KEY"));
-    }
-    let mut subject = [0; 32];
-    for (i, byte) in subject.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
-            .map_err(|_| Error::Invalid("BAD_PUBLIC_KEY"))?;
-    }
-    if subject == [0; 32] {
-        return Err(Error::Invalid("BAD_PUBLIC_KEY"));
-    }
-    let network = network.ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?;
-    let out = if refresh {
-        out.ok_or(Error::Invalid("BAD_PROVISION_ARGUMENTS"))?
-    } else {
-        out.unwrap_or_else(|| {
-            PathBuf::from(format!(
-                "member-{}",
-                node_id(&subject)
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            ))
-        })
-    };
-    if refresh {
-        bee_provision::refresh_member(Path::new(network), subject, &out)?;
-    } else {
+}
+
+impl Add {
+    fn issue(self) -> Result<MemberPackage> {
+        let address = self
+            .address
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| Error::Invalid("NETWORK_BAD_ADDRESS"))?;
+        let valid_seconds = self
+            .valid_seconds
+            .parse()
+            .map_err(|_| Error::Invalid("BAD_PROVISION_ARGUMENTS"))?;
+        let public = self.member.subject()?;
+        let out = self
+            .out
+            .unwrap_or_else(|| PathBuf::from(format!("member-{}", hex(&node_id(&public)))));
         bee_provision::add_member(&bee_provision::MemberAdd {
-            network: Path::new(network),
-            public: subject,
+            network: &self.member.network,
+            public,
             address,
-            relay,
-            data,
-            valid_seconds: valid,
+            relay: self.relay,
+            data: !self.no_data,
+            valid_seconds,
             out: &out,
-        })?;
+        })
     }
-    Ok(out)
+}
+
+pub(super) fn run(command: Command) -> ExitCode {
+    let (code, json, result) = match command {
+        Command::Add(args) => ("NETWORK_MEMBER_ADD_FAILED", args.member.json, args.issue()),
+        Command::Refresh { member, out } => (
+            "NETWORK_MEMBER_REFRESH_FAILED",
+            member.json,
+            member
+                .subject()
+                .and_then(|public| bee_provision::refresh_member(&member.network, public, &out)),
+        ),
+    };
+    let package = match result {
+        Ok(package) => package,
+        Err(error) => {
+            eprintln!("{code}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if json {
+        super::delivered(crate::cli::output::write(
+            &serde_json::json!({
+                "directory":package.directory,"node":hex(&package.node_id),"address":package.address,"revision":package.revision
+            }),
+            true,
+        ))
+    } else {
+        super::delivered(writeln!(
+            std::io::stdout().lock(),
+            "成员包  {}",
+            package.directory.display()
+        ))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    fn add_arguments(args: &[String]) -> std::result::Result<(), String> {
+        let fixed = ["add", "--network", "/network", "--public", "invalid"];
+        let parsed = Add::try_parse_from(fixed.into_iter().chain(args.iter().map(String::as_str)))
+            .map_err(|error| error.to_string())?;
+        parsed
+            .issue()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
 
     #[test]
     fn argument_errors_precede_invalid_address() {
@@ -153,15 +141,12 @@ mod tests {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         assert!(
-            add_arguments(&args, false)
+            add_arguments(&args)
                 .unwrap_err()
                 .contains("unexpected argument '--unknown'")
         );
         let args = ["--address", "invalid"].map(str::to_owned);
-        assert_eq!(
-            add_arguments(&args, false).unwrap_err(),
-            "NETWORK_BAD_ADDRESS"
-        );
+        assert_eq!(add_arguments(&args).unwrap_err(), "NETWORK_BAD_ADDRESS");
     }
 
     #[test]
@@ -171,7 +156,7 @@ mod tests {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         assert_eq!(
-            add_arguments(&args, false).unwrap_err().to_string(),
+            add_arguments(&args).unwrap_err().to_string(),
             "NETWORK_BAD_ADDRESS"
         );
     }
