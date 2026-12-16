@@ -133,7 +133,7 @@ pub fn join_android_package(
     management["realm"] = toml_edit::value(verified.realm.to_string());
     config["management"] = toml_edit::Item::Table(management);
     let config = config.to_string();
-    bee_node::validate_android_config(config.as_bytes())?;
+    bee_local_config::android::parse(config.as_bytes())?;
     let mut tunnel = format!("address={address}/{prefix}\nroute={pool}/{prefix}\n");
     for dns in &options.dns {
         tunnel.push_str(&format!("dns={dns}\n"));

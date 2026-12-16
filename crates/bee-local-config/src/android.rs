@@ -4,7 +4,7 @@
 //! 交接之后，Android 上这些字段都不存在。复用会要求把不存在的概念也解析一遍，等于伪造。
 //!
 //! 纯解析与判定不依赖平台，因此在宿主测试轮次也会编译并执行；真正建节点与线程的部分留在
-//! [`super`]，只在 Android 目标上存在。
+//! `bee-node`，只在 Android 目标上存在。
 
 use bee_core::RpcFailure;
 use bee_core::{Error, Result};
@@ -25,16 +25,16 @@ use std::{net::SocketAddr, path::PathBuf};
     target_os = "android",
     all(target_os = "linux", any(test, feature = "test-harness"))
 ))]
-pub(super) const MAX_CONFIG_BYTES: usize = 64 * 1024;
+pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 /// 静态邻居上限，与监听地址上限同源。
-pub(super) const MAX_NEIGHBORS: usize = crate::MAX_BIND_ADDRESSES;
+pub const MAX_NEIGHBORS: usize = bee_core::transport::MAX_BIND_ADDRESSES;
 /// 每个邻居的候选端点上限。
-pub(super) const MAX_ENDPOINTS: usize = crate::MAX_NEIGHBOR_ENDPOINTS;
+pub const MAX_ENDPOINTS: usize = bee_core::transport::MAX_NEIGHBOR_ENDPOINTS;
 
 /// 一次性配置：只有建出静态成员所需的字段。
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Config {
+pub struct Config {
     /// 本机私钥文件，权限必须只对本 UID 开放。
     pub identity_file: PathBuf,
     /// 本机票据（163 字节）。
@@ -60,7 +60,7 @@ pub(super) struct Config {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Management {
+pub struct Management {
     pub snapshot_file: PathBuf,
     pub root: String,
     pub epoch: u64,
@@ -69,14 +69,14 @@ pub(super) struct Management {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Bootstrap {
+pub struct Bootstrap {
     pub ticket_file: PathBuf,
     pub endpoints: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Route {
+pub struct Route {
     /// 目的成员的 NodeID，32 字节小写十六进制。
     pub node: String,
     /// 下一跳成员的 NodeID，必须同时是一个已配置的邻居。
@@ -84,7 +84,7 @@ pub(super) struct Route {
 }
 
 /// Parse and validate all configuration constraints that do not require device files.
-pub(super) fn parse(bytes: &[u8]) -> Result<Config> {
+pub fn parse(bytes: &[u8]) -> Result<Config> {
     let config: Config =
         crate::toml_config::deserialize(bytes).map_err(|_| Error::Invalid("BAD_ANDROID_CONFIG"))?;
     addresses(&config.bind)?;
@@ -117,7 +117,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Config> {
     target_os = "android",
     all(target_os = "linux", any(test, feature = "test-harness"))
 ))]
-pub(super) fn load(path: &Path) -> Result<Config> {
+pub fn load(path: &Path) -> Result<Config> {
     let bytes = protected(path, MAX_CONFIG_BYTES)?;
     parse(&bytes)
 }
@@ -127,7 +127,7 @@ pub(super) fn load(path: &Path) -> Result<Config> {
     target_os = "android",
     all(target_os = "linux", any(test, feature = "test-harness"))
 ))]
-pub(super) fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
+pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -151,7 +151,7 @@ pub(super) fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn hex32(text: &str) -> Result<[u8; 32]> {
+pub fn hex32(text: &str) -> Result<[u8; 32]> {
     if text.len() != 64 || !text.is_ascii() {
         return Err(Error::Invalid("BAD_NODE_ID"));
     }
@@ -163,7 +163,7 @@ pub(super) fn hex32(text: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-pub(super) fn realm(text: &str) -> Result<bee_core::management::RealmId> {
+pub fn realm(text: &str) -> Result<bee_core::management::RealmId> {
     text.parse().map_err(|_| Error::Invalid("BAD_REALM_ID"))
 }
 
@@ -171,12 +171,12 @@ pub(super) fn realm(text: &str) -> Result<bee_core::management::RealmId> {
     target_os = "android",
     all(target_os = "linux", any(test, feature = "test-harness"))
 ))]
-pub(super) fn read_ticket(path: &Path) -> Result<bee_core::membership::Ticket> {
+pub fn read_ticket(path: &Path) -> Result<bee_core::membership::Ticket> {
     bee_core::membership::Ticket::decode(&protected(path, bee_core::membership::TICKET_LEN)?)
 }
 
 /// 解析监听项。Android 不做接口枚举，因此只接受字面单播地址；端口 0 由内核选择，是合法的。
-pub(super) fn addresses(fields: &[String]) -> Result<Vec<SocketAddr>> {
+pub fn addresses(fields: &[String]) -> Result<Vec<SocketAddr>> {
     if fields.is_empty() || fields.len() > 4 {
         return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
     }
@@ -194,7 +194,7 @@ pub(super) fn addresses(fields: &[String]) -> Result<Vec<SocketAddr>> {
 }
 
 /// 解析一个邻居的候选端点：每个都必须是单播目标（非通配、非零端口）。
-pub(super) fn endpoints(fields: &[String]) -> Result<Vec<SocketAddr>> {
+pub fn endpoints(fields: &[String]) -> Result<Vec<SocketAddr>> {
     if fields.is_empty() || fields.len() > MAX_ENDPOINTS {
         return Err(Error::Invalid("BAD_BOOTSTRAP_ENDPOINT"));
     }

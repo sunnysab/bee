@@ -3,8 +3,8 @@
 //! 该快照不会在线同步，也不能防止首次导入旧快照；治理变更须重新导入刷新的成员包。
 //! TUN 成员数据支持静态直连及单中继路径；目标与中继均需配置成员票据和端点。
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-mod config;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use bee_local_config::android as config;
 #[cfg(any(
     target_os = "android",
     all(target_os = "linux", any(test, feature = "test-harness"))
@@ -18,18 +18,6 @@ mod view;
 pub use view::test_snapshot_access;
 
 /// Validate the configuration syntax and platform-independent Android runtime constraints.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn validate_android_config(bytes: &[u8]) -> bee_core::Result<()> {
-    config::parse(bytes).map(|_| ())
-}
-
-/// Exercise the same configuration parser and checks used by the Android runtime.
-#[cfg(feature = "test-harness")]
-#[doc(hidden)]
-pub fn test_android_config(bytes: &[u8]) -> bee_core::Result<()> {
-    config::parse(bytes).map(|_| ())
-}
-
 /// Run the Android configuration, identity, ticket, governance and node setup path on a host.
 #[cfg(all(target_os = "linux", feature = "test-harness"))]
 #[doc(hidden)]

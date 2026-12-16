@@ -2,6 +2,8 @@
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod identity;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod android;
 #[cfg(windows)]
 #[path = "identity/windows.rs"]
 pub mod identity;

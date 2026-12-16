@@ -149,7 +149,7 @@ fn verified_package_produces_android_config_and_tunnel() {
         bee_provision::join_android_package(&fixture.package, &fixture.device, &options).unwrap();
     assert_eq!(joined.node_config_path.file_name().unwrap(), "node.toml");
     let config = fs::read(&joined.node_config_path).unwrap();
-    bee_node::test_android_config(&config).unwrap();
+    bee_local_config::android::parse(&config).unwrap();
     bee_node::test_android_startup(&joined.node_config_path).unwrap();
     bee_node::test_android_startup(&joined.node_config_path).unwrap();
     let journal = fixture.device.join("state/android.sequence");
@@ -234,7 +234,7 @@ fn android_config_keeps_caller_supplied_network_settings() {
     let joined =
         bee_provision::join_android_package(&fixture.package, &fixture.device, &options).unwrap();
     let config = fs::read(&joined.node_config_path).unwrap();
-    bee_node::test_android_config(&config).unwrap();
+    bee_local_config::android::parse(&config).unwrap();
     let doc: toml_edit::DocumentMut = std::str::from_utf8(&config).unwrap().parse().unwrap();
     assert_eq!(
         doc["bootstraps"][0]["endpoints"][0].as_str(),
@@ -322,11 +322,11 @@ fn runtime_config_validation_rejects_invalid_bind_and_route() {
     let joined =
         bee_provision::join_android_package(&fixture.package, &fixture.device, &options).unwrap();
     let text = fs::read_to_string(joined.node_config_path).unwrap();
-    assert!(bee_node::test_android_config(text.as_bytes()).is_ok());
+    assert!(bee_local_config::android::parse(text.as_bytes()).is_ok());
     let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
     doc["bind"] = toml_edit::value(toml_edit::Array::new());
     assert!(matches!(
-        bee_node::test_android_config(doc.to_string().as_bytes()),
+        bee_local_config::android::parse(doc.to_string().as_bytes()),
         Err(bee_core::Error::Invalid("BAD_BIND_ADDRESSES"))
     ));
     let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
@@ -337,7 +337,7 @@ fn runtime_config_validation_rejects_invalid_bind_and_route() {
     routes.push(route);
     doc["routes"] = toml_edit::Item::ArrayOfTables(routes);
     assert!(matches!(
-        bee_node::test_android_config(doc.to_string().as_bytes()),
+        bee_local_config::android::parse(doc.to_string().as_bytes()),
         Err(bee_core::Error::Invalid("BAD_ANDROID_ROUTE"))
     ));
 }
