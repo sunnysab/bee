@@ -363,13 +363,8 @@ fn add(
         }
         (snapshot, doc.to_string().into_bytes())
     };
-    let template = format!(
-        "identity_file = \"/var/lib/bee/identity\"\nticket_file = \"/var/lib/bee/member.tckt\"\nroots = [\"{}\"]\nstate_dir = \"/var/lib/bee/state\"\nbind = [\"eth0:51820\"] # Replace with this device's interface and port.\ncontrol_socket = \"/run/bee/home/member.sock\"\ninitialize = true\nbootstraps = [] # Add peer tickets and endpoints for multiple members.\n\n[management]\nstate_file = \"/var/lib/bee/state/management.state\"\nroot = \"{}\"\nepoch = {}\nrealm = \"{}\"\ninitialize = false\n",
-        hex(&authority.public()),
-        hex(&authority.public()),
-        config.epoch,
-        hex(&realm)
-    );
+    // 包只声明需要核对的治理根，监听和本地路径由设备生成。
+    let template = format!("[management]\nroot = \"{}\"\n", hex(&authority.public()));
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

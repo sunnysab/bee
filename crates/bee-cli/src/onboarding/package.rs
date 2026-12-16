@@ -38,16 +38,14 @@ pub(super) fn join_arguments(args: &[String]) -> Result<Value> {
             _ => return Err(Error::Invalid("BAD_ONBOARDING_ARGUMENTS")),
         };
     }
-    let joined = bee_provision::join_package_with_settings(
-        Path::new(package),
-        Path::new(directory),
-        output,
-        bee_provision::JoinSettings {
-            binds: &binds,
-            bootstraps: &bootstraps,
-            local_socket,
-        },
-    )?;
+    let joined = bee_provision::join(bee_provision::JoinOptions {
+        package: Path::new(package),
+        directory: Path::new(directory),
+        config_output: output,
+        binds: &binds,
+        bootstraps: &bootstraps,
+        local_socket,
+    })?;
     Ok(
         json!({"event":"joined", "node":super::hex(&joined.node_id), "network":super::hex(&joined.network_id), "member_config":super::path_text(&joined.config_path), "ticket_file":super::path_text(&joined.ticket_path)}),
     )

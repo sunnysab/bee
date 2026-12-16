@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use bee_provision::{MemberAdd, add_member, create_network, join_package, refresh_member};
+use bee_provision::{JoinOptions, MemberAdd, add_member, create_network, join, refresh_member};
 use std::{fs, net::IpAddr, os::unix::fs::PermissionsExt};
 
 #[test]
@@ -35,7 +35,7 @@ fn member_package_exposes_address_and_refresh_revision() {
     let refreshed = refresh_member(&network, identity.public(), &root.join("refresh")).unwrap();
     assert_eq!(refreshed.revision, issued.revision + 2);
     assert_eq!(refreshed.address, issued.address);
-    let joined = join_package(&output, &device, None).unwrap();
+    let joined = join(JoinOptions::new(&output, &device)).unwrap();
     assert_eq!(joined.address, Some(issued.address));
     assert_eq!(joined.node_id, identity.id());
     assert_eq!(joined.config_path, device.join("member.toml"));

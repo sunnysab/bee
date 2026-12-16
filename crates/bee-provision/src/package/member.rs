@@ -1,0 +1,154 @@
+use super::verify::{self, VerifiedPackage};
+use crate::device::{MAX_MEMBER_CONFIG, checked_directory};
+use bee_core::{Error, Result};
+use bee_node::management_rpc::hex;
+use std::path::{Path, PathBuf};
+use toml_edit::value;
+
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod platform;
+
+const MAX_BOOTSTRAPS: usize = 4;
+const MAX_ENDPOINTS: usize = 4;
+
+fn text(path: &Path) -> Result<&str> {
+    path.to_str().ok_or(Error::Invalid("BAD_ONBOARDING_PATH"))
+}
+
+/// 已安装的成员配置和票据。入网操作不会启动节点。
+pub struct MemberInstallation {
+    pub node_id: bee_core::NodeId,
+    pub network_id: bee_core::NetworkId,
+    pub address: Option<std::net::IpAddr>,
+    pub config_path: PathBuf,
+    pub ticket_path: PathBuf,
+}
+
+/// 成员设备上的监听地址、引导对端和控制套接字位置。
+pub struct JoinOptions<'a> {
+    pub package: &'a Path,
+    pub directory: &'a Path,
+    pub config_output: Option<&'a Path>,
+    /// 按声明顺序配置本地监听。空列表使用设备平台的默认设置。
+    pub binds: &'a [&'a str],
+    /// 同一票据路径的多个候选合并为一个引导节点。
+    pub bootstraps: &'a [(&'a Path, std::net::SocketAddr)],
+    /// Linux 可将控制套接字放到成员目录。Windows 固定使用命名管道。
+    pub local_socket: bool,
+}
+
+impl<'a> JoinOptions<'a> {
+    pub fn new(package: &'a Path, directory: &'a Path) -> Self {
+        Self {
+            package,
+            directory,
+            config_output: None,
+            binds: &[],
+            bootstraps: &[],
+            local_socket: false,
+        }
+    }
+
+    fn apply(&self, doc: &mut toml_edit::DocumentMut, ticket_path: &Path) -> Result<()> {
+        let binds = platform::listeners(self.binds)?;
+        let mut addresses = toml_edit::Array::new();
+        for bind in &binds {
+            addresses.push(bind.as_str());
+        }
+        doc["bind"] = value(addresses);
+        // 引导票据可以稍后部署，按路径合并候选，启动时再验证票据身份。
+        let mut groups: Vec<(&Path, toml_edit::Array)> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for &(ticket, endpoint) in self.bootstraps {
+            if !ticket.is_absolute() || ticket.to_str().is_none() {
+                return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
+            }
+            if ticket == ticket_path {
+                return Err(Error::Invalid("SELF_BOOTSTRAP_TICKET"));
+            }
+            if !bee_core::transport::is_unicast_target(endpoint) || !seen.insert(endpoint) {
+                return Err(Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"));
+            }
+            if binds.contains(&endpoint.to_string()) {
+                return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
+            }
+            let endpoints = match groups.iter_mut().find(|(path, _)| *path == ticket) {
+                Some((_, endpoints)) => endpoints,
+                None => {
+                    if groups.len() == MAX_BOOTSTRAPS {
+                        return Err(Error::Invalid("JOIN_BOOTSTRAP_LIMIT"));
+                    }
+                    &mut groups.push_mut((ticket, toml_edit::Array::new())).1
+                }
+            };
+            if endpoints.len() == MAX_ENDPOINTS {
+                return Err(Error::Invalid("JOIN_BOOTSTRAP_LIMIT"));
+            }
+            endpoints.push(endpoint.to_string());
+        }
+        let mut peers = toml_edit::Array::new();
+        for (ticket, endpoints) in groups {
+            let mut peer = toml_edit::InlineTable::new();
+            peer.insert("ticket_file", text(ticket)?.into());
+            peer.insert("endpoints", endpoints.into());
+            peers.push(peer);
+        }
+        doc["bootstraps"] = value(peers);
+        Ok(())
+    }
+}
+
+/// 按已有设备身份校验成员包，先准备状态和票据，最后发布设备配置。
+pub fn join(options: JoinOptions<'_>) -> Result<MemberInstallation> {
+    let directory = checked_directory(options.directory)?;
+    let identity_path = directory.join("identity");
+    let device = verify::load_identity(&identity_path)?;
+    if !options.package.is_absolute() {
+        return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
+    }
+    let config_path = options
+        .config_output
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| directory.join("member.toml"));
+    let state_path = directory.join("state");
+    let ticket_path = directory.join(platform::TICKET);
+    let verified = verify::verify_with_identity(options.package, &device)?;
+    let mut doc = toml_edit::DocumentMut::new();
+    doc["identity_file"] = value(text(&identity_path)?);
+    let mut roots = toml_edit::Array::new();
+    roots.push(hex(&verified.root));
+    doc["roots"] = value(roots);
+    doc["ticket_file"] = value(text(&ticket_path)?);
+    doc["state_dir"] = value(text(&state_path)?);
+    doc["control_socket"] = value(platform::control_socket(
+        &options,
+        &directory,
+        verified.node,
+    )?);
+    doc["initialize"] = value(platform::INITIALIZE);
+    options.apply(&mut doc, &ticket_path)?;
+    doc["management"] = toml_edit::Item::Table(toml_edit::Table::new());
+    doc["management"]["state_file"] = value(text(&state_path.join("management.state"))?);
+    doc["management"]["root"] = value(hex(&verified.root));
+    doc["management"]["epoch"] =
+        value(i64::try_from(verified.epoch).map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?);
+    doc["management"]["realm"] = value(hex(&verified.realm));
+    doc["management"]["initialize"] = value(false);
+    let config = doc.to_string();
+    if config.len() > MAX_MEMBER_CONFIG {
+        return Err(Error::Invalid("JOIN_CONFIG_INVALID"));
+    }
+    let installed = MemberInstallation {
+        node_id: device.id(),
+        network_id: verified.network,
+        address: verified.address,
+        config_path,
+        ticket_path,
+    };
+    platform::publish(&installed, &directory, &device, verified, config.as_bytes())?;
+    Ok(installed)
+}

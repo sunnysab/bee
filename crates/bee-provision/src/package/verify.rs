@@ -9,8 +9,7 @@ use bee_core::{
 use bee_node::{identity, network_config::NetworkConfig};
 use std::{io::ErrorKind, net::IpAddr, path::Path};
 
-/// Authenticated information extracted from an offline member package.
-/// A static address is optional because Linux also accepts members without one.
+/// 已校验的网络与成员材料。成员可以没有静态地址。
 pub struct VerifiedPackage {
     pub network: NetworkId,
     pub subject: [u8; 32],
@@ -24,12 +23,9 @@ pub struct VerifiedPackage {
     pub snapshot: Vec<u8>,
     #[cfg(any(target_os = "linux", target_os = "android", windows))]
     pub(crate) certificate: Ticket,
-    #[cfg(any(target_os = "linux", windows))]
-    pub(crate) template: toml_edit::DocumentMut,
 }
 
-/// Verify a package against the identity already present in the destination directory.
-/// This function only reads files and does not publish any state.
+/// 按设备目录中已有的身份验包，不写入本地状态。
 pub fn verify_package(package: &Path, directory: &Path) -> Result<VerifiedPackage> {
     let directory = checked_directory(directory)?;
     let device = load_identity(&directory.join("identity"))?;
@@ -147,7 +143,5 @@ pub(crate) fn verify_with_identity(
         snapshot,
         #[cfg(any(target_os = "linux", target_os = "android", windows))]
         certificate: cert,
-        #[cfg(any(target_os = "linux", windows))]
-        template: doc,
     })
 }

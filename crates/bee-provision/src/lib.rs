@@ -23,22 +23,4 @@ pub use network::member::{MemberAdd, MemberPackage, add_member, refresh_member};
 #[cfg(target_os = "linux")]
 pub use network::{CreateError, NetworkCreated, create_network};
 #[cfg(any(target_os = "linux", windows))]
-pub use package::JoinedMember;
-
-#[cfg(target_os = "linux")]
-pub use package::{JoinSettings, join_package_with_settings};
-
-/// Redeems an offline member package for an existing device identity.
-#[cfg(any(target_os = "linux", windows))]
-pub fn join_package(
-    package: &std::path::Path,
-    directory: &std::path::Path,
-    config_output: Option<&std::path::Path>,
-) -> bee_core::Result<JoinedMember> {
-    #[cfg(target_os = "linux")]
-    {
-        join_package_with_settings(package, directory, config_output, JoinSettings::default())
-    }
-    #[cfg(windows)]
-    package::join(package, directory, config_output)
-}
+pub use package::{JoinOptions, MemberInstallation, join};

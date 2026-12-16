@@ -209,8 +209,8 @@ pub fn apiary_network_member_refresh(
 pub fn apiary_member_join(package: PathBuf, directory: PathBuf) -> Result<JoinedMember, String> {
     tree(&package)?;
     tree(&directory)?;
-    let result =
-        bee_provision::join_package(&package, &directory, None).map_err(|e| e.to_string())?;
+    let result = bee_provision::join(bee_provision::JoinOptions::new(&package, &directory))
+        .map_err(|e| e.to_string())?;
     Ok(JoinedMember {
         node_id: hex(&result.node_id),
         network_id: hex(&result.network_id),

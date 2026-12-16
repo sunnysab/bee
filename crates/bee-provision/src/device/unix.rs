@@ -3,14 +3,18 @@ use bee_core::{
     membership::{TICKET_LEN, Ticket},
 };
 use std::{
-    fs::{self, OpenOptions},
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    ffi::CString,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 #[cfg(target_os = "linux")]
-use std::{io::ErrorKind, net::SocketAddr, os::unix::ffi::OsStrExt};
+use std::{io::ErrorKind, net::SocketAddr};
 /// 由 `packaging/systemd/bee.service` 的 `RuntimeDirectory=bee/home` 提供的固定路径。
 #[cfg(target_os = "linux")]
 pub const CONTROL_SOCKET: &str = "/run/bee/home/member.sock";
@@ -220,4 +224,36 @@ pub fn checked_config_output(path: &Path) -> Result<()> {
         Ok(metadata) if metadata.file_type().is_file() => Ok(()),
         _ => Err(Error::Invalid("UNSAFE_CONFIG_OUTPUT_FILE")),
     }
+}
+
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().ok_or(Error::Invalid("BAD_ONBOARDING_PATH"))?;
+    let temporary = parent.join(format!(
+        ".bee-join-file-{}",
+        hex(&bee_core::random::<16>()?)
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let from = CString::new(temporary.as_os_str().as_bytes())
+            .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
+        let to = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
+        bee_node::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
+        if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
+            let _ = fs::remove_file(path);
+            return Err(error.into());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }

@@ -29,6 +29,8 @@ bee identity show /absolute/device/identity
 
 管理员从设备取得公钥后，执行 `bee network member add --network /absolute/admin/network --public HEX --out /absolute/member-package`。可选 `--address IP`、`--relay`、`--no-data` 与 `--valid-seconds N`（1–3600，默认 3600）。命令推进签名治理快照并保留地址；未指定地址时按成员池 ID 和池内地址顺序选第一个可用地址。包目录为 0700，包含 0600 的 `invite.tckt`、`member.tckt`、`governance.snap`、`network.toml` 和 `member.toml.template`，不含 Authority 私钥。管理员离线后设备仍可兑换。设备目录必须已有受保护的 `identity`，使用 `bee member join --package /absolute/member-package /absolute/device`；配置默认写到该目录的 `member.toml`，也可用 `--config-output` 指定绝对路径。可在兑换时直接指定[监听地址和引导节点](#linux-双栈与多个引导节点)。
 
+成员包中的 `member.toml.template` 只提供待核对的治理根。本机根据已验证材料和设备选项生成运行配置。Linux 省略 `--bind` 时在启动时自动选择可用网卡。若只希望监听某个接口或回环地址，请显式指定 `--bind`。Windows 默认使用本地回环临时端口。
+
 添加成员时，命令还会签发该成员与每个已有成员之间的双向允许 ACL；已有的显式拒绝规则仍优先。此默认策略允许成员彼此访问，请按网络需要调整 ACL。旧网络中已存在的成员对不会自动补齐规则，须显式为它们创建规则；刷新成员包只更新凭据和快照，不修改 ACL。
 
 按顺序添加多个成员后，先加入的成员需要使用 `bee network member refresh --network /absolute/admin/network --public HEX --out /absolute/new-package` 获取含后加入成员的最新快照，再使用新包入网。输出目录必须不存在，已存在会报 `File exists`。完整双成员流程见[快速开始](two-member-quickstart.md)。

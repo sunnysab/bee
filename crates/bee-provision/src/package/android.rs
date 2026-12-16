@@ -1,5 +1,5 @@
-use super::{verify::verify_package, write_new};
-use crate::device::{checked_directory, hex, path_text};
+use super::verify::verify_package;
+use crate::device::{checked_directory, hex, path_text, write_new};
 use bee_core::{Error, NodeId, Result};
 use bee_node::network_config::Cidr;
 use std::{
