@@ -23,6 +23,7 @@ pub(crate) mod output;
 mod persistence;
 pub mod proxy;
 mod registry;
+mod run;
 pub mod runtime;
 mod store;
 pub mod tcp;

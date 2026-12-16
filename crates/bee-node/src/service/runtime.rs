@@ -58,11 +58,14 @@ pub(super) fn emit(value: Value) -> Result<()> {
     super::output::emit(value)
 }
 
+tokio::task_local! {
+    static TRACE_STARTUP: bool;
+}
+
 pub(crate) fn startup_stage(stage: &'static str) {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("BEE_MEMBER_STARTUP_TRACE").is_some_and(|value| value == "1")
-    });
-    if *ENABLED && let Ok(at) = SystemTime::now().duration_since(UNIX_EPOCH) {
+    if TRACE_STARTUP.try_with(|enabled| *enabled).unwrap_or(false)
+        && let Ok(at) = SystemTime::now().duration_since(UNIX_EPOCH)
+    {
         // 在调用点取样，便于与同一主机的内核路由、ICMP 时间戳对照。
         super::output::emit_best_effort(
             json!({"event":"member_startup","stage":stage,"unix_us":at.as_micros()}),
@@ -978,19 +981,18 @@ fn scheduler_status(node: &Node, now: u64, paths: &[crate::ReadyTransport]) -> V
     })
 }
 
-/// Linux 成员默认接入宿主 TUN，也可只运行用户态成员。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Mode {
-    #[default]
-    Host,
-    Userspace,
-}
+pub use super::run::{Mode, RunOptions};
 
 /// 在当前 network namespace 前台运行成员，直到收到控制停止或信号。
-pub fn run(config_path: &Path, permit_path: Option<&Path>, mode: Mode) -> Result<()> {
+pub fn run(options: RunOptions<'_>) -> Result<()> {
     crate::runtime::handle().block_on(async {
         let signals = Signals::new()?;
-        let result = serve(config_path, permit_path, signals, mode).await;
+        let result = TRACE_STARTUP
+            .scope(
+                options.trace_startup,
+                serve(options.config, options.policy, signals, options.mode),
+            )
+            .await;
         let _ = super::output::flush().await;
         result
     })
@@ -2329,6 +2331,15 @@ mod tests {
     use bee_core::membership::{TICKET_LEN, TicketClaims};
     use std::path::PathBuf;
 
+    fn run_userspace(config: &Path, policy: Option<&Path>) -> Result<()> {
+        run(RunOptions {
+            config,
+            policy,
+            mode: Mode::Userspace,
+            trace_startup: false,
+        })
+    }
+
     #[test]
     fn host_tun_mtu_respects_inner_family_and_unknown_capacity() {
         assert_eq!(host_tun_mtu(Some(1208), false), 1208);
@@ -2904,7 +2915,7 @@ mod tests {
         mapping["import_prefixes"] = mapping["export_prefixes"].clone();
         config["peering"] = json!([mapping]);
         let path = write_member_peering_fixture(&dir, &config);
-        let error = run(&path, None, Mode::Userspace).unwrap_err().to_string();
+        let error = run_userspace(&path, None).unwrap_err().to_string();
         assert!(
             error.contains("PEERING_PREFIX_INVALID_OR_OVERLAPPING"),
             "{error}"
@@ -2912,14 +2923,14 @@ mod tests {
         config["peering"] = json!([valid]);
         config["guest_bind"] = json!("127.0.0.1:0");
         let path = write_member_peering_fixture(&dir, &config);
-        let error = run(&path, None, Mode::Userspace).unwrap_err().to_string();
+        let error = run_userspace(&path, None).unwrap_err().to_string();
         assert!(error.contains("GUEST_HOST_REQUIRES_HOST_MODE"), "{error}");
         config.as_object_mut().unwrap().remove("guest_bind");
         config["routing"] = json!({"publish":[{
             "prefix":"192.0.2.0/24", "group":"lan", "mode":"exclusive", "masquerade":true,
         }]});
         let path = write_member_peering_fixture(&dir, &config);
-        let error = run(&path, None, Mode::Userspace).unwrap_err().to_string();
+        let error = run_userspace(&path, None).unwrap_err().to_string();
         assert!(error.contains("GATEWAY_REQUIRES_HOST_MODE"), "{error}");
         assert!(!dir.0.join("member.sequence").exists());
         assert!(!dir.0.join("control.sock").exists());
@@ -2971,10 +2982,9 @@ mod tests {
         );
         // A declared permit path always produces one verified permit or an error, so a missing
         // file is a refusal and never a silent fall back to the direct policy.
-        let error = run(
+        let error = run_userspace(
             &dir.0.join("member.toml"),
             Some(&dir.0.join("missing.permit")),
-            Mode::Userspace,
         )
         .expect_err("native entry without a usable permit must fail");
         assert!(
@@ -3044,7 +3054,7 @@ mod tests {
 
         // 一、空目录：缺成员序号日志，先于授权 floor 与 Service 检查拒绝。
         assert!(matches!(
-            run(&path, None, Mode::Userspace),
+            run_userspace(&path, None),
             Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
         ));
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
@@ -3056,7 +3066,7 @@ mod tests {
         );
         let pristine = std::fs::read(&sequence).unwrap();
         assert!(matches!(
-            run(&path, None, Mode::Userspace),
+            run_userspace(&path, None),
             Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
         ));
         assert!(!authorization.exists());
@@ -3098,7 +3108,7 @@ mod tests {
         };
         assert!(!service.exists());
         assert!(matches!(
-            run(&path, None, Mode::Userspace),
+            run_userspace(&path, None),
             Err(Error::Invalid("SERVICE_STATE_REQUIRED"))
         ));
         assert_member_state_unchanged("缺 service 目录");
@@ -3113,7 +3123,7 @@ mod tests {
                 }
             }
             assert!(matches!(
-                run(&path, None, Mode::Userspace),
+                run_userspace(&path, None),
                 Err(Error::Invalid("SERVICE_STATE_REQUIRED"))
             ));
             assert_member_state_unchanged(&format!("缺 {present}"));
@@ -3128,12 +3138,12 @@ mod tests {
         // An empty carrier declaration is well formed, so the next refusal is the missing member
         // configuration itself rather than a carrier error.
         write_protected(&path, b"[tcp]\nlisten = []\ndial = []\n");
-        assert!(run(&path, None, Mode::Userspace).is_err());
+        assert!(run_userspace(&path, None).is_err());
         assert!(!dir.0.join("member.sequence").exists());
         assert!(!dir.0.join("service").exists());
         // A wildcard listener is refused on its own shape, before any member state exists.
         write_protected(&path, b"[tcp]\nlisten = [\"0.0.0.0:49001\"]\ndial = []\n");
-        assert!(run(&path, None, Mode::Userspace).is_err());
+        assert!(run_userspace(&path, None).is_err());
         assert!(!dir.0.join("member.sequence").exists());
     }
     #[test]
@@ -3151,7 +3161,7 @@ mod tests {
             ),
         ] {
             write_protected(&path, bytes);
-            let error = run(&path, None, Mode::Userspace).unwrap_err().to_string();
+            let error = run_userspace(&path, None).unwrap_err().to_string();
             assert!(error.ends_with(field), "{error}");
             assert!(!error.contains("private value"));
             assert!(!dir.0.join("member.sequence").exists());
@@ -3179,7 +3189,7 @@ mod tests {
                 "[connectivity.dht]\nmode = 'lookup'\nseed_ids = ['{seed_id}']\nsecret_file = '/tmp/discovery'\nseeds_file = '/tmp/seeds'\nbootstrap = []\n{invalid}\n"
             );
             write_protected(&path, config.as_bytes());
-            let error = run(&path, None, Mode::Userspace).unwrap_err().to_string();
+            let error = run_userspace(&path, None).unwrap_err().to_string();
             assert!(error.ends_with(expected), "{error}");
             assert!(!error.contains("private value"), "{error}");
             assert!(!dir.0.join("member.sequence").exists());
@@ -3324,18 +3334,14 @@ mod tests {
                 &config_path,
                 toml_edit::ser::to_string(&invalid).unwrap().as_bytes(),
             );
-            let error = run(&config_path, None, Mode::Userspace)
-                .unwrap_err()
-                .to_string();
+            let error = run_userspace(&config_path, None).unwrap_err().to_string();
             assert!(error.ends_with(field), "{key}: {error}");
             assert!(!error.contains("private invalid"));
             assert!(!control_socket.exists());
             assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
             // 用同名文件区分「从未尝试绑定」和「绑定后清理」。
             write_protected(&control_socket, b"do not replace");
-            let error = run(&config_path, None, Mode::Userspace)
-                .unwrap_err()
-                .to_string();
+            let error = run_userspace(&config_path, None).unwrap_err().to_string();
             assert!(error.ends_with(field), "{key}: {error}");
             assert_eq!(std::fs::read(&control_socket).unwrap(), b"do not replace");
             assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
@@ -3349,9 +3355,7 @@ mod tests {
             &config_path,
             toml_edit::ser::to_string(&invalid).unwrap().as_bytes(),
         );
-        let error = run(&config_path, None, Mode::Userspace)
-            .unwrap_err()
-            .to_string();
+        let error = run_userspace(&config_path, None).unwrap_err().to_string();
         // A wildcard is not a unicast bind, even without a loopback restriction.
         assert!(error.ends_with("BAD_BIND_ADDRESSES: $.bind[0]"), "{error}");
         assert!(!control_socket.exists());
@@ -3366,9 +3370,7 @@ mod tests {
                 &config_path,
                 toml_edit::ser::to_string(&invalid).unwrap().as_bytes(),
             );
-            let error = run(&config_path, None, Mode::Userspace)
-                .unwrap_err()
-                .to_string();
+            let error = run_userspace(&config_path, None).unwrap_err().to_string();
             assert!(
                 error.ends_with("GUEST_HOST_REQUIRES_HOST_MODE: $.guest_bind"),
                 "{error}"

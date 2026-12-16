@@ -157,7 +157,7 @@ sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.
 
 打包的 `bee@.service` 使用 `Type=notify`。host 进程确认本机 TUN 上已有可用成员地址和内核路由后，向 systemd 发送 `READY=1`。前台运行时若未设置 `NOTIFY_SOCKET`，不发送通知。通知仅代表本地就绪，普通服务重启仍会关闭 TUN 和已有会话。
 
-诊断时在原有启动命令前设置 `BEE_MEMBER_STARTUP_TRACE=1`。成员向 stdout 输出 `member_startup` JSON 事件，其中 `unix_us` 为调用点记录的 Unix 微秒。默认不输出这些事件。事件通道满或 stdout 已关闭时，可以缺少观测记录；成员运行不受影响。
+诊断时为 `bee member run` 添加 `--trace-startup`。成员向 stdout 输出 `member_startup` JSON 事件，其中 `unix_us` 为调用点记录的 Unix 微秒。默认不输出这些事件。事件通道满或 stdout 已关闭时，可以缺少观测记录；成员运行不受影响。
 
 | `stage` | 观测点 |
 | --- | --- |

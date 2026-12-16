@@ -1,14 +1,18 @@
 mod join;
+mod run;
 
 use super::endpoint::Connection;
 use super::{Endpoint, output::report, result};
 #[cfg(target_os = "linux")]
 use crate::inspect;
-use bee::member::{self, Mode};
+#[cfg(target_os = "linux")]
+use bee::member;
 use bee_core::Error;
 #[cfg(target_os = "linux")]
 use bee_node::management_rpc::hex;
-use std::{io::IsTerminal, path::PathBuf, process::ExitCode};
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+use std::{io::IsTerminal, process::ExitCode};
 
 #[cfg(target_os = "linux")]
 #[derive(clap::Args)]
@@ -34,25 +38,7 @@ fn inspection_result(command: &str, result: Result<(), inspect::Failure>) -> Exi
 #[derive(clap::Subcommand)]
 pub(super) enum Command {
     /// 在前台运行成员，使用本地控制入口或终止信号停止
-    Run {
-        /// host 使用系统 TUN，需要管理权限。userspace 不创建 TUN 和内核路由
-        #[arg(long, value_enum)]
-        #[cfg_attr(target_os = "linux", arg(default_value = "host"))]
-        #[cfg_attr(windows, arg(default_value = "userspace"))]
-        mode: RunMode,
-        /// 本地传输策略文件
-        #[cfg(target_os = "linux")]
-        #[arg(long, value_name = "FILE")]
-        policy: Option<PathBuf>,
-        /// 成员配置文件，Linux 也可指定含 member.toml 的私有状态目录
-        #[cfg_attr(target_os = "linux", arg(required_unless_present = "instance"))]
-        #[cfg_attr(windows, arg(required = true))]
-        config: Option<PathBuf>,
-        /// 从注册表读取指定实例的成员配置
-        #[cfg(target_os = "linux")]
-        #[arg(long, conflicts_with = "config", value_name = "NAME")]
-        instance: Option<bee::network_registry::Instance>,
-    },
+    Run(run::Options),
     /// 查看节点状态
     Status(Connection),
     /// 通过本地控制入口停止成员
@@ -124,12 +110,6 @@ pub(super) enum Command {
     Rejoin(Rejoin),
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub(super) enum RunMode {
-    Host,
-    Userspace,
-}
-
 #[cfg(target_os = "linux")]
 #[derive(clap::Subcommand)]
 pub(super) enum Rejoin {
@@ -156,42 +136,7 @@ fn load_profile(path: &std::path::Path) -> bee_core::Result<member::Profile> {
 
 pub(super) fn run(command: Command) -> ExitCode {
     match command {
-        Command::Run {
-            mode,
-            config,
-            #[cfg(target_os = "linux")]
-            policy,
-            #[cfg(target_os = "linux")]
-            instance,
-        } => {
-            let config = match config {
-                Some(path) => path,
-                #[cfg(target_os = "linux")]
-                None => match bee::network_registry::resolve(instance.as_ref()) {
-                    Ok(network) => network.member_config,
-                    Err(error) => {
-                        eprintln!("INSTANCE_SELECTION_FAILED: {error}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                #[cfg(windows)]
-                None => return ExitCode::from(2),
-            };
-            let mode = match mode {
-                RunMode::Host => Mode::Host,
-                RunMode::Userspace => Mode::Userspace,
-            };
-            #[cfg(windows)]
-            let policy: Option<PathBuf> = None;
-            result(
-                "MEMBER_FAILED",
-                member::run(member::RunOptions {
-                    config: &config,
-                    policy: policy.as_deref(),
-                    mode,
-                }),
-            )
-        }
+        Command::Run(options) => options.execute(),
         Command::Status(options) => options.query("node.status"),
         #[cfg(target_os = "linux")]
         Command::Connectivity(options) => options.query("connectivity.status"),

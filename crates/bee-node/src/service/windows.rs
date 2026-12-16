@@ -4,5 +4,6 @@ mod flow;
 #[path = "host/windows.rs"]
 mod host;
 pub(crate) mod output;
+mod run;
 #[path = "runtime/windows.rs"]
 pub mod runtime;

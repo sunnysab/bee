@@ -102,12 +102,7 @@ fn emit(value: Value) -> Result<()> {
     Ok(())
 }
 
-/// 启动 Windows 前台成员，宿主模式需要管理员权限。
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Userspace,
-    Host,
-}
+pub use super::run::{Mode, RunOptions};
 
 impl Mode {
     fn as_str(self) -> &'static str {
@@ -118,7 +113,12 @@ impl Mode {
     }
 }
 
-pub fn run(config_path: &Path, mode: Mode) -> Result<()> {
+/// 启动 Windows 前台成员，宿主模式需要管理员权限。
+pub fn run(options: RunOptions<'_>) -> Result<()> {
+    let RunOptions {
+        config: config_path,
+        mode,
+    } = options;
     if mode == Mode::Host {
         host::require_admin()?;
     }
