@@ -199,9 +199,7 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "JOIN_BIND_ADDRESS" => {
             "最多指定四个不同的 --bind IP:PORT 或 --bind IFACE:PORT，地址须符合网络范围。"
         }
-        "JOIN_BOOTSTRAP_ADDRESS" => {
-            "请为每个 --bootstrap TICKET IP:PORT 指定不同的单播地址，IPv6 地址用方括号括起，或改用 --bootstrap-endpoint。"
-        }
+        "JOIN_BOOTSTRAP_ADDRESS" => "请核对引导地址是否为合法的单播地址。",
         "JOIN_BOOTSTRAP_IDENTITY_MISMATCH" => "请核对引导票据与网络配置中的公钥和签发机构。",
         "JOIN_DISCOVERY_REQUIRED" => {
             "请检查本机的 discovery.secret 和 discovery.seeds，详见 bee member discovery --help。"
@@ -349,18 +347,49 @@ pub(crate) fn exit_code(error: &Error) -> u8 {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Context {
+    Join(JoinMode),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum JoinMode {
+    Package,
+    Ticket,
+}
+
+fn hint_with(code: &str, context: Option<Context>) -> Option<&'static str> {
+    match (code, context) {
+        ("JOIN_BOOTSTRAP_ADDRESS", Some(Context::Join(JoinMode::Package))) => Some(
+            "请为每个 --bootstrap TICKET IP:PORT 指定不同的单播地址，IPv6 地址用方括号括起。",
+        ),
+        ("JOIN_BOOTSTRAP_ADDRESS", Some(Context::Join(JoinMode::Ticket))) => Some(
+            "请为 --bootstrap-endpoint 指定一个单播 HOST:PORT，IPv6 地址用方括号括起；省略时使用网络配置中的引导地址。",
+        ),
+        _ => hint(code),
+    }
+}
+
 pub(crate) fn print_hint(code: &str) {
+    print_hint_with(code, None);
+}
+
+fn print_hint_with(code: &str, context: Option<Context>) {
     if !std::io::stderr().is_terminal() {
         return;
     }
-    if let Some(hint) = hint(code) {
+    if let Some(hint) = hint_with(code, context) {
         let _ = writeln!(std::io::stderr(), "提示：{hint}");
     }
 }
 
 pub(crate) fn fail(prefix: &str, error: &Error) -> ExitCode {
+    fail_with(prefix, error, None)
+}
+
+pub(crate) fn fail_with(prefix: &str, error: &Error, context: Option<Context>) -> ExitCode {
     eprintln!("{prefix}: {error}");
-    print_hint(error.code());
+    print_hint_with(error.code(), context);
     ExitCode::from(exit_code(error))
 }
 

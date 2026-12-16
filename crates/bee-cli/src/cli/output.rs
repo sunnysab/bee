@@ -88,10 +88,19 @@ pub(super) fn report(
     json: bool,
     result: bee_core::Result<Value>,
 ) -> std::process::ExitCode {
+    report_with(error_prefix, json, result, None)
+}
+
+pub(super) fn report_with(
+    error_prefix: &str,
+    json: bool,
+    result: bee_core::Result<Value>,
+    context: Option<super::diagnostic::Context>,
+) -> std::process::ExitCode {
     use std::process::ExitCode;
     let mut value = match result {
         Ok(value) => value,
-        Err(error) => return super::diagnostic::fail(error_prefix, &error),
+        Err(error) => return super::diagnostic::fail_with(error_prefix, &error, context),
     };
     if !json && let Some(fields) = value.as_object_mut() {
         let hint = match fields.get("event").and_then(Value::as_str) {

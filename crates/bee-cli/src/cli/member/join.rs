@@ -74,6 +74,14 @@ struct Device {
 }
 
 impl Join {
+    pub(super) fn mode(&self) -> crate::cli::diagnostic::JoinMode {
+        #[cfg(target_os = "linux")]
+        if self.device.ticket.is_some() {
+            return crate::cli::diagnostic::JoinMode::Ticket;
+        }
+        crate::cli::diagnostic::JoinMode::Package
+    }
+
     pub(super) fn install(&self) -> Result<Value> {
         #[cfg(target_os = "linux")]
         let binds: Vec<_> = self.device.bind.iter().map(String::as_str).collect();

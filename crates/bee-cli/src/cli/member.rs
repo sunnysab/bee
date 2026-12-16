@@ -167,7 +167,12 @@ pub(super) fn run(command: Command) -> ExitCode {
                 "seeds_file":files.seeds_file,"bootstrap":files.bootstrap,"announce":files.announce,
             })),
         ),
-        Command::Join(options) => report("ONBOARDING_FAILED", options.json, options.install()),
+        Command::Join(options) => super::output::report_with(
+            "ONBOARDING_FAILED",
+            options.json,
+            options.install(),
+            Some(super::diagnostic::Context::Join(options.mode())),
+        ),
         #[cfg(target_os = "linux")]
         Command::HostConfig {
             output,
