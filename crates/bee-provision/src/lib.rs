@@ -9,6 +9,8 @@ mod device;
 #[cfg(any(target_os = "linux", windows))]
 pub mod identity;
 #[cfg(target_os = "linux")]
+pub mod hostconfig;
+#[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]
 pub mod onboarding;

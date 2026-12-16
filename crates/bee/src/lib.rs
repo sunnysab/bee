@@ -22,6 +22,8 @@ pub use bee_provision::identity;
 #[cfg(target_os = "linux")]
 pub use bee_local_config::network_registry;
 #[cfg(target_os = "linux")]
+pub use bee_provision::hostconfig;
+#[cfg(target_os = "linux")]
 pub use bee_provision::ticket;
 
 /// Linux 离线建网和成员包签发。

@@ -175,7 +175,7 @@ pub(super) fn run(command: Command) -> ExitCode {
             marks,
             json,
         } => {
-            use bee_node::hostconfig;
+            use bee::hostconfig;
             report(
                 "PROVISION_FAILED",
                 json,

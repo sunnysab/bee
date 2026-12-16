@@ -87,8 +87,6 @@ mod fixture_packet;
 mod fragment_tests;
 #[cfg(target_os = "linux")]
 mod fs;
-#[cfg(target_os = "linux")]
-pub mod hostconfig;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod identity;
 #[cfg(windows)]

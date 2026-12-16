@@ -1,6 +1,6 @@
 //! 生成宿主成员进程读取的 root 所有 TUN 策略。
-use crate::service::host::policy::{
-    self, Coexist, DEFAULT_PREFIXES, DEFAULT_TUN_NAME, MAX_COEXIST,
+use bee_platform::host_policy::{
+    self as policy, Coexist, DEFAULT_PREFIXES, DEFAULT_TUN_NAME, MAX_COEXIST,
 };
 use bee_core::{Error, Result};
 use serde_json::{Value, json};
@@ -45,7 +45,7 @@ fn render(tun_name: &str, prefixes: &[String], coexist: &[Coexist]) -> Result<Ve
             "允许配置的私有地址与路由前缀。tun_gso 未指定时自动协商。",
         ),
     ] {
-        crate::toml_config::comment_field(document.as_table_mut(), field, comment)
+        bee_local_config::toml_config::comment_field(document.as_table_mut(), field, comment)
             .map_err(|_| bad())?;
     }
     if !coexist.is_empty() {
@@ -56,7 +56,7 @@ fn render(tun_name: &str, prefixes: &[String], coexist: &[Coexist]) -> Result<Ve
             table["mask"] = toml_edit::value(format!("{:#x}", entry.mask));
             table["priority"] = toml_edit::value(i64::from(entry.priority));
             if tables.is_empty() {
-                crate::toml_config::comment_section(
+                bee_local_config::toml_config::comment_section(
                     &mut table,
                     "禁止匹配此标记的流量访问上述前缀；数值越小越先匹配。",
                 );
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn the_default_document_has_no_privilege_separation_fields() {
-        let value = crate::toml_config::value_tree(&rendered()).unwrap();
+        let value = bee_local_config::toml_config::value_tree(&rendered()).unwrap();
         for field in ["member_config", "runtime_uid", "runtime_gid"] {
             assert!(value.get(field).is_none(), "{field}");
         }
@@ -300,7 +300,7 @@ mod tests {
         let opts = Options::new("/etc/bee/host.toml".into(), None, vec![], &marks).unwrap();
         let bytes = render(&opts.tun_name, &opts.prefixes, &opts.coexist).unwrap();
         policy::Config::parse(&bytes).unwrap();
-        let document = crate::toml_config::document(&bytes).unwrap();
+        let document = bee_local_config::toml_config::document(&bytes).unwrap();
         let entries = document["coexist"].as_array_of_tables().unwrap();
         assert_eq!(entries.len(), 2);
         let custom = entries.get(0).unwrap();
