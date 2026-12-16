@@ -1,3 +1,4 @@
+//! 持久治理状态槽位文件的边界测试。
 use super::*;
 use crate::test_support::TempDir;
 use bee_core::{

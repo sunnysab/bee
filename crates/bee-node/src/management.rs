@@ -1,13 +1,13 @@
 //! Management host plane. Only durable, complete states reach the data-path view.
 #[cfg(target_os = "linux")]
 pub mod epoch;
-mod ipam_store;
+pub(crate) use bee_local_config::ipam_store;
 pub(crate) mod mode;
 #[cfg(target_os = "linux")]
 pub mod peering_grants;
 #[cfg(target_os = "linux")]
 pub(crate) use bee_platform::routes;
-pub mod store;
+pub use bee_local_config::management_store as store;
 pub(crate) mod sync;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;

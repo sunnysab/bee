@@ -7,9 +7,6 @@
 //! is retryable; a short write or a failed sync leaves the outcome ambiguous and requires
 //! a locked reopen. The caller owns a trusted parent directory and runs this file work on
 //! a bounded background worker.
-#[cfg(unix)]
-use crate::fs::slot_checksum;
-#[cfg(windows)]
 fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -20,7 +17,7 @@ fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
 }
 use bee_core::{Error, NetworkId, NodeId, Result, management::State};
 #[cfg(windows)]
-use bee_local_config::ProtectedDir;
+use crate::ProtectedDir;
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},

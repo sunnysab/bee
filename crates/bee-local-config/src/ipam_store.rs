@@ -15,7 +15,7 @@ use std::{
 };
 
 #[cfg(windows)]
-use bee_local_config::ProtectedDir;
+use crate::ProtectedDir;
 #[cfg(unix)]
 use std::{
     fs::OpenOptions,
@@ -34,15 +34,15 @@ const DOMAIN: &[u8] = b"mesh-ipam-slot-v1\0";
 
 /// Everything the file is bound to; a mismatch on reopen rejects the whole file.
 #[derive(Clone, Copy)]
-pub(crate) struct Context {
-    pub(crate) network: [u8; 6],
-    pub(crate) owner: [u8; 32],
-    pub(crate) root: [u8; 32],
-    pub(crate) epoch: u64,
-    pub(crate) realm: bee_core::management::RealmId,
+pub struct Context {
+    pub network: [u8; 6],
+    pub owner: [u8; 32],
+    pub root: [u8; 32],
+    pub epoch: u64,
+    pub realm: bee_core::management::RealmId,
 }
 
-pub(crate) struct Store {
+pub struct Store {
     file: File,
     #[cfg(windows)]
     _directory: ProtectedDir,
@@ -133,7 +133,7 @@ impl Store {
     /// The caller supplies an owned, trusted directory. `initialize` requires a new file
     /// and seeds generation 1 and 2 with the same `initial_image`; otherwise a missing
     /// file is `IPAM_STATE_REQUIRED` and an existing one must verify completely.
-    pub(crate) fn open(
+    pub fn open(
         path: &Path,
         context: Context,
         initialize: bool,
@@ -265,20 +265,20 @@ impl Store {
 
     /// A poisoned store refuses reads and writes: the last image it published is no
     /// longer known to match the file.
-    pub(crate) fn ensure_healthy(&self) -> Result<()> {
+    pub fn ensure_healthy(&self) -> Result<()> {
         if self.poisoned {
             return Err(Error::Invalid("IPAM_POISONED"));
         }
         Ok(())
     }
 
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation
     }
 
     /// Both slot images in ascending generation order, exactly as they are on disk.
     /// Callers must check [`Store::ensure_healthy`] first, and verify each image.
-    pub(crate) fn images(&self) -> Vec<(u64, Vec<u8>)> {
+    pub fn images(&self) -> Vec<(u64, Vec<u8>)> {
         let newest = self.newest();
         vec![self.slots[1 - newest].clone(), self.slots[newest].clone()]
     }
@@ -294,7 +294,7 @@ impl Store {
 
     /// Only the older-generation slot is rewritten. Generation exhaustion and any
     /// write/sync failure poison the store and never publish the candidate.
-    pub(crate) fn commit(&mut self, image: &[u8]) -> Result<()> {
+    pub fn commit(&mut self, image: &[u8]) -> Result<()> {
         self.ensure_healthy()?;
         let generation = match self.generation.checked_add(1) {
             Some(generation) => generation,

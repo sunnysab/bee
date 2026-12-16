@@ -8,9 +8,15 @@ pub mod identity;
 #[cfg(target_os = "linux")]
 pub mod network_registry;
 #[cfg(any(target_os = "linux", windows))]
+pub mod management_store;
+#[cfg(any(target_os = "linux", windows))]
+pub mod ipam_store;
+#[cfg(any(target_os = "linux", windows))]
 mod protected;
 #[cfg(windows)]
 pub use protected::ProtectedDir;
 #[cfg(any(target_os = "linux", windows))]
 pub use protected::{ConfigError, protected};
+#[cfg(all(test, unix))]
+mod test_support;
 pub mod toml_config;
