@@ -19,7 +19,11 @@ use serde::{Deserialize, Serialize, de};
 use std::net::{IpAddr, SocketAddr};
 
 mod records;
-pub use records::{FirewallRuleRecord, GovernanceView, MemberDetail, MemberRecord};
+pub use records::{
+    CapabilityGrant, CommitRecord, FirewallRuleRecord, GovernanceHead, GovernanceView,
+    ManagementSelf, MemberDetail, MemberRecord, OperationCommit, OperationState,
+    OperationStatus,
+};
 
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);
 

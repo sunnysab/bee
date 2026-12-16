@@ -93,6 +93,64 @@ mod identifier_text {
     }
 }
 
+mod optional_identifier_text {
+    use super::*;
+
+    pub fn serialize<T: std::fmt::Display, S: serde::Serializer>(
+        value: &Option<T>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match value {
+            Some(value) => serializer.collect_str(value),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, T, D>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+    where
+        T: std::str::FromStr<Err = Error>,
+        D: serde::Deserializer<'de>,
+    {
+        Option::<String>::deserialize(deserializer)?
+            .map(|value| value.parse().map_err(de::Error::custom))
+            .transpose()
+    }
+}
+
+mod scope_text {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        value: &Scope,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        ScopeDto::from(*value).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Scope, D::Error> {
+        Ok(ScopeDto::deserialize(deserializer)?.into())
+    }
+}
+
+mod principal_text {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        value: &PrincipalId,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        Hex(value.0).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<PrincipalId, D::Error> {
+        Ok(PrincipalId(Hex::deserialize(deserializer)?.0))
+    }
+}
+
 /// One configured member as returned by `members.list` and `members.get`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberRecord {
@@ -172,6 +230,33 @@ impl<'de> Deserialize<'de> for FirewallRuleRecord {
     }
 }
 
+/// One committed operation row as returned by `management.commits`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitRecord {
+    pub commit: Commit,
+}
+
+impl Serialize for CommitRecord {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        CommitDto::try_from(self.commit.clone())
+            .map_err(<S::Error as serde::ser::Error>::custom)?
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CommitRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Commit::try_from(CommitDto::deserialize(deserializer)?)
+            .map(|commit| Self { commit })
+            .map_err(de::Error::custom)
+    }
+}
+
 /// Governance view shared by committed tables and exports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovernanceView {
@@ -187,4 +272,87 @@ pub struct GovernanceView {
     pub digest: [u8; 32],
     #[serde(default, with = "optional_decimal_text")]
     pub retained_from: Option<u64>,
+}
+
+/// Complete `management.head` payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernanceHead {
+    #[serde(with = "decimal_text")]
+    pub seq: u64,
+    #[serde(with = "identifier_text")]
+    pub commit_id: CommitId,
+    #[serde(with = "hex_bytes")]
+    pub network: NetworkId,
+    #[serde(with = "decimal_text")]
+    pub epoch: u64,
+    #[serde(with = "hex_bytes")]
+    pub governance_public: [u8; 32],
+    #[serde(with = "optional_identifier_text")]
+    pub realm: Option<RealmId>,
+    #[serde(with = "hex_bytes")]
+    pub digest: [u8; 32],
+    pub ready: bool,
+    pub local_root: bool,
+    #[serde(default, with = "optional_decimal_text")]
+    pub next_author_seq: Option<u64>,
+}
+
+/// One capability grant visible to the authenticated administrator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityGrant {
+    #[serde(with = "identifier_text")]
+    pub grant: OpId,
+    pub mask: u16,
+    #[serde(with = "scope_text")]
+    pub scope: Scope,
+    #[serde(with = "decimal_text")]
+    pub not_before: u64,
+    #[serde(with = "decimal_text")]
+    pub expires: u64,
+    #[serde(with = "optional_identifier_text")]
+    pub revoked_by: Option<OpId>,
+    pub active: bool,
+}
+
+/// Complete `management.self` payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagementSelf {
+    #[serde(with = "hex_bytes")]
+    pub public: [u8; 32],
+    #[serde(with = "principal_text")]
+    pub principal: PrincipalId,
+    pub root: bool,
+    pub local_root: bool,
+    #[serde(with = "decimal_text")]
+    pub next_author_seq: u64,
+    pub grants: Vec<CapabilityGrant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationState {
+    Committed,
+    Queued,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationCommit {
+    #[serde(with = "decimal_text")]
+    pub seq: u64,
+    #[serde(with = "identifier_text")]
+    pub commit_id: CommitId,
+}
+
+/// Result of `management.op_status` and `management.wait_commit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationStatus {
+    #[serde(with = "identifier_text")]
+    pub op_id: OpId,
+    pub state: OperationState,
+    pub committed: bool,
+    pub commit: Option<OperationCommit>,
+    pub materialized: bool,
+    pub business_materialized: bool,
+    pub head: GovernanceHead,
 }

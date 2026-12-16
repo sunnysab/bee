@@ -2484,13 +2484,10 @@ impl Dispatcher {
                     if admin.is_none_or(|access| access.public != public) {
                         return Err(DENIED);
                     }
-                    head["next_author_seq"] = json!(
-                        state
-                            .next_author_sequence(principal_id(&public))?
-                            .to_string()
-                    );
+                    head.next_author_seq =
+                        Some(state.next_author_sequence(principal_id(&public))?);
                 }
-                Ok(head)
+                encode(head)
             }
             Method::ManagementSelf => {
                 fields(&params, &[])?;
@@ -2499,31 +2496,27 @@ impl Dispatcher {
                 let principal = principal_id(&admin.public);
                 // Only this subject's own grants; another admin's rows stay invisible, so
                 // the method cannot be used to enumerate the capability table.
-                let grants: Vec<Value> = state
+                let grants: Vec<CapabilityGrant> = state
                     .configured_capabilities()
                     .filter(|(_, grant, _)| grant.subject == principal)
-                    .map(|(id, grant, revoked)| {
-                        json!({
-                            "grant": id.to_string(),
-                            "mask": grant.mask,
-                            "scope": ScopeDto::from(grant.scope),
-                            "not_before": grant.not_before.to_string(),
-                            "expires": grant.expires.to_string(),
-                            "revoked_by": revoked.map(|id| id.to_string()),
-                            "active": state.capability(&id, wall).is_some(),
-                        })
+                    .map(|(id, grant, revoked)| CapabilityGrant {
+                        grant: id,
+                        mask: grant.mask,
+                        scope: grant.scope,
+                        not_before: grant.not_before,
+                        expires: grant.expires,
+                        revoked_by: revoked,
+                        active: state.capability(&id, wall).is_some(),
                     })
                     .collect();
-                Ok(json!({
-                    "public": hex(&admin.public),
-                    "principal": hex(&principal.0),
-                    "root": admin.public == state.root(),
-                    "local_root": node.config_root_local(),
-                    "next_author_seq": state
-                        .next_author_sequence(principal)?
-                        .to_string(),
-                    "grants": grants,
-                }))
+                encode(ManagementSelf {
+                    public: admin.public,
+                    principal,
+                    root: admin.public == state.root(),
+                    local_root: node.config_root_local(),
+                    next_author_seq: state.next_author_sequence(principal)?,
+                    grants,
+                })
             }
             Method::ManagementOpStatus => {
                 fields(&params, &["op_id"])?;
@@ -3740,30 +3733,46 @@ fn head_ref(state: &State) -> HeadRef {
     let (seq, id) = state.head();
     HeadRef { seq, commit_id: id }
 }
-fn head(node: &Node, state: &State) -> Outcome {
-    let mut head = serde_json::to_value(head_ref(state)).map_err(|_| INTERNAL)?;
-    head["network"] = json!(hex(&state.network()));
-    head["epoch"] = json!(state.epoch().to_string());
-    head["governance_public"] = json!(hex(&state.root()));
-    head["realm"] = json!(node.config_realm().map(|id| id.to_string()));
-    head["digest"] = json!(hex(&state.digest()?));
-    head["ready"] = json!(node.management_ready());
-    head["local_root"] = json!(node.config_root_local());
-    Ok(head)
+fn head(node: &Node, state: &State) -> Result<GovernanceHead> {
+    let head = head_ref(state);
+    Ok(GovernanceHead {
+        seq: head.seq,
+        commit_id: head.commit_id,
+        network: state.network(),
+        epoch: state.epoch(),
+        governance_public: state.root(),
+        realm: node.config_realm(),
+        digest: state.digest()?,
+        ready: node.management_ready(),
+        local_root: node.config_root_local(),
+        next_author_seq: None,
+    })
 }
 fn op_status(node: &Node, id: &OpId) -> Outcome {
     let state = committed(node)?;
     let seq = state.op_sequence(id);
     let commit = seq.and_then(|seq| {
-        state
-            .commit_id(seq)
-            .map(|id| json!({"seq":seq.to_string(),"commit_id":id.to_string()}))
+        state.commit_id(seq).map(|commit_id| OperationCommit {
+            seq,
+            commit_id,
+        })
     });
-    Ok(
-        json!({"op_id":id.to_string(),"state":if seq.is_some() {"committed"} else if node.config_proposal_queued(id) {"queued"} else {"unknown"},
-        "committed":seq.is_some(),"commit":commit,"materialized":seq.is_some()&&node.management_ready(),
-        "business_materialized":seq.is_some()&&node.kernel_route_version().is_some(),"head":head(node,state)?}),
-    )
+    let state_name = if seq.is_some() {
+        OperationState::Committed
+    } else if node.config_proposal_queued(id) {
+        OperationState::Queued
+    } else {
+        OperationState::Unknown
+    };
+    encode(OperationStatus {
+        op_id: *id,
+        state: state_name,
+        committed: seq.is_some(),
+        commit,
+        materialized: seq.is_some() && node.management_ready(),
+        business_materialized: seq.is_some() && node.kernel_route_version().is_some(),
+        head: head(node, state)?,
+    })
 }
 fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {
     let id = &waiter.params.op_id.0;

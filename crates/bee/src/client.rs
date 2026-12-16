@@ -1,8 +1,8 @@
 //! 每次请求只提交一次。连接断开或结果未知时，由调用方决定如何查询结果。
-use bee_core::{Error, NodeId, UncertainOperation, identity::Identity};
+use bee_core::{Error, NodeId, UncertainOperation, identity::Identity, management::OpId};
 use bee_node::management_rpc::{
-    Collection, FirewallRuleRecord, GovernanceView, MemberDetail, MemberRecord, Method,
-    PAGE_LIMIT, hex,
+    Collection, CommitRecord, FirewallRuleRecord, GovernanceHead, GovernanceView,
+    ManagementSelf, MemberDetail, MemberRecord, Method, OperationStatus, PAGE_LIMIT, hex,
 };
 use bee_node::status::NodeStatusResponse;
 use serde::de::DeserializeOwned;
@@ -115,9 +115,23 @@ impl Client {
         Firewall { client: self }
     }
 
+    /// 治理头、提交历史和操作状态查询接口。
+    pub fn governance(&self) -> Governance<'_> {
+        Governance { client: self }
+    }
+
     /// 调用不需要幂等键的管理方法。
     pub fn call(&self, method: Method, params: Value) -> Result<Value, ClientError> {
         self.exchange(method, params, None)
+    }
+
+    fn call_as<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        params: Value,
+    ) -> Result<T, ClientError> {
+        serde_json::from_value(self.call(method, params)?)
+            .map_err(|_| ClientError::InvalidResponse)
     }
 
     /// 读取完整集合。视图变化时丢弃部分结果，由调用方决定是否重新查询。
@@ -333,5 +347,60 @@ pub struct Firewall<'a> {
 impl Firewall<'_> {
     pub fn list(&self) -> Result<Listing<FirewallRuleRecord, GovernanceView>, ClientError> {
         self.client.list_typed(Collection::FirewallRules)
+    }
+}
+
+/// 治理查询。写入仍需构造并签署治理操作。
+#[derive(Clone, Copy)]
+pub struct Governance<'a> {
+    client: &'a Client,
+}
+
+impl Governance<'_> {
+    pub fn commits(&self) -> Result<Listing<CommitRecord, GovernanceView>, ClientError> {
+        self.client.list_typed(Collection::Commits)
+    }
+
+    pub fn head(&self) -> Result<GovernanceHead, ClientError> {
+        self.client.call_as(Method::ManagementHead, json!({}))
+    }
+
+    pub fn author_head(
+        &self,
+        author_public: &[u8; 32],
+        capability_proof: Option<OpId>,
+    ) -> Result<GovernanceHead, ClientError> {
+        let mut params = json!({"author_public": hex(author_public)});
+        if let Some(proof) = capability_proof.filter(|proof| *proof != OpId::NONE) {
+            params["capability_proof"] = json!(proof.to_string());
+        }
+        self.client.call_as(Method::ManagementHead, params)
+    }
+
+    pub fn self_status(&self) -> Result<ManagementSelf, ClientError> {
+        self.client.call_as(Method::ManagementSelf, json!({}))
+    }
+
+    pub fn op_status(&self, op_id: &OpId) -> Result<OperationStatus, ClientError> {
+        self.client.call_as(
+            Method::ManagementOpStatus,
+            json!({"op_id": op_id.to_string()}),
+        )
+    }
+
+    pub fn wait_commit(
+        &self,
+        op_id: &OpId,
+        timeout_ms: u32,
+        require_materialized: bool,
+    ) -> Result<OperationStatus, ClientError> {
+        self.client.call_as(
+            Method::ManagementWaitCommit,
+            json!({
+                "op_id": op_id.to_string(),
+                "timeout_ms": timeout_ms,
+                "require_materialized": require_materialized,
+            }),
+        )
     }
 }
