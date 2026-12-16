@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 轮询间隔远短于 daemon 的单项时限；总等待覆盖 daemon 的 30 秒上限。
+/// 轮询间隔远短于 daemon 的单项时限；总等待覆盖 节点的 25 秒上限。
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const WAIT_LIMIT: Duration = Duration::from_secs(35);
 /// 输出格式的固定版本；字段增删必须换版本。
@@ -127,8 +127,8 @@ fn measure(args: &Measurement) -> Result<(), Failure> {
 fn shortfall(report: &Report, channel: Option<&str>) -> Option<String> {
     if report.channels.is_empty() {
         return Some(match channel {
-            Some(channel) => format!("no {channel} channel was measured"),
-            None => "no channel was measured".to_string(),
+            Some(channel) => format!("未测得 {channel} 通道数据"),
+            None => "未测得可用通道数据".to_string(),
         });
     }
     let reasons: Vec<String> = report
@@ -137,7 +137,7 @@ fn shortfall(report: &Report, channel: Option<&str>) -> Option<String> {
         .filter(|entry| !measured(entry))
         .map(describe)
         .collect();
-    (!reasons.is_empty()).then(|| reasons.join("; "))
+    (!reasons.is_empty()).then(|| reasons.join("，"))
 }
 
 /// 一条不完整通道的简短原因：失败就带 `error`，否则列出缺的指标。
@@ -150,14 +150,19 @@ fn describe(channel: &Channel) -> String {
         missing.push("p95");
     }
     if channel.receive.is_none() {
-        missing.push("receive");
+        missing.push("接收速率");
     }
-    let mut text = format!("{}/{} {}", channel.path, channel.transport, channel.status);
+    let mut text = format!(
+        "{}/{} {}",
+        channel.path,
+        channel.transport,
+        channel.outcome()
+    );
     if let Some(error) = &channel.error {
         text.push_str(&format!(" ({error})"));
     }
     if !missing.is_empty() {
-        text.push_str(&format!(" without {}", missing.join("+")));
+        text.push_str(&format!("，缺少{}", missing.join("、")));
     }
     text
 }
@@ -165,7 +170,7 @@ fn describe(channel: &Channel) -> String {
 /// 沿已建立的路径测量到授权成员的吞吐量
 #[derive(clap::Args)]
 #[command(
-    after_help = "成员最多测量 30 秒，命令最多等待 35 秒。每轮单向发送至多 1024 块，共 1 MiB。
+    after_help = "单个通道最多测量 5 秒，整轮最多 25 秒，命令最多等待 35 秒。每轮单向发送至多 1024 块，共 1 MiB。
 速率按首块至末块计时，窗口不足 1 毫秒时不报告速率。短时结果不能代表链路容量。
 
 指标只统计去重后的数据块载荷，不计协议头和传输层重传。
@@ -302,6 +307,30 @@ fn parse_channels(value: &Value) -> Result<Vec<Channel>, Failure> {
         .collect()
 }
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Route {
+    Direct,
+    Relay,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Ok,
+    Failed,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Completion {
+    Summary,
+    NoSummary,
+    ChannelTimeout,
+    RunTimeout,
+    SendError,
+}
+
 /// 一条已安装路径上的测速结果。没有样本的字段保持 `None`，不写 0。
 /// 列表顺序沿用 owner 给出的顺序，CLI 不重排。`offered_mbps` 是投送到发送路径的
 /// 负载速率，`receive` 是对端实际收到的唯一负载；两者含义不同，不能互相推算。
@@ -310,11 +339,11 @@ struct Channel {
     path: String,
     transport: &'static str,
     next_hop: String,
-    route: &'static str,
-    status: &'static str,
+    route: Route,
+    status: Status,
     /// 这一轮停下来的原因；只有已完成测量的通道才有。
     #[serde(skip_serializing_if = "Option::is_none")]
-    completed: Option<&'static str>,
+    completed: Option<Completion>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(rename = "rtt_ms", skip_serializing_if = "Option::is_none")]
@@ -358,27 +387,22 @@ impl Sent {
 }
 
 impl Channel {
+    fn outcome(&self) -> &'static str {
+        match self.status {
+            Status::Failed => "失败",
+            Status::Ok if measured(self) => "完成",
+            Status::Ok => "样本不完整",
+        }
+    }
+
     fn parse(value: &Value) -> Result<Self, Failure> {
         Ok(Self {
             path: hex_id(value, "path", 32)?,
             transport: choice(value, "transport", &TRANSPORTS)?,
             next_hop: node_id(value, "next_hop")?,
-            route: choice(value, "route", &["direct", "relay"])?,
-            status: choice(value, "status", &["ok", "failed"])?,
-            completed: match value.get("completed") {
-                None | Some(Value::Null) => None,
-                Some(_) => Some(choice(
-                    value,
-                    "completed",
-                    &[
-                        "summary",
-                        "no_summary",
-                        "channel_timeout",
-                        "run_timeout",
-                        "send_error",
-                    ],
-                )?),
-            },
+            route: serde::Deserialize::deserialize(&value["route"]).map_err(|_| bad())?,
+            status: serde::Deserialize::deserialize(&value["status"]).map_err(|_| bad())?,
+            completed: serde::Deserialize::deserialize(&value["completed"]).map_err(|_| bad())?,
             error: optional_text(value, "error")?,
             rtt: optional(value, "rtt_ms")?.map(Rtt::parse).transpose()?,
             sent: value
@@ -555,19 +579,19 @@ fn sample(value: &Value) -> Result<f64, Failure> {
 /// `offered_mbps` 不参与：它是投送量，不是收到的负载。
 fn measured(channel: &Channel) -> bool {
     let rtt = channel.rtt.as_ref();
-    channel.status == "ok"
+    channel.status == Status::Ok
         && rtt.is_some_and(|rtt| rtt.p50.is_some() && rtt.p95.is_some())
         && channel.receive.is_some()
 }
 
 fn milliseconds(value: Option<f64>) -> String {
-    value.map_or_else(|| "unknown".to_string(), |value| format!("{value:.3}ms"))
+    value.map_or_else(|| "未知".to_string(), |value| format!("{value:.3} ms"))
 }
 
 /// 丢包率只由本次报告的发送与接收包数算出；没有发送样本时保持未知。
 fn loss(rtt: &Rtt) -> String {
     if rtt.sent == 0 {
-        return "unknown".to_string();
+        return "未知".to_string();
     }
     let received = rtt.received.min(rtt.sent);
     let loss = 1.0 - received as f64 / rtt.sent as f64;
@@ -578,114 +602,107 @@ fn write_text(args: &Measurement, report: &Report, out: &mut impl Write) -> std:
     let failures = report
         .channels
         .iter()
-        .filter(|entry| entry.status == "failed")
+        .filter(|c| c.status == Status::Failed)
         .count();
-    writeln!(out, "interface: bee")?;
-    writeln!(out, "  control socket: {}", args.socket.display())?;
-    writeln!(out, "  command: bench")?;
-    writeln!(out, "  target: {}", args.target)?;
+    let complete = report.channels.iter().filter(|c| measured(c)).count();
+    let total = report.channels.len();
+    writeln!(out, "Bee 成员测速")?;
+    writeln!(out, "  控制入口  {}", args.socket.display())?;
+    writeln!(out, "  测速目标  {}", args.target)?;
+    writeln!(out, "  对端节点  {}", report.peer)?;
+    writeln!(out, "  测速编号  {}", report.run_id)?;
     writeln!(
         out,
-        "  channel: {}",
-        args.channel.as_deref().unwrap_or("any")
-    )?;
-    writeln!(out, "  run: {}", report.run_id)?;
-    writeln!(out, "  peer: {}", report.peer)?;
-    writeln!(
-        out,
-        "  units: rtt_ms=milliseconds mbps=megabits_per_second; offered and receive count \
-unique Chunk payload only"
+        "  指定通道  {}",
+        args.channel.as_deref().unwrap_or("全部可用通道")
     )?;
     writeln!(
         out,
-        "  scope: one fixed forward round of at most 1 MiB in 1024 chunks, sent in \
-batches of 16 to 64 without a fixed interval; both rates cover first block to last \
-block, so a short window is not a steady state and neither number is link capacity"
+        "  测量结果  共 {total} 条，完整 {complete}，失败 {failures}，样本不完整 {}",
+        total - complete - failures
     )?;
-    writeln!(out)?;
     writeln!(
         out,
-        "channels: {} (ok {}, failed {failures})",
-        report.channels.len(),
-        report.channels.len() - failures,
+        "每条路径单向发送最多 1024 块，共 1 MiB。速率按首末块之间的有效载荷计算，短时结果不代表链路容量。"
     )?;
     for channel in &report.channels {
+        let route = match channel.route {
+            Route::Direct => "直连",
+            Route::Relay => "中继",
+        };
+        let completion = match channel.completed {
+            Some(Completion::Summary) => "收到对端摘要",
+            Some(Completion::NoSummary) => "未收到对端摘要",
+            Some(Completion::ChannelTimeout) => "通道超时",
+            Some(Completion::RunTimeout) => "整轮超时",
+            Some(Completion::SendError) => "发送失败",
+            None => "未报告结束原因",
+        };
+        writeln!(
+            out,
+            "\n路径  {}（{}，{}）",
+            channel.path, channel.transport, route
+        )?;
+        writeln!(out, "  下一跳  {}", channel.next_hop)?;
+        write!(out, "  结果  {}，{completion}", channel.outcome())?;
+        if let Some(error) = &channel.error {
+            write!(out, "（{error}）")?;
+        }
         writeln!(out)?;
-        writeln!(out, "path {}", channel.path)?;
-        writeln!(out, "  transport: {}", channel.transport)?;
-        writeln!(out, "  next hop: {}", channel.next_hop)?;
-        writeln!(out, "  route: {}", channel.route)?;
-        match &channel.error {
-            Some(error) => writeln!(out, "  status: {} error={error}", channel.status)?,
-            None => writeln!(out, "  status: {}", channel.status)?,
-        }
-        match &channel.completed {
-            Some(completed) => writeln!(out, "  completed: {completed}")?,
-            None => writeln!(out, "  completed: still running")?,
-        }
         match &channel.rtt {
             Some(rtt) => writeln!(
                 out,
-                "  rtt: p50={} p95={} sent={} received={} loss={} (per request sent)",
+                "  往返时间  p50={} p95={}，请求 {} 次，收到 {} 次应答，探测丢包率 {}",
                 milliseconds(rtt.p50),
                 milliseconds(rtt.p95),
                 rtt.sent,
                 rtt.received,
-                loss(rtt),
+                loss(rtt)
             )?,
-            None => writeln!(out, "  rtt: unavailable")?,
+            None => writeln!(out, "  往返时间  暂无样本")?,
         }
+        write!(
+            out,
+            "  本端发送  {} 块，{} 字节",
+            channel.sent.chunks, channel.sent.bytes
+        )?;
         match channel.sent.window_ms {
-            Some(window) => writeln!(
-                out,
-                "  sent: {} chunks, {} unique payload bytes, first to last block {}ms",
-                channel.sent.chunks, channel.sent.bytes, window,
-            )?,
-            None => writeln!(
-                out,
-                "  sent: {} chunks, {} unique payload bytes, first to last block under 1ms \
-or unmeasured",
-                channel.sent.chunks, channel.sent.bytes,
-            )?,
-        }
-        match channel.lost_chunks {
-            Some(lost) => writeln!(
-                out,
-                "  lost: {lost} chunks not counted by the peer (loss or arrived after its \
-receive window closed)",
-            )?,
-            None => writeln!(out, "  lost: unknown until the peer reports")?,
+            Some(window) => writeln!(out, "，发送窗口 {window} ms")?,
+            None => writeln!(out, "，发送窗口不足 1 ms 或未测得")?,
         }
         match channel.offered_mbps {
-            Some(offered) => writeln!(
-                out,
-                "  offered: {offered:.3} Mbps of Chunk payload handed to the send path, \
-over the first to last block"
-            )?,
-            None => writeln!(out, "  offered: unspecified")?,
+            Some(rate) => writeln!(out, "  投送速率  {rate:.3} Mbps")?,
+            None => writeln!(out, "  投送速率  未测得")?,
         }
         match &channel.receive {
             Some(receive) => writeln!(
                 out,
-                "  receive: {} unique payload bytes, {} chunks, {}ms, {:.3} Mbps payload arrived",
-                receive.bytes, receive.packets, receive.elapsed_ms, receive.mbps,
+                "  对端接收  {} 块，{} 字节，接收窗口 {} ms，实收速率 {:.3} Mbps",
+                receive.packets, receive.bytes, receive.elapsed_ms, receive.mbps
             )?,
-            None => writeln!(out, "  receive: unavailable")?,
+            None => writeln!(out, "  对端接收  未测得接收速率")?,
+        }
+        match channel.lost_chunks {
+            Some(lost) => writeln!(
+                out,
+                "  未计入接收  {lost} 块（含丢失和接收窗口关闭后抵达的块）"
+            )?,
+            None => writeln!(out, "  未计入接收  未知")?,
         }
         if let Some(reply) = &channel.reply {
-            // 这一项始终是本端观察到的回程入站末跳，不是对端的首跳。
-            match reply.varied {
-                Some(varied) => writeln!(
+            write!(out, "  回程末跳  {} {}", reply.transport, reply.next_hop)?;
+            if let Some(varied) = reply.varied {
+                write!(
                     out,
-                    "  reply: {} inbound last hop {} at this member (varied={})",
-                    reply.transport, reply.next_hop, varied,
-                )?,
-                None => writeln!(
-                    out,
-                    "  reply: {} inbound last hop {} at this member",
-                    reply.transport, reply.next_hop,
-                )?,
+                    "（{}）",
+                    if varied {
+                        "本轮有变化"
+                    } else {
+                        "本轮未变"
+                    }
+                )?;
             }
+            writeln!(out)?;
         }
     }
     Ok(())
