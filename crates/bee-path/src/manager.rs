@@ -13,19 +13,12 @@ use bee_core::{
     path_policy::{Family, allows_family, allows_hop_count},
     transport::{TransportKind, TransportPathId},
 };
-use std::{collections::BTreeMap, fmt, io, net::IpAddr};
+use std::{collections::BTreeMap, io, net::IpAddr};
 
 /// 所有可用路径都达到了预发送节奏限制，调用方可以稍后重试。
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("AGGREGATE_PACING")]
 pub struct AggregatePacing;
-
-impl fmt::Display for AggregatePacing {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("AGGREGATE_PACING")
-    }
-}
-
-impl std::error::Error for AggregatePacing {}
 
 impl From<AggregatePacing> for Error {
     fn from(error: AggregatePacing) -> Self {

@@ -7,3 +7,4 @@ license.workspace = true
 
 [dependencies]
 bee-core = { path = "../bee-core" }
+thiserror = "2.0.21"
