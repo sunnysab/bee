@@ -539,16 +539,9 @@ fn create_file(name: &str, exclusive: bool, vnet: bool, mtu: usize) -> std::io::
     Ok(file)
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
 struct UnsupportedOffload(std::io::Error);
-
-impl std::fmt::Display for UnsupportedOffload {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, formatter)
-    }
-}
-
-impl std::error::Error for UnsupportedOffload {}
 
 fn unsupported(error: std::io::Error) -> std::io::Error {
     std::io::Error::new(ErrorKind::Unsupported, UnsupportedOffload(error))
