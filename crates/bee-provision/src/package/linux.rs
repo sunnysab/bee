@@ -1,8 +1,8 @@
 //! Linux 使用独占目录准备治理状态，再发布票据和配置。
 use super::{JoinOptions, Materials, MemberInstallation, VerifiedPackage, text};
 use crate::device::{bind_addresses, checked_config_output, write_new};
-use bee_core::{Error, Result, UncertainOperation, identity::Identity};
-use bee_node::{management, management_rpc::hex};
+use bee_core::{Error, Result, UncertainOperation, encoding::hex, identity::Identity};
+use bee_node::management;
 use std::{
     ffi::CString,
     fs::{self, DirBuilder, File},

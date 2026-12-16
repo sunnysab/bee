@@ -1,9 +1,9 @@
 //! Windows 通过受保护的目录句柄发布配置，运行时使用命名管道。
 use super::{JoinOptions, Materials, MemberInstallation, VerifiedPackage};
 use crate::device::wall;
-use bee_core::{Error, Result, identity::Identity};
+use bee_core::{Error, Result, encoding::hex, identity::Identity};
 use bee_local_config::ProtectedDir;
-use bee_node::{enrollment, management, management_rpc::hex};
+use bee_node::{enrollment, management};
 use std::{io::Write, net::SocketAddr, path::Path};
 
 pub(super) const TICKET: &str = "state/member.tckt";

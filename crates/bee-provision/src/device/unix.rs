@@ -17,10 +17,10 @@ use std::{
 use std::{io::ErrorKind, net::SocketAddr};
 /// 成员配置读取与备份的上限；超过即拒绝，不把整份文件读进内存。
 pub const MAX_MEMBER_CONFIG: usize = 64 * 1024;
-pub use bee_node::management_rpc::hex;
+pub use bee_core::encoding::hex;
 
 pub fn decode<const N: usize>(value: &str) -> Option<[u8; N]> {
-    bee_node::management_rpc::decode(value).ok()
+    bee_core::encoding::decode(value)
 }
 
 pub fn wall() -> Result<u64> {

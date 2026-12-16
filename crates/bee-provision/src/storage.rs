@@ -1,6 +1,6 @@
 //! 离线材料的受保护读取和无覆盖发布。
 use bee_core::{Error, Result, UncertainOperation};
-use bee_node::management_rpc::hex;
+use bee_core::encoding::hex;
 use std::{
     ffi::CString,
     fs::{File, OpenOptions},

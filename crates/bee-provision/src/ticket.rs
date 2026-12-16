@@ -16,7 +16,7 @@ fn bad() -> Error {
 }
 
 fn decode<const N: usize>(value: &str) -> Result<[u8; N]> {
-    bee_node::management_rpc::decode(value).map_err(|_| bad())
+    bee_core::encoding::decode(value).ok_or_else(bad)
 }
 
 fn absolute(path: &Path) -> Result<()> {
@@ -78,7 +78,7 @@ pub fn issue(authority_file: &Path, output_file: &Path, claims: TicketClaims) ->
 pub fn issue_from_file(path: &Path) -> Result<Ticket> {
     absolute(path)?;
     let config: IssueConfig =
-        bee_node::toml_config::deserialize(&read_protected(path, MAX_CONFIG)?)
+        bee_local_config::toml_config::deserialize(&read_protected(path, MAX_CONFIG)?)
             .map_err(|_| bad())?;
     issue(
         &config.authority_file,

@@ -7,6 +7,7 @@ pub mod conntrack;
 pub mod control;
 pub mod cookie;
 pub mod discovery;
+pub mod encoding;
 pub mod firewall;
 pub mod fragment;
 pub mod hop;

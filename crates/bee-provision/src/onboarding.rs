@@ -167,7 +167,7 @@ impl Profile {
     /// 校验一份已经读出的文档字节，检查项与 `load` 完全相同。生成器在写盘之前用它复核
     /// 自己要写出的字节，因此不会留下校验不通过的文档。
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
-        let tree = bee_node::toml_config::value_tree(bytes)
+        let tree = bee_local_config::toml_config::value_tree(bytes)
             .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE"))?;
         let keys_allowed = |value: &Value, allowed: &[&str]| {
             value
@@ -193,7 +193,7 @@ impl Profile {
         {
             return Err(Error::Invalid("BAD_NETWORK_PROFILE_FIELD"));
         }
-        let raw: RawProfile = bee_node::toml_config::deserialize(bytes)
+        let raw: RawProfile = bee_local_config::toml_config::deserialize(bytes)
             .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE"))?;
         if raw.alias.is_empty()
             || raw.alias.len() > MAX_ALIAS
@@ -669,7 +669,7 @@ fn member_bytes(member: &Value) -> Result<Vec<u8>> {
         } else {
             comment.to_owned()
         };
-        bee_node::toml_config::comment_field(doc.as_table_mut(), key, &comment)
+        bee_local_config::toml_config::comment_field(doc.as_table_mut(), key, &comment)
             .map_err(|_| bad())?;
     }
     for bootstrap in doc["bootstraps"]
@@ -677,31 +677,39 @@ fn member_bytes(member: &Value) -> Result<Vec<u8>> {
         .ok_or_else(bad)?
         .iter_mut()
     {
-        bee_node::toml_config::comment_section(bootstrap, "受信的引导节点。 ");
-        bee_node::toml_config::comment_field(bootstrap, "ticket_file", "引导节点的票据路径。")
+        bee_local_config::toml_config::comment_section(bootstrap, "受信的引导节点。 ");
+        bee_local_config::toml_config::comment_field(
+            bootstrap,
+            "ticket_file",
+            "引导节点的票据路径。",
+        )
             .map_err(|_| bad())?;
-        bee_node::toml_config::comment_field(bootstrap, "endpoints", "引导节点的候选地址。")
+        bee_local_config::toml_config::comment_field(
+            bootstrap,
+            "endpoints",
+            "引导节点的候选地址。",
+        )
             .map_err(|_| bad())?;
     }
     if let Some(connectivity) = doc
         .get_mut("connectivity")
         .and_then(toml_edit::Item::as_table_mut)
     {
-        bee_node::toml_config::comment_section(connectivity, "成员自动发现配置。");
+        bee_local_config::toml_config::comment_section(connectivity, "成员自动发现配置。");
         let dht = connectivity["dht"].as_table_mut().ok_or_else(bad)?;
-        bee_node::toml_config::comment_section(dht, "私有 DHT 发现与公告配置。");
+        bee_local_config::toml_config::comment_section(dht, "私有 DHT 发现与公告配置。");
         for (key, comment) in [
             ("secret_file", "私有发现密钥文件的绝对路径。"),
             ("seeds_file", "受信发现种子文件的绝对路径。"),
             ("bootstrap", "受信 DHT 引导节点地址列表。"),
             ("announce", "是否允许公告本成员。"),
         ] {
-            bee_node::toml_config::comment_field(dht, key, comment).map_err(|_| bad())?;
+            bee_local_config::toml_config::comment_field(dht, key, comment).map_err(|_| bad())?;
         }
     }
     let bytes = doc.to_string().into_bytes();
     if bytes.len() > MAX_MEMBER_CONFIG
-        || bee_node::toml_config::value_tree(&bytes).map_err(|_| bad())? != *member
+        || bee_local_config::toml_config::value_tree(&bytes).map_err(|_| bad())? != *member
     {
         return Err(bad());
     }
@@ -818,7 +826,7 @@ fn replace_config_file(path: &Path, mut member: Value, preserve_socket: bool) ->
     let replaced = (|| {
         let old = protected(path, MAX_MEMBER_CONFIG, "JOIN_CONFIG_REQUIRED")?;
         if preserve_socket {
-            let config = bee_node::toml_config::value_tree(&old)
+            let config = bee_local_config::toml_config::value_tree(&old)
                 .map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?;
             if let Some(socket) = config.get("control_socket") {
                 let path = socket
@@ -920,7 +928,7 @@ mod tests {
             None,
         ));
         let bytes = member_bytes(&member).unwrap();
-        let parsed = bee_node::toml_config::value_tree(&bytes).unwrap();
+        let parsed = bee_local_config::toml_config::value_tree(&bytes).unwrap();
         assert_eq!(parsed["alias"], "lab-home");
         assert_eq!(parsed["bind"], json!(["eno1:47817"]));
         let default_profile =

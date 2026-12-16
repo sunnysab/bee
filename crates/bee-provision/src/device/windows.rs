@@ -11,18 +11,7 @@ use std::{
 pub(crate) const MAX_MEMBER_CONFIG: usize = 64 * 1024;
 
 pub(crate) fn decode(value: &str) -> Option<[u8; 32]> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    let mut bytes = [0; 32];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(bytes)
+    bee_core::encoding::decode(value)
 }
 
 pub(crate) fn wall() -> Result<u64> {

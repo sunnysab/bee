@@ -5,7 +5,7 @@ use crate::{
     onboarding::{MAX_DHT_BOOTSTRAP, Profile, resolve_bootstrap},
 };
 use bee_core::{Error, Result, identity::network_id, transport::is_unicast_target};
-use bee_node::management_rpc::hex;
+use bee_core::encoding::hex;
 use serde_json::{Value, json};
 use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -156,15 +156,22 @@ pub fn create(request: &ProfileSpec) -> std::result::Result<CreatedProfile, Prof
             } else {
                 comment.to_owned()
             };
-            bee_node::toml_config::comment_field(document.as_table_mut(), key, &comment)
+            bee_local_config::toml_config::comment_field(document.as_table_mut(), key, &comment)
                 .map_err(|_| bad())?;
         }
     }
     let bootstrap = document["bootstrap"].as_table_mut().ok_or_else(bad)?;
-    bee_node::toml_config::comment_section(bootstrap, "固定的引导节点身份和成员票据。");
-    bee_node::toml_config::comment_field(bootstrap, "public", "引导节点的公钥。")
+    bee_local_config::toml_config::comment_section(
+        bootstrap,
+        "固定的引导节点身份和成员票据。",
+    );
+    bee_local_config::toml_config::comment_field(bootstrap, "public", "引导节点的公钥。")
         .map_err(|_| bad())?;
-    bee_node::toml_config::comment_field(bootstrap, "ticket_file", "引导节点票据的绝对路径。")
+    bee_local_config::toml_config::comment_field(
+        bootstrap,
+        "ticket_file",
+        "引导节点票据的绝对路径。",
+    )
         .map_err(|_| bad())?;
     let bytes = document.to_string().into_bytes();
     // 按设备端规则验证即将发布的完整文档。

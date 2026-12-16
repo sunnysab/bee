@@ -81,29 +81,10 @@ impl Collection {
     }
 }
 
-pub fn hex(bytes: &[u8]) -> String {
-    use fmt::Write;
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(result, "{byte:02x}");
-    }
-    result
-}
+pub use bee_core::encoding::hex;
 
 pub fn decode<const N: usize>(value: &str) -> Result<[u8; N]> {
-    if value.len() != N * 2
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(BAD);
-    }
-    let mut result = [0; N];
-    for (byte, pair) in result.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
-        *byte =
-            u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| BAD)?, 16).map_err(|_| BAD)?;
-    }
-    Ok(result)
+    bee_core::encoding::decode(value).ok_or(BAD)
 }
 
 #[derive(Clone, Copy)]

@@ -1,7 +1,6 @@
 use super::verify::{self, Materials, VerifiedPackage};
 use crate::device::{MAX_MEMBER_CONFIG, checked_directory};
-use bee_core::{Error, Result};
-use bee_node::management_rpc::hex;
+use bee_core::{Error, Result, encoding::hex};
 use std::path::{Path, PathBuf};
 use toml_edit::value;
 

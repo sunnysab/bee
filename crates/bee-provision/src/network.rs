@@ -1,6 +1,6 @@
 pub(crate) mod member;
 use bee_core::{
-    Error, Result, UncertainOperation,
+    Error, Result, UncertainOperation, encoding::hex,
     identity::network_id,
     ipam::{Cidr, random_ula48, validate_pool},
     management::{Op, OperationClaims, PERMANENT, PoolId, PoolKind, SetIpPool, State},
@@ -45,10 +45,6 @@ impl From<std::io::Error> for CreateError {
     fn from(error: std::io::Error) -> Self {
         Self::Core(error.into())
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn nonzero() -> Result<[u8; 16]> {
