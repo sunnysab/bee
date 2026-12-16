@@ -142,7 +142,12 @@ fn result(error_prefix: &str, result: bee_core::Result<()>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error_prefix}: {error}");
-            ExitCode::FAILURE
+            let code = if matches!(error, bee_core::Error::OutcomeUnknown { .. }) {
+                4
+            } else {
+                1
+            };
+            ExitCode::from(code)
         }
     }
 }

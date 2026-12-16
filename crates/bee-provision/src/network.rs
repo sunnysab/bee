@@ -1,6 +1,6 @@
 pub(crate) mod member;
 use bee_core::{
-    Error, Result,
+    Error, Result, UncertainOperation,
     identity::network_id,
     ipam::{Cidr, random_ula48, validate_pool},
     management::{Op, OperationClaims, PERMANENT, PoolId, PoolKind, SetIpPool, State},
@@ -278,7 +278,13 @@ pub fn create_network(
         };
     }
     if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
-        let _ = fs::remove_dir_all(output);
+        if let Err(rollback) = fs::remove_dir_all(output) {
+            return Err(
+                UncertainOperation::ProvisionPublish
+                    .caused_by_path(output, rollback)
+                    .into(),
+            );
+        }
         return Err(error.into());
     }
     Ok(NetworkCreated {

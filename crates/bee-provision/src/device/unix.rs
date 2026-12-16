@@ -1,5 +1,5 @@
 use bee_core::{
-    Error, Result,
+    Error, Result, UncertainOperation,
     membership::{TICKET_LEN, Ticket},
 };
 use std::{
@@ -238,7 +238,9 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
             .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
         bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
         if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
-            let _ = fs::remove_file(path);
+            if let Err(rollback) = fs::remove_file(path) {
+                return Err(UncertainOperation::ProvisionPublish.caused_by_path(path, rollback));
+            }
             return Err(error.into());
         }
         Ok(())

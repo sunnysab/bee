@@ -1,5 +1,5 @@
 //! Explicit protected identity files. Loading never silently creates or replaces a key.
-use bee_core::{Error, Result, identity::Identity};
+use bee_core::{Error, Result, UncertainOperation, identity::Identity};
 use std::{
     fs::{File, OpenOptions},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -40,12 +40,13 @@ pub fn create(path: &Path) -> Result<Identity> {
         let identity = Identity::generate()?;
         identity.write_private(&mut file)?;
         file.sync_all()?;
-        File::open(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?
-        .sync_all()?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Err(error) = File::open(parent).and_then(|directory| directory.sync_all()) {
+            return Err(UncertainOperation::ProvisionPublish.caused_by_path(parent, error));
+        }
         Ok(identity)
     })();
     finish(&file, result)

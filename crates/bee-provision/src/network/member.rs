@@ -2,7 +2,7 @@
 use super::{hex, write_file};
 use crate::device::protected;
 use bee_core::{
-    Error, Result,
+    Error, Result, UncertainOperation,
     identity::{network_id, node_id},
     ipam::Cidr,
     management::{
@@ -398,14 +398,11 @@ fn issue(
         }
         return Err(error);
     }
-    if File::open(network_parent)
-        .and_then(|dir| dir.sync_all())
-        .is_err()
-        || File::open(&output_parent)
-            .and_then(|dir| dir.sync_all())
-            .is_err()
-    {
-        return Err(Error::Invalid("PROVISION_PUBLISH_UNCERTAIN"));
+    if let Err(error) = File::open(network_parent).and_then(|dir| dir.sync_all()) {
+        return Err(UncertainOperation::ProvisionPublish.caused_by_path(network_parent, error));
+    }
+    if let Err(error) = File::open(&output_parent).and_then(|dir| dir.sync_all()) {
+        return Err(UncertainOperation::ProvisionPublish.caused_by_path(&output_parent, error));
     }
     Ok(MemberPackage {
         directory: out.to_path_buf(),

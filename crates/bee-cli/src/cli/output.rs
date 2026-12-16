@@ -93,7 +93,12 @@ pub(super) fn report(
         Ok(value) => value,
         Err(error) => {
             eprintln!("{error_prefix}: {error}");
-            return ExitCode::FAILURE;
+            let code = if matches!(error, bee_core::Error::OutcomeUnknown { .. }) {
+                4
+            } else {
+                1
+            };
+            return ExitCode::from(code);
         }
     };
     if !json && let Some(fields) = value.as_object_mut() {

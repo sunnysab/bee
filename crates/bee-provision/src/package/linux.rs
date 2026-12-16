@@ -1,7 +1,7 @@
 //! Linux 使用独占目录准备治理状态，再发布票据和配置。
 use super::{JoinOptions, Materials, MemberInstallation, VerifiedPackage, text};
 use crate::device::{bind_addresses, checked_config_output, write_new};
-use bee_core::{Error, Result, identity::Identity};
+use bee_core::{Error, Result, UncertainOperation, identity::Identity};
 use bee_node::{management, management_rpc::hex};
 use std::{
     ffi::CString,
@@ -105,8 +105,12 @@ pub(super) fn publish(
                 return Err(error);
             }
             if let Err(error) = File::open(directory).and_then(|dir| dir.sync_all()) {
-                let _ = fs::remove_file(ticket_path);
-                let _ = fs::remove_file(config_path);
+                if let Err(rollback) = fs::remove_file(ticket_path)
+                    .and_then(|()| fs::remove_file(config_path))
+                {
+                    return Err(UncertainOperation::ProvisionPublish
+                        .caused_by_path(directory, rollback));
+                }
                 return Err(error.into());
             }
             Ok(())

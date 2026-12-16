@@ -113,8 +113,13 @@ pub(super) fn run(command: Command) -> ExitCode {
     let package = match result {
         Ok(package) => package,
         Err(error) => {
+            let exit = if matches!(error, Error::OutcomeUnknown { .. }) {
+                4
+            } else {
+                1
+            };
             eprintln!("{code}: {error}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(exit);
         }
     };
     if json {

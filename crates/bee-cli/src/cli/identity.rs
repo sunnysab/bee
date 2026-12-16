@@ -28,7 +28,12 @@ pub(super) fn run(command: Command) -> ExitCode {
         Ok(identity) => identity,
         Err(error) => {
             eprintln!("PROVISION_FAILED: {error}");
-            return ExitCode::FAILURE;
+            let code = if matches!(error, bee::Error::OutcomeUnknown { .. }) {
+                4
+            } else {
+                1
+            };
+            return ExitCode::from(code);
         }
     };
     let public = hex(&identity.public);

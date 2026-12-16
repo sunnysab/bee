@@ -168,4 +168,4 @@ profile 本身须是 root 或调用方所有、权限 0600、≤64 KiB 的普通
 
 `--config-output` 仅决定文件写到哪里，不修改 systemd 单元，也不重启服务。随包模板通过注册表选取成员配置。以 `office` 为例，入网时指定 `--instance office --config-output /etc/bee/member/office/member.toml`，以 `bee` 身份执行，再按[原生软件包指南](../packaging/README.md#安装后的人工步骤)建立注册项。该选项的直属父目录须已存在、属于执行用户且不允许组和其他用户访问。离线成员包方式同样支持该选项，缺省也写入 `<state-dir>/member.toml`。不同路径的文件彼此独立，修改状态目录里的文件不会改变服务读取的配置。已有目标文件时不要直接重复首次入网；票据方式可用 `--replace-config` 替换目标配置并将旧文件保存为 `<name>.previous`，离线成员包方式不支持该选项。
 
-配置、票据和身份必须具有各自要求的属主和权限。不覆盖是默认行为；遇到 `PROVISION_PUBLISH_UNCERTAIN`，目标可能已经完整发布，核验实际文件，不要盲目重试或覆盖。旧身份状态丢失不是票据续签能修复的问题，见[备份与恢复](operations.md)。
+配置、票据和身份必须具有各自要求的属主和权限。不覆盖是默认行为；遇到 `PROVISION_PUBLISH_UNCERTAIN`（CLI 以退出码 4 结束），目标可能已经完整发布，核验实际文件，不要盲目重试或覆盖。旧身份状态丢失不是票据续签能修复的问题，见[备份与恢复](operations.md)。

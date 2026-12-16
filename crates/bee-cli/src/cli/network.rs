@@ -56,8 +56,16 @@ fn create(options: Create) -> ExitCode {
     let created = match bee::network::create(&options.name, &cidrs, group, &options.output) {
         Ok(created) => created,
         Err(error) => {
+            let code = if matches!(
+                &error,
+                bee::network::CreateError::Core(bee::Error::OutcomeUnknown { .. })
+            ) {
+                4
+            } else {
+                1
+            };
             eprintln!("NETWORK_CREATE_FAILED: {error}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(code);
         }
     };
     if options.json {

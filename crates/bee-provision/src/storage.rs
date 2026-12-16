@@ -1,5 +1,5 @@
 //! 离线材料的受保护读取和无覆盖发布。
-use bee_core::{Error, Result};
+use bee_core::{Error, Result, UncertainOperation};
 use bee_node::management_rpc::hex;
 use std::{
     ffi::CString,
@@ -81,9 +81,9 @@ pub(crate) fn publish_new(path: &Path, bytes: &[u8], prefix: &str) -> Result<()>
         let target = CString::new(destination.as_os_str().as_bytes()).map_err(|_| bad())?;
         bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &source, libc::AT_FDCWD, &target)?;
         published = true;
-        File::open(&parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|_| Error::Invalid("PROVISION_PUBLISH_UNCERTAIN"))?;
+        if let Err(error) = File::open(&parent).and_then(|directory| directory.sync_all()) {
+            return Err(UncertainOperation::ProvisionPublish.caused_by_path(&parent, error));
+        }
         Ok(())
     })();
     if !published {

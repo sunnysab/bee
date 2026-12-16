@@ -59,6 +59,7 @@ pub enum UncertainOperation {
     Control,
     Management,
     RejoinPublish,
+    ProvisionPublish,
 }
 
 impl UncertainOperation {
@@ -67,6 +68,7 @@ impl UncertainOperation {
             Self::Control => "CONTROL_RESULT_UNKNOWN",
             Self::Management => "RESULT_UNKNOWN",
             Self::RejoinPublish => "REJOIN_PUBLISH_UNCERTAIN",
+            Self::ProvisionPublish => "PROVISION_PUBLISH_UNCERTAIN",
         }
     }
 
@@ -76,6 +78,29 @@ impl UncertainOperation {
             source: source.into(),
         }
     }
+
+    /// 结果未知时保留目标路径和底层错误，外层只显示稳定错误码。
+    pub fn caused_by_path(
+        self,
+        path: &std::path::Path,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Error {
+        Error::OutcomeUnknown {
+            operation: self,
+            source: Box::new(PathContextError {
+                path: path.to_path_buf(),
+                source: Box::new(source),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{}: {}", path.display(), source)]
+struct PathContextError {
+    path: std::path::PathBuf,
+    #[source]
+    source: Box<dyn std::error::Error + Send + Sync>,
 }
 
 /// 不同来源的容量拒绝需要不同的处理方式。仅治理写入耗尽会触发治理停写。
