@@ -13,6 +13,7 @@ use crate::{Error, NetworkId, NodeId, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod checkpoint;
+pub(super) use checkpoint::MAX_HISTORY_ROWS;
 #[cfg(test)]
 mod path_policy_tests;
 
@@ -94,7 +95,7 @@ pub struct State {
     /// Encoded bytes of `commits` including each `u16` length prefix. Kept incrementally so
     /// the capacity gate never walks the log, and reset by `compact`.
     commit_bytes: usize,
-    /// Bytes the fact rows of `material_data` occupy, kept exact by `materialize`.
+    /// 检查点事实行的实际大小，加上后续每个操作的事实行预算。
     fact_bytes: usize,
     commit_ids: BTreeMap<u64, CommitId>,
     checkpoint: Option<Vec<u8>>,
@@ -1528,8 +1529,7 @@ impl State {
         self.head_at = at;
         // Both sizes were proved by the capacity gate; nothing mutates before it passes.
         self.commit_bytes += bytes;
-        // One row per op, which over-states once a later op replaces the subject; the gate's
-        // exact fallback handles the boundary, so this never admits an oversized image.
+        // 两次压缩之间按每个操作一行保守计费，压缩时按实际保留的行重新计算。
         self.fact_bytes += fact;
         self.commits.insert(commit.seq, commit);
         Apply::Inserted

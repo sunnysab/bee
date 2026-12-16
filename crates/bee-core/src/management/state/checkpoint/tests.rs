@@ -501,10 +501,10 @@ fn compaction_returns_the_whole_commit_budget() {
     state.compact(&root()).unwrap();
     assert_eq!(state.commit_bytes, 0, "compaction clears the log budget");
     assert!(state.image_size() < before);
-    // Compaction releases the image budget only. `ops`, `commit_ids`, `authors` and the fact
-    // rows all survive, so the material budget — the one that binds first — is unchanged, and
-    // compaction can never recover a capacity latch.
-    assert_eq!(state.usage().material_used, material_before);
+    // 同一条规则覆盖了七次，保留全部操作历史和一行当前规则。
+    let released = 7 * (FACT_FIXED + rule(1).encode().unwrap().len());
+    assert_eq!(state.usage().material_used, material_before - released);
+    assert_eq!(state.material_size(), state.material_data().unwrap().len());
     assert_eq!(state.usage().ops, 8);
     eprintln!(
         "compact: material {material_before} -> {} (limit {}), image {} -> {} (limit {})",
@@ -704,6 +704,7 @@ fn restored_snapshot_accounts_the_facts_it_was_encoded_from() {
     let snapshot = state.compact(&root()).unwrap();
     let restored = State::decode_snapshot(&snapshot, NET, root().public(), 1).unwrap();
     let exact = restored.material_data().unwrap().len();
+    assert_eq!(state.material_size(), exact);
     assert_eq!(
         restored.material_size(),
         exact,

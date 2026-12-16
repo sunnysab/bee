@@ -51,17 +51,8 @@ pub const MAX_SNAPSHOT: usize = 4 * 1024 * 1024 + 128;
 pub const MAX_PARENTS: usize = 4;
 pub const MAX_ACTION: usize = 256;
 
-/// Decode ceiling for one `GOVL` image. It is deliberately *not* the write gate: a write is
-/// refused by encoded size (`State::capacity`). This bound only has to sit above every image
-/// the gate can produce, so it can never fire first.
-///
-/// The smallest legal commit is `2 + 118 + 175 + 1 = 296` bytes, so an 8 MiB image holds at
-/// most `(8 MiB - 61) / 296 = 28_339` of them. The material budget cannot bind tighter than
-/// that: its per-op rows are `40 (commit id) + 40 (op) + 40 (author seq) = 120` bytes, and a
-/// fact row is at least `98 + 1 = 99`, so the heaviest legal op costs `219` material bytes
-/// against 4 MiB, which still fits `> 19_000`. A measured chain of 74-byte ops closes on the
-/// material budget at 14_363 ops, well under this ceiling.
-pub const MAX_COMMITS: usize = 28_339;
+/// 每次提交永久占用提交指纹、操作序号和作者序号三行。压缩后仍需解码全部历史。
+pub const MAX_COMMITS: usize = state::MAX_HISTORY_ROWS;
 pub const MAX_AUTHORS: usize = 128;
 pub const MAX_CAPABILITIES: usize = 512;
 pub use crate::membership::{MAX_MEMBER_SLOTS, MAX_MEMBERS};
@@ -451,11 +442,7 @@ pub struct Diagnostic {
     pub subject: [u8; 32],
 }
 
-/// Byte-budget consumption of one state, from the counters the write gate decides on.
-///
-/// `material_used` is the gate's estimate: it counts one fact row per op ever committed, so
-/// it can over-state (never under-state) after an upsert replaced a subject. `image_used` is
-/// exact. The limits are the encoded budgets, not a derived op count.
+/// 写入判定使用的字节数。镜像精确计量，材料从最近的检查点起按新增操作保守估算。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
     pub ops: usize,

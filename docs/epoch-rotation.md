@@ -18,7 +18,7 @@ bee member status --json | jq '.management'
 "unavailable_reason": "capacity"
 ```
 
-它**持久且不可回滚**：进程重启读回同一个标志，`compact()` 只释放 image 预算（实测 material 前后不变），而 image 预算永不先耗尽；`install_snapshot` 在不可用时直接拒绝，且后继快照必须包含全部旧项（`ensure_successor`），所以连根签发的 SNAP 也减不掉 material。
+节点会持久保存这个标志。重启后仍会拒绝压缩和安装快照。正常运行期间压缩可以释放旧日志和被覆盖记录占用的预算，但会保留全部历史索引。
 
 同一字段的其他取值不要换 epoch：
 

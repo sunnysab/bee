@@ -26,6 +26,10 @@ pub(super) const DIAGNOSTIC_ROW: usize = 33;
 const MATERIAL_FIXED: usize = 8 + 2 + 2 + 2 + 2;
 /// One `ops` fingerprint (`op_id` and `seq`) or one per-author sequence row, both `32 + 8`.
 const OPS_ROW: usize = 40;
+const HISTORY_BYTES: usize = 3 * OPS_ROW;
+pub(in crate::management) const MAX_HISTORY_ROWS: usize =
+    (MAX_MATERIAL - MATERIAL_FIXED) / HISTORY_BYTES;
+const _: () = assert!(MAX_HISTORY_ROWS <= u16::MAX as usize);
 /// One materialized fact before its action body: `op_id`, author, proof and `u16` length.
 pub(super) const FACT_FIXED: usize = 32 + 32 + 32 + 2;
 /// One author table row before its sequence rows: the principal and their count.
@@ -167,6 +171,10 @@ impl State {
     pub fn compact(&mut self, root: &Identity) -> Result<Vec<u8>> {
         ensure(!self.unavailable && root.public() == self.root)?;
         let data = self.material_data()?;
+        let fact_bytes = data
+            .len()
+            .checked_sub(self.history_size())
+            .ok_or(Error::Invalid("MANAGEMENT_BAD_STATE"))?;
         let mut out = b"SNAP".to_vec();
         out.extend(SNAPSHOT_SCHEMA.to_be_bytes());
         out.extend(self.network);
@@ -176,6 +184,7 @@ impl State {
         out.extend((data.len() as u32).to_be_bytes());
         out.extend(data);
         sign(root, SNAPSHOT_DOMAIN, &mut out);
+        self.fact_bytes = fact_bytes;
         self.checkpoint = Some(out.clone());
         self.commits.clear();
         self.commit_bytes = 0;
@@ -383,30 +392,16 @@ impl State {
             + DIAGNOSTIC_ROW * self.diagnostics.len()
     }
 
-    /// Approximate length of `material_data`, the signed payload a compacted snapshot
-    /// carries. It is one `commit_ids` row, one `ops` row and one per-author sequence row
-    /// per op, plus one fact row per op ever committed. That last term over-states once a
-    /// later op replaces a subject, so this never under-counts.
-    pub(super) fn material_size(&self) -> usize {
-        MATERIAL_FIXED
-            + 3 * OPS_ROW * self.ops.len()
-            + AUTHOR_FIXED * self.authors.len()
-            + self.fact_bytes
+    /// 检查点的固定字段、作者表头和不可裁剪的操作历史。
+    fn history_size(&self) -> usize {
+        MATERIAL_FIXED + HISTORY_BYTES * self.ops.len() + AUTHOR_FIXED * self.authors.len()
     }
 
-    /// Whether one more op by `author`, carrying `parents` claims and `action_len` action
-    /// bytes, still fits both budgets. This is the only capacity that can refuse a write;
-    /// the decode ceiling is above both.
-    ///
-    /// The image term mirrors [`super::codec::commit_len`] exactly, including the `32` bytes
-    /// per proof parent: under-counting it would let `accept` publish a commit that
-    /// `encode_store` then refuses, which permanently disables the plane.
-    ///
-    /// The material estimate counts one fact row per op ever committed. A fact row vanishes
-    /// when a later op replaces its subject, so the estimate can only over-state: it may
-    /// close the gate slightly early on an upsert-heavy history, never too late. Both
-    /// budgets stay `O(1)` and, for realistic action sizes, the material budget is what
-    /// closes the gate before the 8 MiB image does.
+    pub(super) fn material_size(&self) -> usize {
+        self.history_size() + self.fact_bytes
+    }
+
+    /// 镜像按含父操作的封签长度计费。材料按检查点的实际内容加后续操作逐行估算。
     pub(super) fn admits(&self, author: PrincipalId, parents: usize, action_len: usize) -> bool {
         if !matches!(action_len, 1..=MAX_ACTION) || parents > MAX_PARENTS {
             return false;
@@ -436,7 +431,7 @@ impl State {
         } else {
             AUTHOR_FIXED
         };
-        let extra = 3 * OPS_ROW + FACT_FIXED + action_len + author_row;
+        let extra = HISTORY_BYTES + FACT_FIXED + action_len + author_row;
         (self.material_size() + extra > MAX_MATERIAL).then_some(CapacityKind::Material)
     }
 

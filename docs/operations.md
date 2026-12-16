@@ -203,13 +203,13 @@ Policy 全局最多 1024 事件、每 key 128、每事件 16 个父项；达到�
 
 ### 治理日志容量与前向兼容
 
-写入按编码后的镜像大小判定，不按提交条数；`MAX_COMMITS = 28_339` 只是解码上限（最小合法 commit 296 字节，`(8 MiB - 61) / 296`），须高于任何合法镜像，否则会出现「写得进、读不回」。
+治理写入同时检查 4 MiB 的快照材料预算和 8 MiB 存储槽的镜像预算。每条操作至少保留提交指纹、操作序号、作者序号三行，共 120 字节。解码上限由材料预算推导，实际可写入数量还取决于操作大小、授权证明和各业务表的容量。
 
-前向兼容不可逆。旧版本把 4096 条当作硬上限；读到超过 4096 条提交的 `state_file` 时，解码在 `Reader::count` 处失败并被 `decode_slot` 映射为 `MANAGEMENT_STATE_CORRUPT`。`Store::open` 要求两槽都可解码，因此**拒绝启动**而不是降级。一旦治理日志越过 4096 条，旧二进制无法再读该文件；降级必须先备份并回到未越界的状态，不能靠删槽或改文件头。升级前确认整个成员集合都已更新。
+压缩保留全部历史索引和当前事实，包括撤销记录。它清除旧提交日志，并按保留的事实行重新计算材料用量。反复覆盖同一条规则时，压缩可以释放多计的空间。查看 `node.status` 的 `management.capacity` 确认两项用量。
 
-两个预算里 **material（4 MiB）总先于 image（8 MiB）耗尽**：每条 op 的 material 成本是 `120 + fact`（至少 `218`），image 成本是 `321 + 32·parents + action`，而 material 预算恰为 image 的一半，故对任意 action 长度都有 `material/op > image/op × 0.5`。结论：不会出现 image 先满而 material 尚余的镜像。
+升级前确认所有副本都能读取新状态。旧版本可能在 4096 条提交、28,339 条历史记录或旧表容量处拒绝启动。不要通过删除存储槽或修改文件头降级。
 
-容量耗尽会在 `node.status` 的 `management.unavailable_reason` 上报告为 `capacity`，并附四个预算数字（`management.capacity`）；这是 member socket 也读得到、冻结后仍可读的字段，见[管理 API](management-api.md#治理容量与不可用原因)。节点无法自救，只能换 epoch。`compact` 只释放 image 预算（实测 material 前后不变），而 image 预算永不先耗尽；`install_snapshot` 在不可用时拒绝，且后继快照的 `ops`/`commit_ids` 必须包含全部旧项（`ensure_successor`），所以根签发的 SNAP 也不能减少 material。新的 epoch 使用独立 `state_file` 与存储前缀，是唯一重置路径，须由治理根发布，不能用删文件代替。具体步骤、能自动化的边界与回滚见[换 epoch](epoch-rotation.md)；离线工具为 `bee admin governance epoch-inspect`、`epoch-export`、`epoch-plan`、`epoch-backup`、`epoch-apply`。
+如果 `management.unavailable_reason` 已经是 `capacity`，节点会持久保留停写状态，重启、压缩和安装快照都无法解除。新的 epoch 使用独立 `state_file` 与存储前缀，是唯一重置路径，须由治理根发布，不能用删文件代替。具体步骤、能自动化的边界与回滚见[换 epoch](epoch-rotation.md)；离线工具为 `bee admin governance epoch-inspect`、`epoch-export`、`epoch-plan`、`epoch-backup`、`epoch-apply`。
 
 ## 备份与恢复
 
