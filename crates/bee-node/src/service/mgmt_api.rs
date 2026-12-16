@@ -181,17 +181,122 @@ fn valid_request_key(key: &str) -> bool {
     (16..=128).contains(&key.len()) && key.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
 }
 
-pub(super) use super::control::error;
+pub(super) use super::control::{error, error_with_reason};
 fn result(id: Value, value: Value) -> Value {
     json!({"v":1,"id":id,"result":value})
 }
 
-fn governance_code(reason: GovernanceError) -> &'static str {
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+enum RpcFailure {
+    #[error("Request parameters are invalid")]
+    InvalidArgument,
+    #[error("The requested object does not exist")]
+    NotFound,
+    #[error("The request conflicts with the current state")]
+    Conflict,
+    #[error("A capacity or queue limit was reached")]
+    ResourceExhausted,
+    #[error("The operation is rate limited")]
+    RateLimited,
+    #[error("No signer or signing authority is available")]
+    SignerUnavailable,
+    #[error("No usable management view")]
+    ManagementUnavailable,
+    #[error("Method or feature unavailable")]
+    Unsupported,
+    #[error("Invalid signature or insufficient governance permission")]
+    PermissionDenied,
+    #[error("The supplied version is not current")]
+    StaleVersion,
+    #[error("Commit not observed before the deadline")]
+    WaitTimeout,
+    #[error("List changed or cursor expired; start again")]
+    CursorExpired,
+    #[error("This key was used with different parameters")]
+    IdempotencyConflict,
+    #[error("This configuration field cannot be changed live")]
+    RestartRequired,
+    #[error("The request exceeds the admin frame or package limit")]
+    RequestTooLarge,
+    #[error("A required prior operation is not synchronized yet")]
+    MissingDependency,
+    #[error("The new identity may have been published; inspect existing state only")]
+    RejoinPublishUncertain,
+    #[error("The request outcome is unknown")]
+    ResultUnknown,
+    #[error("The operation could not be completed")]
+    Internal,
+    #[error("The rejoin proof is invalid")]
+    RejoinBadProof,
+    #[error("The rejoin context does not match the current network or epoch")]
+    RejoinContextMismatch,
+    #[error("The identity has already been used")]
+    RejoinIdentityReused,
+    #[error("The rejoin session has expired")]
+    RejoinSessionExpired,
+    #[error("The rejoin target already exists")]
+    RejoinTargetExists,
+    #[error("A rejoin attempt is already in progress")]
+    RejoinBusy,
+    #[error("A configuration reload is already in progress")]
+    ReloadBusy,
+    #[error("Another service commit is in progress")]
+    ServiceCommitBusy,
+    #[error("The service sequence space is exhausted")]
+    ServiceSequenceExhausted,
+    #[error("The service state could not be persisted")]
+    ServicePersistenceFailed,
+    #[error("The management worker is unavailable")]
+    ManagementWorkerUnavailable,
+    #[error("The governance proposal queue is full")]
+    ManagementProposalQueueFull,
+    #[error("A governance write is already in progress")]
+    ManagementWriteBusy,
+}
+
+impl RpcFailure {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::InvalidArgument => "INVALID_ARGUMENT",
+            Self::NotFound | Self::RejoinSessionExpired => "NOT_FOUND",
+            Self::Conflict
+            | Self::RejoinContextMismatch
+            | Self::RejoinIdentityReused
+            | Self::RejoinTargetExists => "CONFLICT",
+            Self::ResourceExhausted
+            | Self::RejoinBusy
+            | Self::ReloadBusy
+            | Self::ServiceCommitBusy
+            | Self::ServiceSequenceExhausted
+            | Self::ManagementProposalQueueFull
+            | Self::ManagementWriteBusy => "RESOURCE_EXHAUSTED",
+            Self::RateLimited => "RATE_LIMITED",
+            Self::SignerUnavailable => "SIGNER_UNAVAILABLE",
+            Self::ManagementUnavailable | Self::ManagementWorkerUnavailable => {
+                "MANAGEMENT_UNAVAILABLE"
+            }
+            Self::Unsupported => "UNSUPPORTED",
+            Self::PermissionDenied | Self::RejoinBadProof => "PERMISSION_DENIED",
+            Self::StaleVersion => "STALE_VERSION",
+            Self::WaitTimeout => "WAIT_TIMEOUT",
+            Self::CursorExpired => "CURSOR_EXPIRED",
+            Self::IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
+            Self::RestartRequired => "RESTART_REQUIRED",
+            Self::RequestTooLarge => "REQUEST_TOO_LARGE",
+            Self::MissingDependency => "MISSING_DEPENDENCY",
+            Self::RejoinPublishUncertain => "REJOIN_PUBLISH_UNCERTAIN",
+            Self::ResultUnknown => "RESULT_UNKNOWN",
+            Self::Internal | Self::ServicePersistenceFailed => "INTERNAL",
+        }
+    }
+}
+
+fn governance_code(reason: GovernanceError) -> RpcFailure {
     use GovernanceError::*;
     match reason {
-        NotEnabled | Unavailable | ViewUnavailable => "MANAGEMENT_UNAVAILABLE",
-        MissingDependency => "MISSING_DEPENDENCY",
-        UnknownMember | UnknownRule => "NOT_FOUND",
+        NotEnabled | Unavailable | ViewUnavailable => RpcFailure::ManagementUnavailable,
+        MissingDependency => RpcFailure::MissingDependency,
+        UnknownMember | UnknownRule => RpcFailure::NotFound,
         AlreadySubmitted
         | StaleRule
         | MissingRuleParent
@@ -207,107 +312,106 @@ fn governance_code(reason: GovernanceError) -> &'static str {
         | RootEquivocation
         | PathVersionConflict
         | FirewallVersionConflict
-        | PeeringVersionConflict => "CONFLICT",
+        | PeeringVersionConflict => RpcFailure::Conflict,
         InvalidProof | MemberDataDenied | AclDenied | ProofRequired | ProofSubjectMismatch
         | ProofDepthExceeded | ExpiredCapability | RevokedCapability | ScopeForbidden
         | ScopeEscalation | MaskEscalation | TermEscalation | Denied | AuthorIsolated
-        | MissingPermission => "PERMISSION_DENIED",
+        | MissingPermission => RpcFailure::PermissionDenied,
     }
 }
 
 fn failure(id: Value, failure: Error) -> Value {
+    let reason = failure.code();
     let code = match failure {
-        Error::Invalid(
-            code @ ("INVALID_ARGUMENT"
-            | "IDEMPOTENCY_CONFLICT"
-            | "STALE_VERSION"
-            | "WAIT_TIMEOUT"
-            | "CURSOR_EXPIRED"
-            | "RESOURCE_EXHAUSTED"
-            | "RESTART_REQUIRED"
-            | "NOT_FOUND"
-            | "CONFLICT"
-            | "UNSUPPORTED"
-            | "PERMISSION_DENIED"
-            | "SIGNER_UNAVAILABLE"
-            | "INTERNAL"
-            | "REQUEST_TOO_LARGE"),
-        ) => code,
+        Error::Invalid("INVALID_ARGUMENT") => RpcFailure::InvalidArgument,
+        Error::Invalid("IDEMPOTENCY_CONFLICT") => RpcFailure::IdempotencyConflict,
+        Error::Invalid("STALE_VERSION") => RpcFailure::StaleVersion,
+        Error::Invalid("WAIT_TIMEOUT") => RpcFailure::WaitTimeout,
+        Error::Invalid("CURSOR_EXPIRED") => RpcFailure::CursorExpired,
+        Error::Invalid("RESOURCE_EXHAUSTED") => RpcFailure::ResourceExhausted,
+        Error::Invalid("RESTART_REQUIRED") => RpcFailure::RestartRequired,
+        Error::Invalid("NOT_FOUND") => RpcFailure::NotFound,
+        Error::Invalid("CONFLICT") => RpcFailure::Conflict,
+        Error::Invalid("UNSUPPORTED") => RpcFailure::Unsupported,
+        Error::Invalid("PERMISSION_DENIED") => RpcFailure::PermissionDenied,
+        Error::Invalid("SIGNER_UNAVAILABLE") => RpcFailure::SignerUnavailable,
+        Error::Invalid("INTERNAL") => RpcFailure::Internal,
+        Error::Invalid("REQUEST_TOO_LARGE") => RpcFailure::RequestTooLarge,
+        Error::Invalid("MANAGEMENT_WORKER_BUSY_OR_STOPPED" | "MANAGEMENT_WORKER_STOPPED") => {
+            RpcFailure::ManagementWorkerUnavailable
+        }
         Error::Invalid(
             "SERVICE_STATE_UNAVAILABLE"
             | "GUEST_STATE_UNAVAILABLE"
             | "SERVICE_STATE_POISONED"
             | "SERVICE_COMMIT_STOPPED"
-            | "POLICY_UNAVAILABLE"
-            | "MANAGEMENT_WORKER_BUSY_OR_STOPPED"
-            | "MANAGEMENT_WORKER_STOPPED",
-        ) => "MANAGEMENT_UNAVAILABLE",
-        Error::Invalid("SERVICE_SEQUENCE_EXHAUSTED") => "RESOURCE_EXHAUSTED",
-        Error::Invalid("SERVICE_PERSISTENCE_FAILED") => "INTERNAL",
-        Error::Invalid("REJOIN_BAD_PROOF") => "PERMISSION_DENIED",
-        Error::Invalid("REJOIN_CONTEXT_MISMATCH" | "REJOIN_IDENTITY_REUSED") => "CONFLICT",
-        Error::Invalid(reason @ ("TRANSIT_ISSUER_DENIED" | "PEERING_ISSUER_UNAVAILABLE")) => {
-            return error(id, "SIGNER_UNAVAILABLE", reason);
+            | "POLICY_UNAVAILABLE",
+        ) => RpcFailure::ManagementUnavailable,
+        Error::Invalid("SERVICE_SEQUENCE_EXHAUSTED") => RpcFailure::ServiceSequenceExhausted,
+        Error::Invalid("SERVICE_PERSISTENCE_FAILED") => RpcFailure::ServicePersistenceFailed,
+        Error::Invalid("REJOIN_BAD_PROOF") => RpcFailure::RejoinBadProof,
+        Error::Invalid("REJOIN_CONTEXT_MISMATCH") => RpcFailure::RejoinContextMismatch,
+        Error::Invalid("REJOIN_IDENTITY_REUSED") => RpcFailure::RejoinIdentityReused,
+        Error::Invalid("TRANSIT_ISSUER_DENIED" | "PEERING_ISSUER_UNAVAILABLE") => {
+            RpcFailure::SignerUnavailable
         }
         Error::Invalid(
-            reason @ ("TRANSIT_APPROVAL_DENIED"
+            "TRANSIT_APPROVAL_DENIED"
             | "TRANSIT_SCOPE_DENIED"
             | "TRANSIT_REVISION_DENIED"
             | "TRANSIT_HOLDER_DENIED"
             | "PEERING_MEMBER_INACTIVE"
             | "PEERING_APPROVAL_REQUIRED"
-            | "PEERING_ISSUER_NOT_DELEGATED"),
-        ) => {
-            return error(id, "PERMISSION_DENIED", reason);
+            | "PEERING_ISSUER_NOT_DELEGATED",
+        ) => RpcFailure::PermissionDenied,
+        Error::Invalid("PEERING_BAD_VIEW" | "PEERING_CLOCK_ROLLBACK") => {
+            RpcFailure::ManagementUnavailable
         }
-        Error::Invalid(reason @ ("PEERING_BAD_VIEW" | "PEERING_CLOCK_ROLLBACK")) => {
-            return error(id, "MANAGEMENT_UNAVAILABLE", reason);
-        }
-        Error::Invalid("MANAGEMENT_GUEST_DUAL_STACK_REQUIRED") => "CONFLICT",
-        Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT") => "PERMISSION_DENIED",
+        Error::Invalid("MANAGEMENT_GUEST_DUAL_STACK_REQUIRED") => RpcFailure::Conflict,
+        Error::Invalid("GUEST_WRONG_MEMBER_ENDPOINT") => RpcFailure::PermissionDenied,
         Error::Invalid("SERVICE_NOT_ENABLED" | "SERVICE_REQUIRES_ENROLLMENT") => {
-            "SIGNER_UNAVAILABLE"
+            RpcFailure::SignerUnavailable
         }
-        Error::Invalid("SERVICE_COMMIT_BUSY") => "RESOURCE_EXHAUSTED",
-        Error::Invalid("BENCH_RUN_NOT_FOUND" | "DISCOVERY_SEED_NOT_PINNED") => "NOT_FOUND",
+        Error::Invalid("SERVICE_COMMIT_BUSY") => RpcFailure::ServiceCommitBusy,
+        Error::Invalid("BENCH_RUN_NOT_FOUND" | "DISCOVERY_SEED_NOT_PINNED") => RpcFailure::NotFound,
         Error::Invalid(
             "BENCH_MANAGED_IP_POLICY_REQUIRED"
             | "BENCH_UNSUPPORTED"
             | "CONNECTIVITY_DHT_FEATURE_DISABLED"
             | "CONNECTIVITY_MAPPING_FEATURE_DISABLED",
-        ) => "UNSUPPORTED",
+        ) => RpcFailure::Unsupported,
         Error::Invalid("BENCH_NO_READY_PATH" | "BENCH_CHANNEL_UNAVAILABLE" | "BENCH_BUSY") => {
-            "CONFLICT"
+            RpcFailure::Conflict
         }
         Error::Invalid(
             "BENCH_ADDRESS_UNCONFIRMED"
             | "BENCH_ADDRESS_UNKNOWN_OR_CONFLICT"
             | "BENCH_NO_RETURN_PATH"
             | "BENCH_PATH_CHANGED",
-        ) => "CONFLICT",
+        ) => RpcFailure::Conflict,
         Error::Invalid("DATA_DENIED" | "NOT_AUTHORIZED" | "LOCAL_MEMBER_REVOKED") => {
-            "PERMISSION_DENIED"
+            RpcFailure::PermissionDenied
         }
-        Error::Invalid("STALE_REVISION" | "GUEST_GRANT_SUPERSEDED") => "STALE_VERSION",
-        Error::Invalid("REVISION_CONFLICT" | "REJOIN_TARGET_EXISTS" | "GUEST_GRANT_CONFLICT") => {
-            "CONFLICT"
+        Error::Invalid("STALE_REVISION" | "GUEST_GRANT_SUPERSEDED") => RpcFailure::StaleVersion,
+        Error::Invalid("REVISION_CONFLICT" | "GUEST_GRANT_CONFLICT") => RpcFailure::Conflict,
+        Error::Invalid("REJOIN_TARGET_EXISTS") => RpcFailure::RejoinTargetExists,
+        Error::Invalid("REJOIN_SESSION_EXPIRED") => RpcFailure::RejoinSessionExpired,
+        Error::Invalid("REJOIN_BUSY") => RpcFailure::RejoinBusy,
+        Error::Invalid("AUTHORIZATION_STORE_FULL" | "GUEST_PROOF_RESOURCE_LIMIT") => {
+            RpcFailure::ResourceExhausted
         }
-        Error::Invalid("REJOIN_SESSION_EXPIRED") => "NOT_FOUND",
-        Error::Invalid(
-            "REJOIN_BUSY" | "AUTHORIZATION_STORE_FULL" | "GUEST_PROOF_RESOURCE_LIMIT",
-        ) => "RESOURCE_EXHAUSTED",
         Error::Invalid(
             "GUEST_BUDGET_EXHAUSTED"
             | "GUEST_BUDGET_FULL"
             | "GUEST_RATE_TABLE_FULL"
             | "GUEST_TOTAL_FLOW_LIMIT"
             | "EXPOSURE_RESTORE_CAPACITY",
-        ) => "RESOURCE_EXHAUSTED",
+        ) => RpcFailure::ResourceExhausted,
         Error::Invalid(
             "GUEST_MANAGEMENT_UNAVAILABLE"
             | "AUTHORIZATION_STORE_POISONED"
             | "MEMBERSHIP_NOT_ENABLED",
-        ) => "MANAGEMENT_UNAVAILABLE",
+        ) => RpcFailure::ManagementUnavailable,
         Error::Invalid(
             "BAD_TICKET_NETWORK"
             | "UNKNOWN_AUTHORITY"
@@ -326,28 +430,22 @@ fn failure(id: Value, failure: Error) -> Value {
             | "GUEST_MANAGEMENT_LEASE_EXCEEDED"
             | "GUEST_MANAGEMENT_MEMBER_NOT_DATA"
             | "GUEST_MANAGEMENT_ACL_DENY",
-        ) => "PERMISSION_DENIED",
-        Error::Invalid(reason @ ("DCO_FAMILY_NOT_FOUND" | "DCO_FEATURES_UNSUPPORTED")) => {
-            return error(id, "UNSUPPORTED", reason);
+        ) => RpcFailure::PermissionDenied,
+        Error::Invalid("DCO_FAMILY_NOT_FOUND" | "DCO_FEATURES_UNSUPPORTED") => {
+            RpcFailure::Unsupported
         }
-        Error::Invalid(reason @ "DCO_INCOMPATIBLE_CONFIG") => {
-            return error(id, "INVALID_ARGUMENT", reason);
-        }
-        Error::Invalid(reason @ "DCO_PERMISSION_DENIED") => {
-            return error(id, "PERMISSION_DENIED", reason);
-        }
-        Error::Invalid(reason @ "DCO_CHECK_TIMEOUT") => {
-            return error(id, "MANAGEMENT_UNAVAILABLE", reason);
-        }
-        Error::Invalid("RELOAD_BUSY") => "RESOURCE_EXHAUSTED",
-        Error::Invalid("PEERING_ISSUER_RATE_LIMITED") => "RATE_LIMITED",
-        Error::Invalid("TRANSIT_TIME_DENIED") => "CONFLICT",
+        Error::Invalid("DCO_INCOMPATIBLE_CONFIG") => RpcFailure::InvalidArgument,
+        Error::Invalid("DCO_PERMISSION_DENIED") => RpcFailure::PermissionDenied,
+        Error::Invalid("DCO_CHECK_TIMEOUT") => RpcFailure::ManagementUnavailable,
+        Error::Invalid("RELOAD_BUSY") => RpcFailure::ReloadBusy,
+        Error::Invalid("PEERING_ISSUER_RATE_LIMITED") => RpcFailure::RateLimited,
+        Error::Invalid("TRANSIT_TIME_DENIED") => RpcFailure::Conflict,
         Error::Invalid(
             "PEERING_CERT_EXPIRED"
             | "PEERING_GRANT_EXPIRED"
             | "PEERING_DELEGATION_EXPIRED"
             | "PEERING_LOCAL_TICKET_DENIED",
-        ) => "PERMISSION_DENIED",
+        ) => RpcFailure::PermissionDenied,
         Error::Governance(reason) => governance_code(reason),
         Error::Invalid(
             "MANAGEMENT_BAD_SIGNATURE"
@@ -359,48 +457,34 @@ fn failure(id: Value, failure: Error) -> Value {
             | "PUBLISHER_NOT_DATA"
             | "REGISTRY_ISSUER_NOT_CURRENT"
             | "EXPOSURE_ISSUER_NOT_CURRENT",
-        ) => "PERMISSION_DENIED",
+        ) => RpcFailure::PermissionDenied,
+        Error::Invalid("MANAGEMENT_PROPOSAL_QUEUE_FULL") => {
+            RpcFailure::ManagementProposalQueueFull
+        }
+        Error::Invalid("MANAGEMENT_BUSY" | "MANAGEMENT_COMMIT_BUSY") => {
+            RpcFailure::ManagementWriteBusy
+        }
         Error::Invalid(
-            "MANAGEMENT_BUSY"
-            | "MANAGEMENT_COMMIT_BUSY"
-            | "MANAGEMENT_PROPOSAL_QUEUE_FULL"
-            | "MANAGEMENT_HEAD_SEQUENCE_EXHAUSTED"
-            | "MANAGEMENT_QUEUE_FULL",
-        ) => "RESOURCE_EXHAUSTED",
-        Error::Invalid("STUN_RATE_LIMITED") => "RATE_LIMITED",
+            "MANAGEMENT_HEAD_SEQUENCE_EXHAUSTED" | "MANAGEMENT_QUEUE_FULL",
+        ) => RpcFailure::ResourceExhausted,
+        Error::Invalid("STUN_RATE_LIMITED") => RpcFailure::RateLimited,
         Error::Invalid(
             "DHT_BOOTSTRAP_NOT_PERMITTED"
             | "DISCOVERY_POLICY_DENIED"
             | "PORT_MAPPING_POLICY_DENIED",
-        ) => "PERMISSION_DENIED",
+        ) => RpcFailure::PermissionDenied,
         Error::OutcomeUnknown {
             operation: bee_core::UncertainOperation::RejoinPublish,
             ..
-        } => "REJOIN_PUBLISH_UNCERTAIN",
-        Error::OutcomeUnknown { .. } => "RESULT_UNKNOWN",
-        Error::Capacity(reason) => return error(id, "RESOURCE_EXHAUSTED", reason.code()),
-        Error::Identifier(reason) => return error(id, "INVALID_ARGUMENT", reason.code()),
-        Error::Invalid(_) => "INVALID_ARGUMENT",
-        _ => "INTERNAL",
+        } => RpcFailure::RejoinPublishUncertain,
+        Error::OutcomeUnknown { .. } => RpcFailure::ResultUnknown,
+        Error::Capacity(_) => RpcFailure::ResourceExhausted,
+        Error::Identifier(_) => RpcFailure::InvalidArgument,
+        Error::Invalid(_) => RpcFailure::InvalidArgument,
+        _ => RpcFailure::Internal,
     };
-    let message = match code {
-        "STALE_VERSION" => "The supplied version is not current",
-        "WAIT_TIMEOUT" => "Commit not observed before the deadline",
-        "CURSOR_EXPIRED" => "List changed or cursor expired; start again",
-        "IDEMPOTENCY_CONFLICT" => "This key was used with different parameters",
-        "RESTART_REQUIRED" => "This configuration field cannot be changed live",
-        "REQUEST_TOO_LARGE" => "The request exceeds the admin frame or package limit",
-        "REJOIN_PUBLISH_UNCERTAIN" => {
-            "The new identity may have been published; inspect existing state only"
-        }
-        "RESULT_UNKNOWN" => "The request outcome is unknown",
-        "MANAGEMENT_UNAVAILABLE" => "No usable management view",
-        "PERMISSION_DENIED" => "Invalid signature or insufficient governance permission",
-        "INTERNAL" => "The operation could not be completed",
-        "UNSUPPORTED" => "Method or feature unavailable",
-        _ => "Request rejected",
-    };
-    error(id, code, message)
+    let message = code.to_string();
+    error_with_reason(id, code.code(), reason, &message)
 }
 
 pub(super) struct Context<'a> {

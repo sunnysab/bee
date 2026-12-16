@@ -20,7 +20,11 @@ pub enum ClientError {
     #[error("MANAGEMENT_BAD_RESPONSE")]
     InvalidResponse,
     #[error("MANAGEMENT_REJECTED: {code} {message}")]
-    Rejected { code: String, message: String },
+    Rejected {
+        code: String,
+        reason: String,
+        message: String,
+    },
     #[error("MANAGEMENT_RESULT_UNKNOWN: {}", operation.code())]
     Unknown {
         operation: UncertainOperation,
@@ -243,13 +247,16 @@ impl Client {
             (Some(result @ Value::Object(_)), None) => Ok(result),
             (None, Some(error)) => {
                 let code = error["code"].as_str().ok_or(ClientError::InvalidResponse)?;
+                let reason = error["reason"].as_str().unwrap_or(code).to_owned();
+                let message = error["message"].as_str().unwrap_or_default().to_owned();
                 let operation = match code {
                     "RESULT_UNKNOWN" => UncertainOperation::Management,
                     "REJOIN_PUBLISH_UNCERTAIN" => UncertainOperation::RejoinPublish,
                     _ => {
                         return Err(ClientError::Rejected {
                             code: code.to_owned(),
-                            message: error["message"].as_str().unwrap_or_default().to_owned(),
+                            reason,
+                            message,
                         });
                     }
                 };

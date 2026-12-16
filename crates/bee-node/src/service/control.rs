@@ -62,7 +62,16 @@ fn is_wait(value: &Value) -> bool {
 }
 
 pub(super) fn error(id: Value, code: &'static str, message: &'static str) -> Value {
-    json!({"v":1,"id":id,"error":{"code":code,"message":message,"retryable":matches!(code,"RESOURCE_EXHAUSTED"|"RATE_LIMITED"|"WAIT_TIMEOUT"|"CURSOR_EXPIRED"|"STALE_VERSION"|"MANAGEMENT_UNAVAILABLE"|"MISSING_DEPENDENCY")}})
+    error_with_reason(id, code, code, message)
+}
+
+pub(super) fn error_with_reason(
+    id: Value,
+    code: &'static str,
+    reason: &'static str,
+    message: &str,
+) -> Value {
+    json!({"v":1,"id":id,"error":{"code":code,"reason":reason,"message":message,"retryable":matches!(code,"RESOURCE_EXHAUSTED"|"RATE_LIMITED"|"WAIT_TIMEOUT"|"CURSOR_EXPIRED"|"STALE_VERSION"|"MANAGEMENT_UNAVAILABLE"|"MISSING_DEPENDENCY")}})
 }
 
 fn result_timeout(elapsed: tokio::time::error::Elapsed) -> Error {
