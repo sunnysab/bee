@@ -4,7 +4,7 @@ use std::process::ExitCode;
 mod admin;
 #[cfg(target_os = "linux")]
 mod doctor;
-mod diagnostic;
+pub(crate) mod diagnostic;
 #[cfg(any(target_os = "linux", windows))]
 mod endpoint;
 #[cfg(target_os = "linux")]

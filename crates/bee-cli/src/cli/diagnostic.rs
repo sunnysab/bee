@@ -5,7 +5,7 @@ use std::{
     process::ExitCode,
 };
 
-pub(super) fn hint(code: &str) -> Option<&'static str> {
+pub(crate) fn hint(code: &str) -> Option<&'static str> {
     Some(match code {
         // 管理 RPC 的治理、容量和标识符错误。
         "MANAGEMENT_NOT_ENABLED" => "当前实例未启用治理，请核对实例和管理配置。",
@@ -179,18 +179,23 @@ pub(super) fn hint(code: &str) -> Option<&'static str> {
         "MEMBERSHIP_FULL" => "成员表已满；请移除过期成员或调整容量后再试。",
         "NETWORK_NO_ADDRESS" => "网络中还没有可用成员地址，请先入网或刷新成员包。",
         "CONNECTIVITY_FEATURE_DISABLED" => "当前构建未包含连通性功能，请使用启用 connectivity 的版本。",
+        "BENCH_CONTROL_REJECTED" => "成员拒绝了测量请求；请核对目标、通道和节点状态后重试。",
+        "BENCH_INCOMPLETE" => "部分通道缺少完整测量样本；请查看失败通道和节点状态。",
+        "BENCH_STATUS_TIMEOUT" => "等待测量结果超时；请稍后按原 run_id 查询状态，不要重复提交。",
+        "BENCH_BAD_STATUS" => "测量状态响应格式无效；请核对两端版本和节点状态。",
+        "BENCH_OUTPUT_FAILED" => "测量结果无法输出；请检查输出管道或重定向目标。",
         _ => return None,
     })
 }
 
-pub(super) fn exit_code(error: &Error) -> u8 {
+pub(crate) fn exit_code(error: &Error) -> u8 {
     match error {
         Error::OutcomeUnknown { .. } => 4,
         _ => 1,
     }
 }
 
-pub(super) fn print_hint(code: &str) {
+pub(crate) fn print_hint(code: &str) {
     if !std::io::stderr().is_terminal() {
         return;
     }
@@ -199,13 +204,13 @@ pub(super) fn print_hint(code: &str) {
     }
 }
 
-pub(super) fn fail(prefix: &str, error: &Error) -> ExitCode {
+pub(crate) fn fail(prefix: &str, error: &Error) -> ExitCode {
     eprintln!("{prefix}: {error}");
     print_hint(error.code());
     ExitCode::from(exit_code(error))
 }
 
-pub(super) fn fail_display(
+pub(crate) fn fail_display(
     prefix: &str,
     code: &str,
     message: impl std::fmt::Display,

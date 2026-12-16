@@ -40,6 +40,18 @@ pub enum Failure {
 }
 
 impl Failure {
+    fn code(&self) -> &str {
+        match self {
+            Self::Control(error) => error.code(),
+            Self::Rejected(Some(reason)) => reason.as_str(),
+            Self::Rejected(None) => "BENCH_CONTROL_REJECTED",
+            Self::Incomplete(_) => "BENCH_INCOMPLETE",
+            Self::Output(_) => "BENCH_OUTPUT_FAILED",
+            Self::StatusTimeout => "BENCH_STATUS_TIMEOUT",
+            Self::BadStatus => "BENCH_BAD_STATUS",
+        }
+    }
+
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Rejected(_) => 3,
@@ -95,6 +107,7 @@ fn finish(args: Measurement) -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("BENCH_FAILED: {error}");
+            crate::cli::diagnostic::print_hint(error.code());
             std::process::ExitCode::from(error.exit_code())
         }
     }
