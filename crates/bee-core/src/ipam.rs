@@ -54,13 +54,11 @@ const MAX_CAP_INDEX: usize = 4;
 /// Retained complete resources plus their safety floors; no eviction, capacity fails closed.
 /// The only exception is an expired proof-scoped Guest row and its bounded floor.
 pub const MAX_CLAIMS: usize = 1024;
-/// Distinct ACTIVE ordinary-member owners, including both address families.
-pub const MAX_ACTIVE: usize = 128;
 /// Distinct ACTIVE Guest owners, not the number of dual-stack entries.
 pub const MAX_ACTIVE_GUEST: usize = 32;
 /// Locally verified Guest lease facts: one per cap of at most 32 distinct Guests. An
 /// expired lease is reclaimed instead of retained, so it never occupies this budget.
-pub const MAX_LEASES: usize = 128;
+pub const MAX_LEASES: usize = MAX_ACTIVE_GUEST * MAX_CAP_INDEX;
 /// Renumbering attempts per `(node, pool, family)`; exhaustion stops instead of looping.
 pub const MAX_ATTEMPTS: u8 = 16;
 /// Minimum conflict-free observation window before an address becomes ACTIVE.
@@ -1069,7 +1067,7 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_CAPACITY"));
         }
         if !self.live_owner(claim.node, claim.kind)
-            && self.live_keys(claim.kind) >= limit_of(claim.kind)
+            && self.live_owner_count(claim.kind) >= limit_of(claim.kind)
         {
             return Err(Error::Invalid("MANAGEMENT_ACTIVE_CAPACITY"));
         }
@@ -1973,21 +1971,38 @@ impl State {
             })
             .map(|slot| slot.id)
             .collect();
+        if ready.is_empty() {
+            return;
+        }
         ready.sort_by_key(|id| (self.claims[id].deadline, *id));
+        // 同一批只统计一次。后继声明替换同一节点的旧代，不会释放其他节点的名额。
+        let mut members = BTreeSet::new();
+        let mut guests = BTreeSet::new();
+        for slot in self
+            .claims
+            .values()
+            .filter(|slot| slot.phase == Phase::Active)
+        {
+            if slot.claim.kind == AddressClaimKind::Guest {
+                guests.insert(slot.claim.node);
+            } else {
+                members.insert(slot.claim.node);
+            }
+        }
         for id in ready {
             let slot = self.claims[&id];
-            if slot.phase != Phase::Tentative
-                || self.contended(id)
-                || (self.active_count(slot.claim.kind) >= limit_of(slot.claim.kind)
-                    && !self.claims.values().any(|other| {
-                        other.phase == Phase::Active
-                            && other.claim.node == slot.claim.node
-                            && (other.claim.kind == AddressClaimKind::Guest)
-                                == (slot.claim.kind == AddressClaimKind::Guest)
-                    }))
-            {
+            if slot.phase != Phase::Tentative || self.contended(id) {
                 continue;
             }
+            let owners = if slot.claim.kind == AddressClaimKind::Guest {
+                &mut guests
+            } else {
+                &mut members
+            };
+            if owners.len() >= limit_of(slot.claim.kind) && !owners.contains(&slot.claim.node) {
+                continue;
+            }
+            owners.insert(slot.claim.node);
             let key = Key::of(&slot.claim);
             let generation = slot.claim.generation;
             self.set(id, Phase::Active, 0);
@@ -2245,8 +2260,8 @@ impl State {
         })
     }
 
-    /// Distinct live keys of one owner class; a renewal of an existing key adds none.
-    fn live_keys(&self, kind: AddressClaimKind) -> usize {
+    /// 双栈和续租按同一个节点计数。
+    fn live_owner_count(&self, kind: AddressClaimKind) -> usize {
         let guest = kind == AddressClaimKind::Guest;
         let mut keys = BTreeSet::new();
         for slot in self.claims.values() {
@@ -2255,19 +2270,6 @@ impl State {
             }
         }
         keys.len()
-    }
-
-    /// ACTIVE entries of one owner class; a key never has two ACTIVE generations.
-    fn active_count(&self, kind: AddressClaimKind) -> usize {
-        let guest = kind == AddressClaimKind::Guest;
-        self.claims
-            .values()
-            .filter(|slot| {
-                slot.phase == Phase::Active && (slot.claim.kind == AddressClaimKind::Guest) == guest
-            })
-            .map(|slot| slot.claim.node)
-            .collect::<BTreeSet<_>>()
-            .len()
     }
 
     fn current(&self, key: &Key) -> Option<&Slot> {
@@ -2365,7 +2367,7 @@ fn limit_of(kind: AddressClaimKind) -> usize {
     if kind == AddressClaimKind::Guest {
         MAX_ACTIVE_GUEST
     } else {
-        MAX_ACTIVE
+        crate::membership::MAX_MEMBERS
     }
 }
 
