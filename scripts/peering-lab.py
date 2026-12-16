@@ -506,10 +506,11 @@ observations_file="{work/'observed0-0'}"
             and any(m["local_gateway"] == self.ids[RELAY]["node"] for m in links[SOURCE])
         )
 
+    def active_link(self, i):
+        return next(m for m in self.links(i) if m["handshake"] == "established")
+
     def traffic(self, i):
-        return next(
-            m["traffic"]["tx_packets"] for m in self.links(i) if m["handshake"] == "established"
-        )
+        return self.active_link(i)["traffic"]["tx_packets"]
 
     def connect(self):
         with network(self.owners, SOURCE):
@@ -542,6 +543,8 @@ observations_file="{work/'observed0-0'}"
             sink = sp.Popen([*args, "-s", "-1", "-B", addr(DEST)], stdout=sp.DEVNULL)
         self.processes.append(sink)
         time.sleep(0.25)
+        gateway = RELAY if path == "alternate" else SOURCE
+        before = self.active_link(gateway)
         # iperf3 的 JSON 可能超过管道容量，先写入本轮的临时文件。
         samples = [self.sample()]
         output = self.work / f"{path}.json"
@@ -568,6 +571,16 @@ observations_file="{work/'observed0-0'}"
         if mbps <= 0:
             raise RuntimeError("NO_RECEIVED_DATA")
         samples.append(self.sample(started))
+        after = self.active_link(gateway)
+        if before["context"] != after["context"]:
+            raise RuntimeError("LOAD_MAPPING_CHANGED")
+        traffic = {
+            key: after["traffic"][key] - before["traffic"][key]
+            for key in ("tx_packets", "tx_fragmented_packets")
+        }
+        packets = traffic["tx_packets"]
+        if packets <= 0 or not 0 <= traffic["tx_fragmented_packets"] <= packets:
+            raise RuntimeError("INVALID_LOAD_TRAFFIC")
         queues = []
         for i in MEMBERS:
             times, sockets = zip(*(sample[i] for sample in samples))
@@ -596,6 +609,10 @@ observations_file="{work/'observed0-0'}"
         report(
             "load",
             path=path,
+            gateway=gateway,
+            frame_budget_before=before["pmtu"]["frame_budget"],
+            frame_budget_after=after["pmtu"]["frame_budget"],
+            traffic=traffic,
             received_mbps=round(mbps, 2),
             retransmits=result["sum_sent"]["retransmits"],
             echo_count=len(latencies),

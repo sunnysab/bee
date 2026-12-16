@@ -164,4 +164,6 @@ sudo -n timeout -k 3s 90s unshare -nmpf --mount-proc --propagation private --kil
 
 安装 `iperf3` 后，在上述 `exec` 行末尾加 `--load`，可在代发和直连时分别运行 8 秒单流 TCP 负载，使用端口 22223。每条 `load` 包含接收吞吐量（Mbps）、发送端重传次数、同时进行的小 TCP 回显延迟中位数和 P95（毫秒）。`queues` 按成员给出 UDP 接收缓冲上限、采样内存峰值（字节）和本轮套接字丢包增量。采样可能遗漏短时峰值，结果只适用于当前实验环境。
 
+`gateway` 是本轮向成员 2 发送跨网数据的成员编号。`frame_budget_before` 和 `frame_budget_after` 是该方向负载前后的帧预算（字节）。两次预算相同也不能排除中途发生变化。`traffic.tx_packets` 是这段时间内该映射完整发出的 IP 包数，包含并发回显。`traffic.tx_fragmented_packets` 是其中拆成多个 Bee 帧的 IP 包数。结合接收端的 `queues` 判断发生丢包时是否伴有分片。
+
 以启动 iperf3 客户端为时间起点，`echo_peak_at_ms` 是最慢回显请求的发出时间，`echo_peak_ms` 是该次往返耗时。每个成员的 `peak_at_ms` 是首次观测到队列峰值的时间，峰值出现在负载前的初始样本时为 `null`。`first_drop_observed_ms` 和 `last_drop_observed_ms` 是首次和末次观测到丢包计数增长的时间，未增长时为 `null`。队列每三次回显采样一次，时间记录在各节点查询完成时，不能据此确定每个丢包的精确时刻。
