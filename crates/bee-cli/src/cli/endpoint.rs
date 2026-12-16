@@ -66,9 +66,11 @@ pub(super) fn client_failure(error: bee::ClientError) -> (String, u8) {
         bee::ClientError::ViewChanged => {
             "CURSOR_EXPIRED  查询期间视图已变化或游标已过期，请重新查询。".to_owned()
         }
-        bee::ClientError::Rejected { code, .. } => {
+        bee::ClientError::Rejected { code, message } => {
             let base = error.to_string();
-            match super::diagnostic::hint(code) {
+            match super::diagnostic::hint(message)
+                .or_else(|| super::diagnostic::hint(code))
+            {
                 Some(hint) => format!("{base}  {hint}"),
                 None => base,
             }
