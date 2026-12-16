@@ -7,10 +7,19 @@ mod client;
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::management_rpc::{Collection, Method};
 #[cfg(any(target_os = "linux", windows))]
-pub use bee_node::{
-    KernelDataplaneMode, KernelDataplaneStatus, KernelPolicyStatus, KernelPreference, NodeStatus,
-    PlatformStatus, ResourceUsage,
+pub use bee_node::status::{
+    ConnectivitySummary, DirectProbeEventStatus, DhtAvailable, DhtStatus, DhtUnsupported,
+    GatewayDnsStatus, HeadRef, KernelDataplaneMode, KernelDataplaneStatus, KernelPolicyStatus,
+    KernelPreference, ManagementCapacity, ManagementCondition, ManagementExhaustion,
+    ManagementStatus, MappingObservationStatus, MappingSampleStatus, MappingSummaryStatus,
+    MtuStatus, NodeStatus, NodeStatusResponse, PeerGatewayCandidate, PeerStatus,
+    PeeringControlStatus, PeeringDeclarationStatus, PeeringHandshakeState, PeeringKeepaliveStatus,
+    PeeringMapping, PeeringPmtuStatus, PeeringRole, PeeringStatus, PeeringTargetRoute,
+    PeeringTrafficStatus, PeeringTransitStatus, PlatformStatus, PunchAnnouncementRejectionStatus,
+    ResourceUsage, StunObservationStatus, WindowsTunApplied, WindowsTunStatus,
 };
+#[cfg(any(target_os = "linux", windows))]
+pub use bee_node::autonomy::{PunchCandidateStatus, PunchStatus};
 #[cfg(any(target_os = "linux", windows))]
 pub use client::{Client, ClientError, Listing};
 

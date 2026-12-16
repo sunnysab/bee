@@ -5,6 +5,7 @@ use bee_core::{
     management::{MAX_PEERING_OBSERVATIONS_BYTES, PeeringApprovalEntry, State},
     peering::{EXPORT_DECLARATION_MAX_BYTES, MEMBER_GRANT_MAX_TTL_SECS},
 };
+use crate::status::PeeringDeclarationStatus;
 use std::path::{Path, PathBuf};
 
 const WINDOW_SECS: u64 = MEMBER_GRANT_MAX_TTL_SECS + 60;
@@ -252,7 +253,7 @@ impl DynamicLink {
         (local, remote)
     }
 
-    pub(crate) fn rotation_status(&self, wall: u64, now: u64) -> serde_json::Value {
+    pub(crate) fn rotation_status(&self, wall: u64, now: u64) -> PeeringDeclarationStatus {
         let window = self.rotation.window.as_ref().filter(|w| w.open(wall, now));
         let phase = match window {
             Some(w) if self.trust.approval_op == w.previous.approval_op => "pending",
@@ -261,18 +262,19 @@ impl DynamicLink {
             None => "active",
         };
         let session = self.active.as_ref();
-        serde_json::json!({
-            "phase": phase, "previous_until": window.map(|w| w.until),
-            "remote_version": self.trust.expected.version,
-            "remote_expires": self.trust.declaration.expires,
-            "auto_renew": self.renewal.is_some(),
-            "local_version": self.local_grant.version,
-            "local_declaration_expires": self.renewal.as_ref().map(|r| r.declaration_expires()),
-            "local_sequence": self.local_grant.sequence,
-            "local_expires": self.local_grant.expires,
-            "session_local_version": session.map(|s| s.local_grant.version),
-            "session_remote_version": session.map(|s| s.session.grant.version),
-        })
+        PeeringDeclarationStatus {
+            phase: phase.into(),
+            previous_until: window.map(|w| w.until),
+            remote_version: self.trust.expected.version,
+            remote_expires: self.trust.declaration.expires,
+            auto_renew: self.renewal.is_some(),
+            local_version: self.local_grant.version,
+            local_declaration_expires: self.renewal.as_ref().map(|r| r.declaration_expires()),
+            local_sequence: self.local_grant.sequence,
+            local_expires: self.local_grant.expires,
+            session_local_version: session.map(|s| s.local_grant.version),
+            session_remote_version: session.map(|s| s.session.grant.version),
+        }
     }
 }
 

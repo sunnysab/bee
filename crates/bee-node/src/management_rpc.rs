@@ -18,24 +18,6 @@ use bee_core::{
 use serde::{Deserialize, Serialize, de};
 use std::net::{IpAddr, SocketAddr};
 
-/// `node.status` 响应中与平台数据面相关的强类型部分。
-#[cfg(target_os = "linux")]
-#[derive(Serialize)]
-pub(crate) struct NodeStatusResponse {
-    #[serde(flatten)]
-    pub node: crate::status::NodeStatus,
-    #[serde(flatten)]
-    pub platform: crate::status::PlatformStatus,
-    pub alias: String,
-    pub ready: bool,
-    pub peers: Vec<serde_json::Value>,
-    pub management: serde_json::Value,
-    pub peering: serde_json::Value,
-    pub head: serde_json::Value,
-    pub bind: Vec<std::net::SocketAddr>,
-    pub connectivity_summary: serde_json::Value,
-}
-
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);
 
 macro_rules! define_methods {

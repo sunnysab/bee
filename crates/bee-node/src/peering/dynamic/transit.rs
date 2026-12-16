@@ -1,6 +1,7 @@
 //! 已认证的动态通道承载许可续期、持有人停用和独立的治理根撤销查询。
 use bee_core::RpcFailure;
 use super::{DynamicLink, Node};
+use crate::status::PeeringTransitStatus;
 use bee_core::{
     Error, Result,
     peering::transit::{
@@ -16,7 +17,7 @@ enum Outbound {
 }
 
 impl DynamicLink {
-    pub(crate) fn transit_status(&self, wall: u64) -> Option<serde_json::Value> {
+    pub(crate) fn transit_status(&self, wall: u64) -> Option<PeeringTransitStatus> {
         let expires = self.transit_grants.iter().map(|g| g.expires).min()?;
         let expired = self
             .transit_grants
@@ -28,14 +29,14 @@ impl DynamicLink {
             .iter()
             .filter(|&&i| self.transit_grants[i].expires > wall)
             .count();
-        Some(serde_json::json!({
-            "configured": self.transit_grants.len(),
-            "earliest_expires": expires,
-            "expired": expired,
-            "withdrawn": self.transit_withdrawals.len(),
-            "root_revoked": self.transit_withdrawals.values().filter(|w| w.from_root()).count(),
-            "pending_ack": pending,
-        }))
+        Some(PeeringTransitStatus {
+            configured: self.transit_grants.len(),
+            earliest_expires: expires,
+            expired,
+            withdrawn: self.transit_withdrawals.len(),
+            root_revoked: self.transit_withdrawals.values().filter(|w| w.from_root()).count(),
+            pending_ack: pending,
+        })
     }
 
     pub(crate) fn install_remote_withdrawal(

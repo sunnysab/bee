@@ -2108,14 +2108,14 @@ fn management_status_distinguishes_not_configured_from_never_opened() {
         lab.nodes[0].management_plane = None;
         lab.nodes[0].access_gate.management_view = None;
         let never_opened = super::mgmt_api::management_status(&lab.nodes[0]);
-        assert_eq!(never_opened["enabled"], json!(true), "{never_opened}");
-        assert_eq!(never_opened["ready"], json!(false), "{never_opened}");
+        assert!(never_opened.enabled, "{never_opened:?}");
+        assert!(!never_opened.ready, "{never_opened:?}");
         assert_eq!(
-            never_opened["unavailable_reason"],
-            json!("corrupt"),
-            "{never_opened}"
+            never_opened.condition,
+            crate::status::ManagementCondition::Corrupt,
+            "{never_opened:?}"
         );
-        assert_eq!(never_opened["capacity"], Value::Null, "{never_opened}");
+        assert!(never_opened.capacity.is_none(), "{never_opened:?}");
 
         // No enrollment at all: governance is simply not configured here.
         let mut unmanaged = make_lab();
@@ -2123,11 +2123,11 @@ fn management_status_distinguishes_not_configured_from_never_opened() {
         unmanaged.nodes[0].access_gate.management_view = None;
         unmanaged.nodes[0].enrollment = None;
         let unconfigured = super::mgmt_api::management_status(&unmanaged.nodes[0]);
-        assert_eq!(unconfigured["enabled"], json!(false), "{unconfigured}");
+        assert!(!unconfigured.enabled, "{unconfigured:?}");
         assert_eq!(
-            unconfigured["unavailable_reason"],
-            json!("disabled"),
-            "{unconfigured}"
+            unconfigured.condition,
+            crate::status::ManagementCondition::Disabled,
+            "{unconfigured:?}"
         );
     });
 }

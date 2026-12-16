@@ -498,30 +498,30 @@ impl Default for Punches {
 
 #[derive(serde::Serialize)]
 pub(crate) struct PunchAnnouncementRejection {
-    at_ms: u64,
-    peer: NodeId,
-    ingress: NodeId,
-    source: SocketAddr,
-    message_id: [u8; 16],
-    phase: u8,
-    referenced_sequence: u64,
-    directory_sequence: Option<u64>,
-    directory_candidates: Option<usize>,
-    node_sequence: Option<u64>,
-    node_udp_candidates: Option<usize>,
+    pub(crate) at_ms: u64,
+    pub(crate) peer: NodeId,
+    pub(crate) ingress: NodeId,
+    pub(crate) source: SocketAddr,
+    pub(crate) message_id: [u8; 16],
+    pub(crate) phase: u8,
+    pub(crate) referenced_sequence: u64,
+    pub(crate) directory_sequence: Option<u64>,
+    pub(crate) directory_candidates: Option<usize>,
+    pub(crate) node_sequence: Option<u64>,
+    pub(crate) node_udp_candidates: Option<usize>,
 }
 
 /// The peer, message ID and phase are claims until the envelope check succeeds.
 #[derive(serde::Serialize)]
 pub(crate) struct DirectProbeEvent {
-    peer: NodeId,
-    message_id: [u8; 16],
-    phase: u8,
-    socket: usize,
-    at_ms: u64,
-    stage: &'static str,
-    verified: bool,
-    error: Option<&'static str>,
+    pub(crate) peer: NodeId,
+    pub(crate) message_id: [u8; 16],
+    pub(crate) phase: u8,
+    pub(crate) socket: usize,
+    pub(crate) at_ms: u64,
+    pub(crate) stage: &'static str,
+    pub(crate) verified: bool,
+    pub(crate) error: Option<&'static str>,
 }
 
 pub(crate) struct RelayPunchEvent {
@@ -531,21 +531,21 @@ pub(crate) struct RelayPunchEvent {
 }
 
 /// Diagnostic projection only. No credentials, Cookie, Ticket or packet contents.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PunchStatus {
     pub peer: NodeId,
     pub generation: u64,
     pub transaction: [u8; 16],
     pub announcement: Option<u64>,
     pub candidates: Vec<PunchCandidateStatus>,
-    pub state: &'static str,
-    pub reason: &'static str,
+    pub state: String,
+    pub reason: String,
     pub sent: u32,
     pub received: u32,
     pub deadline_ms: u64,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PunchCandidateStatus {
     pub address: SocketAddr,
     pub socket: usize,
@@ -2433,24 +2433,24 @@ impl Node {
                         })
                         .collect(),
                     state: if denied {
-                        "backoff"
+                        "backoff".into()
                     } else if direct {
-                        "direct"
+                        "direct".into()
                     } else if auth {
-                        "authenticating"
+                        "authenticating".into()
                     } else if r.deadline <= now {
-                        "backoff"
+                        "backoff".into()
                     } else {
-                        "probing"
+                        "probing".into()
                     },
                     reason: if denied {
-                        "authorization_expired"
+                        "authorization_expired".into()
                     } else if direct || auth {
-                        "none"
+                        "none".into()
                     } else if r.deadline <= now {
-                        "no_response"
+                        "no_response".into()
                     } else {
-                        "none"
+                        "none".into()
                     },
                     sent: r.tx,
                     received: r.rx,

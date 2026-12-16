@@ -1,5 +1,9 @@
 use bee_core::RpcFailure;
 use crate::native_io::UdpPayload;
+use crate::status::{
+    GatewayDnsStatus, PeeringControlStatus, PeeringHandshakeState, PeeringRole,
+    PeeringTrafficStatus,
+};
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 use bee_core::{
     EpochId, Error, NodeId, PathId, PeerContextId, Result, SessionScope,
@@ -133,6 +137,17 @@ pub(crate) enum GatewayDns {
     Ready { candidates: usize },
 }
 
+impl GatewayDns {
+    pub(crate) fn status(&self) -> GatewayDnsStatus {
+        match *self {
+            Self::Pending => GatewayDnsStatus::Pending,
+            Self::Unavailable => GatewayDnsStatus::Unavailable,
+            Self::Filtered => GatewayDnsStatus::Filtered,
+            Self::Ready { candidates } => GatewayDnsStatus::Ready { candidates },
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Peering {
     #[cfg(target_os = "linux")]
@@ -164,6 +179,19 @@ pub(crate) struct PeeringTraffic {
 }
 
 impl PeeringTraffic {
+    pub(crate) fn status(&self) -> PeeringTrafficStatus {
+        PeeringTrafficStatus {
+            tx_frames: self.tx_frames,
+            tx_bytes: self.tx_bytes,
+            rx_frames: self.rx_frames,
+            rx_bytes: self.rx_bytes,
+            tx_packets: self.tx_packets,
+            tx_fragmented_packets: self.tx_fragmented_packets,
+            rx_packets: self.rx_packets,
+            rx_reassembled_packets: self.rx_reassembled_packets,
+        }
+    }
+
     // 只在全部分片发送成功后计整包，部分发送仍保留已发帧计数。
     fn sent_packet(&mut self, frames: usize) {
         self.tx_packets += 1;
@@ -210,23 +238,34 @@ pub(crate) struct StaticControl {
     keepalive_acked: u64,
 }
 
+impl StaticControl {
+    pub(crate) fn status(&self) -> PeeringControlStatus {
+        PeeringControlStatus {
+            sessions_established: self.sessions_established,
+            continuous_rekeys: self.continuous_rekeys,
+            keepalive_sent: self.keepalive_sent,
+            keepalive_acked: self.keepalive_acked,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) struct PeeringLinkStatus<'a> {
-    pub role: &'static str,
-    pub handshake: &'static str,
+    pub role: PeeringRole,
+    pub handshake: PeeringHandshakeState,
     pub last_rejection: Option<&'static str>,
     pub traffic: Option<&'a PeeringTraffic>,
     pub control: Option<&'a StaticControl>,
 }
 
 #[cfg(target_os = "linux")]
-fn handshake_state(established: bool, handshaking: bool) -> &'static str {
+fn handshake_state(established: bool, handshaking: bool) -> PeeringHandshakeState {
     if established {
-        "established"
+        PeeringHandshakeState::Established
     } else if handshaking {
-        "handshaking"
+        PeeringHandshakeState::Handshaking
     } else {
-        "waiting"
+        PeeringHandshakeState::Waiting
     }
 }
 
@@ -842,8 +881,8 @@ impl Node {
                 return link.status(self, wall, now);
             }
             return PeeringLinkStatus {
-                role: "member",
-                handshake: "not_applicable",
+                role: PeeringRole::Member,
+                handshake: PeeringHandshakeState::NotApplicable,
                 last_rejection: None,
                 traffic: None,
                 control: None,
@@ -862,7 +901,7 @@ impl Node {
             })
             .or(peer.last_rejection);
         PeeringLinkStatus {
-            role: "gateway",
+            role: PeeringRole::Gateway,
             handshake: handshake_state(
                 self.verified_gateway(context, wall, now).is_some(),
                 peer.attempt.is_some(),

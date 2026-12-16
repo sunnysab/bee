@@ -1,9 +1,7 @@
 //! 每次请求只提交一次。连接断开或结果未知时，由调用方决定如何查询结果。
 use bee_core::{Error, UncertainOperation, identity::Identity};
-use bee_node::{
-    NodeStatus,
-    management_rpc::{Collection, Method, PAGE_LIMIT, hex},
-};
+use bee_node::management_rpc::{Collection, Method, PAGE_LIMIT, hex};
+use bee_node::status::{NodeStatusResponse};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -98,7 +96,7 @@ impl Client {
         self.admin.as_ref().map(Identity::public)
     }
 
-    pub fn status(&self) -> Result<NodeStatus, ClientError> {
+    pub fn status(&self) -> Result<NodeStatusResponse, ClientError> {
         serde_json::from_value(self.call(Method::NodeStatus, json!({}))?)
             .map_err(|_| ClientError::InvalidResponse)
     }

@@ -2,6 +2,7 @@ use bee_core::RpcFailure;
 use super::{
     KEEPALIVE_INTERVAL_MS, Keepalive, Peering, PeeringRoute, RETRY_MS, RemoteReady, peering_ready,
 };
+use crate::status::{PeeringKeepaliveStatus, PeeringRole};
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 #[cfg(target_os = "linux")]
 use bee_core::topology::CrossLinkSession;
@@ -249,22 +250,22 @@ pub(crate) struct DynamicLink {
 
 impl DynamicLink {
     #[cfg(target_os = "linux")]
-    pub(crate) fn keepalive_status(&self) -> Option<serde_json::Value> {
+    pub(crate) fn keepalive_status(&self) -> Option<PeeringKeepaliveStatus> {
         let entry = self.active.as_ref()?;
-        Some(serde_json::json!({
-            "interval_ms": entry.keepalive_interval(),
-            "pending": entry.keepalive.pending.len(),
-            "local_mtu_blocked": entry.local_mtu_blocked,
-            "remote_mtu_blocked": entry.remote_mtu_blocked,
-            "deprioritized": entry.deprioritized(),
-        }))
+        Some(PeeringKeepaliveStatus {
+            interval_ms: entry.keepalive_interval(),
+            pending: entry.keepalive.pending.len(),
+            local_mtu_blocked: entry.local_mtu_blocked,
+            remote_mtu_blocked: entry.remote_mtu_blocked,
+            deprioritized: entry.deprioritized(),
+        })
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn status(&self, node: &Node, wall: u64, now: u64) -> super::PeeringLinkStatus<'_> {
         let role = match self.id.local_role {
-            Role::Member => "member",
-            Role::Gateway => "gateway",
+            Role::Member => PeeringRole::Member,
+            Role::Gateway => PeeringRole::Gateway,
         };
         // 续签握手期间原通道仍可转发，只有新通道完成 READY 后才切换。
         let established = self
@@ -3675,11 +3676,11 @@ mod tests {
         assert!(gateway.receive_peering_ip(WALL, 11).is_none());
         assert!(only_link(&c).transit_pending.contains(&0));
         let pending = only_link(&c).transit_status(WALL).unwrap();
-        assert_eq!(pending["pending_ack"], 1);
-        assert_eq!(pending["earliest_expires"], renewed.expires);
+        assert_eq!(pending.pending_ack, 1);
+        assert_eq!(pending.earliest_expires, renewed.expires);
         let expired = only_link(&c).transit_status(renewed.expires).unwrap();
-        assert_eq!(expired["expired"], 1);
-        assert_eq!(expired["pending_ack"], 0);
+        assert_eq!(expired.expired, 1);
+        assert_eq!(expired.pending_ack, 0);
         assert_eq!(
             gateway
                 .peering_egress(destination.into(), source.into(), WALL + 60)
@@ -3692,7 +3693,7 @@ mod tests {
         deliver(&mut c, 11);
         assert!(only_link(&c).transit_pending.is_empty());
         assert_eq!(
-            only_link(&c).transit_status(WALL).unwrap()["pending_ack"],
+            only_link(&c).transit_status(WALL).unwrap().pending_ack,
             0
         );
         assert!(c.receive_peering_ip(WALL, 11).is_none());
@@ -4088,10 +4089,9 @@ mod tests {
 
     fn mapping(node: &Node, now: u64) -> serde_json::Value {
         let status = crate::service::runtime::peering_status(node, WALL, now, None);
-        assert_eq!(status["configured"], true);
-        let mappings = status["mappings"].as_array().unwrap();
-        assert_eq!(mappings.len(), 1);
-        mappings[0].clone()
+        assert!(status.configured);
+        assert_eq!(status.mappings.len(), 1);
+        serde_json::to_value(&status.mappings[0]).unwrap()
     }
 
     #[test]
@@ -4101,7 +4101,7 @@ mod tests {
         let target_route = |node: &Node, now| {
             let target = Some([10, 2, 0, 1].into());
             let status = crate::service::runtime::peering_status(node, WALL, now, target);
-            status["mappings"][0]["target_route"].clone()
+            serde_json::to_value(&status).unwrap()["mappings"][0]["target_route"].clone()
         };
         assert_eq!(target_route(&a, 1), "pending");
         assert!(target_route(&b, 1).is_null());
@@ -5022,7 +5022,7 @@ mod tests {
             obs.clone(),
             write("expectation", &dynamic_expectation(&fresh).encode()),
         );
-        assert_eq!(only_link(&a).rotation_status(WALL, 4)["phase"], "active");
+        assert_eq!(only_link(&a).rotation_status(WALL, 4).phase, "active");
         let state = a.authorized_config().unwrap();
         let key = observation_key(&next);
         store
@@ -5071,7 +5071,7 @@ mod tests {
             }
             assert!(std::time::Instant::now() < deadline);
         }
-        assert_eq!(only_link(&a).rotation_status(WALL, 6)["phase"], "pending");
+        assert_eq!(only_link(&a).rotation_status(WALL, 6).phase, "pending");
         assert!(a.refresh_import(context, WALL).is_err());
         store
             .clear_denial(key, a.authorized_config().unwrap())
@@ -5079,7 +5079,7 @@ mod tests {
         store.save(&obs).unwrap();
         a.refresh_import(context, WALL).unwrap();
         let link = only_link(&a);
-        assert_eq!(link.rotation_status(WALL, 7)["phase"], "dual_open");
+        assert_eq!(link.rotation_status(WALL, 7).phase, "dual_open");
         for grant in [&right, &fresh] {
             let trust = link.handshake_trust(grant, WALL, 7).unwrap();
             bee_core::peering::verify_for_network(grant, &trust.expected, WALL).unwrap();
@@ -6386,11 +6386,11 @@ mod tests {
         ] {
             a.poll_peering_mtu(WALL, now);
             let status = a.peering_mtu_status(context, now).unwrap();
-            assert_eq!(status["socket"], 0);
-            assert_eq!(status["frame_budget"], bee_wire::DATA_FRAME_MIN);
-            assert_eq!(status["probe_size_bytes"], size);
-            assert_eq!(status["probe_count"], 0);
-            assert_eq!(status["last_event"], "sent");
+            assert_eq!(status.base.socket, 0);
+            assert_eq!(status.frame_budget, Some(bee_wire::DATA_FRAME_MIN));
+            assert_eq!(status.base.probe_size_bytes, Some(u16::try_from(size).unwrap()));
+            assert_eq!(status.base.probe_count, 0);
+            assert_eq!(status.base.last_event, "sent");
             let mut request = [0; bee_wire::DATA_FRAME_MAX];
             let (len, source) = b.transports.sockets[0].recv_from(&mut request).unwrap();
             assert_eq!(len, size);

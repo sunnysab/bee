@@ -9,7 +9,14 @@ use super::{
     request_journal::{self, Journal},
     runtime,
 };
-use crate::{Node, management_rpc::*};
+use crate::{
+    Node,
+    management_rpc::*,
+    status::{
+        HeadRef, ManagementCapacity, ManagementCondition, ManagementExhaustion, ManagementStatus,
+        NodeStatusResponse,
+    },
+};
 use bee_core::{
     Error, NodeId, Result, RpcFailure,
     management::*,
@@ -2328,14 +2335,18 @@ impl Dispatcher {
                 serde_json::to_value(NodeStatusResponse {
                     node: node.status(wall),
                     platform: node.platform_status(now),
-                    alias: node.alias.clone(),
-                    ready: true,
-                    peers: super::runtime::peer_status(node),
-                    management: management_status(node),
-                    peering: super::runtime::peering_status(node, wall, now, target),
-                    head: json!(node.management_state().map(head_ref)),
-                    bind: node.addresses()?,
-                    connectivity_summary: connectivity::status(node, now),
+                    alias: Some(node.alias.clone()),
+                    ready: Some(true),
+                    peers: Some(super::runtime::peer_status(node)),
+                    management: Some(management_status(node)),
+                    peering: Some(super::runtime::peering_status(node, wall, now, target)),
+                    head: Some(node.management_state().map(head_ref)),
+                    bind: Some(node.addresses()?),
+                    connectivity_summary: Some(connectivity::status(node, now)),
+                    mode: None,
+                    tun: None,
+                    members: None,
+                    neighbors: None,
                 })
                 .map_err(|_| INTERNAL)
             }
@@ -2411,7 +2422,7 @@ impl Dispatcher {
             }
             Method::ConnectivityStatus => {
                 fields(&params, &[])?;
-                Ok(connectivity::status(node, now))
+                serde_json::to_value(connectivity::status(node, now)).map_err(|_| INTERNAL)
             }
             Method::ConnectivityStun => {
                 fields(&params, &["socket", "server"])?;
@@ -3657,51 +3668,59 @@ fn management_wall(node: &Node, wall: u64, now: u64) -> u64 {
 /// - `fork` — a root-signed record or checkpoint contradicted the committed history.
 /// - `corrupt` — the state file could not be opened or decoded at all.
 /// - `disabled` — no governance plane was configured, or the host withdrew the writer.
-pub(super) fn management_status(node: &Node) -> Value {
+pub(super) fn management_status(node: &Node) -> ManagementStatus {
     let usage = node.management_usage();
     let termination = node.management_termination();
-    let reason = if !node.management_configured() {
-        "disabled"
+    let condition = if !node.management_configured() {
+        ManagementCondition::Disabled
     } else if node.management_store_failed() {
-        "corrupt"
+        ManagementCondition::Corrupt
     } else if let Some(termination) = termination {
         match termination {
-            bee_core::management::Termination::Fork => "fork",
-            bee_core::management::Termination::Capacity(_) => "capacity",
-            bee_core::management::Termination::Disabled => "disabled",
+            bee_core::management::Termination::Fork => ManagementCondition::Fork,
+            bee_core::management::Termination::Capacity(_) => ManagementCondition::Capacity,
+            bee_core::management::Termination::Disabled => ManagementCondition::Disabled,
         }
     } else if node.management_writer_lost() || node.management_materialization_failed() {
         // A withheld writer or a refused address projection is a local stop, not a bad
         // record. It never clears by itself in this process, but a restart may recover it.
-        "disabled"
+        ManagementCondition::Disabled
     } else if !node.management_ready() {
         // Remaining not-ready causes are all transient: a durable write in flight, a pending
         // member claim, or route advertisements not yet confirmed.
-        "busy"
+        ManagementCondition::Busy
     } else {
-        "ok"
+        ManagementCondition::Ok
     };
     // A restored image carries only the short diagnostic, so the finer cause degrades to
     // `null` rather than guessing a budget or table.
     let (exhausted, table) = match termination {
         Some(bee_core::management::Termination::Capacity(
             bee_core::management::CapacityKind::Material,
-        )) => (Some("material"), None),
+        )) => (Some(ManagementExhaustion::Material), None),
         Some(bee_core::management::Termination::Capacity(
             bee_core::management::CapacityKind::Image,
-        )) => (Some("image"), None),
+        )) => (Some(ManagementExhaustion::Image), None),
         Some(bee_core::management::Termination::Capacity(
             bee_core::management::CapacityKind::Table(table),
-        )) => (Some("table"), Some(table.name())),
+        )) => (Some(ManagementExhaustion::Table), Some(table.name().to_owned())),
         _ => (None, None),
     };
-    let capacity = usage.map_or(Value::Null, |usage| {
-        json!({"ops":usage.ops,"material_used":usage.material_used,"material_limit":usage.material_limit,
-            "image_used":usage.image_used,"image_limit":usage.image_limit,
-            "exhausted":exhausted,"table":table})
+    let capacity = usage.map(|usage| ManagementCapacity {
+        ops: usage.ops,
+        material_used: usage.material_used,
+        material_limit: usage.material_limit,
+        image_used: usage.image_used,
+        image_limit: usage.image_limit,
+        exhausted,
+        table,
     });
-    json!({"enabled":node.management_configured(),"ready":node.management_ready(),
-        "unavailable_reason":reason,"capacity":capacity})
+    ManagementStatus {
+        enabled: node.management_configured(),
+        ready: node.management_ready(),
+        condition,
+        capacity,
+    }
 }
 
 fn authorized(node: &Node) -> Result<&State> {
@@ -3712,12 +3731,12 @@ fn committed(node: &Node) -> Result<&State> {
         .filter(|state| !state.is_unavailable())
         .ok_or(UNAVAILABLE)
 }
-fn head_ref(state: &State) -> Value {
+fn head_ref(state: &State) -> HeadRef {
     let (seq, id) = state.head();
-    json!({"seq":seq.to_string(),"commit_id":id.to_string()})
+    HeadRef { seq, commit_id: id }
 }
 fn head(node: &Node, state: &State) -> Outcome {
-    let mut head = head_ref(state);
+    let mut head = serde_json::to_value(head_ref(state)).map_err(|_| INTERNAL)?;
     head["network"] = json!(hex(&state.network()));
     head["epoch"] = json!(state.epoch().to_string());
     head["governance_public"] = json!(hex(&state.root()));

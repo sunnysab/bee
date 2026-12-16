@@ -1,5 +1,10 @@
 //! Formal member entry wiring; optional backends keep their existing authority and ownership.
 use crate::Node;
+use crate::status::{
+    ConnectivitySummary, DirectProbeEventStatus, DhtAvailable, DhtStatus,
+    MappingObservationStatus, MappingSampleStatus, MappingSummaryStatus,
+    PunchAnnouncementRejectionStatus, StunObservationStatus,
+};
 use bee_core::{Error, Result};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -625,38 +630,117 @@ pub(super) async fn shutdown(node: &mut Node) -> Result<()> {
     discovery.and(mapping)
 }
 
-pub(super) fn status(node: &mut Node, now: u64) -> Value {
+pub(super) fn status(node: &mut Node, now: u64) -> ConnectivitySummary {
     #[cfg(feature = "connectivity-dht")]
-    let discovery = {
+    let dht = {
         let snapshot = node.discovery_diagnostics();
-        json!({"enabled":node.discovery_enabled(), "read_only":node.discovery_read_only(),
-            "cleanup_pending":node.discovery_cleanup_pending(), "local":node.discovery_local_addr(),
-            "announce_enabled":node.discovery_announce_enabled(),
-            "sequence":snapshot.as_ref().map(|s|s.sequence), "generation":snapshot.as_ref().map(|s|s.generation),
-            "hints_count":snapshot.as_ref().map(|s|s.hints_count), "last_error":snapshot.as_ref().and_then(|s|s.error),
-            "last_announce_error":snapshot.as_ref().and_then(|s|s.announce_error)})
+        DhtStatus::Available(DhtAvailable {
+            enabled: node.discovery_enabled(),
+            read_only: node.discovery_read_only(),
+            cleanup_pending: node.discovery_cleanup_pending(),
+            local: node.discovery_local_addr(),
+            announce_enabled: node.discovery_announce_enabled(),
+            sequence: snapshot.as_ref().map(|s| s.sequence),
+            generation: snapshot.as_ref().map(|s| s.generation),
+            hints_count: snapshot.as_ref().map(|s| s.hints_count),
+            last_error: snapshot.as_ref().and_then(|s| s.error).map(str::to_owned),
+            last_announce_error: snapshot
+                .as_ref()
+                .and_then(|s| s.announce_error)
+                .map(str::to_owned),
+        })
     };
     #[cfg(not(feature = "connectivity-dht"))]
-    let discovery = json!({"enabled":false,"feature_available":false});
+    let dht = DhtStatus::Unsupported(crate::status::DhtUnsupported {
+        enabled: false,
+        feature_available: false,
+    });
     #[cfg(feature = "connectivity-mapping")]
     let mapping = node.port_mapping_observation().map(|fact| {
-        json!({
-            "socket":fact.socket,"local":fact.local,"external":fact.external,
-            "generation":fact.generation,"observed_at":fact.observed_ms,
-            "expires_at":fact.validation_deadline_ms,"public_reachability_proven":false,
-        })
+        MappingObservationStatus {
+            socket: fact.socket,
+            local: fact.local,
+            external: fact.external,
+            generation: fact.generation,
+            observed_at: fact.observed_ms,
+            expires_at: fact.validation_deadline_ms,
+            public_reachability_proven: false,
+        }
     });
     #[cfg(not(feature = "connectivity-mapping"))]
-    let mapping: Option<Value> = None;
-    json!({"dht":discovery,"mapping":mapping,
-        "mapping_samples":node.mapping_summaries(now),
-        "punch":node.punch_status(now),
-        "punch_announcement_rejections":node.punch_announcement_rejections(),
-        "direct_probe_events":node.direct_probe_events().collect::<Vec<_>>(),
-        "stun":node.stun_observations(now).into_iter().map(|fact|json!({
-            "socket":fact.socket,"generation":fact.generation,"local":fact.local_addr,"server":fact.server,
-            "external":fact.external_addr,"observed_at":fact.observed_at,"expires_at":fact.expires_at,
-        })).collect::<Vec<_>>()})
+    let mapping: Option<MappingObservationStatus> = None;
+    ConnectivitySummary {
+        dht,
+        mapping,
+        mapping_samples: node
+            .mapping_summaries(now)
+            .into_iter()
+            .map(|summary| MappingSummaryStatus {
+                socket: summary.socket,
+                generation: summary.generation,
+                local: summary.local,
+                state: summary.state.to_owned(),
+                distinct_target_ips: summary.distinct_target_ips,
+                distinct_target_endpoints: summary.distinct_target_endpoints,
+                samples: summary
+                    .samples
+                    .into_iter()
+                    .map(|sample| MappingSampleStatus {
+                        source: sample.source.to_owned(),
+                        observer: sample.observer,
+                        target: sample.target,
+                        external: sample.external,
+                        observed_at: sample.observed_at,
+                        expires_at: sample.expires_at,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        punch: node.punch_status(now),
+        punch_announcement_rejections: node
+            .punch_announcement_rejections()
+            .into_iter()
+            .map(|event| PunchAnnouncementRejectionStatus {
+                at_ms: event.at_ms,
+                peer: event.peer,
+                ingress: event.ingress,
+                source: event.source,
+                message_id: event.message_id,
+                phase: event.phase,
+                referenced_sequence: event.referenced_sequence,
+                directory_sequence: event.directory_sequence,
+                directory_candidates: event.directory_candidates,
+                node_sequence: event.node_sequence,
+                node_udp_candidates: event.node_udp_candidates,
+            })
+            .collect(),
+        direct_probe_events: node
+            .direct_probe_events()
+            .map(|event| DirectProbeEventStatus {
+                peer: event.peer,
+                message_id: event.message_id,
+                phase: event.phase,
+                socket: event.socket,
+                at_ms: event.at_ms,
+                stage: event.stage.to_owned(),
+                verified: event.verified,
+                error: event.error.map(str::to_owned),
+            })
+            .collect(),
+        stun: node
+            .stun_observations(now)
+            .into_iter()
+            .map(|fact| StunObservationStatus {
+                socket: fact.socket,
+                generation: fact.generation,
+                local: fact.local_addr,
+                server: fact.server,
+                external: fact.external_addr,
+                observed_at: fact.observed_at,
+                expires_at: fact.expires_at,
+            })
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -968,8 +1052,11 @@ mod tests {
         };
         let sample = |node: &mut Node, expected: Option<bool>| {
             let status = status(node, 0);
-            let dht = &status["dht"];
-            assert_eq!(dht.get("read_only"), Some(&json!(expected)));
+            let crate::status::DhtStatus::Available(dht) = &status.dht else {
+                panic!("DHT feature must be available in this test")
+            };
+            assert_eq!(dht.read_only, expected);
+            let dht = serde_json::to_value(&status.dht).unwrap();
             assert!(dht.get("role").is_none());
             assert_eq!(node.discovery_read_only(), expected);
         };

@@ -436,7 +436,7 @@ fn rotation_without_a_new_approval_keeps_the_current_grant_and_schedule() {
     let node = &lab.nodes[0];
     assert_eq!(node.local_peering_grant(PURPOSE).unwrap().1, &issued);
     let link = &node.peering.dynamic_links[&context.bytes()];
-    assert_eq!(link.rotation_status(WALL + 10, 10_000)["phase"], "active");
+    assert_eq!(link.rotation_status(WALL + 10, 10_000).phase, "active");
 }
 
 #[test]

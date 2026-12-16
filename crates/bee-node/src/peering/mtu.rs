@@ -4,6 +4,7 @@ use crate::{
     PmtuKey,
     native_io::UdpPayload,
     neighbor_transports::{Dplpmtud, PeeringMtu, PmtuPurpose},
+    status::PeeringPmtuStatus,
 };
 use bee_core::session::NeighborSession;
 use bee_wire::pmtu::{Kind, Packet};
@@ -92,7 +93,7 @@ impl Node {
         &self,
         context: bee_core::PeerContextId,
         now: u64,
-    ) -> Option<serde_json::Value> {
+    ) -> Option<PeeringPmtuStatus> {
         let (peer, endpoint, hop, ceiling) =
             if let Some(peer) = self.peering.peers.get(&context.bytes()) {
                 let ch = peer.active.as_ref()?;
@@ -117,17 +118,19 @@ impl Node {
             .and_then(|p| p.limit)
             .filter(|(_, until)| now < *until)
             .map(|(limit, _)| usize::from(limit));
-        let mut status = self.udp_mtu_status(
+        let base = self.udp_mtu_status(
             endpoint,
             ceiling > FRAME_BUDGET,
             path.map(|p| &p.discovery),
             observed_cap,
             now,
         );
-        status["peer_max_bytes"] = ceiling.into();
-        status["local_max_bytes"] = self.transports.link_limit(endpoint.socket).into();
-        status["frame_budget"] = self.peering_budget(key, ceiling, now).ok().into();
-        Some(status)
+        Some(PeeringPmtuStatus {
+            base,
+            peer_max_bytes: ceiling,
+            local_max_bytes: usize::from(self.transports.link_limit(endpoint.socket)),
+            frame_budget: self.peering_budget(key, ceiling, now).ok(),
+        })
     }
 
     pub(super) fn send_peering_frame(

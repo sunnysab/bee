@@ -6,6 +6,10 @@ mod transit;
 use super::{bridge::Bridge, member_config, *};
 #[cfg(test)]
 use crate::Limits;
+use crate::status::{
+    PeerGatewayCandidate, PeerStatus, PeeringHandshakeState, PeeringMapping, PeeringStatus,
+    PeeringTargetRoute,
+};
 use bee_core::NodeId;
 use gateway::GatewayResolver;
 use serde_json::{Value, json};
@@ -723,13 +727,16 @@ pub(super) fn routing_view(node: &Node) -> Value {
     })
 }
 
-pub(super) fn peer_status(node: &Node) -> Vec<Value> {
+pub(super) fn peer_status(node: &Node) -> Vec<PeerStatus> {
     let own = node.id();
     node.trust
         .members
         .keys()
         .filter(|peer| **peer != own)
-        .map(|peer| json!({"node": hex(peer), "name": node.peer_names.get(peer)}))
+        .map(|peer| PeerStatus {
+            node: *peer,
+            name: node.peer_names.get(peer).cloned(),
+        })
         .collect()
 }
 
@@ -756,10 +763,11 @@ fn diagnostics(node: &Node, now: u64, paths: &[crate::ReadyTransport]) -> Result
                     let key = node.udp_pmtu_key(*peer, endpoint, now)?;
                     let state = node.transports.pmtud.get(&(*peer, endpoint))
                         .filter(|state| state.key == key);
-                    let mut status = node.udp_mtu_status(
+                    let mut status = serde_json::to_value(node.udp_mtu_status(
                         endpoint, node.pmtu_capability(key).is_some(), state,
                         node.observed_udp_limit(*peer, endpoint, now), now,
-                    );
+                    ))
+                    .ok()?;
                     status["address"] = json!(address);
                     Some(status)
                 }).collect::<Vec<_>>(),
@@ -1389,73 +1397,89 @@ fn publish_rotation_grant(
     Ok(())
 }
 
-pub(crate) fn peering_status(node: &Node, wall: u64, now: u64, target: Option<IpAddr>) -> Value {
+pub(crate) fn peering_status(
+    node: &Node,
+    wall: u64,
+    now: u64,
+    target: Option<IpAddr>,
+) -> PeeringStatus {
     let preferred = target.and_then(|ip| node.peering_import(ip));
     let mappings = node
         .peering_mappings()
         .map(|(route, installed)| {
             let status = node.peering_link_status(route.context, wall, now);
-            let mut mapping = json!({
-                "context": hex(&route.context.bytes()),
-                "local_gateway": hex(&route.local_gateway),
-                "role": status.role,
-                "handshake": status.handshake,
-                "last_rejection": status.last_rejection,
-                "traffic": status.traffic,
-            });
+            let mut mapping = PeeringMapping {
+                context: route.context.bytes(),
+                local_gateway: route.local_gateway,
+                role: status.role,
+                handshake: status.handshake,
+                last_rejection: status.last_rejection.map(str::to_owned),
+                traffic: status.traffic.map(|traffic| traffic.status()),
+                target_route: None,
+                dns: None,
+                control: status.control.map(|control| control.status()),
+                pmtu: None,
+                selected_gateway: None,
+                selected_context: None,
+                recovering_gateway: None,
+                gateway_candidates: None,
+                declaration: None,
+                keepalive: None,
+                transit: None,
+            };
             if let Some(ip) =
                 target.filter(|ip| route.import_prefixes.iter().any(|p| p.contains(*ip)))
             {
-                mapping["target_route"] = json!(if !route.imports(ip) {
-                    "invalid_host"
+                mapping.target_route = Some(if !route.imports(ip) {
+                    PeeringTargetRoute::InvalidHost
                 } else if !installed {
-                    "pending"
+                    PeeringTargetRoute::Pending
                 } else if preferred.is_some_and(|r| r.context == route.context) {
-                    "preferred"
+                    PeeringTargetRoute::Preferred
                 } else {
-                    "alternate"
+                    PeeringTargetRoute::Alternate
                 });
             }
             if let Some(dns) = node.peering.gateway_dns.get(&route.context) {
-                mapping["dns"] = json!(dns);
+                mapping.dns = Some(dns.status());
             }
-            if let Some(control) = status.control {
-                mapping["control"] = json!(control);
-            }
-            if status.handshake == "established" {
-                mapping["pmtu"] = json!(node.peering_mtu_status(route.context, now));
+            if status.handshake == PeeringHandshakeState::Established {
+                mapping.pmtu = node.peering_mtu_status(route.context, now);
             }
             if let Some(group) = node.peering.gateway_groups.get(&route.context) {
-                mapping["selected_gateway"] =
-                    json!(group.selected.map(|(gateway, _)| hex(&gateway)));
-                mapping["selected_context"] =
-                    json!(group.selected.map(|(_, context)| hex(&context.bytes())));
-                mapping["recovering_gateway"] = json!(
+                mapping.selected_gateway = Some(group.selected.map(|(gateway, _)| gateway));
+                mapping.selected_context = Some(group.selected.map(|(_, context)| context.bytes()));
+                mapping.recovering_gateway =
+                    Some(group.recovering.as_ref().map(|pending| pending.gateway));
+                mapping.gateway_candidates = Some(
                     group
-                        .recovering
-                        .as_ref()
-                        .map(|pending| hex(&pending.gateway))
+                        .candidates
+                        .iter()
+                        .map(|(gateway, context)| PeerGatewayCandidate {
+                            gateway: *gateway,
+                            context: context.bytes(),
+                            advertised: node.gateway_advertised(*gateway, *context, wall, now),
+                            path_ready: node.mesh_path_ready(*gateway, now),
+                        })
+                        .collect(),
                 );
-                mapping["gateway_candidates"] =
-                    json!(group.candidates.iter().map(|(gateway, context)| json!({
-                    "gateway": hex(gateway), "context": hex(&context.bytes()),
-                    "advertised": node.gateway_advertised(*gateway, *context, wall, now),
-                    "path_ready": node.mesh_path_ready(*gateway, now),
-                })).collect::<Vec<_>>());
             }
             if let Some(link) = node.peering.dynamic_links.get(&route.context.bytes()) {
-                mapping["declaration"] = link.rotation_status(wall, now);
+                mapping.declaration = Some(link.rotation_status(wall, now));
                 if let Some(keepalive) = link.keepalive_status() {
-                    mapping["keepalive"] = keepalive;
+                    mapping.keepalive = Some(keepalive);
                 }
                 if let Some(transit) = link.transit_status(wall) {
-                    mapping["transit"] = transit;
+                    mapping.transit = Some(transit);
                 }
             }
             mapping
         })
         .collect::<Vec<_>>();
-    json!({"configured": !mappings.is_empty(), "mappings": mappings})
+    PeeringStatus {
+        configured: !mappings.is_empty(),
+        mappings,
+    }
 }
 
 fn host_tun_mtu(raw: Option<usize>, ipv6: bool) -> usize {
@@ -2538,9 +2562,10 @@ mod tests {
         seed_status_links(&mut lab, 1005, 5000);
         let remote = lab.nodes[0].id();
         lab.nodes[1].peer_names.insert(remote, "work".to_owned());
-        assert!(
-            peer_status(&lab.nodes[1]).contains(&json!({"node": hex(&remote), "name": "work"}))
-        );
+        assert!(peer_status(&lab.nodes[1]).contains(&PeerStatus {
+            node: remote,
+            name: Some("work".into()),
+        }));
         let node = &lab.nodes[1];
         let sent = (
             node.stats.udp_sent_frames,
