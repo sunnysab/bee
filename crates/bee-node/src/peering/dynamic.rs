@@ -382,6 +382,14 @@ fn dynamic_roles(local: GrantPurpose, remote: GrantPurpose) -> Result<(Role, Rol
 }
 
 impl Peering {
+    // 只复用身份的确定性派生结果。出队与转发仍按当前链路、代次和授权检查。
+    fn ingress_context(&self, link: &PeerLinkId) -> Result<PeerContextId> {
+        match &self.last_ingress_context {
+            Some((id, context)) if id == link => Ok(*context),
+            _ => link.context(),
+        }
+    }
+
     pub(super) fn rebind_dynamic_socket(&mut self, socket: usize, now: u64) {
         for link in self.dynamic_links.values_mut() {
             if link.id.local_role == Role::Member
@@ -2217,7 +2225,7 @@ impl Node {
         data_epoch: EpochId,
         (wall, now): (u64, u64),
     ) -> Result<(PeerContextId, &DynamicPeeringEntry)> {
-        let context = link.context()?;
+        let context = self.peering.ingress_context(&link)?;
         let entry = self
             .peering
             .dynamic_links
@@ -2356,7 +2364,8 @@ impl Node {
         bytes: &[u8],
         (wall, now): (u64, u64),
     ) -> Result<()> {
-        let key = link.context()?.bytes();
+        let context = self.peering.ingress_context(&link)?;
+        let key = context.bytes();
         // 一批 UDP 可能依次包含最终 READY 和首个 DATA，定时调度在整批读完后才运行。
         if link.local_role == Role::Gateway
             && let Some(DynamicAttempt::Pending(entry)) = self
@@ -2466,6 +2475,7 @@ impl Node {
             return Ok(());
         };
         entry.last_active_ms = entry.last_active_ms.max(now);
+        self.peering.last_ingress_context = Some((link, context));
         self.telemetry.rx(endpoint.kind(), bytes.len());
         self.peering.inbox.push_back(Received {
             scope,

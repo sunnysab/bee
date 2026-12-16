@@ -140,6 +140,7 @@ pub(crate) struct Peering {
     observed_external: [Option<SocketAddr>; crate::MAX_BIND_ADDRESSES],
     peers: BTreeMap<[u8; 32], Peer>,
     pub(crate) dynamic_links: BTreeMap<[u8; 32], DynamicLink>,
+    last_ingress_context: Option<(bee_core::peering::PeerLinkId, PeerContextId)>,
     endpoints: BTreeMap<SocketAddr, [u8; 32]>,
     inbox: VecDeque<Received>,
     own: Option<LocalTicket>,
