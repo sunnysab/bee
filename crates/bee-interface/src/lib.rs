@@ -2,7 +2,8 @@
 //!
 //! 平台实现只负责采集事实（[`LinkFacts`]），类型判定在跨平台分类器
 //! （[`classify`]）里完成。Linux 后端用 `rtnetlink` 做
-//! `RTM_GETLINK` 与 `RTM_GETADDR` dump，经由一个常驻线程暴露成同步 API。
+//! `RTM_GETLINK` 与 `RTM_GETADDR` dump，每次查询在调用线程继承的 network namespace
+//! 中通过临时线程暴露成同步 API。
 //! Windows 使用 IP Helper；其他平台返回 [`std::io::ErrorKind::Unsupported`]。
 use std::{io, net::IpAddr, time::Instant};
 
