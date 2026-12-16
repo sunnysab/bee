@@ -14,7 +14,6 @@
 use bee_core::Error;
 use serde_json::{Value, json};
 use std::{
-    fmt,
     io::Write,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -30,21 +29,47 @@ const SCHEMA: &str = "bee.bench.v1";
 /// 与 `path_metrics_transport_order` 一致的顺序，也是唯一接受的通道名。
 const TRANSPORTS: [&str; 4] = bee_core::transport::TransportKind::NAMES;
 
+#[derive(Debug, thiserror::Error)]
 pub enum Failure {
-    Control(Error),
-    Rejected(Option<String>),
+    #[error("{0}")]
+    ControlUnknown(#[source] Error),
+    #[error("BENCH_CONTROL_FAILED")]
+    Control(#[source] Error),
+    #[error("BENCH_CONTROL_REJECTED: {0}")]
+    Rejected(String),
+    #[error("BENCH_CONTROL_REJECTED")]
+    RejectedWithoutReason,
+    #[error("BENCH_INCOMPLETE: {0}")]
     Incomplete(String),
-    Output(std::io::Error),
+    #[error("BENCH_OUTPUT_FAILED: {0}")]
+    Output(#[source] std::io::Error),
+    #[error("BENCH_STATUS_TIMEOUT")]
     StatusTimeout,
+    #[error("BENCH_BAD_STATUS")]
     BadStatus,
 }
 
 impl Failure {
+    fn control(error: Error) -> Self {
+        if matches!(error, Error::OutcomeUnknown { .. }) {
+            Self::ControlUnknown(error)
+        } else {
+            Self::Control(error)
+        }
+    }
+
+    fn rejected(reason: Option<String>) -> Self {
+        match reason {
+            Some(reason) => Self::Rejected(reason),
+            None => Self::RejectedWithoutReason,
+        }
+    }
+
     fn code(&self) -> &str {
         match self {
-            Self::Control(error) => error.code(),
-            Self::Rejected(Some(reason)) => reason.as_str(),
-            Self::Rejected(None) => "BENCH_CONTROL_REJECTED",
+            Self::ControlUnknown(error) | Self::Control(error) => error.code(),
+            Self::Rejected(reason) => reason.as_str(),
+            Self::RejectedWithoutReason => "BENCH_CONTROL_REJECTED",
             Self::Incomplete(_) => "BENCH_INCOMPLETE",
             Self::Output(_) => "BENCH_OUTPUT_FAILED",
             Self::StatusTimeout => "BENCH_STATUS_TIMEOUT",
@@ -55,24 +80,10 @@ impl Failure {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Rejected(_) => 3,
-            Self::Control(Error::OutcomeUnknown { .. }) => 4,
+            Self::RejectedWithoutReason => 3,
+            Self::ControlUnknown(_) => 4,
             Self::Incomplete(_) => 5,
             _ => 1,
-        }
-    }
-}
-
-impl fmt::Display for Failure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Control(error @ Error::OutcomeUnknown { .. }) => write!(f, "{error}"),
-            Self::Control(_) => f.write_str("BENCH_CONTROL_FAILED"),
-            Self::Rejected(None) => f.write_str("BENCH_CONTROL_REJECTED"),
-            Self::Rejected(Some(reason)) => write!(f, "BENCH_CONTROL_REJECTED: {reason}"),
-            Self::Incomplete(reason) => write!(f, "BENCH_INCOMPLETE: {reason}"),
-            Self::Output(error) => write!(f, "BENCH_OUTPUT_FAILED: {error}"),
-            Self::StatusTimeout => f.write_str("BENCH_STATUS_TIMEOUT"),
-            Self::BadStatus => f.write_str("BENCH_BAD_STATUS"),
         }
     }
 }
@@ -252,9 +263,9 @@ fn start(args: &Measurement) -> Result<Started, Failure> {
 
 /// 发一条本地命令。明确拒绝与结果未知分开报告，调用方据此决定退出码，不重放。
 fn control(socket: &Path, command: &Value) -> Result<Value, Failure> {
-    let value = bee_node::control(socket, &command.to_string()).map_err(Failure::Control)?;
+    let value = bee_node::control(socket, &command.to_string()).map_err(Failure::control)?;
     if value.get("event").and_then(Value::as_str) == Some("command_error") {
-        return Err(Failure::Rejected(
+        return Err(Failure::rejected(
             value
                 .get("reason")
                 .and_then(Value::as_str)

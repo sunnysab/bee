@@ -27,8 +27,10 @@ const TIMEOUT: u32 = 30_000;
 use bee_node::CONTROL_REQUEST_LIMIT as REQUEST_LIMIT;
 type Result<T, E = CliError> = std::result::Result<T, E>;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 struct CliError(String, u8);
+
 impl From<&str> for CliError {
     fn from(value: &str) -> Self {
         Self(value.into(), if value == BAD { 2 } else { 1 })
