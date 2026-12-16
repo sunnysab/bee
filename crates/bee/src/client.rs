@@ -5,9 +5,10 @@ use bee_core::{
     management::{OpId, ResourceId},
 };
 use bee_node::management_rpc::{
-    AclEvaluation, AclRuleRecord, Collection, CommitRecord, FirewallRuleRecord, GovernanceHead,
-    GovernanceView, ManagementSelf, MemberDetail, MemberRecord, Method, OperationStatus,
-    PAGE_LIMIT, hex,
+    AclEvaluation, AclRuleRecord, AddressClaimRecord, AddressRecord, CapabilityRecord, Collection,
+    CommitRecord, ConnectivityPolicyRecord, FirewallRuleRecord, GovernanceHead, GovernanceView,
+    ManagementSelf, MemberDetail, MemberRecord, Method, OperationStatus, PoolRecord, PAGE_LIMIT,
+    hex,
 };
 use bee_node::status::NodeStatusResponse;
 use serde::de::DeserializeOwned;
@@ -128,6 +129,16 @@ impl Client {
     /// 节点与报文 ACL 查询和评估接口。
     pub fn acl(&self) -> Acl<'_> {
         Acl { client: self }
+    }
+
+    /// IPAM 地址池、声明与当前地址视图查询接口。
+    pub fn ipam(&self) -> Ipam<'_> {
+        Ipam { client: self }
+    }
+
+    /// 连通性策略查询接口。
+    pub fn connectivity(&self) -> Connectivity<'_> {
+        Connectivity { client: self }
     }
 
     /// 调用不需要幂等键的管理方法。
@@ -391,6 +402,10 @@ impl Governance<'_> {
         self.client.call_as(Method::ManagementSelf, json!({}))
     }
 
+    pub fn capabilities(&self) -> Result<Listing<CapabilityRecord, GovernanceView>, ClientError> {
+        self.client.list_typed(Collection::Capabilities)
+    }
+
     pub fn op_status(&self, op_id: &OpId) -> Result<OperationStatus, ClientError> {
         self.client.call_as(
             Method::ManagementOpStatus,
@@ -440,5 +455,39 @@ impl Acl<'_> {
             params["target_node"] = json!(hex(node));
         }
         self.client.call_as(Method::AclEvaluate, params)
+    }
+}
+
+/// IPAM 查询接口。
+#[derive(Clone, Copy)]
+pub struct Ipam<'a> {
+    client: &'a Client,
+}
+
+impl Ipam<'_> {
+    pub fn pools(&self) -> Result<Listing<PoolRecord, GovernanceView>, ClientError> {
+        self.client.list_typed(Collection::Pools)
+    }
+
+    pub fn claims(&self) -> Result<Listing<AddressClaimRecord, GovernanceView>, ClientError> {
+        self.client.list_typed(Collection::Claims)
+    }
+
+    pub fn addresses(&self) -> Result<Listing<AddressRecord, GovernanceView>, ClientError> {
+        self.client.list_typed(Collection::Addresses)
+    }
+}
+
+/// 连通性策略查询接口。
+#[derive(Clone, Copy)]
+pub struct Connectivity<'a> {
+    client: &'a Client,
+}
+
+impl Connectivity<'_> {
+    pub fn policies(
+        &self,
+    ) -> Result<Listing<ConnectivityPolicyRecord, GovernanceView>, ClientError> {
+        self.client.list_typed(Collection::ConnectivityPolicies)
     }
 }

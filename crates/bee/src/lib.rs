@@ -1,8 +1,9 @@
 //! Bee 应用接口。离线入网只安装本机材料，运行成员和连接本地管理入口是独立操作。
 pub use bee_core::firewall::{Direction, FirewallRule};
 pub use bee_core::management::{
-    Action, CapacityKind, CapacityTable, Commit, CommitId, Effect, GovernanceError, Op, OpId,
-    OperationClaims, PrincipalId, ResourceId, RuleId,
+    Action, AddressClaimId, AddressClaimKind, CapacityKind, CapacityTable, Commit, CommitId,
+    DhtMode, Effect, GovernanceError, Op, OpId, OperationClaims, PoolId, PoolKind, PrincipalId,
+    RealmId, ResourceId, RuleId, Scope,
 };
 pub use bee_core::routing::CidrPrefix;
 pub use bee_core::{CapacityError, Error, NetworkId, NodeId, UncertainOperation};
@@ -11,10 +12,11 @@ pub use bee_core::{CapacityError, Error, NetworkId, NodeId, UncertainOperation};
 mod client;
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::management_rpc::{
-    AclEvaluation, AclRuleRecord, AclVerdict, CapabilityGrant, Collection, CommitRecord,
+    AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase, AddressRecord,
+    CapabilityGrant, CapabilityRecord, Collection, CommitRecord, ConnectivityPolicyRecord,
     FirewallRuleRecord, GovernanceHead, GovernanceView, ManagementSelf, MemberDetail,
     MemberRecord, Method, NodeAclRuleRecord, OperationCommit, OperationState, OperationStatus,
-    PacketAclRuleRecord,
+    PacketAclRuleRecord, PoolRecord,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::status::{
@@ -31,7 +33,9 @@ pub use bee_node::status::{
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::autonomy::{PunchCandidateStatus, PunchStatus};
 #[cfg(any(target_os = "linux", windows))]
-pub use client::{Acl, Client, ClientError, Firewall, Governance, Listing, Members};
+pub use client::{
+    Acl, Client, ClientError, Connectivity, Firewall, Governance, Ipam, Listing, Members,
+};
 
 #[cfg(any(target_os = "linux", windows))]
 pub mod member;

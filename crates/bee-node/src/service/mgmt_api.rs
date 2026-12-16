@@ -3023,9 +3023,27 @@ impl Dispatcher {
                 Method::IpamAddresses => {
                     let mut address_view = node.address_view().ok_or(UNAVAILABLE)?;
                     address_view.entries.sort_unstable_by_key(|entry| entry.id);
-                    address_view.entries.into_iter().map(|a| json!({"claim":a.id.to_string(),"node":hex(&a.node),"pool":a.pool.to_string(),"address":a.address,"kind":AddressClaimKindName::from(a.kind),"phase":format!("{:?}",a.phase).to_ascii_lowercase(),"valid_until":a.valid_until.to_string(),"proof":hex(a.authority_proof.as_bytes())})).collect()
+                    address_view
+                        .entries
+                        .into_iter()
+                        .map(|entry| encode(AddressRecord::from(entry)))
+                        .collect::<Result<Vec<_>>>()?
                 }
-                Method::ManagementCapabilities => state.configured_capabilities().map(|(id,g,revoked)| json!({"grant":id.to_string(),"subject":hex(&g.subject.0),"mask":g.mask,"scope":ScopeDto::from(g.scope),"not_before":g.not_before.to_string(),"expires":g.expires.to_string(),"revoked_by":revoked.map(|id|id.to_string()),"active":state.capability(&id,wall).is_some()})).collect(),
+                Method::ManagementCapabilities => state
+                    .configured_capabilities()
+                    .map(|(id, grant, revoked)| {
+                        encode(CapabilityRecord {
+                            grant: id,
+                            subject: grant.subject,
+                            mask: grant.mask,
+                            scope: grant.scope,
+                            not_before: grant.not_before,
+                            expires: grant.expires,
+                            revoked_by: revoked,
+                            active: state.capability(&id, wall).is_some(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
                 _ => unreachable!("list method checked"),
             }
         };

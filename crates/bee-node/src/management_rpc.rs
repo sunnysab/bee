@@ -20,9 +20,11 @@ use std::net::{IpAddr, SocketAddr};
 
 mod records;
 pub use records::{
-    AclEvaluation, AclRuleRecord, AclVerdict, CapabilityGrant, CommitRecord, FirewallRuleRecord,
-    GovernanceHead, GovernanceView, ManagementSelf, MemberDetail, MemberRecord,
-    NodeAclRuleRecord, OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord,
+    AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase, AddressRecord,
+    CapabilityGrant, CapabilityRecord, CommitRecord, ConnectivityPolicyRecord,
+    FirewallRuleRecord, GovernanceHead, GovernanceView, ManagementSelf, MemberDetail,
+    MemberRecord, NodeAclRuleRecord, OperationCommit, OperationState, OperationStatus,
+    PacketAclRuleRecord, PoolRecord,
 };
 
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);
@@ -237,6 +239,7 @@ pub enum Collection {
     Pools,
     Claims,
     Addresses,
+    Capabilities,
     ConnectivityPolicies,
     FirewallRules,
     NetworkExport,
@@ -253,6 +256,7 @@ impl Collection {
             Self::Pools => Method::IpamPools,
             Self::Claims => Method::IpamClaims,
             Self::Addresses => Method::IpamAddresses,
+            Self::Capabilities => Method::ManagementCapabilities,
             Self::ConnectivityPolicies => Method::ManagementConnectivityPolicies,
             Self::FirewallRules => Method::ManagementFirewallRules,
             Self::NetworkExport => Method::NetworkExport,
@@ -276,6 +280,7 @@ impl Collection {
             | Self::AclRules
             | Self::Pools
             | Self::Claims
+            | Self::Capabilities
             | Self::ConnectivityPolicies
             | Self::FirewallRules => MAX_COMMITS,
         }

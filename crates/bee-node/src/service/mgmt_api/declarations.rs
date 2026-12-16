@@ -2,8 +2,9 @@
 use super::{BAD, encode, member_value};
 use crate::{
     management_rpc::{
-        AclRuleRecord, AddressClaimKindName, CommitDto, DhtModeName, EXPORT_CHUNK_BYTES,
-        FirewallRuleRecord, Method, NodeAclRuleRecord, PacketAclRuleRecord, PoolKindName, hex,
+        AclRuleRecord, AddressClaimRecord, CommitDto, ConnectivityPolicyRecord,
+        EXPORT_CHUNK_BYTES, FirewallRuleRecord, Method, NodeAclRuleRecord,
+        PacketAclRuleRecord, PoolRecord,
     },
 };
 use bee_core::{
@@ -77,38 +78,15 @@ pub(super) fn page(
                 .map(|(rule, op)| Rule::Packet(rule, op));
             page.encode(nodes.chain(packets), rule_value)
         }
-        Method::IpamPools => page.encode(state.iter_pools(), |p| {
-            Ok(json!({
-                "pool": p.pool.to_string(),
-                "realm": p.realm.to_string(),
-                "address": p.address,
-                "prefix_len": p.prefix_len,
-                "kind": PoolKindName::from(p.kind),
-                "lease_secs": p.lease_secs,
-                "op": p.op.to_string(),
-            }))
+        Method::IpamPools => page.encode(state.iter_pools(), |pool| {
+            encode(PoolRecord::from(pool))
         }),
-        Method::IpamClaims => page.encode(state.iter_claims(), |c| {
-            Ok(json!({
-                "claim": c.claim.to_string(),
-                "realm": c.realm.to_string(),
-                "pool": c.pool.to_string(),
-                "node": hex(&c.node),
-                "address": c.address,
-                "kind": AddressClaimKindName::from(c.kind),
-                "generation": c.generation.to_string(),
-                "valid_until": c.valid_until.to_string(),
-                "op": c.op.to_string(),
-            }))
+        Method::IpamClaims => page.encode(state.iter_claims(), |claim| {
+            encode(AddressClaimRecord::from(claim))
         }),
         Method::ManagementConnectivityPolicies => {
-            page.encode(state.configured_connectivity_policies(), |p| {
-                Ok(json!({
-                    "node": hex(&p.node),
-                    "mapping_allow": p.mapping_allow,
-                    "dht_allow": DhtModeName::from(p.dht_allow),
-                    "op": p.op.to_string(),
-                }))
+            page.encode(state.configured_connectivity_policies(), |policy| {
+                encode(ConnectivityPolicyRecord::from(policy))
             })
         }
         Method::ManagementFirewallRules => {
