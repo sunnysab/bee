@@ -1475,7 +1475,10 @@ fn local_root_accept_latch_is_persisted() {
     assert_eq!(plane.state.head().0, 1);
     let error = plane.settle(fork).unwrap_err();
     assert!(
-        matches!(error, Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION")),
+        matches!(
+            error,
+            Error::Governance(bee_core::management::GovernanceError::RootEquivocation)
+        ),
         "{error:?}"
     );
     drain_persist(&mut plane);

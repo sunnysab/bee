@@ -236,7 +236,7 @@ impl State {
                 && self.epoch == previous.epoch,
         )?;
         if self.head.0 < previous.head.0 {
-            return Err(Error::Invalid("MANAGEMENT_STALE_SNAPSHOT"));
+            return Err(Error::Governance(GovernanceError::StaleSnapshot));
         }
         ensure(self.head_at >= previous.head_at)?;
         ensure(!previous.unavailable || self.unavailable)?;

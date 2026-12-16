@@ -278,7 +278,7 @@ fn connectivity_policy_denies_without_a_valid_member_and_when_unavailable() {
     let fork = Commit::signed(&root(), first.op, 1, CommitId::EMPTY, NOW + 9).unwrap();
     assert!(matches!(
         forked.accept(fork),
-        Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"))
+        Err(Error::Governance(GovernanceError::RootEquivocation))
     ));
     assert!(forked.is_unavailable());
     assert!(forked.connectivity_policy(&NODE, NOW + 1).is_none());

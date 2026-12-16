@@ -158,7 +158,7 @@ fn old_or_tampered_signed_snapshots_cannot_restore_revoked_capabilities() {
     let current = state.compact(&root()).unwrap();
     assert!(matches!(
         state.install_snapshot(&old),
-        Err(Error::Invalid("MANAGEMENT_STALE_SNAPSHOT"))
+        Err(Error::Governance(GovernanceError::StaleSnapshot))
     ));
     let mut peer = fresh();
     peer.install_snapshot(&current).unwrap();
@@ -241,7 +241,7 @@ fn local_recovery_keeps_fail_closed_flags_and_compacted_root_fork_detection() {
     let fork = Commit::signed(&root(), first.op, 1, CommitId::EMPTY, NOW + 20).unwrap();
     assert!(matches!(
         state.accept(fork),
-        Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"))
+        Err(Error::Governance(GovernanceError::RootEquivocation))
     ));
     assert!(state.is_unavailable());
     let image = state.encode_store().unwrap();

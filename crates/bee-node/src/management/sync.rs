@@ -1044,7 +1044,12 @@ impl Sync {
             };
             if let Err(error) = candidate.accept(commit) {
                 if candidate.is_unavailable()
-                    || matches!(error, Error::Invalid("MANAGEMENT_AUTHOR_EQUIVOCATION"))
+                    || matches!(
+                        error,
+                        Error::Governance(
+                            bee_core::management::GovernanceError::AuthorEquivocation
+                        )
+                    )
                 {
                     self.remove(next);
                     return Ok(Some(candidate));

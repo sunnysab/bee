@@ -190,7 +190,7 @@ fn authorization_cas_expiry_and_snapshot_preserve_packet_rules() {
             claims(2, OpId::NONE, vec![]),
             remove.clone()
         ),
-        Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"))
+        Err(Error::Governance(GovernanceError::MissingRuleParent))
     ));
     let remove_id = apply(
         &mut restored,
@@ -209,7 +209,7 @@ fn authorization_cas_expiry_and_snapshot_preserve_packet_rules() {
             claims(3, OpId::NONE, vec![id]),
             remove
         ),
-        Err(Error::Invalid("MANAGEMENT_RULE_REMOVED"))
+        Err(Error::Governance(GovernanceError::RuleRemoved))
     ));
     let snapshot = restored.compact(&root).unwrap();
     state.install_snapshot(&snapshot).unwrap();
@@ -251,7 +251,7 @@ fn packet_rule_removal_requires_latest_version() {
             claims(3, OpId::NONE, vec![first]),
             stale
         ),
-        Err(Error::Invalid("MANAGEMENT_STALE_RULE_EXPECTED"))
+        Err(Error::Governance(GovernanceError::StaleRule))
     ));
     let removal = Action::RemovePacketAclRule(RemovePacketAclRule {
         rule: [1; 16].try_into().unwrap(),
@@ -524,7 +524,7 @@ fn firewall_governance_requires_causal_version_and_recovers_removal() {
             claims(2, proof, vec![proof]),
             firewall_remove(put)
         ),
-        Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"))
+        Err(Error::Governance(GovernanceError::MissingRuleParent))
     ));
     let mut parents = vec![put, proof];
     parents.sort_unstable();
@@ -554,7 +554,7 @@ fn firewall_governance_requires_causal_version_and_recovers_removal() {
             claims(2, OpId::NONE, vec![put]),
             firewall_put(put)
         ),
-        Err(Error::Invalid("FIREWALL_RULE_VERSION_CONFLICT"))
+        Err(Error::Governance(GovernanceError::FirewallVersionConflict))
     ));
     let recreated = apply(
         &mut restored,

@@ -115,7 +115,9 @@ impl Declaration {
             // 同版本异文必须先持久化暂停，再向调用方报告冲突。
             if paused {
                 store.save(out)?;
-                return Err("PEERING_VERSION_CONFLICT".into());
+                return Err(
+                    bee::Error::Governance(bee::GovernanceError::PeeringVersionConflict).into(),
+                );
             }
         }
         if initialize {

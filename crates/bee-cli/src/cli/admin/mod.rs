@@ -44,6 +44,23 @@ impl From<bee_core::Error> for CliError {
             use bee::GovernanceError::*;
             let hint = match reason {
                 MissingDependency => "前置操作尚未同步，请等待治理同步完成后重试。",
+                StaleRule
+                | MissingRuleParent
+                | RuleRemoved
+                | FirewallVersionConflict
+                | PeeringVersionConflict
+                | PathVersionConflict => "规则或策略版本不匹配，请重新查询后再提交。",
+                UnknownMember | MemberRemoved => "成员不存在或已被移除，请核对节点 ID。",
+                UnknownRule => "规则不存在，请核对规则 ID。",
+                ClaimReleased => "地址预留已释放，请查询当前地址声明。",
+                AlreadyRevoked => "委托授权已撤销。",
+                NotAncestor => "只能撤销自身委托链中的授权。",
+                PreviousMismatch | SnapshotConflict | StaleSnapshot => {
+                    "治理历史不一致，请核对当前链头和快照。"
+                }
+                AuthorEquivocation | RootEquivocation => {
+                    "检测到签名冲突，请停止写入并核对治理记录。"
+                }
                 AlreadySubmitted => "操作已提交，请按操作 ID 查询结果。",
                 MemberDataDenied => "请检查双方的成员有效期和数据权限。",
                 AclDenied => "请检查成员分组和显式访问规则。",

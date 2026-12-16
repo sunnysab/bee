@@ -381,7 +381,7 @@ impl State {
             )));
         }
         if history.len() < self.head.0 as usize {
-            return Err(Error::Invalid("MANAGEMENT_STALE_SNAPSHOT"));
+            return Err(Error::Governance(GovernanceError::StaleSnapshot));
         }
         for (index, commit) in history.iter().enumerate() {
             if commit.seq != index as u64 + 1 {
@@ -389,7 +389,7 @@ impl State {
             }
             if commit.seq <= self.head.0 && self.commit_ids.get(&commit.seq) != Some(&commit.id()?)
             {
-                return Err(Error::Invalid("MANAGEMENT_SNAPSHOT_CONFLICT"));
+                return Err(Error::Governance(GovernanceError::SnapshotConflict));
             }
         }
         let mut candidate = self.clone();
@@ -581,7 +581,7 @@ impl State {
             }
             self.terminate(Termination::Fork);
             self.diagnose("MANAGEMENT_ROOT_EQUIVOCATION", *commit_id.as_bytes());
-            return Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"));
+            return Err(Error::Governance(GovernanceError::RootEquivocation));
         }
         if self.ops.contains_key(&id) {
             return Err(Error::Governance(GovernanceError::AlreadySubmitted));
@@ -590,7 +590,7 @@ impl State {
             return Err(Error::Governance(GovernanceError::MissingDependency));
         }
         if commit.previous != self.head.1 {
-            return Err(Error::Invalid("MANAGEMENT_PREVIOUS_MISMATCH"));
+            return Err(Error::Governance(GovernanceError::PreviousMismatch));
         }
         if let Err(error) = self.check_author(&commit.op, &id) {
             self.isolated.insert(commit.op.principal());
@@ -985,7 +985,7 @@ impl State {
             .and_then(|sequences| sequences.get(&op.claims.author_seq))
             .is_some_and(|known| known != id)
         {
-            return Err(Error::Invalid("MANAGEMENT_AUTHOR_EQUIVOCATION"));
+            return Err(Error::Governance(GovernanceError::AuthorEquivocation));
         }
         Ok(())
     }
@@ -1055,7 +1055,7 @@ impl State {
                     .get(&revoke.grant)
                     .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_CAPABILITY"))?;
                 if target.revoked.is_some() {
-                    return Err(Error::Invalid("MANAGEMENT_CAPABILITY_REVOKED"));
+                    return Err(Error::Governance(GovernanceError::AlreadyRevoked));
                 }
                 if op.principal() != principal_id(&self.root) {
                     require(mask, DELEGATE_ADMIN)?;
@@ -1063,7 +1063,7 @@ impl State {
                         return Err(Error::Governance(GovernanceError::ScopeEscalation));
                     }
                     if !self.ancestor_issuer(revoke.grant, op.principal())? {
-                        return Err(Error::Invalid("MANAGEMENT_NOT_ANCESTOR"));
+                        return Err(Error::Governance(GovernanceError::NotAncestor));
                     }
                 }
             }
@@ -1089,9 +1089,9 @@ impl State {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 match self.members.get(&member.node) {
-                    None => return Err(Error::Invalid("MANAGEMENT_UNKNOWN_MEMBER")),
+                    None => return Err(Error::Governance(GovernanceError::UnknownMember)),
                     Some(entry) if entry.removed.is_some() => {
-                        return Err(Error::Invalid("MANAGEMENT_MEMBER_REMOVED"));
+                        return Err(Error::Governance(GovernanceError::MemberRemoved));
                     }
                     Some(_) => {}
                 }
@@ -1111,23 +1111,15 @@ impl State {
                 }
             }
             Action::RemoveAclRule(remove) => {
+                require(mask, MANAGE_ACL)?;
                 let current = self
                     .rules
                     .get(&remove.rule)
-                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_RULE"))?;
-                if current.deleted.is_some() {
-                    return Err(Error::Invalid("MANAGEMENT_RULE_REMOVED"));
-                }
-                if current.op != remove.expected {
-                    return Err(Error::Invalid("MANAGEMENT_STALE_RULE_EXPECTED"));
-                }
-                if !op.claims.parents.contains(&remove.expected) {
-                    return Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"));
-                }
-                require(mask, MANAGE_ACL)?;
+                    .ok_or(Error::Governance(GovernanceError::UnknownRule))?;
                 if !covers(scope, Scope::Resource(current.rule.resource)) {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
+                check_rule_removal(op, remove.expected, current.op, current.deleted)?;
             }
             Action::PutPacketAclRule(rule) => {
                 require(mask, MANAGE_ACL)?;
@@ -1139,23 +1131,15 @@ impl State {
                 }
             }
             Action::RemovePacketAclRule(remove) => {
+                require(mask, MANAGE_ACL)?;
                 let current = self
                     .packet_rules
                     .get(&remove.rule)
-                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_RULE"))?;
-                if current.deleted.is_some() {
-                    return Err(Error::Invalid("MANAGEMENT_RULE_REMOVED"));
-                }
-                if current.op != remove.expected {
-                    return Err(Error::Invalid("MANAGEMENT_STALE_RULE_EXPECTED"));
-                }
-                if !op.claims.parents.contains(&remove.expected) {
-                    return Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"));
-                }
-                require(mask, MANAGE_ACL)?;
+                    .ok_or(Error::Governance(GovernanceError::UnknownRule))?;
                 if scope != Scope::Network {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
+                check_rule_removal(op, remove.expected, current.op, current.deleted)?;
             }
             Action::PutFirewallRule(put) => {
                 require(mask, MANAGE_ACL)?;
@@ -1179,7 +1163,7 @@ impl State {
                     .firewall_rules
                     .get(&(remove.context, remove.rule))
                     .filter(|entry| entry.deleted.is_none())
-                    .ok_or(Error::Invalid("FIREWALL_RULE_VERSION_CONFLICT"))?;
+                    .ok_or(Error::Governance(GovernanceError::FirewallVersionConflict))?;
                 check_firewall_version(op, remove.expected_op, current.op)?;
             }
             Action::SetIpPool(pool) => {
@@ -1221,7 +1205,7 @@ impl State {
                     .get(&release.claim)
                     .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_CLAIM"))?;
                 if entry.released.is_some() {
-                    return Err(Error::Invalid("MANAGEMENT_CLAIM_RELEASED"));
+                    return Err(Error::Governance(GovernanceError::ClaimReleased));
                 }
                 require(mask, ALLOCATE_ADDRESSES)?;
                 // The scope comes from the committed claim, never from the caller's guess.
@@ -1248,7 +1232,7 @@ impl State {
                 }
                 let current = self.peering_approvals.get(&approval.import_key);
                 if approval.expected_op != current.map_or(OpId::NONE, |entry| entry.op) {
-                    return Err(Error::Invalid("PEERING_VERSION_CONFLICT"));
+                    return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
                 }
                 if let Some(entry) = current {
                     let old = &entry.approval;
@@ -1257,10 +1241,10 @@ impl State {
                     if new_version < old_version
                         || (new_version == old_version && approval.digest != old.digest)
                     {
-                        return Err(Error::Invalid("PEERING_VERSION_CONFLICT"));
+                        return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
                     }
                     if !old.enabled && approval.enabled && new_version <= old_version {
-                        return Err(Error::Invalid("PEERING_VERSION_CONFLICT"));
+                        return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
                     }
                 }
             }
@@ -1274,7 +1258,7 @@ impl State {
                 let expected =
                     current.map_or(OpId::NONE, |entry| entry.deleted.unwrap_or(entry.op));
                 if policy.expected_op != expected {
-                    return Err(Error::Invalid("PATH_POLICY_VERSION_CONFLICT"));
+                    return Err(Error::Governance(GovernanceError::PathVersionConflict));
                 }
             }
             Action::RemovePathPolicy(remove) => {
@@ -1287,7 +1271,7 @@ impl State {
                     .path_policy(&remove.node, &remove.peer)
                     .is_some_and(|entry| entry.op == remove.expected_op)
                 {
-                    return Err(Error::Invalid("PATH_POLICY_VERSION_CONFLICT"));
+                    return Err(Error::Governance(GovernanceError::PathVersionConflict));
                 }
             }
         }
@@ -1595,12 +1579,26 @@ impl State {
     }
 }
 
+fn check_rule_removal(op: &Op, expected: OpId, current: OpId, deleted: Option<OpId>) -> Result<()> {
+    if deleted.is_some() {
+        return Err(GovernanceError::RuleRemoved.into());
+    }
+    if current != expected {
+        return Err(GovernanceError::StaleRule.into());
+    }
+    check_rule_parent(op, expected)
+}
+
 fn check_firewall_version(op: &Op, expected: OpId, current: OpId) -> Result<()> {
     if expected != current {
-        return Err(Error::Invalid("FIREWALL_RULE_VERSION_CONFLICT"));
+        return Err(Error::Governance(GovernanceError::FirewallVersionConflict));
     }
+    check_rule_parent(op, expected)
+}
+
+fn check_rule_parent(op: &Op, expected: OpId) -> Result<()> {
     if expected != OpId::NONE && !op.claims.parents.contains(&expected) {
-        return Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"));
+        return Err(Error::Governance(GovernanceError::MissingRuleParent));
     }
     Ok(())
 }

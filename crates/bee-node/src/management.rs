@@ -502,7 +502,12 @@ impl Plane {
             Ok(_) => self.persist(candidate),
             Err(error) => {
                 if candidate.is_unavailable()
-                    || matches!(error, Error::Invalid("MANAGEMENT_AUTHOR_EQUIVOCATION"))
+                    || matches!(
+                        error,
+                        Error::Governance(
+                            bee_core::management::GovernanceError::AuthorEquivocation
+                        )
+                    )
                 {
                     self.persist(candidate)?;
                 }

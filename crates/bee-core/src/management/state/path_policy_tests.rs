@@ -67,10 +67,10 @@ fn append(state: &mut State, action: Action) -> OpId {
     append_as(state, &root(), OpId::NONE, action)
 }
 
-fn rejected(state: &State, action: Action, code: &'static str) {
+fn rejected(state: &State, action: Action, code: GovernanceError) {
     let op = proposal(state, &root(), OpId::NONE, action);
     assert!(
-        matches!(state.prepare(op, &root(), NOW), Err(Error::Invalid(actual)) if actual == code)
+        matches!(state.prepare(op, &root(), NOW), Err(Error::Governance(actual)) if actual == code)
     );
 }
 
@@ -156,28 +156,48 @@ fn path_policy_cas_is_directed_and_preserves_removal_versions() {
     rejected(
         &state,
         put(OpId::from_bytes([1; 32])),
-        "PATH_POLICY_VERSION_CONFLICT",
+        GovernanceError::PathVersionConflict,
     );
-    rejected(&state, remove(OpId::NONE), "PATH_POLICY_VERSION_CONFLICT");
+    rejected(
+        &state,
+        remove(OpId::NONE),
+        GovernanceError::PathVersionConflict,
+    );
     // No membership or topology is required for a static governance policy.
     let first = append(&mut state, put(OpId::NONE));
     assert_eq!(state.path_policy(&NODE, &PEER).unwrap().op, first);
     assert!(state.path_policy(&PEER, &NODE).is_none());
-    rejected(&state, put(OpId::NONE), "PATH_POLICY_VERSION_CONFLICT");
-    rejected(&state, remove(OpId::NONE), "PATH_POLICY_VERSION_CONFLICT");
+    rejected(
+        &state,
+        put(OpId::NONE),
+        GovernanceError::PathVersionConflict,
+    );
+    rejected(
+        &state,
+        remove(OpId::NONE),
+        GovernanceError::PathVersionConflict,
+    );
     let updated = append(&mut state, put(first));
-    rejected(&state, put(first), "PATH_POLICY_VERSION_CONFLICT");
-    rejected(&state, remove(first), "PATH_POLICY_VERSION_CONFLICT");
+    rejected(&state, put(first), GovernanceError::PathVersionConflict);
+    rejected(&state, remove(first), GovernanceError::PathVersionConflict);
     let deleted = append(&mut state, remove(updated));
     assert!(state.path_policy(&NODE, &PEER).is_none());
-    rejected(&state, put(OpId::NONE), "PATH_POLICY_VERSION_CONFLICT");
-    rejected(&state, put(first), "PATH_POLICY_VERSION_CONFLICT");
-    rejected(&state, put(updated), "PATH_POLICY_VERSION_CONFLICT");
-    rejected(&state, remove(deleted), "PATH_POLICY_VERSION_CONFLICT");
+    rejected(
+        &state,
+        put(OpId::NONE),
+        GovernanceError::PathVersionConflict,
+    );
+    rejected(&state, put(first), GovernanceError::PathVersionConflict);
+    rejected(&state, put(updated), GovernanceError::PathVersionConflict);
+    rejected(
+        &state,
+        remove(deleted),
+        GovernanceError::PathVersionConflict,
+    );
     let recreated = append(&mut state, put(deleted));
-    rejected(&state, put(deleted), "PATH_POLICY_VERSION_CONFLICT");
+    rejected(&state, put(deleted), GovernanceError::PathVersionConflict);
     let latest_delete = append(&mut state, remove(recreated));
-    rejected(&state, put(deleted), "PATH_POLICY_VERSION_CONFLICT");
+    rejected(&state, put(deleted), GovernanceError::PathVersionConflict);
     append(&mut state, put(latest_delete));
     let mut reverse = put(OpId::NONE);
     if let Action::PutPathPolicy(policy) = &mut reverse {
@@ -244,7 +264,7 @@ fn path_policy_tombstones_preserve_versions_and_writes_obey_material_budget() {
     let original = append(&mut state, put(OpId::NONE));
     let updated = append(&mut state, put(original));
     let deleted = append(&mut state, remove(updated));
-    rejected(&state, put(updated), "PATH_POLICY_VERSION_CONFLICT");
+    rejected(&state, put(updated), GovernanceError::PathVersionConflict);
     let current = append(&mut state, put(deleted));
     assert!(state.path_policy(&NODE, &PEER).is_some());
     assert_eq!(state.path_policies.len(), 1);
@@ -307,8 +327,16 @@ fn path_policy_snapshots_and_store_images_preserve_live_and_deleted_versions() {
         restored.path_policy(&PEER, &NODE),
         state.path_policy(&PEER, &NODE)
     );
-    rejected(&restored, put(OpId::NONE), "PATH_POLICY_VERSION_CONFLICT");
-    rejected(&restored, put(updated), "PATH_POLICY_VERSION_CONFLICT");
+    rejected(
+        &restored,
+        put(OpId::NONE),
+        GovernanceError::PathVersionConflict,
+    );
+    rejected(
+        &restored,
+        put(updated),
+        GovernanceError::PathVersionConflict,
+    );
     let recreated = append(&mut restored, put(deleted));
     let image = restored.encode_store().unwrap();
     let recovered = State::decode_store(&image, NET, root().public(), 1).unwrap();
@@ -384,19 +412,19 @@ fn peering_versions_and_removal_are_checked() {
     rejected(
         &state,
         peering_action(1, 1, 3, first, true),
-        "PEERING_VERSION_CONFLICT",
+        GovernanceError::PeeringVersionConflict,
     );
     let second = append(&mut state, peering_action(1, 2, 3, first, true));
     rejected(
         &state,
         peering_action(1, 1, 2, second, true),
-        "PEERING_VERSION_CONFLICT",
+        GovernanceError::PeeringVersionConflict,
     );
     let removed = append(&mut state, peering_action(1, 2, 3, second, false));
     rejected(
         &state,
         peering_action(1, 2, 3, removed, true),
-        "PEERING_VERSION_CONFLICT",
+        GovernanceError::PeeringVersionConflict,
     );
     let restored = append(&mut state, peering_action(1, 3, 4, removed, true));
     assert_eq!(state.peering_approval(&[1; 32]).unwrap().op, restored);
@@ -419,7 +447,7 @@ fn peering_directions_and_versions_survive_restart() {
     rejected(
         &restored,
         peering_action(1, 3, 2, removed, true),
-        "PEERING_VERSION_CONFLICT",
+        GovernanceError::PeeringVersionConflict,
     );
     append(&mut restored, peering_action(2, 2, 4, b, true));
     assert!(

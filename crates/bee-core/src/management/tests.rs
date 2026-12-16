@@ -235,7 +235,7 @@ fn regression_prepare_rejects_author_sequence_conflicts_without_signing() {
     let head = state.head();
     assert!(matches!(
         state.prepare(op, &root(), NOW),
-        Err(Error::Invalid("MANAGEMENT_AUTHOR_EQUIVOCATION"))
+        Err(Error::Governance(GovernanceError::AuthorEquivocation))
     ));
     assert_eq!(state.head(), head);
     assert!(!state.is_unavailable());
@@ -263,7 +263,7 @@ fn regression_same_op_with_a_different_seal_is_a_root_fork() {
     let fork = Commit::signed(&root(), first.op, 1, CommitId::EMPTY, NOW + 1).unwrap();
     assert!(matches!(
         state.accept(fork),
-        Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"))
+        Err(Error::Governance(GovernanceError::RootEquivocation))
     ));
     assert!(state.is_unavailable());
 }
@@ -418,7 +418,7 @@ fn revoked_capabilities_survive_history_restore_and_reject_older_snapshots() {
     .unwrap();
     assert!(matches!(
         state.merge_history(&old),
-        Err(Error::Invalid("MANAGEMENT_STALE_SNAPSHOT"))
+        Err(Error::Governance(GovernanceError::StaleSnapshot))
     ));
     assert!(state.capability(&proof, NOW).is_none());
     let history = state.commits();
@@ -428,13 +428,13 @@ fn revoked_capabilities_survive_history_restore_and_reject_older_snapshots() {
     assert!(restarted.capability(&proof, NOW).is_none());
     assert!(matches!(
         restarted.merge_history(&old),
-        Err(Error::Invalid("MANAGEMENT_STALE_SNAPSHOT"))
+        Err(Error::Governance(GovernanceError::StaleSnapshot))
     ));
     let mut changed = history;
     changed[0].signature[0] ^= 1;
     assert!(matches!(
         restarted.merge_history(&changed),
-        Err(Error::Invalid("MANAGEMENT_SNAPSHOT_CONFLICT"))
+        Err(Error::Governance(GovernanceError::SnapshotConflict))
     ));
     assert!(restarted.capability(&proof, NOW).is_none());
 }
@@ -1115,7 +1115,7 @@ fn revocation_tombstones_the_chain_but_keeps_committed_configuration() {
     );
     assert!(matches!(
         state.accept(foreign),
-        Err(Error::Invalid("MANAGEMENT_NOT_ANCESTOR"))
+        Err(Error::Governance(GovernanceError::NotAncestor))
     ));
 
     // Root revocation kills new writes on the chain and keeps the committed member.
@@ -1151,7 +1151,7 @@ fn revocation_tombstones_the_chain_but_keeps_committed_configuration() {
     );
     assert!(matches!(
         state.accept(again),
-        Err(Error::Invalid("MANAGEMENT_CAPABILITY_REVOKED"))
+        Err(Error::Governance(GovernanceError::AlreadyRevoked))
     ));
     assert_eq!(state.head().0, 5);
 }
@@ -1273,7 +1273,7 @@ fn author_equivocation_isolates_only_that_author() {
     );
     assert!(matches!(
         state.accept(fork),
-        Err(Error::Invalid("MANAGEMENT_AUTHOR_EQUIVOCATION"))
+        Err(Error::Governance(GovernanceError::AuthorEquivocation))
     ));
     assert_eq!(state.diagnostics().len(), 1);
     assert_eq!(
@@ -1348,7 +1348,7 @@ fn root_equivocation_fails_closed() {
     .unwrap();
     assert!(matches!(
         state.accept(fork),
-        Err(Error::Invalid("MANAGEMENT_ROOT_EQUIVOCATION"))
+        Err(Error::Governance(GovernanceError::RootEquivocation))
     ));
     assert!(state.is_unavailable());
     assert_eq!(state.diagnostics()[0].code, "MANAGEMENT_ROOT_EQUIVOCATION");
@@ -1434,7 +1434,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
     );
     assert!(matches!(
         state.accept(stale),
-        Err(Error::Invalid("MANAGEMENT_STALE_RULE_EXPECTED"))
+        Err(Error::Governance(GovernanceError::StaleRule))
     ));
     let unmotivated = forge(
         &state,
@@ -1448,7 +1448,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
     );
     assert!(matches!(
         state.accept(unmotivated),
-        Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"))
+        Err(Error::Governance(GovernanceError::MissingRuleParent))
     ));
     seal(
         &mut state,
@@ -1489,7 +1489,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
     );
     assert!(matches!(
         state.accept(twice),
-        Err(Error::Invalid("MANAGEMENT_RULE_REMOVED"))
+        Err(Error::Governance(GovernanceError::RuleRemoved))
     ));
 }
 
@@ -1611,7 +1611,7 @@ fn long_lived_configuration_outlives_the_signer_and_only_explicit_terms_expire()
     );
     assert!(matches!(
         state.accept(twice),
-        Err(Error::Invalid("MANAGEMENT_MEMBER_REMOVED"))
+        Err(Error::Governance(GovernanceError::MemberRemoved))
     ));
 }
 

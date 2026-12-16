@@ -302,7 +302,27 @@ fn failure(id: Value, failure: Error) -> Value {
         }
         Error::Invalid("RELOAD_BUSY") => "RESOURCE_EXHAUSTED",
         Error::Governance(GovernanceError::MissingDependency) => "MISSING_DEPENDENCY",
-        Error::Governance(GovernanceError::AlreadySubmitted) => "CONFLICT",
+        Error::Governance(GovernanceError::UnknownMember | GovernanceError::UnknownRule) => {
+            "NOT_FOUND"
+        }
+        Error::Governance(
+            GovernanceError::AlreadySubmitted
+            | GovernanceError::StaleRule
+            | GovernanceError::MissingRuleParent
+            | GovernanceError::RuleRemoved
+            | GovernanceError::MemberRemoved
+            | GovernanceError::ClaimReleased
+            | GovernanceError::AlreadyRevoked
+            | GovernanceError::NotAncestor
+            | GovernanceError::PreviousMismatch
+            | GovernanceError::SnapshotConflict
+            | GovernanceError::StaleSnapshot
+            | GovernanceError::AuthorEquivocation
+            | GovernanceError::RootEquivocation
+            | GovernanceError::PathVersionConflict
+            | GovernanceError::FirewallVersionConflict
+            | GovernanceError::PeeringVersionConflict,
+        ) => "CONFLICT",
         Error::Governance(_) => "PERMISSION_DENIED",
         Error::Invalid(
             "MANAGEMENT_BAD_SIGNATURE"
@@ -318,16 +338,6 @@ fn failure(id: Value, failure: Error) -> Value {
         Error::Invalid(
             "MANAGEMENT_BUSY" | "MANAGEMENT_COMMIT_BUSY" | "MANAGEMENT_PROPOSAL_QUEUE_FULL",
         ) => "RESOURCE_EXHAUSTED",
-        // 治理写入的容量与版本类拒绝：界面据此区分「额度满」与「参数错」。
-        Error::Invalid(
-            "MANAGEMENT_STALE_RULE_EXPECTED"
-            | "MANAGEMENT_RULE_EXPECTED_NOT_PARENT"
-            | "MANAGEMENT_NOT_ANCESTOR"
-            | "MANAGEMENT_AUTHOR_EQUIVOCATION"
-            | "MANAGEMENT_ROOT_EQUIVOCATION",
-        ) => "CONFLICT",
-        Error::Invalid("MANAGEMENT_UNKNOWN_MEMBER") => "NOT_FOUND",
-        Error::Invalid("MANAGEMENT_MEMBER_REMOVED" | "MANAGEMENT_CAPABILITY_REVOKED") => "CONFLICT",
         Error::Invalid("STUN_RATE_LIMITED") => "RATE_LIMITED",
         Error::Invalid(
             "DHT_BOOTSTRAP_NOT_PERMITTED"
@@ -3697,18 +3707,20 @@ fn authorize(
                 state
                     .check_unsigned_authorization(&op, wall)
                     .map_err(|err| match err {
-                        Error::Governance(GovernanceError::MissingDependency)
+                        // 仅返回已通过对应权限和范围校验的对象冲突。
+                        Error::Governance(
+                            GovernanceError::MissingDependency
+                            | GovernanceError::StaleRule
+                            | GovernanceError::MissingRuleParent
+                            | GovernanceError::RuleRemoved
+                            | GovernanceError::PathVersionConflict
+                            | GovernanceError::FirewallVersionConflict
+                            | GovernanceError::PeeringVersionConflict,
+                        )
                         | Error::Capacity(_) => err,
-                        Error::Invalid("MANAGEMENT_UNKNOWN_MEMBER")
-                            if method == "members.remove" =>
-                        {
-                            Error::Invalid("NOT_FOUND")
-                        }
-                        Error::Invalid("MANAGEMENT_MEMBER_REMOVED")
-                            if method == "members.remove" =>
-                        {
-                            Error::Invalid("CONFLICT")
-                        }
+                        Error::Governance(
+                            GovernanceError::UnknownMember | GovernanceError::MemberRemoved,
+                        ) if method == "members.remove" => err,
                         Error::Invalid("MANAGEMENT_BAD_MEMBER_TERM") if method == "members.add" => {
                             BAD
                         }
@@ -4180,13 +4192,13 @@ mod error_mapping_tests {
         assert_eq!(exhausted["error"]["retryable"], json!(true), "容量可重试");
         // 版本/祖先冲突。
         for short in [
-            "MANAGEMENT_STALE_RULE_EXPECTED",
-            "MANAGEMENT_RULE_EXPECTED_NOT_PARENT",
-            "MANAGEMENT_NOT_ANCESTOR",
-            "MANAGEMENT_AUTHOR_EQUIVOCATION",
-            "MANAGEMENT_CAPABILITY_REVOKED",
+            GovernanceError::StaleRule,
+            GovernanceError::MissingRuleParent,
+            GovernanceError::NotAncestor,
+            GovernanceError::AuthorEquivocation,
+            GovernanceError::AlreadyRevoked,
         ] {
-            let body = failure(json!("t"), Error::Invalid(short));
+            let body = failure(json!("t"), Error::Governance(short));
             assert_eq!(body["error"]["code"], json!("CONFLICT"), "{short}");
         }
         // 越权。
@@ -4202,11 +4214,17 @@ mod error_mapping_tests {
         }
         // 成员不存在。
         assert_eq!(
-            failure(json!("t"), Error::Invalid("MANAGEMENT_UNKNOWN_MEMBER"))["error"]["code"],
+            failure(
+                json!("t"),
+                Error::Governance(GovernanceError::UnknownMember)
+            )["error"]["code"],
             json!("NOT_FOUND")
         );
         assert_eq!(
-            failure(json!("t"), Error::Invalid("MANAGEMENT_MEMBER_REMOVED"))["error"]["code"],
+            failure(
+                json!("t"),
+                Error::Governance(GovernanceError::MemberRemoved)
+            )["error"]["code"],
             json!("CONFLICT")
         );
         // 其它语法类短码仍按参数错处理。
