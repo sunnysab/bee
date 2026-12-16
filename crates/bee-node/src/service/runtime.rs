@@ -606,17 +606,6 @@ fn retire_exposure(
     }
 }
 
-/// Lowercase transport name for the status view, matching `path_metrics_transport_order`.
-pub(super) fn transport_name(kind: bee_core::transport::TransportKind) -> &'static str {
-    use bee_core::transport::TransportKind;
-    match kind {
-        TransportKind::Udp4 => "udp4",
-        TransportKind::Udp6 => "udp6",
-        TransportKind::Tcp4 => "tcp4",
-        TransportKind::Tcp6 => "tcp6",
-    }
-}
-
 /// Read-only connectivity facts for the local status command. Every value is read from state that
 /// already exists: no packet, Trust, Path, Hop epoch or metric is created by asking.
 /// Read-only view of the signed topology the controller plans from. Nothing is dialed or created.
@@ -669,7 +658,7 @@ pub(super) fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Value> {
             "a": hex(&link.a),
             "b": hex(&link.b),
             // The signed adjacency's own transport; lowercase keeps the status view stable.
-            "transport": transport_name(link.transport),
+            "transport": link.transport.name(),
         })).collect::<Vec<_>>(),
         "routes": node.path_runtime.routes.iter().map(|(peer, next)| json!({
             "peer": hex(peer),
@@ -2063,7 +2052,7 @@ async fn serve_config(
                             "path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),
                             "path_metrics_total":node.resources().path_metrics,
                             "path_metrics_report_limit":64,
-                            "path_metrics_transport_order":["udp4","udp6","tcp4","tcp6"],
+                            "path_metrics_transport_order":bee_core::transport::TransportKind::NAMES,
                             "path_quality_source":"host_confirmed_application_probe",
                             "diagnostics":diagnostics(&node,now,&paths)?,
                             "connectivity":super::connectivity::status(&mut node,now),
@@ -2075,7 +2064,7 @@ async fn serve_config(
                         let relay_punch_events: Vec<_> = node.relay_punch_events().map(|event| {
                             json!({"message_id":hex(&event.message_id),"at_ms":event.at_ms,"outcome":event.outcome})
                         }).collect();
-                        Ok(json!({"event":"statistics","mode":statistics_mode,"snapshot":node.statistics_snapshot(wall,now),"relay_punch_events":relay_punch_events,"counter_names":crate::telemetry::Counter::ALL.map(|counter|counter.name()).to_vec(),"gauge_names":crate::telemetry::Gauge::ALL.map(|gauge|gauge.name()),"drop_reasons":crate::telemetry::DropReason::ALL.map(|reason|reason.name()),"mapping_failure_reasons":crate::telemetry::MappingFailure::ALL.map(|reason|reason.name()),"lookup_size_buckets":crate::telemetry::LookupSize::ALL.map(|bucket|bucket.name()),"claim_states":crate::telemetry::CLAIM_STATES,"histogram_names":crate::telemetry::HistogramKind::ALL.map(|kind|kind.name()),"histogram_bounds_us":crate::telemetry::BOUNDS_US,"transport_order":["udp4","udp6","tcp4","tcp6"]}))
+                        Ok(json!({"event":"statistics","mode":statistics_mode,"snapshot":node.statistics_snapshot(wall,now),"relay_punch_events":relay_punch_events,"counter_names":crate::telemetry::Counter::ALL.map(|counter|counter.name()).to_vec(),"gauge_names":crate::telemetry::Gauge::ALL.map(|gauge|gauge.name()),"drop_reasons":crate::telemetry::DropReason::ALL.map(|reason|reason.name()),"mapping_failure_reasons":crate::telemetry::MappingFailure::ALL.map(|reason|reason.name()),"lookup_size_buckets":crate::telemetry::LookupSize::ALL.map(|bucket|bucket.name()),"claim_states":crate::telemetry::CLAIM_STATES,"histogram_names":crate::telemetry::HistogramKind::ALL.map(|kind|kind.name()),"histogram_bounds_us":crate::telemetry::BOUNDS_US,"transport_order":bee_core::transport::TransportKind::NAMES}))
                     },
                     "config_submit"=>{
                         keys(&v,&["op","body"])?;let raw=text(&v,"body")?;
@@ -2151,7 +2140,7 @@ async fn serve_config(
                             Ok(address)=>bridge.bench_resolve(&node,address,now)?,
                             Err(_)=>decode::<32>(target)?,
                         };
-                        let channel=v.get("channel").map(|_|text(&v,"channel")).transpose()?;
+                        let channel=v.get("channel").map(|_|crate::bench::channel(text(&v,"channel")?)).transpose()?;
                         node.bench_start(peer,channel,now)
                     },
                     "bench_status"=>{

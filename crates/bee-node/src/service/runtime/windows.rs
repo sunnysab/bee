@@ -321,7 +321,11 @@ fn command(
                         Ok(address) => node.bench_resolve(address, now)?,
                         Err(_) => decode::<32>(&target)?,
                     };
-                    node.bench_start(peer, channel.as_deref(), now)
+                    node.bench_start(
+                        peer,
+                        channel.as_deref().map(crate::bench::channel).transpose()?,
+                        now,
+                    )
                 }
                 BenchCommand::Status { run_id } => {
                     node.bench_status(u32::from_be_bytes(decode::<4>(&run_id)?))

@@ -519,12 +519,7 @@ impl Node {
                         })
                         .ok();
                     crate::service::output::emit_level("info", || {
-                        let kind = transport.as_ref().map(|transport| match transport.kind {
-                            bee_core::transport::TransportKind::Udp4 => "udp4",
-                            bee_core::transport::TransportKind::Udp6 => "udp6",
-                            bee_core::transport::TransportKind::Tcp4 => "tcp4",
-                            bee_core::transport::TransportKind::Tcp6 => "tcp6",
-                        });
+                        let kind = transport.as_ref().map(|transport| transport.kind.name());
                         serde_json::json!({"event":"path_established",
                             "peer":crate::management_rpc::hex(&route.peer),
                             "path_id":crate::management_rpc::hex(&path),

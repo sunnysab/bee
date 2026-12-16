@@ -979,30 +979,10 @@ fn connectivity_reload_method(method: &str) -> bool {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum BenchChannel {
-    Udp4,
-    Udp6,
-    Tcp4,
-    Tcp6,
-}
-
-impl BenchChannel {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Udp4 => "udp4",
-            Self::Udp6 => "udp6",
-            Self::Tcp4 => "tcp4",
-            Self::Tcp6 => "tcp6",
-        }
-    }
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BenchStart {
     target: String,
-    channel: Option<BenchChannel>,
+    channel: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2538,6 +2518,12 @@ impl Dispatcher {
             "node.stop" => Err(BAD),
             "node.bench_start" => {
                 let p: BenchStart = typed(params)?;
+                let channel = p
+                    .channel
+                    .as_deref()
+                    .map(crate::bench::channel)
+                    .transpose()
+                    .map_err(|_| BAD)?;
                 let peer = match p.target.parse::<std::net::IpAddr>() {
                     Ok(address) if address.to_string() == p.target => {
                         context.bridge.bench_resolve(node, address, now)?
@@ -2548,7 +2534,7 @@ impl Dispatcher {
                 if peer == [0; 32] || peer == node.id() {
                     return Err(BAD);
                 }
-                let started = node.bench_start(peer, p.channel.map(BenchChannel::name), now)?;
+                let started = node.bench_start(peer, channel, now)?;
                 Ok(json!({"run_id":started["run_id"],"state":"started"}))
             }
             "node.bench_status" => {
@@ -2884,7 +2870,7 @@ impl Dispatcher {
                     "counter_names":crate::telemetry::Counter::ALL.map(|counter|counter.name()).to_vec(),
                     "gauge_names":crate::telemetry::Gauge::ALL.map(|gauge|gauge.name()),
                     "histogram_bounds_us":crate::telemetry::BOUNDS_US,
-                    "transport_order":["udp4","udp6","tcp4","tcp6"],
+                    "transport_order":bee_core::transport::TransportKind::NAMES,
                 }))
             }
             "management.commits"
@@ -4085,7 +4071,7 @@ fn path_values(node: &Node, now: u64) -> BTreeMap<bee_core::PathId, (NodeId, Val
     node.mesh_path_views(now).into_iter().map(|path| {
         let (origin, route, family, fallback) = node.path_policy_status(&path, now);
         (path.path, (path.peer, json!({"path":hex(&path.path),"peer":hex(&path.peer),"next_hop":hex(&path.next_hop),
-            "kind":if path.next_hop == path.peer {"direct"} else {"relay"},"transport":runtime::transport_name(path.kind),
+            "kind":if path.next_hop == path.peer {"direct"} else {"relay"},"transport":path.kind.name(),
             "scheduler_mode":node.path_mode().map(|mode|mode.as_str()),"local":path.local_addr,"remote":path.remote_addr,
             "rule_origin":origin,"route_constraint":route,"family_constraint":family,
             "outer_family":if path.remote_addr.is_ipv6() { "ipv6" } else { "ipv4" },"fallback_reason":fallback,

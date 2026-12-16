@@ -17,7 +17,7 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 /// 输出格式的固定版本；字段增删必须换版本。
 const SCHEMA: &str = "bee.stats.v1";
 /// 与 `status.path_metrics_transport_order`、`statistics.transport_order` 一致的顺序。
-const TRANSPORTS: [&str; 4] = ["udp4", "udp6", "tcp4", "tcp6"];
+const TRANSPORTS: [&str; 4] = bee_core::transport::TransportKind::NAMES;
 
 fn invalid(code: &'static str) -> Error {
     Error::Invalid(code)

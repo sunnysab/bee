@@ -15,6 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn channel(name: &str) -> Result<TransportKind> {
+    TransportKind::from_name(name).ok_or(Error::Invalid("BENCH_BAD_CHANNEL"))
+}
+
 const MAX_CHANNELS: usize = 4;
 const MAX_RECEIVERS: usize = 16;
 const MAX_PACKETS: u16 = 1024;
@@ -144,7 +148,7 @@ impl Node {
 /// 本端观察到的回程入站末跳和外层传输，不代表对端首跳。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReplyPath {
-    pub transport: &'static str,
+    pub transport: TransportKind,
     pub next_hop: NodeId,
 }
 
@@ -189,7 +193,6 @@ impl Stop {
 
 struct Channel {
     path: ReadyTransport,
-    transport: &'static str,
     wire_run: u32,
     phase: Phase,
     started: u64,
@@ -271,15 +274,6 @@ impl Receiver {
     }
 }
 
-fn transport_name(kind: TransportKind) -> &'static str {
-    match kind {
-        TransportKind::Udp4 => "udp4",
-        TransportKind::Udp6 => "udp6",
-        TransportKind::Tcp4 => "tcp4",
-        TransportKind::Tcp6 => "tcp6",
-    }
-}
-
 /// End 只报告本端实际发出的负载与首块到末块的时长；0 表示没有可用窗口。
 fn end_message(channel: &Channel) -> BenchMessage {
     BenchMessage::End {
@@ -324,7 +318,7 @@ impl Node {
     pub(crate) fn bench_start(
         &mut self,
         peer: NodeId,
-        requested: Option<&str>,
+        requested: Option<TransportKind>,
         now: u64,
     ) -> Result<Value> {
         if peer == self.id()
@@ -337,21 +331,10 @@ impl Node {
         self.check_member_lease(self.id(), now, true)?;
         self.check_member_lease(peer, now, true)?;
         self.check_bench_access(peer, now)?;
-        if requested.is_some_and(|kind| !matches!(kind, "udp4" | "udp6" | "tcp4" | "tcp6")) {
-            return Err(Error::Invalid("BENCH_BAD_CHANNEL"));
-        }
         let mut paths = self.bench_paths(peer, now);
-        paths.sort_by_key(|path| {
-            let rank = match path.kind {
-                TransportKind::Udp4 => 0,
-                TransportKind::Udp6 => 1,
-                TransportKind::Tcp4 => 2,
-                TransportKind::Tcp6 => 3,
-            };
-            (rank, path.path)
-        });
+        paths.sort_by_key(|path| (path.kind.index(), path.path));
         if let Some(kind) = requested {
-            paths.retain(|path| transport_name(path.kind) == kind);
+            paths.retain(|path| path.kind == kind);
         }
         if paths.is_empty() {
             return Err(Error::Invalid(if requested.is_some() {
@@ -374,7 +357,7 @@ impl Node {
         let mut selected = Vec::with_capacity(paths.len());
         for path in paths {
             let wire_run = u32::from_be_bytes(bee_core::random::<4>()?);
-            selected.push((path, transport_name(path.kind), wire_run));
+            selected.push((path, wire_run));
         }
         self.bench
             .start(id, peer, selected, now)
@@ -413,7 +396,7 @@ impl Node {
             return Err(Error::Invalid("DATA_DENIED"));
         }
         let incoming = ReplyPath {
-            transport: transport_name(kind),
+            transport: kind,
             next_hop: ingress,
         };
         let mut state = std::mem::take(&mut self.bench);
@@ -474,7 +457,7 @@ impl State {
         &mut self,
         id: u32,
         peer: NodeId,
-        paths: Vec<(ReadyTransport, &'static str, u32)>,
+        paths: Vec<(ReadyTransport, u32)>,
         now: u64,
     ) -> std::result::Result<(), &'static str> {
         if id == 0 || paths.is_empty() || paths.len() > MAX_CHANNELS {
@@ -487,28 +470,20 @@ impl State {
         {
             return Err("BENCH_BUSY");
         }
-        for (index, (path, transport, wire_run)) in paths.iter().enumerate() {
+        for (index, (path, wire_run)) in paths.iter().enumerate() {
             if path.peer != peer
                 || *wire_run == 0
-                || !matches!(
-                    (path.kind, *transport),
-                    (TransportKind::Udp4, "udp4")
-                        | (TransportKind::Udp6, "udp6")
-                        | (TransportKind::Tcp4, "tcp4")
-                        | (TransportKind::Tcp6, "tcp6")
-                )
                 || paths[..index]
                     .iter()
-                    .any(|(prior, _, prior_run)| prior.path == path.path || prior_run == wire_run)
+                    .any(|(prior, prior_run)| prior.path == path.path || prior_run == wire_run)
             {
                 return Err("BENCH_BAD_CHANNEL");
             }
         }
         let channels = paths
             .into_iter()
-            .map(|(path, transport, wire_run)| Channel {
+            .map(|(path, wire_run)| Channel {
                 path,
-                transport,
                 wire_run,
                 phase: Phase::Ping,
                 started: 0,
@@ -819,7 +794,7 @@ impl State {
     pub(crate) fn status(&self, id: u32, typed: bool) -> Option<Value> {
         let run = self.run.as_ref().filter(|run| run.id == id)?;
         let channels: Vec<Value> = run.channels.iter().map(|channel| {
-            let mut value = json!({"path":hex(&channel.path.path),"transport":channel.transport,
+            let mut value = json!({"path":hex(&channel.path.path),"transport":channel.path.kind.name(),
                 "next_hop":hex(&channel.path.next_hop),
                 "route":if channel.path.next_hop == run.peer { "direct" } else { "relay" },
                 "status":match channel.phase {
@@ -853,9 +828,9 @@ impl State {
                 value["offered_mbps"] = json!(f64::from(channel.bytes) * 8.0 / (window.as_secs_f64() * 1_000_000.0));
             }
             if let Some(reply) = &channel.reply
-                && (channel.reply_varied || reply.next_hop != channel.path.next_hop || reply.transport != channel.transport)
+                && (channel.reply_varied || reply.next_hop != channel.path.next_hop || reply.transport != channel.path.kind)
             {
-                value["reply"] = json!({"transport":reply.transport,"next_hop":hex(&reply.next_hop),"varied":channel.reply_varied});
+                value["reply"] = json!({"transport":reply.transport.name(),"next_hop":hex(&reply.next_hop),"varied":channel.reply_varied});
             }
             value
         }).collect();

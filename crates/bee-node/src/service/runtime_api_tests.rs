@@ -1033,7 +1033,7 @@ fn local_observability_and_bench_do_not_infer_remote_health_or_bypass_policy() {
         // Model a retained run. The typed read does not send frames or start another one.
         lab.nodes[0]
             .bench
-            .start(0x01020304, peer, vec![(transport, "udp4", 1)], NOW)
+            .start(0x01020304, peer, vec![(transport, 1)], NOW)
             .unwrap();
         let run_id = json!({"run_id":"01020304"});
         let running = root(

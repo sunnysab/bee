@@ -96,7 +96,7 @@ pub(in crate::cli) fn command() -> Command {
         group("bench", "管理节点吞吐量测量").subcommands([
             action("start", "按节点 ID 或 IP 开始测量").args([
                 first("TARGET"),
-                option("--channel", "NAME").value_parser(["udp4", "udp6", "tcp4", "tcp6"]),
+                option("--channel", "NAME").value_parser(bee_core::transport::TransportKind::NAMES),
                 key(),
             ]),
             action("status", "读取一次测量快照").arg(first("RUN_ID")),

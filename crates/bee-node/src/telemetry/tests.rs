@@ -54,10 +54,10 @@ fn enum_indices_and_names_are_fixed() {
     // Fixed arrays only: one transport slot per kind, in the frozen Udp4/Udp6/Tcp4/Tcp6 order.
     assert_eq!(
         [
-            slot(TransportKind::Udp4),
-            slot(TransportKind::Udp6),
-            slot(TransportKind::Tcp4),
-            slot(TransportKind::Tcp6),
+            TransportKind::Udp4.index(),
+            TransportKind::Udp6.index(),
+            TransportKind::Tcp4.index(),
+            TransportKind::Tcp6.index(),
         ],
         [0, 1, 2, 3]
     );

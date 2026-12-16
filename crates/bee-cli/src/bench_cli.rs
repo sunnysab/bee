@@ -28,7 +28,7 @@ const WAIT_LIMIT: Duration = Duration::from_secs(35);
 /// 输出格式的固定版本；字段增删必须换版本。
 const SCHEMA: &str = "bee.bench.v1";
 /// 与 `path_metrics_transport_order` 一致的顺序，也是唯一接受的通道名。
-const TRANSPORTS: [&str; 4] = ["udp4", "udp6", "tcp4", "tcp6"];
+const TRANSPORTS: [&str; 4] = bee_core::transport::TransportKind::NAMES;
 
 pub enum Failure {
     Control(Error),

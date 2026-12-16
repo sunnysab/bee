@@ -44,7 +44,7 @@ const EXPORT_INTERVAL: Duration = Duration::from_secs(1);
 const ENDPOINT_MAX: usize = 2048;
 const METRICS_PATH: &str = "/v1/metrics";
 /// Transport attribute values, in `Snapshot::transports` order.
-const TRANSPORTS: [&str; 4] = ["udp4", "udp6", "tcp4", "tcp6"];
+const TRANSPORTS: [&str; 4] = bee_core::transport::TransportKind::NAMES;
 const TRANSPORT_FIELDS: [&str; 4] = ["tx_packets", "tx_bytes", "rx_packets", "rx_bytes"];
 /// Claim states have no registry gauge of their own, so they share one fixed gauge.
 const CLAIM_METRIC: &str = "claim_states";

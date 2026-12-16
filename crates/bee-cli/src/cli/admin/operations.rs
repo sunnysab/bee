@@ -179,9 +179,6 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Resul
             }
             let mut params = json!({"target":target});
             if let Some(channel) = args.take("--channel") {
-                if !matches!(channel, "udp4" | "udp6" | "tcp4" | "tcp6") {
-                    return Err(BAD.into());
-                }
                 params["channel"] = json!(channel);
             }
             return write(client, args, "node.bench_start", params, None);

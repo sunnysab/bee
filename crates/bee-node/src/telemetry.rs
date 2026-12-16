@@ -272,16 +272,7 @@ pub const CLAIM_STATES: [&str; 8] = [
 pub const MEMORY_BOUND: usize = 16 * 1024;
 
 /// Ordered Udp4, Udp6, Tcp4, Tcp6; matches `TransportKind`.
-const TRANSPORTS: usize = 4;
-
-fn slot(kind: TransportKind) -> usize {
-    match kind {
-        TransportKind::Udp4 => 0,
-        TransportKind::Udp6 => 1,
-        TransportKind::Tcp4 => 2,
-        TransportKind::Tcp6 => 3,
-    }
-}
+const TRANSPORTS: usize = TransportKind::NAMES.len();
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct HistogramSnapshot {
@@ -318,7 +309,7 @@ pub struct Snapshot {
     pub claims: [u64; 8],
     pub histograms: [HistogramSnapshot; HistogramKind::COUNT],
     /// Udp4, Udp6, Tcp4, Tcp6.
-    pub transports: [TransportSnapshot; 4],
+    pub transports: [TransportSnapshot; TRANSPORTS],
 }
 
 /// `serde` derives only cover arrays up to 32, so the fixed counter table serializes as a slice.
@@ -528,7 +519,7 @@ impl Registry {
             return;
         }
         let bytes = bytes as u64;
-        let totals = &self.transports[slot(kind)];
+        let totals = &self.transports[kind.index()];
         self.add_counter(Counter::BytesSent, bytes);
         saturating_add(&totals.tx_bytes, bytes);
         if complete {
@@ -543,7 +534,7 @@ impl Registry {
             return;
         }
         let bytes = bytes as u64;
-        let totals = &self.transports[slot(kind)];
+        let totals = &self.transports[kind.index()];
         self.add_counter(Counter::PacketsReceived, 1);
         self.add_counter(Counter::BytesReceived, bytes);
         saturating_add(&totals.rx_packets, 1);

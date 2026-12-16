@@ -55,6 +55,30 @@ pub enum TransportKind {
     Tcp6,
 }
 
+impl TransportKind {
+    /// 路径计数、遥测快照和控制接口共用的传输顺序。
+    pub const NAMES: [&'static str; 4] = ["udp4", "udp6", "tcp4", "tcp6"];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Udp4, Self::Udp6, Self::Tcp4, Self::Tcp6]
+            .into_iter()
+            .find(|kind| kind.name() == name)
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Udp4 => 0,
+            Self::Udp6 => 1,
+            Self::Tcp4 => 2,
+            Self::Tcp6 => 3,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        Self::NAMES[self.index()]
+    }
+}
+
 /// Observations never imply reachability, PATH_READY, or authorization.
 /// Times are local monotonic milliseconds; socket IDs are stable within one process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

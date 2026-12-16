@@ -76,7 +76,7 @@ pub struct PathMetrics {
     pub queued_frames: usize,
     pub queued_bytes: usize,
     /// Ordered Udp4, Udp6, Tcp4, Tcp6.
-    pub transports: [TransportMetrics; 4],
+    pub transports: [TransportMetrics; TransportKind::NAMES.len()],
     /// Application-probe RTT, not an underlay RTT.
     pub rtt_us: Option<u32>,
     /// `(probe_sent - probe_received) / probe_sent`, not DATA network loss.
@@ -88,19 +88,10 @@ pub struct PathMetrics {
     pub last_rx_ms: Option<u64>,
 }
 
-fn index(kind: TransportKind) -> usize {
-    match kind {
-        TransportKind::Udp4 => 0,
-        TransportKind::Udp6 => 1,
-        TransportKind::Tcp4 => 2,
-        TransportKind::Tcp6 => 3,
-    }
-}
-
 impl PathMetrics {
     /// Record a successful UDP `send_to` of one complete DATA frame.
     pub fn record_udp_send(&mut self, kind: TransportKind, bytes: usize) {
-        let t = &mut self.transports[index(kind)];
+        let t = &mut self.transports[kind.index()];
         t.tx_frames += 1;
         t.tx_bytes += bytes as u64;
         self.udp_sent_frames += 1;
@@ -115,7 +106,7 @@ impl PathMetrics {
 
     /// Record one TCP `write` result. `complete` means the whole frame is done.
     pub fn record_tcp_write(&mut self, kind: TransportKind, bytes: usize, complete: bool) {
-        let t = &mut self.transports[index(kind)];
+        let t = &mut self.transports[kind.index()];
         t.tx_bytes += bytes as u64;
         self.tcp_written_bytes += bytes as u64;
         if complete {
@@ -126,7 +117,7 @@ impl PathMetrics {
 
     /// Record a Hop/Label-verified DATA frame, not E2E delivery; excludes TCP framing.
     pub fn record_receive(&mut self, kind: TransportKind, bytes: usize) {
-        let t = &mut self.transports[index(kind)];
+        let t = &mut self.transports[kind.index()];
         t.rx_frames += 1;
         t.rx_bytes += bytes as u64;
         self.rx_verified_frames += 1;
