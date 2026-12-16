@@ -102,7 +102,13 @@ fn subcommand_help_exits_zero_before_reading_inputs() {
     ] {
         for flag in ["-h", "--help"] {
             let mut args = path.to_vec();
-            args.extend(["/nonexistent/bee/config.toml", flag]);
+            let missing = "/nonexistent/bee/config.toml";
+            match path {
+                ["member", "status" | "connectivity"] => args.extend(["--socket", missing]),
+                ["admin", ..] => args.extend(["--admin-key", missing]),
+                _ => args.push(missing),
+            }
+            args.push(flag);
             let output = run_in(Path::new("/"), &args);
             assert_eq!(output.status.code(), Some(0), "{args:?}");
             assert!(output.stderr.is_empty(), "{args:?}");

@@ -6,10 +6,10 @@ mod admin;
 mod doctor;
 #[cfg(target_os = "linux")]
 mod guest;
-#[cfg(target_os = "linux")]
-mod help;
 #[cfg(any(target_os = "linux", windows))]
 mod identity;
+#[cfg(target_os = "linux")]
+mod management;
 #[cfg(any(target_os = "linux", windows))]
 mod member;
 #[cfg(windows)]
@@ -72,12 +72,9 @@ enum Command {
     #[cfg(target_os = "linux")]
     #[command(subcommand)]
     Ticket(ticket::Command),
-    /// 准备跨网互联材料
     #[cfg(target_os = "linux")]
-    Peering(help::Arguments),
-    /// 管理运行中的成员和网络治理
-    #[cfg(target_os = "linux")]
-    Admin(help::Arguments),
+    #[command(flatten)]
+    Management(management::Management),
     /// 使用本地控制与实验工具
     #[cfg(any(target_os = "linux", feature = "test-harness"))]
     #[command(subcommand)]
@@ -133,36 +130,9 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         #[cfg(target_os = "linux")]
         Some(Command::Ticket(command)) => ticket::run(command),
         #[cfg(target_os = "linux")]
-        Some(Command::Peering(args)) => dispatch("peering", &args.values),
-        #[cfg(target_os = "linux")]
-        Some(Command::Admin(args)) => dispatch("admin", &args.values),
+        Some(Command::Management(command)) => command.run(),
         #[cfg(any(target_os = "linux", feature = "test-harness"))]
         Some(Command::Tools(command)) => tools::dispatch(command),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn dispatch(domain: &str, args: &[String]) -> ExitCode {
-    let wants_help = args
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "-h" | "--help"));
-    let Some(command) = help::resolve(domain, args, wants_help) else {
-        eprintln!("未知命令，请查看 bee --help。");
-        return bad_arguments();
-    };
-    if wants_help {
-        help::print(&command);
-        return ExitCode::SUCCESS;
-    }
-    if !command.entry.children.is_empty() {
-        eprintln!("缺少子命令，请查看 {} --help。", command.path());
-        return bad_arguments();
-    }
-    let leaf = command.entry.name;
-    match command.domain {
-        "peering" => peering::dispatch(leaf, command.tail),
-        "admin" => admin::dispatch(args),
-        _ => unreachable!("leaf without a command domain"),
     }
 }
 

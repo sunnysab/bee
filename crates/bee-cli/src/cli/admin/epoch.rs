@@ -1,33 +1,17 @@
-//! `bee admin governance epoch-*`: offline epoch rotation.
-//!
-//! These commands never open the admin socket. A latched store refuses every live method, so
-//! the tool has to read the file directly; it therefore runs on a stopped member and works
-//! with no socket at all. The read-only subcommands are always safe, and the destructive one
-//! prints a plan unless it is given both a backup directory and the exact confirmation.
-use super::{BAD, CliError, Result};
+//! 成员停机时直接读取治理存储。只有明确确认并通过备份检查后才能轮换。
+use super::{Args, BAD, Result};
 use bee_node::management::epoch::{self, Inspection, ResetPlan};
 use serde_json::json;
 use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf, process::ExitCode};
 
-pub(super) fn dispatch(words: &[&str], rest: &[String]) -> Option<ExitCode> {
-    let (command, arguments) = match (words, rest) {
-        (
-            [
-                "governance",
-                command @ ("epoch-inspect" | "epoch-export" | "epoch-plan" | "epoch-backup"
-                | "epoch-apply"),
-            ],
-            arguments,
-        ) => (*command, arguments),
-        _ => return None,
-    };
-    Some(match run(command, arguments) {
+pub(super) fn dispatch(command: &str, args: Args<'_>) -> ExitCode {
+    match run(command, args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("EPOCH_FAILED: {}", error.0);
             ExitCode::from(error.1)
         }
-    })
+    }
 }
 
 struct Options {
@@ -41,62 +25,22 @@ struct Options {
     json: bool,
 }
 
-fn parse(arguments: &[String]) -> Result<Options> {
-    let mut state_file = None;
-    let mut options = Options {
-        state_file: PathBuf::new(),
-        backup_dir: None,
-        epoch: None,
-        realm: None,
-        output: None,
-        confirm: None,
-        force_reason: None,
-        json: false,
+fn run(command: &str, mut args: Args<'_>) -> Result<()> {
+    let options = Options {
+        state_file: PathBuf::from(args.words.first().ok_or(BAD)?),
+        backup_dir: args.take("--backup-dir").map(PathBuf::from),
+        epoch: args.take("--epoch").map(super::number).transpose()?,
+        realm: args
+            .take("--realm")
+            .map(bee_node::management_rpc::decode)
+            .transpose()
+            .map_err(|_| BAD)?,
+        output: args.take("--output").map(PathBuf::from),
+        confirm: args.take("--confirm").map(str::to_owned),
+        force_reason: args.take("--force-reason").map(str::to_owned),
+        json: args.flag("--json"),
     };
-    let mut iter = arguments.iter().map(String::as_str);
-    while let Some(word) = iter.next() {
-        if word == "--json" {
-            if options.json {
-                return Err(BAD.into());
-            }
-            options.json = true;
-            continue;
-        }
-        if !word.starts_with("--") {
-            if state_file.replace(PathBuf::from(word)).is_some() {
-                return Err(BAD.into());
-            }
-            continue;
-        }
-        let value = iter
-            .next()
-            .filter(|value| !value.starts_with("--"))
-            .ok_or(BAD)?;
-        match word {
-            "--backup-dir" if options.backup_dir.is_none() => {
-                options.backup_dir = Some(PathBuf::from(value))
-            }
-            "--epoch" if options.epoch.is_none() => {
-                options.epoch = Some(value.parse().map_err(|_| CliError::from(BAD))?)
-            }
-            "--realm" if options.realm.is_none() => {
-                options.realm =
-                    Some(bee_node::management_rpc::decode(value).map_err(|_| CliError::from(BAD))?)
-            }
-            "--output" if options.output.is_none() => options.output = Some(PathBuf::from(value)),
-            "--confirm" if options.confirm.is_none() => options.confirm = Some(value.to_owned()),
-            "--force-reason" if options.force_reason.is_none() => {
-                options.force_reason = Some(value.to_owned())
-            }
-            _ => return Err(BAD.into()),
-        }
-    }
-    options.state_file = state_file.ok_or(BAD)?;
-    Ok(options)
-}
-
-fn run(command: &str, arguments: &[String]) -> Result<()> {
-    let options = parse(arguments)?;
+    args.finish()?;
     match command {
         "epoch-inspect" => inspect(&options),
         "epoch-export" => export(&options),

@@ -37,9 +37,6 @@ struct SigningOptions<'a> {
 impl<'a> SigningOptions<'a> {
     fn parse(args: &mut Args<'a>) -> Result<Self> {
         let signer = args.get("--signer")?;
-        if args.take("--authority-root").is_some() {
-            return Err(BAD.into());
-        }
         let proof = args
             .take("--proof")
             .map(decode)
@@ -544,8 +541,20 @@ mod tests {
     use super::*;
 
     fn action(arguments: &[&str], grant: bool) -> Result<Value> {
-        let arguments: Vec<String> = arguments.iter().map(|arg| (*arg).to_owned()).collect();
-        let (_, mut args) = Args::parse(&arguments)?;
+        let command = if grant {
+            "grant-capability"
+        } else {
+            "revoke-capability"
+        };
+        let matches = super::super::commands::command()
+            .try_get_matches_from(
+                ["admin", "governance", command, "--signer", "identity"]
+                    .into_iter()
+                    .chain(arguments.iter().copied()),
+            )
+            .map_err(|_| BAD)?;
+        let mut args = Args::from_matches(matches.subcommand().unwrap().1.subcommand().unwrap().1);
+        args.take("--signer");
         let action = capability_action(&mut args, grant)?;
         args.finish()?;
         Ok(serde_json::to_value(ActionDto::from(action)).unwrap())
@@ -606,7 +615,15 @@ mod tests {
             "--expires".to_owned(),
             "200".to_owned(),
         ];
-        let (client, mut args) = Args::parse(&arguments).unwrap();
+        let matches = super::super::commands::command()
+            .try_get_matches_from(
+                ["admin", "governance", "grant-capability"]
+                    .into_iter()
+                    .chain(arguments.iter().map(String::as_str)),
+            )
+            .unwrap();
+        let mut args = Args::from_matches(matches.subcommand().unwrap().1.subcommand().unwrap().1);
+        let client = args.client().unwrap();
         assert!(client.json);
         let signing = SigningOptions::parse(&mut args).unwrap();
         assert!(signing.wait);

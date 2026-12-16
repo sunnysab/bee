@@ -139,9 +139,6 @@ pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
     let initialize = args.flag("--initialize");
     let clear = args.flag("--clear-denial");
     args.finish()?;
-    if initialize && clear {
-        return Err(BAD.into());
-    }
     // 运行中的成员可能正在提交治理变更，只使用与在线治理头一致的完整状态。
     let (state, _) = Store::open_read_only(path)?;
     let head = client.call("management.head", json!({}))?;
@@ -321,7 +318,17 @@ mod tests {
             &hex(&peering_content_digest(&bytes)),
         ]
         .map(str::to_owned);
-        let read_args = || Args::parse(&args).unwrap().1;
+        let parse = |command: &str, args: &[String]| {
+            crate::cli::peering::command()
+                .try_get_matches_from(
+                    ["peering", command, "--signer", "identity"]
+                        .into_iter()
+                        .chain(args.iter().map(String::as_str)),
+                )
+                .unwrap()
+        };
+        let input = parse("approve", &args);
+        let read_args = || Args::from_matches(input.subcommand().unwrap().1);
         let head =
             json!({"network": hex(&state.network()), "governance_public": hex(&state.root())});
         let mut import = Declaration::read(&mut read_args()).unwrap();
@@ -341,7 +348,8 @@ mod tests {
         let mut export_args = args.clone();
         export_args[0] = "--local-root".into();
         export_args.swap(3, 5);
-        let export = || Args::parse(&export_args).unwrap().1;
+        let export_input = parse("approve", &export_args);
+        let export = || Args::from_matches(export_input.subcommand().unwrap().1);
         let local_head = json!({"network": hex(&declaration.publisher), "governance_public": hex(&root.public())});
         assert_eq!(
             approval("approve", &mut export(), &local_head).unwrap(),
@@ -360,7 +368,13 @@ mod tests {
             ]
             .map(str::to_owned),
         );
-        let mut args = Args::parse(&scoped).unwrap().1;
+        let scoped_input = parse("transit-approve", &scoped);
+        let scoped_args = || {
+            let mut args = Args::from_matches(scoped_input.subcommand().unwrap().1);
+            args.take("--signer");
+            args
+        };
+        let mut args = scoped_args();
         let Action::PeeringApproval(allowed) =
             approval("transit-approve", &mut args, &local_head).unwrap()
         else {
@@ -369,15 +383,8 @@ mod tests {
         args.finish().unwrap();
         assert_ne!(allowed.import_key, import.key.digest().unwrap());
         assert!(allowed.enabled);
-        assert!(
-            approval(
-                "transit-revoke",
-                &mut Args::parse(&scoped).unwrap().1,
-                &local_head
-            )
-            .is_err()
-        );
-        let mut args = Args::parse(&scoped).unwrap().1;
+        assert!(approval("transit-revoke", &mut scoped_args(), &local_head).is_err());
+        let mut args = scoped_args();
         args.take("--observations-file");
         let previous = "ab".repeat(32);
         args.options.insert("--expected-op", &previous);

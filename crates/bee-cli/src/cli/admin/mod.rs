@@ -1,5 +1,6 @@
-//! CLI routing and arguments for typed local management.
+//! 在本地管理请求发出前解析业务字段。
 mod client;
+pub(super) mod commands;
 mod epoch;
 mod governance;
 mod operations;
@@ -47,52 +48,40 @@ struct Args<'a> {
     options: BTreeMap<&'a str, &'a str>,
 }
 impl<'a> Args<'a> {
-    fn parse(args: &'a [String]) -> Result<(Client, Self)> {
-        let mut parsed = Self {
+    fn from_matches(matches: &'a clap::ArgMatches) -> Self {
+        let mut args = Self {
             words: Vec::new(),
             switches: BTreeSet::new(),
             options: BTreeMap::new(),
         };
-        let mut iter = args.iter().map(String::as_str);
-        while let Some(word) = iter.next() {
-            match word {
-                "--json"
-                | "--initialize"
-                | "--clear-denial"
-                | "--wait"
-                | "--scope-network"
-                | "--relay"
-                | "--data"
-                | "--durable"
-                | "--require-materialized"
-                | "--new-rule"
-                | "--permanent" => {
-                    if !parsed.switches.insert(word) {
-                        return Err(BAD.into());
-                    }
-                }
-                option if option.starts_with("--") => {
-                    let value = iter
-                        .next()
-                        .filter(|value| {
-                            (option == "--key" || !value.starts_with('-')) && !value.is_empty()
-                        })
-                        .ok_or(BAD)?;
-                    if parsed.options.insert(option, value).is_some() {
-                        return Err(BAD.into());
-                    }
-                }
-                value if !value.starts_with('-') => parsed.words.push(value),
-                _ => return Err(BAD.into()),
+        for id in matches.ids() {
+            let key = id.as_str();
+            if !key.starts_with("--")
+                || matches.value_source(key) != Some(clap::parser::ValueSource::CommandLine)
+            {
+                continue;
+            }
+            if let Ok(Some(true)) = matches.try_get_one::<bool>(key) {
+                args.switches.insert(key);
+            } else if let Some(value) = matches.get_one::<String>(key) {
+                args.options.insert(key, value);
             }
         }
-        let client = Connection {
-            admin_key: parsed.take("--admin-key").map(PathBuf::from),
-            socket: parsed.take("--socket").map(PathBuf::from),
-            json: parsed.flag("--json"),
+        for key in ["first", "second"] {
+            if let Ok(Some(values)) = matches.try_get_many::<String>(key) {
+                args.words.extend(values.map(String::as_str));
+            }
         }
-        .client()?;
-        Ok((client, parsed))
+        args
+    }
+
+    fn client(&mut self) -> Result<Client> {
+        Connection {
+            admin_key: self.take("--admin-key").map(PathBuf::from),
+            socket: self.take("--socket").map(PathBuf::from),
+            json: self.flag("--json"),
+        }
+        .client()
     }
     fn take(&mut self, key: &str) -> Option<&'a str> {
         self.options.remove(key)
@@ -315,48 +304,32 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
     client.output(&result)
 }
 
-pub(super) fn peering(command: &str, args: &[String]) -> ExitCode {
-    exit(Args::parse(args).and_then(|(client, mut args)| {
-        if !args.words.is_empty() {
-            return Err(BAD.into());
+pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
+    let mut args = Args::from_matches(matches);
+    exit(args.client().and_then(|client| match command {
+        "transit-issue" => peering::issue(&client, &mut args),
+        "observation" => peering::observe(&client, &mut args),
+        "approve" | "transit-approve" | "transit-revoke" => {
+            governance::mutate(&client, &mut args, &["peering", command])
         }
-        match command {
-            "transit-issue" => peering::issue(&client, &mut args),
-            "observation" => peering::observe(&client, &mut args),
-            "approve" | "transit-approve" | "transit-revoke" => {
-                governance::mutate(&client, &mut args, &["peering", command])
-            }
-            _ => Err(BAD.into()),
-        }
+        _ => Err(BAD.into()),
     }))
 }
 
-pub(super) fn dispatch(args: &[String]) -> ExitCode {
-    // The epoch tools read the governance file directly, so they work with no socket and on
-    // a stopped member. They must run before `Args::parse`, which requires a socket path.
-    let mut words = Vec::new();
-    let mut rest = Vec::new();
-    let mut skipping = true;
-    let mut iter = args.iter();
-    while let Some(word) = iter.next() {
-        if skipping && matches!(word.as_str(), "--json") {
-            continue;
-        }
-        if skipping && matches!(word.as_str(), "--socket" | "--admin-key") {
-            iter.next();
-            continue;
-        }
-        skipping = false;
-        if words.len() < 2 {
-            words.push(word.as_str());
-        } else {
-            rest.push(word.clone());
-        }
+pub(super) fn dispatch(matches: &clap::ArgMatches) -> ExitCode {
+    let Some((domain, group)) = matches.subcommand() else {
+        return super::bad_arguments();
+    };
+    let Some((action, leaf)) = group.subcommand() else {
+        return super::bad_arguments();
+    };
+    let mut args = Args::from_matches(leaf);
+    // 离线轮换必须能在成员停机时使用，不加载管理员身份或连接控制入口。
+    if domain == "governance" && action.starts_with("epoch-") {
+        return epoch::dispatch(action, args);
     }
-    if let Some(exit) = epoch::dispatch(&words, &rest) {
-        return exit;
-    }
-    exit(Args::parse(args).and_then(|(client, args)| run_command(&client, args)))
+    args.words.splice(..0, [domain, action]);
+    exit(args.client().and_then(|client| run_command(&client, args)))
 }
 
 #[derive(clap::Args)]

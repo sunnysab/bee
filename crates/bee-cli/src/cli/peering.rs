@@ -1,4 +1,7 @@
-use super::result;
+use super::{
+    management::{connection, flag, option, required, signed},
+    result,
+};
 use crate::provision;
 use bee_core::{
     Error, Result,
@@ -10,46 +13,134 @@ use bee_core::{
     routing::CidrPrefix,
 };
 use bee_node::{management_rpc::hex, network_config::Cidr};
-use std::{collections::HashMap, net::IpAddr, path::Path, process::ExitCode};
+use clap::{ArgAction, ArgMatches, Command};
+use std::{net::IpAddr, path::Path, process::ExitCode};
 
 fn bad() -> Error {
     Error::Invalid("BAD_PEERING_ARGUMENTS")
 }
 
-pub(super) fn dispatch(command: &str, args: &[String]) -> ExitCode {
-    if matches!(
-        command,
-        "observation" | "approve" | "transit-approve" | "transit-revoke" | "transit-issue"
-    ) {
-        return super::admin::peering(command, args);
-    }
-    result("PEERING_FAILED", run(command, args))
+pub(super) fn command() -> Command {
+    let networks = || {
+        [
+            required("--local-network", "HEX"),
+            required("--remote-network", "HEX"),
+            required("--purpose", "DIRECTION")
+                .value_parser(["publisher-to-recipient", "recipient-to-publisher"]),
+        ]
+    };
+    let offline = |name, about| {
+        Command::new(name).about(about).args(networks()).args([
+            required("--generation", "N"),
+            required("--version", "N"),
+            required("--out", "FILE"),
+            flag("--json").help("输出 JSON"),
+        ])
+    };
+    let grant = || {
+        [
+            required("--audience", "HEX"),
+            required("--declaration", "HEX"),
+            required("--subject", "HEX"),
+        ]
+    };
+    let online = |name, about| {
+        connection(Command::new(name).about(about).args(networks()).args([
+            required("--audience", "HEX"),
+            required("--declaration-file", "FILE"),
+        ]))
+    };
+    let root = || {
+        [
+            option("--local-root", "HEX")
+                .conflicts_with("--remote-root")
+                .required_unless_present("--remote-root"),
+            option("--remote-root", "HEX"),
+        ]
+    };
+    let transit = |name, about| {
+        online(name, about).args([
+            required("--local-root", "HEX"),
+            required("--declaration", "HEX"),
+            required("--source", "CIDR"),
+            required("--destination", "CIDR"),
+            required("--revision", "N"),
+        ])
+    };
+    let approved = || {
+        [
+            required("--observations-file", "FILE"),
+            option("--expected-op", "HEX"),
+        ]
+    };
+    Command::new("peering")
+        .about("准备跨网互联材料")
+        .subcommand_required(true)
+        .subcommands([
+            offline("declaration", "签发本网跨网声明并输出摘要").args([
+                required("--signer", "FILE"),
+                required("--remote-root", "HEX"),
+                required("--valid-seconds", "N"),
+                required("--credential-issuer", "HEX").action(ArgAction::Append),
+                required("--source", "CIDR").action(ArgAction::Append),
+                required("--destination", "CIDR").action(ArgAction::Append),
+            ]),
+            online("observation", "验证导出或导入声明并保存观察记录")
+                .args(root())
+                .args([
+                    required("--state-file", "FILE"),
+                    required("--out", "FILE"),
+                    flag("--initialize").conflicts_with("--clear-denial"),
+                    flag("--clear-denial"),
+                ]),
+            signed(online("approve", "通过本地治理批准已观察的声明"))
+                .args(root())
+                .args(approved())
+                .arg(required("--declaration", "HEX")),
+            signed(transit("transit-approve", "批准声明范围内的一对过境地址段")).args(approved()),
+            transit("transit-issue", "申请过境许可并保存到新文件").args([
+                required("--holder", "NODE_ID"),
+                required("--out", "FILE"),
+                option("--key", "KEY").allow_hyphen_values(true),
+            ]),
+            signed(transit("transit-revoke", "撤销指定修订号的过境批准"))
+                .arg(required("--expected-op", "HEX")),
+            offline("expectation", "根据已批准的声明生成授权预期文件")
+                .args(grant())
+                .arg(required("--issuer", "HEX")),
+            offline("grant", "签发成员授权，请先核对签发资格和地址租约")
+                .args(grant())
+                .args([
+                    required("--issuer", "FILE"),
+                    required("--ticket-revision", "N"),
+                    required("--sequence", "N"),
+                    required("--valid-seconds", "1..300"),
+                    required("--address", "IP:GEN:EXPIRES").action(ArgAction::Append),
+                ]),
+        ])
 }
 
-fn run(command: &str, args: &[String]) -> Result<()> {
-    let mut options = HashMap::new();
-    let mut addresses = Vec::new();
-    let mut credential_issuers = Vec::new();
-    let mut scope = AddressScope::default();
-    for pair in args.chunks(2) {
-        let [name, value] = pair else {
-            return Err(bad());
-        };
-        if value.is_empty() || value.starts_with("--") || !name.starts_with("--") {
-            return Err(bad());
+pub(super) fn dispatch(matches: &ArgMatches) -> ExitCode {
+    match matches.subcommand() {
+        Some((action @ ("declaration" | "expectation" | "grant"), args)) => {
+            result("PEERING_FAILED", run(action, args))
         }
-        match (command, name.as_str()) {
-            ("grant", "--address") => addresses.push(value.as_str()),
-            ("declaration", "--credential-issuer") => {
-                credential_issuers.push(provision::decode(value)?)
-            }
-            ("declaration", "--source") => scope.sources.push(prefix(value)?),
-            ("declaration", "--destination") => scope.destinations.push(prefix(value)?),
-            _ if options.insert(name.as_str(), value.as_str()).is_some() => return Err(bad()),
-            _ => {}
-        }
+        Some((action, args)) => super::admin::peering(action, args),
+        None => super::bad_arguments(),
     }
-    let mut get = |name| options.remove(name).ok_or_else(bad);
+}
+
+fn run(command: &str, args: &ArgMatches) -> Result<()> {
+    let get = |name: &str| {
+        args.get_one::<String>(name)
+            .map(String::as_str)
+            .ok_or_else(bad)
+    };
+    let values = |name: &str| {
+        args.get_many::<String>(name)
+            .ok_or_else(bad)
+            .map(|values| values.map(String::as_str))
+    };
     let local = provision::decode(get("--local-network")?)?;
     let remote = provision::decode(get("--remote-network")?)?;
     if [local, remote].contains(&[0; 6]) || local == remote {
@@ -63,13 +154,15 @@ fn run(command: &str, args: &[String]) -> Result<()> {
         let signer = get("--signer")?;
         let recipient_root = provision::decode(get("--remote-root")?)?;
         let seconds = number(get("--valid-seconds")?)?;
-        if !options.is_empty()
-            || credential_issuers.is_empty()
-            || scope.sources.is_empty()
-            || scope.destinations.is_empty()
-        {
-            return Err(bad());
-        }
+        let mut credential_issuers = values("--credential-issuer")?
+            .map(provision::decode)
+            .collect::<Result<Vec<_>>>()?;
+        let mut scope = AddressScope {
+            sources: values("--source")?.map(prefix).collect::<Result<_>>()?,
+            destinations: values("--destination")?
+                .map(prefix)
+                .collect::<Result<_>>()?,
+        };
         credential_issuers.sort_unstable();
         scope.sources.sort_unstable();
         scope.destinations.sort_unstable();
@@ -94,7 +187,16 @@ fn run(command: &str, args: &[String]) -> Result<()> {
         .sign(&signer)?;
         let bytes = declaration.encode()?;
         provision::publish(&output, &bytes)?;
-        println!("{}", hex(&peering_content_digest(&bytes)));
+        let digest = hex(&peering_content_digest(&bytes));
+        if args.get_flag("--json") {
+            super::output::write(
+                &serde_json::json!({"declaration":digest,"path":output}),
+                true,
+            )?;
+        } else {
+            use std::io::Write;
+            writeln!(std::io::stdout().lock(), "{digest}")?;
+        }
         return Ok(());
     }
     let audience = provision::decode(get("--audience")?)?;
@@ -132,8 +234,7 @@ fn run(command: &str, args: &[String]) -> Result<()> {
             }
             let now = provision::wall()?;
             let expires = now.checked_add(seconds).ok_or_else(bad)?;
-            let mut addresses = addresses
-                .into_iter()
+            let mut addresses = values("--address")?
                 .map(address)
                 .collect::<Result<Vec<_>>>()?;
             addresses.sort_by_key(|entry| if entry.address.is_ipv4() { 4 } else { 6 });
@@ -159,10 +260,9 @@ fn run(command: &str, args: &[String]) -> Result<()> {
         }
         _ => return Err(bad()),
     };
-    if !options.is_empty() {
-        return Err(bad());
-    }
-    provision::publish(&output, &bytes)
+    provision::publish(&output, &bytes)?;
+    super::output::write(&serde_json::json!({"path":output}), args.get_flag("--json"))?;
+    Ok(())
 }
 
 pub(super) fn purpose(value: &str) -> Result<GrantPurpose> {
@@ -263,7 +363,14 @@ mod tests {
             "--out".into(),
             output.display().to_string(),
         ];
-        run("expectation", &args).unwrap();
+        let matches = command()
+            .try_get_matches_from(
+                ["peering", "expectation"]
+                    .into_iter()
+                    .chain(args.iter().map(String::as_str)),
+            )
+            .unwrap();
+        run("expectation", matches.subcommand().unwrap().1).unwrap();
         let bytes = std::fs::read(&output).unwrap();
         assert_eq!(bytes.len(), 162);
         assert_eq!(GrantExpectation::decode(&bytes).unwrap(), expected);
