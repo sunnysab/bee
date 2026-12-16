@@ -108,51 +108,26 @@ impl Instance {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum SelectionError {
+    #[error("实例名须为 1 至 32 个小写字母、数字或连字符，不能以连字符开头")]
     InvalidName,
+    #[error("不能同时指定实例和控制入口")]
     ConflictingTargets,
-    Registry(io::Error),
+    #[error("无法读取实例注册表 {DIRECTORY}，{0}")]
+    Registry(#[source] io::Error),
+    #[error("实例注册项 {} 无法使用，{}", .0.display(), .1)]
     InvalidEntry(PathBuf, String),
+    #[error("实例 {0} 未注册")]
     NotFound(String),
+    #[error("实例 {0} 已禁用")]
     Disabled(String),
+    #[error("没有已启用的实例")]
     NoEnabled,
+    #[error("无法确定默认实例，请用 --instance 指定以下实例之一：{}", .0.join("、"))]
     Ambiguous(Vec<String>),
+    #[error("实例 {0} 没有配置管理入口")]
     NoAdmin(String),
-}
-
-impl std::fmt::Display for SelectionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ConflictingTargets => write!(f, "不能同时指定实例和控制入口"),
-            Self::InvalidName => write!(
-                f,
-                "实例名须为 1 至 32 个小写字母、数字或连字符，不能以连字符开头"
-            ),
-            Self::Registry(error) => write!(f, "无法读取实例注册表 {DIRECTORY}，{error}"),
-            Self::InvalidEntry(path, reason) => {
-                write!(f, "实例注册项 {} 无法使用，{reason}", path.display())
-            }
-            Self::NotFound(name) => write!(f, "实例 {name} 未注册"),
-            Self::Disabled(name) => write!(f, "实例 {name} 已禁用"),
-            Self::NoEnabled => write!(f, "没有已启用的实例"),
-            Self::Ambiguous(names) => write!(
-                f,
-                "无法确定默认实例，请用 --instance 指定以下实例之一：{}",
-                names.join("、")
-            ),
-            Self::NoAdmin(name) => write!(f, "实例 {name} 没有配置管理入口"),
-        }
-    }
-}
-
-impl std::error::Error for SelectionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Registry(error) => Some(error),
-            _ => None,
-        }
-    }
 }
 
 impl Registry {

@@ -1,4 +1,4 @@
-use std::{fmt, io};
+use std::io;
 #[cfg(target_os = "linux")]
 use std::{
     fs::OpenOptions,
@@ -13,28 +13,12 @@ mod windows;
 pub use windows::{ProtectedDir, protected};
 
 /// 受保护文件的读取错误，保留原来的错误码和 I/O 错误。
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("{0}")]
     Invalid(&'static str),
-    Io(io::Error),
-}
-
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid(code) => f.write_str(code),
-            Self::Io(error) => write!(f, "I/O: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for ConfigError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Invalid(_) => None,
-            Self::Io(error) => Some(error),
-        }
-    }
+    #[error("I/O: {0}")]
+    Io(#[from] io::Error),
 }
 
 #[cfg(target_os = "linux")]
@@ -47,11 +31,6 @@ impl From<ConfigError> for bee_core::Error {
     }
 }
 
-impl From<io::Error> for ConfigError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
 
 /// 读取当前用户所有、组和其他用户无权访问的普通文件，结果不超过 `max` 字节。
 #[cfg(target_os = "linux")]
