@@ -1309,19 +1309,6 @@ impl State {
                 self.connectivity.contains_key(&policy.node),
                 "connectivity_policies",
             ),
-            // A tombstone keeps the key, so re-putting a deleted pair does not consume a row.
-            Action::PutPathPolicy(policy) => (
-                self.path_policies.len(),
-                MAX_PATH_POLICIES,
-                self.path_policies.contains_key(&(policy.node, policy.peer)),
-                "path_policies",
-            ),
-            Action::PeeringApproval(approval) => (
-                self.peering_approvals.len(),
-                MAX_PATH_POLICIES,
-                self.peering_approvals.contains_key(&approval.import_key),
-                "peering_approvals",
-            ),
             Action::PutFirewallRule(put) => (
                 self.firewall_rules.len(),
                 MAX_FIREWALL_RULES,
@@ -1331,6 +1318,8 @@ impl State {
             ),
             Action::PutAclRule(_)
             | Action::SetGuestPolicy(_)
+            | Action::PutPathPolicy(_)
+            | Action::PeeringApproval(_)
             | Action::RemoveMember(_)
             | Action::RemoveAclRule(_)
             | Action::RemoveFirewallRule(_)

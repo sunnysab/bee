@@ -853,9 +853,7 @@ impl State {
                 && self.firewall_rules.len() <= MAX_FIREWALL_RULES
                 && self.pools.len() <= MAX_POOLS
                 && self.claims.len() <= MAX_CLAIMS
-                && self.connectivity.len() <= MAX_CONNECTIVITY_POLICIES
-                && self.path_policies.len() <= MAX_PATH_POLICIES
-                && self.peering_approvals.len() <= MAX_PATH_POLICIES,
+                && self.connectivity.len() <= MAX_CONNECTIVITY_POLICIES,
         )?;
         for (id, cap) in &self.capabilities {
             ensure(cap.revoked == self.revocations.get(id).copied())?;

@@ -346,7 +346,8 @@ fn regression_capacity_rejects_signing_and_fail_closes_valid_received_overflow()
 }
 
 #[test]
-fn path_policy_table_full_latches_like_every_other_bounded_table() {
+fn path_policies_beyond_1024_survive_compaction() {
+    const COUNT: usize = 1025;
     fn path_node(index: u64, side: u64) -> NodeId {
         let mut id = [0; 32];
         id[..8].copy_from_slice(&(index + 1).to_be_bytes());
@@ -354,7 +355,7 @@ fn path_policy_table_full_latches_like_every_other_bounded_table() {
         id
     }
     let mut state = fresh();
-    for index in 0..MAX_PATH_POLICIES as u64 {
+    for index in 0..COUNT as u64 {
         seal(
             &mut state,
             &root(),
@@ -371,31 +372,12 @@ fn path_policy_table_full_latches_like_every_other_bounded_table() {
         )
         .unwrap();
     }
-    assert_eq!(state.salvage().path_policies().len(), MAX_PATH_POLICIES);
-    let overflow = Op::signed(
-        &root(),
-        claims(MAX_PATH_POLICIES as u64 + 1, NOW, OpId::NONE, vec![]),
-        Action::PutPathPolicy(PutPathPolicy {
-            node: path_node(MAX_PATH_POLICIES as u64, 0),
-            peer: path_node(MAX_PATH_POLICIES as u64, 1),
-            expected_op: OpId::NONE,
-            enforcement: Enforcement::Advisory,
-            route: RoutePolicy::PreferDirect,
-            family: PathFamily::Any,
-        }),
-    )
-    .unwrap();
-    let (seq, id) = state.head();
-    let commit = Commit::signed(&root(), overflow, seq + 1, id, NOW).unwrap();
-    assert!(matches!(
-        state.accept(commit),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
-    ));
-    assert!(state.is_unavailable());
-    assert_eq!(
-        state.termination(),
-        Some(Termination::Capacity(CapacityKind::Table("path_policies")))
-    );
+    assert_eq!(state.salvage().path_policies().len(), COUNT);
+    state.compact(&root()).unwrap();
+    let image = state.encode_store().unwrap();
+    let restored = State::decode_store(&image, NET, root().public(), EPOCH).unwrap();
+    assert_eq!(restored.salvage().path_policies().len(), COUNT);
+    assert_eq!(restored.digest().unwrap(), state.digest().unwrap());
 }
 
 #[test]

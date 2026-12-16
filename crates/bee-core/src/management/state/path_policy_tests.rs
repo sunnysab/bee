@@ -239,55 +239,35 @@ fn path_policy_requires_network_scoped_manage_peering_on_prepare_and_accept() {
 }
 
 #[test]
-fn path_policy_capacity_bounds_historical_keys_but_allows_tombstone_reuse() {
+fn path_policy_tombstones_preserve_versions_and_writes_obey_material_budget() {
     let mut state = fresh();
-    // Seed only materialized rows: this isolates the policy limit from signature cost
-    // and the independent commit-history limit.
-    for index in 0..MAX_PATH_POLICIES {
-        let mut peer = [0x55; 32];
-        peer[..8].copy_from_slice(&(index as u64).to_be_bytes());
-        let mut action = put(OpId::NONE);
-        if let Action::PutPathPolicy(policy) = &mut action {
-            policy.peer = peer;
-        }
-        state.materialize(
-            &action,
-            OpId::from_bytes(peer),
-            PrincipalId([0; 32]),
-            OpId::NONE,
-        );
-    }
-    let overflow = proposal(&state, &root(), OpId::NONE, put(OpId::NONE));
+    let original = append(&mut state, put(OpId::NONE));
+    let updated = append(&mut state, put(original));
+    let deleted = append(&mut state, remove(updated));
+    rejected(&state, put(updated), "PATH_POLICY_VERSION_CONFLICT");
+    let current = append(&mut state, put(deleted));
+    assert!(state.path_policy(&NODE, &PEER).is_some());
+    assert_eq!(state.path_policies.len(), 1);
+
+    // 模拟材料预算耗尽，分别检查本地签发和收到有效封签后的处理。
+    state.fact_bytes += checkpoint::MATERIAL_BUDGET - state.material_size();
+    let overflow = proposal(&state, &root(), OpId::NONE, put(current));
     assert!(matches!(
         state.check_unsigned_authorization(&overflow, NOW),
         Err(Error::Invalid("MANAGEMENT_CAPACITY"))
     ));
-    rejected(&state, put(OpId::NONE), "MANAGEMENT_CAPACITY");
-    let peer = state.path_policies.keys().next().unwrap().1;
-    let mut update = put(OpId::from_bytes(peer));
-    if let Action::PutPathPolicy(policy) = &mut update {
-        policy.peer = peer;
-    }
-    let updated = append(&mut state, update.clone());
-    let deleted = append(
-        &mut state,
-        Action::RemovePathPolicy(RemovePathPolicy {
-            node: NODE,
-            peer,
-            expected_op: updated,
-        }),
+    rejected(&state, put(current), "MANAGEMENT_CAPACITY");
+    let (seq, id) = state.head();
+    let commit = Commit::signed(&root(), overflow, seq + 1, id, NOW).unwrap();
+    assert!(matches!(
+        state.accept(commit),
+        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
+    ));
+    assert!(state.is_unavailable());
+    assert_eq!(
+        state.termination(),
+        Some(Termination::Capacity(CapacityKind::Material))
     );
-    rejected(&state, put(OpId::NONE), "MANAGEMENT_CAPACITY");
-    if let Action::PutPathPolicy(policy) = &mut update {
-        policy.expected_op = updated;
-    }
-    rejected(&state, update.clone(), "PATH_POLICY_VERSION_CONFLICT");
-    if let Action::PutPathPolicy(policy) = &mut update {
-        policy.expected_op = deleted;
-    }
-    append(&mut state, update);
-    assert!(state.path_policy(&NODE, &peer).is_some());
-    assert_eq!(state.path_policies.len(), MAX_PATH_POLICIES);
 }
 
 #[test]
