@@ -18,6 +18,24 @@ use std::net::{IpAddr, SocketAddr};
 
 use crate::network_config::{PacketProtocol, PacketSelector, serialize_selector};
 
+/// `node.status` 响应中与平台数据面相关的强类型部分。
+#[cfg(target_os = "linux")]
+#[derive(Serialize)]
+pub(crate) struct NodeStatusResponse {
+    #[serde(flatten)]
+    pub node: crate::status::NodeStatus,
+    #[serde(flatten)]
+    pub platform: crate::status::PlatformStatus,
+    pub alias: String,
+    pub ready: bool,
+    pub peers: Vec<serde_json::Value>,
+    pub management: serde_json::Value,
+    pub peering: serde_json::Value,
+    pub head: serde_json::Value,
+    pub bind: Vec<std::net::SocketAddr>,
+    pub connectivity_summary: serde_json::Value,
+}
+
 const BAD: Error = Error::Invalid("INVALID_ARGUMENT");
 
 /// 分页响应可能因字节预算提前截断，客户端以实际返回的行数继续读取。

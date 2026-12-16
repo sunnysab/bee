@@ -2500,24 +2500,19 @@ impl Dispatcher {
                     .get("peering_target")
                     .map(|value| value.as_str().ok_or(BAD)?.parse().map_err(|_| BAD))
                     .transpose()?;
-                let mut status = json!(node.status(wall));
-                let route_version = node.kernel_route_version();
-                status["alias"] = json!(node.alias);
-                status["ready"] = json!(true);
-                status["peers"] = Value::Array(super::runtime::peer_status(node));
-                status["kernel_relay"] = json!(node.kernel_status(crate::dco::Mode::Relay, now));
-                status["kernel_endpoint"] = json!(node.kernel_status(crate::dco::Mode::Endpoint, now));
-                status["kernel_dataplane"] = node
-                    .kernel_statistics()
-                    .map_or(Value::Null, |value| json!(value));
-                status["kernel_route_version"] = json!(route_version);
-                status["business_materialized"] = json!(route_version.is_some());
-                status["management"] = management_status(node);
-                status["peering"] = super::runtime::peering_status(node, wall, now, target);
-                status["head"] = json!(node.management_state().map(head_ref));
-                status["bind"] = json!(node.addresses()?);
-                status["connectivity_summary"] = connectivity::status(node, now);
-                Ok(status)
+                serde_json::to_value(NodeStatusResponse {
+                    node: node.status(wall),
+                    platform: node.platform_status(now),
+                    alias: node.alias.clone(),
+                    ready: true,
+                    peers: super::runtime::peer_status(node),
+                    management: management_status(node),
+                    peering: super::runtime::peering_status(node, wall, now, target),
+                    head: json!(node.management_state().map(head_ref)),
+                    bind: node.addresses()?,
+                    connectivity_summary: connectivity::status(node, now),
+                })
+                .map_err(|_| INTERNAL)
             }
             "node.stop" => Err(BAD),
             "node.bench_start" => {

@@ -166,4 +166,17 @@ impl Node {
             resources: self.resources().status(),
         }
     }
+
+    /// 平台数据面扩展视图，供管理 RPC 与诊断共用同一份字段定义。
+    #[cfg(target_os = "linux")]
+    pub fn platform_status(&self, now: u64) -> PlatformStatus {
+        let route_version = self.kernel_route_version();
+        PlatformStatus {
+            kernel_endpoint: Some(self.kernel_status(crate::dco::Mode::Endpoint, now)),
+            kernel_relay: Some(self.kernel_status(crate::dco::Mode::Relay, now)),
+            kernel_dataplane: self.kernel_statistics(),
+            kernel_route_version: route_version,
+            business_materialized: route_version.is_some(),
+        }
+    }
 }
