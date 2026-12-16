@@ -81,7 +81,33 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
 
         // 离线建网、签发和入网。
         "BAD_PROVISION_ARGUMENTS" => "请核对命令参数和取值范围，查看对应命令的 --help。",
+        "BAD_PEERING_ARGUMENTS" | "BAD_PEERING_NETWORKS" | "BAD_PEERING_AUTHORITY"
+        | "BAD_PEERING_CONTROL" | "BAD_PEERING_IDENTITIES" => {
+            "请核对命令参数、网络标识和密钥材料，查看对应命令的 --help。"
+        }
+        "BAD_ARGUMENTS" | "DOCTOR_BAD_ARGUMENTS" | "BENCH_BAD_ARGUMENTS"
+        | "MANAGEMENT_BAD_ARGUMENTS" => "请核对命令参数和取值范围，查看对应命令的 --help。",
+        "BENCH_BAD_CHANNEL" => "通道名须为 udp4、udp6、tcp4 或 tcp6。",
         "BAD_PROVISION_CONFIG" => "请核对受保护的 TOML 配置文件字段、权限和格式。",
+        "BAD_NETWORK_PROFILE" | "BAD_NETWORK_PROFILE_ALIAS" | "BAD_NETWORK_PROFILE_AUTHORITIES"
+        | "BAD_NETWORK_PROFILE_BIND" | "BAD_NETWORK_PROFILE_BOOTSTRAP"
+        | "BAD_NETWORK_PROFILE_DHT" | "BAD_NETWORK_PROFILE_ENDPOINTS"
+        | "BAD_NETWORK_PROFILE_FIELD" | "BAD_NETWORK_PROFILE_NETWORK"
+        | "BAD_NETWORK_PROFILE_SCOPE" => {
+            "请核对可信网络配置的字段、地址、公钥、引导节点和文件路径。"
+        }
+        "NETWORK_AUTHORITY_MISMATCH" => "请核对网络配置中的 Authority 公钥与该身份的签发身份。",
+        "NETWORK_CIDR_INVALID" => "请提供无主机位、合法的 IPv4 或 IPv6 CIDR。",
+        "NETWORK_UNSUPPORTED_FILE" => {
+            "网络配置引用了不支持的设备或材料文件，请核对路径和文件类型。"
+        }
+        "HOST_CONFIG_EXISTS" => {
+            "目标宿主策略文件已存在；不会覆盖，请先核对现有内容和权限。"
+        }
+        "HOST_CONFIG_REQUIRES_ROOT" => "写入宿主 TUN 策略需要 root 权限。",
+        "HOST_TUN_NAME" | "HOST_PREFIX_HOST_BITS" | "HOST_PREFIX_OVERLAP" => {
+            "请核对宿主 TUN 名称，以及互不重叠且没有主机位的允许网段。"
+        }
         "UNSAFE_PROVISION_CONFIG_FILE"
         | "UNSAFE_SERVICE_CONFIG_FILE"
         | "UNSAFE_NETWORK_PROFILE_FILE"
@@ -184,6 +210,62 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "BENCH_STATUS_TIMEOUT" => "等待测量结果超时；请稍后按原 run_id 查询状态，不要重复提交。",
         "BENCH_BAD_STATUS" => "测量状态响应格式无效；请核对两端版本和节点状态。",
         "BENCH_OUTPUT_FAILED" => "测量结果无法输出；请检查输出管道或重定向目标。",
+        "REJOIN_BAD_PROOF" | "INVALID_REJOIN_RECOVERY_PROTOCOL"
+        | "INVALID_REJOIN_RECOVERY_FACTS" => {
+            "重新入网证明格式或签名无效；请确认两行交换使用同一会话的原始十六进制材料。"
+        }
+        "REJOIN_SESSION_EXPIRED" | "REJOIN_RECOVERY_DEADLINE" => {
+            "重新入网交换已超时；请重新运行 begin 和 issue。"
+        }
+        "REJOIN_CONTEXT_MISMATCH" => {
+            "申请、票据、治理状态与配置的网络、纪元或旧节点身份不一致。"
+        }
+        "REJOIN_IDENTITY_REUSED" => {
+            "该新身份已经用于重新入网；请重新运行 begin 生成新的身份和申请。"
+        }
+        "REJOIN_TARGET_EXISTS" => "目标身份文件或状态已存在；不会覆盖，请核对目标目录。",
+        "REJOIN_BUSY" => "已有重新入网操作在进行；请等待完成或稍后重试。",
+        "REJOIN_RECOVERY_WALL_ROLLBACK" => "检测到系统时钟回拨；请校正时钟后再继续恢复。",
+        "CURSOR_EXPIRED" => "列表查询期间视图已变化，请重新执行查询。",
+        "MEMBER_SOCKET_REQUIRED" => "Windows 上请用 --socket 指定成员命名管道。",
+        "SHOW_BAD_STATUS" | "STATS_BAD_STATUS" => {
+            "节点返回的状态字段不完整或格式无效；请核对两端版本。"
+        }
+        "STATS_SCHEMA_MISMATCH" => "统计响应的字段名与数值数量不一致；请核对两端版本。",
+        "STATS_STATISTICS_UNAVAILABLE" => {
+            "统计快照暂不可用；已保留状态部分，请稍后重试。"
+        }
+        "CONTROL_FAILED" | "SHOW_CONTROL_FAILED" | "STATS_CONTROL_FAILED" | "IO_ERROR" => {
+            "请确认本地节点正在运行，控制入口路径和权限正确。"
+        }
+        "CONTROL_RESULT_UNDELIVERED" | "MANAGEMENT_RESULT_UNDELIVERED" => {
+            "操作可能已生效但结果未能交付；请先查询当前状态，不要重放。"
+        }
+        "SHOW_CONTROL_REJECTED" | "STATS_CONTROL_REJECTED" => {
+            "节点拒绝了查询；请核对目标节点状态和权限。"
+        }
+        "STALE_VERSION" | "PEERING_REVISION_CONFLICT" | "PEERING_STALE_REVISION" => {
+            "版本已变化，请重新查询当前状态后再提交。"
+        }
+        "PEERING_BAD_DECLARATION" | "PEERING_BAD_EXPECTATION" | "PEERING_BAD_GRANT"
+        | "PEERING_BAD_GRANT_ADDRESS" | "PEERING_BAD_GRANT_LENGTH"
+        | "PEERING_BAD_GRANT_PURPOSE" | "PEERING_BAD_SCOPE" | "PEERING_BAD_LINK"
+        | "PEERING_BAD_TRANSIT_GRANT" | "PEERING_BAD_TRANSIT_LENGTH" => {
+            "请核对跨网声明的角色、范围、地址段、版本号和输出材料。"
+        }
+        "PEERING_CERT_EXPIRED" | "PEERING_GRANT_EXPIRED" => {
+            "跨网材料已过期；请重新签发并部署。"
+        }
+        "PEERING_CONTEXT_COLLISION" | "PEERING_PAIR_COLLISION" => {
+            "跨网会话标识与已有配置冲突；请核对两端声明和地址范围。"
+        }
+        "PEERING_GRANT_UNTRUSTED" | "PEERING_SUBJECT_MISMATCH" => {
+            "授权主体或签发者不受信；请核对声明、预期文件和签发者公钥。"
+        }
+        "PEERING_SCOPE_CAPACITY" => "跨网授权范围超过容量；请缩小声明范围或拆分为多个声明。",
+        "PEERING_TICKET_DENIED" | "PEERING_TICKET_REQUIRED" => {
+            "请核对成员票据、有效期、角色和跨网权限。"
+        }
         _ => return None,
     })
 }

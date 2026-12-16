@@ -96,6 +96,14 @@ impl Failure {
         }
     }
 
+    pub(crate) fn hint_code(&self, command: &str) -> String {
+        match self {
+            Self::Control(error) | Self::Render(error) => error.code().to_owned(),
+            Self::Rejected(_) => format!("{command}_CONTROL_REJECTED"),
+            Self::Incomplete => "STATS_STATISTICS_UNAVAILABLE".into(),
+        }
+    }
+
     pub(crate) fn message(&self, command: &str) -> String {
         match self {
             Self::Control(error @ Error::OutcomeUnknown { .. }) | Self::Render(error) => {

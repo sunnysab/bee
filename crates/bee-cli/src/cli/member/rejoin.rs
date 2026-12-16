@@ -192,6 +192,9 @@ impl Command {
                     line.push_str("身份文件可能已发布。请核对原目录，不要重新初始化。\n");
                 }
                 let _ = write_until(libc::STDERR_FILENO, line.as_bytes(), deadline);
+                if !uncertain {
+                    crate::cli::diagnostic::print_hint(error.code());
+                }
                 ExitCode::from(if uncertain { 4 } else { 1 })
             }
         }

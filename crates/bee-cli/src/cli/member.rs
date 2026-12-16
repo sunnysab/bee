@@ -31,6 +31,7 @@ fn inspection_result(command: &str, result: Result<(), inspect::Failure>) -> Exi
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{command}_FAILED: {}", error.message(command));
+            super::diagnostic::print_hint(&error.hint_code(command));
             ExitCode::from(error.exit_code())
         }
     }
