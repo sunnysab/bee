@@ -9,7 +9,7 @@
 
 mod codec;
 mod id;
-pub use id::{AddressClaimId, PoolId, RealmId, ResourceId};
+pub use id::{AddressClaimId, IdentifierError, PoolId, RealmId, ResourceId};
 mod packet_acl;
 mod peering;
 mod peering_observations;

@@ -121,10 +121,9 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
         for (family, pool, address) in [(0, [1; 16], (*ipv4).into()), (1, [2; 16], (*ipv6).into())]
         {
             actions.push(Action::ReserveAddress(ReserveAddress {
-                claim: bee_core::management::AddressClaimId::new(
+                claim: bee_core::management::AddressClaimId::try_from(
                     [1 + 2 * index as u8 + family; 32],
-                )
-                .ok_or(Error::Invalid("MANAGEMENT_ZERO_CLAIM"))?,
+                )?,
                 realm: [1; 16].try_into()?,
                 pool: pool.try_into()?,
                 node: *node,

@@ -2054,7 +2054,7 @@ fn pool_validation_rejects_vip_non_ula_and_overlaps() {
     ));
     assert!(matches!(
         RealmId::try_from([0; 16]),
-        Err(Error::Invalid("MANAGEMENT_ZERO_REALM"))
+        Err(Error::Identifier(management::IdentifierError::ZeroRealm))
     ));
     assert!(matches!(
         validate_pool("fd00:1::".parse().unwrap(), 40),

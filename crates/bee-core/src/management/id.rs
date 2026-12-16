@@ -1,6 +1,44 @@
 //! 治理标识符在协议中使用固定长度字节，在文本中使用小写十六进制。
+use std::fmt;
+
+/// 错误只携带标识符种类和失败原因，不保留输入内容。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentifierError {
+    MalformedClaim,
+    ZeroClaim,
+    MalformedResource,
+    ZeroResource,
+    MalformedPool,
+    ZeroPool,
+    MalformedRealm,
+    ZeroRealm,
+}
+
+impl IdentifierError {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::MalformedClaim => "MANAGEMENT_BAD_CLAIM_ID",
+            Self::ZeroClaim => "MANAGEMENT_ZERO_CLAIM",
+            Self::MalformedResource => "MANAGEMENT_BAD_RESOURCE_ID",
+            Self::ZeroResource => "MANAGEMENT_ZERO_RESOURCE",
+            Self::MalformedPool => "MANAGEMENT_BAD_POOL_ID",
+            Self::ZeroPool => "MANAGEMENT_ZERO_POOL",
+            Self::MalformedRealm => "MANAGEMENT_BAD_REALM_ID",
+            Self::ZeroRealm => "MANAGEMENT_ZERO_REALM",
+        }
+    }
+}
+
+impl fmt::Display for IdentifierError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for IdentifierError {}
+
 macro_rules! nonzero_id {
-    ($(#[$meta:meta])* $name:ident, $size:literal, $bad:literal, $zero:literal) => {
+    ($(#[$meta:meta])* $name:ident, $size:literal, $bad:ident, $zero:ident) => {
         $(#[$meta])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[repr(transparent)]
@@ -26,7 +64,7 @@ macro_rules! nonzero_id {
         impl TryFrom<[u8; $size]> for $name {
             type Error = crate::Error;
             fn try_from(bytes: [u8; $size]) -> crate::Result<Self> {
-                Self::new(bytes).ok_or(crate::Error::Invalid($zero))
+                Self::new(bytes).ok_or(IdentifierError::$zero.into())
             }
         }
 
@@ -48,17 +86,17 @@ macro_rules! nonzero_id {
         impl std::str::FromStr for $name {
             type Err = crate::Error;
             fn from_str(value: &str) -> crate::Result<Self> {
-                let bad = || crate::Error::Invalid($bad);
+                let bad = IdentifierError::$bad;
                 if value.len() != 2 * $size
                     || !value
                         .bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 {
-                    return Err(bad());
+                    return Err(bad.into());
                 }
                 let mut bytes = [0; $size];
                 for (index, byte) in bytes.iter_mut().enumerate() {
-                    *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).map_err(|_| bad())?;
+                    *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).map_err(|_| bad)?;
                 }
                 Self::try_from(bytes)
             }
@@ -70,23 +108,23 @@ nonzero_id!(
     /// 动态地址声明从签名内容派生，静态预留由治理操作指定。
     AddressClaimId,
     32,
-    "MANAGEMENT_BAD_CLAIM_ID",
-    "MANAGEMENT_ZERO_CLAIM"
+    MalformedClaim,
+    ZeroClaim
 );
 nonzero_id!(
     /// 访问控制中的授权对象，包括成员、服务、地址池和访客资源。
     ResourceId,
     16,
-    "MANAGEMENT_BAD_RESOURCE_ID",
-    "MANAGEMENT_ZERO_RESOURCE"
+    MalformedResource,
+    ZeroResource
 );
 
 nonzero_id!(
     /// 地址池在所属网络中的标识符。
     PoolId,
     16,
-    "MANAGEMENT_BAD_POOL_ID",
-    "MANAGEMENT_ZERO_POOL"
+    MalformedPool,
+    ZeroPool
 );
 
 impl PoolId {
@@ -100,6 +138,6 @@ nonzero_id!(
     /// 地址域限定地址池和租约的冲突检查范围。
     RealmId,
     16,
-    "MANAGEMENT_BAD_REALM_ID",
-    "MANAGEMENT_ZERO_REALM"
+    MalformedRealm,
+    ZeroRealm
 );

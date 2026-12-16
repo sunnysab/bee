@@ -80,8 +80,7 @@ pub(super) fn management_state(
             },
         }))?;
         apply(Action::ReserveAddress(gov::ReserveAddress {
-            claim: gov::AddressClaimId::new(node)
-                .ok_or(bee_core::Error::Invalid("MANAGEMENT_ZERO_CLAIM"))?,
+            claim: gov::AddressClaimId::try_from(node)?,
             realm: [1; 16].try_into().unwrap(),
             pool: [1; 16].try_into().unwrap(),
             node,

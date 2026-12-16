@@ -55,6 +55,8 @@ fn sync_directory(path: &std::path::Path) -> std::io::Result<()> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(transparent)]
+    Identifier(#[from] management::IdentifierError),
     #[error("{0}")]
     Invalid(&'static str),
     #[error("wire: {0:?}")]

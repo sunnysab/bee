@@ -300,8 +300,7 @@ impl Action {
             8 => {
                 exact(body.len(), 130)?;
                 Ok(Self::ReserveAddress(ReserveAddress {
-                    claim: AddressClaimId::new(fixed(&body[..32]))
-                        .ok_or(Error::Invalid("MANAGEMENT_ZERO_CLAIM"))?,
+                    claim: AddressClaimId::try_from(fixed::<32>(&body[..32]))?,
                     realm: RealmId::try_from(fixed::<16>(&body[32..48]))?,
                     pool: PoolId::try_from(fixed::<16>(&body[48..64]))?,
                     node: nonzero(fixed::<32>(&body[64..96]), "MANAGEMENT_ZERO_NODE")?,
@@ -323,8 +322,7 @@ impl Action {
             9 => {
                 exact(body.len(), 32)?;
                 Ok(Self::ReleaseAddress(ReleaseAddress {
-                    claim: AddressClaimId::new(fixed(body))
-                        .ok_or(Error::Invalid("MANAGEMENT_ZERO_CLAIM"))?,
+                    claim: AddressClaimId::try_from(fixed::<32>(body))?,
                 }))
             }
             10 => {

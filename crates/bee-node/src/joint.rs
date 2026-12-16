@@ -74,6 +74,7 @@ fn hex(bytes: &[u8]) -> String {
 /// Only fixed codes and the bare errno leave this process; never format a whole `Error`.
 fn describe(error: &Error) -> Value {
     match error {
+        Error::Identifier(error) => json!({ "code": error.code() }),
         Error::Invalid(code) => json!({ "code": code }),
         Error::Io(io) => json!({ "code": "IO", "errno": io.raw_os_error() }),
         Error::Wire(_) => json!({ "code": "WIRE" }),

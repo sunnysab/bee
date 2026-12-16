@@ -203,8 +203,7 @@ impl AddressClaim {
         let mut hash = blake3::Hasher::new();
         hash.update(CLAIM_ID_DOMAIN);
         hash.update(&self.encode()?);
-        AddressClaimId::new(*hash.finalize().as_bytes())
-            .ok_or(Error::Invalid("MANAGEMENT_ZERO_CLAIM"))
+        AddressClaimId::try_from(*hash.finalize().as_bytes())
     }
 
     fn body(&self) -> Result<Vec<u8>> {
@@ -1698,8 +1697,7 @@ impl State {
                     hash.update(view.claim.as_bytes());
                     hash.update(&view.op);
                     hash.update(&claim.policy_epoch.to_be_bytes());
-                    let id = AddressClaimId::new(*hash.finalize().as_bytes())
-                        .ok_or(Error::Invalid("MANAGEMENT_ZERO_CLAIM"))?;
+                    let id = AddressClaimId::try_from(*hash.finalize().as_bytes())?;
                     live.insert(id, claim);
                 }
             }

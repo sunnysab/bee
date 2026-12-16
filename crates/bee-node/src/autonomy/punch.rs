@@ -1806,6 +1806,7 @@ impl Node {
             }
             let error = match &result {
                 Ok(()) => None,
+                Err(Error::Identifier(error)) => Some(error.code()),
                 Err(Error::Invalid(reason)) => Some(*reason),
                 Err(Error::Wire(_)) => Some("wire"),
                 Err(Error::Control(_)) => Some("control"),

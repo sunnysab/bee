@@ -347,6 +347,7 @@ fn failure(id: Value, failure: Error) -> Value {
             | "DISCOVERY_POLICY_DENIED"
             | "PORT_MAPPING_POLICY_DENIED",
         ) => "PERMISSION_DENIED",
+        Error::Identifier(reason) => return error(id, "INVALID_ARGUMENT", reason.code()),
         Error::Invalid(_) => "INVALID_ARGUMENT",
         _ => "INTERNAL",
     };
@@ -2737,6 +2738,7 @@ impl Dispatcher {
                 })();
                 if let Err(error) = &submitted {
                     let reason = match error {
+                        Error::Identifier(reason) => reason.code(),
                         Error::Invalid(code) => *code,
                         _ => "GOVERNANCE_SUBMISSION_FAILED",
                     };
