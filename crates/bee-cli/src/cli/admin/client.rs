@@ -154,7 +154,7 @@ impl Client {
         Ok((text, list.view))
     }
     pub(super) fn plan(&self, source: &Path) -> Result<(NetworkPlan, Value)> {
-        let desired = NetworkConfig::parse(&read_bounded(source, 2 * 1024 * 1024)?)?;
+        let desired = NetworkConfig::parse(&read_bounded(source, NetworkConfig::MAX_BYTES)?)?;
         let (export, view) = self.export()?;
         let current = NetworkConfig::parse(export.as_bytes())?;
         let rules = self.all("acl.rules")?;

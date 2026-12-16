@@ -1,5 +1,6 @@
 //! Offline governance and certificate issuance for one member.
 use super::{hex, write_file};
+use crate::device::protected;
 use bee_core::{
     Error, Result,
     identity::{network_id, node_id},
@@ -189,7 +190,11 @@ fn issue(
         return Err(std::io::Error::last_os_error().into());
     }
     let authority = bee_node::identity::load(&directory.join("authority.identity"))?;
-    let original_config = fs::read(directory.join("network.toml"))?;
+    let original_config = protected(
+        &directory.join("network.toml"),
+        NetworkConfig::MAX_BYTES,
+        "UNSAFE_NETWORK_PROFILE_FILE",
+    )?;
     let config = NetworkConfig::parse(&original_config)?;
     if config.network != network_id(&authority.public()) {
         return Err(Error::Invalid("NETWORK_AUTHORITY_MISMATCH"));
@@ -198,7 +203,11 @@ fn issue(
         .realm
         .ok_or(Error::Invalid("NETWORK_REALM_REQUIRED"))?;
     let mut state = State::new(config.network, authority.public(), config.epoch)?;
-    let original_snapshot = fs::read(directory.join("genesis.snap"))?;
+    let original_snapshot = protected(
+        &directory.join("genesis.snap"),
+        bee_core::management::MAX_SNAPSHOT,
+        "UNSAFE_GOVERNANCE_SNAPSHOT",
+    )?;
     state.install_snapshot(&original_snapshot)?;
     let node = node_id(&subject);
     if !refresh && state.configured_member(&node).is_some() {

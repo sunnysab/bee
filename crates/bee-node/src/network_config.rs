@@ -7,7 +7,6 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt, net::IpAddr, str::FromStr};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
-const MAX_CONFIG_BYTES: usize = 2 * 1024 * 1024;
 const BAD: Error = Error::Invalid("BAD_NETWORK_CONFIG");
 
 /// A network-wide declaration, normalized and indexed by governance identifier.
@@ -31,9 +30,12 @@ pub struct NetworkConfig {
 }
 
 impl NetworkConfig {
+    /// TOML 的标识符使用十六进制，还有字段名和注释，给 4 MiB 快照材料预留展开空间。
+    pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+
     /// Parse strict UTF-8 TOML. Diagnostics do not echo the document or its values.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_CONFIG_BYTES {
+        if bytes.len() > Self::MAX_BYTES {
             return Err(Error::Invalid("NETWORK_CONFIG_TOO_LARGE"));
         }
         let text =
@@ -1244,7 +1246,11 @@ fn render_document(
             ])
         }),
     )?;
-    Ok(doc.to_string())
+    let text = doc.to_string();
+    if text.len() > NetworkConfig::MAX_BYTES {
+        return Err(Error::Invalid("NETWORK_CONFIG_TOO_LARGE"));
+    }
+    Ok(text)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

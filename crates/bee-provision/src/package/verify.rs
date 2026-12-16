@@ -52,7 +52,7 @@ pub(super) fn verify_with_identity(
     }
     let config = NetworkConfig::parse(&protected(
         &package.join("network.toml"),
-        2 * 1024 * 1024,
+        NetworkConfig::MAX_BYTES,
         "UNSAFE_NETWORK_PROFILE_FILE",
     )?)?;
     let invite = ticket_file(&package.join("invite.tckt"))?;

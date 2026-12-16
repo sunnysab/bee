@@ -6,7 +6,7 @@ NetworkID 是 6 字节的短编号，配置与命令行使用 12 位小写十六
 
 ## 创网与创建设备身份
 
-用 `bee network create --name NAME [--cidr CIDR]... /absolute/admin/network` 创建新网络；输出目录必须不存在，父目录必须已存在。命令生成 `authority.identity`、`network.toml` 和签名的 `genesis.snap`，其中同一管理员身份同时作为 Authority 和治理根；妥善备份并保护该私钥。初始快照没有成员、票据或 ACL，也不生成设备配置。
+用 `bee network create --name NAME [--cidr CIDR]... /absolute/admin/network` 创建新网络；输出目录必须不存在，父目录必须已存在。命令生成 `authority.identity`、`network.toml` 和签名的 `genesis.snap`，其中同一管理员身份同时作为 Authority 和治理根；妥善备份并保护该私钥。初始快照没有成员、票据或 ACL，也不生成设备配置。网络声明 `network.toml` 最多 8 MiB，离线签发时它和 `genesis.snap` 均须为当前用户或 root 持有的 0600 普通文件。
 
 `network create`、`network profile`、`network member add` 和 `network member refresh` 默认显示文本。脚本读取时加 `--json`。
 
