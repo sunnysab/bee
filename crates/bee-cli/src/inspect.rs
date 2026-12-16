@@ -76,60 +76,62 @@ fn strings(value: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 一条查询的失败：本地连接失败，或 owner 明确拒绝并给出了原因。
-struct Failure {
-    error: Error,
-    /// owner 在 `command_error` 里给出的稳定原因；连接失败时没有。
-    reason: Option<String>,
+pub(crate) enum Failure {
+    Control(Error),
+    Rejected(Option<String>),
+    Render(Error),
+    Incomplete,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Render(error)
+    }
 }
 
 impl Failure {
-    /// 交付用的原因：优先 owner 自己说的，它没给才退回本地码。
-    fn into_reason(self) -> String {
-        match self.reason {
-            Some(reason) => reason,
-            None => self.error.to_string(),
+    pub(crate) fn exit_code(&self) -> u8 {
+        match self {
+            Self::Rejected(_) => 3,
+            Self::Control(Error::OutcomeUnknown { .. }) => 4,
+            Self::Incomplete => 5,
+            _ => 1,
+        }
+    }
+
+    pub(crate) fn message(&self, command: &str) -> String {
+        match self {
+            Self::Control(error @ Error::OutcomeUnknown { .. }) | Self::Render(error) => {
+                error.to_string()
+            }
+            Self::Control(_) => format!("{command}_CONTROL_FAILED"),
+            Self::Rejected(_) => format!("{command}_CONTROL_REJECTED"),
+            Self::Incomplete => "STATS_STATISTICS_UNAVAILABLE".into(),
+        }
+    }
+
+    fn statistics_reason(self) -> String {
+        match self {
+            Self::Rejected(Some(reason)) => reason,
+            _ => self.message("STATS"),
         }
     }
 }
 
-/// 发一条只读查询。连接失败与命令被拒分别映射到各命令自己的稳定错误码，不重放也不猜测。
-fn query(
-    socket: &Path,
-    op: &str,
-    failed: &'static str,
-    rejected: &'static str,
-) -> std::result::Result<Value, Failure> {
+fn query(socket: &Path, op: &str) -> std::result::Result<Value, Failure> {
     let command = json!({"op": op}).to_string();
-    let value = bee_node::control(socket, &command).map_err(|error| Failure {
-        // 提交后没拿到结果既不是连不上也不是被拒，原样上报，调用方才能给出"结果未知"。
-        error: match error {
-            Error::OutcomeUnknown { .. } => error,
-            _ => invalid(failed),
-        },
-        reason: None,
-    })?;
-    if value.get("event").and_then(Value::as_str) == Some("command_error") {
-        return Err(Failure {
-            error: invalid(rejected),
-            reason: value
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        });
+    let value = bee_node::control(socket, &command).map_err(Failure::Control)?;
+    if value["event"] == "command_error" {
+        return Err(Failure::Rejected(
+            value["reason"].as_str().map(str::to_owned),
+        ));
     }
     Ok(value)
 }
 
 /// 只用来把路径过期时间换算成相对秒；这次附带查询失败只是少了刻度，不影响主结果。
 fn statistics_monotonic(socket: &Path) -> Option<u64> {
-    let value = query(
-        socket,
-        "statistics",
-        "SHOW_CONTROL_FAILED",
-        "SHOW_CONTROL_REJECTED",
-    )
-    .ok()?;
+    let value = query(socket, "statistics").ok()?;
     value.get("snapshot")?.get("monotonic_ms")?.as_u64()
 }
 
@@ -984,17 +986,24 @@ fn show_dataplane(status: &Value, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-/// WireGuard 风格的分块文本：只写本次查询拿到的字段，缺失的整行省略。
-pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
+/// JSON 交付本地 status 响应。相对时间只供文本展示，不额外写入机器输出。
+pub(crate) fn show(
+    socket: &Path,
+    json: bool,
+    out: &mut impl Write,
+) -> std::result::Result<(), Failure> {
+    let status = query(socket, "status")?;
+    let view = StatusView::parse(&status, "SHOW_BAD_STATUS")?;
+    if json {
+        writeln!(out, "{status}").map_err(Error::from)?;
+    } else {
+        show_text(socket, &status, &view, out)?;
+    }
+    Ok(())
+}
+
+fn show_text(socket: &Path, status: &Value, view: &StatusView, out: &mut impl Write) -> Result<()> {
     const BAD: &str = "SHOW_BAD_STATUS";
-    let status = query(
-        socket,
-        "status",
-        "SHOW_CONTROL_FAILED",
-        "SHOW_CONTROL_REJECTED",
-    )
-    .map_err(|failure| failure.error)?;
-    let view = StatusView::parse(&status, BAD)?;
     // 相对过期时间只能用 daemon 自己的单调时钟；有路径时才多查一次。
     let monotonic = if view.paths.is_empty() {
         None
@@ -1005,7 +1014,7 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
     writeln!(out, "interface: bee")?;
     writeln!(out, "  control socket: {}", socket.display())?;
     writeln!(out, "  members: {}", view.members)?;
-    show_dataplane(&status, out)?;
+    show_dataplane(status, out)?;
     writeln!(
         out,
         "  routes: {} (direct {direct}, relay {})",
@@ -1076,7 +1085,7 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
     }
     writeln!(out, "  native capability: {}", view.capability())?;
     writeln!(out, "  transport policy: {}", view.policy_line())?;
-    show_connectivity(&status, out)?;
+    show_connectivity(status, out)?;
     if let Some(mappings) = status["peering"]["mappings"].as_array() {
         for mapping in mappings {
             let context = text(mapping, "context", BAD)?;
@@ -1305,22 +1314,15 @@ pub fn show(socket: &Path, out: &mut impl Write) -> Result<()> {
 }
 
 /// 稳定的纯 JSON（`json` 为真时一行）或同风格文本；两种形态的字段来源完全相同。
-pub fn stats(socket: &Path, json: bool, out: &mut impl Write) -> Result<()> {
+pub(crate) fn stats(
+    socket: &Path,
+    json: bool,
+    out: &mut impl Write,
+) -> std::result::Result<(), Failure> {
     const BAD: &str = "STATS_BAD_STATUS";
-    let status = query(
-        socket,
-        "status",
-        "STATS_CONTROL_FAILED",
-        "STATS_CONTROL_REJECTED",
-    )
-    .map_err(|failure| failure.error)?;
+    let status = query(socket, "status")?;
     let view = StatusView::parse(&status, BAD)?;
-    match query(
-        socket,
-        "statistics",
-        "STATS_CONTROL_FAILED",
-        "STATS_CONTROL_REJECTED",
-    ) {
+    match query(socket, "statistics") {
         Ok(statistics) => {
             let statistics = StatisticsView::parse(&statistics, BAD)?;
             emit(&view, socket, &Snapshot::Ready(&statistics), json, out, BAD)?;
@@ -1328,9 +1330,9 @@ pub fn stats(socket: &Path, json: bool, out: &mut impl Write) -> Result<()> {
         }
         Err(failure) => {
             // 快照缺失时仍然交付 status 部分；原因写进 JSON，返回码交给调用方决定。
-            let snapshot = Snapshot::Unavailable(failure.into_reason());
+            let snapshot = Snapshot::Unavailable(failure.statistics_reason());
             emit(&view, socket, &snapshot, json, out, BAD)?;
-            Err(invalid("STATS_STATISTICS_UNAVAILABLE"))
+            Err(Failure::Incomplete)
         }
     }
 }

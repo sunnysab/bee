@@ -196,9 +196,12 @@ Windows host 仅支持本网成员间的本机 L3 流量：IPv4 使用 RFC 1918 
 ```bash
 bee member status --socket "$SOCKET"
 bee member show --socket "$SOCKET"
+bee member show --socket "$SOCKET" --json
 bee member stats --socket "$SOCKET" --json
 bee member stop --socket "$SOCKET"
 ```
+
+`member show --json` 输出本地控制命令 `status` 返回的单行 JSON，包含调度路径、对端和路径指标。文本模式会按需另查单调时钟，以显示路径剩余寿命。管理 RPC 的节点身份和治理就绪状态请用 `member status --json` 查询。
 
 停止响应成功表示清理已完成。强制终止可能留下 socket，须确认实例已退出且路径属于该实例后再处理。管理 socket 的权限和请求语义见[管理 API](management-api.md)。
 

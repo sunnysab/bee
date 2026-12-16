@@ -10,6 +10,27 @@ use bee_core::Error;
 use bee_node::management_rpc::hex;
 use std::{io::IsTerminal, path::PathBuf, process::ExitCode};
 
+#[cfg(target_os = "linux")]
+#[derive(clap::Args)]
+pub(super) struct Inspection {
+    #[command(flatten)]
+    control: Endpoint,
+    /// 输出单行 JSON。show 返回本地 status，stats 返回 bee.stats.v1
+    #[arg(long)]
+    json: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn inspection_result(command: &str, result: Result<(), inspect::Failure>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{command}_FAILED: {}", error.message(command));
+            ExitCode::from(error.exit_code())
+        }
+    }
+}
+
 #[derive(clap::Subcommand)]
 pub(super) enum Command {
     /// 在前台运行成员，使用本地控制入口或终止信号停止
@@ -44,16 +65,10 @@ pub(super) enum Command {
     },
     /// 查看对端、路由和路径流量
     #[cfg(target_os = "linux")]
-    Show(Endpoint),
+    Show(Inspection),
     /// 查看进程启动以来的计数
     #[cfg(target_os = "linux")]
-    Stats {
-        #[command(flatten)]
-        control: Endpoint,
-        /// 输出 bee.stats.v1 JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Stats(Inspection),
     Bench(crate::bench_cli::Args),
     /// 查看本机连通性
     #[cfg(target_os = "linux")]
@@ -183,11 +198,13 @@ pub(super) fn run(command: Command) -> ExitCode {
         Command::Stop { control, json } => control
             .with_member(|socket| super::endpoint::control(&socket, r#"{"op":"stop"}"#, json)),
         #[cfg(target_os = "linux")]
-        Command::Show(control) => control.with_member(|socket| show_stats(&socket, false, false)),
+        Command::Show(Inspection { control, json }) => control.with_member(|socket| {
+            inspection_result("SHOW", inspect::show(&socket, json, &mut std::io::stdout().lock()))
+        }),
         #[cfg(target_os = "linux")]
-        Command::Stats { control, json } => {
-            control.with_member(|socket| show_stats(&socket, true, json))
-        }
+        Command::Stats(Inspection { control, json }) => control.with_member(|socket| {
+            inspection_result("STATS", inspect::stats(&socket, json, &mut std::io::stdout().lock()))
+        }),
         Command::Bench(args) => crate::bench_cli::run(args),
         #[cfg(target_os = "linux")]
         Command::Init {
@@ -256,29 +273,6 @@ pub(super) fn run(command: Command) -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::FAILURE,
             }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn show_stats(socket: &std::path::Path, stats: bool, json: bool) -> ExitCode {
-    let mut stdout = std::io::stdout().lock();
-    let result = if stats {
-        inspect::stats(socket, json, &mut stdout)
-    } else {
-        inspect::show(socket, &mut stdout)
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            let prefix = if stats { "STATS_FAILED" } else { "SHOW_FAILED" };
-            eprintln!("{prefix}: {error}");
-            ExitCode::from(match error {
-                Error::Invalid("SHOW_CONTROL_REJECTED" | "STATS_CONTROL_REJECTED") => 3,
-                Error::OutcomeUnknown { .. } => 4,
-                Error::Invalid("STATS_STATISTICS_UNAVAILABLE") => 5,
-                _ => 1,
-            })
         }
     }
 }
