@@ -3,7 +3,7 @@ use super::{BAD, INTERNAL, encode, member_value};
 use crate::{
     management_rpc::{
         ActionDto, AddressClaimKindName, CommitDto, DhtModeName, EXPORT_CHUNK_BYTES, EffectName,
-        FirewallRuleDto, Method, PoolKindName, hex,
+        FirewallRuleRecord, Method, PoolKindName, hex,
     },
 };
 use bee_core::{
@@ -72,7 +72,7 @@ pub(super) fn page(
             encode(CommitDto::try_from(commit.clone())?)
         }),
         Method::MembersList => page.encode(state.configured_members(), |member| {
-            Ok(member_value(member))
+            member_value(member)
         }),
         Method::AclRules => {
             let nodes = state.iter_rules().map(Rule::Node);
@@ -117,7 +117,10 @@ pub(super) fn page(
         }
         Method::ManagementFirewallRules => {
             page.encode(state.configured_all_firewall_rules(), |(rule, op)| {
-                Ok(json!({"rule": FirewallRuleDto::from(rule.clone()), "op": op.to_string()}))
+                encode(FirewallRuleRecord {
+                    rule: rule.clone(),
+                    op,
+                })
             })
         }
         Method::NetworkExport => {

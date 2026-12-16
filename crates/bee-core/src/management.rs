@@ -72,7 +72,7 @@ pub const DELEGATE_ADMIN: u16 = 64;
 pub const PERMISSIONS: u16 = 0x7f;
 
 /// RPC 与 TOML 共用领域类型的文本表示。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Identifier<T>(pub T);
 
 impl<T: fmt::Display> Serialize for Identifier<T> {

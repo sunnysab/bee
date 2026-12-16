@@ -2582,7 +2582,10 @@ impl Dispatcher {
                 let member = state
                     .member(&key(&params, "node")?, wall)
                     .ok_or(Error::Rpc(RpcFailure::NotFound))?;
-                Ok(json!({"head":head_ref(state),"member":member_value(member)}))
+                encode(MemberDetail {
+                    head: head_ref(state),
+                    member: MemberRecord::from(member),
+                })
             }
             Method::AclEvaluate => {
                 fields(&params, &["subject", "resource", "target_node"])?;
@@ -2981,11 +2984,13 @@ impl Dispatcher {
                         "source":"local"}));
                     for member in state.configured_members() {
                         if member.node != node.id() && state.member(&member.node, wall).is_some() {
-                            nodes.insert(member.node, json!({
-                                "node_id":hex(&member.node), "network":view["network"], "epoch":Value::Null,
+                            let node_id = member.node;
+                            let record = member_value(member)?;
+                            nodes.insert(node_id, json!({
+                                "node_id":hex(&node_id), "network":view["network"], "epoch":Value::Null,
                                 "head_seq":Value::Null, "head_id":Value::Null, "digest":Value::Null,
                                 "ready":Value::Null, "business_materialized":Value::Null,
-                                "source":"local_governance", "member":member_value(member)}));
+                                "source":"local_governance", "member":record}));
                         }
                     }
                     nodes.into_values().collect()
@@ -3793,8 +3798,8 @@ fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {
 /// `resource` 是 `node_resource(node)`，ACL 表单需要它。`principal` 恒为 `null`：成员声明
 /// 只存 NodeID，而 `NodeId = BLAKE3("mesh-node-id-v1\0" ‖ 公钥)` 是单向的，从 NodeID
 /// 推不出公钥，也就推不出 `principal_id(公钥)`。字段保留在响应里是为形状稳定，不是占位。
-fn member_value(m: MemberView) -> Value {
-    json!({"node":hex(&m.node),"resource":node_resource(&m.node).to_string(),"principal":Value::Null,"expires":m.expires.to_string(),"relay":m.relay,"data":m.data,"group":m.group,"op":m.op.to_string()})
+fn member_value(member: MemberView) -> Result<Value> {
+    encode(MemberRecord::from(member))
 }
 fn path_values(node: &Node, now: u64) -> BTreeMap<bee_core::PathId, (NodeId, Value)> {
     let metrics: BTreeMap<_, _> = node.path_metrics().into_iter().collect();

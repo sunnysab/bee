@@ -1,11 +1,16 @@
 //! Bee 应用接口。离线入网只安装本机材料，运行成员和连接本地管理入口是独立操作。
+pub use bee_core::firewall::{Direction, FirewallRule};
 pub use bee_core::management::{CapacityKind, CapacityTable, GovernanceError};
+pub use bee_core::management::{CommitId, Effect, OpId, ResourceId, RuleId};
+pub use bee_core::routing::CidrPrefix;
 pub use bee_core::{CapacityError, Error, NetworkId, NodeId, UncertainOperation};
 
 #[cfg(any(target_os = "linux", windows))]
 mod client;
 #[cfg(any(target_os = "linux", windows))]
-pub use bee_node::management_rpc::{Collection, Method};
+pub use bee_node::management_rpc::{
+    Collection, FirewallRuleRecord, GovernanceView, MemberDetail, MemberRecord, Method,
+};
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::status::{
     ConnectivitySummary, DirectProbeEventStatus, DhtAvailable, DhtStatus, DhtUnsupported,
@@ -21,7 +26,7 @@ pub use bee_node::status::{
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::autonomy::{PunchCandidateStatus, PunchStatus};
 #[cfg(any(target_os = "linux", windows))]
-pub use client::{Client, ClientError, Listing};
+pub use client::{Client, ClientError, Firewall, Listing, Members};
 
 #[cfg(any(target_os = "linux", windows))]
 pub mod member;

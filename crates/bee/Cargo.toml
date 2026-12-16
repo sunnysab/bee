@@ -14,6 +14,7 @@ connectivity-dht = ["connectivity", "bee-node/connectivity-dht", "bee-provision/
 bee-core = { path = "../bee-core" }
 bee-node = { path = "../bee-node" }
 bee-provision = { path = "../bee-provision" }
+serde = "1"
 serde_json = "1"
 thiserror = "2.0.21"
 

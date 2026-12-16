@@ -1,7 +1,7 @@
 //! 签名对象的结构化 JSON 适配；wire 编解码仍以 Core 为准。
 use bee_core::RpcFailure;
 use bee_core::{
-    Error, Result,
+    Error, NetworkId, NodeId, Result,
     firewall::{Direction, FirewallRule},
     management::*,
     network_config::{NetworkConfig, PacketProtocol, PacketSelector, serialize_selector},
@@ -17,6 +17,9 @@ use bee_core::{
 };
 use serde::{Deserialize, Serialize, de};
 use std::net::{IpAddr, SocketAddr};
+
+mod records;
+pub use records::{FirewallRuleRecord, GovernanceView, MemberDetail, MemberRecord};
 
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);
 
@@ -281,7 +284,7 @@ pub fn decode<const N: usize>(value: &str) -> Result<[u8; N]> {
     bee_core::encoding::decode(value).ok_or(BAD)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Hex<const N: usize>(pub [u8; N]);
 
 impl<const N: usize> From<[u8; N]> for Hex<N> {
@@ -324,7 +327,7 @@ impl From<Hex<32>> for PrincipalId {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Decimal(pub u64);
 impl From<u64> for Decimal {
     fn from(value: u64) -> Self {
@@ -359,7 +362,7 @@ impl<'de> Deserialize<'de> for Decimal {
 
 macro_rules! names {
     ($dto:ident, $core:ident { $($name:ident),+ }) => {
-        #[derive(Clone, Copy, Deserialize, Serialize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
         #[serde(rename_all = "snake_case")]
         pub enum $dto { $($name),+ }
         impl From<$core> for $dto {
@@ -380,7 +383,7 @@ names!(
 );
 
 /// A canonical prefix carried as its `address/length` text form.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct PrefixName(#[serde(serialize_with = "serialize_prefix")] CidrPrefix);
 impl From<CidrPrefix> for PrefixName {
@@ -418,7 +421,7 @@ impl<'de> Deserialize<'de> for PrefixName {
 }
 
 /// One scoped flow rule as the management API renders it.
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirewallRuleDto {
     pub context: Hex<32>,

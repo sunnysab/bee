@@ -1,7 +1,11 @@
 //! 每次请求只提交一次。连接断开或结果未知时，由调用方决定如何查询结果。
-use bee_core::{Error, UncertainOperation, identity::Identity};
-use bee_node::management_rpc::{Collection, Method, PAGE_LIMIT, hex};
-use bee_node::status::{NodeStatusResponse};
+use bee_core::{Error, NodeId, UncertainOperation, identity::Identity};
+use bee_node::management_rpc::{
+    Collection, FirewallRuleRecord, GovernanceView, MemberDetail, MemberRecord, Method,
+    PAGE_LIMIT, hex,
+};
+use bee_node::status::NodeStatusResponse;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -54,13 +58,13 @@ impl ClientError {
 }
 
 /// 同一治理视图内按服务端顺序合并的记录。未受管的本地查询可以没有治理视图。
-pub struct Listing {
-    pub items: Vec<Value>,
-    pub view: Value,
+pub struct Listing<T = Value, V = Value> {
+    pub items: Vec<T>,
+    pub view: V,
 }
 
-impl From<Listing> for Value {
-    fn from(list: Listing) -> Value {
+impl From<Listing<Value, Value>> for Value {
+    fn from(list: Listing<Value, Value>) -> Value {
         Value::Object(
             [
                 ("items".to_owned(), Value::Array(list.items)),
@@ -101,6 +105,16 @@ impl Client {
             .map_err(|_| ClientError::InvalidResponse)
     }
 
+    /// 成员查询接口。读取和写入成员均要求管理员身份。
+    pub fn members(&self) -> Members<'_> {
+        Members { client: self }
+    }
+
+    /// 跨网防火墙规则查询接口。调用要求管理员身份。
+    pub fn firewall(&self) -> Firewall<'_> {
+        Firewall { client: self }
+    }
+
     /// 调用不需要幂等键的管理方法。
     pub fn call(&self, method: Method, params: Value) -> Result<Value, ClientError> {
         self.exchange(method, params, None)
@@ -108,6 +122,10 @@ impl Client {
 
     /// 读取完整集合。视图变化时丢弃部分结果，由调用方决定是否重新查询。
     pub fn list(&self, collection: Collection) -> Result<Listing, ClientError> {
+        self.list_pages(collection)
+    }
+
+    fn list_pages(&self, collection: Collection) -> Result<Listing, ClientError> {
         let mut items = Vec::new();
         let mut view = None;
         let mut cursor = None;
@@ -162,6 +180,24 @@ impl Client {
                 _ => return Err(ClientError::InvalidResponse),
             }
         }
+    }
+
+    fn list_typed<T, V>(&self, collection: Collection) -> Result<Listing<T, V>, ClientError>
+    where
+        T: DeserializeOwned,
+        V: DeserializeOwned,
+    {
+        let listing = self.list_pages(collection)?;
+        let items = listing
+            .items
+            .into_iter()
+            .map(|item| {
+                serde_json::from_value(item).map_err(|_| ClientError::InvalidResponse)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let view =
+            serde_json::from_value(listing.view).map_err(|_| ClientError::InvalidResponse)?;
+        Ok(Listing { items, view })
     }
 
     /// 写入操作可指定幂等键。提交后结果无法确认时，错误保留方法名和实际使用的键。
@@ -265,5 +301,37 @@ impl Client {
             }
             _ => Err(ClientError::InvalidResponse),
         }
+    }
+}
+
+/// 成员查询。`members.get` 额外返回读取时的治理头。
+#[derive(Clone, Copy)]
+pub struct Members<'a> {
+    client: &'a Client,
+}
+
+impl Members<'_> {
+    pub fn list(&self) -> Result<Listing<MemberRecord, GovernanceView>, ClientError> {
+        self.client.list_typed(Collection::Members)
+    }
+
+    pub fn get(&self, node: &NodeId) -> Result<MemberDetail, ClientError> {
+        serde_json::from_value(
+            self.client
+                .call(Method::MembersGet, json!({"node": hex(node)}))?,
+        )
+        .map_err(|_| ClientError::InvalidResponse)
+    }
+}
+
+/// 跨网防火墙查询。
+#[derive(Clone, Copy)]
+pub struct Firewall<'a> {
+    client: &'a Client,
+}
+
+impl Firewall<'_> {
+    pub fn list(&self) -> Result<Listing<FirewallRuleRecord, GovernanceView>, ClientError> {
+        self.client.list_typed(Collection::FirewallRules)
     }
 }
