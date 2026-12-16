@@ -5,6 +5,11 @@ use std::net::{IpAddr, SocketAddr};
 pub type NeighborId = NodeId;
 pub type TransportPathId = u64;
 
+/// 一个成员最多配置的本地监听地址数。
+pub const MAX_BIND_ADDRESSES: usize = 8;
+/// 每个引导或邻居最多配置的候选端点数量。
+pub const MAX_NEIGHBOR_ENDPOINTS: usize = 4;
+
 /// Whether `ip` is an address a transport may name as a target.
 ///
 /// Unspecified, multicast, IPv4 limited broadcast and IPv6 multicast are refused; loopback,

@@ -202,8 +202,7 @@ pub use stun::StunObservation;
 #[cfg(target_os = "linux")]
 pub use stun::{MappingSample, MappingSummary};
 
-pub(crate) const MAX_BIND_ADDRESSES: usize = 8;
-pub(crate) const MAX_NEIGHBOR_ENDPOINTS: usize = 4;
+pub(crate) use bee_core::transport::{MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS};
 const RETRIES: [u64; 5] = [200, 400, 800, 1600, 3200];
 const HALF_OPEN_TTL_MS: u64 = 10_000;
 /// Longest scheduled interval between transport probes.
