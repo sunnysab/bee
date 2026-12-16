@@ -124,36 +124,27 @@ const NIL_NODE: NodeId = [0; 32];
 pub type PathId = [u8; 16];
 pub type NodeId = [u8; 32];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ControlError {
     /// Input ended before a fixed field, `ExtensionsLen` or a TLV value.
+    #[error("control payload truncated")]
     Truncated,
     /// Bytes remained after the declared payload.
+    #[error("control payload has trailing bytes")]
     TrailingBytes,
     /// Message code outside the v1 registry.
+    #[error("unknown control message code 0x{0:02x}")]
     UnknownCode(u8),
     /// Fixed field outside its allowed range or shape.
+    #[error("invalid control field: {0}")]
     Invalid(&'static str),
     /// Extension block violated the TLV rules.
+    #[error("invalid control extensions: {0}")]
     Extensions(&'static str),
     /// Encoded payload exceeds the TCP control frame budget.
+    #[error("control payload exceeds {} bytes", TCP_PAYLOAD_MAX)]
     TooLong,
 }
-
-impl std::fmt::Display for ControlError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Truncated => f.write_str("control payload truncated"),
-            Self::TrailingBytes => f.write_str("control payload has trailing bytes"),
-            Self::UnknownCode(code) => write!(f, "unknown control message code 0x{code:02x}"),
-            Self::Invalid(what) => write!(f, "invalid control field: {what}"),
-            Self::Extensions(what) => write!(f, "invalid control extensions: {what}"),
-            Self::TooLong => write!(f, "control payload exceeds {TCP_PAYLOAD_MAX} bytes"),
-        }
-    }
-}
-
-impl std::error::Error for ControlError {}
 
 /// One 27-byte `CandidateRecord`.
 #[derive(Clone, Debug, PartialEq, Eq)]
