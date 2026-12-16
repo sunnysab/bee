@@ -689,7 +689,7 @@ fn inspect_old(mut node: Node, facts: &Facts, clock: &Clock, publish: bool) -> P
     }
     assert!(state.member(&owner, clock.wall()?).is_some());
     assert_eq!(
-        state.acl(&owner, &facts.service, clock.wall()?),
+        state.acl(&owner, &facts.service.try_into().unwrap(), clock.wall()?),
         Access::Allow
     );
     assert_eq!(state.claims().len(), 1);
@@ -714,7 +714,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
         Action::GrantCapability(GrantCapability {
             subject: principal_id(&old_identity.public()),
             mask: PUBLISH_SERVICES,
-            scope: Scope::Resource(service),
+            scope: Scope::Resource(service.try_into().unwrap()),
             not_before: clock.wall()?,
             expires: u64::MAX,
         }),
@@ -725,7 +725,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
         Action::GrantCapability(GrantCapability {
             subject: principal_id(&old_identity.public()),
             mask: ALLOCATE_ADDRESSES,
-            scope: Scope::Resource(pool),
+            scope: Scope::Resource(pool.try_into().unwrap()),
             not_before: clock.wall()?,
             expires: u64::MAX,
         }),
@@ -735,7 +735,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
         Action::PutAclRule(PutAclRule {
             rule,
             subject: old_identity.id(),
-            resource: service,
+            resource: service.try_into().unwrap(),
             effect: Effect::Allow,
             valid_until: u64::MAX,
         }),
@@ -1006,26 +1006,33 @@ fn verify_new(
     assert_eq!(state.rules().len(), 1);
     let rule = state.rule(&facts.rule).ok_or_else(invalid)?;
     assert_eq!(rule.subject, facts.context.old_node);
-    assert_eq!(rule.resource, facts.service);
+    assert_eq!(rule.resource.as_bytes(), &facts.service);
     assert_eq!(rule.effect, Effect::Allow);
     assert_eq!(rule.valid_until, u64::MAX);
     assert_eq!(
-        state.acl(&facts.context.old_node, &facts.service, wall),
+        state.acl(
+            &facts.context.old_node,
+            &facts.service.try_into().unwrap(),
+            wall
+        ),
         Access::Allow
     );
-    assert_eq!(state.acl(&new_id, &facts.service, wall), Access::Absent);
+    assert_eq!(
+        state.acl(&new_id, &facts.service.try_into().unwrap(), wall),
+        Access::Absent
+    );
     let old_principal = principal_id(&facts.old_public);
     let new_principal = principal_id(&proof.request.new_public);
     for (op, mask, scope) in [
         (
             facts.publish_op,
             PUBLISH_SERVICES,
-            Scope::Resource(facts.service),
+            Scope::Resource(facts.service.try_into().unwrap()),
         ),
         (
             facts.allocate_op,
             ALLOCATE_ADDRESSES,
-            Scope::Resource(facts.pool),
+            Scope::Resource(facts.pool.try_into().unwrap()),
         ),
     ] {
         let grant = state.capability(&op, wall).ok_or_else(invalid)?;

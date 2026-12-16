@@ -706,7 +706,7 @@ fn member_rows_expose_the_acl_resource_and_no_principal() {
             }
             assert_eq!(
                 row["resource"],
-                json!(Hex(gov::node_resource(&node))),
+                json!(gov::node_resource(&node).to_string()),
                 "resource 必须是 node_resource(node)"
             );
             assert_eq!(row["principal"], json!(null), "无公钥，principal 不可派生");
@@ -1221,7 +1221,7 @@ fn request_lookup_rechecks_resource_scope_after_governance_revocation() {
         let grant = Action::GrantCapability(gov::GrantCapability {
             subject: gov::principal_id(&actor.public()),
             mask: gov::PUBLISH_SERVICES,
-            scope: gov::Scope::Resource(service),
+            scope: gov::Scope::Resource(service.try_into().unwrap()),
             not_before: WALL,
             expires: PERMANENT,
         });
@@ -1343,12 +1343,12 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
                 Action::GrantCapability(gov::GrantCapability {
                     subject: gov::principal_id(&identities[1].public()),
                     mask: gov::MANAGE_ACL,
-                    scope: gov::Scope::Resource(resource),
+                    scope: gov::Scope::Resource(resource.try_into().unwrap()),
                     not_before: WALL,
                     expires: PERMANENT,
                 }),
                 Action::SetGuestPolicy(gov::SetGuestPolicy {
-                    resource,
+                    resource: resource.try_into().unwrap(),
                     enabled: true,
                     max_lease_secs: 300,
                 }),
@@ -2187,7 +2187,7 @@ fn node_status_reports_management_capacity_without_authorization() {
             let action = gov::Action::PutAclRule(gov::PutAclRule {
                 rule: [9; 16],
                 subject: lab.nodes[1].id(),
-                resource: [3; 16],
+                resource: [3; 16].try_into().unwrap(),
                 effect: bee_core::management::Effect::Allow,
                 valid_until: gov::PERMANENT,
             });

@@ -95,7 +95,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
         }));
     }
     actions.push(Action::SetGuestPolicy(SetGuestPolicy {
-        resource: service,
+        resource: service.try_into().unwrap(),
         enabled: true,
         max_lease_secs: 3600,
     }));
@@ -150,7 +150,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
         actions.push(Action::PutAclRule(PutAclRule {
             rule,
             subject: *node,
-            resource: service,
+            resource: service.try_into().unwrap(),
             effect: Effect::Allow,
             valid_until: PERMANENT,
         }));

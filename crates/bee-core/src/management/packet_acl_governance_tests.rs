@@ -329,7 +329,7 @@ fn packet_rules_require_network_scope() {
         Action::GrantCapability(GrantCapability {
             subject: principal_id(&admin.public()),
             mask: MANAGE_ACL,
-            scope: Scope::Resource([8; 16]),
+            scope: Scope::Resource([8; 16].try_into().unwrap()),
             not_before: NOW,
             expires: PERMANENT,
         }),

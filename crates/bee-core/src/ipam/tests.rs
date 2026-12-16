@@ -18,7 +18,7 @@ const POOL6: PoolId = [0x22; 16];
 const POOL_GUEST: PoolId = [0x23; 16];
 const POOL_SMALL: PoolId = [0x24; 16];
 const POOL_GUEST6: PoolId = [0x25; 16];
-const GUEST_RESOURCE: management::ResourceId = [0x31; 16];
+const GUEST_RESOURCE: management::ResourceId = management::ResourceId::new([0x31; 16]).unwrap();
 const GUEST_GRANT: OpId = [0x32; 32];
 const STATIC_A: AddressClaimId = AddressClaimId::new([0x41; 32]).unwrap();
 const STATIC_B: AddressClaimId = AddressClaimId::new([0x42; 32]).unwrap();
@@ -457,7 +457,7 @@ fn member_allocation_discovery_filters_authority_realm_kind_and_time() {
         Action::GrantCapability(GrantCapability {
             subject: management::principal_id(&admin().public()),
             mask: ALLOCATE_ADDRESSES,
-            scope: Scope::Resource(POOL6),
+            scope: Scope::Resource(POOL6.try_into().unwrap()),
             not_before: NOW + 1,
             expires: NOW + 100,
         }),

@@ -2758,7 +2758,7 @@ impl Dispatcher {
                 let state = authorized(node)?;
                 let verdict = match state.acl(
                     &key(&params, "subject")?,
-                    &target.resource(&params, "resource")?,
+                    &target.resource(&params, "resource")?.try_into()?,
                     wall,
                 ) {
                     Access::Allow => "allow",
@@ -3331,7 +3331,7 @@ fn service_scope(
             if !recorded && expires <= wall {
                 return Err(BAD);
             }
-            Ok(Scope::Resource(definition.service))
+            Ok(Scope::Resource(definition.service.try_into()?))
         }
         "services.instance_put" => {
             let dto: ServiceInstancePut = typed(params.clone())?;
@@ -3340,7 +3340,7 @@ fn service_scope(
             if instance.target != node.id() {
                 return Err(BAD);
             }
-            Ok(Scope::Resource(instance.service))
+            Ok(Scope::Resource(instance.service.try_into()?))
         }
         "services.withdraw" => {
             let dto: ServiceWithdraw = typed(params.clone())?;
@@ -3644,7 +3644,7 @@ fn authorize(
         }
         "acl.evaluate" => permits(
             MANAGE_ACL,
-            Scope::Resource(target.resource(params, "resource")?),
+            Scope::Resource(target.resource(params, "resource")?.try_into()?),
         ),
         "acl.rules" => network(MANAGE_ACL),
         "ipam.pools" => network(MANAGE_IP_POOLS),
@@ -3734,20 +3734,20 @@ fn authorize(
         // 运行项本身不解宽任何权限，也不代表服务可连通。
         "proxy.status" => permits(
             PUBLISH_SERVICES,
-            Scope::Resource(target.resource(params, "service")?),
+            Scope::Resource(target.resource(params, "service")?.try_into()?),
         ),
         // 本机代理启停：管理员在精确服务资源上持有 `PUBLISH_SERVICES` 即可。启动的本机成员
         // 租约、治理 ACL、策略、监听地址和后端判定全留在既有 `service_proxy_plan` 路径，
         // 授权不提前检查对象是否存在。
         "proxy.start" | "proxy.stop" => permits(
             PUBLISH_SERVICES,
-            Scope::Resource(target.resource(params, "service")?),
+            Scope::Resource(target.resource(params, "service")?.try_into()?),
         ),
         "exposure.status" => {
             let running = running.ok_or(DENIED)?;
             let id = target.resource(params, "exposure")?;
             let service = exposure_service(&id, node, running, wall)?;
-            permits(PUBLISH_SERVICES, Scope::Resource(service))
+            permits(PUBLISH_SERVICES, Scope::Resource(service.try_into()?))
         }
         "services.list" | "services.definition_template" => network(PUBLISH_SERVICES),
         // 审计摘要窗口只读 admin socket 的本机日志：逐页按当前状态要求全网 DELEGATE_ADMIN。
@@ -3759,16 +3759,16 @@ fn authorize(
         // 访客授权声明查询只覆盖该精确资源：逐页仍按当前状态要求同一资源上的 `MANAGE_ACL`。
         "guest.grant_status" => permits(
             MANAGE_ACL,
-            Scope::Resource(target.resource(params, "resource")?),
+            Scope::Resource(target.resource(params, "resource")?.try_into()?),
         ),
         // 访客运行绑定查询同范围：只看该精确服务资源（kind 1）当前下发的绑定。
         "guest.status" => permits(
             MANAGE_ACL,
-            Scope::Resource(target.resource(params, "resource")?),
+            Scope::Resource(target.resource(params, "resource")?.try_into()?),
         ),
         "guest.resource" => permits(
             MANAGE_ACL,
-            Scope::Resource(guest_resource(params, state.network())?),
+            Scope::Resource(guest_resource(params, state.network())?.try_into()?),
         ),
         "guest.bundle" => {
             let p = guest_bundle(params.clone())?;
@@ -3778,11 +3778,10 @@ fn authorize(
                         Error::Invalid("GRANT_UNKNOWN" | "NOT_GUEST_GRANT") => DENIED,
                         other => other,
                     })?;
-            if !descriptor
-                .capabilities
-                .iter()
-                .all(|cap| permits(MANAGE_ACL, Scope::Resource(cap.resource)))
-            {
+            if !descriptor.capabilities.iter().all(|cap| {
+                bee_core::management::ResourceId::new(cap.resource)
+                    .is_some_and(|id| permits(MANAGE_ACL, Scope::Resource(id)))
+            }) {
                 return Err(DENIED);
             }
             if usize::from(p.index) >= descriptor.capabilities.len() {
@@ -3805,20 +3804,22 @@ fn authorize(
                 .capabilities
                 .get(usize::from(p.index))
                 .is_some_and(|cap| {
-                    cap.member == node.id() && permits(MANAGE_ACL, Scope::Resource(cap.resource))
+                    cap.member == node.id()
+                        && bee_core::management::ResourceId::new(cap.resource)
+                            .is_some_and(|id| permits(MANAGE_ACL, Scope::Resource(id)))
                 })
         }
         "services.candidates" => {
             let p: CandidateParams = typed(params.clone())?;
-            permits(PUBLISH_SERVICES, Scope::Resource(p.service.0))
+            permits(PUBLISH_SERVICES, Scope::Resource(p.service.0.try_into()?))
         }
         // 管理调用者对每个能力项的精确资源分别重新检查，不要求全网范围。
         "guest.grant" => {
             let (grant, _) = guest_grant(params, node, wall, recorded)?;
-            grant
-                .capabilities
-                .iter()
-                .all(|cap| permits(MANAGE_ACL, Scope::Resource(cap.resource)))
+            grant.capabilities.iter().all(|cap| {
+                bee_core::management::ResourceId::new(cap.resource)
+                    .is_some_and(|id| permits(MANAGE_ACL, Scope::Resource(id)))
+            })
         }
         // 访客撤销：已知 Grant 按现有能力项的精确资源，Guest 和本地未知目标要求全网范围。
         // 管理员与本机成员签名者都在当前状态上分别重验，已存在的同一撤销记录也不例外。
@@ -3835,7 +3836,7 @@ fn authorize(
         // 资源的 `PUBLISH_SERVICES`，与 ExposureID 无关。
         "exposure.lease" => {
             let (lease, _) = exposure_lease(params, node, wall, recorded)?;
-            let scope = Scope::Resource(lease.service);
+            let scope = Scope::Resource(lease.service.try_into()?);
             let signer = principal_id(&node.identity.public());
             permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
         }
@@ -3846,7 +3847,7 @@ fn authorize(
             let running = running.ok_or(DENIED)?;
             let service =
                 exposure_service(&target.resource(params, "exposure")?, node, running, wall)?;
-            let scope = Scope::Resource(service);
+            let scope = Scope::Resource(service.try_into()?);
             let signer = principal_id(&node.identity.public());
             permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
         }
@@ -3856,7 +3857,7 @@ fn authorize(
             let running = running.ok_or(DENIED)?;
             let service =
                 exposure_service(&target.resource(params, "exposure")?, node, running, wall)?;
-            permits(PUBLISH_SERVICES, Scope::Resource(service))
+            permits(PUBLISH_SERVICES, Scope::Resource(service.try_into()?))
         }
         "network.export" => [
             DELEGATE_ADMIN,
@@ -4043,10 +4044,10 @@ fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {
 /// 只存 NodeID，而 `NodeId = BLAKE3("mesh-node-id-v1\0" ‖ 公钥)` 是单向的，从 NodeID
 /// 推不出公钥，也就推不出 `principal_id(公钥)`。字段保留在响应里是为形状稳定，不是占位。
 fn member_value(m: MemberView) -> Value {
-    json!({"node":hex(&m.node),"resource":hex(&node_resource(&m.node)),"principal":Value::Null,"expires":m.expires.to_string(),"relay":m.relay,"data":m.data,"op":hex(&m.op)})
+    json!({"node":hex(&m.node),"resource":node_resource(&m.node).to_string(),"principal":Value::Null,"expires":m.expires.to_string(),"relay":m.relay,"data":m.data,"op":hex(&m.op)})
 }
 fn acl_values(state: &State) -> Result<Vec<Value>> {
-    let mut result: Vec<_> = state.rules().into_iter().map(|r| json!({"kind":"node","rule":hex(&r.rule),"subject":hex(&r.subject),"resource":hex(&r.resource),"effect":EffectName::from(r.effect),"valid_until":r.valid_until.to_string(),"op":hex(&r.op)})).collect();
+    let mut result: Vec<_> = state.rules().into_iter().map(|r| json!({"kind":"node","rule":hex(&r.rule),"subject":hex(&r.subject),"resource":r.resource.to_string(),"effect":EffectName::from(r.effect),"valid_until":r.valid_until.to_string(),"op":hex(&r.op)})).collect();
     for (rule, op) in state.configured_packet_acls() {
         let mut row = encode(ActionDto::from(Action::PutPacketAclRule(rule)))?;
         row.as_object_mut().expect("action object").remove("type");

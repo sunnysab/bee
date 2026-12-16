@@ -46,14 +46,15 @@ impl Node {
             .ok_or(Error::Invalid("SERVICE_NOT_ENABLED"))?;
         p.advance(wall, now)?;
         for service in p.registry.endpoint_restrictions(own, port) {
+            let resource = service.try_into()?;
             if self
                 .access_gate
                 .management_view
                 .as_ref()
                 .is_some_and(|view| {
                     !view.ready.load(std::sync::atomic::Ordering::Acquire)
-                        || !self.access_gate.acl_allows(view, peer, service, wall)
-                        || !self.access_gate.acl_allows(view, own, service, wall)
+                        || !self.access_gate.acl_allows(view, peer, resource, wall)
+                        || !self.access_gate.acl_allows(view, own, resource, wall)
                 })
             {
                 return Ok(false);
@@ -105,6 +106,7 @@ impl Node {
         now: u64,
     ) -> Result<(Plan, BTreeMap<IpAddr, NodeId>)> {
         self.check_member_lease(self.id(), now, true)?;
+        let resource = service.try_into()?;
         let key = Key {
             resource_kind: 1,
             resource: service,
@@ -161,7 +163,7 @@ impl Node {
                     !view.ready.load(std::sync::atomic::Ordering::Acquire)
                         || !self
                             .access_gate
-                            .acl_allows(view, candidate.target, service, wall)
+                            .acl_allows(view, candidate.target, resource, wall)
                 })
             {
                 continue;

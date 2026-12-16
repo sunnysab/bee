@@ -578,14 +578,14 @@ mod tests {
         apply(Action::GrantCapability(GrantCapability {
             subject: principal_id(&public),
             mask: MANAGE_ACL | PUBLISH_SERVICES,
-            scope: Scope::Resource(service),
+            scope: Scope::Resource(service.try_into().unwrap()),
             not_before: wall,
             expires: PERMANENT,
         }));
         apply(Action::PutAclRule(PutAclRule {
             rule: [1; 16],
             subject: target,
-            resource: service,
+            resource: service.try_into().unwrap(),
             effect: management::Effect::Allow,
             valid_until: PERMANENT,
         }));

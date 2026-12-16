@@ -49,7 +49,7 @@ fn service_management_state(
             Action::PutAclRule(PutAclRule {
                 rule,
                 subject: identity.id(),
-                resource,
+                resource: resource.try_into().unwrap(),
                 effect: Effect::Allow,
                 valid_until: PERMANENT,
             })
@@ -874,7 +874,7 @@ fn guest_policies(
 ) -> impl Iterator<Item = bee_core::management::Action> {
     resources.into_iter().map(|resource| {
         bee_core::management::Action::SetGuestPolicy(bee_core::management::SetGuestPolicy {
-            resource,
+            resource: resource.try_into().unwrap(),
             enabled: true,
             max_lease_secs: 3600,
         })

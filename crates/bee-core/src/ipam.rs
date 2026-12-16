@@ -663,7 +663,7 @@ impl GuestLease {
             network,
             node,
             principal,
-            resource,
+            resource.try_into()?,
             (expires, context.signed_grant_expiry()),
             proof,
         )
@@ -682,7 +682,6 @@ impl GuestLease {
         if network == [0; 6]
             || node == [0; 32]
             || principal == management::PrincipalId([0; 32])
-            || resource == [0; 16]
             || proof == [0; 32]
             || expires == 0
             || expires == u64::MAX
@@ -1160,7 +1159,7 @@ impl State {
                 let authority_proof = governance.capability_for(
                     principal,
                     ALLOCATE_ADDRESSES,
-                    Scope::Resource(pool.pool),
+                    Scope::Resource(pool.pool.try_into().ok()?),
                     wall,
                 )?;
                 Some(Allocation {
@@ -1275,14 +1274,14 @@ impl State {
                 if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
                     return Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"));
                 }
-                if !covers(grant.scope, Scope::Resource(allocation.pool)) {
+                if !covers(grant.scope, Scope::Resource(allocation.pool.try_into()?)) {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 let mut limit = grant.expires;
                 if let Some(expiry) = governance.permission_expiry(
                     author,
                     ALLOCATE_ADDRESSES,
-                    Scope::Resource(allocation.pool),
+                    Scope::Resource(allocation.pool.try_into()?),
                     wall,
                 ) {
                     limit = limit.min(expiry);
@@ -1308,7 +1307,7 @@ impl State {
                     .permission_expiry(
                         author,
                         ALLOCATE_ADDRESSES,
-                        Scope::Resource(allocation.pool),
+                        Scope::Resource(allocation.pool.try_into()?),
                         wall,
                     )
                     .ok_or(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))?
@@ -2113,7 +2112,7 @@ impl State {
                     .permission_expiry(
                         principal,
                         ALLOCATE_ADDRESSES,
-                        Scope::Resource(claim.pool),
+                        Scope::Resource(claim.pool.try_into()?),
                         wall,
                     )
                     .ok_or(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"))?
@@ -2128,14 +2127,14 @@ impl State {
                 if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
                     return Err(Error::Invalid("MANAGEMENT_MISSING_PERMISSION"));
                 }
-                if !covers(grant.scope, Scope::Resource(claim.pool)) {
+                if !covers(grant.scope, Scope::Resource(claim.pool.try_into()?)) {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 let mut limit = grant.expires;
                 if let Some(expiry) = governance.permission_expiry(
                     principal,
                     ALLOCATE_ADDRESSES,
-                    Scope::Resource(claim.pool),
+                    Scope::Resource(claim.pool.try_into()?),
                     wall,
                 ) {
                     limit = limit.min(expiry);

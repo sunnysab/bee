@@ -1129,18 +1129,18 @@ impl State {
             }
             Action::SetIpPool(pool) => {
                 require(mask, MANAGE_IP_POOLS)?;
-                if !covers(scope, Scope::Resource(pool.pool)) {
+                if !covers(scope, Scope::Resource(pool.pool.try_into()?)) {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
             }
             Action::ReserveAddress(claim) => {
                 require(mask, ALLOCATE_ADDRESSES)?;
                 if let Some(current) = self.claims.get(&claim.claim)
-                    && !covers(scope, Scope::Resource(current.claim.pool))
+                    && !covers(scope, Scope::Resource(current.claim.pool.try_into()?))
                 {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
-                if !covers(scope, Scope::Resource(claim.pool)) {
+                if !covers(scope, Scope::Resource(claim.pool.try_into()?)) {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 let pool = self
@@ -1170,7 +1170,7 @@ impl State {
                 }
                 require(mask, ALLOCATE_ADDRESSES)?;
                 // The scope comes from the committed claim, never from the caller's guess.
-                if !covers(scope, Scope::Resource(entry.claim.pool)) {
+                if !covers(scope, Scope::Resource(entry.claim.pool.try_into()?)) {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
             }

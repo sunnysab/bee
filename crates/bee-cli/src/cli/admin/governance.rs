@@ -11,7 +11,8 @@ use bee_core::{
 use bee_node::{
     journal::Journal,
     management_rpc::{
-        ActionDto, Decimal, Hex, OpDto, PrepareOp, ScopeDto, decode, hex, signing_input_base64,
+        ActionDto, Decimal, Hex, Identifier, OpDto, PrepareOp, ScopeDto, decode, hex,
+        signing_input_base64,
     },
     network_config::{Cidr, PacketAclSpec},
 };
@@ -212,7 +213,7 @@ fn capability_action(args: &mut Args<'_>, grant: bool) -> Result<Action> {
         let scope = match (network, resource) {
             (true, None) => ScopeDto::Network,
             (false, Some(resource)) => ScopeDto::Resource {
-                resource_id: Hex(decode(resource).map_err(|_| BAD)?),
+                resource_id: Identifier(resource.parse().map_err(|_| BAD)?),
             },
             _ => return Err(BAD.into()),
         };

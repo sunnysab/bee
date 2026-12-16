@@ -6,7 +6,7 @@ const REALM: RealmId = [2; 16];
 const NODE: bee_core::NodeId = [3; 32];
 const POOL: PoolId = [4; 16];
 const CLAIM: AddressClaimId = AddressClaimId::new([5; 32]).unwrap();
-const RESOURCE: ResourceId = [6; 16];
+const RESOURCE: ResourceId = ResourceId::new([6; 16]).unwrap();
 const POLICY_ONLY: bee_core::NodeId = [7; 32];
 const EPOCH: u64 = u64::MAX;
 
@@ -46,7 +46,7 @@ fn full_toml() -> String {
         hex(&POOL),
         hex(&NODE),
         u64::MAX,
-        hex(&RESOURCE),
+        RESOURCE.to_string(),
         hex(&POLICY_ONLY),
         packet([9; 16], 20),
         packet([8; 16], 10)
@@ -356,7 +356,7 @@ fn malformed_semantic_values_are_rejected() {
         "{valid}\n[[acl]]\nrule = '{}'\nsubject = '{}'\nresource = '{}'\neffect = 'deny'\nvalid_until = 30\n",
         hex(&rule),
         hex(&NODE),
-        hex(&RESOURCE)
+        RESOURCE.to_string()
     );
     assert!(matches!(
         NetworkConfig::parse(explicit.as_bytes()),

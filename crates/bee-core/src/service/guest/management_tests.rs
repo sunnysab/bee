@@ -141,7 +141,7 @@ impl Governance {
     }
     fn guest(&mut self, resource: [u8; 16], enabled: bool, max_lease_secs: u32) {
         self.seal(Action::SetGuestPolicy(SetGuestPolicy {
-            resource,
+            resource: resource.try_into().unwrap(),
             enabled,
             max_lease_secs,
         }));
@@ -150,7 +150,7 @@ impl Governance {
         self.seal(Action::PutAclRule(PutAclRule {
             rule: [0x91; 16],
             subject,
-            resource,
+            resource: resource.try_into().unwrap(),
             effect,
             valid_until: PERMANENT,
         }));
@@ -192,7 +192,11 @@ fn authorize(
     let issuer = principal_id(&lab.record.origin);
     for cap in &lab.grant.capabilities {
         governance.member(cap.member);
-        governance.allow(issuer, Scope::Resource(cap.resource), cap_expires);
+        governance.allow(
+            issuer,
+            Scope::Resource(cap.resource.try_into().unwrap()),
+            cap_expires,
+        );
         governance.guest(cap.resource, true, max_lease_secs);
     }
     let ceiling = Ceiling::bind(&governance.state);
@@ -261,7 +265,11 @@ fn a_resource_scope_cannot_cover_another_service() {
     let first = lab.grant.capabilities[0];
     let issuer = principal_id(&lab.record.origin);
     governance.member(first.member);
-    governance.allow(issuer, Scope::Resource(first.resource), PERMANENT);
+    governance.allow(
+        issuer,
+        Scope::Resource(first.resource.try_into().unwrap()),
+        PERMANENT,
+    );
     governance.guest(first.resource, true, LONG_LEASE);
     let ceiling = Ceiling::bind(&governance.state);
     ceiling.apply(&mut lab.state);
@@ -371,7 +379,11 @@ fn a_revoked_delegation_or_explicit_guest_deny_withdraws_the_capability() {
     let mut grants = Vec::new();
     for cap in &lab.grant.capabilities {
         governance.member(cap.member);
-        grants.push(governance.allow(issuer, Scope::Resource(cap.resource), PERMANENT));
+        grants.push(governance.allow(
+            issuer,
+            Scope::Resource(cap.resource.try_into().unwrap()),
+            PERMANENT,
+        ));
         governance.guest(cap.resource, true, LONG_LEASE);
     }
     let mut ceiling = Ceiling::bind(&governance.state);
@@ -409,7 +421,7 @@ fn an_address_lease_reserves_only_verified_capability_facts() {
         .unwrap();
     assert_eq!(lease.node(), node_id(&lab.grant.guest_public));
     assert_eq!(lease.allocator(), allocator);
-    assert_eq!(lease.resource(), cap.resource);
+    assert_eq!(lease.resource().as_bytes(), &cap.resource);
     assert_eq!(lease.proof(), ipam::guest_proof(NET, lab.id, 0).unwrap());
     assert!(lease.expires() <= lab.record.claims.expires);
     assert!(lease.expires() <= host_expires);
@@ -491,7 +503,11 @@ fn guest_lease_expiry_and_delegation_expiry_never_exceed_their_bounds() {
     let issuer = principal_id(&lab.record.origin);
     for cap in &lab.grant.capabilities {
         governance.member(cap.member);
-        governance.allow(issuer, Scope::Resource(cap.resource), PERMANENT);
+        governance.allow(
+            issuer,
+            Scope::Resource(cap.resource.try_into().unwrap()),
+            PERMANENT,
+        );
         governance.guest(cap.resource, false, 0);
     }
     Ceiling::bind(&governance.state).apply(&mut lab.state);

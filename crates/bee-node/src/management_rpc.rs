@@ -78,32 +78,44 @@ impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
             .map_err(de::Error::custom)
     }
 }
-/// RPC 与 TOML 共享同一种地址声明标识符表示。
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct AddressClaimIdDto(pub AddressClaimId);
+/// RPC 与 TOML 共用领域类型的文本表示。
+#[derive(Clone, Copy)]
+pub struct Identifier<T>(pub T);
 
-impl TryFrom<String> for AddressClaimIdDto {
-    type Error = Error;
-    fn try_from(text: String) -> Result<Self> {
-        text.parse().map(Self)
+impl<T: fmt::Display> Serialize for Identifier<T> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
     }
 }
-impl From<AddressClaimIdDto> for String {
-    fn from(id: AddressClaimIdDto) -> Self {
-        id.0.to_string()
+
+impl<'de, T: std::str::FromStr<Err = Error>> Deserialize<'de> for Identifier<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map(Self)
+            .map_err(de::Error::custom)
     }
 }
-impl From<AddressClaimId> for AddressClaimIdDto {
-    fn from(id: AddressClaimId) -> Self {
+
+impl<T> From<T> for Identifier<T> {
+    fn from(id: T) -> Self {
         Self(id)
     }
 }
-impl From<AddressClaimIdDto> for AddressClaimId {
-    fn from(id: AddressClaimIdDto) -> Self {
-        id.0
-    }
+
+macro_rules! identifier_conversions {
+    ($($id:ty),+) => {$(
+        impl From<Identifier<$id>> for $id {
+            fn from(id: Identifier<$id>) -> Self { id.0 }
+        }
+    )+};
 }
+identifier_conversions!(AddressClaimId, ResourceId);
 
 impl From<PrincipalId> for Hex<32> {
     fn from(value: PrincipalId) -> Self {
@@ -318,14 +330,14 @@ names!(
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ScopeDto {
     Network,
-    Resource { resource_id: Hex<16> },
+    Resource { resource_id: Identifier<ResourceId> },
 }
 impl From<Scope> for ScopeDto {
     fn from(value: Scope) -> Self {
         match value {
             Scope::Network => Self::Network,
             Scope::Resource(id) => Self::Resource {
-                resource_id: Hex(id),
+                resource_id: Identifier(id),
             },
         }
     }
@@ -335,7 +347,7 @@ impl From<ScopeDto> for Scope {
         match value {
             ScopeDto::Network => Self::Network,
             ScopeDto::Resource {
-                resource_id: Hex(id),
+                resource_id: Identifier(id),
             } => Self::Resource(id),
         }
     }
@@ -380,12 +392,12 @@ actions! {
     RevokeCapability => RevokeCapability { grant: Hex<32> },
     AddMember => AddMember { node: Hex<32>, expires: Decimal, relay: bool, data: bool },
     RemoveMember => RemoveMember { node: Hex<32> },
-    PutAclRule => PutAclRule { rule: Hex<16>, subject: Hex<32>, resource: Hex<16>, effect: EffectName, valid_until: Decimal },
+    PutAclRule => PutAclRule { rule: Hex<16>, subject: Hex<32>, resource: Identifier<ResourceId>, effect: EffectName, valid_until: Decimal },
     RemoveAclRule => RemoveAclRule { rule: Hex<16>, expected: Hex<32> },
     SetIpPool => SetIpPool { pool: Hex<16>, realm: Hex<16>, address: IpAddr, prefix_len: u8, kind: PoolKindName, lease_secs: u32 },
-    ReserveAddress => ReserveAddress { claim: AddressClaimIdDto, realm: Hex<16>, pool: Hex<16>, node: Hex<32>, address: IpAddr, kind: AddressClaimKindName, generation: Decimal, valid_until: Decimal },
-    ReleaseAddress => ReleaseAddress { claim: AddressClaimIdDto },
-    SetGuestPolicy => SetGuestPolicy { resource: Hex<16>, enabled: bool, max_lease_secs: u32 },
+    ReserveAddress => ReserveAddress { claim: Identifier<AddressClaimId>, realm: Hex<16>, pool: Hex<16>, node: Hex<32>, address: IpAddr, kind: AddressClaimKindName, generation: Decimal, valid_until: Decimal },
+    ReleaseAddress => ReleaseAddress { claim: Identifier<AddressClaimId> },
+    SetGuestPolicy => SetGuestPolicy { resource: Identifier<ResourceId>, enabled: bool, max_lease_secs: u32 },
     SetConnectivityPolicy => SetConnectivityPolicy { node: Hex<32>, mapping_allow: bool, dht_allow: DhtModeName },
     PutPacketAclRule => PacketFilterRule { rule: Hex<16>, priority: u16, src: Selector, dst: Selector, proto: PacketProtocol,
         src_port_start: u16, src_port_end: u16, dst_port_start: u16, dst_port_end: u16, effect: EffectName, valid_until: Decimal },
@@ -585,7 +597,7 @@ impl PolicyPut {
         let scope = if expected == 4 {
             Scope::Network
         } else {
-            Scope::Resource(event.key.resource)
+            Scope::Resource(event.key.resource.try_into()?)
         };
         Ok((event, expires, scope))
     }

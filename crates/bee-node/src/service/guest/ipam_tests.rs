@@ -160,7 +160,7 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
             &root,
             &mut sequence,
             Action::SetGuestPolicy(SetGuestPolicy {
-                resource: cap.resource,
+                resource: cap.resource.try_into().unwrap(),
                 enabled: true,
                 max_lease_secs: 86_400,
             }),

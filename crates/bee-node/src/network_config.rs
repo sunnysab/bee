@@ -349,7 +349,7 @@ struct RawAcl {
     id: Option<String>,
     subject: Hex<32>,
     target_node: Option<Hex<32>>,
-    resource: Option<Hex<16>>,
+    resource: Option<crate::management_rpc::Identifier<ResourceId>>,
     #[serde(with = "EffectName")]
     effect: Effect,
     valid_until: Term,
@@ -401,7 +401,7 @@ struct RawPool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawReservation {
-    claim: crate::management_rpc::AddressClaimIdDto,
+    claim: crate::management_rpc::Identifier<AddressClaimId>,
     realm: Hex<16>,
     pool: Hex<16>,
     node: Hex<32>,
@@ -415,7 +415,7 @@ struct RawReservation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawGuest {
-    resource: Hex<16>,
+    resource: crate::management_rpc::Identifier<ResourceId>,
     enabled: bool,
     max_lease_secs: u32,
 }
@@ -1143,7 +1143,7 @@ fn render_document(
             row([
                 ("rule", value(hex(&r.rule))),
                 ("subject", value(hex(&r.subject))),
-                ("resource", value(hex(&r.resource))),
+                ("resource", value(r.resource.to_string())),
                 ("effect", value(effect_name(r.effect))),
                 ("valid_until", term(r.valid_until)),
             ])
@@ -1215,7 +1215,7 @@ fn render_document(
         "按资源配置访客租约；省略既有策略会恢复为禁用。",
         c.guest_policies.values().map(|p| {
             row([
-                ("resource", value(hex(&p.resource))),
+                ("resource", value(p.resource.to_string())),
                 ("enabled", value(p.enabled)),
                 ("max_lease_secs", value(i64::from(p.max_lease_secs))),
             ])

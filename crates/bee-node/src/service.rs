@@ -581,31 +581,33 @@ impl Plane {
     fn scoped(&self, state: &management::State, r: &Record, wall: u64) -> bool {
         let principal = principal_id(&r.origin);
         let permitted = |mask: u16, scope: Scope| state.permits(principal, mask, scope, wall);
+        let permits_resource = |mask, bytes| {
+            management::ResourceId::new(bytes)
+                .is_some_and(|id| permitted(mask, Scope::Resource(id)))
+        };
         match r.claims.kind {
             Kind::Policy => Event::decode_body(&r.body).is_ok_and(|event| {
                 event.effect == policy::Effect::Allow
-                    && permitted(
-                        MANAGE_ACL,
-                        if event.key.resource_kind == 4 {
-                            Scope::Network
-                        } else {
-                            Scope::Resource(event.key.resource)
-                        },
-                    )
+                    && if event.key.resource_kind == 4 {
+                        permitted(MANAGE_ACL, Scope::Network)
+                    } else {
+                        permits_resource(MANAGE_ACL, event.key.resource)
+                    }
             }),
-            Kind::ServiceDefinition => Definition::decode_body(&r.body).is_ok_and(|definition| {
-                permitted(PUBLISH_SERVICES, Scope::Resource(definition.service))
-            }),
-            Kind::ServiceInstance => Instance::decode_body(&r.body).is_ok_and(|instance| {
-                permitted(PUBLISH_SERVICES, Scope::Resource(instance.service))
-            }),
+            Kind::ServiceDefinition => Definition::decode_body(&r.body)
+                .is_ok_and(|definition| permits_resource(PUBLISH_SERVICES, definition.service)),
+            Kind::ServiceInstance => Instance::decode_body(&r.body)
+                .is_ok_and(|instance| permits_resource(PUBLISH_SERVICES, instance.service)),
             Kind::ExposureLease => Lease::decode_body(&r.body)
-                .is_ok_and(|lease| permitted(PUBLISH_SERVICES, Scope::Resource(lease.service))),
+                .is_ok_and(|lease| permits_resource(PUBLISH_SERVICES, lease.service)),
             Kind::GuestGrant => Grant::decode_body(&r.body, r.claims.network).is_ok_and(|grant| {
                 grant.capabilities.iter().all(|cap| {
-                    permitted(MANAGE_ACL, Scope::Resource(cap.resource))
+                    let Some(resource) = management::ResourceId::new(cap.resource) else {
+                        return false;
+                    };
+                    permitted(MANAGE_ACL, Scope::Resource(resource))
                         && state
-                            .guest_policy(&cap.resource)
+                            .guest_policy(&resource)
                             .is_some_and(|policy| policy.enabled)
                 })
             }),
@@ -616,7 +618,7 @@ impl Plane {
                 } else {
                     resources
                         .iter()
-                        .all(|(resource, mask)| permitted(*mask, Scope::Resource(*resource)))
+                        .all(|(resource, mask)| permits_resource(*mask, *resource))
                 }
             }),
             // A Guest consent is the Guest's own limited agreement to an existing Grant;

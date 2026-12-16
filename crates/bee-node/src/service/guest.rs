@@ -90,12 +90,13 @@ impl Plane {
         let principal = principal_id(&identity.public());
         let mut ceiling = expires;
         for cap in &grant.capabilities {
-            let scope = Scope::Resource(cap.resource);
+            let resource = cap.resource.try_into()?;
+            let scope = Scope::Resource(resource);
             let issuer = state
                 .permission_expiry(principal, MANAGE_ACL, scope, wall)
                 .ok_or(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))?;
             let policy = state
-                .guest_policy(&cap.resource)
+                .guest_policy(&resource)
                 .filter(|policy| policy.enabled)
                 .ok_or(Error::Invalid("MANAGEMENT_SERVICE_UNAUTHORIZED"))?;
             ceiling = ceiling
@@ -327,10 +328,10 @@ impl Node {
         if resources.is_empty() {
             return Ok(vec![(MANAGE_ACL, Scope::Network)]);
         }
-        Ok(resources
+        resources
             .into_iter()
-            .map(|(resource, mask)| (mask, Scope::Resource(resource)))
-            .collect())
+            .map(|(resource, mask)| Ok((mask, Scope::Resource(resource.try_into()?))))
+            .collect()
     }
     /// Public capability metadata check; transport PoP, actual tuple and local mapping still required.
     pub fn guest_capability(

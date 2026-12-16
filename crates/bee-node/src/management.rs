@@ -1083,7 +1083,7 @@ impl Plane {
                     || !self.state.permits(
                         lease.allocator(),
                         bee_core::management::ALLOCATE_ADDRESSES,
-                        bee_core::management::Scope::Resource(pool.pool),
+                        bee_core::management::Scope::Resource(pool.pool.try_into()?),
                         wall,
                     )
                 {
@@ -1561,7 +1561,7 @@ impl Node {
                 && plane.state.permits(
                     signer,
                     bee_core::management::ALLOCATE_ADDRESSES,
-                    bee_core::management::Scope::Resource(pool.pool),
+                    bee_core::management::Scope::Resource(pool.pool.try_into()?),
                     wall,
                 )
             {
@@ -1885,7 +1885,8 @@ impl Node {
                         .state
                         .member(&subject, wall)
                         .is_some_and(|member| member.data)
-                    && self.access_gate.acl_allows(view, subject, resource, wall)
+                    && bee_core::management::ResourceId::new(resource)
+                        .is_some_and(|id| self.access_gate.acl_allows(view, subject, id, wall))
             })
     }
     pub fn managed_business_ready(&self) -> bool {

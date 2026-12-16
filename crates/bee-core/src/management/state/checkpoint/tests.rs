@@ -31,7 +31,7 @@ fn fresh() -> State {
 }
 fn policy(value: u32) -> Action {
     Action::SetGuestPolicy(SetGuestPolicy {
-        resource: [4; 16],
+        resource: [4; 16].try_into().unwrap(),
         enabled: true,
         max_lease_secs: value,
     })
@@ -278,7 +278,7 @@ fn rule(id: u8) -> Action {
     Action::PutAclRule(PutAclRule {
         rule: [id; 16],
         subject: [7; 32],
-        resource: [8; 16],
+        resource: [8; 16].try_into().unwrap(),
         effect: Effect::Allow,
         valid_until: PERMANENT,
     })
@@ -551,7 +551,7 @@ fn restored_images_rebuild_the_commit_byte_counter() {
 #[test]
 fn decode_ceiling_is_above_anything_the_size_gate_admits() {
     let smallest = commit_len(Action::SetGuestPolicy(SetGuestPolicy {
-        resource: [4; 16],
+        resource: [4; 16].try_into().unwrap(),
         enabled: true,
         max_lease_secs: 60,
     }));

@@ -459,7 +459,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     let publish_grant = GrantCapability {
         subject: old_principal,
         mask: PUBLISH_SERVICES,
-        scope: Scope::Resource(service),
+        scope: Scope::Resource(service.try_into().unwrap()),
         not_before: WALL,
         expires: u64::MAX,
     };
@@ -467,7 +467,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     let allocate_grant = GrantCapability {
         subject: old_principal,
         mask: ALLOCATE_ADDRESSES,
-        scope: Scope::Resource(pool),
+        scope: Scope::Resource(pool.try_into().unwrap()),
         not_before: WALL,
         expires: u64::MAX,
     };
@@ -475,7 +475,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     f.commit(Action::PutAclRule(PutAclRule {
         rule,
         subject: old_id,
-        resource: service,
+        resource: service.try_into().unwrap(),
         effect: Effect::Allow,
         valid_until: u64::MAX,
     }));
@@ -553,7 +553,10 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     assert_eq!(candidates[0].target, old_id);
     assert_eq!(candidates[0].port, 8080);
     assert!(old_state.member(&old_id, WALL).is_some());
-    assert_eq!(old_state.acl(&old_id, &service, WALL), Access::Allow);
+    assert_eq!(
+        old_state.acl(&old_id, &service.try_into().unwrap(), WALL),
+        Access::Allow
+    );
     assert_eq!(old_state.claims().len(), 1);
     assert_eq!(old_state.claims()[0].node, old_id);
     drop(old_identity);
@@ -664,8 +667,14 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     assert!(state.member(&new_id, WALL).is_some());
     assert_eq!(state.rules(), current.rules());
     assert_eq!(state.rule(&rule).unwrap().subject, old_id);
-    assert_eq!(state.acl(&old_id, &service, WALL), Access::Allow);
-    assert_eq!(state.acl(&new_id, &service, WALL), Access::Absent);
+    assert_eq!(
+        state.acl(&old_id, &service.try_into().unwrap(), WALL),
+        Access::Allow
+    );
+    assert_eq!(
+        state.acl(&new_id, &service.try_into().unwrap(), WALL),
+        Access::Absent
+    );
     for (op, grant) in [(publish_op, publish_grant), (allocate_op, allocate_grant)] {
         assert_eq!(state.capability(&op, WALL), Some(&grant));
         assert!(state.permits(old_principal, grant.mask, grant.scope, WALL));

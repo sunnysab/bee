@@ -108,14 +108,14 @@ fn scoped_regression_fixture() -> (State, OpId) {
         Action::PutAclRule(PutAclRule {
             rule: [20; 16],
             subject: [3; 32],
-            resource: a,
+            resource: a.try_into().unwrap(),
             effect: Effect::Allow,
             valid_until: PERMANENT,
         }),
         Action::PutAclRule(PutAclRule {
             rule: [21; 16],
             subject: [3; 32],
-            resource: a,
+            resource: a.try_into().unwrap(),
             effect: Effect::Deny,
             valid_until: PERMANENT,
         }),
@@ -132,11 +132,11 @@ fn scoped_regression_fixture() -> (State, OpId) {
         grant_to(
             &admin(),
             MANAGE_ACL | ALLOCATE_ADDRESSES,
-            Scope::Resource(b),
+            Scope::Resource(b.try_into().unwrap()),
             PERMANENT,
         ),
         Action::SetGuestPolicy(SetGuestPolicy {
-            resource: a,
+            resource: a.try_into().unwrap(),
             enabled: true,
             max_lease_secs: 60,
         }),
@@ -164,7 +164,7 @@ fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_rule_id() {
     let action = Action::PutAclRule(PutAclRule {
         rule: [21; 16],
         subject: [3; 32],
-        resource: [11; 16],
+        resource: [11; 16].try_into().unwrap(),
         effect: Effect::Allow,
         valid_until: PERMANENT,
     });
@@ -180,7 +180,10 @@ fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_rule_id() {
         Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
     ));
     assert_eq!(state.head(), head);
-    assert_eq!(state.acl(&[3; 32], &[10; 16], NOW), Access::Deny);
+    assert_eq!(
+        state.acl(&[3; 32], &[10; 16].try_into().unwrap(), NOW),
+        Access::Deny
+    );
     assert!(!state.is_unavailable());
 }
 
@@ -278,7 +281,10 @@ fn regression_unavailable_state_has_no_positive_authorization_views() {
     assert!(state.accept(fork).is_err());
     assert!(state.is_unavailable());
     assert!(state.member(&[3; 32], NOW).is_none());
-    assert_eq!(state.acl(&[3; 32], &[10; 16], NOW), Access::Deny);
+    assert_eq!(
+        state.acl(&[3; 32], &[10; 16].try_into().unwrap(), NOW),
+        Access::Deny
+    );
     assert!(state.capability(&proof, NOW).is_none());
     assert!(state.rule(&[20; 16]).is_none());
     assert!(state.pool(&[10; 16]).is_none());
@@ -440,14 +446,19 @@ fn revoked_capabilities_survive_history_restore_and_reject_older_snapshots() {
 fn codec_round_trips_every_action_and_freezes_the_layout() {
     let author = admin();
     let actions = vec![
-        grant_to(&other(), MANAGE_ACL, Scope::Resource([0x31; 16]), PERMANENT),
+        grant_to(
+            &other(),
+            MANAGE_ACL,
+            Scope::Resource([0x31; 16].try_into().unwrap()),
+            PERMANENT,
+        ),
         Action::RevokeCapability(RevokeCapability { grant: [0x41; 32] }),
         add_member([0x21; 32], PERMANENT),
         Action::RemoveMember(RemoveMember { node: [0x21; 32] }),
         Action::PutAclRule(PutAclRule {
             rule: [0x51; 16],
             subject: [0x22; 32],
-            resource: [0x52; 16],
+            resource: [0x52; 16].try_into().unwrap(),
             effect: Effect::Deny,
             valid_until: PERMANENT,
         }),
@@ -477,7 +488,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
             claim: crate::management::AddressClaimId::new([0x81; 32]).unwrap(),
         }),
         Action::SetGuestPolicy(SetGuestPolicy {
-            resource: [0x52; 16],
+            resource: [0x52; 16].try_into().unwrap(),
             enabled: true,
             max_lease_secs: 60,
         }),
@@ -722,7 +733,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     );
     assert!(matches!(
         Action::SetGuestPolicy(SetGuestPolicy {
-            resource: [1; 16],
+            resource: [1; 16].try_into().unwrap(),
             enabled: true,
             max_lease_secs: 0,
         })
@@ -731,7 +742,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     ));
     assert!(
         Action::SetGuestPolicy(SetGuestPolicy {
-            resource: [1; 16],
+            resource: [1; 16].try_into().unwrap(),
             enabled: false,
             max_lease_secs: 60,
         })
@@ -908,7 +919,7 @@ fn grants_cannot_widen_mask_scope_or_term() {
     let mut state = fresh();
     let a = admin();
     let b = other();
-    let mine = [0x51; 16];
+    let mine = [0x51; 16].try_into().unwrap();
     let grant = seal(
         &mut state,
         &root(),
@@ -1363,7 +1374,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
     let mut state = fresh();
     let a = admin();
     let subject = [0x41; 32];
-    let resource = [0x51; 16];
+    let resource = [0x51; 16].try_into().unwrap();
     let grant = seal(
         &mut state,
         &root(),
@@ -1482,8 +1493,8 @@ fn resource_scoped_permission_cannot_touch_another_resource() {
     let mut state = fresh();
     let a = admin();
     let subject = [0x41; 32];
-    let mine = [0x51; 16];
-    let theirs = [0x52; 16];
+    let mine = [0x51; 16].try_into().unwrap();
+    let theirs = [0x52; 16].try_into().unwrap();
     let grant = seal(
         &mut state,
         &root(),

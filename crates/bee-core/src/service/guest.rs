@@ -644,7 +644,7 @@ impl State {
             self.network,
             node_id(&descriptor.guest_public),
             principal_id(&member.subject),
-            cap.resource,
+            cap.resource.try_into()?,
             (expires, record.claims.expires),
             ipam::guest_proof(self.network, id, index)?,
         )
@@ -658,7 +658,8 @@ impl State {
             return Ok(());
         };
         let state = limit.current()?;
-        let scope = Scope::Resource(cap.resource);
+        let resource = cap.resource.try_into()?;
+        let scope = Scope::Resource(resource);
         let issuer = principal_id(&record.origin);
         if !state.permits(issuer, MANAGE_ACL, scope, wall) {
             return Err(Error::Invalid("GUEST_MANAGEMENT_ISSUER_NOT_PERMITTED"));
@@ -667,7 +668,7 @@ impl State {
             .permission_expiry(issuer, MANAGE_ACL, scope, wall)
             .ok_or(Error::Invalid("GUEST_MANAGEMENT_ISSUER_NOT_PERMITTED"))?;
         let policy = state
-            .guest_policy(&cap.resource)
+            .guest_policy(&resource)
             .filter(|policy| policy.enabled)
             .ok_or(Error::Invalid("GUEST_MANAGEMENT_POLICY_DISABLED"))?;
         let ceiling = record
@@ -683,7 +684,7 @@ impl State {
         {
             return Err(Error::Invalid("GUEST_MANAGEMENT_MEMBER_NOT_DATA"));
         }
-        if state.acl(&node_id(&grant.guest_public), &cap.resource, wall) == Access::Deny {
+        if state.acl(&node_id(&grant.guest_public), &resource, wall) == Access::Deny {
             return Err(Error::Invalid("GUEST_MANAGEMENT_ACL_DENY"));
         }
         Ok(())

@@ -164,7 +164,7 @@ impl Scope {
         let mut out = [0u8; 17];
         if let Self::Resource(resource) = self {
             out[0] = 1;
-            out[1..17].copy_from_slice(&resource);
+            out[1..17].copy_from_slice(resource.as_bytes());
         }
         out
     }
@@ -174,7 +174,7 @@ impl Scope {
         let zero = resource.iter().all(|byte| *byte == 0);
         match (bytes[0], zero) {
             (0, true) => Ok(Self::Network),
-            (1, false) => Ok(Self::Resource(fixed::<16>(&bytes[1..17]))),
+            (1, false) => Ok(Self::Resource(ResourceId::try_from(fixed::<16>(resource))?)),
             _ => Err(Error::Invalid("MANAGEMENT_BAD_SCOPE")),
         }
     }
@@ -255,7 +255,7 @@ impl Action {
                 Ok(Self::PutAclRule(PutAclRule {
                     rule: nonzero(fixed::<16>(&body[..16]), "MANAGEMENT_ZERO_RULE")?,
                     subject: nonzero(fixed::<32>(&body[16..48]), "MANAGEMENT_ZERO_SUBJECT")?,
-                    resource: nonzero(fixed::<16>(&body[48..64]), "MANAGEMENT_ZERO_RESOURCE")?,
+                    resource: ResourceId::try_from(fixed::<16>(&body[48..64]))?,
                     effect: match body[64] {
                         1 => Effect::Allow,
                         2 => Effect::Deny,
@@ -335,7 +335,7 @@ impl Action {
                     return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"));
                 }
                 Ok(Self::SetGuestPolicy(SetGuestPolicy {
-                    resource: nonzero(fixed::<16>(&body[..16]), "MANAGEMENT_ZERO_RESOURCE")?,
+                    resource: ResourceId::try_from(fixed::<16>(&body[..16]))?,
                     enabled,
                     max_lease_secs,
                 }))
@@ -533,7 +533,7 @@ impl Action {
                 out.push(5);
                 out.extend_from_slice(&rule.rule);
                 out.extend_from_slice(&rule.subject);
-                out.extend_from_slice(&rule.resource);
+                out.extend_from_slice(rule.resource.as_bytes());
                 out.push(rule.effect as u8);
                 out.extend_from_slice(&rule.valid_until.to_be_bytes());
             }
@@ -568,7 +568,7 @@ impl Action {
             }
             Self::SetGuestPolicy(policy) => {
                 out.push(10);
-                out.extend_from_slice(&policy.resource);
+                out.extend_from_slice(policy.resource.as_bytes());
                 out.push(u8::from(policy.enabled));
                 out.extend_from_slice(&policy.max_lease_secs.to_be_bytes());
             }

@@ -90,7 +90,7 @@ fn reopen_reauthorizes_durable_ipam_when_only_governance_advanced() {
         Action::GrantCapability(GrantCapability {
             subject: principal_id(&identity.public()),
             mask: ALLOCATE_ADDRESSES,
-            scope: Scope::Resource([41; 16]),
+            scope: Scope::Resource([41; 16].try_into().unwrap()),
             not_before: WALL,
             expires: PERMANENT,
         }),
@@ -998,12 +998,12 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
             expires: PERMANENT,
         }),
         Action::SetGuestPolicy(SetGuestPolicy {
-            resource: resources[0],
+            resource: resources[0].try_into().unwrap(),
             enabled: true,
             max_lease_secs: 300,
         }),
         Action::SetGuestPolicy(SetGuestPolicy {
-            resource: resources[1],
+            resource: resources[1].try_into().unwrap(),
             enabled: true,
             max_lease_secs: 300,
         }),
@@ -1041,7 +1041,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
         &root,
         8,
         Action::SetGuestPolicy(SetGuestPolicy {
-            resource: resources[0],
+            resource: resources[0].try_into().unwrap(),
             enabled: false,
             max_lease_secs: 0,
         }),

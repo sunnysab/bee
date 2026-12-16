@@ -254,7 +254,7 @@ impl Node {
         if mask != PUBLISH_SERVICES || resources.iter().any(|entry| *entry != (resource, mask)) {
             return Ok(None);
         }
-        Ok(Some(Scope::Resource(resource)))
+        Ok(Some(Scope::Resource(resource.try_into()?)))
     }
 
     pub async fn publish_service_definition(
