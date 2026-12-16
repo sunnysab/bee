@@ -1166,7 +1166,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
     let root_path = fixture.join("root.state");
     let root_before_issue = hash(&read_protected(&root_path, 17 * 1024 * 1024)?);
     let session = Session::begin(context)?;
-    let new_id = session.identity.id();
+    let new_id = session.node_id_for_test();
     assert_ne!(new_id, facts.context.old_node);
     assert_ne!(new_id, node_id(&facts.context.governance_public));
     let request_hash = hex(&hash(session.request()));
@@ -1196,7 +1196,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
     assert_eq!(issued.case, case);
     assert_eq!(issued.request_sha256, request_hash);
     assert_eq!(issued.new_node, new_id);
-    assert_eq!(issued.new_public, session.identity.public());
+    assert_eq!(issued.new_public, session.public_for_test());
     assert_eq!(issued.bundle_bytes, bundle.len());
     assert_eq!(issued.bundle_sha256, hex(&hash(&bundle)));
     assert_eq!(issued.old_was_valid, case == Case::StaleS0);

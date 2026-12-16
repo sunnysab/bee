@@ -6,21 +6,24 @@ use bee_core::{
     management::{MAX_SNAPSHOT, State},
     membership::{TICKET_LEN, Ticket},
 };
+use bee_local_config::protected;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::time::{Duration, Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 mod issuer;
 mod persist;
 pub use issuer::{IssueConfig, issue};
 pub use persist::Published;
-#[cfg(test)]
-mod tests;
 
 pub const REQUEST_LEN: usize = 196;
 pub const PROOF_LEN: usize = 348;
-const REQUEST_PREFIX: usize = REQUEST_LEN - 64;
+pub const REQUEST_PREFIX: usize = REQUEST_LEN - 64;
 const PROOF_PREFIX: usize = PROOF_LEN - 64;
-const BUNDLE_PREFIX: usize = 6 + PROOF_LEN + TICKET_LEN + 4;
+pub const BUNDLE_PREFIX: usize = 6 + PROOF_LEN + TICKET_LEN + 4;
 pub const MAX_BUNDLE: usize = BUNDLE_PREFIX + MAX_SNAPSHOT;
 pub const SESSION_LIMIT: Duration = Duration::from_secs(60);
 const REQUEST_DOMAIN: &[u8] = b"mesh-member-rejoin-request-v1\0";
@@ -38,7 +41,7 @@ pub struct Context {
 }
 
 impl Context {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.network == [0; 6]
             || self.governance_public == [0; 32]
             || self.epoch == 0
@@ -94,7 +97,31 @@ impl Session {
         &self.encoded_request
     }
 
-    pub(crate) fn expired(&self) -> bool {
+    #[cfg(feature = "test-harness")]
+    #[doc(hidden)]
+    pub fn identity_for_test(&self) -> &Identity {
+        &self.identity
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[doc(hidden)]
+    pub fn node_id_for_test(&self) -> NodeId {
+        self.identity.id()
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[doc(hidden)]
+    pub fn public_for_test(&self) -> [u8; 32] {
+        self.identity.public()
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[doc(hidden)]
+    pub fn force_expired_for_test(&mut self) {
+        self.started = Instant::now() - SESSION_LIMIT;
+    }
+
+    pub fn expired(&self) -> bool {
         self.started.elapsed() >= SESSION_LIMIT
     }
 
@@ -199,13 +226,13 @@ impl Verified {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Request {
-    pub(crate) network: NetworkId,
-    pub(crate) epoch: u64,
-    pub(crate) realm: bee_core::management::RealmId,
-    pub(crate) old_node: NodeId,
-    pub(crate) new_public: [u8; 32],
-    pub(crate) nonce: [u8; 32],
+pub struct Request {
+    pub network: NetworkId,
+    pub epoch: u64,
+    pub realm: bee_core::management::RealmId,
+    pub old_node: NodeId,
+    pub new_public: [u8; 32],
+    pub nonce: [u8; 32],
 }
 
 impl Request {
@@ -250,7 +277,7 @@ impl Request {
         Ok(request)
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != REQUEST_LEN || &bytes[..4] != b"RJNQ" {
             return Err(Error::Rpc(RpcFailure::RejoinBadProof));
         }
@@ -265,7 +292,7 @@ impl Request {
         Ok(request)
     }
 
-    pub(crate) fn encode(&self, identity: &Identity) -> Result<[u8; REQUEST_LEN]> {
+    pub fn encode(&self, identity: &Identity) -> Result<[u8; REQUEST_LEN]> {
         self.validate()?;
         if identity.public() != self.new_public {
             return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
@@ -280,14 +307,14 @@ impl Request {
 }
 
 #[derive(Clone)]
-pub(crate) struct Proof {
-    pub(crate) request: Request,
-    pub(crate) ticket_hash: [u8; 32],
-    pub(crate) snapshot_hash: [u8; 32],
-    pub(crate) head: (u64, bee_core::management::CommitId),
-    pub(crate) digest: [u8; 32],
-    pub(crate) issued: u64,
-    pub(crate) expires: u64,
+pub struct Proof {
+    pub request: Request,
+    pub ticket_hash: [u8; 32],
+    pub snapshot_hash: [u8; 32],
+    pub head: (u64, bee_core::management::CommitId),
+    pub digest: [u8; 32],
+    pub issued: u64,
+    pub expires: u64,
 }
 
 impl Proof {
@@ -303,7 +330,7 @@ impl Proof {
         Ok(())
     }
 
-    pub(crate) fn check_time(&self, wall: u64) -> Result<()> {
+    pub fn check_time(&self, wall: u64) -> Result<()> {
         self.validate()?;
         if wall < self.issued || wall >= self.expires {
             return Err(Error::Rpc(RpcFailure::RejoinSessionExpired));
@@ -311,7 +338,7 @@ impl Proof {
         Ok(())
     }
 
-    pub(crate) fn decode(bytes: &[u8], root_public: [u8; 32]) -> Result<Self> {
+    pub fn decode(bytes: &[u8], root_public: [u8; 32]) -> Result<Self> {
         if bytes.len() != PROOF_LEN || &bytes[..4] != b"RJNP" {
             return Err(Error::Rpc(RpcFailure::RejoinBadProof));
         }
@@ -341,7 +368,7 @@ impl Proof {
         Ok(proof)
     }
 
-    pub(crate) fn encode(&self, root: &Identity) -> Result<[u8; PROOF_LEN]> {
+    pub fn encode(&self, root: &Identity) -> Result<[u8; PROOF_LEN]> {
         self.validate()?;
         let mut out = [0; PROOF_LEN];
         out[..4].copy_from_slice(b"RJNP");
@@ -359,7 +386,7 @@ impl Proof {
     }
 }
 
-pub(crate) fn encode_bundle(
+pub fn encode_bundle(
     proof: &Proof,
     root: &Identity,
     ticket: &Ticket,
@@ -409,6 +436,87 @@ fn verify_signature(
     verifier.add(public, false, false);
     verifier.verify(public, &signature_input(domain, bytes), signature)?;
     Ok(())
+}
+
+const MAX_CONFIG: usize = 64 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Anchors {
+    network: NetworkId,
+    governance_public: [u8; 32],
+    epoch: u64,
+    realm: [u8; 16],
+    old_node: [u8; 32],
+    authorities: Vec<[u8; 32]>,
+}
+
+impl TryFrom<Anchors> for Context {
+    type Error = Error;
+    fn try_from(a: Anchors) -> Result<Self> {
+        Ok(Self {
+            network: a.network,
+            governance_public: a.governance_public,
+            epoch: a.epoch,
+            realm: a.realm.try_into()?,
+            old_node: a.old_node,
+            authorities: a.authorities,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BeginConfig {
+    anchors: Anchors,
+    target: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssuerConfig {
+    anchors: Anchors,
+    state_file: PathBuf,
+    owner: [u8; 32],
+    governance_identity_file: PathBuf,
+    ticket_file: PathBuf,
+    request_file: PathBuf,
+}
+
+fn bad() -> Error {
+    Error::Rpc(RpcFailure::RejoinBadProof)
+}
+
+/// 创建仅在当前进程存活的申请，并返回配置指定的发布目录。
+pub fn begin_from_file(config: &Path) -> Result<(Session, PathBuf)> {
+    let cfg: BeginConfig =
+        bee_local_config::toml_config::deserialize(&protected(config, MAX_CONFIG)?)
+            .map_err(|_| bad())?;
+    Ok((Session::begin(cfg.anchors.try_into()?)?, cfg.target))
+}
+
+/// 以管理员指定的当前治理存储为准，只接受公开请求和已签票据。
+pub fn issue_from_file(config: &Path) -> Result<Vec<u8>> {
+    let cfg: IssuerConfig =
+        bee_local_config::toml_config::deserialize(&protected(config, MAX_CONFIG)?)
+            .map_err(|_| bad())?;
+    let request_hex = protected(&cfg.request_file, REQUEST_LEN * 2 + 1)?;
+    let text = std::str::from_utf8(request_hex.strip_suffix(b"\n").unwrap_or(&request_hex))
+        .map_err(|_| bad())?;
+    let request = bee_core::encoding::decode::<REQUEST_LEN>(text).ok_or_else(bad)?;
+    let governance = bee_local_config::identity::load(&cfg.governance_identity_file)?;
+    let ticket = Ticket::decode(&protected(&cfg.ticket_file, TICKET_LEN)?)?;
+    issue(
+        &request,
+        ticket,
+        IssueConfig {
+            state_file: cfg.state_file,
+            owner: cfg.owner,
+            context: cfg.anchors.try_into()?,
+        },
+        &governance,
+        crate::unix_seconds()?,
+    )
 }
 
 #[cfg(test)]

@@ -153,8 +153,9 @@ mod path_policy_runtime;
 pub mod peering;
 #[cfg(target_os = "linux")]
 pub mod permit;
-#[cfg(target_os = "linux")]
-pub mod rejoin;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "rejoin/tests.rs"]
+mod rejoin_tests;
 #[cfg(target_os = "linux")]
 mod routing;
 use path_policy_runtime::PathPolicyRuntime;

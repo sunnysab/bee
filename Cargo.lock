@@ -343,6 +343,7 @@ dependencies = [
  "bee-local-config",
  "bee-path",
  "bee-platform",
+ "bee-provision",
  "bee-wire",
  "hmac",
  "igd-next",
@@ -399,11 +400,11 @@ version = "0.1.0"
 dependencies = [
  "bee-core",
  "bee-local-config",
- "bee-node",
  "bee-platform",
  "libc",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "thiserror 2.0.21",
  "toml_edit",
 ]

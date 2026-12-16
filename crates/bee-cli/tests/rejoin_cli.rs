@@ -8,7 +8,7 @@ use bee_core::{
     management::{Action, AddMember, Op, OperationClaims, State},
     membership::{Ticket, TicketClaims},
 };
-use bee_node::rejoin::REQUEST_LEN;
+use bee_provision::rejoin::REQUEST_LEN;
 use common::{OwnedDir, bounded_bee, hex, wall, write};
 use serde_json::{Value, json};
 use std::{
@@ -248,7 +248,7 @@ fn issuer_output_enospc_keeps_the_commit_and_consumes_the_new_identity() {
     let owned = OwnedDir::new("bee-cli-rejoin");
     let dir = owned.path();
     let (root, old, wall, anchors) = initialize(dir);
-    let session = bee_node::rejoin::Session::begin(bee_node::rejoin::Context {
+    let session = bee_provision::rejoin::Session::begin(bee_provision::rejoin::Context {
         network: [7; 6],
         governance_public: root.public(),
         epoch: 1,

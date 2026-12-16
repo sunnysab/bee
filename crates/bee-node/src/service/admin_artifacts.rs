@@ -7,8 +7,8 @@ use super::{
 use crate::{
     Node,
     management_rpc::{Decimal, Hex, decode_base64, hex, signing_input_base64},
-    rejoin,
 };
+use bee_provision::rejoin;
 use bee_local_config::authorization::Store;
 use bee_core::{
     Error, Result,

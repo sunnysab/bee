@@ -1,8 +1,8 @@
 use bee_core::RpcFailure;
 use super::Session;
-use crate::management;
 use bee_local_config::authorization;
 use bee_local_config::journal::Journal;
+use bee_local_config::management_store as management;
 use bee_core::{Error, NetworkId, NodeId, Result};
 use std::{
     ffi::CString,
@@ -63,7 +63,7 @@ impl Session {
         self.complete_with(bundle, wall, target, |_, _| Ok(()))
     }
 
-    pub(crate) fn complete_after(
+    pub fn complete_after(
         self,
         bundle: &[u8],
         wall: u64,
@@ -84,7 +84,7 @@ impl Session {
         Ok((verified.publish(target, |_, _| Ok(()))?, head))
     }
 
-    pub(super) fn complete_with(
+    fn complete_with(
         self,
         bundle: &[u8],
         wall: u64,
@@ -92,6 +92,18 @@ impl Session {
         mut checkpoint: impl FnMut(&str, &Path) -> Result<()>,
     ) -> Result<Published> {
         self.verify(bundle, wall)?.publish(target, &mut checkpoint)
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[doc(hidden)]
+    pub fn complete_with_checkpoint(
+        self,
+        bundle: &[u8],
+        wall: u64,
+        target: &Path,
+        checkpoint: impl FnMut(&str, &Path) -> Result<()>,
+    ) -> Result<Published> {
+        self.complete_with(bundle, wall, target, checkpoint)
     }
 }
 

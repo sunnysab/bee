@@ -1,16 +1,23 @@
 use bee_core::RpcFailure;
-use super::*;
+use bee_provision::rejoin::*;
 use crate::{Limits, Node, enrollment, management};
-use bee_core::management::OpId;
 use bee_core::{
-    management::{Action, AddMember, Op, OperationClaims},
-    membership::TicketClaims,
+    Error, NodeId, Result,
+    identity::{Identity, node_id},
+    management::{Action, AddMember, Op, OperationClaims, OpId, State},
+    membership::{Ticket, TicketClaims},
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::Instant,
 };
+
+fn hash(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
 
 const WALL: u64 = 1000;
 #[path = "tests/owned_recovery.rs"]
@@ -103,7 +110,7 @@ impl Fixture {
         Ticket::sign(
             TicketClaims {
                 network: self.context.network,
-                subject: session.identity.public(),
+                subject: session.public_for_test(),
                 revision: 1,
                 not_before: WALL,
                 expires: WALL + 3600,
@@ -601,8 +608,8 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
 
     // Only independently supplied context, including the public old NodeID, enters this session.
     let session = Session::begin(f.context.clone()).unwrap();
-    let new_id = session.identity.id();
-    let new_principal = principal_id(&session.identity.public());
+    let new_id = session.node_id_for_test();
+    let new_principal = principal_id(&session.public_for_test());
     assert_ne!(new_id, old_id);
     assert_ne!(new_id, f.root.id());
     let bundle = issue(
@@ -717,7 +724,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
 fn naturally_expired_member_history_prevents_reissuing_the_same_request() {
     let f = Fixture::new();
     let session = Session::begin(f.context.clone()).unwrap();
-    let owner = session.identity.id();
+    let owner = session.node_id_for_test();
     let mut store = management::store::Store::open(
         &f.dir.join("root.state"),
         f.context.network,
@@ -814,7 +821,7 @@ async fn published_bundle_reopens_management_and_service_without_governance_upda
 
 fn publish_with_failed_final_sync(session: Session, bundle: &[u8], target: &Path) {
     assert!(matches!(
-        session.complete_with(bundle, WALL, target, |at, _| {
+        session.complete_with_checkpoint(bundle, WALL, target, |at, _| {
             if at == "published_sync" {
                 return Err(Error::Io(std::io::Error::from(
                     std::io::ErrorKind::PermissionDenied,
@@ -833,7 +840,7 @@ fn publish_with_failed_final_sync(session: Session, bundle: &[u8], target: &Path
 async fn uncertain_publication_can_reopen_complete_existing_only_state() {
     let f = Fixture::new();
     let (session, bundle) = f.attempt();
-    let owner = session.identity.id();
+    let owner = session.node_id_for_test();
     let proof = Proof::decode(&bundle[6..6 + PROOF_LEN], f.root.public()).unwrap();
     let target = f.dir.join("uncertain");
     let root_bytes = std::fs::read(f.dir.join("root.state")).unwrap();
@@ -872,7 +879,7 @@ fn existing_only_rejoin_rejects_missing_companions_and_cross_owner_authorization
         ] {
             let f = Fixture::new();
             let (session, bundle) = f.attempt();
-            let owner = session.identity.id();
+            let owner = session.node_id_for_test();
             let target = f.dir.join("published");
             let published = if publication == "complete" {
                 session.complete(&bundle, WALL, &target).unwrap()
@@ -967,8 +974,8 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     .unwrap();
     let mut state = store.state().unwrap().clone();
     for (index, subject, destination) in [
-        (1, new.identity.id(), peer.owner),
-        (2, peer.owner, new.identity.id()),
+        (1, new.node_id_for_test(), peer.owner),
+        (2, peer.owner, new.node_id_for_test()),
     ] {
         let action = Action::PutAclRule(bee_core::management::PutAclRule {
             rule: [index; 16].try_into().unwrap(),
@@ -998,7 +1005,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     store.commit(state).unwrap();
     drop(store);
     let bundle = issue(new.request(), f.ticket(&new), f.config(), &f.root, WALL).unwrap();
-    let new_id = new.identity.id();
+    let new_id = new.node_id_for_test();
     let request = *new.request();
     let new_ticket = f.ticket(&new);
     let new = new.complete(&bundle, WALL, &f.dir.join("new")).unwrap();
@@ -1274,7 +1281,7 @@ fn stale_context_mutations_and_expiry_never_create_a_target() {
         assert!(!target.exists());
     }
     let (mut session, bundle) = f.attempt();
-    session.started = Instant::now() - SESSION_LIMIT;
+    session.force_expired_for_test();
     assert!(matches!(
         session.complete(&bundle, WALL, &target),
         Err(Error::Rpc(RpcFailure::RejoinSessionExpired))
@@ -1314,7 +1321,7 @@ fn every_persistence_cutoff_prevents_startup_and_disallows_directory_reuse() {
     ] {
         let (session, bundle) = f.attempt();
         let target = f.dir.join(stage);
-        let result = session.complete_with(&bundle, WALL, &target, |at, path| {
+        let result = session.complete_with_checkpoint(&bundle, WALL, &target, |at, path| {
             if at == stage {
                 return Err(Error::Io(std::io::Error::from(
                     std::io::ErrorKind::PermissionDenied,
@@ -1376,7 +1383,7 @@ fn failed_validation_leaves_governance_unchanged_and_removed_identity_cannot_be_
     assert_eq!(std::fs::read(f.dir.join("root.state")).unwrap(), before);
     let mut request = Request::decode(session.request()).unwrap();
     request.old_node = [9; 32];
-    let bad_request = request.encode(&session.identity).unwrap();
+    let bad_request = request.encode(session.identity_for_test()).unwrap();
     assert!(issue(&bad_request, f.ticket(&session), f.config(), &f.root, WALL).is_err());
     assert_eq!(std::fs::read(f.dir.join("root.state")).unwrap(), before);
     let bundle = issue(
@@ -1409,7 +1416,7 @@ fn failed_validation_leaves_governance_unchanged_and_removed_identity_cannot_be_
             parents: vec![],
         },
         Action::RemoveMember(bee_core::management::RemoveMember {
-            node: session.identity.id(),
+            node: session.node_id_for_test(),
         }),
     )
     .unwrap();
@@ -1452,7 +1459,7 @@ fn root_signed_wrong_head_digest_or_membership_is_still_rejected() {
             },
             Action::AddMember(AddMember {
                 group: None,
-                node: session.identity.id(),
+                node: session.node_id_for_test(),
                 expires: WALL + 3600,
                 relay: field != "roles",
                 data: true,

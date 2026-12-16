@@ -814,7 +814,7 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
         let session_id = prepared["result"]["rejoin_id"].clone();
         let request = decode_base64(
             prepared["result"]["request"].as_str().unwrap(),
-            crate::rejoin::REQUEST_LEN,
+            bee_provision::rejoin::REQUEST_LEN,
         )
         .unwrap();
         assert_eq!(
@@ -843,7 +843,8 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
             .await,
             "REQUEST_TOO_LARGE",
         );
-        let request_subject = crate::rejoin::Request::decode(&request).unwrap().new_public;
+        let request_subject =
+            bee_provision::rejoin::Request::decode(&request).unwrap().new_public;
         let state_file = lab.dir.join("issuer.state");
         {
             let mut store = crate::management::store::Store::open(
@@ -857,13 +858,13 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
             .unwrap();
             store.commit(state.clone()).unwrap();
         }
-        let package = crate::rejoin::issue(
+        let package = bee_provision::rejoin::issue(
             &request,
             ticket(&lab.root, request_subject, 1),
-            crate::rejoin::IssueConfig {
+            bee_provision::rejoin::IssueConfig {
                 state_file,
                 owner: lab.root.id(),
-                context: crate::rejoin::Context {
+                context: bee_provision::rejoin::Context {
                     network: NET,
                     governance_public: lab.root.public(),
                     epoch: 1,

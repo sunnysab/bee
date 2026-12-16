@@ -66,6 +66,7 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+bee-provision = { path = "../bee-provision" }
 netlink-sys = "0.9"
 serde_path_to_error = "0.1"
 tun-rs = { version = "=2.8.18", default-features = false }
@@ -90,5 +91,6 @@ windows = { version = "0.62.2", features = [
 [dev-dependencies]
 mimalloc = "0.1.52"
 bee-local-config = { path = "../bee-local-config", features = ["test-harness"] }
+bee-provision = { path = "../bee-provision", features = ["test-harness"] }
 # The UPnP fixture is judged by the same IGD client the product uses.
 igd-next = { version = "=0.18.0", path = "../../vendor/igd-next", features = ["aio_tokio"] }

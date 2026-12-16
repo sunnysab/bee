@@ -1,6 +1,6 @@
 use bee_core::RpcFailure;
 use super::{Context, Proof, Request, encode_bundle, hash};
-use crate::management::store::Store;
+use bee_local_config::management_store::Store;
 use bee_core::{
     Error, NodeId, Result,
     identity::{Identity, node_id},
