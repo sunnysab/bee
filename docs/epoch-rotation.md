@@ -87,21 +87,21 @@ bee admin governance epoch-inspect /var/lib/bee/state/management.state
 ```
 
 ```text
-state_file          /var/lib/bee/state/management.state
-network             0324627c...
-owner               819d4d34...
-governance key      c81ed8a1...
-epoch               1
-head                21 944c8c98...
-unavailable         true
-reason              capacity
-capacity (ops 21)
-  material  4194103 / 4194304
-  image     5881589 / 8388564
-  [epoch-bound       ] /var/lib/bee/state/management.state (16777324 bytes)
+状态文件  /var/lib/bee/state/management.state
+网络      0324627c...
+所有者    819d4d34...
+治理公钥  c81ed8a1...
+当前纪元  1
+链头      21 944c8c98...
+可用性    不可用
+终止原因  capacity
+容量（21 条操作，单位为字节）
+  治理材料  4194103 / 4194304
+  状态镜像  5881589 / 8388564
+  [epoch-bound       ] /var/lib/bee/state/management.state (16777324 字节)
 ```
 
-把所有节点的 `network`、`governance key`、`epoch` 对一遍。不一致就先停下——那不是容量问题，是分叉或配置错误。
+逐台核对网络、治理公钥和当前纪元。不一致就先停下——那不是容量问题，是分叉或配置错误。
 
 ### 3. 每台导出旧治理
 
@@ -124,10 +124,10 @@ bee admin governance epoch-backup /var/lib/bee/state/management.state \
 ```
 
 ```text
-backed up 3 file(s) to /root/epoch-1/backup; each copy verified by SHA-256
+已将 3 个文件备份到 /root/epoch-1/backup，每份备份均已通过 SHA-256 校验
 ```
 
-（`3` 是该成员实际存在的 `drop` 文件数，逐台不同；实测一台只有 `management.state` 时输出 `backed up 1 file(s)`。）
+文件数取决于该成员实际存在的待删除文件。
 
 它逐个复制并比对 SHA-256，任何一份不一致就失败。备份目录里保留了相对 `state_dir` 的结构（`service/x` 不会和顶层 `x` 冲突），并拒绝覆盖已有备份。
 
@@ -150,19 +150,19 @@ bee admin governance epoch-plan /var/lib/bee/state/management.state \
 ```
 
 ```text
-epoch rotation plan
-  state_file   /var/lib/bee/state/management.state
-  from epoch   1
-  to epoch     2
-  backup dir   /root/epoch-1/backup
+治理纪元轮换计划
+  状态文件  /var/lib/bee/state/management.state
+  当前纪元  1
+  目标纪元  2
+  备份目录  /root/epoch-1/backup
 
-  drop:
-    - /var/lib/bee/state/management.state (epoch-bound, 16777324 bytes)
+  将删除的文件
+    - /var/lib/bee/state/management.state (epoch-bound, 16777324 字节)
 
-  keep:
+  保留的文件
 ```
 
-`drop` 里有三类文件，原因不同：
+计划按以下三类列出文件，前两类将删除，第三类保留：
 
 | 原因 | 文件 | 为什么必须删 |
 | --- | --- | --- |
@@ -188,7 +188,7 @@ bee admin governance epoch-apply /var/lib/bee/state/management.state \
 这是刻意的摩擦：`fork` 应先查分叉来源，`disabled` 往往重启即可恢复。`--force-reason` 只覆盖这一个判断，不跳过备份校验。
 
 ```text
-removed 1 epoch-bound file(s); start the member with the new [management].epoch to create a fresh state
+已删除 1 个文件。请将 [management].epoch 设为 2，再启动成员以初始化新状态。
 ```
 
 （`1` 是实测值：那台只存在 `management.state`。计数是实际删掉的文件数。）
@@ -298,7 +298,7 @@ bee admin ipam pools               # 重建后的地址池
    bee admin governance epoch-inspect /var/lib/bee/state/management.state
    ```
 
-   `epoch` 应回到旧值，`unavailable` 仍为 `true`、`reason` 仍是 `capacity`——**回滚是把锁死的旧链放回去，不是修好它**。
+   当前纪元应回到旧值，治理存储仍不可用，终止原因仍是 `capacity`——**回滚是把锁死的旧链放回去，不是修好它**。
 
 4. 把 `[management].epoch` 改回旧值，`initialize = false`，再启动。
 
@@ -311,6 +311,6 @@ bee admin ipam pools               # 重建后的地址池
 
 ## 工具边界
 
-`bee admin governance epoch-*` 全部**离线**运行：不连 socket、不读写除目标文件外的任何持久状态。`epoch-inspect`、`epoch-export`、`epoch-plan` 是只读的，随时可跑；`epoch-backup` 只写 `--backup-dir`；只有 `epoch-apply` 会删文件，且必须同时具备备份、哈希校验、确认短语，以及（非 `capacity` 原因时）匹配的 `--force-reason`。
+`bee admin governance epoch-*` 全部**离线**运行：不连 socket、不读写除目标文件外的任何持久状态。`epoch-inspect`、`epoch-export`、`epoch-plan` 是只读操作，但指定 `epoch-export --output` 会新建导出文件；`epoch-backup` 只写 `--backup-dir`；只有 `epoch-apply` 会删文件，且必须同时具备备份、哈希校验、确认短语，以及（非 `capacity` 原因时）匹配的 `--force-reason`。
 
 它们**不做**的事：停进程、改成员 toml、连网、签名、提交治理、判断收敛。这些需要人工协调与治理根签名。

@@ -57,7 +57,7 @@ impl Client {
         if paths {
             writeln!(
                 out,
-                "PATH  PEER  TYPE  SCHEDULER  TRANSPORT  LOCAL  REMOTE  RTT"
+                "路径  对端  类型  调度模式  传输方式  本地地址  远端地址  RTT"
             )?;
             for path in &list.items {
                 writeln!(
@@ -74,10 +74,7 @@ impl Client {
                 )?;
             }
         } else {
-            writeln!(
-                out,
-                "NODE ID  ALIAS  NODE IPS  ENDPOINTS  ACTIVE PATHS  RTT"
-            )?;
+            writeln!(out, "节点 ID  别名  节点 IP  端点  活跃路径  RTT")?;
             for peer in &list.items {
                 let paths = peer["active_paths"].as_array().ok_or(RESPONSE)?;
                 let endpoints = peer["endpoints"].as_array().ok_or(RESPONSE)?;
@@ -90,7 +87,7 @@ impl Client {
                     display(peer, "node_ipv6"),
                     join(endpoints.iter().map(|e| e.as_str().unwrap_or("-"))),
                     join(paths.iter().map(|p| format!(
-                        "{}/{} via {}",
+                        "{}/{} 经 {}",
                         display(p, "kind"),
                         display(p, "transport"),
                         display(p, "remote")

@@ -70,7 +70,7 @@ fn export(options: &Options) -> Result<()> {
         return emit(
             options,
             &json!({"output":path.to_string_lossy(),"epoch":inspection.context.epoch.to_string()}),
-            &format!("wrote {}\n", path.display()),
+            &format!("已导出到 {}\n", path.display()),
         );
     }
     if options.json {
@@ -87,22 +87,22 @@ fn export(options: &Options) -> Result<()> {
 fn print_plan(options: &Options) -> Result<()> {
     let plan = build_plan(options)?;
     let mut text = format!(
-        "epoch rotation plan\n  state_file   {}\n  from epoch   {}\n  to epoch     {}\n  backup dir   {}\n\n",
+        "治理纪元轮换计划\n  状态文件  {}\n  当前纪元  {}\n  目标纪元  {}\n  备份目录  {}\n\n",
         plan.inspection.state_file.display(),
         plan.inspection.context.epoch,
         plan.target_epoch,
         plan.backup_dir.display()
     );
-    text.push_str("  drop:\n");
+    text.push_str("  将删除的文件\n");
     for file in plan.inspection.epoch_bound() {
         text.push_str(&format!(
-            "    - {} ({}, {} bytes)\n",
+            "    - {} ({}, {} 字节)\n",
             file.path.display(),
             file.reason,
             file.size
         ));
     }
-    text.push_str("\n  keep:\n");
+    text.push_str("\n  保留的文件\n");
     for file in plan.inspection.preserved() {
         text.push_str(&format!("    = {}\n", file.path.display()));
     }
@@ -110,14 +110,11 @@ fn print_plan(options: &Options) -> Result<()> {
         && reason != "capacity"
     {
         text.push_str(&format!(
-            "\nwarning: the store latched for `{reason}`, not capacity. That reason may have a\n\
-             cheaper recovery path; deleting every governance fact is irreversible. epoch-apply\n\
-             requires --force-reason {reason} to proceed.\n"
+            "\n警告：治理存储因 {reason} 停用，可能有其他恢复方式。删除全部治理记录不可逆。\n执行 epoch-apply 时必须指定 --force-reason {reason}。\n"
         ));
     }
     text.push_str(
-        "\nThis only lists the plan; nothing was written. Back up with epoch-backup,\n\
-         then repeat with epoch-apply --confirm rotate-epoch.\n",
+        "\n本次只显示计划，未写入文件。请先用 epoch-backup 备份，再执行 epoch-apply --confirm rotate-epoch。\n",
     );
     emit(options, &plan_json(&plan), &text)
 }
@@ -136,7 +133,7 @@ fn backup(options: &Options) -> Result<()> {
         }));
     }
     let text = format!(
-        "backed up {} file(s) to {}; each copy verified by SHA-256\n",
+        "已将 {} 个文件备份到 {}，每份备份均已通过 SHA-256 校验\n",
         copied.len(),
         backup_dir.display()
     );
@@ -153,12 +150,13 @@ fn apply(options: &Options) -> Result<()> {
     let reason = plan.inspection.rotation_reason();
     let removed = epoch::reset(&plan, confirmation, options.force_reason.as_deref())?;
     let mut text = format!(
-        "removed {} epoch-bound file(s); start the member with the new [management].epoch to create a fresh state\n",
-        removed.len()
+        "已删除 {} 个文件。请将 [management].epoch 设为 {}，再启动成员以初始化新状态。\n",
+        removed.len(),
+        plan.target_epoch
     );
     if reason != Some("capacity") {
         text.push_str(&format!(
-            "warning: the store latched for `{}`, not capacity; --force-reason overrode a reason that may have a cheaper recovery path\n",
+            "警告：本次已通过 --force-reason 确认按 {} 原因强制轮换。\n",
             reason.unwrap_or("unavailable")
         ));
     }
@@ -207,25 +205,29 @@ fn plan_json(plan: &ResetPlan) -> serde_json::Value {
 
 fn text(inspection: &Inspection) -> String {
     let mut out = format!(
-        "state_file          {}\nnetwork             {}\nowner               {}\ngovernance key      {}\nepoch               {}\nhead                {} {}\nunavailable         {}\nreason              {}\n",
+        "状态文件  {}\n网络      {}\n所有者    {}\n治理公钥  {}\n当前纪元  {}\n链头      {} {}\n可用性    {}\n终止原因  {}\n",
         inspection.state_file.display(),
         hex(&inspection.context.network),
         hex(&inspection.context.owner),
         hex(&inspection.context.root),
         inspection.context.epoch,
         inspection.head.0,
-        inspection.head.1.to_string(),
-        inspection.unavailable,
-        inspection.rotation_reason().unwrap_or("none"),
+        inspection.head.1,
+        if inspection.unavailable {
+            "不可用"
+        } else {
+            "可用"
+        },
+        inspection.rotation_reason().unwrap_or("无"),
     );
     let usage = inspection.usage;
     out.push_str(&format!(
-        "capacity (ops {})\n  material  {} / {}\n  image     {} / {}\n",
+        "容量（{} 条操作，单位为字节）\n  治理材料  {} / {}\n  状态镜像  {} / {}\n",
         usage.ops, usage.material_used, usage.material_limit, usage.image_used, usage.image_limit
     ));
     for file in &inspection.files {
         out.push_str(&format!(
-            "  [{:18}] {} ({} bytes)\n",
+            "  [{:18}] {} ({} 字节)\n",
             file.reason,
             file.path.display(),
             file.size
