@@ -293,25 +293,51 @@ impl Client {
         params: Value,
         key: Option<&str>,
     ) -> Result<Value, ClientError> {
+        self.write_value(method, params, key)
+            .map(|(value, _)| value)
+    }
+
+    fn write_value(
+        &self,
+        method: Method,
+        params: Value,
+        key: Option<&str>,
+    ) -> Result<(Value, String), ClientError> {
         let generated;
         let key = match key {
-            Some(key) => Self::request_key(key)?,
+            Some(key) => Self::request_key(key)?.to_owned(),
             None => {
                 generated = hex(&bee_core::random::<16>().map_err(ClientError::Transport)?);
-                &generated
+                generated
             }
         };
-        self.exchange(method, params, Some(key))
+        let value = self
+            .exchange(method, params, Some(&key))
             .map_err(|error| match error {
                 ClientError::Unknown { .. } | ClientError::InvalidResponse => {
                     ClientError::WriteUnknown {
                         method: method.as_str().to_owned(),
-                        key: key.to_owned(),
+                        key: key.clone(),
                         source: Box::new(error),
                     }
                 }
                 other => other,
-            })
+            })?;
+        Ok((value, key))
+    }
+
+    fn write_as<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        params: Value,
+        key: Option<&str>,
+    ) -> Result<T, ClientError> {
+        let (value, key) = self.write_value(method, params, key)?;
+        serde_json::from_value(value).map_err(|_| ClientError::WriteUnknown {
+            method: method.as_str().to_owned(),
+            key,
+            source: Box::new(ClientError::InvalidResponse),
+        })
     }
 
     pub fn request_key(key: &str) -> Result<&str, ClientError> {
@@ -546,10 +572,15 @@ impl Connectivity<'_> {
         self.client.call_as(Method::ConnectivityStatus, json!({}))
     }
 
-    pub fn stun(&self, socket: usize, server: std::net::SocketAddr) -> Result<StunStarted, ClientError> {
-        self.client.call_as(
+    pub fn stun(
+        &self,
+        socket: usize,
+        server: std::net::SocketAddr,
+    ) -> Result<StunStarted, ClientError> {
+        self.client.write_as(
             Method::ConnectivityStun,
             json!({"socket": socket, "server": server.to_string()}),
+            None,
         )
     }
 }
