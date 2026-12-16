@@ -57,8 +57,6 @@ pub use crate::membership::{MAX_MEMBER_SLOTS, MAX_MEMBERS};
 pub const MAX_PACKET_RULES: usize = 256;
 pub const MAX_FIREWALL_RULES_PER_CONTEXT: usize = 256;
 pub use crate::ipam::MAX_CLAIMS;
-/// One connectivity policy per node, never more nodes than members.
-pub const MAX_CONNECTIVITY_POLICIES: usize = MAX_MEMBERS;
 pub const MAX_DIAGNOSTICS: usize = 64;
 pub const MAX_PROOF_DEPTH: usize = 4;
 

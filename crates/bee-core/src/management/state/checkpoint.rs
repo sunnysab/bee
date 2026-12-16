@@ -841,14 +841,13 @@ impl State {
         }
         ensure(authored.len() == self.ops.len())?;
         ensure(
-            self.members.len() <= MAX_MEMBERS
+            self.configured_member_count() <= MAX_MEMBERS
                 && self.packet_filters.len() <= MAX_PACKET_RULES
                 && self
                     .firewall_by_context
                     .values()
                     .all(|rules| rules.len() <= MAX_FIREWALL_RULES_PER_CONTEXT)
-                && self.claims.len() <= MAX_CLAIMS
-                && self.connectivity.len() <= MAX_CONNECTIVITY_POLICIES,
+                && self.claims.len() <= MAX_CLAIMS,
         )?;
         for (id, cap) in &self.capabilities {
             ensure(cap.revoked == self.revocations.get(id).copied())?;

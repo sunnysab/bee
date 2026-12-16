@@ -640,6 +640,14 @@ impl State {
             .filter(|member| at < member.expires)
     }
 
+    // 删除记录仍用于拒绝旧快照和身份复用，但不占当前成员名额。
+    fn configured_member_count(&self) -> usize {
+        self.members
+            .values()
+            .filter(|entry| entry.removed.is_none())
+            .count()
+    }
+
     /// Committed, non-removed membership declarations, including expired entries.
     /// Use [`Self::member`] for authorization.
     pub fn configured_members(&self) -> Vec<MemberView> {
@@ -1306,9 +1314,11 @@ impl State {
     fn table_refusal(&self, action: &Action) -> Option<CapacityKind> {
         let (len, limit, present, table) = match action {
             Action::AddMember(member) => (
-                self.members.len(),
+                self.configured_member_count(),
                 MAX_MEMBERS,
-                self.members.contains_key(&member.node),
+                self.members
+                    .get(&member.node)
+                    .is_some_and(|entry| entry.removed.is_none()),
                 "members",
             ),
             Action::PutPacketAclRule(rule) => (
@@ -1325,12 +1335,6 @@ impl State {
                 self.claims.contains_key(&claim.claim),
                 "claims",
             ),
-            Action::SetConnectivityPolicy(policy) => (
-                self.connectivity.len(),
-                MAX_CONNECTIVITY_POLICIES,
-                self.connectivity.contains_key(&policy.node),
-                "connectivity_policies",
-            ),
             Action::PutFirewallRule(put) => {
                 let rules = self.firewall_by_context.get(&put.rule.context)?;
                 (
@@ -1344,6 +1348,7 @@ impl State {
             | Action::RevokeCapability(_)
             | Action::PutAclRule(_)
             | Action::SetGuestPolicy(_)
+            | Action::SetConnectivityPolicy(_)
             | Action::SetIpPool(_)
             | Action::PutPathPolicy(_)
             | Action::PeeringApproval(_)

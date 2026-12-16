@@ -314,6 +314,32 @@ fn regression_capacity_rejects_signing_and_fail_closes_valid_received_overflow()
         .unwrap();
     }
     let next = MAX_MEMBERS as u64 + 1;
+    let Action::AddMember(first) = member(1) else {
+        unreachable!()
+    };
+    seal(
+        &mut state,
+        &root(),
+        claims(next, NOW, OpId::NONE, vec![]),
+        Action::RemoveMember(RemoveMember { node: first.node }),
+        NOW,
+    )
+    .unwrap();
+    seal(
+        &mut state,
+        &root(),
+        claims(next + 1, NOW, OpId::NONE, vec![]),
+        member(next),
+        NOW,
+    )
+    .unwrap();
+    let snapshot = state.compact(&root()).unwrap();
+    state = fresh();
+    state.install_snapshot(&snapshot).unwrap();
+    assert!(state.has_member_history(&first.node));
+    assert!(state.member(&first.node, NOW).is_none());
+    assert_eq!(state.configured_members().len(), MAX_MEMBERS);
+    let next = next + 2;
     let op = Op::signed(&root(), claims(next, NOW, OpId::NONE, vec![]), member(next)).unwrap();
     assert!(matches!(
         state.prepare(op.clone(), &root(), NOW),

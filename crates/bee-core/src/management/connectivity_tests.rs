@@ -285,7 +285,7 @@ fn connectivity_policy_denies_without_a_valid_member_and_when_unavailable() {
 }
 
 #[test]
-fn connectivity_policy_updates_in_place_and_capacity_counts_nodes() {
+fn connectivity_policy_updates_in_place_and_is_independent_of_member_slots() {
     let mut state = fresh();
     seal(
         &mut state,
@@ -318,9 +318,9 @@ fn connectivity_policy_updates_in_place_and_capacity_counts_nodes() {
     assert_eq!(view.dht_allow, DhtMode::Off);
 
     let mut seq = 3;
-    for index in 0..MAX_CONNECTIVITY_POLICIES - 1 {
+    for index in 0..MAX_MEMBERS {
         let mut node = [0x5a; 32];
-        node[0] = index as u8;
+        node[..8].copy_from_slice(&(index as u64).to_be_bytes());
         seq += 1;
         seal(
             &mut state,
@@ -331,7 +331,10 @@ fn connectivity_policy_updates_in_place_and_capacity_counts_nodes() {
         )
         .unwrap();
     }
-    // The table is full, but an existing node may still be updated.
+    assert_eq!(
+        state.configured_connectivity_policies().len(),
+        MAX_MEMBERS + 1
+    );
     seq += 1;
     seal(
         &mut state,
@@ -341,34 +344,24 @@ fn connectivity_policy_updates_in_place_and_capacity_counts_nodes() {
         NOW + seq,
     )
     .unwrap();
+    let candidate = [0x77; 32];
     seq += 1;
-    let overflow = [0x77; 32];
-    assert!(matches!(
-        state.prepare(
-            Op::signed(
-                &root(),
-                claims(seq, NOW + seq, OpId::NONE, vec![]),
-                policy(overflow)
-            )
-            .unwrap(),
-            &root(),
-            NOW + seq
-        ),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
-    ));
-    assert!(!state.is_unavailable());
-    let head = state.head();
-    let overflow_seal = forge(
+    let commit = forge(
         &state,
         &root(),
         claims(seq, NOW + seq, OpId::NONE, vec![]),
-        policy(overflow),
+        policy(candidate),
         NOW + seq,
     );
-    assert!(matches!(
-        state.accept(overflow_seal),
-        Err(Error::Invalid("MANAGEMENT_CAPACITY"))
-    ));
-    assert!(state.is_unavailable());
-    assert_eq!(state.head(), head);
+    state.accept(commit).unwrap();
+    assert!(!state.is_unavailable());
+    assert_eq!(
+        state.configured_connectivity_policies().len(),
+        MAX_MEMBERS + 2
+    );
+    assert!(state.connectivity_policy(&candidate, NOW + seq).is_none());
+    let snapshot = state.compact(&root()).unwrap();
+    let mut restored = fresh();
+    restored.install_snapshot(&snapshot).unwrap();
+    assert_eq!(restored.digest().unwrap(), state.digest().unwrap());
 }
