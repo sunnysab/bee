@@ -21,13 +21,15 @@ use std::net::{IpAddr, SocketAddr};
 mod records;
 pub use records::{
     AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase, AddressRecord,
-    CapabilityGrant, CapabilityRecord, CommitRecord, ConnectivityPolicyRecord,
-    ExposureStateChange, ExposureStatus, FirewallRuleRecord, GovernanceHead, GovernanceView,
-    GuestAddressPreparation, GuestBindingStatus, GuestGrantStatusRecord, GuestResourceStatus,
-    GuestRevocationTarget, GuestStatus, ManagementSelf, MemberDetail, MemberRecord,
-    NetworkExportChunk, NodeAclRuleRecord, OperationCommit, OperationState, OperationStatus,
-    PacketAclRuleRecord, PoolRecord, PreparationState, ProxyBackendStatus, ProxyStateChange,
-    ProxyStatus, ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate,
+    CapabilityGrant, CapabilityRecord, CommitRecord, ConfigChange, ConfigChangeClassification,
+    ConfigEffective, ConfigEffectiveState, ConfigReloadState, ConfigReloadStatus, ConfigSnapshot,
+    ConfigSourceFormat, ConfigValidation, ConnectivityPolicyRecord, ExposureStateChange,
+    ExposureStatus, FirewallRuleRecord, GovernanceHead, GovernanceView, GuestAddressPreparation,
+    GuestBindingStatus, GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget,
+    GuestStatus, ManagementSelf, MemberDetail, MemberRecord, NetworkExportChunk,
+    NodeAclRuleRecord, OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord,
+    PoolRecord, PreparationState, ProxyBackendStatus, ProxyStateChange, ProxyStatus,
+    ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate,
     ServiceDelegateRecord, ServiceLifecycle, StunStartState, StunStarted,
 };
 

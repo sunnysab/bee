@@ -7,12 +7,13 @@ use bee_core::{
 };
 use bee_node::management_rpc::{
     AclEvaluation, AclRuleRecord, AddressClaimRecord, AddressRecord, CapabilityRecord, Collection,
-    CommitRecord, ConnectivityPolicyRecord, ExposureStateChange, ExposureStatus,
-    FirewallRuleRecord, GovernanceHead, GovernanceView, GuestAddressPreparation,
-    GuestGrantStatusRecord, GuestResourceStatus, GuestStatus, ManagementSelf, MemberDetail,
-    MemberRecord, Method, NetworkExportChunk, OperationStatus, PoolRecord, ProxyStateChange,
-    ProxyStatus, ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate,
-    StunStarted, PAGE_LIMIT, hex,
+    CommitRecord, ConfigReloadStatus, ConfigSnapshot, ConfigValidation,
+    ConnectivityPolicyRecord, ExposureStateChange, ExposureStatus, FirewallRuleRecord,
+    GovernanceHead, GovernanceView, GuestAddressPreparation, GuestGrantStatusRecord,
+    GuestResourceStatus, GuestStatus, ManagementSelf, MemberDetail, MemberRecord, Method,
+    NetworkExportChunk, OperationStatus, PoolRecord, ProxyStateChange, ProxyStatus,
+    ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate, StunStarted,
+    PAGE_LIMIT, hex,
 };
 use bee_node::status::{ConnectivitySummary, NodeStatusResponse};
 use serde::de::DeserializeOwned;
@@ -168,6 +169,11 @@ impl Client {
     /// 访客资源、绑定与授权声明查询接口。
     pub fn guest(&self) -> Guest<'_> {
         Guest { client: self }
+    }
+
+    /// 成员配置快照、校验与重载接口。
+    pub fn config(&self) -> Config<'_> {
+        Config { client: self }
     }
 
     /// 调用不需要幂等键的管理方法。
@@ -768,6 +774,53 @@ impl Guest<'_> {
         self.client.call_as(
             Method::GuestPrepareAddresses,
             json!({"grant": hex(grant), "index": index}),
+        )
+    }
+}
+
+/// 成员配置读取、校验与热重载。重载使用幂等写路径。
+#[derive(Clone, Copy)]
+pub struct Config<'a> {
+    client: &'a Client,
+}
+
+impl Config<'_> {
+    pub fn get(&self) -> Result<ConfigSnapshot, ClientError> {
+        self.client.call_as(Method::ConfigGet, json!({}))
+    }
+
+    pub fn validate(
+        &self,
+        base_generation: u64,
+        patch: Value,
+    ) -> Result<ConfigValidation, ClientError> {
+        self.client.call_as(
+            Method::ConfigValidate,
+            json!({"base_generation": base_generation.to_string(), "patch": patch}),
+        )
+    }
+
+    pub fn reload(
+        &self,
+        base_generation: u64,
+        patch: Value,
+        durable: bool,
+    ) -> Result<ConfigReloadStatus, ClientError> {
+        self.client.write_as(
+            Method::ConfigReload,
+            json!({
+                "base_generation": base_generation.to_string(),
+                "patch": patch,
+                "durable": durable,
+            }),
+            None,
+        )
+    }
+
+    pub fn reload_status(&self, reload_id: &str) -> Result<ConfigReloadStatus, ClientError> {
+        self.client.call_as(
+            Method::ConfigReloadStatus,
+            json!({"reload_id": reload_id}),
         )
     }
 }

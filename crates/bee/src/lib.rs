@@ -13,14 +13,17 @@ mod client;
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::management_rpc::{
     AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase, AddressRecord,
-    CapabilityGrant, CapabilityRecord, Collection, CommitRecord, ConnectivityPolicyRecord,
-    ExposureStateChange, ExposureStatus, FirewallRuleRecord, GovernanceHead, GovernanceView,
-    GuestAddressPreparation, GuestBindingStatus, GuestGrantStatusRecord, GuestResourceStatus,
-    GuestRevocationTarget, GuestStatus, ManagementSelf, MemberDetail, MemberRecord, Method,
-    NetworkExportChunk, NodeAclRuleRecord, OperationCommit, OperationState, OperationStatus,
-    PacketAclRuleRecord, PoolRecord, PreparationState, ProxyBackendStatus, ProxyStateChange,
-    ProxyStatus, ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate,
-    ServiceDelegateRecord, ServiceLifecycle, StunStartState, StunStarted,
+    CapabilityGrant, CapabilityRecord, Collection, CommitRecord, ConfigChange,
+    ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigReloadState,
+    ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation,
+    ConnectivityPolicyRecord, ExposureStateChange, ExposureStatus, FirewallRuleRecord,
+    GovernanceHead, GovernanceView, GuestAddressPreparation, GuestBindingStatus,
+    GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget, GuestStatus,
+    ManagementSelf, MemberDetail, MemberRecord, Method, NetworkExportChunk, NodeAclRuleRecord,
+    OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord, PoolRecord,
+    PreparationState, ProxyBackendStatus, ProxyStateChange, ProxyStatus, ServiceCandidateRecord,
+    ServiceDefinitionRecord, ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle,
+    StunStartState, StunStarted,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::status::{
@@ -38,8 +41,8 @@ pub use bee_node::status::{
 pub use bee_node::autonomy::{PunchCandidateStatus, PunchStatus};
 #[cfg(any(target_os = "linux", windows))]
 pub use client::{
-    Acl, Client, ClientError, Connectivity, Exposure, Firewall, Governance, Guest, Ipam, Listing,
-    Members, Network, NetworkExport, Proxy, Services,
+    Acl, Client, ClientError, Config, Connectivity, Exposure, Firewall, Governance, Guest, Ipam,
+    Listing, Members, Network, NetworkExport, Proxy, Services,
 };
 
 #[cfg(any(target_os = "linux", windows))]
