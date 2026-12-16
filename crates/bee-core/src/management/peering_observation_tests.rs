@@ -30,9 +30,9 @@ fn approve(
     key: PeeringObservationKey,
     n: u64,
     digest: u8,
-    expected_op: [u8; 32],
+    expected_op: OpId,
     enabled: bool,
-) -> [u8; 32] {
+) -> OpId {
     let action = Action::PeeringApproval(PeeringApproval {
         import_key: key.digest().unwrap(),
         generation: 1,
@@ -51,7 +51,7 @@ fn approve(
             author_seq: state.next_root_sequence().unwrap(),
             issued: 1,
             expires: PERMANENT,
-            capability_proof: [0; 32],
+            capability_proof: OpId::NONE,
             parents: vec![],
         },
         action,
@@ -117,7 +117,7 @@ fn peering_directions_count_independently() {
 fn peering_equivocation_pauses_and_survives_restart() {
     let mut s = state();
     let mut store = observed(1, 1, &s);
-    approve(&mut s, forward(), 1, 1, [0; 32], true);
+    approve(&mut s, forward(), 1, 1, OpId::NONE, true);
     assert!(store.permits(forward(), &s));
     assert!(store.observe(forward(), version(1), [2; 32], &s).unwrap());
     assert!(!store.permits(forward(), &s));
@@ -141,7 +141,7 @@ fn peering_higher_version_clears_pause_only() {
 fn peering_revocation_rejects_replayed_approval() {
     let mut s = state();
     let mut store = observed(1, 1, &s);
-    approve(&mut s, forward(), 1, 1, [0; 32], true);
+    approve(&mut s, forward(), 1, 1, OpId::NONE, true);
     store.deny(forward(), &s).unwrap();
     let mut store = PeeringObservationStore::decode(&store.encode()).unwrap();
     assert!(!store.permits(forward(), &s));
@@ -151,7 +151,7 @@ fn peering_revocation_rejects_replayed_approval() {
 fn peering_new_unapproved_declaration_does_not_restore_revocation() {
     let mut s = state();
     let mut store = observed(1, 1, &s);
-    approve(&mut s, forward(), 1, 1, [0; 32], true);
+    approve(&mut s, forward(), 1, 1, OpId::NONE, true);
     store.deny(forward(), &s).unwrap();
     store.observe(forward(), version(2), [2; 32], &s).unwrap();
     assert!(!store.permits(forward(), &s));
@@ -161,7 +161,7 @@ fn peering_new_unapproved_declaration_does_not_restore_revocation() {
 fn peering_regrant_needs_explicit_clear_and_new_approval() {
     let mut s = state();
     let mut store = observed(1, 1, &s);
-    let old = approve(&mut s, forward(), 1, 1, [0; 32], true);
+    let old = approve(&mut s, forward(), 1, 1, OpId::NONE, true);
     store.deny(forward(), &s).unwrap();
     store.observe(forward(), version(2), [2; 32], &s).unwrap();
     approve(&mut s, forward(), 2, 2, old, true);
@@ -204,7 +204,7 @@ fn peering_observation_capacity_is_bounded() {
 fn peering_new_version_requires_explicit_clear_even_without_withdrawal() {
     let mut s = state();
     let mut store = observed(1, 1, &s);
-    let old = approve(&mut s, forward(), 1, 1, [0; 32], true);
+    let old = approve(&mut s, forward(), 1, 1, OpId::NONE, true);
     store.observe(forward(), version(2), [2; 32], &s).unwrap();
     approve(&mut s, forward(), 2, 2, old, true);
     assert!(!store.permits(forward(), &s));

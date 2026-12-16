@@ -29,7 +29,7 @@ static SEEDS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
             author_seq: 1,
             issued: WALL,
             expires: PERMANENT,
-            capability_proof: [0; 32],
+            capability_proof: bee_core::management::OpId::NONE,
             parents: vec![],
         },
         author_public: ROOT,
@@ -58,7 +58,7 @@ static SEEDS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
         policy_epoch: 1,
         generation: 1,
         valid_until: WALL + 30,
-        authority_proof: [3; 32].into(),
+        authority_proof: management::OpId::from_bytes([3; 32]).into(),
         author_public: ROOT,
         signature: [0; 64],
     };

@@ -41,7 +41,7 @@ fn initialize(dir: &Path) -> (Identity, [u8; 32], u64, Value) {
             author_seq: 1,
             issued: wall,
             expires: u64::MAX,
-            capability_proof: [0; 32],
+            capability_proof: bee_core::management::OpId::NONE,
             parents: vec![],
         },
         Action::AddMember(AddMember {

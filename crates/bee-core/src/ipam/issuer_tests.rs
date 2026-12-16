@@ -40,7 +40,7 @@ impl Fixture {
                 version: 1,
                 digest: [4; 32],
                 limits: [5; 32],
-                expected_op: [0; 32],
+                expected_op: crate::management::OpId::NONE,
                 enabled: true,
             }),
         );
@@ -247,7 +247,7 @@ fn peering_issuer_ticket_owner_and_reservation_checks() {
             version: 1,
             digest: [4; 32],
             limits: [5; 32],
-            expected_op: [0; 32],
+            expected_op: crate::management::OpId::NONE,
             enabled: true,
         }),
     );

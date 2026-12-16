@@ -164,7 +164,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
                 author_seq: index as u64 + 1,
                 issued: now,
                 expires: PERMANENT,
-                capability_proof: [0; 32],
+                capability_proof: bee_core::management::OpId::NONE,
                 parents: Vec::new(),
             },
             action,

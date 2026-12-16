@@ -57,7 +57,7 @@ fn config_submit_rejection_is_counted_without_management() {
             author_seq: 1,
             issued: WALL,
             expires: PERMANENT,
-            capability_proof: [0; 32],
+            capability_proof: bee_core::management::OpId::NONE,
             parents: vec![],
         },
         Action::AddMember(AddMember {

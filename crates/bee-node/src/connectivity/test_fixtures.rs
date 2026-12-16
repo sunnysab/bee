@@ -46,7 +46,7 @@ pub(super) fn management_state(
                 author_seq: state.next_root_sequence()?,
                 issued: crate::experiment::WALL,
                 expires: PERMANENT,
-                capability_proof: [0; 32],
+                capability_proof: bee_core::management::OpId::NONE,
                 parents: vec![],
             },
             action,

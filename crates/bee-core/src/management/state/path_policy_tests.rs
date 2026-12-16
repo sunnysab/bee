@@ -44,7 +44,7 @@ fn proposal(state: &State, author: &Identity, proof: OpId, action: Action) -> Op
             issued: NOW,
             expires: PERMANENT,
             capability_proof: proof,
-            parents: if proof == [0; 32] {
+            parents: if proof == OpId::NONE {
                 vec![]
             } else {
                 vec![proof]
@@ -64,11 +64,11 @@ fn append_as(state: &mut State, author: &Identity, proof: OpId, action: Action) 
 }
 
 fn append(state: &mut State, action: Action) -> OpId {
-    append_as(state, &root(), [0; 32], action)
+    append_as(state, &root(), OpId::NONE, action)
 }
 
 fn rejected(state: &State, action: Action, code: &'static str) {
-    let op = proposal(state, &root(), [0; 32], action);
+    let op = proposal(state, &root(), OpId::NONE, action);
     assert!(
         matches!(state.prepare(op, &root(), NOW), Err(Error::Invalid(actual)) if actual == code)
     );
@@ -76,7 +76,10 @@ fn rejected(state: &State, action: Action, code: &'static str) {
 
 #[test]
 fn path_action_tags_lengths_offsets_and_enums_are_frozen() {
-    for (action, tag, length) in [(put([7; 32]), 14, 100), (remove([7; 32]), 15, 97)] {
+    for (action, tag, length) in [
+        (put(OpId::from_bytes([7; 32])), 14, 100),
+        (remove(OpId::from_bytes([7; 32])), 15, 97),
+    ] {
         let bytes = action.encode().unwrap();
         assert_eq!(bytes.len(), length);
         assert_eq!(bytes[0], tag);
@@ -97,7 +100,7 @@ fn path_action_tags_lengths_offsets_and_enums_are_frozen() {
             Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"))
         ));
     }
-    let bytes = put([0; 32]).encode().unwrap();
+    let bytes = put(OpId::NONE).encode().unwrap();
     assert_eq!(&bytes[97..], &[1, 2, 2]);
     for (offset, count) in [(97, 2), (98, 4), (99, 3)] {
         for value in 0..=u8::MAX {
@@ -119,7 +122,7 @@ fn path_action_tags_lengths_offsets_and_enums_are_frozen() {
 #[test]
 fn path_actions_reject_zero_and_self_pairs_before_signing_or_authorizing() {
     let state = fresh();
-    for action in [put([0; 32]), remove([7; 32])] {
+    for action in [put(OpId::NONE), remove(OpId::from_bytes([7; 32]))] {
         for (node, peer) in [([0; 32], PEER), (NODE, [0; 32]), (NODE, NODE)] {
             let mut invalid = action.clone();
             match &mut invalid {
@@ -137,7 +140,7 @@ fn path_actions_reject_zero_and_self_pairs_before_signing_or_authorizing() {
                 invalid.encode(),
                 Err(Error::Invalid("MANAGEMENT_BAD_PATH_POLICY"))
             ));
-            let mut op = proposal(&state, &root(), [0; 32], action.clone());
+            let mut op = proposal(&state, &root(), OpId::NONE, action.clone());
             op.action = invalid;
             assert!(matches!(
                 state.check_unsigned_authorization(&op, NOW),
@@ -150,20 +153,24 @@ fn path_actions_reject_zero_and_self_pairs_before_signing_or_authorizing() {
 #[test]
 fn path_policy_cas_is_directed_and_preserves_removal_versions() {
     let mut state = fresh();
-    rejected(&state, put([1; 32]), "PATH_POLICY_VERSION_CONFLICT");
-    rejected(&state, remove([0; 32]), "PATH_POLICY_VERSION_CONFLICT");
+    rejected(
+        &state,
+        put(OpId::from_bytes([1; 32])),
+        "PATH_POLICY_VERSION_CONFLICT",
+    );
+    rejected(&state, remove(OpId::NONE), "PATH_POLICY_VERSION_CONFLICT");
     // No membership or topology is required for a static governance policy.
-    let first = append(&mut state, put([0; 32]));
+    let first = append(&mut state, put(OpId::NONE));
     assert_eq!(state.path_policy(&NODE, &PEER).unwrap().op, first);
     assert!(state.path_policy(&PEER, &NODE).is_none());
-    rejected(&state, put([0; 32]), "PATH_POLICY_VERSION_CONFLICT");
-    rejected(&state, remove([0; 32]), "PATH_POLICY_VERSION_CONFLICT");
+    rejected(&state, put(OpId::NONE), "PATH_POLICY_VERSION_CONFLICT");
+    rejected(&state, remove(OpId::NONE), "PATH_POLICY_VERSION_CONFLICT");
     let updated = append(&mut state, put(first));
     rejected(&state, put(first), "PATH_POLICY_VERSION_CONFLICT");
     rejected(&state, remove(first), "PATH_POLICY_VERSION_CONFLICT");
     let deleted = append(&mut state, remove(updated));
     assert!(state.path_policy(&NODE, &PEER).is_none());
-    rejected(&state, put([0; 32]), "PATH_POLICY_VERSION_CONFLICT");
+    rejected(&state, put(OpId::NONE), "PATH_POLICY_VERSION_CONFLICT");
     rejected(&state, put(first), "PATH_POLICY_VERSION_CONFLICT");
     rejected(&state, put(updated), "PATH_POLICY_VERSION_CONFLICT");
     rejected(&state, remove(deleted), "PATH_POLICY_VERSION_CONFLICT");
@@ -172,7 +179,7 @@ fn path_policy_cas_is_directed_and_preserves_removal_versions() {
     let latest_delete = append(&mut state, remove(recreated));
     rejected(&state, put(deleted), "PATH_POLICY_VERSION_CONFLICT");
     append(&mut state, put(latest_delete));
-    let mut reverse = put([0; 32]);
+    let mut reverse = put(OpId::NONE);
     if let Action::PutPathPolicy(policy) = &mut reverse {
         std::mem::swap(&mut policy.node, &mut policy.peer);
     }
@@ -199,7 +206,7 @@ fn path_policy_requires_network_scoped_manage_peering_on_prepare_and_accept() {
         (MANAGE_PEERING, Scope::Network, None),
     ] {
         let mut state = fresh();
-        let first = append(&mut state, put([0; 32]));
+        let first = append(&mut state, put(OpId::NONE));
         let proof = append(
             &mut state,
             Action::GrantCapability(GrantCapability {
@@ -239,20 +246,25 @@ fn path_policy_capacity_bounds_historical_keys_but_allows_tombstone_reuse() {
     for index in 0..MAX_PATH_POLICIES {
         let mut peer = [0x55; 32];
         peer[..8].copy_from_slice(&(index as u64).to_be_bytes());
-        let mut action = put([0; 32]);
+        let mut action = put(OpId::NONE);
         if let Action::PutPathPolicy(policy) = &mut action {
             policy.peer = peer;
         }
-        state.materialize(&action, peer, PrincipalId([0; 32]), [0; 32]);
+        state.materialize(
+            &action,
+            OpId::from_bytes(peer),
+            PrincipalId([0; 32]),
+            OpId::NONE,
+        );
     }
-    let overflow = proposal(&state, &root(), [0; 32], put([0; 32]));
+    let overflow = proposal(&state, &root(), OpId::NONE, put(OpId::NONE));
     assert!(matches!(
         state.check_unsigned_authorization(&overflow, NOW),
         Err(Error::Invalid("MANAGEMENT_CAPACITY"))
     ));
-    rejected(&state, put([0; 32]), "MANAGEMENT_CAPACITY");
+    rejected(&state, put(OpId::NONE), "MANAGEMENT_CAPACITY");
     let peer = state.path_policies.keys().next().unwrap().1;
-    let mut update = put(peer);
+    let mut update = put(OpId::from_bytes(peer));
     if let Action::PutPathPolicy(policy) = &mut update {
         policy.peer = peer;
     }
@@ -265,7 +277,7 @@ fn path_policy_capacity_bounds_historical_keys_but_allows_tombstone_reuse() {
             expected_op: updated,
         }),
     );
-    rejected(&state, put([0; 32]), "MANAGEMENT_CAPACITY");
+    rejected(&state, put(OpId::NONE), "MANAGEMENT_CAPACITY");
     if let Action::PutPathPolicy(policy) = &mut update {
         policy.expected_op = updated;
     }
@@ -281,11 +293,11 @@ fn path_policy_capacity_bounds_historical_keys_but_allows_tombstone_reuse() {
 #[test]
 fn path_policy_snapshots_and_store_images_preserve_live_and_deleted_versions() {
     let mut state = fresh();
-    let first = append(&mut state, put([0; 32]));
+    let first = append(&mut state, put(OpId::NONE));
     let updated = append(&mut state, put(first));
     let before_delete = state.clone();
     let deleted = append(&mut state, remove(updated));
-    let mut reverse = put([0; 32]);
+    let mut reverse = put(OpId::NONE);
     if let Action::PutPathPolicy(policy) = &mut reverse {
         policy.node = PEER;
         policy.peer = NODE;
@@ -306,7 +318,7 @@ fn path_policy_snapshots_and_store_images_preserve_live_and_deleted_versions() {
         restored.path_policy(&PEER, &NODE),
         state.path_policy(&PEER, &NODE)
     );
-    rejected(&restored, put([0; 32]), "PATH_POLICY_VERSION_CONFLICT");
+    rejected(&restored, put(OpId::NONE), "PATH_POLICY_VERSION_CONFLICT");
     rejected(&restored, put(updated), "PATH_POLICY_VERSION_CONFLICT");
     let recreated = append(&mut restored, put(deleted));
     let image = restored.encode_store().unwrap();
@@ -325,7 +337,7 @@ fn path_policy_snapshots_and_store_images_preserve_live_and_deleted_versions() {
 #[test]
 fn legacy_snapshot_schema_is_rejected_by_snapshot_store_and_checkpoint_readers() {
     let mut state = fresh();
-    append(&mut state, put([0; 32]));
+    append(&mut state, put(OpId::NONE));
     let mut snapshot = state.compact(&root()).unwrap();
     snapshot[4..6].copy_from_slice(&1u16.to_be_bytes());
     let end = snapshot.len() - 64;
@@ -365,7 +377,7 @@ fn peering_action(key: u8, version: u64, digest: u8, expected_op: OpId, enabled:
 
 #[test]
 fn peering_approval_reference_encoding() {
-    let action = peering_action(1, 1, 2, [0; 32], true);
+    let action = peering_action(1, 1, 2, OpId::NONE, true);
     let bytes = action.encode().unwrap();
     assert_eq!(bytes.len(), 146);
     assert_eq!(bytes[0], 18);
@@ -379,7 +391,7 @@ fn peering_approval_reference_encoding() {
 #[test]
 fn peering_versions_and_removal_are_checked() {
     let mut state = fresh();
-    let first = append(&mut state, peering_action(1, 1, 2, [0; 32], true));
+    let first = append(&mut state, peering_action(1, 1, 2, OpId::NONE, true));
     rejected(
         &state,
         peering_action(1, 1, 3, first, true),
@@ -404,8 +416,8 @@ fn peering_versions_and_removal_are_checked() {
 #[test]
 fn peering_directions_and_versions_survive_restart() {
     let mut state = fresh();
-    let a = append(&mut state, peering_action(1, 3, 2, [0; 32], true));
-    let b = append(&mut state, peering_action(2, 1, 3, [0; 32], true));
+    let a = append(&mut state, peering_action(1, 3, 2, OpId::NONE, true));
+    let b = append(&mut state, peering_action(2, 1, 3, OpId::NONE, true));
     let removed = append(&mut state, peering_action(1, 3, 2, a, false));
     let image = state.encode_store().unwrap();
     let replayed = State::decode_store(&image, NET, root().public(), 1).unwrap();

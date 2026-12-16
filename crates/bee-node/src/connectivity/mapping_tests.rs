@@ -102,7 +102,7 @@ fn policy_state(node: &Node, mapping_allow: bool, member_expires: u64, with_poli
                 author_seq: index as u64 + 1,
                 issued: WALL,
                 expires: PERMANENT,
-                capability_proof: [0; 32],
+                capability_proof: bee_core::management::OpId::NONE,
                 parents: vec![],
             },
             action,

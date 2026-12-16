@@ -182,7 +182,7 @@ fn generate(path: &Path) -> Result<()> {
                     author_seq: index as u64 + 1,
                     issued,
                     expires: PERMANENT,
-                    capability_proof: [0; 32],
+                    capability_proof: bee_core::management::OpId::NONE,
                     parents: vec![],
                 },
                 action,
@@ -297,7 +297,7 @@ fn assert_fixture(path: &Path, uid: u32) -> Result<()> {
         assert_eq!(op.claims.author_seq, index as u64 + 1);
         assert!(op.claims.issued > 0 && op.claims.issued <= now);
         assert_eq!(op.claims.expires, PERMANENT);
-        assert_eq!(op.claims.capability_proof, [0; 32]);
+        assert_eq!(op.claims.capability_proof, bee_core::management::OpId::NONE);
         assert!(op.claims.parents.is_empty());
         match (index, op.action) {
             (0, Action::AddMember(member)) => {

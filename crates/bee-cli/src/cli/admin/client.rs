@@ -1,8 +1,8 @@
 //! 管理命令的分页、业务参数与结果展示。
-use super::{CliError, RESPONSE, Result, check_hex, read_bounded};
+use super::{CliError, RESPONSE, Result, read_bounded};
 use bee_core::{identity::Identity, management::OpId};
 use bee_node::{
-    management_rpc::{decode, hex},
+    management_rpc::hex,
     network_config::{self, NetworkConfig, NetworkPlan},
 };
 use serde_json::{Value, json};
@@ -24,8 +24,8 @@ impl Client {
 
     pub(super) fn author_head(&self, author: &Identity, proof: &OpId) -> Result<Value> {
         let mut params = json!({"author_public":hex(&author.public())});
-        if *proof != [0; 32] {
-            params["capability_proof"] = json!(hex(proof));
+        if *proof != OpId::NONE {
+            params["capability_proof"] = json!(proof.to_string());
         }
         self.call("management.head", params)
     }
@@ -132,15 +132,14 @@ impl Client {
         }
         Ok(())
     }
-    pub(super) fn wait(&self, id: &str, timeout: u32, materialized: bool) -> Result<Value> {
-        check_hex::<32>(id)?;
+    pub(super) fn wait(&self, id: OpId, timeout: u32, materialized: bool) -> Result<Value> {
         self.call(
             "management.wait_commit",
-            json!({"op_id":id,"timeout_ms":timeout,"require_materialized":materialized}),
+            json!({"op_id":id.to_string(),"timeout_ms":timeout,"require_materialized":materialized}),
         )
         .map_err(|mut error| {
             error.0.push_str(&format!(
-                " (OpId {id}; check with bee admin governance op-status)"
+                "。请用 bee admin governance op-status {id} 查询操作状态。"
             ));
             error
         })
@@ -172,7 +171,7 @@ impl Client {
             };
             map.insert(
                 string(&rule, "rule")?.parse().map_err(|_| RESPONSE)?,
-                decode(string(&rule, "op")?).map_err(|_| RESPONSE)?,
+                string(&rule, "op")?.parse().map_err(|_| RESPONSE)?,
             );
         }
         Ok((

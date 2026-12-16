@@ -78,7 +78,7 @@ fn proposal(root: &Identity, seq: u64, action: Action) -> Op {
             author_seq: seq,
             issued: WALL,
             expires: WALL + 60,
-            capability_proof: [0; 32],
+            capability_proof: bee_core::management::OpId::NONE,
             parents: vec![],
         },
         action,
@@ -671,11 +671,11 @@ fn management_self_reports_the_revoking_op_of_a_revoked_grant() {
         .await;
         let grants = reply["result"]["grants"].as_array().expect("grants 数组");
         assert_eq!(grants.len(), 1, "撤销不删除条目");
-        assert_eq!(grants[0]["grant"], json!(Hex(grant)));
+        assert_eq!(grants[0]["grant"], json!(grant.to_string()));
         assert_eq!(grants[0]["active"], json!(false), "撤销后不再当前有效");
         assert_eq!(
             grants[0]["revoked_by"],
-            json!(Hex(revoke_id)),
+            json!(revoke_id.to_string()),
             "被撤销的授权必须带上撤销它的 OpId"
         );
     });
@@ -728,11 +728,11 @@ fn member_proposals_and_authorized_lookup_keep_durable_distinct_method_results()
         let remove_params = json!({"signed_op":OpDto::from(remove_op.clone())});
         let mut rpc = dispatcher(&lab,0,"");
         let accepted = root(&mut lab,&mut rpc,"members.add",add_params.clone(),Some(KEY)).await;
-        assert_eq!(accepted["result"]["op_id"],json!(Hex(add_op.id().unwrap())));
+        assert_eq!(accepted["result"]["op_id"],json!(add_op.id().unwrap().to_string()));
         assert_eq!(accepted["result"]["committed"],false);
         check_error(&root(&mut lab,&mut rpc,"members.remove",add_params.clone(),Some(KEY)).await,"INVALID_ARGUMENT");
         let removed = root(&mut lab,&mut rpc,"members.remove",remove_params.clone(),Some(KEY)).await;
-        assert_eq!(removed["result"]["op_id"],json!(Hex(remove_op.id().unwrap())));
+        assert_eq!(removed["result"]["op_id"],json!(remove_op.id().unwrap().to_string()));
         drop(rpc);
         let mut fresh_rpc = dispatcher(&lab,0,"");
         assert_eq!(root(&mut lab,&mut fresh_rpc,"members.add",add_params.clone(),Some(KEY)).await,accepted);
@@ -2202,7 +2202,7 @@ fn node_status_reports_management_capacity_without_authorization() {
                     author_seq: seq,
                     issued: at,
                     expires: PERMANENT,
-                    capability_proof: [0; 32],
+                    capability_proof: bee_core::management::OpId::NONE,
                     parents: vec![],
                 },
                 action,

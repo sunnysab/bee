@@ -9,7 +9,9 @@
 
 mod codec;
 mod id;
-pub use id::{AddressClaimId, CommitId, IdentifierError, PoolId, RealmId, ResourceId, RuleId};
+pub use id::{
+    AddressClaimId, CommitId, IdentifierError, OpId, PoolId, RealmId, ResourceId, RuleId,
+};
 mod packet_acl;
 mod peering;
 mod peering_observations;
@@ -37,8 +39,6 @@ use crate::{NetworkId, NodeId};
 use std::net::IpAddr;
 
 pub use state::{Salvage, State};
-
-pub type OpId = [u8; 32];
 
 /// `u64::MAX` validity: the default for configuration, administrators and members.
 pub const PERMANENT: u64 = u64::MAX;

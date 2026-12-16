@@ -576,7 +576,7 @@ impl State {
         }
         if let Err(error) = self.check_author(&commit.op, &id) {
             self.isolated.insert(commit.op.principal());
-            self.diagnose("MANAGEMENT_AUTHOR_EQUIVOCATION", id);
+            self.diagnose("MANAGEMENT_AUTHOR_EQUIVOCATION", *id.as_bytes());
             return Err(error);
         }
         self.check(&commit.op, commit.committed_at)?;
@@ -849,7 +849,7 @@ impl State {
     fn authority(&self, op: &Op, at: u64) -> Result<(u16, Scope)> {
         let author = op.principal();
         let proof = op.claims.capability_proof;
-        if proof == [0; 32] {
+        if proof == OpId::NONE {
             if author != principal_id(&self.root) {
                 return Err(Error::Invalid("MANAGEMENT_PROOF_REQUIRED"));
             }
@@ -882,7 +882,7 @@ impl State {
             if at < entry.grant.not_before || at >= entry.grant.expires {
                 return Err(Error::Invalid("MANAGEMENT_EXPIRED_CAPABILITY"));
             }
-            if entry.proof == [0; 32] {
+            if entry.proof == OpId::NONE {
                 return Ok(target);
             }
             cursor = entry.proof;
@@ -898,7 +898,7 @@ impl State {
                 break;
             };
             len += 1;
-            if entry.proof == [0; 32] {
+            if entry.proof == OpId::NONE {
                 break;
             }
             cursor = entry.proof;
@@ -916,7 +916,7 @@ impl State {
             if entry.author == author {
                 return Ok(true);
             }
-            if entry.proof == [0; 32] {
+            if entry.proof == OpId::NONE {
                 break;
             }
             cursor = entry.proof;
@@ -970,7 +970,7 @@ impl State {
     }
 
     fn missing_firewall_parent(&self, op: &Op, expected: OpId) -> bool {
-        expected != [0; 32]
+        expected != OpId::NONE
             && !self.ops.contains_key(&expected)
             && op.claims.parents.contains(&expected)
     }
@@ -983,7 +983,7 @@ impl State {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_ESCALATION"));
                 }
                 let proof = op.claims.capability_proof;
-                if proof != [0; 32] {
+                if proof != OpId::NONE {
                     let parent = self
                         .capabilities
                         .get(&proof)
@@ -1112,7 +1112,7 @@ impl State {
                 }
                 let current = self
                     .firewall_rule_version(&put.rule.context, &put.rule.rule)
-                    .unwrap_or([0; 32]);
+                    .unwrap_or(OpId::NONE);
                 check_firewall_version(op, put.expected_op, current)?;
             }
             Action::RemoveFirewallRule(remove) => {
@@ -1192,7 +1192,7 @@ impl State {
                     return Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"));
                 }
                 let current = self.peering_approvals.get(&approval.import_key);
-                if approval.expected_op != current.map_or([0; 32], |entry| entry.op) {
+                if approval.expected_op != current.map_or(OpId::NONE, |entry| entry.op) {
                     return Err(Error::Invalid("PEERING_VERSION_CONFLICT"));
                 }
                 if let Some(entry) = current {
@@ -1216,7 +1216,8 @@ impl State {
                 }
                 super::codec::validate_path_pair(&policy.node, &policy.peer)?;
                 let current = self.path_policies.get(&(policy.node, policy.peer));
-                let expected = current.map_or([0; 32], |entry| entry.deleted.unwrap_or(entry.op));
+                let expected =
+                    current.map_or(OpId::NONE, |entry| entry.deleted.unwrap_or(entry.op));
                 if policy.expected_op != expected {
                     return Err(Error::Invalid("PATH_POLICY_VERSION_CONFLICT"));
                 }
@@ -1538,7 +1539,7 @@ fn check_firewall_version(op: &Op, expected: OpId, current: OpId) -> Result<()> 
     if expected != current {
         return Err(Error::Invalid("FIREWALL_RULE_VERSION_CONFLICT"));
     }
-    if expected != [0; 32] && !op.claims.parents.contains(&expected) {
+    if expected != OpId::NONE && !op.claims.parents.contains(&expected) {
         return Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"));
     }
     Ok(())

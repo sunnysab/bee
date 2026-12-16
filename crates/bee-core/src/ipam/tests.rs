@@ -51,7 +51,7 @@ fn op_claims(seq: u64) -> OperationClaims {
         author_seq: seq,
         issued: NOW,
         expires: PERMANENT,
-        capability_proof: [0; 32],
+        capability_proof: crate::management::OpId::NONE,
         parents: vec![],
     }
 }

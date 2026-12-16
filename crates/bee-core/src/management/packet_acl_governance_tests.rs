@@ -112,7 +112,7 @@ fn packet_action_exact_layout_and_rejects_noncanonical_values() {
     assert!(Action::PutPacketAclRule(bad).encode().is_err());
     let remove = Action::RemovePacketAclRule(RemovePacketAclRule {
         rule: [1; 16].try_into().unwrap(),
-        expected: [4; 32],
+        expected: OpId::from_bytes([4; 32]),
     });
     assert_eq!(remove.encode().unwrap().len(), 49);
     assert_eq!(Action::decode(&remove.encode().unwrap()).unwrap(), remove);
@@ -127,7 +127,7 @@ fn authorization_cas_expiry_and_snapshot_preserve_packet_rules() {
         &mut state,
         &root,
         &root,
-        claims(1, [0; 32], vec![]),
+        claims(1, OpId::NONE, vec![]),
         Action::GrantCapability(GrantCapability {
             subject: principal_id(&admin.public()),
             mask: MANAGE_ACL,
@@ -187,7 +187,7 @@ fn authorization_cas_expiry_and_snapshot_preserve_packet_rules() {
             &mut restored,
             &root,
             &root,
-            claims(2, [0; 32], vec![]),
+            claims(2, OpId::NONE, vec![]),
             remove.clone()
         ),
         Err(Error::Invalid("MANAGEMENT_RULE_EXPECTED_NOT_PARENT"))
@@ -196,7 +196,7 @@ fn authorization_cas_expiry_and_snapshot_preserve_packet_rules() {
         &mut restored,
         &root,
         &root,
-        claims(2, [0; 32], vec![id]),
+        claims(2, OpId::NONE, vec![id]),
         remove.clone(),
     )
     .unwrap();
@@ -206,7 +206,7 @@ fn authorization_cas_expiry_and_snapshot_preserve_packet_rules() {
             &mut restored,
             &root,
             &root,
-            claims(3, [0; 32], vec![id]),
+            claims(3, OpId::NONE, vec![id]),
             remove
         ),
         Err(Error::Invalid("MANAGEMENT_RULE_REMOVED"))
@@ -225,7 +225,7 @@ fn packet_rule_removal_requires_latest_version() {
         &mut state,
         &root,
         &root,
-        claims(1, [0; 32], vec![]),
+        claims(1, OpId::NONE, vec![]),
         Action::PutPacketAclRule(rule()),
     )
     .unwrap();
@@ -235,7 +235,7 @@ fn packet_rule_removal_requires_latest_version() {
         &mut state,
         &root,
         &root,
-        claims(2, [0; 32], vec![]),
+        claims(2, OpId::NONE, vec![]),
         Action::PutPacketAclRule(updated),
     )
     .unwrap();
@@ -248,7 +248,7 @@ fn packet_rule_removal_requires_latest_version() {
             &mut state,
             &root,
             &root,
-            claims(3, [0; 32], vec![first]),
+            claims(3, OpId::NONE, vec![first]),
             stale
         ),
         Err(Error::Invalid("MANAGEMENT_STALE_RULE_EXPECTED"))
@@ -261,7 +261,7 @@ fn packet_rule_removal_requires_latest_version() {
         &mut state,
         &root,
         &root,
-        claims(3, [0; 32], vec![current]),
+        claims(3, OpId::NONE, vec![current]),
         removal,
     )
     .unwrap();
@@ -277,7 +277,7 @@ fn packet_rule_capacity_includes_deleted_ids() {
     };
     let root = Identity::generate().unwrap();
     let mut state = State::new(NET, root.public(), 1).unwrap();
-    let mut first = [0; 32];
+    let mut first = OpId::NONE;
     for n in 1..=MAX_PACKET_RULES {
         let mut item = rule();
         item.rule = id_for(n as u16);
@@ -285,7 +285,7 @@ fn packet_rule_capacity_includes_deleted_ids() {
             &mut state,
             &root,
             &root,
-            claims(n as u64, [0; 32], vec![]),
+            claims(n as u64, OpId::NONE, vec![]),
             Action::PutPacketAclRule(item),
         )
         .unwrap();
@@ -298,7 +298,7 @@ fn packet_rule_capacity_includes_deleted_ids() {
         &mut state,
         &root,
         &root,
-        claims(257, [0; 32], vec![first]),
+        claims(257, OpId::NONE, vec![first]),
         Action::RemovePacketAclRule(RemovePacketAclRule {
             rule: key,
             expected: first,
@@ -312,7 +312,7 @@ fn packet_rule_capacity_includes_deleted_ids() {
             &mut state,
             &root,
             &root,
-            claims(258, [0; 32], vec![]),
+            claims(258, OpId::NONE, vec![]),
             Action::PutPacketAclRule(extra)
         ),
         Err(Error::Invalid("MANAGEMENT_CAPACITY"))
@@ -332,7 +332,7 @@ fn packet_rules_require_network_scope() {
         &mut state,
         &root,
         &root,
-        claims(1, [0; 32], vec![]),
+        claims(1, OpId::NONE, vec![]),
         Action::GrantCapability(GrantCapability {
             subject: principal_id(&admin.public()),
             mask: MANAGE_ACL,
@@ -358,7 +358,7 @@ fn packet_rules_require_network_scope() {
             &root,
             &admin,
             claims(1, proof, vec![proof]),
-            firewall_put([0; 32]),
+            firewall_put(OpId::NONE),
         ),
         Err(Error::Invalid("MANAGEMENT_SCOPE_FORBIDDEN"))
     ));
@@ -396,8 +396,8 @@ fn firewall_remove(expected_op: OpId) -> Action {
 #[test]
 fn firewall_action_layout_is_canonical() {
     for (action, tag, length) in [
-        (firewall_put([4; 32]), 16, 140),
-        (firewall_remove([4; 32]), 17, 81),
+        (firewall_put(OpId::from_bytes([4; 32])), 16, 140),
+        (firewall_remove(OpId::from_bytes([4; 32])), 17, 81),
     ] {
         let bytes = action.encode().unwrap();
         assert_eq!((bytes[0], bytes.len()), (tag, length));
@@ -425,8 +425,8 @@ fn firewall_action_layout_is_canonical() {
             }
         }
     }
-    assert!(firewall_remove([0; 32]).encode().is_err());
-    let Action::PutFirewallRule(mut put) = firewall_put([0; 32]) else {
+    assert!(firewall_remove(OpId::NONE).encode().is_err());
+    let Action::PutFirewallRule(mut put) = firewall_put(OpId::NONE) else {
         unreachable!()
     };
     put.rule.protocol = 1;
@@ -442,7 +442,7 @@ fn firewall_governance_rejects_echo_reply_rules() {
     let root = Identity::generate().unwrap();
     for (protocol, request, reply) in [(1, 8, 0), (58, 128, 129)] {
         let mut state = State::new(NET, root.public(), 1).unwrap();
-        let Action::PutFirewallRule(mut put) = firewall_put([0; 32]) else {
+        let Action::PutFirewallRule(mut put) = firewall_put(OpId::NONE) else {
             unreachable!()
         };
         if protocol == 58 {
@@ -457,7 +457,7 @@ fn firewall_governance_rejects_echo_reply_rules() {
                 &mut state,
                 &root,
                 &root,
-                claims(1, [0; 32], vec![]),
+                claims(1, OpId::NONE, vec![]),
                 Action::PutFirewallRule(put.clone())
             ),
             Err(Error::Invalid("MANAGEMENT_BAD_FIREWALL_RULE"))
@@ -467,7 +467,7 @@ fn firewall_governance_rejects_echo_reply_rules() {
             &mut state,
             &root,
             &root,
-            claims(1, [0; 32], vec![]),
+            claims(1, OpId::NONE, vec![]),
             Action::PutFirewallRule(put),
         )
         .unwrap();
@@ -483,7 +483,7 @@ fn firewall_governance_requires_causal_version_and_recovers_removal() {
         &mut state,
         &root,
         &root,
-        claims(1, [0; 32], vec![]),
+        claims(1, OpId::NONE, vec![]),
         Action::GrantCapability(GrantCapability {
             subject: principal_id(&admin.public()),
             mask: MANAGE_ACL,
@@ -498,7 +498,7 @@ fn firewall_governance_requires_causal_version_and_recovers_removal() {
         &root,
         &admin,
         claims(1, proof, vec![proof]),
-        firewall_put([0; 32]),
+        firewall_put(OpId::NONE),
     )
     .unwrap();
     assert_eq!(state.configured_firewall_rules(&[8; 32]).len(), 1);
@@ -538,7 +538,7 @@ fn firewall_governance_requires_causal_version_and_recovers_removal() {
             &mut restored,
             &root,
             &root,
-            claims(2, [0; 32], vec![put]),
+            claims(2, OpId::NONE, vec![put]),
             firewall_put(put)
         ),
         Err(Error::Invalid("FIREWALL_RULE_VERSION_CONFLICT"))
@@ -547,7 +547,7 @@ fn firewall_governance_requires_causal_version_and_recovers_removal() {
         &mut restored,
         &root,
         &root,
-        claims(2, [0; 32], vec![removed]),
+        claims(2, OpId::NONE, vec![removed]),
         firewall_put(removed),
     )
     .unwrap();

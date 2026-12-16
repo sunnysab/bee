@@ -150,7 +150,7 @@ fn apply(
         author_seq: state.next_root_sequence()?,
         issued: wall,
         expires,
-        capability_proof: [0; 32],
+        capability_proof: bee_core::management::OpId::NONE,
         parents: Vec::new(),
     };
     let op = Op::signed(governance, claims, action)?;

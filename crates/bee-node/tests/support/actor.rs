@@ -162,7 +162,7 @@ pub(super) fn prepare_management(
                 author_seq: state.next_root_sequence().unwrap(),
                 issued: wall,
                 expires: wall + 3600,
-                capability_proof: [0; 32],
+                capability_proof: bee_core::management::OpId::NONE,
                 parents: vec![],
             },
             action,

@@ -115,7 +115,7 @@ macro_rules! identifier_conversions {
         }
     )+};
 }
-identifier_conversions!(AddressClaimId, PoolId, RealmId, ResourceId, RuleId);
+identifier_conversions!(OpId, AddressClaimId, PoolId, RealmId, ResourceId, RuleId);
 
 impl From<PrincipalId> for Hex<32> {
     fn from(value: PrincipalId) -> Self {
@@ -389,11 +389,11 @@ macro_rules! actions {
 
 actions! {
     GrantCapability => GrantCapability { subject: Hex<32>, mask: u16, scope: ScopeDto, not_before: Decimal, expires: Decimal },
-    RevokeCapability => RevokeCapability { grant: Hex<32> },
+    RevokeCapability => RevokeCapability { grant: Identifier<OpId> },
     AddMember => AddMember { node: Hex<32>, expires: Decimal, relay: bool, data: bool },
     RemoveMember => RemoveMember { node: Hex<32> },
     PutAclRule => PutAclRule { rule: Identifier<RuleId>, subject: Hex<32>, resource: Identifier<ResourceId>, effect: EffectName, valid_until: Decimal },
-    RemoveAclRule => RemoveAclRule { rule: Identifier<RuleId>, expected: Hex<32> },
+    RemoveAclRule => RemoveAclRule { rule: Identifier<RuleId>, expected: Identifier<OpId> },
     SetIpPool => SetIpPool { pool: Identifier<PoolId>, realm: Identifier<RealmId>, address: IpAddr, prefix_len: u8, kind: PoolKindName, lease_secs: u32 },
     ReserveAddress => ReserveAddress { claim: Identifier<AddressClaimId>, realm: Identifier<RealmId>, pool: Identifier<PoolId>, node: Hex<32>, address: IpAddr, kind: AddressClaimKindName, generation: Decimal, valid_until: Decimal },
     ReleaseAddress => ReleaseAddress { claim: Identifier<AddressClaimId> },
@@ -401,12 +401,12 @@ actions! {
     SetConnectivityPolicy => SetConnectivityPolicy { node: Hex<32>, mapping_allow: bool, dht_allow: DhtModeName },
     PutPacketAclRule => PacketFilterRule { rule: Identifier<RuleId>, priority: u16, src: Selector, dst: Selector, proto: PacketProtocol,
         src_port_start: u16, src_port_end: u16, dst_port_start: u16, dst_port_end: u16, effect: EffectName, valid_until: Decimal },
-    RemovePacketAclRule => RemovePacketAclRule { rule: Identifier<RuleId>, expected: Hex<32> },
-    PutPathPolicy => PutPathPolicy { node: Hex<32>, peer: Hex<32>, expected_op: Hex<32>, enforcement: EnforcementName, route: RoutePolicyName, family: PathFamilyName },
-    RemovePathPolicy => RemovePathPolicy { node: Hex<32>, peer: Hex<32>, expected_op: Hex<32> },
-    PutFirewallRule => PutFirewallRule { rule: FirewallRuleDto, expected_op: Hex<32> },
-    RemoveFirewallRule => RemoveFirewallRule { context: Hex<32>, rule: Identifier<RuleId>, expected_op: Hex<32> },
-    PeeringApproval => PeeringApproval { import_key: Hex<32>, generation: Decimal, version: Decimal, digest: Hex<32>, limits: Hex<32>, expected_op: Hex<32>, enabled: bool },
+    RemovePacketAclRule => RemovePacketAclRule { rule: Identifier<RuleId>, expected: Identifier<OpId> },
+    PutPathPolicy => PutPathPolicy { node: Hex<32>, peer: Hex<32>, expected_op: Identifier<OpId>, enforcement: EnforcementName, route: RoutePolicyName, family: PathFamilyName },
+    RemovePathPolicy => RemovePathPolicy { node: Hex<32>, peer: Hex<32>, expected_op: Identifier<OpId> },
+    PutFirewallRule => PutFirewallRule { rule: FirewallRuleDto, expected_op: Identifier<OpId> },
+    RemoveFirewallRule => RemoveFirewallRule { context: Hex<32>, rule: Identifier<RuleId>, expected_op: Identifier<OpId> },
+    PeeringApproval => PeeringApproval { import_key: Hex<32>, generation: Decimal, version: Decimal, digest: Hex<32>, limits: Hex<32>, expected_op: Identifier<OpId>, enabled: bool },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -417,8 +417,8 @@ pub struct OperationClaimsDto {
     pub author_seq: Decimal,
     pub issued: Decimal,
     pub expires: Decimal,
-    pub capability_proof: Hex<32>,
-    pub parents: Vec<Hex<32>>,
+    pub capability_proof: Identifier<OpId>,
+    pub parents: Vec<Identifier<OpId>>,
 }
 impl From<OperationClaims> for OperationClaimsDto {
     fn from(claims: OperationClaims) -> Self {
@@ -428,8 +428,8 @@ impl From<OperationClaims> for OperationClaimsDto {
             author_seq: Decimal(claims.author_seq),
             issued: Decimal(claims.issued),
             expires: Decimal(claims.expires),
-            capability_proof: Hex(claims.capability_proof),
-            parents: claims.parents.into_iter().map(Hex).collect(),
+            capability_proof: Identifier(claims.capability_proof),
+            parents: claims.parents.into_iter().map(Identifier).collect(),
         }
     }
 }

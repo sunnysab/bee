@@ -29,7 +29,7 @@ fn term(value: Option<&str>) -> Result<u64> {
 }
 struct SigningOptions<'a> {
     signer: &'a str,
-    proof: [u8; 32],
+    proof: OpId,
     wait: bool,
     timeout: u32,
 }
@@ -38,10 +38,9 @@ impl<'a> SigningOptions<'a> {
         let signer = args.get("--signer")?;
         let proof = args
             .take("--proof")
-            .map(decode)
-            .transpose()
-            .map_err(|_| BAD)?
-            .unwrap_or_default();
+            .map(str::parse::<OpId>)
+            .transpose()?
+            .unwrap_or(OpId::NONE);
         let wait = args.flag("--wait");
         let timeout = timeout(args)?;
         Ok(Self {
@@ -63,7 +62,8 @@ impl<'a> SigningOptions<'a> {
         let head = client.author_head(&author, &self.proof)?;
         let network = decode(string(&head, "network")?)?;
         let epoch = number(string(&head, "epoch")?)?;
-        if self.proof == [0; 32] && author.public() != decode(string(&head, "governance_public")?)?
+        if self.proof == OpId::NONE
+            && author.public() != decode(string(&head, "governance_public")?)?
         {
             return Err("委托签名需要指定 --proof OP_ID".into());
         }
@@ -98,13 +98,13 @@ impl Writer {
         method: &str,
         action: Action,
         wait: bool,
-    ) -> Result<(String, Value)> {
+    ) -> Result<(OpId, Value)> {
         let issued = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "CLOCK_UNAVAILABLE")?
             .as_secs();
         let mut parents = BTreeSet::new();
-        if self.proof != [0; 32] {
+        if self.proof != OpId::NONE {
             parents.insert(self.proof);
         }
         match &action {
@@ -117,10 +117,10 @@ impl Writer {
             Action::RemovePacketAclRule(remove) => {
                 parents.insert(remove.expected);
             }
-            Action::PutFirewallRule(put) if put.expected_op != [0; 32] => {
+            Action::PutFirewallRule(put) if put.expected_op != OpId::NONE => {
                 parents.insert(put.expected_op);
             }
-            Action::RemoveFirewallRule(remove) if remove.expected_op != [0; 32] => {
+            Action::RemoveFirewallRule(remove) if remove.expected_op != OpId::NONE => {
                 parents.insert(remove.expected_op);
             }
             _ => {}
@@ -154,7 +154,7 @@ impl Writer {
             return Err("MANAGEMENT_SIGNING_INPUT_MISMATCH".into());
         }
         op.signature = self.author.sign(&input);
-        let id = hex(&op.id()?);
+        let id = op.id()?;
         let signed_op = OpDto::from(op);
         let params = match prepared {
             Some(prepared) => {
@@ -166,7 +166,7 @@ impl Writer {
             error.0.push_str(&format!(" (OpId {id})"));
             error
         })?;
-        if result["op_id"] != id {
+        if result["op_id"] != id.to_string() {
             return Err(CliError(format!("{RESPONSE} (OpId {id})"), 1));
         }
         if !self.has_root() && result["committed"] != true {
@@ -174,7 +174,7 @@ impl Writer {
             result["external_root_required"] = json!(true);
         }
         if wait {
-            result = client.wait(&id, self.timeout, false)?;
+            result = client.wait(id, self.timeout, false)?;
         }
         Ok((id, result))
     }
@@ -247,7 +247,7 @@ fn capability_action(args: &mut Args<'_>, grant: bool) -> Result<Action> {
         })
     } else {
         Action::RevokeCapability(gov::RevokeCapability {
-            grant: decode(args.get("--capability")?).map_err(|_| BAD)?,
+            grant: args.get("--capability")?.parse()?,
         })
     };
     action.encode().map_err(|_| BAD)?;
@@ -263,8 +263,8 @@ fn firewall_ports(value: Option<&str>) -> Result<(u16, u16)> {
 }
 
 fn existing_op(text: &str) -> Result<OpId> {
-    let op = decode(text).map_err(|_| BAD)?;
-    if op == [0; 32] {
+    let op: OpId = text.parse()?;
+    if op == OpId::NONE {
         return Err(BAD.into());
     }
     Ok(op)
@@ -286,7 +286,10 @@ fn firewall_action(args: &mut Args<'_>, remove: bool) -> Result<Action> {
         args.take("--rule"),
         args.take("--expected-op"),
     ) {
-        (true, None, None) => (gov::RuleId::try_from(bee_core::random::<16>()?)?, [0; 32]),
+        (true, None, None) => (
+            gov::RuleId::try_from(bee_core::random::<16>()?)?,
+            OpId::NONE,
+        ),
         (false, Some(rule), Some(expected)) => (rule.parse()?, existing_op(expected)?),
         _ => return Err(BAD.into()),
     };
@@ -382,7 +385,7 @@ fn governance_action(
             let rule_id = rule.parse()?;
             let packet = *action == "remove-packet";
             let expected = match args.take("--expected") {
-                Some(id) => decode(id).map_err(|_| BAD)?,
+                Some(id) => id.parse()?,
                 None => {
                     let list = client.all("acl.rules")?;
                     let kind = if packet { "packet" } else { "node" };
@@ -391,7 +394,7 @@ fn governance_action(
                         .iter()
                         .find(|row| row["kind"] == kind && row["rule"] == rule)
                         .ok_or("ACL_RULE_NOT_FOUND")?;
-                    decode(string(row, "op")?).map_err(|_| RESPONSE)?
+                    string(row, "op")?.parse().map_err(|_| RESPONSE)?
                 }
             };
             if packet {
@@ -478,7 +481,7 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
             let more = actions.peek().is_some();
             let wait = writer.wait || more;
             let (id, result) = writer.submit(client, "management.submit_op", action, wait)?;
-            submitted.push(id);
+            submitted.push(id.to_string());
             if more {
                 let head = client.author_head(&writer.author, &writer.proof)?;
                 if head["commit_id"] != result["commit"]["commit_id"] {

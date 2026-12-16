@@ -805,7 +805,7 @@ type Stop = (Sender<Value>, Value, Option<(Journal, Trail)>, String);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wait {
-    op_id: Hex<32>,
+    op_id: crate::management_rpc::Identifier<OpId>,
     timeout_ms: u32,
     #[serde(default)]
     require_materialized: bool,
@@ -2678,12 +2678,12 @@ impl Dispatcher {
                     .filter(|(_, grant, _)| grant.subject == principal)
                     .map(|(id, grant, revoked)| {
                         json!({
-                            "grant": hex(&id),
+                            "grant": id.to_string(),
                             "mask": grant.mask,
                             "scope": ScopeDto::from(grant.scope),
                             "not_before": grant.not_before.to_string(),
                             "expires": grant.expires.to_string(),
-                            "revoked_by": revoked.map(|id| hex(&id)),
+                            "revoked_by": revoked.map(|id| id.to_string()),
                             "active": state.capability(&id, wall).is_some(),
                         })
                     })
@@ -2701,7 +2701,7 @@ impl Dispatcher {
             }
             "management.op_status" => {
                 fields(&params, &["op_id"])?;
-                op_status(node, &key(&params, "op_id")?)
+                op_status(node, &OpId::from_bytes(key(&params, "op_id")?))
             }
             "management.prepare_op" => {
                 let op = typed::<PrepareOp>(params)?.into_unsigned();
@@ -2745,7 +2745,7 @@ impl Dispatcher {
                     crate::management::log_governance_action(&action, "rejected", Some(reason));
                 }
                 submitted?;
-                Ok(json!({"op_id":hex(&id),"state":"queued","committed":false}))
+                Ok(json!({"op_id":id.to_string(),"state":"queued","committed":false}))
             }
             "members.get" => {
                 fields(&params, &["node"])?;
@@ -3151,16 +3151,16 @@ impl Dispatcher {
                 }
                 "members.list" => state.configured_members().into_iter().map(member_value).collect(),
                 "acl.rules" => acl_values(state)?,
-                "ipam.pools" => state.pools().into_iter().map(|p| json!({"pool":p.pool.to_string(),"realm":p.realm.to_string(),"address":p.address,"prefix_len":p.prefix_len,"kind":PoolKindName::from(p.kind),"lease_secs":p.lease_secs,"op":hex(&p.op)})).collect(),
-                "ipam.claims" => state.claims().into_iter().map(|c| json!({"claim":c.claim.to_string(),"realm":c.realm.to_string(),"pool":c.pool.to_string(),"node":hex(&c.node),"address":c.address,"kind":AddressClaimKindName::from(c.kind),"generation":c.generation.to_string(),"valid_until":c.valid_until.to_string(),"op":hex(&c.op)})).collect(),
+                "ipam.pools" => state.pools().into_iter().map(|p| json!({"pool":p.pool.to_string(),"realm":p.realm.to_string(),"address":p.address,"prefix_len":p.prefix_len,"kind":PoolKindName::from(p.kind),"lease_secs":p.lease_secs,"op":p.op.to_string()})).collect(),
+                "ipam.claims" => state.claims().into_iter().map(|c| json!({"claim":c.claim.to_string(),"realm":c.realm.to_string(),"pool":c.pool.to_string(),"node":hex(&c.node),"address":c.address,"kind":AddressClaimKindName::from(c.kind),"generation":c.generation.to_string(),"valid_until":c.valid_until.to_string(),"op":c.op.to_string()})).collect(),
                 "ipam.addresses" => {
                     let mut address_view = node.address_view().ok_or(UNAVAILABLE)?;
                     address_view.entries.sort_unstable_by_key(|entry| entry.id);
                     address_view.entries.into_iter().map(|a| json!({"claim":a.id.to_string(),"node":hex(&a.node),"pool":a.pool.to_string(),"address":a.address,"kind":AddressClaimKindName::from(a.kind),"phase":format!("{:?}",a.phase).to_ascii_lowercase(),"valid_until":a.valid_until.to_string(),"proof":hex(a.authority_proof.as_bytes())})).collect()
                 }
-                "management.capabilities" => state.configured_capabilities().map(|(id,g,revoked)| json!({"grant":hex(&id),"subject":hex(&g.subject.0),"mask":g.mask,"scope":ScopeDto::from(g.scope),"not_before":g.not_before.to_string(),"expires":g.expires.to_string(),"revoked_by":revoked.map(|id|hex(&id)),"active":state.capability(&id,wall).is_some()})).collect(),
-                "management.connectivity_policies" => state.configured_connectivity_policies().into_iter().map(|p| json!({"node":hex(&p.node),"mapping_allow":p.mapping_allow,"dht_allow":DhtModeName::from(p.dht_allow),"op":hex(&p.op)})).collect(),
-                "management.firewall_rules" => state.configured_all_firewall_rules().into_iter().map(|(rule, op)| json!({"rule":FirewallRuleDto::from(rule),"op":hex(&op)})).collect(),
+                "management.capabilities" => state.configured_capabilities().map(|(id,g,revoked)| json!({"grant":id.to_string(),"subject":hex(&g.subject.0),"mask":g.mask,"scope":ScopeDto::from(g.scope),"not_before":g.not_before.to_string(),"expires":g.expires.to_string(),"revoked_by":revoked.map(|id|id.to_string()),"active":state.capability(&id,wall).is_some()})).collect(),
+                "management.connectivity_policies" => state.configured_connectivity_policies().into_iter().map(|p| json!({"node":hex(&p.node),"mapping_allow":p.mapping_allow,"dht_allow":DhtModeName::from(p.dht_allow),"op":p.op.to_string()})).collect(),
+                "management.firewall_rules" => state.configured_all_firewall_rules().into_iter().map(|(rule, op)| json!({"rule":FirewallRuleDto::from(rule),"op":op.to_string()})).collect(),
                 "network.export" => {
                     let text = network_config::export_network_toml(state, state.network(), state.epoch(), node.config_realm())?;
                     let mut items = Vec::new();
@@ -3663,7 +3663,7 @@ fn authorize(
             } else if params.get("author_public").is_some()
                 && params.get("capability_proof").is_some()
             {
-                let proof = key::<32>(params, "capability_proof")?;
+                let proof = OpId::from_bytes(key(params, "capability_proof")?);
                 state
                     .capability(&proof, wall)
                     .is_some_and(|grant| grant.subject == principal)
@@ -4007,7 +4007,7 @@ fn op_status(node: &Node, id: &OpId) -> Outcome {
             .map(|id| json!({"seq":seq.to_string(),"commit_id":id.to_string()}))
     });
     Ok(
-        json!({"op_id":hex(id),"state":if seq.is_some() {"committed"} else if node.config_proposal_queued(id) {"queued"} else {"unknown"},
+        json!({"op_id":id.to_string(),"state":if seq.is_some() {"committed"} else if node.config_proposal_queued(id) {"queued"} else {"unknown"},
         "committed":seq.is_some(),"commit":commit,"materialized":seq.is_some()&&node.management_ready(),
         "business_materialized":seq.is_some()&&node.kernel_route_version().is_some(),"head":head(node,state)?}),
     )
@@ -4046,15 +4046,15 @@ fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {
 /// 只存 NodeID，而 `NodeId = BLAKE3("mesh-node-id-v1\0" ‖ 公钥)` 是单向的，从 NodeID
 /// 推不出公钥，也就推不出 `principal_id(公钥)`。字段保留在响应里是为形状稳定，不是占位。
 fn member_value(m: MemberView) -> Value {
-    json!({"node":hex(&m.node),"resource":node_resource(&m.node).to_string(),"principal":Value::Null,"expires":m.expires.to_string(),"relay":m.relay,"data":m.data,"op":hex(&m.op)})
+    json!({"node":hex(&m.node),"resource":node_resource(&m.node).to_string(),"principal":Value::Null,"expires":m.expires.to_string(),"relay":m.relay,"data":m.data,"op":m.op.to_string()})
 }
 fn acl_values(state: &State) -> Result<Vec<Value>> {
-    let mut result: Vec<_> = state.rules().into_iter().map(|r| json!({"kind":"node","rule":r.rule.to_string(),"subject":hex(&r.subject),"resource":r.resource.to_string(),"effect":EffectName::from(r.effect),"valid_until":r.valid_until.to_string(),"op":hex(&r.op)})).collect();
+    let mut result: Vec<_> = state.rules().into_iter().map(|r| json!({"kind":"node","rule":r.rule.to_string(),"subject":hex(&r.subject),"resource":r.resource.to_string(),"effect":EffectName::from(r.effect),"valid_until":r.valid_until.to_string(),"op":r.op.to_string()})).collect();
     for (rule, op) in state.configured_packet_acls() {
         let mut row = encode(ActionDto::from(Action::PutPacketAclRule(rule)))?;
         row.as_object_mut().expect("action object").remove("type");
         row["kind"] = json!("packet");
-        row["op"] = json!(hex(&op));
+        row["op"] = json!(op.to_string());
         result.push(row);
     }
     Ok(result)

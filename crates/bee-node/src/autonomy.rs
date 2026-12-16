@@ -2763,7 +2763,7 @@ pub(crate) mod tests {
                         author_seq: state.next_root_sequence().unwrap(),
                         issued: WALL,
                         expires: WALL + 3600,
-                        capability_proof: [0; 32],
+                        capability_proof: bee_core::management::OpId::NONE,
                         parents: vec![],
                     },
                     action,

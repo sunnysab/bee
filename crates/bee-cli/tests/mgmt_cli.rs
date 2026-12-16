@@ -257,7 +257,7 @@ fn ticket_revoke_waits_for_committed_removal_before_flood() {
                         assert!(
                             matches!(&op.action, bee_core::management::Action::RemoveMember(remove) if remove.node == bee_core::identity::node_id(&subject_public))
                         );
-                        op_id = common::hex(&op.id().unwrap());
+                        op_id = op.id().unwrap().to_string();
                         json!({"result":{"op_id":op_id,"committed":false,"state":"queued"}})
                     }
                     "management.wait_commit" if commit => {

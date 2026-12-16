@@ -77,7 +77,7 @@ fn connectivity_policy_body_is_strictly_34_bytes_after_tag_11() {
 
     // 175 fixed bytes plus 35 action bytes; the seal adds its own 118.
     let author = admin();
-    let op = Op::signed(&author, claims(1, NOW, [0; 32], vec![]), action).unwrap();
+    let op = Op::signed(&author, claims(1, NOW, OpId::NONE, vec![]), action).unwrap();
     let op_bytes = op.encode().unwrap();
     assert_eq!(op_bytes.len(), 210);
     assert_eq!(Op::decode(&op_bytes).unwrap(), op);
@@ -132,7 +132,7 @@ fn connectivity_policy_requires_manage_peering_scoped_to_that_node() {
     let grant = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         grant_to(&a, MANAGE_PEERING, Scope::Resource(node_resource(&NODE))),
         NOW,
     )
@@ -175,7 +175,7 @@ fn connectivity_policy_requires_manage_peering_scoped_to_that_node() {
     let acl = seal(
         &mut state,
         &root(),
-        claims(2, NOW + 4, [0; 32], vec![]),
+        claims(2, NOW + 4, OpId::NONE, vec![]),
         grant_to(&weak, MANAGE_ACL, Scope::Network),
         NOW + 4,
     )
@@ -197,7 +197,7 @@ fn connectivity_policy_requires_manage_peering_scoped_to_that_node() {
     let peer = seal(
         &mut state,
         &root(),
-        claims(3, NOW + 6, [0; 32], vec![]),
+        claims(3, NOW + 6, OpId::NONE, vec![]),
         grant_to(&weak, MANAGE_PEERING, Scope::Network),
         NOW + 6,
     )
@@ -219,7 +219,7 @@ fn connectivity_policy_denies_without_a_valid_member_and_when_unavailable() {
     let committed = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         policy(NODE),
         NOW,
     )
@@ -230,7 +230,7 @@ fn connectivity_policy_denies_without_a_valid_member_and_when_unavailable() {
     seal(
         &mut state,
         &root(),
-        claims(2, NOW + 1, [0; 32], vec![]),
+        claims(2, NOW + 1, OpId::NONE, vec![]),
         add_member(NODE, NOW + 100),
         NOW + 1,
     )
@@ -249,7 +249,7 @@ fn connectivity_policy_denies_without_a_valid_member_and_when_unavailable() {
     seal(
         &mut state,
         &root(),
-        claims(3, NOW + 2, [0; 32], vec![]),
+        claims(3, NOW + 2, OpId::NONE, vec![]),
         Action::RemoveMember(RemoveMember { node: NODE }),
         NOW + 2,
     )
@@ -261,7 +261,7 @@ fn connectivity_policy_denies_without_a_valid_member_and_when_unavailable() {
     let first = seal(
         &mut forked,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         add_member(NODE, PERMANENT),
         NOW,
     )
@@ -269,7 +269,7 @@ fn connectivity_policy_denies_without_a_valid_member_and_when_unavailable() {
     seal(
         &mut forked,
         &root(),
-        claims(2, NOW + 1, [0; 32], vec![]),
+        claims(2, NOW + 1, OpId::NONE, vec![]),
         policy(NODE),
         NOW + 1,
     )
@@ -290,7 +290,7 @@ fn connectivity_policy_updates_in_place_and_capacity_counts_nodes() {
     seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         add_member(NODE, PERMANENT),
         NOW,
     )
@@ -298,7 +298,7 @@ fn connectivity_policy_updates_in_place_and_capacity_counts_nodes() {
     seal(
         &mut state,
         &root(),
-        claims(2, NOW + 1, [0; 32], vec![]),
+        claims(2, NOW + 1, OpId::NONE, vec![]),
         policy(NODE),
         NOW + 1,
     )
@@ -306,7 +306,7 @@ fn connectivity_policy_updates_in_place_and_capacity_counts_nodes() {
     let updated = seal(
         &mut state,
         &root(),
-        claims(3, NOW + 2, [0; 32], vec![]),
+        claims(3, NOW + 2, OpId::NONE, vec![]),
         policy_for(NODE, false, DhtMode::Off),
         NOW + 2,
     )
@@ -325,7 +325,7 @@ fn connectivity_policy_updates_in_place_and_capacity_counts_nodes() {
         seal(
             &mut state,
             &root(),
-            claims(seq, NOW + seq, [0; 32], vec![]),
+            claims(seq, NOW + seq, OpId::NONE, vec![]),
             policy(node),
             NOW + seq,
         )
@@ -336,7 +336,7 @@ fn connectivity_policy_updates_in_place_and_capacity_counts_nodes() {
     seal(
         &mut state,
         &root(),
-        claims(seq, NOW + seq, [0; 32], vec![]),
+        claims(seq, NOW + seq, OpId::NONE, vec![]),
         policy(NODE),
         NOW + seq,
     )
@@ -347,7 +347,7 @@ fn connectivity_policy_updates_in_place_and_capacity_counts_nodes() {
         state.prepare(
             Op::signed(
                 &root(),
-                claims(seq, NOW + seq, [0; 32], vec![]),
+                claims(seq, NOW + seq, OpId::NONE, vec![]),
                 policy(overflow)
             )
             .unwrap(),
@@ -361,7 +361,7 @@ fn connectivity_policy_updates_in_place_and_capacity_counts_nodes() {
     let overflow_seal = forge(
         &state,
         &root(),
-        claims(seq, NOW + seq, [0; 32], vec![]),
+        claims(seq, NOW + seq, OpId::NONE, vec![]),
         policy(overflow),
         NOW + seq,
     );

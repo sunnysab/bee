@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Limits, Node, enrollment, management};
+use bee_core::management::OpId;
 use bee_core::{
     management::{Action, AddMember, Op, OperationClaims},
     membership::TicketClaims,
@@ -67,7 +68,7 @@ impl Fixture {
                 author_seq: 900,
                 issued: wall,
                 expires: u64::MAX,
-                capability_proof: [0; 32],
+                capability_proof: OpId::NONE,
                 parents: vec![],
             },
             Action::AddMember(AddMember {
@@ -124,10 +125,10 @@ impl Fixture {
         .unwrap();
         (session, bundle)
     }
-    fn commit(&self, action: Action) -> [u8; 32] {
+    fn commit(&self, action: Action) -> OpId {
         self.commit_at(action, WALL)
     }
-    fn commit_at(&self, action: Action, wall: u64) -> [u8; 32] {
+    fn commit_at(&self, action: Action, wall: u64) -> OpId {
         let mut store = management::store::Store::open(
             &self.dir.join("root.state"),
             self.context.network,
@@ -146,7 +147,7 @@ impl Fixture {
                 author_seq: state.next_root_sequence().unwrap(),
                 issued: wall,
                 expires: wall + 60,
-                capability_proof: [0; 32],
+                capability_proof: OpId::NONE,
                 parents: vec![],
             },
             action,
@@ -733,7 +734,7 @@ fn naturally_expired_member_history_prevents_reissuing_the_same_request() {
             author_seq: state.next_root_sequence().unwrap(),
             issued: WALL,
             expires: WALL + 60,
-            capability_proof: [0; 32],
+            capability_proof: OpId::NONE,
             parents: vec![],
         },
         Action::AddMember(AddMember {
@@ -978,7 +979,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
                 author_seq: state.next_root_sequence().unwrap(),
                 issued: WALL,
                 expires: WALL + 60,
-                capability_proof: [0; 32],
+                capability_proof: OpId::NONE,
                 parents: vec![],
             },
             action,
@@ -1036,7 +1037,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
                 author_seq: state.next_root_sequence().unwrap(),
                 issued: WALL,
                 expires: WALL + 60,
-                capability_proof: [0; 32],
+                capability_proof: OpId::NONE,
                 parents: vec![],
             },
             action,
@@ -1395,7 +1396,7 @@ fn failed_validation_leaves_governance_unchanged_and_removed_identity_cannot_be_
             author_seq: state.next_root_sequence().unwrap(),
             issued: WALL,
             expires: WALL + 60,
-            capability_proof: [0; 32],
+            capability_proof: OpId::NONE,
             parents: vec![],
         },
         Action::RemoveMember(bee_core::management::RemoveMember {
@@ -1437,7 +1438,7 @@ fn root_signed_wrong_head_digest_or_membership_is_still_rejected() {
                 author_seq: state.next_root_sequence().unwrap(),
                 issued: WALL,
                 expires: WALL + 60,
-                capability_proof: [0; 32],
+                capability_proof: OpId::NONE,
                 parents: vec![],
             },
             Action::AddMember(AddMember {
@@ -1460,7 +1461,7 @@ fn root_signed_wrong_head_digest_or_membership_is_still_rejected() {
                     author_seq: state.next_root_sequence().unwrap(),
                     issued: WALL,
                     expires: WALL + 60,
-                    capability_proof: [0; 32],
+                    capability_proof: OpId::NONE,
                     parents: vec![],
                 },
                 Action::RemoveMember(bee_core::management::RemoveMember {

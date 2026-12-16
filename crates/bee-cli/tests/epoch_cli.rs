@@ -52,7 +52,7 @@ impl Lab {
                     author_seq: index as u64,
                     issued: wall,
                     expires: PERMANENT,
-                    capability_proof: [0; 32],
+                    capability_proof: bee_core::management::OpId::NONE,
                     parents: Vec::new(),
                 },
                 Action::SetIpPool(SetIpPool {
@@ -76,7 +76,7 @@ impl Lab {
                 author_seq: MAX_POOLS as u64 + 1,
                 issued: wall,
                 expires: PERMANENT,
-                capability_proof: [0; 32],
+                capability_proof: bee_core::management::OpId::NONE,
                 parents: Vec::new(),
             },
             Action::SetIpPool(SetIpPool {

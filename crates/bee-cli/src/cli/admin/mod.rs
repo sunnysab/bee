@@ -7,6 +7,7 @@ mod operations;
 mod peering;
 
 use self::client::Client;
+use bee_core::management::{OpId, ResourceId};
 use bee_node::management_rpc::{ActionDto, decode};
 use serde_json::json;
 use std::{
@@ -41,6 +42,7 @@ impl From<bee_core::Error> for CliError {
         if let bee_core::Error::Identifier(reason) = value {
             use bee_core::management::IdentifierError::*;
             let hint = match reason {
+                MalformedOperation => "操作 ID 应为 64 位小写十六进制字符串",
                 MalformedCommit => "提交 ID 应为 64 位小写十六进制字符串",
                 MalformedClaim => "地址声明 ID 应为 64 位小写十六进制字符串",
                 MalformedPool => "地址池 ID 应为 32 位小写十六进制字符串",
@@ -247,15 +249,15 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             client.call("config.reload_status", json!({"reload_id":id}))?
         }
         ["governance", "op-status", id] => {
-            check_hex::<32>(id)?;
+            let id: OpId = id.parse()?;
             args.finish()?;
-            client.call("management.op_status", json!({"op_id":id}))?
+            client.call("management.op_status", json!({"op_id":id.to_string()}))?
         }
         ["governance", "wait", id] => {
             let timeout = timeout(&mut args)?;
             let materialized = args.flag("--require-materialized");
             args.finish()?;
-            client.wait(id, timeout, materialized)?
+            client.wait(id.parse()?, timeout, materialized)?
         }
         ["audit", "list"] => {
             let mut params = json!({});
@@ -273,7 +275,7 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
         }
         ["guest", "grants"] => {
             let resource = args.get("--resource")?;
-            check_hex::<16>(resource)?;
+            let resource = resource.parse::<ResourceId>()?.to_string();
             let mut params = json!({"resource":resource});
             args.page(&mut params)?;
             args.finish()?;
@@ -282,13 +284,13 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
         }
         ["guest", "bindings"] => {
             let resource = args.get("--resource")?;
-            check_hex::<16>(resource)?;
+            let resource = resource.parse::<ResourceId>()?.to_string();
             args.finish()?;
             client.call("guest.status", json!({"resource":resource}))?
         }
         ["acl", "evaluate", subject, resource] => {
             check_hex::<32>(subject)?;
-            check_hex::<16>(resource)?;
+            let resource = resource.parse::<ResourceId>()?.to_string();
             args.finish()?;
             client.call(
                 "acl.evaluate",

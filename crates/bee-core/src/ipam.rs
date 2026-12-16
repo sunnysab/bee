@@ -92,13 +92,13 @@ impl AuthorityProof {
     }
 
     fn operation(self) -> OpId {
-        self.0
+        OpId::from_bytes(self.0)
     }
 }
 
 impl From<OpId> for AuthorityProof {
     fn from(id: OpId) -> Self {
-        Self(id)
+        Self(*id.as_bytes())
     }
 }
 
@@ -1719,7 +1719,7 @@ impl State {
                     hash.update(b"mesh-static-claim-version-v1\0");
                     hash.update(&self.network);
                     hash.update(view.claim.as_bytes());
-                    hash.update(&view.op);
+                    hash.update(view.op.as_bytes());
                     hash.update(&claim.policy_epoch.to_be_bytes());
                     let id = AddressClaimId::try_from(*hash.finalize().as_bytes())?;
                     live.insert(id, claim);

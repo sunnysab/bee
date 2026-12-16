@@ -364,7 +364,7 @@ fn signed_default_route_pool_is_rejected() {
             author_seq: state.next_root_sequence().unwrap(),
             issued: now,
             expires: PERMANENT,
-            capability_proof: [0; 32],
+            capability_proof: bee_core::management::OpId::NONE,
             parents: Vec::new(),
         },
         Action::SetIpPool(SetIpPool {

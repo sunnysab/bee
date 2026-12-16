@@ -778,8 +778,8 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
         namespace,
         pool: *pool.as_bytes(),
         rule,
-        publish_op,
-        allocate_op,
+        publish_op: *publish_op.as_bytes(),
+        allocate_op: *allocate_op.as_bytes(),
         s0_head: initial.clone(),
         s1_head: initial,
     };
@@ -1037,7 +1037,9 @@ fn verify_new(
             Scope::Resource(facts.pool.try_into().unwrap()),
         ),
     ] {
-        let grant = state.capability(&op, wall).ok_or_else(invalid)?;
+        let grant = state
+            .capability(&bee_core::management::OpId::from_bytes(op), wall)
+            .ok_or_else(invalid)?;
         assert_eq!(grant.subject, old_principal);
         assert_eq!(grant.mask, mask);
         assert_eq!(grant.scope, scope);

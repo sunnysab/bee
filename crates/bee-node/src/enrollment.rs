@@ -704,7 +704,7 @@ mod tests {
                     author_seq: index as u64 + 1,
                     issued: WALL,
                     expires: PERMANENT,
-                    capability_proof: [0; 32],
+                    capability_proof: bee_core::management::OpId::NONE,
                     parents: Vec::new(),
                 },
                 action,

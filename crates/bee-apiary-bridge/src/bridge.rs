@@ -878,7 +878,7 @@ mod registry_tests {
                 author_seq: 1,
                 issued: 1,
                 expires: PERMANENT,
-                capability_proof: [0; 32],
+                capability_proof: bee_core::management::OpId::NONE,
                 parents: vec![],
             },
             author_public: item.admin_public_key.unwrap(),

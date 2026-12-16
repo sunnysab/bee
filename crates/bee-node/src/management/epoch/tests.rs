@@ -45,7 +45,7 @@ fn seeded(temp: &Temp, root: &Identity, members: u8) -> State {
                 author_seq: u64::from(index) + 1,
                 issued: WALL,
                 expires: PERMANENT,
-                capability_proof: [0; 32],
+                capability_proof: bee_core::management::OpId::NONE,
                 parents: Vec::new(),
             },
             Action::AddMember(AddMember {

@@ -67,7 +67,7 @@ fn apply_actions(state: &mut State, root: &Identity, actions: &[Action], at: u64
                 author_seq: state.next_root_sequence().unwrap(),
                 issued: at,
                 expires: PERMANENT,
-                capability_proof: [0; 32],
+                capability_proof: bee_core::management::OpId::NONE,
                 parents: match action {
                     Action::RemoveAclRule(remove) => vec![remove.expected],
                     Action::RemovePacketAclRule(remove) => vec![remove.expected],

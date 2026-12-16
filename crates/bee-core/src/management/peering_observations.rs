@@ -3,7 +3,7 @@
 //! 调用方先验证声明签名及签发资格，传入稳定的声明范围标识；更新后必须先
 //! 持久化本状态，再发布任何授权视图。读取或持久化失败时须关闭对应关系。
 
-use super::State;
+use super::{OpId, State};
 use crate::peering::GrantPurpose;
 use crate::{Error, Result};
 use std::collections::BTreeMap;
@@ -63,7 +63,7 @@ struct Entry {
     version: PeeringVersion,
     digest: [u8; 32],
     paused: bool,
-    denied: Option<(PeeringVersion, [u8; 32])>,
+    denied: Option<(PeeringVersion, OpId)>,
 }
 
 /// 拒绝保留批准操作的 CAS 水位，即使通告过期也不会自动解除。
@@ -133,7 +133,9 @@ impl PeeringObservationStore {
             .entries
             .get_mut(&key)
             .ok_or(Error::Invalid("PEERING_UNKNOWN_SCOPE"))?;
-        let op = governance.peering_approval(&key).map_or([0; 32], |a| a.op);
+        let op = governance
+            .peering_approval(&key)
+            .map_or(OpId::NONE, |a| a.op);
         // 后续拒绝提高水位，旧批准不能解除较新的拒绝。
         entry.denied = Some((entry.version, op));
         Ok(())
@@ -243,11 +245,11 @@ impl PeeringObservationStore {
                     generation: 0,
                     version: 0,
                 },
-                [0; 32],
+                OpId::NONE,
             ));
             out.extend(v.generation.to_be_bytes());
             out.extend(v.version.to_be_bytes());
-            out.extend(op);
+            out.extend_from_slice(op.as_bytes());
         }
         let checksum = blake3::hash(&out);
         out.extend(checksum.as_bytes());
@@ -284,7 +286,7 @@ impl PeeringObservationStore {
                 generation: num(81),
                 version: num(89),
             };
-            let op = row[97..129].try_into().map_err(|_| BAD)?;
+            let op = OpId::from_bytes(row[97..129].try_into().map_err(|_| BAD)?);
             if key == [0; 32]
                 || last.is_some_and(|previous| previous >= key)
                 || !version.valid()
@@ -299,7 +301,7 @@ impl PeeringObservationStore {
                 }
                 Some((dv, op))
             } else {
-                if dv.generation != 0 || dv.version != 0 || op != [0; 32] {
+                if dv.generation != 0 || dv.version != 0 || op != OpId::NONE {
                     return Err(BAD);
                 }
                 None

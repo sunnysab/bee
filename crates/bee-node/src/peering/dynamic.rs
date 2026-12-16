@@ -39,7 +39,7 @@ pub struct DynamicPeeringTrust {
     pub(super) expected: GrantExpectation,
     pub(super) declaration: Arc<ExportDeclaration>,
     approval_key: [u8; 32],
-    approval_op: [u8; 32],
+    approval_op: bee_core::management::OpId,
 }
 
 impl DynamicPeeringTrust {
@@ -3773,7 +3773,10 @@ mod tests {
         // 在两条链路仍有效、过境许可尚未过期时撤销本地批准。
         use bee_core::management::{Action, Op, OperationClaims, PERMANENT};
         let state = c.authorized_config().unwrap();
-        let key = scope.approval(1, [0; 32], true).unwrap().import_key;
+        let key = scope
+            .approval(1, bee_core::management::OpId::NONE, true)
+            .unwrap()
+            .import_key;
         let current = state.peering_approval(&key).unwrap();
         let revoke = Op::signed(
             &root,
@@ -3783,7 +3786,7 @@ mod tests {
                 author_seq: state.next_root_sequence().unwrap(),
                 issued: wall,
                 expires: PERMANENT,
-                capability_proof: [0; 32],
+                capability_proof: bee_core::management::OpId::NONE,
                 parents: vec![],
             },
             Action::PeeringApproval(scope.approval(1, current.op, false).unwrap()),
@@ -5036,7 +5039,7 @@ mod tests {
                 author_seq: state.next_root_sequence().unwrap(),
                 issued: WALL,
                 expires: PERMANENT,
-                capability_proof: [0; 32],
+                capability_proof: bee_core::management::OpId::NONE,
                 parents: vec![],
             },
             Action::PeeringApproval(PeeringApproval {

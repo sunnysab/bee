@@ -35,7 +35,7 @@ fn member_history_and_root_author_floor_survive_signed_compaction() {
     seal(
         &mut state,
         &root(),
-        claims(900, NOW, [0; 32], vec![]),
+        claims(900, NOW, OpId::NONE, vec![]),
         add_member(node, NOW + 10),
         NOW,
     )
@@ -43,7 +43,7 @@ fn member_history_and_root_author_floor_survive_signed_compaction() {
     seal(
         &mut state,
         &root(),
-        claims(901, NOW, [0; 32], vec![]),
+        claims(901, NOW, OpId::NONE, vec![]),
         Action::RemoveMember(RemoveMember { node }),
         NOW,
     )
@@ -141,12 +141,12 @@ fn scoped_regression_fixture() -> (State, OpId) {
             max_lease_secs: 60,
         }),
     ];
-    let mut proof = [0; 32];
+    let mut proof = OpId::NONE;
     for (index, action) in actions.into_iter().enumerate() {
         let commit = seal(
             &mut state,
             &root(),
-            claims(index as u64 + 1, NOW, [0; 32], vec![]),
+            claims(index as u64 + 1, NOW, OpId::NONE, vec![]),
             action,
             NOW,
         )
@@ -221,14 +221,14 @@ fn regression_prepare_rejects_author_sequence_conflicts_without_signing() {
     seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         add_member([3; 32], PERMANENT),
         NOW,
     )
     .unwrap();
     let op = Op::signed(
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         add_member([4; 32], PERMANENT),
     )
     .unwrap();
@@ -242,7 +242,7 @@ fn regression_prepare_rejects_author_sequence_conflicts_without_signing() {
     seal(
         &mut state,
         &root(),
-        claims(2, NOW, [0; 32], vec![]),
+        claims(2, NOW, OpId::NONE, vec![]),
         add_member([4; 32], PERMANENT),
         NOW,
     )
@@ -255,7 +255,7 @@ fn regression_same_op_with_a_different_seal_is_a_root_fork() {
     let first = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         add_member([3; 32], PERMANENT),
         NOW,
     )
@@ -273,7 +273,7 @@ fn regression_unavailable_state_has_no_positive_authorization_views() {
     let (mut state, proof) = scoped_regression_fixture();
     let fork_op = Op::signed(
         &root(),
-        claims(90, NOW, [0; 32], vec![]),
+        claims(90, NOW, OpId::NONE, vec![]),
         add_member([42; 32], PERMANENT),
     )
     .unwrap();
@@ -310,7 +310,7 @@ fn regression_capacity_rejects_signing_and_fail_closes_valid_received_overflow()
         seal(
             &mut state,
             &root(),
-            claims(index as u64, NOW, [0; 32], vec![]),
+            claims(index as u64, NOW, OpId::NONE, vec![]),
             action,
             NOW,
         )
@@ -326,7 +326,7 @@ fn regression_capacity_rejects_signing_and_fail_closes_valid_received_overflow()
     });
     let op = Op::signed(
         &root(),
-        claims(MAX_POOLS as u64 + 1, NOW, [0; 32], vec![]),
+        claims(MAX_POOLS as u64 + 1, NOW, OpId::NONE, vec![]),
         action,
     )
     .unwrap();
@@ -358,11 +358,11 @@ fn path_policy_table_full_latches_like_every_other_bounded_table() {
         seal(
             &mut state,
             &root(),
-            claims(index + 1, NOW, [0; 32], vec![]),
+            claims(index + 1, NOW, OpId::NONE, vec![]),
             Action::PutPathPolicy(PutPathPolicy {
                 node: path_node(index, 0),
                 peer: path_node(index, 1),
-                expected_op: [0; 32],
+                expected_op: OpId::NONE,
                 enforcement: Enforcement::Advisory,
                 route: RoutePolicy::PreferDirect,
                 family: PathFamily::Any,
@@ -374,11 +374,11 @@ fn path_policy_table_full_latches_like_every_other_bounded_table() {
     assert_eq!(state.salvage().path_policies().len(), MAX_PATH_POLICIES);
     let overflow = Op::signed(
         &root(),
-        claims(MAX_PATH_POLICIES as u64 + 1, NOW, [0; 32], vec![]),
+        claims(MAX_PATH_POLICIES as u64 + 1, NOW, OpId::NONE, vec![]),
         Action::PutPathPolicy(PutPathPolicy {
             node: path_node(MAX_PATH_POLICIES as u64, 0),
             peer: path_node(MAX_PATH_POLICIES as u64, 1),
-            expected_op: [0; 32],
+            expected_op: OpId::NONE,
             enforcement: Enforcement::Advisory,
             route: RoutePolicy::PreferDirect,
             family: PathFamily::Any,
@@ -404,7 +404,7 @@ fn revoked_capabilities_survive_history_restore_and_reject_older_snapshots() {
     let grant = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         grant_to(&admin(), MANAGE_MEMBERS, Scope::Network, PERMANENT),
         NOW,
     )
@@ -414,7 +414,7 @@ fn revoked_capabilities_survive_history_restore_and_reject_older_snapshots() {
     seal(
         &mut state,
         &root(),
-        claims(2, NOW, [0; 32], vec![proof]),
+        claims(2, NOW, OpId::NONE, vec![proof]),
         Action::RevokeCapability(RevokeCapability { grant: proof }),
         NOW,
     )
@@ -452,7 +452,9 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
             Scope::Resource([0x31; 16].try_into().unwrap()),
             PERMANENT,
         ),
-        Action::RevokeCapability(RevokeCapability { grant: [0x41; 32] }),
+        Action::RevokeCapability(RevokeCapability {
+            grant: OpId::from_bytes([0x41; 32]),
+        }),
         add_member([0x21; 32], PERMANENT),
         Action::RemoveMember(RemoveMember { node: [0x21; 32] }),
         Action::PutAclRule(PutAclRule {
@@ -464,7 +466,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
         }),
         Action::RemoveAclRule(RemoveAclRule {
             rule: [0x51; 16].try_into().unwrap(),
-            expected: [0x42; 32],
+            expected: OpId::from_bytes([0x42; 32]),
         }),
         Action::SetIpPool(SetIpPool {
             pool: [0x61; 16].try_into().unwrap(),
@@ -503,7 +505,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
         let encoded = action.encode().unwrap();
         assert_eq!(encoded[0], index as u8 + 1);
         assert_eq!(encoded.len(), lengths[index]);
-        let op = Op::signed(&author, claims(1, NOW, [0; 32], vec![]), action.clone()).unwrap();
+        let op = Op::signed(&author, claims(1, NOW, OpId::NONE, vec![]), action.clone()).unwrap();
         let bytes = op.encode().unwrap();
         assert_eq!(Op::decode(&bytes).unwrap(), op);
         assert_eq!(op.id().unwrap(), Op::decode(&bytes).unwrap().id().unwrap());
@@ -512,7 +514,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
 
     // Frozen offsets for one zero-parent op: 175 fixed + 22-byte guest policy.
     let policy = actions[9].clone();
-    let op = Op::signed(&author, claims(3, NOW, [0; 32], vec![]), policy).unwrap();
+    let op = Op::signed(&author, claims(3, NOW, OpId::NONE, vec![]), policy).unwrap();
     let bytes = op.encode().unwrap();
     assert_eq!(bytes.len(), 197);
     assert_eq!(&bytes[..4], b"OPER");
@@ -537,7 +539,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
     let commit = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         add_member([0x21; 32], PERMANENT),
         NOW,
     )
@@ -553,7 +555,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
     // The first seal has no predecessor; later ones must reference exactly one.
     let op = Op::signed(
         &root(),
-        claims(2, NOW, [0; 32], vec![]),
+        claims(2, NOW, OpId::NONE, vec![]),
         add_member([0x22; 32], PERMANENT),
     )
     .unwrap();
@@ -567,7 +569,7 @@ fn signature_domains_are_separated_and_ids_cover_the_signature() {
     let author = admin();
     let op = Op::signed(
         &author,
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         add_member([0x21; 32], PERMANENT),
     )
     .unwrap();
@@ -586,7 +588,7 @@ fn signature_domains_are_separated_and_ids_cover_the_signature() {
     let commit = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         add_member([0x21; 32], PERMANENT),
         NOW,
     )
@@ -619,7 +621,7 @@ fn principal_identity_is_domain_separated_from_node_identity() {
     );
     let op = Op::signed(
         &identity,
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         add_member([0x21; 32], PERMANENT),
     )
     .unwrap();
@@ -631,7 +633,12 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     let author = admin();
     let op = Op::signed(
         &author,
-        claims(1, NOW, [0; 32], vec![[1; 32], [2; 32]]),
+        claims(
+            1,
+            NOW,
+            OpId::NONE,
+            vec![OpId::from_bytes([1; 32]), OpId::from_bytes([2; 32])],
+        ),
         add_member([0x21; 32], PERMANENT),
     )
     .unwrap();
@@ -753,7 +760,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     assert!(
         Op::signed(
             &author,
-            claims(1, NOW, [0x99; 32], vec![]),
+            claims(1, NOW, OpId::from_bytes([0x99; 32]), vec![]),
             add_member([0x21; 32], PERMANENT)
         )
         .is_err()
@@ -764,7 +771,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
 fn wrong_network_epoch_and_signature_never_commit() {
     let mut state = fresh();
     let author = admin();
-    let mut crossed = claims(1, NOW, [0; 32], vec![]);
+    let mut crossed = claims(1, NOW, OpId::NONE, vec![]);
     crossed.network = [9; 6];
     let op = Op::signed(&author, crossed, add_member([0x21; 32], PERMANENT)).unwrap();
     assert!(matches!(
@@ -775,7 +782,7 @@ fn wrong_network_epoch_and_signature_never_commit() {
         state.prepare(op, &root(), NOW),
         Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"))
     ));
-    let mut crossed = claims(1, NOW, [0; 32], vec![]);
+    let mut crossed = claims(1, NOW, OpId::NONE, vec![]);
     crossed.epoch = 2;
     let op = Op::signed(&author, crossed, add_member([0x21; 32], PERMANENT)).unwrap();
     assert!(matches!(
@@ -785,7 +792,7 @@ fn wrong_network_epoch_and_signature_never_commit() {
 
     let mut tampered = Op::signed(
         &author,
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         add_member([0x21; 32], PERMANENT),
     )
     .unwrap();
@@ -801,7 +808,7 @@ fn wrong_network_epoch_and_signature_never_commit() {
         &root(),
         Op::signed(
             &author,
-            claims(1, NOW, [0; 32], vec![]),
+            claims(1, NOW, OpId::NONE, vec![]),
             add_member([0x21; 32], PERMANENT),
         )
         .unwrap(),
@@ -823,7 +830,7 @@ fn prepare_validates_without_publishing() {
     let mut state = fresh();
     let op = Op::signed(
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         add_member([0x21; 32], PERMANENT),
     )
     .unwrap();
@@ -837,7 +844,7 @@ fn prepare_validates_without_publishing() {
     // Commit time never goes backwards.
     let late = Op::signed(
         &root(),
-        claims(2, NOW - 20, [0; 32], vec![]),
+        claims(2, NOW - 20, OpId::NONE, vec![]),
         add_member([0x22; 32], PERMANENT),
     )
     .unwrap();
@@ -848,7 +855,7 @@ fn prepare_validates_without_publishing() {
     // Only the configured root may append.
     let next = Op::signed(
         &root(),
-        claims(2, NOW + 1, [0; 32], vec![]),
+        claims(2, NOW + 1, OpId::NONE, vec![]),
         add_member([0x22; 32], PERMANENT),
     )
     .unwrap();
@@ -866,7 +873,7 @@ fn an_administrator_commits_without_being_a_mesh_member() {
     let grant = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         grant_to(
             &admin,
             MANAGE_MEMBERS | DELEGATE_ADMIN,
@@ -895,7 +902,7 @@ fn an_administrator_commits_without_being_a_mesh_member() {
     let weak_grant = seal(
         &mut state,
         &root(),
-        claims(2, NOW + 11, [0; 32], vec![]),
+        claims(2, NOW + 11, OpId::NONE, vec![]),
         grant_to(&weak, MANAGE_ACL, Scope::Network, PERMANENT),
         NOW + 11,
     )
@@ -923,7 +930,7 @@ fn grants_cannot_widen_mask_scope_or_term() {
     let grant = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         grant_to(
             &a,
             MANAGE_ACL | DELEGATE_ADMIN,
@@ -965,7 +972,7 @@ fn grants_cannot_widen_mask_scope_or_term() {
     let limited = seal(
         &mut state,
         &root(),
-        claims(2, NOW + 3, [0; 32], vec![]),
+        claims(2, NOW + 3, OpId::NONE, vec![]),
         grant_to(&a, DELEGATE_ADMIN, Scope::Network, NOW + 3600),
         NOW + 3,
     )
@@ -1001,7 +1008,7 @@ fn proof_chain_depth_is_bounded() {
     let first = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         grant_to(&a, DELEGATE_ADMIN, Scope::Network, PERMANENT),
         NOW,
     )
@@ -1062,7 +1069,7 @@ fn revocation_tombstones_the_chain_but_keeps_committed_configuration() {
     let grant_a = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         grant_to(
             &a,
             MANAGE_MEMBERS | DELEGATE_ADMIN,
@@ -1095,7 +1102,7 @@ fn revocation_tombstones_the_chain_but_keeps_committed_configuration() {
     let grant_c = seal(
         &mut state,
         &root(),
-        claims(2, NOW + 3, [0; 32], vec![]),
+        claims(2, NOW + 3, OpId::NONE, vec![]),
         grant_to(&c, DELEGATE_ADMIN, Scope::Network, PERMANENT),
         NOW + 3,
     )
@@ -1117,7 +1124,7 @@ fn revocation_tombstones_the_chain_but_keeps_committed_configuration() {
     seal(
         &mut state,
         &root(),
-        claims(3, NOW + 5, [0; 32], vec![]),
+        claims(3, NOW + 5, OpId::NONE, vec![]),
         Action::RevokeCapability(RevokeCapability { grant: a_proof }),
         NOW + 5,
     )
@@ -1140,7 +1147,7 @@ fn revocation_tombstones_the_chain_but_keeps_committed_configuration() {
     let again = forge(
         &state,
         &root(),
-        claims(4, NOW + 7, [0; 32], vec![]),
+        claims(4, NOW + 7, OpId::NONE, vec![]),
         Action::RevokeCapability(RevokeCapability { grant: a_proof }),
         NOW + 7,
     );
@@ -1154,10 +1161,10 @@ fn revocation_tombstones_the_chain_but_keeps_committed_configuration() {
 #[test]
 fn missing_dependencies_wait_without_effect() {
     let mut state = fresh();
-    let unknown = [0x5a; 32];
+    let unknown = OpId::from_bytes([0x5a; 32]);
     let op = Op::signed(
         &root(),
-        claims(1, NOW, [0; 32], vec![unknown]),
+        claims(1, NOW, OpId::NONE, vec![unknown]),
         add_member([0x21; 32], PERMANENT),
     )
     .unwrap();
@@ -1169,7 +1176,7 @@ fn missing_dependencies_wait_without_effect() {
         &root(),
         Op::signed(
             &root(),
-            claims(1, NOW, [0; 32], vec![unknown]),
+            claims(1, NOW, OpId::NONE, vec![unknown]),
             add_member([0x21; 32], PERMANENT),
         )
         .unwrap(),
@@ -1186,7 +1193,7 @@ fn missing_dependencies_wait_without_effect() {
     let first = seal(
         &mut state,
         &root(),
-        claims(2, NOW, [0; 32], vec![]),
+        claims(2, NOW, OpId::NONE, vec![]),
         add_member([0x22; 32], PERMANENT),
         NOW,
     )
@@ -1195,7 +1202,7 @@ fn missing_dependencies_wait_without_effect() {
         &root(),
         Op::signed(
             &root(),
-            claims(3, NOW + 1, [0; 32], vec![]),
+            claims(3, NOW + 1, OpId::NONE, vec![]),
             add_member([0x23; 32], PERMANENT),
         )
         .unwrap(),
@@ -1217,7 +1224,7 @@ fn one_hundred_replays_apply_once() {
     let commit = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         add_member([0x21; 32], PERMANENT),
         NOW,
     )
@@ -1245,7 +1252,7 @@ fn author_equivocation_isolates_only_that_author() {
     let grant = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         grant_to(&a, MANAGE_MEMBERS, Scope::Network, PERMANENT),
         NOW,
     )
@@ -1292,7 +1299,7 @@ fn author_equivocation_isolates_only_that_author() {
     let peer_grant = seal(
         &mut state,
         &root(),
-        claims(2, NOW + 4, [0; 32], vec![]),
+        claims(2, NOW + 4, OpId::NONE, vec![]),
         grant_to(&peer, MANAGE_MEMBERS, Scope::Network, PERMANENT),
         NOW + 4,
     )
@@ -1315,7 +1322,7 @@ fn root_equivocation_fails_closed() {
     let first = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         add_member([0x21; 32], PERMANENT),
         NOW,
     )
@@ -1323,7 +1330,7 @@ fn root_equivocation_fails_closed() {
     let second = seal(
         &mut state,
         &root(),
-        claims(2, NOW + 1, [0; 32], vec![]),
+        claims(2, NOW + 1, OpId::NONE, vec![]),
         add_member([0x22; 32], PERMANENT),
         NOW + 1,
     )
@@ -1332,7 +1339,7 @@ fn root_equivocation_fails_closed() {
         &root(),
         Op::signed(
             &root(),
-            claims(3, NOW + 2, [0; 32], vec![]),
+            claims(3, NOW + 2, OpId::NONE, vec![]),
             add_member([0x23; 32], PERMANENT),
         )
         .unwrap(),
@@ -1354,7 +1361,7 @@ fn root_equivocation_fails_closed() {
         &root(),
         Op::signed(
             &root(),
-            claims(4, NOW + 3, [0; 32], vec![]),
+            claims(4, NOW + 3, OpId::NONE, vec![]),
             add_member([0x25; 32], PERMANENT),
         )
         .unwrap(),
@@ -1378,7 +1385,7 @@ fn deny_wins_and_rule_removal_needs_the_current_version() {
     let grant = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         grant_to(&a, MANAGE_ACL, Scope::Network, PERMANENT),
         NOW,
     )
@@ -1498,7 +1505,7 @@ fn resource_scoped_permission_cannot_touch_another_resource() {
     let grant = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         grant_to(&a, MANAGE_ACL, Scope::Resource(mine), PERMANENT),
         NOW,
     )
@@ -1548,7 +1555,7 @@ fn long_lived_configuration_outlives_the_signer_and_only_explicit_terms_expire()
     let grant = seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         grant_to(
             &a,
             MANAGE_MEMBERS | DELEGATE_ADMIN,
@@ -1579,7 +1586,7 @@ fn long_lived_configuration_outlives_the_signer_and_only_explicit_terms_expire()
     seal(
         &mut state,
         &root(),
-        claims(2, NOW + 3, [0; 32], vec![]),
+        claims(2, NOW + 3, OpId::NONE, vec![]),
         Action::RevokeCapability(RevokeCapability { grant: proof }),
         NOW + 3,
     )
@@ -1591,7 +1598,7 @@ fn long_lived_configuration_outlives_the_signer_and_only_explicit_terms_expire()
     seal(
         &mut state,
         &root(),
-        claims(3, NOW + 4, [0; 32], vec![]),
+        claims(3, NOW + 4, OpId::NONE, vec![]),
         Action::RemoveMember(RemoveMember { node }),
         NOW + 4,
     )
@@ -1600,7 +1607,7 @@ fn long_lived_configuration_outlives_the_signer_and_only_explicit_terms_expire()
     let twice = forge(
         &state,
         &root(),
-        claims(4, NOW + 5, [0; 32], vec![]),
+        claims(4, NOW + 5, OpId::NONE, vec![]),
         Action::RemoveMember(RemoveMember { node }),
         NOW + 5,
     );
@@ -1620,7 +1627,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     seal(
         &mut state,
         &root(),
-        claims(1, NOW, [0; 32], vec![]),
+        claims(1, NOW, OpId::NONE, vec![]),
         Action::SetIpPool(SetIpPool {
             pool,
             realm,
@@ -1635,7 +1642,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     seal(
         &mut state,
         &root(),
-        claims(2, NOW + 1, [0; 32], vec![]),
+        claims(2, NOW + 1, OpId::NONE, vec![]),
         add_member(node, PERMANENT),
         NOW + 1,
     )
@@ -1644,7 +1651,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
         seal(
             &mut state,
             &root(),
-            claims(seq, NOW + seq, [0; 32], vec![]),
+            claims(seq, NOW + seq, OpId::NONE, vec![]),
             Action::ReserveAddress(ReserveAddress {
                 claim: AddressClaimId::new(claim).unwrap(),
                 realm,
@@ -1667,7 +1674,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     let outside = forge(
         &state,
         &root(),
-        claims(5, NOW + 5, [0; 32], vec![]),
+        claims(5, NOW + 5, OpId::NONE, vec![]),
         Action::ReserveAddress(ReserveAddress {
             claim: crate::management::AddressClaimId::new([0x83; 32]).unwrap(),
             realm,
@@ -1687,7 +1694,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     let stranger = forge(
         &state,
         &root(),
-        claims(6, NOW + 6, [0; 32], vec![]),
+        claims(6, NOW + 6, OpId::NONE, vec![]),
         Action::ReserveAddress(ReserveAddress {
             claim: crate::management::AddressClaimId::new([0x84; 32]).unwrap(),
             realm,
@@ -1708,7 +1715,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     let unknown = forge(
         &state,
         &root(),
-        claims(7, NOW + 7, [0; 32], vec![]),
+        claims(7, NOW + 7, OpId::NONE, vec![]),
         Action::ReleaseAddress(ReleaseAddress {
             claim: crate::management::AddressClaimId::new([0x85; 32]).unwrap(),
         }),
@@ -1721,7 +1728,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     let released = seal(
         &mut state,
         &root(),
-        claims(8, NOW + 8, [0; 32], vec![]),
+        claims(8, NOW + 8, OpId::NONE, vec![]),
         Action::ReleaseAddress(ReleaseAddress {
             claim: crate::management::AddressClaimId::new([0x81; 32]).unwrap(),
         }),

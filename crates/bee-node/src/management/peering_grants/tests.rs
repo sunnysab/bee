@@ -77,7 +77,7 @@ fn fixture(local: bool) -> (Lab, MemberGrant) {
                     version: 1,
                     digest,
                     limits: digest,
-                    expected_op: [0; 32],
+                    expected_op: bee_core::management::OpId::NONE,
                     enabled: true,
                 })
             });
@@ -457,7 +457,9 @@ fn transit_requires_separate_approval_and_honors_revocation() {
         node.issue_transit_grant(holder, scope, WALL + 5, 5000),
         Err(Error::Invalid("TRANSIT_APPROVAL_DENIED"))
     ));
-    let approval = scope.approval(1, [0; 32], true).unwrap();
+    let approval = scope
+        .approval(1, bee_core::management::OpId::NONE, true)
+        .unwrap();
     let key = approval.import_key;
     let op = super::super::tests::op(
         plane.signer.as_ref().unwrap(),

@@ -229,7 +229,7 @@ impl Action {
             2 => {
                 exact(body.len(), 32)?;
                 Ok(Self::RevokeCapability(RevokeCapability {
-                    grant: nonzero(fixed::<32>(body), "MANAGEMENT_ZERO_GRANT")?,
+                    grant: OpId::from_bytes(nonzero(fixed::<32>(body), "MANAGEMENT_ZERO_GRANT")?),
                 }))
             }
             3 => {
@@ -271,7 +271,10 @@ impl Action {
                 exact(body.len(), 48)?;
                 Ok(Self::RemoveAclRule(RemoveAclRule {
                     rule: RuleId::try_from(fixed::<16>(&body[..16]))?,
-                    expected: nonzero(fixed::<32>(&body[16..48]), "MANAGEMENT_ZERO_EXPECTED")?,
+                    expected: OpId::from_bytes(nonzero(
+                        fixed::<32>(&body[16..48]),
+                        "MANAGEMENT_ZERO_EXPECTED",
+                    )?),
                 }))
             }
             7 => {
@@ -380,7 +383,10 @@ impl Action {
                 exact(body.len(), 48)?;
                 Ok(Self::RemovePacketAclRule(RemovePacketAclRule {
                     rule: RuleId::try_from(fixed::<16>(&body[..16]))?,
-                    expected: nonzero(fixed(&body[16..48]), "MANAGEMENT_ZERO_EXPECTED")?,
+                    expected: OpId::from_bytes(nonzero(
+                        fixed(&body[16..48]),
+                        "MANAGEMENT_ZERO_EXPECTED",
+                    )?),
                 }))
             }
             14 | 15 => {
@@ -388,7 +394,7 @@ impl Action {
                 let node = fixed(&body[..32]);
                 let peer = fixed(&body[32..64]);
                 validate_path_pair(&node, &peer)?;
-                let expected_op = fixed(&body[64..96]);
+                let expected_op = OpId::from_bytes(fixed(&body[64..96]));
                 if *tag == 15 {
                     return Ok(Self::RemovePathPolicy(RemovePathPolicy {
                         node,
@@ -457,7 +463,7 @@ impl Action {
                 }
                 Ok(Self::PutFirewallRule(PutFirewallRule {
                     rule,
-                    expected_op: fixed(&body[107..139]),
+                    expected_op: OpId::from_bytes(fixed(&body[107..139])),
                 }))
             }
             17 => {
@@ -465,7 +471,10 @@ impl Action {
                 Ok(Self::RemoveFirewallRule(RemoveFirewallRule {
                     context: nonzero(fixed(&body[..32]), "MANAGEMENT_ZERO_CONTEXT")?,
                     rule: RuleId::try_from(fixed::<16>(&body[32..48]))?,
-                    expected_op: nonzero(fixed(&body[48..80]), "MANAGEMENT_ZERO_EXPECTED")?,
+                    expected_op: OpId::from_bytes(nonzero(
+                        fixed(&body[48..80]),
+                        "MANAGEMENT_ZERO_EXPECTED",
+                    )?),
                 }))
             }
             18 => {
@@ -481,7 +490,7 @@ impl Action {
                     version,
                     digest: nonzero(fixed(&body[48..80]), "PEERING_ZERO_DIGEST")?,
                     limits: nonzero(fixed(&body[80..112]), "PEERING_ZERO_LIMITS")?,
-                    expected_op: fixed(&body[112..144]),
+                    expected_op: OpId::from_bytes(fixed(&body[112..144])),
                     enabled: match body[144] {
                         0 => false,
                         1 => true,
@@ -503,7 +512,7 @@ impl Action {
                 out.extend_from_slice(&approval.version.to_be_bytes());
                 out.extend_from_slice(&approval.digest);
                 out.extend_from_slice(&approval.limits);
-                out.extend_from_slice(&approval.expected_op);
+                out.extend_from_slice(approval.expected_op.as_bytes());
                 out.push(u8::from(approval.enabled));
             }
             Self::GrantCapability(grant) => {
@@ -516,7 +525,7 @@ impl Action {
             }
             Self::RevokeCapability(revoke) => {
                 out.push(2);
-                out.extend_from_slice(&revoke.grant);
+                out.extend_from_slice(revoke.grant.as_bytes());
             }
             Self::AddMember(member) => {
                 out.push(3);
@@ -540,7 +549,7 @@ impl Action {
             Self::RemoveAclRule(remove) => {
                 out.push(6);
                 out.extend_from_slice(remove.rule.as_bytes());
-                out.extend_from_slice(&remove.expected);
+                out.extend_from_slice(remove.expected.as_bytes());
             }
             Self::SetIpPool(pool) => {
                 out.push(7);
@@ -589,7 +598,7 @@ impl Action {
             Self::RemovePacketAclRule(remove) => {
                 out.push(13);
                 out.extend_from_slice(remove.rule.as_bytes());
-                out.extend_from_slice(&remove.expected);
+                out.extend_from_slice(remove.expected.as_bytes());
             }
             Self::SetConnectivityPolicy(policy) => {
                 out.push(11);
@@ -601,7 +610,7 @@ impl Action {
                 out.push(14);
                 out.extend_from_slice(&policy.node);
                 out.extend_from_slice(&policy.peer);
-                out.extend_from_slice(&policy.expected_op);
+                out.extend_from_slice(policy.expected_op.as_bytes());
                 out.push(match policy.enforcement {
                     Enforcement::Advisory => 0,
                     Enforcement::Guarded => 1,
@@ -622,7 +631,7 @@ impl Action {
                 out.push(15);
                 out.extend_from_slice(&remove.node);
                 out.extend_from_slice(&remove.peer);
-                out.extend_from_slice(&remove.expected_op);
+                out.extend_from_slice(remove.expected_op.as_bytes());
             }
             Self::PutFirewallRule(put) => {
                 let rule = &put.rule;
@@ -642,13 +651,13 @@ impl Action {
                 }
                 out.extend([rule.icmp_type, rule.icmp_code, rule.effect as u8]);
                 out.extend_from_slice(&rule.valid_until.to_be_bytes());
-                out.extend_from_slice(&put.expected_op);
+                out.extend_from_slice(put.expected_op.as_bytes());
             }
             Self::RemoveFirewallRule(remove) => {
                 out.push(17);
                 out.extend_from_slice(&remove.context);
                 out.extend_from_slice(remove.rule.as_bytes());
-                out.extend_from_slice(&remove.expected_op);
+                out.extend_from_slice(remove.expected_op.as_bytes());
             }
         }
         out
@@ -735,8 +744,14 @@ impl Op {
                 author_seq: u64::from_be_bytes(fixed::<8>(&bytes[52..60])),
                 issued: u64::from_be_bytes(fixed::<8>(&bytes[60..68])),
                 expires: u64::from_be_bytes(fixed::<8>(&bytes[68..76])),
-                capability_proof: fixed::<32>(&bytes[76..108]),
-                parents: bytes[109..action_len_at].as_chunks::<32>().0.to_vec(),
+                capability_proof: OpId::from_bytes(fixed::<32>(&bytes[76..108])),
+                parents: bytes[109..action_len_at]
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(OpId::from_bytes)
+                    .collect(),
             },
             author_public: fixed::<32>(&bytes[20..52]),
             action: Action::decode(&bytes[action_at..])?,
@@ -775,7 +790,7 @@ impl Op {
         let mut hash = blake3::Hasher::new();
         hash.update(OP_ID_DOMAIN);
         hash.update(&self.encode()?);
-        Ok(*hash.finalize().as_bytes())
+        Ok(OpId::from_bytes(*hash.finalize().as_bytes()))
     }
 
     /// Principal of the signing key; the op never inlines its own id.
@@ -803,7 +818,7 @@ impl Op {
             return Err(Error::Invalid("MANAGEMENT_BAD_VALIDITY"));
         }
         if self.claims.parents.len() > MAX_PARENTS
-            || self.claims.parents.contains(&[0; 32])
+            || self.claims.parents.contains(&OpId::NONE)
             || self
                 .claims
                 .parents
@@ -812,7 +827,7 @@ impl Op {
         {
             return Err(Error::Invalid("MANAGEMENT_BAD_PARENTS"));
         }
-        if self.claims.capability_proof != [0; 32]
+        if self.claims.capability_proof != OpId::NONE
             && !self.claims.parents.contains(&self.claims.capability_proof)
         {
             return Err(Error::Invalid("MANAGEMENT_PROOF_NOT_PARENT"));
@@ -832,10 +847,10 @@ impl Op {
         out.extend_from_slice(&self.claims.author_seq.to_be_bytes());
         out.extend_from_slice(&self.claims.issued.to_be_bytes());
         out.extend_from_slice(&self.claims.expires.to_be_bytes());
-        out.extend_from_slice(&self.claims.capability_proof);
+        out.extend_from_slice(self.claims.capability_proof.as_bytes());
         out.push(self.claims.parents.len() as u8);
         for parent in &self.claims.parents {
-            out.extend_from_slice(parent);
+            out.extend_from_slice(parent.as_bytes());
         }
         out.extend_from_slice(&(action.len() as u16).to_be_bytes());
         out.extend_from_slice(&action);

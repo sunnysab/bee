@@ -16,7 +16,7 @@ fn append(state: &mut State, action: Action) -> Commit {
             author_seq: seq,
             issued: at,
             expires: PERMANENT,
-            capability_proof: [0; 32],
+            capability_proof: OpId::NONE,
             parents: vec![],
         },
         action,
@@ -261,7 +261,7 @@ fn commit_len(action: Action) -> usize {
             author_seq: 1,
             issued: NOW,
             expires: PERMANENT,
-            capability_proof: [0; 32],
+            capability_proof: OpId::NONE,
             parents: vec![],
         },
         action,
@@ -294,7 +294,7 @@ fn signed(seq: u64, action: Action) -> Op {
             author_seq: seq,
             issued: at,
             expires: PERMANENT,
-            capability_proof: [0; 32],
+            capability_proof: OpId::NONE,
             parents: vec![],
         },
         action,
@@ -312,13 +312,17 @@ fn preload(state: &mut State, rows: usize, action_len: usize) {
         id[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
         id
     };
-    state.ops = (0..rows).map(|i| (id(i), i as u64 + 1)).collect();
+    state.ops = (0..rows)
+        .map(|i| (OpId::from_bytes(id(i)), i as u64 + 1))
+        .collect();
     state.commit_ids = (0..rows)
         .map(|i| (i as u64 + 1, CommitId::from_bytes(id(i))))
         .collect();
     state.authors.insert(
         super::PrincipalId([9; 32]),
-        (0..rows).map(|i| (i as u64 + 1, id(i))).collect(),
+        (0..rows)
+            .map(|i| (i as u64 + 1, OpId::from_bytes(id(i))))
+            .collect(),
     );
 }
 
@@ -417,7 +421,7 @@ fn incremental_commit_bytes_match_the_encoded_image() {
                 author_seq: seq,
                 issued: at,
                 expires: PERMANENT,
-                capability_proof: [0; 32],
+                capability_proof: OpId::NONE,
                 parents: vec![],
             },
             if id == 6 {
@@ -482,7 +486,7 @@ fn compaction_returns_the_whole_commit_budget() {
                 author_seq: seq,
                 issued: at,
                 expires: PERMANENT,
-                capability_proof: [0; 32],
+                capability_proof: OpId::NONE,
                 parents: vec![],
             },
             rule(1),
@@ -526,7 +530,7 @@ fn restored_images_rebuild_the_commit_byte_counter() {
                 author_seq: seq,
                 issued: at,
                 expires: PERMANENT,
-                capability_proof: [0; 32],
+                capability_proof: OpId::NONE,
                 parents: vec![],
             },
             rule(id),
@@ -745,7 +749,7 @@ fn parent_bearing_op_at_the_boundary_fails_closed_in_accept() {
             author_seq: 2,
             issued: at,
             expires: PERMANENT,
-            capability_proof: [0; 32],
+            capability_proof: OpId::NONE,
             parents: vec![parent],
         },
         action,
@@ -817,7 +821,7 @@ fn capacity_latch_leaves_a_reason_and_a_diagnostic_across_restart() {
             author_seq: 2,
             issued: at,
             expires: PERMANENT,
-            capability_proof: [0; 32],
+            capability_proof: OpId::NONE,
             parents: vec![parent],
         },
         action,

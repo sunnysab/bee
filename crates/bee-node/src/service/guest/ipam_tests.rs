@@ -71,7 +71,7 @@ fn seal(state: &mut management::State, root: &Identity, sequence: &mut u64, acti
             author_seq: *sequence,
             issued: WALL,
             expires: PERMANENT,
-            capability_proof: [0; 32],
+            capability_proof: bee_core::management::OpId::NONE,
             parents: vec![],
         },
         action,

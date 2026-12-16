@@ -24,7 +24,7 @@ struct ImportFiles {
 
 struct Window {
     previous: DynamicPeeringTrust,
-    next_op: [u8; 32],
+    next_op: bee_core::management::OpId,
     until: u64,
     deadline_ms: u64,
 }

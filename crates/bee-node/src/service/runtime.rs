@@ -2080,7 +2080,7 @@ async fn serve_config(
                         if raw.len()>2*bee_core::management::MAX_OP || raw.len()%2!=0 || !raw.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(bad());}
                         let bytes=(0..raw.len()).step_by(2).map(|i|u8::from_str_radix(&raw[i..i+2],16).map_err(|_|bad())).collect::<Result<Vec<_>>>()?;
                         let proposal=bee_core::management::Op::decode(&bytes)?;let id=proposal.id()?;node.submit_config(proposal,wall,now)?;
-                        Ok(json!({"event":"config_queued","id":hex(&id),"committed":false}))
+                        Ok(json!({"event":"config_queued","id":id.to_string(),"committed":false}))
                     },
                     "config_status"=>{keys(&v,&["op"])?;let state=node.management_state().ok_or(Error::Invalid("MANAGEMENT_NOT_ENABLED"))?;let view=node.address_view();Ok(json!({"event":"config_status","head":state.head().0,"head_id":state.head().1.to_string(),"digest":hex(&state.digest()?),"acl_materialized":node.management_ready(),"address_forwarding_ready":node.managed_business_ready(),"kernel_route_version":node.kernel_route_version(),"business_materialized":node.kernel_route_version().is_some(),"addresses":view.map(|view|view.entries.into_iter().map(|entry|json!({"id":entry.id.to_string(),"node":hex(&entry.node),"address":entry.address,"kind":entry.kind as u8,"valid_until":entry.valid_until})).collect::<Vec<_>>()).unwrap_or_default()}))},
                     "stun"|"stun_status"=>stun_command(&mut node,&v,now),

@@ -50,7 +50,7 @@ fn seed_network(
                 author_seq: state.next_root_sequence().unwrap(),
                 issued: WALL,
                 expires: WALL + 3600,
-                capability_proof: [0; 32],
+                capability_proof: bee_core::management::OpId::NONE,
                 parents: vec![],
             },
             action,
@@ -112,7 +112,7 @@ fn seed_network(
             effect: Effect::Allow,
             valid_until: PERMANENT,
         },
-        expected_op: [0; 32],
+        expected_op: bee_core::management::OpId::NONE,
     }));
     let bind = |identity: Identity, suffix| {
         let mut management = crate::management::Config {

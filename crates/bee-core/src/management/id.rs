@@ -5,6 +5,7 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdentifierError {
     MalformedCommit,
+    MalformedOperation,
     MalformedClaim,
     ZeroClaim,
     MalformedResource,
@@ -20,6 +21,7 @@ pub enum IdentifierError {
 impl IdentifierError {
     pub const fn code(self) -> &'static str {
         match self {
+            Self::MalformedOperation => "MANAGEMENT_BAD_OP_ID",
             Self::MalformedCommit => "MANAGEMENT_BAD_COMMIT_ID",
             Self::MalformedClaim => "MANAGEMENT_BAD_CLAIM_ID",
             Self::ZeroClaim => "MANAGEMENT_ZERO_CLAIM",
@@ -187,4 +189,21 @@ nonzero_id!(
 impl RuleId {
     pub(super) const MIN: Self = Self(1u128.to_be_bytes());
     pub(super) const MAX: Self = Self([u8::MAX; 16]);
+}
+
+identifier!(
+    /// 已签名治理提案的摘要。是否已提交由治理状态决定。
+    OpId,
+    32,
+    MalformedOperation,
+    |bytes| Ok(Self(bytes))
+);
+
+impl OpId {
+    /// 根签名无委托证明，首次写入无前一版本。父操作列表禁止使用此值。
+    pub const NONE: Self = Self([0; 32]);
+
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
 }

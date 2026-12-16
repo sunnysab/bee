@@ -20,7 +20,7 @@ fn claims(seq: u64) -> OperationClaims {
         author_seq: seq,
         issued: NOW,
         expires: PERMANENT,
-        capability_proof: [0; 32],
+        capability_proof: bee_core::management::OpId::NONE,
         parents: Vec::new(),
     }
 }

@@ -162,7 +162,7 @@ pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
         "credential_issuers": declaration.credential_issuers.iter().map(|id| hex(id)).collect::<Vec<_>>(),
         "sources": declaration.scope.sources.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "destinations": declaration.scope.destinations.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        "expected_op": state.peering_approval(&key).map(|entry| hex(&entry.op)),
+        "expected_op": state.peering_approval(&key).map(|entry| entry.op.to_string()),
         "permitted": store.permits(import.key, &state),
     }))
 }
@@ -231,11 +231,11 @@ pub(super) fn approval(command: &str, args: &mut Args<'_>, head: &Value) -> Resu
     }
     let expected_op = args
         .take("--expected-op")
-        .map(crate::cli::decode)
+        .map(str::parse::<bee_core::management::OpId>)
         .transpose()?
-        .unwrap_or_default();
+        .unwrap_or(bee_core::management::OpId::NONE);
     if matches!(command, "transit-approve" | "transit-revoke") {
-        if revoke && expected_op == [0; 32] {
+        if revoke && expected_op == bee_core::management::OpId::NONE {
             return Err(BAD.into());
         }
         let scope = import.transit_scope(args)?;
@@ -397,7 +397,7 @@ mod tests {
         };
         assert!(!revoked.enabled);
         assert_eq!(revoked.import_key, allowed.import_key);
-        assert_eq!(revoked.expected_op, [0xab; 32]);
+        assert_eq!(revoked.expected_op.as_bytes(), &[0xab; 32]);
 
         store.deny(import.key, &state).unwrap();
         store.save(&out).unwrap();

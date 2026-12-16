@@ -560,7 +560,7 @@ mod tests {
                     author_seq: state.head().0 + 1,
                     issued: wall,
                     expires: PERMANENT,
-                    capability_proof: [0; 32],
+                    capability_proof: bee_core::management::OpId::NONE,
                     parents: vec![],
                 },
                 action,

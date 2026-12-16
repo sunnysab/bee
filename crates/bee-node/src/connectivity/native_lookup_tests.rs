@@ -313,7 +313,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
                     author_seq: index as u64 + 1,
                     issued: WALL,
                     expires: PERMANENT,
-                    capability_proof: [0; 32],
+                    capability_proof: bee_core::management::OpId::NONE,
                     parents: vec![],
                 },
                 action,

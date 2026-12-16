@@ -115,7 +115,7 @@ fn signed_configuration_and_permanent_member_survive_reopen() {
         &root,
         &root,
         1,
-        [0; 32],
+        OpId::NONE,
         vec![],
         add_member(member),
     )
@@ -153,7 +153,7 @@ fn revocation_floor_survives_reopen_and_stale_candidate_is_rejected() {
         &root,
         &root,
         1,
-        [0; 32],
+        OpId::NONE,
         vec![],
         Action::GrantCapability(GrantCapability {
             subject: principal_id(&admin.public()),
@@ -171,7 +171,7 @@ fn revocation_floor_survives_reopen_and_stale_candidate_is_rejected() {
         &root,
         &root,
         2,
-        [0; 32],
+        OpId::NONE,
         vec![grant],
         Action::RevokeCapability(RevokeCapability { grant }),
     )
@@ -215,7 +215,7 @@ fn compacted_checkpoint_is_persisted_and_reopens() {
         &root,
         &root,
         1,
-        [0; 32],
+        OpId::NONE,
         vec![],
         add_member(first),
     )
@@ -226,7 +226,7 @@ fn compacted_checkpoint_is_persisted_and_reopens() {
         &root,
         &root,
         2,
-        [0; 32],
+        OpId::NONE,
         vec![],
         add_member(second),
     )
@@ -332,7 +332,7 @@ fn adjacent_generations_cannot_restore_an_older_signed_state() {
         &root,
         &root,
         1,
-        [0; 32],
+        OpId::NONE,
         vec![],
         add_member([9; 32]),
     )
@@ -418,7 +418,7 @@ fn generation_exhaustion_is_distinct_without_publishing() {
         &root,
         &root,
         1,
-        [0; 32],
+        OpId::NONE,
         vec![],
         add_member([9; 32]),
     )
@@ -448,7 +448,7 @@ fn second_candidate(store: &Store, root: &Identity) -> State {
         root,
         root,
         2,
-        [0; 32],
+        OpId::NONE,
         vec![],
         add_member([10; 32]),
     )
@@ -465,7 +465,7 @@ fn pre_write_failure_is_retryable_and_never_publishes() {
         &root,
         &root,
         1,
-        [0; 32],
+        OpId::NONE,
         vec![],
         add_member([9; 32]),
     )
@@ -501,7 +501,7 @@ fn partial_write_requires_recovery_and_never_revives_old_authority() {
         &root,
         &root,
         1,
-        [0; 32],
+        OpId::NONE,
         vec![],
         Action::GrantCapability(GrantCapability {
             subject: principal_id(&root.public()),
@@ -519,7 +519,7 @@ fn partial_write_requires_recovery_and_never_revives_old_authority() {
         &root,
         &root,
         2,
-        [0; 32],
+        OpId::NONE,
         vec![grant],
         Action::RevokeCapability(RevokeCapability { grant }),
     )
@@ -553,7 +553,7 @@ fn failed_sync_after_a_complete_slot_reopens_the_durable_newest_state() {
         &root,
         &root,
         1,
-        [0; 32],
+        OpId::NONE,
         vec![],
         add_member([9; 32]),
     )
@@ -587,7 +587,7 @@ fn read_only_descriptor_failure_is_retryable_and_never_publishes() {
         &root,
         &root,
         1,
-        [0; 32],
+        OpId::NONE,
         vec![],
         add_member(member),
     )
@@ -619,7 +619,7 @@ fn invalid_candidate_neither_changes_health_nor_advances_generation() {
         &root,
         &root,
         1,
-        [0; 32],
+        OpId::NONE,
         vec![],
         add_member([9; 32]),
     )

@@ -541,7 +541,7 @@ impl State {
         }
         count(&mut out, self.ops.len())?;
         for (id, seq) in &self.ops {
-            out.extend(id);
+            out.extend_from_slice(id.as_bytes());
             out.extend(seq.to_be_bytes());
         }
         count(&mut out, self.authors.len())?;
@@ -550,7 +550,7 @@ impl State {
             count(&mut out, sequences.len())?;
             for (seq, id) in sequences {
                 out.extend(seq.to_be_bytes());
-                out.extend(id);
+                out.extend_from_slice(id.as_bytes());
             }
         }
         let mut facts = BTreeMap::new();
@@ -575,7 +575,7 @@ impl State {
                 *revoke,
                 Action::RevokeCapability(RevokeCapability { grant: *id }),
                 zero,
-                [0; 32],
+                OpId::NONE,
             )?;
         }
         for entry in self.members.values() {
@@ -583,7 +583,7 @@ impl State {
                 entry.op,
                 Action::AddMember(entry.member.clone()),
                 zero,
-                [0; 32],
+                OpId::NONE,
             )?;
             if let Some(id) = entry.removed {
                 add(
@@ -592,7 +592,7 @@ impl State {
                         node: entry.member.node,
                     }),
                     zero,
-                    [0; 32],
+                    OpId::NONE,
                 )?;
             }
         }
@@ -601,7 +601,7 @@ impl State {
                 entry.op,
                 Action::PutAclRule(entry.rule.clone()),
                 zero,
-                [0; 32],
+                OpId::NONE,
             )?;
             if let Some(id) = entry.deleted {
                 add(
@@ -611,7 +611,7 @@ impl State {
                         expected: entry.op,
                     }),
                     zero,
-                    [0; 32],
+                    OpId::NONE,
                 )?;
             }
         }
@@ -620,7 +620,7 @@ impl State {
                 entry.op,
                 Action::PutPacketAclRule(entry.rule.clone()),
                 zero,
-                [0; 32],
+                OpId::NONE,
             )?;
             if let Some(id) = entry.deleted {
                 add(
@@ -630,7 +630,7 @@ impl State {
                         expected: entry.op,
                     }),
                     zero,
-                    [0; 32],
+                    OpId::NONE,
                 )?;
             }
         }
@@ -639,7 +639,7 @@ impl State {
                 entry.op,
                 Action::PutFirewallRule(entry.put.clone()),
                 zero,
-                [0; 32],
+                OpId::NONE,
             )?;
             if let Some(id) = entry.deleted {
                 add(
@@ -650,7 +650,7 @@ impl State {
                         expected_op: entry.op,
                     }),
                     zero,
-                    [0; 32],
+                    OpId::NONE,
                 )?;
             }
         }
@@ -659,7 +659,7 @@ impl State {
                 entry.op,
                 Action::SetIpPool(entry.pool.clone()),
                 zero,
-                [0; 32],
+                OpId::NONE,
             )?;
         }
         for entry in self.claims.values() {
@@ -667,7 +667,7 @@ impl State {
                 entry.op,
                 Action::ReserveAddress(entry.claim.clone()),
                 zero,
-                [0; 32],
+                OpId::NONE,
             )?;
             if let Some(id) = entry.released {
                 add(
@@ -676,7 +676,7 @@ impl State {
                         claim: entry.claim.claim,
                     }),
                     zero,
-                    [0; 32],
+                    OpId::NONE,
                 )?;
             }
         }
@@ -685,7 +685,7 @@ impl State {
                 entry.op,
                 Action::SetGuestPolicy(entry.policy.clone()),
                 zero,
-                [0; 32],
+                OpId::NONE,
             )?;
         }
         for entry in self.connectivity.values() {
@@ -693,7 +693,7 @@ impl State {
                 entry.op,
                 Action::SetConnectivityPolicy(entry.policy.clone()),
                 zero,
-                [0; 32],
+                OpId::NONE,
             )?;
         }
         for entry in self.peering_approvals.values() {
@@ -701,7 +701,7 @@ impl State {
                 entry.op,
                 Action::PeeringApproval(entry.approval.clone()),
                 zero,
-                [0; 32],
+                OpId::NONE,
             )?;
         }
         for entry in self.path_policies.values() {
@@ -716,7 +716,7 @@ impl State {
                     family: entry.family,
                 }),
                 zero,
-                [0; 32],
+                OpId::NONE,
             )?;
             if let Some(id) = entry.deleted {
                 add(
@@ -727,15 +727,15 @@ impl State {
                         expected_op: entry.op,
                     }),
                     zero,
-                    [0; 32],
+                    OpId::NONE,
                 )?;
             }
         }
         count(&mut out, facts.len())?;
         for (_, (id, action, author, proof)) in facts {
-            out.extend(id);
+            out.extend_from_slice(id.as_bytes());
             out.extend(author.0);
-            out.extend(proof);
+            out.extend_from_slice(proof.as_bytes());
             let bytes = action.encode()?;
             count(&mut out, bytes.len())?;
             out.extend(bytes);
@@ -762,7 +762,7 @@ impl State {
             ensure(state.commit_ids.insert(seq, id).is_none())?;
         }
         for _ in 0..r.count(MAX_COMMITS)? {
-            let id = r.array()?;
+            let id = OpId::from_bytes(r.array()?);
             let seq = r.u64()?;
             ensure(state.ops.insert(id, seq).is_none())?;
         }
@@ -778,15 +778,15 @@ impl State {
             }
             for _ in 0..length {
                 let seq = r.u64()?;
-                ensure(seq != 0 && entries.insert(seq, r.array()?).is_none())?;
+                ensure(seq != 0 && entries.insert(seq, OpId::from_bytes(r.array()?)).is_none())?;
             }
             ensure(!entries.is_empty() && state.authors.insert(id, entries).is_none())?;
         }
         let mut last = 0;
         for _ in 0..r.count(MAX_COMMITS)? {
-            let id = r.array()?;
+            let id = OpId::from_bytes(r.array()?);
             let author = PrincipalId(r.array()?);
-            let proof = r.array()?;
+            let proof = OpId::from_bytes(r.array()?);
             let length = r.count(MAX_ACTION)?;
             let action = Action::decode(r.take(length)?)?;
             let seq = *state
@@ -798,7 +798,7 @@ impl State {
             if matches!(&action, Action::GrantCapability(_)) {
                 ensure(author.0 != [0; 32])?;
             } else {
-                ensure(author.0 == [0; 32] && proof == [0; 32])?;
+                ensure(author.0 == [0; 32] && proof == OpId::NONE)?;
             }
             state.materialize(&action, id, author, proof);
             // `materialize` does not touch the budget counters, which `apply` owns. A
@@ -873,7 +873,7 @@ impl State {
                     .capabilities
                     .get(&cursor)
                     .ok_or(Error::Invalid("MANAGEMENT_BAD_PROOF"))?;
-                if entry.proof == [0; 32] {
+                if entry.proof == OpId::NONE {
                     complete = true;
                     break;
                 }
@@ -881,7 +881,7 @@ impl State {
             }
             // This bounded traversal already enforces the maximum proof depth.
             ensure(complete)?;
-            if cap.proof == [0; 32] {
+            if cap.proof == OpId::NONE {
                 ensure(cap.author == principal_id(&self.root))?;
             } else {
                 let parent = self
@@ -906,7 +906,7 @@ impl State {
             )?;
         }
         for entry in self.firewall_rules.values() {
-            if entry.put.expected_op != [0; 32] {
+            if entry.put.expected_op != OpId::NONE {
                 ensure(
                     self.ops.contains_key(&entry.put.expected_op)
                         && self.ops.get(&entry.put.expected_op) < self.ops.get(&entry.op),
@@ -917,7 +917,7 @@ impl State {
             }
         }
         for entry in self.path_policies.values() {
-            if entry.expected_op != [0; 32] {
+            if entry.expected_op != OpId::NONE {
                 ensure(
                     self.ops.contains_key(&entry.expected_op)
                         && self.ops.get(&entry.expected_op) < self.ops.get(&entry.op),

@@ -111,7 +111,7 @@ impl Governance {
                 author_seq: self.next,
                 issued: WALL,
                 expires: PERMANENT,
-                capability_proof: [0; 32],
+                capability_proof: crate::management::OpId::NONE,
                 parents: Vec::new(),
             },
             action,

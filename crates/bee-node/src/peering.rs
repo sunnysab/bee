@@ -2346,7 +2346,7 @@ mod tests {
                     author_seq: state.next_root_sequence().unwrap(),
                     issued: WALL,
                     expires: PERMANENT,
-                    capability_proof: [0; 32],
+                    capability_proof: bee_core::management::OpId::NONE,
                     parents: vec![],
                 },
                 action,
@@ -2395,7 +2395,9 @@ mod tests {
         }
         if let Some(scope) = transit {
             apply(Action::PeeringApproval(
-                scope.approval(1, [0; 32], true).unwrap(),
+                scope
+                    .approval(1, bee_core::management::OpId::NONE, true)
+                    .unwrap(),
             ));
         }
         use bee_core::firewall::{Direction, FirewallRule};
@@ -2424,7 +2426,7 @@ mod tests {
                         effect: gov::Effect::Allow,
                         valid_until: PERMANENT,
                     },
-                    expected_op: [0; 32],
+                    expected_op: bee_core::management::OpId::NONE,
                 }));
             }
         }
@@ -2434,7 +2436,7 @@ mod tests {
             version: declaration.version,
             digest: peering_content_digest(&declaration.encode().unwrap()),
             limits: peering_content_digest(&declaration.encode().unwrap()),
-            expected_op: [0; 32],
+            expected_op: bee_core::management::OpId::NONE,
             enabled: true,
         }));
         for &(name, node) in members {

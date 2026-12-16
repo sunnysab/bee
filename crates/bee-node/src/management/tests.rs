@@ -306,7 +306,7 @@ pub(super) fn op(root: &Identity, seq: u64, action: Action, parents: Vec<OpId>) 
             author_seq: seq,
             issued: WALL,
             expires: PERMANENT,
-            capability_proof: [0; 32],
+            capability_proof: OpId::NONE,
             parents,
         },
         action,
@@ -1646,7 +1646,7 @@ fn governance_observation_distinguishes_commit_from_rejection() {
     let removal = Action::RemoveFirewallRule(RemoveFirewallRule {
         context: [3; 32],
         rule: [4; 16].try_into().unwrap(),
-        expected_op: [0; 32],
+        expected_op: OpId::NONE,
     });
     let committed = super::governance_event(&removal, "committed", None);
     assert_eq!(committed["event"], "firewall_rule_changed");
