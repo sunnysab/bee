@@ -17,7 +17,13 @@ fn member_package_exposes_address_and_refresh_revision() {
     fs::create_dir(&device).unwrap();
     fs::set_permissions(&device, fs::Permissions::from_mode(0o700)).unwrap();
     let identity = bee_node::identity::create(&device.join("identity")).unwrap();
-    let created = create_network("test", &["10.94.0.0/24"], &network).unwrap();
+    let created = create_network(
+        "test",
+        &["10.94.0.0/24"],
+        Some(std::num::NonZeroU32::MIN),
+        &network,
+    )
+    .unwrap();
     assert_eq!(created.directory, network);
     let output = root.join("package");
     let issued = add_member(&MemberAdd {
@@ -25,7 +31,7 @@ fn member_package_exposes_address_and_refresh_revision() {
         public: identity.public(),
         address: None,
         relay: false,
-        data: true,
+        access: bee_provision::MemberAccess::NetworkDefault,
         valid_seconds: 3600,
         out: &output,
     })

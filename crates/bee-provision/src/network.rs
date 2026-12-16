@@ -141,6 +141,7 @@ pub struct NetworkCreated {
 pub fn create_network(
     name: &str,
     cidrs: &[&str],
+    default_group: Option<std::num::NonZeroU32>,
     output: &Path,
 ) -> std::result::Result<NetworkCreated, CreateError> {
     if name.is_empty()
@@ -230,6 +231,7 @@ pub fn create_network(
         realm: Some(realm),
         name: Some(name.to_owned()),
         description: None,
+        default_group,
         members: BTreeMap::new(),
         acl: BTreeMap::new(),
         packet_acl: Vec::new(),
@@ -257,14 +259,9 @@ pub fn create_network(
         let commit = state.prepare(op, &authority, now)?;
         state.accept(commit)?;
     }
-    // The validated name is document metadata and is not present in committed state.
-    let config = format!(
-        "name = \"{name}\"\n{}",
-        export_network_toml(&state, network, 1, Some(realm))?
-    );
-    NetworkConfig::parse(config.as_bytes())?;
+    let config = export_config(&state, &desired)?;
     let snapshot = state.compact(&authority)?;
-    write_file(&temporary.0.join("network.toml"), config.as_bytes())?;
+    write_file(&temporary.0.join("network.toml"), &config)?;
     write_file(&temporary.0.join("genesis.snap"), &snapshot)?;
     File::open(&temporary.0)?.sync_all()?;
     let from = CString::new(temporary.0.as_os_str().as_bytes())
@@ -290,4 +287,24 @@ pub fn create_network(
         authority_public: authority.public(),
         cidrs: values,
     })
+}
+
+/// 网络名称和默认组只属于离线签发目录，签名快照只含实际授权。
+fn export_config(state: &State, config: &NetworkConfig) -> Result<Vec<u8>> {
+    let exported = export_network_toml(state, config.network, config.epoch, config.realm)?;
+    let mut doc = exported
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| Error::Invalid("BAD_NETWORK_CONFIG_TOML"))?;
+    if let Some(name) = &config.name {
+        doc["name"] = toml_edit::value(name.as_str());
+    }
+    if let Some(description) = &config.description {
+        doc["description"] = toml_edit::value(description.as_str());
+    }
+    if let Some(group) = config.default_group {
+        doc["default_group"] = toml_edit::value(i64::from(group.get()));
+    }
+    let bytes = doc.to_string().into_bytes();
+    NetworkConfig::parse(&bytes)?;
+    Ok(bytes)
 }

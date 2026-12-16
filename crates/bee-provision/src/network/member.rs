@@ -5,13 +5,13 @@ use bee_core::{
     identity::{network_id, node_id},
     ipam::Cidr,
     management::{
-        Action, AddMember, AddressClaimKind, Effect, Op, OperationClaims, PERMANENT, PoolKind,
-        PutAclRule, ReserveAddress, State, node_resource,
+        Action, AddMember, AddressClaimKind, Op, OperationClaims, PERMANENT, PoolKind,
+        ReserveAddress, State,
     },
     membership::{Ticket, TicketClaims},
 };
-use bee_node::network_config::{NetworkConfig, export_network_toml};
-use sha2::{Digest, Sha256};
+use bee_node::network_config::NetworkConfig;
+use std::num::NonZeroU32;
 use std::{
     ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions},
@@ -110,29 +110,23 @@ fn issue_tickets(
     let certificate = Ticket::sign(ticket, authority)?.encode()?;
     Ok((invite, certificate))
 }
-fn member_acl(subject: [u8; 32], destination: [u8; 32]) -> Result<Action> {
-    let mut hash = Sha256::new();
-    hash.update(b"bee-member-acl-v1\0");
-    hash.update(subject);
-    hash.update(destination);
-    let mut bytes = [0; 16];
-    bytes.copy_from_slice(&hash.finalize()[..16]);
-    Ok(Action::PutAclRule(PutAclRule {
-        rule: bytes.try_into()?,
-        subject,
-        resource: node_resource(&destination),
-        effect: Effect::Allow,
-        valid_until: PERMANENT,
-    }))
+
+/// 离线签发时的业务访问范围。只有签入成员声明的组号参与运行时授权。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberAccess {
+    NoData,
+    ExplicitOnly,
+    NetworkDefault,
+    Group(NonZeroU32),
 }
 
-/// Inputs for issuing a member package.
+/// 离线签发成员包所需的参数。
 pub struct MemberAdd<'a> {
     pub network: &'a Path,
     pub public: [u8; 32],
     pub address: Option<IpAddr>,
     pub relay: bool,
-    pub data: bool,
+    pub access: MemberAccess,
     pub valid_seconds: u64,
     pub out: &'a Path,
 }
@@ -153,35 +147,25 @@ pub fn add_member(spec: &MemberAdd<'_>) -> Result<MemberPackage> {
     if !(1..=3600).contains(&spec.valid_seconds) {
         return Err(Error::Invalid("BAD_PROVISION_ARGUMENTS"));
     }
-    add(
-        false,
-        spec.network,
-        spec.public,
-        spec.address,
-        (spec.relay, spec.data),
-        spec.valid_seconds,
-        spec.out,
-    )
+    issue(spec.network, spec.public, spec.out, Some(spec))
 }
 
-/// Issues a fresh package for an existing member.
+/// 刷新票据和快照，不改变成员授权。
 pub fn refresh_member(network: &Path, public: [u8; 32], out: &Path) -> Result<MemberPackage> {
     if public == [0; 32] {
         return Err(Error::Invalid("BAD_PUBLIC_KEY"));
     }
-    add(true, network, public, None, (false, true), 3600, out)
+    issue(network, public, out, None)
 }
 
-fn add(
-    refresh: bool,
+fn issue(
     directory: &Path,
     subject: [u8; 32],
-    requested: Option<IpAddr>,
-    permissions: (bool, bool),
-    valid: u64,
     out: &Path,
+    addition: Option<&MemberAdd<'_>>,
 ) -> Result<MemberPackage> {
-    let (relay, data) = permissions;
+    let refresh = addition.is_none();
+    let valid = addition.map_or(3600, |spec| spec.valid_seconds);
     let directory = fs::canonicalize(directory)?;
     let network_parent = directory
         .parent()
@@ -217,28 +201,19 @@ fn add(
     let original_snapshot = fs::read(directory.join("genesis.snap"))?;
     state.install_snapshot(&original_snapshot)?;
     let node = node_id(&subject);
-    let member = state
-        .configured_members()
-        .into_iter()
-        .find(|member| member.node == node);
-    if refresh && member.is_none() {
-        return Err(Error::Invalid("NETWORK_MEMBER_NOT_FOUND"));
-    }
-    if !refresh && member.is_some() {
+    if !refresh && state.configured_member(&node).is_some() {
         return Err(Error::Invalid("NETWORK_MEMBER_EXISTS"));
-    }
-    if refresh
-        && !state.claims().iter().any(|claim| {
-            claim.node == node && claim.realm == realm && claim.kind == AddressClaimKind::Static
-        })
-    {
-        return Err(Error::Invalid("NETWORK_MEMBER_NO_ADDRESS"));
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Invalid("CLOCK"))?
         .as_secs();
-    if !refresh {
+    if let Some(spec) = addition {
+        let group = match spec.access {
+            MemberAccess::NetworkDefault => config.default_group,
+            MemberAccess::Group(id) => Some(id),
+            MemberAccess::ExplicitOnly | MemberAccess::NoData => None,
+        };
         let claims = state.claims();
         let mut pools = state.pools();
         pools.sort_by_key(|pool| pool.pool);
@@ -248,7 +223,7 @@ fn add(
             .filter(|pool| pool.kind == PoolKind::Member && pool.realm == realm)
         {
             let cidr = Cidr::new(pool.address, pool.prefix_len)?;
-            let candidate = if let Some(address) = requested {
+            let candidate = if let Some(address) = spec.address {
                 (cidr.usable(address)
                     && !claims
                         .iter()
@@ -288,14 +263,13 @@ fn add(
                 break id;
             }
         };
-        let peers = state.configured_members();
         let actions = [
             Action::AddMember(AddMember {
-                group: None,
+                group,
                 node,
                 expires: PERMANENT,
-                relay,
-                data,
+                relay: spec.relay,
+                data: spec.access != MemberAccess::NoData,
             }),
             Action::ReserveAddress(ReserveAddress {
                 claim,
@@ -307,14 +281,7 @@ fn add(
                 generation: 1,
                 valid_until: PERMANENT,
             }),
-        ]
-        .into_iter()
-        .map(Ok)
-        .chain(
-            peers
-                .into_iter()
-                .flat_map(|peer| [member_acl(node, peer.node), member_acl(peer.node, node)]),
-        );
+        ];
         for action in actions {
             let op = Op::signed(
                 &authority,
@@ -327,12 +294,15 @@ fn add(
                     capability_proof: bee_core::management::OpId::NONE,
                     parents: Vec::new(),
                 },
-                action?,
+                action,
             )?;
             let commit = state.prepare(op, &authority, now)?;
             state.accept(commit)?;
         }
     }
+    let member = state
+        .member(&node, now)
+        .ok_or(Error::Invalid("NETWORK_MEMBER_NOT_FOUND"))?;
     let address = state
         .claims()
         .into_iter()
@@ -342,7 +312,6 @@ fn add(
         .ok_or(Error::Invalid("NETWORK_MEMBER_NO_ADDRESS"))?
         .address;
     let revision = reserve_revision(&directory, &node, refresh)?;
-    let (relay, data) = member.map_or((relay, data), |member| (member.relay, member.data));
     let (invite, certificate) = issue_tickets(
         &authority,
         TicketClaims {
@@ -351,8 +320,8 @@ fn add(
             revision,
             not_before: now,
             expires: now.checked_add(valid).ok_or(Error::Invalid("CLOCK"))?,
-            relay,
-            data,
+            relay: member.relay,
+            data: member.data,
             revoked: false,
         },
     )?;
@@ -360,17 +329,7 @@ fn add(
         (original_snapshot, original_config)
     } else {
         let snapshot = state.compact(&authority)?;
-        let exported = export_network_toml(&state, config.network, config.epoch, Some(realm))?;
-        let mut doc = exported
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|_| Error::Invalid("BAD_NETWORK_CONFIG_TOML"))?;
-        if let Some(name) = config.name {
-            doc["name"] = toml_edit::value(name);
-        }
-        if let Some(description) = config.description {
-            doc["description"] = toml_edit::value(description);
-        }
-        (snapshot, doc.to_string().into_bytes())
+        (snapshot, super::export_config(&state, &config)?)
     };
     // 包只声明需要核对的治理根，监听和本地路径由设备生成。
     let template = format!("[management]\nroot = \"{}\"\n", hex(&authority.public()));

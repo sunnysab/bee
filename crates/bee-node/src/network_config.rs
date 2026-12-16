@@ -19,6 +19,8 @@ pub struct NetworkConfig {
     /// Document metadata only; the name is neither diffed nor stored on the governance chain.
     pub name: Option<String>,
     pub description: Option<String>,
+    /// 仅供离线签发时选择组号，运行时只读取签名成员声明。
+    pub default_group: Option<std::num::NonZeroU32>,
     pub members: BTreeMap<bee_core::NodeId, AddMember>,
     pub acl: BTreeMap<RuleId, PutAclRule>,
     pub packet_acl: Vec<PacketAclSpec>,
@@ -60,6 +62,7 @@ impl NetworkConfig {
             realm: raw.realm.map(|id| id.0),
             name: raw.name,
             description: raw.description,
+            default_group: raw.default_group,
             members: index(
                 raw.members.into_iter().map(|m| AddMember {
                     group: m.group,
@@ -309,6 +312,7 @@ struct RawNetwork {
     realm: Option<crate::management_rpc::Identifier<RealmId>>,
     name: Option<String>,
     description: Option<String>,
+    default_group: Option<std::num::NonZeroU32>,
     #[serde(default)]
     members: Vec<RawMember>,
     #[serde(default)]
@@ -820,6 +824,7 @@ impl Committed {
                 realm: None,
                 name: None,
                 description: None,
+                default_group: None,
                 packet_acl: packets.into_iter().map(|(r, _)| r.into()).collect(),
                 members: state
                     .configured_members()
@@ -993,6 +998,7 @@ pub fn export_salvaged_toml(
         realm: None,
         name: None,
         description: None,
+        default_group: None,
         members: salvaged
             .members()
             .into_iter()

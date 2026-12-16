@@ -1,11 +1,11 @@
-use bee::network::MemberPackage;
+use bee::network::{MemberAccess, MemberPackage};
 use bee_core::{Error, Result, identity::node_id};
 use bee_node::management_rpc::{decode, hex};
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
 #[derive(clap::Subcommand)]
 pub(in crate::cli) enum Command {
-    /// 签发成员包并添加双向访问规则，旧包仍持有永久证书
+    /// 签发成员包，数据成员默认加入网络指定的互通组
     Add(Add),
     /// 添加其他成员后为原成员刷新离线包
     Refresh {
@@ -49,6 +49,12 @@ pub(in crate::cli) struct Add {
     /// 不授予业务通信资格
     #[arg(long)]
     no_data: bool,
+    /// 加入指定互通组，覆盖网络默认组
+    #[arg(long, value_name = "ID", conflicts_with_all = ["no_group", "no_data"])]
+    group: Option<std::num::NonZeroU32>,
+    /// 不加入互通组，仅使用显式 ACL
+    #[arg(long, conflicts_with = "no_data")]
+    no_group: bool,
     /// 邀请有效期为 1 到 3600 秒
     #[arg(long, default_value = "3600")]
     valid_seconds: String,
@@ -78,7 +84,15 @@ impl Add {
             public,
             address,
             relay: self.relay,
-            data: !self.no_data,
+            access: if self.no_data {
+                MemberAccess::NoData
+            } else if self.no_group {
+                MemberAccess::ExplicitOnly
+            } else if let Some(group) = self.group {
+                MemberAccess::Group(group)
+            } else {
+                MemberAccess::NetworkDefault
+            },
             valid_seconds,
             out: &out,
         })

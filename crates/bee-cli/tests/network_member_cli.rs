@@ -239,18 +239,25 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
     let output = add(&net, &second.public(), &dir.path().join("second"));
     assert!(output.status.success(), "{output:?}");
     let next = snapshot(&net);
-    assert_eq!(next.head().0, initial.head().0 + 4);
-    assert_eq!(next.rules().len(), 2);
+    assert_eq!(next.head().0, initial.head().0 + 2);
+    assert!(next.rules().is_empty());
     assert_eq!(
-        next.acl(&first.id(), &node_resource(&second.id()), 0),
+        next.node_acl(&first.id(), &second.id(), 0).unwrap(),
         Access::Allow
     );
     assert_eq!(
-        next.acl(&second.id(), &node_resource(&first.id()), 0),
+        next.node_acl(&second.id(), &first.id(), 0).unwrap(),
         Access::Allow
     );
     let config = NetworkConfig::parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
-    assert_eq!(config.acl.len(), 2);
+    assert!(config.acl.is_empty());
+    assert_eq!(config.default_group, Some(std::num::NonZeroU32::MIN));
+    assert!(
+        config
+            .members
+            .values()
+            .all(|member| member.group == config.default_group)
+    );
     assert!(
         next.configured_members()
             .iter()
@@ -309,7 +316,7 @@ fn concurrent_additions_share_the_latest_head() {
     let state = snapshot(&net);
     assert_eq!(state.configured_members().len(), 2);
     assert_eq!(state.claims().len(), 2);
-    assert_eq!(state.head().0, 7);
+    assert_eq!(state.head().0, 5);
 }
 
 #[test]
@@ -408,7 +415,7 @@ fn refresh_exports_latest_snapshot_without_advancing_governance() {
 }
 
 #[test]
-fn third_member_gets_mutual_acl_without_changing_existing_rules_on_refresh() {
+fn grouped_members_share_node_access_without_pairwise_rules_or_refresh_changes() {
     let dir = OwnedDir::new("bee-member-acl");
     let net = dir.path().join("net");
     create(&net, "10.94.0.0/24");
@@ -425,10 +432,15 @@ fn third_member_gets_mutual_acl_without_changing_existing_rules_on_refresh() {
         );
         assert!(result.status.success(), "{result:?}");
         let state = snapshot(&net);
-        assert_eq!(state.rules().len(), index * (index + 1));
+        assert!(state.rules().is_empty());
+        assert_eq!(state.head().0, 1 + 2 * (index as u64 + 1));
         for source in &members[..=index] {
             for destination in &members[..=index] {
-                let access = state.acl(&source.id(), &node_resource(&destination.id()), 0);
+                let access = state.node_acl(&source.id(), &destination.id(), 0).unwrap();
+                assert_eq!(
+                    state.acl(&source.id(), &node_resource(&destination.id()), 0),
+                    Access::Absent
+                );
                 assert_eq!(
                     access,
                     if source.id() == destination.id() {
@@ -442,10 +454,12 @@ fn third_member_gets_mutual_acl_without_changing_existing_rules_on_refresh() {
     }
     let before = snapshot(&net);
     let config = NetworkConfig::parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
-    assert_eq!(config.acl.len(), 6);
+    assert!(config.acl.is_empty());
+    assert_eq!(config.members.len(), members.len());
     let result = refresh(&net, &members[0].public(), &dir.path().join("refreshed"));
     assert!(result.status.success(), "{result:?}");
     let after = snapshot(&net);
     assert_eq!(after.head(), before.head());
     assert_eq!(after.rules(), before.rules());
+    assert_eq!(after.configured_members(), before.configured_members());
 }

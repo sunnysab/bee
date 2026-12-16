@@ -649,7 +649,8 @@ impl State {
             .collect()
     }
 
-    fn configured_member(&self, node: &NodeId) -> Option<MemberView> {
+    /// 查询尚未移除的成员声明，包括已过期声明。授权时使用 member。
+    pub fn configured_member(&self, node: &NodeId) -> Option<MemberView> {
         if self.unavailable {
             return None;
         }

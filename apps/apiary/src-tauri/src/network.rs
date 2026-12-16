@@ -123,7 +123,9 @@ pub fn apiary_network_create(
     } else {
         vec![cidr.as_str()]
     };
-    let result = bee_provision::create_network(&name, &cidrs, &path).map_err(|e| e.to_string())?;
+    let result =
+        bee_provision::create_network(&name, &cidrs, Some(std::num::NonZeroU32::MIN), &path)
+            .map_err(|e| e.to_string())?;
     Ok(CreatedNetwork {
         directory: result.directory.to_string_lossy().into_owned(),
         network_id: hex(&result.network_id),
@@ -144,7 +146,7 @@ pub fn apiary_network_member_add(
         public: public_key(&public)?,
         address: None,
         relay: false,
-        data: true,
+        access: bee_provision::MemberAccess::NetworkDefault,
         valid_seconds: 3600,
         out: &out,
     })
