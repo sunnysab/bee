@@ -186,11 +186,6 @@ nonzero_id!(
     ZeroRule
 );
 
-impl RuleId {
-    pub(super) const MIN: Self = Self(1u128.to_be_bytes());
-    pub(super) const MAX: Self = Self([u8::MAX; 16]);
-}
-
 identifier!(
     /// 已签名治理提案的摘要。是否已提交由治理状态决定。
     OpId,

@@ -843,7 +843,10 @@ impl State {
         ensure(
             self.members.len() <= MAX_MEMBERS
                 && self.packet_filters.len() <= MAX_PACKET_RULES
-                && self.firewall_rules.len() <= MAX_FIREWALL_RULES
+                && self
+                    .firewall_by_context
+                    .values()
+                    .all(|rules| rules.len() <= MAX_FIREWALL_RULES_PER_CONTEXT)
                 && self.claims.len() <= MAX_CLAIMS
                 && self.connectivity.len() <= MAX_CONNECTIVITY_POLICIES,
         )?;

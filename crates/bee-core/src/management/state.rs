@@ -113,6 +113,7 @@ pub struct State {
     /// 逐包匹配只遍历未删除的规则，保留过期时间供查询时判断。
     packet_filters: Vec<PacketFilterRule>,
     firewall_rules: BTreeMap<([u8; 32], RuleId), FirewallRuleEntry>,
+    firewall_by_context: BTreeMap<[u8; 32], BTreeSet<RuleId>>,
     pools: BTreeMap<PoolId, PoolEntry>,
     claims: BTreeMap<AddressClaimId, AddressClaimEntry>,
     guests: BTreeMap<ResourceId, GuestEntry>,
@@ -158,6 +159,7 @@ impl State {
             packet_rules: BTreeMap::new(),
             packet_filters: Vec::new(),
             firewall_rules: BTreeMap::new(),
+            firewall_by_context: BTreeMap::new(),
             pools: BTreeMap::new(),
             claims: BTreeMap::new(),
             guests: BTreeMap::new(),
@@ -768,10 +770,14 @@ impl State {
         if self.unavailable {
             return Vec::new();
         }
-        self.firewall_rules
-            .range((*context, RuleId::MIN)..=(*context, RuleId::MAX))
-            .filter(|(_, entry)| entry.deleted.is_none())
-            .map(|(_, entry)| (entry.put.rule.clone(), entry.op))
+        self.firewall_by_context
+            .get(context)
+            .into_iter()
+            .flatten()
+            .map(|id| {
+                let entry = &self.firewall_rules[&(*context, *id)];
+                (entry.put.rule.clone(), entry.op)
+            })
             .collect()
     }
 
@@ -1296,13 +1302,15 @@ impl State {
                 self.connectivity.contains_key(&policy.node),
                 "connectivity_policies",
             ),
-            Action::PutFirewallRule(put) => (
-                self.firewall_rules.len(),
-                MAX_FIREWALL_RULES,
-                self.firewall_rules
-                    .contains_key(&(put.rule.context, put.rule.rule)),
-                "firewall_rules",
-            ),
+            Action::PutFirewallRule(put) => {
+                let rules = self.firewall_by_context.get(&put.rule.context)?;
+                (
+                    rules.len(),
+                    MAX_FIREWALL_RULES_PER_CONTEXT,
+                    rules.contains(&put.rule.rule),
+                    "firewall_rules",
+                )
+            }
             Action::GrantCapability(_)
             | Action::RevokeCapability(_)
             | Action::PutAclRule(_)
@@ -1415,6 +1423,10 @@ impl State {
                 }
             }
             Action::PutFirewallRule(put) => {
+                self.firewall_by_context
+                    .entry(put.rule.context)
+                    .or_default()
+                    .insert(put.rule.rule);
                 self.firewall_rules.insert(
                     (put.rule.context, put.rule.rule),
                     FirewallRuleEntry {
@@ -1425,6 +1437,12 @@ impl State {
                 );
             }
             Action::RemoveFirewallRule(remove) => {
+                if let Some(rules) = self.firewall_by_context.get_mut(&remove.context) {
+                    rules.remove(&remove.rule);
+                    if rules.is_empty() {
+                        self.firewall_by_context.remove(&remove.context);
+                    }
+                }
                 if let Some(entry) = self.firewall_rules.get_mut(&(remove.context, remove.rule)) {
                     entry.deleted = Some(id);
                 }
