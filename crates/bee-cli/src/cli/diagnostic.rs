@@ -7,6 +7,26 @@ use std::{
 
 pub(crate) fn hint(code: &str) -> Option<&'static str> {
     Some(match code {
+        // 管理 RPC 归并后的统一机器码。
+        "INVALID_ARGUMENT" => "请求参数无效，请核对字段、取值和格式。",
+        "PERMISSION_DENIED" => "身份签名无效或权限不足，请核对管理员身份和治理授权。",
+        "NOT_FOUND" => "目标不存在或已过期，请核对标识符和当前状态。",
+        "CONFLICT" => "当前状态、版本或既有配置与请求冲突，请重新查询后再提交。",
+        "RESOURCE_EXHAUSTED" => "资源、队列或容量已满，请稍后重试并核对当前占用。",
+        "RESTART_REQUIRED" => "该配置不能在线生效，请修改配置文件后重启成员。",
+        "SIGNER_UNAVAILABLE" => {
+            "没有可用的签名者或签发能力，请核对身份文件、成员授权和签发配置。"
+        }
+        "INTERNAL" => "节点内部处理失败，请查看节点日志和运行状态。",
+        "REQUEST_TOO_LARGE" => "请求超过管理帧或包的体积上限，请缩小参数或文件。",
+        "RATE_LIMITED" => "操作触发限流，请稍后重试。",
+        "UNSUPPORTED" => "当前方法、功能或运行环境不受支持，请核对版本、构建功能和平台。",
+        "WAIT_TIMEOUT" => {
+            "在期限内未观察到提交或物化，请按操作 ID 查询当前状态，不要重复提交。"
+        }
+        "IDEMPOTENCY_CONFLICT" => "同一幂等键对应了不同参数，请换用新键或按原请求查询结果。",
+        "MISSING_DEPENDENCY" => "前置操作尚未同步，请等待治理同步完成后重试。",
+
         // 管理 RPC 的治理、容量和标识符错误。
         "MANAGEMENT_NOT_ENABLED" => "当前实例未启用治理，请核对实例和管理配置。",
         "MANAGEMENT_UNAVAILABLE" => "治理状态不可用，请查看节点状态中的停写原因。",
