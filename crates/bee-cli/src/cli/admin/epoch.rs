@@ -2,7 +2,7 @@
 use super::{Args, BAD, Result};
 use bee_node::management::epoch::{self, Inspection, ResetPlan};
 use serde_json::json;
-use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf, process::ExitCode};
+use std::{io::Write, path::PathBuf, process::ExitCode};
 
 pub(super) fn dispatch(command: &str, args: Args<'_>) -> ExitCode {
     match run(command, args) {
@@ -62,9 +62,12 @@ fn export(options: &Options) -> Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         return emit(

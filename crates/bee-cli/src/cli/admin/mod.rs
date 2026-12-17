@@ -8,15 +8,12 @@ mod operations;
 mod peering;
 
 use self::client::Client;
-use bee::Method;
 use bee_core::management::{OpId, ResourceId};
 use bee_node::management_rpc::{ActionDto, decode};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::OpenOptions,
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -114,8 +111,8 @@ impl<'a> Args<'a> {
         args
     }
 
-    fn client(&mut self) -> Result<Client> {
-        let options = super::endpoint::Connection {
+    fn connection(&mut self) -> Result<super::endpoint::Connection> {
+        Ok(super::endpoint::Connection {
             admin_key: self.take("--admin-key").map(PathBuf::from),
             endpoint: super::Endpoint {
                 socket: self.take("--socket").map(PathBuf::from),
@@ -128,12 +125,11 @@ impl<'a> Args<'a> {
                     })?,
             },
             json: self.flag("--json"),
-        };
-        let json = options.json;
-        let rpc = options
-            .connect()
-            .map_err(|(message, code)| CliError(message, code))?;
-        Ok(Client { rpc, json })
+        })
+    }
+
+    fn client(&mut self) -> Result<Client> {
+        Client::connect(self.connection()?)
     }
     fn take(&mut self, key: &str) -> Option<&'a str> {
         self.options.remove(key)
@@ -144,18 +140,18 @@ impl<'a> Args<'a> {
     fn flag(&mut self, key: &str) -> bool {
         self.switches.remove(key)
     }
-    fn page(&mut self, params: &mut serde_json::Value) -> Result<()> {
-        if let Some(value) = self.take("--limit") {
-            let limit: u8 = number(value)?;
-            if !(1..=100).contains(&limit) {
-                return Err(BAD.into());
-            }
-            params["limit"] = json!(limit);
-        }
-        if let Some(cursor) = self.take("--cursor") {
-            params["cursor"] = json!(cursor);
-        }
-        Ok(())
+    fn page_inputs(&mut self) -> Result<(Option<&'a str>, Option<u8>)> {
+        let limit = self
+            .take("--limit")
+            .map(|value| -> Result<u8> {
+                let limit: u8 = number(value)?;
+                if !(1..=100).contains(&limit) {
+                    return Err(BAD.into());
+                }
+                Ok(limit)
+            })
+            .transpose()?;
+        Ok((self.take("--cursor"), limit))
     }
     fn finish(&self) -> Result<()> {
         if self.switches.is_empty() && self.options.is_empty() {
@@ -166,9 +162,6 @@ impl<'a> Args<'a> {
     }
 }
 
-fn check_hex<const N: usize>(text: &str) -> Result<()> {
-    decode::<N>(text).map(|_| ()).map_err(|_| BAD.into())
-}
 fn number<T: std::str::FromStr>(value: &str) -> Result<T> {
     value.parse().map_err(|_| BAD.into())
 }
@@ -184,15 +177,22 @@ fn timeout(args: &mut Args<'_>) -> Result<u32> {
     Ok(value)
 }
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
+    let (file, _) = match bee_local_config::open_readonly(path) {
+        Ok(file) => file,
+        Err(bee_local_config::ConfigError::Invalid(_)) => return Err(BAD.into()),
+        Err(bee_local_config::ConfigError::Io(error)) => return Err(error.into()),
+    };
+    read_limited(file, limit)
+}
+
+fn read_limited(mut file: std::fs::File, limit: usize) -> Result<Vec<u8>> {
     if !file.metadata()?.is_file() {
         return Err(BAD.into());
     }
     let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    Read::by_ref(&mut file)
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(CliError("MANAGEMENT_INPUT_TOO_LARGE".into(), 2));
     }
@@ -201,33 +201,45 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
 
 fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
     let words = std::mem::take(&mut args.words);
-    let read = match words.as_slice() {
-        ["config", "get"] => Some(Method::ConfigGet),
-        ["governance", "head"] => Some(Method::ManagementHead),
+    match words.as_slice() {
+        ["config", "get"] => {
+            args.finish()?;
+            return client.output(&Client::value(&client.rpc.config().get()?)?);
+        }
+        ["governance", "head"] => {
+            args.finish()?;
+            return client.output(&Client::value(&client.rpc.governance().head()?)?);
+        }
         ["node", "stop"] => {
             args.finish()?;
-            return client.output_mutation(&client.write(Method::NodeStop, json!({}), None)?);
+            return client.output_mutation(&Client::value(&client.rpc.node().stop()?)?);
         }
-        _ => None,
-    };
-    if let Some(method) = read {
-        args.finish()?;
-        return client.output(&client.call(method, json!({}))?);
+        _ => {}
     }
-    let listing = match words.as_slice() {
-        ["governance", "commits"] => Some(bee::Collection::Commits),
-        ["member", "list"] => Some(bee::Collection::Members),
-        ["acl", "list"] => Some(bee::Collection::AclRules),
-        ["ipam", "pools"] => Some(bee::Collection::Pools),
-        ["ipam", "claims"] => Some(bee::Collection::Claims),
-        ["ipam", "addresses"] => Some(bee::Collection::Addresses),
-        ["connectivity", "list"] => Some(bee::Collection::ConnectivityPolicies),
-        ["firewall", "list"] => Some(bee::Collection::FirewallRules),
-        _ => None,
-    };
-    if let Some(collection) = listing {
+    if matches!(
+        words.as_slice(),
+        ["governance", "commits"]
+            | ["member", "list"]
+            | ["acl", "list"]
+            | ["ipam", "pools"]
+            | ["ipam", "claims"]
+            | ["ipam", "addresses"]
+            | ["connectivity", "list"]
+            | ["firewall", "list"]
+    ) {
         args.finish()?;
-        return client.output(&client.rpc.list(collection)?.into());
+        let listing = match words.as_slice() {
+            ["governance", "commits"] => Client::listing(&client.rpc.governance().commits()?)?,
+            ["member", "list"] => Client::listing(&client.rpc.members().list()?)?,
+            ["acl", "list"] => Client::listing(&client.rpc.acl().rules()?)?,
+            ["ipam", "pools"] => Client::listing(&client.rpc.ipam().pools()?)?,
+            ["ipam", "claims"] => Client::listing(&client.rpc.ipam().claims()?)?,
+            ["ipam", "addresses"] => Client::listing(&client.rpc.ipam().addresses()?)?,
+            ["connectivity", "list"] => Client::listing(&client.rpc.connectivity().policies()?)?,
+            ["firewall", "list"] => Client::listing(&client.rpc.firewall().list()?)?,
+            _ => unreachable!(),
+        };
+        return client.output(&listing);
     }
     let result = match words.as_slice() {
         ["node", "peers" | "paths"] => {
@@ -235,99 +247,114 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             return client.peers(words[1] == "paths");
         }
         ["node", "disconnect", node] => {
-            check_hex::<32>(node)?;
+            let peer = decode::<32>(node).map_err(|_| BAD)?;
             args.finish()?;
-            let result = client.write(Method::NodeDisconnect, json!({"peer":node}), None)?;
+            let result = Client::value(&client.rpc.node().disconnect(&peer)?)?;
             return client.output_mutation(&result);
         }
         ["config", command @ ("validate" | "reload"), path] => {
             let durable = *command == "reload" && args.flag("--durable");
-            let generation = args.take("--base-generation");
+            let generation = args
+                .take("--base-generation")
+                .map(number::<u64>)
+                .transpose()?;
             args.finish()?;
-            let value =
-                bee_local_config::toml_config::value_tree(&read_bounded(
-                    Path::new(path),
-                    64 * 1024,
-                )?)
-                    .map_err(|_| BAD)?;
+            let value = bee_local_config::toml_config::value_tree(&read_bounded(
+                Path::new(path),
+                64 * 1024,
+            )?)
+            .map_err(|_| BAD)?;
             let generation = match generation {
-                Some(generation) => json!(number::<u64>(generation)?.to_string()),
-                None => client.call(Method::ConfigGet, json!({}))?["generation"].clone(),
+                Some(generation) => generation,
+                None => client.rpc.config().get()?.generation,
             };
-            let mut params = json!({"base_generation":generation,"patch":value});
             if *command == "reload" {
-                params["durable"] = json!(durable);
-                let result = client.write(Method::ConfigReload, params, None)?;
+                let result = client.rpc.config().reload(generation, value, durable)?;
+                let result = Client::value(&result)?;
                 return client.output_mutation(&result);
             }
-            client.call(Method::ConfigValidate, params)?
+            Client::value(&client.rpc.config().validate(generation, value)?)?
         }
         ["config", "reload-status", id] => {
             args.finish()?;
-            client.call(Method::ConfigReloadStatus, json!({"reload_id":id}))?
+            Client::value(&client.rpc.config().reload_status(id)?)?
         }
         ["governance", "op-status", id] => {
             let id: OpId = id.parse()?;
             args.finish()?;
-            client.call(Method::ManagementOpStatus, json!({"op_id":id.to_string()}))?
+            Client::value(&client.rpc.governance().op_status(&id)?)?
         }
         ["governance", "wait", id] => {
             let timeout = timeout(&mut args)?;
             let materialized = args.flag("--require-materialized");
             args.finish()?;
-            client.wait(id.parse()?, timeout, materialized)?
+            Client::value(&client.wait(id.parse()?, timeout, materialized)?)?
         }
         ["audit", "list"] => {
-            let mut params = json!({});
             // 三个可选参数都只在显式给出时按原值转发，缺省时不补默认值。
-            if let Some(value) = args.take("--after-seq") {
-                if number::<u64>(value)?.to_string() != value {
-                    return Err(BAD.into());
+            let after_seq = match args.take("--after-seq") {
+                Some(value) => {
+                    let seq = number::<u64>(value)?;
+                    if seq.to_string() != value {
+                        return Err(BAD.into());
+                    }
+                    Some(seq)
                 }
-                params["after_seq"] = json!(value);
-            }
-            args.page(&mut params)?;
+                None => None,
+            };
+            let (cursor, limit) = args.page_inputs()?;
             args.finish()?;
-            // 只取一页：原样打印 items、view 和 next_cursor，不续页。
-            client.call(Method::AuditList, params)?
+            let page = client.rpc.audit().page(after_seq, cursor, limit)?;
+            Client::value(&page)?
         }
         ["guest", "grants"] => {
             let resource = args.get("--resource")?;
-            let resource = resource.parse::<ResourceId>()?.to_string();
-            let mut params = json!({"resource":resource});
-            args.page(&mut params)?;
+            let resource = resource.parse::<ResourceId>()?;
+            let (cursor, limit) = args.page_inputs()?;
             args.finish()?;
-            // 只取一页：原样打印 items、view 和 next_cursor，不续页。
-            client.call(Method::GuestGrantStatus, params)?
+            let page = client
+                .rpc
+                .guest()
+                .grant_status_page(resource.as_bytes(), cursor, limit)?;
+            Client::value(&page)?
         }
         ["guest", "bindings"] => {
             let resource = args.get("--resource")?;
-            let resource = resource.parse::<ResourceId>()?.to_string();
+            let resource = resource.parse::<ResourceId>()?;
             args.finish()?;
-            client.call(Method::GuestStatus, json!({"resource":resource}))?
+            Client::value(&client.rpc.guest().status(resource.as_bytes())?)?
         }
         ["acl", "evaluate", subject, resource] => {
-            check_hex::<32>(subject)?;
-            let params = if let Some(node) = resource.strip_prefix("node:") {
+            let subject = decode::<32>(subject).map_err(|_| BAD)?;
+            let (resource, target_node) = if let Some(node) = resource.strip_prefix("node:") {
                 let destination = decode(node).map_err(|_| BAD)?;
                 let id = bee_core::management::node_resource(&destination);
-                json!({"subject":subject,"resource":id.to_string(),"target_node":node})
+                (id, Some(destination))
             } else {
-                json!({"subject":subject,"resource":resource.parse::<ResourceId>()?.to_string()})
+                (resource.parse::<ResourceId>()?, None)
             };
             args.finish()?;
-            client.call(Method::AclEvaluate, params)?
+            Client::value(
+                &client
+                    .rpc
+                    .acl()
+                    .evaluate(&subject, &resource, target_node.as_ref())?,
+            )?
         }
         ["network", "export"] => {
             let output = args.take("--output");
             args.finish()?;
             let (text, view) = client.export()?;
             if let Some(path) = output {
-                let mut file = OpenOptions::new()
+                let mut file = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .mode(0o600)
                     .open(path)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                }
                 file.write_all(text.as_bytes())?;
                 json!({"output":path,"view":view})
             } else if client.json {
@@ -364,9 +391,14 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
 
 pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
     let mut args = Args::from_matches(matches);
+    if matches!(command, "observation" | "transit-issue") {
+        return exit(args.connection().and_then(|connection| match command {
+            "transit-issue" => peering::issue(connection, &mut args),
+            "observation" => peering::observe(connection, &mut args),
+            _ => unreachable!(),
+        }));
+    }
     exit(args.client().and_then(|client| match command {
-        "transit-issue" => peering::issue(&client, &mut args),
-        "observation" => peering::observe(&client, &mut args),
         "approve" | "transit-approve" | "transit-revoke" => {
             governance::mutate(&client, &mut args, &["peering", command])
         }

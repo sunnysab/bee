@@ -1,5 +1,5 @@
-use bee_core::RpcFailure;
 use bee::network::{MemberAccess, MemberPackage};
+use bee_core::RpcFailure;
 use bee_core::{Error, Result, identity::node_id};
 use bee_node::management_rpc::{decode, hex};
 use std::{io::Write, path::PathBuf, process::ExitCode};

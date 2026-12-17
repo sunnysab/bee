@@ -1,7 +1,7 @@
-use super::{
-    management::{connection, flag, option, required, signed},
-    result,
-};
+#[cfg(target_os = "linux")]
+use super::management::{connection, option, signed};
+use super::management::{flag, required};
+use super::result;
 use bee_core::{
     Error, Result,
     management::peering_content_digest,
@@ -44,12 +44,40 @@ pub(super) fn command() -> Command {
             required("--subject", "HEX"),
         ]
     };
+    let declaration = || {
+        offline("declaration", "签发本网跨网声明并输出摘要").args([
+            required("--signer", "FILE"),
+            required("--remote-root", "HEX"),
+            required("--valid-seconds", "N"),
+            required("--credential-issuer", "HEX").action(ArgAction::Append),
+            required("--source", "CIDR").action(ArgAction::Append),
+            required("--destination", "CIDR").action(ArgAction::Append),
+        ])
+    };
+    let expectation = || {
+        offline("expectation", "根据已批准的声明生成授权预期文件")
+            .args(grant())
+            .arg(required("--issuer", "HEX"))
+    };
+    let grant_command = || {
+        offline("grant", "签发成员授权，请先核对签发资格和地址租约")
+            .args(grant())
+            .args([
+                required("--issuer", "FILE"),
+                required("--ticket-revision", "N"),
+                required("--sequence", "N"),
+                required("--valid-seconds", "1..300"),
+                required("--address", "IP:GEN:EXPIRES").action(ArgAction::Append),
+            ])
+    };
+    #[cfg(target_os = "linux")]
     let online = |name, about| {
-        connection(Command::new(name).about(about).args(networks()).args([
+        Command::new(name).about(about).args(networks()).args([
             required("--audience", "HEX"),
             required("--declaration-file", "FILE"),
-        ]))
+        ])
     };
+    #[cfg(target_os = "linux")]
     let root = || {
         [
             option("--local-root", "HEX")
@@ -58,6 +86,7 @@ pub(super) fn command() -> Command {
             option("--remote-root", "HEX"),
         ]
     };
+    #[cfg(target_os = "linux")]
     let transit = |name, about| {
         online(name, about).args([
             required("--local-root", "HEX"),
@@ -67,57 +96,55 @@ pub(super) fn command() -> Command {
             required("--revision", "N"),
         ])
     };
+    #[cfg(target_os = "linux")]
     let approved = || {
         [
             required("--observations-file", "FILE"),
             option("--expected-op", "HEX"),
         ]
     };
+    #[cfg(target_os = "linux")]
+    let subcommands = vec![
+        declaration(),
+        connection(online("observation", "验证导出或导入声明并保存观察记录"))
+            .args(root())
+            .args([
+                required("--state-file", "FILE"),
+                required("--out", "FILE"),
+                flag("--initialize").conflicts_with("--clear-denial"),
+                flag("--clear-denial"),
+            ]),
+        signed(connection(online(
+            "approve",
+            "通过本地治理批准已观察的声明",
+        )))
+        .args(root())
+        .args(approved())
+        .arg(required("--declaration", "HEX")),
+        signed(connection(transit(
+            "transit-approve",
+            "批准声明范围内的一对过境地址段",
+        )))
+        .args(approved()),
+        connection(transit("transit-issue", "申请过境许可并保存到新文件")).args([
+            required("--holder", "NODE_ID"),
+            required("--out", "FILE"),
+            option("--key", "KEY").allow_hyphen_values(true),
+        ]),
+        signed(connection(transit(
+            "transit-revoke",
+            "撤销指定修订号的过境批准",
+        )))
+        .arg(required("--expected-op", "HEX")),
+        expectation(),
+        grant_command(),
+    ];
+    #[cfg(windows)]
+    let subcommands = vec![declaration(), expectation(), grant_command()];
     Command::new("peering")
         .about("准备跨网互联材料")
         .subcommand_required(true)
-        .subcommands([
-            offline("declaration", "签发本网跨网声明并输出摘要").args([
-                required("--signer", "FILE"),
-                required("--remote-root", "HEX"),
-                required("--valid-seconds", "N"),
-                required("--credential-issuer", "HEX").action(ArgAction::Append),
-                required("--source", "CIDR").action(ArgAction::Append),
-                required("--destination", "CIDR").action(ArgAction::Append),
-            ]),
-            online("observation", "验证导出或导入声明并保存观察记录")
-                .args(root())
-                .args([
-                    required("--state-file", "FILE"),
-                    required("--out", "FILE"),
-                    flag("--initialize").conflicts_with("--clear-denial"),
-                    flag("--clear-denial"),
-                ]),
-            signed(online("approve", "通过本地治理批准已观察的声明"))
-                .args(root())
-                .args(approved())
-                .arg(required("--declaration", "HEX")),
-            signed(transit("transit-approve", "批准声明范围内的一对过境地址段")).args(approved()),
-            transit("transit-issue", "申请过境许可并保存到新文件").args([
-                required("--holder", "NODE_ID"),
-                required("--out", "FILE"),
-                option("--key", "KEY").allow_hyphen_values(true),
-            ]),
-            signed(transit("transit-revoke", "撤销指定修订号的过境批准"))
-                .arg(required("--expected-op", "HEX")),
-            offline("expectation", "根据已批准的声明生成授权预期文件")
-                .args(grant())
-                .arg(required("--issuer", "HEX")),
-            offline("grant", "签发成员授权，请先核对签发资格和地址租约")
-                .args(grant())
-                .args([
-                    required("--issuer", "FILE"),
-                    required("--ticket-revision", "N"),
-                    required("--sequence", "N"),
-                    required("--valid-seconds", "1..300"),
-                    required("--address", "IP:GEN:EXPIRES").action(ArgAction::Append),
-                ]),
-        ])
+        .subcommands(subcommands)
 }
 
 pub(super) fn dispatch(matches: &ArgMatches) -> ExitCode {
@@ -125,8 +152,9 @@ pub(super) fn dispatch(matches: &ArgMatches) -> ExitCode {
         Some((action @ ("declaration" | "expectation" | "grant"), args)) => {
             result("PEERING_FAILED", run(action, args))
         }
+        #[cfg(target_os = "linux")]
         Some((action, args)) => super::admin::peering(action, args),
-        None => super::bad_arguments(),
+        _ => super::bad_arguments(),
     }
 }
 
@@ -299,7 +327,7 @@ fn address(value: &str) -> Result<GrantAddress> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

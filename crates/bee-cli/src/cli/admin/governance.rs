@@ -1,18 +1,15 @@
 //! 构造并签署治理操作，支持单项修改和网络配置应用。
-use super::{
-    Args, BAD, CliError, RESPONSE, Result,
-    client::{Client, string},
-    number, timeout,
-};
-use bee::Method;
+use super::{Args, BAD, CliError, RESPONSE, Result, client::Client, number, timeout};
+use bee::{CommitId, GovernanceHead, Method, OperationState, OperationStatus, Submission};
 use bee_core::{
     firewall::Direction,
     identity::Identity,
-    management::{self as gov, Action, OpId, OperationClaims, PERMANENT},
+    management::{self as gov, Action, Op, OpId, OperationClaims, PERMANENT},
+    membership::TicketClaims,
     network_config::{Cidr, PacketAclSpec, PacketPorts, PacketProtocol},
 };
 use bee_local_config::journal::Journal;
-use bee_node::management_rpc::{OpDto, PrefixName, PrepareOp, decode, hex, signing_input_base64};
+use bee_node::management_rpc::{PrefixName, decode, hex, signing_input_base64};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -59,11 +56,9 @@ impl<'a> SigningOptions<'a> {
             return Err("MANAGEMENT_SIGNER_ADMIN_MISMATCH".into());
         }
         let head = client.author_head(&author, &self.proof)?;
-        let network = decode(string(&head, "network")?)?;
-        let epoch = number(string(&head, "epoch")?)?;
-        if self.proof == OpId::NONE
-            && author.public() != decode(string(&head, "governance_public")?)?
-        {
+        let network = head.network;
+        let epoch = head.epoch;
+        if self.proof == OpId::NONE && author.public() != head.governance_public {
             return Err("委托签名需要指定 --proof OP_ID".into());
         }
         let journal_path = format!("{}.bee-{}-{epoch}.sequence", self.signer, hex(&network));
@@ -71,8 +66,6 @@ impl<'a> SigningOptions<'a> {
         Ok(Writer {
             author,
             head,
-            network,
-            epoch,
             journal,
             proof: self.proof,
             wait: self.wait,
@@ -82,13 +75,65 @@ impl<'a> SigningOptions<'a> {
 }
 struct Writer {
     author: Identity,
-    head: Value,
-    network: bee_core::NetworkId,
-    epoch: u64,
+    head: GovernanceHead,
     journal: Journal,
     proof: OpId,
     wait: bool,
     timeout: u32,
+}
+
+enum SubmitOutcome {
+    Submission {
+        submission: Submission,
+        external_root_required: bool,
+    },
+    Status(Box<OperationStatus>),
+}
+
+impl SubmitOutcome {
+    fn committed(&self) -> bool {
+        match self {
+            Self::Submission { submission, .. } => submission.committed(),
+            Self::Status(status) => status.committed,
+        }
+    }
+
+    fn state(&self) -> OperationState {
+        match self {
+            Self::Submission { submission, .. } => submission.state(),
+            Self::Status(status) => status.state,
+        }
+    }
+
+    fn commit_id(&self) -> Option<CommitId> {
+        match self {
+            Self::Submission {
+                submission: Submission::Status(status),
+                ..
+            } => status.commit.map(|commit| commit.commit_id),
+            Self::Submission {
+                submission: Submission::Queued(_),
+                ..
+            } => None,
+            Self::Status(status) => status.commit.map(|commit| commit.commit_id),
+        }
+    }
+
+    fn value(&self) -> Result<Value> {
+        match self {
+            Self::Submission {
+                submission,
+                external_root_required,
+            } => {
+                let mut value = Client::value(submission)?;
+                if *external_root_required {
+                    value["external_root_required"] = json!(true);
+                }
+                Ok(value)
+            }
+            Self::Status(status) => Client::value(status.as_ref()),
+        }
+    }
 }
 impl Writer {
     fn submit(
@@ -97,7 +142,7 @@ impl Writer {
         method: Method,
         action: Action,
         wait: bool,
-    ) -> Result<(OpId, Value)> {
+    ) -> Result<(OpId, SubmitOutcome)> {
         let issued = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "CLOCK_UNAVAILABLE")?
@@ -125,60 +170,68 @@ impl Writer {
             _ => {}
         }
         let claims = OperationClaims {
-            network: self.network,
-            epoch: self.epoch,
+            network: self.head.network,
+            epoch: self.head.epoch,
             author_seq: self
                 .journal
-                .reserve_at_least(number(string(&self.head, "next_author_seq")?)?)?,
+                .reserve_at_least(self.head.next_author_seq.ok_or(RESPONSE)?)?,
             issued,
             expires: PERMANENT,
             capability_proof: self.proof,
             parents: parents.into_iter().collect(),
         };
-        let prepare = PrepareOp {
-            claims: claims.into(),
-            author_public: self.author.public().into(),
-            action: action.into(),
+        let mut op = Op {
+            claims,
+            author_public: self.author.public(),
+            action,
+            signature: [0; 64],
         };
         let prepared = if method == Method::ManagementSubmitOp {
-            Some(client.call(Method::ManagementPrepareOp, json!(prepare))?)
+            Some(client.rpc.governance().prepare(&op)?)
         } else {
             None
         };
-        let mut op = prepare.into_unsigned();
         let input = op.signing_input()?;
         if let Some(prepared) = &prepared
-            && string(prepared, "signing_input_base64")? != signing_input_base64(&input)
+            && prepared.signing_input_base64 != signing_input_base64(&input)
         {
             return Err("MANAGEMENT_SIGNING_INPUT_MISMATCH".into());
         }
         op.signature = self.author.sign(&input);
         let id = op.id()?;
-        let signed_op = OpDto::from(op);
-        let params = match prepared {
-            Some(prepared) => {
-                json!({"op":signed_op,"prepare_token":string(&prepared,"prepare_token")?})
-            }
-            None => json!({"signed_op":signed_op}),
+        let submission = match method {
+            Method::ManagementSubmitOp => client.rpc.governance().submit(
+                &op,
+                prepared
+                    .as_ref()
+                    .map(|prepared| prepared.prepare_token.as_str()),
+                None,
+            ),
+            Method::MembersAdd => client.rpc.members().add(&op, None),
+            Method::MembersRemove => client.rpc.members().remove(&op, None),
+            _ => return Err(BAD.into()),
         };
-        let mut result = client.write(method, params, None).map_err(|mut error| {
+        let submission = submission.map_err(|error: bee::ClientError| {
+            let mut error: CliError = error.into();
             error.0.push_str(&format!(" (OpId {id})"));
             error
         })?;
-        if result["op_id"] != id.to_string() {
-            return Err(CliError(format!("{RESPONSE} (OpId {id})"), 1));
-        }
-        if !self.has_root() && result["committed"] != true {
+        let external_root_required = !self.has_root() && !submission.committed();
+        if external_root_required {
             eprintln!("提案 {id} 已排队，等待外部治理根节点提交。");
-            result["external_root_required"] = json!(true);
         }
-        if wait {
-            result = client.wait(id, self.timeout, false)?;
-        }
-        Ok((id, result))
+        let outcome = if wait {
+            SubmitOutcome::Status(Box::new(client.wait(id, self.timeout, false)?))
+        } else {
+            SubmitOutcome::Submission {
+                submission,
+                external_root_required,
+            }
+        };
+        Ok((id, outcome))
     }
     fn has_root(&self) -> bool {
-        self.head["local_root"] == true
+        self.head.local_root
     }
 }
 
@@ -343,10 +396,10 @@ fn firewall_action(args: &mut Args<'_>, remove: bool) -> Result<Action> {
     Ok(action)
 }
 
-fn realm(args: &mut Args<'_>, head: &Value) -> Result<gov::RealmId> {
+fn realm(args: &mut Args<'_>, head: &GovernanceHead) -> Result<gov::RealmId> {
     match args.take("--realm") {
         Some(id) => Ok(id.parse()?),
-        None => string(head, "realm")?.parse().map_err(|_| RESPONSE.into()),
+        None => Ok(head.realm.ok_or(RESPONSE)?),
     }
 }
 
@@ -362,7 +415,7 @@ fn governance_action(
     client: &Client,
     args: &mut Args<'_>,
     words: &[&str],
-    head: &Value,
+    head: &GovernanceHead,
 ) -> Result<Action> {
     let action = match words {
         ["firewall", "set"] => return firewall_action(args, false),
@@ -370,7 +423,9 @@ fn governance_action(
         [
             "peering",
             command @ ("approve" | "transit-approve" | "transit-revoke"),
-        ] => return super::peering::approval(command, args, head),
+        ] => {
+            return super::peering::approval(command, args, head.network, head.governance_public);
+        }
         ["acl", "put"] => Action::PutAclRule(gov::PutAclRule {
             rule: args.get("--rule")?.parse()?,
             subject: decode(args.get("--subject")?).map_err(|_| BAD)?,
@@ -386,14 +441,20 @@ fn governance_action(
             let expected = match args.take("--expected") {
                 Some(id) => id.parse()?,
                 None => {
-                    let list = client.rpc.list(bee::Collection::AclRules)?;
-                    let kind = if packet { "packet" } else { "node" };
-                    let row = list
+                    let rules = client.rpc.acl().rules()?;
+                    rules
                         .items
                         .iter()
-                        .find(|row| row["kind"] == kind && row["rule"] == rule)
-                        .ok_or("ACL_RULE_NOT_FOUND")?;
-                    string(row, "op")?.parse().map_err(|_| RESPONSE)?
+                        .find_map(|row| match (packet, row) {
+                            (true, bee::AclRuleRecord::Packet(row)) if row.rule.rule == rule_id => {
+                                Some(row.op)
+                            }
+                            (false, bee::AclRuleRecord::Node(row)) if row.rule == rule_id => {
+                                Some(row.op)
+                            }
+                            _ => None,
+                        })
+                        .ok_or("ACL_RULE_NOT_FOUND")?
                 }
             };
             if packet {
@@ -470,7 +531,7 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
         return client.output(&json!({"state":"unchanged","operations":[],"summary":plan.summary}));
     }
     let mut writer = signing.open(client)?;
-    if writer.head["digest"] != view["digest"] || writer.head["commit_id"] != view["head_id"] {
+    if writer.head.digest != view.digest || writer.head.commit_id != view.head_id {
         return Err("STALE_VERSION".into());
     }
     if plan.actions.len() > 1 && !writer.has_root() && !writer.wait {
@@ -483,27 +544,34 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
         while let Some(action) = actions.next() {
             let more = actions.peek().is_some();
             let wait = writer.wait || more;
-            let (id, result) =
-                writer.submit(client, Method::ManagementSubmitOp, action, wait)?;
+            let (id, outcome) = writer.submit(client, Method::ManagementSubmitOp, action, wait)?;
             submitted.push(id.to_string());
             if more {
                 let head = client.author_head(&writer.author, &writer.proof)?;
-                if head["commit_id"] != result["commit"]["commit_id"] {
+                if head.commit_id != outcome.commit_id().ok_or(RESPONSE)? {
                     return Err(
                         "STALE_VERSION  已有其他提交改变了配置，请重新生成并核对变更计划。".into(),
                     );
                 }
                 writer.head = head;
             }
-            outcomes.push(result);
+            outcomes.push(outcome);
         }
         if client.json {
-            let state = outcomes.last().and_then(|last| last["state"].as_str());
+            let state = outcomes.last().map(SubmitOutcome::state);
+            let operations: Vec<Value> = outcomes
+                .iter()
+                .map(SubmitOutcome::value)
+                .collect::<Result<_>>()?;
             client.output_mutation(
-                &json!({"state":state,"operations":outcomes,"summary":plan.summary}),
+                &json!({"state":state,"operations":operations,"summary":plan.summary}),
             )
         } else {
-            super::display::network_apply(&plan.summary, &outcomes)
+            let operations: Vec<Value> = outcomes
+                .iter()
+                .map(SubmitOutcome::value)
+                .collect::<Result<_>>()?;
+            super::display::network_apply(&plan.summary, &operations)
                 .map_err(|error| CliError(format!("MANAGEMENT_RESULT_UNDELIVERED: {error}"), 4))
         }
     })();
@@ -518,22 +586,26 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
     })
 }
 /// 先提交成员移除操作，再广播短期票据撤销。
-pub(super) fn revoke_member(client: &Client, args: &mut Args<'_>, params: Value) -> Result<()> {
+pub(super) fn revoke_member(
+    client: &Client,
+    args: &mut Args<'_>,
+    authority: [u8; 32],
+    claims: TicketClaims,
+) -> Result<()> {
     let signing = SigningOptions::parse(args)?;
     let key = args.take("--key");
     if let Some(key) = key {
         super::client::request_key(key)?;
     }
     args.finish()?;
-    let subject = decode::<32>(string(&params["claims"], "subject")?)?;
-    let node = bee_core::identity::node_id(&subject);
+    let node = bee_core::identity::node_id(&claims.subject);
     let mut writer = signing.open(client)?;
-    if decode::<6>(string(&params["claims"], "network")?)? != writer.network {
+    if claims.network != writer.head.network {
         return Err(BAD.into());
     }
     let action = Action::RemoveMember(bee_core::management::RemoveMember { node });
     let governance = match writer.submit(client, Method::MembersRemove, action, true) {
-        Ok((_, governance)) if governance["committed"] == true => governance,
+        Ok((_, outcome)) if outcome.committed() => outcome.value()?,
         Ok(_) => return Err(RESPONSE.into()),
         Err(error) => {
             client.output_mutation(&json!({
@@ -543,11 +615,13 @@ pub(super) fn revoke_member(client: &Client, args: &mut Args<'_>, params: Value)
             return Err(error);
         }
     };
-    match client.write(Method::TicketsRevoke, params, key) {
-        Ok(ticket) if ticket["ticket"].is_string() => {
+    match client.rpc.tickets().revoke(&authority, &claims, key) {
+        Ok(ticket) if ticket.ticket.is_some() => {
+            let ticket = Client::value(&ticket)?;
             client.output_mutation(&json!({"governance":governance,"ticket":ticket}))
         }
         Ok(ticket) => {
+            let ticket = Client::value(&ticket)?;
             client.output_mutation(&json!({"governance":governance,"ticket":ticket}))?;
             Err(CliError(
                 "MANAGEMENT_ARTIFACT_UNAVAILABLE: ticket".into(),
@@ -555,6 +629,7 @@ pub(super) fn revoke_member(client: &Client, args: &mut Args<'_>, params: Value)
             ))
         }
         Err(error) => {
+            let error: CliError = error.into();
             client.output_mutation(
                 &json!({"governance":governance,"ticket":{"state":"failed","error":error.0}}),
             )?;
@@ -607,7 +682,7 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
         Action::PutFirewallRule(put) => Some(put.rule.rule.to_string()),
         _ => None,
     };
-    let (_, mut result) = writer
+    let (_, outcome) = writer
         .submit(client, method, action, wait)
         .map_err(|mut error| {
             if let Some(rule) = &firewall_rule {
@@ -615,6 +690,7 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
             }
             error
         })?;
+    let mut result = outcome.value()?;
     if let Some(rule) = firewall_rule {
         result["rule"] = json!(rule);
     }
@@ -624,7 +700,7 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bee_node::management_rpc::ActionDto;
+    use bee_node::management_rpc::{ActionDto, OpDto, PrepareOp};
 
     fn action(arguments: &[&str], grant: bool) -> Result<Value> {
         let command = if grant {

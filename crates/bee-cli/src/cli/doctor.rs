@@ -3,19 +3,22 @@ mod target;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bee_core::membership::{TICKET_LEN, Ticket};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
+#[cfg(target_os = "linux")]
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
     io::Read,
     net::SocketAddr,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::ExitCode,
     time::{SystemTime, UNIX_EPOCH},
 };
-
 const DEFAULT_PORT: u16 = 51830;
 
 #[derive(Serialize)]
@@ -82,7 +85,7 @@ enum Section {
 /// 只读检查成员配置与运行状态
 #[derive(clap::Args)]
 #[command(
-    after_help = "请以成员运行用户的身份读取受保护的文件。指定目标时只检查本机状态，不向目标发包。"
+    after_help = "请在成员运行账号下读取受保护的配置和材料。指定目标时只检查本机状态，不向目标发包。Windows 上除 version 外须用 --config 指定配置。"
 )]
 pub(super) struct Options {
     /// 目标 IP，须指定 TCP 或 UDP 端口
@@ -98,6 +101,7 @@ pub(super) struct Options {
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
     /// 从注册表读取指定实例的配置和控制入口
+    #[cfg(target_os = "linux")]
     #[arg(long,conflicts_with_all=["socket","config"],value_name="NAME")]
     instance: Option<bee::network_registry::Instance>,
     /// 覆盖配置中的本地控制入口
@@ -159,44 +163,79 @@ fn selected(options: &Options, section: Section) -> bool {
     options.only.is_none_or(|only| only == section)
 }
 
-// 与成员读取材料一样，拒绝符号链接、宽权限和非普通文件；不读取私钥。
-fn protected_file(path: &Path, owner: Option<u32>, limit: u64) -> Result<(File, u32)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| path.display().to_string())?;
-    let meta = file
+type Owner = u64;
+
+fn read_file(path: &Path, owner: Option<Owner>, limit: u64) -> Result<(Vec<u8>, Owner)> {
+    let (file, file_owner) =
+        bee_local_config::open_readonly(path).with_context(|| path.display().to_string())?;
+    #[cfg(target_os = "linux")]
+    {
+        let metadata = file
+            .metadata()
+            .with_context(|| path.display().to_string())?;
+        if metadata.mode() & 0o077 != 0 || owner.is_some_and(|uid| uid != file_owner) {
+            bail!("{}: 类型、属主或权限不符合要求", path.display());
+        }
+    }
+    #[cfg(windows)]
+    let _ = (file_owner, owner);
+    let mut file = file;
+    let metadata = file
         .metadata()
         .with_context(|| path.display().to_string())?;
-    if !meta.is_file() || meta.mode() & 0o077 != 0 || owner.is_some_and(|uid| uid != meta.uid()) {
-        bail!("{}: 类型、属主或权限不符合要求", path.display());
-    }
-    if meta.len() > limit {
+    if metadata.len() > limit {
         bail!("{}: 文件过大", path.display());
     }
-    Ok((file, meta.uid()))
-}
-fn read_file(path: &Path, owner: Option<u32>, limit: u64) -> Result<(Vec<u8>, u32)> {
-    let (file, uid) = protected_file(path, owner, limit)?;
     let mut bytes = Vec::new();
-    file.take(limit + 1)
+    std::io::Read::by_ref(&mut file)
+        .take(limit + 1)
         .read_to_end(&mut bytes)
         .with_context(|| path.display().to_string())?;
     if bytes.len() as u64 > limit {
         bail!("{}: 文件过大", path.display());
     }
-    Ok((bytes, uid))
+    #[cfg(target_os = "linux")]
+    let owner = file_owner;
+    #[cfg(windows)]
+    let owner = 0;
+    Ok((bytes, owner))
 }
-fn load_config(path: &Path) -> Result<(Value, u32)> {
-    let (bytes, uid) = read_file(path, None, 64 * 1024)?;
+fn check_file(path: &Path, owner: Option<Owner>) -> Result<()> {
+    let (file, file_owner) =
+        bee_local_config::open_readonly(path).with_context(|| path.display().to_string())?;
+    #[cfg(target_os = "linux")]
+    {
+        let metadata = file
+            .metadata()
+            .with_context(|| path.display().to_string())?;
+        if !metadata.is_file()
+            || metadata.mode() & 0o077 != 0
+            || owner.is_some_and(|uid| uid != file_owner)
+        {
+            bail!("{}: 类型、属主或权限不符合要求", path.display());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = (file_owner, owner);
+        if !file
+            .metadata()
+            .with_context(|| path.display().to_string())?
+            .is_file()
+        {
+            bail!("{}: 不是普通文件", path.display());
+        }
+    }
+    Ok(())
+}
+fn load_config(path: &Path) -> Result<(Value, Owner)> {
+    let (bytes, owner) = read_file(path, None, 64 * 1024)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| anyhow!("配置不是 UTF-8"))?;
-    let value: Value =
-        toml_edit::de::from_str(text).map_err(|_| anyhow!("配置不是有效 TOML"))?;
+    let value: Value = toml_edit::de::from_str(text).map_err(|_| anyhow!("配置不是有效 TOML"))?;
     if !value.is_object() {
         bail!("配置顶层不是表");
     }
-    Ok((value, uid))
+    Ok((value, owner))
 }
 fn path_field<'a>(value: &'a Value, key: &str) -> Result<&'a Path> {
     let text = value
@@ -206,37 +245,46 @@ fn path_field<'a>(value: &'a Value, key: &str) -> Result<&'a Path> {
         .ok_or_else(|| anyhow!("缺少或无效的 {key}"))?;
     Ok(Path::new(text))
 }
-fn material_checks(config: &Value, owner: u32) -> Result<String> {
-    let identity_path = path_field(config, "identity_file")?;
-    let (identity, _) = protected_file(identity_path, Some(owner), 132)?;
-    if identity
-        .metadata()
-        .with_context(|| identity_path.display().to_string())?
-        .len()
-        != 132
+fn check_state_dir(state: &Path, owner: Owner) -> Result<()> {
+    #[cfg(target_os = "linux")]
     {
+        let metadata = fs::symlink_metadata(state).with_context(|| state.display().to_string())?;
+        if !metadata.is_dir() || u64::from(metadata.uid()) != owner || metadata.mode() & 0o077 != 0
+        {
+            bail!("{}: 目录属主或权限不符合要求", state.display());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let _ = owner;
+        bee_local_config::ProtectedDir::open(state).with_context(|| state.display().to_string())?;
+        Ok(())
+    }
+}
+fn material_checks(config: &Value, owner: Owner) -> Result<String> {
+    let identity_path = path_field(config, "identity_file")?;
+    let (identity, _) = read_file(identity_path, Some(owner), 132)?;
+    if identity.len() != 132 {
         bail!("{}: 身份文件长度无效", identity_path.display());
     }
-    protected_file(
+    read_file(
         path_field(config, "ticket_file")?,
         Some(owner),
         TICKET_LEN as u64,
     )?;
     let state = path_field(config, "state_dir")?;
-    let meta = fs::symlink_metadata(state).with_context(|| state.display().to_string())?;
-    if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
-        bail!("{}: 目录属主或权限不符合要求", state.display());
-    }
+    check_state_dir(state, owner)?;
     let management = path_field(
         config.get("management").unwrap_or(&Value::Null),
         "state_file",
     )?;
-    protected_file(management, Some(owner), u64::MAX)?;
+    check_file(management, Some(owner))?;
     Ok("身份、票据、状态目录和治理状态文件存在且权限符合要求".into())
 }
 fn ticket_check(
     config: &Value,
-    owner: u32,
+    owner: Owner,
     now: u64,
     status: Option<&bee::NodeStatus>,
 ) -> Result<String> {
@@ -249,11 +297,8 @@ fn ticket_check(
         .context("缺少 roots")?
         .iter()
         .map(|value| {
-            let text = value
-                .as_str()
-                .ok_or_else(|| anyhow!("无效的 roots"))?;
-            bee_node::management_rpc::decode::<32>(text)
-                .map_err(|_| anyhow!("无效的 roots"))
+            let text = value.as_str().ok_or_else(|| anyhow!("无效的 roots"))?;
+            bee_node::management_rpc::decode::<32>(text).map_err(|_| anyhow!("无效的 roots"))
         })
         .collect::<Result<Vec<_>>>()?;
     ticket
@@ -294,20 +339,14 @@ fn expected_binds(config: &Value) -> Result<ExpectedBinds> {
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let entries = match config.get("bind") {
         None => None,
-        Some(value) => Some(
-            value
-                .as_array()
-                .ok_or_else(|| anyhow!("bind 必须是数组"))?,
-        ),
+        Some(value) => Some(value.as_array().ok_or_else(|| anyhow!("bind 必须是数组"))?),
     };
     if entries.is_none_or(Vec::is_empty) {
         ports.insert(default);
         interfaces.insert(default);
     } else if let Some(entries) = entries {
         for entry in entries {
-            let text = entry
-                .as_str()
-                .ok_or_else(|| anyhow!("无效的 bind 项"))?;
+            let text = entry.as_str().ok_or_else(|| anyhow!("无效的 bind 项"))?;
             if let Ok(address) = text.parse::<SocketAddr>() {
                 ports.insert(address.port());
                 addresses.insert(address);
@@ -382,9 +421,7 @@ fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool)>
         })
         || (interface_ports.is_empty() && actual.len() != addresses.len());
     if mismatch {
-        bail!(
-            "配置端口 {expected:?}、地址 {addresses:?}；运行中的监听 {actual:?}"
-        );
+        bail!("配置端口 {expected:?}、地址 {addresses:?}；运行中的监听 {actual:?}");
     }
     Ok((
         format!("配置端口 {expected:?}，运行中的监听 {actual:?}"),
@@ -400,17 +437,21 @@ struct Status {
 }
 
 fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Status> {
-    let params = target.map_or_else(|| json!({}), |t| json!({"peering_target": t.ip}));
-    let details = bee::Client::new(socket)
-        .call(bee::Method::NodeStatus, params)
+    #[cfg(target_os = "linux")]
+    let target = target.map(|t| t.ip);
+    #[cfg(windows)]
+    let target = {
+        let _ = target;
+        None
+    };
+    let response = bee::Client::new(socket)
+        .status_at(target)
         .map_err(|error| anyhow!("无法读取 {} 的运行状态，{error}", socket.display()))?;
-    let node = bee::NodeStatus::deserialize(&details)
-        .map_err(|_| anyhow!("{} 返回的成员状态格式无效", socket.display()))?;
-    let platform = bee::PlatformStatus::deserialize(&details)
-        .map_err(|_| anyhow!("{} 返回的平台状态格式无效", socket.display()))?;
+    let details = serde_json::to_value(&response)
+        .map_err(|_| anyhow!("{} 返回的运行状态格式无效", socket.display()))?;
     Ok(Status {
-        node,
-        platform,
+        node: response.node,
+        platform: response.platform,
         details,
     })
 }
@@ -423,17 +464,15 @@ fn legacy_status(socket: &Path) -> Result<Value> {
     Ok(value)
 }
 
-fn dataplane(status: &bee::PlatformStatus) -> (Level, String) {
-    use crate::inspect::Backend;
-    let Some(view) = crate::inspect::dataplane(status) else {
-        return (Level::Warning, "无法确定运行中的数据面模式".into());
-    };
+fn kernel_dataplane(status: &bee::PlatformStatus) -> Option<(Level, String)> {
+    use crate::dataplane::Backend;
+    let view = crate::dataplane::dataplane(status)?;
     let (role, limit) = match view.role {
         "endpoint" => ("端点", "。当前不接管 bee0，也不创建 TUN"),
         "relay" => ("中继", ""),
-        _ => return (Level::Ok, "使用用户态数据面".into()),
+        _ => return Some((Level::Ok, "使用用户态数据面".into())),
     };
-    match view.backend {
+    Some(match view.backend {
         Backend::Userspace => (Level::Ok, format!("{role}按配置使用用户态数据面{limit}")),
         Backend::Fallback(code) => {
             let reason = match code {
@@ -468,6 +507,46 @@ fn dataplane(status: &bee::PlatformStatus) -> (Level, String) {
         ),
         Backend::Endpoint(n) => (Level::Ok, format!("内核端点已生效，有效对端 {n} 个")),
         Backend::Relay => (Level::Ok, "内核中继已生效".into()),
+    })
+}
+
+fn dataplane(status: &Status) -> (Level, String) {
+    if let Some(result) = kernel_dataplane(&status.platform) {
+        return result;
+    }
+    match status.details["mode"].as_str() {
+        Some("userspace") => (
+            Level::Ok,
+            "Windows 成员按配置使用用户态数据面，不创建或接管 TUN".into(),
+        ),
+        Some("host") => match status.details.get("tun").and_then(Value::as_object) {
+            Some(tun) => match tun.get("applied").filter(|value| value.is_object()) {
+                Some(applied) => {
+                    let name = tun.get("name").and_then(Value::as_str).unwrap_or("Wintun");
+                    let version = applied.get("version").and_then(Value::as_u64).unwrap_or(0);
+                    let generation = applied.get("generation").and_then(Value::as_u64).unwrap_or(0);
+                    (
+                        Level::Ok,
+                        format!(
+                            "Windows host 模式使用 Wintun {name}，已应用配置版本 {version}（设备代次 {generation}）"
+                        ),
+                    )
+                }
+                None => (
+                    Level::Warning,
+                    "Windows host 模式已创建 Wintun，但地址配置尚未确认生效；请核对成员地址转发视图和治理状态".into(),
+                ),
+            },
+            None => (
+                Level::Warning,
+                "Windows host 模式未报告 Wintun 状态；请核对进程权限和成员配置".into(),
+            ),
+        },
+        Some(mode) => (
+            Level::Warning,
+            format!("未知的数据面模式 {mode}"),
+        ),
+        None => (Level::Warning, "无法确定运行中的数据面模式".into()),
     }
 }
 
@@ -618,17 +697,31 @@ fn inspect(options: &Options) -> Report {
     }
     let path = match &options.config {
         Some(path) => path.clone(),
-        None => match bee::network_registry::resolve(options.instance.as_ref()) {
-            Ok(network) => network.member_config,
-            Err(error) => {
+        None => {
+            #[cfg(target_os = "linux")]
+            {
+                match bee::network_registry::resolve(options.instance.as_ref()) {
+                    Ok(network) => network.member_config,
+                    Err(error) => {
+                        report.add(
+                            "config",
+                            Level::Error,
+                            format!("{error}。也可用 --config 指定成员配置文件。"),
+                        );
+                        return report;
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
                 report.add(
                     "config",
                     Level::Error,
-                    format!("{error}。也可用 --config 指定成员配置文件。"),
+                    "缺少成员配置路径。请用 --config 指定成员配置文件。",
                 );
                 return report;
             }
-        },
+        }
     };
     let (config, owner) = match load_config(&path) {
         Ok(config) => config,
@@ -711,6 +804,24 @@ fn inspect(options: &Options) -> Report {
                 node,
                 details: value,
                 ..
+            }) if value.get("management").is_none_or(Value::is_null) => {
+                let (level, detail) = if node.management_ready {
+                    (
+                        Level::Warning,
+                        "运行状态未报告治理视图，无法核对治理头；本机报告 management_ready=true",
+                    )
+                } else {
+                    (
+                        Level::Error,
+                        "运行状态未报告治理视图，且本机报告 management_ready=false；请核对治理状态和启动配置",
+                    )
+                };
+                report.add("governance", level, detail);
+            }
+            Ok(Status {
+                node,
+                details: value,
+                ..
             }) if value["management"]["enabled"] == true
                 && node.management_ready
                 && value["head"]["seq"]
@@ -739,7 +850,15 @@ fn inspect(options: &Options) -> Report {
             ),
         }
         if let (Ok(Status { details: value, .. }), Ok(now)) = (&status, now) {
-            if let Some(mappings) = value["peering"]["mappings"].as_array() {
+            if value.get("peering").is_none() {
+                if config.get("peering").is_some() || config.get("peering_dynamic").is_some() {
+                    report.add(
+                        "peering",
+                        Level::Warning,
+                        "配置了跨网连接，运行状态未报告声明",
+                    );
+                }
+            } else if let Some(mappings) = value["peering"]["mappings"].as_array() {
                 if mappings.is_empty()
                     && (config.get("peering").is_some() || config.get("peering_dynamic").is_some())
                 {
@@ -808,7 +927,7 @@ fn inspect(options: &Options) -> Report {
     }
     if selected(options, Section::Dataplane) {
         let (level, detail) = match &status {
-            Ok(status) => dataplane(&status.platform),
+            Ok(status) => dataplane(status),
             Err(error) => (Level::Error, format!("{error:#}")),
         };
         report.add("dataplane", level, detail);
@@ -887,28 +1006,34 @@ fn inspect(options: &Options) -> Report {
                         }
                     }
                 }
-                let dht = &value["connectivity_summary"]["dht"];
-                if dht["enabled"] == true {
-                    report.add(
+                let dht = value
+                    .get("connectivity_summary")
+                    .and_then(|summary| summary.get("dht"));
+                match dht {
+                    Some(dht) if dht["enabled"] == true => report.add(
                         "dht",
                         Level::Warning,
                         format!(
                             "已启用，最近错误 {}；运行状态不报告 bootstrap 是否成功",
                             dht["last_error"]
                         ),
-                    );
-                } else {
-                    report.add(
+                    ),
+                    Some(_) => report.add(
                         "dht",
                         Level::Warning,
                         "未启用或状态不可用；无法验证 DHT bootstrap",
-                    );
+                    ),
+                    None => report.add(
+                        "dht",
+                        Level::Warning,
+                        "运行状态未报告 DHT 状态；无法验证 DHT bootstrap",
+                    ),
                 }
                 let empty_bootstraps = config
                     .get("bootstraps")
                     .and_then(Value::as_array)
                     .is_some_and(Vec::is_empty);
-                if empty_bootstraps && dht["enabled"] != true {
+                if empty_bootstraps && dht.is_none_or(|dht| dht["enabled"] != true) {
                     report.add(
                         "bootstrap",
                         Level::Warning,
@@ -954,7 +1079,7 @@ fn inspect(options: &Options) -> Report {
                             report.add("peers", Level::Warning, "运行状态不包含 peer 路径");
                         }
                     }
-                    Ok(None) => report.add("peers", Level::Warning, "缺少控制 socket"),
+                    Ok(None) => report.add("peers", Level::Warning, "缺少控制入口"),
                     Err(error) => report.add(
                         "peers",
                         Level::Warning,
@@ -962,11 +1087,7 @@ fn inspect(options: &Options) -> Report {
                     ),
                 }
             }
-            Err(error) => report.add(
-                "connectivity",
-                Level::Error,
-                format!("{error:#}"),
-            ),
+            Err(error) => report.add("connectivity", Level::Error, format!("{error:#}")),
         }
     }
     if selected(options, Section::Firewall) {
@@ -1036,7 +1157,8 @@ mod tests {
     #[test]
     fn missing_material_is_an_error() {
         let config = json!({"identity_file":"/nonexistent/bee-doctor-identity"});
-        assert!(material_checks(&config, 0).is_err());
+        let owner = 0;
+        assert!(material_checks(&config, owner).is_err());
     }
     #[test]
     fn json_schema_is_stable() {

@@ -3,21 +3,23 @@ use clap::{Arg, ArgAction, ArgMatches, Command, FromArgMatches, Subcommand};
 use std::process::ExitCode;
 
 pub(super) enum Management {
+    #[cfg(target_os = "linux")]
     Admin(ArgMatches),
     Peering(ArgMatches),
 }
 
 impl Subcommand for Management {
     fn augment_subcommands(command: Command) -> Command {
+        let command = command.subcommand(super::peering::command());
+        #[cfg(target_os = "linux")]
+        let command = command.subcommand(super::admin::commands::command());
         command
-            .subcommand(super::peering::command())
-            .subcommand(super::admin::commands::command())
     }
     fn augment_subcommands_for_update(command: Command) -> Command {
         Self::augment_subcommands(command)
     }
     fn has_subcommand(name: &str) -> bool {
-        matches!(name, "admin" | "peering")
+        name == "peering" || (cfg!(target_os = "linux") && name == "admin")
     }
 }
 
@@ -27,6 +29,7 @@ impl FromArgMatches for Management {
     }
     fn from_arg_matches_mut(matches: &mut ArgMatches) -> clap::error::Result<Self> {
         match matches.remove_subcommand() {
+            #[cfg(target_os = "linux")]
             Some((name, args)) if name == "admin" => Ok(Self::Admin(args)),
             Some((name, args)) if name == "peering" => Ok(Self::Peering(args)),
             _ => Err(clap::Error::raw(
@@ -44,6 +47,7 @@ impl FromArgMatches for Management {
 impl Management {
     pub(super) fn run(self) -> ExitCode {
         match self {
+            #[cfg(target_os = "linux")]
             Self::Admin(args) => super::admin::dispatch(&args),
             Self::Peering(args) => super::peering::dispatch(&args),
         }
@@ -64,6 +68,7 @@ pub(super) fn flag(name: &'static str) -> Arg {
         .long(name.trim_start_matches('-'))
         .action(ArgAction::SetTrue)
 }
+#[cfg(target_os = "linux")]
 pub(super) fn signed(command: Command) -> Command {
     command.args([
         required("--signer", "FILE").help("治理签名身份，须与指定的 --admin-key 匹配"),
@@ -73,6 +78,7 @@ pub(super) fn signed(command: Command) -> Command {
     ])
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn connection(command: Command) -> Command {
     command.args([
         option("--instance", "NAME")

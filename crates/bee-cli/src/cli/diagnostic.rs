@@ -14,16 +14,12 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "CONFLICT" => "当前状态、版本或既有配置与请求冲突，请重新查询后再提交。",
         "RESOURCE_EXHAUSTED" => "资源、队列或容量已满，请稍后重试并核对当前占用。",
         "RESTART_REQUIRED" => "该配置不能在线生效，请修改配置文件后重启成员。",
-        "SIGNER_UNAVAILABLE" => {
-            "没有可用的签名者或签发能力，请核对身份文件、成员授权和签发配置。"
-        }
+        "SIGNER_UNAVAILABLE" => "没有可用的签名者或签发能力，请核对身份文件、成员授权和签发配置。",
         "INTERNAL" => "节点内部处理失败，请查看节点日志和运行状态。",
         "REQUEST_TOO_LARGE" => "请求超过管理帧或包的体积上限，请缩小参数或文件。",
         "RATE_LIMITED" => "操作触发限流，请稍后重试。",
         "UNSUPPORTED" => "当前方法、功能或运行环境不受支持，请核对版本、构建功能和平台。",
-        "WAIT_TIMEOUT" => {
-            "在期限内未观察到提交或物化，请按操作 ID 查询当前状态，不要重复提交。"
-        }
+        "WAIT_TIMEOUT" => "在期限内未观察到提交或物化，请按操作 ID 查询当前状态，不要重复提交。",
         "IDEMPOTENCY_CONFLICT" => "同一幂等键对应了不同参数，请换用新键或按原请求查询结果。",
         "MISSING_DEPENDENCY" => "前置操作尚未同步，请等待治理同步完成后重试。",
 
@@ -72,9 +68,7 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "MANAGEMENT_STORE_CAPACITY" => "地址状态存储空间不足，请核对声明和保留的历史记录。",
         "MANAGEMENT_ACTIVE_CAPACITY" => "可用的地址持有人名额已满。",
         "MANAGEMENT_GUEST_CAPACITY" => "访客租约已满，请核对现有租约和有效期。",
-        "NETWORK_CONFIG_CAPACITY" => {
-            "网络配置超过容量，请核对成员、地址预留和报文规则数量。"
-        }
+        "NETWORK_CONFIG_CAPACITY" => "网络配置超过容量，请核对成员、地址预留和报文规则数量。",
         "MANAGEMENT_BAD_OP_ID" => "操作 ID 应为 64 位小写十六进制字符串",
         "MANAGEMENT_BAD_COMMIT_ID" => "提交 ID 应为 64 位小写十六进制字符串",
         "MANAGEMENT_BAD_CLAIM_ID" => "地址声明 ID 应为 64 位小写十六进制字符串",
@@ -89,56 +83,39 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "MANAGEMENT_ZERO_RESOURCE" => "资源 ID 不能全为零",
 
         // 成员运行配置与持久状态。
-        "BAD_SERVICE_CONFIG_OR_COMMAND" => {
-            "请核对成员配置文件 node.toml 的字段、类型和取值范围。"
-        }
-        "BAD_CONNECTIVITY_CONFIG" => {
-            "请核对成员配置中的连通性、端口映射和 DHT 设置。"
-        }
+        "BAD_SERVICE_CONFIG_OR_COMMAND" => "请核对成员配置文件 node.toml 的字段、类型和取值范围。",
+        "BAD_CONNECTIVITY_CONFIG" => "请核对成员配置中的连通性、端口映射和 DHT 设置。",
         "BAD_PATH_MODE" => "path_mode 只支持 failover、flow_balance 或 aggregate。",
         "BAD_AGGREGATE_CONFIG" | "AGGREGATE_NOT_CONFIGURED" => {
             "path_mode 为 aggregate 时必须提供合法的 aggregate 配置，其他模式不应配置该项。"
         }
         "BAD_RESOURCE_LIMITS" => "请核对成员配置中的资源限制、队列和容量取值。",
         "BAD_BIND_ADDRESSES" => "请核对 --bind 或配置中的监听地址、接口名和端口。",
-        "BIND_AUTO_EMPTY" => {
-            "自动选择监听地址时没有可用地址，请显式配置 --bind 或检查本机接口。"
-        }
-        "NO_SOCKET_FAMILY" => {
-            "本机缺少所需地址族的监听套接字，请核对 bind 配置和平台支持。"
-        }
+        "BIND_AUTO_EMPTY" => "自动选择监听地址时没有可用地址，请显式配置 --bind 或检查本机接口。",
+        "NO_SOCKET_FAMILY" => "本机缺少所需地址族的监听套接字，请核对 bind 配置和平台支持。",
         "SELF_TICKET_MISMATCH" => "成员票据主体与本机身份不一致，请重新申请匹配的成员票据。",
         "STATE_PAIR_MISMATCH" | "SERVICE_STATE_PAIR_MISMATCH" => {
             "状态目录中的序号日志与状态文件不配对，请核对目录内容或重新初始化。"
         }
         "SEQUENCE_EXHAUSTED" => "成员序号已耗尽，请重新入网以建立新的序号空间。",
-        "AUTHORIZATION_STORE_REQUIRED"
-        | "MANAGEMENT_STATE_REQUIRED"
-        | "SERVICE_STATE_REQUIRED" => {
+        "AUTHORIZATION_STORE_REQUIRED" | "MANAGEMENT_STATE_REQUIRED" | "SERVICE_STATE_REQUIRED" => {
             "恢复启动缺少所需的持久状态文件，请核对状态目录或重新入网。"
         }
         "MEMBER_RESTORE_REQUIRED" => {
             "恢复启动所需的首次启动标记或状态不可用，请核对状态目录权限和内容。"
         }
-        "UNSAFE_FIRST_START_MARKER" => {
-            "首次启动标记不是受保护的普通文件，请核对服务状态目录。"
-        }
+        "UNSAFE_FIRST_START_MARKER" => "首次启动标记不是受保护的普通文件，请核对服务状态目录。",
         "UNSAFE_SERVICE_DIRECTORY" => "服务状态目录必须属于当前用户且仅本人可访问。",
         "UNSAFE_ADMIN_SOCKET" | "UNSAFE_CONTROL_SOCKET" => {
             "控制入口路径必须属于当前用户、权限符合要求且不是符号链接。"
         }
         "PEERING_STALE_GRANT" => "跨网授权版本已过期，请重新签发并部署最新授权。",
-        "PEERING_GRANT_SYNC_FAILED" => {
-            "跨网授权同步失败，请核对两端配置、授权文件和角色。"
-        }
+        "PEERING_GRANT_SYNC_FAILED" => "跨网授权同步失败，请核对两端配置、授权文件和角色。",
         "EXPOSURE_DISABLED" => "当前成员配置未启用 Exposure，请核对 exposure_enabled。",
-        "EXPOSURE_REQUIRES_HOST_MODE" | "GUEST_HOST_REQUIRES_HOST_MODE"
-        | "PROXY_REQUIRES_HOST_MODE" => {
-            "该功能需要 host 模式，请使用 --mode host 或调整成员配置。"
-        }
-        "EXPOSURE_LISTEN_CONFLICT" => {
-            "Exposure 监听地址与现有服务冲突，请改用其他地址或端口。"
-        }
+        "EXPOSURE_REQUIRES_HOST_MODE"
+        | "GUEST_HOST_REQUIRES_HOST_MODE"
+        | "PROXY_REQUIRES_HOST_MODE" => "该功能需要 host 模式，请使用 --mode host 或调整成员配置。",
+        "EXPOSURE_LISTEN_CONFLICT" => "Exposure 监听地址与现有服务冲突，请改用其他地址或端口。",
 
         // 结果未确认时先核对现状，避免重放已经生效的写入。
         "CONTROL_RESULT_UNKNOWN" | "RESULT_UNKNOWN" => {
@@ -153,18 +130,26 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
 
         // 离线建网、签发和入网。
         "BAD_PROVISION_ARGUMENTS" => "请核对命令参数和取值范围，查看对应命令的 --help。",
-        "BAD_PEERING_ARGUMENTS" | "BAD_PEERING_NETWORKS" | "BAD_PEERING_AUTHORITY"
-        | "BAD_PEERING_CONTROL" | "BAD_PEERING_IDENTITIES" => {
-            "请核对命令参数、网络标识和密钥材料，查看对应命令的 --help。"
-        }
-        "BAD_ARGUMENTS" | "DOCTOR_BAD_ARGUMENTS" | "BENCH_BAD_ARGUMENTS"
+        "BAD_PEERING_ARGUMENTS"
+        | "BAD_PEERING_NETWORKS"
+        | "BAD_PEERING_AUTHORITY"
+        | "BAD_PEERING_CONTROL"
+        | "BAD_PEERING_IDENTITIES" => "请核对命令参数、网络标识和密钥材料，查看对应命令的 --help。",
+        "BAD_ARGUMENTS"
+        | "DOCTOR_BAD_ARGUMENTS"
+        | "BENCH_BAD_ARGUMENTS"
         | "MANAGEMENT_BAD_ARGUMENTS" => "请核对命令参数和取值范围，查看对应命令的 --help。",
         "BENCH_BAD_CHANNEL" => "通道名须为 udp4、udp6、tcp4 或 tcp6。",
         "BAD_PROVISION_CONFIG" => "请核对受保护的 TOML 配置文件字段、权限和格式。",
-        "BAD_NETWORK_PROFILE" | "BAD_NETWORK_PROFILE_ALIAS" | "BAD_NETWORK_PROFILE_AUTHORITIES"
-        | "BAD_NETWORK_PROFILE_BIND" | "BAD_NETWORK_PROFILE_BOOTSTRAP"
-        | "BAD_NETWORK_PROFILE_DHT" | "BAD_NETWORK_PROFILE_ENDPOINTS"
-        | "BAD_NETWORK_PROFILE_FIELD" | "BAD_NETWORK_PROFILE_NETWORK"
+        "BAD_NETWORK_PROFILE"
+        | "BAD_NETWORK_PROFILE_ALIAS"
+        | "BAD_NETWORK_PROFILE_AUTHORITIES"
+        | "BAD_NETWORK_PROFILE_BIND"
+        | "BAD_NETWORK_PROFILE_BOOTSTRAP"
+        | "BAD_NETWORK_PROFILE_DHT"
+        | "BAD_NETWORK_PROFILE_ENDPOINTS"
+        | "BAD_NETWORK_PROFILE_FIELD"
+        | "BAD_NETWORK_PROFILE_NETWORK"
         | "BAD_NETWORK_PROFILE_SCOPE" => {
             "请核对可信网络配置的字段、地址、公钥、引导节点和文件路径。"
         }
@@ -173,9 +158,7 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "NETWORK_UNSUPPORTED_FILE" => {
             "网络配置引用了不支持的设备或材料文件，请核对路径和文件类型。"
         }
-        "HOST_CONFIG_EXISTS" => {
-            "目标宿主策略文件已存在；不会覆盖，请先核对现有内容和权限。"
-        }
+        "HOST_CONFIG_EXISTS" => "目标宿主策略文件已存在；不会覆盖，请先核对现有内容和权限。",
         "HOST_CONFIG_REQUIRES_ROOT" => "写入宿主 TUN 策略需要 root 权限。",
         "HOST_TUN_NAME" | "HOST_PREFIX_HOST_BITS" | "HOST_PREFIX_OVERLAP" => {
             "请核对宿主 TUN 名称，以及互不重叠且没有主机位的允许网段。"
@@ -189,9 +172,7 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         | "UNSAFE_TICKET_FILE"
         | "UNSAFE_STATE_DIRECTORY"
         | "UNSAFE_CONFIG_OUTPUT_DIRECTORY"
-        | "UNSAFE_CONFIG_OUTPUT_FILE" => {
-            "请确认文件属于当前用户、权限符合要求且不是符号链接。"
-        }
+        | "UNSAFE_CONFIG_OUTPUT_FILE" => "请确认文件属于当前用户、权限符合要求且不是符号链接。",
         "BAD_ONBOARDING_PATH" | "BAD_CONFIG_OUTPUT_PATH" => {
             "请使用绝对路径，并确认父目录存在且属于当前用户。"
         }
@@ -205,9 +186,7 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
             "请检查本机的 discovery.secret 和 discovery.seeds，详见 bee member discovery --help。"
         }
         "JOIN_BOOTSTRAP_LIMIT" => "最多指定四张引导票据，每张票据最多四个地址。",
-        "SELF_ENDPOINT_HINT" | "SELF_BOOTSTRAP_TICKET" => {
-            "请用其他成员的票据和地址作为引导信息。"
-        }
+        "SELF_ENDPOINT_HINT" | "SELF_BOOTSTRAP_TICKET" => "请用其他成员的票据和地址作为引导信息。",
         "JOIN_CONTROL_SOCKET" => {
             "请确认成员控制套接字未被占用且路径长度符合限制，也可以使用服务默认入口。"
         }
@@ -221,7 +200,9 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "JOIN_TICKET_MISMATCH" => {
             "请核对设备公钥和网络密钥。若票据已撤销或身份不符，请管理员为本机重新签发票据。"
         }
-        "UNKNOWN_AUTHORITY" => "票据签发者不是该网络的受信 Authority，请核对网络配置中的 authorities。",
+        "UNKNOWN_AUTHORITY" => {
+            "票据签发者不是该网络的受信 Authority，请核对网络配置中的 authorities。"
+        }
         "JOIN_STATIC_ADDRESS_REQUIRED"
         | "JOIN_STATIC_POOL_REQUIRED"
         | "JOIN_MEMBER_PERMISSION"
@@ -231,12 +212,18 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         | "JOIN_CONFIG_INVALID"
         | "NETWORK_REALM_REQUIRED"
         | "BAD_NETWORK_CONFIG_TOML" => "请核对成员包、可信网络配置和治理快照是否一致。",
-        "NETWORK_NAME_INVALID" => "网络名称须为 1 至 64 个 ASCII 字母、数字或 ._-，且不能以连字符开头。",
-        "NETWORK_CREATE_PATH_INVALID" => "网络目录须使用不存在的绝对路径，且不能包含 . 或 .. 片段。",
+        "NETWORK_NAME_INVALID" => {
+            "网络名称须为 1 至 64 个 ASCII 字母、数字或 ._-，且不能以连字符开头。"
+        }
+        "NETWORK_CREATE_PATH_INVALID" => {
+            "网络目录须使用不存在的绝对路径，且不能包含 . 或 .. 片段。"
+        }
         "NETWORK_CREATE_PATH_EXISTS" | "NETWORK_PROFILE_EXISTS" => {
             "目标路径已存在；不会覆盖已有网络或配置，请更换输出路径。"
         }
-        "NETWORK_PROFILE_INVALID" => "请检查网络配置中的地址、引导票据、公钥和输出路径；--bind 最多四项且不能重复。",
+        "NETWORK_PROFILE_INVALID" => {
+            "请检查网络配置中的地址、引导票据、公钥和输出路径；--bind 最多四项且不能重复。"
+        }
         "NETWORK_BAD_ADDRESS" => "请提供有效的单播 IP 地址。",
         "NETWORK_MEMBER_EXISTS" => "该成员已在网络配置中；如需更新，请使用 refresh 或管理命令。",
         "NETWORK_MEMBER_NOT_FOUND" => "请使用网络配置中已登记的成员公钥。",
@@ -263,7 +250,9 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         | "CORRUPT_IDENTITY"
         | "IDENTITY_DH_MISMATCH"
         | "IDENTITY_MISMATCH" => "身份文件格式无效或已损坏，请核对路径及备份。",
-        "INIT_IDENTITY_EXISTS" => "目标身份文件已存在；不会覆盖已有身份，请更换路径或保留现有文件。",
+        "INIT_IDENTITY_EXISTS" => {
+            "目标身份文件已存在；不会覆盖已有身份，请更换路径或保留现有文件。"
+        }
         "DISCOVERY_PROFILE_REQUIRED"
         | "DISCOVERY_IDENTITY_REQUIRED"
         | "DISCOVERY_BOOTSTRAP_IDENTITY_MISMATCH"
@@ -274,22 +263,23 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "CLOCK" => "系统时钟早于 Unix 纪元或不可靠，请检查系统时间。",
         "MEMBERSHIP_FULL" => "成员表已满；请移除过期成员或调整容量后再试。",
         "NETWORK_NO_ADDRESS" => "网络中还没有可用成员地址，请先入网或刷新成员包。",
-        "CONNECTIVITY_FEATURE_DISABLED" => "当前构建未包含连通性功能，请使用启用 connectivity 的版本。",
+        "CONNECTIVITY_FEATURE_DISABLED" => {
+            "当前构建未包含连通性功能，请使用启用 connectivity 的版本。"
+        }
         "BENCH_CONTROL_REJECTED" => "成员拒绝了测量请求；请核对目标、通道和节点状态后重试。",
         "BENCH_INCOMPLETE" => "部分通道缺少完整测量样本；请查看失败通道和节点状态。",
         "BENCH_STATUS_TIMEOUT" => "等待测量结果超时；请稍后按原 run_id 查询状态，不要重复提交。",
         "BENCH_BAD_STATUS" => "测量状态响应格式无效；请核对两端版本和节点状态。",
         "BENCH_OUTPUT_FAILED" => "测量结果无法输出；请检查输出管道或重定向目标。",
-        "REJOIN_BAD_PROOF" | "INVALID_REJOIN_RECOVERY_PROTOCOL"
+        "REJOIN_BAD_PROOF"
+        | "INVALID_REJOIN_RECOVERY_PROTOCOL"
         | "INVALID_REJOIN_RECOVERY_FACTS" => {
             "重新入网证明格式或签名无效；请确认两行交换使用同一会话的原始十六进制材料。"
         }
         "REJOIN_SESSION_EXPIRED" | "REJOIN_RECOVERY_DEADLINE" => {
             "重新入网交换已超时；请重新运行 begin 和 issue。"
         }
-        "REJOIN_CONTEXT_MISMATCH" => {
-            "申请、票据、治理状态与配置的网络、纪元或旧节点身份不一致。"
-        }
+        "REJOIN_CONTEXT_MISMATCH" => "申请、票据、治理状态与配置的网络、纪元或旧节点身份不一致。",
         "REJOIN_IDENTITY_REUSED" => {
             "该新身份已经用于重新入网；请重新运行 begin 生成新的身份和申请。"
         }
@@ -302,9 +292,7 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
             "节点返回的状态字段不完整或格式无效；请核对两端版本。"
         }
         "STATS_SCHEMA_MISMATCH" => "统计响应的字段名与数值数量不一致；请核对两端版本。",
-        "STATS_STATISTICS_UNAVAILABLE" => {
-            "统计快照暂不可用；已保留状态部分，请稍后重试。"
-        }
+        "STATS_STATISTICS_UNAVAILABLE" => "统计快照暂不可用；已保留状态部分，请稍后重试。",
         "CONTROL_FAILED" | "SHOW_CONTROL_FAILED" | "STATS_CONTROL_FAILED" | "IO_ERROR" => {
             "请确认本地节点正在运行，控制入口路径和权限正确。"
         }
@@ -317,15 +305,17 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "STALE_VERSION" | "PEERING_REVISION_CONFLICT" | "PEERING_STALE_REVISION" => {
             "版本已变化，请重新查询当前状态后再提交。"
         }
-        "PEERING_BAD_DECLARATION" | "PEERING_BAD_EXPECTATION" | "PEERING_BAD_GRANT"
-        | "PEERING_BAD_GRANT_ADDRESS" | "PEERING_BAD_GRANT_LENGTH"
-        | "PEERING_BAD_GRANT_PURPOSE" | "PEERING_BAD_SCOPE" | "PEERING_BAD_LINK"
-        | "PEERING_BAD_TRANSIT_GRANT" | "PEERING_BAD_TRANSIT_LENGTH" => {
-            "请核对跨网声明的角色、范围、地址段、版本号和输出材料。"
-        }
-        "PEERING_CERT_EXPIRED" | "PEERING_GRANT_EXPIRED" => {
-            "跨网材料已过期；请重新签发并部署。"
-        }
+        "PEERING_BAD_DECLARATION"
+        | "PEERING_BAD_EXPECTATION"
+        | "PEERING_BAD_GRANT"
+        | "PEERING_BAD_GRANT_ADDRESS"
+        | "PEERING_BAD_GRANT_LENGTH"
+        | "PEERING_BAD_GRANT_PURPOSE"
+        | "PEERING_BAD_SCOPE"
+        | "PEERING_BAD_LINK"
+        | "PEERING_BAD_TRANSIT_GRANT"
+        | "PEERING_BAD_TRANSIT_LENGTH" => "请核对跨网声明的角色、范围、地址段、版本号和输出材料。",
+        "PEERING_CERT_EXPIRED" | "PEERING_GRANT_EXPIRED" => "跨网材料已过期；请重新签发并部署。",
         "PEERING_CONTEXT_COLLISION" | "PEERING_PAIR_COLLISION" => {
             "跨网会话标识与已有配置冲突；请核对两端声明和地址范围。"
         }
@@ -355,14 +345,15 @@ pub(crate) enum Context {
 #[derive(Clone, Copy)]
 pub(crate) enum JoinMode {
     Package,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Ticket,
 }
 
 fn hint_with(code: &str, context: Option<Context>) -> Option<&'static str> {
     match (code, context) {
-        ("JOIN_BOOTSTRAP_ADDRESS", Some(Context::Join(JoinMode::Package))) => Some(
-            "请为每个 --bootstrap TICKET IP:PORT 指定不同的单播地址，IPv6 地址用方括号括起。",
-        ),
+        ("JOIN_BOOTSTRAP_ADDRESS", Some(Context::Join(JoinMode::Package))) => {
+            Some("请为每个 --bootstrap TICKET IP:PORT 指定不同的单播地址，IPv6 地址用方括号括起。")
+        }
         ("JOIN_BOOTSTRAP_ADDRESS", Some(Context::Join(JoinMode::Ticket))) => Some(
             "请为 --bootstrap-endpoint 指定一个单播 HOST:PORT，IPv6 地址用方括号括起；省略时使用网络配置中的引导地址。",
         ),
@@ -393,6 +384,7 @@ pub(crate) fn fail_with(prefix: &str, error: &Error, context: Option<Context>) -
     ExitCode::from(exit_code(error))
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn fail_display(
     prefix: &str,
     code: &str,

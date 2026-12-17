@@ -1,8 +1,10 @@
 //! 同一活会话内交换两行公开签名材料。输入、输出和诊断共享截止时间。
-use bee_core::RpcFailure;
 use bee::member::rejoin::{self, MAX_BUNDLE, SESSION_LIMIT};
+use bee_core::RpcFailure;
 use bee_core::{Error, Result};
 use bee_node::management_rpc::hex;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::os::fd::RawFd;
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 
 #[derive(clap::Subcommand)]
@@ -44,70 +46,16 @@ fn unhex(bytes: &[u8], max: usize) -> Result<Vec<u8>> {
         })
         .collect()
 }
-struct DescriptorFlags {
-    fd: i32,
-    original: i32,
+fn write_until(fd: RawFd, bytes: &[u8], deadline: Instant) -> Result<()> {
+    bee_platform::stdio::write_until(fd, bytes, deadline).map_err(stdio_error)
 }
-impl Drop for DescriptorFlags {
-    fn drop(&mut self) {
-        // SAFETY: 仅恢复调用方描述符的状态标志，不关闭描述符。
-        unsafe {
-            libc::fcntl(self.fd, libc::F_SETFL, self.original);
-        }
+
+fn stdio_error(error: std::io::Error) -> Error {
+    match error.kind() {
+        std::io::ErrorKind::TimedOut => Error::Rpc(RpcFailure::RejoinSessionExpired),
+        std::io::ErrorKind::InvalidData => bad(),
+        _ => error.into(),
     }
-}
-fn write_until(fd: i32, mut bytes: &[u8], deadline: Instant) -> Result<()> {
-    // SAFETY: fcntl 只读取或修改状态标志，不保留指针。
-    let original = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if original < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let _restore = DescriptorFlags { fd, original };
-    // SAFETY: 描述符由调用方持有，非阻塞写入避免管道满时越过截止时间。
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, original | libc::O_NONBLOCK) } < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    while !bytes.is_empty() {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(Error::Rpc(RpcFailure::RejoinSessionExpired))?;
-        // SAFETY: bytes 在调用期间可读，长度与传入值一致。
-        let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-        if count > 0 {
-            bytes = &bytes[count as usize..];
-            continue;
-        }
-        if count == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        if error.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(error.into());
-        }
-        let mut poll = libc::pollfd {
-            fd,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        // SAFETY: 传入一个已初始化的 pollfd。
-        let result = unsafe {
-            libc::poll(
-                &mut poll,
-                1,
-                remaining.as_millis().clamp(1, i32::MAX as u128) as i32,
-            )
-        };
-        if result < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error.into());
-            }
-        }
-    }
-    Ok(())
 }
 impl Options {
     fn output(&self, field: &str, bytes: &[u8], deadline: Instant) -> Result<()> {
@@ -118,67 +66,15 @@ impl Options {
             text.into_bytes()
         };
         line.push(b'\n');
-        write_until(libc::STDOUT_FILENO, &line, deadline)
+        write_until(1, &line, deadline)
     }
 }
 
 /// 严格读取一行有界的十六进制证明。
 fn receive(deadline: Instant) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    loop {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(Error::Rpc(RpcFailure::RejoinSessionExpired))?;
-        let mut fd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: 调用期间传入的 pollfd 已初始化且有效。
-        let ready = unsafe {
-            libc::poll(
-                &mut fd,
-                1,
-                remaining.as_millis().min(i32::MAX as u128) as i32,
-            )
-        };
-        if ready < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error.into());
-        }
-        if ready == 0 {
-            return Err(Error::Rpc(RpcFailure::RejoinSessionExpired));
-        }
-        let mut chunk = [0u8; 4096];
-        // SAFETY: chunk 在调用期间可写且长度与传入值一致。
-        let count =
-            unsafe { libc::read(libc::STDIN_FILENO, chunk.as_mut_ptr().cast(), chunk.len()) };
-        if count < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error.into());
-        }
-        if count == 0 {
-            return Err(bad());
-        }
-        let chunk = &chunk[..count as usize];
-        if bytes.len() + chunk.len() > MAX_BUNDLE * 2 + 1 {
-            return Err(bad());
-        }
-        if let Some(end) = chunk.iter().position(|b| *b == b'\n') {
-            if end + 1 != chunk.len() {
-                return Err(bad());
-            }
-            bytes.extend(&chunk[..end]);
-            return unhex(&bytes, MAX_BUNDLE);
-        }
-        bytes.extend(chunk);
-    }
+    let bytes = bee_platform::stdio::read_until_line(0, MAX_BUNDLE * 2 + 1, deadline)
+        .map_err(stdio_error)?;
+    unhex(&bytes, MAX_BUNDLE)
 }
 
 impl Command {
@@ -192,7 +88,7 @@ impl Command {
                 if uncertain {
                     line.push_str("身份文件可能已发布。请核对原目录，不要重新初始化。\n");
                 }
-                let _ = write_until(libc::STDERR_FILENO, line.as_bytes(), deadline);
+                let _ = write_until(2, line.as_bytes(), deadline);
                 if !uncertain {
                     crate::cli::diagnostic::print_hint(error.code());
                 }

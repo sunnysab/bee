@@ -52,10 +52,16 @@ fn typed_request(command: &[&str], method: &'static str) {
             request,
             serde_json::json!({"v":1,"id":"bee-cli","method":method,"params":{}})
         );
+        let result = match method {
+            "node.stop" => json!({"state":"stopped"}),
+            "node.status" => status_response(),
+            "connectivity.status" => connectivity_response(),
+            _ => unreachable!(),
+        };
         writeln!(
             stream,
             "{}",
-            serde_json::json!({"v":1,"id":"bee-cli","result":{"node_id":"test"}})
+            serde_json::json!({"v":1,"id":"bee-cli","result":result})
         )
         .unwrap();
     });
@@ -78,9 +84,55 @@ fn typed_request(command: &[&str], method: &'static str) {
     );
     server.join().unwrap();
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result, serde_json::json!({"node_id":"test"}));
+    let expected = match method {
+        "node.stop" => serde_json::json!({"state":"stopped"}),
+        "node.status" => status_response(),
+        "connectivity.status" => connectivity_response(),
+        _ => unreachable!(),
+    };
+    assert_eq!(result, expected);
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(directory).unwrap();
+}
+
+fn status_response() -> Value {
+    json!({
+        "node_id": "00".repeat(32),
+        "network_id": "01".repeat(6),
+        "management_ready": true,
+        "address_forwarding_ready": false,
+        "node_ipv4": null,
+        "node_ipv6": null,
+        "kernel_endpoint": null,
+        "kernel_relay": null,
+        "kernel_dataplane": null,
+        "kernel_route_version": null,
+        "business_materialized": null,
+        "resources": {
+            "handshakes": 0,
+            "sessions": 0,
+            "hop_epochs": 0,
+            "paths": 0,
+            "labels": 0,
+            "pending": 0,
+            "reassembly_groups": 0,
+            "reassembly_reserved_bytes": 0,
+            "retained_packet_bytes": 0,
+            "path_metrics": 0,
+        },
+    })
+}
+
+fn connectivity_response() -> Value {
+    json!({
+        "dht": {"enabled": false, "feature_available": false},
+        "mapping": null,
+        "mapping_samples": [],
+        "punch": [],
+        "punch_announcement_rejections": [],
+        "direct_probe_events": [],
+        "stun": [],
+    })
 }
 
 #[test]
@@ -133,7 +185,12 @@ fn rejoin_import_forwards_the_original_session_and_exact_package() {
     let key = "manual rejoin retry key";
     let package = b"RJNB\0\x01\0\xfe\xab";
     write(&file, format!("{}\n", common::hex(package)).as_bytes());
-    let result = json!({"state":"published","directory":format!("rejoin-{id}")});
+    let result = json!({
+        "state":"published",
+        "owner":"00".repeat(32),
+        "head":{"seq":"1","commit_id":"00".repeat(32)},
+        "directory":format!("rejoin-{id}"),
+    });
     let (output, request) = rpc(
         dir.path(),
         &[
@@ -175,7 +232,14 @@ fn guest_bundle_output_is_private_unwrapped_and_not_overwritten() {
         "--output",
         output_path.to_str().unwrap(),
     ];
-    let bundle = json!({"format":"bee-guest-bundle-v1","cap_index":2,"tickets":["ticket"]});
+    let bundle = json!({
+        "format":"bee-guest-bundle-v1",
+        "network":"01".repeat(6),
+        "grant":"02".repeat(32),
+        "cap_index":2,
+        "tickets":["03"],
+        "policies":[],
+    });
     let result = json!({"bundle":bundle});
     let (output, request) = rpc(dir.path(), &args, result.clone());
     assert!(output.status.success());
@@ -207,7 +271,13 @@ fn completed_bench_with_missing_metrics_keeps_json_and_exits_incomplete() {
     let dir = OwnedDir::new("bee-mgmt-bench");
     let run = "deadbeef";
     let result = json!({"run_id":run,"state":"completed","measurements":[{
-        "status":"ok","rtt_ms":{"p50":1,"p95":2},"sent":{"chunks":5,"bytes":20}
+        "path":"11".repeat(16),
+        "transport":"udp4",
+        "next_hop":"22".repeat(32),
+        "route":"direct",
+        "status":"ok",
+        "sent":{"chunks":5,"bytes":20},
+        "rtt_ms":{"p50":1.0,"p95":2.0,"sent":1,"received":1},
     }]});
     let (output, _) = rpc(dir.path(), &["bench", "status", run], result.clone());
     assert_eq!(output.status.code(), Some(5));
@@ -230,6 +300,18 @@ fn ticket_revoke_waits_for_committed_removal_before_flood() {
         let listener = UnixListener::bind(&socket).unwrap();
         set_mode(&socket, 0o600);
         let server = std::thread::spawn(move || {
+            let head = json!({
+                "seq":"0",
+                "commit_id":"00".repeat(32),
+                "network":common::hex(&network),
+                "epoch":"1",
+                "governance_public":common::hex(&root.public()),
+                "realm":null,
+                "digest":"00".repeat(32),
+                "ready":true,
+                "local_root":true,
+                "next_author_seq":"1",
+            });
             let mut op_id = String::new();
             for method in [
                 "management.head",
@@ -248,7 +330,7 @@ fn ticket_revoke_waits_for_committed_removal_before_flood() {
                 assert_eq!(request["method"], method);
                 let response = match method {
                     "management.head" => {
-                        json!({"result":{"network":common::hex(&network),"epoch":"1","governance_public":common::hex(&root.public()),"next_author_seq":"1","local_root":true}})
+                        json!({"result":head.clone()})
                     }
                     "members.remove" => {
                         let dto: bee_node::management_rpc::OpDto =
@@ -261,7 +343,15 @@ fn ticket_revoke_waits_for_committed_removal_before_flood() {
                         json!({"result":{"op_id":op_id,"committed":false,"state":"queued"}})
                     }
                     "management.wait_commit" if commit => {
-                        json!({"result":{"op_id":op_id,"committed":true,"state":"committed"}})
+                        json!({"result":{
+                            "op_id":op_id,
+                            "state":"committed",
+                            "committed":true,
+                            "commit":{"seq":"1","commit_id":"00".repeat(32)},
+                            "materialized":true,
+                            "business_materialized":true,
+                            "head":head.clone(),
+                        }})
                     }
                     "management.wait_commit" => {
                         json!({"error":{"code":"WAIT_TIMEOUT","message":"timeout"}})
@@ -272,7 +362,12 @@ fn ticket_revoke_waits_for_committed_removal_before_flood() {
                             common::hex(&subject_public)
                         );
                         if ticket_ok {
-                            json!({"result":{"state":"revoked","ticket":"encoded"}})
+                            json!({"result":{
+                                "ticket":"encoded",
+                                "ticket_sha256":"00".repeat(32),
+                                "revision":"2",
+                                "state":"revoked",
+                            }})
                         } else {
                             json!({"error":{"code":"SIGNER_UNAVAILABLE","message":"missing"}})
                         }

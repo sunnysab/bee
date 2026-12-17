@@ -123,7 +123,7 @@ impl Join {
         let mut peers = Vec::new();
         #[cfg(target_os = "linux")]
         {
-            for pair in self.device.bootstrap.chunks_exact(2) {
+            for pair in self.device.bootstrap.as_chunks::<2>().0 {
                 let address = pair[1]
                     .parse()
                     .map_err(|_| Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"))?;

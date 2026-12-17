@@ -165,8 +165,7 @@ fn node_config_selects_local_filename_and_keeps_legacy_config_intact() {
     assert_eq!(fs::read_to_string(previous).unwrap(), original);
     assert_eq!(fs::read(lab.config()).unwrap(), legacy);
     assert!(!lab.device.join("member.toml.previous").exists());
-    let replacement =
-        bee_local_config::toml_config::value_tree(&fs::read(&path).unwrap()).unwrap();
+    let replacement = bee_local_config::toml_config::value_tree(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(replacement["bind"], json!([OTHER_BIND]));
 }
 

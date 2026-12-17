@@ -1,8 +1,6 @@
 //! 成员状态和统计的终端展示，只消费已经取得的快照。
-use super::{
-    Backend, PeerView, SCHEMA, Snapshot, StatusView, TRANSPORTS, dataplane, flag, invalid, number,
-    text,
-};
+use super::{PeerView, SCHEMA, Snapshot, StatusView, TRANSPORTS, flag, invalid, number, text};
+use crate::dataplane::{Backend, dataplane};
 use bee::PlatformStatus;
 use bee_core::Result;
 use serde_json::Value;

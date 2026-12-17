@@ -622,11 +622,10 @@ fn the_announce_opt_in_reaches_the_member_dht_configuration() {
             vec![]
         };
         success(lab.join(&profile, &extra));
-        let config: Value =
-            bee_local_config::toml_config::value_tree(
-                &fs::read(lab.device.join("member.toml")).unwrap(),
-            )
-                .unwrap();
+        let config: Value = bee_local_config::toml_config::value_tree(
+            &fs::read(lab.device.join("member.toml")).unwrap(),
+        )
+        .unwrap();
         let dht = &config["connectivity"]["dht"];
         assert_eq!(
             dht["announce"],
@@ -679,9 +678,10 @@ fn discovery_reports_the_announce_opt_in_without_changing_its_material() {
 fn profiles_without_a_trusted_dht_bootstrap_keep_the_previous_member_configuration() {
     let lab = Lab::new("no-dht");
     success(lab.join(&lab.profile(Some([PROFILE_BOOTSTRAP])), &[]));
-    let config: Value =
-        bee_local_config::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap())
-            .unwrap();
+    let config: Value = bee_local_config::toml_config::value_tree(
+        &fs::read(lab.device.join("member.toml")).unwrap(),
+    )
+    .unwrap();
     assert!(config.get("connectivity").is_none());
     assert_eq!(config["alias"], "lab-home");
 }
@@ -783,9 +783,10 @@ fn dht_profile_preserves_dns_names_for_member_discovery() {
     );
     success(lab.discovery(&profile));
     success(lab.join(&profile, &[]));
-    let config =
-        bee_local_config::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap())
-            .unwrap();
+    let config = bee_local_config::toml_config::value_tree(
+        &fs::read(lab.device.join("member.toml")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         config["connectivity"]["dht"]["bootstrap"],
         json!(["router.example:6881"])

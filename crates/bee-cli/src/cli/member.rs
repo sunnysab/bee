@@ -4,8 +4,10 @@ mod rejoin;
 mod run;
 
 use super::endpoint::Connection;
-use super::{Endpoint, output::report, result};
 #[cfg(target_os = "linux")]
+use super::output::report;
+use super::{Endpoint, result};
+#[cfg(any(target_os = "linux", windows))]
 use crate::inspect;
 #[cfg(target_os = "linux")]
 use bee::member;
@@ -15,7 +17,7 @@ use bee_node::management_rpc::hex;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(clap::Args)]
 pub(super) struct Inspection {
     #[command(flatten)]
@@ -25,7 +27,7 @@ pub(super) struct Inspection {
     json: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn inspection_result(command: &str, result: Result<(), inspect::Failure>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -52,10 +54,8 @@ pub(super) enum Command {
         json: bool,
     },
     /// 查看对端、路由和路径流量
-    #[cfg(target_os = "linux")]
     Show(Inspection),
     /// 查看进程启动以来的计数
-    #[cfg(target_os = "linux")]
     Stats(Inspection),
     Bench(crate::bench_cli::Args),
     /// 查看本机连通性
@@ -124,16 +124,14 @@ fn load_profile(path: &std::path::Path) -> bee_core::Result<member::Profile> {
 pub(super) fn run(command: Command) -> ExitCode {
     match command {
         Command::Run(options) => options.execute(),
-        Command::Status(options) => options.query(bee::Method::NodeStatus),
+        Command::Status(options) => options.status(),
         #[cfg(target_os = "linux")]
-        Command::Connectivity(options) => options.query(bee::Method::ConnectivityStatus),
+        Command::Connectivity(options) => options.connectivity(),
         Command::Stop { control, json } => control
             .with_member(|socket| super::endpoint::control(&socket, r#"{"op":"stop"}"#, json)),
-        #[cfg(target_os = "linux")]
         Command::Show(Inspection { control, json }) => control.with_member(|socket| {
             inspection_result("SHOW", inspect::show(&socket, json, &mut std::io::stdout().lock()))
         }),
-        #[cfg(target_os = "linux")]
         Command::Stats(Inspection { control, json }) => control.with_member(|socket| {
             inspection_result("STATS", inspect::stats(&socket, json, &mut std::io::stdout().lock()))
         }),

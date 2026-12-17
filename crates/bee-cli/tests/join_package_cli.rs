@@ -423,7 +423,9 @@ fn expired_invite_is_rejected() {
     );
     assert!(matches!(
         bee_provision::verify_package(&fixture.package, &fixture.device),
-        Err(bee_core::Error::Rpc(bee_core::RpcFailure::TicketNotValidNow))
+        Err(bee_core::Error::Rpc(
+            bee_core::RpcFailure::TicketNotValidNow
+        ))
     ));
     fixture.rejected("TICKET_NOT_VALID_NOW");
 }

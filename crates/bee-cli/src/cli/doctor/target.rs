@@ -65,7 +65,7 @@ impl Target {
                 report.add(
                     "node_status",
                     Level::Error,
-                    format!("{error:#}，请核对成员进程和控制套接字权限"),
+                    format!("{error:#}，请核对成员进程和控制入口权限"),
                 );
                 None
             }

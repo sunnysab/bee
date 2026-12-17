@@ -2,16 +2,16 @@ use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
 mod admin;
-#[cfg(target_os = "linux")]
-mod doctor;
 pub(crate) mod diagnostic;
+#[cfg(any(target_os = "linux", windows))]
+mod doctor;
 #[cfg(any(target_os = "linux", windows))]
 mod endpoint;
 #[cfg(target_os = "linux")]
 mod guest;
 #[cfg(any(target_os = "linux", windows))]
 mod identity;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod management;
 #[cfg(any(target_os = "linux", windows))]
 mod member;
@@ -19,15 +19,15 @@ mod member;
 mod network;
 #[cfg(any(target_os = "linux", windows))]
 mod output;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod peering;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod ticket;
 #[cfg(any(target_os = "linux", feature = "test-harness"))]
 mod tools;
 mod version;
 
-#[cfg(any(target_os = "linux", feature = "test-harness"))]
+#[cfg(any(target_os = "linux", windows, feature = "test-harness"))]
 fn bad_arguments() -> ExitCode {
     ExitCode::from(2)
 }
@@ -70,10 +70,10 @@ enum Command {
     #[command(subcommand)]
     Identity(identity::Command),
     /// 签发成员票据
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[command(subcommand)]
     Ticket(ticket::Command),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[command(flatten)]
     Management(management::Management),
     /// 使用本地控制与实验工具
@@ -81,7 +81,7 @@ enum Command {
     #[command(subcommand)]
     Tools(tools::Command),
     Version(version::Version),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Doctor(doctor::Options),
 }
 
@@ -113,12 +113,12 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         };
     match cli.command {
         None if cli.version => version::run(version::Version::default()),
-        None => match Cli::command().print_long_help() {
+        None => match Cli::command().print_help() {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         },
         Some(Command::Version(options)) => version::run(options),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Some(Command::Doctor(options)) => doctor::run(options),
         #[cfg(target_os = "linux")]
         Some(Command::Guest(command)) => guest::run(command),
@@ -128,9 +128,9 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         Some(Command::Network(command)) => network::run(command),
         #[cfg(any(target_os = "linux", windows))]
         Some(Command::Identity(command)) => identity::run(command),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Some(Command::Ticket(command)) => ticket::run(command),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Some(Command::Management(command)) => command.run(),
         #[cfg(any(target_os = "linux", feature = "test-harness"))]
         Some(Command::Tools(command)) => tools::dispatch(command),
@@ -145,7 +145,7 @@ fn result(error_prefix: &str, result: bee_core::Result<()>) -> ExitCode {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn decode<const N: usize>(value: &str) -> bee_core::Result<[u8; N]> {
     bee_node::management_rpc::decode(value)
         .map_err(|_| bee_core::Error::Invalid("BAD_PROVISION_CONFIG"))

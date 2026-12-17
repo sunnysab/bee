@@ -83,6 +83,7 @@ fn item(out: &mut impl Write, value: &Value, indent: usize) -> io::Result<()> {
 }
 
 /// 文件已发布后输出失败不能按操作未发生处理。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn report(
     error_prefix: &str,
     json: bool,

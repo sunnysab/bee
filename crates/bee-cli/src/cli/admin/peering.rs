@@ -1,6 +1,5 @@
 //! 观察本网导出或对端导入的签名声明，并将批准绑定到已持久化的观察记录。
 use super::{Args, BAD, Result, client::Client};
-use bee::Method;
 use crate::cli::peering::{prefix, purpose};
 use bee_core::{
     management::{
@@ -9,12 +8,12 @@ use bee_core::{
     },
     peering::{
         EXPORT_DECLARATION_MAX_BYTES, ExportDeclaration,
-        transit::{TRANSIT_GRANT_BYTES, TransitExpectation, TransitGrant, TransitScope},
+        transit::{TransitExpectation, TransitGrant, TransitScope},
     },
 };
 use bee_local_config::management_store::Store;
 use bee_node::management_rpc::hex;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::Path;
 
 struct Declaration {
@@ -137,7 +136,10 @@ fn load(path: &Path) -> Result<PeeringObservationStore> {
     )?)
 }
 
-pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
+pub(super) fn observe(
+    connection: crate::cli::endpoint::Connection,
+    args: &mut Args<'_>,
+) -> Result<()> {
     let import = Declaration::read(args)?;
     let path = Path::new(args.get("--state-file")?);
     let out = std::path::absolute(args.get("--out")?)?;
@@ -146,13 +148,14 @@ pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
     args.finish()?;
     // 运行中的成员可能正在提交治理变更，只使用与在线治理头一致的完整状态。
     let (state, _) = Store::open_read_only(path)?;
-    let head = client.call(Method::ManagementHead, json!({}))?;
+    let client = Client::connect(connection)?;
+    let head = client.rpc.governance().head()?;
     if state.network() != import.local
         || import.local_root != state.root()
         || state.is_unavailable()
-        || head["network"] != hex(&state.network())
-        || head["digest"] != hex(&state.digest()?)
-        || head["commit_id"] != state.head().1.to_string()
+        || head.network != state.network()
+        || head.digest != state.digest()?
+        || head.commit_id != state.head().1
     {
         return Err("STALE_VERSION".into());
     }
@@ -171,7 +174,10 @@ pub(super) fn observe(client: &Client, args: &mut Args<'_>) -> Result<()> {
     }))
 }
 
-pub(super) fn issue(client: &Client, args: &mut Args<'_>) -> Result<()> {
+pub(super) fn issue(
+    connection: crate::cli::endpoint::Connection,
+    args: &mut Args<'_>,
+) -> Result<()> {
     let export = Declaration::read(args)?;
     if export.digest != crate::cli::decode(args.get("--declaration")?)? {
         return Err("PEERING_DECLARATION_MISMATCH".into());
@@ -182,32 +188,30 @@ pub(super) fn issue(client: &Client, args: &mut Args<'_>) -> Result<()> {
     let output = std::path::absolute(args.get("--out")?)?;
     let key = args.take("--key");
     args.finish()?;
+    let client = Client::connect(connection)?;
     if client.rpc.admin_public_key().is_none() || holder == [0; 32] || revision == 0 {
         return Err(BAD.into());
     }
-    let params = json!({
-        "holder": hex(&holder),
-        "audience": hex(&scope.audience),
-        "declaration": hex(&scope.declaration),
-        "source": scope.source.to_string(),
-        "destination": scope.destination.to_string(),
-        "revision": revision.to_string(),
-    });
-    let mut response = client.write(Method::PeeringTransitIssue, params, key)?;
-    let encoded = response
-        .as_object_mut()
-        .ok_or(super::RESPONSE)?
-        .remove("grant")
+    let request = bee::TransitIssueRequest {
+        holder,
+        audience: scope.audience,
+        declaration: scope.declaration,
+        source: scope.source,
+        destination: scope.destination,
+        revision,
+    };
+    let mut response = client.rpc.peering().transit_issue(&request, key)?;
+    let bytes = response
+        .grant
+        .take()
         .ok_or_else(|| super::CliError("MANAGEMENT_ARTIFACT_UNAVAILABLE: grant".into(), 5))?;
-    let bytes =
-        crate::cli::decode::<TRANSIT_GRANT_BYTES>(encoded.as_str().ok_or(super::RESPONSE)?)?;
     let grant = TransitGrant::decode(&bytes)?;
     grant.authorize(
         &TransitExpectation {
             issuer: export.local_root,
             scope,
             revision: Some(revision),
-            ticket_revision: super::number(super::client::string(&response, "ticket_revision")?)?,
+            ticket_revision: response.ticket_revision,
         },
         holder,
         scope.peering(),
@@ -216,15 +220,18 @@ pub(super) fn issue(client: &Client, args: &mut Args<'_>) -> Result<()> {
         bee_provision::unix_seconds()?,
     )?;
     bee_provision::storage::publish(&output, &bytes)?;
-    client.output_mutation(&response)
+    client.output_mutation(&Client::value(&response)?)
 }
 
-pub(super) fn approval(command: &str, args: &mut Args<'_>, head: &Value) -> Result<Action> {
+pub(super) fn approval(
+    command: &str,
+    args: &mut Args<'_>,
+    network: bee_core::NetworkId,
+    governance_public: [u8; 32],
+) -> Result<Action> {
     let import = Declaration::read(args)?;
     let digest = crate::cli::decode(args.get("--declaration")?)?;
-    if head["network"] != hex(&import.local)
-        || head["governance_public"] != hex(&import.local_root)
-        || import.digest != digest
+    if network != import.local || governance_public != import.local_root || import.digest != digest
     {
         return Err("PEERING_DECLARATION_MISMATCH".into());
     }
@@ -335,16 +342,13 @@ mod tests {
         };
         let input = parse("approve", &args);
         let read_args = || Args::from_matches(input.subcommand().unwrap().1);
-        let head =
-            json!({"network": hex(&state.network()), "governance_public": hex(&state.root())});
         let mut import = Declaration::read(&mut read_args()).unwrap();
         assert!(import.record(&state, &out, false, false).is_err());
         let mut store = import.record(&state, &out, true, false).unwrap();
         assert!(import.record(&state, &out, true, false).is_err());
-        let other_root =
-            json!({"network": hex(&state.network()), "governance_public": hex(&root.public())});
-        assert!(approval("approve", &mut read_args(), &other_root).is_err());
-        let Action::PeeringApproval(action) = approval("approve", &mut read_args(), &head).unwrap()
+        assert!(approval("approve", &mut read_args(), state.network(), root.public()).is_err());
+        let Action::PeeringApproval(action) =
+            approval("approve", &mut read_args(), state.network(), state.root()).unwrap()
         else {
             panic!()
         };
@@ -356,12 +360,17 @@ mod tests {
         export_args.swap(3, 5);
         let export_input = parse("approve", &export_args);
         let export = || Args::from_matches(export_input.subcommand().unwrap().1);
-        let local_head = json!({"network": hex(&declaration.publisher), "governance_public": hex(&root.public())});
         assert_eq!(
-            approval("approve", &mut export(), &local_head).unwrap(),
+            approval(
+                "approve",
+                &mut export(),
+                declaration.publisher,
+                root.public()
+            )
+            .unwrap(),
             Action::PeeringApproval(action)
         );
-        assert!(approval("approve", &mut export(), &head).is_err());
+        assert!(approval("approve", &mut export(), state.network(), state.root()).is_err());
         let mut scoped = export_args.to_vec();
         scoped.extend(
             [
@@ -381,22 +390,38 @@ mod tests {
             args
         };
         let mut args = scoped_args();
-        let Action::PeeringApproval(allowed) =
-            approval("transit-approve", &mut args, &local_head).unwrap()
-        else {
+        let Action::PeeringApproval(allowed) = approval(
+            "transit-approve",
+            &mut args,
+            declaration.publisher,
+            root.public(),
+        )
+        .unwrap() else {
             panic!()
         };
         args.finish().unwrap();
         assert_ne!(allowed.import_key, import.key.digest().unwrap());
         assert!(allowed.enabled);
-        assert!(approval("transit-revoke", &mut scoped_args(), &local_head).is_err());
+        assert!(
+            approval(
+                "transit-revoke",
+                &mut scoped_args(),
+                declaration.publisher,
+                root.public()
+            )
+            .is_err()
+        );
         let mut args = scoped_args();
         args.take("--observations-file");
         let previous = "ab".repeat(32);
         args.options.insert("--expected-op", &previous);
-        let Action::PeeringApproval(revoked) =
-            approval("transit-revoke", &mut args, &local_head).unwrap()
-        else {
+        let Action::PeeringApproval(revoked) = approval(
+            "transit-revoke",
+            &mut args,
+            declaration.publisher,
+            root.public(),
+        )
+        .unwrap() else {
             panic!()
         };
         assert!(!revoked.enabled);
@@ -415,7 +440,7 @@ mod tests {
         import.digest[0] ^= 1;
         assert!(import.record(&state, &out, false, false).is_err());
         assert!(load(&out).unwrap().highest_seen(import.key).unwrap().2);
-        assert!(approval("approve", &mut read_args(), &head).is_err());
+        assert!(approval("approve", &mut read_args(), state.network(), state.root()).is_err());
         assert_eq!(out.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_dir_all(dir).unwrap();
     }

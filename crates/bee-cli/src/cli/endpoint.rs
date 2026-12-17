@@ -109,12 +109,15 @@ impl Connection {
         }
     }
 
-    pub(super) fn query(self, method: bee::Method) -> ExitCode {
+    fn query<T: serde::Serialize>(
+        self,
+        call: impl FnOnce(&bee::Client) -> Result<T, bee::ClientError>,
+    ) -> ExitCode {
         let json = self.json;
         let result = self.connect().and_then(|client| {
-            client
-                .call(method, serde_json::json!({}))
-                .map_err(client_failure)
+            let value = call(&client).map_err(client_failure)?;
+            serde_json::to_value(value)
+                .map_err(|_| client_failure(bee::ClientError::InvalidResponse))
         });
         match result {
             Ok(value) => match super::output::write(&value, json) {
@@ -129,6 +132,15 @@ impl Connection {
                 ExitCode::from(code)
             }
         }
+    }
+
+    pub(super) fn status(self) -> ExitCode {
+        self.query(|client| client.status())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn connectivity(self) -> ExitCode {
+        self.query(|client| client.connectivity().status())
     }
 }
 
