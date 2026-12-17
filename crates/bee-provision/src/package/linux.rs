@@ -105,14 +105,14 @@ pub(super) fn publish(
             return Err(publish_cleanup_error(
                 directory,
                 error,
-                remove_and_sync(&[ticket_path], &[state_path.as_path()]),
+                remove_and_sync(&[], &[state_path.as_path()]),
             ));
         }
         if let Err(error) = write_new(config_path, config) {
             return Err(publish_cleanup_error(
                 directory,
                 error,
-                remove_and_sync(&[config_path, ticket_path], &[state_path.as_path()]),
+                remove_and_sync(&[ticket_path], &[state_path.as_path()]),
             ));
         }
         if let Err(error) = File::open(directory).and_then(|dir| dir.sync_all()) {

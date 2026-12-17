@@ -2,8 +2,8 @@ use super::verify;
 use crate::device::{
     checked_directory, hex, path_text, publish_cleanup_error, remove_and_sync, write_new,
 };
-use bee_core::{Error, NodeId, Result};
 use bee_core::network_config::Cidr;
+use bee_core::{Error, NodeId, Result};
 use std::{
     ffi::CString,
     fs::{self, DirBuilder, File},
@@ -156,17 +156,14 @@ pub fn join_android_package(
             return Err(publish_cleanup_error(
                 &directory,
                 error,
-                remove_and_sync(&[config_path.as_path()], &[state_path.as_path()]),
+                remove_and_sync(&[], &[state_path.as_path()]),
             ));
         }
         if let Err(error) = write_new(&tunnel_path, tunnel.as_bytes()) {
             return Err(publish_cleanup_error(
                 &directory,
                 error,
-                remove_and_sync(
-                    &[config_path.as_path(), tunnel_path.as_path()],
-                    &[state_path.as_path()],
-                ),
+                remove_and_sync(&[config_path.as_path()], &[state_path.as_path()]),
             ));
         }
         if let Err(error) = File::open(&directory).and_then(|dir| dir.sync_all()) {
