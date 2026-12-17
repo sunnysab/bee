@@ -266,6 +266,7 @@ dependencies = [
  "bee-core",
  "bee-local-config",
  "bee-node",
+ "bee-platform",
  "bee-provision",
  "clap",
  "libc",
@@ -337,7 +338,6 @@ dependencies = [
 name = "bee-node"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "base64",
  "bee-core",
  "bee-interface",
@@ -352,7 +352,6 @@ dependencies = [
  "libc",
  "mainline",
  "mimalloc",
- "netlink-sys",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
@@ -381,6 +380,7 @@ dependencies = [
 name = "bee-platform"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "bee-core",
  "bee-interface",
  "bee-local-config",
