@@ -33,7 +33,8 @@ pub use records::{
     PoolRecord, PreparationState, PreparedOperation, ProxyBackendStatus,
     ProxyStateChange, ProxyStatus, QueuedSubmission, SecretRotation, ServiceCandidateRecord,
     ServiceDefinitionRecord, ServiceDefinitionTemplate, ServiceDelegateRecord,
-    ServiceLifecycle, StunStartState, StunStarted, Submission,
+    ServiceLifecycle, StunStartState, StunStarted, Submission, TicketAdmission,
+    TicketAdmissionState, TicketInspection, TicketIssueState, TicketIssuance,
 };
 
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);

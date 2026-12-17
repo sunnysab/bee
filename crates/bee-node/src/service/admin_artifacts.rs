@@ -6,7 +6,10 @@ use super::{
 };
 use crate::{
     Node,
-    management_rpc::{Decimal, Hex, decode_base64, hex, signing_input_base64},
+    management_rpc::{
+        Decimal, Hex, TicketAdmission, TicketAdmissionState, TicketInspection, TicketIssueState,
+        TicketIssuance, decode_base64, hex, signing_input_base64,
+    },
 };
 use bee_provision::rejoin;
 use bee_local_config::authorization::Store;
@@ -25,6 +28,10 @@ const SIGNER_UNAVAILABLE: Error = Error::Rpc(RpcFailure::SignerUnavailable);
 const TICKET_POP_DOMAIN: &[u8] = b"bee-admin-ticket-admit-v1\0";
 // Keep space for the largest request ID, replay key and fixed import envelope.
 const MAX_REJOIN_BYTES: usize = (MAX_INPUT - 768) / 4 * 3;
+
+fn encode(value: impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(value).map_err(|_| Error::Rpc(RpcFailure::Internal))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,11 +60,15 @@ pub(super) fn inspect(params: Value, node: &Node, wall: u64) -> Result<Value> {
         .verify(node.trust.network, &enrollment.roots, wall)
         .is_ok();
     let c = ticket.claims;
-    Ok(
-        json!({"subject":Hex(c.subject),"network":Hex(c.network),"revision":Decimal(c.revision),
-        "valid_from":Decimal(c.not_before),"expires":Decimal(c.expires),"revoked":c.revoked,
-        "verified":verified}),
-    )
+    encode(TicketInspection {
+        subject: c.subject,
+        network: c.network,
+        revision: c.revision,
+        valid_from: c.not_before,
+        expires: c.expires,
+        revoked: c.revoked,
+        verified,
+    })
 }
 
 fn admit_input(owner: &[u8; 32], ticket: &[u8]) -> Vec<u8> {
@@ -101,7 +112,11 @@ pub(super) fn admit(params: Value, node: &mut Node, wall: u64, now: u64) -> Resu
         }
         return Err(err);
     }
-    Ok(json!({"node":Hex(id),"revision":Decimal(revision),"state":"admitted_local"}))
+    encode(TicketAdmission {
+        node: id,
+        revision,
+        state: TicketAdmissionState::AdmittedLocal,
+    })
 }
 
 #[derive(Deserialize)]
@@ -229,10 +244,16 @@ impl Authority {
             }
             return Err(error);
         }
-        Ok(
-            json!({"ticket":signing_input_base64(&encoded),"ticket_sha256":hex(&Sha256::digest(&encoded)),
-            "revision":Decimal(revision),"state":if revoked {"revoked"} else {"issued"}}),
-        )
+        encode(TicketIssuance {
+            ticket: signing_input_base64(&encoded),
+            ticket_sha256: Sha256::digest(&encoded).into(),
+            revision,
+            state: if revoked {
+                TicketIssueState::Revoked
+            } else {
+                TicketIssueState::Issued
+            },
+        })
     }
 }
 

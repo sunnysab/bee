@@ -11,6 +11,7 @@ pub use bee_core::management::{
     PERMANENT,
 };
 pub use bee_core::path_policy::{Enforcement, PathFamily, RoutePolicy};
+pub use bee_core::membership::{Ticket, TicketClaims};
 pub use bee_core::routing::CidrPrefix;
 pub use bee_core::{CapacityError, Error, NetworkId, NodeId, UncertainOperation};
 
@@ -32,7 +33,8 @@ pub use bee_node::management_rpc::{
     PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange, ProxyStatus,
     QueuedSubmission, SecretRotation, ServiceCandidateRecord,
     ServiceDefinitionRecord, ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle,
-    StunStartState, StunStarted, Submission,
+    StunStartState, StunStarted, Submission, TicketAdmission, TicketAdmissionState,
+    TicketInspection, TicketIssueState, TicketIssuance,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::status::{
@@ -52,6 +54,7 @@ pub use bee_node::autonomy::{PunchCandidateStatus, PunchStatus};
 pub use client::{
     Acl, Audit, Client, ClientError, Config, Connectivity, Exposure, Firewall, Governance, Guest,
     Ipam, Listing, MappingConfig, Members, Network, NetworkExport, NodeControl, Proxy, Services,
+    Tickets,
 };
 
 #[cfg(any(target_os = "linux", windows))]

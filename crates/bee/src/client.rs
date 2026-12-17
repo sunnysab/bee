@@ -3,6 +3,7 @@ use bee_core::{
     Error, NodeId, UncertainOperation,
     identity::Identity,
     management::{DhtMode, Op, OpId, ResourceId},
+    membership::TicketClaims,
     network_config::NetworkConfig,
 };
 use bee_node::management_rpc::{
@@ -16,6 +17,7 @@ use bee_node::management_rpc::{
     OperationStatus, PoolRecord, PrepareOp, PreparedOperation, ProxyStateChange,
     ProxyStatus, SecretRotation, ServiceCandidateRecord,
     ServiceDefinitionRecord, ServiceDefinitionTemplate, StunStarted, Submission, PAGE_LIMIT, hex,
+    TicketAdmission, TicketInspection, TicketIssuance,
 };
 use bee_node::status::{ConnectivitySummary, NodeStatusResponse};
 use serde::de::DeserializeOwned;
@@ -185,6 +187,10 @@ impl Client {
 
     pub fn node(&self) -> NodeControl<'_> {
         NodeControl { client: self }
+    }
+
+    pub fn tickets(&self) -> Tickets<'_> {
+        Tickets { client: self }
     }
 
     /// 调用不需要幂等键的管理方法。
@@ -986,5 +992,76 @@ impl NodeControl<'_> {
 
     pub fn disconnect(&self, peer: &NodeId) -> Result<NodeDisconnectResponse, ClientError> {
         self.client.write_as(Method::NodeDisconnect, json!({"peer": hex(peer)}), None)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Tickets<'a> {
+    client: &'a Client,
+}
+
+impl Tickets<'_> {
+    pub fn inspect(&self, ticket: &str) -> Result<TicketInspection, ClientError> {
+        self.client
+            .call_as(Method::TicketsInspect, json!({"ticket": ticket}))
+    }
+
+    pub fn admit(
+        &self,
+        ticket: &str,
+        subject_proof: &[u8; 64],
+    ) -> Result<TicketAdmission, ClientError> {
+        self.client.write_as(
+            Method::TicketsAdmit,
+            json!({"ticket": ticket, "subject_proof": hex(subject_proof)}),
+            None,
+        )
+    }
+
+    pub fn issue(
+        &self,
+        authority_ref: &[u8; 32],
+        claims: &TicketClaims,
+        key: Option<&str>,
+    ) -> Result<TicketIssuance, ClientError> {
+        self.client.write_as(
+            Method::TicketsIssue,
+            json!({
+                "authority_ref": hex(authority_ref),
+                "claims": Self::claims_value(claims, true),
+            }),
+            key,
+        )
+    }
+
+    pub fn revoke(
+        &self,
+        authority_ref: &[u8; 32],
+        claims: &TicketClaims,
+        key: Option<&str>,
+    ) -> Result<TicketIssuance, ClientError> {
+        self.client.write_as(
+            Method::TicketsRevoke,
+            json!({
+                "authority_ref": hex(authority_ref),
+                "claims": Self::claims_value(claims, false),
+            }),
+            key,
+        )
+    }
+
+    fn claims_value(claims: &TicketClaims, include_flags: bool) -> Value {
+        let mut value = json!({
+            "network": hex(&claims.network),
+            "subject": hex(&claims.subject),
+            "revision": claims.revision.to_string(),
+            "valid_from": claims.not_before.to_string(),
+            "expires": claims.expires.to_string(),
+        });
+        if include_flags {
+            value["relay"] = json!(claims.relay);
+            value["data"] = json!(claims.data);
+        }
+        value
     }
 }
