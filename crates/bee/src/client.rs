@@ -12,8 +12,9 @@ use bee_node::management_rpc::{
     ConnectivityPolicyRecord, DhtModeName, ExposureStateChange, ExposureStatus,
     FirewallRuleRecord, GovernanceHead, GovernanceView, GuestAddressPreparation,
     GuestGrantStatusRecord, GuestResourceStatus, GuestStatus, ManagementSelf, MemberDetail,
-    MemberRecord, Method, NetworkExportChunk, OpDto, OperationStatus, PoolRecord, PrepareOp,
-    PreparedOperation, ProxyStateChange, ProxyStatus, SecretRotation, ServiceCandidateRecord,
+    MemberRecord, Method, NetworkExportChunk, NodeDisconnectResponse, NodeStopped, OpDto,
+    OperationStatus, PoolRecord, PrepareOp, PreparedOperation, ProxyStateChange,
+    ProxyStatus, SecretRotation, ServiceCandidateRecord,
     ServiceDefinitionRecord, ServiceDefinitionTemplate, StunStarted, Submission, PAGE_LIMIT, hex,
 };
 use bee_node::status::{ConnectivitySummary, NodeStatusResponse};
@@ -180,6 +181,10 @@ impl Client {
     /// 本地管理审计摘要查询接口。
     pub fn audit(&self) -> Audit<'_> {
         Audit { client: self }
+    }
+
+    pub fn node(&self) -> NodeControl<'_> {
+        NodeControl { client: self }
     }
 
     /// 调用不需要幂等键的管理方法。
@@ -966,5 +971,20 @@ impl Audit<'_> {
         );
         self.client
             .paged_typed(Method::AuditList, base, AUDIT_WINDOW_LIMIT)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct NodeControl<'a> {
+    client: &'a Client,
+}
+
+impl NodeControl<'_> {
+    pub fn stop(&self) -> Result<NodeStopped, ClientError> {
+        self.client.write_as(Method::NodeStop, json!({}), None)
+    }
+
+    pub fn disconnect(&self, peer: &NodeId) -> Result<NodeDisconnectResponse, ClientError> {
+        self.client.write_as(Method::NodeDisconnect, json!({"peer": hex(peer)}), None)
     }
 }

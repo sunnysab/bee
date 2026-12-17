@@ -2429,7 +2429,10 @@ impl Dispatcher {
                     return Err(BAD);
                 }
                 node.disconnect_mesh(peer, wall, now)?;
-                Ok(json!({"peer":hex(&peer),"state":"requested"}))
+                encode(NodeDisconnectResponse {
+                    peer,
+                    state: NodeDisconnectState::Requested,
+                })
             }
             Method::ConnectivityStatus => {
                 fields(&params, &[])?;

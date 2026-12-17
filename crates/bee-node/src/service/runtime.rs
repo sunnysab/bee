@@ -10,7 +10,9 @@ use crate::status::{
     PeerGatewayCandidate, PeerStatus, PeeringHandshakeState, PeeringMapping, PeeringStatus,
     PeeringTargetRoute,
 };
-use crate::management_rpc::{ExposureStatus, ProxyBackendStatus, ProxyStatus};
+use crate::management_rpc::{
+    ExposureStatus, NodeStopState, NodeStopped, ProxyBackendStatus, ProxyStatus,
+};
 use bee_core::NodeId;
 use gateway::GatewayResolver;
 use serde_json::{Value, json};
@@ -1203,7 +1205,11 @@ async fn serve(
     if let Some((reply, typed)) = stop_reply {
         let value = match (typed, &result) {
             (Some((id, Some((mut journal, mut trail)), key)), Ok(())) => {
-                let mut saved = json!({"v":1,"id":null,"result":{"state":"stopped"}});
+                let stopped = serde_json::to_value(NodeStopped {
+                    state: NodeStopState::Stopped,
+                })
+                .map_err(|_| Error::Invalid("MANAGEMENT_STOP_RESPONSE"))?;
+                let mut saved = json!({"v":1,"id":null,"result":stopped});
                 let outcome = saved.clone();
                 let wall = wall().unwrap_or(0);
                 let audit_enabled = trail.enabled();
