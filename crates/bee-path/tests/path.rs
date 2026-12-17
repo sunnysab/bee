@@ -495,7 +495,10 @@ fn relay_acl_and_endpoint_data_permission_are_enforced() {
     sim.set_member(2, true, false);
     let r = sim.request(&[0, 1, 2], pid(9), 1, 60);
     let err = sim.try_start(0, r, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Rpc(bee_core::RpcFailure::DataDenied)));
+    assert!(matches!(
+        err,
+        bee_core::Error::Rpc(bee_core::RpcFailure::DataDenied)
+    ));
 }
 
 #[test]
@@ -861,7 +864,10 @@ fn revoked_acl_between_ticks_blocks_commit_and_offer() {
     };
     let ingress = sim.ids[0];
     let err = sim.try_handle(1, &commit, ingress, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)));
+    assert!(matches!(
+        err,
+        bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)
+    ));
 
     let offer = Envelope {
         issued: 0,
@@ -885,7 +891,10 @@ fn revoked_acl_between_ticks_blocks_commit_and_offer() {
         },
     };
     let err = sim.try_handle(1, &offer, sim.ids[2], 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)));
+    assert!(matches!(
+        err,
+        bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)
+    ));
 
     // Teardown still works: a source RELEASE drains despite the revoked ACL.
     let release = Envelope {
@@ -930,7 +939,10 @@ fn revoked_session_epoch_between_ticks_blocks_commit() {
     };
     let ingress = sim.ids[0];
     let err = sim.try_handle(1, &commit, ingress, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)));
+    assert!(matches!(
+        err,
+        bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)
+    ));
 }
 
 #[test]
@@ -956,7 +968,10 @@ fn neighbor_loss_between_ticks_blocks_refresh() {
     };
     let ingress = sim.ids[0];
     let err = sim.try_handle(1, &refresh, ingress, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)));
+    assert!(matches!(
+        err,
+        bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)
+    ));
 }
 
 #[test]
