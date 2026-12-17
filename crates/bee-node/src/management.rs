@@ -15,7 +15,10 @@ use bee_core::{
     Error, NodeId, Result,
     identity::Identity,
     ipam::{self, AddressClaim},
-    management::{Commit, Op, State},
+    management::{
+        AddressClaimId, AddressClaimKind, Commit, Op, OpId, OperationClaims, PERMANENT,
+        ReserveAddress, State,
+    },
 };
 use std::{
     collections::VecDeque,
@@ -92,6 +95,7 @@ pub struct AutoClaimPolicy {
     pub prefer_v4: Option<Ipv4Addr>,
     pub prefer_v6: Option<Ipv6Addr>,
     pub strict_preferred: bool,
+    pub auto_pin: bool,
 }
 
 impl Default for AutoClaimPolicy {
@@ -101,6 +105,7 @@ impl Default for AutoClaimPolicy {
             prefer_v4: None,
             prefer_v6: None,
             strict_preferred: false,
+            auto_pin: true,
         }
     }
 }
@@ -191,6 +196,7 @@ pub(crate) struct Plane {
     disabled: bool,
     round: u64,
     proposal_at: u64,
+    auto_pin_at: u64,
     output: Bucket,
     input: Bucket,
     outgoing: VecDeque<(NodeId, Vec<u8>)>,
@@ -384,6 +390,7 @@ impl Plane {
             disabled: false,
             round: 1,
             proposal_at: 0,
+            auto_pin_at: 0,
             output: Bucket::new(8, 8),
             input: Bucket::new(16, 16),
             outgoing: VecDeque::new(),
@@ -1102,6 +1109,105 @@ impl Plane {
         result.map(|_| ())
     }
 
+    /// Promotes an observed ACTIVE dynamic member address into a root-confirmed static
+    /// reservation. A root-signing node performs this automatically; other nodes ignore it.
+    fn auto_pin_dynamic(&mut self, wall: u64) {
+        if self.disabled
+            || self.materialization_failed
+            || self.state.is_unavailable()
+            || !self.auto_claim_policy.auto_pin
+        {
+            return;
+        }
+        let Some(root) = self.signer.as_ref() else {
+            return;
+        };
+        let Some(entries) = self
+            .addresses
+            .validated_member_entries_at(&self.state, wall)
+        else {
+            return;
+        };
+        let realm = self.addresses.realm();
+        let network = self.state.network();
+        let epoch = self.state.epoch();
+        let Ok(author_seq) = self.state.next_root_sequence() else {
+            return;
+        };
+        let claims = self.state.claims();
+        for entry in entries {
+            if entry.kind != AddressClaimKind::Dynamic {
+                continue;
+            }
+            let Some(pool) = self.state.pool(&entry.pool) else {
+                continue;
+            };
+            if pool.kind != bee_core::management::PoolKind::Member
+                || pool.realm != realm
+                || pool.address.is_ipv6() != entry.address.is_ipv6()
+            {
+                continue;
+            }
+            if claims.iter().any(|claim| {
+                claim.kind == AddressClaimKind::Static
+                    && claim.node == entry.node
+                    && claim.pool == entry.pool
+                    && claim.realm == realm
+                    && claim.address.is_ipv6() == entry.address.is_ipv6()
+            }) {
+                continue;
+            }
+            if !self
+                .state
+                .member(&entry.node, wall)
+                .is_some_and(|member| member.data)
+            {
+                continue;
+            }
+            let claim = loop {
+                let Ok(bytes) = bee_core::random::<32>() else {
+                    return;
+                };
+                if let Some(id) = AddressClaimId::new(bytes)
+                    && claims.iter().all(|known| known.claim != id)
+                {
+                    break id;
+                }
+            };
+            let Ok(op) = Op::signed(
+                root,
+                OperationClaims {
+                    network,
+                    epoch,
+                    author_seq,
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: OpId::NONE,
+                    parents: Vec::new(),
+                },
+                bee_core::management::Action::ReserveAddress(ReserveAddress {
+                    claim,
+                    realm,
+                    pool: entry.pool,
+                    node: entry.node,
+                    address: entry.address,
+                    kind: AddressClaimKind::Static,
+                    generation: 1,
+                    valid_until: PERMANENT,
+                }),
+            ) else {
+                return;
+            };
+            if self.state.validate_proposal(&op, wall).is_err()
+                || self.validate_resources(&op, wall).is_err()
+            {
+                continue;
+            }
+            self.proposals.push_back(op);
+            return;
+        }
+    }
+
     fn tick(&mut self, peers: &[NodeId], wall: u64, now: u64) -> Result<()> {
         self.clock = (wall, now);
         match self.completed.try_recv() {
@@ -1207,6 +1313,14 @@ impl Plane {
         }
         if self.disabled {
             return Err(Error::Governance(GovernanceError::Unavailable));
+        }
+        if !self.busy
+            && now >= self.proposal_at
+            && self.proposals.is_empty()
+            && now >= self.auto_pin_at
+        {
+            self.auto_pin_at = now.saturating_add(100);
+            self.auto_pin_dynamic(wall);
         }
         if !self.busy
             && now >= self.proposal_at
