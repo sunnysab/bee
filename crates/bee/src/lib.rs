@@ -3,42 +3,58 @@ pub use bee_core::firewall::{Direction, FirewallRule};
 pub use bee_core::identity::Identity;
 pub use bee_core::management::{
     Action, AddMember, AddressClaimId, AddressClaimKind, CapacityKind, CapacityTable, Commit,
-    CommitId, DhtMode, Effect, GrantCapability, GovernanceError, Op, OpId, OperationClaims,
-    PacketAddrMatch, PacketFilterRule, PacketProto, PeeringApproval, PoolId, PoolKind, PrincipalId,
-    PutAclRule, PutFirewallRule, PutPathPolicy, RealmId, ReleaseAddress, RemoveAclRule,
-    RemoveFirewallRule, RemoveMember, RemovePacketAclRule, RemovePathPolicy, ReserveAddress,
-    ResourceId, RevokeCapability, RuleId, Scope, SetConnectivityPolicy, SetGuestPolicy, SetIpPool,
-    PERMANENT,
+    CommitId, DhtMode, Effect, GovernanceError, GrantCapability, Op, OpId, OperationClaims,
+    PERMANENT, PacketAddrMatch, PacketFilterRule, PacketProto, PeeringApproval, PoolId, PoolKind,
+    PrincipalId, PutAclRule, PutFirewallRule, PutPathPolicy, RealmId, ReleaseAddress,
+    RemoveAclRule, RemoveFirewallRule, RemoveMember, RemovePacketAclRule, RemovePathPolicy,
+    ReserveAddress, ResourceId, RevokeCapability, RuleId, Scope, SetConnectivityPolicy,
+    SetGuestPolicy, SetIpPool,
 };
-pub use bee_core::path_policy::{Enforcement, PathFamily, RoutePolicy};
 pub use bee_core::membership::{Ticket, TicketClaims};
+pub use bee_core::path_policy::{Enforcement, PathFamily, RoutePolicy};
 pub use bee_core::routing::CidrPrefix;
+pub use bee_core::transport::TransportKind;
 pub use bee_core::{CapacityError, Error, NetworkId, NodeId, UncertainOperation};
 
 #[cfg(any(target_os = "linux", windows))]
 mod client;
 #[cfg(any(target_os = "linux", windows))]
+pub use bee_node::autonomy::{PunchCandidateStatus, PunchStatus};
+#[cfg(any(target_os = "linux", windows))]
 pub use bee_node::management_rpc::{
-    AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase, AddressRecord,
-    AuditMethod, AuditOutcome, AuditReason, AuditRecord, AuditWindow, AUDIT_WINDOW_LIMIT,
+    AUDIT_WINDOW_LIMIT, AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase,
+    AddressRecord, AuditMethod, AuditOutcome, AuditReason, AuditRecord, AuditWindow,
     CapabilityGrant, CapabilityRecord, Collection, CommitRecord, ConfigChange,
     ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigReloadState,
     ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation,
     ConnectivityPolicyRecord, ExposureStateChange, ExposureStatus, FirewallRuleRecord,
-    GovernanceHead, GovernanceView, GuestAddressPreparation, GuestBindingStatus,
-    GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget, GuestStatus,
-    ManagementSelf, MemberDetail, MemberRecord, Method, NetworkExportChunk, NodeAclRuleRecord,
-    NodeDisconnectResponse, NodeDisconnectState, NodeStopState, NodeStopped, ObjectCommit,
-    OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord, PoolRecord,
-    PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange, ProxyStatus,
-    QueuedSubmission, SecretRotation, ServiceCandidateRecord,
-    ServiceDefinitionRecord, ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle,
+    GovernanceHead, GovernanceView, GuestAddressPreparation, GuestBindingStatus, GuestGrantDto,
+    GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationKind, GuestRevocationTarget,
+    GuestStatus, ManagementSelf, MemberDetail, MemberRecord, Method, NetworkExportChunk,
+    NodeAclRuleRecord, NodeDisconnectResponse, NodeDisconnectState, NodeStopState, NodeStopped,
+    ObjectCommit, OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord,
+    PoolRecord, PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange,
+    ProxyStatus, QueuedSubmission, SecretRotation, ServiceCandidateRecord, ServiceDefinitionRecord,
+    ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle, ServicePolicyDto,
     StunStartState, StunStarted, Submission, TicketAdmission, TicketAdmissionState,
-    TicketInspection, TicketIssueState, TicketIssuance,
+    TicketInspection, TicketIssuance, TicketIssueState,
+};
+#[cfg(any(target_os = "linux", windows))]
+pub use bee_node::management_rpc::{
+    BenchMeasurement, BenchMeasurementStatus, BenchReceive, BenchReply, BenchRoute, BenchRtt,
+    BenchRunState, BenchSent, BenchStartState, BenchStarted, BenchStatus, GuestBundle,
+    GuestBundleAddresses, GuestBundlePolicy, GuestBundleResult, ObservabilityNeighborRecord,
+    ObservabilityNodeRecord, ObservabilityNodeSource, ObservabilityPathRecord,
+    ObservabilityRoutingRecord, ObservabilityStatistics, ObservabilityTopologyRecord, OuterFamily,
+    PathKind, PathPolicyFamily, PathPolicyOrigin, PathPolicyRoute, RejoinImported,
+    RejoinInputFormat, RejoinPrepareState, RejoinPrepared, RejoinPublishState, RejoinRequirements,
+    RequestError, RequestResult, RoutingAdvertiseMode, RoutingAdvertisementRecord,
+    RoutingConflictRecord, RoutingExpiryRecord, RoutingObservation, RoutingRefused,
+    RoutingRouteRecord, RoutingRouteStatus, StatisticsMode, TransitGrantIssued,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::status::{
-    ConnectivitySummary, DirectProbeEventStatus, DhtAvailable, DhtStatus, DhtUnsupported,
+    ConnectivitySummary, DhtAvailable, DhtStatus, DhtUnsupported, DirectProbeEventStatus,
     GatewayDnsStatus, HeadRef, KernelDataplaneMode, KernelDataplaneStatus, KernelPolicyStatus,
     KernelPreference, ManagementCapacity, ManagementCondition, ManagementExhaustion,
     ManagementStatus, MappingObservationStatus, MappingSampleStatus, MappingSummaryStatus,
@@ -49,12 +65,11 @@ pub use bee_node::status::{
     ResourceUsage, StunObservationStatus, WindowsTunApplied, WindowsTunStatus,
 };
 #[cfg(any(target_os = "linux", windows))]
-pub use bee_node::autonomy::{PunchCandidateStatus, PunchStatus};
-#[cfg(any(target_os = "linux", windows))]
 pub use client::{
-    Acl, Audit, Client, ClientError, Config, Connectivity, Exposure, Firewall, Governance, Guest,
-    Ipam, Listing, MappingConfig, Members, Network, NetworkExport, NodeControl, Proxy, Services,
-    Tickets,
+    Acl, Audit, Bench, BenchTarget, Client, ClientError, Config, Connectivity, Exposure, Firewall,
+    Governance, Guest, Ipam, Listing, MappingConfig, Members, Network, NetworkExport, NodeControl,
+    Observability, Page, Peering, PolicyScope, Proxy, Rejoin, Requests, Services, Tickets,
+    TransitIssueRequest,
 };
 
 #[cfg(any(target_os = "linux", windows))]
@@ -66,7 +81,7 @@ pub use bee_provision::identity;
 pub use bee_local_config::network_registry;
 #[cfg(target_os = "linux")]
 pub use bee_provision::hostconfig;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use bee_provision::ticket;
 
 /// Linux 离线建网和成员包签发。
