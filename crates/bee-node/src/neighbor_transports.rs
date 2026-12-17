@@ -47,6 +47,7 @@ pub(super) fn configure_windows_udp(socket: &std::net::UdpSocket) -> std::io::Re
     Ok(unsafe { setsockopt(socket_handle, level, option, Some(&enable)) } != SOCKET_ERROR)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const PMTU_EGRESS_TTL_MS: u64 = 60_000;
 const PMTU_PROBE_TIMER_MS: u64 = 16_000;
 const PMTU_CONFIRM_TIMER_MS: u64 = 30_000;
@@ -63,6 +64,7 @@ pub(super) enum PmtuPhase {
 }
 
 impl PmtuPhase {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Base => "base",
@@ -358,6 +360,7 @@ impl Dplpmtud {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn lower(&mut self, limit: usize, now: u64) {
         self.sync_bounds(self.hard_high, limit.min(u16::MAX as usize) as u16, now);
         self.last_event = "ptb";
@@ -390,6 +393,7 @@ struct LinkState {
 }
 
 pub(super) struct NeighborTransports {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) tun_mtu: usize,
     pub(super) neighbors: BTreeMap<NodeId, Neighbor>,
     pub(super) sockets: Vec<runtime::Io<UdpSocket>>,

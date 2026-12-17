@@ -1,6 +1,6 @@
 //! Distributed signed service discovery; TCP health and connection ACLs remain separate.
-use bee_core::RpcFailure;
 use super::*;
+use bee_core::RpcFailure;
 use bee_core::service::{
     grant::Revocation,
     registry::{self, Candidate, Definition, Instance},

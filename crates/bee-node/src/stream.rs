@@ -360,7 +360,7 @@ impl Framed<crate::runtime::Io<TcpStream>> {
         Framed::new(socket.into(), now)
     }
     /// Explicit Guest-only constructor; both endpoints must remain on loopback.
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn guest(socket: TcpStream, now: u64) -> io::Result<Self> {
         if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
             return Err(error(

@@ -1,10 +1,10 @@
 //! Protected operator pins plus the real worker and authenticated UDP/DATA chain.
-use bee_core::RpcFailure;
 use super::*;
 use crate::{
     Limits,
     connectivity::{DiscoverySecret, DiscoverySeeds, discovery::Config, test_fixtures},
 };
+use bee_core::RpcFailure;
 use bee_core::membership::{TICKET_LEN, Ticket};
 use sha2::Digest;
 use std::time::Instant;

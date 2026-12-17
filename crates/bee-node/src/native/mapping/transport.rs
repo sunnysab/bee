@@ -838,7 +838,7 @@ impl Inner {
         // actual TCP descriptor is compared with it and with a fresh socket, so a foreign or
         // unobservable descriptor cannot inherit that verdict.
         // SAFETY: fd is the live descriptor owned by the caller's socket for this call.
-        if let Err(error) = super::super::check_socket_namespace_fd(&self.observer, unsafe {
+        if let Err(error) = bee_platform::udp::check_socket_namespace_fd(&self.observer, unsafe {
             BorrowedFd::borrow_raw(fd)
         }) {
             self.permit.close();
@@ -937,7 +937,7 @@ impl StreamIdentity {
             return Err(deny("NATIVE_MAPPING_PEER_CHANGED"));
         }
         Ok(Self {
-            cookie: super::super::socket_cookie(stream.as_fd()).map_err(core_error)?,
+            cookie: bee_platform::udp::socket_cookie(stream.as_fd()).map_err(core_error)?,
             local: stream.local_addr()?,
             target,
         })
@@ -950,7 +950,7 @@ impl StreamIdentity {
 
     /// The descriptor and its local tuple must still be the ones `capture` read.
     fn unchanged(&self, stream: &tokio::net::TcpStream) -> io::Result<()> {
-        if super::super::socket_cookie(stream.as_fd()).map_err(core_error)? != self.cookie {
+        if bee_platform::udp::socket_cookie(stream.as_fd()).map_err(core_error)? != self.cookie {
             return Err(deny("NATIVE_MAPPING_SOCKET_CHANGED"));
         }
         if !self.local_matches(stream.local_addr()?) {
@@ -1398,7 +1398,7 @@ impl controlled::Factory for Factory {
             .core()
             .acquire_connection()
             .map_err(core_error)?;
-        let socket = UdpSocket::from(super::super::udp_fd(false)?);
+        let socket = UdpSocket::from(bee_platform::udp::udp_fd(false)?);
         super::super::set_device(socket.as_raw_fd(), &self.inner.device, self.inner.interface)
             .map_err(core_error)?;
         let local = super::super::Address::new(SocketAddrV4::new(*self.inner.mesh.ip(), 0).into());
@@ -3936,11 +3936,11 @@ mod tests {
         let identity = StreamIdentity::capture(&first, target).unwrap();
         // Real kernel facts: one namespace, two different sockets.
         let observer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        crate::native::check_socket_namespace_fd(&observer, first.as_fd()).unwrap();
-        crate::native::check_socket_namespace_fd(&observer, second.as_fd()).unwrap();
+        bee_platform::udp::check_socket_namespace_fd(&observer, first.as_fd()).unwrap();
+        bee_platform::udp::check_socket_namespace_fd(&observer, second.as_fd()).unwrap();
         assert_ne!(
-            crate::native::socket_cookie(first.as_fd()).unwrap(),
-            crate::native::socket_cookie(second.as_fd()).unwrap()
+            bee_platform::udp::socket_cookie(first.as_fd()).unwrap(),
+            bee_platform::udp::socket_cookie(second.as_fd()).unwrap()
         );
         let error = identity.completed(&second).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
@@ -3953,6 +3953,6 @@ mod tests {
             .expect("the socket that connected to the target is still the identity");
         // A descriptor that is not a socket is never accepted as one.
         let file = std::fs::File::open("/proc/thread-self/status").unwrap();
-        assert!(crate::native::socket_cookie(file.as_fd()).is_err());
+        assert!(bee_platform::udp::socket_cookie(file.as_fd()).is_err());
     }
 }

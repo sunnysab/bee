@@ -13,15 +13,20 @@
 //! `{"op":"publish","secret":"/abs/discovery.secret","network":"<64 位小写 hex>",
 //! "ports":[<u16>,...],"foreign":false}`。
 //! `foreign` 为真时改用固定 dummy key 发布，用于负控：应答方活着，合规 key 下没有记录。
-#![cfg(target_os = "linux")]
 
-#[cfg(not(feature = "connectivity-dht"))]
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("DHT_PRIVATE_LAB_REQUIRES_LINUX");
+    std::process::exit(2);
+}
+
+#[cfg(all(target_os = "linux", not(feature = "connectivity-dht")))]
 fn main() {
     eprintln!("DHT_PRIVATE_LAB_REQUIRES_CONNECTIVITY_DHT");
     std::process::exit(2);
 }
 
-#[cfg(feature = "connectivity-dht")]
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
 mod lab {
     //! 私有 testnet 应答方与发布器的实现，只在启用 DHT backend 时编译。
 
@@ -347,7 +352,7 @@ mod lab {
     }
 }
 
-#[cfg(feature = "connectivity-dht")]
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
 fn main() -> std::process::ExitCode {
     // 意外 panic 不打印可能带路径的详情，避免把 secret 位置写进日志。
     std::panic::set_hook(Box::new(|_| eprintln!("DHT_PRIVATE_LAB_PANIC")));

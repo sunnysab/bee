@@ -1,6 +1,6 @@
 //! Converts current signed discovery and local ACL into a narrow, expiring TCP forwarding plan.
-use bee_core::RpcFailure;
 use super::*;
+use bee_core::RpcFailure;
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},

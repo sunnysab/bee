@@ -302,7 +302,7 @@ impl Node {
         #[cfg(all(test, target_os = "windows"))]
         let sent = crate::native_io::windows_tests::fail_once(
             self.id(),
-            crate::native_io::windows_tests::Fault::BeforeReply,
+            crate::native_io::windows_tests::Fault::Reply,
         )
         .and_then(|()| self.transmit(&packet, now));
         #[cfg(not(all(test, target_os = "windows")))]

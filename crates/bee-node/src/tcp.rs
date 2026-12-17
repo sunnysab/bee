@@ -12,7 +12,7 @@ pub(crate) enum Carrier {
     Lab(TcpFrames),
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     Native {
-        frames: crate::stream::NativeTcpFrames,
+        frames: Box<crate::stream::NativeTcpFrames>,
         local: SocketAddr,
         remote: SocketAddr,
     },
@@ -414,7 +414,7 @@ impl Node {
                 socket,
                 address,
                 Carrier::Native {
-                    frames: transport,
+                    frames: Box::new(transport),
                     local,
                     remote,
                 },
@@ -537,7 +537,7 @@ impl Node {
                 socket,
                 address,
                 Carrier::Native {
-                    frames: transport,
+                    frames: Box::new(transport),
                     local,
                     remote,
                 },

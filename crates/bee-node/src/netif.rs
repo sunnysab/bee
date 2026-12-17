@@ -4,9 +4,9 @@
 //! devices that own it, keeping the mapping policy local to the node.
 use bee_core::{Error, Result};
 use bee_interface::enumerate;
+use std::net::IpAddr;
 #[cfg(test)]
 use std::net::Ipv4Addr;
-use std::net::IpAddr;
 
 /// Every device this host owns `address` on, de-duplicated.
 pub(crate) fn local_devices(address: IpAddr) -> Result<Vec<String>> {

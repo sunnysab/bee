@@ -1,7 +1,7 @@
 //! Same-socket STUN behaviour: real loopback UDP framing plus simulated clocks. These tests do
 //! not claim a NAT or public-internet result.
-use bee_core::RpcFailure;
 use super::*;
+use bee_core::RpcFailure;
 use bee_wire::stun as wire_stun;
 use std::{thread, time::Duration};
 

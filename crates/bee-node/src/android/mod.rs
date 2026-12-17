@@ -3,7 +3,10 @@
 //! 该快照不会在线同步，也不能防止首次导入旧快照；治理变更须重新导入刷新的成员包。
 //! TUN 成员数据支持静态直连及单中继路径；目标与中继均需配置成员票据和端点。
 
-#[cfg(all(target_os = "linux", feature = "test-harness"))]
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "linux", any(test, feature = "test-harness"))
+))]
 use bee_local_config::android as config;
 #[cfg(any(
     target_os = "android",

@@ -6,9 +6,9 @@
 //! rotated-out key may keep existing on other nodes; BEP5 expiration is not asserted, and holding a
 //! key is never treated as authorization. Every secret in this file is a generated dummy that is
 //! never printed, and no user configuration is read.
-use bee_core::RpcFailure;
 use super::{DISCOVERY_OVERLAP_MS_MAX, DiscoverySecret, dht::DhtBackend, discovery_tests::testnet};
 use crate::{Node, experiment::WALL};
+use bee_core::RpcFailure;
 use bee_core::{
     Error, Result,
     identity::{Identity, Trust, network_id},

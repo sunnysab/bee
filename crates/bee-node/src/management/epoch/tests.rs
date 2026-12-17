@@ -151,16 +151,15 @@ fn plan_and_reset_require_a_verified_backup_and_an_unlatched_store_is_refused() 
     ));
     // The epoch must actually advance.
     let state = temp.state();
-    let mut latched =
-        bee_local_config::management_store::Store::open(
-            &state,
-            NET,
-            OWNER,
-            root.public(),
-            EPOCH,
-            false,
-        )
-            .unwrap();
+    let mut latched = bee_local_config::management_store::Store::open(
+        &state,
+        NET,
+        OWNER,
+        root.public(),
+        EPOCH,
+        false,
+    )
+    .unwrap();
     let mut next = latched.state().unwrap().clone();
     next.disable();
     latched.commit(next).unwrap();

@@ -1,7 +1,7 @@
 //! Private libtest phases for the separately authorized loopback recovery drill.
 //! The ordinary invocation checks protocol boundaries only; it performs no recovery drill.
-use bee_core::RpcFailure;
 use super::*;
+use bee_core::RpcFailure;
 use bee_core::{
     management::{
         ALLOCATE_ADDRESSES, Access, AddressClaimKind, DhtMode, Effect, GrantCapability,

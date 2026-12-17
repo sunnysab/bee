@@ -1,10 +1,10 @@
 //! Actorless regression tests for the shared Native participation decision.
-use bee_core::RpcFailure;
 use super::{
     MemberFence, batch_valid, lock, managed_policy_allows, member_fence_current,
     native_participation_allows, wait_tests::diagnostic_fixture,
 };
 use crate::connectivity::{management_config, test_fixtures::member_ticket};
+use bee_core::RpcFailure;
 use bee_core::{
     Error, Result,
     identity::Identity,

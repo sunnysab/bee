@@ -36,9 +36,10 @@ pub enum Gateway {
 }
 
 /// One default route as the kernel reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DefaultRoute {
     pub(crate) gateway: Ipv4Addr,
+    pub(crate) interface: String,
 }
 
 /// Reads the IPv4 default route of this thread's namespace.
@@ -75,6 +76,7 @@ fn parse_default_route(text: &str) -> Result<DefaultRoute> {
         {
             return Ok(DefaultRoute {
                 gateway: Ipv4Addr::from(gateway.swap_bytes()),
+                interface: (*iface).to_owned(),
             });
         }
     }
@@ -114,7 +116,13 @@ pub(crate) fn resolve(
     }
     let gateway_addr = match gateway {
         Gateway::Explicit(gateway_addr) => gateway_addr,
-        Gateway::Auto => default_route()?.gateway,
+        Gateway::Auto => {
+            let route = default_route()?;
+            if route.interface != interface {
+                return Err(Error::Invalid("PORT_MAPPING_BAD_BINDING"));
+            }
+            route.gateway
+        }
     };
     let binding = GatewayBinding {
         local_addr: *local.ip(),
@@ -177,15 +185,20 @@ mod tests {
 
     #[test]
     fn an_explicit_gateway_keeps_the_sockets_own_address() {
-        let local: SocketAddrV4 = match local_address() {
+        let (interface, gateway) = match default_route() {
+            Ok(route) => (route.interface, route.gateway),
+            Err(_) => return,
+        };
+        let local: SocketAddrV4 = match netif::local_ipv4().ok().and_then(|addresses| {
+            addresses.into_iter().find_map(|(name, ip)| {
+                (name == interface && !ip.is_loopback() && !ip.is_unspecified())
+                    .then_some(SocketAddrV4::new(ip, 47817))
+            })
+        }) {
             Some(address) => address,
             None => return,
         };
-        let gateway = match reachable_gateway() {
-            Some(gateway) => gateway,
-            None => return,
-        };
-        let binding = resolve(Gateway::Explicit(gateway), local, None)
+        let binding = resolve(Gateway::Explicit(gateway), local, Some(&interface))
             .expect("a local address has one device and a reachable gateway");
         assert_eq!(binding.local_addr, *local.ip());
         assert_eq!(binding.gateway_addr, gateway);
@@ -250,10 +263,5 @@ mod tests {
         netif::local_ipv4().ok()?.into_iter().find_map(|(_, ip)| {
             (!ip.is_loopback() && !ip.is_unspecified()).then_some(SocketAddrV4::new(ip, 47817))
         })
-    }
-
-    /// A gateway this host really reaches, when the host has a default route.
-    fn reachable_gateway() -> Option<Ipv4Addr> {
-        default_route().ok().map(|route| route.gateway)
     }
 }

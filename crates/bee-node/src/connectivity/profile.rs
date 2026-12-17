@@ -2,11 +2,11 @@
 //! `start` requires caller-supplied governance context; the profile does not carry it.
 use super::{DiscoverySeeds, discovery};
 use crate::{Limits, Node, enrollment, fs::read_protected as protected};
-use bee_local_config::identity;
 use bee_core::{
     Error, Result,
     membership::{TICKET_LEN, Ticket},
 };
+use bee_local_config::identity;
 use std::{collections::BTreeSet, net::SocketAddr, path::PathBuf};
 
 /// Trusted host input, not a persistent format or a network authorization.

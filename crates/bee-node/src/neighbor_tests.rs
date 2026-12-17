@@ -3,8 +3,8 @@
 //! Missing adjacency and an undersized carrier are two different local faults. Every relevant
 //! Neighbor is resolved first, so an unknown Neighbor can never be reported as an MTU violation,
 //! and the budget comparison happens only on Neighbors that really exist.
-use bee_core::RpcFailure;
 use crate::experiment::{WALL, ipv4, path, pump, session, setup_hop};
+use bee_core::RpcFailure;
 use bee_core::{
     Error, NodeId,
     control::{Payload, Request},

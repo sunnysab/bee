@@ -1,6 +1,6 @@
-use bee_core::RpcFailure;
 use super::*;
 use crate::{autonomy::tests::Lab, management::sync::Packet};
+use bee_core::RpcFailure;
 use bee_core::{
     management::{Action, PeeringApproval, ReleaseAddress},
     peering::AddressScope,

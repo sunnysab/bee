@@ -1,6 +1,6 @@
 //! Fail-closed first initialization of Android's persistent sequence journal.
-use bee_local_config::journal::Journal;
 use bee_core::{Error, NetworkId, NodeId, Result};
+use bee_local_config::journal::Journal;
 use std::{
     fs::{File, OpenOptions},
     io::ErrorKind,

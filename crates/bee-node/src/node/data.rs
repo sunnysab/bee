@@ -1,9 +1,9 @@
-use bee_core::RpcFailure;
 use super::{Endpoint, Node, Received};
 use crate::{
     Action, E2ePayload, EpochId, Error, Ingress, IngressMode, NodeId, PathId, Result, SessionScope,
     TransportKind, metrics, telemetry,
 };
+use bee_core::RpcFailure;
 
 struct SendOptions {
     single_frame: bool,

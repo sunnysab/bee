@@ -1,7 +1,7 @@
 //! Owner-polled rendezvous. A challenge hit hands a tuple to Cookie/Noise, never to routing.
-use bee_core::RpcFailure;
 use super::*;
 use crate::{Datagram, Endpoint};
+use bee_core::RpcFailure;
 use bee_core::control::{Candidate, Envelope};
 use bee_wire::control::PUNCH_FINAL_REQUEST;
 
@@ -150,6 +150,7 @@ struct SourceFact {
 #[derive(PartialEq, Eq)]
 enum OfferSource {
     Reflected(Vec<SourceFact>),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     PublicBind(Vec<(SocketAddr, u64)>),
 }
 
@@ -295,7 +296,7 @@ impl Punches {
                 .position(|peer| *peer == held.recipient)
         })
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn generation(&self) -> u64 {
         self.generation
     }
@@ -525,8 +526,11 @@ pub(crate) struct DirectProbeEvent {
 }
 
 pub(crate) struct RelayPunchEvent {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) message_id: [u8; 16],
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) at_ms: u64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) outcome: &'static str,
 }
 
@@ -639,7 +643,7 @@ impl Node {
         (!entries.is_empty()).then_some((record.sequence, entries))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn manual_punch_ready(
         &self,
         peer: NodeId,
@@ -2086,6 +2090,7 @@ impl Node {
         Ok(())
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn punch_announcement_rejections(&self) -> Vec<&PunchAnnouncementRejection> {
         self.enrollment
             .iter()
@@ -2093,12 +2098,14 @@ impl Node {
             .collect()
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn direct_probe_events(&self) -> impl Iterator<Item = &DirectProbeEvent> {
         self.enrollment
             .iter()
             .flat_map(|e| &e.autonomy.punch.direct_probe_events)
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn relay_punch_events(&self) -> impl Iterator<Item = &RelayPunchEvent> {
         self.enrollment
             .iter()
@@ -2343,7 +2350,7 @@ impl Node {
         });
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(in crate::autonomy) fn diagnostic_punch_ready(&self, peer: NodeId) -> bool {
         self.enrollment
             .as_ref()
@@ -2351,7 +2358,7 @@ impl Node {
             .is_some_and(Round::both_ready)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn diagnostic_punch_round(
         &self,
         peer: NodeId,
@@ -2373,7 +2380,7 @@ impl Node {
             })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn diagnostic_punch_sent(&self, peer: NodeId) -> Vec<(usize, u64, SocketAddr)> {
         self.enrollment
             .as_ref()

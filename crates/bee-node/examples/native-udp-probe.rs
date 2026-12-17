@@ -1,19 +1,22 @@
 //! Linux-only, no-peer native UDP lifecycle evidence fixture.
 //! Execution requires separately reviewed fixed build pins and parent preflight.
-#![cfg(target_os = "linux")]
 
+#[cfg(target_os = "linux")]
 use bee_core::{
     Error,
     identity::Identity,
     membership::{Ticket, TicketClaims},
     native::{Group, Host},
 };
+#[cfg(target_os = "linux")]
 use bee_node::{
     Limits, Node,
     enrollment::Config,
     permit::{self, HostPermit},
 };
+#[cfg(target_os = "linux")]
 use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom},
@@ -27,26 +30,34 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(target_os = "linux")]
 type Result<T> = std::result::Result<T, &'static str>;
+#[cfg(target_os = "linux")]
 const ADDRESSES: [&str; 2] = ["192.168.1.133:47817", "[240e:390:a84:2d20::3]:47817"];
+#[cfg(target_os = "linux")]
 const SEALS: i32 = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
 
+#[cfg(target_os = "linux")]
 fn require(ok: bool, code: &'static str) -> Result<()> {
     if ok { Ok(()) } else { Err(code) }
 }
+#[cfg(target_os = "linux")]
 fn wall() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "CLOCK")?
         .as_secs())
 }
+#[cfg(target_os = "linux")]
 fn has_tamper_margin(wall: u64, long_end: u64) -> bool {
     wall.checked_add(2)
         .is_some_and(|deadline| deadline < long_end)
 }
+#[cfg(target_os = "linux")]
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+#[cfg(target_os = "linux")]
 fn network(text: &str) -> Result<[u8; 6]> {
     require(
         text.len() == 12
@@ -63,6 +74,7 @@ fn network(text: &str) -> Result<[u8; 6]> {
     require(out != [0; 6], "NETWORK_ZERO")?;
     Ok(out)
 }
+#[cfg(target_os = "linux")]
 fn key_fd(text: &str) -> Result<RawFd> {
     require(
         !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()),
@@ -72,6 +84,7 @@ fn key_fd(text: &str) -> Result<RawFd> {
     require((3..=127).contains(&fd), "KEY_FD_ARGUMENT")?;
     Ok(fd)
 }
+#[cfg(target_os = "linux")]
 fn arguments(args: &[String]) -> Result<RawFd> {
     require(
         matches!(args.first().map(String::as_str), Some("key")) && args.len() == 2
@@ -82,6 +95,7 @@ fn arguments(args: &[String]) -> Result<RawFd> {
 }
 
 // Only the explicitly inherited key descriptor is ever converted to an owning File.
+#[cfg(target_os = "linux")]
 fn inherited_key(fd: RawFd, sealed: bool) -> Result<File> {
     // SAFETY: this borrowed validity query has no pointer argument and takes no ownership.
     require(
@@ -117,6 +131,7 @@ fn inherited_key(fd: RawFd, sealed: bool) -> Result<File> {
     )?;
     Ok(file)
 }
+#[cfg(target_os = "linux")]
 fn create_key(fd: RawFd) -> Result<()> {
     let mut file = inherited_key(fd, false)?;
     file.seek(SeekFrom::Start(0)).map_err(|_| "KEY_SEEK")?;
@@ -134,6 +149,7 @@ fn create_key(fd: RawFd) -> Result<()> {
     );
     Ok(())
 }
+#[cfg(target_os = "linux")]
 fn read_keys(fd: RawFd) -> Result<(Identity, Identity)> {
     let mut file = inherited_key(fd, true)?;
     file.seek(SeekFrom::Start(0)).map_err(|_| "KEY_SEEK")?;
@@ -145,6 +161,7 @@ fn read_keys(fd: RawFd) -> Result<(Identity, Identity)> {
     Ok((first, second))
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 struct SocketFact {
     fd: RawFd,
@@ -152,12 +169,14 @@ struct SocketFact {
     address: SocketAddr,
     v6only: Option<i32>,
 }
+#[cfg(target_os = "linux")]
 impl SocketFact {
     fn json(&self) -> Value {
         json!({"fd":self.fd,"inode":self.inode,"tuple":self.address.to_string(),
             "device":"eno1","ifindex":2,"type":"UDP","nonblock":true,"cloexec":true,"v6only":self.v6only})
     }
 }
+#[cfg(target_os = "linux")]
 fn socket_fds() -> Result<Vec<(RawFd, u64)>> {
     let mut out = Vec::new();
     for entry in fs::read_dir("/proc/self/fd").map_err(|_| "SELF_FD_SCAN")? {
@@ -183,6 +202,7 @@ fn socket_fds() -> Result<Vec<(RawFd, u64)>> {
     }
     Ok(out)
 }
+#[cfg(target_os = "linux")]
 fn int_option(fd: RawFd, level: i32, option: i32) -> Result<i32> {
     let mut value: libc::c_int = 0;
     let mut len = size_of::<libc::c_int>() as libc::socklen_t;
@@ -202,6 +222,7 @@ fn int_option(fd: RawFd, level: i32, option: i32) -> Result<i32> {
     )?;
     Ok(value)
 }
+#[cfg(target_os = "linux")]
 fn device(fd: RawFd) -> Result<Vec<u8>> {
     let mut value = [0u8; libc::IFNAMSIZ];
     let mut len = value.len() as libc::socklen_t;
@@ -218,6 +239,7 @@ fn device(fd: RawFd) -> Result<Vec<u8>> {
     require(rc == 0 && len as usize <= value.len(), "DEVICE_READBACK")?;
     Ok(value[..len as usize].to_vec())
 }
+#[cfg(target_os = "linux")]
 fn decode_address(raw: &libc::sockaddr_storage, len: usize) -> Result<SocketAddr> {
     match i32::from(raw.ss_family) {
         libc::AF_INET if len == size_of::<libc::sockaddr_in>() => {
@@ -241,6 +263,7 @@ fn decode_address(raw: &libc::sockaddr_storage, len: usize) -> Result<SocketAddr
         _ => Err("SOCKET_ADDRESS"),
     }
 }
+#[cfg(target_os = "linux")]
 fn local_address(fd: RawFd) -> Result<SocketAddr> {
     // SAFETY: all-zero sockaddr_storage is valid writable storage for getsockname.
     let mut raw: libc::sockaddr_storage = unsafe { zeroed() };
@@ -253,6 +276,7 @@ fn local_address(fd: RawFd) -> Result<SocketAddr> {
     )?;
     decode_address(&raw, len as usize)
 }
+#[cfg(target_os = "linux")]
 fn claim(addresses: &[SocketAddr]) -> Result<Vec<SocketFact>> {
     let sockets = socket_fds()?;
     let mut facts = Vec::new();
@@ -304,6 +328,7 @@ fn claim(addresses: &[SocketAddr]) -> Result<Vec<SocketFact>> {
     )?;
     Ok(facts)
 }
+#[cfg(target_os = "linux")]
 fn absent(facts: &[SocketFact]) -> Result<()> {
     let current = socket_fds()?;
     require(
@@ -314,9 +339,11 @@ fn absent(facts: &[SocketFact]) -> Result<()> {
     )
 }
 
+#[cfg(target_os = "linux")]
 struct Clock {
     start: Instant,
 }
+#[cfg(target_os = "linux")]
 impl Clock {
     fn now(&self) -> Result<(u64, u64)> {
         require(self.start.elapsed() < Duration::from_secs(85), "DEADLINE")?;
@@ -331,6 +358,7 @@ impl Clock {
         Ok(())
     }
 }
+#[cfg(target_os = "linux")]
 fn zero_send(node: &Node) -> Result<Value> {
     let s = &node.stats;
     require(
@@ -358,6 +386,7 @@ fn zero_send(node: &Node) -> Result<Value> {
         "aggregate_byte_counter_available":false,"host_packet_totals_claimed":false}),
     )
 }
+#[cfg(target_os = "linux")]
 fn closed(node: &Node, clone: &HostPermit, facts: &[SocketFact]) -> Result<Value> {
     require(
         matches!(clone.check(), Err(Error::Invalid("NATIVE_CLOSED"))),
@@ -406,6 +435,7 @@ fn closed(node: &Node, clone: &HostPermit, facts: &[SocketFact]) -> Result<Value
 
 // This protected snapshot only constrains the fixture and labels observed expiry;
 // permit::load remains the sole authorization path (including strict schema validation).
+#[cfg(target_os = "linux")]
 fn permit_window(path: &Path, addresses: &[SocketAddr], public: [u8; 32]) -> Result<(u64, u64)> {
     let file = OpenOptions::new()
         .read(true)
@@ -460,6 +490,7 @@ fn permit_window(path: &Path, addresses: &[SocketAddr], public: [u8; 32]) -> Res
     ))
 }
 // Only allowlisted self metadata is serialized; never include the status body or environment.
+#[cfg(target_os = "linux")]
 fn status_field<'a>(
     text: Option<&'a str>,
     name: &str,
@@ -475,6 +506,7 @@ fn status_field<'a>(
     }
     Ok(value)
 }
+#[cfg(target_os = "linux")]
 fn status_metadata(text: Option<&str>) -> Value {
     let mut out = serde_json::Map::new();
     for name in [
@@ -519,6 +551,7 @@ fn status_metadata(text: Option<&str>) -> Value {
     }
     Value::Object(out)
 }
+#[cfg(target_os = "linux")]
 fn kernel_metadata() -> Value {
     // SAFETY: utsname consists of integer arrays and zero is valid initial storage.
     let mut name: libc::utsname = unsafe { zeroed() };
@@ -536,6 +569,7 @@ fn kernel_metadata() -> Value {
     };
     json!({"state":"known", "release":text(&name.release), "version":text(&name.version), "machine":text(&name.machine)})
 }
+#[cfg(target_os = "linux")]
 fn self_metadata() -> Value {
     let status = fs::read_to_string("/proc/self/status");
     let namespace = |path| match fs::read_link(path) {
@@ -547,10 +581,12 @@ fn self_metadata() -> Value {
         "net_namespace":namespace("/proc/self/ns/net"),
         "context":"Current self metadata only; it cannot establish retired PID 421722 capabilities or recover its unrecorded errno."})
 }
+#[cfg(target_os = "linux")]
 struct DeviceClearFailure {
     return_code: i32,
     errno: i32,
 }
+#[cfg(target_os = "linux")]
 impl DeviceClearFailure {
     fn capture(return_code: i32) -> Self {
         // SAFETY: Linux libc exposes a valid pointer to this thread's errno; copy before diagnostics.
@@ -579,6 +615,7 @@ impl DeviceClearFailure {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
     let network = network(&args[2])?;
     let (first, second) = read_keys(fd)?;
@@ -753,6 +790,7 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
     );
     Ok(())
 }
+#[cfg(target_os = "linux")]
 fn main() {
     // Avoid accidental secret-bearing panic diagnostics; never format SDK errors or arguments.
     std::panic::set_hook(Box::new(|_| eprintln!("PROBE_PANIC")));
@@ -784,7 +822,7 @@ fn main() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     #[test]
@@ -940,4 +978,10 @@ mod tests {
         raw.ss_family = libc::AF_UNIX as _;
         assert!(decode_address(&raw, size_of::<libc::sockaddr_in>()).is_err());
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("Native UDP probe requires Linux");
+    std::process::exit(2);
 }

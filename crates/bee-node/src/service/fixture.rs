@@ -1,5 +1,4 @@
 //! Explicit fresh local test identities. Authority secret stays in this process's RAM.
-use bee_local_config::identity;
 use bee_core::{
     Error, Result,
     identity::{Identity, network_id},
@@ -10,6 +9,7 @@ use bee_core::{
     },
     membership::{Ticket, TicketClaims},
 };
+use bee_local_config::identity;
 use serde_json::json;
 use std::{
     fs::{self, DirBuilder, OpenOptions},

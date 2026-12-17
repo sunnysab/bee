@@ -1,12 +1,12 @@
 //! 跨网只复用邻居的探测算法和线格式。认证、路径和确认记录归当前跨网会话所有。
 use super::{Endpoint, Error, FRAME_BUDGET, Node, NodeId, Result};
+#[cfg(target_os = "linux")]
+use crate::status::PeeringPmtuStatus;
 use crate::{
     PmtuKey,
     native_io::UdpPayload,
     neighbor_transports::{Dplpmtud, PeeringMtu, PmtuPurpose},
 };
-#[cfg(target_os = "linux")]
-use crate::status::PeeringPmtuStatus;
 use bee_core::session::NeighborSession;
 use bee_wire::pmtu::{Kind, Packet};
 use std::{collections::BTreeMap, net::SocketAddr};

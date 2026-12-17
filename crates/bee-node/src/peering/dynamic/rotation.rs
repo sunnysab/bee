@@ -1,11 +1,11 @@
 //! 只轮换同一代、相同权限的签名声明。观察记录仍须由运维显式解除拒绝。
-use bee_core::RpcFailure;
 use super::*;
+use crate::status::PeeringDeclarationStatus;
+use bee_core::RpcFailure;
 use bee_core::{
     management::{MAX_PEERING_OBSERVATIONS_BYTES, PeeringApprovalEntry, State},
     peering::{EXPORT_DECLARATION_MAX_BYTES, MEMBER_GRANT_MAX_TTL_SECS},
 };
-use crate::status::PeeringDeclarationStatus;
 use std::path::{Path, PathBuf};
 
 const WINDOW_SECS: u64 = MEMBER_GRANT_MAX_TTL_SECS + 60;

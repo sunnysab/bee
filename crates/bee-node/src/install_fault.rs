@@ -21,6 +21,7 @@ thread_local! {
     static ACTIVE: RefCell<Option<Hook>> = const { RefCell::new(None) };
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn with<T>(
     stage: Stage,
     callback: impl FnOnce(&mut Node, Option<PathId>) -> Result<()> + 'static,

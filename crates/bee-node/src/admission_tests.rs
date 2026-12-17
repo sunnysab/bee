@@ -1,6 +1,6 @@
-use bee_core::RpcFailure;
 use super::*;
 use crate::session_engine::HalfOpen;
+use bee_core::RpcFailure;
 use bee_core::label::Binding;
 use serde_json::json;
 use std::sync::{Arc, Mutex};

@@ -7,8 +7,8 @@
 //! checks its held mesh FD and current host authority. An answer is also
 //! bounded in time: only a genuinely new backend value refreshes it, and a poll that re-reads the
 //! same value never extends that window.
-use bee_core::RpcFailure;
 use crate::Node;
+use bee_core::RpcFailure;
 use bee_core::{Error, Result};
 use portmapper::{
     Client, Config, GatewayBinding, GatewayRoute, MappingFailureCounts, MappingProtocol,

@@ -1,5 +1,5 @@
-use bee_core::RpcFailure;
 use super::*;
+use bee_core::RpcFailure;
 use bee_local_config::{ipam_store, management_store as store};
 #[cfg(feature = "connectivity-mapping")]
 mod connectivity;
@@ -10,8 +10,8 @@ use bee_core::management::{
     Action, AddMember, CapacityKind, Commit, Effect, MAX_MEMBERS, OpId, OperationClaims, PERMANENT,
     PutAclRule, RemoveAclRule, Termination, node_resource,
 };
-use std::time::Duration;
 use std::path::PathBuf;
+use std::time::Duration;
 
 // Keep the existing name in the partition/connectivity submodules.
 use pump_until as drive;

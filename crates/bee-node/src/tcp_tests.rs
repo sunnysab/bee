@@ -1,10 +1,10 @@
 //! TCP attach seams: explicit protocol/monotonic clocks, edge-only cleanup and late ABORT bounds.
-use bee_core::RpcFailure;
 use crate::{
     Node,
     experiment::{WALL, ipv4, path, pump, session, setup_hop},
     stream,
 };
+use bee_core::RpcFailure;
 use bee_core::{
     Error, NodeId, PathId, Result,
     control::{Envelope, Payload, UDP_MAX},

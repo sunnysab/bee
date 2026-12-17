@@ -1,7 +1,7 @@
-use bee_core::RpcFailure;
 use super::*;
 use crate::autonomy::tests::Lab;
 use crate::telemetry::Counter;
+use bee_core::RpcFailure;
 const WALL: u64 = 1000;
 fn packet() -> Vec<u8> {
     Lab::ipv4(0, 1, &[0; 4])

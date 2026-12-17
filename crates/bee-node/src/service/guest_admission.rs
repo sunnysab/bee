@@ -1,6 +1,6 @@
 //! Dedicated Guest initial admission; no ordinary Trust, membership or Gossip projection.
-use bee_core::RpcFailure;
 use super::*;
+use bee_core::RpcFailure;
 use bee_core::control::SessionMode;
 use bee_core::service::{
     channel::{GuestVerifier, VerifiedGuestContext},

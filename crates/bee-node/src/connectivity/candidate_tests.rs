@@ -1,10 +1,10 @@
 //! The discovered entry must buy an attempt, never an authorization: real loopback Nodes, and the
 //! only address used is the one the responder actually bound.
-use bee_core::RpcFailure;
 use crate::{
     Node,
     experiment::{WALL, ipv4, path, pump, session},
 };
+use bee_core::RpcFailure;
 use bee_core::{
     Error, Result,
     identity::{Identity, Trust, network_id},

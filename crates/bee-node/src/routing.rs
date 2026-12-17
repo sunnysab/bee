@@ -4,8 +4,8 @@ use bee_core::{
     Error, NodeId, Result,
     control::Payload,
     routing::{
-        CidrPrefix, Config, ForwardingDecision, Observation, PeerHealth, Routes,
-        RoutingNextHop, RoutingPlan,
+        CidrPrefix, Config, ForwardingDecision, Observation, PeerHealth, Routes, RoutingNextHop,
+        RoutingPlan,
     },
 };
 use bee_platform::floors::FloorStore;
@@ -225,12 +225,7 @@ impl Node {
         if outgoing {
             if !local(source) {
                 // Gateway: the underlay replied, and the answer goes back to the member that asked.
-                return routing.authorizes_gateway_return(
-                    source,
-                    destination,
-                    &local,
-                    &peer_owns,
-                );
+                return routing.authorizes_gateway_return(source, destination, &local, &peer_owns);
             }
             if local(destination) {
                 return false;
@@ -242,12 +237,7 @@ impl Node {
         } else {
             if !local(destination) {
                 // Gateway: a member asked for something inside a prefix this node publishes.
-                return routing.authorizes_gateway_transit(
-                    source,
-                    destination,
-                    &local,
-                    &peer_owns,
-                );
+                return routing.authorizes_gateway_transit(source, destination, &local, &peer_owns);
             }
             if local(source) {
                 return false;

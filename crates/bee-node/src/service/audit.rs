@@ -19,10 +19,10 @@
 //! 进程内另外保留最近 4096 条已持久记录，按序号升序供 `audit.list` 的只读摘要窗口使用：
 //! 启动校验时解析出的记录直接播种，追加在写入并同步成功后才进入。该窗口不读磁盘、
 //! 不轮转、不保存快照，也不参与日志校验。
-use bee_core::{Error, Result};
 pub(super) use crate::management_rpc::{
     AuditMethod as Method, AuditOutcome as Outcome, AuditReason as Reason,
 };
+use bee_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -84,7 +84,6 @@ pub(super) struct Event {
     pub wall: u64,
     pub terminal: Option<Terminal>,
 }
-
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

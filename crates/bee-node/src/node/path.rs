@@ -1,8 +1,8 @@
-use bee_core::RpcFailure;
 use super::{Endpoint, Node, Pending, ReadyTransport};
 #[cfg(target_os = "linux")]
 use crate::status::MtuStatus;
 use crate::*;
+use bee_core::RpcFailure;
 
 /// Direction is always local egress: a measured UDP route says nothing about inbound DATA.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

@@ -1,8 +1,8 @@
 //! Demand-driven Planner → existing Noise/Installer → READY Manager integration.
-use bee_core::RpcFailure;
 use crate::{Node, ReadyTransport};
 #[cfg(target_os = "linux")]
 use bee_core::PeerContextId;
+use bee_core::RpcFailure;
 use bee_core::path_policy::{
     CompiledPathPolicy, Effective, Origin, PathFamily, PolicyAuthority, RoutePolicy,
 };
@@ -189,6 +189,7 @@ impl State {
     pub(crate) fn new(network: [u8; 6]) -> Result<Self> {
         Ok(Self::from_manager(Manager::new(network)?))
     }
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn new_native(network: NetworkId, permit: NativePermit) -> Result<Self> {
         Ok(Self::from_manager(Manager::new_native(network, permit)?))
     }
@@ -295,6 +296,7 @@ impl Node {
         })
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn preflight_path_policy(
         &mut self,
         policy: &CompiledPathPolicy,
@@ -634,6 +636,7 @@ impl Node {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn policy_status(&self) -> (u64, &'static str, &BTreeSet<NodeId>, u64, bool) {
         let policy = &self.path_runtime;
         let state = if !policy.blocked.is_empty() {
@@ -666,6 +669,7 @@ impl Node {
             })
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn path_policy_status(
         &self,
         view: &ReadyTransport,
@@ -1237,6 +1241,7 @@ impl Node {
         Ok(selected)
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn note_budget_pressure(
         &mut self,
         peer: NodeId,

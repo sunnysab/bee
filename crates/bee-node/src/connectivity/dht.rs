@@ -5,8 +5,8 @@
 //! does not admit, so a poisoned node table cannot turn this node into a prober of loopback or
 //! private UDP services. Keys are handed in by the caller and are never logged; no peer, path or
 //! scheduling state is kept here.
-use bee_core::RpcFailure;
 use crate::native::dht::IoStatus;
+use bee_core::RpcFailure;
 pub(super) use bee_core::native::public_dht_target as public_target;
 use bee_core::{
     Error, Result,

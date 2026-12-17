@@ -187,6 +187,7 @@ impl NativeTcpFrames {
     pub fn permit(&self) -> &HostPermit {
         &self.io.permit
     }
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn check_live(&mut self) -> io::Result<()> {
         self.io.check()
     }
@@ -361,6 +362,7 @@ impl NativeTcpListener {
     fn check(&self) -> io::Result<()> {
         self.check_snapshot().map(|_| ())
     }
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let checked = poll_verification(
             cx,

@@ -162,10 +162,8 @@ fn fixture() -> (Temp, Identity) {
     let root = Identity::generate().unwrap();
     fs::write(dir.join("root.pub"), root.public()).unwrap();
     let now = wall();
-    let identities =
-        ["a", "b"].map(|role| {
-            bee_local_config::identity::create(&dir.join(format!("{role}.id"))).unwrap()
-        });
+    let identities = ["a", "b"]
+        .map(|role| bee_local_config::identity::create(&dir.join(format!("{role}.id"))).unwrap());
     for (role, identity) in ["a", "b"].into_iter().zip(&identities) {
         let t = Ticket::sign(
             TicketClaims {
@@ -460,8 +458,7 @@ fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_route
     let dir = &temp.0;
     let now = wall();
     for role in ["r1", "r2"] {
-        let identity =
-            bee_local_config::identity::create(&dir.join(format!("{role}.id"))).unwrap();
+        let identity = bee_local_config::identity::create(&dir.join(format!("{role}.id"))).unwrap();
         let grant = Ticket::sign(
             TicketClaims {
                 network: [7; 6],

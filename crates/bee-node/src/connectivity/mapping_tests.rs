@@ -5,13 +5,13 @@
 //! same `ManagementView` production code builds, from a root-signed state, and never widen a gate.
 //! The expiry tests drive their own watch channel, so a backend answer and its timing are injected
 //! instead of awaited, and no test sleeps.
-use bee_core::RpcFailure;
 use super::*;
 use crate::{
     ManagementView, Node,
     experiment::{WALL, ipv4, path, pump, session, setup_hop},
     telemetry::{Counter, Gauge, MappingFailure},
 };
+use bee_core::RpcFailure;
 use bee_core::{
     identity::{Identity, Trust, network_id},
     management::{

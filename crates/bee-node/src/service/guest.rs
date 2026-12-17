@@ -7,7 +7,6 @@ pub(super) mod host;
 mod ipam_tests;
 mod mapping;
 pub(super) mod member;
-mod network;
 pub(super) mod runtime;
 use super::*;
 use bee_core::service::grant::{Capability, Grant, Revocation};

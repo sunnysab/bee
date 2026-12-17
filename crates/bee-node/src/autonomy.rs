@@ -29,6 +29,7 @@ const QUEUE: usize = 64;
 const MAX_GOSSIP_PEERS: usize = 64;
 const NODE_GOSSIP_HISTORY: usize = 8;
 const REFRESH: u64 = 10_000;
+#[cfg(target_os = "linux")]
 const CROSS_LINK_RETRY: u64 = 1_000;
 const MAX_LOCAL_LINKS: usize = 16;
 
@@ -76,12 +77,16 @@ struct Flood {
 }
 #[derive(Clone)]
 pub(crate) struct NodeGossipEvent {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub message_id: Option<[u8; 16]>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub origin: NodeId,
     pub neighbor: NodeId,
     pub sequence: u64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub at_ms: u64,
     pub stage: &'static str,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub error: Option<&'static str>,
 }
 
@@ -166,6 +171,7 @@ impl State {
         self.next_publish = 0;
     }
     /// 本进程的公开启动标识，用于区分一次重启前后的路由广告。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn boot_id(&self) -> [u8; 16] {
         self.boot
     }
@@ -193,6 +199,7 @@ impl State {
     pub(crate) fn new(network: [u8; 6]) -> Result<Self> {
         Self::from_parts(Topology::new(network)?, Directory::new())
     }
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn new_native(network: NetworkId, permit: NativePermit) -> Result<Self> {
         permit.check()?;
         if permit.network_id() != network {
@@ -565,6 +572,7 @@ impl Node {
     /// A ticket or retained-address change for an already-pinned peer, a Neighbor-table capacity
     /// conflict, or an endpoint already owned by another Neighbor requires a restart, and the
     /// caller must not persist the candidate first.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn validate_bootstrap_reload(
         &self,
         pins: &[(Ticket, Vec<SocketAddr>)],
@@ -671,6 +679,7 @@ impl Node {
     /// alternative to a one-address pin. Without that evidence, only a declaration fully covered
     /// by the retained seeds is provable; a longer declaration would guess about addresses that
     /// were never saved, so it is refused.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn bootstrap_pin_unchanged(
         &self,
         state: &crate::enrollment::Enrollment,
@@ -713,6 +722,7 @@ impl Node {
     /// A failure while installing leaves every old pin untouched. Successful additions are not
     /// rolled back, and the durable member admission they performed is never reverted; the
     /// caller reports the activation failure instead of claiming an unchanged runtime.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn replace_bootstraps(
         &mut self,
         pins: Vec<(Ticket, Vec<SocketAddr>)>,
@@ -867,10 +877,12 @@ impl Node {
         );
         Ok(())
     }
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn node_gossip_events(&self) -> impl Iterator<Item = &NodeGossipEvent> {
         self.enrollment.iter().flat_map(|e| &e.autonomy.node_gossip)
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn local_node_gossip_events(
         &self,
         sequence: Option<u64>,
@@ -881,6 +893,7 @@ impl Node {
             .filter(move |event| Some(event.sequence) == sequence)
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn local_node_gossip_pending(&self) -> impl Iterator<Item = &NodeId> {
         let own = Key::Node(self.id());
         self.enrollment
@@ -901,7 +914,7 @@ impl Node {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn receive_autonomy(
         &mut self,
         ingress: NodeId,

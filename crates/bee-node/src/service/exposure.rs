@@ -1,6 +1,6 @@
 //! Bounded signed Exposure metadata and local authorization, never an automatic listener.
-use bee_core::RpcFailure;
 use super::*;
+use bee_core::RpcFailure;
 use bee_core::service::exposure::Lease;
 use bee_local_config::service_store as store;
 use std::collections::BTreeMap;

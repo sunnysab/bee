@@ -1,9 +1,9 @@
-use bee_core::RpcFailure;
 use crate::native_io::UdpPayload;
-use crate::status::{PeeringControlStatus, PeeringTrafficStatus};
 #[cfg(target_os = "linux")]
 use crate::status::{GatewayDnsStatus, PeeringHandshakeState, PeeringRole};
+use crate::status::{PeeringControlStatus, PeeringTrafficStatus};
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
+use bee_core::RpcFailure;
 use bee_core::{
     EpochId, Error, NodeId, PathId, PeerContextId, Result, SessionScope,
     control::{Payload, SessionMode},
@@ -179,6 +179,7 @@ pub(crate) struct PeeringTraffic {
 }
 
 impl PeeringTraffic {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn status(&self) -> PeeringTrafficStatus {
         PeeringTrafficStatus {
             tx_frames: self.tx_frames,
@@ -239,6 +240,7 @@ pub(crate) struct StaticControl {
 }
 
 impl StaticControl {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn status(&self) -> PeeringControlStatus {
         PeeringControlStatus {
             sessions_established: self.sessions_established,
@@ -2643,8 +2645,8 @@ mod tests {
                 let new = &a.transports.sockets[socket];
                 assert_ne!(old.local_addr().unwrap(), new.local_addr().unwrap());
                 assert_eq!(
-                    crate::native::udp_receive(&old).unwrap().buffer_bytes,
-                    crate::native::udp_receive(new).unwrap().buffer_bytes
+                    bee_platform::udp::udp_receive(&old).unwrap().buffer_bytes,
+                    bee_platform::udp::udp_receive(new).unwrap().buffer_bytes
                 );
             }
         }

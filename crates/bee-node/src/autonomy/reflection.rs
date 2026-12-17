@@ -3,7 +3,9 @@ use crate::{Endpoint, Node};
 use bee_core::NodeId;
 use std::net::SocketAddr;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const MAX_OBSERVATIONS: usize = 8;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const OBSERVATION_TTL_MS: u64 = 30_000;
 
 /// The address an explicitly configured bootstrap reported after a matching UDP PROBE.
@@ -76,6 +78,7 @@ impl Node {
     /// A bootstrap peer is untrusted for this fact: a hostile member can report any address, and
     /// the observation is stored, published as an endpoint hint and used to suppress DHT and punch
     /// families. See [`reflected_observation_refused`] for the rule itself.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn external_observation_refused(&self, ip: std::net::IpAddr) -> bool {
         // A permit that declares the address keeps its own answer: `check_endpoint` above already
         // decided whether the declaration admits this tuple.
@@ -92,6 +95,7 @@ impl Node {
     }
 
     // Called only after signature, origin, exact tuple and pending challenge validation.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn observe_bootstrap_address(
         &mut self,
         bootstrap: NodeId,
@@ -170,6 +174,7 @@ impl Node {
 /// where a reflected loopback tuple is the honest answer. Any other host keeps only a public,
 /// routable WAN observation, so a member cannot turn it into an advertised loopback/LAN/CGNAT
 /// endpoint hint that then suppresses DHT and punch families.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn reflected_observation_refused(ip: std::net::IpAddr, local: &[SocketAddr]) -> bool {
     let local_lab = !local.is_empty()
         && local.iter().all(|address| {

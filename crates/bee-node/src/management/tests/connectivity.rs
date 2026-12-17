@@ -6,13 +6,13 @@
 //! state and a suspended publication can only be asserted through the slot refusing a second
 //! enable, never through a mapping answer. The DHT case explicitly injects one answer through the
 //! existing mapping fixture and makes no real-gateway claim.
-use bee_core::RpcFailure;
 use super::*;
 #[cfg(feature = "connectivity-dht")]
 use crate::{
     connectivity::{DiscoverySecret, dht::DhtBackend, discovery::Config as DiscoveryConfig},
     telemetry::{Counter, LookupSize},
 };
+use bee_core::RpcFailure;
 use bee_core::management::{DhtMode, SetConnectivityPolicy};
 #[cfg(feature = "connectivity-mapping")]
 use portmapper::GatewayBinding;

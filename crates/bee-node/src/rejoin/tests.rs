@@ -1,13 +1,13 @@
-use bee_core::RpcFailure;
-use bee_provision::rejoin::*;
 use crate::{Limits, Node, enrollment};
-use bee_local_config::management_store as management;
+use bee_core::RpcFailure;
 use bee_core::{
     Error, NodeId, Result,
     identity::{Identity, node_id},
-    management::{Action, AddMember, Op, OperationClaims, OpId, State},
+    management::{Action, AddMember, Op, OpId, OperationClaims, State},
     membership::{Ticket, TicketClaims},
 };
+use bee_local_config::management_store as management;
+use bee_provision::rejoin::*;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},

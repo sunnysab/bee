@@ -1781,14 +1781,13 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     // The same journal continues instead of restarting: its next reservation can never be 1 again.
     let journal_next = {
         let management = peer_management(&scratch, "b-sequence")?;
-        let mut journal =
-            bee_local_config::journal::Journal::open_member(
-                &sequence_b,
-                network,
-                b_id,
-                false,
-                &management,
-            )?;
+        let mut journal = bee_local_config::journal::Journal::open_member(
+            &sequence_b,
+            network,
+            b_id,
+            false,
+            &management,
+        )?;
         let reserved = journal.reserve(1)?;
         assert!(
             reserved.start > 1,

@@ -1,6 +1,6 @@
 //! Private member deadline snapshots; no socket or actor authority.
-use bee_core::RpcFailure;
 use crate::Node;
+use bee_core::RpcFailure;
 use bee_core::{Error, Result};
 use std::time::{Duration, Instant};
 

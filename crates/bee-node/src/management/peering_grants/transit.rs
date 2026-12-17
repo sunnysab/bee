@@ -1,9 +1,9 @@
 //! 本网治理根按单独批准的过境范围签发。首次由本地管理面签发，续签限已认证的持有人。
 //! 代发成员可由路径选择结果指定，成员地址签发密钥没有过境签发权。
 
-use bee_core::RpcFailure;
 use super::{Message, Plane};
 use crate::Node;
+use bee_core::RpcFailure;
 use bee_core::{
     Error, NodeId, Result, identity,
     ipam::issuer::RevocationTarget,

@@ -88,6 +88,7 @@ pub(super) fn destination(view: &ManagementView, address: IpAddr, now: u64) -> R
 }
 
 /// 解析并校验 TUN 出站包，确保目标、源地址及成员 ACL 使用同一份治理视图。
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(super) fn packet_destination(
     gate: &crate::access_gate::AccessGate,
     local: NodeId,

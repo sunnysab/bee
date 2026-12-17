@@ -570,6 +570,7 @@ impl Sync {
     }
 
     /// `(pending records, snapshot staging bytes)`; both are part of the reserved RAM budget.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn resources(&self) -> (usize, usize) {
         let staged = self.transfer.as_ref().map_or(0, |transfer| {
             transfer.chunks.iter().flatten().map(Vec::len).sum()
@@ -577,7 +578,7 @@ impl Sync {
         (self.waiting.len(), staged)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn hello(&mut self, state: &State) -> Result<Vec<u8>> {
         self.message(Message::Hello {
             base: state.base(),

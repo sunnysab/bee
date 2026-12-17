@@ -1,7 +1,6 @@
 //! Bounded admission of published addresses plus runtime fixtures that prove the worker — not the
 //! test thread — performs the lookup. Every value here is a public dummy; the only secret is a
 //! throwaway record inside a caller-owned private directory.
-use bee_core::RpcFailure;
 use super::{
     DiscoverySecret,
     dht::DhtBackend,
@@ -15,6 +14,7 @@ use crate::{
     Node, REBIND_MAX_ENDPOINTS,
     experiment::{WALL, ipv4, path, pump, session},
 };
+use bee_core::RpcFailure;
 use bee_core::{
     Error, NetworkId, Result,
     identity::{Identity, Trust, network_id},

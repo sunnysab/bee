@@ -1,8 +1,8 @@
 //! Same-socket STUN Binding observation. A mapped address is a local fact: it is never
 //! membership, reachability, PATH_READY or a destination, so nothing here touches Neighbors,
 //! sessions, Labels, Counters or Core Candidates.
-use bee_core::RpcFailure;
 use super::{Bucket, Node};
+use bee_core::RpcFailure;
 use bee_core::{Error, Result, random, transport::is_unicast_target};
 use bee_wire::{FrameKind, classify_with_stun, stun as wire_stun};
 #[cfg(target_os = "linux")]

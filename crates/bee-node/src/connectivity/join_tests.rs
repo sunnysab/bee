@@ -6,12 +6,12 @@
 //! inside `Node::poll`. The DHT only ever supplies an address: `Trust` keeps every identity
 //! decision, and no address observation writes `configured`, creates a member or grants a Hop key,
 //! Session, Path or business permission. All fixture values are public dummies.
-use bee_core::RpcFailure;
 use super::{
     DiscoverySecret,
     dht::DhtBackend,
     discovery_tests::{pair, testnet},
 };
+use bee_core::RpcFailure;
 #[cfg(all(test, feature = "connectivity-mapping"))]
 #[path = "automatic_join_tests.rs"]
 mod automatic_join_tests;

@@ -255,7 +255,9 @@ fn a_public_bootstrap_opens_without_a_permit_and_keeps_its_shape_rule() {
     ] {
         assert!(matches!(
             DhtBackend::open(Ipv4Addr::LOCALHOST, &[denied]),
-            Err(bee_core::Error::Rpc(bee_core::RpcFailure::DhtBootstrapNotPermitted))
+            Err(bee_core::Error::Rpc(
+                bee_core::RpcFailure::DhtBootstrapNotPermitted
+            ))
         ));
     }
 }

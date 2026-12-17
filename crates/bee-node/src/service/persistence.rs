@@ -6,9 +6,9 @@
 //! is created here: the request side is a `std` sync channel, the reply side a bounded
 //! Tokio channel the worker fills with `blocking_send`.
 use bee_core::RpcFailure;
-use bee_local_config::service_store::{Row, Store};
-use bee_local_config::journal::Journal;
 use bee_core::{Error, Result};
+use bee_local_config::journal::Journal;
+use bee_local_config::service_store::{Row, Store};
 use std::{
     io,
     ops::Range,
@@ -76,7 +76,7 @@ pub(super) struct Persistence {
     poisoned: bool,
     busy: bool,
     requests: Option<SyncSender<Request>>,
-    completions: crate::runtime::WorkerReplies<Reply>,
+    completions: bee_platform::worker::WorkerReplies<Reply>,
     worker: Option<JoinHandle<()>>,
     #[cfg(test)]
     gate: Arc<Gate>,
@@ -94,7 +94,7 @@ impl Persistence {
         #[cfg(test)]
         let worker_gate = gate.clone();
         let (requests, receiver) = mpsc::sync_channel::<Request>(CAPACITY);
-        let (finished, completions) = crate::runtime::WorkerReplies::channel();
+        let (finished, completions) = bee_platform::worker::WorkerReplies::channel();
         let worker = thread::Builder::new()
             .name("mesh-service-store".into())
             .spawn(move || {

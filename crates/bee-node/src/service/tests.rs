@@ -1,7 +1,7 @@
 //! Opt-in Node integration checks. These are real loopback CONTROL/Noise, not physical evidence.
-use bee_core::RpcFailure;
 use super::*;
 use crate::autonomy::tests::Lab;
+use bee_core::RpcFailure;
 use bee_core::service::policy::Effect;
 const WALL: u64 = 1000;
 fn key() -> Key {
@@ -274,7 +274,10 @@ fn expiry_lookahead_keeps_steady_ticks_cheap_without_delaying_durable_expiry() {
         .unwrap()
         .store
         .release_for_test();
-    assert!(matches!(result, Err(Error::Rpc(RpcFailure::ServiceCommitBusy))));
+    assert!(matches!(
+        result,
+        Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
+    ));
     crate::runtime::handle()
         .block_on(node.flush_service())
         .unwrap();

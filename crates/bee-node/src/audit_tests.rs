@@ -1,6 +1,6 @@
-use bee_core::RpcFailure;
 use super::*;
 use crate::experiment::{WALL, pump, session, setup_hop};
+use bee_core::RpcFailure;
 
 #[test]
 fn unconfirmed_session_epoch_cannot_prepare_a_receive_label() {

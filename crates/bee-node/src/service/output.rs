@@ -76,6 +76,7 @@ thread_local! {
 
 /// 场景报告占用 stdout；仅在当前线程的场景执行期间将观测事件交给 stderr。
 #[cfg(feature = "test-harness")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn with_scenario_stderr<T>(run: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {

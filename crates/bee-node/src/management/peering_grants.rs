@@ -1,7 +1,7 @@
 //! 本网签发与申请共用已认证的管理直邻。签发占用与治理、IPAM 候选提交由 Plane 串行处理。
-use bee_core::RpcFailure;
 use super::{Message, Plane, sync::PeeringGrantRequest};
 use crate::Node;
+use bee_core::RpcFailure;
 use bee_core::{
     Error, NetworkId, NodeId, PeerContextId, Result,
     identity::Identity,

@@ -588,12 +588,11 @@ mod tests {
             let mtu4 = member_tun_mtu(&interfaces, &binds4, &names, TUN).unwrap();
             let mtu6 = member_tun_mtu(&interfaces, &binds6, &names, TUN).unwrap();
             assert!(mtu6 < mtu4);
-            let file =
-                bee_platform::tun::create_exclusive_with_mtu(
-                    TUN,
-                    false,
-                    mtu4.max(bee_platform::tun::MTU),
-                )?;
+            let file = bee_platform::tun::create_exclusive_with_mtu(
+                TUN,
+                false,
+                mtu4.max(bee_platform::tun::MTU),
+            )?;
             let name = CString::new(TUN).unwrap();
             // SAFETY: CString 包含有效且以 NUL 结尾的固定接口名。
             let index = unsafe { libc::if_nametoindex(name.as_ptr()) };

@@ -1,7 +1,7 @@
-#[cfg(target_os = "linux")]
-use bee_core::RpcFailure;
 use super::Node;
 use crate::*;
+#[cfg(target_os = "linux")]
+use bee_core::RpcFailure;
 
 impl Node {
     pub(crate) const UDP_RECEIVE_BATCH: usize = 128;
@@ -413,7 +413,7 @@ impl Node {
                     #[cfg(all(test, target_os = "windows"))]
                     let receive = crate::native_io::windows_tests::fail_once(
                         self.id(),
-                        crate::native_io::windows_tests::Fault::BeforeReceive,
+                        crate::native_io::windows_tests::Fault::Receive,
                     )
                     .and_then(|()| self.recv_udp_checked(socket_index, &mut buffers[0]));
                     #[cfg(not(all(test, target_os = "windows")))]
@@ -559,7 +559,7 @@ impl Node {
         #[cfg(all(test, target_os = "windows"))]
         crate::native_io::windows_tests::fail_once(
             self.id(),
-            crate::native_io::windows_tests::Fault::BeforePublications,
+            crate::native_io::windows_tests::Fault::Publications,
         )?;
         self.native_operation(|node| {
             #[cfg(any(target_os = "linux", windows))]

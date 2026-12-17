@@ -14,7 +14,7 @@ pub(crate) struct Neighbor {
     pub(crate) signatures: Bucket,
     pub(crate) probes: BTreeMap<Endpoint, metrics::ProbeMetrics>,
 }
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", windows))]
 impl Neighbor {
     pub(crate) fn live_endpoints(&self, now: u64) -> BTreeSet<SocketAddr> {
         self.validated
@@ -83,7 +83,10 @@ impl Node {
         #[cfg(target_os = "linux")]
         if (self.relay.is_some() || !self.kernel_endpoints.is_empty())
             && (self.transports.neighbors.contains_key(&id)
-                || !crate::dco::compatible_neighbor(self.transports.udp_local(0)?, &addresses))
+                || !bee_platform::dco::compatible_neighbor(
+                    self.transports.udp_local(0)?,
+                    &addresses,
+                ))
         {
             return Err(Error::Invalid("DCO_BAD_NEIGHBOR"));
         }

@@ -13,7 +13,6 @@
 #![cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]
 
 use crate::{Limits, Node, enrollment, permit::HostPermit};
-use bee_local_config::journal::Journal;
 use bee_core::{
     Error, Result,
     identity::{Identity, network_id, node_id},
@@ -23,6 +22,7 @@ use bee_core::{
         Protocol, Source, Spec,
     },
 };
+use bee_local_config::journal::Journal;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{

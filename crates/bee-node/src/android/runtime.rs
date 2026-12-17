@@ -2,15 +2,15 @@
 //!
 //! 配置的形状与校验在 [`super::config`]；这里只关心节点怎么活。
 
-use bee_core::RpcFailure;
 use super::{config, view};
 use crate::{Limits, Node};
-use bee_local_config::journal::Journal;
+use bee_core::RpcFailure;
 use bee_core::management::GovernanceError;
 use bee_core::{
     EpochId, Error, NetworkId, NodeId, PathId, Result, identity::Trust, membership::Members,
     policy::DirectPolicy,
 };
+use bee_local_config::journal::Journal;
 use bee_platform as platform;
 use std::{
     collections::{BTreeMap, BTreeSet},

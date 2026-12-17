@@ -1,8 +1,8 @@
-use bee_core::RpcFailure;
 use super::{Cached, Datagram, Endpoint, Node, Pending};
 #[cfg(target_os = "linux")]
 use crate::validated_native_direct;
 use crate::{MAX_OUTPUTS, RETRIES, SessionEngine, session_engine, tcp};
+use bee_core::RpcFailure;
 use bee_core::{
     Error, NodeId, Result,
     control::{Envelope, Payload, UDP_MAX},
@@ -93,7 +93,7 @@ impl Node {
         #[cfg(all(test, target_os = "windows"))]
         crate::native_io::windows_tests::fail_once(
             self.id(),
-            crate::native_io::windows_tests::Fault::BeforeDispatch,
+            crate::native_io::windows_tests::Fault::Dispatch,
         )?;
         #[cfg(target_os = "windows")]
         self.check_native_sockets()?;

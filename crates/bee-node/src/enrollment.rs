@@ -1,10 +1,8 @@
 //! Opt-in, Cookie-gated membership admission; endpoint discovery never installs a Label.
-use bee_core::RpcFailure;
 #[cfg(target_os = "linux")]
 use crate::permit::HostPermit;
 use crate::{Limits, Node};
-use bee_local_config::authorization;
-use bee_local_config::journal::Journal;
+use bee_core::RpcFailure;
 use bee_core::{
     Error, NodeId, Result,
     control::{ControlSender, Envelope, Payload},
@@ -13,6 +11,8 @@ use bee_core::{
     session::Mode,
 };
 use bee_core::{policy::DirectPolicy, policy::TransportPolicy};
+use bee_local_config::authorization;
+use bee_local_config::journal::Journal;
 use std::{
     net::SocketAddr,
     ops::Range,
@@ -609,10 +609,7 @@ mod tests {
         )
         .unwrap()
     }
-    fn management(
-        root: &Identity,
-        sequence: &Path,
-    ) -> bee_local_config::management_store::Config {
+    fn management(root: &Identity, sequence: &Path) -> bee_local_config::management_store::Config {
         bee_local_config::management_store::Config {
             state_file: sequence.with_extension("management"),
             governance_public: root.public(),

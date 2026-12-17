@@ -1,7 +1,7 @@
 //! 已认证的动态通道承载许可续期、持有人停用和独立的治理根撤销查询。
-use bee_core::RpcFailure;
 use super::{DynamicLink, Node};
 use crate::status::PeeringTransitStatus;
+use bee_core::RpcFailure;
 use bee_core::{
     Error, Result,
     peering::transit::{
@@ -34,7 +34,11 @@ impl DynamicLink {
             earliest_expires: expires,
             expired,
             withdrawn: self.transit_withdrawals.len(),
-            root_revoked: self.transit_withdrawals.values().filter(|w| w.from_root()).count(),
+            root_revoked: self
+                .transit_withdrawals
+                .values()
+                .filter(|w| w.from_root())
+                .count(),
             pending_ack: pending,
         })
     }

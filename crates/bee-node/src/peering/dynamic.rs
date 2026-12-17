@@ -1,10 +1,10 @@
-use bee_core::RpcFailure;
 use super::{
     KEEPALIVE_INTERVAL_MS, Keepalive, Peering, PeeringRoute, RETRY_MS, RemoteReady, peering_ready,
 };
 #[cfg(target_os = "linux")]
 use crate::status::{PeeringKeepaliveStatus, PeeringRole};
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
+use bee_core::RpcFailure;
 #[cfg(target_os = "linux")]
 use bee_core::topology::CrossLinkSession;
 use bee_core::{
@@ -183,7 +183,9 @@ pub struct DynamicPeeringEntry {
     pub last_active_ms: u64,
     keepalive: Keepalive,
     // 直连具备备用路由时缩短保活周期，但过境许可同步仍按原周期执行。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     has_backup: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     local_mtu_blocked: bool,
     remote_mtu_blocked: bool,
     next_probe: u64,
@@ -220,6 +222,7 @@ pub(crate) struct DynamicLink {
     pub(super) id: PeerLinkId,
     pub(super) trust: DynamicPeeringTrust,
     pub(crate) local_grant: MemberGrant,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) transit_grants: Vec<bee_core::peering::transit::VerifiedTransitGrant>,
     #[cfg(target_os = "linux")]
     pub(crate) transit_dirty: bool,
@@ -228,6 +231,7 @@ pub(crate) struct DynamicLink {
     #[cfg(target_os = "linux")]
     pub(crate) transit_withdrawals:
         std::collections::BTreeMap<usize, bee_core::peering::transit::TransitWithdrawal>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) local_declaration: Option<(Arc<ExportDeclaration>, [u8; 32])>,
     #[cfg(target_os = "linux")]
     pub(crate) renewal: Option<crate::management::peering_grants::GrantRenewal>,
@@ -307,6 +311,7 @@ impl DynamicLink {
         self.active.is_some() || self.retiring.is_some()
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn dial_dns(&self) -> bool {
         !self.dns_candidates.is_empty()
             && self
@@ -332,6 +337,7 @@ impl DynamicLink {
     }
 
     // 接收方的凭据也可能先到期。给对端一次出示新凭据的机会，避免短期会话重复发起。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn replace_at_ms(&self) -> Option<u64> {
         let active = self.active.as_ref()?;
         if self.id.local_role != Role::Member || self.route.is_none() {
@@ -992,6 +998,7 @@ impl Node {
         Ok(())
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn peering_dynamic_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         self.reap_dynamic_peering_sessions(wall, now);
         // 出站 DATA 和未完成的换钥都不能证明双向可达，旧通道继续独立探测。
@@ -1026,6 +1033,7 @@ impl Node {
         result
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn send_dynamic_keepalive(&mut self, key: [u8; 32], wall: u64, now: u64) -> Result<()> {
         let entry = self.peering.dynamic_active_mut(&key)?;
         let interval = entry.keepalive_interval();
@@ -1066,6 +1074,7 @@ impl Node {
         Ok(())
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn tick_dynamic_link(&mut self, key: [u8; 32], wall: u64, now: u64) -> Result<()> {
         let link = self
             .peering
@@ -1132,6 +1141,7 @@ impl Node {
     }
 
     /// 发往 Bee 对端的单向小数据报，无 STUN 服务器、响应或重传状态。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn send_dynamic_punch(&mut self, link: PeerLinkId, endpoint: Endpoint, now: u64) -> Result<()> {
         let frame = bee_wire::stun::binding_request(&bee_core::random()?);
         self.send_dynamic_peering(endpoint, link, &frame, now)
@@ -2594,6 +2604,7 @@ fn same_grant_scope(a: &MemberGrant, b: &MemberGrant, rotated: bool) -> bool {
 }
 
 impl DynamicPeeringEntry {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn keepalive_interval(&self) -> u64 {
         if self.has_backup {
             FAILOVER_INTERVAL_MS
@@ -3693,10 +3704,7 @@ mod tests {
         deliver(gateway, 11);
         deliver(&mut c, 11);
         assert!(only_link(&c).transit_pending.is_empty());
-        assert_eq!(
-            only_link(&c).transit_status(WALL).unwrap().pending_ack,
-            0
-        );
+        assert_eq!(only_link(&c).transit_status(WALL).unwrap().pending_ack, 0);
         assert!(c.receive_peering_ip(WALL, 11).is_none());
         let label = gateway
             .peering
@@ -4645,8 +4653,7 @@ mod tests {
     impl TcpSide {
         fn new(node: Node) -> Self {
             let (device, tun) = bee_platform::tun::Tun::test_pair().unwrap();
-            let routes =
-                bee_platform::routes::Routes::new(std::process::id(), 1, "test").unwrap();
+            let routes = bee_platform::routes::Routes::new(std::process::id(), 1, "test").unwrap();
             Self {
                 node,
                 bridge: crate::service::bridge::Bridge::host(device, routes),
@@ -6389,7 +6396,10 @@ mod tests {
             let status = a.peering_mtu_status(context, now).unwrap();
             assert_eq!(status.base.socket, 0);
             assert_eq!(status.frame_budget, Some(bee_wire::DATA_FRAME_MIN));
-            assert_eq!(status.base.probe_size_bytes, Some(u16::try_from(size).unwrap()));
+            assert_eq!(
+                status.base.probe_size_bytes,
+                Some(u16::try_from(size).unwrap())
+            );
             assert_eq!(status.base.probe_count, 0);
             assert_eq!(status.base.last_event, "sent");
             let mut request = [0; bee_wire::DATA_FRAME_MAX];
