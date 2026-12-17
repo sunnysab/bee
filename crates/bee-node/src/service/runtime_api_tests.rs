@@ -843,8 +843,9 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
             .await,
             "REQUEST_TOO_LARGE",
         );
-        let request_subject =
-            bee_provision::rejoin::Request::decode(&request).unwrap().new_public;
+        let request_subject = bee_provision::rejoin::Request::decode(&request)
+            .unwrap()
+            .new_public;
         let state_file = lab.dir.join("issuer.state");
         {
             let mut store = bee_local_config::management_store::Store::open(

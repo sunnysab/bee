@@ -1,26 +1,40 @@
 //! 常驻成员运行时，在部署方指定的 namespace 中运行。
 use bee_core::RpcFailure;
 mod gateway;
+mod lifecycle;
 mod network;
+mod running;
 mod transit;
+pub(crate) use self::lifecycle::startup_stage;
+use self::lifecycle::{
+    Signals, abandon_first_start, emit_startup, first_start, open_initialized_service,
+    require_service_state, stop_signal, trace as trace_startup,
+};
+pub(super) use self::running::Running;
+#[cfg(test)]
+use self::running::exposure_proxy;
+use self::running::{
+    ManagedExposure, ManagedProxy, RetiringProxies, maintain_exposures, maintain_proxies,
+    pause_proxies, retire_exposure,
+};
 use super::{bridge::Bridge, member_config, *};
 #[cfg(test)]
 use crate::Limits;
+use crate::management_rpc::{NodeStopState, NodeStopped};
 use crate::status::{
-    PeerGatewayCandidate, PeerStatus, PeeringHandshakeState, PeeringMapping, PeeringStatus,
-    PeeringTargetRoute,
+    PeerGatewayCandidate, PeeringHandshakeState, PeeringMapping, PeeringStatus, PeeringTargetRoute,
+    capability_status, diagnostics, mesh_status, path_metrics, peer_status, scheduler_status,
 };
-use crate::management_rpc::{
-    ExposureStatus, NodeStopState, NodeStopped, ProxyBackendStatus, ProxyStatus,
-};
+#[cfg(test)]
+use crate::status::{PeerStatus, bound_device};
 use bee_core::NodeId;
 use gateway::GatewayResolver;
 use serde_json::{Value, json};
+#[cfg(test)]
+use std::net::TcpListener;
 use std::{
-    fs::{self, OpenOptions},
-    io::{BufRead, Read, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    io::{BufRead, Read},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -66,69 +80,10 @@ pub(super) fn emit(value: Value) -> Result<()> {
     super::output::emit(value)
 }
 
-tokio::task_local! {
-    static TRACE_STARTUP: bool;
-}
-
-pub(crate) fn startup_stage(stage: &'static str) {
-    if TRACE_STARTUP.try_with(|enabled| *enabled).unwrap_or(false)
-        && let Ok(at) = SystemTime::now().duration_since(UNIX_EPOCH)
-    {
-        // 在调用点取样，便于与同一主机的内核路由、ICMP 时间戳对照。
-        super::output::emit_best_effort(
-            json!({"event":"member_startup","stage":stage,"unix_us":at.as_micros()}),
-        );
-    }
-}
-fn notify_systemd_ready() -> Result<()> {
-    use std::os::{
-        linux::net::SocketAddrExt,
-        unix::{
-            ffi::OsStrExt,
-            net::{SocketAddr, UnixDatagram},
-        },
-    };
-
-    let Some(address) = std::env::var_os("NOTIFY_SOCKET") else {
-        return Ok(());
-    };
-    let socket_address = match address.as_bytes().split_first() {
-        Some((&b'@', name)) if !name.is_empty() => SocketAddr::from_abstract_name(name)?,
-        Some((&b'/', _)) => SocketAddr::from_pathname(Path::new(&address))?,
-        _ => return Err(Error::Invalid("BAD_NOTIFY_SOCKET")),
-    };
-    let socket = UnixDatagram::unbound()?;
-    socket.set_nonblocking(true)?;
-    socket.send_to_addr(b"READY=1", &socket_address)?;
-    Ok(())
-}
-
 fn reply_to(reply: tokio::sync::oneshot::Sender<Value>, result: Result<Value>) {
     let value =
         result.unwrap_or_else(|error| json!({"event":"command_error","reason":error.to_string()}));
     let _ = reply.send(value);
-}
-
-struct Signals {
-    interrupt: tokio::signal::unix::Signal,
-    terminate: tokio::signal::unix::Signal,
-}
-
-impl Signals {
-    fn new() -> std::io::Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        Ok(Self {
-            interrupt: signal(SignalKind::interrupt())?,
-            terminate: signal(SignalKind::terminate())?,
-        })
-    }
-}
-
-async fn stop_signal(signals: &mut Signals) {
-    tokio::select! {
-        _ = signals.interrupt.recv() => {},
-        _ = signals.terminate.recv() => {},
-    }
 }
 
 fn body(v: &Value) -> Result<Vec<u8>> {
@@ -193,344 +148,6 @@ pub(super) async fn wait(
     }
 }
 
-/// Closing a proxy may await an owned namespace connect; maintenance must keep running.
-#[derive(Default)]
-struct RetiringProxies {
-    tasks: Vec<tokio::task::JoinHandle<std::io::Result<()>>>,
-}
-impl RetiringProxies {
-    fn full(&self) -> bool {
-        self.tasks.len() >= 32
-    }
-    fn retire(&mut self, proxy: super::tcp::Proxy) {
-        proxy.cancel();
-        self.tasks
-            .push(tokio::spawn(async move { proxy.close_async().await }));
-    }
-    async fn reap(&mut self, all: bool) -> Result<()> {
-        let mut result = Ok(());
-        let tasks = std::mem::take(&mut self.tasks);
-        for task in tasks {
-            if all || task.is_finished() {
-                match task.await {
-                    Ok(closed) => result = result.and(closed.map_err(Error::from)),
-                    Err(_) => result = Err(Error::Invalid("PROXY_CLEANUP_FAILED")),
-                }
-            } else {
-                self.tasks.push(task);
-            }
-        }
-        result
-    }
-}
-
-struct ManagedProxy {
-    family6: bool,
-    proxy: super::tcp::Proxy,
-    plan: super::proxy::Plan,
-}
-impl ManagedProxy {
-    fn apply(&mut self, plan: super::proxy::Plan, deadline: Instant) {
-        // 服务定义换虚拟端口后，plan 的监听地址也会变。运行表里的监听仍然绑在旧地址上，
-        // 不能把新地址当成已挂载且不存在的走私；旧真实监听留到管理员显式 stop/start 才换代。
-        // 不转发、不授权新后端，也不记录未绑定的地址。
-        if plan.listen != self.plan.listen {
-            self.proxy.disable();
-            return;
-        }
-        let outcome = if plan.backends == self.plan.backends {
-            // The new plan is already authorized; a new allow head need not reset a pinned flow.
-            self.proxy
-                .renew(deadline)
-                .or_else(|_| self.proxy.authorize(plan.backends.clone(), deadline))
-        } else {
-            self.proxy.authorize(plan.backends.clone(), deadline)
-        };
-        match outcome {
-            Ok(()) => self.plan = plan,
-            Err(_) => self.proxy.disable(),
-        }
-    }
-}
-fn maintain_proxies(
-    node: &mut Node,
-    proxies: &mut std::collections::BTreeMap<[u8; 16], ManagedProxy>,
-    wall: u64,
-    now: u64,
-) {
-    for (service, managed) in proxies {
-        match node.service_proxy_plan(*service, managed.family6, wall, now) {
-            Ok(plan) if !plan.backends.is_empty() => {
-                managed.apply(plan, Instant::now() + Duration::from_secs(2));
-            }
-            Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => managed.proxy.pause(),
-            _ => managed.proxy.disable(),
-        }
-    }
-}
-
-struct ManagedExposure {
-    proxy: super::tcp::Proxy,
-    plan: super::exposure::Plan,
-}
-
-/// 管理 RPC 使用的运行表及本机业务交付能力。
-pub(super) struct Running<'a> {
-    proxies: &'a mut std::collections::BTreeMap<[u8; 16], ManagedProxy>,
-    exposures: &'a mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
-    retiring: &'a mut RetiringProxies,
-    host_io: bool,
-    guest: Option<&'a super::guest::member::Member>,
-}
-impl<'a> Running<'a> {
-    fn new(
-        proxies: &'a mut std::collections::BTreeMap<[u8; 16], ManagedProxy>,
-        exposures: &'a mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
-        retiring: &'a mut RetiringProxies,
-        host_io: bool,
-        guest: Option<&'a super::guest::member::Member>,
-    ) -> Self {
-        Self {
-            proxies,
-            exposures,
-            retiring,
-            host_io,
-            guest,
-        }
-    }
-
-    /// 把一个本机代理加入运行表：容量、重复项、监听冲突、plan、监听能力和授权失败退役全部
-    /// 沿用原有 legacy `proxy` 路径。监听地址与 backend 只由 `service_proxy_plan` 派生，
-    /// 请求自报的地址族之外没有可选输入。
-    pub(super) fn bind_proxy(
-        &mut self,
-        node: &mut Node,
-        service: [u8; 16],
-        family6: bool,
-        wall: u64,
-        now: u64,
-    ) -> Result<SocketAddr> {
-        if !self.host_io {
-            return Err(Error::Invalid("PROXY_REQUIRES_HOST_MODE"));
-        }
-        if self.proxies.len() >= 16 || self.retiring.full() {
-            return Err(Error::Rpc(RpcFailure::ServiceProxyCapacity));
-        }
-        if self.proxies.contains_key(&service) {
-            return Err(Error::Rpc(RpcFailure::ServiceProxyResourceOrDuplicate));
-        }
-        let plan = node.service_proxy_plan(service, family6, wall, now)?;
-        if self
-            .proxies
-            .values()
-            .any(|managed| managed.plan.listen == plan.listen)
-        {
-            return Err(Error::Rpc(RpcFailure::VipConflict));
-        }
-        let listen = plan.listen;
-        let proxy =
-            super::tcp::Proxy::start(TcpListener::bind(listen)?, super::tcp::Limits::default())?;
-        if !plan.backends.is_empty()
-            && let Err(error) = proxy.authorize(
-                plan.backends.clone(),
-                Instant::now() + Duration::from_secs(2),
-            )
-        {
-            self.retiring.retire(proxy);
-            return Err(error.into());
-        }
-        self.proxies.insert(
-            service,
-            ManagedProxy {
-                family6,
-                proxy,
-                plan,
-            },
-        );
-        Ok(listen)
-    }
-
-    /// 把一项移出代理运行表并交给既有退役队列；已经在表外时返回 `false`，不做任何事。
-    pub(super) fn stop_proxy(&mut self, service: [u8; 16]) -> bool {
-        match self.proxies.remove(&service) {
-            Some(removed) => {
-                self.retiring.retire(removed.proxy);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// 把一个已声明的 Exposure 加入运行表：容量、重复、监听冲突、plan、来源、期限、原生
-    /// permit 和失败关闭全部沿用既有 `expose` 路径。
-    ///
-    /// `scope` 只在 typed 入口给出，它是本次授权使用的精确服务；plan 从租约解析出的服务与之
-    /// 不同就拒绝，不为一个已授权的 ExposureID 绑定另一项服务的监听。legacy 入口传 `None`。
-    pub(super) fn bind_exposure(
-        &mut self,
-        node: &mut Node,
-        id: [u8; 16],
-        scope: Option<[u8; 16]>,
-        wall: u64,
-        now: u64,
-    ) -> Result<SocketAddr> {
-        if !self.host_io {
-            return Err(Error::Invalid("EXPOSURE_REQUIRES_HOST_MODE"));
-        }
-        if self.exposures.len() >= 16 || self.retiring.full() || self.exposures.contains_key(&id) {
-            return Err(Error::Invalid("EXPOSURE_RESOURCE_OR_DUPLICATE"));
-        }
-        let plan = node.exposure_plan(id, wall, now)?;
-        if scope.is_some_and(|scope| scope != plan.lease.service) {
-            return Err(Error::Rpc(RpcFailure::ExposureVersionChanged));
-        }
-        if self
-            .exposures
-            .values()
-            .any(|exposure| exposure.plan.lease.listen == plan.lease.listen)
-        {
-            return Err(Error::Invalid("EXPOSURE_LISTEN_CONFLICT"));
-        }
-        let proxy = exposure_proxy(node, &plan)?;
-        let deadline = match exposure_deadline(&plan, now) {
-            Ok(deadline) => deadline,
-            Err(error) => {
-                self.retiring.retire(proxy);
-                return Err(error);
-            }
-        };
-        if let Err(error) = proxy.authorize(plan.backends.clone(), deadline) {
-            self.retiring.retire(proxy);
-            return Err(error.into());
-        }
-        let listen = plan.lease.listen;
-        self.exposures.insert(id, ManagedExposure { proxy, plan });
-        Ok(listen)
-    }
-    /// 把一项移出运行表；已经在表外时原样返回。
-    pub(super) fn stop_exposure(&mut self, id: [u8; 16]) {
-        retire_exposure(&mut *self.exposures, &mut *self.retiring, id);
-    }
-
-    /// 该服务资源当前本机已配置的转发绑定；没有访客入口时为空。
-    pub(super) fn guest_bindings(&self, resource: &[u8; 16]) -> Vec<([u8; 32], usize)> {
-        self.guest
-            .map_or_else(Vec::new, |guest| guest.resource_bindings(resource))
-    }
-
-    pub(super) fn proxy(&self, service: &[u8; 16]) -> Option<ProxyStatus> {
-        let managed = self.proxies.get(service)?;
-        let stats = managed.proxy.stats();
-        Some(ProxyStatus {
-            service: *service,
-            running: true,
-            listen: Some(managed.plan.listen),
-            active: Some(stats.active),
-            accepted: Some(stats.accepted),
-            rejected: Some(stats.rejected),
-            bytes: Some(stats.bytes),
-            selections: Some(stats.backend_selections),
-            healthy: Some(stats.healthy_backends),
-            backends: Some(
-                stats
-                    .backends
-                    .iter()
-                    .map(|backend| ProxyBackendStatus {
-                        addr: backend.addr,
-                        healthy: backend.healthy,
-                        selected: backend.selected,
-                    })
-                    .collect(),
-            ),
-        })
-    }
-    /// 该 Exposure 当前的运行项；未运行时为 `None`。
-    pub(super) fn exposure(&self, id: &[u8; 16]) -> Option<ExposureStatus> {
-        let entry = self.exposures.get(id)?;
-        let stats = entry.proxy.stats();
-        Some(ExposureStatus {
-            exposure: *id,
-            service: entry.plan.lease.service,
-            running: true,
-            listening: true,
-            listen: Some(entry.plan.lease.listen),
-            active: Some(stats.active),
-            accepted: Some(stats.accepted),
-            rejected: Some(stats.rejected),
-            bytes: Some(stats.bytes),
-            selections: Some(stats.backend_selections),
-        })
-    }
-    /// 运行项租约声明的服务资源；未运行时为 `None`。
-    pub(super) fn exposure_service(&self, id: &[u8; 16]) -> Option<[u8; 16]> {
-        self.exposures.get(id).map(|entry| entry.plan.lease.service)
-    }
-}
-fn exposure_deadline(plan: &super::exposure::Plan, now: u64) -> Result<Instant> {
-    let expiry = UNIX_EPOCH
-        .checked_add(Duration::from_secs(plan.expires))
-        .ok_or_else(bad)?;
-    let left = expiry
-        .duration_since(SystemTime::now())
-        .map_err(|_| Error::Rpc(RpcFailure::ExposureExpired))?;
-    Ok(Instant::now()
-        + left
-            .min(Duration::from_millis(500))
-            .min(Duration::from_millis(plan.deadline.saturating_sub(now))))
-}
-fn maintain_exposures(
-    node: &mut Node,
-    entries: &mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
-    wall: u64,
-    now: u64,
-    retired: &mut RetiringProxies,
-) {
-    let old = std::mem::take(entries);
-    for (id, mut entry) in old {
-        let valid = (|| -> Result<()> {
-            let plan = node.exposure_plan(id, wall, now)?;
-            if plan.object != entry.plan.object || plan.lease != entry.plan.lease {
-                return Err(Error::Rpc(RpcFailure::ExposureVersionChanged));
-            }
-            let deadline = exposure_deadline(&plan, now)?;
-            if plan.backends == entry.plan.backends {
-                entry
-                    .proxy
-                    .renew(deadline)
-                    .or_else(|_| entry.proxy.authorize(plan.backends.clone(), deadline))?;
-            } else {
-                entry.proxy.authorize(plan.backends.clone(), deadline)?;
-            }
-            entry.plan = plan;
-            Ok(())
-        })();
-        match valid {
-            Ok(()) => {
-                entries.insert(id, entry);
-            }
-            Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => {
-                entry.proxy.pause();
-                entries.insert(id, entry);
-            }
-            Err(_) => {
-                retired.retire(entry.proxy);
-            }
-        }
-    }
-}
-
-fn pause_proxies(
-    proxies: &std::collections::BTreeMap<[u8; 16], ManagedProxy>,
-    exposures: &std::collections::BTreeMap<[u8; 16], ManagedExposure>,
-) {
-    for proxy in proxies.values() {
-        proxy.proxy.pause();
-    }
-    for exposure in exposures.values() {
-        exposure.proxy.pause();
-    }
-}
-
 /// What one DNS publication carries: at most one confirmed IPv4 and one confirmed IPv6 per
 /// node. The choice within each family is the minimum address, the same selection
 /// `ManagementView::address_for` makes for the data path.
@@ -579,45 +196,6 @@ fn publish_dns(node: &Node, server: &super::dns::DnsServer, published: &mut Vec<
         members.iter().copied(),
     ));
     *published = members;
-}
-
-fn exposure_proxy(node: &Node, plan: &super::exposure::Plan) -> Result<super::tcp::Proxy> {
-    let limits = super::tcp::Limits {
-        max_connections: usize::from(plan.lease.connection_limit),
-        bytes_per_second: u64::from(plan.lease.rate),
-        sources: plan.lease.sources.clone(),
-        ..super::tcp::Limits::default()
-    };
-    if let Some(permit) = &node.native_io.native {
-        if permit.network_id() != node.trust.network || permit.local_node_id() != node.id() {
-            return Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"));
-        }
-        let listener =
-            crate::native::tcp::GuardedListener::bind(permit.clone(), plan.lease.listen)?;
-        return Ok(super::tcp::Proxy::start_native_host(listener, limits)?);
-    }
-    if !plan.lease.listen.ip().is_loopback() {
-        return Err(Error::Invalid(
-            "SERVICE_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED",
-        ));
-    }
-    let listener = TcpListener::bind(plan.lease.listen)?;
-    Ok(super::tcp::Proxy::start(listener, limits)?)
-}
-
-/// 把一项移出运行表并交给既有退役队列；已经在表外时不做任何事。
-fn retire_exposure(
-    exposures: &mut std::collections::BTreeMap<[u8; 16], ManagedExposure>,
-    retiring: &mut RetiringProxies,
-    id: [u8; 16],
-) -> bool {
-    match exposures.remove(&id) {
-        Some(removed) => {
-            retiring.retire(removed.proxy);
-            true
-        }
-        None => false,
-    }
 }
 
 /// Read-only connectivity facts for the local status command. Every value is read from state that
@@ -736,96 +314,6 @@ pub(super) fn routing_view(node: &Node) -> Value {
     })
 }
 
-pub(super) fn peer_status(node: &Node) -> Vec<PeerStatus> {
-    let own = node.id();
-    node.trust
-        .members
-        .keys()
-        .filter(|peer| **peer != own)
-        .map(|peer| PeerStatus {
-            node: *peer,
-            name: node.peer_names.get(peer).cloned(),
-        })
-        .collect()
-}
-
-fn diagnostics(node: &Node, now: u64, paths: &[crate::ReadyTransport]) -> Result<Value> {
-    let neighbors = node
-        .transports
-        .neighbors
-        .iter()
-        .map(|(peer, neighbor)| {
-            let configured = neighbor.configured.iter().map(SocketAddr::to_string);
-            json!({
-                "peer": hex(peer),
-                "configured": configured.collect::<Vec<_>>(),
-                "live_endpoints": neighbor.live_endpoints(now),
-                "probes": neighbor.probes.iter().map(|(endpoint, metrics)| json!({
-                    "address": endpoint.address,
-                    "socket": endpoint.socket,
-                    "transport": if endpoint.tcp { "tcp" } else { "udp" },
-                    "metrics": metrics,
-                })).collect::<Vec<_>>(),
-                "pmtu": neighbor.validated.iter().filter_map(|(&(socket, address), &until)| {
-                    if until <= now { return None; }
-                    let endpoint = crate::Endpoint { socket, address, tcp: false };
-                    let key = node.udp_pmtu_key(*peer, endpoint, now)?;
-                    let state = node.transports.pmtud.get(&(*peer, endpoint))
-                        .filter(|state| state.key == key);
-                    let mut status = serde_json::to_value(node.udp_mtu_status(
-                        endpoint, node.pmtu_capability(key).is_some(), state,
-                        node.observed_udp_limit(*peer, endpoint, now), now,
-                    ))
-                    .ok()?;
-                    status["address"] = json!(address);
-                    Some(status)
-                }).collect::<Vec<_>>(),
-                "hop_epoch_installed": node.neighbor_epoch(*peer).is_some(),
-                "live_validated_tuples": neighbor
-                    .validated
-                    .values()
-                    .filter(|until| **until > now)
-                    .count(),
-            })
-        })
-        .collect::<Vec<_>>();
-    let resources = node.resources();
-    // Active paths per remote member, so a relayed pair is visible as reachable rather than
-    // being mistaken for "no neighbor" just because the hop is not a direct neighbor.
-    let mut counts = std::collections::BTreeMap::new();
-    for path in paths {
-        *counts.entry(path.peer).or_insert(0usize) += 1;
-    }
-    let reachable = node
-        .trust
-        .members
-        .keys()
-        .filter(|peer| **peer != node.id())
-        .map(|peer| {
-            json!({
-                "peer": hex(peer),
-                "active_paths": counts.get(peer).copied().unwrap_or_default(),
-            })
-        })
-        .collect::<Vec<_>>();
-    Ok(json!({
-        "bind": node.addresses()?,
-        "bootstrap_observations": node.bootstrap_observations(now).into_iter().map(|fact| json!({
-            "bootstrap": hex(&fact.bootstrap),
-            "socket": fact.socket,
-            "local": fact.local_addr,
-            "server": fact.server,
-            "external": fact.external_addr,
-            "observed_at": fact.observed_at,
-            "expires_at": fact.expires_at,
-        })).collect::<Vec<_>>(),
-        "tcp_carriers": node.transports.tcp.len(),
-        "reachable": reachable,
-        "neighbors": neighbors,
-        "resources": resources.status(),
-    }))
-}
-
 #[cfg(feature = "connectivity-dht")]
 fn dht_seeds_refresh_command(node: &mut Node, value: &Value) -> Result<Value> {
     keys(value, &["op"])?;
@@ -924,227 +412,20 @@ fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -
     events
 }
 
-fn bound_device(
-    socket: Option<&std::net::UdpSocket>,
-    kind: bee_core::transport::TransportKind,
-    local: SocketAddr,
-) -> Option<String> {
-    if local.ip().is_unspecified()
-        || !matches!(
-            kind,
-            bee_core::transport::TransportKind::Udp4 | bee_core::transport::TransportKind::Udp6
-        )
-    {
-        return None;
-    }
-    crate::native::bound_udp_device(socket?)
-}
-
-fn udp_sockets(node: &Node) -> Vec<Value> {
-    use std::os::fd::AsFd;
-    node.transports.sockets.iter().enumerate().map(|(index, socket)| {
-        json!({
-            "socket": index,
-            "local": socket.local_addr().ok(),
-            "cookie": crate::native::socket_cookie(socket.as_fd()).ok().map(|id| id.to_string()),
-            "receive": crate::native::udp_receive(socket),
-        })
-    }).collect()
-}
-
-fn scheduler_status(node: &Node, now: u64, paths: &[crate::ReadyTransport]) -> Value {
-    let flows = node.mesh_flow_bindings();
-    let (generation, state, blocked, fallback_count, bind_stale) = node.policy_status();
-    json!({
-        "mode":node.path_mode().map(|mode|mode.as_str()),
-        "policy_generation":generation,"policy_state":state,
-        "blocked_peers":blocked.iter().map(|peer|hex(peer)).collect::<Vec<_>>(),
-        "fallback_count":fallback_count,"bind_stale":bind_stale,
-        "aggregate":node.aggregate_config().map(|config|json!({
-            "flow":{"source":config.flow.source,"destination":config.flow.destination,
-                "source_port":config.flow.source_port,"destination_port":config.flow.destination_port,"protocol":config.flow.protocol},
-            "capacity_bps":config.capacity_bps,"latency_us":config.latency_us,
-            "latency_source":"application_probe_half_rtt_or_configured_one_way_model",
-        })),
-        "aggregate_queue":node.aggregate_queue(now).into_iter().map(|(path,wait)|json!({"path":hex(&path),"estimated_wait_us":wait})).collect::<Vec<_>>(),
-        "paths_total":paths.len(),"path_report_limit":64,
-        "flows_total":flows.len(),"flow_report_limit":128,
-        "paths":paths.iter().take(64).map(|view| {
-            let (origin, route, family, fallback) = node.path_policy_status(view, now);
-            json!({
-            "path":hex(&view.path),"peer":hex(&view.peer),"epoch":hex(&view.epoch),
-            "next_hop":hex(&view.next_hop),"kind":format!("{:?}",view.kind),
-            "label":view.label,"generation":view.generation,"socket":view.socket,
-            "local":view.local_addr,"remote":view.remote_addr,"expires_at_ms":view.expires_at,
-            "dev":bound_device(node.transports.sockets.get(view.socket).map(|socket| &**socket), view.kind, view.local_addr),
-            "rule_origin":origin,"route_constraint":route,"family_constraint":family,
-            "outer_family":if view.remote_addr.is_ipv6() { "ipv6" } else { "ipv4" },
-            "fallback_reason":fallback,
-        })}).collect::<Vec<_>>(),
-        "flows":flows.iter().take(128).map(|(flow,path)|json!({
-            "source":flow.source,"destination":flow.destination,"source_port":flow.source_port,
-            "destination_port":flow.destination_port,"protocol":flow.protocol,"path":hex(path),
-        })).collect::<Vec<_>>(),
-    })
-}
-
 pub use super::run::{Mode, RunOptions};
 
 /// 在当前 network namespace 前台运行成员，直到收到控制停止或信号。
 pub fn run(options: RunOptions<'_>) -> Result<()> {
     crate::runtime::handle().block_on(async {
         let signals = Signals::new()?;
-        let result = TRACE_STARTUP
-            .scope(
-                options.trace_startup,
-                serve(options.config, options.policy, signals, options.mode),
-            )
-            .await;
+        let result = trace_startup(
+            options.trace_startup,
+            serve(options.config, options.policy, signals, options.mode),
+        )
+        .await;
         let _ = super::output::flush().await;
         result
     })
-}
-
-/// 服务状态的首次启动标记，与状态放在同一目录。
-///
-/// `Ok(Some((dev, ino)))` 表示这份状态还没初始化过，本次允许初始化且标记由本次建立，返回值
-/// 是那个标记的设备号与 inode；`Ok(None)` 表示同一份状态已经初始化过，恢复入口只能沿用既有
-/// 文件。整份状态被删除时标记一并消失，才回到允许初始化的状态；只要标记还在，就绝不补建缺失
-/// 状态。标记以 `create_new` 建立，符号链接或已经存在的位置既不会跟随也不会被覆盖。`service`
-/// 目录与直接调用它的 `Plane::open` 一样只在首次启动时以 0700 建立。
-///
-/// 返回创建者身份是为了让首次初始化失败时能撤掉自己刚建的标记，同时不会删掉并发者后来重建
-/// 的同名文件。
-pub(super) fn first_start_marker(directory: &Path) -> Result<Option<(u64, u64)>> {
-    let service = directory.join("service");
-    match fs::symlink_metadata(&service) {
-        Ok(metadata) => {
-            // SAFETY: geteuid 只读取本进程的有效用户 ID。
-            if !metadata.is_dir()
-                || metadata.file_type().is_symlink()
-                || metadata.uid() != unsafe { libc::geteuid() }
-                || metadata.permissions().mode() & 0o077 != 0
-            {
-                return Err(Error::Invalid("UNSAFE_SERVICE_DIRECTORY"));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::DirBuilder::new().mode(0o700).create(&service)?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-    let marker = service.join(".first-start");
-    match fs::symlink_metadata(&marker) {
-        Ok(metadata) if metadata.is_file() => return Ok(None),
-        // 目录、符号链接或设备都不能当作"已经初始化过"的证据。
-        Ok(_) => return Err(Error::Invalid("UNSAFE_FIRST_START_MARKER")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let mut file = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&marker)
-    {
-        Ok(file) => file,
-        // 并发的首次启动已经建立标记：本次按已初始化过处理。
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    // 记住本次建立的那个文件的设备号与 inode；后面回滚只删同一个文件。
-    let metadata = file.metadata()?;
-    let created = (metadata.dev(), metadata.ino());
-    file.write_all(b"bee service first start; delete only with the whole service state\n")?;
-    file.sync_all()?;
-    Ok(Some(created))
-}
-
-/// 恢复入口看到的首次启动判定：建立或验证标记失败一律回到原来的恢复拒绝，不另开入口。
-fn first_start(directory: &Path) -> Result<Option<(u64, u64)>> {
-    first_start_marker(directory).map_err(|_| Error::Invalid("MEMBER_RESTORE_REQUIRED"))
-}
-
-/// 首次初始化失败时撤掉本次自己建立的标记，下一次启动才能重新做首次初始化。
-///
-/// 只删除设备号与 inode 都和本次 `create_new` 结果相同的那个文件：并发者删除后重建的同名标记
-/// 保持原样。比对不一致或删除失败都保留原错误，只在 stderr 多写一行原因，不吞掉失败本身。
-/// 标记已经不存在说明没有东西被留下，不报告。已经落下部分状态时重跑会被 `Plane::open` 的开头
-/// 检查拒绝，这是 fail-closed。
-fn rollback_first_start(directory: &Path, marker: Option<(u64, u64)>, error: Error) -> Error {
-    let Some(created) = marker else {
-        return error;
-    };
-    let path = directory.join("service").join(".first-start");
-    let kept = match fs::symlink_metadata(&path) {
-        Ok(metadata) if (metadata.dev(), metadata.ino()) == created => {
-            // 删除失败只报告，不换掉调用方真正关心的那个错误。
-            fs::remove_file(&path).err().map(|error| error.to_string())
-        }
-        Ok(_) => Some("marker replaced by another first start".to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => Some(error.to_string()),
-    };
-    if let Some(reason) = kept {
-        eprintln!("SERVICE_FIRST_START_MARKER_KEPT: {reason}");
-    }
-    error
-}
-
-/// 持久状态初始化完成后保留标记，设备或运输故障不改变恢复语义。
-fn abandon_first_start(
-    directory: &Path,
-    marker: Option<(u64, u64)>,
-    initialized: bool,
-    error: Error,
-) -> Error {
-    if initialized {
-        error
-    } else {
-        rollback_first_start(directory, marker, error)
-    }
-}
-
-fn open_initialized_service<T>(
-    node: &mut Node,
-    directory: &Path,
-    initialize: bool,
-    guest_bind: Option<SocketAddr>,
-    initialized: &mut bool,
-    open: impl FnOnce(&mut Node, Option<(SocketAddr, super::guest::budget::Ledger)>) -> Result<T>,
-) -> Result<T> {
-    let guest = guest_bind
-        .map(|bind| {
-            super::guest::budget::Ledger::open(
-                &directory.join("service").join(super::GUEST_BUDGET),
-                node.trust.network,
-                node.id(),
-                initialize,
-            )
-            .map(|budget| (bind, budget))
-        })
-        .transpose()?;
-    // 必需的持久状态已建立，后续设备或监听失败时用原状态启动。
-    *initialized = true;
-    open(node, guest)
-}
-
-fn emit_startup(
-    host: bool,
-    node: &mut Node,
-    prepare: impl FnOnce(&mut Node) -> Result<bool>,
-    publish: impl FnOnce(&Node, &str) -> Result<()>,
-) -> Result<bool> {
-    let ready = if host { prepare(node)? } else { true };
-    publish(node, if ready { "ready" } else { "started" })?;
-    Ok(ready)
-}
-
-/// 恢复入口只检查服务目录、必需的 `service.sequence` 和 `service.state`。
-/// 不打开或重命名文件、不加锁、不建目录，也不证明整套状态的新鲜度。
-fn require_service_state(directory: &Path) -> Result<()> {
-    super::check_state(&directory.join("service"), false)
 }
 
 async fn serve(
@@ -1163,7 +444,7 @@ async fn serve(
         .map(|(role, preference)| preference.select(role, cfg.binds[0].is_ipv6()))
         .transpose()?;
     let host = match mode {
-        Mode::Host => Some(super::host::load(cfg.host_config.as_deref())?),
+        Mode::Host => Some(bee_platform::host::load(cfg.host_config.as_deref())?),
         Mode::Userspace => None,
     };
     let mut runtime_directory = super::control::prepare_runtime_directory(&cfg.control_socket)?;
@@ -1510,7 +791,7 @@ async fn serve_config(
     mut signals: Signals,
     inputs: &mut super::control::Server,
     stop_reply: &mut StopReply,
-    host: Option<super::host::policy::Config>,
+    host: Option<bee_platform::host::policy::Config>,
     initialized: &mut bool,
 ) -> Result<()> {
     let host_mode = host.is_some();
@@ -1698,9 +979,13 @@ async fn serve_config(
         }
         if let Some(selection) = dataplane {
             match selection.mode {
-                crate::dco::Mode::Relay => node.enable_member_relay(selection.relay_backend())?,
-                crate::dco::Mode::Endpoint if selection.kernel() => node.set_endpoint_backend(true, initial, 0)?,
-                crate::dco::Mode::Endpoint => {}
+                bee_platform::dco::Mode::Relay => {
+                    node.enable_member_relay(selection.relay_backend())?
+                }
+                bee_platform::dco::Mode::Endpoint if selection.kernel() => {
+                    node.set_endpoint_backend(true, initial, 0)?
+                }
+                bee_platform::dco::Mode::Endpoint => {}
             }
             node.dataplane = Some(selection);
         }
@@ -1758,7 +1043,7 @@ async fn serve_config(
                     host_tun_mtu(crate::bind::discover().ok()
                         .and_then(|current| crate::bind::member_tun_mtu(&current, &binds, &bind_interfaces, &policy.tun_name)), host_ipv6)
                 };
-                let (tun, routes, tun_index) = super::host::open(policy, mtu)?;
+                let (tun, routes, tun_index) = bee_platform::host::open(policy, mtu)?;
                 startup_stage("tun_open");
                 last_host_mtu = Some(mtu);
                 node.exclude_tun_pmtu(tun_index);
@@ -1858,11 +1143,14 @@ async fn serve_config(
     }
     connectivity.start(&mut node, now)?;
     let publish_startup = |event: &str, node: &Node, wall| -> Result<()> {
-        if host_mode && event == "ready" {
-            notify_systemd_ready()?;
-        }
-        let _ = emit(json!({"event":event,"node":hex(&node.id()),"public":hex(&node.identity.public()),"network":hex(&node.trust.network),"bind":node.addresses()?,"node_ipv4":node.business_ip(node.id(), false, wall),"node_ipv6":node.business_ip(node.id(), true, wall),"mode":if host_mode { "host" } else { "userspace" },"tun":tun_name,"path_mode":path_mode.as_str(),"policy":node.policy_name()}));
-        Ok(())
+        lifecycle::publish_ready(
+            host_mode,
+            event,
+            node,
+            tun_name.as_deref(),
+            path_mode.as_str(),
+            wall,
+        )
     };
     let startup_wall = wall()?;
     let mut peering_route_seen = false;
@@ -2065,29 +1353,17 @@ async fn serve_config(
                             // Same value the `ready` line reports, so `show`/`stats` can state how
                             // this node is bound instead of guessing from a local configuration.
                             "policy":node.policy_name(),
-                            "kernel_relay":node.kernel_status(crate::dco::Mode::Relay,now),
-                            "kernel_endpoint":node.kernel_status(crate::dco::Mode::Endpoint,now),
+                            "kernel_relay":node.kernel_status(bee_platform::dco::Mode::Relay,now),
+                            "kernel_endpoint":node.kernel_status(bee_platform::dco::Mode::Endpoint,now),
                             "kernel_dataplane":node.kernel_statistics(),
                             "members":node.trust.members.len(),
                             "peers":peer_status(&node),
                             "bridge":bridge.stats,
-                            "mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons,
-                                "reassembly_expired":node.reassembler.expired_groups(),
-                                "reassembly_evicted":node.reassembler.evicted_groups(),
-                                "udp_sockets":udp_sockets(&node),
-                                "udp_sent_frames":node.stats.udp_sent_frames,"tcp_sent_frames":node.stats.tcp_sent_frames,"tcp_sent_frames_semantics":"legacy_enqueued_frames","tcp_received_frames":node.stats.tcp_received_frames,"control_errors":node.stats.control_errors,
-                                "stun_requests":node.stats.stun_requests,"stun_replies":node.stats.stun_replies,"stun_rejected":node.stats.stun_rejected},
-                            "capability":json!({
-                                // A closed or absent native capability is stated explicitly: an
-                                // empty bind list alone could be misread as "just no paths yet".
-                                "native":node.native_io.native.is_some(),
-                                // check() is the authoritative admission test, so a retired or
-                                // sticky-closed capability reports closed here.
-                                "closed":node.native_io.native.as_ref().is_some_and(|p|p.check().is_err()),
-                            }),
+                            "mesh":mesh_status(&node),
+                            "capability":capability_status(&node),
                             "scheduler":scheduler_status(&node,now,&paths),
                             "peering":peering_status(&node,wall,now,None),
-                            "path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),
+                            "path_metrics":path_metrics(&node),
                             "path_metrics_total":node.resources().path_metrics,
                             "path_metrics_report_limit":64,
                             "path_metrics_transport_order":bee_core::transport::TransportKind::NAMES,
@@ -2102,7 +1378,9 @@ async fn serve_config(
                         let relay_punch_events: Vec<_> = node.relay_punch_events().map(|event| {
                             json!({"message_id":hex(&event.message_id),"at_ms":event.at_ms,"outcome":event.outcome})
                         }).collect();
-                        Ok(json!({"event":"statistics","mode":statistics_mode,"snapshot":node.statistics_snapshot(wall,now),"relay_punch_events":relay_punch_events,"counter_names":crate::telemetry::Counter::ALL.map(|counter|counter.name()).to_vec(),"gauge_names":crate::telemetry::Gauge::ALL.map(|gauge|gauge.name()),"drop_reasons":crate::telemetry::DropReason::ALL.map(|reason|reason.name()),"mapping_failure_reasons":crate::telemetry::MappingFailure::ALL.map(|reason|reason.name()),"lookup_size_buckets":crate::telemetry::LookupSize::ALL.map(|bucket|bucket.name()),"claim_states":crate::telemetry::CLAIM_STATES,"histogram_names":crate::telemetry::HistogramKind::ALL.map(|kind|kind.name()),"histogram_bounds_us":crate::telemetry::BOUNDS_US,"transport_order":bee_core::transport::TransportKind::NAMES}))
+                        let mut response = crate::telemetry::statistics_event(statistics_mode, node.statistics_snapshot(wall, now));
+                        response["relay_punch_events"] = json!(relay_punch_events);
+                        Ok(response)
                     },
                     "config_submit"=>{
                         keys(&v,&["op","body"])?;let raw=text(&v,"body")?;
@@ -2306,7 +1584,7 @@ async fn serve_config(
     service_cleanup?;
     let now = start.elapsed().as_millis() as u64;
     stopped_event = Some(
-        json!({"event":"stopped","scheduler":scheduler_status(&node,now,&node.mesh_path_views(now)),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":node.path_metrics().into_iter().take(64).map(|(path,metrics)|json!({"path":hex(&path),"metrics":metrics})).collect::<Vec<_>>(),"bridge":bridge.stats,"mesh":{"sent_data":node.stats.sent_data,"delivered":node.stats.delivered,"wire_sent_data":node.stats.wire_sent_data,"dropped":node.stats.dropped,"drop_reasons":node.stats.drop_reasons}}),
+        json!({"event":"stopped","scheduler":scheduler_status(&node,now,&node.mesh_path_views(now)),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":path_metrics(&node),"bridge":bridge.stats,"mesh":mesh_status(&node)}),
     );
     Ok(())
     }.await;
@@ -2351,12 +1629,13 @@ mod api_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        member_config::{parse_aggregate, parse_path_mode, statistics_config},
+        lifecycle::{first_start_marker, rollback_first_start},
+        member_config::{parse_aggregate, parse_path_mode},
         *,
     };
     use crate::fs::read_protected as protected;
-    use bee_local_config::identity;
     use bee_core::membership::{TICKET_LEN, TicketClaims};
+    use bee_local_config::identity;
     use std::path::PathBuf;
 
     fn run_userspace(config: &Path, policy: Option<&Path>) -> Result<()> {
@@ -2404,54 +1683,6 @@ mod tests {
                 None
             );
             assert_eq!(bound_device(Some(&socket), Tcp4, local), None);
-        }
-    }
-
-    #[test]
-    fn statistics_modes_are_explicit_and_feature_gated() {
-        assert_eq!(statistics_config(None).unwrap(), ("builtin", None));
-        for mode in ["off", "builtin"] {
-            let value = json!({"mode":mode});
-            assert_eq!(statistics_config(Some(&value)).unwrap(), (mode, None));
-            assert!(
-                statistics_config(Some(
-                    &json!({"mode":mode,"endpoint":"http://127.0.0.1:4318"})
-                ))
-                .is_err()
-            );
-        }
-        for value in [
-            json!(null),
-            json!({"mode":"unknown"}),
-            json!({"mode":"builtin","label":"secret"}),
-        ] {
-            assert!(statistics_config(Some(&value)).is_err());
-        }
-        let value = json!({"mode":"otel","endpoint":"http://127.0.0.1:4318"});
-        #[cfg(feature = "otel")]
-        assert_eq!(
-            statistics_config(Some(&value)).unwrap(),
-            ("otel", Some("http://127.0.0.1:4318"))
-        );
-        #[cfg(not(feature = "otel"))]
-        assert!(matches!(
-            statistics_config(Some(&value)),
-            Err(Error::Invalid("OTEL_FEATURE_DISABLED"))
-        ));
-    }
-    #[cfg(feature = "otel")]
-    #[test]
-    fn otel_config_reuses_exporter_endpoint_validation_without_exposing_values() {
-        for endpoint in [
-            "https://127.0.0.1:4318",
-            "http://name:private-value@127.0.0.1:4318",
-            "http://127.0.0.1:4318?token=private-value",
-            "http://:4318",
-        ] {
-            let config = json!({"mode":"otel", "endpoint":endpoint});
-            let error = statistics_config(Some(&config)).unwrap_err().to_string();
-            assert!(error.ends_with("OTEL_BAD_ENDPOINT: $.statistics.endpoint"));
-            assert!(!error.contains(endpoint) && !error.contains("private-value"));
         }
     }
 
@@ -3097,7 +2328,7 @@ mod tests {
                 true,
                 &management,
             )
-                .unwrap(),
+            .unwrap(),
         );
         let pristine = std::fs::read(&sequence).unwrap();
         assert!(matches!(
