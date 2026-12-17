@@ -11,10 +11,10 @@ use bee_core::{
     membership::Ticket,
     transport::is_unicast_target,
 };
-use bee_local_config::network_registry::Instance;
 #[cfg(feature = "connectivity")]
 use bee_local_config::discovery::{DiscoverySecret, DiscoverySeeds};
 use bee_local_config::identity;
+use bee_local_config::network_registry::Instance;
 use common::{
     MAX_ENDPOINTS, MAX_MEMBER_CONFIG, checked_config_output, decode, hex, path_text, protected,
     ticket_file, unicast,
@@ -685,13 +685,13 @@ fn member_bytes(member: &Value) -> Result<Vec<u8>> {
             "ticket_file",
             "引导节点的票据路径。",
         )
-            .map_err(|_| bad())?;
+        .map_err(|_| bad())?;
         bee_local_config::toml_config::comment_field(
             bootstrap,
             "endpoints",
             "引导节点的候选地址。",
         )
-            .map_err(|_| bad())?;
+        .map_err(|_| bad())?;
     }
     if let Some(connectivity) = doc
         .get_mut("connectivity")

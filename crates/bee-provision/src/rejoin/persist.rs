@@ -1,9 +1,9 @@
-use bee_core::RpcFailure;
 use super::Session;
+use bee_core::RpcFailure;
+use bee_core::{Error, NetworkId, NodeId, Result};
 use bee_local_config::authorization;
 use bee_local_config::journal::Journal;
 use bee_local_config::management_store as management;
-use bee_core::{Error, NetworkId, NodeId, Result};
 use std::{
     ffi::CString,
     fs::{DirBuilder, File, OpenOptions},

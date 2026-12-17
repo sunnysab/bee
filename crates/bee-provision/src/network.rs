@@ -1,12 +1,13 @@
 pub(crate) mod member;
 use crate::device::remove_and_sync;
+use bee_core::network_config::{NetworkConfig, plan_network_changes};
 use bee_core::{
-    Error, Result, UncertainOperation, encoding::hex,
+    Error, Result, UncertainOperation,
+    encoding::hex,
     identity::network_id,
     ipam::{Cidr, random_ula48, validate_pool},
     management::{Op, OperationClaims, PERMANENT, PoolId, PoolKind, SetIpPool, State},
 };
-use bee_core::network_config::{NetworkConfig, plan_network_changes};
 use bee_local_config::network_config::{export_network_toml, parse};
 use std::{
     collections::BTreeMap,

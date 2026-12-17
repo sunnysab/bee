@@ -2,6 +2,8 @@ use bee_core::{
     Error, Result, UncertainOperation,
     membership::{TICKET_LEN, Ticket},
 };
+#[cfg(target_os = "linux")]
+use std::net::SocketAddr;
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
@@ -13,8 +15,6 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
-#[cfg(target_os = "linux")]
-use std::net::SocketAddr;
 /// 成员配置读取与备份的上限；超过即拒绝，不把整份文件读进内存。
 pub const MAX_MEMBER_CONFIG: usize = 64 * 1024;
 pub use bee_core::encoding::hex;
@@ -240,8 +240,9 @@ pub(crate) fn publish_cleanup_error(
 ) -> Error {
     match cleanup {
         Ok(()) => error,
-        Err(cleanup) => UncertainOperation::ProvisionPublish
-            .caused_by_path_with_cleanup(path, error, cleanup),
+        Err(cleanup) => {
+            UncertainOperation::ProvisionPublish.caused_by_path_with_cleanup(path, error, cleanup)
+        }
     }
 }
 

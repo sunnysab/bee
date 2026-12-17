@@ -1,12 +1,12 @@
-use bee_core::RpcFailure;
 use crate::device::{checked_directory, decode, protected, ticket_file, wall};
+use bee_core::RpcFailure;
 use bee_core::membership::Ticket;
+use bee_core::network_config::NetworkConfig;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     identity::network_id,
     management::{AddressClaimKind, MAX_SNAPSHOT, RealmId, State},
 };
-use bee_core::network_config::NetworkConfig;
 use bee_local_config::{identity, network_config};
 use std::{io::ErrorKind, net::IpAddr, path::Path};
 

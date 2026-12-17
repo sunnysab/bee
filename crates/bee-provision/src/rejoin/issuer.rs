@@ -1,12 +1,12 @@
-use bee_core::RpcFailure;
 use super::{Context, Proof, Request, encode_bundle, hash};
-use bee_local_config::management_store::Store;
+use bee_core::RpcFailure;
 use bee_core::{
     Error, NodeId, Result,
     identity::{Identity, node_id},
     management::{Action, AddMember, Op, OperationClaims, RemoveMember, State},
     membership::Ticket,
 };
+use bee_local_config::management_store::Store;
 use std::{path::PathBuf, time::Instant};
 
 /// The administrator selects the current, independently trusted management store.

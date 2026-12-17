@@ -131,8 +131,11 @@ pub(super) fn publish(
         }
         return Err(match cleanup {
             None => error,
-            Some(cleanup) => UncertainOperation::ProvisionPublish
-                .caused_by_path_with_cleanup(&state_path, error, cleanup),
+            Some(cleanup) => UncertainOperation::ProvisionPublish.caused_by_path_with_cleanup(
+                &state_path,
+                error,
+                cleanup,
+            ),
         });
     }
     Ok(())

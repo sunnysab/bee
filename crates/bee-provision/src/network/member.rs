@@ -1,7 +1,8 @@
 //! Offline governance and certificate issuance for one member.
-use bee_core::RpcFailure;
 use super::{hex, write_file};
 use crate::device::{protected, remove_and_sync};
+use bee_core::RpcFailure;
+use bee_core::network_config::NetworkConfig;
 use bee_core::{
     Error, Result, UncertainOperation,
     identity::{network_id, node_id},
@@ -12,7 +13,6 @@ use bee_core::{
     },
     membership::{Ticket, TicketClaims},
 };
-use bee_core::network_config::NetworkConfig;
 use bee_local_config::network_config;
 use std::num::NonZeroU32;
 use std::{

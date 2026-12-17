@@ -6,10 +6,10 @@ mod device;
 #[cfg(windows)]
 #[path = "device/windows.rs"]
 mod device;
-#[cfg(any(target_os = "linux", windows))]
-pub mod identity;
 #[cfg(target_os = "linux")]
 pub mod hostconfig;
+#[cfg(any(target_os = "linux", windows))]
+pub mod identity;
 #[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]
@@ -20,9 +20,9 @@ mod package;
 pub mod profile;
 #[cfg(target_os = "linux")]
 pub mod rejoin;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod storage;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod ticket;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -42,7 +42,7 @@ pub use package::{JoinOptions, MemberInstallation, join};
 #[cfg(target_os = "linux")]
 pub use package::ControlLocation;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use device::wall as unix_seconds;
 
 /// 目录入口只接受当前用户独占的设备目录。

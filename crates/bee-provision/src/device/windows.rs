@@ -14,7 +14,7 @@ pub(crate) fn decode(value: &str) -> Option<[u8; 32]> {
     bee_core::encoding::decode(value)
 }
 
-pub(crate) fn wall() -> Result<u64> {
+pub fn wall() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Invalid("CLOCK"))?
