@@ -29,20 +29,20 @@ fn member_package_exposes_address_and_refresh_revision() {
     let issued = add_member(&MemberAdd {
         network: &network,
         public: identity.public(),
-        address: None,
+        address: Some("10.94.0.1".parse().unwrap()),
         relay: false,
         access: bee_provision::MemberAccess::NetworkDefault,
         valid_seconds: 3600,
         out: &output,
     })
     .unwrap();
-    assert_eq!(issued.address, "10.94.0.1".parse::<IpAddr>().unwrap());
+    assert_eq!(issued.address, Some("10.94.0.1".parse::<IpAddr>().unwrap()));
     assert_eq!(issued.node_id, identity.id());
     let refreshed = refresh_member(&network, identity.public(), &root.join("refresh")).unwrap();
     assert_eq!(refreshed.revision, issued.revision + 2);
     assert_eq!(refreshed.address, issued.address);
     let joined = join(JoinOptions::new(&output, &device)).unwrap();
-    assert_eq!(joined.address, Some(issued.address));
+    assert_eq!(joined.address, issued.address);
     assert_eq!(joined.node_id, identity.id());
     assert_eq!(joined.config_path, device.join("member.toml"));
     fs::remove_dir_all(root).unwrap();

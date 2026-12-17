@@ -8,8 +8,8 @@ use bee_core::{
     identity::{network_id, node_id},
     ipam::Cidr,
     management::{
-        Action, AddMember, AddressClaimKind, Op, OperationClaims, PERMANENT, PoolKind,
-        ReserveAddress, State,
+        ALLOCATE_ADDRESSES, Action, AddMember, AddressClaimKind, GrantCapability, Op,
+        OperationClaims, PERMANENT, PoolKind, ReserveAddress, Scope, State, principal_id,
     },
     membership::{Ticket, TicketClaims},
 };
@@ -18,7 +18,7 @@ use std::num::NonZeroU32;
 use std::{
     ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::IpAddr,
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -138,7 +138,7 @@ pub struct MemberAdd<'a> {
 pub struct MemberPackage {
     pub directory: PathBuf,
     pub node_id: [u8; 32],
-    pub address: IpAddr,
+    pub address: Option<IpAddr>,
     pub revision: u64,
 }
 
@@ -225,74 +225,72 @@ fn issue(
             MemberAccess::Group(id) => Some(id),
             MemberAccess::ExplicitOnly | MemberAccess::NoData => None,
         };
+        let member = AddMember {
+            group,
+            node,
+            expires: PERMANENT,
+            relay: spec.relay,
+            data: spec.access != MemberAccess::NoData,
+        };
         let claims = state.claims();
-        let mut pools = state.pools();
-        pools.sort_by_key(|pool| pool.pool);
-        let mut chosen = None;
-        for pool in pools
-            .iter()
-            .filter(|pool| pool.kind == PoolKind::Member && pool.realm == realm)
-        {
-            let cidr = Cidr::new(pool.address, pool.prefix_len)?;
-            let candidate = if let Some(address) = spec.address {
-                (cidr.usable(address)
-                    && !claims
-                        .iter()
-                        .any(|c| c.address == address && c.realm == realm))
-                .then_some(address)
-            } else {
-                let (start, v4) = match pool.address {
-                    IpAddr::V4(a) => (u128::from(u32::from(a)), true),
-                    IpAddr::V6(a) => (u128::from(a), false),
-                };
-                (0..=claims.len() + 2)
-                    .filter_map(|offset| start.checked_add(offset as u128))
-                    .filter_map(|n| {
-                        if v4 {
-                            u32::try_from(n).ok().map(|n| IpAddr::V4(Ipv4Addr::from(n)))
-                        } else {
-                            Some(IpAddr::V6(Ipv6Addr::from(n)))
-                        }
-                    })
-                    .find(|address| {
-                        cidr.usable(*address)
+        let actions = match spec.address {
+            Some(address) => {
+                let mut pools = state.pools();
+                pools.sort_by_key(|pool| pool.pool);
+                let chosen = pools
+                    .iter()
+                    .filter(|pool| pool.kind == PoolKind::Member && pool.realm == realm)
+                    .find_map(|pool| {
+                        let cidr = Cidr::new(pool.address, pool.prefix_len).ok()?;
+                        (cidr.usable(address)
                             && !claims
                                 .iter()
-                                .any(|c| c.address == *address && c.realm == realm)
+                                .any(|claim| claim.address == address && claim.realm == realm))
+                        .then_some((pool.pool, address))
                     })
-            };
-            if let Some(address) = candidate {
-                chosen = Some((pool.pool, address));
-                break;
+                    .ok_or(Error::Invalid("NETWORK_NO_ADDRESS"))?;
+                let (pool, address) = chosen;
+                let claim = loop {
+                    if let Some(id) = bee_core::management::AddressClaimId::new(bee_core::random()?)
+                        && !claims.iter().any(|entry| entry.claim == id)
+                    {
+                        break id;
+                    }
+                };
+                vec![
+                    Action::AddMember(member),
+                    Action::ReserveAddress(ReserveAddress {
+                        claim,
+                        realm,
+                        pool,
+                        node,
+                        address,
+                        kind: AddressClaimKind::Static,
+                        generation: 1,
+                        valid_until: PERMANENT,
+                    }),
+                ]
             }
-        }
-        let (pool, address) = chosen.ok_or(Error::Invalid("NETWORK_NO_ADDRESS"))?;
-        let claim = loop {
-            if let Some(id) = bee_core::management::AddressClaimId::new(bee_core::random()?)
-                && !claims.iter().any(|entry| entry.claim == id)
-            {
-                break id;
+            None => {
+                if !state
+                    .pools()
+                    .iter()
+                    .any(|pool| pool.kind == PoolKind::Member && pool.realm == realm)
+                {
+                    return Err(Error::Invalid("NETWORK_NO_ADDRESS"));
+                }
+                vec![
+                    Action::AddMember(member),
+                    Action::GrantCapability(GrantCapability {
+                        subject: principal_id(&subject),
+                        mask: ALLOCATE_ADDRESSES,
+                        scope: Scope::Network,
+                        not_before: now,
+                        expires: PERMANENT,
+                    }),
+                ]
             }
         };
-        let actions = [
-            Action::AddMember(AddMember {
-                group,
-                node,
-                expires: PERMANENT,
-                relay: spec.relay,
-                data: spec.access != MemberAccess::NoData,
-            }),
-            Action::ReserveAddress(ReserveAddress {
-                claim,
-                realm,
-                pool,
-                node,
-                address,
-                kind: AddressClaimKind::Static,
-                generation: 1,
-                valid_until: PERMANENT,
-            }),
-        ];
         for action in actions {
             let op = Op::signed(
                 &authority,
@@ -320,8 +318,7 @@ fn issue(
         .find(|claim| {
             claim.node == node && claim.realm == realm && claim.kind == AddressClaimKind::Static
         })
-        .ok_or(Error::Invalid("NETWORK_MEMBER_NO_ADDRESS"))?
-        .address;
+        .map(|claim| claim.address);
     let revision = reserve_revision(&directory, &node, refresh)?;
     let (invite, certificate) = issue_tickets(
         &authority,

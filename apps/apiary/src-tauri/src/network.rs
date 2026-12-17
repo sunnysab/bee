@@ -106,7 +106,9 @@ fn issued(value: bee_provision::MemberPackage) -> IssuedPackage {
     IssuedPackage {
         directory: value.directory.to_string_lossy().into_owned(),
         node_id: hex(&value.node_id),
-        address: value.address.to_string(),
+        address: value
+            .address
+            .map_or_else(|| "未分配".to_owned(), |address| address.to_string()),
         revision: value.revision,
     }
 }
@@ -263,7 +265,7 @@ mod tests {
         fs::remove_file(net.join("escape")).unwrap();
         let package = root.join("package");
         let add = apiary_network_member_add(net.clone(), public.clone(), package.clone()).unwrap();
-        assert_eq!(add.address, "10.94.0.1");
+        assert_eq!(add.address, "未分配");
         let refresh =
             apiary_network_member_refresh(net.clone(), public, root.join("refresh")).unwrap();
         assert_eq!(refresh.revision, add.revision + 2);
