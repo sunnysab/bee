@@ -1,9 +1,10 @@
 //! Minimal public Guest proof closure; never ordinary Guest membership or a directory dump.
-use bee_core::RpcFailure;
 use super::super::{
-    runtime::{decode, hex, keys, number, text},
+    runtime::{decode, keys, number, text},
     *,
 };
+use crate::management_rpc::{GuestBundle, GuestBundleAddresses, GuestBundlePolicy};
+use bee_core::RpcFailure;
 use bee_core::membership::TICKET_LEN;
 use bee_core::service::{
     channel::{GuestVerifier, VerifiedGuestContext},
@@ -11,7 +12,9 @@ use bee_core::service::{
     guest::State as Guests,
 };
 use bee_wire::control::SERVICE_OBJECT_MAX;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, Ipv6Addr},
@@ -247,7 +250,8 @@ impl Node {
         self.guest_capability(grant, index, wall, now)?;
         // Before the immutable plane borrow: a managed Member persists its own ACTIVE pair here.
         let addresses = self.guest_address_pair(grant, index, wall, now)?;
-        self.export_guest_bundle(grant, index, addresses)
+        serde_json::to_value(self.export_guest_bundle_record(grant, index, addresses)?)
+            .map_err(|_| bad())
     }
 
     pub(in crate::service) fn guest_bundle_descriptor(&self, grant: [u8; 32]) -> Result<Grant> {
@@ -272,7 +276,7 @@ impl Node {
         wall: u64,
         now: u64,
         include_addresses: bool,
-    ) -> Result<Value> {
+    ) -> Result<GuestBundle> {
         let plane = self
             .service_plane
             .as_ref()
@@ -291,15 +295,15 @@ impl Node {
         } else {
             None
         };
-        self.export_guest_bundle(grant, index, addresses)
+        self.export_guest_bundle_record(grant, index, addresses)
     }
 
-    fn export_guest_bundle(
+    fn export_guest_bundle_record(
         &self,
         grant: [u8; 32],
         index: usize,
         addresses: Option<(Ipv4Addr, Ipv6Addr)>,
-    ) -> Result<Value> {
+    ) -> Result<GuestBundle> {
         let plane = self.service_plane.as_ref().ok_or_else(bad)?;
         let members = &self.enrollment.as_ref().ok_or_else(bad)?.members;
         let (record, descriptor) = plane.guests.grant_record(grant)?;
@@ -329,21 +333,31 @@ impl Node {
         }
         let tickets = needed
             .into_iter()
-            .map(|id| {
-                members
-                    .ticket(&id)
-                    .ok_or_else(bad)?
-                    .encode()
-                    .map(|b| json!(hex(&b)))
+            .map(|id| members.ticket(&id).ok_or_else(bad)?.encode())
+            .collect::<Result<Vec<_>>>()?;
+        let policies = selected
+            .values()
+            .map(|row| {
+                Ok(GuestBundlePolicy {
+                    record: row.record.encode()?,
+                    ticket: row.ticket.encode()?,
+                    expired: row.expired,
+                    historical: row.historical,
+                })
             })
             .collect::<Result<Vec<_>>>()?;
-        let rows=selected.values().map(|r|Ok(json!({"record":hex(&r.record.encode()?),"ticket":hex(&r.ticket.encode()?),"expired":r.expired,"historical":r.historical}))).collect::<Result<Vec<Value>>>()?;
-        let mut bundle = json!({"format":BUNDLE_FORMAT,"network":hex(&self.trust.network),"grant":hex(&record.encode()?),"cap_index":index,"tickets":tickets,"policies":rows});
-        if let Some((ipv4, ipv6)) = addresses {
-            // Selection only: the signed closure above stays the single eligibility source.
-            bundle["guest_addresses"] = json!({"ipv4":ipv4.to_string(),"ipv6":ipv6.to_string()});
-        }
-        if bundle.to_string().len() > bee_wire::guest::refresh::MAX_BUNDLE {
+        let bundle = GuestBundle {
+            format: BUNDLE_FORMAT.to_owned(),
+            network: self.trust.network,
+            grant: record.encode()?,
+            cap_index: index,
+            tickets,
+            policies,
+            guest_addresses: addresses.map(|(ipv4, ipv6)| GuestBundleAddresses { ipv4, ipv6 }),
+        };
+        if serde_json::to_vec(&bundle).map_err(|_| bad())?.len()
+            > bee_wire::guest::refresh::MAX_BUNDLE
+        {
             return Err(Error::Rpc(RpcFailure::GuestProofResourceLimit));
         }
         Ok(bundle)

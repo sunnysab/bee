@@ -1,7 +1,7 @@
 //! Owner-side compare-and-swap of the local TOML declaration.
-use bee_core::RpcFailure;
 use super::{connectivity, member_config, runtime};
 use crate::{Node, fs::read_protected as protected};
+use bee_core::RpcFailure;
 use bee_core::{Error, Result};
 use serde_json::{Value, json};
 use std::{
@@ -231,10 +231,10 @@ impl Reload {
                 "kernel_relay" | "kernel_endpoint" => {
                     let (name, mode) = match field.as_str() {
                         "kernel_relay" if node.dedicated_relay() => {
-                            ("kernel_relay", crate::dco::Mode::Relay)
+                            ("kernel_relay", bee_platform::dco::Mode::Relay)
                         }
                         "kernel_endpoint" if node.endpoint_configured() => {
-                            ("kernel_endpoint", crate::dco::Mode::Endpoint)
+                            ("kernel_endpoint", bee_platform::dco::Mode::Endpoint)
                         }
                         _ => return Err(Error::Rpc(RpcFailure::RestartRequired)),
                     };
@@ -372,7 +372,8 @@ impl Reload {
             &self.bind_interfaces,
         )?;
         if dataplane.is_some_and(|s| {
-            s.mode == crate::dco::Mode::Endpoint && s.requested != crate::dco::Preference::Userspace
+            s.mode == bee_platform::dco::Mode::Endpoint
+                && s.requested != crate::dco::Preference::Userspace
         }) && !acl.is_empty()
         {
             return Err(Error::Rpc(RpcFailure::DcoIncompatibleConfig));
@@ -610,13 +611,15 @@ impl Reload {
         }
         if let Some(selection) = candidate.dataplane {
             let result = match selection.mode {
-                crate::dco::Mode::Relay => node
+                bee_platform::dco::Mode::Relay => node
                     .set_relay_backend(selection.relay_backend(), context.wall, context.now)
                     .map_err(|_| "RELAY_ACTIVATION_FAILED"),
-                crate::dco::Mode::Endpoint if self.failed_bootstraps && selection.kernel() => {
+                bee_platform::dco::Mode::Endpoint
+                    if self.failed_bootstraps && selection.kernel() =>
+                {
                     Err("BOOTSTRAP_ACTIVATION_FAILED")
                 }
-                crate::dco::Mode::Endpoint => node
+                bee_platform::dco::Mode::Endpoint => node
                     .set_endpoint_backend(selection.kernel(), context.wall, context.now)
                     .map_err(|_| "ENDPOINT_ACTIVATION_FAILED"),
             };

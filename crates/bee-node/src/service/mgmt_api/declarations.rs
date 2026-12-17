@@ -1,11 +1,9 @@
 //! 根据已确认治理视图生成管理响应。游标与响应大小由分派器统一处理。
 use super::{BAD, encode, member_value};
-use crate::{
-    management_rpc::{
-        AclRuleRecord, AddressClaimRecord, CommitDto, ConnectivityPolicyRecord,
-        EXPORT_CHUNK_BYTES, FirewallRuleRecord, Method, NetworkExportChunk,
-        NodeAclRuleRecord, PacketAclRuleRecord, PoolRecord,
-    },
+use crate::management_rpc::{
+    AclRuleRecord, AddressClaimRecord, CommitDto, ConnectivityPolicyRecord, EXPORT_CHUNK_BYTES,
+    FirewallRuleRecord, Method, NetworkExportChunk, NodeAclRuleRecord, PacketAclRuleRecord,
+    PoolRecord,
 };
 use bee_core::{
     Result,
@@ -68,9 +66,7 @@ pub(super) fn page(
         Method::ManagementCommits => page.encode(state.retained_commits(), |commit| {
             encode(CommitDto::try_from(commit.clone())?)
         }),
-        Method::MembersList => page.encode(state.configured_members(), |member| {
-            member_value(member)
-        }),
+        Method::MembersList => page.encode(state.configured_members(), member_value),
         Method::AclRules => {
             let nodes = state.iter_rules().map(Rule::Node);
             let packets = state
@@ -78,17 +74,14 @@ pub(super) fn page(
                 .map(|(rule, op)| Rule::Packet(rule, op));
             page.encode(nodes.chain(packets), rule_value)
         }
-        Method::IpamPools => page.encode(state.iter_pools(), |pool| {
-            encode(PoolRecord::from(pool))
-        }),
+        Method::IpamPools => page.encode(state.iter_pools(), |pool| encode(PoolRecord::from(pool))),
         Method::IpamClaims => page.encode(state.iter_claims(), |claim| {
             encode(AddressClaimRecord::from(claim))
         }),
-        Method::ManagementConnectivityPolicies => {
-            page.encode(state.configured_connectivity_policies(), |policy| {
+        Method::ManagementConnectivityPolicies => page
+            .encode(state.configured_connectivity_policies(), |policy| {
                 encode(ConnectivityPolicyRecord::from(policy))
-            })
-        }
+            }),
         Method::ManagementFirewallRules => {
             page.encode(state.configured_all_firewall_rules(), |(rule, op)| {
                 encode(FirewallRuleRecord {

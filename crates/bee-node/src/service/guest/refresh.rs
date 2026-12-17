@@ -53,7 +53,7 @@ pub(in crate::service::guest) fn answer(
     // No state advancement, claims, or initial admission (and no Consent installation).
     // A refresh is only offered by a managed receiver with its own confirmed cap pair.
     let bundle = node.guest_bundle_read(current, usize::from(query.index), wall, now, true)?;
-    if bundle.get("guest_addresses").is_none() {
+    if bundle.guest_addresses.is_none() {
         return Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"));
     }
     let expires = wall

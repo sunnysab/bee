@@ -169,9 +169,7 @@ pub(super) fn parse(bytes: &[u8], typed_only: bool) -> Option<std::result::Resul
                         "Invalid request",
                     ));
                 }
-                if !typed_only
-                    && !method.is_some_and(Method::is_public_read)
-                {
+                if !typed_only && !method.is_some_and(Method::is_public_read) {
                     Err(error(
                         json!(request.id),
                         "UNSUPPORTED",
@@ -237,9 +235,7 @@ fn failure(id: Value, failure: Error) -> Value {
             ..
         } => RpcFailure::RejoinPublishUncertain,
         Error::OutcomeUnknown { .. } => RpcFailure::ResultUnknown,
-        Error::Io(_) | Error::Wire(_) | Error::Control(_) | Error::Noise(_) => {
-            RpcFailure::Internal
-        }
+        Error::Io(_) | Error::Wire(_) | Error::Control(_) | Error::Noise(_) => RpcFailure::Internal,
     };
     let message = category.to_string();
     error_with_reason(id, category.code(), reason, &message)
@@ -314,8 +310,8 @@ impl Trail {
     }
 
     fn append(&mut self, wall: u64, terminal: audit::Terminal) -> Result<()> {
-        let method = audit::Method::from_rpc(self.method)
-            .expect("keyed method is in the fixed audit set");
+        let method =
+            audit::Method::from_rpc(self.method).expect("keyed method is in the fixed audit set");
         let Some(audit) = self.audit.as_mut() else {
             return Ok(());
         };
@@ -708,7 +704,7 @@ struct TransitIssue {
 }
 
 impl TransitIssue {
-    fn issue(self, node: &Node, wall: u64, now: u64) -> Result<Value> {
+    fn issue(self, node: &Node, wall: u64, now: u64) -> Result<TransitGrantIssued> {
         let delegation = node.transit_delegation(self.audience.0, self.declaration.0)?;
         let scope = bee_core::peering::transit::TransitScope::for_declaration(
             &delegation.declaration,
@@ -720,11 +716,14 @@ impl TransitIssue {
             return Err(Error::Rpc(RpcFailure::StaleVersion));
         }
         let grant = node.issue_transit_grant(self.holder.0, scope, wall, now)?;
-        Ok(json!({
-            "grant": hex(&grant.encode()?), "holder": self.holder,
-            "revision": Decimal(grant.revision), "ticket_revision": Decimal(grant.ticket_revision),
-            "not_before": Decimal(grant.not_before), "expires": Decimal(grant.expires)
-        }))
+        Ok(TransitGrantIssued {
+            holder: self.holder.0,
+            revision: grant.revision,
+            ticket_revision: grant.ticket_revision,
+            not_before: grant.not_before,
+            expires: grant.expires,
+            grant: Some(grant.encode()?.try_into().map_err(|_| INTERNAL)?),
+        })
     }
 }
 
@@ -737,9 +736,7 @@ fn parse_submit(method: Method, params: Value) -> Result<(Op, Option<String>)> {
     let op: Op = signed_op.into();
     match (method, &op.action) {
         (Method::MembersAdd, Action::AddMember(_))
-        | (Method::MembersRemove, Action::RemoveMember(_)) => {
-            Ok((op, None))
-        }
+        | (Method::MembersRemove, Action::RemoveMember(_)) => Ok((op, None)),
         _ => Err(BAD),
     }
 }
@@ -1183,8 +1180,9 @@ impl Dispatcher {
             context.wall = management_wall(context.node, context.wall, context.now);
         }
         let identity = idempotency_key.as_ref().and_then(|key| {
-            admin
-                .map(|admin| request_journal::identity(&admin.network, &admin.public, method.as_str(), key))
+            admin.map(|admin| {
+                request_journal::identity(&admin.network, &admin.public, method.as_str(), key)
+            })
         });
         let digest = identity.as_ref().map(|_| digest(&params));
         let recorded = (method.is_proposal() || method.is_object_write())
@@ -1317,8 +1315,8 @@ impl Dispatcher {
             };
             let worker_key = key.clone();
             let principal = principal_id(&admin.expect("keyed write requires an admin").public).0;
-            let audit_method = audit::Method::from_rpc(method)
-                .expect("keyed method is in the fixed audit set");
+            let audit_method =
+                audit::Method::from_rpc(method).expect("keyed method is in the fixed audit set");
             let mut audit = self.audit.take();
             let stopping = method == Method::NodeStop;
             let worker = tokio::task::spawn_blocking(move || {
@@ -1405,8 +1403,8 @@ impl Dispatcher {
             idempotency_key,
             params,
         } = typed(params)?;
-        let Some(method) = Method::parse(&method)
-            .filter(|method| audit::Method::from_rpc(*method).is_some())
+        let Some(method) =
+            Method::parse(&method).filter(|method| audit::Method::from_rpc(*method).is_some())
         else {
             return Err(BAD);
         };
@@ -1447,16 +1445,17 @@ impl Dispatcher {
             return Err(Error::Rpc(RpcFailure::IdempotencyConflict));
         }
         if let Some(response) = &entry.outcome {
-            if let Some(value) = response.get("result") {
-                let mut outcome = json!({"state":"succeeded","result":value});
-                if let Some(op_id) = value.get("op_id") {
-                    outcome["op_id"] = op_id.clone();
-                }
-                return Ok(outcome);
+            if let Some(result) = response.get("result") {
+                return encode(RequestResult::Succeeded {
+                    op_id: result.get("op_id").cloned(),
+                    result: result.clone(),
+                });
             }
-            return Ok(json!({"state":"failed","error":response["error"]}));
+            let error = serde_json::from_value::<RequestError>(response["error"].clone())
+                .map_err(|_| INTERNAL)?;
+            return encode(RequestResult::Failed { error });
         }
-        Ok(json!({"state":"unknown"}))
+        encode(RequestResult::Unknown)
     }
 
     fn finish_intent(
@@ -1573,8 +1572,8 @@ impl Dispatcher {
                     .map(|publish| tokio::task::spawn_blocking(move || (None, publish())))
             } else {
                 let network = context.node.trust.network;
-                admin_artifacts::issuance(params, method == Method::TicketsRevoke, network).and_then(
-                    |(reference, claims)| {
+                admin_artifacts::issuance(params, method == Method::TicketsRevoke, network)
+                    .and_then(|(reference, claims)| {
                         let mut authority = self
                             .authority
                             .take()
@@ -1583,8 +1582,7 @@ impl Dispatcher {
                             let result = authority.sign(reference, claims, wall);
                             (Some(authority), result)
                         }))
-                    },
-                )
+                    })
             };
             match worker {
                 Ok(worker) => {
@@ -1666,8 +1664,10 @@ impl Dispatcher {
                 // 服务与访客对象共用一个存储 worker；忙碌是可重试的暂时状态。
                 let retryable = matches!(
                     (trail.method, &err),
-                    (Method::ConnectivityStun, Error::Rpc(RpcFailure::StunRateLimited))
-                        | (Method::RejoinPrepare, Error::Rpc(RpcFailure::RejoinBusy))
+                    (
+                        Method::ConnectivityStun,
+                        Error::Rpc(RpcFailure::StunRateLimited)
+                    ) | (Method::RejoinPrepare, Error::Rpc(RpcFailure::RejoinBusy))
                 ) || (trail.method.is_reload()
                     && matches!(&err, Error::Rpc(RpcFailure::ReloadBusy)))
                     || (trail.method.is_proposal()
@@ -1759,11 +1759,16 @@ impl Dispatcher {
                         Ok(attempt) => self.finish_intent(request, attempt, context),
                         Err(err) => {
                             self.records = self.journal.as_ref().map(Journal::view);
-                            let response = if matches!(err, Error::Rpc(RpcFailure::ResourceExhausted)) {
-                                failure(request.id, err)
-                            } else {
-                                error(request.id, "INTERNAL", "Request was not sent to the owner")
-                            };
+                            let response =
+                                if matches!(err, Error::Rpc(RpcFailure::ResourceExhausted)) {
+                                    failure(request.id, err)
+                                } else {
+                                    error(
+                                        request.id,
+                                        "INTERNAL",
+                                        "Request was not sent to the owner",
+                                    )
+                                };
                             let _ = request.reply.send(response);
                             None
                         }
@@ -2082,9 +2087,10 @@ impl Dispatcher {
                     .count()
                     >= 4
             {
-                let _ = waiter
-                    .reply
-                    .send(failure(waiter.id, Error::Rpc(RpcFailure::ResourceExhausted)));
+                let _ = waiter.reply.send(failure(
+                    waiter.id,
+                    Error::Rpc(RpcFailure::ResourceExhausted),
+                ));
             } else {
                 self.waiters.push(waiter);
             }
@@ -2340,7 +2346,7 @@ impl Dispatcher {
                     platform: node.platform_status(now),
                     alias: Some(node.alias.clone()),
                     ready: Some(true),
-                    peers: Some(super::runtime::peer_status(node)),
+                    peers: Some(crate::status::peer_status(node)),
                     management: Some(management_status(node)),
                     peering: Some(super::runtime::peering_status(node, wall, now, target)),
                     head: Some(node.management_state().map(head_ref)),
@@ -2373,7 +2379,12 @@ impl Dispatcher {
                     return Err(BAD);
                 }
                 let started = node.bench_start(peer, channel, now)?;
-                Ok(json!({"run_id":started["run_id"],"state":"started"}))
+                let run_id = decode::<4>(started["run_id"].as_str().ok_or(INTERNAL)?)
+                    .map_err(|_| INTERNAL)?;
+                encode(BenchStarted {
+                    run_id,
+                    state: BenchStartState::Started,
+                })
             }
             Method::NodeBenchStatus => {
                 let p: BenchStatus = typed(params)?;
@@ -2381,13 +2392,11 @@ impl Dispatcher {
                 if id == 0 {
                     return Err(BAD);
                 }
-                node.typed_bench_status(id)
+                encode(node.typed_bench_status(id)?)
             }
-            Method::GuestResource => {
-                encode(GuestResourceStatus {
-                    resource_id: guest_resource(&params, node.trust.network)?,
-                })
-            }
+            Method::GuestResource => encode(GuestResourceStatus {
+                resource_id: guest_resource(&params, node.trust.network)?,
+            }),
             Method::GuestBundle => {
                 let p = guest_bundle(params)?;
                 let state = authorized(node)?;
@@ -2397,9 +2406,15 @@ impl Dispatcher {
                     Scope::Network,
                     wall,
                 );
-                Ok(
-                    json!({"bundle":node.guest_bundle_read(p.grant.0, usize::from(p.index), wall, now, include_addresses)?}),
-                )
+                encode(GuestBundleResult {
+                    bundle: node.guest_bundle_read(
+                        p.grant.0,
+                        usize::from(p.index),
+                        wall,
+                        now,
+                        include_addresses,
+                    )?,
+                })
             }
             Method::GuestPrepareAddresses => {
                 let p = guest_bundle(params)?;
@@ -2413,7 +2428,9 @@ impl Dispatcher {
                     },
                 })
             }
-            Method::PeeringTransitIssue => typed::<TransitIssue>(params)?.issue(node, wall, now),
+            Method::PeeringTransitIssue => {
+                encode(typed::<TransitIssue>(params)?.issue(node, wall, now)?)
+            }
             Method::TicketsInspect => admin_artifacts::inspect(params, node, wall),
             Method::TicketsAdmit => admin_artifacts::admit(params, node, wall, now),
             Method::RejoinPrepare => self.rejoin.prepare(
@@ -2505,8 +2522,7 @@ impl Dispatcher {
                     if admin.is_none_or(|access| access.public != public) {
                         return Err(DENIED);
                     }
-                    head.next_author_seq =
-                        Some(state.next_author_sequence(principal_id(&public))?);
+                    head.next_author_seq = Some(state.next_author_sequence(principal_id(&public))?);
                 }
                 encode(head)
             }
@@ -2590,11 +2606,7 @@ impl Dispatcher {
                     crate::management::log_governance_action(&action, "rejected", Some(reason));
                 }
                 submitted?;
-                encode(QueuedSubmission {
-                    op_id: id,
-                    state: OperationState::Queued,
-                    committed: false,
-                })
+                encode(QueuedSubmission::new(id))
             }
             Method::MembersGet => {
                 fields(&params, &["node"])?;
@@ -2694,10 +2706,7 @@ impl Dispatcher {
                     .into_iter()
                     .map(|(object_id, index)| GuestBindingStatus { object_id, index })
                     .collect::<Vec<_>>();
-                encode(GuestStatus {
-                    resource,
-                    bindings,
-                })
+                encode(GuestStatus { resource, bindings })
             }
             // Exposure 启停只改本机运行表。启动沿用授权时同一映射：plan、来源、期限和原生
             // permit 都由既有 owner 路径给出，plan 解析出的服务与授权范围不同即拒绝。
@@ -2768,14 +2777,10 @@ impl Dispatcher {
             Method::ObservabilityStatistics => {
                 fields(&params, &[])?;
                 let snapshot = node.statistics_registry().snapshot(wall, now);
-                Ok(json!({
-                    "mode":self.statistics_mode,
-                    "snapshot":snapshot,
-                    "counter_names":crate::telemetry::Counter::ALL.map(|counter|counter.name()).to_vec(),
-                    "gauge_names":crate::telemetry::Gauge::ALL.map(|gauge|gauge.name()),
-                    "histogram_bounds_us":crate::telemetry::BOUNDS_US,
-                    "transport_order":bee_core::transport::TransportKind::NAMES,
-                }))
+                encode(crate::management_rpc::observability_statistics(
+                    self.statistics_mode,
+                    snapshot,
+                )?)
             }
             Method::ManagementCommits
             | Method::ManagementFirewallRules
@@ -3074,26 +3079,55 @@ impl Dispatcher {
                 Method::ObservabilityNodes => {
                     let state = state.ok_or(UNAVAILABLE)?;
                     let mut nodes = BTreeMap::new();
-                    nodes.insert(node.id(), json!({
-                        "node_id":hex(&node.id()), "network":view["network"], "epoch":view["epoch"],
-                        "head_seq":view["head_seq"], "head_id":view["head_id"], "digest":view["digest"],
-                        "ready":node.management_ready(), "address_forwarding_ready":node.managed_business_ready(),"kernel_route_version":node.kernel_route_version(),"business_materialized":node.kernel_route_version().is_some(),
-                        "source":"local"}));
+                    let (seq, head) = state.head();
+                    nodes.insert(
+                        node.id(),
+                        ObservabilityNodeRecord {
+                            node_id: node.id(),
+                            network: state.network(),
+                            epoch: Some(state.epoch()),
+                            head_seq: Some(seq),
+                            head_id: Some(head),
+                            digest: Some(state.digest()?),
+                            ready: Some(node.management_ready()),
+                            address_forwarding_ready: Some(node.managed_business_ready()),
+                            kernel_route_version: node.kernel_route_version(),
+                            business_materialized: Some(node.kernel_route_version().is_some()),
+                            source: ObservabilityNodeSource::Local,
+                            member: None,
+                        },
+                    );
                     for member in state.configured_members() {
                         if member.node != node.id() && state.member(&member.node, wall).is_some() {
                             let node_id = member.node;
-                            let record = member_value(member)?;
-                            nodes.insert(node_id, json!({
-                                "node_id":hex(&node_id), "network":view["network"], "epoch":Value::Null,
-                                "head_seq":Value::Null, "head_id":Value::Null, "digest":Value::Null,
-                                "ready":Value::Null, "business_materialized":Value::Null,
-                                "source":"local_governance", "member":record}));
+                            nodes.insert(
+                                node_id,
+                                ObservabilityNodeRecord {
+                                    node_id,
+                                    network: state.network(),
+                                    epoch: None,
+                                    head_seq: None,
+                                    head_id: None,
+                                    digest: None,
+                                    ready: None,
+                                    address_forwarding_ready: None,
+                                    kernel_route_version: None,
+                                    business_materialized: None,
+                                    source: ObservabilityNodeSource::LocalGovernance,
+                                    member: Some(MemberRecord::from(member)),
+                                },
+                            );
                         }
                     }
-                    nodes.into_values().collect()
+                    nodes
+                        .into_values()
+                        .map(encode)
+                        .collect::<Result<Vec<_>>>()?
                 }
                 // 一次性快照：item 恒为 1，`routing` 为 null 表示本机未启用路由广告。
-                Method::ObservabilityRouting => vec![json!({"routing": runtime::routing_view(node)})],
+                Method::ObservabilityRouting => vec![encode(ObservabilityRoutingRecord {
+                    routing: node.routing_observation().map(RoutingObservation::from),
+                })?],
                 _ => topology_values(node, wall, now)?,
             }
         } else {
@@ -3823,7 +3857,10 @@ pub(super) fn management_status(node: &Node) -> ManagementStatus {
         )) => (Some(ManagementExhaustion::Image), None),
         Some(bee_core::management::Termination::Capacity(
             bee_core::management::CapacityKind::Table(table),
-        )) => (Some(ManagementExhaustion::Table), Some(table.name().to_owned())),
+        )) => (
+            Some(ManagementExhaustion::Table),
+            Some(table.name().to_owned()),
+        ),
         _ => (None, None),
     };
     let capacity = usage.map(|usage| ManagementCapacity {
@@ -3874,10 +3911,9 @@ fn op_status(node: &Node, id: &OpId) -> Outcome {
     let state = committed(node)?;
     let seq = state.op_sequence(id);
     let commit = seq.and_then(|seq| {
-        state.commit_id(seq).map(|commit_id| OperationCommit {
-            seq,
-            commit_id,
-        })
+        state
+            .commit_id(seq)
+            .map(|commit_id| OperationCommit { seq, commit_id })
     });
     let state_name = if seq.is_some() {
         OperationState::Committed

@@ -6,8 +6,13 @@
 //!
 //! 发送端与接收端都只按首块到末块这段窗口计时。时长在线上以整毫秒传，窗口不足一毫秒时
 //! 不给速率；短窗口不是稳态结果，也不是链路容量。
-use bee_core::RpcFailure;
+#[cfg(target_os = "linux")]
+use crate::management_rpc::{
+    BenchMeasurement, BenchMeasurementStatus, BenchReceive, BenchReply, BenchRoute, BenchRtt,
+    BenchRunState, BenchSent, BenchStatus,
+};
 use crate::{IngressMode, Node, ReadyTransport, TransportKind};
+use bee_core::RpcFailure;
 use bee_core::{EpochId, Error, NodeId, Result};
 use bee_wire::bench::{BenchMessage, MAX_CHUNK, Receive};
 use serde_json::{Value, json};
@@ -361,8 +366,7 @@ impl Node {
             let wire_run = u32::from_be_bytes(bee_core::random::<4>()?);
             selected.push((path, wire_run));
         }
-        self.bench
-            .start(id, peer, selected, now)?;
+        self.bench.start(id, peer, selected, now)?;
         Ok(json!({"event":"bench_started","run_id":format!("{id:08x}"),"peer":hex(&peer)}))
     }
 
@@ -373,9 +377,9 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn typed_bench_status(&self, id: u32) -> Result<Value> {
+    pub(crate) fn typed_bench_status(&self, id: u32) -> Result<BenchStatus> {
         self.bench
-            .status(id, true)
+            .typed_status(id)
             .ok_or(Error::Rpc(RpcFailure::BenchRunNotFound))
     }
 
@@ -851,5 +855,100 @@ impl State {
         Some(
             json!({"event":"bench_status","run_id":format!("{:08x}",run.id),"peer":hex(&run.peer),"done":run.current == run.channels.len(),"channels":channels}),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn typed_status(&self, id: u32) -> Option<BenchStatus> {
+        let run = self.run.as_ref().filter(|run| run.id == id)?;
+        let state = if run.current != run.channels.len() {
+            BenchRunState::Running
+        } else if run.channels.iter().all(|channel| channel.error.is_some()) {
+            BenchRunState::Failed
+        } else {
+            BenchRunState::Completed
+        };
+        Some(BenchStatus {
+            run_id: run.id.to_be_bytes(),
+            state,
+            measurements: run
+                .channels
+                .iter()
+                .map(|channel| measurement_record(run.peer, channel))
+                .collect(),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn measurement_record(peer: NodeId, channel: &Channel) -> BenchMeasurement {
+    let status = match channel.phase {
+        Phase::Done if channel.error.is_none() => BenchMeasurementStatus::Ok,
+        Phase::Done => BenchMeasurementStatus::Failed,
+        _ => BenchMeasurementStatus::Running,
+    };
+    let rtt_ms = (!channel.rtts.is_empty()).then(|| {
+        let mut samples = channel.rtts.clone();
+        samples.sort_by(f64::total_cmp);
+        let percentile = |n: usize| samples[(samples.len() * n).div_ceil(100).saturating_sub(1)];
+        BenchRtt {
+            p50: percentile(50),
+            p95: percentile(95),
+            sent: channel.ping_sent,
+            received: samples.len(),
+        }
+    });
+    let (lost_chunks, receive) = match channel.receive {
+        Some((bytes, packets, elapsed)) => (
+            Some(channel.chunks.saturating_sub(u32::from(packets))),
+            (elapsed > 0).then(|| BenchReceive {
+                bytes,
+                packets,
+                elapsed_ms: elapsed,
+                mbps: f64::from(bytes) * 8.0 / (f64::from(elapsed) * 1000.0),
+            }),
+        ),
+        None => (None, None),
+    };
+    let offered_mbps = channel
+        .send_window()
+        .filter(|window| window.as_millis() > 0)
+        .map(|window| f64::from(channel.bytes) * 8.0 / (window.as_secs_f64() * 1_000_000.0));
+    let reply = channel
+        .reply
+        .as_ref()
+        .filter(|reply| {
+            channel.reply_varied
+                || reply.next_hop != channel.path.next_hop
+                || reply.transport != channel.path.kind
+        })
+        .map(|reply| BenchReply {
+            transport: reply.transport,
+            next_hop: reply.next_hop,
+            varied: channel.reply_varied,
+        });
+    BenchMeasurement {
+        path: channel.path.path,
+        transport: channel.path.kind,
+        next_hop: channel.path.next_hop,
+        route: if channel.path.next_hop == peer {
+            BenchRoute::Direct
+        } else {
+            BenchRoute::Relay
+        },
+        status,
+        error: channel.error.map(str::to_owned),
+        completed: (channel.phase == Phase::Done)
+            .then(|| channel.completed.map(|stop| stop.code().to_owned()))
+            .flatten(),
+        sent: BenchSent {
+            bytes: channel.bytes,
+            chunks: channel.chunks,
+            window_ms: channel.send_window_ms(),
+        },
+        rtt_ms,
+        lost_chunks,
+        receive,
+        offered_mbps,
+        reply,
     }
 }

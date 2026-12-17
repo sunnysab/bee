@@ -1,7 +1,7 @@
 //! 本地管理请求的有界持久记录。
-use bee_core::RpcFailure;
 use super::{mgmt_api::Unique, runtime};
 use crate::fs::read_protected as protected;
+use bee_core::RpcFailure;
 use bee_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -97,8 +97,15 @@ fn valid_outcome(outcome: &Value) -> bool {
     match (response.get("result"), response.get("error")) {
         (Some(result), None) => result.is_object(),
         (None, Some(error)) => error.as_object().is_some_and(|error| {
-            error.len() == 3
+            (3..=5).contains(&error.len())
+                && error.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "code" | "reason" | "message" | "retryable" | "details"
+                    )
+                })
                 && error.get("code").is_some_and(Value::is_string)
+                && error.get("reason").is_none_or(Value::is_string)
                 && error.get("message").is_some_and(Value::is_string)
                 && error.get("retryable").is_some_and(Value::is_boolean)
         }),

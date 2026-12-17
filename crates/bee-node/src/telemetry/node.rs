@@ -64,7 +64,7 @@ impl Node {
                 })),
             );
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let (pending, leases, claims, committed) = self.management_statistics(wall);
             self.telemetry.set(Gauge::SyncPending, pending as u64);
@@ -82,7 +82,7 @@ impl Node {
                 .map_or(0, |since| now.saturating_sub(since) / 1000);
             self.telemetry.set(Gauge::SyncLagSeconds, lag);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = (wall, now);
     }
 }

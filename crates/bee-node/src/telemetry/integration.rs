@@ -148,7 +148,11 @@ fn stalled_collector_does_not_stop_real_udp_delivery() {
 
 /// A refused Collector must not reach the mapping slot either: the exporter only ever reads a
 /// snapshot, while the mapping tick writes into the same registry with one relaxed atomic add.
-#[cfg(all(feature = "otel", feature = "connectivity-mapping"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "otel",
+    feature = "connectivity-mapping"
+))]
 #[test]
 fn a_failed_collector_does_not_stop_port_mapping() {
     use crate::connectivity::mapping::tests::{

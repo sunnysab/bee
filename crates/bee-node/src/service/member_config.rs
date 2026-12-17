@@ -1,10 +1,9 @@
 //! 成员配置的无写入预检。控制命令继续使用自己的校验入口。
-use bee_core::RpcFailure;
 use super::{connectivity, runtime, transport};
 use crate::{
     MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, bind, enrollment, fs::read_protected as protected,
 };
-use bee_local_config::identity;
+use bee_core::RpcFailure;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     identity::{Identity, node_id},
@@ -15,6 +14,7 @@ use bee_core::{
     },
     policy::{DirectPolicy, TransportPolicy},
 };
+use bee_local_config::identity;
 use bee_local_config::network_config;
 use bee_path::manager::{AggregateConfig, FlowKey, Manager, ScheduleMode};
 use serde_json::Value;
@@ -62,8 +62,8 @@ fn parse_toml(bytes: &[u8]) -> Result<(DocumentMut, Value)> {
             bad()
         }
     })?;
-    let value = bee_local_config::toml_config::value_tree_from_document(&document)
-        .map_err(|_| bad())?;
+    let value =
+        bee_local_config::toml_config::value_tree_from_document(&document).map_err(|_| bad())?;
     Ok((document, value))
 }
 
@@ -582,41 +582,6 @@ pub(super) fn parse_aggregate(
     // The scheduler owns model validation, including the Session replay budget.
     Manager::new([0; 6])?.configure_aggregate(aggregate)?;
     Ok(Some(aggregate))
-}
-
-pub(super) fn statistics_config(value: Option<&Value>) -> Result<(&'static str, Option<&str>)> {
-    let Some(value) = value else {
-        return Ok(("builtin", None));
-    };
-    let field = Field {
-        value,
-        path: "$.statistics".into(),
-    };
-    field.keys(&["mode", "endpoint"])?;
-    let mode = field.child("mode");
-    match mode.text()? {
-        value @ ("off" | "builtin") => {
-            if let Some(endpoint) = field.optional("endpoint") {
-                return Err(endpoint.invalid());
-            }
-            Ok((if value == "off" { "off" } else { "builtin" }, None))
-        }
-        "otel" => {
-            #[cfg(not(feature = "otel"))]
-            {
-                Err(Error::Invalid("OTEL_FEATURE_DISABLED"))
-            }
-            #[cfg(feature = "otel")]
-            {
-                let endpoint = field.child("endpoint");
-                let value = endpoint.text()?;
-                crate::telemetry::otel::endpoint_url(value)
-                    .map_err(|_| endpoint.error("OTEL_BAD_ENDPOINT"))?;
-                Ok(("otel", Some(value)))
-            }
-        }
-        _ => Err(mode.invalid()),
-    }
 }
 
 fn management_config(
@@ -1705,11 +1670,11 @@ fn bootstrap_limits(
     relay: bool,
     endpoint: bool,
     neighbors: usize,
-) -> Option<(crate::dco::Mode, usize)> {
+) -> Option<(bee_platform::dco::Mode, usize)> {
     if relay {
-        Some((crate::dco::Mode::Relay, neighbors))
+        Some((bee_platform::dco::Mode::Relay, neighbors))
     } else {
-        endpoint.then_some((crate::dco::Mode::Endpoint, neighbors))
+        endpoint.then_some((bee_platform::dco::Mode::Endpoint, neighbors))
     }
 }
 
@@ -1721,7 +1686,7 @@ fn compatible_endpoint_pins(pins: &Bootstraps, binds: &[SocketAddr]) -> bool {
     (1..=crate::Node::MAX_KERNEL_ENDPOINTS).contains(&peers)
         && pins.iter().all(|(ticket, endpoints)| {
             (ticket.claims.data || ticket.claims.relay)
-                && crate::dco::compatible_neighbor(*local, endpoints)
+                && bee_platform::dco::compatible_neighbor(*local, endpoints)
         })
 }
 
@@ -1732,14 +1697,14 @@ fn bootstraps(
     roots: &[[u8; 32]],
     binds: &[SocketAddr],
     wall: u64,
-    dco: Option<(crate::dco::Mode, usize)>,
+    dco: Option<(bee_platform::dco::Mode, usize)>,
 ) -> Result<Bootstraps> {
     let mut bootstraps = Vec::new();
     let mut bootstrap_ids = BTreeSet::new();
     let mut lab_endpoints = BTreeSet::new();
     let range = match dco {
-        Some((crate::dco::Mode::Relay, limit)) => 2..=limit,
-        Some((crate::dco::Mode::Endpoint, limit)) => 1..=limit,
+        Some((bee_platform::dco::Mode::Relay, limit)) => 2..=limit,
+        Some((bee_platform::dco::Mode::Endpoint, limit)) => 1..=limit,
         None => 0..=4,
     };
     for bootstrap in cfg.child("bootstraps").array(range)? {
@@ -1763,8 +1728,8 @@ fn bootstraps(
             }
             endpoints.push(address);
         }
-        if matches!(dco, Some((crate::dco::Mode::Relay, _)))
-            && !matches!(binds, [local] if crate::dco::compatible_neighbor(*local, &endpoints))
+        if matches!(dco, Some((bee_platform::dco::Mode::Relay, _)))
+            && !matches!(binds, [local] if bee_platform::dco::compatible_neighbor(*local, &endpoints))
         {
             return Err(bootstrap.error("DCO_INCOMPATIBLE_CONFIG"));
         }
@@ -1827,7 +1792,7 @@ pub(super) struct Config {
     pub statistics_mode: &'static str,
     pub statistics_endpoint: Option<String>,
     pub path_mode: ScheduleMode,
-    pub dataplane: Option<(crate::dco::Mode, crate::dco::Preference)>,
+    pub dataplane: Option<(bee_platform::dco::Mode, crate::dco::Preference)>,
     pub aggregate: Option<AggregateConfig>,
     pub exposure_enabled: bool,
     pub management: bee_local_config::management_store::Config,
@@ -2012,8 +1977,9 @@ impl Config {
             .get("routing")
             .map(|_| routing_config(cfg.child("routing")))
             .transpose()?;
-        let (statistics_mode, statistics_endpoint) = statistics_config(value.get("statistics"))?;
-        let statistics_endpoint = statistics_endpoint.map(str::to_owned);
+        let statistics = crate::telemetry::config::parse(value.get("statistics"))?;
+        let statistics_mode = statistics.mode();
+        let statistics_endpoint = statistics.endpoint().map(str::to_owned);
         let path_mode = parse_path_mode(value.get("path_mode"))?;
         let aggregate = parse_aggregate(value.get("aggregate"), path_mode)?;
         let exposure_enabled = cfg
@@ -2311,8 +2277,10 @@ impl Config {
             statistics_endpoint,
             path_mode,
             dataplane: relay_backend
-                .map(|backend| (crate::dco::Mode::Relay, backend))
-                .or_else(|| endpoint_backend.map(|backend| (crate::dco::Mode::Endpoint, backend))),
+                .map(|backend| (bee_platform::dco::Mode::Relay, backend))
+                .or_else(|| {
+                    endpoint_backend.map(|backend| (bee_platform::dco::Mode::Endpoint, backend))
+                }),
             aggregate,
             exposure_enabled,
             management,

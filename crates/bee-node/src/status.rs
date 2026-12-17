@@ -1,11 +1,12 @@
 //! Linux 和 Windows 的成员状态。只公开资源计数，不暴露缓存的报文。
 use crate::{
-    Node, Resources,
+    Node, ReadyTransport, Resources,
     autonomy::PunchStatus,
-    management_rpc::Hex,
+    management_rpc::{Hex, hex},
 };
 use bee_core::{NetworkId, NodeId, management::CommitId};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
@@ -31,16 +32,11 @@ mod id {
 mod decimal_text {
     use super::*;
 
-    pub fn serialize<S: serde::Serializer>(
-        value: &u64,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: serde::Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(value)
     }
 
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<u64, D::Error> {
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
         String::deserialize(deserializer)?
             .parse()
             .map_err(serde::de::Error::custom)
@@ -82,7 +78,9 @@ mod nested_id {
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Option<[u8; 32]>>, D::Error> {
-        Ok(Some(Option::<Hex<32>>::deserialize(deserializer)?.map(|id| id.0)))
+        Ok(Some(
+            Option::<Hex<32>>::deserialize(deserializer)?.map(|id| id.0),
+        ))
     }
 }
 
@@ -185,11 +183,7 @@ pub struct NodeStatusResponse {
     pub management: Option<ManagementStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peering: Option<PeeringStatus>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "nested_head"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "nested_head")]
     pub head: Option<Option<HeadRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<Vec<SocketAddr>>,
@@ -317,23 +311,11 @@ pub struct PeeringMapping {
     pub control: Option<PeeringControlStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmtu: Option<PeeringPmtuStatus>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "nested_id"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "nested_id")]
     pub selected_gateway: Option<Option<NodeId>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "nested_id"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "nested_id")]
     pub selected_context: Option<Option<[u8; 32]>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "nested_id"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "nested_id")]
     pub recovering_gateway: Option<Option<NodeId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_candidates: Option<Vec<PeerGatewayCandidate>>,
@@ -605,6 +587,23 @@ pub enum KernelDataplaneStatus {
     },
 }
 
+#[cfg(target_os = "linux")]
+impl From<bee_platform::dco::DataplaneStatistics> for KernelDataplaneStatus {
+    fn from(value: bee_platform::dco::DataplaneStatistics) -> Self {
+        let mode = match value.mode {
+            bee_platform::dco::DataplaneMode::Unbound => KernelDataplaneMode::Unbound,
+            bee_platform::dco::DataplaneMode::Relay => KernelDataplaneMode::Relay,
+            bee_platform::dco::DataplaneMode::Endpoint => KernelDataplaneMode::Endpoint,
+        };
+        Self::Available {
+            mode,
+            active: value.active,
+            active_endpoints: value.active_endpoints,
+            counters: value.counters,
+        }
+    }
+}
+
 /// `node.status` 响应中的平台数据面扩展视图。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformStatus {
@@ -659,11 +658,252 @@ impl Node {
     pub fn platform_status(&self, now: u64) -> PlatformStatus {
         let route_version = self.kernel_route_version();
         PlatformStatus {
-            kernel_endpoint: Some(self.kernel_status(crate::dco::Mode::Endpoint, now)),
-            kernel_relay: Some(self.kernel_status(crate::dco::Mode::Relay, now)),
+            kernel_endpoint: Some(self.kernel_status(bee_platform::dco::Mode::Endpoint, now)),
+            kernel_relay: Some(self.kernel_status(bee_platform::dco::Mode::Relay, now)),
             kernel_dataplane: self.kernel_statistics(),
             kernel_route_version: route_version,
             business_materialized: Some(route_version.is_some()),
         }
     }
+}
+
+pub(crate) fn peer_status(node: &Node) -> Vec<PeerStatus> {
+    let own = node.id();
+    node.trust
+        .members
+        .keys()
+        .filter(|peer| **peer != own)
+        .map(|peer| PeerStatus {
+            node: *peer,
+            name: node.peer_names.get(peer).cloned(),
+        })
+        .collect()
+}
+
+pub(crate) fn capability_status(node: &Node) -> Value {
+    let native = node.native_io.native.is_some();
+    #[cfg(any(target_os = "linux", windows))]
+    let closed = node
+        .native_io
+        .native
+        .as_ref()
+        .is_some_and(|permit| permit.check().is_err());
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let closed = false;
+    json!({"native": native, "closed": closed})
+}
+
+pub(crate) fn mesh_status(node: &Node) -> Value {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut mesh = json!({
+        "sent_data": node.stats.sent_data,
+        "delivered": node.stats.delivered,
+        "wire_sent_data": node.stats.wire_sent_data,
+        "dropped": node.stats.dropped,
+        "drop_reasons": node.stats.drop_reasons,
+        "reassembly_expired": node.reassembler.expired_groups(),
+        "reassembly_evicted": node.reassembler.evicted_groups(),
+        "udp_sent_frames": node.stats.udp_sent_frames,
+        "tcp_sent_frames": node.stats.tcp_sent_frames,
+        "tcp_sent_frames_semantics": "legacy_enqueued_frames",
+        "tcp_received_frames": node.stats.tcp_received_frames,
+        "control_errors": node.stats.control_errors,
+        "stun_requests": node.stats.stun_requests,
+        "stun_replies": node.stats.stun_replies,
+        "stun_rejected": node.stats.stun_rejected,
+    });
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsFd;
+        let sockets: Vec<_> = node
+            .transports
+            .sockets
+            .iter()
+            .enumerate()
+            .map(|(index, socket)| {
+                json!({
+                    "socket": index,
+                    "local": socket.local_addr().ok(),
+                    "cookie": bee_platform::udp::socket_cookie(socket.as_fd()).ok().map(|id| id.to_string()),
+                    "receive": bee_platform::udp::udp_receive(socket),
+                })
+            })
+            .collect();
+        mesh["udp_sockets"] = json!(sockets);
+    }
+    mesh
+}
+
+pub(crate) fn path_metrics(node: &Node) -> Vec<Value> {
+    node.path_metrics()
+        .into_iter()
+        .take(64)
+        .map(|(path, metrics)| json!({"path": hex(&path), "metrics": metrics}))
+        .collect()
+}
+
+pub(crate) fn diagnostics(
+    node: &Node,
+    now: u64,
+    paths: &[ReadyTransport],
+) -> bee_core::Result<Value> {
+    let neighbors = node
+        .transports
+        .neighbors
+        .iter()
+        .map(|(peer, neighbor)| {
+            let configured = neighbor.configured.iter().map(SocketAddr::to_string);
+            let pmtu: Vec<Value> = {
+                #[cfg(target_os = "linux")]
+                {
+                    neighbor
+                        .validated
+                        .iter()
+                        .filter_map(|(&(socket, address), &until)| {
+                            if until <= now {
+                                return None;
+                            }
+                            let endpoint = crate::Endpoint {
+                                socket,
+                                address,
+                                tcp: false,
+                            };
+                            let key = node.udp_pmtu_key(*peer, endpoint, now)?;
+                            let state = node
+                                .transports
+                                .pmtud
+                                .get(&(*peer, endpoint))
+                                .filter(|state| state.key == key);
+                            let mut status = serde_json::to_value(node.udp_mtu_status(
+                                endpoint,
+                                node.pmtu_capability(key).is_some(),
+                                state,
+                                node.observed_udp_limit(*peer, endpoint, now),
+                                now,
+                            ))
+                            .ok()?;
+                            status["address"] = json!(address);
+                            Some(status)
+                        })
+                        .collect()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = peer;
+                    Vec::new()
+                }
+            };
+            json!({
+                "peer": hex(peer),
+                "configured": configured.collect::<Vec<_>>(),
+                "live_endpoints": neighbor.live_endpoints(now),
+                "probes": neighbor.probes.iter().map(|(endpoint, metrics)| json!({
+                    "address": endpoint.address,
+                    "socket": endpoint.socket,
+                    "transport": if endpoint.tcp { "tcp" } else { "udp" },
+                    "metrics": metrics,
+                })).collect::<Vec<_>>(),
+                "pmtu": pmtu,
+                "hop_epoch_installed": node.neighbor_epoch(*peer).is_some(),
+                "live_validated_tuples": neighbor
+                    .validated
+                    .values()
+                    .filter(|until| **until > now)
+                    .count(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let resources = node.resources();
+    let mut counts = BTreeMap::new();
+    for path in paths {
+        *counts.entry(path.peer).or_insert(0usize) += 1;
+    }
+    let reachable = node
+        .trust
+        .members
+        .keys()
+        .filter(|peer| **peer != node.id())
+        .map(|peer| {
+            json!({
+                "peer": hex(peer),
+                "active_paths": counts.get(peer).copied().unwrap_or_default(),
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "bind": node.addresses()?,
+        "bootstrap_observations": node.bootstrap_observations(now).into_iter().map(|fact| json!({
+            "bootstrap": hex(&fact.bootstrap),
+            "socket": fact.socket,
+            "local": fact.local_addr,
+            "server": fact.server,
+            "external": fact.external_addr,
+            "observed_at": fact.observed_at,
+            "expires_at": fact.expires_at,
+        })).collect::<Vec<_>>(),
+        "tcp_carriers": node.transports.tcp.len(),
+        "reachable": reachable,
+        "neighbors": neighbors,
+        "resources": resources.status(),
+    }))
+}
+
+pub(crate) fn bound_device(
+    socket: Option<&std::net::UdpSocket>,
+    kind: bee_core::transport::TransportKind,
+    local: SocketAddr,
+) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if local.ip().is_unspecified()
+            || !matches!(
+                kind,
+                bee_core::transport::TransportKind::Udp4 | bee_core::transport::TransportKind::Udp6
+            )
+        {
+            return None;
+        }
+        bee_platform::udp::bound_udp_device(socket?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, kind, local);
+        None
+    }
+}
+
+pub(crate) fn scheduler_status(node: &Node, now: u64, paths: &[ReadyTransport]) -> Value {
+    let flows = node.mesh_flow_bindings();
+    let (generation, state, blocked, fallback_count, bind_stale) = node.policy_status();
+    json!({
+        "mode":node.path_mode().map(|mode|mode.as_str()),
+        "policy_generation":generation,"policy_state":state,
+        "blocked_peers":blocked.iter().map(|peer|hex(peer)).collect::<Vec<_>>(),
+        "fallback_count":fallback_count,"bind_stale":bind_stale,
+        "aggregate":node.aggregate_config().map(|config|json!({
+            "flow":{"source":config.flow.source,"destination":config.flow.destination,
+                "source_port":config.flow.source_port,"destination_port":config.flow.destination_port,"protocol":config.flow.protocol},
+            "capacity_bps":config.capacity_bps,"latency_us":config.latency_us,
+            "latency_source":"application_probe_half_rtt_or_configured_one_way_model",
+        })),
+        "aggregate_queue":node.aggregate_queue(now).into_iter().map(|(path,wait)|json!({"path":hex(&path),"estimated_wait_us":wait})).collect::<Vec<_>>(),
+        "paths_total":paths.len(),"path_report_limit":64,
+        "flows_total":flows.len(),"flow_report_limit":128,
+        "paths":paths.iter().take(64).map(|view| {
+            let (origin, route, family, fallback) = node.path_policy_status(view, now);
+            json!({
+            "path":hex(&view.path),"peer":hex(&view.peer),"epoch":hex(&view.epoch),
+            "next_hop":hex(&view.next_hop),"kind":format!("{:?}",view.kind),
+            "label":view.label,"generation":view.generation,"socket":view.socket,
+            "local":view.local_addr,"remote":view.remote_addr,"expires_at_ms":view.expires_at,
+            "dev":bound_device(node.transports.sockets.get(view.socket).map(|socket| &**socket), view.kind, view.local_addr),
+            "rule_origin":origin,"route_constraint":route,"family_constraint":family,
+            "outer_family":if view.remote_addr.is_ipv6() { "ipv6" } else { "ipv4" },
+            "fallback_reason":fallback,
+        })}).collect::<Vec<_>>(),
+        "flows":flows.iter().take(128).map(|(flow,path)|json!({
+            "source":flow.source,"destination":flow.destination,"source_port":flow.source_port,
+            "destination_port":flow.destination_port,"protocol":flow.protocol,"path":hex(path),
+        })).collect::<Vec<_>>(),
+    })
 }

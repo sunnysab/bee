@@ -1,12 +1,12 @@
 //! Formal member entry wiring; optional backends keep their existing authority and ownership.
 use crate::Node;
+#[cfg(feature = "connectivity-dht")]
+use crate::status::DhtAvailable;
 use crate::status::{
-    ConnectivitySummary, DirectProbeEventStatus, DhtStatus, MappingObservationStatus,
+    ConnectivitySummary, DhtStatus, DirectProbeEventStatus, MappingObservationStatus,
     MappingSampleStatus, MappingSummaryStatus, PunchAnnouncementRejectionStatus,
     StunObservationStatus,
 };
-#[cfg(feature = "connectivity-dht")]
-use crate::status::DhtAvailable;
 use bee_core::{Error, Result};
 use serde_json::Value;
 #[cfg(any(test, feature = "connectivity-mapping"))]
@@ -131,7 +131,9 @@ impl Config {
             #[cfg(not(feature = "connectivity-mapping"))]
             {
                 let _ = mapping;
-                return Err(Error::Rpc(bee_core::RpcFailure::ConnectivityMappingFeatureDisabled));
+                return Err(Error::Rpc(
+                    bee_core::RpcFailure::ConnectivityMappingFeatureDisabled,
+                ));
             }
             #[cfg(feature = "connectivity-mapping")]
             {
@@ -171,7 +173,9 @@ impl Config {
             #[cfg(not(feature = "connectivity-dht"))]
             {
                 let _ = dht;
-                return Err(Error::Rpc(bee_core::RpcFailure::ConnectivityDhtFeatureDisabled));
+                return Err(Error::Rpc(
+                    bee_core::RpcFailure::ConnectivityDhtFeatureDisabled,
+                ));
             }
             #[cfg(feature = "connectivity-dht")]
             {
@@ -660,8 +664,9 @@ pub(super) fn status(node: &mut Node, now: u64) -> ConnectivitySummary {
         feature_available: false,
     });
     #[cfg(feature = "connectivity-mapping")]
-    let mapping = node.port_mapping_observation().map(|fact| {
-        MappingObservationStatus {
+    let mapping = node
+        .port_mapping_observation()
+        .map(|fact| MappingObservationStatus {
             socket: fact.socket,
             local: fact.local,
             external: fact.external,
@@ -669,8 +674,7 @@ pub(super) fn status(node: &mut Node, now: u64) -> ConnectivitySummary {
             observed_at: fact.observed_ms,
             expires_at: fact.validation_deadline_ms,
             public_reachability_proven: false,
-        }
-    });
+        });
     #[cfg(not(feature = "connectivity-mapping"))]
     let mapping: Option<MappingObservationStatus> = None;
     ConnectivitySummary {
@@ -1183,7 +1187,9 @@ mod tests {
     fn unavailable_mapping_is_not_silently_ignored() {
         assert!(matches!(
             Config::parse(Some(&json!({"mapping":{}}))),
-            Err(Error::Rpc(bee_core::RpcFailure::ConnectivityMappingFeatureDisabled))
+            Err(Error::Rpc(
+                bee_core::RpcFailure::ConnectivityMappingFeatureDisabled
+            ))
         ));
     }
 
@@ -1192,7 +1198,9 @@ mod tests {
     fn unavailable_dht_is_not_silently_ignored() {
         assert!(matches!(
             Config::parse(Some(&json!({"dht":{}}))),
-            Err(Error::Rpc(bee_core::RpcFailure::ConnectivityDhtFeatureDisabled))
+            Err(Error::Rpc(
+                bee_core::RpcFailure::ConnectivityDhtFeatureDisabled
+            ))
         ));
     }
 

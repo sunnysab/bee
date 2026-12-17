@@ -274,7 +274,7 @@ pub const MEMORY_BOUND: usize = 16 * 1024;
 /// Ordered Udp4, Udp6, Tcp4, Tcp6; matches `TransportKind`.
 const TRANSPORTS: usize = TransportKind::NAMES.len();
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HistogramSnapshot {
     /// Non-cumulative: one sample increments exactly one bucket. `sum(buckets) == count`.
     pub buckets: [u64; BUCKETS],
@@ -282,7 +282,7 @@ pub struct HistogramSnapshot {
     pub sum_us: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TransportSnapshot {
     pub tx_packets: u64,
     pub tx_bytes: u64,
@@ -291,14 +291,14 @@ pub struct TransportSnapshot {
 }
 
 /// Numbers and fixed enum indices only; nothing here can carry a Node, address or payload.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
     pub enabled: bool,
     /// Wall-clock event time supplied by the caller.
     pub event_time: u64,
     /// Local monotonic milliseconds supplied by the caller.
     pub monotonic_ms: u64,
-    #[serde(serialize_with = "serialize_counters")]
+    #[serde(with = "counters_serde")]
     pub counters: [u64; Counter::COUNT],
     pub gauges: [u64; Gauge::COUNT],
     pub drops: [u64; DropReason::COUNT],
@@ -312,12 +312,27 @@ pub struct Snapshot {
     pub transports: [TransportSnapshot; TRANSPORTS],
 }
 
-/// `serde` derives only cover arrays up to 32, so the fixed counter table serializes as a slice.
-fn serialize_counters<S: serde::Serializer>(
-    counters: &[u64; Counter::COUNT],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(counters)
+/// `serde` derives only cover arrays up to 32, so the fixed counter table uses a slice.
+mod counters_serde {
+    use super::Counter;
+    use serde::Deserialize;
+
+    pub fn serialize<S: serde::Serializer>(
+        counters: &[u64; Counter::COUNT],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(counters)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[u64; Counter::COUNT], D::Error> {
+        let values = Vec::<u64>::deserialize(deserializer)?;
+        let len = values.len();
+        values
+            .try_into()
+            .map_err(|_| serde::de::Error::invalid_length(len, &"counter table"))
+    }
 }
 
 #[derive(Default)]
@@ -657,6 +672,7 @@ mod switch_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod benchmark;
+pub(crate) mod config;
 #[cfg(test)]
 mod integration;
 mod node;
@@ -664,3 +680,21 @@ mod node;
 pub mod otel;
 #[cfg(test)]
 mod tests;
+
+/// 本地控制接口的统计响应；不同平台只追加各自的事件列表。
+pub(crate) fn statistics_event(mode: &'static str, snapshot: Snapshot) -> serde_json::Value {
+    serde_json::json!({
+        "event": "statistics",
+        "mode": mode,
+        "snapshot": snapshot,
+        "counter_names": Counter::ALL.map(|counter| counter.name()).to_vec(),
+        "gauge_names": Gauge::ALL.map(|gauge| gauge.name()).to_vec(),
+        "drop_reasons": DropReason::ALL.map(|reason| reason.name()).to_vec(),
+        "mapping_failure_reasons": MappingFailure::ALL.map(|reason| reason.name()).to_vec(),
+        "lookup_size_buckets": LookupSize::ALL.map(|bucket| bucket.name()).to_vec(),
+        "claim_states": CLAIM_STATES,
+        "histogram_names": HistogramKind::ALL.map(|kind| kind.name()).to_vec(),
+        "histogram_bounds_us": BOUNDS_US,
+        "transport_order": TransportKind::NAMES,
+    })
+}

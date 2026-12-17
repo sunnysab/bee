@@ -20,24 +20,65 @@ use std::net::{IpAddr, SocketAddr};
 
 mod records;
 pub use records::{
-    AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase, AddressRecord,
-    AuditMethod, AuditOutcome, AuditReason, AuditRecord, AuditWindow, AUDIT_WINDOW_LIMIT,
+    AUDIT_WINDOW_LIMIT, AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase,
+    AddressRecord, AuditMethod, AuditOutcome, AuditReason, AuditRecord, AuditWindow,
     CapabilityGrant, CapabilityRecord, CommitRecord, ConfigChange, ConfigChangeClassification,
     ConfigEffective, ConfigEffectiveState, ConfigReloadState, ConfigReloadStatus, ConfigSnapshot,
     ConfigSourceFormat, ConfigValidation, ConnectivityPolicyRecord, ExposureStateChange,
     ExposureStatus, FirewallRuleRecord, GovernanceHead, GovernanceView, GuestAddressPreparation,
     GuestBindingStatus, GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget,
-    GuestStatus, ManagementSelf, MemberDetail, MemberRecord, NetworkExportChunk,
-    NodeAclRuleRecord, OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord,
+    GuestStatus, ManagementSelf, MemberDetail, MemberRecord, NetworkExportChunk, NodeAclRuleRecord,
     NodeDisconnectResponse, NodeDisconnectState, NodeStopState, NodeStopped, ObjectCommit,
-    PoolRecord, PreparationState, PreparedOperation, ProxyBackendStatus,
-    ProxyStateChange, ProxyStatus, QueuedSubmission, SecretRotation, ServiceCandidateRecord,
-    ServiceDefinitionRecord, ServiceDefinitionTemplate, ServiceDelegateRecord,
-    ServiceLifecycle, StunStartState, StunStarted, Submission, TicketAdmission,
-    TicketAdmissionState, TicketInspection, TicketIssueState, TicketIssuance,
+    OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord, PoolRecord,
+    PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange, ProxyStatus,
+    QueuedSubmission, SecretRotation, ServiceCandidateRecord, ServiceDefinitionRecord,
+    ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle, StunStartState,
+    StunStarted, Submission, TicketAdmission, TicketAdmissionState, TicketInspection,
+    TicketIssuance, TicketIssueState,
+};
+pub use records::{
+    BenchMeasurement, BenchMeasurementStatus, BenchReceive, BenchReply, BenchRoute, BenchRtt,
+    BenchRunState, BenchSent, BenchStartState, BenchStarted, BenchStatus, GuestBundle,
+    GuestBundleAddresses, GuestBundlePolicy, GuestBundleResult,
+};
+pub use records::{
+    ObservabilityNeighborRecord, ObservabilityNodeRecord, ObservabilityNodeSource,
+    ObservabilityPathRecord, ObservabilityRoutingRecord, ObservabilityStatistics,
+    ObservabilityTopologyRecord, OuterFamily, PathKind, PathPolicyFamily, PathPolicyOrigin,
+    PathPolicyRoute,
+};
+pub use records::{
+    RejoinImported, RejoinInputFormat, RejoinPrepareState, RejoinPrepared, RejoinPublishState,
+    RejoinRequirements, RequestError, RequestResult, RoutingAdvertiseMode,
+    RoutingAdvertisementRecord, RoutingConflictRecord, RoutingExpiryRecord, RoutingObservation,
+    RoutingRefused, RoutingRouteRecord, RoutingRouteStatus, StatisticsMode, TransitGrantIssued,
 };
 
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);
+
+/// 本机统计快照的共享管理响应，Linux 与 Windows 控制入口共用同一结构。
+pub(crate) fn observability_statistics(
+    mode: &str,
+    snapshot: crate::telemetry::Snapshot,
+) -> Result<ObservabilityStatistics> {
+    Ok(ObservabilityStatistics {
+        mode: StatisticsMode::parse(mode).ok_or(Error::Rpc(RpcFailure::Internal))?,
+        snapshot,
+        counter_names: crate::telemetry::Counter::ALL
+            .iter()
+            .map(|counter| counter.name().to_owned())
+            .collect(),
+        gauge_names: crate::telemetry::Gauge::ALL
+            .iter()
+            .map(|gauge| gauge.name().to_owned())
+            .collect(),
+        histogram_bounds_us: crate::telemetry::BOUNDS_US.to_vec(),
+        transport_order: bee_core::transport::TransportKind::NAMES
+            .iter()
+            .filter_map(|name| bee_core::transport::TransportKind::from_name(name))
+            .collect(),
+    })
+}
 
 macro_rules! define_methods {
     ($($variant:ident => $name:literal),+ $(,)?) => {
@@ -229,10 +270,7 @@ impl Method {
     pub fn is_list(self) -> bool {
         self.is_observability()
             || self.is_declaration_page()
-            || matches!(
-                self,
-                Self::IpamAddresses | Self::ManagementCapabilities
-            )
+            || matches!(self, Self::IpamAddresses | Self::ManagementCapabilities)
     }
 }
 
@@ -283,9 +321,7 @@ impl Collection {
             Self::Members => MAX_MEMBERS,
             Self::Addresses => bee_core::ipam::MAX_STATIC_RESERVATIONS_PER_REALM,
             // UTF-8 边界最多让每个非末尾分块少三个字节。
-            Self::NetworkExport => {
-                NetworkConfig::MAX_BYTES.div_ceil(EXPORT_CHUNK_BYTES - 3)
-            }
+            Self::NetworkExport => NetworkConfig::MAX_BYTES.div_ceil(EXPORT_CHUNK_BYTES - 3),
             Self::Commits
             | Self::AclRules
             | Self::Pools

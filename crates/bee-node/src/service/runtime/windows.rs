@@ -1,12 +1,12 @@
 //! Windows 的成员配置、前台循环和命名管道入口。
 use super::host::{self, Host};
 use crate::{Limits, Node, enrollment, local_control as control};
-use bee_local_config::identity;
 use bee_core::{
     Error, Result,
     membership::{TICKET_LEN, Ticket},
     policy::DirectPolicy,
 };
+use bee_local_config::identity;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -32,6 +32,7 @@ struct Config {
     bind: Vec<SocketAddr>,
     control_socket: PathBuf,
     log_level: Option<String>,
+    statistics: Option<Value>,
     admin_socket: Option<PathBuf>,
     admin_public: Option<Hex<32>>,
     initialize: bool,
@@ -133,6 +134,7 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
     let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
     let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
     let config = load_config(config_path)?;
+    let statistics = crate::telemetry::config::parse(config.statistics.as_ref())?;
     let level = super::output::log_level(config.log_level.as_deref().unwrap_or("info"))
         .ok_or(BAD_CONFIG)?;
     super::output::set_log_level(level);
@@ -205,6 +207,16 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
     for (ticket, addresses) in bootstraps {
         node.add_bootstrap(ticket, addresses, initial, 0)?;
     }
+    node.set_statistics_enabled(statistics.mode() != "off");
+    #[cfg(feature = "otel")]
+    let _exporter = statistics
+        .endpoint()
+        .map(|endpoint| {
+            crate::telemetry::otel::Exporter::start(node.statistics_registry(), endpoint)
+        })
+        .transpose()?;
+    #[cfg(not(feature = "otel"))]
+    let _ = statistics.endpoint();
     let mut host = if mode == Mode::Host {
         Some(Host::open(&mut node)?)
     } else {
@@ -232,7 +244,15 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
                     let Some(Some(request)) = request else {
                         return Err(Error::Invalid("CONTROL_LISTENER_STOPPED"));
                     };
-                    match command(&mut node, &request, wall, now, mode, host.as_ref()) {
+                    match command(
+                        &mut node,
+                        &request,
+                        wall,
+                        now,
+                        mode,
+                        host.as_ref(),
+                        statistics.mode(),
+                    ) {
                         Some(response) => { let _ = request.reply.send(response); }
                         None => { stop_reply = Some(request.reply); break; }
                     }
@@ -300,11 +320,20 @@ fn command(
     now: u64,
     mode: Mode,
     host: Option<&Host>,
+    statistics_mode: &'static str,
 ) -> Option<Value> {
     let invalid = || json!({"event":"command_error","reason":"BAD_SERVICE_CONFIG_OR_COMMAND"});
     let Ok(value) = serde_json::from_slice::<Value>(&request.bytes) else {
         return Some(invalid());
     };
+    if value == json!({"op":"statistics"}) {
+        let mut response = crate::telemetry::statistics_event(
+            statistics_mode,
+            node.statistics_snapshot(wall, now),
+        );
+        response["relay_punch_events"] = json!([]);
+        return Some(response);
+    }
     if value == json!({"op":"stop"}) && request.admin.is_none() {
         return None;
     }
@@ -338,18 +367,36 @@ fn command(
             ),
         );
     }
-    let status = || {
+    let status = || -> Result<Value> {
+        let paths = node.mesh_path_views(now);
         let mut status = json!(node.status(wall));
+        status["alias"] = json!(node.alias);
+        status["peers"] = json!(crate::status::peer_status(node));
+        status["bridge"] = json!({});
+        status["mesh"] = crate::status::mesh_status(node);
+        status["capability"] = crate::status::capability_status(node);
+        status["scheduler"] = crate::status::scheduler_status(node, now, &paths);
+        status["path_metrics"] = json!(crate::status::path_metrics(node));
+        status["path_metrics_total"] = json!(node.resources().path_metrics);
+        status["path_metrics_report_limit"] = json!(64);
+        status["path_metrics_transport_order"] = json!(bee_core::transport::TransportKind::NAMES);
+        status["path_quality_source"] = json!("host_confirmed_application_probe");
+        status["diagnostics"] = crate::status::diagnostics(node, now, &paths)?;
         status["mode"] = json!(mode.as_str());
         status["tun"] = json!(host.map(Host::status));
+        status["bind"] = json!(node.addresses()?);
         status["members"] = json!(node.member_count());
         status["neighbors"] = json!(node.live(now).len());
-        status
+        Ok(status)
     };
     if value == json!({"op":"status"}) {
-        let mut status = status();
-        status["event"] = json!("status");
-        return Some(status);
+        return Some(match status() {
+            Ok(mut status) => {
+                status["event"] = json!("status");
+                status
+            }
+            Err(error) => json!({"event":"command_error","reason":error.to_string()}),
+        });
     }
     let Some(id) = value.get("id").filter(|v| {
         v.as_str()
@@ -357,9 +404,26 @@ fn command(
     }) else {
         return Some(invalid());
     };
+    let reply = |result: Result<Value>| match result {
+        Ok(result) => json!({"v":1,"id":id,"result":result}),
+        Err(error) => {
+            control::error_with_reason(id.clone(), "INTERNAL", "INTERNAL", &error.to_string())
+        }
+    };
     Some(
         if value == json!({"v":1,"id":id,"method":"node.status","params":{}}) {
-            json!({"v":1,"id":id,"result":status()})
+            reply(status())
+        } else if value == json!({"v":1,"id":id,"method":"observability.statistics","params":{}}) {
+            reply(
+                crate::management_rpc::observability_statistics(
+                    statistics_mode,
+                    node.statistics_registry().snapshot(wall, now),
+                )
+                .and_then(|response| {
+                    serde_json::to_value(response)
+                        .map_err(|_| Error::Rpc(bee_core::RpcFailure::Internal))
+                }),
+            )
         } else if value["v"] == 1
             && matches!(
                 value["method"].as_str(),

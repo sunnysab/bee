@@ -1,5 +1,4 @@
 //! Admin-only adapters for Authority tickets and the fresh-identity rejoin owner.
-use bee_core::RpcFailure;
 use super::{
     control::MAX_INPUT,
     mgmt_api::{BAD, DENIED, UNAVAILABLE, typed},
@@ -7,20 +6,23 @@ use super::{
 use crate::{
     Node,
     management_rpc::{
-        Decimal, Hex, TicketAdmission, TicketAdmissionState, TicketInspection, TicketIssueState,
-        TicketIssuance, decode_base64, hex, signing_input_base64,
+        Decimal, Hex, OperationCommit, RejoinImported, RejoinInputFormat, RejoinPrepareState,
+        RejoinPrepared, RejoinPublishState, RejoinRequirements, TicketAdmission,
+        TicketAdmissionState, TicketInspection, TicketIssuance, TicketIssueState, decode_base64,
+        hex, signing_input_base64,
     },
 };
-use bee_provision::rejoin;
-use bee_local_config::authorization::Store;
+use bee_core::RpcFailure;
 use bee_core::{
     Error, Result,
     identity::{Identity, node_id, verify_signature},
     management::{CommitId, State},
     membership::{TICKET_LEN, Ticket, TicketClaims},
 };
+use bee_local_config::authorization::Store;
+use bee_provision::rejoin;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -245,7 +247,7 @@ impl Authority {
             return Err(error);
         }
         encode(TicketIssuance {
-            ticket: signing_input_base64(&encoded),
+            ticket: Some(signing_input_base64(&encoded)),
             ticket_sha256: Sha256::digest(&encoded).into(),
             revision,
             state: if revoked {
@@ -340,11 +342,17 @@ impl Rejoin {
             root: state.root(),
             epoch: state.epoch(),
         });
-        Ok(
-            json!({"rejoin_id":Hex(id),"request":request,"state":"prepared","requirements":{
-            "input_format":"RJNB","max_package_bytes":MAX_REJOIN_BYTES,"live_seconds":60,
-            "checkpoint_id":checkpoint.1.to_string()}}),
-        )
+        encode(RejoinPrepared {
+            rejoin_id: id,
+            request: Some(request),
+            state: RejoinPrepareState::Prepared,
+            requirements: RejoinRequirements {
+                input_format: RejoinInputFormat::Rjnb,
+                max_package_bytes: MAX_REJOIN_BYTES,
+                live_seconds: 60,
+                checkpoint_id: checkpoint.1,
+            },
+        })
     }
 
     pub fn import(
@@ -378,10 +386,15 @@ impl Rejoin {
                 attempt
                     .session
                     .complete_after(&bytes, wall, &target, attempt.checkpoint)?;
-            Ok(
-                json!({"state":"published","owner":Hex(published.owner),"head":{
-                "seq":Decimal(head.0),"commit_id":head.1.to_string()},"directory":directory}),
-            )
+            encode(RejoinImported {
+                state: RejoinPublishState::Published,
+                owner: published.owner,
+                head: OperationCommit {
+                    seq: head.0,
+                    commit_id: head.1,
+                },
+                directory,
+            })
         })
     }
 }
