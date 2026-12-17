@@ -18,7 +18,7 @@
 
 ## 数据面回退与恢复
 
-内核模块相关操作仅在自有隔离 QEMU 客体中进行，容器和网络命名空间不能代替客体。先以可读取配置和控制 socket 的账号执行 `bee doctor --only dataplane`，再用 `bee member status --json` 核对 `kernel_relay`、`kernel_endpoint` 和 `kernel_dataplane`；非默认实例须指定对应配置或 socket。字段含义及回退代码见[自动选择数据面](member-daemon.md#自动选择数据面)。
+内核模块相关操作仅在自有隔离 QEMU 客体中进行，容器和网络命名空间不能代替客体。先以可读取配置和控制 socket 的账号执行 `bee doctor --only dataplane`，再用 `bee member status --json` 核对 `kernel_relay`、`kernel_endpoint` 和 `kernel_dataplane`；非默认实例须指定对应配置或 socket。Windows 上 `--only dataplane` 检查运行状态报告的 `mode` 与 Wintun `applied` 状态，不涉及 Linux 内核模块。字段含义及回退代码见[自动选择数据面](member-daemon.md#自动选择数据面)。
 
 在 `bee member show` 的“数据面”行查看角色、配置偏好和选中的后端。自动回退时，`后端=用户态` 后显示回退原因。内核后端只有在节点和内核都确认对应角色已绑定时才显示 `绑定=已生效`，端点还要求内核报告至少一个有效对端。`绑定=未确认` 表示尚未确认有效绑定，`绑定=未知` 表示查询失败。`bee doctor --only dataplane` 使用相同的判断并给出处理建议。
 
@@ -34,7 +34,7 @@
 
 ## 按目标地址和端口诊断
 
-在 Linux 发起端以成员运行用户执行，确保能读取受保护的成员配置和本地控制套接字。默认通过注册表选择配置，可用 `--instance NAME` 选择实例或用 `--config FILE` 直接指定。默认读取配置中的 `control_socket`，用 `--socket PATH` 覆盖时请确认它属于同一成员。目标须为 IPv4 或 IPv6 地址，`--tcp` 和 `--udp` 二选一，目的端口范围为 1 至 65535。
+在 Linux 发起端由成员运行用户执行，确保能读取受保护的成员配置和本地控制套接字。默认通过注册表选择配置，可用 `--instance NAME` 选择实例或用 `--config FILE` 直接指定。默认读取配置中的 `control_socket`，用 `--socket PATH` 覆盖时请确认它属于同一成员。Windows 上以成员运行账号执行，须用 `--config FILE` 指定配置；`control_socket` 为本地命名管道，可用 `--socket '\\.\pipe\...'` 显式覆盖。目标须为 IPv4 或 IPv6 地址，`--tcp` 和 `--udp` 二选一，目的端口范围为 1 至 65535。
 
 ```sh
 bee doctor --target 10.42.0.8 --tcp 443
@@ -154,7 +154,7 @@ Linux 的普通用户态 `host` 模式下，若转发表已确认、地址版本
 
 ### UDP 接收队列
 
-在 Linux 上运行 `bee member stats`，或查看 `bee member stats --json` 的 `mesh.udp_sockets[]`。每个条目对应一个数据面 UDP 套接字，`socket` 是当前编号，`local` 是绑定地址。用同一台机器上相同的 `cookie` 对比两次采样。重绑后即使编号和地址不变，套接字也可能已更换。
+在 Linux 和 Windows 运行 `bee member stats`；Linux 上还可查看 `bee member stats --json` 的 `mesh.udp_sockets[]`。每个条目对应一个数据面 UDP 套接字，`socket` 是当前编号，`local` 是绑定地址。用同一台机器上相同的 `cookie` 对比两次采样。重绑后即使编号和地址不变，套接字也可能已更换。
 
 - `receive.memory_bytes` 是查询时内核为接收队列记账的内存，含内核开销，不能直接换算为业务字节数或等待时间。
 - `receive.buffer_bytes` 是内核实际采用的接收缓冲上限。两者可与同一网络命名空间中 `ss -u -a -n -m` 的 `skmem` 字段 `r` 和 `rb` 对照。

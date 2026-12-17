@@ -99,15 +99,16 @@ PEER_CASES = frozenset({'peer-version', 'peer-restart', 'peer-perf', 'peer-flip'
 # store, the governance state and its checkpoint, plus the experiment helper and this module tree.
 RESTART_CASES = frozenset({'peer-restart'})
 RESTART_SOURCES = frozenset({
-    'crates/bee-node/src/journal.rs', 'crates/bee-node/src/authorization.rs',
-    'crates/bee-node/src/management/store.rs', 'crates/bee-node/src/management/mode.rs',
-    'crates/bee-node/src/management/ipam_store.rs',
+    'crates/bee-local-config/src/journal.rs',
+    'crates/bee-local-config/src/authorization.rs',
+    'crates/bee-local-config/src/management_store.rs',
+    'crates/bee-local-config/src/ipam_store.rs',
     'crates/bee-core/src/management/state.rs',
     'crates/bee-core/src/management/state/checkpoint.rs',
     'crates/bee-node/src/experiment.rs', 'crates/bee-node/src/connectivity.rs'})
 PEER_SOURCES = frozenset({
     'crates/bee-node/src/connectivity/native_peer_tests.rs',
-    'crates/bee-node/src/enrollment.rs', 'crates/bee-node/src/identity.rs',
+    'crates/bee-node/src/enrollment.rs', 'crates/bee-local-config/src/identity.rs',
     'crates/bee-node/src/lib.rs', 'crates/bee-node/src/management.rs',
     'crates/bee-node/src/native.rs', 'crates/bee-core/src/control.rs',
     'crates/bee-core/src/identity.rs', 'crates/bee-wire/src/control.rs',
@@ -121,15 +122,17 @@ CASE_SOURCES = {'peer-perf': frozenset({'crates/bee-node/src/experiment.rs'}),
                 'peer-flip': frozenset({'crates/bee-node/src/experiment.rs'}),
                 'upnp-rx-budget': frozenset({
                     'crates/bee-node/src/connectivity.rs', 'crates/bee-node/src/enrollment.rs',
-                    'crates/bee-node/src/identity.rs', 'crates/bee-node/src/lib.rs',
+                    'crates/bee-local-config/src/identity.rs', 'crates/bee-node/src/lib.rs',
                     'crates/bee-node/src/management.rs', 'crates/bee-node/src/native.rs',
                     'crates/bee-node/src/native/member.rs',
                     'crates/bee-core/src/identity.rs'}),
                 'chain-ticket': frozenset({
-                    'crates/bee-node/src/enrollment.rs', 'crates/bee-node/src/authorization.rs',
-                    'crates/bee-node/src/native/member.rs', 'crates/bee-node/src/identity.rs',
-                    'crates/bee-node/src/journal.rs', 'crates/bee-node/src/management/store.rs',
-                    'crates/bee-node/src/management/mode.rs',
+                    'crates/bee-node/src/enrollment.rs',
+                    'crates/bee-local-config/src/authorization.rs',
+                    'crates/bee-node/src/native/member.rs',
+                    'crates/bee-local-config/src/identity.rs',
+                    'crates/bee-local-config/src/journal.rs',
+                    'crates/bee-local-config/src/management_store.rs',
                     'crates/bee-core/src/membership.rs', 'crates/bee-core/src/identity.rs',
                     'vendor/portmapper/src/task.rs', 'vendor/portmapper/src/network.rs',
                     'vendor/portmapper/src/binding.rs'})}

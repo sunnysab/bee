@@ -79,7 +79,7 @@ def selfcheck():
     require(CASES['peer-restart'] == ('connectivity::join_tests::native_peer_tests::'
                                       'owned_native_peer_asymmetric_restart_exact'),
             'peer restart exact case')
-    require(RESTART_SOURCES.isdisjoint(PEER_SOURCES) and len(RESTART_SOURCES) == 9
+    require(RESTART_SOURCES.isdisjoint(PEER_SOURCES) and len(RESTART_SOURCES) == 8
             and all((ROOT / name).is_file() for name in RESTART_SOURCES),
             'peer restart source manifest')
     restart_summary = SUMMARIES['peer-restart']
@@ -167,10 +167,13 @@ def selfcheck():
                                           'owned_native_chain_ticket_revision'),
             'ticket revision exact case and roles')
     require(CASE_SOURCES['chain-ticket'] == {
-        'crates/bee-node/src/enrollment.rs', 'crates/bee-node/src/authorization.rs',
-        'crates/bee-node/src/native/member.rs', 'crates/bee-node/src/identity.rs',
-        'crates/bee-node/src/journal.rs', 'crates/bee-node/src/management/store.rs',
-        'crates/bee-node/src/management/mode.rs', 'crates/bee-core/src/membership.rs',
+        'crates/bee-node/src/enrollment.rs',
+        'crates/bee-local-config/src/authorization.rs',
+        'crates/bee-node/src/native/member.rs',
+        'crates/bee-local-config/src/identity.rs',
+        'crates/bee-local-config/src/journal.rs',
+        'crates/bee-local-config/src/management_store.rs',
+        'crates/bee-core/src/membership.rs',
         'crates/bee-core/src/identity.rs', 'vendor/portmapper/src/task.rs',
         'vendor/portmapper/src/network.rs', 'vendor/portmapper/src/binding.rs'},
         'ticket revision source extras')

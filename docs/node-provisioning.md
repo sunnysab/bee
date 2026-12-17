@@ -142,6 +142,8 @@ bee ticket issue --authority FILE --network HEX --public HEX --out FILE \
 
 也可用 `bee ticket issue /absolute/admin/issue.toml`，输入为 0600 TOML：`authority_file`、`output_file`、`network`、`subject_public`、`revision`、`not_before`、`relay`、`data`、`revoked` 均必填。`not_before` 是已生效的 Unix 秒；`expires` 可省略、填 `"never"`，或填 `not_before` 后最多 3600 秒的未过期 Unix 秒整数。输出是 163 字节的票据文件，stdout 只有公开摘要。将票据交给对应设备，核对签发者、网络、主体和有效期。
 
+Linux 与 Windows 均提供 `bee ticket issue`。Linux 的输入与输出文件须为当前用户所有的 0600 普通文件；Windows 须放在当前用户的私有目录中，工具核验目录所有者和 DACL。输出文件不可覆盖已有文件。
+
 ## 创建入网 profile
 
 为每台设备分别生成 profile：`--bind` 是设备本机监听地址，`--endpoint` 是钉住的 bootstrap 的远端地址，不是本机的外部地址。

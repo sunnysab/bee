@@ -7,15 +7,15 @@
 | [bee-path](../crates/bee-path) | 路径安装、租约与选择，不直接操作 socket |
 | [bee-interface](../crates/bee-interface) | 调用线程所在网络命名空间的网卡、地址与路由事实查询 |
 | [bee-local-config](../crates/bee-local-config) | 本地实例注册、受保护存储、配置模型与编解码 |
-| [bee-platform](../crates/bee-platform) | 设备接入、路由版本与设备代次、Windows Wintun、IP Helper 和命名管道、Linux UDP 选项、原子文件操作 |
-| [bee-node](../crates/bee-node) | Packet Owner、Tokio 执行域、传输、连通性与 Linux TUN |
+| [bee-platform](../crates/bee-platform) | 设备接入、路由版本与设备代次、Linux 宿主 TUN/路由/防火墙与 Guest 专用路由、宿主物化后台核对、网络变化观察、Linux 内核数据面 Generic Netlink 绑定、Windows Wintun、IP Helper、命名管道和 UDP 套接字接口约束、Linux UDP 套接字选项与身份、原子文件操作 |
+| [bee-node](../crates/bee-node) | Packet Owner、Tokio 执行域、传输、连通性、跨网数据面与管理 RPC |
 | [bee-provision](../crates/bee-provision) | 离线建网、签发、成员包验证与安装 |
 | [bee](../crates/bee) | 应用入口、前台成员运行、本地管理客户端与节点状态 |
 | [bee-cli](../crates/bee-cli) | 命令行、部署入口和构建版本信息 |
 
 ## Rust 应用接入
 
-应用可通过 `bee` 库创建身份、加入成员包、运行成员和查询状态。依赖路径相对于调用方的 Cargo.toml。Linux 上另有 `bee::network`、`bee::ticket` 和 `bee::network_registry`。库不依赖 Clap。
+应用可通过 `bee` 库创建身份、加入成员包、运行成员和查询状态。依赖路径相对于调用方的 Cargo.toml。Linux 上另有 `bee::network` 和 `bee::network_registry`；`bee::ticket` 在 Linux 和 Windows 都可用。库不依赖 Clap。
 
 ```toml
 [dependencies]
@@ -30,7 +30,7 @@ fn status(socket: &std::path::Path) -> Result<bee::NodeStatusResponse, bee::Clie
 }
 ```
 
-`status()` 返回完整节点响应，包含节点、平台、管理面、跨网与连通性字段，缺少的扩展字段与关闭状态分别表达。其他常用查询通过强类型子接口访问，例如 `client.members().list()`、`client.members().get(&node_id)`、`client.firewall().list()`、`client.governance().head()`、`client.governance().op_status(&op_id)`、`client.acl().rules()`、`client.ipam().addresses()`、`client.services().list()`、`client.proxy().status(&service)`、`client.exposure().status(&exposure)`、`client.guest().grant_status(&resource)` 和 `client.config().get()`。治理提交使用 `client.governance().prepare(&op)` 与 `client.governance().submit(&op, token, key)`。
+`status()` 返回完整节点响应，包含节点、平台、管理面、跨网与连通性字段，缺少的扩展字段与关闭状态分别表达。其他常用查询通过强类型子接口访问，例如 `client.members().list()`、`client.members().get(&node_id)`、`client.firewall().list()`、`client.governance().head()`、`client.governance().op_status(&op_id)`、`client.acl().rules()`、`client.ipam().addresses()`、`client.services().list()`、`client.proxy().status(&service)`、`client.exposure().status(&exposure)`、`client.guest().grant_status(&resource)` 和 `client.config().get()`。治理提交使用 `client.governance().prepare(&op)` 与 `client.governance().submit(&op, token, key)`。可观测性、测速、重新入网、过境许可、请求查询和访客证明也提供强类型入口：`client.observability()`、`client.bench()`、`client.rejoin()`、`client.peering().transit_issue(...)`、`client.requests().get(...)` 与 `client.guest().bundle(...)`。
 
 在新设备上先调用 `bee::identity::create`，仅把返回的公钥提供给签发方。调用 `bee::member::join(bee::member::JoinOptions::new(package, directory))` 安装材料，确认返回的 `config_path` 后可用 `bee::member::run` 阻塞运行。安装成功只表示文件已写入。运行前须按平台准备设备权限，应用可达性仍需通过实际收发确认。
 
@@ -82,7 +82,7 @@ cargo build --locked -p bee-cli
 .\target\debug\bee.exe --version
 ```
 
-Windows 支持成员库的 UDP/TCP、网卡枚举、peering 票据文件和本地控制组件。`bee.exe` 支持成员入网和前台运行，默认使用 userspace 模式。host 模式使用 Wintun，需要提升权限，详见[Windows 前台成员](member-daemon.md#windows-前台成员)。Windows 不提供系统服务。
+Windows 支持成员库的 UDP/TCP、网卡枚举、peering 票据文件和本地控制组件。`bee.exe` 支持 `identity`、`doctor`、`ticket`、`member join/run/status/stop/show/stats/bench` 以及离线 `peering declaration/expectation/grant`；成员默认使用 userspace 模式。host 模式使用 Wintun，需要提升权限，详见[Windows 前台成员](member-daemon.md#windows-前台成员)。Windows 不提供系统服务。
 
 在 Windows 上使用成员库的 peering 票据文件时，先用 `bee_local_config::ProtectedDir::create` 新建专用目录，再将绝对路径传给 `Node::configure_peering`。目录必须从创建起保持私有；已有目录曾经授予过其他账户更改权限时，不能通过收紧 DACL 把它当成新的可信目录。库逐层检查并固定祖先与最终目录；祖先可以允许其他账户创建无关的子项，但不能允许其替换已验证的组件或改变组件安全属性。专用目录和新文件在创建时设置独立的 DACL，运行账户可读写数据，SYSTEM 和本机管理员属于可信主体。UNC、盘符映射到非本地卷、非 NTFS 卷、重解析点及硬链接不受支持。
 
