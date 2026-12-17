@@ -1,9 +1,6 @@
 use super::*;
 use bee_core::{
-    NetworkId, NodeId,
-    encoding::hex,
-    identity::Identity,
-    network_config::plan_network_changes,
+    NetworkId, NodeId, encoding::hex, identity::Identity, network_config::plan_network_changes,
 };
 
 const NETWORK: NetworkId = [1; 6];
@@ -20,7 +17,7 @@ fn header() -> String {
         "network = '{}'\nepoch = '{}'\nrealm = '{}'\n",
         hex(&NETWORK),
         EPOCH,
-        REALM.to_string()
+        REALM
     )
 }
 
@@ -44,14 +41,14 @@ fn full_toml() -> String {
         hex(&NODE),
         hex(&NODE),
         hex(&POLICY_ONLY),
-        POOL.to_string(),
-        REALM.to_string(),
-        CLAIM.to_string(),
-        REALM.to_string(),
-        POOL.to_string(),
+        POOL,
+        REALM,
+        CLAIM,
+        REALM,
+        POOL,
         hex(&NODE),
         u64::MAX,
-        RESOURCE.to_string(),
+        RESOURCE,
         hex(&POLICY_ONLY),
         packet([9; 16], 20),
         packet([8; 16], 10)
@@ -294,18 +291,11 @@ fn duplicate_keys_and_unknown_fields_have_distinct_redacted_diagnostics() {
         ("verdict = 'hidden'", "UNKNOWN_NETWORK_CONFIG_FIELD"),
     ] {
         let text = format!("{}{}{suffix}\n", header(), packet([9; 16], 10));
-        assert_eq!(
-            parse(text.as_bytes())
-                .unwrap_err()
-                .to_string(),
-            code
-        );
+        assert_eq!(parse(text.as_bytes()).unwrap_err().to_string(), code);
     }
     let text = full_toml().replace("relay = false", "ticket_file = '/hidden'\nrelay = false");
     assert_eq!(
-        parse(text.as_bytes())
-            .unwrap_err()
-            .to_string(),
+        parse(text.as_bytes()).unwrap_err().to_string(),
         "UNKNOWN_NETWORK_CONFIG_FIELD"
     );
 }
@@ -356,9 +346,9 @@ fn malformed_semantic_values_are_rejected() {
     let rule = *parse_text(&valid).acl.keys().next().unwrap();
     let explicit = format!(
         "{valid}\n[[acl]]\nrule = '{}'\nsubject = '{}'\nresource = '{}'\neffect = 'deny'\nvalid_until = 30\n",
-        rule.to_string(),
+        rule,
         hex(&NODE),
-        RESOURCE.to_string()
+        RESOURCE
     );
     assert!(matches!(
         parse(explicit.as_bytes()),

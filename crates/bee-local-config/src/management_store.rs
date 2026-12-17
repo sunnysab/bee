@@ -16,13 +16,12 @@ fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
     hash.update(bytes);
     hash.finalize().into()
 }
-use bee_core::{
-    Error, NetworkId, NodeId, Result,
-    ipam,
-    management::{RealmId, State},
-};
 #[cfg(windows)]
 use crate::ProtectedDir;
+use bee_core::{
+    Error, NetworkId, NodeId, Result, ipam,
+    management::{RealmId, State},
+};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
@@ -182,6 +181,7 @@ enum Health {
 enum Fault {
     Seek,
     WriteBefore,
+    #[cfg(unix)]
     WritePartial(usize),
     Sync,
 }
@@ -568,7 +568,7 @@ impl Store {
         let fault = self.fault.take();
         let mut written = 0;
         while written < bytes.len() {
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             if let Some(Fault::WritePartial(prefix)) = fault {
                 let prefix = prefix.min(bytes.len());
                 if prefix == 0 {

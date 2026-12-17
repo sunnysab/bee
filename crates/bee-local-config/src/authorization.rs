@@ -1,12 +1,12 @@
 //! Durable receive-side authorization floors; signatures are verified by the caller.
+#[cfg(windows)]
+use crate::ProtectedDir;
 use bee_core::RpcFailure;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     identity::node_id,
     membership::{TICKET_LEN, Ticket},
 };
-#[cfg(windows)]
-use crate::ProtectedDir;
 use std::{
     collections::BTreeMap,
     fs::File,

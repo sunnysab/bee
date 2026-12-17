@@ -258,13 +258,11 @@ pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
     if bytes.len() > NetworkConfig::MAX_BYTES {
         return Err(Error::Invalid("NETWORK_CONFIG_TOO_LARGE"));
     }
-    let text =
-        std::str::from_utf8(bytes).map_err(|_| Error::Invalid("BAD_NETWORK_CONFIG_TOML"))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::Invalid("BAD_NETWORK_CONFIG_TOML"))?;
     // Keep the immutable document for deserialization so TOML is only parsed once.
     let doc = text.parse::<toml_edit::Document<_>>().map_err(|error| {
         let message = error.message();
-        if message.contains("duplicate key")
-            || message.starts_with("cannot extend value of type ")
+        if message.contains("duplicate key") || message.starts_with("cannot extend value of type ")
         {
             Error::Invalid("DUPLICATE_NETWORK_CONFIG_KEY")
         } else {
@@ -564,7 +562,6 @@ pub fn export_declarations(
     }
     Ok(text)
 }
-
 
 #[cfg(test)]
 mod tests;

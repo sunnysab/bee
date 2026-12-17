@@ -1,5 +1,7 @@
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::fs::File;
 use std::io;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::{
     fs::OpenOptions,
     io::Read,
@@ -10,7 +12,7 @@ use std::{
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{ProtectedDir, protected};
+pub use windows::{ProtectedDir, open_readonly, protected};
 
 /// 受保护文件的读取错误，保留原来的错误码和 I/O 错误。
 #[derive(Debug, thiserror::Error)]
@@ -30,7 +32,6 @@ impl From<ConfigError> for bee_core::Error {
         }
     }
 }
-
 
 /// 读取当前用户所有、组和其他用户无权访问的普通文件，结果不超过 `max` 字节。
 #[cfg(target_os = "linux")]
@@ -56,6 +57,20 @@ pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>, ConfigError> {
         return Err(ConfigError::Invalid("BAD_SERVICE_CONFIG_OR_COMMAND"));
     }
     Ok(b)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+/// 打开非符号链接普通文件，用作只读或不覆盖发布的输入。
+pub fn open_readonly(path: &Path) -> Result<(File, u64), ConfigError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"));
+    }
+    Ok((file, metadata.uid() as u64))
 }
 
 #[cfg(all(test, target_os = "linux"))]

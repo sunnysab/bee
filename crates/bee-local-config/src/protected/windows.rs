@@ -238,7 +238,7 @@ fn open_component_with_delete(
             Default::default()
         };
     let sharing = FILE_SHARE_READ
-        | if is_directory {
+        | if is_directory || !writable {
             FILE_SHARE_WRITE
         } else {
             Default::default()
@@ -299,6 +299,23 @@ pub struct ProtectedDir {
     path: PathBuf,
     pinned: Vec<File>,
     user: User,
+}
+
+/// 以只读方式打开当前用户拥有的普通文件，并返回读取句柄和所有者标识。
+pub fn open_readonly(path: &Path) -> Result<(File, u64), ConfigError> {
+    let parent = path
+        .parent()
+        .ok_or(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))?;
+    let name = path
+        .file_name()
+        .ok_or(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))?;
+    let directory = ProtectedDir::open(parent)?;
+    let file = directory.open_file(name, false)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"));
+    }
+    Ok((file, 0))
 }
 
 impl ProtectedDir {
