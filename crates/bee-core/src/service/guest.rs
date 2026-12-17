@@ -1,11 +1,11 @@
 //! Guest capability facts, not a session or a FullMember admission path.
 //! Positive checks still require the session layer's held-key proof and Guest-local mapping.
-use crate::RpcFailure;
 use super::{
     Kind, Record,
     grant::{Capability, Consent, Grant, Revocation, guest_service_id},
     policy::{Apply, Decision, Key, State as Policy},
 };
+use crate::RpcFailure;
 use crate::{
     Error, NetworkId, Result,
     identity::node_id,
@@ -204,7 +204,10 @@ impl State {
         self.unavailable || self.revoked(3, target)
     }
     fn grant(&self, id: Id) -> Result<(&Entry, Grant)> {
-        let e = self.facts.get(&id).ok_or(Error::Rpc(RpcFailure::GrantUnknown))?;
+        let e = self
+            .facts
+            .get(&id)
+            .ok_or(Error::Rpc(RpcFailure::GrantUnknown))?;
         if e.fact.record.claims.kind != Kind::GuestGrant {
             return Err(Error::Rpc(RpcFailure::NotGuestGrant));
         }

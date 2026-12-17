@@ -1,7 +1,7 @@
 //! Managed Guest policy: the governance ceiling only narrows the service Guest facts.
 
-use crate::RpcFailure;
 use super::*;
+use crate::RpcFailure;
 use crate::management::{
     self, Action, AddMember, Effect as AclEffect, GrantCapability, MANAGE_ACL, Op, OpId,
     OperationClaims as GovernanceClaims, PERMANENT, PrincipalId, PutAclRule, RevokeCapability,

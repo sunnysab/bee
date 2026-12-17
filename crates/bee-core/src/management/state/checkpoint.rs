@@ -1,6 +1,6 @@
 //! Root-signed compact checkpoints and local recovery images; no secret material.
-use crate::RpcFailure;
 use super::*;
+use crate::RpcFailure;
 use crate::identity::Identity;
 use ed25519_dalek::{Signature, VerifyingKey};
 

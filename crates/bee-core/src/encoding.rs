@@ -17,7 +17,7 @@ pub fn decode<const N: usize>(value: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut result = [0; N];
-    for (byte, pair) in result.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+    for (byte, pair) in result.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
         let high = digit(pair[0])?;
         let low = digit(pair[1])?;
         *byte = (high << 4) | low;

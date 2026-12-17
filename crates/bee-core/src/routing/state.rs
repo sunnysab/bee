@@ -818,8 +818,7 @@ pub fn network_or_broadcast(prefix: CidrPrefix, destination: IpAddr) -> bool {
 /// deliverable hosts; forwarding them would let a member reach a whole subnet's broadcast
 /// domain through the gateway.
 fn unicast_destination(prefix: CidrPrefix, destination: IpAddr) -> bool {
-    !crate::routing::reserved_destination(destination)
-        && !network_or_broadcast(prefix, destination)
+    !crate::routing::reserved_destination(destination) && !network_or_broadcast(prefix, destination)
 }
 
 /// The gateway row that sends a published subnet's reply back to the member that asked.

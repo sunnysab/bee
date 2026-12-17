@@ -1,5 +1,5 @@
-use crate::RpcFailure;
 use super::NetworkPairId;
+use crate::RpcFailure;
 use crate::peering::{AddressScope, GrantPurpose, PeeringScope, effective_scope};
 use crate::{
     Error, NetworkId, NodeId, Result,

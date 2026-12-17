@@ -16,8 +16,8 @@
 //! list is not a health verdict and grants no business permission; the caller must
 //! still check Policy/Path and the live connection. `decode_body` validates bytes only,
 //! never membership, ownership or authority.
-use crate::RpcFailure;
 use super::{Kind, Record, array, non_zero};
+use crate::RpcFailure;
 use crate::identity::node_id;
 use crate::membership::{Members, Ticket};
 use crate::{Error, NetworkId, NodeId, Result};

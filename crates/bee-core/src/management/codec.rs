@@ -5,8 +5,8 @@
 //! authorization verdict: permissions, causal dependencies and replay belong to
 //! [`State`](super::State).
 
-use crate::RpcFailure;
 use super::*;
+use crate::RpcFailure;
 use crate::firewall::Direction;
 use crate::identity::Identity;
 use crate::prefix::{Prefix, address_bits};

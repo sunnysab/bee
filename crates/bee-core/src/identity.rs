@@ -183,7 +183,9 @@ impl Trust {
         self.external.contains_key(id)
     }
     pub fn member(&self, id: &NodeId) -> Result<&Member> {
-        self.members.get(id).ok_or(Error::Rpc(RpcFailure::NotAuthorized))
+        self.members
+            .get(id)
+            .ok_or(Error::Rpc(RpcFailure::NotAuthorized))
     }
     pub fn external(&self, id: &NodeId) -> Result<&Member> {
         self.external

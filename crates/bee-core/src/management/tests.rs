@@ -1,11 +1,11 @@
 //! Core positive and negative cases for the governance chain; no network, no files.
 
-use crate::RpcFailure;
 use super::{
     test_support::{EPOCH, NET, add_member, claims, root, seal},
     *,
 };
 use crate::Error;
+use crate::RpcFailure;
 use crate::identity::{Identity, node_id};
 use std::net::{IpAddr, Ipv4Addr};
 

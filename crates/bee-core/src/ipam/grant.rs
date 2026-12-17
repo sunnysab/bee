@@ -5,8 +5,8 @@
 //! 这些条件时必须停签。`new` 仅用于确认从未签发过凭据的网络；丢失镜像时不得
 //! 新建空索引。调用方必须使用可信墙钟，并在重启时读取最近一次成功提交的镜像。
 
-use crate::RpcFailure;
 use super::{AddressClaimKind, State};
+use crate::RpcFailure;
 use crate::management::{self, RealmId};
 use crate::{Error, NetworkId, NodeId, Result};
 use std::collections::{BTreeMap, BTreeSet};

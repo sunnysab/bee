@@ -229,8 +229,8 @@ impl Record {
         }
         let key =
             VerifyingKey::from_bytes(&self.origin).map_err(|_| Error::Invalid("BAD_ORIGIN_KEY"))?;
-        let signature =
-            Signature::from_slice(&self.signature).map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
+        let signature = Signature::from_slice(&self.signature)
+            .map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
         before_verify()?;
         key.verify_strict(&self.input(), &signature)
             .map_err(|_| Error::Rpc(RpcFailure::BadSignature))

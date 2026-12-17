@@ -181,8 +181,8 @@ pub fn decode_if(
     {
         return Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"));
     }
-    let key =
-        VerifyingKey::from_bytes(&expected_public).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+    let key = VerifyingKey::from_bytes(&expected_public)
+        .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
     before_verify()?;
     key.verify_strict(
         &parsed.signature_input(),

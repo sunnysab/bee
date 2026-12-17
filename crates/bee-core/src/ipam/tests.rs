@@ -2284,7 +2284,7 @@ fn peering_grant_guarded_governance_release_and_reassignment() {
         )
         .unwrap();
 
-    // 调用方在同一锁内检查后才提交；这些检查尚未接入实际治理路径。
+    // 调用方在同一锁内检查后才提交；跨网签发集成也会在治理路径中执行这些检查。
     assert!(index.check_release(REALM, address, NOW + 299).is_err());
     assert!(
         index

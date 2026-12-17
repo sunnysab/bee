@@ -1073,4 +1073,3 @@ fn the_cached_plan_follows_every_resolution_change() {
     consistent(&routes);
     assert!(routes.routing_plan().routes.is_empty());
 }
-

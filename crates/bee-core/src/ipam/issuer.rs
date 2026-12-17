@@ -1,7 +1,7 @@
 //! 跨网成员凭据的单写入者签发协调器。
 
-use crate::RpcFailure;
 use super::{State, grant::Occupancy};
+use crate::RpcFailure;
 use crate::{
     Error, NetworkId, NodeId, Result,
     identity::Identity,

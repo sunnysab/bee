@@ -1,8 +1,8 @@
 //! 双边 peering 的短期代发许可。它只授权指定方向的地址范围，成员身份、
 //! 原始发包者的地址归属和会话认证仍由各自的检查负责。
 
-use crate::RpcFailure;
 use super::{ExportDeclaration, NetworkPairId, scope};
+use crate::RpcFailure;
 use crate::{
     Error, NodeId, Result,
     identity::{self, Identity},

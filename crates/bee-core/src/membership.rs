@@ -157,10 +157,10 @@ impl Ticket {
         if wall < self.claims.not_before || wall >= self.claims.expires {
             return Err(Error::Rpc(RpcFailure::TicketNotValidNow));
         }
-        let key =
-            VerifyingKey::from_bytes(&self.issuer).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
-        let signature =
-            Signature::from_slice(&self.signature).map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
+        let key = VerifyingKey::from_bytes(&self.issuer)
+            .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+        let signature = Signature::from_slice(&self.signature)
+            .map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
         key.verify_strict(&self.input(), &signature)
             .map_err(|_| Error::Rpc(RpcFailure::BadSignature))
     }

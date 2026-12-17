@@ -21,13 +21,13 @@
 //! use bee_core::service::channel::VerifiedGuestContext;
 //! fn escape(ctx: VerifiedGuestContext) { let _ = ctx.into_trust(); }
 //! ```
-use crate::RpcFailure;
 use super::{
     Record,
     grant::{Capability, guest_id},
     guest::{Management, State as GuestState},
     policy::State as PolicyState,
 };
+use crate::RpcFailure;
 use crate::{
     EpochId, Error, NetworkId, NodeId, PathId, Result,
     hop::IngressAuth,

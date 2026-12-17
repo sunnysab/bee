@@ -5,8 +5,8 @@
 //! slots reserved for `Deny`/`Revoke`, while a full global or per-key budget denies only
 //! that item. No capacity path sets the global `unavailable` flag. That flag is restored
 //! only from persistence corruption and then keeps the whole plane fail closed.
-use crate::RpcFailure;
 use super::{Kind, Record};
+use crate::RpcFailure;
 use crate::{
     Error, NetworkId, Result,
     identity::node_id,
