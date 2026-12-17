@@ -7,6 +7,7 @@ use bee_core::{
 };
 use bee_node::management_rpc::{
     AclEvaluation, AclRuleRecord, AddressClaimRecord, AddressRecord, CapabilityRecord, Collection,
+    AuditRecord, AuditWindow, AUDIT_WINDOW_LIMIT,
     CommitRecord, ConfigReloadStatus, ConfigSnapshot, ConfigValidation,
     ConnectivityPolicyRecord, DhtModeName, ExposureStateChange, ExposureStatus,
     FirewallRuleRecord, GovernanceHead, GovernanceView, GuestAddressPreparation,
@@ -174,6 +175,11 @@ impl Client {
     /// 成员配置快照、校验与重载接口。
     pub fn config(&self) -> Config<'_> {
         Config { client: self }
+    }
+
+    /// 本地管理审计摘要查询接口。
+    pub fn audit(&self) -> Audit<'_> {
+        Audit { client: self }
     }
 
     /// 调用不需要幂等键的管理方法。
@@ -940,5 +946,25 @@ impl Config<'_> {
             Method::ConfigReloadStatus,
             json!({"reload_id": reload_id}),
         )
+    }
+}
+
+/// 本地管理审计摘要。`after_seq` 只读取该序号之后的可见记录。
+#[derive(Clone, Copy)]
+pub struct Audit<'a> {
+    client: &'a Client,
+}
+
+impl Audit<'_> {
+    pub fn list(
+        &self,
+        after_seq: Option<u64>,
+    ) -> Result<Listing<AuditRecord, AuditWindow>, ClientError> {
+        let base = after_seq.map_or_else(
+            || json!({}),
+            |seq| json!({"after_seq": seq.to_string()}),
+        );
+        self.client
+            .paged_typed(Method::AuditList, base, AUDIT_WINDOW_LIMIT)
     }
 }

@@ -19,6 +19,7 @@ mod client;
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::management_rpc::{
     AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase, AddressRecord,
+    AuditMethod, AuditOutcome, AuditReason, AuditRecord, AuditWindow, AUDIT_WINDOW_LIMIT,
     CapabilityGrant, CapabilityRecord, Collection, CommitRecord, ConfigChange,
     ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigReloadState,
     ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation,
@@ -48,8 +49,8 @@ pub use bee_node::status::{
 pub use bee_node::autonomy::{PunchCandidateStatus, PunchStatus};
 #[cfg(any(target_os = "linux", windows))]
 pub use client::{
-    Acl, Client, ClientError, Config, Connectivity, Exposure, Firewall, Governance, Guest, Ipam,
-    Listing, MappingConfig, Members, Network, NetworkExport, Proxy, Services,
+    Acl, Audit, Client, ClientError, Config, Connectivity, Exposure, Firewall, Governance, Guest,
+    Ipam, Listing, MappingConfig, Members, Network, NetworkExport, Proxy, Services,
 };
 
 #[cfg(any(target_os = "linux", windows))]

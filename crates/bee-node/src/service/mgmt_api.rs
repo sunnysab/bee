@@ -3756,15 +3756,15 @@ fn audit_view(window: Option<(u64, u64)>) -> Value {
 
 /// 一条记录即一条摘要：只含序号、墙钟、主体、固定方法、结果、attempt 和固定原因码。
 fn audit_item(record: &audit::Record) -> Result<Value> {
-    Ok(json!({
-        "seq":record.seq.to_string(),
-        "wall":record.wall.to_string(),
-        "principal":hex(&record.principal),
-        "method":encode(record.method)?,
-        "outcome":encode(record.outcome)?,
-        "attempt":record.attempt.map(|attempt| attempt.to_string()),
-        "reason":record.reason.map(encode).transpose()?,
-    }))
+    encode(AuditRecord {
+        seq: record.seq,
+        wall: record.wall,
+        principal: PrincipalId(record.principal),
+        method: record.method,
+        outcome: record.outcome,
+        attempt: record.attempt,
+        reason: record.reason,
+    })
 }
 
 fn management_wall(node: &Node, wall: u64, now: u64) -> u64 {

@@ -21,6 +21,7 @@ use std::net::{IpAddr, SocketAddr};
 mod records;
 pub use records::{
     AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase, AddressRecord,
+    AuditMethod, AuditOutcome, AuditReason, AuditRecord, AuditWindow, AUDIT_WINDOW_LIMIT,
     CapabilityGrant, CapabilityRecord, CommitRecord, ConfigChange, ConfigChangeClassification,
     ConfigEffective, ConfigEffectiveState, ConfigReloadState, ConfigReloadStatus, ConfigSnapshot,
     ConfigSourceFormat, ConfigValidation, ConnectivityPolicyRecord, ExposureStateChange,

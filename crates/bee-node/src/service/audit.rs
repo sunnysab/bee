@@ -20,6 +20,9 @@
 //! 启动校验时解析出的记录直接播种，追加在写入并同步成功后才进入。该窗口不读磁盘、
 //! 不轮转、不保存快照，也不参与日志校验。
 use bee_core::{Error, Result};
+pub(super) use crate::management_rpc::{
+    AuditMethod as Method, AuditOutcome as Outcome, AuditReason as Reason,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -42,7 +45,7 @@ const MAX_FILE: u64 = 16 * 1024 * 1024;
 pub(super) const MAX_SEGMENTS: usize = 8;
 const MAX_LINE: usize = 512;
 /// `audit.list` 可见窗口保留的最近记录数；查询不另存磁盘历史或快照。
-const RETAINED: usize = 4096;
+const RETAINED: usize = crate::management_rpc::AUDIT_WINDOW_LIMIT;
 
 const UNSAFE: Error = Error::Invalid("UNSAFE_MANAGEMENT_AUDIT");
 const LOCKED: Error = Error::Invalid("MANAGEMENT_AUDIT_LOCKED");
@@ -51,19 +54,6 @@ const INVALID: Error = Error::Invalid("MANAGEMENT_AUDIT_INVALID");
 const FULL: Error = Error::Invalid("MANAGEMENT_AUDIT_FULL");
 const UNAVAILABLE: Error = Error::Invalid("MANAGEMENT_AUDIT_UNAVAILABLE");
 const MISSING: Error = Error::Invalid("MANAGEMENT_AUDIT_MISSING");
-
-/// owner 侧判定的结果；`Succeeded` 只表示 owner 方法已得到成功结果，不保证 journal
-/// outcome、客户端交付或治理提交/业务物化。`Cancelled` 表示可证未执行；`Unknown` 是
-/// 观察终态，不表示成功或失败。
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Outcome {
-    Attempt,
-    Succeeded,
-    Failed,
-    Cancelled,
-    Unknown,
-}
 
 /// keyed 写的唯一终态。
 pub(super) enum Terminal {
@@ -95,152 +85,6 @@ pub(super) struct Event {
     pub terminal: Option<Terminal>,
 }
 
-macro_rules! audit_methods {
-    ($($variant:ident => $name:literal),+ $(,)?) => {
-        /// 会进入审计日志的 keyed 写方法；固定枚举，未知字符串一律拒绝。
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        pub(super) enum Method { $($variant),+ }
-
-        impl Method {
-            /// 协议方法名到固定枚举的稳定映射。
-            pub fn parse(name: &str) -> Option<Self> {
-                match name {
-                    $($name => Some(Self::$variant),)+
-                    _ => None,
-                }
-            }
-
-            fn name(self) -> &'static str {
-                match self { $(Self::$variant => $name),+ }
-            }
-        }
-    };
-}
-
-audit_methods! {
-    NodeDisconnect => "node.disconnect",
-    NodeStop => "node.stop",
-    ConnectivityStun => "connectivity.stun",
-    ConnectivityDhtSecretRotate => "connectivity.dht_secret_rotate",
-    ConnectivityMappingSet => "connectivity.mapping_set",
-    ConnectivityDhtSet => "connectivity.dht_set",
-    ConnectivitySeedsReplace => "connectivity.seeds_replace",
-    NodeBenchStart => "node.bench_start",
-    TicketsAdmit => "tickets.admit",
-    PeeringTransitIssue => "peering.transit_issue",
-    TicketsIssue => "tickets.issue",
-    TicketsRevoke => "tickets.revoke",
-    RejoinPrepare => "rejoin.prepare",
-    RejoinImport => "rejoin.import",
-    ManagementSubmitOp => "management.submit_op",
-    MembersAdd => "members.add",
-    MembersRemove => "members.remove",
-    ConfigReload => "config.reload",
-    ServicesDefinitionPut => "services.definition_put",
-    ServicesInstancePut => "services.instance_put",
-    ServicesPolicyPut => "services.policy_put",
-    ServicesWithdraw => "services.withdraw",
-    GuestGrant => "guest.grant",
-    GuestRevoke => "guest.revoke",
-    ExposureStart => "exposure.start",
-    ExposureStop => "exposure.stop",
-    ExposureLease => "exposure.lease",
-    ProxyStart => "proxy.start",
-    ProxyStop => "proxy.stop",
-}
-
-impl Method {
-    /// 管理 RPC 方法中会进入审计日志的 keyed 写；其余方法返回 `None`。
-    pub(super) fn from_rpc(method: crate::management_rpc::Method) -> Option<Self> {
-        use crate::management_rpc::Method as Rpc;
-        Some(match method {
-            Rpc::NodeDisconnect => Self::NodeDisconnect,
-            Rpc::NodeStop => Self::NodeStop,
-            Rpc::ConnectivityStun => Self::ConnectivityStun,
-            Rpc::ConnectivityDhtSecretRotate => Self::ConnectivityDhtSecretRotate,
-            Rpc::ConnectivityMappingSet => Self::ConnectivityMappingSet,
-            Rpc::ConnectivityDhtSet => Self::ConnectivityDhtSet,
-            Rpc::ConnectivitySeedsReplace => Self::ConnectivitySeedsReplace,
-            Rpc::NodeBenchStart => Self::NodeBenchStart,
-            Rpc::TicketsAdmit => Self::TicketsAdmit,
-            Rpc::PeeringTransitIssue => Self::PeeringTransitIssue,
-            Rpc::TicketsIssue => Self::TicketsIssue,
-            Rpc::TicketsRevoke => Self::TicketsRevoke,
-            Rpc::RejoinPrepare => Self::RejoinPrepare,
-            Rpc::RejoinImport => Self::RejoinImport,
-            Rpc::ManagementSubmitOp => Self::ManagementSubmitOp,
-            Rpc::MembersAdd => Self::MembersAdd,
-            Rpc::MembersRemove => Self::MembersRemove,
-            Rpc::ConfigReload => Self::ConfigReload,
-            Rpc::ServicesDefinitionPut => Self::ServicesDefinitionPut,
-            Rpc::ServicesInstancePut => Self::ServicesInstancePut,
-            Rpc::ServicesPolicyPut => Self::ServicesPolicyPut,
-            Rpc::ServicesWithdraw => Self::ServicesWithdraw,
-            Rpc::GuestGrant => Self::GuestGrant,
-            Rpc::GuestRevoke => Self::GuestRevoke,
-            Rpc::ExposureStart => Self::ExposureStart,
-            Rpc::ExposureStop => Self::ExposureStop,
-            Rpc::ExposureLease => Self::ExposureLease,
-            Rpc::ProxyStart => Self::ProxyStart,
-            Rpc::ProxyStop => Self::ProxyStop,
-            _ => return None,
-        })
-    }
-}
-
-impl Serialize for Method {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.name())
-    }
-}
-
-impl<'de> Deserialize<'de> for Method {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        struct Name;
-        impl<'de> serde::de::Visitor<'de> for Name {
-            type Value = Method;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("固定管理方法名")
-            }
-            fn visit_str<E: serde::de::Error>(
-                self,
-                text: &str,
-            ) -> std::result::Result<Self::Value, E> {
-                Method::parse(text).ok_or_else(|| E::custom("未知管理方法"))
-            }
-        }
-        deserializer.deserialize_str(Name)
-    }
-}
-
-/// 允许写入的原因码：管理 API 稳定错误码，以及审计使用的 `CANCELLED` 观察码；
-/// 不含自由文本。
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub(super) enum Reason {
-    InvalidArgument,
-    PermissionDenied,
-    NotFound,
-    Conflict,
-    IdempotencyConflict,
-    RateLimited,
-    ResourceExhausted,
-    RequestTooLarge,
-    RestartRequired,
-    SignerUnavailable,
-    ManagementUnavailable,
-    MissingDependency,
-    StaleVersion,
-    ResultUnknown,
-    Cancelled,
-    Unsupported,
-    Internal,
-}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
