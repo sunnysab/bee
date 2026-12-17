@@ -1,5 +1,5 @@
 //! Windows UDP 数据报接收及实际入接口校验。
-use crate::{Error, Result};
+use bee_core::{Error, Result};
 use std::{
     io,
     mem::{size_of, size_of_val},
@@ -148,7 +148,7 @@ fn sender(storage: &SOCKADDR_STORAGE, len: i32) -> Result<SocketAddr> {
     }
 }
 
-pub(crate) fn recv(
+pub fn recv(
     socket: &UdpSocket,
     buffer: &mut [u8],
     local: SocketAddr,

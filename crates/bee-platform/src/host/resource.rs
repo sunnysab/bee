@@ -438,10 +438,7 @@ impl Resource {
         let watcher = watch()?;
         let pin = pin_ip()?;
         let nft = pin_nft()?;
-        let nat_marker = format!(
-            "bee-nat-v1-{}",
-            hex(&bee_core::random::<16>()?)
-        );
+        let nat_marker = format!("bee-nat-v1-{}", hex(&bee_core::random::<16>()?));
         let name = config.tun_name.clone();
         // The namespace recorded below must be the one the device was created in, so a change
         // around the creation is refused rather than attributed to the wrong namespace.
@@ -744,7 +741,7 @@ impl Resource {
     fn restore_forwarding(&self) -> Result<()> {
         let mut result = Ok(());
         for path in [FORWARD_V4, FORWARD_V6] {
-            if !self.lock().forwarding_written.remove(path) {
+            if !self.lock().forwarding_written.contains(path) {
                 continue;
             }
             let restored = std::fs::read_to_string(path).and_then(|value| {
@@ -754,8 +751,14 @@ impl Resource {
                     Ok(())
                 }
             });
-            result =
-                result.and(restored.map_err(|_| Error::Invalid("HOST_FORWARD_RESTORE_FAILED")));
+            match restored {
+                Ok(()) => {
+                    self.lock().forwarding_written.remove(path);
+                }
+                Err(_) => {
+                    result = result.and(Err(Error::Invalid("HOST_FORWARD_RESTORE_FAILED")));
+                }
+            }
         }
         result
     }
@@ -1000,7 +1003,6 @@ impl Resource {
         if self.closed {
             return Ok(());
         }
-        self.closed = true;
         if netns()? != self.netns {
             return Err(Error::Invalid("HOST_NETNS_CHANGED"));
         }
@@ -1020,6 +1022,9 @@ impl Resource {
             {
                 result = result.and(self.cleanup_rules(family, deadline));
             }
+        }
+        if result.is_ok() {
+            self.closed = true;
         }
         result
     }

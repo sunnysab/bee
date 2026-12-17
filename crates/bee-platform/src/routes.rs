@@ -11,6 +11,7 @@
 //! a subnet gateway or exit node needs the wider form. Kernel forwarding and masquerade are a
 //! separate, opt-in part of the same version: only a node that publishes a prefix asks for them.
 use crate::tun::in_owned_namespace;
+pub mod watch;
 use bee_core::{Error, Result, routing::CidrPrefix};
 use std::{
     collections::BTreeSet,

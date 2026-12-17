@@ -1,5 +1,4 @@
 use super::Node;
-use crate::dco::{Binding, Mode, RelayBackend};
 use bee_core::{
     EpochId, Error, NodeId, PathId, Result, SessionScope,
     control::IngressMode,
@@ -9,6 +8,7 @@ use bee_core::{
         dco::{RelayIngress, RelayRoute},
     },
 };
+use bee_platform::dco::{Binding, Mode, RelayBackend};
 use std::net::SocketAddr;
 
 pub(super) struct Runtime {
@@ -55,7 +55,7 @@ impl Node {
         let mut node = Self::bind(identity, trust, &[local])?;
         for (peer, address) in peers {
             if node.transports.neighbors.contains_key(&peer)
-                || !crate::dco::compatible_neighbor(local, &[address])
+                || !bee_platform::dco::compatible_neighbor(local, &[address])
             {
                 return Err(Error::Invalid("DCO_BAD_RELAY"));
             }
@@ -71,7 +71,7 @@ impl Node {
 
     pub fn kernel_relay_active(&self) -> bool {
         self.relay_binding()
-            .is_some_and(|binding| binding.key.is_some())
+            .is_some_and(|binding| binding.key().is_some())
     }
 
     pub(super) fn relay_binding(&self) -> Option<&Binding> {
@@ -80,7 +80,7 @@ impl Node {
 
     pub(crate) fn revoke_kernel_relay(&mut self) {
         if let Some(active) = self.relay.as_mut().and_then(|relay| relay.active.as_mut()) {
-            active.binding.key = None;
+            active.binding.revoke();
         }
     }
 
@@ -204,7 +204,7 @@ impl Node {
         if let Some(relay) = &mut self.relay
             && let Some(active) = &mut relay.active
         {
-            active.binding.key = None;
+            active.binding.revoke();
             if let Err(error) = active.binding.clear()
                 && error.raw_os_error() != Some(libc::ESTALE)
             {
@@ -227,7 +227,7 @@ impl Node {
         let (endpoint, until) = transports.next().ok_or(Error::Invalid("NEXT_HOP_DOWN"))?;
         let address = endpoint.address;
         if endpoint.tcp
-            || !crate::dco::compatible_neighbor(self.transports.udp_local(0)?, &[address])
+            || !bee_platform::dco::compatible_neighbor(self.transports.udp_local(0)?, &[address])
             || endpoint.socket != 0
             || transports.next().is_some()
             || self.tuple_owner(endpoint.address) != Some(peer)
@@ -303,7 +303,7 @@ impl Node {
         if removed.is_empty() {
             return Ok(());
         }
-        if retained.is_empty() || active.binding.key.is_none() {
+        if retained.is_empty() || active.binding.key().is_none() {
             return self.stop_kernel_relay(wall, now);
         }
         // 撤销完成前只允许保留已授权的标签，不能把同时建好的新路径带入旧策略。
@@ -424,7 +424,7 @@ impl Node {
         };
         let relay = self.relay.as_mut().expect("专用中继");
         if let Some(active) = &mut relay.active {
-            if active.binding.key.is_none() {
+            if active.binding.key().is_none() {
                 return self.stop_kernel_relay(wall, now);
             }
             // LEASE_SET 不改变密钥环的过期时间。签名刷新改变最早期限时换表，复用原重放窗口。
@@ -505,7 +505,7 @@ impl Node {
         };
         // 已移交的标签不能返回用户态。旧表路径由 poll 的错误处理统一撤销。
         if let Some(active) = &mut relay.active {
-            active.binding.key = None;
+            active.binding.revoke();
         }
         let fresh = routes
             .into_iter()

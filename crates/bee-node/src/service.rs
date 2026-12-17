@@ -10,7 +10,7 @@ pub mod exposure;
 #[cfg(any(test, feature = "test-harness"))]
 pub mod fixture;
 mod guest;
-pub(crate) mod host;
+mod host_guard;
 mod mgmt_api;
 mod reload;
 mod request_journal;
@@ -30,8 +30,6 @@ pub mod runtime;
 pub mod tcp;
 mod transport;
 use crate::{Bucket, Node};
-use bee_local_config::service_store::{self as store, SERVICE_SEQUENCE, SERVICE_STATE};
-use bee_local_config::journal::Journal;
 use bee_core::{
     Error, NodeId, Result,
     identity::{Identity, node_id},
@@ -45,6 +43,8 @@ use bee_core::{
         registry::{Definition, Instance},
     },
 };
+use bee_local_config::journal::Journal;
+use bee_local_config::service_store::{self as store, SERVICE_SEQUENCE, SERVICE_STATE};
 use std::{
     collections::VecDeque,
     fs::{self, DirBuilder},

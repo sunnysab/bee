@@ -128,9 +128,7 @@ impl Tun {
     }
 
     #[doc(hidden)]
-    pub fn test_pair_with(
-        vnet: bool,
-    ) -> std::io::Result<(Self, std::os::unix::net::UnixDatagram)> {
+    pub fn test_pair_with(vnet: bool) -> std::io::Result<(Self, std::os::unix::net::UnixDatagram)> {
         let (device, peer) = std::os::unix::net::UnixDatagram::pair()?;
         device.set_nonblocking(true)?;
         peer.set_nonblocking(true)?;
@@ -489,11 +487,7 @@ pub(crate) fn create_exclusive(name: &str, vnet: bool) -> std::io::Result<File> 
     create_exclusive_with_mtu(name, vnet, MTU)
 }
 
-pub fn create_exclusive_with_mtu(
-    name: &str,
-    vnet: bool,
-    mtu: usize,
-) -> std::io::Result<File> {
+pub fn create_exclusive_with_mtu(name: &str, vnet: bool, mtu: usize) -> std::io::Result<File> {
     create_file(name, true, vnet, mtu)
 }
 

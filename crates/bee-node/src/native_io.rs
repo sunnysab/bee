@@ -152,7 +152,7 @@ impl NativeIo {
     }
 
     #[cfg(target_os = "windows")]
-    fn direct_interface_tracked(&self, socket: &runtime::Io<UdpSocket>) -> bool {
+    pub(crate) fn direct_interface_tracked(&self, socket: &runtime::Io<UdpSocket>) -> bool {
         self.direct_interfaces
             .iter()
             .any(|(interface, generation)| {
@@ -547,139 +547,16 @@ impl NativeIo {
     }
 }
 
-// The transaction itself lives on Node; its retirement spans every owned subsystem.
-impl Node {
-    /// Re-reads the transport policy before every entry point that touches transport state.
-    ///
-    /// A policy that has closed tears this Node down instead of limping on: the sockets, the
-    /// retransmission tables and the discovery/mapping jobs all belong to the authority that
-    /// just ended, so keeping any of them would keep acting without it.
-    pub(crate) fn check_native(&mut self) -> Result<()> {
-        if let Err(error) = self.native_io.check_alive() {
-            #[cfg(target_os = "windows")]
-            if matches!(error, Error::Invalid("WINDOWS_TOKEN_QUERY")) {
-                return Err(error);
-            }
-            #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
-            self.port_mapping_stop_native();
-            self.native_io.close();
-            self.transports.sockets.clear();
-            self.transports.tcp.clear();
-            return Err(error);
-        }
-        Ok(())
-    }
-    /// Re-checks that every bound UDP socket still belongs to the observing namespace.
-    ///
-    /// Only sockets opened under a permit are re-checked: an ordinary OS socket has no
-    /// declaration to compare with, and its namespace is the one it was bound in.
-    pub(crate) fn check_native_sockets(&mut self) -> Result<()> {
-        self.check_native()?;
-        #[cfg(target_os = "windows")]
-        self.native_io
-            .upgrade_direct_interfaces(&mut self.transports)?;
-        #[cfg(target_os = "windows")]
-        if self.native_io.native.is_none() {
-            for (socket, ready) in self
-                .transports
-                .sockets
-                .iter()
-                .zip(&mut self.transports.pmtu_socket_ready)
-            {
-                if !self.native_io.direct_interface_tracked(socket) {
-                    *ready = None;
-                }
-            }
-        }
-        if let Err(error) = self.native_io.check_sockets(&self.transports) {
-            self.check_native()?;
-            return Err(error);
-        }
-        Ok(())
-    }
-    /// Drops every piece of transport metadata a closed policy can no longer own.
-    ///
-    /// Anti-replay tombstones stay: they are what stops a replayed frame from being accepted once
-    /// the Node is rebuilt, so retiring them would turn a shutdown into a replay window.
-    pub(crate) fn clear_closed_native(&mut self) {
-        // The last observed Installer clock preserves quarantine and replay retention.
-        let last = self.last_maintenance.unwrap_or(0);
-        self.close_peering(last.saturating_mul(1000));
-        #[cfg(target_os = "linux")]
-        let before = self.active_source_paths();
-        self.path_runtime.paths.retire_all(last / 1000);
-        #[cfg(target_os = "linux")]
-        self.log_lost_paths(before, "native_closed");
-        #[cfg(target_os = "linux")]
-        for peer in self.session_engine.preferred.keys() {
-            crate::service::output::emit_level("warn", || {
-                serde_json::json!({
-                    "event":"session_dropped", "peer":crate::management_rpc::hex(peer), "reason":"native_closed"
-                })
-            });
-        }
-        self.label_rates.clear();
-        self.path_runtime.path_metrics.clear();
-        self.reassembler = Reassembler::default();
-        self.pending.clear();
-        self.responses.clear();
-        self.session_engine.handshakes.clear();
-        self.session_engine.sessions.clear();
-        self.session_engine.hop_keys.clear();
-        self.session_engine.pmtu_bindings.clear();
-        self.session_engine.local_pmtu_bindings.clear();
-        self.session_engine.hop_preferred.clear();
-        self.session_engine.preferred.clear();
-        for peer in self.transports.neighbors.keys().copied() {
-            self.transports
-                .rebindings
-                .invalidate_peer(self.trust.network, peer);
-        }
-        self.transports.neighbors.clear();
-        self.transports.pmtu_egress.clear();
-        self.transports.pmtud.clear();
-        #[cfg(target_os = "linux")]
-        self.transports.pmtu_sent.clear();
-        self.path_runtime.routes.clear();
-        self.inbox.clear();
-        self.challenges.clear();
-        self.transports.rebind_probes.clear();
-        self.transports.rebind_tuples.clear();
-        self.transports.rebind_selected.clear();
-        self.transports.rebindings.expire(0);
-        self.stun = stun::Collector::new();
-        self.candidates.clear();
-        self.path_runtime.source_paths.clear();
-        self.path_runtime.policy.live_neighbors.clear();
-        self.path_runtime.policy.allow_relay = false;
-        // 这三个 plane 只在 Linux 上存在：它们的前提是 permit 声明、systemd 激活与
-        // `ip` 路由物化，Android 没有对应物，因此也没有可释放的状态。
-        #[cfg(target_os = "linux")]
-        {
-            self.enrollment = None;
-            self.service_plane = None;
-            self.management_plane = None;
-        }
-        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-        {
-            // Dropping the handle only signals; the worker closes its own actor thread.
-            self.discovery = None;
-            self.discovery_cleanup = None;
-        }
-        self.access_gate.invalidate();
-    }
-}
-
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) mod windows_tests {
     use super::*;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Fault {
-        BeforeReceive,
-        BeforeDispatch,
-        BeforeReply,
-        BeforePublications,
+        Receive,
+        Dispatch,
+        Reply,
+        Publications,
     }
 
     thread_local! {
@@ -729,7 +606,7 @@ pub(crate) mod windows_tests {
         let mut peek = [0; 8];
         node.transports.sockets[0].peek_from(&mut peek).unwrap();
         let dropped = node.stats.dropped;
-        inject(node.id(), Fault::BeforePublications);
+        inject(node.id(), Fault::Publications);
         let result = node.poll(crate::experiment::WALL, 0);
         assert!(matches!(
             result,
@@ -752,11 +629,7 @@ pub(crate) mod windows_tests {
         use bee_core::control::{Envelope, Payload};
         use std::io::ErrorKind;
 
-        for point in [
-            Fault::BeforeReceive,
-            Fault::BeforeDispatch,
-            Fault::BeforeReply,
-        ] {
+        for point in [Fault::Receive, Fault::Dispatch, Fault::Reply] {
             crate::permit::interface::wait_for_snapshot();
             let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
             for node in &nodes {
@@ -797,7 +670,7 @@ pub(crate) mod windows_tests {
             );
             let mut peek = [0u8; 2048];
             match point {
-                Fault::BeforeReceive => {
+                Fault::Receive => {
                     let (n, address) = nodes[1].transports.sockets[0].peek_from(&mut peek).unwrap();
                     assert_eq!((&peek[..n], address), (frame.as_slice(), source));
                     assert_eq!(
@@ -810,8 +683,8 @@ pub(crate) mod windows_tests {
                         dropped
                     );
                 }
-                Fault::BeforePublications => unreachable!("此循环只注入 UDP 收发的三个位置"),
-                Fault::BeforeDispatch | Fault::BeforeReply => {
+                Fault::Publications => unreachable!("此循环只注入 UDP 收发的三个位置"),
+                Fault::Dispatch | Fault::Reply => {
                     assert_eq!(
                         nodes[1].transports.sockets[0]
                             .peek_from(&mut peek)
@@ -847,12 +720,12 @@ pub(crate) mod windows_tests {
             assert!(!nodes[1].responses.contains_key(&(sender, envelope.id)));
             assert_eq!(
                 nodes[1].stats.noise_started,
-                noise_before + u64::from(point == Fault::BeforeReply)
+                noise_before + u64::from(point == Fault::Reply)
             );
             // 失败未保留 replay；探查后立即移除本次探查插入的记录。
             assert!(nodes[1].replay.check(&envelope, &frame, WALL).unwrap());
             nodes[1].replay.forget(&envelope);
-            if point != Fault::BeforeReceive {
+            if point != Fault::Receive {
                 nodes[0]
                     .transmit_bytes(receiver, target, &frame, 0)
                     .unwrap();

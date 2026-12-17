@@ -1,5 +1,5 @@
 use super::{Action, IngressMode, Labels, State};
-use crate::session::dco::{append_outer, valid_outer};
+use crate::session::dco::{WINDOW_RECORD_BYTES, append_outer, hop_record_len, valid_outer};
 use crate::{
     Error, PathId, Result,
     hop::{HopKey, IngressAuth},
@@ -15,8 +15,6 @@ pub struct RelayRoute<'a> {
     pub budget: u16,
     pub send: &'a HopKey,
 }
-
-const WINDOW_BYTES: usize = 2 + 8 + bee_dataplane::replay::HOP_WINDOW_BITS / 8;
 
 pub struct RelayIngress {
     pub label: u16,
@@ -39,7 +37,7 @@ impl Labels {
         routes: &[RelayRoute<'_>],
         now: u64,
     ) -> Result<(KernelKey, Vec<u8>)> {
-        let mut windows = Vec::with_capacity(routes.len() * WINDOW_BYTES);
+        let mut windows = Vec::with_capacity(routes.len() * WINDOW_RECORD_BYTES);
         let key = self.relay_key(routes, now, false, Some(&mut windows))?;
         Ok((key, windows))
     }
@@ -51,14 +49,14 @@ impl Labels {
         windows: &[u8],
         now: u64,
     ) -> Result<()> {
-        if routes.is_empty() || windows.len() != routes.len() * WINDOW_BYTES {
+        if routes.is_empty() || windows.len() != routes.len() * WINDOW_RECORD_BYTES {
             return Err(Error::Invalid("DCO_WINDOW_SIZE"));
         }
         let mut restored = Vec::with_capacity(routes.len());
         let mut prior = 0;
         for (route, record) in routes
             .into_iter()
-            .zip(windows.as_chunks::<WINDOW_BYTES>().0)
+            .zip(windows.as_chunks::<WINDOW_RECORD_BYTES>().0)
         {
             let binding = self.get(route.label)?;
             if route.label <= prior
@@ -107,7 +105,7 @@ impl Labels {
         mut windows: Option<&mut Vec<u8>>,
     ) -> Result<KernelKey> {
         let ipv6 = routes.first().is_some_and(|route| route.source.is_ipv6());
-        let size = if ipv6 { 190 } else { 166 };
+        let size = hop_record_len(ipv6);
         let mut record = Zeroizing::new(Vec::with_capacity(size * routes.len()));
         let mut prior = 0;
         let mut deadline = u64::MAX;

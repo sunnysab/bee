@@ -267,9 +267,8 @@ impl Config {
         if bytes.len() > MAX_BYTES {
             return Err(Error::Invalid(HOST_CONFIG_SIZE));
         }
-        let document =
-            bee_local_config::toml_config::document(bytes)
-                .map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
+        let document = bee_local_config::toml_config::document(bytes)
+            .map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
         let removed: Vec<_> = REMOVED_FIELDS
             .into_iter()
             .filter(|field| document.get(field).is_some())
@@ -281,9 +280,8 @@ impl Config {
             )
             .into());
         }
-        let raw: Raw =
-            bee_local_config::toml_config::deserialize(bytes)
-                .map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
+        let raw: Raw = bee_local_config::toml_config::deserialize(bytes)
+            .map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
         check_coexist(&raw.coexist)?;
         Ok(Self {
             tun_name: tun_name(&raw.tun_name)?,
@@ -324,10 +322,7 @@ impl Config {
         Ok(())
     }
 
-    pub fn check_guest_addresses(
-        &self,
-        addresses: impl Iterator<Item = IpAddr>,
-    ) -> Result<()> {
+    pub fn check_guest_addresses(&self, addresses: impl Iterator<Item = IpAddr>) -> Result<()> {
         for address in addresses {
             // 固定的叶节点地址段独立于普通成员范围；其他治理地址须处于宿主允许的网段内。
             let leaf = match address {

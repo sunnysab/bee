@@ -130,7 +130,7 @@ fn seed_network(
             identity.id(),
             state.clone(),
         )
-            .unwrap();
+        .unwrap();
         management.initialize = false;
         let ticket = Ticket::sign(
             TicketClaims {
@@ -412,13 +412,12 @@ fn ipv6_hop_limit_updates_and_time_exceeded_quotes_the_original() {
     .unwrap();
     assert_eq!(error.len(), bee_platform::tun::MTU);
     assert_eq!(error[40..42], [3, 0]);
-    let quote =
-        hop::quoted_error(
-            PacketView::parse(&error).unwrap(),
-            &error,
-            bee_platform::tun::MTU,
-        )
-        .unwrap();
+    let quote = hop::quoted_error(
+        PacketView::parse(&error).unwrap(),
+        &error,
+        bee_platform::tun::MTU,
+    )
+    .unwrap();
     assert_eq!(quote, packet);
     packet.resize(1428, 0);
     packet[7] = 64;

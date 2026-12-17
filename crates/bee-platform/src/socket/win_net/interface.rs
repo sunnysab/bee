@@ -1,7 +1,8 @@
 //! Windows UDP socket 的网卡身份、地址与出口约束。
-use crate::{Error, Result, TransportPolicy};
 use arc_swap::ArcSwapOption;
 use bee_core::native::Protocol;
+use bee_core::policy::TransportPolicy;
+use bee_core::{Error, Result};
 use bee_interface::WindowsAdapter;
 use std::{
     io,
@@ -23,7 +24,7 @@ use windows::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Interface {
+pub struct Interface {
     local: SocketAddr,
     stable_id: String,
     index: u32,
@@ -40,17 +41,17 @@ struct Snapshot {
 }
 
 #[derive(Clone)]
-pub(crate) struct SnapshotLease {
+pub struct SnapshotLease {
     started: Instant,
     adapters: Arc<Vec<WindowsAdapter>>,
     revision: u64,
     current_revision: Arc<AtomicU64>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-harness"))]
     expired: bool,
 }
 impl SnapshotLease {
-    pub(crate) fn ensure_fresh(&self) -> Result<()> {
-        #[cfg(test)]
+    pub fn ensure_fresh(&self) -> Result<()> {
+        #[cfg(any(test, feature = "test-harness"))]
         if self.expired {
             return Err(pending(SnapshotPending::Stale));
         }
@@ -67,9 +68,9 @@ impl SnapshotLease {
         }
     }
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-harness"))]
 impl SnapshotLease {
-    pub(crate) fn expired_for_test(&self) -> Self {
+    pub fn expired_for_test(&self) -> Self {
         let mut lease = self.clone();
         lease.expired = true;
         lease
@@ -104,7 +105,7 @@ enum SnapshotPending {
     Changed,
 }
 
-pub(crate) fn is_snapshot_unavailable(error: &Error) -> bool {
+pub fn is_snapshot_unavailable(error: &Error) -> bool {
     matches!(error, Error::Io(error) if error.kind() == io::ErrorKind::WouldBlock
         && error.get_ref().is_some_and(|cause| cause.is::<SnapshotPending>()))
 }
@@ -113,7 +114,7 @@ fn pending(reason: SnapshotPending) -> Error {
     io::Error::new(io::ErrorKind::WouldBlock, reason).into()
 }
 
-pub(crate) fn snapshot_pending() -> Error {
+pub fn snapshot_pending() -> Error {
     pending(SnapshotPending::AwaitingRefresh)
 }
 
@@ -229,7 +230,7 @@ fn cache() -> Result<&'static SnapshotState> {
         .ok_or(Error::Invalid("WINDOWS_INTERFACE_WORKER"))
 }
 
-pub(crate) fn snapshot() -> Result<SnapshotLease> {
+pub fn snapshot() -> Result<SnapshotLease> {
     snapshot_from(cache()?)
 }
 
@@ -249,12 +250,12 @@ fn snapshot_from(state: &SnapshotCache) -> Result<SnapshotLease> {
         adapters: Arc::clone(&current.adapters),
         revision: current.revision,
         current_revision: Arc::clone(&state.revision),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-harness"))]
         expired: false,
     })
 }
 
-pub(crate) fn wait_snapshot_update(cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+pub fn wait_snapshot_update(cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let state = match cache() {
         Ok(state) => state,
         Err(error) => return Poll::Ready(Err(io::Error::other(error.to_string()))),
@@ -282,7 +283,7 @@ fn wait_snapshot_update_from(state: &SnapshotCache, cx: &mut Context<'_>) -> Pol
     Poll::Pending
 }
 
-pub(crate) fn poll_snapshot(cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+pub fn poll_snapshot(cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let state = match cache() {
         Ok(state) => state,
         Err(error) => return Poll::Ready(Err(io::Error::other(error.to_string()))),
@@ -308,8 +309,8 @@ fn poll_snapshot_from(state: &SnapshotCache, cx: &mut Context<'_>) -> Poll<io::R
     }
 }
 
-#[cfg(test)]
-pub(crate) fn wait_for_snapshot() {
+#[cfg(any(test, feature = "test-harness"))]
+pub fn wait_for_snapshot() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while snapshot().is_err() {
         assert!(
@@ -388,7 +389,7 @@ fn option(local: SocketAddr, index: u32) -> (i32, i32, [u8; 4]) {
 }
 
 impl Interface {
-    pub(crate) fn try_bind_direct(
+    pub fn try_bind_direct(
         socket: &UdpSocket,
         policy: &dyn TransportPolicy,
     ) -> Result<(Option<Self>, bool)> {
@@ -430,13 +431,13 @@ impl Interface {
         }
     }
 
-    pub(super) fn bind(socket: &UdpSocket, policy: &dyn TransportPolicy) -> Result<Self> {
+    pub fn bind(socket: &UdpSocket, policy: &dyn TransportPolicy) -> Result<Self> {
         let interface = Self::bind_for(socket, socket.local_addr()?, policy, Protocol::Udp, false)?;
         super::receive::enable(socket, interface.local.is_ipv4())?;
         Ok(interface)
     }
 
-    pub(super) fn bind_for(
+    pub fn bind_for(
         socket: &impl AsRawSocket,
         local: SocketAddr,
         policy: &dyn TransportPolicy,
@@ -485,21 +486,21 @@ impl Interface {
         Ok(interface)
     }
 
-    pub(crate) fn local(&self) -> SocketAddr {
+    pub fn local(&self) -> SocketAddr {
         self.local
     }
 
-    pub(crate) fn index(&self) -> u32 {
+    pub fn index(&self) -> u32 {
         self.index
     }
 
-    pub(super) fn same_device(&self, other: &Self) -> bool {
+    pub fn same_device(&self, other: &Self) -> bool {
         self.stable_id == other.stable_id
             && self.index == other.index
             && self.local.ip() == other.local.ip()
     }
 
-    pub(crate) fn check(
+    pub fn check(
         &self,
         socket: &UdpSocket,
         adapters: &[WindowsAdapter],
@@ -513,7 +514,7 @@ impl Interface {
         self.check_identity(socket, local, adapters)
     }
 
-    pub(super) fn check_for(
+    pub fn check_for(
         &self,
         socket: &impl AsRawSocket,
         local: SocketAddr,
@@ -568,9 +569,9 @@ impl Interface {
     }
 }
 
-pub(super) fn check_sockets(
+pub fn check_sockets(
     interfaces: &[(Interface, u64)],
-    sockets: &[crate::runtime::Io<UdpSocket>],
+    sockets: &[crate::socket::Io<UdpSocket>],
     policy: &dyn TransportPolicy,
 ) -> Result<()> {
     if interfaces.len() != sockets.len() {
@@ -587,9 +588,9 @@ pub(super) fn check_sockets(
     Ok(())
 }
 
-pub(super) fn check_socket(
+pub fn check_socket(
     interfaces: &[(Interface, u64)],
-    socket: &crate::runtime::Io<UdpSocket>,
+    socket: &crate::socket::Io<UdpSocket>,
     policy: &dyn TransportPolicy,
 ) -> Result<SnapshotLease> {
     let (interface, _) = interfaces
@@ -602,9 +603,9 @@ pub(super) fn check_socket(
     Ok(adapters)
 }
 
-pub(super) fn check_socket_with_snapshot(
+pub fn check_socket_with_snapshot(
     interfaces: &[(Interface, u64)],
-    socket: &crate::runtime::Io<UdpSocket>,
+    socket: &crate::socket::Io<UdpSocket>,
     policy: &dyn TransportPolicy,
     adapters: &SnapshotLease,
 ) -> Result<()> {
@@ -842,7 +843,7 @@ mod tests {
     #[test]
     fn loopback_socket_binds_and_rejects_changed_adapter_identity() {
         wait_for_snapshot();
-        let policy = crate::DirectPolicy::default();
+        let policy = bee_core::policy::DirectPolicy::default();
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let interface = Interface::bind(&socket, &policy).unwrap();
         let mut adapters = snapshot().unwrap().as_ref().clone();
@@ -885,7 +886,7 @@ mod tests {
     #[test]
     fn recvmsg_checks_actual_inbound_interface() {
         wait_for_snapshot();
-        let policy = crate::DirectPolicy::default();
+        let policy = bee_core::policy::DirectPolicy::default();
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
         receiver
             .set_read_timeout(Some(Duration::from_secs(1)))

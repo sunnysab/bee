@@ -3,8 +3,8 @@
 //! The v2 ledger keeps the two-slot reservation transaction and adds a durable tombstone
 //! set for GrantIDs the caller has proven irrevocably expired or revoked. Reclamation is
 //! explicit, never LRU: an old account is released only after its tombstone is durable.
-use bee_core::RpcFailure;
 use crate::fs::slot_checksum as checksum;
+use bee_core::RpcFailure;
 use bee_core::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::{

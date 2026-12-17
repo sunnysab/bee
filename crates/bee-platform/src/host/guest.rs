@@ -1,6 +1,6 @@
 //! Exact leaf addresses/routes on the dedicated nonpersistent TUN, never host networking.
-use super::super::host::{self, policy::Config};
-use bee_platform::tun;
+use super::{TIMEOUT, policy::Config, resource};
+use crate::tun;
 use bee_core::{
     Error, Result,
     routing::CidrPrefix,
@@ -139,13 +139,13 @@ fn abort_arguments(
     ]
 }
 #[derive(Clone, Copy)]
-pub(super) struct Device {
+pub struct Device {
     netns: (u64, u64),
     index: u32,
 }
 
 impl Device {
-    pub(super) fn current() -> Result<Self> {
+    pub fn current() -> Result<Self> {
         let ns = std::fs::metadata("/proc/thread-self/ns/net")?;
         // SAFETY: the interface name is a static NUL-terminated C string.
         let index = unsafe { libc::if_nametoindex(c"bee-guest0".as_ptr()) };
@@ -158,7 +158,7 @@ impl Device {
         })
     }
 
-    pub(super) fn index(self) -> u32 {
+    pub fn index(self) -> u32 {
         self.index
     }
 
@@ -193,7 +193,7 @@ impl Scope {
             Self::Current(device) => {
                 device.check()?;
                 if program == "ip" {
-                    host::resource::ip_path()
+                    resource::ip_path()
                 } else {
                     "/usr/bin/ss"
                 }
@@ -204,7 +204,7 @@ impl Scope {
     }
 }
 
-pub(super) struct Network {
+pub struct Network {
     scope: Scope,
     undos: Vec<Vec<String>>,
     sockets: Vec<Vec<String>>,
@@ -215,7 +215,7 @@ impl Network {
         Self::open_in(Scope::Sibling(pid, inode), mapping, endpoint)
     }
 
-    pub(super) fn open_current(
+    pub fn open_current(
         device: Device,
         mapping: Mapping,
         policy: &Config,
@@ -227,12 +227,12 @@ impl Network {
             CidrPrefix::new(mapping.guest4().into(), 32)?,
             CidrPrefix::new(mapping.guest6().into(), 128)?,
         ]);
-        host::resource::check_guest_binding(
+        resource::check_guest_binding(
             policy,
             &addresses,
             &routes,
             endpoints,
-            Instant::now() + host::TIMEOUT,
+            Instant::now() + TIMEOUT,
         )?;
         Self::open_in(Scope::Current(device), mapping, Endpoint::Member)
     }

@@ -12,14 +12,19 @@ use crate::permit::HostPermit;
 use bee_core::native::{Interface, Protocol};
 use bee_core::transport::TransportKind;
 use bee_core::{Error, NodeId, Result};
+#[cfg(test)]
+use bee_platform::udp::{
+    check_socket_namespace_fd, namespace_cookie, same_namespace, socket_cookie, udp_receive,
+};
+use bee_platform::udp::{socket_device, udp_fd};
 use bee_wire::{FrameKind, classify};
 use std::ffi::CString;
 use std::io;
 use std::mem::size_of;
 use std::net::{SocketAddr, UdpSocket};
-#[cfg(any(feature = "connectivity-mapping", test))]
+#[cfg(test)]
 use std::os::fd::AsFd;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 
 fn require(ok: bool, code: &'static str) -> Result<()> {
     if ok {
@@ -68,137 +73,6 @@ impl Address {
             ),
         }
     }
-}
-
-fn udp_fd(ipv6: bool) -> io::Result<OwnedFd> {
-    let domain = if ipv6 { libc::AF_INET6 } else { libc::AF_INET };
-    // SAFETY: socket has no pointer arguments; successful ownership is transferred once.
-    let fd = unsafe {
-        libc::socket(
-            domain,
-            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd is a newly created, uniquely owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// Kernel network-namespace cookie of one live socket.
-///
-/// This observes an FD fact and authorizes nothing. The value is only ever compared with another
-/// cookie from the same kernel option; it is not a namespace inode and must not be used as one.
-#[cfg(any(feature = "connectivity-mapping", test))]
-fn namespace_cookie(fd: BorrowedFd<'_>) -> Result<u64> {
-    let mut value = 0u64;
-    let mut length = size_of::<u64>() as libc::socklen_t;
-    // SAFETY: fd is borrowed for the call; value and length are writable and advertise their
-    // sizes, and getsockopt retains neither pointer.
-    if unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_NETNS_COOKIE,
-            std::ptr::from_mut(&mut value).cast(),
-            &mut length,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error().into());
-    }
-    require(
-        length as usize == size_of::<u64>() && value != 0,
-        "NATIVE_SOCKET_NAMESPACE",
-    )?;
-    Ok(value)
-}
-
-/// Linux 的 SO_MEMINFO 按 sk_meminfo 枚举顺序返回 u32，接收内存包含内核开销。
-#[derive(serde::Serialize)]
-pub(crate) struct UdpReceive {
-    pub(crate) memory_bytes: u32,
-    pub(crate) buffer_bytes: u32,
-    pub(crate) drops: u32,
-}
-
-pub(crate) fn udp_receive(socket: &UdpSocket) -> Option<UdpReceive> {
-    const SK_MEMINFO_RMEM_ALLOC: usize = 0;
-    const SK_MEMINFO_RCVBUF: usize = 1;
-    const SK_MEMINFO_DROPS: usize = 8;
-    let mut fields = [0u32; SK_MEMINFO_DROPS + 1];
-    let mut len = size_of_val(&fields) as libc::socklen_t;
-    // SAFETY: 套接字在调用期间有效，内核最多写入 len 字节，不保留指针。
-    let rc = unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_MEMINFO,
-            fields.as_mut_ptr().cast(),
-            &mut len,
-        )
-    };
-    (rc == 0 && len as usize == size_of_val(&fields)).then_some(UdpReceive {
-        memory_bytes: fields[SK_MEMINFO_RMEM_ALLOC],
-        buffer_bytes: fields[SK_MEMINFO_RCVBUF],
-        drops: fields[SK_MEMINFO_DROPS],
-    })
-}
-
-/// Kernel identity cookie of one live socket.
-///
-/// This observes an FD fact and authorizes nothing. It names the socket that answered, so it is
-/// only ever compared with another `SO_COOKIE` value: it is neither a namespace inode nor the
-/// `SO_NETNS_COOKIE` that two different sockets in one namespace share.
-pub(crate) fn socket_cookie(fd: BorrowedFd<'_>) -> Result<u64> {
-    let mut value = 0u64;
-    let mut length = size_of::<u64>() as libc::socklen_t;
-    // SAFETY: fd is borrowed for the call; value and length are writable and advertise their
-    // sizes, and getsockopt retains neither pointer.
-    if unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_COOKIE,
-            std::ptr::from_mut(&mut value).cast(),
-            &mut length,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error().into());
-    }
-    require(
-        length as usize == size_of::<u64>() && value != 0,
-        "NATIVE_SOCKET_COOKIE",
-    )?;
-    Ok(value)
-}
-
-#[cfg(any(feature = "connectivity-mapping", test))]
-fn same_namespace(actual: u64, proven: u64, anchor: u64) -> Result<()> {
-    require(
-        actual != 0 && actual == proven && actual == anchor,
-        "NATIVE_SOCKET_NAMESPACE",
-    )
-}
-
-/// Verifies that one actual socket lives in the observer's network namespace.
-///
-/// `observer` must be the socket the mesh observation just verified through
-/// `HostPermit::check_socket_namespace`. Both values are kernel cookies, and a freshly created
-/// socket anchors the comparison to the namespace this call runs in, so an unobservable or
-/// foreign descriptor cannot pass on a same-thread assumption.
-#[cfg(any(feature = "connectivity-mapping", test))]
-pub(crate) fn check_socket_namespace_fd(
-    observer: &UdpSocket,
-    socket: BorrowedFd<'_>,
-) -> Result<()> {
-    let actual = namespace_cookie(socket)?;
-    let proven = namespace_cookie(observer.as_fd())?;
-    let anchor = namespace_cookie(udp_fd(false)?.as_fd())?;
-    same_namespace(actual, proven, anchor)
 }
 
 fn interface(permit: &HostPermit, local: SocketAddr) -> Result<&Interface> {
@@ -254,48 +128,6 @@ fn observe_device(fd: RawFd, name: &CString) -> Result<([u8; libc::IFNAMSIZ], us
         return Err(io::Error::last_os_error().into());
     }
     Ok((actual, length, index))
-}
-
-fn socket_device(fd: RawFd) -> io::Result<([u8; libc::IFNAMSIZ], usize)> {
-    let mut actual = [0u8; libc::IFNAMSIZ];
-    let mut length = actual.len() as libc::socklen_t;
-    // SAFETY: actual 和 length 是有效的输出缓冲区。
-    if unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_BINDTODEVICE,
-            actual.as_mut_ptr().cast(),
-            &mut length,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    if length as usize > actual.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "SO_BINDTODEVICE",
-        ));
-    }
-    Ok((actual, length as usize))
-}
-
-/// 只报告内核当前记录的 UDP 设备名称，读取失败或未绑定时不作推断。
-pub(crate) fn bound_udp_device(socket: &UdpSocket) -> Option<String> {
-    let (actual, length) = socket_device(socket.as_raw_fd()).ok()?;
-    let bytes = actual.get(..length)?.strip_suffix(&[0])?;
-    let name = std::str::from_utf8(bytes).ok()?;
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name
-            .bytes()
-            .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace() || b.is_ascii_control())
-    {
-        return None;
-    }
-    Some(name.to_owned())
 }
 
 fn bind_device(fd: RawFd, name: &CString) -> io::Result<()> {

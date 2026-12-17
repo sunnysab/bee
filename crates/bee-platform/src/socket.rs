@@ -242,3 +242,5 @@ pub use descriptor::{Descriptor, Io};
 mod windows;
 #[cfg(windows)]
 pub use windows::{Io, Socket};
+#[cfg(windows)]
+pub mod win_net;

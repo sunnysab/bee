@@ -2,11 +2,13 @@
 use bee_core::RpcFailure;
 mod flow;
 mod forwarding;
+mod host;
 use self::forwarding::{ForwardTo, Forwarding, LocalIngress};
+use self::host::HostIo;
 use crate::{Node, Received};
-use bee_platform::tun::Tun;
 use bee_core::{EpochId, Error, NodeId, Result};
 use bee_path::manager::{AggregatePacing, FlowKey};
+use bee_platform::tun::Tun;
 #[cfg(not(feature = "fuzzing"))]
 use flow::ip_flow;
 #[cfg(feature = "fuzzing")]
@@ -14,13 +16,9 @@ use flow::ip_flow;
 pub use flow::ip_flow;
 pub use flow::tcp_flow;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     net::IpAddr,
-    sync::mpsc::{self, SyncSender},
-    thread::JoinHandle,
-    time::Instant,
 };
-use tokio::sync::mpsc::error::TryRecvError;
 
 const PATH_WAIT_MS: u64 = 5_000;
 const MAX_WAITING_PACKETS: usize = 32;
@@ -32,33 +30,6 @@ const MAX_QUEUED_PACKETS: usize = 64;
 const MAX_QUEUED_BYTES: usize = 128 * 1024;
 /// Reserved room for one next TUN read, so a full queue stops reading instead of dropping.
 const MAX_TUN_PACKET: usize = 65_535;
-
-/// The one-host prefix an IPAM member address is installed as. A member address is never a
-/// subnet, so this can never widen into one.
-fn host_prefix(address: IpAddr) -> bee_core::routing::CidrPrefix {
-    let len = if address.is_ipv4() { 32 } else { 128 };
-    bee_core::routing::CidrPrefix::new(address, len).expect("host length fits the family")
-}
-
-fn route_conflicts(
-    prefix: bee_core::routing::CidrPrefix,
-    local: &[IpAddr],
-    endpoints: &BTreeSet<IpAddr>,
-) -> bool {
-    local
-        .iter()
-        .chain(endpoints)
-        .any(|address| prefix.contains(*address))
-}
-
-fn confirm_host_routes(node: &mut Node, verified: bool, address: u64, kernel: u64) -> Result<bool> {
-    if verified {
-        node.confirm_address_routes(address, kernel)?;
-    } else {
-        node.withdraw_address_forwarding();
-    }
-    Ok(verified)
-}
 
 #[derive(Default, Debug, Clone, serde::Serialize)]
 pub struct QueueStats {
@@ -234,8 +205,7 @@ pub struct GatewayCandidate {
     pub endpoint: std::net::SocketAddr,
 }
 
-/// 从调用方维护的已建立跨网会话中选择网关。
-/// 会话登记、READY 状态维护、数据转发及内核路由安装尚未实现。
+/// 从调用方维护的已建立跨网会话中选择网关；不负责会话登记、READY 维护、数据转发或路由安装。
 pub struct GatewaySelector<'a> {
     pub sessions: &'a [GatewaySession<'a>],
 }
@@ -396,66 +366,6 @@ fn inbound(
     ForwardTo::Lan
 }
 
-struct HostCheck {
-    sender: Option<SyncSender<(u64, super::host::resource::MaterializedCheck, Instant)>>,
-    receiver: crate::runtime::WorkerReplies<(u64, Result<bool>)>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl HostCheck {
-    fn new() -> Result<Self> {
-        let (sender, requests) =
-            mpsc::sync_channel::<(u64, super::host::resource::MaterializedCheck, Instant)>(1);
-        let (results, receiver) = crate::runtime::WorkerReplies::channel();
-        let thread = std::thread::Builder::new()
-            .name("bee-host-check".to_owned())
-            .spawn(move || {
-                while let Ok((generation, request, deadline)) = requests.recv() {
-                    let result = request.run(deadline).and_then(|verified| {
-                        if Instant::now() >= deadline {
-                            Err(Error::Invalid("HOST_CHECK_DEADLINE"))
-                        } else {
-                            Ok(verified)
-                        }
-                    });
-                    if results.blocking_send((generation, result)).is_err() {
-                        break;
-                    }
-                }
-            })?;
-        Ok(Self {
-            sender: Some(sender),
-            receiver,
-            thread: Some(thread),
-        })
-    }
-}
-
-impl Drop for HostCheck {
-    fn drop(&mut self) {
-        self.sender.take();
-        // 退出时丢弃待处理结果，避免工作线程等待接收方消费。
-        self.receiver.close();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-struct HostIo {
-    routes: bee_platform::routes::Routes,
-    tun: Tun,
-    send_cpu: crate::native::SendCpu,
-    endpoints: BTreeSet<IpAddr>,
-    next_check: u64,
-    check: Option<HostCheck>,
-    check_generation: u64,
-    check_pending: bool,
-    check_deadline: Option<Instant>,
-    verified: bool,
-    write_blocked: bool,
-}
-
 enum WaitingSource {
     Tun(Vec<u8>),
     Peering(Box<Received>),
@@ -495,25 +405,13 @@ pub struct Bridge {
 impl Bridge {
     pub(crate) fn host(tun: Tun, routes: bee_platform::routes::Routes) -> Self {
         Self {
-            host: Some(HostIo {
-                routes,
-                tun,
-                send_cpu: Default::default(),
-                endpoints: BTreeSet::new(),
-                next_check: 0,
-                check: None,
-                check_generation: 0,
-                check_pending: false,
-                check_deadline: None,
-                verified: false,
-                write_blocked: false,
-            }),
+            host: Some(HostIo::new(routes, tun)),
             ..Self::default()
         }
     }
 
     pub(crate) fn tun_name(&self) -> Option<&str> {
-        self.host.as_ref().map(|host| host.tun.name())
+        self.host.as_ref().map(HostIo::tun_name)
     }
 
     pub(crate) fn refresh_owned_mtu(&mut self, requested: usize) -> Result<usize> {
@@ -521,10 +419,7 @@ impl Bridge {
             .host
             .as_mut()
             .ok_or(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"))?;
-        host.routes.check_host_device()?;
-        let actual = host.tun.set_owned_mtu(requested)?;
-        host.routes.check_host_device()?;
-        Ok(actual)
+        host.refresh_owned_mtu(requested)
     }
 
     pub(crate) fn delivery_pending(&self) -> bool {
@@ -547,12 +442,7 @@ impl Bridge {
     }
 
     pub(crate) fn close_host(&mut self) -> Result<()> {
-        let Some(mut host) = self.host.take() else {
-            return Ok(());
-        };
-        let result = host.routes.close_host();
-        host.tun.close();
-        result
+        self.host.take().map_or(Ok(()), HostIo::close)
     }
 
     pub(crate) fn poll_ready(
@@ -563,11 +453,7 @@ impl Bridge {
             return std::task::Poll::Pending;
         };
         let mut readiness = crate::runtime::Readiness::default();
-        if host.check_pending
-            && let Some(check) = &mut host.check
-        {
-            readiness.add(check.receiver.poll_ready(cx));
-        }
+        readiness.add(host.poll_check_ready(cx));
         if self.reading && self.queue.can_read() {
             readiness.add(host.tun.poll_ready(cx));
         }
@@ -702,22 +588,10 @@ impl Bridge {
                 self.discard_queue();
                 return Ok(None);
             }
-            node.withdraw_address_forwarding();
             if let Some(host) = &mut self.host {
-                host.write_blocked = false;
-                host.verified = false;
-                host.check_generation = host.check_generation.wrapping_add(1);
-                host.next_check = 0;
-                host.routes.check_host_device().inspect_err(|_| {
-                    host.verified = false;
-                    node.withdraw_address_forwarding();
-                })?;
-                Self::poll_host_check(host, node)?;
-                if host.routes.version().is_some() {
-                    host.routes
-                        .fence_host(Instant::now() + super::host::TIMEOUT)?;
-                    node.protect_host_routes(BTreeSet::new(), false)?;
-                }
+                host.withdraw_view(node)?;
+            } else {
+                node.withdraw_address_forwarding();
             }
             self.discard_queue();
             return Ok(None);
@@ -738,211 +612,13 @@ impl Bridge {
             node.routing_observe_members(addresses.clone(), now);
         }
         if let Some(host) = &mut self.host
-            && !Self::materialize_host(host, node, view.version, &local, &addresses, now)?
+            && !host.materialize(node, view.version, &local, &addresses, now)?
         {
             self.discard_queue();
             return Ok(None);
         }
         node.confirm_address_forwarding(view.version)?;
         Ok(Some((local, addresses)))
-    }
-
-    fn materialize_host(
-        host: &mut HostIo,
-        node: &mut Node,
-        address_version: u64,
-        local: &[IpAddr],
-        addresses: &BTreeMap<IpAddr, NodeId>,
-        now: u64,
-    ) -> Result<bool> {
-        let endpoints = node.host_endpoints()?;
-        let mut routes: BTreeSet<bee_core::routing::CidrPrefix> = addresses
-            .iter()
-            .filter(|(_, owner)| **owner != node.id())
-            .map(|(ip, _)| host_prefix(*ip))
-            .collect();
-        // 有路由模块的节点都要把「判定有效的转接前缀」装进下发链路：客户端借别人的子网要装，
-        // 网关转发自己发布的前缀也要装远端前缀。只有发布前缀的节点才会转发并对自己的前缀做
-        // NAT，所以客户端那次 install 不带 masquerade/forward。
-        let mut masquerade = BTreeSet::new();
-        let mut forward = false;
-        // The plan is exactly what `syscall`s once per materialization; extending `routes` with the
-        // steered prefixes clones only those, never the masquerade set the plan also hands over.
-        // A remote advertiser can claim a prefix that covers this node's own address or a real
-        // endpoint. Validating that as a desired state fails the whole pump, which would let one
-        // authorized advertiser take a receiver down merely by publishing. Such entries are
-        // dropped and counted here, and the rest of the view still materializes.
-        let mut conflicting = 0u64;
-        if let Some(plan) = node.routing_plan() {
-            for prefix in &plan.routes {
-                if route_conflicts(*prefix, local, &endpoints) {
-                    conflicting = conflicting.saturating_add(1);
-                    continue;
-                }
-                routes.insert(*prefix);
-            }
-            // A masqueraded prefix must not be the overlay's own member space: `172.29.0.0/16`
-            // is in `allowed_prefixes` (the helper may own addresses there), so publishing it
-            // with NAT would put this node's TUN address inside its own NAT prefix and blur
-            // "member address" against "LAN host" for both gateway predicates.
-            //
-            // Checked here because this is the only layer holding both sets: `local` is exactly
-            // this node's overlay addresses from the address view, while the helper's policy only
-            // knows the grant. A gateway is legitimately addressed *inside* the LAN it NATs, so
-            // containing another interface's address must stay allowed; containing a TUN address
-            // must not.
-            //
-            // Assigned first: `masquerade` starts as the empty set that a non-gateway returns, so
-            // filtering it before this line silently dropped every masqueraded prefix and the
-            // helper was asked to NAT nothing.
-            masquerade = plan.masquerade.clone();
-            masquerade.retain(|prefix: &bee_core::routing::CidrPrefix| {
-                if prefix.is_default() || !local.iter().any(|address| prefix.contains(*address)) {
-                    return true;
-                }
-                conflicting = conflicting.saturating_add(1);
-                false
-            });
-            forward = plan.forward && !masquerade.is_empty() && !local.is_empty();
-            if !forward {
-                masquerade.clear();
-            }
-        }
-        // 跨网路由只为本机 TUN 引流，不打开内核转发或 NAT。
-        let mut peering_routes = false;
-        for prefix in node
-            .peering_routes()
-            .iter()
-            .flat_map(|route| &route.import_prefixes)
-        {
-            if route_conflicts(*prefix, local, &endpoints)
-                || addresses.keys().any(|address| prefix.contains(*address))
-            {
-                conflicting = conflicting.saturating_add(1);
-            } else {
-                routes.insert(*prefix);
-                peering_routes = true;
-            }
-        }
-        if conflicting > 0 {
-            node.record_drop_count(Error::Invalid("ROUTE_LOCAL_CONFLICT"), conflicting);
-        }
-        let mut desired = bee_platform::routes::Desired {
-            version: 0,
-            addresses: local.iter().copied().collect(),
-            routes,
-            masquerade,
-            forward,
-        };
-        host.routes.assign_host_version(&mut desired)?;
-        host.routes.check_host_device().inspect_err(|_| {
-            host.verified = false;
-            node.withdraw_address_forwarding();
-        })?;
-        let deadline = Instant::now() + super::host::TIMEOUT;
-        let changed = host.routes.version() != Some(desired.version);
-        // 新端点先做内存冲突检查；变更路由时 apply_host 会同步校验并安装新内容。
-        // 已确认的视图在后台复查期间保持可用，首次确认或检查失败仍会拒绝转发。
-        if !changed && host.endpoints != endpoints {
-            super::host::resource::check_endpoints(
-                &desired.addresses,
-                &desired.routes,
-                &desired.masquerade,
-                &endpoints,
-            )
-            .inspect_err(|_| {
-                host.verified = false;
-                node.withdraw_address_forwarding();
-            })?;
-        }
-        if changed || host.endpoints != endpoints {
-            host.check_generation = host.check_generation.wrapping_add(1);
-            host.endpoints = endpoints.clone();
-            host.next_check = 0;
-        }
-        if changed {
-            node.withdraw_address_forwarding();
-            let protected: BTreeSet<_> = desired
-                .addresses
-                .iter()
-                .copied()
-                .map(host_prefix)
-                .chain(desired.routes.iter().copied())
-                .chain(
-                    desired
-                        .masquerade
-                        .iter()
-                        .copied()
-                        .filter(|prefix| !prefix.is_default()),
-                )
-                .collect();
-            node.protect_host_routes(protected.clone(), true)?;
-            host.routes
-                .apply_host(&desired, &endpoints, deadline)
-                .inspect_err(|_| {
-                    host.verified = false;
-                    node.withdraw_address_forwarding();
-                })?;
-            if peering_routes {
-                super::runtime::startup_stage("peering_routes_applied");
-            }
-            node.protect_host_routes(protected, false)?;
-        }
-        if host.check.is_none() {
-            host.check = Some(HostCheck::new()?);
-        }
-        Self::poll_host_check(host, node)?;
-        let check = host.check.as_ref().expect("检查线程已创建");
-        if !host.check_pending && now >= host.next_check {
-            let request = host.routes.host_check(&endpoints).inspect_err(|_| {
-                host.verified = false;
-                node.withdraw_address_forwarding();
-            })?;
-            check
-                .sender
-                .as_ref()
-                .expect("检查线程仍在运行")
-                .try_send((host.check_generation, request, deadline))
-                .map_err(|_| Error::Invalid("HOST_CHECK_STOPPED"))
-                .inspect_err(|_| node.withdraw_address_forwarding())?;
-            host.check_pending = true;
-            host.check_deadline = Some(deadline);
-            host.next_check = now.saturating_add(1_000);
-        }
-        confirm_host_routes(node, host.verified, address_version, desired.version)
-    }
-
-    fn poll_host_check(host: &mut HostIo, node: &mut Node) -> Result<()> {
-        let Some(check) = &mut host.check else {
-            return Ok(());
-        };
-        if host
-            .check_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            host.verified = false;
-            node.withdraw_address_forwarding();
-            return Err(Error::Invalid("HOST_CHECK_DEADLINE"));
-        }
-        match check.receiver.try_recv() {
-            Ok((generation, result)) => {
-                host.check_pending = false;
-                host.check_deadline = None;
-                if generation == host.check_generation {
-                    host.verified = result.inspect_err(|_| {
-                        host.verified = false;
-                        node.withdraw_address_forwarding();
-                    })?;
-                }
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                host.verified = false;
-                node.withdraw_address_forwarding();
-                return Err(Error::Invalid("HOST_CHECK_STOPPED"));
-            }
-        }
-        Ok(())
     }
 
     fn discard_queue(&mut self) {
@@ -1437,6 +1113,7 @@ impl Bridge {
 mod tests {
     use super::*;
     use bee_core::SessionScope;
+    use std::collections::BTreeSet;
     fn member_packet(v4: bool, protocol: u8, payload: &[u8]) -> Vec<u8> {
         let offset = if v4 { 20 } else { 40 };
         let mut p = vec![0; offset + payload.len()];
@@ -1469,9 +1146,7 @@ mod tests {
     #[test]
     fn peering_member_accepts_first_packet_only_from_the_configured_gateway() {
         use crate::{autonomy::tests::Lab, peering::PeeringRoute};
-        use bee_core::routing::{
-            AdvertiseGroup, AdvertiseMode, CidrPrefix, Config, Published,
-        };
+        use bee_core::routing::{AdvertiseGroup, AdvertiseMode, CidrPrefix, Config, Published};
 
         let mut lab = Lab::new(3);
         let [b1, b2, other] = [lab.nodes[0].id(), lab.nodes[1].id(), lab.nodes[2].id()];
@@ -1686,147 +1361,6 @@ mod tests {
             "both prefixes survive the overlay-space filter"
         );
         assert!(filtered.contains(&cidr("0.0.0.0", 0)));
-    }
-
-    #[test]
-    fn a_disappearing_underlay_endpoint_allows_its_prefix_again() {
-        let prefix = bee_core::routing::CidrPrefix::new("10.42.0.0".parse().unwrap(), 24).unwrap();
-        let endpoint = "10.42.0.2".parse().unwrap();
-        let local = ["172.29.0.1".parse().unwrap()];
-        assert!(route_conflicts(prefix, &local, &BTreeSet::from([endpoint])));
-        assert!(!route_conflicts(prefix, &local, &BTreeSet::new()));
-    }
-
-    #[test]
-    fn losing_verified_host_routes_withdraws_business_materialization() {
-        let mut lab = super::super::tests::enabled();
-        let node = &mut lab.nodes[0];
-        node.require_address_forwarding().unwrap();
-        let version = node.address_view().unwrap().version;
-        assert!(confirm_host_routes(node, true, version, 1).unwrap());
-        node.confirm_address_forwarding(version).unwrap();
-        assert_eq!(node.kernel_route_version(), Some(1));
-        assert!(!confirm_host_routes(node, false, version, 1).unwrap());
-        assert!(node.kernel_route_version().is_none());
-        assert!(!node.managed_business_ready());
-    }
-
-    #[test]
-    fn background_host_checks_apply_only_current_results_and_withdraw_on_error() {
-        let mut lab = super::super::tests::enabled();
-        let node = &mut lab.nodes[0];
-        node.require_address_forwarding().unwrap();
-        let version = node.address_view().unwrap().version;
-        let (tun, _peer) = Tun::test_pair().unwrap();
-        let routes = bee_platform::routes::Routes::new(std::process::id(), 1, "test").unwrap();
-        let mut bridge = Bridge::host(tun, routes);
-        let host = bridge.host.as_mut().unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        host.check = Some(HostCheck::new().unwrap());
-        host.check_generation = 1;
-        host.check_pending = true;
-        host.check_deadline = Some(deadline);
-        host.check
-            .as_ref()
-            .unwrap()
-            .sender
-            .as_ref()
-            .unwrap()
-            .try_send((
-                1,
-                super::super::host::resource::MaterializedCheck::test_empty(),
-                deadline,
-            ))
-            .unwrap();
-        crate::runtime::handle().block_on(async {
-            tokio::time::timeout_at(
-                deadline.into(),
-                std::future::poll_fn(|cx| bridge.poll_ready(cx)),
-            )
-            .await
-            .expect("路由检查未唤醒主循环")
-            .unwrap();
-        });
-        let host = bridge.host.as_mut().unwrap();
-        assert!(host.check_pending);
-        Bridge::poll_host_check(host, node).unwrap();
-        assert!(!host.check_pending);
-        assert!(host.verified);
-        assert!(confirm_host_routes(node, host.verified, version, 1).unwrap());
-        node.confirm_address_forwarding(version).unwrap();
-        assert!(node.managed_business_ready());
-
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        host.check_pending = true;
-        host.check_deadline = Some(deadline);
-        host.check
-            .as_ref()
-            .unwrap()
-            .sender
-            .as_ref()
-            .unwrap()
-            .try_send((
-                1,
-                super::super::host::resource::MaterializedCheck::test_empty(),
-                deadline,
-            ))
-            .unwrap();
-        host.endpoints.insert("192.0.2.1".parse().unwrap());
-        host.check_generation = 2;
-        while host.check_pending {
-            Bridge::poll_host_check(host, node).unwrap();
-            std::thread::yield_now();
-        }
-        assert!(host.verified);
-        assert!(node.managed_business_ready());
-
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        host.check_pending = true;
-        host.check_deadline = Some(deadline);
-        host.check
-            .as_ref()
-            .unwrap()
-            .sender
-            .as_ref()
-            .unwrap()
-            .try_send((
-                1,
-                super::super::host::resource::MaterializedCheck::test_conflict(),
-                deadline,
-            ))
-            .unwrap();
-        while host.check_pending {
-            Bridge::poll_host_check(host, node).unwrap();
-            std::thread::yield_now();
-        }
-        assert!(host.verified);
-        assert!(node.managed_business_ready());
-
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        host.check_pending = true;
-        host.check_deadline = Some(deadline);
-        host.check
-            .as_ref()
-            .unwrap()
-            .sender
-            .as_ref()
-            .unwrap()
-            .try_send((
-                2,
-                super::super::host::resource::MaterializedCheck::test_conflict(),
-                deadline,
-            ))
-            .unwrap();
-        let error = loop {
-            match Bridge::poll_host_check(host, node) {
-                Ok(()) => std::thread::yield_now(),
-                Err(error) => break error,
-            }
-        };
-        assert!(matches!(error, Error::Invalid("HOST_ENDPOINT_CONFLICT")));
-        assert!(!host.verified);
-        assert!(!node.managed_business_ready());
-        assert!(node.kernel_route_version().is_none());
     }
 
     #[test]

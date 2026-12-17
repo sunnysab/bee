@@ -1,7 +1,7 @@
 //! Guest TCP consumer. Call `close` before dropping the host so owned labels retire.
-use bee_core::RpcFailure;
 use super::{budget::Ledger, bundle::refresh as credentials};
 use crate::{Bucket, Node, service::guest_admission::Initial, stream::Framed, tcp::Carrier};
+use bee_core::RpcFailure;
 use bee_core::{
     Error, Result,
     service::{
@@ -729,7 +729,7 @@ impl Host {
                 let remote = frames.peer_addr()?;
                 Ok((
                     Carrier::Native {
-                        frames,
+                        frames: Box::new(frames),
                         local,
                         remote,
                     },
@@ -903,7 +903,9 @@ impl Host {
             };
             let mut client = self.clients.remove(index);
             match operation(self, &mut client, node, wall, now) {
-                Ok(()) | Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => self.clients.push(client),
+                Ok(()) | Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => {
+                    self.clients.push(client)
+                }
                 Err(_) if client.pull.is_some() => {}
                 Err(error) => {
                     self.failure(&error);

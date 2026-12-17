@@ -1,9 +1,9 @@
-use bee_core::RpcFailure;
 use super::{Bridge, HostIo, ip_flow};
 use crate::{
     Node, Received,
     peering::{ForwardingIdentity, ForwardingSession},
 };
+use bee_core::RpcFailure;
 use bee_core::{
     Error, NodeId, PeerContextId, Result, SessionScope,
     conntrack::{self, Conntrack, DynamicLease},

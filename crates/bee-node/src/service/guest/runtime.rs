@@ -6,12 +6,8 @@ use super::super::{
 use super::{
     bundle::{self, Proof, refresh as credentials},
     mapping,
-    network::Network,
 };
 use crate::{fs::read_protected as protected, stream::Framed, tcp::Carrier};
-use bee_local_config::identity;
-use bee_platform::tun::Tun;
-use bee_local_config::journal::Journal;
 use bee_core::{
     Error, Result,
     control::{ControlSender, Payload},
@@ -28,6 +24,10 @@ use bee_core::{
         link::{Env, Link},
     },
 };
+use bee_local_config::identity;
+use bee_local_config::journal::Journal;
+use bee_platform::host::guest::Network;
+use bee_platform::tun::Tun;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -88,7 +88,7 @@ impl Dial {
             let local = frames.local_addr()?;
             let remote = frames.peer_addr()?;
             return Ok(Carrier::Native {
-                frames,
+                frames: Box::new(frames),
                 local,
                 remote,
             });

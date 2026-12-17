@@ -1,6 +1,4 @@
 //! Per-cap allocation facts and actual Guest-side owned TUN routes, never ordinary membership.
-use super::network::Network;
-use bee_platform::tun;
 use bee_core::{
     identity::{Identity, node_id},
     ipam::{self, Allocation},
@@ -18,6 +16,8 @@ use bee_core::{
         policy,
     },
 };
+use bee_platform::host::guest::Network;
+use bee_platform::tun;
 use sha2::{Digest, Sha256};
 use std::{
     net::IpAddr,

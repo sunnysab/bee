@@ -1,14 +1,11 @@
 //! Member-only Guest TUN/proxy seam; the ordinary Member bridge remains separate.
-use super::super::{host::policy::Config, runtime::hex, tcp};
-use super::{
-    budget::Ledger,
-    host::Host,
-    mapping,
-    network::{Device, Network},
-};
+use super::super::{runtime::hex, tcp};
+use super::{budget::Ledger, host::Host, mapping};
 use crate::Node;
-use bee_platform::tun::{MTU, Tun, create_exclusive_with_mtu};
 use bee_core::{Error, Result};
+use bee_platform::host::guest::{Device, Network};
+use bee_platform::host::policy::Config;
+use bee_platform::tun::{MTU, Tun, create_exclusive_with_mtu};
 use serde_json::{Value, json};
 use std::{
     collections::{

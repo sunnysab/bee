@@ -1,5 +1,5 @@
-use crate::RpcFailure;
 use super::{Handshake, NeighborSession, REKEY_SECS, Session};
+use crate::RpcFailure;
 use crate::{Error, NodeId, PathId, Result, SessionScope, identity::Trust, random};
 use std::{
     ffi::CString,
@@ -8,6 +8,36 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
+
+/// 内核 `bee_hop_record` 加上两端外层地址后的记录长度。
+pub const HOP_RECORD_IPV4: usize = 166;
+pub const HOP_RECORD_IPV6: usize = 190;
+/// 多路径记录中每条路径尾部的出向路径 ID、代次和 TTL。
+pub const EGRESS_RECORD_BYTES: usize = 16 + 4 + 1;
+/// 首次端点授权记录的总长度，包含前面的逐跳记录和尾部会话字段。
+const ENDPOINT_SESSION_BYTES: usize = 4 + 4 + 32 + 32 + 16 + 2 + 32 + 32 + 16 + 4 + 1 + 16 + 16;
+pub const ENDPOINT_RECORD_IPV4: usize = HOP_RECORD_IPV4 + ENDPOINT_SESSION_BYTES;
+pub const ENDPOINT_RECORD_IPV6: usize = HOP_RECORD_IPV6 + ENDPOINT_SESSION_BYTES;
+/// 多路径授权记录以会话 epoch 开头。
+pub const PATHS_HEADER_BYTES: usize = 16;
+/// 内核中继交回的重放窗口记录长度。
+pub const WINDOW_RECORD_BYTES: usize = 2 + 8 + bee_dataplane::replay::HOP_WINDOW_BITS / 8;
+
+pub const fn hop_record_len(ipv6: bool) -> usize {
+    if ipv6 {
+        HOP_RECORD_IPV6
+    } else {
+        HOP_RECORD_IPV4
+    }
+}
+
+pub const fn endpoint_record_len(ipv6: bool) -> usize {
+    if ipv6 {
+        ENDPOINT_RECORD_IPV6
+    } else {
+        ENDPOINT_RECORD_IPV4
+    }
+}
 
 pub(crate) struct Authorization {
     from: NodeId,
@@ -140,7 +170,7 @@ impl DirectEndpoint {
             .min(self.neighbor_expires(scope, next, neighbor, now)?);
         let lifetime = key_lifetime(expires, now)?;
         let ipv6 = self.remote.is_ipv6();
-        let size = if ipv6 { 397 } else { 373 };
+        let size = endpoint_record_len(ipv6);
         let mut record = Zeroizing::new(Vec::with_capacity(size));
         self.append_hop(&mut record, scope, neighbor);
         let (local, peer) = self
@@ -293,8 +323,8 @@ pub fn authorize_paths(
     let scope = SessionScope::Member(trust.network);
     let now = unix_seconds()?;
     let mut expires = now + REKEY_SECS;
-    let hop_size = if ipv6 { 190 } else { 166 };
-    let size = epoch.len() + paths.len() * (hop_size + 16 + 4 + 1);
+    let hop_size = hop_record_len(ipv6);
+    let size = PATHS_HEADER_BYTES + paths.len() * (hop_size + EGRESS_RECORD_BYTES);
     let mut record = Zeroizing::new(Vec::with_capacity(size));
     record.extend(epoch);
     for (index, &(endpoint, next, neighbor)) in paths.iter().enumerate() {

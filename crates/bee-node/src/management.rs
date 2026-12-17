@@ -155,7 +155,7 @@ pub(crate) struct Plane {
     grants: Option<peering_grants::PeeringGrantService>,
     sync: sync::Sync,
     sender: Option<SyncSender<Candidate>>,
-    completed: crate::runtime::WorkerReplies<std::result::Result<Published, CommitFailure>>,
+    completed: bee_platform::worker::WorkerReplies<std::result::Result<Published, CommitFailure>>,
     addresses: Arc<ipam::State>,
     owner: NodeId,
     auto_claim_policy: AutoClaimPolicy,
@@ -297,7 +297,7 @@ impl Plane {
         let ready = Arc::new(AtomicBool::new(!state.is_unavailable()));
         let shared = ready.clone();
         let (sender, receiver) = mpsc::sync_channel::<Candidate>(1);
-        let (finished, completed) = crate::runtime::WorkerReplies::channel();
+        let (finished, completed) = bee_platform::worker::WorkerReplies::channel();
         let worker = thread::Builder::new()
             .name("mesh-config-store".into())
             .spawn(move || {
@@ -1312,6 +1312,7 @@ impl Node {
             .request_refresh();
         Ok(())
     }
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     pub(crate) fn management_statistics(&self, wall: u64) -> (usize, usize, [u64; 8], u64) {
         let Some(plane) = &self.management_plane else {
             return (0, 0, [0; 8], 0);
@@ -1598,6 +1599,7 @@ impl Node {
                 .is_some()
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn management_pending(&self) -> bool {
         self.management_plane
             .as_ref()
@@ -1851,6 +1853,7 @@ impl Node {
         );
         result
     }
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn config_proposal_queued(&self, id: &bee_core::management::OpId) -> bool {
         self.management_plane.as_ref().is_some_and(|plane| {
             plane
@@ -1860,12 +1863,14 @@ impl Node {
         })
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn config_root_local(&self) -> bool {
         self.management_plane
             .as_ref()
             .is_some_and(|plane| plane.signer.is_some())
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn config_realm(&self) -> Option<bee_core::management::RealmId> {
         self.access_gate
             .management_view

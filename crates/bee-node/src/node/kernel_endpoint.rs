@@ -1,12 +1,12 @@
-use bee_core::RpcFailure;
 use super::Node;
-use crate::dco::{Binding, Mode};
+use bee_core::RpcFailure;
 use bee_core::{
     EpochId, Error, NodeId, Result, SessionScope,
     control::IngressMode,
     label::{Action, State},
     session::dco::{DirectEndpoint, Path},
 };
+use bee_platform::dco::{Binding, Mode};
 use std::net::IpAddr;
 
 pub(crate) struct Peer {
@@ -133,7 +133,7 @@ impl Node {
     pub(crate) fn kernel_endpoint_epochs(&self) -> impl Iterator<Item = (NodeId, EpochId)> + '_ {
         self.kernel_endpoints.iter().filter_map(|runtime| {
             let active = runtime.active.as_ref()?;
-            active.binding.key.as_ref()?;
+            active.binding.key()?;
             Some((runtime.peer, active.grants[0].epoch))
         })
     }
@@ -142,7 +142,7 @@ impl Node {
         self.kernel_endpoints.iter().any(|entry| {
             entry.peer == peer
                 && entry.active.as_ref().is_some_and(|active| {
-                    active.binding.key.is_some()
+                    active.binding.key().is_some()
                         && active.grants[0].epoch == epoch
                         && active.lease_until > now
                 })
@@ -152,7 +152,7 @@ impl Node {
     pub(super) fn endpoint_binding(&self) -> Option<&Binding> {
         self.kernel_endpoints.iter().find_map(|entry| {
             let active = entry.active.as_ref()?;
-            active.binding.key.as_ref()?;
+            active.binding.key()?;
             Some(&active.binding)
         })
     }
@@ -161,7 +161,7 @@ impl Node {
         self.kernel_endpoints
             .iter()
             .filter_map(|peer| peer.active.as_ref())
-            .filter(|active| active.binding.key.is_some() && active.lease_until > now)
+            .filter(|active| active.binding.key().is_some() && active.lease_until > now)
             .map(|active| active.grants.len())
             .sum()
     }
@@ -171,7 +171,7 @@ impl Node {
             let Some(active) = &mut self.kernel_endpoints[index].active else {
                 continue;
             };
-            if active.binding.key.is_none() {
+            if active.binding.key().is_none() {
                 continue;
             }
             let previous = active.grants.len();
@@ -182,7 +182,7 @@ impl Node {
                     .is_some_and(&keep)
             };
             if !active.grants.iter().any(allowed) {
-                active.binding.key = None;
+                active.binding.revoke();
                 continue;
             }
             active.grants.retain(allowed);
@@ -192,7 +192,7 @@ impl Node {
             // 只缩短旧授权，下一次完整复核前不延长租约。
             let seconds = (active.lease_until.saturating_sub(now) / 1000) as u32;
             if seconds == 0 {
-                active.binding.key = None;
+                active.binding.revoke();
                 continue;
             }
             let active = self.kernel_endpoints[index]
@@ -210,7 +210,7 @@ impl Node {
                     .replace_endpoint(key, seconds)
                     .map_err(Into::into)
             }) {
-                active.binding.key = None;
+                active.binding.revoke();
                 self.record_drop(error);
             } else {
                 active.lease_until = now.saturating_add(u64::from(seconds) * 1000);
@@ -225,7 +225,7 @@ impl Node {
             .iter_mut()
             .filter_map(|peer| peer.active.as_mut())
         {
-            active.binding.key = None;
+            active.binding.revoke();
         }
     }
 
@@ -235,7 +235,7 @@ impl Node {
             if !entry
                 .active
                 .as_ref()
-                .is_some_and(|a| a.binding.key.is_some())
+                .is_some_and(|a| a.binding.key().is_some())
             {
                 continue;
             }
@@ -256,7 +256,7 @@ impl Node {
                         && now.saturating_add(u64::from(seconds) * 1000) >= active.lease_until
                 })
             {
-                active.binding.key = None;
+                active.binding.revoke();
             }
         }
     }
@@ -291,7 +291,7 @@ impl Node {
         let Some(active) = &mut runtime.active else {
             return Ok(());
         };
-        active.binding.key = None;
+        active.binding.revoke();
         if let Err(error) = active.binding.clear()
             && error.raw_os_error() != Some(libc::ESTALE)
         {
@@ -566,7 +566,7 @@ impl Node {
         // 单条 ACL 写盘和转发表确认期间，未受影响的端点只保留原租期，不安装或续约。
         if self.endpoint_acl_pending() {
             if let Some(active) = &self.kernel_endpoints[index].active
-                && (active.binding.key.is_none()
+                && (active.binding.key().is_none()
                     || now >= active.lease_until
                     || !active.grants.iter().all(|grant| grant.path_live(self, now)))
             {
@@ -589,7 +589,7 @@ impl Node {
         if let Some(active) = &self.kernel_endpoints[index].active {
             let prior = &active.grants[0];
             let next = &grants[0];
-            if active.binding.key.is_none()
+            if active.binding.key().is_none()
                 || prior.epoch != next.epoch
                 || prior.endpoint.ipv4 != next.endpoint.ipv4
                 || prior.endpoint.ipv6 != next.endpoint.ipv6
@@ -738,7 +738,7 @@ impl Node {
             } else if entry
                 .active
                 .as_ref()
-                .is_some_and(|active| active.binding.key.is_none())
+                .is_some_and(|active| active.binding.key().is_none())
             {
                 result = result.and(self.stop_endpoint(index, wall, now));
             }
