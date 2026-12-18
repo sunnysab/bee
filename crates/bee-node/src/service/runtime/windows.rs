@@ -33,6 +33,7 @@ struct Config {
     control_socket: PathBuf,
     log_level: Option<String>,
     statistics: Option<Value>,
+    dns: Option<DnsConfig>,
     admin_socket: Option<PathBuf>,
     admin_public: Option<Hex<32>>,
     initialize: bool,
@@ -42,6 +43,12 @@ struct Config {
     peering: Vec<crate::peering::MemberMapping>,
     #[serde(default)]
     connectivity: Connectivity,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DnsConfig {
+    listen: SocketAddr,
 }
 
 #[derive(Deserialize)]
@@ -91,6 +98,17 @@ fn load_config(path: &Path) -> Result<Config> {
             format!("BAD_MEMBER_CONFIG: {error}"),
         )
     })?;
+    if config
+        .dns
+        .as_ref()
+        .is_some_and(|dns| !dns.listen.ip().is_loopback() || dns.listen.port() == 0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "BAD_DNS_LISTEN: dns.listen 必须使用回环地址和非零端口",
+        )
+        .into());
+    }
     if config.initialize || config.management.initialize {
         return Err(Error::Invalid("WINDOWS_MEMBER_JOIN_REQUIRED"));
     }
@@ -263,6 +281,15 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
         .transpose()?;
     #[cfg(not(feature = "otel"))]
     let _ = statistics.endpoint();
+    let mut dns_published = super::dns::DnsPublisher::default();
+    let dns = if let Some(config) = config.dns {
+        let server =
+            super::dns::DnsServer::bind(config.listen, super::dns::DnsZone::default()).await?;
+        dns_published.publish(&node, &server, []);
+        Some(server)
+    } else {
+        None
+    };
     let mut host = if mode == Mode::Host {
         Some(Host::open(&mut node)?)
     } else {
@@ -318,6 +345,9 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
             let wall = self::wall()?;
             node.poll_stun_servers(&stun, &mut next_stun, now);
             node.poll(wall, now)?;
+            if let Some(server) = &dns {
+                dns_published.publish(&node, server, []);
+            }
             if let Some(host) = &mut host {
                 host.pump(&mut node, now)?;
             }
@@ -344,7 +374,12 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
         Ok(())
     }
     .await;
+    let dns_result = match dns {
+        Some(server) => server.shutdown().await.map_err(Error::from),
+        None => Ok(()),
+    };
     let result = result
+        .and(dns_result)
         .and(server.quiesce().await)
         .and(host.map_or(Ok(()), |host| host.close(&mut node)))
         .and(node.shutdown_management().await);

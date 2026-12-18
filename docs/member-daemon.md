@@ -225,7 +225,31 @@ bee member stop --socket "$SOCKET"
 
 ## Magic DNS
 
-`[dns]` 的 `listen` 使用 loopback 与非零端口，在当前 network namespace 监听 TCP/UDP。已确认的成员地址以节点 ID 前缀加 `.bee` 发布；不提供递归或转发。DNS 解析成功不证明数据路径可用。
+Linux 和 Windows 成员可在本机同时监听 TCP 和 UDP。将以下配置加入成员 TOML，重启对应实例。监听地址必须是回环地址，端口不能为零；同机多个实例应使用不同监听地址或端口。
+
+```toml
+[dns]
+listen = "127.0.0.1:15359"
+```
+
+默认域是 `bee`。管理员可设置网络域和成员名称。所有同步治理记录的成员都必须先升级到支持 DNS 治理操作的版本。以下命令在管理端执行，`KEY` 为治理根身份文件，`ADMIN` 为管理套接字，`NODE` 是目标成员的 64 位十六进制节点 ID。
+
+```bash
+bee admin dns set-domain --domain sunnysab.bee --signer "$KEY" --admin-key "$KEY" --socket "$ADMIN" --wait
+bee admin dns set-node --node-id "$NODE" --name laptop --signer "$KEY" --admin-key "$KEY" --socket "$ADMIN" --wait
+bee admin dns list --admin-key "$KEY" --socket "$ADMIN" --json
+```
+
+域名由单个小写 DNS 标签和 `.bee` 组成。成员与服务共享短名，不得使用 `svc` 或 8 位、16 位十六进制节点前缀。按操作 ID 核对提交和生效状态，等查询端同步到相同治理版本后，在启用监听的成员上验证：
+
+```bash
+dig @127.0.0.1 -p 15359 laptop.sunnysab.bee A
+dig @127.0.0.1 -p 15359 laptop.sunnysab.bee AAAA +tcp
+```
+
+成员地址以已确认的治理视图为准。改名、移除成员或失去有效地址后，客户端仍可能缓存原记录至 TTL 到期。用 `remove-node --node-id` 撤销别名后，节点 ID 前缀仍可解析。域外查询返回拒绝，Bee 不提供递归和转发；监听配置本身不改变系统解析器。
+
+服务用 `bee admin dns set-service --service ID --name NAME` 命名，使用相同签名选项。Linux 只发布本机已启动、有有效授权和健康后端的 TCP 代理，按实际监听地址族回答 `NAME.<域>` 和 `NAME.svc.<域>`，SRV 使用代理虚拟端口。设置名称不会启动代理或授予访问权限。Windows 成员不提供服务代理。
 
 ## IP 桥接范围
 

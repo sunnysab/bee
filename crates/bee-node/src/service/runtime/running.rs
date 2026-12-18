@@ -68,6 +68,19 @@ impl ManagedProxy {
         }
     }
 }
+pub(super) fn dns_listeners<'a>(
+    node: &Node,
+    proxies: &'a BTreeMap<[u8; 16], ManagedProxy>,
+) -> impl Iterator<Item = ([u8; 16], SocketAddr)> + 'a {
+    let available = !node.service_pending();
+    proxies.iter().filter_map(move |(&id, managed)| {
+        if !available {
+            return None;
+        }
+        managed.proxy.published_listener().map(|addr| (id, addr))
+    })
+}
+
 pub(super) fn maintain_proxies(
     node: &mut Node,
     proxies: &mut BTreeMap<[u8; 16], ManagedProxy>,

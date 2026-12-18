@@ -1,4 +1,5 @@
 //! Windows 前台成员、命名管道和本机 L3 数据面。
+pub mod dns;
 #[path = "bridge/flow.rs"]
 mod flow;
 #[path = "host/windows.rs"]

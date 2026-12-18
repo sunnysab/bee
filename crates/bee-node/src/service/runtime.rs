@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use std::net::TcpListener;
 use std::{
     io::{BufRead, Read},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -146,56 +146,6 @@ pub(super) async fn wait(
         ready = std::future::poll_fn(poll) => { ready?; Ok(None) },
         _ = tokio::time::sleep(delay) => Ok(None),
     }
-}
-
-/// What one DNS publication carries: at most one confirmed IPv4 and one confirmed IPv6 per
-/// node. The choice within each family is the minimum address, the same selection
-/// `ManagementView::address_for` makes for the data path.
-type DnsMember = (NodeId, Option<Ipv4Addr>, Option<Ipv6Addr>);
-
-/// The confirmed member set for the member-only zone. `address_view` is one coherent owner
-/// snapshot: readiness, availability and every entry's ownership were already checked, so a
-/// pending, unavailable or conflict-affected view is `None` and publishes no member names. One
-/// traversal then keeps the minimum address per node and family; there is no per-node rescan.
-fn dns_members(node: &Node) -> Vec<DnsMember> {
-    let Some(view) = node.address_view() else {
-        return Vec::new();
-    };
-    let mut members: std::collections::BTreeMap<NodeId, (Option<Ipv4Addr>, Option<Ipv6Addr>)> =
-        std::collections::BTreeMap::new();
-    for entry in view.entries {
-        let slot = members.entry(entry.node).or_default();
-        match entry.address {
-            IpAddr::V4(address) => {
-                slot.0 = Some(slot.0.map_or(address, |current| current.min(address)))
-            }
-            IpAddr::V6(address) => {
-                slot.1 = Some(slot.1.map_or(address, |current| current.min(address)))
-            }
-        }
-    }
-    members
-        .into_iter()
-        .filter(|(_, (ipv4, ipv6))| ipv4.is_some() || ipv6.is_some())
-        .map(|(id, (ipv4, ipv6))| (id, ipv4, ipv6))
-        .collect()
-}
-
-/// Republish only when the confirmed member set changed. This runs in the member loop right
-/// after the management view is published and again before the loop waits, so the responder
-/// never keeps a view the node has already withdrawn; the bounded refresh interval is not the
-/// revocation path.
-fn publish_dns(node: &Node, server: &super::dns::DnsServer, published: &mut Vec<DnsMember>) {
-    let members = dns_members(node);
-    if members == *published {
-        return;
-    }
-    server.update_zone(super::dns::member_zone(
-        super::dns::DEFAULT_DOMAIN,
-        super::dns::DEFAULT_TTL,
-        members.iter().copied(),
-    ));
-    *published = members;
 }
 
 /// Read-only connectivity facts for the local status command. Every value is read from state that
@@ -1055,12 +1005,11 @@ async fn serve_config(
     {
         return Err(Error::Invalid("BIND_USES_OWN_TUN"));
     }
-    let mut dns_published = dns_members(&node);
+    let mut dns_published = super::dns::DnsPublisher::default();
     if let Some(address) = dns_bind {
-        dns = Some(super::dns::DnsServer::bind(
-            address,
-            super::dns::member_zone(super::dns::DEFAULT_DOMAIN, super::dns::DEFAULT_TTL, dns_published.iter().copied()),
-        ).await?);
+        let server = super::dns::DnsServer::bind(address, super::dns::DnsZone::default()).await?;
+        dns_published.publish(&node, &server, []);
+        dns = Some(server);
     }
     if connectivity.needs_management() {
         let deadline = host_start + Duration::from_secs(5);
@@ -1073,12 +1022,12 @@ async fn serve_config(
                 let wall = wall()?;
                 node.poll(wall, now)?;
                 if let Some(server) = &dns {
-                    publish_dns(&node, server, &mut dns_published);
+                    dns_published.publish(&node, server, []);
                 }
                 if let Some(permit) = &node.native_io.native { permit.check()?; }
                 if bridge.prepare(&mut node, now)? {
                     if let Some(server) = &dns {
-                        publish_dns(&node, server, &mut dns_published);
+                        dns_published.publish(&node, server, []);
                     }
                     return Ok(true);
                 }
@@ -1222,7 +1171,7 @@ async fn serve_config(
             }
             node.poll_with_buffer(wall, now, &mut udp_buffer)?;
             if let Some(server) = &dns {
-                publish_dns(&node, server, &mut dns_published);
+                dns_published.publish(&node, server, running::dns_listeners(&node, &proxies));
             }
             #[cfg(feature = "connectivity-mapping")]
             connectivity.poll_mapping(&mut node, now).await;
@@ -1488,7 +1437,7 @@ async fn serve_config(
                 bridge.maintenance_delay()
             };
             if let Some(server) = &dns {
-                publish_dns(&node, server, &mut dns_published);
+                dns_published.publish(&node, server, running::dns_listeners(&node, &proxies));
             }
             let next_command = tokio::select! {
                 biased;

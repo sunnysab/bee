@@ -154,7 +154,8 @@ struct Host {
 
 struct Service {
     canonical: Name,
-    vip: ServiceVip,
+    ipv4: Option<Ipv4Addr>,
+    ipv6: Option<Ipv6Addr>,
     port: u16,
     priority: u16,
     weight: u16,
@@ -272,15 +273,36 @@ impl DnsZone {
         priority: u16,
         weight: u16,
     ) -> Result<()> {
+        self.insert_service_addresses(
+            name,
+            Some(vip.ipv4),
+            Some(vip.ipv6),
+            virtual_port,
+            priority,
+            weight,
+        )
+    }
+
+    fn insert_service_addresses(
+        &mut self,
+        name: &str,
+        ipv4: Option<Ipv4Addr>,
+        ipv6: Option<Ipv6Addr>,
+        virtual_port: u16,
+        priority: u16,
+        weight: u16,
+    ) -> Result<()> {
         if self.services.len() == MAX_ZONE_SERVICES {
             return Err(Error::Invalid("DNS_SERVICE_LIMIT"));
         }
         if virtual_port == 0
-            || !vip.ipv4.octets().starts_with(&[198, 18])
-            || !vip
-                .ipv6
-                .octets()
-                .starts_with(&[0xfd, 0x6e, 0x6d, 0x36, 0, 0, 0, 0, 0, 0, 0, 0])
+            || (ipv4.is_none() && ipv6.is_none())
+            || ipv4.is_some_and(|addr| !addr.octets().starts_with(&[198, 18]))
+            || ipv6.is_some_and(|addr| {
+                !addr
+                    .octets()
+                    .starts_with(&[0xfd, 0x6e, 0x6d, 0x36, 0, 0, 0, 0, 0, 0, 0, 0])
+            })
         {
             return Err(Error::Invalid("DNS_INVALID_SERVICE_ENDPOINT"));
         }
@@ -295,7 +317,7 @@ impl DnsZone {
             || self
                 .services
                 .iter()
-                .any(|s| s.vip.ipv4 == vip.ipv4 || s.vip.ipv6 == vip.ipv6)
+                .any(|s| (ipv4.is_some() && ipv4 == s.ipv4) || (ipv6.is_some() && ipv6 == s.ipv6))
         {
             return Err(Error::Invalid("DNS_SERVICE_COLLISION"));
         }
@@ -305,7 +327,8 @@ impl DnsZone {
             .insert(canonical.clone(), Owner::Service(index));
         self.services.push(Service {
             canonical,
-            vip,
+            ipv4,
+            ipv6,
             port: virtual_port,
             priority,
             weight,
@@ -328,8 +351,8 @@ impl DnsZone {
             Some(Owner::Service(index)) => {
                 let service = &self.services[*index];
                 [
-                    Some(Rdata::A(service.vip.ipv4)),
-                    Some(Rdata::Aaaa(service.vip.ipv6)),
+                    service.ipv4.map(Rdata::A),
+                    service.ipv6.map(Rdata::Aaaa),
                     Some(Rdata::Srv(service)),
                     None,
                 ]
@@ -389,6 +412,87 @@ pub fn member_zone(
     zone
 }
 
+/// 地址过期和代理停用不一定改变治理版本，三者都要纳入发布条件。
+#[derive(Default)]
+pub(crate) struct DnsPublisher {
+    published: Option<Publication>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Publication {
+    head: bee_core::management::CommitId,
+    addresses: Vec<bee_core::ipam::Entry>,
+    services: Vec<([u8; 16], SocketAddr)>,
+}
+
+impl DnsPublisher {
+    pub(crate) fn publish(
+        &mut self,
+        node: &crate::Node,
+        server: &DnsServer,
+        proxies: impl IntoIterator<Item = ([u8; 16], SocketAddr)>,
+    ) {
+        let Some((state, view)) = node
+            .management_state()
+            .zip(node.address_view())
+            .filter(|_| node.management_ready() && !node.management_pending())
+        else {
+            if self.published.take().is_some() {
+                server.update_zone(DnsZone::default());
+            }
+            return;
+        };
+        let next = Publication {
+            head: state.head().1,
+            addresses: view.entries,
+            services: proxies
+                .into_iter()
+                .filter(|(id, _)| state.service_names().contains_key(id))
+                .collect(),
+        };
+        if self.published.as_ref() == Some(&next) {
+            return;
+        }
+        let domain = state.dns_domain().unwrap_or(DEFAULT_DOMAIN);
+        let zone = next
+            .zone(state, domain)
+            .unwrap_or_else(|_| DnsZone::new(domain, DEFAULT_TTL).unwrap_or_default());
+        server.update_zone(zone);
+        self.published = Some(next);
+    }
+}
+
+impl Publication {
+    fn zone(&self, state: &bee_core::management::State, domain: &str) -> Result<DnsZone> {
+        let mut zone = DnsZone::new(domain, DEFAULT_TTL)?;
+        // 一个节点同族有多个地址时，与数据面一致，选最小的已确认地址。
+        let mut addresses: BTreeMap<NodeId, (Option<Ipv4Addr>, Option<Ipv6Addr>)> = BTreeMap::new();
+        for entry in &self.addresses {
+            let slot = addresses.entry(entry.node).or_default();
+            match entry.address {
+                std::net::IpAddr::V4(ip) => slot.0 = Some(slot.0.map_or(ip, |old| old.min(ip))),
+                std::net::IpAddr::V6(ip) => slot.1 = Some(slot.1.map_or(ip, |old| old.min(ip))),
+            }
+        }
+        for (id, (ipv4, ipv6)) in addresses {
+            zone.insert_node(
+                id,
+                state.node_names().get(&id).map(String::as_str),
+                ipv4,
+                ipv6,
+            )?;
+        }
+        for (id, listen) in &self.services {
+            let name = &state.service_names()[id];
+            let (ipv4, ipv6) = match listen.ip() {
+                std::net::IpAddr::V4(ip) => (Some(ip), None),
+                std::net::IpAddr::V6(ip) => (None, Some(ip)),
+            };
+            zone.insert_service_addresses(name, ipv4, ipv6, listen.port(), 0, 0)?;
+        }
+        Ok(zone)
+    }
+}
 fn reverse_ipv4(address: Ipv4Addr) -> Result<Name> {
     let [a, b, c, d] = address.octets();
     Name::domain(&format!("{d}.{c}.{b}.{a}.in-addr.arpa"))

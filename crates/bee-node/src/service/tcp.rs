@@ -853,6 +853,17 @@ impl Proxy {
         result
     }
 
+    /// 只发布仍有有效授权和健康后端的真实监听地址。
+    pub(super) fn published_listener(&self) -> Option<SocketAddr> {
+        let session = self.0.session()?;
+        (!self.0.task_failed.load(Ordering::Acquire)
+            && session
+                .backends
+                .iter()
+                .any(|backend| backend.healthy.load(Ordering::Relaxed)))
+        .then_some(self.0.listener_addr)
+    }
+
     pub fn stats(&self) -> Stats {
         let backends: Vec<BackendStats> = lock(&self.0.gate)
             .as_ref()
