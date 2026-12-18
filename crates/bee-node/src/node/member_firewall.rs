@@ -24,6 +24,12 @@ pub(crate) struct QueuedPacket {
     pub(super) bytes: Box<[u8]>,
 }
 
+impl QueuedPacket {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
 fn failure(reason: DenyReason) -> RpcFailure {
     match reason {
         DenyReason::InvalidScope => RpcFailure::MemberFirewallInvalidScope,

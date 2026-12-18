@@ -265,7 +265,14 @@ impl<S: StreamIo> Framed<S> {
             + self
                 .output
                 .iter()
-                .map(|frame| frame.bytes.capacity())
+                .map(|frame| {
+                    // 分片按序出队，只有末帧计入共享的 IP 原文，避免重复计数。
+                    let original = match &frame.member {
+                        Some((packet, true)) => packet.retained_bytes(),
+                        _ => 0,
+                    };
+                    frame.bytes.capacity() + original
+                })
                 .sum::<usize>()
     }
 
