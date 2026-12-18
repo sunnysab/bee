@@ -151,8 +151,9 @@ impl<T: Socket> Io<T> {
                             events,
                             revents: 0,
                         };
-                        // SAFETY: fd points to a single valid WSAPOLLFD and the cloned socket stays alive in this thread.
-                        let result = unsafe { WSAPoll(&mut fd, 1, 0) };
+                        // 让 Winsock 在数据到达时立即唤醒。超时仅用于复查退出和新增的读写兴趣。
+                        // SAFETY: fd 指向单个有效的 WSAPOLLFD，线程持有套接字副本。
+                        let result = unsafe { WSAPoll(&mut fd, 1, 10) };
                         // SAFETY: WSAGetLastError reads the calling thread's Winsock error.
                         let error = (result < 0).then(|| unsafe { WSAGetLastError() });
                         let mut state = lock.lock().unwrap();
@@ -173,12 +174,6 @@ impl<T: Socket> Io<T> {
                                     wakes.push(waker);
                                 }
                             }
-                        }
-                        if result == 0 && !state.stop {
-                            let (next, _) = changed
-                                .wait_timeout(state, std::time::Duration::from_millis(10))
-                                .unwrap();
-                            state = next;
                         }
                         drop(state);
                         for waker in wakes {

@@ -1,22 +1,29 @@
 //! Wintun 设备和环形缓冲区的独占句柄。
 use std::{
+    cell::Cell,
     ffi::c_void,
     io,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use windows::{
     Win32::{
         Foundation::{
             ERROR_BUFFER_OVERFLOW, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND,
-            FreeLibrary, HANDLE, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            FreeLibrary, HANDLE, HMODULE,
         },
         NetworkManagement::{IpHelper::*, Ndis::NET_LUID_LH},
         Security::{CheckTokenMembership, CreateWellKnownSid, PSID, WinBuiltinAdministratorsSid},
         System::{
             Com::CoCreateGuid,
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-            Threading::WaitForSingleObject,
+            Threading::{
+                CloseThreadpoolWait, CreateThreadpoolWait, PTP_CALLBACK_INSTANCE, PTP_WAIT,
+                SetThreadpoolWait, WaitForThreadpoolWaitCallbacks,
+            },
         },
     },
     core::{GUID, PCWSTR, s, w},
@@ -132,7 +139,62 @@ impl Drop for Adapter {
     }
 }
 
+// 每个会话只注册一个单次等待。select! 取消 ready() 时保留注册和未消费的通知。
+struct ReadWait {
+    wait: PTP_WAIT,
+    notify: Arc<tokio::sync::Notify>,
+    armed: Cell<bool>,
+}
+
+impl ReadWait {
+    fn new() -> io::Result<Self> {
+        unsafe extern "system" fn wake(
+            _: PTP_CALLBACK_INSTANCE,
+            context: *mut c_void,
+            _: PTP_WAIT,
+            _: u32,
+        ) {
+            // SAFETY: notify 的地址固定，释放前会等待所有回调退出。
+            unsafe { &*context.cast::<tokio::sync::Notify>() }.notify_one();
+        }
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let context = Arc::as_ptr(&notify).cast_mut().cast();
+        // SAFETY: 回调只共享访问 notify，不依赖 Device 的地址。
+        let wait = unsafe { CreateThreadpoolWait(Some(wake), Some(context), None)? };
+        Ok(Self {
+            wait,
+            notify,
+            armed: Cell::new(false),
+        })
+    }
+
+    async fn ready(&self, event: HANDLE) {
+        if !self.armed.replace(true) {
+            // SAFETY: 会话持有事件；停止等待并回收回调后才结束会话。
+            unsafe { SetThreadpoolWait(self.wait, Some(event), None) };
+        }
+        self.notify.notified().await;
+        self.armed.set(false);
+    }
+
+    fn cancel(&self) {
+        // SAFETY: 先禁止新回调，再取消尚未开始的回调并等待运行中的回调返回。
+        unsafe {
+            SetThreadpoolWait(self.wait, None, None);
+            WaitForThreadpoolWaitCallbacks(self.wait, true);
+        }
+    }
+}
+
+impl Drop for ReadWait {
+    fn drop(&mut self) {
+        // SAFETY: Device 析构时已取消等待，构造失败时尚未注册事件。
+        unsafe { CloseThreadpoolWait(self.wait) };
+    }
+}
+
 pub(super) struct Device {
+    read_wait: ReadWait,
     adapter: Adapter,
     session: NonNull<c_void>,
     pub name: String,
@@ -181,10 +243,12 @@ impl Device {
         {
             return Err(io::Error::other("WINDOWS_HOST_DEVICE_IDENTITY"));
         }
+        let read_wait = ReadWait::new()?;
         // SAFETY: 适配器仍存活，容量为 SDK 允许的二次幂。
         let session = unsafe { (adapter.api.start)(handle.as_ptr(), RING_CAPACITY) };
         let session = NonNull::new(session).ok_or_else(io::Error::last_os_error)?;
         Ok(Self {
+            read_wait,
             adapter,
             session,
             name,
@@ -206,14 +270,11 @@ impl Device {
     pub async fn ready(&self) -> io::Result<()> {
         // SAFETY: 事件归 session 所有；等待不关闭事件，也不移交其句柄。
         let event = unsafe { (self.adapter.api.event)(self.session.as_ptr()) };
-        loop {
-            // 零超时，Tokio 定时等待可直接取消，关闭设备前无需等待额外线程退出。
-            match unsafe { WaitForSingleObject(event, 0) } {
-                WAIT_OBJECT_0 => return Ok(()),
-                WAIT_TIMEOUT => tokio::time::sleep(std::time::Duration::from_millis(4)).await,
-                _ => return Err(io::Error::last_os_error()),
-            }
+        if event.is_invalid() {
+            return Err(io::Error::last_os_error());
         }
+        self.read_wait.ready(event).await;
+        Ok(())
     }
 
     pub fn read(&self) -> io::Result<Option<Vec<u8>>> {
@@ -268,6 +329,7 @@ fn interface(luid: NET_LUID_LH) -> io::Result<MIB_IF_ROW2> {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        self.read_wait.cancel();
         // SAFETY: 独占 session 句柄，设备和 DLL 在此方法结束后才释放。
         unsafe { (self.adapter.api.end)(self.session.as_ptr()) };
     }
