@@ -2,18 +2,23 @@
 
 ## Windows x64
 
-在 Windows x64 上安装 MSVC 工具链、Rust 和 NSIS 3，把 `makensis.exe` 加入 `PATH`。在仓库根目录用 PowerShell 构建 CLI，再运行 [NSIS 脚本](windows/installer.nsi)：
+在 Arch Linux 上用 cargo-xwin 交叉编译 MSVC 目标，再用 [NSIS 3 脚本](windows/installer.nsi) 生成安装包。需要已安装 Rust、rustup 和 makensis。在仓库根目录执行：
 
-```powershell
-cargo build --locked --release -p bee-cli
-makensis /WX packaging\windows\installer.nsi
+```bash
+sudo pacman -S --needed clang llvm lld cmake ninja
+rustup target add x86_64-pc-windows-msvc
+cargo install --locked cargo-xwin
+XWIN_SDK_VERSION=10.0.22621 cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p bee-cli
+makensis -WX packaging/windows/installer.nsi
 ```
 
-输出为 `target\release\bee-cli-windows-x64-setup.exe`。以管理员身份运行，安装到 `C:\Program Files\Bee`（以系统的 Program Files 为准）。用 `& "$env:ProgramFiles\Bee\bee.exe" version` 核对。安装程序不修改 PATH，不启动成员，也不安装驱动；host 模式的 Wintun 和权限要求见 [Windows 前台成员](../docs/member-daemon.md#windows-前台成员)。
+首次构建需要下载微软 CRT 和 Windows SDK。cargo-xwin 0.21.4 自动选择 SDK 26100 时可能找不到 x86_64 头文件，以上命令指定已验证的 SDK 22621。构建和打包无需 Wine。
 
-`makensis /WX /DAPIARY packaging\windows\installer.nsi` 使用 `apps\apiary\src-tauri\target\release\apiary.exe`，在同目录生成 `apiary-windows-x64-setup.exe`，安装到 `$env:ProgramFiles\Apiary` 并创建开始菜单快捷方式。此入口只封装已有的独立 Windows 可执行文件，不移植或安装管理桥。当前仓库的桌面管理链路依赖 Linux，不能据此构建可用的 Windows Apiary；缺少产物时脚本拒绝打包。
+输出为 `target/x86_64-pc-windows-msvc/release/bee-cli-windows-x64-setup.exe`。以管理员身份运行，安装到 `C:\Program Files\Bee`（以系统的 Program Files 为准）。用 `& "$env:ProgramFiles\Bee\bee.exe" version` 核对。安装程序不修改 PATH，不启动成员，也不安装驱动；host 模式的 Wintun 和权限要求见 [Windows 前台成员](../docs/member-daemon.md#windows-前台成员)。
 
-两种包都可在脚本名之前指定 `/DINPUT_DIR=绝对路径` 和 `/DOUTPUT_DIR=绝对路径`，目录须已存在。关闭程序再运行安装包即可覆盖更新。通过 Windows「已安装的应用」卸载，或执行安装目录下的 `Uninstall.exe`。安装和卸载支持 `/S` 静默模式。卸载只移除本产品的程序、快捷方式和卸载项，保留用户配置、身份和状态。
+`makensis -WX -DAPIARY packaging/windows/installer.nsi` 使用 `apps\apiary\src-tauri\target\x86_64-pc-windows-msvc\release\apiary.exe`，在同目录生成 `apiary-windows-x64-setup.exe`，安装到 `$env:ProgramFiles\Apiary` 并创建开始菜单快捷方式。此入口只封装已有的独立 Windows 可执行文件，不移植或安装管理桥。当前仓库的桌面管理链路依赖 Linux，不能据此构建可用的 Windows Apiary；缺少产物时脚本拒绝打包。
+
+两种包都可在脚本名之前指定 `-DINPUT_DIR=绝对路径` 和 `-DOUTPUT_DIR=绝对路径`，目录须已存在。关闭程序再运行安装包即可覆盖更新。通过 Windows「已安装的应用」卸载，或执行安装目录下的 `Uninstall.exe`。安装和卸载支持 `/S` 静默模式。卸载只移除本产品的程序、快捷方式和卸载项，保留用户配置、身份和状态。
 
 ## Linux 运行环境
 

@@ -74,6 +74,8 @@ bash scripts/package-arm64.sh
 
 ### Windows 成员库
 
+Windows x64 的 `bee-cli` 发布版在 Linux 上用 `cargo-xwin` 和 `x86_64-pc-windows-msvc` 构建，见 [Windows 打包](../packaging/README.md#windows-x64)。交叉编译不运行 Windows 测试。
+
 在 Windows 11 x64 上使用原生 MSVC 工具链验证时，以有权写入检出目录的普通账户从本地 NTFS 卷上的检出目录执行：
 
 ```powershell

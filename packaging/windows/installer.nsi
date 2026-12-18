@@ -11,14 +11,14 @@ ManifestSupportedOS all
   !define EXE "apiary.exe"
   !define PACKAGE "apiary"
   !ifndef INPUT_DIR
-    !define INPUT_DIR "..\..\apps\apiary\src-tauri\target\release"
+    !define INPUT_DIR "..\..\apps\apiary\src-tauri\target\x86_64-pc-windows-msvc\release"
   !endif
 !else
   !define PRODUCT "Bee"
   !define EXE "bee.exe"
   !define PACKAGE "bee-cli"
   !ifndef INPUT_DIR
-    !define INPUT_DIR "..\..\target\release"
+    !define INPUT_DIR "..\..\target\x86_64-pc-windows-msvc\release"
   !endif
 !endif
 !ifndef OUTPUT_DIR
