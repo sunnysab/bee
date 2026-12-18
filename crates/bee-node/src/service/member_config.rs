@@ -1233,7 +1233,13 @@ fn auto_claim_config(
     value: Option<Field<'_>>,
 ) -> Result<Option<crate::management::AutoClaimPolicy>> {
     let Some(value) = value else { return Ok(None) };
-    value.keys(&["enabled", "prefer_v4", "prefer_v6", "strict_preferred", "auto_pin"])?;
+    value.keys(&[
+        "enabled",
+        "prefer_v4",
+        "prefer_v6",
+        "strict_preferred",
+        "auto_pin",
+    ])?;
     let mut policy = crate::management::AutoClaimPolicy::default();
     if let Some(field) = value.optional("enabled") {
         policy.enabled = field.flag()?;

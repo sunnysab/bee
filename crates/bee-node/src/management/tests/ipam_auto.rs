@@ -2,7 +2,7 @@
 
 use super::*;
 use bee_core::management::{
-    ALLOCATE_ADDRESSES, GrantCapability, PoolKind, Scope, SetIpPool, principal_id,
+    ALLOCATE_OWN_ADDRESS, GrantCapability, PoolKind, Scope, SetIpPool, principal_id,
 };
 use ipam::{OBSERVE_MS, Phase};
 
@@ -29,7 +29,7 @@ fn setup(count: usize, dual_stack: bool) -> Lab {
             member(node.id()),
             Action::GrantCapability(GrantCapability {
                 subject: principal_id(&node.identity.public()),
-                mask: ALLOCATE_ADDRESSES,
+                mask: ALLOCATE_OWN_ADDRESS,
                 scope: Scope::Network,
                 not_before: WALL,
                 expires: PERMANENT,
