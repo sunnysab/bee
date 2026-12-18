@@ -633,7 +633,7 @@ fn drain_tcp_records(
             .get_mut(&(0, address))
             .unwrap()
             .carrier
-            .poll_tracked_publication(now, publication, |_, _, _| {})
+            .poll_member_frames(now, publication, |_, _, _| {}, |_, _| unreachable!())
             .unwrap();
         for mut bytes in frames {
             let frame = SignedFrame::decode(&bytes, 1200).unwrap();
