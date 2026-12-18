@@ -67,7 +67,7 @@ Ed25519 种子文件。桥只使用其中的 Ed25519 种子，Noise 字段不参
 把公钥写进 bee 的成员配置 `/etc/bee/member/member.toml`：
 
 ```toml
-admin_socket = "/run/bee/home/admin.sock"
+admin_socket = "/run/bee/office/admin.sock"
 admin_public_key = "<上一步的 public>"
 # 可选：允许 node.stop（停止节点）。不开启时 bee 会拒绝该请求。
 admin_local_operator = true
@@ -84,7 +84,7 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
   socat - UNIX-CONNECT:/run/apiary/apiary.sock
 ```
 
-多网络部署与注册表权限见[部署指南](../../docs/deployment.md#本机多网络)。`apiary.upstreams` 枚举网络（包括禁用项）并报告逐项注册错误；请求可在原有 JSON-RPC 信封中增加 `upstreamId`，也可用 `idempotencyKey` 指定幂等键。多个实例启用时必须指定 `upstreamId`。注册表缺失时枚举为空；没有启用项时其余请求返回 `NO_UPSTREAM`。升级时必须[注册已有网络](../../docs/apiary-install.md#升级后注册已有网络)。
+多网络部署与注册表权限见[部署指南](../../docs/deployment.md#多网络与共存)。`apiary.upstreams` 枚举网络（包括禁用项）并报告逐项注册错误；请求可在原有 JSON-RPC 信封中增加 `upstreamId`，也可用 `idempotencyKey` 指定幂等键。多个实例启用时必须指定 `upstreamId`。注册表缺失时枚举为空；没有启用项时其余请求返回 `NO_UPSTREAM`。升级时必须[注册已有网络](../../docs/apiary-install.md#升级后注册已有网络)。
 
 `apiary.upstreams` 同时返回 `bridge` 身份信息（版本、PID、socket 和空闲期限）。桌面端 `apiary_info` 读取同一次枚举，将 `upstreams` 与注册表逐项 `errors` 原样返回给界面。注册表错误与已加载上游的探测错误分别报告。
 
@@ -95,9 +95,9 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
 ```json
 {"v":1,"id":"1","result":{
   "bridge":{"version":"0.1.0","pid":812,"socket":"/run/apiary/apiary.sock","idle_seconds":30},
-  "upstreamId":"home","networkId":"<network-id>",
-  "bee":{"member_socket":"/run/bee/home/member.sock","member_reachable":true,"member_error":null,
-         "admin_socket":"/run/bee/home/admin.sock","admin_reachable":true},
+  "upstreamId":"office","networkId":"<network-id>",
+  "bee":{"member_socket":"/run/bee/office/member.sock","member_reachable":true,"member_error":null,
+         "admin_socket":"/run/bee/office/admin.sock","admin_reachable":true},
   "signer_ready":true,"signer_path":"/var/lib/bee/apiary/admin.key","signer_state":"ready"
 }}
 ```

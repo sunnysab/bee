@@ -17,17 +17,18 @@ sudo systemctl enable --now bee-apiary.socket
 
 ## 注册网络
 
-桥从 `/etc/bee/networks.d/*.toml` 读取本机网络。目录为 `root:root 0755`，注册文件为 `root:root 0644` 且不能是符号链接。示例文件 `/etc/bee/networks.d/home.toml`：
+桥从 `/etc/bee/networks.d` 读取本机网络。目录为 `root:root 0755`，只放注册项，文件为 `root:root 0644` 且不能是符号链接。以网络短名 `office` 为例，入网时指定 `--instance office`，创建 `/etc/bee/networks.d/office.toml`：
 
 ```toml
-instance = "home"
-name = "家庭网络"
-network = "替换为 12 位小写十六进制网络标识"
-member_config = "/etc/bee/member/home/member.toml"
-signer_file = "/etc/bee/member/home/admin.key"
+instance = "office"
+name = "办公网络"
+network = "0123456789ab"
+member_config = "/etc/bee/member/office/member.toml"
+member_socket = "/run/bee/office/member.sock"
+signer_file = "/etc/bee/member/office/admin.key"
 ```
 
-`network` 须匹配成员票据的网络标识。`signer_file` 可省略；省略时需要签名的操作不可用。注册项的路径必须与实际部署一致，密钥由桥用户所有、不能向组或其他用户开放。桥核对密钥与成员配置的管理公钥。
+将 `network` 替换为成员票据对应的 12 位小写十六进制网络标识。`member_socket` 应与成员配置的 `control_socket` 一致，普通用户的 CLI 用它选择控制入口。管理入口另在成员配置中指定，例如 `admin_socket = "/run/bee/office/admin.sock"`。`signer_file` 可省略；省略时需要签名的操作不可用。密钥由桥用户所有，不能向组或其他用户开放。桥核对密钥与成员配置的管理公钥。
 
 ## 验证
 

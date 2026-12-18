@@ -238,6 +238,7 @@ instance = "office"
 name = "办公网络"
 network = "0123456789ab"
 member_config = "/etc/bee/member/office/member.toml"
+member_socket = "/run/bee/office/member.sock"
 enabled = true
 default = true
 ```
@@ -252,5 +253,7 @@ sudo -u bee bee member status --instance office
 ```
 
 升级前先停止旧服务并核对原配置中的身份、票据、控制入口和状态目录。旧 `bee.service`、启用链接、配置与状态不会自动转换为实例注册项。手工安装升级不修改已有配置目录。若缺少注册表目录，请按上述权限新建。沿用既有状态时须确认服务对原路径具有必要写权限，必要时使用实例 drop-in 明确授权。禁止新旧服务同时打开同一状态目录。
+
+实例改名时，统一修改注册文件名、`instance`、`member_socket` 和成员配置中的 `control_socket`、`admin_socket`，例如 `/run/bee/office/member.sock` 与 `/run/bee/office/admin.sock`。不要随实例名移动既有 `state_file`：成员序号日志绑定其规范绝对路径。路径变化可能触发 `MANAGEMENT_BINDING_CONFLICT` 或 `SEQUENCE_JOURNAL_CORRUPT`，应先核对原路径，不要删除日志。
 
 卸载时先停止并禁用已启用的实例。包和手工卸载脚本保留配置与持久状态。手工安装只用配套的 `scripts/uninstall-bee.sh` 卸载。
