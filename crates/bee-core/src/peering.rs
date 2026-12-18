@@ -58,7 +58,7 @@ impl PeerContextId {
             || context == crate::control::network_scope(local.0)
             || context == crate::control::network_scope(remote.0)
         {
-            return Err(Error::Invalid("PEERING_CONTEXT_COLLISION"));
+            return Err(Error::Rpc(RpcFailure::PeeringContextCollision));
         }
         Ok(Self(context))
     }
@@ -234,10 +234,10 @@ impl PeeringTrust {
         }
         if let Some(known) = self.known_ticket() {
             if ticket.claims.revision < known.claims.revision {
-                return Err(Error::Invalid("PEERING_STALE_REVISION"));
+                return Err(Error::Rpc(RpcFailure::PeeringStaleRevision));
             }
             if ticket.claims.revision == known.claims.revision && ticket != known {
-                return Err(Error::Invalid("PEERING_REVISION_CONFLICT"));
+                return Err(Error::Rpc(RpcFailure::PeeringRevisionConflict));
             }
         }
         Ok(())
@@ -246,7 +246,7 @@ impl PeeringTrust {
     pub(crate) fn eligible(&self, ticket: &Ticket, wall: u64) -> Result<()> {
         self.check_ticket(ticket, wall)?;
         if !self.keeps_ticket(ticket, wall) {
-            return Err(Error::Invalid("PEERING_TICKET_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PeeringTicketDenied));
         }
         Ok(())
     }
@@ -298,7 +298,7 @@ impl PeeringTrust {
             .unwrap_or_else(|| monotonic(claims.expires));
         let deadline = ticket_deadline.min(monotonic(cert_expires));
         if now >= deadline {
-            return Err(Error::Invalid("PEERING_TICKET_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PeeringTicketDenied));
         }
         let gateway = VerifiedGateway {
             context: self.context,

@@ -147,7 +147,7 @@ impl Forwarding {
                     .checked_add(Duration::from_millis(
                         session.expires_at_ms.saturating_sub(now),
                     ))
-                    .ok_or(Error::Invalid("PEERING_SESSION_EXPIRED"))?,
+                    .ok_or(Error::Rpc(RpcFailure::PeeringSessionExpired))?,
             }),
         };
         Ok((
@@ -198,7 +198,7 @@ impl Bridge {
             _ => ForwardTo::Refused,
         };
         let ForwardTo::Peering(context) = egress else {
-            return Err(Error::Invalid("PEERING_MEMBER_INGRESS_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
         };
         let session = node.peering_forwarding_session(context, wall, now)?;
         // 成员过境包不经过本机 TUN，由下一段的实际帧预算决定是否分片。
@@ -219,7 +219,7 @@ impl Bridge {
             (authorization, instant),
             None,
         ) else {
-            return Err(Error::Invalid("PEERING_FIREWALL_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PeeringFirewallDenied));
         };
         if let LocalIngress::Member(peer) = ingress
             && !hop::decrement(&mut packet)?
@@ -254,7 +254,7 @@ impl Bridge {
                 if forwarding.data_epoch != received.epoch
                     && !node.static_ingress_epoch(context, received.epoch, wall, now)
                 {
-                    return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
+                    return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
                 }
                 (context, forwarding, None)
             }
@@ -266,16 +266,16 @@ impl Bridge {
         };
         let remote = session.remote;
         if remote != received.peer || remote != received.ingress {
-            return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
+            return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
         }
         if grant.is_some_and(|grant| grant.node_id() != remote) {
-            return Err(Error::Invalid("PEERING_SOURCE_NOT_GRANTED"));
+            return Err(Error::Rpc(RpcFailure::PeeringSourceNotGranted));
         }
         if let Some(grant) = grant
             && !grant.addresses.iter().any(|entry| entry.address == source)
         {
             node.transit_authorizes(context, grant, source, destination, wall)
-                .map_err(|_| Error::Invalid("PEERING_SOURCE_NOT_GRANTED"))?;
+                .map_err(|_| Error::Rpc(RpcFailure::PeeringSourceNotGranted))?;
         }
         let route = node
             .peering_import(source)
@@ -285,7 +285,7 @@ impl Bridge {
                     && route.imports(source)
                     && route.exports(destination)
             })
-            .ok_or(Error::Invalid("PEERING_PREFIX_DENIED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringPrefixDenied))?;
         let own = node.id();
         let egress = match addresses.get(&destination).copied() {
             Some(owner)
@@ -300,7 +300,7 @@ impl Bridge {
             {
                 ForwardTo::Member(owner)
             }
-            _ => return Err(Error::Invalid("PEERING_MEMBER_EGRESS_DENIED")),
+            _ => return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied)),
         };
         let flow = ip_flow(&received.packet)?;
         let quote = hop::quoted_error(ip, &received.packet, node.transports.tun_mtu);
@@ -310,7 +310,7 @@ impl Bridge {
                 || !route.imports(quoted.destination())
                 || !node.peering_is_external(quoted.destination(), now)
         }) {
-            return Err(Error::Invalid("PEERING_FIREWALL_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PeeringFirewallDenied));
         }
         if egress == ForwardTo::Tun {
             node.check_packet_acl(remote, false, &received.packet, Some(now))?;
@@ -334,7 +334,7 @@ impl Bridge {
                 authorization,
                 instant,
             ) {
-                return Err(Error::Invalid("PEERING_FIREWALL_DENIED"));
+                return Err(Error::Rpc(RpcFailure::PeeringFirewallDenied));
             }
             None
         } else {
@@ -350,9 +350,9 @@ impl Bridge {
                 Verdict::Deny(DenyReason::Capacity)
                     if matches!(received.scope, SessionScope::Dynamic(_)) =>
                 {
-                    return Err(Error::Invalid("PEERING_FLOW_CAPACITY"));
+                    return Err(Error::Rpc(RpcFailure::PeeringFlowCapacity));
                 }
-                Verdict::Deny(_) => return Err(Error::Invalid("PEERING_FIREWALL_DENIED")),
+                Verdict::Deny(_) => return Err(Error::Rpc(RpcFailure::PeeringFirewallDenied)),
             }
         };
         match egress {
@@ -468,7 +468,7 @@ impl Bridge {
             }
             ForwardTo::Peering(context) => {
                 if node.peering_egress(source, ip.source(), wall)?.context != context {
-                    return Err(Error::Invalid("PEERING_ROUTE_DENIED"));
+                    return Err(Error::Rpc(RpcFailure::PeeringRouteDenied));
                 }
                 let remote = node.peering_forwarding_session(context, wall, now)?.remote;
                 node.check_packet_acl(remote, true, &error, Some(now))?;

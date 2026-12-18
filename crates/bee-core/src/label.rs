@@ -472,7 +472,7 @@ impl Labels {
             return Err(Error::Invalid("PEERING_LABEL_INACTIVE"));
         }
         let Action::Deliver { peer, epoch } = b.action else {
-            return Err(Error::Invalid("PEERING_FORWARD_FORBIDDEN"));
+            return Err(Error::Rpc(crate::RpcFailure::PeeringForwardForbidden));
         };
         if peer != ingress {
             return Err(Error::Invalid("INGRESS_FORBIDDEN"));

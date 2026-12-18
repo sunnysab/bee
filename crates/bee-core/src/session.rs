@@ -951,7 +951,7 @@ impl Session {
                 SessionScope::Member(_) => {}
                 SessionScope::Peering(_) | SessionScope::Dynamic(_) => {
                     // 跨网会话不支持 Bench 能力。
-                    return Err(Error::Invalid("PEERING_BENCH_FORBIDDEN"));
+                    return Err(Error::Rpc(RpcFailure::PeeringBenchForbidden));
                 }
             }
         }
@@ -1097,7 +1097,7 @@ impl Session {
 
     fn seal_transit(&self, plaintext: &[u8], label: u16, now: u64) -> Result<Vec<u8>> {
         if !matches!(self.scope, SessionScope::Dynamic(_)) {
-            return Err(Error::Invalid("TRANSIT_WRONG_SESSION"));
+            return Err(Error::Rpc(RpcFailure::TransitWrongSession));
         }
         self.seal(
             plaintext,
@@ -1919,7 +1919,7 @@ mod handshake_tests {
         assert!(!pin.allows(&rollback, 20, 51_000));
         assert!(matches!(
             exchange(&mut pin, &ticket, [4; 16], 20, 51_000),
-            Err(Error::Invalid("PEERING_TICKET_DENIED"))
+            Err(Error::Rpc(RpcFailure::PeeringTicketDenied))
         ));
         let renewed = Ticket::sign(
             TicketClaims {

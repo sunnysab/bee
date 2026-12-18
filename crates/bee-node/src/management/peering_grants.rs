@@ -123,7 +123,7 @@ impl LocalGrantDelegation {
                 gateway.gateway_id == peer && gateway.own_member_addresses.contains(&entry.address)
             })
         {
-            return Err(Error::Invalid("PEERING_GATEWAY_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PeeringGatewayDenied));
         }
         Ok(GrantAddress {
             address: entry.address,
@@ -211,7 +211,7 @@ impl Plane {
             .ok_or(Error::Rpc(RpcFailure::PeeringIssuerUnavailable))?;
         // 本地凭据仅代表认证主体自身，不能借另一个网关 ID 绕过撤销。
         if request.gateway != peer {
-            return Err(Error::Invalid("PEERING_GATEWAY_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PeeringGatewayDenied));
         }
         let delegation = delegations
             .iter()
@@ -369,7 +369,7 @@ impl Node {
             .as_mut()
             .ok_or(Error::Invalid("PEERING_ISSUER_STORE_REQUIRED"))?;
         if service.signing.is_some() {
-            return Err(Error::Invalid("PEERING_ISSUER_ALREADY_ENABLED"));
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerAlreadyEnabled));
         }
         service.signing = Some((signer, delegations));
         Ok(())
@@ -559,13 +559,13 @@ impl Node {
                     .min(delegation.declaration.expires)
             || grant.addresses != [address]
         {
-            return Err(Error::Invalid("PEERING_GRANT_UNTRUSTED"));
+            return Err(Error::Rpc(RpcFailure::PeeringGrantUntrusted));
         }
         if grant == *current {
             return Ok(());
         }
         if grant.sequence <= current.sequence || grant.ticket_revision < current.ticket_revision {
-            return Err(Error::Invalid("PEERING_STALE_GRANT"));
+            return Err(Error::Rpc(RpcFailure::PeeringStaleGrant));
         }
         self.replace_local_peering_grant(context, grant)
     }

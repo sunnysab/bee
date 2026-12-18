@@ -108,7 +108,7 @@ impl DynamicPeeringTrust {
             .iter()
             .any(|a| !allowed.iter().any(|p| p.contains(a.address)))
         {
-            return Err(Error::Invalid("PEERING_GRANT_OUT_OF_SCOPE"));
+            return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
         }
         Ok(())
     }
@@ -126,7 +126,7 @@ impl DynamicPeeringTrust {
                 .iter()
                 .any(|p| !allowed.iter().any(|limit| limit.covers(p)))
             {
-                return Err(Error::Invalid("PEERING_PREFIX_DENIED"));
+                return Err(Error::Rpc(RpcFailure::PeeringPrefixDenied));
             }
         }
         Ok(())
@@ -475,7 +475,7 @@ impl Peering {
         self.dynamic_links
             .get_mut(key)
             .and_then(|link| link.active.as_mut())
-            .ok_or(Error::Invalid("PEERING_NOT_READY"))
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))
     }
 
     #[cfg(target_os = "linux")]
@@ -587,7 +587,7 @@ impl Node {
                 || self.peering.dynamic_links.contains_key(&key)
                 || contexts.contains(&context)
             {
-                return Err(Error::Invalid("PEERING_CONTEXT_COLLISION"));
+                return Err(Error::Rpc(RpcFailure::PeeringContextCollision));
             }
             if transit_grants.len() > 16
                 || transit_grants.iter().enumerate().any(|(i, grant)| {
@@ -801,7 +801,7 @@ impl Node {
                 .get(&key)
                 .is_some_and(|registered| registered.id != link || registered.attempt.is_some())
         {
-            return Err(Error::Invalid("PEERING_CONTEXT_COLLISION"));
+            return Err(Error::Rpc(RpcFailure::PeeringContextCollision));
         }
         self.reap_dynamic_peering_sessions(wall, now);
         let result = (|| {
@@ -829,7 +829,7 @@ impl Node {
             _ => return Err(Error::Invalid("PEERING_UNEXPECTED_SIGNAL")),
         };
         if now >= attempt.flight.deadline_ms {
-            return Err(Error::Invalid("PEERING_HANDSHAKE_TIMEOUT"));
+            return Err(Error::Rpc(RpcFailure::PeeringHandshakeTimeout));
         }
         #[cfg(target_os = "linux")]
         if link.local_role == Role::Member
@@ -1107,7 +1107,7 @@ impl Node {
             return Ok(());
         }
         if dns && !self.gateway_candidate_available(key, address) {
-            return Err(Error::Invalid("PEERING_ENDPOINT_COLLISION"));
+            return Err(Error::Rpc(RpcFailure::PeeringEndpointCollision));
         }
         let link = &self.peering.dynamic_links[&key];
         if id.local_role == Role::Gateway {
@@ -1154,7 +1154,7 @@ impl Node {
         let attempt = link
             .attempt
             .as_ref()
-            .ok_or(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"))?;
+            .ok_or(Error::Rpc(RpcFailure::UnknownPeeringHandshake))?;
         let endpoint = match attempt {
             DynamicAttempt::Noise(noise) => {
                 noise.trust.check_live_approval(self, wall, now)?;
@@ -1210,10 +1210,10 @@ impl Node {
     fn activate_dynamic_channel(&mut self, key: [u8; 32], wall: u64, now: u64) -> Result<()> {
         let link = &self.peering.dynamic_links[&key];
         let Some(DynamicAttempt::Pending(entry)) = &link.attempt else {
-            return Err(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"));
+            return Err(Error::Rpc(RpcFailure::UnknownPeeringHandshake));
         };
         if entry.remote_ready.is_none() {
-            return Err(Error::Invalid("PEERING_NOT_READY"));
+            return Err(Error::Rpc(RpcFailure::PeeringNotReady));
         }
         entry.check_pending(self, wall, now)?;
         self.dynamic_peering_capacity(link.id)?;
@@ -1231,7 +1231,7 @@ impl Node {
                 let generation = old
                     .generation
                     .checked_add(1)
-                    .ok_or(Error::Invalid("PEERING_GENERATION_EXHAUSTED"))?;
+                    .ok_or(Error::Rpc(RpcFailure::PeeringGenerationExhausted))?;
                 Ok::<_, Error>((old.continuity, generation))
             })
             .transpose()?;
@@ -1266,9 +1266,9 @@ impl Node {
                 .peering
                 .dynamic_links
                 .get(&key)
-                .ok_or(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"))?;
+                .ok_or(Error::Rpc(RpcFailure::UnknownPeeringHandshake))?;
             let Some(DynamicAttempt::Pending(entry)) = &link.attempt else {
-                return Err(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"));
+                return Err(Error::Rpc(RpcFailure::UnknownPeeringHandshake));
             };
             entry.check_pending(self, wall, now)?;
             if entry.local_label != label
@@ -1285,7 +1285,7 @@ impl Node {
                             && now < binding.lease_until_ms()
                     })
             {
-                return Err(Error::Invalid("PEERING_NOT_READY"));
+                return Err(Error::Rpc(RpcFailure::PeeringNotReady));
             }
             if let Err(error) = sent {
                 self.record_drop(error);
@@ -1295,9 +1295,9 @@ impl Node {
             .peering
             .dynamic_links
             .get_mut(&key)
-            .ok_or(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"))?;
+            .ok_or(Error::Rpc(RpcFailure::UnknownPeeringHandshake))?;
         let Some(DynamicAttempt::Pending(mut entry)) = link.attempt.take() else {
-            return Err(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"));
+            return Err(Error::Rpc(RpcFailure::UnknownPeeringHandshake));
         };
         if let Some((continuity, generation)) = renewal {
             entry.continuity = continuity;
@@ -1518,7 +1518,7 @@ impl Node {
             })
             .count();
         if occupied >= DYNAMIC_SESSION_LIMIT {
-            return Err(Error::Invalid("PEERING_SESSION_CAPACITY"));
+            return Err(Error::Rpc(RpcFailure::PeeringSessionCapacity));
         }
         Ok(())
     }
@@ -1619,7 +1619,7 @@ impl Node {
                 self.dynamic_cross_link_fact(entry)
                     .is_some_and(|actual| same_cross_link(&actual, session))
             })
-            .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
         let endpoint = entry.endpoint;
         let instance = entry.instance;
         let budget =
@@ -1653,7 +1653,7 @@ impl Node {
     ) -> Result<()> {
         self.check_native()?;
         if endpoint.tcp || self.transports.tcp_only {
-            return Err(Error::Invalid("PEERING_INGRESS_FORBIDDEN"));
+            return Err(Error::Rpc(RpcFailure::PeeringIngressForbidden));
         }
         let frame = SignedFrame::decode(bytes, UDP_MAX)?;
         if frame.header.message_type != bee_wire::control::CROSS_LINK_CODE {
@@ -1703,12 +1703,12 @@ impl Node {
             .peering
             .dynamic_links
             .get(frame.network)
-            .ok_or(Error::Invalid("PEERING_NOT_CONFIGURED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotConfigured))?;
         let entry = link
             .active
             .as_ref()
             .filter(|entry| self.live_dynamic_cross_link(entry, wall, now))
-            .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
         let budget =
             usize::from(super::FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget))
                 .min(UDP_MAX);
@@ -1717,7 +1717,7 @@ impl Node {
             || payload.handshake != entry.instance.handshake_id
             || payload.epoch != entry.instance.epoch
         {
-            return Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"));
+            return Err(Error::Rpc(RpcFailure::PeeringIngressNotAuthenticated));
         }
         self.native_io.check_ingress(
             local,
@@ -1736,7 +1736,7 @@ impl Node {
         }
         let session = self
             .dynamic_cross_link_fact(entry)
-            .ok_or(Error::Invalid("PEERING_BOOT_UNAVAILABLE"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringBootUnavailable))?;
         self.receive_cross_link(&session, payload.record, wall, now)
     }
 
@@ -1893,7 +1893,7 @@ impl Node {
         if self.session_engine.session_count() + self.peering.sessions() >= self.limits.sessions
             || self.path_runtime.paths.labels.occupied() >= self.limits.labels
         {
-            return Err(Error::Invalid("PEERING_SESSION_RESOURCE_LIMITED"));
+            return Err(Error::Rpc(RpcFailure::PeeringSessionResourceLimited));
         }
         #[cfg(target_os = "linux")]
         if let Some(registered) = self.peering.dynamic_links.get(&link.context()?.bytes())
@@ -1941,10 +1941,10 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         if self.peering.dynamic_links.is_empty() {
-            return Err(Error::Invalid("PEERING_NOT_CONFIGURED"));
+            return Err(Error::Rpc(RpcFailure::PeeringNotConfigured));
         }
         if endpoint.tcp || self.transports.tcp_only {
-            return Err(Error::Invalid("PEERING_INGRESS_FORBIDDEN"));
+            return Err(Error::Rpc(RpcFailure::PeeringIngressForbidden));
         }
         let frame = SignedFrame::decode(bytes, UDP_MAX)?;
         let key = *frame.network;
@@ -1953,7 +1953,7 @@ impl Node {
             .peering
             .dynamic_links
             .get(&key)
-            .ok_or(Error::Invalid("PEERING_NOT_CONFIGURED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotConfigured))?;
         let id = link.id;
         #[cfg(target_os = "linux")]
         self.native_io.check_ingress(
@@ -1974,7 +1974,7 @@ impl Node {
                 .filter(|entry| {
                     entry.endpoint == endpoint && self.live_dynamic_forwarding(entry, wall, now)
                 })
-                .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
+                .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
             self.transport_policy().check_peer(
                 bee_core::native::Protocol::Udp,
                 id.remote_node,
@@ -2013,7 +2013,7 @@ impl Node {
                 && active.instance.handshake_id == path
             {
                 if endpoint != active.endpoint || !self.live_dynamic_forwarding(active, wall, now) {
-                    return Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"));
+                    return Err(Error::Rpc(RpcFailure::PeeringIngressNotAuthenticated));
                 }
                 RemoteReady::verify(&payload, path, &active.session.data, active.remote_ready)?;
                 if id.local_role == Role::Member {
@@ -2043,12 +2043,12 @@ impl Node {
             && active.instance.handshake_id == instance.handshake_id
         {
             if active.endpoint != endpoint || !self.live_dynamic_forwarding(active, wall, now) {
-                return Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"));
+                return Err(Error::Rpc(RpcFailure::PeeringIngressNotAuthenticated));
             }
             let output = active
                 .flight
                 .reply(&payload)
-                .ok_or(Error::Invalid("PEERING_CONTROL_REPLAY"))?;
+                .ok_or(Error::Rpc(RpcFailure::PeeringControlReplay))?;
             return self.send_dynamic_peering(endpoint, id, &output, now);
         }
         if link
@@ -2056,7 +2056,7 @@ impl Node {
             .as_ref()
             .is_some_and(|old| old.channel.instance.handshake_id == instance.handshake_id)
         {
-            return Err(Error::Invalid("PEERING_CONTROL_REPLAY"));
+            return Err(Error::Rpc(RpcFailure::PeeringControlReplay));
         }
         if let Some(attempt) = &link.attempt {
             let (expected, source) = match attempt {
@@ -2064,7 +2064,7 @@ impl Node {
                 DynamicAttempt::Pending(entry) => (entry.instance, entry.endpoint),
             };
             if expected != instance || source != endpoint {
-                return Err(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"));
+                return Err(Error::Rpc(RpcFailure::UnknownPeeringHandshake));
             }
             if let Some(output) = attempt.flight().reply(&payload) {
                 link.trust.check_live_approval(self, wall, now)?;
@@ -2074,7 +2074,7 @@ impl Node {
         match (&payload, id.local_role) {
             (Payload::PeeringSignal { step: 0, grant, .. }, Role::Gateway) => {
                 if link.attempt.is_some() {
-                    return Err(Error::Invalid("PEERING_HANDSHAKE_BUSY"));
+                    return Err(Error::Rpc(RpcFailure::PeeringHandshakeBusy));
                 }
                 let local_grant = link.local_grant.clone();
                 if !(local_grant.not_before..local_grant.expires).contains(&wall) {
@@ -2127,7 +2127,7 @@ impl Node {
             (Payload::PeeringAdmit { .. }, Role::Gateway)
             | (Payload::PeeringSignal { step: 1, .. }, Role::Member) => {
                 if !matches!(link.attempt, Some(DynamicAttempt::Noise(_))) {
-                    return Err(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"));
+                    return Err(Error::Rpc(RpcFailure::UnknownPeeringHandshake));
                 }
                 if id.local_role == Role::Gateway {
                     self.admission.handshake(now)?;
@@ -2164,10 +2164,10 @@ impl Node {
     ) -> Result<()> {
         let link = &self.peering.dynamic_links[&key];
         let Some(DynamicAttempt::Pending(entry)) = &link.attempt else {
-            return Err(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"));
+            return Err(Error::Rpc(RpcFailure::UnknownPeeringHandshake));
         };
         if endpoint != entry.endpoint {
-            return Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"));
+            return Err(Error::Rpc(RpcFailure::PeeringIngressNotAuthenticated));
         }
         entry.check_pending(self, wall, now)?;
         let remote = RemoteReady::verify(
@@ -2232,11 +2232,11 @@ impl Node {
         frame: &[u8],
         now: u64,
     ) -> Result<()> {
-        if self.transports.tcp_only
-            || endpoint.tcp
-            || !bee_core::transport::is_unicast_target(endpoint.address)
-        {
-            return Err(Error::Invalid("PEERING_OUTPUT_DENIED"));
+        if self.transports.tcp_only || endpoint.tcp {
+            return Err(Error::Rpc(RpcFailure::PeeringOutputUnavailable));
+        }
+        if !bee_core::transport::is_unicast_target(endpoint.address) {
+            return Err(Error::Rpc(RpcFailure::PeeringOutputInvalidTarget));
         }
         #[cfg(target_os = "linux")]
         self.check_host_endpoint(endpoint.address.ip().to_canonical())?;
@@ -2246,7 +2246,7 @@ impl Node {
             endpoint.address,
         )?;
         if !self.output.take(frame.len(), now) {
-            return Err(Error::Invalid("PEERING_OUTPUT_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PeeringOutputRateLimited));
         }
         if self.send_udp_checked(
             endpoint.socket,
@@ -2287,7 +2287,7 @@ impl Node {
                     .find(|entry| entry.session.data.epoch == data_epoch)
             })
             .filter(|entry| self.live_dynamic_forwarding(entry, wall, now))
-            .ok_or(Error::Invalid("PEERING_WRONG_ORIGIN"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringWrongOrigin))?;
         Ok((context, entry))
     }
 
@@ -2300,7 +2300,7 @@ impl Node {
     ) -> Result<DynamicIngress<'_>> {
         let (context, entry) = self.dynamic_ingress_channel(link, data_epoch, clock)?;
         if self.peering.peers.contains_key(&context.bytes()) {
-            return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
+            return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
         }
         Ok(DynamicIngress {
             context,
@@ -2343,19 +2343,19 @@ impl Node {
             .peering
             .dynamic_session(context)
             .filter(|entry| self.live_dynamic_forwarding(entry, wall, now))
-            .ok_or(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))?;
+            .ok_or(Error::Rpc(RpcFailure::UnknownPeeringContext))?;
         let remote = entry.remote_ready.expect("active peering ready");
         let endpoint = entry.endpoint;
         let instance = entry.instance;
-        if self.transports.tcp_only
-            || endpoint.tcp
-            || !bee_core::transport::is_unicast_target(endpoint.address)
-        {
-            return Err(Error::Invalid("PEERING_OUTPUT_DENIED"));
+        if self.transports.tcp_only || endpoint.tcp {
+            return Err(Error::Rpc(RpcFailure::PeeringOutputUnavailable));
+        }
+        if !bee_core::transport::is_unicast_target(endpoint.address) {
+            return Err(Error::Rpc(RpcFailure::PeeringOutputInvalidTarget));
         }
         let key = self
             .peering_key(instance.link.remote_node, endpoint, &entry.session.hop)
-            .ok_or(Error::Invalid("PEERING_OUTPUT_DENIED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringOutputUnavailable))?;
         let mut frames = entry.session.data.encrypt_packet(
             packet,
             remote.label,
@@ -2434,14 +2434,14 @@ impl Node {
                     .channels()
                     .find(|entry| entry.local_label == label)
             })
-            .ok_or(Error::Invalid("PEERING_SESSION_EXPIRED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringSessionExpired))?;
         entry.trust.check_live_approval(self, wall, now)?;
         if entry.endpoint != endpoint
             || endpoint.tcp
             || self.transports.tcp_only
             || entry.expired(wall, now)
         {
-            return Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"));
+            return Err(Error::Rpc(RpcFailure::PeeringIngressNotAuthenticated));
         }
         if bytes.len() > bee_wire::DATA_FRAME_MAX {
             return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
@@ -2472,7 +2472,7 @@ impl Node {
             now,
         )?;
         if epoch != entry.session.data.epoch {
-            return Err(Error::Invalid("PEERING_EPOCH_MISMATCH"));
+            return Err(Error::Rpc(RpcFailure::PeeringEpochMismatch));
         }
         let registered = self
             .peering
@@ -2676,7 +2676,7 @@ impl DynamicPeeringEntry {
             || now >= self.expires_at_ms
             || now >= self.flight.deadline_ms
         {
-            return Err(Error::Invalid("PEERING_SESSION_EXPIRED"));
+            return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
         }
         self.trust.check_grant(node, &self.session.grant, wall, now)
     }
@@ -3175,14 +3175,14 @@ mod tests {
         a.node.peering.peers.insert(key, a.static_peer);
         assert!(matches!(
             a.node.register_dynamic_link(config),
-            Err(Error::Invalid("PEERING_CONTEXT_COLLISION"))
+            Err(Error::Rpc(RpcFailure::PeeringContextCollision))
         ));
         b.node
             .register_dynamic_link(link_config(&b, vec![]))
             .unwrap();
         assert!(matches!(
             b.node.register_dynamic_link(link_config(&b, vec![])),
-            Err(Error::Invalid("PEERING_CONTEXT_COLLISION"))
+            Err(Error::Rpc(RpcFailure::PeeringContextCollision))
         ));
         assert_eq!(b.node.peering.dynamic_links.len(), 1);
     }
@@ -3228,9 +3228,14 @@ mod tests {
             next.trust.expected.subject = other;
             next.export_prefixes = exports;
             next.import_prefixes = imports;
-            assert!(
-                matches!(a.node.register_dynamic_links(vec![first, next]), Err(Error::Invalid(code)) if code == expected)
-            );
+            let result = a.node.register_dynamic_links(vec![first, next]);
+            match expected {
+                "PEERING_UNDERLAY_PREFIX_CONFLICT" => assert!(matches!(
+                    result,
+                    Err(Error::Rpc(RpcFailure::PeeringUnderlayPrefixConflict))
+                )),
+                code => assert!(matches!(result, Err(Error::Invalid(reason)) if reason == code)),
+            }
             assert!(a.node.peering.dynamic_links.is_empty());
         }
         let mut wrong = link_config(&a, vec![]);
@@ -3239,7 +3244,7 @@ mod tests {
         wrong.export_prefixes = vec![CidrPrefix::new([10, 1, 0, 2].into(), 32).unwrap()];
         assert!(matches!(
             a.node.register_dynamic_link(wrong),
-            Err(Error::Invalid("PEERING_EXPORT_NOT_LOCAL"))
+            Err(Error::Rpc(RpcFailure::PeeringExportNotLocal))
         ));
         let first = link_config(&a, vec![]);
         let mut next = link_config(&a, vec![]);
@@ -3302,7 +3307,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             side.node.dynamic_candidate_route(context.bytes()),
-            Err(Error::Invalid("PEERING_EXPORT_NOT_LOCAL"))
+            Err(Error::Rpc(RpcFailure::PeeringExportNotLocal))
         ));
         peer.node
             .register_dynamic_link(link_config(&peer, vec![]))
@@ -3312,7 +3317,7 @@ mod tests {
         let (source, mut reply) = datagram(&side.node);
         assert!(matches!(
             side.node.datagram_at(0, source, &mut reply, WALL, 1, true),
-            Err(Error::Invalid("PEERING_EXPORT_NOT_LOCAL"))
+            Err(Error::Rpc(RpcFailure::PeeringExportNotLocal))
         ));
         assert!(only_link(&side.node).attempt.is_some());
         assert!(side.node.peering_routes().is_empty());
@@ -3609,7 +3614,7 @@ mod tests {
         let relay_route = gateway.peering_import([10, 1, 0, 2].into()).unwrap();
         assert!(matches!(
             gateway.check_import_grant(relay_route, &duplicate, WALL),
-            Err(Error::Invalid("PEERING_IMPORT_NOT_GRANTED"))
+            Err(Error::Rpc(RpcFailure::PeeringImportNotGranted))
         ));
         // 无论安装顺序如何，回程优先使用地址持有人的直连。
         gateway.peering.routes.reverse();
@@ -3713,13 +3718,13 @@ mod tests {
             .local_label;
         assert!(matches!(
             gateway.receive_transit_update(fallback.bytes(), label, prior, WALL, 11),
-            Err(Error::Invalid("PEERING_STALE_GRANT"))
+            Err(Error::Rpc(RpcFailure::PeeringStaleGrant))
         ));
         let mut invalid = renewed.clone();
         invalid.expires += 1;
         assert!(matches!(
             gateway.receive_transit_update(fallback.bytes(), label, invalid, WALL, 11),
-            Err(Error::Invalid("TRANSIT_SIGNATURE_DENIED"))
+            Err(Error::Rpc(RpcFailure::TransitSignatureDenied))
         ));
         assert_eq!(
             *gateway.peering.dynamic_links[&fallback.bytes()].transit_grants[0],
@@ -3899,7 +3904,7 @@ mod tests {
         let invalid = bee_core::peering::transit::TransitWithdrawal::decode(&forged).unwrap();
         assert!(matches!(
             gateway.receive_transit_withdrawal(direct.bytes(), label, invalid, wall, now + 3),
-            Err(Error::Invalid("TRANSIT_SIGNATURE_DENIED"))
+            Err(Error::Rpc(RpcFailure::TransitSignatureDenied))
         ));
         assert!(
             !gateway.peering.dynamic_links[&fallback.bytes()].transit_withdrawals[&0].from_root()
@@ -4032,14 +4037,14 @@ mod tests {
         let result = node.datagram_at(0, source, &mut bytes, WALL, now, true);
         if !ready {
             assert!(
-                matches!(&result, Err(Error::Invalid("PEERING_NOT_READY"))),
+                matches!(&result, Err(Error::Rpc(RpcFailure::PeeringNotReady))),
                 "{result:?}"
             );
         } else if !matches_session {
             assert!(
                 matches!(
                     &result,
-                    Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"))
+                    Err(Error::Rpc(RpcFailure::PeeringIngressNotAuthenticated))
                 ),
                 "{result:?}"
             );
@@ -4239,7 +4244,7 @@ mod tests {
         let (late_source, mut late_down) = datagram(&a);
         assert!(matches!(
             a.datagram_at(0, late_source, &mut late_down, WALL, 1002, true),
-            Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"))
+            Err(Error::Rpc(RpcFailure::PeeringIngressNotAuthenticated))
         ));
         assert_ne!(a.cross_link_sessions(WALL, 1002)[0].proof, old.proof);
         for node in [&mut a, &mut b] {
@@ -4252,7 +4257,7 @@ mod tests {
         }
         assert!(matches!(
             b.datagram_at(0, down_source, &mut down, WALL, 1004, true),
-            Err(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"))
+            Err(Error::Rpc(RpcFailure::PeeringIngressNotAuthenticated))
         ));
         assert_eq!(graph(&b, 1004).edges.len(), 1);
 
@@ -4539,7 +4544,7 @@ mod tests {
             );
             assert!(matches!(
                 node.send_peering_ip(context, &packet(20), WALL, 2),
-                Err(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))
+                Err(Error::Rpc(RpcFailure::UnknownPeeringContext))
             ));
         }
         assert!(b.take_dynamic_peering_session(WALL, 2).unwrap().is_none());
@@ -4547,7 +4552,7 @@ mod tests {
         let output = std::mem::replace(&mut a.output, crate::Bucket::new(1, 1));
         assert!(matches!(
             a.datagram_at(0, source, &mut ready, WALL, 2, true),
-            Err(Error::Invalid("PEERING_OUTPUT_DENIED"))
+            Err(Error::Rpc(RpcFailure::PeeringOutputRateLimited))
         ));
         assert!(a.peering.dynamic_session(context).is_none());
         assert_eq!(mapping(&a, 2)["last_rejection"], "PEERING_OUTPUT_DENIED");
@@ -4930,7 +4935,7 @@ mod tests {
             assert!(
                 matches!(
                     a.transmit(&mut b, &tcp(0x18, 14, 51, b"def"), now + 3),
-                    Err(Error::Invalid("PEERING_FIREWALL_DENIED"))
+                    Err(Error::Rpc(RpcFailure::PeeringFirewallDenied))
                 ),
                 "{change}"
             );
@@ -5219,7 +5224,7 @@ mod tests {
             // 无 TUN 的测试桥在检查完来源和路由后才会拒绝空的本地地址表。
             assert!(matches!(
                 Bridge::peering_test_ingress(&mut b, received, (WALL, now)),
-                Err(Error::Invalid("PEERING_MEMBER_EGRESS_DENIED"))
+                Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied))
             ));
         }
         assert!(b.peering.inbox.is_empty());
@@ -5379,7 +5384,7 @@ mod tests {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(matches!(
             refresh_grant_file(&mut a, context, &file, WALL + 140),
-            Err(Error::Invalid("PEERING_GRANT_UNTRUSTED"))
+            Err(Error::Rpc(RpcFailure::PeeringGrantUntrusted))
         ));
         let mut invalid = next.clone();
         invalid.signature[0] ^= 1;
@@ -5421,7 +5426,7 @@ mod tests {
         let (source, bytes) = datagram(&a);
         assert!(matches!(
             a.finish_dynamic_peering(attempt, source, &bytes, WALL, 101),
-            Err(Error::Invalid("PEERING_SESSION_RESOURCE_LIMITED"))
+            Err(Error::Rpc(RpcFailure::PeeringSessionResourceLimited))
         ));
         assert_eq!(only_link(&a).active.as_ref().unwrap().instance, old);
         assert!(only_link(&a).attempt.is_none());
@@ -5504,7 +5509,7 @@ mod tests {
         let (n, source) = a.transports.sockets[0].recv_from(&mut buffer).unwrap();
         assert!(matches!(
             a.datagram_at(0, source, &mut buffer[..n], WALL, 1, true),
-            Err(Error::Invalid("PEERING_IMPORT_NOT_GRANTED"))
+            Err(Error::Rpc(RpcFailure::PeeringImportNotGranted))
         ));
         let link = &a.peering.dynamic_links[&context.bytes()];
         assert_eq!(link.local_grant, local);
@@ -5646,7 +5651,7 @@ mod tests {
         let output = std::mem::replace(&mut b.output, crate::Bucket::new(1, 1));
         assert!(matches!(
             b.datagram_at(0, source, &mut admit, WALL, 3, true),
-            Err(Error::Invalid("PEERING_OUTPUT_DENIED"))
+            Err(Error::Rpc(RpcFailure::PeeringOutputRateLimited))
         ));
         b.output = output;
         let sent = b.stats.udp_sent_frames;
@@ -5755,7 +5760,7 @@ mod tests {
         b.output = crate::Bucket::new(1, 1);
         assert!(matches!(
             b.peering_dynamic_tick(WALL, due),
-            Err(Error::Invalid("PEERING_OUTPUT_DENIED"))
+            Err(Error::Rpc(RpcFailure::PeeringOutputRateLimited))
         ));
         b.peering_dynamic_tick(WALL, due + 1).unwrap();
         assert_eq!(
@@ -5974,7 +5979,7 @@ mod tests {
         );
         assert!(matches!(
             b.register_dynamic_link(config),
-            Err(Error::Invalid("PEERING_CONTEXT_COLLISION"))
+            Err(Error::Rpc(RpcFailure::PeeringContextCollision))
         ));
         b.reap_dynamic_peering_sessions(WALL, 2);
         assert_eq!(b.peering.dynamic_sessions().count(), 1);
@@ -6202,7 +6207,7 @@ mod tests {
 
         assert!(matches!(
             node.peering_forwarding_session(context, WALL, 1),
-            Err(Error::Invalid("PEERING_NOT_READY"))
+            Err(Error::Rpc(RpcFailure::PeeringNotReady))
         ));
         node.peering.peers.remove(&context.bytes()).unwrap();
         node.peering.own = None;
@@ -6220,13 +6225,13 @@ mod tests {
         for (wall, now) in [(expiry, 1), (WALL, deadline)] {
             assert!(matches!(
                 node.peering_forwarding_session(context, wall, now),
-                Err(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))
+                Err(Error::Rpc(RpcFailure::UnknownPeeringContext))
             ));
         }
         node.path_runtime.paths.labels.revoke_ms(label, 2).unwrap();
         assert!(matches!(
             node.peering_forwarding_session(context, WALL, 2),
-            Err(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))
+            Err(Error::Rpc(RpcFailure::UnknownPeeringContext))
         ));
     }
 
@@ -6269,21 +6274,21 @@ mod tests {
         let route = b.peering.routes.pop().unwrap();
         assert!(matches!(
             ingress(&mut b, source, destination),
-            Err(Error::Invalid("PEERING_PREFIX_DENIED"))
+            Err(Error::Rpc(RpcFailure::PeeringPrefixDenied))
         ));
         b.configure_peering_routes(vec![route]).unwrap();
         assert_eq!(b.peering_import(source.into()).unwrap().context, context);
         assert!(matches!(
             ingress(&mut b, source, destination),
-            Err(Error::Invalid("PEERING_MEMBER_EGRESS_DENIED"))
+            Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied))
         ));
         assert!(matches!(
             ingress(&mut b, [10, 1, 0, 2], destination),
-            Err(Error::Invalid("PEERING_SOURCE_NOT_GRANTED"))
+            Err(Error::Rpc(RpcFailure::PeeringSourceNotGranted))
         ));
         assert!(matches!(
             ingress(&mut b, source, [10, 3, 0, 1]),
-            Err(Error::Invalid("PEERING_PREFIX_DENIED"))
+            Err(Error::Rpc(RpcFailure::PeeringPrefixDenied))
         ));
     }
 
@@ -6355,7 +6360,7 @@ mod tests {
         let ip = packet(20);
         assert!(matches!(
             a.send_peering_ip(context, &ip, WALL, 2),
-            Err(Error::Invalid("PEERING_NOT_READY"))
+            Err(Error::Rpc(RpcFailure::PeeringNotReady))
         ));
         for node in [&mut a, &mut b] {
             node.peering.peers.remove(&context.bytes()).unwrap();
@@ -6442,13 +6447,13 @@ mod tests {
         for (wall, now) in deadlines {
             assert!(matches!(
                 node.send_peering_ip(context, &ip, wall, now),
-                Err(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))
+                Err(Error::Rpc(RpcFailure::UnknownPeeringContext))
             ));
         }
         assert!(node.close_dynamic_peering_session(link));
         assert!(matches!(
             node.send_peering_ip(context, &ip, WALL, 2),
-            Err(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))
+            Err(Error::Rpc(RpcFailure::UnknownPeeringContext))
         ));
     }
 
@@ -6607,7 +6612,7 @@ mod tests {
         let (n, source) = a.transports.sockets[0].recv_from(&mut buf).unwrap();
         assert!(matches!(
             a.finish_dynamic_peering(attempt, source, &buf[..n], WALL, now + 1),
-            Err(Error::Invalid("PEERING_SESSION_CAPACITY"))
+            Err(Error::Rpc(RpcFailure::PeeringSessionCapacity))
         ));
         assert_eq!(a.peering.dynamic_sessions().count(), DYNAMIC_SESSION_LIMIT);
 
@@ -6642,7 +6647,7 @@ mod tests {
         b.peering.dynamic_links.append(&mut a.peering.dynamic_links);
         assert!(matches!(
             b.take_dynamic_peering_session(WALL, now + 1),
-            Err(Error::Invalid("PEERING_SESSION_CAPACITY"))
+            Err(Error::Rpc(RpcFailure::PeeringSessionCapacity))
         ));
         assert!(matches!(
             b.peering.dynamic_links[&real_link.context().unwrap().bytes()].attempt,
@@ -6725,7 +6730,7 @@ mod tests {
                 &first,
                 (WALL, 0)
             ),
-            Some(Err(Error::Invalid("PEERING_NOT_CONFIGURED")))
+            Some(Err(Error::Rpc(RpcFailure::PeeringNotConfigured)))
         ));
     }
 }

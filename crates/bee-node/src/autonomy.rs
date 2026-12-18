@@ -1394,7 +1394,7 @@ impl Node {
                 && current.expires == session.expires
                 && current.deadline == session.deadline
         }) {
-            return Err(Error::Invalid("PEERING_NOT_READY"));
+            return Err(Error::Rpc(RpcFailure::PeeringNotReady));
         }
         self.publish_cross_link(session, false, wall, now)
     }
@@ -2448,7 +2448,7 @@ pub(crate) mod tests {
         assert_eq!(topology.cross_adjacency(WALL, 0).edges.len(), 1);
         assert!(matches!(
             node.publish_cross_link_down(&session, WALL, 0),
-            Err(Error::Invalid("PEERING_NOT_READY"))
+            Err(Error::Rpc(RpcFailure::PeeringNotReady))
         ));
         assert_eq!(
             node.enrollment

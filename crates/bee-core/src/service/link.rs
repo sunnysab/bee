@@ -390,7 +390,9 @@ impl Link {
                 GuestHandshake::new_neighbor(env.identity, ctx, true, id, wall, now)?
             }
             SessionMode::EndToEnd => GuestHandshake::new(env.identity, ctx, true, id, wall, now)?,
-            SessionMode::Peering => return Err(Error::Invalid("GUEST_PEERING_FORBIDDEN")),
+            SessionMode::Peering => {
+                return Err(Error::Rpc(crate::RpcFailure::GuestPeeringForbidden));
+            }
         };
         let noise = crypto.write(ctx, wall, now)?;
         if noise.len() != 32 {
@@ -654,7 +656,9 @@ impl Link {
                 SessionMode::EndToEnd => {
                     GuestHandshake::new(env.identity, ctx, false, id, wall, now)?
                 }
-                SessionMode::Peering => return Err(Error::Invalid("GUEST_PEERING_FORBIDDEN")),
+                SessionMode::Peering => {
+                    return Err(Error::Rpc(crate::RpcFailure::GuestPeeringForbidden));
+                }
             };
             crypto.read(noise, ctx, wall, now)?;
             let reply = crypto.write(ctx, wall, now)?;
@@ -725,7 +729,9 @@ impl Link {
                 self.session = Some(session);
                 facts
             }
-            SessionMode::Peering => return Err(Error::Invalid("GUEST_PEERING_FORBIDDEN")),
+            SessionMode::Peering => {
+                return Err(Error::Rpc(crate::RpcFailure::GuestPeeringForbidden));
+            }
         };
         self.emit(
             env,

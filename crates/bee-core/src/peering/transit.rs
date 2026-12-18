@@ -290,7 +290,7 @@ impl TransitGrant {
 
     fn check_signature(&self) -> Result<()> {
         identity::verify_signature(&self.issuer, &self.signing_input(), &self.signature)
-            .map_err(|_| Error::Invalid("TRANSIT_SIGNATURE_DENIED"))
+            .map_err(|_| Error::Rpc(RpcFailure::TransitSignatureDenied))
     }
 
     /// 固定已验签的许可内容。签名不能证明签发者可信，也不能替代逐包授权。
@@ -465,7 +465,7 @@ impl TransitWithdrawal {
             &[domain, &self.authorization].concat(),
             &self.signature,
         )
-        .map_err(|_| Error::Invalid("TRANSIT_SIGNATURE_DENIED"))
+        .map_err(|_| Error::Rpc(RpcFailure::TransitSignatureDenied))
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -705,7 +705,7 @@ mod tests {
         forged.signature[0] ^= 1;
         assert!(matches!(
             forged.authorize(&expected, peer, peering, src, dst, 100),
-            Err(Error::Invalid("TRANSIT_SIGNATURE_DENIED"))
+            Err(Error::Rpc(RpcFailure::TransitSignatureDenied))
         ));
     }
 }

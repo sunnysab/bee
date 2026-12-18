@@ -26,7 +26,7 @@ pub struct PeeringScope {
 
 pub(super) fn validate(prefixes: &[CidrPrefix]) -> Result<()> {
     if prefixes.len() > PEERING_MAX_CIDRS {
-        return Err(Error::Invalid("PEERING_SCOPE_CAPACITY"));
+        return Err(Error::Rpc(crate::RpcFailure::PeeringScopeCapacity));
     }
     let mut seen = BTreeSet::new();
     for prefix in prefixes {

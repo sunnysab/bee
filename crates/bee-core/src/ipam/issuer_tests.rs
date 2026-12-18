@@ -403,7 +403,7 @@ fn peering_issuer_individual_revocations_stop_issue() {
         issuer.revoke(&f.withdrawal(target), &f.signer).unwrap();
         assert!(matches!(
             issuer.issue(f.request()),
-            Err(Error::Invalid("PEERING_REVOKED"))
+            Err(Error::Rpc(crate::RpcFailure::PeeringRevoked))
         ));
     }
 }

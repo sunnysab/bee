@@ -359,7 +359,7 @@ pub fn verify_for_network(
         || grant.version != expected.version
         || grant.purpose != expected.purpose
     {
-        return Err(Error::Invalid("PEERING_GRANT_UNTRUSTED"));
+        return Err(Error::Rpc(RpcFailure::PeeringGrantUntrusted));
     }
     grant.verify_signature_at(wall)
 }

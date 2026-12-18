@@ -39,13 +39,13 @@ impl TicketStore {
             open_or_create(&directory, OsStr::new(&format!("{name}.lock"))).map_err(|error| {
                 use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
                 if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) {
-                    Error::Invalid("PEERING_TICKET_STORE_LOCKED")
+                    Error::Rpc(bee_core::RpcFailure::PeeringTicketStoreLocked)
                 } else {
                     error.into()
                 }
             })?;
         lock.try_lock()
-            .map_err(|_| Error::Invalid("PEERING_TICKET_STORE_LOCKED"))?;
+            .map_err(|_| Error::Rpc(bee_core::RpcFailure::PeeringTicketStoreLocked))?;
         let saved_revision = match directory.open_file(OsStr::new(&format!("{name}.ticket")), false)
         {
             Ok(file) => Some(load_ticket(file, trust)?),
@@ -65,7 +65,9 @@ impl TicketStore {
 
     pub(super) fn save(&mut self, trust: &PeeringTrust) -> Result<()> {
         if self.failed {
-            return Err(Error::Invalid("PEERING_TICKET_STORE_REOPEN_REQUIRED"));
+            return Err(Error::Rpc(
+                bee_core::RpcFailure::PeeringTicketStoreReopenRequired,
+            ));
         }
         let Some(ticket) = trust.known_ticket() else {
             return Ok(());
@@ -149,7 +151,7 @@ mod tests {
         let store = TicketStore::open(&dir.0, &mut trust).unwrap();
         assert!(matches!(
             TicketStore::open(&dir.0, &mut pin.clone()),
-            Err(Error::Invalid("PEERING_TICKET_STORE_LOCKED"))
+            Err(Error::Rpc(bee_core::RpcFailure::PeeringTicketStoreLocked))
         ));
         let staged = format!("{}.next", ticket_name(&pin));
         store

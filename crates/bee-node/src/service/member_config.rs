@@ -2204,7 +2204,7 @@ impl Config {
                     return Err(Error::Rpc(RpcFailure::PeeringLocalTicketDenied));
                 }
                 if gateways > limits.sessions.min(limits.handshakes) {
-                    return Err(Error::Invalid("PEERING_HANDSHAKE_RESOURCE_LIMITED"));
+                    return Err(Error::Rpc(RpcFailure::PeeringHandshakeResourceLimited));
                 }
                 Ok(mappings)
             })

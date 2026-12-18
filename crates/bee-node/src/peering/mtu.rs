@@ -216,7 +216,7 @@ impl Node {
 
     fn send_peering_probe(&mut self, key: PmtuKey, bytes: &[u8], now: u64) -> Result<()> {
         if !self.output.take(bytes.len(), now) {
-            return Err(Error::Invalid("PEERING_OUTPUT_DENIED"));
+            return Err(Error::Rpc(bee_core::RpcFailure::PeeringOutputRateLimited));
         }
         self.send_peering_frame(key, UdpPayload::Metered(bytes), now)
     }

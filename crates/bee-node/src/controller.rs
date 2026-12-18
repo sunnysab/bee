@@ -2286,7 +2286,6 @@ fn local_send_error(error: &Error) -> bool {
             *reason,
             "FRAGMENTATION_NOT_NEGOTIATED"
                 | "UDP_ASYNC_ERROR"
-                | "PEERING_MEMBER_EGRESS_DENIED"
                 | "PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"
         ),
         Error::Io(error) => {
@@ -2296,7 +2295,8 @@ fn local_send_error(error: &Error) -> bool {
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                 )
         }
-        Error::Wire(_) | Error::Rpc(RpcFailure::PacketAclDenied) => true,
+        Error::Wire(_)
+        | Error::Rpc(RpcFailure::PacketAclDenied | RpcFailure::PeeringMemberEgressDenied) => true,
         _ => false,
     }
 }

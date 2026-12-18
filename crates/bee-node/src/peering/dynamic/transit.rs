@@ -197,7 +197,7 @@ impl Node {
             .filter(|entry| {
                 entry.local_label == label && self.live_dynamic_forwarding(entry, wall, now)
             })
-            .ok_or(Error::Invalid("PEERING_WRONG_ORIGIN"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringWrongOrigin))?;
         if let Some(notice) = self.answer_transit_query(query, entry.local_grant.declaration) {
             self.send_transit_frame(key, Outbound::Notice(notice), now)?;
         }
@@ -216,7 +216,7 @@ impl Node {
         if !link.active.as_ref().is_some_and(|entry| {
             entry.local_label == label && self.live_dynamic_forwarding(entry, wall, now)
         }) {
-            return Err(Error::Invalid("PEERING_WRONG_ORIGIN"));
+            return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
         }
         if withdrawal.from_root() {
             let mut matches = self
@@ -288,13 +288,13 @@ impl Node {
         let entry = link
             .active
             .as_ref()
-            .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
         let remote = entry
             .remote_ready
-            .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
         let path = self
             .peering_key(link.id.remote_node, entry.endpoint, &entry.session.hop)
-            .ok_or(Error::Invalid("PEERING_OUTPUT_DENIED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringOutputUnavailable))?;
         let data = &entry.session.data;
         let mut frame = match message {
             Outbound::Configured(index) => match link.transit_withdrawals.get(&index) {
@@ -319,10 +319,11 @@ impl Node {
                 .send
                 .tag(entry.instance.handshake_id, 1, &frame)?,
         );
-        if frame.len() > self.peering_budget(path, remote.budget, now)?
-            || !self.output.take(frame.len(), now)
-        {
-            return Err(Error::Invalid("PEERING_OUTPUT_DENIED"));
+        if frame.len() > self.peering_budget(path, remote.budget, now)? {
+            return Err(Error::Rpc(RpcFailure::PeeringOutputTooLarge));
+        }
+        if !self.output.take(frame.len(), now) {
+            return Err(Error::Rpc(RpcFailure::PeeringOutputRateLimited));
         }
         self.send_peering_frame(
             path,
@@ -356,19 +357,19 @@ impl Node {
             .filter(|entry| {
                 entry.local_label == label && self.live_dynamic_forwarding(entry, wall, now)
             })
-            .ok_or(Error::Invalid("PEERING_WRONG_ORIGIN"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringWrongOrigin))?;
         let index = link
             .transit_grants
             .iter()
             .position(|current| current.same_authorization(&grant))
             .ok_or(Error::Rpc(RpcFailure::TransitScopeDenied))?;
         if link.transit_withdrawals.contains_key(&index) {
-            return Err(Error::Invalid("TRANSIT_WITHDRAWN"));
+            return Err(Error::Rpc(RpcFailure::TransitWithdrawn));
         }
         let current = link.transit_grants[index].original();
         if grant.node_id() == link.id.local_node {
             if current != &grant {
-                return Err(Error::Invalid("PEERING_STALE_GRANT"));
+                return Err(Error::Rpc(RpcFailure::PeeringStaleGrant));
             }
             self.peering
                 .dynamic_links
@@ -381,7 +382,7 @@ impl Node {
         if current != &grant
             && (grant.expires <= current.expires || grant.not_before < current.not_before)
         {
-            return Err(Error::Invalid("PEERING_STALE_GRANT"));
+            return Err(Error::Rpc(RpcFailure::PeeringStaleGrant));
         }
         let scope = TransitScope::for_declaration(
             &entry.trust.declaration,

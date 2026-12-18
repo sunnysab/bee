@@ -227,11 +227,11 @@ impl PeeringTraffic {
                 self.rx_reassembled_packets += 1;
                 packet
             }
-            E2ePayload::Bench(_) => return Err(Error::Invalid("PEERING_BENCH_FORBIDDEN")),
+            E2ePayload::Bench(_) => return Err(Error::Rpc(RpcFailure::PeeringBenchForbidden)),
             E2ePayload::Transit(_)
             | E2ePayload::TransitWithdrawal(_)
             | E2ePayload::TransitQuery(_) => {
-                return Err(Error::Invalid("TRANSIT_WRONG_SESSION"));
+                return Err(Error::Rpc(RpcFailure::TransitWrongSession));
             }
         };
         self.rx_packets += 1;
@@ -332,7 +332,7 @@ impl TicketStore {
             return Err(Error::Invalid("BAD_PEERING_TICKET_STORE"));
         }
         lock.try_lock()
-            .map_err(|_| Error::Invalid("PEERING_TICKET_STORE_LOCKED"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::PeeringTicketStoreLocked))?;
         let saved_revision = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -399,7 +399,7 @@ fn load_ticket(file: File, trust: &mut PeeringTrust) -> Result<u64> {
     let revision = ticket.claims.revision;
     // 较新的本地票据优先，磁盘票据仍须通过固定 authority 的签名校验。
     match trust.observe_ticket(ticket) {
-        Ok(()) | Err(Error::Invalid("PEERING_STALE_REVISION")) => Ok(revision),
+        Ok(()) | Err(Error::Rpc(RpcFailure::PeeringStaleRevision)) => Ok(revision),
         Err(error) => Err(error),
     }
 }
@@ -748,7 +748,7 @@ impl Node {
         self.check_native()?;
         #[cfg(target_os = "linux")]
         if !self.peering.routes.is_empty() {
-            return Err(Error::Invalid("PEERING_ROUTES_ALREADY_CONFIGURED"));
+            return Err(Error::Rpc(RpcFailure::PeeringRoutesAlreadyConfigured));
         }
         if self.peering.own.is_some()
             || !self.transports.require_hop_auth
@@ -774,7 +774,7 @@ impl Node {
         for mut config in configs {
             let context = config.trust.context().bytes();
             if self.peering.dynamic_links.contains_key(&context) {
-                return Err(Error::Invalid("PEERING_CONTEXT_COLLISION"));
+                return Err(Error::Rpc(RpcFailure::PeeringContextCollision));
             }
             if config.trust.local() != local
                 || context == crate::SessionScope::Member(local.0).bytes()
@@ -792,7 +792,7 @@ impl Node {
                         .values()
                         .any(|n| n.endpoints.contains(&address))
                 {
-                    return Err(Error::Invalid("PEERING_ENDPOINT_COLLISION"));
+                    return Err(Error::Rpc(RpcFailure::PeeringEndpointCollision));
                 }
                 self.peering_endpoint(address)?;
                 self.check_peering_transport(&config.trust, address)?;
@@ -964,7 +964,7 @@ impl Node {
                 .peering
                 .dynamic_session(context)
                 .filter(|entry| self.live_dynamic_forwarding(entry, wall, now))
-                .ok_or(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))?;
+                .ok_or(Error::Rpc(RpcFailure::UnknownPeeringContext))?;
             return Ok(entry.forwarding());
         };
         let (ticket, local_deadline) = self.live_local_peering(wall, now)?;
@@ -972,7 +972,7 @@ impl Node {
             .active
             .as_ref()
             .filter(|c| c.live(&peer.config.trust, ticket.claims.revision, wall, now))
-            .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
         let RemoteReady {
             budget,
             fragmentation: remote_fragmentation,
@@ -1069,12 +1069,12 @@ impl Node {
                 .active
                 .as_ref()
                 .filter(|c| c.live(trust, revision, wall, now))
-                .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
+                .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
             let RemoteReady { label, budget, .. } =
                 channel.remote_ready.expect("active peering ready");
             let key = node
                 .peering_key(trust.remote().1, channel.endpoint, &channel.keys.hop)
-                .ok_or(Error::Invalid("PEERING_OUTPUT_DENIED"))?;
+                .ok_or(Error::Rpc(RpcFailure::PeeringOutputUnavailable))?;
             let frames = channel.keys.data.encrypt_packet(
                 packet,
                 label,
@@ -1105,7 +1105,7 @@ impl Node {
             .peering
             .own
             .as_ref()
-            .ok_or(Error::Invalid("PEERING_NOT_CONFIGURED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotConfigured))?;
         let local = self.id();
         if !self.trust.member(&local)?.data {
             return Err(Error::Rpc(RpcFailure::PeeringLocalTicketDenied));
@@ -1139,7 +1139,7 @@ impl Node {
             .peering
             .peers
             .remove(&context)
-            .ok_or(Error::Invalid("UNKNOWN_PEERING_CONTEXT"))?;
+            .ok_or(Error::Rpc(RpcFailure::UnknownPeeringContext))?;
         let previous = peer.active.as_ref().map(|channel| channel.endpoint.address);
         let result = f(self, &mut peer);
         #[cfg(target_os = "linux")]
@@ -1201,13 +1201,16 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let bytes = payload.bytes();
-        if self.transports.tcp_only
-            || endpoint.tcp
-            || bytes.len() > UDP_MAX
-            || (matches!(classify(bytes), FrameKind::Control | FrameKind::Cookie)
-                && !self.output.take(bytes.len(), now))
+        if self.transports.tcp_only || endpoint.tcp {
+            return Err(Error::Rpc(RpcFailure::PeeringOutputUnavailable));
+        }
+        if bytes.len() > UDP_MAX {
+            return Err(Error::Rpc(RpcFailure::PeeringOutputTooLarge));
+        }
+        if matches!(classify(bytes), FrameKind::Control | FrameKind::Cookie)
+            && !self.output.take(bytes.len(), now)
         {
-            return Err(Error::Invalid("PEERING_OUTPUT_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PeeringOutputRateLimited));
         }
         self.check_peering_transport(trust, endpoint.address)?;
         if self.send_udp_frame(
@@ -1388,7 +1391,7 @@ impl Node {
             #[cfg(target_os = "linux")]
             return Some(self.receive_dynamic_cross_link(arrival, local, bytes, wall, now));
             #[cfg(not(target_os = "linux"))]
-            return Some(Err(Error::Invalid("PEERING_INGRESS_FORBIDDEN")));
+            return Some(Err(Error::Rpc(RpcFailure::PeeringIngressForbidden)));
         }
         // READY 和保活与成员、静态会话共用类型码，按签名信封内的上下文分流。
         let control_key = (*kind == FrameKind::Control && bytes.starts_with(b"CTRL"))
@@ -1460,7 +1463,7 @@ impl Node {
                         || (*kind != FrameKind::Control && cookie_context.is_none())
                         || !self.accept_peering_candidate(context, arrival.address)))
             {
-                return Err(Error::Invalid("PEERING_INGRESS_FORBIDDEN"));
+                return Err(Error::Rpc(RpcFailure::PeeringIngressForbidden));
             }
             self.live_local_peering(wall, now)?;
             self.with_peering(context, |node, peer| {
@@ -1479,7 +1482,7 @@ impl Node {
                     FrameKind::Control => node.peering_control(peer, arrival, bytes, (wall, now)),
                     FrameKind::Cookie => node.peering_cookie(peer, arrival, bytes, wall, now),
                     FrameKind::Data => node.peering_data(peer, arrival, bytes, now),
-                    _ => Err(Error::Invalid("PEERING_INGRESS_FORBIDDEN")),
+                    _ => Err(Error::Rpc(RpcFailure::PeeringIngressForbidden)),
                 }
             })
         })())
@@ -1533,7 +1536,7 @@ impl Node {
                 }
                 return Ok(());
             }
-            return Err(Error::Invalid("PEERING_CONTROL_REPLAY"));
+            return Err(Error::Rpc(RpcFailure::PeeringControlReplay));
         }
         if step == 1 {
             let Payload::Signal { cookie, noise, .. } = &payload else {
@@ -1588,7 +1591,7 @@ impl Node {
                 .attempt
                 .as_ref()
                 .filter(|a| a.id == id && a.endpoint == endpoint)
-                .ok_or(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"))?;
+                .ok_or(Error::Rpc(RpcFailure::UnknownPeeringHandshake))?;
             let expected = match &attempt.phase {
                 Phase::Noise(_) => {
                     if attempt.initiator {
@@ -1649,7 +1652,7 @@ impl Node {
             .filter(|ch| {
                 ch.endpoint == endpoint && ch.live(&peer.config.trust, revision, wall, now)
             })
-            .ok_or(Error::Invalid("PEERING_NOT_READY"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
         if parsed.network != &peer.config.trust.context().bytes()
             || parsed.recipient != &self.id()
             || parsed.header.hop_limit != 1
@@ -1781,7 +1784,7 @@ impl Node {
                     >= self.limits.sessions
                     || self.path_runtime.paths.labels.occupied() >= self.limits.labels
                 {
-                    return Err(Error::Invalid("PEERING_SESSION_RESOURCE_LIMITED"));
+                    return Err(Error::Rpc(RpcFailure::PeeringSessionResourceLimited));
                 }
                 let lease = keys
                     .gateway
@@ -1894,7 +1897,7 @@ impl Node {
             && peer.config.endpoints.is_empty()
             && !self.gateway_candidate_available(trust.context().bytes(), attempt.endpoint.address)
         {
-            return Err(Error::Invalid("PEERING_ENDPOINT_COLLISION"));
+            return Err(Error::Rpc(RpcFailure::PeeringEndpointCollision));
         }
         if !attempt.output.is_empty() {
             self.peering_send(
@@ -1967,7 +1970,7 @@ impl Node {
             .attempt
             .as_mut()
             .filter(|a| a.id == retry.handshake && a.endpoint == endpoint)
-            .ok_or(Error::Invalid("UNKNOWN_PEERING_HANDSHAKE"))?;
+            .ok_or(Error::Rpc(RpcFailure::UnknownPeeringHandshake))?;
         let Phase::Noise(phase) = &mut attempt.phase else {
             return Err(Error::Invalid("UNSOLICITED_PEERING_COOKIE"));
         };
@@ -2007,7 +2010,7 @@ impl Node {
             .active
             .as_mut()
             .filter(|c| c.endpoint == endpoint)
-            .ok_or(Error::Invalid("PEERING_INGRESS_NOT_AUTHENTICATED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringIngressNotAuthenticated))?;
         let ch = if let Some(old) = peer.retiring.as_deref_mut()
             && old.endpoint == endpoint
             && bee_wire::hop_fields(bytes)?.1 == old.local_label
@@ -2027,7 +2030,7 @@ impl Node {
             now,
         )?;
         if epoch != ch.keys.data.epoch {
-            return Err(Error::Invalid("PEERING_EPOCH_MISMATCH"));
+            return Err(Error::Rpc(RpcFailure::PeeringEpochMismatch));
         }
         // 和成员路径一样，按 Hop/Label 校验通过的 DATA 帧计数，包含每个分片。
         peer.traffic.rx_frames += 1;
@@ -2061,7 +2064,7 @@ impl Node {
         if self.session_engine.handshakes.len() + self.peering.handshakes()
             >= self.limits.handshakes
         {
-            return Err(Error::Invalid("PEERING_HANDSHAKE_RESOURCE_LIMITED"));
+            return Err(Error::Rpc(RpcFailure::PeeringHandshakeResourceLimited));
         }
         Ok(())
     }
@@ -2243,7 +2246,7 @@ impl Node {
                 if peer.config.endpoints.is_empty()
                     && !node.gateway_candidate_available(context, address)
                 {
-                    return Err(Error::Invalid("PEERING_ENDPOINT_COLLISION"));
+                    return Err(Error::Rpc(RpcFailure::PeeringEndpointCollision));
                 }
                 let endpoint = node.peering_endpoint(address)?;
                 let trust = &peer.config.trust;
@@ -2905,7 +2908,7 @@ mod tests {
         }
         assert!(matches!(
             b.peering_forwarding_session(context, WALL, initial),
-            Err(Error::Invalid("PEERING_NOT_READY"))
+            Err(Error::Rpc(RpcFailure::PeeringNotReady))
         ));
         b.peering_tick(WALL, initial);
         assert!(b.peering.peers[&key].active.is_none());
@@ -3291,7 +3294,7 @@ mod tests {
         assert!(fresh.decode_control(&bytes, None, WALL).is_ok());
         assert!(matches!(
             trust.decode_control(&bytes, None, WALL),
-            Err(Error::Invalid("PEERING_STALE_REVISION"))
+            Err(Error::Rpc(RpcFailure::PeeringStaleRevision))
         ));
         let conflict = Ticket::sign(
             TicketClaims {
@@ -3303,7 +3306,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             restarted.observe_peering_ticket(context, conflict, WALL, 0),
-            Err(Error::Invalid("PEERING_REVISION_CONFLICT"))
+            Err(Error::Rpc(RpcFailure::PeeringRevisionConflict))
         ));
     }
 

@@ -101,7 +101,7 @@ impl Occupancy {
         next.wall = wall;
         next.issuances.retain(|_, item| item.expires > wall);
         if next.issuances.len() >= MAX_ISSUANCES {
-            return Err(Error::Invalid("PEERING_OCCUPANCY_CAPACITY"));
+            return Err(Error::Rpc(RpcFailure::PeeringOccupancyCapacity));
         }
         next.issuances.insert(
             issuance_id,

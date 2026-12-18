@@ -280,7 +280,7 @@ impl Node {
                     E2ePayload::Transit(_)
                     | E2ePayload::TransitWithdrawal(_)
                     | E2ePayload::TransitQuery(_) => {
-                        return Err(Error::Invalid("TRANSIT_WRONG_SESSION"));
+                        return Err(Error::Rpc(RpcFailure::TransitWrongSession));
                     }
                     E2ePayload::Bench(message) => {
                         if !matches!(mode, IngressMode::HopAuth { .. }) {
@@ -486,7 +486,7 @@ impl Node {
                 ip.source(),
                 now,
             ) {
-                return Err(Error::Invalid("PEERING_MEMBER_EGRESS_DENIED"));
+                return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
             }
         } else {
             self.check_management_packet(route.peer, true, packet, Some(now))?;

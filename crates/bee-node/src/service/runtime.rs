@@ -600,7 +600,7 @@ pub(crate) fn refresh_grant_file(
         return Ok(());
     }
     if grant.sequence <= current.sequence || grant.expires <= current.expires {
-        return Err(Error::Invalid("PEERING_STALE_GRANT"));
+        return Err(Error::Rpc(RpcFailure::PeeringStaleGrant));
     }
     let expected = MemberGrant {
         sequence: grant.sequence,
@@ -610,7 +610,7 @@ pub(crate) fn refresh_grant_file(
         ..current.clone()
     };
     if grant != expected {
-        return Err(Error::Invalid("PEERING_GRANT_UNTRUSTED"));
+        return Err(Error::Rpc(RpcFailure::PeeringGrantUntrusted));
     }
     grant.verify_signature_at(wall)?;
     node.replace_local_peering_grant(context, grant)
@@ -633,7 +633,7 @@ fn publish_rotation_grant(
         || old.issuer != grant.issuer
         || old.audience != grant.audience
     {
-        return Err(Error::Invalid("PEERING_STALE_GRANT"));
+        return Err(Error::Rpc(RpcFailure::PeeringStaleGrant));
     }
     super::reload::replace_file(path, &bytes, &grant.encode()?)?
         .directory_sync
@@ -1823,7 +1823,6 @@ mod tests {
                 .iter()
                 .any(|n| n["live_validated_tuples"].as_u64().unwrap() > 0)
         );
-
     }
     #[test]
     fn exposure_rejects_lab_public_and_mismatched_native_context_before_io() {

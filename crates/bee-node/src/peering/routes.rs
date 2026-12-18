@@ -1,7 +1,7 @@
 use super::{DynamicLink, PeeringRoute};
 use crate::Node;
 use bee_core::{
-    Error, NodeId, PeerContextId, Result,
+    Error, NodeId, PeerContextId, Result, RpcFailure,
     peering::{MemberGrant, transit::TransitExpectation},
     routing::CidrPrefix,
 };
@@ -245,8 +245,8 @@ impl Node {
             .dynamic_links
             .get(&context.bytes())
             .filter(|link| link.id.remote_node == grant.node_id())
-            .ok_or(Error::Invalid("TRANSIT_DENIED"))?;
-        let mut last = Error::Invalid("TRANSIT_DENIED");
+            .ok_or(Error::Rpc(RpcFailure::PeeringTransitDenied))?;
+        let mut last = Error::Rpc(RpcFailure::PeeringTransitDenied);
         for (index, transit) in link.transit_grants.iter().enumerate() {
             if forwarding && link.transit_withdrawals.contains_key(&index) {
                 continue;
@@ -305,7 +305,9 @@ impl Node {
             return Ok(());
         }
         if !self.peering.routes.is_empty() {
-            return Err(Error::Invalid("PEERING_ROUTES_ALREADY_CONFIGURED"));
+            return Err(Error::Rpc(
+                bee_core::RpcFailure::PeeringRoutesAlreadyConfigured,
+            ));
         }
         self.validate_peering_routes(&routes, &[])?;
         self.peering.routes = routes;
@@ -427,7 +429,9 @@ impl Node {
             .iter()
             .any(|(prefix, _, _, _)| endpoints.iter().any(|ip| prefix.contains(*ip)))
         {
-            return Err(Error::Invalid("PEERING_UNDERLAY_PREFIX_CONFLICT"));
+            return Err(Error::Rpc(
+                bee_core::RpcFailure::PeeringUnderlayPrefixConflict,
+            ));
         }
         Ok(())
     }
@@ -465,7 +469,7 @@ impl Node {
         }) {
             Ok(())
         } else {
-            Err(Error::Invalid("PEERING_IMPORT_NOT_GRANTED"))
+            Err(Error::Rpc(RpcFailure::PeeringImportNotGranted))
         }
     }
 
@@ -483,7 +487,7 @@ impl Node {
         }) {
             Ok(())
         } else {
-            Err(Error::Invalid("PEERING_EXPORT_NOT_GRANTED"))
+            Err(Error::Rpc(RpcFailure::PeeringExportNotGranted))
         }
     }
 
@@ -586,7 +590,7 @@ impl Node {
                         && entry.valid_until > wall
                 })
             {
-                return Err(Error::Invalid("PEERING_EXPORT_NOT_LOCAL"));
+                return Err(Error::Rpc(bee_core::RpcFailure::PeeringExportNotLocal));
             }
         }
         if let Some(entry) = self.peering.dynamic_session(route.context) {
@@ -651,12 +655,12 @@ impl Node {
         let route = self
             .peering_import(remote)
             .filter(|route| route.local_gateway == self.id())
-            .ok_or(Error::Invalid("PEERING_ROUTE_DENIED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringRouteDenied))?;
         if let Some(entry) = self.peering.dynamic_session(route.context) {
             let grant = &entry.session.grant;
             if !granted(remote, grant) {
                 self.transit_authorizes(route.context, grant, remote, local, wall)
-                    .map_err(|_| Error::Invalid("PEERING_IMPORT_NOT_GRANTED"))?;
+                    .map_err(|_| Error::Rpc(RpcFailure::PeeringImportNotGranted))?;
             }
         }
         Ok(route)
@@ -800,7 +804,9 @@ mod tests {
         ));
         assert!(matches!(
             node.configure_peering_routes(vec![route(4)]),
-            Err(Error::Invalid("PEERING_ROUTES_ALREADY_CONFIGURED"))
+            Err(Error::Rpc(
+                bee_core::RpcFailure::PeeringRoutesAlreadyConfigured
+            ))
         ));
         assert!(node.configure_peering_routes(vec![]).is_ok());
         assert_eq!(node.peering_routes().len(), 2);

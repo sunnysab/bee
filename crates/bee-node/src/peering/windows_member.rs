@@ -70,7 +70,9 @@ impl Node {
                             return Err(Error::Invalid("PEERING_PREFIX_INVALID_OR_OVERLAPPING"));
                         }
                         if underlay.iter().any(|&ip| p.contains(ip)) {
-                            return Err(Error::Invalid("PEERING_UNDERLAY_PREFIX_CONFLICT"));
+                            return Err(Error::Rpc(
+                                bee_core::RpcFailure::PeeringUnderlayPrefixConflict,
+                            ));
                         }
                         prefixes.push((p, context, import));
                         Ok(p)

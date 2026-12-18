@@ -165,7 +165,7 @@ impl GrantIssuer {
     pub fn next_sequence(&self) -> Result<u64> {
         self.sequence
             .checked_add(1)
-            .ok_or(Error::Invalid("PEERING_SEQUENCE_EXHAUSTED"))
+            .ok_or(Error::Rpc(RpcFailure::PeeringSequenceExhausted))
     }
 
     /// 治理和 IPAM 共用该只读视图；即使签发存储停写，已有占用仍有效。
@@ -243,7 +243,7 @@ impl GrantIssuer {
                     false,
                 ))
         {
-            return Err(Error::Invalid("PEERING_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
         for target in [
             WithdrawalTarget::Pair,
@@ -251,11 +251,11 @@ impl GrantIssuer {
             WithdrawalTarget::Issuer(signer.public()),
         ] {
             if self.is_revoked(RevocationTarget { pair, target }, grant.generation)? {
-                return Err(Error::Invalid("PEERING_REVOKED"));
+                return Err(Error::Rpc(RpcFailure::PeeringRevoked));
             }
         }
         if grant.sequence <= self.sequence {
-            return Err(Error::Invalid("PEERING_STALE_GRANT"));
+            return Err(Error::Rpc(RpcFailure::PeeringStaleGrant));
         }
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"bee-peering-issuance-v1\0");
@@ -311,10 +311,10 @@ impl GrantIssuer {
         )?;
         if let Some(&(generation, sequence)) = self.revocations.get(&k) {
             if (withdrawal.generation, withdrawal.sequence) <= (generation, sequence) {
-                return Err(Error::Invalid("PEERING_STALE_WITHDRAWAL"));
+                return Err(Error::Rpc(RpcFailure::PeeringStaleWithdrawal));
             }
         } else if self.revocations.len() >= self.limits.max_revocations {
-            return Err(Error::Invalid("PEERING_REVOCATION_CAPACITY"));
+            return Err(Error::Rpc(RpcFailure::PeeringRevocationCapacity));
         }
         self.revocations
             .insert(k, (withdrawal.generation, withdrawal.sequence));

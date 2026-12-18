@@ -204,7 +204,7 @@ fn direct_member_renews_over_authenticated_udp_and_replays_are_idempotent() {
     );
     assert!(matches!(
         node.install_local_grant(context, old, WALL + 10, 10_000),
-        Err(Error::Invalid("PEERING_STALE_GRANT"))
+        Err(Error::Rpc(RpcFailure::PeeringStaleGrant))
     ));
     let other = PeerContextId::derive((LOCAL, node.id()), ([9; 6], authority)).unwrap();
     assert!(
@@ -520,7 +520,7 @@ fn transit_requires_separate_approval_and_honors_revocation() {
     assert!(Packet::decode(&renewal[..renewal.len() - 1]).is_err());
     assert!(matches!(
         node.receive_management(node.id(), &renewal, WALL + 8, 8000),
-        Err(Error::Invalid("TRANSIT_RENEWAL_DENIED"))
+        Err(Error::Rpc(RpcFailure::TransitRenewalDenied))
     ));
     let link = lab.nodes[1]
         .peering

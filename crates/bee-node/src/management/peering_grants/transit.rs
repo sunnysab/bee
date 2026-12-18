@@ -97,7 +97,7 @@ impl Plane {
         now: u64,
     ) -> Result<TransitGrant> {
         if prior.node_id() != peer || prior.expires > wall.saturating_add(60) {
-            return Err(Error::Invalid("TRANSIT_RENEWAL_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitRenewalDenied));
         }
         let service = self
             .grants
@@ -309,7 +309,7 @@ impl Node {
             || grant.not_before < current.not_before
             || !grant.same_authorization(current)
         {
-            return Err(Error::Invalid("PEERING_STALE_GRANT"));
+            return Err(Error::Rpc(RpcFailure::PeeringStaleGrant));
         }
         let grant = grant.verify()?;
         grant.authorize(
