@@ -818,7 +818,10 @@ impl Node {
                 .check_management_packet(self.id(), peer, outgoing, packet, now);
         // 跨网只放宽远端地址归属，成员授权和报文 ACL 仍由收发路径逐包检查。
         #[cfg(any(target_os = "linux", windows))]
-        if matches!(checked, Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))) {
+        if matches!(
+            checked,
+            Err(Error::Rpc(RpcFailure::ManagementAddressDenied))
+        ) {
             match self.peering_member_authorizes_packet(peer, outgoing, packet, now) {
                 Some(true) => return Ok(()),
                 #[cfg(target_os = "linux")]

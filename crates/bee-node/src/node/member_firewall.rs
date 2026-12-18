@@ -74,7 +74,7 @@ impl Node {
             .check_management_packet(self.id(), peer, outgoing, bytes, now)
         {
             Ok(()) => Ok(true),
-            Err(bee_core::Error::Invalid("MANAGEMENT_ADDRESS_DENIED")) => {
+            Err(bee_core::Error::Rpc(bee_core::RpcFailure::ManagementAddressDenied)) => {
                 self.check_management_packet(peer, outgoing, bytes, now)?;
                 Ok(false)
             }

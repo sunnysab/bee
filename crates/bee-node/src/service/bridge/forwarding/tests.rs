@@ -361,7 +361,10 @@ fn peering_rejects_unauthorized_shapes_and_sends_time_exceeded() {
     forged[15] = 8;
     let forged = lab.send(0, &forged, now + 50);
     assert!(
-        matches!(forged, Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))),
+        matches!(
+            forged,
+            Err(Error::Rpc(bee_core::RpcFailure::ManagementAddressDenied))
+        ),
         "{forged:?}"
     );
 }

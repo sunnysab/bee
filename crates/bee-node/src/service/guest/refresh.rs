@@ -54,7 +54,9 @@ pub(in crate::service::guest) fn answer(
     // A refresh is only offered by a managed receiver with its own confirmed cap pair.
     let bundle = node.guest_bundle_read(current, usize::from(query.index), wall, now, true)?;
     if bundle.guest_addresses.is_none() {
-        return Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"));
+        return Err(Error::Rpc(
+            bee_core::RpcFailure::ManagementGuestAddressPending,
+        ));
     }
     let expires = wall
         .saturating_add(refresh::LIFETIME)

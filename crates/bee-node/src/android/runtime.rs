@@ -281,7 +281,7 @@ impl MemberPaths {
         }
         let peer = view::packet_destination(&node.access_gate, node.id(), packet, now)?;
         if expected.is_some_and(|original| original != peer) {
-            return Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"));
+            return Err(Error::Rpc(RpcFailure::ManagementAddressDenied));
         }
         node.route_next(peer)?;
         if !self.targets.contains_key(&peer) && self.targets.len() >= 32 {
@@ -413,9 +413,9 @@ fn observing_destination(node: &Node, packet: &[u8], now: u64) -> Result<NodeId>
             })
             .map(|entry| entry.node)
     };
-    let peer = owner(ip.destination()).ok_or(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))?;
+    let peer = owner(ip.destination()).ok_or(Error::Rpc(RpcFailure::ManagementAddressDenied))?;
     if peer == node.id() || owner(ip.source()) != Some(node.id()) {
-        return Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"));
+        return Err(Error::Rpc(RpcFailure::ManagementAddressDenied));
     }
     node.access_gate
         .check_management_access(node.id(), peer, true, Some(now))?;
@@ -790,7 +790,7 @@ mod tests {
         forged[15] = 3;
         assert!(matches!(
             paths[0].send(&mut nodes[0], &forged, start + 10_000, None),
-            Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
+            Err(Error::Rpc(RpcFailure::ManagementAddressDenied))
         ));
     }
 

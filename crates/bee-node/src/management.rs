@@ -1623,7 +1623,7 @@ impl Node {
         }
         plane.guest_requests.insert(lease.proof());
         if plane.busy {
-            return Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"));
+            return Err(Error::Rpc(RpcFailure::ManagementGuestAddressPending));
         }
         plane
             .addresses
@@ -1665,7 +1665,7 @@ impl Node {
         }
         match self.guest_address_pair(grant, index, wall, now) {
             Ok(Some(_)) => Ok(true),
-            Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING")) => Ok(false),
+            Err(Error::Rpc(RpcFailure::ManagementGuestAddressPending)) => Ok(false),
             Err(error) => Err(error),
             Ok(None) => Err(Error::Governance(GovernanceError::NotEnabled)),
         }
@@ -1698,7 +1698,7 @@ impl Node {
             .guest_addresses(proof, lease.node(), principal, &plane.state, wall)
         {
             Ok(addresses) => Ok(Some(addresses)),
-            Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING")) => Ok(None),
+            Err(Error::Rpc(RpcFailure::ManagementGuestAddressPending)) => Ok(None),
             Err(error) => Err(error),
         }
     }

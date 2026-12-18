@@ -1403,7 +1403,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
     // One family alone is no dual-stack pair yet.
     assert!(matches!(
         state.guest_addresses(cap(0), guest().id(), allocator(), &lab.gov, NOW),
-        Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"))
+        Err(Error::Rpc(crate::RpcFailure::ManagementGuestAddressPending))
     ));
 
     let mut longer = claimed;
@@ -1517,7 +1517,7 @@ fn one_guest_keeps_an_independent_dual_stack_pair_per_cap() {
     ] {
         assert!(matches!(
             state.guest_addresses(proof, node, signer, &lab.gov, NOW),
-            Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"))
+            Err(Error::Rpc(crate::RpcFailure::ManagementGuestAddressPending))
         ));
     }
 }
@@ -1560,7 +1560,7 @@ fn withdrawing_one_cap_lease_keeps_the_other_cap() {
     );
     assert!(matches!(
         state.guest_addresses(cap(1), guest().id(), allocator(), &lab.gov, NOW),
-        Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"))
+        Err(Error::Rpc(crate::RpcFailure::ManagementGuestAddressPending))
     ));
     let withdrawn: Vec<Phase> = state
         .entries()
@@ -1724,7 +1724,7 @@ fn image_rejects_unknown_format_and_restores_proof_scoped_floors() {
     );
     assert!(matches!(
         restored.guest_addresses(cap(0), guest().id(), allocator(), &lab.gov, NOW),
-        Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"))
+        Err(Error::Rpc(crate::RpcFailure::ManagementGuestAddressPending))
     ));
 
     restored.set_guest_leases(leases()).unwrap();

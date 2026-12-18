@@ -751,7 +751,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             let sent = lab.nodes[1].stats.sent_data;
             assert!(matches!(
                 lab.nodes[1].send_packet(path, &wrong, 8, Some(false), now),
-                Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
+                Err(Error::Rpc(RpcFailure::ManagementAddressDenied))
             ));
             assert_eq!(lab.nodes[1].stats.sent_data, sent);
         }
@@ -876,7 +876,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     let sent = lab.nodes[1].stats.sent_data;
     assert!(matches!(
         lab.nodes[1].send_packet(path, &old_packet, 8, Some(false), now),
-        Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
+        Err(Error::Rpc(RpcFailure::ManagementAddressDenied))
     ));
     assert_eq!(lab.nodes[1].stats.sent_data, sent);
     bytes[19] = 3;
@@ -1131,7 +1131,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
     for index in 0..2 {
         assert!(matches!(
             lab.nodes[0].guest_bundle(grant, index, wall, now),
-            Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING"))
+            Err(Error::Rpc(RpcFailure::ManagementGuestAddressPending))
         ));
     }
     let now = pump_until(&mut lab, started, &[0], |lab, _| {

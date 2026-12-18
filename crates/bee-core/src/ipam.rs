@@ -1033,7 +1033,7 @@ impl State {
         }
         match (v4.as_slice(), v6.as_slice()) {
             ([v4], [v6]) => Ok((*v4, *v6)),
-            _ => Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING")),
+            _ => Err(Error::Rpc(RpcFailure::ManagementGuestAddressPending)),
         }
     }
 

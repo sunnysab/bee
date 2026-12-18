@@ -84,7 +84,7 @@ pub(super) fn destination(view: &ManagementView, address: IpAddr, now: u64) -> R
     }
     view.addresses
         .owner_at(address, &view.state, view.wall_at(Some(now)))
-        .ok_or(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
+        .ok_or(Error::Rpc(bee_core::RpcFailure::ManagementAddressDenied))
 }
 
 /// 解析并校验 TUN 出站包，确保目标、源地址及成员 ACL 使用同一份治理视图。
@@ -111,7 +111,7 @@ pub(super) fn packet_destination(
         .ok_or(Error::Governance(GovernanceError::ViewUnavailable))?;
     let peer = destination(view, address, now)?;
     if peer == local {
-        return Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"));
+        return Err(Error::Rpc(bee_core::RpcFailure::ManagementAddressDenied));
     }
     gate.check_management_access(local, peer, true, Some(now))?;
     gate.check_management_packet(local, peer, true, packet, Some(now))?;
@@ -283,11 +283,11 @@ mod tests {
         packet[15] = 3;
         assert!(matches!(
             packet_destination(&gate, a, &packet, ipam::OBSERVE_MS),
-            Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
+            Err(Error::Rpc(bee_core::RpcFailure::ManagementAddressDenied))
         ));
         assert!(matches!(
             gate.check_management_packet(b, a, false, &packet, Some(ipam::OBSERVE_MS)),
-            Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))
+            Err(Error::Rpc(bee_core::RpcFailure::ManagementAddressDenied))
         ));
         assert!(
             gate.check_management_access(b, a, false, Some(ipam::OBSERVE_MS))

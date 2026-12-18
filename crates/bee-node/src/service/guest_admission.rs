@@ -37,7 +37,7 @@ fn scope(
             .iter()
             .any(|candidate| candidate.target == own && candidate.port == cap.port)
     {
-        return Err(Error::Invalid("GUEST_SERVICE_NOT_PUBLISHED"));
+        return Err(Error::Rpc(RpcFailure::GuestServiceNotPublished));
     }
     let receive = Key {
         resource_kind: cap.resource_kind,
@@ -55,7 +55,7 @@ fn scope(
         policy.authorize(receive, members, wall, now),
         Decision::Absent | Decision::Allow(_)
     ) {
-        return Err(Error::Invalid("GUEST_RECEIVE_DENIED"));
+        return Err(Error::Rpc(RpcFailure::GuestReceiveDenied));
     }
     Ok(())
 }

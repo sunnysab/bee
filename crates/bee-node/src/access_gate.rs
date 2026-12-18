@@ -318,7 +318,7 @@ impl AccessGate {
         let source_owner = view.addresses.owner_at(source, &view.state, wall);
         let destination_owner = view.addresses.owner_at(destination, &view.state, wall);
         if source_owner != Some(from) || destination_owner != Some(to) {
-            return Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"));
+            return Err(Error::Rpc(RpcFailure::ManagementAddressDenied));
         }
         Ok(())
     }

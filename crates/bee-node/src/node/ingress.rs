@@ -694,7 +694,7 @@ impl Node {
                                     && entry.phase == bee_core::ipam::Phase::Tentative
                             })
                         {
-                            return Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"));
+                            return Err(Error::Rpc(RpcFailure::ManagementAddressDenied));
                         }
                     }
                 }

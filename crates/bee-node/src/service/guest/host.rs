@@ -850,7 +850,7 @@ impl Host {
         match self.activate(client, node, wall, now) {
             Ok(()) => {}
             Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
-            | Err(Error::Invalid("MANAGEMENT_GUEST_ADDRESS_PENDING")) => {
+            | Err(Error::Rpc(RpcFailure::ManagementGuestAddressPending)) => {
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -1169,7 +1169,7 @@ mod tests {
             "a busy result must not retire a client"
         );
         host.poll_clients(node, 1002, 2000, |_, _, _, _, _| {
-            Err(Error::Invalid("GUEST_RECEIVE_DENIED"))
+            Err(Error::Rpc(RpcFailure::GuestReceiveDenied))
         })
         .unwrap();
         assert!(
