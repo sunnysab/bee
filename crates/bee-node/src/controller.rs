@@ -2163,7 +2163,20 @@ impl Node {
         else {
             return None;
         };
-        let local = self.path_egress_budget(&path.hops, route.next, now).ok()?;
+        let local = if path.hops.len() == 2 {
+            let endpoint = path.transport(self, now).ok()?.endpoint();
+            // 等待复核时可按原预算发送，但扩大直连帧长必须有当前出口的新确认。
+            if !endpoint.tcp {
+                let key = self.udp_pmtu_key(route.next, endpoint, now)?;
+                let state = self.transports.pmtud.get(&(route.next, endpoint))?;
+                if state.key != key || now >= state.confirm_at {
+                    return None;
+                }
+            }
+            self.outbound_budget(route.next, endpoint, now).ok()?
+        } else {
+            self.path_egress_budget(&path.hops, route.next, now).ok()?
+        };
         let wanted = usize::from(remote).min(local);
         (wanted > usize::from(route.frame_budget)).then_some(wanted as u16)
     }
