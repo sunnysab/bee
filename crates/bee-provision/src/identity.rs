@@ -1,6 +1,6 @@
 //! 管理设备身份文件，只向调用方返回公开信息。
 use bee_core::{
-    Error, NetworkId, NodeId, Result,
+    Error, NetworkId, NodeId, Result, RpcFailure,
     identity::{Identity, network_id},
 };
 use std::path::Path;
@@ -25,7 +25,7 @@ impl From<Identity> for PublicIdentity {
 
 fn check_path(path: &Path) -> Result<()> {
     if !path.is_absolute() {
-        return Err(Error::Invalid("UNSAFE_IDENTITY_FILE"));
+        return Err(Error::Rpc(RpcFailure::UnsafeIdentityFile));
     }
     Ok(())
 }
@@ -38,7 +38,7 @@ pub fn create(path: &Path) -> Result<PublicIdentity> {
         use bee_local_config::ProtectedDir;
         let parent = path
             .parent()
-            .ok_or(Error::Invalid("UNSAFE_IDENTITY_FILE"))?;
+            .ok_or(Error::Rpc(RpcFailure::UnsafeIdentityFile))?;
         match ProtectedDir::open(parent) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 ProtectedDir::create(parent)?

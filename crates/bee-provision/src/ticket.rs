@@ -4,7 +4,7 @@ use crate::{
     storage::{publish_new, read_protected},
 };
 use bee_core::{
-    Error, Result,
+    Error, Result, RpcFailure,
     membership::{Ticket, TicketClaims},
 };
 use serde::Deserialize;
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 const MAX_CONFIG: usize = 64 * 1024;
 
 fn bad() -> Error {
-    Error::Invalid("BAD_PROVISION_CONFIG")
+    Error::Rpc(RpcFailure::BadProvisionConfig)
 }
 
 fn decode<const N: usize>(value: &str) -> Result<[u8; N]> {

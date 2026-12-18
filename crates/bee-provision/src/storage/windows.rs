@@ -1,6 +1,6 @@
 //! Windows 用已核验的私有目录句柄读取和发布离线材料。
 use bee_core::encoding::hex;
-use bee_core::{Error, Result};
+use bee_core::{Error, Result, RpcFailure};
 use bee_local_config::ProtectedDir;
 use std::{
     ffi::OsStr,
@@ -9,11 +9,11 @@ use std::{
 };
 
 fn bad() -> Error {
-    Error::Invalid("BAD_PROVISION_CONFIG")
+    Error::Rpc(RpcFailure::BadProvisionConfig)
 }
 
 fn unsafe_file() -> Error {
-    Error::Invalid("UNSAFE_PROVISION_CONFIG_FILE")
+    Error::Rpc(RpcFailure::UnsafeProvisionConfigFile)
 }
 
 fn protected_error(error: std::io::Error) -> Error {

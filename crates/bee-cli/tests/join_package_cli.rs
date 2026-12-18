@@ -405,7 +405,9 @@ fn signed_default_route_pool_is_rejected() {
     };
     assert!(matches!(
         bee_provision::join_android_package(&fixture.package, &fixture.device, &options),
-        Err(bee_core::Error::Invalid("ANDROID_POOL_PREFIX_TOO_WIDE"))
+        Err(bee_core::Error::Rpc(
+            bee_core::RpcFailure::AndroidPoolPrefixTooWide
+        ))
     ));
     assert!(!fixture.device.join("node.toml").exists());
 }

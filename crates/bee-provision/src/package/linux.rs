@@ -3,7 +3,7 @@ use super::{JoinOptions, Materials, MemberInstallation, VerifiedPackage, text};
 use crate::device::{
     bind_addresses, checked_config_output, publish_cleanup_error, remove_and_sync, write_new,
 };
-use bee_core::{Error, Result, encoding::hex, identity::Identity};
+use bee_core::{Error, Result, RpcFailure, encoding::hex, identity::Identity};
 use bee_local_config::management_store as management;
 use std::{
     ffi::CString,
@@ -19,7 +19,8 @@ pub(super) fn listeners(binds: &[&str]) -> Result<Vec<String>> {
     if binds.is_empty() {
         return Ok(Vec::new());
     }
-    bind_addresses(binds.iter().copied(), false).map_err(|_| Error::Invalid("JOIN_BIND_ADDRESS"))
+    bind_addresses(binds.iter().copied(), false)
+        .map_err(|_| Error::Rpc(RpcFailure::JoinBindAddress))
 }
 
 pub(super) fn control_socket(
@@ -45,10 +46,10 @@ pub(super) fn control_socket(
     }
     let path = directory.join("member.sock");
     if options.config_output == Some(path.as_path()) || fs::symlink_metadata(&path).is_ok() {
-        return Err(Error::Invalid("JOIN_CONTROL_SOCKET"));
+        return Err(Error::Rpc(RpcFailure::JoinControlSocket));
     }
     std::os::unix::net::SocketAddr::from_pathname(&path)
-        .map_err(|_| Error::Invalid("JOIN_CONTROL_SOCKET"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::JoinControlSocket))?;
     Ok(text(&path)?.to_owned())
 }
 
@@ -82,7 +83,7 @@ pub(super) fn publish(
         || fs::symlink_metadata(config_path).is_ok()
         || fs::symlink_metadata(&state_path).is_ok()
     {
-        return Err(Error::Invalid("JOIN_CONFIG_EXISTS"));
+        return Err(Error::Rpc(RpcFailure::JoinConfigExists));
     }
     let ticket = cert.encode()?;
     let stage = directory.join(format!(".bee-join-{}", hex(&bee_core::random::<16>()?)));
@@ -101,9 +102,9 @@ pub(super) fn publish(
         }
         File::open(&stage)?.sync_all()?;
         let from = CString::new(stage.as_os_str().as_bytes())
-            .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
         let to = CString::new(state_path.as_os_str().as_bytes())
-            .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
         bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
         if let Err(error) = write_new(ticket_path, &ticket) {
             return Err(publish_cleanup_error(

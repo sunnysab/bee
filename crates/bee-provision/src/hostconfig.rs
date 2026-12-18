@@ -1,6 +1,6 @@
 //! 生成宿主成员进程读取的 root 所有 TUN 策略。
 use crate::device::{publish_cleanup_error, remove_and_sync};
-use bee_core::{Error, Result};
+use bee_core::{Error, Result, RpcFailure};
 use bee_platform::host::policy::{
     self as policy, Coexist, DEFAULT_PREFIXES, DEFAULT_TUN_NAME, MAX_COEXIST,
 };
@@ -14,11 +14,11 @@ use std::{
 /// 重复选项的上限，与宿主策略的 `MAX_PREFIXES` 一致。
 const MAX_PREFIXES: usize = 16;
 fn bad() -> Error {
-    Error::Invalid("BAD_PROVISION_CONFIG")
+    Error::Rpc(RpcFailure::BadProvisionConfig)
 }
 
 fn bad_arguments() -> Error {
-    Error::Invalid("BAD_PROVISION_ARGUMENTS")
+    Error::Rpc(RpcFailure::BadProvisionArguments)
 }
 
 fn absolute(path: &Path) -> Result<()> {
@@ -76,7 +76,7 @@ fn render(tun_name: &str, prefixes: &[String], coexist: &[Coexist]) -> Result<Ve
 /// 结果未知，避免误报为明确未留下文件；打开时报“已存在”那一路没有创建过文件，不进入清理。
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     policy::Config::verify_output_parent(path)
-        .map_err(|_| Error::Invalid("UNSAFE_PROVISION_CONFIG_FILE"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::UnsafeProvisionConfigFile))?;
     let parent = path.parent().ok_or_else(bad)?;
     let mut file = OpenOptions::new()
         .write(true)
@@ -85,7 +85,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|error| match error.kind() {
-            std::io::ErrorKind::AlreadyExists => Error::Invalid("HOST_CONFIG_EXISTS"),
+            std::io::ErrorKind::AlreadyExists => Error::Rpc(RpcFailure::HostConfigExists),
             _ => Error::from(error),
         })?;
     let written = (|| {
@@ -167,7 +167,7 @@ pub fn create(options: Options) -> Result<Value> {
     } = options;
     // SAFETY: geteuid 只读取本进程的有效用户 ID。
     if unsafe { libc::geteuid() } != 0 {
-        return Err(Error::Invalid("HOST_CONFIG_REQUIRES_ROOT"));
+        return Err(Error::Rpc(RpcFailure::HostConfigRequiresRoot));
     }
     let bytes = render(&tun_name, &prefixes, &coexist)?;
     // 先跑既有的宿主策略校验：失败时原样返回它的稳定错误码，也不会留下文件。
@@ -198,8 +198,7 @@ mod tests {
     fn code(result: Result<()>) -> &'static str {
         match result {
             Ok(()) => "OK",
-            Err(Error::Invalid(code)) => code,
-            Err(_) => "OTHER",
+            Err(error) => error.code(),
         }
     }
 

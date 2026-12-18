@@ -1,6 +1,6 @@
 //! Unix 上用 0600 权限、目录 fd 和 renameat2 保护离线材料。
 use bee_core::encoding::hex;
-use bee_core::{Error, Result, UncertainOperation};
+use bee_core::{Error, Result, RpcFailure, UncertainOperation};
 use std::{
     ffi::CString,
     fs::{File, OpenOptions},
@@ -13,7 +13,7 @@ use std::{
 };
 
 fn bad() -> Error {
-    Error::Invalid("BAD_PROVISION_CONFIG")
+    Error::Rpc(RpcFailure::BadProvisionConfig)
 }
 
 pub fn read_protected(path: &Path, limit: usize) -> Result<Vec<u8>> {
@@ -28,7 +28,7 @@ pub fn read_protected(path: &Path, limit: usize) -> Result<Vec<u8>> {
         || metadata.permissions().mode() & 0o777 != 0o600
         || metadata.len() > limit as u64
     {
-        return Err(Error::Invalid("UNSAFE_PROVISION_CONFIG_FILE"));
+        return Err(Error::Rpc(RpcFailure::UnsafeProvisionConfigFile));
     }
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)

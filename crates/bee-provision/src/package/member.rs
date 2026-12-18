@@ -15,7 +15,8 @@ const MAX_BOOTSTRAPS: usize = 4;
 const MAX_ENDPOINTS: usize = 4;
 
 fn text(path: &Path) -> Result<&str> {
-    path.to_str().ok_or(Error::Invalid("BAD_ONBOARDING_PATH"))
+    path.to_str()
+        .ok_or(Error::Rpc(RpcFailure::BadOnboardingPath))
 }
 
 /// 已安装的成员配置和票据。入网操作不会启动节点。
@@ -82,25 +83,25 @@ impl<'a> JoinOptions<'a> {
         let mut seen = std::collections::BTreeSet::new();
         for &(ticket, endpoint) in self.bootstraps {
             if !ticket.is_absolute() || ticket.to_str().is_none() {
-                return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
+                return Err(Error::Rpc(RpcFailure::BadOnboardingPath));
             }
             if !bee_core::transport::is_unicast_target(endpoint) || !seen.insert(endpoint) {
-                return Err(Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"));
+                return Err(Error::Rpc(RpcFailure::JoinBootstrapAddress));
             }
             if binds.contains(&endpoint.to_string()) {
-                return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
+                return Err(Error::Rpc(RpcFailure::SelfEndpointHint));
             }
             let endpoints = match groups.iter_mut().find(|(path, _)| *path == ticket) {
                 Some((_, endpoints)) => endpoints,
                 None => {
                     if groups.len() == MAX_BOOTSTRAPS {
-                        return Err(Error::Invalid("JOIN_BOOTSTRAP_LIMIT"));
+                        return Err(Error::Rpc(RpcFailure::JoinBootstrapLimit));
                     }
                     &mut groups.push_mut((ticket, toml_edit::Array::new())).1
                 }
             };
             if endpoints.len() == MAX_ENDPOINTS {
-                return Err(Error::Invalid("JOIN_BOOTSTRAP_LIMIT"));
+                return Err(Error::Rpc(RpcFailure::JoinBootstrapLimit));
             }
             endpoints.push(endpoint.to_string());
         }
@@ -113,7 +114,7 @@ impl<'a> JoinOptions<'a> {
             ticket.verify(verified.network_id, &[verified.root], now)?;
             let subject = ticket.claims.subject;
             if subject == verified.public {
-                return Err(Error::Invalid("SELF_BOOTSTRAP_TICKET"));
+                return Err(Error::Rpc(RpcFailure::SelfBootstrapTicket));
             }
             if ticket.claims.revoked {
                 return Err(RpcFailure::BootstrapTicketRevoked.into());
@@ -166,13 +167,14 @@ pub fn join(options: JoinOptions<'_>) -> Result<MemberInstallation> {
     doc["management"] = toml_edit::Item::Table(toml_edit::Table::new());
     doc["management"]["state_file"] = value(text(&state_path.join("management.state"))?);
     doc["management"]["root"] = value(hex(&verified.root));
-    doc["management"]["epoch"] =
-        value(i64::try_from(verified.epoch).map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?);
+    doc["management"]["epoch"] = value(
+        i64::try_from(verified.epoch).map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?,
+    );
     doc["management"]["realm"] = value(verified.realm.to_string());
     doc["management"]["initialize"] = value(false);
     let config = doc.to_string();
     if config.len() > MAX_MEMBER_CONFIG {
-        return Err(Error::Invalid("JOIN_CONFIG_INVALID"));
+        return Err(Error::Rpc(RpcFailure::JoinConfigInvalid));
     }
     let installed = MemberInstallation {
         node_id: device.id(),

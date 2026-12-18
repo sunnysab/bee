@@ -2,7 +2,8 @@
 use super::{JoinOptions, Materials, MemberInstallation, VerifiedPackage};
 use crate::device::wall;
 use bee_core::{
-    Error, Result, UncertainOperation, encoding::hex, identity::Identity, membership::Ticket,
+    Error, Result, RpcFailure, UncertainOperation, encoding::hex, identity::Identity,
+    membership::Ticket,
 };
 use bee_local_config::ProtectedDir;
 use bee_local_config::authorization;
@@ -22,17 +23,17 @@ pub(super) fn listeners(binds: &[&str]) -> Result<Vec<String>> {
         return Ok(vec!["127.0.0.1:0".into()]);
     }
     if binds.len() > 4 {
-        return Err(Error::Invalid("JOIN_BIND_ADDRESS"));
+        return Err(Error::Rpc(RpcFailure::JoinBindAddress));
     }
     let mut addresses = Vec::new();
     for bind in binds {
         let address = bind
             .parse::<SocketAddr>()
-            .map_err(|_| Error::Invalid("JOIN_BIND_ADDRESS"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::JoinBindAddress))?;
         if !bee_core::transport::is_unicast_target(address)
             || addresses.contains(&address.to_string())
         {
-            return Err(Error::Invalid("JOIN_BIND_ADDRESS"));
+            return Err(Error::Rpc(RpcFailure::JoinBindAddress));
         }
         addresses.push(address.to_string());
     }
@@ -74,14 +75,14 @@ pub(super) fn publish(
     } = materials;
     let config_name = config_path
         .file_name()
-        .ok_or(Error::Invalid("BAD_ONBOARDING_PATH"))?;
+        .ok_or(Error::Rpc(RpcFailure::BadOnboardingPath))?;
     let config_dir = ProtectedDir::open(
         config_path
             .parent()
-            .ok_or(Error::Invalid("BAD_ONBOARDING_PATH"))?,
+            .ok_or(Error::Rpc(RpcFailure::BadOnboardingPath))?,
     )?;
     match config_dir.open_file(config_name, false) {
-        Ok(_) => return Err(Error::Invalid("JOIN_CONFIG_EXISTS")),
+        Ok(_) => return Err(Error::Rpc(RpcFailure::JoinConfigExists)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -158,12 +159,12 @@ fn initialize_join(
     let network = ticket.claims.network;
     ticket.verify(network, &[config.governance_public], wall)?;
     if ticket.claims.revoked || ticket.claims.subject != identity.public() {
-        return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::SelfTicketMismatch));
     }
     let owner = identity.id();
     let journal = Journal::open_member(sequence, network, owner, true, config)?;
     if !journal.was_created() {
-        return Err(Error::Invalid("STATE_PAIR_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::StatePairMismatch));
     }
     let mut authorization_path = sequence.as_os_str().to_owned();
     authorization_path.push(".auth");

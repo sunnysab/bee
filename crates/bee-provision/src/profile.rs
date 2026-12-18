@@ -5,7 +5,7 @@ use crate::{
     onboarding::{MAX_DHT_BOOTSTRAP, Profile, resolve_bootstrap},
 };
 use bee_core::encoding::hex;
-use bee_core::{Error, Result, identity::network_id, transport::is_unicast_target};
+use bee_core::{Error, Result, RpcFailure, identity::network_id, transport::is_unicast_target};
 use serde_json::{Value, json};
 use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -14,7 +14,7 @@ use std::{
 const DEFAULT_ALIAS: &str = "bee";
 
 fn bad() -> Error {
-    Error::Invalid("BAD_PROVISION_CONFIG")
+    Error::Rpc(RpcFailure::BadProvisionConfig)
 }
 
 fn absolute(path: &Path) -> Result<()> {
@@ -69,7 +69,7 @@ fn network_profile_document(
 fn publish_network_profile(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(bad)?;
     let metadata = std::fs::symlink_metadata(parent)
-        .map_err(|_| Error::Invalid("UNSAFE_PROVISION_CONFIG_FILE"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::UnsafeProvisionConfigFile))?;
     // SAFETY: geteuid 仅读取当前进程的有效 UID。
     let allowed = metadata.uid() == 0 || metadata.uid() == unsafe { libc::geteuid() };
     if !metadata.is_dir()
@@ -77,11 +77,11 @@ fn publish_network_profile(path: &Path, bytes: &[u8]) -> Result<()> {
         || !allowed
         || metadata.permissions().mode() & 0o022 != 0
     {
-        return Err(Error::Invalid("UNSAFE_PROVISION_CONFIG_FILE"));
+        return Err(Error::Rpc(RpcFailure::UnsafeProvisionConfigFile));
     }
     publish(path, bytes).map_err(|error| match error {
         Error::Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Error::Invalid("NETWORK_PROFILE_EXISTS")
+            Error::Rpc(RpcFailure::NetworkProfileExists)
         }
         other => other,
     })
@@ -110,7 +110,7 @@ pub fn create(request: &ProfileSpec) -> std::result::Result<CreatedProfile, Prof
         || !(1..=MAX_ENDPOINTS).contains(&endpoints.len())
         || dht_bootstrap.len() > MAX_DHT_BOOTSTRAP
     {
-        return Err(Error::Invalid("BAD_PROVISION_ARGUMENTS").into());
+        return Err(Error::Rpc(RpcFailure::BadProvisionArguments).into());
     }
     bind_addresses(bind.iter().map(String::as_str), false)
         .map_err(|index| ProfileError::InvalidBind { index })?;
@@ -121,7 +121,7 @@ pub fn create(request: &ProfileSpec) -> std::result::Result<CreatedProfile, Prof
                 || crate::onboarding::valid_dht_name(dht)
         })
     {
-        return Err(Error::Invalid("NETWORK_PROFILE_INVALID").into());
+        return Err(Error::Rpc(RpcFailure::NetworkProfileInvalid).into());
     }
     absolute(&request.authority)?;
     absolute(&request.output)?;
@@ -172,7 +172,7 @@ pub fn create(request: &ProfileSpec) -> std::result::Result<CreatedProfile, Prof
     .map_err(|_| bad())?;
     let bytes = document.to_string().into_bytes();
     // 按设备端规则验证即将发布的完整文档。
-    Profile::parse(&bytes).map_err(|_| Error::Invalid("NETWORK_PROFILE_INVALID"))?;
+    Profile::parse(&bytes).map_err(|_| Error::Rpc(RpcFailure::NetworkProfileInvalid))?;
     publish_network_profile(&request.output, &bytes)?;
     Ok(CreatedProfile {
         network_id: network,

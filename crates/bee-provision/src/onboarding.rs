@@ -6,7 +6,7 @@
 //! 不从票据参数或 DNS 结果推断。
 use crate::device as common;
 use bee_core::{
-    Error, Result, UncertainOperation,
+    Error, Result, RpcFailure, UncertainOperation,
     identity::{Identity, node_id},
     membership::Ticket,
     transport::is_unicast_target,
@@ -151,12 +151,12 @@ impl Profile {
     /// 读取并校验管理员文档。任何失败都不写文件、不建目录。
     pub fn load(path: &Path) -> Result<Self> {
         if !path.is_absolute() {
-            return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
+            return Err(Error::Rpc(RpcFailure::BadOnboardingPath));
         }
         Self::parse(&protected(
             path,
             MAX_PROFILE,
-            "UNSAFE_NETWORK_PROFILE_FILE",
+            RpcFailure::UnsafeNetworkProfileFile,
         )?)
     }
 
@@ -168,7 +168,7 @@ impl Profile {
     /// 自己要写出的字节，因此不会留下校验不通过的文档。
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
         let tree = bee_local_config::toml_config::value_tree(bytes)
-            .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::BadNetworkProfile))?;
         let keys_allowed = |value: &Value, allowed: &[&str]| {
             value
                 .as_object()
@@ -191,10 +191,10 @@ impl Profile {
             .get("bootstrap")
             .is_some_and(|value| !keys_allowed(value, &["public", "ticket_file"]))
         {
-            return Err(Error::Invalid("BAD_NETWORK_PROFILE_FIELD"));
+            return Err(Error::Rpc(RpcFailure::BadNetworkProfileField));
         }
         let raw: RawProfile = bee_local_config::toml_config::deserialize(bytes)
-            .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::BadNetworkProfile))?;
         if raw.alias.is_empty()
             || raw.alias.len() > MAX_ALIAS
             || !raw
@@ -202,28 +202,29 @@ impl Profile {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
         {
-            return Err(Error::Invalid("BAD_NETWORK_PROFILE_ALIAS"));
+            return Err(Error::Rpc(RpcFailure::BadNetworkProfileAlias));
         }
-        let network = decode(&raw.network).ok_or(Error::Invalid("BAD_NETWORK_PROFILE_NETWORK"))?;
+        let network =
+            decode(&raw.network).ok_or(Error::Rpc(RpcFailure::BadNetworkProfileNetwork))?;
         if network == [0; 6] {
-            return Err(Error::Invalid("BAD_NETWORK_PROFILE_NETWORK"));
+            return Err(Error::Rpc(RpcFailure::BadNetworkProfileNetwork));
         }
         if !(1..=MAX_AUTHORITIES).contains(&raw.authorities.len()) {
-            return Err(Error::Invalid("BAD_NETWORK_PROFILE_AUTHORITIES"));
+            return Err(Error::Rpc(RpcFailure::BadNetworkProfileAuthorities));
         }
         let mut authorities = Vec::with_capacity(raw.authorities.len());
         for value in &raw.authorities {
             let authority =
-                decode(value).ok_or(Error::Invalid("BAD_NETWORK_PROFILE_AUTHORITIES"))?;
+                decode(value).ok_or(Error::Rpc(RpcFailure::BadNetworkProfileAuthorities))?;
             if authority == [0; 32] || authorities.contains(&authority) {
-                return Err(Error::Invalid("BAD_NETWORK_PROFILE_AUTHORITIES"));
+                return Err(Error::Rpc(RpcFailure::BadNetworkProfileAuthorities));
             }
             authorities.push(authority);
         }
-        let bootstrap_public =
-            decode(&raw.bootstrap.public).ok_or(Error::Invalid("BAD_NETWORK_PROFILE_BOOTSTRAP"))?;
+        let bootstrap_public = decode(&raw.bootstrap.public)
+            .ok_or(Error::Rpc(RpcFailure::BadNetworkProfileBootstrap))?;
         if bootstrap_public == [0; 32] || !raw.bootstrap.ticket_file.is_absolute() {
-            return Err(Error::Invalid("BAD_NETWORK_PROFILE_BOOTSTRAP"));
+            return Err(Error::Rpc(RpcFailure::BadNetworkProfileBootstrap));
         }
         let (loopback_only, announce, ignored_scope) = match raw.scope.as_deref().map(str::trim) {
             // 旧版文档的 `"loopback"` 仍然描述它自己声明的约束；其它已知拼写只是部署名字。
@@ -231,25 +232,25 @@ impl Profile {
             Some("loopback") => (true, false, None),
             Some("isolated") => (false, false, Some("isolated")),
             Some("native") => (false, false, Some("native")),
-            Some(_) => return Err(Error::Invalid("BAD_NETWORK_PROFILE_SCOPE")),
+            Some(_) => return Err(Error::Rpc(RpcFailure::BadNetworkProfileScope)),
         };
         let announce = raw.announce.unwrap_or(announce);
         let bind = bind_addresses(raw.bind.iter().map(String::as_str), loopback_only)
-            .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_BIND"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::BadNetworkProfileBind))?;
         let endpoints = match raw.bootstrap_endpoints.as_deref() {
             None => Vec::new(),
             Some(values) => {
                 if values.is_empty() || values.len() > MAX_ENDPOINTS {
-                    return Err(Error::Invalid("BAD_NETWORK_PROFILE_ENDPOINTS"));
+                    return Err(Error::Rpc(RpcFailure::BadNetworkProfileEndpoints));
                 }
                 let mut resolved = Vec::new();
                 for value in values {
                     resolved.extend(
                         resolve(value, loopback_only)
-                            .map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_ENDPOINTS"))?,
+                            .map_err(|_| Error::Rpc(RpcFailure::BadNetworkProfileEndpoints))?,
                     );
                 }
-                bounded(resolved).map_err(|_| Error::Invalid("BAD_NETWORK_PROFILE_ENDPOINTS"))?
+                bounded(resolved).map_err(|_| Error::Rpc(RpcFailure::BadNetworkProfileEndpoints))?
             }
         };
         // Preserve DNS names for the discovery worker; the legacy loopback scope is literal-only.
@@ -257,7 +258,7 @@ impl Profile {
             None => Vec::new(),
             Some(values) => {
                 if values.is_empty() || values.len() > MAX_DHT_BOOTSTRAP {
-                    return Err(Error::Invalid("BAD_NETWORK_PROFILE_DHT"));
+                    return Err(Error::Rpc(RpcFailure::BadNetworkProfileDht));
                 }
                 let mut parsed = Vec::with_capacity(values.len());
                 for value in values {
@@ -265,10 +266,10 @@ impl Profile {
                         if !is_unicast_target(SocketAddr::V4(endpoint))
                             || (loopback_only && !endpoint.ip().is_loopback())
                         {
-                            return Err(Error::Invalid("BAD_NETWORK_PROFILE_DHT"));
+                            return Err(Error::Rpc(RpcFailure::BadNetworkProfileDht));
                         }
                     } else if loopback_only || !valid_dht_name(value) {
-                        return Err(Error::Invalid("BAD_NETWORK_PROFILE_DHT"));
+                        return Err(Error::Rpc(RpcFailure::BadNetworkProfileDht));
                     }
                     parsed.push(value.clone());
                 }
@@ -297,11 +298,11 @@ pub fn initialize(profile: &Profile, directory: &Path) -> Result<InitializedDevi
     let directory = checked_directory(directory)?;
     let path = directory.join("identity");
     if fs::symlink_metadata(&path).is_ok() {
-        return Err(Error::Invalid("INIT_IDENTITY_EXISTS"));
+        return Err(Error::Rpc(RpcFailure::InitIdentityExists));
     }
     let device = identity::create(&path).map_err(|error| match error {
         Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
-            Error::Invalid("INIT_IDENTITY_EXISTS")
+            Error::Rpc(RpcFailure::InitIdentityExists)
         }
         other => other,
     })?;
@@ -330,11 +331,11 @@ fn pinned_bootstrap(profile: &Profile, device: &Identity) -> Result<Option<Ticke
     }
     let pinned = ticket_file(&profile.bootstrap_ticket)?;
     if pinned.claims.subject != profile.bootstrap_public || pinned.claims.revoked {
-        return Err(Error::Invalid("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::JoinBootstrapIdentityMismatch));
     }
     pinned.verify(profile.network, &profile.authorities, wall()?)?;
     if node_id(&pinned.claims.subject) == device.id() {
-        return Err(Error::Invalid("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::JoinBootstrapIdentityMismatch));
     }
     Ok(Some(pinned))
 }
@@ -403,13 +404,13 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
         checked_config_output(path)?;
     }
     if !ticket_path.is_absolute() {
-        return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
+        return Err(Error::Rpc(RpcFailure::BadOnboardingPath));
     }
     let identity_path = directory.join("identity");
     let device = match identity::load(&identity_path) {
         Ok(device) => device,
         Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
-            return Err(Error::Invalid("JOIN_IDENTITY_REQUIRED"));
+            return Err(Error::Rpc(RpcFailure::JoinIdentityRequired));
         }
         Err(error) => return Err(error),
     };
@@ -418,7 +419,7 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
         || ticket.claims.revoked
         || ticket.claims.network != profile.network
     {
-        return Err(Error::Invalid("JOIN_TICKET_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::JoinTicketMismatch));
     }
     let wall = wall()?;
     ticket.verify(profile.network, &profile.authorities, wall)?;
@@ -426,19 +427,19 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
     // profile 声明了受信的私有发现时，这份钉住必须可核验，缺票据就不写出成员配置；
     // 未声明私有发现时沿用既有行为，允许票据文件缺失。
     if pinned_bootstrap(profile, &device)?.is_none() && !profile.dht_bootstrap.is_empty() {
-        return Err(Error::Invalid("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::JoinBootstrapIdentityMismatch));
     }
     let binds = if bind.is_empty() {
         profile.bind.clone()
     } else {
         bind_addresses(bind.iter().copied(), profile.loopback_only)
-            .map_err(|_| Error::Invalid("JOIN_BIND_ADDRESS"))?
+            .map_err(|_| Error::Rpc(RpcFailure::JoinBindAddress))?
     };
     let endpoints = match bootstrap {
         Some(text) => resolve(text, profile.loopback_only)
-            .map_err(|_| Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"))?,
+            .map_err(|_| Error::Rpc(RpcFailure::JoinBootstrapAddress))?,
         None if profile.endpoints.is_empty() => {
-            return Err(Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"));
+            return Err(Error::Rpc(RpcFailure::JoinBootstrapAddress));
         }
         None => profile.endpoints.clone(),
     };
@@ -450,10 +451,10 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
     } else {
         let secret_file = directory.join("discovery.secret");
         DiscoverySecret::load(&secret_file, profile.network)
-            .map_err(|_| Error::Invalid("JOIN_DISCOVERY_REQUIRED"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::JoinDiscoveryRequired))?;
         let seeds_file = directory.join("discovery.seeds");
         DiscoverySeeds::load(&seeds_file, profile.network, device.id())
-            .map_err(|_| Error::Invalid("JOIN_DISCOVERY_REQUIRED"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::JoinDiscoveryRequired))?;
         // 公告开关来自 profile：`member join` 不替操作员打开 DHT 公告，但也不会把它写成固定值。
         // 已退役的 `allow_unverified_announce` 不再写出：公告路径自己比对 DHT 已确认的
         // WAN 元组，成员配置里留一个兼容用的死键只会让读者以为它还管着什么。
@@ -469,7 +470,7 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
     #[cfg(not(feature = "connectivity-dht"))]
     if !profile.dht_bootstrap.is_empty() {
         // 没有 DHT 后端时不能悄悄丢掉 profile 的私有发现声明。
-        return Err(Error::Invalid("CONNECTIVITY_FEATURE_DISABLED"));
+        return Err(Error::Rpc(RpcFailure::ConnectivityFeatureDisabled));
     }
     #[cfg(not(feature = "connectivity-dht"))]
     let dht: Option<Value> = None;
@@ -480,7 +481,7 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
     };
     let existing = fs::symlink_metadata(&config_path).is_ok();
     if existing && !output.replace {
-        return Err(Error::Invalid("JOIN_CONFIG_EXISTS"));
+        return Err(Error::Rpc(RpcFailure::JoinConfigExists));
     }
     // 首次启动要在这里建立状态；既有状态的目录只做只读检查，不补建任何文件。
     let state = directory.join("state");
@@ -492,7 +493,7 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
                 || metadata.uid() != unsafe { libc::geteuid() }
                 || metadata.permissions().mode() & 0o077 != 0
             {
-                return Err(Error::Invalid("UNSAFE_STATE_DIRECTORY"));
+                return Err(Error::Rpc(RpcFailure::UnsafeStateDirectory));
             }
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -557,16 +558,16 @@ pub fn discovery(
     let device = match identity::load(&identity_path) {
         Ok(device) => device,
         Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
-            return Err(Error::Invalid("DISCOVERY_IDENTITY_REQUIRED"));
+            return Err(Error::Rpc(RpcFailure::DiscoveryIdentityRequired));
         }
         Err(error) => return Err(error),
     };
     if profile.dht_bootstrap.is_empty() {
-        return Err(Error::Invalid("DISCOVERY_PROFILE_REQUIRED"));
+        return Err(Error::Rpc(RpcFailure::DiscoveryProfileRequired));
     }
     // 种子只收录一个身份可核验的受信 bootstrap：票据缺失或与 profile 不符都不建立材料。
     let ticket = pinned_bootstrap(profile, &device)?
-        .ok_or(Error::Invalid("DISCOVERY_BOOTSTRAP_IDENTITY_MISMATCH"))?;
+        .ok_or(Error::Rpc(RpcFailure::DiscoveryBootstrapIdentityMismatch))?;
     let secret_file = directory.join("discovery.secret");
     let seeds_file = directory.join("discovery.seeds");
     let created = if let Some(import) = import {
@@ -590,7 +591,7 @@ pub fn discovery(
     {
         let error = match error {
             Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
-                Error::Invalid("DISCOVERY_SEEDS_EXISTS")
+                Error::Rpc(RpcFailure::DiscoverySeedsExists)
             }
             other => other,
         };
@@ -615,7 +616,7 @@ pub fn discovery(
 fn discovery_secret_error(error: Error) -> Error {
     match error {
         Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
-            Error::Invalid("DISCOVERY_SECRET_EXISTS")
+            Error::Rpc(RpcFailure::DiscoverySecretExists)
         }
         other => other,
     }
@@ -629,11 +630,11 @@ pub fn discovery(
     _announce: bool,
     _import: Option<&Path>,
 ) -> Result<DiscoveryFiles> {
-    Err(Error::Invalid("CONNECTIVITY_FEATURE_DISABLED"))
+    Err(Error::Rpc(RpcFailure::ConnectivityFeatureDisabled))
 }
 
 fn member_bytes(member: &Value) -> Result<Vec<u8>> {
-    let bad = || Error::Invalid("JOIN_CONFIG_INVALID");
+    let bad = || Error::Rpc(RpcFailure::JoinConfigInvalid);
     let mut doc = toml_edit::ser::to_document(member).map_err(|_| bad())?;
     let bootstraps = std::mem::take(&mut doc["bootstraps"])
         .into_array_of_tables()
@@ -732,7 +733,7 @@ fn write_config(path: &Path, member: &Value) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|error| match error.kind() {
-            ErrorKind::AlreadyExists => Error::Invalid("JOIN_CONFIG_EXISTS"),
+            ErrorKind::AlreadyExists => Error::Rpc(RpcFailure::JoinConfigExists),
             _ => Error::from(error),
         })?;
     let written = (|| {
@@ -820,7 +821,7 @@ fn replace_config_file(path: &Path, mut member: Value, preserve_socket: bool) ->
         .unwrap_or(Path::new("."));
     let mut previous_name = path
         .file_name()
-        .ok_or(Error::Invalid("BAD_ONBOARDING_PATH"))?
+        .ok_or(Error::Rpc(RpcFailure::BadOnboardingPath))?
         .to_os_string();
     previous_name.push(".previous");
     let previous = path.with_file_name(previous_name);
@@ -831,21 +832,21 @@ fn replace_config_file(path: &Path, mut member: Value, preserve_socket: bool) ->
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&previous)
         .map_err(|error| match error.kind() {
-            ErrorKind::AlreadyExists => Error::Invalid("JOIN_CONFIG_EXISTS"),
+            ErrorKind::AlreadyExists => Error::Rpc(RpcFailure::JoinConfigExists),
             _ => Error::from(error),
         })?;
     let mut temporary_guard: Option<PathBuf> = None;
     let mut committed = false;
     let replaced = (|| -> Result<()> {
-        let old = protected(path, MAX_MEMBER_CONFIG, "JOIN_CONFIG_REQUIRED")?;
+        let old = protected(path, MAX_MEMBER_CONFIG, RpcFailure::JoinConfigRequired)?;
         if preserve_socket {
             let config = bee_local_config::toml_config::value_tree(&old)
-                .map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?;
+                .map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?;
             if let Some(socket) = config.get("control_socket") {
                 let path = socket
                     .as_str()
                     .filter(|s| Path::new(s).is_absolute())
-                    .ok_or(Error::Invalid("JOIN_CONTROL_SOCKET"))?;
+                    .ok_or(Error::Rpc(RpcFailure::JoinControlSocket))?;
                 member["control_socket"] = json!(path);
             }
         }

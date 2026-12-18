@@ -2,7 +2,7 @@ pub(crate) mod member;
 use crate::device::remove_and_sync;
 use bee_core::network_config::{NetworkConfig, plan_network_changes};
 use bee_core::{
-    Error, Result, UncertainOperation,
+    Error, Result, RpcFailure, UncertainOperation,
     encoding::hex,
     identity::network_id,
     ipam::{Cidr, random_ula48, validate_pool},
@@ -138,7 +138,7 @@ pub fn create_network(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
-        return Err(Error::Invalid("NETWORK_NAME_INVALID").into());
+        return Err(Error::Rpc(RpcFailure::NetworkNameInvalid).into());
     }
     let values = if cidrs.is_empty() {
         loop {
@@ -164,13 +164,13 @@ pub fn create_network(
     if !output.is_absolute()
         || !matches!(output.components().next_back(), Some(Component::Normal(_)))
     {
-        return Err(Error::Invalid("NETWORK_CREATE_PATH_INVALID").into());
+        return Err(Error::Rpc(RpcFailure::NetworkCreatePathInvalid).into());
     }
     let parent = output
         .parent()
-        .ok_or(Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
+        .ok_or(Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
     match fs::symlink_metadata(output) {
-        Ok(_) => return Err(Error::Invalid("NETWORK_CREATE_PATH_EXISTS").into()),
+        Ok(_) => return Err(Error::Rpc(RpcFailure::NetworkCreatePathExists).into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -190,7 +190,7 @@ pub fn create_network(
     let realm = bee_core::management::RealmId::try_from(nonzero()?)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Invalid("CLOCK"))?
+        .map_err(|_| Error::Rpc(RpcFailure::ProvisionClock))?
         .as_secs();
     let mut ip_pools = BTreeMap::new();
     for cidr in &parsed {
@@ -255,14 +255,14 @@ pub fn create_network(
     write_file(&temporary.0.join("genesis.snap"), &snapshot)?;
     File::open(&temporary.0)?.sync_all()?;
     let from = CString::new(temporary.0.as_os_str().as_bytes())
-        .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
     let to = CString::new(output.as_os_str().as_bytes())
-        .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
     if let Err(error) =
         bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)
     {
         return if error.kind() == std::io::ErrorKind::AlreadyExists {
-            Err(Error::Invalid("NETWORK_CREATE_PATH_EXISTS").into())
+            Err(Error::Rpc(RpcFailure::NetworkCreatePathExists).into())
         } else {
             Err(error.into())
         };
@@ -288,7 +288,7 @@ fn export_config(state: &State, config: &NetworkConfig) -> Result<Vec<u8>> {
     let exported = export_network_toml(state, config.network, config.epoch, config.realm)?;
     let mut doc = exported
         .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| Error::Invalid("BAD_NETWORK_CONFIG_TOML"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::BadNetworkConfigToml))?;
     if let Some(name) = &config.name {
         doc["name"] = toml_edit::value(name.as_str());
     }

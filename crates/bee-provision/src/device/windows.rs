@@ -1,6 +1,6 @@
 //! Windows 成员包的受保护文件读取。
 use bee_core::{
-    Error, Result,
+    Error, Result, RpcFailure,
     membership::{TICKET_LEN, Ticket},
 };
 use std::{
@@ -17,30 +17,30 @@ pub(crate) fn decode(value: &str) -> Option<[u8; 32]> {
 pub fn wall() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Invalid("CLOCK"))?
+        .map_err(|_| Error::Rpc(RpcFailure::ProvisionClock))?
         .as_secs())
 }
 
 pub(crate) fn checked_directory(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
-        return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
+        return Err(Error::Rpc(RpcFailure::BadOnboardingPath));
     }
     bee_local_config::ProtectedDir::open(path)
-        .map_err(|_| Error::Invalid("UNSAFE_STATE_DIRECTORY"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::UnsafeStateDirectory))?;
     Ok(path.to_path_buf())
 }
 
-pub(crate) fn protected(path: &Path, max: usize, code: &'static str) -> Result<Vec<u8>> {
+pub(crate) fn protected(path: &Path, max: usize, failure: RpcFailure) -> Result<Vec<u8>> {
     bee_local_config::protected(path, max).map_err(|error| match error {
         bee_local_config::ConfigError::Io(error) => Error::Io(error),
-        bee_local_config::ConfigError::Invalid(_) => Error::Invalid(code),
+        bee_local_config::ConfigError::Invalid(_) => Error::Rpc(failure),
     })
 }
 
 pub(crate) fn ticket_file(path: &Path) -> Result<Ticket> {
-    let bytes = protected(path, TICKET_LEN, "UNSAFE_TICKET_FILE")?;
+    let bytes = protected(path, TICKET_LEN, RpcFailure::UnsafeTicketFile)?;
     if bytes.len() != TICKET_LEN {
-        return Err(Error::Invalid("BAD_TICKET_LENGTH"));
+        return Err(Error::Rpc(RpcFailure::BadTicketLength));
     }
     Ticket::decode(&bytes)
 }

@@ -39,7 +39,7 @@ pub fn verify_package(package: &Path, directory: &Path) -> Result<VerifiedPackag
 pub(super) fn load_identity(path: &Path) -> Result<bee_core::identity::Identity> {
     match identity::load(path) {
         Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
-            Err(Error::Invalid("JOIN_IDENTITY_REQUIRED"))
+            Err(Error::Rpc(RpcFailure::JoinIdentityRequired))
         }
         result => result,
     }
@@ -50,19 +50,19 @@ pub(super) fn verify_with_identity(
     device: &bee_core::identity::Identity,
 ) -> Result<Materials> {
     if !package.is_absolute() {
-        return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
+        return Err(Error::Rpc(RpcFailure::BadOnboardingPath));
     }
     let config = network_config::parse(&protected(
         &package.join("network.toml"),
         NetworkConfig::MAX_BYTES,
-        "UNSAFE_NETWORK_PROFILE_FILE",
+        RpcFailure::UnsafeNetworkProfileFile,
     )?)?;
     let invite = ticket_file(&package.join("invite.tckt"))?;
     if invite.claims.subject != device.public()
         || invite.claims.network != config.network
         || invite.claims.revoked
     {
-        return Err(Error::Invalid("JOIN_TICKET_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::JoinTicketMismatch));
     }
     if network_id(&invite.issuer) != config.network {
         return Err(Error::Rpc(RpcFailure::UnknownAuthority));
@@ -71,7 +71,7 @@ pub(super) fn verify_with_identity(
     invite.verify(config.network, &[invite.issuer], now)?;
     let cert = match ticket_file(&package.join("member.tckt")) {
         Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
-            return Err(Error::Invalid("JOIN_CERTIFICATE_REQUIRED"));
+            return Err(Error::Rpc(RpcFailure::JoinCertificateRequired));
         }
         result => result?,
     };
@@ -85,46 +85,47 @@ pub(super) fn verify_with_identity(
         || cert.claims.data != invite.claims.data
         || cert.claims.relay != invite.claims.relay
     {
-        return Err(Error::Invalid("JOIN_CERTIFICATE_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::JoinCertificateMismatch));
     }
     cert.verify(config.network, &[invite.issuer], now)?;
     let snapshot = protected(
         &package.join("governance.snap"),
         MAX_SNAPSHOT,
-        "UNSAFE_GOVERNANCE_SNAPSHOT",
+        RpcFailure::UnsafeGovernanceSnapshot,
     )?;
     let template = protected(
         &package.join("member.toml.template"),
         crate::device::MAX_MEMBER_CONFIG,
-        "UNSAFE_MEMBER_CONFIG",
+        RpcFailure::UnsafeMemberConfig,
     )?;
-    let text = std::str::from_utf8(&template).map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?;
+    let text =
+        std::str::from_utf8(&template).map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?;
     let doc = text
         .parse::<toml_edit::DocumentMut>()
-        .map_err(|_| Error::Invalid("JOIN_CONFIG_INVALID"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?;
     let root = doc
         .get("management")
         .and_then(|v| v.get("root"))
         .and_then(toml_edit::Item::as_str)
         .and_then(decode)
-        .ok_or(Error::Invalid("JOIN_CONFIG_INVALID"))?;
+        .ok_or(Error::Rpc(RpcFailure::JoinConfigInvalid))?;
     if root != invite.issuer {
-        return Err(Error::Invalid("JOIN_GOVERNANCE_ROOT_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::JoinGovernanceRootMismatch));
     }
     let realm = config
         .realm
-        .ok_or(Error::Invalid("NETWORK_REALM_REQUIRED"))?;
+        .ok_or(Error::Rpc(RpcFailure::NetworkRealmRequired))?;
     let mut state = State::new(config.network, root, config.epoch)?;
     state.install_snapshot(&snapshot)?;
     let member = state
         .member(&device.id(), now)
-        .ok_or(Error::Invalid("JOIN_MEMBER_REQUIRED"))?;
+        .ok_or(Error::Rpc(RpcFailure::JoinMemberRequired))?;
     if (cert.claims.data && !member.data) || (cert.claims.relay && !member.relay) {
-        return Err(Error::Invalid("JOIN_MEMBER_PERMISSION"));
+        return Err(Error::Rpc(RpcFailure::JoinMemberPermission));
     }
     let pools = state.pools();
     if !pools.iter().any(|pool| pool.realm == realm) {
-        return Err(Error::Invalid("JOIN_REALM_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::JoinRealmMismatch));
     }
     let claim = state
         .claims()

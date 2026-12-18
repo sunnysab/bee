@@ -43,7 +43,7 @@ fn copy_directory(source: &Path, target: &Path) -> Result<()> {
         } else if kind.is_file() || kind.is_symlink() {
             fs::hard_link(&from, &to)?;
         } else {
-            return Err(Error::Invalid("NETWORK_UNSUPPORTED_FILE"));
+            return Err(Error::Rpc(RpcFailure::NetworkUnsupportedFile));
         }
     }
     File::open(target)?.sync_all()?;
@@ -52,18 +52,18 @@ fn copy_directory(source: &Path, target: &Path) -> Result<()> {
 
 fn exchange(from: &Path, to: &Path) -> Result<()> {
     let from = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
     let to = CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
     bee_platform::fs::rename_exchange(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
     Ok(())
 }
 
 fn publish_directory(from: &Path, to: &Path) -> Result<()> {
     let from = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
     let to = CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
+        .map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
     bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
     Ok(())
 }
@@ -77,7 +77,7 @@ fn reserve_revision(directory: &Path, node: &[u8; 32], existing: bool) -> Result
         Ok(value) => value
             .trim()
             .parse::<u64>()
-            .map_err(|_| Error::Invalid("NETWORK_BAD_REVISION"))?,
+            .map_err(|_| Error::Rpc(RpcFailure::NetworkBadRevision))?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if existing {
                 2
@@ -89,10 +89,10 @@ fn reserve_revision(directory: &Path, node: &[u8; 32], existing: bool) -> Result
     };
     let invite = previous
         .checked_add(1)
-        .ok_or(Error::Invalid("NETWORK_REVISION_EXHAUSTED"))?;
+        .ok_or(Error::Rpc(RpcFailure::NetworkRevisionExhausted))?;
     let certificate = invite
         .checked_add(1)
-        .ok_or(Error::Invalid("NETWORK_REVISION_EXHAUSTED"))?;
+        .ok_or(Error::Rpc(RpcFailure::NetworkRevisionExhausted))?;
     let temporary =
         super::Temporary(revisions.join(format!(".revision-{}", hex(&bee_core::random::<16>()?))));
     write_file(&temporary.0, certificate.to_string().as_bytes())?;
@@ -139,7 +139,7 @@ pub fn add_member(spec: &MemberAdd<'_>) -> Result<MemberPackage> {
         return Err(Error::Rpc(RpcFailure::BadPublicKey));
     }
     if !(1..=3600).contains(&spec.valid_seconds) {
-        return Err(Error::Invalid("BAD_PROVISION_ARGUMENTS"));
+        return Err(Error::Rpc(RpcFailure::BadProvisionArguments));
     }
     issue(spec.network, spec.public, spec.out, Some(spec))
 }
@@ -163,10 +163,10 @@ fn issue(
     let directory = fs::canonicalize(directory)?;
     let network_parent = directory
         .parent()
-        .ok_or(Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
+        .ok_or(Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
     let network_name = directory
         .file_name()
-        .ok_or(Error::Invalid("NETWORK_CREATE_PATH_INVALID"))?;
+        .ok_or(Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
     let lock_path = network_parent.join(format!(
         ".bee-member-add-{}.lock",
         hex(network_name.as_bytes())
@@ -186,29 +186,29 @@ fn issue(
     let original_config = protected(
         &directory.join("network.toml"),
         NetworkConfig::MAX_BYTES,
-        "UNSAFE_NETWORK_PROFILE_FILE",
+        RpcFailure::UnsafeNetworkProfileFile,
     )?;
     let config = network_config::parse(&original_config)?;
     if config.network != network_id(&authority.public()) {
-        return Err(Error::Invalid("NETWORK_AUTHORITY_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::NetworkAuthorityMismatch));
     }
     let realm = config
         .realm
-        .ok_or(Error::Invalid("NETWORK_REALM_REQUIRED"))?;
+        .ok_or(Error::Rpc(RpcFailure::NetworkRealmRequired))?;
     let mut state = State::new(config.network, authority.public(), config.epoch)?;
     let original_snapshot = protected(
         &directory.join("genesis.snap"),
         bee_core::management::MAX_SNAPSHOT,
-        "UNSAFE_GOVERNANCE_SNAPSHOT",
+        RpcFailure::UnsafeGovernanceSnapshot,
     )?;
     state.install_snapshot(&original_snapshot)?;
     let node = node_id(&subject);
     if !refresh && state.configured_member(&node).is_some() {
-        return Err(Error::Invalid("NETWORK_MEMBER_EXISTS"));
+        return Err(Error::Rpc(RpcFailure::NetworkMemberExists));
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Invalid("CLOCK"))?
+        .map_err(|_| Error::Rpc(RpcFailure::ProvisionClock))?
         .as_secs();
     if let Some(spec) = addition {
         let member = AddMember {
@@ -234,7 +234,7 @@ fn issue(
                                 .any(|claim| claim.address == address && claim.realm == realm))
                         .then_some((pool.pool, address))
                     })
-                    .ok_or(Error::Invalid("NETWORK_NO_ADDRESS"))?;
+                    .ok_or(Error::Rpc(RpcFailure::NetworkNoAddress))?;
                 let (pool, address) = chosen;
                 let claim = loop {
                     if let Some(id) = bee_core::management::AddressClaimId::new(bee_core::random()?)
@@ -264,7 +264,7 @@ fn issue(
                     .iter()
                     .any(|pool| pool.kind == PoolKind::Member && pool.realm == realm)
                 {
-                    return Err(Error::Invalid("NETWORK_NO_ADDRESS"));
+                    return Err(Error::Rpc(RpcFailure::NetworkNoAddress));
                 }
                 vec![
                     Action::AddMember(member),
@@ -304,7 +304,7 @@ fn issue(
     }
     let member = state
         .member(&node, now)
-        .ok_or(Error::Invalid("NETWORK_MEMBER_NOT_FOUND"))?;
+        .ok_or(Error::Rpc(RpcFailure::NetworkMemberNotFound))?;
     let address = state
         .claims()
         .into_iter()
@@ -318,7 +318,9 @@ fn issue(
             subject,
             revision,
             not_before: now,
-            expires: now.checked_add(valid).ok_or(Error::Invalid("CLOCK"))?,
+            expires: now
+                .checked_add(valid)
+                .ok_or(Error::Rpc(RpcFailure::ProvisionClock))?,
             relay: member.relay,
             data: member.data,
             revoked: false,
@@ -356,7 +358,7 @@ fn issue(
     )?;
     let output_name = out
         .file_name()
-        .ok_or(Error::Invalid("NETWORK_MEMBER_PACKAGE_PATH"))?;
+        .ok_or(Error::Rpc(RpcFailure::NetworkMemberPackagePath))?;
     let network_stage = super::Temporary(network_parent.join(format!(
         ".bee-network-update-{}",
         hex(&bee_core::random::<16>()?)
@@ -450,24 +452,24 @@ pub fn issue_committed_member(spec: &CommittedMember<'_>) -> Result<MemberPackag
         || spec.revision.checked_add(1).is_none()
         || !(1..=3600).contains(&spec.valid_seconds)
     {
-        return Err(Error::Invalid("BAD_PROVISION_ARGUMENTS"));
+        return Err(Error::Rpc(RpcFailure::BadProvisionArguments));
     }
     if !spec.out.is_absolute() || spec.out.file_name().is_none() {
-        return Err(Error::Invalid("NETWORK_MEMBER_PACKAGE_PATH"));
+        return Err(Error::Rpc(RpcFailure::NetworkMemberPackagePath));
     }
     let parent = fs::canonicalize(
         spec.out
             .parent()
-            .ok_or(Error::Invalid("NETWORK_MEMBER_PACKAGE_PATH"))?,
+            .ok_or(Error::Rpc(RpcFailure::NetworkMemberPackagePath))?,
     )?;
     for input in [spec.state_file, spec.authority_file] {
         let input_parent = fs::canonicalize(
             input
                 .parent()
-                .ok_or(Error::Invalid("NETWORK_MEMBER_PACKAGE_PATH"))?,
+                .ok_or(Error::Rpc(RpcFailure::NetworkMemberPackagePath))?,
         )?;
         if parent.starts_with(input_parent) {
-            return Err(Error::Invalid("NETWORK_MEMBER_PACKAGE_PATH"));
+            return Err(Error::Rpc(RpcFailure::NetworkMemberPackagePath));
         }
     }
     let authority = bee_local_config::identity::load(spec.authority_file)?;
@@ -481,24 +483,24 @@ pub fn issue_committed_member(spec: &CommittedMember<'_>) -> Result<MemberPackag
         || state.epoch() != spec.epoch
         || state.root() != context.root
     {
-        return Err(Error::Invalid("NETWORK_AUTHORITY_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::NetworkAuthorityMismatch));
     }
     if state.head() != spec.head {
-        return Err(Error::Invalid("NETWORK_HEAD_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::NetworkHeadMismatch));
     }
     // 与正常导出一样拒绝不可用状态；不能从修复用途的 salvage 视图签发。
     state.declarations()?;
     if !state.pools().iter().any(|pool| pool.realm == spec.realm) {
-        return Err(Error::Invalid("JOIN_REALM_MISMATCH"));
+        return Err(Error::Rpc(RpcFailure::JoinRealmMismatch));
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Invalid("CLOCK"))?
+        .map_err(|_| Error::Rpc(RpcFailure::ProvisionClock))?
         .as_secs();
     let node = node_id(&spec.public);
     let member = state
         .member(&node, now)
-        .ok_or(Error::Invalid("NETWORK_MEMBER_NOT_FOUND"))?;
+        .ok_or(Error::Rpc(RpcFailure::NetworkMemberNotFound))?;
     let address = state
         .claims()
         .into_iter()
@@ -521,7 +523,7 @@ pub fn issue_committed_member(spec: &CommittedMember<'_>) -> Result<MemberPackag
             not_before: now,
             expires: now
                 .checked_add(spec.valid_seconds)
-                .ok_or(Error::Invalid("CLOCK"))?,
+                .ok_or(Error::Rpc(RpcFailure::ProvisionClock))?,
             relay: member.relay,
             data: member.data,
             revoked: false,
