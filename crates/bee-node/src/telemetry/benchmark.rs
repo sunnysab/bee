@@ -64,7 +64,9 @@ fn three_mode_measurement() {
         attempted += 1;
         match nodes[0].send_ip(id, &packet, 8, Some(false), now) {
             Ok(_) => sent_ok += 1,
-            Err(bee_core::Error::Invalid("OUTPUT_RESOURCE_LIMITED")) => rejected += 1,
+            Err(bee_core::Error::Transport(bee_core::TransportError::OutputLimited)) => {
+                rejected += 1
+            }
             Err(error) => panic!("send failed: {error}"),
         }
         pump(&mut nodes, now).unwrap();

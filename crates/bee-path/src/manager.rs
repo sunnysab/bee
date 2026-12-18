@@ -258,7 +258,7 @@ impl Manager {
         let known = self.paths.contains_key(&view.path) || self.cooling.contains_key(&view.path);
         // Path and cooldown tables share one budget, so a rejected view never evicts a cooldown.
         if !known && self.occupied() >= MAX_READY_PATHS {
-            return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::PathLimited));
         }
         self.paths.insert(view.path, view);
         if aggregate_carrier(view.kind).is_none() {
@@ -501,7 +501,9 @@ impl Manager {
             return self.select(peer, flow, epoch, now);
         }
         if ip_bytes == 0 {
-            return Err(Error::Invalid("AGGREGATE_MTU_UNSUPPORTED"));
+            return Err(Error::Transport(
+                bee_core::TransportError::AggregateMtuUnsupported,
+            ));
         }
         let config = self
             .aggregate
@@ -1230,7 +1232,7 @@ mod tests {
         // A brand-new PathID is refused while every cooldown is live: no eviction.
         assert!(matches!(
             m.ready(view(MAX_READY_PATHS as u64, TransportKind::Udp4, 1_000), 0),
-            Err(Error::Invalid("PATH_RESOURCE_LIMITED"))
+            Err(Error::Transport(bee_core::TransportError::PathLimited))
         ));
         assert_eq!(m.occupied(), MAX_READY_PATHS);
         // Re-invalidating an already cooling ID refreshes its deadline instead of
@@ -1472,7 +1474,7 @@ mod tests {
         assert_eq!(m.path_count(), MAX_READY_PATHS);
         assert!(matches!(
             m.ready(view(MAX_READY_PATHS as u64, TransportKind::Udp4, 1_000), 0),
-            Err(Error::Invalid("PATH_RESOURCE_LIMITED"))
+            Err(Error::Transport(bee_core::TransportError::PathLimited))
         ));
         // Refreshing an existing PathID is not growth.
         m.ready(view(1, TransportKind::Udp4, 2_000), 0).unwrap();
@@ -2359,7 +2361,9 @@ mod tests {
         for bytes in [0, 0] {
             assert!(matches!(
                 sized.select_packet(PEER, agg_flow(), EPOCH, bytes, 0),
-                Err(Error::Invalid("AGGREGATE_MTU_UNSUPPORTED"))
+                Err(Error::Transport(
+                    bee_core::TransportError::AggregateMtuUnsupported
+                ))
             ));
         }
         assert!(sized.aggregate_queue(0).is_empty());

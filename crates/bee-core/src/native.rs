@@ -1242,10 +1242,11 @@ impl NativePermit {
         self.reserve_connection(self.state_at(tick)?)
     }
     fn reserve_connection(&self, mut state: MutexGuard<'_, State>) -> Result<ConnectionLease> {
-        require(
-            state.connections < self.inner.spec.limits.max_connections,
-            "NATIVE_CONNECTION_LIMIT",
-        )?;
+        if state.connections >= self.inner.spec.limits.max_connections {
+            return Err(Error::Transport(
+                crate::TransportError::NativeConnectionLimited,
+            ));
+        }
         state.connections += 1;
         Ok(ConnectionLease {
             inner: Arc::clone(&self.inner),
@@ -1253,11 +1254,19 @@ impl NativePermit {
     }
     pub fn charge_bytes(&self, amount: usize) -> Result<()> {
         let mut state = self.state()?;
-        spend(&mut state.bytes, amount, "NATIVE_RATE_LIMIT")
+        spend(
+            &mut state.bytes,
+            amount,
+            crate::TransportError::NativeRateLimited,
+        )
     }
     pub fn charge_control(&self, amount: usize) -> Result<()> {
         let mut state = self.state()?;
-        spend(&mut state.control, amount, "NATIVE_RATE_LIMIT")
+        spend(
+            &mut state.control,
+            amount,
+            crate::TransportError::NativeRateLimited,
+        )
     }
     /// Atomically charge bytes and one control unit for a datagram attempt.
     pub fn charge_datagram(&self, amount: usize) -> Result<()> {
@@ -1271,7 +1280,12 @@ impl NativePermit {
     }
     fn deduct_datagram(state: &mut State, amount: usize) -> Result<()> {
         let State { bytes, control, .. } = state;
-        spend_datagram(bytes, control, amount, "NATIVE_RATE_LIMIT")
+        spend_datagram(
+            bytes,
+            control,
+            amount,
+            crate::TransportError::NativeRateLimited,
+        )
     }
     #[cfg(test)]
     fn charge_at(&self, amount: usize, control: bool, tick: Instant) -> Result<()> {
@@ -1281,7 +1295,7 @@ impl NativePermit {
         } else {
             &mut state.bytes
         };
-        spend(balance, amount, "NATIVE_RATE_LIMIT")
+        spend(balance, amount, crate::TransportError::NativeRateLimited)
     }
     /// Runs one send against the shared byte budget: reserve `amount`, call `write`, refund
     /// whatever the syscall proves it did not send. The refund is capped at the bucket
@@ -1314,7 +1328,11 @@ impl NativePermit {
         write: &mut dyn FnMut() -> std::io::Result<usize>,
     ) -> Result<std::io::Result<usize>> {
         // Reserve the complete attempt before the syscall: a hard bound needs no later charge.
-        spend(&mut state.bytes, amount, "NATIVE_RATE_LIMIT")?;
+        spend(
+            &mut state.bytes,
+            amount,
+            crate::TransportError::NativeRateLimited,
+        )?;
         let result = write();
         let sent = match &result {
             Ok(sent) if *sent > amount => {
@@ -2378,7 +2396,10 @@ mod tests {
             })
             .err()
             .unwrap();
-        assert!(matches!(error, Error::Invalid("NATIVE_RATE_LIMIT")));
+        assert!(matches!(
+            error,
+            Error::Transport(crate::TransportError::NativeRateLimited)
+        ));
         assert!(!ran.get());
 
         // Expiry and explicit close reject before the syscall.

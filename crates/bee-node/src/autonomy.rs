@@ -1770,6 +1770,7 @@ impl Node {
                         None,
                     ),
                     Err(Error::Invalid(reason)) => (None, "send_failed", Some(*reason)),
+                    Err(Error::Transport(reason)) => (None, "send_failed", Some(reason.code())),
                     Err(Error::Rpc(failure)) => (None, "send_failed", Some(failure.reason())),
                     Err(_) => (None, "send_failed", Some("SEND_ERROR")),
                 };

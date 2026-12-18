@@ -405,7 +405,7 @@ fn run_send_loop(
                 nodes[1].poll(wall, now)?;
                 drain_inbox(nodes, phase, source, session_epoch)?;
             }
-            Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED")) => {
+            Err(Error::Transport(bee_core::TransportError::OutputLimited)) => {
                 phase.output_limited = phase.output_limited.saturating_add(1);
                 std::thread::sleep(Duration::from_millis(1));
             }

@@ -579,7 +579,7 @@ impl NeighborTransports {
         let created = !self.neighbors.contains_key(&peer);
         if created {
             if self.neighbors.len() >= limits.neighbors {
-                return Err(Error::Invalid("NEIGHBOR_RESOURCE_LIMITED"));
+                return Err(Error::Transport(bee_core::TransportError::NeighborLimited));
             }
             self.neighbors.insert(
                 peer,
@@ -600,7 +600,9 @@ impl NeighborTransports {
         let neighbor = self.neighbors.get_mut(&peer).expect("reserved neighbor");
         let known = neighbor.endpoints.contains(&address);
         if !known && neighbor.endpoints.len() >= REBIND_MAX_ENDPOINTS {
-            return Err(Error::Invalid("REBIND_ENDPOINT_CAPACITY"));
+            return Err(Error::Transport(
+                bee_core::TransportError::RebindEndpointCapacity,
+            ));
         }
         if !known {
             neighbor.endpoints.insert(address);
@@ -791,7 +793,7 @@ impl NeighborTransports {
                 {
                     Error::Invalid("NO_VALIDATED_TRANSPORT")
                 } else {
-                    Error::Invalid("MTU_TOO_SMALL")
+                    Error::Transport(bee_core::TransportError::MtuTooSmall)
                 }
             })?;
         if !preferred.tcp
@@ -825,7 +827,9 @@ impl NeighborTransports {
     ) -> Result<Endpoint> {
         match self.ready_data_endpoint(peer, now, None, epochs, &rank) {
             // Keep small controls, including recovery and teardown, possible on the last tuple.
-            Err(Error::Invalid("MTU_TOO_SMALL")) => self.ready_endpoint(peer, now, None, rank),
+            Err(Error::Transport(bee_core::TransportError::MtuTooSmall)) => {
+                self.ready_endpoint(peer, now, None, rank)
+            }
             endpoint => endpoint,
         }
     }
@@ -858,7 +862,7 @@ impl NeighborTransports {
             },
             rank,
         )
-        .ok_or(Error::Invalid("PATH_MTU_EXCEEDED"))
+        .ok_or(Error::Transport(bee_core::TransportError::PathMtuExceeded))
     }
 
     pub(super) fn validated_until(&self, peer: NodeId, endpoint: Endpoint) -> Option<u64> {
@@ -925,7 +929,7 @@ impl NeighborTransports {
                 .validated
                 .contains_key(&(endpoint.socket, endpoint.address))
         {
-            return Err(Error::Invalid("TRANSPORT_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::EndpointLimited));
         }
         n.validated
             .insert((endpoint.socket, endpoint.address), until);
@@ -968,7 +972,9 @@ impl NeighborTransports {
             return Ok(());
         }
         if neighbor.endpoints.len() >= REBIND_MAX_ENDPOINTS {
-            return Err(Error::Invalid("REBIND_ENDPOINT_CAPACITY"));
+            return Err(Error::Transport(
+                bee_core::TransportError::RebindEndpointCapacity,
+            ));
         }
         neighbor.endpoints.insert(address);
         Ok(())
@@ -1006,7 +1012,7 @@ impl NeighborTransports {
             tcp: false,
         };
         if !neighbor.mtus.contains_key(&endpoint) && neighbor.mtus.len() >= 4 {
-            return Err(Error::Invalid("MTU_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::MtuStateLimited));
         }
         neighbor.mtus.insert(endpoint, mtu);
         Ok(())
@@ -1103,7 +1109,7 @@ impl NeighborTransports {
             .filter(|state| self.udp_pmtu_key(peer, endpoint, now, epochs) == Some(state.key));
         if state.is_some_and(|state| matches!(state.phase, PmtuPhase::Error | PmtuPhase::Disabled))
         {
-            return Err(Error::Invalid("MTU_TOO_SMALL"));
+            return Err(Error::Transport(bee_core::TransportError::MtuTooSmall));
         }
         let base =
             if let Some((confirmed, _)) = state.and_then(|state| state.usable_confirmation(now)) {
@@ -1123,12 +1129,14 @@ impl NeighborTransports {
         } else {
             let limit = usize::from(self.link_limit(endpoint.socket));
             if limit < DATA_FRAME_MIN {
-                return Err(Error::Invalid("MTU_TOO_SMALL"));
+                return Err(Error::Transport(bee_core::TransportError::MtuTooSmall));
             }
             base.min(limit)
         };
         match self.observed_udp_limit(peer, endpoint, now, epochs) {
-            Some(limit) if limit < DATA_FRAME_MIN => Err(Error::Invalid("MTU_TOO_SMALL")),
+            Some(limit) if limit < DATA_FRAME_MIN => {
+                Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
+            }
             Some(limit) => Ok(base.min(limit)),
             None => Ok(base),
         }
@@ -1147,15 +1155,15 @@ impl NeighborTransports {
                 Ok(value) => {
                     budget = Some(budget.map_or(value, |minimum: usize| minimum.min(value)))
                 }
-                Err(Error::Invalid("MTU_TOO_SMALL")) => too_small = true,
+                Err(Error::Transport(bee_core::TransportError::MtuTooSmall)) => too_small = true,
                 Err(error) => return Err(error),
             }
         }
-        budget.ok_or(Error::Invalid(if too_small {
-            "MTU_TOO_SMALL"
+        budget.ok_or(if too_small {
+            Error::Transport(bee_core::TransportError::MtuTooSmall)
         } else {
-            "NO_NEIGHBOR"
-        }))
+            Error::Invalid("NO_NEIGHBOR")
+        })
     }
 
     /// Records one send the kernel error queue may later quote.
@@ -1491,7 +1499,9 @@ impl NeighborTransports {
         // Capacity is a pure precheck: a full table must not grow a candidate or an endpoint
         // placeholder, and a later insert cannot leave an orphan candidate behind.
         if existing.is_none() && !self.endpoint_capacity(peer, address) {
-            return Err(Error::Invalid("REBIND_ENDPOINT_CAPACITY"));
+            return Err(Error::Transport(
+                bee_core::TransportError::RebindEndpointCapacity,
+            ));
         }
         let challenge = match existing {
             // A known tuple keeps its id, token and deadline; repeating it only adds credit.
@@ -1797,7 +1807,7 @@ impl NeighborTransports {
             .count();
         if retained >= 4 {
             stats.rebind_rejected += 1;
-            return Err(Error::Invalid("TRANSPORT_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::EndpointLimited));
         }
         if let Err(error) = self.rebindings.commit(&challenge, now) {
             stats.rebind_rejected += 1;

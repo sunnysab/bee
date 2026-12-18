@@ -74,7 +74,7 @@ fn session_signal1_signing_transmit_and_outer_cleanup_failures_are_distinct() {
             b.output = Bucket::new(0, 0);
             assert!(matches!(
                 b.datagram(source, &mut bytes, WALL, 0, true),
-                Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+                Err(Error::Transport(bee_core::TransportError::OutputLimited))
             ));
             assert!(!b.session_engine.handshakes.contains_key(&id));
         } else {
@@ -114,7 +114,7 @@ fn session_signal1_signing_transmit_and_outer_cleanup_failures_are_distinct() {
                     retry: Retry::FreshBegin,
                 } if fault == 0 => {}
                 Failure::Send {
-                    error: Error::Invalid("OUTPUT_RESOURCE_LIMITED"),
+                    error: Error::Transport(bee_core::TransportError::OutputLimited),
                     retry: Retry::PendingDelivery(message),
                 } if fault == 1 => assert_eq!(Some(*message), delivery),
                 _ => panic!("incorrect send failure classification"),
@@ -259,7 +259,7 @@ fn session_ready_send_failure_freezes_capabilities_only_after_successful_retry()
     let output = std::mem::replace(&mut a.output, Bucket::new(0, 0));
     assert!(matches!(
         a.signal(&ready, WALL, 0),
-        Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+        Err(Error::Transport(bee_core::TransportError::OutputLimited))
     ));
     assert_eq!(a.pending.len(), pending);
     assert!(a.session_epoch(b.id()).is_none());
@@ -387,7 +387,7 @@ fn session_neighbor_ready_send_failure_cleans_pending_and_preserves_retry_keys()
     let output = std::mem::replace(&mut a.output, Bucket::new(0, 0));
     assert!(matches!(
         a.signal(&ready, WALL, 0),
-        Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+        Err(Error::Transport(bee_core::TransportError::OutputLimited))
     ));
     assert_eq!(a.pending.len(), pending);
     assert_eq!(a.neighbor_epoch(b.id()), previous);

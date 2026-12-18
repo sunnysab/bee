@@ -59,7 +59,7 @@ fn kernel_ipv4_local_mtu_error_can_omit_udp_port() {
     );
     assert!(matches!(
         nodes[0].send_packet(path, &large_packet(), 8, None, 1),
-        Err(Error::Invalid("MTU_TOO_SMALL"))
+        Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
     ));
 }
 
@@ -308,7 +308,7 @@ fn downstream_capacity_controls_real_packetization_until_expiry() {
     );
     assert!(matches!(
         nodes[0].send_ip(path, &packet, 8, None, 1_099),
-        Err(Error::Invalid("MTU_TOO_SMALL"))
+        Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
     ));
     let frames = nodes[0].send_packet(path, &packet, 8, None, 1_099).unwrap();
     assert!(frames.len() > 1);
@@ -348,11 +348,11 @@ fn downstream_capacity_controls_real_packetization_until_expiry() {
     let small = crate::experiment::ipv4(b"mtu");
     assert!(matches!(
         nodes[0].send_ip(path, &small, 8, None, 1_101),
-        Err(Error::Invalid("MTU_TOO_SMALL"))
+        Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
     ));
     assert!(matches!(
         nodes[0].send_packet(path, &small, 8, None, 1_101),
-        Err(Error::Invalid("MTU_TOO_SMALL"))
+        Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
     ));
     assert_eq!(
         (nodes[0].stats.sent_data, nodes[0].stats.udp_sent_frames),
@@ -997,7 +997,7 @@ fn lowering_declared_limit_rejects_old_ack_and_caps_real_request() {
     assert_ne!(next.nonce(), &old.nonce);
     assert!(matches!(
         nodes[0].transmit_on(ids[1], endpoint, &oversized, 1_001, None),
-        Err(Error::Invalid("PATH_MTU_EXCEEDED"))
+        Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))
     ));
 }
 
@@ -1050,7 +1050,7 @@ fn attributed_ptb_cancels_real_flight_and_old_ack() {
         if cap < 1200 {
             assert!(matches!(
                 nodes[0].outbound_budget(ids[1], endpoint, 1_002),
-                Err(Error::Invalid("MTU_TOO_SMALL"))
+                Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
             ));
             assert!(
                 nodes[0].transports.pmtud[&(ids[1], endpoint)]
@@ -2418,7 +2418,7 @@ fn ptb_only_accepts_recent_sent_ciphertext_on_the_exact_udp_tuple() {
     );
     assert!(matches!(
         source.send_packet(path, &large_packet(), 8, None, 3000),
-        Err(Error::Invalid("MTU_TOO_SMALL"))
+        Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
     ));
     // Replaying the consumed quotation must not progressively lower the same transport.
     source.apply_udp_error(
@@ -2445,7 +2445,7 @@ fn mtu_evidence_does_not_cross_socket_generation_hop_epoch_or_rebind() {
     nodes[0].lower_udp_pmtu(key, 1100, 0);
     assert!(matches!(
         nodes[0].ready_data_endpoint(peer, 0, None),
-        Err(Error::Invalid("MTU_TOO_SMALL"))
+        Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
     ));
 
     let replacement = nodes[0].transports.sockets[0].try_clone().unwrap();
@@ -2595,11 +2595,11 @@ fn udp_mtu_below_floor_transfers_or_fails_without_changing_the_contract() {
     nodes[0].lower_udp_pmtu(key, bee_wire::DATA_FRAME_MIN - 1, 1);
     assert!(matches!(
         nodes[0].send_packet(path, &packet, 8, None, 1),
-        Err(Error::Invalid("MTU_TOO_SMALL"))
+        Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
     ));
     let hops = nodes.iter().map(Node::id).collect();
     assert!(matches!(
         nodes[0].install(hops, 60, WALL, 1),
-        Err(Error::Invalid("MTU_TOO_SMALL"))
+        Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
     ));
 }

@@ -305,7 +305,7 @@ impl Collector {
         // dropping a legitimate observation or evicting a live one.
         let key = (matched.key.socket, matched.key.server);
         if !self.observations.contains_key(&key) && self.observations.len() >= MAX_OBSERVATIONS {
-            return Err(Error::Invalid("STUN_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::StunLimited));
         }
         let observed_at = now.max(pending.started_at);
         self.pending.remove(&matched.key);
@@ -420,7 +420,7 @@ impl Node {
             || (!self.stun.observations.contains_key(&key)
                 && self.stun.observations.len() >= MAX_OBSERVATIONS)
         {
-            return Err(Error::Invalid("STUN_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::StunLimited));
         }
         let now = self.stun.clock(now);
         if !self.stun.requests.take(1, now) {
@@ -450,12 +450,12 @@ impl Node {
         // The existing 20-byte output budget is charged, never the business DATA or Cookie
         // response counters: this request proves nothing about either.
         if !self.output.take(wire_stun::REQUEST_LEN, now) {
-            return Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::OutputLimited));
         }
         let request = wire_stun::binding_request(&transaction);
         let sent = self.send_udp_checked(socket, None, server, &request)?;
         if sent != request.len() {
-            return Err(Error::Invalid("PARTIAL_DATAGRAM"));
+            return Err(Error::Transport(bee_core::TransportError::PartialDatagram));
         }
         let mut pending = Transaction {
             local_addr: local,
@@ -548,7 +548,8 @@ impl Node {
             match sent {
                 Ok(sent) if sent == request.len() => self.stats.stun_requests += 1,
                 Ok(_) => {
-                    first_error.get_or_insert(Error::Invalid("PARTIAL_DATAGRAM"));
+                    first_error
+                        .get_or_insert(Error::Transport(bee_core::TransportError::PartialDatagram));
                 }
                 Err(error) => {
                     first_error.get_or_insert(error);

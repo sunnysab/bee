@@ -1343,8 +1343,12 @@ impl Node {
                 return Ok(Vec::new());
             }
             let result = self.forward_punch(raw, e.recipient, next, now);
-            if matches!(result, Err(Error::Invalid("NATIVE_RATE_LIMIT")))
-                && next == e.recipient
+            if matches!(
+                result,
+                Err(Error::Transport(
+                    bee_core::TransportError::NativeRateLimited
+                ))
+            ) && next == e.recipient
                 && let Some(epoch) = self.neighbor_epoch(next)
             {
                 self.hold_punch(raw, e, ingress, (wall, now), Some(epoch))?;
@@ -1696,7 +1700,7 @@ impl Node {
             }
             match self.forward_punch(&frame.bytes, frame.recipient, next, now) {
                 Ok(()) => self.record_relay_punch(envelope.id, now, "submitted"),
-                Err(Error::Invalid("NATIVE_RATE_LIMIT"))
+                Err(Error::Transport(bee_core::TransportError::NativeRateLimited))
                     if frame.egress_retry.is_none() && self.neighbor_epoch(next).is_some() =>
                 {
                     frame.egress_retry = self
@@ -2011,7 +2015,9 @@ impl Node {
             self.reserve_discovery_tuple(peer, endpoint.address)?;
             let packet = self.sign_packet(peer, peer, &ack, wall, now, Some(endpoint))?;
             if packet.bytes.len() > bytes.len() {
-                return Err(Error::Invalid("AMPLIFICATION_RESOURCE_LIMITED"));
+                return Err(Error::Transport(
+                    bee_core::TransportError::AmplificationLimited,
+                ));
             }
             self.transmit(&packet, now)?;
             self.punch_count(peer, true);
@@ -2120,6 +2126,7 @@ impl Node {
     ) {
         let outcome = match error {
             Error::Invalid(reason) => reason,
+            Error::Transport(reason) => reason.code(),
             Error::Io(_) => "IO_ERROR",
             _ => "RELAY_ERROR",
         };

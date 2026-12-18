@@ -102,7 +102,10 @@ fn reject_budget(
     failed: &AtomicBool,
     error: bee_core::Error,
 ) -> io::Error {
-    if matches!(&error, bee_core::Error::Invalid("NATIVE_RATE_LIMIT")) {
+    if matches!(
+        &error,
+        bee_core::Error::Transport(bee_core::TransportError::NativeRateLimited)
+    ) {
         failed.store(true, Ordering::Release);
     } else {
         permit.close();
@@ -3424,7 +3427,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            bee_core::Error::Invalid("NATIVE_RATE_LIMIT")
+            bee_core::Error::Transport(bee_core::TransportError::NativeRateLimited)
         ));
         assert!(!attempted, "the syscall must not run without a reservation");
         // A read that exceeds the shared budget closes the capability, as the adapter does.

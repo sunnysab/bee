@@ -222,7 +222,9 @@ impl Node {
             .paths
             .remote_capacity(path, route.generation, now)
         {
-            Some(bee_path::Capacity::Unusable) => Err(Error::Invalid("MTU_TOO_SMALL")),
+            Some(bee_path::Capacity::Unusable) => {
+                Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
+            }
             Some(bee_path::Capacity::Bytes(capacity)) => Ok(budget.min(usize::from(capacity))),
             None => Ok(budget),
         }
@@ -345,7 +347,7 @@ impl Node {
         if let Some(peer) = next
             && self.path_egress_budget(&request.hops, peer, now)? < budget
         {
-            return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+            return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
         }
         Ok(())
     }
@@ -396,7 +398,7 @@ impl Node {
             .session_epoch(target)
             .ok_or(Error::Invalid("SESSION_NOT_READY"))?;
         if self.path_runtime.paths.path_count() >= self.limits.paths {
-            return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::PathLimited));
         }
         #[cfg(test)]
         install_fault::run(install_fault::Stage::PathRandom, self, None)?;
@@ -423,7 +425,7 @@ impl Node {
         };
         self.path_runtime.paths.check_start(&request, &access)?;
         if self.pending.len() >= self.limits.pending {
-            return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::PendingLimited));
         }
         let next = request.hops[1];
         let endpoint = self.ready_data_endpoint(next, now, None)?;
@@ -440,7 +442,7 @@ impl Node {
             || !peer.output.can_take(bytes, now)
             || !self.output.can_take(bytes, now)
         {
-            return Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::OutputLimited));
         }
         if endpoint.tcp
             && let Some(edge) = self

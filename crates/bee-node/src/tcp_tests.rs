@@ -129,7 +129,7 @@ fn the_direct_carrier_count_is_bounded_by_the_transport_policy_ceiling() {
     let (second_frames, _keep) = stream::lab_pair(0).unwrap();
     assert!(matches!(
         node.attach_tcp(peer_id, 1, second, second_frames, WALL, 0),
-        Err(Error::Invalid("TCP_RESOURCE_LIMITED"))
+        Err(Error::Transport(bee_core::TransportError::TcpLimited))
     ));
 }
 

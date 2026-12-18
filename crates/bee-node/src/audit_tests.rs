@@ -157,15 +157,15 @@ fn a_peer_endpoint_must_be_a_unicast_tuple_and_never_a_duplicate() {
 fn only_a_refused_datagram_is_non_fatal_for_either_carrier() {
     // A permit answers with `NATIVE_*` and the direct policy with `POLICY_*`; both mean one
     // refused datagram, so neither may end the poll loop.
-    for code in [
-        "NATIVE_RATE_LIMIT",
-        "NATIVE_ACCEPT_DENIED",
-        "NATIVE_ENDPOINT_DENIED",
-        "POLICY_RATE_LIMIT",
-        "POLICY_ACCEPT_DENIED",
-        "POLICY_ENDPOINT_DENIED",
+    for error in [
+        Error::Transport(bee_core::TransportError::NativeRateLimited),
+        Error::Invalid("NATIVE_ACCEPT_DENIED"),
+        Error::Invalid("NATIVE_ENDPOINT_DENIED"),
+        Error::Transport(bee_core::TransportError::PolicyRateLimited),
+        Error::Invalid("POLICY_ACCEPT_DENIED"),
+        Error::Invalid("POLICY_ENDPOINT_DENIED"),
     ] {
-        assert!(datagram_refused(&Error::Invalid(code)), "{code}");
+        assert!(datagram_refused(&error), "{error:?}");
     }
     // A closed, misdeclared or unreadable carrier is not one refused datagram and stays fatal.
     for error in [
@@ -284,15 +284,21 @@ fn authenticated_udp_data_survives_an_empty_bucket_but_handshakes_and_probes_do_
     assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
     assert!(matches!(
         nodes[0].begin_neighbor(peer, WALL, 0),
-        Err(Error::Invalid("POLICY_RATE_LIMIT"))
+        Err(Error::Transport(
+            bee_core::TransportError::PolicyRateLimited
+        ))
     ));
     assert!(matches!(
         nodes[0].probe_all(WALL, 0),
-        Err(Error::Invalid("POLICY_RATE_LIMIT"))
+        Err(Error::Transport(
+            bee_core::TransportError::PolicyRateLimited
+        ))
     ));
     assert!(matches!(
         nodes[0].send_udp_checked(0, Some(peer), remote, &frames[0]),
-        Err(Error::Invalid("POLICY_RATE_LIMIT"))
+        Err(Error::Transport(
+            bee_core::TransportError::PolicyRateLimited
+        ))
     ));
 
     // 同一已验证地址上的重放和篡改仍要计费；其他地址也不能借原帧创建重绑定候选。
@@ -400,7 +406,7 @@ fn initial_ack_output_exhaustion_keeps_a_retriable_signed_response() {
     let id = request[9..25].try_into().unwrap();
     assert!(matches!(
         node.datagram(address, &mut request, WALL, 0, true),
-        Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+        Err(Error::Transport(bee_core::TransportError::OutputLimited))
     ));
     let cached = node
         .responses

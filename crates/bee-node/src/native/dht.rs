@@ -78,7 +78,7 @@ fn classify_core(error: &Error) -> FailureKind {
             | "NATIVE_ISOLATED_DHT_ENDPOINT_DENIED"
             | "NATIVE_ACCEPT_DENIED",
         ) => FailureKind::Target,
-        Error::Invalid("NATIVE_RATE_LIMIT") => FailureKind::Retry,
+        Error::Transport(bee_core::TransportError::NativeRateLimited) => FailureKind::Retry,
         _ => FailureKind::Fatal,
     }
 }
@@ -327,7 +327,9 @@ mod tests {
             assert_eq!(classify_core(&Error::Invalid(code)), FailureKind::Target);
         }
         assert_eq!(
-            classify_core(&Error::Invalid("NATIVE_RATE_LIMIT")),
+            classify_core(&Error::Transport(
+                bee_core::TransportError::NativeRateLimited
+            )),
             FailureKind::Retry
         );
         assert_eq!(

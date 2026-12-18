@@ -93,7 +93,7 @@ impl Node {
                 .signed_frame_budget(path, generation)?,
         );
         if bytes.len() > budget {
-            return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+            return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
         }
         self.check_data_access(path, peer, binding.action, now)?;
         self.path_runtime
@@ -120,7 +120,7 @@ impl Node {
                         0
                     };
                 if len > budget {
-                    return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+                    return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
                 }
                 match self
                     .path_runtime
@@ -128,10 +128,10 @@ impl Node {
                     .remote_capacity(path, generation, now)
                 {
                     Some(bee_path::Capacity::Unusable) => {
-                        return Err(Error::Invalid("MTU_TOO_SMALL"));
+                        return Err(Error::Transport(bee_core::TransportError::MtuTooSmall));
                     }
                     Some(bee_path::Capacity::Bytes(capacity)) if len > usize::from(capacity) => {
-                        return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+                        return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
                     }
                     _ => {}
                 }
@@ -146,7 +146,7 @@ impl Node {
                 epoch,
             } => {
                 if self.inbox.len() + self.peering.inbox_len() >= self.limits.inbox {
-                    return Err(Error::Invalid("INBOX_RESOURCE_LIMITED"));
+                    return Err(Error::Transport(bee_core::TransportError::InboxLimited));
                 }
                 if !self.session_engine.sessions.contains_key(&(source, epoch)) {
                     return Err(Error::Invalid("SESSION_NOT_FOUND"));
@@ -528,7 +528,7 @@ impl Node {
         let budget = self.effective_frame_budget(path, route, endpoint, now)?;
         let overhead = if hop_auth { 44 } else { 28 };
         if options.single_frame && packet.len() + overhead > budget {
-            return Err(Error::Invalid("MTU_TOO_SMALL"));
+            return Err(Error::Transport(bee_core::TransportError::MtuTooSmall));
         }
         let session = self
             .session_engine

@@ -1409,7 +1409,12 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
                         .get_ref()
                         .and_then(|inner| inner.downcast_ref::<Error>());
                     if refused.kind() != io::ErrorKind::PermissionDenied
-                        || !matches!(code, Some(Error::Invalid("NATIVE_RATE_LIMIT")))
+                        || !matches!(
+                            code,
+                            Some(Error::Transport(
+                                bee_core::TransportError::NativeRateLimited
+                            ))
+                        )
                     {
                         return Err(Error::Invalid("MAPPING_FIXTURE_RATE_LIMIT"));
                     }
@@ -1446,7 +1451,12 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<Error>());
         if refused.kind() != std::io::ErrorKind::PermissionDenied
-            || !matches!(code, Some(Error::Invalid("NATIVE_RATE_LIMIT")))
+            || !matches!(
+                code,
+                Some(Error::Transport(
+                    bee_core::TransportError::NativeRateLimited
+                ))
+            )
         {
             return Err(Error::Invalid("MAPPING_FIXTURE_RATE_LIMIT"));
         }
@@ -1519,7 +1529,10 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
         Ok(_) => return Err(Error::Invalid("MAPPING_FIXTURE_CONNECTION_LIMIT")),
         Err(error) => error,
     };
-    if !matches!(limit, Error::Invalid("NATIVE_CONNECTION_LIMIT")) {
+    if !matches!(
+        limit,
+        Error::Transport(bee_core::TransportError::NativeConnectionLimited)
+    ) {
         return Err(Error::Invalid("MAPPING_FIXTURE_CONNECTION_LIMIT"));
     }
     drop(leases.pop());

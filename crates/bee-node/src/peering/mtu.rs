@@ -68,7 +68,7 @@ impl Node {
     pub(super) fn peering_budget(&self, key: PmtuKey, ceiling: u16, now: u64) -> Result<usize> {
         let ceiling = ceiling.min(self.transports.link_limit(key.endpoint.socket));
         if ceiling < FRAME_BUDGET {
-            return Err(Error::Invalid("MTU_TOO_SMALL"));
+            return Err(Error::Transport(bee_core::TransportError::MtuTooSmall));
         }
         let Some(state) = self
             .transports
@@ -80,7 +80,7 @@ impl Node {
         };
         let cap = state.cap(now).min(ceiling);
         if cap < FRAME_BUDGET {
-            return Err(Error::Invalid("MTU_TOO_SMALL"));
+            return Err(Error::Transport(bee_core::TransportError::MtuTooSmall));
         }
         let confirmed = state
             .discovery
@@ -151,7 +151,7 @@ impl Node {
         #[cfg(not(target_os = "linux"))]
         let _ = now;
         if sent? != bytes.len() {
-            return Err(Error::Invalid("PARTIAL_DATAGRAM"));
+            return Err(Error::Transport(bee_core::TransportError::PartialDatagram));
         }
         #[cfg(target_os = "linux")]
         if bytes.len() > usize::from(FRAME_BUDGET) {
@@ -271,14 +271,18 @@ impl Node {
             }
             Kind::Ack => {
                 let Some(state) = self.transports.peering_mtu.get_mut(&key) else {
-                    return Some(Err(Error::Invalid("UNSOLICITED_PMTU_ACK")));
+                    return Some(Err(Error::Transport(
+                        bee_core::TransportError::PmtuUnsolicitedAck,
+                    )));
                 };
                 let discovery = &mut state.discovery;
                 let base = discovery
                     .pending
                     .is_some_and(|p| p.purpose == PmtuPurpose::Base);
                 if !discovery.ack(nonce, size, now) {
-                    return Some(Err(Error::Invalid("UNSOLICITED_PMTU_ACK")));
+                    return Some(Err(Error::Transport(
+                        bee_core::TransportError::PmtuUnsolicitedAck,
+                    )));
                 }
                 if base {
                     discovery.next_at = now;

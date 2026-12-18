@@ -919,7 +919,7 @@ fn path_and_inbox_caps_do_not_expand_or_replace_active_labels() {
     assert!(client.is_active(route, 0));
     assert!(matches!(
         client.install(vec![client.id(), server.id()], 60, WALL, 0),
-        Err(Error::Invalid("PATH_RESOURCE_LIMITED"))
+        Err(Error::Transport(bee_core::TransportError::PathLimited))
     ));
     let remote = Payload::Request(Request {
         path: [99; 16],
@@ -944,7 +944,7 @@ fn path_and_inbox_caps_do_not_expand_or_replace_active_labels() {
         .unwrap();
     assert!(matches!(
         server.datagram(client.addresses().unwrap()[0], &mut raw, WALL, 0, true),
-        Err(Error::Invalid("PATH_RESOURCE_LIMITED"))
+        Err(Error::Transport(bee_core::TransportError::PathLimited))
     ));
     assert_eq!(
         (

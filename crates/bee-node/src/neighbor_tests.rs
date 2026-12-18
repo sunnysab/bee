@@ -147,7 +147,10 @@ fn configured_neighbor_budget_rejects_1201_and_1452_without_allocating() {
         let before = nodes[0].stats.udp_sent_frames;
         let result = nodes[0].install_with_budget(hops, 60, frame_budget, WALL, 0);
         assert!(
-            matches!(result, Err(Error::Invalid("PATH_MTU_EXCEEDED"))),
+            matches!(
+                result,
+                Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))
+            ),
             "{frame_budget}: {result:?}"
         );
         assert_eq!(nodes[0].resources().paths, 0, "{frame_budget}");
@@ -208,7 +211,10 @@ fn missing_next_neighbor_outranks_an_undersized_previous_one() {
     // Both Neighbors exist, so the undersized carrier is the only remaining fault.
     let result = nodes[1].check_path_budget(&request(hops.clone(), 1452), 0);
     assert!(
-        matches!(result, Err(Error::Invalid("PATH_MTU_EXCEEDED"))),
+        matches!(
+            result,
+            Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))
+        ),
         "actual: {result:?}"
     );
     let result = nodes[1].check_path_budget(&request(hops, 1200), 0);

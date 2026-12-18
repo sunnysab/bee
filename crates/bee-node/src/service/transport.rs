@@ -570,7 +570,8 @@ impl Transport {
                 let classification = match &probed {
                     Ok(_) => "accepted".to_string(),
                     Err(Error::Invalid(code)) => format!("invalid:{code}"),
-                    Err(Error::Rpc(failure)) => format!("invalid:{}", failure.reason()),
+                    Err(Error::Transport(reason)) => format!("transport:{}", reason.code()),
+                    Err(Error::Rpc(failure)) => format!("{}:{}", failure.code(), failure.reason()),
                     Err(Error::Io(error)) => format!("io:{:?}", error.raw_os_error()),
                     Err(_) => "other".to_string(),
                 };
@@ -756,6 +757,7 @@ impl Transport {
                         )
                         .map_err(|error| match error {
                             Error::Invalid(code) => format!("attach:{code}"),
+                            Error::Transport(reason) => format!("attach:{}", reason.code()),
                             Error::Rpc(failure) => format!("attach:{}", failure.reason()),
                             Error::Io(io) => format!("attach:io:{:?}", io.raw_os_error()),
                             _ => "attach:other".into(),
@@ -1566,9 +1568,13 @@ mod tests {
             assert!(!attempt.ready(100_000));
         }
         // A closed capability or lease is authority, not a UDP transport failure.
-        for code in ["MEMBER_DENIED", "NATIVE_CLOSED", "NATIVE_RATE_LIMIT"] {
+        for error in [
+            Error::Invalid("MEMBER_DENIED"),
+            Error::Invalid("NATIVE_CLOSED"),
+            Error::Transport(bee_core::TransportError::NativeRateLimited),
+        ] {
             let mut attempt = Attempt::default();
-            attempt.observe_probe(Err(Error::Invalid(code)), 100);
+            attempt.observe_probe(Err(error), 100);
             assert_eq!(attempt.udp_started, None);
             assert_eq!(attempt.next, 100 + BACKOFF);
             assert!(!attempt.ready(100_000));

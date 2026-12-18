@@ -137,7 +137,7 @@ impl Node {
         let tag = key.send.tag(expected.path, route.generation, &frame)?;
         frame.extend(tag);
         if frame.len() > budget {
-            return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+            return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
         }
         self.transmit_on(
             route.next,
@@ -427,6 +427,7 @@ impl Node {
             self.send_bench_locked(path, message, now)
                 .map_err(|error| match error {
                     Error::Invalid(reason) => reason,
+                    Error::Transport(reason) => reason.code(),
                     Error::Rpc(failure) => failure.reason(),
                     _ => "BENCH_SEND_FAILED",
                 })

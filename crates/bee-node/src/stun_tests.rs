@@ -451,7 +451,7 @@ fn pending_observations_resource_and_request_rate_are_hard_caps() {
     assert_eq!(node.resources().stun_pending, 8);
     assert!(matches!(
         node.begin_stun(0, sinks[8].0, 0),
-        Err(Error::Invalid("STUN_RESOURCE_LIMITED"))
+        Err(Error::Transport(bee_core::TransportError::StunLimited))
     ));
     assert!(matches!(
         node.begin_stun(0, sinks[0].0, 0),
@@ -497,7 +497,7 @@ fn full_observation_table_refuses_a_ninth_server_without_evicting_a_live_one() {
     // The ninth server is refused before a probe is sent, because it could never be recorded.
     assert!(matches!(
         node.begin_stun(0, sinks[8].0, 7_000),
-        Err(Error::Invalid("STUN_RESOURCE_LIMITED"))
+        Err(Error::Transport(bee_core::TransportError::StunLimited))
     ));
     assert_eq!(node.resources().stun_pending, 0);
     assert_eq!(
@@ -561,7 +561,7 @@ fn a_reply_that_cannot_be_recorded_leaves_its_pending_and_the_table_intact() {
     let mut response = wire_stun::binding_success(&seventh, "127.0.0.1:42001".parse().unwrap());
     assert!(matches!(
         node.datagram_at(0, sinks[7].0, &mut response, WALL, 2_000, true),
-        Err(Error::Invalid("STUN_RESOURCE_LIMITED"))
+        Err(Error::Transport(bee_core::TransportError::StunLimited))
     ));
     assert_eq!(
         (
@@ -582,7 +582,7 @@ fn refused_send_publishes_no_pending_and_keeps_the_previous_observation() {
     node.output.tokens = 0;
     assert!(matches!(
         node.begin_stun(0, server, 0),
-        Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+        Err(Error::Transport(bee_core::TransportError::OutputLimited))
     ));
     assert_eq!(
         (
@@ -614,7 +614,7 @@ fn refused_send_publishes_no_pending_and_keeps_the_previous_observation() {
     node.output.last = 2_000;
     assert!(matches!(
         node.begin_stun(0, server, 2_000),
-        Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+        Err(Error::Transport(bee_core::TransportError::OutputLimited))
     ));
     assert_eq!(
         (

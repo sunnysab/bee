@@ -1385,7 +1385,10 @@ mod tests {
                 .initial(&mut client, node, &exhausted_frame, wall, now)
                 .unwrap_err();
             assert!(
-                matches!(err, Error::Invalid("NATIVE_RATE_LIMIT")),
+                matches!(
+                    err,
+                    Error::Transport(bee_core::TransportError::NativeRateLimited)
+                ),
                 "expected NATIVE_RATE_LIMIT, got {err:?}"
             );
             assert!(client.staged.is_none());
@@ -1413,7 +1416,9 @@ mod tests {
             assert!(client.staged.is_some());
             assert!(matches!(
                 permit.core().charge_control(1),
-                Err(Error::Invalid("NATIVE_RATE_LIMIT"))
+                Err(Error::Transport(
+                    bee_core::TransportError::NativeRateLimited
+                ))
             ));
         });
     }

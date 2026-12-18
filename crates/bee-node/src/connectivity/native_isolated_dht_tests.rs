@@ -1178,7 +1178,7 @@ fn hold_free_slots(permit: &HostPermit) -> Result<Vec<ConnectionLease>> {
     }
     // The loop only ends on a refusal, and it has to be the real quota gate.
     match permit.core().acquire_connection() {
-        Err(Error::Invalid("NATIVE_CONNECTION_LIMIT")) => Ok(held),
+        Err(Error::Transport(bee_core::TransportError::NativeConnectionLimited)) => Ok(held),
         _ => Err(Error::Invalid("NATIVE_LIFECYCLE_QUOTA")),
     }
 }

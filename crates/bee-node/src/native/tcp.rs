@@ -470,7 +470,7 @@ impl Write for GuardedTcp {
 fn inbound_lease(permit: &HostPermit) -> io::Result<ConnectionLease> {
     match permit.core().acquire_connection() {
         Ok(lease) => Ok(lease),
-        Err(bee_core::Error::Invalid("NATIVE_CONNECTION_LIMIT")) => {
+        Err(bee_core::Error::Transport(bee_core::TransportError::NativeConnectionLimited)) => {
             Err(io::ErrorKind::WouldBlock.into())
         }
         Err(error) => Err(denied(error)),

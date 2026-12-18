@@ -285,7 +285,7 @@ impl MemberPaths {
         }
         node.route_next(peer)?;
         if !self.targets.contains_key(&peer) && self.targets.len() >= 32 {
-            return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::PathLimited));
         }
         let target = self.targets.entry(peer).or_insert(MemberTarget {
             path: None,
@@ -516,7 +516,9 @@ fn transfer_tun(
                 });
                 bytes += size;
             }
-            Ok(Some(_)) => node.record_drop(Error::Invalid("PATH_RESOURCE_LIMITED")),
+            Ok(Some(_)) => {
+                node.record_drop(Error::Transport(bee_core::TransportError::PathLimited))
+            }
             Err(error) => node.record_drop(error),
         }
     }

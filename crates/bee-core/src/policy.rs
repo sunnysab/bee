@@ -11,7 +11,7 @@
 //! fixed-build native permit) without changing any protocol module.
 use crate::native::Protocol;
 use crate::transport::is_unicast_target;
-use crate::{Error, NodeId, Result};
+use crate::{Error, NodeId, Result, TransportError};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -65,19 +65,23 @@ pub(crate) fn spend_datagram(
     bytes: &mut u128,
     control: &mut u128,
     amount: usize,
-    code: &'static str,
+    error: TransportError,
 ) -> Result<()> {
     let cost = (amount as u128).saturating_mul(UNIT);
-    require(cost <= *bytes && UNIT <= *control, code)?;
+    if cost > *bytes || UNIT > *control {
+        return Err(error.into());
+    }
     *bytes -= cost;
     *control -= UNIT;
     Ok(())
 }
 
 /// Spend `amount` whole tokens from one bucket, failing closed when the balance is short.
-pub(crate) fn spend(balance: &mut u128, amount: usize, code: &'static str) -> Result<()> {
+pub(crate) fn spend(balance: &mut u128, amount: usize, error: TransportError) -> Result<()> {
     let cost = (amount as u128).saturating_mul(UNIT);
-    require(cost <= *balance, code)?;
+    if cost > *balance {
+        return Err(error.into());
+    }
     *balance -= cost;
     Ok(())
 }
@@ -300,14 +304,14 @@ impl DirectPolicy {
         } else {
             &mut state.bytes
         };
-        spend(balance, amount, "POLICY_RATE_LIMIT")
+        spend(balance, amount, TransportError::PolicyRateLimited)
     }
 
     /// Charge one datagram attempt (bytes plus one control object) atomically.
     fn charge_datagram_at(&self, amount: usize, now: Instant) -> Result<()> {
         let mut state = self.advance(self.lock()?, now)?;
         let DirectState { bytes, control, .. } = &mut *state;
-        spend_datagram(bytes, control, amount, "POLICY_RATE_LIMIT")
+        spend_datagram(bytes, control, amount, TransportError::PolicyRateLimited)
     }
 
     /// Reserve, execute and refund one write against the shared byte bucket.
@@ -317,7 +321,7 @@ impl DirectPolicy {
         amount: usize,
         write: &mut dyn FnMut() -> std::io::Result<usize>,
     ) -> Result<std::io::Result<usize>> {
-        spend(&mut state.bytes, amount, "POLICY_RATE_LIMIT")?;
+        spend(&mut state.bytes, amount, TransportError::PolicyRateLimited)?;
         let result = write();
         let sent = match &result {
             Ok(sent) if *sent > amount => {
@@ -454,7 +458,7 @@ impl TransportPolicy for DirectPolicy {
         let mut state = self.state()?;
         Self::require_identity(peer)?;
         Self::require_endpoint(remote)?;
-        spend(&mut state.bytes, amount, "POLICY_RATE_LIMIT")
+        spend(&mut state.bytes, amount, TransportError::PolicyRateLimited)
     }
 
     fn charge_control(&self, amount: usize) -> Result<()> {
@@ -675,7 +679,7 @@ mod tests {
         }
         assert!(matches!(
             policy.check_peer_and_charge_bytes(Protocol::Udp, [7; 32], valid, full_bucket + 1),
-            Err(Error::Invalid("POLICY_RATE_LIMIT"))
+            Err(Error::Transport(TransportError::PolicyRateLimited))
         ));
         policy
             .check_peer_and_charge_bytes(Protocol::Udp, [7; 32], valid, full_bucket)
@@ -698,12 +702,12 @@ mod tests {
             .expect("a full bucket holds the whole rate");
         assert!(matches!(
             policy.charge(1, false, tick),
-            Err(Error::Invalid("POLICY_RATE_LIMIT"))
+            Err(Error::Transport(TransportError::PolicyRateLimited))
         ));
         policy.charge(2, true, tick).unwrap();
         assert!(matches!(
             policy.charge_datagram_at(0, tick),
-            Err(Error::Invalid("POLICY_RATE_LIMIT"))
+            Err(Error::Transport(TransportError::PolicyRateLimited))
         ));
         // One byte per hundred milliseconds at ten bytes per second, and no control credit,
         // because two control objects per second need half a second to refill.
@@ -711,7 +715,7 @@ mod tests {
         policy.charge(1, false, later).unwrap();
         assert!(matches!(
             policy.charge(1, false, later),
-            Err(Error::Invalid("POLICY_RATE_LIMIT"))
+            Err(Error::Transport(TransportError::PolicyRateLimited))
         ));
 
         // A partial send refunds exactly the unsent remainder and nothing more.
@@ -729,7 +733,7 @@ mod tests {
         policy.charge(7, false, tick).unwrap();
         assert!(matches!(
             policy.charge(1, false, tick),
-            Err(Error::Invalid("POLICY_RATE_LIMIT"))
+            Err(Error::Transport(TransportError::PolicyRateLimited))
         ));
 
         // An over-reported syscall fails closed without crediting the phantom bytes.

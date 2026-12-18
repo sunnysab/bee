@@ -375,7 +375,9 @@ impl Bridge {
                         node.send_peering_ip(context, &error, wall, now)?;
                         self.stats.sent += 1;
                     }
-                    return Err(Error::Invalid("PEERING_MTU_EXCEEDED"));
+                    return Err(Error::Transport(
+                        bee_core::TransportError::PeeringMtuExceeded,
+                    ));
                 }
                 write_tun(self.host.as_mut(), &received.packet)?;
             }
@@ -480,7 +482,9 @@ impl Bridge {
 
 fn check_len(packet: &[u8], mtu: usize) -> Result<()> {
     if packet.len() > mtu {
-        return Err(Error::Invalid("PEERING_MTU_EXCEEDED"));
+        return Err(Error::Transport(
+            bee_core::TransportError::PeeringMtuExceeded,
+        ));
     }
     Ok(())
 }

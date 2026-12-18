@@ -1055,7 +1055,7 @@ impl Node {
         let mtu_blocked = path.zip(entry.remote_ready).is_some_and(|(path, ready)| {
             matches!(
                 self.peering_budget(path, ready.budget, now),
-                Err(Error::Invalid("MTU_TOO_SMALL"))
+                Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
             )
         });
         let payload = Keepalive::probe(entry.instance.handshake_id, mtu_blocked)?;
@@ -2255,7 +2255,7 @@ impl Node {
             frame,
         )? != frame.len()
         {
-            return Err(Error::Invalid("PARTIAL_DATAGRAM"));
+            return Err(Error::Transport(bee_core::TransportError::PartialDatagram));
         }
         self.stats.udp_sent_frames += 1;
         self.telemetry.tx(endpoint.kind(), frame.len(), true);
@@ -2447,7 +2447,7 @@ impl Node {
             return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
         }
         if self.inbox.len() + self.peering.inbox.len() >= self.limits.inbox {
-            return Err(Error::Invalid("INBOX_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::InboxLimited));
         }
         #[cfg(target_os = "linux")]
         self.native_io.check_ingress(
@@ -6417,7 +6417,9 @@ mod tests {
             a.datagram_at(0, source, &mut ack, WALL, now, true).unwrap();
             assert!(matches!(
                 a.datagram_at(0, source, &mut ack, WALL, now, true),
-                Err(Error::Invalid("UNSOLICITED_PMTU_ACK"))
+                Err(Error::Transport(
+                    bee_core::TransportError::PmtuUnsolicitedAck
+                ))
             ));
         }
         exchange(&mut a, &mut b, &packet(1280), 2001);

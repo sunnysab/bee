@@ -107,7 +107,9 @@ pub(crate) fn validate_forwarding_mtu(mtu: usize, member_fragmentation: bool) ->
         || mtu.div_ceil(chunk) > bee_wire::fragment::MAX_FRAGMENTS
         || (mtu > whole && !member_fragmentation)
     {
-        return Err(Error::Invalid("PEERING_MTU_UNSUPPORTED"));
+        return Err(Error::Transport(
+            bee_core::TransportError::PeeringMtuUnsupported,
+        ));
     }
     Ok(())
 }
@@ -982,7 +984,9 @@ impl Node {
             - bee_wire::HOP_TAG_LEN;
         if self.transports.tun_mtu > whole && !(channel.local_fragmentation && remote_fragmentation)
         {
-            return Err(Error::Invalid("PEERING_MTU_UNSUPPORTED"));
+            return Err(Error::Transport(
+                bee_core::TransportError::PeeringMtuUnsupported,
+            ));
         }
         // 连接跟踪只会缩短截止时间，不能把可轮换的证书期限固定到整条连接。
         // 每代证书和密钥期限由 live 逐包校验。
@@ -1213,7 +1217,7 @@ impl Node {
             payload,
         )? != bytes.len()
         {
-            return Err(Error::Invalid("PARTIAL_DATAGRAM"));
+            return Err(Error::Transport(bee_core::TransportError::PartialDatagram));
         }
         self.stats.udp_sent_frames += 1;
         self.telemetry.tx(endpoint.kind(), bytes.len(), true);
@@ -1554,7 +1558,9 @@ impl Node {
                     .retry(*parsed.network, endpoint.address, id, wall)?
                     .encode()?;
                 if retry.len() > bytes.len() {
-                    return Err(Error::Invalid("AMPLIFICATION_RESOURCE_LIMITED"));
+                    return Err(Error::Transport(
+                        bee_core::TransportError::AmplificationLimited,
+                    ));
                 }
                 self.peering_send(
                     &peer.config.trust,
@@ -2011,7 +2017,7 @@ impl Node {
             active
         };
         if self.inbox.len() + self.peering.inbox.len() >= self.limits.inbox {
-            return Err(Error::Invalid("INBOX_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::InboxLimited));
         }
         let trust = &peer.config.trust;
         let (source, epoch, len) = self.path_runtime.paths.labels.receive_peering(

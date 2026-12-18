@@ -34,6 +34,7 @@ pub mod session;
 mod store_error;
 pub mod topology;
 pub mod transport;
+mod transport_error;
 pub type NodeId = [u8; 32];
 pub type NetworkId = [u8; 6];
 pub type PathId = [u8; 16];
@@ -42,6 +43,7 @@ pub use host_error::HostError;
 pub use peering::{PeerContextId, SessionScope};
 pub use rpc_failure::RpcFailure;
 pub use store_error::StoreError;
+pub use transport_error::TransportError;
 pub type Result<T> = std::result::Result<T, Error>;
 
 fn sync_directory(path: &std::path::Path) -> std::io::Result<()> {
@@ -174,6 +176,8 @@ pub enum Error {
     Store(#[from] StoreError),
     #[error(transparent)]
     Capacity(#[from] CapacityError),
+    #[error(transparent)]
+    Transport(#[from] TransportError),
     /// 对外仅显示稳定错误码。底层原因可能含有路径或响应字段。
     #[error("{}", operation.code())]
     OutcomeUnknown {
@@ -204,6 +208,7 @@ impl Error {
             Self::Host(reason) => reason.code(),
             Self::Store(reason) => reason.code(),
             Self::Capacity(reason) => reason.code(),
+            Self::Transport(reason) => reason.code(),
             Self::Identifier(reason) => reason.code(),
             Self::Rpc(reason) => reason.reason(),
             Self::OutcomeUnknown { operation, .. } => operation.code(),

@@ -337,7 +337,9 @@ impl Node {
                     && e.bench_supported_with_limit(raw, self.control_carrier_limit(endpoint))?;
                 let peer_pmtu = admitted.peer_pmtu();
                 if !neighbor_mode && peer_pmtu.is_some() {
-                    return Err(Error::Invalid("PMTU_READY_REQUIRES_NEIGHBOR"));
+                    return Err(Error::Transport(
+                        bee_core::TransportError::PmtuReadyRequiresNeighbor,
+                    ));
                 }
                 self.signal_at(
                     e,
@@ -355,7 +357,7 @@ impl Node {
                 reference,
             } => {
                 if *capacity != 0 && !(1200..=1472).contains(capacity) {
-                    return Err(Error::Invalid("BAD_PATH_MTU_CAPACITY"));
+                    return Err(Error::Transport(bee_core::TransportError::PathMtuCapacity));
                 }
                 if e.recipient != self.id() || e.origin != ingress {
                     return Err(Error::Invalid("BAD_INGRESS"));
@@ -478,7 +480,7 @@ impl Node {
                         })
                         && self.next_hop_budget(*next, now)? < usize::from(budget)
                     {
-                        return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+                        return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
                     }
                 }
                 let neighbors = self.links(now);

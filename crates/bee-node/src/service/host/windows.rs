@@ -259,7 +259,7 @@ impl Host {
                         node.check_management_access(peer, true, Some(now))?;
                         let bytes = self.waiting_bytes + packet.capacity();
                         if self.waiting.len() >= MAX_WAITING_PACKETS || bytes > MAX_WAITING_BYTES {
-                            return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
+                            return Err(Error::Transport(bee_core::TransportError::PathLimited));
                         }
                         self.waiting.push(WaitingPacket {
                             deadline: now.saturating_add(PATH_WAIT_MS),

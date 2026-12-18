@@ -796,7 +796,9 @@ pub(crate) mod socket_test {
                             remote,
                             UdpPayload::Metered(&[0; 512])
                         ),
-                        Err(Error::Invalid("NATIVE_RATE_LIMIT"))
+                        Err(Error::Transport(
+                            bee_core::TransportError::NativeRateLimited
+                        ))
                     ));
                     assert_eq!(spy.borrow().io.sendto, 0);
                     permit

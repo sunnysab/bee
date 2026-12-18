@@ -382,7 +382,9 @@ impl Node {
                 .min(target_until);
             let mut budget = runtime.paths.signed_frame_budget(path, generation)?;
             match runtime.paths.remote_capacity(path, generation, now) {
-                Some(bee_path::Capacity::Unusable) => return Err(Error::Invalid("MTU_TOO_SMALL")),
+                Some(bee_path::Capacity::Unusable) => {
+                    return Err(Error::Transport(bee_core::TransportError::MtuTooSmall));
+                }
                 Some(bee_path::Capacity::Bytes(limit)) => budget = budget.min(limit),
                 None => {}
             }

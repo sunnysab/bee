@@ -1095,7 +1095,10 @@ impl Node {
             .iter()
             .filter_map(|path| {
                 let error = path.transport(self, now).err()?;
-                mtu_too_small |= matches!(error, Error::Invalid("MTU_TOO_SMALL"));
+                mtu_too_small |= matches!(
+                    error,
+                    Error::Transport(bee_core::TransportError::MtuTooSmall)
+                );
                 Some(path.id)
             })
             .collect();
@@ -1109,7 +1112,9 @@ impl Node {
         }
         if self.is_aggregate_flow(flow) {
             if packet.len() > 1156 {
-                return Err(Error::Invalid("AGGREGATE_MTU_UNSUPPORTED"));
+                return Err(Error::Transport(
+                    bee_core::TransportError::AggregateMtuUnsupported,
+                ));
             }
             for path in &self
                 .enrollment
@@ -1136,7 +1141,9 @@ impl Node {
                 if packet.len() + 44 > budget
                     || !matches!(route.mode, bee_core::control::IngressMode::HopAuth { .. })
                 {
-                    return Err(Error::Invalid("AGGREGATE_MTU_UNSUPPORTED"));
+                    return Err(Error::Transport(
+                        bee_core::TransportError::AggregateMtuUnsupported,
+                    ));
                 }
             }
         }
@@ -1156,7 +1163,7 @@ impl Node {
             .select_packet(peer, flow, epoch, packet.len(), now)
             .map_err(|error| match error {
                 Error::Invalid("NO_VALIDATED_PATH") if mtu_too_small => {
-                    Error::Invalid("MTU_TOO_SMALL")
+                    Error::Transport(bee_core::TransportError::MtuTooSmall)
                 }
                 other => other,
             })?;
@@ -1673,7 +1680,8 @@ impl Node {
                         p.family.is_none()
                             || matches!(
                                 p.transport(self, now),
-                                Ok(_) | Err(Error::Invalid("MTU_TOO_SMALL"))
+                                Ok(_)
+                                    | Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
                             )
                     }
                     Some(_) if backing_off => {
@@ -2269,12 +2277,14 @@ fn plan_constraints(rule: Option<Effective>) -> Result<PlanConstraints> {
 
 fn local_send_error(error: &Error) -> bool {
     match error {
+        Error::Transport(
+            bee_core::TransportError::PathMtuExceeded
+            | bee_core::TransportError::OutputLimited
+            | bee_core::TransportError::MtuTooSmall,
+        ) => true,
         Error::Invalid(reason) => matches!(
             *reason,
-            "OUTPUT_RESOURCE_LIMITED"
-                | "MTU_TOO_SMALL"
-                | "PATH_MTU_EXCEEDED"
-                | "FRAGMENTATION_NOT_NEGOTIATED"
+            "FRAGMENTATION_NOT_NEGOTIATED"
                 | "UDP_ASYNC_ERROR"
                 | "PEERING_MEMBER_EGRESS_DENIED"
                 | "PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"

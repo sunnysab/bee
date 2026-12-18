@@ -23,9 +23,9 @@ impl Node {
         if self.udp_pmtu_key(key.peer, key.endpoint, now) != Some(key) {
             return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
         }
-        let peer_max = self
-            .pmtu_capability(key)
-            .ok_or(Error::Invalid("PMTU_NOT_NEGOTIATED"))?;
+        let peer_max = self.pmtu_capability(key).ok_or(Error::Transport(
+            bee_core::TransportError::PmtuNotNegotiated,
+        ))?;
         let local = self
             .transports
             .neighbors
@@ -197,7 +197,9 @@ impl Node {
             self.path_runtime
                 .check_policy_family(next, endpoint.address.is_ipv6())?;
             if endpoint.tcp || !self.transports.pmtu_platform_ready(endpoint.socket) {
-                return Err(Error::Invalid("PMTU_PLATFORM_DISABLED"));
+                return Err(Error::Transport(
+                    bee_core::TransportError::PmtuPlatformDisabled,
+                ));
             }
             let packet = bee_wire::pmtu::Packet::decode(bytes)?;
             let key = self
@@ -207,17 +209,21 @@ impl Node {
                 bee_wire::pmtu::Kind::Request => self.pmtu_capability(key),
                 bee_wire::pmtu::Kind::Ack => self.local_pmtu_capability(key),
             }
-            .ok_or(Error::Invalid("PMTU_NOT_NEGOTIATED"))?;
+            .ok_or(Error::Transport(
+                bee_core::TransportError::PmtuNotNegotiated,
+            ))?;
             let session = self
                 .session_engine
                 .hop_keys
                 .get(&(next, key.hop_epoch))
-                .ok_or(Error::Invalid("PMTU_NOT_NEGOTIATED"))?;
+                .ok_or(Error::Transport(
+                    bee_core::TransportError::PmtuNotNegotiated,
+                ))?;
             if packet.epoch() != &key.hop_epoch
                 || (packet.kind() == bee_wire::pmtu::Kind::Request
                     && packet.measured_len() > peer_max)
             {
-                return Err(Error::Invalid("BAD_PMTU_CONTEXT"));
+                return Err(Error::Transport(bee_core::TransportError::PmtuContext));
             }
             session
                 .send
@@ -226,7 +232,7 @@ impl Node {
         if kind == FrameKind::Data {
             let budget = self.outbound_budget(next, endpoint, now)?;
             if bytes.len() > budget {
-                return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+                return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
             }
         }
         let peer = self
@@ -240,7 +246,7 @@ impl Node {
         if kind != FrameKind::Data
             && (!peer.output.take(bytes.len(), now) || !self.output.take(bytes.len(), now))
         {
-            return Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::OutputLimited));
         }
         if self.transports.udp_local(endpoint.socket)?.is_ipv6() != address.is_ipv6() {
             return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
@@ -278,7 +284,7 @@ impl Node {
                     .observed_udp_limit(next, endpoint, now)
                     .is_some_and(|limit| bytes.len() > limit)
                 {
-                    return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+                    return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
                 }
             }
             if kind == FrameKind::Pmtu
@@ -289,7 +295,7 @@ impl Node {
                     .ok_or(Error::Invalid("INGRESS_NOT_VALIDATED"))?;
                 let (_, cap) = self.pmtu_bounds(key, now)?;
                 if bytes.len() > usize::from(cap) {
-                    return Err(Error::Invalid("PATH_MTU_EXCEEDED"));
+                    return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
                 }
             }
             let key = match kind {
@@ -363,7 +369,7 @@ impl Node {
                 }
             };
             if count == 0 {
-                return Err(Error::Invalid("PARTIAL_DATAGRAM"));
+                return Err(Error::Transport(bee_core::TransportError::PartialDatagram));
             }
             #[cfg(target_os = "linux")]
             if let Some(key) = key {
@@ -442,7 +448,7 @@ impl Node {
         self.path_runtime.paths.observe_time(wall, now / 1000);
         self.trust.member(&self.id())?;
         if payload.needs_ack() && self.pending.len() >= self.limits.pending {
-            return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::PendingLimited));
         }
         let family = self
             .path_runtime
@@ -618,7 +624,7 @@ impl Node {
                     let id = bytes[9..25].try_into().expect("validated header");
                     if self.pending.len() >= self.limits.pending && !self.pending.contains_key(&id)
                     {
-                        return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
+                        return Err(Error::Transport(bee_core::TransportError::PendingLimited));
                     }
                     let family = self
                         .path_runtime

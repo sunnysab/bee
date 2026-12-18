@@ -48,7 +48,7 @@ pub fn inner_ip_mtu(egresses: impl IntoIterator<Item = (usize, bool)>) -> Option
 pub fn udp_budget(mtu: usize, ipv6: bool) -> Result<usize> {
     let budget = udp_payload_limit(mtu, ipv6);
     if budget < DATA_FRAME_MIN {
-        return Err(Error::Invalid("MTU_TOO_SMALL"));
+        return Err(Error::Transport(crate::TransportError::MtuTooSmall));
     }
     Ok(budget)
 }
@@ -77,7 +77,7 @@ pub fn frame_budget(
         (TransportKind::Udp4 | TransportKind::Udp6, None) => Ok(DATA_FRAME_MIN),
         // A declared link below the floor is refused instead of pretended usable.
         (TransportKind::Tcp4 | TransportKind::Tcp6, Some(mtu)) if mtu < DATA_FRAME_MIN => {
-            Err(Error::Invalid("MTU_TOO_SMALL"))
+            Err(Error::Transport(crate::TransportError::MtuTooSmall))
         }
         (TransportKind::Tcp4 | TransportKind::Tcp6, _) => Ok(DATA_FRAME_MAX),
     }
@@ -159,7 +159,7 @@ mod tests {
             assert_eq!(mtu.saturating_sub(if ipv6 { 48 } else { 28 }), budget);
             assert!(matches!(
                 udp_budget(mtu, ipv6),
-                Err(Error::Invalid("MTU_TOO_SMALL"))
+                Err(Error::Transport(crate::TransportError::MtuTooSmall))
             ));
         }
     }
@@ -213,12 +213,12 @@ mod tests {
         for (kind, address) in [(Udp4, v4), (Udp6, v6)] {
             assert!(matches!(
                 frame_budget(Some(1199), address, address, kind),
-                Err(Error::Invalid("MTU_TOO_SMALL"))
+                Err(Error::Transport(crate::TransportError::MtuTooSmall))
             ));
         }
         assert!(matches!(
             frame_budget(Some(0), v4, v4, Tcp4),
-            Err(Error::Invalid("MTU_TOO_SMALL"))
+            Err(Error::Transport(crate::TransportError::MtuTooSmall))
         ));
     }
 

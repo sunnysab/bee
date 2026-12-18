@@ -275,7 +275,7 @@ fn failed_initial_send_rolls_back_only_its_discovered_attempt() -> Result<()> {
     nodes[0].output.tokens = 0;
     assert!(matches!(
         nodes[0].begin_discovered_neighbor(second, second_address, WALL, 0),
-        Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+        Err(Error::Transport(bee_core::TransportError::OutputLimited))
     ));
     assert_eq!(nodes[0].stats.udp_sent_frames, sent);
     assert_eq!(nodes[0].pending.len(), 1);

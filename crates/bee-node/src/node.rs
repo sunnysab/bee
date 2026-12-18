@@ -880,13 +880,13 @@ mod node_flow_tests {
             let limit = std::mem::replace(&mut node.limits.pending, pending);
             assert!(matches!(
                 node.datagram(source, &mut frame, WALL, 0, true),
-                Err(Error::Invalid("PENDING_RESOURCE_LIMITED"))
+                Err(Error::Transport(bee_core::TransportError::PendingLimited))
             ));
             node.limits.pending = limit;
             let output = std::mem::replace(&mut node.output, Bucket::new(0, 0));
             assert!(matches!(
                 node.datagram(source, &mut frame, WALL, 0, true),
-                Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+                Err(Error::Transport(bee_core::TransportError::OutputLimited))
             ));
             node.output = output;
             assert_eq!(node.stats.udp_sent_frames, before, "no early ACK");
@@ -937,7 +937,7 @@ mod node_flow_tests {
         let output = std::mem::replace(&mut a.output, Bucket::new(0, 0));
         assert!(matches!(
             a.datagram(source, &mut second, WALL, 0, true),
-            Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+            Err(Error::Transport(bee_core::TransportError::OutputLimited))
         ));
         a.output = output;
         assert!(!a.live(0).contains(&b.id()));

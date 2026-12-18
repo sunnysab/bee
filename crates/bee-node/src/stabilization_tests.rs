@@ -45,7 +45,10 @@ fn ipv4_profile_cannot_authorize_an_ipv6_oversized_egress() {
         );
     }
     assert!(
-        matches!(result, Err(Error::Invalid("PATH_MTU_EXCEEDED"))),
+        matches!(
+            result,
+            Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))
+        ),
         "actual: {result:?}"
     );
 }

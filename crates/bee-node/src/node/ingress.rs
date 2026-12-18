@@ -273,25 +273,28 @@ impl Node {
             let packet = bee_wire::pmtu::Packet::decode(bytes)?;
             match packet.kind() {
                 bee_wire::pmtu::Kind::Request => {
-                    let maximum = self
-                        .local_pmtu_capability(key)
-                        .ok_or(Error::Invalid("PMTU_NOT_NEGOTIATED"))?;
+                    let maximum = self.local_pmtu_capability(key).ok_or(Error::Transport(
+                        bee_core::TransportError::PmtuNotNegotiated,
+                    ))?;
                     if packet.measured_len() > maximum {
-                        return Err(Error::Invalid("BAD_PMTU_CONTEXT"));
+                        return Err(Error::Transport(bee_core::TransportError::PmtuContext));
                     }
                 }
                 bee_wire::pmtu::Kind::Ack => {
-                    self.pmtu_capability(key)
-                        .ok_or(Error::Invalid("PMTU_NOT_NEGOTIATED"))?;
+                    self.pmtu_capability(key).ok_or(Error::Transport(
+                        bee_core::TransportError::PmtuNotNegotiated,
+                    ))?;
                 }
             }
             let session = self
                 .session_engine
                 .hop_keys
                 .get(&(peer, key.hop_epoch))
-                .ok_or(Error::Invalid("PMTU_NOT_NEGOTIATED"))?;
+                .ok_or(Error::Transport(
+                    bee_core::TransportError::PmtuNotNegotiated,
+                ))?;
             if packet.epoch() != &key.hop_epoch {
-                return Err(Error::Invalid("BAD_PMTU_CONTEXT"));
+                return Err(Error::Transport(bee_core::TransportError::PmtuContext));
             }
             session
                 .receive
@@ -314,10 +317,14 @@ impl Node {
                         .pmtud
                         .get_mut(&(peer, arrival))
                         .filter(|state| state.key == key)
-                        .ok_or(Error::Invalid("UNSOLICITED_PMTU_ACK"))?;
+                        .ok_or(Error::Transport(
+                            bee_core::TransportError::PmtuUnsolicitedAck,
+                        ))?;
                     state.sync_bounds(hard, cap, now);
                     if !state.ack(nonce, size, now) {
-                        return Err(Error::Invalid("UNSOLICITED_PMTU_ACK"));
+                        return Err(Error::Transport(
+                            bee_core::TransportError::PmtuUnsolicitedAck,
+                        ));
                     }
                     return Ok(());
                 }
@@ -442,7 +449,9 @@ impl Node {
                         if retry.len() > bytes.len().saturating_mul(3)
                             || !self.output.take(retry.len(), now)
                         {
-                            return Err(Error::Invalid("AMPLIFICATION_RESOURCE_LIMITED"));
+                            return Err(Error::Transport(
+                                bee_core::TransportError::AmplificationLimited,
+                            ));
                         }
                         #[cfg(target_os = "linux")]
                         self.check_host_endpoint(address.ip())?;
@@ -461,7 +470,9 @@ impl Node {
                             if self.send_udp_checked(socket_index, None, address, &retry)?
                                 != retry.len()
                             {
-                                return Err(Error::Invalid("PARTIAL_DATAGRAM"));
+                                return Err(Error::Transport(
+                                    bee_core::TransportError::PartialDatagram,
+                                ));
                             }
                             self.stats.udp_sent_frames += 1;
                         }
@@ -919,7 +930,7 @@ impl Node {
                         || self.path_runtime.routes.len() >= 4096
                     {
                         self.replay.forget(&envelope);
-                        return Err(Error::Invalid("NEIGHBOR_RESOURCE_LIMITED"));
+                        return Err(Error::Transport(bee_core::TransportError::NeighborLimited));
                     }
                     if !unconfigured_native && let Err(error) = self.add_peer(peer, vec![address]) {
                         self.replay.forget(&envelope);
@@ -1172,7 +1183,7 @@ impl Node {
             if !self.path_runtime.paths.contains_path(path)
                 && self.path_runtime.paths.path_count() >= self.limits.paths
             {
-                return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
+                return Err(Error::Transport(bee_core::TransportError::PathLimited));
             }
             if matches!(payload, Payload::Request(_) | Payload::Offer { .. })
                 && self.path_runtime.paths.labels.occupied() >= self.limits.labels
@@ -1193,7 +1204,7 @@ impl Node {
             self.session_engine
                 .check_initial_capacity(*id, &self.peering.member_limits(&self.limits))?;
             if self.pending.len() >= self.limits.pending {
-                return Err(Error::Invalid("PENDING_RESOURCE_LIMITED"));
+                return Err(Error::Transport(bee_core::TransportError::PendingLimited));
             }
         }
         Ok(())

@@ -363,7 +363,7 @@ impl Node {
         if !self.transports.tcp.contains_key(&(socket, address))
             && self.transports.tcp.len() >= ceiling
         {
-            return Err(Error::Invalid("TCP_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::TcpLimited));
         }
         self.install_tcp(peer, socket, address, Carrier::Lab(transport), wall, now);
         Ok(())
@@ -426,7 +426,7 @@ impl Node {
             if !node.transports.tcp.contains_key(&(socket, address))
                 && node.transports.tcp.len() >= node.limits.neighbors * 2
             {
-                return Err(Error::Invalid("TCP_RESOURCE_LIMITED"));
+                return Err(Error::Transport(bee_core::TransportError::TcpLimited));
             }
             node.install_tcp(
                 peer,
@@ -549,7 +549,7 @@ impl Node {
             if !node.transports.tcp.contains_key(&(socket, address))
                 && node.transports.tcp.len() >= ceiling
             {
-                return Err(Error::Invalid("TCP_RESOURCE_LIMITED"));
+                return Err(Error::Transport(bee_core::TransportError::TcpLimited));
             }
             node.install_tcp(
                 peer,

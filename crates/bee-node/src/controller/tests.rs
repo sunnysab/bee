@@ -673,7 +673,7 @@ fn managed_raise_with_real_reports(case: RaiseCase) {
         node.limits.paths = node.path_runtime.paths.path_count();
         assert!(matches!(
             node.reconcile_mtu_replacement(peer, &mut target, epoch, WALL + 26, 26_601),
-            Err(Error::Invalid("PATH_RESOURCE_LIMITED"))
+            Err(Error::Transport(bee_core::TransportError::PathLimited))
         ));
         assert_eq!(target.paths[0].last_raise_attempt_ms, Some(26_601));
         assert_eq!(target.paths[0].pressure, Some(pressure));
@@ -902,7 +902,7 @@ fn aggregate_preflight_rejects_unusable_remote_capacity_on_other_path() {
     let queue = node.aggregate_queue(5000);
     assert!(matches!(
         node.send_mesh(peer, flow, &packet, 8, 5000),
-        Err(Error::Invalid("MTU_TOO_SMALL"))
+        Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
     ));
     assert_eq!(node.stats.sent_data, sent);
     assert_eq!(node.aggregate_queue(5000), queue);
@@ -1617,8 +1617,14 @@ fn install_admission_failures_do_not_allocate_sign_or_send() {
         }
         let result = node.install(vec![source, peer], 60, WALL + 5, 5000);
         let expected = match stage {
-            Pending => matches!(result, Err(Error::Invalid("PENDING_RESOURCE_LIMITED"))),
-            Output => matches!(result, Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))),
+            Pending => matches!(
+                result,
+                Err(Error::Transport(bee_core::TransportError::PendingLimited))
+            ),
+            Output => matches!(
+                result,
+                Err(Error::Transport(bee_core::TransportError::OutputLimited))
+            ),
             TcpCarrier => {
                 matches!(&result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock && error.to_string() == "STREAM_BACKPRESSURE")
             }
@@ -1769,7 +1775,7 @@ fn an_output_rejected_install_cannot_retransmit_into_an_unregistered_active_path
     let result = node.install(vec![node.id(), peer], 60, WALL + 5, 5000);
     assert!(matches!(
         result,
-        Err(Error::Invalid("OUTPUT_RESOURCE_LIMITED"))
+        Err(Error::Transport(bee_core::TransportError::OutputLimited))
     ));
     let requests: BTreeSet<_> = new_install_controls(node, &pending, "output admission")
         .filter_map(|payload| match payload {

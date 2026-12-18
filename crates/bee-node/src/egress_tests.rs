@@ -238,7 +238,7 @@ fn the_send_guard_admits_an_exact_budget_frame_and_refuses_one_more_byte() {
     over.push(0);
     assert!(matches!(
         emit(&mut nodes, 0, p, &over, 1_020),
-        Err(Error::Invalid("PATH_MTU_EXCEEDED"))
+        Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))
     ));
     assert_eq!(
         (
@@ -443,6 +443,6 @@ fn authenticated_rebinding_does_not_inherit_the_old_tuples_large_mtu() {
     let hops = vec![nodes[1].id(), source];
     assert!(matches!(
         nodes[1].install_with_budget(hops, 60, 1452, WALL + 2, 2_001),
-        Err(Error::Invalid("PATH_MTU_EXCEEDED"))
+        Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))
     ));
 }

@@ -234,11 +234,12 @@ fn validated_native_direct(
 fn datagram_refused(error: &Error) -> bool {
     matches!(
         error,
-        Error::Invalid(
-            "NATIVE_RATE_LIMIT"
-                | "NATIVE_ACCEPT_DENIED"
+        Error::Transport(
+            bee_core::TransportError::NativeRateLimited
+                | bee_core::TransportError::PolicyRateLimited
+        ) | Error::Invalid(
+            "NATIVE_ACCEPT_DENIED"
                 | "NATIVE_ENDPOINT_DENIED"
-                | "POLICY_RATE_LIMIT"
                 | "POLICY_ACCEPT_DENIED"
                 | "POLICY_ENDPOINT_DENIED"
         )

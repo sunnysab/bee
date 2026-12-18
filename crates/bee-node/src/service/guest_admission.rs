@@ -154,7 +154,9 @@ impl Node {
                 .encode()?
                 .to_vec();
             if retry.len() > frame.len().saturating_mul(3) {
-                return Err(Error::Invalid("AMPLIFICATION_RESOURCE_LIMITED"));
+                return Err(Error::Transport(
+                    bee_core::TransportError::AmplificationLimited,
+                ));
             }
             self.stats.cookie_retries_sent += 1;
             self.stats.unverified_response_bytes += retry.len() as u64;

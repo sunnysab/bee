@@ -2699,6 +2699,7 @@ impl Worker {
         // exact reason is what makes an announce diagnosable after the fact.
         let error = outcome.err().map(|error| match error {
             Error::Invalid(code) => code,
+            Error::Transport(reason) => reason.code(),
             Error::Rpc(failure) => failure.reason(),
             _ => "DISCOVERY_ANNOUNCE_FAILED",
         });

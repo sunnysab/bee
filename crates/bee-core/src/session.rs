@@ -856,7 +856,7 @@ impl DataAad {
         let header = header.encode_with_prefix(prefix)?;
         let len = header.len() + payload.len() + bee_wire::TAG_LEN;
         if len > u16::MAX as usize {
-            return Err(Error::Invalid("MTU_TOO_SMALL"));
+            return Err(Error::Transport(crate::TransportError::MtuTooSmall));
         }
         let mut out = Vec::with_capacity(len + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 });
         out.extend_from_slice(&header);

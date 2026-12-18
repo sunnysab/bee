@@ -701,7 +701,7 @@ impl Bridge {
         let bytes = self.waiting_bytes + packet.capacity();
         if self.waiting.len() >= MAX_WAITING_PACKETS || bytes > MAX_WAITING_BYTES {
             self.stats.path_wait.full += 1;
-            return Err(Error::Invalid("PATH_RESOURCE_LIMITED"));
+            return Err(Error::Transport(bee_core::TransportError::PathLimited));
         }
         // 对端重启后，首个回包可能正在等本地的反向建路重试。
         if !self.waiting.iter().any(|queued| queued.peer == peer) {
@@ -1580,8 +1580,8 @@ mod tests {
             std::io::ErrorKind::WouldBlock,
             "STREAM_BACKPRESSURE"
         ))));
-        assert!(!Bridge::is_pacing(&Error::Invalid(
-            "OUTPUT_RESOURCE_LIMITED"
+        assert!(!Bridge::is_pacing(&Error::Transport(
+            bee_core::TransportError::OutputLimited
         )));
     }
 

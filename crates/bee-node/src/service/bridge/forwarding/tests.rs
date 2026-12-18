@@ -384,7 +384,9 @@ fn peering_mtu_requires_member_fragmentation_at_the_default_floor() {
             export_prefixes: vec![prefix(1)],
             import_prefixes: vec![prefix(2)],
         }]),
-        Err(Error::Invalid("PEERING_MTU_UNSUPPORTED"))
+        Err(Error::Transport(
+            bee_core::TransportError::PeeringMtuUnsupported
+        ))
     ));
 }
 

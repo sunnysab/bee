@@ -1112,7 +1112,7 @@ mod hop_transport_tests {
         let route = path(&mut nodes, &[0, 1], 0).unwrap();
         assert!(matches!(
             nodes[0].send_ip(route, &ipv4(&[0; 1137]), 1, None, 0),
-            Err(Error::Invalid("MTU_TOO_SMALL"))
+            Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
         ));
         let packet = ipv4(&[0; 1136]);
         let frame = nodes[0].send_ip(route, &packet, 1, None, 0).unwrap();

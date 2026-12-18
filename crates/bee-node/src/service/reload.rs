@@ -33,6 +33,9 @@ fn error_code(error: &Error) -> &'static str {
         | Error::Capacity(_)
         | Error::Identifier(_)
         | Error::Invalid(_)
+        | Error::Host(_)
+        | Error::Store(_)
+        | Error::Transport(_)
         | Error::Rpc(_) => error.code(),
         _ => "CONFIG_RELOAD_FAILED",
     }
