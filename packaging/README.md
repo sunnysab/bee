@@ -1,5 +1,22 @@
 # 原生软件包
 
+## Windows x64
+
+在 Windows x64 上安装 MSVC 工具链、Rust 和 NSIS 3，把 `makensis.exe` 加入 `PATH`。在仓库根目录用 PowerShell 构建 CLI，再运行 [NSIS 脚本](windows/installer.nsi)：
+
+```powershell
+cargo build --locked --release -p bee-cli
+makensis /WX packaging\windows\installer.nsi
+```
+
+输出为 `target\release\bee-cli-windows-x64-setup.exe`。以管理员身份运行，安装到 `C:\Program Files\Bee`（以系统的 Program Files 为准）。用 `& "$env:ProgramFiles\Bee\bee.exe" version` 核对。安装程序不修改 PATH，不启动成员，也不安装驱动；host 模式的 Wintun 和权限要求见 [Windows 前台成员](../docs/member-daemon.md#windows-前台成员)。
+
+`makensis /WX /DAPIARY packaging\windows\installer.nsi` 使用 `apps\apiary\src-tauri\target\release\apiary.exe`，在同目录生成 `apiary-windows-x64-setup.exe`，安装到 `$env:ProgramFiles\Apiary` 并创建开始菜单快捷方式。此入口只封装已有的独立 Windows 可执行文件，不移植或安装管理桥。当前仓库的桌面管理链路依赖 Linux，不能据此构建可用的 Windows Apiary；缺少产物时脚本拒绝打包。
+
+两种包都可在脚本名之前指定 `/DINPUT_DIR=绝对路径` 和 `/DOUTPUT_DIR=绝对路径`，目录须已存在。关闭程序再运行安装包即可覆盖更新。通过 Windows「已安装的应用」卸载，或执行安装目录下的 `Uninstall.exe`。安装和卸载支持 `/S` 静默模式。卸载只移除本产品的程序、快捷方式和卸载项，保留用户配置、身份和状态。
+
+## Linux 运行环境
+
 两套配方均使用当前源码构建的预编译二进制，要求支持 `member run --instance`：x86_64（Debian 称为 amd64）动态链接 glibc，要求 glibc 2.39 以上；aarch64（Debian 称为 arm64）以 musl 静态链接，不依赖 glibc。musl 使用内置域名解析器，不读取 `/etc/nsswitch.conf`。使用此静态二进制打包的 arm64 `.deb` 不会因为在 Ubuntu 22.04 上打包而产生 glibc 2.35 依赖；如果另行使用在该系统动态链接的二进制，则须另行检查并说明其 glibc 下限。需要运行 systemd、`/dev/net/tun`、`CAP_NET_ADMIN` 以及 `iproute2` 和 `nftables`。宿主模式启动时需要 `ip` 和 `nft`，无需启用 nftables 服务。Bee 只在 `/usr/bin` 和 `/usr/sbin` 查找工具，要求实际使用的文件和父目录归 root 所有、不是符号链接且组和其他用户不可写。更多网络与主机要求见[部署指南](../docs/deployment.md)。
 
 两个包都创建服务账户和公共目录，不启用、不启动服务，升级时不自动重启。服务模板使用 `ProtectSystem=strict`。请在启动前创建对应的 `/etc/bee/member/<实例名>`，否则 systemd 可能以 `226/NAMESPACE` 拒绝启动。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
