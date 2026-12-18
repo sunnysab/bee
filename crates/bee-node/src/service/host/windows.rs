@@ -5,7 +5,7 @@ use bee_path::manager::FlowKey;
 pub(super) use bee_platform::tun::require_admin;
 use bee_platform::{
     AddressPlan, Applied,
-    tun::{MTU, Tunnel, host_prefix},
+    tun::{MTU, Tunnel, TunnelIdentity, host_prefix},
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, future::pending, io, net::IpAddr};
@@ -78,15 +78,19 @@ fn gateway_allowed(node: &Node, gateway: NodeId, now: u64) -> bool {
 }
 
 impl Host {
-    pub fn open(node: &mut Node) -> Result<Self> {
+    pub async fn prepare(network: bee_core::NetworkId, member: NodeId) -> Result<TunnelIdentity> {
         // 网络与成员共同标识一个本机实例。重建适配器后仍能匹配原来的接口规则。
         use sha2::{Digest, Sha256};
         let digest = Sha256::new()
             .chain_update(b"bee/windows/tunnel/v1")
-            .chain_update(node.trust.network)
-            .chain_update(node.id())
+            .chain_update(network)
+            .chain_update(member)
             .finalize();
-        let device = Tunnel::create(*digest.first_chunk::<16>().expect("SHA-256 digest"))?;
+        Ok(TunnelIdentity::prepare(*digest.first_chunk::<16>().expect("SHA-256 digest")).await?)
+    }
+
+    pub fn open(node: &mut Node, identity: TunnelIdentity) -> Result<Self> {
+        let device = Tunnel::create(identity)?;
         node.native_io.protect_windows_host(device.index())?;
         node.require_address_forwarding()?;
         Ok(Self {

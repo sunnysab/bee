@@ -15,7 +15,7 @@ use crate::{AddressPlan, Applied};
 use std::io;
 
 #[cfg(windows)]
-pub use device::require_admin;
+pub use device::{TunnelIdentity, require_admin};
 #[cfg(windows)]
 pub use routes::{host_prefix, private_prefix};
 
@@ -31,8 +31,8 @@ pub struct Tunnel {
 
 #[cfg(windows)]
 impl Tunnel {
-    pub fn create(instance: [u8; 16]) -> io::Result<Self> {
-        let device = device::Device::create(instance)?;
+    pub fn create(identity: TunnelIdentity) -> io::Result<Self> {
+        let device = device::Device::create(identity)?;
         routes::configure(&device)?;
         Ok(Self {
             device,

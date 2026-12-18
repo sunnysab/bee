@@ -12,8 +12,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_BUFFER_OVERFLOW, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND,
-            FreeLibrary, HANDLE, HMODULE,
+            ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
+            ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND, FreeLibrary, HANDLE, HMODULE,
         },
         NetworkManagement::{IpHelper::*, Ndis::NET_LUID_LH},
         Security::{CheckTokenMembership, CreateWellKnownSid, PSID, WinBuiltinAdministratorsSid},
@@ -203,33 +203,89 @@ pub(super) struct Device {
     pub generation: u64,
 }
 
-impl Device {
-    pub fn create(mut instance: [u8; 16]) -> io::Result<Self> {
-        let api = Api::load()?;
+/// 绑定到网络与成员身份的 Wintun 标识；准备阶段不创建设备。
+pub struct TunnelIdentity {
+    guid: GUID,
+    name: String,
+    wide: Vec<u16>,
+}
+
+impl TunnelIdentity {
+    pub async fn prepare(mut instance: [u8; 16]) -> io::Result<Self> {
+        use std::time::Duration;
+        use tokio::time::{Instant, sleep_until};
+
         // RFC 9562 UUIDv8：保留实例摘要中的 122 位，固定版本与变体。
         instance[6] = (instance[6] & 0x0f) | 0x80;
         instance[8] = (instance[8] & 0x3f) | 0x80;
-        let requested = GUID::from_u128(u128::from_be_bytes(instance));
-        let name = format!("Bee-{:032x}", requested.to_u128());
-        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let guid = GUID::from_u128(u128::from_be_bytes(instance));
+        let name = format!("Bee-{:032x}", guid.to_u128());
+        let wide = name.encode_utf16().chain([0]).collect();
+        let identity = Self { guid, name, wide };
+        // 旧进程退出后，Windows 可能仍在异步拆除设备。仅等待同一实例的接口。
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut delay = Duration::from_millis(100);
+        while identity.present()? {
+            if Instant::now() >= deadline {
+                return Err(occupied());
+            }
+            sleep_until((Instant::now() + delay).min(deadline)).await;
+            delay = (delay * 2).min(Duration::from_secs(2));
+        }
+        Ok(identity)
+    }
+
+    fn present(&self) -> io::Result<bool> {
+        let mut by_name = NET_LUID_LH::default();
+        let mut by_guid = NET_LUID_LH::default();
+        // SAFETY: 名称以 NUL 结尾，两个输出参数分别独占可写存储。
+        let alias =
+            unsafe { ConvertInterfaceAliasToLuid(PCWSTR(self.wide.as_ptr()), &mut by_name) };
+        let guid = unsafe { ConvertInterfaceGuidToLuid(&self.guid, &mut by_guid) };
+        for (status, luid) in [(alias, by_name), (guid, by_guid)] {
+            if matches!(status, ERROR_INVALID_PARAMETER | ERROR_NOT_FOUND) {
+                continue;
+            }
+            status.ok()?;
+            let mut row = MIB_IF_ROW2 {
+                InterfaceLuid: luid,
+                ..Default::default()
+            };
+            // SAFETY: LUID 查询成功，row 是有效的独占输出存储。
+            let status = unsafe { GetIfEntry2Ex(MibIfEntryNormalWithoutStatistics, &mut row) };
+            // 名称/GUID 映射可能比接口行保留更久；只有明确不存在才能继续。
+            if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND) {
+                continue;
+            }
+            status.ok()?;
+            if row.InterfaceGuid != self.guid || !row.Alias.starts_with(&self.wide) {
+                return Err(occupied());
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+fn occupied() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "Bee adapter alias or GUID in use",
+    )
+}
+
+impl Device {
+    pub fn create(identity: TunnelIdentity) -> io::Result<Self> {
+        let api = Api::load()?;
+        if identity.present()? {
+            return Err(occupied());
+        }
+        let TunnelIdentity {
+            guid: requested,
+            name,
+            wide,
+        } = identity;
         let mut luid = NET_LUID_LH::default();
-        // Windows 也会用 ERROR_INVALID_PARAMETER 表示格式有效但不存在的 alias 或 GUID。
-        let alias = unsafe { ConvertInterfaceAliasToLuid(PCWSTR(wide.as_ptr()), &mut luid) };
-        if !matches!(alias, ERROR_INVALID_PARAMETER | ERROR_NOT_FOUND) {
-            alias.ok()?;
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "Bee adapter alias in use",
-            ));
-        }
-        let guid = unsafe { ConvertInterfaceGuidToLuid(&requested, &mut luid) };
-        if !matches!(guid, ERROR_INVALID_PARAMETER | ERROR_NOT_FOUND) {
-            guid.ok()?;
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "Bee adapter GUID in use",
-            ));
-        }
         // SAFETY: 两个名称是 NUL 结尾的宽字符串；GUID 在同步调用期间有效。
         // 只调用创建 API，绝不按名称打开或接管已有的适配器。
         let handle = unsafe { (api.create)(PCWSTR(wide.as_ptr()), w!("Bee"), &requested) };

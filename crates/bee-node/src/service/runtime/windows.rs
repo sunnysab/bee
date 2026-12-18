@@ -187,6 +187,16 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
     let own = ticket(&config.ticket_file)?;
     let network = own.claims.network;
     let authorities: Vec<_> = config.roots.into_iter().map(Into::into).collect();
+    // 等待旧设备释放期间不占用控制入口，也不提前冻结票据校验时钟。
+    let tunnel = if mode == Mode::Host {
+        tokio::select! {
+            _ = ctrl_c.recv() => return Ok(()),
+            _ = ctrl_break.recv() => return Ok(()),
+            identity = Host::prepare(network, device.id()) => Some(identity?),
+        }
+    } else {
+        None
+    };
     let initial = wall()?;
     let mut bootstrap_ids = BTreeSet::new();
     let mut bootstrap_endpoints = BTreeSet::new();
@@ -290,11 +300,9 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
     } else {
         None
     };
-    let mut host = if mode == Mode::Host {
-        Some(Host::open(&mut node)?)
-    } else {
-        None
-    };
+    let mut host = tunnel
+        .map(|identity| Host::open(&mut node, identity))
+        .transpose()?;
     emit(
         json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),
         "network":hex(&network),"bind":node.addresses()?,"mode":mode.as_str(),"tun":host.as_ref().map(Host::status)}),
