@@ -635,10 +635,11 @@ fn publish_rotation_grant(
     {
         return Err(Error::Invalid("PEERING_STALE_GRANT"));
     }
-    if !super::reload::replace_file(path, &bytes, &grant.encode()?)? {
-        return Err(Error::Invalid("PEERING_GRANT_SYNC_FAILED"));
-    }
-    Ok(())
+    super::reload::replace_file(path, &bytes, &grant.encode()?)?
+        .directory_sync
+        .map_err(|error| {
+            bee_core::UncertainOperation::PeeringGrantPublish.caused_by_path(path, error)
+        })
 }
 
 pub(crate) fn peering_status(

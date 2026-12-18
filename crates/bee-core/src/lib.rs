@@ -64,6 +64,7 @@ pub enum UncertainOperation {
     Management,
     RejoinPublish,
     ProvisionPublish,
+    PeeringGrantPublish,
 }
 
 impl UncertainOperation {
@@ -73,6 +74,7 @@ impl UncertainOperation {
             Self::Management => "RESULT_UNKNOWN",
             Self::RejoinPublish => "REJOIN_PUBLISH_UNCERTAIN",
             Self::ProvisionPublish => "PROVISION_PUBLISH_UNCERTAIN",
+            Self::PeeringGrantPublish => "PEERING_GRANT_SYNC_FAILED",
         }
     }
 

@@ -117,7 +117,9 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
             "控制入口路径必须属于当前用户、权限符合要求且不是符号链接。"
         }
         "PEERING_STALE_GRANT" => "跨网授权版本已过期，请重新签发并部署最新授权。",
-        "PEERING_GRANT_SYNC_FAILED" => "跨网授权同步失败，请核对两端配置、授权文件和角色。",
+        "PEERING_GRANT_SYNC_FAILED" => {
+            "跨网授权文件已替换，但目录同步失败，尚不能确认已持久化。请先核对磁盘上的授权版本。"
+        }
         "EXPOSURE_DISABLED" => "当前成员配置未启用 Exposure，请核对 exposure_enabled。",
         "EXPOSURE_REQUIRES_HOST_MODE"
         | "GUEST_HOST_REQUIRES_HOST_MODE"

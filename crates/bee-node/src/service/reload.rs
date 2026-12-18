@@ -470,7 +470,7 @@ impl Reload {
             if candidate.path_policy.is_some() {
                 // Keep readiness validation, disk CAS and policy publication in one owner turn.
                 // The ordinary asynchronous writer remains unchanged for other reloads.
-                let synced = replace_file(&path, &expected, &output)?;
+                let synced = replace_config(&path, &expected, &output)?;
                 self.disk_synced = synced;
                 self.source_changed = false;
                 self.disk = bytes;
@@ -484,7 +484,7 @@ impl Reload {
                 )));
             }
             let worker =
-                tokio::task::spawn_blocking(move || replace_file(&path, &expected, &output));
+                tokio::task::spawn_blocking(move || replace_config(&path, &expected, &output));
             self.writing = true;
             return Ok(Apply::Write {
                 worker,
@@ -844,8 +844,15 @@ fn decorate_table(new: &mut Table, old: &Table) {
     }
 }
 
-/// `Ok(false)` means rename succeeded but directory durability could not be confirmed.
-pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<bool> {
+/// 文件已替换，目录同步的结果决定能否确认持久化。
+pub(super) struct PublishedFile {
+    pub(super) directory_sync: std::io::Result<()>,
+}
+
+fn replace_config(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<bool> {
+    Ok(replace_file(path, expected, bytes)?.directory_sync.is_ok())
+}
+pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<PublishedFile> {
     let parent = path.parent().ok_or(BAD)?;
     let name = path.file_name().ok_or(BAD)?;
     if parent.canonicalize()? != parent {
@@ -928,7 +935,9 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
         let _ = fs::remove_file(temporary);
     }
     write?;
-    Ok(dir.sync_all().is_ok())
+    Ok(PublishedFile {
+        directory_sync: dir.sync_all(),
+    })
 }
 
 #[cfg(test)]
