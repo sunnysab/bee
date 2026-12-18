@@ -28,17 +28,20 @@ pub(super) struct Create {
     /// 地址池前缀，可重复指定，网段不能重叠
     #[arg(long = "cidr", value_name = "CIDR")]
     cidrs: Vec<String>,
-    /// 新数据成员的默认互通组，省略时为 1
-    #[arg(long, value_name = "ID", conflicts_with = "no_default_group")]
-    default_group: Option<std::num::NonZeroU32>,
-    /// 新成员默认仅使用显式 ACL
-    #[arg(long)]
-    no_default_group: bool,
+    /// 节点间默认访问策略
+    #[arg(long, value_enum, default_value = "allow")]
+    node_default: NodeDefault,
     /// 新建网络目录的绝对路径
     output: PathBuf,
     /// 输出 JSON
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum NodeDefault {
+    Allow,
+    Deny,
 }
 
 pub(super) fn run(command: Command) -> ExitCode {
@@ -51,9 +54,11 @@ pub(super) fn run(command: Command) -> ExitCode {
 
 fn create(options: Create) -> ExitCode {
     let cidrs: Vec<_> = options.cidrs.iter().map(String::as_str).collect();
-    let group = (!options.no_default_group)
-        .then(|| options.default_group.unwrap_or(std::num::NonZeroU32::MIN));
-    let created = match bee::network::create(&options.name, &cidrs, group, &options.output) {
+    let node_default = match options.node_default {
+        NodeDefault::Allow => bee_core::management::Effect::Allow,
+        NodeDefault::Deny => bee_core::management::Effect::Deny,
+    };
+    let created = match bee::network::create(&options.name, &cidrs, node_default, &options.output) {
         Ok(created) => created,
         Err(error) => {
             let (code, exit) = match &error {

@@ -13,7 +13,6 @@ pub struct MemberRecord {
     pub expires: u64,
     pub relay: bool,
     pub data: bool,
-    pub group: Option<NonZeroU32>,
     #[serde(with = "identifier_text")]
     pub op: OpId,
 }
@@ -27,7 +26,6 @@ impl From<MemberView> for MemberRecord {
             expires: member.expires,
             relay: member.relay,
             data: member.data,
-            group: member.group,
             op: member.op,
         }
     }

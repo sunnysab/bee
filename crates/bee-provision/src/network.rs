@@ -6,7 +6,7 @@ use bee_core::{
     encoding::hex,
     identity::network_id,
     ipam::{Cidr, random_ula48, validate_pool},
-    management::{Op, OperationClaims, PERMANENT, PoolId, PoolKind, SetIpPool, State},
+    management::{Effect, Op, OperationClaims, PERMANENT, PoolId, PoolKind, SetIpPool, State},
 };
 use bee_local_config::network_config::{export_network_toml, parse};
 use std::{
@@ -127,7 +127,7 @@ pub struct NetworkCreated {
 pub fn create_network(
     name: &str,
     cidrs: &[&str],
-    default_group: Option<std::num::NonZeroU32>,
+    node_default: Effect,
     output: &Path,
 ) -> std::result::Result<NetworkCreated, CreateError> {
     if name.is_empty()
@@ -217,7 +217,7 @@ pub fn create_network(
         realm: Some(realm),
         name: Some(name.to_owned()),
         description: None,
-        default_group,
+        node_default: Some(node_default),
         members: BTreeMap::new(),
         acl: BTreeMap::new(),
         packet_acl: Vec::new(),
@@ -279,7 +279,7 @@ pub fn create_network(
     })
 }
 
-/// 网络名称和默认组只属于离线签发目录，签名快照只含实际授权。
+/// 网络名称和描述属于离线签发目录；授权策略来自签名治理状态。
 fn export_config(state: &State, config: &NetworkConfig) -> Result<Vec<u8>> {
     let exported = export_network_toml(state, config.network, config.epoch, config.realm)?;
     let mut doc = exported
@@ -290,9 +290,6 @@ fn export_config(state: &State, config: &NetworkConfig) -> Result<Vec<u8>> {
     }
     if let Some(description) = &config.description {
         doc["description"] = toml_edit::value(description.as_str());
-    }
-    if let Some(group) = config.default_group {
-        doc["default_group"] = toml_edit::value(i64::from(group.get()));
     }
     let bytes = doc.to_string().into_bytes();
     parse(&bytes)?;

@@ -147,7 +147,8 @@ pub enum Scope {
     Resource(ResourceId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum Effect {
     Allow = 1,
@@ -203,7 +204,7 @@ pub struct RevokeCapability {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddMember {
-    /// 同组数据成员之间默认互通。未分组时只使用显式规则。
+    /// 历史签名格式中的组；新的成员声明不得设置。
     pub group: Option<std::num::NonZeroU32>,
     pub node: NodeId,
     pub expires: u64,
@@ -373,6 +374,7 @@ pub enum Action {
     RemoveMember(RemoveMember),
     PutAclRule(PutAclRule),
     RemoveAclRule(RemoveAclRule),
+    SetNodeDefault(Effect),
     SetIpPool(SetIpPool),
     ReserveAddress(ReserveAddress),
     ReleaseAddress(ReleaseAddress),
@@ -423,7 +425,7 @@ pub struct Commit {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberView {
-    /// 同组数据成员之间默认互通。未分组时只使用显式规则。
+    /// 历史组信息；迁移后不参与节点授权。
     pub group: Option<std::num::NonZeroU32>,
     pub node: NodeId,
     pub expires: u64,

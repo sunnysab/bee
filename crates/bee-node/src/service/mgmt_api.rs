@@ -196,6 +196,9 @@ fn governance_code(reason: GovernanceError) -> RpcFailure {
         MissingDependency => RpcFailure::MissingDependency,
         UnknownMember | UnknownRule => RpcFailure::NotFound,
         AlreadySubmitted
+        | LegacyGroupForbidden
+        | LegacyGroupsRequireMigration
+        | NodeDefaultCannotRevert
         | StaleRule
         | MissingRuleParent
         | RuleRemoved
@@ -3833,6 +3836,7 @@ fn head(node: &Node, state: &State) -> Result<GovernanceHead> {
         digest: state.digest()?,
         ready: node.management_ready(),
         local_root: node.config_root_local(),
+        node_default: state.node_default().map(Into::into),
         next_author_seq: None,
     })
 }

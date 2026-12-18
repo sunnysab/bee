@@ -12,6 +12,13 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "PERMISSION_DENIED" => "身份签名无效或权限不足，请核对管理员身份和治理授权。",
         "NOT_FOUND" => "目标不存在或已过期，请核对标识符和当前状态。",
         "CONFLICT" => "当前状态、版本或既有配置与请求冲突，请重新查询后再提交。",
+        "MANAGEMENT_LEGACY_GROUP_FORBIDDEN" => "不再接受互通组，请使用节点 ACL 和网络默认策略。",
+        "MANAGEMENT_LEGACY_GROUPS_REQUIRE_MIGRATION" => {
+            "请先核对旧组授权，再用 bee admin acl set-default 设置网络默认策略。"
+        }
+        "MANAGEMENT_NODE_DEFAULT_CANNOT_REVERT" => {
+            "不能清除已生效的网络默认策略，请明确选择 allow 或 deny。"
+        }
         "RESOURCE_EXHAUSTED" => "资源、队列或容量已满，请稍后重试并核对当前占用。",
         "RESTART_REQUIRED" => "该配置不能在线生效，请修改配置文件后重启成员。",
         "SIGNER_UNAVAILABLE" => "没有可用的签名者或签发能力，请核对身份文件、成员授权和签发配置。",

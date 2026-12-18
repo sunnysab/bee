@@ -513,6 +513,14 @@ impl Action {
                     },
                 }))
             }
+            20 => {
+                exact(body.len(), 1)?;
+                Ok(Self::SetNodeDefault(match body[0] {
+                    1 => Effect::Allow,
+                    2 => Effect::Deny,
+                    _ => return Err(Error::Invalid("MANAGEMENT_BAD_EFFECT")),
+                }))
+            }
             _ => Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG")),
         }
     }
@@ -520,6 +528,7 @@ impl Action {
     fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
+            Self::SetNodeDefault(effect) => out.extend([20, *effect as u8]),
             Self::PeeringApproval(approval) => {
                 out.push(18);
                 out.extend_from_slice(&approval.import_key);

@@ -158,7 +158,7 @@ Rust 客户端的 `Client::status()` 返回完整 `NodeStatusResponse`，平台�
 
 治理报文 ACL 按治理材料和存储镜像的字节预算计量。按源节点、目标节点和协议分组匹配，CIDR 和端口范围仍需在组内逐条核对。同优先级拒绝优先。
 
-跨网防火墙也共用上述字节预算。规则按跨网关系、发起方向、地址族、协议和目标端口分组。精确端口和端口范围同时命中时按优先级选择，同级拒绝优先。报文 ACL 和跨网防火墙规则到期或删除后不再匹配，历史仍占治理预算。
+同网和跨网防火墙也共用上述字节预算。规则按跨网关系、发起方向、地址族、协议和目标端口分组。精确端口和端口范围同时命中时按优先级选择，同级拒绝优先。报文 ACL 和跨网防火墙规则到期或删除后不再匹配，历史仍占治理预算。
 
 成员表最多容纳 256 个未删除的声明，过期后仍需显式移除才释放名额。移除历史保留在签名快照内。可以预先为未入网节点配置连接策略，只有有效成员才能使用。
 
@@ -225,11 +225,23 @@ Rust 客户端的 `Client::status()` 返回完整 `NodeStatusResponse`，平台�
 
 `members.add`、`members.remove` 都接收 `{signed_op}`，分别只接受 `add_member`、`remove_member` 的签名操作。要求全网 `MANAGE_MEMBERS`，操作签名者必须是当前认证管理员，治理状态仍校验签名、能力证明及操作约束。两者均需幂等 key；新受理返回 `{op_id,state:"queued",committed:false}`，已有提交则返回与 `management.op_status` 相同的状态。写入成功不等于业务已生效。
 
-`bee admin member add --data --group 1` 将成员加入互通组。组号为非零的 32 位无符号整数。写入带组的成员声明或更新已有分组成员，需要同时具备全网 `MANAGE_MEMBERS` 与 `MANAGE_ACL` 权限。更新时省略 `--group` 会移出原组。删除成员仍使用成员管理权限。重新入网的新身份不继承旧身份的组授权。
+`bee admin acl set-default --effect allow` 或 `--effect deny` 设置本网成员之间的默认访问策略，须有全网 `MANAGE_ACL` 权限。用 `bee admin governance head --json` 查看 `node_default`。旧网络尚未设置时为 `null`，按原签名历史计算权限。首次设置前核对原有效访问关系，必要时先补显式规则；升级全部成员后再提交，旧节点无法解析新操作。设置后互通组不再参与授权。
 
-`bee admin acl evaluate SUBJECT node:DESTINATION` 查询两个节点之间的授权。RPC 必须同时提供 `target_node` 和对应的节点资源 ID。双方都必须是有效的数据成员。显式拒绝优先，没有显式规则时只有不同的同组成员默认互通。单独查询资源 ID 只评估显式规则。组内互通不会授予服务或访客资源权限，也不会绕过报文过滤。
+`bee admin acl evaluate SUBJECT node:DESTINATION` 查询两个节点之间的授权。RPC 必须同时提供 `target_node` 和对应的节点资源 ID。双方都必须是有效的数据成员。显式拒绝优先，其次是显式允许，最后才看网络默认值。单独查询资源 ID 只评估显式规则。默认允许不授予中继、跨网、服务或访客权限，也不绕过报文过滤。
 
-`bee admin network apply` 逐项提交。更新组号时先退出原组，完成 ACL 更新后再加入新组，避免交换组号时短暂互通。一次换组可能包含两次成员写入。若中途失败，成员可能处于未分组状态。检查已提交的操作和当前成员声明后再继续。声明文件中的 `ip_reservations` 只比较手工 `static` 记录：省略手工 `static` 记录会计划释放；根节点自动写入的 `pinned` 记录由运行时管理，导出可见，但省略或写入声明文件不会自动删除它，需显式执行 `bee admin ipam release`。把导出的 `pinned` 记录改为 `static` 并应用可将其转为手工静态预留。
+`bee admin firewall set --members` 管理同网成员 IP 流量的有状态规则。`--members` 与跨网参数 `--context`、`--direction` 互斥；源和目的按连接发起方填写。示例只允许一个管理网段向机器人发起 TCP 连接：
+
+```bash
+bee admin firewall set --members --new-rule --source 10.99.0.0/24 \
+  --destination 10.99.1.0/24 --protocol tcp --priority 100 --effect allow \
+  --permanent --admin-key "$KEY" --signer "$KEY" --socket "$ADMIN" --wait
+```
+
+启用前升级网络内所有成员，并确认两端具有双向节点授权。第一条成员防火墙规则生效后，未匹配的同网 IP 连接默认拒绝；规则全部过期仍默认拒绝，删除最后一条规则才停用。TCP、UDP 和 ICMP Echo 分别配置。合法回包沿用发起方向的规则；原有逐包 ACL 仍可拒绝回包。普通中继只转发密文，按会话认证的原始端点执行连接跟踪，不把中继节点当作发起方。规则变更可能中断现有连接。启用后无 IP 头的成员测速不可用，内核端点自动模式切回用户态；强制内核模式与此功能不兼容。
+
+`bee admin firewall list` 中，同网规则的上下文为 6 字节网络 ID 后补 26 个零字节；它不授权跨网。管理员以 `bee admin firewall remove --members --rule ID --expected-op OP_ID` 删除指定版本的规则，需同样提供签名及管理参数。治理命令受理后，还须核对 `op-status`、各端同步版本和实际收发。
+
+`bee admin network apply` 逐项提交。从默认允许切换到默认拒绝时，先提交收紧访问的变更；从默认拒绝切换到默认允许时，先配置必要的拒绝规则。应用过程不是原子切换。检查已提交的操作和当前成员声明后再继续。声明文件中的 `ip_reservations` 只比较手工 `static` 记录：省略手工 `static` 记录会计划释放；根节点自动写入的 `pinned` 记录由运行时管理，导出可见，但省略或写入声明文件不会自动删除它，需显式执行 `bee admin ipam release`。把导出的 `pinned` 记录改为 `static` 并应用可将其转为手工静态预留。
 
 `bee admin member add|remove` 保留 `--signer`、委派 `--proof` 和 `--wait [--timeout MS]`；`member list` 仍读 `members.list`，不发送 key。
 

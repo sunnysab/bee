@@ -471,6 +471,7 @@ fn governance_action(
         ] => {
             return super::peering::approval(command, args, head.network, head.governance_public);
         }
+        ["acl", "set-default"] => Action::SetNodeDefault(effect(args)?),
         ["acl", "put"] => Action::PutAclRule(gov::PutAclRule {
             rule: args.get("--rule")?.parse()?,
             subject: decode(args.get("--subject")?).map_err(|_| BAD)?,
@@ -694,7 +695,7 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
         ["member", "add"] => Some((
             Method::MembersAdd,
             Action::AddMember(gov::AddMember {
-                group: args.take("--group").map(number).transpose()?,
+                group: None,
                 node: decode(args.get("--node-id")?).map_err(|_| BAD)?,
                 relay: args.flag("--relay"),
                 data: args.flag("--data"),

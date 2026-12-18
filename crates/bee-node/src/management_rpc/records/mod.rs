@@ -3,10 +3,7 @@ use super::*;
 use crate::status::HeadRef;
 use bee_core::firewall::FirewallRule;
 use bee_core::{peering::transit::TRANSIT_GRANT_BYTES, transport::TransportKind};
-use std::{
-    net::{Ipv4Addr, Ipv6Addr},
-    num::NonZeroU32,
-};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 mod hex_bytes {
     use super::*;

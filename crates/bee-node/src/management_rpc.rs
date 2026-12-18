@@ -626,17 +626,26 @@ macro_rules! actions {
     ($($kind:ident => $core:ident { $($field:ident: $ty:ty),+ $(,)? }),+ $(,)?) => {
         #[derive(Clone, Serialize, Deserialize)]
         #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-        pub enum ActionDto { $($kind { $($field: $ty),+ }),+ }
+        pub enum ActionDto {
+            SetNodeDefault { effect: EffectName },
+            $($kind { $($field: $ty),+ }),+
+        }
         #[allow(clippy::useless_conversion)] // Primitive fields and adapter fields share the same mapping.
         impl From<Action> for ActionDto {
             fn from(value: Action) -> Self {
-                match value { $(Action::$kind($core { $($field),+ }) => Self::$kind { $($field: $field.into()),+ }),+ }
+                match value {
+                    Action::SetNodeDefault(effect) => Self::SetNodeDefault { effect: effect.into() },
+                    $(Action::$kind($core { $($field),+ }) => Self::$kind { $($field: $field.into()),+ }),+
+                }
             }
         }
         #[allow(clippy::useless_conversion)]
         impl From<ActionDto> for Action {
             fn from(value: ActionDto) -> Self {
-                match value { $(ActionDto::$kind { $($field),+ } => Self::$kind($core { $($field: $field.into()),+ })),+ }
+                match value {
+                    ActionDto::SetNodeDefault { effect } => Self::SetNodeDefault(effect.into()),
+                    $(ActionDto::$kind { $($field),+ } => Self::$kind($core { $($field: $field.into()),+ })),+
+                }
             }
         }
     };

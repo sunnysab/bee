@@ -265,12 +265,14 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
     );
     let config = parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
     assert!(config.acl.is_empty());
-    assert_eq!(config.default_group, Some(std::num::NonZeroU32::MIN));
+    assert_eq!(
+        config.node_default,
+        Some(bee_core::management::Effect::Allow)
+    );
     assert!(
-        config
-            .members
-            .values()
-            .all(|member| member.group == config.default_group)
+        next.configured_members()
+            .iter()
+            .all(|member| member.group.is_none())
     );
     assert!(
         next.configured_members()
@@ -348,7 +350,7 @@ fn concurrent_additions_share_the_latest_head() {
             .count(),
         2
     );
-    assert_eq!(state.head().0, 5);
+    assert_eq!(state.head().0, 6);
 }
 
 #[test]
@@ -434,7 +436,7 @@ fn refresh_exports_latest_snapshot_without_advancing_governance() {
 }
 
 #[test]
-fn grouped_members_share_node_access_without_pairwise_rules_or_refresh_changes() {
+fn default_allowed_members_share_node_access_without_pairwise_rules_or_refresh_changes() {
     let dir = OwnedDir::new("bee-member-acl");
     let net = dir.path().join("net");
     create(&net, "10.94.0.0/24");
@@ -452,7 +454,7 @@ fn grouped_members_share_node_access_without_pairwise_rules_or_refresh_changes()
         assert!(result.status.success(), "{result:?}");
         let state = snapshot(&net);
         assert!(state.rules().is_empty());
-        assert_eq!(state.head().0, 1 + 2 * (index as u64 + 1));
+        assert_eq!(state.head().0, 2 + 2 * (index as u64 + 1));
         for source in &members[..=index] {
             for destination in &members[..=index] {
                 let access = state.node_acl(&source.id(), &destination.id(), 0).unwrap();

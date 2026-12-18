@@ -14,7 +14,6 @@ use bee_core::{
     membership::{Ticket, TicketClaims},
 };
 use bee_local_config::network_config;
-use std::num::NonZeroU32;
 use std::{
     ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions},
@@ -114,22 +113,13 @@ fn issue_tickets(
     Ok((invite, certificate))
 }
 
-/// 离线签发时的业务访问范围。只有签入成员声明的组号参与运行时授权。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MemberAccess {
-    NoData,
-    ExplicitOnly,
-    NetworkDefault,
-    Group(NonZeroU32),
-}
-
 /// 离线签发成员包所需的参数。
 pub struct MemberAdd<'a> {
     pub network: &'a Path,
     pub public: [u8; 32],
     pub address: Option<IpAddr>,
     pub relay: bool,
-    pub access: MemberAccess,
+    pub data: bool,
     pub valid_seconds: u64,
     pub out: &'a Path,
 }
@@ -220,17 +210,12 @@ fn issue(
         .map_err(|_| Error::Invalid("CLOCK"))?
         .as_secs();
     if let Some(spec) = addition {
-        let group = match spec.access {
-            MemberAccess::NetworkDefault => config.default_group,
-            MemberAccess::Group(id) => Some(id),
-            MemberAccess::ExplicitOnly | MemberAccess::NoData => None,
-        };
         let member = AddMember {
-            group,
+            group: None,
             node,
             expires: PERMANENT,
             relay: spec.relay,
-            data: spec.access != MemberAccess::NoData,
+            data: spec.data,
         };
         let claims = state.claims();
         let actions = match spec.address {

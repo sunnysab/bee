@@ -89,6 +89,22 @@ enum EffectName {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NodeDefaultName {
+    Allow,
+    Deny,
+}
+
+impl From<NodeDefaultName> for Effect {
+    fn from(value: NodeDefaultName) -> Self {
+        match value {
+            NodeDefaultName::Allow => Self::Allow,
+            NodeDefaultName::Deny => Self::Deny,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(remote = "PoolKind", rename_all = "snake_case")]
 enum PoolKindName {
     Member,
@@ -121,7 +137,7 @@ struct RawNetwork {
     realm: Option<Identifier<RealmId>>,
     name: Option<String>,
     description: Option<String>,
-    default_group: Option<std::num::NonZeroU32>,
+    node_default: Option<NodeDefaultName>,
     #[serde(default)]
     members: Vec<RawMember>,
     #[serde(default)]
@@ -141,7 +157,6 @@ struct RawNetwork {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawMember {
-    group: Option<std::num::NonZeroU32>,
     node: Hex<32>,
     expires: Term,
     relay: bool,
@@ -257,7 +272,7 @@ pub fn unknown_field(message: &str) -> bool {
 
 pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
     if bytes.len() > NetworkConfig::MAX_BYTES {
-        return Err(Error::Invalid("NETWORK_CONFIG_TOO_LARGE"));
+        return Err(Error::Capacity(bee_core::CapacityError::NetworkConfig));
     }
     let text = std::str::from_utf8(bytes).map_err(|_| Error::Invalid("BAD_NETWORK_CONFIG_TOML"))?;
     // Keep the immutable document for deserialization so TOML is only parsed once.
@@ -283,10 +298,10 @@ pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
         realm: raw.realm.map(|id| id.0),
         name: raw.name,
         description: raw.description,
-        default_group: raw.default_group,
+        node_default: raw.node_default.map(Effect::from),
         members: index(
             raw.members.into_iter().map(|m| AddMember {
-                group: m.group,
+                group: None,
                 node: m.node.0,
                 expires: m.expires.0,
                 relay: m.relay,
@@ -432,6 +447,15 @@ pub fn export_declarations(
     if let Some(realm) = realm {
         doc["realm"] = value(realm.to_string());
     }
+    if let Some(effect) = c.node_default {
+        doc["node_default"] = value(effect_name(effect));
+        comment_field(
+            doc.as_table_mut(),
+            "node_default",
+            "节点间默认策略；显式节点 ACL 优先。",
+        )
+        .map_err(|_| BAD)?;
+    }
     comment_field(doc.as_table_mut(), "network",
         "Bee 网络治理声明。只有根确认的签名治理提交才会同步；此文件不会自动分发。\n监听地址、身份和票据路径、引导节点、STUN 服务器及控制套接字只写在本机 node.toml。",
     ).map_err(|_| BAD)?;
@@ -440,16 +464,12 @@ pub fn export_declarations(
         "members",
         "成员资格、过期时间和转发／数据权限。",
         c.members.values().map(|m| {
-            let mut member = row([
+            row([
                 ("node", value(hex(&m.node))),
                 ("expires", term(m.expires)),
                 ("relay", value(m.relay)),
                 ("data", value(m.data)),
-            ]);
-            if let Some(group) = m.group {
-                member["group"] = value(i64::from(group.get()));
-            }
-            member
+            ])
         }),
     )?;
     section(
@@ -560,7 +580,7 @@ pub fn export_declarations(
     )?;
     let text = doc.to_string();
     if text.len() > NetworkConfig::MAX_BYTES {
-        return Err(Error::Invalid("NETWORK_CONFIG_TOO_LARGE"));
+        return Err(Error::Capacity(bee_core::CapacityError::NetworkConfig));
     }
     Ok(text)
 }

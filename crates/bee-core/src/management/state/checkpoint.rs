@@ -268,6 +268,16 @@ impl State {
             ensure(new.grant == old.grant && new.proof == old.proof && new.author == old.author)?;
             ensure(old.revoked.is_none() || old.revoked == new.revoked)?;
         }
+        if let Some((old_effect, old_id)) = previous.node_default_first
+            && self.node_default_first != Some((old_effect, old_id))
+        {
+            return Err(GovernanceError::SnapshotConflict.into());
+        }
+        if let Some((old_effect, old_id)) = previous.node_default {
+            let (new_effect, new_id) =
+                self.node_default.ok_or(GovernanceError::SnapshotConflict)?;
+            self.latest(old_id, None, new_id, None, old_effect == new_effect)?;
+        }
         for (id, old) in &previous.members {
             let new = self
                 .members
@@ -562,6 +572,14 @@ impl State {
                 OpId::NONE,
             )?;
         }
+        if let Some((effect, id)) = self.node_default_first {
+            add(id, Action::SetNodeDefault(effect), zero, OpId::NONE)?;
+        }
+        if let Some((effect, id)) = self.node_default
+            && self.node_default_first.map(|(_, first)| first) != Some(id)
+        {
+            add(id, Action::SetNodeDefault(effect), zero, OpId::NONE)?;
+        }
         for entry in self.members.values() {
             add(
                 entry.op,
@@ -842,6 +860,19 @@ impl State {
                         .map(|entry| &entry.claim),
                 ),
         )?;
+        if let Some((_, first)) = self.node_default_first {
+            let first_seq = self
+                .ops
+                .get(&first)
+                .ok_or(GovernanceError::SnapshotConflict)?;
+            for member in self
+                .members
+                .values()
+                .filter(|entry| entry.member.group.is_some())
+            {
+                ensure(self.ops.get(&member.op).is_some_and(|seq| seq < first_seq))?;
+            }
+        }
         for (id, cap) in &self.capabilities {
             ensure(cap.revoked == self.revocations.get(id).copied())?;
             ensure(

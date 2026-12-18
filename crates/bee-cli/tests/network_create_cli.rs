@@ -5,7 +5,7 @@ mod common;
 
 use bee_core::{
     identity::network_id,
-    management::{PoolKind, State},
+    management::{Effect, PoolKind, State},
 };
 use bee_local_config::network_config::parse;
 use common::{OwnedDir, bee_command, mode};
@@ -42,7 +42,9 @@ fn snapshot(dir: &Path) -> State {
     let mut state = State::new(network, authority.public(), 1).unwrap();
     state.install_snapshot(&bytes).unwrap();
     let expected_pools = config.ip_pools.len();
-    assert_eq!(state.head().0, expected_pools as u64);
+    assert_eq!(state.head().0, expected_pools as u64 + 1);
+    assert_eq!(state.node_default(), Some(Effect::Allow));
+    assert_eq!(config.node_default, Some(Effect::Allow));
     assert_eq!(state.pools().len(), expected_pools);
     assert_eq!(state.retained_commit_count(), 0);
     let mut corrupted = bytes.clone();
@@ -84,7 +86,7 @@ fn creates_private_identity_config_and_verified_snapshot() {
     assert_eq!(pool.address.to_string(), "10.88.0.0");
     assert_eq!(pool.prefix_len, 24);
     let state = snapshot(&dir);
-    assert_eq!(state.head().0, 1);
+    assert_eq!(state.head().0, 2);
     let pools = state.pools();
     assert_eq!(pools.len(), 1);
     assert_eq!(pools[0].address.to_string(), "10.88.0.0");
@@ -122,7 +124,7 @@ fn supports_multiple_ipv4_and_ipv6_pools_and_rejects_overlap() {
         &["10.88.0.0/24", "fd12:3456:789a::/48"],
     ));
     let state = snapshot(&dir);
-    assert_eq!(state.head().0, 2);
+    assert_eq!(state.head().0, 3);
     assert_eq!(state.pools().len(), 2);
     let overlap = root.path().join("overlap");
     rejected(

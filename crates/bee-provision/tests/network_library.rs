@@ -20,7 +20,7 @@ fn member_package_exposes_address_and_refresh_revision() {
     let created = create_network(
         "test",
         &["10.94.0.0/24"],
-        Some(std::num::NonZeroU32::MIN),
+        bee_core::management::Effect::Allow,
         &network,
     )
     .unwrap();
@@ -31,7 +31,7 @@ fn member_package_exposes_address_and_refresh_revision() {
         public: identity.public(),
         address: Some("10.94.0.1".parse().unwrap()),
         relay: false,
-        access: bee_provision::MemberAccess::NetworkDefault,
+        data: true,
         valid_seconds: 3600,
         out: &output,
     })

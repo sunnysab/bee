@@ -184,6 +184,9 @@ pub struct State {
     grants_by_subject: BTreeMap<PrincipalId, BTreeSet<OpId>>,
     revocations: BTreeMap<OpId, OpId>,
     members: BTreeMap<NodeId, MemberEntry>,
+    /// 首次迁移与当前默认值均保留操作 ID，供快照验证和后继检查。
+    node_default_first: Option<(Effect, OpId)>,
+    node_default: Option<(Effect, OpId)>,
     rules: BTreeMap<RuleId, RuleEntry>,
     /// 仅索引未删除的规则。恢复检查点和重放提交均通过 materialize 重建。
     acl_index: BTreeMap<(NodeId, ResourceId), BTreeSet<RuleId>>,
@@ -232,6 +235,8 @@ impl State {
             grants_by_subject: BTreeMap::new(),
             revocations: BTreeMap::new(),
             members: BTreeMap::new(),
+            node_default_first: None,
+            node_default: None,
             rules: BTreeMap::new(),
             acl_index: BTreeMap::new(),
             packet_rules: BTreeMap::new(),
@@ -246,6 +251,11 @@ impl State {
             peering_approvals: BTreeMap::new(),
             diagnostics: Vec::new(),
         })
+    }
+
+    /// 尚未迁移的历史网络返回 None。
+    pub fn node_default(&self) -> Option<Effect> {
+        self.node_default.map(|(effect, _)| effect)
     }
 
     pub fn network(&self) -> NetworkId {
@@ -541,6 +551,7 @@ impl State {
     /// 缺少 proof 时拒绝授权，不将其作为可等待的父依赖。
     pub fn check_unsigned_authorization(&self, op: &Op, at: u64) -> Result<()> {
         self.check_header(op, at)?;
+        self.check_new_member_declaration(&op.action)?;
         let (mask, scope) = self.current_authority(op, at)?;
         // 目标操作尚未到达时，只对无需依赖目标内容即可确定权限的动作报告缺失。
         let missing_target = match &op.action {
@@ -621,6 +632,7 @@ impl State {
             return Err(Error::Governance(GovernanceError::Unavailable));
         }
         op.verify(self.network, self.epoch, at)?;
+        self.check_new_member_declaration(&op.action)?;
         let id = op.id()?;
         if self.ops.contains_key(&id) {
             return Err(Error::Governance(GovernanceError::AlreadySubmitted));
@@ -738,7 +750,7 @@ impl State {
         Some(entry.view())
     }
 
-    /// 组授权仅用于节点间数据流量，不能授予服务资源。显式规则优先。
+    /// 显式节点 ACL 优先；未迁移的历史网络继续使用原组授权。
     pub fn node_acl(&self, subject: &NodeId, destination: &NodeId, at: u64) -> Result<Access> {
         let data_member = |id: &NodeId| {
             self.member(id, at)
@@ -748,11 +760,16 @@ impl State {
         let source = data_member(subject)?;
         let target = data_member(destination)?;
         let access = self.acl(subject, &node_resource(destination), at);
-        if access == Access::Absent
-            && subject != destination
-            && source.group.is_some()
-            && source.group == target.group
-        {
+        if access != Access::Absent || subject == destination {
+            return Ok(access);
+        }
+        if let Some(default) = self.node_default() {
+            return Ok(match default {
+                Effect::Allow => Access::Allow,
+                Effect::Deny => Access::Deny,
+            });
+        }
+        if source.group.is_some() && source.group == target.group {
             return Ok(Access::Allow);
         }
         Ok(access)
@@ -1073,6 +1090,22 @@ impl State {
             && op.claims.parents.contains(&expected)
     }
 
+    fn check_new_member_declaration(&self, action: &Action) -> Result<()> {
+        if let Action::AddMember(member) = action {
+            if member.group.is_some() {
+                return Err(GovernanceError::LegacyGroupForbidden.into());
+            }
+            if self.node_default.is_none()
+                && self
+                    .configured_member(&member.node)
+                    .is_some_and(|current| current.group.is_some())
+            {
+                return Err(GovernanceError::LegacyGroupsRequireMigration.into());
+            }
+        }
+        Ok(())
+    }
+
     fn check_action(&self, op: &Op, at: u64, mask: u16, scope: Scope) -> Result<()> {
         match &op.action {
             Action::GrantCapability(grant) => {
@@ -1119,10 +1152,14 @@ impl State {
             }
             Action::AddMember(member) => {
                 require(mask, MANAGE_MEMBERS)?;
-                if member.group.is_some()
-                    || self
-                        .configured_member(&member.node)
-                        .is_some_and(|m| m.group.is_some())
+                if member.group.is_some() && self.node_default.is_some() {
+                    return Err(GovernanceError::LegacyGroupForbidden.into());
+                }
+                if self.node_default.is_none()
+                    && (member.group.is_some()
+                        || self
+                            .configured_member(&member.node)
+                            .is_some_and(|m| m.group.is_some()))
                 {
                     require(mask, MANAGE_ACL)?;
                 }
@@ -1144,6 +1181,12 @@ impl State {
                         return Err(Error::Governance(GovernanceError::MemberRemoved));
                     }
                     Some(_) => {}
+                }
+            }
+            Action::SetNodeDefault(_) => {
+                require(mask, MANAGE_ACL)?;
+                if scope != Scope::Network {
+                    return Err(GovernanceError::ScopeForbidden.into());
                 }
             }
             Action::PutAclRule(rule) => {
@@ -1427,6 +1470,10 @@ impl State {
                     entry.removed = Some(id);
                 }
             }
+            Action::SetNodeDefault(effect) => {
+                self.node_default_first.get_or_insert((*effect, id));
+                self.node_default = Some((*effect, id));
+            }
             Action::PutAclRule(rule) => {
                 self.unindex_rule(&rule.rule);
                 self.acl_index
@@ -1649,6 +1696,10 @@ pub struct Declarations<'a> {
 impl Declarations<'_> {
     pub fn network(&self) -> NetworkId {
         self.state.network()
+    }
+
+    pub fn node_default(&self) -> Option<Effect> {
+        self.state.node_default()
     }
 
     pub fn epoch(&self) -> u64 {

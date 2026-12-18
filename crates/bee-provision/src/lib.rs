@@ -34,8 +34,7 @@ pub use package::{VerifiedPackage, verify_package};
 
 #[cfg(target_os = "linux")]
 pub use network::member::{
-    CommittedMember, MemberAccess, MemberAdd, MemberPackage, add_member, issue_committed_member,
-    refresh_member,
+    CommittedMember, MemberAdd, MemberPackage, add_member, issue_committed_member, refresh_member,
 };
 #[cfg(target_os = "linux")]
 pub use network::{CreateError, NetworkCreated, create_network};

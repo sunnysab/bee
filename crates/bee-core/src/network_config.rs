@@ -16,8 +16,8 @@ pub struct NetworkConfig {
     /// Document metadata only; the name is neither diffed nor stored on the governance chain.
     pub name: Option<String>,
     pub description: Option<String>,
-    /// 仅供离线签发时选择组号，运行时只读取签名成员声明。
-    pub default_group: Option<std::num::NonZeroU32>,
+    /// 节点间默认策略；None 表示历史策略尚未迁移。
+    pub node_default: Option<Effect>,
     pub members: BTreeMap<crate::NodeId, AddMember>,
     pub acl: BTreeMap<RuleId, PutAclRule>,
     pub packet_acl: Vec<PacketAclSpec>,
@@ -44,6 +44,9 @@ impl NetworkConfig {
         }
         if self.network == [0; 6] || self.epoch == 0 {
             return Err(BAD);
+        }
+        if self.members.values().any(|member| member.group.is_some()) {
+            return Err(GovernanceError::LegacyGroupsRequireMigration.into());
         }
         validate_packets(&self.packet_acl)?;
         if self.members.len() > MAX_MEMBERS || !reservations_fit(self.ip_reservations.values()) {
@@ -530,6 +533,9 @@ pub fn read_declarations(
     if network != view.network() || epoch != view.epoch() {
         return Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"));
     }
+    if view.node_default().is_none() && view.members().any(|member| member.group.is_some()) {
+        return Err(GovernanceError::LegacyGroupsRequireMigration.into());
+    }
     let mut packet_acl: Vec<_> = view
         .packet_rules()
         .map(|(r, _)| PacketAclSpec::from(r))
@@ -541,8 +547,16 @@ pub fn read_declarations(
         realm: None,
         name: None,
         description: None,
-        default_group: None,
-        members: view.members().map(|m| (m.node, m.clone())).collect(),
+        node_default: view.node_default(),
+        members: view
+            .members()
+            .map(|m| {
+                let mut member = m.clone();
+                // 已迁移的组号不再参与授权，也不属于声明格式。
+                member.group = None;
+                (member.node, member)
+            })
+            .collect(),
         acl: view.rules().map(|(r, _)| (r.rule, r.clone())).collect(),
         packet_acl,
         ip_pools: view.pools().map(|p| (p.pool, p.clone())).collect(),
@@ -646,6 +660,24 @@ pub fn plan_network_declarations(
     packet_versions: &BTreeMap<RuleId, OpId>,
 ) -> Result<NetworkPlan> {
     desired.validate()?;
+    if current.node_default.is_none()
+        && current
+            .members
+            .values()
+            .any(|member| member.group.is_some())
+    {
+        return Err(GovernanceError::LegacyGroupsRequireMigration.into());
+    }
+    // 已迁移网络的历史组号不参与授权，比较时不产生清组操作。
+    let mut current = current.clone();
+    if current.node_default.is_some() {
+        for member in current.members.values_mut() {
+            member.group = None;
+        }
+    }
+    if desired.node_default.is_none() && current.node_default.is_some() {
+        return Err(GovernanceError::NodeDefaultCannotRevert.into());
+    }
     if desired.network != current.network
         || desired.epoch != current.epoch
         || matches!((desired.realm, current.realm), (Some(a), Some(b)) if a != b)
@@ -668,6 +700,28 @@ pub fn plan_network_declarations(
         ..Default::default()
     };
     sort_packets(&mut summary.packet_acl_specs);
+    let mut default_restrict = Vec::new();
+    let mut default_grant = Vec::new();
+    if let Some(effect) = desired.node_default {
+        let entry = PlanEntry {
+            section: "node_default",
+            id: "node_default".into(),
+        };
+        if current.node_default == Some(effect) {
+            summary.unchanged.push(entry);
+        } else {
+            if current.node_default.is_some() {
+                summary.to_update.push(entry);
+            } else {
+                summary.to_add.push(entry);
+            }
+            let actions = match effect {
+                Effect::Deny => &mut default_restrict,
+                Effect::Allow => &mut default_grant,
+            };
+            actions.push(Action::SetNodeDefault(effect));
+        }
+    }
     let members = diff(
         "members",
         &desired.members,
@@ -782,43 +836,27 @@ pub fn plan_network_declarations(
             return Err(Error::Invalid("NETWORK_CONFIG_RESERVATION_OUT_OF_POOL"));
         }
     }
-    // 逐项提交时，先解除旧组关系，再变更规则，最后授予新组权限。
-    // 两人交换组号也不能在中间状态短暂同组。
-    let mut departures = Vec::new();
-    let mut ungrouped = Vec::new();
-    let mut grouped = Vec::new();
-    for action in members.upserts {
-        let Action::AddMember(member) = &action else {
-            unreachable!("member delta")
-        };
-        let previous = current.members.get(&member.node).and_then(|m| m.group);
-        if previous.is_some() && previous != member.group {
-            departures.push(Action::AddMember(AddMember {
-                group: None,
-                ..member.clone()
-            }));
-            if member.group.is_none() {
-                continue;
-            }
-        }
-        if member.group.is_some() {
-            grouped.push(action);
-        } else {
-            ungrouped.push(action);
-        }
-    }
+    // 拒绝策略先于放宽策略提交，避免规则替换时暂时扩大权限。
+    let (acl_denies, acl_allows): (Vec<_>, Vec<_>) = acl.upserts.into_iter().partition(
+        |action| matches!(action, Action::PutAclRule(rule) if rule.effect == Effect::Deny),
+    );
+    let (acl_restrict_removals, acl_grant_removals): (Vec<_>, Vec<_>) = acl.removals.into_iter().partition(
+        |action| matches!(action, Action::RemoveAclRule(remove) if current.acl[&remove.rule].effect == Effect::Allow),
+    );
     let actions = [
+        default_restrict,
         reservations.removals,
         guests.removals,
         connectivity.removals,
         members.removals,
-        departures,
-        acl.removals,
+        acl_denies,
+        acl_restrict_removals,
         packets.removals,
-        ungrouped,
-        acl.upserts,
+        members.upserts,
+        acl_grant_removals,
+        acl_allows,
         packets.upserts,
-        grouped,
+        default_grant,
         pools.upserts,
         reservations.upserts,
         guests.upserts,

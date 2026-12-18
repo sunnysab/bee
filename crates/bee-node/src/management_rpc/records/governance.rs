@@ -67,6 +67,7 @@ pub struct GovernanceHead {
     pub digest: [u8; 32],
     pub ready: bool,
     pub local_root: bool,
+    pub node_default: Option<EffectName>,
     #[serde(default, with = "optional_decimal_text")]
     pub next_author_seq: Option<u64>,
 }

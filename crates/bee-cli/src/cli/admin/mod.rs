@@ -379,7 +379,10 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
         }
         ["member", "add" | "remove"]
         | ["firewall", "set" | "remove"]
-        | ["acl", "put" | "remove" | "put-packet" | "remove-packet"]
+        | [
+            "acl",
+            "set-default" | "put" | "remove" | "put-packet" | "remove-packet",
+        ]
         | ["ipam", "set-pool" | "reserve" | "release"]
         | ["connectivity", "set"] => {
             return governance::mutate(client, &mut args, &words);
