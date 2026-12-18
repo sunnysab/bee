@@ -49,9 +49,9 @@ done
 local_key=$("$BEE" identity show --json "$LAB/local/identity" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public"])')
 "$BEE" network member refresh --network "$LAB/net" --public "$local_key" --out "$LAB/refreshed"
 "$BEE" member join --package "$LAB/refreshed" --bind 127.0.0.1:51820 \
-  --bootstrap "$LAB/peer/member.tckt" 127.0.0.1:51821 --local-socket "$LAB/local"
+  --bootstrap "$LAB/peer-package/member.tckt" 127.0.0.1:51821 --local-socket "$LAB/local"
 "$BEE" member join --package "$LAB/peer-package" --bind 127.0.0.1:51821 \
-  --bootstrap "$LAB/local/member.tckt" 127.0.0.1:51820 --local-socket "$LAB/peer"
+  --bootstrap "$LAB/refreshed/member.tckt" 127.0.0.1:51820 --local-socket "$LAB/peer"
 "$BEE" member run --mode userspace "$LAB/local" >"$LAB/local/log" 2>&1 & local_pid=$!
 "$BEE" member run --mode userspace "$LAB/peer" >"$LAB/peer/log" 2>&1 & peer_pid=$!
 ```
