@@ -3,7 +3,9 @@ mod common;
 
 use bee_core::{
     identity::Identity,
-    management::{Access, AddressClaimKind, State, node_resource},
+    management::{
+        ALLOCATE_OWN_ADDRESS, Access, AddressClaimKind, Scope, State, node_resource, principal_id,
+    },
     membership::Ticket,
 };
 use bee_local_config::network_config::parse;
@@ -24,6 +26,19 @@ fn add(net: &Path, public: &[u8; 32], out: &Path) -> Output {
         .arg(net)
         .arg("--public")
         .arg(hex(public))
+        .arg("--out")
+        .arg(out)
+        .output()
+        .unwrap()
+}
+fn add_at(net: &Path, public: &[u8; 32], out: &Path, address: &str) -> Output {
+    bee_command()
+        .args(["network", "member", "add", "--network"])
+        .arg(net)
+        .arg("--public")
+        .arg(hex(public))
+        .arg("--address")
+        .arg(address)
         .arg("--out")
         .arg(out)
         .output()
@@ -58,10 +73,15 @@ fn packaged_snapshot_static_claims_match_network_reservations() {
     create(&net, "10.94.0.0/24");
     let first = Identity::generate().unwrap();
     let second = Identity::generate().unwrap();
-    let first_output = add(&net, &first.public(), &dir.path().join("first"));
+    let first_output = add_at(
+        &net,
+        &first.public(),
+        &dir.path().join("first"),
+        "10.94.0.1",
+    );
     assert!(first_output.status.success(), "{first_output:?}");
     let package = dir.path().join("second");
-    let second_output = add(&net, &second.public(), &package);
+    let second_output = add_at(&net, &second.public(), &package, "10.94.0.2");
     assert!(second_output.status.success(), "{second_output:?}");
 
     let config = parse(&fs::read(package.join("network.toml")).unwrap()).unwrap();
@@ -211,16 +231,7 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
     assert_eq!(certificate.claims.data, invite.claims.data);
     let config = parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
     assert!(config.members.contains_key(&first.id()));
-    assert_eq!(
-        config
-            .ip_reservations
-            .values()
-            .next()
-            .unwrap()
-            .address
-            .to_string(),
-        "10.94.0.1"
-    );
+    assert!(config.ip_reservations.is_empty());
     let initial = snapshot(&net);
     assert_eq!(initial.rules().len(), 0);
     assert_eq!(initial.head().0, initial_head + 2);
@@ -230,14 +241,15 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
         .find(|m| m.node == first.id())
         .unwrap();
     assert_eq!(member.expires, u64::MAX);
-    let claims = initial.claims();
-    let claim = claims
-        .iter()
-        .find(|claim| claim.node == first.id())
-        .unwrap();
-    assert_eq!(claim.address.to_string(), "10.94.0.1");
-    assert_eq!(claim.kind, AddressClaimKind::Static);
-    assert_eq!(claim.valid_until, u64::MAX);
+    assert!(initial.claims().is_empty());
+    let grants: Vec<_> = initial
+        .configured_capabilities()
+        .filter(|(_, grant, revoked)| {
+            revoked.is_none() && grant.mask == ALLOCATE_OWN_ADDRESS && grant.scope == Scope::Network
+        })
+        .collect();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].1.subject, principal_id(&first.public()));
     let output = add(&net, &second.public(), &dir.path().join("second"));
     assert!(output.status.success(), "{output:?}");
     let next = snapshot(&net);
@@ -270,11 +282,12 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
             .iter()
             .any(|m| m.node == second.id())
     );
-    assert!(
-        next.claims()
-            .iter()
-            .any(|c| c.address.to_string() == "10.94.0.2")
-    );
+    assert!(next.claims().is_empty());
+    let grants: Vec<_> = next
+        .configured_capabilities()
+        .filter(|(_, grant, revoked)| revoked.is_none() && grant.mask == ALLOCATE_OWN_ADDRESS)
+        .collect();
+    assert_eq!(grants.len(), 2);
     let duplicate = add(&net, &first.public(), &dir.path().join("duplicate"));
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("NETWORK_MEMBER_EXISTS"));
@@ -286,9 +299,19 @@ fn exhausted_pool_is_refused() {
     create(&net, "10.94.0.0/32");
     let first = Identity::generate().unwrap();
     let second = Identity::generate().unwrap();
-    let output = add(&net, &first.public(), &dir.path().join("first"));
+    let output = add_at(
+        &net,
+        &first.public(),
+        &dir.path().join("first"),
+        "10.94.0.0",
+    );
     assert!(output.status.success(), "{output:?}");
-    let output = add(&net, &second.public(), &dir.path().join("second"));
+    let output = add_at(
+        &net,
+        &second.public(),
+        &dir.path().join("second"),
+        "10.94.0.0",
+    );
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("NETWORK_NO_ADDRESS"));
 }
@@ -317,7 +340,14 @@ fn concurrent_additions_share_the_latest_head() {
     assert!(second_child.wait_with_output().unwrap().status.success());
     let state = snapshot(&net);
     assert_eq!(state.configured_members().len(), 2);
-    assert_eq!(state.claims().len(), 2);
+    assert_eq!(state.claims().len(), 0);
+    assert_eq!(
+        state
+            .configured_capabilities()
+            .filter(|(_, grant, revoked)| revoked.is_none() && grant.mask == ALLOCATE_OWN_ADDRESS)
+            .count(),
+        2
+    );
     assert_eq!(state.head().0, 5);
 }
 
@@ -356,12 +386,7 @@ fn refresh_exports_latest_snapshot_without_advancing_governance() {
     );
     let before = snapshot(&net);
     let head = before.head();
-    let claims = before.claims();
-    let address = claims
-        .iter()
-        .find(|claim| claim.node == first.id())
-        .unwrap()
-        .address;
+    assert!(before.claims().is_empty());
     let snapshot_bytes = fs::read(net.join("genesis.snap")).unwrap();
     let config_bytes = fs::read(net.join("network.toml")).unwrap();
     let mut revision = old.claims.revision;
@@ -396,15 +421,7 @@ fn refresh_exports_latest_snapshot_without_advancing_governance() {
                 .iter()
                 .any(|member| member.node == second.id())
         );
-        assert_eq!(
-            state
-                .claims()
-                .iter()
-                .find(|claim| claim.node == first.id())
-                .unwrap()
-                .address,
-            address
-        );
+        assert!(state.claims().is_empty());
         assert_eq!(fs::read(net.join("genesis.snap")).unwrap(), snapshot_bytes);
         assert_eq!(fs::read(net.join("network.toml")).unwrap(), config_bytes);
     }

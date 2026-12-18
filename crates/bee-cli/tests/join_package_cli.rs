@@ -36,6 +36,8 @@ impl Fixture {
             .arg(&net)
             .arg("--public")
             .arg(hex(&identity.public()))
+            .arg("--address")
+            .arg("10.94.0.1")
             .arg("--out")
             .arg(&package)
             .output()

@@ -726,7 +726,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
         Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"))
     ));
     // Empty or unknown permission bits, zero identifiers, empty roles.
-    for mask in [0u16, 0x80] {
+    for mask in [0u16, 0x100] {
         assert!(matches!(
             grant_principal(PrincipalId([1; 32]), mask, Scope::Network, PERMANENT).encode(),
             Err(Error::Invalid("MANAGEMENT_BAD_PERMISSION"))
