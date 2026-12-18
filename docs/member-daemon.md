@@ -189,9 +189,21 @@ Windows 上可用 `bee doctor --config C:\path\to\member.toml` 读取受保护�
 
 Windows 成员与 Linux 使用相同的 `[statistics]` 配置和本地 `statistics` 控制响应，公共客户端 `observability().statistics()` 与本地控制协议可读取固定形状的计数快照。`mode = "off"`、`"builtin"` 和 `"otel"` 与其他平台一致；`otel` 需要构建时启用 `otel` feature，并配置经过校验的 `http://` Collector 基地址。`bee member show`、`bee member stats` 及 `bee.stats.v1` 文档在 Windows 同样可用；Windows 状态暂不报告 `bridge` 明细、`mesh.udp_sockets` 和 PMTU 明细，相关字段保持为空或省略。
 
-Windows host 仅支持本网成员间的本机 L3 流量：IPv4 使用 RFC 1918 地址，IPv6 使用 ULA，使用从治理视图确认的 `/32`、`/128`，MTU 为 1280。`tun.applied` 显示已回读确认的配置版本和设备代次，初次配置或撤路时可为空；发送环满时丢弃整包并累加 `tun.ring_full_drops`。可用本地命名管道或 Ctrl+C、Ctrl+Break 正常停止。Windows 不支持 Linux `--policy`、`host_config`、LAN 转发、NAT、Guest、Service 代理、跨网路由或 raw socket；可在操作系统防火墙中按应用、接口、端口配置访问范围。
+Windows `host` 模式支持本机与本网成员通信，也可通过指定的 Linux 网关访问已授权的跨网前缀：IPv4 使用 RFC 1918 地址，IPv6 使用 ULA，使用从治理视图确认的 `/32`、`/128`，MTU 为 1280。`tun.applied` 显示已回读确认的配置版本和设备代次，初次配置或撤路时可为空；发送环满时丢弃整包并累加 `tun.ring_full_drops`。可用本地命名管道或 Ctrl+C、Ctrl+Break 正常停止。Windows 不支持 Linux `--policy`、`host_config`、LAN 转发、NAT、Guest、Service 代理、跨网网关转发或 raw socket；可在操作系统防火墙中按应用、接口、端口配置访问范围。
 
-在 Windows `host` 模式下，本机 TUN 发往同网成员的非聚合流量遇到会话或路径尚未就绪时，最多等待 5 秒。所有目标共用一个队列，最多暂存 32 个包，包缓冲区总容量不超过 32 KiB。超限时丢弃新包。`bee member status` 的 `tun.waiting_packets` 和 `tun.waiting_bytes` 分别显示当前等待的包数和缓冲区总容量。
+在 Windows `host` 模式下，本机 TUN 发往本网成员或跨网网关的非聚合流量遇到会话或路径尚未就绪时，最多等待 5 秒。所有目标共用一个队列，最多暂存 32 个包，包缓冲区总容量不超过 32 KiB。超限时丢弃新包。`bee member status` 的 `tun.waiting_packets` 和 `tun.waiting_bytes` 分别显示当前等待的包数和缓冲区总容量。
+
+需要 NAT 映射观测时，在受保护的成员 TOML 末尾加入以下配置。将示例中的文档地址替换为获准使用的实际服务器，`socket` 是 `bind` 中从 0 开始的索引。最多配置 8 项。默认不发起 STUN 请求；配置后成员从已有 UDP 套接字发起 Binding 请求，每 20 秒刷新。服务器能看到外层地址和端口。观测地址只用于发现，不代替成员认证或路径验证。
+
+```toml
+[[connectivity.stun]]
+socket = 0
+server = "192.0.2.1:3478"
+```
+
+跨网配置采用[静态成员映射](peering.md)，只填写 `local_gateway`、`remote_network`、`remote_gateway`、`export_prefixes`、`import_prefixes`，不配置 `alternatives`、网关端点或动态委派。每条映射指定一个本网网关，两端前缀必须有对应的地址族，不能重叠或覆盖底层监听、引导和 STUN 地址。成员根据本机地址、网关资格和双向成员授权安装导入路由；授权失效后撤销。Windows 检查已有地址和路由冲突，出错时检查具体接口，不要删除其他网络的路由。
+
+用 `bee member status --socket <PIPE> --json` 核对 `head`、`node_ipv4`、`node_ipv6`、`tun.applied`、`connectivity_summary.stun` 和 `peering.mappings`。用 `bee member show --socket <PIPE>` 确认到本网网关的路径，再用业务地址检查应用往返。
 
 发送前会复查源地址、目标成员、访问权限、调度方式和会话。地址视图版本变化、主机路由配置变更或失效、已绑定的会话更换时，相关待发包会被丢弃。进入发送流程后，即使发送失败也不会自动重发。
 

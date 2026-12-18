@@ -66,6 +66,12 @@ mod windows_store;
 use windows_store::TicketStore;
 
 mod dynamic;
+#[cfg(any(target_os = "linux", windows))]
+mod member;
+#[cfg(windows)]
+mod windows_member;
+#[cfg(windows)]
+pub(crate) use windows_member::MemberMapping;
 mod mtu;
 #[cfg(target_os = "linux")]
 pub(crate) use dynamic::DYNAMIC_SESSION_LIMIT;
@@ -160,7 +166,7 @@ pub(crate) struct Peering {
     endpoints: BTreeMap<SocketAddr, [u8; 32]>,
     inbox: VecDeque<Received>,
     own: Option<LocalTicket>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     routes: Vec<PeeringRoute>,
     #[cfg(target_os = "linux")]
     pub(crate) gateway_groups: BTreeMap<PeerContextId, GatewayGroup>,

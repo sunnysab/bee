@@ -327,6 +327,30 @@ pub struct PeeringMapping {
     pub transit: Option<PeeringTransitStatus>,
 }
 
+impl PeeringMapping {
+    pub(crate) fn member(route: &crate::peering::PeeringRoute) -> Self {
+        Self {
+            context: route.context.bytes(),
+            local_gateway: route.local_gateway,
+            role: PeeringRole::Member,
+            handshake: PeeringHandshakeState::NotApplicable,
+            last_rejection: None,
+            traffic: None,
+            target_route: None,
+            dns: None,
+            control: None,
+            pmtu: None,
+            selected_gateway: None,
+            selected_context: None,
+            recovering_gateway: None,
+            gateway_candidates: None,
+            declaration: None,
+            keepalive: None,
+            transit: None,
+        }
+    }
+}
+
 /// Dynamic peering declaration state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeeringDeclarationStatus {
@@ -664,6 +688,155 @@ impl Node {
             kernel_route_version: route_version,
             business_materialized: Some(route_version.is_some()),
         }
+    }
+}
+
+/// Governance capacity and the reason a plane is not ready, without touching an
+/// authorization gate. The codes are fixed strings so a client can branch on them:
+///
+/// - `ok` — configured and ready.
+/// - `busy` — not ready for a transient local reason: a durable write in flight, a pending
+///   member claim, or route advertisements not yet confirmed.
+/// - `capacity` — a valid sealed record no longer fits the encoded budgets or a table.
+///   Permanently latched; only a new epoch recovers.
+/// - `fork` — a root-signed record or checkpoint contradicted the committed history.
+/// - `corrupt` — the state file could not be opened or decoded at all.
+/// - `disabled` — no governance plane was configured, or the host withdrew the writer.
+pub(crate) fn management_status(node: &Node) -> ManagementStatus {
+    let usage = node.management_usage();
+    let termination = node.management_termination();
+    let condition = if !node.management_configured() {
+        ManagementCondition::Disabled
+    } else if node.management_store_failed() {
+        ManagementCondition::Corrupt
+    } else if let Some(termination) = termination {
+        match termination {
+            bee_core::management::Termination::Fork => ManagementCondition::Fork,
+            bee_core::management::Termination::Capacity(_) => ManagementCondition::Capacity,
+            bee_core::management::Termination::Disabled => ManagementCondition::Disabled,
+        }
+    } else if node.management_writer_lost() || node.management_materialization_failed() {
+        // A withheld writer or a refused address projection is a local stop, not a bad
+        // record. It never clears by itself in this process, but a restart may recover it.
+        ManagementCondition::Disabled
+    } else if !node.management_ready() {
+        // Remaining not-ready causes are all transient: a durable write in flight, a pending
+        // member claim, or route advertisements not yet confirmed.
+        ManagementCondition::Busy
+    } else {
+        ManagementCondition::Ok
+    };
+    // A restored image carries only the short diagnostic, so the finer cause degrades to
+    // `null` rather than guessing a budget or table.
+    let (exhausted, table) = match termination {
+        Some(bee_core::management::Termination::Capacity(
+            bee_core::management::CapacityKind::Material,
+        )) => (Some(ManagementExhaustion::Material), None),
+        Some(bee_core::management::Termination::Capacity(
+            bee_core::management::CapacityKind::Image,
+        )) => (Some(ManagementExhaustion::Image), None),
+        Some(bee_core::management::Termination::Capacity(
+            bee_core::management::CapacityKind::Table(table),
+        )) => (
+            Some(ManagementExhaustion::Table),
+            Some(table.name().to_owned()),
+        ),
+        _ => (None, None),
+    };
+    let capacity = usage.map(|usage| ManagementCapacity {
+        ops: usage.ops,
+        material_used: usage.material_used,
+        material_limit: usage.material_limit,
+        image_used: usage.image_used,
+        image_limit: usage.image_limit,
+        exhausted,
+        table,
+    });
+    ManagementStatus {
+        enabled: node.management_configured(),
+        ready: node.management_ready(),
+        condition,
+        capacity,
+    }
+}
+
+pub(crate) fn connectivity_summary(
+    node: &mut Node,
+    now: u64,
+    dht: DhtStatus,
+    mapping: Option<MappingObservationStatus>,
+) -> ConnectivitySummary {
+    ConnectivitySummary {
+        dht,
+        mapping,
+        mapping_samples: node
+            .mapping_summaries(now)
+            .into_iter()
+            .map(|summary| MappingSummaryStatus {
+                socket: summary.socket,
+                generation: summary.generation,
+                local: summary.local,
+                state: summary.state.to_owned(),
+                distinct_target_ips: summary.distinct_target_ips,
+                distinct_target_endpoints: summary.distinct_target_endpoints,
+                samples: summary
+                    .samples
+                    .into_iter()
+                    .map(|sample| MappingSampleStatus {
+                        source: sample.source.to_owned(),
+                        observer: sample.observer,
+                        target: sample.target,
+                        external: sample.external,
+                        observed_at: sample.observed_at,
+                        expires_at: sample.expires_at,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        punch: node.punch_status(now),
+        punch_announcement_rejections: node
+            .punch_announcement_rejections()
+            .into_iter()
+            .map(|event| PunchAnnouncementRejectionStatus {
+                at_ms: event.at_ms,
+                peer: event.peer,
+                ingress: event.ingress,
+                source: event.source,
+                message_id: event.message_id,
+                phase: event.phase,
+                referenced_sequence: event.referenced_sequence,
+                directory_sequence: event.directory_sequence,
+                directory_candidates: event.directory_candidates,
+                node_sequence: event.node_sequence,
+                node_udp_candidates: event.node_udp_candidates,
+            })
+            .collect(),
+        direct_probe_events: node
+            .direct_probe_events()
+            .map(|event| DirectProbeEventStatus {
+                peer: event.peer,
+                message_id: event.message_id,
+                phase: event.phase,
+                socket: event.socket,
+                at_ms: event.at_ms,
+                stage: event.stage.to_owned(),
+                verified: event.verified,
+                error: event.error.map(str::to_owned),
+            })
+            .collect(),
+        stun: node
+            .stun_observations(now)
+            .into_iter()
+            .map(|fact| StunObservationStatus {
+                socket: fact.socket,
+                generation: fact.generation,
+                local: fact.local_addr,
+                server: fact.server,
+                external: fact.external_addr,
+                observed_at: fact.observed_at,
+                expires_at: fact.expires_at,
+            })
+            .collect(),
     }
 }
 

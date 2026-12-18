@@ -1560,17 +1560,17 @@ impl Node {
         self.sync_punches(now);
         self.retry_relay_egress(wall, now);
         self.flush_last_probes(wall, now);
-        #[cfg(windows)]
-        let features = 0;
-        #[cfg(target_os = "linux")]
-        let features = if self.service_plane.is_some() {
-            crate::service::FEATURE
-        } else {
-            0
-        } | if self.access_gate.management_view.is_some() {
+        // 邻居只向声明治理同步能力的节点发送更新，Windows 也需要持续接收地址和撤销。
+        let features = if self.access_gate.management_view.is_some() {
             crate::management::FEATURE
         } else {
             0
+        };
+        #[cfg(target_os = "linux")]
+        let features = if self.service_plane.is_some() {
+            features | crate::service::FEATURE
+        } else {
+            features
         };
         let Some(e) = self.enrollment.as_mut() else {
             return Ok(());

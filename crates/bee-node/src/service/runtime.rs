@@ -703,23 +703,12 @@ pub(crate) fn peering_status(
         .map(|(route, installed)| {
             let status = node.peering_link_status(route.context, wall, now);
             let mut mapping = PeeringMapping {
-                context: route.context.bytes(),
-                local_gateway: route.local_gateway,
                 role: status.role,
                 handshake: status.handshake,
                 last_rejection: status.last_rejection.map(str::to_owned),
                 traffic: status.traffic.map(|traffic| traffic.status()),
-                target_route: None,
-                dns: None,
                 control: status.control.map(|control| control.status()),
-                pmtu: None,
-                selected_gateway: None,
-                selected_context: None,
-                recovering_gateway: None,
-                gateway_candidates: None,
-                declaration: None,
-                keepalive: None,
-                transit: None,
+                ..PeeringMapping::member(route)
             };
             if let Some(ip) =
                 target.filter(|ip| route.import_prefixes.iter().any(|p| p.contains(*ip)))

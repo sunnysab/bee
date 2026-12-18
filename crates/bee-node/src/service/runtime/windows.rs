@@ -38,6 +38,10 @@ struct Config {
     initialize: bool,
     management: Governance,
     bootstraps: Vec<Bootstrap>,
+    #[serde(default)]
+    peering: Vec<crate::peering::MemberMapping>,
+    #[serde(default)]
+    connectivity: Connectivity,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +59,20 @@ struct Governance {
 struct Bootstrap {
     ticket_file: PathBuf,
     endpoints: Vec<SocketAddr>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Connectivity {
+    #[serde(default)]
+    stun: Vec<StunTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StunTarget {
+    socket: usize,
+    server: SocketAddr,
 }
 
 fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
@@ -82,6 +100,7 @@ fn load_config(path: &Path) -> Result<Config> {
         || config.bind.is_empty()
         || config.bind.len() > crate::MAX_BIND_ADDRESSES
         || config.bootstraps.len() > 4
+        || config.connectivity.stun.len() > 8
     {
         return Err(BAD_CONFIG);
     }
@@ -204,6 +223,33 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
             check: None,
         },
     )?;
+    let mut stun = Vec::with_capacity(config.connectivity.stun.len());
+    for StunTarget { socket, server } in config.connectivity.stun {
+        if !bee_core::transport::is_unicast_target(server)
+            || server.ip().to_canonical() != server.ip()
+            || config.bind.contains(&server)
+            || bootstrap_endpoints.contains(&server)
+            || stun.contains(&(socket, server))
+        {
+            return Err(Error::Invalid("BAD_STUN_SERVER"));
+        }
+        node.validate_stun_target(socket, server)?;
+        stun.push((socket, server));
+    }
+    if !config.peering.is_empty() {
+        if mode != Mode::Host {
+            return Err(Error::Invalid("WINDOWS_PEERING_REQUIRES_HOST"));
+        }
+        node.configure_member_mappings(
+            config.peering,
+            config
+                .bind
+                .iter()
+                .copied()
+                .chain(bootstrap_endpoints)
+                .chain(stun.iter().map(|&(_, server)| server)),
+        )?;
+    }
     for (ticket, addresses) in bootstraps {
         node.add_bootstrap(ticket, addresses, initial, 0)?;
     }
@@ -231,6 +277,7 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
     let mut stop_reply = None;
     let result: Result<()> = async {
         let mut next_targets = 0;
+        let mut next_stun = 0;
         loop {
             server.check().await?;
             let now = start.elapsed().as_millis() as u64;
@@ -269,6 +316,7 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
             }
             let now = start.elapsed().as_millis() as u64;
             let wall = self::wall()?;
+            node.poll_stun_servers(&stun, &mut next_stun, now);
             node.poll(wall, now)?;
             if let Some(host) = &mut host {
                 host.pump(&mut node, now)?;
@@ -367,7 +415,7 @@ fn command(
             ),
         );
     }
-    let status = || -> Result<Value> {
+    let mut status = || -> Result<Value> {
         let paths = node.mesh_path_views(now);
         let mut status = json!(node.status(wall));
         status["alias"] = json!(node.alias);
@@ -386,6 +434,26 @@ fn command(
         status["tun"] = json!(host.map(Host::status));
         status["bind"] = json!(node.addresses()?);
         status["members"] = json!(node.member_count());
+        status["management"] = json!(crate::status::management_status(node));
+        let mappings = node
+            .peering_routes()
+            .iter()
+            .map(crate::status::PeeringMapping::member)
+            .collect::<Vec<_>>();
+        status["peering"] = json!(crate::status::PeeringStatus {
+            configured: !mappings.is_empty(),
+            mappings,
+        });
+        let dht = crate::status::DhtStatus::Unsupported(crate::status::DhtUnsupported {
+            enabled: false,
+            feature_available: false,
+        });
+        status["connectivity_summary"] =
+            json!(crate::status::connectivity_summary(node, now, dht, None));
+        if let Some(state) = node.management_state() {
+            let (seq, commit_id) = state.head();
+            status["head"] = json!(crate::status::HeadRef { seq, commit_id });
+        }
         status["neighbors"] = json!(node.live(now).len());
         Ok(status)
     };

@@ -1,4 +1,4 @@
-//! 通过 IP Helper 物化当前设备的成员地址和 on-link 主机路由。
+//! 通过 IP Helper 物化当前设备的成员地址和 on-link 路由。
 use super::{MTU, device::Device};
 use crate::{AddressPlan, Applied};
 use bee_core::routing::CidrPrefix;
@@ -90,7 +90,35 @@ fn forward(luid: NET_LUID_LH, prefix: CidrPrefix) -> MIB_IPFORWARD_ROW2 {
     row.Protocol = RouteProtocolNetMgmt;
     row.Origin = NlroManual;
     row.Immortal = true;
+    // InitializeIpForwardEntry 默认开启自动配置；Bee 只安装显式授权的路由。
+    row.AutoconfigureAddress = false;
     row
+}
+
+fn owned_route(row: &MIB_IPFORWARD_ROW2) -> bool {
+    row.Protocol == RouteProtocolNetMgmt
+        && row.Origin == NlroManual
+        && row.Metric == 0
+        && row.SitePrefixLength == 0
+        && !row.Loopback
+        && !row.AutoconfigureAddress
+        && !row.Publish
+        && row.Immortal
+}
+
+fn route_details(row: &MIB_IPFORWARD_ROW2) -> String {
+    format!(
+        "interface={} protocol={} origin={} metric={} site_prefix={} loopback={} auto={} publish={} immortal={}",
+        row.InterfaceIndex,
+        row.Protocol.0,
+        row.Origin.0,
+        row.Metric,
+        row.SitePrefixLength,
+        row.Loopback,
+        row.AutoconfigureAddress,
+        row.Publish,
+        row.Immortal,
+    )
 }
 
 fn missing(status: WIN32_ERROR) -> bool {
@@ -141,6 +169,53 @@ pub(super) fn configure(device: &Device) -> io::Result<()> {
     Ok(())
 }
 
+fn is_host(prefix: CidrPrefix) -> bool {
+    prefix.prefix_len() == if prefix.addr().is_ipv4() { 32 } else { 128 }
+}
+
+/// 前缀完整落在 RFC1918 或 ULA 范围内，包括主机前缀。
+pub fn private_prefix(prefix: CidrPrefix) -> bool {
+    let ranges = [
+        (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
+        (IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
+        (IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16),
+        (IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
+    ];
+    ranges.into_iter().any(|(ip, len)| {
+        CidrPrefix::new(ip, len)
+            .expect("private prefix")
+            .covers(&prefix)
+    })
+}
+
+fn check_plan(plan: &AddressPlan) -> io::Result<()> {
+    if !plan.routes.iter().copied().all(private_prefix) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WINDOWS_HOST_PREFIX_INVALID",
+        ));
+    }
+    let prefixes: Vec<_> = plan
+        .routes
+        .iter()
+        .copied()
+        .filter(|p| !is_host(*p))
+        .collect();
+    for (index, prefix) in prefixes.iter().enumerate() {
+        if plan.addresses.iter().any(|ip| prefix.contains(*ip))
+            || prefixes[index + 1..]
+                .iter()
+                .any(|other| prefix.overlaps(other))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WINDOWS_HOST_PREFIX_INVALID",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 地址冲突须在改动前检查；Windows 不保证拒绝在另一接口上分配相同地址。
 fn check_addresses(device: &Device, plan: &AddressPlan) -> io::Result<()> {
     let mut table = ptr::null_mut();
@@ -153,10 +228,14 @@ fn check_addresses(device: &Device, plan: &AddressPlan) -> io::Result<()> {
             (*table).NumEntries as usize,
         );
         let conflict = rows.iter().any(|row| {
-            row.InterfaceLuid.Value != device.luid.Value
-                && ip_address(row.Address).is_some_and(|ip| {
-                    plan.addresses.contains(&ip) || plan.routes.contains(&host_prefix(ip))
-                })
+            ip_address(row.Address).is_some_and(|ip| {
+                (row.InterfaceLuid.Value != device.luid.Value
+                    && (plan.addresses.contains(&ip) || plan.routes.contains(&host_prefix(ip))))
+                    || plan
+                        .routes
+                        .iter()
+                        .any(|prefix| !is_host(*prefix) && prefix.contains(ip))
+            })
         });
         FreeMibTable(table.cast());
         conflict
@@ -170,10 +249,86 @@ fn check_addresses(device: &Device, plan: &AddressPlan) -> io::Result<()> {
     Ok(())
 }
 
+/// Windows 可能为本接口网段生成本地广播主机路由；它不影响网段的单播路由。
+fn own_broadcast_route(
+    row: &MIB_IPFORWARD_ROW2,
+    route: CidrPrefix,
+    prefixes: &[CidrPrefix],
+    owned: &BTreeSet<CidrPrefix>,
+    plan: &AddressPlan,
+) -> bool {
+    let IpAddr::V4(address) = route.addr() else {
+        return false;
+    };
+    is_host(route)
+        && row.Protocol == RouteProtocolLocal
+        && ip_address(row.NextHop).is_some_and(|ip| ip.is_unspecified())
+        && !plan.routes.contains(&route)
+        && prefixes.iter().any(|prefix| {
+            let IpAddr::V4(network) = prefix.addr() else {
+                return false;
+            };
+            prefix.prefix_len() <= 30
+                && owned.contains(prefix)
+                && u32::from(address) == u32::from(network) | (u32::MAX >> prefix.prefix_len())
+        })
+}
+
+/// 检查完整路由表，而不是仅对网络地址查询最佳路由；后者无法发现更具体的路由。
+fn check_prefix_routes(
+    device: &Device,
+    plan: &AddressPlan,
+    owned: &BTreeSet<CidrPrefix>,
+) -> io::Result<()> {
+    let prefixes: Vec<_> = plan
+        .routes
+        .iter()
+        .copied()
+        .filter(|p| !is_host(*p))
+        .collect();
+    if prefixes.is_empty() {
+        return Ok(());
+    }
+    let mut table = ptr::null_mut();
+    // SAFETY: 成功时 IP Helper 返回的表必须由 FreeMibTable 释放。
+    unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) }.ok()?;
+    unsafe {
+        let rows = std::slice::from_raw_parts(
+            ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
+            (*table).NumEntries as usize,
+        );
+        let result = rows.iter().try_for_each(|row| {
+            let Some(ip) = ip_address(row.DestinationPrefix.Prefix) else {
+                return Ok(());
+            };
+            let route = CidrPrefix::new(ip, row.DestinationPrefix.PrefixLength)
+                .map_err(|_| io::Error::other("WINDOWS_HOST_ROUTE_INVALID"))?;
+            if route.is_default() || !prefixes.iter().any(|prefix| prefix.overlaps(&route)) {
+                return Ok(());
+            }
+            let on_link = ip_address(row.NextHop).is_some_and(|ip| ip.is_unspecified());
+            if row.InterfaceLuid.Value == device.luid.Value
+                && ((owned.contains(&route) && on_link && owned_route(row))
+                    || own_broadcast_route(row, route, &prefixes, owned, plan))
+            {
+                return Ok(());
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("WINDOWS_HOST_ROUTE_CONFLICT {route} {}", route_details(row)),
+            ))
+        });
+        FreeMibTable(table.cast());
+        result
+    }
+}
+
 impl Routes {
     pub fn apply(&mut self, device: &Device, plan: &AddressPlan) -> io::Result<()> {
         device.check()?;
+        check_plan(plan)?;
         check_addresses(device, plan)?;
+        check_prefix_routes(device, plan, &self.routes)?;
         self.remove_except(device, plan)?;
         for &ip in &plan.addresses {
             if self.addresses.contains_key(&ip) {
@@ -202,7 +357,14 @@ impl Routes {
 
     pub fn verify(&self, device: &Device, plan: &AddressPlan) -> io::Result<Option<Applied>> {
         device.check()?;
+        check_plan(plan)?;
         check_addresses(device, plan)?;
+        check_prefix_routes(device, plan, &self.routes)?;
+        if self.routes != plan.routes
+            || self.addresses.keys().copied().collect::<BTreeSet<_>>() != plan.addresses
+        {
+            return Err(io::Error::other("WINDOWS_HOST_PLAN_NOT_APPLIED"));
+        }
         for family in [AF_INET, AF_INET6] {
             if !interface_configured(&ip_interface(device.luid, family)?) {
                 return Err(io::Error::other("WINDOWS_HOST_INTERFACE_CHANGED"));
@@ -226,8 +388,11 @@ impl Routes {
             let mut row = forward(device.luid, prefix);
             // SAFETY: row 为以本设备、目标前缀及 on-link 下一跳为键的可写结构。
             unsafe { GetIpForwardEntry2(&mut row) }.ok()?;
-            if row.Protocol != RouteProtocolNetMgmt || row.Metric != 0 || !row.Immortal {
-                return Err(io::Error::other("WINDOWS_HOST_ROUTE_NOT_APPLIED"));
+            if !owned_route(&row) {
+                return Err(io::Error::other(format!(
+                    "WINDOWS_HOST_ROUTE_NOT_APPLIED {prefix} {}",
+                    route_details(&row)
+                )));
             }
             if !tentative {
                 let mut source = SOCKADDR_INET::default();
@@ -236,7 +401,10 @@ impl Routes {
                 // SAFETY: 三个结构的缓冲区在同步调用期间有效；不限制候选接口。
                 unsafe { GetBestRoute2(None, 0, None, &dst, 0, &mut best, &mut source) }.ok()?;
                 if unsafe { best.InterfaceLuid.Value != device.luid.Value } {
-                    return Err(io::Error::other("WINDOWS_HOST_ROUTE_CONFLICT"));
+                    return Err(io::Error::other(format!(
+                        "WINDOWS_HOST_ROUTE_CONFLICT {prefix} best_interface={}",
+                        best.InterfaceIndex
+                    )));
                 }
             }
         }
@@ -263,7 +431,7 @@ impl Routes {
             let status = unsafe { GetIpForwardEntry2(&mut row) };
             if !missing(status) {
                 status.ok()?;
-                if row.Protocol == RouteProtocolNetMgmt && row.Metric == 0 && row.Immortal {
+                if owned_route(&row) {
                     unsafe { DeleteIpForwardEntry2(&row) }.ok()?;
                 }
             }

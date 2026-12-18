@@ -1,4 +1,4 @@
-//! 只接入本机成员地址；Windows host 不提供 LAN 转发、NAT 或 Guest。
+//! Windows host 只交付给本机，通过指定的本网网关访问跨网前缀，不转发 LAN 流量。
 use crate::{Node, service::flow::ip_flow};
 use bee_core::{EpochId, Error, NodeId, Result, management::AddressClaimKind};
 use bee_path::manager::FlowKey;
@@ -33,6 +33,48 @@ pub(super) struct Host {
     ring_full: u64,
     waiting: Vec<WaitingPacket>,
     waiting_bytes: usize,
+}
+
+fn member_peer(
+    node: &Node,
+    plan: &AddressPlan,
+    peers: &BTreeMap<IpAddr, NodeId>,
+    local: IpAddr,
+    remote: IpAddr,
+    now: u64,
+) -> Option<NodeId> {
+    if let Some(&owner) = peers.get(&remote) {
+        return (owner != node.id()).then_some(owner);
+    }
+    let route = node.peering_import(remote)?;
+    if !route
+        .import_prefixes
+        .iter()
+        .any(|p| p.contains(remote) && plan.routes.contains(p))
+    {
+        return None;
+    }
+    let gateway = node.member_gateway(route)?;
+    node.peering_member_authorizes_remote(gateway, local, remote, now)?
+        .then_some(gateway)
+}
+
+// 生成待应用的路由时不能要求该版本已通过 TUN 回读；真正收发时再检查完整转发视图。
+fn gateway_allowed(node: &Node, gateway: NodeId, now: u64) -> bool {
+    let Some(view) = node.access_gate.management_view.as_ref() else {
+        return false;
+    };
+    let own = node.id();
+    let wall = view.wall_at(Some(now));
+    node.check_member_lease(gateway, now, true).is_ok()
+        && node
+            .access_gate
+            .check_node_acl(view, own, gateway, wall)
+            .is_ok()
+        && node
+            .access_gate
+            .check_node_acl(view, gateway, own, wall)
+            .is_ok()
 }
 
 impl Host {
@@ -172,13 +214,26 @@ impl Host {
             .filter(|&(&ip, &peer)| peer != own && if ip.is_ipv4() { ipv4 } else { ipv6 })
             .map(|(&ip, _)| host_prefix(ip))
             .collect();
+        for route in node.peering_routes() {
+            if !gateway_allowed(node, route.local_gateway, now) {
+                continue;
+            }
+            for prefix in &route.import_prefixes {
+                if plan.addresses.iter().any(|&local| {
+                    local.is_ipv4() == prefix.addr().is_ipv4() && route.exports(local)
+                }) && !peers.keys().any(|&address| prefix.contains(address))
+                {
+                    plan.routes.insert(*prefix);
+                }
+            }
+        }
         if !self.materialize(node, plan, view.version, now)? {
             self.discard_waiting(node);
             node.inbox.clear();
             return Ok(());
         }
         self.flush_waiting(node, &peers, view.version, now);
-        self.deliver(node, &peers)?;
+        self.deliver(node, &peers, now)?;
         if !self.plan.addresses.is_empty() {
             for _ in 0..BATCH {
                 let Some(packet) = self.device.read()? else {
@@ -186,11 +241,9 @@ impl Host {
                 };
                 let result = (|| {
                     let flow = ip_flow(&packet)?;
-                    let peer = peers
-                        .get(&flow.destination)
-                        .copied()
-                        .filter(|peer| *peer != own)
-                        .ok_or(Error::Invalid("WINDOWS_HOST_DESTINATION"))?;
+                    let peer =
+                        member_peer(node, &self.plan, &peers, flow.source, flow.destination, now)
+                            .ok_or(Error::Invalid("WINDOWS_HOST_DESTINATION"))?;
                     if packet.len() > MTU || !self.plan.addresses.contains(&flow.source) {
                         return Err(Error::Invalid("WINDOWS_HOST_SOURCE_OR_MTU"));
                     }
@@ -241,7 +294,8 @@ impl Host {
             }
             if queued.view_version != view_version
                 || !self.plan.addresses.contains(&flow.source)
-                || peers.get(&flow.destination) != Some(&peer)
+                || member_peer(node, &self.plan, peers, flow.source, flow.destination, now)
+                    != Some(peer)
                 || !node.mesh_target_registered(peer)
                 || node.is_aggregate_flow(flow)
                 || queued.epoch.is_some() && queued.epoch != epoch
@@ -266,14 +320,20 @@ impl Host {
         });
     }
 
-    fn deliver(&mut self, node: &mut Node, peers: &BTreeMap<IpAddr, NodeId>) -> Result<()> {
+    fn deliver(
+        &mut self,
+        node: &mut Node,
+        peers: &BTreeMap<IpAddr, NodeId>,
+        now: u64,
+    ) -> Result<()> {
         for _ in 0..BATCH {
             let Some(received) = node.receive_ip() else {
                 break;
             };
             let valid = received.packet.len() <= MTU
                 && ip_flow(&received.packet).is_ok_and(|flow| {
-                    peers.get(&flow.source) == Some(&received.peer)
+                    member_peer(node, &self.plan, peers, flow.destination, flow.source, now)
+                        == Some(received.peer)
                         && self.plan.addresses.contains(&flow.destination)
                 });
             if !valid {

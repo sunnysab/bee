@@ -36,6 +36,6 @@ bee doctor --config C:\path\to\member.toml --only dataplane
 
 ## Windows 差异
 
-- Windows 本地运行状态不报告治理视图，doctor 按 `management_ready` 报告警告或错误，不核对治理 head。
+- Windows 成员报告本机治理视图和链头。`doctor` 检查本机治理状态，不代替与其他成员核对 `head.seq` 和 `head.commit_id`。
 - Windows 数据面按运行状态的 `mode` 和 Wintun `applied` 状态报告 userspace 或 host 模式。
-- Windows 状态已报告对端、已安装路径、路径指标和邻居诊断，`member show`/`member stats` 与相应诊断可使用这些字段；跨网映射和 DHT/连通性汇总仍不报告，对应检查会警告无法核对。Windows 的防火墙规则请在操作系统中按应用、接口和端口核对。
+- Windows 报告对端、已安装路径、邻居诊断、STUN 观测和静态跨网成员映射。DHT 标为不可用。普通成员不执行网关握手，`handshake = "not_applicable"` 不代表跨网可达；应检查到本网网关的路径并验证应用收发。Windows 防火墙规则请在操作系统中按应用、接口和端口核对。

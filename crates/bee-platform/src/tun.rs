@@ -17,7 +17,7 @@ use std::io;
 #[cfg(windows)]
 pub use device::require_admin;
 #[cfg(windows)]
-pub use routes::host_prefix;
+pub use routes::{host_prefix, private_prefix};
 
 #[cfg(windows)]
 pub const MTU: usize = bee_core::packetizer::DEFAULT_INNER_MTU;

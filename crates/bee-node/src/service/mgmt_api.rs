@@ -9,13 +9,11 @@ use super::{
     request_journal::{self, Journal},
     runtime,
 };
+pub(super) use crate::status::management_status;
 use crate::{
     Node,
     management_rpc::*,
-    status::{
-        HeadRef, ManagementCapacity, ManagementCondition, ManagementExhaustion, ManagementStatus,
-        NodeStatusResponse,
-    },
+    status::{HeadRef, NodeStatusResponse},
 };
 use bee_core::{
     Error, NodeId, Result, RpcFailure,
@@ -3809,75 +3807,6 @@ fn management_wall(node: &Node, wall: u64, now: u64) -> u64 {
         .management_view
         .as_ref()
         .map_or(wall, |view| wall.max(view.wall_at(Some(now))))
-}
-
-/// Governance capacity and the reason a plane is not ready, without touching an
-/// authorization gate. The codes are fixed strings so a client can branch on them:
-///
-/// - `ok` — configured and ready.
-/// - `busy` — not ready for a transient local reason: a durable write in flight, a pending
-///   member claim, or route advertisements not yet confirmed.
-/// - `capacity` — a valid sealed record no longer fits the encoded budgets or a table.
-///   Permanently latched; only a new epoch recovers.
-/// - `fork` — a root-signed record or checkpoint contradicted the committed history.
-/// - `corrupt` — the state file could not be opened or decoded at all.
-/// - `disabled` — no governance plane was configured, or the host withdrew the writer.
-pub(super) fn management_status(node: &Node) -> ManagementStatus {
-    let usage = node.management_usage();
-    let termination = node.management_termination();
-    let condition = if !node.management_configured() {
-        ManagementCondition::Disabled
-    } else if node.management_store_failed() {
-        ManagementCondition::Corrupt
-    } else if let Some(termination) = termination {
-        match termination {
-            bee_core::management::Termination::Fork => ManagementCondition::Fork,
-            bee_core::management::Termination::Capacity(_) => ManagementCondition::Capacity,
-            bee_core::management::Termination::Disabled => ManagementCondition::Disabled,
-        }
-    } else if node.management_writer_lost() || node.management_materialization_failed() {
-        // A withheld writer or a refused address projection is a local stop, not a bad
-        // record. It never clears by itself in this process, but a restart may recover it.
-        ManagementCondition::Disabled
-    } else if !node.management_ready() {
-        // Remaining not-ready causes are all transient: a durable write in flight, a pending
-        // member claim, or route advertisements not yet confirmed.
-        ManagementCondition::Busy
-    } else {
-        ManagementCondition::Ok
-    };
-    // A restored image carries only the short diagnostic, so the finer cause degrades to
-    // `null` rather than guessing a budget or table.
-    let (exhausted, table) = match termination {
-        Some(bee_core::management::Termination::Capacity(
-            bee_core::management::CapacityKind::Material,
-        )) => (Some(ManagementExhaustion::Material), None),
-        Some(bee_core::management::Termination::Capacity(
-            bee_core::management::CapacityKind::Image,
-        )) => (Some(ManagementExhaustion::Image), None),
-        Some(bee_core::management::Termination::Capacity(
-            bee_core::management::CapacityKind::Table(table),
-        )) => (
-            Some(ManagementExhaustion::Table),
-            Some(table.name().to_owned()),
-        ),
-        _ => (None, None),
-    };
-    let capacity = usage.map(|usage| ManagementCapacity {
-        ops: usage.ops,
-        material_used: usage.material_used,
-        material_limit: usage.material_limit,
-        image_used: usage.image_used,
-        image_limit: usage.image_limit,
-        exhausted,
-        table,
-    });
-    ManagementStatus {
-        enabled: node.management_configured(),
-        ready: node.management_ready(),
-        condition,
-        capacity,
-    }
 }
 
 fn authorized(node: &Node) -> Result<&State> {

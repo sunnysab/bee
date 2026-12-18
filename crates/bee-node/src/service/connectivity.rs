@@ -2,11 +2,7 @@
 use crate::Node;
 #[cfg(feature = "connectivity-dht")]
 use crate::status::DhtAvailable;
-use crate::status::{
-    ConnectivitySummary, DhtStatus, DirectProbeEventStatus, MappingObservationStatus,
-    MappingSampleStatus, MappingSummaryStatus, PunchAnnouncementRejectionStatus,
-    StunObservationStatus,
-};
+use crate::status::{ConnectivitySummary, DhtStatus, MappingObservationStatus};
 use bee_core::{Error, Result};
 use serde_json::Value;
 #[cfg(any(test, feature = "connectivity-mapping"))]
@@ -570,17 +566,7 @@ impl Config {
     }
 
     pub(super) fn poll(&mut self, node: &mut Node, now: u64) -> Result<()> {
-        if now < self.next_stun {
-            return Ok(());
-        }
-        self.next_stun = now.saturating_add(20_000);
-        for &(socket, server) in &self.stun {
-            if node.transports.udp_available(socket)
-                && let Err(error) = node.begin_stun(socket, server, now)
-            {
-                node.record_drop(error);
-            }
-        }
+        node.poll_stun_servers(&self.stun, &mut self.next_stun, now);
         Ok(())
     }
 }
@@ -677,78 +663,7 @@ pub(super) fn status(node: &mut Node, now: u64) -> ConnectivitySummary {
         });
     #[cfg(not(feature = "connectivity-mapping"))]
     let mapping: Option<MappingObservationStatus> = None;
-    ConnectivitySummary {
-        dht,
-        mapping,
-        mapping_samples: node
-            .mapping_summaries(now)
-            .into_iter()
-            .map(|summary| MappingSummaryStatus {
-                socket: summary.socket,
-                generation: summary.generation,
-                local: summary.local,
-                state: summary.state.to_owned(),
-                distinct_target_ips: summary.distinct_target_ips,
-                distinct_target_endpoints: summary.distinct_target_endpoints,
-                samples: summary
-                    .samples
-                    .into_iter()
-                    .map(|sample| MappingSampleStatus {
-                        source: sample.source.to_owned(),
-                        observer: sample.observer,
-                        target: sample.target,
-                        external: sample.external,
-                        observed_at: sample.observed_at,
-                        expires_at: sample.expires_at,
-                    })
-                    .collect(),
-            })
-            .collect(),
-        punch: node.punch_status(now),
-        punch_announcement_rejections: node
-            .punch_announcement_rejections()
-            .into_iter()
-            .map(|event| PunchAnnouncementRejectionStatus {
-                at_ms: event.at_ms,
-                peer: event.peer,
-                ingress: event.ingress,
-                source: event.source,
-                message_id: event.message_id,
-                phase: event.phase,
-                referenced_sequence: event.referenced_sequence,
-                directory_sequence: event.directory_sequence,
-                directory_candidates: event.directory_candidates,
-                node_sequence: event.node_sequence,
-                node_udp_candidates: event.node_udp_candidates,
-            })
-            .collect(),
-        direct_probe_events: node
-            .direct_probe_events()
-            .map(|event| DirectProbeEventStatus {
-                peer: event.peer,
-                message_id: event.message_id,
-                phase: event.phase,
-                socket: event.socket,
-                at_ms: event.at_ms,
-                stage: event.stage.to_owned(),
-                verified: event.verified,
-                error: event.error.map(str::to_owned),
-            })
-            .collect(),
-        stun: node
-            .stun_observations(now)
-            .into_iter()
-            .map(|fact| StunObservationStatus {
-                socket: fact.socket,
-                generation: fact.generation,
-                local: fact.local_addr,
-                server: fact.server,
-                external: fact.external_addr,
-                observed_at: fact.observed_at,
-                expires_at: fact.expires_at,
-            })
-            .collect(),
-    }
+    crate::status::connectivity_summary(node, now, dht, mapping)
 }
 
 #[cfg(test)]

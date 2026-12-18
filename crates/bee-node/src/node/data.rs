@@ -744,26 +744,19 @@ impl Node {
         let checked =
             self.access_gate
                 .check_management_packet(self.id(), peer, outgoing, packet, now);
-        // 路由转发只在启用了路由模块的平台存在；其它平台保持原检查的拒绝语义。
-        #[cfg(target_os = "linux")]
-        {
-            match checked {
-                // 只放宽地址归属；成员和包 ACL 仍由收发路径检查。
-                Err(error @ Error::Invalid("MANAGEMENT_ADDRESS_DENIED")) => {
-                    let allowed = self
-                        .peering_member_authorizes_packet(peer, outgoing, packet, now)
-                        .unwrap_or_else(|| {
-                            self.routing_authorizes_packet(peer, outgoing, packet, now)
-                        });
-                    if allowed { Ok(()) } else { Err(error) }
+        // 跨网只放宽远端地址归属，成员授权和报文 ACL 仍由收发路径逐包检查。
+        #[cfg(any(target_os = "linux", windows))]
+        if matches!(checked, Err(Error::Invalid("MANAGEMENT_ADDRESS_DENIED"))) {
+            match self.peering_member_authorizes_packet(peer, outgoing, packet, now) {
+                Some(true) => return Ok(()),
+                #[cfg(target_os = "linux")]
+                None if self.routing_authorizes_packet(peer, outgoing, packet, now) => {
+                    return Ok(());
                 }
-                other => other,
+                _ => {}
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            checked
-        }
+        checked
     }
 
     /// Replace the local packet policy. Local rules can only restrict access.

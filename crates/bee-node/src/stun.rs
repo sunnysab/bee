@@ -5,12 +5,12 @@ use super::{Bucket, Node};
 use bee_core::RpcFailure;
 use bee_core::{Error, Result, random, transport::is_unicast_target};
 use bee_wire::{FrameKind, classify_with_stun, stun as wire_stun};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use std::collections::BTreeSet;
 use std::{collections::BTreeMap, net::SocketAddr};
 
 /// Evidence from explicitly configured observers, grouped by one actual socket generation.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct MappingSample {
     pub source: &'static str,
@@ -21,7 +21,7 @@ pub struct MappingSample {
     pub expires_at: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct MappingSummary {
     pub socket: usize,
@@ -33,7 +33,7 @@ pub struct MappingSummary {
     pub samples: Vec<MappingSample>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl Node {
     /// Never sends IO, learns a destination, or authorizes a peer.
     pub fn mapping_summaries(&mut self, now: u64) -> Vec<MappingSummary> {
@@ -326,6 +326,27 @@ impl Collector {
 }
 
 impl Node {
+    /// 只从配置指定的已绑定套接字发起观测；事务的超时、重传和限流仍由 STUN 层管理。
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn poll_stun_servers(
+        &mut self,
+        servers: &[(usize, SocketAddr)],
+        next: &mut u64,
+        now: u64,
+    ) {
+        if now < *next {
+            return;
+        }
+        *next = now.saturating_add(20_000);
+        for &(socket, server) in servers {
+            if self.transports.udp_available(socket)
+                && let Err(error) = self.begin_stun(socket, server, now)
+            {
+                self.record_drop(error);
+            }
+        }
+    }
+
     /// Sends one Binding request from an already-bound socket. Only a successful 20-byte send
     /// publishes a transaction; a failure keeps no state. A later `stun_tick` repeats that exact
     /// request and transaction id until a response, expiry, cancellation or socket replacement
