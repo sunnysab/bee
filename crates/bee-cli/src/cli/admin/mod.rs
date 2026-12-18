@@ -392,7 +392,8 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
         ["member", "add" | "remove"]
         | [
             "dns",
-            "set-domain" | "set-node" | "set-service" | "remove-node" | "remove-service",
+            "set-domain" | "set-node" | "set-service" | "remove-node" | "remove-service"
+            | "set-alias" | "remove-alias",
         ]
         | ["firewall", "set" | "remove"]
         | [

@@ -45,6 +45,10 @@ enum DnsRecord<'a> {
         service: crate::management_rpc::Hex<16>,
         name: &'a str,
     },
+    Alias {
+        name: &'a str,
+        target: Option<&'a str>,
+    },
 }
 
 enum Rule<'a> {
@@ -115,7 +119,17 @@ pub(super) fn page(
                         service: service.into(),
                         name,
                     });
-            page.encode(domain.into_iter().chain(nodes).chain(services), encode)
+            let aliases = state
+                .dns_alias_records()
+                .map(|(name, target)| DnsRecord::Alias { name, target });
+            page.encode(
+                domain
+                    .into_iter()
+                    .chain(nodes)
+                    .chain(services)
+                    .chain(aliases),
+                encode,
+            )
         }
         Method::ManagementFirewallRules => {
             page.encode(state.configured_all_firewall_rules(), |(rule, op)| {

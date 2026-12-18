@@ -577,6 +577,24 @@ impl Action {
                     name: dns_alias(name)?,
                 })
             }
+            24 => {
+                let (&len, rest) = body.split_first().ok_or(GovernanceError::DnsInvalidName)?;
+                let (name, target) = rest
+                    .split_at_checked(usize::from(len))
+                    .ok_or(GovernanceError::DnsInvalidName)?;
+                let name = dns_alias(name)?.ok_or(GovernanceError::DnsInvalidName)?;
+                let target = if target.is_empty() {
+                    None
+                } else {
+                    let target =
+                        std::str::from_utf8(target).map_err(|_| GovernanceError::DnsInvalidName)?;
+                    if !dns_label(target) || target == "svc" {
+                        return Err(GovernanceError::DnsInvalidName.into());
+                    }
+                    Some(target.to_owned())
+                };
+                Ok(Self::SetDnsAlias { name, target })
+            }
             _ => Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG")),
         }
     }
@@ -601,6 +619,14 @@ impl Action {
                 out.extend(service);
                 if let Some(name) = name {
                     out.extend(name.as_bytes());
+                }
+            }
+            Self::SetDnsAlias { name, target } => {
+                out.push(24);
+                out.push(u8::try_from(name.len()).unwrap_or(0));
+                out.extend(name.as_bytes());
+                if let Some(target) = target {
+                    out.extend(target.as_bytes());
                 }
             }
             Self::PeeringApproval(approval) => {

@@ -58,6 +58,12 @@ pub(in crate::cli) fn command() -> Command {
                 required("--service", "HEX"),
                 required("--name", "NAME").help("服务单标签名称"),
             ]),
+            signed(action("set-alias", "设置区内 CNAME 别名")).args([
+                required("--name", "NAME"),
+                option("--target", "TARGET").help("目标短名，与 --node-id 二选一"),
+                option("--node-id", "HEX").help("目标节点 ID，与 --target 二选一"),
+            ]),
+            signed(action("remove-alias", "删除 CNAME 别名")).arg(required("--name", "NAME")),
             signed(action("remove-node", "删除节点名称")).arg(required("--node-id", "HEX")),
             signed(action("remove-service", "删除服务名称")).arg(required("--service", "HEX")),
         ]),

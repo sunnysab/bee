@@ -253,6 +253,17 @@ dig @127.0.0.1 -p 15359 laptop.sunnysab.bee AAAA +tcp
 
 服务用 `bee admin dns set-service --service ID --name NAME` 命名，使用相同签名选项。Linux 只发布本机已启动、有有效授权和健康后端的 TCP 代理，按实际监听地址族回答 `NAME.<域>` 和 `NAME.svc.<域>`，SRV 使用代理虚拟端口。设置名称不会启动代理或授予访问权限。Windows 成员不提供服务代理。
 
+治理根身份还可为同一个节点或服务设置多个区内 CNAME。发布这些操作前，所有同步治理记录的成员都必须升级到支持 CNAME 治理的版本。先用 `dns list` 核实以下示例名称尚未被占用，必要时换成空闲名称：
+
+```bash
+bee admin dns set-alias --name demo-desk-alias --node-id "$NODE" --signer "$KEY" --admin-key "$KEY" --socket "$ADMIN" --wait
+bee admin dns set-alias --name demo-desk-chain --target demo-desk-alias --signer "$KEY" --admin-key "$KEY" --socket "$ADMIN" --wait
+bee admin dns remove-alias --name demo-desk-chain --signer "$KEY" --admin-key "$KEY" --socket "$ADMIN" --wait
+dig @127.0.0.1 -p 15359 demo-desk-alias.sunnysab.bee A
+```
+
+别名和目标均为区内单标签，目标也可为节点 ID 前缀或另一个别名；`--node-id` 自动使用节点的稳定 16 位 ID 前缀，节点改名后仍指向同一节点。别名不能与节点、服务短名或保留名称冲突，不能形成环。目标可以尚未发布或后来被移除，此时仍返回 CNAME，但无法解析最终地址。普通查询的同一应答包含 CNAME 链和可用的最终记录；显式 CNAME 查询只返回第一条。PTR 和原有节点、服务名称行为不变。为保留撤销历史，每个网络纪元最多使用 256 个不同别名，即使撤销也占用该额度，可重新使用已有别名；`dns list` 中 `target` 为 `null` 表示已撤销。网络 TOML 中可用 `[[dns_aliases]]` 的 `name` 和 `target` 字段声明，同步计划先撤销变更的旧别名再设置新值。TOML 导出和计划只包含当前有效的别名，不包含已撤销名称；应用前应检查历史额度，超额操作会被拒绝，前面已提交的操作不会自动撤销。
+
 ### 让系统解析 Bee 域名
 
 先确认直接查询 Bee 监听地址能得到预期结果，再配置系统分域。分域规则由本机管理员管理。网络域名、TUN 名或监听地址变化后，需要同步修改本机规则。不要把 Bee 设置为默认 DNS。

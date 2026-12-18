@@ -14,6 +14,8 @@ pub(super) struct Dns {
     pub(super) domain: Option<(String, OpId)>,
     pub(super) nodes: BTreeMap<NodeId, String>,
     services: BTreeMap<[u8; 16], String>,
+    pub(super) aliases: BTreeMap<String, String>,
+    pub(super) alias_versions: BTreeMap<String, OpId>,
     // 显式撤销也保留最新操作，防止较旧的名称随检查点重新出现。
     pub(super) versions: BTreeMap<NameOwner, OpId>,
 }
@@ -40,6 +42,15 @@ impl Dns {
         };
     }
 
+    pub(super) fn set_alias(&mut self, name: &str, target: &Option<String>, id: OpId) {
+        self.alias_versions.insert(name.to_owned(), id);
+        if let Some(target) = target {
+            self.aliases.insert(name.to_owned(), target.clone());
+        } else {
+            self.aliases.remove(name);
+        }
+    }
+
     pub(super) fn facts(&self) -> impl Iterator<Item = (OpId, Action)> + '_ {
         let domain = self
             .domain
@@ -54,6 +65,15 @@ impl Dns {
                     NameOwner::Service(service) => Action::SetServiceName { service, name },
                 };
                 (id, action)
+            }))
+            .chain(self.alias_versions.iter().map(|(name, &id)| {
+                (
+                    id,
+                    Action::SetDnsAlias {
+                        name: name.clone(),
+                        target: self.aliases.get(name).cloned(),
+                    },
+                )
             }))
     }
 }
@@ -71,9 +91,53 @@ impl State {
         &self.dns.services
     }
 
+    pub fn dns_aliases(&self) -> &BTreeMap<String, String> {
+        &self.dns.aliases
+    }
+
+    pub fn dns_alias_records(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        self.dns.alias_versions.keys().map(|name| {
+            (
+                name.as_str(),
+                self.dns.aliases.get(name).map(String::as_str),
+            )
+        })
+    }
+
     pub(super) fn check_dns(&self, op: &Op, at: u64) -> Result<()> {
         if op.author_public != self.root {
             return Err(GovernanceError::DnsRootRequired.into());
+        }
+        if let Action::SetDnsAlias { name, target } = &op.action {
+            if let Some(target) = target {
+                if !self.dns.alias_versions.contains_key(name)
+                    && self.dns.alias_versions.len() >= MAX_DNS_ALIASES
+                {
+                    return Err(GovernanceError::DnsAliasLimit.into());
+                }
+                if self
+                    .dns
+                    .nodes
+                    .values()
+                    .chain(self.dns.services.values())
+                    .any(|old| old == name)
+                {
+                    return Err(GovernanceError::DnsNameConflict.into());
+                }
+                let mut next = target.as_str();
+                while let Some(target) = self.dns.aliases.get(next) {
+                    if next == name {
+                        return Err(GovernanceError::DnsAliasCycle.into());
+                    }
+                    next = target;
+                }
+                if next == name {
+                    return Err(GovernanceError::DnsAliasCycle.into());
+                }
+            } else if !self.dns.aliases.contains_key(name) {
+                return Err(GovernanceError::DnsNameAbsent.into());
+            }
+            return Ok(());
         }
         let (owner, name) = match &op.action {
             Action::SetNodeName { node, name } => {
@@ -101,6 +165,7 @@ impl State {
                     .values()
                     .chain(self.dns.services.values())
                     .any(|old| old == name)
+                || self.dns.aliases.contains_key(name)
             {
                 return Err(GovernanceError::DnsNameConflict.into());
             }
@@ -113,6 +178,8 @@ impl State {
     pub(super) fn validate_dns(&self) -> Result<()> {
         let mut labels = BTreeSet::new();
         if self.dns.services.len() > MAX_SERVICE_NAMES
+            || self.dns.alias_versions.len() > MAX_DNS_ALIASES
+            || self.dns.aliases.keys().any(|s| !labels.insert(s))
             || self
                 .dns
                 .nodes
@@ -122,6 +189,16 @@ impl State {
         {
             return Err(GovernanceError::SnapshotConflict.into());
         }
+        for name in self.dns.aliases.keys() {
+            let mut seen = BTreeSet::new();
+            let mut next = name;
+            while let Some(target) = self.dns.aliases.get(next) {
+                if !seen.insert(next) {
+                    return Err(GovernanceError::DnsAliasCycle.into());
+                }
+                next = target;
+            }
+        }
         for owner in self.dns.versions.keys() {
             if let NameOwner::Node(node) = owner
                 && self.configured_member(node).is_none()
@@ -130,6 +207,7 @@ impl State {
             }
         }
         let mut expected: BTreeSet<_> = self.dns.versions.values().copied().collect();
+        expected.extend(self.dns.alias_versions.values().copied());
         if let Some((_, id)) = &self.dns.domain {
             expected.insert(*id);
         }
@@ -148,6 +226,9 @@ impl State {
 }
 
 impl Declarations<'_> {
+    pub fn dns_aliases(&self) -> &BTreeMap<String, String> {
+        self.state.dns_aliases()
+    }
     pub fn dns_domain(&self) -> Option<&str> {
         self.state.dns_domain()
     }

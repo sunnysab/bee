@@ -145,6 +145,13 @@ struct RawServiceName {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawDnsAlias {
+    name: String,
+    target: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawNetwork {
     network: Hex<6>,
     epoch: Unsigned,
@@ -157,6 +164,8 @@ struct RawNetwork {
     node_names: Vec<RawNodeName>,
     #[serde(default)]
     service_names: Vec<RawServiceName>,
+    #[serde(default)]
+    dns_aliases: Vec<RawDnsAlias>,
     #[serde(default)]
     members: Vec<RawMember>,
     #[serde(default)]
@@ -326,6 +335,10 @@ pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
         service_names: index(raw.service_names, |r| r.service.0)?
             .into_iter()
             .map(|(id, r)| (id, r.name))
+            .collect(),
+        dns_aliases: index(raw.dns_aliases, |r| r.name.clone())?
+            .into_iter()
+            .map(|(name, r)| (name, r.target))
             .collect(),
         members: index(
             raw.members.into_iter().map(|m| AddMember {
@@ -506,6 +519,17 @@ pub fn export_declarations(
             row([
                 ("service", value(hex(service))),
                 ("name", value(name.as_str())),
+            ])
+        }),
+    )?;
+    section(
+        &mut doc,
+        "dns_aliases",
+        "区内 CNAME 别名及其目标短名。",
+        c.dns_aliases.iter().map(|(name, target)| {
+            row([
+                ("name", value(name.as_str())),
+                ("target", value(target.as_str())),
             ])
         }),
     )?;

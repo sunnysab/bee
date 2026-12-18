@@ -55,6 +55,7 @@ fn edns_query(name: &str, kind: u16, size: u16, version: u8, options: &[u8]) -> 
 
 #[derive(Debug, PartialEq, Eq)]
 struct Record {
+    owner: Vec<u8>,
     kind: u16,
     ttl: u32,
     data: Vec<u8>,
@@ -89,16 +90,28 @@ impl Response {
             _ => panic!("unexpected question count"),
         };
         let answers = (0..answers)
-            .map(|_| {
-                assert_eq!(cur.take(2).unwrap(), [0xc0, 0x0c]);
+            .map(|index| {
+                if index == 0 {
+                    assert_eq!(&bytes[cur.pos..cur.pos + 2], &[0xc0, 0x0c]);
+                }
+                let owner = cur.name().unwrap().0;
                 let kind = cur.u16().unwrap();
                 assert_eq!(cur.u16(), Some(IN));
                 let ttl = cur.u32().unwrap();
                 let len = usize::from(cur.u16().unwrap());
+                let data = if kind == CNAME {
+                    let end = cur.pos + len;
+                    let name = cur.name().unwrap().0;
+                    assert_eq!(cur.pos, end);
+                    name
+                } else {
+                    cur.take(len).unwrap().to_vec()
+                };
                 Record {
+                    owner,
                     kind,
                     ttl,
-                    data: cur.take(len).unwrap().to_vec(),
+                    data,
                 }
             })
             .collect();
@@ -132,14 +145,10 @@ impl Response {
     fn assert_one(&self, kind: u16, ttl: u32, data: &[u8]) {
         assert_eq!(self.rcode(), 0);
         assert_eq!(self.flags & TC, 0);
-        assert_eq!(
-            self.answers,
-            [Record {
-                kind,
-                ttl,
-                data: data.to_vec()
-            }]
-        );
+        assert_eq!(self.answers.len(), 1);
+        assert_eq!(self.answers[0].kind, kind);
+        assert_eq!(self.answers[0].ttl, ttl);
+        assert_eq!(self.answers[0].data, data);
     }
 }
 
@@ -311,6 +320,38 @@ fn malformed_packets_do_not_produce_partial_answers() {
 #[test]
 fn collision_rejection_keeps_the_previous_snapshot_contents() {
     let mut zone = example_zone("bee");
+    zone.insert_alias("work", "desk").unwrap();
+    zone.insert_alias("office", "work").unwrap();
+    request(&zone, &query("work.bee", CNAME)).assert_one(CNAME, 42, &wire_name("desk.bee"));
+    let response = request(&zone, &query("office.bee", A));
+    assert_eq!(response.answers.len(), 3);
+    assert_eq!(
+        response.answers.iter().map(|r| r.kind).collect::<Vec<_>>(),
+        [CNAME, CNAME, A]
+    );
+    assert_eq!(
+        response
+            .answers
+            .iter()
+            .map(|r| r.owner.clone())
+            .collect::<Vec<_>>(),
+        [
+            wire_name("office.bee"),
+            wire_name("work.bee"),
+            wire_name("desk.bee")
+        ]
+    );
+    assert_eq!(response.answers[2].data, NODE4.octets());
+    let response = request(&zone, &query("work.bee", AAAA));
+    assert_eq!(
+        response.answers.iter().map(|r| r.kind).collect::<Vec<_>>(),
+        [CNAME, AAAA]
+    );
+    assert_eq!(response.answers[1].data, NODE6.octets());
+    assert_eq!(
+        zone.insert_alias("desk", "work"),
+        Err(ZoneError::AliasCollision)
+    );
     let other = Ipv4Addr::new(10, 1, 2, 77);
     assert_eq!(
         zone.insert_node([1; 32], Some("dEsK"), Some(other), None),
@@ -536,16 +577,19 @@ async fn udp_answers_mesh_names_services_and_reverse_owners() {
             resp.answers,
             [
                 Record {
+                    owner: wire_name(name),
                     kind: A,
                     ttl: 42,
                     data: VIP.ipv4.octets().to_vec()
                 },
                 Record {
+                    owner: wire_name(name),
                     kind: AAAA,
                     ttl: 42,
                     data: VIP.ipv6.octets().to_vec()
                 },
                 Record {
+                    owner: wire_name(name),
                     kind: SRV,
                     ttl: 42,
                     data: srv

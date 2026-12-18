@@ -88,7 +88,11 @@ fn apply_actions(state: &mut State, root: &Identity, actions: &[Action], at: u64
 fn export_parse_and_plan_are_stable_after_compaction() {
     let root = Identity::generate().unwrap();
     let mut state = State::new(NETWORK, root.public(), EPOCH).unwrap();
-    let desired = parse_text(&full_toml());
+    let desired = parse_text(&format!(
+        "{}\n[[dns_aliases]]\nname = 'work'\ntarget = 'desk'\n[[dns_aliases]]\nname = 'office'\ntarget = 'work'\n",
+        full_toml()
+    ));
+    assert_eq!(desired.dns_aliases["office"], "work");
     assert_eq!(desired.description.as_deref(), Some("治理声明"));
     assert_eq!(
         desired.acl.values().next().unwrap().resource,
@@ -106,10 +110,12 @@ fn export_parse_and_plan_are_stable_after_compaction() {
             Action::SetIpPool(_),
             Action::ReserveAddress(_),
             Action::SetGuestPolicy(_),
-            Action::SetConnectivityPolicy(_)
+            Action::SetConnectivityPolicy(_),
+            Action::SetDnsAlias { .. },
+            Action::SetDnsAlias { .. }
         ]
     ));
-    assert_eq!(plan.summary.to_add.len(), 8);
+    assert_eq!(plan.summary.to_add.len(), 10);
     apply_actions(&mut state, &root, &plan.actions, 10);
     // Past the member's expiry; export must still include its committed declaration.
     apply_actions(
@@ -142,7 +148,7 @@ fn export_parse_and_plan_are_stable_after_compaction() {
     );
     let clean = plan_network_changes(&roundtrip, &restored).unwrap();
     assert!(clean.actions.is_empty());
-    assert_eq!(clean.summary.unchanged.len(), 8);
+    assert_eq!(clean.summary.unchanged.len(), 10);
     let json = serde_json::to_value(&clean.summary).unwrap();
     assert_eq!(json["to_add"], serde_json::json!([]));
     assert_eq!(json["packet_acl_specs"][0]["rule"], hex(&[8; 16]));

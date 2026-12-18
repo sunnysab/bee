@@ -697,6 +697,25 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
                         None
                     },
                 },
+                "set-alias" | "remove-alias" => {
+                    let name = args.get("--name")?.to_owned();
+                    let target = if *command == "set-alias" {
+                        match (args.take("--target"), args.take("--node-id")) {
+                            (Some(target), None) => Some(target.to_owned()),
+                            (None, Some(node)) => {
+                                let node: [u8; 32] = decode(node).map_err(|_| BAD)?;
+                                if node == [0; 32] {
+                                    return Err(BAD.into());
+                                }
+                                Some(hex(&node[..8]))
+                            }
+                            _ => return Err(BAD.into()),
+                        }
+                    } else {
+                        None
+                    };
+                    Action::SetDnsAlias { name, target }
+                }
                 "set-service" | "remove-service" => Action::SetServiceName {
                     service: decode(args.get("--service")?).map_err(|_| BAD)?,
                     name: if *command == "set-service" {
@@ -707,7 +726,7 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
                 },
                 _ => return Err(BAD.into()),
             };
-            action.encode().map_err(|_| BAD)?;
+            action.encode()?;
             Some((Method::ManagementSubmitOp, action))
         }
         ["governance", "grant-capability"] => {

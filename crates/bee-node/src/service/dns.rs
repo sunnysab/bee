@@ -26,6 +26,7 @@ pub const DEFAULT_DOMAIN: &str = "bee";
 pub const DEFAULT_TTL: u32 = 30;
 pub const MAX_ZONE_HOSTS: usize = 512;
 pub const MAX_ZONE_SERVICES: usize = 256;
+pub const MAX_ZONE_ALIASES: usize = bee_core::management::MAX_DNS_ALIASES;
 
 /// 构建权威区时的失败原因。查询响应使用 Rcode，监听和传输错误使用 io::Error。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -40,6 +41,9 @@ pub enum ZoneError {
     ServiceLimit,
     InvalidServiceEndpoint,
     ServiceCollision,
+    AliasLimit,
+    AliasCollision,
+    AliasCycle,
 }
 
 impl ZoneError {
@@ -54,6 +58,9 @@ impl ZoneError {
             Self::ServiceLimit => "DNS_SERVICE_LIMIT",
             Self::InvalidServiceEndpoint => "DNS_INVALID_SERVICE_ENDPOINT",
             Self::ServiceCollision => "DNS_SERVICE_COLLISION",
+            Self::AliasLimit => "DNS_ALIAS_LIMIT",
+            Self::AliasCollision => "DNS_ALIAS_COLLISION",
+            Self::AliasCycle => "DNS_ALIAS_CYCLE",
         }
     }
 }
@@ -63,12 +70,14 @@ const MAX_NAME_LEN: usize = 255;
 const UDP_PAYLOAD: usize = 512;
 const MAX_UDP_PAYLOAD: usize = 1232;
 const MAX_TCP_PAYLOAD: usize = 4096;
+const MAX_TCP_RESPONSE: usize = u16::MAX as usize;
 const MAX_TCP_CLIENTS: usize = 32;
 const TCP_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 const IN: u16 = 1;
 const A: u16 = 1;
+const CNAME: u16 = 5;
 const PTR: u16 = 12;
 const AAAA: u16 = 28;
 const SRV: u16 = 33;
@@ -208,6 +217,7 @@ pub struct DnsZone {
     hosts: Vec<Host>,
     services: Vec<Service>,
     forward: BTreeMap<Name, Owner>,
+    aliases: BTreeMap<Name, Name>,
     reverse: BTreeMap<Name, usize>,
 }
 
@@ -235,6 +245,7 @@ impl DnsZone {
             hosts: Vec::new(),
             services: Vec::new(),
             forward: BTreeMap::new(),
+            aliases: BTreeMap::new(),
             reverse: BTreeMap::new(),
         }
     }
@@ -268,11 +279,11 @@ impl DnsZone {
         if names
             .iter()
             .flatten()
-            .any(|name| self.forward.contains_key(name))
+            .any(|name| self.forward.contains_key(name) || self.aliases.contains_key(name))
             || reverse
                 .iter()
                 .flatten()
-                .any(|name| self.reverse.contains_key(name))
+                .any(|name| self.reverse.contains_key(name) || self.aliases.contains_key(name))
         {
             return Err(ZoneError::HostCollision);
         }
@@ -345,6 +356,8 @@ impl DnsZone {
             .child(name)?;
         if self.forward.contains_key(&short)
             || self.forward.contains_key(&canonical)
+            || self.aliases.contains_key(&short)
+            || self.aliases.contains_key(&canonical)
             || self
                 .services
                 .iter()
@@ -367,7 +380,75 @@ impl DnsZone {
         Ok(())
     }
 
-    fn lookup(&self, name: &Name, kind: u16) -> std::result::Result<[Option<Rdata<'_>>; 4], Rcode> {
+    /// 发布区内短名的 CNAME；目标可以暂时不存在，但不能形成循环。
+    pub fn insert_alias(&mut self, name: &str, target: &str) -> Result<(), ZoneError> {
+        let name = self.domain.child(name)?;
+        let target = self.domain.child(target)?;
+        if self.aliases.len() >= MAX_ZONE_ALIASES {
+            return Err(ZoneError::AliasLimit);
+        }
+        if self.forward.contains_key(&name)
+            || self.aliases.contains_key(&name)
+            || self.reverse.contains_key(&name)
+            || self.service_domain.as_ref() == Some(&name)
+        {
+            return Err(ZoneError::AliasCollision);
+        }
+        let mut next = &target;
+        while let Some(target) = self.aliases.get(next) {
+            if next == &name {
+                return Err(ZoneError::AliasCycle);
+            }
+            next = target;
+        }
+        if next == &name {
+            return Err(ZoneError::AliasCycle);
+        }
+        self.aliases.insert(name, target);
+        Ok(())
+    }
+
+    fn lookup<'a>(&'a self, name: &Name, kind: u16) -> std::result::Result<Answer<'a>, Rcode> {
+        let mut records = Vec::new();
+        // 首条记录引用问题名，后续 owner 直接借用上一条 CNAME 的目标。
+        let mut owner = None;
+        while let Some(target) = self.aliases.get(owner.unwrap_or(name)) {
+            records.push((owner, Rdata::Cname(target)));
+            if kind == CNAME {
+                return Ok(Answer {
+                    records,
+                    rcode: Rcode::NoError,
+                });
+            }
+            owner = Some(target);
+        }
+        match self.lookup_records(owner.unwrap_or(name), kind) {
+            Ok(final_records) => records.extend(
+                final_records
+                    .into_iter()
+                    .flatten()
+                    .map(|record| (owner, record)),
+            ),
+            // 目标不存在时仍返回已经过的别名链，NXDOMAIN 描述的是最终目标。
+            Err(Rcode::NxDomain) => {
+                return Ok(Answer {
+                    records,
+                    rcode: Rcode::NxDomain,
+                });
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(Answer {
+            records,
+            rcode: Rcode::NoError,
+        })
+    }
+
+    fn lookup_records(
+        &self,
+        name: &Name,
+        kind: u16,
+    ) -> std::result::Result<[Option<Rdata<'_>>; 4], Rcode> {
         let forward = self.forward.get(name);
         let mut records = match forward {
             Some(Owner::Host(index)) => {
@@ -529,6 +610,9 @@ impl Publication {
                 std::net::IpAddr::V6(ip) => (None, Some(ip)),
             };
             zone.insert_service_addresses(name, ipv4, ipv6, listen.port(), 0, 0)?;
+        }
+        for (name, target) in state.dns_aliases() {
+            zone.insert_alias(name, target)?;
         }
         Ok(zone)
     }
@@ -876,11 +960,17 @@ fn parse_edns(cur: &mut Cursor<'_>) -> Option<Edns> {
     })
 }
 
+struct Answer<'a> {
+    records: Vec<(Option<&'a Name>, Rdata<'a>)>,
+    rcode: Rcode,
+}
+
 #[derive(Clone, Copy)]
 enum Rdata<'a> {
     A(Ipv4Addr),
     Aaaa(Ipv6Addr),
     Ptr(&'a Name),
+    Cname(&'a Name),
     Srv(&'a Service),
 }
 
@@ -890,29 +980,37 @@ impl Rdata<'_> {
             Self::A(_) => A,
             Self::Aaaa(_) => AAAA,
             Self::Ptr(_) => PTR,
+            Self::Cname(_) => CNAME,
             Self::Srv(_) => SRV,
         }
     }
 
-    fn len(self) -> usize {
+    fn len(self, compress: bool) -> usize {
         match self {
             Self::A(_) => 4,
             Self::Aaaa(_) => 16,
             Self::Ptr(name) => name.0.len(),
+            Self::Cname(name) if compress => usize::from(name.0[0]) + 3,
+            Self::Cname(name) => name.0.len(),
             Self::Srv(service) => 6 + service.canonical.0.len(),
         }
     }
 
-    fn append(self, out: &mut Vec<u8>, ttl: u32) {
-        out.extend_from_slice(&[0xc0, HEADER_LEN as u8]); // Owner is the echoed question name.
+    fn append(self, out: &mut Vec<u8>, ttl: u32, owner: Option<&Name>, suffix: Option<u16>) {
+        if let Some(owner) = owner {
+            append_child(out, owner, suffix);
+        } else {
+            out.extend_from_slice(&[0xc0, HEADER_LEN as u8]);
+        }
         out.extend_from_slice(&self.kind().to_be_bytes());
         out.extend_from_slice(&IN.to_be_bytes());
         out.extend_from_slice(&ttl.to_be_bytes());
-        out.extend_from_slice(&(self.len() as u16).to_be_bytes());
+        out.extend_from_slice(&(self.len(suffix.is_some()) as u16).to_be_bytes());
         match self {
             Self::A(addr) => out.extend_from_slice(&addr.octets()),
             Self::Aaaa(addr) => out.extend_from_slice(&addr.octets()),
             Self::Ptr(name) => out.extend_from_slice(&name.0),
+            Self::Cname(name) => append_child(out, name, suffix),
             Self::Srv(service) => {
                 out.extend_from_slice(&service.priority.to_be_bytes());
                 out.extend_from_slice(&service.weight.to_be_bytes());
@@ -921,6 +1019,17 @@ impl Rdata<'_> {
                 out.extend_from_slice(&service.canonical.0);
             }
         }
+    }
+}
+
+// 别名和它的目标均为同一权威区的直接子名称，可复用问题中的区名后缀。
+fn append_child(out: &mut Vec<u8>, name: &Name, suffix: Option<u16>) {
+    if let Some(suffix) = suffix {
+        let label_end = usize::from(name.0[0]) + 1;
+        out.extend_from_slice(&name.0[..label_end]);
+        out.extend_from_slice(&(0xc000 | suffix).to_be_bytes());
+    } else {
+        out.extend_from_slice(&name.0);
     }
 }
 
@@ -962,7 +1071,7 @@ fn reply(zone: &DnsZone, packet: &[u8], transport: Transport) -> Option<Vec<u8>>
             let udp_budget = edns.as_ref().map_or(UDP_PAYLOAD, |opt| opt.payload);
             let limit = match transport {
                 Transport::Udp => udp_budget,
-                Transport::Tcp => MAX_TCP_PAYLOAD,
+                Transport::Tcp => MAX_TCP_RESPONSE,
             };
             // The advertised size bounds responses. For requests, EDNS clients may
             // send up to our own advertised maximum, regardless of their receive size.
@@ -974,6 +1083,7 @@ fn reply(zone: &DnsZone, packet: &[u8], transport: Transport) -> Option<Vec<u8>>
                 out.extend_from_slice(&question.name.0);
                 out.extend_from_slice(&question.kind.to_be_bytes());
                 out.extend_from_slice(&question.class.to_be_bytes());
+                let suffix_offset = (HEADER_LEN + usize::from(question.name.0[0]) + 1) as u16;
                 let result = if edns.as_ref().is_some_and(|opt| opt.version != 0) {
                     Err(Rcode::BadVers)
                 } else if question.class != IN {
@@ -985,19 +1095,40 @@ fn reply(zone: &DnsZone, packet: &[u8], transport: Transport) -> Option<Vec<u8>>
                     zone.lookup(&name, question.kind)
                 };
                 let rcode = match result {
-                    Ok(records) => {
-                        let records = records.into_iter().flatten();
-                        let size = records.clone().map(|data| 12 + data.len()).sum::<usize>();
+                    Ok(Answer { records, rcode }) => {
                         let opt_size = if edns.is_some() { 11 } else { 0 };
-                        if out.len() + size + opt_size <= limit {
-                            for data in records {
-                                data.append(&mut out, zone.ttl);
-                                out[7] += 1;
+                        let size = |compress: bool| {
+                            records
+                                .iter()
+                                .map(|(owner, data)| {
+                                    let owner_len = owner.as_ref().map_or(2, |name| {
+                                        if compress {
+                                            usize::from(name.0[0]) + 3
+                                        } else {
+                                            name.0.len()
+                                        }
+                                    });
+                                    10 + owner_len + data.len(compress)
+                                })
+                                .sum::<usize>()
+                        };
+                        // 大型 TCP 链按问题中的区名压缩，避免合法链超过 16 位报文长度。
+                        let suffix = (matches!(transport, Transport::Tcp)
+                            && out.len() + size(false) + opt_size > limit
+                            && records
+                                .first()
+                                .is_some_and(|(_, data)| matches!(data, Rdata::Cname(_))))
+                        .then_some(suffix_offset);
+                        if out.len() + size(suffix.is_some()) + opt_size <= limit {
+                            for (owner, data) in records {
+                                data.append(&mut out, zone.ttl, owner, suffix);
+                                let count = u16::from_be_bytes([out[6], out[7]]) + 1;
+                                out[6..8].copy_from_slice(&count.to_be_bytes());
                             }
                         } else {
                             flags |= TC; // Never split an answer set across datagrams.
                         }
-                        Rcode::NoError
+                        rcode
                     }
                     Err(rcode) => rcode,
                 };

@@ -57,6 +57,8 @@ pub const MAX_ACTION: usize = 256;
 /// 每次提交永久占用提交指纹、操作序号和作者序号三行。压缩后仍需解码全部历史。
 pub const MAX_COMMITS: usize = state::MAX_HISTORY_ROWS;
 pub use crate::membership::{MAX_MEMBER_SLOTS, MAX_MEMBERS};
+/// 同一纪元内使用过的不同别名数，包括撤销记录。
+pub const MAX_DNS_ALIASES: usize = 256;
 pub const MAX_DIAGNOSTICS: usize = 64;
 pub const MAX_PROOF_DEPTH: usize = 4;
 
@@ -383,6 +385,11 @@ pub enum Action {
     SetServiceName {
         service: [u8; 16],
         name: Option<String>,
+    },
+    /// 区内短名的 CNAME；空目标表示撤销。
+    SetDnsAlias {
+        name: String,
+        target: Option<String>,
     },
     SetIpPool(SetIpPool),
     ReserveAddress(ReserveAddress),

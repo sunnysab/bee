@@ -222,6 +222,7 @@ pub fn create_network(
         dns_domain: dns_domain.map(str::to_owned),
         node_names: BTreeMap::new(),
         service_names: BTreeMap::new(),
+        dns_aliases: BTreeMap::new(),
         members: BTreeMap::new(),
         acl: BTreeMap::new(),
         packet_acl: Vec::new(),

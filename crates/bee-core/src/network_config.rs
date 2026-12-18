@@ -26,6 +26,7 @@ pub struct NetworkConfig {
     pub dns_domain: Option<String>,
     pub node_names: BTreeMap<crate::NodeId, String>,
     pub service_names: BTreeMap<[u8; 16], String>,
+    pub dns_aliases: BTreeMap<String, String>,
     pub members: BTreeMap<crate::NodeId, AddMember>,
     pub acl: BTreeMap<RuleId, PutAclRule>,
     pub packet_acl: Vec<PacketAclSpec>,
@@ -81,6 +82,27 @@ impl NetworkConfig {
         }
         if labels.len() != self.node_names.len() + self.service_names.len() {
             return Err(GovernanceError::DnsNameConflict.into());
+        }
+        if self.dns_aliases.len() > crate::management::MAX_DNS_ALIASES {
+            return Err(GovernanceError::DnsAliasLimit.into());
+        }
+        for (name, target) in &self.dns_aliases {
+            Action::SetDnsAlias {
+                name: name.clone(),
+                target: Some(target.clone()),
+            }
+            .encode()?;
+            if !labels.insert(name) {
+                return Err(GovernanceError::DnsNameConflict.into());
+            }
+            let mut seen = BTreeSet::new();
+            let mut next = name;
+            while let Some(target) = self.dns_aliases.get(next) {
+                if !seen.insert(next) {
+                    return Err(GovernanceError::DnsAliasCycle.into());
+                }
+                next = target;
+            }
         }
         validate_packets(&self.packet_acl)?;
         if self.members.len() > MAX_MEMBERS || !reservations_fit(self.ip_reservations.values()) {
@@ -585,6 +607,7 @@ pub fn read_declarations(
         dns_domain: view.dns_domain().map(str::to_owned),
         node_names: view.node_names().clone(),
         service_names: view.service_names().clone(),
+        dns_aliases: view.dns_aliases().clone(),
         members: view
             .members()
             .map(|m| {
@@ -822,6 +845,7 @@ pub fn plan_network_declarations(
         .node_names
         .values()
         .chain(desired.service_names.values())
+        .chain(desired.dns_aliases.keys())
         .collect();
     let nodes = diff_names(
         "node_names",
@@ -839,6 +863,44 @@ pub fn plan_network_declarations(
         &labels,
         |service, name| Action::SetServiceName { service, name },
     );
+    let mut aliases = Delta::default();
+    for (name, target) in &current.dns_aliases {
+        let entry = PlanEntry {
+            section: "dns_aliases",
+            id: name.clone(),
+        };
+        match desired.dns_aliases.get(name) {
+            Some(next) if next == target => summary.unchanged.push(entry),
+            Some(_) => {
+                summary.to_update.push(entry);
+                aliases.removals.push(Action::SetDnsAlias {
+                    name: name.clone(),
+                    target: None,
+                });
+            }
+            None => {
+                summary.to_remove.push(entry);
+                aliases.removals.push(Action::SetDnsAlias {
+                    name: name.clone(),
+                    target: None,
+                });
+            }
+        }
+    }
+    for (name, target) in &desired.dns_aliases {
+        if current.dns_aliases.get(name) != Some(target) {
+            if !current.dns_aliases.contains_key(name) {
+                summary.to_add.push(PlanEntry {
+                    section: "dns_aliases",
+                    id: name.clone(),
+                });
+            }
+            aliases.upserts.push(Action::SetDnsAlias {
+                name: name.clone(),
+                target: Some(target.clone()),
+            });
+        }
+    }
     let members = diff(
         "members",
         &desired.members,
@@ -962,6 +1024,7 @@ pub fn plan_network_declarations(
     );
     let actions = [
         default_restrict,
+        aliases.removals,
         nodes.removals,
         services.removals,
         reservations.removals,
@@ -983,6 +1046,7 @@ pub fn plan_network_declarations(
         domain,
         nodes.upserts,
         services.upserts,
+        aliases.upserts,
     ]
     .into_iter()
     .flatten()

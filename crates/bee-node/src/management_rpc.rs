@@ -639,6 +639,7 @@ macro_rules! actions {
             SetDnsDomain { domain: String },
             SetNodeName { node: Hex<32>, #[serde(deserialize_with = "required_optional_name")] name: Option<String> },
             SetServiceName { service: Hex<16>, #[serde(deserialize_with = "required_optional_name")] name: Option<String> },
+            SetDnsAlias { name: String, #[serde(deserialize_with = "required_optional_name")] target: Option<String> },
             $($kind { $($field: $ty),+ }),+
         }
         #[allow(clippy::useless_conversion)] // Primitive fields and adapter fields share the same mapping.
@@ -649,6 +650,7 @@ macro_rules! actions {
                     Action::SetDnsDomain(domain) => Self::SetDnsDomain { domain },
                     Action::SetNodeName { node, name } => Self::SetNodeName { node: node.into(), name },
                     Action::SetServiceName { service, name } => Self::SetServiceName { service: service.into(), name },
+                    Action::SetDnsAlias { name, target } => Self::SetDnsAlias { name, target },
                     $(Action::$kind($core { $($field),+ }) => Self::$kind { $($field: $field.into()),+ }),+
                 }
             }
@@ -661,6 +663,7 @@ macro_rules! actions {
                     ActionDto::SetDnsDomain { domain } => Self::SetDnsDomain(domain),
                     ActionDto::SetNodeName { node, name } => Self::SetNodeName { node: node.into(), name },
                     ActionDto::SetServiceName { service, name } => Self::SetServiceName { service: service.into(), name },
+                    ActionDto::SetDnsAlias { name, target } => Self::SetDnsAlias { name, target },
                     $(ActionDto::$kind { $($field),+ } => Self::$kind($core { $($field: $field.into()),+ })),+
                 }
             }

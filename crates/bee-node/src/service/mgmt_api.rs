@@ -197,9 +197,9 @@ fn governance_code(reason: GovernanceError) -> RpcFailure {
         DnsInvalidDomain | DnsInvalidName | DnsNameReserved | DnsInvalidService => {
             RpcFailure::InvalidArgument
         }
-        DnsServiceLimit => RpcFailure::ResourceExhausted,
+        DnsServiceLimit | DnsAliasLimit => RpcFailure::ResourceExhausted,
         DnsRootRequired => RpcFailure::PermissionDenied,
-        DnsNameConflict => RpcFailure::Conflict,
+        DnsNameConflict | DnsAliasCycle => RpcFailure::Conflict,
         DnsNameAbsent => RpcFailure::NotFound,
         UnknownMember | UnknownRule => RpcFailure::NotFound,
         AlreadySubmitted
@@ -3599,8 +3599,9 @@ fn authorize(
                 Action::SetDnsDomain(_)
                     | Action::SetNodeName { .. }
                     | Action::SetServiceName { .. }
+                    | Action::SetDnsAlias { .. }
             ) {
-                op.action.encode().map_err(|_| BAD)?;
+                op.action.encode()?;
             }
             if op.author_public != admin.public {
                 return Err(DENIED);
@@ -3625,6 +3626,8 @@ fn authorize(
                             | GovernanceError::DnsNameConflict
                             | GovernanceError::DnsNameAbsent
                             | GovernanceError::DnsServiceLimit
+                            | GovernanceError::DnsAliasLimit
+                            | GovernanceError::DnsAliasCycle
                             | GovernanceError::PeeringVersionConflict,
                         )
                         | Error::Capacity(_) => err,

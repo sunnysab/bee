@@ -1189,7 +1189,8 @@ impl State {
             }
             Action::SetDnsDomain(_)
             | Action::SetNodeName { .. }
-            | Action::SetServiceName { .. } => {
+            | Action::SetServiceName { .. }
+            | Action::SetDnsAlias { .. } => {
                 self.check_dns(op, at)?;
             }
             Action::SetNodeDefault(_) => {
@@ -1479,6 +1480,7 @@ impl State {
             Action::SetServiceName { service, name } => {
                 self.dns.set(NameOwner::Service(*service), name, id)
             }
+            Action::SetDnsAlias { name, target } => self.dns.set_alias(name, target, id),
             Action::RemoveMember(member) => {
                 self.dns.nodes.remove(&member.node);
                 self.dns.versions.remove(&NameOwner::Node(member.node));

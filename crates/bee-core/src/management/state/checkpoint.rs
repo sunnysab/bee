@@ -311,6 +311,20 @@ impl State {
                 )?;
             }
         }
+        for (name, &old) in &previous.dns.alias_versions {
+            let &new = self
+                .dns
+                .alias_versions
+                .get(name)
+                .ok_or(GovernanceError::SnapshotConflict)?;
+            self.latest(
+                old,
+                None,
+                new,
+                None,
+                self.dns.aliases.get(name) == previous.dns.aliases.get(name),
+            )?;
+        }
         for (id, old) in &previous.members {
             let new = self
                 .members
