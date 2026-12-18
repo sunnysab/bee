@@ -704,7 +704,7 @@ mod registry_tests {
             &valid,
             format!(
                 "instance = 'home'\nname = 'Home'\nnetwork = '{}'\nmember_config = '{}'\n",
-                "01".repeat(32),
+                "01".repeat(6),
                 member_path.display()
             ),
         )

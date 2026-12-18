@@ -37,12 +37,64 @@ pub struct EntryError {
     pub message: String,
 }
 
+/// 普通客户端可读取的公开注册信息。
+#[derive(Debug, Clone)]
+pub struct PublicNetwork {
+    pub instance: String,
+    pub network: String,
+    pub enabled: bool,
+    pub is_default: bool,
+    pub member_socket: Option<PathBuf>,
+}
+
 /// Valid entries and per-entry failures from one scan.
-#[derive(Debug, Default)]
-pub struct Registry {
-    pub networks: Vec<Network>,
+#[derive(Debug)]
+pub struct Registry<T = Network> {
+    pub networks: Vec<T>,
     pub errors: Vec<EntryError>,
 }
+
+impl<T> Default for Registry<T> {
+    fn default() -> Self {
+        Self {
+            networks: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+}
+
+/// 注册项用于选择和重复网络检查的属性。
+pub trait Registration {
+    fn instance(&self) -> &str;
+    fn network(&self) -> &str;
+    fn enabled(&self) -> bool;
+    fn is_default(&self) -> bool;
+    fn disable(&mut self);
+}
+
+macro_rules! registration {
+    ($type:ty) => {
+        impl Registration for $type {
+            fn instance(&self) -> &str {
+                &self.instance
+            }
+            fn network(&self) -> &str {
+                &self.network
+            }
+            fn enabled(&self) -> bool {
+                self.enabled
+            }
+            fn is_default(&self) -> bool {
+                self.is_default
+            }
+            fn disable(&mut self) {
+                self.enabled = false;
+            }
+        }
+    };
+}
+registration!(Network);
+registration!(PublicNetwork);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +105,8 @@ struct RawNetwork {
     name: String,
     network: String,
     member_config: PathBuf,
+    #[serde(default)]
+    member_socket: Option<PathBuf>,
     #[serde(default = "enabled")]
     enabled: bool,
     #[serde(default, rename = "default")]
@@ -126,13 +180,15 @@ pub enum SelectionError {
     NoEnabled,
     #[error("无法确定默认实例，请用 --instance 指定以下实例之一：{}", .0.join("、"))]
     Ambiguous(Vec<String>),
+    #[error("实例 {0} 没有在注册项中配置 member_socket，请配置后重试或使用 --socket")]
+    NoMemberSocket(String),
     #[error("实例 {0} 没有配置管理入口")]
     NoAdmin(String),
 }
 
-impl Registry {
+impl<T: Registration> Registry<T> {
     /// 自动选择时拒绝不完整的注册表，避免把读取失败误当成只有一个实例。
-    pub fn select(&self, requested: Option<&Instance>) -> Result<&Network, SelectionError> {
+    pub fn select(&self, requested: Option<&Instance>) -> Result<&T, SelectionError> {
         if let Some(error) = self.errors.iter().find(|error| {
             requested.is_none_or(|instance| {
                 error.path.file_stem().and_then(|s| s.to_str()) == Some(instance.as_str())
@@ -148,9 +204,9 @@ impl Registry {
             let network = self
                 .networks
                 .iter()
-                .find(|network| network.instance == instance.as_str())
+                .find(|network| network.instance() == instance.as_str())
                 .ok_or_else(|| SelectionError::NotFound(instance.0.clone()))?;
-            if !network.enabled {
+            if !network.enabled() {
                 return Err(SelectionError::Disabled(instance.0.clone()));
             }
             return Ok(network);
@@ -158,20 +214,23 @@ impl Registry {
         let enabled: Vec<_> = self
             .networks
             .iter()
-            .filter(|network| network.enabled)
+            .filter(|network| network.enabled())
             .collect();
         match enabled.as_slice() {
             [] => Err(SelectionError::NoEnabled),
             [network] => Ok(network),
             _ => {
-                let mut defaults = enabled.iter().copied().filter(|network| network.is_default);
+                let mut defaults = enabled
+                    .iter()
+                    .copied()
+                    .filter(|network| network.is_default());
                 if let (Some(network), None) = (defaults.next(), defaults.next()) {
                     return Ok(network);
                 }
                 Err(SelectionError::Ambiguous(
                     enabled
                         .iter()
-                        .map(|network| network.instance.clone())
+                        .map(|network| network.instance().to_owned())
                         .collect(),
                 ))
             }
@@ -195,13 +254,18 @@ pub fn control_socket(
         }
         return Ok(path);
     }
-    let network = resolve(instance)?;
     if admin {
+        let network = resolve(instance)?;
         network
             .admin_socket
             .ok_or(SelectionError::NoAdmin(network.instance))
     } else {
-        Ok(network.member_socket)
+        let registry = load_public(Path::new(DIRECTORY)).map_err(SelectionError::Registry)?;
+        let network = registry.select(instance)?;
+        network
+            .member_socket
+            .clone()
+            .ok_or_else(|| SelectionError::NoMemberSocket(network.instance.clone()))
     }
 }
 
@@ -240,7 +304,7 @@ fn hex<const N: usize>(value: &str, what: &str) -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
+fn parse_raw(path: &Path, bytes: &[u8]) -> io::Result<RawNetwork> {
     let raw: RawNetwork =
         crate::toml_config::deserialize(bytes).map_err(|_| invalid("invalid registry TOML"))?;
     if !valid_instance(&raw.instance)
@@ -253,10 +317,47 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
     if raw.name.trim().is_empty() {
         return Err(invalid("name is empty"));
     }
-    let expected = hex::<6>(&raw.network, "network identifier")?;
+    hex::<6>(&raw.network, "network identifier")?;
     if !raw.member_config.is_absolute() || raw.member_config.file_name().is_none() {
         return Err(invalid("member_config must be an absolute file path"));
     }
+    if raw
+        .signer_file
+        .as_ref()
+        .is_some_and(|path| !valid_absolute(path))
+    {
+        return Err(invalid("signer_file must be an absolute file path"));
+    }
+    if raw
+        .member_socket
+        .as_ref()
+        .is_some_and(|path| !valid_absolute(path))
+    {
+        return Err(invalid("member_socket must be an absolute file path"));
+    }
+    Ok(raw)
+}
+
+fn valid_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && path.file_name().is_some()
+        && !path.as_os_str().as_encoded_bytes().contains(&0)
+}
+
+fn parse_public(path: &Path, bytes: &[u8]) -> io::Result<PublicNetwork> {
+    let raw = parse_raw(path, bytes)?;
+    Ok(PublicNetwork {
+        instance: raw.instance,
+        network: raw.network,
+        enabled: raw.enabled,
+        is_default: raw.is_default,
+        member_socket: raw.member_socket,
+    })
+}
+
+fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
+    let raw = parse_raw(path, bytes)?;
+    let expected = hex::<6>(&raw.network, "network identifier")?;
     let member = protected(&raw.member_config, MAX_CONFIG)
         .map_err(|e| invalid(format!("member_config: {e}")))?;
     let member: serde_json::Value = crate::toml_config::value_tree(&member)
@@ -272,17 +373,19 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
         return Err(invalid("network does not match member ticket"));
     }
     let member_socket = absolute_path(&member, "control_socket")?;
+    if raw
+        .member_socket
+        .as_ref()
+        .is_some_and(|socket| socket != &member_socket)
+    {
+        return Err(invalid(
+            "member_socket does not match member control_socket",
+        ));
+    }
     let admin_socket = member
         .get("admin_socket")
         .map(|_| absolute_path(&member, "admin_socket"))
         .transpose()?;
-    if raw
-        .signer_file
-        .as_ref()
-        .is_some_and(|path| !path.is_absolute() || path.file_name().is_none())
-    {
-        return Err(invalid("signer_file must be an absolute file path"));
-    }
     let admin_public_key = member
         .get("admin_public_key")
         .map(|value| {
@@ -314,6 +417,18 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
 /// Load a root-owned 0755 directory of root-owned 0644 registry documents.
 /// The directory descriptor remains pinned during enumeration and reads.
 pub fn load(directory: &Path) -> io::Result<Registry> {
+    load_with(directory, parse_entry)
+}
+
+/// 仅读取受信任的公开注册项，不访问成员配置或票据。
+pub fn load_public(directory: &Path) -> io::Result<Registry<PublicNetwork>> {
+    load_with(directory, parse_public)
+}
+
+fn load_with<T: Registration>(
+    directory: &Path,
+    parse: fn(&Path, &[u8]) -> io::Result<T>,
+) -> io::Result<Registry<T>> {
     let directory_file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -327,19 +442,10 @@ pub fn load(directory: &Path) -> io::Result<Registry> {
         return Err(invalid("registry directory must be root:root 0755"));
     }
     let pinned = PathBuf::from(format!("/proc/self/fd/{}", directory_file.as_raw_fd()));
-    let mut result = Registry::default();
+    let mut result: Registry<T> = Registry::default();
     let mut seen: HashMap<String, usize> = HashMap::new();
     for item in fs::read_dir(&pinned)? {
-        let item = match item {
-            Ok(item) => item,
-            Err(error) => {
-                result.errors.push(EntryError {
-                    path: directory.to_path_buf(),
-                    message: error.to_string(),
-                });
-                continue;
-            }
-        };
+        let item = item?;
         let path = directory.join(item.file_name());
         let parsed = (|| {
             let mut file = OpenOptions::new()
@@ -362,29 +468,29 @@ pub fn load(directory: &Path) -> io::Result<Registry> {
             if bytes.len() > MAX_CONFIG {
                 return Err(invalid("registry file too large"));
             }
-            parse_entry(&path, &bytes)
+            parse(&path, &bytes)
         })();
         match parsed {
             Ok(network) => {
-                if let Some(previous) = seen.get(&network.network).copied() {
+                if let Some(previous) = seen.get(network.network()).copied() {
                     result.errors.push(EntryError {
                         path: path.clone(),
                         message: format!(
                             "duplicate network also registered by {}",
-                            result.networks[previous].instance
+                            result.networks[previous].instance()
                         ),
                     });
                     result.errors.push(EntryError {
                         path: directory
-                            .join(format!("{}.toml", result.networks[previous].instance)),
+                            .join(format!("{}.toml", result.networks[previous].instance())),
                         message: format!(
                             "duplicate network also registered by {}",
-                            network.instance
+                            network.instance()
                         ),
                     });
-                    result.networks[previous].enabled = false;
+                    result.networks[previous].disable();
                 } else {
-                    seen.insert(network.network.clone(), result.networks.len());
+                    seen.insert(network.network().to_owned(), result.networks.len());
                     result.networks.push(network);
                 }
             }
@@ -394,7 +500,9 @@ pub fn load(directory: &Path) -> io::Result<Registry> {
             }),
         }
     }
-    result.networks.sort_by(|a, b| a.instance.cmp(&b.instance));
+    result
+        .networks
+        .sort_by(|a, b| a.instance().cmp(b.instance()));
     result.errors.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(result)
 }

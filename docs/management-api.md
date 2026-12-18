@@ -4,7 +4,20 @@
 
 Linux 上，`member status`、`member connectivity`、`member show`、`member stats`、`member bench`、`member stop` 和在线管理命令可以用 `--socket PATH` 直接连接，也可以用 `--instance NAME` 选择已启用的实例。两个选项互斥。使用管理身份时，注册实例必须配置 `admin_socket`。显式指定路径会跳过注册表。
 
-未指定目标时读取 `/etc/bee/networks.d`，只启用一个实例时自动选中。多个实例同时启用时，可以在其中一个注册项写入 `default = true`。默认实例不唯一或存在无法验证的注册项时，命令会报错。读取注册表还须能够以成员运行用户的身份读取成员配置和票据。仅有控制套接字权限的用户请指定 `--socket`。离线治理轮换不读取注册表。
+未指定目标时读取 `/etc/bee/networks.d`，只启用一个实例时自动选中。多个实例同时启用时，可以在其中一个注册项写入 `default = true`；默认实例不唯一或存在无法读取、格式错误或重复网络的注册项时，自动选择报错。显式 `--instance` 不受其他无关注册项错误影响，但所选注册项无效或禁用时仍会报错。注册表不存在或不可读时不会猜测实例或套接字路径。
+
+普通 socket 命令只读取公开注册项，不读取成员配置或票据。要使用自动选择或 `--instance`，注册项必须提供与成员配置的 `control_socket` 一致的 `member_socket` 绝对路径，例如 `/etc/bee/networks.d/office.toml`：
+
+```toml
+instance = "office"
+name = "Office"
+network = "0123456789ab"
+member_config = "/etc/bee/member/office/member.toml"
+member_socket = "/run/bee/office/member.sock"
+# default = true
+```
+
+目录必须为 `root:root 0755`，注册文件必须为 `root:root 0644` 且不能是符号链接；只有受信管理员应维护这些路径。普通选择信任注册项中的路径，并不会验证成员配置或票据；完整注册表加载会检查配置、票据网络以及两个 socket 路径是否一致。既有注册项未填写 `member_socket` 时，普通选择会报错；管理员可补充该字段，或客户端用 `--socket` 显式指定。管理 socket 的选择仍需读取受保护的成员配置和票据，管理认证与授权要求不变。离线治理轮换不读取注册表。
 
 
 ## 连接与消息
