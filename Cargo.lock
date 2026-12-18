@@ -402,6 +402,7 @@ dependencies = [
  "bee-core",
  "bee-local-config",
  "bee-platform",
+ "ed25519-dalek",
  "libc",
  "serde",
  "serde_json",

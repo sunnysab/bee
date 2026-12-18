@@ -89,7 +89,7 @@ pub use bee_provision::ticket;
 pub mod network {
     pub use bee_provision::profile;
     pub use bee_provision::{
-        CreateError, MemberAccess, MemberAdd, MemberPackage, NetworkCreated, add_member,
-        create_network as create, refresh_member,
+        CommittedMember, CreateError, MemberAccess, MemberAdd, MemberPackage, NetworkCreated,
+        add_member, create_network as create, issue_committed_member, refresh_member,
     };
 }

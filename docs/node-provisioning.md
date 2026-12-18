@@ -51,6 +51,25 @@ Linux 上，`member join --instance NAME` 将新配置的控制入口设为 `/ru
 
 Linux 上，`bee member join` 在终端中会为常见错误追加处理建议。重定向标准错误时只输出原有错误行。遇到 `JOIN_IDENTITY_REQUIRED`，请核对设备目录中的 `identity` 是否为签发时使用的身份。重新生成身份会改变公钥，原包无法用于新身份。遇到 `JOIN_CONFIG_EXISTS`，请核对配置输出路径及设备目录中的 `member.tckt` 和 `state`，避免覆盖已入网设备。
 
+### 为在线治理已批准的成员签发包
+
+Linux 管理员可以从节点当前已落盘的治理状态签发标准五文件包，无须也不得用旧 `genesis.snap` 添加成员。先确认在线治理操作已提交并物化、目标公钥对应的成员仍有效；停止持有该状态文件的节点。只读读取不获取节点锁，因此停机是必要前提。通过可信渠道核对网络 ID、epoch、realm、治理根和当前链头，`epoch-inspect` 可以查看本地存储的链头及上下文：
+
+```bash
+bee admin governance epoch-inspect /absolute/node/state/management.state --json
+bee network member issue-committed \
+  --state /absolute/node/state/management.state \
+  --authority /absolute/admin/network/authority.identity \
+  --network NETWORK_HEX --epoch EPOCH --realm REALM_HEX \
+  --head-sequence HEAD_SEQUENCE --head HEAD_COMMIT_ID \
+  --public DEVICE_PUBLIC_HEX --revision INVITE_REVISION \
+  --out /absolute/packages/member-package
+```
+
+所有路径均为绝对路径，输出父目录须已存在，输出目录必须不存在，且输出不能位于状态文件目录或 Authority 私钥所在目录内。`--head-sequence` 与 `--head` 必须精确匹配读取到的链头，`--realm` 必须对应状态中的地址池。签发者必须同时是治理根与该网络的 Authority；命令验证公钥、有效成员及治理状态，在内存中生成当前状态的签名快照和声明，不写管理状态、不改离线网络目录。快照只保证所读状态与指定链头一致，不能自行证明链头是整个网络最新状态；若签发后治理继续变化，包不会自动更新。
+
+`--revision` 是邀请票修订号，永久成员证书使用其后的修订号。此命令不维护修订号记录，管理员必须保证这两个修订号高于该主体此前所有已签发票据，并协调并发签发；不能与离线 `add`/`refresh` 的修订号分配独立重复使用。邀请有效期可通过 `--valid-seconds` 设置为 1–3600 秒，默认 3600 秒。签发结果与上面的离线成员包相同，可按下方 Windows 流程导入。证书永久有效，治理成员过期或撤销仍受治理状态约束；保护旧包并及时同步撤销。
+
 ### Linux 双栈与多个引导节点
 
 使用离线成员包时，可在入网命令中直接写入监听和引导设置。`--package DIR` 和末尾设备目录之间的选项顺序不限。可交替指定 `--bind` 和 `--bootstrap`，`--local-socket` 和 `--config-output` 各限一次。下面的示例假设设备已生成身份，使用文档示例地址，部署时换成本机地址和可信对端地址。

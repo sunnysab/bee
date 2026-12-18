@@ -8,6 +8,8 @@ use std::{io::Write, path::PathBuf, process::ExitCode};
 pub(in crate::cli) enum Command {
     /// 签发成员包，数据成员默认加入网络指定的互通组
     Add(Add),
+    /// 从当前已落盘治理状态为获批成员签发包
+    IssueCommitted(Committed),
     /// 添加其他成员后为原成员刷新离线包
     Refresh {
         #[command(flatten)]
@@ -16,6 +18,70 @@ pub(in crate::cli) enum Command {
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
     },
+}
+
+#[derive(clap::Args)]
+pub(in crate::cli) struct Committed {
+    /// 已停止节点的治理状态文件
+    #[arg(long)]
+    state: PathBuf,
+    /// 治理根与网络 Authority 的私钥文件
+    #[arg(long)]
+    authority: PathBuf,
+    /// 预期网络 ID
+    #[arg(long)]
+    network: String,
+    /// 预期治理纪元
+    #[arg(long)]
+    epoch: u64,
+    /// 预期地址域
+    #[arg(long)]
+    realm: bee_core::management::RealmId,
+    /// 预期链头序号
+    #[arg(long)]
+    head_sequence: u64,
+    /// 预期链头 CommitID
+    #[arg(long)]
+    head: String,
+    /// 已批准设备的公钥
+    #[arg(long)]
+    public: String,
+    /// 邀请票修订号，永久证书使用下一修订号
+    #[arg(long)]
+    revision: u64,
+    /// 邀请有效期（秒）
+    #[arg(long, default_value_t = 3600)]
+    valid_seconds: u64,
+    /// 不存在的绝对输出路径
+    #[arg(long)]
+    out: PathBuf,
+    /// 输出 JSON
+    #[arg(long)]
+    json: bool,
+}
+
+impl Committed {
+    fn issue(self) -> Result<MemberPackage> {
+        let network =
+            decode(&self.network).map_err(|_| Error::Invalid("BAD_PROVISION_ARGUMENTS"))?;
+        let head = decode(&self.head).map_err(|_| Error::Invalid("BAD_PROVISION_ARGUMENTS"))?;
+        let public = decode(&self.public).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+        bee::network::issue_committed_member(&bee::network::CommittedMember {
+            state_file: &self.state,
+            authority_file: &self.authority,
+            network,
+            epoch: self.epoch,
+            realm: self.realm,
+            head: (
+                self.head_sequence,
+                bee_core::management::CommitId::from_bytes(head),
+            ),
+            public,
+            revision: self.revision,
+            valid_seconds: self.valid_seconds,
+            out: &self.out,
+        })
+    }
 }
 
 #[derive(clap::Args)]
@@ -103,6 +169,11 @@ impl Add {
 pub(super) fn run(command: Command) -> ExitCode {
     let (code, json, result) = match command {
         Command::Add(args) => ("NETWORK_MEMBER_ADD_FAILED", args.member.json, args.issue()),
+        Command::IssueCommitted(args) => (
+            "NETWORK_MEMBER_ISSUE_COMMITTED_FAILED",
+            args.json,
+            args.issue(),
+        ),
         Command::Refresh { member, out } => (
             "NETWORK_MEMBER_REFRESH_FAILED",
             member.json,

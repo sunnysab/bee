@@ -354,20 +354,14 @@ fn issue(
     } else {
         parent
     };
-    let stage = stage_parent.join(format!(".bee-member-{}", hex(&bee_core::random::<16>()?)));
-    DirBuilder::new().mode(0o700).create(&stage)?;
-    let stage = super::Temporary(stage);
-    fs::set_permissions(&stage.0, fs::Permissions::from_mode(0o700))?;
-    for (name, bytes) in [
-        ("invite.tckt", invite.as_slice()),
-        ("member.tckt", certificate.as_slice()),
-        ("governance.snap", snapshot.as_slice()),
-        ("network.toml", config_bytes.as_slice()),
-        ("member.toml.template", template.as_bytes()),
-    ] {
-        write_file(&stage.0.join(name), bytes)?;
-    }
-    File::open(&stage.0)?.sync_all()?;
+    let stage = stage_package(
+        stage_parent,
+        &invite,
+        &certificate,
+        &snapshot,
+        &config_bytes,
+        &template,
+    )?;
     let output_name = out
         .file_name()
         .ok_or(Error::Invalid("NETWORK_MEMBER_PACKAGE_PATH"))?;
@@ -411,5 +405,153 @@ fn issue(
         node_id: node,
         address,
         revision,
+    })
+}
+
+fn stage_package(
+    parent: &Path,
+    invite: &[u8],
+    certificate: &[u8],
+    snapshot: &[u8],
+    config: &[u8],
+    template: &str,
+) -> Result<super::Temporary> {
+    let stage = parent.join(format!(".bee-member-{}", hex(&bee_core::random::<16>()?)));
+    DirBuilder::new().mode(0o700).create(&stage)?;
+    let stage = super::Temporary(stage);
+    fs::set_permissions(&stage.0, fs::Permissions::from_mode(0o700))?;
+    for (name, bytes) in [
+        ("invite.tckt", invite),
+        ("member.tckt", certificate),
+        ("governance.snap", snapshot),
+        ("network.toml", config),
+        ("member.toml.template", template.as_bytes()),
+    ] {
+        write_file(&stage.0.join(name), bytes)?;
+    }
+    File::open(&stage.0)?.sync_all()?;
+    Ok(stage)
+}
+
+/// 从已停止节点的当前治理存储为已批准成员签发包。
+/// 调用方负责分配未使用的票据修订号并独立核验所有预期值。
+pub struct CommittedMember<'a> {
+    pub state_file: &'a Path,
+    pub authority_file: &'a Path,
+    pub network: bee_core::NetworkId,
+    pub epoch: u64,
+    pub realm: bee_core::management::RealmId,
+    pub head: (u64, bee_core::management::CommitId),
+    pub public: [u8; 32],
+    pub revision: u64,
+    pub valid_seconds: u64,
+    pub out: &'a Path,
+}
+
+pub fn issue_committed_member(spec: &CommittedMember<'_>) -> Result<MemberPackage> {
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&spec.public)
+        .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+    if key.is_weak() {
+        return Err(Error::Rpc(RpcFailure::BadPublicKey));
+    }
+    if spec.revision == 0
+        || spec.revision.checked_add(1).is_none()
+        || !(1..=3600).contains(&spec.valid_seconds)
+    {
+        return Err(Error::Invalid("BAD_PROVISION_ARGUMENTS"));
+    }
+    if !spec.out.is_absolute() || spec.out.file_name().is_none() {
+        return Err(Error::Invalid("NETWORK_MEMBER_PACKAGE_PATH"));
+    }
+    let parent = fs::canonicalize(
+        spec.out
+            .parent()
+            .ok_or(Error::Invalid("NETWORK_MEMBER_PACKAGE_PATH"))?,
+    )?;
+    for input in [spec.state_file, spec.authority_file] {
+        let input_parent = fs::canonicalize(
+            input
+                .parent()
+                .ok_or(Error::Invalid("NETWORK_MEMBER_PACKAGE_PATH"))?,
+        )?;
+        if parent.starts_with(input_parent) {
+            return Err(Error::Invalid("NETWORK_MEMBER_PACKAGE_PATH"));
+        }
+    }
+    let authority = bee_local_config::identity::load(spec.authority_file)?;
+    let (mut state, context) =
+        bee_local_config::management_store::Store::open_read_only(spec.state_file)?;
+    if context.network != spec.network
+        || context.epoch != spec.epoch
+        || context.root != authority.public()
+        || network_id(&authority.public()) != spec.network
+        || state.network() != spec.network
+        || state.epoch() != spec.epoch
+        || state.root() != context.root
+    {
+        return Err(Error::Invalid("NETWORK_AUTHORITY_MISMATCH"));
+    }
+    if state.head() != spec.head {
+        return Err(Error::Invalid("NETWORK_HEAD_MISMATCH"));
+    }
+    // 与正常导出一样拒绝不可用状态；不能从修复用途的 salvage 视图签发。
+    state.declarations()?;
+    if !state.pools().iter().any(|pool| pool.realm == spec.realm) {
+        return Err(Error::Invalid("JOIN_REALM_MISMATCH"));
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Invalid("CLOCK"))?
+        .as_secs();
+    let node = node_id(&spec.public);
+    let member = state
+        .member(&node, now)
+        .ok_or(Error::Invalid("NETWORK_MEMBER_NOT_FOUND"))?;
+    let address = state
+        .claims()
+        .into_iter()
+        .find(|claim| claim.node == node && claim.realm == spec.realm && claim.kind.is_static())
+        .map(|claim| claim.address);
+    let config = bee_local_config::network_config::export_network_toml(
+        &state,
+        spec.network,
+        spec.epoch,
+        Some(spec.realm),
+    )?
+    .into_bytes();
+    let snapshot = state.compact(&authority)?;
+    let (invite, certificate) = issue_tickets(
+        &authority,
+        TicketClaims {
+            network: spec.network,
+            subject: spec.public,
+            revision: spec.revision,
+            not_before: now,
+            expires: now
+                .checked_add(spec.valid_seconds)
+                .ok_or(Error::Invalid("CLOCK"))?,
+            relay: member.relay,
+            data: member.data,
+            revoked: false,
+        },
+    )?;
+    let template = format!("[management]\nroot = \"{}\"\n", hex(&authority.public()));
+    let stage = stage_package(
+        &parent,
+        &invite,
+        &certificate,
+        &snapshot,
+        &config,
+        &template,
+    )?;
+    publish_directory(&stage.0, spec.out)?;
+    if let Err(error) = File::open(&parent).and_then(|dir| dir.sync_all()) {
+        return Err(UncertainOperation::ProvisionPublish.caused_by_path(&parent, error));
+    }
+    Ok(MemberPackage {
+        directory: spec.out.to_path_buf(),
+        node_id: node,
+        address,
+        revision: spec.revision,
     })
 }
