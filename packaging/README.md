@@ -180,7 +180,7 @@ arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；�
 安装：
 
 ```sh
-sudo pacman -U bee-cli-0.2.0-1-x86_64.pkg.tar.zst bee-apiary-0.2.0-1-x86_64.pkg.tar.zst
+sudo pacman -U bee-cli-0.3.0-1-x86_64.pkg.tar.zst bee-apiary-0.3.0-1-x86_64.pkg.tar.zst
 ```
 
 `bee-cli` 把程序安装到 `/usr/bin/bee`，模板安装到 `/usr/lib/systemd/system/bee@.service`。本机定制请使用 `systemctl edit bee@实例名.service`，避免升级时覆盖。账户和目录规则分别安装在 `/usr/lib/sysusers.d/bee.conf` 和 `/usr/lib/tmpfiles.d/bee-cli.conf`，由 pacman 钩子重新加载 systemd 配置。

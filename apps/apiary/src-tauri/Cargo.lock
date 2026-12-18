@@ -98,7 +98,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "apiary"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bee-apiary-core",
@@ -345,7 +345,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bee-apiary-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "bee-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "bee-dataplane",
@@ -378,11 +378,11 @@ dependencies = [
 
 [[package]]
 name = "bee-dataplane"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "bee-interface"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "netlink-packet-route",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "bee-local-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bee-core",
  "libc",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "bee-node"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -431,14 +431,14 @@ dependencies = [
 
 [[package]]
 name = "bee-path"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bee-core",
 ]
 
 [[package]]
 name = "bee-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bee-core",
  "libc",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "bee-provision"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bee-core",
  "bee-local-config",
@@ -463,7 +463,7 @@ dependencies = [
 
 [[package]]
 name = "bee-wire"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bee-dataplane",
 ]

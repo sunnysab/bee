@@ -1,6 +1,6 @@
 # Maintainer: Bee Mesh contributors
 pkgname=bee-apiary
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Apiary desktop management GUI for Bee Mesh'
 # 只有 x86_64 提供桌面 GUI；Android 走 APK，不经过此包。
