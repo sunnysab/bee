@@ -275,7 +275,7 @@ fn one_lost_slot_requires_recovery_and_two_lost_slots_are_corrupt() {
         assert!(
             matches!(
                 open(&temp, &root, false),
-                Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+                Err(Error::Store(StoreError::ManagementRecoveryRequired))
             ),
             "damage at {index} must require recovery, not fall back to a slot"
         );
@@ -286,7 +286,7 @@ fn one_lost_slot_requires_recovery_and_two_lost_slots_are_corrupt() {
     std::fs::write(temp.path(), both).unwrap();
     assert!(matches!(
         open(&temp, &root, false),
-        Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"))
+        Err(Error::Store(StoreError::ManagementCorrupt))
     ));
     let start = PREFIX + SLOT;
     let image_len = u32::from_be_bytes(original[start + 8..start + HEADER].try_into().unwrap());
@@ -301,7 +301,7 @@ fn one_lost_slot_requires_recovery_and_two_lost_slots_are_corrupt() {
     std::fs::write(temp.path(), bad).unwrap();
     assert!(matches!(
         open(&temp, &root, false),
-        Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+        Err(Error::Store(StoreError::ManagementRecoveryRequired))
     ));
     // Resealed but non-adjacent generations are rejected, never treated as fresh.
     let mut bad = original.clone();
@@ -310,7 +310,7 @@ fn one_lost_slot_requires_recovery_and_two_lost_slots_are_corrupt() {
     std::fs::write(temp.path(), bad).unwrap();
     assert!(matches!(
         open(&temp, &root, false),
-        Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"))
+        Err(Error::Store(StoreError::ManagementCorrupt))
     ));
     for length in [0, LENGTH - 1, LENGTH + 1] {
         let mut bad = original.clone();
@@ -319,7 +319,7 @@ fn one_lost_slot_requires_recovery_and_two_lost_slots_are_corrupt() {
         assert!(
             matches!(
                 open(&temp, &root, false),
-                Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"))
+                Err(Error::Store(StoreError::ManagementCorrupt))
             ),
             "file length {length} must be rejected"
         );
@@ -354,7 +354,7 @@ fn adjacent_generations_cannot_restore_an_older_signed_state() {
     std::fs::write(temp.path(), file).unwrap();
     assert!(matches!(
         open(&temp, &root, false),
-        Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"))
+        Err(Error::Store(StoreError::ManagementCorrupt))
     ));
 }
 
@@ -364,7 +364,7 @@ fn context_binding_initialization_lock_and_permission_policy() {
     let root = Identity::generate().unwrap();
     assert!(matches!(
         open(&temp, &root, false),
-        Err(Error::Invalid("MANAGEMENT_STATE_REQUIRED"))
+        Err(Error::Store(StoreError::ManagementRequired))
     ));
     assert!(matches!(
         Store::open(&temp.path(), NET, [0; 32], root.public(), EPOCH, true),
@@ -384,11 +384,11 @@ fn context_binding_initialization_lock_and_permission_policy() {
     assert_eq!(metadata.permissions().mode() & 0o077, 0);
     assert!(matches!(
         open(&temp, &root, true),
-        Err(Error::Invalid("MANAGEMENT_STATE_EXISTS"))
+        Err(Error::Store(StoreError::ManagementExists))
     ));
     assert!(matches!(
         open(&temp, &root, false),
-        Err(Error::Invalid("MANAGEMENT_STATE_LOCKED"))
+        Err(Error::Store(StoreError::ManagementLocked))
     ));
     drop(store);
     for (network, owner, governance, epoch) in [
@@ -399,7 +399,7 @@ fn context_binding_initialization_lock_and_permission_policy() {
     ] {
         assert!(matches!(
             Store::open(&temp.path(), network, owner, governance, epoch, false),
-            Err(Error::Invalid("MANAGEMENT_STATE_CONTEXT"))
+            Err(Error::Store(StoreError::ManagementContext))
         ));
     }
     let link = temp.0.path().join("link");
@@ -408,7 +408,7 @@ fn context_binding_initialization_lock_and_permission_policy() {
     std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(matches!(
         open(&temp, &root, false),
-        Err(Error::Invalid("UNSAFE_MANAGEMENT_STATE"))
+        Err(Error::Store(StoreError::UnsafeManagement))
     ));
 }
 
@@ -430,16 +430,16 @@ fn generation_exhaustion_is_distinct_without_publishing() {
     store.generation = u64::MAX;
     assert!(matches!(
         store.commit(candidate),
-        Err(Error::Invalid("MANAGEMENT_STATE_GENERATION_EXHAUSTED"))
+        Err(Error::Store(StoreError::ManagementGenerationExhausted))
     ));
     assert!(!store.is_healthy());
     assert!(matches!(
         store.state(),
-        Err(Error::Invalid("MANAGEMENT_STATE_GENERATION_EXHAUSTED"))
+        Err(Error::Store(StoreError::ManagementGenerationExhausted))
     ));
     assert!(matches!(
         store.ensure_healthy(),
-        Err(Error::Invalid("MANAGEMENT_STATE_GENERATION_EXHAUSTED"))
+        Err(Error::Store(StoreError::ManagementGenerationExhausted))
     ));
     drop(store);
     let store = open(&temp, &root, false).unwrap();
@@ -533,17 +533,17 @@ fn partial_write_requires_recovery_and_never_revives_old_authority() {
     store.fault = Some(Fault::WritePartial(HEADER + 16));
     assert!(matches!(
         store.commit(revoked),
-        Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+        Err(Error::Store(StoreError::ManagementRecoveryRequired))
     ));
     assert!(!store.is_healthy());
     assert!(matches!(
         store.state(),
-        Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+        Err(Error::Store(StoreError::ManagementRecoveryRequired))
     ));
     drop(store);
     assert!(matches!(
         open(&temp, &root, false),
-        Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+        Err(Error::Store(StoreError::ManagementRecoveryRequired))
     ));
 }
 
@@ -568,11 +568,11 @@ fn failed_sync_after_a_complete_slot_reopens_the_durable_newest_state() {
     store.fault = Some(Fault::Sync);
     assert!(matches!(
         store.commit(candidate),
-        Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+        Err(Error::Store(StoreError::ManagementRecoveryRequired))
     ));
     assert!(matches!(
         store.ensure_healthy(),
-        Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))
+        Err(Error::Store(StoreError::ManagementRecoveryRequired))
     ));
     drop(store);
     // The complete pair is unambiguous, so a locked reopen resumes the newer state.

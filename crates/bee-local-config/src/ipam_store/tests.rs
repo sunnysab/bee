@@ -89,7 +89,7 @@ fn missing_lock_context_and_permission_policy() {
     let image = vec![1u8; 64];
     assert!(matches!(
         open(&temp, CONTEXT, false, &[]),
-        Err(Error::Invalid("IPAM_STATE_REQUIRED"))
+        Err(Error::Store(StoreError::IpamStateRequired))
     ));
     for context in [
         Context {
@@ -118,18 +118,18 @@ fn missing_lock_context_and_permission_policy() {
     let oversize = vec![1u8; MAX_IMAGE + 1];
     assert!(matches!(
         open(&temp, CONTEXT, true, &oversize),
-        Err(Error::Invalid("IPAM_IMAGE_TOO_LARGE"))
+        Err(Error::Store(StoreError::IpamImageTooLarge))
     ));
     assert!(!temp.path().exists());
 
     let store = open(&temp, CONTEXT, true, &image).unwrap();
     assert!(matches!(
         open(&temp, CONTEXT, true, &image),
-        Err(Error::Invalid("IPAM_EXISTS"))
+        Err(Error::Store(StoreError::IpamExists))
     ));
     assert!(matches!(
         open(&temp, CONTEXT, false, &[]),
-        Err(Error::Invalid("IPAM_LOCKED"))
+        Err(Error::Store(StoreError::IpamLocked))
     ));
     drop(store);
 
@@ -157,7 +157,7 @@ fn missing_lock_context_and_permission_policy() {
     ] {
         assert!(matches!(
             Store::open(&temp.path(), context, false, &[]),
-            Err(Error::Invalid("IPAM_CONTEXT"))
+            Err(Error::Store(StoreError::IpamContext))
         ));
     }
 
@@ -167,7 +167,7 @@ fn missing_lock_context_and_permission_policy() {
     std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(matches!(
         open(&temp, CONTEXT, false, &[]),
-        Err(Error::Invalid("UNSAFE_IPAM"))
+        Err(Error::Store(StoreError::UnsafeIpam))
     ));
 }
 
@@ -216,7 +216,7 @@ fn resealed_padding_generation_gap_and_bad_length_are_still_rejected() {
     std::fs::write(temp.path(), bad).unwrap();
     assert!(matches!(
         open(&temp, CONTEXT, false, &[]),
-        Err(Error::Invalid("IPAM_CORRUPT"))
+        Err(Error::Store(StoreError::IpamCorrupt))
     ));
 
     // A resealed newer slot must still sit exactly one generation above the older one.
@@ -226,7 +226,7 @@ fn resealed_padding_generation_gap_and_bad_length_are_still_rejected() {
     std::fs::write(temp.path(), bad).unwrap();
     assert!(matches!(
         open(&temp, CONTEXT, false, &[]),
-        Err(Error::Invalid("IPAM_CORRUPT"))
+        Err(Error::Store(StoreError::IpamCorrupt))
     ));
 
     // An empty or impossible length is rejected before any body slice is trusted.
@@ -252,7 +252,7 @@ fn validation_errors_change_nothing_but_the_capacity_holds() {
     let oversize = vec![1u8; MAX_IMAGE + 1];
     assert!(matches!(
         store.commit(&oversize),
-        Err(Error::Invalid("IPAM_IMAGE_TOO_LARGE"))
+        Err(Error::Store(StoreError::IpamImageTooLarge))
     ));
     assert!(store.ensure_healthy().is_ok());
     assert_eq!(store.generation(), generation);
@@ -282,14 +282,14 @@ fn write_failure_poisons_and_keeps_the_published_slots() {
     assert!(store.commit(&third).is_err());
     assert!(matches!(
         store.ensure_healthy(),
-        Err(Error::Invalid("IPAM_POISONED"))
+        Err(Error::Store(StoreError::IpamPoisoned))
     ));
     assert_eq!(store.generation(), generation);
     assert_eq!(store.images(), images);
     let fourth = vec![4u8; 64];
     assert!(matches!(
         store.commit(&fourth),
-        Err(Error::Invalid("IPAM_POISONED"))
+        Err(Error::Store(StoreError::IpamPoisoned))
     ));
     drop(store);
 
@@ -308,11 +308,11 @@ fn generation_exhaustion_poisons_without_writing() {
     let next = vec![2u8; 64];
     assert!(matches!(
         store.commit(&next),
-        Err(Error::Invalid("IPAM_GENERATION_EXHAUSTED"))
+        Err(Error::Store(StoreError::IpamGenerationExhausted))
     ));
     assert!(matches!(
         store.ensure_healthy(),
-        Err(Error::Invalid("IPAM_POISONED"))
+        Err(Error::Store(StoreError::IpamPoisoned))
     ));
     assert_eq!(std::fs::read(temp.path()).unwrap(), before);
     drop(store);

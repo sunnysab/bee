@@ -286,7 +286,8 @@ impl Plane {
             }
             restored = Some(next);
         }
-        let addresses = Arc::new(restored.ok_or(Error::Invalid("IPAM_STATE_REQUIRED"))?);
+        let addresses =
+            Arc::new(restored.ok_or(Error::Store(bee_core::StoreError::IpamStateRequired))?);
         #[cfg(target_os = "linux")]
         let grants = peering_grants::PeeringGrantService::open(
             &store::normalize(&config)?.state_file,

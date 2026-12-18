@@ -7,6 +7,7 @@ pub mod conntrack;
 pub mod control;
 pub mod cookie;
 pub mod discovery;
+mod domain_error;
 pub mod encoding;
 pub mod firewall;
 pub mod fragment;
@@ -30,6 +31,7 @@ pub mod routing;
 mod rpc_failure;
 pub mod service;
 pub mod session;
+mod store_error;
 pub mod topology;
 pub mod transport;
 pub type NodeId = [u8; 32];
@@ -39,6 +41,7 @@ pub type EpochId = [u8; 16];
 pub use host_error::HostError;
 pub use peering::{PeerContextId, SessionScope};
 pub use rpc_failure::RpcFailure;
+pub use store_error::StoreError;
 pub type Result<T> = std::result::Result<T, Error>;
 
 fn sync_directory(path: &std::path::Path) -> std::io::Result<()> {
@@ -168,6 +171,8 @@ pub enum Error {
     #[error(transparent)]
     Host(#[from] HostError),
     #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
     Capacity(#[from] CapacityError),
     /// 对外仅显示稳定错误码。底层原因可能含有路径或响应字段。
     #[error("{}", operation.code())]
@@ -197,6 +202,7 @@ impl Error {
         match self {
             Self::Governance(reason) => reason.code(),
             Self::Host(reason) => reason.code(),
+            Self::Store(reason) => reason.code(),
             Self::Capacity(reason) => reason.code(),
             Self::Identifier(reason) => reason.code(),
             Self::Rpc(reason) => reason.reason(),

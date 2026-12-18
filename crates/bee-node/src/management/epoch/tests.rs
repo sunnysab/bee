@@ -295,7 +295,7 @@ fn the_ipam_file_is_epoch_bound_so_a_rotation_drops_it_too() {
     // Same bytes, next epoch: the prefix no longer matches, so the file cannot be reused.
     assert!(matches!(
         ipam_store::Store::open(&ipam, context(EPOCH + 1), false, &seed),
-        Err(Error::Invalid("IPAM_CONTEXT"))
+        Err(Error::Store(bee_core::StoreError::IpamContext))
     ));
     // The plan must therefore list it among what a rotation drops.
     let mut latched = Store::open(&temp.state(), NET, OWNER, root.public(), EPOCH, false).unwrap();

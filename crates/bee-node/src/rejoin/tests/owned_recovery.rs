@@ -1123,7 +1123,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
                 clock.now()?,
             );
             match outcome {
-                Err(Error::Invalid(error)) if error == expected => {}
+                Err(Error::Store(error)) if error.code() == expected => {}
                 Err(_) => return Err(io::Error::other("UNEXPECTED_OLD_LOAD_ERROR").into()),
                 Ok(mut node) => {
                     let (service_closed, management_closed) =

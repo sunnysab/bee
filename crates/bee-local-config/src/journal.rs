@@ -1,7 +1,7 @@
 //! Bounded, locked reservation journal for persistent control/record sequences, never DATA nonces.
 #[cfg(any(target_os = "linux", windows))]
 use crate::management_store::{Config as ManagementConfig, normalize};
-use bee_core::{Error, NetworkId, NodeId, Result};
+use bee_core::{Error, NetworkId, NodeId, Result, StoreError};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -164,7 +164,7 @@ impl Journal {
                     .collect()
             };
             if path.len() > MAX_STATE_PATH {
-                return Err(Error::Invalid("MANAGEMENT_BINDING_INVALID"));
+                return Err(Error::Store(StoreError::ManagementBindingInvalid));
             }
             expected.reserve(MEMBER_CONTEXT + path.len());
             expected.extend_from_slice(&config.governance_public);
@@ -253,7 +253,7 @@ impl Journal {
             return Err(Error::Invalid("SEQUENCE_JOURNAL_CONTEXT"));
         }
         if prefix[PREFIX..] != expected[PREFIX..] {
-            return Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"));
+            return Err(Error::Store(StoreError::ManagementBindingConflict));
         }
         let mut bytes = [0; 2 * SLOT];
         file.read_exact(&mut bytes)?;
@@ -425,7 +425,7 @@ mod windows_tests {
         changed.epoch += 1;
         assert!(matches!(
             Journal::open_member(&path, [1; 6], [2; 32], false, &changed),
-            Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
+            Err(Error::Store(StoreError::ManagementBindingConflict))
         ));
         assert!(matches!(
             Journal::open(&path, [1; 6], [2; 32]),
@@ -792,7 +792,7 @@ mod epoch_rotation_tests {
         let original = std::fs::read(&path).unwrap();
         assert!(matches!(
             Journal::open_member(&path, [1; 6], [2; 32], false, &config(&dir, 2)),
-            Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
+            Err(Error::Store(StoreError::ManagementBindingConflict))
         ));
         assert_eq!(
             std::fs::read(&path).unwrap(),
@@ -809,7 +809,7 @@ mod epoch_rotation_tests {
         );
         assert!(matches!(
             Journal::open_member(&path, [1; 6], [2; 32], false, &other),
-            Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"))
+            Err(Error::Store(StoreError::ManagementBindingConflict))
         ));
         // Dropping the file is the only way to bind the new context.
         std::fs::remove_file(&path).unwrap();

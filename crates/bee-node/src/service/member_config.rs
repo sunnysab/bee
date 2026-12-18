@@ -3636,7 +3636,7 @@ mod tests {
         };
         assert!(matches!(
             bind(missing, "other.sequence"),
-            Err(Error::Invalid("MANAGEMENT_STATE_REQUIRED"))
+            Err(Error::Store(bee_core::StoreError::ManagementRequired))
         ));
         assert!(matches!(
             management_config(None, true),

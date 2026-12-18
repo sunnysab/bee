@@ -1627,7 +1627,7 @@ impl State {
             || self.owner != previous.owner
             || self.realm != previous.realm
         {
-            return Err(Error::Invalid("IPAM_CONTEXT"));
+            return Err(Error::Store(crate::StoreError::IpamContext));
         }
         if self.wall < previous.wall || self.clock < previous.clock {
             return Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"));

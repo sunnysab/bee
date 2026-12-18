@@ -5,7 +5,7 @@
 //! explicit, never LRU: an old account is released only after its tombstone is durable.
 use crate::fs::slot_checksum as checksum;
 use bee_core::RpcFailure;
-use bee_core::{Error, Result};
+use bee_core::{Error, Result, StoreError};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -125,7 +125,7 @@ fn encode(
 }
 
 fn parse_accounts(bytes: &[u8], start: usize, count: usize) -> Result<BTreeMap<Key, Account>> {
-    let corrupt = || Error::Invalid("GUEST_BUDGET_CORRUPT");
+    let corrupt = || Error::Store(StoreError::GuestBudgetCorrupt);
     let mut accounts = BTreeMap::new();
     let mut previous = None;
     for row in bytes[start..start + count * ROW].as_chunks::<ROW>().0 {
@@ -156,7 +156,7 @@ fn parse_accounts(bytes: &[u8], start: usize, count: usize) -> Result<BTreeMap<K
 }
 
 fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<Slot> {
-    let corrupt = || Error::Invalid("GUEST_BUDGET_CORRUPT");
+    let corrupt = || Error::Store(StoreError::GuestBudgetCorrupt);
     if bytes.len() != SLOT
         || checksum(DOMAIN, prefix, &bytes[..SLOT - HASH]) != bytes[SLOT - HASH..]
     {
@@ -200,7 +200,7 @@ fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<Slot> {
 
 /// v1 has no tombstones; it is read only to seed a complete v2 file.
 fn decode_v1(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<Slot> {
-    let corrupt = || Error::Invalid("GUEST_BUDGET_CORRUPT");
+    let corrupt = || Error::Store(StoreError::GuestBudgetCorrupt);
     if bytes.len() != V1_SLOT
         || checksum(V1_DOMAIN, prefix, &bytes[..V1_SLOT - HASH]) != bytes[V1_SLOT - HASH..]
     {
@@ -234,8 +234,10 @@ fn decode_pair(
         (Ok(first), Ok(second)) => Ok((first, second)),
         // A single valid slot may be paired with the torn target of an interrupted
         // reservation or reclamation. Never restore its credit or hide a tombstone.
-        (Ok(_), Err(_)) | (Err(_), Ok(_)) => Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED")),
-        (Err(_), Err(_)) => Err(Error::Invalid("GUEST_BUDGET_CORRUPT")),
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
+            Err(Error::Store(StoreError::GuestBudgetRecoveryRequired))
+        }
+        (Err(_), Err(_)) => Err(Error::Store(StoreError::GuestBudgetCorrupt)),
     }
 }
 
@@ -247,7 +249,7 @@ fn validate_succession(
     newer_accounts: &BTreeMap<Key, Account>,
     newer_retired: &BTreeSet<[u8; 32]>,
 ) -> Result<()> {
-    let corrupt = || Error::Invalid("GUEST_BUDGET_CORRUPT");
+    let corrupt = || Error::Store(StoreError::GuestBudgetCorrupt);
     if newer_generation == older_generation {
         if newer_generation != 0
             || older_accounts != newer_accounts
@@ -310,10 +312,10 @@ impl Ledger {
         let file = match Self::file_options().create_new(initialize).open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::Invalid("GUEST_BUDGET_REQUIRED"));
+                return Err(Error::Store(StoreError::GuestBudgetRequired));
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(Error::Invalid("GUEST_BUDGET_EXISTS"));
+                return Err(Error::Store(StoreError::GuestBudgetExists));
             }
             Err(error) => return Err(error.into()),
         };
@@ -324,16 +326,16 @@ impl Ledger {
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o7777 != 0o600
         {
-            return Err(Error::Invalid("UNSAFE_GUEST_BUDGET"));
+            return Err(Error::Store(StoreError::UnsafeGuestBudget));
         }
         let prefix = encode_prefix(SCHEMA, network, owner);
         file.try_lock()
-            .map_err(|_| Error::Invalid("GUEST_BUDGET_LOCKED"))?;
+            .map_err(|_| Error::Store(StoreError::GuestBudgetLocked))?;
         // Another opener may have held the old inode across the v1 rename. A lock on
         // an unlinked inode must never authorize another migration of stale credit.
         let current = std::fs::symlink_metadata(path)?;
         if current.dev() != metadata.dev() || current.ino() != metadata.ino() {
-            return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+            return Err(Error::Store(StoreError::GuestBudgetRecoveryRequired));
         }
         let mut ledger = Self {
             file,
@@ -356,25 +358,25 @@ impl Ledger {
         }
         let length = ledger.file.metadata()?.len();
         if length < PREFIX as u64 {
-            return Err(Error::Invalid("GUEST_BUDGET_CORRUPT"));
+            return Err(Error::Store(StoreError::GuestBudgetCorrupt));
         }
         let mut stored = [0; PREFIX];
         ledger.file.seek(SeekFrom::Start(0))?;
         ledger.file.read_exact(&mut stored)?;
         if !stored.starts_with(MAGIC) {
-            return Err(Error::Invalid("GUEST_BUDGET_FORMAT_INCOMPATIBLE"));
+            return Err(Error::Store(StoreError::GuestBudgetFormatIncompatible));
         }
         let schema = u16::from_be_bytes([stored[4], stored[5]]);
         let (expected_length, slot_len, decode_slot): (_, _, SlotDecoder) = match schema {
             V1_SCHEMA => (V1_LENGTH, V1_SLOT, decode_v1),
             SCHEMA => (LENGTH, SLOT, decode),
-            _ => return Err(Error::Invalid("GUEST_BUDGET_FORMAT_INCOMPATIBLE")),
+            _ => return Err(Error::Store(StoreError::GuestBudgetFormatIncompatible)),
         };
         if length != expected_length as u64 {
-            return Err(Error::Invalid("GUEST_BUDGET_CORRUPT"));
+            return Err(Error::Store(StoreError::GuestBudgetCorrupt));
         }
         if stored[6..] != prefix[6..] {
-            return Err(Error::Invalid("GUEST_BUDGET_CONTEXT"));
+            return Err(Error::Store(StoreError::GuestBudgetContext));
         }
         let mut slots = vec![0; 2 * slot_len];
         ledger.file.read_exact(&mut slots)?;
@@ -392,7 +394,7 @@ impl Ledger {
             ledger
                 .file
                 .sync_all()
-                .map_err(|_| Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))?;
+                .map_err(|_| Error::Store(StoreError::GuestBudgetRecoveryRequired))?;
             File::open(Self::parent(path))?.sync_all()?;
         }
         let newer = if active == 0 { first } else { second };
@@ -421,7 +423,7 @@ impl Ledger {
             file.write_all(&second)?;
             file.sync_all()?;
             file.try_lock()
-                .map_err(|_| Error::Invalid("GUEST_BUDGET_LOCKED"))?;
+                .map_err(|_| Error::Store(StoreError::GuestBudgetLocked))?;
             std::fs::rename(&temporary, path)?;
             File::open(Self::parent(path))?.sync_all()?;
             Ok(())
@@ -436,8 +438,10 @@ impl Ledger {
     pub(crate) fn ensure_healthy(&self) -> Result<()> {
         match self.health {
             Health::Healthy => Ok(()),
-            Health::RecoveryRequired => Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED")),
-            Health::GenerationExhausted => Err(Error::Invalid("GUEST_BUDGET_GENERATION_EXHAUSTED")),
+            Health::RecoveryRequired => Err(Error::Store(StoreError::GuestBudgetRecoveryRequired)),
+            Health::GenerationExhausted => {
+                Err(Error::Store(StoreError::GuestBudgetGenerationExhausted))
+            }
         }
     }
 
@@ -474,7 +478,7 @@ impl Ledger {
                 }
                 let _ = self.file.write_all(&bytes[..prefix]);
                 self.health = Health::RecoveryRequired;
-                return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+                return Err(Error::Store(StoreError::GuestBudgetRecoveryRequired));
             }
             match self.file.write(&bytes[written..]) {
                 Ok(0) if written == 0 => {
@@ -482,25 +486,25 @@ impl Ledger {
                 }
                 Ok(0) => {
                     self.health = Health::RecoveryRequired;
-                    return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+                    return Err(Error::Store(StoreError::GuestBudgetRecoveryRequired));
                 }
                 Ok(count) => written += count,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) if written == 0 => return Err(error.into()),
                 Err(_) => {
                     self.health = Health::RecoveryRequired;
-                    return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+                    return Err(Error::Store(StoreError::GuestBudgetRecoveryRequired));
                 }
             }
         }
         #[cfg(test)]
         if fault == Some(Fault::Sync) {
             self.health = Health::RecoveryRequired;
-            return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+            return Err(Error::Store(StoreError::GuestBudgetRecoveryRequired));
         }
         if self.file.sync_all().is_err() {
             self.health = Health::RecoveryRequired;
-            return Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"));
+            return Err(Error::Store(StoreError::GuestBudgetRecoveryRequired));
         }
         Ok(())
     }
@@ -523,7 +527,7 @@ impl Ledger {
             return Err(Error::Invalid("BAD_GUEST_BUDGET_CHARGE"));
         }
         if self.retired.contains(&grant) {
-            return Err(Error::Invalid("GUEST_BUDGET_RETIRED"));
+            return Err(Error::Store(StoreError::GuestBudgetRetired));
         }
         let key = (grant, cap_index);
         let account = self.accounts.get(&key).cloned().unwrap_or(Account {
@@ -532,14 +536,14 @@ impl Ledger {
             credit: 0,
         });
         if account.limit != limit {
-            return Err(Error::Invalid("GUEST_BUDGET_LIMIT_MISMATCH"));
+            return Err(Error::Store(StoreError::GuestBudgetLimitMismatch));
         }
         if !self.accounts.contains_key(&key) && self.accounts.len() == CAPACITY {
             return Err(Error::Rpc(RpcFailure::GuestBudgetFull));
         }
         let available = (limit - account.reserved)
             .checked_add(account.credit)
-            .ok_or(Error::Invalid("GUEST_BUDGET_OVERFLOW"))?;
+            .ok_or(Error::Store(StoreError::GuestBudgetOverflow))?;
         if amount > available {
             return Err(Error::Rpc(RpcFailure::GuestBudgetExhausted));
         }
@@ -549,18 +553,18 @@ impl Ledger {
                 Some(generation) => generation,
                 None => {
                     self.health = Health::GenerationExhausted;
-                    return Err(Error::Invalid("GUEST_BUDGET_GENERATION_EXHAUSTED"));
+                    return Err(Error::Store(StoreError::GuestBudgetGenerationExhausted));
                 }
             };
             let reserve = CHUNK.min(limit - account.reserved);
             account.reserved = account
                 .reserved
                 .checked_add(reserve)
-                .ok_or(Error::Invalid("GUEST_BUDGET_OVERFLOW"))?;
+                .ok_or(Error::Store(StoreError::GuestBudgetOverflow))?;
             account.credit = account
                 .credit
                 .checked_add(reserve)
-                .ok_or(Error::Invalid("GUEST_BUDGET_OVERFLOW"))?;
+                .ok_or(Error::Store(StoreError::GuestBudgetOverflow))?;
             let mut next = self.accounts.clone();
             next.insert(key, account.clone());
             let bytes = encode(&self.prefix, generation, &next, &self.retired);
@@ -580,7 +584,7 @@ impl Ledger {
     pub(crate) fn bind_lineage(&mut self, lineage: [u8; 32], versions: &[[u8; 32]]) -> Result<()> {
         self.ensure_healthy()?;
         if self.retired.contains(&lineage) {
-            return Err(Error::Invalid("GUEST_BUDGET_RETIRED"));
+            return Err(Error::Store(StoreError::GuestBudgetRetired));
         }
         let marker = |old: &[u8; 32]| {
             let mut hash = Sha256::new();
@@ -595,7 +599,7 @@ impl Ledger {
             if self.retired.contains(old) && !self.retired.contains(&marker(old)) {
                 // An earlier build discarded spend for this signed version. Do not guess
                 // that it had no usage or let reissue turn that lost account into credit.
-                return Err(Error::Invalid("GUEST_BUDGET_RETIRED"));
+                return Err(Error::Store(StoreError::GuestBudgetRetired));
             }
             transfer |= self.accounts.range((*old, 0)..=(*old, 3)).next().is_some();
         }
@@ -616,7 +620,7 @@ impl Ledger {
                     credit: 0,
                 });
                 if account.limit != old_account.limit {
-                    return Err(Error::Invalid("GUEST_BUDGET_LIMIT_MISMATCH"));
+                    return Err(Error::Store(StoreError::GuestBudgetLimitMismatch));
                 }
                 account.reserved = account
                     .reserved
@@ -659,13 +663,13 @@ impl Ledger {
         retired: BTreeSet<[u8; 32]>,
     ) -> Result<()> {
         if retired.len() > TOMBSTONES {
-            return Err(Error::Invalid("GUEST_BUDGET_TOMBSTONES_FULL"));
+            return Err(Error::Store(StoreError::GuestBudgetTombstonesFull));
         }
         let generation = match self.generation.checked_add(1) {
             Some(generation) => generation,
             None => {
                 self.health = Health::GenerationExhausted;
-                return Err(Error::Invalid("GUEST_BUDGET_GENERATION_EXHAUSTED"));
+                return Err(Error::Store(StoreError::GuestBudgetGenerationExhausted));
             }
         };
         let bytes = encode(&self.prefix, generation, &accounts, &retired);
@@ -925,7 +929,7 @@ mod tests {
             temp.replace(&bytes);
             assert!(matches!(
                 temp.open(false),
-                Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
+                Err(Error::Store(StoreError::GuestBudgetRecoveryRequired))
             ));
         }
         let mut both = original.clone();
@@ -934,29 +938,29 @@ mod tests {
         temp.replace(&both);
         assert!(matches!(
             temp.open(false),
-            Err(Error::Invalid("GUEST_BUDGET_CORRUPT"))
+            Err(Error::Store(StoreError::GuestBudgetCorrupt))
         ));
         temp.replace(&original[..LENGTH - 1]);
         assert!(matches!(
             temp.open(false),
-            Err(Error::Invalid("GUEST_BUDGET_CORRUPT"))
+            Err(Error::Store(StoreError::GuestBudgetCorrupt))
         ));
         let mut oversized = original;
         oversized.push(0);
         temp.replace(&oversized);
         assert!(matches!(
             temp.open(false),
-            Err(Error::Invalid("GUEST_BUDGET_CORRUPT"))
+            Err(Error::Store(StoreError::GuestBudgetCorrupt))
         ));
         oversized.truncate(LENGTH);
         for (header, error) in [
-            (b"BDGT\0\x01", "GUEST_BUDGET_CORRUPT"),
-            (b"BDGT\0\x03", "GUEST_BUDGET_FORMAT_INCOMPATIBLE"),
-            (b"BAD!\0\x02", "GUEST_BUDGET_FORMAT_INCOMPATIBLE"),
+            (b"BDGT\0\x01", StoreError::GuestBudgetCorrupt),
+            (b"BDGT\0\x03", StoreError::GuestBudgetFormatIncompatible),
+            (b"BAD!\0\x02", StoreError::GuestBudgetFormatIncompatible),
         ] {
             oversized[..6].copy_from_slice(header);
             temp.replace(&oversized);
-            assert!(matches!(temp.open(false), Err(Error::Invalid(code)) if code == error));
+            assert!(matches!(temp.open(false), Err(Error::Store(code)) if code == error));
             assert_eq!(std::fs::read(temp.path()).unwrap(), oversized);
         }
     }
@@ -1155,7 +1159,7 @@ mod tests {
         for cap in [0, 1] {
             assert!(matches!(
                 ledger.charge(GRANT, cap, CHUNK, 1),
-                Err(Error::Invalid("GUEST_BUDGET_RETIRED"))
+                Err(Error::Store(StoreError::GuestBudgetRetired))
             ));
         }
         // Capacity released by that explicit retirement can admit a different Grant.
@@ -1167,7 +1171,7 @@ mod tests {
         assert!(ledger.accounts.contains_key(&(other, 0)));
         assert!(matches!(
             ledger.charge(GRANT, 0, CHUNK, 1),
-            Err(Error::Invalid("GUEST_BUDGET_RETIRED"))
+            Err(Error::Store(StoreError::GuestBudgetRetired))
         ));
     }
 
@@ -1192,7 +1196,7 @@ mod tests {
         ledger.charge(GRANT, 0, CHUNK, 1).unwrap();
         assert!(matches!(
             ledger.reclaim(&BTreeSet::from([GRANT])),
-            Err(Error::Invalid("GUEST_BUDGET_TOMBSTONES_FULL"))
+            Err(Error::Store(StoreError::GuestBudgetTombstonesFull))
         ));
         assert!(!ledger.retired.contains(&GRANT));
         assert_eq!(ledger.accounts[&(GRANT, 0)].reserved, CHUNK);
@@ -1233,7 +1237,7 @@ mod tests {
                 assert!(
                     matches!(
                         result,
-                        Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
+                        Err(Error::Store(StoreError::GuestBudgetRecoveryRequired))
                     ),
                     "{stage}: {result:?}"
                 );
@@ -1247,7 +1251,7 @@ mod tests {
                     assert!(
                         matches!(
                             result,
-                            Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED"))
+                            Err(Error::Store(StoreError::GuestBudgetRecoveryRequired))
                         ),
                         "{stage} retry {operation}: {result:?}"
                     );
@@ -1256,7 +1260,7 @@ mod tests {
                 let reopened = temp.open(false);
                 if !complete_slot {
                     match reopened {
-                        Err(Error::Invalid("GUEST_BUDGET_RECOVERY_REQUIRED")) => {}
+                        Err(Error::Store(StoreError::GuestBudgetRecoveryRequired)) => {}
                         Err(error) => panic!("{stage}: torn slot misclassified: {error}"),
                         Ok(_) => panic!("{stage}: torn slot accepted"),
                     }
@@ -1333,7 +1337,7 @@ mod tests {
         ledger.charge(GRANT, 0, 2 * CHUNK, 1).unwrap();
         assert!(matches!(
             temp.open(false),
-            Err(Error::Invalid("GUEST_BUDGET_LOCKED"))
+            Err(Error::Store(StoreError::GuestBudgetLocked))
         ));
         let mut pipe = [-1; 2];
         // SAFETY: pipe is writable storage for exactly two descriptors.
@@ -1378,7 +1382,7 @@ mod tests {
         assert_eq!(ready, 1);
         assert!(matches!(
             temp.open(false),
-            Err(Error::Invalid("GUEST_BUDGET_LOCKED"))
+            Err(Error::Store(StoreError::GuestBudgetLocked))
         ));
         drop(ledger);
         let reopened = temp
@@ -1388,7 +1392,7 @@ mod tests {
         assert_eq!(reopened.accounts[&(GRANT, 0)].credit, 0);
         assert!(matches!(
             temp.open(false),
-            Err(Error::Invalid("GUEST_BUDGET_LOCKED"))
+            Err(Error::Store(StoreError::GuestBudgetLocked))
         ));
         drop(reopened);
         drop(child);
@@ -1433,12 +1437,12 @@ mod tests {
         ledger.generation = u64::MAX;
         assert!(matches!(
             ledger.charge(key.0, key.1, 2, 1),
-            Err(Error::Invalid("GUEST_BUDGET_GENERATION_EXHAUSTED"))
+            Err(Error::Store(StoreError::GuestBudgetGenerationExhausted))
         ));
         assert!(!ledger.healthy());
         assert!(matches!(
             ledger.charge(key.0, key.1, 2, 1),
-            Err(Error::Invalid("GUEST_BUDGET_GENERATION_EXHAUSTED"))
+            Err(Error::Store(StoreError::GuestBudgetGenerationExhausted))
         ));
     }
 }

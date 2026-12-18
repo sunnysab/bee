@@ -7,7 +7,7 @@
 //! is retryable; a short write or a failed sync leaves the outcome ambiguous and requires
 //! a locked reopen. The caller owns a trusted parent directory and runs this file work on
 //! a bounded background worker.
-use bee_core::RpcFailure;
+use bee_core::{RpcFailure, StoreError};
 fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -56,14 +56,14 @@ pub struct Config {
 /// Normalize the governance context bound into a member sequence journal.
 pub fn normalize(config: &Config) -> Result<Config> {
     if config.governance_public == [0; 32] || config.epoch == 0 {
-        return Err(Error::Invalid("MANAGEMENT_BINDING_INVALID"));
+        return Err(Error::Store(StoreError::ManagementBindingInvalid));
     }
     #[cfg(windows)]
     {
         // 保留已配置的绝对 DOS 路径。存储后端逐级校验祖先和文件，不接受重解析点。
         // canonicalize 会先跟随重解析点，并返回 ProtectedDir 不接受的设备路径。
         if !config.state_file.is_absolute() || config.state_file.file_name().is_none() {
-            return Err(Error::Invalid("MANAGEMENT_BINDING_INVALID"));
+            return Err(Error::Store(StoreError::ManagementBindingInvalid));
         }
         Ok(config.clone())
     }
@@ -76,7 +76,7 @@ pub fn normalize(config: &Config) -> Result<Config> {
                 let name = config
                     .state_file
                     .file_name()
-                    .ok_or(Error::Invalid("MANAGEMENT_BINDING_INVALID"))?;
+                    .ok_or(Error::Store(StoreError::ManagementBindingInvalid))?;
                 let parent = config
                     .state_file
                     .parent()
@@ -98,7 +98,7 @@ pub fn check_config(config: &Config, stored: &Config) -> Result<()> {
         || config.realm != stored.realm
         || config.state_file != stored.state_file
     {
-        return Err(Error::Invalid("MANAGEMENT_BINDING_CONFLICT"));
+        return Err(Error::Store(StoreError::ManagementBindingConflict));
     }
     Ok(())
 }
@@ -201,7 +201,7 @@ pub struct Store {
 
 fn encode_slot(prefix: &[u8; PREFIX], generation: u64, image: &[u8]) -> Result<Vec<u8>> {
     if image.len() > MAX_IMAGE {
-        return Err(Error::Invalid("MANAGEMENT_STATE_IMAGE_TOO_LARGE"));
+        return Err(Error::Store(StoreError::ManagementImageTooLarge));
     }
     let mut bytes = vec![0; SLOT];
     bytes[..8].copy_from_slice(&generation.to_be_bytes());
@@ -220,7 +220,7 @@ fn decode_slot(
     epoch: u64,
     bytes: &[u8],
 ) -> Result<(u64, State)> {
-    let corrupt = || Error::Invalid("MANAGEMENT_STATE_CORRUPT");
+    let corrupt = || Error::Store(StoreError::ManagementCorrupt);
     if bytes.len() != SLOT
         || slot_checksum(DOMAIN, prefix, &bytes[..SLOT - HASH]) != bytes[SLOT - HASH..]
     {
@@ -270,24 +270,24 @@ impl Store {
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(path)
             .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => Error::Invalid("MANAGEMENT_STATE_REQUIRED"),
+                std::io::ErrorKind::NotFound => Error::Store(StoreError::ManagementRequired),
                 _ => Error::from(error),
             })?;
         #[cfg(windows)]
         let directory = ProtectedDir::open(
             path.parent()
-                .ok_or(Error::Invalid("UNSAFE_MANAGEMENT_STATE"))?,
+                .ok_or(Error::Store(StoreError::UnsafeManagement))?,
         )?;
         #[cfg(windows)]
         let mut file = directory
             .open_file(
                 path.file_name()
-                    .ok_or(Error::Invalid("UNSAFE_MANAGEMENT_STATE"))?,
+                    .ok_or(Error::Store(StoreError::UnsafeManagement))?,
                 false,
             )
             .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
-                    Error::Invalid("MANAGEMENT_STATE_REQUIRED")
+                    Error::Store(StoreError::ManagementRequired)
                 } else {
                     error.into()
                 }
@@ -301,15 +301,15 @@ impl Store {
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o077 != 0
         {
-            return Err(Error::Invalid("UNSAFE_MANAGEMENT_STATE"));
+            return Err(Error::Store(StoreError::UnsafeManagement));
         }
         if metadata.len() != LENGTH as u64 {
-            return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"));
+            return Err(Error::Store(StoreError::ManagementCorrupt));
         }
         let mut prefix = [0; PREFIX];
         file.read_exact(&mut prefix)?;
         if prefix[..4] != *b"GOVS" {
-            return Err(Error::Invalid("MANAGEMENT_STATE_FORMAT_INCOMPATIBLE"));
+            return Err(Error::Store(StoreError::ManagementFormatIncompatible));
         }
         let context = Context {
             network: prefix[4..10].try_into().expect("fixed prefix"),
@@ -347,17 +347,17 @@ impl Store {
                 }
             }
             (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
-                return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+                return Err(Error::Store(StoreError::ManagementRecoveryRequired));
             }
-            (Err(_), Err(_)) => return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT")),
+            (Err(_), Err(_)) => return Err(Error::Store(StoreError::ManagementCorrupt)),
         };
         if older.0.checked_add(1) != Some(newer.0) {
-            return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"));
+            return Err(Error::Store(StoreError::ManagementCorrupt));
         }
         newer
             .1
             .ensure_successor(&older.1)
-            .map_err(|_| Error::Invalid("MANAGEMENT_STATE_CORRUPT"))?;
+            .map_err(|_| Error::Store(StoreError::ManagementCorrupt))?;
         Ok((newer.1, context))
     }
 
@@ -389,7 +389,7 @@ impl Store {
             match options().create_new(true).open(path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(Error::Invalid("MANAGEMENT_STATE_EXISTS"));
+                    return Err(Error::Store(StoreError::ManagementExists));
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -397,7 +397,7 @@ impl Store {
             match options().open(path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::Invalid("MANAGEMENT_STATE_REQUIRED"));
+                    return Err(Error::Store(StoreError::ManagementRequired));
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -406,7 +406,7 @@ impl Store {
         let (mut file, directory) = windows_open(path, network, owner, root, epoch, initialize)?;
         #[cfg(unix)]
         file.try_lock()
-            .map_err(|_| Error::Invalid("MANAGEMENT_STATE_LOCKED"))?;
+            .map_err(|_| Error::Store(StoreError::ManagementLocked))?;
         #[cfg(unix)]
         let metadata = file.metadata()?;
         // SAFETY: geteuid has no arguments and only returns the effective uid.
@@ -417,7 +417,7 @@ impl Store {
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o077 != 0
         {
-            return Err(Error::Invalid("UNSAFE_MANAGEMENT_STATE"));
+            return Err(Error::Store(StoreError::UnsafeManagement));
         }
         let mut prefix = [0; PREFIX];
         prefix[..4].copy_from_slice(b"GOVS");
@@ -450,12 +450,12 @@ impl Store {
             None
         };
         if file.metadata()?.len() != LENGTH as u64 {
-            return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"));
+            return Err(Error::Store(StoreError::ManagementCorrupt));
         }
         if let Some(state) = initial_state {
             // The freshly encoded pair is known; publish it only after all syncs succeed.
             file.sync_all()
-                .map_err(|_| Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))?;
+                .map_err(|_| Error::Store(StoreError::ManagementRecoveryRequired))?;
             return Ok(Self {
                 file,
                 #[cfg(windows)]
@@ -473,10 +473,10 @@ impl Store {
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut stored)?;
         if stored[..4] != prefix[..4] {
-            return Err(Error::Invalid("MANAGEMENT_STATE_FORMAT_INCOMPATIBLE"));
+            return Err(Error::Store(StoreError::ManagementFormatIncompatible));
         }
         if stored != prefix {
-            return Err(Error::Invalid("MANAGEMENT_STATE_CONTEXT"));
+            return Err(Error::Store(StoreError::ManagementContext));
         }
         let mut buffer = vec![0; SLOT];
         let first = read_slot(&mut file, &prefix, network, root, epoch, 0, &mut buffer);
@@ -493,21 +493,21 @@ impl Store {
             // to the surviving slot could resurrect a revocation or an unspent allowance,
             // so only a complete pair is unambiguous.
             (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
-                return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+                return Err(Error::Store(StoreError::ManagementRecoveryRequired));
             }
-            (Err(_), Err(_)) => return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT")),
+            (Err(_), Err(_)) => return Err(Error::Store(StoreError::ManagementCorrupt)),
         };
         if older.0.checked_add(1) != Some(newer.0) {
-            return Err(Error::Invalid("MANAGEMENT_STATE_CORRUPT"));
+            return Err(Error::Store(StoreError::ManagementCorrupt));
         }
         newer
             .1
             .ensure_successor(&older.1)
-            .map_err(|_| Error::Invalid("MANAGEMENT_STATE_CORRUPT"))?;
+            .map_err(|_| Error::Store(StoreError::ManagementCorrupt))?;
         // A prior failed sync may have left a complete image visible in the page cache.
         // Establish its durability while still holding the exclusive lock before publishing it.
         file.sync_all()
-            .map_err(|_| Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"))?;
+            .map_err(|_| Error::Store(StoreError::ManagementRecoveryRequired))?;
         Ok(Self {
             file,
             #[cfg(windows)]
@@ -525,9 +525,9 @@ impl Store {
     pub fn ensure_healthy(&self) -> Result<()> {
         match self.health {
             Health::Healthy => Ok(()),
-            Health::RecoveryRequired => Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED")),
+            Health::RecoveryRequired => Err(Error::Store(StoreError::ManagementRecoveryRequired)),
             Health::GenerationExhausted => {
-                Err(Error::Invalid("MANAGEMENT_STATE_GENERATION_EXHAUSTED"))
+                Err(Error::Store(StoreError::ManagementGenerationExhausted))
             }
         }
     }
@@ -576,7 +576,7 @@ impl Store {
                 }
                 let _ = self.file.write_all(&bytes[..prefix]);
                 self.health = Health::RecoveryRequired;
-                return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+                return Err(Error::Store(StoreError::ManagementRecoveryRequired));
             }
             match self.file.write(&bytes[written..]) {
                 Ok(0) if written == 0 => {
@@ -584,25 +584,25 @@ impl Store {
                 }
                 Ok(0) => {
                     self.health = Health::RecoveryRequired;
-                    return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+                    return Err(Error::Store(StoreError::ManagementRecoveryRequired));
                 }
                 Ok(count) => written += count,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) if written == 0 => return Err(error.into()),
                 Err(_) => {
                     self.health = Health::RecoveryRequired;
-                    return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+                    return Err(Error::Store(StoreError::ManagementRecoveryRequired));
                 }
             }
         }
         #[cfg(test)]
         if fault == Some(Fault::Sync) {
             self.health = Health::RecoveryRequired;
-            return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+            return Err(Error::Store(StoreError::ManagementRecoveryRequired));
         }
         if self.file.sync_all().is_err() {
             self.health = Health::RecoveryRequired;
-            return Err(Error::Invalid("MANAGEMENT_STATE_RECOVERY_REQUIRED"));
+            return Err(Error::Store(StoreError::ManagementRecoveryRequired));
         }
         Ok(())
     }
@@ -617,7 +617,7 @@ impl Store {
             Some(generation) => generation,
             None => {
                 self.health = Health::GenerationExhausted;
-                return Err(Error::Invalid("MANAGEMENT_STATE_GENERATION_EXHAUSTED"));
+                return Err(Error::Store(StoreError::ManagementGenerationExhausted));
             }
         };
         let image = candidate.encode_store()?;
@@ -647,10 +647,10 @@ fn windows_open(
 
     let parent = path
         .parent()
-        .ok_or(Error::Invalid("UNSAFE_MANAGEMENT_STATE"))?;
+        .ok_or(Error::Store(StoreError::UnsafeManagement))?;
     let name = path
         .file_name()
-        .ok_or(Error::Invalid("UNSAFE_MANAGEMENT_STATE"))?;
+        .ok_or(Error::Store(StoreError::UnsafeManagement))?;
     let directory = ProtectedDir::open(parent)?;
     if initialize {
         let state = State::new(network, root, epoch)?;
@@ -666,14 +666,14 @@ fn windows_open(
         let mut file = directory.create_staging_file(OsStr::new(&staging))?;
         let result = (|| {
             file.try_lock()
-                .map_err(|_| Error::Invalid("MANAGEMENT_STATE_LOCKED"))?;
+                .map_err(|_| Error::Store(StoreError::ManagementLocked))?;
             file.write_all(&prefix)?;
             file.write_all(&encode_slot(&prefix, 1, &image)?)?;
             file.write_all(&encode_slot(&prefix, 0, &image)?)?;
             file.sync_all()?;
             directory.publish_file(&file, name).map_err(|error| {
                 if error.kind() == io::ErrorKind::AlreadyExists {
-                    Error::Invalid("MANAGEMENT_STATE_EXISTS")
+                    Error::Store(StoreError::ManagementExists)
                 } else {
                     error.into()
                 }
@@ -687,17 +687,17 @@ fn windows_open(
     } else {
         let file = directory.open_file(name, true).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
-                Error::Invalid("MANAGEMENT_STATE_REQUIRED")
+                Error::Store(StoreError::ManagementRequired)
             } else if error.raw_os_error()
                 == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
             {
-                Error::Invalid("MANAGEMENT_STATE_LOCKED")
+                Error::Store(StoreError::ManagementLocked)
             } else {
                 error.into()
             }
         })?;
         file.try_lock()
-            .map_err(|_| Error::Invalid("MANAGEMENT_STATE_LOCKED"))?;
+            .map_err(|_| Error::Store(StoreError::ManagementLocked))?;
         Ok((file, directory))
     }
 }

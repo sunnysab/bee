@@ -6,7 +6,7 @@
 //! the signed state and must never authorize from an image this store could not return
 //! intact. The caller owns a trusted parent directory and runs this file work on a
 //! bounded background worker.
-use bee_core::{Error, Result};
+use bee_core::{Error, Result, StoreError};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -70,7 +70,7 @@ fn check_image(image: &[u8]) -> Result<()> {
         return Err(Error::Invalid("IPAM_IMAGE_EMPTY"));
     }
     if image.len() > MAX_IMAGE {
-        return Err(Error::Invalid("IPAM_IMAGE_TOO_LARGE"));
+        return Err(Error::Store(StoreError::IpamImageTooLarge));
     }
     Ok(())
 }
@@ -99,7 +99,7 @@ fn encode_slot(prefix: &[u8; PREFIX], generation: u64, image: &[u8]) -> Result<V
 
 /// Structural checks only; any failure is a rejected slot, never an older fallback.
 fn decode_slot(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, Vec<u8>)> {
-    let corrupt = || Error::Invalid("IPAM_CORRUPT");
+    let corrupt = || Error::Store(StoreError::IpamCorrupt);
     if bytes.len() != SLOT {
         return Err(corrupt());
     }
@@ -166,7 +166,7 @@ impl Store {
             match options().create_new(true).open(path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(Error::Invalid("IPAM_EXISTS"));
+                    return Err(Error::Store(StoreError::IpamExists));
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -174,7 +174,7 @@ impl Store {
             match options().open(path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::Invalid("IPAM_STATE_REQUIRED"));
+                    return Err(Error::Store(StoreError::IpamStateRequired));
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -182,7 +182,8 @@ impl Store {
         #[cfg(windows)]
         let (mut file, directory) = windows_open(path, initialize, &prefix, initial_image)?;
         #[cfg(unix)]
-        file.try_lock().map_err(|_| Error::Invalid("IPAM_LOCKED"))?;
+        file.try_lock()
+            .map_err(|_| Error::Store(StoreError::IpamLocked))?;
         #[cfg(unix)]
         let metadata = file.metadata()?;
         // SAFETY: geteuid has no arguments and only returns the effective uid.
@@ -193,7 +194,7 @@ impl Store {
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o077 != 0
         {
-            return Err(Error::Invalid("UNSAFE_IPAM"));
+            return Err(Error::Store(StoreError::UnsafeIpam));
         }
         #[cfg(unix)]
         if initialize {
@@ -211,7 +212,7 @@ impl Store {
             .sync_all()?;
         }
         if file.metadata()?.len() != LENGTH as u64 {
-            return Err(Error::Invalid("IPAM_CORRUPT"));
+            return Err(Error::Store(StoreError::IpamCorrupt));
         }
         if initialize {
             // Both seed images are known and the file contents have been flushed.
@@ -230,10 +231,10 @@ impl Store {
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut stored)?;
         if stored[..4] != prefix[..4] {
-            return Err(Error::Invalid("IPAM_FORMAT_INCOMPATIBLE"));
+            return Err(Error::Store(StoreError::IpamFormatIncompatible));
         }
         if stored != prefix {
-            return Err(Error::Invalid("IPAM_CONTEXT"));
+            return Err(Error::Store(StoreError::IpamContext));
         }
         let mut buffer = vec![0; SLOT];
         let first = read_slot(&mut file, &prefix, 0, &mut buffer)?;
@@ -245,13 +246,13 @@ impl Store {
         };
         // Both slots stay verified and exactly one generation apart, always.
         if older.0.checked_add(1) != Some(newer.0) {
-            return Err(Error::Invalid("IPAM_CORRUPT"));
+            return Err(Error::Store(StoreError::IpamCorrupt));
         }
         let generation = newer.0;
         // A failed sync may leave a complete slot visible in the page cache. Make
         // the verified pair durable under the lock before exposing either image.
         file.sync_all()
-            .map_err(|_| Error::Invalid("IPAM_RECOVERY_REQUIRED"))?;
+            .map_err(|_| Error::Store(StoreError::IpamRecoveryRequired))?;
         Ok(Self {
             file,
             #[cfg(windows)]
@@ -267,7 +268,7 @@ impl Store {
     /// longer known to match the file.
     pub fn ensure_healthy(&self) -> Result<()> {
         if self.poisoned {
-            return Err(Error::Invalid("IPAM_POISONED"));
+            return Err(Error::Store(StoreError::IpamPoisoned));
         }
         Ok(())
     }
@@ -300,7 +301,7 @@ impl Store {
             Some(generation) => generation,
             None => {
                 self.poisoned = true;
-                return Err(Error::Invalid("IPAM_GENERATION_EXHAUSTED"));
+                return Err(Error::Store(StoreError::IpamGenerationExhausted));
             }
         };
         // Encoding rejects an empty or oversized image before any byte reaches disk.
@@ -330,15 +331,18 @@ fn windows_open(
 ) -> Result<(File, ProtectedDir)> {
     use std::{ffi::OsStr, io};
 
-    let parent = path.parent().ok_or(Error::Invalid("UNSAFE_IPAM"))?;
-    let name = path.file_name().ok_or(Error::Invalid("UNSAFE_IPAM"))?;
+    let parent = path.parent().ok_or(Error::Store(StoreError::UnsafeIpam))?;
+    let name = path
+        .file_name()
+        .ok_or(Error::Store(StoreError::UnsafeIpam))?;
     let directory = ProtectedDir::open(parent)?;
     if initialize {
         let nonce: [u8; 16] = bee_core::random()?;
         let staging = format!("bee-ipam-{:032x}.staging", u128::from_be_bytes(nonce));
         let mut file = directory.create_staging_file(OsStr::new(&staging))?;
         let result = (|| {
-            file.try_lock().map_err(|_| Error::Invalid("IPAM_LOCKED"))?;
+            file.try_lock()
+                .map_err(|_| Error::Store(StoreError::IpamLocked))?;
             file.write_all(prefix)?;
             file.write_all(&encode_slot(prefix, 1, initial_image)?)?;
             file.write_all(&encode_slot(prefix, 2, initial_image)?)?;
@@ -346,7 +350,7 @@ fn windows_open(
             match directory.publish_file(&file, name) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    Err(Error::Invalid("IPAM_EXISTS"))
+                    Err(Error::Store(StoreError::IpamExists))
                 }
                 Err(error) => Err(error.into()),
             }
@@ -359,16 +363,17 @@ fn windows_open(
     } else {
         let file = directory.open_file(name, true).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
-                Error::Invalid("IPAM_STATE_REQUIRED")
+                Error::Store(StoreError::IpamStateRequired)
             } else if error.raw_os_error()
                 == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
             {
-                Error::Invalid("IPAM_LOCKED")
+                Error::Store(StoreError::IpamLocked)
             } else {
                 error.into()
             }
         })?;
-        file.try_lock().map_err(|_| Error::Invalid("IPAM_LOCKED"))?;
+        file.try_lock()
+            .map_err(|_| Error::Store(StoreError::IpamLocked))?;
         Ok((file, directory))
     }
 }
@@ -492,7 +497,7 @@ mod windows_tests {
         drop(file);
         assert!(matches!(
             Store::open(&path, CONTEXT, false, &[]),
-            Err(Error::Invalid("IPAM_CORRUPT"))
+            Err(Error::Store(StoreError::IpamCorrupt))
         ));
         drop(protected);
         fs::remove_dir_all(dir).unwrap();
@@ -513,7 +518,7 @@ mod windows_tests {
             .unwrap();
         assert!(matches!(
             Store::open(&path, CONTEXT, false, &[]),
-            Err(Error::Invalid("IPAM_STATE_REQUIRED"))
+            Err(Error::Store(StoreError::IpamStateRequired))
         ));
         let mut store = Store::open(&path, CONTEXT, true, b"initial").unwrap();
         assert_eq!(store.generation(), 2);
@@ -521,13 +526,13 @@ mod windows_tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         assert!(matches!(
             Store::open(&path, CONTEXT, false, &[]),
-            Err(Error::Invalid("IPAM_LOCKED"))
+            Err(Error::Store(StoreError::IpamLocked))
         ));
         store.commit(b"next").unwrap();
         drop(store);
         assert!(matches!(
             Store::open(&path, CONTEXT, true, b"other"),
-            Err(Error::Invalid("IPAM_EXISTS"))
+            Err(Error::Store(StoreError::IpamExists))
         ));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         let store = Store::open(&path, CONTEXT, false, &[]).unwrap();
@@ -544,7 +549,7 @@ mod windows_tests {
         drop(file);
         assert!(matches!(
             Store::open(&path, CONTEXT, false, &[]),
-            Err(Error::Invalid("IPAM_CORRUPT"))
+            Err(Error::Store(StoreError::IpamCorrupt))
         ));
         drop(protected);
         fs::remove_dir_all(dir).unwrap();

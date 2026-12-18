@@ -1,27 +1,6 @@
 //! 宿主设备、路由和外部命令的运行时失败。保留诊断码，单独声明管理端分类。
-use crate::RpcFailure;
-
-macro_rules! host_errors {
-    ($($name:ident => ($code:literal, $category:ident),)*) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-        #[error("{}", self.code())]
-        pub enum HostError {
-            $($name,)*
-        }
-
-        impl HostError {
-            pub const fn code(self) -> &'static str {
-                match self { $(Self::$name => $code,)* }
-            }
-
-            pub const fn category(self) -> RpcFailure {
-                match self { $(Self::$name => RpcFailure::$category,)* }
-            }
-        }
-    };
-}
-
-host_errors! {
+crate::domain_error::domain_errors! {
+    HostError,
     CheckDeadline => ("HOST_CHECK_DEADLINE", WaitTimeout),
     NatDeadline => ("HOST_NAT_DEADLINE", WaitTimeout),
     IpDeadline => ("HOST_IP_DEADLINE", WaitTimeout),
