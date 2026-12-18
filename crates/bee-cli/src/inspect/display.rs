@@ -48,6 +48,14 @@ fn write_mtu_probe(out: &mut impl Write, mtu: &Value) -> Result<()> {
     Ok(())
 }
 
+fn short_node(node: &str) -> String {
+    if node.len() == 64 && node.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        format!("{}…{}", &node[..8], &node[56..])
+    } else {
+        node.escape_debug().to_string()
+    }
+}
+
 fn yes_no(value: bool) -> &'static str {
     if value { "是" } else { "否" }
 }
@@ -176,7 +184,7 @@ fn show_summary(view: &StatusView, out: &mut impl Write) -> Result<()> {
     writeln!(out, "  成员数  {}", view.members)?;
     writeln!(
         out,
-        "  已报告路径  {} 条（直连 {direct}，中继 {}）",
+        "  已报告路径  {} 条（直连 {direct}，经其他成员 {}）",
         view.paths.len(),
         view.paths.len() - direct,
     )?;
@@ -205,6 +213,13 @@ pub(super) fn show(
     writeln!(out, "Bee 成员状态")?;
     writeln!(out, "  控制入口  {}", socket.display())?;
     show_summary(view, out)?;
+    match view.governance_dns {
+        Some(dns) => match dns["domain"].as_str() {
+            Some(domain) => writeln!(out, "  治理 DNS 域  {}", domain.escape_debug())?,
+            None => writeln!(out, "  治理 DNS 域  未声明")?,
+        },
+        None => writeln!(out, "  治理 DNS 名与域  不可用")?,
+    }
     show_dataplane(&view.platform, out)?;
     writeln!(
         out,
@@ -400,17 +415,18 @@ fn show_peer(
     out: &mut impl Write,
 ) -> Result<()> {
     writeln!(out)?;
-    let node = peer.node;
-    let short = |len| {
-        node.get(..len)
-            .filter(|prefix| prefix.is_ascii())
-            .map(|prefix| format!("{prefix}…"))
-            .unwrap_or_else(|| node.to_owned())
-    };
-    if let Some(name) = peer.name {
-        writeln!(out, "对端  {} ({})", name.escape_debug(), short(8))?;
+    let node = short_node(peer.node);
+    if let Some(name) = view.governance_names.get(peer.node) {
+        writeln!(out, "对端  {} ({node})", name.escape_debug())?;
+        writeln!(out, "  名称来源  治理 DNS")?;
+        if let Some(local) = peer.name.filter(|name| !name.is_empty()) {
+            writeln!(out, "  本地配置名  {}", local.escape_debug())?;
+        }
+    } else if let Some(name) = peer.name.filter(|name| !name.is_empty()) {
+        writeln!(out, "对端  {} ({node})", name.escape_debug())?;
+        writeln!(out, "  名称来源  本地成员配置")?;
     } else {
-        writeln!(out, "对端  {}", short(16))?;
+        writeln!(out, "对端  {node}")?;
     }
     // 邻居事实只对真邻居存在；不是邻居就不写这些行，免得被读成"没有 hop epoch"。
     if let Some(neighbor) = view.neighbors.get(peer.node) {
@@ -418,7 +434,7 @@ fn show_peer(
             writeln!(out, "  配置地址  {}", neighbor.configured.join(", "))?;
         }
         if !neighbor.live.is_empty() {
-            writeln!(out, "  当前端点  {}", neighbor.live.join(", "))?;
+            writeln!(out, "  已验证邻居端点  {}", neighbor.live.join(", "))?;
         }
         writeln!(out, "  已安装逐跳密钥  {}", yes_no(neighbor.hop_epoch))?;
         writeln!(out, "  已验证地址对  {}", neighbor.validated_tuples)?;
@@ -458,20 +474,40 @@ fn show_peer(
         .peekable();
     if paths.peek().is_none() {
         if peer.active_paths.is_some_and(|n| n > 0) {
-            writeln!(out, "  路由  未报告明细")?;
+            writeln!(out, "  已安装路径  未报告明细")?;
         } else {
-            writeln!(out, "  路由  无")?;
+            writeln!(out, "  已安装路径  无已报告明细")?;
         }
     }
     for path in paths {
         if path.direct() {
-            writeln!(out, "  路由  直连")?;
+            writeln!(out, "  已安装路由  直连")?;
+        } else if let Some(name) = view.governance_names.get(path.next_hop) {
+            writeln!(
+                out,
+                "  已安装路由  经 {} ({}) 转发（治理 DNS 名）",
+                name.escape_debug(),
+                short_node(path.next_hop)
+            )?;
+        } else if let Some(name) = view
+            .names
+            .get(path.next_hop)
+            .copied()
+            .flatten()
+            .filter(|name| !name.is_empty())
+        {
+            writeln!(
+                out,
+                "  已安装路由  经 {} ({}) 转发（本地成员配置名）",
+                name.escape_debug(),
+                short_node(path.next_hop)
+            )?;
         } else {
-            writeln!(out, "  路由  经中继 {}", path.next_hop)?;
+            writeln!(out, "  已安装路由  经 {} 转发", short_node(path.next_hop))?;
         }
         write!(
             out,
-            "  路径  {} 类型={} 本地={}",
+            "  已安装路径  {} 承载={} 本地={}",
             path.path, path.kind, path.local,
         )?;
         if let Some(dev) = path.dev {
@@ -479,11 +515,42 @@ fn show_peer(
         }
         writeln!(
             out,
-            " 远端={} {}",
+            " 下一跳端点={} {}",
             path.remote,
             expiry(path.expires_at_ms, monotonic),
         )?;
+        let transport = match path.kind.as_str() {
+            "udp4" | "udp6" => Some("udp"),
+            "tcp4" | "tcp6" => Some("tcp"),
+            _ => None,
+        };
+        let probes = view
+            .neighbors
+            .get(path.next_hop)
+            .into_iter()
+            .flat_map(|neighbor| neighbor.probes);
+        let mut matched = false;
+        for probe in probes {
+            if path.socket.is_some()
+                && probe["socket"].as_u64() == path.socket
+                && probe["address"].as_str() == Some(path.remote)
+                && transport.is_some()
+                && probe["transport"].as_str() == transport
+            {
+                matched = true;
+                writeln!(
+                    out,
+                    "  首跳邻居探测  往返时间(μs)={}（邻居探测，非端到端）",
+                    sample(probe["metrics"]["rtt_us"].as_u64())
+                )?;
+            }
+        }
+        if !matched {
+            writeln!(out, "  首跳邻居探测  无匹配样本")?;
+        }
         let Some(metrics) = view.metrics.get(path.path) else {
+            writeln!(out, "  应用探测  往返时间(μs)=未知 丢包率(ppm)=未知")?;
+            writeln!(out, "  观测流量  无路径计数记录")?;
             continue;
         };
         let tx_frames: u64 = metrics
@@ -510,13 +577,15 @@ fn show_peer(
         if !metrics.silent() {
             writeln!(
                 out,
-                "  观测流量  {}",
+                "  观测流量（累计）  {}",
                 if metrics.via_relay {
                     "中继"
                 } else {
                     "直连"
                 }
             )?;
+        } else {
+            writeln!(out, "  观测流量（累计）  暂无")?;
         }
     }
     Ok(())

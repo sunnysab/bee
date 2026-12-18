@@ -454,7 +454,9 @@ fn command(
         let paths = node.mesh_path_views(now);
         let mut status = json!(node.status(wall));
         status["alias"] = json!(node.alias);
-        status["peers"] = json!(crate::status::peer_status(node));
+        let peers = crate::status::peer_status(node);
+        status["governance_dns"] = json!(crate::status::governance_dns(node, &peers, wall, now));
+        status["peers"] = json!(peers);
         status["bridge"] = json!({});
         status["mesh"] = crate::status::mesh_status(node);
         status["capability"] = crate::status::capability_status(node);

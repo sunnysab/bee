@@ -25,6 +25,13 @@ fn path_id(byte: u8) -> String {
     format!("{byte:02x}").repeat(16)
 }
 
+fn short_node(byte: u8) -> String {
+    format!(
+        "{0:02x}{0:02x}{0:02x}{0:02x}…{0:02x}{0:02x}{0:02x}{0:02x}",
+        byte
+    )
+}
+
 /// 四个传输槽按 udp4/udp6/tcp4/tcp6 排列。
 fn transports(sent: u64) -> Value {
     json!([
@@ -408,6 +415,12 @@ fn show_summarizes_observations_without_inventing_routes() {
     current["diagnostics"]["reachable"][0]["active_paths"] = json!(2);
     current["diagnostics"]["reachable"][1]["active_paths"] = json!(0);
     current["scheduler"]["paths_total"] = json!(3);
+    current["peers"] = json!([{ "node": node(0xc3), "name": "relay\nname" }]);
+    current["path_metrics"].as_array_mut().unwrap().remove(1);
+    current["diagnostics"]["neighbors"][0]["probes"] = json!([
+        {"address":"127.0.0.1:40001","socket":0,"transport":"udp","metrics":{"rtt_us":2200}},
+        {"address":"127.0.0.1:40001","socket":1,"transport":"udp","metrics":{"rtt_us":9999}}
+    ]);
     current["diagnostics"]["reachable"]
         .as_array_mut()
         .unwrap()
@@ -429,14 +442,34 @@ fn show_summarizes_observations_without_inventing_routes() {
     let text = String::from_utf8(result.stdout).unwrap();
     let mut peers = text.split("\n对端  ").skip(1);
     let both = peers.next().unwrap();
-    assert!(both.contains("  路由  直连\n"), "{text}");
+    assert!(both.contains("  已安装路由  直连\n"), "{text}");
     assert!(
-        both.contains(&format!("  路由  经中继 {}\n", node(0xc3))),
+        both.contains(&format!(
+            "  已安装路由  经 relay\\nname ({}) 转发（本地成员配置名）\n",
+            short_node(0xc3)
+        )),
         "{text}"
     );
-    assert!(peers.next().unwrap().contains("  路由  无\n"), "{text}");
     assert!(
-        peers.next().unwrap().contains("  路由  未报告明细\n"),
+        both.contains("首跳邻居探测  往返时间(μs)=2200（邻居探测，非端到端）"),
+        "{text}"
+    );
+    assert!(both.contains("首跳邻居探测  无匹配样本"), "{text}");
+    assert!(!both.contains("首跳邻居探测  往返时间(μs)=9999"), "{text}");
+    assert!(both.contains("  观测流量  无路径计数记录\n"), "{text}");
+    assert!(
+        both.contains("  应用探测  往返时间(μs)=未知 丢包率(ppm)=未知\n"),
+        "{text}"
+    );
+    assert!(
+        peers
+            .next()
+            .unwrap()
+            .contains("  已安装路径  无已报告明细\n"),
+        "{text}"
+    );
+    assert!(
+        peers.next().unwrap().contains("  已安装路径  未报告明细\n"),
         "{text}"
     );
     assert!(text.contains(
@@ -502,8 +535,16 @@ fn show_prints_one_block_per_peer_without_secrets() {
     current["kernel_dataplane"] = json!({"mode":"endpoint","active":false,"active_endpoints":0});
     current["path_metrics"][1]["metrics"]["rx_verified_frames"] = json!(0);
     current["path_metrics"][1]["metrics"]["rx_verified_bytes"] = json!(0);
-    current["peers"] =
-        json!([{ "node": node(0xa1), "name": "work" }, { "node": node(0xb2), "name": null }]);
+    current["peers"] = json!([
+        { "node": node(0xa1), "name": "work" },
+        { "node": node(0xb2), "name": null },
+        { "node": node(0xc3), "name": null }
+    ]);
+    current["governance_dns"] = json!({"domain":"example.bee", "members":[
+        {"node":node(0xa1),"name":"governed"},
+        {"node":node(0xb2),"name":"remote"},
+        {"node":node(0xc3),"name":"relay"}
+    ]});
     let server = control.serve(vec![
         line(&current),
         line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
@@ -523,25 +564,38 @@ fn show_prints_one_block_per_peer_without_secrets() {
     );
     // 每个对端一个块：假服务只给了两个 reachable 成员。
     assert_eq!(text.matches("\n对端  ").count(), 2, "{text}");
-    let direct_block = "对端  work (a1a1a1a1…)\n";
-    let relay_block = "对端  b2b2b2b2b2b2b2b2…\n";
-    assert!(text.contains(direct_block), "{text}");
-    assert!(text.contains(relay_block), "{text}");
-    assert!(text.contains("  路由  直连\n"), "{text}");
+    let direct_block = format!(
+        "对端  governed ({})\n  名称来源  治理 DNS\n  本地配置名  work\n",
+        short_node(0xa1)
+    );
+    let relay_block = format!(
+        "对端  remote ({})\n  名称来源  治理 DNS\n",
+        short_node(0xb2)
+    );
+    assert!(text.contains(&direct_block), "{text}");
+    assert!(text.contains(&relay_block), "{text}");
+    assert!(text.contains("  已安装路由  直连\n"), "{text}");
     assert!(text.contains("  传输策略  direct（无主机白名单"), "{text}");
+    assert!(text.contains("  治理 DNS 域  example.bee\n"), "{text}");
     assert!(
-        text.contains(&format!("  路由  经中继 {}\n", node(0xc3))),
+        text.contains(&format!(
+            "  已安装路由  经 relay ({}) 转发（治理 DNS 名）\n",
+            short_node(0xc3)
+        )),
         "{text}"
     );
     assert!(text.contains("  配置地址  127.0.0.1:40001\n"), "{text}");
-    assert!(text.contains("  当前端点  127.0.0.1:40001\n"), "{text}");
+    assert!(
+        text.contains("  已验证邻居端点  127.0.0.1:40001\n"),
+        "{text}"
+    );
     assert!(text.contains("  已安装逐跳密钥  是\n"), "{text}");
     assert!(
-        text.contains("本地=127.0.0.1:40000 网卡=eth0 远端=127.0.0.1:40001"),
+        text.contains("本地=127.0.0.1:40000 网卡=eth0 下一跳端点=127.0.0.1:40001"),
         "{text}"
     );
     assert!(
-        text.contains("本地=127.0.0.1:40000 远端=127.0.0.1:40002"),
+        text.contains("本地=127.0.0.1:40000 下一跳端点=127.0.0.1:40002"),
         "{text}"
     );
     assert!(text.contains(" 12 秒后过期"), "{text}");
@@ -553,8 +607,8 @@ fn show_prints_one_block_per_peer_without_secrets() {
         text.contains("  本路径 DATA  发送帧=1 发送字节=100 接收帧=0 接收字节=0"),
         "{text}"
     );
-    assert!(text.contains("  观测流量  直连\n"), "{text}");
-    assert!(text.contains("  观测流量  中继\n"), "{text}");
+    assert!(text.contains("  观测流量（累计）  直连\n"), "{text}");
+    assert!(text.contains("  观测流量（累计）  中继\n"), "{text}");
     // 没有探针样本时写未知，绝不给假值。
     assert!(
         text.contains("  应用探测  往返时间(μs)=未知 丢包率(ppm)=未知"),
@@ -565,6 +619,14 @@ fn show_prints_one_block_per_peer_without_secrets() {
     assert!(!text.contains("identity_file"), "{text}");
     assert!(!text.contains("session_key"), "{text}");
     assert_eq!(server.join().unwrap().len(), 2);
+    let server = control.serve(vec![line(&current)]);
+    let output = bee_command()
+        .args(["member", "show", "--json", "--socket"])
+        .arg(control.socket())
+        .output()
+        .unwrap();
+    assert_eq!(single_json(&output), current);
+    assert_eq!(server.join().unwrap().len(), 1);
     for dev in [Value::Null, json!("")] {
         let mut current = status(5_000, "direct");
         current["scheduler"]["paths"][0]["dev"] = dev;

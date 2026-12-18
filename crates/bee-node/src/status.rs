@@ -840,6 +840,30 @@ pub(crate) fn connectivity_summary(
     }
 }
 
+/// 仅公开受信成员在当前已授权治理视图中的名称，不回退到旧视图。
+pub(crate) fn governance_dns(
+    node: &Node,
+    peers: &[PeerStatus],
+    wall: u64,
+    now: u64,
+) -> Option<Value> {
+    let state = node.authorized_config().ok()?;
+    let view = node.access_gate.management_view.as_ref()?;
+    let wall = wall.max(view.wall_at(Some(now)));
+    state.member(&node.id(), wall)?;
+    let members = peers
+        .iter()
+        .filter(|peer| state.member(&peer.node, wall).is_some())
+        .filter_map(|peer| {
+            state
+                .node_names()
+                .get(&peer.node)
+                .map(|name| json!({"node": hex(&peer.node), "name": name}))
+        })
+        .collect::<Vec<_>>();
+    Some(json!({"domain": state.dns_domain(), "members": members}))
+}
+
 pub(crate) fn peer_status(node: &Node) -> Vec<PeerStatus> {
     let own = node.id();
     node.trust

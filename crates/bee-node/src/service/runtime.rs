@@ -1287,8 +1287,11 @@ async fn serve_config(
                     "status"=>{
                         keys(&v,&["op"])?;
                         let paths = node.mesh_path_views(now);
+                        let peers = peer_status(&node);
+                        let governance_dns = crate::status::governance_dns(&node, &peers, wall, now);
                         Ok(json!({
                             "event":"status",
+                            "governance_dns":governance_dns,
                             "alias":node.alias,
                             // Same value the `ready` line reports, so `show`/`stats` can state how
                             // this node is bound instead of guessing from a local configuration.
@@ -1297,7 +1300,7 @@ async fn serve_config(
                             "kernel_endpoint":node.kernel_status(bee_platform::dco::Mode::Endpoint,now),
                             "kernel_dataplane":node.kernel_statistics(),
                             "members":node.trust.members.len(),
-                            "peers":peer_status(&node),
+                            "peers":peers,
                             "bridge":bridge.stats,
                             "mesh":mesh_status(&node),
                             "capability":capability_status(&node),
@@ -1820,6 +1823,7 @@ mod tests {
                 .iter()
                 .any(|n| n["live_validated_tuples"].as_u64().unwrap() > 0)
         );
+
     }
     #[test]
     fn exposure_rejects_lab_public_and_mismatched_native_context_before_io() {

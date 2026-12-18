@@ -143,6 +143,7 @@ struct InstalledPath<'a> {
     peer: &'a str,
     next_hop: &'a str,
     kind: String,
+    socket: Option<u64>,
     local: &'a str,
     dev: Option<&'a str>,
     remote: &'a str,
@@ -157,6 +158,7 @@ impl<'a> InstalledPath<'a> {
             next_hop: text(value, "next_hop", code)?,
             // status 用 Debug 名字给出传输种类，输出统一成小写。
             kind: text(value, "kind", code)?.to_ascii_lowercase(),
+            socket: value.get("socket").and_then(Value::as_u64),
             local: text(value, "local", code)?,
             dev: value
                 .get("dev")
@@ -324,6 +326,9 @@ struct StatusView<'a> {
     paths: Vec<InstalledPath<'a>>,
     metrics: BTreeMap<&'a str, Metrics>,
     neighbors: BTreeMap<&'a str, Neighbor<'a>>,
+    names: BTreeMap<&'a str, Option<&'a str>>,
+    governance_dns: Option<&'a Value>,
+    governance_names: BTreeMap<&'a str, &'a str>,
     peers: Vec<PeerView<'a>>,
 }
 
@@ -382,6 +387,17 @@ impl<'a> StatusView<'a> {
                 }
             }
         }
+        let governance_dns = status
+            .get("governance_dns")
+            .filter(|value| value.is_object());
+        let governance_names = governance_dns
+            .and_then(|dns| dns.get("members"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some((entry["node"].as_str()?, entry["name"].as_str()?)))
+            .filter(|(_, name)| !name.is_empty())
+            .collect();
         let mut peers = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         // 先保留可达成员的报告顺序，再补上只出现在路径明细中的对端。
@@ -424,6 +440,9 @@ impl<'a> StatusView<'a> {
             paths,
             metrics,
             neighbors,
+            names,
+            governance_dns,
+            governance_names,
             peers,
         })
     }
