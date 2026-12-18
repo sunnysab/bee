@@ -1,3 +1,10 @@
+bee (0.2.0) unstable; urgency=medium
+
+  * 支持同网有状态防火墙、节点默认访问策略和多实例管理。
+  * 修复直连 UDP 路径复核期间的帧预算提升问题。
+
+ -- Bee Mesh contributors <bee@localhost>  Fri, 18 Dec 2026 18:24:00 +0800
+
 bee (0.1.0) unstable; urgency=medium
 
   * Package the upstream x86_64 release binary and systemd units.

@@ -155,7 +155,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bee-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "bee-dataplane",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "bee-dataplane"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "bee-fuzz"
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "bee-interface"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "netlink-packet-route 0.34.0",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "bee-local-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bee-core",
  "bee-wire",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "bee-node"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "bee-core",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "bee-path"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bee-core",
  "thiserror 2.0.21",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "bee-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "bee-core",
@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "bee-provision"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bee-core",
  "bee-local-config",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "bee-wire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bee-dataplane",
  "thiserror 2.0.21",
