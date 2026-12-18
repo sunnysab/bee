@@ -131,6 +131,20 @@ enum DhtModeName {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawNodeName {
+    node: Hex<32>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawServiceName {
+    service: Hex<16>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawNetwork {
     network: Hex<6>,
     epoch: Unsigned,
@@ -138,6 +152,11 @@ struct RawNetwork {
     name: Option<String>,
     description: Option<String>,
     node_default: Option<NodeDefaultName>,
+    dns_domain: Option<String>,
+    #[serde(default)]
+    node_names: Vec<RawNodeName>,
+    #[serde(default)]
+    service_names: Vec<RawServiceName>,
     #[serde(default)]
     members: Vec<RawMember>,
     #[serde(default)]
@@ -299,6 +318,15 @@ pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
         name: raw.name,
         description: raw.description,
         node_default: raw.node_default.map(Effect::from),
+        dns_domain: raw.dns_domain,
+        node_names: index(raw.node_names, |r| r.node.0)?
+            .into_iter()
+            .map(|(id, r)| (id, r.name))
+            .collect(),
+        service_names: index(raw.service_names, |r| r.service.0)?
+            .into_iter()
+            .map(|(id, r)| (id, r.name))
+            .collect(),
         members: index(
             raw.members.into_iter().map(|m| AddMember {
                 group: None,
@@ -456,9 +484,31 @@ pub fn export_declarations(
         )
         .map_err(|_| BAD)?;
     }
+    if let Some(domain) = &c.dns_domain {
+        doc["dns_domain"] = value(domain.as_str());
+    }
     comment_field(doc.as_table_mut(), "network",
         "Bee 网络治理声明。只有根确认的签名治理提交才会同步；此文件不会自动分发。\n监听地址、身份和票据路径、引导节点、STUN 服务器及控制套接字只写在本机 node.toml。",
     ).map_err(|_| BAD)?;
+    section(
+        &mut doc,
+        "node_names",
+        "节点名称绑定到成员身份，地址取自当前治理视图。",
+        c.node_names
+            .iter()
+            .map(|(node, name)| row([("node", value(hex(node))), ("name", value(name.as_str()))])),
+    )?;
+    section(
+        &mut doc,
+        "service_names",
+        "服务名称绑定到服务 ID，不指定后端地址。",
+        c.service_names.iter().map(|(service, name)| {
+            row([
+                ("service", value(hex(service))),
+                ("name", value(name.as_str())),
+            ])
+        }),
+    )?;
     section(
         &mut doc,
         "members",

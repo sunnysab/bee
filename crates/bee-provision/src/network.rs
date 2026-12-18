@@ -128,6 +128,7 @@ pub fn create_network(
     name: &str,
     cidrs: &[&str],
     node_default: Effect,
+    dns_domain: Option<&str>,
     output: &Path,
 ) -> std::result::Result<NetworkCreated, CreateError> {
     if name.is_empty()
@@ -218,6 +219,9 @@ pub fn create_network(
         name: Some(name.to_owned()),
         description: None,
         node_default: Some(node_default),
+        dns_domain: dns_domain.map(str::to_owned),
+        node_names: BTreeMap::new(),
+        service_names: BTreeMap::new(),
         members: BTreeMap::new(),
         acl: BTreeMap::new(),
         packet_acl: Vec::new(),

@@ -21,6 +21,7 @@ fn member_package_exposes_address_and_refresh_revision() {
         "test",
         &["10.94.0.0/24"],
         bee_core::management::Effect::Allow,
+        None,
         &network,
     )
     .unwrap();
@@ -28,6 +29,7 @@ fn member_package_exposes_address_and_refresh_revision() {
     let output = root.join("package");
     let issued = add_member(&MemberAdd {
         network: &network,
+        name: None,
         public: identity.public(),
         address: Some("10.94.0.1".parse().unwrap()),
         relay: false,

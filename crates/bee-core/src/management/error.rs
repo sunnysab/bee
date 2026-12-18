@@ -42,6 +42,14 @@ pub enum GovernanceError {
     Denied,
     AuthorIsolated,
     MissingPermission,
+    DnsInvalidDomain,
+    DnsInvalidName,
+    DnsNameReserved,
+    DnsNameConflict,
+    DnsNameAbsent,
+    DnsInvalidService,
+    DnsServiceLimit,
+    DnsRootRequired,
 }
 
 impl GovernanceError {
@@ -87,6 +95,14 @@ impl GovernanceError {
             Self::Denied => "MANAGEMENT_DENIED",
             Self::AuthorIsolated => "MANAGEMENT_AUTHOR_ISOLATED",
             Self::MissingPermission => "MANAGEMENT_MISSING_PERMISSION",
+            Self::DnsInvalidDomain => "MANAGEMENT_DNS_INVALID_DOMAIN",
+            Self::DnsInvalidName => "MANAGEMENT_DNS_INVALID_NAME",
+            Self::DnsNameReserved => "MANAGEMENT_DNS_NAME_RESERVED",
+            Self::DnsNameConflict => "MANAGEMENT_DNS_NAME_CONFLICT",
+            Self::DnsNameAbsent => "MANAGEMENT_DNS_NAME_ABSENT",
+            Self::DnsInvalidService => "MANAGEMENT_DNS_INVALID_SERVICE",
+            Self::DnsServiceLimit => "MANAGEMENT_DNS_SERVICE_LIMIT",
+            Self::DnsRootRequired => "MANAGEMENT_DNS_ROOT_REQUIRED",
         }
     }
 }

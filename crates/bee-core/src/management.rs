@@ -375,6 +375,15 @@ pub enum Action {
     PutAclRule(PutAclRule),
     RemoveAclRule(RemoveAclRule),
     SetNodeDefault(Effect),
+    SetDnsDomain(String),
+    SetNodeName {
+        node: NodeId,
+        name: Option<String>,
+    },
+    SetServiceName {
+        service: [u8; 16],
+        name: Option<String>,
+    },
     SetIpPool(SetIpPool),
     ReserveAddress(ReserveAddress),
     ReleaseAddress(ReleaseAddress),

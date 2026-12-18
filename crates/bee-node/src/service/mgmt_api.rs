@@ -194,6 +194,13 @@ fn governance_code(reason: GovernanceError) -> RpcFailure {
     match reason {
         NotEnabled | Unavailable | ViewUnavailable => RpcFailure::ManagementUnavailable,
         MissingDependency => RpcFailure::MissingDependency,
+        DnsInvalidDomain | DnsInvalidName | DnsNameReserved | DnsInvalidService => {
+            RpcFailure::InvalidArgument
+        }
+        DnsServiceLimit => RpcFailure::ResourceExhausted,
+        DnsRootRequired => RpcFailure::PermissionDenied,
+        DnsNameConflict => RpcFailure::Conflict,
+        DnsNameAbsent => RpcFailure::NotFound,
         UnknownMember | UnknownRule => RpcFailure::NotFound,
         AlreadySubmitted
         | LegacyGroupForbidden
@@ -2784,6 +2791,7 @@ impl Dispatcher {
                 )?)
             }
             Method::ManagementCommits
+            | Method::ManagementDns
             | Method::ManagementFirewallRules
             | Method::MembersList
             | Method::AclRules
@@ -3584,6 +3592,14 @@ fn authorize(
             } else {
                 parse_submit(method, params.clone())?.0
             };
+            if matches!(
+                &op.action,
+                Action::SetDnsDomain(_)
+                    | Action::SetNodeName { .. }
+                    | Action::SetServiceName { .. }
+            ) {
+                op.action.encode().map_err(|_| BAD)?;
+            }
             if op.author_public != admin.public {
                 return Err(DENIED);
             }
@@ -3604,6 +3620,9 @@ fn authorize(
                             | GovernanceError::RuleRemoved
                             | GovernanceError::PathVersionConflict
                             | GovernanceError::FirewallVersionConflict
+                            | GovernanceError::DnsNameConflict
+                            | GovernanceError::DnsNameAbsent
+                            | GovernanceError::DnsServiceLimit
                             | GovernanceError::PeeringVersionConflict,
                         )
                         | Error::Capacity(_) => err,
@@ -3771,6 +3790,7 @@ fn authorize(
         | Method::ManagementOpStatus
         | Method::ManagementWaitCommit
         | Method::ManagementCommits
+        | Method::ManagementDns
         | Method::ManagementCapabilities
         | Method::ObservabilityPaths
         | Method::ObservabilityNeighbors

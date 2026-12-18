@@ -116,6 +116,7 @@ fn issue_tickets(
 /// 离线签发成员包所需的参数。
 pub struct MemberAdd<'a> {
     pub network: &'a Path,
+    pub name: Option<&'a str>,
     pub public: [u8; 32],
     pub address: Option<IpAddr>,
     pub relay: bool,
@@ -218,7 +219,7 @@ fn issue(
             data: spec.data,
         };
         let claims = state.claims();
-        let actions = match spec.address {
+        let mut actions = match spec.address {
             Some(address) => {
                 let mut pools = state.pools();
                 pools.sort_by_key(|pool| pool.pool);
@@ -277,6 +278,12 @@ fn issue(
                 ]
             }
         };
+        if let Some(name) = spec.name {
+            actions.push(Action::SetNodeName {
+                node,
+                name: Some(name.to_owned()),
+            });
+        }
         for action in actions {
             let op = Op::signed(
                 &authority,

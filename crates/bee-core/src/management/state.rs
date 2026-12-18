@@ -13,7 +13,9 @@ use crate::{Error, NetworkId, NodeId, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod checkpoint;
+mod dns;
 pub(super) use checkpoint::MAX_HISTORY_ROWS;
+use dns::{Dns, NameOwner};
 #[cfg(test)]
 mod path_policy_tests;
 
@@ -187,6 +189,7 @@ pub struct State {
     /// 首次迁移与当前默认值均保留操作 ID，供快照验证和后继检查。
     node_default_first: Option<(Effect, OpId)>,
     node_default: Option<(Effect, OpId)>,
+    dns: Dns,
     rules: BTreeMap<RuleId, RuleEntry>,
     /// 仅索引未删除的规则。恢复检查点和重放提交均通过 materialize 重建。
     acl_index: BTreeMap<(NodeId, ResourceId), BTreeSet<RuleId>>,
@@ -237,6 +240,7 @@ impl State {
             members: BTreeMap::new(),
             node_default_first: None,
             node_default: None,
+            dns: Dns::default(),
             rules: BTreeMap::new(),
             acl_index: BTreeMap::new(),
             packet_rules: BTreeMap::new(),
@@ -1183,6 +1187,11 @@ impl State {
                     Some(_) => {}
                 }
             }
+            Action::SetDnsDomain(_)
+            | Action::SetNodeName { .. }
+            | Action::SetServiceName { .. } => {
+                self.check_dns(op, at)?;
+            }
             Action::SetNodeDefault(_) => {
                 require(mask, MANAGE_ACL)?;
                 if scope != Scope::Network {
@@ -1465,7 +1474,14 @@ impl State {
                     },
                 );
             }
+            Action::SetDnsDomain(domain) => self.dns.domain = Some((domain.clone(), id)),
+            Action::SetNodeName { node, name } => self.dns.set(NameOwner::Node(*node), name, id),
+            Action::SetServiceName { service, name } => {
+                self.dns.set(NameOwner::Service(*service), name, id)
+            }
             Action::RemoveMember(member) => {
+                self.dns.nodes.remove(&member.node);
+                self.dns.versions.remove(&NameOwner::Node(member.node));
                 if let Some(entry) = self.members.get_mut(&member.node) {
                     entry.removed = Some(id);
                 }

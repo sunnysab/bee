@@ -125,9 +125,14 @@ pub fn apiary_network_create(
     } else {
         vec![cidr.as_str()]
     };
-    let result =
-        bee_provision::create_network(&name, &cidrs, bee_core::management::Effect::Allow, &path)
-            .map_err(|e| e.to_string())?;
+    let result = bee_provision::create_network(
+        &name,
+        &cidrs,
+        bee_core::management::Effect::Allow,
+        None,
+        &path,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(CreatedNetwork {
         directory: result.directory.to_string_lossy().into_owned(),
         network_id: hex(&result.network_id),
@@ -145,6 +150,7 @@ pub fn apiary_network_member_add(
     new_directory(&out)?;
     let result = bee_provision::add_member(&bee_provision::MemberAdd {
         network: &network,
+        name: None,
         public: public_key(&public)?,
         address: None,
         relay: false,

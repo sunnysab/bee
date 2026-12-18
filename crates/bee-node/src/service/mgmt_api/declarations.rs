@@ -31,6 +31,22 @@ impl Window {
         Ok((items, rows.next().is_some()))
     }
 }
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum DnsRecord<'a> {
+    Domain {
+        name: &'a str,
+    },
+    Node {
+        node: crate::management_rpc::Hex<32>,
+        name: &'a str,
+    },
+    Service {
+        service: crate::management_rpc::Hex<16>,
+        name: &'a str,
+    },
+}
+
 enum Rule<'a> {
     Node(RuleView),
     Packet(&'a PacketFilterRule, OpId),
@@ -82,6 +98,25 @@ pub(super) fn page(
             .encode(state.configured_connectivity_policies(), |policy| {
                 encode(ConnectivityPolicyRecord::from(policy))
             }),
+        Method::ManagementDns => {
+            let domain = state.dns_domain().map(|name| DnsRecord::Domain { name });
+            let nodes = state
+                .node_names()
+                .iter()
+                .map(|(&node, name)| DnsRecord::Node {
+                    node: node.into(),
+                    name,
+                });
+            let services =
+                state
+                    .service_names()
+                    .iter()
+                    .map(|(&service, name)| DnsRecord::Service {
+                        service: service.into(),
+                        name,
+                    });
+            page.encode(domain.into_iter().chain(nodes).chain(services), encode)
+        }
         Method::ManagementFirewallRules => {
             page.encode(state.configured_all_firewall_rules(), |(rule, op)| {
                 encode(FirewallRuleRecord {

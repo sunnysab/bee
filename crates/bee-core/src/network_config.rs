@@ -3,7 +3,12 @@
 
 use crate::{Error, NetworkId, Result, management::*, prefix::Prefix};
 use serde::{Deserialize, Serialize, de};
-use std::{collections::BTreeMap, fmt, net::IpAddr, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    net::IpAddr,
+    str::FromStr,
+};
 
 const BAD: Error = Error::Invalid("BAD_NETWORK_CONFIG");
 
@@ -18,6 +23,9 @@ pub struct NetworkConfig {
     pub description: Option<String>,
     /// 节点间默认策略；None 表示历史策略尚未迁移。
     pub node_default: Option<Effect>,
+    pub dns_domain: Option<String>,
+    pub node_names: BTreeMap<crate::NodeId, String>,
+    pub service_names: BTreeMap<[u8; 16], String>,
     pub members: BTreeMap<crate::NodeId, AddMember>,
     pub acl: BTreeMap<RuleId, PutAclRule>,
     pub packet_acl: Vec<PacketAclSpec>,
@@ -47,6 +55,32 @@ impl NetworkConfig {
         }
         if self.members.values().any(|member| member.group.is_some()) {
             return Err(GovernanceError::LegacyGroupsRequireMigration.into());
+        }
+        if let Some(domain) = &self.dns_domain {
+            Action::SetDnsDomain(domain.clone()).encode()?;
+        }
+        let mut labels = BTreeSet::new();
+        for (&node, name) in &self.node_names {
+            if !self.members.contains_key(&node) {
+                return Err(GovernanceError::UnknownMember.into());
+            }
+            Action::SetNodeName {
+                node,
+                name: Some(name.clone()),
+            }
+            .encode()?;
+            labels.insert(name);
+        }
+        for (&service, name) in &self.service_names {
+            Action::SetServiceName {
+                service,
+                name: Some(name.clone()),
+            }
+            .encode()?;
+            labels.insert(name);
+        }
+        if labels.len() != self.node_names.len() + self.service_names.len() {
+            return Err(GovernanceError::DnsNameConflict.into());
         }
         validate_packets(&self.packet_acl)?;
         if self.members.len() > MAX_MEMBERS || !reservations_fit(self.ip_reservations.values()) {
@@ -548,6 +582,9 @@ pub fn read_declarations(
         name: None,
         description: None,
         node_default: view.node_default(),
+        dns_domain: view.dns_domain().map(str::to_owned),
+        node_names: view.node_names().clone(),
+        service_names: view.service_names().clone(),
         members: view
             .members()
             .map(|m| {
@@ -599,6 +636,48 @@ pub struct PlanEntry {
 struct Delta {
     removals: Vec<Action>,
     upserts: Vec<Action>,
+}
+
+// 节点与服务共享名称空间。先释放将被其他对象占用的旧名，再写新名，允许交换名称。
+fn diff_names<const N: usize>(
+    section: &'static str,
+    desired: &BTreeMap<[u8; N], String>,
+    current: &BTreeMap<[u8; N], String>,
+    summary: &mut NetworkPlanSummary,
+    labels: &BTreeSet<&String>,
+    set: impl Fn([u8; N], Option<String>) -> Action,
+) -> Delta {
+    let mut delta = Delta::default();
+    let entry = |id: &[u8; N]| PlanEntry {
+        section,
+        id: hex(id),
+    };
+    for (id, old) in current {
+        match desired.get(id) {
+            Some(name) if name == old => {
+                summary.unchanged.push(entry(id));
+                continue;
+            }
+            Some(_) => {
+                summary.to_update.push(entry(id));
+                if !labels.contains(old) {
+                    continue;
+                }
+            }
+            None => summary.to_remove.push(entry(id)),
+        }
+        delta.removals.push(set(*id, None));
+    }
+    for (id, name) in desired {
+        if current.get(id) == Some(name) {
+            continue;
+        }
+        if !current.contains_key(id) {
+            summary.to_add.push(entry(id));
+        }
+        delta.upserts.push(set(*id, Some(name.clone())));
+    }
+    delta
 }
 
 fn diff<K: Ord + AsRef<[u8]>, T: PartialEq + Clone>(
@@ -722,6 +801,44 @@ pub fn plan_network_declarations(
             actions.push(Action::SetNodeDefault(effect));
         }
     }
+    let mut domain = Vec::new();
+    if let Some(name) = &desired.dns_domain {
+        let entry = PlanEntry {
+            section: "dns_domain",
+            id: "dns_domain".into(),
+        };
+        if current.dns_domain.as_ref() == Some(name) {
+            summary.unchanged.push(entry);
+        } else {
+            if current.dns_domain.is_some() {
+                summary.to_update.push(entry);
+            } else {
+                summary.to_add.push(entry);
+            }
+            domain.push(Action::SetDnsDomain(name.clone()));
+        }
+    }
+    let labels: BTreeSet<_> = desired
+        .node_names
+        .values()
+        .chain(desired.service_names.values())
+        .collect();
+    let nodes = diff_names(
+        "node_names",
+        &desired.node_names,
+        &current.node_names,
+        &mut summary,
+        &labels,
+        |node, name| Action::SetNodeName { node, name },
+    );
+    let services = diff_names(
+        "service_names",
+        &desired.service_names,
+        &current.service_names,
+        &mut summary,
+        &labels,
+        |service, name| Action::SetServiceName { service, name },
+    );
     let members = diff(
         "members",
         &desired.members,
@@ -845,6 +962,8 @@ pub fn plan_network_declarations(
     );
     let actions = [
         default_restrict,
+        nodes.removals,
+        services.removals,
         reservations.removals,
         guests.removals,
         connectivity.removals,
@@ -861,6 +980,9 @@ pub fn plan_network_declarations(
         reservations.upserts,
         guests.upserts,
         connectivity.upserts,
+        domain,
+        nodes.upserts,
+        services.upserts,
     ]
     .into_iter()
     .flatten()

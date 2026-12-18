@@ -188,6 +188,32 @@ pub(super) fn validate_path_pair(node: &NodeId, peer: &NodeId) -> Result<()> {
     Ok(())
 }
 
+fn dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+// 空后缀表示撤销；名称不得占用节点 ID 短名和服务子域。
+fn dns_alias(bytes: &[u8]) -> Result<Option<String>> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let name = std::str::from_utf8(bytes).map_err(|_| GovernanceError::DnsInvalidName)?;
+    if !dns_label(name) {
+        return Err(GovernanceError::DnsInvalidName.into());
+    }
+    if name == "svc"
+        || (matches!(name.len(), 8 | 16) && name.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(GovernanceError::DnsNameReserved.into());
+    }
+    Ok(Some(name.to_owned()))
+}
+
 impl Action {
     /// Canonical action bytes. A trusted host's Rust value is validated by the same
     /// decoder the wire uses, so the local signer cannot seal an illegal object.
@@ -521,6 +547,36 @@ impl Action {
                     _ => return Err(Error::Invalid("MANAGEMENT_BAD_EFFECT")),
                 }))
             }
+            21 => {
+                let domain =
+                    std::str::from_utf8(body).map_err(|_| GovernanceError::DnsInvalidDomain)?;
+                if !domain.strip_suffix(".bee").is_some_and(dns_label) {
+                    return Err(GovernanceError::DnsInvalidDomain.into());
+                }
+                Ok(Self::SetDnsDomain(domain.to_owned()))
+            }
+            22 => {
+                let (node, name) = body
+                    .split_at_checked(32)
+                    .ok_or(GovernanceError::DnsInvalidName)?;
+                Ok(Self::SetNodeName {
+                    node: nonzero(fixed(node), "MANAGEMENT_ZERO_NODE")?,
+                    name: dns_alias(name)?,
+                })
+            }
+            23 => {
+                let (service, name) = body
+                    .split_at_checked(16)
+                    .ok_or(GovernanceError::DnsInvalidService)?;
+                let service = fixed(service);
+                if service == [0; 16] {
+                    return Err(GovernanceError::DnsInvalidService.into());
+                }
+                Ok(Self::SetServiceName {
+                    service,
+                    name: dns_alias(name)?,
+                })
+            }
             _ => Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG")),
         }
     }
@@ -529,6 +585,24 @@ impl Action {
         let mut out = Vec::new();
         match self {
             Self::SetNodeDefault(effect) => out.extend([20, *effect as u8]),
+            Self::SetDnsDomain(domain) => {
+                out.push(21);
+                out.extend(domain.as_bytes());
+            }
+            Self::SetNodeName { node, name } => {
+                out.push(22);
+                out.extend(node);
+                if let Some(name) = name {
+                    out.extend(name.as_bytes());
+                }
+            }
+            Self::SetServiceName { service, name } => {
+                out.push(23);
+                out.extend(service);
+                if let Some(name) = name {
+                    out.extend(name.as_bytes());
+                }
+            }
             Self::PeeringApproval(approval) => {
                 out.push(18);
                 out.extend_from_slice(&approval.import_key);

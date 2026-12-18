@@ -45,6 +45,22 @@ pub(in crate::cli) fn command() -> Command {
             action("reload-status", "查看重载结果").arg(first("ID")),
         ]),
         governance(),
+        group("dns", "管理网络 DNS 名称").subcommands([
+            page(action("list", "分页列出 DNS 配置")),
+            signed(action("set-domain", "设置网络域名")).arg(
+                required("--domain", "DOMAIN").help("小写单标签网络名加 .bee，例如 sunnysab.bee"),
+            ),
+            signed(action("set-node", "设置节点名称")).args([
+                required("--node-id", "HEX"),
+                required("--name", "NAME").help("节点单标签名称"),
+            ]),
+            signed(action("set-service", "设置服务名称")).args([
+                required("--service", "HEX"),
+                required("--name", "NAME").help("服务单标签名称"),
+            ]),
+            signed(action("remove-node", "删除节点名称")).arg(required("--node-id", "HEX")),
+            signed(action("remove-service", "删除服务名称")).arg(required("--service", "HEX")),
+        ]),
         group("member", "管理成员授权").subcommands([
             action("list", "列出成员"),
             signed(action("add", "授予成员资格")).args([

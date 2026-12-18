@@ -278,6 +278,39 @@ impl State {
                 self.node_default.ok_or(GovernanceError::SnapshotConflict)?;
             self.latest(old_id, None, new_id, None, old_effect == new_effect)?;
         }
+        if let Some((name, old)) = &previous.dns.domain {
+            let (current, new) = self
+                .dns
+                .domain
+                .as_ref()
+                .ok_or(GovernanceError::SnapshotConflict)?;
+            self.latest(*old, None, *new, None, current == name)?;
+        }
+        for (&owner, &old) in &previous.dns.versions {
+            if let Some(&new) = self.dns.versions.get(&owner) {
+                self.latest(
+                    old,
+                    None,
+                    new,
+                    None,
+                    self.dns.name(owner) == previous.dns.name(owner),
+                )?;
+            } else {
+                // 移除成员会同时撤回其名称。重新加入时不能继承先前的名称。
+                let NameOwner::Node(node) = owner else {
+                    return Err(GovernanceError::SnapshotConflict.into());
+                };
+                let entry = self
+                    .members
+                    .get(&node)
+                    .ok_or(GovernanceError::SnapshotConflict)?;
+                ensure(
+                    self.ops
+                        .get(&entry.removed.unwrap_or(entry.op))
+                        .is_some_and(|seq| *seq > previous.head.0),
+                )?;
+            }
+        }
         for (id, old) in &previous.members {
             let new = self
                 .members
@@ -572,6 +605,9 @@ impl State {
                 OpId::NONE,
             )?;
         }
+        for (id, action) in self.dns.facts() {
+            add(id, action, zero, OpId::NONE)?;
+        }
         if let Some((effect, id)) = self.node_default_first {
             add(id, Action::SetNodeDefault(effect), zero, OpId::NONE)?;
         }
@@ -851,6 +887,7 @@ impl State {
             }
         }
         ensure(authored.len() == self.ops.len())?;
+        self.validate_dns()?;
         ensure(
             self.configured_member_count() <= MAX_MEMBERS
                 && reservations_fit(

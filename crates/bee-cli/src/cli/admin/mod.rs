@@ -210,6 +210,18 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             args.finish()?;
             return client.output(&Client::value(&client.rpc.governance().head()?)?);
         }
+        ["dns", "list"] => {
+            let (cursor, limit) = args.page_inputs()?;
+            args.finish()?;
+            let mut params = json!({});
+            if let Some(cursor) = cursor {
+                params["cursor"] = json!(cursor);
+            }
+            if let Some(limit) = limit {
+                params["limit"] = json!(limit);
+            }
+            return client.output(&client.rpc.call(bee::Method::ManagementDns, params)?);
+        }
         ["node", "stop"] => {
             args.finish()?;
             return client.output_mutation(&Client::value(&client.rpc.node().stop()?)?);
@@ -378,6 +390,10 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             return governance::mutate(client, &mut args, &words);
         }
         ["member", "add" | "remove"]
+        | [
+            "dns",
+            "set-domain" | "set-node" | "set-service" | "remove-node" | "remove-service",
+        ]
         | ["firewall", "set" | "remove"]
         | [
             "acl",

@@ -107,6 +107,9 @@ impl Member {
 pub(in crate::cli) struct Add {
     #[command(flatten)]
     member: Member,
+    /// 治理分发的节点 DNS 短名，例如 laptop
+    #[arg(long, value_name = "LABEL")]
+    name: Option<String>,
     /// 为成员分配的 IP 地址
     #[arg(long, value_name = "IP")]
     address: Option<String>,
@@ -142,6 +145,7 @@ impl Add {
             .unwrap_or_else(|| PathBuf::from(format!("member-{}", hex(&node_id(&public)))));
         bee::network::add_member(&bee::network::MemberAdd {
             network: &self.member.network,
+            name: self.name.as_deref(),
             public,
             address,
             relay: self.relay,

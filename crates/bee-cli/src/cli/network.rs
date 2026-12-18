@@ -31,6 +31,9 @@ pub(super) struct Create {
     /// 节点间默认访问策略
     #[arg(long, value_enum, default_value = "allow")]
     node_default: NodeDefault,
+    /// 随治理记录分发的网络域名，例如 sunnysab.bee
+    #[arg(long, value_name = "DOMAIN")]
+    dns_domain: Option<String>,
     /// 新建网络目录的绝对路径
     output: PathBuf,
     /// 输出 JSON
@@ -58,7 +61,13 @@ fn create(options: Create) -> ExitCode {
         NodeDefault::Allow => bee_core::management::Effect::Allow,
         NodeDefault::Deny => bee_core::management::Effect::Deny,
     };
-    let created = match bee::network::create(&options.name, &cidrs, node_default, &options.output) {
+    let created = match bee::network::create(
+        &options.name,
+        &cidrs,
+        node_default,
+        options.dns_domain.as_deref(),
+        &options.output,
+    ) {
         Ok(created) => created,
         Err(error) => {
             let (code, exit) = match &error {

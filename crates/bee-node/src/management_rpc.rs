@@ -133,6 +133,7 @@ define_methods! {
     ManagementFirewallRules => "management.firewall_rules",
     ManagementCapabilities => "management.capabilities",
     ManagementConnectivityPolicies => "management.connectivity_policies",
+    ManagementDns => "management.dns",
     MembersGet => "members.get",
     MembersList => "members.list",
     MembersAdd => "members.add",
@@ -256,6 +257,7 @@ impl Method {
         matches!(
             self,
             Self::ManagementCommits
+                | Self::ManagementDns
                 | Self::MembersList
                 | Self::AclRules
                 | Self::IpamPools
@@ -622,12 +624,21 @@ impl From<Selector> for PacketAddrMatch {
     }
 }
 
+fn required_optional_name<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(deserializer)
+}
+
 macro_rules! actions {
     ($($kind:ident => $core:ident { $($field:ident: $ty:ty),+ $(,)? }),+ $(,)?) => {
         #[derive(Clone, Serialize, Deserialize)]
         #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
         pub enum ActionDto {
             SetNodeDefault { effect: EffectName },
+            SetDnsDomain { domain: String },
+            SetNodeName { node: Hex<32>, #[serde(deserialize_with = "required_optional_name")] name: Option<String> },
+            SetServiceName { service: Hex<16>, #[serde(deserialize_with = "required_optional_name")] name: Option<String> },
             $($kind { $($field: $ty),+ }),+
         }
         #[allow(clippy::useless_conversion)] // Primitive fields and adapter fields share the same mapping.
@@ -635,6 +646,9 @@ macro_rules! actions {
             fn from(value: Action) -> Self {
                 match value {
                     Action::SetNodeDefault(effect) => Self::SetNodeDefault { effect: effect.into() },
+                    Action::SetDnsDomain(domain) => Self::SetDnsDomain { domain },
+                    Action::SetNodeName { node, name } => Self::SetNodeName { node: node.into(), name },
+                    Action::SetServiceName { service, name } => Self::SetServiceName { service: service.into(), name },
                     $(Action::$kind($core { $($field),+ }) => Self::$kind { $($field: $field.into()),+ }),+
                 }
             }
@@ -644,6 +658,9 @@ macro_rules! actions {
             fn from(value: ActionDto) -> Self {
                 match value {
                     ActionDto::SetNodeDefault { effect } => Self::SetNodeDefault(effect.into()),
+                    ActionDto::SetDnsDomain { domain } => Self::SetDnsDomain(domain),
+                    ActionDto::SetNodeName { node, name } => Self::SetNodeName { node: node.into(), name },
+                    ActionDto::SetServiceName { service, name } => Self::SetServiceName { service: service.into(), name },
                     $(ActionDto::$kind { $($field),+ } => Self::$kind($core { $($field: $field.into()),+ })),+
                 }
             }

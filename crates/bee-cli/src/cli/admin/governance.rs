@@ -686,6 +686,30 @@ pub(super) fn revoke_member(
 pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Result<()> {
     let signing = SigningOptions::parse(args)?;
     let local = match words {
+        ["dns", command] => {
+            let action = match *command {
+                "set-domain" => Action::SetDnsDomain(args.get("--domain")?.to_owned()),
+                "set-node" | "remove-node" => Action::SetNodeName {
+                    node: decode(args.get("--node-id")?).map_err(|_| BAD)?,
+                    name: if *command == "set-node" {
+                        Some(args.get("--name")?.to_owned())
+                    } else {
+                        None
+                    },
+                },
+                "set-service" | "remove-service" => Action::SetServiceName {
+                    service: decode(args.get("--service")?).map_err(|_| BAD)?,
+                    name: if *command == "set-service" {
+                        Some(args.get("--name")?.to_owned())
+                    } else {
+                        None
+                    },
+                },
+                _ => return Err(BAD.into()),
+            };
+            action.encode().map_err(|_| BAD)?;
+            Some((Method::ManagementSubmitOp, action))
+        }
         ["governance", "grant-capability"] => {
             Some((Method::ManagementSubmitOp, capability_action(args, true)?))
         }
@@ -719,6 +743,9 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
         args.finish()?;
         (writer, Method::ManagementSubmitOp, action)
     };
+    if matches!(words, ["dns", _]) && writer.author.public() != writer.head.governance_public {
+        return Err("MANAGEMENT_DNS_ROOT_REQUIRED".into());
+    }
     let wait = writer.wait;
     let firewall_rule = match &action {
         Action::PutFirewallRule(put) => Some(put.rule.rule.to_string()),

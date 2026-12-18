@@ -360,6 +360,9 @@ Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network
 | 13 | RemovePacketAclRule | `rule[16], expected[32]`（当前版本，须为父） |
 | 19 | AddMember（仅历史记录） | `node[32], expires:u64, relay:u8, data:u8, group:u32`，data 必须为 1，group 非零；新提案不接受该格式 |
 | 20 | SetNodeDefault | `effect:u8`，1 允许、2 拒绝；要求网络级 `MANAGE_ACL`，不修改服务资源权限 |
+| 21 | SetDnsDomain | 小写 ASCII 单标签后接 `.bee`，只允许治理根签名 |
+| 22 | SetNodeName | `node:32` 后接 1–63 字节小写 ASCII DNS 标签；空后缀撤销，只允许治理根签名 |
+| 23 | SetServiceName | `service:16` 后接与节点名称同格式的标签；空后缀撤销，只允许治理根签名 |
 
 治理 ACL effect 1 Allow、2 Deny。包地址为 `0 || zero[33]`、`1 || node[32] || zero[1]` 或 `2 || family:u8 || address[16] || prefix:u8 || zero[15]`；协议两字节为 `(0,0)` Any、`(1,0)` TCP、`(2,0)` UDP、`(3,0)` ICMP、`(4,0)` ICMPv6、`(5,n)` Other(n)。端口 `(0,0)` 匹配任意，否则要求 TCP/UDP 且 `1 <= start <= end`。按 priority 升序，同优先级 Deny 胜出；无匹配不扩大既有授权。
 
