@@ -197,6 +197,7 @@ fn help_lists_only_immediate_commands() {
                 "node",
                 "config",
                 "governance",
+                "dns",
                 "member",
                 "guest",
                 "firewall",
