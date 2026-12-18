@@ -12,7 +12,7 @@
 //! separate, opt-in part of the same version: only a node that publishes a prefix asks for them.
 use crate::tun::in_owned_namespace;
 pub mod watch;
-use bee_core::{Error, Result, routing::CidrPrefix};
+use bee_core::{Error, HostError, Result, routing::CidrPrefix};
 use std::{
     collections::BTreeSet,
     net::IpAddr,
@@ -328,7 +328,7 @@ impl Routes {
     fn check_version(&self, desired: &Desired) -> Result<()> {
         match &self.accepted {
             Some((version, pinned)) if *version == desired.version && !pinned.matches(desired) => {
-                Err(Error::Invalid("OWNED_ROUTES_VERSION_CONFLICT"))
+                Err(Error::Host(HostError::OwnedRoutesVersionConflict))
             }
             _ => Ok(()),
         }
@@ -336,7 +336,7 @@ impl Routes {
 
     fn link_up(&self) -> Result<()> {
         self.ip(
-            "OWNED_IP_LINK_UP",
+            HostError::OwnedIpLinkUp,
             command(&["link", "set", "dev", self.interface.as_str(), "up"]),
         )
     }
@@ -357,9 +357,9 @@ impl Routes {
         }
         self.ip(
             if add {
-                "OWNED_IP_ADDRESS_ADD"
+                HostError::OwnedIpAddressAdd
             } else {
-                "OWNED_IP_ADDRESS_DEL"
+                HostError::OwnedIpAddressDel
             },
             args,
         )?;
@@ -384,9 +384,9 @@ impl Routes {
         ]);
         self.ip(
             if add {
-                "OWNED_IP_ROUTE_ADD"
+                HostError::OwnedIpRouteAdd
             } else {
-                "OWNED_IP_ROUTE_DEL"
+                HostError::OwnedIpRouteDel
             },
             args,
         )?;
@@ -418,7 +418,7 @@ impl Routes {
     }
 
     /// One operation, its own owned-namespace re-verification, its own bounded child.
-    fn ip(&self, kind: &'static str, args: Vec<String>) -> Result<()> {
+    fn ip(&self, kind: HostError, args: Vec<String>) -> Result<()> {
         match &self.context {
             Context::Owned { pid, inode } => {
                 let (pid, inode) = (*pid, *inode);
@@ -436,7 +436,7 @@ fn command(parts: &[&str]) -> Vec<String> {
 
 /// One `ip` call, killed at the deadline. Both streams are discarded so no diagnostic can carry
 /// local secret material into an event; only the exit status is reported.
-fn run(kind: &'static str, args: &[String]) -> Result<()> {
+fn run(kind: HostError, args: &[String]) -> Result<()> {
     let mut child = Command::new("ip")
         .args(args)
         .stdin(Stdio::null())
@@ -449,13 +449,13 @@ fn run(kind: &'static str, args: &[String]) -> Result<()> {
             return if status.success() {
                 Ok(())
             } else {
-                Err(Error::Invalid(kind))
+                Err(Error::Host(kind))
             };
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(Error::Invalid("OWNED_IP_TIMEOUT"));
+            return Err(Error::Host(HostError::OwnedIpTimeout));
         }
         std::thread::sleep(POLL);
     }

@@ -236,6 +236,7 @@ fn failure(id: Value, failure: Error) -> Value {
             return error_with_reason(id, failure.code(), failure.reason(), &message);
         }
         Error::Governance(reason) => governance_code(reason),
+        Error::Host(reason) => reason.category(),
         Error::Capacity(_) => RpcFailure::ResourceExhausted,
         Error::Identifier(_) | Error::Invalid(_) => RpcFailure::InvalidArgument,
         Error::OutcomeUnknown {

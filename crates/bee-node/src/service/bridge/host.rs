@@ -1,6 +1,6 @@
 //! Linux 宿主 TUN、路由、NAT 和后台核对。
 use crate::Node;
-use bee_core::{Error, NodeId, Result};
+use bee_core::{Error, HostError, NodeId, Result};
 use bee_platform::{
     host::{
         TIMEOUT,
@@ -295,7 +295,7 @@ impl HostIo {
         {
             self.verified = false;
             node.withdraw_address_forwarding();
-            return Err(Error::Invalid("HOST_CHECK_DEADLINE"));
+            return Err(Error::Host(HostError::CheckDeadline));
         }
         match check.try_recv() {
             HostCheckEvent::Ready {
@@ -315,7 +315,7 @@ impl HostIo {
             HostCheckEvent::Stopped => {
                 self.verified = false;
                 node.withdraw_address_forwarding();
-                return Err(Error::Invalid("HOST_CHECK_STOPPED"));
+                return Err(Error::Host(HostError::CheckStopped));
             }
         }
         Ok(())

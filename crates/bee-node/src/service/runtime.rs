@@ -3021,7 +3021,7 @@ mod tests {
         let failure = emit_startup(
             true,
             node,
-            |_| Err(Error::Invalid("HOST_ROUTE_CONFLICT")),
+            |_| Err(Error::Host(bee_core::HostError::RouteConflict)),
             |_, event| {
                 events.push(event.to_owned());
                 Ok(())
@@ -3029,7 +3029,7 @@ mod tests {
         );
         assert!(matches!(
             failure,
-            Err(Error::Invalid("HOST_ROUTE_CONFLICT"))
+            Err(Error::Host(bee_core::HostError::RouteConflict))
         ));
         assert!(events.is_empty());
         for (host, result, event) in [

@@ -1,6 +1,6 @@
 //! 宿主 LAN 转发使用的 nftables 规则。以实例标记确认归属，并用内核 handle 删除或更新。
 
-use bee_core::{Error, Result, routing::CidrPrefix};
+use bee_core::{Error, HostError, Result, routing::CidrPrefix};
 use std::collections::BTreeSet;
 
 /// Fixed table identity. Only this exact `inet` table is ever created, replaced or deleted.
@@ -27,7 +27,7 @@ pub(crate) enum Ownership {
 /// but not impossible in a doctored document) cannot hide behind the first. A document that does
 /// not have the expected shape is refused instead of being read as "absent".
 pub(crate) fn ownership(document: &serde_json::Value, marker: &str) -> Result<Ownership> {
-    let malformed = || Error::Invalid("HOST_NAT_SNAPSHOT_MALFORMED");
+    let malformed = || Error::Host(HostError::NatSnapshotMalformed);
     let entries = document
         .get("nftables")
         .and_then(|value| value.as_array())
@@ -142,7 +142,7 @@ pub(crate) fn deletion(ownership: Ownership) -> Result<Option<String>> {
         Ownership::Absent => Ok(None),
         Ownership::Ours(handle) => Ok(Some(format!("delete table {FAMILY} handle {handle}\n"))),
         // Never delete someone else's table, and never pretend the cleanup succeeded.
-        Ownership::Foreign => Err(Error::Invalid("HOST_NAT_FOREIGN")),
+        Ownership::Foreign => Err(Error::Host(HostError::NatForeign)),
     }
 }
 

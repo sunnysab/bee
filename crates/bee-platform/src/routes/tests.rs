@@ -370,7 +370,7 @@ fn a_same_version_rewrite_is_refused_while_a_new_version_is_not() {
         assert!(
             matches!(
                 routes.check_version(&rewritten),
-                Err(Error::Invalid("OWNED_ROUTES_VERSION_CONFLICT"))
+                Err(Error::Host(HostError::OwnedRoutesVersionConflict))
             ),
             "{rewritten:?}"
         );
@@ -408,7 +408,7 @@ fn host_install_version_tracks_the_route_restored_after_endpoint_removal() {
     };
     assert!(matches!(
         routes.check_version(&restored),
-        Err(Error::Invalid("OWNED_ROUTES_VERSION_CONFLICT"))
+        Err(Error::Host(HostError::OwnedRoutesVersionConflict))
     ));
     routes.assign_host_version(&mut restored).unwrap();
     assert_eq!(restored.version, 2);

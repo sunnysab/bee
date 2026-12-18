@@ -5,7 +5,7 @@
 
 use super::nat::{self, Ownership};
 use super::policy::{Coexist, Config, Prefix, parse_mark};
-use bee_core::{Error, Result, routing::CidrPrefix};
+use bee_core::{Error, HostError, Result, routing::CidrPrefix};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -175,7 +175,7 @@ impl MaterializedCheck {
 
 impl Snapshot {
     fn read(deadline: Instant, owned: Option<(u32, &str)>) -> Result<Self> {
-        let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
+        let malformed = || Error::Host(HostError::SnapshotMalformed);
         let addresses = bee_interface::addresses(deadline)?;
         let mut links = std::collections::BTreeMap::<u32, Value>::new();
         if let Some((index, name)) = owned {
@@ -266,7 +266,7 @@ impl Snapshot {
         addresses: &BTreeSet<IpAddr>,
         routes: &BTreeSet<CidrPrefix>,
     ) -> Result<bool> {
-        let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
+        let malformed = || Error::Host(HostError::SnapshotMalformed);
         let Some(link) = self
             .links
             .as_array()
@@ -330,7 +330,7 @@ fn installed_route(entry: &Value, interface: &str, ipv6: bool) -> Result<Option<
     }
     let destination = entry["dst"]
         .as_str()
-        .ok_or(Error::Invalid("HOST_SNAPSHOT_MALFORMED"))?;
+        .ok_or(Error::Host(HostError::SnapshotMalformed))?;
     let (address, width) = match destination {
         "default" if ipv6 => (std::net::Ipv6Addr::UNSPECIFIED.into(), 0),
         "default" => (std::net::Ipv4Addr::UNSPECIFIED.into(), 0),
@@ -464,11 +464,11 @@ impl Resource {
         };
         let namespace = netns()?;
         if before != namespace {
-            return Err(Error::Invalid("HOST_NETNS_CHANGED"));
+            return Err(Error::Host(HostError::NamespaceChanged));
         }
         let index = index_of(&name)?;
         if name_of(index)? != name {
-            return Err(Error::Invalid("HOST_TUN_NAME"));
+            return Err(Error::Host(HostError::TunName));
         }
         let mut resource = Self {
             name,
@@ -485,12 +485,12 @@ impl Resource {
         };
         resource.check()?;
         if resource.nat_ownership(deadline).inspect_err(|error| {
-            if matches!(error, Error::Invalid("HOST_NAT_LIST")) {
+            if matches!(error, Error::Host(HostError::NatList)) {
                 eprintln!("HOST_NAT_LIST: nft must be able to list tables in the current netns; verify inherited CAP_NET_ADMIN and the namespace permissions");
             }
         })? != Ownership::Absent {
             eprintln!("HOST_NAT_FOREIGN: inet bee_nat has no ownership proof for this instance. Recreate the instance-owned netns after an unclean exit, or in a persistent netns verify the previous instance's table marker and ownership before removing its rules and reviewing forwarding settings. Leave external rules unchanged.");
-            return Err(Error::Invalid("HOST_NAT_FOREIGN"));
+            return Err(Error::Host(HostError::NatForeign));
         }
         let tun = crate::tun::Tun::from_owned_file(file, &resource.name, resource.index, vnet)?;
         resource.ensure_coexist(deadline)?;
@@ -517,7 +517,7 @@ impl Resource {
             self.check()?;
             // `add` is exclusive. A failed command, including a concurrent duplicate, never
             // confers ownership, even if the same rule is observable afterwards.
-            self.change_rule(rule, "add", "HOST_IP_RULE_ADD", deadline)?;
+            self.change_rule(rule, "add", HostError::IpRuleAdd, deadline)?;
             self.owned_rules.push(rule);
         }
         self.check()
@@ -526,14 +526,14 @@ impl Resource {
     fn rule_snapshot(&self, family: &str, deadline: Instant) -> Result<Value> {
         let args = ["-j", family, "rule", "show"].map(str::to_owned);
         check_args(&self.config, &args, None)?;
-        self.read_json("HOST_IP_RULE_SHOW", &args, deadline)
+        self.read_json(HostError::IpRuleShow, &args, deadline)
     }
 
     fn change_rule(
         &self,
         rule: Rule,
         operation: &str,
-        error: &'static str,
+        error: HostError,
         deadline: Instant,
     ) -> Result<()> {
         let args = rule.args(operation);
@@ -543,7 +543,7 @@ impl Resource {
 
     fn cleanup_rules(&self, family: &str, deadline: Instant) -> Result<()> {
         if netns()? != self.netns {
-            return Err(Error::Invalid("HOST_NETNS_CHANGED"));
+            return Err(Error::Host(HostError::NamespaceChanged));
         }
         let snapshot = self.rule_snapshot(family, deadline)?;
         let mut first_error = None;
@@ -565,7 +565,7 @@ impl Resource {
                 Ok(existing) => {
                     for rule in owned.filter(|rule| existing.contains(rule)) {
                         if let Err(error) =
-                            self.change_rule(rule, "del", "HOST_IP_RULE_DEL", deadline)
+                            self.change_rule(rule, "del", HostError::IpRuleDel, deadline)
                         {
                             first_error.get_or_insert(error);
                         }
@@ -616,7 +616,7 @@ impl Resource {
         conflicts(&observation, addresses, routes, masquerade, endpoints)?;
         let mut state = self.lock();
         if state.dead {
-            return Err(Error::Invalid("HOST_TUN_LOST"));
+            return Err(Error::Host(HostError::TunLost));
         }
         state.accepted = Some(Accepted {
             addresses: addresses.clone(),
@@ -649,11 +649,11 @@ impl Resource {
     /// The argv shape, the device and the accepted view are re-checked first; an install also
     /// re-reads the host state and re-checks the whole accepted view against it. Nothing is looked
     /// up through `PATH`, no shell is involved, and the re-check shares the request's deadline.
-    pub fn run(&self, kind: &'static str, args: &[String], deadline: Instant) -> Result<()> {
+    pub fn run(&self, kind: HostError, args: &[String], deadline: Instant) -> Result<()> {
         let install = {
             let state = self.lock();
             if state.dead {
-                return Err(Error::Invalid("HOST_TUN_LOST"));
+                return Err(Error::Host(HostError::TunLost));
             }
             // `check_args` is an exact whitelist of `ip` argv shapes and every shape is spelled
             // out there, so an argument can never name a program. The old `program != IP` test
@@ -729,7 +729,7 @@ impl Resource {
             if !needs_enable(&value) {
                 continue;
             }
-            std::fs::write(path, b"1\n").map_err(|_| Error::Invalid("HOST_FORWARD_WRITE"))?;
+            std::fs::write(path, b"1\n").map_err(|_| Error::Host(HostError::ForwardWrite))?;
             self.lock().forwarding_written.insert(path);
         }
         Ok(())
@@ -756,7 +756,7 @@ impl Resource {
                     self.lock().forwarding_written.remove(path);
                 }
                 Err(_) => {
-                    result = result.and(Err(Error::Invalid("HOST_FORWARD_RESTORE_FAILED")));
+                    result = result.and(Err(Error::Host(HostError::ForwardRestoreFailed)));
                 }
             }
         }
@@ -768,7 +768,7 @@ impl Resource {
         // refused here instead of being overwritten.
         let ownership = self.nat_ownership(deadline)?;
         if ownership == Ownership::Foreign {
-            return Err(Error::Invalid("HOST_NAT_FOREIGN"));
+            return Err(Error::Host(HostError::NatForeign));
         }
         let ruleset = nat::ruleset(&self.name, masquerade, &self.nat_marker)?;
         // 同一 nft 事务按旧 handle 删除，再独占创建新表。
@@ -776,7 +776,7 @@ impl Resource {
             Some(delete) => delete + &ruleset,
             None => ruleset,
         };
-        self.nft_call("HOST_NAT_WRITE", &["-f", "-"], Some(&document), deadline)?;
+        self.nft_call(HostError::NatWrite, &["-f", "-"], Some(&document), deadline)?;
         if ownership == Ownership::Absent {
             eprintln!(
                 "HOST_NAT_OWNED: netns={}:{} table=inet/bee_nat marker={}",
@@ -794,34 +794,39 @@ impl Resource {
         let Some(statement) = nat::deletion(ownership)? else {
             return Ok(());
         };
-        self.nft_call("HOST_NAT_DELETE", &["-f", "-"], Some(&statement), deadline)
-            .map(|_| ())
+        self.nft_call(
+            HostError::NatDelete,
+            &["-f", "-"],
+            Some(&statement),
+            deadline,
+        )
+        .map(|_| ())
     }
 
     fn nat_ownership(&self, deadline: Instant) -> Result<Ownership> {
         if netns()? != self.netns {
-            return Err(Error::Invalid("HOST_NETNS_CHANGED"));
+            return Err(Error::Host(HostError::NamespaceChanged));
         }
         let document = self.nft_call(
-            "HOST_NAT_LIST",
+            HostError::NatList,
             &["-j", "-a", "list", "tables"],
             None,
             deadline,
         )?;
         let value: Value = serde_json::from_slice(&document)
-            .map_err(|_| Error::Invalid("HOST_NAT_SNAPSHOT_MALFORMED"))?;
+            .map_err(|_| Error::Host(HostError::NatSnapshotMalformed))?;
         nat::ownership(&value, &self.nat_marker)
     }
 
     fn nft_call(
         &self,
-        kind: &'static str,
+        kind: HostError,
         args: &[&str],
         stdin: Option<&str>,
         deadline: Instant,
     ) -> Result<Vec<u8>> {
         if Instant::now() >= deadline {
-            return Err(Error::Invalid("HOST_NAT_DEADLINE"));
+            return Err(Error::Host(HostError::NatDeadline));
         }
         let mut command = Command::new(format!("/proc/self/fd/{}", self.nft.as_raw_fd()));
         command
@@ -840,14 +845,14 @@ impl Resource {
             });
         let mut child = command
             .spawn()
-            .map_err(|_| Error::Invalid("HOST_NAT_SPAWN"))?;
+            .map_err(|_| Error::Host(HostError::NatSpawn))?;
         if let Some(document) = stdin {
             let Some(pipe) = child.stdin.take() else {
-                abandon(&mut child, "HOST_NAT_STDIN");
-                return Err(Error::Invalid("HOST_NAT_STDIN"));
+                abandon(&mut child, HostError::NatStdin);
+                return Err(Error::Host(HostError::NatStdin));
             };
             if let Err(error) = write_document(pipe, document, deadline) {
-                abandon(&mut child, "HOST_NAT_STDIN");
+                abandon(&mut child, HostError::NatStdin);
                 return Err(error);
             }
         }
@@ -855,7 +860,7 @@ impl Resource {
         if output.0.success() {
             Ok(output.1)
         } else {
-            Err(Error::Invalid(kind))
+            Err(Error::Host(kind))
         }
     }
 
@@ -877,20 +882,20 @@ impl Resource {
     fn consume(&self) -> Result<()> {
         let mut state = self.lock();
         if state.dead {
-            return Err(Error::Invalid("HOST_TUN_LOST"));
+            return Err(Error::Host(HostError::TunLost));
         }
         loop {
             let size = match pending(&self.watcher) {
                 // Nothing queued: every notification so far has been checked.
                 Ok(None) => return Ok(()),
                 Ok(Some(size)) if size > 0 && size <= WATCH_BUFFER => size,
-                Ok(_) => return Err(lost(&mut state, "HOST_LINK_TRUNCATED")),
-                Err(_) => return Err(lost(&mut state, "HOST_LINK_WATCH")),
+                Ok(_) => return Err(lost(&mut state, HostError::LinkTruncated)),
+                Err(_) => return Err(lost(&mut state, HostError::LinkWatch)),
             };
             let mut buffer = [0u8; WATCH_BUFFER];
             match take(&self.watcher, &mut buffer[..size]) {
                 Ok(read) if read == size => {}
-                _ => return Err(lost(&mut state, "HOST_LINK_TRUNCATED")),
+                _ => return Err(lost(&mut state, HostError::LinkTruncated)),
             }
             if let Err(error) = scan_links(self.index, &buffer[..size]) {
                 state.dead = true;
@@ -904,13 +909,13 @@ impl Resource {
     fn identity(&self) -> Result<()> {
         let mut state = self.lock();
         if state.dead {
-            return Err(Error::Invalid("HOST_TUN_LOST"));
+            return Err(Error::Host(HostError::TunLost));
         }
         // watcher 固定在创建设备的网络命名空间；每次都先确认调用线程仍在其中。
         match netns() {
             Ok(current) if current == self.netns => {}
-            Ok(_) => return Err(lost(&mut state, "HOST_NETNS_CHANGED")),
-            Err(_) => return Err(lost(&mut state, "HOST_TUN_LOST")),
+            Ok(_) => return Err(lost(&mut state, HostError::NamespaceChanged)),
+            Err(_) => return Err(lost(&mut state, HostError::TunLost)),
         }
         // 在已打开的 netlink socket 上查询双向映射，避免 libc 为每个方向创建临时 socket。
         let fd = self.watcher.as_raw_fd();
@@ -918,19 +923,19 @@ impl Resource {
         let expected = request.ifr_name;
         // SAFETY: watcher 存活，接口名在创建时已验证，request 是可写的 Linux ifreq。
         if unsafe { libc::ioctl(fd, libc::SIOCGIFINDEX as _, &mut request) } != 0 {
-            return Err(lost(&mut state, "HOST_TUN_LOST"));
+            return Err(lost(&mut state, HostError::TunLost));
         }
         // SAFETY: 成功的 SIOCGIFINDEX 已写入 ifru_ifindex。
         if unsafe { request.ifr_ifru.ifru_ifindex } as u32 != self.index {
-            return Err(lost(&mut state, "HOST_TUN_IFINDEX"));
+            return Err(lost(&mut state, HostError::TunIndex));
         }
         request.ifr_name.fill(0);
         // SAFETY: 同一个 ifreq 仍持有刚查询的索引，ifr_name 可供内核写入。
         if unsafe { libc::ioctl(fd, libc::SIOCGIFNAME as _, &mut request) } != 0 {
-            return Err(lost(&mut state, "HOST_TUN_LOST"));
+            return Err(lost(&mut state, HostError::TunLost));
         }
         if request.ifr_name != expected {
-            return Err(lost(&mut state, "HOST_TUN_NAME"));
+            return Err(lost(&mut state, HostError::TunName));
         }
         Ok(())
     }
@@ -945,13 +950,13 @@ impl Resource {
         Snapshot::read(deadline, Some((self.index, &self.name)))
     }
 
-    fn read_json(&self, kind: &'static str, args: &[String], deadline: Instant) -> Result<Value> {
+    fn read_json(&self, kind: HostError, args: &[String], deadline: Instant) -> Result<Value> {
         ip_json(&self.pin, kind, args, deadline)
     }
 
     fn execute(
         &self,
-        kind: &'static str,
+        kind: HostError,
         args: &[String],
         capture: bool,
         deadline: Instant,
@@ -960,21 +965,21 @@ impl Resource {
     }
 }
 
-fn ip_json(pin: &File, kind: &'static str, args: &[String], deadline: Instant) -> Result<Value> {
+fn ip_json(pin: &File, kind: HostError, args: &[String], deadline: Instant) -> Result<Value> {
     let output = execute_ip(pin, kind, args, true, deadline)?;
-    serde_json::from_slice(&output).map_err(|_| Error::Invalid("HOST_SNAPSHOT_MALFORMED"))
+    serde_json::from_slice(&output).map_err(|_| Error::Host(HostError::SnapshotMalformed))
 }
 
 /// 执行已验证、固定到文件描述符的 ip，并在期限内回收子进程。
 fn execute_ip(
     pin: &File,
-    kind: &'static str,
+    kind: HostError,
     args: &[String],
     capture: bool,
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     if Instant::now() >= deadline {
-        return Err(Error::Invalid("HOST_IP_DEADLINE"));
+        return Err(Error::Host(HostError::IpDeadline));
     }
     let mut command = Command::new(format!("/proc/self/fd/{}", pin.as_raw_fd()));
     command
@@ -989,12 +994,12 @@ fn execute_ip(
         });
     let mut child = command
         .spawn()
-        .map_err(|_| Error::Invalid("HOST_IP_SPAWN"))?;
+        .map_err(|_| Error::Host(HostError::IpSpawn))?;
     let (status, output) = supervise(&mut child, capture, deadline)?;
     if status.success() {
         Ok(output)
     } else {
-        Err(Error::Invalid(kind))
+        Err(Error::Host(kind))
     }
 }
 
@@ -1004,7 +1009,7 @@ impl Resource {
             return Ok(());
         }
         if netns()? != self.netns {
-            return Err(Error::Invalid("HOST_NETNS_CHANGED"));
+            return Err(Error::Host(HostError::NamespaceChanged));
         }
         let deadline = Instant::now() + super::TIMEOUT;
         let mut result = match self.nat_ownership(deadline) {
@@ -1045,10 +1050,10 @@ fn write_document(mut pipe: ChildStdin, document: &str, deadline: Instant) -> Re
     let mut written = 0;
     while written < document.len() {
         if Instant::now() >= deadline {
-            return Err(Error::Invalid("HOST_NAT_DEADLINE"));
+            return Err(Error::Host(HostError::NatDeadline));
         }
         match pipe.write(&document.as_bytes()[written..]) {
-            Ok(0) => return Err(Error::Invalid("HOST_NAT_STDIN")),
+            Ok(0) => return Err(Error::Host(HostError::NatStdin)),
             Ok(count) => written += count,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -1096,7 +1101,7 @@ fn require_tool_net_admin() -> Result<()> {
     eprintln!(
         "HOST_CHILD_NET_ADMIN_REQUIRED: ip and nft need CAP_NET_ADMIN after exec; use a root service with CAP_NET_ADMIN or configure AmbientCapabilities=CAP_NET_ADMIN. Setting a file capability on bee alone is insufficient."
     );
-    Err(Error::Invalid("HOST_CHILD_NET_ADMIN_REQUIRED"))
+    Err(Error::Host(HostError::ChildNetAdminRequired))
 }
 
 fn child_receives_net_admin(
@@ -1133,7 +1138,7 @@ fn pin_nft() -> Result<File> {
 /// Reads only the priorities the administrator reserved for this family. Other rules need not
 /// have the same shape; at our priorities unfamiliar selectors are collisions, not matches.
 fn existing_rules(desired: &[Rule], snapshot: &Value) -> Result<Vec<Rule>> {
-    let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
+    let malformed = || Error::Host(HostError::SnapshotMalformed);
     let mut found = Vec::new();
     for entry in snapshot.as_array().ok_or_else(malformed)? {
         let entry = entry.as_object().ok_or_else(malformed)?;
@@ -1153,7 +1158,7 @@ fn existing_rules(desired: &[Rule], snapshot: &Value) -> Result<Vec<Rule>> {
             .find(|rule| rule_matches(**rule, entry));
         match rule {
             Some(rule) if !found.contains(rule) => found.push(*rule),
-            _ => return Err(Error::Invalid("HOST_COEXIST_RULE_CONFLICT")),
+            _ => return Err(Error::Host(HostError::CoexistRuleConflict)),
         }
     }
     Ok(found)
@@ -1246,9 +1251,9 @@ fn take(fd: &OwnedFd, buffer: &mut [u8]) -> std::io::Result<usize> {
 }
 
 /// Marks the resource permanently unusable and returns the stable reason.
-fn lost(state: &mut State, code: &'static str) -> Error {
+fn lost(state: &mut State, code: HostError) -> Error {
     state.dead = true;
-    Error::Invalid(code)
+    Error::Host(code)
 }
 
 /// Opens a netlink socket subscribed to link notifications. Non-blocking, close-on-exec, and bound
@@ -1263,7 +1268,7 @@ fn watch() -> Result<OwnedFd> {
         )
     };
     if raw < 0 {
-        return Err(Error::Invalid("HOST_LINK_WATCH"));
+        return Err(Error::Host(HostError::LinkWatch));
     }
     // SAFETY: `raw` was just created here and is not aliased anywhere else.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
@@ -1282,7 +1287,7 @@ fn watch() -> Result<OwnedFd> {
         )
     };
     if bound != 0 {
-        return Err(Error::Invalid("HOST_LINK_WATCH"));
+        return Err(Error::Host(HostError::LinkWatch));
     }
     Ok(fd)
 }
@@ -1293,34 +1298,34 @@ fn scan_links(index: u32, data: &[u8]) -> Result<()> {
     let mut rest = data;
     while !rest.is_empty() {
         if rest.len() < NLMSG_HEADER {
-            return Err(Error::Invalid("HOST_LINK_TRUNCATED"));
+            return Err(Error::Host(HostError::LinkTruncated));
         }
         let length = native_u32(&rest[0..4]) as usize;
         let kind = native_u16(&rest[4..6]);
         if length < NLMSG_HEADER {
-            return Err(Error::Invalid("HOST_LINK_MALFORMED"));
+            return Err(Error::Host(HostError::LinkMalformed));
         }
         if length > rest.len() {
-            return Err(Error::Invalid("HOST_LINK_TRUNCATED"));
+            return Err(Error::Host(HostError::LinkTruncated));
         }
         // Every message is padded to a four-byte boundary, padding included in the datagram.
         let aligned = (length + 3) & !3;
         if aligned > rest.len() {
-            return Err(Error::Invalid("HOST_LINK_TRUNCATED"));
+            return Err(Error::Host(HostError::LinkTruncated));
         }
         match kind {
             NLMSG_NOOP | NLMSG_DONE => {}
-            NLMSG_ERROR => return Err(Error::Invalid("HOST_LINK_ERROR")),
-            NLMSG_OVERRUN => return Err(Error::Invalid("HOST_LINK_OVERRUN")),
+            NLMSG_ERROR => return Err(Error::Host(HostError::LinkError)),
+            NLMSG_OVERRUN => return Err(Error::Host(HostError::LinkOverrun)),
             RTM_NEWLINK => {
                 link_index(&rest[..length])?;
             }
             RTM_DELLINK => {
                 if link_index(&rest[..length])? == index {
-                    return Err(Error::Invalid("HOST_LINK_REMOVED"));
+                    return Err(Error::Host(HostError::LinkRemoved));
                 }
             }
-            _ => return Err(Error::Invalid("HOST_LINK_MALFORMED")),
+            _ => return Err(Error::Host(HostError::LinkMalformed)),
         }
         rest = &rest[aligned..];
     }
@@ -1329,10 +1334,10 @@ fn scan_links(index: u32, data: &[u8]) -> Result<()> {
 
 fn link_index(message: &[u8]) -> Result<u32> {
     if message.len() < NLMSG_HEADER + IFINFOMSG {
-        return Err(Error::Invalid("HOST_LINK_TRUNCATED"));
+        return Err(Error::Host(HostError::LinkTruncated));
     }
     let raw = native_u32(&message[NLMSG_HEADER + 4..NLMSG_HEADER + 8]) as i32;
-    u32::try_from(raw).map_err(|_| Error::Invalid("HOST_LINK_MALFORMED"))
+    u32::try_from(raw).map_err(|_| Error::Host(HostError::LinkMalformed))
 }
 
 /// Netlink writes host integers; the slices above are exactly two or four bytes long.
@@ -1361,7 +1366,7 @@ fn should_restore(written: bool, value: &str) -> bool {
 
 fn netns() -> Result<(u64, u64)> {
     let metadata = std::fs::metadata("/proc/thread-self/ns/net")
-        .map_err(|_| Error::Invalid("HOST_NETNS_UNAVAILABLE"))?;
+        .map_err(|_| Error::Host(HostError::NamespaceUnavailable))?;
     Ok((metadata.dev(), metadata.ino()))
 }
 
@@ -1370,7 +1375,7 @@ fn index_of(name: &str) -> Result<u32> {
     // SAFETY: NUL-terminated C string that outlives the call.
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
     if index == 0 {
-        return Err(Error::Invalid("HOST_TUN_IFINDEX"));
+        return Err(Error::Host(HostError::TunIndex));
     }
     Ok(index)
 }
@@ -1380,13 +1385,13 @@ fn name_of(index: u32) -> Result<String> {
     // SAFETY: the kernel writes at most IFNAMSIZ bytes including the NUL into this live buffer.
     let written = unsafe { libc::if_indextoname(index, buffer.as_mut_ptr()) };
     if written.is_null() {
-        return Err(Error::Invalid("HOST_TUN_IFINDEX"));
+        return Err(Error::Host(HostError::TunIndex));
     }
     // SAFETY: the kernel NUL-terminated the name inside the buffer.
     let name = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) };
     name.to_str()
         .map(str::to_owned)
-        .map_err(|_| Error::Invalid("HOST_TUN_NAME"))
+        .map_err(|_| Error::Host(HostError::TunName))
 }
 
 fn c_name(name: &str) -> Result<std::ffi::CString> {
@@ -1480,7 +1485,7 @@ fn check_args(config: &Config, args: &[String], accepted: Option<&Accepted>) -> 
 }
 
 fn refused() -> Error {
-    Error::Invalid("HOST_COMMAND_REFUSED")
+    Error::Host(HostError::CommandRefused)
 }
 
 /// Whether this argv installs an address or a route, which requires the extra conflict re-check
@@ -1528,9 +1533,9 @@ fn host_prefix(family: &str, text: &str) -> Result<IpAddr> {
 }
 
 fn address_add(address: IpAddr, accepted: Option<&Accepted>) -> Result<()> {
-    let accepted = accepted.ok_or(Error::Invalid("HOST_VIEW_NOT_VALIDATED"))?;
+    let accepted = accepted.ok_or(Error::Host(HostError::ViewNotValidated))?;
     if !accepted.addresses.contains(&address) {
-        return Err(Error::Invalid("HOST_ADDRESS_UNPLANNED"));
+        return Err(Error::Host(HostError::AddressUnplanned));
     }
     if accepted.endpoints.contains(&address) {
         return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
@@ -1541,9 +1546,9 @@ fn address_add(address: IpAddr, accepted: Option<&Accepted>) -> Result<()> {
 /// A route install or withdrawal must name a prefix from the last validated view, and no
 /// endpoint may be captured by it.
 fn route_add(prefix: CidrPrefix, accepted: Option<&Accepted>) -> Result<()> {
-    let accepted = accepted.ok_or(Error::Invalid("HOST_VIEW_NOT_VALIDATED"))?;
+    let accepted = accepted.ok_or(Error::Host(HostError::ViewNotValidated))?;
     if !accepted.routes.contains(&prefix) {
-        return Err(Error::Invalid("HOST_ROUTE_UNPLANNED"));
+        return Err(Error::Host(HostError::RouteUnplanned));
     }
     if accepted
         .endpoints
@@ -1557,7 +1562,7 @@ fn route_add(prefix: CidrPrefix, accepted: Option<&Accepted>) -> Result<()> {
 
 /// Local addresses of every interface except the recorded one, which owns its own objects.
 fn addresses_of(ours: u32, value: &serde_json::Value) -> Result<BTreeSet<IpAddr>> {
-    let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
+    let malformed = || Error::Host(HostError::SnapshotMalformed);
     let links = value.as_array().ok_or_else(malformed)?;
     let mut foreign = BTreeSet::new();
     for link in links {
@@ -1622,7 +1627,7 @@ fn addresses_of(ours: u32, value: &serde_json::Value) -> Result<BTreeSet<IpAddr>
 /// is dropped after its shape was validated, because it cannot capture the prefix. Malformed
 /// entries fail closed.
 fn routes_of(ours: &str, value: &serde_json::Value, ipv6: bool) -> Result<Vec<(IpAddr, u8)>> {
-    let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
+    let malformed = || Error::Host(HostError::SnapshotMalformed);
     let entries = value.as_array().ok_or_else(malformed)?;
     let mut prefixes = Vec::new();
     for entry in entries {
@@ -1706,7 +1711,7 @@ fn forwarding(kind: &str) -> bool {
 
 /// `ip` omits the prefix length of a full-length host route, so a bare address is `/32` or `/128`.
 fn prefix_of(text: &str, ipv6: bool) -> Result<(IpAddr, u8)> {
-    let malformed = || Error::Invalid("HOST_SNAPSHOT_MALFORMED");
+    let malformed = || Error::Host(HostError::SnapshotMalformed);
     let (address, bits) = match text.split_once('/') {
         Some((address, bits)) => (address, bits.parse::<u8>().map_err(|_| malformed())?),
         None => (text, if ipv6 { 128 } else { 32 }),
@@ -1780,21 +1785,21 @@ fn conflicts(
     // 发布的网段里才能转发它,所以这里只查端点。
     for address in addresses {
         if observation.local.contains(address) {
-            return Err(Error::Invalid("HOST_LOCAL_CONFLICT"));
+            return Err(Error::Host(HostError::LocalConflict));
         }
         if observation
             .routes
             .iter()
             .any(|&prefix| covers(prefix, *address))
         {
-            return Err(Error::Invalid("HOST_ROUTE_CONFLICT"));
+            return Err(Error::Host(HostError::RouteConflict));
         }
     }
     // 一条前缀不能吞掉别的接口的本地地址或路由，否则它会把本机真实流量拉进 TUN。
     for route in routes {
         for local in &observation.local {
             if route.contains(*local) {
-                return Err(Error::Invalid("HOST_LOCAL_CONFLICT"));
+                return Err(Error::Host(HostError::LocalConflict));
             }
         }
         if observation
@@ -1802,7 +1807,7 @@ fn conflicts(
             .iter()
             .any(|&prefix| overlaps(prefix, *route))
         {
-            return Err(Error::Invalid("HOST_ROUTE_CONFLICT"));
+            return Err(Error::Host(HostError::RouteConflict));
         }
     }
     Ok(())
@@ -1824,10 +1829,10 @@ fn overlaps(prefix: (IpAddr, u8), other: CidrPrefix) -> bool {
 fn supervise(child: &mut Child, capture: bool, deadline: Instant) -> Result<(ExitStatus, Vec<u8>)> {
     let mut pipe = if capture {
         let Some(pipe) = child.stdout.take() else {
-            return Err(abandon(child, "HOST_IP_SPAWN"));
+            return Err(abandon(child, HostError::IpSpawn));
         };
         if set_nonblocking(&pipe).is_err() {
-            return Err(abandon(child, "HOST_IP_OUTPUT"));
+            return Err(abandon(child, HostError::IpOutput));
         }
         Some(pipe)
     } else {
@@ -1841,14 +1846,14 @@ fn supervise(child: &mut Child, capture: bool, deadline: Instant) -> Result<(Exi
     loop {
         let status = match child.try_wait() {
             Ok(status) => status,
-            Err(_) => return Err(abandon(child, "HOST_IP_WAIT")),
+            Err(_) => return Err(abandon(child, HostError::IpWait)),
         };
         // 先检查退出状态，再读完管道，避免漏掉进程退出前最后写入的数据。
         if let Some(stdout) = &mut pipe {
             match read_bounded(stdout, &mut output) {
                 Ok(true) => pipe = None,
                 Ok(false) => {}
-                Err(_) => return Err(abandon(child, "HOST_IP_OUTPUT")),
+                Err(_) => return Err(abandon(child, HostError::IpOutput)),
             }
         }
         if let Some(status) = status {
@@ -1856,7 +1861,7 @@ fn supervise(child: &mut Child, capture: bool, deadline: Instant) -> Result<(Exi
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(abandon(child, "HOST_IP_DEADLINE"));
+            return Err(abandon(child, HostError::IpDeadline));
         }
         let Some(pidfd) = &pidfd else {
             // 旧内核或受限环境无法使用 pidfd，保留有界轮询。
@@ -1879,7 +1884,7 @@ fn supervise(child: &mut Child, capture: bool, deadline: Instant) -> Result<(Exi
         // SAFETY: 描述符在调用期间有效，负值由 poll 忽略。
         let ready = unsafe { libc::poll(events.as_mut_ptr(), events.len() as _, timeout) };
         if ready < 0 && std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
-            return Err(abandon(child, "HOST_IP_WAIT"));
+            return Err(abandon(child, HostError::IpWait));
         }
     }
 }
@@ -1888,11 +1893,11 @@ fn set_nonblocking(pipe: &ChildStdout) -> Result<()> {
     // SAFETY: fcntl on the live descriptor owned by `pipe`; both commands take no pointer.
     let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
     if flags < 0 {
-        return Err(Error::Invalid("HOST_IP_OUTPUT"));
+        return Err(Error::Host(HostError::IpOutput));
     }
     // SAFETY: as above, with the non-blocking bit added to the current flags.
     if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(Error::Invalid("HOST_IP_OUTPUT"));
+        return Err(Error::Host(HostError::IpOutput));
     }
     Ok(())
 }
@@ -1905,24 +1910,24 @@ fn read_bounded(pipe: &mut ChildStdout, output: &mut Vec<u8>) -> Result<bool> {
             Ok(0) => return Ok(true),
             Ok(length) => {
                 if output.len().saturating_add(length) > SNAPSHOT_LIMIT {
-                    return Err(Error::Invalid("HOST_IP_OUTPUT"));
+                    return Err(Error::Host(HostError::IpOutput));
                 }
                 output.extend_from_slice(&chunk[..length]);
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(false),
-            Err(_) => return Err(Error::Invalid("HOST_IP_OUTPUT")),
+            Err(_) => return Err(Error::Host(HostError::IpOutput)),
         }
     }
 }
 
 /// Kills and reaps without leaving an unreaped child; the caller's reason is kept unless even the
 /// reap fails.
-fn abandon(child: &mut Child, primary: &'static str) -> Error {
+fn abandon(child: &mut Child, primary: HostError) -> Error {
     let _ = child.kill();
     match child.wait() {
-        Ok(_) => Error::Invalid(primary),
-        Err(_) => Error::Invalid("HOST_IP_REAP"),
+        Ok(_) => Error::Host(primary),
+        Err(_) => Error::Host(HostError::IpReap),
     }
 }
 
@@ -1994,7 +1999,8 @@ mod tests {
     fn failure<T>(result: Result<T>) -> &'static str {
         match result {
             Err(Error::Invalid(code)) => code,
-            Err(other) => panic!("expected a stable invalid error, got {other:?}"),
+            Err(Error::Host(reason)) => reason.code(),
+            Err(other) => panic!("expected a host or validation error, got {other:?}"),
             Ok(_) => panic!("expected a refusal"),
         }
     }
@@ -3095,12 +3101,12 @@ priority = 5200";
         resource.index = index + 1;
         assert!(matches!(
             resource.check(),
-            Err(Error::Invalid("HOST_TUN_IFINDEX"))
+            Err(Error::Host(HostError::TunIndex))
         ));
         resource.index = index;
         assert!(matches!(
             resource.check(),
-            Err(Error::Invalid("HOST_TUN_LOST"))
+            Err(Error::Host(HostError::TunLost))
         ));
     }
 
@@ -3113,28 +3119,38 @@ priority = 5200";
     /// and the real `lo` interface. Nothing needs root: the point is which error comes back. A
     /// gate that refuses returns HOST_COMMAND_REFUSED before any child exists; an accepted shape
     /// reaches `execve`, so it can only come back Ok or with the child's own exit code
-    /// (`HOST_IP_TEST`, here EPERM for a link write). Those are the only two outcomes a spawned
+    /// (e.g. EPERM for a link write). Those are the only two outcomes a spawned
     /// child can produce, which is what makes "the gate passed" observable.
     #[test]
     fn run_drives_the_three_subcommand_shapes_without_refusing() {
         let resource = loopback_resource();
         let deadline = Instant::now() + Duration::from_secs(10);
-        for argv in [
-            vec!["link", "set", "dev", "lo", "up"],
-            vec!["-4", "address", "add", "10.7.0.1/32", "dev", "lo"],
-            vec!["-4", "route", "add", "10.7.0.2/32", "dev", "lo"],
+        for (operation, argv) in [
+            (
+                HostError::OwnedIpLinkUp,
+                vec!["link", "set", "dev", "lo", "up"],
+            ),
+            (
+                HostError::OwnedIpAddressAdd,
+                vec!["-4", "address", "add", "10.7.0.1/32", "dev", "lo"],
+            ),
+            (
+                HostError::OwnedIpRouteAdd,
+                vec!["-4", "route", "add", "10.7.0.2/32", "dev", "lo"],
+            ),
         ] {
-            let result = resource.run("HOST_IP_TEST", &words(&argv), deadline);
+            let result = resource.run(operation, &words(&argv), deadline);
             // The regression refused all three before anything was spawned.
             assert!(
-                !matches!(&result, Err(Error::Invalid("HOST_COMMAND_REFUSED"))),
+                !matches!(&result, Err(Error::Host(HostError::CommandRefused))),
                 "{argv:?} must reach the pinned executable, got {result:?}"
             );
             // Reaching exec is the claim: either it ran and succeeded, or it ran and the child
             // reported its own failure. A spawn failure would be HOST_IP_SPAWN, and a missing or
             // replaced object HOST_TUN_*, neither of which may appear here.
             assert!(
-                matches!(&result, Ok(()) | Err(Error::Invalid("HOST_IP_TEST"))),
+                result.is_ok()
+                    || matches!(&result, Err(Error::Host(reason)) if *reason == operation),
                 "{argv:?} must reach a child, got {result:?}"
             );
         }
@@ -3142,11 +3158,11 @@ priority = 5200";
         // passing merely because everything is accepted.
         assert!(matches!(
             resource.run(
-                "HOST_IP_TEST",
+                HostError::OwnedIpLinkUp,
                 &words(&["link", "set", "dev", "other0", "up"]),
                 deadline
             ),
-            Err(Error::Invalid("HOST_COMMAND_REFUSED"))
+            Err(Error::Host(HostError::CommandRefused))
         ));
     }
 

@@ -2,7 +2,7 @@
 
 use super::resource::MaterializedCheck;
 use crate::worker::WorkerReplies;
-use bee_core::{Error, Result};
+use bee_core::{Error, HostError, Result};
 use std::{
     sync::mpsc::{self, SyncSender},
     task::Poll,
@@ -35,7 +35,7 @@ impl HostCheck {
                 while let Ok((generation, request, deadline)) = requests.recv() {
                     let result = request.run(deadline).and_then(|verified| {
                         if Instant::now() >= deadline {
-                            Err(Error::Invalid("HOST_CHECK_DEADLINE"))
+                            Err(Error::Host(HostError::CheckDeadline))
                         } else {
                             Ok(verified)
                         }
@@ -60,9 +60,12 @@ impl HostCheck {
     ) -> Result<()> {
         self.sender
             .as_ref()
-            .ok_or(Error::Invalid("HOST_CHECK_STOPPED"))?
+            .ok_or(Error::Host(HostError::CheckStopped))?
             .try_send((generation, request, deadline))
-            .map_err(|_| Error::Invalid("HOST_CHECK_STOPPED"))
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => Error::Host(HostError::CheckBusy),
+                mpsc::TrySendError::Disconnected(_) => Error::Host(HostError::CheckStopped),
+            })
     }
 
     pub fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {

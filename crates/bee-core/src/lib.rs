@@ -11,6 +11,7 @@ pub mod encoding;
 pub mod firewall;
 pub mod fragment;
 pub mod hop;
+mod host_error;
 pub mod identity;
 pub mod ipam;
 pub mod label;
@@ -35,6 +36,7 @@ pub type NodeId = [u8; 32];
 pub type NetworkId = [u8; 6];
 pub type PathId = [u8; 16];
 pub type EpochId = [u8; 16];
+pub use host_error::HostError;
 pub use peering::{PeerContextId, SessionScope};
 pub use rpc_failure::RpcFailure;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -164,6 +166,8 @@ pub enum Error {
     #[error(transparent)]
     Governance(#[from] management::GovernanceError),
     #[error(transparent)]
+    Host(#[from] HostError),
+    #[error(transparent)]
     Capacity(#[from] CapacityError),
     /// 对外仅显示稳定错误码。底层原因可能含有路径或响应字段。
     #[error("{}", operation.code())]
@@ -192,6 +196,7 @@ impl Error {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Governance(reason) => reason.code(),
+            Self::Host(reason) => reason.code(),
             Self::Capacity(reason) => reason.code(),
             Self::Identifier(reason) => reason.code(),
             Self::Rpc(reason) => reason.reason(),
