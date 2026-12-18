@@ -327,6 +327,7 @@ impl Action {
                         2 => AddressClaimKind::Dynamic,
                         3 => AddressClaimKind::Guest,
                         4 => AddressClaimKind::Vip,
+                        5 => AddressClaimKind::Pinned,
                         _ => return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND")),
                     },
                     generation: u64::from_be_bytes(fixed::<8>(&body[114..122])),

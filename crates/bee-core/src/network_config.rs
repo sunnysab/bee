@@ -626,8 +626,9 @@ fn diff<K: Ord + AsRef<[u8]>, T: PartialEq + Clone>(
 }
 
 /// Compare committed declarations, not time-filtered authorization views. Omission removes
-/// members, node ACLs and reservations; it resets guest/connectivity policies to deny defaults.
-/// Omitted pools are retained because there is no governance action to delete a pool.
+/// members, node ACLs and manual static reservations; it resets guest/connectivity policies
+/// to deny defaults. Omitted pools and root-generated pinned reservations are retained
+/// because declarative files do not own their lifecycle.
 pub fn plan_network_changes(desired: &NetworkConfig, current: &State) -> Result<NetworkPlan> {
     let view = current.declarations()?;
     let current = read_declarations(&view, desired.network, desired.epoch)?;
@@ -715,10 +716,18 @@ pub fn plan_network_declarations(
         Action::SetIpPool,
         |_, _| None,
     );
+    let static_reservations = |rows: &BTreeMap<AddressClaimId, ReserveAddress>| {
+        rows.iter()
+            .filter(|(_, claim)| claim.kind == AddressClaimKind::Static)
+            .map(|(id, claim)| (*id, claim.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let desired_reservations = static_reservations(&desired.ip_reservations);
+    let current_reservations = static_reservations(&current.ip_reservations);
     let reservations = diff(
         "ip_reservations",
-        &desired.ip_reservations,
-        &current.ip_reservations,
+        &desired_reservations,
+        &current_reservations,
         &mut summary,
         Action::ReserveAddress,
         |claim, _| Some(Action::ReleaseAddress(ReleaseAddress { claim: *claim })),

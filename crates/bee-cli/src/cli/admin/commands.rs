@@ -108,8 +108,8 @@ pub(in crate::cli) fn command() -> Command {
 
 fn governance() -> Command {
     use bee_core::management::{
-        ALLOCATE_ADDRESSES, DELEGATE_ADMIN, MANAGE_ACL, MANAGE_IP_POOLS, MANAGE_MEMBERS,
-        MANAGE_PEERING, PUBLISH_SERVICES,
+        ALLOCATE_ADDRESSES, ALLOCATE_OWN_ADDRESS, DELEGATE_ADMIN, MANAGE_ACL, MANAGE_IP_POOLS,
+        MANAGE_MEMBERS, MANAGE_PEERING, PUBLISH_SERVICES,
     };
     let mask_help = format!(
         "权限位
@@ -119,7 +119,8 @@ fn governance() -> Command {
   MANAGE_IP_POOLS {MANAGE_IP_POOLS}
   PUBLISH_SERVICES {PUBLISH_SERVICES}
   MANAGE_PEERING {MANAGE_PEERING}
-  DELEGATE_ADMIN {DELEGATE_ADMIN}"
+  DELEGATE_ADMIN {DELEGATE_ADMIN}
+  ALLOCATE_OWN_ADDRESS {ALLOCATE_OWN_ADDRESS}"
     );
     group("governance", "管理治理操作与离线轮换").subcommands([
         action("head", "读取当前治理头"),

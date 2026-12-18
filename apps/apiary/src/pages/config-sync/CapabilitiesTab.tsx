@@ -20,6 +20,7 @@ const PERMISSIONS: ReadonlyArray<{ name: string; bit: number }> = [
   { name: 'PUBLISH_SERVICES', bit: 16 },
   { name: 'MANAGE_PEERING', bit: 32 },
   { name: 'DELEGATE_ADMIN', bit: 64 },
+  { name: 'ALLOCATE_OWN_ADDRESS', bit: 128 },
 ]
 
 const ACTION_TYPES = [
@@ -310,6 +311,8 @@ function describePermission(name: string): string {
       return '连通性与路径策略'
     case 'DELEGATE_ADMIN':
       return '读取配置与提交'
+    case 'ALLOCATE_OWN_ADDRESS':
+      return '成员申请自身动态地址'
     default:
       return ''
   }

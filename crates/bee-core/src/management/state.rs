@@ -895,6 +895,24 @@ impl State {
         self.iter_claims().collect()
     }
 
+    /// 已被管理员显式释放的静态预留或自动固定记录；运行期自动固定不得重新创建同一地址。
+    pub fn released_static_reservation(
+        &self,
+        realm: RealmId,
+        pool: PoolId,
+        node: NodeId,
+        address: IpAddr,
+    ) -> bool {
+        self.claims.values().any(|entry| {
+            entry.released.is_some()
+                && entry.claim.kind.is_static()
+                && entry.claim.realm == realm
+                && entry.claim.pool == pool
+                && entry.claim.node == node
+                && entry.claim.address == address
+        })
+    }
+
     pub fn iter_claims(&self) -> impl Iterator<Item = AddressClaimView> + '_ {
         self.claims
             .values()
@@ -1327,14 +1345,14 @@ impl State {
                 (!present && self.configured_member_count() >= MAX_MEMBERS)
                     .then_some(CapacityKind::Table(CapacityTable::Members))
             }
-            Action::ReserveAddress(claim) if claim.kind == AddressClaimKind::Static => {
+            Action::ReserveAddress(claim) if claim.kind.is_static() => {
                 let existing = self
                     .claims
                     .iter()
                     .filter(|(id, entry)| {
                         **id != claim.claim
                             && entry.released.is_none()
-                            && entry.claim.kind == AddressClaimKind::Static
+                            && entry.claim.kind.is_static()
                             && entry.claim.realm == claim.realm
                     })
                     .count();

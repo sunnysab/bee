@@ -25,8 +25,8 @@ pub mod issuer;
 
 use crate::identity::{Identity, node_id};
 use crate::management::{
-    self, ALLOCATE_ADDRESSES, AddressClaimId, AddressClaimKind, GovernanceError, OpId, PoolId,
-    PoolKind, PoolView, RealmId, Scope,
+    self, ALLOCATE_ADDRESSES, ALLOCATE_OWN_ADDRESS, AddressClaimId, AddressClaimKind,
+    GovernanceError, OpId, PoolId, PoolKind, PoolView, RealmId, Scope,
 };
 use crate::prefix::Prefix;
 use crate::service::channel::VerifiedGuestContext;
@@ -329,6 +329,16 @@ fn family(address: &IpAddr) -> u8 {
     }
 }
 
+fn member_allocation_permission(mask: u16) -> Option<u16> {
+    if mask & ALLOCATE_OWN_ADDRESS == ALLOCATE_OWN_ADDRESS {
+        Some(ALLOCATE_OWN_ADDRESS)
+    } else if mask & ALLOCATE_ADDRESSES == ALLOCATE_ADDRESSES {
+        Some(ALLOCATE_ADDRESSES)
+    } else {
+        None
+    }
+}
+
 /// One canonical network prefix. Overlap and realm policies live in [`validate_pool`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cidr(Prefix);
@@ -411,8 +421,8 @@ impl Cidr {
 }
 
 /// A submitted in-memory pool. For an ordinary Dynamic claim `authority_proof` must be a
-/// current Root grant of `allocate_addresses` on exactly this pool; for a Guest claim it
-/// is that cap's [`guest_proof`] reference instead.
+/// current Root grant of `allocate_own_address` or `allocate_addresses` on exactly this
+/// pool; for a Guest claim it is that cap's [`guest_proof`] reference instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Allocation {
     pub pool: PoolId,
@@ -1056,10 +1066,11 @@ impl State {
         }
         let key = Key::of(&claim);
         if governance.claims().iter().any(|entry| {
-            entry.kind == AddressClaimKind::Static
-                && entry.node == claim.node
-                && entry.pool == claim.pool
+            entry.kind.is_static()
                 && entry.valid_until > self.wall
+                && entry.realm == claim.realm
+                && ((entry.node == claim.node && entry.pool == claim.pool)
+                    || entry.address == claim.address)
         }) {
             return Err(Error::Invalid("MANAGEMENT_STATIC_PINNED"));
         }
@@ -1175,12 +1186,12 @@ impl State {
             .into_iter()
             .filter(|pool| pool.realm == self.realm && pool.kind == PoolKind::Member)
             .filter_map(|pool| {
-                let authority_proof = governance.capability_for(
-                    principal,
-                    ALLOCATE_ADDRESSES,
-                    Scope::Resource(pool.pool.resource()),
-                    wall,
-                )?;
+                let scope = Scope::Resource(pool.pool.resource());
+                let authority_proof = governance
+                    .capability_for(principal, ALLOCATE_OWN_ADDRESS, scope, wall)
+                    .or_else(|| {
+                        governance.capability_for(principal, ALLOCATE_ADDRESSES, scope, wall)
+                    })?;
                 Some(Allocation {
                     pool: pool.pool,
                     authority_proof: authority_proof.into(),
@@ -1290,16 +1301,15 @@ impl State {
                 if grant.subject != author {
                     return Err(Error::Governance(GovernanceError::ProofSubjectMismatch));
                 }
-                if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
-                    return Err(Error::Governance(GovernanceError::MissingPermission));
-                }
+                let permission = member_allocation_permission(grant.mask)
+                    .ok_or(Error::Governance(GovernanceError::MissingPermission))?;
                 if !covers(grant.scope, Scope::Resource(allocation.pool.resource())) {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 let mut limit = grant.expires;
                 if let Some(expiry) = governance.permission_expiry(
                     author,
-                    ALLOCATE_ADDRESSES,
+                    permission,
                     Scope::Resource(allocation.pool.resource()),
                     wall,
                 ) {
@@ -1378,12 +1388,19 @@ impl State {
             state.tick(governance, wall, now)?;
         }
         let current = refreshed.as_ref().unwrap_or(self);
+        let reservations: Vec<_> = governance
+            .claims()
+            .into_iter()
+            .filter(|claim| {
+                claim.kind.is_static() && claim.realm == self.realm && claim.valid_until > self.wall
+            })
+            .collect();
         // A missing floor stays missing: a synthetic zero-generation placeholder must
         // never reach the image, because it is no claim a successor could honor.
         let floor = current.floors.get(&key).copied();
         let previous_attempt = floor.map_or(0, |floor| floor.attempt);
         let (address, attempt) =
-            current.proposal_address(&cidr, &key, previous_attempt, preference)?;
+            current.proposal_address(&cidr, &key, previous_attempt, preference, &reservations)?;
         let policy_epoch = self
             .policy_epoch(governance, allocation.pool)
             .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))?;
@@ -1710,7 +1727,7 @@ impl State {
         let mut live: BTreeMap<AddressClaimId, AddressClaim> = BTreeMap::new();
         if !governance.is_unavailable() {
             for view in governance.claims() {
-                if view.kind != AddressClaimKind::Static || view.realm != self.realm {
+                if !view.kind.is_static() || view.realm != self.realm {
                     continue;
                 }
                 let claim = AddressClaim {
@@ -2169,16 +2186,15 @@ impl State {
                 if grant.subject != principal {
                     return Err(Error::Governance(GovernanceError::ProofSubjectMismatch));
                 }
-                if grant.mask & ALLOCATE_ADDRESSES != ALLOCATE_ADDRESSES {
-                    return Err(Error::Governance(GovernanceError::MissingPermission));
-                }
+                let permission = member_allocation_permission(grant.mask)
+                    .ok_or(Error::Governance(GovernanceError::MissingPermission))?;
                 if !covers(grant.scope, Scope::Resource(claim.pool.resource())) {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 let mut limit = grant.expires;
                 if let Some(expiry) = governance.permission_expiry(
                     principal,
-                    ALLOCATE_ADDRESSES,
+                    permission,
                     Scope::Resource(claim.pool.resource()),
                     wall,
                 ) {
@@ -2299,12 +2315,13 @@ impl State {
         key: &Key,
         attempt: u8,
         preference: DynamicPreference,
+        reservations: &[management::AddressClaimView],
     ) -> Result<(IpAddr, u8)> {
         let previous = self.current(key);
         let current = previous.filter(|slot| slot.phase.live());
         if let Some(ip) = preference.preferred {
             // 自己的当前声明不妨碍原位续租。
-            if self.occupied(ip, Some(key)) {
+            if self.occupied(ip, Some(key), reservations) {
                 if preference.strict {
                     return Err(Error::Invalid("MANAGEMENT_PREFERRED_IP_CONFLICT"));
                 }
@@ -2320,22 +2337,37 @@ impl State {
             }
         }
         if let Some(slot) = current
-            && (preference.preferred.is_none() || !self.occupied(slot.claim.address, Some(key)))
+            && (preference.preferred.is_none()
+                || !self.occupied(slot.claim.address, Some(key), reservations))
         {
             return Ok((slot.claim.address, attempt));
         }
-        self.candidate(cidr, key, attempt)
+        self.candidate(cidr, key, attempt, reservations)
     }
 
-    fn occupied(&self, address: IpAddr, except: Option<&Key>) -> bool {
+    fn occupied(
+        &self,
+        address: IpAddr,
+        except: Option<&Key>,
+        reservations: &[management::AddressClaimView],
+    ) -> bool {
         self.claims.values().any(|slot| {
             slot.claim.address == address
                 && slot.phase.live()
                 && (slot.source == Source::Static || except != Some(&Key::of(&slot.claim)))
+        }) || reservations.iter().any(|claim| {
+            claim.address == address
+                && except.is_none_or(|key| claim.node != key.node || claim.pool != key.pool)
         })
     }
 
-    fn candidate(&self, cidr: &Cidr, key: &Key, attempt: u8) -> Result<(IpAddr, u8)> {
+    fn candidate(
+        &self,
+        cidr: &Cidr,
+        key: &Key,
+        attempt: u8,
+        reservations: &[management::AddressClaimView],
+    ) -> Result<(IpAddr, u8)> {
         let mut attempt = attempt;
         while attempt < MAX_ATTEMPTS {
             attempt += 1;
@@ -2352,7 +2384,7 @@ impl State {
             }
             hash.update(&[attempt]);
             let address = cidr.candidate(hash.finalize().as_bytes())?;
-            if !self.occupied(address, None) {
+            if !self.occupied(address, None, reservations) {
                 return Ok((address, attempt));
             }
         }

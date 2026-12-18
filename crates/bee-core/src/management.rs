@@ -68,8 +68,10 @@ pub const MANAGE_IP_POOLS: u16 = 8;
 pub const PUBLISH_SERVICES: u16 = 16;
 pub const MANAGE_PEERING: u16 = 32;
 pub const DELEGATE_ADMIN: u16 = 64;
+/// 仅允许成员为自己申请动态成员地址，不授予静态预留、释放或访客地址管理能力。
+pub const ALLOCATE_OWN_ADDRESS: u16 = 128;
 /// The only permission bits that exist; a mask must be a non-empty subset of this.
-pub const PERMISSIONS: u16 = 0x7f;
+pub const PERMISSIONS: u16 = 0xff;
 
 /// RPC 与 TOML 共用领域类型的文本表示。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -175,6 +177,14 @@ pub enum AddressClaimKind {
     Dynamic = 2,
     Guest = 3,
     Vip = 4,
+    Pinned = 5,
+}
+
+impl AddressClaimKind {
+    /// 根确认的持久地址声明：手工静态预留或运行期自动固定。
+    pub fn is_static(self) -> bool {
+        matches!(self, Self::Static | Self::Pinned)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,7 +281,7 @@ pub struct ReserveAddress {
 pub fn reservations_fit<'a>(claims: impl IntoIterator<Item = &'a ReserveAddress>) -> bool {
     let mut counts = std::collections::BTreeMap::new();
     for claim in claims {
-        if claim.kind == AddressClaimKind::Static {
+        if claim.kind.is_static() {
             let count = counts.entry(claim.realm).or_insert(0usize);
             *count += 1;
             if *count > crate::ipam::MAX_STATIC_RESERVATIONS_PER_REALM {

@@ -102,6 +102,7 @@ enum AddressClaimKindName {
     Dynamic,
     Guest,
     Vip,
+    Pinned,
 }
 
 #[derive(Deserialize)]
@@ -503,7 +504,7 @@ pub fn export_declarations(
     section(
         &mut doc,
         "ip_reservations",
-        "网络地址保留记录；省略既有记录会计划释放。",
+        "网络地址保留记录；省略手工静态记录会计划释放，自动固定记录由运行时保留。",
         c.ip_reservations.values().map(|c| {
             row([
                 ("claim", value(c.claim.to_string())),
@@ -518,6 +519,7 @@ pub fn export_declarations(
                         AddressClaimKind::Dynamic => "dynamic",
                         AddressClaimKind::Guest => "guest",
                         AddressClaimKind::Vip => "vip",
+                        AddressClaimKind::Pinned => "pinned",
                     }),
                 ),
                 ("generation", unsigned(c.generation)),

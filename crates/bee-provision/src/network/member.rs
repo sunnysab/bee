@@ -8,7 +8,7 @@ use bee_core::{
     identity::{network_id, node_id},
     ipam::Cidr,
     management::{
-        ALLOCATE_ADDRESSES, Action, AddMember, AddressClaimKind, GrantCapability, Op,
+        ALLOCATE_OWN_ADDRESS, Action, AddMember, AddressClaimKind, GrantCapability, Op,
         OperationClaims, PERMANENT, PoolKind, ReserveAddress, Scope, State, principal_id,
     },
     membership::{Ticket, TicketClaims},
@@ -271,6 +271,7 @@ fn issue(
                     }),
                 ]
             }
+            None if !member.data => vec![Action::AddMember(member)],
             None => {
                 if !state
                     .pools()
@@ -283,7 +284,7 @@ fn issue(
                     Action::AddMember(member),
                     Action::GrantCapability(GrantCapability {
                         subject: principal_id(&subject),
-                        mask: ALLOCATE_ADDRESSES,
+                        mask: ALLOCATE_OWN_ADDRESS,
                         scope: Scope::Network,
                         not_before: now,
                         expires: PERMANENT,
@@ -315,9 +316,7 @@ fn issue(
     let address = state
         .claims()
         .into_iter()
-        .find(|claim| {
-            claim.node == node && claim.realm == realm && claim.kind == AddressClaimKind::Static
-        })
+        .find(|claim| claim.node == node && claim.realm == realm && claim.kind.is_static())
         .map(|claim| claim.address);
     let revision = reserve_revision(&directory, &node, refresh)?;
     let (invite, certificate) = issue_tickets(

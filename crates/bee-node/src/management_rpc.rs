@@ -550,7 +550,8 @@ names!(
         Static,
         Dynamic,
         Guest,
-        Vip
+        Vip,
+        Pinned
     }
 );
 names!(
