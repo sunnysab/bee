@@ -251,6 +251,38 @@ dig @127.0.0.1 -p 15359 laptop.sunnysab.bee AAAA +tcp
 
 服务用 `bee admin dns set-service --service ID --name NAME` 命名，使用相同签名选项。Linux 只发布本机已启动、有有效授权和健康后端的 TCP 代理，按实际监听地址族回答 `NAME.<域>` 和 `NAME.svc.<域>`，SRV 使用代理虚拟端口。设置名称不会启动代理或授予访问权限。Windows 成员不提供服务代理。
 
+### 让系统解析 Bee 域名
+
+先确认直接查询 Bee 监听地址能得到预期结果，再配置系统分域。分域规则由本机管理员管理。网络域名、TUN 名或监听地址变化后，需要同步修改本机规则。不要把 Bee 设置为默认 DNS。
+
+Linux 上，使用 `bee@实例名.service`、`systemd-resolved` 和 glibc 的 `nss-resolve` 时，可安装[分域服务模板](../packaging/systemd/bee-dns@.service)。要求 `/etc/nsswitch.conf` 的 `hosts:` 在 `dns` 之前包含 `resolve`，且该 TUN 仅由 Bee 使用。停止分域服务会撤销该接口的 resolved 设置。若另有程序占用 53 端口，先确认 resolved 可关闭存根监听（`DNSStubListener=no`）且 `/etc/resolv.conf` 不依赖该存根。不要覆盖已有解析器配置。
+
+以下示例从仓库根目录执行，要求 `bee@sunnysab.service` 正在运行，TUN 名为 `bee`，实例监听 `127.0.0.1:15359`。先检查目标文件不存在：
+
+```bash
+sudo install -Dm644 packaging/systemd/bee-dns@.service /etc/systemd/system/bee-dns@.service
+sudo install -d -m755 /etc/bee/dns.d
+printf '%s\n' BEE_LINK=bee BEE_DOMAIN=sunnysab.bee BEE_DNS=127.0.0.1:15359 |
+  sudo tee /etc/bee/dns.d/sunnysab.conf >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl enable --now bee-dns@sunnysab.service
+resolvectl status bee
+getent ahosts laptop.sunnysab.bee
+```
+
+`resolvectl status bee` 应显示 `~sunnysab.bee` 和 `Default Route: no`。用 `getent` 或 `ping` 验证普通应用的解析路径。直接读取 `/etc/resolv.conf` 的程序（如未指定服务器的 `dig`）可能绕过 NSS。停用时执行 `sudo systemctl disable --now bee-dns@sunnysab.service`。
+
+Windows 上，为 Bee 选择未被占用的回环地址和 53 端口，例如 `127.0.0.97:53`。确认没有冲突的 NRPT 规则后，在管理员 PowerShell 中执行：
+
+```powershell
+Resolve-DnsName workstation.sunnysab.bee -Server 127.0.0.97 -Type A -DnsOnly
+Add-DnsClientNrptRule -Namespace '.sunnysab.bee' -NameServers '127.0.0.97' -Comment 'Bee: sunnysab' -PassThru
+Get-DnsClientNrptPolicy -Effective
+[Net.Dns]::GetHostAddresses('workstation.sunnysab.bee')
+```
+
+NRPT 规则会在成员退出后保留。停用时用 `Get-DnsClientNrptRule` 核对创建时返回的规则 ID，再用 `Remove-DnsClientNrptRule -Name <规则 ID>` 移除该条规则。
+
 ## IP 桥接范围
 
 TCP 使用 Service 权限检查；UDP、ICMP 使用节点 L3 授权，受管成员还需有效成员、地址和租约，往返需要双向允许。TCP 端口规则不自动限制同号 UDP。IPv4 仅支持无选项、未分片的基础头；IPv6 仅支持直接 TCP、UDP、ICMPv6，不遍历扩展头。ICMP 支持 echo、不可达、超时、参数错误及 IPv6 packet too big，不支持重定向与邻居或路由器发现。
