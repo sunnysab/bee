@@ -1,6 +1,7 @@
 //! 网络声明的差异和逐项提交结果。保留配置节名，方便对照 TOML。
+use super::governance::SubmitOutcome;
+use bee::OperationState;
 use bee_core::network_config::NetworkPlanSummary;
-use serde_json::Value;
 use std::io::{self, Write};
 
 pub(super) fn network_plan(out: &mut impl Write, summary: &NetworkPlanSummary) -> io::Result<()> {
@@ -25,7 +26,10 @@ pub(super) fn network_plan(out: &mut impl Write, summary: &NetworkPlanSummary) -
     Ok(())
 }
 
-pub(super) fn network_apply(summary: &NetworkPlanSummary, operations: &[Value]) -> io::Result<()> {
+pub(super) fn network_apply(
+    summary: &NetworkPlanSummary,
+    operations: &[SubmitOutcome],
+) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if operations.is_empty() {
         writeln!(out, "网络配置未变化，无需提交。")?;
@@ -34,27 +38,27 @@ pub(super) fn network_apply(summary: &NetworkPlanSummary, operations: &[Value]) 
     }
     network_plan(&mut out, summary)?;
     for op in operations {
-        let state = match op["state"].as_str() {
-            Some("queued") => "已排队",
-            Some("committed") if op["committed"] == true => "已提交",
+        let state = match (op.state(), op.committed()) {
+            (OperationState::Queued, _) => "已排队",
+            (OperationState::Committed, true) => "已提交",
             _ => "未知",
         };
         writeln!(
             out,
             "操作 {}  {state}  治理视图就绪 {}  内核路由版本可用 {}",
-            op["op_id"].as_str().unwrap_or("未知"),
-            flag(&op["materialized"]),
-            flag(&op["business_materialized"])
+            op.op_id(),
+            flag(op.materialized()),
+            flag(op.business_materialized())
         )?;
-        if let Some(id) = op["commit"]["commit_id"].as_str() {
+        if let Some(id) = op.commit_id() {
             writeln!(out, "  提交 ID  {id}")?;
         }
     }
     Ok(())
 }
 
-fn flag(value: &Value) -> &'static str {
-    match value.as_bool() {
+fn flag(value: Option<bool>) -> &'static str {
+    match value {
         Some(true) => "是",
         Some(false) => "否",
         None => "未知",

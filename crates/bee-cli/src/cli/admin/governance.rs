@@ -82,7 +82,7 @@ struct Writer {
     timeout: u32,
 }
 
-enum SubmitOutcome {
+pub(super) enum SubmitOutcome {
     Submission {
         submission: Submission,
         external_root_required: bool,
@@ -91,21 +91,21 @@ enum SubmitOutcome {
 }
 
 impl SubmitOutcome {
-    fn committed(&self) -> bool {
+    pub(super) fn committed(&self) -> bool {
         match self {
             Self::Submission { submission, .. } => submission.committed(),
             Self::Status(status) => status.committed,
         }
     }
 
-    fn state(&self) -> OperationState {
+    pub(super) fn state(&self) -> OperationState {
         match self {
             Self::Submission { submission, .. } => submission.state(),
             Self::Status(status) => status.state,
         }
     }
 
-    fn commit_id(&self) -> Option<CommitId> {
+    pub(super) fn commit_id(&self) -> Option<CommitId> {
         match self {
             Self::Submission {
                 submission: Submission::Status(status),
@@ -116,6 +116,41 @@ impl SubmitOutcome {
                 ..
             } => None,
             Self::Status(status) => status.commit.map(|commit| commit.commit_id),
+        }
+    }
+
+    pub(super) fn op_id(&self) -> OpId {
+        match self {
+            Self::Submission { submission, .. } => submission.op_id(),
+            Self::Status(status) => status.op_id,
+        }
+    }
+
+    pub(super) fn materialized(&self) -> Option<bool> {
+        match self {
+            Self::Submission {
+                submission: Submission::Status(status),
+                ..
+            }
+            | Self::Status(status) => Some(status.materialized),
+            Self::Submission {
+                submission: Submission::Queued(_),
+                ..
+            } => None,
+        }
+    }
+
+    pub(super) fn business_materialized(&self) -> Option<bool> {
+        match self {
+            Self::Submission {
+                submission: Submission::Status(status),
+                ..
+            }
+            | Self::Status(status) => Some(status.business_materialized),
+            Self::Submission {
+                submission: Submission::Queued(_),
+                ..
+            } => None,
         }
     }
 
@@ -567,11 +602,7 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
                 &json!({"state":state,"operations":operations,"summary":plan.summary}),
             )
         } else {
-            let operations: Vec<Value> = outcomes
-                .iter()
-                .map(SubmitOutcome::value)
-                .collect::<Result<_>>()?;
-            super::display::network_apply(&plan.summary, &operations)
+            super::display::network_apply(&plan.summary, &outcomes)
                 .map_err(|error| CliError(format!("MANAGEMENT_RESULT_UNDELIVERED: {error}"), 4))
         }
     })();
