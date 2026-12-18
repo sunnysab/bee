@@ -357,8 +357,18 @@ fn existing_op(text: &str) -> Result<OpId> {
     Ok(op)
 }
 
-fn firewall_action(args: &mut Args<'_>, remove: bool) -> Result<Action> {
-    let context = decode(args.get("--context")?).map_err(|_| BAD)?;
+fn firewall_action(args: &mut Args<'_>, remove: bool, head: &GovernanceHead) -> Result<Action> {
+    let members = args.flag("--members");
+    let member_context = bee_core::SessionScope::Member(head.network).bytes();
+    let context = if members {
+        member_context
+    } else {
+        let context = decode(args.get("--context")?).map_err(|_| BAD)?;
+        if context == member_context {
+            return Err(BAD.into());
+        }
+        context
+    };
     if remove {
         let action = Action::RemoveFirewallRule(gov::RemoveFirewallRule {
             context,
@@ -390,9 +400,9 @@ fn firewall_action(args: &mut Args<'_>, remove: bool) -> Result<Action> {
         "icmp" | "icmp-echo" => (58, 128),
         _ => return Err(BAD.into()),
     };
-    let direction = match args.get("--direction")? {
-        "local-to-remote" => Direction::LocalToRemote,
-        "remote-to-local" => Direction::RemoteToLocal,
+    let direction = match (members, args.take("--direction")) {
+        (true, None) | (false, Some("local-to-remote")) => Direction::LocalToRemote,
+        (false, Some("remote-to-local")) => Direction::RemoteToLocal,
         _ => return Err(BAD.into()),
     };
     let src_ports = firewall_ports(args.take("--source-ports"))?;
@@ -453,8 +463,8 @@ fn governance_action(
     head: &GovernanceHead,
 ) -> Result<Action> {
     let action = match words {
-        ["firewall", "set"] => return firewall_action(args, false),
-        ["firewall", "remove"] => return firewall_action(args, true),
+        ["firewall", "set"] => return firewall_action(args, false, head),
+        ["firewall", "remove"] => return firewall_action(args, true, head),
         [
             "peering",
             command @ ("approve" | "transit-approve" | "transit-revoke"),

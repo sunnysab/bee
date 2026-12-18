@@ -1190,6 +1190,12 @@ impl State {
                 if scope != Scope::Network {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
+                // 本网只有一份策略，源、目的按连接发起方向填写，与执行检查的端点无关。
+                if put.rule.context == crate::SessionScope::Member(self.network).bytes()
+                    && put.rule.init_direction != crate::firewall::Direction::LocalToRemote
+                {
+                    return Err(Error::Invalid("MANAGEMENT_BAD_FIREWALL_DIRECTION"));
+                }
                 if put.rule.valid_until != PERMANENT && put.rule.valid_until <= at {
                     return Err(Error::Invalid("MANAGEMENT_BAD_RULE_TERM"));
                 }

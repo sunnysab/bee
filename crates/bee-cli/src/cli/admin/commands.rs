@@ -199,16 +199,26 @@ fn guest() -> Command {
 }
 
 fn firewall() -> Command {
-    group("firewall", "管理跨网防火墙规则").subcommands([
+    let members = || flag("--members").help("对本网成员间的 IP 流量按发起方向执行有状态规则");
+    let context = || {
+        option("--context", "HEX")
+            .required_unless_present("--members")
+            .conflicts_with("--members")
+            .help("跨网网关对的上下文 ID")
+    };
+    group("firewall", "管理本网成员和跨网防火墙规则").subcommands([
         action("list", "列出已提交的规则"),
         signed(action("set", "提交防火墙规则")).args([
-            required("--context", "HEX"),
+            members(),
+            context(),
             flag("--new-rule")
                 .required_unless_present("--rule")
                 .conflicts_with("--rule"),
             option("--rule", "ID").requires("--expected-op"),
             option("--expected-op", "OP_ID").requires("--rule"),
-            required("--direction", "DIRECTION")
+            option("--direction", "DIRECTION")
+                .required_unless_present("--members")
+                .conflicts_with("--members")
                 .value_parser(["local-to-remote", "remote-to-local"]),
             required("--source", "CIDR"),
             required("--destination", "CIDR"),
@@ -223,7 +233,8 @@ fn firewall() -> Command {
             option("--destination-ports", "RANGE"),
         ]),
         signed(action("remove", "删除防火墙规则")).args([
-            required("--context", "HEX"),
+            members(),
+            context(),
             required("--rule", "ID"),
             required("--expected-op", "OP_ID"),
         ]),
