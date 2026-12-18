@@ -149,9 +149,11 @@ Rust 客户端的 `Client::status()` 返回完整 `NodeStatusResponse`，平台�
 
 成员表最多容纳 256 个未删除的声明，过期后仍需显式移除才释放名额。移除历史保留在签名快照内。可以预先为未入网节点配置连接策略，只有有效成员才能使用。
 
-普通成员地址按节点计数，IPv4 与 IPv6 共用一个名额，可用节点数与成员表上限一致（256）。访客另计，最多 32 个节点。IPAM 按地址域核算 512 KiB 预算，固定开销 80 字节，每条地址声明 255 字节，每条防止旧代重新生效的记录 130 字节。静态地址从治理状态恢复，只占运行时预算，无需重复写盘。每个地址域最多预留 2055 条静态声明，实际可用数量还取决于动态声明和旧代记录。释放的静态预留只占治理历史空间。
+普通成员地址按节点计数，IPv4 与 IPv6 共用一个名额，可用节点数与成员表上限一致（256）。访客另计，最多 32 个节点。IPAM 按地址域核算 512 KiB 预算，固定开销 80 字节，每条地址声明 255 字节，每条防止旧代重新生效的记录 130 字节。静态和自动固定地址从治理状态恢复，只占运行时预算，无需重复写盘。每个地址域最多预留 2055 条静态声明，实际可用数量还取决于动态声明和旧代记录。释放的静态预留只占治理历史空间。
 
-扩容前须先升级所有副本。旧版 IPAM 合计最多 1024 条声明和旧代记录。旧版成员表会计入移除记录，连接策略最多 256 条。旧版普通成员地址最多同时覆盖 128 个节点。旧版报文 ACL 最多 256 条，跨网防火墙曾按全网或单个跨网关系限制 256 条，部分版本也计入已删除的规则。旧版分别限制 128 个作者、512 条授权和撤销、1024 条节点 ACL、路径策略和跨网批准、64 条访客策略及 16 个地址池。旧节点可能拒绝后续提交或无法恢复检查点。
+成员移除不会自动释放其 `static` 或 `pinned` 地址预留；该地址仍阻止其他节点动态占用，并在原成员重新加入时继续有效。需要释放时，手工 `static` 预留可从声明文件移除或执行 `ipam release`，自动 `pinned` 预留执行 `bee admin ipam release`；释放后地址才可由其他成员重新申请。
+
+扩容前须先升级所有副本。旧版 IPAM 合计最多 1024 条声明和旧代记录。旧版成员表会计入移除记录，连接策略最多 256 条。旧版普通成员地址最多同时覆盖 128 个节点。旧版报文 ACL 最多 256 条，跨网防火墙曾按全网或单个跨网关系限制 256 条，部分版本也计入已删除的规则。旧版分别限制 128 个作者、512 条授权和撤销、1024 条节点 ACL、路径策略和跨网批准、64 条访客策略及 16 个地址池。旧节点可能拒绝后续提交或无法恢复检查点。使用 `ALLOCATE_OWN_ADDRESS` 和 `pinned` 自动固定前须先升级所有节点，旧版本无法解析新增权限位或声明类型。
 
 材料预算为 4 MiB，镜像使用 8 MiB 存储槽，扣除槽头后可用 8,388,564 字节。两者都必须留有空间。压缩会清除旧提交日志，按实际保留的事实行重新计算材料用量。每条操作的历史索引仍会保留。已进入 `capacity` 状态的节点不能再压缩，处理步骤见[运维](operations.md#治理日志容量与前向兼容)。
 
@@ -214,7 +216,7 @@ Rust 客户端的 `Client::status()` 返回完整 `NodeStatusResponse`，平台�
 
 `bee admin acl evaluate SUBJECT node:DESTINATION` 查询两个节点之间的授权。RPC 必须同时提供 `target_node` 和对应的节点资源 ID。双方都必须是有效的数据成员。显式拒绝优先，没有显式规则时只有不同的同组成员默认互通。单独查询资源 ID 只评估显式规则。组内互通不会授予服务或访客资源权限，也不会绕过报文过滤。
 
-`bee admin network apply` 逐项提交。更新组号时先退出原组，完成 ACL 更新后再加入新组，避免交换组号时短暂互通。一次换组可能包含两次成员写入。若中途失败，成员可能处于未分组状态。检查已提交的操作和当前成员声明后再继续。
+`bee admin network apply` 逐项提交。更新组号时先退出原组，完成 ACL 更新后再加入新组，避免交换组号时短暂互通。一次换组可能包含两次成员写入。若中途失败，成员可能处于未分组状态。检查已提交的操作和当前成员声明后再继续。声明文件中的 `ip_reservations` 只比较手工 `static` 记录：省略手工 `static` 记录会计划释放；根节点自动写入的 `pinned` 记录由运行时管理，导出可见，但省略或写入声明文件不会自动删除它，需显式执行 `bee admin ipam release`。把导出的 `pinned` 记录改为 `static` 并应用可将其转为手工静态预留。
 
 `bee admin member add|remove` 保留 `--signer`、委派 `--proof` 和 `--wait [--timeout MS]`；`member list` 仍读 `members.list`，不发送 key。
 
@@ -222,7 +224,7 @@ Rust 客户端的 `Client::status()` 返回完整 `NodeStatusResponse`，平台�
 
 `bee admin governance grant-capability` 和 `revoke-capability` 使用现有 `management.prepare_op` / `management.submit_op`：前者编码 `grant_capability`，后者以 `--capability` 指定原授权的 OpId。两者沿用 `--signer`、`--admin-key`、`--socket`、委派签名的 `--proof OP_ID`、生成的幂等 key、`--wait [--timeout MS]` 和 `--json`。返回的 `op_id` 与 `committed` / `state` 表示提案状态；等待提交不代表地址已经物化。撤销只允许治理根或满足范围、祖先约束的委派签名者。
 
-`--subject` 是 32 字节 principal ID，即 BLAKE3(`mesh-principal-v1\0` || Ed25519 公钥)，不是 NodeID，也不是公钥。`--mask` 是权限位的十进制组合，详见 `grant-capability --help`；例如 `ALLOCATE_ADDRESSES` 是 4。范围必须在 `--scope-network` 和 `--scope-resource`（16 字节资源 ID）中选一个。`--not-before` 和 `--expires` 是 Unix 秒，默认分别为当前时间和 `never`；委派授权不得超出 proof 的权限、范围和期限。
+`--subject` 是 32 字节 principal ID，即 BLAKE3(`mesh-principal-v1\0` || Ed25519 公钥)，不是 NodeID，也不是公钥。`--mask` 是权限位的十进制组合，详见 `grant-capability --help`；`ALLOCATE_ADDRESSES` 是 4，用于管理地址池预留、释放和访客地址；`ALLOCATE_OWN_ADDRESS` 是 128，只允许成员为自己申请动态成员地址。范围必须在 `--scope-network` 和 `--scope-resource`（16 字节资源 ID）中选一个。`--not-before` 和 `--expires` 是 Unix 秒，默认分别为当前时间和 `never`；委派授权不得超出 proof 的权限、范围和期限。
 
 例如，在受管网络的管理 socket 所在主机，准备好治理根身份文件、目标成员公钥派生的 principal ID 和非零 16 字节池 ID；管理员身份必须与节点配置的管理公钥匹配。以下变量替换成实际值：
 
@@ -231,11 +233,11 @@ ADMIN=/secure/root.identity
 PRINCIPAL=member-principal-id-hex
 POOL=pool-id-hex
 bee admin ipam set-pool --admin-key "$ADMIN" --signer "$ADMIN" --pool "$POOL" --cidr 10.88.0.0/24 --kind member --lease-secs 3600 --wait
-bee admin governance grant-capability --admin-key "$ADMIN" --signer "$ADMIN" --subject "$PRINCIPAL" --mask 4 --scope-network --wait
+bee admin governance grant-capability --admin-key "$ADMIN" --signer "$ADMIN" --subject "$PRINCIPAL" --mask 128 --scope-network --wait
 bee admin ipam addresses --admin-key "$ADMIN" --json
 ```
 
-地址自动分配还要求目标是具备 data 权限的有效治理成员，以及运行节点具备相应条件；列表只反映本机地址视图。若管理 socket 使用其他路径，所有命令加 `--socket PATH`。需要撤销时，以授权结果的 `op_id` 执行 `bee admin governance revoke-capability --admin-key "$ADMIN" --signer "$ADMIN" --capability "$GRANT_OP_ID" --wait`。
+上面的 `--mask 128` 只授予成员为自身申请动态地址的权限；需要管理静态预留或访客地址时再授予 `ALLOCATE_ADDRESSES`（4）。地址自动分配还要求目标是具备 data 权限的有效治理成员，以及运行节点具备相应条件；列表只反映本机地址视图。若管理 socket 使用其他路径，所有命令加 `--socket PATH`。需要撤销时，以授权结果的 `op_id` 执行 `bee admin governance revoke-capability --admin-key "$ADMIN" --signer "$ADMIN" --capability "$GRANT_OP_ID" --wait`。
 
 ### 观测
 

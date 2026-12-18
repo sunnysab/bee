@@ -22,7 +22,7 @@
 | `control_socket` | 必填的本地控制 socket 绝对路径 |
 | `host_config` | 可选的宿主配置绝对路径；仅 host 模式加载 |
 | `[management]` | 必填的治理状态配置：`state_file`、`root`、`epoch`、`realm`；可选 `signer_file` 和 `initialize` |
-| `[auto_claim]` | 自动申请地址的策略，包括 `enabled`、`prefer_v4`、`prefer_v6`、`strict_preferred` |
+| `[auto_claim]` | 自动申请地址的策略，包括 `enabled`、`prefer_v4`、`prefer_v6`、`strict_preferred`、`auto_pin` |
 | `admin_socket`、`admin_public_key`、`admin_local_operator`、`admin_authority`、`admin_audit`、`admin_audit_rotate_segments`、`admin_audit_dir` | 本地管理 socket、签名权限及审计，见[管理 API](management-api.md) |
 | `packet_acl` | 本机 IP 包规则；网络规则经治理确认 |
 | `guest_bind`、`exposure_enabled` | Guest listener 和 Exposure 开关，要求 host 模式；参见[Guest](guest-runtime.md) |
@@ -38,6 +38,8 @@
 `[management].signer_file` 指向本机治理根的身份文件，公钥必须匹配 `root`；配置后，本机可以对已授权提案签发治理根确认。省略时，提案需要由可连接的外部治理根确认。`admin_public_key` 和 CLI 的 `--admin-key` 用于管理 socket 认证，CLI 的 `--signer` 用于签署提案；它们不能替代成员进程的治理根签名配置。查看 `bee admin governance head` 的 `local_root` 可确认本机是否持有治理根签名器。身份文件须由成员运行用户拥有并限制访问。
 
 `--policy FILE` 以受保护的策略文件约束外层运输；省略时使用直接策略。配置本身不会代替成员、地址、服务或数据包授权。
+
+`auto_claim.enabled` 只控制本机是否自动申请动态地址，省略时开启。`prefer_v4`、`prefer_v6` 与 `strict_preferred` 只影响本机候选选择。`auto_pin` 默认开启，并且只在持有治理根签名器的节点上生效：观察到有效激活的动态成员地址且 IPAM 或治理状态变化后，根会写入 `pinned` 持久保留。自动固定不会覆盖手工静态预留，也不会重新固定管理员显式释放过的同一地址；成员之后获得不同动态地址时仍可自动固定，完全关闭需设置 `auto_pin = false`。地址池地址范围改变时，旧的自动固定记录会先释放，再固定新地址。关闭本机 `auto_claim.enabled` 不会停止为其他成员自动固定地址。
 
 ## 自动选择数据面
 
