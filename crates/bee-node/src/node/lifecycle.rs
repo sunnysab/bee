@@ -2,7 +2,7 @@
 
 use super::Node;
 use crate::stun;
-use bee_core::{Error, Result, fragment::Reassembler};
+use bee_core::{Error, Result, RpcFailure, fragment::Reassembler};
 
 // The transaction itself lives on Node; its retirement spans every owned subsystem.
 impl Node {
@@ -27,7 +27,7 @@ impl Node {
                 let authority = self.transport_policy().check_alive();
                 if let Err(error) = authority {
                     if !cfg!(target_os = "windows")
-                        || !matches!(error, Error::Invalid("WINDOWS_TOKEN_QUERY"))
+                        || !matches!(error, Error::Rpc(RpcFailure::WindowsTokenQuery))
                     {
                         self.clear_closed_native();
                     }
@@ -58,7 +58,7 @@ impl Node {
         if self.native_depth == 0
             && permission.is_err()
             && (!cfg!(target_os = "windows")
-                || !matches!(permission, Err(Error::Invalid("WINDOWS_TOKEN_QUERY"))))
+                || !matches!(permission, Err(Error::Rpc(RpcFailure::WindowsTokenQuery))))
         {
             self.clear_closed_native();
         }
@@ -83,7 +83,7 @@ impl Node {
     pub(crate) fn check_native(&mut self) -> Result<()> {
         if let Err(error) = self.native_io.check_alive() {
             #[cfg(target_os = "windows")]
-            if matches!(error, Error::Invalid("WINDOWS_TOKEN_QUERY")) {
+            if matches!(error, Error::Rpc(RpcFailure::WindowsTokenQuery)) {
                 return Err(error);
             }
             #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]

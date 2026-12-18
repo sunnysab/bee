@@ -457,9 +457,9 @@ mod tests {
         let unavailable = io::Error::new(io::ErrorKind::WouldBlock, InterfaceUnavailable);
         assert!(is_interface_unavailable(&unavailable));
         assert!(!is_interface_unavailable(&io::ErrorKind::WouldBlock.into()));
-        assert!(!is_interface_unavailable(&denied(
-            bee_core::Error::Invalid("WINDOWS_INTERFACE_DENIED")
-        )));
+        assert!(!is_interface_unavailable(&denied(bee_core::Error::Rpc(
+            bee_core::RpcFailure::WindowsInterfaceDenied
+        ))));
     }
 
     #[tokio::test(flavor = "current_thread")]

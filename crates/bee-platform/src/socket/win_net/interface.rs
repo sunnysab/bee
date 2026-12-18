@@ -2,7 +2,7 @@
 use arc_swap::ArcSwapOption;
 use bee_core::native::Protocol;
 use bee_core::policy::TransportPolicy;
-use bee_core::{Error, Result};
+use bee_core::{Error, Result, RpcFailure};
 use bee_interface::WindowsAdapter;
 use std::{
     io,
@@ -227,7 +227,7 @@ fn cache() -> Result<&'static SnapshotState> {
     SNAPSHOTS
         .get_or_init(start_snapshots)
         .as_ref()
-        .ok_or(Error::Invalid("WINDOWS_INTERFACE_WORKER"))
+        .ok_or(Error::Rpc(RpcFailure::WindowsInterfaceWorker))
 }
 
 pub fn snapshot() -> Result<SnapshotLease> {
@@ -399,7 +399,7 @@ impl Interface {
             return if required == 0 {
                 Ok((None, false))
             } else {
-                Err(Error::Invalid("WINDOWS_INTERFACE_DENIED"))
+                Err(Error::Rpc(RpcFailure::WindowsInterfaceDenied))
             };
         }
         let adapters = match snapshot() {
@@ -467,7 +467,7 @@ impl Interface {
             policy.check_bind(protocol, local)?
         };
         if permitted != 0 && permitted != interface.index {
-            return Err(Error::Invalid("WINDOWS_INTERFACE_DENIED"));
+            return Err(Error::Rpc(RpcFailure::WindowsInterfaceDenied));
         }
         let (level, name, value) = option(local, interface.index);
         // SAFETY: socket 是有效 UDP socket，value 是所选地址族需要的四字节索引。
@@ -480,7 +480,7 @@ impl Interface {
             )
         };
         if status != 0 {
-            return Err(Error::Invalid("WINDOWS_INTERFACE_BIND"));
+            return Err(Error::Rpc(RpcFailure::WindowsInterfaceBind));
         }
         interface.check_for(socket, local, adapters, policy, protocol, outbound)?;
         Ok(interface)
@@ -508,7 +508,7 @@ impl Interface {
     ) -> Result<()> {
         let local = socket.local_addr()?;
         if local != self.local {
-            return Err(Error::Invalid("WINDOWS_INTERFACE_CHANGED"));
+            return Err(Error::Rpc(RpcFailure::WindowsInterfaceChanged));
         }
         let _ = policy;
         self.check_identity(socket, local, adapters)
@@ -530,7 +530,7 @@ impl Interface {
             policy.check_bind(protocol, local)?
         };
         if permitted != 0 && permitted != self.index {
-            return Err(Error::Invalid("WINDOWS_INTERFACE_DENIED"));
+            return Err(Error::Rpc(RpcFailure::WindowsInterfaceDenied));
         }
         Ok(())
     }
@@ -546,7 +546,7 @@ impl Interface {
             || current.index != self.index
             || local.ip() != self.local.ip()
         {
-            return Err(Error::Invalid("WINDOWS_INTERFACE_CHANGED"));
+            return Err(Error::Rpc(RpcFailure::WindowsInterfaceChanged));
         }
         let (level, name, _) = option(local, self.index);
         let expected = self.index.to_ne_bytes();
@@ -563,7 +563,7 @@ impl Interface {
             )
         };
         if status != 0 || size != 4 || value != expected {
-            return Err(Error::Invalid("WINDOWS_INTERFACE_BIND"));
+            return Err(Error::Rpc(RpcFailure::WindowsInterfaceBind));
         }
         Ok(())
     }
@@ -575,12 +575,12 @@ pub fn check_sockets(
     policy: &dyn TransportPolicy,
 ) -> Result<()> {
     if interfaces.len() != sockets.len() {
-        return Err(Error::Invalid("WINDOWS_INTERFACE_CHANGED"));
+        return Err(Error::Rpc(RpcFailure::WindowsInterfaceChanged));
     }
     let adapters = snapshot()?;
     for ((interface, generation), socket) in interfaces.iter().zip(sockets) {
         if *generation != socket.generation() {
-            return Err(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"));
+            return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
         }
         interface.check(socket, &adapters, policy)?;
     }
@@ -596,7 +596,7 @@ pub fn check_socket(
     let (interface, _) = interfaces
         .iter()
         .find(|(_, generation)| *generation == socket.generation())
-        .ok_or(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"))?;
+        .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
     let adapters = snapshot()?;
     interface.check(socket, &adapters, policy)?;
     adapters.ensure_fresh()?;
@@ -612,7 +612,7 @@ pub fn check_socket_with_snapshot(
     let (interface, _) = interfaces
         .iter()
         .find(|(_, generation)| *generation == socket.generation())
-        .ok_or(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"))?;
+        .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
     interface.check(socket, adapters, policy)?;
     adapters.ensure_fresh()
 }

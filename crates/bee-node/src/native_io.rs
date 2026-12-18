@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(windows)]
+use bee_core::RpcFailure;
 
 /// 只有已加密并添加 HopTag 的发送方，或已验证入口 HopAuth 的中继，才能声明免计。
 #[derive(Clone, Copy)]
@@ -97,7 +99,7 @@ impl NativeIo {
                 .zip(sockets)
                 .any(|((_, generation), socket)| *generation != socket.generation())
         {
-            return Err(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"));
+            return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
         }
         self.direct_pending.remove(&self.direct_interfaces[index].1);
         if pending {
@@ -128,7 +130,7 @@ impl NativeIo {
             .direct_interfaces
             .iter()
             .find(|(_, generation)| *generation == socket.generation())
-            .ok_or(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"))?;
+            .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
         if let Some(tunnel) = self.host_tunnel_index
             && interface
                 .as_ref()
@@ -139,7 +141,7 @@ impl NativeIo {
         match interface {
             Some(interface) => {
                 if index != 0 && index != interface.index() {
-                    return Err(Error::Invalid("WINDOWS_INTERFACE_DENIED"));
+                    return Err(Error::Rpc(RpcFailure::WindowsInterfaceDenied));
                 }
                 let lease = permit::interface::snapshot()?;
                 interface.check(socket, &lease, &*self.policy)?;
@@ -147,7 +149,7 @@ impl NativeIo {
                 Ok(Some(lease))
             }
             None if index == 0 => Ok(None),
-            None => Err(Error::Invalid("WINDOWS_INTERFACE_DENIED")),
+            None => Err(Error::Rpc(RpcFailure::WindowsInterfaceDenied)),
         }
     }
 
@@ -176,7 +178,7 @@ impl NativeIo {
         #[cfg(target_os = "windows")]
         {
             if self.direct_interfaces.len() != sockets.len() {
-                return Err(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"));
+                return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
             }
             let adapters = if self
                 .direct_interfaces
@@ -189,19 +191,19 @@ impl NativeIo {
             };
             for ((interface, generation), socket) in self.direct_interfaces.iter().zip(sockets) {
                 if *generation != socket.generation() {
-                    return Err(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"));
+                    return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
                 }
                 let index = policy
                     .check_outbound_source(bee_core::native::Protocol::Udp, socket.local_addr()?)?;
                 if let Some(interface) = interface {
                     if index != 0 && index != interface.index() {
-                        return Err(Error::Invalid("WINDOWS_INTERFACE_DENIED"));
+                        return Err(Error::Rpc(RpcFailure::WindowsInterfaceDenied));
                     }
                     if let Some(adapters) = &adapters {
                         interface.check(socket, adapters, &*policy)?;
                     }
                 } else if index != 0 {
-                    return Err(Error::Invalid("WINDOWS_INTERFACE_DENIED"));
+                    return Err(Error::Rpc(RpcFailure::WindowsInterfaceDenied));
                 }
             }
         }
@@ -238,7 +240,7 @@ impl NativeIo {
         if self.direct_interfaces.len() != transports.sockets.len()
             || transports.pmtu_socket_ready.len() != transports.sockets.len()
         {
-            return Err(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"));
+            return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
         }
         for (index, socket) in transports.sockets.iter().enumerate() {
             let generation = socket.generation();
@@ -246,7 +248,7 @@ impl NativeIo {
                 continue;
             }
             if self.direct_interfaces[index].1 != generation {
-                return Err(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"));
+                return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
             }
             let (interface, pending) =
                 permit::interface::Interface::try_bind_direct(socket, &*self.policy)?;
@@ -319,12 +321,12 @@ impl NativeIo {
             permit.check_sockets(&transports.sockets)?;
         } else {
             if self.direct_interfaces.len() != transports.sockets.len() {
-                return Err(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"));
+                return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
             }
             for ((_, generation), socket) in self.direct_interfaces.iter().zip(&transports.sockets)
             {
                 if *generation != socket.generation() {
-                    return Err(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"));
+                    return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
                 }
             }
             let needs_snapshot = transports
@@ -753,7 +755,7 @@ pub(crate) mod windows_tests {
         });
         assert!(matches!(
             result,
-            Err(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"))
+            Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))
         ));
         assert_eq!(node.stats.sent_data, 0);
     }

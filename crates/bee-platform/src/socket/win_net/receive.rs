@@ -1,5 +1,5 @@
 //! Windows UDP 数据报接收及实际入接口校验。
-use bee_core::{Error, Result};
+use bee_core::{Error, Result, RpcFailure};
 use std::{
     io,
     mem::{size_of, size_of_val},
@@ -33,7 +33,7 @@ pub(super) fn enable(socket: &UdpSocket, ipv4: bool) -> Result<()> {
         )
     } != 0
     {
-        return Err(Error::Invalid("WINDOWS_PKTINFO_ENABLE"));
+        return Err(Error::Rpc(RpcFailure::WindowsPktinfoEnable));
     }
     Ok(())
 }
@@ -57,7 +57,7 @@ fn receive_fn(socket: SOCKET) -> Result<LPFN_WSARECVMSG> {
         )
     };
     if status != 0 || returned as usize != size_of_val(&function) || function.is_none() {
-        return Err(Error::Invalid("WINDOWS_RECVMSG_UNAVAILABLE"));
+        return Err(Error::Rpc(RpcFailure::WindowsRecvmsgUnavailable));
     }
     Ok(function)
 }
@@ -155,7 +155,7 @@ pub fn recv(
     expected_index: u32,
 ) -> Result<(usize, SocketAddr)> {
     let raw = SOCKET(socket.as_raw_socket() as usize);
-    let receive = receive_fn(raw)?.ok_or(Error::Invalid("WINDOWS_RECVMSG_UNAVAILABLE"))?;
+    let receive = receive_fn(raw)?.ok_or(Error::Rpc(RpcFailure::WindowsRecvmsgUnavailable))?;
     let mut peer = SOCKADDR_STORAGE::default();
     let mut data = WSABUF {
         len: u32::try_from(buffer.len()).map_err(|_| Error::Invalid("WINDOWS_RECV_SIZE"))?,

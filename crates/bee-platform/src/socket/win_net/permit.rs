@@ -1,7 +1,7 @@
 //! Windows 进程令牌和传输策略构成的运行时权限。
 use super::{interface, receive};
 use bee_core::policy::TransportPolicy;
-use bee_core::{Error, Result};
+use bee_core::{Error, Result, RpcFailure};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -31,7 +31,7 @@ fn current_token() -> Result<TokenIdentity> {
         }
     };
     if !opened {
-        return Err(Error::Invalid("WINDOWS_TOKEN_QUERY"));
+        return Err(Error::Rpc(RpcFailure::WindowsTokenQuery));
     }
     struct OwnedToken(HANDLE);
     impl Drop for OwnedToken {
@@ -54,7 +54,7 @@ fn current_token() -> Result<TokenIdentity> {
         )
     };
     if result.is_err() || returned as usize != std::mem::size_of::<TOKEN_STATISTICS>() {
-        return Err(Error::Invalid("WINDOWS_TOKEN_QUERY"));
+        return Err(Error::Rpc(RpcFailure::WindowsTokenQuery));
     }
     Ok(TokenIdentity {
         token_id: stats.TokenId,
@@ -98,21 +98,21 @@ impl HostPermit {
             std::future::poll_fn(interface::poll_snapshot),
         )
         .await
-        .map_err(|_| Error::Invalid("WINDOWS_INTERFACE_TIMEOUT"))??;
+        .map_err(|_| Error::Rpc(RpcFailure::WindowsInterfaceTimeout))??;
         self.check()
     }
 
     pub fn check(&self) -> Result<()> {
         if self.closed.load(Ordering::Acquire) {
-            return Err(Error::Invalid("WINDOWS_PERMIT_CLOSED"));
+            return Err(Error::Rpc(RpcFailure::WindowsPermitClosed));
         }
         let result = current_token().and_then(|token| {
             if token != self.token {
-                return Err(Error::Invalid("WINDOWS_TOKEN_CHANGED"));
+                return Err(Error::Rpc(RpcFailure::WindowsTokenChanged));
             }
             self.policy.check_alive()
         });
-        if result.is_err() && !matches!(result, Err(Error::Invalid("WINDOWS_TOKEN_QUERY"))) {
+        if result.is_err() && !matches!(result, Err(Error::Rpc(RpcFailure::WindowsTokenQuery))) {
             self.close();
         }
         result
@@ -216,7 +216,7 @@ impl HostPermit {
             .policy
             .check_accept(bee_core::native::Protocol::Tcp, local, remote)?;
         if index != 0 && index != interface.index() {
-            return Err(Error::Invalid("WINDOWS_INTERFACE_DENIED"));
+            return Err(Error::Rpc(RpcFailure::WindowsInterfaceDenied));
         }
         Ok(())
     }
@@ -233,9 +233,9 @@ impl HostPermit {
             .interfaces
             .iter()
             .find(|(_, generation)| *generation == udp.generation())
-            .ok_or(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"))?;
+            .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
         if !bound.same_device(interface) {
-            return Err(Error::Invalid("WINDOWS_INTERFACE_DENIED"));
+            return Err(Error::Rpc(RpcFailure::WindowsInterfaceDenied));
         }
         lease.ensure_fresh()
     }
@@ -252,10 +252,10 @@ impl HostPermit {
             .interfaces
             .iter()
             .find(|(_, bound_generation)| *bound_generation == generation)
-            .ok_or(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"))?;
+            .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
         bound.check(udp, lease, &*self.policy)?;
         if !bound.same_device(interface) {
-            return Err(Error::Invalid("WINDOWS_INTERFACE_DENIED"));
+            return Err(Error::Rpc(RpcFailure::WindowsInterfaceDenied));
         }
         lease.ensure_fresh()
     }
@@ -270,7 +270,7 @@ impl HostPermit {
             .interfaces
             .iter()
             .find(|(_, generation)| *generation == socket.generation())
-            .ok_or(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"))?;
+            .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
         let (length, remote) = socket.try_core(tokio::io::Interest::READABLE, |socket| {
             let received = receive::recv(socket, buffer, interface.local(), interface.index())?;
             if lease.ensure_fresh().is_err() {
@@ -290,12 +290,12 @@ impl HostPermit {
             .interfaces
             .iter()
             .find(|(_, generation)| *generation == socket.generation())
-            .ok_or(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"))?;
+            .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
         let index = self
             .policy
             .check_outbound_source(bee_core::native::Protocol::Udp, socket.local_addr()?)?;
         if index != 0 && index != interface.index() {
-            return Err(Error::Invalid("WINDOWS_INTERFACE_DENIED"));
+            return Err(Error::Rpc(RpcFailure::WindowsInterfaceDenied));
         }
         lease.ensure_fresh()?;
         Ok(lease)
@@ -310,7 +310,7 @@ impl HostPermit {
             .interfaces
             .iter()
             .find(|(_, generation)| *generation == socket.generation())
-            .ok_or(Error::Invalid("WINDOWS_SOCKET_UNAUTHORIZED"))?;
+            .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
         let index = self.policy.check_accept(
             bee_core::native::Protocol::Udp,
             socket.local_addr()?,
@@ -341,11 +341,11 @@ mod tests {
         changed.token.modified_id.LowPart ^= 1;
         assert!(matches!(
             changed.check(),
-            Err(Error::Invalid("WINDOWS_TOKEN_CHANGED"))
+            Err(Error::Rpc(RpcFailure::WindowsTokenChanged))
         ));
         assert!(matches!(
             permit.check(),
-            Err(Error::Invalid("WINDOWS_PERMIT_CLOSED"))
+            Err(Error::Rpc(RpcFailure::WindowsPermitClosed))
         ));
     }
 }
