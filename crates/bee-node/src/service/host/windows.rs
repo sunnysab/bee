@@ -327,7 +327,7 @@ impl Host {
         now: u64,
     ) -> Result<()> {
         for _ in 0..BATCH {
-            let Some(received) = node.receive_ip() else {
+            let Some(received) = node.receive_ip_if(|_| true) else {
                 break;
             };
             let valid = received.packet.len() <= MTU
@@ -340,13 +340,16 @@ impl Host {
                 node.record_drop(Error::Invalid("WINDOWS_HOST_DESTINATION_OR_MTU"));
                 continue;
             }
-            match self.device.write(&received.packet) {
+            match node.deliver_member_ip(&received, Some(now), || {
+                self.device.write(&received.packet).map_err(Error::Io)
+            }) {
                 Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
                     self.ring_full = self.ring_full.saturating_add(1);
                     node.record_drop(Error::Invalid("WINDOWS_HOST_RING_FULL"));
                 }
-                Err(error) => return Err(error.into()),
+                Err(error @ Error::Io(_)) => return Err(error),
+                Err(error) => node.record_drop(error),
             }
         }
         Ok(())

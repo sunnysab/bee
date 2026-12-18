@@ -846,6 +846,12 @@ impl State {
             .map(|entry| (&entry.put.rule, entry.op))
     }
 
+    /// 即使所有规则都已到期，仍保留该上下文的默认拒绝策略。
+    pub fn has_firewall_rules(&self, context: &[u8; 32]) -> bool {
+        self.firewall_by_context
+            .get(context)
+            .is_some_and(|rules| !rules.is_empty())
+    }
     /// 当前可查询的已提交规则及操作 ID，包括过期规则，不含已删除规则。
     pub fn configured_firewall_rules(&self, context: &[u8; 32]) -> Vec<(FirewallRule, OpId)> {
         if self.unavailable {

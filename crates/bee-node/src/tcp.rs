@@ -126,16 +126,35 @@ impl Carrier {
             Self::Native { frames, .. } => frames.discard_local_publications(current),
         }
     }
-    pub(crate) fn poll_tracked_publication(
+    pub(crate) fn mark_member_frames(
+        &mut self,
+        count: usize,
+        packet: crate::node::member_firewall::QueuedPacket,
+    ) -> io::Result<()> {
+        match self {
+            Self::Lab(frames) => frames.mark_member_frames(count, packet),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::Native { frames, .. } => frames.mark_member_frames(count, packet),
+        }
+    }
+    pub(crate) fn discard_member_tail(&mut self, count: usize) -> io::Result<()> {
+        match self {
+            Self::Lab(frames) => frames.discard_member_tail(count),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::Native { frames, .. } => frames.discard_member_tail(count),
+        }
+    }
+    pub(crate) fn poll_member_frames(
         &mut self,
         now: u64,
         current: Option<u64>,
         written: impl FnMut(bee_core::PathId, usize, bool),
+        member: impl FnMut(&crate::node::member_firewall::QueuedPacket, bool) -> io::Result<()>,
     ) -> io::Result<Vec<Vec<u8>>> {
         match self {
-            Self::Lab(frames) => frames.poll_tracked_publication(now, current, written),
+            Self::Lab(frames) => frames.poll_member_frames(now, current, written, member),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
-            Self::Native { frames, .. } => frames.poll_tracked_publication(now, current, written),
+            Self::Native { frames, .. } => frames.poll_member_frames(now, current, written, member),
         }
     }
     pub(crate) fn queued_path(&self, path: bee_core::PathId) -> (usize, usize) {

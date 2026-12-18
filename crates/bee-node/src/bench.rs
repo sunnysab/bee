@@ -294,6 +294,9 @@ fn end_message(channel: &Channel) -> BenchMessage {
 
 impl Node {
     fn check_bench_access(&self, peer: NodeId, now: u64) -> Result<()> {
+        if self.member_firewall_configured() {
+            return Err(Error::Rpc(RpcFailure::BenchManagedIpPolicyRequired));
+        }
         // 所有测速阶段都依赖回包，两端必须互相具备成员数据权限。
         self.check_management_access(peer, true, Some(now))?;
         self.check_management_access(peer, false, Some(now))?;

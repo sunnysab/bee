@@ -133,7 +133,6 @@ rpc_failures! {
     MemberFirewallInvalidRules => ("MANAGEMENT_UNAVAILABLE", "MEMBER_FIREWALL_INVALID_RULES", "The member firewall rule set is invalid"),
     MemberFirewallInvalidScope => ("MANAGEMENT_UNAVAILABLE", "MEMBER_FIREWALL_INVALID_SCOPE", "The member firewall scope is invalid"),
     MemberFirewallPolicyDenied => ("PERMISSION_DENIED", "MEMBER_FIREWALL_POLICY_DENIED", "The member firewall policy denied the packet"),
-    MemberFirewallVersionExhausted => ("RESOURCE_EXHAUSTED", "MEMBER_FIREWALL_VERSION_EXHAUSTED", "The member firewall authorization version is exhausted"),
     MembershipNotEnabled => ("MANAGEMENT_UNAVAILABLE", "MEMBERSHIP_NOT_ENABLED", "No usable management view"),
     NotAuthorized => ("PERMISSION_DENIED", "NOT_AUTHORIZED", "Invalid signature or insufficient governance permission"),
     NotGuestGrant => ("PERMISSION_DENIED", "NOT_GUEST_GRANT", "Invalid signature or insufficient governance permission"),

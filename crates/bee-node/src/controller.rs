@@ -985,6 +985,17 @@ impl Node {
         now: u64,
     ) -> Result<Vec<Result<Selected>>> {
         self.native_operation(|node| {
+            // 有状态报文必须按投送顺序推进连接；受管 TCP 还要为队列保留原始包。
+            if node.member_firewall_configured()
+                || (node.access_gate.management_view.is_some() && !node.transports.tcp.is_empty())
+            {
+                return Ok(packets
+                    .drain(..)
+                    .map(|(peer, flow, packet)| {
+                        node.send_mesh_active(peer, flow, &packet, 8, now, None)
+                    })
+                    .collect());
+            }
             let workers = std::sync::Arc::clone(&node.crypto);
             let mut results = Vec::with_capacity(packets.len());
             // map 在首个投送结果提交前按序取完输入。连续同流的 UDP 包共享同一次选路，

@@ -61,6 +61,12 @@ impl Preference {
 }
 
 impl Selection {
+    pub(crate) fn for_member_policy(mut self, configured: bool) -> Self {
+        if configured && self.mode == Mode::Endpoint && self.requested == Preference::Auto {
+            self.fallback_reason = Some(RpcFailure::DcoIncompatibleConfig.reason());
+        }
+        self
+    }
     pub(crate) fn kernel(self) -> bool {
         self.requested != Preference::Userspace && self.fallback_reason.is_none()
     }

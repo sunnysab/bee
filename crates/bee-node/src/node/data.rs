@@ -403,9 +403,34 @@ impl Node {
         now: u64,
         options: SendOptions,
     ) -> Result<Vec<Vec<u8>>> {
+        #[cfg(target_os = "linux")]
+        let member = options.peering.is_none();
+        #[cfg(not(target_os = "linux"))]
+        let member = true;
         let prepared = self.prepare_packet(path, packet, ttl, ipv6, now, options)?;
         let (destination, frames) = prepared.seal()?;
-        self.transmit_packet(destination, &frames, now)?;
+        let tcp = destination.endpoint.tcp;
+        if member
+            && (tcp || self.member_firewall_configured())
+            && self.member_packet(destination.route.peer, true, packet, Some(now))?
+        {
+            self.member_transfer(
+                packet,
+                bee_core::firewall::Direction::LocalToRemote,
+                Some(now),
+                |node| {
+                    if tcp {
+                        node.enqueue_member_packet(destination, &frames, packet, now)?;
+                        Ok(false)
+                    } else {
+                        node.transmit_packet(destination, &frames, now)?;
+                        Ok(true)
+                    }
+                },
+            )?;
+        } else {
+            self.transmit_packet(destination, &frames, now)?;
+        }
         Ok(frames)
     }
 
@@ -536,6 +561,47 @@ impl Node {
         })
     }
 
+    fn enqueue_member_packet(
+        &mut self,
+        destination: Destination,
+        frames: &[Vec<u8>],
+        packet: &[u8],
+        now: u64,
+    ) -> Result<()> {
+        let endpoint = destination.endpoint;
+        let key = (endpoint.socket, endpoint.address);
+        let before = self
+            .transports
+            .tcp
+            .get(&key)
+            .ok_or(RpcFailure::MemberFirewallAuthorizationExpired)?
+            .carrier
+            .queued_frames();
+        let path = destination.path;
+        let route = destination.route;
+        let result = self.transmit_packet(destination, frames, now);
+        let stream = &mut self
+            .transports
+            .tcp
+            .get_mut(&key)
+            .ok_or(RpcFailure::MemberFirewallAuthorizationExpired)?
+            .carrier;
+        let added = stream.queued_frames().saturating_sub(before);
+        if let Err(error) = result {
+            stream.discard_member_tail(added)?;
+            return Err(error);
+        }
+        let queued = super::member_firewall::QueuedPacket {
+            path,
+            route,
+            bytes: packet.into(),
+        };
+        if let Err(error) = stream.mark_member_frames(added, queued) {
+            stream.discard_member_tail(added)?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
     pub(crate) fn transmit_packet(
         &mut self,
         destination: Destination,
@@ -643,7 +709,13 @@ impl Node {
     }
 
     pub fn receive_ip(&mut self) -> Option<Received> {
-        self.receive_ip_if(|_| true)
+        while let Some(packet) = self.receive_ip_if(|_| true) {
+            match self.deliver_member_ip(&packet, None, || Ok(())) {
+                Ok(()) => return Some(packet),
+                Err(error) => self.record_drop(error),
+            }
+        }
+        None
     }
 
     /// 只从队首消费匹配的包。每个出队的包仍单独通过全部交付检查。
@@ -734,7 +806,7 @@ impl Node {
         )
     }
 
-    fn check_management_packet(
+    pub(super) fn check_management_packet(
         &self,
         peer: NodeId,
         outgoing: bool,

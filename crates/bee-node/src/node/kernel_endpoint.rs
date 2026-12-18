@@ -87,6 +87,9 @@ impl Node {
             return Ok(());
         }
 
+        if self.member_firewall_configured() {
+            return Err(Error::Rpc(RpcFailure::DcoIncompatibleConfig));
+        }
         let enrollment = self
             .enrollment
             .as_ref()
@@ -326,7 +329,10 @@ impl Node {
         };
         let local = self.id();
         let runtime = &self.path_runtime;
-        if runtime.bind_stale || !self.access_gate.local_packet_acl.is_empty() {
+        if runtime.bind_stale
+            || !self.access_gate.local_packet_acl.is_empty()
+            || self.member_firewall_configured()
+        {
             return Ok(None);
         }
         let prefer_relay = matches!(
@@ -551,6 +557,16 @@ impl Node {
     }
 
     pub(super) fn poll_kernel_endpoint(&mut self, wall: u64, now: u64) -> Result<()> {
+        // 自动模式必须先确认内核解绑，才可把明文交给用户态策略。
+        if !self.kernel_endpoints.is_empty()
+            && self.member_firewall_configured()
+            && let Some(selection) = self.dataplane
+            && selection.requested == crate::dco::Preference::Auto
+        {
+            self.set_endpoint_backend(false, wall, now)?;
+            self.dataplane = Some(selection.for_member_policy(true));
+            return Ok(());
+        }
         // 先撤销失效项，再允许新会话以仍有效的绑定为凭据加入同一 socket。
         for installed in [true, false] {
             for index in 0..self.kernel_endpoints.len() {
@@ -563,6 +579,9 @@ impl Node {
     }
 
     fn sync_endpoint(&mut self, index: usize, wall: u64, now: u64) -> Result<()> {
+        if self.member_firewall_configured() {
+            return self.stop_endpoint(index, wall, now);
+        }
         // 单条 ACL 写盘和转发表确认期间，未受影响的端点只保留原租期，不安装或续约。
         if self.endpoint_acl_pending() {
             if let Some(active) = &self.kernel_endpoints[index].active

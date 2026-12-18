@@ -261,6 +261,7 @@ impl Node {
             ))]
             native_member_anchor: std::sync::Mutex::new(native::member::MemberAnchor::default()),
             access_gate: AccessGate::new(),
+            member_firewall: None,
             #[cfg(any(target_os = "linux", windows))]
             management_plane: None,
             #[cfg(any(target_os = "linux", windows))]

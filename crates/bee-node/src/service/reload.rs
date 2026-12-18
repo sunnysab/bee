@@ -610,6 +610,7 @@ impl Reload {
             }
         }
         if let Some(selection) = candidate.dataplane {
+            let selection = selection.for_member_policy(node.member_firewall_configured());
             let result = match selection.mode {
                 bee_platform::dco::Mode::Relay => node
                     .set_relay_backend(selection.relay_backend(), context.wall, context.now)

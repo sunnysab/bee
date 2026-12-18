@@ -986,7 +986,7 @@ impl Bridge {
             if !peering && self.host.as_ref().is_some_and(|host| host.write_blocked) {
                 break;
             }
-            let Some(received) = node.receive_ip() else {
+            let Some(received) = node.receive_ip_if(|_| true) else {
                 break;
             };
             let flow = match ip_flow(&received.packet) {
@@ -1049,6 +1049,7 @@ impl Bridge {
             let mut count = 1;
             let mut run = None;
             if remaining > 0
+                && !node.member_firewall_configured()
                 && !node.inbox.is_empty()
                 && inbound.service_gated()
                 && flow.protocol == 6
@@ -1091,10 +1092,10 @@ impl Bridge {
                     continue;
                 }
             }
-            let result = match run {
+            let result = node.deliver_member_ip(&received, Some(now), || match run {
                 Some(tcp) => host.tun.write_tcp_run(tcp),
                 None => host.tun.write_packet(&received.packet),
-            };
+            });
             match result {
                 Ok(()) => self.stats.writes += count,
                 Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1104,7 +1105,10 @@ impl Bridge {
                         break;
                     }
                 }
-                Err(_) => self.stats.dropped += count,
+                Err(error) => {
+                    self.stats.dropped += count;
+                    node.record_drop_count(error, count);
+                }
             }
         }
     }

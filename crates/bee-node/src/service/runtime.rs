@@ -967,6 +967,7 @@ async fn serve_config(
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
         }
         if let Some(selection) = dataplane {
+            let selection = selection.for_member_policy(node.member_firewall_configured());
             match selection.mode {
                 bee_platform::dco::Mode::Relay => {
                     node.enable_member_relay(selection.relay_backend())?

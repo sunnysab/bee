@@ -317,7 +317,7 @@ impl Node {
             let publication = self.current_local_publication(now);
             #[cfg(not(any(target_os = "linux", windows)))]
             let publication = None;
-            let Some(edge) = self.transports.tcp.get_mut(&key) else {
+            let Some(mut edge) = self.transports.tcp.remove(&key) else {
                 continue;
             };
             let owner = edge.peer;
@@ -327,17 +327,29 @@ impl Node {
             } else {
                 TransportKind::Tcp4
             };
-            let metrics = &mut self.path_runtime.path_metrics;
-            let telemetry = &self.telemetry;
-            let result =
-                transport.poll_tracked_publication(now, publication, |path, bytes, complete| {
-                    telemetry.tx(kind, bytes, complete);
-                    if let Some(metrics) = metrics.get_mut(&path) {
-                        metrics.record_tcp_write(kind, bytes, complete);
-                        metrics.first_tx_ms.get_or_insert(now);
-                        metrics.last_tx_ms = Some(now);
-                    }
-                });
+            // 载体不在 map 内时独占其队列；写入回调使用当前治理视图复核原始端点。
+            let mut writes = Vec::new();
+            let result = transport.poll_member_frames(
+                now,
+                publication,
+                |path, bytes, complete| writes.push((path, bytes, complete)),
+                |queued, complete| {
+                    self.queued_member_write(queued, complete, now)
+                        .map_err(|error| {
+                            self.record_drop(error);
+                            std::io::ErrorKind::PermissionDenied.into()
+                        })
+                },
+            );
+            self.transports.tcp.insert(key, edge);
+            for (path, bytes, complete) in writes {
+                self.telemetry.tx(kind, bytes, complete);
+                if let Some(metrics) = self.path_runtime.path_metrics.get_mut(&path) {
+                    metrics.record_tcp_write(kind, bytes, complete);
+                    metrics.first_tx_ms.get_or_insert(now);
+                    metrics.last_tx_ms = Some(now);
+                }
+            }
             match result {
                 Ok(frames) => {
                     for mut frame in frames {

@@ -34,6 +34,10 @@ pub trait StreamIo: Read + Write {
     }
 
     fn close(&mut self) {}
+
+    fn close_member(&mut self) {
+        self.close();
+    }
 }
 
 struct Outbound {
@@ -41,6 +45,10 @@ struct Outbound {
     offset: usize,
     path: Option<bee_core::PathId>,
     publication: Option<u64>,
+    member: Option<(
+        std::sync::Arc<crate::node::member_firewall::QueuedPacket>,
+        bool,
+    )>,
 }
 
 pub struct Framed<S> {
@@ -51,13 +59,18 @@ pub struct Framed<S> {
     activity: u64,
     partial: Option<u64>,
     terminal: Option<io::Error>,
+    closed: bool,
     /// Guest reliable carriers keep both DATA and CONTROL inside the DATA frame budget.
     guest: bool,
     pub received_frames: u64,
     pub sent_frames: u64,
 }
 pub type TcpFrames = Framed<crate::runtime::Io<TcpStream>>;
-impl StreamIo for crate::runtime::Io<TcpStream> {}
+impl StreamIo for crate::runtime::Io<TcpStream> {
+    fn close_member(&mut self) {
+        let _ = self.shutdown(std::net::Shutdown::Both);
+    }
+}
 
 fn error(kind: io::ErrorKind, message: &'static str) -> io::Error {
     io::Error::new(kind, message)
@@ -104,6 +117,7 @@ impl<S: StreamIo> Framed<S> {
             activity: now,
             partial: None,
             terminal: None,
+            closed: false,
             guest,
             received_frames: 0,
             sent_frames: 0,
@@ -169,7 +183,62 @@ impl<S: StreamIo> Framed<S> {
             offset: 0,
             path,
             publication,
+            member: None,
         });
+        Ok(())
+    }
+    /// 将刚入队的同路径帧作为一个成员数据包整体追踪。
+    pub(crate) fn mark_member_frames(
+        &mut self,
+        count: usize,
+        packet: crate::node::member_firewall::QueuedPacket,
+    ) -> io::Result<()> {
+        if count == 0 || count > self.output.len() {
+            return Err(error(
+                io::ErrorKind::InvalidInput,
+                "STREAM_MEMBER_FRAME_COUNT",
+            ));
+        }
+        let start = self.output.len() - count;
+        let path = self.output[start].path;
+        if path.is_none()
+            || self
+                .output
+                .iter()
+                .skip(start)
+                .any(|frame| frame.path != path || frame.offset != 0 || frame.member.is_some())
+        {
+            return Err(error(io::ErrorKind::Other, "STREAM_MEMBER_FRAME_STATE"));
+        }
+        let packet = std::sync::Arc::new(packet);
+        for (index, frame) in self.output.iter_mut().skip(start).enumerate() {
+            frame.member = Some((packet.clone(), index + 1 == count));
+        }
+        Ok(())
+    }
+    /// 撤销尚未标记、尚未写出的队列尾部同路径分片。
+    pub(crate) fn discard_member_tail(&mut self, count: usize) -> io::Result<()> {
+        if count > self.output.len() {
+            return Err(error(
+                io::ErrorKind::InvalidInput,
+                "STREAM_MEMBER_FRAME_COUNT",
+            ));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let start = self.output.len() - count;
+        let path = self.output[start].path;
+        if path.is_none()
+            || self
+                .output
+                .iter()
+                .skip(start)
+                .any(|frame| frame.path != path || frame.offset != 0 || frame.member.is_some())
+        {
+            return Err(error(io::ErrorKind::Other, "STREAM_MEMBER_FRAME_STATE"));
+        }
+        self.output.truncate(start);
         Ok(())
     }
     pub(crate) fn has_queued_data(&self) -> bool {
@@ -226,12 +295,46 @@ impl<S: StreamIo> Framed<S> {
         &mut self,
         now: u64,
         current: Option<u64>,
-        mut written: impl FnMut(bee_core::PathId, usize, bool),
+        written: impl FnMut(bee_core::PathId, usize, bool),
     ) -> io::Result<Vec<Vec<u8>>> {
+        self.poll_member_frames(now, current, written, |_, _| {
+            Err(error(
+                io::ErrorKind::PermissionDenied,
+                "STREAM_MEMBER_CALLBACK_REQUIRED",
+            ))
+        })
+    }
+    pub(crate) fn poll_member_frames(
+        &mut self,
+        now: u64,
+        current: Option<u64>,
+        mut written: impl FnMut(bee_core::PathId, usize, bool),
+        mut member: impl FnMut(&crate::node::member_firewall::QueuedPacket, bool) -> io::Result<()>,
+    ) -> io::Result<Vec<Vec<u8>>> {
+        self.poll_with(now, current, &mut written, &mut member)
+    }
+    fn poll_with(
+        &mut self,
+        now: u64,
+        current: Option<u64>,
+        written: &mut impl FnMut(bee_core::PathId, usize, bool),
+        member: &mut impl FnMut(&crate::node::member_firewall::QueuedPacket, bool) -> io::Result<()>,
+    ) -> io::Result<Vec<Vec<u8>>> {
+        if self.closed {
+            return Err(error(io::ErrorKind::NotConnected, "STREAM_CLOSED"));
+        }
         // Check before consuming output or delivering cached frames.
         self.check_carrier()?;
-        let result = self.poll_inner(now, current, &mut written);
-        if result.is_err() {
+        let mut member_failed = false;
+        let result = self.poll_inner(now, current, written, &mut |packet, complete| {
+            let result = member(packet, complete);
+            member_failed |= result.is_err();
+            result
+        });
+        if member_failed {
+            self.closed = true;
+            self.io.close_member();
+        } else if result.is_err() {
             self.io.close();
         }
         result
@@ -241,6 +344,7 @@ impl<S: StreamIo> Framed<S> {
         now: u64,
         current: Option<u64>,
         written: &mut impl FnMut(bee_core::PathId, usize, bool),
+        member: &mut impl FnMut(&crate::node::member_firewall::QueuedPacket, bool) -> io::Result<()>,
     ) -> io::Result<Vec<Vec<u8>>> {
         if let Some(error) = self.terminal.take() {
             return Err(error);
@@ -264,6 +368,9 @@ impl<S: StreamIo> Framed<S> {
                 self.output.pop_front();
                 continue;
             }
+            if let Some((packet, _)) = &frame.member {
+                member(packet, false)?;
+            }
             match self.io.write(&frame.bytes[frame.offset..]) {
                 Ok(0) => return Err(error(io::ErrorKind::WriteZero, "STREAM_WRITE_ZERO")),
                 Ok(n) => {
@@ -273,6 +380,9 @@ impl<S: StreamIo> Framed<S> {
                         written(path, n, frame.offset == frame.bytes.len());
                     }
                     if frame.offset == frame.bytes.len() {
+                        if let Some((packet, true)) = &frame.member {
+                            member(packet, true)?;
+                        }
                         self.output.pop_front();
                         self.sent_frames += 1;
                     }
@@ -1153,6 +1263,7 @@ mod tests {
                 offset: 0,
                 path: None,
                 publication: None,
+                member: None,
             });
             frames.input.extend_from_slice(&28u16.to_be_bytes());
             frames.input.extend_from_slice(&[0; 28]);

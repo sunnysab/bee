@@ -7,6 +7,7 @@ mod ingress;
 #[cfg(target_os = "linux")]
 mod kernel_endpoint;
 mod lifecycle;
+pub(crate) mod member_firewall;
 mod neighbor;
 mod path;
 mod poll;
@@ -191,6 +192,7 @@ pub struct Node {
     ))]
     pub(crate) native_member_anchor: std::sync::Mutex<native::member::MemberAnchor>,
     pub(crate) access_gate: AccessGate,
+    member_firewall: Option<Box<member_firewall::Policy>>,
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) management_plane: Option<management::Plane>,
     #[cfg(any(target_os = "linux", windows))]
