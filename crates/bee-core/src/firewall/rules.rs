@@ -47,6 +47,25 @@ impl RuleSet {
         !self.invalid.contains(&scope)
     }
 
+    pub(super) fn select_member(
+        &self,
+        table: &Conntrack,
+        mut flow: Flow,
+        now: Instant,
+    ) -> Option<(&FirewallRule, Option<Instant>)> {
+        flow.direction = Direction::LocalToRemote;
+        self.select(table, flow, now)
+    }
+
+    pub(super) fn valid_member(&self, scope: [u8; 32]) -> bool {
+        // 构造时按 (context, direction, …) 排序，只需检查该上下文的最后一个方向。
+        let end = self.entries.partition_point(|rule| rule.context <= scope);
+        self.valid(scope)
+            && self.entries[..end].last().is_none_or(|rule| {
+                rule.context != scope || rule.init_direction == Direction::LocalToRemote
+            })
+    }
+
     pub(super) fn select(
         &self,
         table: &Conntrack,

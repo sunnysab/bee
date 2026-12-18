@@ -134,6 +134,56 @@ pub fn evaluate<'a>(
     authorization: Authorization,
     now: Instant,
 ) -> Verdict<'a> {
+    evaluate_impl(
+        table,
+        RuleContext::Directed(scope),
+        packet,
+        direction,
+        rules,
+        authorization,
+        now,
+    )
+}
+
+/// 同网规则始终以发起方地址匹配；真实收发方向仍用于区分连接及回包。
+pub fn evaluate_member<'a>(
+    table: &'a mut Conntrack,
+    scope: [u8; 32],
+    packet: PacketView<'_>,
+    direction: Direction,
+    rules: &RuleSet,
+    authorization: Authorization,
+    now: Instant,
+) -> Verdict<'a> {
+    evaluate_impl(
+        table,
+        RuleContext::Member(scope),
+        packet,
+        direction,
+        rules,
+        authorization,
+        now,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum RuleContext {
+    Directed([u8; 32]),
+    Member([u8; 32]),
+}
+
+fn evaluate_impl<'a>(
+    table: &'a mut Conntrack,
+    context: RuleContext,
+    packet: PacketView<'_>,
+    direction: Direction,
+    rules: &RuleSet,
+    authorization: Authorization,
+    now: Instant,
+) -> Verdict<'a> {
+    let scope = match context {
+        RuleContext::Directed(scope) | RuleContext::Member(scope) => scope,
+    };
     if scope == [0; 32] {
         return Verdict::Deny(DenyReason::InvalidScope);
     }
@@ -145,13 +195,21 @@ pub fn evaluate<'a>(
     let Some(transport) = packet.firewall_transport() else {
         return Verdict::Deny(DenyReason::UntrackablePacket);
     };
-    if !rules.valid(scope) {
+    let valid = match context {
+        RuleContext::Directed(_) => rules.valid(scope),
+        RuleContext::Member(_) => rules.valid_member(scope),
+    };
+    if !valid {
         return Verdict::Deny(DenyReason::InvalidRules);
     }
     let (flow, segment) = Flow::from_packet(scope, direction, packet, transport);
     table.reap(now);
     let (key, entry, reason) = table.classify(flow, segment, authorization, now);
-    let Some((rule, rule_cutoff)) = rules.select(table, key, now) else {
+    let selected = match context {
+        RuleContext::Directed(_) => rules.select(table, key, now),
+        RuleContext::Member(_) => rules.select_member(table, key, now),
+    };
+    let Some((rule, rule_cutoff)) = selected else {
         return Verdict::Deny(DenyReason::NoMatchingRule);
     };
     if rule.effect == Effect::Deny {
