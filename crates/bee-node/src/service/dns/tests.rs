@@ -150,11 +150,20 @@ fn request(zone: &DnsZone, packet: &[u8]) -> Response {
 #[test]
 fn validates_configured_labels_and_wire_length() {
     for invalid in ["", ".", "a..b", "bee..", "-a.b", "a-.b", "ß.b", "a_b"] {
-        assert!(DnsZone::new(invalid, 30).is_err(), "{invalid}");
+        assert!(
+            matches!(DnsZone::new(invalid, 30), Err(ZoneError::InvalidLabel)),
+            "{invalid}"
+        );
     }
-    assert!(DnsZone::new(&"a".repeat(64), 30).is_err());
+    assert!(matches!(
+        DnsZone::new(&"a".repeat(64), 30),
+        Err(ZoneError::InvalidLabel)
+    ));
     assert!(DnsZone::new("bee", 0).is_ok());
-    assert!(DnsZone::new("bee", 1 << 31).is_err());
+    assert!(matches!(
+        DnsZone::new("bee", 1 << 31),
+        Err(ZoneError::InvalidTtl)
+    ));
     let longest = [
         "a".repeat(63),
         "b".repeat(63),
@@ -164,13 +173,22 @@ fn validates_configured_labels_and_wire_length() {
     .join(".");
     let mut zone = DnsZone::new(&longest, 30).unwrap();
     assert_eq!(request(&zone, &query(&longest, ANY)).rcode(), 0);
-    assert!(zone.insert_node([0; 32], None, Some(NODE4), None).is_err());
-    assert!(zone.insert_service("x", VIP, 443, 0, 0).is_err());
+    assert_eq!(
+        zone.insert_node([0; 32], None, Some(NODE4), None),
+        Err(ZoneError::NameTooLong)
+    );
+    assert_eq!(
+        zone.insert_service("x", VIP, 443, 0, 0),
+        Err(ZoneError::NameTooLong)
+    );
     assert_eq!(
         request(&zone, &query(&format!("{longest}d"), ANY)).rcode(),
         1
     );
-    assert!(DnsZone::new(&format!("{longest}d"), 30).is_err());
+    assert!(matches!(
+        DnsZone::new(&format!("{longest}d"), 30),
+        Err(ZoneError::NameTooLong)
+    ));
 
     let mut message = vec![0; 12];
     message.extend_from_slice(&wire_name(&longest));
@@ -294,26 +312,41 @@ fn malformed_packets_do_not_produce_partial_answers() {
 fn collision_rejection_keeps_the_previous_snapshot_contents() {
     let mut zone = example_zone("bee");
     let other = Ipv4Addr::new(10, 1, 2, 77);
-    assert!(
-        zone.insert_node([1; 32], Some("dEsK"), Some(other), None)
-            .is_err()
+    assert_eq!(
+        zone.insert_node([1; 32], Some("dEsK"), Some(other), None),
+        Err(ZoneError::HostCollision)
     );
-    assert!(
-        zone.insert_node([1; 32], Some("editor"), Some(other), None)
-            .is_err()
+    assert_eq!(
+        zone.insert_node([1; 32], Some("editor"), Some(other), None),
+        Err(ZoneError::HostCollision)
     );
     let mut colliding_id = [0xab; 32];
     colliding_id[4] = 1;
-    assert!(
-        zone.insert_node(colliding_id, None, Some(other), None)
-            .is_err()
+    assert_eq!(
+        zone.insert_node(colliding_id, None, Some(other), None),
+        Err(ZoneError::HostCollision)
     );
-    assert!(zone.insert_node([1; 32], None, Some(NODE4), None).is_err());
-    assert!(zone.insert_service("other", VIP, 443, 0, 0).is_err());
+    assert_eq!(
+        zone.insert_node([1; 32], None, Some(NODE4), None),
+        Err(ZoneError::HostCollision)
+    );
+    assert_eq!(
+        zone.insert_service("other", VIP, 443, 0, 0),
+        Err(ZoneError::ServiceCollision)
+    );
     let new_vip = ServiceVip::from_id(&[0; 16]);
-    assert!(zone.insert_service("desk", new_vip, 443, 0, 0).is_err());
-    assert!(zone.insert_service("EdItOr", new_vip, 443, 0, 0).is_err());
-    assert!(zone.insert_service("other", new_vip, 0, 0, 0).is_err());
+    assert_eq!(
+        zone.insert_service("desk", new_vip, 443, 0, 0),
+        Err(ZoneError::ServiceCollision)
+    );
+    assert_eq!(
+        zone.insert_service("EdItOr", new_vip, 443, 0, 0),
+        Err(ZoneError::ServiceCollision)
+    );
+    assert_eq!(
+        zone.insert_service("other", new_vip, 0, 0, 0),
+        Err(ZoneError::InvalidServiceEndpoint)
+    );
     request(&zone, &query("desk.bee", A)).assert_one(A, 42, &NODE4.octets());
     request(&zone, &query("editor.svc.bee", A)).assert_one(A, 42, &VIP.ipv4.octets());
     assert_eq!(request(&zone, &query("01010101.bee", A)).rcode(), 3);
@@ -337,14 +370,24 @@ fn enforces_zone_capacity_and_derives_registry_vips() {
         let mut id = [0; 32];
         id[..4].copy_from_slice(&(n as u32).to_be_bytes());
         let result = zone.insert_node(id, None, Some(Ipv4Addr::from(0x0a00_0000 + n as u32)), None);
-        assert_eq!(result.is_ok(), n < MAX_ZONE_HOSTS);
+        let expected = if n < MAX_ZONE_HOSTS {
+            Ok(())
+        } else {
+            Err(ZoneError::HostLimit)
+        };
+        assert_eq!(result, expected);
     }
     for n in 0..=MAX_ZONE_SERVICES {
         let mut id = [0; 16];
         id[14..].copy_from_slice(&(n as u16).to_be_bytes());
         let result =
             zone.insert_service(&format!("service-{n}"), ServiceVip::from_id(&id), 443, 0, 0);
-        assert_eq!(result.is_ok(), n < MAX_ZONE_SERVICES);
+        let expected = if n < MAX_ZONE_SERVICES {
+            Ok(())
+        } else {
+            Err(ZoneError::ServiceLimit)
+        };
+        assert_eq!(result, expected);
     }
     let key = service_namespace_from_name("Editor");
     assert_eq!(

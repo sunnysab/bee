@@ -4,7 +4,7 @@
 //! remain the caller's responsibility.
 
 use bee_core::{
-    Error, NetworkId, NodeId, Result,
+    NetworkId, NodeId,
     service::registry::{service_id, vip4, vip6},
 };
 use sha2::{Digest, Sha256};
@@ -26,6 +26,37 @@ pub const DEFAULT_DOMAIN: &str = "bee";
 pub const DEFAULT_TTL: u32 = 30;
 pub const MAX_ZONE_HOSTS: usize = 512;
 pub const MAX_ZONE_SERVICES: usize = 256;
+
+/// 构建权威区时的失败原因。查询响应使用 Rcode，监听和传输错误使用 io::Error。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.code())]
+pub enum ZoneError {
+    NameTooLong,
+    InvalidLabel,
+    InvalidTtl,
+    HostLimit,
+    MissingHostAddress,
+    HostCollision,
+    ServiceLimit,
+    InvalidServiceEndpoint,
+    ServiceCollision,
+}
+
+impl ZoneError {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::NameTooLong => "DNS_NAME_TOO_LONG",
+            Self::InvalidLabel => "DNS_INVALID_LABEL",
+            Self::InvalidTtl => "DNS_INVALID_TTL",
+            Self::HostLimit => "DNS_HOST_LIMIT",
+            Self::MissingHostAddress => "DNS_HOST_REQUIRES_ADDRESS",
+            Self::HostCollision => "DNS_HOST_COLLISION",
+            Self::ServiceLimit => "DNS_SERVICE_LIMIT",
+            Self::InvalidServiceEndpoint => "DNS_INVALID_SERVICE_ENDPOINT",
+            Self::ServiceCollision => "DNS_SERVICE_COLLISION",
+        }
+    }
+}
 
 const HEADER_LEN: usize = 12;
 const MAX_NAME_LEN: usize = 255;
@@ -98,10 +129,10 @@ pub fn derive_service_vip(network: NetworkId, owner_public: &[u8; 32], name: &st
 struct Name(Vec<u8>);
 
 impl Name {
-    fn domain(domain: &str) -> Result<Self> {
+    fn domain(domain: &str) -> Result<Self, ZoneError> {
         let domain = domain.strip_suffix('.').unwrap_or(domain);
         if domain.len() > MAX_NAME_LEN - 2 {
-            return Err(Error::Invalid("DNS_NAME_TOO_LONG"));
+            return Err(ZoneError::NameTooLong);
         }
         let mut wire = Vec::with_capacity(domain.len() + 2);
         for label in domain.split('.') {
@@ -111,9 +142,9 @@ impl Name {
         Ok(Self(wire))
     }
 
-    fn child(&self, label: &str) -> Result<Self> {
+    fn child(&self, label: &str) -> Result<Self, ZoneError> {
         if label.len().saturating_add(1 + self.0.len()) > MAX_NAME_LEN {
-            return Err(Error::Invalid("DNS_NAME_TOO_LONG"));
+            return Err(ZoneError::NameTooLong);
         }
         let mut wire = Vec::with_capacity(label.len() + 1 + self.0.len());
         Self::append_label(&mut wire, label)?;
@@ -121,7 +152,7 @@ impl Name {
         Ok(Self(wire))
     }
 
-    fn append_label(wire: &mut Vec<u8>, label: &str) -> Result<()> {
+    fn append_label(wire: &mut Vec<u8>, label: &str) -> Result<(), ZoneError> {
         if label.is_empty()
             || label.len() > 63
             || label.starts_with('-')
@@ -130,7 +161,7 @@ impl Name {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
-            return Err(Error::Invalid("DNS_INVALID_LABEL"));
+            return Err(ZoneError::InvalidLabel);
         }
         wire.push(label.len() as u8);
         wire.extend(label.bytes().map(|b| b.to_ascii_lowercase()));
@@ -189,9 +220,9 @@ impl Default for DnsZone {
 impl DnsZone {
     /// Creates an empty zone. `domain` may have a trailing dot; `ttl` is in seconds
     /// and must fit in the 31 bits allowed by RFC 2181.
-    pub fn new(domain: &str, ttl: u32) -> Result<Self> {
+    pub fn new(domain: &str, ttl: u32) -> Result<Self, ZoneError> {
         if ttl > i32::MAX as u32 {
-            return Err(Error::Invalid("DNS_INVALID_TTL"));
+            return Err(ZoneError::InvalidTtl);
         }
         Ok(Self::empty(Name::domain(domain)?, ttl))
     }
@@ -217,12 +248,12 @@ impl DnsZone {
         alias: Option<&str>,
         ipv4: Option<Ipv4Addr>,
         ipv6: Option<Ipv6Addr>,
-    ) -> Result<()> {
+    ) -> Result<(), ZoneError> {
         if self.hosts.len() == MAX_ZONE_HOSTS {
-            return Err(Error::Invalid("DNS_HOST_LIMIT"));
+            return Err(ZoneError::HostLimit);
         }
         if ipv4.is_none() && ipv6.is_none() {
-            return Err(Error::Invalid("DNS_HOST_REQUIRES_ADDRESS"));
+            return Err(ZoneError::MissingHostAddress);
         }
         let prefix = format!("{:016x}", u64::from_be_bytes(id.as_chunks::<8>().0[0]));
         let short = self.domain.child(&prefix[..8])?;
@@ -243,7 +274,7 @@ impl DnsZone {
                 .flatten()
                 .any(|name| self.reverse.contains_key(name))
         {
-            return Err(Error::Invalid("DNS_HOST_COLLISION"));
+            return Err(ZoneError::HostCollision);
         }
         let index = self.hosts.len();
         self.hosts.push(Host {
@@ -272,7 +303,7 @@ impl DnsZone {
         virtual_port: u16,
         priority: u16,
         weight: u16,
-    ) -> Result<()> {
+    ) -> Result<(), ZoneError> {
         self.insert_service_addresses(
             name,
             Some(vip.ipv4),
@@ -291,9 +322,9 @@ impl DnsZone {
         virtual_port: u16,
         priority: u16,
         weight: u16,
-    ) -> Result<()> {
+    ) -> Result<(), ZoneError> {
         if self.services.len() == MAX_ZONE_SERVICES {
-            return Err(Error::Invalid("DNS_SERVICE_LIMIT"));
+            return Err(ZoneError::ServiceLimit);
         }
         if virtual_port == 0
             || (ipv4.is_none() && ipv6.is_none())
@@ -304,13 +335,13 @@ impl DnsZone {
                     .starts_with(&[0xfd, 0x6e, 0x6d, 0x36, 0, 0, 0, 0, 0, 0, 0, 0])
             })
         {
-            return Err(Error::Invalid("DNS_INVALID_SERVICE_ENDPOINT"));
+            return Err(ZoneError::InvalidServiceEndpoint);
         }
         let short = self.domain.child(name)?;
         let canonical = self
             .service_domain
             .as_ref()
-            .ok_or(Error::Invalid("DNS_NAME_TOO_LONG"))?
+            .ok_or(ZoneError::NameTooLong)?
             .child(name)?;
         if self.forward.contains_key(&short)
             || self.forward.contains_key(&canonical)
@@ -319,7 +350,7 @@ impl DnsZone {
                 .iter()
                 .any(|s| (ipv4.is_some() && ipv4 == s.ipv4) || (ipv6.is_some() && ipv6 == s.ipv6))
         {
-            return Err(Error::Invalid("DNS_SERVICE_COLLISION"));
+            return Err(ZoneError::ServiceCollision);
         }
         let index = self.services.len();
         self.forward.insert(short, Owner::Service(index));
@@ -454,16 +485,25 @@ impl DnsPublisher {
             return;
         }
         let domain = state.dns_domain().unwrap_or(DEFAULT_DOMAIN);
-        let zone = next
-            .zone(state, domain)
-            .unwrap_or_else(|_| DnsZone::new(domain, DEFAULT_TTL).unwrap_or_default());
+        let zone = next.zone(state, domain).unwrap_or_else(|error| {
+            // 不发布半份记录，也不保留已撤销的旧地址。仅在发布内容变化时报告。
+            super::output::emit_level(
+                "warn",
+                || serde_json::json!({"event":"dns_zone_rejected", "reason":error.code()}),
+            );
+            DnsZone::new(domain, DEFAULT_TTL).unwrap_or_default()
+        });
         server.update_zone(zone);
         self.published = Some(next);
     }
 }
 
 impl Publication {
-    fn zone(&self, state: &bee_core::management::State, domain: &str) -> Result<DnsZone> {
+    fn zone(
+        &self,
+        state: &bee_core::management::State,
+        domain: &str,
+    ) -> Result<DnsZone, ZoneError> {
         let mut zone = DnsZone::new(domain, DEFAULT_TTL)?;
         // 一个节点同族有多个地址时，与数据面一致，选最小的已确认地址。
         let mut addresses: BTreeMap<NodeId, (Option<Ipv4Addr>, Option<Ipv6Addr>)> = BTreeMap::new();
@@ -493,12 +533,12 @@ impl Publication {
         Ok(zone)
     }
 }
-fn reverse_ipv4(address: Ipv4Addr) -> Result<Name> {
+fn reverse_ipv4(address: Ipv4Addr) -> Result<Name, ZoneError> {
     let [a, b, c, d] = address.octets();
     Name::domain(&format!("{d}.{c}.{b}.{a}.in-addr.arpa"))
 }
 
-fn reverse_ipv6(address: Ipv6Addr) -> Result<Name> {
+fn reverse_ipv6(address: Ipv6Addr) -> Result<Name, ZoneError> {
     use std::fmt::Write as _;
 
     let mut domain = String::with_capacity(72);
