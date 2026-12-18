@@ -22,7 +22,7 @@ B_PUBLIC=$("$BEE" identity show --json "$LAB/b/identity" | python3 -c 'import js
 "$BEE" network member add --network "$LAB/net" --public "$B_PUBLIC" --out "$LAB/pkg-b"
 "$BEE" network member refresh --network "$LAB/net" --public "$A_PUBLIC" --out "$LAB/pkg-a2"
 "$BEE" member join --package "$LAB/pkg-a2" --bind 127.0.0.1:51820 \
-  --bootstrap "$LAB/b/member.tckt" 127.0.0.1:51821 --local-socket "$LAB/a"
+  --bootstrap "$LAB/pkg-b/member.tckt" 127.0.0.1:51821 --local-socket "$LAB/a"
 "$BEE" member join --package "$LAB/pkg-b" --bind 127.0.0.1:51821 \
   --bootstrap "$LAB/a/member.tckt" 127.0.0.1:51820 --local-socket "$LAB/b"
 ```

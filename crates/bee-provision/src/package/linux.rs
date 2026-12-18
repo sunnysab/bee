@@ -57,6 +57,7 @@ pub(super) fn publish(
     directory: &Path,
     device: &Identity,
     materials: Materials,
+    bootstraps: &[super::BootstrapTicket],
     config: &[u8],
 ) -> Result<()> {
     let MemberInstallation {
@@ -95,6 +96,9 @@ pub(super) fn publish(
             initialize: true,
         };
         management::initialize_from_snapshot(&management, network, device.id(), &snapshot)?;
+        for peer in bootstraps {
+            write_new(&stage.join(&peer.name), &peer.bytes)?;
+        }
         File::open(&stage)?.sync_all()?;
         let from = CString::new(stage.as_os_str().as_bytes())
             .map_err(|_| Error::Invalid("BAD_ONBOARDING_PATH"))?;

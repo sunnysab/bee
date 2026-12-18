@@ -48,6 +48,10 @@ pub struct JoinOptions<'a> {
     pub control: ControlLocation<'a>,
 }
 
+struct BootstrapTicket {
+    name: String,
+    bytes: Vec<u8>,
+}
 impl<'a> JoinOptions<'a> {
     pub fn new(package: &'a Path, directory: &'a Path) -> Self {
         Self {
@@ -61,22 +65,24 @@ impl<'a> JoinOptions<'a> {
         }
     }
 
-    fn apply(&self, doc: &mut toml_edit::DocumentMut, ticket_path: &Path) -> Result<()> {
+    fn apply(
+        &self,
+        doc: &mut toml_edit::DocumentMut,
+        verified: &VerifiedPackage,
+        state: &Path,
+    ) -> Result<Vec<BootstrapTicket>> {
         let binds = platform::listeners(self.binds)?;
         let mut addresses = toml_edit::Array::new();
         for bind in &binds {
             addresses.push(bind.as_str());
         }
         doc["bind"] = value(addresses);
-        // 引导票据可以稍后部署，按路径合并候选，启动时再验证票据身份。
+        // 先合并同一入口的双栈地址，再一次性校验和导入票据。
         let mut groups: Vec<(&Path, toml_edit::Array)> = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for &(ticket, endpoint) in self.bootstraps {
             if !ticket.is_absolute() || ticket.to_str().is_none() {
                 return Err(Error::Invalid("BAD_ONBOARDING_PATH"));
-            }
-            if ticket == ticket_path {
-                return Err(Error::Invalid("SELF_BOOTSTRAP_TICKET"));
             }
             if !bee_core::transport::is_unicast_target(endpoint) || !seen.insert(endpoint) {
                 return Err(Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"));
@@ -99,14 +105,35 @@ impl<'a> JoinOptions<'a> {
             endpoints.push(endpoint.to_string());
         }
         let mut peers = toml_edit::Array::new();
-        for (ticket, endpoints) in groups {
+        let mut tickets = Vec::with_capacity(groups.len());
+        let mut subjects = std::collections::BTreeSet::new();
+        let now = crate::device::wall()?;
+        for (source, endpoints) in groups {
+            let ticket = crate::device::ticket_file(source)?;
+            ticket.verify(verified.network_id, &[verified.root], now)?;
+            let subject = ticket.claims.subject;
+            if subject == verified.public {
+                return Err(Error::Invalid("SELF_BOOTSTRAP_TICKET"));
+            }
+            if ticket.claims.revoked || !subjects.insert(subject) {
+                return Err(Error::Invalid("JOIN_BOOTSTRAP_TICKET"));
+            }
+            let name = format!(
+                "bootstrap-{}.tckt",
+                hex(&bee_core::identity::node_id(&subject))
+            );
+            let path = state.join(&name);
+            tickets.push(BootstrapTicket {
+                name,
+                bytes: ticket.encode()?,
+            });
             let mut peer = toml_edit::InlineTable::new();
-            peer.insert("ticket_file", text(ticket)?.into());
+            peer.insert("ticket_file", text(&path)?.into());
             peer.insert("endpoints", endpoints.into());
             peers.push(peer);
         }
         doc["bootstraps"] = value(peers);
-        Ok(())
+        Ok(tickets)
     }
 }
 
@@ -132,7 +159,7 @@ pub fn join(options: JoinOptions<'_>) -> Result<MemberInstallation> {
     doc["state_dir"] = value(text(&state_path)?);
     doc["control_socket"] = value(platform::control_socket(&options, &directory, verified)?);
     doc["initialize"] = value(platform::INITIALIZE);
-    options.apply(&mut doc, &ticket_path)?;
+    let bootstraps = options.apply(&mut doc, verified, &state_path)?;
     doc["management"] = toml_edit::Item::Table(toml_edit::Table::new());
     doc["management"]["state_file"] = value(text(&state_path.join("management.state"))?);
     doc["management"]["root"] = value(hex(&verified.root));
@@ -156,6 +183,7 @@ pub fn join(options: JoinOptions<'_>) -> Result<MemberInstallation> {
         &directory,
         &device,
         materials,
+        &bootstraps,
         config.as_bytes(),
     )?;
     Ok(installed)

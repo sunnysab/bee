@@ -52,6 +52,7 @@ pub(super) fn publish(
     directory: &Path,
     device: &Identity,
     materials: Materials,
+    bootstraps: &[super::BootstrapTicket],
     config: &[u8],
 ) -> Result<()> {
     let MemberInstallation {
@@ -97,6 +98,11 @@ pub(super) fn publish(
     let mut staging: Option<PathBuf> = None;
     let result: Result<()> = (|| {
         management::initialize_from_snapshot(&governance, network, device.id(), &snapshot)?;
+        for peer in bootstraps {
+            let mut file = state_dir.create_file(peer.name.as_ref())?;
+            file.write_all(&peer.bytes)?;
+            file.sync_all()?;
+        }
         let mut file = state_dir.create_file(ticket_path.file_name().expect("fixed filename"))?;
         file.write_all(&ticket)?;
         file.sync_all()?;
