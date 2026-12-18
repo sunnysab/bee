@@ -179,6 +179,8 @@ Windows 缺省使用 `userspace`，标准用户可运行，无需 Wintun。`host
 
 从 [Wintun 官网](https://www.wintun.net/) 获取官方签名发行包。验证 `wintun.dll` 的 Authenticode 签名后，由管理员将与 Bee 进程架构匹配的 DLL 安装到 Windows 系统目录（x64 的 `%SystemRoot%\System32`）。Bee 不打包 DLL，只从系统目录加载；无需从其他 VPN 软件复制 DLL。首次启动由 Wintun 安装签名驱动。Bee 停止时仅移除自己的适配器，不卸载共享驱动。
 
+同一网络和成员身份在重启后使用相同的适配器 GUID 和 `Bee-<GUID>` 接口名。接口索引可能改变，防火墙规则应按接口名和实际地址限定，不要按索引绑定。升级自随机接口名的版本时，管理员需核对新接口和地址，将原有专属规则一次性改绑到新接口。更换网络、成员身份或地址后需重新核对规则。Bee 不自动开放入站端口，也不会接管同名或同 GUID 的已有设备。
+
 ```powershell
 bee member run --mode host C:\path\to\member.toml
 bee member status --socket '\\.\pipe\<配置中的管道名>' --json

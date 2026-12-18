@@ -18,7 +18,6 @@ use windows::{
         NetworkManagement::{IpHelper::*, Ndis::NET_LUID_LH},
         Security::{CheckTokenMembership, CreateWellKnownSid, PSID, WinBuiltinAdministratorsSid},
         System::{
-            Com::CoCreateGuid,
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
             Threading::{
                 CloseThreadpoolWait, CreateThreadpoolWait, PTP_CALLBACK_INSTANCE, PTP_WAIT,
@@ -205,10 +204,12 @@ pub(super) struct Device {
 }
 
 impl Device {
-    pub fn create() -> io::Result<Self> {
+    pub fn create(mut instance: [u8; 16]) -> io::Result<Self> {
         let api = Api::load()?;
-        // SAFETY: CoCreateGuid 无输入；Win32 转换函数的输出指针均指向可写存储。
-        let requested = unsafe { CoCreateGuid()? };
+        // RFC 9562 UUIDv8：保留实例摘要中的 122 位，固定版本与变体。
+        instance[6] = (instance[6] & 0x0f) | 0x80;
+        instance[8] = (instance[8] & 0x3f) | 0x80;
+        let requested = GUID::from_u128(u128::from_be_bytes(instance));
         let name = format!("Bee-{:032x}", requested.to_u128());
         let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let mut luid = NET_LUID_LH::default();

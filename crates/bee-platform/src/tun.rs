@@ -31,8 +31,8 @@ pub struct Tunnel {
 
 #[cfg(windows)]
 impl Tunnel {
-    pub fn create() -> io::Result<Self> {
-        let device = device::Device::create()?;
+    pub fn create(instance: [u8; 16]) -> io::Result<Self> {
+        let device = device::Device::create(instance)?;
         routes::configure(&device)?;
         Ok(Self {
             device,

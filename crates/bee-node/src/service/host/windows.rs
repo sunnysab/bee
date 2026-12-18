@@ -79,7 +79,14 @@ fn gateway_allowed(node: &Node, gateway: NodeId, now: u64) -> bool {
 
 impl Host {
     pub fn open(node: &mut Node) -> Result<Self> {
-        let device = Tunnel::create()?;
+        // 网络与成员共同标识一个本机实例。重建适配器后仍能匹配原来的接口规则。
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::new()
+            .chain_update(b"bee/windows/tunnel/v1")
+            .chain_update(node.trust.network)
+            .chain_update(node.id())
+            .finalize();
+        let device = Tunnel::create(*digest.first_chunk::<16>().expect("SHA-256 digest"))?;
         node.native_io.protect_windows_host(device.index())?;
         node.require_address_forwarding()?;
         Ok(Self {
