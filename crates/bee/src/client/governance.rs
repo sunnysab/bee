@@ -43,10 +43,14 @@ impl Governance<'_> {
     }
 
     pub fn op_status(&self, op_id: &OpId) -> Result<OperationStatus, ClientError> {
-        self.client.call_as(
+        let status: OperationStatus = self.client.call_as(
             Method::ManagementOpStatus,
             json!({"op_id": op_id.to_string()}),
-        )
+        )?;
+        if status.op_id != *op_id {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(status)
     }
 
     pub fn wait_commit(
@@ -55,14 +59,22 @@ impl Governance<'_> {
         timeout_ms: u32,
         require_materialized: bool,
     ) -> Result<OperationStatus, ClientError> {
-        self.client.call_as(
+        let status: OperationStatus = self.client.call_as(
             Method::ManagementWaitCommit,
             json!({
                 "op_id": op_id.to_string(),
                 "timeout_ms": timeout_ms,
                 "require_materialized": require_materialized,
             }),
-        )
+        )?;
+        if status.op_id != *op_id
+            || status.state != OperationState::Committed
+            || !status.committed
+            || (require_materialized && !status.materialized)
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(status)
     }
 
     /// 请求服务端准备治理提案签名输入和一次性 token。

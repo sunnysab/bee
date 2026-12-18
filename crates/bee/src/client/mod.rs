@@ -18,11 +18,11 @@ use bee_node::management_rpc::{
     MemberDetail, MemberRecord, Method, NetworkExportChunk, NodeDisconnectResponse, NodeStopped,
     ObjectCommit, ObservabilityNeighborRecord, ObservabilityNodeRecord, ObservabilityPathRecord,
     ObservabilityRoutingRecord, ObservabilityStatistics, ObservabilityTopologyRecord, OpDto,
-    OperationStatus, PAGE_LIMIT, PoolRecord, PrepareOp, PreparedOperation, ProxyStateChange,
-    ProxyStatus, RejoinImported, RejoinPrepared, RequestResult, RoutingObservation, SecretRotation,
-    ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate, ServicePolicyDto,
-    StunStarted, Submission, TicketAdmission, TicketInspection, TicketIssuance, TransitGrantIssued,
-    hex,
+    OperationState, OperationStatus, PAGE_LIMIT, PoolRecord, PrepareOp, PreparedOperation,
+    ProxyStateChange, ProxyStatus, RejoinImported, RejoinPrepared, RequestResult,
+    RoutingObservation, SecretRotation, ServiceCandidateRecord, ServiceDefinitionRecord,
+    ServiceDefinitionTemplate, ServicePolicyDto, StunStarted, Submission, TicketAdmission,
+    TicketInspection, TicketIssuance, TransitGrantIssued, hex,
 };
 use bee_node::status::{ConnectivitySummary, NodeStatusResponse};
 use serde::de::DeserializeOwned;
