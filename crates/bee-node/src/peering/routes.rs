@@ -56,7 +56,7 @@ impl RouteSharing<'_> {
 }
 
 impl PeeringRoute {
-    // 动态直连可共享精确导出；匹配的直连与备用路径可共享同侧精确前缀。
+    // 不同静态映射或动态直连可共享精确导出；匹配的直连与备用路径可共享同侧精确前缀。
     fn check_prefixes(
         &self,
         prefixes: &mut Vec<(CidrPrefix, PeerContextId, bool, bool)>,
@@ -86,7 +86,7 @@ impl PeeringRoute {
                                 return true;
                             }
                             if export {
-                                return !(shared && *owner_shared);
+                                return shared != *owner_shared;
                             }
                             direct != Some(owner)
                                 && sharing.backups.get(owner) != Some(&self.context)
@@ -367,7 +367,10 @@ impl Node {
         }
         for route in &self.peering.routes {
             contexts.insert(route.context);
-            let dynamic = self.peering.dynamic_session(route.context).is_some()
+            let dynamic = self
+                .peering
+                .dynamic_links
+                .contains_key(&route.context.bytes())
                 && !self.peering.peers.contains_key(&route.context.bytes());
             route.check_prefixes(&mut prefixes, dynamic, &sharing)?;
         }
@@ -704,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn only_dynamic_host_exports_can_repeat() {
+    fn exact_exports_repeat_only_within_same_route_kind() {
         let mut a = route(1);
         let mut b = route(2);
         a.export_prefixes = vec![CidrPrefix::new("fd40::1".parse().unwrap(), 128).unwrap()];
@@ -718,7 +721,7 @@ mod tests {
             assert_eq!(
                 b.check_prefixes(&mut prefixes, second, &RouteSharing::default())
                     .is_ok(),
-                first && second
+                first == second
             );
         }
     }

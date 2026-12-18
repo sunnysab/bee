@@ -42,7 +42,7 @@ impl Node {
         }
         let underlay: BTreeSet<_> = endpoints.map(|a| a.ip().to_canonical()).collect();
         let mut contexts = BTreeSet::new();
-        let mut prefixes = Vec::<CidrPrefix>::new();
+        let mut prefixes = Vec::<(CidrPrefix, PeerContextId, bool)>::new();
         let mut routes = Vec::with_capacity(mappings.len());
         for mapping in mappings {
             let local_gateway = mapping.local_gateway.0;
@@ -55,7 +55,7 @@ impl Node {
             {
                 return Err(Error::Invalid("BAD_PEERING_ROUTE"));
             }
-            let mut parse = |entries: &[String]| -> Result<Vec<CidrPrefix>> {
+            let mut parse = |entries: &[String], import: bool| -> Result<Vec<CidrPrefix>> {
                 if !(1..=32).contains(&entries.len()) {
                     return Err(Error::Invalid("BAD_PEERING_ROUTE_PREFIX"));
                 }
@@ -63,19 +63,22 @@ impl Node {
                     .iter()
                     .map(|text| {
                         let p = prefix(text)?;
-                        if prefixes.iter().any(|other| other.overlaps(&p)) {
+                        if prefixes.iter().any(|(other, owner, other_import)| {
+                            other.overlaps(&p)
+                                && !(*other == p && *owner != context && !import && !other_import)
+                        }) {
                             return Err(Error::Invalid("PEERING_PREFIX_INVALID_OR_OVERLAPPING"));
                         }
                         if underlay.iter().any(|&ip| p.contains(ip)) {
                             return Err(Error::Invalid("PEERING_UNDERLAY_PREFIX_CONFLICT"));
                         }
-                        prefixes.push(p);
+                        prefixes.push((p, context, import));
                         Ok(p)
                     })
                     .collect()
             };
-            let export_prefixes = parse(&mapping.export_prefixes)?;
-            let import_prefixes = parse(&mapping.import_prefixes)?;
+            let export_prefixes = parse(&mapping.export_prefixes, false)?;
+            let import_prefixes = parse(&mapping.import_prefixes, true)?;
             for v4 in [false, true] {
                 let family = |p: &CidrPrefix| p.addr().is_ipv4() == v4;
                 if export_prefixes.iter().any(family) != import_prefixes.iter().any(family) {

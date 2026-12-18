@@ -937,7 +937,7 @@ fn peering_config(
         .collect();
     let mut endpoints = BTreeMap::<SocketAddr, Field<'_>>::new();
     let mut contexts = BTreeSet::new();
-    let mut prefixes = BTreeMap::<CidrPrefix, Field<'_>>::new();
+    let mut prefixes = Vec::<(CidrPrefix, Field<'_>, PeerContextId, bool)>::new();
     let mut mappings = Vec::new();
     for item in field.array(1..=32)? {
         item.keys(&[
@@ -1031,7 +1031,7 @@ fn peering_config(
             Some(field) => return Err(field.invalid()),
             None => None,
         };
-        let mut read_prefixes = |key, import| -> Result<Vec<CidrPrefix>> {
+        let mut read_prefixes = |key, import: bool| -> Result<Vec<CidrPrefix>> {
             item.child(key)
                 .array(1..=32)?
                 .into_iter()
@@ -1041,7 +1041,13 @@ fn peering_config(
                         || !prefix.routable()
                         || prefix.addr().to_canonical() != prefix.addr()
                         || prefix.to_string() != field.text()?
-                        || prefixes.keys().any(|other| other.overlaps(&prefix))
+                        || prefixes.iter().any(|(other, _, owner, other_import)| {
+                            other.overlaps(&prefix)
+                                && !(other == &prefix
+                                    && *owner != context
+                                    && !import
+                                    && !other_import)
+                        })
                         || routing.is_some_and(|routing| {
                             routing
                                 .accept
@@ -1060,7 +1066,7 @@ fn peering_config(
                     {
                         return Err(field.error("PEERING_PREFIX_INVALID_OR_OVERLAPPING"));
                     }
-                    prefixes.insert(prefix, field);
+                    prefixes.push((prefix, field, context, import));
                     Ok(prefix)
                 })
                 .collect()
@@ -1076,7 +1082,11 @@ fn peering_config(
                     .iter()
                     .any(|other| prefix.addr().is_ipv4() == other.addr().is_ipv4())
             }) {
-                return Err(prefixes[prefix].error("PEERING_PREFIX_FAMILY_MISMATCH"));
+                let (_, field, _, _) = prefixes
+                    .iter()
+                    .find(|(p, _, owner, _)| p == prefix && *owner == context)
+                    .expect("前缀已记录");
+                return Err(field.error("PEERING_PREFIX_FAMILY_MISMATCH"));
             }
         }
         mappings.push(PeeringMapping {
@@ -1090,7 +1100,7 @@ fn peering_config(
             import_prefixes,
         });
     }
-    for (prefix, field) in prefixes {
+    for (prefix, field, _, _) in prefixes {
         if addresses.iter().any(|&address| prefix.contains(address)) {
             return Err(field.error("PEERING_UNDERLAY_PREFIX_CONFLICT"));
         }
