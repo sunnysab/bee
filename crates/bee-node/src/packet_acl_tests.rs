@@ -1,7 +1,7 @@
 use crate::experiment::{WALL, path, pump, session, setup_hop};
 use crate::telemetry::DropReason;
-use bee_core::Error;
 use bee_core::management::{Effect, PERMANENT, PacketAddrMatch, PacketFilterRule, PacketProto};
+use bee_core::{Error, RpcFailure};
 
 fn rule(proto: PacketProto) -> PacketFilterRule {
     PacketFilterRule {
@@ -63,7 +63,7 @@ fn local_policy_denies_real_tx_and_rx_for_tcp_udp_and_icmp() {
         nodes[0].set_local_packet_acl(vec![rule(proto)]);
         assert!(matches!(
             nodes[0].send_packet(path, &bytes, 8, None, 0),
-            Err(Error::Invalid("PACKET_ACL_DENIED"))
+            Err(Error::Rpc(RpcFailure::PacketAclDenied))
         ));
         assert_eq!(
             nodes[0].statistics_snapshot(WALL, 0).drops[bucket],

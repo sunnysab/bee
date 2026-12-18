@@ -374,7 +374,7 @@ impl AccessGate {
         if !self.local_packet_acl.is_empty()
             && evaluate_packet_rules(&self.local_packet_acl, src, dst, packet) == Access::Deny
         {
-            return Err(Error::Invalid("PACKET_ACL_DENIED"));
+            return Err(Error::Rpc(RpcFailure::PacketAclDenied));
         }
         if let Some(view) = &self.management_view {
             if !view.active() {
@@ -384,7 +384,7 @@ impl AccessGate {
             if view.state.has_active_packet_rules(wall)
                 && view.state.packet_acl(src, dst, packet, wall) == Access::Deny
             {
-                return Err(Error::Invalid("PACKET_ACL_DENIED"));
+                return Err(Error::Rpc(RpcFailure::PacketAclDenied));
             }
         }
         Ok(())

@@ -573,7 +573,7 @@ impl Bridge {
                 Err(error) => {
                     self.stats.aggregate_queue.send_failed += 1;
                     self.stats.dropped += 1;
-                    if !matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
+                    if !matches!(error, Error::Rpc(RpcFailure::PacketAclDenied)) {
                         node.record_drop(error);
                     }
                 }
@@ -909,7 +909,7 @@ impl Bridge {
                     }
                     Err(error) => {
                         self.stats.dropped += 1;
-                        if !matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
+                        if !matches!(error, Error::Rpc(RpcFailure::PacketAclDenied)) {
                             node.record_drop(error);
                         }
                     }
@@ -963,7 +963,7 @@ impl Bridge {
             Ok(_) => stats.sent += 1,
             Err(error) => {
                 stats.dropped += 1;
-                if !matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
+                if !matches!(error, Error::Rpc(RpcFailure::PacketAclDenied)) {
                     node.record_drop(error);
                 }
             }

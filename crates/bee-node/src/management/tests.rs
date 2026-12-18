@@ -809,7 +809,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     let before = lab.nodes[1].statistics_snapshot(WALL, now).drops[bucket];
     assert!(matches!(
         lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now),
-        Err(Error::Invalid("PACKET_ACL_DENIED"))
+        Err(Error::Rpc(RpcFailure::PacketAclDenied))
     ));
     assert_eq!(
         lab.nodes[1].statistics_snapshot(WALL, now).drops[bucket],

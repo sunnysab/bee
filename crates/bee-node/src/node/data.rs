@@ -494,8 +494,8 @@ impl Node {
         #[cfg(not(target_os = "linux"))]
         self.check_management_packet(route.peer, true, packet, Some(now))?;
         if let Err(error) = self.check_packet_acl(route.peer, true, packet, Some(now)) {
-            if matches!(error, Error::Invalid("PACKET_ACL_DENIED")) {
-                self.record_drop(Error::Invalid("PACKET_ACL_DENIED"));
+            if matches!(error, Error::Rpc(RpcFailure::PacketAclDenied)) {
+                self.record_drop(Error::Rpc(RpcFailure::PacketAclDenied));
             }
             return Err(error);
         }

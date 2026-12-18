@@ -2278,7 +2278,6 @@ fn local_send_error(error: &Error) -> bool {
                 | "UDP_ASYNC_ERROR"
                 | "PEERING_MEMBER_EGRESS_DENIED"
                 | "PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"
-                | "PACKET_ACL_DENIED"
         ),
         Error::Io(error) => {
             error.raw_os_error() == Some(libc::EMSGSIZE)
@@ -2287,7 +2286,7 @@ fn local_send_error(error: &Error) -> bool {
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                 )
         }
-        Error::Wire(_) => true,
+        Error::Wire(_) | Error::Rpc(RpcFailure::PacketAclDenied) => true,
         _ => false,
     }
 }

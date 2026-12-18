@@ -132,6 +132,7 @@ rpc_failures! {
     MemberFirewallInvalidPacket => ("PERMISSION_DENIED", "MEMBER_FIREWALL_INVALID_PACKET", "The packet cannot be accepted by the member firewall"),
     MemberFirewallInvalidRules => ("MANAGEMENT_UNAVAILABLE", "MEMBER_FIREWALL_INVALID_RULES", "The member firewall rule set is invalid"),
     MemberFirewallInvalidScope => ("MANAGEMENT_UNAVAILABLE", "MEMBER_FIREWALL_INVALID_SCOPE", "The member firewall scope is invalid"),
+    PacketAclDenied => ("PERMISSION_DENIED", "PACKET_ACL_DENIED", "The packet ACL denied the packet"),
     MemberFirewallPolicyDenied => ("PERMISSION_DENIED", "MEMBER_FIREWALL_POLICY_DENIED", "The member firewall policy denied the packet"),
     MembershipNotEnabled => ("MANAGEMENT_UNAVAILABLE", "MEMBERSHIP_NOT_ENABLED", "No usable management view"),
     NotAuthorized => ("PERMISSION_DENIED", "NOT_AUTHORIZED", "Invalid signature or insufficient governance permission"),
