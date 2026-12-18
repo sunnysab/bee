@@ -1,6 +1,6 @@
 use super::verify::{self, Materials, VerifiedPackage};
 use crate::device::{MAX_MEMBER_CONFIG, checked_directory};
-use bee_core::{Error, Result, encoding::hex};
+use bee_core::{Error, Result, RpcFailure, encoding::hex};
 use std::path::{Path, PathBuf};
 use toml_edit::value;
 
@@ -115,8 +115,11 @@ impl<'a> JoinOptions<'a> {
             if subject == verified.public {
                 return Err(Error::Invalid("SELF_BOOTSTRAP_TICKET"));
             }
-            if ticket.claims.revoked || !subjects.insert(subject) {
-                return Err(Error::Invalid("JOIN_BOOTSTRAP_TICKET"));
+            if ticket.claims.revoked {
+                return Err(RpcFailure::BootstrapTicketRevoked.into());
+            }
+            if !subjects.insert(subject) {
+                return Err(RpcFailure::BootstrapSubjectConflict.into());
             }
             let name = format!(
                 "bootstrap-{}.tckt",

@@ -182,6 +182,10 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         }
         "JOIN_BOOTSTRAP_ADDRESS" => "请核对引导地址是否为合法的单播地址。",
         "JOIN_BOOTSTRAP_IDENTITY_MISMATCH" => "请核对引导票据与网络配置中的公钥和签发机构。",
+        "BOOTSTRAP_TICKET_REVOKED" => "引导成员的票据已撤销，请换用有效的引导票据。",
+        "BOOTSTRAP_SUBJECT_CONFLICT" => {
+            "多份引导票据指向同一成员，请用同一份票据指定该成员的多个地址。"
+        }
         "JOIN_DISCOVERY_REQUIRED" => {
             "请检查本机的 discovery.secret 和 discovery.seeds，详见 bee member discovery --help。"
         }
