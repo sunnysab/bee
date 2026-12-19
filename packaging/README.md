@@ -24,7 +24,7 @@ makensis -WX packaging/windows/installer.nsi
 
 两套配方均使用当前源码构建的预编译二进制，要求支持 `member run --instance`：x86_64（Debian 称为 amd64）动态链接 glibc，要求 glibc 2.39 以上；aarch64（Debian 称为 arm64）以 musl 静态链接，不依赖 glibc。musl 使用内置域名解析器，不读取 `/etc/nsswitch.conf`。使用此静态二进制打包的 arm64 `.deb` 不会因为在 Ubuntu 22.04 上打包而产生 glibc 2.35 依赖；如果另行使用在该系统动态链接的二进制，则须另行检查并说明其 glibc 下限。需要运行 systemd、`/dev/net/tun`、`CAP_NET_ADMIN` 以及 `iproute2` 和 `nftables`。宿主模式启动时需要 `ip` 和 `nft`，无需启用 nftables 服务。Bee 只在 `/usr/bin` 和 `/usr/sbin` 查找工具，要求实际使用的文件和父目录归 root 所有、不是符号链接且组和其他用户不可写。更多网络与主机要求见[部署指南](../docs/deployment.md)。
 
-两个包都创建服务账户和公共目录，不启用、不启动服务，升级时不自动重启。服务模板使用 `ProtectSystem=strict`。请在启动前创建对应的 `/etc/bee/member/<实例名>`，否则 systemd 可能以 `226/NAMESPACE` 拒绝启动。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
+两个包都创建服务账户和公共目录，不启用、不启动新实例。`bee-cli` 升级时只重启正在运行的 `bee@*.service` 实例；已停止或未启用的实例保持原状态。`bee-cli` 同时安装分域 DNS 模板，并在实例已有 `/etc/bee/dns.d/<实例名>.conf` 与 `/etc/bee/networks.d/<实例名>.toml` 时启用对应的 `bee-dns@<实例名>.service`。服务模板使用 `ProtectSystem=strict`。请在启动前创建对应的 `/etc/bee/member/<实例名>`，否则 systemd 可能以 `226/NAMESPACE` 拒绝启动。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
 
 ## Linux 内核模块
 
@@ -135,7 +135,7 @@ Arch 的用户态程序分成两个包，取代原来的单个 `bee`：
 
 | 包 | 内容 |
 | --- | --- |
-| `bee-cli` | `bee` 二进制、`bee@.service`、`bee` 系统账户与 `/etc/bee`、`/etc/bee/member`、`/var/lib/bee`、`/run/bee` 的 tmpfiles、许可证 |
+| `bee-cli` | `bee` 二进制、`bee@.service`、`bee-dns@.service`、`bee` 系统账户与 `/etc/bee`、`/etc/bee/member`、`/var/lib/bee`、`/run/bee` 的 tmpfiles、许可证 |
 | `bee-apiary` | `apiary` GUI、`bee-apiary-bridge`、`bee-apiary.socket`、`bee-apiary@.service`、`apiary` 组与 `/run/apiary` 的 tmpfiles、polkit 规则、`.desktop` 与各档图标、[安装指南](../docs/apiary-install.md) |
 
 `bee-apiary` 依赖 `bee-cli`（桥以 `bee` 账户运行，`apiary.conf` 用 `m bee apiary` 建立
@@ -183,7 +183,7 @@ arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；�
 sudo pacman -U bee-cli-0.4.0-1-x86_64.pkg.tar.zst bee-apiary-0.4.0-1-x86_64.pkg.tar.zst
 ```
 
-`bee-cli` 把程序安装到 `/usr/bin/bee`，模板安装到 `/usr/lib/systemd/system/bee@.service`。本机定制请使用 `systemctl edit bee@实例名.service`，避免升级时覆盖。账户和目录规则分别安装在 `/usr/lib/sysusers.d/bee.conf` 和 `/usr/lib/tmpfiles.d/bee-cli.conf`，由 pacman 钩子重新加载 systemd 配置。
+`bee-cli` 把程序安装到 `/usr/bin/bee`，模板安装到 `/usr/lib/systemd/system/bee@.service` 和 `/usr/lib/systemd/system/bee-dns@.service`。本机定制请使用 `systemctl edit bee@实例名.service` 或 `/etc/systemd/system` 下的覆盖单元，避免升级时覆盖。账户和目录规则分别安装在 `/usr/lib/sysusers.d/bee.conf` 和 `/usr/lib/tmpfiles.d/bee-cli.conf`，由 pacman 钩子重新加载 systemd 配置。
 
 ## Debian / Ubuntu
 
@@ -210,7 +210,7 @@ cp -a packaging/debian debian
 dpkg-buildpackage -b -us -uc
 ```
 
-Debian 包将程序放到 `/usr/lib/bee/bee`，由 `/usr/bin/bee` 链接。模板位于 `/usr/lib/systemd/system/bee@.service`。安装时由 sysusers 创建账户，按 `/usr/lib/tmpfiles.d/bee.conf` 建立目录。生成的二进制包位于仓库的父目录。
+Debian 包将程序放到 `/usr/lib/bee/bee`，由 `/usr/bin/bee` 链接。模板位于 `/usr/lib/systemd/system/bee@.service` 和 `/usr/lib/systemd/system/bee-dns@.service`。安装时由 sysusers 创建账户，按 `/usr/lib/tmpfiles.d/bee.conf` 建立目录；升级时重启正在运行的 `bee@*.service` 实例，并按已有的 DNS 配置启用对应模板。生成的二进制包位于仓库的父目录。
 
 ## 安装后的人工步骤
 

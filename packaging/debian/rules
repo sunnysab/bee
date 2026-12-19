@@ -14,6 +14,7 @@ override_dh_auto_install:
 	install -d debian/bee/usr/bin debian/bee/usr/lib/systemd/system
 	ln -s /usr/lib/bee/bee debian/bee/usr/bin/bee
 	sed 's|/usr/local/libexec/bee/bee|/usr/lib/bee/bee|g' packaging/systemd/bee@.service > debian/bee/usr/lib/systemd/system/bee@.service
+	install -Dm644 packaging/systemd/bee-dns@.service debian/bee/usr/lib/systemd/system/bee-dns@.service
 	install -Dm644 debian/bee.sysusers debian/bee/usr/lib/sysusers.d/bee.conf
 	install -Dm644 packaging/tmpfiles/bee-cli.conf debian/bee/usr/lib/tmpfiles.d/bee.conf
 

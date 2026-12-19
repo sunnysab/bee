@@ -304,12 +304,12 @@ dig @127.0.0.1 -p 15359 demo-desk-alias.sunnysab.bee A
 
 先确认直接查询 Bee 监听地址能得到预期结果，再配置系统分域。分域规则由本机管理员管理。网络域名、TUN 名或监听地址变化后，需要同步修改本机规则。不要把 Bee 设置为默认 DNS。
 
-Linux 上，使用 `bee@实例名.service`、`systemd-resolved` 和 glibc 的 `nss-resolve` 时，可安装[分域服务模板](../packaging/systemd/bee-dns@.service)。要求 `/etc/nsswitch.conf` 的 `hosts:` 在 `dns` 之前包含 `resolve`，且该 TUN 仅由 Bee 使用。停止分域服务会撤销该接口的 resolved 设置。若另有程序占用 53 端口，先确认 resolved 可关闭存根监听（`DNSStubListener=no`）且 `/etc/resolv.conf` 不依赖该存根。不要覆盖已有解析器配置。
+Linux 上，使用 `bee@实例名.service`、`systemd-resolved` 和 glibc 的 `nss-resolve` 时，可使用[分域服务模板](../packaging/systemd/bee-dns@.service)。软件包将该模板安装到 `/usr/lib/systemd/system/bee-dns@.service`；手工安装时可将仓库中的模板复制到 `/etc/systemd/system/bee-dns@.service`。要求 `/etc/nsswitch.conf` 的 `hosts:` 在 `dns` 之前包含 `resolve`，且该 TUN 仅由 Bee 使用。停止分域服务会撤销该接口的 resolved 设置。若另有程序占用 53 端口，先确认 resolved 可关闭存根监听（`DNSStubListener=no`）且 `/etc/resolv.conf` 不依赖该存根。不要覆盖已有解析器配置。
 
-以下示例从仓库根目录执行，要求 `bee@sunnysab.service` 正在运行，TUN 名为 `bee`，实例监听 `127.0.0.1:15359`。先检查目标文件不存在：
+以下示例从仓库根目录执行，要求 `bee@sunnysab.service` 正在运行，TUN 名为 `bee`，实例监听 `127.0.0.1:15359`。软件包已提供系统模板；只有手工安装且尚无该模板时才需要复制覆盖文件：
 
 ```bash
-sudo install -Dm644 packaging/systemd/bee-dns@.service /etc/systemd/system/bee-dns@.service
+sudo install -Dm644 packaging/systemd/bee-dns@.service /etc/systemd/system/bee-dns@.service # 仅手工安装或覆盖包内模板时需要
 sudo install -d -m755 /etc/bee/dns.d
 printf '%s\n' BEE_LINK=bee BEE_DOMAIN=sunnysab.bee BEE_DNS=127.0.0.1:15359 |
   sudo tee /etc/bee/dns.d/sunnysab.conf >/dev/null
