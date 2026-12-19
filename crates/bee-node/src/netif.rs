@@ -10,7 +10,9 @@ use std::net::Ipv4Addr;
 
 /// Every device this host owns `address` on, de-duplicated.
 pub(crate) fn local_devices(address: IpAddr) -> Result<Vec<String>> {
-    let interfaces = enumerate().map_err(|_| Error::Invalid("PORT_MAPPING_OBSERVATION_FAILED"))?;
+    let interfaces = enumerate().map_err(|_| {
+        Error::Connectivity(bee_core::ConnectivityError::PortMappingObservationFailed)
+    })?;
     let mut devices = Vec::new();
     for interface in interfaces {
         if interface.addresses.iter().any(|entry| entry.ip == address)
@@ -25,7 +27,9 @@ pub(crate) fn local_devices(address: IpAddr) -> Result<Vec<String>> {
 /// Every IPv4 address this thread's namespace currently owns, with its device.
 #[cfg(test)]
 pub(crate) fn local_ipv4() -> Result<Vec<(String, Ipv4Addr)>> {
-    let interfaces = enumerate().map_err(|_| Error::Invalid("PORT_MAPPING_OBSERVATION_FAILED"))?;
+    let interfaces = enumerate().map_err(|_| {
+        Error::Connectivity(bee_core::ConnectivityError::PortMappingObservationFailed)
+    })?;
     let mut addresses = Vec::new();
     for interface in interfaces {
         for entry in interface.addresses {
@@ -44,7 +48,11 @@ pub(crate) fn local_ipv4() -> Result<Vec<(String, Ipv4Addr)>> {
 pub(crate) fn interface_for(address: IpAddr) -> Result<String> {
     match local_devices(address)?.as_slice() {
         [device] => Ok(device.clone()),
-        [] => Err(Error::Invalid("PORT_MAPPING_NO_INTERFACE")),
-        _ => Err(Error::Invalid("PORT_MAPPING_AMBIGUOUS_INTERFACE")),
+        [] => Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingNoInterface,
+        )),
+        _ => Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingAmbiguousInterface,
+        )),
     }
 }

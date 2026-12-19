@@ -2678,7 +2678,9 @@ mod tests {
         let valid = serde_json::json!({"op":"dht_seeds_refresh"});
         assert!(matches!(
             super::dht_seeds_refresh_command(node, &valid),
-            Err(bee_core::Error::Invalid("DISCOVERY_DISABLED"))
+            Err(bee_core::Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveryDisabled
+            ))
         ));
     }
 

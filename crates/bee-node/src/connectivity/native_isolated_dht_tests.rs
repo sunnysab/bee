@@ -993,7 +993,7 @@ fn fixture(seed: bool) -> Result<()> {
             config(vec![], vec![]),
         ] {
             match node.enable_discovery(refused, runtime.handle()) {
-                Err(Error::Invalid("DISCOVERY_UNSUPPORTED")) => {}
+                Err(Error::Connectivity(bee_core::ConnectivityError::DiscoveryUnsupported)) => {}
                 _ => return Err(Error::Invalid("NATIVE_DHT_FIXTURE_DEFAULT_BOOTSTRAP")),
             }
         }
@@ -2416,9 +2416,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let refused_by = match node.enable_port_mapping(binding, runtime.handle()) {
                 Ok(()) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_RESTART_ACCEPTED")),
                 Err(Error::Invalid("PORT_MAPPING_SCOPE_DENIED")) => "PORT_MAPPING_SCOPE_DENIED",
-                Err(Error::Invalid("PORT_MAPPING_CLEANUP_PENDING")) => {
-                    "PORT_MAPPING_CLEANUP_PENDING"
-                }
+                Err(Error::Connectivity(
+                    bee_core::ConnectivityError::PortMappingCleanupPending,
+                )) => "PORT_MAPPING_CLEANUP_PENDING",
                 Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_CODE")),
             };
             let head_after = node
@@ -2778,7 +2778,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                                     .test_tracked_cycle()
                                 {
                                     Ok(queued) => handle = Some(queued),
-                                    Err(Error::Invalid("DISCOVERY_QUEUE_FULL")) => {}
+                                    Err(Error::Connectivity(
+                                        bee_core::ConnectivityError::DiscoveryQueueFull,
+                                    )) => {}
                                     Err(error) => return Err(error),
                                 }
                             } else {

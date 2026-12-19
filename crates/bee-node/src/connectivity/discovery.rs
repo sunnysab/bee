@@ -162,12 +162,16 @@ impl Config {
     fn resolved(bootstrap: Vec<SocketAddrV4>, names: Vec<String>) -> Result<Vec<SocketAddrV4>> {
         let mut bootstrap = bootstrap;
         if bootstrap.len().saturating_add(names.len()) > MAX_BOOTSTRAP {
-            return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DhtBootstrapLimit,
+            ));
         }
         for name in names {
             #[cfg(test)]
             if name == "resolver-failure.invalid:6881" {
-                return Err(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"));
+                return Err(Error::Connectivity(
+                    bee_core::ConnectivityError::DhtBootstrapUnresolved,
+                ));
             }
             #[cfg(test)]
             if name == "resolver-pause.invalid:6881" {
@@ -183,14 +187,18 @@ impl Config {
             let mut ipv4 = name
                 .as_str()
                 .to_socket_addrs()
-                .map_err(|_| Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"))?
+                .map_err(|_| {
+                    Error::Connectivity(bee_core::ConnectivityError::DhtBootstrapUnresolved)
+                })?
                 .filter_map(|address| match address {
                     SocketAddr::V4(address) => Some(address),
                     SocketAddr::V6(_) => None,
                 })
                 .peekable();
             if ipv4.peek().is_none() {
-                return Err(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"));
+                return Err(Error::Connectivity(
+                    bee_core::ConnectivityError::DhtBootstrapUnresolved,
+                ));
             }
             for address in ipv4 {
                 Self::append_resolved(&mut bootstrap, address)?;
@@ -208,7 +216,9 @@ impl Config {
         }
         if !bootstrap.contains(&address) {
             if bootstrap.len() >= MAX_BOOTSTRAP {
-                return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
+                return Err(Error::Connectivity(
+                    bee_core::ConnectivityError::DhtBootstrapLimit,
+                ));
             }
             bootstrap.push(address);
         }
@@ -230,7 +240,9 @@ impl Config {
             .public_endpoint
             .is_some_and(|endpoint| !unicast(endpoint))
         {
-            return Err(Error::Invalid("DHT_ANNOUNCE_NOT_PERMITTED"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DhtAnnounceNotPermitted,
+            ));
         }
         if self.seeds.len() > MAX_POLL_SEEDS {
             return Err(Error::Invalid("DISCOVERY_SEED_LIMIT"));
@@ -241,13 +253,17 @@ impl Config {
             .saturating_add(self.bootstrap_names.len())
             > MAX_BOOTSTRAP
         {
-            return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DhtBootstrapLimit,
+            ));
         }
         if self.bootstrap.is_empty()
             && self.bootstrap_names.is_empty()
             && self.options.read_only == Some(true)
         {
-            return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DhtBootstrapLimit,
+            ));
         }
         for address in &self.bootstrap {
             if address.port() == 0 {
@@ -260,18 +276,20 @@ impl Config {
             }
         }
         for name in &self.bootstrap_names {
-            let (host, port) = name
-                .rsplit_once(':')
-                .ok_or(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"))?;
-            let port: u16 = port
-                .parse()
-                .map_err(|_| Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"))?;
+            let (host, port) = name.rsplit_once(':').ok_or(Error::Connectivity(
+                bee_core::ConnectivityError::DhtBootstrapUnresolved,
+            ))?;
+            let port: u16 = port.parse().map_err(|_| {
+                Error::Connectivity(bee_core::ConnectivityError::DhtBootstrapUnresolved)
+            })?;
             if host.is_empty()
                 || host
                     .bytes()
                     .any(|byte| byte.is_ascii_whitespace() || byte == b':' || byte == 0)
             {
-                return Err(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"));
+                return Err(Error::Connectivity(
+                    bee_core::ConnectivityError::DhtBootstrapUnresolved,
+                ));
             }
             if port == 0 {
                 return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
@@ -1078,9 +1096,15 @@ impl Outcome {
     fn result(&self) -> Result<()> {
         match self.get() {
             Self::CLEAN => Ok(()),
-            Self::DIRTY => Err(Error::Invalid("DISCOVERY_CLOSE_FAILED")),
-            Self::PANIC => Err(Error::Invalid("DISCOVERY_WORKER_JOIN_FAILED")),
-            _ => Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING")),
+            Self::DIRTY => Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveryCloseFailed,
+            )),
+            Self::PANIC => Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveryWorkerJoinFailed,
+            )),
+            _ => Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveryCleanupPending,
+            )),
         }
     }
 }
@@ -1127,11 +1151,15 @@ impl Completion {
     fn result(&self) -> Result<()> {
         // A bounded wait that expired is reported as such even once the join really completes.
         if self.wait_timeout.load(Ordering::Acquire) {
-            return Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveryCloseTimeout,
+            ));
         }
         #[cfg(test)]
         if self.manual {
-            return Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveryCleanupPending,
+            ));
         }
         self.outcome.result()
     }
@@ -1178,7 +1206,9 @@ impl DiscoveryCleanup {
     async fn wait_for(&self, budget: Duration) -> Result<()> {
         let started = Instant::now();
         if tokio::runtime::Handle::try_current().is_err() {
-            return Err(Error::Invalid("DISCOVERY_WAIT_NO_TIMER"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveryWaitNoTimer,
+            ));
         }
         let deadline = tokio::time::Instant::now() + budget;
         let mut slot = match tokio::time::timeout_at(deadline, self.completion.worker.lock()).await
@@ -1219,7 +1249,9 @@ impl DiscoveryCleanup {
     /// Sticky: an expired budget is an error, and it is not a finished task.
     fn timed_out(&self) -> Result<()> {
         self.completion.wait_timeout.store(true, Ordering::Release);
-        Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::DiscoveryCloseTimeout,
+        ))
     }
 
     /// Whether the worker task has really ended; checked with `try_lock`, never awaited.
@@ -1721,8 +1753,12 @@ impl Discovery {
                 binding: self.test_binding.clone(),
             }))
             .map_err(|error| match error {
-                TrySendError::Full(_) => Error::Invalid("DISCOVERY_QUEUE_FULL"),
-                TrySendError::Disconnected(_) => Error::Invalid("DISCOVERY_WORKER_GONE"),
+                TrySendError::Full(_) => {
+                    Error::Connectivity(bee_core::ConnectivityError::DiscoveryQueueFull)
+                }
+                TrySendError::Disconnected(_) => {
+                    Error::Connectivity(bee_core::ConnectivityError::DiscoveryWorkerGone)
+                }
             })?;
         self.queued = true;
         Ok(())
@@ -1751,17 +1787,22 @@ impl Discovery {
     /// Request one separately identified cycle; at most one may be outstanding.
     pub(super) fn test_tracked_cycle(&mut self) -> Result<TestCycleHandle> {
         if self.test_pending.is_some() {
-            return Err(Error::Invalid("DISCOVERY_TEST_CYCLE_PENDING"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveryTestCyclePending,
+            ));
         }
-        let id = self
-            .test_next_id
-            .checked_add(1)
-            .ok_or(Error::Invalid("DISCOVERY_TEST_ID_EXHAUSTED"))?;
+        let id = self.test_next_id.checked_add(1).ok_or(Error::Connectivity(
+            bee_core::ConnectivityError::DiscoveryTestIdExhausted,
+        ))?;
         self.control
             .try_send(Command::TrackedCycle(id))
             .map_err(|error| match error {
-                TrySendError::Full(_) => Error::Invalid("DISCOVERY_QUEUE_FULL"),
-                TrySendError::Disconnected(_) => Error::Invalid("DISCOVERY_WORKER_GONE"),
+                TrySendError::Full(_) => {
+                    Error::Connectivity(bee_core::ConnectivityError::DiscoveryQueueFull)
+                }
+                TrySendError::Disconnected(_) => {
+                    Error::Connectivity(bee_core::ConnectivityError::DiscoveryWorkerGone)
+                }
             })?;
         self.test_next_id = id;
         self.test_pending = Some(id);
@@ -1936,9 +1977,9 @@ impl Discovery {
         let wan = match self.backend.try_lock() {
             Ok(slot) => match slot.as_ref() {
                 Some(backend) => backend.test_wan_observed(),
-                None => Err(Error::Invalid("DHT_CLOSED")),
+                None => Err(Error::Connectivity(bee_core::ConnectivityError::DhtClosed)),
             },
-            Err(_) => Err(Error::Invalid("DHT_BUSY")),
+            Err(_) => Err(Error::Connectivity(bee_core::ConnectivityError::DhtBusy)),
         };
         (
             self.approved.is_some(),
@@ -2156,7 +2197,12 @@ impl Worker {
                 }
                 match resolved {
                     Ok(bootstrap) => self.bootstrap = bootstrap,
-                    Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) => {
+                    Err(error)
+                        if matches!(
+                            error,
+                            Error::Invalid(_) | Error::Connectivity(_) | Error::Rpc(_)
+                        ) =>
+                    {
                         let code = error.code();
                         self.telemetry
                             .add(crate::telemetry::Counter::DhtBootstrapFailures, 1);
@@ -2477,11 +2523,19 @@ impl Worker {
                     .take(MAX_HINTS)
                     .collect())
             }
-            Err(Error::Invalid("DHT_CLOSED")) => Err("DISCOVERY_DHT_CLOSED"),
-            Err(Error::Invalid("DHT_BUSY")) => Err("DISCOVERY_BUSY"),
-            Err(Error::Invalid("DHT_CANCELLED")) => Err("DISCOVERY_LOOKUP_CANCELLED"),
-            Err(Error::Invalid("DHT_NATIVE_IO_FAILED")) => Err("DHT_NATIVE_IO_FAILED"),
-            Err(Error::Invalid("DHT_NATIVE_IO_RETRY")) => Err("DHT_NATIVE_IO_RETRY"),
+            Err(Error::Connectivity(bee_core::ConnectivityError::DhtClosed)) => {
+                Err("DISCOVERY_DHT_CLOSED")
+            }
+            Err(Error::Connectivity(bee_core::ConnectivityError::DhtBusy)) => Err("DISCOVERY_BUSY"),
+            Err(Error::Connectivity(bee_core::ConnectivityError::DhtCancelled)) => {
+                Err("DISCOVERY_LOOKUP_CANCELLED")
+            }
+            Err(Error::Connectivity(bee_core::ConnectivityError::DhtNativeIoFailed)) => {
+                Err("DHT_NATIVE_IO_FAILED")
+            }
+            Err(Error::Connectivity(bee_core::ConnectivityError::DhtNativeIoRetry)) => {
+                Err("DHT_NATIVE_IO_RETRY")
+            }
             Err(_) => Err("DISCOVERY_LOOKUP_FAILED"),
         };
         if let Ok(peers) = &found {
@@ -2672,16 +2726,20 @@ impl Worker {
             Some(*approval.external.ip()),
             Some(guard),
         );
-        let busy = matches!(outcome, Err(Error::Invalid("DHT_BUSY")));
+        let busy = matches!(
+            outcome,
+            Err(Error::Connectivity(bee_core::ConnectivityError::DhtBusy))
+        );
         #[cfg(all(test, feature = "connectivity-mapping"))]
         if self.test_cycle_id.is_some() {
             self.test_cycle_result = Some((
                 test_approval,
                 match &outcome {
                     Ok(()) => TestAnnounceOutcome::Succeeded,
-                    Err(Error::Invalid(code @ ("DHT_WAN_MISMATCH" | "DHT_WAN_UNKNOWN"))) => {
-                        TestAnnounceOutcome::Refused(code)
-                    }
+                    Err(Error::Connectivity(
+                        code @ (bee_core::ConnectivityError::DhtWanMismatch
+                        | bee_core::ConnectivityError::DhtWanUnknown),
+                    )) => TestAnnounceOutcome::Refused(code.code()),
                     Err(error) => TestAnnounceOutcome::Failed(error.to_string()),
                 },
             ));
@@ -2698,6 +2756,7 @@ impl Worker {
         // Keep the stable refusal code instead of collapsing every failure into one label: the
         // exact reason is what makes an announce diagnosable after the fact.
         let error = outcome.err().map(|error| match error {
+            Error::Connectivity(reason) => reason.code(),
             Error::Invalid(code) => code,
             Error::Transport(reason) => reason.code(),
             Error::Rpc(failure) => failure.reason(),
@@ -2831,7 +2890,9 @@ fn elapsed(start: Instant) -> u64 {
 /// Whether the actor really has the stop: a closed or absent actor has nothing left to cancel.
 fn stop_delivered(backend: Option<&Arc<DhtBackend>>) -> bool {
     match backend.map(|backend| backend.request_stop()) {
-        None | Some(Ok(())) | Some(Err(Error::Invalid("DHT_CLOSED"))) => true,
+        None
+        | Some(Ok(()))
+        | Some(Err(Error::Connectivity(bee_core::ConnectivityError::DhtClosed))) => true,
         Some(Err(_)) => false,
     }
 }
@@ -2967,10 +3028,14 @@ impl Node {
             return Err(Error::Invalid("DISCOVERY_ENABLED"));
         }
         if self.discovery_cleanup.is_some() {
-            return Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveryCleanupPending,
+            ));
         }
         if !self.transports.require_hop_auth || self.transports.tcp_only {
-            return Err(Error::Invalid("DISCOVERY_UNSUPPORTED"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveryUnsupported,
+            ));
         }
         let (local, native) = if let Some(permit) = &self.native_io.native {
             if permit.network_id() != trust.network
@@ -2983,7 +3048,9 @@ impl Node {
                 || !config.bootstrap_names.is_empty()
                 || !(1..=MAX_BOOTSTRAP).contains(&config.bootstrap.len())
             {
-                return Err(Error::Invalid("DISCOVERY_UNSUPPORTED"));
+                return Err(Error::Connectivity(
+                    bee_core::ConnectivityError::DiscoveryUnsupported,
+                ));
             }
             permit.check()?;
             let (local, source) = self.discovery_native_source(permit, config.source_socket)?;
@@ -3117,7 +3184,7 @@ impl Node {
         };
         if let Some(code) = diagnostic {
             self.stats.control_errors += 1;
-            self.record_drop(Error::Invalid(code));
+            self.record_drop_code(code, 1);
         }
         if let Some(outcome) = outcome {
             if let Err(error) = outcome {
@@ -3186,14 +3253,20 @@ impl Node {
             return Err(Error::Invalid("DISCOVERY_OVERLAP_MS_INVALID"));
         }
         let Some(discovery) = self.discovery.as_mut() else {
-            return Err(Error::Invalid("DISCOVERY_DISABLED"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveryDisabled,
+            ));
         };
         discovery
             .control
             .try_send(Command::Rotate(overlap_ms))
             .map_err(|error| match error {
-                TrySendError::Full(_) => Error::Invalid("DISCOVERY_QUEUE_FULL"),
-                TrySendError::Disconnected(_) => Error::Invalid("DISCOVERY_WORKER_GONE"),
+                TrySendError::Full(_) => {
+                    Error::Connectivity(bee_core::ConnectivityError::DiscoveryQueueFull)
+                }
+                TrySendError::Disconnected(_) => {
+                    Error::Connectivity(bee_core::ConnectivityError::DiscoveryWorkerGone)
+                }
             })
     }
 
@@ -3208,10 +3281,9 @@ impl Node {
             .filter(|id| *id != own)
             .take(MAX_POLL_SEEDS)
             .collect();
-        let discovery = self
-            .discovery
-            .as_mut()
-            .ok_or(Error::Invalid("DISCOVERY_DISABLED"))?;
+        let discovery = self.discovery.as_mut().ok_or(Error::Connectivity(
+            bee_core::ConnectivityError::DiscoveryDisabled,
+        ))?;
         if !discovery.dynamic_seeds {
             return Err(Error::Invalid("DISCOVERY_SEEDS_PINNED"));
         }
@@ -3220,8 +3292,12 @@ impl Node {
                 .control
                 .try_send(Command::ReplaceSeeds(seeds.clone()))
                 .map_err(|error| match error {
-                    TrySendError::Full(_) => Error::Invalid("DISCOVERY_QUEUE_FULL"),
-                    TrySendError::Disconnected(_) => Error::Invalid("DISCOVERY_WORKER_GONE"),
+                    TrySendError::Full(_) => {
+                        Error::Connectivity(bee_core::ConnectivityError::DiscoveryQueueFull)
+                    }
+                    TrySendError::Disconnected(_) => {
+                        Error::Connectivity(bee_core::ConnectivityError::DiscoveryWorkerGone)
+                    }
                 })?;
             discovery.seeds = seeds;
         }
@@ -3343,7 +3419,7 @@ impl Node {
                         ))
                 {
                     self.stats.control_errors += 1;
-                    self.record_drop(Error::Invalid(code));
+                    self.record_drop_code(code, 1);
                 }
                 // A published address is never this Node's own listener: only the exact tuples this
                 // Node bound are skipped, so another Node on the same loopback address stays a
@@ -3360,9 +3436,7 @@ impl Node {
                                 if own_tuple(&own, address) {
                                     if discovery.report() {
                                         self.stats.control_errors += 1;
-                                        self.record_drop(Error::Invalid(
-                                            "DISCOVERED_NEIGHBOR_BAD_ADDRESS",
-                                        ));
+                                        self.record_drop_code("DISCOVERED_NEIGHBOR_BAD_ADDRESS", 1);
                                     }
                                     continue;
                                 }
@@ -3396,7 +3470,7 @@ impl Node {
                                         }
                                     }
                                     Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))
-                                    | Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE")) => {
+                                    | Err(Error::Connectivity(bee_core::ConnectivityError::DiscoveredNeighborAlreadyActive)) => {
                                         // No new dial started, so the reserved admission attempt is
                                         // returned instead of spending one of the three tries.
                                         discovery.admission.refund(seed, address, now);

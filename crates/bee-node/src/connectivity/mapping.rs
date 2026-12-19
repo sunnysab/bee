@@ -617,7 +617,12 @@ impl Node {
             Ok(()) => self
                 .telemetry
                 .add(crate::telemetry::Counter::PortMappingEnableAccepted, 1),
-            Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) => {
+            Err(error)
+                if matches!(
+                    error,
+                    Error::Invalid(_) | Error::Connectivity(_) | Error::Rpc(_)
+                ) =>
+            {
                 self.telemetry.record_mapping_failure(error.code())
             }
             Err(_) => self.telemetry.record_mapping_failure(""),
@@ -636,11 +641,11 @@ impl Node {
         // A confirmed stop frees its slot first; an unconfirmed one keeps it and stays refused.
         self.port_mapping_reap();
         if let Some(state) = &self.port_mapping {
-            return Err(Error::Invalid(if state.disabled {
+            return Err(Error::Connectivity(if state.disabled {
                 // A stopped client may still be owned here; enable never revives it.
-                "PORT_MAPPING_CLEANUP_PENDING"
+                bee_core::ConnectivityError::PortMappingCleanupPending
             } else {
-                "PORT_MAPPING_ALREADY_ACTIVE"
+                bee_core::ConnectivityError::PortMappingAlreadyActive
             }));
         }
         self.port_mapping_scope(source_socket)?;
@@ -656,7 +661,11 @@ impl Node {
         let member_expires = match self.port_mapping_policy(policy_at)? {
             Policy::Allow { member_expires } => member_expires,
             // No confirmed authority, so no new lease may be requested for a candidate.
-            Policy::Pending { .. } => return Err(Error::Invalid("PORT_MAPPING_POLICY_PENDING")),
+            Policy::Pending { .. } => {
+                return Err(Error::Connectivity(
+                    bee_core::ConnectivityError::PortMappingPolicyPending,
+                ));
+            }
         };
         let (socket, local) = self.port_mapping_socket(&binding, source_socket)?;
         let port = NonZeroU16::new(local.port()).ok_or(Error::Invalid("PORT_MAPPING_BAD_PORT"))?;
@@ -666,7 +675,9 @@ impl Node {
             .filter(|generation| *generation != u64::MAX)
         else {
             self.port_mapping_serial = u64::MAX;
-            return Err(Error::Invalid("PORT_MAPPING_GENERATION_EXHAUSTED"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingGenerationExhausted,
+            ));
         };
         let route = match gateway {
             Some(Gateway::Explicit(_)) => GatewayRoute::Pinned,
@@ -681,7 +692,9 @@ impl Node {
                 .as_ref()
                 .is_none_or(|view| !view.active())
             {
-                return Err(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"));
+                return Err(Error::Connectivity(
+                    bee_core::ConnectivityError::PortMappingPolicyUnavailable,
+                ));
             }
             let view = self.access_gate.management_view.as_ref().expect("checked");
             let member = self.native_member_fence(0, 0)?;
@@ -705,10 +718,12 @@ impl Node {
             ),
             None => Client::new_bound_with_route(Config::default(), binding.clone(), route),
         }
-        .map_err(|_| Error::Invalid("PORT_MAPPING_CLIENT_FAILED"))?;
+        .map_err(|_| Error::Connectivity(bee_core::ConnectivityError::PortMappingClientFailed))?;
         #[cfg(not(target_os = "linux"))]
         let client = Client::new_bound_with_route(Config::default(), binding.clone(), route)
-            .map_err(|_| Error::Invalid("PORT_MAPPING_CLIENT_FAILED"))?;
+            .map_err(|_| {
+                Error::Connectivity(bee_core::ConnectivityError::PortMappingClientFailed)
+            })?;
         #[cfg(target_os = "linux")]
         let native = native.map(|(factory, _)| factory);
         #[cfg(target_os = "linux")]
@@ -893,12 +908,13 @@ impl Node {
             // The backend's stop deadline is its own Tokio timer, so it needs a runtime at poll
             // time. This is checked here, never when the future is created.
             if tokio::runtime::Handle::try_current().is_err() {
-                return Err(Error::Invalid("PORT_MAPPING_NO_RUNTIME"));
+                return Err(Error::Connectivity(
+                    bee_core::ConnectivityError::PortMappingNoRuntime,
+                ));
             }
-            client
-                .shutdown()
-                .await
-                .map_err(|_| Error::Invalid("PORT_MAPPING_SHUTDOWN_FAILED"))?;
+            client.shutdown().await.map_err(|_| {
+                Error::Connectivity(bee_core::ConnectivityError::PortMappingShutdownFailed)
+            })?;
             done.store(true, Ordering::Release);
             Ok(())
         }
@@ -976,7 +992,9 @@ impl Node {
                     .access_gate
                     .management_view
                     .as_ref()
-                    .ok_or(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"))?;
+                    .ok_or(Error::Connectivity(
+                        bee_core::ConnectivityError::PortMappingPolicyUnavailable,
+                    ))?;
                 factory.confirm_member(member, view).map_err(Error::from)
             });
             if confirmation.is_err() {
@@ -1061,7 +1079,7 @@ impl Node {
                 ] {
                     if count != 0 {
                         self.stats.control_errors = self.stats.control_errors.saturating_add(count);
-                        self.record_drop_count(Error::Invalid(code), count);
+                        self.record_drop_code(code, count);
                         self.telemetry.record_mapping_failure_count(code, count);
                     }
                 }
@@ -1192,10 +1210,14 @@ impl Node {
             }
         }
         if !self.transports.require_hop_auth {
-            return Err(Error::Invalid("PORT_MAPPING_REQUIRES_HOP_AUTH"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingRequiresHopAuth,
+            ));
         }
         if self.transports.tcp_only {
-            return Err(Error::Invalid("PORT_MAPPING_TCP_ONLY_UNSUPPORTED"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingTcpOnlyUnsupported,
+            ));
         }
         Ok(())
     }
@@ -1214,20 +1236,26 @@ impl Node {
             .access_gate
             .management_view
             .as_ref()
-            .ok_or(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"))?;
+            .ok_or(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingPolicyUnavailable,
+            ))?;
         // Never a wall-clock zero fallback: an expired member would then still read as active.
         let wall = view.wall_at(Some(now));
         // A pending projection must never hide a deny in the last durable state.
         let state = &view.state;
         if state.is_unavailable() {
-            return Err(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingPolicyUnavailable,
+            ));
         }
-        let member = state
-            .member(&self.id(), wall)
-            .ok_or(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))?;
+        let member = state.member(&self.id(), wall).ok_or(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingPolicyUnknown,
+        ))?;
         let policy = state
             .connectivity_policy(&self.id(), wall)
-            .ok_or(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))?;
+            .ok_or(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingPolicyUnknown,
+            ))?;
         if !policy.mapping_allow {
             return Err(Error::Rpc(RpcFailure::PortMappingPolicyDenied));
         }
@@ -1235,10 +1263,13 @@ impl Node {
             if self.management_ready() || self.management_pending() {
                 return Ok(Policy::Pending { wall });
             }
-            return Err(Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingPolicyUnavailable,
+            ));
         }
-        self.authorized_config()
-            .map_err(|_| Error::Invalid("PORT_MAPPING_POLICY_UNAVAILABLE"))?;
+        self.authorized_config().map_err(|_| {
+            Error::Connectivity(bee_core::ConnectivityError::PortMappingPolicyUnavailable)
+        })?;
         Ok(Policy::Allow {
             member_expires: member.expires,
         })
@@ -1263,7 +1294,9 @@ impl Node {
         }
         let (index, local) = self.port_mapping_candidate(source_socket)?;
         if *local.ip() != binding.local_addr {
-            return Err(Error::Invalid("PORT_MAPPING_BINDING_MISMATCH"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingBindingMismatch,
+            ));
         }
         Ok((index, local))
     }
@@ -1291,7 +1324,9 @@ impl Node {
                 && eligible(local)
                 && found.replace((index, local)).is_some()
             {
-                return Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"));
+                return Err(Error::Connectivity(
+                    bee_core::ConnectivityError::PortMappingSocketAmbiguous,
+                ));
             }
         }
         found.ok_or_else(bad_port)
@@ -1320,7 +1355,9 @@ pub(super) fn injected_discovery_watch(
             SocketAddr::V4(address) => Some(*address.ip()),
             SocketAddr::V6(_) => None,
         })
-        .ok_or(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"))?;
+        .ok_or(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingSocketAmbiguous,
+        ))?;
     node.enable_port_mapping(
         GatewayBinding {
             local_addr,

@@ -29,11 +29,15 @@ impl IoStatus {
     }
     pub(crate) fn sample(&self) -> Result<u64> {
         if self.fatal() {
-            return Err(Error::Invalid("DHT_NATIVE_IO_FAILED"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DhtNativeIoFailed,
+            ));
         }
         let epoch = self.failures.load(Ordering::Acquire);
         if epoch == u64::MAX {
-            return Err(Error::Invalid("DHT_NATIVE_IO_FAILED"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DhtNativeIoFailed,
+            ));
         }
         Ok(epoch)
     }
@@ -44,7 +48,9 @@ impl IoStatus {
     pub(crate) fn finish(&self, start: u64) -> Result<()> {
         let end = self.sample()?;
         if start != end {
-            return Err(Error::Invalid("DHT_NATIVE_IO_RETRY"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DhtNativeIoRetry,
+            ));
         }
         Ok(())
     }
@@ -294,7 +300,9 @@ mod tests {
         status.retry();
         assert!(matches!(
             status.finish(initial),
-            Err(Error::Invalid("DHT_NATIVE_IO_RETRY"))
+            Err(Error::Connectivity(
+                bee_core::ConnectivityError::DhtNativeIoRetry
+            ))
         ));
         let recovered = status.sample().unwrap();
         assert!(status.finish(recovered).is_ok());
@@ -304,7 +312,9 @@ mod tests {
         assert!(status.fatal());
         assert!(matches!(
             status.sample(),
-            Err(Error::Invalid("DHT_NATIVE_IO_FAILED"))
+            Err(Error::Connectivity(
+                bee_core::ConnectivityError::DhtNativeIoFailed
+            ))
         ));
         status.retry();
         assert!(status.fatal());
@@ -313,7 +323,9 @@ mod tests {
         status.fatal.store(true, Ordering::Release);
         assert!(matches!(
             status.finish(start),
-            Err(Error::Invalid("DHT_NATIVE_IO_FAILED"))
+            Err(Error::Connectivity(
+                bee_core::ConnectivityError::DhtNativeIoFailed
+            ))
         ));
     }
 

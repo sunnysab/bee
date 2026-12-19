@@ -34,7 +34,9 @@ impl Node {
         // A discovered address always enters through an authenticated handshake, so a Node that
         // skips HopAuth has no durable identity to bind the result to and stays out entirely.
         if !self.transports.require_hop_auth {
-            return Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveredNeighborUnsupported,
+            ));
         }
         // Only a declared dynamic-peer role may admit an address no operator pinned in advance.
         let declared_peer_role = self.native_io.native.as_ref().is_some_and(|permit| {
@@ -49,12 +51,16 @@ impl Node {
             }
             self.check_discovery_management(peer, wall, now)?;
             if !declared_peer_role {
-                return Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED"));
+                return Err(Error::Connectivity(
+                    bee_core::ConnectivityError::DiscoveredNeighborUnsupported,
+                ));
             }
         }
         // The identity, not the address, is what the caller may assert.
         if peer == self.id() {
-            return Err(Error::Invalid("DISCOVERED_NEIGHBOR_SELF"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveredNeighborSelf,
+            ));
         }
         self.trust.member(&peer)?;
         self.trust.member(&self.id())?;
@@ -67,7 +73,9 @@ impl Node {
                 .get(&peer)
                 .is_some_and(|neighbor| neighbor.validated.values().any(|until| *until > now))
         {
-            return Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveredNeighborAlreadyActive,
+            ));
         }
         if !is_unicast_target(address)
             || !self.discovered_peer_address_permitted(peer, address)
@@ -76,10 +84,14 @@ impl Node {
                 .iter()
                 .any(|socket| socket.local_addr().is_ok_and(|local| local == address))
         {
-            return Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveredNeighborBadAddress,
+            ));
         }
         if self.tuple_owner(address).is_some_and(|owner| owner != peer) {
-            return Err(Error::Invalid("DISCOVERED_NEIGHBOR_CROSS_PEER"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveredNeighborCrossPeer,
+            ));
         }
         let (created, known) = self.reserve_discovery_tuple(peer, address)?;
         let result = self.begin_handshake_at_active(

@@ -114,7 +114,9 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     };
     assert!(matches!(
         lab.nodes[1].enable_port_mapping(binding(*other.ip()), &handle),
-        Err(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingPolicyUnknown
+        ))
     ));
     assert!(lab.nodes[1].port_mapping.is_none());
 
@@ -147,7 +149,9 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     assert!(
         matches!(
             lab.nodes[0].enable_port_mapping(binding(*local.ip()), &handle),
-            Err(Error::Invalid("PORT_MAPPING_ALREADY_ACTIVE"))
+            Err(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingAlreadyActive
+            ))
         ),
         "an ordinary commit in flight suspends the slot, it never stops it"
     );
@@ -161,7 +165,9 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     assert!(
         matches!(
             lab.nodes[0].enable_port_mapping(binding(*local.ip()), &handle),
-            Err(Error::Invalid("PORT_MAPPING_ALREADY_ACTIVE"))
+            Err(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingAlreadyActive
+            ))
         ),
         "the same confirmation must not turn the slot into a cleanup candidate"
     );
@@ -181,7 +187,9 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     drive(&mut lab, started, &[0, 1], |lab, _| {
         matches!(
             lab.nodes[0].enable_port_mapping(binding(*local.ip()), &handle),
-            Err(Error::Invalid("PORT_MAPPING_CLEANUP_PENDING"))
+            Err(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingCleanupPending
+            ))
         )
     });
     assert!(lab.nodes[0].port_mapping_observation().is_none());
@@ -212,7 +220,9 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     assert!(
         matches!(
             lab.nodes[0].enable_port_mapping(binding(*local.ip()), &handle),
-            Err(Error::Invalid("PORT_MAPPING_CLEANUP_PENDING"))
+            Err(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingCleanupPending
+            ))
         ),
         "a later confirmed allow must not revive a stopped client"
     );

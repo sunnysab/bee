@@ -103,7 +103,9 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
     let c_address = nodes[2].addresses()?[0];
     assert!(matches!(
         nodes[0].begin_discovered_neighbor(a, b_address, WALL, 0),
-        Err(Error::Invalid("DISCOVERED_NEIGHBOR_SELF"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::DiscoveredNeighborSelf
+        ))
     ));
     // A node with its own key pair but no membership in Trust.
     let stranger = Identity::generate()?;
@@ -118,7 +120,9 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
         assert!(
             matches!(
                 result,
-                Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"))
+                Err(Error::Connectivity(
+                    bee_core::ConnectivityError::DiscoveredNeighborBadAddress
+                ))
             ),
             "{text}: {result:?}"
         );
@@ -126,19 +130,25 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
     // A port-0 tuple is refused by the same address gate, before it can occupy a table.
     assert!(matches!(
         nodes[0].begin_discovered_neighbor(b, "127.0.0.1:0".parse().unwrap(), WALL, 0),
-        Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::DiscoveredNeighborBadAddress
+        ))
     ));
     // Our own bound socket is never a remote transport, even for another trusted identity.
     let own = nodes[0].addresses()?[0];
     assert!(matches!(
         nodes[0].begin_discovered_neighbor(b, own, WALL, 0),
-        Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::DiscoveredNeighborBadAddress
+        ))
     ));
     // A tuple that already belongs to another Peer is never re-claimed.
     nodes[0].add_peer(c, vec![c_address])?;
     assert!(matches!(
         nodes[0].begin_discovered_neighbor(b, c_address, WALL, 0),
-        Err(Error::Invalid("DISCOVERED_NEIGHBOR_CROSS_PEER"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::DiscoveredNeighborCrossPeer
+        ))
     ));
     assert_eq!(
         nodes[0].transports.neighbors.len(),
@@ -178,7 +188,9 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
     let address = lab[1].addresses()?[0];
     assert!(matches!(
         lab[0].begin_discovered_neighbor(peer, address, WALL, 0),
-        Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::DiscoveredNeighborUnsupported
+        ))
     ));
     assert!(lab[0].transports.neighbors.is_empty());
     Ok(())
@@ -239,7 +251,9 @@ fn an_active_hop_refuses_lookup_results_without_touching_its_state() -> Result<(
     for repeat in [address, "192.0.2.1:7".parse().unwrap()] {
         assert!(matches!(
             nodes[0].begin_discovered_neighbor(target, repeat, WALL, 0),
-            Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE"))
+            Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveredNeighborAlreadyActive
+            ))
         ));
     }
     assert_eq!(nodes[0].neighbor_epoch(target), Some(hop));

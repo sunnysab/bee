@@ -3,6 +3,7 @@
 //! The core owns declarations and local accounting only. It never opens a socket, attests an
 //! OS fact or decides membership: [`policy::TransportPolicy`] answers whether one transport
 //! operation is admissible, and the caller that already holds the descriptor performs it.
+mod connectivity_error;
 pub mod conntrack;
 pub mod control;
 pub mod cookie;
@@ -40,6 +41,7 @@ pub type NodeId = [u8; 32];
 pub type NetworkId = [u8; 6];
 pub type PathId = [u8; 16];
 pub type EpochId = [u8; 16];
+pub use connectivity_error::ConnectivityError;
 pub use host_error::HostError;
 pub use path_error::PathError;
 pub use peering::{PeerContextId, SessionScope};
@@ -181,6 +183,8 @@ pub enum Error {
     #[error(transparent)]
     Transport(#[from] TransportError),
     #[error(transparent)]
+    Connectivity(#[from] ConnectivityError),
+    #[error(transparent)]
     Path(#[from] PathError),
     /// 对外仅显示稳定错误码。底层原因可能含有路径或响应字段。
     #[error("{}", operation.code())]
@@ -213,6 +217,7 @@ impl Error {
             Self::Store(reason) => reason.code(),
             Self::Capacity(reason) => reason.code(),
             Self::Transport(reason) => reason.code(),
+            Self::Connectivity(reason) => reason.code(),
             Self::Path(reason) => reason.code(),
             Self::Identifier(reason) => reason.code(),
             Self::Rpc(reason) => reason.reason(),

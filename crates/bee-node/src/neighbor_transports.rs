@@ -574,7 +574,9 @@ impl NeighborTransports {
         limits: &Limits,
     ) -> Result<(bool, bool)> {
         if self.tuple_owner(address).is_some_and(|owner| owner != peer) {
-            return Err(Error::Invalid("DISCOVERED_NEIGHBOR_CROSS_PEER"));
+            return Err(Error::Connectivity(
+                bee_core::ConnectivityError::DiscoveredNeighborCrossPeer,
+            ));
         }
         let created = !self.neighbors.contains_key(&peer);
         if created {

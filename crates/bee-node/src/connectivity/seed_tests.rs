@@ -332,7 +332,7 @@ fn protected_seed_start_validation_precedes_admission() -> Result<()> {
         };
         assert!(matches!(
             node.enable_discovery_with_seeds(seeds, options, runtime.handle(), WALL, 0),
-            Err(bee_core::Error::Invalid(code)) if code == expected
+            Err(error) if error.code() == expected
         ));
         assert!(node.trust.member(&remote).is_err());
         assert_eq!(node.member_count(), Some(1));

@@ -171,7 +171,9 @@ fn only_the_actual_socket_port_is_mapped_and_lost_authority_withdraws_it() {
     );
     assert!(matches!(
         node.enable_port_mapping(binding(*local.ip()), &handle),
-        Err(Error::Invalid("PORT_MAPPING_ALREADY_ACTIVE"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingAlreadyActive
+        ))
     ));
 
     // An authorized poll keeps the slot and still publishes nothing.
@@ -218,7 +220,9 @@ fn the_binding_must_be_the_actual_egress_of_one_ipv4_socket() {
 
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::new(127, 0, 0, 9)), &handle),
-        Err(Error::Invalid("PORT_MAPPING_BINDING_MISMATCH"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingBindingMismatch
+        ))
     ));
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::UNSPECIFIED), &handle),
@@ -236,7 +240,9 @@ fn the_binding_must_be_the_actual_egress_of_one_ipv4_socket() {
     ]);
     assert!(matches!(
         dual.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-        Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingSocketAmbiguous
+        ))
     ));
     assert!(dual.port_mapping.is_none());
     // A refused enable is one API attempt and no backend task or accepted enable.
@@ -270,7 +276,9 @@ fn mapping_selects_the_named_ipv4_socket_from_two_binds() {
     let handle = runtime.handle();
     assert!(matches!(
         node.enable_port_mapping_with_source(binding(*selected.ip()), Some(0), handle),
-        Err(Error::Invalid("PORT_MAPPING_BINDING_MISMATCH"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingBindingMismatch
+        ))
     ));
     node.enable_port_mapping_with_source(binding(*selected.ip()), Some(1), handle)
         .unwrap();
@@ -332,13 +340,17 @@ fn a_mapping_needs_its_own_hop_auth_and_udp_carrier() {
     node.transports.require_hop_auth = false;
     assert!(matches!(
         node.port_mapping_scope(None),
-        Err(Error::Invalid("PORT_MAPPING_REQUIRES_HOP_AUTH"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingRequiresHopAuth
+        ))
     ));
     node.transports.require_hop_auth = true;
     node.transports.tcp_only = true;
     assert!(matches!(
         node.port_mapping_scope(None),
-        Err(Error::Invalid("PORT_MAPPING_TCP_ONLY_UNSUPPORTED"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingTcpOnlyUnsupported
+        ))
     ));
 }
 
@@ -389,7 +401,9 @@ fn a_tcp_only_or_non_member_node_is_refused() {
     node.require_tcp();
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-        Err(Error::Invalid("PORT_MAPPING_TCP_ONLY_UNSUPPORTED"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingTcpOnlyUnsupported
+        ))
     ));
     assert!(node.port_mapping.is_none());
 
@@ -444,7 +458,9 @@ fn disable_without_a_runtime_reports_an_error_instead_of_panicking() {
     let mut closing = Box::pin(node.disable_port_mapping());
     assert!(matches!(
         poll_once(&mut closing),
-        Poll::Ready(Err(Error::Invalid("PORT_MAPPING_NO_RUNTIME")))
+        Poll::Ready(Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingNoRuntime
+        )))
     ));
     drop(closing);
     let state = node.port_mapping.as_ref().expect("the owner stays");
@@ -504,7 +520,9 @@ fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
     assert!(
         matches!(
             node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-            Err(Error::Invalid("PORT_MAPPING_ALREADY_ACTIVE"))
+            Err(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingAlreadyActive
+            ))
         ),
         "a suspended slot is active, not a cleanup candidate"
     );
@@ -539,7 +557,9 @@ fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
     assert!(
         matches!(
             node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-            Err(Error::Invalid("PORT_MAPPING_CLEANUP_PENDING"))
+            Err(Error::Connectivity(
+                bee_core::ConnectivityError::PortMappingCleanupPending
+            ))
         ),
         "a stopped client is never revived"
     );
@@ -583,7 +603,9 @@ fn a_confirmed_mapping_stop_does_not_hide_the_policy_denial() {
     node.poll(WALL, 0).expect("deny withdraws the mapping");
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), handle),
-        Err(Error::Invalid("PORT_MAPPING_CLEANUP_PENDING"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingCleanupPending
+        ))
     ));
 
     runtime
@@ -611,7 +633,9 @@ fn an_absent_or_expired_policy_is_refused() {
     let mut node = managed(&binds, true, PERMANENT, false);
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-        Err(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingPolicyUnknown
+        ))
     ));
     assert!(node.port_mapping.is_none());
 
@@ -622,7 +646,9 @@ fn an_absent_or_expired_policy_is_refused() {
     node.access_gate.management_view = Some(view);
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-        Err(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingPolicyUnknown
+        ))
     ));
     assert!(node.port_mapping.is_none());
 }
@@ -1279,7 +1305,9 @@ fn an_unknown_lease_expires_at_its_bound_and_a_poll_never_revives_it() {
     assert_eq!(after.generation, first.generation + 1);
     assert!(matches!(
         node.enable_port_mapping(binding(*local.ip()), &handle),
-        Err(Error::Invalid("PORT_MAPPING_ALREADY_ACTIVE"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingAlreadyActive
+        ))
     ));
     runtime
         .block_on(node.disable_port_mapping())
@@ -2178,7 +2206,9 @@ fn generation_exhaustion_on_expiry_cannot_publish_a_waiting_answer() {
     runtime.block_on(node.disable_port_mapping()).unwrap();
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle()),
-        Err(Error::Invalid("PORT_MAPPING_GENERATION_EXHAUSTED"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingGenerationExhausted
+        ))
     ));
 }
 
@@ -2229,7 +2259,9 @@ fn generation_overflow_is_terminal_and_an_old_cleanup_ack_cannot_free_a_new_slot
     runtime.block_on(node.disable_port_mapping()).unwrap();
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle()),
-        Err(Error::Invalid("PORT_MAPPING_GENERATION_EXHAUSTED"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::PortMappingGenerationExhausted
+        ))
     ));
 
     let (mut node, _, _) = mapped(&runtime);

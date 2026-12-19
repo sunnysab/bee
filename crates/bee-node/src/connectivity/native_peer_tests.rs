@@ -331,7 +331,9 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
     assert!(nodes[1].receive_ip().is_some_and(|r| r.packet == packet));
     assert!(matches!(
         nodes[0].begin_discovered_neighbor(b_id, SocketAddr::V4(mesh_b), WALL + now / 1000, now),
-        Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE"))
+        Err(Error::Connectivity(
+            bee_core::ConnectivityError::DiscoveredNeighborAlreadyActive
+        ))
     ));
     assert_eq!(nodes[0].session_epoch(b_id), epoch);
     let second = nodes[0].send_packet(route, &packet, 8, None, now)?;

@@ -49,7 +49,7 @@ pub(crate) struct DefaultRoute {
 /// host does not own.
 fn default_route() -> Result<DefaultRoute> {
     let text = std::fs::read_to_string(ROUTE_FILE)
-        .map_err(|_| Error::Invalid("PORT_MAPPING_NO_GATEWAY"))?;
+        .map_err(|_| Error::Connectivity(bee_core::ConnectivityError::PortMappingNoGateway))?;
     parse_default_route(&text)
 }
 
@@ -80,7 +80,9 @@ fn parse_default_route(text: &str) -> Result<DefaultRoute> {
             });
         }
     }
-    Err(Error::Invalid("PORT_MAPPING_NO_GATEWAY"))
+    Err(Error::Connectivity(
+        bee_core::ConnectivityError::PortMappingNoGateway,
+    ))
 }
 
 /// The one device this host owns `address` on, from the kernel's live address table.
@@ -148,7 +150,14 @@ mod tests {
     /// The stable error code of one refusal, so a test names the predicate that failed.
     fn code<T>(result: Result<T>) -> &'static str {
         match result.err() {
-            Some(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) => error.code(),
+            Some(error)
+                if matches!(
+                    error,
+                    Error::Invalid(_) | Error::Connectivity(_) | Error::Rpc(_)
+                ) =>
+            {
+                error.code()
+            }
             other => panic!("expected a refusal, got {other:?}"),
         }
     }
