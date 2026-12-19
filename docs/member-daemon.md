@@ -247,7 +247,7 @@ server = "192.0.2.1:3478"
 
 ## 控制权限与结果
 
-成员控制 socket 的父目录须为运行用户所有的安全目录。实例运行目录 `/run/bee/<实例名>` 为 `0755`，`member.sock` 为 `bee:bee`、权限 `0660`；受信的 `bee` 组成员和 root 可连接，服务端不再比较调用者 UID。成员控制包含 `stop`，应只向可信用户授予组权限。以下假设 `SOCKET` 是配置的绝对路径：
+成员控制 socket 的父目录须为运行用户所有的安全目录。实例运行目录 `/run/bee/<实例名>` 为 `0755`，`member.sock` 为 `bee:bee`、权限 `0666`；任意本机用户可连接并查询状态与统计。成员控制还包含 `stop` 等本地写操作，非服务 UID 的本地控制只允许 `status` 和 `statistics`（版本化公开读取见[管理 API](management-api.md)），`stop` 等仍需服务 UID（`bee`）或 root。以下假设 `SOCKET` 是配置的绝对路径：
 
 ```bash
 bee member status --socket "$SOCKET"

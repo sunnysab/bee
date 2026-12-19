@@ -1,6 +1,6 @@
 # 运行、持久状态与恢复
 
-日常查询可由受信的 `bee` 组成员或 root 执行 `bee member status`、`bee member show` 与 `bee member stats --json`。`show` 概览对端、路由与路径流量；`stats` 的 `bee.stats.v1` 记录进程生命周期计数，查询不会清零。统计不可得时退出 5 且输出状态文档与 `statistics_error`。本地计数、监听和已安装路径都不证明业务已送达；按[连通性诊断](member-connectivity.md#诊断顺序)用双端业务往返确认。进程模式、停止与控制错误见[成员配置](member-daemon.md#控制权限与结果)。
+日常查询可由任意本机用户执行 `bee member status`、`bee member show` 与 `bee member stats --json`；`bee member stop` 等本地控制仍需服务 UID（`bee`）或 root。`show` 概览对端、路由与路径流量；`stats` 的 `bee.stats.v1` 记录进程生命周期计数，查询不会清零。统计不可得时退出 5 且输出状态文档与 `statistics_error`。本地计数、监听和已安装路径都不证明业务已送达；按[连通性诊断](member-connectivity.md#诊断顺序)用双端业务往返确认。进程模式、停止与控制错误见[成员配置](member-daemon.md#控制权限与结果)。
 
 `show` 为每条已报告路径分别显示 `路由  直连` 或 `路由  经中继 <节点 ID>`。同一对端可以同时有直连和中继。活动路径计数为零时显示 `路由  无`。路径明细最多列出 64 条，对端仍有活动路径但缺少明细时显示 `路由  未报告明细`。在 `bee.stats.v1` 中，`members_detail[].route` 只描述该对端的首条已报告路径。查看全部已报告的下一跳用 `paths[].next_hop`，判断实际发送路径要[比较发送帧增量](member-connectivity.md#诊断顺序)。
 

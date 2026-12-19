@@ -1,10 +1,10 @@
 # bee-apiary-bridge
 
-按需拉起的 bee 管理 API 特权桥。桌面 GUI 以登录用户运行，而 bee 的 control socket
-要求同 UID：`/run/bee` 是 0700、socket 是 0600，服务端还比对 `peer_cred().uid()`，
-而 `bee.service` 以 `User=bee` 运行。桥由 systemd socket 单元按需拉起单个进程、以
-`bee` 身份运行，在同一进程内并发服务所有客户端连接，并按请求选择注册表中的网络，
-把 GUI 的请求转给对应 bee 的成员/admin socket。
+按需拉起的 bee 管理 API 特权桥。桌面 GUI 以登录用户运行，而 admin 签名密钥和网络
+注册表受 `bee.service` 的 `User=bee` 保护。桥由 systemd socket 单元按需拉起单个进程、
+以 `bee` 身份运行，读取注册表并用受保护的私钥完成 admin 挑战签名；在同一进程内并发
+服务所有客户端连接，并按请求选择注册表中的网络，把 GUI 的请求转给对应 bee 的
+成员/admin socket。
 
 - 按需启动、单进程：socket 保持监听，首个连接拉起桥进程；进程内并发服务所有连接。
 - 每个连接在客户端断开或 30 秒没有新请求后关闭；最后一个连接结束后进程正常退出。

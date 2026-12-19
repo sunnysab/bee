@@ -29,7 +29,7 @@ target/release/bee --version
 bee member run --mode host "$CONFIG"
 ```
 
-成员保持在前台。另开终端，以相同运行 UID 查询并停止：
+成员保持在前台。另开终端，以任意本机用户查询；`member stop` 需要成员运行 UID 或 root：
 
 ```bash
 bee member status --socket "$SOCKET" --json

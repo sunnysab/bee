@@ -27,6 +27,20 @@ fn is_subscribe(value: &Value) -> bool {
         && value.get("method").and_then(Value::as_str) == Some("events.subscribe")
 }
 
+/// 非服务 UID 可读取成员状态和统计；版本化请求继续交给管理 API 的公开读取授权。
+fn member_read_allowed(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    if value.get("v").and_then(Value::as_u64) == Some(1) && value.get("method").is_some() {
+        return true;
+    }
+    matches!(
+        value.get("op").and_then(Value::as_str),
+        Some("status" | "statistics")
+    )
+}
+
 /// 订阅连接的内部编号来源。与配额一样只在进程内使用，不写入任何响应。
 static STREAM_SLOT: AtomicU64 = AtomicU64::new(1);
 
@@ -67,8 +81,18 @@ pub(super) async fn serve_connection(
     slot: tokio::sync::OwnedSemaphorePermit,
     limits: Limits,
     deadline: Instant,
+    trusted: bool,
 ) -> Result<()> {
     let bytes = read_request(stream, admin, deadline).await?;
+    if admin.is_none() && !trusted && !member_read_allowed(&bytes) {
+        let reply = serde_json::json!({
+            "event": "command_error",
+            "reason": "CONTROL_PERMISSION_DENIED"
+        });
+        return timeout_at(deadline, write_response(stream, reply))
+            .await
+            .map_err(result_timeout)?;
+    }
     let envelope = serde_json::from_slice::<Value>(&bytes).ok();
     // 订阅是已认证的流式连接：它换用独立的 2 个配额，不占普通 8 槽。
     if let Some(admin) = admin.filter(|_| envelope.as_ref().is_some_and(is_subscribe)) {

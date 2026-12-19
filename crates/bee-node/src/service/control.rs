@@ -411,7 +411,7 @@ impl Server {
         if admin.is_none() && stat.st_gid != directory.gid() {
             return Err(invalid("UNSAFE_CONTROL_SOCKET"));
         }
-        let mode = if admin.is_some() { 0o600 } else { 0o660 };
+        let mode = 0o666;
         std::fs::set_permissions(&guard.path.anchored, std::fs::Permissions::from_mode(mode))?;
         let owned_tasks = self.tasks.clone();
         let slots = Arc::new(Semaphore::new(CONNECTIONS));
@@ -427,14 +427,14 @@ impl Server {
                     drop(stream);
                     continue;
                 };
-                if admin.is_some() && !same_user(&stream) {
-                    continue;
-                }
+                let trusted = trusted_peer(&stream);
                 let sender = sender.clone();
                 let limits = limits.clone();
                 let deadline = Instant::now() + DEADLINE;
                 let task = tokio::spawn(async move {
-                    let _ = serve_connection(&stream, sender, admin, slot, limits, deadline).await;
+                    let _ =
+                        serve_connection(&stream, sender, admin, slot, limits, deadline, trusted)
+                            .await;
                 });
                 let mut tasks = owned_tasks.lock().expect("control task list poisoned");
                 tasks.push(task);
@@ -546,10 +546,10 @@ async fn reap_finished(tasks: &Mutex<Vec<JoinHandle<()>>>) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn same_user(stream: &UnixStream) -> bool {
+fn trusted_peer(stream: &UnixStream) -> bool {
     stream
         .peer_cred()
-        .is_ok_and(|credential| credential.uid() == uid())
+        .is_ok_and(|credential| credential.uid() == uid() || credential.uid() == 0)
 }
 
 struct ResponseBuffer(Vec<u8>);
@@ -728,21 +728,16 @@ async fn client_inner(
         let stat = path.metadata()?;
         let directory = path.directory.metadata()?;
         let mode = stat.st_mode & 0o7777;
-        let shared = identity.is_none()
-            && mode == 0o660
+        let shared = matches!(mode, 0o660 | 0o666)
             && stat.st_uid == directory.uid()
             && stat.st_gid == directory.gid();
         let private = mode == 0o600 && stat.st_uid == uid() && stat.st_uid == directory.uid();
         if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK || !(shared || private) {
             return Err(invalid("UNSAFE_CONTROL_SOCKET"));
         }
-        let stream = timeout_at(deadline, UnixStream::connect(&path.anchored))
+        timeout_at(deadline, UnixStream::connect(&path.anchored))
             .await
-            .map_err(|_| invalid("CONTROL_CONNECT_TIMEOUT"))??;
-        if identity.is_some() && !same_user(&stream) {
-            return Err(invalid("UNSAFE_CONTROL_PEER"));
-        }
-        stream
+            .map_err(|_| invalid("CONTROL_CONNECT_TIMEOUT"))??
     };
     #[cfg(windows)]
     let stream = windows::connect_slots(path)?;
@@ -890,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn member_and_admin_socket_permissions_follow_their_roles() {
+    fn member_and_admin_sockets_allow_local_user_connections() {
         run(async {
             let directory = Directory::new();
             std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -905,11 +900,11 @@ mod tests {
             let mut server = Server::bind_pair(&member, Some((&admin, access))).unwrap();
             assert_eq!(
                 std::fs::symlink_metadata(&member).unwrap().mode() & 0o7777,
-                0o660
+                0o666
             );
             assert_eq!(
                 std::fs::symlink_metadata(&admin).unwrap().mode() & 0o7777,
-                0o600
+                0o666
             );
             let client_path = member.clone();
             let waiting =
@@ -1255,12 +1250,19 @@ mod tests {
     }
 
     #[test]
-    fn client_refuses_wide_socket_permissions_before_submitting() {
+    fn client_accepts_shared_socket_permissions_and_refuses_other_modes() {
         run(async {
             let directory = Directory::new();
             let path = directory.0.join("control.sock");
             let mut server = Server::bind(&path).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+            let client_path = path.clone();
+            let waiting =
+                tokio::spawn(async move { client(&client_path, r#"{"op":"status"}"#).await });
+            let request = server.receiver.recv().await.unwrap().unwrap();
+            request.reply.send(json!({"event":"status"})).unwrap();
+            assert_eq!(waiting.await.unwrap().unwrap(), json!({"event":"status"}));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(matches!(
                 client(&path, r#"{"op":"status"}"#).await,
                 Err(Error::Invalid("UNSAFE_CONTROL_SOCKET"))

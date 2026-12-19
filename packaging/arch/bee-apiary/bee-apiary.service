@@ -4,7 +4,7 @@ Description=Bee Apiary bridge
 
 [Service]
 Type=exec
-# 与 bee.service 使用同一账户：成员 socket 只接受同 UID 的连接。
+# 与 bee.service 使用同一账户：读取受保护的 admin 签名密钥和网络注册表。
 User=bee
 Group=bee
 ExecStart=/usr/local/libexec/bee/bee-apiary-bridge

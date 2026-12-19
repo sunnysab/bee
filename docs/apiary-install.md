@@ -13,7 +13,7 @@ sudo usermod -aG apiary "$USER"
 sudo systemctl enable --now bee-apiary.socket
 ```
 
-重新登录后组关系生效。桥服务用户需要能够访问成员 socket 和签名密钥；确认 GUI 用户被授予此访问权限后再加入组。
+重新登录后组关系生效。桥服务用户需要能够读取签名密钥；成员/admin socket 已允许本机用户连接，但 admin 写操作仍需私钥签名，确认 GUI 用户被授予桥访问权限后再加入组。
 
 ## 注册网络
 
@@ -32,7 +32,7 @@ signer_file = "/etc/bee/member/office/admin.key"
 
 ## 验证
 
-启动成员并确保桥 socket 已启用后，以有权限的桌面用户运行 `apiary`。可用 `apiary.upstreams` 查看注册项及错误；注册表为空时没有可用上游，多个上游启用时请求须指定 `upstreamId`。成员 socket 不可达时检查运行 UID、socket 路径和目录权限；签名不可用时核对密钥路径、权限、公钥和治理授权。桥的协议与方法白名单见[桥说明](../crates/bee-apiary-bridge/README.md)。
+启动成员并确保桥 socket 已启用后，以有权限的桌面用户运行 `apiary`。可用 `apiary.upstreams` 查看注册项及错误；注册表为空时没有可用上游，多个上游启用时请求须指定 `upstreamId`。成员 socket 不可达时检查 socket 路径和目录权限；签名不可用时核对密钥路径、权限、公钥和治理授权。桥的协议与方法白名单见[桥说明](../crates/bee-apiary-bridge/README.md)。
 
 ## 查看数据面与跨网状态
 
