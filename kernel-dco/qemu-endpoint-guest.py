@@ -3,9 +3,9 @@
 
 由 kernel-dco/qemu-endpoint.py 注入客体并作为 init 启动。客体按内核命令行中的
 `bee.role=a` 或 `bee.role=b` 选择角色，在同一个隔离客体内核中分别创建
-192.0.2.1/192.0.2.2 外层地址、10.95.0.1/10.95.0.2 内层地址，加载 bee_dco，
-启动两个真实成员进程，执行双向 UDP 回显并核对内核数据和 bee0 统计，最后停止成员、
-卸载模块并关机。
+192.0.2.1/192.0.2.2 外层地址、10.95.0.1/10.95.0.2 内层地址，先把 bee_dco 及其
+依赖安装到模块目录并运行 depmod，再启动真实成员进程触发内核自动加载，执行双向
+UDP 回显并核对内核数据和 bee0 统计，最后停止成员、卸载模块并关机。
 
 宿主脚本负责准备 /lab/{a,b} 成员材料和模块文件。脚本只依赖客体 Python 标准库中
 json、os、socket、subprocess、sys、time 模块。
@@ -43,6 +43,24 @@ def run(*args, timeout=5, check=True):
             f"command failed {args}: rc={result.returncode} stderr={result.stderr[:600]} stdout={result.stdout[:300]}"
         )
     return result
+
+
+def install_module(source, name, release):
+    directory = f"/lib/modules/{release}/extra"
+    os.makedirs(directory, exist_ok=True)
+    target = f"{directory}/{name}.ko"
+    with open(source, "rb") as src, open(target, "wb") as dst:
+        while chunk := src.read(65536):
+            dst.write(chunk)
+    os.chmod(target, 0o644)
+    return target
+
+
+def prepare_modprobe_tools():
+    for name in ("modprobe", "depmod"):
+        path = f"/usr/bin/{name}"
+        if not os.path.lexists(path):
+            os.symlink("kmod", path)
 
 
 def wait_path(path, timeout=3.0):
@@ -247,11 +265,33 @@ def main():
         flush=True,
     )
 
-    for module in ("/bee-udp_tunnel.ko", "/bee-ip6_udp_tunnel.ko", "/bee_dco.ko"):
-        run("insmod", module)
+    endpoint = st.get("kernel_endpoint") or {}
+    if endpoint.get("requested") != "auto" or endpoint.get("fallback_reason") != "DCO_FAMILY_NOT_FOUND":
+        raise RuntimeError(f"expected auto fallback without module: {endpoint}")
+    release = os.uname().release
+    prepare_modprobe_tools()
+    module_path = None
+    for source, name in (
+        ("/bee-udp_tunnel.ko", "udp_tunnel"),
+        ("/bee-ip6_udp_tunnel.ko", "ip6_udp_tunnel"),
+        ("/bee_dco.ko", "bee_dco"),
+    ):
+        module_path = install_module(source, name, release)
+    run("/usr/bin/depmod", "-a")
+    alias = run("modinfo", "-F", "alias", module_path).stdout.strip()
+    if "net-pf-16-proto-16-family-bee_dco" not in alias:
+        raise RuntimeError(f"bee_dco module alias missing: {alias!r}")
+    if os.path.exists("/sys/module/bee_dco") or os.path.exists("/sys/class/net/bee0"):
+        raise RuntimeError("bee_dco loaded before kernel selection")
+    print("AUTOLOAD_READY", role, alias, flush=True)
+
+    reload_kernel(role)
     wait_path("/sys/class/net/bee0")
+    if not os.path.exists("/sys/module/bee_dco"):
+        raise RuntimeError("bee_dco was not autoloaded by family probe")
     run("ip", "link", "set", "bee0", "up", "mtu", "1156")
     run("ip", "addr", "add", f"{inner}/24", "dev", "bee0")
+    print("MODULE_AUTOLOADED", role, flush=True)
     print("BEE0", role, inner, flush=True)
 
     server_log = open(f"{work}/server.log", "w")
@@ -269,8 +309,6 @@ def main():
         time.sleep(0.02)
     else:
         raise RuntimeError("echo server not ready")
-
-    reload_kernel(role)
     deadline = time.monotonic() + 15
     st = None
     bound = False

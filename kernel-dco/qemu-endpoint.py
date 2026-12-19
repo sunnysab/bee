@@ -9,10 +9,11 @@
 4. 等待客体输出 `KERNEL_ENDPOINT_OK`、`APP_ECHO_OK` 和 `BEE_UNLOADED` 标记。
 
 客体只使用自有隔离 QEMU/KVM 环境。基础根镜像必须包含 `/usr/bin/python3`
-(json、os、socket、subprocess、sys、time)、`/usr/bin/ip`、`mount`、`insmod`、
-`rmmod`，且运行用户具备内核能力。需要的主机工具：QEMU、debugfs、e2fsck、
-GNU cp；默认还需要可执行的 `bee` 二进制，以及已匹配目标内核的 `bee_dco.ko`
-或可用于构建模块的内核构建树和 Rust 编译器。
+(json、os、socket、subprocess、sys、time)、`/usr/bin/ip`、`mount`、`kmod`
+（含 insmod、rmmod、modinfo 或同名链接；客体脚本按需建立 modprobe/depmod 链接），
+且运行用户具备内核能力。需要的主机工具：QEMU、debugfs、e2fsck、GNU cp；
+默认还需要可执行的 `bee` 二进制，以及已匹配目标内核的 `bee_dco.ko` 或可用于
+构建模块的内核构建树和 Rust 编译器。
 
 所有输入与输出路径均通过参数显式提供，脚本不引用仓库 `.tmp` 或本机固定路径。
 """
@@ -500,7 +501,17 @@ def main():
         logs = wait_guests(args, work, image, kernel)
         for role in ("a", "b"):
             for line in logs[role].splitlines():
-                if line.startswith(("BOUND ", "KERNEL_DATA ", "APP_ECHO_OK ", "KERNEL_ENDPOINT_OK ", "BEE_UNLOADED ")):
+                if line.startswith(
+                    (
+                        "AUTOLOAD_READY ",
+                        "MODULE_AUTOLOADED ",
+                        "BOUND ",
+                        "KERNEL_DATA ",
+                        "APP_ECHO_OK ",
+                        "KERNEL_ENDPOINT_OK ",
+                        "BEE_UNLOADED ",
+                    )
+                ):
                     print(line)
         print("QEMU_ENDPOINT_OK")
     finally:
