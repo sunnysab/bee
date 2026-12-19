@@ -28,6 +28,8 @@ pub mod management;
 mod management_state_error;
 pub mod membership;
 mod membership_error;
+pub mod multicast;
+mod multicast_error;
 pub mod native;
 pub mod network_config;
 pub mod packet;
@@ -69,6 +71,7 @@ pub use ipam_error::IpamError;
 pub use label_error::LabelError;
 pub use management_state_error::ManagementStateError;
 pub use membership_error::MembershipError;
+pub use multicast_error::{MulticastError, ReservationFailure};
 pub use path_error::PathError;
 pub use peering::{PeerContextId, SessionScope};
 pub use port_mapping_error::PortMappingError;
@@ -251,6 +254,8 @@ pub enum Error {
     ServiceRuntime(#[from] ServiceRuntimeError),
     #[error(transparent)]
     Path(#[from] PathError),
+    #[error(transparent)]
+    Multicast(#[from] MulticastError),
     /// 结果无法确认；底层原因可能含有路径或响应字段。
     #[error("{operation}")]
     OutcomeUnknown {

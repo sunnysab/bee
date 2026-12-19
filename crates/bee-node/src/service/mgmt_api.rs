@@ -544,6 +544,25 @@ fn domain_category(failure: &Error) -> RpcFailure {
             bee_core::TransportError::PmtuUnsolicitedAck => RpcFailure::Conflict,
             bee_core::TransportError::PmtuReadyRequiresNeighbor => RpcFailure::Conflict,
             bee_core::TransportError::PathMtuCapacity => RpcFailure::Conflict,
+            bee_core::TransportError::EmptyPacketization => RpcFailure::Internal,
+            bee_core::TransportError::BadEgressLimit => RpcFailure::InvalidArgument,
+            bee_core::TransportError::BadEgressRelayLimit => RpcFailure::InvalidArgument,
+            bee_core::TransportError::EgressDisabled => RpcFailure::Unsupported,
+            bee_core::TransportError::BadEgressReservation => RpcFailure::InvalidArgument,
+            bee_core::TransportError::EgressRelayDisabled => RpcFailure::Unsupported,
+            bee_core::TransportError::EgressReservationConflict => RpcFailure::Conflict,
+            bee_core::TransportError::EgressBudgetExceeded => RpcFailure::ResourceExhausted,
+            bee_core::TransportError::EgressReservationLimited => RpcFailure::ResourceExhausted,
+            bee_core::TransportError::EgressQueueFull => RpcFailure::ResourceExhausted,
+            bee_core::TransportError::EgressOwnerQueueFull => RpcFailure::ResourceExhausted,
+            bee_core::TransportError::EgressQueueOwnerLimited => RpcFailure::ResourceExhausted,
+            bee_core::TransportError::EgressUnsupportedBackend => RpcFailure::Unsupported,
+            bee_core::TransportError::EgressUnsupportedDirectData => RpcFailure::Unsupported,
+            bee_core::TransportError::EgressUdpOnly => RpcFailure::Unsupported,
+            bee_core::TransportError::EgressBatchUnsupported => RpcFailure::Unsupported,
+            bee_core::TransportError::EgressPolicyChanged => RpcFailure::Conflict,
+            bee_core::TransportError::EgressPathChanged => RpcFailure::Conflict,
+            bee_core::TransportError::EgressContextMismatch => RpcFailure::InvalidArgument,
         },
         Error::Access(reason) => match reason {
             bee_core::AccessError::RelayDenied => RpcFailure::PermissionDenied,
@@ -824,6 +843,49 @@ fn domain_category(failure: &Error) -> RpcFailure {
             bee_core::PathError::PolicyConflict => RpcFailure::Conflict,
             bee_core::PathError::PolicyFamilyDenied => RpcFailure::PermissionDenied,
             bee_core::PathError::PolicyDirectOnly => RpcFailure::Conflict,
+            bee_core::PathError::NoSession => RpcFailure::Conflict,
+            bee_core::PathError::UnknownEndpoint => RpcFailure::Conflict,
+            bee_core::PathError::SocketFamilyMismatch => RpcFailure::Conflict,
+            bee_core::PathError::InvalidCapacity => RpcFailure::InvalidArgument,
+        },
+        Error::Multicast(reason) => match reason {
+            bee_core::MulticastError::Authorization(_)
+            | bee_core::MulticastError::Unauthorized
+            | bee_core::MulticastError::Revoked => RpcFailure::PermissionDenied,
+            bee_core::MulticastError::Decode(_) => RpcFailure::InvalidArgument,
+            bee_core::MulticastError::Lease(_) | bee_core::MulticastError::Membership(_) => {
+                RpcFailure::Conflict
+            }
+            bee_core::MulticastError::Reservation(
+                bee_core::ReservationFailure::Stale | bee_core::ReservationFailure::UnknownPlan,
+            )
+            | bee_core::MulticastError::Stale
+            | bee_core::MulticastError::PlanConflict
+            | bee_core::MulticastError::Replay
+            | bee_core::MulticastError::Expired
+            | bee_core::MulticastError::Rejected => RpcFailure::Conflict,
+            bee_core::MulticastError::Reservation(
+                bee_core::ReservationFailure::Capacity | bee_core::ReservationFailure::Limit,
+            )
+            | bee_core::MulticastError::Capacity
+            | bee_core::MulticastError::Exhausted => RpcFailure::ResourceExhausted,
+            bee_core::MulticastError::UnsupportedBackend
+            | bee_core::MulticastError::UdpRequired => RpcFailure::Unsupported,
+            bee_core::MulticastError::ProtectionContext
+            | bee_core::MulticastError::KeyContext
+            | bee_core::MulticastError::PublisherMismatch
+            | bee_core::MulticastError::InvalidEpoch
+            | bee_core::MulticastError::InvalidSequence
+            | bee_core::MulticastError::KeySetup
+            | bee_core::MulticastError::Encryption
+            | bee_core::MulticastError::Authentication
+            | bee_core::MulticastError::HopAuthentication
+            | bee_core::MulticastError::DeliveryFailed => RpcFailure::Internal,
+            bee_core::MulticastError::Disabled
+            | bee_core::MulticastError::EgressRequired
+            | bee_core::MulticastError::CapabilityRequired
+            | bee_core::MulticastError::NeighborUnavailable
+            | bee_core::MulticastError::Unavailable => RpcFailure::Conflict,
         },
         _ => RpcFailure::Internal,
     }

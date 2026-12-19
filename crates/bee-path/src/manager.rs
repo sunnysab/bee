@@ -135,6 +135,31 @@ struct Binding {
     until: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct LoadWindow {
+    window_start_ms: u64,
+    bytes: u128,
+    last_ms: u64,
+}
+
+impl LoadWindow {
+    fn record(&mut self, bytes: usize, now: u64) {
+        if self.last_ms == 0 || now.saturating_sub(self.window_start_ms) >= 1_000 {
+            self.window_start_ms = now;
+            self.bytes = 0;
+        }
+        self.bytes = self.bytes.saturating_add(bytes as u128);
+        self.last_ms = now;
+    }
+
+    fn current(&self, now: u64) -> u128 {
+        if self.last_ms == 0 || now.saturating_sub(self.last_ms) >= 1_000 {
+            0
+        } else {
+            self.bytes
+        }
+    }
+}
 /// Bounded selector: READY views, sticky flows and cooldowns. It holds no packet state.
 pub struct Manager {
     network: NetworkId,
@@ -149,6 +174,12 @@ pub struct Manager {
     aggregate: Option<AggregateConfig>,
     /// Bounded per-Path virtual finish time in microseconds; never a real send queue.
     aggregate_finish: BTreeMap<PathId, u128>,
+    /// 近期实际发送字节，按路径维度的固定一秒窗口记录；只有本机已见路径才占位。
+    path_load: BTreeMap<PathId, LoadWindow>,
+    /// 调用方提供的路径可用容量；未知时保留原有按流数比较，不视为无限容量。
+    path_capacity_bps: BTreeMap<PathId, u64>,
+    /// 调用方提供的路径待发送时间估计（毫秒）；未知时不参与比较。
+    path_pending_ms: BTreeMap<PathId, u64>,
 }
 
 impl Manager {
@@ -177,6 +208,9 @@ impl Manager {
             cooling: BTreeMap::new(),
             aggregate: None,
             aggregate_finish: BTreeMap::new(),
+            path_load: BTreeMap::new(),
+            path_capacity_bps: BTreeMap::new(),
+            path_pending_ms: BTreeMap::new(),
         })
     }
 
@@ -198,6 +232,9 @@ impl Manager {
             cooling: BTreeMap::new(),
             aggregate: None,
             aggregate_finish: BTreeMap::new(),
+            path_load: BTreeMap::new(),
+            path_capacity_bps: BTreeMap::new(),
+            path_pending_ms: BTreeMap::new(),
         })
     }
 
@@ -210,6 +247,9 @@ impl Manager {
             self.weights.clear();
             self.flows.clear();
             self.cooling.clear();
+            self.path_load.clear();
+            self.path_capacity_bps.clear();
+            self.path_pending_ms.clear();
             self.clear_aggregate();
             return Err(error);
         }
@@ -397,6 +437,49 @@ impl Manager {
             .collect()
     }
 
+    /// 只记录本机当前已知路径的近期实际发送字节；未知 PathID 不创建条目。
+    pub fn note_path_bytes(&mut self, path: PathId, bytes: usize, now: u64) {
+        if !self.paths.contains_key(&path) {
+            return;
+        }
+        self.path_load.entry(path).or_default().record(bytes, now);
+    }
+
+    /// 设置或清除一条已知路径的可用容量；未知容量不参与容量利用率比较。
+    pub fn set_path_capacity(&mut self, path: PathId, capacity_bps: Option<u64>) -> Result<()> {
+        self.check_native()?;
+        if !self.paths.contains_key(&path) {
+            return Err(Error::Path(bee_core::PathError::NoValidatedPath));
+        }
+        match capacity_bps {
+            Some(bps) if bps > 0 => {
+                self.path_capacity_bps.insert(path, bps);
+            }
+            Some(_) => return Err(Error::Path(bee_core::PathError::InvalidCapacity)),
+            None => {
+                self.path_capacity_bps.remove(&path);
+            }
+        }
+        Ok(())
+    }
+
+    /// 设置或清除一条已知路径的待发送时间估计；未知时不作为比较依据。
+    pub fn set_path_pending_ms(&mut self, path: PathId, pending_ms: Option<u64>) -> Result<()> {
+        self.check_native()?;
+        if !self.paths.contains_key(&path) {
+            return Err(Error::Path(bee_core::PathError::NoValidatedPath));
+        }
+        match pending_ms {
+            Some(ms) => {
+                self.path_pending_ms.insert(path, ms);
+            }
+            None => {
+                self.path_pending_ms.remove(&path);
+            }
+        }
+        Ok(())
+    }
+
     /// Neighbor loss, ABORT or revocation: the path leaves now and always cools down.
     pub fn invalidate(&mut self, path: PathId, now: u64) -> bool {
         if self.check_native().is_err() {
@@ -430,6 +513,9 @@ impl Manager {
         self.priorities.remove(&path);
         self.weights.remove(&path);
         self.aggregate_finish.remove(&path);
+        self.path_load.remove(&path);
+        self.path_capacity_bps.remove(&path);
+        self.path_pending_ms.remove(&path);
         self.reconcile_aggregate(now);
         self.flows.retain(|_, binding| binding.path != path);
         removed
@@ -739,23 +825,58 @@ impl Manager {
             .min()
             .expect("non-empty class");
         let margin = u64::from(HYSTERESIS_US);
+        let capacities_known = candidates.iter().all(|view| {
+            self.path_capacity_bps
+                .get(&view.path)
+                .is_some_and(|bps| *bps > 0)
+        });
         candidates
             .into_iter()
             .filter(|view| cost(view) <= cheapest.saturating_add(margin))
             .min_by(|a, b| {
                 let a_weight = u128::from(self.weight(a.path));
                 let b_weight = u128::from(self.weight(b.path));
-                let a_load = u128::from(loads.get(&a.path).copied().unwrap_or(0));
-                let b_load = u128::from(loads.get(&b.path).copied().unwrap_or(0));
-                // Compare load/weight by integer cross multiplication; no float rounding.
-                (a_load * b_weight)
-                    .cmp(&(b_load * a_weight))
+                let load_cmp = if capacities_known {
+                    // All candidates have an explicitly known capacity: compare weighted
+                    // recent byte rate / effective capacity, never treating unknown as infinite.
+                    let a_capacity =
+                        u128::from(self.path_capacity_bps[&a.path]).saturating_mul(a_weight);
+                    let b_capacity =
+                        u128::from(self.path_capacity_bps[&b.path]).saturating_mul(b_weight);
+                    let a_bytes = self
+                        .path_load
+                        .get(&a.path)
+                        .map_or(0, |window| window.current(now));
+                    let b_bytes = self
+                        .path_load
+                        .get(&b.path)
+                        .map_or(0, |window| window.current(now));
+                    (a_bytes.saturating_mul(b_capacity)).cmp(&(b_bytes.saturating_mul(a_capacity)))
+                } else {
+                    let a_load = u128::from(loads.get(&a.path).copied().unwrap_or(0));
+                    let b_load = u128::from(loads.get(&b.path).copied().unwrap_or(0));
+                    // Compare load/weight by integer cross multiplication; no float rounding.
+                    (a_load * b_weight).cmp(&(b_load * a_weight))
+                };
+                let pending_cmp = match (
+                    self.path_pending_ms.get(&a.path),
+                    self.path_pending_ms.get(&b.path),
+                ) {
+                    (Some(a_ms), Some(b_ms)) => a_ms.cmp(b_ms),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                load_cmp
+                    .then(pending_cmp)
+                    .then_with(|| {
+                        let a_load = u128::from(loads.get(&a.path).copied().unwrap_or(0));
+                        let b_load = u128::from(loads.get(&b.path).copied().unwrap_or(0));
+                        (a_load * b_weight).cmp(&(b_load * a_weight))
+                    })
                     .then_with(|| (cost(a), a.path).cmp(&(cost(b), b.path)))
             })
             .map(|view| view.path)
             .ok_or(Error::Path(bee_core::PathError::NoValidatedPath))
     }
-
     fn weight(&self, path: PathId) -> u8 {
         self.weights.get(&path).copied().unwrap_or(1)
     }
@@ -809,6 +930,12 @@ impl Manager {
         self.weights.retain(|path, _| self.paths.contains_key(path));
         self.cooling.retain(|_, until| *until > now);
         self.aggregate_finish
+            .retain(|path, _| self.paths.contains_key(path));
+        self.path_load
+            .retain(|path, _| self.paths.contains_key(path));
+        self.path_capacity_bps
+            .retain(|path, _| self.paths.contains_key(path));
+        self.path_pending_ms
             .retain(|path, _| self.paths.contains_key(path));
         self.reconcile_aggregate(Some(now));
         let (paths, cooling) = (&self.paths, &self.cooling);

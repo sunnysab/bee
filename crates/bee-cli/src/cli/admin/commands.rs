@@ -277,6 +277,12 @@ fn acl() -> Command {
             .arg(required("--effect", "EFFECT").value_parser(["allow", "deny"])),
         action("evaluate", "判断资源访问权限，节点互通使用 node:节点ID")
             .args([first("SUBJECT"), second("RESOURCE")]),
+        action("multicast-resource", "离线计算组播或广播的治理资源 ID").args([
+            required("--role", "ROLE").value_parser(["publish", "subscribe", "relay"]),
+            required("--domain", "U32").help("虚拟域编号；当前运行时使用 1"),
+            required("--group", "IP").help("精确组播或 IPv4 广播地址"),
+            required("--source", "IP|any").help("any 表示组级规则；IP 表示来源级规则"),
+        ]),
         put("put", "设置节点访问规则")
             .args([required("--subject", "HEX"), required("--resource", "ID")]),
         put(

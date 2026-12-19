@@ -142,7 +142,7 @@ SignatureInput = "mesh-control-v1\0" || version:u8 || message_type:u8
 
 固定 25B header、186B 最小 signed body。进入解码器前按实际承载选择上限。先校验 25B 头、两层长度、总帧上限、已注册类型、HopLimit 1..8 与广播/定向 recipient 规则，再提供借用式签名字节视图；未知类型或格式不会先触发验签。`0x1A` 只接受 HopLimit 1。业务状态在相应作用域的载荷、原始字节签名、身份和时间验证完成后更新。
 
-- 发送默认有效期 60 秒；接收允许签发后至多 300 秒，未来签发时间最多容忍 300 秒，且不因此延长过期时间。
+- 发送默认有效期 60 秒；接收允许签发后至多 300 秒，未来签发时间最多容忍 300 秒，且不因此延长过期时间。单跳组播控制 `0x1B` 的信封有效期最多 5 秒，接收时剩余期限不超过 6 秒；成员时钟需同步。
 - sequence 从 1 单调递增；重传保持签名字节完全不变。持久身份的序号必须与身份一同持久化，或改用经认证的 boot 实例域。
 - MessageID 去重缓存最多 4096 个未过期条目；每个 Origin 有 8 个保留位置，超出部分竞争共享区。满时拒绝而非驱逐 live 条目；同 origin+ID 但签名字节不同拒绝。RPC 不使用 Origin 的全局 Sequence 高水位拒绝乱序；通告的记录版本另行管理，不复用 RPC 去重缓存。业务幂等由 PathID/generation 与握手 ID 保证。
 - ACK 是逐跳传输确认，recipient 为实际上一跳（不一定是原签名者），被确认的 ID 是原信封 ID；它不等于业务成功。ACK 与 PROBE_ACK 不再被确认，READY 才证明状态提交。
@@ -185,6 +185,7 @@ REQUEST 的 generation 位于固定字段末尾，必须非 0；PathID 非 0 且
 | `0x0001` | E2E SESSION_READY（非关键，可选） | `version:u8=1`（1B）；双方的已验签 READY 均携带时才启用测速 |
 | `0x0004` | 静态 PeeringReady（非关键，可选） | `previous_epoch[16]`，须非零且不同于本次 DATA epoch。双方签名确认相同的上一代才可保留连接跟踪，动态成员拒绝该扩展 |
 | `0x0005` | 跨网 PROBE（非关键，可选） | 空值。发送端当前无法承载最小 DATA 帧。要求 path 非零、candidate 为零。仅动态会话用于选路 |
+| `0x0007` | 成员 UDP SESSION_READY（非关键，可选） | 版本 2、算法集 1 各 1 字节，最大帧长 u16 和非零启动实例 16 字节；邻接确认后生效，不授予业务角色 |
 | `0x8001` | READY | 对应 COMMIT/REFRESH 的 MessageID[16]，必须存在且非零 |
 | `0x8002` | SIGNAL（所有 Noise 步骤） | `SessionMode:u8`，1=EndToEnd、2=NeighborAuth，与 prologue 及已保存 HandshakeID 的模式一致 |
 | `0x8003` | OFFER | `IngressMode:u8 \|\| HopKeyEpochID[16]`，1=TrustedLab 且 epoch 全 0；2=HopAuth 且 epoch 必须匹配已认证邻接 |
@@ -265,6 +266,31 @@ Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 
 
 同一会话作用域内，单源的 8 个重组位置都被占用时，新组可以替换同源、同 Epoch 中 FragmentID 最小且比新组更早的未完成组。替换后仍须满足单源和全局配额。没有可替换的组或配额不足时，拒绝新组，保留原组。
 
+## 成员组播
+
+组播整帧与单播 DATA 分流。`0x13 || ttl:u8 || label:u16 || content_epoch:u32 || sequence:u64` 后接内层 IP 密文、16 B ChaCha20-Poly1305 标签、64 B Ed25519 发布者签名和 16 B 逐跳标签。大端编码，固定开销 112 B。接收标签由下游分配，结合认证邻接、代次和树确定唯一入向。逐跳只修改覆盖层 TTL、标签和逐跳认证，不改内层 IP 跳限。内容序号在同一密钥下跨树唯一。接收端先验证逐跳认证和发布者签名，再按订阅资格解密；仅中继不解密。未协商不发送，不回退单播或泛洪。
+
+`sequence` 高 4 位为树号，必须与标签绑定的树一致；低 60 位从 1 开始，按树递增，不得回绕。内容代次和完整 64 位序号组成 nonce，签名也覆盖完整序号。每个新计划更新内容代次及密钥，接收者按树独立维护重放窗口。仅协商 `0x0007` 的成员参与组播。
+
+每棵树只对已认证且去重的数据报统计缺号。落后最高计数至少 64 包或跨过一个完整反馈周期仍未补齐的缺号计入一次，晚到不重复扣减。缺号说明上游路径上未按窗口到达，不能单独定位到某一跳。持续发送而连续空收时，空报告不能一直刷新分支健康状态。
+
+定向 CONTROL `0x1B` 与 CONTROL `0x13` 的服务对象无关。业务头为 `version:u8=2 || subtype:u8 || domain:u32 || publisher[32] || publisher_boot[16] || family:u8 || source || group || protocol:u8=17 || flow_tag:u32`。地址族 4 或 6 决定两个地址各为 4 或 16 B。消息体后接零值 `ExtensionsLen:u16`。时长单位为毫秒，速率为外层 bps，所有列表使用 u8 计数。
+
+| 子类型 | 消息体（按顺序，数字为字节数） |
+| --- | --- |
+| 1 Publish | 内容代次 4、租期 4 |
+| 2 Subscribe | 订阅者启动实例 16、接口 4、订阅版本 8、租期 4、过滤模式 1（0 包含、1 排除）、同族有序来源列表；IPv4 最多 64 个、IPv6 最多 53 个，超限拒绝 |
+| 3 Refresh / 4 Withdraw | 订阅者启动实例 16、接口 4、订阅版本 8；仅刷新追加租期 4 |
+| 5 Capacity | 启动实例 16、中继意愿 1、出口与中继额度各 8、租期 4 |
+| 6 Install | 计划版本 8、树号 1、本机树掩码 2、内容代次 4、租期 4、每个下游线速 8、帧预算 2、本地交付 1、父边 50、下游边列表（最多 16）。每边含对端 32、邻接实例 16、标签 2，父边标签 0 请求分配 |
+| 7 Ready | 版本 8、树号 1、已分配接收标签 2、剩余租期 4 |
+| 8 Reject | 请求 ID 16、原因 2（1 通用拒绝，2 本地资源或中继预算不足） |
+| 9 Activate / 10 Retire | 版本 8，启用追加内容代次 4，撤销追加原因 2 |
+| 11 Feedback | 版本 8、树号 1、区间接收字节 8、确认缺号数 4、本地交付队列丢弃数 4、中继限速丢弃数 4、排队时间 4 |
+| 12 Key | 版本 8、内容代次 4、E2E 会话代次 16、密封长度 2、双端会话保护的密钥消息，拒绝明文发钥 |
+| 13 Activated | 已启用版本 8 |
+| 14 Link | 对端 32、邻接实例 16、帧预算 2、外层 IPv6 标识 1、租期 4 |
+
 ## 扩展 CONTROL 对象
 
 | code | payload（长度字段不计自身） |
@@ -276,6 +302,7 @@ Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 
 | `0x18` PeeringSignal | `instance_len:u16=206 \|\| instance[206] \|\| step:u8 \|\| cookie[16] \|\| noise_len:u16 \|\| noise \|\| grant_len:u16 \|\| grant \|\| ExtensionsLen:u16 \|\| TLVs`；step 0 请求、1 响应 |
 | `0x19` PeeringAdmit | `instance_len:u16=206 \|\| instance[206] \|\| noise_len:u16 \|\| noise \|\| grant_len:u16 \|\| grant \|\| ExtensionsLen:u16 \|\| TLVs` |
 | `0x1A` CrossLink | `handshake_id[16] \|\| instance_epoch[16] \|\| record_len:u16 \|\| TOPO[record_len] \|\| ExtensionsLen:u16=0`；记录长度 1–800 字节 |
+| `0x1B` Multicast | 仅定向 UDP、HopLimit 1，载荷至多 989 字节。业务确认独立于传输 ACK |
 
 导出声明的签名输入为 `bee-peering-export-declaration-v2\0` 连接除末尾签名外的 `PED1` 原始字节。声明依次编码 `PED1 || schema:u8=1 || publisher[6] || publisher_root[32] || recipient[6] || recipient_root[32] || version:u64 || issuer[32] || generation:u64 || not_before:u64 || expires:u64 || direction:u8 || gateways || scope || credential_issuers || signature[64]`。双方分别核对治理根公钥，短编号不充当公钥。
 

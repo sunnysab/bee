@@ -13,6 +13,8 @@
 use crate::envelope::{STREAM_PAYLOAD_MAX, UDP_PAYLOAD_MAX};
 use crate::{DATA_FRAME_MAX, DATA_FRAME_MIN};
 
+pub mod multicast;
+
 pub const TCP_PAYLOAD_MAX: usize = STREAM_PAYLOAD_MAX;
 pub const MAX_HOPS: usize = 8;
 pub const MAX_CANDIDATES: usize = 16;
@@ -73,6 +75,8 @@ pub const PUNCH_DRIFT_CHALLENGE_TLV: u16 = 0x0003;
 pub const PEERING_PREVIOUS_EPOCH_TLV: u16 = 0x0004;
 /// 跨网 PROBE 的发送方向无法承载最小 DATA 帧。
 const PEERING_MTU_BLOCKED_TLV: u16 = 0x0005;
+/// 分树序号使用独立的非关键扩展，旧成员可忽略它而不影响单播握手。
+pub const MULTICAST_CAPABILITY_TLV: u16 = 0x0007;
 /// `PATH_MTU_REPORT` 接受的非零容量范围，单位为字节。
 pub const PATH_CAPACITY_MIN: u16 = 1200;
 pub const PATH_CAPACITY_MAX: u16 = 1472;
@@ -206,6 +210,8 @@ impl Request {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Payload {
+    /// Directed one-hop multicast control; authorization is checked by the receiver.
+    Multicast(Box<multicast::Control>),
     /// Bounded member rendezvous; entries are signed hints, never path authority.
     Punch {
         id: [u8; 16],
@@ -379,6 +385,7 @@ pub enum Payload {
 impl Payload {
     pub fn code(&self) -> u8 {
         match self {
+            Self::Multicast(_) => multicast::MESSAGE_TYPE,
             Self::Punch { .. } => 0x15,
             Self::Management { .. } => 0x14,
             Self::ServiceObject { .. } => 0x13,
@@ -413,7 +420,8 @@ impl Payload {
         // ANNOUNCE is broadcast to every member, so an ACK storm is not wanted.
         !matches!(
             self,
-            Self::Punch { .. }
+            Self::Multicast(_)
+                | Self::Punch { .. }
                 | Self::Management { .. }
                 | Self::ServiceObject { .. }
                 | Self::Autonomy { .. }
@@ -461,6 +469,7 @@ impl Payload {
         let mut b = Vec::with_capacity(96);
         let mut tlv = Vec::new();
         match self {
+            Self::Multicast(control) => return control.encode(),
             Self::Punch {
                 id,
                 generation,
@@ -894,7 +903,54 @@ impl Payload {
         Ok(b)
     }
 
+    /// Encodes SESSION_READY with the v1 multicast algorithms and optional existing capabilities.
+    pub fn encode_session_ready_with_multicast(
+        &self,
+        boot: [u8; 16],
+        bench: bool,
+        pmtu: Option<u16>,
+    ) -> Result<Vec<u8>, ControlError> {
+        if !matches!(self, Self::SessionReady { .. }) || boot == [0; 16] {
+            return Err(invalid(
+                "multicast capability requires session ready and boot",
+            ));
+        }
+        if pmtu.is_some_and(|budget| {
+            !(DATA_FRAME_MIN as u16..=DATA_FRAME_MAX as u16).contains(&budget)
+        }) {
+            return Err(ControlError::Extensions("pmtu capability"));
+        }
+        let mut b = self.encode()?;
+        let ext = b.split_off(SESSION_READY_FIXED);
+        let extra = 24 + if bench { 5 } else { 0 } + if pmtu.is_some() { 6 } else { 0 };
+        let len = ext.len() - 2 + extra;
+        if len > MAX_EXTENSION_BYTES {
+            return Err(ControlError::Extensions("extension block too large"));
+        }
+        b.extend(u16_len(len)?.to_be_bytes());
+        if bench {
+            b.extend(BENCH_CAPABILITY_TLV.to_be_bytes());
+            b.extend(1u16.to_be_bytes());
+            b.push(BENCH_CAPABILITY_VALUE);
+        }
+        if let Some(budget) = pmtu {
+            b.extend(PMTU_CAPABILITY_TLV.to_be_bytes());
+            b.extend(2u16.to_be_bytes());
+            b.extend(budget.to_be_bytes());
+        }
+        b.extend(MULTICAST_CAPABILITY_TLV.to_be_bytes());
+        b.extend(20u16.to_be_bytes());
+        b.extend([multicast::VERSION, 1]);
+        b.extend((DATA_FRAME_MAX as u16).to_be_bytes());
+        b.extend(boot);
+        b.extend_from_slice(&ext[2..]);
+        Ok(b)
+    }
+
     pub fn decode(code: u8, b: &[u8]) -> Result<Self, ControlError> {
+        if code == multicast::MESSAGE_TYPE {
+            return Ok(Self::Multicast(Box::new(multicast::Control::decode(b)?)));
+        }
         Self::decode_in_scope(code, b, false)
     }
 
@@ -1517,6 +1573,9 @@ impl Payload {
                     return Err(invalid("error code"));
                 }
             }
+            Self::Multicast(control) => {
+                control.layout()?;
+            }
             Self::Autonomy { record } => {
                 if !(1..=AUTONOMY_RECORD_MAX).contains(&record.len()) {
                     return Err(invalid("autonomy record length"));
@@ -1740,6 +1799,31 @@ pub fn session_ready_pmtu(payload: &[u8]) -> Result<Option<u16>, ControlError> {
     Ok(None)
 }
 
+/// Reads multicast boot only from a strictly decoded SESSION_READY payload.
+/// The caller must authenticate the containing envelope before using this value.
+pub fn session_ready_multicast(payload: &[u8]) -> Result<Option<[u8; 16]>, ControlError> {
+    if !matches!(
+        Payload::decode(0x02, payload)?,
+        Payload::SessionReady { .. }
+    ) {
+        return Err(invalid("multicast capability requires session ready"));
+    }
+    let mut rest = &payload[SESSION_READY_FIXED + 2..];
+    while !rest.is_empty() {
+        let ty = u16::from_be_bytes([rest[0], rest[1]]);
+        let len = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+        if ty == MULTICAST_CAPABILITY_TLV {
+            return Ok(Some(
+                rest[8..24]
+                    .try_into()
+                    .expect("validated multicast capability"),
+            ));
+        }
+        rest = &rest[4 + len..];
+    }
+    Ok(None)
+}
+
 /// Walks a bounded strictly ordered TLV block without re-encoding signed bytes.
 fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError> {
     if rest.len() > MAX_EXTENSION_BYTES {
@@ -1882,6 +1966,17 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
             (BENCH_CAPABILITY_TLV, Payload::SessionReady { .. }) => {
                 if value != [BENCH_CAPABILITY_VALUE] {
                     return Err(ControlError::Extensions("bench capability"));
+                }
+            }
+            (MULTICAST_CAPABILITY_TLV, Payload::SessionReady { .. }) => {
+                if value.len() != 20
+                    || value[0] != multicast::VERSION
+                    || value[1] != 1
+                    || !(DATA_FRAME_MIN as u16..=DATA_FRAME_MAX as u16)
+                        .contains(&u16::from_be_bytes([value[2], value[3]]))
+                    || value[4..] == [0; 16]
+                {
+                    return Err(ControlError::Extensions("multicast capability"));
                 }
             }
             (PMTU_CAPABILITY_TLV, Payload::SessionReady { .. }) => {

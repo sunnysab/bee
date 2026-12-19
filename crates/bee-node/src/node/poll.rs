@@ -234,6 +234,7 @@ impl Node {
     }
 
     fn poll_active(&mut self, wall: u64, now: u64, buffers: &mut [[u8; 65536]]) -> Result<()> {
+        self.clock_ms = now;
         self.check_native()?;
         #[cfg(target_os = "linux")]
         self.check_native_sockets()?;
@@ -568,6 +569,7 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
+        self.drain_egress(wall, now)?;
         Ok(())
     }
 

@@ -53,4 +53,42 @@ pub enum TransportError {
     PmtuReadyRequiresNeighbor,
     #[error("invalid path MTU capacity")]
     PathMtuCapacity,
+    #[error("packetization produced no frame")]
+    EmptyPacketization,
+    #[error("egress rate limit must be positive")]
+    BadEgressLimit,
+    #[error("egress relay limit exceeds the total limit")]
+    BadEgressRelayLimit,
+    #[error("egress is disabled")]
+    EgressDisabled,
+    #[error("invalid egress reservation")]
+    BadEgressReservation,
+    #[error("egress relay is disabled")]
+    EgressRelayDisabled,
+    #[error("egress reservation conflicts with existing state")]
+    EgressReservationConflict,
+    #[error("egress byte budget exceeded")]
+    EgressBudgetExceeded,
+    #[error("egress reservations exceed capacity")]
+    EgressReservationLimited,
+    #[error("egress queue is full")]
+    EgressQueueFull,
+    #[error("egress owner queue is full")]
+    EgressOwnerQueueFull,
+    #[error("egress queue owner capacity exceeded")]
+    EgressQueueOwnerLimited,
+    #[error("egress backend is unsupported")]
+    EgressUnsupportedBackend,
+    #[error("direct data egress is unsupported")]
+    EgressUnsupportedDirectData,
+    #[error("egress is UDP-only")]
+    EgressUdpOnly,
+    #[error("egress batching is unsupported")]
+    EgressBatchUnsupported,
+    #[error("egress policy changed")]
+    EgressPolicyChanged,
+    #[error("egress path changed")]
+    EgressPathChanged,
+    #[error("egress context does not match")]
+    EgressContextMismatch,
 }

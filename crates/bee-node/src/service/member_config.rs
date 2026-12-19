@@ -2,6 +2,7 @@
 use super::{connectivity, runtime, transport};
 #[cfg(feature = "connectivity-mapping")]
 use crate::MAX_BIND_ADDRESSES;
+use crate::egress::EgressConfig;
 use crate::{MAX_NEIGHBOR_ENDPOINTS, bind, bind_plan, enrollment, fs::read_protected as protected};
 use bee_core::RpcFailure;
 use bee_core::{
@@ -522,6 +523,160 @@ pub(super) fn limits_config(value: Option<&Value>, base: &crate::Limits) -> Resu
     // The same validator the runtime applies decides whether the declaration is admissible.
     limits.validate(0)?;
     Ok(limits)
+}
+
+pub(super) fn parse_egress(value: Option<&Value>) -> Result<Option<EgressConfig>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let field = Field {
+        value,
+        path: "$.egress".into(),
+    };
+    field.keys(&["limit_bps", "relay_limit_bps"])?;
+    let limit_field = field
+        .optional("limit_bps")
+        .ok_or_else(|| field.error("BAD_EGRESS_LIMIT"))?;
+    let limit = limit_field
+        .number()
+        .map_err(|_| limit_field.error("BAD_EGRESS_LIMIT"))?;
+    if limit == 0 {
+        return Err(limit_field.error("BAD_EGRESS_LIMIT"));
+    }
+    let relay = match field.optional("relay_limit_bps") {
+        None => 0,
+        Some(relay) => {
+            let value = relay
+                .number()
+                .map_err(|_| relay.error("BAD_EGRESS_RELAY_LIMIT"))?;
+            if value > limit {
+                return Err(relay.error("BAD_EGRESS_RELAY_LIMIT"));
+            }
+            value
+        }
+    };
+    EgressConfig::new(limit, relay)
+        .map(Some)
+        .map_err(|error| match error {
+            Error::Transport(bee_core::TransportError::BadEgressLimit) => {
+                diagnostic("BAD_EGRESS_LIMIT", "$.egress")
+            }
+            _ => diagnostic("BAD_EGRESS_RELAY_LIMIT", "$.egress"),
+        })
+}
+pub(super) fn parse_multicast(
+    value: Option<&Value>,
+) -> Result<(
+    bee_core::multicast::authorization::LocalMulticastSelection,
+    Option<crate::node::multicast::Config>,
+)> {
+    use bee_core::multicast::authorization::{
+        LocalMulticastSelection, MAX_LOCAL_GROUPS_PER_ROLE, MulticastRole,
+    };
+    use bee_core::multicast::membership::is_business_multicast_group;
+    let Some(value) = value else {
+        return Ok((LocalMulticastSelection::default(), None));
+    };
+    let field = Field {
+        value,
+        path: "$.multicast".into(),
+    };
+    field.keys(&[
+        "publish",
+        "subscribe",
+        "relay",
+        "rate_bps",
+        "port",
+        "queue_ms",
+        "broadcast",
+    ])?;
+    let mut selection = LocalMulticastSelection::default();
+    for role in [
+        MulticastRole::Publish,
+        MulticastRole::Subscribe,
+        MulticastRole::Relay,
+    ] {
+        let Some(list) = field.optional(role.name()) else {
+            continue;
+        };
+        let items = list
+            .array(0..=MAX_LOCAL_GROUPS_PER_ROLE)
+            .map_err(|_| list.error("BAD_MULTICAST_CONFIG"))?;
+        let target = match role {
+            MulticastRole::Publish => &mut selection.publish,
+            MulticastRole::Subscribe => &mut selection.subscribe,
+            MulticastRole::Relay => &mut selection.relay,
+        };
+        for item in items {
+            let group: std::net::IpAddr = item
+                .text()
+                .map_err(|_| item.error("BAD_MULTICAST_GROUP"))?
+                .parse()
+                .map_err(|_| item.error("BAD_MULTICAST_GROUP"))?;
+            if !is_business_multicast_group(group) {
+                return Err(item.error("BAD_MULTICAST_GROUP"));
+            }
+            if !target.insert(group) {
+                return Err(item.error("BAD_MULTICAST_GROUP"));
+            }
+        }
+    }
+    let enabled = ["rate_bps", "port", "queue_ms", "broadcast"]
+        .iter()
+        .any(|key| field.optional(key).is_some());
+    if !enabled {
+        return Ok((selection, None));
+    }
+    let rate_field = field
+        .optional("rate_bps")
+        .ok_or_else(|| field.error("BAD_MULTICAST_RATE"))?;
+    let rate_bps = rate_field
+        .number()
+        .map_err(|_| rate_field.error("BAD_MULTICAST_RATE"))?;
+    if rate_bps == 0 {
+        return Err(rate_field.error("BAD_MULTICAST_RATE"));
+    }
+    let port_field = field
+        .optional("port")
+        .ok_or_else(|| field.error("BAD_MULTICAST_PORT"))?;
+    let port = u16::try_from(
+        port_field
+            .number()
+            .map_err(|_| port_field.error("BAD_MULTICAST_PORT"))?,
+    )
+    .map_err(|_| port_field.error("BAD_MULTICAST_PORT"))?;
+    if port == 0 {
+        return Err(port_field.error("BAD_MULTICAST_PORT"));
+    }
+    let queue_ms = field
+        .optional("queue_ms")
+        .map(|item| item.number().map_err(|_| item.error("BAD_MULTICAST_QUEUE")))
+        .transpose()?
+        .unwrap_or(0);
+    let mut broadcast = std::collections::BTreeSet::new();
+    if let Some(list) = field.optional("broadcast") {
+        for item in list
+            .array(0..=MAX_LOCAL_GROUPS_PER_ROLE)
+            .map_err(|_| list.error("BAD_MULTICAST_BROADCAST"))?
+        {
+            let address = item
+                .text()
+                .map_err(|_| item.error("BAD_MULTICAST_BROADCAST"))?
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| item.error("BAD_MULTICAST_BROADCAST"))?;
+            if !broadcast.insert(address) {
+                return Err(item.error("BAD_MULTICAST_BROADCAST"));
+            }
+        }
+    }
+    let config = crate::node::multicast::Config {
+        local: selection.clone(),
+        rate_bps,
+        port,
+        queue_ms,
+        broadcast,
+    };
+    Ok((selection, Some(config)))
 }
 
 pub(super) fn parse_path_mode(value: Option<&Value>) -> Result<ScheduleMode> {
@@ -1491,7 +1646,8 @@ fn parse_bind_plan(
     for field in &fields {
         match bind_declaration(field.text()?, listen_port).ok_or_else(|| field.invalid())? {
             bind_plan::BindDeclaration::Address(address) => {
-                if literals.contains(&address) {
+                if literals.contains(&address) || !bee_core::transport::is_unicast_ip(address.ip())
+                {
                     return Err(field.error("BAD_BIND_ADDRESSES"));
                 }
                 literals.push(address);
@@ -1878,6 +2034,9 @@ pub(super) struct Config {
     pub path_mode: ScheduleMode,
     pub dataplane: Option<(bee_platform::dco::Mode, crate::dco::Preference)>,
     pub aggregate: Option<AggregateConfig>,
+    pub egress: Option<EgressConfig>,
+    pub multicast: bee_core::multicast::authorization::LocalMulticastSelection,
+    pub multicast_runtime: Option<crate::node::multicast::Config>,
     pub exposure_enabled: bool,
     pub management: bee_local_config::management_store::Config,
     /// Route advertisement declaration; absent keeps the whole feature off.
@@ -1943,6 +2102,7 @@ impl Config {
             "admin_audit_rotate_segments",
             "admin_audit_dir",
             "packet_acl",
+            "multicast",
             "exposure_enabled",
             "guest_bind",
             "dns",
@@ -1952,6 +2112,7 @@ impl Config {
             "kernel_relay",
             "kernel_endpoint",
             "aggregate",
+            "egress",
             "management",
             "statistics",
             "routing",
@@ -2066,6 +2227,11 @@ impl Config {
         let statistics_endpoint = statistics.endpoint().map(str::to_owned);
         let path_mode = parse_path_mode(value.get("path_mode"))?;
         let aggregate = parse_aggregate(value.get("aggregate"), path_mode)?;
+        let egress = parse_egress(value.get("egress"))?;
+        let (multicast, multicast_runtime) = parse_multicast(value.get("multicast"))?;
+        if multicast_runtime.is_some() && (egress.is_none() || mode != runtime::Mode::Host) {
+            return Err(diagnostic("MULTICAST_REQUIRES_HOST_EGRESS", "$.multicast"));
+        }
         let exposure_enabled = cfg
             .optional("exposure_enabled")
             .map(|field| field.flag())
@@ -2321,6 +2487,19 @@ impl Config {
                 Ok(address)
             })
             .transpose()?;
+        if egress.is_some()
+            && (tcp.is_some()
+                || relay_backend.is_some()
+                || endpoint_backend.is_some()
+                || !peering.is_empty()
+                || !peering_dynamic.is_empty()
+                || guest_bind.is_some()
+                || exposure_enabled
+                || routing.is_some()
+                || aggregate.is_some())
+        {
+            return Err(diagnostic("EGRESS_UNSUPPORTED_BACKEND", "$.egress"));
+        }
         // A permit is both the policy and the handle native sockets are opened through; without
         // one the member runs the production direct policy over whatever the host allows.
         let (access, adoption): (std::sync::Arc<dyn TransportPolicy>, _) = match &permit {
@@ -2384,6 +2563,9 @@ impl Config {
                     endpoint_backend.map(|backend| (bee_platform::dco::Mode::Endpoint, backend))
                 }),
             aggregate,
+            egress,
+            multicast,
+            multicast_runtime,
             exposure_enabled,
             management,
             routing,

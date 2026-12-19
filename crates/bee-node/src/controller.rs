@@ -1,4 +1,5 @@
 //! Demand-driven Planner → existing Noise/Installer → READY Manager integration.
+use crate::egress::TransmitOutcome;
 use crate::{Node, ReadyTransport};
 #[cfg(target_os = "linux")]
 use bee_core::PeerContextId;
@@ -766,6 +767,17 @@ impl Node {
             .manager
             .aggregate_config()
     }
+
+    pub(crate) fn note_controller_path_bytes(&mut self, path: PathId, bytes: usize, now: u64) {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(state) = self.enrollment.as_mut() {
+            state.controller.manager.note_path_bytes(path, bytes, now);
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = (path, bytes, now);
+        }
+    }
     pub fn aggregate_queue(&self, now: u64) -> Vec<(PathId, u64)> {
         self.enrollment
             .as_ref()
@@ -928,6 +940,18 @@ impl Node {
         ttl: u8,
         now: u64,
     ) -> Result<Selected> {
+        self.send_mesh_outcome(peer, flow, packet, ttl, now)
+            .map(|(selected, _)| selected)
+    }
+
+    pub(crate) fn send_mesh_outcome(
+        &mut self,
+        peer: NodeId,
+        flow: FlowKey,
+        packet: &[u8],
+        ttl: u8,
+        now: u64,
+    ) -> Result<(Selected, TransmitOutcome)> {
         self.native_operation(|node| {
             node.send_mesh_active(
                 peer,
@@ -952,6 +976,7 @@ impl Node {
     ) -> Result<Selected> {
         self.native_operation(|node| {
             node.send_mesh_active(peer, flow, packet, 8, now, Some(context))
+                .map(|(selected, _)| selected)
         })
     }
 
@@ -963,9 +988,9 @@ impl Node {
         ttl: u8,
         now: u64,
         #[cfg(target_os = "linux")] peering: Option<bee_core::PeerContextId>,
-    ) -> Result<Selected> {
+    ) -> Result<(Selected, TransmitOutcome)> {
         let send = self.select_mesh(peer, flow, packet, now)?;
-        let result = self.send_packet_active(
+        let (outcome, result) = match self.send_packet_active_tracked(
             send.selected.path,
             packet,
             ttl,
@@ -973,8 +998,12 @@ impl Node {
             now,
             #[cfg(target_os = "linux")]
             peering,
-        );
-        self.finish_mesh(send, result.map(|_| ()), now)
+        ) {
+            Ok((_frames, outcome)) => (outcome, Ok(())),
+            Err(error) => (TransmitOutcome::default(), Err(error)),
+        };
+        let selected = self.finish_mesh(send, result, now)?;
+        Ok((selected, outcome))
     }
 
     /// 只有同一轮 TUN 读取的普通成员流进入批处理。控制、跨网与聚合节流在批次之间运行。
@@ -985,6 +1014,15 @@ impl Node {
         now: u64,
     ) -> Result<Vec<Result<Selected>>> {
         self.native_operation(|node| {
+            if node.egress.enabled() {
+                return Ok(packets
+                    .drain(..)
+                    .map(|(peer, flow, packet)| {
+                        node.send_mesh_active(peer, flow, &packet, 8, now, None)
+                            .map(|(selected, _)| selected)
+                    })
+                    .collect());
+            }
             // 有状态报文必须按投送顺序推进连接；受管 TCP 还要为队列保留原始包。
             if node.member_firewall_configured()
                 || (node.access_gate.management_view.is_some() && !node.transports.tcp.is_empty())
@@ -993,6 +1031,7 @@ impl Node {
                     .drain(..)
                     .map(|(peer, flow, packet)| {
                         node.send_mesh_active(peer, flow, &packet, 8, now, None)
+                            .map(|(selected, _)| selected)
                     })
                     .collect());
             }
@@ -2280,7 +2319,17 @@ fn local_send_error(error: &Error) -> bool {
         Error::Transport(
             bee_core::TransportError::PathMtuExceeded
             | bee_core::TransportError::OutputLimited
-            | bee_core::TransportError::MtuTooSmall,
+            | bee_core::TransportError::MtuTooSmall
+            | bee_core::TransportError::EgressQueueFull
+            | bee_core::TransportError::EgressOwnerQueueFull
+            | bee_core::TransportError::EgressQueueOwnerLimited
+            | bee_core::TransportError::EgressRelayDisabled
+            | bee_core::TransportError::EgressUnsupportedBackend
+            | bee_core::TransportError::EgressUnsupportedDirectData
+            | bee_core::TransportError::EgressUdpOnly
+            | bee_core::TransportError::EgressBatchUnsupported
+            | bee_core::TransportError::EgressPolicyChanged
+            | bee_core::TransportError::EgressPathChanged,
         ) => true,
         Error::Session(SessionError::FragmentationNotNegotiated) => true,
         Error::Invalid(reason) => matches!(

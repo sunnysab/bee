@@ -143,6 +143,42 @@ bee admin config reload "$PATCH" --base-generation "$GENERATION" --socket "$ADMI
 
 `bee member status` 和管理接口 `node.status` 的 `kernel_dataplane` 字段显示内核当前报告的模式、授权状态和计数器。没有本地绑定时返回 `null`，查询失败时返回 `{"error":"DCO_STATE_UNAVAILABLE"}`，其他成员状态仍可读取。计数器从模块加载起累计，跨绑定保留。比较两次采样的差值可区分中继提交、端点交付、来源不符、认证失败、重放及过期丢包。统计口径见[内核绑定状态与统计](../kernel-dco/README.md#generic-netlink-绑定状态与统计)。
 
+## 同网 UDP 组播与广播
+
+仅 Linux `host` 模式的用户态 UDP 成员支持。每个参与者需要治理地址、有效成员票据和独立的角色授权。发布者与每个参与者需要直连的已认证控制邻接，数据可以经过中继。各段需要双向确认同一邻接实例，接收者另需与发布者建立端到端会话。不要与内核卸载、TCP 或跨网转发混用。功能默认关闭，修改配置须重启。
+
+以下是订阅兼中继的成员配置片段，追加到由 `bee member join` 生成的 TOML。仅接收时将 `relay` 设为空数组、`relay_limit_bps` 设为零；发布端把业务组写入 `publish`。各端使用相同的目的端口。单独设置角色列表只观察本地成员状态；设置业务参数后必须同时提供正整数 `rate_bps`、`port` 和出口配置。
+
+```toml
+[egress]
+limit_bps = 12000000
+relay_limit_bps = 10000000
+
+[multicast]
+publish = []
+subscribe = ["239.192.0.42", "ff15::beef"]
+relay = ["239.192.0.42", "ff15::beef"]
+port = 46000
+rate_bps = 4000000
+queue_ms = 250
+broadcast = []
+```
+
+`rate_bps` 是规划使用的内层 IP 码率，不等于外层带宽。`egress` 按每个实际副本计入 Bee 帧与 IP/UDP 开销，本机和中继共用上限。`queue_ms` 是显式实时流的本跳最长排队时间；省略或为零时仅使用出口的资源保护上限。它不是端到端时延保证。整包需满足路径预算，超出时拒绝，不提供透明组播分片。路径预算为 1200 B 时内层最多 1088 B。
+
+管理者可离线计算治理资源 ID，例如：
+
+```sh
+bee admin acl multicast-resource --role subscribe --domain 1 --group 239.192.0.42 --source any
+```
+
+将输出作为 `bee admin acl put` 的 `--resource`，以接收节点 ID 为 `--subject` 授予 `allow`。按相同方法分别授权发布者 `publish` 和中继 `relay`。`--source` 可指定同族源 IP，指定源组播需应用显式加入该源。还需满足节点 ACL、报文策略、已分配源地址和中继资格。核实治理操作已提交并在各端生效。本机配置不能授予治理权限。仅中继不取得内容密钥。
+
+发送程序选择 Bee 接口和已分配的源地址，接收程序在该接口加组；确认系统把业务和 IGMPv3 或 MLDv2 报告交给该 TUN。程序先于接口启动时应重新加组。使用 `bee member stats --socket "$SOCKET" --json` 查看 `multicast` 的邻接、计划、树、租期、预留和实际外层字节，并对照接收程序的序号与源地址。控制就绪和排队不代表送达。
+
+组播参与者需统一升级到支持分树序号的版本。`multicast.sequence_gaps` 为乱序等待窗口结束后仍缺失的树内序号数；`queue_drops` 为本机交付队列满导致的丢弃，`rate_drops` 为中继限速丢弃。按反馈周期累计，不代表某个物理接口的丢包率。
+低频 IPv4 广播需要在 `broadcast` 列出 `255.255.255.255` 或当前治理成员地址池的定向广播地址（不含 `/31`、`/32`），另行授予该地址的发布和接收许可。只向同域获准接收者直发，不转到 LAN；不要求加组，不自动开放单播回复。IPv6 没有广播。
+
 ## 宿主 TUN 入口
 
 宿主配置控制 TUN 名、允许的私有地址前缀、可选 GSO 与共存规则。未指定 `host_config` 时先读取 `/etc/bee/host.toml`，该文件不存在时才使用内置默认值。需要定制时由管理员创建 root 所有的配置，并在成员 TOML 顶层指定其绝对路径。`host-config` 不覆盖已有文件：

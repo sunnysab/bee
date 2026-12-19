@@ -81,6 +81,20 @@ fn governance_event(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MulticastAuthorizationRevision {
+    governance_available: bool,
+    view_present: bool,
+    view_active: bool,
+    state_head: u64,
+    view_version: u64,
+    routes_version: u64,
+    wall: u64,
+    member: Option<(bool, bool)>,
+    identity_valid: bool,
+    lease_data: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct AddressView {
     pub version: u64,
@@ -1983,6 +1997,142 @@ impl Node {
         }
         plane.signer = Some(signer);
         Ok(())
+    }
+
+    /// 治理/租约/成员资格修订指纹；任何一项变化都要求重新计算有效订阅。
+    pub(crate) fn multicast_authorization_revision(
+        &self,
+        now: u64,
+    ) -> MulticastAuthorizationRevision {
+        let governance_available = self.check_management_available().is_ok();
+        let view = self.access_gate.management_view.as_ref();
+        let view_active = view.is_some_and(ManagementView::active);
+        let wall = view.map_or(0, |view| view.wall_at(Some(now)));
+        let member = view
+            .and_then(|view| view.state.member(&self.id(), wall))
+            .map(|member| (member.data, member.relay));
+        let trust_identity = self.trust.member(&self.id()).is_ok();
+        let (lease_present, lease_data) = self.multicast_member_lease_facts(now);
+        MulticastAuthorizationRevision {
+            governance_available,
+            view_present: view.is_some(),
+            view_active,
+            state_head: view.map_or(0, |view| view.state.head().0),
+            view_version: view.map_or(0, |view| view.version.load(Ordering::Acquire)),
+            routes_version: view.map_or(0, |view| view.routes_version),
+            wall,
+            member,
+            identity_valid: trust_identity && lease_present,
+            lease_data,
+        }
+    }
+
+    fn multicast_member_lease_facts(&self, now: u64) -> (bool, bool) {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            (
+                self.check_member_lease(self.id(), now, false).is_ok(),
+                self.check_member_lease(self.id(), now, true).is_ok(),
+            )
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = now;
+            (false, false)
+        }
+    }
+
+    fn multicast_context(
+        &self,
+        now: u64,
+    ) -> std::result::Result<
+        (
+            &bee_core::management::State,
+            u64,
+            bee_core::multicast::authorization::MemberFacts,
+        ),
+        bee_core::multicast::authorization::MulticastAuthError,
+    > {
+        use bee_core::multicast::authorization::{MemberFacts, MulticastAuthError};
+        self.check_management_available()
+            .map_err(|_| MulticastAuthError::GovernanceUnavailable)?;
+        let Some(view) = &self.access_gate.management_view else {
+            return Err(MulticastAuthError::GovernanceUnavailable);
+        };
+        if !view.active() {
+            return Err(MulticastAuthError::GovernanceUnavailable);
+        }
+        let wall = view.wall_at(Some(now));
+        let Some(member) = view.state.member(&self.id(), wall) else {
+            return Err(MulticastAuthError::MemberUnavailable);
+        };
+        let (lease_present, lease_data) = self.multicast_member_lease_facts(now);
+        let facts = MemberFacts {
+            node: self.id(),
+            network: self.trust.network,
+            member_data: member.data && lease_data,
+            member_relay: member.relay && lease_present,
+            identity_valid: self.trust.member(&self.id()).is_ok() && lease_present,
+            source_owned: false,
+        };
+        Ok((&view.state, wall, facts))
+    }
+
+    fn multicast_authorization_context<'a>(
+        &self,
+        state: &'a bee_core::management::State,
+        wall: u64,
+        facts: &'a bee_core::multicast::authorization::MemberFacts,
+        local: &'a bee_core::multicast::authorization::LocalMulticastSelection,
+    ) -> bee_core::multicast::authorization::AuthorizationContext<'a, bee_core::management::State>
+    {
+        use bee_core::multicast::authorization::{
+            AuthorizationContext, DEFAULT_VIRTUAL_DOMAIN, MulticastPathScope,
+        };
+        AuthorizationContext {
+            grants: state,
+            wall,
+            facts,
+            local,
+            domain: DEFAULT_VIRTUAL_DOMAIN,
+            scope: MulticastPathScope::MemberTun,
+        }
+    }
+
+    /// 当前治理视图、成员事实和本机选择共同决定的有效本地组播订阅。
+    pub(crate) fn effective_multicast_subscription(
+        &self,
+        local: &bee_core::multicast::authorization::LocalMulticastSelection,
+        group: std::net::IpAddr,
+        application: &bee_core::multicast::membership::FilterState,
+        now: u64,
+    ) -> std::result::Result<
+        bee_core::multicast::membership::FilterState,
+        bee_core::multicast::authorization::MulticastAuthError,
+    > {
+        let (state, wall, facts) = self.multicast_context(now)?;
+        let context = self.multicast_authorization_context(state, wall, &facts, local);
+        bee_core::multicast::authorization::effective_subscription(&context, group, application)
+    }
+
+    /// 逐来源运行时复查；发送、发放密钥或交付前必须重新调用，不能只相信缓存。
+    #[allow(dead_code)]
+    pub(crate) fn multicast_subscription_source_allowed(
+        &self,
+        local: &bee_core::multicast::authorization::LocalMulticastSelection,
+        group: std::net::IpAddr,
+        application: &bee_core::multicast::membership::FilterState,
+        source: std::net::IpAddr,
+        now: u64,
+    ) -> std::result::Result<bool, bee_core::multicast::authorization::MulticastAuthError> {
+        let (state, wall, facts) = self.multicast_context(now)?;
+        let context = self.multicast_authorization_context(state, wall, &facts, local);
+        bee_core::multicast::authorization::subscribe_source_allowed(
+            &context,
+            group,
+            application,
+            source,
+        )
     }
 
     /// Last durable facts for diagnostics; use authorized_config for enforcing current access.

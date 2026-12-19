@@ -385,6 +385,45 @@ pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
     )
 }
 
+fn multicast_resource(mut args: Args<'_>) -> Result<()> {
+    use bee_core::multicast::authorization::{MulticastRole, grant_resource};
+    use std::net::IpAddr;
+
+    let role = match args.get("--role")? {
+        "publish" => MulticastRole::Publish,
+        "subscribe" => MulticastRole::Subscribe,
+        "relay" => MulticastRole::Relay,
+        _ => return Err(bad()),
+    };
+    let domain: u32 = number(args.get("--domain")?)?;
+    let group: IpAddr = number(args.get("--group")?)?;
+    let source = match args.get("--source")? {
+        "any" => None,
+        value => Some(number::<IpAddr>(value)?),
+    };
+    let json = args.flag("--json");
+    args.finish()?;
+    if domain == 0
+        || group.is_unspecified()
+        || matches!(group, IpAddr::V6(address) if !address.is_multicast())
+        || source.is_some_and(|source| {
+            source.is_ipv4() != group.is_ipv4()
+                || source.is_unspecified()
+                || source.is_multicast()
+                || matches!(source, IpAddr::V4(address) if address.is_broadcast())
+        })
+    {
+        return Err(bad());
+    }
+    let resource = grant_resource(role, domain, group, source);
+    if json {
+        println!("{}", serde_json::json!({"resource": resource.to_string()}));
+    } else {
+        println!("{resource}");
+    }
+    Ok(())
+}
+
 pub(super) fn dispatch(matches: &clap::ArgMatches) -> ExitCode {
     let Some((domain, group)) = matches.subcommand() else {
         return super::bad_arguments();
@@ -396,6 +435,9 @@ pub(super) fn dispatch(matches: &clap::ArgMatches) -> ExitCode {
     // 离线轮换必须能在成员停机时使用，不加载管理员身份或连接控制入口。
     if domain == "governance" && action.starts_with("epoch-") {
         return epoch::dispatch(action, args);
+    }
+    if domain == "acl" && action == "multicast-resource" {
+        return exit(multicast_resource(args).map_err(anyhow::Error::from));
     }
     args.words.splice(..0, [domain, action]);
     exit(

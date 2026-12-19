@@ -35,10 +35,18 @@ pub enum PathError {
     NoNeighbor,
     #[error("no path available")]
     NoPath,
+    #[error("no session available")]
+    NoSession,
     #[error("no session epoch available")]
     NoSessionEpoch,
     #[error("no validated path available")]
     NoValidatedPath,
+    #[error("unknown neighbor endpoint")]
+    UnknownEndpoint,
+    #[error("endpoint address family does not match the socket")]
+    SocketFamilyMismatch,
+    #[error("path capacity must be positive")]
+    InvalidCapacity,
     #[error("path offer changed")]
     OfferChanged,
     #[error("path offer mode changed")]

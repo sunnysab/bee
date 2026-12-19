@@ -177,8 +177,9 @@ impl DropReason {
     /// string classifier; domain variants are matched directly. No peer-controlled string is kept.
     pub fn from_error(error: &bee_core::Error) -> Self {
         use bee_core::{
-            ControlStateError, DhtError, DiscoveryError, Error, LabelError, PathError, RebindError,
-            ServiceRuntimeError, SessionError, TransportError,
+            ControlStateError, DhtError, DiscoveryError, Error, LabelError, MulticastError,
+            PathError, RebindError, ReservationFailure, ServiceRuntimeError, SessionError,
+            TransportError,
         };
         match error {
             Error::Invalid(code) => Self::classify(code),
@@ -262,6 +263,44 @@ impl DropReason {
                 | RebindError::SeatCapacity,
             ) => Self::Capacity,
             Error::ServiceRuntime(ServiceRuntimeError::OutputBackpressure) => Self::Capacity,
+            Error::Multicast(reason) => match reason {
+                MulticastError::Decode(_)
+                | MulticastError::ProtectionContext
+                | MulticastError::KeyContext
+                | MulticastError::PublisherMismatch
+                | MulticastError::InvalidEpoch
+                | MulticastError::InvalidSequence
+                | MulticastError::KeySetup
+                | MulticastError::Encryption
+                | MulticastError::Membership(_) => Self::Malformed,
+                MulticastError::Authorization(_)
+                | MulticastError::Unauthorized
+                | MulticastError::Revoked
+                | MulticastError::Authentication => Self::Unauthorized,
+                MulticastError::HopAuthentication => Self::HopAuth,
+                MulticastError::Replay => Self::Replay,
+                MulticastError::Expired
+                | MulticastError::Stale
+                | MulticastError::Reservation(ReservationFailure::Stale)
+                | MulticastError::Lease(
+                    bee_core::multicast::lease::LeaseError::LeaseExpired
+                    | bee_core::multicast::lease::LeaseError::LeaseTooLong { .. }
+                    | bee_core::multicast::lease::LeaseError::LeaseTimeOverflow,
+                ) => Self::Expired,
+                MulticastError::Capacity
+                | MulticastError::Exhausted
+                | MulticastError::Reservation(
+                    ReservationFailure::Capacity | ReservationFailure::Limit,
+                )
+                | MulticastError::Lease(
+                    bee_core::multicast::lease::LeaseError::LeaseLimitReached { .. }
+                    | bee_core::multicast::lease::LeaseError::SourceLimitReached { .. }
+                    | bee_core::multicast::lease::LeaseError::TotalSourceLimitReached { .. }
+                    | bee_core::multicast::lease::LeaseError::TombstoneLimitReached { .. },
+                ) => Self::Capacity,
+                MulticastError::DeliveryFailed => Self::Transport,
+                _ => Self::Other,
+            },
             _ => Self::Other,
         }
     }

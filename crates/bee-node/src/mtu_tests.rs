@@ -1,6 +1,6 @@
 //! Isolated real Mesh sockets and attributed PMTU evidence; no public network experiments.
 use crate::{
-    Node,
+    Endpoint, Node,
     experiment::{WALL, pump, session, setup_hop},
     native,
     neighbor_transports::{Dplpmtud, PmtuPhase, PmtuPurpose},
@@ -39,6 +39,19 @@ fn kernel_emsgsize_on_mesh_socket_immediately_repacketizes() {
     emsgsize_case(|socket| limit_ipv6(socket, 1280));
 }
 
+fn confirmed_pmtu(node: &mut Node, peer: bee_core::NodeId, endpoint: Endpoint, mtu: u16, now: u64) {
+    let key = node
+        .udp_pmtu_key(peer, endpoint, now)
+        .expect("validated transport for PMTU");
+    let mut state = Dplpmtud::new(key, 1472, now);
+    state.confirmed = Some((mtu, u64::MAX));
+    state.high = mtu;
+    state.hard_high = 1472;
+    state.phase = PmtuPhase::SearchComplete;
+    node.transports.pmtu_egress.remove(&(peer, endpoint));
+    node.transports.pmtud.insert((peer, endpoint), state);
+}
+
 fn assert_owned_netns() {
     assert!(std::env::var_os("BEE_LAB_OWNED_NETNS_OPT_IN").is_some());
     let map = std::fs::read_to_string("/proc/self/uid_map").unwrap();
@@ -54,6 +67,19 @@ fn kernel_ipv4_local_mtu_error_can_omit_udp_port() {
     assert_owned_netns();
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
     session(&mut nodes, 0, 1, 0).unwrap();
+    let remote = nodes[1].addresses().unwrap()[0];
+    let peer = nodes[1].id();
+    confirmed_pmtu(
+        &mut nodes[0],
+        peer,
+        Endpoint {
+            address: remote,
+            socket: 0,
+            tcp: false,
+        },
+        1200,
+        0,
+    );
     let path = crate::experiment::path(&mut nodes, &[0, 1], 0).unwrap();
     assert!(
         matches!(nodes[0].send_packet(path, &large_packet(), 8, None, 0), Err(Error::Io(error)) if error.raw_os_error() == Some(libc::EMSGSIZE))
@@ -104,6 +130,21 @@ fn emsgsize_case(restrict: impl FnOnce(&UdpSocket)) {
     session(&mut nodes, 0, 1, 0).unwrap();
     pump(&mut nodes, 16_000).unwrap();
     pump(&mut nodes, 17_000).unwrap();
+    for (a, b) in [(0, 1), (1, 0)] {
+        for (socket, &remote) in addresses[b].iter().enumerate() {
+            confirmed_pmtu(
+                &mut nodes[a],
+                ids[b],
+                Endpoint {
+                    address: remote,
+                    socket,
+                    tcp: false,
+                },
+                1452,
+                17_000,
+            );
+        }
+    }
     let path = nodes[0]
         .install_with_budget(ids, 60, 1452, WALL + 17, 17_000)
         .unwrap();

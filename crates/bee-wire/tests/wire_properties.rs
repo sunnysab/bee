@@ -118,6 +118,7 @@ proptest! {
         prop_assume!(
             !frame.starts_with(&[DATA_PREFIX])
                 && !frame.starts_with(&[bee_wire::fragment::DATA_PREFIX])
+                && !frame.starts_with(&[bee_wire::multicast::DATA_PREFIX])
                 && !frame.starts_with(b"CTRL")
                 && !frame.starts_with(b"COOK")
                 && !frame.starts_with(bee_wire::pmtu::MAGIC)
