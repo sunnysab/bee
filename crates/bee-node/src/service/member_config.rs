@@ -1,5 +1,7 @@
 //! 成员配置的无写入预检。控制命令继续使用自己的校验入口。
 use super::{connectivity, runtime, transport};
+#[cfg(feature = "connectivity-mapping")]
+use crate::MAX_BIND_ADDRESSES;
 use crate::{MAX_NEIGHBOR_ENDPOINTS, bind, bind_plan, enrollment, fs::read_protected as protected};
 use bee_core::RpcFailure;
 use bee_core::{
@@ -1465,6 +1467,7 @@ struct ExpandedBinds {
     origins: Vec<String>,
     automatic: bool,
     literals: Vec<SocketAddr>,
+    candidates: Vec<bind_plan::BindCandidate>,
 }
 
 fn parse_bind_plan(
@@ -1506,11 +1509,11 @@ fn parse_bind_plan(
     ))
 }
 
-fn expand_binds(
+fn resolve_binds(
     cfg: &Field<'_>,
     listen_port: u16,
     mut lookup: impl FnMut() -> Result<bind::Interfaces>,
-) -> Result<ExpandedBinds> {
+) -> Result<(bind_plan::BindPlan, Vec<String>, bind_plan::ResolvedBinds)> {
     let (plan, origins) = parse_bind_plan(cfg, listen_port)?;
     let needs_interfaces = plan.automatic
         || plan
@@ -1530,29 +1533,52 @@ fn expand_binds(
         }
         other => other,
     })?;
-    if let Some((declaration, wait)) = resolved.waits.first().copied() {
-        return match declaration {
-            Some(index) => Err(diagnostic(wait.code(), &origins[index])),
-            None => Err(Error::Invalid(wait.code())),
-        };
-    }
+    Ok((plan, origins, resolved))
+}
+
+fn expand_resolved(
+    declaration_origins: Vec<String>,
+    resolved: bind_plan::ResolvedBinds,
+) -> ExpandedBinds {
     let origins = resolved
         .candidates
         .iter()
         .map(|candidate| {
             candidate
                 .declaration
-                .map(|index| origins[index].clone())
+                .map(|index| declaration_origins[index].clone())
                 .unwrap_or_else(|| "$.bind".into())
         })
         .collect();
-    Ok(ExpandedBinds {
+    ExpandedBinds {
         addresses: resolved.addresses(),
         interfaces: resolved.interfaces(),
         origins,
-        literals: resolved.literals,
+        literals: resolved.literals.clone(),
+        candidates: resolved.candidates,
         automatic: resolved.automatic,
-    })
+    }
+}
+
+fn strict_waits(waits: &[(Option<usize>, bind_plan::BindWait)], origins: &[String]) -> Result<()> {
+    if let Some((declaration, wait)) = waits.first().copied() {
+        return match declaration {
+            Some(index) => Err(diagnostic(wait.code(), &origins[index])),
+            None => Err(Error::Invalid(wait.code())),
+        };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn expand_binds(
+    cfg: &Field<'_>,
+    listen_port: u16,
+    lookup: impl FnMut() -> Result<bind::Interfaces>,
+) -> Result<ExpandedBinds> {
+    let (_, declaration_origins, resolved) = resolve_binds(cfg, listen_port, lookup)?;
+    strict_waits(&resolved.waits, &declaration_origins)?;
+    Ok(expand_resolved(declaration_origins, resolved))
 }
 
 fn permit_binds(
@@ -1570,6 +1596,9 @@ fn permit_binds(
             expanded.addresses.remove(index);
             expanded.interfaces.remove(index);
             expanded.origins.remove(index);
+            expanded
+                .candidates
+                .retain(|candidate| candidate.address != address);
         } else {
             index += 1;
         }
@@ -1780,6 +1809,25 @@ fn bootstraps(
     Ok(bootstraps)
 }
 
+/// Dynamic listener lifecycle is enabled only for the ordinary Direct UDP member.
+/// Permit, native, TCP, routing, peering and discovery/mapping sources keep their strict
+/// startup contract until their source/lease rules are integrated with dynamic slots.
+fn dynamic_binds_allowed(cfg: &Field<'_>, permit_path: Option<&Path>) -> bool {
+    permit_path.is_none()
+        && [
+            "tcp",
+            "routing",
+            "peering",
+            "peering_dynamic",
+            "peering_grants",
+            "connectivity",
+            "interfaces",
+            "kernel_relay",
+            "kernel_endpoint",
+        ]
+        .iter()
+        .all(|field| cfg.optional(field).is_none())
+}
 pub(super) struct Config {
     pub source: Source,
     pub log_level: u8,
@@ -1795,6 +1843,11 @@ pub(super) struct Config {
     pub bind_interfaces: Vec<Option<String>>,
     pub automatic_binds: bool,
     pub literal_binds: Vec<SocketAddr>,
+    /// Parsed declarations remain authoritative across interface and address changes.
+    pub bind_plan: bind_plan::BindPlan,
+    pub initial_candidates: Vec<bind_plan::BindCandidate>,
+    pub bind_waits: Vec<(Option<usize>, bind_plan::BindWait)>,
+    pub dynamic_binds: bool,
     pub path_policy: Option<CompiledPathPolicy>,
     pub governance: PolicyAuthority,
     pub limits: crate::Limits,
@@ -2063,7 +2116,14 @@ impl Config {
             .transpose()?;
         let listen_port = listen_port(&cfg)?;
         let family_preference = family_preference(&cfg)?;
-        let mut expanded = expand_binds(&cfg, listen_port, bind::discover)?;
+        let (bind_plan, bind_origins, resolved) = resolve_binds(&cfg, listen_port, bind::discover)?;
+        let dynamic_binds = dynamic_binds_allowed(&cfg, permit_path);
+        if !dynamic_binds {
+            strict_waits(&resolved.waits, &bind_origins)?;
+        }
+        let initial_candidates = resolved.candidates.clone();
+        let bind_waits = resolved.waits.clone();
+        let mut expanded = expand_resolved(bind_origins.clone(), resolved);
         let (path_policy, governance) = path_policy_options(value, identity.id())?;
         let limits = limits_config(value.get("limits"), &crate::Limits::default())?;
         let initialize = cfg.child("initialize").flag()?;
@@ -2124,6 +2184,13 @@ impl Config {
                     .map(|_| ())
             })?;
         } else {
+            for (index, declaration) in bind_plan.declarations.iter().enumerate() {
+                if let bind_plan::BindDeclaration::Address(address) = declaration
+                    && !bee_core::transport::is_unicast_ip(address.ip())
+                {
+                    return Err(diagnostic("BAD_BIND_ADDRESSES", &bind_origins[index]));
+                }
+            }
             for (path, address) in expanded.origins.iter().zip(&expanded.addresses) {
                 if !bee_core::transport::is_unicast_ip(address.ip()) {
                     return Err(diagnostic("BAD_BIND_ADDRESSES", path));
@@ -2283,6 +2350,10 @@ impl Config {
             bind_interfaces,
             automatic_binds: expanded.automatic,
             literal_binds: expanded.literals,
+            bind_plan,
+            initial_candidates,
+            bind_waits,
+            dynamic_binds,
             path_policy,
             governance,
             limits,

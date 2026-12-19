@@ -461,10 +461,14 @@ impl Node {
     }
 
     fn local_node_endpoints(&mut self, now: u64) -> Result<Vec<EndpointHint>> {
-        let mut endpoints =
-            bound_endpoint_hints(self.addresses()?.into_iter().enumerate().filter_map(
-                |(socket, address)| self.transports.udp_available(socket).then_some(address),
-            ));
+        let active: Vec<_> = self
+            .transports
+            .sockets
+            .slots()
+            .filter(|(socket, _)| self.transports.udp_available(*socket))
+            .map(|(_, socket_addr)| socket_addr.local_addr())
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut endpoints = bound_endpoint_hints(active);
         let observed = self
             .stun_observations(now)
             .into_iter()
@@ -3933,7 +3937,11 @@ pub(crate) mod tests {
             .iter()
             .position(|socket| socket.local_addr().is_ok_and(|local| local.is_ipv4()))
             .expect("dual-stack lab binds one IPv4 socket per node");
-        let dead_v4 = lab.nodes[0].transports.sockets.remove(index);
+        let dead_v4 = lab.nodes[0]
+            .transports
+            .sockets
+            .remove(index)
+            .expect("IPv4 socket");
         let end = 19_500;
         lab.pump(0, 0);
         assert!(lab.nodes[1].session_engine.handshakes.values().any(|h| {

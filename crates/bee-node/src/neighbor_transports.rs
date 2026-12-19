@@ -392,11 +392,136 @@ struct LinkState {
     prefer_after: u64,
 }
 
+/// UDP sockets keyed by stable slot. Inactive slots retain their position so removing one
+/// listener never renumbers another listener's paths, handshakes or discovery results.
+pub(super) struct UdpSockets {
+    slots: Vec<Option<runtime::Io<UdpSocket>>>,
+}
+
+impl UdpSockets {
+    fn new(sockets: Vec<runtime::Io<UdpSocket>>) -> Self {
+        Self {
+            slots: sockets.into_iter().map(Some).collect(),
+        }
+    }
+
+    #[cfg_attr(all(not(test), not(windows)), allow(dead_code))]
+    pub(super) fn len(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn first(&self) -> Option<&runtime::Io<UdpSocket>> {
+        self.slots.iter().flatten().next()
+    }
+
+    pub(super) fn get(&self, index: usize) -> Option<&runtime::Io<UdpSocket>> {
+        self.slots.get(index).and_then(Option::as_ref)
+    }
+
+    pub(super) fn get_mut(&mut self, index: usize) -> Option<&mut runtime::Io<UdpSocket>> {
+        self.slots.get_mut(index).and_then(Option::as_mut)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &runtime::Io<UdpSocket>> {
+        self.slots.iter().flatten()
+    }
+
+    pub(super) fn slots(&self) -> impl Iterator<Item = (usize, &runtime::Io<UdpSocket>)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, socket)| socket.as_ref().map(|socket| (index, socket)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn extend<I>(&mut self, sockets: I)
+    where
+        I: IntoIterator<Item = runtime::Io<UdpSocket>>,
+    {
+        self.slots.extend(sockets.into_iter().map(Some));
+    }
+
+    #[cfg(test)]
+    pub(super) fn pop(&mut self) -> Option<runtime::Io<UdpSocket>> {
+        let index = self.slots.iter().rposition(Option::is_some)?;
+        let socket = self.slots[index].take();
+        self.slots.truncate(index);
+        socket
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert(&mut self, index: usize, socket: runtime::Io<UdpSocket>) {
+        self.slots.insert(index, Some(socket));
+    }
+    #[cfg(test)]
+    pub(super) fn push(&mut self, socket: runtime::Io<UdpSocket>) {
+        self.slots.push(Some(socket));
+    }
+
+    /// Install at a stable slot, extending the table with empty positions when needed.
+    pub(super) fn place(
+        &mut self,
+        index: usize,
+        socket: runtime::Io<UdpSocket>,
+    ) -> Option<runtime::Io<UdpSocket>> {
+        if index >= self.slots.len() {
+            self.slots.resize_with(index + 1, || None);
+        }
+        self.slots[index].replace(socket)
+    }
+
+    pub(super) fn remove(&mut self, index: usize) -> Option<runtime::Io<UdpSocket>> {
+        self.slots.get_mut(index).and_then(Option::take)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.slots.clear();
+    }
+}
+
+impl std::ops::Index<usize> for UdpSockets {
+    type Output = runtime::Io<UdpSocket>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("active UDP socket slot")
+    }
+}
+
+impl std::ops::IndexMut<usize> for UdpSockets {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        self.get_mut(index).expect("active UDP socket slot")
+    }
+}
+
+impl<'a> IntoIterator for &'a UdpSockets {
+    type Item = &'a runtime::Io<UdpSocket>;
+    type IntoIter = std::iter::Flatten<std::slice::Iter<'a, Option<runtime::Io<UdpSocket>>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.slots.iter().flatten()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut UdpSockets {
+    type Item = &'a mut runtime::Io<UdpSocket>;
+    type IntoIter = std::iter::Flatten<std::slice::IterMut<'a, Option<runtime::Io<UdpSocket>>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.slots.iter_mut().flatten()
+    }
+}
+
 pub(super) struct NeighborTransports {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) tun_mtu: usize,
     pub(super) neighbors: BTreeMap<NodeId, Neighbor>,
-    pub(super) sockets: Vec<runtime::Io<UdpSocket>>,
+    pub(super) sockets: UdpSockets,
     bound_addrs: Vec<Option<(u64, SocketAddr)>>,
     /// 每个真实 UDP socket 是否已成功启用禁止分片的探测配置。
     pub(super) pmtu_socket_ready: Vec<Option<u64>>,
@@ -439,19 +564,23 @@ impl NeighborTransports {
         require_hop_auth: bool,
         rebindings: Rebindings,
     ) -> Self {
+        let slot_count = sockets.len();
+        let trusted_sockets = if require_hop_auth {
+            BTreeSet::new()
+        } else {
+            (0..slot_count).collect()
+        };
+        let bound_addrs = sockets
+            .iter()
+            .map(|s| s.local_addr().ok().map(|addr| (s.generation(), addr)))
+            .collect();
+        let udp_links = vec![LinkState::default(); slot_count];
         Self {
             tun_mtu: bee_core::packetizer::DEFAULT_INNER_MTU,
-            trusted_sockets: if require_hop_auth {
-                BTreeSet::new()
-            } else {
-                (0..sockets.len()).collect()
-            },
-            bound_addrs: sockets
-                .iter()
-                .map(|s| s.local_addr().ok().map(|addr| (s.generation(), addr)))
-                .collect(),
-            udp_links: vec![LinkState::default(); sockets.len()],
-            sockets,
+            trusted_sockets,
+            bound_addrs,
+            udp_links,
+            sockets: UdpSockets::new(sockets),
             pmtu_socket_ready,
             tcp: BTreeMap::new(),
             tcp_only: false,
@@ -480,9 +609,68 @@ impl NeighborTransports {
         local: SocketAddr,
         ready: Option<u64>,
     ) -> runtime::Io<UdpSocket> {
-        self.bound_addrs[index] = Some((socket.generation(), local));
+        self.install_socket(index, socket, local, ready)
+            .expect("replacing an active UDP socket")
+    }
+
+    /// Install a UDP socket at a stable slot. An empty slot has no placeholder socket,
+    /// so metadata is aligned with the slot table and an old generation is returned to
+    /// its owner for retirement.
+    pub(super) fn install_socket(
+        &mut self,
+        index: usize,
+        socket: runtime::Io<UdpSocket>,
+        local: SocketAddr,
+        ready: Option<u64>,
+    ) -> Option<runtime::Io<UdpSocket>> {
+        let needed = index + 1;
+        if self.bound_addrs.len() < needed {
+            self.bound_addrs.resize(needed, None);
+        }
+        if self.pmtu_socket_ready.len() < needed {
+            self.pmtu_socket_ready.resize(needed, None);
+        }
+        if self.udp_links.len() < needed {
+            self.udp_links.resize(needed, LinkState::default());
+        }
+        if self.bound_addrs.len() != self.pmtu_socket_ready.len()
+            || self.bound_addrs.len() != self.udp_links.len()
+        {
+            self.bound_addrs.resize(needed, None);
+            self.pmtu_socket_ready.resize(needed, None);
+            self.udp_links.resize(needed, LinkState::default());
+        }
+        let old = self.sockets.place(index, socket);
+        let current = self.sockets.get(index).expect("socket installed");
+        self.bound_addrs[index] = Some((current.generation(), local));
         self.pmtu_socket_ready[index] = ready;
-        std::mem::replace(&mut self.sockets[index], socket)
+        self.udp_links[index] = LinkState::default();
+        if !self.require_hop_auth {
+            self.trusted_sockets.insert(index);
+        }
+        old
+    }
+
+    /// Stop owning a listener without moving any other slot.
+    pub(super) fn remove_socket(&mut self, index: usize) -> Option<runtime::Io<UdpSocket>> {
+        let old = self.sockets.remove(index)?;
+        if let Some(bound) = self.bound_addrs.get_mut(index) {
+            *bound = None;
+        }
+        if let Some(ready) = self.pmtu_socket_ready.get_mut(index) {
+            *ready = None;
+        }
+        if let Some(link) = self.udp_links.get_mut(index) {
+            *link = LinkState {
+                link: UdpLink {
+                    unavailable: true,
+                    frame_limit: None,
+                },
+                prefer_after: 0,
+            };
+        }
+        self.trusted_sockets.remove(&index);
+        Some(old)
     }
 
     // Mesh UDP 只用 send_to/recv_from，绑定地址在同一描述符上保持不变。
@@ -503,12 +691,13 @@ impl NeighborTransports {
     }
 
     pub(super) fn udp_available(&self, socket: usize) -> bool {
-        !self
-            .udp_links
-            .get(socket)
-            .is_some_and(|state| state.link.unavailable)
+        self.sockets.get(socket).is_some_and(|_| {
+            !self
+                .udp_links
+                .get(socket)
+                .is_some_and(|state| state.link.unavailable)
+        })
     }
-
     pub(super) fn udp_recovering(&self, socket: usize, now: u64) -> bool {
         self.udp_links
             .get(socket)
@@ -524,12 +713,8 @@ impl NeighborTransports {
         now: u64,
     ) -> bool {
         let mut changed = false;
-        for (socket, (state, (&bind, name))) in self
-            .udp_links
-            .iter_mut()
-            .zip(binds.iter().zip(names))
-            .enumerate()
-        {
+        for ((socket, _), (&bind, name)) in self.sockets.slots().zip(binds.iter().zip(names)) {
+            let state = &mut self.udp_links[socket];
             let link = crate::bind::udp_link(interfaces, bind, name.as_deref());
             if state.link != link {
                 if state.link.unavailable != link.unavailable {
@@ -879,11 +1064,12 @@ impl NeighborTransports {
         }
     }
     pub(super) fn udp_socket_for(&self, address: SocketAddr) -> Option<usize> {
-        (0..self.sockets.len()).find(|&socket| {
-            self.udp_available(socket)
+        self.sockets.slots().find_map(|(socket, _)| {
+            (self.udp_available(socket)
                 && self
                     .udp_local(socket)
-                    .is_ok_and(|local| local.is_ipv6() == address.is_ipv6())
+                    .is_ok_and(|local| local.is_ipv6() == address.is_ipv6()))
+            .then_some(socket)
         })
     }
 
@@ -1883,8 +2069,15 @@ mod tests {
         let identity = Identity::generate().unwrap();
         let mut trust = Trust::new([1; 6]);
         trust.add(identity.public(), true, true);
-        let mut node =
-            Node::bind_trusted_lab(identity, trust, &["127.0.0.1:0".parse().unwrap()]).unwrap();
+        let mut node = Node::bind_trusted_lab(
+            identity,
+            trust,
+            &[
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.2:0".parse().unwrap(),
+            ],
+        )
+        .unwrap();
         let peer = [2; 32];
         let shared = "100.64.0.1:1234".parse().unwrap();
         let public = "116.148.100.112:1234".parse().unwrap();

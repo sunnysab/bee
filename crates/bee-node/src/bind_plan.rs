@@ -45,6 +45,7 @@ pub(crate) enum BindWait {
     InterfaceEmpty,
     InterfaceNotFound,
     AutoEmpty,
+    AddressUnavailable,
 }
 
 impl BindWait {
@@ -53,6 +54,7 @@ impl BindWait {
             Self::InterfaceEmpty => "BIND_INTERFACE_EMPTY",
             Self::InterfaceNotFound => "BIND_INTERFACE_NOT_FOUND",
             Self::AutoEmpty => "BIND_AUTO_EMPTY",
+            Self::AddressUnavailable => "BIND_ADDRESS_UNAVAILABLE",
         }
     }
 }
@@ -217,7 +219,20 @@ pub(crate) fn resolve(plan: &BindPlan, interfaces: &[InterfaceInfo]) -> Result<R
                     return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
                 }
                 collector.literals.push(*address);
-                collector.push(*address, None, Some(index));
+                let present = address.ip().is_loopback()
+                    || interfaces.iter().any(|interface| {
+                        interface.up
+                            && !interface.loopback
+                            && interface
+                                .addresses
+                                .iter()
+                                .any(|current| current.ip == address.ip())
+                    });
+                if !present {
+                    waits.push((Some(index), BindWait::AddressUnavailable));
+                } else {
+                    collector.push(*address, None, Some(index));
+                }
             }
             BindDeclaration::Interface { name, port } => {
                 let Some(interface) = interfaces.iter().find(|interface| &interface.name == name)
@@ -294,6 +309,7 @@ mod tests {
         let interfaces = [
             interface("wlan0", &[], true),
             interface("eth0", &["10.0.0.2"], true),
+            interface("fixed", &["192.0.2.10"], true),
         ];
         let resolved = resolve(&plan, &interfaces).unwrap();
         assert_eq!(resolved.waits, vec![(Some(0), BindWait::InterfaceEmpty)],);

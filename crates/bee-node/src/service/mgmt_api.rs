@@ -2366,6 +2366,7 @@ impl Dispatcher {
                     peering: Some(super::runtime::peering_status(node, wall, now, target)),
                     head: Some(node.management_state().map(head_ref)),
                     bind: Some(node.addresses()?),
+                    transport: node.transport_status.clone(),
                     connectivity_summary: Some(connectivity::status(node, now)),
                     mode: None,
                     tun: None,

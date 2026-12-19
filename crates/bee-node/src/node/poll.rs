@@ -385,11 +385,16 @@ impl Node {
         }
         self.expire_udp_pmtu(now);
         let mut jobs = Vec::new();
-        for socket_index in 0..if !self.udp_receive_enabled() {
-            0
+        let socket_indices: Vec<usize> = if self.udp_receive_enabled() {
+            self.transports
+                .sockets
+                .slots()
+                .map(|(index, _)| index)
+                .collect()
         } else {
-            self.transports.sockets.len()
-        } {
+            Vec::new()
+        };
+        for socket_index in socket_indices {
             self.drain_udp_errors(socket_index, now, None);
             let mut remaining = Self::UDP_RECEIVE_BATCH;
             #[cfg(target_os = "linux")]

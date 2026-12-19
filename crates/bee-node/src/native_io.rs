@@ -86,7 +86,7 @@ impl NativeIo {
     #[cfg(all(test, target_os = "windows"))]
     pub(super) fn replace_direct_interface(
         &mut self,
-        sockets: &[runtime::Io<UdpSocket>],
+        sockets: &super::neighbor_transports::UdpSockets,
         index: usize,
         interface: Option<permit::interface::Interface>,
         generation: u64,
@@ -165,7 +165,7 @@ impl NativeIo {
     #[cfg(test)]
     pub(super) fn replace_direct_policy(
         &mut self,
-        sockets: &[runtime::Io<UdpSocket>],
+        sockets: &super::neighbor_transports::UdpSockets,
         policy: Arc<dyn TransportPolicy>,
     ) -> Result<()> {
         if self.native.is_some() {

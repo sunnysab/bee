@@ -251,6 +251,7 @@ pub struct Node {
     pub(crate) last_maintenance: Option<u64>,
     pub(crate) output: Bucket,
     pub(crate) path_runtime: PathPolicyRuntime,
+    pub(crate) transport_status: Option<crate::status::TransportStatusResponse>,
     pub stats: Stats,
     pub(crate) telemetry: std::sync::Arc<telemetry::Registry>,
     pub(crate) telemetry_at: u64,
@@ -349,7 +350,7 @@ impl Node {
         if self.native_io.native.is_some() {
             return Err(Error::Invalid("NATIVE_SOCKET_UNAUTHORIZED"));
         }
-        if index >= self.transports.sockets.len()
+        if self.transports.sockets.get(index).is_none()
             || index >= self.transports.pmtu_socket_ready.len()
         {
             return Err(Error::Invalid("NO_SOCKET"));
@@ -383,6 +384,47 @@ impl Node {
         #[cfg(not(target_os = "windows"))]
         let ready = None;
         Ok(self.transports.replace_socket(index, socket, local, ready))
+    }
+    /// Install a Direct UDP socket at a stable slot, including a previously empty slot.
+    /// Member initialization is never repeated; policy and local address checks still run.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn install_direct_socket(
+        &mut self,
+        index: usize,
+        socket: runtime::Io<UdpSocket>,
+    ) -> Result<Option<runtime::Io<UdpSocket>>> {
+        if self.native_io.native.is_some() {
+            return Err(Error::Invalid("NATIVE_SOCKET_UNAUTHORIZED"));
+        }
+        if index >= crate::MAX_BIND_ADDRESSES {
+            return Err(Error::Invalid("NO_SOCKET"));
+        }
+        self.native_io.check_alive()?;
+        let local = socket.local_addr()?;
+        self.transport_policy()
+            .check_bind(bee_core::native::Protocol::Udp, local)?;
+        socket.set_nonblocking(true)?;
+        if self.peering.is_static_gateway() {
+            native::configure_gateway_receive_buffer(&socket);
+        }
+        Ok(self.transports.install_socket(index, socket, local, None))
+    }
+
+    /// Retire a Direct UDP slot without moving the remaining listeners or their indexes.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retire_direct_socket(
+        &mut self,
+        index: usize,
+        now: u64,
+    ) -> Option<runtime::Io<UdpSocket>> {
+        self.forget_local_socket_state(index, now);
+        let old = self.transports.remove_socket(index)?;
+        self.transports
+            .forget_udp_pmtu(|key| key.endpoint.socket == index);
+        self.transports
+            .peering_mtu
+            .retain(|key, _| key.endpoint.socket != index);
+        Some(old)
     }
 
     pub fn addresses(&self) -> Result<Vec<SocketAddr>> {
