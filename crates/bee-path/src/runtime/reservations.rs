@@ -3,6 +3,7 @@ use super::{Charge, MAX_SESSIONS, SessionKey};
 use bee_core::{NetworkId, NodeId};
 use std::cell::Cell;
 use std::collections::HashMap;
+const RETIRED_SESSION_RETENTION_MS: u64 = 60_000;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ReservationError {
@@ -28,6 +29,7 @@ struct SessionReservations {
     highest: u64,
     active: Option<Reservation>,
     pending: Option<Reservation>,
+    retain_until: u64,
 }
 
 impl SessionReservations {
@@ -41,6 +43,12 @@ impl SessionReservations {
             .filter(|p| p.expires > now)
             .map_or(Charge::default(), |p| p.charge);
         active.max(pending)
+    }
+
+    fn reclaimable(&self, now: u64) -> bool {
+        !self.active.is_some_and(|p| p.expires > now)
+            && !self.pending.is_some_and(|p| p.expires > now)
+            && now >= self.retain_until
     }
 }
 
@@ -65,8 +73,14 @@ impl Reservations {
         }
     }
 
+    fn prune(&mut self, now: u64) {
+        self.sessions.retain(|_, session| !session.reclaimable(now));
+    }
+
     /// Install or update the complete pending charge. Repeating an active version
     /// is accepted only when it is identical; it never changes the active plan.
+    /// 空闲会话在最后一个计划租期到期后再保留 60 秒，随后释放高水位槽位；控制
+    /// 报文的最长有效期和计划租期都短于该窗口，上层仍保留实例级版本检查。
     pub fn reserve(
         &mut self,
         key: SessionKey,
@@ -80,6 +94,7 @@ impl Reservations {
             return Err(ReservationError::Stale);
         }
         self.last_time.set(now);
+        self.prune(now);
         let old = self.sessions.get(&key);
         if let Some(session) = old {
             if let Some(active) = session.active.filter(|p| p.version == version) {
@@ -126,6 +141,9 @@ impl Reservations {
         }
         let session = self.sessions.entry(key).or_default();
         session.highest = session.highest.max(version);
+        session.retain_until = session
+            .retain_until
+            .max(expires.saturating_add(RETIRED_SESSION_RETENTION_MS));
         session.pending = Some(Reservation {
             version,
             charge: Charge { egress, relay },
@@ -145,6 +163,7 @@ impl Reservations {
             return Err(ReservationError::Stale);
         }
         self.last_time.set(now);
+        self.prune(now);
         let session = self
             .sessions
             .get_mut(&key)
