@@ -2,10 +2,12 @@
 
 按需拉起的 bee 管理 API 特权桥。桌面 GUI 以登录用户运行，而 bee 的 control socket
 要求同 UID：`/run/bee` 是 0700、socket 是 0600，服务端还比对 `peer_cred().uid()`，
-而 `bee.service` 以 `User=bee` 运行。桥由 systemd socket 单元按连接拉起、以 `bee`
-身份运行，把 GUI 的请求转给 bee 的成员/admin socket，然后退出。
+而 `bee.service` 以 `User=bee` 运行。桥由 systemd socket 单元按需拉起单个进程、以
+`bee` 身份运行，在同一进程内并发服务所有客户端连接，并按请求选择注册表中的网络，
+把 GUI 的请求转给对应 bee 的成员/admin socket。
 
-- 不常驻：一个连接一个进程；客户端断开或 30 秒没有新请求就正常退出。
+- 按需启动、单进程：socket 保持监听，首个连接拉起桥进程；进程内并发服务所有连接。
+- 每个连接在客户端断开或 30 秒没有新请求后关闭；最后一个连接结束后进程正常退出。
 - 不接信号托管、不写日志文件：诊断信息只走 stderr（由 journal 收集）。
 - 不生成密钥：密钥的生成与配置属于安装流程；缺失时 `apiary.health` 报
   `signer_ready: false`，写操作返回 `SIGNER_UNAVAILABLE`。
@@ -15,8 +17,8 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| `packaging/systemd/bee-apiary.socket` | 监听 `/run/apiary/apiary.sock`，0660 `bee:apiary`，`Accept=yes` |
-| `packaging/systemd/bee-apiary@.service` | 每个连接一个实例，`User=bee`，从 fd 3 接管连接 |
+| `packaging/systemd/bee-apiary.socket` | 监听 `/run/apiary/apiary.sock`，0660 `bee:apiary`，`Accept=no` |
+| `packaging/systemd/bee-apiary.service` | 单实例桥，`User=bee`，从 fd 3 接管监听套接字并并发服务所有连接 |
 | `packaging/sysusers/apiary.conf` | 创建 `apiary` 组并把 `bee` 加进去 |
 | `packaging/tmpfiles/bee-apiary.conf` | 以 `root:apiary 0750` 创建 `/run/apiary` |
 
@@ -35,9 +37,9 @@ sudo install -m0644 packaging/tmpfiles/bee-apiary.conf /usr/lib/tmpfiles.d/
 sudo systemd-sysusers
 sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-apiary.conf
 
-# 3. socket 单元与实例单元
+# 3. socket 单元与服务单元
 sudo install -m0644 packaging/systemd/bee-apiary.socket \
-  packaging/systemd/bee-apiary@.service /usr/lib/systemd/system/
+  packaging/systemd/bee-apiary.service /usr/lib/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now bee-apiary.socket
 ```
@@ -88,7 +90,7 @@ printf '%s\n' '{"v":1,"id":"1","method":"apiary.health","params":{}}' |
 
 `apiary.upstreams` 同时返回 `bridge` 身份信息（版本、PID、socket 和空闲期限）。桌面端 `apiary_info` 读取同一次枚举，将 `upstreams` 与注册表逐项 `errors` 原样返回给界面。注册表错误与已加载上游的探测错误分别报告。
 
-成员 socket 的 `node.status.network_id` 必须与所选注册项一致；不一致时请求拒绝，`apiary.upstreams` 将成员状态标为 `unreachable` 并在 `memberError` 给出原因，`apiary.health` 在 `bee.member_error` 给出原因。桥按连接和存活的成员进程缓存已核验身份，不能安全取得进程句柄时逐次核验。
+成员 socket 的 `node.status.network_id` 必须与所选注册项一致；不一致时请求拒绝，`apiary.upstreams` 将成员状态标为 `unreachable` 并在 `memberError` 给出原因，`apiary.health` 在 `bee.member_error` 给出原因。桥按成员 socket 和存活的成员进程缓存已核验身份，多个连接共享同一缓存，不能安全取得进程句柄时逐次核验。
 
 `apiary.health` 返回桥版本、两个 bee socket 的可达性与密钥状态，例如：
 

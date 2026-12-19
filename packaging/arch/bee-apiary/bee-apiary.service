@@ -1,6 +1,6 @@
 [Unit]
-Description=Bee Apiary bridge (one connection)
-# 每个已接受的连接一个实例；实例在客户端断开或空闲 30 秒后自行退出。
+Description=Bee Apiary bridge
+# socket 单元按需拉起本服务；同一进程接受并服务所有网络的多条连接。
 
 [Service]
 Type=exec

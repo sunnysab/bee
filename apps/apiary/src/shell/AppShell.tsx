@@ -16,9 +16,9 @@ import { GateChrome } from './WindowControls'
 /**
  * 未连接时的复探节奏。
  *
- * 桥由 systemd socket activation 按连接拉起：socket 存在时每次探测都会让单元短暂
- * 拉起一个以 `bee` 身份运行的进程。因此失败后按 2s→4s→8s→15s→30s 退避，既能在
- * 用户启动 `bee-apiary.socket` 后自动接上，又不会长期每两秒拉起一个进程。
+ * 桥由 systemd socket activation 按需拉起单个服务进程：socket 存在时探测连接会让
+ * 服务短暂以 `bee` 身份运行，最后一个连接结束后退出。因此失败后按 2s→4s→8s→15s→30s
+ * 退避，既能在用户启动 `bee-apiary.socket` 后自动接上，又不会长期每两秒拉起一次服务。
  * 已连接时不做后台轮询：需要时点状态点手动重新探测。
  */
 const PROBE_BACKOFF_MS = [2_000, 4_000, 8_000, 15_000, 30_000]

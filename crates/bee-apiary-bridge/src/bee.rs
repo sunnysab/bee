@@ -77,7 +77,7 @@ pub trait Bee: Send + Sync {
     fn reachable(&self) -> impl Future<Output = Reachability> + Send;
 }
 
-/// Per-connection cache bound to a live Linux process, never to a mutable current network.
+/// Cache shared by bridge connections, bound to a live Linux process and never to a mutable current network.
 #[derive(Default)]
 pub struct MemberCache {
     peers: Mutex<HashMap<PathBuf, VerifiedPeer>>,

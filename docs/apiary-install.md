@@ -6,7 +6,7 @@ Apiary 是 Bee 的图形管理端。桌面进程通过本机 `/run/apiary/apiary
 
 准备运行中的本机成员、管理桥及桌面程序。成员的 `admin_socket` 与 `admin_public_key` 必须成对配置；管理密钥由桥运行用户读取，并须满足文件属主及权限要求。管理密钥对应的身份还需要治理授权，详见[管理 API](management-api.md)。成员本身按[部署指南](deployment.md)配置。
 
-在使用 systemd 的 Linux 桌面上，随桥提供的 socket 单元监听 `/run/apiary/apiary.sock`。登录用户需要 `apiary` 组访问权限；管理员可执行：
+在使用 systemd 的 Linux 桌面上，随桥提供的 socket 单元监听 `/run/apiary/apiary.sock`，并在有客户端连接时启动单个桥进程并发服务所有已注册网络。登录用户需要 `apiary` 组访问权限；管理员可执行：
 
 ```bash
 sudo usermod -aG apiary "$USER"

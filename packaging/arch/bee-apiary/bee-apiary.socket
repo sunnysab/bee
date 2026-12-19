@@ -9,8 +9,8 @@ SocketMode=0660
 # systemd 建父目录时不做 chown，目录归 root:root；apiary 组能否穿越由
 # packaging/tmpfiles/bee-apiary.conf 事先建好目录来保证。
 DirectoryMode=0750
-Accept=yes
-MaxConnections=16
+# 单实例桥并发处理所有连接；服务进程结束后 socket 仍保持监听并按需再拉起。
+Accept=no
 RemoveOnStop=yes
 
 [Install]

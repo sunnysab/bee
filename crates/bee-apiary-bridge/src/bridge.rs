@@ -4,8 +4,8 @@
 //! 转发。转发出去的请求仍是客户端那一帧的规范化编码，因此 bee 端的错误码可以原样
 //! 传回；响应帧的 `id` 一定回到客户端自己的 `id`，包括 bee 在认证失败时回的 `null`。
 //!
-//! 客户端断开或连续 30 秒没有新请求，桥就正常退出：systemd 的 socket 单元会为下一次
-//! 连接拉起新实例。
+//! 每个连接在客户端断开或连续 30 秒没有新请求后正常关闭；桥进程在最后一个连接结束
+//! 后退出，systemd 的 socket 单元保持监听并按需再次拉起服务。
 
 use crate::{
     bee::{Bee, MemberCache, ProbeState, SocketBee},
@@ -54,7 +54,7 @@ impl Default for BridgeConfig {
     }
 }
 
-/// 一个已接受连接的桥，所有上游均来自注册表。
+/// 桥实例，所有连接共享同一份注册表与成员身份缓存。
 pub struct Bridge {
     config: BridgeConfig,
     registry: PathBuf,
