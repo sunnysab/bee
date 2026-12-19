@@ -405,12 +405,12 @@ impl UdpSockets {
         }
     }
 
-    #[cfg_attr(all(not(test), not(windows)), allow(dead_code))]
+    #[allow(dead_code)]
     pub(super) fn len(&self) -> usize {
         self.slots.iter().filter(|slot| slot.is_some()).count()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -439,7 +439,7 @@ impl UdpSockets {
             .filter_map(|(index, socket)| socket.as_ref().map(|socket| (index, socket)))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn extend<I>(&mut self, sockets: I)
     where
         I: IntoIterator<Item = runtime::Io<UdpSocket>>,
@@ -447,7 +447,7 @@ impl UdpSockets {
         self.slots.extend(sockets.into_iter().map(Some));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn pop(&mut self) -> Option<runtime::Io<UdpSocket>> {
         let index = self.slots.iter().rposition(Option::is_some)?;
         let socket = self.slots[index].take();
@@ -455,11 +455,11 @@ impl UdpSockets {
         socket
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn insert(&mut self, index: usize, socket: runtime::Io<UdpSocket>) {
         self.slots.insert(index, Some(socket));
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn push(&mut self, socket: runtime::Io<UdpSocket>) {
         self.slots.push(Some(socket));
     }

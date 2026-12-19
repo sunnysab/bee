@@ -2,10 +2,15 @@
 //!
 //! Declarations are user intent. Resolved addresses describe what is currently possible;
 //! losing an interface or its addresses must not discard the declaration.
-use crate::{MAX_BIND_ADDRESSES, bind};
+use crate::MAX_BIND_ADDRESSES;
 use bee_core::{Error, Result};
 use bee_interface::{Address, InterfaceInfo};
 use std::net::{IpAddr, SocketAddr};
+
+/// Maximum number of automatically selected devices or explicit bind declarations.
+pub(crate) const MAX_BIND_INTERFACES: usize = 4;
+/// UDP listen port used by automatic discovery and portless interface declarations.
+pub(crate) const DEFAULT_LISTEN_PORT: u16 = 51830;
 
 /// One user-declared listener. Only the explicit `bind` spelling is represented; automatic
 /// selection is kept separately by [`BindPlan`].
@@ -27,7 +32,7 @@ impl BindPlan {
     pub(crate) fn automatic(automatic: bool, declarations: Vec<BindDeclaration>) -> Self {
         Self {
             automatic,
-            automatic_port: bind::DEFAULT_LISTEN_PORT,
+            automatic_port: DEFAULT_LISTEN_PORT,
             declarations,
         }
     }
@@ -189,7 +194,7 @@ pub(crate) fn resolve(plan: &BindPlan, interfaces: &[InterfaceInfo]) -> Result<R
                 continue;
             }
             selected += 1;
-            if selected > bind::MAX_BIND_INTERFACES {
+            if selected > MAX_BIND_INTERFACES {
                 return Err(Error::Invalid("TOO_MANY_BIND_INTERFACES"));
             }
             for ip in addresses {

@@ -5,10 +5,7 @@ use bee_core::{Error, Result};
 use bee_interface::{Address, InterfaceInfo, enumerate};
 use std::net::{IpAddr, SocketAddr};
 
-/// Maximum number of automatically selected devices or explicit bind declarations.
-pub const MAX_BIND_INTERFACES: usize = 4;
-/// UDP listen port used by automatic discovery and portless interface declarations.
-pub const DEFAULT_LISTEN_PORT: u16 = 51830;
+pub(crate) use crate::bind_plan::{DEFAULT_LISTEN_PORT, MAX_BIND_INTERFACES};
 
 /// A device-level preference, not a peer-level address-family constraint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

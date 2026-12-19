@@ -663,7 +663,7 @@ impl Peering {
         self.own.is_some()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn local_address_changed(&mut self, socket: usize, now: u64) {
         if let Some(previous) = self.observed_external.get_mut(socket) {
             *previous = None;

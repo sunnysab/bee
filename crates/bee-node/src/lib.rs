@@ -55,7 +55,7 @@ pub mod autonomy;
 mod bench;
 #[cfg(target_os = "linux")]
 mod bind;
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod bind_plan;
 #[cfg(all(
     target_os = "linux",

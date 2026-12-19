@@ -387,7 +387,7 @@ impl Node {
     }
     /// Install a Direct UDP socket at a stable slot, including a previously empty slot.
     /// Member initialization is never repeated; policy and local address checks still run.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn install_direct_socket(
         &mut self,
         index: usize,
@@ -404,20 +404,44 @@ impl Node {
         self.transport_policy()
             .check_bind(bee_core::native::Protocol::Udp, local)?;
         socket.set_nonblocking(true)?;
-        if self.peering.is_static_gateway() {
-            native::configure_gateway_receive_buffer(&socket);
+        #[cfg(target_os = "linux")]
+        {
+            if self.peering.is_static_gateway() {
+                native::configure_gateway_receive_buffer(&socket);
+            }
+            Ok(self.transports.install_socket(index, socket, local, None))
         }
-        Ok(self.transports.install_socket(index, socket, local, None))
+        #[cfg(target_os = "windows")]
+        {
+            let (interface, pending) =
+                permit::interface::Interface::try_bind_direct(&socket, self.transport_policy())?;
+            self.native_io.ensure_windows_underlay(interface.as_ref())?;
+            let ready = neighbor_transports::configure_windows_udp(&socket)? && interface.is_some();
+            let generation = socket.generation();
+            let old =
+                self.transports
+                    .install_socket(index, socket, local, ready.then_some(generation));
+            self.native_io.install_direct_interface(
+                &self.transports.sockets,
+                index,
+                interface,
+                generation,
+                pending,
+            )?;
+            Ok(old)
+        }
     }
 
     /// Retire a Direct UDP slot without moving the remaining listeners or their indexes.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn retire_direct_socket(
         &mut self,
         index: usize,
         now: u64,
     ) -> Option<runtime::Io<UdpSocket>> {
         self.forget_local_socket_state(index, now);
+        #[cfg(target_os = "windows")]
+        self.native_io.retire_direct_interface(index);
         let old = self.transports.remove_socket(index)?;
         self.transports
             .forget_udp_pmtu(|key| key.endpoint.socket == index);

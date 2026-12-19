@@ -1380,6 +1380,7 @@ async fn serve_config(
                             // Same value the `ready` line reports, so `show`/`stats` can state how
                             // this node is bound instead of guessing from a local configuration.
                             "policy":node.policy_name(),
+                            "transport":node.transport_status.clone(),
                             "kernel_relay":node.kernel_status(bee_platform::dco::Mode::Relay,now),
                             "kernel_endpoint":node.kernel_status(bee_platform::dco::Mode::Endpoint,now),
                             "kernel_dataplane":node.kernel_statistics(),

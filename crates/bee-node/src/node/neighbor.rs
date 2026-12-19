@@ -835,7 +835,7 @@ impl Node {
         (rtt, sent)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn clear_local_socket_state(&mut self, index: usize, now: u64) -> Vec<(NodeId, SocketAddr)> {
         self.transports
             .rebindings
@@ -857,7 +857,7 @@ impl Node {
             self.pending.remove(&challenge.message_id);
             false
         });
-        #[cfg(feature = "connectivity-dht")]
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         connectivity::discovery::forget_transport(&mut self.discovery, None, Some(index));
         let mut targets = Vec::new();
         for (&peer, neighbor) in &mut self.transports.neighbors {
@@ -882,7 +882,7 @@ impl Node {
         targets
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn forget_local_socket_state(&mut self, index: usize, now: u64) {
         let _ = self.clear_local_socket_state(index, now);
         self.peering.local_address_changed(index, now);

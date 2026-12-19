@@ -177,7 +177,7 @@ bee network profile --authority FILE --bootstrap-public HEX --bootstrap-ticket F
 
 选项可以按任意顺序给出；多个 `--bind`、`--endpoint` 和 `--dht-bootstrap` 按各自的出现顺序保存。
 
-地址只接受有效单播形状（非通配、非组播且端口非零）。监听和 endpoint 分别限 1–4 项；监听既接受 `IFACE:PORT`，也接受字面 `IP:PORT`；接口名为 1–15 字节 ASCII 字母、数字或 `_-.`。接口条目保留到成员启动时才展开为其当时所有全局单播 IPv4 和 IPv6 地址（含私网和 ULA，不含回环、链路本地与组播），按声明顺序、接口内地址排序并去重，展开后最多 8 个地址；接口无合适地址返回 `BIND_INTERFACE_EMPTY`，展开过多返回 `TOO_MANY_BIND_ADDRESSES`。字面地址则在启动时直接使用，不跟随接口变化。endpoint 可用可解析的域名，解析结果最终限 1–4 个。DHT bootstrap 最多八项，可用 IPv4 字面地址或 `HOST:PORT`，运行条件见[连通性](member-connectivity.md#dht-查询与公告)。`--alias` 缺省 `bee`，允许 1–128 个 ASCII 字母、数字或 `_-.`。生成器从 Authority 派生 `network`，将公钥写入 `authorities`，并写入 `bootstrap.public`、`bootstrap.ticket_file`、`bind`、`bootstrap_endpoints` 和可选 `dht_bootstrap`。输入的对端票据路径在设备上也须指向正确的本地副本；两端目录布局不同则由管理员在交付前调整。
+地址只接受有效单播形状（非通配、非组播且端口非零）。监听和 endpoint 分别限 1–4 项；监听既接受 `IFACE:PORT`，也接受字面 `IP:PORT`；接口名为 1–15 字节 ASCII 字母、数字或 `_-.`。接口条目在普通用户态 Direct UDP 成员中作为持续声明保存，按当前网卡快照展开为全局单播 IPv4 和 IPv6 地址（含私网和 ULA，不含回环、链路本地与组播），按声明顺序、接口内地址排序并去重，最多 8 个地址；地址暂缺时成员进入等待，不再以 `BIND_INTERFACE_EMPTY` 退出，`bee doctor` 与 `node.status` 给出等待原因，展开过多仍返回 `TOO_MANY_BIND_ADDRESSES`。字面地址固定使用该 IP，不跟随接口变化；其他受限后端仍在启动时严格展开。endpoint 可用可解析的域名，解析结果最终限 1–4 个。DHT bootstrap 最多八项，可用 IPv4 字面地址或 `HOST:PORT`，运行条件见[连通性](member-connectivity.md#dht-查询与公告)。`--alias` 缺省 `bee`，允许 1–128 个 ASCII 字母、数字或 `_-.`。生成器从 Authority 派生 `network`，将公钥写入 `authorities`，并写入 `bootstrap.public`、`bootstrap.ticket_file`、`bind`、`bootstrap_endpoints` 和可选 `dht_bootstrap`。输入的对端票据路径在设备上也须指向正确的本地副本；两端目录布局不同则由管理员在交付前调整。
 
 profile 本身须是 root 或调用方所有、权限 0600、≤64 KiB 的普通文件；命令不会跟随符号链接。受信任 Authority 列表为 1–4 个去重的公开密钥。可选 `announce = true` 表达 DHT 公告意愿，不等于取得公告资格，见[连通性](member-connectivity.md)。profile 不含宿主配置、治理 ACL 或管理员密钥。
 
