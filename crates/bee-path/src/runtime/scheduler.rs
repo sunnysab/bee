@@ -17,14 +17,14 @@ struct PeerFeedback {
     peer: NodeId,
     rate: u64,
     last_feedback: u64,
-    sent_at_feedback: u128,
+    offered_at_feedback: u128,
 }
 
 struct Tree {
     limit: u64,
     rate: u64,
     finish: u128,
-    sent: u128,
+    offered: u128,
     peers: Vec<PeerFeedback>,
     overflowed: bool,
 }
@@ -50,7 +50,7 @@ impl Scheduler {
                     limit,
                     rate: limit,
                     finish: 0,
-                    sent: 0,
+                    offered: 0,
                     peers: Vec::new(),
                     overflowed: false,
                 })
@@ -100,7 +100,8 @@ impl Scheduler {
             .div_ceil(u128::from(tree.rate))
             .max(1);
         tree.finish = tree.finish.saturating_add(cost);
-        tree.sent = tree.sent.saturating_add(bytes as u128);
+        // 选树在源端限速之前，这里统计业务请求量，不是实际上线字节。
+        tree.offered = tree.offered.saturating_add(bytes as u128);
         // Rebase virtual time to prevent overflow without changing ordering.
         let min = self.trees.iter().map(|tree| tree.finish).min().unwrap_or(0);
         if min != 0 {
@@ -112,8 +113,7 @@ impl Scheduler {
     }
 
     /// Record a branch interval. Missing feedback is never treated as a success.
-    /// On congestion the branch decreases immediately; increase requires fresh,
-    /// delivered traffic and a nonempty queue as evidence of sustained demand.
+    /// 拥塞时立即降速；仅在发送需求超过限额且接收分支交付稳定时恢复。
     pub fn feedback(
         &mut self,
         tree: u8,
@@ -137,7 +137,7 @@ impl Scheduler {
                     peer,
                     rate: tree.limit,
                     last_feedback: now,
-                    sent_at_feedback: tree.sent,
+                    offered_at_feedback: tree.offered,
                 });
                 tree.peers.len() - 1
             }
@@ -154,13 +154,13 @@ impl Scheduler {
             tree.rate = 0;
             return;
         }
-        let sent = tree.sent.saturating_sub(branch.sent_at_feedback);
+        let offered = tree.offered.saturating_sub(branch.offered_at_feedback);
+        let allowance = u128::from(branch.rate) * u128::from(elapsed);
         if lost_packets != 0 || queue_ms >= CONGESTED_QUEUE_MS {
             branch.rate = (branch.rate / 2).max(1);
-        } else if elapsed != 0
-            && delivered_bytes != 0
-            && queue_ms != 0
-            && sent >= u128::from(delivered_bytes)
+        } else if (1..FEEDBACK_TIMEOUT_MS).contains(&elapsed)
+            && offered.saturating_mul(8_000) > allowance
+            && u128::from(delivered_bytes) * 8_000 >= allowance - allowance / 4
         {
             branch.rate = branch
                 .rate
@@ -168,7 +168,7 @@ impl Scheduler {
                 .min(tree.limit);
         }
         branch.last_feedback = now;
-        branch.sent_at_feedback = tree.sent;
+        branch.offered_at_feedback = tree.offered;
         tree.rate = if tree.overflowed
             || tree
                 .peers
@@ -197,7 +197,7 @@ impl Scheduler {
             return;
         };
         branch.last_feedback = now;
-        branch.sent_at_feedback = tree.sent;
+        branch.offered_at_feedback = tree.offered;
         tree.rate = if tree.overflowed
             || tree
                 .peers
