@@ -41,7 +41,7 @@ export type HeadState = Head & {
   local_root?: boolean
 }
 
-/** 未连接时不发请求；桥注入后自动开始。 */
+/** 未连接时不发请求；本机管理面接入后自动开始。 */
 function useAttached(): boolean {
   return useConnection((state) => state.attached)
 }

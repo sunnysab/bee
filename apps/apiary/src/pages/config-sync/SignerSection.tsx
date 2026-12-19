@@ -6,7 +6,7 @@ import { useManagementSelf } from '../../state/connection'
 /**
  * 当前签名者与本机授权，只读。
  *
- * 桥用哪把 admin 私钥认证，管理 op 就必须由同一把公钥签署，所以这里显示的是「GUI 能
+ * Apiary 用哪把 admin 私钥认证，管理 op 就必须由同一把公钥签署，所以这里显示的是「GUI 能
  * 签的身份」。`root` 表示这把密钥就是管理根；`local_root` 表示本机节点自己持有根签名
  * 密钥——两者独立，决定「你能不能提交」与「提交能否自动落盘」。
  */

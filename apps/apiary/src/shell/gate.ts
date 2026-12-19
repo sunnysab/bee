@@ -6,9 +6,6 @@
 import type { SessionUser } from '../api/bridge'
 import type { ConnectionFailure, ConnectionStatus } from '../state/connection'
 
-/** 管理桥的控制 socket；与 Rust 侧 `link::BRIDGE_SOCKET` 同一路径。 */
-export const APIARY_SOCKET = '/run/apiary/apiary.sock'
-
 /** 登录用户名允许的字符；其余一律当作未知，避免把任意文本拼进 shell 命令。 */
 const SAFE_USER = /^[A-Za-z0-9._@-]+$/
 
@@ -29,7 +26,7 @@ export function joinGroupCommand(user: string | null | undefined): string {
 export const AUTHORIZER = 'wheel 组成员'
 
 /** 门禁的失败来源，决定卡片文案与可做的动作。 */
-export type BlockedKind = 'group' | 'stale-group' | 'bridge-down' | 'other'
+export type BlockedKind = 'group' | 'stale-group' | 'other'
 
 /** 卡片要展示的事实与动作；文案集中在这里，组件只排版。 */
 export interface GateCopy {
@@ -89,7 +86,7 @@ export function gateState(
         kind: 'blocked',
         blocked: 'other',
         copy: {
-          title: '无法连接本机管理桥',
+          title: '无法连接本机管理面',
           reason: ACTIVE_STILL_DENIED_REASON,
           authorizer: null,
           recovery: null,
@@ -128,7 +125,7 @@ export function gateState(
       kind: 'blocked',
       blocked: 'group',
       copy: {
-        title: '无法连接本机管理桥',
+        title: '无法连接本机管理面',
         reason: '当前用户不在 apiary 组',
         authorizer: AUTHORIZER,
         recovery: null,
@@ -143,31 +140,12 @@ export function gateState(
     }
   }
 
-  if (code === 'BRIDGE_DOWN') {
-    return {
-      kind: 'blocked',
-      blocked: 'bridge-down',
-      copy: {
-        title: '本机管理桥未运行',
-        reason: `控制 socket ${APIARY_SOCKET} 未在监听`,
-        authorizer: null,
-        recovery: null,
-        impact: null,
-        command: 'systemctl start bee-apiary.socket',
-        commandNote: null,
-        canJoin: false,
-        canRetry: true,
-        canExit: false,
-      },
-    }
-  }
-
   return {
     kind: 'blocked',
     blocked: 'other',
     copy: {
-      title: '无法连接本机管理桥',
-      reason: failure?.message?.trim() || `控制 socket ${APIARY_SOCKET} 没有应答`,
+      title: '无法连接本机管理面',
+      reason: failure?.message?.trim() || '本机管理面没有应答；检查网络注册表与 admin 密钥权限',
       authorizer: null,
       recovery: null,
       impact: null,
@@ -255,4 +233,4 @@ export const STALE_COMMAND = 'newgrp apiary'
 
 /** 会话已含 apiary 组却仍被拒绝时的排查方向；不要归因成「不在组里」。 */
 export const ACTIVE_STILL_DENIED_REASON =
-  '当前会话已含 apiary 组，但仍被拒绝；检查 /run/apiary 的属组与 socket 权限'
+  '当前会话已含 apiary 组，但仍被拒绝；检查网络注册表与 admin 密钥权限'

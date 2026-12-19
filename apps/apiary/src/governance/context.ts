@@ -9,7 +9,7 @@
  * - **可读·不可写**：能读，但表单需要的 capability 不在自己的授权里。表单仍可填、
  *   草稿仍可保存/导出，只禁提交。
  *
- * 另外两个硬性前提：`management.self.next_author_seq` 读不到、或桥没有签名者时，
+ * 另外两个硬性前提：`management.self.next_author_seq` 读不到、或管理面没有签名者时，
  * 一律禁止起草——猜作者序号会导致 `MANAGEMENT_AUTHOR_EQUIVOCATION`，代价是作者被
  * 永久隔离。
  */
@@ -25,7 +25,7 @@ import { useConnection, useManagementSelf } from '../state/connection'
 import { chooseProof, requiredCapability } from './model'
 import type { GovernanceKind, ProofChoice } from './model'
 
-/** 桥健康快照；`signer_ready` 决定写方法是否可用。 */
+/** 管理面健康快照；`signer_ready` 决定写方法是否可用。 */
 export interface BridgeHealth {
   signer_ready?: boolean
   signer_state?: string
@@ -68,7 +68,7 @@ export interface GovernanceContext {
   rulesAccess: ReadAccess<readonly AclRule[]>
   claimsAccess: ReadAccess<readonly IpamClaim[]>
   poolsAccess: ReadAccess<readonly IpamPool[]>
-  /** 写方法是否可用：桥在、签名密钥就绪。 */
+  /** 写方法是否可用：管理面在、签名密钥就绪。 */
   canSign: boolean
   /** 不能签名时的原因；可签名时为 `null`。 */
   signerBlockedReason: string | null

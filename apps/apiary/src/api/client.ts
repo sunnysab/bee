@@ -59,7 +59,7 @@ function paged<T>(method: string, limit = 100) {
 
 /**
  * 管理 RPC 的薄封装。方法名与 docs/management-api.md 一致，返回未包装的 result。
- * 写操作不在这里内置签名：桥的实现负责带上管理员身份。
+ * 写操作不在这里内置签名：本机管理面负责带上管理员身份。
  */
 export const api = {
   nodeStatus: () => invoke<NodeStatus>('node.status'),
@@ -113,7 +113,7 @@ export const api = {
     invoke<PrepareOpResult>('management.prepare_op', params),
   /** 本机管理员身份与自身授权；不需要参数，服务端只回调用方自己的数据。 */
   managementSelf: () => invoke<ManagementSelf>('management.self'),
-  /** 用桥里的 admin 私钥签管理 op 的签名输入（准备字节由 `prepare_op` 产出）。 */
+  /** 用 apiary 组可读的 admin 私钥签管理 op 的签名输入（准备字节由 `prepare_op` 产出）。 */
   signOp: (signingInputBase64: string) =>
     invoke<SignOpResult>('apiary.sign_op', { signing_input_base64: signingInputBase64 }),
   /** 已签名 op 的本机状态；成员 socket 免认证，1 秒一次的轮询用它。 */
@@ -130,7 +130,7 @@ export const api = {
   /** 本机路由广告的运行时观察；一次快照，items 恒为 1 项。 */
   routingObservation: () =>
     invoke<Page<{ routing: RoutingObservation | null }>>('observability.routing', { limit: 1 }),
-  /** 桥自己的方法：健康快照，含 `signer_ready` 与 `signer_state`。 */
+  /** Apiary 本机方法：健康快照，含 `signer_ready` 与 `signer_state`。 */
   health: () => invoke<{ signer_ready?: boolean; signer_state?: string; signer_path?: string }>(
     'apiary.health',
   ),

@@ -25,7 +25,7 @@ import { useGovernanceSubmit } from './useSubmit'
 import { useConnection } from '../state/connection'
 import type { AclRule, IpamClaim, IpamPool, MemberRecord } from '../api/types'
 
-/** 从桥/节点的错误对象里读 RPC 错误码。 */
+/** 从管理面/节点的错误对象里读 RPC 错误码。 */
 function codeOf(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null || !('code' in error)) return undefined
   const code = (error as { code?: unknown }).code

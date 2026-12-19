@@ -1,17 +1,17 @@
 /**
- * Apiary 与本机 bee-node 之间的桥。
+ * Apiary 桌面外壳与本机 Bee 管理面之间的接口。
  *
  * 嵌入入口（未来由 bee-node 注入）在页面加载前后设置：
  *   window.__apiary = {
  *     invoke(method, params) { ... },   // 返回管理 RPC 的 result 对象
- *     info()   { ... },                 // 可选：版本与控制 socket
+ *     info()   { ... },                 // 可选：版本与网络注册表
  *     subscribe(listener) { ... },      // 可选：连接状态变化事件
  *   }
  *
- * 在 Tauri 外壳里没有注入也会用默认桥：命令转发到 Rust 的 `apiary_rpc` /
- * `apiary_info`，连接事件来自 `tauri://apiary/connection`。Rust 侧经
- * `/run/apiary/apiary.sock` 连特权桥；桥未运行时两个命令回 `MANAGEMENT_UNAVAILABLE`
- * 并带上可读原因，界面据此显示「未连接节点」与「重新检测」。
+ * 在 Tauri 外壳里没有注入也会用默认实现：命令转发到 Rust 的 `apiary_rpc` /
+ * `apiary_info`，连接事件来自 `tauri://apiary/connection`。Rust 侧直接读取
+ * `/etc/bee/networks.d` 并连接已注册的成员/admin socket；管理面不可用时两个命令回
+ * `MANAGEMENT_UNAVAILABLE` 并带上可读原因，界面据此显示「未连接节点」与「重新检测」。
  *
  * 纯浏览器环境下不注入就抛 NotConnectedError。这里不内置任何演示数据。
  */
@@ -40,7 +40,7 @@ export interface UpstreamError {
 
 export interface BridgeInfo {
   version: string
-  socket: string
+  registry: string
   upstreams?: Upstream[]
   errors?: UpstreamError[]
 }
@@ -134,7 +134,7 @@ function toBridgeEvent(payload: unknown): BridgeEvent {
   return { type: 'unknown', payload }
 }
 
-/** Tauri 外壳通过 Rust 命令访问本机桥。 */
+/** Tauri 外壳通过 Rust 命令访问本机管理面。 */
 function createTauriBridge(): ApiaryBridge {
   return {
     invoke<T = unknown>(
@@ -201,7 +201,7 @@ export function requireBridge(): ApiaryBridge {
   return bridge
 }
 
-/** 把桥抛出的错误归一成 RpcError；不认识的错误原样返回。 */
+/** 把本机接口抛出的错误归一成 RpcError；不认识的错误原样返回。 */
 function normalizeError(error: unknown): Error {
   if (typeof error !== 'object' || error === null) {
     return new Error(typeof error === 'string' ? error : '管理接口调用失败')
@@ -219,7 +219,7 @@ function normalizeError(error: unknown): Error {
   return new RpcError(code, message, retryable, details)
 }
 
-/** 调用管理 RPC；桥缺失时同步抛出 NotConnectedError。 */
+/** 调用管理 RPC；外壳缺失时同步抛出 NotConnectedError。 */
 export async function invoke<T>(
   method: string,
   params: object = {},

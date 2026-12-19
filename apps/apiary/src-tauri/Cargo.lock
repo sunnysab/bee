@@ -101,19 +101,24 @@ name = "apiary"
 version = "0.4.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "bee-apiary-core",
  "bee-core",
- "bee-node",
+ "bee-local-config",
  "bee-provision",
+ "ed25519-dalek",
+ "futures-util",
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
  "tauri-plugin-window-state",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -407,40 +412,6 @@ dependencies = [
  "toml_edit",
  "windows",
  "zeroize",
-]
-
-[[package]]
-name = "bee-node"
-version = "0.4.0"
-dependencies = [
- "base64 0.23.1",
- "bee-core",
- "bee-interface",
- "bee-local-config",
- "bee-path",
- "bee-platform",
- "bee-provision",
- "bee-wire",
- "hmac",
- "jni",
- "libc",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "sha2",
- "thiserror 2.0.21",
- "tokio",
- "toml_edit",
- "tun-rs",
- "windows",
-]
-
-[[package]]
-name = "bee-path"
-version = "0.4.0"
-dependencies = [
- "bee-core",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3762,17 +3733,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_path_to_error"
-version = "0.1.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
-dependencies = [
- "itoa",
- "serde",
- "serde_core",
-]
-
-[[package]]
 name = "serde_repr"
 version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4629,7 +4589,6 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
- "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

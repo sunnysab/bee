@@ -2,9 +2,9 @@
 //!
 //! 前端使用四个命令：`apiary_rpc` / `apiary_info` 转发管理 RPC，`apiary_join_group`
 //! 与 `apiary_session_user` 处理「登录用户不在 apiary 组」这一本机权限问题。
-//! 真实的管理 RPC 由 [`NodeLink`] 的实现负责：桌面走 [`crate::link::BridgeLink`]
-//! （特权桥），桥不可达时降级为 [`UnlinkedNode`]，它回 `MANAGEMENT_UNAVAILABLE`
-//! 且不返回任何占位数据。
+//! 真实的管理 RPC 由 [`NodeLink`] 的实现负责：桌面走 [`crate::link::DirectLink`]
+//! （直接读取注册表并连接 bee socket），本机管理面不可用时降级为 [`UnlinkedNode`]，
+//! 它回 `MANAGEMENT_UNAVAILABLE` 且不返回任何占位数据。
 //!
 //! 桌面进程不嵌入 bee 成员：完整成员需要 TUN 与特权，而 `bee.service` 由
 //! systemd 以 `bee` 用户托管，GUI 只当客户端。
@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::State;
 
-use crate::link::{BRIDGE_SOCKET, BridgeLink};
+use crate::link::{DirectLink, REGISTRY_DIRECTORY};
 
 /// 管理 API 的失败回帧。
 ///
@@ -53,19 +53,6 @@ impl ApiaryError {
         Self::new(ErrorCode::ManagementUnavailable, message)
     }
 
-    /// 桥没有运行（socket 不存在或不在监听）。
-    ///
-    /// 与 `MANAGEMENT_UNAVAILABLE` 相同的可重试判定，但码不同：界面要能区分「启动桥」
-    /// 与「加入 apiary 组」这两种处置。码只在本机使用，不进 `bee-apiary-core` 的线上表。
-    pub fn bridge_down(message: impl Into<String>) -> Self {
-        Self {
-            code: ErrorCode::from_wire("BRIDGE_DOWN"),
-            message: message.into(),
-            retryable: true,
-            details: None,
-        }
-    }
-
     /// 保留桥回的线上错误体。
     pub fn from_error_body(body: &bee_apiary_core::rpc::ErrorBody) -> Self {
         Self {
@@ -85,16 +72,16 @@ impl std::fmt::Display for ApiaryError {
 
 impl std::error::Error for ApiaryError {}
 
-/// 桥自报的身份，对应前端的 `BridgeInfo`。
+/// 本机 Apiary 探测结果，对应前端的 `BridgeInfo`。
 ///
-/// `socket` 是实际连上的控制 socket。
+/// `registry` 是实际读取的网络注册表目录。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Info {
     /// 管理端的版本号。
     pub version: String,
-    /// 实际连上的控制 socket。
-    pub socket: String,
+    /// 实际读取的网络注册表目录。
+    pub registry: String,
     /// 与 `apiary.upstreams` 一致的已注册网络列表。
     pub upstreams: Vec<Value>,
     /// 注册表中无法加载的逐项错误，与上游探测错误分开。
@@ -106,7 +93,7 @@ pub struct Info {
 /// 命令层只依赖这个 trait，所以换成嵌入式 `bee-node` 时不需要改前端或命令签名。
 #[async_trait]
 pub trait NodeLink: Send + Sync + 'static {
-    /// 桥的身份。
+    /// 本机 Apiary 探测结果。
     async fn info(&self) -> Result<Info, ApiaryError>;
 
     /// 执行一次管理 RPC，返回未经包装的 `result`。
@@ -168,29 +155,29 @@ impl NodeLink for UnlinkedNode {
     }
 }
 
-/// 命令层共享状态：当前节点链路与可重连的桥候选。
+/// 命令层共享状态：当前节点链路与可重连的直连候选。
 ///
-/// 启动探测是异步的，探测失败后链路是 [`UnlinkedNode`]。桥是按需拉起的，用户可能
-/// 先看到「未连接节点」，启动 `bee-apiary.socket` 之后再点「重新检测」——所以
-/// [`apiary_info`] 在链路不可用时用一次短期限探测尝试接上，成功就换链路，
-/// 失败则把新的可读原因留在降级实现里。其它命令不会触发探测。
+/// 启动探测是异步的，探测失败后链路是 [`UnlinkedNode`]。用户可能在启动成员实例或
+/// 修复注册表后再点「重新检测」，所以 [`apiary_info`] 在链路不可用时用一次短期限
+/// 探测尝试接上，成功就换链路，失败则把新的可读原因留在降级实现里。其它命令不会
+/// 触发探测。
 pub struct AppState {
     link: RwLock<Arc<dyn NodeLink>>,
-    bridge: BridgeLink,
+    direct: DirectLink,
 }
 
 impl AppState {
-    /// 用给定的桥构造状态；起始链路为未连接，等启动探测接上。
-    pub fn new(bridge: BridgeLink) -> Self {
+    /// 用给定的直连链路构造状态；起始链路为未连接，等启动探测接上。
+    pub fn new(direct: DirectLink) -> Self {
         Self {
             link: RwLock::new(Arc::new(UnlinkedNode::default())),
-            bridge,
+            direct,
         }
     }
 
-    /// 默认路径：指向 systemd 控制 socket 的桥。
-    pub fn default_bridge() -> Self {
-        Self::new(BridgeLink::new(BRIDGE_SOCKET))
+    /// 默认路径：读取 `/etc/bee/networks.d` 并直接连接注册的成员/admin socket。
+    pub fn default_direct() -> Self {
+        Self::new(DirectLink::new(REGISTRY_DIRECTORY))
     }
 
     /// 降级为未连接，并带上可读原因。
@@ -216,11 +203,11 @@ impl AppState {
         )
     }
 
-    /// 探测并接上桥；失败时保留降级链路与原因。
+    /// 探测本机管理面；失败时保留降级链路与原因。
     pub async fn reconnect(&self) -> Result<Info, ApiaryError> {
-        match self.bridge.probe().await {
+        match self.direct.probe().await {
             Ok(info) => {
-                self.set_link(Arc::new(self.bridge.clone()));
+                self.set_link(Arc::new(self.direct.clone()));
                 Ok(info)
             }
             Err(error) => {
@@ -251,10 +238,10 @@ pub async fn apiary_rpc(
     state.link().call(&method, params, key, upstream_id.as_deref()).await
 }
 
-/// 读取桥的身份；链路不可用时先尝试重连一次。
+/// 读取本机 Apiary 探测结果；链路不可用时先尝试重连一次。
 ///
-/// 前端用这个命令做探测与手动「重新检测」：桥启动后不必重启应用，下一次探测
-/// 就会接上。探测失败时错误体里的 message 就是界面要展示的可读原因。
+/// 前端用这个命令做探测与手动「重新检测」：修复注册表或启动成员后不必重启应用，
+/// 下一次探测就会接上。探测失败时错误体里的 message 就是界面要展示的可读原因。
 #[tauri::command]
 pub async fn apiary_info(state: State<'_, AppState>) -> Result<Info, ApiaryError> {
     match state.link().info().await {

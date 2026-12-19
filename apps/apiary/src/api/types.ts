@@ -566,7 +566,7 @@ export interface PrepareOpResult {
   expires_at: Decimal
 }
 
-/** `apiary.sign_op`：用桥里的 admin 私钥签管理 op 的签名输入。 */
+/** `apiary.sign_op`：用 apiary 组可读的 admin 私钥签管理 op 的签名输入。 */
 export interface SignOpResult {
   signature: string
   public: Hex32

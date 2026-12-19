@@ -22,7 +22,7 @@ type Phase =
   | { kind: 'done'; outcome: JoinGroupOutcome }
   | { kind: 'failed'; message: string; promoteCopy: boolean }
 
-/** 从桥抛出的错误里取码与消息；桥错误体与 RpcError 都带这两个字段。 */
+/** 从本机接口错误里取码与消息；错误体与 RpcError 都带这两个字段。 */
 function fieldsOf(error: unknown): { code: string; message: string } {
   if (typeof error !== 'object' || error === null) {
     return { code: '', message: '加入 apiary 组失败' }
@@ -36,7 +36,7 @@ function fieldsOf(error: unknown): { code: string; message: string } {
 }
 
 /**
- * 「连不上本机管理桥」的整屏门禁。
+ * 「连不上本机管理面」的整屏门禁。
  *
  * 此时所有导航项点了都是同一个错误，所以不给侧栏与顶栏，也不渲染任何页面；
  * 卡片只有事实行与按钮，没有解释性段落。

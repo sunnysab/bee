@@ -18,7 +18,7 @@ export interface QueryLike {
   data?: unknown
 }
 
-/** 从桥或节点的错误对象里读 RPC 错误码；不是字符串就当没有。 */
+/** 从管理面或节点的错误对象里读 RPC 错误码；不是字符串就当没有。 */
 export function rpcCode(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null) return undefined
   const code = Reflect.get(error, 'code')
@@ -36,9 +36,9 @@ export function failureOf(query: QueryLike): QueryFailure {
 /**
  * 少数错误码在界面上必须说人话。
  *
- * 桥给出的 `message` 是英文诊断（含原始帧的字节长度与前缀），直接显示会把
+ * 管理面给出的 `message` 是英文诊断（含原始帧的字节长度与前缀），直接显示会把
  * 「上游版本不匹配」读成一次可以重试的故障。这里只补第一句可执行的中文，
- * 原始诊断原样附在后面：不删证据，也不改写桥已经说明的原因。
+ * 原始诊断原样附在后面：不删证据，也不改写管理面已经说明的原因。
  */
 const CODE_HINTS: Record<string, string> = {
   UPSTREAM_PROTOCOL_MISMATCH:

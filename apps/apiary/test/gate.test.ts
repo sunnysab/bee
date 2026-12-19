@@ -43,7 +43,7 @@ test('权限拒绝：拦在门外，给出事实行与可做的动作', () => {
   assert.equal(gate.kind, 'blocked')
   if (gate.kind !== 'blocked') return
   assert.equal(gate.blocked, 'group')
-  assert.equal(gate.copy.title, '无法连接本机管理桥')
+  assert.equal(gate.copy.title, '无法连接本机管理面')
   assert.equal(gate.copy.reason, '当前用户不在 apiary 组')
   assert.equal(gate.copy.authorizer, 'wheel 组成员')
   assert.equal(gate.copy.command, 'sudo usermod -aG apiary alice')
@@ -83,10 +83,10 @@ test('会话已含 apiary 组却仍被拒绝：不归因成「不在组里」', 
   assert.equal(gate.kind, 'blocked')
   if (gate.kind !== 'blocked') return
   assert.equal(gate.blocked, 'other')
-  assert.equal(gate.copy.title, '无法连接本机管理桥')
+  assert.equal(gate.copy.title, '无法连接本机管理面')
   assert.equal(
     gate.copy.reason,
-    '当前会话已含 apiary 组，但仍被拒绝；检查 /run/apiary 的属组与 socket 权限',
+    '当前会话已含 apiary 组，但仍被拒绝；检查网络注册表与 admin 密钥权限',
   )
   assert.equal(gate.copy.canJoin, false)
   assert.equal(gate.copy.canRetry, true)
@@ -116,32 +116,33 @@ test('读不到登录用户时仍走「不在组里」的保守分支', () => {
 test('只有权限拒绝分支需要等登录用户落定', () => {
   // 三种 PermissionDenied 组合都依赖组成员关系，落定前不能渲染任何一张卡片。
   assert.equal(needsSessionUser({ code: 'PERMISSION_DENIED', message: '无权限' }), true)
-  assert.equal(needsSessionUser({ code: 'BRIDGE_DOWN', message: 'socket 不存在' }), false)
-  assert.equal(needsSessionUser({ code: 'INTERNAL', message: '桥崩了' }), false)
+  assert.equal(needsSessionUser({ code: 'MANAGEMENT_UNAVAILABLE', message: '管理面不可用' }), false)
+  assert.equal(needsSessionUser({ code: 'INTERNAL', message: '管理面崩了' }), false)
   assert.equal(needsSessionUser(null), false)
 })
 
-test('桥未运行：不提供加入组，只给启动命令', () => {
+test('管理面不可用：保留可读原因，不提供加入组或启动命令', () => {
   const gate = gateState(
     'unavailable',
-    { code: 'BRIDGE_DOWN', message: 'socket 不存在' },
+    { code: 'MANAGEMENT_UNAVAILABLE', message: '成员实例未启动' },
     notMember,
   )
   assert.equal(gate.kind, 'blocked')
   if (gate.kind !== 'blocked') return
-  assert.equal(gate.blocked, 'bridge-down')
-  assert.equal(gate.copy.title, '本机管理桥未运行')
-  assert.equal(gate.copy.command, 'systemctl start bee-apiary.socket')
+  assert.equal(gate.blocked, 'other')
+  assert.equal(gate.copy.title, '无法连接本机管理面')
+  assert.equal(gate.copy.reason, '成员实例未启动')
+  assert.equal(gate.copy.command, null)
   assert.equal(gate.copy.commandNote, null)
   assert.equal(gate.copy.canJoin, false)
 })
 
-test('其他失败：保留桥给的可读原因，不编造命令', () => {
-  const gate = gateState('unavailable', { code: 'INTERNAL', message: '桥崩了' }, null)
+test('其他失败：保留管理面给的可读原因，不编造命令', () => {
+  const gate = gateState('unavailable', { code: 'INTERNAL', message: '管理面崩了' }, null)
   assert.equal(gate.kind, 'blocked')
   if (gate.kind !== 'blocked') return
   assert.equal(gate.blocked, 'other')
-  assert.equal(gate.copy.reason, '桥崩了')
+  assert.equal(gate.copy.reason, '管理面崩了')
   assert.equal(gate.copy.command, null)
   assert.equal(gate.copy.commandNote, null)
   assert.equal(gate.copy.canJoin, false)

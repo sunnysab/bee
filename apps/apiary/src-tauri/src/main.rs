@@ -41,7 +41,7 @@ fn main() {
             network::apiary_member_join
         ])
         .setup(|app| {
-            app.manage(AppState::default_bridge());
+            app.manage(AppState::default_direct());
             probe_bridge(app.handle().clone());
             Ok(())
         })
@@ -49,11 +49,11 @@ fn main() {
         .expect("Apiary 启动失败");
 }
 
-/// 启动时探测特权桥，并在后台替换命令层的链路。
+/// 启动时探测本机管理面，并在后台替换命令层的链路。
 ///
 /// 探测不阻塞窗口创建：先在异步运行时里跑一次短期限探测，成功就把
-/// [`AppState`] 换成 [`link::BridgeLink`]，失败就保留带原因的
-/// [`commands::UnlinkedNode`]。这样桥缺失时应用照常启动，前端显示「未连接节点」。
+/// [`AppState`] 换成 [`link::DirectLink`]，失败就保留带原因的
+/// [`commands::UnlinkedNode`]。这样成员未启动时应用照常启动，前端显示「未连接节点」。
 fn probe_bridge(app: AppHandle<Wry>) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();

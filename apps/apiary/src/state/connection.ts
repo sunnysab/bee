@@ -13,9 +13,9 @@ import { useDraftQueue } from '../governance/draft'
 /**
  * 连接状态。
  *
- * - `probing`：正在向桥询问身份；首次加载与手动重试时都会先进入它。
- * - `connected`：桥应答了 `info()`（或桥没有 `info` 但确实被注入）。
- * - `unavailable`：桥不存在或探测失败；`failure` 同时保留错误码与给人看的原因。
+ * - `probing`：正在探测本机管理面；首次加载与手动重试时都会先进入它。
+ * - `connected`：本机管理面应答了 `info()`（或注入实现没有 `info`）。
+ * - `unavailable`：管理面不存在或探测失败；`failure` 同时保留错误码与给人看的原因。
  */
 export type ConnectionStatus = 'probing' | 'connected' | 'unavailable'
 
@@ -34,7 +34,7 @@ const PROBING_MIN_MS = 300
  * 是给人看的那句；两者都来自 Rust 侧的错误体，不在前端重编。
  */
 export interface ConnectionFailure {
-  /** 线上错误码，如 `PERMISSION_DENIED`；纯浏览器无桥时为 `NO_BRIDGE`。 */
+  /** 线上错误码，如 `PERMISSION_DENIED`；纯浏览器无外壳时为 `NO_APIARY`。 */
   code: string
   /** 面向人的说明，不含参数与凭证。 */
   message: string
@@ -46,7 +46,7 @@ interface ConnectionState {
   attached: boolean
   /** 探测失败的结构化原因；已连接时为 `null`。 */
   failure: ConnectionFailure | null
-  /** 桥明确报告没有已注册网络时为 true；旧桥未提供列表时为 false。 */
+  /** 管理面明确报告没有已注册网络时为 true；未提供列表时为 false。 */
   noNetworks: boolean
   noEnabledNetworks: boolean
   upstreams: Upstream[]
@@ -55,12 +55,12 @@ interface ConnectionState {
   switchBlocked: boolean
   setSwitchBlocked: (blocked: boolean) => void
   setActiveUpstream: (id: string) => boolean
-  /** 当前实际连上的控制 socket；未连接时为空串。由页脚展示。 */
-  socket: string
-  /** 桥成功应答后调用；失败路径绝不能走这里。 */
+  /** 当前读取的网络注册表目录；未连接时为空串。 */
+  registry: string
+  /** 管理面成功应答后调用；失败路径绝不能走这里。 */
   attach: (info: BridgeInfo) => void
   /**
-   * 探测桥并同步状态。
+   * 探测本机管理面并同步状态。
    *
    * `silent` 用于后台复探：不改状态文案（不闪「正在连接…」），成功后仍刷新网络列表；
    * 失败如实回到 `unavailable` 并记下原因。
@@ -92,7 +92,7 @@ function text(value: unknown, key: string): string {
 /**
  * 把探测失败翻译成人话。
  *
- * `code` 只用来选择展示形态；桥给出的 `message` 优先——Rust 侧已经写清 socket 路径
+ * `code` 只用来选择展示形态；管理面给出的 `message` 优先——Rust 侧已经写清路径
  * 与下一步操作，这里不再另编原因。没有可读消息时才退回分码文案。
  */
 export function describeFailure(error: unknown): ConnectionFailure {
@@ -101,32 +101,25 @@ export function describeFailure(error: unknown): ConnectionFailure {
   const readable = message.length > 0 && message !== code
 
   switch (code) {
-    case 'NO_BRIDGE':
+    case 'NO_APIARY':
       return {
         code,
         message:
-          '当前页面没有注入节点桥：Apiary 需要运行在 Tauri 外壳内，浏览器预览只显示本机骨架',
+          '当前页面没有桌面外壳：Apiary 需要运行在 Tauri 窗口内，浏览器预览只显示本机骨架',
       }
     case 'PERMISSION_DENIED':
       return {
         code,
         message: readable
           ? message
-          : '当前用户不在 apiary 组，无法连接特权桥；请把登录用户加入 apiary 组后重新登录',
-      }
-    case 'BRIDGE_DOWN':
-      return {
-        code,
-        message: readable
-          ? message
-          : `${DISCONNECTED_LABEL}：特权桥未运行，请执行 systemctl start bee-apiary.socket`,
+          : '当前用户没有读取 admin 密钥的权限（需要 apiary 组）；请把登录用户加入 apiary 组后重新登录',
       }
     case 'MANAGEMENT_UNAVAILABLE':
       return {
         code,
         message: readable
           ? message
-          : `${DISCONNECTED_LABEL}：特权桥未运行，请执行 systemctl start bee-apiary.socket`,
+          : `${DISCONNECTED_LABEL}：本机 Bee 管理面不可用；请检查成员实例与 /etc/bee/networks.d`,
       }
     default:
       return { code, message: readable ? message : DISCONNECTED_LABEL }
@@ -136,7 +129,7 @@ export function describeFailure(error: unknown): ConnectionFailure {
 /**
  * 连接状态机。
  *
- * 桥由 Tauri 外壳提供（或外部注入），连接状态由探测结果决定：
+ * 连接由 Tauri 外壳提供（或外部注入），状态由探测结果决定：
  * 探测失败就停在 `unavailable` 并带上原因，绝不补一个假的已连接。
  */
 export const useConnection = create<ConnectionState>((set, get) => {
@@ -163,7 +156,7 @@ export const useConnection = create<ConnectionState>((set, get) => {
       set({ activeUpstreamId: id })
       return true
     },
-    socket: '',
+    registry: '',
     attach: (info) => {
       const upstreams = info.upstreams ?? []
       const enabled = enabledUpstreams(upstreams)
@@ -180,7 +173,7 @@ export const useConnection = create<ConnectionState>((set, get) => {
         upstreams,
         errors: info.errors ?? [],
         activeUpstreamId: active,
-        socket: info.socket,
+        registry: info.registry,
       })
     },
     probe: async (silent = false) => {
@@ -194,11 +187,11 @@ export const useConnection = create<ConnectionState>((set, get) => {
       const bridge = getBridge()
       let outcome: ProbeOutcome
       if (!bridge) {
-        // 纯浏览器页面里没有桥；重试也无济于事，但仍然如实停在未连接。
-        outcome = { kind: 'failed', error: { code: 'NO_BRIDGE' } }
+        // 纯浏览器页面没有桌面外壳；重试也无济于事，但仍然如实停在未连接。
+        outcome = { kind: 'failed', error: { code: 'NO_APIARY' } }
       } else if (!bridge.info) {
-        // 注入的桥没有身份接口：能把它注入进来就说明它是节点本体，按已连接处理。
-        outcome = { kind: 'connected', info: { version: '', socket: '' } }
+        // 注入实现没有身份接口：能注入进来就说明它是节点本体，按已连接处理。
+        outcome = { kind: 'connected', info: { version: '', registry: '' } }
       } else {
         try {
           outcome = { kind: 'connected', info: await bridge.info() }
@@ -224,7 +217,7 @@ export const useConnection = create<ConnectionState>((set, get) => {
         attached: false,
         noNetworks: false,
         noEnabledNetworks: false,
-        socket: '',
+        registry: '',
         failure: describeFailure(outcome.error),
       })
     },
@@ -245,8 +238,8 @@ export function useNodeStatus() {
 }
 
 /**
- * 当前签名者与自己的授权（`management.self`）。授权失败或桥未接入时按「不可读」处理，
- * 界面据此显示未连接而不是伪造身份。
+ * 当前签名者与自己的授权（`management.self`）。授权失败或管理面未接入时按「不可读」
+ * 处理，界面据此显示未连接而不是伪造身份。
  */
 export function useManagementSelf() {
   const attached = useConnection((state) => state.attached)

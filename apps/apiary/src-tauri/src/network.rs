@@ -165,8 +165,8 @@ pub fn apiary_network_member_add(
 pub fn apiary_package_member(network: PathBuf, package: PathBuf) -> Result<String, String> {
     tree(&network)?;
     tree(&package)?;
-    let authority =
-        bee_node::identity::load(&network.join("authority.identity")).map_err(|e| e.to_string())?;
+    let authority = bee_local_config::identity::load(&network.join("authority.identity"))
+        .map_err(|e| e.to_string())?;
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -248,7 +248,7 @@ mod tests {
         let device = root.join("device");
         fs::create_dir(&device).unwrap();
         fs::set_permissions(&device, fs::Permissions::from_mode(0o700)).unwrap();
-        let identity = bee_node::identity::create(&device.join("identity")).unwrap();
+        let identity = bee_local_config::identity::create(&device.join("identity")).unwrap();
         let public = hex(&identity.public());
         let created =
             apiary_network_create("example".into(), "10.94.0.0/24".into(), net.clone()).unwrap();
