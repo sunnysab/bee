@@ -1,5 +1,6 @@
 //! 成员停机时直接读取治理存储。只有明确确认并通过备份检查后才能轮换。
-use super::{Args, BAD, Result};
+use super::{Args, Result, bad};
+use crate::cli::error::CliError;
 use bee_node::management::epoch::{self, Inspection, ResetPlan};
 use serde_json::json;
 use std::{io::Write, path::PathBuf, process::ExitCode};
@@ -8,8 +9,8 @@ pub(super) fn dispatch(command: &str, args: Args<'_>) -> ExitCode {
     match run(command, args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("EPOCH_FAILED: {}", error.0);
-            ExitCode::from(error.1)
+            eprintln!("EPOCH_FAILED: {error}");
+            error.exit().process()
         }
     }
 }
@@ -27,7 +28,7 @@ struct Options {
 
 fn run(command: &str, mut args: Args<'_>) -> Result<()> {
     let options = Options {
-        state_file: PathBuf::from(args.words.first().ok_or(BAD)?),
+        state_file: PathBuf::from(args.words.first().ok_or_else(bad)?),
         backup_dir: args.take("--backup-dir").map(PathBuf::from),
         epoch: args.take("--epoch").map(super::number).transpose()?,
         realm: args
@@ -46,7 +47,7 @@ fn run(command: &str, mut args: Args<'_>) -> Result<()> {
         "epoch-plan" => print_plan(&options),
         "epoch-backup" => backup(&options),
         "epoch-apply" => apply(&options),
-        _ => Err(BAD.into()),
+        _ => Err(bad()),
     }
 }
 
@@ -123,7 +124,7 @@ fn print_plan(options: &Options) -> Result<()> {
 }
 
 fn backup(options: &Options) -> Result<()> {
-    let backup_dir = options.backup_dir.as_deref().ok_or(BAD)?;
+    let backup_dir = options.backup_dir.as_deref().ok_or_else(bad)?;
     let inspection = epoch::inspect_for_backup(&options.state_file, backup_dir)?;
     let mut copied = Vec::new();
     for file in inspection.epoch_bound() {
@@ -174,8 +175,8 @@ fn apply(options: &Options) -> Result<()> {
 }
 
 fn build_plan(options: &Options) -> Result<ResetPlan> {
-    let backup = options.backup_dir.as_deref().ok_or(BAD)?;
-    let epoch = options.epoch.ok_or(BAD)?;
+    let backup = options.backup_dir.as_deref().ok_or_else(bad)?;
+    let epoch = options.epoch.ok_or_else(bad)?;
     Ok(epoch::plan(&options.state_file, backup, epoch)?)
 }
 
@@ -242,7 +243,11 @@ fn text(inspection: &Inspection) -> String {
 fn emit(options: &Options, value: &serde_json::Value, human: &str) -> Result<()> {
     let mut out = std::io::stdout().lock();
     if options.json {
-        writeln!(out, "{}", serde_json::to_string(value).map_err(|_| BAD)?)?;
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string(value).map_err(CliError::from)?
+        )?;
     } else {
         write!(out, "{human}")?;
     }

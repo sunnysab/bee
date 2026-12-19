@@ -1,4 +1,5 @@
 //! 同一活会话内交换两行公开签名材料。输入、输出和诊断共享截止时间。
+use crate::cli::diagnostic::Exit;
 use bee::member::rejoin::{self, MAX_BUNDLE, SESSION_LIMIT};
 use bee_core::RpcFailure;
 use bee_core::{Error, Result};
@@ -92,7 +93,12 @@ impl Command {
                 if !uncertain {
                     crate::cli::diagnostic::print_hint(error.code());
                 }
-                ExitCode::from(if uncertain { 4 } else { 1 })
+                if uncertain {
+                    Exit::Unknown
+                } else {
+                    Exit::Failure
+                }
+                .process()
             }
         }
     }

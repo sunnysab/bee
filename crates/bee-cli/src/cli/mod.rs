@@ -7,6 +7,8 @@ pub(crate) mod diagnostic;
 mod doctor;
 #[cfg(any(target_os = "linux", windows))]
 mod endpoint;
+#[cfg(any(target_os = "linux", windows))]
+mod error;
 #[cfg(target_os = "linux")]
 mod guest;
 #[cfg(any(target_os = "linux", windows))]
@@ -29,7 +31,7 @@ mod version;
 
 #[cfg(any(target_os = "linux", windows, feature = "test-harness"))]
 fn bad_arguments() -> ExitCode {
-    ExitCode::from(2)
+    diagnostic::Exit::Usage.process()
 }
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) use endpoint::Endpoint;

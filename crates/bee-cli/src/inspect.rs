@@ -10,6 +10,7 @@
 mod display;
 mod document;
 
+use crate::cli::diagnostic::Exit;
 use bee::PlatformStatus;
 use bee_core::{Error, Result};
 use serde::Deserialize;
@@ -84,12 +85,12 @@ impl From<Error> for Failure {
 }
 
 impl Failure {
-    pub(crate) fn exit_code(&self) -> u8 {
+    pub(crate) fn exit(&self) -> Exit {
         match self {
-            Self::Rejected(_) => 3,
-            Self::Control(Error::OutcomeUnknown { .. }) => 4,
-            Self::Incomplete => 5,
-            _ => 1,
+            Self::Rejected(_) => Exit::Rejected,
+            Self::Control(Error::OutcomeUnknown { .. }) => Exit::Unknown,
+            Self::Incomplete => Exit::Incomplete,
+            _ => Exit::Failure,
         }
     }
 

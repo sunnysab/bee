@@ -2,7 +2,7 @@
 //!
 //! 只通过本地控制入口提交 `bench_start`/`bench_status`：不在 CLI 侧建路径、发探针、
 //! 做名字解析或推算指标。owner 的 `command_error` 转成本命令自己的稳定错误码，退出码由
-//! `Failure::exit_code` 给出；一次提交后不重放。
+//! `Failure::exit` 给出；一次提交后不重放。
 //!
 //! 没取得 p50、p95 或接收吞吐的通道按不完整交付：输出不写 0 或推算值，命令以非零退出码
 //! 结束。两项速率必须分开读：`offered_mbps` 是固定前向测试投送到发送路径的负载速率，
@@ -11,6 +11,7 @@
 //! `lost_chunks` 是两者之差，同时包含真丢包与收端窗口关闭后才到、因此未计入的块。
 //! `completed` 给出这一轮停下来的原因。`reply` 是本端在回程上观察到的入站末跳，
 //! 不是对端的首跳。
+use crate::cli::diagnostic::Exit;
 use bee_core::Error;
 use serde_json::{Value, json};
 use std::{
@@ -77,13 +78,12 @@ impl Failure {
         }
     }
 
-    pub fn exit_code(&self) -> u8 {
+    pub fn exit(&self) -> Exit {
         match self {
-            Self::Rejected(_) => 3,
-            Self::RejectedWithoutReason => 3,
-            Self::ControlUnknown(_) => 4,
-            Self::Incomplete(_) => 5,
-            _ => 1,
+            Self::Rejected(_) | Self::RejectedWithoutReason => Exit::Rejected,
+            Self::ControlUnknown(_) => Exit::Unknown,
+            Self::Incomplete(_) => Exit::Incomplete,
+            _ => Exit::Failure,
         }
     }
 }
@@ -93,7 +93,7 @@ pub(crate) fn run(mut args: Args) -> std::process::ExitCode {
         Ok(target) => target,
         Err(message) => {
             eprintln!("{message}");
-            return std::process::ExitCode::from(2);
+            return Exit::Usage.process();
         }
     };
     args.control.with_member(|socket| {
@@ -119,7 +119,7 @@ fn finish(args: Measurement) -> std::process::ExitCode {
         Err(error) => {
             eprintln!("BENCH_FAILED: {error}");
             crate::cli::diagnostic::print_hint(error.code());
-            std::process::ExitCode::from(error.exit_code())
+            error.exit().process()
         }
     }
 }

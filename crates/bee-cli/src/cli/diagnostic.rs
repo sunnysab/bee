@@ -5,6 +5,31 @@ use std::{
     process::ExitCode,
 };
 
+/// 失败对外的退出类别。数值是 CLI 契约，不随内部实现改变。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exit {
+    /// 本机或对端失败。
+    Failure = 1,
+    /// 参数或输入不符合约束，请求尚未发出。
+    Usage = 2,
+    /// 服务端或治理规则明确拒绝。
+    Rejected = 3,
+    /// 结果未知或无法交付；写入可能已经生效。
+    Unknown = 4,
+    /// 结果已交付但不完整，或命令要求的产物不可得。
+    Incomplete = 5,
+}
+
+impl Exit {
+    pub(crate) const fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub(crate) fn process(self) -> ExitCode {
+        ExitCode::from(self.code())
+    }
+}
+
 pub(crate) fn hint(code: &str) -> Option<&'static str> {
     Some(match code {
         // 管理 RPC 归并后的统一机器码。
@@ -343,10 +368,11 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn exit_code(error: &Error) -> u8 {
+/// 离线命令和本地控制失败的退出类别：只有结果未知单独区分，其余按本机失败处理。
+pub(crate) fn exit(error: &Error) -> Exit {
     match error {
-        Error::OutcomeUnknown { .. } => 4,
-        _ => 1,
+        Error::OutcomeUnknown { .. } => Exit::Unknown,
+        _ => Exit::Failure,
     }
 }
 
@@ -394,7 +420,7 @@ pub(crate) fn fail(prefix: &str, error: &Error) -> ExitCode {
 pub(crate) fn fail_with(prefix: &str, error: &Error, context: Option<Context>) -> ExitCode {
     eprintln!("{prefix}: {error}");
     print_hint_with(error.code(), context);
-    ExitCode::from(exit_code(error))
+    exit(error).process()
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -402,9 +428,9 @@ pub(crate) fn fail_display(
     prefix: &str,
     code: &str,
     message: impl std::fmt::Display,
-    exit: u8,
+    exit: Exit,
 ) -> ExitCode {
     eprintln!("{prefix}: {message}");
     print_hint(code);
-    ExitCode::from(exit)
+    exit.process()
 }

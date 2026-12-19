@@ -1,5 +1,23 @@
 //! 成员控制入口只在参数解析成功后解析，帮助与版本命令不读取本机文件。
+use super::diagnostic::Exit;
+use super::error::CliError;
 use std::{path::PathBuf, process::ExitCode};
+
+/// 本地控制入口解析失败。
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum EndpointError {
+    /// Windows 上未指定成员控制命名管道。
+    #[cfg(windows)]
+    #[error("MEMBER_SOCKET_REQUIRED")]
+    SocketRequired,
+    /// 实例注册表或显式目标无法解析。
+    #[cfg(target_os = "linux")]
+    #[error("INSTANCE_SELECTION_FAILED: {source}。也可用 --socket 显式指定控制入口。")]
+    Selection {
+        #[source]
+        source: bee::network_registry::SelectionError,
+    },
+}
 
 #[derive(clap::Args)]
 pub(crate) struct Endpoint {
@@ -14,31 +32,23 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
-    fn resolve(self, admin: bool) -> Result<PathBuf, String> {
+    fn resolve(self, admin: bool) -> Result<PathBuf, EndpointError> {
         #[cfg(target_os = "linux")]
         {
             bee::network_registry::control_socket(self.socket, self.instance.as_ref(), admin)
-                .map_err(|error| {
-                    format!(
-                        "INSTANCE_SELECTION_FAILED: {error}。也可用 --socket 显式指定控制入口。"
-                    )
-                })
+                .map_err(|source| EndpointError::Selection { source })
         }
         #[cfg(windows)]
         {
             let _ = admin;
-            self.socket
-                .ok_or_else(|| "MEMBER_SOCKET_REQUIRED".to_owned())
+            self.socket.ok_or(EndpointError::SocketRequired)
         }
     }
 
     pub(crate) fn with_member(self, run: impl FnOnce(PathBuf) -> ExitCode) -> ExitCode {
         match self.resolve(false) {
             Ok(socket) => run(socket),
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
+            Err(error) => super::error::report(&CliError::from(error)),
         }
     }
 }
@@ -55,56 +65,15 @@ pub(super) struct Connection {
     pub json: bool,
 }
 
-pub(super) fn client_failure(error: bee::ClientError) -> (String, u8) {
-    let code = match &error {
-        bee::ClientError::InvalidKey | bee::ClientError::TooLarge => 2,
-        bee::ClientError::Rejected { .. } | bee::ClientError::ViewChanged => 3,
-        bee::ClientError::Unknown { .. } | bee::ClientError::WriteUnknown { .. } => 4,
-        bee::ClientError::Transport(_) | bee::ClientError::InvalidResponse => 1,
-    };
-    let message = match &error {
-        bee::ClientError::ViewChanged => {
-            "CURSOR_EXPIRED  查询期间视图已变化或游标已过期，请重新查询。".to_owned()
-        }
-        bee::ClientError::Rejected {
-            code,
-            reason,
-            message,
-        } => {
-            let base = error.to_string();
-            let specific = (reason != code)
-                .then(|| super::diagnostic::hint(reason))
-                .flatten();
-            match specific
-                .or_else(|| super::diagnostic::hint(message))
-                .or_else(|| super::diagnostic::hint(code))
-            {
-                Some(hint) => format!("{base}  {hint}"),
-                None => base,
-            }
-        }
-        _ => match error.uncertain_operation() {
-            Some(bee::UncertainOperation::RejoinPublish) => {
-                format!("{error}  身份文件可能已发布。请按原绝对路径核对现有状态，不要重新初始化。")
-            }
-            Some(_) if matches!(error, bee::ClientError::WriteUnknown { .. }) => {
-                format!("{error}  写入可能已生效，请先查询当前状态，不要更换幂等键重试。")
-            }
-            _ => error.to_string(),
-        },
-    };
-    (message, code)
-}
-
 impl Connection {
-    pub(super) fn connect(self) -> Result<bee::Client, (String, u8)> {
+    pub(super) fn connect(self) -> Result<bee::Client, CliError> {
         let socket = self
             .endpoint
             .resolve(self.admin_key.is_some())
-            .map_err(|message| (message, 1))?;
+            .map_err(CliError::from)?;
         let client = bee::Client::new(socket);
         match self.admin_key {
-            Some(file) => client.with_admin(&file).map_err(client_failure),
+            Some(file) => client.with_admin(&file).map_err(CliError::from),
             None => Ok(client),
         }
     }
@@ -115,22 +84,19 @@ impl Connection {
     ) -> ExitCode {
         let json = self.json;
         let result = self.connect().and_then(|client| {
-            let value = call(&client).map_err(client_failure)?;
+            let value = call(&client).map_err(CliError::from)?;
             serde_json::to_value(value)
-                .map_err(|_| client_failure(bee::ClientError::InvalidResponse))
+                .map_err(|_| CliError::from(bee::ClientError::InvalidResponse))
         });
         match result {
             Ok(value) => match super::output::write(&value, json) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("无法输出查询结果，{error}");
-                    ExitCode::FAILURE
+                    Exit::Failure.process()
                 }
             },
-            Err((message, code)) => {
-                eprintln!("{message}");
-                ExitCode::from(code)
-            }
+            Err(error) => super::error::report(&error),
         }
     }
 
@@ -150,19 +116,25 @@ pub(super) fn control(socket: &std::path::Path, command: &str, json: bool) -> Ex
         Ok(value) => {
             let rejected = value["event"] == "command_error";
             match super::output::write(&value, json) {
-                Ok(()) => ExitCode::from(if rejected { 3 } else { 0 }),
+                Ok(()) => {
+                    if rejected {
+                        Exit::Rejected.process()
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
                 Err(error) => {
                     eprintln!("CONTROL_RESULT_UNDELIVERED: {error}");
-                    ExitCode::from(4)
+                    Exit::Unknown.process()
                 }
             }
         }
         Err(error) => {
             eprintln!("CONTROL_FAILED: {error}");
             if matches!(error, bee_core::Error::OutcomeUnknown { .. }) {
-                ExitCode::from(4)
+                Exit::Unknown.process()
             } else {
-                ExitCode::FAILURE
+                Exit::Failure.process()
             }
         }
     }

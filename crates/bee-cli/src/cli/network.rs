@@ -1,6 +1,7 @@
 mod member;
 mod profile;
 
+use super::diagnostic::Exit;
 use bee_node::management_rpc::hex;
 use serde_json::json;
 use std::{
@@ -72,9 +73,9 @@ fn create(options: Create) -> ExitCode {
         Err(error) => {
             let (code, exit) = match &error {
                 bee::network::CreateError::Core(error) => {
-                    (error.code(), super::diagnostic::exit_code(error))
+                    (error.code(), super::diagnostic::exit(error))
                 }
-                bee::network::CreateError::Cidr { .. } => ("NETWORK_CIDR_INVALID", 1),
+                bee::network::CreateError::Cidr { .. } => ("NETWORK_CIDR_INVALID", Exit::Failure),
             };
             return super::diagnostic::fail_display("NETWORK_CREATE_FAILED", code, &error, exit);
         }
@@ -103,7 +104,7 @@ fn delivered(result: io::Result<()>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("操作已完成，无法输出结果。请检查目标目录。{error}");
-            ExitCode::FAILURE
+            Exit::Failure.process()
         }
     }
 }
