@@ -1720,16 +1720,8 @@ fn resolve_binds(
     mut lookup: impl FnMut() -> Result<bind::Interfaces>,
 ) -> Result<(bind_plan::BindPlan, Vec<String>, bind_plan::ResolvedBinds)> {
     let (plan, origins) = parse_bind_plan(cfg, listen_port)?;
-    let needs_interfaces = plan.automatic
-        || plan
-            .declarations
-            .iter()
-            .any(|declaration| matches!(declaration, bind_plan::BindDeclaration::Interface { .. }));
-    let table = if needs_interfaces {
-        lookup()?
-    } else {
-        Vec::new()
-    };
+    // Literal addresses also wait for the interface snapshot to report them as present.
+    let table = lookup()?;
     let resolved = bind_plan::resolve(&plan, &table).map_err(|error| match error {
         Error::Invalid(code @ ("TOO_MANY_BIND_ADDRESSES" | "TOO_MANY_BIND_INTERFACES"))
             if !plan.automatic =>
