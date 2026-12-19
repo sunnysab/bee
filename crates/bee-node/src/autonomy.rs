@@ -203,7 +203,7 @@ impl State {
     pub(crate) fn new_native(network: NetworkId, permit: NativePermit) -> Result<Self> {
         permit.check()?;
         if permit.network_id() != network {
-            return Err(Error::Invalid("NATIVE_NETWORK_DENIED"));
+            return Err(Error::Path(bee_core::PathError::NativeNetworkDenied));
         }
         // Gossip competes with peer ingress, authentication, paths and probes in one hard budget.
         let background = u64::from(permit.control_objects_per_second() / 16);
@@ -1778,6 +1778,18 @@ impl Node {
                         None,
                     ),
                     Err(Error::Invalid(reason)) => (None, "send_failed", Some(*reason)),
+                    Err(Error::Path(bee_core::PathError::NoNeighbor)) => {
+                        (None, "send_failed", Some("NO_NEIGHBOR"))
+                    }
+                    Err(Error::Path(bee_core::PathError::NoSession)) => {
+                        (None, "send_failed", Some("SESSION_NOT_READY"))
+                    }
+                    Err(Error::Path(bee_core::PathError::SocketFamilyMismatch)) => {
+                        (None, "send_failed", Some("SOCKET_FAMILY_MISMATCH"))
+                    }
+                    Err(Error::Label(bee_core::LabelError::HopAuthNotInstalled)) => {
+                        (None, "send_failed", Some("HOP_KEY_NOT_FOUND"))
+                    }
                     Err(Error::Transport(_)) => (None, "send_failed", Some("transport")),
                     Err(Error::Rpc(failure)) => (None, "send_failed", Some(failure.reason())),
                     Err(_) => (None, "send_failed", Some("SEND_ERROR")),
@@ -2213,7 +2225,11 @@ fn cross_record_key(record: &Record) -> Result<Key> {
             *neighbor,
             *transport,
         )),
-        _ => Err(Error::Invalid("BAD_RECORD_KIND")),
+        _ => Err(bee_core::DecodeError::InvalidValue {
+            field: "topology record kind",
+            reason: "expected cross-link record",
+        }
+        .into()),
     }
 }
 
@@ -2226,7 +2242,11 @@ fn member_record_key(body: &Body, origin: NodeId) -> Result<Key> {
             transport,
             ..
         } => Ok(Key::Link(origin, *neighbor, *transport)),
-        Body::CrossLink { .. } => Err(Error::Invalid("BAD_RECORD_KIND")),
+        Body::CrossLink { .. } => Err(bee_core::DecodeError::InvalidValue {
+            field: "topology record kind",
+            reason: "expected member record",
+        }
+        .into()),
     }
 }
 
@@ -4230,7 +4250,7 @@ pub(crate) mod tests {
         };
         assert!(matches!(
             lab.nodes[1].control_at(&e, peer, (endpoint, false), &[], WALL + 1, 1500),
-            Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"))
+            Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized))
         ));
     }
     #[test]
@@ -4610,7 +4630,7 @@ pub(crate) mod native_tests {
         let permit = permit();
         assert!(matches!(
             State::new_native([9; 6], permit.clone()),
-            Err(Error::Invalid("NATIVE_NETWORK_DENIED"))
+            Err(Error::Path(bee_core::PathError::NativeNetworkDenied))
         ));
         // A direct state needs no topology declaration at all, so any network id is accepted.
         assert!(State::new([1; 6]).is_ok());
@@ -4624,7 +4644,7 @@ pub(crate) mod native_tests {
         assert!(state.directory.next_attempt(0).is_none());
         assert!(matches!(
             State::new_native([1; 6], permit),
-            Err(Error::Invalid("NATIVE_CLOSED"))
+            Err(Error::Transport(bee_core::TransportError::PolicyClosed))
         ));
     }
 }

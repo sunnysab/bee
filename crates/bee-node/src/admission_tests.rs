@@ -1106,13 +1106,13 @@ fn ready_ack_signing_failure_is_retried_after_commit() {
     let mut frame = ready.bytes.clone();
     assert!(matches!(
         nodes[0].datagram(source, &mut frame, wall, 0, true),
-        Err(Error::Invalid("SEQUENCE_EXHAUSTED"))
+        Err(Error::Store(bee_core::StoreError::SequenceExhausted))
     ));
     let epoch = nodes[0].session_epoch(peer).expect("READY 已提交");
     assert_eq!(nodes[0].signer.remaining(), 0);
     assert!(matches!(
         nodes[0].datagram(source, &mut frame, wall, 0, true),
-        Err(Error::Invalid("SEQUENCE_EXHAUSTED"))
+        Err(Error::Store(bee_core::StoreError::SequenceExhausted))
     ));
     nodes[0].signer =
         bee_core::control::ControlSender::with_sequence_range(1_000_001..1_000_100).unwrap();

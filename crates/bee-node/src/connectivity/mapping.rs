@@ -786,7 +786,7 @@ impl Node {
     ///
     /// This is the production entry point: it resolves the binding from the socket's own address
     /// (see [`Gateway`]) and then runs the same gates as [`Self::enable_port_mapping`]. A gateway
-    /// this host cannot prove it reaches fails with `PORT_MAPPING_BAD_BINDING`,
+    /// this host cannot prove it reaches fails with `PortMappingError::BindingMismatch`,
     /// `PORT_MAPPING_NO_GATEWAY` or `PORT_MAPPING_NO_INTERFACE` before any client exists, so an
     /// unusable host degrades to "no mapping" instead of a request through another egress.
     pub fn enable_direct_port_mapping(
@@ -1297,7 +1297,9 @@ impl Node {
         source_socket: Option<usize>,
     ) -> Result<(usize, SocketAddrV4)> {
         if binding.local_addr.is_unspecified() || binding.interface.is_empty() {
-            return Err(Error::Invalid("PORT_MAPPING_BAD_BINDING"));
+            return Err(Error::PortMapping(
+                bee_core::PortMappingError::BindingMismatch,
+            ));
         }
         let (index, local) = self.port_mapping_candidate(source_socket)?;
         if *local.ip() != binding.local_addr {

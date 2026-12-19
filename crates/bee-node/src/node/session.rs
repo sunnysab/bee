@@ -129,7 +129,7 @@ impl Node {
                     .neighbors
                     .get(&peer)
                     .and_then(|n| n.endpoints.iter().next())
-                    .ok_or(Error::Invalid("NO_NEIGHBOR"))?,
+                    .ok_or(Error::Path(bee_core::PathError::NoNeighbor))?,
                 Err(error) => return Err(error),
             },
         };
@@ -146,7 +146,7 @@ impl Node {
                 .is_ipv6()
                 != address.is_ipv6()
             {
-                return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
+                return Err(Error::Path(bee_core::PathError::SocketFamilyMismatch));
             }
             target.socket = socket;
         }
@@ -399,7 +399,7 @@ impl Node {
                                 })
                                 .map(|_| e.origin)
                         })
-                        .ok_or(Error::Invalid("NO_CONTROL_ROUTE"))?;
+                        .ok_or(Error::Path(bee_core::PathError::NoPath))?;
                     self.check_member_lease(next, now, false)?;
                     self.endpoint(next, now, None)?;
                 }
@@ -495,7 +495,7 @@ impl Node {
                                 })
                                 .map(|_| e.origin)
                         })
-                        .ok_or(Error::Invalid("NO_CONTROL_ROUTE"))?
+                        .ok_or(Error::Path(bee_core::PathError::NoPath))?
                 };
                 let reply_address = address.filter(|a| {
                     self.transports
@@ -551,7 +551,7 @@ impl Node {
                     .is_some_and(|n| n.dynamic)
                     && !self.path_runtime.routes.contains_key(&e.origin);
                 if publish_route && self.path_runtime.routes.len() >= 4096 {
-                    return Err(Error::Invalid("ROUTE_RESOURCE_LIMITED"));
+                    return Err(Error::Path(bee_core::PathError::ResourceLimited));
                 }
                 // A second carrier must not rotate an already-live UDP seat's epoch.
                 let keep_udp_epoch = mode == Mode::NeighborAuth

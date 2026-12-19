@@ -545,8 +545,9 @@ impl Config {
                     Error::PortMapping(
                         bee_core::PortMappingError::NoGateway
                             | bee_core::PortMappingError::NoInterface
-                            | bee_core::PortMappingError::PolicyPending,
-                    ) | Error::Invalid("PORT_MAPPING_BAD_BINDING")
+                            | bee_core::PortMappingError::PolicyPending
+                            | bee_core::PortMappingError::BindingMismatch,
+                    )
                 )
         ) {
             request.retry_at = now.saturating_add(5_000);

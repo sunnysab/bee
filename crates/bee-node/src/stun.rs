@@ -299,7 +299,10 @@ impl Collector {
             // shape a transport could carry, whatever the policy later decides about reaching it.
             || !is_unicast_target(external)
         {
-            return Err(Error::Invalid("BAD_STUN_MAPPED_ADDRESS"));
+            return Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "STUN mapped address",
+                reason: "not unicast or address family differs from the local socket",
+            }));
         }
         // Capacity is checked before the pending is spent: a full table refuses instead of
         // dropping a legitimate observation or evicting a live one.
@@ -374,16 +377,16 @@ impl Node {
             .get(socket)
             .ok_or(Error::Invalid("NO_SOCKET"))?
             .local_addr()?;
-        if server.port() == 0
-            || server.ip().is_unspecified()
-            || server.ip().is_multicast()
-            || self
-                .transport_policy()
-                .check_endpoint(bee_core::native::Protocol::Udp, server)
-                .is_err()
-            || server.is_ipv6() != local.is_ipv6()
-        {
-            return Err(Error::Invalid("BAD_STUN_SERVER"));
+        if server.port() == 0 || server.ip().is_unspecified() || server.ip().is_multicast() {
+            return Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "STUN server",
+                reason: "address must be unicast with a nonzero port",
+            }));
+        }
+        self.transport_policy()
+            .check_endpoint(bee_core::native::Protocol::Udp, server)?;
+        if server.is_ipv6() != local.is_ipv6() {
+            return Err(Error::Path(bee_core::PathError::SocketFamilyMismatch));
         }
         Ok(local)
     }

@@ -226,7 +226,9 @@ fn the_binding_must_be_the_actual_egress_of_one_ipv4_socket() {
     ));
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::UNSPECIFIED), &handle),
-        Err(Error::Invalid("PORT_MAPPING_BAD_BINDING"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::BindingMismatch
+        ))
     ));
     assert!(
         node.port_mapping.is_none(),

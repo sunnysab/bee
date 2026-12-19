@@ -131,12 +131,12 @@ impl Node {
         }
         self.trust.member(&destination)?;
         if !self.transports.neighbors.contains_key(&next) {
-            return Err(Error::Invalid("NO_NEIGHBOR"));
+            return Err(Error::Path(bee_core::PathError::NoNeighbor));
         }
         if !self.path_runtime.routes.contains_key(&destination)
             && self.path_runtime.routes.len() >= 4096
         {
-            return Err(Error::Invalid("ROUTE_RESOURCE_LIMITED"));
+            return Err(Error::Path(bee_core::PathError::ResourceLimited));
         }
         self.path_runtime.routes.insert(destination, next);
         Ok(())
@@ -276,7 +276,7 @@ impl Node {
             .routes
             .get(&to)
             .copied()
-            .ok_or(Error::Invalid("NO_CONTROL_ROUTE"))
+            .ok_or(Error::Path(bee_core::PathError::NoPath))
     }
     pub(crate) fn udp_endpoint(&self, next: NodeId, address: SocketAddr) -> Result<Endpoint> {
         self.transports.udp_endpoint(next, address)
@@ -327,7 +327,7 @@ impl Node {
                     IngressMode::TrustedLab => None,
                 },
             ),
-            Err(_) => return Err(Error::Invalid("UNKNOWN_ENDPOINT")),
+            Err(_) => return Err(Error::Path(bee_core::PathError::UnknownEndpoint)),
         };
         #[cfg(target_os = "linux")]
         if let Some(permit) = &self.native_io.native
@@ -340,12 +340,12 @@ impl Node {
                 .check_discovery_peer(bee_core::native::Protocol::Udp, peer, address)?;
         }
         if self.trust.member(&peer).is_err() || !self.transports.neighbors.contains_key(&peer) {
-            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+            return Err(Error::Path(bee_core::PathError::UnknownEndpoint));
         }
         if let Some(epoch) = label_epoch
             && self.session_engine.hop_preferred.get(&peer).copied() != Some(epoch)
         {
-            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+            return Err(Error::Path(bee_core::PathError::UnknownEndpoint));
         }
         let ingress = self.path_runtime.paths.labels.preview_candidate_ms(
             self.trust.network,
@@ -354,7 +354,7 @@ impl Node {
             &self.path_runtime.policy,
         )?;
         if ingress.peer != peer || label_epoch.is_some_and(|epoch| epoch != ingress.hop_epoch) {
-            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+            return Err(Error::Path(bee_core::PathError::UnknownEndpoint));
         }
         self.check_data_access(
             ingress.path,
@@ -363,7 +363,7 @@ impl Node {
             now,
         )?;
         if self.tuple_owner(address).is_some_and(|owner| owner != peer) {
-            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+            return Err(Error::Path(bee_core::PathError::UnknownEndpoint));
         }
         if !self.label_rates.contains_key(&label) && self.label_rates.len() >= self.limits.labels {
             return Err(Error::Invalid("LABEL_RATE_RESOURCE_LIMITED"));
@@ -414,7 +414,7 @@ impl Node {
         // authenticated bytes instead of widening the 3x bound.
         let _ = self.rebind_probe(transport, wall, now);
         // The source tuple is still not a validated transport, so the frame is dropped as such.
-        Err(Error::Invalid("UNKNOWN_ENDPOINT"))
+        Err(Error::Path(bee_core::PathError::UnknownEndpoint))
     }
 
     /// Signs and caches one challenge. The cached bytes keep their MessageID and signature across
@@ -1209,10 +1209,17 @@ pub(crate) fn socket_address(family: u8, port: u16, ip: [u8; 16]) -> Result<Sock
             <[u8; 4]>::try_from(&ip[12..]).expect("fixed size"),
         )),
         6 => std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)),
-        _ => return Err(Error::Invalid("BAD_CANDIDATE_ADDRESS")),
+        _ => {
+            return Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "candidate address",
+                reason: "invalid address family or IPv4 encoding",
+            }));
+        }
     };
     if port == 0 {
-        return Err(Error::Invalid("BAD_CANDIDATE_PORT"));
+        return Err(Error::Decode(bee_core::DecodeError::ZeroField {
+            field: "candidate port",
+        }));
     }
     Ok(SocketAddr::new(ip, port))
 }

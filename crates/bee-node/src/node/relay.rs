@@ -146,7 +146,7 @@ impl Node {
                             .session_engine
                             .hop_keys
                             .get(&(route.ingress, route.receive_epoch))
-                            .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                            .ok_or(Error::Label(bee_core::LabelError::HopAuthNotInstalled))?;
                         Ok(RelayIngress {
                             label: route.label,
                             path: route.path,
@@ -244,7 +244,7 @@ impl Node {
         let mut deadline = now.saturating_add(3000);
         for member in &hops[1..hops.len() - 1] {
             if !self.trust.member(member)?.relay {
-                return Err(Error::Invalid("DCO_RELAY_DENIED"));
+                return Err(Error::Access(bee_core::AccessError::DcoRelayDenied));
             }
         }
         if let Some(enrollment) = &self.enrollment {
@@ -331,7 +331,7 @@ impl Node {
             || runtime.bind_stale
             || !self.trust.member(&self.id())?.relay
         {
-            return Err(Error::Invalid("DCO_RELAY_DENIED"));
+            return Err(Error::Access(bee_core::AccessError::DcoRelayDenied));
         }
         routes.clear();
         let mut deadline = now.saturating_add(3000);
@@ -418,7 +418,12 @@ impl Node {
         let (seconds, key_deadline_ms) = match self.relay_routes(now, retained, &mut routes) {
             Ok(Some(ready)) => ready,
             Ok(None) => return self.stop_kernel_relay(wall, now),
-            Err(error @ (Error::Invalid(_) | Error::Rpc(_))) if self.enrollment.is_some() => {
+            Err(
+                error @ (Error::Invalid(_)
+                | Error::Rpc(_)
+                | Error::Access(bee_core::AccessError::DcoRelayDenied)
+                | Error::Path(bee_core::PathError::NoValidatedPath)),
+            ) if self.enrollment.is_some() => {
                 if self.kernel_relay_active() {
                     self.record_drop(error);
                 }
@@ -462,7 +467,7 @@ impl Node {
                     .session_engine
                     .hop_keys
                     .get(&(route.next, route.send_epoch))
-                    .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                    .ok_or(Error::Label(bee_core::LabelError::HopAuthNotInstalled))?;
                 Ok(RelayRoute {
                     label: route.label,
                     source: route.source,

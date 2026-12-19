@@ -11,7 +11,7 @@ use bee_core::management::{
 };
 use bee_core::peering::transit::{TRANSIT_GRANT_BYTES, TransitGrant};
 use bee_core::peering::{GrantPurpose, MEMBER_GRANT_MAX_BYTES, MemberGrant};
-use bee_core::{Error, NetworkId, NodeId, Result};
+use bee_core::{DecodeError, Error, NetworkId, NodeId, Result};
 use bee_wire::control::MANAGEMENT_MESSAGE_MAX;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -67,7 +67,11 @@ impl PeeringGrantRequest {
             || self.recipient == [0; 6]
             || [self.audience, self.declaration, self.gateway].contains(&[0; 32])
         {
-            return Err(Error::Invalid("PEERING_BAD_GRANT_REQUEST"));
+            return Err(DecodeError::InvalidValue {
+                field: "peering grant request",
+                reason: "required identifier is zero",
+            }
+            .into());
         }
         Ok(())
     }
@@ -156,7 +160,10 @@ impl Message {
             }
             | Self::TransitRenewed { request_id, grant } => {
                 if *request_id == [0; 16] {
-                    return Err(Error::Invalid("PEERING_BAD_REQUEST_ID"));
+                    return Err(DecodeError::ZeroField {
+                        field: "peering request id",
+                    }
+                    .into());
                 }
                 out.extend(request_id);
                 out.extend(grant.encode()?);
@@ -172,7 +179,10 @@ impl Message {
             }
             Self::PeeringGrantResponse { request_id, grant } => {
                 if *request_id == [0; 16] {
-                    return Err(Error::Invalid("PEERING_BAD_REQUEST_ID"));
+                    return Err(DecodeError::ZeroField {
+                        field: "peering request id",
+                    }
+                    .into());
                 }
                 MemberGrant::decode(grant)?;
                 out.extend(request_id);
@@ -204,20 +214,34 @@ impl Message {
             Self::Ack { head } => point(&mut out, *head)?,
             Self::Checkpoint(bytes) => {
                 if bytes.len() != CHECKPOINT_LEN {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_CHECKPOINT_LENGTH"));
+                    return Err(DecodeError::length(
+                        "management checkpoint",
+                        CHECKPOINT_LEN,
+                        bytes.len(),
+                    )
+                    .into());
                 }
                 blob(&mut out, bytes, CHECKPOINT_LEN)?;
             }
             Self::AddressClaim(bytes) => {
                 if bytes.len() != CLAIM_LEN {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_LENGTH"));
+                    return Err(DecodeError::length(
+                        "management address claim",
+                        CLAIM_LEN,
+                        bytes.len(),
+                    )
+                    .into());
                 }
                 blob(&mut out, bytes, CLAIM_LEN)?;
             }
             Self::Proposal(op) => blob(&mut out, &op.encode()?, MAX_OP)?,
             Self::SnapshotManifest { id, length } => {
                 if *length < 128 || *length as usize > MAX_SNAPSHOT {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_SNAPSHOT_LENGTH"));
+                    return Err(DecodeError::OutOfRange {
+                        field: "snapshot length",
+                        actual: u64::from(*length),
+                    }
+                    .into());
                 }
                 out.extend(*id);
                 out.extend(length.to_be_bytes());
@@ -228,12 +252,18 @@ impl Message {
             }
             Self::SnapshotChunk { id, index, bytes } => {
                 if bytes.len() > MAX_CHUNK {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_CHUNK_LENGTH"));
+                    return Err(DecodeError::OutOfRange {
+                        field: "snapshot chunk length",
+                        actual: bytes.len() as u64,
+                    }
+                    .into());
                 }
                 out.extend(*id);
                 out.extend(index.to_be_bytes());
-                let length = u16::try_from(bytes.len())
-                    .map_err(|_| Error::Invalid("MANAGEMENT_BAD_LENGTH"))?;
+                let length = u16::try_from(bytes.len()).map_err(|_| DecodeError::OutOfRange {
+                    field: "snapshot chunk length",
+                    actual: bytes.len() as u64,
+                })?;
                 out.extend(length.to_be_bytes());
                 out.extend(bytes.iter().copied());
             }
@@ -268,14 +298,24 @@ impl Message {
             6 => {
                 let bytes = r.bytes(CHECKPOINT_LEN)?;
                 if bytes.len() != CHECKPOINT_LEN {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_CHECKPOINT_LENGTH"));
+                    return Err(DecodeError::length(
+                        "management checkpoint",
+                        CHECKPOINT_LEN,
+                        bytes.len(),
+                    )
+                    .into());
                 }
                 Self::Checkpoint(bytes.to_vec())
             }
             7 => {
                 let bytes = r.bytes(CLAIM_LEN)?;
                 if bytes.len() != CLAIM_LEN {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_LENGTH"));
+                    return Err(DecodeError::length(
+                        "management address claim",
+                        CLAIM_LEN,
+                        bytes.len(),
+                    )
+                    .into());
                 }
                 Self::AddressClaim(bytes.to_vec())
             }
@@ -284,7 +324,11 @@ impl Message {
                 let id = r.array()?;
                 let length = r.u32()?;
                 if length < 128 || length as usize > MAX_SNAPSHOT {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_SNAPSHOT_LENGTH"));
+                    return Err(DecodeError::OutOfRange {
+                        field: "snapshot length",
+                        actual: u64::from(length),
+                    }
+                    .into());
                 }
                 Self::SnapshotManifest { id, length }
             }
@@ -311,7 +355,13 @@ impl Message {
                     purpose: match r.array::<1>()?[0] {
                         1 => GrantPurpose::PublisherToRecipient,
                         2 => GrantPurpose::RecipientToPublisher,
-                        _ => return Err(Error::Invalid("PEERING_BAD_GRANT_PURPOSE")),
+                        value => {
+                            return Err(DecodeError::OutOfRange {
+                                field: "peering grant purpose",
+                                actual: u64::from(value),
+                            }
+                            .into());
+                        }
                     },
                     gateway: r.array()?,
                 };
@@ -321,7 +371,10 @@ impl Message {
             13 => {
                 let request_id = r.array()?;
                 if request_id == [0; 16] {
-                    return Err(Error::Invalid("PEERING_BAD_REQUEST_ID"));
+                    return Err(DecodeError::ZeroField {
+                        field: "peering request id",
+                    }
+                    .into());
                 }
                 let bytes = r.bytes(MEMBER_GRANT_MAX_BYTES)?;
                 MemberGrant::decode(bytes)?;
@@ -333,7 +386,10 @@ impl Message {
             14 | 15 => {
                 let request_id = r.array()?;
                 if request_id == [0; 16] {
-                    return Err(Error::Invalid("PEERING_BAD_REQUEST_ID"));
+                    return Err(DecodeError::ZeroField {
+                        field: "peering request id",
+                    }
+                    .into());
                 }
                 let grant = Box::new(TransitGrant::decode(&r.array::<TRANSIT_GRANT_BYTES>()?)?);
                 if tag == 14 {
@@ -345,7 +401,13 @@ impl Message {
                     Self::TransitRenewed { request_id, grant }
                 }
             }
-            _ => return Err(Error::Invalid("MANAGEMENT_BAD_MESSAGE_TYPE")),
+            _ => {
+                return Err(DecodeError::OutOfRange {
+                    field: "management message type",
+                    actual: u64::from(tag),
+                }
+                .into());
+            }
         })
     }
 }
@@ -354,13 +416,22 @@ impl Packet {
     /// Length and value gates run before any body allocation.
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.network == [0; 6] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
+            return Err(DecodeError::ZeroField {
+                field: "management network",
+            }
+            .into());
         }
         if self.epoch == 0 {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_EPOCH"));
+            return Err(DecodeError::ZeroField {
+                field: "management epoch",
+            }
+            .into());
         }
         if self.round == 0 {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_ROUND"));
+            return Err(DecodeError::ZeroField {
+                field: "management round",
+            }
+            .into());
         }
         let body = self.message.encode()?;
         let mut out = Vec::with_capacity(HEADER + body.len());
@@ -371,34 +442,58 @@ impl Packet {
         out.extend(self.round.to_be_bytes());
         out.extend(body);
         if out.len() > MAX_MESSAGE {
-            return Err(Error::Invalid("MANAGEMENT_MESSAGE_TOO_LONG"));
+            return Err(DecodeError::OutOfRange {
+                field: "management message length",
+                actual: out.len() as u64,
+            }
+            .into());
         }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < HEADER {
-            return Err(Error::Invalid("MANAGEMENT_MESSAGE_TRUNCATED"));
+            return Err(DecodeError::UnexpectedEof {
+                needed: HEADER - bytes.len(),
+            }
+            .into());
         }
         if bytes.len() > MAX_MESSAGE {
-            return Err(Error::Invalid("MANAGEMENT_MESSAGE_TOO_LONG"));
+            return Err(DecodeError::OutOfRange {
+                field: "management message length",
+                actual: bytes.len() as u64,
+            }
+            .into());
         }
         let mut r = Reader(bytes);
         let tag = r.array::<1>()?[0];
         if r.u16()? != SCHEMA {
-            return Err(Error::Invalid("MANAGEMENT_BAD_SCHEMA"));
+            return Err(DecodeError::InvalidValue {
+                field: "management schema",
+                reason: "unsupported schema",
+            }
+            .into());
         }
         let network: NetworkId = r.array()?;
         if network == [0; 6] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
+            return Err(DecodeError::ZeroField {
+                field: "management network",
+            }
+            .into());
         }
         let epoch = r.u64()?;
         if epoch == 0 {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_EPOCH"));
+            return Err(DecodeError::ZeroField {
+                field: "management epoch",
+            }
+            .into());
         }
         let round = r.u64()?;
         if round == 0 {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_ROUND"));
+            return Err(DecodeError::ZeroField {
+                field: "management round",
+            }
+            .into());
         }
         let message = Message::decode(tag, &mut r)?;
         r.done()?;
@@ -413,7 +508,11 @@ impl Packet {
 
 fn point(out: &mut Vec<u8>, value: (u64, CommitId)) -> Result<()> {
     if !value.1.valid_at(value.0) {
-        return Err(Error::Invalid("MANAGEMENT_BAD_HEAD"));
+        return Err(DecodeError::InvalidValue {
+            field: "management head",
+            reason: "commit id does not match sequence",
+        }
+        .into());
     }
     out.extend(value.0.to_be_bytes());
     out.extend_from_slice(value.1.as_bytes());
@@ -422,9 +521,16 @@ fn point(out: &mut Vec<u8>, value: (u64, CommitId)) -> Result<()> {
 
 fn blob(out: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<()> {
     if bytes.len() > max {
-        return Err(Error::Invalid("MANAGEMENT_BAD_LENGTH"));
+        return Err(DecodeError::OutOfRange {
+            field: "management blob length",
+            actual: bytes.len() as u64,
+        }
+        .into());
     }
-    let length = u16::try_from(bytes.len()).map_err(|_| Error::Invalid("MANAGEMENT_BAD_LENGTH"))?;
+    let length = u16::try_from(bytes.len()).map_err(|_| DecodeError::OutOfRange {
+        field: "management blob length",
+        actual: bytes.len() as u64,
+    })?;
     out.extend(length.to_be_bytes());
     out.extend(bytes.iter().copied());
     Ok(())
@@ -432,7 +538,11 @@ fn blob(out: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<()> {
 
 fn bounded_range(start: u64, count: u8) -> Result<()> {
     if start == 0 || !(1..=MAX_RECORDS as u8).contains(&count) {
-        return Err(Error::Invalid("MANAGEMENT_BAD_RANGE"));
+        return Err(DecodeError::InvalidValue {
+            field: "management record range",
+            reason: "start or count is out of range",
+        }
+        .into());
     }
     Ok(())
 }
@@ -449,7 +559,10 @@ struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if n > self.0.len() {
-            return Err(Error::Invalid("MANAGEMENT_MESSAGE_TRUNCATED"));
+            return Err(DecodeError::UnexpectedEof {
+                needed: n - self.0.len(),
+            }
+            .into());
         }
         let (head, tail) = self.0.split_at(n);
         self.0 = tail;
@@ -470,7 +583,11 @@ impl<'a> Reader<'a> {
     fn point(&mut self) -> Result<(u64, CommitId)> {
         let point = (self.u64()?, CommitId::from_bytes(self.array()?));
         if !point.1.valid_at(point.0) {
-            return Err(Error::Invalid("MANAGEMENT_BAD_HEAD"));
+            return Err(DecodeError::InvalidValue {
+                field: "management head",
+                reason: "commit id does not match sequence",
+            }
+            .into());
         }
         Ok(point)
     }
@@ -478,7 +595,11 @@ impl<'a> Reader<'a> {
     fn bytes(&mut self, max: usize) -> Result<&'a [u8]> {
         let length = usize::from(self.u16()?);
         if length > max {
-            return Err(Error::Invalid("MANAGEMENT_BAD_LENGTH"));
+            return Err(DecodeError::OutOfRange {
+                field: "management blob length",
+                actual: length as u64,
+            }
+            .into());
         }
         self.take(length)
     }
@@ -486,7 +607,7 @@ impl<'a> Reader<'a> {
         if self.0.is_empty() {
             Ok(())
         } else {
-            Err(Error::Invalid("MANAGEMENT_TRAILING_BYTES"))
+            Err(DecodeError::TrailingBytes(self.0.len()).into())
         }
     }
 }
@@ -549,10 +670,16 @@ pub struct Sync {
 impl Sync {
     pub fn new(network: NetworkId, epoch: u64) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
+            return Err(DecodeError::ZeroField {
+                field: "management network",
+            }
+            .into());
         }
         if epoch == 0 {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_EPOCH"));
+            return Err(DecodeError::ZeroField {
+                field: "management epoch",
+            }
+            .into());
         }
         Ok(Self {
             network,
@@ -603,10 +730,14 @@ impl Sync {
     ) -> Result<Effects> {
         let packet = Packet::decode(packet)?;
         if packet.network != self.network {
-            return Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"));
+            return Err(Error::ManagementState(
+                bee_core::ManagementStateError::NetworkMismatch,
+            ));
         }
         if packet.epoch != self.epoch {
-            return Err(Error::Invalid("MANAGEMENT_BAD_EPOCH"));
+            return Err(Error::ManagementState(
+                bee_core::ManagementStateError::EpochMismatch,
+            ));
         }
         self.expire_transfer(state, now);
         match packet.message {
@@ -884,7 +1015,7 @@ impl Sync {
                     candidate: Some(probe),
                     ..Default::default()
                 }),
-                Err(_) => Err(Error::Invalid("MANAGEMENT_BAD_RECORD")),
+                Err(error) => Err(error),
             };
         }
         if let Some(known) = self.waiting.get(&seq) {
@@ -1022,7 +1153,7 @@ impl Sync {
                     self.remove(sequence);
                     return Ok(Some(probe));
                 }
-                Err(_) => return Err(Error::Invalid("MANAGEMENT_BAD_RECORD")),
+                Err(error) => return Err(error),
             }
             self.remove(sequence);
         }

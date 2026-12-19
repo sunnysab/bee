@@ -266,7 +266,7 @@ fn self_issuance_protects_the_reservation_and_respects_live_denial() {
     );
     assert!(matches!(
         node.submit_config(release, WALL + 5, 5000),
-        Err(Error::Invalid("PEERING_ADDRESS_OCCUPIED"))
+        Err(Error::Ipam(bee_core::IpamError::ClaimConflict))
     ));
     let renewal = node.peering.dynamic_links[&context.bytes()]
         .renewal

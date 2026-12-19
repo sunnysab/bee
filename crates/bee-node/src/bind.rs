@@ -29,10 +29,6 @@ impl FamilyPreference {
 
 pub(crate) type Interfaces = Vec<InterfaceInfo>;
 
-fn failed() -> Error {
-    Error::Invalid("BIND_DISCOVERY_FAILED")
-}
-
 fn usable(address: &Address) -> bool {
     let ip = address.ip;
     let flags = address.flags;
@@ -236,7 +232,7 @@ pub(crate) fn member_tun_mtu(
 pub(crate) fn discover() -> Result<Interfaces> {
     enumerate().map_err(|error| {
         eprintln!("BIND_DISCOVERY_FAILED: {error}");
-        failed()
+        Error::Io(error)
     })
 }
 

@@ -107,19 +107,27 @@ pub(crate) fn resolve(
     let owned = interface_for(*local.ip())?;
     let interface = match interface {
         // An operator-named device has to be one this host really owns the address on.
-        Some(named) if named != owned => return Err(Error::Invalid("PORT_MAPPING_BAD_BINDING")),
+        Some(named) if named != owned => {
+            return Err(Error::PortMapping(
+                bee_core::PortMappingError::BindingMismatch,
+            ));
+        }
         Some(named) => named.to_owned(),
         None => owned,
     };
     if interface.is_empty() {
-        return Err(Error::Invalid("PORT_MAPPING_BAD_BINDING"));
+        return Err(Error::PortMapping(
+            bee_core::PortMappingError::BindingMismatch,
+        ));
     }
     let gateway_addr = match gateway {
         Gateway::Explicit(gateway_addr) => gateway_addr,
         Gateway::Auto => {
             let route = default_route()?;
             if route.interface != interface {
-                return Err(Error::Invalid("PORT_MAPPING_BAD_BINDING"));
+                return Err(Error::PortMapping(
+                    bee_core::PortMappingError::BindingMismatch,
+                ));
             }
             route.gateway
         }
@@ -131,12 +139,14 @@ pub(crate) fn resolve(
     };
     binding
         .validate()
-        .map_err(|_| Error::Invalid("PORT_MAPPING_BAD_BINDING"))?;
+        .map_err(|_| Error::PortMapping(bee_core::PortMappingError::BindingMismatch))?;
     // Use the same route proof that the SDK will re-check after every kernel change.
     if matches!(gateway, Gateway::Explicit(_))
         && (gateway_addr.is_loopback() || !portmapper::gateway_on_link(&binding))
     {
-        return Err(Error::Invalid("PORT_MAPPING_BAD_BINDING"));
+        return Err(Error::PortMapping(
+            bee_core::PortMappingError::BindingMismatch,
+        ));
     }
     Ok(binding)
 }
@@ -213,7 +223,7 @@ mod tests {
                 local,
                 Some("not-this-host")
             )),
-            Error::Invalid("PORT_MAPPING_BAD_BINDING")
+            Error::PortMapping(bee_core::PortMappingError::BindingMismatch)
         ));
     }
 
@@ -232,7 +242,7 @@ mod tests {
             assert!(
                 matches!(
                     refusal(resolve(Gateway::Explicit(gateway), local, None)),
-                    Error::Invalid("PORT_MAPPING_BAD_BINDING")
+                    Error::PortMapping(bee_core::PortMappingError::BindingMismatch)
                 ),
                 "{gateway}"
             );

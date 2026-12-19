@@ -610,7 +610,7 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     assert!(nodes[0].discovery_enabled());
     assert!(matches!(
         nodes[0].begin_session(offline_id, WALL, now),
-        Err(Error::Invalid("NO_CONTROL_ROUTE"))
+        Err(Error::Path(bee_core::PathError::NoPath))
     ));
     // Stop waiting at the first completed lookup, well before the next 60-second period.
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -632,7 +632,7 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     assert!(!nodes[0].transports.neighbors.contains_key(&offline_id));
     assert!(matches!(
         nodes[0].begin_session(offline_id, WALL, now),
-        Err(Error::Invalid("NO_CONTROL_ROUTE"))
+        Err(Error::Path(bee_core::PathError::NoPath))
     ));
 
     let binding = nodes[0].path_runtime.paths.route(route, now / 1000)?;

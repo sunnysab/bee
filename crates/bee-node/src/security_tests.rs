@@ -538,7 +538,7 @@ fn rebind_bad_macs_do_not_allocate_or_starve_a_valid_candidate() {
     assert!(relay.transports.rebind_tuples.is_empty());
     assert!(matches!(
         relay.datagram(address, &mut frame, WALL, 40, true),
-        Err(Error::Invalid("UNKNOWN_ENDPOINT"))
+        Err(Error::Path(bee_core::PathError::UnknownEndpoint))
     ));
     assert_eq!(relay.transports.rebind_tuples.len(), 1);
     relay.rebind_gc(5040);

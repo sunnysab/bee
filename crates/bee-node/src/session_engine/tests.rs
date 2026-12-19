@@ -111,7 +111,7 @@ fn session_signal1_signing_transmit_and_outer_cleanup_failures_are_distinct() {
             let failure = b.session_engine.send_failed(prepared, error, delivery);
             match &failure {
                 Failure::Send {
-                    error: Error::Invalid("SEQUENCE_EXHAUSTED"),
+                    error: Error::Store(bee_core::StoreError::SequenceExhausted),
                     retry: Retry::FreshBegin,
                 } if fault == 0 => {}
                 Failure::Send {

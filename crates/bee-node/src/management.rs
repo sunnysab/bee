@@ -257,7 +257,9 @@ impl Plane {
             .as_ref()
             .is_some_and(|key| key.public() != config.governance_public)
         {
-            return Err(Error::Invalid("MANAGEMENT_SIGNER_CONTEXT"));
+            return Err(Error::ManagementState(
+                bee_core::ManagementStateError::NotRootWriter,
+            ));
         }
         let mut store = store::Store::open(
             &config.state_file,
@@ -737,7 +739,11 @@ impl Plane {
         }
         if matches!(&op.action,bee_core::management::Action::ReserveAddress(claim) if !claim.kind.is_static())
         {
-            return Err(Error::Invalid("MANAGEMENT_RESERVATION_KIND"));
+            return Err(bee_core::DecodeError::InvalidValue {
+                field: "management reservation kind",
+                reason: "reservation must be static",
+            }
+            .into());
         }
         Ok(())
     }
@@ -772,12 +778,19 @@ impl Plane {
         now: u64,
     ) -> Result<()> {
         if !self.input.take(1, now) {
-            return Err(Error::Invalid("MANAGEMENT_INPUT_RATE_LIMITED"));
+            return Err(Error::Rpc(RpcFailure::RateLimited));
         }
         self.clock = (wall, now);
         let packet = Packet::decode(bytes)?;
-        if packet.network != self.state.network() || packet.epoch != self.state.epoch() {
-            return Err(Error::Invalid("MANAGEMENT_SYNC_CONTEXT"));
+        if packet.network != self.state.network() {
+            return Err(Error::ManagementState(
+                bee_core::ManagementStateError::NetworkMismatch,
+            ));
+        }
+        if packet.epoch != self.state.epoch() {
+            return Err(Error::ManagementState(
+                bee_core::ManagementStateError::EpochMismatch,
+            ));
         }
         match packet.message {
             #[cfg(windows)]
@@ -844,7 +857,7 @@ impl Plane {
                     .count()
                     >= 8
             {
-                return Err(Error::Invalid("MANAGEMENT_CLAIM_QUEUE_FULL"));
+                return Err(Error::Rpc(RpcFailure::ManagementQueueFull));
             }
             self.claims.push_back((peer, claim));
             return Ok(());
@@ -970,7 +983,7 @@ impl Plane {
             return Err(Error::Rpc(RpcFailure::ManagementCommitBusy));
         }
         if identity.id() != self.owner {
-            return Err(Error::Invalid("MANAGEMENT_CLAIM_AUTHOR"));
+            return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         self.clock = (wall, now);
         let mut candidate = (*self.addresses).clone();
@@ -1435,15 +1448,15 @@ impl Node {
     ) -> Result<()> {
         self.check_management_available()?;
         if self.management_plane.is_some() || self.access_gate.management_view.is_some() {
-            return Err(Error::Invalid("MANAGEMENT_ALREADY_ENABLED"));
+            return Err(Error::Rpc(RpcFailure::Conflict));
         }
         #[cfg(target_os = "linux")]
         if self.service_plane.is_some() {
-            return Err(Error::Invalid("MANAGEMENT_ENABLE_REQUIRES_SERVICE_STOPPED"));
+            return Err(Error::Rpc(RpcFailure::Conflict));
         }
         self.check_member_lease(self.id(), now, false)?;
         if self.enrollment.is_none() {
-            return Err(Error::Invalid("MANAGEMENT_REQUIRES_ENROLLMENT"));
+            return Err(Error::Rpc(RpcFailure::MembershipNotEnabled));
         }
         store::check_config(
             &config,
@@ -1557,7 +1570,7 @@ impl Node {
         let enrollment = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MANAGEMENT_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         let mut leases = service.address_leases(&needed, &enrollment.members, wall, now)?;
         let previous: std::collections::BTreeSet<_> = plane
             .guest_leases
@@ -1594,7 +1607,7 @@ impl Node {
         let enrollment = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("MANAGEMENT_REQUIRES_ENROLLMENT"))?;
+            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         let service = self
             .service_plane
             .as_mut()
@@ -1990,10 +2003,12 @@ impl Node {
             .as_mut()
             .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         if signer.public() != plane.state.root() {
-            return Err(Error::Invalid("MANAGEMENT_SIGNER_CONTEXT"));
+            return Err(Error::ManagementState(
+                bee_core::ManagementStateError::NotRootWriter,
+            ));
         }
         if plane.signer.is_some() {
-            return Err(Error::Invalid("MANAGEMENT_SIGNER_ALREADY_ATTACHED"));
+            return Err(Error::Rpc(RpcFailure::Conflict));
         }
         plane.signer = Some(signer);
         Ok(())

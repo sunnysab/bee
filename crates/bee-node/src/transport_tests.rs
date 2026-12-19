@@ -159,7 +159,7 @@ fn management_views_do_not_upgrade_explicit_trusted_lab_paths() {
     let id = path(&mut nodes, &[0, 1], 0).unwrap();
     assert!(matches!(
         nodes[0].path_transport(id, false, 0),
-        Err(Error::Invalid("HOP_AUTH_REQUIRED"))
+        Err(Error::Label(bee_core::LabelError::HopAuthNotInstalled))
     ));
 }
 

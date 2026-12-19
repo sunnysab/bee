@@ -39,7 +39,7 @@ struct PreparedTransmit<'a> {
 impl Node {
     pub(super) fn pmtu_bounds(&self, key: PmtuKey, now: u64) -> Result<(u16, u16)> {
         if self.udp_pmtu_key(key.peer, key.endpoint, now) != Some(key) {
-            return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
+            return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
         }
         let peer_max = self.pmtu_capability(key).ok_or(Error::Transport(
             bee_core::TransportError::PmtuNotNegotiated,
@@ -268,7 +268,7 @@ impl Node {
         let (publication, control_expires) = if kind == FrameKind::Control {
             let frame = bee_wire::envelope::SignedFrame::decode(bytes, control_limit)?;
             if frame.network != &bee_core::SessionScope::Member(self.trust.network).bytes() {
-                return Err(Error::Invalid("NETWORK_DENIED"));
+                return Err(Error::Path(bee_core::PathError::NetworkDenied));
             }
             self.trust
                 .member(&bee_core::identity::node_id(frame.origin_public))?;
@@ -308,7 +308,7 @@ impl Node {
             let packet = bee_wire::pmtu::Packet::decode(bytes)?;
             let key = self
                 .udp_pmtu_key(next, endpoint, now)
-                .ok_or(Error::Invalid("INGRESS_NOT_VALIDATED"))?;
+                .ok_or(Error::Rpc(bee_core::RpcFailure::NotAuthorized))?;
             let peer_max = match packet.kind() {
                 bee_wire::pmtu::Kind::Request => self.pmtu_capability(key),
                 bee_wire::pmtu::Kind::Ack => self.local_pmtu_capability(key),
@@ -343,14 +343,14 @@ impl Node {
             .transports
             .neighbors
             .get(&next)
-            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+            .ok_or(Error::Path(bee_core::PathError::NoNeighbor))?;
         if !neighbor.endpoints.contains(&address) {
-            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+            return Err(Error::Path(bee_core::PathError::UnknownEndpoint));
         }
         if !endpoint.tcp
             && self.transports.udp_local(endpoint.socket)?.is_ipv6() != address.is_ipv6()
         {
-            return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
+            return Err(Error::Path(bee_core::PathError::SocketFamilyMismatch));
         }
         let (key, payload) = if endpoint.tcp {
             (None, UdpPayload::Metered(bytes))
@@ -929,7 +929,7 @@ impl Node {
                             .session_engine
                             .hop_keys
                             .get(&(peer, *epoch))
-                            .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                            .ok_or(Error::Label(bee_core::LabelError::HopAuthNotInstalled))?;
                         self.path_runtime
                             .paths
                             .labels

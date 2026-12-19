@@ -1995,7 +1995,11 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         if bytes.len() > bee_wire::DATA_FRAME_MAX {
-            return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
+            return Err(bee_core::DecodeError::OutOfRange {
+                field: "peering datagram length",
+                actual: bytes.len() as u64,
+            }
+            .into());
         }
         let active = peer
             .active

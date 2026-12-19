@@ -444,7 +444,9 @@ fn endpoint(
         // must be refused. This says nothing about whether any UDP hole punching would work.
         let now = now_ms(started);
         match node.install(vec![own, peer], LEASE, WALL, now) {
-            Err(Error::Invalid("NO_NEIGHBOR")) => measured.direct_denied = Some("NO_NEIGHBOR"),
+            Err(Error::Path(bee_core::PathError::NoNeighbor)) => {
+                measured.direct_denied = Some("NO_NEIGHBOR")
+            }
             Err(error) => {
                 return Err(Outcome::Failed(
                     "DIRECT_NEGATIVE",

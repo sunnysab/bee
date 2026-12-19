@@ -104,10 +104,11 @@ impl Node {
         self.path_runtime
             .path_policy_family(path, Some(arrival.address.is_ipv6()), self.id())?;
         let data_len = if matches!(mode, IngressMode::HopAuth { .. }) {
-            bytes
-                .len()
-                .checked_sub(16)
-                .ok_or(Error::Invalid("BAD_HOP_FRAME_LENGTH"))?
+            bytes.len().checked_sub(16).ok_or_else(|| {
+                Error::Decode(bee_core::DecodeError::UnexpectedEof {
+                    needed: 16 - bytes.len(),
+                })
+            })?
         } else {
             bytes.len()
         };
@@ -116,7 +117,7 @@ impl Node {
                 if let IngressMode::HopAuth { epoch } = mode
                     && !self.session_engine.hop_keys.contains_key(&(next, epoch))
                 {
-                    return Err(Error::Invalid("HOP_KEY_NOT_FOUND"));
+                    return Err(Error::Label(bee_core::LabelError::HopAuthNotInstalled));
                 }
                 let len = data_len
                     + if matches!(mode, IngressMode::HopAuth { .. }) {
@@ -154,7 +155,7 @@ impl Node {
                     return Err(Error::Transport(bee_core::TransportError::InboxLimited));
                 }
                 if !self.session_engine.sessions.contains_key(&(source, epoch)) {
-                    return Err(Error::Invalid("SESSION_NOT_FOUND"));
+                    return Err(Error::Path(bee_core::PathError::NoSession));
                 }
                 None
             }
@@ -257,7 +258,7 @@ impl Node {
                             .session_engine
                             .hop_keys
                             .get(&(next, epoch))
-                            .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                            .ok_or(Error::Label(bee_core::LabelError::HopAuthNotInstalled))?;
                         let tag = key.send.tag(path, generation, &bytes[..data_len])?;
                         if bytes.len() == data_len + 16 {
                             bytes[data_len..].copy_from_slice(&tag);
@@ -279,7 +280,7 @@ impl Node {
                     .session_engine
                     .sessions
                     .get_mut(&(source, epoch))
-                    .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?
+                    .ok_or(Error::Path(bee_core::PathError::NoSession))?
                     .decrypt_checked(&bytes[..data_len], checked)?;
                 let packet = match decoded {
                     E2ePayload::Packet(packet) => packet,
@@ -303,7 +304,7 @@ impl Node {
                     }
                     E2ePayload::Bench(message) => {
                         if !matches!(mode, IngressMode::HopAuth { .. }) {
-                            return Err(Error::Invalid("HOP_AUTH_REQUIRED"));
+                            return Err(Error::Label(bee_core::LabelError::HopAuthNotInstalled));
                         }
                         #[cfg(any(target_os = "linux", windows))]
                         {
@@ -550,7 +551,7 @@ impl Node {
                 self.path_runtime
                     .paths
                     .hops(path)
-                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?,
+                    .ok_or(Error::Path(bee_core::PathError::NoPath))?,
                 now,
             )?;
         }
@@ -564,7 +565,7 @@ impl Node {
         self.transports
             .neighbors
             .get(&route.next)
-            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+            .ok_or(Error::Path(bee_core::PathError::NoNeighbor))?;
         let endpoint = self.ready_data_endpoint(route.next, now, ipv6)?;
         #[cfg(target_os = "linux")]
         if options.peering.is_some() && endpoint.tcp {
@@ -580,7 +581,7 @@ impl Node {
             .session_engine
             .sessions
             .get(&(route.peer, route.epoch))
-            .ok_or(Error::Invalid("SESSION_NOT_FOUND"))?;
+            .ok_or(Error::Path(bee_core::PathError::NoSession))?;
         let work =
             session.prepare_packet(packet, route.label, ttl, budget, hop_auth, now / 1000)?;
         let hop = match route.mode {
@@ -590,7 +591,7 @@ impl Node {
                     .session_engine
                     .hop_keys
                     .get(&(route.next, epoch))
-                    .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?
+                    .ok_or(Error::Label(bee_core::LabelError::HopAuthNotInstalled))?
                     .send,
             )),
         };
@@ -701,7 +702,7 @@ impl Node {
             .validated_until(route.next, endpoint)
             .is_none_or(|until| until <= now)
         {
-            return Err(Error::Invalid("NO_VALIDATED_TRANSPORT"));
+            return Err(Error::Path(bee_core::PathError::NoValidatedPath));
         }
         self.path_runtime
             .path_metrics

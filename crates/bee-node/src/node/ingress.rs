@@ -144,7 +144,7 @@ impl Node {
         };
         let local = self.transports.udp_local(socket_index)?;
         if local.is_ipv6() != address.is_ipv6() {
-            return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
+            return Err(Error::Path(bee_core::PathError::SocketFamilyMismatch));
         }
         if let Some(result) = self.peering_datagram(arrival, local, &kind, bytes, (wall, now)) {
             if defer_charge && result.is_err() {
@@ -203,7 +203,10 @@ impl Node {
                     bee_wire::DATA_FRAME_MIN
                 };
                 if bytes.len() > limit {
-                    return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
+                    return Err(Error::Decode(bee_core::DecodeError::OutOfRange {
+                        field: "datagram length",
+                        actual: bytes.len() as u64,
+                    }));
                 }
                 #[cfg(target_os = "linux")]
                 self.native_io
@@ -216,16 +219,16 @@ impl Node {
                 bee_wire::hop_fields(bytes)?;
                 if cookie_admission {
                     if arrival.tcp {
-                        return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
+                        return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                     }
                     return self.rebind_observe(socket_index, address, bytes, wall, now);
                 }
-                let peer = known.ok_or(Error::Invalid("UNKNOWN_ENDPOINT"))?;
+                let peer = known.ok_or(Error::Path(bee_core::PathError::UnknownEndpoint))?;
                 self.trust.member(&peer)?;
                 if !validated
                     || (arrival.tcp && !self.transports.tcp[&(socket_index, address)].ready)
                 {
-                    return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
+                    return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                 }
                 let admitted = self.admit_data(
                     bytes,
@@ -249,7 +252,10 @@ impl Node {
             control_limit
         };
         if bytes.len() > limit {
-            return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
+            return Err(Error::Decode(bee_core::DecodeError::OutOfRange {
+                field: "datagram length",
+                actual: bytes.len() as u64,
+            }));
         }
         #[cfg(target_os = "linux")]
         let dynamic_udp4 = self
@@ -257,9 +263,9 @@ impl Node {
             .check_ingress(local, address, known, transport)?;
         if kind == FrameKind::Pmtu {
             if !udp_arrival || !validated || !self.transports.pmtu_platform_ready(socket_index) {
-                return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
+                return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
             }
-            let peer = known.ok_or(Error::Invalid("UNKNOWN_ENDPOINT"))?;
+            let peer = known.ok_or(Error::Path(bee_core::PathError::UnknownEndpoint))?;
             self.trust.member(&self.id())?;
             self.trust.member(&peer)?;
             self.path_runtime.check_neighbor_policy(peer)?;
@@ -269,7 +275,7 @@ impl Node {
             self.check_member_lease(peer, now, false)?;
             let key = self
                 .udp_pmtu_key(peer, arrival, now)
-                .ok_or(Error::Invalid("INGRESS_NOT_VALIDATED"))?;
+                .ok_or(Error::Rpc(bee_core::RpcFailure::NotAuthorized))?;
             let packet = bee_wire::pmtu::Packet::decode(bytes)?;
             match packet.kind() {
                 bee_wire::pmtu::Kind::Request => {
@@ -356,11 +362,14 @@ impl Node {
             )));
         }
         if matches!(kind, FrameKind::Unknown | FrameKind::Stun) {
-            return Err(Error::Invalid(if known.is_none() {
-                "UNKNOWN_ENDPOINT"
+            return Err(if known.is_none() {
+                Error::Path(bee_core::PathError::UnknownEndpoint)
             } else {
-                "BAD_TYPE"
-            }));
+                Error::Decode(bee_core::DecodeError::InvalidValue {
+                    field: "datagram type",
+                    reason: "unsupported for member ingress",
+                })
+            });
         }
         #[cfg(any(target_os = "linux", windows))]
         if udp_arrival
@@ -377,7 +386,7 @@ impl Node {
         let mut rebind = false;
         if cookie_admission {
             if kind != FrameKind::Control {
-                return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+                return Err(Error::Path(bee_core::PathError::UnknownEndpoint));
             }
             let parsed = bee_wire::envelope::SignedFrame::decode(bytes, control_limit)?;
             if parsed.network != &bee_core::SessionScope::Member(self.trust.network).bytes()
@@ -446,8 +455,17 @@ impl Node {
                     {
                         return Err(Error::Invalid("TCP_SIGNAL1_ROLE"));
                     }
-                    if noise.len() != 32 || noise.iter().all(|byte| *byte == 0) {
-                        return Err(Error::Invalid("BAD_INITIAL_NOISE"));
+                    if noise.len() != 32 {
+                        return Err(Error::Decode(bee_core::DecodeError::length(
+                            "initial Noise message",
+                            32,
+                            noise.len(),
+                        )));
+                    }
+                    if noise.iter().all(|byte| *byte == 0) {
+                        return Err(Error::Decode(bee_core::DecodeError::ZeroField {
+                            field: "initial Noise message",
+                        }));
                     }
                     self.rotate_cookies(now)?;
                     if cookie == [0; 16] {
@@ -517,7 +535,7 @@ impl Node {
         } else {
             // Rate buckets are bounded; unknown frames never allocate protocol state or elicit replies.
             if known.is_none() {
-                return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+                return Err(Error::Path(bee_core::PathError::UnknownEndpoint));
             }
         }
         // Dynamic peers are committed only after signed membership/Noise processing below.
@@ -529,7 +547,7 @@ impl Node {
             FrameKind::Control => {
                 let parsed = bee_wire::envelope::SignedFrame::decode(bytes, control_limit)?;
                 if parsed.network != &bee_core::SessionScope::Member(self.trust.network).bytes() {
-                    return Err(Error::Invalid("NETWORK_DENIED"));
+                    return Err(Error::Path(bee_core::PathError::NetworkDenied));
                 }
                 #[cfg(target_os = "linux")]
                 let mut verified_native_direct = false;
@@ -667,7 +685,7 @@ impl Node {
                         _ => false,
                     };
                     if !authenticating {
-                        return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
+                        return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                     }
                 }
                 if require_hop_auth && !initial && !solicited && !rebind && !validated {
@@ -678,7 +696,7 @@ impl Node {
                     Payload::Probe { .. } | Payload::ProbeAck { .. } | Payload::Ack { .. }
                 );
                 if !initial && !solicited && !bootstrap && !validated {
-                    return Err(Error::Invalid("INGRESS_NOT_VALIDATED"));
+                    return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                 }
                 let autonomy = matches!(
                     envelope.payload,
@@ -694,7 +712,7 @@ impl Node {
                         || !validated
                         || !self.session_engine.hop_preferred.contains_key(&peer))
                 {
-                    return Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"));
+                    return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                 }
                 if let Payload::Request(request) = &envelope.payload {
                     self.check_management_hops(&request.hops, now)?;
@@ -702,11 +720,11 @@ impl Node {
                         let source = request
                             .hops
                             .first()
-                            .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?;
+                            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
                         let target = request
                             .hops
                             .last()
-                            .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?;
+                            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
                         self.access_gate.check_node_acl(
                             view,
                             *source,
@@ -744,7 +762,7 @@ impl Node {
                     .policy_control_family(&envelope.payload, self.id())?
                     .is_some_and(|ipv6| ipv6 != address.is_ipv6())
                 {
-                    return Err(Error::Invalid("POLICY_FAMILY_DENIED"));
+                    return Err(Error::Path(bee_core::PathError::PolicyFamilyDenied));
                 }
                 if !self.replay.check(&envelope, bytes, wall)? {
                     let cached = self.responses.get(&(envelope.origin, envelope.id));
@@ -784,7 +802,7 @@ impl Node {
                     });
                     if missing_ready_ack {
                         if cached.is_some_and(|c| c.output.len() >= MAX_OUTPUTS) {
-                            return Err(Error::Invalid("RESPONSE_RESOURCE_LIMITED"));
+                            return Err(Error::Transport(bee_core::TransportError::OutputLimited));
                         }
                         let ack = self.sign_packet(
                             peer,
@@ -837,7 +855,7 @@ impl Node {
                 self.responses.retain(|_, c| c.expires > wall);
                 if !autonomy && self.responses.len() >= self.limits.responses {
                     self.replay.forget(&envelope);
-                    return Err(Error::Invalid("RESPONSE_RESOURCE_LIMITED"));
+                    return Err(Error::Transport(bee_core::TransportError::OutputLimited));
                 }
                 #[cfg(any(target_os = "linux", windows))]
                 let mut noise_precharged = false;
@@ -1091,7 +1109,7 @@ impl Node {
                 }
                 if outputs.len() > MAX_OUTPUTS {
                     self.replay.forget(&envelope);
-                    return Err(Error::Invalid("RESPONSE_RESOURCE_LIMITED"));
+                    return Err(Error::Transport(bee_core::TransportError::OutputLimited));
                 }
                 if !autonomy {
                     self.responses.insert(

@@ -304,7 +304,7 @@ impl<const N: usize> Sites<N> {
                     8,
                     now
                 ),
-                Err(bee_core::Error::Invalid("SESSION_NOT_READY"))
+                Err(bee_core::Error::Path(bee_core::PathError::NoSession))
             ));
         }
     }

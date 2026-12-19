@@ -226,7 +226,7 @@ fn ipv6_request_uses_the_same_family_socket_and_rejects_the_other() {
     // must still be the one that carries the v6 exchange.
     assert!(matches!(
         node.begin_stun(0, server, 0),
-        Err(Error::Invalid("BAD_STUN_SERVER"))
+        Err(Error::Path(bee_core::PathError::SocketFamilyMismatch))
     ));
     assert!(matches!(
         node.begin_stun(2, server, 0),
@@ -349,7 +349,7 @@ fn wrong_source_and_malformed_bodies_never_spend_the_good_pending() {
     let mut truncated = good[..12].to_vec();
     assert!(matches!(
         node.datagram_at(0, server, &mut truncated, WALL, 0, true),
-        Err(Error::Invalid("UNKNOWN_ENDPOINT"))
+        Err(Error::Path(bee_core::PathError::UnknownEndpoint))
     ));
     assert_eq!(node.resources().stun_pending, 1);
     assert_eq!(node.stats.stun_rejected, 6);
@@ -389,7 +389,13 @@ fn a_bad_mapped_address_never_becomes_an_observation() {
         let mut response = wire_stun::binding_success(&transaction, external.parse().unwrap());
         let result = node.datagram_at(0, server, &mut response, WALL, 0, true);
         assert!(
-            matches!(result, Err(Error::Invalid("BAD_STUN_MAPPED_ADDRESS"))),
+            matches!(
+                result,
+                Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                    field: "STUN mapped address",
+                    ..
+                }))
+            ),
             "{external}: {result:?}"
         );
         assert_eq!(node.resources().stun_pending, 1, "{external}");
@@ -658,20 +664,22 @@ fn a_stun_server_needs_a_unicast_shape_and_its_own_family() {
     let mut node = fixture(&["127.0.0.1:0"]);
     // A wildcard, group or port-0 server is never a target; a concrete unicast address of the
     // other family is refused by the family rule, which is what keeps one socket from naming it.
-    for server in [
-        "0.0.0.0:3478",
-        "224.0.0.1:3478",
-        "127.0.0.1:0",
-        "[::1]:3478",
-    ] {
+    for server in ["0.0.0.0:3478", "224.0.0.1:3478", "127.0.0.1:0"] {
         assert!(
             matches!(
                 node.begin_stun(0, server.parse().unwrap(), 0),
-                Err(Error::Invalid("BAD_STUN_SERVER"))
+                Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                    field: "STUN server",
+                    ..
+                }))
             ),
             "{server}"
         );
     }
+    assert!(matches!(
+        node.begin_stun(0, "[::1]:3478".parse().unwrap(), 0),
+        Err(Error::Path(bee_core::PathError::SocketFamilyMismatch))
+    ));
     assert!(matches!(
         node.begin_stun(4, "127.0.0.1:3478".parse().unwrap(), 0),
         Err(Error::Invalid("NO_SOCKET"))

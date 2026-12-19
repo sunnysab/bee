@@ -116,7 +116,7 @@ impl LocalGrantDelegation {
                     && entry.address.is_ipv4()
                     && allowed.iter().any(|p| p.contains(entry.address))
             })
-            .ok_or(Error::Invalid("PEERING_RESERVATION_REQUIRED"))?;
+            .ok_or(Error::Rpc(RpcFailure::NotFound))?;
         if d.direction == GrantPurpose::RecipientToPublisher
             && !d.gateways.is_empty()
             && !d.gateways.iter().any(|gateway| {
@@ -234,9 +234,9 @@ impl Plane {
         let ticket = enrollment
             .members
             .ticket(&peer)
-            .ok_or(Error::Invalid("PEERING_BAD_ISSUER_TICKET"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringTicketDenied))?;
         if bee_core::identity::node_id(&ticket.claims.subject) != peer {
-            return Err(Error::Invalid("PEERING_BAD_ISSUER_TICKET"));
+            return Err(Error::Rpc(RpcFailure::PeeringTicketDenied));
         }
         let member = state
             .member(&peer, wall)
@@ -350,7 +350,11 @@ impl Node {
                 .iter()
                 .any(|prior| prior.key() == item.key())
             {
-                return Err(Error::Invalid("PEERING_DUPLICATE_DELEGATION"));
+                return Err(bee_core::DecodeError::InvalidValue {
+                    field: "peering delegations",
+                    reason: "duplicate delegation",
+                }
+                .into());
             }
         }
         let plane = self.management_plane.as_mut().ok_or(Error::Governance(
@@ -367,7 +371,7 @@ impl Node {
         let service = plane
             .grants
             .as_mut()
-            .ok_or(Error::Invalid("PEERING_ISSUER_STORE_REQUIRED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringIssuerUnavailable))?;
         if service.signing.is_some() {
             return Err(Error::Rpc(RpcFailure::PeeringIssuerAlreadyEnabled));
         }
@@ -397,7 +401,7 @@ impl Node {
             .peering
             .dynamic_links
             .get(&context.bytes())
-            .ok_or(Error::Invalid("BAD_PEERING_CONTEXT"))?
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotConfigured))?
             .local_grant;
         if authority == [0; 32]
             || (authority == self.id()
@@ -520,11 +524,11 @@ impl Node {
             .peering
             .dynamic_links
             .get(&context.bytes())
-            .ok_or(Error::Invalid("BAD_PEERING_CONTEXT"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotConfigured))?;
         let renewal = link
             .renewal
             .as_ref()
-            .ok_or(Error::Invalid("PEERING_RENEWAL_NOT_CONFIGURED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotConfigured))?;
         let delegation = &renewal.delegation;
         let current = &link.local_grant;
         let view = self.grant_view(wall, now)?;

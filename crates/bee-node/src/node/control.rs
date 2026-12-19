@@ -75,7 +75,7 @@ impl Node {
                         .is_some_and(|until| until > now)
                     || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
-                    return Err(Error::Invalid("MANAGEMENT_REQUIRES_DIRECT_NEIGHBOR"));
+                    return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                 }
                 self.receive_management(ingress, message, wall, now)?;
                 Ok(Vec::new())
@@ -89,7 +89,7 @@ impl Node {
                         .is_some_and(|until| until > now)
                     || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
-                    return Err(Error::Invalid("AUTONOMY_REQUIRES_DIRECT_NEIGHBOR"));
+                    return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                 }
                 self.receive_autonomy_message(ingress, record, wall, now, Some(e.id))?;
                 Ok(Vec::new())
@@ -103,7 +103,7 @@ impl Node {
                         .is_some_and(|until| until > now)
                     || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
-                    return Err(Error::Invalid("ROUTE_REQUIRES_DIRECT_NEIGHBOR"));
+                    return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                 }
                 self.receive_route_record(ingress, record, wall, now)?;
                 Ok(Vec::new())
@@ -120,7 +120,7 @@ impl Node {
                         .is_some_and(|until| until > now)
                     || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
-                    return Err(Error::Invalid("SERVICE_REQUIRES_DIRECT_NEIGHBOR"));
+                    return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                 }
                 self.receive_service_record(
                     ingress,
@@ -133,7 +133,7 @@ impl Node {
             }
             Payload::Ack { id, .. } => {
                 if e.recipient != self.id() || e.origin != ingress {
-                    return Err(Error::Invalid("BAD_ACK"));
+                    return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                 }
                 if self.pending.get(id).is_some_and(|p| {
                     p.packet.next == ingress
@@ -154,20 +154,23 @@ impl Node {
                 ..
             } => {
                 if e.recipient != self.id() || e.origin != ingress {
-                    return Err(Error::Invalid("BAD_PROBE"));
+                    return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                 }
                 // The nil-Path/zero-candidate PROBE keeps its original lab meaning. A rebinding
                 // challenge must instead name an installed directed path this node sends on.
                 if *path != [0; 16] || *candidate != 0 {
                     if *path == [0; 16] || *candidate == 0 {
-                        return Err(Error::Invalid("BAD_PROBE"));
+                        return Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                            field: "probe path and candidate",
+                            reason: "both must be zero or both must be nonzero",
+                        }));
                     }
                     // Direct authenticated Neighbor that this node sends to on that directed path;
                     // the observed fields come from the real source, never from the payload.
                     if !self.transports.neighbors.contains_key(&ingress)
                         || !self.path_runtime.paths.sends_to(*path, ingress)
                     {
-                        return Err(Error::Invalid("PROBE_NOT_AUTHORIZED"));
+                        return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                     }
                 }
                 let (family, port, ip) = address_fields(address);
@@ -194,7 +197,7 @@ impl Node {
                 ip,
             } => {
                 if e.recipient != self.id() || e.origin != ingress {
-                    return Err(Error::Invalid("BAD_PROBE_ACK"));
+                    return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                 }
                 if *candidate != 0 || *path != [0; 16] {
                     if endpoint.tcp {
@@ -226,7 +229,7 @@ impl Node {
                         || expected.token != *challenge
                     {
                         self.stats.rebind_rejected += 1;
-                        return Err(Error::Invalid("BAD_REBIND_ACK"));
+                        return Err(Error::Rebind(bee_core::RebindError::ContextMismatch));
                     }
                     self.rebind_confirm(pending, now)?;
                     return Ok(Vec::new());
@@ -294,17 +297,22 @@ impl Node {
             }
             Payload::Candidate { entries, .. } => {
                 if e.recipient != self.id() || e.origin != ingress {
-                    return Err(Error::Invalid("BAD_CANDIDATE"));
+                    return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                 }
                 let mut staged = Vec::with_capacity(entries.len());
                 for entry in entries {
                     let candidate = socket_address(entry.family, entry.port, entry.ip)?;
-                    if entry.transport != 1
-                        || !self.transports.neighbors[&ingress]
-                            .endpoints
-                            .contains(&candidate)
+                    if entry.transport != 1 {
+                        return Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                            field: "candidate transport",
+                            reason: "only UDP candidates are supported",
+                        }));
+                    }
+                    if !self.transports.neighbors[&ingress]
+                        .endpoints
+                        .contains(&candidate)
                     {
-                        return Err(Error::Invalid("BAD_CANDIDATE"));
+                        return Err(Error::Path(bee_core::PathError::UnknownEndpoint));
                     }
                     staged.push(((ingress, entry.id), (candidate, e.expires)));
                 }
@@ -313,7 +321,7 @@ impl Node {
                     .filter(|(key, _)| !self.candidates.contains_key(key))
                     .count();
                 if self.candidates.len() + added > 128 {
-                    return Err(Error::Invalid("CANDIDATE_RESOURCE_LIMITED"));
+                    return Err(Error::Transport(bee_core::TransportError::EndpointLimited));
                 }
                 self.candidates.extend(staged);
                 Ok(Vec::new())
@@ -338,7 +346,7 @@ impl Node {
                 }
                 if e.recipient != self.id() {
                     if !self.trust.member(&self.id())?.relay {
-                        return Err(Error::Invalid("RELAY_DENIED"));
+                        return Err(Error::Access(bee_core::AccessError::RelayDenied));
                     }
                     let next = self.route_next(e.recipient)?;
                     if next == ingress {

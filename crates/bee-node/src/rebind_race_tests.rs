@@ -442,15 +442,15 @@ fn rb06_context_isolation() {
 
     // (1) A genuine signature from a member that is *not* the tuple's Peer. B is already trusted
     // and is an authenticated Neighbor of R, so only the tuple owner may complete this challenge.
-    let wrong_origin = drops(&nodes[1], DropReason::Other);
+    let wrong_peer_origin = drops(&nodes[1], DropReason::Unauthorized);
     let wrong_peer = sign_as(&mut nodes[2], network, relay, &echo, now);
     nodes[0].transports.sockets[0]
         .send_to(&wrong_peer, relay_v4)
         .unwrap();
     nodes[1].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(
-        drops(&nodes[1], DropReason::Other),
-        wrong_origin + 1,
+        drops(&nodes[1], DropReason::Unauthorized),
+        wrong_peer_origin + 1,
         "a wrong-Peer answer is refused on its origin: {:?}",
         nodes[1].stats.drop_reasons
     );

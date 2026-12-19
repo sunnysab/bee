@@ -322,7 +322,7 @@ impl Node {
         authorization.expire(wall)?;
         authorization.check_ticket(&config.ticket)?;
         if authorization.denied(&config.ticket) {
-            return Err(Error::Invalid("SELF_AUTHORIZATION_DENIED"));
+            return Err(Error::Rpc(RpcFailure::LocalMemberRevoked));
         }
         authorization.remember(config.ticket.clone(), true, true, false)?;
         let mut members = Members::new(network, config.authorities.clone())?;
@@ -615,14 +615,16 @@ impl Node {
         let ticket = Ticket::decode(&encoded)?;
         ticket.verify(self.trust.network, &state.roots, wall)?;
         if ticket.claims.revoked || &ticket.claims.subject != frame.origin_public {
-            return Err(Error::Invalid("TICKET_SUBJECT_MISMATCH"));
+            return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         let id = bee_core::identity::node_id(&ticket.claims.subject);
-        if let Some(prior) = state.members.ticket(&id)
-            && (prior.claims.revision > ticket.claims.revision
-                || (prior.claims.revision == ticket.claims.revision && prior != &ticket))
-        {
-            return Err(Error::Invalid("TICKET_REPLAY_OR_CONFLICT"));
+        if let Some(prior) = state.members.ticket(&id) {
+            if prior.claims.revision > ticket.claims.revision {
+                return Err(Error::Rpc(RpcFailure::StaleRevision));
+            }
+            if prior.claims.revision == ticket.claims.revision && prior != &ticket {
+                return Err(Error::Rpc(RpcFailure::RevisionConflict));
+            }
         }
         // The temporary public-key allowlist is not committed until proof-of-possession succeeds.
         let mut staged = self.trust.clone();

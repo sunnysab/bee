@@ -1,6 +1,6 @@
 use super::{Endpoint, HALF_OPEN_TTL_MS, Limits};
 use bee_core::{
-    EpochId, Error, NodeId, PathId, Result,
+    DecodeError, EpochId, Error, NodeId, PathId, Result,
     control::{Envelope, Payload},
     cookie::CookieKeys,
     identity::{Identity, Trust},
@@ -304,7 +304,11 @@ impl SessionEngine {
             ..
         } = &e.payload
         else {
-            return Err(Error::Invalid("BAD_SIGNAL").into());
+            return Err(Error::from(DecodeError::InvalidValue {
+                field: "handshake payload",
+                reason: "expected signal",
+            })
+            .into());
         };
         self.check_session_capacity(*mode, limits)?;
         let accepted = Accepted {
@@ -443,7 +447,13 @@ impl SessionEngine {
                 })));
                 self.handshakes.insert(*id, h);
             }
-            _ => return Err(Error::Invalid("BAD_SIGNAL_STEP").into()),
+            _ => {
+                return Err(Error::from(DecodeError::OutOfRange {
+                    field: "handshake signal step",
+                    actual: u64::from(*step),
+                })
+                .into());
+            }
         }
         Ok(accepted)
     }
@@ -492,7 +502,11 @@ impl SessionEngine {
             fragmentation,
         } = &e.payload
         else {
-            return Err(Error::Invalid("BAD_SIGNAL"));
+            return Err(DecodeError::InvalidValue {
+                field: "handshake payload",
+                reason: "expected session ready",
+            }
+            .into());
         };
         let h = self
             .handshakes
@@ -901,8 +915,14 @@ pub(super) enum ResponseAdmission {
 
 impl SessionEngine {
     pub(super) fn check_initial_noise(noise: &[u8]) -> Result<()> {
-        if noise.len() != 32 || noise.iter().all(|byte| *byte == 0) {
-            return Err(Error::Invalid("BAD_INITIAL_NOISE"));
+        if noise.len() != 32 {
+            return Err(DecodeError::length("initial Noise message", 32, noise.len()).into());
+        }
+        if noise.iter().all(|byte| *byte == 0) {
+            return Err(DecodeError::ZeroField {
+                field: "initial Noise message",
+            }
+            .into());
         }
         Ok(())
     }
@@ -1033,7 +1053,11 @@ impl SessionEngine {
             bee_wire::envelope::SignedFrame::decode(bytes, bee_wire::envelope::STREAM_MAX)?;
         let mut payload = Payload::decode(1, parsed.payload)?;
         let Payload::Signal { cookie, .. } = &mut payload else {
-            return Err(Error::Invalid("BAD_COOKIE_RETRY"));
+            return Err(DecodeError::InvalidValue {
+                field: "cookie retry payload",
+                reason: "expected signal",
+            }
+            .into());
         };
         *cookie = value;
         Ok(payload)

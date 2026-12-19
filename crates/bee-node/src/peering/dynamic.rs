@@ -389,7 +389,11 @@ fn dynamic_roles(local: GrantPurpose, remote: GrantPurpose) -> Result<(Role, Rol
     match (local, remote) {
         (PublisherToRecipient, RecipientToPublisher) => Ok((Role::Member, Role::Gateway)),
         (RecipientToPublisher, PublisherToRecipient) => Ok((Role::Gateway, Role::Member)),
-        _ => Err(Error::Invalid("BAD_PEERING_ROLE")),
+        _ => Err(bee_core::DecodeError::InvalidValue {
+            field: "peering roles",
+            reason: "grant purposes must be complementary",
+        }
+        .into()),
     }
 }
 
@@ -1638,7 +1642,9 @@ impl Node {
             wall,
         )?;
         if frame.len() > budget {
-            return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
+            return Err(Error::Transport(
+                bee_core::TransportError::PeeringMtuExceeded,
+            ));
         }
         self.send_dynamic_peering(endpoint, instance.link, &frame, now)
     }
@@ -1682,7 +1688,11 @@ impl Node {
                 usize::from(super::FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget))
                     .min(UDP_MAX);
             if bytes.len() > budget {
-                return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
+                return Err(bee_core::DecodeError::OutOfRange {
+                    field: "peering datagram length",
+                    actual: bytes.len() as u64,
+                }
+                .into());
             }
             self.native_io.check_ingress(
                 local,
@@ -2445,7 +2455,11 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringIngressNotAuthenticated));
         }
         if bytes.len() > bee_wire::DATA_FRAME_MAX {
-            return Err(Error::Invalid("DATAGRAM_TOO_LARGE"));
+            return Err(bee_core::DecodeError::OutOfRange {
+                field: "peering datagram length",
+                actual: bytes.len() as u64,
+            }
+            .into());
         }
         if self.inbox.len() + self.peering.inbox.len() >= self.limits.inbox {
             return Err(Error::Transport(bee_core::TransportError::InboxLimited));
@@ -3350,7 +3364,10 @@ mod tests {
             config.local_grant.purpose = config.trust.expected.purpose;
             assert!(matches!(
                 side.node.register_dynamic_link(config),
-                Err(Error::Invalid("BAD_PEERING_ROLE"))
+                Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                    field: "peering roles",
+                    ..
+                }))
             ));
             assert!(side.node.peering.dynamic_links.is_empty());
         }

@@ -389,14 +389,14 @@ impl Node {
         self.check_native()?;
         self.path_runtime.paths.observe_time(wall, now / 1000);
         if hops.first() != Some(&self.id()) {
-            return Err(Error::Invalid("WRONG_SOURCE"));
+            return Err(Error::Path(bee_core::PathError::NotSource));
         }
         let target = *hops.last().ok_or(Error::Invalid("EMPTY_PATH"))?;
         #[cfg(any(target_os = "linux", windows))]
         self.check_member_lease(target, now, true)?;
         let epoch = self
             .session_epoch(target)
-            .ok_or(Error::Invalid("SESSION_NOT_READY"))?;
+            .ok_or(Error::Path(bee_core::PathError::NoSession))?;
         if self.path_runtime.paths.path_count() >= self.limits.paths {
             return Err(Error::Transport(bee_core::TransportError::PathLimited));
         }
@@ -503,7 +503,7 @@ impl Node {
             return Err(Error::Access(bee_core::AccessError::RelayDenied));
         }
         let IngressMode::HopAuth { epoch: hop_epoch } = route.mode else {
-            return Err(Error::Invalid("HOP_AUTH_REQUIRED"));
+            return Err(Error::Label(bee_core::LabelError::HopAuthNotInstalled));
         };
         if self.neighbor_epoch(route.next) != Some(hop_epoch) {
             return Err(Error::Path(bee_core::PathError::StaleHopEpoch));
@@ -513,7 +513,7 @@ impl Node {
             .hop_keys
             .contains_key(&(route.next, hop_epoch))
         {
-            return Err(Error::Invalid("HOP_KEY_NOT_FOUND"));
+            return Err(Error::Label(bee_core::LabelError::HopAuthNotInstalled));
         }
         let session_ready = self
             .session_engine
@@ -523,12 +523,12 @@ impl Node {
         #[cfg(target_os = "linux")]
         let session_ready = session_ready || self.kernel_session_live(route.peer, route.epoch, now);
         if !session_ready {
-            return Err(Error::Invalid("SESSION_NOT_FOUND"));
+            return Err(Error::Path(bee_core::PathError::NoSession));
         }
         let endpoint = self.ready_data_endpoint(route.next, now, Some(ipv6))?;
         let until = self
             .validated_until(route.next, endpoint)
-            .ok_or(Error::Invalid("NO_VALIDATED_TRANSPORT"))?;
+            .ok_or(Error::Path(bee_core::PathError::NoValidatedPath))?;
         let (local_addr, remote_addr) = if endpoint.tcp {
             let edge = &self.transports.tcp[&(endpoint.socket, endpoint.address)];
             (edge.carrier.local_addr()?, edge.carrier.peer_addr()?)
@@ -539,7 +539,7 @@ impl Node {
             )
         };
         if local_addr.is_ipv6() != remote_addr.is_ipv6() {
-            return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
+            return Err(Error::Path(bee_core::PathError::SocketFamilyMismatch));
         }
         let kind = Endpoint {
             address: remote_addr,

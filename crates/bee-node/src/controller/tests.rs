@@ -2372,7 +2372,7 @@ fn missing_return_route_never_consumes_the_received_initial_noise_state() {
     let started = lab.nodes[2].stats.noise_started;
     assert!(matches!(
         lab.nodes[2].control(&envelope, relay, address, &raw, WALL + 1, 1500),
-        Err(Error::Invalid("NO_CONTROL_ROUTE"))
+        Err(Error::Path(bee_core::PathError::NoPath))
     ));
     assert!(!lab.nodes[2].session_engine.handshakes.contains_key(&hid));
     assert_eq!(lab.nodes[2].stats.noise_started, started);
@@ -2741,7 +2741,7 @@ fn parallel_member_batch_keeps_fragments_and_later_packets_in_order() {
     let sent = node.stats.wire_sent_data;
     assert!(matches!(
         node.transmit_packet(destination, &frames, 10_100),
-        Err(Error::Invalid("NO_VALIDATED_TRANSPORT"))
+        Err(Error::Path(bee_core::PathError::NoValidatedPath))
     ));
     assert_eq!(node.stats.wire_sent_data, sent);
     assert!(node.mesh_path_ready(peer, 10_100));

@@ -2897,7 +2897,7 @@ impl Node {
         now: u64,
     ) -> Result<(bee_core::membership::Members, Vec<NodeId>)> {
         if seeds.network() != self.trust.network || seeds.owner() != self.id() {
-            return Err(Error::Invalid("DISCOVERY_SEEDS_CONTEXT"));
+            return Err(Error::Store(bee_core::StoreError::DiscoverySeedsContext));
         }
         let state = self
             .enrollment
@@ -3220,7 +3220,11 @@ impl Node {
     /// The window is validated here so an out-of-range value never reaches the worker.
     pub fn rotate_discovery_secret(&mut self, overlap_ms: u64) -> Result<()> {
         if overlap_ms > super::DISCOVERY_OVERLAP_MS_MAX {
-            return Err(Error::Invalid("DISCOVERY_OVERLAP_MS_INVALID"));
+            return Err(bee_core::DecodeError::OutOfRange {
+                field: "discovery secret overlap milliseconds",
+                actual: overlap_ms,
+            }
+            .into());
         }
         let Some(discovery) = self.discovery.as_mut() else {
             return Err(Error::Discovery(bee_core::DiscoveryError::Disabled));

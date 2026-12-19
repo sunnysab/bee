@@ -247,7 +247,7 @@ impl Node {
             || !self.session_engine.handshakes.is_empty()
             || self.path_runtime.paths.path_count() != 0
         {
-            return Err(Error::Invalid("POLICY_ALREADY_STARTED"));
+            return Err(Error::Rpc(RpcFailure::Conflict));
         }
         self.path_runtime.local = policy;
         self.path_runtime.authority = authority;
@@ -1122,7 +1122,7 @@ impl Node {
         self.check_member_lease(peer, now, true)?;
         let epoch = self
             .session_epoch(peer)
-            .ok_or(Error::Invalid("SESSION_NOT_READY"))?;
+            .ok_or(Error::Path(bee_core::PathError::NoSession))?;
         let mut mtu_too_small = false;
         let stale: Vec<_> = self
             .enrollment
@@ -2395,11 +2395,11 @@ mod native_tests {
         assert_eq!(state.manager.flow_count(), 0);
         assert!(matches!(
             state.manager.ready(view, 0),
-            Err(Error::Invalid("NATIVE_CLOSED"))
+            Err(Error::Transport(bee_core::TransportError::PolicyClosed))
         ));
         assert!(matches!(
             State::new_native([1; 6], permit),
-            Err(Error::Invalid("NATIVE_CLOSED"))
+            Err(Error::Transport(bee_core::TransportError::PolicyClosed))
         ));
     }
 }

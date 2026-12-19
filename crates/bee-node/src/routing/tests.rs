@@ -213,6 +213,6 @@ fn a_route_payload_reaches_its_own_branch_not_the_unsupported_fallback() {
     // 直连邻居校验：同一份记录换个 ingress 投递仍被拒，且不依赖兜底。
     assert!(matches!(
         lab.nodes[1].control_at(&envelope, target, (endpoint, false), &[], WALL + 1, 1_500),
-        Err(Error::Invalid("ROUTE_REQUIRES_DIRECT_NEIGHBOR"))
+        Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized))
     ));
 }

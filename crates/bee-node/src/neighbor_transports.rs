@@ -892,7 +892,7 @@ impl NeighborTransports {
         rank: impl Fn(Endpoint) -> u8,
     ) -> Result<Endpoint> {
         self.select_ready_endpoint(peer, now, ipv6, |_| true, rank)
-            .ok_or(Error::Invalid("NO_VALIDATED_TRANSPORT"))
+            .ok_or(Error::Path(bee_core::PathError::NoValidatedPath))
     }
 
     fn select_ready_endpoint(
@@ -976,7 +976,7 @@ impl NeighborTransports {
                     )
                     .is_none()
                 {
-                    Error::Invalid("NO_VALIDATED_TRANSPORT")
+                    Error::Path(bee_core::PathError::NoValidatedPath)
                 } else {
                     Error::Transport(bee_core::TransportError::MtuTooSmall)
                 }
@@ -1106,9 +1106,9 @@ impl NeighborTransports {
         let n = self
             .neighbors
             .get_mut(&peer)
-            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+            .ok_or(Error::Path(bee_core::PathError::NoNeighbor))?;
         if !n.endpoints.contains(&endpoint.address) {
-            return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+            return Err(Error::Path(bee_core::PathError::UnknownEndpoint));
         }
         if n.validated.len() >= 4
             && !n
@@ -1153,7 +1153,7 @@ impl NeighborTransports {
         let neighbor = self
             .neighbors
             .get_mut(&peer)
-            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+            .ok_or(Error::Path(bee_core::PathError::NoNeighbor))?;
         if neighbor.endpoints.contains(&address) {
             return Ok(());
         }
@@ -1188,7 +1188,7 @@ impl NeighborTransports {
         let neighbor = self
             .neighbors
             .get_mut(&peer)
-            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+            .ok_or(Error::Path(bee_core::PathError::NoNeighbor))?;
         if !neighbor.configured.contains(&remote) {
             return Err(Error::Invalid("UNCONFIGURED_ENDPOINT"));
         }
@@ -1216,10 +1216,10 @@ impl NeighborTransports {
         let neighbor = self
             .neighbors
             .get(&peer)
-            .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+            .ok_or(Error::Path(bee_core::PathError::NoNeighbor))?;
         let local = self.udp_local(endpoint.socket)?;
         if local.is_ipv6() != endpoint.address.is_ipv6() {
-            return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
+            return Err(Error::Path(bee_core::PathError::SocketFamilyMismatch));
         }
         if endpoint.tcp {
             let edge = self
@@ -1348,7 +1348,7 @@ impl NeighborTransports {
         budget.ok_or(if too_small {
             Error::Transport(bee_core::TransportError::MtuTooSmall)
         } else {
-            Error::Invalid("NO_NEIGHBOR")
+            Error::Path(bee_core::PathError::NoNeighbor)
         })
     }
 
@@ -1915,7 +1915,7 @@ impl NeighborTransports {
             || expected.token != challenge
         {
             stats.rebind_rejected += 1;
-            return Err(Error::Invalid("BAD_REBIND_ACK"));
+            return Err(Error::Rebind(bee_core::RebindError::ContextMismatch));
         }
         Ok(pending)
     }

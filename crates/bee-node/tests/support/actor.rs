@@ -461,7 +461,9 @@ pub(super) fn run() {
                     send = false;
                 }
                 // These readiness errors precede encryption; this is the application's next attempt.
-                Err(bee_core::Error::Invalid("NO_VALIDATED_PATH" | "SESSION_NOT_READY")) => {}
+                Err(bee_core::Error::Path(
+                    bee_core::PathError::NoValidatedPath | bee_core::PathError::NoSession,
+                )) => {}
                 Err(error) => panic!("business send failed: {error}"),
             }
         }
