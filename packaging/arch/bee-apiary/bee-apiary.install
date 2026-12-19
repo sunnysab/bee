@@ -1,13 +1,12 @@
 post_install() {
     if ! getent passwd bee >/dev/null; then
-        echo '警告：未找到 bee 账户。apiary.conf 的 "m bee apiary" 需要它；'
+        echo '警告：未找到 bee 账户。apiary.conf 需要它；'
         echo '请先安装 bee-cli，再执行：'
         echo '  sudo systemd-sysusers /usr/lib/sysusers.d/apiary.conf'
     else
         systemd-sysusers /usr/lib/sysusers.d/apiary.conf
     fi
     systemd-tmpfiles --create /usr/lib/tmpfiles.d/bee-apiary.conf
-    systemctl daemon-reload >/dev/null 2>&1 || true
 
     # pacman -U 由 sudo 发起时 SUDO_USER 仍在环境里；pkexec 则留下 PKEXEC_UID。
     # logname 查的是控制终端的登录名，作为 root 直接装包时的最后兜底。
@@ -26,8 +25,8 @@ post_install() {
         login_user=
     fi
 
-    echo 'Apiary 已安装，但桥未启用、未启动。'
-    echo '把需要运行 Apiary 的用户加入 apiary 组（重新登录后生效）：'
+    echo 'Apiary 已安装，直接读取 /etc/bee/networks.d 并连接成员/admin socket。'
+    echo '把需要运行 Apiary 的用户加入 apiary 组（重新登录后生效），以读取 admin 密钥：'
     if [[ -n $login_user ]]; then
         echo "  sudo usermod -aG apiary $login_user"
     else
@@ -35,9 +34,12 @@ post_install() {
         echo '（安装时未检测到登录用户；可在自己的图形会话里执行上面的命令）'
     fi
     echo '也可以在 Apiary 界面点击「加入 apiary 组」，经管理员授权后自动完成。'
-    echo '然后启用桥：'
-    echo '  sudo systemctl enable --now bee-apiary.socket'
     echo '管理密钥与成员配置见 /usr/share/doc/bee-apiary/apiary-install.md。'
+}
+
+pre_upgrade() {
+    # 旧版 bee-apiary 可能安装过特权桥单元；升级时先停掉，避免继续监听旧 socket。
+    systemctl disable --now bee-apiary.socket bee-apiary.service >/dev/null 2>&1 || true
 }
 
 post_upgrade() {
@@ -49,6 +51,5 @@ pre_remove() {
 }
 
 post_remove() {
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    echo '已移除 Apiary。apiary 组、/run/apiary 与 /var/lib/bee/apiary 保留。'
+    echo '已移除 Apiary。apiary 组、/var/lib/bee/apiary 与成员配置保留。'
 }

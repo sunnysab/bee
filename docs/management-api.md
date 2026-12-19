@@ -219,7 +219,7 @@ Rust 客户端的 `Client::status()` 返回完整 `NodeStatusResponse`，平台�
 
 `root` 为假表示这把密钥只能提交其授权范围内的动作；界面据此提示「非治理根」而不是隐藏入口。`grants` 只含自有条目，因此不能用它枚举能力表——那需要 `management.capabilities`。
 
-**取作者序号用 `management.self`，不要用 `management.head {author_public}`。** 桥把 `management.head` 固定在成员 socket 上（免认证直通），并在转发前本地拒绝 `author_public`/`capability_proof` 两个参数，所以经桥调用 `head {author_public}` 永远拿不到序号。`management.self` 对任何已认证 admin 都返回自己的 `next_author_seq`，覆盖同一用途，且不需要额外参数。
+**取作者序号用 `management.self`，不要用 `management.head {author_public}`。** Apiary 把 `management.head` 固定在成员 socket 上（免认证直通），并在转发前本地拒绝 `author_public`/`capability_proof` 两个参数，所以经 Apiary 调用 `head {author_public}` 永远拿不到序号。`management.self` 对任何已认证 admin 都返回自己的 `next_author_seq`，覆盖同一用途，且不需要额外参数。
 
 ### 成员治理
 

@@ -228,24 +228,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bee-apiary-bridge"
-version = "0.4.0"
-dependencies = [
- "base64",
- "bee-apiary-core",
- "bee-core",
- "bee-local-config",
- "ed25519-dalek",
- "futures-util",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.11.2",
- "tokio",
- "zeroize",
-]
-
-[[package]]
 name = "bee-apiary-core"
 version = "0.4.0"
 dependencies = [

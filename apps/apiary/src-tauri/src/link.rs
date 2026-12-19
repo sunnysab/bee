@@ -8,7 +8,7 @@
 //! 的编解码、期限与错误码复用 [`bee_apiary_core::rpc`]。
 
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -73,11 +73,6 @@ impl DirectLink {
             registry: registry.into(),
             member_cache: Arc::new(MemberCache::default()),
         }
-    }
-
-    /// 实际使用的网络注册表目录。
-    pub fn registry(&self) -> &Path {
-        &self.registry
     }
 
     /// 有界探测：读取注册表并枚举网络。

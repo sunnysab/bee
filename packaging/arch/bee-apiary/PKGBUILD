@@ -7,7 +7,7 @@ pkgdesc='Apiary desktop management GUI for Bee Mesh'
 arch=('x86_64')
 url='https://github.com/sunnysab/bee'
 license=('GPL-3.0-only')
-# bee-cli 提供 bee 账户、/run/bee/*.sock 与 bee.service；polkit 授权 join-group
+# bee-cli 提供 bee 账户、成员/admin socket 与 bee 服务；polkit 授权 join-group
 # action；shadow 提供助手用的 usermod；其余是 Tauri 二进制的直接 NEEDED .so 所属包。
 depends=('bee-cli' 'systemd' 'polkit' 'shadow' 'gtk3' 'webkit2gtk-4.1'
          'glib2' 'gdk-pixbuf2' 'cairo' 'dbus' 'libsoup3')
@@ -17,8 +17,7 @@ install=bee-apiary.install
 # 全部 source 都是 prepare.sh 从仓库复制来的常规文件（不是符号链接：本仓库的
 # core.symlinks=false 会在新检出里把链接变成内容为路径的文本文件）。散列只从
 # prepare.sh 生成的 SOURCES 读取，未刷新副本时 makepkg 直接失败而不是静默打包旧内容。
-source=('apiary' 'bee-apiary-bridge' 'bee-apiary.socket' 'bee-apiary.service'
-        'apiary.conf' 'bee-apiary.conf'
+source=('apiary' 'apiary.conf' 'bee-apiary.conf'
         'io.github.sunnysab.apiary.policy' 'join-group' 'apiary.desktop'
         '32x32.png' '128x128.png' '256x256.png' '512x512.png' 'apiary.svg'
         'apiary-install.md' 'LICENSE')
@@ -28,9 +27,7 @@ if [[ ! -f SOURCES ]]; then
 fi
 sum_of() { awk -v f="$1" '$2 == f { print $1 }' SOURCES; }
 # 与 source 数组同序。
-sha256sums=("$(sum_of apiary)" "$(sum_of bee-apiary-bridge)" \
-            "$(sum_of bee-apiary.socket)" "$(sum_of bee-apiary.service)" \
-            "$(sum_of apiary.conf)" "$(sum_of bee-apiary.conf)" \
+sha256sums=("$(sum_of apiary)" "$(sum_of apiary.conf)" "$(sum_of bee-apiary.conf)" \
             "$(sum_of io.github.sunnysab.apiary.policy)" "$(sum_of join-group)" \
             "$(sum_of apiary.desktop)" \
             "$(sum_of 32x32.png)" "$(sum_of 128x128.png)" \
@@ -40,13 +37,6 @@ sha256sums=("$(sum_of apiary)" "$(sum_of bee-apiary-bridge)" \
 
 package() {
     install -Dm755 "$srcdir/apiary" "$pkgdir/usr/bin/apiary"
-    install -Dm755 "$srcdir/bee-apiary-bridge" \
-        "$pkgdir/usr/local/libexec/bee/bee-apiary-bridge"
-
-    install -Dm644 "$srcdir/bee-apiary.socket" \
-        "$pkgdir/usr/lib/systemd/system/bee-apiary.socket"
-    install -Dm644 "$srcdir/bee-apiary.service" \
-        "$pkgdir/usr/lib/systemd/system/bee-apiary.service"
     install -Dm644 "$srcdir/apiary.conf" "$pkgdir/usr/lib/sysusers.d/apiary.conf"
     install -Dm644 "$srcdir/bee-apiary.conf" "$pkgdir/usr/lib/tmpfiles.d/bee-apiary.conf"
     install -Dm644 "$srcdir/io.github.sunnysab.apiary.policy" \

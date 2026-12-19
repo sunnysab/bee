@@ -179,8 +179,8 @@ check_account() {
 }
 
 check_state_dir() {
-    [[ -d $state_dir && ! -L $state_dir && $(stat -c '%u:%g:%a' -- "$state_dir") == "$uid:$gid:700" ]] ||
-        fail "持久目录必须为 bee 服务账户及其主组所有的 0700 普通目录：$state_dir"
+    [[ -d $state_dir && ! -L $state_dir && $(stat -c '%u:%g:%a' -- "$state_dir") == "$uid:$gid:711" ]] ||
+        fail "持久目录必须为 bee 服务账户及其主组所有的 0711 普通目录：$state_dir"
 }
 
 check_member_dir() {
@@ -410,7 +410,7 @@ if (( ! account_exists )); then
     check_account
 fi
 if (( ! state_exists )); then
-    install -d -o "$uid" -g "$gid" -m 0700 -- "$state_dir"
+    install -d -o "$uid" -g "$gid" -m 0711 -- "$state_dir"
 fi
 check_state_dir
 

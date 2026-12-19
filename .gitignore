@@ -32,7 +32,6 @@ __pycache__/
 /packaging/arch/bee-cli/bee-aarch64
 /packaging/arch/bee-cli/SOURCES
 /packaging/arch/bee-apiary/apiary
-/packaging/arch/bee-apiary/bee-apiary-bridge
 /packaging/arch/bee-apiary/SOURCES
 
 # OpenPencil 设计稿（本地）

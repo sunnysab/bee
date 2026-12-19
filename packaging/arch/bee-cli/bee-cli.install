@@ -23,7 +23,7 @@ verify_directories() {
 /etc/bee root:root 755
 /etc/bee/networks.d root:root 755
 /etc/bee/member bee:bee 700
-/var/lib/bee bee:bee 700
+/var/lib/bee bee:bee 711
 /run/bee bee:bee 755
 PATHS
     return "$failed"

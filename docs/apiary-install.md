@@ -1,23 +1,22 @@
 # 安装 Apiary 桌面管理端
 
-Apiary 是 Bee 的图形管理端。桌面进程通过本机 `/run/apiary/apiary.sock` 连接管理桥；桥按注册项访问对应成员的控制 socket 和管理 socket，不在界面进程中运行成员。桥不生成管理密钥，也不管理成员进程的生命周期。
+Apiary 是 Bee 的图形管理端。桌面进程直接读取 `/etc/bee/networks.d` 的公开注册项，按需连接对应成员的控制 socket 和管理 socket；不在界面进程中运行成员，也不经过后台桥进程。Apiary 不生成、不轮换管理密钥，也不管理成员进程的生命周期。
 
 ## 前提
 
-准备运行中的本机成员、管理桥及桌面程序。成员的 `admin_socket` 与 `admin_public_key` 必须成对配置；管理密钥由桥运行用户读取，并须满足文件属主及权限要求。管理密钥对应的身份还需要治理授权，详见[管理 API](management-api.md)。成员本身按[部署指南](deployment.md)配置。
+准备运行中的本机成员和桌面程序。成员配置里的 `admin_socket` 与 `admin_public_key` 必须成对存在；注册项需要列出成员 socket、管理 socket、管理公钥和签名密钥路径。管理密钥由 `bee` 或 root 所有、属组为 `apiary`、权限为 `0640`（或 `0440`），其他用户无权限；密钥目录 `/var/lib/bee/apiary` 为 `bee:apiary 0750`，父目录 `/var/lib/bee` 为 `0711` 以便 `apiary` 组穿越。管理密钥对应的身份还需要治理授权，详见[管理 API](management-api.md)。成员本身按[部署指南](deployment.md)配置。
 
-在使用 systemd 的 Linux 桌面上，随桥提供的 socket 单元监听 `/run/apiary/apiary.sock`，并在有客户端连接时启动单个桥进程并发服务所有已注册网络。登录用户需要 `apiary` 组访问权限；管理员可执行：
+成员与管理 socket 允许本机用户连接，但 admin 读取和写操作仍需私钥签名。登录用户必须属于 `apiary` 组才能读取 admin 密钥；管理员可执行：
 
 ```bash
 sudo usermod -aG apiary "$USER"
-sudo systemctl enable --now bee-apiary.socket
 ```
 
-重新登录后组关系生效。桥服务用户需要能够读取签名密钥；成员/admin socket 已允许本机用户连接，但 admin 写操作仍需私钥签名，确认 GUI 用户被授予桥访问权限后再加入组。
+重新登录后组关系生效。不要向不受信用户授予 `apiary` 组。
 
 ## 注册网络
 
-桥从 `/etc/bee/networks.d` 读取本机网络。目录为 `root:root 0755`，只放注册项，文件为 `root:root 0644` 且不能是符号链接。以网络短名 `office` 为例，入网时指定 `--instance office`，创建 `/etc/bee/networks.d/office.toml`：
+Apiary 从 `/etc/bee/networks.d` 读取本机网络。目录为 `root:root 0755`，只放注册项，文件为 `root:root 0644` 且不能是符号链接。以网络短名 `office` 为例，入网时指定 `--instance office`，创建 `/etc/bee/networks.d/office.toml`：
 
 ```toml
 instance = "office"
@@ -25,14 +24,38 @@ name = "办公网络"
 network = "0123456789ab"
 member_config = "/etc/bee/member/office/member.toml"
 member_socket = "/run/bee/office/member.sock"
-signer_file = "/etc/bee/member/office/admin.key"
+admin_socket = "/run/bee/office/admin.sock"
+admin_public_key = "<成员配置中的 admin_public_key>"
+signer_file = "/var/lib/bee/apiary/admin.key"
 ```
 
-将 `network` 替换为成员票据对应的 12 位小写十六进制网络标识。`member_socket` 应与成员配置的 `control_socket` 一致，普通用户的 CLI 用它选择控制入口。管理入口另在成员配置中指定，例如 `admin_socket = "/run/bee/office/admin.sock"`。`signer_file` 可省略；省略时需要签名的操作不可用。密钥由桥用户所有，不能向组或其他用户开放。桥核对密钥与成员配置的管理公钥。
+将 `network` 替换为成员票据对应的 12 位小写十六进制网络标识。`member_socket` 应与成员配置的 `control_socket` 一致，普通用户的 CLI 用它选择控制入口；`admin_socket` 与 `admin_public_key` 必须与成员配置一致。注册项里的 `admin_socket` 与 `admin_public_key` 必须成对出现。`signer_file` 可省略，但省略时只有成员 socket 的公开读取可用，admin 读取和写操作会报 `SIGNER_UNAVAILABLE`。Apiary 会核对签名密钥的公钥与 `admin_public_key` 一致。
+
+## 准备 admin 密钥
+
+Apiary 只读取密钥，不创建也不轮换。用 bee 自己的身份工具生成独立的 Ed25519 身份，再把它设为 apiary 组可读：
+
+```bash
+sudo install -d -o bee -g apiary -m 0750 /var/lib/bee/apiary
+sudo -u bee bee identity create /var/lib/bee/apiary/admin.key
+sudo chgrp apiary /var/lib/bee/apiary/admin.key
+sudo chmod 0640 /var/lib/bee/apiary/admin.key
+sudo -u bee bee identity show /var/lib/bee/apiary/admin.key   # 取 public
+```
+
+文件是 `bee identity create` 的 132 字节私有身份格式（`KEYS` + Ed25519 种子 + Noise 密钥 + 摘要），Apiary 也接受 32 字节裸 Ed25519 种子文件；Apiary 只使用其中的 Ed25519 种子。把 `public` 写入成员配置的 `admin_public_key` 并保持注册项一致，然后重启对应成员实例。密钥缺失、未指定、属主/属组/权限不符或损坏时，读操作照常，写操作返回 `SIGNER_UNAVAILABLE`，`apiary.health` 给出 `signer_state`。
+
+如果网络已经使用治理根身份或成员配置的受保护签名身份作为 `admin_public_key`，可保留成员配置中的原签名文件及其 `0600` 权限不变，把同一个身份文件复制到 `/var/lib/bee/apiary/admin.key` 后再按上面的属组和权限设置；不要放宽原签名文件的权限，也不要改动成员配置的 `[management].signer_file`。
 
 ## 验证
 
-启动成员并确保桥 socket 已启用后，以有权限的桌面用户运行 `apiary`。可用 `apiary.upstreams` 查看注册项及错误；注册表为空时没有可用上游，多个上游启用时请求须指定 `upstreamId`。成员 socket 不可达时检查 socket 路径和目录权限；签名不可用时核对密钥路径、权限、公钥和治理授权。桥的协议与方法白名单见[桥说明](../crates/bee-apiary-bridge/README.md)。
+启动成员后，以属于 `apiary` 组的桌面用户运行 `apiary`。`apiary_info` / `apiary.upstreams` 返回注册项及逐项错误；注册表为空时没有可用上游，多个上游启用时请求须指定 `upstreamId`。成员 socket 不可达时检查 socket 路径和目录权限；签名不可用时核对密钥路径、属主、属组、权限、公钥和治理授权；admin socket 请求失败时检查成员配置的 `admin_socket`、`admin_public_key` 与治理能力。`apiary.health` 返回当前网络的成员/admin 可达性与 `signer_ready` / `signer_state` / `signer_path`。
+
+## 支持的方法
+
+Apiary 不转发未知方法。成员 socket 免认证受理的只读方法直通：`node.status`、`connectivity.status`、`management.head`、`management.op_status`、`members.get`、`acl.evaluate`。其余只读方法经 admin socket 签名：`config.get`、`config.reload_status`、`config.validate`、`management.capabilities`、`management.commits`、`management.self`、`management.connectivity_policies`、`management.wait_commit`、`members.list`、`acl.rules`、`ipam.*`、`observability.*`、`audit.list`、`services.definition_template`、`services.list`、`services.candidates`、`requests.get`、`network.export`、`proxy.status`、`exposure.status`、`guest.status`、`guest.grant_status`、`tickets.inspect`。显式允许的写方法为 `node.stop`、`node.disconnect`、`config.reload`、`management.prepare_op`、`management.submit_op`、`members.add`、`members.remove`、`services.definition_put`、`services.instance_put`、`services.policy_put`、`services.withdraw`、`tickets.issue`、`tickets.revoke`。Apiary 自己的本机方法为 `apiary.upstreams`、`apiary.health`、`apiary.sign_op`。`events.subscribe`、设备重入、访客与暴露类写操作不在直连白名单里。
+
+`apiary.sign_op {signing_input_base64}` 用当前网络注册项的 `signer_file` 对 `management.prepare_op` 返回的治理 op 签名输入做裸 Ed25519 签名，先校验签名域、网络和作者公钥与 `admin_public_key` 一致，返回 `{"signature":<128 hex>,"public":<64 hex>}`；不组装提案、不返回私钥。
 
 ## 查看数据面与跨网状态
 

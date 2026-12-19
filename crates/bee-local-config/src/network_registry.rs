@@ -1,4 +1,4 @@
-//! 本机实例注册表，供节点工具和管理桥共用。
+//! 本机实例注册表，供节点工具和 Apiary 本机管理端共用。
 use crate::protected;
 use bee_core::membership::{TICKET_LEN, Ticket};
 use serde::Deserialize;

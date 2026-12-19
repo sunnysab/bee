@@ -28,7 +28,7 @@ fi
 if (( build && cli_only )); then
     ( cd "$repo" && cargo build --release --locked -p bee-cli )
 elif (( build )); then
-    ( cd "$repo" && cargo build --release --locked -p bee-cli -p bee-apiary-bridge )
+    ( cd "$repo" && cargo build --release --locked -p bee-cli )
     ( cd "$repo/apps/apiary" && pnpm install --frozen-lockfile && \
         pnpm exec tauri build --no-bundle )
 fi
@@ -67,8 +67,6 @@ if (( cli_only )); then
     exit 0
 fi
 
-copy_source "$repo/packaging/systemd/bee-apiary.socket"   "$here/bee-apiary/bee-apiary.socket"
-copy_source "$repo/packaging/systemd/bee-apiary.service"  "$here/bee-apiary/bee-apiary.service"
 copy_source "$repo/packaging/sysusers/apiary.conf"        "$here/bee-apiary/apiary.conf"
 copy_source "$repo/packaging/tmpfiles/bee-apiary.conf"    "$here/bee-apiary/bee-apiary.conf"
 copy_source "$repo/packaging/polkit/io.github.sunnysab.apiary.policy" \
@@ -85,18 +83,15 @@ for size in 32 128 256 512; do
 done
 install -m644 -- "$repo/apps/apiary/src-tauri/icons/apiary.svg" "$here/bee-apiary/apiary.svg"
 
-bridge=$target_dir/release/bee-apiary-bridge
 apiary=${CARGO_TARGET_DIR:-$repo/apps/apiary/src-tauri/target}/release/apiary
-if [[ ! -x $bridge || ! -x $apiary ]]; then
-    printf '缺少 Apiary 或桥接程序，请运行 packaging/arch/prepare.sh --build 或使用 --cli-only。\n' >&2
+if [[ ! -x $apiary ]]; then
+    printf '缺少 Apiary 可执行文件，请运行 packaging/arch/prepare.sh --build 或使用 --cli-only。\n' >&2
     exit 1
 fi
-install -Dm755 -- "$bridge" "$here/bee-apiary/bee-apiary-bridge"
 install -Dm755 -- "$apiary" "$here/bee-apiary/apiary"
 (
     cd "$here/bee-apiary"
-    sha256sum apiary bee-apiary-bridge bee-apiary.socket bee-apiary.service \
-        apiary.conf bee-apiary.conf \
+    sha256sum apiary apiary.conf bee-apiary.conf \
         io.github.sunnysab.apiary.policy join-group apiary.desktop \
         apiary-install.md 32x32.png 128x128.png 256x256.png 512x512.png apiary.svg \
         LICENSE > SOURCES

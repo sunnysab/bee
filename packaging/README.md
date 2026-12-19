@@ -16,7 +16,7 @@ makensis -WX packaging/windows/installer.nsi
 
 输出为 `target/x86_64-pc-windows-msvc/release/bee-cli-windows-x64-setup.exe`。以管理员身份运行，安装到 `C:\Program Files\Bee`（以系统的 Program Files 为准）。用 `& "$env:ProgramFiles\Bee\bee.exe" version` 核对。安装程序不修改 PATH，不启动成员，也不安装驱动；host 模式的 Wintun 和权限要求见 [Windows 前台成员](../docs/member-daemon.md#windows-前台成员)。
 
-`makensis -WX -DAPIARY packaging/windows/installer.nsi` 使用 `apps\apiary\src-tauri\target\x86_64-pc-windows-msvc\release\apiary.exe`，在同目录生成 `apiary-windows-x64-setup.exe`，安装到 `$env:ProgramFiles\Apiary` 并创建开始菜单快捷方式。此入口只封装已有的独立 Windows 可执行文件，不移植或安装管理桥。当前仓库的桌面管理链路依赖 Linux，不能据此构建可用的 Windows Apiary；缺少产物时脚本拒绝打包。
+`makensis -WX -DAPIARY packaging/windows/installer.nsi` 使用 `apps\apiary\src-tauri\target\x86_64-pc-windows-msvc\release\apiary.exe`，在同目录生成 `apiary-windows-x64-setup.exe`，安装到 `$env:ProgramFiles\Apiary` 并创建开始菜单快捷方式。此入口只封装已有的独立 Windows 可执行文件，不移植或安装本机管理链路。当前仓库的桌面管理链路依赖 Linux，不能据此构建可用的 Windows Apiary；缺少产物时脚本拒绝打包。
 
 两种包都可在脚本名之前指定 `-DINPUT_DIR=绝对路径` 和 `-DOUTPUT_DIR=绝对路径`，目录须已存在。关闭程序再运行安装包即可覆盖更新。通过 Windows「已安装的应用」卸载，或执行安装目录下的 `Uninstall.exe`。安装和卸载支持 `/S` 静默模式。卸载只移除本产品的程序、快捷方式和卸载项，保留用户配置、身份和状态。
 
@@ -136,10 +136,11 @@ Arch 的用户态程序分成两个包，取代原来的单个 `bee`：
 | 包 | 内容 |
 | --- | --- |
 | `bee-cli` | `bee` 二进制、`bee@.service`、`bee-dns@.service`、`bee` 系统账户与 `/etc/bee`、`/etc/bee/member`、`/var/lib/bee`、`/run/bee` 的 tmpfiles、许可证 |
-| `bee-apiary` | `apiary` GUI、`bee-apiary-bridge`、`bee-apiary.socket`、`bee-apiary.service`、`apiary` 组与 `/run/apiary` 的 tmpfiles、polkit 规则、`.desktop` 与各档图标、[安装指南](../docs/apiary-install.md) |
+| `bee-apiary` | `apiary` GUI、`apiary` 组与 `/var/lib/bee/apiary` 的 tmpfiles、polkit 规则、`.desktop` 与各档图标、[安装指南](../docs/apiary-install.md) |
 
-`bee-apiary` 依赖 `bee-cli`（桥以 `bee` 账户运行，`apiary.conf` 用 `m bee apiary` 建立
-组成员关系）。`bee-cli` 声明 `provides=('bee')` 与 `replaces=('bee')`：已安装旧 `bee`
+`bee-apiary` 依赖 `bee-cli`（提供 `bee` 账户、成员/admin socket 和成员服务）。`apiary.conf`
+只创建 `apiary` 组；`/var/lib/bee/apiary` 为 `bee:apiary 0750`，供 `apiary` 组读取
+权限为 `0640` 的 admin 密钥。`bee-cli` 声明 `provides=('bee')` 与 `replaces=('bee')`：已安装旧 `bee`
 的机器 `pacman -Syu` 时由 pacman 自动换成 `bee-cli`，依赖 `bee` 的第三方配方也仍被满足。
 只有一个 `PKGBUILD`、靠 `pkgname=('bee-cli' 'bee-apiary')` 多包输出会把 GUI 的
 WebKitGTK/pnpm 依赖塞进 CLI 的构建环境，两个包依赖与架构面（GUI 只有 x86_64）也不同，
@@ -164,7 +165,7 @@ packaging/arch/prepare.sh --build     # cargo build + pnpm tauri build，然后�
 ```
 
 不带参数运行 `prepare.sh` 只复制已有产物（`target/release/bee`、
-`target/release/bee-apiary-bridge`、`apps/apiary/src-tauri/target/release/apiary`）。
+`apps/apiary/src-tauri/target/release/apiary`）。
 arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；缺失时 `bee-cli`
 的 aarch64 源校验失败，不会误装 x86_64 二进制。
 
@@ -220,7 +221,7 @@ Debian 包将程序放到 `/usr/lib/bee/bee`，由 `/usr/bin/bee` 链接。模�
 
 手工安装使用 `scripts/install-bee.sh`，程序在 `/usr/local/libexec/bee/bee`，包装命令在 `/usr/local/bin/bee`。不要将手工安装与原生包混装，先用 `type -a bee` 和 `systemctl cat bee@.service` 确认实际程序和模板来源。
 
-以下以新实例 `office` 为例。安装会准备 `/etc/bee/networks.d`（root 所有，0755）、`/etc/bee/member` 和 `/var/lib/bee`（bee 所有，0700），并通过 tmpfiles 创建 `/run/bee`（bee 所有，0755）。只有在新实例目录尚不存在时才执行下面的初始化。已有实例保留身份、票据、治理状态和序号。
+以下以新实例 `office` 为例。安装会准备 `/etc/bee/networks.d`（root 所有，0755）、`/etc/bee/member` 和 `/var/lib/bee`（bee 所有，0711 以便 apiary 组穿越到受控子目录），并通过 tmpfiles 创建 `/run/bee`（bee 所有，0755）。只有在新实例目录尚不存在时才执行下面的初始化。已有实例保留身份、票据、治理状态和序号。
 
 ```bash
 set -euo pipefail

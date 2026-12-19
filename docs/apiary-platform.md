@@ -1,6 +1,6 @@
 # Apiary 平台边界
 
-Apiary 桌面端通过本机管理桥访问 Bee 成员；桥、socket 和注册表见[安装指南](apiary-install.md)。Android 界面及构建步骤见[开发与测试](development.md)。图形界面本身不证明远端成员或业务路径可用。
+Apiary 桌面端直接读取本机网络注册表并连接 Bee 成员/admin socket；socket 和注册表见[安装指南](apiary-install.md)。Android 界面及构建步骤见[开发与测试](development.md)。图形界面本身不证明远端成员或业务路径可用。
 
 `crates/bee-platform/src/platform.rs` 定义设备接入、地址与路由物化、外层 socket 初始化和平台能力报告。`AddressPlan` 包含完整版本的地址与路由，`Applied` 同时携带版本和设备代次；两者均匹配才表示该设备已应用目标版本。`Attached` 接管调用方提供的非阻塞文件描述符，不创建或配置设备。
 
