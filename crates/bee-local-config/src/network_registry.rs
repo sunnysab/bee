@@ -41,10 +41,14 @@ pub struct EntryError {
 #[derive(Debug, Clone)]
 pub struct PublicNetwork {
     pub instance: String,
+    pub name: String,
     pub network: String,
     pub enabled: bool,
     pub is_default: bool,
     pub member_socket: Option<PathBuf>,
+    pub signer_file: Option<PathBuf>,
+    pub admin_socket: Option<PathBuf>,
+    pub admin_public_key: Option<[u8; 32]>,
 }
 
 /// Valid entries and per-entry failures from one scan.
@@ -107,6 +111,10 @@ struct RawNetwork {
     member_config: PathBuf,
     #[serde(default)]
     member_socket: Option<PathBuf>,
+    #[serde(default)]
+    admin_socket: Option<PathBuf>,
+    #[serde(default)]
+    admin_public_key: Option<String>,
     #[serde(default = "enabled")]
     enabled: bool,
     #[serde(default, rename = "default")]
@@ -335,6 +343,21 @@ fn parse_raw(path: &Path, bytes: &[u8]) -> io::Result<RawNetwork> {
     {
         return Err(invalid("member_socket must be an absolute file path"));
     }
+    if raw
+        .admin_socket
+        .as_ref()
+        .is_some_and(|path| !valid_absolute(path))
+    {
+        return Err(invalid("admin_socket must be an absolute file path"));
+    }
+    if raw.admin_socket.is_some() != raw.admin_public_key.is_some() {
+        return Err(invalid(
+            "admin_socket and admin_public_key must be configured together",
+        ));
+    }
+    if let Some(text) = raw.admin_public_key.as_deref() {
+        hex::<32>(text, "admin public key")?;
+    }
     Ok(raw)
 }
 
@@ -346,12 +369,21 @@ fn valid_absolute(path: &Path) -> bool {
 
 fn parse_public(path: &Path, bytes: &[u8]) -> io::Result<PublicNetwork> {
     let raw = parse_raw(path, bytes)?;
+    let admin_public_key = raw
+        .admin_public_key
+        .as_deref()
+        .map(|text| hex::<32>(text, "admin public key"))
+        .transpose()?;
     Ok(PublicNetwork {
         instance: raw.instance,
+        name: raw.name,
         network: raw.network,
         enabled: raw.enabled,
         is_default: raw.is_default,
         member_socket: raw.member_socket,
+        signer_file: raw.signer_file,
+        admin_socket: raw.admin_socket,
+        admin_public_key,
     })
 }
 
@@ -399,6 +431,25 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
         return Err(invalid(
             "admin_socket and admin_public_key must be configured together",
         ));
+    }
+    let registry_admin = match (&raw.admin_socket, raw.admin_public_key.as_deref()) {
+        (Some(socket), Some(text)) => Some((socket.clone(), hex::<32>(text, "admin public key")?)),
+        (None, None) => None,
+        _ => {
+            return Err(invalid(
+                "admin_socket and admin_public_key must be configured together",
+            ));
+        }
+    };
+    if let Some((socket, key)) = &registry_admin {
+        if admin_socket.as_ref() != Some(socket) {
+            return Err(invalid("admin_socket does not match member configuration"));
+        }
+        if admin_public_key != Some(*key) {
+            return Err(invalid(
+                "admin_public_key does not match member configuration",
+            ));
+        }
     }
     Ok(Network {
         instance: raw.instance,
