@@ -47,3 +47,4 @@ module_exit(bee_dco_exit);
 
 MODULE_DESCRIPTION("Bee DCO 三层虚拟网卡与能力查询");
 MODULE_LICENSE("GPL");
+MODULE_ALIAS("net-pf-16-proto-16-family-bee_dco");
