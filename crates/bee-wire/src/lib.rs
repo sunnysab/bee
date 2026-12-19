@@ -5,6 +5,7 @@ pub mod cookie;
 pub mod envelope;
 pub mod fragment;
 pub mod guest;
+pub mod multicast;
 pub mod pmtu;
 pub mod stun;
 

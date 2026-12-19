@@ -13,6 +13,8 @@
 use crate::envelope::{STREAM_PAYLOAD_MAX, UDP_PAYLOAD_MAX};
 use crate::{DATA_FRAME_MAX, DATA_FRAME_MIN};
 
+pub mod multicast;
+
 pub const TCP_PAYLOAD_MAX: usize = STREAM_PAYLOAD_MAX;
 pub const MAX_HOPS: usize = 8;
 pub const MAX_CANDIDATES: usize = 16;
