@@ -1,41 +1,78 @@
 //! 多跳路径安装、租约、选择和策略的运行时失败；参数与协议格式校验仍保留在通用 Invalid。
-crate::domain_error::domain_errors! {
-    PathError,
-    AggregateNotConfigured => "AGGREGATE_NOT_CONFIGURED",
-    AggregatePacketSizeRequired => "AGGREGATE_PACKET_SIZE_REQUIRED",
-    AggregateSessionExclusive => "AGGREGATE_SESSION_EXCLUSIVE",
-    DestinationReady => "DESTINATION_READY",
-    Expired => "EXPIRED",
-    FlowResourceLimited => "FLOW_RESOURCE_LIMITED",
-    ImmutablePath => "IMMUTABLE_PATH",
-    LeaseMismatch => "LEASE_MISMATCH",
-    NativeNetworkDenied => "NATIVE_NETWORK_DENIED",
-    NetworkDenied => "NETWORK_DENIED",
-    NotOnPath => "NOT_ON_PATH",
-    NotSource => "NOT_SOURCE",
-    NotSourceRequest => "NOT_SOURCE_REQUEST",
-    NoEgressMode => "NO_EGRESS_MODE",
-    NoLabel => "NO_LABEL",
-    NoNeighbor => "NO_NEIGHBOR",
-    NoPath => "NO_PATH",
-    NoSessionEpoch => "NO_SESSION_EPOCH",
-    NoValidatedPath => "NO_VALIDATED_PATH",
-    OfferChanged => "OFFER_CHANGED",
-    OfferModeChanged => "OFFER_MODE_CHANGED",
-    PathClockRequired => "PATH_CLOCK_REQUIRED",
-    PathDead => "PATH_DEAD",
-    PathNotActive => "PATH_NOT_ACTIVE",
-    PolicyNoDirectPath => "POLICY_NO_DIRECT_PATH",
-    PolicyNoRelayPath => "POLICY_NO_RELAY_PATH",
-    ResourceLimited => "RESOURCE_LIMITED",
-    SourcePathLimit => "SOURCE_PATH_LIMIT",
-    SourceReflected => "SOURCE_REFLECTED",
-    StaleGeneration => "STALE_GENERATION",
-    StaleHopEpoch => "STALE_HOP_EPOCH",
-    StalePathRequest => "STALE_PATH_REQUEST",
-    StaleReadyView => "STALE_READY_VIEW",
-    UnsupportedPathMessage => "UNSUPPORTED_PATH_MESSAGE",
-    PolicyConflict => "POLICY_CONFLICT",
-    PolicyFamilyDenied => "POLICY_FAMILY_DENIED",
-    PolicyDirectOnly => "POLICY_DIRECT_ONLY",
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PathError {
+    #[error("aggregation is not configured")]
+    AggregateNotConfigured,
+    #[error("aggregation requires a packet size")]
+    AggregatePacketSizeRequired,
+    #[error("aggregation requires an exclusive session")]
+    AggregateSessionExclusive,
+    #[error("destination cannot receive a ready message")]
+    DestinationReady,
+    #[error("path has expired")]
+    Expired,
+    #[error("flow resource limit reached")]
+    FlowResourceLimited,
+    #[error("path is immutable")]
+    ImmutablePath,
+    #[error("path lease mismatch")]
+    LeaseMismatch,
+    #[error("native network access denied")]
+    NativeNetworkDenied,
+    #[error("network access denied")]
+    NetworkDenied,
+    #[error("node is not on the path")]
+    NotOnPath,
+    #[error("node is not the path source")]
+    NotSource,
+    #[error("invalid source path request")]
+    NotSourceRequest,
+    #[error("no egress mode available")]
+    NoEgressMode,
+    #[error("no path label available")]
+    NoLabel,
+    #[error("no path neighbor available")]
+    NoNeighbor,
+    #[error("no path available")]
+    NoPath,
+    #[error("no session epoch available")]
+    NoSessionEpoch,
+    #[error("no validated path available")]
+    NoValidatedPath,
+    #[error("path offer changed")]
+    OfferChanged,
+    #[error("path offer mode changed")]
+    OfferModeChanged,
+    #[error("path clock is required")]
+    PathClockRequired,
+    #[error("path is dead")]
+    PathDead,
+    #[error("path is not active")]
+    PathNotActive,
+    #[error("policy does not allow a direct path")]
+    PolicyNoDirectPath,
+    #[error("policy does not allow a relay path")]
+    PolicyNoRelayPath,
+    #[error("path resource limit reached")]
+    ResourceLimited,
+    #[error("source path limit reached")]
+    SourcePathLimit,
+    #[error("path was reflected to its source")]
+    SourceReflected,
+    #[error("path generation is stale")]
+    StaleGeneration,
+    #[error("hop epoch is stale")]
+    StaleHopEpoch,
+    #[error("path request is stale")]
+    StalePathRequest,
+    #[error("ready view is stale")]
+    StaleReadyView,
+    #[error("unsupported path message")]
+    UnsupportedPathMessage,
+    #[error("path policy conflict")]
+    PolicyConflict,
+    #[error("address family denied by path policy")]
+    PolicyFamilyDenied,
+    #[error("path policy permits only direct paths")]
+    PolicyDirectOnly,
 }

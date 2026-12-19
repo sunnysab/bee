@@ -1,76 +1,49 @@
 //! 主线路 DHT 后端与查询的运行时失败；引导列表和地址格式校验仍保留在通用 Invalid。
 #[derive(Debug, thiserror::Error)]
 pub enum DhtError {
-    #[error("DHT_BUILD_FAILED")]
+    #[error("failed to build DHT: {source}")]
     BuildFailed {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    #[error("DHT_ANNOUNCE_GUARD_REQUIRED")]
+    #[error("DHT announcement requires a guard")]
     AnnounceGuardRequired,
-    #[error("DHT_ANNOUNCE_NOT_PERMITTED")]
+    #[error("DHT announcement is not permitted")]
     AnnounceNotPermitted,
-    #[error("DHT_BOOTSTRAP_UNRESOLVED")]
+    #[error("DHT bootstrap address could not be resolved")]
     BootstrapUnresolved,
-    #[error("DHT_BUSY")]
+    #[error("DHT is busy")]
     Busy,
-    #[error("DHT_CANCELLED")]
+    #[error("DHT operation was cancelled")]
     Cancelled,
-    #[error("DHT_CLOSED")]
+    #[error("DHT is closed")]
     Closed,
-    #[error("DHT_CLOSE_TIMEOUT")]
+    #[error("timed out closing DHT")]
     CloseTimeout,
-    #[error("DHT_LOCAL_ADDRESS_NOT_PERMITTED")]
+    #[error("local address is not permitted in DHT")]
     LocalAddressNotPermitted,
-    #[error("DHT_MESH_ADDRESS_NOT_PERMITTED")]
+    #[error("mesh address is not permitted in DHT")]
     MeshAddressNotPermitted,
-    #[error("DHT_MESH_PORT_REFUSED")]
+    #[error("DHT refused the mesh port")]
     MeshPortRefused,
-    #[error("DHT_NATIVE_IO_FAILED")]
+    #[error("DHT native I/O failed")]
     NativeIoFailed,
-    #[error("DHT_NATIVE_IO_RETRY")]
+    #[error("DHT native I/O must be retried")]
     NativeIoRetry,
-    #[error("DHT_PUT_BUSY")]
+    #[error("DHT put is busy")]
     PutBusy,
-    #[error("DHT_PUT_CANCELLED")]
+    #[error("DHT put was cancelled")]
     PutCancelled,
-    #[error("DHT_PUT_CONCURRENCY")]
+    #[error("DHT put concurrency limit reached")]
     PutConcurrency,
-    #[error("DHT_PUT_ERROR_RESPONSE")]
+    #[error("DHT put received an error response")]
     PutErrorResponse,
-    #[error("DHT_PUT_NO_CLOSEST")]
+    #[error("DHT put found no closest nodes")]
     PutNoClosest,
-    #[error("DHT_PUT_TIMEOUT")]
+    #[error("DHT put timed out")]
     PutTimeout,
-    #[error("DHT_WAN_MISMATCH")]
+    #[error("DHT WAN address mismatch")]
     WanMismatch,
-    #[error("DHT_WAN_UNKNOWN")]
+    #[error("DHT WAN address is unknown")]
     WanUnknown,
-}
-impl DhtError {
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::BuildFailed { .. } => "DHT_BUILD_FAILED",
-            Self::AnnounceGuardRequired => "DHT_ANNOUNCE_GUARD_REQUIRED",
-            Self::AnnounceNotPermitted => "DHT_ANNOUNCE_NOT_PERMITTED",
-            Self::BootstrapUnresolved => "DHT_BOOTSTRAP_UNRESOLVED",
-            Self::Busy => "DHT_BUSY",
-            Self::Cancelled => "DHT_CANCELLED",
-            Self::Closed => "DHT_CLOSED",
-            Self::CloseTimeout => "DHT_CLOSE_TIMEOUT",
-            Self::LocalAddressNotPermitted => "DHT_LOCAL_ADDRESS_NOT_PERMITTED",
-            Self::MeshAddressNotPermitted => "DHT_MESH_ADDRESS_NOT_PERMITTED",
-            Self::MeshPortRefused => "DHT_MESH_PORT_REFUSED",
-            Self::NativeIoFailed => "DHT_NATIVE_IO_FAILED",
-            Self::NativeIoRetry => "DHT_NATIVE_IO_RETRY",
-            Self::PutBusy => "DHT_PUT_BUSY",
-            Self::PutCancelled => "DHT_PUT_CANCELLED",
-            Self::PutConcurrency => "DHT_PUT_CONCURRENCY",
-            Self::PutErrorResponse => "DHT_PUT_ERROR_RESPONSE",
-            Self::PutNoClosest => "DHT_PUT_NO_CLOSEST",
-            Self::PutTimeout => "DHT_PUT_TIMEOUT",
-            Self::WanMismatch => "DHT_WAN_MISMATCH",
-            Self::WanUnknown => "DHT_WAN_UNKNOWN",
-        }
-    }
 }

@@ -249,8 +249,8 @@ fn local_recovery_keeps_fail_closed_flags_and_compacted_root_fork_detection() {
     assert!(restored.is_unavailable());
     assert!(restored.member(&[5; 32], NOW + 100).is_none());
     assert_eq!(
-        restored.diagnostics()[0].kind.code(),
-        "MANAGEMENT_ROOT_EQUIVOCATION"
+        restored.diagnostics()[0].kind,
+        super::DiagnosticKind::RootEquivocation
     );
 }
 
@@ -699,8 +699,8 @@ fn a_latch_at_the_image_boundary_still_encodes_its_reason() {
     let restored = State::decode_store(&image, NET, root().public(), 1).unwrap();
     assert_eq!(restored.termination(), Some(super::Termination::Fork));
     assert_eq!(
-        restored.diagnostics().last().unwrap().kind.code(),
-        "MANAGEMENT_ROOT_EQUIVOCATION"
+        restored.diagnostics().last().unwrap().kind,
+        super::DiagnosticKind::RootEquivocation
     );
 }
 
@@ -884,8 +884,8 @@ fn capacity_latch_leaves_a_reason_and_a_diagnostic_across_restart() {
         Some(super::Termination::Capacity(super::CapacityKind::Unknown))
     );
     assert_eq!(
-        restored.diagnostics().last().unwrap().kind.code(),
-        "MANAGEMENT_CAPACITY"
+        restored.diagnostics().last().unwrap().kind,
+        super::DiagnosticKind::Capacity
     );
 }
 

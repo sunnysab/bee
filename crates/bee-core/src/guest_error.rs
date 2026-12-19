@@ -1,106 +1,208 @@
 //! 访客授权、凭证、链路和地址分配的失败；字段语法校验仍保留在通用 Invalid。
-crate::domain_error::domain_errors! {
-    GuestError,
-    ConsentBindingMismatch => "CONSENT_BINDING_MISMATCH",
-    ConsentHasMemberTicket => "CONSENT_HAS_MEMBER_TICKET",
-    ConsentRevisionConflictOrStale => "CONSENT_REVISION_CONFLICT_OR_STALE",
-    ConsentScopeMismatch => "CONSENT_SCOPE_MISMATCH",
-    ConsentSequenceRegression => "CONSENT_SEQUENCE_REGRESSION",
-    AddressContext => "GUEST_ADDRESS_CONTEXT",
-    AdmissionPlacement => "GUEST_ADMISSION_PLACEMENT",
-    AdmissionRequired => "GUEST_ADMISSION_REQUIRED",
-    CapClosed => "GUEST_CAP_CLOSED",
-    ChannelBindingMismatch => "GUEST_CHANNEL_BINDING_MISMATCH",
-    CommandNotAllowed => "GUEST_COMMAND_NOT_ALLOWED",
-    ConnectWorkerFailed => "GUEST_CONNECT_WORKER_FAILED",
-    ConsentPlacement => "GUEST_CONSENT_PLACEMENT",
-    ContextExpired => "GUEST_CONTEXT_EXPIRED",
-    ContextManagementStale => "GUEST_CONTEXT_MANAGEMENT_STALE",
-    ContextStale => "GUEST_CONTEXT_STALE",
-    ControlContext => "GUEST_CONTROL_CONTEXT",
-    ControlNotAllowed => "GUEST_CONTROL_NOT_ALLOWED",
-    ControlPeer => "GUEST_CONTROL_PEER",
-    CredentialDeadline => "GUEST_CREDENTIAL_DEADLINE",
-    CredentialDone => "GUEST_CREDENTIAL_DONE",
-    CredentialExpired => "GUEST_CREDENTIAL_EXPIRED",
-    CredentialNoAddresses => "GUEST_CREDENTIAL_NO_ADDRESSES",
-    CredentialPinScope => "GUEST_CREDENTIAL_PIN_SCOPE",
-    CredentialPipelined => "GUEST_CREDENTIAL_PIPELINED",
-    CredentialRollback => "GUEST_CREDENTIAL_ROLLBACK",
-    CredentialScope => "GUEST_CREDENTIAL_SCOPE",
-    CredentialUnavailable => "GUEST_CREDENTIAL_UNAVAILABLE",
-    ExactNativeSourceRequired => "GUEST_EXACT_NATIVE_SOURCE_REQUIRED",
-    ExplicitLocalMappingRequired => "GUEST_EXPLICIT_LOCAL_MAPPING_REQUIRED",
-    FrameNotAllowed => "GUEST_FRAME_NOT_ALLOWED",
-    GrantBinding => "GUEST_GRANT_BINDING",
-    GrantOrCapConflict => "GUEST_GRANT_OR_CAP_CONFLICT",
-    HandshakeDeadline => "GUEST_HANDSHAKE_DEADLINE",
-    HostClosed => "GUEST_HOST_CLOSED",
-    HostRequiresHostMode => "GUEST_HOST_REQUIRES_HOST_MODE",
-    HostUnavailable => "GUEST_HOST_UNAVAILABLE",
-    IdRevoked => "GUEST_ID_REVOKED",
-    InitialContext => "GUEST_INITIAL_CONTEXT",
-    InitialDeadline => "GUEST_INITIAL_DEADLINE",
-    InitialPipelined => "GUEST_INITIAL_PIPELINED",
-    IssuerNotCurrent => "GUEST_ISSUER_NOT_CURRENT",
-    IssuerNotCurrentMember => "GUEST_ISSUER_NOT_CURRENT_MEMBER",
-    LabelBinding => "GUEST_LABEL_BINDING",
-    LeafAddress => "GUEST_LEAF_ADDRESS",
-    LeafAddressCollision => "GUEST_LEAF_ADDRESS_COLLISION",
-    LeafAddressPending => "GUEST_LEAF_ADDRESS_PENDING",
-    LeafBinding => "GUEST_LEAF_BINDING",
-    LeafCap => "GUEST_LEAF_CAP",
-    LeafQuota => "GUEST_LEAF_QUOTA",
-    LinkAcceptRefused => "GUEST_LINK_ACCEPT_REFUSED",
-    LinkAdmissionBinding => "GUEST_LINK_ADMISSION_BINDING",
-    LinkBindingLost => "GUEST_LINK_BINDING_LOST",
-    LinkChangedAdmission => "GUEST_LINK_CHANGED_ADMISSION",
-    LinkClockRollback => "GUEST_LINK_CLOCK_ROLLBACK",
-    LinkClosed => "GUEST_LINK_CLOSED",
-    LinkCommitBinding => "GUEST_LINK_COMMIT_BINDING",
-    LinkCommitPhase => "GUEST_LINK_COMMIT_PHASE",
-    LinkConsentBinding => "GUEST_LINK_CONSENT_BINDING",
-    LinkConsentRequired => "GUEST_LINK_CONSENT_REQUIRED",
-    LinkContextBinding => "GUEST_LINK_CONTEXT_BINDING",
-    LinkControlNotAllowed => "GUEST_LINK_CONTROL_NOT_ALLOWED",
-    LinkControlPhase => "GUEST_LINK_CONTROL_PHASE",
-    LinkGrantBinding => "GUEST_LINK_GRANT_BINDING",
-    LinkHandshakeIdReuse => "GUEST_LINK_HANDSHAKE_ID_REUSE",
-    LinkInitiatorPhase => "GUEST_LINK_INITIATOR_PHASE",
-    LinkLeaseExpired => "GUEST_LINK_LEASE_EXPIRED",
-    LinkLocalIdentity => "GUEST_LINK_LOCAL_IDENTITY",
-    LinkOfferBinding => "GUEST_LINK_OFFER_BINDING",
-    LinkOfferPhase => "GUEST_LINK_OFFER_PHASE",
-    LinkOutgoingLimit => "GUEST_LINK_OUTGOING_LIMIT",
-    LinkPathCollision => "GUEST_LINK_PATH_COLLISION",
-    LinkPathExists => "GUEST_LINK_PATH_EXISTS",
-    LinkPathReadyBinding => "GUEST_LINK_PATH_READY_BINDING",
-    LinkPathReadyPhase => "GUEST_LINK_PATH_READY_PHASE",
-    LinkReadyBinding => "GUEST_LINK_READY_BINDING",
-    LinkReadyPhase => "GUEST_LINK_READY_PHASE",
-    LinkRefreshBinding => "GUEST_LINK_REFRESH_BINDING",
-    LinkRefreshPhase => "GUEST_LINK_REFRESH_PHASE",
-    LinkReleaseBinding => "GUEST_LINK_RELEASE_BINDING",
-    LinkRequestBinding => "GUEST_LINK_REQUEST_BINDING",
-    LinkRetryPhase => "GUEST_LINK_RETRY_PHASE",
-    LinkSignalAttachment => "GUEST_LINK_SIGNAL_ATTACHMENT",
-    LinkSignalPhase => "GUEST_LINK_SIGNAL_PHASE",
-    LocalConsentRequired => "GUEST_LOCAL_CONSENT_REQUIRED",
-    LocalIdentityMismatch => "GUEST_LOCAL_IDENTITY_MISMATCH",
-    LocalServiceRequired => "GUEST_LOCAL_SERVICE_REQUIRED",
-    ManagedAddressHint => "GUEST_MANAGED_ADDRESS_HINT",
-    ManagementRequired => "GUEST_MANAGEMENT_REQUIRED",
-    MappingChanged => "GUEST_MAPPING_CHANGED",
-    MappingCollision => "GUEST_MAPPING_COLLISION",
-    MemberDeadlineMissing => "GUEST_MEMBER_DEADLINE_MISSING",
-    MemberProofRequired => "GUEST_MEMBER_PROOF_REQUIRED",
-    NativeContextMismatch => "GUEST_NATIVE_CONTEXT_MISMATCH",
-    PolicyDeadlineMissing => "GUEST_POLICY_DEADLINE_MISSING",
-    PolicyNetworkMismatch => "GUEST_POLICY_NETWORK_MISMATCH",
-    PolicyRecordMissing => "GUEST_POLICY_RECORD_MISSING",
-    RateShareChanged => "GUEST_RATE_SHARE_CHANGED",
-    SequenceInitializeMismatch => "GUEST_SEQUENCE_INITIALIZE_MISMATCH",
-    SequenceRequiredOrExists => "GUEST_SEQUENCE_REQUIRED_OR_EXISTS",
-    UnrelatedMemberDisclosure => "GUEST_UNRELATED_MEMBER_DISCLOSURE",
-    UnrelatedPolicyDisclosure => "GUEST_UNRELATED_POLICY_DISCLOSURE",
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum GuestError {
+    #[error("consent binding mismatch")]
+    ConsentBindingMismatch,
+    #[error("consent includes a member ticket")]
+    ConsentHasMemberTicket,
+    #[error("consent revision conflicts or is stale")]
+    ConsentRevisionConflictOrStale,
+    #[error("consent scope mismatch")]
+    ConsentScopeMismatch,
+    #[error("consent sequence regressed")]
+    ConsentSequenceRegression,
+    #[error("invalid guest address context")]
+    AddressContext,
+    #[error("invalid guest admission placement")]
+    AdmissionPlacement,
+    #[error("guest admission is required")]
+    AdmissionRequired,
+    #[error("guest capability is closed")]
+    CapClosed,
+    #[error("guest channel binding mismatch")]
+    ChannelBindingMismatch,
+    #[error("guest command is not allowed")]
+    CommandNotAllowed,
+    #[error("guest connection worker failed")]
+    ConnectWorkerFailed,
+    #[error("invalid guest consent placement")]
+    ConsentPlacement,
+    #[error("guest context has expired")]
+    ContextExpired,
+    #[error("guest management context is stale")]
+    ContextManagementStale,
+    #[error("guest context is stale")]
+    ContextStale,
+    #[error("invalid guest control context")]
+    ControlContext,
+    #[error("guest control is not allowed")]
+    ControlNotAllowed,
+    #[error("invalid guest control peer")]
+    ControlPeer,
+    #[error("guest credential deadline exceeded")]
+    CredentialDeadline,
+    #[error("guest credential exchange is complete")]
+    CredentialDone,
+    #[error("guest credential has expired")]
+    CredentialExpired,
+    #[error("guest credential has no addresses")]
+    CredentialNoAddresses,
+    #[error("guest credential pin scope mismatch")]
+    CredentialPinScope,
+    #[error("guest credential exchange was pipelined")]
+    CredentialPipelined,
+    #[error("guest credential rollback detected")]
+    CredentialRollback,
+    #[error("invalid guest credential scope")]
+    CredentialScope,
+    #[error("guest credential is unavailable")]
+    CredentialUnavailable,
+    #[error("exact native source is required")]
+    ExactNativeSourceRequired,
+    #[error("explicit local mapping is required")]
+    ExplicitLocalMappingRequired,
+    #[error("guest frame is not allowed")]
+    FrameNotAllowed,
+    #[error("invalid guest grant binding")]
+    GrantBinding,
+    #[error("guest grant or capability conflict")]
+    GrantOrCapConflict,
+    #[error("guest handshake deadline exceeded")]
+    HandshakeDeadline,
+    #[error("guest host is closed")]
+    HostClosed,
+    #[error("guest hosting requires host mode")]
+    HostRequiresHostMode,
+    #[error("guest host is unavailable")]
+    HostUnavailable,
+    #[error("guest ID has been revoked")]
+    IdRevoked,
+    #[error("invalid initial guest context")]
+    InitialContext,
+    #[error("initial guest deadline exceeded")]
+    InitialDeadline,
+    #[error("initial guest exchange was pipelined")]
+    InitialPipelined,
+    #[error("guest issuer is not current")]
+    IssuerNotCurrent,
+    #[error("guest issuer is not a current member")]
+    IssuerNotCurrentMember,
+    #[error("invalid guest label binding")]
+    LabelBinding,
+    #[error("invalid guest leaf address")]
+    LeafAddress,
+    #[error("guest leaf address collision")]
+    LeafAddressCollision,
+    #[error("guest leaf address is pending")]
+    LeafAddressPending,
+    #[error("invalid guest leaf binding")]
+    LeafBinding,
+    #[error("invalid guest leaf capability")]
+    LeafCap,
+    #[error("guest leaf quota exceeded")]
+    LeafQuota,
+    #[error("guest link acceptance refused")]
+    LinkAcceptRefused,
+    #[error("invalid guest link admission binding")]
+    LinkAdmissionBinding,
+    #[error("guest link binding was lost")]
+    LinkBindingLost,
+    #[error("guest link admission changed")]
+    LinkChangedAdmission,
+    #[error("guest link clock rollback detected")]
+    LinkClockRollback,
+    #[error("guest link is closed")]
+    LinkClosed,
+    #[error("invalid guest link commit binding")]
+    LinkCommitBinding,
+    #[error("invalid guest link commit phase")]
+    LinkCommitPhase,
+    #[error("invalid guest link consent binding")]
+    LinkConsentBinding,
+    #[error("guest link consent is required")]
+    LinkConsentRequired,
+    #[error("invalid guest link context binding")]
+    LinkContextBinding,
+    #[error("guest link control is not allowed")]
+    LinkControlNotAllowed,
+    #[error("invalid guest link control phase")]
+    LinkControlPhase,
+    #[error("invalid guest link grant binding")]
+    LinkGrantBinding,
+    #[error("guest link handshake ID was reused")]
+    LinkHandshakeIdReuse,
+    #[error("invalid guest link initiator phase")]
+    LinkInitiatorPhase,
+    #[error("guest link lease has expired")]
+    LinkLeaseExpired,
+    #[error("invalid guest link local identity")]
+    LinkLocalIdentity,
+    #[error("invalid guest link offer binding")]
+    LinkOfferBinding,
+    #[error("invalid guest link offer phase")]
+    LinkOfferPhase,
+    #[error("guest link outgoing limit exceeded")]
+    LinkOutgoingLimit,
+    #[error("guest link path collision")]
+    LinkPathCollision,
+    #[error("guest link path already exists")]
+    LinkPathExists,
+    #[error("invalid guest link path-ready binding")]
+    LinkPathReadyBinding,
+    #[error("invalid guest link path-ready phase")]
+    LinkPathReadyPhase,
+    #[error("invalid guest link ready binding")]
+    LinkReadyBinding,
+    #[error("invalid guest link ready phase")]
+    LinkReadyPhase,
+    #[error("invalid guest link refresh binding")]
+    LinkRefreshBinding,
+    #[error("invalid guest link refresh phase")]
+    LinkRefreshPhase,
+    #[error("invalid guest link release binding")]
+    LinkReleaseBinding,
+    #[error("invalid guest link request binding")]
+    LinkRequestBinding,
+    #[error("invalid guest link retry phase")]
+    LinkRetryPhase,
+    #[error("invalid guest link signal attachment")]
+    LinkSignalAttachment,
+    #[error("invalid guest link signal phase")]
+    LinkSignalPhase,
+    #[error("local consent is required")]
+    LocalConsentRequired,
+    #[error("guest local identity mismatch")]
+    LocalIdentityMismatch,
+    #[error("local service is required")]
+    LocalServiceRequired,
+    #[error("invalid guest managed address hint")]
+    ManagedAddressHint,
+    #[error("management is required for guests")]
+    ManagementRequired,
+    #[error("guest mapping changed")]
+    MappingChanged,
+    #[error("guest mapping collision")]
+    MappingCollision,
+    #[error("guest member deadline is missing")]
+    MemberDeadlineMissing,
+    #[error("guest member proof is required")]
+    MemberProofRequired,
+    #[error("guest native context mismatch")]
+    NativeContextMismatch,
+    #[error("guest policy deadline is missing")]
+    PolicyDeadlineMissing,
+    #[error("guest policy network mismatch")]
+    PolicyNetworkMismatch,
+    #[error("guest policy record is missing")]
+    PolicyRecordMissing,
+    #[error("guest rate share changed")]
+    RateShareChanged,
+    #[error("guest sequence initialization mismatch")]
+    SequenceInitializeMismatch,
+    #[error("guest sequence is required or already exists")]
+    SequenceRequiredOrExists,
+    #[error("guest disclosure includes an unrelated member")]
+    UnrelatedMemberDisclosure,
+    #[error("guest disclosure includes an unrelated policy")]
+    UnrelatedPolicyDisclosure,
 }

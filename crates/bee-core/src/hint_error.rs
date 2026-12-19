@@ -1,9 +1,14 @@
 //! 发现 hint 的期限、数量和目录约束；hint 编解码和字段校验仍保留在通用 Invalid。
-crate::domain_error::domain_errors! {
-    HintError,
-    Expired => "HINT_EXPIRED",
-    TtlTooLong => "HINT_TTL_TOO_LONG",
-    TooMany => "TOO_MANY_HINTS",
-    DirectoryFull => "DIRECTORY_FULL",
-    NetworkMismatch => "NATIVE_NETWORK_MISMATCH",
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HintError {
+    #[error("hint has expired")]
+    Expired,
+    #[error("hint TTL is too long")]
+    TtlTooLong,
+    #[error("too many hints")]
+    TooMany,
+    #[error("hint directory is full")]
+    DirectoryFull,
+    #[error("native network mismatch")]
+    NetworkMismatch,
 }

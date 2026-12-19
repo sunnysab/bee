@@ -1,64 +1,41 @@
 //! 端口映射后端、网关与地址分配器的运行时失败；配置字段校验仍保留在通用 Invalid。
 #[derive(Debug, thiserror::Error)]
 pub enum PortMappingError {
-    #[error("PORT_MAPPING_CLIENT_FAILED")]
+    #[error("port mapping client failed")]
     ClientFailed {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    #[error("PORT_MAPPING_ALREADY_ACTIVE")]
+    #[error("port mapping is already active")]
     AlreadyActive,
-    #[error("PORT_MAPPING_AMBIGUOUS_INTERFACE")]
+    #[error("port mapping interface is ambiguous")]
     AmbiguousInterface,
-    #[error("PORT_MAPPING_BINDING_MISMATCH")]
+    #[error("port mapping binding mismatch")]
     BindingMismatch,
-    #[error("PORT_MAPPING_CLEANUP_PENDING")]
+    #[error("port mapping cleanup is pending")]
     CleanupPending,
-    #[error("PORT_MAPPING_GENERATION_EXHAUSTED")]
+    #[error("port mapping generation exhausted")]
     GenerationExhausted,
-    #[error("PORT_MAPPING_NO_GATEWAY")]
+    #[error("no port mapping gateway available")]
     NoGateway,
-    #[error("PORT_MAPPING_NO_INTERFACE")]
+    #[error("no port mapping interface available")]
     NoInterface,
-    #[error("PORT_MAPPING_NO_RUNTIME")]
+    #[error("no port mapping runtime available")]
     NoRuntime,
-    #[error("PORT_MAPPING_OBSERVATION_FAILED")]
+    #[error("port mapping observation failed")]
     ObservationFailed,
-    #[error("PORT_MAPPING_POLICY_PENDING")]
+    #[error("port mapping policy is pending")]
     PolicyPending,
-    #[error("PORT_MAPPING_POLICY_UNAVAILABLE")]
+    #[error("port mapping policy is unavailable")]
     PolicyUnavailable,
-    #[error("PORT_MAPPING_POLICY_UNKNOWN")]
+    #[error("port mapping policy is unknown")]
     PolicyUnknown,
-    #[error("PORT_MAPPING_REQUIRES_HOP_AUTH")]
+    #[error("port mapping requires hop authentication")]
     RequiresHopAuth,
-    #[error("PORT_MAPPING_SHUTDOWN_FAILED")]
+    #[error("port mapping shutdown failed")]
     ShutdownFailed,
-    #[error("PORT_MAPPING_SOCKET_AMBIGUOUS")]
+    #[error("port mapping socket is ambiguous")]
     SocketAmbiguous,
-    #[error("PORT_MAPPING_TCP_ONLY_UNSUPPORTED")]
+    #[error("TCP-only port mapping is unsupported")]
     TcpOnlyUnsupported,
-}
-impl PortMappingError {
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::ClientFailed { .. } => "PORT_MAPPING_CLIENT_FAILED",
-            Self::AlreadyActive => "PORT_MAPPING_ALREADY_ACTIVE",
-            Self::AmbiguousInterface => "PORT_MAPPING_AMBIGUOUS_INTERFACE",
-            Self::BindingMismatch => "PORT_MAPPING_BINDING_MISMATCH",
-            Self::CleanupPending => "PORT_MAPPING_CLEANUP_PENDING",
-            Self::GenerationExhausted => "PORT_MAPPING_GENERATION_EXHAUSTED",
-            Self::NoGateway => "PORT_MAPPING_NO_GATEWAY",
-            Self::NoInterface => "PORT_MAPPING_NO_INTERFACE",
-            Self::NoRuntime => "PORT_MAPPING_NO_RUNTIME",
-            Self::ObservationFailed => "PORT_MAPPING_OBSERVATION_FAILED",
-            Self::PolicyPending => "PORT_MAPPING_POLICY_PENDING",
-            Self::PolicyUnavailable => "PORT_MAPPING_POLICY_UNAVAILABLE",
-            Self::PolicyUnknown => "PORT_MAPPING_POLICY_UNKNOWN",
-            Self::RequiresHopAuth => "PORT_MAPPING_REQUIRES_HOP_AUTH",
-            Self::ShutdownFailed => "PORT_MAPPING_SHUTDOWN_FAILED",
-            Self::SocketAmbiguous => "PORT_MAPPING_SOCKET_AMBIGUOUS",
-            Self::TcpOnlyUnsupported => "PORT_MAPPING_TCP_ONLY_UNSUPPORTED",
-        }
-    }
 }

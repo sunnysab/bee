@@ -1,39 +1,31 @@
 //! 治理标识符在协议中使用固定长度字节，在文本中使用小写十六进制。
 /// 错误只携带标识符种类和失败原因，不保留输入内容。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{}", self.code())]
 pub enum IdentifierError {
+    #[error("invalid commit identifier format")]
     MalformedCommit,
+    #[error("invalid operation identifier format")]
     MalformedOperation,
+    #[error("invalid claim identifier format")]
     MalformedClaim,
+    #[error("claim identifier is all zeroes")]
     ZeroClaim,
+    #[error("invalid resource identifier format")]
     MalformedResource,
+    #[error("resource identifier is all zeroes")]
     ZeroResource,
+    #[error("invalid pool identifier format")]
     MalformedPool,
+    #[error("pool identifier is all zeroes")]
     ZeroPool,
+    #[error("invalid realm identifier format")]
     MalformedRealm,
+    #[error("realm identifier is all zeroes")]
     ZeroRealm,
+    #[error("invalid rule identifier format")]
     MalformedRule,
+    #[error("rule identifier is all zeroes")]
     ZeroRule,
-}
-
-impl IdentifierError {
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::MalformedOperation => "MANAGEMENT_BAD_OP_ID",
-            Self::MalformedCommit => "MANAGEMENT_BAD_COMMIT_ID",
-            Self::MalformedClaim => "MANAGEMENT_BAD_CLAIM_ID",
-            Self::ZeroClaim => "MANAGEMENT_ZERO_CLAIM",
-            Self::MalformedResource => "MANAGEMENT_BAD_RESOURCE_ID",
-            Self::ZeroResource => "MANAGEMENT_ZERO_RESOURCE",
-            Self::MalformedPool => "MANAGEMENT_BAD_POOL_ID",
-            Self::ZeroPool => "MANAGEMENT_ZERO_POOL",
-            Self::MalformedRealm => "MANAGEMENT_BAD_REALM_ID",
-            Self::ZeroRealm => "MANAGEMENT_ZERO_REALM",
-            Self::MalformedRule => "MANAGEMENT_BAD_RULE_ID",
-            Self::ZeroRule => "MANAGEMENT_ZERO_RULE",
-        }
-    }
 }
 
 macro_rules! identifier {

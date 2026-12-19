@@ -423,10 +423,10 @@ mod tests {
         grant
     }
 
-    fn assert_invalid<T: std::fmt::Debug>(result: Result<T>, code: &str) {
+    fn assert_invalid<T: std::fmt::Debug>(result: Result<T>, message: &str) {
         assert!(
-            matches!(&result, Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) && error.code() == code),
-            "{code}: {result:?}"
+            matches!(&result, Err(error) if matches!(error, Error::Invalid(actual) if *actual == message)),
+            "{message}: {result:?}"
         );
     }
 

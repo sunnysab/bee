@@ -1288,8 +1288,8 @@ fn author_equivocation_isolates_only_that_author() {
     ));
     assert_eq!(state.diagnostics().len(), 1);
     assert_eq!(
-        state.diagnostics()[0].kind.code(),
-        "MANAGEMENT_AUTHOR_EQUIVOCATION"
+        state.diagnostics()[0].kind,
+        DiagnosticKind::AuthorEquivocation
     );
     assert_eq!(state.head().0, 2);
     let later = forge(
@@ -1363,8 +1363,8 @@ fn root_equivocation_fails_closed() {
     ));
     assert!(state.is_unavailable());
     assert_eq!(
-        state.diagnostics()[0].kind.code(),
-        "MANAGEMENT_ROOT_EQUIVOCATION"
+        state.diagnostics()[0].kind,
+        DiagnosticKind::RootEquivocation
     );
     assert_eq!(state.head().0, 2);
     // Once unavailable, not even the genuine next commit is applied.

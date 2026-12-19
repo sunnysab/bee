@@ -24,13 +24,26 @@ fn fixture(name: &str) -> Record {
     panic!("missing fixture {name}");
 }
 
-fn assert_invalid<T>(result: Result<T>, code: &str) {
-    assert!(
-        matches!(&result, Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_) | Error::Service(_)) && error.code() == code),
-        "expected {code}"
+fn assert_invalid<T>(result: Result<T>, message: &str) {
+    let actual = match &result {
+        Err(Error::Invalid(actual)) => Some(*actual),
+        Err(Error::Rpc(failure)) => Some(failure.reason()),
+        Err(Error::Service(crate::ServiceError::Revoked)) => Some("REVOKED"),
+        Err(Error::Service(crate::ServiceError::InstanceTargetMismatch)) => {
+            Some("INSTANCE_TARGET_MISMATCH")
+        }
+        Err(Error::Service(crate::ServiceError::RegistryRestoreCapacity)) => {
+            Some("REGISTRY_RESTORE_CAPACITY")
+        }
+        _ => None,
+    };
+    assert_eq!(
+        actual,
+        Some(message),
+        "{message}: {:?}",
+        result.as_ref().err()
     );
 }
-
 fn signed(who: &Identity, kind: Kind, sequence: u64, expires: u64, body: Vec<u8>) -> Record {
     Record::signed(
         who,
@@ -249,17 +262,12 @@ fn assert_invalid_body_patches<T>(
     decode: impl Fn(&[u8]) -> Result<T>,
     cases: &[(usize, &[u8], &str)],
 ) {
-    for &(offset, bytes, code) in cases {
+    for &(offset, bytes, message) in cases {
         let mut bad = good.to_vec();
         bad[offset..offset + bytes.len()].copy_from_slice(bytes);
-        let result = decode(&bad);
-        assert!(
-            matches!(&result, Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_) | Error::Service(_)) && error.code() == code),
-            "patch at {offset} with {bytes:?}: expected {code}"
-        );
+        assert_invalid(decode(&bad), message);
     }
 }
-
 #[test]
 fn definition_body_rejects_length_count_order_ports_and_duplicates() {
     let lab = lab();

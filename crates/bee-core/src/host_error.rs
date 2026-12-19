@@ -1,93 +1,182 @@
 //! 宿主设备、路由和外部命令的运行时失败。
-crate::domain_error::domain_errors! {
-    HostError,
-    CheckDeadline => "HOST_CHECK_DEADLINE",
-    NatDeadline => "HOST_NAT_DEADLINE",
-    IpDeadline => "HOST_IP_DEADLINE",
-    OwnedIpTimeout => "OWNED_IP_TIMEOUT",
-    NamespaceChanged => "HOST_NETNS_CHANGED",
-    TunLost => "HOST_TUN_LOST",
-    TunIndex => "HOST_TUN_IFINDEX",
-    TunName => "HOST_TUN_NAME",
-    NatForeign => "HOST_NAT_FOREIGN",
-    CoexistRuleConflict => "HOST_COEXIST_RULE_CONFLICT",
-    LinkRemoved => "HOST_LINK_REMOVED",
-    LocalConflict => "HOST_LOCAL_CONFLICT",
-    RouteConflict => "HOST_ROUTE_CONFLICT",
-    OwnedRoutesVersionConflict => "OWNED_ROUTES_VERSION_CONFLICT",
-    ViewNotValidated => "HOST_VIEW_NOT_VALIDATED",
-    ChildNetAdminRequired => "HOST_CHILD_NET_ADMIN_REQUIRED",
-    CommandRefused => "HOST_COMMAND_REFUSED",
-    AddressUnplanned => "HOST_ADDRESS_UNPLANNED",
-    RouteUnplanned => "HOST_ROUTE_UNPLANNED",
-    CheckBusy => "HOST_CHECK_BUSY",
-    LinkOverrun => "HOST_LINK_OVERRUN",
-    CheckStopped => "HOST_CHECK_STOPPED",
-    SnapshotMalformed => "HOST_SNAPSHOT_MALFORMED",
-    ForwardWrite => "HOST_FORWARD_WRITE",
-    ForwardRestoreFailed => "HOST_FORWARD_RESTORE_FAILED",
-    NatSnapshotMalformed => "HOST_NAT_SNAPSHOT_MALFORMED",
-    NatSpawn => "HOST_NAT_SPAWN",
-    NatStdin => "HOST_NAT_STDIN",
-    NatList => "HOST_NAT_LIST",
-    NatWrite => "HOST_NAT_WRITE",
-    NatDelete => "HOST_NAT_DELETE",
-    LinkWatch => "HOST_LINK_WATCH",
-    LinkTruncated => "HOST_LINK_TRUNCATED",
-    LinkMalformed => "HOST_LINK_MALFORMED",
-    LinkError => "HOST_LINK_ERROR",
-    NamespaceUnavailable => "HOST_NETNS_UNAVAILABLE",
-    IpSpawn => "HOST_IP_SPAWN",
-    IpWait => "HOST_IP_WAIT",
-    IpOutput => "HOST_IP_OUTPUT",
-    IpReap => "HOST_IP_REAP",
-    IpRuleShow => "HOST_IP_RULE_SHOW",
-    IpRuleAdd => "HOST_IP_RULE_ADD",
-    IpRuleDel => "HOST_IP_RULE_DEL",
-    OwnedIpLinkUp => "OWNED_IP_LINK_UP",
-    OwnedIpAddressAdd => "OWNED_IP_ADDRESS_ADD",
-    OwnedIpAddressDel => "OWNED_IP_ADDRESS_DEL",
-    OwnedIpRouteAdd => "OWNED_IP_ROUTE_ADD",
-    OwnedIpRouteDel => "OWNED_IP_ROUTE_DEL",
-    OwnedRoutesTooLarge => "OWNED_ROUTES_TOO_LARGE",
-    HostRoutesVersionExhausted => "HOST_ROUTES_VERSION_EXHAUSTED",
-    HostRoutesStaleVersion => "HOST_ROUTES_STALE_VERSION",
-    HostRoutesContextRequired => "HOST_ROUTES_CONTEXT_REQUIRED",
-    GatewayRequiresHostMode => "GATEWAY_REQUIRES_HOST_MODE",
-    PlatformRoutesNotMaterialized => "PLATFORM_ROUTES_NOT_MATERIALIZED",
-    HostTunDescriptorMismatch => "HOST_TUN_DESCRIPTOR_MISMATCH",
-    HostTunVnetMismatch => "HOST_TUN_VNET_MISMATCH",
-    TunNotOwned => "TUN_NOT_OWNED",
-    TunNamespaceMismatch => "TUN_NAMESPACE_MISMATCH",
-    TunDeviceClosed => "TUN_DEVICE_CLOSED",
-    TunNamespaceNotHarnessChild => "TUN_NAMESPACE_NOT_HARNESS_CHILD",
-    TunUserNamespaceMismatch => "TUN_USER_NAMESPACE_MISMATCH",
-    TunNamespaceInodeMismatch => "TUN_NAMESPACE_INODE_MISMATCH",
-    TunShortWrite => "TUN_SHORT_WRITE",
-    OwnedUserNamespaceRequired => "OWNED_USER_NAMESPACE_REQUIRED",
-    OwnedNamespaceThreadFailed => "OWNED_NAMESPACE_THREAD_FAILED",
-    UnderlayRouteConflict => "HOST_UNDERLAY_ROUTE_CONFLICT",
-    EndpointsTooLarge => "HOST_ENDPOINTS_TOO_LARGE",
-    RoutesTooLarge => "HOST_ROUTES_TOO_LARGE",
-    EndpointConflict => "HOST_ENDPOINT_CONFLICT",
-    RouteLimit => "HOST_ROUTE_LIMIT",
-    NatLimit => "HOST_NAT_LIMIT",
-    ForwardLimit => "HOST_FORWARD_LIMIT",
-    AddressLimit => "HOST_ADDRESS_LIMIT",
-    EndpointLimit => "HOST_ENDPOINT_LIMIT",
-    GuestOwnedNetworkCommandFailed => "GUEST_OWNED_NETWORK_COMMAND_FAILED",
-    GuestOwnedNetworkCommandTimeout => "GUEST_OWNED_NETWORK_COMMAND_TIMEOUT",
-    GuestTunLost => "GUEST_TUN_LOST",
-    HostConfigSymlink => "HOST_CONFIG_SYMLINK",
-    HostConfigDirectory => "HOST_CONFIG_DIRECTORY",
-    HostConfigNotFile => "HOST_CONFIG_NOT_FILE",
-    HostConfigOwner => "HOST_CONFIG_OWNER",
-    HostConfigMode => "HOST_CONFIG_MODE",
-    HostConfigOpen => "HOST_CONFIG_OPEN",
-    HostExecutableSymlink => "HOST_EXECUTABLE_SYMLINK",
-    HostExecutableDirectory => "HOST_EXECUTABLE_DIRECTORY",
-    HostExecutableNotFile => "HOST_EXECUTABLE_NOT_FILE",
-    HostExecutableOwner => "HOST_EXECUTABLE_OWNER",
-    HostExecutableMode => "HOST_EXECUTABLE_MODE",
-    HostExecutableOpen => "HOST_EXECUTABLE_OPEN",
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HostError {
+    #[error("host check deadline exceeded")]
+    CheckDeadline,
+    #[error("host NAT deadline exceeded")]
+    NatDeadline,
+    #[error("host IP command deadline exceeded")]
+    IpDeadline,
+    #[error("owned IP operation timed out")]
+    OwnedIpTimeout,
+    #[error("host network namespace changed")]
+    NamespaceChanged,
+    #[error("host TUN device was lost")]
+    TunLost,
+    #[error("invalid host TUN interface index")]
+    TunIndex,
+    #[error("invalid host TUN name")]
+    TunName,
+    #[error("foreign host NAT configuration detected")]
+    NatForeign,
+    #[error("host coexistence rule conflict")]
+    CoexistRuleConflict,
+    #[error("host link was removed")]
+    LinkRemoved,
+    #[error("host local configuration conflict")]
+    LocalConflict,
+    #[error("host route conflict")]
+    RouteConflict,
+    #[error("owned routes version conflict")]
+    OwnedRoutesVersionConflict,
+    #[error("host view has not been validated")]
+    ViewNotValidated,
+    #[error("child network administrator privileges are required")]
+    ChildNetAdminRequired,
+    #[error("host command refused")]
+    CommandRefused,
+    #[error("host address was not planned")]
+    AddressUnplanned,
+    #[error("host route was not planned")]
+    RouteUnplanned,
+    #[error("host check is busy")]
+    CheckBusy,
+    #[error("host link event overrun")]
+    LinkOverrun,
+    #[error("host check stopped")]
+    CheckStopped,
+    #[error("malformed host snapshot")]
+    SnapshotMalformed,
+    #[error("failed to write host forwarding configuration")]
+    ForwardWrite,
+    #[error("failed to restore host forwarding configuration")]
+    ForwardRestoreFailed,
+    #[error("malformed host NAT snapshot")]
+    NatSnapshotMalformed,
+    #[error("failed to spawn host NAT command")]
+    NatSpawn,
+    #[error("host NAT command input failed")]
+    NatStdin,
+    #[error("failed to list host NAT rules")]
+    NatList,
+    #[error("failed to write host NAT rules")]
+    NatWrite,
+    #[error("failed to delete host NAT rules")]
+    NatDelete,
+    #[error("failed to watch host links")]
+    LinkWatch,
+    #[error("host link message was truncated")]
+    LinkTruncated,
+    #[error("malformed host link message")]
+    LinkMalformed,
+    #[error("host link error")]
+    LinkError,
+    #[error("host network namespace is unavailable")]
+    NamespaceUnavailable,
+    #[error("failed to spawn host IP command")]
+    IpSpawn,
+    #[error("failed to wait for host IP command")]
+    IpWait,
+    #[error("host IP command output failed")]
+    IpOutput,
+    #[error("failed to reap host IP command")]
+    IpReap,
+    #[error("failed to show host IP rules")]
+    IpRuleShow,
+    #[error("failed to add host IP rule")]
+    IpRuleAdd,
+    #[error("failed to delete host IP rule")]
+    IpRuleDel,
+    #[error("failed to bring up owned IP link")]
+    OwnedIpLinkUp,
+    #[error("failed to add owned IP address")]
+    OwnedIpAddressAdd,
+    #[error("failed to delete owned IP address")]
+    OwnedIpAddressDel,
+    #[error("failed to add owned IP route")]
+    OwnedIpRouteAdd,
+    #[error("failed to delete owned IP route")]
+    OwnedIpRouteDel,
+    #[error("too many owned routes")]
+    OwnedRoutesTooLarge,
+    #[error("host routes version is exhausted")]
+    HostRoutesVersionExhausted,
+    #[error("host routes version is stale")]
+    HostRoutesStaleVersion,
+    #[error("host routes context is required")]
+    HostRoutesContextRequired,
+    #[error("gateway requires host mode")]
+    GatewayRequiresHostMode,
+    #[error("platform routes have not been materialized")]
+    PlatformRoutesNotMaterialized,
+    #[error("host TUN descriptor mismatch")]
+    HostTunDescriptorMismatch,
+    #[error("host TUN virtual network mismatch")]
+    HostTunVnetMismatch,
+    #[error("TUN device is not owned")]
+    TunNotOwned,
+    #[error("TUN network namespace mismatch")]
+    TunNamespaceMismatch,
+    #[error("TUN device is closed")]
+    TunDeviceClosed,
+    #[error("TUN network namespace is not a harness child")]
+    TunNamespaceNotHarnessChild,
+    #[error("TUN user namespace mismatch")]
+    TunUserNamespaceMismatch,
+    #[error("TUN namespace inode mismatch")]
+    TunNamespaceInodeMismatch,
+    #[error("short write to TUN device")]
+    TunShortWrite,
+    #[error("owned user namespace is required")]
+    OwnedUserNamespaceRequired,
+    #[error("owned namespace thread failed")]
+    OwnedNamespaceThreadFailed,
+    #[error("host underlay route conflict")]
+    UnderlayRouteConflict,
+    #[error("too many host endpoints")]
+    EndpointsTooLarge,
+    #[error("too many host routes")]
+    RoutesTooLarge,
+    #[error("host endpoint conflict")]
+    EndpointConflict,
+    #[error("host route limit exceeded")]
+    RouteLimit,
+    #[error("host NAT limit exceeded")]
+    NatLimit,
+    #[error("host forwarding limit exceeded")]
+    ForwardLimit,
+    #[error("host address limit exceeded")]
+    AddressLimit,
+    #[error("host endpoint limit exceeded")]
+    EndpointLimit,
+    #[error("guest-owned network command failed")]
+    GuestOwnedNetworkCommandFailed,
+    #[error("guest-owned network command timed out")]
+    GuestOwnedNetworkCommandTimeout,
+    #[error("guest TUN device was lost")]
+    GuestTunLost,
+    #[error("host configuration is a symbolic link")]
+    HostConfigSymlink,
+    #[error("invalid host configuration directory")]
+    HostConfigDirectory,
+    #[error("host configuration is not a file")]
+    HostConfigNotFile,
+    #[error("invalid host configuration owner")]
+    HostConfigOwner,
+    #[error("invalid host configuration permissions")]
+    HostConfigMode,
+    #[error("failed to open host configuration")]
+    HostConfigOpen,
+    #[error("host executable is a symbolic link")]
+    HostExecutableSymlink,
+    #[error("invalid host executable directory")]
+    HostExecutableDirectory,
+    #[error("host executable is not a file")]
+    HostExecutableNotFile,
+    #[error("invalid host executable owner")]
+    HostExecutableOwner,
+    #[error("invalid host executable permissions")]
+    HostExecutableMode,
+    #[error("failed to open host executable")]
+    HostExecutableOpen,
 }
