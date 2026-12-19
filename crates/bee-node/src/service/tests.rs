@@ -1152,7 +1152,12 @@ fn empty_grant_is_rejected_before_persist_or_conflicting_with_a_valid_grant() {
             WALL + 2,
             2000
         )),
-        Err(Error::Grant(bee_core::GrantError::GrantCount))
+        Err(Error::Grant(bee_core::GrantError::Decode(
+            bee_core::DecodeError::OutOfRange {
+                field: "capability count",
+                actual: 0
+            }
+        )))
     ));
     assert_eq!(
         lab.nodes[0]

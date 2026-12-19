@@ -47,17 +47,29 @@ impl Key {
     pub fn validate(&self) -> Result<()> {
         let grouped = matches!(self.subject_kind, 3..=5);
         if !(1..=5).contains(&self.subject_kind) || grouped != (self.subject == [0; 32]) {
-            return Err(Error::Service(crate::ServiceError::PolicySubject));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "subject",
+                    reason: "subject kind and grouped subject do not agree",
+                },
+            )));
         }
         if self.resource_kind == 4 {
             return if *self == Self::guest_epoch() {
                 Ok(())
             } else {
-                Err(Error::Service(crate::ServiceError::PolicyScope))
+                Err(Error::Service(crate::ServiceError::Decode(
+                    crate::DecodeError::InvalidValue {
+                        field: "scope",
+                        reason: "this subject kind may not carry the requested scope",
+                    },
+                )))
             };
         }
         if self.resource == [0; 16] {
-            return Err(Error::Service(crate::ServiceError::PolicyResource));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField { field: "resource" },
+            )));
         }
         let allowed = match (self.resource_kind, self.action, self.direction) {
             (1, 1, 1) => matches!(self.subject_kind, 1 | 3),
@@ -69,7 +81,12 @@ impl Key {
             _ => false,
         };
         if !allowed {
-            return Err(Error::Service(crate::ServiceError::PolicyScope));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "scope",
+                    reason: "this subject kind may not carry the requested scope",
+                },
+            )));
         }
         Ok(())
     }
@@ -102,7 +119,12 @@ impl Event {
             || self.parents.contains(&[0; 32])
             || self.parents.windows(2).any(|p| p[0] >= p[1])
         {
-            return Err(Error::Service(crate::ServiceError::PolicyParents));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "parents",
+                    reason: "parents are zero, too many or not in canonical order",
+                },
+            )));
         }
         let mut out = self.key.bytes();
         out.extend([self.effect as u8, self.parents.len() as u8]);
@@ -113,11 +135,16 @@ impl Event {
     }
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 54 {
-            return Err(Error::Service(crate::ServiceError::PolicyLength));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::length("policy body", 54, bytes.len()),
+            )));
         }
-        let count = bytes[53] as usize;
-        if count > MAX_PARENTS || bytes.len() != 54 + 32 * count {
-            return Err(Error::Service(crate::ServiceError::PolicyLength));
+        let count = usize::from(bytes[53]);
+        let expected = 54 + 32 * count;
+        if count > MAX_PARENTS || bytes.len() != expected {
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::length("policy body", expected, bytes.len()),
+            )));
         }
         let event = Self {
             key: Key {
@@ -132,7 +159,14 @@ impl Event {
                 1 => Effect::Allow,
                 2 => Effect::Deny,
                 3 => Effect::Revoke,
-                _ => return Err(Error::Service(crate::ServiceError::PolicyEffect)),
+                other => {
+                    return Err(Error::Service(crate::ServiceError::Decode(
+                        crate::DecodeError::OutOfRange {
+                            field: "effect",
+                            actual: u64::from(other),
+                        },
+                    )));
+                }
             },
             parents: bytes[54..].as_chunks::<32>().0.to_vec(),
         };
@@ -198,7 +232,11 @@ pub struct State {
 impl State {
     pub fn new(network: NetworkId) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Service(crate::ServiceError::PolicyZeroNetwork));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "network id",
+                },
+            )));
         }
         Ok(Self {
             network,
@@ -267,7 +305,12 @@ impl State {
     }
     fn parse(&self, r: &Record) -> Result<Event> {
         if r.claims.kind != Kind::Policy {
-            return Err(Error::Service(crate::ServiceError::NotPolicy));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "record kind",
+                    reason: "expected a policy record",
+                },
+            )));
         }
         let event = Event::decode_body(&r.body)?;
         r.verify_signature(self.network)?;

@@ -396,7 +396,9 @@ impl Link {
         };
         let noise = crypto.write(ctx, wall, now)?;
         if noise.len() != 32 {
-            return Err(Error::Guest(crate::GuestError::LinkInitialNoiseLength));
+            return Err(Error::Guest(crate::GuestError::Decode(
+                crate::DecodeError::length("initial noise", 32, 0),
+            )));
         }
         match mode {
             SessionMode::NeighborAuth => {
@@ -1422,7 +1424,9 @@ fn frame_or_drop<T>(result: Result<T>) -> Result<Option<T>> {
 fn new_id() -> Result<PathId> {
     let id = random::<16>()?;
     if id == [0; 16] {
-        return Err(Error::Guest(crate::GuestError::LinkZeroRandomId));
+        return Err(Error::Guest(crate::GuestError::Decode(
+            crate::DecodeError::ZeroField { field: "random id" },
+        )));
     }
     Ok(id)
 }

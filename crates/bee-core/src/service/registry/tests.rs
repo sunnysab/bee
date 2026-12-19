@@ -25,16 +25,26 @@ fn fixture(name: &str) -> Record {
 }
 
 /// 一个被拒绝的注册表操作：按类型区分结构校验、既有服务状态和 RPC 分类。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Refusal {
     Service(crate::ServiceError),
+    Decode(crate::DecodeError),
     Rpc(RpcFailure),
     Invalid(&'static str),
 }
 
 impl From<crate::ServiceError> for Refusal {
     fn from(error: crate::ServiceError) -> Self {
-        Self::Service(error)
+        match error {
+            crate::ServiceError::Decode(error) => Self::Decode(error),
+            other => Self::Service(other),
+        }
+    }
+}
+
+impl From<crate::DecodeError> for Refusal {
+    fn from(error: crate::DecodeError) -> Self {
+        Self::Decode(error)
     }
 }
 
@@ -46,18 +56,39 @@ impl From<RpcFailure> for Refusal {
 
 fn assert_invalid<T>(result: Result<T>, expected: impl Into<Refusal>) {
     let actual = match &result {
-        Err(Error::Service(error)) => Some(Refusal::Service(*error)),
+        Err(Error::Service(crate::ServiceError::Decode(error))) => {
+            Some(Refusal::Decode(error.clone()))
+        }
+        Err(Error::Service(error)) => Some(Refusal::Service(error.clone())),
         Err(Error::Rpc(failure)) => Some(Refusal::Rpc(*failure)),
         Err(Error::Invalid(code)) => Some(Refusal::Invalid(code)),
         _ => None,
     };
     let expected = expected.into();
-    assert_eq!(
-        actual,
-        Some(expected),
-        "{expected:?}: {:?}",
-        result.as_ref().err()
-    );
+    let field_of = |r: &Refusal| -> Option<&'static str> {
+        match r {
+            Refusal::Decode(error) => {
+                let field = match error {
+                    crate::DecodeError::InvalidLength { field, .. }
+                    | crate::DecodeError::OutOfRange { field, .. }
+                    | crate::DecodeError::ZeroField { field }
+                    | crate::DecodeError::UnknownBits { field }
+                    | crate::DecodeError::Unordered { field }
+                    | crate::DecodeError::InvalidValue { field, .. }
+                    | crate::DecodeError::InvalidMagic { field } => field,
+                    other => panic!("test did not name a field for {other:?}"),
+                };
+                Some(field)
+            }
+            _ => None,
+        }
+    };
+    match (actual.as_ref(), &expected) {
+        (Some(a), b) if field_of(a).is_some() && field_of(b).is_some() => {
+            assert_eq!(field_of(a), field_of(b), "{a:?} vs {b:?}")
+        }
+        (a, b) => assert_eq!(a, Some(b), "{b:?}: {:?}", result.as_ref().err()),
+    }
 }
 
 fn signed(who: &Identity, kind: Kind, sequence: u64, expires: u64, body: Vec<u8>) -> Record {
@@ -278,10 +309,10 @@ fn assert_invalid_body_patches<T>(
     decode: impl Fn(&[u8]) -> Result<T>,
     cases: &[(usize, &[u8], Refusal)],
 ) {
-    for &(offset, bytes, expected) in cases {
+    for &(offset, bytes, ref expected) in cases {
         let mut bad = good.to_vec();
         bad[offset..offset + bytes.len()].copy_from_slice(bytes);
-        assert_invalid(decode(&bad), expected);
+        assert_invalid(decode(&bad), expected.clone());
     }
 }
 #[test]
@@ -299,14 +330,22 @@ fn definition_body_rejects_length_count_order_ports_and_duplicates() {
     for len in 0..good.len() {
         assert_invalid(
             Definition::decode_body(&good[..len]),
-            Refusal::Service(crate::ServiceError::DefinitionLength),
+            Refusal::Decode(crate::DecodeError::InvalidLength {
+                field: "definition body",
+                expected: 0,
+                actual: 0,
+            }),
         );
     }
     let mut trailing = good.clone();
     trailing.push(0);
     assert_invalid(
         Definition::decode_body(&trailing),
-        Refusal::Service(crate::ServiceError::DefinitionLength),
+        Refusal::Decode(crate::DecodeError::InvalidLength {
+            field: "definition body",
+            expected: 0,
+            actual: 0,
+        }),
     );
     let first = DEFINITION_PREFIX;
     let second = first + DELEGATE_LEN;
@@ -320,38 +359,54 @@ fn definition_body_rejects_length_count_order_ports_and_duplicates() {
             (
                 34,
                 &[0],
-                Refusal::Service(crate::ServiceError::DefinitionLength),
+                Refusal::Decode(crate::DecodeError::InvalidLength {
+                    field: "definition body",
+                    expected: 0,
+                    actual: 0,
+                }),
             ),
             (
                 34,
                 &[9],
-                Refusal::Service(crate::ServiceError::DefinitionLength),
+                Refusal::Decode(crate::DecodeError::InvalidLength {
+                    field: "definition body",
+                    expected: 0,
+                    actual: 0,
+                }),
             ),
             (
                 34,
                 &[255],
-                Refusal::Service(crate::ServiceError::DefinitionLength),
+                Refusal::Decode(crate::DecodeError::InvalidLength {
+                    field: "definition body",
+                    expected: 0,
+                    actual: 0,
+                }),
             ),
             (
                 32,
                 &[0; 2],
-                Refusal::Service(crate::ServiceError::DefinitionVirtualPort),
+                Refusal::Decode(crate::DecodeError::ZeroField {
+                    field: "virtual port",
+                }),
             ),
             (
                 first + 32,
                 &[0; 2],
-                Refusal::Service(crate::ServiceError::DefinitionDelegatePort),
+                Refusal::Decode(crate::DecodeError::ZeroField {
+                    field: "delegate port",
+                }),
             ),
             // Tuples must be strictly ordered and unique.
             (
                 first,
                 &swapped,
-                Refusal::Service(crate::ServiceError::DefinitionDelegateOrder),
+                Refusal::Decode(crate::DecodeError::Unordered { field: "delegates" }),
             ),
             (
                 second,
                 &left,
-                Refusal::Service(crate::ServiceError::DefinitionDelegateOrder),
+                Refusal::Decode(crate::DecodeError::Unordered { field: "delegates" }),
             ),
         ],
     );
@@ -360,12 +415,15 @@ fn definition_body_rejects_length_count_order_ports_and_duplicates() {
     encoded.delegates.swap(0, 1);
     assert_invalid(
         encoded.encode_body(),
-        Refusal::Service(crate::ServiceError::DefinitionDelegateOrder),
+        Refusal::Decode(crate::DecodeError::Unordered { field: "delegates" }),
     );
     encoded.delegates.clear();
     assert_invalid(
         encoded.encode_body(),
-        Refusal::Service(crate::ServiceError::DefinitionCount),
+        Refusal::Decode(crate::DecodeError::OutOfRange {
+            field: "delegate count",
+            actual: 0,
+        }),
     );
 }
 
@@ -377,14 +435,22 @@ fn instance_body_rejects_length_zero_ids_and_weight() {
     for len in 0..good.len() {
         assert_invalid(
             Instance::decode_body(&good[..len]),
-            Refusal::Service(crate::ServiceError::InstanceLength),
+            Refusal::Decode(crate::DecodeError::InvalidLength {
+                field: "instance body",
+                expected: 0,
+                actual: 0,
+            }),
         );
     }
     let mut trailing = good.clone();
     trailing.push(0);
     assert_invalid(
         Instance::decode_body(&trailing),
-        Refusal::Service(crate::ServiceError::InstanceLength),
+        Refusal::Decode(crate::DecodeError::InvalidLength {
+            field: "instance body",
+            expected: 0,
+            actual: 0,
+        }),
     );
     assert_invalid_body_patches(
         &good,
@@ -393,42 +459,61 @@ fn instance_body_rejects_length_zero_ids_and_weight() {
             (
                 0,
                 &[0; 16],
-                Refusal::Service(crate::ServiceError::DefinitionZeroServiceId),
+                Refusal::Decode(crate::DecodeError::ZeroField {
+                    field: "service id",
+                }),
             ),
             (
                 16,
                 &[0; 16],
-                Refusal::Service(crate::ServiceError::InstanceZeroId),
+                Refusal::Decode(crate::DecodeError::ZeroField {
+                    field: "instance id",
+                }),
             ),
             (
                 32,
                 &[0; 32],
-                Refusal::Service(crate::ServiceError::DefinitionZeroId),
+                Refusal::Decode(crate::DecodeError::ZeroField {
+                    field: "definition id",
+                }),
             ),
             (
                 64,
                 &[0; 32],
-                Refusal::Service(crate::ServiceError::InstanceZeroTargetNode),
+                Refusal::Decode(crate::DecodeError::ZeroField {
+                    field: "target node",
+                }),
             ),
             (
                 96,
                 &[0; 2],
-                Refusal::Service(crate::ServiceError::InstanceTargetPort),
+                Refusal::Decode(crate::DecodeError::ZeroField {
+                    field: "target port",
+                }),
             ),
             (
                 98,
                 &0u16.to_be_bytes(),
-                Refusal::Service(crate::ServiceError::InstanceWeight),
+                Refusal::Decode(crate::DecodeError::InvalidValue {
+                    field: "instance weight",
+                    reason: "",
+                }),
             ),
             (
                 98,
                 &2u16.to_be_bytes(),
-                Refusal::Service(crate::ServiceError::InstanceWeight),
+                Refusal::Decode(crate::DecodeError::InvalidValue {
+                    field: "instance weight",
+                    reason: "",
+                }),
             ),
             (
                 98,
                 &u16::MAX.to_be_bytes(),
-                Refusal::Service(crate::ServiceError::InstanceWeight),
+                Refusal::Decode(crate::DecodeError::InvalidValue {
+                    field: "instance weight",
+                    reason: "",
+                }),
             ),
         ],
     );
@@ -541,7 +626,9 @@ fn forged_wrong_network_and_owner_mismatch_are_rejected() {
     let non_owner = signed(&lab.c, Kind::ServiceDefinition, 1, WALL + 100, body);
     assert_invalid(
         registry.accept(non_owner, &lab.members, WALL, 0),
-        Refusal::Service(crate::ServiceError::DefinitionZeroServiceId),
+        Refusal::Decode(crate::DecodeError::ZeroField {
+            field: "service id",
+        }),
     );
 }
 

@@ -245,7 +245,12 @@ impl Guard {
             };
             if sender != initiator || destination_port != self.mapping.port || flags & 0x17 != 0x02
             {
-                return Err(Error::Guest(crate::GuestError::LeafNewSynRequired));
+                return Err(Error::Guest(crate::GuestError::Decode(
+                    crate::DecodeError::InvalidValue {
+                        field: "tcp flags",
+                        reason: "a new flow requires SYN",
+                    },
+                )));
             }
             let active = self
                 .flows
@@ -282,10 +287,20 @@ impl Guard {
             if (flags & 1 != 0 && fin_end != end)
                 || (flags & 4 == 0 && (flags & 0x12 != 0x10 || beyond))
             {
-                return Err(Error::Guest(crate::GuestError::LeafFinishedFlow));
+                return Err(Error::Guest(crate::GuestError::Decode(
+                    crate::DecodeError::InvalidValue {
+                        field: "flow",
+                        reason: "the flow is already finished",
+                    },
+                )));
             }
             if flags & 4 != 0 && (payload != 0 || flags & 2 != 0) {
-                return Err(Error::Guest(crate::GuestError::LeafFinishedFlow));
+                return Err(Error::Guest(crate::GuestError::Decode(
+                    crate::DecodeError::InvalidValue {
+                        field: "flow",
+                        reason: "the flow is already finished",
+                    },
+                )));
             }
         }
         if !flow.closed() {
@@ -352,7 +367,12 @@ fn tcp(packet: &[u8]) -> Result<Tcp> {
             || packet[9] != 6
             || u16::from_be_bytes([packet[6], packet[7]]) & 0xbfff != 0
         {
-            return Err(Error::Guest(crate::GuestError::LeafTcpOnly));
+            return Err(Error::Guest(crate::GuestError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "protocol",
+                    reason: "only TCP is carried",
+                },
+            )));
         }
         (
             Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).expect("validated IP")).into(),
@@ -361,7 +381,12 @@ fn tcp(packet: &[u8]) -> Result<Tcp> {
         )
     } else {
         if packet[6] != 6 {
-            return Err(Error::Guest(crate::GuestError::LeafTcpOnly));
+            return Err(Error::Guest(crate::GuestError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "protocol",
+                    reason: "only TCP is carried",
+                },
+            )));
         }
         (
             Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).expect("validated IP")).into(),
@@ -371,17 +396,23 @@ fn tcp(packet: &[u8]) -> Result<Tcp> {
     };
     let tcp = &packet[offset..];
     if tcp.len() < 20 {
-        return Err(Error::Guest(crate::GuestError::LeafTcpHeader));
+        return Err(Error::Guest(crate::GuestError::Decode(
+            crate::DecodeError::length("tcp header", 20, tcp.len()),
+        )));
     }
     let length = usize::from(tcp[12] >> 4) * 4;
     if length < 20 || length > tcp.len() {
-        return Err(Error::Guest(crate::GuestError::LeafTcpHeader));
+        return Err(Error::Guest(crate::GuestError::Decode(
+            crate::DecodeError::length("tcp header", 20, length),
+        )));
     }
     let ports = tcp[..4].as_chunks::<2>().0;
     let source_port = u16::from_be_bytes(ports[0]);
     let destination_port = u16::from_be_bytes(ports[1]);
     if source_port == 0 || destination_port == 0 {
-        return Err(Error::Guest(crate::GuestError::LeafTcpPort));
+        return Err(Error::Guest(crate::GuestError::Decode(
+            crate::DecodeError::ZeroField { field: "tcp port" },
+        )));
     }
     Ok(Tcp {
         source,
@@ -927,7 +958,12 @@ mod tests {
             let fresh = lab.context(0, 30003);
             assert!(matches!(
                 guard.check(&ack, Endpoint::Guest, &fresh, WALL, 30003),
-                Err(Error::Guest(crate::GuestError::LeafNewSynRequired))
+                Err(Error::Guest(crate::GuestError::Decode(
+                    crate::DecodeError::InvalidValue {
+                        field: "tcp flags",
+                        reason: "a new flow requires SYN"
+                    }
+                )))
             ));
         }
     }

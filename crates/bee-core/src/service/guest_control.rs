@@ -80,7 +80,12 @@ pub fn encode(
     };
     let len = CONTROL_OVERHEAD + body.len();
     if len > FRAME_MAX {
-        return Err(Error::Guest(crate::GuestError::ControlTooLarge));
+        return Err(Error::Guest(crate::GuestError::Decode(
+            crate::DecodeError::OutOfRange {
+                field: "control length",
+                actual: 0,
+            },
+        )));
     }
     let header = bee_wire::envelope::Header {
         message_type: payload.code(),
@@ -233,7 +238,12 @@ pub mod refresh {
     const NOISE_TAG: usize = 16;
 
     fn bad() -> Error {
-        Error::Guest(crate::GuestError::CredentialProtocol)
+        Error::Guest(crate::GuestError::Decode(
+            crate::DecodeError::InvalidValue {
+                field: "protocol",
+                reason: "unknown credential protocol",
+            },
+        ))
     }
 
     #[derive(Clone, Copy)]

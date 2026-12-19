@@ -79,7 +79,11 @@ pub struct State {
 impl State {
     pub fn new(network: NetworkId) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Guest(crate::GuestError::ZeroNetwork));
+            return Err(Error::Guest(crate::GuestError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "network id",
+                },
+            )));
         }
         Ok(Self {
             network,

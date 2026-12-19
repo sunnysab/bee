@@ -88,13 +88,18 @@ impl Definition {
     /// Exact structure only: length/count, non-zero ports, strict tuple order.
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < DEFINITION_PREFIX {
-            return Err(Error::Service(crate::ServiceError::DefinitionLength));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::length("definition body", DEFINITION_PREFIX, bytes.len()),
+            )));
         }
         let count = usize::from(bytes[34]);
         if !(1..=MAX_DELEGATES).contains(&count)
             || bytes.len() != DEFINITION_PREFIX + DELEGATE_LEN * count
         {
-            return Err(Error::Service(crate::ServiceError::DefinitionLength));
+            let expected = DEFINITION_PREFIX + DELEGATE_LEN * count;
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::length("definition body", expected, bytes.len()),
+            )));
         }
         let definition = Self {
             service: array(bytes, 0),
@@ -116,26 +121,47 @@ impl Definition {
 
     fn validate(&self) -> Result<()> {
         if self.service == [0; 16] {
-            return Err(Error::Service(crate::ServiceError::DefinitionZeroServiceId));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "service id",
+                },
+            )));
         }
         for delegate in &self.delegates {
             if delegate.node == [0; 32] {
-                return Err(Error::Service(
-                    crate::ServiceError::DefinitionZeroDelegateNode,
-                ));
+                return Err(Error::Service(crate::ServiceError::Decode(
+                    crate::DecodeError::ZeroField {
+                        field: "delegate node",
+                    },
+                )));
             }
         }
         if !(1..=MAX_DELEGATES).contains(&self.delegates.len()) {
-            return Err(Error::Service(crate::ServiceError::DefinitionCount));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::OutOfRange {
+                    field: "delegate count",
+                    actual: self.delegates.len() as u64,
+                },
+            )));
         }
         if self.virtual_port == 0 {
-            return Err(Error::Service(crate::ServiceError::DefinitionVirtualPort));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "virtual port",
+                },
+            )));
         }
         if self.delegates.iter().any(|delegate| delegate.port == 0) {
-            return Err(Error::Service(crate::ServiceError::DefinitionDelegatePort));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "delegate port",
+                },
+            )));
         }
         if self.delegates.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(Error::Service(crate::ServiceError::DefinitionDelegateOrder));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::Unordered { field: "delegates" },
+            )));
         }
         Ok(())
     }
@@ -169,7 +195,9 @@ impl Instance {
     /// Exact 100-byte structure only. No signature, definition, delegate or member check.
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != INSTANCE_LEN {
-            return Err(Error::Service(crate::ServiceError::InstanceLength));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::length("instance body", INSTANCE_LEN, bytes.len()),
+            )));
         }
         let instance = Self {
             service: array(bytes, 0),
@@ -185,23 +213,48 @@ impl Instance {
 
     fn validate(&self) -> Result<()> {
         if self.service == [0; 16] {
-            return Err(Error::Service(crate::ServiceError::DefinitionZeroServiceId));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "service id",
+                },
+            )));
         }
         if self.id == [0; 16] {
-            return Err(Error::Service(crate::ServiceError::InstanceZeroId));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "instance id",
+                },
+            )));
         }
         if self.definition == [0; 32] {
-            return Err(Error::Service(crate::ServiceError::DefinitionZeroId));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "definition id",
+                },
+            )));
         }
         if self.target == [0; 32] {
-            return Err(Error::Service(crate::ServiceError::InstanceZeroTargetNode));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "target node",
+                },
+            )));
         }
         if self.target_port == 0 {
-            return Err(Error::Service(crate::ServiceError::InstanceTargetPort));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "target port",
+                },
+            )));
         }
         // v1 has no weighted balancing; claiming another weight is rejected, not ignored.
         if self.weight != INSTANCE_WEIGHT {
-            return Err(Error::Service(crate::ServiceError::InstanceWeight));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "instance weight",
+                    reason: "only the unweighted value 1 is defined",
+                },
+            )));
         }
         Ok(())
     }
@@ -415,7 +468,11 @@ pub struct Registry {
 impl Registry {
     pub fn new(network: NetworkId) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Service(crate::ServiceError::ZeroNetwork));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "network id",
+                },
+            )));
         }
         Ok(Self {
             unavailable: false,
@@ -621,7 +678,11 @@ impl Registry {
     ) -> Result<Apply> {
         let body = Definition::decode_body(&record.body)?;
         if service_id(self.network, &record.origin, &body.namespace) != body.service {
-            return Err(Error::Service(crate::ServiceError::DefinitionZeroServiceId));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "service id",
+                },
+            )));
         }
         let ticket = Self::proof_current(self.network, &record, members, wall, now, false)?;
         let id = record.id()?;
@@ -1120,7 +1181,11 @@ impl Registry {
             }
             let body = Definition::decode_body(&record.body)?;
             if service_id(network, &record.origin, &body.namespace) != body.service {
-                return Err(Error::Service(crate::ServiceError::DefinitionZeroServiceId));
+                return Err(Error::Service(crate::ServiceError::Decode(
+                    crate::DecodeError::ZeroField {
+                        field: "service id",
+                    },
+                )));
             }
             let id = record.id()?;
             if registry
