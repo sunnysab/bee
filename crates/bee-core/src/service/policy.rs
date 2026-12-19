@@ -308,13 +308,19 @@ impl State {
         r.check_time(wall)?;
         let ticket = members
             .ticket(&node_id(&r.origin))
-            .ok_or(Error::Invalid("POLICY_ISSUER_NOT_CURRENT_MEMBER"))?
+            .ok_or(Error::Service(
+                crate::ServiceError::PolicyIssuerNotCurrentMember,
+            ))?
             .clone();
         if r.claims.issued < ticket.claims.not_before || r.claims.issued >= ticket.claims.expires {
-            return Err(Error::Invalid("POLICY_ISSUED_OUTSIDE_MEMBERSHIP"));
+            return Err(Error::Service(
+                crate::ServiceError::PolicyIssuedOutsideMembership,
+            ));
         }
         if !Self::current(&r, members, wall, now.max(self.clock)) {
-            return Err(Error::Invalid("POLICY_ISSUER_NOT_CURRENT_MEMBER"));
+            return Err(Error::Service(
+                crate::ServiceError::PolicyIssuerNotCurrentMember,
+            ));
         }
         self.insert(
             Snapshot {
@@ -389,7 +395,7 @@ impl State {
             return if old.fact.record == fact.record {
                 Ok(Apply::Duplicate)
             } else {
-                Err(Error::Invalid("POLICY_ID_CONFLICT"))
+                Err(Error::Service(crate::ServiceError::PolicyIdConflict))
             };
         }
         let key = event.key;
@@ -648,7 +654,7 @@ impl State {
     ) -> Result<Self> {
         let mut state = Self::new(network)?;
         if rows.len() > MAX_EVENTS {
-            return Err(Error::Invalid("POLICY_RESTORE_CAPACITY"));
+            return Err(Error::Service(crate::ServiceError::PolicyRestoreCapacity));
         }
         for row in rows {
             let event = state.parse(&row.record)?;
@@ -1100,7 +1106,7 @@ mod tests {
         let too_many = vec![row; MAX_EVENTS + 1];
         assert!(matches!(
             State::restore(NET, too_many, false, &m, WALL, 0),
-            Err(Error::Invalid("POLICY_RESTORE_CAPACITY"))
+            Err(Error::Service(crate::ServiceError::PolicyRestoreCapacity))
         ));
     }
     #[test]
@@ -1203,7 +1209,9 @@ mod tests {
         let mut s = State::new(NET).unwrap();
         assert!(matches!(
             s.accept(r, &m, WALL, 0),
-            Err(Error::Invalid("POLICY_ISSUED_OUTSIDE_MEMBERSHIP"))
+            Err(Error::Service(
+                crate::ServiceError::PolicyIssuedOutsideMembership
+            ))
         ));
         assert!(s.is_empty());
     }

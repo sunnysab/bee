@@ -32,6 +32,7 @@ mod replay;
 pub mod routing;
 mod rpc_failure;
 pub mod service;
+mod service_error;
 pub mod session;
 mod store_error;
 pub mod topology;
@@ -46,6 +47,7 @@ pub use host_error::HostError;
 pub use path_error::PathError;
 pub use peering::{PeerContextId, SessionScope};
 pub use rpc_failure::RpcFailure;
+pub use service_error::ServiceError;
 pub use store_error::StoreError;
 pub use transport_error::TransportError;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -185,6 +187,8 @@ pub enum Error {
     #[error(transparent)]
     Connectivity(#[from] ConnectivityError),
     #[error(transparent)]
+    Service(#[from] ServiceError),
+    #[error(transparent)]
     Path(#[from] PathError),
     /// 对外仅显示稳定错误码。底层原因可能含有路径或响应字段。
     #[error("{}", operation.code())]
@@ -218,6 +222,7 @@ impl Error {
             Self::Capacity(reason) => reason.code(),
             Self::Transport(reason) => reason.code(),
             Self::Connectivity(reason) => reason.code(),
+            Self::Service(reason) => reason.code(),
             Self::Path(reason) => reason.code(),
             Self::Identifier(reason) => reason.code(),
             Self::Rpc(reason) => reason.reason(),

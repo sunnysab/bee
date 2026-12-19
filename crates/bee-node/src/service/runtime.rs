@@ -305,7 +305,9 @@ fn stun_command(node: &mut Node, v: &Value, now: u64) -> Result<Value> {
             // The transaction id never leaves the Node, and nothing is marked as authenticated.
             Ok(json!({"event":"stun_started","socket":socket,"server":server}))
         }
-        _ => Err(Error::Invalid("SERVICE_COMMAND_NOT_ALLOWED")),
+        _ => Err(Error::Service(
+            bee_core::ServiceError::ServiceCommandNotAllowed,
+        )),
     }
 }
 
@@ -994,7 +996,7 @@ async fn serve_config(
             None => Bridge::default(),
         };
         let guest = guest.map(|(bind, budget)| {
-            let policy = guest_policy.ok_or(Error::Invalid("GUEST_HOST_REQUIRES_HOST_MODE"))?;
+            let policy = guest_policy.ok_or(Error::Service(bee_core::ServiceError::GuestHostRequiresHostMode))?;
             super::guest::member::Member::open(node, bind, budget, policy)
         }).transpose()?;
         Ok((bridge, guest))
@@ -1017,7 +1019,7 @@ async fn serve_config(
         let prepared: Result<bool> = async {
             loop {
                 if Instant::now() >= deadline {
-                    return Err(Error::Invalid("CONNECTIVITY_STARTUP_TIMEOUT"));
+                    return Err(Error::Service(bee_core::ServiceError::ConnectivityStartupTimeout));
                 }
                 let now = host_start.elapsed().as_millis() as u64;
                 let wall = wall()?;
@@ -1179,7 +1181,7 @@ async fn serve_config(
             connectivity.poll(&mut node, now)?;
             node.check_host_routes()?;
             if node.native_io.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
-                return Err(Error::Invalid("NATIVE_CAPABILITY_CLOSED"));
+                return Err(Error::Service(bee_core::ServiceError::NativeCapabilityClosed));
             }
             if node.management_pending() || node.service_pending() {
                 pause_proxies(&proxies, &exposures);
@@ -1242,7 +1244,7 @@ async fn serve_config(
                 let input = match queued_command.take().map(Ok).unwrap_or_else(|| inputs.receiver.try_recv()) {
                     Ok(Some(input)) => input,
                     Err(mpsc::error::TryRecvError::Empty) => break,
-                    _ => return Err(Error::Invalid("CONTROL_LISTENER_STOPPED")),
+                    _ => return Err(Error::Service(bee_core::ServiceError::ControlListenerStopped)),
                 };
                 let super::control::Request { bytes, reply, admin, mut subscription } = input;
                 // 订阅连接的内部动作先于 envelope 解析：它只由本机已认证连接构造，
@@ -1383,7 +1385,7 @@ async fn serve_config(
                     "revoke"=>{keys(&v,&["op","kind","target"])?;let kind=u8::try_from(number(&v,"kind")?).map_err(|_|bad())?;let id=node.submit_guest_revocation(bee_core::service::grant::Revocation {target_kind:kind,target:decode::<32>(text(&v,"target")?)?},wall,now)?;Ok(json!({"event":"revoked","id":hex(&id)}))}
                     "expose"=>{
                         keys(&v,&["op","exposure"])?;
-                        if !exposure_enabled{return Err(Error::Invalid("EXPOSURE_DISABLED"));}
+                        if !exposure_enabled{return Err(Error::Service(bee_core::ServiceError::ExposureDisabled));}
                         let id=decode::<16>(text(&v,"exposure")?)?;
                         let mut running=Running::new(&mut proxies,&mut exposures,&mut retiring,host_mode,guest.as_ref());
                         let listen=running.bind_exposure(&mut node,id,None,wall,now)?;
@@ -1407,7 +1409,7 @@ async fn serve_config(
                         let id=u32::from_be_bytes(decode::<4>(text(&v,"run_id")?)?);
                         node.bench_status(id)
                     },
-                    _=>Err(Error::Invalid("SERVICE_COMMAND_NOT_ALLOWED")),
+                    _=>Err(Error::Service(bee_core::ServiceError::ServiceCommandNotAllowed)),
                 }
             });
                 if node.management_pending() || node.service_pending() {
@@ -1846,8 +1848,8 @@ mod tests {
         };
         assert!(matches!(
             exposure_proxy(&nodes[0], &plan),
-            Err(Error::Invalid(
-                "SERVICE_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED"
+            Err(Error::Service(
+                bee_core::ServiceError::ServiceExposureRealNetworkPermitRequired
             ))
         ));
         let unrelated = crate::permit::tests::with_synthetic_native(&mut nodes[1], &[], |node| {
@@ -1856,7 +1858,9 @@ mod tests {
         nodes[0].native_io.native = Some(unrelated);
         assert!(matches!(
             exposure_proxy(&nodes[0], &plan),
-            Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"))
+            Err(Error::Service(
+                bee_core::ServiceError::ExposureNativeContextMismatch
+            ))
         ));
         nodes[0].native_io.native = None;
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
@@ -1864,7 +1868,9 @@ mod tests {
             node.trust.network = [0; 6];
             assert!(matches!(
                 exposure_proxy(node, &plan),
-                Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"))
+                Err(Error::Service(
+                    bee_core::ServiceError::ExposureNativeContextMismatch
+                ))
             ));
             node.trust.network = network;
             node.native_io.native.as_ref().unwrap().close();
@@ -2976,7 +2982,9 @@ mod tests {
         ));
         assert!(matches!(
             first_start(&directory),
-            Err(Error::Invalid("MEMBER_RESTORE_REQUIRED"))
+            Err(Error::Service(
+                bee_core::ServiceError::MemberRestoreRequired
+            ))
         ));
         assert_eq!(std::fs::read(&target).unwrap(), b"unrelated");
         std::fs::remove_file(&marker).unwrap();

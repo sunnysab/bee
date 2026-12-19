@@ -1464,7 +1464,7 @@ fn saturated_registry_persists_anchored_revocation_and_endpoint_floor_across_res
     );
     assert!(matches!(
         node.receive_service_record(target, &revoked.encode().unwrap(), None, wall, now),
-        Err(Error::Invalid("REVOKED"))
+        Err(Error::Service(bee_core::ServiceError::Revoked))
     ));
 
     rt.block_on(node.service_write(wall + 30, now + 30_000, |_| Ok(())))
@@ -2565,7 +2565,9 @@ fn guest_bundle_is_pinned_minimal_and_excludes_unrelated_directory_facts() {
     leaking["policies"].as_array_mut().unwrap().push(serde_json::json!({"record":super::runtime::hex(&extra.record.encode().unwrap()),"ticket":super::runtime::hex(&extra.ticket.encode().unwrap()),"expired":extra.expired,"historical":extra.historical}));
     assert!(matches!(
         Proof::read(&leaking, net, roots, guest.public(), WALL + 3, 3500),
-        Err(Error::Invalid("GUEST_UNRELATED_POLICY_DISCLOSURE"))
+        Err(Error::Service(
+            bee_core::ServiceError::GuestUnrelatedPolicyDisclosure
+        ))
     ));
 }
 #[test]
@@ -3339,12 +3341,16 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
     }
     assert!(matches!(
         lab.nodes[1].guest_initial(peer, &frame(&first, retry.cookie), wall, now),
-        Err(Error::Invalid("CONSENT_REVISION_CONFLICT_OR_STALE"))
+        Err(Error::Service(
+            bee_core::ServiceError::ConsentRevisionConflictOrStale
+        ))
     ));
     reopen_service(&mut lab.nodes[1], &lab.dir.join("service-1"), wall, now);
     assert!(matches!(
         lab.nodes[1].guest_initial(peer, &frame(&first, retry.cookie), wall, now),
-        Err(Error::Invalid("CONSENT_REVISION_CONFLICT_OR_STALE"))
+        Err(Error::Service(
+            bee_core::ServiceError::ConsentRevisionConflictOrStale
+        ))
     ));
     assert_eq!(
         lab.nodes[1]

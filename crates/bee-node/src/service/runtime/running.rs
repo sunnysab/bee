@@ -30,7 +30,9 @@ impl RetiringProxies {
             if all || task.is_finished() {
                 match task.await {
                     Ok(closed) => result = result.and(closed.map_err(Error::from)),
-                    Err(_) => result = Err(Error::Invalid("PROXY_CLEANUP_FAILED")),
+                    Err(_) => {
+                        result = Err(Error::Service(bee_core::ServiceError::ProxyCleanupFailed))
+                    }
                 }
             } else {
                 self.tasks.push(task);
@@ -139,7 +141,9 @@ impl<'a> Running<'a> {
         now: u64,
     ) -> Result<SocketAddr> {
         if !self.host_io {
-            return Err(Error::Invalid("PROXY_REQUIRES_HOST_MODE"));
+            return Err(Error::Service(
+                bee_core::ServiceError::ProxyRequiresHostMode,
+            ));
         }
         if self.proxies.len() >= 16 || self.retiring.full() {
             return Err(Error::Rpc(RpcFailure::ServiceProxyCapacity));
@@ -205,10 +209,14 @@ impl<'a> Running<'a> {
         now: u64,
     ) -> Result<SocketAddr> {
         if !self.host_io {
-            return Err(Error::Invalid("EXPOSURE_REQUIRES_HOST_MODE"));
+            return Err(Error::Service(
+                bee_core::ServiceError::ExposureRequiresHostMode,
+            ));
         }
         if self.exposures.len() >= 16 || self.retiring.full() || self.exposures.contains_key(&id) {
-            return Err(Error::Invalid("EXPOSURE_RESOURCE_OR_DUPLICATE"));
+            return Err(Error::Service(
+                bee_core::ServiceError::ExposureResourceOrDuplicate,
+            ));
         }
         let plan = node.exposure_plan(id, wall, now)?;
         if scope.is_some_and(|scope| scope != plan.lease.service) {
@@ -219,7 +227,9 @@ impl<'a> Running<'a> {
             .values()
             .any(|exposure| exposure.plan.lease.listen == plan.lease.listen)
         {
-            return Err(Error::Invalid("EXPOSURE_LISTEN_CONFLICT"));
+            return Err(Error::Service(
+                bee_core::ServiceError::ExposureListenConflict,
+            ));
         }
         let proxy = exposure_proxy(node, &plan)?;
         let deadline = match exposure_deadline(&plan, now) {
@@ -375,7 +385,9 @@ pub(super) fn exposure_proxy(
     };
     if let Some(permit) = &node.native_io.native {
         if permit.network_id() != node.trust.network || permit.local_node_id() != node.id() {
-            return Err(Error::Invalid("EXPOSURE_NATIVE_CONTEXT_MISMATCH"));
+            return Err(Error::Service(
+                bee_core::ServiceError::ExposureNativeContextMismatch,
+            ));
         }
         let listener =
             crate::native::tcp::GuardedListener::bind(permit.clone(), plan.lease.listen)?;
@@ -384,8 +396,8 @@ pub(super) fn exposure_proxy(
         )?);
     }
     if !plan.lease.listen.ip().is_loopback() {
-        return Err(Error::Invalid(
-            "SERVICE_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED",
+        return Err(Error::Service(
+            bee_core::ServiceError::ServiceExposureRealNetworkPermitRequired,
         ));
     }
     let listener = TcpListener::bind(plan.lease.listen)?;

@@ -26,7 +26,7 @@ fn fixture(name: &str) -> Record {
 
 fn assert_invalid<T>(result: Result<T>, code: &str) {
     assert!(
-        matches!(&result, Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) && error.code() == code),
+        matches!(&result, Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_) | Error::Service(_)) && error.code() == code),
         "expected {code}"
     );
 }
@@ -254,7 +254,7 @@ fn assert_invalid_body_patches<T>(
         bad[offset..offset + bytes.len()].copy_from_slice(bytes);
         let result = decode(&bad);
         assert!(
-            matches!(&result, Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) && error.code() == code),
+            matches!(&result, Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_) | Error::Service(_)) && error.code() == code),
             "patch at {offset} with {bytes:?}: expected {code}"
         );
     }

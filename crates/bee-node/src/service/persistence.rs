@@ -294,8 +294,8 @@ impl Persistence {
             crate::runtime::handle()
                 .spawn_blocking(move || worker.join())
                 .await
-                .map_err(|_| Error::Invalid("SERVICE_COMMIT_WORKER_PANIC"))?
-                .map_err(|_| Error::Invalid("SERVICE_COMMIT_WORKER_PANIC"))?;
+                .map_err(|_| Error::Service(bee_core::ServiceError::ServiceCommitWorkerPanic))?
+                .map_err(|_| Error::Service(bee_core::ServiceError::ServiceCommitWorkerPanic))?;
         }
         if self.poisoned {
             return Err(Error::Rpc(RpcFailure::ServiceStatePoisoned));

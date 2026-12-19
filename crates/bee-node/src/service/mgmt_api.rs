@@ -241,6 +241,7 @@ fn failure(id: Value, failure: Error) -> Value {
         Error::Capacity(_) => RpcFailure::ResourceExhausted,
         Error::Transport(reason) => reason.category(),
         Error::Connectivity(reason) => reason.category(),
+        Error::Service(reason) => reason.category(),
         Error::Path(reason) => reason.category(),
         Error::Identifier(_) | Error::Invalid(_) => RpcFailure::InvalidArgument,
         Error::OutcomeUnknown {

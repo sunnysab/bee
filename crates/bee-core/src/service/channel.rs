@@ -143,7 +143,7 @@ impl VerifiedGuestContext {
         let management = self
             .management
             .as_ref()
-            .ok_or(Error::Invalid("GUEST_MANAGEMENT_REQUIRED"))?;
+            .ok_or(Error::Service(crate::ServiceError::GuestManagementRequired))?;
         let current = management.current()?;
         if current.network() != governance.network()
             || current.root() != governance.root()
@@ -153,7 +153,7 @@ impl VerifiedGuestContext {
             || addresses.network() != self.binding.network
             || addresses.owner_id() != self.binding.member
         {
-            return Err(Error::Invalid("GUEST_ADDRESS_CONTEXT"));
+            return Err(Error::Service(crate::ServiceError::GuestAddressContext));
         }
         let proof =
             ipam::guest_proof(self.binding.network, self.binding.grant, self.binding.index)?;
@@ -173,7 +173,7 @@ impl VerifiedGuestContext {
     /// A hint is configuration, not eligibility; it never changes Binding, Trust or the cap.
     pub fn set_remote_guest_addresses(&mut self, ipv4: Ipv4Addr, ipv6: Ipv6Addr) -> Result<()> {
         if self.management.is_some() {
-            return Err(Error::Invalid("GUEST_MANAGED_ADDRESS_HINT"));
+            return Err(Error::Service(crate::ServiceError::GuestManagedAddressHint));
         }
         validate_guest_addresses(ipv4, ipv6)?;
         self.addresses = Some((ipv4, ipv6));
@@ -193,7 +193,7 @@ impl VerifiedGuestContext {
         self.check(self.binding, wall, now_ms)?;
         // Only a managed context carries verified management facts; an unmanaged one must not mint them.
         if self.management.is_none() {
-            return Err(Error::Invalid("GUEST_MANAGEMENT_REQUIRED"));
+            return Err(Error::Service(crate::ServiceError::GuestManagementRequired));
         }
         Ok((
             self.binding.network,
@@ -206,7 +206,9 @@ impl VerifiedGuestContext {
 
     fn check(&self, binding: Binding, wall: u64, now_ms: u64) -> Result<()> {
         if self.binding != binding {
-            return Err(Error::Invalid("GUEST_CHANNEL_BINDING_MISMATCH"));
+            return Err(Error::Service(
+                crate::ServiceError::GuestChannelBindingMismatch,
+            ));
         }
         // Actual authorization expiry is independent of the short snapshot freshness window.
         if now_ms < self.minted
@@ -214,17 +216,19 @@ impl VerifiedGuestContext {
             || wall < self.wall
             || wall >= self.expires
         {
-            return Err(Error::Invalid("GUEST_CONTEXT_EXPIRED"));
+            return Err(Error::Service(crate::ServiceError::GuestContextExpired));
         }
         if let Some(management) = &self.management {
             // Corrupt or unpublished authority is unavailable, not just a stale snapshot.
             management.current()?;
             if management.version() != self.version {
-                return Err(Error::Invalid("GUEST_CONTEXT_MANAGEMENT_STALE"));
+                return Err(Error::Service(
+                    crate::ServiceError::GuestContextManagementStale,
+                ));
             }
         }
         if now_ms >= self.minted.saturating_add(SNAPSHOT_FRESHNESS_MS) {
-            return Err(Error::Invalid("GUEST_CONTEXT_STALE"));
+            return Err(Error::Service(crate::ServiceError::GuestContextStale));
         }
         Ok(())
     }
@@ -278,29 +282,28 @@ impl<'a> GuestVerifier<'a> {
         if member.network != network || !member.data {
             return Err(Error::Rpc(RpcFailure::GuestCapMemberNotData));
         }
-        deadline = deadline.min(
-            self.members
-                .channel_deadline(&cap.member)
-                .ok_or(Error::Invalid("GUEST_MEMBER_DEADLINE_MISSING"))?,
-        );
+        deadline = deadline.min(self.members.channel_deadline(&cap.member).ok_or(
+            Error::Service(crate::ServiceError::GuestMemberDeadlineMissing),
+        )?);
         expires = expires.min(member.expires);
         for head in [descriptor.guest_epoch, cap.policy_head] {
-            let policy_record = self
-                .policy
-                .channel_record(head)
-                .ok_or(Error::Invalid("GUEST_POLICY_RECORD_MISSING"))?;
+            let policy_record = self.policy.channel_record(head).ok_or(Error::Service(
+                crate::ServiceError::GuestPolicyRecordMissing,
+            ))?;
             if policy_record.claims.network != network {
-                return Err(Error::Invalid("GUEST_POLICY_NETWORK_MISMATCH"));
+                return Err(Error::Service(
+                    crate::ServiceError::GuestPolicyNetworkMismatch,
+                ));
             }
-            deadline = deadline.min(
-                self.policy
-                    .channel_deadline(&head)
-                    .ok_or(Error::Invalid("GUEST_POLICY_DEADLINE_MISSING"))?,
-            );
+            deadline = deadline.min(self.policy.channel_deadline(&head).ok_or(Error::Service(
+                crate::ServiceError::GuestPolicyDeadlineMissing,
+            ))?);
             self.bound_record(policy_record, wall, now_ms, &mut deadline, &mut expires)?;
         }
         let consent = if cap.direction == 3 {
-            let local = local_service.ok_or(Error::Invalid("GUEST_LOCAL_SERVICE_REQUIRED"))?;
+            let local = local_service.ok_or(Error::Service(
+                crate::ServiceError::GuestLocalServiceRequired,
+            ))?;
             let consent = self.state.consent(
                 (grant, index),
                 local,
@@ -368,13 +371,11 @@ impl<'a> GuestVerifier<'a> {
             || issuer.subject != r.origin
             || issuer.revision != r.claims.issuer_revision
         {
-            return Err(Error::Invalid("GUEST_ISSUER_NOT_CURRENT"));
+            return Err(Error::Service(crate::ServiceError::GuestIssuerNotCurrent));
         }
-        *deadline = (*deadline).min(
-            self.members
-                .channel_deadline(&id)
-                .ok_or(Error::Invalid("GUEST_MEMBER_DEADLINE_MISSING"))?,
-        );
+        *deadline = (*deadline).min(self.members.channel_deadline(&id).ok_or(Error::Service(
+            crate::ServiceError::GuestMemberDeadlineMissing,
+        ))?);
         *expires = (*expires).min(issuer.expires).min(r.claims.expires);
         Ok(())
     }
@@ -443,7 +444,9 @@ impl GuestHandshake {
         } else if local.public() == ctx.member_public {
             node_id(&ctx.binding.guest_public)
         } else {
-            return Err(Error::Invalid("GUEST_LOCAL_IDENTITY_MISMATCH"));
+            return Err(Error::Service(
+                crate::ServiceError::GuestLocalIdentityMismatch,
+            ));
         };
         let trust = ctx.projection();
         let inner = if neighbor {
@@ -577,7 +580,7 @@ impl GuestNeighborSession {
                     epoch: self.epoch(),
                 })
         {
-            return Err(Error::Invalid("GUEST_LABEL_BINDING"));
+            return Err(Error::Service(crate::ServiceError::GuestLabelBinding));
         }
         labels.authenticate(label, self.inner.receive.clone())
     }
@@ -895,7 +898,7 @@ mod tests {
         assert!(sender.encrypt(&packet(), 9, &ctx, WALL, 500).is_err());
         assert!(matches!(
             ctx.check(ctx.binding, WALL, 500),
-            Err(Error::Invalid("GUEST_CONTEXT_STALE"))
+            Err(Error::Service(crate::ServiceError::GuestContextStale))
         ));
         let fresh = lab.context(500).unwrap();
         assert!(sender.encrypt(&packet(), 9, &fresh, WALL, 500).is_ok());
@@ -947,18 +950,18 @@ mod tests {
         assert_eq!(stale.deadline, 60_000);
         assert!(matches!(
             stale.check(stale.binding, WALL, 501),
-            Err(Error::Invalid("GUEST_CONTEXT_STALE"))
+            Err(Error::Service(crate::ServiceError::GuestContextStale))
         ));
         assert!(matches!(
             stale.check(stale.binding, WALL + 60, 501),
-            Err(Error::Invalid("GUEST_CONTEXT_EXPIRED"))
+            Err(Error::Service(crate::ServiceError::GuestContextExpired))
         ));
         let bounded = lab.context(59_900).unwrap();
         assert_eq!(bounded.deadline, 60_000);
         // Actual authorization expiry outranks the freshness window.
         assert!(matches!(
             bounded.check(bounded.binding, WALL, 60_000),
-            Err(Error::Invalid("GUEST_CONTEXT_EXPIRED"))
+            Err(Error::Service(crate::ServiceError::GuestContextExpired))
         ));
         assert!(lab.context(60_000).is_err());
         let mut lab = Lab::new(NET);

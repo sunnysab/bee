@@ -262,7 +262,9 @@ impl Floor {
                     || reply.issued < self.issued
                     || (reply.issued == self.issued && self.digest != reply.digest)))
         {
-            return Err(Error::Invalid("GUEST_CREDENTIAL_ROLLBACK"));
+            return Err(Error::Service(
+                bee_core::ServiceError::GuestCredentialRollback,
+            ));
         }
         if withdrawal != Withdrawal::None {
             // A disk error must still disable this process. Never mint eligibility until the

@@ -140,7 +140,9 @@ impl Table {
         }
         let ticket = m
             .ticket(&node_id(&r.origin))
-            .ok_or(Error::Invalid("SERVICE_MEMBER_PROOF_REQUIRED"))?
+            .ok_or(Error::Service(
+                bee_core::ServiceError::ServiceMemberProofRequired,
+            ))?
             .clone();
         self.put(
             store::Row {
@@ -166,10 +168,9 @@ impl Table {
         let mut table = Self::new(network);
         for row in rows {
             row.record.verify_signature(network)?;
-            let t = row
-                .ticket
-                .as_ref()
-                .ok_or(Error::Invalid("SERVICE_MEMBER_PROOF_REQUIRED"))?;
+            let t = row.ticket.as_ref().ok_or(Error::Service(
+                bee_core::ServiceError::ServiceMemberProofRequired,
+            ))?;
             m.verify_historical_ticket(t, row.record.claims.issued)?;
             if row.historical
                 || row.record.claims.kind != Kind::ExposureLease
@@ -372,7 +373,9 @@ impl Node {
             if p.policy.authorize(external, &e.members, wall, now)
                 != Decision::Allow(tuple.1.policy_head)
             {
-                return Err(Error::Invalid("EXPOSURE_POLICY_NOT_CURRENT"));
+                return Err(Error::Service(
+                    bee_core::ServiceError::ExposurePolicyNotCurrent,
+                ));
             }
             let admin = Key {
                 resource_kind: 3,
@@ -386,7 +389,7 @@ impl Node {
                 p.policy.authorize(admin, &e.members, wall, now),
                 Decision::Absent | Decision::Allow(_)
             ) {
-                return Err(Error::Invalid("EXPOSURE_ADMIN_DENIED"));
+                return Err(Error::Service(bee_core::ServiceError::ExposureAdminDenied));
             }
             tuple
         };
@@ -412,7 +415,7 @@ impl Node {
             )
         });
         if member.backends.is_empty() {
-            return Err(Error::Invalid("EXPOSURE_NO_BACKEND"));
+            return Err(Error::Service(bee_core::ServiceError::ExposureNoBackend));
         }
         Ok(Plan {
             object: record.id()?,
@@ -712,7 +715,7 @@ mod tests {
             .routes_version = 0;
         assert!(matches!(
             node.exposure_plan(lease(1).id, wall, now),
-            Err(Error::Invalid("EXPOSURE_NO_BACKEND"))
+            Err(Error::Service(bee_core::ServiceError::ExposureNoBackend))
         ));
         node.access_gate
             .management_view
@@ -745,7 +748,7 @@ mod tests {
         );
         assert!(matches!(
             node.exposure_plan(lease(1).id, wall, now),
-            Err(Error::Invalid("EXPOSURE_NO_BACKEND"))
+            Err(Error::Service(bee_core::ServiceError::ExposureNoBackend))
         ));
     }
 

@@ -557,7 +557,9 @@ impl Registry {
         }
         let ticket = members
             .ticket(&node_id(&record.origin))
-            .ok_or(Error::Invalid("REGISTRY_MEMBER_PROOF_REQUIRED"))?
+            .ok_or(Error::Service(
+                crate::ServiceError::RegistryMemberProofRequired,
+            ))?
             .clone();
         if record.claims.issued < ticket.claims.not_before
             || record.claims.issued >= ticket.claims.expires
@@ -610,7 +612,7 @@ impl Registry {
         let ticket = Self::proof_current(self.network, &record, members, wall, now, false)?;
         let id = record.id()?;
         if self.is_revoked(6, &id) {
-            return Err(Error::Invalid("REVOKED"));
+            return Err(Error::Service(crate::ServiceError::Revoked));
         }
         self.put_definition(
             Stored {
@@ -634,14 +636,13 @@ impl Registry {
     ) -> Result<Apply> {
         let body = Instance::decode_body(&record.body)?;
         if body.target != node_id(&record.origin) {
-            return Err(Error::Invalid("INSTANCE_TARGET_MISMATCH"));
+            return Err(Error::Service(crate::ServiceError::InstanceTargetMismatch));
         }
         let ticket = Self::proof_current(self.network, &record, members, wall, now, true)?;
         let (definition_id, delegated) = {
-            let slot = self
-                .definitions
-                .get(&body.service)
-                .ok_or(Error::Invalid("INSTANCE_DEFINITION_UNKNOWN"))?;
+            let slot = self.definitions.get(&body.service).ok_or(Error::Service(
+                crate::ServiceError::InstanceDefinitionUnknown,
+            ))?;
             if slot.conflict() || slot.expired || now >= slot.deadline {
                 return Err(Error::Invalid("INSTANCE_DEFINITION_INVALID"));
             }
@@ -663,7 +664,7 @@ impl Registry {
         }
         let id = record.id()?;
         if self.is_revoked(5, &id) || self.is_revoked(6, &definition_id) {
-            return Err(Error::Invalid("REVOKED"));
+            return Err(Error::Service(crate::ServiceError::Revoked));
         }
         let key = (body.service, body.target, body.id);
         self.put_instance(
@@ -1086,7 +1087,7 @@ impl Registry {
             || snapshot.instances.len() > 2 * MAX_INSTANCES + MAX_ENDPOINT_BINDINGS
             || snapshot.revocations.len() > MAX_REVOCATION_ROWS
         {
-            return Err(Error::Invalid("REGISTRY_RESTORE_CAPACITY"));
+            return Err(Error::Service(crate::ServiceError::RegistryRestoreCapacity));
         }
 
         for fact in snapshot.definitions {
@@ -1141,7 +1142,7 @@ impl Registry {
             }
             let body = Instance::decode_body(&record.body)?;
             if body.target != node_id(&record.origin) {
-                return Err(Error::Invalid("INSTANCE_TARGET_MISMATCH"));
+                return Err(Error::Service(crate::ServiceError::InstanceTargetMismatch));
             }
             let id = record.id()?;
             let key = (body.service, body.target, body.id);
@@ -1153,7 +1154,9 @@ impl Registry {
             };
             match registry.put_instance(key, stored, wall, now, expired)? {
                 Apply::Duplicate => return Err(Error::Invalid("BAD_REGISTRY_RESTORE")),
-                Apply::CapacityDenied => return Err(Error::Invalid("REGISTRY_RESTORE_CAPACITY")),
+                Apply::CapacityDenied => {
+                    return Err(Error::Service(crate::ServiceError::RegistryRestoreCapacity));
+                }
                 _ => {}
             }
         }
@@ -1165,7 +1168,7 @@ impl Registry {
             .chain(registry.instances.values().map(|slot| slot.facts.len()))
             .sum::<usize>();
         if snapshot.revocations.len() > MAX_TOMBSTONES + frontier_proofs {
-            return Err(Error::Invalid("REGISTRY_RESTORE_CAPACITY"));
+            return Err(Error::Service(crate::ServiceError::RegistryRestoreCapacity));
         }
         let mut anchored = BTreeMap::new();
         for fact in snapshot.revocations {
@@ -1185,7 +1188,7 @@ impl Registry {
             match registry.revocation_authorized(key, &record.origin) {
                 None => {
                     if registry.revoked.len() == MAX_TOMBSTONES {
-                        return Err(Error::Invalid("REGISTRY_RESTORE_CAPACITY"));
+                        return Err(Error::Service(crate::ServiceError::RegistryRestoreCapacity));
                     }
                     registry.revoked.insert(key, fact);
                 }

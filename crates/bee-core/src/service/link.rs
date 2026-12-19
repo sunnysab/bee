@@ -80,7 +80,9 @@ impl Selection {
     }
     fn admission(&self, admission: &Admission, wall: u64) -> Result<()> {
         if admission.grant_id != self.grant || usize::from(admission.cap_index) != self.index {
-            return Err(Error::Invalid("GUEST_LINK_ADMISSION_BINDING"));
+            return Err(Error::Service(
+                crate::ServiceError::GuestLinkAdmissionBinding,
+            ));
         }
         let record = Record::decode(&admission.grant)?;
         // The context commits the ID of the verified signed record (signature included).
@@ -92,7 +94,7 @@ impl Selection {
             || grant.capabilities.get(self.index) != Some(&self.cap)
             || node_id(&self.member_public) != self.cap.member
         {
-            return Err(Error::Invalid("GUEST_LINK_GRANT_BINDING"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkGrantBinding));
         }
         match (&admission.consent, self.consent, self.cap.direction) {
             (None, None, 2) => Ok(()),
@@ -109,11 +111,13 @@ impl Selection {
                     || guest_service_id(self.network, &grant.guest_id, &consent.local_service)
                         != self.cap.resource
                 {
-                    return Err(Error::Invalid("GUEST_LINK_CONSENT_BINDING"));
+                    return Err(Error::Service(crate::ServiceError::GuestLinkConsentBinding));
                 }
                 Ok(())
             }
-            _ => Err(Error::Invalid("GUEST_LINK_CONSENT_REQUIRED")),
+            _ => Err(Error::Service(
+                crate::ServiceError::GuestLinkConsentRequired,
+            )),
         }
     }
 }
@@ -199,7 +203,7 @@ impl Link {
             // The first frame must authenticate into the responder handshake; a frame-local
             // drop leaves no exchange to accept.
             link.retire(env.labels, now_ms);
-            return Err(Error::Invalid("GUEST_LINK_ACCEPT_REFUSED"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkAcceptRefused));
         }
         Ok(link)
     }
@@ -228,11 +232,11 @@ impl Link {
             || first.envelope.recipient != link.local
             || !link.replay.check(&first.envelope, &first.frame, wall)?
         {
-            return Err(Error::Invalid("GUEST_LINK_ACCEPT_REFUSED"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkAcceptRefused));
         }
         link.dispatch(env, ctx, first.envelope, true, wall, now)?;
         if link.exchange.is_none() {
-            return Err(Error::Invalid("GUEST_LINK_ACCEPT_REFUSED"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkAcceptRefused));
         }
         Ok(link)
     }
@@ -258,7 +262,7 @@ impl Link {
             Endpoint::Member => (selection.member_public, selection.guest_public),
         };
         if env.identity.public() != local_public {
-            return Err(Error::Invalid("GUEST_LINK_LOCAL_IDENTITY"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkLocalIdentity));
         }
         Ok(Self {
             selection,
@@ -295,20 +299,20 @@ impl Link {
     ) -> Result<()> {
         ctx.leaf_check(wall, now)?;
         if Selection::of(ctx) != self.selection || env.identity.id() != self.local {
-            return Err(Error::Invalid("GUEST_LINK_CONTEXT_BINDING"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkContextBinding));
         }
         if self.closed {
-            return Err(Error::Invalid("GUEST_LINK_CLOSED"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkClosed));
         }
         if now < self.last_ms || wall < self.last_wall {
-            return Err(Error::Invalid("GUEST_LINK_CLOCK_ROLLBACK"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkClockRollback));
         }
         self.last_ms = now;
         self.last_wall = wall;
         if self.send_path.as_ref().is_some_and(|p| now >= p.until)
             || self.receive_path.as_ref().is_some_and(|p| now >= p.until)
         {
-            return Err(Error::Invalid("GUEST_LINK_LEASE_EXPIRED"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkLeaseExpired));
         }
         Ok(())
     }
@@ -346,14 +350,14 @@ impl Link {
     }
     fn enqueue(&mut self, frame: Vec<u8>) -> Result<()> {
         if self.outgoing.len() >= OUT_MAX || frame.len() > guest_control::FRAME_MAX {
-            return Err(Error::Invalid("GUEST_LINK_OUTGOING_LIMIT"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkOutgoingLimit));
         }
         self.outgoing.push_back(frame);
         Ok(())
     }
     fn emit(&mut self, env: &mut Env<'_>, payload: Payload, wall: u64) -> Result<PathId> {
         if self.outgoing.len() >= OUT_MAX {
-            return Err(Error::Invalid("GUEST_LINK_OUTGOING_LIMIT"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkOutgoingLimit));
         }
         let admission =
             matches!(payload, Payload::Signal { step: 1, .. }).then_some(&self.admission);
@@ -379,11 +383,13 @@ impl Link {
         now: u64,
     ) -> Result<()> {
         if self.endpoint != Endpoint::Guest || self.exchange.is_some() {
-            return Err(Error::Invalid("GUEST_LINK_INITIATOR_PHASE"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkInitiatorPhase));
         }
         let id = new_id()?;
         if id == self.neighbor_id {
-            return Err(Error::Invalid("GUEST_LINK_HANDSHAKE_ID_REUSE"));
+            return Err(Error::Service(
+                crate::ServiceError::GuestLinkHandshakeIdReuse,
+            ));
         }
         let mut crypto = match mode {
             SessionMode::NeighborAuth => {
@@ -442,18 +448,18 @@ impl Link {
             let exchange = self
                 .exchange
                 .as_ref()
-                .ok_or(Error::Invalid("GUEST_LINK_RETRY_PHASE"))?;
+                .ok_or(Error::Service(crate::ServiceError::GuestLinkRetryPhase))?;
             if self.endpoint != Endpoint::Guest
                 || exchange.mode != SessionMode::NeighborAuth
                 || exchange.expected_step != 2
                 || cookie == [0; 16]
             {
-                return Err(Error::Invalid("GUEST_LINK_RETRY_PHASE"));
+                return Err(Error::Service(crate::ServiceError::GuestLinkRetryPhase));
             }
             let id = exchange.id;
             let noise = self
                 .first_noise
-                .ok_or(Error::Invalid("GUEST_LINK_RETRY_PHASE"))?;
+                .ok_or(Error::Service(crate::ServiceError::GuestLinkRetryPhase))?;
             self.emit(
                 env,
                 Payload::Signal {
@@ -539,7 +545,9 @@ impl Link {
             if let Some(ref admission) = admission {
                 self.selection.admission(admission, wall)?;
                 if *admission != self.admission {
-                    return Err(Error::Invalid("GUEST_LINK_CHANGED_ADMISSION"));
+                    return Err(Error::Service(
+                        crate::ServiceError::GuestLinkChangedAdmission,
+                    ));
                 }
             }
             if after_verify().is_err() {
@@ -571,7 +579,9 @@ impl Link {
                 ticket: None,
             } => {
                 if attached != (step == 1) || id == [0; 16] || (step != 1 && cookie != [0; 16]) {
-                    return Err(Error::Invalid("GUEST_LINK_SIGNAL_ATTACHMENT"));
+                    return Err(Error::Service(
+                        crate::ServiceError::GuestLinkSignalAttachment,
+                    ));
                 }
                 self.signal(env, ctx, mode, id, step, cookie, &noise, wall, now)
             }
@@ -587,9 +597,9 @@ impl Link {
                     let neighbor = self
                         .neighbor
                         .as_ref()
-                        .ok_or(Error::Invalid("GUEST_LINK_READY_PHASE"))?;
+                        .ok_or(Error::Service(crate::ServiceError::GuestLinkReadyPhase))?;
                     if neighbor.epoch() != epoch || neighbor.hash() != hash {
-                        return Err(Error::Invalid("GUEST_LINK_READY_BINDING"));
+                        return Err(Error::Service(crate::ServiceError::GuestLinkReadyBinding));
                     }
                     self.neighbor_ready = true;
                     if self.endpoint == Endpoint::Guest {
@@ -600,20 +610,20 @@ impl Link {
                     let session = self
                         .session
                         .as_ref()
-                        .ok_or(Error::Invalid("GUEST_LINK_READY_PHASE"))?;
+                        .ok_or(Error::Service(crate::ServiceError::GuestLinkReadyPhase))?;
                     if session.epoch() != epoch || session.hash() != hash || !self.neighbor_ready {
-                        return Err(Error::Invalid("GUEST_LINK_READY_BINDING"));
+                        return Err(Error::Service(crate::ServiceError::GuestLinkReadyBinding));
                     }
                     self.session_ready = true;
                     self.request_path(env, wall, now)
                 } else {
-                    Err(Error::Invalid("GUEST_LINK_READY_PHASE"))
+                    Err(Error::Service(crate::ServiceError::GuestLinkReadyPhase))
                 }
             }
             payload if !attached && self.session_ready => {
                 self.path_control(env, ctx, envelope.id, payload, wall, now)
             }
-            _ => Err(Error::Invalid("GUEST_LINK_CONTROL_PHASE")),
+            _ => Err(Error::Service(crate::ServiceError::GuestLinkControlPhase)),
         }
     }
 
@@ -647,7 +657,7 @@ impl Link {
                     SessionMode::Peering => true,
                 }
             {
-                return Err(Error::Invalid("GUEST_LINK_SIGNAL_PHASE"));
+                return Err(Error::Service(crate::ServiceError::GuestLinkSignalPhase));
             }
             let mut crypto = match mode {
                 SessionMode::NeighborAuth => {
@@ -690,14 +700,14 @@ impl Link {
         let mut exchange = self
             .exchange
             .take()
-            .ok_or(Error::Invalid("GUEST_LINK_SIGNAL_PHASE"))?;
+            .ok_or(Error::Service(crate::ServiceError::GuestLinkSignalPhase))?;
         if exchange.id != id
             || exchange.mode != mode
             || exchange.expected_step != step
             || (self.endpoint == Endpoint::Guest && step != 2)
             || (self.endpoint == Endpoint::Member && step != 3)
         {
-            return Err(Error::Invalid("GUEST_LINK_SIGNAL_PHASE"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkSignalPhase));
         }
         exchange.crypto.read(noise, ctx, wall, now)?;
         if step == 2 {
@@ -750,11 +760,11 @@ impl Link {
 
     fn request_path(&mut self, env: &mut Env<'_>, wall: u64, now: u64) -> Result<()> {
         if self.send_path.is_some() {
-            return Err(Error::Invalid("GUEST_LINK_PATH_EXISTS"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkPathExists));
         }
         let id = new_id()?;
         if self.receive_path.as_ref().is_some_and(|p| p.id == id) {
-            return Err(Error::Invalid("GUEST_LINK_PATH_COLLISION"));
+            return Err(Error::Service(crate::ServiceError::GuestLinkPathCollision));
         }
         let request = self.emit(
             env,
@@ -810,7 +820,7 @@ impl Link {
                         .as_ref()
                         .is_some_and(|p| p.id == request.path)
                 {
-                    return Err(Error::Invalid("GUEST_LINK_REQUEST_BINDING"));
+                    return Err(Error::Service(crate::ServiceError::GuestLinkRequestBinding));
                 }
                 let neighbor = self.neighbor.as_ref().expect("ready neighbor");
                 let mode = IngressMode::HopAuth {
@@ -879,7 +889,7 @@ impl Link {
                 let send = self
                     .send_path
                     .as_mut()
-                    .ok_or(Error::Invalid("GUEST_LINK_OFFER_PHASE"))?;
+                    .ok_or(Error::Service(crate::ServiceError::GuestLinkOfferPhase))?;
                 if send.id != path
                     || send.stage != 0
                     || label == 0
@@ -889,7 +899,7 @@ impl Link {
                             epoch: self.neighbor.as_ref().expect("neighbor").epoch(),
                         })
                 {
-                    return Err(Error::Invalid("GUEST_LINK_OFFER_BINDING"));
+                    return Err(Error::Service(crate::ServiceError::GuestLinkOfferBinding));
                 }
                 send.label = label;
                 send.stage = 1;
@@ -910,9 +920,9 @@ impl Link {
                 let receive = self
                     .receive_path
                     .as_mut()
-                    .ok_or(Error::Invalid("GUEST_LINK_COMMIT_PHASE"))?;
+                    .ok_or(Error::Service(crate::ServiceError::GuestLinkCommitPhase))?;
                 if receive.id != path || receive.active || now >= receive.until {
-                    return Err(Error::Invalid("GUEST_LINK_COMMIT_BINDING"));
+                    return Err(Error::Service(crate::ServiceError::GuestLinkCommitBinding));
                 }
                 env.labels.activate_ms(receive.label, path, 1, now)?;
                 receive.active = true;
@@ -938,13 +948,15 @@ impl Link {
                 let send = self
                     .send_path
                     .as_mut()
-                    .ok_or(Error::Invalid("GUEST_LINK_PATH_READY_PHASE"))?;
+                    .ok_or(Error::Service(crate::ServiceError::GuestLinkPathReadyPhase))?;
                 if send.id != path
                     || send.request != request_id
                     || !(send.stage == 1 || (send.stage == 2 && send.refreshing))
                     || now >= send.until
                 {
-                    return Err(Error::Invalid("GUEST_LINK_PATH_READY_BINDING"));
+                    return Err(Error::Service(
+                        crate::ServiceError::GuestLinkPathReadyBinding,
+                    ));
                 }
                 if send.refreshing {
                     // Base the renewed deadline on request send time, never ACK arrival.
@@ -965,9 +977,9 @@ impl Link {
                 let receive = self
                     .receive_path
                     .as_mut()
-                    .ok_or(Error::Invalid("GUEST_LINK_REFRESH_PHASE"))?;
+                    .ok_or(Error::Service(crate::ServiceError::GuestLinkRefreshPhase))?;
                 if receive.id != path || !receive.active || now >= receive.until {
-                    return Err(Error::Invalid("GUEST_LINK_REFRESH_BINDING"));
+                    return Err(Error::Service(crate::ServiceError::GuestLinkRefreshBinding));
                 }
                 let until = now.saturating_add(5_000);
                 env.labels.refresh_ms(receive.label, until, now)?;
@@ -997,12 +1009,14 @@ impl Link {
                 if !self.send_path.as_ref().is_some_and(|p| p.id == path)
                     && !self.receive_path.as_ref().is_some_and(|p| p.id == path)
                 {
-                    return Err(Error::Invalid("GUEST_LINK_RELEASE_BINDING"));
+                    return Err(Error::Service(crate::ServiceError::GuestLinkReleaseBinding));
                 }
                 self.retire(env.labels, now);
                 Ok(())
             }
-            _ => Err(Error::Invalid("GUEST_LINK_CONTROL_NOT_ALLOWED")),
+            _ => Err(Error::Service(
+                crate::ServiceError::GuestLinkControlNotAllowed,
+            )),
         }
     }
 
@@ -1108,7 +1122,7 @@ impl Link {
             } else if self.label_bound(env.labels, now_ms) {
                 Ok(true)
             } else {
-                Err(Error::Invalid("GUEST_LINK_BINDING_LOST"))
+                Err(Error::Service(crate::ServiceError::GuestLinkBindingLost))
             }
         });
         self.finish(env, now_ms, result)
@@ -1335,7 +1349,7 @@ impl Link {
     ) -> Result<()> {
         let result = ctx.leaf_check(wall, now_ms).and_then(|()| {
             if Selection::of(ctx) != self.selection || env.identity.id() != self.local {
-                Err(Error::Invalid("GUEST_LINK_CONTEXT_BINDING"))
+                Err(Error::Service(crate::ServiceError::GuestLinkContextBinding))
             } else {
                 Ok(())
             }
@@ -1374,7 +1388,10 @@ fn packet_allowed(
 fn stale(error: &Error) -> bool {
     matches!(
         error,
-        Error::Invalid("GUEST_CONTEXT_STALE" | "GUEST_CONTEXT_MANAGEMENT_STALE")
+        Error::Service(
+            crate::ServiceError::GuestContextStale
+                | crate::ServiceError::GuestContextManagementStale
+        )
     )
 }
 
@@ -1382,7 +1399,7 @@ fn stale(error: &Error) -> bool {
 fn context_failure(error: &Error) -> bool {
     match error {
         Error::Rpc(RpcFailure::GuestManagementUnavailable) => true,
-        Error::Invalid("GUEST_CHANNEL_BINDING_MISMATCH") => true,
+        Error::Service(crate::ServiceError::GuestChannelBindingMismatch) => true,
         Error::Invalid(label) => label.starts_with("GUEST_CONTEXT_"),
         _ => false,
     }
@@ -1392,11 +1409,11 @@ fn context_failure(error: &Error) -> bool {
 fn binding_failure(error: &Error) -> bool {
     matches!(
         error,
-        Error::Invalid(
-            "GUEST_LEAF_BINDING"
-                | "GUEST_LEAF_CAP"
-                | "GUEST_LEAF_ADDRESS_PENDING"
-                | "GUEST_LEAF_ADDRESS_COLLISION"
+        Error::Service(
+            crate::ServiceError::GuestLeafBinding
+                | crate::ServiceError::GuestLeafCap
+                | crate::ServiceError::GuestLeafAddressPending
+                | crate::ServiceError::GuestLeafAddressCollision
         )
     )
 }
@@ -1825,7 +1842,7 @@ mod tests {
             };
             assert!(matches!(
                 link.tick(&mut env, &fresh, WALL + 5, 5000),
-                Err(Error::Invalid("GUEST_LINK_LEASE_EXPIRED"))
+                Err(Error::Service(crate::ServiceError::GuestLinkLeaseExpired))
             ));
             assert!(link.closed);
             assert!(link.send_path.is_none());
@@ -2134,7 +2151,7 @@ mod tests {
             .remove(0);
         assert!(matches!(
             member.handle_control(&mut me, &ctx, &frame, wall, now),
-            Err(Error::Invalid("GUEST_LINK_COMMIT_BINDING"))
+            Err(Error::Service(crate::ServiceError::GuestLinkCommitBinding))
         ));
         assert!(member.closed);
         assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), 0);
@@ -2219,7 +2236,7 @@ mod tests {
         me.labels.revoke_ms(label, 0).unwrap();
         assert!(matches!(
             member.ready(&mut me, &ctx, WALL, 0),
-            Err(Error::Invalid("GUEST_LINK_BINDING_LOST"))
+            Err(Error::Service(crate::ServiceError::GuestLinkBindingLost))
         ));
         assert!(member.closed);
     }
@@ -2237,17 +2254,23 @@ mod tests {
             labels: &mut ml,
         };
         let error = member.ready(&mut me, &ctx, WALL, 500).unwrap_err();
-        assert!(matches!(error, Error::Invalid("GUEST_CONTEXT_STALE")));
+        assert!(matches!(
+            error,
+            Error::Service(crate::ServiceError::GuestContextStale)
+        ));
         assert!(Link::needs_reauth(&error));
-        assert!(Link::needs_reauth(&Error::Invalid(
-            "GUEST_CONTEXT_MANAGEMENT_STALE"
+        assert!(Link::needs_reauth(&Error::Service(
+            crate::ServiceError::GuestContextManagementStale
         )));
         assert!(!member.closed);
         assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), lease);
         assert!(member.ready(&mut me, &fresh, WALL, 500).unwrap());
         // Real authorization loss is still fatal.
         let error = member.ready(&mut me, &fresh, WALL + 3600, 501).unwrap_err();
-        assert!(matches!(error, Error::Invalid("GUEST_CONTEXT_EXPIRED")));
+        assert!(matches!(
+            error,
+            Error::Service(crate::ServiceError::GuestContextExpired)
+        ));
         assert!(!Link::needs_reauth(&error));
         assert!(member.closed);
         assert!(member.receive_path.is_none());
