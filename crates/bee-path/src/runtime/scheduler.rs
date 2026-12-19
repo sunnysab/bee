@@ -5,6 +5,7 @@ const MAX_TREES: usize = 16;
 const MAX_PEERS: usize = 64;
 const FEEDBACK_TIMEOUT_MS: u64 = 3_000;
 const CONGESTED_QUEUE_MS: u32 = 100;
+const RECOVERY_STEP_DIVISOR: u64 = 10;
 const VIRTUAL_SCALE: u128 = 1_000_000_000;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -164,7 +165,7 @@ impl Scheduler {
         {
             branch.rate = branch
                 .rate
-                .saturating_add((branch.rate / 20).max(1))
+                .saturating_add((branch.rate / RECOVERY_STEP_DIVISOR).max(1))
                 .min(tree.limit);
         }
         branch.last_feedback = now;
