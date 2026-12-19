@@ -17,6 +17,26 @@ pub enum ServiceError {
     ExposureRequiresHostMode,
     #[error("service exposure resource limit reached or duplicate")]
     ExposureResourceOrDuplicate,
+    #[error("service exposure body length is invalid")]
+    ExposureLength,
+    #[error("service exposure source count exceeds the maximum")]
+    ExposureCount,
+    #[error("service exposure flags are invalid")]
+    ExposureFlags,
+    #[error("service exposure requires a non-zero id, service id and policy head")]
+    ExposureZeroField,
+    #[error("service exposure connection limit or rate is out of range")]
+    ExposureBudget,
+    #[error("service exposure listen address is not usable")]
+    ExposureListen,
+    #[error("service exposure address family is neither IPv4 nor IPv6")]
+    ExposureFamily,
+    #[error("service exposure IPv4 address padding is not zero")]
+    ExposureV4Padding,
+    #[error("service exposure source CIDR is not canonically masked")]
+    ExposureCidr,
+    #[error("service exposure sources are not in canonical ascending order")]
+    ExposureSourceOrder,
     #[error("service definition body length is invalid")]
     DefinitionLength,
     #[error("service definition delegate count is outside 1..=8")]
@@ -89,4 +109,26 @@ pub enum ServiceError {
     ServiceGuestRealNetworkPermitRequired,
     #[error("service requires member proof")]
     ServiceMemberProofRequired,
+    #[error("service policy subject is invalid for its subject kind")]
+    PolicySubject,
+    #[error("service policy scope is not allowed")]
+    PolicyScope,
+    #[error("service policy requires a non-zero resource")]
+    PolicyResource,
+    #[error("service policy parents are too many, zero or not in canonical order")]
+    PolicyParents,
+    #[error("service policy body length is invalid")]
+    PolicyLength,
+    #[error("service policy effect is unknown")]
+    PolicyEffect,
+    #[error("service policy requires a non-zero network id")]
+    PolicyZeroNetwork,
+    #[error("service object is not a policy object")]
+    NotPolicy,
+    #[error("historical policy ancestor was not requested")]
+    PolicyHistoricalParentNotRequested,
+    #[error("historical policy record carries an invalid member proof")]
+    PolicyHistoricalMemberProof,
+    #[error("policy restore row is malformed or duplicated")]
+    PolicyRestoreMalformed,
 }

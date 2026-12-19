@@ -28,9 +28,9 @@ fn address(ip: IpAddr) -> (u8, [u8; 16]) {
 fn decode_address(family: u8, bytes: [u8; 16]) -> Result<IpAddr> {
     match family {
         4 if bytes[..12] == [0; 12] => Ok(Ipv4Addr::from(array::<4>(&bytes, 12)).into()),
-        4 => Err(Error::Invalid("BAD_EXPOSURE_V4_PADDING")),
+        4 => Err(Error::Service(crate::ServiceError::ExposureV4Padding)),
         6 => Ok(Ipv6Addr::from(bytes).into()),
-        _ => Err(Error::Invalid("BAD_EXPOSURE_FAMILY")),
+        _ => Err(Error::Service(crate::ServiceError::ExposureFamily)),
     }
 }
 
@@ -59,7 +59,7 @@ impl Source {
     /// Checks that the range is canonically masked and its prefix fits its family.
     pub fn validate(&self) -> Result<()> {
         if Prefix::new(self.ip, self.prefix).is_none() {
-            return Err(Error::Invalid("BAD_EXPOSURE_CIDR"));
+            return Err(Error::Service(crate::ServiceError::ExposureCidr));
         }
         Ok(())
     }
@@ -104,19 +104,19 @@ impl Lease {
     /// No signature, lifetime, policy freshness, local permit or authorization check.
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < PREFIX_LEN + SUFFIX_LEN {
-            return Err(Error::Invalid("BAD_EXPOSURE_LENGTH"));
+            return Err(Error::Service(crate::ServiceError::ExposureLength));
         }
         let count = usize::from(bytes[51]);
         if count > MAX_SOURCES {
-            return Err(Error::Invalid("BAD_EXPOSURE_COUNT"));
+            return Err(Error::Service(crate::ServiceError::ExposureCount));
         }
         let suffix = PREFIX_LEN + SOURCE_LEN * count;
         if bytes.len() != suffix + SUFFIX_LEN {
-            return Err(Error::Invalid("BAD_EXPOSURE_LENGTH"));
+            return Err(Error::Service(crate::ServiceError::ExposureLength));
         }
         let flags = bytes[suffix + 38];
         if !matches!(flags, 2 | 3) {
-            return Err(Error::Invalid("BAD_EXPOSURE_FLAGS"));
+            return Err(Error::Service(crate::ServiceError::ExposureFlags));
         }
         let listen = SocketAddr::new(
             decode_address(bytes[32], array(bytes, 33))?,
@@ -145,13 +145,13 @@ impl Lease {
 
     fn validate(&self) -> Result<()> {
         if self.id == [0; 16] || self.service == [0; 16] || self.policy_head == [0; 32] {
-            return Err(Error::Invalid("ZERO_EXPOSURE_FIELD"));
+            return Err(Error::Service(crate::ServiceError::ExposureZeroField));
         }
         if self.sources.len() > MAX_SOURCES {
-            return Err(Error::Invalid("BAD_EXPOSURE_COUNT"));
+            return Err(Error::Service(crate::ServiceError::ExposureCount));
         }
         if !(1..=16).contains(&self.connection_limit) || self.rate == 0 {
-            return Err(Error::Invalid("BAD_EXPOSURE_BUDGET"));
+            return Err(Error::Service(crate::ServiceError::ExposureBudget));
         }
         let ip = self.listen.ip();
         // Mapped listeners retain their IPv6 encoding but still target IPv4 sockets.
@@ -163,13 +163,13 @@ impl Lease {
             || matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
             || (!ip.is_loopback() && !self.public_bind)
         {
-            return Err(Error::Invalid("BAD_EXPOSURE_LISTEN"));
+            return Err(Error::Service(crate::ServiceError::ExposureListen));
         }
         // Scope IDs and flow labels have no representation in the frozen body.
         if let SocketAddr::V6(listen) = self.listen
             && (listen.scope_id() != 0 || listen.flowinfo() != 0)
         {
-            return Err(Error::Invalid("BAD_EXPOSURE_LISTEN"));
+            return Err(Error::Service(crate::ServiceError::ExposureListen));
         }
         for source in &self.sources {
             source.validate()?;
@@ -179,7 +179,7 @@ impl Lease {
             .windows(2)
             .any(|pair| pair[0].tuple() >= pair[1].tuple())
         {
-            return Err(Error::Invalid("BAD_EXPOSURE_SOURCE_ORDER"));
+            return Err(Error::Service(crate::ServiceError::ExposureSourceOrder));
         }
         Ok(())
     }

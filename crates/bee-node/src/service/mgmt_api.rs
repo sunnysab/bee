@@ -728,6 +728,26 @@ fn domain_category(failure: &Error) -> RpcFailure {
             bee_core::GuestError::SequenceRequiredOrExists => RpcFailure::Conflict,
             bee_core::GuestError::UnrelatedMemberDisclosure => RpcFailure::PermissionDenied,
             bee_core::GuestError::UnrelatedPolicyDisclosure => RpcFailure::PermissionDenied,
+            // 访客对象、叶帧与数据帧的结构校验：请求体本身不合法。
+            bee_core::GuestError::ZeroNetwork
+            | bee_core::GuestError::NotGuestObject
+            | bee_core::GuestError::NotGuestRevocation
+            | bee_core::GuestError::ConsentDirection
+            | bee_core::GuestError::RestoreMalformed
+            | bee_core::GuestError::MemberProofInvalid
+            | bee_core::GuestError::LeafTcpOnly
+            | bee_core::GuestError::LeafTcpHeader
+            | bee_core::GuestError::LeafTcpPort
+            | bee_core::GuestError::LeafFinishedFlow
+            | bee_core::GuestError::LeafNewSynRequired
+            | bee_core::GuestError::FrameTooLarge
+            | bee_core::GuestError::NonLeafFrame
+            | bee_core::GuestError::ZeroCapabilityShare
+            | bee_core::GuestError::UnmanagedAddress
+            | bee_core::GuestError::LinkZeroRandomId
+            | bee_core::GuestError::LinkInitialNoiseLength
+            | bee_core::GuestError::CredentialProtocol
+            | bee_core::GuestError::ControlTooLarge => RpcFailure::InvalidArgument,
         },
         Error::Service(reason) => match reason {
             bee_core::ServiceError::ExposureAdminDenied => RpcFailure::PermissionDenied,
@@ -776,7 +796,28 @@ fn domain_category(failure: &Error) -> RpcFailure {
             | bee_core::ServiceError::RestoreMalformed
             | bee_core::ServiceError::RestoreProof
             | bee_core::ServiceError::RestoreFloor
-            | bee_core::ServiceError::InstanceDefinitionInvalid => RpcFailure::InvalidArgument,
+            | bee_core::ServiceError::InstanceDefinitionInvalid
+            | bee_core::ServiceError::PolicyEffect
+            | bee_core::ServiceError::PolicyHistoricalMemberProof
+            | bee_core::ServiceError::PolicyHistoricalParentNotRequested
+            | bee_core::ServiceError::PolicyLength
+            | bee_core::ServiceError::PolicyParents
+            | bee_core::ServiceError::PolicyResource
+            | bee_core::ServiceError::PolicyRestoreMalformed
+            | bee_core::ServiceError::PolicyScope
+            | bee_core::ServiceError::PolicySubject
+            | bee_core::ServiceError::PolicyZeroNetwork
+            | bee_core::ServiceError::NotPolicy
+            | bee_core::ServiceError::ExposureBudget
+            | bee_core::ServiceError::ExposureCidr
+            | bee_core::ServiceError::ExposureCount
+            | bee_core::ServiceError::ExposureFamily
+            | bee_core::ServiceError::ExposureFlags
+            | bee_core::ServiceError::ExposureLength
+            | bee_core::ServiceError::ExposureListen
+            | bee_core::ServiceError::ExposureSourceOrder
+            | bee_core::ServiceError::ExposureZeroField
+            | bee_core::ServiceError::ExposureV4Padding => RpcFailure::InvalidArgument,
         },
         Error::ServiceRuntime(reason) => match reason {
             bee_core::ServiceRuntimeError::StartupTimeout => RpcFailure::WaitTimeout,
