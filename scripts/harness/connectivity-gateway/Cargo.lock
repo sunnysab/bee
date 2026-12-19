@@ -150,7 +150,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bee-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "bee-dataplane",
@@ -163,6 +163,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "libc",
+ "serde",
  "sha2 0.11.1",
  "snow",
  "thiserror 2.0.21",
@@ -171,11 +172,11 @@ dependencies = [
 
 [[package]]
 name = "bee-dataplane"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "bee-interface"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "netlink-packet-route 0.34.0",
@@ -186,37 +187,42 @@ dependencies = [
 
 [[package]]
 name = "bee-local-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bee-core",
+ "bee-wire",
+ "hmac",
  "libc",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
  "toml_edit",
  "windows",
+ "zeroize",
 ]
 
 [[package]]
 name = "bee-node"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
- "arc-swap",
  "base64",
  "bee-core",
  "bee-interface",
  "bee-local-config",
  "bee-path",
  "bee-platform",
+ "bee-provision",
  "bee-wire",
  "hmac",
  "jni",
  "libc",
- "netlink-sys",
  "portmapper",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "sha2 0.11.1",
+ "thiserror 2.0.21",
  "tokio",
  "toml_edit",
  "tun-rs",
@@ -226,26 +232,52 @@ dependencies = [
 
 [[package]]
 name = "bee-path"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bee-core",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "bee-platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "arc-swap",
  "bee-core",
+ "bee-interface",
+ "bee-local-config",
  "libc",
+ "netlink-sys",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "tokio",
+ "tun-rs",
  "windows",
 ]
 
 [[package]]
+name = "bee-provision"
+version = "0.4.0"
+dependencies = [
+ "bee-core",
+ "bee-local-config",
+ "bee-platform",
+ "ed25519-dalek",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "toml_edit",
+]
+
+[[package]]
 name = "bee-wire"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bee-dataplane",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

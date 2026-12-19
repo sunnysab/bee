@@ -1,6 +1,6 @@
 [package]
 name = "apiary"
-version = "0.3.0"
+version = "0.4.0"
 description = "bee mesh 的桌面管理端"
 edition = "2024"
 rust-version = "1.99"

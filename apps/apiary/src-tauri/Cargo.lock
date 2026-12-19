@@ -98,7 +98,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "apiary"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bee-apiary-core",
@@ -345,7 +345,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bee-apiary-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "bee-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "bee-dataplane",
@@ -370,6 +370,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "libc",
+ "serde",
  "sha2",
  "snow",
  "thiserror 2.0.21",
@@ -378,11 +379,11 @@ dependencies = [
 
 [[package]]
 name = "bee-dataplane"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "bee-interface"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "netlink-packet-route",
@@ -393,36 +394,41 @@ dependencies = [
 
 [[package]]
 name = "bee-local-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bee-core",
+ "bee-wire",
+ "hmac",
  "libc",
  "serde",
  "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
  "toml_edit",
  "windows",
+ "zeroize",
 ]
 
 [[package]]
 name = "bee-node"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
- "arc-swap",
  "base64 0.23.1",
  "bee-core",
  "bee-interface",
  "bee-local-config",
  "bee-path",
  "bee-platform",
+ "bee-provision",
  "bee-wire",
  "hmac",
  "jni",
  "libc",
- "netlink-sys",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "sha2",
+ "thiserror 2.0.21",
  "tokio",
  "toml_edit",
  "tun-rs",
@@ -431,41 +437,52 @@ dependencies = [
 
 [[package]]
 name = "bee-path"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bee-core",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "bee-platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "arc-swap",
  "bee-core",
+ "bee-interface",
+ "bee-local-config",
  "libc",
+ "netlink-sys",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "tokio",
+ "tun-rs",
  "windows",
 ]
 
 [[package]]
 name = "bee-provision"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bee-core",
  "bee-local-config",
- "bee-node",
  "bee-platform",
+ "ed25519-dalek",
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "toml_edit",
 ]
 
 [[package]]
 name = "bee-wire"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bee-dataplane",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
