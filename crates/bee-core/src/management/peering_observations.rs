@@ -16,7 +16,10 @@ pub const MAX_PEERING_OBSERVATIONS: usize = 1024;
 const ROW: usize = 32 + 16 + 32 + 1 + 16 + 32;
 /// 持久化编码的最大字节数。
 pub const MAX_PEERING_OBSERVATIONS_BYTES: usize = 6 + MAX_PEERING_OBSERVATIONS * ROW + 32;
-const BAD: Error = Error::Invalid("PEERING_BAD_OBSERVATION_STORE");
+const BAD: Error = Error::Decode(crate::DecodeError::InvalidValue {
+    field: "peering observations",
+    reason: "invalid observation data or store encoding",
+});
 
 /// 声明流的稳定身份。scope 是准入组等稳定标识，而非会随版本变化的 CIDR 摘要。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +38,10 @@ impl PeeringObservationKey {
             || self.publisher == self.recipient
             || self.scope == [0; 32]
         {
-            return Err(Error::Invalid("PEERING_BAD_OBSERVATION_KEY"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "peering observation key",
+                reason: "networks and scope must be nonzero and networks distinct",
+            }));
         }
         let mut hash = blake3::Hasher::new();
         hash.update(b"bee-peering-observation-key-v1\0");
@@ -108,7 +114,7 @@ impl PeeringObservationStore {
             return Ok(false);
         };
         if version < entry.version {
-            return Err(Error::Invalid("PEERING_STALE_VERSION"));
+            return Err(Error::Sequence(crate::SequenceError::StaleSequence));
         }
         if version == entry.version {
             if digest != entry.digest {

@@ -66,28 +66,45 @@ impl EndpointHint {
     /// Rejects anything that is not a unicast, family-consistent probe target.
     fn validate(&self) -> Result<()> {
         if self.address.port() == 0 {
-            return Err(Error::Invalid("HINT_ZERO_PORT"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "hint port",
+            }));
         }
         if self.address.ip().is_unspecified() || self.address.ip().is_multicast() {
-            return Err(Error::Invalid("HINT_BAD_ADDRESS"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "hint address",
+                reason: "unspecified, multicast or broadcast address",
+            }));
         }
         match self.address.ip() {
             IpAddr::V4(ip) => {
                 if ip.is_broadcast() {
-                    return Err(Error::Invalid("HINT_BAD_ADDRESS"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "hint address",
+                        reason: "unspecified, multicast or broadcast address",
+                    }));
                 }
                 if !matches!(self.transport, TransportKind::Udp4 | TransportKind::Tcp4) {
-                    return Err(Error::Invalid("HINT_TRANSPORT_FAMILY_MISMATCH"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "hint transport",
+                        reason: "address family mismatch",
+                    }));
                 }
             }
             IpAddr::V6(ip) => {
                 // A mapped alias would let a v4 address be checked as v6 and slip past
                 // the family-specific target rules.
                 if ip.to_ipv4_mapped().is_some() {
-                    return Err(Error::Invalid("HINT_MAPPED_ADDRESS"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "hint address",
+                        reason: "IPv4-mapped IPv6 address",
+                    }));
                 }
                 if !matches!(self.transport, TransportKind::Udp6 | TransportKind::Tcp6) {
-                    return Err(Error::Invalid("HINT_TRANSPORT_FAMILY_MISMATCH"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "hint transport",
+                        reason: "address family mismatch",
+                    }));
                 }
             }
         }
@@ -111,21 +128,34 @@ impl EndpointHint {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != 22 {
-            return Err(Error::Invalid("BAD_HINT_LENGTH"));
+            return Err(crate::DecodeError::length("endpoint hint", 22, bytes.len()).into());
         }
         let transport = match (bytes[0], bytes[1]) {
             (4, 1) => TransportKind::Udp4,
             (4, 2) => TransportKind::Tcp4,
             (6, 1) => TransportKind::Udp6,
             (6, 2) => TransportKind::Tcp6,
-            (4 | 6, _) => return Err(Error::Invalid("BAD_HINT_TRANSPORT")),
-            _ => return Err(Error::Invalid("BAD_HINT_FAMILY")),
+            (4 | 6, _) => {
+                return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "hint transport",
+                    reason: "unknown transport",
+                }));
+            }
+            _ => {
+                return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "hint address family",
+                    reason: "unknown address family",
+                }));
+            }
         };
         let port = u16::from_be_bytes([bytes[2], bytes[3]]);
         let ip = match transport {
             TransportKind::Udp4 | TransportKind::Tcp4 => {
                 if bytes[4..16].iter().any(|byte| *byte != 0) {
-                    return Err(Error::Invalid("BAD_HINT_ADDRESS_PADDING"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "hint address padding",
+                        reason: "padding must be zero",
+                    }));
                 }
                 IpAddr::V4(Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19]))
             }
@@ -271,7 +301,9 @@ impl Directory {
             return Err(Error::Hint(HintError::NetworkMismatch));
         }
         if update.sequence == 0 {
-            return Err(Error::Invalid("ZERO_SEQUENCE"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "sequence",
+            }));
         }
         if update.expires <= wall {
             return Err(Error::Hint(HintError::Expired));
@@ -885,22 +917,32 @@ mod tests {
         members
             .apply(Ticket::sign(claims, &root()).unwrap(), wall, 0)
             .unwrap();
-        for (id, address, transport) in [
-            (unknown, "100.64.1.3:9000", TransportKind::Udp4),
-            (peer, "100.64.1.3:9000", TransportKind::Tcp4),
-            (peer, "100.64.1.3:9001", TransportKind::Udp4),
-            (peer, "100.64.1.4:9000", TransportKind::Udp4),
-            (peer, "[2001:db8::3]:443", TransportKind::Udp6),
+        for (id, address, transport, hidden_peer) in [
+            (unknown, "100.64.1.3:9000", TransportKind::Udp4, true),
+            (peer, "100.64.1.3:9000", TransportKind::Tcp4, false),
+            (peer, "100.64.1.3:9001", TransportKind::Udp4, false),
+            (peer, "100.64.1.4:9000", TransportKind::Udp4, false),
+            (peer, "[2001:db8::3]:443", TransportKind::Udp6, false),
         ] {
-            assert!(matches!(
-                directory.update(
-                    native_update(id, wall, vec![hint(address, transport, 0)]),
-                    &members,
-                    wall,
-                    0
-                ),
-                Err(Error::Invalid("NATIVE_PEER_DENIED"))
-            ));
+            let result = directory.update(
+                native_update(id, wall, vec![hint(address, transport, 0)]),
+                &members,
+                wall,
+                0,
+            );
+            if hidden_peer {
+                assert!(matches!(
+                    result,
+                    Err(Error::Rpc(RpcFailure::PermissionDenied))
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::Transport(
+                        crate::TransportError::PolicyDatagramDenied
+                    ))
+                ));
+            }
             assert_eq!(directory.resources(), (0, 0));
             assert!(directory.next_attempt(0).is_none());
         }
@@ -1055,37 +1097,54 @@ mod tests {
             .unwrap();
         assert!(matches!(
             EndpointHint::decode(&good[..21]),
-            Err(Error::Invalid("BAD_HINT_LENGTH"))
+            Err(Error::Decode(crate::DecodeError::InvalidLength {
+                field: "endpoint hint",
+                ..
+            }))
         ));
         let mut long = good.to_vec();
         long.push(0);
         assert!(matches!(
             EndpointHint::decode(&long),
-            Err(Error::Invalid("BAD_HINT_LENGTH"))
+            Err(Error::Decode(crate::DecodeError::InvalidLength {
+                field: "endpoint hint",
+                ..
+            }))
         ));
         let mut family = good;
         family[0] = 5;
         assert!(matches!(
             EndpointHint::decode(&family),
-            Err(Error::Invalid("BAD_HINT_FAMILY"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "hint address family",
+                reason: "unknown address family"
+            }))
         ));
         let mut transport = good;
         transport[1] = 3;
         assert!(matches!(
             EndpointHint::decode(&transport),
-            Err(Error::Invalid("BAD_HINT_TRANSPORT"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "hint transport",
+                reason: "unknown transport"
+            }))
         ));
         let mut padding = good;
         padding[4] = 1;
         assert!(matches!(
             EndpointHint::decode(&padding),
-            Err(Error::Invalid("BAD_HINT_ADDRESS_PADDING"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "hint address padding",
+                reason: "padding must be zero"
+            }))
         ));
         let mut port = good;
         port[2..4].copy_from_slice(&0u16.to_be_bytes());
         assert!(matches!(
             EndpointHint::decode(&port),
-            Err(Error::Invalid("HINT_ZERO_PORT"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "hint port"
+            }))
         ));
 
         for (address, transport) in [
@@ -1103,15 +1162,24 @@ mod tests {
         // A mapped alias must not smuggle a v4 address in as v6.
         assert!(matches!(
             hint("[::ffff:127.0.0.1]:1", TransportKind::Udp6, 1).encode(),
-            Err(Error::Invalid("HINT_MAPPED_ADDRESS"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "hint address",
+                reason: "IPv4-mapped IPv6 address"
+            }))
         ));
         assert!(matches!(
             hint("127.0.0.1:1", TransportKind::Udp6, 1).encode(),
-            Err(Error::Invalid("HINT_TRANSPORT_FAMILY_MISMATCH"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "hint transport",
+                reason: "address family mismatch"
+            }))
         ));
         assert!(matches!(
             hint("[fd00::1]:1", TransportKind::Udp4, 1).encode(),
-            Err(Error::Invalid("HINT_TRANSPORT_FAMILY_MISMATCH"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "hint transport",
+                reason: "address family mismatch"
+            }))
         ));
     }
 
@@ -1143,7 +1211,9 @@ mod tests {
         zero.sequence = 0;
         assert!(matches!(
             directory.update(zero, &members, 1000, 0),
-            Err(Error::Invalid("ZERO_SEQUENCE"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "sequence"
+            }))
         ));
         let mut expired = update(peer, 2, vec![]);
         expired.expires = 1000;
@@ -1201,7 +1271,10 @@ mod tests {
                         1000,
                         0
                     ),
-                    Err(Error::Invalid("HINT_BAD_ADDRESS"))
+                    Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "hint address",
+                        reason: "unspecified, multicast or broadcast address"
+                    }))
                 ),
                 "{address}"
             );
@@ -1213,7 +1286,9 @@ mod tests {
                 1000,
                 0
             ),
-            Err(Error::Invalid("HINT_ZERO_PORT"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "hint port"
+            }))
         ));
         // Duplicates are collapsed, keeping the first occurrence.
         assert!(

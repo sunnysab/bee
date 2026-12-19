@@ -40,7 +40,11 @@ impl PeerContextId {
             || [local.0, remote.0].contains(&[0; 6])
             || [local.1, remote.1].contains(&[0; 32])
         {
-            return Err(Error::Invalid("BAD_PEERING_IDENTITIES"));
+            return Err(crate::DecodeError::InvalidValue {
+                field: "peering identities",
+                reason: "network and node identities must be nonzero and distinct",
+            }
+            .into());
         }
         let (low, high) = if local < remote {
             (local, remote)
@@ -140,9 +144,9 @@ impl PeeringTrust {
         authority: [u8; 32],
     ) -> Result<Self> {
         let key = ed25519_dalek::VerifyingKey::from_bytes(&authority)
-            .map_err(|_| Error::Invalid("BAD_PEERING_AUTHORITY"))?;
+            .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
         if key.is_weak() {
-            return Err(Error::Invalid("BAD_PEERING_AUTHORITY"));
+            return Err(Error::Rpc(RpcFailure::BadPublicKey));
         }
         Ok(Self {
             context: PeerContextId::derive(local, remote)?,
@@ -182,12 +186,15 @@ impl PeeringTrust {
         wall: u64,
     ) -> Result<VerifiedPeeringControl> {
         let parsed = SignedFrame::decode(bytes, UDP_MAX)?;
-        if *parsed.network != self.context.bytes()
-            || *parsed.recipient != self.local.1
-            || parsed.header.hop_limit != 1
-            || parsed.header.message_id == [0; 16]
-        {
+        if *parsed.network != self.context.bytes() || *parsed.recipient != self.local.1 {
             return Err(Error::Invalid("BAD_PEERING_CONTROL"));
+        }
+        if parsed.header.hop_limit != 1 || parsed.header.message_id == [0; 16] {
+            return Err(crate::DecodeError::InvalidValue {
+                field: "peering control header",
+                reason: "hop limit must be one and message ID must be nonzero",
+            }
+            .into());
         }
         crate::control::check_freshness(&parsed, wall)?;
         let payload = Payload::decode_peering(parsed.header.message_type, parsed.payload)?;
@@ -197,11 +204,11 @@ impl PeeringTrust {
             } => Ticket::decode(raw)?,
             _ => pending_ticket
                 .cloned()
-                .ok_or(Error::Invalid("PEERING_TICKET_REQUIRED"))?,
+                .ok_or(Error::Rpc(RpcFailure::PeeringTicketDenied))?,
         };
         self.eligible(&ticket, wall)?;
         if parsed.origin_public != &ticket.claims.subject {
-            return Err(Error::Invalid("PEERING_SUBJECT_MISMATCH"));
+            return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
         }
         identity::verify_signature(
             parsed.origin_public,
@@ -230,7 +237,7 @@ impl PeeringTrust {
     fn check_ticket(&self, ticket: &Ticket, wall: u64) -> Result<()> {
         ticket.verify(self.remote.0, &[self.authority], wall)?;
         if identity::node_id(&ticket.claims.subject) != self.remote.1 {
-            return Err(Error::Invalid("PEERING_SUBJECT_MISMATCH"));
+            return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
         }
         if let Some(known) = self.known_ticket() {
             if ticket.claims.revision < known.claims.revision {

@@ -8,7 +8,7 @@ use super::{
     RouteResolution, RouteStatus, SubnetRoute, resolve_routes,
 };
 use crate::{
-    Error, NetworkId, NodeId, Result,
+    DecodeError, Error, ManagementStateError, NetworkId, NodeId, Result, RpcFailure, SequenceError,
     identity::{Identity, Trust},
 };
 use sha2::{Digest, Sha256};
@@ -72,7 +72,10 @@ impl Config {
             })
             || self.grants.iter().any(|grant| grant.advertiser == [0; 32])
         {
-            return Err(Error::Invalid("ROUTE_BAD_LOCAL_CONFIG"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "route configuration",
+                reason: "invalid counts, interval, TTL, or advertiser",
+            }));
         }
         // A blocked destination and a non-default local claim for it contradict each other: the
         // local resolution would withhold what this node itself advertises. An exit default is
@@ -91,19 +94,19 @@ impl Config {
             .any(|published| blocked(&published.prefix))
             || self.grants.iter().any(|grant| blocked(&grant.prefix))
         {
-            return Err(Error::Invalid("ROUTE_BLOCKED_CONFLICT"));
+            return Err(Error::Path(crate::PathError::PolicyConflict));
         }
         // Two declarations for one key would make publication ambiguous.
         let mut keys = BTreeSet::new();
         for published in &self.publish {
             if !keys.insert((published.prefix, &published.group)) {
-                return Err(Error::Invalid("ROUTE_DUPLICATE_PUBLICATION"));
+                return Err(Error::Rpc(RpcFailure::Conflict));
             }
         }
         let mut grants = BTreeSet::new();
         for grant in &self.grants {
             if !grants.insert((grant.advertiser, grant.group.clone(), grant.prefix)) {
-                return Err(Error::Invalid("ROUTE_DUPLICATE_GRANT"));
+                return Err(Error::Rpc(RpcFailure::Conflict));
             }
         }
         Ok(())
@@ -214,7 +217,10 @@ impl Routes {
     pub fn new(config: Config, network: NetworkId, boot: [u8; 16], now: u64) -> Result<Self> {
         config.validate()?;
         if network == [0; 6] || boot == [0; 16] {
-            return Err(Error::Invalid("ROUTE_BAD_LOCAL_CONTEXT"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "route local context",
+                reason: "network or boot identifier is zero",
+            }));
         }
         let resolution = resolve_routes(&[], &[], &config.accept, now);
         Ok(Self {
@@ -263,16 +269,20 @@ impl Routes {
             advertisement.advertiser,
         );
         if record.network != self.network {
-            return Err(self.refuse(Error::Invalid("ROUTE_BAD_NETWORK"), Refusal::Signature));
+            return Err(self.refuse(
+                Error::ManagementState(ManagementStateError::NetworkMismatch),
+                Refusal::Signature,
+            ));
         }
         if record.expires <= wall {
             return Err(self.refuse(
-                Error::Invalid("ROUTE_ADVERTISEMENT_EXPIRED"),
+                Error::ManagementState(ManagementStateError::Expired),
                 Refusal::Expired,
             ));
         }
         if let Err(error) = record.verify_origin(self.network, wall) {
-            let refusal = if matches!(error, Error::Invalid("ROUTE_ADVERTISEMENT_EXPIRED")) {
+            let refusal = if matches!(error, Error::ManagementState(ManagementStateError::Expired))
+            {
                 Refusal::Expired
             } else {
                 Refusal::Signature
@@ -282,21 +292,18 @@ impl Routes {
         // The signature is valid, but a non-member still may not speak, and the identity that
         // signed must be the identity whose prefix is claimed.
         if trust.member(&advertisement.advertiser).is_err() {
-            return Err(self.refuse(
-                Error::Invalid("ROUTE_UNAUTHORIZED_ADVERTISER"),
-                Refusal::Unauthorized,
-            ));
+            return Err(self.refuse(Error::Rpc(RpcFailure::NotAuthorized), Refusal::Unauthorized));
         }
         if !self.config.authorized(&advertisement) {
-            return Err(self.refuse(
-                Error::Invalid("ROUTE_UNAUTHORIZED_PREFIX"),
-                Refusal::Unauthorized,
-            ));
+            return Err(self.refuse(Error::Rpc(RpcFailure::NotAuthorized), Refusal::Unauthorized));
         }
         let prior = self.floors.get(&key).copied();
         if let Some(floor) = prior {
             if advertisement.sequence < floor.sequence {
-                return Err(self.refuse(Error::Invalid("ROUTE_STALE_SEQUENCE"), Refusal::Stale));
+                return Err(self.refuse(
+                    Error::Sequence(SequenceError::StaleSequence),
+                    Refusal::Stale,
+                ));
             }
             if advertisement.sequence == floor.sequence {
                 // A same-sequence record is either a byte-identical replay of what this process
@@ -310,7 +317,7 @@ impl Routes {
                     return Ok(());
                 }
                 return Err(self.refuse(
-                    Error::Invalid("ROUTE_SEQUENCE_CONFLICT"),
+                    Error::Sequence(SequenceError::SequenceConflict),
                     Refusal::Versioned,
                 ));
             }
@@ -318,7 +325,10 @@ impl Routes {
         if record.withdraw {
             if prior.is_none_or(|floor| advertisement.sequence <= floor.sequence) {
                 // A withdrawal must be a strictly newer version than what it withdraws.
-                return Err(self.refuse(Error::Invalid("ROUTE_STALE_SEQUENCE"), Refusal::Stale));
+                return Err(self.refuse(
+                    Error::Sequence(SequenceError::StaleSequence),
+                    Refusal::Stale,
+                ));
             }
             self.accepted.remove(&key);
             self.withdrawn.insert(key.clone());
@@ -334,10 +344,10 @@ impl Routes {
             return Ok(());
         }
         if self.accepted.len() >= MAX_ACCEPTED && !self.accepted.contains_key(&key) {
-            return Err(self.refuse(Error::Invalid("ROUTE_CAPACITY"), Refusal::Capacity));
+            return Err(self.refuse(Error::Rpc(RpcFailure::ResourceExhausted), Refusal::Capacity));
         }
         if self.floors.len() >= MAX_FLOORS && !self.floors.contains_key(&key) {
-            return Err(self.refuse(Error::Invalid("ROUTE_CAPACITY"), Refusal::Capacity));
+            return Err(self.refuse(Error::Rpc(RpcFailure::ResourceExhausted), Refusal::Capacity));
         }
         self.withdrawn.remove(&key);
         self.floors.insert(

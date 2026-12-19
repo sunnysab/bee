@@ -52,7 +52,10 @@ impl ControlSender {
     /// An exclusive durable reservation supplied by the host; gaps are safe, reuse is not.
     pub fn with_sequence_range(range: std::ops::Range<u64>) -> Result<Self> {
         if range.start == 0 || range.start >= range.end {
-            return Err(Error::Invalid("BAD_SEQUENCE_RESERVATION"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "sequence reservation",
+                reason: "range must be nonempty and start above zero",
+            }));
         }
         Ok(Self {
             next: range.start,
@@ -70,14 +73,14 @@ impl ControlSender {
         now: u64,
     ) -> Result<Vec<u8>> {
         if self.next >= self.end {
-            return Err(Error::Invalid("SEQUENCE_EXHAUSTED"));
+            return Err(Error::Store(crate::StoreError::SequenceExhausted));
         }
         let id = random::<16>()?;
         let sequence = self.next;
         self.next = self
             .next
             .checked_add(1)
-            .ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?;
+            .ok_or(Error::Store(crate::StoreError::SequenceExhausted))?;
         crate::service::guest_control::encode(
             identity,
             network,
@@ -118,18 +121,22 @@ impl ControlSender {
         payload: &Payload,
         now: u64,
     ) -> Result<Vec<u8>> {
-        if identity.id() != trust.local().1
-            || !matches!(
-                payload,
-                Payload::Signal {
-                    mode: SessionMode::Peering,
-                    ..
-                } | Payload::PeeringReady { .. }
-                    | Payload::Probe { .. }
-                    | Payload::ProbeAck { .. }
-            )
-        {
+        if identity.id() != trust.local().1 {
             return Err(Error::Invalid("BAD_PEERING_CONTROL"));
+        }
+        if !matches!(
+            payload,
+            Payload::Signal {
+                mode: SessionMode::Peering,
+                ..
+            } | Payload::PeeringReady { .. }
+                | Payload::Probe { .. }
+                | Payload::ProbeAck { .. }
+        ) {
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "peering control",
+                reason: "payload is not permitted in peering scope",
+            }));
         }
         let mut frame = self.encode_scoped(
             identity,
@@ -256,7 +263,9 @@ impl ControlSender {
         limit: usize,
     ) -> Result<Vec<u8>> {
         if !matches!(payload, Payload::SessionReady { .. }) {
-            return Err(Error::Invalid("BENCH_READY_REQUIRED"));
+            return Err(Error::ControlState(
+                crate::ControlStateError::BenchReadyMismatch,
+            ));
         }
         let p = payload.encode_session_ready_with_bench()?;
         let slot = self.next_id()?;
@@ -325,14 +334,14 @@ impl ControlSender {
     /// One sequence reservation and one random message id for either encoding.
     fn next_id(&mut self) -> Result<(PathId, u64)> {
         if self.next >= self.end {
-            return Err(Error::Invalid("SEQUENCE_EXHAUSTED"));
+            return Err(Error::Store(crate::StoreError::SequenceExhausted));
         }
         let id = random::<16>()?;
         let sequence = self.next;
         self.next = self
             .next
             .checked_add(1)
-            .ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?;
+            .ok_or(Error::Store(crate::StoreError::SequenceExhausted))?;
         Ok((id, sequence))
     }
 }
@@ -371,7 +380,10 @@ fn encode_body(
     let (id, sequence) = slot;
     let announce = matches!(code, 13 | 14 | 16);
     if announce != (recipient == [0; 32]) {
-        return Err(Error::Invalid("BAD_CONTROL_RECIPIENT"));
+        return Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "control recipient",
+            reason: "recipient does not match message scope",
+        }));
     }
     let multicast = code == bee_wire::control::multicast::MESSAGE_TYPE;
     let limit = if multicast {
@@ -405,7 +417,7 @@ fn encode_body(
 }
 fn signature_input(frame: &[u8]) -> Result<Vec<u8>> {
     if frame.len() < HEADER {
-        return Err(Error::Invalid("BAD_LENGTH"));
+        return Err(crate::DecodeError::length("control frame header", HEADER, frame.len()).into());
     }
     let mut input = b"mesh-control-v1\0".to_vec();
     input.extend(&frame[4..6]);
@@ -471,7 +483,10 @@ impl Envelope {
                 ..
             }
         ) {
-            return Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "control payload",
+                reason: "peering payload is not permitted in member scope",
+            }));
         }
         Ok(Self::from_signed(&parsed, origin, payload))
     }
@@ -550,7 +565,9 @@ impl ControlReplay {
     }
     pub fn check(&mut self, e: &Envelope, frame: &[u8], now: u64) -> Result<bool> {
         if frame.len() < HEADER {
-            return Err(Error::Invalid("BAD_LENGTH"));
+            return Err(
+                crate::DecodeError::length("control frame header", HEADER, frame.len()).into(),
+            );
         }
         self.wall_floor = self.wall_floor.max(now);
         while let Some(&(expires, key)) = self.expiry.first() {
@@ -1041,7 +1058,7 @@ mod sequence_range_tests {
         assert_eq!(sender.remaining(), 0);
         assert!(matches!(
             sender.encode(&identity, trust.network, [2; 32], &payload, 100),
-            Err(Error::Invalid("SEQUENCE_EXHAUSTED"))
+            Err(Error::Store(crate::StoreError::SequenceExhausted))
         ));
         assert!(ControlSender::with_sequence_range(0..1).is_err());
         assert!(ControlSender::with_sequence_range(1..1).is_err());

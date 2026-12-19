@@ -73,10 +73,16 @@ impl PathPolicy {
         for (index, rule) in self.rules.iter().enumerate() {
             for peer in &rule.peers {
                 if peers.insert(*peer, index).is_some() {
-                    return Err(Error::Invalid("DUPLICATE_POLICY_PEER"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "path policy peers",
+                        reason: "duplicate peer",
+                    }));
                 }
                 if peers.len() > MAX_PATH_PEERS {
-                    return Err(Error::Invalid("TOO_MANY_PATH_PEERS"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "path policy peers",
+                        reason: "peer limit exceeded",
+                    }));
                 }
             }
         }
@@ -309,7 +315,10 @@ mod tests {
         first.peers = vec![[1; 32], [1; 32]];
         assert!(matches!(
             PathPolicy { rules: vec![first] }.compile(),
-            Err(Error::Invalid("DUPLICATE_POLICY_PEER"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "path policy peers",
+                reason: "duplicate peer"
+            }))
         ));
         let mut first = rule(RoutePolicy::PreferDirect, PathFamily::Any);
         first.peers = vec![[1; 32]];
@@ -320,7 +329,10 @@ mod tests {
                 rules: vec![first, second]
             }
             .compile(),
-            Err(Error::Invalid("DUPLICATE_POLICY_PEER"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "path policy peers",
+                reason: "duplicate peer"
+            }))
         ));
     }
 
@@ -345,7 +357,10 @@ mod tests {
         rules[0].peers.push([MAX_PATH_PEERS as u8; 32]);
         assert!(matches!(
             PathPolicy { rules }.compile(),
-            Err(Error::Invalid("TOO_MANY_PATH_PEERS"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "path policy peers",
+                reason: "peer limit exceeded"
+            }))
         ));
     }
 

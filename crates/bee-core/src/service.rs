@@ -59,7 +59,10 @@ impl Kind {
             5 => Ok(Self::Revocation),
             6 => Ok(Self::ExposureLease),
             7 => Ok(Self::GuestConsent),
-            _ => Err(Error::Invalid("BAD_RECORD_KIND")),
+            _ => Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service record kind",
+                reason: "unknown kind",
+            })),
         }
     }
 
@@ -96,32 +99,55 @@ pub struct RecordClaims {
 impl RecordClaims {
     fn validate(&self) -> Result<()> {
         if self.network == [0; 6] {
-            return Err(Error::Invalid("ZERO_NETWORK"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "network",
+            }));
         }
         if self.sequence == 0 {
-            return Err(Error::Invalid("ZERO_SEQUENCE"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "sequence",
+            }));
         }
         if self.issued == 0 {
-            return Err(Error::Invalid("ZERO_ISSUED"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "issued",
+            }));
         }
         if self.not_before == 0 {
-            return Err(Error::Invalid("ZERO_NOT_BEFORE"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "not before",
+            }));
         }
         // Revision is a role: FullMember objects need a revision, GuestConsent is the
         // only kind that must not carry one.
         match (self.kind, self.issuer_revision) {
             (Kind::GuestConsent, 0) => {}
-            (Kind::GuestConsent, _) => return Err(Error::Invalid("CONSENT_WITH_REVISION")),
-            (_, 0) => return Err(Error::Invalid("ZERO_REVISION")),
+            (Kind::GuestConsent, _) => {
+                return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "issuer revision",
+                    reason: "guest consent must have zero revision",
+                }));
+            }
+            (_, 0) => {
+                return Err(Error::Decode(crate::DecodeError::ZeroField {
+                    field: "issuer revision",
+                }));
+            }
             (_, _) => {}
         }
         if self.expires <= self.issued.max(self.not_before) {
-            return Err(Error::Invalid("BAD_VALIDITY"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service validity",
+                reason: "expiration must follow issue and not-before times",
+            }));
         }
         let cap = self.kind.max_ttl();
         let ttl = self.expires - self.issued;
         if cap.is_some_and(|max| self.expires == PERMANENT || ttl > max) {
-            return Err(Error::Invalid("BAD_TTL"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service lifetime",
+                reason: "lifetime exceeds kind limit",
+            }));
         }
         Ok(())
     }
@@ -167,10 +193,15 @@ impl Record {
     /// and not an authorization verdict.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < MIN_RECORD || bytes.len() > MAX_RECORD {
-            return Err(Error::Invalid("BAD_RECORD_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service record length",
+                reason: "outside bounds or inconsistent with body",
+            }));
         }
         if bytes[..4] != SERVICE_OBJECT_MAGIC {
-            return Err(Error::Invalid("BAD_RECORD_MAGIC"));
+            return Err(Error::Decode(crate::DecodeError::InvalidMagic {
+                field: "service record",
+            }));
         }
         let body_len = usize::from(u16::from_be_bytes(
             bytes[PREFIX_LEN - 2..PREFIX_LEN]
@@ -180,7 +211,10 @@ impl Record {
         // Rejects truncation, trailing bytes and an oversized declared body alike.
         let total = PREFIX_LEN + body_len + SIG_LEN;
         if !(1..=MAX_BODY).contains(&body_len) || total != bytes.len() {
-            return Err(Error::Invalid("BAD_RECORD_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service record length",
+                reason: "outside bounds or inconsistent with body",
+            }));
         }
         let record = Self {
             claims: RecordClaims {
@@ -218,10 +252,13 @@ impl Record {
     ) -> Result<()> {
         self.validate()?;
         if self.claims.network != network {
-            return Err(Error::Invalid("BAD_NETWORK"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service network",
+                reason: "network does not match expected network",
+            }));
         }
-        let key =
-            VerifyingKey::from_bytes(&self.origin).map_err(|_| Error::Invalid("BAD_ORIGIN_KEY"))?;
+        let key = VerifyingKey::from_bytes(&self.origin)
+            .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
         let signature = Signature::from_slice(&self.signature)
             .map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
         before_verify()?;
@@ -247,24 +284,38 @@ impl Record {
     pub fn check_time(&self, wall: u64) -> Result<()> {
         self.validate()?;
         if self.claims.issued > wall.saturating_add(MAX_SKEW_SECS) {
-            return Err(Error::Invalid("ISSUED_IN_FUTURE"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service issued time",
+                reason: "issued too far in the future",
+            }));
         }
         if self.claims.not_before > wall {
-            return Err(Error::Invalid("NOT_YET_VALID"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service not-before time",
+                reason: "record is not yet valid",
+            }));
         }
         if wall >= self.claims.expires {
-            return Err(Error::Invalid("EXPIRED"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service expiration",
+                reason: "record has expired",
+            }));
         }
         Ok(())
     }
 
     fn validate(&self) -> Result<()> {
         if self.origin == [0; 32] {
-            return Err(Error::Invalid("ZERO_ORIGIN"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "origin",
+            }));
         }
         // Bounds the length field and the total record size by construction.
         if !(1..=MAX_BODY).contains(&self.body.len()) {
-            return Err(Error::Invalid("BAD_BODY_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service body length",
+                reason: "outside permitted bounds",
+            }));
         }
         self.claims.validate()
     }
@@ -353,7 +404,10 @@ mod tests {
             record.verify_signature(NET).unwrap();
             assert!(matches!(
                 record.verify_signature([0x5b; 6]),
-                Err(Error::Invalid("BAD_NETWORK"))
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "service network",
+                    reason: "network does not match expected network"
+                }))
             ));
 
             let mut edited = bytes.clone();
@@ -420,7 +474,10 @@ mod tests {
         empty[PREFIX_LEN - 2..PREFIX_LEN].copy_from_slice(&0u16.to_be_bytes());
         assert!(matches!(
             Record::decode(&empty),
-            Err(Error::Invalid("BAD_RECORD_LENGTH"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service record length",
+                reason: "outside bounds or inconsistent with body"
+            }))
         ));
         let large = Record::signed(&issuer(), claims(Kind::ServiceInstance), vec![1; MAX_BODY])
             .unwrap()
@@ -434,11 +491,17 @@ mod tests {
                 claims(Kind::ServiceInstance),
                 vec![1; MAX_BODY + 1]
             ),
-            Err(Error::Invalid("BAD_BODY_LENGTH"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service body length",
+                reason: "outside permitted bounds"
+            }))
         ));
         assert!(matches!(
             Record::signed(&issuer(), claims(Kind::ServiceInstance), Vec::new()),
-            Err(Error::Invalid("BAD_BODY_LENGTH"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service body length",
+                reason: "outside permitted bounds"
+            }))
         ));
 
         // A declared 626-byte body never fits, so it is a length error, not truncation.
@@ -446,7 +509,10 @@ mod tests {
         over[PREFIX_LEN - 2..PREFIX_LEN].copy_from_slice(&626u16.to_be_bytes());
         assert!(matches!(
             Record::decode(&over),
-            Err(Error::Invalid("BAD_RECORD_LENGTH"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service record length",
+                reason: "outside bounds or inconsistent with body"
+            }))
         ));
     }
 
@@ -460,7 +526,10 @@ mod tests {
             assert!(
                 matches!(
                     Record::decode(&good[..len]),
-                    Err(Error::Invalid("BAD_RECORD_LENGTH"))
+                    Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "service record length",
+                        reason: "outside bounds or inconsistent with body"
+                    }))
                 ),
                 "prefix {len} accepted"
             );
@@ -469,7 +538,10 @@ mod tests {
         trailing.push(0);
         assert!(matches!(
             Record::decode(&trailing),
-            Err(Error::Invalid("BAD_RECORD_LENGTH"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service record length",
+                reason: "outside bounds or inconsistent with body"
+            }))
         ));
         // The largest record is bounded by the same length rule.
         let max = Record::signed(&issuer(), claims(Kind::ServiceInstance), vec![7; MAX_BODY])
@@ -478,13 +550,19 @@ mod tests {
             .unwrap();
         assert!(matches!(
             Record::decode(&max[..max.len() - 1]),
-            Err(Error::Invalid("BAD_RECORD_LENGTH"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service record length",
+                reason: "outside bounds or inconsistent with body"
+            }))
         ));
         let mut over_max = max.clone();
         over_max.push(0);
         assert!(matches!(
             Record::decode(&over_max),
-            Err(Error::Invalid("BAD_RECORD_LENGTH"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service record length",
+                reason: "outside bounds or inconsistent with body"
+            }))
         ));
 
         // The signed prefix is covered byte for byte: a structure-preserving edit of
@@ -503,28 +581,33 @@ mod tests {
             bytes[4] = kind;
             assert!(matches!(
                 Record::decode(&bytes),
-                Err(Error::Invalid("BAD_RECORD_KIND"))
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "service record kind",
+                    reason: "unknown kind"
+                }))
             ));
         }
         let mut magic = good.clone();
         magic[3] = b'2';
         assert!(matches!(
             Record::decode(&magic),
-            Err(Error::Invalid("BAD_RECORD_MAGIC"))
+            Err(Error::Decode(crate::DecodeError::InvalidMagic {
+                field: "service record"
+            }))
         ));
 
-        for (range, code) in [
-            (5..11, "ZERO_NETWORK"),
-            (11..43, "ZERO_ORIGIN"),
-            (51..59, "ZERO_SEQUENCE"),
-            (59..67, "ZERO_ISSUED"),
-            (67..75, "ZERO_NOT_BEFORE"),
+        for (range, expected_field) in [
+            (5..11, "network"),
+            (11..43, "origin"),
+            (51..59, "sequence"),
+            (59..67, "issued"),
+            (67..75, "not before"),
         ] {
             let mut bytes = good.clone();
             bytes[range].fill(0);
             assert!(
-                matches!(Record::decode(&bytes), Err(Error::Invalid(msg)) if msg == code),
-                "{code}"
+                matches!(Record::decode(&bytes), Err(Error::Decode(crate::DecodeError::ZeroField { field })) if field == expected_field),
+                "{expected_field}"
             );
         }
 
@@ -533,7 +616,9 @@ mod tests {
         member[43..51].fill(0);
         assert!(matches!(
             Record::decode(&member),
-            Err(Error::Invalid("ZERO_REVISION"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "issuer revision"
+            }))
         ));
         let mut consent = Record::signed(&issuer(), claims(Kind::GuestConsent), vec![1; 4])
             .unwrap()
@@ -542,7 +627,10 @@ mod tests {
         consent[43..51].copy_from_slice(&1u64.to_be_bytes());
         assert!(matches!(
             Record::decode(&consent),
-            Err(Error::Invalid("CONSENT_WITH_REVISION"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "issuer revision",
+                reason: "guest consent must have zero revision"
+            }))
         ));
     }
 
@@ -556,14 +644,20 @@ mod tests {
         same.expires = ISSUED;
         assert!(matches!(
             Record::signed(&issuer, same, vec![1]),
-            Err(Error::Invalid("BAD_VALIDITY"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service validity",
+                reason: "expiration must follow issue and not-before times"
+            }))
         ));
         let mut early = claims(Kind::ServiceDefinition);
         early.not_before = ISSUED + 10;
         early.expires = ISSUED + 10;
         assert!(matches!(
             Record::signed(&issuer, early, vec![1]),
-            Err(Error::Invalid("BAD_VALIDITY"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service validity",
+                reason: "expiration must follow issue and not-before times"
+            }))
         ));
         let mut later = claims(Kind::ServiceDefinition);
         later.not_before = ISSUED + 20;
@@ -572,25 +666,33 @@ mod tests {
         zero_issued.issued = 0;
         assert!(matches!(
             Record::signed(&issuer, zero_issued, vec![1]),
-            Err(Error::Invalid("ZERO_ISSUED"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "issued"
+            }))
         ));
         let mut zero_not_before = claims(Kind::ServiceDefinition);
         zero_not_before.not_before = 0;
         assert!(matches!(
             Record::signed(&issuer, zero_not_before, vec![1]),
-            Err(Error::Invalid("ZERO_NOT_BEFORE"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "not before"
+            }))
         ));
         let mut zero_sequence = claims(Kind::ServiceDefinition);
         zero_sequence.sequence = 0;
         assert!(matches!(
             Record::signed(&issuer, zero_sequence, vec![1]),
-            Err(Error::Invalid("ZERO_SEQUENCE"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "sequence"
+            }))
         ));
         let mut zero_network = claims(Kind::ServiceDefinition);
         zero_network.network = [0; 6];
         assert!(matches!(
             Record::signed(&issuer, zero_network, vec![1]),
-            Err(Error::Invalid("ZERO_NETWORK"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "network"
+            }))
         ));
 
         // Per-kind TTL caps, on the exact boundary and one second past it.
@@ -611,7 +713,10 @@ mod tests {
             assert!(
                 matches!(
                     Record::signed(&issuer, claims, vec![1]),
-                    Err(Error::Invalid("BAD_TTL"))
+                    Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "service lifetime",
+                        reason: "lifetime exceeds kind limit"
+                    }))
                 ),
                 "{kind:?}"
             );
@@ -625,7 +730,10 @@ mod tests {
             record.check_time(ISSUED).unwrap();
             assert!(matches!(
                 record.check_time(PERMANENT),
-                Err(Error::Invalid("EXPIRED"))
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "service expiration",
+                    reason: "record has expired"
+                }))
             ));
         }
         for kind in [
@@ -640,7 +748,10 @@ mod tests {
             assert!(
                 matches!(
                     Record::signed(&issuer, claims, vec![1]),
-                    Err(Error::Invalid("BAD_TTL"))
+                    Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "service lifetime",
+                        reason: "lifetime exceeds kind limit"
+                    }))
                 ),
                 "{kind:?}"
             );
@@ -653,7 +764,10 @@ mod tests {
         record.check_time(ISSUED - 5).unwrap();
         assert!(matches!(
             record.check_time(ISSUED - 6),
-            Err(Error::Invalid("ISSUED_IN_FUTURE"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service issued time",
+                reason: "issued too far in the future"
+            }))
         ));
 
         // NotBefore and Expires boundaries: NotBefore <= wall < Expires.
@@ -664,13 +778,19 @@ mod tests {
         let record = Record::signed(&issuer, window, vec![1]).unwrap();
         assert!(matches!(
             record.check_time(ISSUED - 11),
-            Err(Error::Invalid("NOT_YET_VALID"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service not-before time",
+                reason: "record is not yet valid"
+            }))
         ));
         record.check_time(ISSUED - 10).unwrap();
         record.check_time(ISSUED + 9).unwrap();
         assert!(matches!(
             record.check_time(ISSUED + 10),
-            Err(Error::Invalid("EXPIRED"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "service expiration",
+                reason: "record has expired"
+            }))
         ));
     }
 

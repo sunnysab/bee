@@ -222,7 +222,7 @@ impl Labels {
             .get(label as usize)
             .and_then(Option::as_ref)
             .map(|slot| &slot.binding)
-            .ok_or(Error::Invalid("INVALID_LABEL"))
+            .ok_or(Error::Label(crate::LabelError::StaleOrExpired))
     }
     pub fn activate(&mut self, label: u16, path: PathId, generation: u32, now: u64) -> Result<()> {
         self.activate_ms(label, path, generation, millis(now))
@@ -239,7 +239,7 @@ impl Labels {
             .slots
             .get_mut(label as usize)
             .and_then(Option::as_mut)
-            .ok_or(Error::Invalid("INVALID_LABEL"))?;
+            .ok_or(Error::Label(crate::LabelError::StaleOrExpired))?;
         if matches!(b.binding.mode, IngressMode::HopAuth { .. }) && b.auth.is_none() {
             return Err(Error::Label(crate::LabelError::HopAuthNotInstalled));
         }
@@ -263,7 +263,7 @@ impl Labels {
             .get_mut(label as usize)
             .and_then(Option::as_mut)
             .map(|slot| &mut slot.binding)
-            .ok_or(Error::Invalid("INVALID_LABEL"))?;
+            .ok_or(Error::Label(crate::LabelError::StaleOrExpired))?;
         if b.state != State::Active || b.lease_until_ms <= now || until <= now {
             return Err(Error::Path(crate::PathError::Expired));
         }
@@ -280,7 +280,7 @@ impl Labels {
             .get_mut(label as usize)
             .and_then(Option::as_mut)
             .map(|slot| &mut slot.binding)
-            .ok_or(Error::Invalid("INVALID_LABEL"))?;
+            .ok_or(Error::Label(crate::LabelError::StaleOrExpired))?;
         if matches!(b.state, State::Pending | State::Active) {
             b.state = State::Draining;
             b.transition_at_ms = now.saturating_add(DRAIN_MS);
@@ -343,7 +343,7 @@ impl Labels {
             .slots
             .get_mut(label as usize)
             .and_then(Option::as_mut)
-            .ok_or(Error::Invalid("INVALID_LABEL"))?;
+            .ok_or(Error::Label(crate::LabelError::StaleOrExpired))?;
         let b = &slot.binding;
         if b.mode != (IngressMode::HopAuth { epoch: key.epoch() }) || b.scope != key.scope() {
             return Err(Error::Label(crate::LabelError::HopKeyMismatch));
@@ -388,7 +388,7 @@ impl Labels {
             .slots
             .get(label as usize)
             .and_then(Option::as_ref)
-            .ok_or(Error::Invalid("INVALID_LABEL"))?;
+            .ok_or(Error::Label(crate::LabelError::StaleOrExpired))?;
         let b = &slot.binding;
         let IngressMode::HopAuth { epoch } = b.mode else {
             return Err(Error::Label(crate::LabelError::TrustedIngressForbidden));
@@ -463,7 +463,7 @@ impl Labels {
             .slots
             .get_mut(label as usize)
             .and_then(Option::as_mut)
-            .ok_or(Error::Invalid("INVALID_LABEL"))?;
+            .ok_or(Error::Label(crate::LabelError::StaleOrExpired))?;
         let b = &slot.binding;
         if b.scope != scope || b.ingress != ingress {
             return Err(Error::Label(crate::LabelError::IngressForbidden));
@@ -519,7 +519,7 @@ impl Labels {
             .slots
             .get_mut(label as usize)
             .and_then(Option::as_mut)
-            .ok_or(Error::Invalid("INVALID_LABEL"))?;
+            .ok_or(Error::Label(crate::LabelError::StaleOrExpired))?;
         let b = &slot.binding;
         b.check(ingress, ttl, now, policy)?;
         if matches!(b.mode, IngressMode::HopAuth { .. }) {

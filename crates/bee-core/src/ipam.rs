@@ -30,7 +30,7 @@ use crate::management::{
 };
 use crate::prefix::Prefix;
 use crate::service::channel::VerifiedGuestContext;
-use crate::{Error, NetworkId, NodeId, Result};
+use crate::{DecodeError, Error, NetworkId, NodeId, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -181,21 +181,40 @@ impl AddressClaim {
 
     /// Exact 246 bytes; trailing, truncated or unknown-schema input is rejected.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != CLAIM_LEN || bytes[..4] != CLAIM_MAGIC {
-            return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_LENGTH"));
+        if bytes.len() != CLAIM_LEN {
+            return Err(DecodeError::length("address claim", CLAIM_LEN, bytes.len()).into());
         }
-        if u16::from_be_bytes(fixed(&bytes[4..6])) != SCHEMA {
-            return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_SCHEMA"));
+        if bytes[..4] != CLAIM_MAGIC {
+            return Err(DecodeError::InvalidMagic {
+                field: "address claim",
+            }
+            .into());
+        }
+        let schema = u16::from_be_bytes(fixed(&bytes[4..6]));
+        if schema != SCHEMA {
+            return Err(DecodeError::OutOfRange {
+                field: "address claim schema",
+                actual: u64::from(schema),
+            }
+            .into());
         }
         let address = match bytes[76] {
             4 => {
                 if bytes[77..89].iter().any(|byte| *byte != 0) {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_IPV4"));
+                    return Err(Error::Decode(DecodeError::InvalidValue {
+                        field: "claim IPv4 address",
+                        reason: "nonzero padding",
+                    }));
                 }
                 IpAddr::V4(Ipv4Addr::new(bytes[89], bytes[90], bytes[91], bytes[92]))
             }
             6 => IpAddr::V6(Ipv6Addr::from(fixed::<16>(&bytes[77..93]))),
-            _ => return Err(Error::Invalid("MANAGEMENT_BAD_FAMILY")),
+            _ => {
+                return Err(Error::Decode(DecodeError::OutOfRange {
+                    field: "claim address family",
+                    actual: u64::from(bytes[76]),
+                }));
+            }
         };
         let claim = Self {
             network: fixed(&bytes[6..12]),
@@ -225,10 +244,9 @@ impl AddressClaim {
     pub fn verify(&self) -> Result<()> {
         let key = VerifyingKey::from_bytes(&self.author_public)
             .map_err(|_| Error::Rpc(RpcFailure::ManagementBadAuthorKey))?;
-        let signature = Signature::from_slice(&self.signature)
-            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_CLAIM_SIGNATURE"))?;
+        let signature = Signature::from_bytes(&self.signature);
         key.verify_strict(&self.input()?, &signature)
-            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_CLAIM_SIGNATURE"))
+            .map_err(|_| Error::Rpc(RpcFailure::ManagementBadSignature))
     }
 
     /// BLAKE3 over the id domain and the complete signed claim, signature included.
@@ -266,28 +284,41 @@ impl AddressClaim {
 
     fn check(&self) -> Result<()> {
         if self.network == [0; 6] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
+            return Err(Error::Decode(DecodeError::ZeroField { field: "network" }));
         }
         if self.node == [0; 32] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_NODE"));
+            return Err(Error::Decode(DecodeError::ZeroField {
+                field: "claim node",
+            }));
         }
         if self.author_public == [0; 32] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_AUTHOR"));
+            return Err(Error::Decode(DecodeError::ZeroField {
+                field: "claim author",
+            }));
         }
         if self.authority_proof == AuthorityProof::EMPTY {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_PROOF"));
+            return Err(Error::Decode(DecodeError::ZeroField {
+                field: "claim authority proof",
+            }));
         }
         if !matches!(
             self.kind,
             AddressClaimKind::Dynamic | AddressClaimKind::Guest
         ) {
-            return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "address claim kind",
+                reason: "unsupported claim kind",
+            }));
         }
         if self.generation == 0 {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_GENERATION"));
+            return Err(Error::Decode(DecodeError::ZeroField {
+                field: "claim generation",
+            }));
         }
         if self.valid_until == 0 {
-            return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_TERM"));
+            return Err(Error::Decode(DecodeError::ZeroField {
+                field: "claim expiry",
+            }));
         }
         validate_address(self.address)
     }
@@ -299,7 +330,10 @@ fn kind(byte: u8) -> Result<AddressClaimKind> {
         2 => Ok(AddressClaimKind::Dynamic),
         3 => Ok(AddressClaimKind::Guest),
         4 => Ok(AddressClaimKind::Vip),
-        _ => Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND")),
+        _ => Err(Error::Decode(DecodeError::InvalidValue {
+            field: "address claim kind",
+            reason: "unsupported claim kind",
+        })),
     }
 }
 
@@ -347,7 +381,10 @@ impl Cidr {
     pub fn new(address: IpAddr, prefix_len: u8) -> Result<Self> {
         Prefix::new(address, prefix_len)
             .map(Self)
-            .ok_or(Error::Invalid("MANAGEMENT_BAD_PREFIX"))
+            .ok_or(Error::Decode(DecodeError::InvalidValue {
+                field: "address pool prefix",
+                reason: "noncanonical or unsupported prefix",
+            }))
     }
 
     pub fn address(&self) -> IpAddr {
@@ -388,7 +425,10 @@ impl Cidr {
 
     /// Deterministic mapping inside the usable span; never walks the address space.
     fn candidate(&self, digest: &[u8; 32]) -> Result<IpAddr> {
-        let (start, count) = self.span().ok_or(Error::Invalid("MANAGEMENT_BAD_PREFIX"))?;
+        let (start, count) = self.span().ok_or(Error::Decode(DecodeError::InvalidValue {
+            field: "address pool prefix",
+            reason: "noncanonical or unsupported prefix",
+        }))?;
         let offset = start + u128::from_be_bytes(fixed::<16>(&digest[..16])) % count;
         match self.address() {
             IpAddr::V4(_) => Ok(IpAddr::V4(Ipv4Addr::from(offset as u32))),
@@ -449,18 +489,24 @@ pub fn validate_pool(address: IpAddr, prefix_len: u8) -> Result<Cidr> {
     match address {
         IpAddr::V4(_) => {
             if cidr.overlaps(&VIP4) {
-                return Err(Error::Invalid("MANAGEMENT_VIP_OVERLAP"));
+                return Err(Error::Rpc(RpcFailure::VipConflict));
             }
         }
         IpAddr::V6(v6) => {
             if prefix_len < 48 {
-                return Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"));
+                return Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "address pool prefix",
+                    reason: "noncanonical or unsupported prefix",
+                }));
             }
             if !ula(&v6) {
-                return Err(Error::Invalid("MANAGEMENT_NOT_ULA"));
+                return Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "IPv6 pool",
+                    reason: "address must be unique local",
+                }));
             }
             if cidr.overlaps(&VIP6) {
-                return Err(Error::Invalid("MANAGEMENT_VIP_OVERLAP"));
+                return Err(Error::Rpc(RpcFailure::VipConflict));
             }
         }
     }
@@ -478,7 +524,7 @@ pub fn validate_pools(pools: &[PoolView]) -> Result<()> {
         let (realm, cidr) = pair[0];
         let (next_realm, next) = pair[1];
         if realm == next_realm && cidr.overlaps(&next) {
-            return Err(Error::Invalid("MANAGEMENT_POOL_OVERLAP"));
+            return Err(Error::Rpc(RpcFailure::Conflict));
         }
     }
     Ok(())
@@ -506,12 +552,18 @@ fn validate_address(address: IpAddr) -> Result<()> {
                 || v4.is_loopback()
                 || v4.is_link_local()
             {
-                return Err(Error::Invalid("MANAGEMENT_BAD_ADDRESS"));
+                return Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "IPAM address",
+                    reason: "address is not usable for allocation",
+                }));
             }
         }
         IpAddr::V6(v6) => {
             if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() || !ula(&v6) {
-                return Err(Error::Invalid("MANAGEMENT_BAD_ADDRESS"));
+                return Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "IPAM address",
+                    reason: "address is not usable for allocation",
+                }));
             }
         }
     }
@@ -522,7 +574,10 @@ fn validate_address(address: IpAddr) -> Result<()> {
 /// Domain separation keeps a cap reference from ever passing for a Root-sealed grant.
 pub fn guest_proof(network: NetworkId, grant: [u8; 32], index: usize) -> Result<AuthorityProof> {
     if network == [0; 6] || grant == [0; 32] || index >= MAX_CAP_INDEX {
-        return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_PROOF"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "guest proof",
+            reason: "invalid network, grant, or capability index",
+        }));
     }
     let mut hash = blake3::Hasher::new();
     hash.update(GUEST_PROOF_DOMAIN);
@@ -575,7 +630,10 @@ impl Phase {
             6 => Ok(Self::Renumbering),
             7 => Ok(Self::Released),
             8 => Ok(Self::Expired),
-            _ => Err(Error::Invalid("MANAGEMENT_BAD_PHASE")),
+            _ => Err(Error::Decode(DecodeError::InvalidValue {
+                field: "address phase",
+                reason: "unknown phase",
+            })),
         }
     }
 }
@@ -722,7 +780,10 @@ impl GuestLease {
             || grant_expires == u64::MAX
             || expires > grant_expires
         {
-            return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "guest lease",
+                reason: "invalid or inconsistent lease",
+            }));
         }
         Ok(Self {
             network,
@@ -785,10 +846,12 @@ pub struct State {
 impl State {
     pub fn new(network: NetworkId, owner: NodeId, realm: RealmId) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
+            return Err(Error::Decode(DecodeError::ZeroField { field: "network" }));
         }
         if owner == [0; 32] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_OWNER"));
+            return Err(Error::Decode(DecodeError::ZeroField {
+                field: "IPAM owner",
+            }));
         }
         Ok(Self {
             network,
@@ -981,14 +1044,20 @@ impl State {
         let mut nodes = BTreeSet::new();
         for lease in leases {
             if lease.network != self.network || lease.expires == 0 {
-                return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"));
+                return Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "guest lease",
+                    reason: "invalid or inconsistent lease",
+                }));
             }
             if lease.expires <= self.wall {
                 continue;
             }
             nodes.insert(lease.node);
             if replaced.insert(lease.proof, lease).is_some() {
-                return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"));
+                return Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "guest lease",
+                    reason: "invalid or inconsistent lease",
+                }));
             }
         }
         if replaced.len() > MAX_LEASES || nodes.len() > MAX_ACTIVE_GUEST {
@@ -1289,14 +1358,17 @@ impl State {
             AddressClaimKind::Dynamic
         };
         if (kind == AddressClaimKind::Guest) != (pool.kind == PoolKind::Guest) {
-            return Err(Error::Invalid("MANAGEMENT_POOL_KIND"));
+            return Err(Error::Governance(GovernanceError::ScopeForbidden));
         }
         let cidr = validate_pool(pool.address, pool.prefix_len)?;
         if preference
             .preferred
             .is_some_and(|ip| !cidr.contains(ip) || !cidr.usable(ip))
         {
-            return Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "allocated address",
+                reason: "outside the usable pool",
+            }));
         }
         let author = management::principal_id(&identity.public());
         let author_node = identity.id();
@@ -2149,7 +2221,9 @@ impl State {
             ));
         }
         if claim.realm != self.realm {
-            return Err(Error::Invalid("MANAGEMENT_BAD_REALM"));
+            return Err(Error::ManagementState(
+                crate::ManagementStateError::RealmMismatch,
+            ));
         }
         let pool = governance.pool(&claim.pool).ok_or(Error::ManagementState(
             crate::ManagementStateError::UnknownPool,
@@ -2165,14 +2239,19 @@ impl State {
             _ => false,
         };
         if !kind_matches {
-            return Err(Error::Invalid("MANAGEMENT_POOL_KIND"));
+            return Err(Error::Governance(GovernanceError::ScopeForbidden));
         }
         if self.policy_epoch(governance, claim.pool) != Some(claim.policy_epoch) {
-            return Err(Error::Invalid("MANAGEMENT_STALE_POLICY_EPOCH"));
+            return Err(Error::ManagementState(
+                crate::ManagementStateError::EpochMismatch,
+            ));
         }
         let cidr = validate_pool(pool.address, pool.prefix_len)?;
         if !cidr.contains(claim.address) || !cidr.usable(claim.address) {
-            return Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "allocated address",
+                reason: "outside the usable pool",
+            }));
         }
         if claim.valid_until <= wall {
             return Err(Error::Ipam(crate::IpamError::ClaimExpired));
@@ -2230,7 +2309,7 @@ impl State {
         match claim.kind {
             AddressClaimKind::Dynamic => {
                 if node_id(&claim.author_public) != claim.node {
-                    return Err(Error::Invalid("MANAGEMENT_CLAIM_AUTHOR"));
+                    return Err(Error::Governance(GovernanceError::ProofSubjectMismatch));
                 }
                 if !governance
                     .member(&claim.node, wall)
@@ -2266,7 +2345,12 @@ impl State {
                     return Err(Error::Ipam(crate::IpamError::GuestLeaseExceeded));
                 }
             }
-            _ => return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND")),
+            _ => {
+                return Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "address claim kind",
+                    reason: "unsupported claim kind",
+                }));
+            }
         }
         Ok(())
     }
@@ -2421,12 +2505,13 @@ impl State {
 }
 
 fn take<'a>(bytes: &'a [u8], at: &mut usize, len: usize) -> Result<&'a [u8]> {
-    let end = at
-        .checked_add(len)
-        .ok_or(Error::Invalid("MANAGEMENT_BAD_STORE"))?;
-    let slice = bytes
-        .get(*at..end)
-        .ok_or(Error::Invalid("MANAGEMENT_BAD_STORE"))?;
+    let end = at.checked_add(len).ok_or(DecodeError::OutOfRange {
+        field: "IPAM store offset",
+        actual: *at as u64,
+    })?;
+    let slice = bytes.get(*at..end).ok_or(DecodeError::UnexpectedEof {
+        needed: end.saturating_sub(bytes.len()),
+    })?;
     *at = end;
     Ok(slice)
 }

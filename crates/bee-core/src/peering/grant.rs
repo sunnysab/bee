@@ -73,7 +73,11 @@ impl MemberGrant {
             || self.addresses.is_empty()
             || self.addresses.len() > 2
         {
-            return Err(Error::Invalid("PEERING_BAD_GRANT"));
+            return Err(crate::DecodeError::InvalidValue {
+                field: "member grant",
+                reason: "invalid identities, revisions, lifetime, or address count",
+            }
+            .into());
         }
         let subject = ed25519_dalek::VerifyingKey::from_bytes(&self.subject)
             .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
@@ -89,7 +93,10 @@ impl MemberGrant {
                 || matches!(entry.address, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some())
                 || !CidrPrefix::new(entry.address, if family == 4 { 32 } else { 128 })?.routable()
             {
-                return Err(Error::Invalid("PEERING_BAD_GRANT_ADDRESS"));
+                return Err(crate::DecodeError::InvalidValue {
+                    field: "member grant address",
+                    reason: "addresses must be ordered and routable with valid lease generation and expiry",
+                }.into());
             }
             last = family;
         }
@@ -175,20 +182,32 @@ impl MemberGrant {
 
     /// 只检查结构；接纳凭据还必须调用 `verify_for_network`。
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if !(MEMBER_GRANT_MIN_BYTES..=MEMBER_GRANT_MAX_BYTES).contains(&bytes.len())
-            || &bytes[..4] != MAGIC
-            || bytes[4] != 1
-        {
-            return Err(Error::Invalid("PEERING_BAD_GRANT_LENGTH"));
+        if !(MEMBER_GRANT_MIN_BYTES..=MEMBER_GRANT_MAX_BYTES).contains(&bytes.len()) {
+            return Err(crate::DecodeError::OutOfRange {
+                field: "member grant length",
+                actual: bytes.len() as u64,
+            }
+            .into());
+        }
+        if &bytes[..4] != MAGIC {
+            return Err(crate::DecodeError::InvalidMagic {
+                field: "member grant",
+            }
+            .into());
+        }
+        if bytes[4] != 1 {
+            return Err(crate::DecodeError::UnsupportedVersion(bytes[4]).into());
         }
         let mut i = 5;
         fn take<const N: usize>(bytes: &[u8], i: &mut usize) -> Result<[u8; N]> {
             let end = i
                 .checked_add(N)
-                .ok_or(Error::Invalid("PEERING_BAD_GRANT_LENGTH"))?;
+                .ok_or(crate::DecodeError::UnexpectedEof { needed: N })?;
             let value = bytes
                 .get(*i..end)
-                .ok_or(Error::Invalid("PEERING_BAD_GRANT_LENGTH"))?
+                .ok_or(crate::DecodeError::UnexpectedEof {
+                    needed: end.saturating_sub(bytes.len()),
+                })?
                 .try_into()
                 .expect("width checked");
             *i = end;
@@ -212,24 +231,45 @@ impl MemberGrant {
         let purpose = match take::<1>(bytes, &mut i)?[0] {
             1 => GrantPurpose::PublisherToRecipient,
             2 => GrantPurpose::RecipientToPublisher,
-            _ => return Err(Error::Invalid("PEERING_BAD_GRANT_PURPOSE")),
+            _ => {
+                return Err(crate::DecodeError::InvalidValue {
+                    field: "grant purpose",
+                    reason: "unknown direction",
+                }
+                .into());
+            }
         };
         let count = take::<1>(bytes, &mut i)?[0] as usize;
-        if !(1..=2).contains(&count) || bytes.len() != MEMBER_GRANT_MIN_BYTES + (count - 1) * 33 {
-            return Err(Error::Invalid("PEERING_BAD_GRANT_LENGTH"));
+        if !(1..=2).contains(&count) {
+            return Err(crate::DecodeError::OutOfRange {
+                field: "grant address count",
+                actual: count as u64,
+            }
+            .into());
+        }
+        let expected = MEMBER_GRANT_MIN_BYTES + (count - 1) * 33;
+        if bytes.len() != expected {
+            return Err(crate::DecodeError::length("member grant", expected, bytes.len()).into());
         }
         let mut addresses = Vec::with_capacity(count);
         for _ in 0..count {
             let family = take::<1>(bytes, &mut i)?[0];
             let raw = take::<16>(bytes, &mut i)?;
             let address = match family {
-                4 => IpAddr::V4(
-                    Ipv6Addr::from(raw)
-                        .to_ipv4_mapped()
-                        .ok_or(Error::Invalid("PEERING_BAD_GRANT_ADDRESS"))?,
-                ),
+                4 => IpAddr::V4(Ipv6Addr::from(raw).to_ipv4_mapped().ok_or(
+                    crate::DecodeError::InvalidValue {
+                        field: "grant address",
+                        reason: "IPv4 address must use IPv4-mapped encoding",
+                    },
+                )?),
                 6 => IpAddr::V6(Ipv6Addr::from(raw)),
-                _ => return Err(Error::Invalid("PEERING_BAD_GRANT_ADDRESS")),
+                _ => {
+                    return Err(crate::DecodeError::InvalidValue {
+                        field: "grant address family",
+                        reason: "unknown address family",
+                    }
+                    .into());
+                }
             };
             addresses.push(GrantAddress {
                 address,
@@ -297,20 +337,33 @@ impl GrantExpectation {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != GRANT_EXPECTATION_BYTES
-            || &bytes[..4] != EXPECTATION_MAGIC
-            || bytes[4] != 1
-        {
-            return Err(Error::Invalid("PEERING_BAD_EXPECTATION"));
+        if bytes.len() != GRANT_EXPECTATION_BYTES {
+            return Err(crate::DecodeError::length(
+                "grant expectation",
+                GRANT_EXPECTATION_BYTES,
+                bytes.len(),
+            )
+            .into());
+        }
+        if &bytes[..4] != EXPECTATION_MAGIC {
+            return Err(crate::DecodeError::InvalidMagic {
+                field: "grant expectation",
+            }
+            .into());
+        }
+        if bytes[4] != 1 {
+            return Err(crate::DecodeError::UnsupportedVersion(bytes[4]).into());
         }
         let mut i = 5;
         fn take<const N: usize>(bytes: &[u8], i: &mut usize) -> Result<[u8; N]> {
             let end = i
                 .checked_add(N)
-                .ok_or(Error::Invalid("PEERING_BAD_EXPECTATION"))?;
+                .ok_or(crate::DecodeError::UnexpectedEof { needed: N })?;
             let value = bytes
                 .get(*i..end)
-                .ok_or(Error::Invalid("PEERING_BAD_EXPECTATION"))?
+                .ok_or(crate::DecodeError::UnexpectedEof {
+                    needed: end.saturating_sub(bytes.len()),
+                })?
                 .try_into()
                 .expect("width checked");
             *i = end;
@@ -327,7 +380,13 @@ impl GrantExpectation {
         let purpose = match take::<1>(bytes, &mut i)?[0] {
             1 => GrantPurpose::PublisherToRecipient,
             2 => GrantPurpose::RecipientToPublisher,
-            _ => return Err(Error::Invalid("PEERING_BAD_GRANT_PURPOSE")),
+            _ => {
+                return Err(crate::DecodeError::InvalidValue {
+                    field: "grant purpose",
+                    reason: "unknown direction",
+                }
+                .into());
+            }
         };
         Ok(Self {
             publisher,

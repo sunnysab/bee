@@ -44,23 +44,38 @@ impl TicketClaims {
     /// Structural checks shared by sign, encode, decode and verify.
     fn validate(&self) -> Result<()> {
         if self.network == [0; 6] {
-            return Err(Error::Invalid("ZERO_NETWORK"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "network",
+            }));
         }
         if self.subject == [0; 32] {
-            return Err(Error::Invalid("ZERO_SUBJECT"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "subject",
+            }));
         }
         if self.revision == 0 {
-            return Err(Error::Invalid("ZERO_REVISION"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "revision",
+            }));
         }
         if self.expires <= self.not_before {
-            return Err(Error::Invalid("BAD_TICKET_VALIDITY"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "ticket validity",
+                reason: "expiration must follow not-before",
+            }));
         }
         if self.expires != u64::MAX && self.expires - self.not_before > TICKET_TTL_MAX {
-            return Err(Error::Invalid("TICKET_TTL_TOO_LONG"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "ticket validity",
+                reason: "lifetime exceeds maximum",
+            }));
         }
         // A revoked ticket must not carry rights; the ambiguity is rejected, not resolved.
         if self.revoked && (self.relay || self.data) {
-            return Err(Error::Invalid("REVOKED_WITH_RIGHTS"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "ticket rights",
+                reason: "revoked tickets cannot grant rights",
+            }));
         }
         Ok(())
     }
@@ -118,11 +133,15 @@ impl Ticket {
             return Err(Error::Rpc(crate::RpcFailure::BadTicketLength));
         }
         if &bytes[..4] != MAGIC {
-            return Err(Error::Invalid("BAD_TICKET_MAGIC"));
+            return Err(Error::Decode(crate::DecodeError::InvalidMagic {
+                field: "membership ticket",
+            }));
         }
         let flags = bytes[98];
         if flags & !(FLAG_RELAY | FLAG_DATA | FLAG_REVOKED) != 0 {
-            return Err(Error::Invalid("BAD_TICKET_FLAGS"));
+            return Err(Error::Decode(crate::DecodeError::UnknownBits {
+                field: "membership ticket flags",
+            }));
         }
         let claims = TicketClaims {
             network: bytes[4..10].try_into().expect("length checked"),
@@ -149,7 +168,10 @@ impl Ticket {
             return Err(Error::Rpc(RpcFailure::BadTicketNetwork));
         }
         if authorities.is_empty() || authorities.len() > MAX_AUTHORITIES {
-            return Err(Error::Invalid("BAD_AUTHORITY_SET"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "authorities",
+                reason: "invalid authority set",
+            }));
         }
         if !authorities.contains(&self.issuer) {
             return Err(Error::Rpc(RpcFailure::UnknownAuthority));
@@ -240,18 +262,29 @@ pub struct Members {
 impl Members {
     pub fn new(network: NetworkId, authorities: Vec<[u8; 32]>) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Invalid("ZERO_NETWORK"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "network",
+            }));
         }
         if authorities.is_empty() || authorities.len() > MAX_AUTHORITIES {
-            return Err(Error::Invalid("BAD_AUTHORITY_SET"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "authorities",
+                reason: "invalid authority set",
+            }));
         }
         let mut unique = BTreeSet::new();
         for authority in &authorities {
             if *authority == [0; 32] {
-                return Err(Error::Invalid("BAD_AUTHORITY_SET"));
+                return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "authorities",
+                    reason: "invalid authority set",
+                }));
             }
             if !unique.insert(*authority) {
-                return Err(Error::Invalid("DUPLICATE_AUTHORITY"));
+                return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "authorities",
+                    reason: "duplicate authority",
+                }));
             }
         }
         Ok(Self {
@@ -714,25 +747,34 @@ mod tests {
         magic[0] = b'X';
         assert!(matches!(
             Ticket::decode(&magic),
-            Err(Error::Invalid("BAD_TICKET_MAGIC"))
+            Err(Error::Decode(crate::DecodeError::InvalidMagic {
+                field: "membership ticket"
+            }))
         ));
         let mut unknown_flags = good.clone();
         unknown_flags[98] = 0b1000;
         assert!(matches!(
             Ticket::decode(&unknown_flags),
-            Err(Error::Invalid("BAD_TICKET_FLAGS"))
+            Err(Error::Decode(crate::DecodeError::UnknownBits {
+                field: "membership ticket flags"
+            }))
         ));
         let mut revoked_with_rights = good.clone();
         revoked_with_rights[98] = 0b101;
         assert!(matches!(
             Ticket::decode(&revoked_with_rights),
-            Err(Error::Invalid("REVOKED_WITH_RIGHTS"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "ticket rights",
+                reason: "revoked tickets cannot grant rights"
+            }))
         ));
         let mut zero_subject = good.clone();
         zero_subject[42..74].fill(0);
         assert!(matches!(
             Ticket::decode(&zero_subject),
-            Err(Error::Invalid("ZERO_SUBJECT"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "subject"
+            }))
         ));
         assert!(matches!(
             Ticket::decode(&good[..TICKET_LEN - 1]),
@@ -804,7 +846,10 @@ mod tests {
         ));
         assert!(matches!(
             ticket.verify(NET, &[], 1000),
-            Err(Error::Invalid("BAD_AUTHORITY_SET"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "authorities",
+                reason: "invalid authority set"
+            }))
         ));
         assert!(matches!(
             ticket.verify(NET, &[root.public()], 999),
@@ -818,36 +863,51 @@ mod tests {
         let zero_revision = claims([9; 32], 0);
         assert!(matches!(
             Ticket::sign(zero_revision, &root),
-            Err(Error::Invalid("ZERO_REVISION"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "revision"
+            }))
         ));
         let mut empty_window = claims([9; 32], 1);
         empty_window.expires = empty_window.not_before;
         assert!(matches!(
             Ticket::sign(empty_window, &root),
-            Err(Error::Invalid("BAD_TICKET_VALIDITY"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "ticket validity",
+                reason: "expiration must follow not-before"
+            }))
         ));
         let mut long_ttl = claims([9; 32], 1);
         long_ttl.expires = long_ttl.not_before + TICKET_TTL_MAX + 1;
         assert!(matches!(
             Ticket::sign(long_ttl, &root),
-            Err(Error::Invalid("TICKET_TTL_TOO_LONG"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "ticket validity",
+                reason: "lifetime exceeds maximum"
+            }))
         ));
         let mut rights = claims([9; 32], 1);
         rights.revoked = true;
         assert!(matches!(
             Ticket::sign(rights, &root),
-            Err(Error::Invalid("REVOKED_WITH_RIGHTS"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "ticket rights",
+                reason: "revoked tickets cannot grant rights"
+            }))
         ));
         // A zero subject cannot be claimed, encoded, or decoded.
         assert!(matches!(
             Ticket::sign(claims([0; 32], 1), &root),
-            Err(Error::Invalid("ZERO_SUBJECT"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "subject"
+            }))
         ));
         let mut zero_network = claims([9; 32], 1);
         zero_network.network = [0; 6];
         assert!(matches!(
             Ticket::sign(zero_network, &root),
-            Err(Error::Invalid("ZERO_NETWORK"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "network"
+            }))
         ));
     }
 
@@ -855,24 +915,38 @@ mod tests {
     fn members_validate_the_authority_set_and_network() {
         assert!(matches!(
             Members::new(NET, Vec::new()),
-            Err(Error::Invalid("BAD_AUTHORITY_SET"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "authorities",
+                reason: "invalid authority set"
+            }))
         ));
         assert!(matches!(
             Members::new(NET, vec![[1; 32], [1; 32]]),
-            Err(Error::Invalid("DUPLICATE_AUTHORITY"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "authorities",
+                reason: "duplicate authority"
+            }))
         ));
         assert!(matches!(
             Members::new(NET, vec![[0; 32]]),
-            Err(Error::Invalid("BAD_AUTHORITY_SET"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "authorities",
+                reason: "invalid authority set"
+            }))
         ));
         let roots: Vec<[u8; 32]> = (1..=5u8).map(|seed| authority(seed).public()).collect();
         assert!(matches!(
             Members::new(NET, roots),
-            Err(Error::Invalid("BAD_AUTHORITY_SET"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "authorities",
+                reason: "invalid authority set"
+            }))
         ));
         assert!(matches!(
             Members::new([0; 6], vec![authority(1).public()]),
-            Err(Error::Invalid("ZERO_NETWORK"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "network"
+            }))
         ));
     }
 

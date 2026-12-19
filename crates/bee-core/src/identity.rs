@@ -85,16 +85,24 @@ impl Identity {
         reader.read_exact(&mut bytes[..])?;
         let mut extra = [0u8; 1];
         if reader.read(&mut extra)? != 0 {
-            return Err(Error::Invalid("BAD_IDENTITY_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "identity length",
+                reason: "trailing bytes after private identity",
+            }));
         }
         if &bytes[..4] != b"KEYS" {
-            return Err(Error::Invalid("BAD_IDENTITY_MAGIC"));
+            return Err(Error::Decode(crate::DecodeError::InvalidMagic {
+                field: "private identity",
+            }));
         }
         let mut hash = Sha256::new();
         hash.update(b"mesh-private-identity-v1\0");
         hash.update(&bytes[..100]);
         if hash.finalize()[..] != bytes[100..] {
-            return Err(Error::Invalid("CORRUPT_IDENTITY"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "private identity checksum",
+                reason: "checksum mismatch",
+            }));
         }
         use snow::resolvers::{CryptoResolver, DefaultResolver};
         let mut dh = DefaultResolver
@@ -102,7 +110,10 @@ impl Identity {
             .ok_or(Error::Invalid("DH_UNAVAILABLE"))?;
         dh.set(&bytes[36..68]);
         if dh.pubkey() != &bytes[68..100] {
-            return Err(Error::Invalid("IDENTITY_DH_MISMATCH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "identity DH key",
+                reason: "public key does not match private key",
+            }));
         }
         let signing = SigningKey::from_bytes(bytes[4..36].try_into().expect("fixed identity"));
         Ok(Self {
@@ -233,7 +244,12 @@ pub(crate) fn verify_certificate(
     now: u64,
     verify: impl FnOnce(&[u8; 32], &[u8], &[u8]) -> Result<()>,
 ) -> Result<u64> {
-    if cert.len() != CERT_LEN || cert[..6] != network {
+    if cert.len() != CERT_LEN {
+        return Err(
+            crate::DecodeError::length("identity certificate", CERT_LEN, cert.len()).into(),
+        );
+    }
+    if cert[..6] != network {
         return Err(Error::Invalid("BAD_CERT_NETWORK_OR_LENGTH"));
     }
     let public = cert[6..38].try_into().expect("length checked");

@@ -70,7 +70,10 @@ fn transport_from(byte: u8) -> Result<TransportKind> {
         2 => Ok(TransportKind::Udp6),
         3 => Ok(TransportKind::Tcp4),
         4 => Ok(TransportKind::Tcp6),
-        _ => Err(Error::Invalid("BAD_TRANSPORT")),
+        _ => Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "topology transport",
+            reason: "unknown transport",
+        })),
     }
 }
 
@@ -80,7 +83,10 @@ fn unique_hints(endpoints: &[EndpointHint]) -> Result<()> {
     for hint in endpoints {
         let bytes = hint.encode()?;
         if seen.iter().any(|known| known[..20] == bytes[..20]) {
-            return Err(Error::Invalid("DUPLICATE_HINT"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology hints",
+                reason: "duplicate endpoint",
+            }));
         }
         seen.push(bytes);
     }
@@ -184,16 +190,26 @@ impl Record {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < PREFIX_LEN + SIG_LEN || bytes.len() > MAX_RECORD {
-            return Err(Error::Invalid("BAD_RECORD_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology record length",
+                reason: "outside bounds or inconsistent with payload",
+            }));
         }
         if bytes[..4] != MAGIC {
-            return Err(Error::Invalid("BAD_RECORD_MAGIC"));
+            return Err(Error::Decode(crate::DecodeError::InvalidMagic {
+                field: "topology record",
+            }));
         }
         let payload_len = usize::from(u16::from_be_bytes(
             bytes[67..69].try_into().expect("width checked"),
         ));
         if PREFIX_LEN + payload_len + SIG_LEN != bytes.len() {
-            return Err(Error::Invalid("BAD_RECORD_LENGTH"));
+            return Err(crate::DecodeError::length(
+                "topology record",
+                PREFIX_LEN + payload_len + SIG_LEN,
+                bytes.len(),
+            )
+            .into());
         }
         let body = Body::decode(bytes[4], &bytes[PREFIX_LEN..PREFIX_LEN + payload_len])?;
         Ok(Self {
@@ -319,8 +335,12 @@ impl Record {
     /// Every byte the signature covers, in canonical order.
     fn unsigned(&self) -> Result<Vec<u8>> {
         let payload = self.payload()?;
-        let payload_len =
-            u16::try_from(payload.len()).map_err(|_| Error::Invalid("BAD_PAYLOAD_LENGTH"))?;
+        let payload_len = u16::try_from(payload.len()).map_err(|_| {
+            Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology payload length",
+                reason: "outside bounds or inconsistent with record",
+            })
+        })?;
         let mut out = Vec::with_capacity(PREFIX_LEN + payload.len());
         out.extend(MAGIC);
         out.push(self.kind());
@@ -332,7 +352,10 @@ impl Record {
         out.extend(payload_len.to_be_bytes());
         out.extend(payload);
         if out.len() + SIG_LEN > MAX_RECORD {
-            return Err(Error::Invalid("BAD_RECORD_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology record length",
+                reason: "outside bounds or inconsistent with payload",
+            }));
         }
         Ok(out)
     }
@@ -341,17 +364,24 @@ impl Record {
     fn check_structure(&self) -> Result<()> {
         self.check_body()?;
         if self.expires <= self.issued || self.expires - self.issued > MAX_TTL_SECS {
-            return Err(Error::Invalid("BAD_TTL"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology lifetime",
+                reason: "expiration must follow issue time and not exceed the TTL limit",
+            }));
         }
         Ok(())
     }
 
     fn check_body(&self) -> Result<()> {
         if self.sequence == 0 {
-            return Err(Error::Invalid("ZERO_SEQUENCE"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "sequence",
+            }));
         }
         if self.public == [0; 32] {
-            return Err(Error::Invalid("ZERO_ORIGIN"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "origin",
+            }));
         }
         match &self.body {
             Body::Gateways { boot, contexts } => {
@@ -359,7 +389,10 @@ impl Record {
                     || contexts.len() > MAX_GATEWAY_HINTS
                     || contexts.windows(2).any(|pair| pair[0] >= pair[1])
                 {
-                    return Err(Error::Invalid("BAD_GATEWAY_RECORD"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "gateway record",
+                        reason: "invalid boot, count, order or encoding",
+                    }));
                 }
             }
             Body::Node {
@@ -370,10 +403,14 @@ impl Record {
                 ..
             } => {
                 if noise_static == &[0; 32] {
-                    return Err(Error::Invalid("ZERO_NOISE_STATIC"));
+                    return Err(Error::Decode(crate::DecodeError::ZeroField {
+                        field: "noise static key",
+                    }));
                 }
                 if boot == &[0; 16] {
-                    return Err(Error::Invalid("ZERO_BOOT"));
+                    return Err(Error::Decode(crate::DecodeError::ZeroField {
+                        field: "boot identifier",
+                    }));
                 }
                 if ticket.len() != TICKET_LEN {
                     return Err(Error::Rpc(crate::RpcFailure::BadTicketLength));
@@ -400,19 +437,31 @@ impl Record {
                 ..
             } => {
                 if *neighbor == [0; 32] {
-                    return Err(Error::Invalid("ZERO_NEIGHBOR"));
+                    return Err(Error::Decode(crate::DecodeError::ZeroField {
+                        field: "neighbor",
+                    }));
                 }
                 if *neighbor == self.id() {
-                    return Err(Error::Invalid("SELF_LINK"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "neighbor",
+                        reason: "self link",
+                    }));
                 }
                 if boot == &[0; 16] || peer_boot == &[0; 16] {
-                    return Err(Error::Invalid("ZERO_BOOT"));
+                    return Err(Error::Decode(crate::DecodeError::ZeroField {
+                        field: "boot identifier",
+                    }));
                 }
                 if proof == &[0; 32] {
-                    return Err(Error::Invalid("ZERO_PROOF"));
+                    return Err(Error::Decode(crate::DecodeError::ZeroField {
+                        field: "link proof",
+                    }));
                 }
                 if !(1..=MAX_COST).contains(cost) {
-                    return Err(Error::Invalid("BAD_COST"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "link cost",
+                        reason: "outside permitted range",
+                    }));
                 }
             }
         }
@@ -423,10 +472,15 @@ impl Record {
         } = &self.body
         {
             if self.network == [0; 6] || *peer_network == [0; 6] || self.network == *peer_network {
-                return Err(Error::Invalid("BAD_CROSS_NETWORK"));
+                return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "cross-link networks",
+                    reason: "networks must be nonzero and distinct",
+                }));
             }
             if *peering == [0; 16] {
-                return Err(Error::Invalid("ZERO_PEERING"));
+                return Err(Error::Decode(crate::DecodeError::ZeroField {
+                    field: "peering identifier",
+                }));
             }
         }
         Ok(())
@@ -441,8 +495,8 @@ impl Record {
         if self.expires <= wall {
             return Err(Error::Path(PathError::Expired));
         }
-        let key =
-            VerifyingKey::from_bytes(&self.public).map_err(|_| Error::Invalid("BAD_ORIGIN_KEY"))?;
+        let key = VerifyingKey::from_bytes(&self.public)
+            .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
         let signature = Signature::from_slice(&self.signature)
             .map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
         let mut input = DOMAIN.to_vec();
@@ -453,7 +507,10 @@ impl Record {
 
     fn verify_parts(&self, members: &Members, wall: u64, now: u64) -> Result<(Grant, Option<u64>)> {
         if matches!(self.body, Body::CrossLink { .. }) {
-            return Err(Error::Invalid("BAD_RECORD_KIND"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology record kind",
+                reason: "unsupported in this context",
+            }));
         }
         self.check_received(wall)?;
         let grant = self.grant(members, wall, now)?;
@@ -517,7 +574,10 @@ impl Body {
                 if !(16..=16 * (1 + MAX_GATEWAY_HINTS)).contains(&payload.len())
                     || !payload.len().is_multiple_of(16)
                 {
-                    return Err(Error::Invalid("BAD_GATEWAY_RECORD"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "gateway record",
+                        reason: "invalid boot, count, order or encoding",
+                    }));
                 }
                 Ok(Self::Gateways {
                     boot: payload[..16].try_into().expect("width checked"),
@@ -526,14 +586,20 @@ impl Body {
             }
             KIND_NODE => {
                 if payload.len() < NODE_FIXED {
-                    return Err(Error::Invalid("BAD_PAYLOAD_LENGTH"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "topology payload length",
+                        reason: "outside bounds or inconsistent with record",
+                    }));
                 }
                 let count = usize::from(payload[NODE_HINTS]);
                 if count > MAX_HINTS {
                     return Err(Error::Hint(HintError::TooMany));
                 }
                 if payload.len() != NODE_FIXED + count * HINT_LEN {
-                    return Err(Error::Invalid("BAD_PAYLOAD_LENGTH"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "topology payload length",
+                        reason: "outside bounds or inconsistent with record",
+                    }));
                 }
                 let mut endpoints = Vec::with_capacity(count);
                 for index in 0..count {
@@ -550,7 +616,12 @@ impl Body {
                     relay: match payload[56] {
                         0 => false,
                         1 => true,
-                        _ => return Err(Error::Invalid("BAD_FLAGS")),
+                        _ => {
+                            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                                field: "topology relay flag",
+                                reason: "must be zero or one",
+                            }));
+                        }
                     },
                     ticket: payload[NODE_TICKET].to_vec(),
                     endpoints,
@@ -563,7 +634,10 @@ impl Body {
                     CROSS_LINK_PAYLOAD
                 };
                 if payload.len() != len {
-                    return Err(Error::Invalid("BAD_PAYLOAD_LENGTH"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "topology payload length",
+                        reason: "outside bounds or inconsistent with record",
+                    }));
                 }
                 let neighbor = payload[..32].try_into().expect("width checked");
                 let boot = payload[32..48].try_into().expect("width checked");
@@ -572,7 +646,12 @@ impl Body {
                 let up = match payload[96] {
                     STATUS_UP => true,
                     STATUS_DOWN => false,
-                    _ => return Err(Error::Invalid("BAD_LINK_STATUS")),
+                    _ => {
+                        return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                            field: "link status",
+                            reason: "unknown status",
+                        }));
+                    }
                 };
                 let transport = transport_from(payload[97])?;
                 let cost = u32::from_be_bytes(
@@ -604,7 +683,10 @@ impl Body {
                     })
                 }
             }
-            _ => Err(Error::Invalid("BAD_RECORD_KIND")),
+            _ => Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology record kind",
+                reason: "unsupported in this context",
+            })),
         }
     }
 }
@@ -839,7 +921,12 @@ impl Topology {
                 .links
                 .get(&(record.id(), *neighbor, *transport))
                 .map(|s| (s.sequence, s.fingerprint)),
-            Body::CrossLink { .. } => return Err(Error::Invalid("BAD_RECORD_KIND")),
+            Body::CrossLink { .. } => {
+                return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "topology record kind",
+                    reason: "unsupported in this context",
+                }));
+            }
         };
         Ok(matches!(
             decide(prior, record.sequence, fingerprint(record)?)?,
@@ -904,7 +991,12 @@ impl Topology {
             }
             Body::Node { boot, relay, .. } => Some((*boot, *relay)),
             Body::Link { .. } => None,
-            Body::CrossLink { .. } => return Err(Error::Invalid("BAD_RECORD_KIND")),
+            Body::CrossLink { .. } => {
+                return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "topology record kind",
+                    reason: "unsupported in this context",
+                }));
+            }
         };
         let link = match &record.body {
             Body::Link {
@@ -958,7 +1050,10 @@ impl Topology {
             return Ok(true);
         }
         let (Some(key), Some(peer_revision)) = (link, peer_revision) else {
-            return Err(Error::Invalid("BAD_RECORD_KIND"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology record kind",
+                reason: "unsupported in this context",
+            }));
         };
         let existing = self
             .links
@@ -1011,7 +1106,10 @@ impl Topology {
             ..
         } = record.body
         else {
-            return Err(Error::Invalid("BAD_RECORD_KIND"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology record kind",
+                reason: "unsupported in this context",
+            }));
         };
         if session.expires <= wall || session.deadline <= now {
             return Err(Error::Topology(TopologyError::PeeringExpired));
@@ -1048,7 +1146,10 @@ impl Topology {
     ) -> Result<bool> {
         record.check_received(wall)?;
         let Body::CrossLink { peer_network, .. } = &record.body else {
-            return Err(Error::Invalid("BAD_RECORD_KIND"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology record kind",
+                reason: "unsupported in this context",
+            }));
         };
         let forwarder_claims = members.get(&forwarder, wall, now)?;
         if forwarder_claims.network != self.network
@@ -1075,7 +1176,10 @@ impl Topology {
             ..
         } = &record.body
         else {
-            return Err(Error::Invalid("BAD_RECORD_KIND"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology record kind",
+                reason: "unsupported in this context",
+            }));
         };
         let key = (
             (record.network, record.id()),
@@ -1886,35 +1990,49 @@ mod tests {
         bad[0] ^= 1;
         assert!(matches!(
             Record::decode(&bad),
-            Err(Error::Invalid("BAD_RECORD_MAGIC"))
+            Err(Error::Decode(crate::DecodeError::InvalidMagic {
+                field: "topology record"
+            }))
         ));
 
         let mut trunc = good.clone();
         trunc.pop();
         assert!(matches!(
             Record::decode(&trunc),
-            Err(Error::Invalid("BAD_RECORD_LENGTH"))
+            Err(Error::Decode(crate::DecodeError::InvalidLength {
+                field: "topology record",
+                ..
+            }))
         ));
 
         let mut trailing = good.clone();
         trailing.push(0);
         assert!(matches!(
             Record::decode(&trailing),
-            Err(Error::Invalid("BAD_RECORD_LENGTH"))
+            Err(Error::Decode(crate::DecodeError::InvalidLength {
+                field: "topology record",
+                ..
+            }))
         ));
 
         let mut kind = good.clone();
         kind[4] = 3;
         assert!(matches!(
             Record::decode(&kind),
-            Err(Error::Invalid("BAD_RECORD_KIND"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology record kind",
+                reason: "unsupported in this context"
+            }))
         ));
 
         let mut flags = good.clone();
         flags[PREFIX_LEN + 56] = 2;
         assert!(matches!(
             Record::decode(&flags),
-            Err(Error::Invalid("BAD_FLAGS"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology relay flag",
+                reason: "must be zero or one"
+            }))
         ));
 
         let mut hints = good.clone();
@@ -1930,13 +2048,19 @@ mod tests {
         status[PREFIX_LEN + 96] = 3;
         assert!(matches!(
             Record::decode(&status),
-            Err(Error::Invalid("BAD_LINK_STATUS"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "link status",
+                reason: "unknown status"
+            }))
         ));
         status[PREFIX_LEN + 96] = STATUS_UP;
         status[PREFIX_LEN + 97] = 5;
         assert!(matches!(
             Record::decode(&status),
-            Err(Error::Invalid("BAD_TRANSPORT"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology transport",
+                reason: "unknown transport"
+            }))
         ));
     }
 
@@ -1953,15 +2077,23 @@ mod tests {
         };
         assert!(matches!(
             Record::sign(node(), &identity, NET, 1, 100, 131),
-            Err(Error::Invalid("BAD_TTL"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology lifetime",
+                reason: "expiration must follow issue time and not exceed the TTL limit"
+            }))
         ));
         assert!(matches!(
             Record::sign(node(), &identity, NET, 1, 120, 120),
-            Err(Error::Invalid("BAD_TTL"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "topology lifetime",
+                reason: "expiration must follow issue time and not exceed the TTL limit"
+            }))
         ));
         assert!(matches!(
             Record::sign(node(), &identity, NET, 0, 100, 120),
-            Err(Error::Invalid("ZERO_SEQUENCE"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "sequence"
+            }))
         ));
         let mut zero_boot = node();
         if let Body::Node { boot, .. } = &mut zero_boot {
@@ -1969,7 +2101,9 @@ mod tests {
         }
         assert!(matches!(
             Record::sign(zero_boot, &identity, NET, 1, 100, 120),
-            Err(Error::Invalid("ZERO_BOOT"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "boot identifier"
+            }))
         ));
 
         let link = |neighbor: [u8; 32], cost: u32, proof: [u8; 32]| Body::Link {
@@ -1983,11 +2117,17 @@ mod tests {
         };
         assert!(matches!(
             Record::sign(link(identity.id(), 1, [8; 32]), &identity, NET, 1, 100, 120),
-            Err(Error::Invalid("SELF_LINK"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "neighbor",
+                reason: "self link"
+            }))
         ));
         assert!(matches!(
             Record::sign(link([9; 32], 0, [8; 32]), &identity, NET, 1, 100, 120),
-            Err(Error::Invalid("BAD_COST"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "link cost",
+                reason: "outside permitted range"
+            }))
         ));
         assert!(matches!(
             Record::sign(
@@ -1998,11 +2138,16 @@ mod tests {
                 100,
                 120
             ),
-            Err(Error::Invalid("BAD_COST"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "link cost",
+                reason: "outside permitted range"
+            }))
         ));
         assert!(matches!(
             Record::sign(link([9; 32], 1, [0; 32]), &identity, NET, 1, 100, 120),
-            Err(Error::Invalid("ZERO_PROOF"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "link proof"
+            }))
         ));
 
         let signed = Record::sign(link([9; 32], 5, [8; 32]), &identity, NET, 1, 100, 120).unwrap();

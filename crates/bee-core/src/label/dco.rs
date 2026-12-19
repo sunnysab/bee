@@ -49,8 +49,20 @@ impl Labels {
         windows: &[u8],
         now: u64,
     ) -> Result<()> {
-        if routes.is_empty() || windows.len() != routes.len() * WINDOW_RECORD_BYTES {
-            return Err(Error::Invalid("DCO_WINDOW_SIZE"));
+        if routes.is_empty() {
+            return Err(crate::DecodeError::InvalidValue {
+                field: "DCO relay routes",
+                reason: "must not be empty",
+            }
+            .into());
+        }
+        if windows.len() != routes.len() * WINDOW_RECORD_BYTES {
+            return Err(crate::DecodeError::length(
+                "DCO replay windows",
+                routes.len() * WINDOW_RECORD_BYTES,
+                windows.len(),
+            )
+            .into());
         }
         let mut restored = Vec::with_capacity(routes.len());
         let mut prior = 0;
@@ -59,23 +71,40 @@ impl Labels {
             .zip(windows.as_chunks::<WINDOW_RECORD_BYTES>().0)
         {
             let binding = self.get(route.label)?;
-            if route.label <= prior
-                || record[..2] != route.label.to_be_bytes()
-                || binding.state != State::Active
-                || binding.lease_until_ms() <= now
-                || binding.path != route.path
-                || binding.generation != route.generation
+            if route.label <= prior {
+                return Err(crate::DecodeError::Unordered {
+                    field: "DCO relay labels",
+                }
+                .into());
+            }
+            if record[..2] != route.label.to_be_bytes() {
+                return Err(crate::DecodeError::InvalidValue {
+                    field: "DCO replay window label",
+                    reason: "does not match the route",
+                }
+                .into());
+            }
+            if binding.state != State::Active
                 || !matches!(binding.action, Action::Forward { .. })
-                || binding.mode
-                    != (IngressMode::HopAuth {
-                        epoch: route.key.epoch(),
-                    })
-                || binding.scope != route.key.scope()
                 || self.slots[usize::from(route.label)]
                     .as_ref()
                     .is_none_or(|slot| slot.auth.is_some())
             {
-                return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
+                return Err(Error::Label(crate::LabelError::BadState));
+            }
+            if binding.lease_until_ms() <= now {
+                return Err(Error::Label(crate::LabelError::LeaseExpired));
+            }
+            if binding.path != route.path || binding.generation != route.generation {
+                return Err(Error::Label(crate::LabelError::StaleOrExpired));
+            }
+            if binding.mode
+                != (IngressMode::HopAuth {
+                    epoch: route.key.epoch(),
+                })
+                || binding.scope != route.key.scope()
+            {
+                return Err(Error::Label(crate::LabelError::HopKeyMismatch));
             }
             prior = route.label;
             let mut auth = IngressAuth::new(
@@ -117,17 +146,29 @@ impl Labels {
                 ..
             } = binding.action
             else {
-                return Err(Error::Invalid("DCO_NOT_RELAY"));
+                return Err(Error::Label(crate::LabelError::BadState));
             };
-            if route.label <= prior
-                || [route.source, route.target]
-                    .into_iter()
-                    .any(|addr| addr.is_ipv6() != ipv6 || !valid_outer(addr))
-                || binding.state != State::Active
-                || route.send.scope() != binding.scope
-                || route.send.epoch() != epoch
+            if route.label <= prior {
+                return Err(crate::DecodeError::Unordered {
+                    field: "DCO relay labels",
+                }
+                .into());
+            }
+            if [route.source, route.target]
+                .into_iter()
+                .any(|addr| addr.is_ipv6() != ipv6 || !valid_outer(addr))
             {
-                return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
+                return Err(crate::DecodeError::InvalidValue {
+                    field: "DCO relay endpoints",
+                    reason: "invalid address or mixed address families",
+                }
+                .into());
+            }
+            if binding.state != State::Active {
+                return Err(Error::Label(crate::LabelError::BadState));
+            }
+            if route.send.scope() != binding.scope || route.send.epoch() != epoch {
+                return Err(Error::Label(crate::LabelError::HopKeyMismatch));
             }
             let receive = self.slots[usize::from(route.label)]
                 .as_ref()
@@ -153,13 +194,13 @@ impl Labels {
                 epoch: receive_epoch,
             } = binding.mode
             else {
-                return Err(Error::Invalid("DCO_HOP_AUTH_REQUIRED"));
+                return Err(Error::Label(crate::LabelError::HopAuthNotInstalled));
             };
             record.extend(receive_epoch);
             record.extend(route.send.epoch());
             if let Some(receive) = receive {
                 if receive.epoch() != receive_epoch {
-                    return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
+                    return Err(Error::Label(crate::LabelError::HopKeyMismatch));
                 }
                 receive.append_kernel_key(&mut record);
                 route.send.append_kernel_key(&mut record);
@@ -169,8 +210,15 @@ impl Labels {
             }
         }
         let lifetime = deadline.saturating_sub(now) / 1000;
-        if routes.is_empty() || lifetime == 0 {
-            return Err(Error::Invalid("DCO_LEASE_EXPIRED"));
+        if routes.is_empty() {
+            return Err(crate::DecodeError::InvalidValue {
+                field: "DCO relay routes",
+                reason: "must not be empty",
+            }
+            .into());
+        }
+        if lifetime == 0 {
+            return Err(Error::Label(crate::LabelError::LeaseExpired));
         }
         let role = if update {
             "update"

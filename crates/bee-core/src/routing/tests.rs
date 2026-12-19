@@ -547,15 +547,17 @@ fn signed_record_binds_advertiser_network_window_and_bytes() {
     // 跨网络、窗口外、未来签发与篡改都必须失败。
     assert!(matches!(
         record.verify_origin([8; 6], 100),
-        Err(Error::Invalid("ROUTE_BAD_NETWORK"))
+        Err(Error::ManagementState(
+            ManagementStateError::NetworkMismatch
+        ))
     ));
     assert!(matches!(
         record.verify_origin([7; 6], 160),
-        Err(Error::Invalid("ROUTE_ADVERTISEMENT_EXPIRED"))
+        Err(Error::ManagementState(ManagementStateError::Expired))
     ));
     assert!(matches!(
         record.verify_origin([7; 6], 0),
-        Err(Error::Invalid("ROUTE_ISSUED_IN_FUTURE"))
+        Err(Error::ManagementState(ManagementStateError::IssuedInFuture))
     ));
     let mut corrupted = bytes.clone();
     *corrupted.last_mut().unwrap() ^= 1;
@@ -563,14 +565,14 @@ fn signed_record_binds_advertiser_network_window_and_bytes() {
         RouteRecord::decode(&corrupted)
             .unwrap()
             .verify_origin([7; 6], 100),
-        Err(Error::Invalid("ROUTE_BAD_SIGNATURE"))
+        Err(Error::Rpc(RpcFailure::BadSignature))
     ));
     // 一个广告者不能签下另一个广告者的前缀。
     let mut foreign = claim.clone();
     foreign.advertiser = [9; 32];
     assert!(matches!(
         RouteRecord::sign(foreign, &identity, [7; 6], [3; 16], 100, 160),
-        Err(Error::Invalid("ROUTE_FORGED_ADVERTISER"))
+        Err(Error::Rpc(RpcFailure::PermissionDenied))
     ));
     // 窗口必须有限且非空。
     assert!(RouteRecord::sign(claim.clone(), &identity, [7; 6], [3; 16], 100, 100).is_err());

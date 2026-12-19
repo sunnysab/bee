@@ -4,7 +4,7 @@
 //! group and passes its first Counter as `fragment_id`.
 use crate::session::validate_ip;
 use crate::transport::TransportKind;
-use crate::{Error, Result};
+use crate::{DecodeError, Error, PathError, Result};
 use bee_wire::fragment::{self, FragmentHeader};
 use bee_wire::{
     DATA_FRAME_MAX, DATA_FRAME_MIN, DATA_PREFIX as WHOLE_PREFIX, HEADER_LEN as DATA_HEADER_LEN,
@@ -70,7 +70,7 @@ pub fn frame_budget(
     let ipv6 = local.is_ipv6();
     if ipv6 != remote.is_ipv6() || ipv6 != matches!(kind, TransportKind::Udp6 | TransportKind::Tcp6)
     {
-        return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
+        return Err(Error::Path(PathError::SocketFamilyMismatch));
     }
     match (kind, mtu) {
         (TransportKind::Udp4 | TransportKind::Udp6, Some(mtu)) => udp_budget(mtu, ipv6),
@@ -96,10 +96,18 @@ pub fn packetize(
 ) -> Result<Vec<(u8, Vec<u8>)>> {
     validate_ip(packet)?;
     if packet.len() > fragment::MAX_PACKET_LEN {
-        return Err(Error::Invalid("IP_TOO_LONG"));
+        return Err(DecodeError::OutOfRange {
+            field: "IP packet length",
+            actual: packet.len() as u64,
+        }
+        .into());
     }
     if !(DATA_FRAME_MIN..=DATA_FRAME_MAX).contains(&frame_budget) {
-        return Err(Error::Invalid("BAD_FRAME_BUDGET"));
+        return Err(DecodeError::OutOfRange {
+            field: "frame budget",
+            actual: frame_budget as u64,
+        }
+        .into());
     }
     let overhead = DATA_HEADER_LEN + TAG_LEN + if hop_auth { HOP_TAG_LEN } else { 0 };
     if packet.len() + overhead <= frame_budget {
@@ -110,12 +118,22 @@ pub fn packetize(
     let count = packet.len().div_ceil(chunk_max);
     // Unreachable below the DATA frame floor and the 65535B packet cap; a hard bound.
     if count > fragment::MAX_FRAGMENTS {
-        return Err(Error::Invalid("TOO_MANY_FRAGMENTS"));
+        return Err(DecodeError::OutOfRange {
+            field: "fragment count",
+            actual: count as u64,
+        }
+        .into());
     }
-    let total = u16::try_from(packet.len()).map_err(|_| Error::Invalid("IP_TOO_LONG"))?;
+    let total = u16::try_from(packet.len()).map_err(|_| DecodeError::OutOfRange {
+        field: "IP packet length",
+        actual: packet.len() as u64,
+    })?;
     let mut out = Vec::with_capacity(count);
     for (index, chunk) in packet.chunks(chunk_max).enumerate() {
-        let offset = u16::try_from(index * chunk_max).map_err(|_| Error::Invalid("IP_TOO_LONG"))?;
+        let offset = u16::try_from(index * chunk_max).map_err(|_| DecodeError::OutOfRange {
+            field: "fragment offset",
+            actual: (index * chunk_max) as u64,
+        })?;
         let payload = FragmentHeader {
             id: fragment_id,
             total,
@@ -206,7 +224,7 @@ mod tests {
             for (local, remote) in [(same, other), (other, same)] {
                 assert!(matches!(
                     frame_budget(Some(1500), local, remote, kind),
-                    Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"))
+                    Err(Error::Path(PathError::SocketFamilyMismatch))
                 ));
             }
         }
@@ -290,13 +308,19 @@ mod tests {
         let huge = ip6(65575);
         assert!(matches!(
             packetize(&huge, 1472, false, 0),
-            Err(Error::Invalid("IP_TOO_LONG"))
+            Err(Error::Decode(DecodeError::OutOfRange {
+                field: "IP packet length",
+                ..
+            }))
         ));
         let packet = ip6(1280);
         for budget in [0, 1199, 1473, usize::MAX] {
             assert!(matches!(
                 packetize(&packet, budget, true, 0),
-                Err(Error::Invalid("BAD_FRAME_BUDGET"))
+                Err(Error::Decode(DecodeError::OutOfRange {
+                    field: "frame budget",
+                    ..
+                }))
             ));
         }
     }

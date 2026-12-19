@@ -86,42 +86,61 @@ fn connectivity_policy_body_is_strictly_34_bytes_after_tag_11() {
 
     assert!(matches!(
         Action::decode(&bytes[..34]),
-        Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"))
+        Err(Error::Decode(crate::DecodeError::InvalidLength {
+            field: "management action",
+            ..
+        }))
     ));
     let mut long = bytes.clone();
     long.push(0);
     assert!(matches!(
         Action::decode(&long),
-        Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"))
+        Err(Error::Decode(crate::DecodeError::InvalidLength {
+            field: "management action",
+            ..
+        }))
     ));
     let mut zero = bytes.clone();
     zero[1..33].fill(0);
     assert!(matches!(
         Action::decode(&zero),
-        Err(Error::Invalid("MANAGEMENT_ZERO_NODE"))
+        Err(Error::Decode(crate::DecodeError::ZeroField {
+            field: "node"
+        }))
     ));
     let mut flag = bytes.clone();
     flag[33] = 2;
     assert!(matches!(
         Action::decode(&flag),
-        Err(Error::Invalid("MANAGEMENT_BAD_FLAG"))
+        Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "management flag",
+            ..
+        }))
     ));
     let mut mode = bytes.clone();
     mode[34] = 3;
     assert!(matches!(
         Action::decode(&mode),
-        Err(Error::Invalid("MANAGEMENT_BAD_DHT_MODE"))
+        Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "DHT mode",
+            ..
+        }))
     ));
     let mut tag = bytes.clone();
     tag[0] = u8::MAX;
     assert!(matches!(
         Action::decode(&tag),
-        Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG"))
+        Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "management action tag",
+            ..
+        }))
     ));
     // A Rust value is checked by the same decoder, so the local signer cannot seal it.
     assert!(matches!(
         policy_for([0; 32], true, DhtMode::Off).encode(),
-        Err(Error::Invalid("MANAGEMENT_ZERO_NODE"))
+        Err(Error::Decode(crate::DecodeError::ZeroField {
+            field: "node"
+        }))
     ));
 }
 

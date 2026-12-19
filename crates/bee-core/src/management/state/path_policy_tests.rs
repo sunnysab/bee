@@ -90,14 +90,20 @@ fn path_action_tags_lengths_offsets_and_enums_are_frozen() {
         for length in 1..bytes.len() {
             assert!(matches!(
                 Action::decode(&bytes[..length]),
-                Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"))
+                Err(Error::Decode(crate::DecodeError::InvalidLength {
+                    field: "management action",
+                    ..
+                }))
             ));
         }
         let mut trailing = bytes;
         trailing.push(0);
         assert!(matches!(
             Action::decode(&trailing),
-            Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"))
+            Err(Error::Decode(crate::DecodeError::InvalidLength {
+                field: "management action",
+                ..
+            }))
         ));
     }
     let bytes = put(OpId::NONE).encode().unwrap();
@@ -112,7 +118,10 @@ fn path_action_tags_lengths_offsets_and_enums_are_frozen() {
             } else {
                 assert!(matches!(
                     Action::decode(&changed),
-                    Err(Error::Invalid("MANAGEMENT_BAD_PATH_POLICY"))
+                    Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "path policy",
+                        ..
+                    }))
                 ));
             }
         }
@@ -138,13 +147,19 @@ fn path_actions_reject_zero_and_self_pairs_before_signing_or_authorizing() {
             }
             assert!(matches!(
                 invalid.encode(),
-                Err(Error::Invalid("MANAGEMENT_BAD_PATH_POLICY"))
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "path policy",
+                    ..
+                }))
             ));
             let mut op = proposal(&state, &root(), OpId::NONE, action.clone());
             op.action = invalid;
             assert!(matches!(
                 state.check_unsigned_authorization(&op, NOW),
-                Err(Error::Invalid("MANAGEMENT_BAD_PATH_POLICY"))
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "path policy",
+                    ..
+                }))
             ));
         }
     }
@@ -363,20 +378,29 @@ fn legacy_snapshot_schema_is_rejected_by_snapshot_store_and_checkpoint_readers()
     snapshot[end..].copy_from_slice(&root().sign(&signed));
     assert!(matches!(
         fresh().install_snapshot(&snapshot),
-        Err(Error::Invalid("MANAGEMENT_BAD_SNAPSHOT_SCHEMA"))
+        Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "snapshot schema",
+            ..
+        }))
     ));
     // A persisted local image must not bypass the signed-snapshot version gate.
     state.checkpoint = Some(snapshot);
     let image = state.encode_store().unwrap();
     assert!(matches!(
         State::decode_store(&image, NET, root().public(), 1),
-        Err(Error::Invalid("MANAGEMENT_BAD_SNAPSHOT_SCHEMA"))
+        Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "snapshot schema",
+            ..
+        }))
     ));
     let mut checkpoint = fresh().signed_checkpoint(&root()).unwrap();
     checkpoint[4..6].copy_from_slice(&1u16.to_be_bytes());
     assert!(matches!(
         fresh().verify_checkpoint(&checkpoint),
-        Err(Error::Invalid("MANAGEMENT_BAD_CHECKPOINT_SCHEMA"))
+        Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "checkpoint schema",
+            ..
+        }))
     ));
 }
 

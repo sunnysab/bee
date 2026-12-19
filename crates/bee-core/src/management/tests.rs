@@ -651,25 +651,69 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     let action_at = 109 + 64 + 2;
     // Each mutation starts from the same valid encoding. Some cases only require rejection.
     for (offset, replacement, expected) in [
-        (3, b"2".as_slice(), Some("MANAGEMENT_BAD_OP_MAGIC")),
-        (5, &[2], Some("MANAGEMENT_BAD_OP_SCHEMA")),
+        (
+            3,
+            b"2".as_slice(),
+            Some(crate::DecodeError::InvalidMagic {
+                field: "management operation",
+            }),
+        ),
+        (
+            5,
+            &[2],
+            Some(crate::DecodeError::InvalidValue {
+                field: "management operation schema",
+                reason: "unsupported schema",
+            }),
+        ),
         (108, &[5], None),
-        (109, &[9; 32], Some("MANAGEMENT_BAD_PARENTS")),
+        (
+            109,
+            &[9; 32],
+            Some(crate::DecodeError::InvalidValue {
+                field: "operation parents",
+                reason: "too many, zero or not strictly ordered",
+            }),
+        ),
         (109, &[2; 32], None),
         (109, &[0; 32], None),
-        (12, &[0; 8], Some("MANAGEMENT_ZERO_EPOCH")),
+        (
+            12,
+            &[0; 8],
+            Some(crate::DecodeError::ZeroField { field: "epoch" }),
+        ),
         // Author sequences start at one.
-        (52, &[0; 8], Some("MANAGEMENT_ZERO_AUTHOR_SEQ")),
-        (action_at, &[u8::MAX], Some("MANAGEMENT_BAD_ACTION_TAG")),
-        (action_at - 1, &[0], Some("MANAGEMENT_BAD_ACTION_LENGTH")),
+        (
+            52,
+            &[0; 8],
+            Some(crate::DecodeError::ZeroField {
+                field: "author sequence",
+            }),
+        ),
+        (
+            action_at,
+            &[u8::MAX],
+            Some(crate::DecodeError::InvalidValue {
+                field: "management action tag",
+                reason: "unknown action",
+            }),
+        ),
+        (
+            action_at - 1,
+            &[0],
+            Some(crate::DecodeError::InvalidValue {
+                field: "management action length",
+                reason: "outside permitted bounds",
+            }),
+        ),
     ] {
         let mut malformed = bytes.clone();
         malformed[offset..offset + replacement.len()].copy_from_slice(replacement);
         let result = Op::decode(&malformed);
         if let Some(expected) = expected {
             assert!(
-                matches!(result, Err(Error::Invalid(code)) if code == expected),
-                "patch {replacement:?} at {offset}: expected {expected}, got {result:?}"
+                matches!(&result, Err(Error::Decode(error)) if *error == expected),
+                "patch {replacement:?} at {offset}: expected {expected:?}, got {result:?}"
             );
         } else {
             assert!(result.is_err(), "patch {replacement:?} at {offset}");
@@ -700,15 +744,15 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     .unwrap();
     assert_eq!(pool.len(), 56);
     for (base, offset, value, expected) in [
-        (member, 41, 2, "MANAGEMENT_BAD_FLAG"),
-        (pool.clone(), 33, 5, "MANAGEMENT_BAD_FAMILY"),
-        (pool, 34, 1, "MANAGEMENT_BAD_IPV4"),
+        (member, 41, 2, "management flag"),
+        (pool.clone(), 33, 5, "address family"),
+        (pool, 34, 1, "IPv4 address padding"),
     ] {
         let mut malformed = base;
         malformed[offset] = value;
         let result = Action::decode(&malformed);
         assert!(
-            matches!(result, Err(Error::Invalid(code)) if code == expected),
+            matches!(&result, Err(Error::Decode(crate::DecodeError::InvalidValue { field, .. })) if *field == expected),
             "byte {value} at {offset}: expected {expected}, got {result:?}"
         );
     }
@@ -723,13 +767,19 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
     });
     assert!(matches!(
         host_bits.encode(),
-        Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"))
+        Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "pool prefix",
+            ..
+        }))
     ));
     // Empty or unknown permission bits, zero identifiers, empty roles.
     for mask in [0u16, 0x100] {
         assert!(matches!(
             grant_principal(PrincipalId([1; 32]), mask, Scope::Network, PERMANENT).encode(),
-            Err(Error::Invalid("MANAGEMENT_BAD_PERMISSION"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "permission mask",
+                ..
+            }))
         ));
     }
     assert!(
@@ -744,7 +794,10 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
             max_lease_secs: 0,
         })
         .encode(),
-        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"))
+        Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "guest lease",
+            ..
+        }))
     ));
     assert!(
         Action::SetGuestPolicy(SetGuestPolicy {
@@ -1701,7 +1754,10 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     );
     assert!(matches!(
         state.accept(outside),
-        Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"))
+        Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "address claim",
+            ..
+        }))
     ));
     let stranger = forge(
         &state,

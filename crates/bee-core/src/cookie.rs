@@ -34,8 +34,17 @@ impl CookieKeys {
         now: u64,
     ) -> Result<Retry> {
         let bucket = time_bucket(now).ok_or(Error::Invalid("COOKIE_TIME_OVERFLOW"))?;
-        if source.port() == 0 || handshake == [0; 16] {
-            return Err(Error::Invalid("BAD_COOKIE_SOURCE"));
+        if source.port() == 0 {
+            return Err(crate::DecodeError::ZeroField {
+                field: "cookie source port",
+            }
+            .into());
+        }
+        if handshake == [0; 16] {
+            return Err(crate::DecodeError::ZeroField {
+                field: "cookie handshake",
+            }
+            .into());
         }
         let cookie = cookie_mac(&self.current, scope, source, handshake, bucket)
             .finalize()

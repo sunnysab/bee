@@ -183,7 +183,11 @@ impl Rebindings {
             || config.challenge_ttl_ms > config.candidate_ttl_ms
             || config.cooldown_ms >= config.challenge_ttl_ms
         {
-            return Err(Error::Invalid("BAD_REBIND_CONFIG"));
+            return Err(crate::DecodeError::InvalidValue {
+                field: "rebind configuration",
+                reason: "capacity, probe, or timeout limits are inconsistent",
+            }
+            .into());
         }
         Ok(Self {
             config,
@@ -258,7 +262,10 @@ impl Rebindings {
         self.reap_unpermitted();
         let challenge = obs.challenge;
         if obs.received_len == 0 {
-            return Err(Error::Invalid("REBIND_NO_BYTES"));
+            return Err(crate::DecodeError::ZeroField {
+                field: "received length",
+            }
+            .into());
         }
         if challenge.transport == 0
             || challenge.generation == 0
@@ -269,9 +276,15 @@ impl Rebindings {
             || challenge.label == 0
             || challenge.id == [0; 16]
             || challenge.token == [0; 16]
-            || challenge.expires_at <= now
         {
-            return Err(Error::Invalid("BAD_REBIND_CONTEXT"));
+            return Err(crate::DecodeError::InvalidValue {
+                field: "rebind challenge",
+                reason: "required context must be nonzero",
+            }
+            .into());
+        }
+        if challenge.expires_at <= now {
+            return Err(Error::Rebind(RebindError::ChallengeExpired));
         }
         // Local-only boundary checks: a zero candidate id, a zero port, a non-UDP transport or a
         // tuple whose address family contradicts the declared transport kind is never a valid
@@ -283,7 +296,11 @@ impl Rebindings {
             || challenge.local_addr.is_ipv4() != matches!(obs.kind, TransportKind::Udp4)
             || challenge.remote_addr.is_ipv4() != matches!(obs.kind, TransportKind::Udp4)
         {
-            return Err(Error::Invalid("BAD_REBIND_TUPLE"));
+            return Err(crate::DecodeError::InvalidValue {
+                field: "rebind tuple",
+                reason: "invalid UDP transport, address family, or port",
+            }
+            .into());
         }
         // The address rules apply to the tuple we would actually use. An
         // `observed_external_addr` is only untrusted observation metadata and is never a send
@@ -502,7 +519,10 @@ impl Rebindings {
     ) -> Result<Attempt> {
         self.reap_unpermitted();
         if probe_len == 0 {
-            return Err(Error::Invalid("BAD_PROBE_LENGTH"));
+            return Err(crate::DecodeError::ZeroField {
+                field: "probe length",
+            }
+            .into());
         }
         let key = self
             .candidates
@@ -738,10 +758,18 @@ fn check_permission(permit: Option<&NativePermit>, candidate: &Candidate) -> Res
         // address rules bound the candidate: TCP has no path-challenge transport here, and a
         // wildcard, multicast or port-0 tuple is never a usable path.
         if !is_udp(candidate.transport) {
-            return Err(Error::Invalid("BAD_REBIND_TUPLE"));
+            return Err(crate::DecodeError::InvalidValue {
+                field: "rebind tuple",
+                reason: "invalid UDP transport, address family, or port",
+            }
+            .into());
         }
         if !is_unicast_target(candidate.local_addr) || !is_unicast_target(candidate.remote_addr) {
-            return Err(Error::Invalid("REBIND_TUPLE_ADDRESS"));
+            return Err(crate::DecodeError::InvalidValue {
+                field: "rebind tuple address",
+                reason: "local and remote addresses must be unicast targets",
+            }
+            .into());
         }
         Ok(())
     }
@@ -1139,7 +1167,9 @@ mod tests {
         r.reserve_probe(tiny.transport, 3, 0).unwrap();
         assert!(matches!(
             r.reserve_probe(tiny.transport, 0, 0),
-            Err(Error::Invalid("BAD_PROBE_LENGTH"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "probe length"
+            }))
         ));
     }
 
@@ -1503,9 +1533,11 @@ mod tests {
         let mut r = Rebindings::new(Config::default()).unwrap();
         assert!(matches!(
             r.observe(obs(c, 0), 0),
-            Err(Error::Invalid("REBIND_NO_BYTES"))
+            Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "received length"
+            }))
         ));
-        let mutators: [fn(&mut PathChallenge); 10] = [
+        let mutators: [fn(&mut PathChallenge); 9] = [
             |c| c.transport = 0,
             |c| c.generation = 0,
             |c| c.network = [0; 6],
@@ -1515,16 +1547,24 @@ mod tests {
             |c| c.label = 0,
             |c| c.id = [0; 16],
             |c| c.token = [0; 16],
-            |c| c.expires_at = 0,
         ];
         for mutate in mutators {
             let mut bad = c;
             mutate(&mut bad);
             assert!(matches!(
                 r.observe(obs(bad, 100), 0),
-                Err(Error::Invalid("BAD_REBIND_CONTEXT"))
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "rebind challenge",
+                    ..
+                }))
             ));
         }
+        let mut expired = c;
+        expired.expires_at = 0;
+        assert!(matches!(
+            r.observe(obs(expired, 100), 0),
+            Err(Error::Rebind(RebindError::ChallengeExpired))
+        ));
         for config in [
             Config {
                 max_candidates: 0,
@@ -1561,7 +1601,10 @@ mod tests {
         ] {
             assert!(matches!(
                 Rebindings::new(config),
-                Err(Error::Invalid("BAD_REBIND_CONFIG"))
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "rebind configuration",
+                    ..
+                }))
             ));
         }
         assert_eq!(r.candidate_count(), 0);
@@ -1815,8 +1858,14 @@ mod tests {
             // A contradictory family is refused as a bad tuple and a wildcard or port-0
             // target as a bad address; both are local shape refusals.
             match r.observe(obs(candidate, 100), 0) {
-                Err(Error::Invalid("BAD_REBIND_TUPLE"))
-                | Err(Error::Invalid("REBIND_TUPLE_ADDRESS")) => {}
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "rebind tuple",
+                    ..
+                }))
+                | Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "rebind tuple address",
+                    ..
+                })) => {}
                 other => panic!("{address}: {other:?}"),
             }
         }
@@ -1860,26 +1909,38 @@ mod tests {
         zero_candidate.candidate_id = 0;
         assert!(matches!(
             r.observe(obs(zero_candidate, 100), 0),
-            Err(Error::Invalid("BAD_REBIND_TUPLE"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "rebind tuple",
+                ..
+            }))
         ));
         let mut zero_local = c;
         zero_local.local_addr = addr(0);
         assert!(matches!(
             r.observe(obs(zero_local, 100), 0),
-            Err(Error::Invalid("BAD_REBIND_TUPLE"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "rebind tuple",
+                ..
+            }))
         ));
         let mut zero_remote = c;
         zero_remote.remote_addr = addr(0);
         assert!(matches!(
             r.observe(obs(zero_remote, 100), 0),
-            Err(Error::Invalid("BAD_REBIND_TUPLE"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "rebind tuple",
+                ..
+            }))
         ));
         // An IPv4 tuple declared as Udp6 (or the reverse) is refused rather than guessed.
         let mut mismatch = obs(c, 100);
         mismatch.kind = TransportKind::Udp6;
         assert!(matches!(
             r.observe(mismatch, 0),
-            Err(Error::Invalid("BAD_REBIND_TUPLE"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "rebind tuple",
+                ..
+            }))
         ));
         // Lab mode explicitly requires a UDP transport, even with matching address families.
         for kind in [TransportKind::Tcp4, TransportKind::Tcp6] {
@@ -1887,7 +1948,10 @@ mod tests {
             tcp.kind = kind;
             assert!(matches!(
                 r.observe(tcp, 0),
-                Err(Error::Invalid("BAD_REBIND_TUPLE"))
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "rebind tuple",
+                    ..
+                }))
             ));
         }
         let observation = obs(c, 100);
@@ -1902,7 +1966,10 @@ mod tests {
             tcp.transport = kind;
             assert!(matches!(
                 check_permission(None, &tcp),
-                Err(Error::Invalid("BAD_REBIND_TUPLE"))
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "rebind tuple",
+                    ..
+                }))
             ));
         }
         r.candidates.clear();
@@ -1910,7 +1977,10 @@ mod tests {
         v6_obs.kind = TransportKind::Udp4;
         assert!(matches!(
             r.observe(v6_obs, 0),
-            Err(Error::Invalid("BAD_REBIND_TUPLE"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "rebind tuple",
+                ..
+            }))
         ));
         assert_eq!(r.candidate_count(), 0);
         // The consistent records are still accepted; the IPv6 one keeps its own family.

@@ -210,13 +210,19 @@ pub struct State {
 impl State {
     pub fn new(network: NetworkId, root: [u8; 32], epoch: u64) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "network",
+            }));
         }
         if root == [0; 32] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_ROOT"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "root",
+            }));
         }
         if epoch == 0 {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_EPOCH"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "epoch",
+            }));
         }
         Ok(Self {
             network,
@@ -1183,7 +1189,7 @@ impl State {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 if member.expires != PERMANENT && member.expires <= at {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_MEMBER_TERM"));
+                    return Err(Error::ManagementState(crate::ManagementStateError::Expired));
                 }
             }
             Action::RemoveMember(member) => {
@@ -1222,7 +1228,7 @@ impl State {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 if rule.valid_until != PERMANENT && rule.valid_until <= at {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_RULE_TERM"));
+                    return Err(Error::ManagementState(crate::ManagementStateError::Expired));
                 }
             }
             Action::RemoveAclRule(remove) => {
@@ -1242,7 +1248,7 @@ impl State {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 if rule.valid_until != PERMANENT && rule.valid_until <= at {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_RULE_TERM"));
+                    return Err(Error::ManagementState(crate::ManagementStateError::Expired));
                 }
             }
             Action::RemovePacketAclRule(remove) => {
@@ -1265,10 +1271,13 @@ impl State {
                 if put.rule.context == crate::SessionScope::Member(self.network).bytes()
                     && put.rule.init_direction != crate::firewall::Direction::LocalToRemote
                 {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_FIREWALL_DIRECTION"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "firewall direction",
+                        reason: "direction is incompatible with context",
+                    }));
                 }
                 if put.rule.valid_until != PERMANENT && put.rule.valid_until <= at {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_RULE_TERM"));
+                    return Err(Error::ManagementState(crate::ManagementStateError::Expired));
                 }
                 let current = self
                     .firewall_rule_version(&put.rule.context, &put.rule.rule)
@@ -1312,10 +1321,13 @@ impl State {
                     ));
                 }
                 if !super::codec::contains(pool.pool.address, pool.pool.prefix_len, claim.address) {
-                    return Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "address claim",
+                        reason: "address is outside the pool",
+                    }));
                 }
                 if claim.valid_until != PERMANENT && claim.valid_until <= at {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_TERM"));
+                    return Err(Error::ManagementState(crate::ManagementStateError::Expired));
                 }
                 if !self.member_active(&claim.node, at) {
                     return Err(Error::ManagementState(

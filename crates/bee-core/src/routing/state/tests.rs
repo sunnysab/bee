@@ -111,7 +111,7 @@ fn signature_membership_prefix_and_network_are_all_required() {
     // 一份签名正确但未获成员资格的记录不得被接受。
     assert!(matches!(
         routes.receive(&good, &trust(&[&local]), WALL, 0),
-        Err(Error::Invalid("ROUTE_UNAUTHORIZED_ADVERTISER"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     // 成员身份不授予前缀；未出现在授权表中的前缀被拒。
     let members = trust(&[&local, &peer, &stranger]);
@@ -125,7 +125,7 @@ fn signature_membership_prefix_and_network_are_all_required() {
             WALL,
             0
         ),
-        Err(Error::Invalid("ROUTE_UNAUTHORIZED_PREFIX"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     // 同一前缀但另一 group 同样是另一项授权。
     assert!(matches!(
@@ -138,7 +138,7 @@ fn signature_membership_prefix_and_network_are_all_required() {
             WALL,
             0
         ),
-        Err(Error::Invalid("ROUTE_UNAUTHORIZED_PREFIX"))
+        Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
     // 跨网络的记录即使签名正确也不能进入本网络视图。
     let foreign = RouteRecord::sign(
@@ -154,14 +154,16 @@ fn signature_membership_prefix_and_network_are_all_required() {
     .unwrap();
     assert!(matches!(
         routes.receive(&foreign, &members, WALL, 0),
-        Err(Error::Invalid("ROUTE_BAD_NETWORK"))
+        Err(Error::ManagementState(
+            ManagementStateError::NetworkMismatch
+        ))
     ));
     // 被篡改的签名字节必须被拒，且不能留下任何已接受状态。
     let mut corrupted = good.clone();
     *corrupted.last_mut().unwrap() ^= 1;
     assert!(matches!(
         routes.receive(&corrupted, &members, WALL, 0),
-        Err(Error::Invalid("ROUTE_BAD_SIGNATURE"))
+        Err(Error::Rpc(RpcFailure::BadSignature))
     ));
     assert!(routes.observation().candidates.is_empty());
     // 伪造广告者：以自己的身份签下他人署名，签名阶段就必须失败。
@@ -175,7 +177,7 @@ fn signature_membership_prefix_and_network_are_all_required() {
     );
     assert!(matches!(
         forged,
-        Err(Error::Invalid("ROUTE_FORGED_ADVERTISER"))
+        Err(Error::Rpc(RpcFailure::PermissionDenied))
     ));
     routes.receive(&good, &members, WALL, 0).unwrap();
     assert_eq!(routes.observation().candidates.len(), 1);
@@ -201,7 +203,7 @@ fn versions_order_expiry_withdrawal_and_restart_replay() {
     let equivocation = record(&peer, at(1, 60, 11, 0), WALL, WALL + 60);
     assert!(matches!(
         routes.receive(&equivocation, &members, WALL, 0),
-        Err(Error::Invalid("ROUTE_SEQUENCE_CONFLICT"))
+        Err(Error::Sequence(SequenceError::SequenceConflict))
     ));
     // 撤销必须是更新的版本；撤销后重放旧版本被拒。
     let withdrawal = RouteRecord::withdraw(at(2, 1, 10, 0), &peer, NET, [3; 16], WALL, WALL + 60)
@@ -212,7 +214,7 @@ fn versions_order_expiry_withdrawal_and_restart_replay() {
     assert!(routes.observation().candidates.is_empty());
     assert!(matches!(
         routes.receive(&first, &members, WALL, 0),
-        Err(Error::Invalid("ROUTE_STALE_SEQUENCE"))
+        Err(Error::Sequence(SequenceError::StaleSequence))
     ));
     // 更新版本过期删除后，旧版本仍不能复活：版本下限独立于过期。
     let newer = record(&peer, at(3, 1, 10, 0), WALL, WALL + 1);
@@ -221,7 +223,7 @@ fn versions_order_expiry_withdrawal_and_restart_replay() {
     assert!(routes.accepted.is_empty());
     assert!(matches!(
         routes.receive(&first, &members, WALL + 1, 0),
-        Err(Error::Invalid("ROUTE_STALE_SEQUENCE"))
+        Err(Error::Sequence(SequenceError::StaleSequence))
     ));
     // 跨重启：版本下限持久化后，新进程同样拒绝旧版本重放。
     let rows: Vec<_> = routes.floors().collect();
@@ -231,7 +233,7 @@ fn versions_order_expiry_withdrawal_and_restart_replay() {
     restarted.restore_floors(rows);
     assert!(matches!(
         restarted.receive(&first, &members, WALL + 1, 0),
-        Err(Error::Invalid("ROUTE_STALE_SEQUENCE"))
+        Err(Error::Sequence(SequenceError::StaleSequence))
     ));
     // 与下限同序号的记录在新进程里没有已接受内容，因此不是幂等重放。
     assert!(matches!(
@@ -241,7 +243,7 @@ fn versions_order_expiry_withdrawal_and_restart_replay() {
             WALL + 1,
             0
         ),
-        Err(Error::Invalid("ROUTE_SEQUENCE_CONFLICT"))
+        Err(Error::Sequence(SequenceError::SequenceConflict))
     ));
 }
 

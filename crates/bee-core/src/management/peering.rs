@@ -12,7 +12,10 @@ pub const MAX_PEERING_CONTENT: usize = 32;
 /// 内容库的最大编码字节数。
 pub const MAX_PEERING_CONTENT_BYTES: usize =
     6 + MAX_PEERING_CONTENT * (32 + 2 + EXPORT_DECLARATION_MAX_BYTES);
-const BAD: Error = Error::Invalid("PEERING_BAD_CONTENT_STORE");
+const BAD: Error = Error::Decode(crate::DecodeError::InvalidValue {
+    field: "peering content store",
+    reason: "invalid declaration, digest or store encoding",
+});
 
 /// 对完整的规范声明编码计算内容地址。
 pub fn peering_content_digest(bytes: &[u8]) -> [u8; 32] {

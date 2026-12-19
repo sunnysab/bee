@@ -10,8 +10,6 @@ use std::{
     str::FromStr,
 };
 
-const BAD: Error = Error::Invalid("BAD_NETWORK_CONFIG");
-
 /// A network-wide declaration, normalized and indexed by governance identifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkConfig {
@@ -49,10 +47,16 @@ impl NetworkConfig {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         }) {
-            return Err(Error::Invalid("BAD_NETWORK_CONFIG_NAME"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "network configuration name",
+                reason: "invalid length or characters",
+            }));
         }
-        if self.network == [0; 6] || self.epoch == 0 {
-            return Err(BAD);
+        if self.network == [0; 6] {
+            return Err(crate::DecodeError::ZeroField { field: "network" }.into());
+        }
+        if self.epoch == 0 {
+            return Err(crate::DecodeError::ZeroField { field: "epoch" }.into());
         }
         if self.members.values().any(|member| member.group.is_some()) {
             return Err(GovernanceError::LegacyGroupsRequireMigration.into());
@@ -128,7 +132,11 @@ fn check_entries<K: Eq, T: Clone>(
 ) -> Result<()> {
     for (id, row) in rows {
         if *id != key(row) {
-            return Err(BAD);
+            return Err(crate::DecodeError::InvalidValue {
+                field: "network configuration entry",
+                reason: "entry key does not match its value",
+            }
+            .into());
         }
         // Reuse the core structural constraints without changing its encoding or signing.
         action(row.clone()).encode()?;
@@ -220,7 +228,12 @@ pub struct Cidr {
 
 impl Cidr {
     pub fn new(address: IpAddr, prefix_len: u8) -> Result<Self> {
-        Prefix::new(address, prefix_len).ok_or(Error::Invalid("BAD_NETWORK_CONFIG_CIDR"))?;
+        Prefix::new(address, prefix_len).ok_or(Error::Decode(
+            crate::DecodeError::InvalidValue {
+                field: "network configuration CIDR",
+                reason: "invalid or noncanonical prefix",
+            },
+        ))?;
         Ok(Self {
             address,
             prefix_len,
@@ -250,7 +263,12 @@ impl Cidr {
 impl FromStr for Cidr {
     type Err = Error;
     fn from_str(text: &str) -> Result<Self> {
-        let bad = || Error::Invalid("BAD_NETWORK_CONFIG_CIDR");
+        let bad = || {
+            Error::Decode(crate::DecodeError::InvalidValue {
+                field: "network configuration CIDR",
+                reason: "invalid or noncanonical prefix",
+            })
+        };
         let (address, len) = text.split_once('/').ok_or_else(bad)?;
         Self::new(
             address.parse().map_err(|_| bad())?,
@@ -381,7 +399,10 @@ pub struct PacketPorts {
 impl PacketPorts {
     pub fn new(first: u16, last: u16) -> Result<Self> {
         if first == 0 || last < first {
-            return Err(Error::Invalid("BAD_PACKET_ACL_PORTS"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "packet ACL ports",
+                reason: "invalid port interval",
+            }));
         }
         Ok(Self { first, last })
     }
@@ -522,7 +543,10 @@ impl PacketAclSpec {
             || (PacketProto::from(self.proto) == PacketProto::Icmpv6
                 && families.contains(&Some(true)))
         {
-            return Err(Error::Invalid("BAD_PACKET_ACL_SPEC"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "packet ACL",
+                reason: "invalid rule, address family or protocol combination",
+            }));
         }
         Ok(())
     }
@@ -570,7 +594,10 @@ fn validate_packets(specs: &[PacketAclSpec]) -> Result<()> {
     for spec in specs {
         spec.validate()?;
         if !ids.insert(spec.rule) {
-            return Err(Error::Invalid("DUPLICATE_NETWORK_CONFIG_ENTRY"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "packet ACL rules",
+                reason: "duplicate rule identifier",
+            }));
         }
     }
     Ok(())
@@ -1005,14 +1032,19 @@ pub fn plan_network_declarations(
             .ip_pools
             .get(&claim.pool)
             .or_else(|| current.ip_pools.get(&claim.pool))
-            .ok_or(Error::Invalid("NETWORK_CONFIG_UNKNOWN_POOL"))?;
+            .ok_or(Error::ManagementState(
+                crate::ManagementStateError::UnknownPool,
+            ))?;
         if !desired.members.contains_key(&claim.node) {
-            return Err(Error::Invalid("NETWORK_CONFIG_UNKNOWN_MEMBER"));
+            return Err(Error::Governance(GovernanceError::UnknownMember));
         }
         if claim.realm != pool.realm
             || !Cidr::new(pool.address, pool.prefix_len)?.contains(claim.address)
         {
-            return Err(Error::Invalid("NETWORK_CONFIG_RESERVATION_OUT_OF_POOL"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "address reservation",
+                reason: "realm or address does not match pool",
+            }));
         }
     }
     // 拒绝策略先于放宽策略提交，避免规则替换时暂时扩大权限。

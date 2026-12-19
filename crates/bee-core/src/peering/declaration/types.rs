@@ -2,7 +2,7 @@ use super::NetworkPairId;
 use crate::RpcFailure;
 use crate::peering::{AddressScope, GrantPurpose, PeeringScope, effective_scope};
 use crate::{
-    Error, NetworkId, NodeId, Result,
+    DecodeError, Error, NetworkId, NodeId, Result,
     identity::{self, Identity},
     routing::CidrPrefix,
 };
@@ -14,7 +14,6 @@ const MAX_ADDRESSES: usize = 8;
 const MAX_ISSUERS: usize = 32;
 const DECL_DOMAIN: &[u8] = b"bee-peering-export-declaration-v2\0";
 const WITHDRAW_DOMAIN: &[u8] = b"bee-peering-withdrawal-v1\0";
-const BAD: Error = Error::Invalid("PEERING_BAD_DECLARATION");
 
 fn ordered<T: Ord>(items: &[T]) -> bool {
     items.windows(2).all(|v| v[0] < v[1])
@@ -29,7 +28,10 @@ fn key(public: &[u8; 32]) -> Result<()> {
 }
 fn validate_prefixes(prefixes: &[CidrPrefix]) -> Result<()> {
     if !ordered(prefixes) {
-        return Err(BAD);
+        return Err(DecodeError::Unordered {
+            field: "declaration prefixes",
+        }
+        .into());
     }
     let scope = PeeringScope {
         publisher_to_recipient: AddressScope {
@@ -47,7 +49,11 @@ fn validate_scope(scope: &AddressScope) -> Result<()> {
 }
 fn valid_ip(ip: IpAddr) -> Result<()> {
     if matches!(ip, IpAddr::V6(v) if v.to_ipv4_mapped().is_some()) {
-        return Err(BAD);
+        return Err(DecodeError::InvalidValue {
+            field: "declaration address",
+            reason: "IPv4-mapped IPv6 is not canonical",
+        }
+        .into());
     }
     validate_prefixes(&[CidrPrefix::new(ip, if ip.is_ipv4() { 32 } else { 128 })?])
 }
@@ -80,13 +86,18 @@ struct Reader<'a> {
 }
 impl<'a> Reader<'a> {
     fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let end = self.pos.checked_add(N).ok_or(BAD)?;
+        let end = self
+            .pos
+            .checked_add(N)
+            .ok_or(DecodeError::UnexpectedEof { needed: N })?;
         let value = self
             .bytes
             .get(self.pos..end)
-            .ok_or(BAD)?
+            .ok_or(DecodeError::UnexpectedEof {
+                needed: end.saturating_sub(self.bytes.len()),
+            })?
             .try_into()
-            .map_err(|_| BAD)?;
+            .expect("checked field width");
         self.pos = end;
         Ok(value)
     }
@@ -96,7 +107,11 @@ impl<'a> Reader<'a> {
     fn count(&mut self, max: usize) -> Result<usize> {
         let n = self.byte()? as usize;
         if n > max {
-            return Err(BAD);
+            return Err(DecodeError::OutOfRange {
+                field: "declaration item count",
+                actual: n as u64,
+            }
+            .into());
         }
         Ok(n)
     }
@@ -107,9 +122,18 @@ impl<'a> Reader<'a> {
         let family = self.byte()?;
         let raw = Ipv6Addr::from(self.take::<16>()?);
         match family {
-            4 => Ok(IpAddr::V4(raw.to_ipv4_mapped().ok_or(BAD)?)),
+            4 => Ok(IpAddr::V4(raw.to_ipv4_mapped().ok_or(
+                DecodeError::InvalidValue {
+                    field: "declaration address",
+                    reason: "IPv4 address must use IPv4-mapped encoding",
+                },
+            )?)),
             6 if raw.to_ipv4_mapped().is_none() => Ok(IpAddr::V6(raw)),
-            _ => Err(BAD),
+            _ => Err(DecodeError::InvalidValue {
+                field: "declaration address",
+                reason: "unknown family or IPv4-mapped IPv6 address",
+            }
+            .into()),
         }
     }
     fn prefixes(&mut self) -> Result<Vec<CidrPrefix>> {
@@ -130,7 +154,7 @@ impl<'a> Reader<'a> {
     }
     fn done(&self) -> Result<()> {
         if self.pos != self.bytes.len() {
-            Err(BAD)
+            Err(DecodeError::TrailingBytes(self.bytes.len() - self.pos).into())
         } else {
             Ok(())
         }
@@ -142,12 +166,21 @@ fn input(domain: &[u8], body: &[u8]) -> Vec<u8> {
     out
 }
 fn check_length(bytes: &[u8], magic: &[u8; 4]) -> Result<()> {
-    if bytes.len() < 5
-        || bytes.len() > EXPORT_DECLARATION_MAX_BYTES
-        || &bytes[..4] != magic
-        || bytes[4] != 1
-    {
-        return Err(BAD);
+    if bytes.len() < 5 || bytes.len() > EXPORT_DECLARATION_MAX_BYTES {
+        return Err(DecodeError::OutOfRange {
+            field: "declaration length",
+            actual: bytes.len() as u64,
+        }
+        .into());
+    }
+    if &bytes[..4] != magic {
+        return Err(DecodeError::InvalidMagic {
+            field: "declaration",
+        }
+        .into());
+    }
+    if bytes[4] != 1 {
+        return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
     }
     Ok(())
 }
@@ -170,7 +203,11 @@ impl GatewayEntry {
             || self.endpoints.len() > MAX_ADDRESSES
             || !ordered(&self.endpoints)
         {
-            return Err(BAD);
+            return Err(DecodeError::InvalidValue {
+                field: "gateway entry",
+                reason: "identity, address count, or canonical ordering is invalid",
+            }
+            .into());
         }
         if self
             .own_member_addresses
@@ -185,7 +222,11 @@ impl GatewayEntry {
                 .count()
                 > 1
         {
-            return Err(BAD);
+            return Err(DecodeError::InvalidValue {
+                field: "gateway member addresses",
+                reason: "at most one address per family is allowed",
+            }
+            .into());
         }
         for &ip in &self.own_member_addresses {
             valid_ip(ip)?;
@@ -195,7 +236,11 @@ impl GatewayEntry {
             if endpoint.port() == 0
                 || matches!(endpoint, SocketAddr::V6(v) if v.scope_id() != 0 || v.flowinfo() != 0)
             {
-                return Err(BAD);
+                return Err(DecodeError::InvalidValue {
+                    field: "gateway endpoint",
+                    reason: "port must be nonzero and IPv6 scope and flow must be zero",
+                }
+                .into());
             }
         }
         validate_prefixes(&self.ranges)
@@ -302,7 +347,11 @@ impl ExportDeclaration {
             || self.credential_issuers.len() > MAX_ISSUERS
             || !ordered(&self.credential_issuers)
         {
-            return Err(BAD);
+            return Err(DecodeError::InvalidValue {
+                field: "export declaration",
+                reason: "invalid version, lifetime, count, or canonical ordering",
+            }
+            .into());
         }
         for gateway in &self.gateways {
             gateway.validate()?;
@@ -340,7 +389,11 @@ impl ExportDeclaration {
         self.validate()?;
         let body = self.body();
         if body.len() + 64 > EXPORT_DECLARATION_MAX_BYTES {
-            return Err(BAD);
+            return Err(DecodeError::OutOfRange {
+                field: "export declaration length",
+                actual: (body.len() + 64) as u64,
+            }
+            .into());
         }
         self.signature = issuer.sign(&input(DECL_DOMAIN, &body));
         Ok(self)
@@ -349,7 +402,11 @@ impl ExportDeclaration {
         self.validate()?;
         let mut out = self.body();
         if out.len() + 64 > EXPORT_DECLARATION_MAX_BYTES {
-            return Err(BAD);
+            return Err(DecodeError::OutOfRange {
+                field: "export declaration length",
+                actual: (out.len() + 64) as u64,
+            }
+            .into());
         }
         out.extend(self.signature);
         Ok(out)
@@ -369,7 +426,13 @@ impl ExportDeclaration {
         let direction = match r.byte()? {
             1 => GrantPurpose::PublisherToRecipient,
             2 => GrantPurpose::RecipientToPublisher,
-            _ => return Err(BAD),
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    field: "export direction",
+                    reason: "unknown direction",
+                }
+                .into());
+            }
         };
         let n = r.count(MAX_GATEWAYS)?;
         let mut gateways = Vec::with_capacity(n);
@@ -412,12 +475,18 @@ impl ExportDeclaration {
     ) -> Result<()> {
         self.validate()?;
         let body = self.body();
-        if body.len() + 64 > EXPORT_DECLARATION_MAX_BYTES
-            || self.publisher != expected_publisher
+        if body.len() + 64 > EXPORT_DECLARATION_MAX_BYTES {
+            return Err(DecodeError::OutOfRange {
+                field: "export declaration length",
+                actual: (body.len() + 64) as u64,
+            }
+            .into());
+        }
+        if self.publisher != expected_publisher
             || self.recipient != expected_recipient
             || !(self.not_before..self.expires).contains(&now)
         {
-            return Err(BAD);
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
         identity::verify_signature(&self.issuer, &input(DECL_DOMAIN, &body), &self.signature)
     }
@@ -451,7 +520,11 @@ impl Withdrawal {
             || matches!(self.target, WithdrawalTarget::Pair)
                 && (!self.scope.sources.is_empty() || !self.scope.destinations.is_empty())
         {
-            return Err(BAD);
+            return Err(DecodeError::InvalidValue {
+                field: "peering withdrawal",
+                reason: "invalid pair, target, revision, or pair-wide scope",
+            }
+            .into());
         }
         validate_scope(&self.scope)
     }
@@ -500,7 +573,13 @@ impl Withdrawal {
             1 => WithdrawalTarget::Gateway(id),
             2 => WithdrawalTarget::Issuer(id),
             3 if id == [0; 32] => WithdrawalTarget::Pair,
-            _ => return Err(BAD),
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    field: "withdrawal target",
+                    reason: "unknown target or nonzero pair target ID",
+                }
+                .into());
+            }
         };
         let generation = r.number()?;
         let sequence = r.number()?;
@@ -538,14 +617,14 @@ impl Withdrawal {
             || self.sequence <= after_sequence
             || !authorized_issuers.contains(&self.issuer)
         {
-            return Err(BAD);
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
         for (new, old) in [
             (&self.scope.sources, &previous.sources),
             (&self.scope.destinations, &previous.destinations),
         ] {
             if new.iter().any(|p| !old.iter().any(|o| o.covers(p))) {
-                return Err(BAD);
+                return Err(Error::Rpc(RpcFailure::PeeringDenied));
             }
         }
         identity::verify_signature(

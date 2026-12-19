@@ -1,7 +1,5 @@
 use super::{NetworkPairId, PeerContextId};
-use crate::{Error, NetworkId, NodeId, Result};
-
-const BAD: Error = Error::Invalid("PEERING_BAD_LINK");
+use crate::{DecodeError, NetworkId, NodeId, Result};
 /// 链路身份的编码长度。
 pub const PEER_LINK_ID_BYTES: usize = 32 * 5 + 6 * 2 + 2;
 /// 会话实例的编码长度。
@@ -22,7 +20,11 @@ impl Role {
         match value {
             1 => Ok(Self::Member),
             2 => Ok(Self::Gateway),
-            _ => Err(BAD),
+            _ => Err(DecodeError::OutOfRange {
+                field: "peering role",
+                actual: value as u64,
+            }
+            .into()),
         }
     }
 }
@@ -55,7 +57,11 @@ impl PeerLinkId {
             || [self.local_node, self.remote_node].contains(&[0; 32])
             || self.local_node == self.remote_node
         {
-            return Err(BAD);
+            return Err(DecodeError::InvalidValue {
+                field: "peering link identities",
+                reason: "pair must match roots and networks and nodes must be distinct",
+            }
+            .into());
         }
         Ok(())
     }
@@ -104,19 +110,24 @@ impl PeerLinkId {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != PEER_LINK_ID_BYTES {
-            return Err(BAD);
+            return Err(crate::DecodeError::length(
+                "peering link",
+                PEER_LINK_ID_BYTES,
+                bytes.len(),
+            )
+            .into());
         }
-        let local_network = bytes[32..38].try_into().map_err(|_| BAD)?;
-        let remote_network = bytes[70..76].try_into().map_err(|_| BAD)?;
-        let pair = NetworkPairId::from_bytes(bytes[..32].try_into().map_err(|_| BAD)?);
+        let local_network = bytes[32..38].try_into().expect("checked link length");
+        let remote_network = bytes[70..76].try_into().expect("checked link length");
+        let pair = NetworkPairId::from_bytes(bytes[..32].try_into().expect("checked link length"));
         let link = Self {
             pair,
             local_network,
             remote_network,
-            local_root: bytes[38..70].try_into().map_err(|_| BAD)?,
-            remote_root: bytes[76..108].try_into().map_err(|_| BAD)?,
-            local_node: bytes[108..140].try_into().map_err(|_| BAD)?,
-            remote_node: bytes[140..172].try_into().map_err(|_| BAD)?,
+            local_root: bytes[38..70].try_into().expect("checked link length"),
+            remote_root: bytes[76..108].try_into().expect("checked link length"),
+            local_node: bytes[108..140].try_into().expect("checked link length"),
+            remote_node: bytes[140..172].try_into().expect("checked link length"),
             local_role: Role::decode(bytes[172])?,
             remote_role: Role::decode(bytes[173])?,
         };
@@ -136,7 +147,11 @@ pub struct SessionInstance {
 impl SessionInstance {
     pub fn encode(&self) -> Result<[u8; SESSION_INSTANCE_BYTES]> {
         if self.handshake_id == [0; 16] || self.epoch == [0; 16] {
-            return Err(BAD);
+            return Err(DecodeError::InvalidValue {
+                field: "peering session instance",
+                reason: "handshake ID and epoch must be nonzero",
+            }
+            .into());
         }
         let mut out = [0; SESSION_INSTANCE_BYTES];
         out[..PEER_LINK_ID_BYTES].copy_from_slice(&self.link.encode()?);
@@ -147,19 +162,28 @@ impl SessionInstance {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != SESSION_INSTANCE_BYTES {
-            return Err(BAD);
+            return Err(crate::DecodeError::length(
+                "peering session instance",
+                SESSION_INSTANCE_BYTES,
+                bytes.len(),
+            )
+            .into());
         }
         let instance = Self {
             link: PeerLinkId::decode(&bytes[..PEER_LINK_ID_BYTES])?,
             handshake_id: bytes[PEER_LINK_ID_BYTES..PEER_LINK_ID_BYTES + 16]
                 .try_into()
-                .map_err(|_| BAD)?,
+                .expect("checked session instance length"),
             epoch: bytes[PEER_LINK_ID_BYTES + 16..]
                 .try_into()
-                .map_err(|_| BAD)?,
+                .expect("checked session instance length"),
         };
         if instance.handshake_id == [0; 16] || instance.epoch == [0; 16] {
-            return Err(BAD);
+            return Err(DecodeError::InvalidValue {
+                field: "peering session instance",
+                reason: "handshake ID and epoch must be nonzero",
+            }
+            .into());
         }
         Ok(instance)
     }

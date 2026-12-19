@@ -4,7 +4,7 @@
 use super::{ExportDeclaration, NetworkPairId, scope};
 use crate::RpcFailure;
 use crate::{
-    Error, NodeId, Result,
+    DecodeError, Error, NodeId, Result,
     identity::{self, Identity},
     management::{OpId, PeeringApproval, State, peering_content_digest},
     routing::CidrPrefix,
@@ -19,7 +19,6 @@ const REVOKE: &[u8; 5] = b"PTR1\x01";
 const REVOKE_DOMAIN: &[u8] = b"bee-transit-revocation-v1\0";
 const WITHDRAW_DOMAIN: &[u8] = b"bee-transit-withdrawal-v1\0";
 pub const TRANSIT_WITHDRAWAL_BYTES: usize = WITHDRAW.len() + 32 + 64;
-const BAD: Error = Error::Invalid("PEERING_BAD_TRANSIT_GRANT");
 const SCOPE_BYTES: usize = 32 * 3 + 18 * 2;
 pub const TRANSIT_GRANT_BYTES: usize = HEADER.len() + SCOPE_BYTES + 32 * 2 + 8 * 4 + 64;
 pub const TRANSIT_GRANT_MAX_TTL_SECS: u64 = 300;
@@ -86,7 +85,11 @@ impl TransitScope {
             || [self.audience, self.declaration].contains(&[0; 32])
             || self.source.addr().is_ipv4() != self.destination.addr().is_ipv4()
         {
-            return Err(BAD);
+            return Err(DecodeError::InvalidValue {
+                field: "transit scope",
+                reason: "identities must be nonzero and address families must match",
+            }
+            .into());
         }
         scope::validate(&[self.source])?;
         scope::validate(&[self.destination])
@@ -186,12 +189,16 @@ impl TransitGrant {
             || self.expires <= self.not_before
             || self.expires - self.not_before > TRANSIT_GRANT_MAX_TTL_SECS
         {
-            return Err(BAD);
+            return Err(DecodeError::InvalidValue {
+                field: "transit grant lifetime and revisions",
+                reason: "revisions and start time must be nonzero and lifetime must be positive and bounded",
+            }.into());
         }
         for public in [&self.subject, &self.issuer] {
-            let key = ed25519_dalek::VerifyingKey::from_bytes(public).map_err(|_| BAD)?;
+            let key = ed25519_dalek::VerifyingKey::from_bytes(public)
+                .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
             if key.is_weak() {
-                return Err(BAD);
+                return Err(Error::Rpc(RpcFailure::BadPublicKey));
             }
         }
         Ok(())
@@ -249,11 +256,26 @@ impl TransitGrant {
 
     /// 仅检查固定布局及字段规范性。接纳凭证须调用 `authorize`。
     pub fn decode(mut bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != TRANSIT_GRANT_BYTES || !bytes.starts_with(HEADER) {
-            return Err(Error::Invalid("PEERING_BAD_TRANSIT_LENGTH"));
+        if bytes.len() != TRANSIT_GRANT_BYTES {
+            return Err(crate::DecodeError::length(
+                "transit grant",
+                TRANSIT_GRANT_BYTES,
+                bytes.len(),
+            )
+            .into());
+        }
+        if !bytes.starts_with(HEADER) {
+            return Err(crate::DecodeError::InvalidMagic {
+                field: "transit grant",
+            }
+            .into());
         }
         fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
-            let (field, rest) = bytes.split_first_chunk().ok_or(BAD)?;
+            let (field, rest) = bytes
+                .split_first_chunk()
+                .ok_or(DecodeError::UnexpectedEof {
+                    needed: N.saturating_sub(bytes.len()),
+                })?;
             *bytes = rest;
             Ok(*field)
         }
@@ -261,9 +283,18 @@ impl TransitGrant {
             let [family] = take(bytes)?;
             let ip = Ipv6Addr::from(take::<16>(bytes)?);
             let addr = match family {
-                4 => IpAddr::V4(ip.to_ipv4_mapped().ok_or(BAD)?),
+                4 => IpAddr::V4(ip.to_ipv4_mapped().ok_or(DecodeError::InvalidValue {
+                    field: "transit prefix address",
+                    reason: "IPv4 address must use IPv4-mapped encoding",
+                })?),
                 6 if ip.to_ipv4_mapped().is_none() => IpAddr::V6(ip),
-                _ => return Err(BAD),
+                _ => {
+                    return Err(DecodeError::InvalidValue {
+                        field: "transit prefix address",
+                        reason: "unknown family or IPv4-mapped IPv6 address",
+                    }
+                    .into());
+                }
             };
             CidrPrefix::new(addr, take::<1>(bytes)?[0])
         }
@@ -331,7 +362,7 @@ impl TransitGrant {
             return Err(Error::Rpc(RpcFailure::TransitIssuerDenied));
         }
         if self.scope.pair != expected.scope.pair || self.scope.peering() != peering {
-            return Err(Error::Invalid("TRANSIT_PEERING_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitScopeDenied));
         }
         if self.scope != expected.scope {
             return Err(Error::Rpc(RpcFailure::TransitScopeDenied));
@@ -348,10 +379,10 @@ impl TransitGrant {
             return Err(Error::Rpc(RpcFailure::TransitTimeDenied));
         }
         if !self.scope.source.contains(source) {
-            return Err(Error::Invalid("TRANSIT_SOURCE_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitScopeDenied));
         }
         if !self.scope.destination.contains(destination) {
-            return Err(Error::Invalid("TRANSIT_DESTINATION_DENIED"));
+            return Err(Error::Rpc(RpcFailure::TransitScopeDenied));
         }
         Ok(())
     }
@@ -377,11 +408,22 @@ impl TransitQuery {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let body = bytes.strip_prefix(QUERY).ok_or(BAD)?;
-        let (key, rest) = body.split_first_chunk().ok_or(BAD)?;
-        let revision = u64::from_be_bytes(rest.try_into().map_err(|_| BAD)?);
+        let body = bytes.strip_prefix(QUERY).ok_or(DecodeError::InvalidMagic {
+            field: "transit query",
+        })?;
+        let (key, rest) = body.split_first_chunk().ok_or(DecodeError::UnexpectedEof {
+            needed: 32usize.saturating_sub(body.len()),
+        })?;
+        let revision = u64::from_be_bytes(
+            rest.try_into()
+                .map_err(|_| DecodeError::length("transit query revision", 8, rest.len()))?,
+        );
         if revision == 0 || *key == [0; 32] {
-            return Err(BAD);
+            return Err(DecodeError::InvalidValue {
+                field: "transit query",
+                reason: "approval key and revision must be nonzero",
+            }
+            .into());
         }
         Ok(Self {
             key: *key,
@@ -477,12 +519,19 @@ impl TransitWithdrawal {
         let root = bytes.starts_with(REVOKE);
         let body = bytes
             .strip_prefix(if root { REVOKE } else { WITHDRAW })
-            .ok_or(BAD)?;
-        let (authorization, signature) = body.split_first_chunk().ok_or(BAD)?;
+            .ok_or(DecodeError::InvalidMagic {
+                field: "transit withdrawal",
+            })?;
+        let (authorization, signature) =
+            body.split_first_chunk().ok_or(DecodeError::UnexpectedEof {
+                needed: 32usize.saturating_sub(body.len()),
+            })?;
         Ok(Self {
             root,
             authorization: *authorization,
-            signature: signature.try_into().map_err(|_| BAD)?,
+            signature: signature.try_into().map_err(|_| {
+                DecodeError::length("transit withdrawal signature", 64, signature.len())
+            })?,
         })
     }
 }

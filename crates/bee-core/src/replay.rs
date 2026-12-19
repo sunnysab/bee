@@ -14,7 +14,10 @@ impl Replay {
     /// Configuration is local and bounded; it never comes from an input packet.
     pub(crate) fn new(bits: usize) -> crate::Result<Self> {
         if !(64..=65536).contains(&bits) || !bits.is_multiple_of(64) {
-            return Err(crate::Error::Invalid("BAD_REPLAY_WINDOW"));
+            return Err(crate::Error::Decode(crate::DecodeError::InvalidValue {
+                field: "replay window",
+                reason: "must be a multiple of 64 between 64 and 65536 bits",
+            }));
         }
         Ok(Self {
             highest: 0,
@@ -42,14 +45,22 @@ impl Replay {
     #[cfg(target_os = "linux")]
     pub(crate) fn read_window(&mut self, input: &[u8]) -> crate::Result<()> {
         if input.len() != (1 + self.bits.len()) * 8 {
-            return Err(crate::Error::Invalid("DCO_WINDOW_SIZE"));
+            return Err(crate::DecodeError::length(
+                "replay window",
+                (1 + self.bits.len()) * 8,
+                input.len(),
+            )
+            .into());
         }
         self.highest = u64::from_be_bytes(input[..8].try_into().expect("窗口上界"));
         for (word, bytes) in self.bits.iter_mut().zip(input[8..].as_chunks::<8>().0) {
             *word = u64::from_be_bytes(*bytes);
         }
         if self.highest != 0 && self.allows(self.highest) {
-            return Err(crate::Error::Invalid("DCO_WINDOW_INVALID"));
+            return Err(crate::Error::Decode(crate::DecodeError::InvalidValue {
+                field: "replay window",
+                reason: "highest counter is not marked as received",
+            }));
         }
         Ok(())
     }
@@ -74,7 +85,10 @@ mod tests {
         for bits in [0, 1, 63, 65, 65537, usize::MAX] {
             assert!(matches!(
                 Replay::new(bits),
-                Err(crate::Error::Invalid("BAD_REPLAY_WINDOW"))
+                Err(crate::Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "replay window",
+                    reason: "must be a multiple of 64 between 64 and 65536 bits"
+                }))
             ));
         }
         for bits in [64, 2048, 4096, 65536] {

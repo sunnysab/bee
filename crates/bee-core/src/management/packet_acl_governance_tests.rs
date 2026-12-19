@@ -462,7 +462,10 @@ fn firewall_governance_rejects_echo_reply_rules() {
                 claims(1, OpId::NONE, vec![]),
                 Action::PutFirewallRule(put.clone())
             ),
-            Err(Error::Invalid("MANAGEMENT_BAD_FIREWALL_RULE"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "firewall rule",
+                ..
+            }))
         ));
         put.rule.icmp_type = request;
         apply(

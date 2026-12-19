@@ -57,7 +57,10 @@ struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if n > self.0.len() {
-            return Err(Error::Invalid("MANAGEMENT_TRUNCATED_CHECKPOINT"));
+            return Err(crate::DecodeError::UnexpectedEof {
+                needed: n - self.0.len(),
+            }
+            .into());
         }
         let (value, rest) = self.0.split_at(n);
         self.0 = rest;
@@ -96,8 +99,7 @@ fn verify_signature(root: &[u8; 32], domain: &[u8], bytes: &[u8]) -> Result<()> 
     let end = bytes.len() - 64;
     let mut input = domain.to_vec();
     input.extend(&bytes[..end]);
-    let key =
-        VerifyingKey::from_bytes(root).map_err(|_| Error::Invalid("MANAGEMENT_BAD_ROOT_KEY"))?;
+    let key = VerifyingKey::from_bytes(root).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
     let signature = Signature::from_slice(&bytes[end..])
         .map_err(|_| Error::Rpc(RpcFailure::ManagementBadSignature))?;
     key.verify_strict(&input, &signature)
@@ -160,7 +162,10 @@ impl State {
     pub fn verify_checkpoint(&self, bytes: &[u8]) -> Result<(u64, CommitId, [u8; 32])> {
         ensure(bytes.len() == 156 && &bytes[..4] == b"CKPT")?;
         if bytes[4..6] != SNAPSHOT_SCHEMA.to_be_bytes() {
-            return Err(Error::Invalid("MANAGEMENT_BAD_CHECKPOINT_SCHEMA"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "checkpoint schema",
+                reason: "unsupported schema",
+            }));
         }
         verify_signature(&self.root, CHECKPOINT_DOMAIN, bytes)?;
         // The schema was validated above; start after its two bytes.
@@ -214,7 +219,10 @@ impl State {
     ) -> Result<Self> {
         ensure((128..=MAX_SNAPSHOT).contains(&bytes.len()) && &bytes[..4] == b"SNAP")?;
         if bytes[4..6] != SNAPSHOT_SCHEMA.to_be_bytes() {
-            return Err(Error::Invalid("MANAGEMENT_BAD_SNAPSHOT_SCHEMA"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "snapshot schema",
+                reason: "unsupported schema",
+            }));
         }
         verify_signature(&root, SNAPSHOT_DOMAIN, bytes)?;
         // The schema was validated above; start after its two bytes.
@@ -252,7 +260,7 @@ impl State {
             let known = self
                 .authors
                 .get(author)
-                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
             for (seq, id) in sequences {
                 ensure(known.get(seq) == Some(id))?;
             }
@@ -264,7 +272,7 @@ impl State {
             let new = self
                 .capabilities
                 .get(id)
-                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
             ensure(new.grant == old.grant && new.proof == old.proof && new.author == old.author)?;
             ensure(old.revoked.is_none() || old.revoked == new.revoked)?;
         }
@@ -329,7 +337,7 @@ impl State {
             let new = self
                 .members
                 .get(id)
-                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
             self.latest(
                 old.op,
                 old.removed,
@@ -342,7 +350,7 @@ impl State {
             let new = self
                 .rules
                 .get(id)
-                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
             self.latest(
                 old.op,
                 old.deleted,
@@ -355,7 +363,7 @@ impl State {
             let new = self
                 .packet_rules
                 .get(id)
-                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
             self.latest(
                 old.op,
                 old.deleted,
@@ -368,14 +376,14 @@ impl State {
             let new = self
                 .firewall_rules
                 .get(key)
-                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
             self.latest(old.op, old.deleted, new.op, new.deleted, old.put == new.put)?;
         }
         for (id, old) in &previous.claims {
             let new = self
                 .claims
                 .get(id)
-                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
             self.latest(
                 old.op,
                 old.released,
@@ -388,28 +396,28 @@ impl State {
             let new = self
                 .pools
                 .get(id)
-                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
             self.latest(old.op, None, new.op, None, old.pool == new.pool)?;
         }
         for (id, old) in &previous.guests {
             let new = self
                 .guests
                 .get(id)
-                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
             self.latest(old.op, None, new.op, None, old.policy == new.policy)?;
         }
         for (id, old) in &previous.connectivity {
             let new = self
                 .connectivity
                 .get(id)
-                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
             self.latest(old.op, None, new.op, None, old.policy == new.policy)?;
         }
         for (key, old) in &previous.path_policies {
             let new = self
                 .path_policies
                 .get(key)
-                .ok_or(Error::Invalid("MANAGEMENT_STATE_FLOOR_DROPPED"))?;
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
             self.latest(
                 old.op,
                 old.deleted,
@@ -561,7 +569,12 @@ impl State {
                 1 => DiagnosticKind::RootEquivocation,
                 2 => DiagnosticKind::AuthorEquivocation,
                 3 => DiagnosticKind::Capacity,
-                _ => return Err(Error::Invalid("MANAGEMENT_BAD_DIAGNOSTIC")),
+                _ => {
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "checkpoint diagnostic",
+                        reason: "unknown diagnostic kind",
+                    }));
+                }
             };
             state.diagnostics.push(Diagnostic {
                 kind,

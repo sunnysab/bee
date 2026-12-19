@@ -6,7 +6,7 @@
 //! This module makes no OS routing changes and does not perform masquerading.
 
 use crate::{
-    Error, NetworkId, NodeId, Result,
+    DecodeError, Error, ManagementStateError, NetworkId, NodeId, Result, RpcFailure,
     identity::{Identity, node_id},
     prefix::{Prefix, address_bits},
 };
@@ -26,7 +26,10 @@ impl CidrPrefix {
     pub fn new(addr: IpAddr, len: u8) -> Result<Self> {
         Prefix::new(addr, len)
             .map(Self)
-            .ok_or(Error::Invalid("ROUTE_BAD_PREFIX"))
+            .ok_or(Error::Decode(DecodeError::InvalidValue {
+                field: "route prefix",
+                reason: "noncanonical address or prefix length",
+            }))
     }
 
     pub fn addr(&self) -> IpAddr {
@@ -109,7 +112,10 @@ impl AdvertiseGroup {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         {
-            return Err(Error::Invalid("ROUTE_BAD_GROUP"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "route group",
+                reason: "expected 1 to 32 ASCII letters, digits, dots, underscores, or hyphens",
+            }));
         }
         Ok(Self(name.to_owned()))
     }
@@ -168,22 +174,51 @@ impl RouteAdvertisement {
 
     /// Rejects noncanonical fields, unknown flags, and truncated or trailing bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if !(ADV_HEADER_BYTES..=MAX_ADV_BYTES).contains(&bytes.len()) || &bytes[..4] != ADV_MAGIC {
-            return Err(Error::Invalid("ROUTE_BAD_ADVERTISEMENT"));
+        if !(ADV_HEADER_BYTES..=MAX_ADV_BYTES).contains(&bytes.len()) {
+            return Err(DecodeError::OutOfRange {
+                field: "route advertisement length",
+                actual: bytes.len() as u64,
+            }
+            .into());
+        }
+        if &bytes[..4] != ADV_MAGIC {
+            return Err(DecodeError::InvalidMagic {
+                field: "route advertisement",
+            }
+            .into());
         }
         let addr_bytes = match bytes[4] {
             4 => 4,
             6 => 16,
-            _ => return Err(Error::Invalid("ROUTE_BAD_FAMILY")),
+            _ => {
+                return Err(Error::Decode(DecodeError::OutOfRange {
+                    field: "route address family",
+                    actual: u64::from(bytes[4]),
+                }));
+            }
         };
         let flags = bytes[6];
         if flags & !0b11 != 0 {
-            return Err(Error::Invalid("ROUTE_BAD_FLAGS"));
+            return Err(Error::Decode(DecodeError::UnknownBits {
+                field: "route advertisement flags",
+            }));
         }
         let group_len = usize::from(bytes[7]);
         let group_offset = ADV_HEADER_BYTES + addr_bytes;
-        if !(1..=MAX_GROUP_BYTES).contains(&group_len) || bytes.len() != group_offset + group_len {
-            return Err(Error::Invalid("ROUTE_BAD_ADVERTISEMENT_LENGTH"));
+        if !(1..=MAX_GROUP_BYTES).contains(&group_len) {
+            return Err(DecodeError::OutOfRange {
+                field: "route group length",
+                actual: group_len as u64,
+            }
+            .into());
+        }
+        if bytes.len() != group_offset + group_len {
+            return Err(DecodeError::length(
+                "route advertisement",
+                group_offset + group_len,
+                bytes.len(),
+            )
+            .into());
         }
         let addr = &bytes[ADV_HEADER_BYTES..group_offset];
         let addr = if addr_bytes == 4 {
@@ -191,8 +226,12 @@ impl RouteAdvertisement {
         } else {
             Ipv6Addr::from(<[u8; 16]>::try_from(addr).expect("checked IPv6 size")).into()
         };
-        let group = std::str::from_utf8(&bytes[group_offset..])
-            .map_err(|_| Error::Invalid("ROUTE_BAD_GROUP"))?;
+        let group = std::str::from_utf8(&bytes[group_offset..]).map_err(|_| {
+            Error::Decode(DecodeError::InvalidValue {
+                field: "route group",
+                reason: "expected 1 to 32 ASCII letters, digits, dots, underscores, or hyphens",
+            })
+        })?;
         Ok(Self {
             prefix: CidrPrefix::new(addr, bytes[5])?,
             advertiser: bytes[26..58].try_into().expect("fixed advertiser field"),
@@ -303,7 +342,7 @@ impl RouteRecord {
         };
         record.check_window()?;
         if node_id(&record.publisher) != record.advertisement.advertiser {
-            return Err(Error::Invalid("ROUTE_FORGED_ADVERTISER"));
+            return Err(Error::Rpc(RpcFailure::PermissionDenied));
         }
         let mut input = ROUTE_RECORD_DOMAIN.to_vec();
         input.extend(record.unsigned()?);
@@ -317,18 +356,28 @@ impl RouteRecord {
 
     fn check_window(&self) -> Result<()> {
         if self.expires <= self.issued {
-            return Err(Error::Invalid("ROUTE_BAD_VALIDITY_WINDOW"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "route validity window",
+                reason: "expiry must follow issuance",
+            }));
         }
         if self.expires - self.issued > MAX_ADVERTISEMENT_TTL_SECS {
-            return Err(Error::Invalid("ROUTE_TTL_TOO_LONG"));
+            return Err(Error::Decode(DecodeError::OutOfRange {
+                field: "route validity duration",
+                actual: self.expires - self.issued,
+            }));
         }
         Ok(())
     }
 
     fn unsigned(&self) -> Result<Vec<u8>> {
         let advertisement = self.advertisement.encode();
-        let length =
-            u16::try_from(advertisement.len()).map_err(|_| Error::Invalid("ROUTE_BAD_LENGTH"))?;
+        let length = u16::try_from(advertisement.len()).map_err(|_| {
+            Error::Decode(DecodeError::OutOfRange {
+                field: "route advertisement length",
+                actual: advertisement.len() as u64,
+            })
+        })?;
         let mut out = Vec::with_capacity(ROUTE_RECORD_HEADER + advertisement.len());
         out.extend(ROUTE_RECORD_MAGIC);
         out.push(ROUTE_RECORD_VERSION);
@@ -352,19 +401,39 @@ impl RouteRecord {
     /// Rejects unknown flags, foreign magic/version, truncated fields and trailing bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < ROUTE_RECORD_HEADER + 64 || bytes.len() > MAX_ROUTE_RECORD_BYTES {
-            return Err(Error::Invalid("ROUTE_BAD_RECORD_LENGTH"));
+            return Err(DecodeError::OutOfRange {
+                field: "route record length",
+                actual: bytes.len() as u64,
+            }
+            .into());
         }
-        if bytes[..4] != ROUTE_RECORD_MAGIC || bytes[4] != ROUTE_RECORD_VERSION {
-            return Err(Error::Invalid("ROUTE_BAD_RECORD_MAGIC"));
+        if bytes[..4] != ROUTE_RECORD_MAGIC {
+            return Err(DecodeError::InvalidMagic {
+                field: "route record",
+            }
+            .into());
+        }
+        if bytes[4] != ROUTE_RECORD_VERSION {
+            return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
         }
         let flags = bytes[75];
         if flags & !1 != 0 {
-            return Err(Error::Invalid("ROUTE_BAD_RECORD_FLAGS"));
+            return Err(Error::Decode(DecodeError::UnknownBits {
+                field: "route record flags",
+            }));
         }
         let advertisement_len = usize::from(u16::from_be_bytes([bytes[76], bytes[77]]));
         let signature_offset = ROUTE_RECORD_HEADER + advertisement_len;
-        if advertisement_len == 0 || signature_offset + 64 != bytes.len() {
-            return Err(Error::Invalid("ROUTE_BAD_RECORD_LENGTH"));
+        if advertisement_len == 0 {
+            return Err(DecodeError::ZeroField {
+                field: "route advertisement length",
+            }
+            .into());
+        }
+        if signature_offset + 64 != bytes.len() {
+            return Err(
+                DecodeError::length("route record", signature_offset + 64, bytes.len()).into(),
+            );
         }
         Ok(Self {
             network: bytes[5..11].try_into().expect("fixed network field"),
@@ -386,22 +455,23 @@ impl RouteRecord {
     /// remain the caller's decision: a valid signature never grants either.
     pub fn verify_origin(&self, network: NetworkId, wall: u64) -> Result<()> {
         if self.network != network {
-            return Err(Error::Invalid("ROUTE_BAD_NETWORK"));
+            return Err(Error::ManagementState(
+                ManagementStateError::NetworkMismatch,
+            ));
         }
         if self.advertisement.advertiser != node_id(&self.publisher) {
-            return Err(Error::Invalid("ROUTE_FORGED_ADVERTISER"));
+            return Err(Error::Rpc(RpcFailure::PermissionDenied));
         }
         self.check_window()?;
         if self.issued > wall.saturating_add(ADVERTISEMENT_CLOCK_SKEW_SECS) {
-            return Err(Error::Invalid("ROUTE_ISSUED_IN_FUTURE"));
+            return Err(Error::ManagementState(ManagementStateError::IssuedInFuture));
         }
         if self.expires <= wall {
-            return Err(Error::Invalid("ROUTE_ADVERTISEMENT_EXPIRED"));
+            return Err(Error::ManagementState(ManagementStateError::Expired));
         }
         let mut input = ROUTE_RECORD_DOMAIN.to_vec();
         input.extend(self.unsigned()?);
         crate::identity::verify_signature(&self.publisher, &input, &self.signature)
-            .map_err(|_| Error::Invalid("ROUTE_BAD_SIGNATURE"))
     }
 }
 

@@ -37,7 +37,9 @@ impl Occupancy {
     /// 仅适用于能证明此前没有跨网签发的新网络。
     pub fn new(network: NetworkId) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Invalid("PEERING_BAD_NETWORK"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "peering network",
+            }));
         }
         Ok(Self {
             network,
@@ -64,8 +66,14 @@ impl Occupancy {
     where
         F: FnOnce(&[u8]) -> Result<()>,
     {
-        if wall < self.wall || expires <= wall || expires == u64::MAX || issuance_id == [0; 32] {
-            return Err(Error::Invalid("PEERING_BAD_ISSUANCE"));
+        if wall < self.wall {
+            return Err(Error::Rpc(RpcFailure::PeeringClockRollback));
+        }
+        if expires <= wall || expires == u64::MAX || issuance_id == [0; 32] {
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "peering issuance",
+                reason: "invalid identifier or validity window",
+            }));
         }
         if governance.is_unavailable()
             || governance.network() != self.network
@@ -76,13 +84,13 @@ impl Occupancy {
         let slot = ipam
             .owner_slot_at(address, governance, wall)
             .filter(|slot| slot.source == super::Source::Static && slot.claim.node == member)
-            .ok_or(Error::Invalid("PEERING_RESERVATION_REQUIRED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
         let mut reservations = governance.claims().into_iter().filter(|claim| {
             claim.realm == ipam.realm() && claim.address == address && claim.valid_until > wall
         });
         let reservation = reservations
             .next()
-            .ok_or(Error::Invalid("PEERING_RESERVATION_REQUIRED"))?;
+            .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
         if reservations.next().is_some()
             || !reservation.kind.is_static()
             || reservation.node != member
@@ -91,10 +99,10 @@ impl Occupancy {
             || reservation.valid_until < expires
             || slot.claim.valid_until < expires
         {
-            return Err(Error::Invalid("PEERING_RESERVATION_REQUIRED"));
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
         if self.issuances.contains_key(&issuance_id) {
-            return Err(Error::Invalid("PEERING_DUPLICATE_ISSUANCE"));
+            return Err(Error::Rpc(RpcFailure::Conflict));
         }
         self.check_assignment(ipam.realm(), address, member, wall)?;
         let mut next = self.clone();
@@ -127,8 +135,13 @@ impl Occupancy {
         member: NodeId,
         wall: u64,
     ) -> Result<()> {
-        if member == [0; 32] || wall < self.wall {
-            return Err(Error::Invalid("PEERING_BAD_ASSIGNMENT"));
+        if wall < self.wall {
+            return Err(Error::Rpc(RpcFailure::PeeringClockRollback));
+        }
+        if member == [0; 32] {
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "peering member",
+            }));
         }
         if self.issuances.values().any(|item| {
             item.realm == realm
@@ -136,7 +149,7 @@ impl Occupancy {
                 && item.member != member
                 && item.expires > wall
         }) {
-            return Err(Error::Invalid("PEERING_ADDRESS_OCCUPIED"));
+            return Err(Error::Ipam(crate::IpamError::ClaimConflict));
         }
         Ok(())
     }
@@ -145,14 +158,14 @@ impl Occupancy {
     /// 以防未接入权威锁的普通动态 IPAM 选择该地址。
     pub fn check_release(&self, realm: RealmId, address: IpAddr, wall: u64) -> Result<()> {
         if wall < self.wall {
-            return Err(Error::Invalid("PEERING_BAD_ASSIGNMENT"));
+            return Err(Error::Rpc(RpcFailure::PeeringClockRollback));
         }
         if self
             .issuances
             .values()
             .any(|item| item.realm == realm && item.address == address && item.expires > wall)
         {
-            return Err(Error::Invalid("PEERING_ADDRESS_OCCUPIED"));
+            return Err(Error::Ipam(crate::IpamError::ClaimConflict));
         }
         Ok(())
     }
@@ -193,7 +206,7 @@ impl Occupancy {
                 .get(&(ipam.realm(), entry.address))
                 .is_some_and(|(owner, _, _)| *owner != entry.node)
             {
-                return Err(Error::Invalid("PEERING_ADDRESS_OCCUPIED"));
+                return Err(Error::Ipam(crate::IpamError::ClaimConflict));
             }
         }
         for claim in governance
@@ -208,13 +221,13 @@ impl Occupancy {
                     || !claim.kind.is_static()
                     || claim.valid_until < *until
                 {
-                    return Err(Error::Invalid("PEERING_ADDRESS_OCCUPIED"));
+                    return Err(Error::Ipam(crate::IpamError::ClaimConflict));
                 }
                 *reserved = true;
             }
         }
         if occupied.values().any(|(_, _, reserved)| !reserved) {
-            return Err(Error::Invalid("PEERING_ADDRESS_OCCUPIED"));
+            return Err(Error::Ipam(crate::IpamError::ClaimConflict));
         }
         Ok(())
     }
@@ -248,26 +261,41 @@ impl Occupancy {
     pub fn decode(bytes: &[u8], network: NetworkId) -> Result<Self> {
         if bytes.len() < 22 || &bytes[..4] != MAGIC || bytes[4..10] != network || network == [0; 6]
         {
-            return Err(Error::Invalid("PEERING_BAD_OCCUPANCY_STORE"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "peering occupancy store",
+                reason: "malformed or inconsistent record",
+            }));
         }
         let wall = u64::from_be_bytes(bytes[10..18].try_into().unwrap());
         let count = u32::from_be_bytes(bytes[18..22].try_into().unwrap()) as usize;
         if count > MAX_ISSUANCES || bytes.len() != 22 + count * RECORD_LEN {
-            return Err(Error::Invalid("PEERING_BAD_OCCUPANCY_STORE"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "peering occupancy store",
+                reason: "malformed or inconsistent record",
+            }));
         }
         let mut issuances = BTreeMap::new();
         let mut owners = BTreeMap::new();
         let mut ids = BTreeSet::new();
         for row in bytes[22..].as_chunks::<RECORD_LEN>().0 {
-            let realm = RealmId::new(row[..16].try_into().unwrap())
-                .ok_or(Error::Invalid("PEERING_BAD_OCCUPANCY_STORE"))?;
+            let realm = RealmId::new(row[..16].try_into().unwrap()).ok_or(Error::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "peering occupancy store",
+                    reason: "malformed or inconsistent record",
+                },
+            ))?;
             let raw: [u8; 16] = row[17..33].try_into().unwrap();
             let address = match row[16] {
                 4 if raw[..12] == Ipv4Addr::UNSPECIFIED.to_ipv6_mapped().octets()[..12] => {
                     IpAddr::V4(Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15]))
                 }
                 6 => IpAddr::V6(Ipv6Addr::from(raw)),
-                _ => return Err(Error::Invalid("PEERING_BAD_OCCUPANCY_STORE")),
+                _ => {
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "peering occupancy store",
+                        reason: "malformed or inconsistent record",
+                    }));
+                }
             };
             let member: NodeId = row[33..65].try_into().unwrap();
             let id: [u8; 32] = row[65..97].try_into().unwrap();
@@ -281,7 +309,10 @@ impl Occupancy {
                     .insert((realm, address), member)
                     .is_some_and(|owner| owner != member)
             {
-                return Err(Error::Invalid("PEERING_BAD_OCCUPANCY_STORE"));
+                return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "peering occupancy store",
+                    reason: "malformed or inconsistent record",
+                }));
             }
             issuances.insert(
                 id,

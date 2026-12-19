@@ -19,7 +19,11 @@ impl NetworkPairId {
             || first_root == second_root
             || [first_root, second_root].contains(&&[0; 32])
         {
-            return Err(Error::Invalid("BAD_PEERING_NETWORKS"));
+            return Err(crate::DecodeError::InvalidValue {
+                field: "peering networks",
+                reason: "network IDs and roots must be nonzero and roots must differ",
+            }
+            .into());
         }
         let mut roots = [first_root, second_root];
         roots.sort_unstable();
@@ -30,7 +34,7 @@ impl NetworkPairId {
         }
         let pair = *hasher.finalize().as_bytes();
         if pair == [0; 32] || roots.contains(&&pair) {
-            return Err(Error::Invalid("PEERING_PAIR_COLLISION"));
+            return Err(Error::Rpc(crate::RpcFailure::PeeringContextCollision));
         }
         Ok(Self(pair))
     }

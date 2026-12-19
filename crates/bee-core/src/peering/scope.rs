@@ -35,7 +35,10 @@ pub(super) fn validate(prefixes: &[CidrPrefix]) -> Result<()> {
             || !prefix.routable()
             || matches!(prefix.addr(), IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some())
         {
-            return Err(Error::Invalid("PEERING_BAD_SCOPE"));
+            return Err(crate::DecodeError::InvalidValue {
+                field: "peering scope prefixes",
+                reason: "prefixes must be distinct, routable, non-default, and not IPv4-mapped IPv6",
+            }.into());
         }
     }
     Ok(())

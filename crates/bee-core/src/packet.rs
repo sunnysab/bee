@@ -1,5 +1,5 @@
 //! 解析完整的内层 IP 包。调用方须先移除 TUN 元信息，并完成 GSO 分段和 Bee 分片重组。
-use crate::{Error, Result};
+use crate::{DecodeError, Error, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -50,7 +50,10 @@ fn word(bytes: &[u8], offset: usize) -> u16 {
 impl<'a> PacketView<'a> {
     /// 只检查外层 IP 头和总长度；不限制上层协议、选项或 IP 分片。
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
-        let bad = Error::Invalid("BAD_INNER_IP");
+        let bad = Error::Decode(DecodeError::InvalidValue {
+            field: "inner IP packet",
+            reason: "invalid version, header, or total length",
+        });
         match bytes.first().map(|byte| byte >> 4) {
             Some(4) if bytes.len() >= 20 => {
                 let header_len = usize::from(bytes[0] & 15) * 4;
@@ -191,37 +194,55 @@ impl<'a> PacketView<'a> {
     /// 与现有 bridge 的 `ip_flow` 判定一致，包括对 UDP 零源端口和 ICMP 差错的处理。
     pub fn tun_transport(self) -> Result<TransportView<'a>> {
         if self.has_ipv4_options() || self.v4_fragment_field & 0xbfff != 0 {
-            return Err(Error::Invalid("SERVICE_IP_HEADER"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "service IP header",
+                reason: "options or fragmentation are unsupported",
+            }));
         }
         if self.protocol == 6 {
             return self.tun_tcp();
         }
         if self.payload.len() < 8 {
-            return Err(Error::Invalid("SERVICE_IP_PAYLOAD"));
+            return Err(Error::Decode(DecodeError::InvalidLength {
+                field: "service IP payload",
+                expected: 8,
+                actual: self.payload.len(),
+            }));
         }
         let transport = self.transport(self.protocol, self.payload);
         if self.protocol == 17 {
             if !transport.udp_valid() || word(self.payload, 2) == 0 {
-                return Err(Error::Invalid("SERVICE_UDP_HEADER"));
+                return Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "service UDP header",
+                    reason: "invalid length or destination port",
+                }));
             }
         } else if transport.is_icmp() {
             if transport.echo().is_none() {
                 transport.icmp_quote()?;
             }
         } else {
-            return Err(Error::Invalid("SERVICE_IP_PROTOCOL"));
+            return Err(Error::Decode(DecodeError::OutOfRange {
+                field: "service IP protocol",
+                actual: u64::from(self.protocol),
+            }));
         }
         Ok(transport)
     }
 
     pub fn tun_tcp(self) -> Result<TransportView<'a>> {
         if self.protocol != 6 || self.has_ipv4_options() || self.v4_fragment_field & 0xbfff != 0 {
-            return Err(Error::Invalid("SERVICE_INNER_TCP_ONLY"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "service IP header",
+                reason: "expected unfragmented TCP without IPv4 options",
+            }));
         }
         let transport = self.transport(self.protocol, self.payload);
         transport.tcp_header_len()?;
         if word(self.payload, 0) == 0 || word(self.payload, 2) == 0 {
-            return Err(Error::Invalid("SERVICE_TCP_PORT"));
+            return Err(Error::Decode(DecodeError::ZeroField {
+                field: "service TCP port",
+            }));
         }
         Ok(transport)
     }
@@ -267,11 +288,18 @@ impl<'a> TransportView<'a> {
 
     fn tcp_header_len(self) -> Result<usize> {
         if self.payload.len() < 20 {
-            return Err(Error::Invalid("SERVICE_TCP_TRUNCATED"));
+            return Err(Error::Decode(DecodeError::InvalidLength {
+                field: "service TCP header",
+                expected: 20,
+                actual: self.payload.len(),
+            }));
         }
         let len = usize::from(self.payload[12] >> 4) * 4;
         if !(20..=self.payload.len()).contains(&len) {
-            return Err(Error::Invalid("SERVICE_TCP_HEADER"));
+            return Err(Error::Decode(DecodeError::OutOfRange {
+                field: "service TCP header length",
+                actual: len as u64,
+            }));
         }
         Ok(len)
     }
@@ -323,10 +351,16 @@ impl<'a> TransportView<'a> {
 
     /// 只返回 ICMP 差错中实际引用的原包前缀；引文不能证明来源身份。
     pub fn icmp_quote(self) -> Result<&'a [u8]> {
-        let bad_header = Error::Invalid("SERVICE_ICMP_HEADER");
+        let bad_header = Error::Decode(DecodeError::InvalidValue {
+            field: "service ICMP header",
+            reason: "invalid type, code, length, or reserved fields",
+        });
         let (kind, code) = self.icmp_type_code().ok_or(bad_header)?;
         if self.payload.len() < 8 {
-            return Err(Error::Invalid("SERVICE_ICMP_HEADER"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "service ICMP header",
+                reason: "invalid type, code, length, or reserved fields",
+            }));
         }
         let payload = self.payload;
         let valid = match (self.family, kind) {
@@ -343,7 +377,10 @@ impl<'a> TransportView<'a> {
             _ => false,
         };
         if !valid {
-            return Err(Error::Invalid("SERVICE_ICMP_HEADER"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "service ICMP header",
+                reason: "invalid type, code, length, or reserved fields",
+            }));
         }
         let quote = &payload[8..];
         let declared = match self.family {
@@ -353,7 +390,12 @@ impl<'a> TransportView<'a> {
             AddressFamily::V6 if quote.len() >= 48 && quote[0] >> 4 == 6 && word(quote, 4) >= 8 => {
                 40 + usize::from(word(quote, 4))
             }
-            _ => return Err(Error::Invalid("SERVICE_ICMP_QUOTE")),
+            _ => {
+                return Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "service ICMP quote",
+                    reason: "invalid IP header or truncated transport prefix",
+                }));
+            }
         };
         Ok(&quote[..declared.min(quote.len())])
     }

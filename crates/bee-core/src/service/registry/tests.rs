@@ -59,6 +59,7 @@ fn assert_invalid<T>(result: Result<T>, expected: impl Into<Refusal>) {
         Err(Error::Service(crate::ServiceError::Decode(error))) => {
             Some(Refusal::Decode(error.clone()))
         }
+        Err(Error::Decode(error)) => Some(Refusal::Decode(error.clone())),
         Err(Error::Service(error)) => Some(Refusal::Service(error.clone())),
         Err(Error::Rpc(failure)) => Some(Refusal::Rpc(*failure)),
         Err(Error::Invalid(code)) => Some(Refusal::Invalid(code)),
@@ -611,7 +612,10 @@ fn forged_wrong_network_and_owner_mismatch_are_rejected() {
     .unwrap();
     assert_invalid(
         registry.accept(wrong_network, &lab.members, WALL, 0),
-        Refusal::Invalid("BAD_NETWORK"),
+        Refusal::Decode(crate::DecodeError::InvalidValue {
+            field: "service network",
+            reason: "network does not match expected network",
+        }),
     );
 
     // A different member cannot have its body relabelled into the owner's ServiceID.

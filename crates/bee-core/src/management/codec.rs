@@ -41,7 +41,7 @@ fn exact(actual: usize, wanted: usize) -> Result<()> {
     if actual == wanted {
         Ok(())
     } else {
-        Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"))
+        Err(crate::DecodeError::length("management action", wanted, actual).into())
     }
 }
 
@@ -49,9 +49,9 @@ fn fixed<const N: usize>(bytes: &[u8]) -> [u8; N] {
     bytes.try_into().expect("length checked")
 }
 
-fn nonzero<const N: usize>(bytes: [u8; N], code: &'static str) -> Result<[u8; N]> {
+fn nonzero<const N: usize>(bytes: [u8; N], field: &'static str) -> Result<[u8; N]> {
     if bytes == [0; N] {
-        Err(Error::Invalid(code))
+        Err(crate::DecodeError::ZeroField { field }.into())
     } else {
         Ok(bytes)
     }
@@ -61,13 +61,19 @@ fn flag(byte: u8) -> Result<bool> {
     match byte {
         0 => Ok(false),
         1 => Ok(true),
-        _ => Err(Error::Invalid("MANAGEMENT_BAD_FLAG")),
+        _ => Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "management flag",
+            reason: "must be zero or one",
+        })),
     }
 }
 
 fn validate_mask(mask: u16) -> Result<()> {
     if mask == 0 || mask & !PERMISSIONS != 0 {
-        Err(Error::Invalid("MANAGEMENT_BAD_PERMISSION"))
+        Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "permission mask",
+            reason: "empty or contains unknown bits",
+        }))
     } else {
         Ok(())
     }
@@ -77,14 +83,20 @@ fn address(bytes: &[u8]) -> Result<IpAddr> {
     match bytes[0] {
         4 => {
             if bytes[1..13].iter().any(|byte| *byte != 0) {
-                return Err(Error::Invalid("MANAGEMENT_BAD_IPV4"));
+                return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "IPv4 address padding",
+                    reason: "padding must be zero",
+                }));
             }
             Ok(IpAddr::V4(Ipv4Addr::new(
                 bytes[13], bytes[14], bytes[15], bytes[16],
             )))
         }
         6 => Ok(IpAddr::V6(Ipv6Addr::from(fixed::<16>(&bytes[1..17])))),
-        _ => Err(Error::Invalid("MANAGEMENT_BAD_FAMILY")),
+        _ => Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "address family",
+            reason: "unknown address family",
+        })),
     }
 }
 
@@ -129,10 +141,18 @@ fn packet_address(bytes: &[u8]) -> Result<PacketAddrMatch> {
         0 => PacketAddrMatch::Any,
         1 => PacketAddrMatch::Node(fixed(&bytes[1..33])),
         2 => PacketAddrMatch::Cidr(address(&bytes[1..18])?, bytes[18]),
-        _ => return Err(Error::Invalid("MANAGEMENT_BAD_PACKET_ADDRESS")),
+        _ => {
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "packet address",
+                reason: "unknown or noncanonical encoding",
+            }));
+        }
     };
     if packet_address_bytes(value) != bytes {
-        return Err(Error::Invalid("MANAGEMENT_BAD_PACKET_ADDRESS"));
+        return Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "packet address",
+            reason: "unknown or noncanonical encoding",
+        }));
     }
     Ok(value)
 }
@@ -156,7 +176,10 @@ fn packet_proto(bytes: &[u8]) -> Result<PacketProto> {
         (3, 0) => Ok(PacketProto::Icmp),
         (4, 0) => Ok(PacketProto::Icmpv6),
         (5, n) => Ok(PacketProto::Other(n)),
-        _ => Err(Error::Invalid("MANAGEMENT_BAD_PACKET_PROTO")),
+        _ => Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "packet protocol",
+            reason: "unknown or noncanonical encoding",
+        })),
     }
 }
 
@@ -176,14 +199,20 @@ impl Scope {
         match (bytes[0], zero) {
             (0, true) => Ok(Self::Network),
             (1, false) => Ok(Self::Resource(ResourceId::try_from(fixed::<16>(resource))?)),
-            _ => Err(Error::Invalid("MANAGEMENT_BAD_SCOPE")),
+            _ => Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "management scope",
+                reason: "unknown or noncanonical encoding",
+            })),
         }
     }
 }
 
 pub(super) fn validate_path_pair(node: &NodeId, peer: &NodeId) -> Result<()> {
     if *node == [0; 32] || *peer == [0; 32] || node == peer {
-        return Err(Error::Invalid("MANAGEMENT_BAD_PATH_POLICY"));
+        return Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "path policy",
+            reason: "invalid peer pair or policy setting",
+        }));
     }
     Ok(())
 }
@@ -220,30 +249,36 @@ impl Action {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let bytes = self.serialize();
         if Self::decode(&bytes)? != *self {
-            return Err(Error::Invalid("MANAGEMENT_NON_CANONICAL_ACTION"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "management action",
+                reason: "noncanonical encoding",
+            }));
         }
         Ok(bytes)
     }
 
     /// Frozen action tags with exact lengths; unknown tags and illegal values fail.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let (tag, body) = bytes
-            .split_first()
-            .ok_or(Error::Invalid("MANAGEMENT_BAD_ACTION"))?;
+        let (tag, body) =
+            bytes
+                .split_first()
+                .ok_or(Error::Decode(crate::DecodeError::UnexpectedEof {
+                    needed: 1,
+                }))?;
         match *tag {
             1 => {
                 exact(body.len(), 67)?;
-                let subject = PrincipalId(nonzero(
-                    fixed::<32>(&body[..32]),
-                    "MANAGEMENT_ZERO_SUBJECT",
-                )?);
+                let subject = PrincipalId(nonzero(fixed::<32>(&body[..32]), "subject")?);
                 let mask = u16::from_be_bytes(fixed::<2>(&body[32..34]));
                 let scope = Scope::decode(&body[34..51])?;
                 let not_before = u64::from_be_bytes(fixed::<8>(&body[51..59]));
                 let expires = u64::from_be_bytes(fixed::<8>(&body[59..67]));
                 validate_mask(mask)?;
                 if expires == 0 || (expires != PERMANENT && expires <= not_before) {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_GRANT_TERM"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "grant validity",
+                        reason: "expiration is zero or does not follow not-before",
+                    }));
                 }
                 Ok(Self::GrantCapability(GrantCapability {
                     subject,
@@ -256,28 +291,34 @@ impl Action {
             2 => {
                 exact(body.len(), 32)?;
                 Ok(Self::RevokeCapability(RevokeCapability {
-                    grant: OpId::from_bytes(nonzero(fixed::<32>(body), "MANAGEMENT_ZERO_GRANT")?),
+                    grant: OpId::from_bytes(nonzero(fixed::<32>(body), "grant")?),
                 }))
             }
             3 | 19 => {
                 let grouped = *tag == 19;
                 exact(body.len(), if grouped { 46 } else { 42 })?;
                 let data = flag(body[41])?;
-                let group = if grouped {
-                    let id = u32::from_be_bytes(fixed(&body[42..46]));
-                    Some(
-                        std::num::NonZeroU32::new(id)
-                            .filter(|_| data)
-                            .ok_or(Error::Invalid("MANAGEMENT_BAD_MEMBER_GROUP"))?,
-                    )
-                } else {
-                    None
-                };
+                let group =
+                    if grouped {
+                        let id = u32::from_be_bytes(fixed(&body[42..46]));
+                        Some(std::num::NonZeroU32::new(id).filter(|_| data).ok_or(
+                            Error::Decode(crate::DecodeError::InvalidValue {
+                                field: "member group",
+                                reason: "group must be nonzero and requires data rights",
+                            }),
+                        )?)
+                    } else {
+                        None
+                    };
                 Ok(Self::AddMember(AddMember {
                     group,
-                    node: nonzero(fixed::<32>(&body[..32]), "MANAGEMENT_ZERO_NODE")?,
+                    node: nonzero(fixed::<32>(&body[..32]), "node")?,
                     expires: match u64::from_be_bytes(fixed::<8>(&body[32..40])) {
-                        0 => return Err(Error::Invalid("MANAGEMENT_BAD_MEMBER_TERM")),
+                        0 => {
+                            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                                field: "member expiration",
+                            }));
+                        }
                         expires => expires,
                     },
                     relay: flag(body[40])?,
@@ -287,22 +328,31 @@ impl Action {
             4 => {
                 exact(body.len(), 32)?;
                 Ok(Self::RemoveMember(RemoveMember {
-                    node: nonzero(fixed::<32>(body), "MANAGEMENT_ZERO_NODE")?,
+                    node: nonzero(fixed::<32>(body), "node")?,
                 }))
             }
             5 => {
                 exact(body.len(), 73)?;
                 Ok(Self::PutAclRule(PutAclRule {
                     rule: RuleId::try_from(fixed::<16>(&body[..16]))?,
-                    subject: nonzero(fixed::<32>(&body[16..48]), "MANAGEMENT_ZERO_SUBJECT")?,
+                    subject: nonzero(fixed::<32>(&body[16..48]), "subject")?,
                     resource: ResourceId::try_from(fixed::<16>(&body[48..64]))?,
                     effect: match body[64] {
                         1 => Effect::Allow,
                         2 => Effect::Deny,
-                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_EFFECT")),
+                        _ => {
+                            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                                field: "rule effect",
+                                reason: "unknown effect",
+                            }));
+                        }
                     },
                     valid_until: match u64::from_be_bytes(fixed::<8>(&body[65..73])) {
-                        0 => return Err(Error::Invalid("MANAGEMENT_BAD_RULE_TERM")),
+                        0 => {
+                            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                                field: "rule expiration",
+                            }));
+                        }
                         valid_until => valid_until,
                     },
                 }))
@@ -313,7 +363,7 @@ impl Action {
                     rule: RuleId::try_from(fixed::<16>(&body[..16]))?,
                     expected: OpId::from_bytes(nonzero(
                         fixed::<32>(&body[16..48]),
-                        "MANAGEMENT_ZERO_EXPECTED",
+                        "expected operation",
                     )?),
                 }))
             }
@@ -322,7 +372,10 @@ impl Action {
                 let address = address(&body[32..49])?;
                 let prefix_len = body[49];
                 if Prefix::new(address, prefix_len).is_none() {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "pool prefix",
+                        reason: "invalid or noncanonical prefix",
+                    }));
                 }
                 Ok(Self::SetIpPool(SetIpPool {
                     pool: PoolId::try_from(fixed::<16>(&body[..16]))?,
@@ -332,10 +385,19 @@ impl Action {
                     kind: match body[50] {
                         1 => PoolKind::Member,
                         2 => PoolKind::Guest,
-                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_POOL_KIND")),
+                        _ => {
+                            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                                field: "pool kind",
+                                reason: "unknown kind",
+                            }));
+                        }
                     },
                     lease_secs: match u32::from_be_bytes(fixed::<4>(&body[51..55])) {
-                        0 => return Err(Error::Invalid("MANAGEMENT_BAD_LEASE")),
+                        0 => {
+                            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                                field: "lease duration",
+                            }));
+                        }
                         lease_secs => lease_secs,
                     },
                 }))
@@ -346,7 +408,7 @@ impl Action {
                     claim: AddressClaimId::try_from(fixed::<32>(&body[..32]))?,
                     realm: RealmId::try_from(fixed::<16>(&body[32..48]))?,
                     pool: PoolId::try_from(fixed::<16>(&body[48..64]))?,
-                    node: nonzero(fixed::<32>(&body[64..96]), "MANAGEMENT_ZERO_NODE")?,
+                    node: nonzero(fixed::<32>(&body[64..96]), "node")?,
                     address: address(&body[96..113])?,
                     kind: match body[113] {
                         1 => AddressClaimKind::Static,
@@ -354,11 +416,20 @@ impl Action {
                         3 => AddressClaimKind::Guest,
                         4 => AddressClaimKind::Vip,
                         5 => AddressClaimKind::Pinned,
-                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND")),
+                        _ => {
+                            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                                field: "address claim kind",
+                                reason: "unknown kind",
+                            }));
+                        }
                     },
                     generation: u64::from_be_bytes(fixed::<8>(&body[114..122])),
                     valid_until: match u64::from_be_bytes(fixed::<8>(&body[122..130])) {
-                        0 => return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_TERM")),
+                        0 => {
+                            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                                field: "claim expiration",
+                            }));
+                        }
                         valid_until => valid_until,
                     },
                 }))
@@ -374,7 +445,10 @@ impl Action {
                 let enabled = flag(body[16])?;
                 let max_lease_secs = u32::from_be_bytes(fixed::<4>(&body[17..21]));
                 if enabled != (max_lease_secs != 0) {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "guest lease",
+                        reason: "enabled status and maximum lease must agree",
+                    }));
                 }
                 Ok(Self::SetGuestPolicy(SetGuestPolicy {
                     resource: ResourceId::try_from(fixed::<16>(&body[..16]))?,
@@ -385,21 +459,30 @@ impl Action {
             11 => {
                 exact(body.len(), 34)?;
                 Ok(Self::SetConnectivityPolicy(SetConnectivityPolicy {
-                    node: nonzero(fixed::<32>(&body[..32]), "MANAGEMENT_ZERO_NODE")?,
+                    node: nonzero(fixed::<32>(&body[..32]), "node")?,
                     mapping_allow: flag(body[32])?,
                     dht_allow: match body[33] {
                         0 => DhtMode::Off,
                         1 => DhtMode::Lookup,
                         2 => DhtMode::Announce,
-                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_DHT_MODE")),
+                        _ => {
+                            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                                field: "DHT mode",
+                                reason: "unknown mode",
+                            }));
+                        }
                     },
                 }))
             }
             12 => {
                 exact(body.len(), 105)?;
                 let rule = PacketFilterRule {
-                    rule: RuleId::new(fixed(&body[..16]))
-                        .ok_or(Error::Invalid("MANAGEMENT_BAD_PACKET_RULE"))?,
+                    rule: RuleId::new(fixed(&body[..16])).ok_or(Error::Decode(
+                        crate::DecodeError::InvalidValue {
+                            field: "packet ACL rule",
+                            reason: "invalid identifier or rule fields",
+                        },
+                    ))?,
                     priority: u16::from_be_bytes(fixed(&body[16..18])),
                     src: packet_address(&body[18..52])?,
                     dst: packet_address(&body[52..86])?,
@@ -411,12 +494,20 @@ impl Action {
                     effect: match body[96] {
                         1 => Effect::Allow,
                         2 => Effect::Deny,
-                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_EFFECT")),
+                        _ => {
+                            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                                field: "rule effect",
+                                reason: "unknown effect",
+                            }));
+                        }
                     },
                     valid_until: u64::from_be_bytes(fixed(&body[97..105])),
                 };
                 if !rule.is_valid() {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_PACKET_RULE"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "packet ACL rule",
+                        reason: "invalid identifier or rule fields",
+                    }));
                 }
                 Ok(Self::PutPacketAclRule(rule))
             }
@@ -426,7 +517,7 @@ impl Action {
                     rule: RuleId::try_from(fixed::<16>(&body[..16]))?,
                     expected: OpId::from_bytes(nonzero(
                         fixed(&body[16..48]),
-                        "MANAGEMENT_ZERO_EXPECTED",
+                        "expected operation",
                     )?),
                 }))
             }
@@ -450,20 +541,35 @@ impl Action {
                     enforcement: match body[96] {
                         0 => Enforcement::Advisory,
                         1 => Enforcement::Guarded,
-                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_PATH_POLICY")),
+                        _ => {
+                            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                                field: "path policy",
+                                reason: "invalid peer pair or policy setting",
+                            }));
+                        }
                     },
                     route: match body[97] {
                         0 => RoutePolicy::PreferDirect,
                         1 => RoutePolicy::PreferRelay,
                         2 => RoutePolicy::DirectOnly,
                         3 => RoutePolicy::RelayOnly,
-                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_PATH_POLICY")),
+                        _ => {
+                            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                                field: "path policy",
+                                reason: "invalid peer pair or policy setting",
+                            }));
+                        }
                     },
                     family: match body[98] {
                         0 => PathFamily::Any,
                         1 => PathFamily::Ipv4Only,
                         2 => PathFamily::Ipv6Only,
-                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_PATH_POLICY")),
+                        _ => {
+                            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                                field: "path policy",
+                                reason: "invalid peer pair or policy setting",
+                            }));
+                        }
                     },
                 }))
             }
@@ -471,13 +577,22 @@ impl Action {
                 exact(body.len(), 139)?;
                 let rule = FirewallRule {
                     context: fixed(&body[..32]),
-                    rule: RuleId::new(fixed(&body[32..48]))
-                        .ok_or(Error::Invalid("MANAGEMENT_BAD_FIREWALL_RULE"))?,
+                    rule: RuleId::new(fixed(&body[32..48])).ok_or(Error::Decode(
+                        crate::DecodeError::InvalidValue {
+                            field: "firewall rule",
+                            reason: "invalid identifier or rule fields",
+                        },
+                    ))?,
                     priority: u16::from_be_bytes(fixed(&body[48..50])),
                     init_direction: match body[50] {
                         1 => Direction::LocalToRemote,
                         2 => Direction::RemoteToLocal,
-                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_FIREWALL_DIRECTION")),
+                        _ => {
+                            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                                field: "firewall direction",
+                                reason: "unknown direction",
+                            }));
+                        }
                     },
                     src: CidrPrefix::new(address(&body[51..68])?, body[68])?,
                     dst: CidrPrefix::new(address(&body[69..86])?, body[86])?,
@@ -495,12 +610,20 @@ impl Action {
                     effect: match body[98] {
                         1 => Effect::Allow,
                         2 => Effect::Deny,
-                        _ => return Err(Error::Invalid("MANAGEMENT_BAD_EFFECT")),
+                        _ => {
+                            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                                field: "rule effect",
+                                reason: "unknown effect",
+                            }));
+                        }
                     },
                     valid_until: u64::from_be_bytes(fixed(&body[99..107])),
                 };
                 if !rule.is_valid() {
-                    return Err(Error::Invalid("MANAGEMENT_BAD_FIREWALL_RULE"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "firewall rule",
+                        reason: "invalid identifier or rule fields",
+                    }));
                 }
                 Ok(Self::PutFirewallRule(PutFirewallRule {
                     rule,
@@ -510,11 +633,11 @@ impl Action {
             17 => {
                 exact(body.len(), 80)?;
                 Ok(Self::RemoveFirewallRule(RemoveFirewallRule {
-                    context: nonzero(fixed(&body[..32]), "MANAGEMENT_ZERO_CONTEXT")?,
+                    context: nonzero(fixed(&body[..32]), "context")?,
                     rule: RuleId::try_from(fixed::<16>(&body[32..48]))?,
                     expected_op: OpId::from_bytes(nonzero(
                         fixed(&body[48..80]),
-                        "MANAGEMENT_ZERO_EXPECTED",
+                        "expected operation",
                     )?),
                 }))
             }
@@ -523,19 +646,27 @@ impl Action {
                 let generation = u64::from_be_bytes(fixed(&body[32..40]));
                 let version = u64::from_be_bytes(fixed(&body[40..48]));
                 if generation == 0 || version == 0 {
-                    return Err(Error::Invalid("PEERING_BAD_VERSION"));
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "peering version",
+                        reason: "generation and version must be nonzero",
+                    }));
                 }
                 Ok(Self::PeeringApproval(PeeringApproval {
-                    import_key: nonzero(fixed(&body[..32]), "PEERING_ZERO_IMPORT_KEY")?,
+                    import_key: nonzero(fixed(&body[..32]), "peering import key")?,
                     generation,
                     version,
-                    digest: nonzero(fixed(&body[48..80]), "PEERING_ZERO_DIGEST")?,
-                    limits: nonzero(fixed(&body[80..112]), "PEERING_ZERO_LIMITS")?,
+                    digest: nonzero(fixed(&body[48..80]), "peering digest")?,
+                    limits: nonzero(fixed(&body[80..112]), "peering limits")?,
                     expected_op: OpId::from_bytes(fixed(&body[112..144])),
                     enabled: match body[144] {
                         0 => false,
                         1 => true,
-                        _ => return Err(Error::Invalid("PEERING_BAD_ENABLED")),
+                        _ => {
+                            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                                field: "peering enabled flag",
+                                reason: "must be zero or one",
+                            }));
+                        }
                     },
                 }))
             }
@@ -544,7 +675,12 @@ impl Action {
                 Ok(Self::SetNodeDefault(match body[0] {
                     1 => Effect::Allow,
                     2 => Effect::Deny,
-                    _ => return Err(Error::Invalid("MANAGEMENT_BAD_EFFECT")),
+                    _ => {
+                        return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                            field: "rule effect",
+                            reason: "unknown effect",
+                        }));
+                    }
                 }))
             }
             21 => {
@@ -560,7 +696,7 @@ impl Action {
                     .split_at_checked(32)
                     .ok_or(GovernanceError::DnsInvalidName)?;
                 Ok(Self::SetNodeName {
-                    node: nonzero(fixed(node), "MANAGEMENT_ZERO_NODE")?,
+                    node: nonzero(fixed(node), "node")?,
                     name: dns_alias(name)?,
                 })
             }
@@ -595,7 +731,10 @@ impl Action {
                 };
                 Ok(Self::SetDnsAlias { name, target })
             }
-            _ => Err(Error::Invalid("MANAGEMENT_BAD_ACTION_TAG")),
+            _ => Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "management action tag",
+                reason: "unknown action",
+            })),
         }
     }
 
@@ -814,55 +953,84 @@ impl Op {
         let mut out = self.body()?;
         out.extend_from_slice(&self.signature);
         if out.len() > MAX_OP {
-            return Err(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "management operation length",
+                reason: "outside bounds or inconsistent with contents",
+            }));
         }
         Ok(out)
     }
 
     /// Bytes only: magic, schema, counts, lengths, ordering and value bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let (body, signature) = bytes
-            .split_last_chunk::<SIG_LEN>()
-            .ok_or(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"))?;
+        let (body, signature) = bytes.split_last_chunk::<SIG_LEN>().ok_or(Error::Decode(
+            crate::DecodeError::InvalidValue {
+                field: "management operation length",
+                reason: "outside bounds or inconsistent with contents",
+            },
+        ))?;
         Self::decode_body(body, *signature)
     }
 
     /// 解码规范的治理提案签名输入。返回的提案尚未签名，`signature` 全为零。
     pub fn decode_signing_input(bytes: &[u8]) -> Result<Self> {
-        let body = bytes
-            .strip_prefix(OP_SIGN_DOMAIN)
-            .ok_or(Error::Invalid("MANAGEMENT_BAD_OP_SIGN_DOMAIN"))?;
+        let body = bytes.strip_prefix(OP_SIGN_DOMAIN).ok_or(Error::Decode(
+            crate::DecodeError::InvalidValue {
+                field: "operation signing domain",
+                reason: "incorrect domain prefix",
+            },
+        ))?;
         Self::decode_body(body, [0; SIG_LEN])
     }
 
     fn decode_body(bytes: &[u8], signature: [u8; SIG_LEN]) -> Result<Self> {
         if !(OP_BODY_FIXED..=MAX_OP - SIG_LEN).contains(&bytes.len()) {
-            return Err(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "management operation length",
+                reason: "outside bounds or inconsistent with contents",
+            }));
         }
         if bytes[..4] != OP_MAGIC {
-            return Err(Error::Invalid("MANAGEMENT_BAD_OP_MAGIC"));
+            return Err(Error::Decode(crate::DecodeError::InvalidMagic {
+                field: "management operation",
+            }));
         }
         if u16::from_be_bytes(fixed::<2>(&bytes[4..6])) != SCHEMA {
-            return Err(Error::Invalid("MANAGEMENT_BAD_OP_SCHEMA"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "management operation schema",
+                reason: "unsupported schema",
+            }));
         }
         let count = usize::from(bytes[108]);
         if count > MAX_PARENTS {
-            return Err(Error::Invalid("MANAGEMENT_BAD_PARENTS"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "operation parents",
+                reason: "too many, zero or not strictly ordered",
+            }));
         }
         let action_len_at = 109 + 32 * count;
         if bytes.len() < action_len_at + 2 {
-            return Err(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "management operation length",
+                reason: "outside bounds or inconsistent with contents",
+            }));
         }
         let action_len = usize::from(u16::from_be_bytes(fixed::<2>(
             &bytes[action_len_at..action_len_at + 2],
         )));
         if !(1..=MAX_ACTION).contains(&action_len) {
-            return Err(Error::Invalid("MANAGEMENT_BAD_ACTION_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "management action length",
+                reason: "outside permitted bounds",
+            }));
         }
         // Rejects truncation and trailing bytes alike.
         let action_at = action_len_at + 2;
         if bytes.len() != action_at + action_len {
-            return Err(Error::Invalid("MANAGEMENT_BAD_OP_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "management operation length",
+                reason: "outside bounds or inconsistent with contents",
+            }));
         }
         let op = Self {
             claims: OperationClaims {
@@ -933,22 +1101,35 @@ impl Op {
 
     fn validate(&self) -> Result<()> {
         if self.author_public == [0; 32] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_AUTHOR"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "author",
+            }));
         }
         if self.claims.network == [0; 6] {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_NETWORK"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "network",
+            }));
         }
         if self.claims.epoch == 0 {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_EPOCH"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "epoch",
+            }));
         }
         if self.claims.author_seq == 0 {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_AUTHOR_SEQ"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "author sequence",
+            }));
         }
         if self.claims.issued == 0 {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_ISSUED"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "issued",
+            }));
         }
         if self.claims.expires != PERMANENT && self.claims.expires <= self.claims.issued {
-            return Err(Error::Invalid("MANAGEMENT_BAD_VALIDITY"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "operation validity",
+                reason: "expiration must follow issue time",
+            }));
         }
         if self.claims.parents.len() > MAX_PARENTS
             || self.claims.parents.contains(&OpId::NONE)
@@ -958,12 +1139,18 @@ impl Op {
                 .windows(2)
                 .any(|pair| pair[0] >= pair[1])
         {
-            return Err(Error::Invalid("MANAGEMENT_BAD_PARENTS"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "operation parents",
+                reason: "too many, zero or not strictly ordered",
+            }));
         }
         if self.claims.capability_proof != OpId::NONE
             && !self.claims.parents.contains(&self.claims.capability_proof)
         {
-            return Err(Error::Invalid("MANAGEMENT_PROOF_NOT_PARENT"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "capability proof",
+                reason: "proof must be a parent",
+            }));
         }
         self.action.encode().map(|_| ())
     }
@@ -1017,21 +1204,32 @@ impl Commit {
         let mut out = self.body()?;
         out.extend_from_slice(&self.signature);
         if out.len() > MAX_COMMIT {
-            return Err(Error::Invalid("MANAGEMENT_BAD_COMMIT_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "management commit length",
+                reason: "outside bounds or inconsistent with operation",
+            }));
         }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < COMMIT_OVERHEAD + OP_FIXED || bytes.len() > MAX_COMMIT {
-            return Err(Error::Invalid("MANAGEMENT_BAD_COMMIT_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "management commit length",
+                reason: "outside bounds or inconsistent with operation",
+            }));
         }
         if bytes[..4] != COMMIT_MAGIC {
-            return Err(Error::Invalid("MANAGEMENT_BAD_COMMIT_MAGIC"));
+            return Err(Error::Decode(crate::DecodeError::InvalidMagic {
+                field: "management commit",
+            }));
         }
         let op_len = usize::from(u16::from_be_bytes(fixed::<2>(&bytes[4..6])));
         if !(OP_FIXED..=MAX_OP).contains(&op_len) || bytes.len() != COMMIT_OVERHEAD + op_len {
-            return Err(Error::Invalid("MANAGEMENT_BAD_COMMIT_LENGTH"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "management commit length",
+                reason: "outside bounds or inconsistent with operation",
+            }));
         }
         let op_end = 6 + op_len;
         let commit = Self {
@@ -1049,8 +1247,8 @@ impl Commit {
     /// A valid seal is still not an authorization: [`State`](super::State) re-checks it.
     pub fn verify(&self, root: &[u8; 32], network: NetworkId, epoch: u64) -> Result<()> {
         self.validate()?;
-        let key = VerifyingKey::from_bytes(root)
-            .map_err(|_| Error::Invalid("MANAGEMENT_BAD_ROOT_KEY"))?;
+        let key =
+            VerifyingKey::from_bytes(root).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
         let signature = Signature::from_slice(&self.signature)
             .map_err(|_| Error::Rpc(RpcFailure::ManagementBadSignature))?;
         key.verify_strict(&self.input()?, &signature)
@@ -1068,14 +1266,21 @@ impl Commit {
 
     fn validate(&self) -> Result<()> {
         if self.seq == 0 {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_COMMIT_SEQ"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "commit sequence",
+            }));
         }
         if self.committed_at == 0 {
-            return Err(Error::Invalid("MANAGEMENT_ZERO_COMMITTED_AT"));
+            return Err(Error::Decode(crate::DecodeError::ZeroField {
+                field: "commit time",
+            }));
         }
         // The first commit has no predecessor; every later one must reference one.
         if !self.previous.valid_at(self.seq - 1) {
-            return Err(Error::Invalid("MANAGEMENT_BAD_COMMIT_PREVIOUS"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "previous commit",
+                reason: "predecessor does not match sequence",
+            }));
         }
         self.op.validate()
     }

@@ -15,7 +15,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const BAD: Error = Error::Invalid("PEERING_BAD_ISSUER_STORE");
+const BAD: Error = Error::Decode(crate::DecodeError::InvalidValue {
+    field: "peering issuer store",
+    reason: "malformed or inconsistent record",
+});
 const MAX_REVOCATIONS: usize = 4096;
 const MAX_IMAGE: usize = 1024 * 1024;
 const ROW: usize = 32 + 1 + 32 + 8 + 8;
@@ -82,7 +85,10 @@ fn key(target: RevocationTarget) -> Result<Key> {
 impl GrantIssuer {
     pub fn open(path: &Path, limits: Limits) -> Result<Self> {
         if limits.max_revocations == 0 || limits.max_revocations > MAX_REVOCATIONS {
-            return Err(Error::Invalid("PEERING_BAD_ISSUER_LIMITS"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "peering issuer limits",
+                reason: "revocation capacity outside permitted range",
+            }));
         }
         let mut bytes = Vec::new();
         match std::fs::File::open(path) {
@@ -204,10 +210,14 @@ impl GrantIssuer {
             || grant.expires <= wall
             || grant.issuer != signer.public()
         {
-            return Err(Error::Invalid("PEERING_BAD_ISSUER_TICKET"));
+            return Err(Error::Rpc(RpcFailure::PeeringTicketDenied));
         }
         if grant.addresses.len() != 1 {
-            return Err(Error::Invalid("PEERING_ONE_ADDRESS_REQUIRED"));
+            return Err(Error::Decode(crate::DecodeError::length(
+                "peering grant addresses",
+                1,
+                grant.addresses.len(),
+            )));
         }
         let address = grant.addresses[0];
         let member = grant.node_id();
@@ -222,10 +232,10 @@ impl GrantIssuer {
             .filter(|slot| {
                 slot.claim.node == member && slot.claim.kind != super::AddressClaimKind::Guest
             })
-            .ok_or(Error::Invalid("PEERING_ADDRESS_OWNER"))?;
+            .ok_or(Error::Ipam(crate::IpamError::ClaimConflict))?;
         if slot.claim.generation != address.generation || slot.claim.valid_until != address.expires
         {
-            return Err(Error::Invalid("PEERING_ADDRESS_STALE"));
+            return Err(Error::Ipam(crate::IpamError::StaleGeneration));
         }
         if pair.bytes() == [0; 32]
             || observation_key.publisher != grant.publisher

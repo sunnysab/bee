@@ -219,12 +219,12 @@ fn peering_issuer_ticket_owner_and_reservation_checks() {
     .unwrap();
     assert!(matches!(
         issuer.issue(f.request()),
-        Err(Error::Invalid("PEERING_BAD_ISSUER_TICKET"))
+        Err(Error::Rpc(RpcFailure::PeeringTicketDenied))
     ));
     f.grant.subject = peer().public();
     assert!(matches!(
         issuer.issue(f.request()),
-        Err(Error::Invalid("PEERING_ADDRESS_OWNER"))
+        Err(Error::Ipam(IpamError::ClaimConflict))
     ));
     f.ticket = Ticket::sign(
         TicketClaims {
@@ -268,7 +268,7 @@ fn peering_issuer_ticket_owner_and_reservation_checks() {
     f.ipam = state;
     assert!(matches!(
         issuer.issue(f.request()),
-        Err(Error::Invalid("PEERING_RESERVATION_REQUIRED"))
+        Err(Error::Rpc(RpcFailure::PeeringDenied))
     ));
 }
 
@@ -386,7 +386,7 @@ fn peering_issuer_rejects_unexpired_previous_holder() {
     request.wall = NOW + 1;
     assert!(matches!(
         issuer.issue(request),
-        Err(Error::Invalid("PEERING_ADDRESS_OCCUPIED"))
+        Err(Error::Ipam(IpamError::ClaimConflict))
     ));
 }
 

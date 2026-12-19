@@ -244,14 +244,20 @@ fn claim_codec_is_exact_and_rejects_structural_violations() {
     trailing.push(0);
     assert!(matches!(
         AddressClaim::decode(&trailing),
-        Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_LENGTH"))
+        Err(Error::Decode(DecodeError::InvalidLength {
+            field: "address claim",
+            ..
+        }))
     ));
     assert!(AddressClaim::decode(&bytes[..CLAIM_LEN - 1]).is_err());
     let mut schema = bytes.clone();
     schema[5] ^= 2;
     assert!(matches!(
         AddressClaim::decode(&schema),
-        Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_SCHEMA"))
+        Err(Error::Decode(DecodeError::OutOfRange {
+            field: "address claim schema",
+            ..
+        }))
     ));
     let mut tampered = bytes.clone();
     tampered[94] ^= 1;
@@ -260,13 +266,19 @@ fn claim_codec_is_exact_and_rejects_structural_violations() {
     family[76] = 5;
     assert!(matches!(
         AddressClaim::decode(&family),
-        Err(Error::Invalid("MANAGEMENT_BAD_FAMILY"))
+        Err(Error::Decode(DecodeError::OutOfRange {
+            field: "claim address family",
+            ..
+        }))
     ));
     let mut static_kind = bytes.clone();
     static_kind[93] = AddressClaimKind::Static as u8;
     assert!(matches!(
         AddressClaim::decode(&static_kind),
-        Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND"))
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "address claim kind",
+            ..
+        }))
     ));
 
     let mut bad = claim.fields();
@@ -308,7 +320,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
     let stolen = AddressClaim::signed(&host(), claimed).unwrap();
     assert!(matches!(
         state.accept(stolen, &lab.gov, NOW, 0),
-        Err(Error::Invalid("MANAGEMENT_CLAIM_AUTHOR"))
+        Err(Error::Governance(GovernanceError::ProofSubjectMismatch))
     ));
     // The proof must be the author's own grant of allocate_addresses on this pool.
     let mut claimed = base;
@@ -345,7 +357,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_POOL_KIND"))
+        Err(Error::Governance(GovernanceError::ScopeForbidden))
     ));
     let mut claimed = base;
     claimed.policy_epoch = EPOCH;
@@ -358,7 +370,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_STALE_POLICY_EPOCH"))
+        Err(Error::ManagementState(ManagementStateError::EpochMismatch))
     ));
     let mut claimed = base;
     claimed.address = "10.0.5.7".parse().unwrap();
@@ -371,13 +383,16 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"))
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "allocated address",
+            ..
+        }))
     ));
     // A claim of one realm never enters another realm's view.
     let mut other = State::new(NET, host().id(), [0x13; 16].try_into().unwrap()).unwrap();
     assert!(matches!(
         other.accept(good, &lab.gov, NOW, 0),
-        Err(Error::Invalid("MANAGEMENT_BAD_REALM"))
+        Err(Error::ManagementState(ManagementStateError::RealmMismatch))
     ));
 }
 
@@ -550,7 +565,10 @@ fn preferred_ip_validates_before_signing_and_observes_on_clean_changes() {
                 NOW,
                 0
             ),
-            Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "allocated address",
+                ..
+            }))
         ));
     }
     assert_eq!(state.encode_store().unwrap(), image);
@@ -1369,17 +1387,26 @@ fn guest_lease_is_minted_locally_and_bounded() {
             (NOW + 300, NOW + 200),
             cap(0)
         ),
-        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"))
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "guest lease",
+            ..
+        }))
     ));
     let mut foreign = State::new([0x5b; 6], host().id(), REALM).unwrap();
     assert!(matches!(
         foreign.set_guest_leases(vec![lease]),
-        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"))
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "guest lease",
+            ..
+        }))
     ));
     // One Guest never keeps two leases under the same cap reference.
     assert!(matches!(
         state.set_guest_leases(vec![lease, guest_lease(0, guest().id(), NOW + 300)]),
-        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_LEASE"))
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "guest lease",
+            ..
+        }))
     ));
 
     state.set_guest_leases(vec![lease]).unwrap();
@@ -1444,15 +1471,24 @@ fn one_guest_keeps_an_independent_dual_stack_pair_per_cap() {
     // The cap reference is bounded and domain separated from every grant OpId.
     assert!(matches!(
         guest_proof(NET, GUEST_GRANT, MAX_CAP_INDEX),
-        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_PROOF"))
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "guest proof",
+            ..
+        }))
     ));
     assert!(matches!(
         guest_proof([0; 6], GUEST_GRANT, 0),
-        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_PROOF"))
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "guest proof",
+            ..
+        }))
     ));
     assert!(matches!(
         guest_proof(NET, [0; 32], 0),
-        Err(Error::Invalid("MANAGEMENT_BAD_GUEST_PROOF"))
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "guest proof",
+            ..
+        }))
     ));
     assert_ne!(cap(0), cap(1));
     state
@@ -2040,19 +2076,25 @@ fn root_offline_and_admin_revocation_keep_a_confirmed_static() {
 fn pool_validation_rejects_vip_non_ula_and_overlaps() {
     assert!(matches!(
         validate_pool("198.18.0.0".parse().unwrap(), 16),
-        Err(Error::Invalid("MANAGEMENT_VIP_OVERLAP"))
+        Err(Error::Rpc(RpcFailure::VipConflict))
     ));
     assert!(matches!(
         validate_pool("2001:db8::".parse().unwrap(), 64),
-        Err(Error::Invalid("MANAGEMENT_BAD_ADDRESS"))
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "IPAM address",
+            ..
+        }))
     ));
     assert!(matches!(
         validate_pool("fd6e:6d36::".parse().unwrap(), 64),
-        Err(Error::Invalid("MANAGEMENT_VIP_OVERLAP"))
+        Err(Error::Rpc(RpcFailure::VipConflict))
     ));
     assert!(matches!(
         validate_pool("10.0.0.1".parse().unwrap(), 24),
-        Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"))
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "address pool prefix",
+            ..
+        }))
     ));
     assert!(matches!(
         RealmId::try_from([0; 16]),
@@ -2060,7 +2102,10 @@ fn pool_validation_rejects_vip_non_ula_and_overlaps() {
     ));
     assert!(matches!(
         validate_pool("fd00:1::".parse().unwrap(), 40),
-        Err(Error::Invalid("MANAGEMENT_BAD_PREFIX"))
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "address pool prefix",
+            ..
+        }))
     ));
     assert!(validate_pool("fd00:1::".parse().unwrap(), 64).is_ok());
     assert!(validate_pool("10.0.0.0".parse().unwrap(), 31).is_ok());
@@ -2091,7 +2136,7 @@ fn pool_validation_rejects_vip_non_ula_and_overlaps() {
     pools.push(overlapping);
     assert!(matches!(
         validate_pools(&pools),
-        Err(Error::Invalid("MANAGEMENT_POOL_OVERLAP"))
+        Err(Error::Rpc(RpcFailure::Conflict))
     ));
 }
 
