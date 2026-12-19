@@ -1,6 +1,6 @@
 //! 宿主 LAN 转发使用的 nftables 规则。以实例标记确认归属，并用内核 handle 删除或更新。
 
-use bee_core::{Error, HostError, Result, routing::CidrPrefix};
+use bee_core::{DecodeError, Error, HostError, Result, routing::CidrPrefix};
 use std::collections::BTreeSet;
 
 /// Fixed table identity. Only this exact `inet` table is ever created, replaced or deleted.
@@ -90,7 +90,7 @@ pub(crate) fn ruleset(
     marker: &str,
 ) -> Result<String> {
     if !valid_interface(interface) {
-        return Err(Error::Invalid("HOST_NAT_INTERFACE"));
+        return Err(Error::Host(HostError::TunName));
     }
     let mut v4 = false;
     let mut v6 = false;
@@ -99,7 +99,10 @@ pub(crate) fn ruleset(
         // range; this only re-checks the range as a belt for a hand-built value.
         let widest = if prefix.addr().is_ipv4() { 32 } else { 128 };
         if prefix.prefix_len() > widest {
-            return Err(Error::Invalid("HOST_NAT_PREFIX"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "NAT prefix",
+                reason: "prefix length exceeds address width",
+            }));
         }
         match prefix.addr() {
             std::net::IpAddr::V4(_) => v4 = true,
@@ -107,7 +110,10 @@ pub(crate) fn ruleset(
         }
     }
     if !v4 && !v6 {
-        return Err(Error::Invalid("HOST_NAT_EMPTY"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "NAT prefixes",
+            reason: "at least one prefix is required",
+        }));
     }
     let quoted = format!("\"{interface}\"");
     let mut document = String::with_capacity(512 + masquerade.len() * 48);

@@ -12,7 +12,7 @@
 //! separate, opt-in part of the same version: only a node that publishes a prefix asks for them.
 use crate::tun::in_owned_namespace;
 pub mod watch;
-use bee_core::{Error, HostError, Result, routing::CidrPrefix};
+use bee_core::{DecodeError, Error, HostError, Result, routing::CidrPrefix};
 use std::{
     collections::BTreeSet,
     net::IpAddr,
@@ -64,7 +64,10 @@ impl Desired {
             || !self.routes.iter().all(CidrPrefix::routable)
             || !self.masquerade.iter().all(CidrPrefix::routable)
         {
-            return Err(Error::Invalid("OWNED_ROUTES_NOT_UNICAST"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "owned addresses or routes",
+                reason: "address or prefix is not routable",
+            }));
         }
         // 一个地址同时是本机地址与该链路的目标会自相矛盾。
         if self.routes.iter().any(|route| {
@@ -72,11 +75,17 @@ impl Desired {
                 .iter()
                 .any(|address| route.contains(*address))
         }) {
-            return Err(Error::Invalid("OWNED_ROUTES_OVERLAP"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "owned routes",
+                reason: "route covers a local address",
+            }));
         }
         // 转发与 NAT 只属于网关角色：没有转发就没有可伪装的流量。
         if !self.masquerade.is_empty() && !self.forward {
-            return Err(Error::Invalid("OWNED_ROUTES_NAT_WITHOUT_FORWARD"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "owned masquerade routes",
+                reason: "forwarding is disabled",
+            }));
         }
         Ok(())
     }
@@ -497,7 +506,7 @@ fn check_interface(interface: &str) -> Result<()> {
     if valid {
         Ok(())
     } else {
-        Err(Error::Invalid("BAD_OWNED_INTERFACE"))
+        Err(Error::Host(HostError::TunName))
     }
 }
 

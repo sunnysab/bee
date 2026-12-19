@@ -188,7 +188,10 @@ fn desired_accepts_host_unicast_and_unique_local_six_only() {
         assert!(
             matches!(
                 desired(1, &[bad], &[]).validate(),
-                Err(Error::Invalid("OWNED_ROUTES_NOT_UNICAST"))
+                Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "owned addresses or routes",
+                    ..
+                }))
             ),
             "{bad}"
         );
@@ -207,7 +210,10 @@ fn desired_accepts_host_unicast_and_unique_local_six_only() {
         assert!(
             matches!(
                 desired(1, &[], &[bad]).validate(),
-                Err(Error::Invalid("OWNED_ROUTES_NOT_UNICAST"))
+                Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "owned addresses or routes",
+                    ..
+                }))
             ),
             "{bad}"
         )
@@ -228,7 +234,10 @@ fn desired_accepts_host_unicast_and_unique_local_six_only() {
 fn desired_rejects_overlap_and_oversized_sets() {
     assert!(matches!(
         desired(1, &["10.20.0.1"], &["10.20.0.1"]).validate(),
-        Err(Error::Invalid("OWNED_ROUTES_OVERLAP"))
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "owned routes",
+            ..
+        }))
     ));
     let limit = u32::try_from(MAX_ENTRIES).unwrap();
     let full = Desired {
@@ -573,7 +582,10 @@ fn desired_refuses_nat_without_forwarding() {
     };
     assert!(matches!(
         plan.validate(),
-        Err(Error::Invalid("OWNED_ROUTES_NAT_WITHOUT_FORWARD"))
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "owned masquerade routes",
+            ..
+        }))
     ));
     plan.forward = true;
     assert!(plan.validate().is_ok());

@@ -5,7 +5,7 @@
 //! uses the same protected file rules as other local state.
 
 use bee_core::{
-    Error, NodeId, Result, StoreError,
+    DecodeError, Error, NodeId, Result, StoreError,
     routing::{AdvertiseGroup, CidrPrefix, FloorRow, MAX_FLOORS},
 };
 use std::{
@@ -30,7 +30,11 @@ impl FloorStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         if path.as_os_str().is_empty() {
-            return Err(Error::Invalid("ROUTE_BAD_STORE_PATH"));
+            return Err(DecodeError::InvalidValue {
+                field: "route floor store path",
+                reason: "path is empty",
+            }
+            .into());
         }
         Ok(Self { path })
     }

@@ -145,7 +145,11 @@ impl Attached {
             return Err(std::io::Error::last_os_error().into());
         }
         if flags & libc::O_NONBLOCK == 0 {
-            return Err(bee_core::Error::Invalid("PLATFORM_DEVICE_BLOCKING"));
+            return Err(bee_core::DecodeError::InvalidValue {
+                field: "device descriptor",
+                reason: "must be nonblocking",
+            }
+            .into());
         }
         Ok(Self {
             file,

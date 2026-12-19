@@ -36,8 +36,6 @@ const REMOVED_FIELDS: [&str; 3] = ["member_config", "runtime_uid", "runtime_gid"
 /// 路径的字节拼写校验：符号链接、重解析与父目录权限分别由 `HostError::HostConfig*` 报告，
 /// 而“这个字符串本身不是一条可接受的规范绝对路径”没有对应的领域变体。
 const HOST_CONFIG_PATH: &str = "HOST_CONFIG_PATH";
-/// 读取已验证描述符失败。保留稳定短码就不能把 `io::Error` 直接往上抛，也没有对应的领域变体。
-const HOST_CONFIG_READ: &str = "HOST_CONFIG_READ";
 /// 文档规模上限：超限说明配置文档本身不合格，不是运行时容量耗尽。
 const HOST_CONFIG_SIZE: &str = "HOST_CONFIG_SIZE";
 const HOST_CONFIG_JSON: &str = "HOST_CONFIG_JSON";
@@ -615,8 +613,7 @@ fn read(mut file: File) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
         .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Error::Invalid(HOST_CONFIG_READ))?;
+        .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_BYTES {
         return Err(Error::Invalid(HOST_CONFIG_SIZE));
     }

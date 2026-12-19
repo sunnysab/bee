@@ -12,7 +12,7 @@
 //! instead of being treated as a plain packet.
 //!
 //! Linux-only (`ifreq` layout and the ioctls), registered under `cfg(target_os = "linux")`.
-use bee_core::{Error, HostError, Result};
+use bee_core::{DecodeError, Error, HostError, Result};
 use std::{
     collections::VecDeque,
     fs::{File, OpenOptions},
@@ -473,7 +473,10 @@ pub fn validate_packet(packet: &[u8]) -> Result<()> {
 
 fn validate_packet_at(packet: &[u8], mtu: usize) -> Result<()> {
     if packet.len() > mtu {
-        return Err(Error::Invalid("TUN_MTU_EXCEEDED"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "TUN packet length",
+            reason: "exceeds device MTU",
+        }));
     }
     bee_core::session::validate_ip(packet)
 }
@@ -761,17 +764,25 @@ fn decode_frame(frame: &mut [u8]) -> Result<VecDeque<Vec<u8>>> {
 
 fn decode_frame_at(frame: &mut [u8], mtu: usize) -> Result<VecDeque<Vec<u8>>> {
     if frame.len() < VNET_HDR {
-        return Err(Error::Invalid("TUN_VNET_TRUNCATED"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "virtio network header",
+            reason: "truncated",
+        }));
     }
     let (header, packet) = frame.split_at_mut(VNET_HDR);
     let header = Header::decode(header);
     if header.flags & !KNOWN_FLAGS != 0 {
-        return Err(Error::Invalid("TUN_VNET_FLAGS_UNKNOWN"));
+        return Err(Error::Decode(DecodeError::UnknownBits {
+            field: "virtio network flags",
+        }));
     }
     // `DATA_VALID` claims a checksum this module never verified, `RSC` describes coalesced
     // segments and `UDP_TUNNEL` an outer checksum; each would be forwarded as something it is not.
     if header.flags & UNSUPPORTED_FLAGS != 0 {
-        return Err(Error::Invalid("TUN_VNET_FLAGS"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "virtio network flags",
+            reason: "unsupported offload flags",
+        }));
     }
     let mut segments = VecDeque::new();
     match header.gso_type {
@@ -779,7 +790,12 @@ fn decode_frame_at(frame: &mut [u8], mtu: usize) -> Result<VecDeque<Vec<u8>>> {
         GSO_TCPV4 | GSO_TCPV6 => split(packet, &header, &mut segments, mtu)?,
         // UDP segmentation, ECN marking and a UDP tunnel are all frames this module would have to
         // rebuild by other rules; they are refused instead of being forwarded as TCP or as plain.
-        _ => return Err(Error::Invalid("TUN_GSO_TYPE")),
+        _ => {
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "GSO type",
+                reason: "unsupported segmentation type",
+            }));
+        }
     }
     Ok(segments)
 }
@@ -803,13 +819,22 @@ fn plain(packet: &[u8], header: &Header, mtu: usize) -> Result<Vec<u8>> {
 fn complete(packet: &mut [u8], header: &Header) -> Result<()> {
     let l4 = ip_header_len(packet)?;
     if header.csum_start != l4 {
-        return Err(Error::Invalid("TUN_CSUM_START"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "checksum start",
+            reason: "does not match transport header",
+        }));
     }
-    let field = l4
-        .checked_add(header.csum_offset)
-        .ok_or(Error::Invalid("TUN_CSUM_OFFSET"))?;
+    let field =
+        l4.checked_add(header.csum_offset)
+            .ok_or(Error::Decode(DecodeError::InvalidValue {
+                field: "checksum offset",
+                reason: "outside packet",
+            }))?;
     if field + 2 > packet.len() {
-        return Err(Error::Invalid("TUN_CSUM_OFFSET"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "checksum offset",
+            reason: "outside packet",
+        }));
     }
     let sum = !tun_rs::checksum(&packet[l4..], 0);
     packet[field..field + 2].copy_from_slice(&sum.to_be_bytes());
@@ -829,7 +854,10 @@ fn split(
     mtu: usize,
 ) -> Result<()> {
     if packet.len() > SUPER_MAX {
-        return Err(Error::Invalid("TUN_SUPER_PACKET_EXCEEDED"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO packet length",
+            reason: "exceeds super packet limit",
+        }));
     }
     // Truncation, a total length that disagrees with the frame, and an unknown version are refused
     // before any offset below is used.
@@ -837,30 +865,51 @@ fn split(
     let version = packet[0] >> 4;
     let expected = if version == 4 { GSO_TCPV4 } else { GSO_TCPV6 };
     if header.gso_type != expected {
-        return Err(Error::Invalid("TUN_GSO_VERSION"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO type",
+            reason: "does not match IP version",
+        }));
     }
     let ip = ip_header_len(packet)?;
     // Bare, unfragmented TCP only: an extension header, a fragment or another transport would
     // move every offset below, and the device has no way to say that it meant a different layout.
     let protocol = if version == 4 { packet[9] } else { packet[6] };
     if protocol != TCP_PROTOCOL {
-        return Err(Error::Invalid("TUN_GSO_PROTOCOL"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO IP protocol",
+            reason: "requires unfragmented TCP",
+        }));
     }
     if version == 4 && u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0 {
-        return Err(Error::Invalid("TUN_GSO_PROTOCOL"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO IP protocol",
+            reason: "requires unfragmented TCP",
+        }));
     }
     let tcp = tcp_header_len(packet, ip)?;
     if header.hdr_len != ip + tcp {
-        return Err(Error::Invalid("TUN_GSO_HEADER_LEN"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO header length",
+            reason: "does not match IP and TCP headers",
+        }));
     }
     if header.csum_start != ip {
-        return Err(Error::Invalid("TUN_GSO_CSUM_START"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO checksum start",
+            reason: "does not match TCP header",
+        }));
     }
     if header.csum_offset != TCP_CSUM_OFFSET {
-        return Err(Error::Invalid("TUN_GSO_CSUM_OFFSET"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO checksum offset",
+            reason: "does not match TCP checksum",
+        }));
     }
     if header.gso_size == 0 {
-        return Err(Error::Invalid("TUN_GSO_SIZE"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO segment size",
+            reason: "zero or below minimum segment size",
+        }));
     }
     let payload = &packet[header.hdr_len..];
     // `gso_size` is the sender's segment size, which follows the peer's MSS rather than this link's
@@ -870,21 +919,33 @@ fn split(
     let room = mtu
         .checked_sub(ip + tcp)
         .filter(|room| *room > 0)
-        .ok_or(Error::Invalid("TUN_SEGMENT_MTU"))?;
+        .ok_or(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO segment MTU",
+            reason: "does not fit packet headers",
+        }))?;
     let slice = header.gso_size.min(room);
     // A sender that segments below the floor is refused instead of multiplying one read into an
     // unbounded number of packets; the bound below is derived from this and `SUPER_MAX`.
     if slice < MIN_SLICE {
-        return Err(Error::Invalid("TUN_GSO_SIZE"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO segment size",
+            reason: "zero or below minimum segment size",
+        }));
     }
     // An empty super packet would produce no segment at all, and an unbounded one would multiply
     // the work of a single read.
     let count = payload.len().div_ceil(slice);
     if count == 0 {
-        return Err(Error::Invalid("TUN_GSO_EMPTY"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO payload",
+            reason: "empty",
+        }));
     }
     if count > MAX_SEGMENTS {
-        return Err(Error::Invalid("TUN_GSO_SEGMENTS"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO segment count",
+            reason: "exceeds segment limit",
+        }));
     }
     let mut buffers = vec![vec![0u8; ip + tcp + slice]; count];
     let mut sizes = vec![0usize; count];
@@ -896,8 +957,7 @@ fn split(
         csum_start: header.csum_start as u16,
         csum_offset: header.csum_offset as u16,
     };
-    let written = tun_rs::gso_split(packet, virtio, &mut buffers, &mut sizes, 0, version == 6)
-        .map_err(|_| Error::Invalid("TUN_GSO_SPLIT"))?;
+    let written = tun_rs::gso_split(packet, virtio, &mut buffers, &mut sizes, 0, version == 6)?;
     for (mut segment, size) in buffers.into_iter().zip(sizes).take(written) {
         segment.truncate(size);
         validate_packet_at(&segment, mtu)?;
@@ -912,10 +972,18 @@ fn ip_header_len(packet: &[u8]) -> Result<usize> {
     let length = match packet.first().map(|byte| byte >> 4) {
         Some(4) => usize::from(packet[0] & 15) * 4,
         Some(6) => 40,
-        _ => return Err(Error::Invalid("BAD_INNER_IP")),
+        _ => {
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "inner IP header",
+                reason: "invalid version or length",
+            }));
+        }
     };
     if length < 20 || length > packet.len() {
-        return Err(Error::Invalid("BAD_INNER_IP"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "inner IP header",
+            reason: "invalid version or length",
+        }));
     }
     Ok(length)
 }
@@ -923,11 +991,17 @@ fn ip_header_len(packet: &[u8]) -> Result<usize> {
 /// TCP header length from the data offset, which must fit inside the packet.
 fn tcp_header_len(packet: &[u8], ip: usize) -> Result<usize> {
     if ip + 20 > packet.len() {
-        return Err(Error::Invalid("TUN_GSO_TRUNCATED"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO TCP header",
+            reason: "truncated",
+        }));
     }
     let length = usize::from(packet[ip + 12] >> 4) * 4;
     if length < 20 || ip + length > packet.len() {
-        return Err(Error::Invalid("TUN_GSO_TCP_HEADER"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO TCP header",
+            reason: "invalid data offset",
+        }));
     }
     Ok(length)
 }
@@ -1618,7 +1692,10 @@ mod tests {
         // gso_size zero would make every segment zero payload.
         assert!(matches!(
             decode(&broken(0, |_, frame| set_hdr(frame, 4, 0))),
-            Err(Error::Invalid("TUN_GSO_SIZE"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "GSO segment size",
+                reason: "zero or below minimum segment size"
+            }))
         ));
         // hdr_len that disagrees with the real IP plus TCP header.
         for hdr in [0u16, 20, 40, 51, 53, 60, 300, 1000] {
@@ -1644,20 +1721,32 @@ mod tests {
         // A v4 super packet declared as v6 and the other way round.
         assert!(matches!(
             decode(&broken(0, |_, frame| frame[1] = GSO_TCPV6)),
-            Err(Error::Invalid("TUN_GSO_VERSION"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "GSO type",
+                reason: "does not match IP version"
+            }))
         ));
         assert!(matches!(
             decode(&broken(2, |_, frame| frame[1] = GSO_TCPV4)),
-            Err(Error::Invalid("TUN_GSO_VERSION"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "GSO type",
+                reason: "does not match IP version"
+            }))
         ));
         // A non-TCP transport, a fragment and a truncated frame.
         assert!(matches!(
             decode(&broken(0, |_, frame| frame[VNET_HDR + 9] = 17)),
-            Err(Error::Invalid("TUN_GSO_PROTOCOL"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "GSO IP protocol",
+                reason: "requires unfragmented TCP"
+            }))
         ));
         assert!(matches!(
             decode(&broken(0, |_, frame| frame[VNET_HDR + 7] = 0x20)),
-            Err(Error::Invalid("TUN_GSO_PROTOCOL"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "GSO IP protocol",
+                reason: "requires unfragmented TCP"
+            }))
         ));
         let frame = broken(0, |_, _| {});
         for cut in [0usize, 1, 9, 10, 20, 52] {
@@ -1668,7 +1757,10 @@ mod tests {
         for narrow in [1u16, 2, 64, 127] {
             assert!(matches!(
                 decode(&broken(0, |_, frame| set_hdr(frame, 4, narrow))),
-                Err(Error::Invalid("TUN_GSO_SIZE"))
+                Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "GSO segment size",
+                    reason: "zero or below minimum segment size"
+                }))
             ));
         }
         // A super packet above the size bound.
@@ -1676,12 +1768,17 @@ mod tests {
         oversized[1] = GSO_TCPV4;
         assert!(matches!(
             decode(&oversized),
-            Err(Error::Invalid("TUN_SUPER_PACKET_EXCEEDED"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "GSO packet length",
+                reason: "exceeds super packet limit"
+            }))
         ));
         // A flag bit outside the documented vocabulary.
         assert!(matches!(
             decode(&broken(0, |_, frame| frame[0] = 0x10)),
-            Err(Error::Invalid("TUN_VNET_FLAGS_UNKNOWN"))
+            Err(Error::Decode(DecodeError::UnknownBits {
+                field: "virtio network flags"
+            }))
         ));
         // A segment size larger than the MTU is not a refusal: it is cut at the link MTU instead.
         let wide = decode(&broken(0, |_, frame| set_hdr(frame, 4, 1280)))
@@ -1694,7 +1791,10 @@ mod tests {
         empty[VNET_HDR + 2..VNET_HDR + 4].copy_from_slice(&52u16.to_be_bytes());
         assert!(matches!(
             decode(&empty),
-            Err(Error::Invalid("TUN_GSO_EMPTY"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "GSO payload",
+                reason: "empty"
+            }))
         ));
         // A v4 packet too short to hold a TCP header, and one whose TCP data offset leaves the
         // packet: both would otherwise read header bytes that are not there.
@@ -1707,7 +1807,10 @@ mod tests {
         short.extend_from_slice(&packet);
         assert!(matches!(
             decode(&short),
-            Err(Error::Invalid("TUN_GSO_TRUNCATED"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "GSO TCP header",
+                reason: "truncated"
+            }))
         ));
         let mut wide = vec![0u8; VNET_HDR];
         wide[1] = GSO_TCPV4;
@@ -1719,7 +1822,10 @@ mod tests {
         wide.extend_from_slice(&packet);
         assert!(matches!(
             decode(&wide),
-            Err(Error::Invalid("TUN_GSO_TCP_HEADER"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "GSO TCP header",
+                reason: "invalid data offset"
+            }))
         ));
     }
 
@@ -1776,7 +1882,10 @@ mod tests {
             let frame = broken(0, |_, frame| set_hdr(frame, 4, gso));
             assert!(matches!(
                 decode(&frame),
-                Err(Error::Invalid("TUN_GSO_SIZE"))
+                Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "GSO segment size",
+                    reason: "zero or below minimum segment size"
+                }))
             ));
         }
     }
@@ -1792,7 +1901,10 @@ mod tests {
         frame.extend_from_slice(&packet);
         assert!(matches!(
             decode(&frame),
-            Err(Error::Invalid("TUN_CSUM_OFFSET"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "checksum offset",
+                reason: "outside packet"
+            }))
         ));
         // A frame that carries no packet at all.
         let mut empty = vec![0u8; VNET_HDR];
@@ -1808,7 +1920,10 @@ mod tests {
                         start as usize,
                         TCP_CSUM_OFFSET
                     )),
-                    Err(Error::Invalid("TUN_CSUM_START"))
+                    Err(Error::Decode(DecodeError::InvalidValue {
+                        field: "checksum start",
+                        reason: "does not match transport header"
+                    }))
                 ),
                 "{start}"
             );
@@ -1831,17 +1946,26 @@ mod tests {
         let oversized = ipv4(MTU + 1, 20);
         assert!(matches!(
             tun.write_packet(&oversized),
-            Err(Error::Invalid("TUN_MTU_EXCEEDED"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "TUN packet length",
+                reason: "exceeds device MTU"
+            }))
         ));
         wire.send(&ipv4(MTU + 1, 20)).unwrap();
         assert!(matches!(
             tun.read_packet(),
-            Err(Error::Invalid("TUN_MTU_EXCEEDED"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "TUN packet length",
+                reason: "exceeds device MTU"
+            }))
         ));
         wire.send(&ipv4(MTU + 2, 20)).unwrap();
         assert!(matches!(
             tun.read_packet(),
-            Err(Error::Invalid("TUN_MTU_EXCEEDED"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "TUN packet length",
+                reason: "exceeds device MTU"
+            }))
         ));
         assert!(matches!(tun.read_packet(), Ok(None)));
     }
