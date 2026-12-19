@@ -1,8 +1,6 @@
 //! 成员配置的无写入预检。控制命令继续使用自己的校验入口。
 use super::{connectivity, runtime, transport};
-use crate::{
-    MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, bind, enrollment, fs::read_protected as protected,
-};
+use crate::{MAX_NEIGHBOR_ENDPOINTS, bind, bind_plan, enrollment, fs::read_protected as protected};
 use bee_core::RpcFailure;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
@@ -1293,14 +1291,9 @@ fn alias_config(value: Option<Field<'_>>) -> Result<String> {
     Ok(alias.to_owned())
 }
 
-enum BindDeclaration<'a> {
-    Address(SocketAddr),
-    Interface(&'a str, u16),
-}
-
-fn bind_declaration(text: &str, listen_port: u16) -> Option<BindDeclaration<'_>> {
+fn bind_declaration(text: &str, listen_port: u16) -> Option<bind_plan::BindDeclaration> {
     if let Ok(address) = text.parse() {
-        return Some(BindDeclaration::Address(address));
+        return Some(bind_plan::BindDeclaration::Address(address));
     }
     if text.parse::<std::net::IpAddr>().is_ok() {
         return None;
@@ -1317,7 +1310,10 @@ fn bind_declaration(text: &str, listen_port: u16) -> Option<BindDeclaration<'_>>
     {
         return None;
     }
-    Some(BindDeclaration::Interface(name, port))
+    Some(bind_plan::BindDeclaration::Interface {
+        name: name.to_owned(),
+        port,
+    })
 }
 
 fn listen_port(cfg: &Field<'_>) -> Result<u16> {
@@ -1471,76 +1467,92 @@ struct ExpandedBinds {
     literals: Vec<SocketAddr>,
 }
 
+fn parse_bind_plan(
+    cfg: &Field<'_>,
+    listen_port: u16,
+) -> Result<(bind_plan::BindPlan, Vec<String>)> {
+    let automatic = cfg
+        .optional("bind")
+        .is_none_or(|field| field.value.as_array().is_some_and(Vec::is_empty));
+    if automatic {
+        return Ok((
+            bind_plan::BindPlan::automatic(true, Vec::new()).with_automatic_port(listen_port),
+            vec!["$.bind".into()],
+        ));
+    }
+    let field = cfg.child("bind");
+    let fields = field.array(1..=bind::MAX_BIND_INTERFACES)?;
+    let mut declarations = Vec::with_capacity(fields.len());
+    let mut origins = Vec::with_capacity(fields.len());
+    let mut literals = Vec::new();
+    for field in &fields {
+        match bind_declaration(field.text()?, listen_port).ok_or_else(|| field.invalid())? {
+            bind_plan::BindDeclaration::Address(address) => {
+                if literals.contains(&address) {
+                    return Err(field.error("BAD_BIND_ADDRESSES"));
+                }
+                literals.push(address);
+                declarations.push(bind_plan::BindDeclaration::Address(address));
+            }
+            declaration @ bind_plan::BindDeclaration::Interface { .. } => {
+                declarations.push(declaration);
+            }
+        }
+        origins.push(field.path.clone());
+    }
+    Ok((
+        bind_plan::BindPlan::automatic(false, declarations).with_automatic_port(listen_port),
+        origins,
+    ))
+}
+
 fn expand_binds(
     cfg: &Field<'_>,
     listen_port: u16,
     mut lookup: impl FnMut() -> Result<bind::Interfaces>,
 ) -> Result<ExpandedBinds> {
-    let automatic = cfg
-        .optional("bind")
-        .is_none_or(|field| field.value.as_array().is_some_and(Vec::is_empty));
-    let mut result = ExpandedBinds {
-        addresses: Vec::new(),
-        interfaces: Vec::new(),
-        origins: Vec::new(),
-        literals: Vec::new(),
-        automatic,
-    };
-    let mut push = |address, interface, path: &str| {
-        if let Some(index) = result
-            .addresses
+    let (plan, origins) = parse_bind_plan(cfg, listen_port)?;
+    let needs_interfaces = plan.automatic
+        || plan
+            .declarations
             .iter()
-            .position(|existing| *existing == address)
-        {
-            if result.interfaces[index].is_none() {
-                result.interfaces[index] = interface;
-            }
-        } else {
-            result.addresses.push(address);
-            result.interfaces.push(interface);
-            result.origins.push(path.to_owned());
-        }
+            .any(|declaration| matches!(declaration, bind_plan::BindDeclaration::Interface { .. }));
+    let table = if needs_interfaces {
+        lookup()?
+    } else {
+        Vec::new()
     };
-    if automatic {
-        for (name, address) in bind::select(&lookup()?, None, listen_port)? {
-            push(address, Some(name), "$.bind");
+    let resolved = bind_plan::resolve(&plan, &table).map_err(|error| match error {
+        Error::Invalid(code @ ("TOO_MANY_BIND_ADDRESSES" | "TOO_MANY_BIND_INTERFACES"))
+            if !plan.automatic =>
+        {
+            cfg.child("bind").error(code)
         }
-        return Ok(result);
+        other => other,
+    })?;
+    if let Some((declaration, wait)) = resolved.waits.first().copied() {
+        return match declaration {
+            Some(index) => Err(diagnostic(wait.code(), &origins[index])),
+            None => Err(Error::Invalid(wait.code())),
+        };
     }
-    let field = cfg.child("bind");
-    let fields = field.array(1..=bind::MAX_BIND_INTERFACES)?;
-    let mut table = None;
-    for field in &fields {
-        match bind_declaration(field.text()?, listen_port).ok_or_else(|| field.invalid())? {
-            BindDeclaration::Address(address) => {
-                if result.literals.contains(&address) {
-                    return Err(field.error("BAD_BIND_ADDRESSES"));
-                }
-                result.literals.push(address);
-                push(address, None, &field.path);
-            }
-            BindDeclaration::Interface(name, port) => {
-                if table.is_none() {
-                    table = Some(lookup()?);
-                }
-                for (name, address) in
-                    bind::select(table.as_ref().expect("loaded above"), Some(name), port).map_err(
-                        |error| match error {
-                            Error::Invalid(code) => field.error(code),
-                            Error::Rpc(failure) => field.error(failure.reason()),
-                            other => other,
-                        },
-                    )?
-                {
-                    push(address, Some(name), &field.path);
-                }
-            }
-        }
-    }
-    if result.addresses.len() > MAX_BIND_ADDRESSES {
-        return Err(field.error("TOO_MANY_BIND_ADDRESSES"));
-    }
-    Ok(result)
+    let origins = resolved
+        .candidates
+        .iter()
+        .map(|candidate| {
+            candidate
+                .declaration
+                .map(|index| origins[index].clone())
+                .unwrap_or_else(|| "$.bind".into())
+        })
+        .collect();
+    Ok(ExpandedBinds {
+        addresses: resolved.addresses(),
+        interfaces: resolved.interfaces(),
+        origins,
+        literals: resolved.literals,
+        automatic: resolved.automatic,
+    })
 }
 
 fn permit_binds(
