@@ -334,15 +334,13 @@ impl Node {
         // decision. Collapsing them would report a policy refusal as a bad address.
         if !is_unicast_target(address) || !is_unicast_target(tuple.0) || !is_unicast_target(tuple.1)
         {
-            return Err(Error::Invalid("TCP_CARRIER_TUPLE_INVALID"));
+            return Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "TCP carrier tuple",
+                reason: "addresses must be unicast targets",
+            }));
         }
-        if self
-            .transport_policy()
-            .check_accept(bee_core::native::Protocol::Tcp, tuple.0, tuple.1)
-            .is_err()
-        {
-            return Err(Error::Invalid("TCP_CARRIER_NOT_PERMITTED"));
-        }
+        self.transport_policy()
+            .check_accept(bee_core::native::Protocol::Tcp, tuple.0, tuple.1)?;
         self.trust.member(&peer)?;
         if self.transports.sockets.get(socket).is_none()
             || !self
@@ -707,11 +705,11 @@ mod native_tests {
                     (local, remote),
                     Some(node.id())
                 ),
-                Err(Error::Invalid("NATIVE_OUTBOUND_SOURCE_DENIED"))
+                Err(Error::Rpc(bee_core::RpcFailure::PermissionDenied))
             ));
             assert!(matches!(
                 validate_native_tuple(permit, node.id(), logical, local, (local, remote), None),
-                Err(Error::Invalid("NATIVE_BIND_DENIED"))
+                Err(Error::Rpc(bee_core::RpcFailure::PermissionDenied))
             ));
             assert!(permit.check().is_ok());
         });

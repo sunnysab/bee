@@ -73,11 +73,8 @@ enum FailureKind {
 
 fn classify_core(error: &Error) -> FailureKind {
     match error {
-        Error::Invalid(
-            "NATIVE_DHT_ENDPOINT_DENIED"
-            | "NATIVE_ISOLATED_DHT_ENDPOINT_DENIED"
-            | "NATIVE_ACCEPT_DENIED",
-        ) => FailureKind::Target,
+        Error::Rpc(bee_core::RpcFailure::PermissionDenied)
+        | Error::Transport(bee_core::TransportError::PolicyDatagramDenied) => FailureKind::Target,
         Error::Transport(bee_core::TransportError::NativeRateLimited) => FailureKind::Retry,
         _ => FailureKind::Fatal,
     }
@@ -319,12 +316,11 @@ mod tests {
 
     #[test]
     fn target_refusals_and_backpressure_do_not_become_fatal() {
-        for code in [
-            "NATIVE_DHT_ENDPOINT_DENIED",
-            "NATIVE_ISOLATED_DHT_ENDPOINT_DENIED",
-            "NATIVE_ACCEPT_DENIED",
+        for error in [
+            Error::Rpc(bee_core::RpcFailure::PermissionDenied),
+            Error::Transport(bee_core::TransportError::PolicyDatagramDenied),
         ] {
-            assert_eq!(classify_core(&Error::Invalid(code)), FailureKind::Target);
+            assert_eq!(classify_core(&error), FailureKind::Target);
         }
         assert_eq!(
             classify_core(&Error::Transport(
@@ -333,7 +329,7 @@ mod tests {
             FailureKind::Retry
         );
         assert_eq!(
-            classify_core(&Error::Invalid("NATIVE_CLOSED")),
+            classify_core(&Error::Transport(bee_core::TransportError::PolicyClosed)),
             FailureKind::Fatal
         );
         for error in [

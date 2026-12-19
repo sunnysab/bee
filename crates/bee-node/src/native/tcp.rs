@@ -17,7 +17,10 @@ fn denied(error: bee_core::Error) -> io::Error {
 }
 // Only this exact policy rejection belongs to the accepted connection, not the listener.
 fn accept_error(error: bee_core::Error) -> io::Error {
-    if matches!(error, bee_core::Error::Invalid("NATIVE_ACCEPT_DENIED")) {
+    if matches!(
+        error,
+        bee_core::Error::Transport(bee_core::TransportError::PolicyDatagramDenied)
+    ) {
         io::Error::new(io::ErrorKind::ConnectionAborted, error.to_string())
     } else {
         denied(error)
@@ -915,7 +918,7 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(
                 error,
-                bee_core::Error::Invalid("NATIVE_ACCEPT_DENIED")
+                bee_core::Error::Transport(bee_core::TransportError::PolicyDatagramDenied)
             ));
             assert_eq!(accept_error(error).kind(), io::ErrorKind::ConnectionAborted);
             assert!(permit.check().is_ok());

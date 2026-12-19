@@ -2642,7 +2642,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
     }
     let (wall, now) = rounds.instant();
     match nodes[1].poll(wall, now) {
-        Err(Error::Invalid("NATIVE_CLOSED")) => {}
+        Err(Error::Transport(bee_core::TransportError::PolicyClosed)) => {}
         _ => return Err(Error::Invalid("NATIVE_FLIP_CLOSED_EXPECTED")),
     }
     assert!(nodes[1].transports.sockets.is_empty());
@@ -2659,7 +2659,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
     // Restoring the alias is maintenance, not reconciliation: the closed peer stays closed.
     flip_step(4)?;
     match nodes[1].poll(wall, now) {
-        Err(Error::Invalid("NATIVE_CLOSED")) => {}
+        Err(Error::Transport(bee_core::TransportError::PolicyClosed)) => {}
         _ => return Err(Error::Invalid("NATIVE_FLIP_REVIVED")),
     }
     assert!(nodes[1].transports.sockets.is_empty());

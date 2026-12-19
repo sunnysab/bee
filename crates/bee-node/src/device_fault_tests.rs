@@ -217,7 +217,7 @@ fn retired(node: &mut Node, fds: &[(i32, (u64, u64))], paths: &[PathId], now: u6
     assert!(node.native_io.native.is_some(), "never fall back to Lab");
     assert!(matches!(
         node.native_io.native.as_ref().unwrap().check(),
-        Err(Error::Invalid("NATIVE_CLOSED"))
+        Err(Error::Transport(bee_core::TransportError::PolicyClosed))
     ));
     assert_eq!(node.native_depth, 0);
     assert!(node.transports.sockets.is_empty() && node.transports.tcp.is_empty());
@@ -443,7 +443,10 @@ fn send_fails_before_sendto_and_closes_shared_permit() {
         let error = node
             .send_ip(paths[0], &experiment::ipv4(b"denied"), 2, None, 0)
             .unwrap_err();
-        assert!(matches!(error, Error::Invalid("NATIVE_CLOSED")));
+        assert!(matches!(
+            error,
+            Error::Transport(bee_core::TransportError::PolicyClosed)
+        ));
         assert!(shared.check().is_err());
         retired(node, &fds, &paths, 0);
         evidence(
@@ -738,11 +741,11 @@ fn late_ready_request_generation_and_reopened_journal_cannot_revive() {
             let remaining = node.signer.remaining();
             assert!(matches!(
                 node.send_ip(paths[0], &experiment::ipv4(b"late"), 2, None, 0),
-                Err(Error::Invalid("NATIVE_CLOSED"))
+                Err(Error::Transport(bee_core::TransportError::PolicyClosed))
             ));
             assert!(matches!(
                 node.install(vec![node.id(), old_ready.origin], 60, experiment::WALL, 0),
-                Err(Error::Invalid("NATIVE_CLOSED"))
+                Err(Error::Transport(bee_core::TransportError::PolicyClosed))
             ));
             let mut late = f.ready.clone();
             assert!(matches!(
@@ -754,7 +757,7 @@ fn late_ready_request_generation_and_reopened_journal_cannot_revive() {
                     0,
                     true
                 ),
-                Err(Error::Invalid("NATIVE_CLOSED"))
+                Err(Error::Transport(bee_core::TransportError::PolicyClosed))
             ));
             assert_eq!(
                 node.signer.remaining(),
@@ -899,7 +902,10 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
                 node.native_operation(|node| {
                     let result = node.install(hops, 60, experiment::WALL, 0);
                     assert!(
-                        matches!(&result, Err(Error::Invalid("NATIVE_CLOSED"))),
+                        matches!(
+                            &result,
+                            Err(Error::Transport(bee_core::TransportError::PolicyClosed))
+                        ),
                         "{result:?}"
                     );
                     assert_eq!(node.native_depth, 1);
@@ -927,7 +933,10 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
             },
         );
         assert!(
-            matches!(result, Err(Error::Invalid("NATIVE_CLOSED"))),
+            matches!(
+                result,
+                Err(Error::Transport(bee_core::TransportError::PolicyClosed))
+            ),
             "{result:?}"
         );
         let (failed, sequence, expires) = captured.borrow().expect("real signed REQUEST captured");

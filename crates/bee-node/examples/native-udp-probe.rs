@@ -389,7 +389,10 @@ fn zero_send(node: &Node) -> Result<Value> {
 #[cfg(target_os = "linux")]
 fn closed(node: &Node, clone: &HostPermit, facts: &[SocketFact]) -> Result<Value> {
     require(
-        matches!(clone.check(), Err(Error::Invalid("NATIVE_CLOSED"))),
+        matches!(
+            clone.check(),
+            Err(Error::Transport(bee_core::TransportError::PolicyClosed))
+        ),
         "CLONE_NOT_CLOSED",
     )?;
     require(
@@ -695,7 +698,7 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
             Ok(()) => {
                 zero_send(&node)?;
             }
-            Err(Error::Invalid("NATIVE_CLOSED")) => {
+            Err(Error::Transport(bee_core::TransportError::PolicyClosed)) => {
                 require(clock.now()?.0 >= short_end, "PREMATURE_CLOSE")?;
                 break;
             }
@@ -764,18 +767,27 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
     // No logging, sleeping or packet I/O between tamper/readback and the normal SDK poll.
     let result = witness.poll(wall, mono);
     require(
-        matches!(result, Err(Error::Invalid("NATIVE_CLOSED"))),
+        matches!(
+            result,
+            Err(Error::Transport(bee_core::TransportError::PolicyClosed))
+        ),
         "UNEXPECTED_TAMPER_POLL",
     )?;
     require(clock.now()?.0 < long_end, "TAMPER_CONFOUNDED_BY_EXPIRY")?;
     clock.emit("DEVICE_CLOSED", closed(&witness, &long_clone, &facts)?)?;
     require(
-        matches!(short_clone.check(), Err(Error::Invalid("NATIVE_CLOSED"))),
+        matches!(
+            short_clone.check(),
+            Err(Error::Transport(bee_core::TransportError::PolicyClosed))
+        ),
         "SHORT_CLONE_REOPENED",
     )?;
     drop(witness);
     require(
-        matches!(long_clone.check(), Err(Error::Invalid("NATIVE_CLOSED"))),
+        matches!(
+            long_clone.check(),
+            Err(Error::Transport(bee_core::TransportError::PolicyClosed))
+        ),
         "LONG_CLONE_REOPENED",
     )?;
     let (wall, mono) = clock.now()?;

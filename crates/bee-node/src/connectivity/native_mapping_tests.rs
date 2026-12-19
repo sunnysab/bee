@@ -456,7 +456,7 @@ fn rx_closed(error: &io::Error) -> bool {
             error
                 .get_ref()
                 .and_then(|inner| inner.downcast_ref::<Error>()),
-            Some(Error::Invalid("NATIVE_CLOSED"))
+            Some(Error::Transport(bee_core::TransportError::PolicyClosed))
         )
 }
 
@@ -534,7 +534,7 @@ fn rx_work_rejects_an_expired_deadline_without_polling() {
 fn rx_closed_accepts_only_the_shared_revocation() {
     let closed = io::Error::new(
         io::ErrorKind::PermissionDenied,
-        Error::Invalid("NATIVE_CLOSED"),
+        Error::Transport(bee_core::TransportError::PolicyClosed),
     );
     assert!(rx_closed(&closed));
     assert!(!rx_closed(&io::Error::from(io::ErrorKind::TimedOut)));
@@ -1544,7 +1544,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
     // and HTTP paths; the local retirement above is not a revocation proof on its own.
     core.close();
     match capability.core().check() {
-        Err(Error::Invalid("NATIVE_CLOSED")) => {}
+        Err(Error::Transport(bee_core::TransportError::PolicyClosed)) => {}
         _ => return Err(Error::Invalid("MAPPING_FIXTURE_REVOKE")),
     }
     match Factory::prepare(

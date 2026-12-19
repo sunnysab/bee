@@ -2857,7 +2857,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let foreign = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 47999))?;
             foreign.set_nonblocking(true)?;
             let code = match crate::native::check_udp_socket(&probe_permit, &foreign) {
-                Err(Error::Invalid("NATIVE_BIND_DENIED")) => "NATIVE_BIND_DENIED",
+                Err(Error::Rpc(bee_core::RpcFailure::PermissionDenied)) => "NATIVE_BIND_DENIED",
                 // Any other refusal or an acceptance means this case did not observe the bind rule.
                 Err(_) => {
                     return Err(Error::Invalid(

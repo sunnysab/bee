@@ -993,6 +993,7 @@ pub(crate) mod tests {
     ///
     /// A refusal carries its label in the variant itself: the static `Error::Invalid` string, or
     /// the RPC reason. Any other error is unlabelled and panics instead of being guessed at.
+    #[cfg(feature = "isolated-kernel-fixture")]
     pub(super) fn code<T>(result: Result<T>) -> &'static str {
         match result.err() {
             Some(Error::Invalid(label)) => label,
@@ -1208,7 +1209,7 @@ pub(crate) mod tests {
             assert!(
                 matches!(
                     NativePermit::authorize(wider, &declared),
-                    Err(Error::Invalid("NATIVE_AUTHORITY_SUBSET"))
+                    Err(Error::Rpc(bee_core::RpcFailure::PermissionDenied))
                 ),
                 "{field}"
             );
@@ -1253,7 +1254,7 @@ pub(crate) mod tests {
         // The transport policy is the same lease: closing one closes every entry point.
         assert!(matches!(
             clone.check_alive(),
-            Err(Error::Invalid("NATIVE_CLOSED"))
+            Err(Error::Transport(bee_core::TransportError::PolicyClosed))
         ));
         assert!(
             clone

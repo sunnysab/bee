@@ -2586,7 +2586,11 @@ mod tests {
     fn non_rate_budget_errors_keep_shared_revocation() {
         let budget = metadata_budget(32, 2);
         let failed = AtomicBool::new(false);
-        let _ = reject_budget(&budget, &failed, bee_core::Error::Invalid("NATIVE_CLOSED"));
+        let _ = reject_budget(
+            &budget,
+            &failed,
+            bee_core::Error::Transport(bee_core::TransportError::PolicyClosed),
+        );
         assert!(budget.check().is_err());
         assert!(budget.acquire_connection().is_err());
     }

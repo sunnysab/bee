@@ -231,7 +231,7 @@ fn validated_native_direct(
 
 /// Whether one received datagram was refused instead of the listener being unusable.
 ///
-/// A permit answers with `NATIVE_*` and the direct policy with `POLICY_*`; both describe a
+/// Native rate limits, direct policy rate limits and policy datagram denials all describe a
 /// single refused datagram, so the poll loop records one drop and keeps receiving. Only a
 /// closed, expired or unusable carrier stays fatal.
 fn datagram_refused(error: &Error) -> bool {
@@ -240,11 +240,7 @@ fn datagram_refused(error: &Error) -> bool {
         Error::Transport(
             bee_core::TransportError::NativeRateLimited
                 | bee_core::TransportError::PolicyRateLimited
-        ) | Error::Invalid(
-            "NATIVE_ACCEPT_DENIED"
-                | "NATIVE_ENDPOINT_DENIED"
-                | "POLICY_ACCEPT_DENIED"
-                | "POLICY_ENDPOINT_DENIED"
+                | bee_core::TransportError::PolicyDatagramDenied
         )
     )
 }

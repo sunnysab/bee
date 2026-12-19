@@ -2178,7 +2178,10 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
     let gone = unsafe { libc::fstat(fact.fd, stat.as_mut_ptr()) };
     let gone_errno = std::io::Error::last_os_error().raw_os_error();
     require(
-        matches!(failed, Error::Invalid("NATIVE_CLOSED")),
+        matches!(
+            failed,
+            Error::Transport(bee_core::TransportError::PolicyClosed)
+        ),
         "POLL_ERROR",
     )?;
     require(witness.check().is_err(), "WITNESS_STILL_OPEN")?;
@@ -2240,7 +2243,10 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         .err()
         .ok_or(invalid("BUSINESS_SEND_AFTER_RETIREMENT"))?;
     require(
-        matches!(business_refused, Error::Invalid("NATIVE_CLOSED")),
+        matches!(
+            business_refused,
+            Error::Transport(bee_core::TransportError::PolicyClosed)
+        ),
         "BUSINESS_SEND_ERROR",
     )?;
     let stable_resources = resources_json(&nodes[1].resources());
@@ -2261,7 +2267,10 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
             .err()
             .ok_or(invalid("LATE_CONTROL_ACCEPTED"))?;
         require(
-            matches!(denied, Error::Invalid("NATIVE_CLOSED")),
+            matches!(
+                denied,
+                Error::Transport(bee_core::TransportError::PolicyClosed)
+            ),
             "LATE_CONTROL_ERROR",
         )?;
         require(
@@ -2275,7 +2284,10 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         .err()
         .ok_or(invalid("SEND_AFTER_RETIREMENT"))?;
     require(
-        matches!(refused, Error::Invalid("NATIVE_CLOSED")),
+        matches!(
+            refused,
+            Error::Transport(bee_core::TransportError::PolicyClosed)
+        ),
         "SEND_ERROR",
     )?;
     let (_, now) = clock.now()?;
@@ -2321,7 +2333,10 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
     .err()
     .ok_or(invalid("CLOSED_CAP_REBUILD_ACCEPTED"))?;
     require(
-        matches!(rebuilt, Error::Invalid("NATIVE_CLOSED")),
+        matches!(
+            rebuilt,
+            Error::Transport(bee_core::TransportError::PolicyClosed)
+        ),
         "CLOSED_CAP_REBUILD_ERROR",
     )?;
     require(

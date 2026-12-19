@@ -516,7 +516,9 @@ impl NativeIo {
                 return Err(error);
             }
             if lease.ensure_fresh().is_err() {
-                return Err(Error::Invalid("NATIVE_ACCEPT_DENIED"));
+                return Err(Error::Transport(
+                    bee_core::TransportError::PolicyDatagramDenied,
+                ));
             }
             return Ok((length, remote));
         }
@@ -544,7 +546,9 @@ impl NativeIo {
             if let Some(lease) = &interface_lease
                 && lease.ensure_fresh().is_err()
             {
-                return Err(Error::Invalid("NATIVE_ACCEPT_DENIED"));
+                return Err(Error::Transport(
+                    bee_core::TransportError::PolicyDatagramDenied,
+                ));
             }
         }
         Ok(received)
@@ -564,7 +568,9 @@ impl NativeIo {
                 .filter(|interface| interface.local() == local)
                 .collect::<Vec<_>>();
             if matching.len() != 1 || matching[0].index() != index {
-                return Err(Error::Invalid("NATIVE_ACCEPT_DENIED"));
+                return Err(Error::Transport(
+                    bee_core::TransportError::PolicyDatagramDenied,
+                ));
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -609,7 +615,9 @@ impl NativeIo {
                 .check_endpoint(bee_core::native::Protocol::Udp, address)
                 .is_err()
         {
-            return Err(Error::Invalid("POLICY_ENDPOINT_DENIED"));
+            return Err(Error::Transport(
+                bee_core::TransportError::PolicyDatagramDenied,
+            ));
         }
         Ok(dynamic_udp4)
     }

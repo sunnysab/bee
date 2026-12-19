@@ -103,10 +103,13 @@ fn mapping_toml_is_strict_in_the_declaration() {
     let mut wrong_owner = permit.clone();
     wrong_owner["listeners"][0]["address"] = json!("192.0.2.1:49002");
     let declared = spec(&wrong_owner).unwrap();
-    assert_eq!(
-        crate::permit::tests::code(NativePermit::authorize(declared.clone(), &declared)),
-        "NATIVE_MAPPING_INVALID"
-    );
+    assert!(matches!(
+        NativePermit::authorize(declared.clone(), &declared),
+        Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+            field: "gateway mapping",
+            ..
+        }))
+    ));
 }
 
 #[cfg(feature = "isolated-kernel-fixture")]

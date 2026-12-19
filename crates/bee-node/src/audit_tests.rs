@@ -91,7 +91,7 @@ fn a_wildcard_listener_is_refused_before_any_socket_exists() {
                     &[address.parse().unwrap()],
                     Limits::default()
                 ),
-                Err(Error::Invalid("POLICY_BIND_DENIED"))
+                Err(Error::Rpc(RpcFailure::PermissionDenied))
             ),
             "{address}"
         );
@@ -156,22 +156,18 @@ fn a_peer_endpoint_must_be_a_unicast_tuple_and_never_a_duplicate() {
 
 #[test]
 fn only_a_refused_datagram_is_non_fatal_for_either_carrier() {
-    // A permit answers with `NATIVE_*` and the direct policy with `POLICY_*`; both mean one
-    // refused datagram, so neither may end the poll loop.
+    // A permit and the direct policy describe one refused datagram in the same typed errors,
+    // so neither may end the poll loop.
     for error in [
         Error::Transport(bee_core::TransportError::NativeRateLimited),
-        Error::Invalid("NATIVE_ACCEPT_DENIED"),
-        Error::Invalid("NATIVE_ENDPOINT_DENIED"),
         Error::Transport(bee_core::TransportError::PolicyRateLimited),
-        Error::Invalid("POLICY_ACCEPT_DENIED"),
-        Error::Invalid("POLICY_ENDPOINT_DENIED"),
+        Error::Transport(bee_core::TransportError::PolicyDatagramDenied),
     ] {
         assert!(datagram_refused(&error), "{error:?}");
     }
     // A closed, misdeclared or unreadable carrier is not one refused datagram and stays fatal.
     for error in [
-        Error::Invalid("NATIVE_CLOSED"),
-        Error::Invalid("POLICY_CLOSED"),
+        Error::Transport(bee_core::TransportError::PolicyClosed),
         Error::Invalid("NATIVE_LIMITS"),
         Error::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
     ] {

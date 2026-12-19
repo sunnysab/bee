@@ -1574,7 +1574,7 @@ mod tests {
         // A closed capability or lease is authority, not a UDP transport failure.
         for error in [
             Error::Invalid("MEMBER_DENIED"),
-            Error::Invalid("NATIVE_CLOSED"),
+            Error::Transport(bee_core::TransportError::PolicyClosed),
             Error::Transport(bee_core::TransportError::NativeRateLimited),
         ] {
             let mut attempt = Attempt::default();
