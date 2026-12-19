@@ -893,16 +893,22 @@ impl Op {
     pub fn verify(&self, network: NetworkId, epoch: u64, at: u64) -> Result<()> {
         self.validate()?;
         if self.claims.network != network {
-            return Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"));
+            return Err(Error::ManagementState(
+                crate::ManagementStateError::NetworkMismatch,
+            ));
         }
         if self.claims.epoch != epoch {
-            return Err(Error::Invalid("MANAGEMENT_BAD_EPOCH"));
+            return Err(Error::ManagementState(
+                crate::ManagementStateError::EpochMismatch,
+            ));
         }
         if self.claims.issued > at.saturating_add(MAX_SKEW) {
-            return Err(Error::Invalid("MANAGEMENT_ISSUED_IN_FUTURE"));
+            return Err(Error::ManagementState(
+                crate::ManagementStateError::IssuedInFuture,
+            ));
         }
         if at >= self.claims.expires {
-            return Err(Error::Invalid("MANAGEMENT_EXPIRED"));
+            return Err(Error::ManagementState(crate::ManagementStateError::Expired));
         }
         let key = VerifyingKey::from_bytes(&self.author_public)
             .map_err(|_| Error::Rpc(RpcFailure::ManagementBadAuthorKey))?;

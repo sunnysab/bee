@@ -21,6 +21,7 @@ pub mod identity;
 pub mod ipam;
 pub mod label;
 pub mod management;
+mod management_state_error;
 pub mod membership;
 pub mod native;
 pub mod network_config;
@@ -53,6 +54,7 @@ pub use dht_error::DhtError;
 pub use discovery_error::DiscoveryError;
 pub use guest_error::GuestError;
 pub use host_error::HostError;
+pub use management_state_error::ManagementStateError;
 pub use path_error::PathError;
 pub use peering::{PeerContextId, SessionScope};
 pub use port_mapping_error::PortMappingError;
@@ -189,6 +191,8 @@ pub enum Error {
     #[error(transparent)]
     Governance(#[from] management::GovernanceError),
     #[error(transparent)]
+    ManagementState(#[from] ManagementStateError),
+    #[error(transparent)]
     Host(#[from] HostError),
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -241,6 +245,7 @@ impl Error {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Governance(reason) => reason.code(),
+            Self::ManagementState(reason) => reason.code(),
             Self::Host(reason) => reason.code(),
             Self::Store(reason) => reason.code(),
             Self::Capacity(reason) => reason.code(),

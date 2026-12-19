@@ -230,6 +230,23 @@ fn governance_code(reason: GovernanceError) -> RpcFailure {
 
 fn domain_category(failure: &Error) -> RpcFailure {
     match failure {
+        Error::ManagementState(reason) => match reason {
+            bee_core::ManagementStateError::AuthorSequenceExhausted => {
+                RpcFailure::ResourceExhausted
+            }
+            bee_core::ManagementStateError::HistoryOrder => RpcFailure::Conflict,
+            bee_core::ManagementStateError::NotRootWriter => RpcFailure::PermissionDenied,
+            bee_core::ManagementStateError::UnknownCapability => RpcFailure::NotFound,
+            bee_core::ManagementStateError::TimeRegression => RpcFailure::Conflict,
+            bee_core::ManagementStateError::UnknownPool => RpcFailure::NotFound,
+            bee_core::ManagementStateError::RealmMismatch => RpcFailure::Conflict,
+            bee_core::ManagementStateError::NotAMember => RpcFailure::PermissionDenied,
+            bee_core::ManagementStateError::UnknownClaim => RpcFailure::NotFound,
+            bee_core::ManagementStateError::NetworkMismatch => RpcFailure::PermissionDenied,
+            bee_core::ManagementStateError::EpochMismatch => RpcFailure::Conflict,
+            bee_core::ManagementStateError::IssuedInFuture => RpcFailure::Conflict,
+            bee_core::ManagementStateError::Expired => RpcFailure::Conflict,
+        },
         Error::Host(reason) => match reason {
             bee_core::HostError::CheckDeadline => RpcFailure::WaitTimeout,
             bee_core::HostError::NatDeadline => RpcFailure::WaitTimeout,
@@ -3073,6 +3090,7 @@ impl Dispatcher {
                 if let Err(error) = &submitted {
                     let reason = match error {
                         Error::Governance(_)
+                        | Error::ManagementState(_)
                         | Error::Capacity(_)
                         | Error::Identifier(_)
                         | Error::Invalid(_)

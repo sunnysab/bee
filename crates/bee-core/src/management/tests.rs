@@ -775,18 +775,24 @@ fn wrong_network_epoch_and_signature_never_commit() {
     let op = Op::signed(&author, crossed, add_member([0x21; 32], PERMANENT)).unwrap();
     assert!(matches!(
         op.verify(NET, EPOCH, NOW),
-        Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"))
+        Err(Error::ManagementState(
+            crate::ManagementStateError::NetworkMismatch
+        ))
     ));
     assert!(matches!(
         state.prepare(op, &root(), NOW),
-        Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"))
+        Err(Error::ManagementState(
+            crate::ManagementStateError::NetworkMismatch
+        ))
     ));
     let mut crossed = claims(1, NOW, OpId::NONE, vec![]);
     crossed.epoch = 2;
     let op = Op::signed(&author, crossed, add_member([0x21; 32], PERMANENT)).unwrap();
     assert!(matches!(
         state.prepare(op, &root(), NOW),
-        Err(Error::Invalid("MANAGEMENT_BAD_EPOCH"))
+        Err(Error::ManagementState(
+            crate::ManagementStateError::EpochMismatch
+        ))
     ));
 
     let mut tampered = Op::signed(
@@ -849,7 +855,9 @@ fn prepare_validates_without_publishing() {
     .unwrap();
     assert!(matches!(
         state.prepare(late, &root(), NOW - 10),
-        Err(Error::Invalid("MANAGEMENT_TIME_REGRESSION"))
+        Err(Error::ManagementState(
+            crate::ManagementStateError::TimeRegression
+        ))
     ));
     // Only the configured root may append.
     let next = Op::signed(
@@ -860,7 +868,9 @@ fn prepare_validates_without_publishing() {
     .unwrap();
     assert!(matches!(
         state.prepare(next, &admin(), NOW + 1),
-        Err(Error::Invalid("MANAGEMENT_BAD_ROOT"))
+        Err(Error::ManagementState(
+            crate::ManagementStateError::NotRootWriter
+        ))
     ));
 }
 
@@ -1711,7 +1721,9 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     );
     assert!(matches!(
         state.accept(stranger),
-        Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"))
+        Err(Error::ManagementState(
+            crate::ManagementStateError::NotAMember
+        ))
     ));
     // Releasing an unknown claim cannot borrow any pool scope.
     let unknown = forge(
@@ -1725,7 +1737,9 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     );
     assert!(matches!(
         state.accept(unknown),
-        Err(Error::Invalid("MANAGEMENT_UNKNOWN_CLAIM"))
+        Err(Error::ManagementState(
+            crate::ManagementStateError::UnknownClaim
+        ))
     ));
     let released = seal(
         &mut state,
