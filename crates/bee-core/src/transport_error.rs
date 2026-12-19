@@ -19,6 +19,14 @@ pub enum TransportError {
     NativeRateLimited,
     #[error("policy rate limit reached")]
     PolicyRateLimited,
+    #[error("transport policy denied this datagram")]
+    PolicyDatagramDenied,
+    #[error("transport policy is closed")]
+    PolicyClosed,
+    #[error("transport policy state is poisoned")]
+    PolicyPoisoned,
+    #[error("write reported more bytes than budgeted")]
+    PolicyWriteOverflow,
     #[error("amplification resource limit reached")]
     AmplificationLimited,
     #[error("inbox resource limit reached")]

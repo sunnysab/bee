@@ -184,7 +184,16 @@ impl DropReason {
         match error {
             Error::Invalid(code) => Self::classify(code),
             Error::Rpc(failure) => Self::classify(failure.reason()),
-            Error::Wire(_) | Error::Control(_) => Self::Malformed,
+            Error::Decode(_) | Error::Wire(_) | Error::Control(_) => Self::Malformed,
+            Error::Fragment(
+                bee_core::FragmentError::Decode(_)
+                | bee_core::FragmentError::Overlap
+                | bee_core::FragmentError::Conflict
+                | bee_core::FragmentError::TooManyFragments,
+            ) => Self::Malformed,
+            Error::Fragment(bee_core::FragmentError::ReassemblyLimitExceeded { .. }) => {
+                Self::Capacity
+            }
             Error::Noise(_) => Self::Unauthorized,
             Error::Io(_) => Self::Transport,
             Error::Session(SessionError::ReplayOrTooOld) => Self::Replay,
@@ -206,6 +215,7 @@ impl DropReason {
             Error::Discovery(DiscoveryError::CloseTimeout) => Self::Expired,
             Error::Dht(DhtError::CloseTimeout | DhtError::PutTimeout) => Self::Expired,
             Error::Capacity(_) | Error::Membership(_) => Self::Capacity,
+            Error::Transport(TransportError::PolicyDatagramDenied) => Self::Unauthorized,
             Error::Transport(
                 TransportError::NativeConnectionLimited
                 | TransportError::NativeRateLimited

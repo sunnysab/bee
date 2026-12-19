@@ -4,7 +4,10 @@
 //! Label/lease, E2E AEAD and replay all succeeded, so these bytes were never
 //! plaintext on the wire. Quotas reserve the *declared* group length, so a peer
 //! announcing a large packet and sending a single byte still pays for it.
-use crate::{EpochId, Error, NodeId, Result, SessionScope, session::validate_ip};
+use crate::{
+    DecodeError, EpochId, Error, FragmentError, NodeId, ReassemblyScope, Result, SessionScope,
+    session::validate_ip,
+};
 use bee_wire::fragment::{FragmentHeader, MAX_FRAGMENTS, MAX_PACKET_LEN};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,13 +40,25 @@ impl AuthenticatedFragment {
     pub(crate) fn decode(payload: &[u8]) -> Result<Self> {
         let (header, chunk) = FragmentHeader::decode(payload)?;
         if chunk.is_empty() {
-            return Err(Error::Invalid("FRAGMENT_EMPTY_CHUNK"));
+            return Err(DecodeError::InvalidValue {
+                field: "fragment chunk",
+                reason: "must not be empty",
+            }
+            .into());
         }
         if header.total < MIN_PACKET || usize::from(header.total) > MAX_PACKET_LEN {
-            return Err(Error::Invalid("FRAGMENT_BAD_TOTAL"));
+            return Err(DecodeError::OutOfRange {
+                field: "fragment total",
+                actual: u64::from(header.total),
+            }
+            .into());
         }
         if usize::from(header.offset) + chunk.len() > usize::from(header.total) {
-            return Err(Error::Invalid("FRAGMENT_RANGE"));
+            return Err(DecodeError::InvalidValue {
+                field: "fragment range",
+                reason: "extends beyond declared total",
+            }
+            .into());
         }
         Ok(Self {
             id: header.id,
@@ -73,13 +88,20 @@ impl Group {
         start: usize,
         end: usize,
         chunk: &[u8],
-    ) -> std::result::Result<bool, &'static str> {
+    ) -> std::result::Result<bool, FragmentError> {
         if self.total != total {
-            return Err("FRAGMENT_TOTAL_MISMATCH");
+            return Err(FragmentError::Decode(DecodeError::length(
+                "fragment total",
+                usize::from(self.total),
+                usize::from(total),
+            )));
         }
         // decode() proved this; re-checked because an out-of-range slice is a panic.
         if end > usize::from(self.total) {
-            return Err("FRAGMENT_RANGE");
+            return Err(FragmentError::Decode(DecodeError::InvalidValue {
+                field: "fragment range",
+                reason: "extends beyond declared total",
+            }));
         }
         for &(known_start, known_end) in &self.ranges {
             if start < known_end && known_start < end {
@@ -87,15 +109,15 @@ impl Group {
                     if self.buf[known_start..known_end] == chunk[..] {
                         Ok(true)
                     } else {
-                        Err("FRAGMENT_CONTENT_MISMATCH")
+                        Err(FragmentError::Conflict)
                     }
                 } else {
-                    Err("FRAGMENT_OVERLAP")
+                    Err(FragmentError::Overlap)
                 };
             }
         }
         if self.ranges.len() >= MAX_FRAGMENTS {
-            return Err("FRAGMENT_TOO_MANY");
+            return Err(FragmentError::TooManyFragments);
         }
         Ok(false)
     }
@@ -144,9 +166,9 @@ impl Reassembler {
         match verdict {
             Some(Ok(true)) => return Ok(None),
             Some(Ok(false)) => {}
-            Some(Err(code)) => {
+            Some(Err(error)) => {
                 self.groups.remove(&key);
-                return Err(Error::Invalid(code));
+                return Err(error.into());
             }
             None => {
                 // Every bound and quota is checked before the buffer exists.
@@ -163,12 +185,16 @@ impl Reassembler {
                 if (self.groups.len() >= MAX_GROUPS && victim.is_none())
                     || self.reserved() - released + total > MAX_RESERVED
                 {
-                    return Err(Error::Invalid("FRAGMENT_GLOBAL_LIMIT"));
+                    return Err(Error::Fragment(FragmentError::ReassemblyLimitExceeded {
+                        scope: ReassemblyScope::Global,
+                    }));
                 }
                 if (groups >= MAX_SOURCE_GROUPS && victim.is_none())
                     || reserved - released + total > MAX_SOURCE_RESERVED
                 {
-                    return Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"));
+                    return Err(Error::Fragment(FragmentError::ReassemblyLimitExceeded {
+                        scope: ReassemblyScope::Source,
+                    }));
                 }
                 if let Some((&old, _)) = victim {
                     self.groups.remove(&old);
@@ -423,14 +449,19 @@ mod tests {
         assert!(feed(&mut r, slice(&p, 1, 0, 100)).is_none());
         assert!(matches!(
             feed_result(&mut r, slice(&other, 1, 0, 100)),
-            Err(Error::Invalid("FRAGMENT_CONTENT_MISMATCH"))
+            Err(Error::Fragment(FragmentError::Conflict))
         ));
         assert_eq!(r.resources(), (0, 0));
 
         assert!(feed(&mut r, slice(&p, 1, 0, 100)).is_none());
         assert!(matches!(
             feed_result(&mut r, frag(1, 201, 0, &p[..100])),
-            Err(Error::Invalid("FRAGMENT_TOTAL_MISMATCH"))
+            Err(Error::Fragment(FragmentError::Decode(
+                DecodeError::InvalidLength {
+                    field: "fragment total",
+                    ..
+                }
+            )))
         ));
         assert_eq!(r.resources(), (0, 0));
 
@@ -438,7 +469,7 @@ mod tests {
         assert!(feed(&mut r, slice(&p, 1, 0, 100)).is_none());
         assert!(matches!(
             feed_result(&mut r, slice(&p, 1, 99, 50)),
-            Err(Error::Invalid("FRAGMENT_OVERLAP"))
+            Err(Error::Fragment(FragmentError::Overlap))
         ));
         assert_eq!(r.resources(), (0, 0));
     }
@@ -452,7 +483,9 @@ mod tests {
         // A second maximal group exceeds the 64KiB per-source reservation.
         assert!(matches!(
             feed_result(&mut r, frag(2, 65_535, 0, &[0])),
-            Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"))
+            Err(Error::Fragment(FragmentError::ReassemblyLimitExceeded {
+                scope: ReassemblyScope::Source
+            }))
         ));
         assert_eq!(r.resources(), (1, 65_535));
         // Ranges past the declared total never create state.
@@ -480,7 +513,9 @@ mod tests {
         // peer(1) is already at its own source quota, so this is the global one.
         assert!(matches!(
             put_result(&mut r, peer(9), EPOCH, frag(1, 100, 0, &[0]), 0),
-            Err(Error::Invalid("FRAGMENT_GLOBAL_LIMIT"))
+            Err(Error::Fragment(FragmentError::ReassemblyLimitExceeded {
+                scope: ReassemblyScope::Global
+            }))
         ));
     }
 
@@ -496,7 +531,9 @@ mod tests {
         assert_eq!(r.resources().0, 32);
         assert!(matches!(
             put_result(&mut r, peer(9), EPOCH, slice(&p, 0, 0, 20), 0),
-            Err(Error::Invalid("FRAGMENT_GLOBAL_LIMIT"))
+            Err(Error::Fragment(FragmentError::ReassemblyLimitExceeded {
+                scope: ReassemblyScope::Global
+            }))
         ));
 
         let mut r = Reassembler::default();
@@ -505,7 +542,9 @@ mod tests {
         }
         assert!(matches!(
             feed_result(&mut r, slice(&p, 0, 0, 20)),
-            Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"))
+            Err(Error::Fragment(FragmentError::ReassemblyLimitExceeded {
+                scope: ReassemblyScope::Source
+            }))
         ));
         assert_eq!(r.resources().0, MAX_SOURCE_GROUPS);
     }
@@ -543,7 +582,9 @@ mod tests {
         // 最早的组已被替换；迟到的片不能再挤掉更新的组。
         assert!(matches!(
             feed_result(&mut r, slice(&p, 10, 0, 1144)),
-            Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"))
+            Err(Error::Fragment(FragmentError::ReassemblyLimitExceeded {
+                scope: ReassemblyScope::Source
+            }))
         ));
         assert_eq!(feed(&mut r, slice(&p, next, 1144, 264)), Some(p.clone()));
         for id in (12..next).step_by(2) {
@@ -563,11 +604,15 @@ mod tests {
         // 不同 Epoch 的 Counter 不可比较；替换也须满足剩余字节配额。
         assert!(matches!(
             r.insert(PEER, [3; 16], slice(&p, next, 0, 20), 0),
-            Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"))
+            Err(Error::Fragment(FragmentError::ReassemblyLimitExceeded {
+                scope: ReassemblyScope::Source
+            }))
         ));
         assert!(matches!(
             feed_result(&mut r, frag(next, 65_535, 0, &[0])),
-            Err(Error::Invalid("FRAGMENT_SOURCE_LIMIT"))
+            Err(Error::Fragment(FragmentError::ReassemblyLimitExceeded {
+                scope: ReassemblyScope::Source
+            }))
         ));
         let fill = ((MAX_RESERVED - r.resources().1) / 4) as u16;
         for source in 2..=5 {
@@ -576,7 +621,9 @@ mod tests {
         assert_eq!(r.resources().1, MAX_RESERVED);
         assert!(matches!(
             feed_result(&mut r, frag(next, 41, 0, &[0])),
-            Err(Error::Invalid("FRAGMENT_GLOBAL_LIMIT"))
+            Err(Error::Fragment(FragmentError::ReassemblyLimitExceeded {
+                scope: ReassemblyScope::Global
+            }))
         ));
         assert_eq!(feed(&mut r, slice(&p, 0, 20, 20)), Some(p));
     }
@@ -606,7 +653,7 @@ mod tests {
         assert_eq!(r.resources(), (1, 6_500));
         assert!(matches!(
             feed_result(&mut r, slice(&p, 9, 6_400, 100)),
-            Err(Error::Invalid("FRAGMENT_TOO_MANY"))
+            Err(Error::Fragment(FragmentError::TooManyFragments))
         ));
         assert_eq!(r.resources(), (0, 0));
     }
@@ -662,7 +709,10 @@ mod tests {
         assert!(feed(&mut r, slice(&p, 1, 0, 30)).is_none());
         assert!(matches!(
             feed_result(&mut r, slice(&p, 1, 30, 30)),
-            Err(Error::Invalid("BAD_INNER_IP"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "inner IP packet",
+                ..
+            }))
         ));
         assert_eq!(r.resources(), (0, 0));
     }

@@ -15,6 +15,7 @@ mod discovery_error;
 pub mod encoding;
 pub mod firewall;
 pub mod fragment;
+mod fragment_error;
 mod guest_error;
 mod hint_error;
 pub mod hop;
@@ -64,6 +65,7 @@ pub use control_state_error::ControlStateError;
 pub use decode_error::DecodeError;
 pub use dht_error::DhtError;
 pub use discovery_error::DiscoveryError;
+pub use fragment_error::{FragmentError, ReassemblyScope};
 pub use guest_error::GuestError;
 pub use hint_error::HintError;
 pub use host_error::HostError;
@@ -256,6 +258,10 @@ pub enum Error {
     Path(#[from] PathError),
     #[error(transparent)]
     Multicast(#[from] MulticastError),
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
+    #[error(transparent)]
+    Fragment(#[from] FragmentError),
     /// 结果无法确认；底层原因可能含有路径或响应字段。
     #[error("{operation}")]
     OutcomeUnknown {

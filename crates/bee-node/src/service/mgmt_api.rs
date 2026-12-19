@@ -527,6 +527,10 @@ fn domain_category(failure: &Error) -> RpcFailure {
             bee_core::TransportError::NativeConnectionLimited => RpcFailure::ResourceExhausted,
             bee_core::TransportError::NativeRateLimited => RpcFailure::RateLimited,
             bee_core::TransportError::PolicyRateLimited => RpcFailure::RateLimited,
+            bee_core::TransportError::PolicyDatagramDenied => RpcFailure::PermissionDenied,
+            bee_core::TransportError::PolicyClosed => RpcFailure::Conflict,
+            bee_core::TransportError::PolicyPoisoned => RpcFailure::Internal,
+            bee_core::TransportError::PolicyWriteOverflow => RpcFailure::Internal,
             bee_core::TransportError::AmplificationLimited => RpcFailure::ResourceExhausted,
             bee_core::TransportError::InboxLimited => RpcFailure::ResourceExhausted,
             bee_core::TransportError::OutputLimited => RpcFailure::RateLimited,
@@ -899,7 +903,17 @@ fn failure(id: Value, failure: Error) -> Value {
         }
         Error::Governance(reason) => governance_code(*reason),
         Error::Capacity(_) => RpcFailure::ResourceExhausted,
-        Error::Identifier(_) | Error::Invalid(_) => RpcFailure::InvalidArgument,
+        Error::Identifier(_) | Error::Invalid(_) | Error::Decode(_) => RpcFailure::InvalidArgument,
+        Error::Fragment(reason) => match reason {
+            bee_core::FragmentError::Decode(_) => RpcFailure::InvalidArgument,
+            bee_core::FragmentError::Overlap | bee_core::FragmentError::Conflict => {
+                RpcFailure::Conflict
+            }
+            bee_core::FragmentError::TooManyFragments
+            | bee_core::FragmentError::ReassemblyLimitExceeded { .. } => {
+                RpcFailure::ResourceExhausted
+            }
+        },
         Error::OutcomeUnknown {
             operation: bee_core::UncertainOperation::RejoinPublish,
             ..
