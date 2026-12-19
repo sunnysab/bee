@@ -173,7 +173,9 @@ fn verified_package_produces_android_config_and_tunnel() {
     for _ in 0..2 {
         assert!(matches!(
             bee_node::test_android_startup(&joined.node_config_path),
-            Err(bee_core::Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+            Err(bee_core::Error::Store(
+                bee_core::StoreError::SequenceJournalRequired
+            ))
         ));
         assert!(!journal.exists());
     }

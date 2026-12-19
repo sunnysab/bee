@@ -2263,7 +2263,7 @@ mod tests {
         // 一、空目录：缺成员序号日志，先于授权 floor 与 Service 检查拒绝。
         assert!(matches!(
             run_userspace(&path, None),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+            Err(Error::Store(bee_core::StoreError::SequenceJournalRequired))
         ));
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
 
@@ -2281,7 +2281,9 @@ mod tests {
         let pristine = std::fs::read(&sequence).unwrap();
         assert!(matches!(
             run_userspace(&path, None),
-            Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
+            Err(Error::Store(
+                bee_core::StoreError::AuthorizationStoreRequired
+            ))
         ));
         assert!(!authorization.exists());
         assert_eq!(std::fs::read(&sequence).unwrap(), pristine);

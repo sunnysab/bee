@@ -6,7 +6,7 @@
 use crate::journal::Journal;
 use bee_core::RpcFailure;
 use bee_core::{
-    Error, NetworkId, NodeId, Result,
+    Error, NetworkId, NodeId, Result, StoreError,
     membership::{TICKET_LEN, Ticket},
     service::{
         Kind, Record,
@@ -157,7 +157,7 @@ fn decode_row(
     network: NetworkId,
     authorities: &[[u8; 32]],
 ) -> Result<([u8; 32], Row)> {
-    let corrupt = || Error::Invalid("SERVICE_STATE_CORRUPT");
+    let corrupt = || Error::Store(StoreError::ServiceStateCorrupt);
     if bytes.len() != ROW {
         return Err(corrupt());
     }
@@ -201,7 +201,7 @@ fn decode_slot(
     authorities: &[[u8; 32]],
     bytes: &[u8],
 ) -> Result<(u64, bool, Vec<Row>)> {
-    let corrupt = || Error::Invalid("SERVICE_STATE_CORRUPT");
+    let corrupt = || Error::Store(StoreError::ServiceStateCorrupt);
     if bytes.len() != SLOT
         || slot_checksum(DOMAIN, prefix, &bytes[..SLOT - 32]) != bytes[SLOT - 32..]
     {
@@ -237,7 +237,7 @@ fn encode_slot(
     unavailable: bool,
 ) -> Result<Vec<u8>> {
     if rows.len() > CAPACITY {
-        return Err(Error::Invalid("SERVICE_STATE_FULL"));
+        return Err(Error::Store(StoreError::ServiceStateFull));
     }
     let mut bytes = vec![0; SLOT];
     bytes[..8].copy_from_slice(&generation.to_be_bytes());
@@ -279,7 +279,7 @@ impl Store {
             match options().create_new(true).open(path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(Error::Invalid("SERVICE_STATE_EXISTS"));
+                    return Err(Error::Store(StoreError::ServiceStateExists));
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -287,13 +287,13 @@ impl Store {
             match options().open(path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::Invalid("SERVICE_STATE_REQUIRED"));
+                    return Err(Error::Store(StoreError::ServiceStateRequired));
                 }
                 Err(error) => return Err(error.into()),
             }
         };
         file.try_lock()
-            .map_err(|_| Error::Invalid("SERVICE_STATE_LOCKED"))?;
+            .map_err(|_| Error::Store(StoreError::ServiceStateLocked))?;
         let metadata = file.metadata()?;
         // SAFETY: geteuid has no arguments and only returns the effective uid.
         let uid = unsafe { libc::geteuid() };
@@ -301,7 +301,7 @@ impl Store {
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o077 != 0
         {
-            return Err(Error::Invalid("UNSAFE_SERVICE_STATE"));
+            return Err(Error::Store(StoreError::UnsafeServiceState));
         }
         let mut prefix = [0; PREFIX];
         prefix[..4].copy_from_slice(&MAGIC);
@@ -320,16 +320,16 @@ impl Store {
             .sync_all()?;
         }
         if file.metadata()?.len() != LENGTH as u64 {
-            return Err(Error::Invalid("SERVICE_STATE_CORRUPT"));
+            return Err(Error::Store(StoreError::ServiceStateCorrupt));
         }
         let mut bytes = vec![0; LENGTH];
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut bytes)?;
         if bytes[..4] != MAGIC {
-            return Err(Error::Invalid("SERVICE_STATE_FORMAT_INCOMPATIBLE"));
+            return Err(Error::Store(StoreError::ServiceStateFormatIncompatible));
         }
         if bytes[..PREFIX] != prefix {
-            return Err(Error::Invalid("SERVICE_STATE_CONTEXT"));
+            return Err(Error::Store(StoreError::ServiceStateContext));
         }
         let first = decode_slot(
             &prefix,
@@ -344,13 +344,13 @@ impl Store {
             (1, second, first)
         };
         if older.0.checked_add(1) != Some(newer.0) {
-            return Err(Error::Invalid("SERVICE_STATE_CORRUPT"));
+            return Err(Error::Store(StoreError::ServiceStateCorrupt));
         }
         if older.1 && !newer.1 {
-            return Err(Error::Invalid("SERVICE_STATE_CORRUPT"));
+            return Err(Error::Store(StoreError::ServiceStateCorrupt));
         }
         Self::check_retention(&older.2, &newer.2)
-            .map_err(|_| Error::Invalid("SERVICE_STATE_CORRUPT"))?;
+            .map_err(|_| Error::Store(StoreError::ServiceStateCorrupt))?;
         Ok(Self {
             file,
             prefix,
@@ -395,7 +395,7 @@ impl Store {
 
     fn sorted_rows(&self, rows: &[Row]) -> Result<Vec<Row>> {
         if rows.len() > CAPACITY {
-            return Err(Error::Invalid("SERVICE_STATE_FULL"));
+            return Err(Error::Store(StoreError::ServiceStateFull));
         }
         let verified: BTreeMap<_, _> = self
             .rows
@@ -430,7 +430,7 @@ impl Store {
     /// sticky. Policy saturation may replace a key's Allows with a signed denial in the
     /// same generation; a reopened Policy must not fall back to any of those Allows.
     fn check_retention(previous: &[Row], rows: &[Row]) -> Result<()> {
-        let dropped = || Error::Invalid("SERVICE_STATE_FACT_DROPPED");
+        let dropped = || Error::Store(StoreError::ServiceStateFactDropped);
         let mut next = BTreeMap::new();
         for row in rows {
             next.insert(row.record.id()?, row);
@@ -451,10 +451,10 @@ impl Store {
                 },
                 Some(new) => {
                     if old.expired && !new.expired {
-                        return Err(Error::Invalid("SERVICE_STATE_EXPIRED_CLEARED"));
+                        return Err(Error::Store(StoreError::ServiceStateExpiredCleared));
                     }
                     if old.historical && !new.historical {
-                        return Err(Error::Invalid("SERVICE_STATE_HISTORICAL_CLEARED"));
+                        return Err(Error::Store(StoreError::ServiceStateHistoricalCleared));
                     }
                 }
             }
@@ -487,7 +487,7 @@ impl Store {
     pub fn commit(&mut self, rows: &[Row], unavailable: bool) -> Result<()> {
         self.ensure_healthy()?;
         if self.unavailable && !unavailable {
-            return Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE_STICKY"));
+            return Err(Error::Store(StoreError::ServiceStateUnavailableSticky));
         }
         let next = self.sorted_rows(rows)?;
         Self::check_retention(&self.rows, &next)?;
@@ -498,7 +498,7 @@ impl Store {
             Some(generation) => generation,
             None => {
                 self.poisoned = true;
-                return Err(Error::Invalid("SERVICE_STATE_GENERATION_EXHAUSTED"));
+                return Err(Error::Store(StoreError::ServiceStateGenerationExhausted));
             }
         };
         let bytes = encode_slot(&self.prefix, generation, &next, unavailable)?;
@@ -680,7 +680,7 @@ mod tests {
             CHECK_ROW_CALLS.with(|calls| calls.set(0));
             assert!(matches!(
                 open(&temp, &root, false),
-                Err(Error::Invalid("SERVICE_STATE_CORRUPT"))
+                Err(Error::Store(StoreError::ServiceStateCorrupt))
             ));
             assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), slot + 1);
         }
@@ -692,7 +692,7 @@ mod tests {
         let root = Identity::generate().unwrap();
         assert!(matches!(
             open(&temp, &root, false),
-            Err(Error::Invalid("SERVICE_STATE_REQUIRED"))
+            Err(Error::Store(StoreError::ServiceStateRequired))
         ));
         let store = open(&temp, &root, true).unwrap();
         assert!(store.rows().unwrap().is_empty());
@@ -703,11 +703,11 @@ mod tests {
         // Initialization never reuses an existing file.
         assert!(matches!(
             open(&temp, &root, true),
-            Err(Error::Invalid("SERVICE_STATE_EXISTS"))
+            Err(Error::Store(StoreError::ServiceStateExists))
         ));
         assert!(matches!(
             open(&temp, &root, false),
-            Err(Error::Invalid("SERVICE_STATE_LOCKED"))
+            Err(Error::Store(StoreError::ServiceStateLocked))
         ));
         drop(store);
         let mut store = open(&temp, &root, false).unwrap();
@@ -721,7 +721,7 @@ mod tests {
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
             open(&temp, &root, false),
-            Err(Error::Invalid("UNSAFE_SERVICE_STATE"))
+            Err(Error::Store(StoreError::UnsafeServiceState))
         ));
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
         let link = temp.0.path().join("link");
@@ -743,7 +743,7 @@ mod tests {
         std::fs::write(temp.path(), &bytes).unwrap();
         assert!(matches!(
             open(&temp, &root, false),
-            Err(Error::Invalid("SERVICE_STATE_FORMAT_INCOMPATIBLE"))
+            Err(Error::Store(StoreError::ServiceStateFormatIncompatible))
         ));
         assert_eq!(std::fs::read(temp.path()).unwrap(), bytes);
     }
@@ -793,13 +793,13 @@ mod tests {
             store.commit(std::slice::from_ref(&fact), false).unwrap();
             assert!(matches!(
                 store.commit(&[], false),
-                Err(Error::Invalid("SERVICE_STATE_FACT_DROPPED"))
+                Err(Error::Store(StoreError::ServiceStateFactDropped))
             ));
             let mut cleared = fact.clone();
             cleared.expired = false;
             assert!(matches!(
                 store.commit(&[cleared], false),
-                Err(Error::Invalid("SERVICE_STATE_EXPIRED_CLEARED"))
+                Err(Error::Store(StoreError::ServiceStateExpiredCleared))
             ));
             assert!(store.ensure_healthy().is_ok());
             assert_eq!(store.rows().unwrap(), std::slice::from_ref(&fact));
@@ -816,7 +816,7 @@ mod tests {
         cleared.historical = false;
         assert!(matches!(
             store.commit(&[cleared], false),
-            Err(Error::Invalid("SERVICE_STATE_HISTORICAL_CLEARED"))
+            Err(Error::Store(StoreError::ServiceStateHistoricalCleared))
         ));
         let mut grant = row(&root, &subject, Kind::GuestGrant);
         grant.historical = true;
@@ -828,7 +828,7 @@ mod tests {
         store.commit(&[policy.clone()], true).unwrap();
         assert!(matches!(
             store.commit(&[policy], false),
-            Err(Error::Invalid("SERVICE_STATE_UNAVAILABLE_STICKY"))
+            Err(Error::Store(StoreError::ServiceStateUnavailableSticky))
         ));
         assert!(store.ensure_healthy().is_ok());
     }
@@ -895,7 +895,7 @@ mod tests {
         ] {
             assert!(matches!(
                 store.commit(&candidate, false),
-                Err(Error::Invalid("SERVICE_STATE_FACT_DROPPED"))
+                Err(Error::Store(StoreError::ServiceStateFactDropped))
             ));
             assert_eq!(store.generation().unwrap(), generation);
         }
@@ -922,7 +922,7 @@ mod tests {
         std::fs::write(temp.path(), invalid).unwrap();
         assert!(matches!(
             open(&temp, &root, false),
-            Err(Error::Invalid("SERVICE_STATE_CORRUPT"))
+            Err(Error::Store(StoreError::ServiceStateCorrupt))
         ));
         std::fs::write(temp.path(), original).unwrap();
 

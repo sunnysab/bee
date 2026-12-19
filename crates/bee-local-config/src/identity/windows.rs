@@ -1,6 +1,6 @@
 //! Windows 上的受保护身份文件。
 use crate::ProtectedDir;
-use bee_core::{Error, Result, identity::Identity};
+use bee_core::{Error, Result, StoreError, identity::Identity};
 use std::{ffi::OsStr, fs::File, path::Path};
 
 fn directory_and_name(path: &Path) -> Result<(ProtectedDir, &OsStr)> {
@@ -46,10 +46,10 @@ pub fn load(path: &Path) -> Result<Identity> {
     let (directory, name) = directory_and_name(path)?;
     let mut file = directory.open_file(name, false)?;
     file.try_lock()
-        .map_err(|_| Error::Invalid("IDENTITY_FILE_LOCKED"))?;
+        .map_err(|_| Error::Store(StoreError::IdentityFileLocked))?;
     let result = (|| {
         if file.metadata()?.len() != 132 {
-            return Err(Error::Invalid("BAD_IDENTITY_LENGTH"));
+            return Err(Error::Store(StoreError::BadIdentityLength));
         }
         Identity::read_private(&mut file)
     })();
@@ -86,7 +86,7 @@ mod tests {
         file.try_lock().unwrap();
         assert!(matches!(
             load(&identity_path),
-            Err(Error::Invalid("IDENTITY_FILE_LOCKED"))
+            Err(Error::Store(StoreError::IdentityFileLocked))
         ));
         drop(file);
         assert_eq!(load(&identity_path).unwrap().id(), identity.id());

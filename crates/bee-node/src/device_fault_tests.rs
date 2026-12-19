@@ -721,7 +721,7 @@ fn late_ready_request_generation_and_reopened_journal_cannot_revive() {
         assert_eq!((after_fault.dev(), after_fault.ino()), old_identity);
         assert!(matches!(
             journal::Journal::open(&file, node.trust.network, node.id()),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_LOCKED"))
+            Err(Error::Store(bee_core::StoreError::SequenceJournalLocked))
         ));
         drop(old_journal.take().unwrap());
         let mut journal = journal::Journal::open(&file, node.trust.network, node.id()).unwrap();

@@ -1684,7 +1684,9 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
+            Err(Error::Store(
+                bee_core::StoreError::AuthorizationStoreRequired
+            ))
         ));
         assert!(!temp.path().join("sequence.auth").exists());
         assert!(std::fs::read(&sequence).unwrap() == before);
@@ -1726,7 +1728,9 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
+            Err(Error::Store(
+                bee_core::StoreError::AuthorizationStoreRequired
+            ))
         ));
     }
     #[test]

@@ -32,7 +32,7 @@ impl Node {
             .as_ref()
             .is_some_and(Guard::failed)
         {
-            Err(Error::Invalid("HOST_UNDERLAY_ROUTE_CONFLICT"))
+            Err(Error::Host(bee_core::HostError::UnderlayRouteConflict))
         } else {
             Ok(())
         }
@@ -75,7 +75,7 @@ impl Node {
                 .map(|address| address.ip()),
         );
         if endpoints.len() > 512 {
-            return Err(Error::Invalid("HOST_ENDPOINTS_TOO_LARGE"));
+            return Err(Error::Host(bee_core::HostError::EndpointsTooLarge));
         }
         Ok(endpoints)
     }

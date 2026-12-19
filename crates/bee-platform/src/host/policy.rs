@@ -1,5 +1,5 @@
 //! 本地管理员配置的宿主 TUN 策略。
-use bee_core::{Error, Result, routing::CidrPrefix};
+use bee_core::{Error, HostError, Result, routing::CidrPrefix};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -33,37 +33,25 @@ pub const DEFAULT_PREFIXES: [&str; 2] = ["172.29.0.0/16", "fd42:6::/64"];
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/bee/host.toml";
 const REMOVED_FIELDS: [&str; 3] = ["member_config", "runtime_uid", "runtime_gid"];
 
+/// 路径的字节拼写校验：符号链接、重解析与父目录权限分别由 `HostError::HostConfig*` 报告，
+/// 而“这个字符串本身不是一条可接受的规范绝对路径”没有对应的领域变体。
 const HOST_CONFIG_PATH: &str = "HOST_CONFIG_PATH";
-const HOST_CONFIG_SYMLINK: &str = "HOST_CONFIG_SYMLINK";
-const HOST_CONFIG_DIRECTORY: &str = "HOST_CONFIG_DIRECTORY";
-const HOST_CONFIG_OPEN: &str = "HOST_CONFIG_OPEN";
+/// 读取已验证描述符失败。保留稳定短码就不能把 `io::Error` 直接往上抛，也没有对应的领域变体。
 const HOST_CONFIG_READ: &str = "HOST_CONFIG_READ";
-const HOST_CONFIG_NOT_FILE: &str = "HOST_CONFIG_NOT_FILE";
-const HOST_CONFIG_OWNER: &str = "HOST_CONFIG_OWNER";
-const HOST_CONFIG_MODE: &str = "HOST_CONFIG_MODE";
+/// 文档规模上限：超限说明配置文档本身不合格，不是运行时容量耗尽。
 const HOST_CONFIG_SIZE: &str = "HOST_CONFIG_SIZE";
 const HOST_CONFIG_JSON: &str = "HOST_CONFIG_JSON";
+/// 配置字段的取值校验与运行时的 `HostError::TunName` 同名但不同事：这里拒绝的是文档里的名字。
 const HOST_TUN_NAME: &str = "HOST_TUN_NAME";
 const HOST_PREFIX_COUNT: &str = "HOST_PREFIX_COUNT";
 const HOST_PREFIX_FORMAT: &str = "HOST_PREFIX_FORMAT";
 const HOST_PREFIX_HOST_BITS: &str = "HOST_PREFIX_HOST_BITS";
 const HOST_PREFIX_SCOPE: &str = "HOST_PREFIX_SCOPE";
 const HOST_PREFIX_OVERLAP: &str = "HOST_PREFIX_OVERLAP";
-const HOST_ADDRESS_LIMIT: &str = "HOST_ADDRESS_LIMIT";
-const HOST_ROUTE_LIMIT: &str = "HOST_ROUTE_LIMIT";
-const HOST_ENDPOINT_LIMIT: &str = "HOST_ENDPOINT_LIMIT";
-const HOST_NAT_LIMIT: &str = "HOST_NAT_LIMIT";
-const HOST_FORWARD_LIMIT: &str = "HOST_FORWARD_LIMIT";
 const HOST_VIEW_OVERLAP: &str = "HOST_VIEW_OVERLAP";
 const HOST_VIEW_OUTSIDE: &str = "HOST_VIEW_OUTSIDE";
-const HOST_ENDPOINT_CONFLICT: &str = "HOST_ENDPOINT_CONFLICT";
+/// 可执行文件路径的可接受形状，与文档路径同一规则。
 const HOST_EXECUTABLE_PATH: &str = "HOST_EXECUTABLE_PATH";
-const HOST_EXECUTABLE_SYMLINK: &str = "HOST_EXECUTABLE_SYMLINK";
-const HOST_EXECUTABLE_DIRECTORY: &str = "HOST_EXECUTABLE_DIRECTORY";
-const HOST_EXECUTABLE_OPEN: &str = "HOST_EXECUTABLE_OPEN";
-const HOST_EXECUTABLE_NOT_FILE: &str = "HOST_EXECUTABLE_NOT_FILE";
-const HOST_EXECUTABLE_OWNER: &str = "HOST_EXECUTABLE_OWNER";
-const HOST_EXECUTABLE_MODE: &str = "HOST_EXECUTABLE_MODE";
 
 /// One parsed, administrator-approved private prefix from `allowed_prefixes`.
 ///
@@ -312,7 +300,7 @@ impl Config {
             // An address equal to the transport endpoint would steer the member's own
             // underlying traffic into the TUN.
             if endpoints.contains(address) {
-                return Err(Error::Invalid(HOST_ENDPOINT_CONFLICT));
+                return Err(Error::Host(HostError::EndpointConflict));
             }
             // 本机地址同时被一条路由覆盖，会让它既本地又远端。
             if routes.iter().any(|route| route.contains(*address)) {
@@ -354,18 +342,18 @@ impl Config {
         endpoints: &BTreeSet<IpAddr>,
     ) -> Result<()> {
         if routes.len() > MAX_ENTRIES {
-            return Err(Error::Invalid(HOST_ROUTE_LIMIT));
+            return Err(Error::Host(HostError::RouteLimit));
         }
         // 伪装的前缀是本机 *自己发布* 的前缀，按设计不进 `routes`（那是「通往别处」
         // 的集合），所以不能要求子集关系。但它仍必须有上界：本机被授权处理的地址范围
         // 之外的前缀一旦进入 NAT，成员就能借它访问管理员从未授权的网络。
         // 「有 NAT 必须有转发」另由 `Desired::validate` 在每次下发时判一次。
         if masquerade.len() > MAX_ENTRIES {
-            return Err(Error::Invalid(HOST_NAT_LIMIT));
+            return Err(Error::Host(HostError::NatLimit));
         }
         // 没有转发就没有需要伪装的流量，二者是同一个网关状态的两面。
         if !masquerade.is_empty() && !forward {
-            return Err(Error::Invalid(HOST_FORWARD_LIMIT));
+            return Err(Error::Host(HostError::ForwardLimit));
         }
         for prefix in masquerade {
             // The default route is the exit role, not a network this host is addressed in:
@@ -387,7 +375,7 @@ impl Config {
                 return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
             }
             if endpoints.iter().any(|endpoint| prefix.contains(*endpoint)) {
-                return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
+                return Err(Error::Host(HostError::EndpointConflict));
             }
         }
         for route in routes {
@@ -399,7 +387,7 @@ impl Config {
                 return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
             }
             if endpoints.iter().any(|endpoint| route.contains(*endpoint)) {
-                return Err(Error::Invalid(HOST_ENDPOINT_CONFLICT));
+                return Err(Error::Host(HostError::EndpointConflict));
             }
         }
         Ok(())
@@ -413,13 +401,13 @@ impl Config {
         endpoints: &BTreeSet<IpAddr>,
     ) -> Result<()> {
         if addresses.len() > MAX_ENTRIES {
-            return Err(Error::Invalid(HOST_ADDRESS_LIMIT));
+            return Err(Error::Host(HostError::AddressLimit));
         }
         if routes.len() > MAX_ENTRIES {
-            return Err(Error::Invalid(HOST_ROUTE_LIMIT));
+            return Err(Error::Host(HostError::RouteLimit));
         }
         if endpoints.len() > MAX_ENTRIES {
-            return Err(Error::Invalid(HOST_ENDPOINT_LIMIT));
+            return Err(Error::Host(HostError::EndpointLimit));
         }
         Ok(())
     }
@@ -435,7 +423,7 @@ fn pin_parent<'a>(path: &'a Path, code: &'static str) -> Result<(File, &'a OsStr
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open("/")
-        .map_err(|_| Error::Invalid(HOST_CONFIG_OPEN))?;
+        .map_err(|_| Error::Host(HostError::HostConfigOpen))?;
     check_directory(&directory)?;
     for component in components {
         directory = open_at(
@@ -471,11 +459,14 @@ pub fn executable(path: &Path) -> Result<File> {
 /// The same refusal, named after the executable rather than the administrator document.
 fn executable_error(error: Error) -> Error {
     match error {
+        Error::Host(code) => Error::Host(match code {
+            HostError::HostConfigSymlink => HostError::HostExecutableSymlink,
+            HostError::HostConfigDirectory => HostError::HostExecutableDirectory,
+            HostError::HostConfigOpen => HostError::HostExecutableOpen,
+            other => other,
+        }),
         Error::Invalid(code) => Error::Invalid(match code {
             HOST_CONFIG_PATH => HOST_EXECUTABLE_PATH,
-            HOST_CONFIG_SYMLINK => HOST_EXECUTABLE_SYMLINK,
-            HOST_CONFIG_DIRECTORY => HOST_EXECUTABLE_DIRECTORY,
-            HOST_CONFIG_OPEN => HOST_EXECUTABLE_OPEN,
             other => other,
         }),
         other => other,
@@ -488,20 +479,20 @@ fn executable_error(error: Error) -> Error {
 fn check_executable(file: &File) -> Result<()> {
     let metadata = file
         .metadata()
-        .map_err(|_| Error::Invalid(HOST_EXECUTABLE_OPEN))?;
+        .map_err(|_| Error::Host(HostError::HostExecutableOpen))?;
     executable_shape(metadata.is_file(), metadata.uid(), metadata.mode())
 }
 
 /// The executable rules without a descriptor, so they are checkable without root.
 fn executable_shape(is_file: bool, uid: u32, mode: u32) -> Result<()> {
     if !is_file {
-        return Err(Error::Invalid(HOST_EXECUTABLE_NOT_FILE));
+        return Err(Error::Host(HostError::HostExecutableNotFile));
     }
     if uid != ROOT_UID {
-        return Err(Error::Invalid(HOST_EXECUTABLE_OWNER));
+        return Err(Error::Host(HostError::HostExecutableOwner));
     }
     if mode & SHARED_WRITE != 0 || mode & 0o111 == 0 {
-        return Err(Error::Invalid(HOST_EXECUTABLE_MODE));
+        return Err(Error::Host(HostError::HostExecutableMode));
     }
     Ok(())
 }
@@ -573,10 +564,10 @@ fn open_at(directory: &File, name: &OsStr, flags: libc::c_int) -> Result<File> {
     if descriptor < 0 {
         let error = std::io::Error::last_os_error();
         return Err(match error.raw_os_error() {
-            Some(libc::ELOOP) => Error::Invalid(HOST_CONFIG_SYMLINK),
-            Some(libc::ENOTDIR) => Error::Invalid(HOST_CONFIG_DIRECTORY),
+            Some(libc::ELOOP) => Error::Host(HostError::HostConfigSymlink),
+            Some(libc::ENOTDIR) => Error::Host(HostError::HostConfigDirectory),
             Some(libc::ENAMETOOLONG) => Error::Invalid(HOST_CONFIG_PATH),
-            _ => Error::Invalid(HOST_CONFIG_OPEN),
+            _ => Error::Host(HostError::HostConfigOpen),
         });
     }
     // SAFETY: a non-negative openat result is a freshly created descriptor owned by this scope.
@@ -587,13 +578,13 @@ fn open_at(directory: &File, name: &OsStr, flags: libc::c_int) -> Result<File> {
 fn check_directory(directory: &File) -> Result<()> {
     let metadata = directory
         .metadata()
-        .map_err(|_| Error::Invalid(HOST_CONFIG_OPEN))?;
+        .map_err(|_| Error::Host(HostError::HostConfigOpen))?;
     // O_PATH|O_NOFOLLOW on a link opens the link itself, so this is the link, not its target.
     if metadata.file_type().is_symlink() {
-        return Err(Error::Invalid(HOST_CONFIG_SYMLINK));
+        return Err(Error::Host(HostError::HostConfigSymlink));
     }
     if !metadata.is_dir() || metadata.uid() != ROOT_UID || metadata.mode() & SHARED_WRITE != 0 {
-        return Err(Error::Invalid(HOST_CONFIG_DIRECTORY));
+        return Err(Error::Host(HostError::HostConfigDirectory));
     }
     Ok(())
 }
@@ -602,15 +593,15 @@ fn check_directory(directory: &File) -> Result<()> {
 fn check_file(file: &File) -> Result<()> {
     let metadata = file
         .metadata()
-        .map_err(|_| Error::Invalid(HOST_CONFIG_OPEN))?;
+        .map_err(|_| Error::Host(HostError::HostConfigOpen))?;
     if !metadata.is_file() {
-        return Err(Error::Invalid(HOST_CONFIG_NOT_FILE));
+        return Err(Error::Host(HostError::HostConfigNotFile));
     }
     if metadata.uid() != ROOT_UID {
-        return Err(Error::Invalid(HOST_CONFIG_OWNER));
+        return Err(Error::Host(HostError::HostConfigOwner));
     }
     if !matches!(metadata.mode() & 0o7777, 0o600 | 0o640 | 0o644) {
-        return Err(Error::Invalid(HOST_CONFIG_MODE));
+        return Err(Error::Host(HostError::HostConfigMode));
     }
     if metadata.len() > MAX_BYTES as u64 {
         return Err(Error::Invalid(HOST_CONFIG_SIZE));
@@ -657,8 +648,7 @@ mod tests {
     fn code<T>(result: Result<T>) -> &'static str {
         match result {
             Ok(_) => "OK",
-            Err(Error::Invalid(code)) => code,
-            Err(_) => "OTHER",
+            Err(error) => error.code(),
         }
     }
 
@@ -1081,7 +1071,7 @@ mod tests {
                 &no_routes,
                 &empty
             )),
-            HOST_ADDRESS_LIMIT
+            "HOST_ADDRESS_LIMIT"
         );
         assert_eq!(
             rejection(config.check_addresses(
@@ -1089,7 +1079,7 @@ mod tests {
                 &routes(&counted(10, 64, MAX_ENTRIES + 1)),
                 &empty
             )),
-            HOST_ROUTE_LIMIT
+            "HOST_ROUTE_LIMIT"
         );
         assert_eq!(
             rejection(config.check_addresses(
@@ -1097,7 +1087,7 @@ mod tests {
                 &no_routes,
                 &counted(198, 51, MAX_ENTRIES + 1)
             )),
-            HOST_ENDPOINT_LIMIT
+            "HOST_ENDPOINT_LIMIT"
         );
         let shared = set(&["10.64.0.1"]);
         assert_eq!(
@@ -1147,7 +1137,7 @@ mod tests {
         let none = BTreeSet::new();
         assert_eq!(
             rejection(config.check_addresses(&set(&["10.64.9.9"]), &none, &endpoints)),
-            HOST_ENDPOINT_CONFLICT
+            "HOST_ENDPOINT_CONFLICT"
         );
         assert_eq!(
             rejection(config.check_gateway(
@@ -1156,7 +1146,7 @@ mod tests {
                 false,
                 &endpoints
             )),
-            HOST_ENDPOINT_CONFLICT
+            "HOST_ENDPOINT_CONFLICT"
         );
         // An endpoint that is not installed is the normal case.
         assert!(
@@ -1187,7 +1177,7 @@ mod tests {
         // NAT without forwarding is still refused here.
         assert_eq!(
             rejection(config.check_gateway(&no_routes, &routes_of(&["10.64.0.0"]), false, &empty)),
-            HOST_FORWARD_LIMIT
+            "HOST_FORWARD_LIMIT"
         );
         // The bound still applies.
         let too_many: BTreeSet<CidrPrefix> = (0..=MAX_ENTRIES)
@@ -1204,7 +1194,7 @@ mod tests {
         assert_eq!(too_many.len(), MAX_ENTRIES + 1);
         assert_eq!(
             rejection(config.check_gateway(&no_routes, &too_many, true, &empty)),
-            HOST_NAT_LIMIT
+            "HOST_NAT_LIMIT"
         );
     }
 
@@ -1248,7 +1238,7 @@ mod tests {
         let default_only = routes_of(&["0.0.0.0/0"]);
         assert_eq!(
             rejection(config.check_gateway(&no_routes, &default_only, false, &empty)),
-            HOST_FORWARD_LIMIT
+            "HOST_FORWARD_LIMIT"
         );
         // An endpoint inside a masqueraded prefix is a conflict: the broad NAT prefix would
         // swallow this host's own real endpoint.
@@ -1259,7 +1249,7 @@ mod tests {
                 true,
                 &set(&["10.64.3.9"])
             )),
-            HOST_ENDPOINT_CONFLICT
+            "HOST_ENDPOINT_CONFLICT"
         );
     }
 
@@ -1287,7 +1277,7 @@ mod tests {
         // Only a canonical path reaches the pin, and a missing entry is a refused open.
         let missing = code(executable(Path::new("/mesh-lab-absent-binary")));
         assert!(
-            missing == HOST_EXECUTABLE_OPEN || missing == HOST_EXECUTABLE_DIRECTORY,
+            missing == "HOST_EXECUTABLE_OPEN" || missing == "HOST_EXECUTABLE_DIRECTORY",
             "{missing}"
         );
     }
@@ -1300,19 +1290,19 @@ mod tests {
         assert_eq!(code(executable_shape(true, 0, 0o100550)), "OK");
         assert_eq!(
             code(executable_shape(false, 0, 0o100755)),
-            HOST_EXECUTABLE_NOT_FILE
+            "HOST_EXECUTABLE_NOT_FILE"
         );
         for uid in [1, 1000, u32::MAX] {
             assert_eq!(
                 code(executable_shape(true, uid, 0o100755)),
-                HOST_EXECUTABLE_OWNER,
+                "HOST_EXECUTABLE_OWNER",
                 "{uid}"
             );
         }
         for mode in [0o100775, 0o100757, 0o100777, 0o100664, 0o100644] {
             assert_eq!(
                 code(executable_shape(true, 0, mode)),
-                HOST_EXECUTABLE_MODE,
+                "HOST_EXECUTABLE_MODE",
                 "{mode:o}"
             );
         }
@@ -1347,7 +1337,7 @@ mod tests {
             "/mesh-host-policy-absent/host.toml",
         )));
         assert!(
-            missing == HOST_CONFIG_OPEN || missing == HOST_CONFIG_DIRECTORY,
+            missing == "HOST_CONFIG_OPEN" || missing == "HOST_CONFIG_DIRECTORY",
             "{missing}"
         );
     }

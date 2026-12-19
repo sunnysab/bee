@@ -4,7 +4,7 @@
 //! serde. Nothing here logs, counts or exports credentials.
 use bee_core::RpcFailure;
 use bee_core::{
-    Error, NetworkId, NodeId, Result,
+    Error, NetworkId, NodeId, Result, StoreError,
     identity::node_id,
     membership::{TICKET_LEN, Ticket},
     random,
@@ -153,7 +153,7 @@ impl DiscoverySecret {
 
     fn check(&self) -> Result<()> {
         if self.poisoned {
-            return Err(Error::Invalid("DISCOVERY_SECRET_UNPUBLISHED"));
+            return Err(Error::Store(StoreError::DiscoverySecretUnpublished));
         }
         Ok(())
     }
@@ -175,7 +175,7 @@ impl DiscoverySecret {
         #[cfg(test)]
         if std::mem::take(&mut self.fail_dir_sync) {
             self.poisoned = true;
-            return Err(Error::Invalid("DISCOVERY_SECRET_UNPUBLISHED"));
+            return Err(Error::Store(StoreError::DiscoverySecretUnpublished));
         }
         if let Err(error) = sync_dir(&self.dir) {
             self.poisoned = true;
@@ -270,10 +270,10 @@ impl DiscoverySeeds {
         }
         let end = bytes.len() - 32;
         if seeds_checksum(&bytes[..end])[..] != bytes[end..] {
-            return Err(Error::Invalid("CORRUPT_DISCOVERY_SEEDS"));
+            return Err(Error::Store(StoreError::CorruptDiscoverySeeds));
         }
         if bytes[4..10] != network || bytes[10..42] != owner {
-            return Err(Error::Invalid("DISCOVERY_SEEDS_CONTEXT"));
+            return Err(Error::Store(StoreError::DiscoverySeedsContext));
         }
         let tickets = bytes[SEEDS_PREFIX..end]
             .as_chunks::<TICKET_LEN>()
@@ -394,7 +394,7 @@ fn check_private_file(file: &File) -> Result<()> {
         || metadata.uid() != euid()
         || metadata.permissions().mode() & 0o7777 != 0o600
     {
-        return Err(Error::Invalid("UNSAFE_DISCOVERY_SECRET_FILE"));
+        return Err(Error::Store(StoreError::UnsafeDiscoverySecretFile));
     }
     Ok(())
 }
@@ -412,14 +412,14 @@ fn open_lock(path: &Path) -> Result<(PathBuf, File)> {
     // A group- or world-writable parent lets another account swap the record under us.
     if !metadata.is_dir() || metadata.uid() != euid() || metadata.permissions().mode() & 0o022 != 0
     {
-        return Err(Error::Invalid("UNSAFE_DISCOVERY_SECRET_DIR"));
+        return Err(Error::Store(StoreError::UnsafeDiscoverySecretDir));
     }
     let mut lock = path.as_os_str().to_os_string();
     lock.push(".lock");
     let file = private().create(true).open(PathBuf::from(lock))?;
     check_private_file(&file)?;
     file.try_lock()
-        .map_err(|_| Error::Invalid("DISCOVERY_SECRET_LOCKED"))?;
+        .map_err(|_| Error::Store(StoreError::DiscoverySecretLocked))?;
     Ok((dir, file))
 }
 
@@ -460,16 +460,16 @@ pub(super) fn read_record(
     reader.read_exact(&mut bytes[..])?;
     let mut extra = [0u8; 1];
     if reader.read(&mut extra)? != 0 {
-        return Err(Error::Invalid("BAD_DISCOVERY_SECRET_LENGTH"));
+        return Err(Error::Store(StoreError::BadDiscoverySecretLength));
     }
     if bytes[..4] != MAGIC {
-        return Err(Error::Invalid("BAD_DISCOVERY_SECRET_MAGIC"));
+        return Err(Error::Store(StoreError::BadDiscoverySecretMagic));
     }
     if checksum(&bytes[..42])[..] != bytes[42..] {
-        return Err(Error::Invalid("CORRUPT_DISCOVERY_SECRET"));
+        return Err(Error::Store(StoreError::CorruptDiscoverySecret));
     }
     if bytes[4..10] != network[..] {
-        return Err(Error::Invalid("DISCOVERY_SECRET_NETWORK"));
+        return Err(Error::Store(StoreError::DiscoverySecretNetwork));
     }
     let mut secret = Zeroizing::new([0u8; 32]);
     secret.copy_from_slice(&bytes[10..42]);

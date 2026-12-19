@@ -57,7 +57,7 @@ impl Desired {
             || self.routes.len() > MAX_ENTRIES
             || self.masquerade.len() > MAX_ENTRIES
         {
-            return Err(Error::Invalid("OWNED_ROUTES_TOO_LARGE"));
+            return Err(Error::Host(HostError::OwnedRoutesTooLarge));
         }
         // 地址永远只允许单播主机地址；主机路由沿用既有判定，保持既有行为逐字不变。
         if !self.addresses.iter().all(|address| unicast(*address))
@@ -181,7 +181,7 @@ impl Routes {
             Some((version, pinned)) if pinned.matches(desired) => *version,
             Some((version, _)) => version
                 .checked_add(1)
-                .ok_or(Error::Invalid("HOST_ROUTES_VERSION_EXHAUSTED"))?,
+                .ok_or(Error::Host(HostError::HostRoutesVersionExhausted))?,
             None => 1,
         };
         Ok(())
@@ -200,14 +200,14 @@ impl Routes {
             .as_ref()
             .is_some_and(|(version, _)| desired.version < *version)
         {
-            return Err(Error::Invalid("HOST_ROUTES_STALE_VERSION"));
+            return Err(Error::Host(HostError::HostRoutesStaleVersion));
         }
         let Context::Host {
             resource,
             deadline: current,
         } = &mut self.context
         else {
-            return Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"));
+            return Err(Error::Host(HostError::HostRoutesContextRequired));
         };
         resource.validate(
             &desired.addresses,
@@ -227,7 +227,7 @@ impl Routes {
             deadline: current,
         } = &mut self.context
         else {
-            return Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"));
+            return Err(Error::Host(HostError::HostRoutesContextRequired));
         };
         resource.check()?;
         *current = deadline;
@@ -237,14 +237,14 @@ impl Routes {
     pub fn check_host_device(&self) -> Result<()> {
         match &self.context {
             Context::Host { resource, .. } => resource.check(),
-            Context::Owned { .. } => Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED")),
+            Context::Owned { .. } => Err(Error::Host(HostError::HostRoutesContextRequired)),
         }
     }
 
     pub fn close_host(&mut self) -> Result<()> {
         match &mut self.context {
             Context::Host { resource, .. } => resource.close(),
-            Context::Owned { .. } => Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED")),
+            Context::Owned { .. } => Err(Error::Host(HostError::HostRoutesContextRequired)),
         }
     }
 
@@ -253,7 +253,7 @@ impl Routes {
         endpoints: &BTreeSet<IpAddr>,
     ) -> Result<crate::host::resource::MaterializedCheck> {
         let Context::Host { resource, .. } = &self.context else {
-            return Err(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"));
+            return Err(Error::Host(HostError::HostRoutesContextRequired));
         };
         Ok(resource.materialized_check(&self.addresses, &self.routes, &self.masquerade, endpoints))
     }
@@ -409,7 +409,7 @@ impl Routes {
             if !forward && masquerade.is_empty() {
                 return Ok(());
             }
-            return Err(Error::Invalid("GATEWAY_REQUIRES_HOST_MODE"));
+            return Err(Error::Host(HostError::GatewayRequiresHostMode));
         };
         resource.sync_gateway(forward, masquerade, *deadline)?;
         self.forward = forward;

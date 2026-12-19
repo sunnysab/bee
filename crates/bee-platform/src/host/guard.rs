@@ -1,5 +1,5 @@
 //! Prevents host routes from capturing this member's real transport endpoints.
-use bee_core::{Error, Result, routing::CidrPrefix};
+use bee_core::{Error, HostError, Result, routing::CidrPrefix};
 use std::{collections::BTreeSet, net::IpAddr};
 
 const MAX_ENDPOINTS: usize = 512;
@@ -30,7 +30,7 @@ impl Guard {
             self.failed = true;
         }
         if self.failed {
-            Err(Error::Invalid("HOST_UNDERLAY_ROUTE_CONFLICT"))
+            Err(Error::Host(HostError::UnderlayRouteConflict))
         } else {
             Ok(())
         }
@@ -38,7 +38,7 @@ impl Guard {
 
     pub fn set_endpoints(&mut self, endpoints: BTreeSet<IpAddr>) -> Result<()> {
         if endpoints.len() > MAX_ENDPOINTS {
-            return Err(Error::Invalid("HOST_ENDPOINTS_TOO_LARGE"));
+            return Err(Error::Host(HostError::EndpointsTooLarge));
         }
         for endpoint in &endpoints {
             self.check(*endpoint)?;
@@ -61,13 +61,13 @@ impl Guard {
         }
         if self.routes.len() > MAX_ROUTES {
             self.failed = true;
-            return Err(Error::Invalid("HOST_ROUTES_TOO_LARGE"));
+            return Err(Error::Host(HostError::RoutesTooLarge));
         }
         for endpoint in endpoints {
             self.check(*endpoint)?;
         }
         if self.failed {
-            Err(Error::Invalid("HOST_UNDERLAY_ROUTE_CONFLICT"))
+            Err(Error::Host(HostError::UnderlayRouteConflict))
         } else {
             Ok(())
         }

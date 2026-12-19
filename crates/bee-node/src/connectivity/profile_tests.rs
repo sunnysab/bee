@@ -303,7 +303,7 @@ fn invalid_credentials_and_seed_context_fail_before_worker() -> Result<()> {
     p.seeds_file = foreign.0.join("seeds");
     assert!(matches!(
         NetworkProfile::select("a", vec![p])?.start(runtime.handle(), f.management("a"), WALL, 0),
-        Err(Error::Invalid("DISCOVERY_SEEDS_CONTEXT"))
+        Err(Error::Store(bee_core::StoreError::DiscoverySeedsContext))
     ));
     Ok(())
 }

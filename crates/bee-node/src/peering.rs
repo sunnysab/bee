@@ -3384,7 +3384,7 @@ mod tests {
         assert!(a.host_endpoints().unwrap().contains(&endpoint.ip()));
         assert!(matches!(
             a.protect_host_routes([route].into(), true),
-            Err(Error::Invalid("HOST_UNDERLAY_ROUTE_CONFLICT"))
+            Err(Error::Host(bee_core::HostError::UnderlayRouteConflict))
         ));
     }
 

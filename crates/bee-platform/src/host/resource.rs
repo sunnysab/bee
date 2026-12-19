@@ -687,7 +687,7 @@ impl Resource {
             // NAT 表的归属由 `sync_gateway` 自己核验，那里才是唯一会写这张表的地方；
             // 这里不能要求它「已经存在」，因为地址与路由的安装先于该调用。
             if !accepted.masquerade.is_empty() && !accepted.forward {
-                return Err(Error::Invalid("HOST_FORWARD_LIMIT"));
+                return Err(Error::Host(HostError::ForwardLimit));
             }
         }
         let result = self.execute(kind, args, false, deadline).map(|_| ());
@@ -1538,7 +1538,7 @@ fn address_add(address: IpAddr, accepted: Option<&Accepted>) -> Result<()> {
         return Err(Error::Host(HostError::AddressUnplanned));
     }
     if accepted.endpoints.contains(&address) {
-        return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
+        return Err(Error::Host(HostError::EndpointConflict));
     }
     Ok(())
 }
@@ -1555,7 +1555,7 @@ fn route_add(prefix: CidrPrefix, accepted: Option<&Accepted>) -> Result<()> {
         .iter()
         .any(|endpoint| prefix.contains(*endpoint))
     {
-        return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
+        return Err(Error::Host(HostError::EndpointConflict));
     }
     Ok(())
 }
@@ -1759,7 +1759,7 @@ pub fn check_endpoints(
             .chain(masquerade.iter().filter(|prefix| !prefix.is_default()))
             .any(|prefix| endpoints.iter().any(|endpoint| prefix.contains(*endpoint)))
     {
-        return Err(Error::Invalid("HOST_ENDPOINT_CONFLICT"));
+        return Err(Error::Host(HostError::EndpointConflict));
     }
     Ok(())
 }
