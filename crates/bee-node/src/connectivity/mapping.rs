@@ -1326,7 +1326,7 @@ impl Node {
                 .ok_or_else(bad_port);
         }
         let mut found = None;
-        for (index, socket) in self.transports.sockets.iter().enumerate() {
+        for (index, socket) in self.transports.sockets.slots() {
             if let SocketAddr::V4(local) = socket.local_addr()?
                 && eligible(local)
                 && found.replace((index, local)).is_some()

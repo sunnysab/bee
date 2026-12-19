@@ -324,9 +324,13 @@ fn ticket_check(
     };
     Ok(format!("签名和有效期通过，{expiry}；{matched}"))
 }
-type ExpectedBinds = (BTreeSet<u16>, BTreeSet<SocketAddr>, BTreeSet<u16>);
+#[derive(Debug)]
+enum ExpectedBind {
+    Address { port: u16, address: SocketAddr },
+    Interface { port: u16 },
+}
 
-fn expected_binds(config: &Value) -> Result<ExpectedBinds> {
+fn expected_binds(config: &Value) -> Result<Vec<(Option<usize>, ExpectedBind)>> {
     let default = match config.get("listen_port") {
         None => DEFAULT_PORT,
         Some(value) => value
@@ -335,52 +339,72 @@ fn expected_binds(config: &Value) -> Result<ExpectedBinds> {
             .filter(|p| *p != 0)
             .context("无效的 listen_port")?,
     };
-    let (mut ports, mut addresses, mut interfaces) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let entries = match config.get("bind") {
         None => None,
         Some(value) => Some(value.as_array().ok_or_else(|| anyhow!("bind 必须是数组"))?),
     };
     if entries.is_none_or(Vec::is_empty) {
-        ports.insert(default);
-        interfaces.insert(default);
-    } else if let Some(entries) = entries {
-        for entry in entries {
-            let text = entry.as_str().ok_or_else(|| anyhow!("无效的 bind 项"))?;
-            if let Ok(address) = text.parse::<SocketAddr>() {
-                ports.insert(address.port());
-                addresses.insert(address);
-            } else {
-                if text.parse::<std::net::IpAddr>().is_ok() {
-                    bail!("bind 缺少端口");
-                }
-                let (name, port) = match text.rsplit_once(':') {
-                    Some((name, port)) => (
-                        name,
-                        port.parse::<u16>()
-                            .ok()
-                            .filter(|p| *p != 0)
-                            .context("bind 端口无效")?,
-                    ),
-                    None => (text, default),
-                };
-                if name.is_empty()
-                    || name.len() > 15
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-                {
-                    bail!("bind 接口名无效");
-                }
-                ports.insert(port);
-                interfaces.insert(port);
-            }
-        }
+        return Ok(vec![(None, ExpectedBind::Interface { port: default })]);
     }
-    Ok((ports, addresses, interfaces))
+    let mut binds = Vec::new();
+    for (index, entry) in entries.unwrap().iter().enumerate() {
+        let text = entry.as_str().ok_or_else(|| anyhow!("无效的 bind 项"))?;
+        let bind = if let Ok(address) = text.parse::<SocketAddr>() {
+            ExpectedBind::Address {
+                port: address.port(),
+                address,
+            }
+        } else {
+            if text.parse::<std::net::IpAddr>().is_ok() {
+                bail!("bind 缺少端口");
+            }
+            let (name, port) = match text.rsplit_once(':') {
+                Some((name, port)) => (
+                    name,
+                    port.parse::<u16>()
+                        .ok()
+                        .filter(|p| *p != 0)
+                        .context("bind 端口无效")?,
+                ),
+                None => (text, default),
+            };
+            if name.is_empty()
+                || name.len() > 15
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            {
+                bail!("bind 接口名无效");
+            }
+            ExpectedBind::Interface { port }
+        };
+        binds.push((Some(index), bind));
+    }
+    Ok(binds)
 }
+
 fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool)> {
-    let (expected, addresses, interface_ports) = expected_binds(config)?;
+    let declared = expected_binds(config)?;
+    let waits = status
+        .get("transport")
+        .and_then(|transport| transport.get("waiting"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let waiting_all = waits.iter().any(|wait| wait.get("declaration").is_none());
+    let waiting: BTreeSet<usize> = waits
+        .iter()
+        .filter_map(|wait| wait.get("declaration").and_then(Value::as_u64))
+        .filter_map(|index| usize::try_from(index).ok())
+        .collect();
+    let active: Vec<&ExpectedBind> = declared
+        .iter()
+        .filter(|(index, _)| match index {
+            None => !waiting_all,
+            Some(index) => !waiting.contains(index),
+        })
+        .map(|(_, bind)| bind)
+        .collect();
     let actual = status
         .get("bind")
         .and_then(Value::as_array)
@@ -394,6 +418,26 @@ fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool)>
                 .ok_or_else(|| anyhow!("运行状态中的 bind 无效"))
         })
         .collect::<Result<BTreeSet<_>>>()?;
+    let ports: BTreeSet<u16> = active
+        .iter()
+        .map(|bind| match bind {
+            ExpectedBind::Address { port, .. } | ExpectedBind::Interface { port } => *port,
+        })
+        .collect();
+    let addresses: BTreeSet<SocketAddr> = active
+        .iter()
+        .filter_map(|bind| match bind {
+            ExpectedBind::Address { address, .. } => Some(*address),
+            ExpectedBind::Interface { .. } => None,
+        })
+        .collect();
+    let interface_ports: BTreeSet<u16> = active
+        .iter()
+        .filter_map(|bind| match bind {
+            ExpectedBind::Interface { port } => Some(*port),
+            ExpectedBind::Address { .. } => None,
+        })
+        .collect();
     let ephemeral = addresses
         .iter()
         .filter(|address| address.port() == 0)
@@ -403,7 +447,7 @@ fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool)>
         address.set_port(0);
         address
     };
-    let mismatch = actual.is_empty()
+    let mismatch = (!active.is_empty() && actual.is_empty())
         || addresses
             .iter()
             .filter(|address| address.port() != 0)
@@ -417,17 +461,30 @@ fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool)>
         || actual.iter().any(|address| {
             !addresses.contains(address)
                 && !ephemeral.contains(&without_port(*address))
-                && !interface_ports.contains(&address.port())
+                && !ports.contains(&address.port())
         })
-        || (interface_ports.is_empty() && actual.len() != addresses.len());
+        || (interface_ports.is_empty() && !addresses.is_empty() && actual.len() != addresses.len());
+    let waiting_note = waits
+        .iter()
+        .filter_map(|wait| {
+            let reason = wait.get("reason").and_then(Value::as_str)?;
+            let declaration = wait
+                .get("declaration")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "auto".to_owned(), |index| index.to_string());
+            Some(format!("{declaration}:{reason}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let message = if waiting_note.is_empty() {
+        format!("配置端口 {ports:?}，运行中的监听 {actual:?}")
+    } else {
+        format!("配置端口 {ports:?}，运行中的监听 {actual:?}；等待 {waiting_note}")
+    };
     if mismatch {
-        bail!("配置端口 {expected:?}、地址 {addresses:?}；运行中的监听 {actual:?}");
+        bail!("{message}");
     }
-    Ok((
-        format!("配置端口 {expected:?}，运行中的监听 {actual:?}"),
-        !interface_ports.is_empty(),
-        !ephemeral.is_empty(),
-    ))
+    Ok((message, !interface_ports.is_empty(), !ephemeral.is_empty()))
 }
 /// 所有诊断项读取同一次 RPC 的结果，路径和治理扩展保留在原始响应中。
 struct Status {
@@ -1122,6 +1179,19 @@ mod tests {
     #[test]
     fn ports_match_and_mismatch() {
         let config = json!({"bind":["192.0.2.1:47822"]});
+        let waiting = json!({"bind":[],"transport":{"state":"offline","waiting":[{"declaration":0,"reason":"BIND_ADDRESS_UNAVAILABLE"}]}});
+        let (message, _, _) = compare_ports(&config, &waiting).unwrap();
+        assert!(message.contains("等待 0:BIND_ADDRESS_UNAVAILABLE"));
+        let partial = json!({"bind":["192.0.2.2:47822"],"transport":{"state":"partial","waiting":[{"declaration":0,"reason":"BIND_ADDRESS_UNAVAILABLE"}]}});
+        assert!(
+            compare_ports(
+                &json!({"bind":["192.0.2.1:47822", "192.0.2.2:47822"]}),
+                &partial
+            )
+            .is_ok()
+        );
+        let automatic = json!({"bind":[],"transport":{"state":"offline","waiting":[{"reason":"BIND_AUTO_EMPTY"}]}});
+        assert!(compare_ports(&json!({}), &automatic).is_ok());
         assert!(compare_ports(&config, &json!({"bind":["192.0.2.1:47822"]})).is_ok());
         assert!(compare_ports(&config, &json!({"bind":["192.0.2.1:47823"]})).is_err());
         assert!(compare_ports(&config, &json!({"bind":["192.0.2.2:47822"]})).is_err());

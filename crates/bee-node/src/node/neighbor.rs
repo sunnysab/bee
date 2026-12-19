@@ -835,8 +835,8 @@ impl Node {
         (rtt, sent)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn reauthenticate_local_socket(&mut self, index: usize, wall: u64, now: u64) {
+    #[cfg(any(target_os = "linux", windows))]
+    fn clear_local_socket_state(&mut self, index: usize, now: u64) -> Vec<(NodeId, SocketAddr)> {
         self.transports
             .rebindings
             .invalidate_socket(self.trust.network, index as u32);
@@ -845,18 +845,11 @@ impl Node {
             .retain(|(_, socket), _| *socket != index as u32);
         self.rebind_prune();
         // 旧监听上的握手无法再完成，保留它会阻止自动发现重新拨号直到半开超时。
-        let generation = self.transports.sockets[index].generation();
-        self.session_engine.handshakes.retain(|_, h| {
-            h.mode != Mode::NeighborAuth
-                || h.tcp
-                || h.socket != index
-                || h.udp_generation == Some(generation)
-        });
-        self.pending.retain(|_, p| {
-            p.packet.socket != index
-                || p.packet.tcp
-                || p.udp_generation.is_none_or(|old| old == generation)
-        });
+        self.session_engine
+            .handshakes
+            .retain(|_, h| h.mode != Mode::NeighborAuth || h.tcp || h.socket != index);
+        self.pending
+            .retain(|_, p| p.packet.socket != index || p.packet.tcp);
         self.challenges.retain(|_, challenge| {
             if challenge.tcp || challenge.socket != index {
                 return true;
@@ -864,7 +857,7 @@ impl Node {
             self.pending.remove(&challenge.message_id);
             false
         });
-        #[cfg(feature = "connectivity-dht")]
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         connectivity::discovery::forget_transport(&mut self.discovery, None, Some(index));
         let mut targets = Vec::new();
         for (&peer, neighbor) in &mut self.transports.neighbors {
@@ -886,6 +879,18 @@ impl Node {
                 targets.push((peer, address));
             }
         }
+        targets
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn forget_local_socket_state(&mut self, index: usize, now: u64) {
+        let _ = self.clear_local_socket_state(index, now);
+        self.peering.local_address_changed(index, now);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reauthenticate_local_socket(&mut self, index: usize, wall: u64, now: u64) {
+        let targets = self.clear_local_socket_state(index, now);
         for (peer, address) in targets {
             if let Err(error) = self.begin_neighbor_on(peer, index, address, wall, now) {
                 self.record_drop(error);

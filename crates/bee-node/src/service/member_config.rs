@@ -1,8 +1,8 @@
 //! 成员配置的无写入预检。控制命令继续使用自己的校验入口。
 use super::{connectivity, runtime, transport};
-use crate::{
-    MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, bind, enrollment, fs::read_protected as protected,
-};
+#[cfg(feature = "connectivity-mapping")]
+use crate::MAX_BIND_ADDRESSES;
+use crate::{MAX_NEIGHBOR_ENDPOINTS, bind, bind_plan, enrollment, fs::read_protected as protected};
 use bee_core::RpcFailure;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
@@ -1293,14 +1293,9 @@ fn alias_config(value: Option<Field<'_>>) -> Result<String> {
     Ok(alias.to_owned())
 }
 
-enum BindDeclaration<'a> {
-    Address(SocketAddr),
-    Interface(&'a str, u16),
-}
-
-fn bind_declaration(text: &str, listen_port: u16) -> Option<BindDeclaration<'_>> {
+fn bind_declaration(text: &str, listen_port: u16) -> Option<bind_plan::BindDeclaration> {
     if let Ok(address) = text.parse() {
-        return Some(BindDeclaration::Address(address));
+        return Some(bind_plan::BindDeclaration::Address(address));
     }
     if text.parse::<std::net::IpAddr>().is_ok() {
         return None;
@@ -1317,7 +1312,10 @@ fn bind_declaration(text: &str, listen_port: u16) -> Option<BindDeclaration<'_>>
     {
         return None;
     }
-    Some(BindDeclaration::Interface(name, port))
+    Some(bind_plan::BindDeclaration::Interface {
+        name: name.to_owned(),
+        port,
+    })
 }
 
 fn listen_port(cfg: &Field<'_>) -> Result<u16> {
@@ -1469,78 +1467,118 @@ struct ExpandedBinds {
     origins: Vec<String>,
     automatic: bool,
     literals: Vec<SocketAddr>,
+    candidates: Vec<bind_plan::BindCandidate>,
 }
 
-fn expand_binds(
+fn parse_bind_plan(
     cfg: &Field<'_>,
     listen_port: u16,
-    mut lookup: impl FnMut() -> Result<bind::Interfaces>,
-) -> Result<ExpandedBinds> {
+) -> Result<(bind_plan::BindPlan, Vec<String>)> {
     let automatic = cfg
         .optional("bind")
         .is_none_or(|field| field.value.as_array().is_some_and(Vec::is_empty));
-    let mut result = ExpandedBinds {
-        addresses: Vec::new(),
-        interfaces: Vec::new(),
-        origins: Vec::new(),
-        literals: Vec::new(),
-        automatic,
-    };
-    let mut push = |address, interface, path: &str| {
-        if let Some(index) = result
-            .addresses
-            .iter()
-            .position(|existing| *existing == address)
-        {
-            if result.interfaces[index].is_none() {
-                result.interfaces[index] = interface;
-            }
-        } else {
-            result.addresses.push(address);
-            result.interfaces.push(interface);
-            result.origins.push(path.to_owned());
-        }
-    };
     if automatic {
-        for (name, address) in bind::select(&lookup()?, None, listen_port)? {
-            push(address, Some(name), "$.bind");
-        }
-        return Ok(result);
+        return Ok((
+            bind_plan::BindPlan::automatic(true, Vec::new()).with_automatic_port(listen_port),
+            vec!["$.bind".into()],
+        ));
     }
     let field = cfg.child("bind");
     let fields = field.array(1..=bind::MAX_BIND_INTERFACES)?;
-    let mut table = None;
+    let mut declarations = Vec::with_capacity(fields.len());
+    let mut origins = Vec::with_capacity(fields.len());
+    let mut literals = Vec::new();
     for field in &fields {
         match bind_declaration(field.text()?, listen_port).ok_or_else(|| field.invalid())? {
-            BindDeclaration::Address(address) => {
-                if result.literals.contains(&address) {
+            bind_plan::BindDeclaration::Address(address) => {
+                if literals.contains(&address) {
                     return Err(field.error("BAD_BIND_ADDRESSES"));
                 }
-                result.literals.push(address);
-                push(address, None, &field.path);
+                literals.push(address);
+                declarations.push(bind_plan::BindDeclaration::Address(address));
             }
-            BindDeclaration::Interface(name, port) => {
-                if table.is_none() {
-                    table = Some(lookup()?);
-                }
-                for (name, address) in
-                    bind::select(table.as_ref().expect("loaded above"), Some(name), port).map_err(
-                        |error| match error {
-                            Error::Invalid(code) => field.error(code),
-                            Error::Rpc(failure) => field.error(failure.reason()),
-                            other => other,
-                        },
-                    )?
-                {
-                    push(address, Some(name), &field.path);
-                }
+            declaration @ bind_plan::BindDeclaration::Interface { .. } => {
+                declarations.push(declaration);
             }
         }
+        origins.push(field.path.clone());
     }
-    if result.addresses.len() > MAX_BIND_ADDRESSES {
-        return Err(field.error("TOO_MANY_BIND_ADDRESSES"));
+    Ok((
+        bind_plan::BindPlan::automatic(false, declarations).with_automatic_port(listen_port),
+        origins,
+    ))
+}
+
+fn resolve_binds(
+    cfg: &Field<'_>,
+    listen_port: u16,
+    mut lookup: impl FnMut() -> Result<bind::Interfaces>,
+) -> Result<(bind_plan::BindPlan, Vec<String>, bind_plan::ResolvedBinds)> {
+    let (plan, origins) = parse_bind_plan(cfg, listen_port)?;
+    let needs_interfaces = plan.automatic
+        || plan
+            .declarations
+            .iter()
+            .any(|declaration| matches!(declaration, bind_plan::BindDeclaration::Interface { .. }));
+    let table = if needs_interfaces {
+        lookup()?
+    } else {
+        Vec::new()
+    };
+    let resolved = bind_plan::resolve(&plan, &table).map_err(|error| match error {
+        Error::Invalid(code @ ("TOO_MANY_BIND_ADDRESSES" | "TOO_MANY_BIND_INTERFACES"))
+            if !plan.automatic =>
+        {
+            cfg.child("bind").error(code)
+        }
+        other => other,
+    })?;
+    Ok((plan, origins, resolved))
+}
+
+fn expand_resolved(
+    declaration_origins: Vec<String>,
+    resolved: bind_plan::ResolvedBinds,
+) -> ExpandedBinds {
+    let origins = resolved
+        .candidates
+        .iter()
+        .map(|candidate| {
+            candidate
+                .declaration
+                .map(|index| declaration_origins[index].clone())
+                .unwrap_or_else(|| "$.bind".into())
+        })
+        .collect();
+    ExpandedBinds {
+        addresses: resolved.addresses(),
+        interfaces: resolved.interfaces(),
+        origins,
+        literals: resolved.literals.clone(),
+        candidates: resolved.candidates,
+        automatic: resolved.automatic,
     }
-    Ok(result)
+}
+
+fn strict_waits(waits: &[(Option<usize>, bind_plan::BindWait)], origins: &[String]) -> Result<()> {
+    if let Some((declaration, wait)) = waits.first().copied() {
+        return match declaration {
+            Some(index) => Err(diagnostic(wait.code(), &origins[index])),
+            None => Err(Error::Invalid(wait.code())),
+        };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn expand_binds(
+    cfg: &Field<'_>,
+    listen_port: u16,
+    lookup: impl FnMut() -> Result<bind::Interfaces>,
+) -> Result<ExpandedBinds> {
+    let (_, declaration_origins, resolved) = resolve_binds(cfg, listen_port, lookup)?;
+    strict_waits(&resolved.waits, &declaration_origins)?;
+    Ok(expand_resolved(declaration_origins, resolved))
 }
 
 fn permit_binds(
@@ -1558,6 +1596,9 @@ fn permit_binds(
             expanded.addresses.remove(index);
             expanded.interfaces.remove(index);
             expanded.origins.remove(index);
+            expanded
+                .candidates
+                .retain(|candidate| candidate.address != address);
         } else {
             index += 1;
         }
@@ -1768,6 +1809,25 @@ fn bootstraps(
     Ok(bootstraps)
 }
 
+/// Dynamic listener lifecycle is enabled only for the ordinary Direct UDP member.
+/// Permit, native, TCP, routing, peering and discovery/mapping sources keep their strict
+/// startup contract until their source/lease rules are integrated with dynamic slots.
+fn dynamic_binds_allowed(cfg: &Field<'_>, permit_path: Option<&Path>) -> bool {
+    permit_path.is_none()
+        && [
+            "tcp",
+            "routing",
+            "peering",
+            "peering_dynamic",
+            "peering_grants",
+            "connectivity",
+            "interfaces",
+            "kernel_relay",
+            "kernel_endpoint",
+        ]
+        .iter()
+        .all(|field| cfg.optional(field).is_none())
+}
 pub(super) struct Config {
     pub source: Source,
     pub log_level: u8,
@@ -1783,6 +1843,11 @@ pub(super) struct Config {
     pub bind_interfaces: Vec<Option<String>>,
     pub automatic_binds: bool,
     pub literal_binds: Vec<SocketAddr>,
+    /// Parsed declarations remain authoritative across interface and address changes.
+    pub bind_plan: bind_plan::BindPlan,
+    pub initial_candidates: Vec<bind_plan::BindCandidate>,
+    pub bind_waits: Vec<(Option<usize>, bind_plan::BindWait)>,
+    pub dynamic_binds: bool,
     pub path_policy: Option<CompiledPathPolicy>,
     pub governance: PolicyAuthority,
     pub limits: crate::Limits,
@@ -2051,7 +2116,14 @@ impl Config {
             .transpose()?;
         let listen_port = listen_port(&cfg)?;
         let family_preference = family_preference(&cfg)?;
-        let mut expanded = expand_binds(&cfg, listen_port, bind::discover)?;
+        let (bind_plan, bind_origins, resolved) = resolve_binds(&cfg, listen_port, bind::discover)?;
+        let dynamic_binds = dynamic_binds_allowed(&cfg, permit_path);
+        if !dynamic_binds {
+            strict_waits(&resolved.waits, &bind_origins)?;
+        }
+        let initial_candidates = resolved.candidates.clone();
+        let bind_waits = resolved.waits.clone();
+        let mut expanded = expand_resolved(bind_origins.clone(), resolved);
         let (path_policy, governance) = path_policy_options(value, identity.id())?;
         let limits = limits_config(value.get("limits"), &crate::Limits::default())?;
         let initialize = cfg.child("initialize").flag()?;
@@ -2112,6 +2184,13 @@ impl Config {
                     .map(|_| ())
             })?;
         } else {
+            for (index, declaration) in bind_plan.declarations.iter().enumerate() {
+                if let bind_plan::BindDeclaration::Address(address) = declaration
+                    && !bee_core::transport::is_unicast_ip(address.ip())
+                {
+                    return Err(diagnostic("BAD_BIND_ADDRESSES", &bind_origins[index]));
+                }
+            }
             for (path, address) in expanded.origins.iter().zip(&expanded.addresses) {
                 if !bee_core::transport::is_unicast_ip(address.ip()) {
                     return Err(diagnostic("BAD_BIND_ADDRESSES", path));
@@ -2271,6 +2350,10 @@ impl Config {
             bind_interfaces,
             automatic_binds: expanded.automatic,
             literal_binds: expanded.literals,
+            bind_plan,
+            initial_candidates,
+            bind_waits,
+            dynamic_binds,
             path_policy,
             governance,
             limits,

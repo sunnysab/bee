@@ -253,7 +253,7 @@ fn mapping(
         }
     };
     let neighbor = node.transports.neighbors.get(&peer).ok_or_else(invalid)?;
-    for (socket, udp) in node.transports.sockets.iter().enumerate() {
+    for (socket, udp) in node.transports.sockets.slots() {
         let udp_local = udp.local_addr()?;
         if udp_local.is_ipv6() != local.is_ipv6() {
             continue;

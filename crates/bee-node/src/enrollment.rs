@@ -209,6 +209,52 @@ impl Node {
         access: Access,
         startup: Startup,
     ) -> Result<Self> {
+        Self::bind_member_policy_inner(
+            identity,
+            config,
+            addresses,
+            limits,
+            (wall, now),
+            access,
+            startup,
+            false,
+        )
+    }
+
+    /// Service member entry that permits an empty initial listener set for Direct UDP.
+    /// Durable member initialization and authorization happen once, as in the strict entry.
+    pub(crate) fn bind_member_dynamic(
+        identity: Identity,
+        config: Config,
+        addresses: &[SocketAddr],
+        limits: Limits,
+        (wall, now): (u64, u64),
+        access: Access,
+        startup: Startup,
+    ) -> Result<Self> {
+        Self::bind_member_policy_inner(
+            identity,
+            config,
+            addresses,
+            limits,
+            (wall, now),
+            access,
+            startup,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_member_policy_inner(
+        identity: Identity,
+        config: Config,
+        addresses: &[SocketAddr],
+        limits: Limits,
+        (wall, now): (u64, u64),
+        access: Access,
+        startup: Startup,
+        allow_empty: bool,
+    ) -> Result<Self> {
         let Access {
             policy,
             #[cfg(target_os = "linux")]
@@ -287,7 +333,11 @@ impl Node {
         let trust = members.trust(wall, now);
         #[cfg(windows)]
         let permit = None;
-        let mut node = Self::bind_policy(identity, trust, addresses, true, limits, policy, permit)?;
+        let mut node = if allow_empty {
+            Self::bind_policy_dynamic(identity, trust, addresses, true, limits, policy, permit)?
+        } else {
+            Self::bind_policy(identity, trust, addresses, true, limits, policy, permit)?
+        };
         #[cfg(target_os = "linux")]
         crate::service::runtime::startup_stage("udp_bound");
         let mut autonomy = match &node.native_io.native {

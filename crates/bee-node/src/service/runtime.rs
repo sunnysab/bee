@@ -752,6 +752,10 @@ async fn serve_config(
         family_preference,
         interfaces,
         bind_interfaces,
+        bind_plan,
+        initial_candidates,
+        bind_waits,
+        dynamic_binds,
         access,
         adoption,
         limits: declared_limits,
@@ -792,28 +796,52 @@ async fn serve_config(
         initialize,
         check: (!initialize).then_some(require_service_state as fn(&Path) -> Result<()>),
     };
-    let mut node = Node::bind_member_policy(
-        identity,
-        enrollment,
-        &binds,
-        declared_limits,
-        (initial, 0),
-        crate::enrollment::Access {
-            policy: access,
-            adoption,
-        },
-        startup,
-    )?;
+    let mut node = if dynamic_binds {
+        Node::bind_member_dynamic(
+            identity,
+            enrollment,
+            &binds,
+            declared_limits,
+            (initial, 0),
+            crate::enrollment::Access {
+                policy: access,
+                adoption,
+            },
+            startup,
+        )?
+    } else {
+        Node::bind_member_policy(
+            identity,
+            enrollment,
+            &binds,
+            declared_limits,
+            (initial, 0),
+            crate::enrollment::Access {
+                policy: access,
+                adoption,
+            },
+            startup,
+        )?
+    };
     node.set_initial_path_policy(path_policy.unwrap_or_default(), governance)?;
-    node.path_runtime.family_preferences = bind_interfaces
-        .iter()
-        .map(|name| {
-            name.as_ref()
-                .and_then(|name| interfaces.get(name))
-                .copied()
-                .unwrap_or(family_preference)
-        })
-        .collect();
+    node.path_runtime.family_preferences = if dynamic_binds && bind_interfaces.is_empty() {
+        vec![family_preference]
+    } else {
+        bind_interfaces
+            .iter()
+            .map(|name| {
+                name.as_ref()
+                    .and_then(|name| interfaces.get(name))
+                    .copied()
+                    .unwrap_or(family_preference)
+            })
+            .collect()
+    };
+    let mut dynamic_bindings = dynamic_binds
+        .then(|| network::DynamicBindings::new(bind_plan, &initial_candidates, bind_waits));
+    if let Some(bindings) = &dynamic_bindings {
+        bindings.publish_status(&mut node);
+    }
     node.alias = alias;
     node.peer_names = peers;
     node.set_local_packet_acl(packet_acl.iter().map(Into::into).collect());
@@ -1004,7 +1032,10 @@ async fn serve_config(
     let tun_name = bridge.tun_name().map(str::to_owned);
     // 自有 TUN 属于硬禁止档：显式声明也不能把它当作出口。
     if let Some(name) = &tun_name
-        && bind_interfaces.iter().flatten().any(|bound| bound == name)
+        && (bind_interfaces.iter().flatten().any(|bound| bound == name)
+            || dynamic_bindings
+                .as_ref()
+                .is_some_and(|bindings| bindings.declares_interface(name)))
     {
         return Err(Error::Invalid("BIND_USES_OWN_TUN"));
     }
@@ -1056,9 +1087,13 @@ async fn serve_config(
     let mut udp_buffer = vec![[0; 65536]; crate::native::UDP_BATCH];
     let mut next_proxy_refresh = 0;
     let mut next_bind_refresh = 0;
-    let mut network_changes = (!node.transports.tcp_only && binds.iter().any(|a| !a.ip().is_loopback()))
+    let mut network_changes = (!node.transports.tcp_only
+        && (binds.iter().any(|a| !a.ip().is_loopback()) || dynamic_bindings.is_some()))
         .then(network::Changes::listen);
-    let watch_binds = host_mode || network_changes.is_some() || bind_interfaces.iter().any(Option::is_some);
+    let watch_binds = host_mode
+        || network_changes.is_some()
+        || dynamic_bindings.is_some()
+        || bind_interfaces.iter().any(Option::is_some);
     let mut transit_writer = transit::Writer::default();
     let mut next_grant_refresh = 0;
     let mut next_rotation = 0;
@@ -1131,20 +1166,41 @@ async fn serve_config(
             if watch_binds && now >= next_bind_refresh {
                 next_bind_refresh = now.saturating_add(1_000);
                 let current = crate::bind::discover();
-                let links_changed = current.as_ref().is_ok_and(|interfaces| {
-                    network::Bindings {
-                        addresses: &mut binds,
-                        names: &bind_interfaces,
-                        automatic: automatic_binds,
-                        literals: &literal_binds,
-                    }.refresh(&mut node, interfaces, transport.is_none(), wall, now)
-                });
-                if current.is_err() && bind_interfaces.iter().any(Option::is_some) {
+                let (links_changed, active_binds, active_names) =
+                    if let Some(bindings) = dynamic_bindings.as_mut() {
+                        let changed = if let Ok(interfaces) = &current {
+                            bindings.refresh(&mut node, interfaces, transport.is_none(), wall, now)
+                        } else {
+                            if bindings.has_interface_declaration() {
+                                node.set_bind_stale(true);
+                            }
+                            bindings.publish_status(&mut node);
+                            false
+                        };
+                        (changed, bindings.addresses(), bindings.names())
+                    } else {
+                        let changed = current.as_ref().is_ok_and(|interfaces| {
+                            network::Bindings {
+                                addresses: &mut binds,
+                                names: &bind_interfaces,
+                                automatic: automatic_binds,
+                                literals: &literal_binds,
+                            }
+                            .refresh(&mut node, interfaces, transport.is_none(), wall, now)
+                        });
+                        (changed, binds.clone(), bind_interfaces.clone())
+                    };
+                if current.is_err()
+                    && (bind_interfaces.iter().any(Option::is_some)
+                        || dynamic_bindings
+                            .as_ref()
+                            .is_some_and(network::DynamicBindings::has_interface_declaration))
+                {
                     node.set_bind_stale(true);
                 }
                 if links_changed {
                     #[cfg(feature = "connectivity-mapping")]
-                    connectivity.refresh_mapping(&mut node, &binds, now);
+                    connectivity.refresh_mapping(&mut node, &active_binds, now);
                     node.invalidate_local_publication();
                     #[cfg(feature = "connectivity-dht")]
                     node.discovery_revoke_announcement();
@@ -1159,7 +1215,7 @@ async fn serve_config(
                 }
                 if !node.transports.tcp_only && let Some(name) = bridge.tun_name() {
                     let requested = host_tun_mtu(current.as_ref().ok()
-                        .and_then(|current| crate::bind::member_tun_mtu(current, &binds, &bind_interfaces, name)), host_ipv6);
+                        .and_then(|current| crate::bind::member_tun_mtu(current, &active_binds, &active_names, name)), host_ipv6);
                     if last_host_mtu != Some(requested) {
                         node.transports.tun_mtu = bridge.refresh_owned_mtu(requested)?;
                         last_host_mtu = Some(requested);
@@ -1171,7 +1227,20 @@ async fn serve_config(
             if node.expire_initial_handshakes(now) > 0 {
                 let _ = emit(json!({"event":"handshake_expired"}));
             }
-            node.poll_with_buffer(wall, now, &mut udp_buffer)?;
+            if let Err(error) = node.poll_with_buffer(wall, now, &mut udp_buffer) {
+                let recover = dynamic_bindings
+                    .is_some()
+                    .then(|| network::socket_error_refresh(&error))
+                    .flatten();
+                if let Some(refresh) = recover {
+                    node.record_drop(error);
+                    if refresh {
+                        next_bind_refresh = 0;
+                    }
+                } else {
+                    return Err(error);
+                }
+            }
             if let Some(server) = &dns {
                 dns_published.publish(&node, server, running::dns_listeners(&node, &proxies));
             }
@@ -1194,7 +1263,20 @@ async fn serve_config(
                 startup_stage("peering_route_available");
                 peering_route_seen = true;
             }
-            bridge.pump(&mut node, wall, now)?;
+            if let Err(error) = bridge.pump(&mut node, wall, now) {
+                let recover = dynamic_bindings
+                    .is_some()
+                    .then(|| network::socket_error_refresh(&error))
+                    .flatten();
+                if let Some(refresh) = recover {
+                    node.record_drop(error);
+                    if refresh {
+                        next_bind_refresh = 0;
+                    }
+                } else {
+                    return Err(error);
+                }
+            }
             for event in establish(&mut node, wall, now, &mut establishing) {
                 // A closed stdout must not stop the next establishment attempt.
                 let _ = emit(event);
@@ -1297,6 +1379,7 @@ async fn serve_config(
                             // Same value the `ready` line reports, so `show`/`stats` can state how
                             // this node is bound instead of guessing from a local configuration.
                             "policy":node.policy_name(),
+                            "transport":node.transport_status.clone(),
                             "kernel_relay":node.kernel_status(bee_platform::dco::Mode::Relay,now),
                             "kernel_endpoint":node.kernel_status(bee_platform::dco::Mode::Endpoint,now),
                             "kernel_dataplane":node.kernel_statistics(),
@@ -1969,6 +2052,50 @@ mod tests {
         let path = dir.0.join("member.toml");
         write_protected(&path, toml_edit::ser::to_string(config).unwrap().as_bytes());
         path
+    }
+
+    #[test]
+    fn offline_member_starts_without_physical_listener_and_stops() {
+        let dir = Dir::new();
+        let (mut config, _) = member_peering_fixture(&dir);
+        config["bind"] = json!(["203.0.113.254:51830"]);
+        let path = write_member_peering_fixture(&dir, &config);
+        let socket = dir.0.join("control.sock");
+        crate::runtime::handle().block_on(async {
+            use tokio::signal::unix::{SignalKind, signal};
+            let signals = Signals {
+                interrupt: signal(SignalKind::interrupt()).unwrap(),
+                terminate: signal(SignalKind::terminate()).unwrap(),
+            };
+            let client = async {
+                while !socket.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let status = super::super::control::client(
+                    &socket,
+                    r#"{"v":1,"id":"offline","method":"node.status","params":{}}"#,
+                )
+                .await
+                .unwrap();
+                let result = &status["result"];
+                assert_eq!(result["transport"]["state"], "offline");
+                assert_eq!(
+                    result["transport"]["waiting"][0]["reason"],
+                    "BIND_ADDRESS_UNAVAILABLE"
+                );
+                assert_eq!(result["bind"], json!([]));
+                super::super::control::client(&socket, r#"{"op":"stop"}"#)
+                    .await
+                    .unwrap();
+                result.clone()
+            };
+            let (daemon, _) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(serve(&path, None, signals, Mode::Userspace), client)
+            })
+            .await
+            .unwrap();
+            daemon.unwrap();
+        });
     }
 
     fn userspace_peering_status(dir: &Dir, config: &Value) -> Value {
