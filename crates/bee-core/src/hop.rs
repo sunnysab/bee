@@ -80,7 +80,11 @@ pub(crate) fn derive_scoped(
 ) -> Result<(HopKey, HopKey)> {
     let network = scope.bytes();
     if initiator == responder || initiator == [0; 32] || responder == [0; 32] {
-        return Err(Error::Invalid("BAD_HOP_PEERS"));
+        return Err(crate::DecodeError::InvalidValue {
+            field: "hop peers",
+            reason: "peer identities must be nonzero and distinct",
+        }
+        .into());
     }
     let mut ikm = Zeroizing::new([0; 64]);
     ikm[..32].copy_from_slice(contribution_i);
@@ -142,7 +146,11 @@ impl HopKey {
     fn frame_tag(&self, path: PathId, generation: u32, frame: &[u8]) -> Result<[u8; HOP_TAG_LEN]> {
         bee_wire::DataHeader::decode(frame)?;
         if frame.len() > u16::MAX as usize - HOP_TAG_LEN || path == [0; 16] || generation == 0 {
-            return Err(Error::Invalid("BAD_HOP_CONTEXT"));
+            return Err(crate::DecodeError::InvalidValue {
+                field: "hop context",
+                reason: "frame exceeds the length limit or path or generation is zero",
+            }
+            .into());
         }
         let parts = [
             path.as_slice(),
@@ -192,7 +200,7 @@ impl HopKey {
 
     pub fn verify_pmtu(&self, authenticated: &[u8], tag: &[u8]) -> Result<()> {
         if tag.len() != HOP_TAG_LEN {
-            return Err(Error::Invalid("BAD_HOP_TAG_LENGTH"));
+            return Err(crate::DecodeError::length("hop tag", HOP_TAG_LEN, tag.len()).into());
         }
         self.pmtu_mac(authenticated)
             .verify_truncated_left(tag)
@@ -278,7 +286,7 @@ impl HopKey {
     /// Uses constant-time comparison for the left-truncated MAC.
     pub fn verify(&self, path: PathId, generation: u32, frame: &[u8], tag: &[u8]) -> Result<()> {
         if tag.len() != HOP_TAG_LEN {
-            return Err(Error::Invalid("BAD_HOP_TAG_LENGTH"));
+            return Err(crate::DecodeError::length("hop tag", HOP_TAG_LEN, tag.len()).into());
         }
         let expected = self.frame_tag(path, generation, frame)?;
         if expected.as_slice().ct_eq(tag).into() {
@@ -327,7 +335,11 @@ impl IngressAuth {
         window_bits: usize,
     ) -> Result<Self> {
         if label == 0 || path == [0; 16] || generation == 0 {
-            return Err(Error::Invalid("BAD_INGRESS_CONTEXT"));
+            return Err(crate::DecodeError::InvalidValue {
+                field: "ingress context",
+                reason: "label, path, and generation must be nonzero",
+            }
+            .into());
         }
         Ok(Self {
             label,
@@ -374,7 +386,11 @@ impl IngressAuth {
     ) -> Result<(usize, u64)> {
         // 12B header + 16B E2E tag + 16B HopTag is the smallest HOP_AUTH frame.
         if !((MIN_LEN + HOP_TAG_LEN)..=u16::MAX as usize).contains(&wire.len()) {
-            return Err(Error::Invalid("BAD_HOP_FRAME_LENGTH"));
+            return Err(crate::DecodeError::OutOfRange {
+                field: "hop frame length",
+                actual: wire.len() as u64,
+            }
+            .into());
         }
         // The trailing HopTag belongs to this hop; everything before it is the DataFrame.
         let (frame, tag) = wire.split_at(wire.len() - HOP_TAG_LEN);

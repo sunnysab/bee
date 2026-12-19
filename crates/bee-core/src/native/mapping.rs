@@ -44,7 +44,10 @@ impl GatewayMapping {
                 && ports.len() == self.upnp_http_ports.len()
                 && self.upnp_http_ports.iter().all(|port| *port != 0)
                 && (protocols.contains(&MappingProtocol::Upnp) == !ports.is_empty()),
-            "NATIVE_MAPPING_INVALID",
+            Error::Decode(crate::DecodeError::InvalidValue {
+                field: "gateway mapping",
+                reason: "invalid gateway, mesh address, protocols, or ports",
+            }),
         )
     }
 
@@ -95,7 +98,10 @@ pub(super) fn validate(spec: &Spec, topology: Topology) -> Result<()> {
     mapping.validate_declaration()?;
     require(
         topology.socket(SocketAddr::V4(mapping.mesh)) && mesh_owned(spec, mapping.mesh),
-        "NATIVE_MAPPING_INVALID",
+        Error::Decode(crate::DecodeError::InvalidValue {
+            field: "gateway mapping",
+            reason: "mesh endpoint is not owned by this declaration",
+        }),
     )?;
     #[cfg(feature = "isolated-kernel-fixture")]
     if topology.is_isolated() {
@@ -107,7 +113,7 @@ pub(super) fn validate(spec: &Spec, topology: Topology) -> Result<()> {
                     .upnp_http_ports
                     .iter()
                     .all(|port| FIXTURE_UPNP_PORTS.contains(port)),
-            "NATIVE_MAPPING_FIXTURE_DENIED",
+            Error::Rpc(crate::RpcFailure::PortMappingPolicyDenied),
         )?;
     }
     Ok(())
@@ -121,10 +127,10 @@ impl NativePermit {
         let mapping = spec
             .gateway_mapping
             .as_ref()
-            .ok_or(Error::Invalid("NATIVE_MAPPING_DENIED"))?;
+            .ok_or(Error::Rpc(crate::RpcFailure::PortMappingPolicyDenied))?;
         require(
             mapping.mesh == mesh && mesh_owned(spec, mesh),
-            "NATIVE_MAPPING_DENIED",
+            Error::Rpc(crate::RpcFailure::PortMappingPolicyDenied),
         )?;
         Ok(mapping)
     }
@@ -142,7 +148,7 @@ impl NativePermit {
             .spec
             .gateway_mapping
             .as_ref()
-            .ok_or(Error::Invalid("NATIVE_MAPPING_DENIED"))?;
+            .ok_or(Error::Rpc(crate::RpcFailure::PortMappingPolicyDenied))?;
         let allowed = match (mapping_protocol, transport, target) {
             (
                 MappingProtocol::Pcp | MappingProtocol::NatPmp,
@@ -162,7 +168,7 @@ impl NativePermit {
         };
         require(
             mapping.protocols.contains(&mapping_protocol) && allowed,
-            "NATIVE_MAPPING_TARGET_DENIED",
+            Error::Rpc(crate::RpcFailure::PortMappingPolicyDenied),
         )
     }
 }

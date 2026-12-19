@@ -6,7 +6,7 @@ use crate::identity::{Identity, NOISE, Trust};
 use crate::peering::transit::{TransitGrant, TransitQuery, TransitWithdrawal};
 use crate::replay::Replay;
 use crate::{
-    EpochId, Error, NetworkId, NodeId, PathId, Result, SessionError, SessionScope,
+    DecodeError, EpochId, Error, NetworkId, NodeId, PathId, Result, SessionError, SessionScope,
     hop::{self, HopKey},
     membership::Ticket,
     peering::{
@@ -165,7 +165,11 @@ impl Handshake {
         let remote = trust.member(&peer)?;
         let own = trust.member(&local.id())?;
         if local.id() == peer || handshake == [0; 16] {
-            return Err(Error::Invalid("BAD_HANDSHAKE_CONTEXT"));
+            return Err(DecodeError::InvalidValue {
+                field: "handshake context",
+                reason: "handshake ID must be nonzero and peers must differ",
+            }
+            .into());
         }
         if mode == Mode::EndToEnd && (!remote.data || !own.data) {
             return Err(Error::Rpc(RpcFailure::DataDenied));
@@ -189,7 +193,11 @@ impl Handshake {
         now: u64,
     ) -> Result<Self> {
         if handshake == [0; 16] {
-            return Err(Error::Invalid("BAD_HANDSHAKE_CONTEXT"));
+            return Err(DecodeError::InvalidValue {
+                field: "handshake context",
+                reason: "handshake ID must be nonzero and peers must differ",
+            }
+            .into());
         }
         let (i, r) = if is_initiator {
             (local.id(), peer)
@@ -310,7 +318,11 @@ impl Handshake {
         verify: impl FnOnce(&[u8], NodeId, &[u8]) -> Result<u64>,
     ) -> Result<()> {
         if message.len() > 512 {
-            return Err(Error::Invalid("BAD_SIGNAL"));
+            return Err(DecodeError::OutOfRange {
+                field: "signal length",
+                actual: message.len() as u64,
+            }
+            .into());
         }
         let mut payload = Zeroizing::new([0; 256]);
         let n = self.noise.read_message(message, &mut payload[..])?;
@@ -329,7 +341,10 @@ impl Handshake {
                 || u16::from_be_bytes([payload[2], payload[3]]) as usize != certificate_len
                 || payload[4 + certificate_len] as usize != contribution_len
             {
-                return Err(Error::Invalid("BAD_NOISE_PAYLOAD"));
+                return Err(DecodeError::InvalidValue {
+                    field: "Noise handshake payload",
+                    reason: "length, version, mode, or contribution length does not match the handshake",
+                }.into());
             }
             let certificate = &payload[4..4 + certificate_len];
             let verified_until = verify(certificate, expected, remote)?;
@@ -354,12 +369,22 @@ impl Handshake {
                 self.peer_boot = match payload[offset] {
                     0 if boot == [0; 16] => None,
                     1 if boot != [0; 16] => Some(boot),
-                    _ => return Err(Error::Invalid("BAD_PEERING_BOOT")),
+                    _ => {
+                        return Err(DecodeError::InvalidValue {
+                            field: "peering boot",
+                            reason: "presence flag and boot identifier disagree",
+                        }
+                        .into());
+                    }
                 };
             }
             self.peer_verified_until = Some(verified_until);
         } else if n != 0 {
-            return Err(Error::Invalid("MSG1_PAYLOAD_FORBIDDEN"));
+            return Err(DecodeError::InvalidValue {
+                field: "first handshake payload",
+                reason: "must be empty",
+            }
+            .into());
         }
         Ok(())
     }
@@ -371,10 +396,9 @@ impl Handshake {
         {
             return Err(Error::Invalid("HANDSHAKE_NOT_AUTHENTICATED"));
         }
-        self.noise
-            .get_handshake_hash()
-            .try_into()
-            .map_err(|_| Error::Invalid("HANDSHAKE_HASH_LENGTH"))
+        let hash = self.noise.get_handshake_hash();
+        hash.try_into()
+            .map_err(|_| DecodeError::length("handshake hash", 32, hash.len()).into())
     }
 
     pub fn finish_neighbor(self) -> Result<NeighborSession> {
@@ -532,7 +556,7 @@ impl PeeringHandshake {
         trust.eligible(&ticket, wall)?;
         self.state.read_payload(&noise, |cert, peer, remote| {
             if peer != expected {
-                return Err(Error::Invalid("PEERING_SUBJECT_MISMATCH"));
+                return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
             }
             crate::identity::verify_certificate(
                 cert,
@@ -541,7 +565,7 @@ impl PeeringHandshake {
                 wall,
                 |public, input, sig| {
                     if public != &ticket.claims.subject {
-                        return Err(Error::Invalid("PEERING_SUBJECT_MISMATCH"));
+                        return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
                     }
                     crate::identity::verify_signature(public, input, sig)
                 },
@@ -591,10 +615,13 @@ impl DynamicPeeringHandshake {
     ) -> Result<Self> {
         instance.encode()?;
         if version != 2 {
-            return Err(Error::Invalid("PEERING_VERSION_UNSUPPORTED"));
+            return Err(DecodeError::UnsupportedVersion(version).into());
         }
         if local_boot == Some([0; 16]) {
-            return Err(Error::Invalid("BAD_PEERING_BOOT"));
+            return Err(DecodeError::ZeroField {
+                field: "peering boot",
+            }
+            .into());
         }
         let link = instance.link;
         if local.id() != link.local_node {
@@ -692,7 +719,7 @@ impl DynamicPeeringHandshake {
         }
         self.state.read_payload(noise, |cert, peer, remote| {
             if peer != link.remote_node {
-                return Err(Error::Invalid("PEERING_SUBJECT_MISMATCH"));
+                return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
             }
             crate::identity::verify_certificate(
                 cert,
@@ -701,7 +728,7 @@ impl DynamicPeeringHandshake {
                 wall,
                 |public, input, sig| {
                     if public != &grant.subject || crate::identity::node_id(public) != peer {
-                        return Err(Error::Invalid("PEERING_SUBJECT_MISMATCH"));
+                        return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
                     }
                     crate::identity::verify_signature(public, input, sig)
                 },
@@ -931,6 +958,7 @@ impl CheckedFrame {
         match &self.opened {
             Ok(_) => Some(Ok(())),
             Err(Error::Invalid(code)) => Some(Err(Error::Invalid(code))),
+            Err(Error::Decode(error)) => Some(Err(Error::Decode(error.clone()))),
             Err(_) => None,
         }
     }
@@ -1385,7 +1413,11 @@ pub fn validate_ip(packet: &[u8]) -> Result<()> {
         }
         _ => {}
     }
-    Err(Error::Invalid("BAD_INNER_IP"))
+    Err(DecodeError::InvalidValue {
+        field: "inner IP packet",
+        reason: "invalid version, header, or packet length",
+    }
+    .into())
 }
 
 #[cfg(test)]
@@ -2476,11 +2508,13 @@ mod dynamic_peering_tests {
         let f = Fixture::new();
         assert!(matches!(
             DynamicPeeringHandshake::new(&f.a, f.ai, 1, &[], true, 200, None),
-            Err(Error::Invalid("PEERING_VERSION_UNSUPPORTED"))
+            Err(Error::Decode(DecodeError::UnsupportedVersion(1)))
         ));
         assert!(matches!(
             DynamicPeeringHandshake::new(&f.a, f.ai, 2, &[], true, 200, Some([0; 16])),
-            Err(Error::Invalid("BAD_PEERING_BOOT"))
+            Err(Error::Decode(DecodeError::ZeroField {
+                field: "peering boot"
+            }))
         ));
         let mut a = DynamicPeeringHandshake::new(&f.a, f.ai, 2, &[], true, 200, None).unwrap();
         let mut b =
@@ -2529,7 +2563,10 @@ mod dynamic_peering_tests {
                 &expected(&bg),
                 200
             ),
-            Err(Error::Invalid("BAD_PEERING_BOOT"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "peering boot",
+                ..
+            }))
         ));
         assert!(a.finish(200, 1000).is_err());
     }

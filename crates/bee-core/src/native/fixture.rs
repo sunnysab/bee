@@ -95,13 +95,16 @@ pub(super) fn discovery_static_target(address: SocketAddr) -> bool {
 pub(super) fn check_host_groups(spec: &Spec, local: &HostBinding) -> Result<()> {
     require(
         spec.hosts.iter().all(|host| host.group == local.group),
-        "NATIVE_HOST_BINDING",
+        Error::Rpc(crate::RpcFailure::PermissionDenied),
     )
 }
 
 /// A fixture may only declare the loopback device it actually owns.
 pub(super) fn check_interface_name(name: &str) -> Result<()> {
-    require(name == "lo", "NATIVE_INTERFACE")
+    require(
+        name == "lo",
+        Error::Rpc(crate::RpcFailure::PermissionDenied),
+    )
 }
 
 /// The isolated DHT role is an explicit build-authorized capability, never inferred from the
@@ -150,7 +153,7 @@ pub(super) fn isolated_remote_candidates(
             continue;
         }
         if by_address.insert(address, endpoint.host).is_some() {
-            return Err(Error::Invalid("NATIVE_ISOLATED_DHT_AMBIGUOUS"));
+            return Err(Error::Rpc(crate::RpcFailure::Conflict));
         }
         let local = spec.hosts.iter().any(|host| {
             host.host == endpoint.host && node_id(&host.public_key) == spec.local_node_id
@@ -174,7 +177,7 @@ pub(super) fn authority_topology(
     }
     require(
         topology == isolated_for(request, !isolated_dht.is_empty()),
-        "NATIVE_FIXTURE_ROLE_DENIED",
+        Error::Rpc(crate::RpcFailure::PermissionDenied),
     )?;
     Ok(isolated_for(authority, !isolated_dht.is_empty()))
 }

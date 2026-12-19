@@ -218,7 +218,11 @@ impl DirectEndpoint {
                 .iter()
                 .any(|path| path.label == 0 || path.generation == 0 || path.id == [0; 16])
         {
-            return Err(Error::Invalid("DCO_BAD_ENDPOINT"));
+            return Err(crate::DecodeError::InvalidValue {
+                field: "direct endpoint",
+                reason: "invalid address, path, TTL, or frame budget",
+            }
+            .into());
         }
         if !trust.member(&self.local)?.data || !trust.member(&self.peer)?.data {
             return Err(Error::Rpc(RpcFailure::DataDenied));
@@ -313,8 +317,18 @@ pub fn authorize_paths(
     epoch: crate::EpochId,
     paths: &[(&DirectEndpoint, crate::NodeId, &NeighborSession)],
 ) -> Result<KernelKey> {
-    if !(1..=4).contains(&paths.len()) || epoch == [0; 16] {
-        return Err(Error::Invalid("DCO_BAD_ENDPOINT"));
+    if !(1..=4).contains(&paths.len()) {
+        return Err(crate::DecodeError::OutOfRange {
+            field: "direct path count",
+            actual: paths.len() as u64,
+        }
+        .into());
+    }
+    if epoch == [0; 16] {
+        return Err(crate::DecodeError::ZeroField {
+            field: "direct path epoch",
+        }
+        .into());
     }
     let mut paths = paths.to_vec();
     paths.sort_unstable_by_key(|(endpoint, _, _)| endpoint.inbound.label);

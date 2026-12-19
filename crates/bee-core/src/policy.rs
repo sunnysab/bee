@@ -25,12 +25,8 @@ pub const MAX_BYTES_PER_SECOND: u64 = 1_073_741_824;
 pub const MAX_CONTROL_OBJECTS_PER_SECOND: u16 = 4096;
 
 /// Small assertion helper shared by the policy and native declaration checks.
-pub(crate) fn require(ok: bool, code: &'static str) -> Result<()> {
-    if ok {
-        Ok(())
-    } else {
-        Err(Error::Invalid(code))
-    }
+pub(crate) fn require(ok: bool, error: Error) -> Result<()> {
+    if ok { Ok(()) } else { Err(error) }
 }
 
 /// One whole token of either bucket: the accounting unit of every rate limit here.
@@ -116,7 +112,10 @@ impl Limits {
             (1..=MAX_CONNECTIONS).contains(&self.max_connections)
                 && (1..=MAX_BYTES_PER_SECOND).contains(&self.max_bytes_per_second)
                 && (1..=MAX_CONTROL_OBJECTS_PER_SECOND).contains(&self.control_objects_per_second),
-            "NATIVE_LIMITS",
+            Error::Decode(crate::DecodeError::InvalidValue {
+                field: "transport limits",
+                reason: "a limit is outside its permitted range",
+            }),
         )
     }
 }
@@ -268,7 +267,7 @@ impl DirectPolicy {
     fn lock(&self) -> Result<MutexGuard<'_, DirectState>> {
         self.state
             .lock()
-            .map_err(|_| Error::Invalid("POLICY_POISONED"))
+            .map_err(|_| Error::Transport(TransportError::PolicyPoisoned))
     }
 
     /// Refill to `now`. A monotonic clock that stepped backwards rebases the baseline instead
@@ -289,11 +288,17 @@ impl DirectPolicy {
     }
 
     fn require_identity(peer: NodeId) -> Result<()> {
-        require(peer != [0; 32], "POLICY_IDENTITY_DENIED")
+        require(
+            peer != [0; 32],
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
+        )
     }
 
     fn require_endpoint(remote: SocketAddr) -> Result<()> {
-        require(is_unicast_target(remote), "POLICY_ENDPOINT_DENIED")
+        require(
+            is_unicast_target(remote),
+            Error::Transport(TransportError::PolicyDatagramDenied),
+        )
     }
 
     /// Charge one bucket against `now`; test seams share the production arithmetic.
@@ -326,7 +331,7 @@ impl DirectPolicy {
         let sent = match &result {
             Ok(sent) if *sent > amount => {
                 self.closed.store(true, Ordering::Release);
-                return Err(Error::Invalid("POLICY_WRITE_OVERFLOW"));
+                return Err(Error::Transport(TransportError::PolicyWriteOverflow));
             }
             Ok(sent) => *sent,
             Err(_) => 0,
@@ -357,8 +362,14 @@ impl Default for DirectPolicy {
 
 impl TransportPolicy for DirectPolicy {
     fn check_alive(&self) -> Result<()> {
-        require(!self.state.is_poisoned(), "POLICY_POISONED")?;
-        require(!self.closed.load(Ordering::Acquire), "POLICY_CLOSED")
+        require(
+            !self.state.is_poisoned(),
+            Error::Transport(TransportError::PolicyPoisoned),
+        )?;
+        require(
+            !self.closed.load(Ordering::Acquire),
+            Error::Transport(TransportError::PolicyClosed),
+        )
     }
 
     fn check_identity(&self, peer: NodeId) -> Result<()> {
@@ -383,7 +394,7 @@ impl TransportPolicy for DirectPolicy {
         self.check_alive()?;
         require(
             crate::transport::is_unicast_ip(address.ip()),
-            "POLICY_BIND_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )?;
         Ok(0)
     }
@@ -405,7 +416,7 @@ impl TransportPolicy for DirectPolicy {
         self.check_alive()?;
         require(
             local.port() != 0 && !local.ip().is_multicast() && is_unicast_target(remote),
-            "POLICY_ACCEPT_DENIED",
+            Error::Transport(TransportError::PolicyDatagramDenied),
         )?;
         Ok(0)
     }
@@ -427,7 +438,7 @@ impl TransportPolicy for DirectPolicy {
         self.check_alive()?;
         require(
             crate::native::public_dht_target(remote),
-            "POLICY_DHT_ENDPOINT_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )
     }
 
@@ -435,7 +446,7 @@ impl TransportPolicy for DirectPolicy {
         self.check_alive()?;
         require(
             is_unicast_target(SocketAddr::new(address, 1)),
-            "POLICY_INTERFACE_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )?;
         Ok(0)
     }
@@ -537,7 +548,10 @@ mod tests {
         ] {
             assert!(matches!(
                 limits.validate(),
-                Err(Error::Invalid("NATIVE_LIMITS"))
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "transport limits",
+                    ..
+                }))
             ));
             assert!(DirectPolicy::new(limits).is_err());
         }
@@ -569,7 +583,7 @@ mod tests {
             assert!(
                 matches!(
                     policy.check_endpoint(Protocol::Udp, address),
-                    Err(Error::Invalid("POLICY_ENDPOINT_DENIED"))
+                    Err(Error::Transport(TransportError::PolicyDatagramDenied))
                 ),
                 "{address}"
             );
@@ -584,7 +598,7 @@ mod tests {
         // Port 0 is never a remote target, but it is a valid local listener request.
         assert!(matches!(
             policy.check_endpoint(Protocol::Udp, "8.8.8.8:0".parse().unwrap()),
-            Err(Error::Invalid("POLICY_ENDPOINT_DENIED"))
+            Err(Error::Transport(TransportError::PolicyDatagramDenied))
         ));
         // Port 0 is a local listener request, not a remote target: the OS chooses the port.
         for address in [
@@ -618,7 +632,7 @@ mod tests {
         // Zero identity is not a declared peer anywhere.
         assert!(matches!(
             policy.check_peer(Protocol::Udp, [0; 32], "8.8.8.8:4000".parse().unwrap()),
-            Err(Error::Invalid("POLICY_IDENTITY_DENIED"))
+            Err(Error::Rpc(crate::RpcFailure::PermissionDenied))
         ));
         // Public DHT targets keep the conservative special-use block list.
         assert!(
@@ -657,7 +671,7 @@ mod tests {
         policy.close();
         assert!(matches!(
             policy.check_peer(Protocol::Udp, [7; 32], endpoint),
-            Err(Error::Invalid("POLICY_CLOSED"))
+            Err(Error::Transport(TransportError::PolicyClosed))
         ));
     }
 
@@ -667,16 +681,15 @@ mod tests {
         let valid = SocketAddr::from((Ipv4Addr::LOCALHOST, 4000));
         let invalid = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 4000));
         let full_bucket = limits().max_bytes_per_second as usize;
-        for (peer, endpoint, code) in [
-            ([0; 32], invalid, "POLICY_IDENTITY_DENIED"),
-            ([7; 32], invalid, "POLICY_ENDPOINT_DENIED"),
-        ] {
-            assert!(matches!(
-                policy.check_peer_and_charge_bytes(Protocol::Udp, peer, endpoint, full_bucket),
-                Err(Error::Invalid(actual)) if actual == code
-            ));
-            assert_eq!(policy.lock().unwrap().bytes, capacity_bytes(limits()));
-        }
+        assert!(matches!(
+            policy.check_peer_and_charge_bytes(Protocol::Udp, [0; 32], invalid, full_bucket),
+            Err(Error::Rpc(crate::RpcFailure::PermissionDenied))
+        ));
+        assert!(matches!(
+            policy.check_peer_and_charge_bytes(Protocol::Udp, [7; 32], invalid, full_bucket),
+            Err(Error::Transport(TransportError::PolicyDatagramDenied))
+        ));
+        assert_eq!(policy.lock().unwrap().bytes, capacity_bytes(limits()));
         assert!(matches!(
             policy.check_peer_and_charge_bytes(Protocol::Udp, [7; 32], valid, full_bucket + 1),
             Err(Error::Transport(TransportError::PolicyRateLimited))
@@ -689,7 +702,7 @@ mod tests {
         policy.close();
         assert!(matches!(
             policy.check_peer_and_charge_bytes(Protocol::Udp, [7; 32], valid, 0),
-            Err(Error::Invalid("POLICY_CLOSED"))
+            Err(Error::Transport(TransportError::PolicyClosed))
         ));
     }
 
@@ -741,11 +754,11 @@ mod tests {
         let mut over = || Ok(5);
         assert!(matches!(
             policy.with_write_budget_at(4, tick, &mut over),
-            Err(Error::Invalid("POLICY_WRITE_OVERFLOW"))
+            Err(Error::Transport(TransportError::PolicyWriteOverflow))
         ));
         assert!(matches!(
             policy.check_alive(),
-            Err(Error::Invalid("POLICY_CLOSED"))
+            Err(Error::Transport(TransportError::PolicyClosed))
         ));
 
         // A monotonic clock that steps backwards rebases instead of closing the node.
@@ -758,7 +771,7 @@ mod tests {
         policy.close();
         assert!(matches!(
             policy.charge_control(1),
-            Err(Error::Invalid("POLICY_CLOSED"))
+            Err(Error::Transport(TransportError::PolicyClosed))
         ));
         assert_eq!(policy.limits(), Limits::default());
     }

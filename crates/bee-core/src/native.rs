@@ -53,13 +53,16 @@ struct Label {
     len: u8,
 }
 impl Label {
-    fn parse(value: &str, code: &'static str) -> Result<Self> {
+    fn parse(value: &str, field: &'static str) -> Result<Self> {
         let bytes = value.as_bytes();
         require(
             !bytes.is_empty()
                 && bytes.len() <= LABEL_MAX
                 && bytes.iter().all(|byte| label_byte(*byte)),
-            code,
+            Error::Decode(crate::DecodeError::InvalidValue {
+                field,
+                reason: "expected 1 to 32 ASCII letters, digits, dots, underscores, or hyphens",
+            }),
         )?;
         let mut label = [0; LABEL_MAX];
         label[..bytes.len()].copy_from_slice(bytes);
@@ -105,7 +108,7 @@ pub struct Host(Label);
 impl Host {
     /// Parse one declared host label; empty, over-long or non-ASCII labels are refused.
     pub fn new(value: &str) -> Result<Self> {
-        Label::parse(value, "NATIVE_HOST_LABEL").map(Self)
+        Label::parse(value, "native host label").map(Self)
     }
     /// Compile-time constructor for statically known labels; invalid labels fail the build.
     pub const fn from_static(value: &'static str) -> Self {
@@ -132,7 +135,7 @@ pub struct Group(Label);
 impl Group {
     /// Parse one declared group label; empty, over-long or non-ASCII labels are refused.
     pub fn new(value: &str) -> Result<Self> {
-        Label::parse(value, "NATIVE_GROUP_LABEL").map(Self)
+        Label::parse(value, "native group label").map(Self)
     }
     /// Compile-time constructor for statically known labels; invalid labels fail the build.
     pub const fn from_static(value: &'static str) -> Self {
@@ -432,17 +435,32 @@ fn check_namespace(topology: Topology, fixture: Option<Fixture>) -> Result<()> {
     #[cfg(feature = "isolated-kernel-fixture")]
     {
         if topology.is_isolated() != fixture.is_some() {
-            return Err(Error::Invalid("NATIVE_FIXTURE_NAMESPACE"));
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "fixture namespace",
+                reason: "invalid namespace identity",
+            }));
         }
         if let Some(facts) = fixture {
-            require(facts.valid(), "NATIVE_FIXTURE_NAMESPACE")?;
+            require(
+                facts.valid(),
+                Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "fixture namespace",
+                    reason: "invalid namespace identity",
+                }),
+            )?;
         }
         Ok(())
     }
     #[cfg(not(feature = "isolated-kernel-fixture"))]
     {
         let _ = topology;
-        require(fixture.is_none(), "NATIVE_FIXTURE_NAMESPACE")
+        require(
+            fixture.is_none(),
+            Error::Decode(crate::DecodeError::InvalidValue {
+                field: "fixture namespace",
+                reason: "invalid namespace identity",
+            }),
+        )
     }
 }
 
@@ -512,18 +530,36 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
             && spec
                 .cleanup_id
                 .is_none_or(|cleanup_id| cleanup_id != [0; 16]),
-        "NATIVE_ZERO_ID",
+        Error::Decode(crate::DecodeError::InvalidValue {
+            field: "native identifiers",
+            reason: "a required identifier is zero",
+        }),
     )?;
     if let (Some(created_at), Some(expires_at)) = (spec.created_at, spec.expires_at) {
-        require(expires_at > created_at, "NATIVE_WINDOW")?;
+        require(
+            expires_at > created_at,
+            Error::Decode(crate::DecodeError::InvalidValue {
+                field: "native validity window",
+                reason: "expiry must follow creation",
+            }),
+        )?;
     }
-    require((1..=64).contains(&spec.hosts.len()), "NATIVE_HOST_COUNT")?;
+    require(
+        (1..=64).contains(&spec.hosts.len()),
+        Error::Decode(crate::DecodeError::OutOfRange {
+            field: "native host count",
+            actual: spec.hosts.len() as u64,
+        }),
+    )?;
     let mut names = BTreeSet::new();
     let mut keys = BTreeSet::new();
     for host in &spec.hosts {
         require(
             host.public_key != [0; 32] && names.insert(host.host) && keys.insert(host.public_key),
-            "NATIVE_HOST_BINDING",
+            Error::Decode(crate::DecodeError::InvalidValue {
+                field: "native host binding",
+                reason: "invalid, duplicate, or not authorized",
+            }),
         )?;
     }
     // The protected configuration names this node's own identity; a declaration that omits it
@@ -532,11 +568,17 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
         .hosts
         .iter()
         .find(|host| node_id(&host.public_key) == spec.local_node_id)
-        .ok_or(Error::Invalid("NATIVE_LOCAL_ID"))?;
+        .ok_or(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "native local identity",
+            reason: "no matching declared host",
+        }))?;
     topology.check_host_groups(spec, local)?;
     require(
         (1..=32).contains(&spec.interfaces.len()),
-        "NATIVE_INTERFACE_COUNT",
+        Error::Decode(crate::DecodeError::OutOfRange {
+            field: "native interface count",
+            actual: spec.interfaces.len() as u64,
+        }),
     )?;
     let mut names = BTreeSet::new();
     let mut indices = BTreeSet::new();
@@ -559,17 +601,29 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
                 && names.insert(&iface.name)
                 && indices.insert(iface.index)
                 && (1..=16).contains(&iface.addresses.len()),
-            "NATIVE_INTERFACE",
+            Error::Decode(crate::DecodeError::InvalidValue {
+                field: "native interface",
+                reason: "invalid or duplicate declaration",
+            }),
         )?;
         topology.check_interface_name(&iface.name)?;
         for ip in &iface.addresses {
             require(
                 topology.ip(*ip) && addresses.insert(*ip),
-                "NATIVE_INTERFACE_ADDRESS",
+                Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "native interface address",
+                    reason: "invalid or duplicate address",
+                }),
             )?;
         }
     }
-    require(spec.allowed_endpoints.len() <= 512, "NATIVE_ENDPOINT_COUNT")?;
+    require(
+        spec.allowed_endpoints.len() <= 512,
+        Error::Decode(crate::DecodeError::OutOfRange {
+            field: "native endpoint count",
+            actual: spec.allowed_endpoints.len() as u64,
+        }),
+    )?;
     let mut endpoints = BTreeSet::new();
     for endpoint in &spec.allowed_endpoints {
         require(
@@ -577,10 +631,19 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
                 && topology.protocol(endpoint.protocol)
                 && spec.hosts.iter().any(|h| h.host == endpoint.host)
                 && endpoints.insert(endpoint),
-            "NATIVE_ENDPOINT",
+            Error::Decode(crate::DecodeError::InvalidValue {
+                field: "native endpoint",
+                reason: "invalid or duplicate declaration",
+            }),
         )?;
     }
-    require(spec.listeners.len() <= 8, "NATIVE_LISTENER_COUNT")?;
+    require(
+        spec.listeners.len() <= 8,
+        Error::Decode(crate::DecodeError::OutOfRange {
+            field: "native listener count",
+            actual: spec.listeners.len() as u64,
+        }),
+    )?;
     let mut listeners = BTreeSet::new();
     for listener in &spec.listeners {
         require(
@@ -589,7 +652,10 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
                 && addresses.contains(&listener.address.ip())
                 && listeners.insert((listener.protocol, listener.address))
                 && (1..=4).contains(&listener.sources.len()),
-            "NATIVE_LISTENER",
+            Error::Decode(crate::DecodeError::InvalidValue {
+                field: "native listener",
+                reason: "invalid or duplicate declaration",
+            }),
         )?;
         let mut sources = BTreeSet::new();
         for source in &listener.sources {
@@ -598,7 +664,10 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
                     && source.network.is_ipv4() == listener.address.is_ipv4()
                     && topology.source(source)
                     && sources.insert(source),
-                "NATIVE_SOURCE",
+                Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "native listener source",
+                    reason: "invalid, duplicate, or wrong address family",
+                }),
             )?;
         }
     }
@@ -612,7 +681,7 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
 fn protected_hosts(spec: &Spec, authority: &Spec) -> Result<()> {
     require(
         spec.hosts.iter().all(|host| authority.hosts.contains(host)),
-        "NATIVE_HOST_BINDING",
+        Error::Rpc(crate::RpcFailure::PermissionDenied),
     )
 }
 fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
@@ -633,7 +702,7 @@ fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
                 (Some(child), Some(parent)) => child >= parent,
                 _ => true,
             },
-        "NATIVE_AUTHORITY_BINDING",
+        Error::Rpc(crate::RpcFailure::PermissionDenied),
     )?;
     require(
         spec.interfaces.iter().all(|i| {
@@ -660,7 +729,7 @@ fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
             && spec.limits.max_bytes_per_second <= authority.limits.max_bytes_per_second
             && spec.limits.control_objects_per_second
                 <= authority.limits.control_objects_per_second,
-        "NATIVE_AUTHORITY_SUBSET",
+        Error::Rpc(crate::RpcFailure::PermissionDenied),
     )?;
     // Endpoint authority is one of two rules, never a set that silently becomes the wider one.
     //
@@ -678,7 +747,7 @@ fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
     require(
         endpoints_contained
             && (!spec.allowed_endpoints.is_empty() || authority.allowed_endpoints.is_empty()),
-        "NATIVE_AUTHORITY_SUBSET",
+        Error::Rpc(crate::RpcFailure::PermissionDenied),
     )
 }
 
@@ -733,7 +802,7 @@ impl NativePermit {
     pub fn authorize(spec: Spec, authority: &Spec) -> Result<Self> {
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| Error::Invalid("NATIVE_CLOCK"))?;
+            .map_err(|error| Error::Io(std::io::Error::other(error)))?;
         Self::authorize_at(spec, authority, wall, Instant::now())
     }
     /// Isolated fixture without the isolated DHT role; the common case.
@@ -759,13 +828,13 @@ impl NativePermit {
         #[cfg(not(feature = "isolated-kernel-fixture"))]
         {
             let _ = (spec, authority, fixture, isolated_dht);
-            Err(Error::Invalid("NATIVE_FIXTURE_UNSUPPORTED"))
+            Err(Error::Rpc(crate::RpcFailure::Unsupported))
         }
         #[cfg(feature = "isolated-kernel-fixture")]
         {
             let wall = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map_err(|_| Error::Invalid("NATIVE_CLOCK"))?;
+                .map_err(|error| Error::Io(std::io::Error::other(error)))?;
             let topology = fixture::isolated_for(&spec, !isolated_dht.is_empty());
             Self::mint(
                 spec,
@@ -816,7 +885,7 @@ impl NativePermit {
         if !isolated_dht.is_empty() {
             require(
                 !spec.public_dht && !authority.public_dht,
-                "NATIVE_ISOLATED_DHT_CONFLICT",
+                Error::Rpc(crate::RpcFailure::Conflict),
             )?;
             let declared = isolated_remote_candidates(&spec, topology)?;
             let allowed = isolated_remote_candidates(authority, authority_topology)?;
@@ -827,19 +896,28 @@ impl NativePermit {
                     && declared.iter().all(|address| allowed.contains(address))
                     && allowed.iter().all(|address| build.contains(address))
                     && declared.iter().all(|address| build.contains(address)),
-                "NATIVE_ISOLATED_DHT_SUBSET",
+                Error::Rpc(crate::RpcFailure::PermissionDenied),
             )?;
-            require(!declared.is_empty(), "NATIVE_ISOLATED_DHT_SUBSET")?;
+            require(
+                !declared.is_empty(),
+                Error::Rpc(crate::RpcFailure::PermissionDenied),
+            )?;
         }
         if let Some(created_at) = spec.created_at {
-            require(wall >= Duration::from_secs(created_at), "NATIVE_TIME")?;
+            require(
+                wall >= Duration::from_secs(created_at),
+                Error::ManagementState(crate::ManagementStateError::IssuedInFuture),
+            )?;
         }
         let deadline = match spec.expires_at {
             Some(expires_at) => {
-                require(wall < Duration::from_secs(expires_at), "NATIVE_TIME")?;
+                require(
+                    wall < Duration::from_secs(expires_at),
+                    Error::ManagementState(crate::ManagementStateError::Expired),
+                )?;
                 Some(
                     tick.checked_add(Duration::from_secs(expires_at) - wall)
-                        .ok_or(Error::Invalid("NATIVE_CLOCK"))?,
+                        .ok_or(Error::Rpc(crate::RpcFailure::Internal))?,
                 )
             }
             None => None,
@@ -873,7 +951,7 @@ impl NativePermit {
             .inner
             .state
             .lock()
-            .map_err(|_| Error::Invalid("NATIVE_POISONED"))?;
+            .map_err(|_| Error::Transport(crate::TransportError::PolicyPoisoned))?;
         // The wall clock was already sampled once at mint; the lease and its refills are now
         // owned by the monotonic clock only.
         self.advance(state, Instant::now())
@@ -884,7 +962,7 @@ impl NativePermit {
             .inner
             .state
             .lock()
-            .map_err(|_| Error::Invalid("NATIVE_POISONED"))?;
+            .map_err(|_| Error::Transport(crate::TransportError::PolicyPoisoned))?;
         self.advance(state, tick)
     }
     /// Sample the lease at `tick`, refilling the shared buckets first.
@@ -910,10 +988,16 @@ impl NativePermit {
         if self.inner.deadline.is_some_and(|deadline| tick >= deadline) {
             self.inner.closed.store(true, Ordering::Release);
         }
-        require(!self.inner.closed.load(Ordering::Acquire), "NATIVE_CLOSED")
+        require(
+            !self.inner.closed.load(Ordering::Acquire),
+            Error::Transport(crate::TransportError::PolicyClosed),
+        )
     }
     pub fn check(&self) -> Result<()> {
-        require(!self.inner.state.is_poisoned(), "NATIVE_POISONED")?;
+        require(
+            !self.inner.state.is_poisoned(),
+            Error::Transport(crate::TransportError::PolicyPoisoned),
+        )?;
         self.check_at(Instant::now())
     }
     pub fn close(&self) {
@@ -952,14 +1036,14 @@ impl NativePermit {
             self.isolated_dht_role()
                 && self.inner.topology.dht_target(remote)
                 && self.inner.isolated_dht.contains(&remote),
-            "NATIVE_ISOLATED_DHT_ENDPOINT_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )
     }
     pub fn check_public_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
         self.check()?;
         require(
             self.inner.spec.public_dht && self.inner.topology.dht_target(remote),
-            "NATIVE_DHT_ENDPOINT_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )
     }
     /// Immutable declared metadata; observing it does not authorize an OS operation.
@@ -1020,7 +1104,7 @@ impl NativePermit {
             .iter()
             .find(|i| i.addresses.contains(&address))
             .map(|i| i.index)
-            .ok_or(Error::Invalid("NATIVE_INTERFACE_DENIED"))
+            .ok_or(Error::Rpc(crate::RpcFailure::PermissionDenied))
     }
     /// Exact local-host source permission only; this grants no listener authority.
     pub fn check_outbound_source(&self, protocol: Protocol, local: SocketAddr) -> Result<u32> {
@@ -1034,7 +1118,7 @@ impl NativePermit {
                             && node_id(&host.public_key) == self.inner.spec.local_node_id
                     })
             }),
-            "NATIVE_OUTBOUND_SOURCE_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )?;
         self.interface_index(local.ip())
     }
@@ -1045,15 +1129,18 @@ impl NativePermit {
         self.check()?;
         require(
             self.inner.spec.public_dht || !self.inner.isolated_dht.is_empty(),
-            "NATIVE_DHT_ROLE_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )?;
-        require(mesh.port() != 0, "NATIVE_DHT_SOURCE_MISSING")?;
+        require(
+            mesh.port() != 0,
+            Error::Path(crate::PathError::UnknownEndpoint),
+        )?;
         let spec = &self.inner.spec;
         let local_host = spec
             .hosts
             .iter()
             .find(|host| node_id(&host.public_key) == spec.local_node_id)
-            .ok_or(Error::Invalid("NATIVE_DHT_SOURCE_MISSING"))?
+            .ok_or(Error::Path(crate::PathError::UnknownEndpoint))?
             .host;
         let mut candidates = spec.allowed_endpoints.iter().filter_map(|endpoint| {
             let SocketAddr::V4(address) = endpoint.address else {
@@ -1070,8 +1157,11 @@ impl NativePermit {
         });
         let source = candidates
             .next()
-            .ok_or(Error::Invalid("NATIVE_DHT_SOURCE_MISSING"))?;
-        require(candidates.next().is_none(), "NATIVE_DHT_SOURCE_AMBIGUOUS")?;
+            .ok_or(Error::Path(crate::PathError::UnknownEndpoint))?;
+        require(
+            candidates.next().is_none(),
+            Error::Rpc(crate::RpcFailure::Conflict),
+        )?;
         self.check_outbound_source(Protocol::Udp, SocketAddr::V4(source))?;
         self.check_bind(Protocol::Udp, SocketAddr::V4(source))?;
         Ok(source)
@@ -1084,7 +1174,7 @@ impl NativePermit {
                 .listeners
                 .iter()
                 .any(|l| l.protocol == protocol && l.address == address),
-            "NATIVE_BIND_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )?;
         self.interface_index(address.ip())
     }
@@ -1097,19 +1187,22 @@ impl NativePermit {
                 .hosts
                 .iter()
                 .any(|host| node_id(&host.public_key) == peer),
-            "NATIVE_IDENTITY_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )
     }
     /// Destination allowlist only, for pre-auth replies/probes; not a peer identity proof.
     ///
     /// An empty declaration list is not a wildcard: it still requires a unicast target and a
     /// declared host, and the shared rate limits remain the only responsible bound.
+    fn datagram_denied() -> Error {
+        Error::Transport(crate::TransportError::PolicyDatagramDenied)
+    }
     pub fn check_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
         self.check()?;
         if self.inner.spec.allowed_endpoints.is_empty() {
             require(
                 self.inner.topology.wildcard_target(remote),
-                "NATIVE_ENDPOINT_DENIED",
+                Self::datagram_denied(),
             )?;
             return Ok(());
         }
@@ -1119,7 +1212,7 @@ impl NativePermit {
                 .allowed_endpoints
                 .iter()
                 .any(|endpoint| endpoint.protocol == protocol && endpoint.address == remote),
-            "NATIVE_ENDPOINT_DENIED",
+            Self::datagram_denied(),
         )
     }
     pub fn check_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
@@ -1127,31 +1220,38 @@ impl NativePermit {
         if self.inner.spec.allowed_endpoints.is_empty() {
             return self.check_peer_any(peer, remote);
         }
+        let endpoints: Vec<_> = self
+            .inner
+            .spec
+            .allowed_endpoints
+            .iter()
+            .filter(|endpoint| endpoint.protocol == protocol && endpoint.address == remote)
+            .collect();
+        require(!endpoints.is_empty(), Self::datagram_denied())?;
         require(
-            self.inner.spec.allowed_endpoints.iter().any(|e| {
-                e.protocol == protocol
-                    && e.address == remote
-                    && self
-                        .inner
-                        .spec
-                        .hosts
-                        .iter()
-                        .any(|h| h.host == e.host && node_id(&h.public_key) == peer)
+            endpoints.iter().any(|endpoint| {
+                self.inner
+                    .spec
+                    .hosts
+                    .iter()
+                    .any(|host| host.host == endpoint.host && node_id(&host.public_key) == peer)
             }),
-            "NATIVE_PEER_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )
     }
     /// Unlisted-peer authority: a declared identity plus a unicast target this topology allows.
     fn check_peer_any(&self, peer: NodeId, remote: SocketAddr) -> Result<()> {
         require(
-            self.inner.topology.wildcard_target(remote)
-                && self
-                    .inner
-                    .spec
-                    .hosts
-                    .iter()
-                    .any(|host| node_id(&host.public_key) == peer),
-            "NATIVE_PEER_DENIED",
+            self.inner.topology.wildcard_target(remote),
+            Self::datagram_denied(),
+        )?;
+        require(
+            self.inner
+                .spec
+                .hosts
+                .iter()
+                .any(|host| node_id(&host.public_key) == peer),
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )
     }
     /// Discovery metadata precheck, not permission to send or accept on a listener.
@@ -1160,7 +1260,7 @@ impl NativePermit {
         self.check()?;
         require(
             self.inner.topology.discovery_static_target(remote),
-            "NATIVE_ENDPOINT_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )?;
         if self.check_endpoint(protocol, remote).is_ok() {
             return Ok(());
@@ -1168,7 +1268,7 @@ impl NativePermit {
         self.check()?;
         require(
             self.dynamic_discovery_target(protocol, remote),
-            "NATIVE_ENDPOINT_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )
     }
     /// Discovery metadata precheck for an already allowlisted identity; not membership or I/O.
@@ -1181,7 +1281,7 @@ impl NativePermit {
         self.check()?;
         require(
             self.inner.topology.discovery_static_target(remote),
-            "NATIVE_PEER_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )?;
         if self.check_peer(protocol, peer, remote).is_ok() {
             return Ok(());
@@ -1195,7 +1295,7 @@ impl NativePermit {
                     .hosts
                     .iter()
                     .any(|host| node_id(&host.public_key) == peer),
-            "NATIVE_PEER_DENIED",
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
         )
     }
     /// Whether an empty declaration list makes `remote` a declared dynamic peer target.
@@ -1229,7 +1329,7 @@ impl NativePermit {
                         && l.address == local
                         && l.sources.iter().any(|s| s.contains(remote.ip()))
                 }),
-            "NATIVE_ACCEPT_DENIED",
+            Self::datagram_denied(),
         )?;
         self.interface_index(local.ip())
     }
@@ -1337,7 +1437,7 @@ impl NativePermit {
         let sent = match &result {
             Ok(sent) if *sent > amount => {
                 self.inner.closed.store(true, Ordering::Release);
-                return Err(Error::Invalid("NATIVE_WRITE_OVERFLOW"));
+                return Err(Error::Transport(crate::TransportError::PolicyWriteOverflow));
             }
             Ok(sent) => *sent,
             Err(_) => 0,
@@ -1459,7 +1559,7 @@ mod tests {
             // ... but a subject may not invent a group the protected config never declared.
             assert!(matches!(
                 mint(reassigned, &config),
-                Err(Error::Invalid("NATIVE_HOST_BINDING"))
+                Err(Error::Rpc(crate::RpcFailure::PermissionDenied))
             ));
         }
         // The identity key and the label are matched exactly in both directions.
@@ -1467,20 +1567,23 @@ mod tests {
         key.hosts[1].public_key = [9; 32];
         assert!(matches!(
             mint(key, &config),
-            Err(Error::Invalid("NATIVE_HOST_BINDING"))
+            Err(Error::Rpc(crate::RpcFailure::PermissionDenied))
         ));
         let mut label = config.clone();
         label.hosts[0].host = WORK;
         assert!(matches!(
             mint(label, &config),
-            Err(Error::Invalid("NATIVE_HOST_BINDING"))
+            Err(Error::Rpc(crate::RpcFailure::PermissionDenied))
         ));
         // Endpoints may only name a host the protected configuration declared.
         let mut endpoint = config.clone();
         endpoint.allowed_endpoints[0].host = WORK;
         assert!(matches!(
             mint(endpoint.clone(), &endpoint),
-            Err(Error::Invalid("NATIVE_ENDPOINT"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "native endpoint",
+                ..
+            }))
         ));
     }
 
@@ -1580,7 +1683,13 @@ mod tests {
             s.expires_at = expires_at;
             assert!(matches!(
                 mint(s.clone(), &s),
-                Err(Error::Invalid("NATIVE_WINDOW")) | Err(Error::Invalid("NATIVE_TIME"))
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "native validity window",
+                    ..
+                })) | Err(Error::ManagementState(crate::ManagementStateError::Expired))
+                    | Err(Error::ManagementState(
+                        crate::ManagementStateError::IssuedInFuture
+                    ))
             ));
         }
         let mut future = fixture();
@@ -1588,7 +1697,9 @@ mod tests {
         future.expires_at = Some(1200);
         assert!(matches!(
             mint(future.clone(), &future),
-            Err(Error::Invalid("NATIVE_TIME"))
+            Err(Error::ManagementState(
+                crate::ManagementStateError::IssuedInFuture
+            ))
         ));
         // A window is optional, but when both ends are declared they must be strictly ordered:
         // an inverted or empty window is a malformed declaration, never "unbounded".
@@ -1598,7 +1709,10 @@ mod tests {
             inverted.expires_at = expires_at;
             assert!(matches!(
                 mint(inverted.clone(), &inverted),
-                Err(Error::Invalid("NATIVE_WINDOW"))
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "native validity window",
+                    ..
+                }))
             ));
         }
         // A half-declared window is still bounded: an expiry with no start and a start with no
@@ -1677,14 +1791,17 @@ mod tests {
         permit.close();
         assert!(matches!(
             permit.check(),
-            Err(Error::Invalid("NATIVE_CLOSED"))
+            Err(Error::Transport(crate::TransportError::PolicyClosed))
         ));
         // Declared optional facts still may not be zero.
         let mut zero = fixture();
         zero.cleanup_id = Some([0; 16]);
         assert!(matches!(
             mint(zero.clone(), &zero),
-            Err(Error::Invalid("NATIVE_ZERO_ID"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "native identifiers",
+                ..
+            }))
         ));
         // An undeclared expiry is not a way to outlive a bounded authority.
         let mut bounded = fixture();
@@ -1838,14 +1955,18 @@ mod tests {
             assert!(
                 matches!(
                     permit.check_endpoint(Protocol::Udp, address),
-                    Err(Error::Invalid("NATIVE_ENDPOINT_DENIED"))
+                    Err(Error::Transport(
+                        crate::TransportError::PolicyDatagramDenied
+                    ))
                 ),
                 "{address}"
             );
             assert!(
                 matches!(
                     permit.check_peer(Protocol::Udp, peer, address),
-                    Err(Error::Invalid("NATIVE_PEER_DENIED"))
+                    Err(Error::Transport(
+                        crate::TransportError::PolicyDatagramDenied
+                    ))
                 ),
                 "{address}"
             );
@@ -1888,7 +2009,7 @@ mod tests {
         child.allowed_endpoints.clear();
         assert!(matches!(
             mint(child, &authority),
-            Err(Error::Invalid("NATIVE_AUTHORITY_SUBSET"))
+            Err(Error::Rpc(crate::RpcFailure::PermissionDenied))
         ));
 
         // The opposite direction stays authorized: an unrestricted authority already permits
@@ -2004,7 +2125,7 @@ mod tests {
         ambiguous.listeners.push(listener);
         assert!(matches!(
             permit(&ambiguous).dht_source_for_mesh(mesh),
-            Err(Error::Invalid("NATIVE_DHT_SOURCE_AMBIGUOUS"))
+            Err(Error::Rpc(crate::RpcFailure::Conflict))
         ));
         let closed = permit(&spec);
         closed.close();
@@ -2437,7 +2558,7 @@ mod tests {
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         assert!(matches!(
             p.with_write_budget_at(2, t, || Ok(3)).err(),
-            Some(Error::Invalid("NATIVE_WRITE_OVERFLOW"))
+            Some(Error::Transport(crate::TransportError::PolicyWriteOverflow))
         ));
         assert!(p.charge_at(1, false, t).is_err());
         assert!(p.check().is_err());
@@ -2505,11 +2626,15 @@ mod tests {
             );
             assert!(matches!(
                 permit.check_endpoint(Protocol::Udp, public),
-                Err(Error::Invalid("NATIVE_ENDPOINT_DENIED"))
+                Err(Error::Transport(
+                    crate::TransportError::PolicyDatagramDenied
+                ))
             ));
             assert!(matches!(
                 permit.check_peer(Protocol::Udp, peer, public),
-                Err(Error::Invalid("NATIVE_PEER_DENIED"))
+                Err(Error::Transport(
+                    crate::TransportError::PolicyDatagramDenied
+                ))
             ));
             assert_eq!(
                 permit
@@ -3088,13 +3213,13 @@ mod tests {
         );
         // Declaring an isolated DHT endpoint without the build role fails closed.
         let spec = dht_spec(&base, &[("11.0.0.2:6881", WORK)]);
-        assert_eq!(
-            mint_live_with(spec.clone(), Vec::new())
-                .err()
-                .unwrap()
-                .to_string(),
-            "NATIVE_ENDPOINT"
-        );
+        assert!(matches!(
+            mint_live_with(spec.clone(), Vec::new()),
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "native endpoint",
+                ..
+            }))
+        ));
 
         let enabled = mint_live_with(spec, vec!["11.0.0.2:6881".parse().unwrap()]).unwrap();
         assert!(enabled.isolated_dht_role());
@@ -3144,31 +3269,22 @@ mod tests {
         // Public and isolated at once is a conflict, never a merge.
         let mut public = spec.clone();
         public.public_dht = true;
-        assert_eq!(
-            mint_live_with(public, build.clone())
-                .err()
-                .unwrap()
-                .to_string(),
-            "NATIVE_ISOLATED_DHT_CONFLICT"
-        );
+        assert!(matches!(
+            mint_live_with(public, build.clone()),
+            Err(Error::Rpc(crate::RpcFailure::Conflict))
+        ));
         // The build list must stay inside the isolated testnet shape.
         for bad in ["11.0.0.4:6881", "11.0.0.2:6884", "8.8.8.8:6881"] {
-            assert_eq!(
-                mint_live_with(spec.clone(), vec![bad.parse().unwrap()])
-                    .err()
-                    .unwrap()
-                    .to_string(),
-                "NATIVE_ISOLATED_DHT_SUBSET"
-            );
+            assert!(matches!(
+                mint_live_with(spec.clone(), vec![bad.parse().unwrap()]),
+                Err(Error::Rpc(crate::RpcFailure::PermissionDenied))
+            ));
         }
         // A build list entry the request never declares is not a target.
-        assert_eq!(
-            mint_live_with(spec.clone(), vec!["11.0.0.3:6882".parse().unwrap()])
-                .err()
-                .unwrap()
-                .to_string(),
-            "NATIVE_ISOLATED_DHT_SUBSET"
-        );
+        assert!(matches!(
+            mint_live_with(spec.clone(), vec!["11.0.0.3:6882".parse().unwrap()]),
+            Err(Error::Rpc(crate::RpcFailure::PermissionDenied))
+        ));
         // Declaring an address under two host labels is ambiguous and rejected outright.
         let mut ambiguous = spec.clone();
         ambiguous.allowed_endpoints.push(Endpoint {
@@ -3176,10 +3292,10 @@ mod tests {
             protocol: Protocol::Udp,
             address: "11.0.0.2:6881".parse().unwrap(),
         });
-        assert_eq!(
-            mint_live_with(ambiguous, build).err().unwrap().to_string(),
-            "NATIVE_ISOLATED_DHT_AMBIGUOUS"
-        );
+        assert!(matches!(
+            mint_live_with(ambiguous, build),
+            Err(Error::Rpc(crate::RpcFailure::Conflict))
+        ));
     }
 
     #[cfg(feature = "isolated-kernel-fixture")]
@@ -3188,13 +3304,10 @@ mod tests {
         let base = live(&isolated());
         // 11.0.0.1 is this node's own host, so it cannot become a DHT target even when declared.
         let spec = dht_spec(&base, &[("11.0.0.1:6881", LOCAL)]);
-        assert_eq!(
-            mint_live_with(spec, vec!["11.0.0.1:6881".parse().unwrap()])
-                .err()
-                .unwrap()
-                .to_string(),
-            "NATIVE_ISOLATED_DHT_SUBSET"
-        );
+        assert!(matches!(
+            mint_live_with(spec, vec!["11.0.0.1:6881".parse().unwrap()]),
+            Err(Error::Rpc(crate::RpcFailure::PermissionDenied))
+        ));
     }
 
     #[cfg(not(feature = "isolated-kernel-fixture"))]
@@ -3210,7 +3323,7 @@ mod tests {
         };
         assert!(matches!(
             NativePermit::authorize_isolated_fixture(spec.clone(), &spec, facts),
-            Err(Error::Invalid("NATIVE_FIXTURE_UNSUPPORTED"))
+            Err(Error::Rpc(crate::RpcFailure::Unsupported))
         ));
         assert!(mint(spec.clone(), &spec).unwrap().fixture().is_none());
     }
@@ -3252,7 +3365,10 @@ mod tests {
                 Instant::now(),
                 Vec::new(),
             ),
-            Err(Error::Invalid("NATIVE_FIXTURE_NAMESPACE"))
+            Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "fixture namespace",
+                reason: "invalid namespace identity"
+            }))
         ));
         assert!(mint_live(s.clone()).is_ok());
         for facts in [
@@ -3287,7 +3403,10 @@ mod tests {
                     Instant::now(),
                     Vec::new(),
                 ),
-                Err(Error::Invalid("NATIVE_FIXTURE_NAMESPACE"))
+                Err(Error::Decode(crate::DecodeError::InvalidValue {
+                    field: "fixture namespace",
+                    reason: "invalid namespace identity"
+                }))
             ));
         }
     }
@@ -3392,7 +3511,7 @@ mod tests {
         }
         assert!(matches!(
             NativePermit::authorize_isolated_fixture(other, &spec, fixture_facts()),
-            Err(Error::Invalid("NATIVE_HOST_BINDING"))
+            Err(Error::Rpc(crate::RpcFailure::PermissionDenied))
         ));
     }
 
