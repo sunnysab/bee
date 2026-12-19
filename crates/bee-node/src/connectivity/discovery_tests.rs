@@ -823,7 +823,7 @@ fn announce_fixture(bootstrap: &[SocketAddrV4], key: [u8; 20], mesh: SocketAddrV
         announcer.lookup(key)?;
         match announcer.announce(key, mesh) {
             Ok(()) => Ok(true),
-            Err(Error::Connectivity(bee_core::ConnectivityError::DhtWanUnknown)) => Ok(false),
+            Err(Error::Dht(bee_core::DhtError::WanUnknown)) => Ok(false),
             Err(error) => Err(error),
         }
     });

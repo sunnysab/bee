@@ -1,6 +1,6 @@
-//! 同一份声明定义领域错误、稳定诊断码及管理 API 分类。
+//! 领域错误与稳定诊断码；管理 API 的分类在调用边界显式声明。
 macro_rules! domain_errors {
-    ($domain:ident, $($name:ident => ($code:literal, $category:ident),)*) => {
+    ($domain:ident, $($name:ident => $code:literal,)*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
         #[error("{}", self.code())]
         pub enum $domain {
@@ -8,12 +8,8 @@ macro_rules! domain_errors {
         }
 
         impl $domain {
-            pub const fn code(self) -> &'static str {
+            pub const fn code(&self) -> &'static str {
                 match self { $(Self::$name => $code,)* }
-            }
-
-            pub const fn category(self) -> $crate::RpcFailure {
-                match self { $(Self::$name => $crate::RpcFailure::$category,)* }
             }
         }
     };

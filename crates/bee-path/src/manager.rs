@@ -236,7 +236,7 @@ impl Manager {
             || view.expires_at <= now
             || view.expires_at <= view.validated_at
         {
-            return Err(Error::Path(bee_core::PathError::BadReadyView));
+            return Err(Error::Invalid("BAD_READY_VIEW"));
         }
         // Reap first so an already-expired snapshot cannot block a newer authoritative way in.
         self.reap(now);
@@ -316,7 +316,7 @@ impl Manager {
                 .iter()
                 .any(|latency| *latency > AGGREGATE_MAX_LATENCY_US)
         {
-            return Err(Error::Path(bee_core::PathError::BadAggregateConfig));
+            return Err(Error::Invalid("BAD_AGGREGATE_CONFIG"));
         }
         // Capacity is unclamped, so replay safety is the binding constraint: the
         // conservative estimate over the whole shared Session must stay inside budget.
@@ -327,7 +327,7 @@ impl Manager {
         let skew = u128::from(config.latency_us[0].abs_diff(config.latency_us[1]));
         let budget = pps.saturating_mul(skew.saturating_add(40_000)) / 1_000_000;
         if budget >= AGGREGATE_REPLAY_BUDGET {
-            return Err(Error::Path(bee_core::PathError::BadAggregateConfig));
+            return Err(Error::Invalid("BAD_AGGREGATE_CONFIG"));
         }
         // Validation passed: drop the old model's binding, virtual timing and latch.
         if let Some(old) = self.aggregate {
@@ -376,7 +376,7 @@ impl Manager {
             return Err(Error::Path(bee_core::PathError::NoValidatedPath));
         }
         if !(1..=64).contains(&weight) {
-            return Err(Error::Path(bee_core::PathError::BadPathWeight));
+            return Err(Error::Invalid("BAD_PATH_WEIGHT"));
         }
         self.weights.insert(path, weight);
         Ok(())
@@ -1095,7 +1095,7 @@ mod tests {
                 },
                 0
             ),
-            Err(Error::Path(bee_core::PathError::BadReadyView))
+            Err(Error::Invalid("BAD_READY_VIEW"))
         ));
         // A view that is already expired on arrival is refused outright.
         assert!(matches!(
@@ -1106,7 +1106,7 @@ mod tests {
                 },
                 0
             ),
-            Err(Error::Path(bee_core::PathError::BadReadyView))
+            Err(Error::Invalid("BAD_READY_VIEW"))
         ));
         // A view that expires later leaves the table when the lease runs out.
         m.ready(
@@ -1319,7 +1319,7 @@ mod tests {
         ] {
             assert!(matches!(
                 m.ready(bad, 0),
-                Err(Error::Path(bee_core::PathError::BadReadyView))
+                Err(Error::Invalid("BAD_READY_VIEW"))
             ));
         }
         assert_eq!(m.path_count(), 0);
@@ -1521,7 +1521,7 @@ mod tests {
                 },
                 0
             ),
-            Err(Error::Path(bee_core::PathError::BadReadyView))
+            Err(Error::Invalid("BAD_READY_VIEW"))
         ));
         m.ready(view(1, TransportKind::Udp4, 1_000), 0).unwrap();
         // The same PathID cannot be re-pointed at another peer or epoch.
@@ -1811,11 +1811,11 @@ mod tests {
         ));
         assert!(matches!(
             m.set_weight(path_id(1), 0),
-            Err(Error::Path(bee_core::PathError::BadPathWeight))
+            Err(Error::Invalid("BAD_PATH_WEIGHT"))
         ));
         assert!(matches!(
             m.set_weight(path_id(1), 65),
-            Err(Error::Path(bee_core::PathError::BadPathWeight))
+            Err(Error::Invalid("BAD_PATH_WEIGHT"))
         ));
         m.set_weight(path_id(1), 64).unwrap();
         assert_eq!(m.mode(), ScheduleMode::Failover);
@@ -1993,7 +1993,7 @@ mod tests {
         for config in bad {
             assert!(matches!(
                 m.configure_aggregate(config),
-                Err(Error::Path(bee_core::PathError::BadAggregateConfig))
+                Err(Error::Invalid("BAD_AGGREGATE_CONFIG"))
             ));
         }
         // A rejected configuration never replaces the previously accepted one.

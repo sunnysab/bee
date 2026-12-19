@@ -324,7 +324,7 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
                 _ = ctrl_break.recv() => break,
                 request = server.receiver.recv() => {
                     let Some(Some(request)) = request else {
-                        return Err(Error::Service(bee_core::ServiceError::ControlListenerStopped));
+                        return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::ListenerStopped));
                     };
                     match command(
                         &mut node,

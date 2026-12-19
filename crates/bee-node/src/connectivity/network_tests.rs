@@ -2965,23 +2965,17 @@ fn announce_gate_refuses_unknown_mismatched_and_unnumbered_wan_before_any_put() 
     };
     assert!(matches!(
         verify_announce(dht::ObservedWan::default(), external, dht_port, true),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DhtWanUnknown
-        ))
+        Err(Error::Dht(bee_core::DhtError::WanUnknown))
     ));
     assert!(matches!(
         verify_announce(mesh(WAN2), external, dht_port, true),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DhtWanMismatch
-        ))
+        Err(Error::Dht(bee_core::DhtError::WanMismatch))
     ));
     assert!(verify_announce(mesh(WAN1), external, dht_port, true).is_ok());
     // A production backend never publishes this private tuple, whatever WAN it observed.
     assert!(matches!(
         verify_announce(mesh(WAN1), external, dht_port, false),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DhtMeshAddressNotPermitted
-        ))
+        Err(Error::Dht(bee_core::DhtError::MeshAddressNotPermitted))
     ));
     // A CGNAT observation is a real answer, but it names a translated address no other node can
     // dial, so it is reported and never announced.
@@ -2992,23 +2986,17 @@ fn announce_gate_refuses_unknown_mismatched_and_unnumbered_wan_before_any_put() 
             dht_port,
             true,
         ),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DhtMeshAddressNotPermitted
-        ))
+        Err(Error::Dht(bee_core::DhtError::MeshAddressNotPermitted))
     ));
     // The DHT socket's own port is never borrowed, and an answer whose WAN differs is refused
     // whatever else the tuple looks like.
     assert!(matches!(
         verify_announce(mesh(WAN1), external, PORT_A, true),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DhtMeshPortRefused
-        ))
+        Err(Error::Dht(bee_core::DhtError::MeshPortRefused))
     ));
     assert!(matches!(
         verify_announce(mesh(WAN2), external, dht_port, true),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DhtWanMismatch
-        ))
+        Err(Error::Dht(bee_core::DhtError::WanMismatch))
     ));
     Ok(())
 }

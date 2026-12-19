@@ -3,16 +3,18 @@
 //! The core owns declarations and local accounting only. It never opens a socket, attests an
 //! OS fact or decides membership: [`policy::TransportPolicy`] answers whether one transport
 //! operation is admissible, and the caller that already holds the descriptor performs it.
-mod autonomy_error;
-mod connectivity_error;
+mod access_error;
 pub mod conntrack;
 pub mod control;
 pub mod cookie;
+mod dht_error;
 pub mod discovery;
+mod discovery_error;
 mod domain_error;
 pub mod encoding;
 pub mod firewall;
 pub mod fragment;
+mod guest_error;
 pub mod hop;
 mod host_error;
 pub mod identity;
@@ -28,12 +30,15 @@ mod path_error;
 pub mod path_policy;
 pub mod peering;
 pub mod policy;
+mod port_mapping_error;
 pub mod prefix;
+mod punch_error;
 mod replay;
 pub mod routing;
 mod rpc_failure;
 pub mod service;
 mod service_error;
+mod service_runtime_error;
 pub mod session;
 mod store_error;
 pub mod topology;
@@ -43,13 +48,18 @@ pub type NodeId = [u8; 32];
 pub type NetworkId = [u8; 6];
 pub type PathId = [u8; 16];
 pub type EpochId = [u8; 16];
-pub use autonomy_error::AutonomyError;
-pub use connectivity_error::ConnectivityError;
+pub use access_error::AccessError;
+pub use dht_error::DhtError;
+pub use discovery_error::DiscoveryError;
+pub use guest_error::GuestError;
 pub use host_error::HostError;
 pub use path_error::PathError;
 pub use peering::{PeerContextId, SessionScope};
+pub use port_mapping_error::PortMappingError;
+pub use punch_error::PunchError;
 pub use rpc_failure::RpcFailure;
 pub use service_error::ServiceError;
+pub use service_runtime_error::ServiceRuntimeError;
 pub use store_error::StoreError;
 pub use transport_error::TransportError;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -187,11 +197,21 @@ pub enum Error {
     #[error(transparent)]
     Transport(#[from] TransportError),
     #[error(transparent)]
-    Connectivity(#[from] ConnectivityError),
+    Access(#[from] AccessError),
     #[error(transparent)]
-    Autonomy(#[from] AutonomyError),
+    Dht(#[from] DhtError),
+    #[error(transparent)]
+    Discovery(#[from] DiscoveryError),
+    #[error(transparent)]
+    PortMapping(#[from] PortMappingError),
+    #[error(transparent)]
+    Punch(#[from] PunchError),
+    #[error(transparent)]
+    Guest(#[from] GuestError),
     #[error(transparent)]
     Service(#[from] ServiceError),
+    #[error(transparent)]
+    ServiceRuntime(#[from] ServiceRuntimeError),
     #[error(transparent)]
     Path(#[from] PathError),
     /// 对外仅显示稳定错误码。底层原因可能含有路径或响应字段。
@@ -225,9 +245,14 @@ impl Error {
             Self::Store(reason) => reason.code(),
             Self::Capacity(reason) => reason.code(),
             Self::Transport(reason) => reason.code(),
-            Self::Connectivity(reason) => reason.code(),
-            Self::Autonomy(reason) => reason.code(),
+            Self::Access(reason) => reason.code(),
+            Self::Dht(reason) => reason.code(),
+            Self::Discovery(reason) => reason.code(),
+            Self::PortMapping(reason) => reason.code(),
+            Self::Punch(reason) => reason.code(),
+            Self::Guest(reason) => reason.code(),
             Self::Service(reason) => reason.code(),
+            Self::ServiceRuntime(reason) => reason.code(),
             Self::Path(reason) => reason.code(),
             Self::Identifier(reason) => reason.code(),
             Self::Rpc(reason) => reason.reason(),

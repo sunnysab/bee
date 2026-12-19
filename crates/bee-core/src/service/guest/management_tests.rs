@@ -230,11 +230,11 @@ fn a_managed_address_context_rejects_an_older_head_under_the_same_root() {
         crate::ipam::State::new(NET, ctx.member_id(), [1; 16].try_into().unwrap()).unwrap();
     assert!(matches!(
         ctx.bind_ipam(&addresses, &old, WALL, 0),
-        Err(Error::Service(crate::ServiceError::GuestAddressContext))
+        Err(Error::Guest(crate::GuestError::AddressContext))
     ));
     assert!(matches!(
         crate::service::leaf::Mapping::new(&ctx),
-        Err(Error::Service(crate::ServiceError::GuestLeafAddressPending))
+        Err(Error::Guest(crate::GuestError::LeafAddressPending))
     ));
 }
 
@@ -331,17 +331,13 @@ fn ready_version_change_and_root_disable_invalidate_an_old_opaque_context() {
     ceiling.version.fetch_add(1, Ordering::AcqRel);
     assert!(matches!(
         ctx.allocation_lease(WALL, 0),
-        Err(Error::Service(
-            crate::ServiceError::GuestContextManagementStale
-        ))
+        Err(Error::Guest(crate::GuestError::ContextManagementStale))
     ));
     // A new context is minted against the new version, the old one stays dead.
     context(&mut lab).allocation_lease(WALL, 0).unwrap();
     assert!(matches!(
         ctx.allocation_lease(WALL, 0),
-        Err(Error::Service(
-            crate::ServiceError::GuestContextManagementStale
-        ))
+        Err(Error::Guest(crate::GuestError::ContextManagementStale))
     ));
 }
 
@@ -414,7 +410,7 @@ fn an_address_lease_reserves_only_verified_capability_facts() {
     assert!(matches!(
         lab.state
             .allocation_lease(lab.id, 0, &lab.members, &mut lab.policy, WALL, 0),
-        Err(Error::Service(crate::ServiceError::GuestManagementRequired))
+        Err(Error::Guest(crate::GuestError::ManagementRequired))
     ));
     let mut governance = Governance::new();
     authorize(&mut lab, &mut governance, PERMANENT, LONG_LEASE);
@@ -452,7 +448,7 @@ fn only_a_managed_member_binds_ipam_addresses_and_a_hint_never_does() {
     );
     assert!(matches!(
         ctx.set_remote_guest_addresses(ipv4, ipv6),
-        Err(Error::Service(crate::ServiceError::GuestManagedAddressHint))
+        Err(Error::Guest(crate::GuestError::ManagedAddressHint))
     ));
     assert!(ctx.guest_addresses().is_none());
     // No ACTIVE verified pair for this cap yet: binding fails closed instead of guessing.
@@ -473,7 +469,7 @@ fn only_a_managed_member_binds_ipam_addresses_and_a_hint_never_does() {
     .unwrap();
     assert!(matches!(
         ctx.allocation_lease(WALL, 0),
-        Err(Error::Service(crate::ServiceError::GuestManagementRequired))
+        Err(Error::Guest(crate::GuestError::ManagementRequired))
     ));
     ctx.set_remote_guest_addresses(ipv4, ipv6).unwrap();
     assert_eq!(ctx.guest_addresses(), Some((ipv4, ipv6)));

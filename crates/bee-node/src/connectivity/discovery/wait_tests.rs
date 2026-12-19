@@ -214,9 +214,7 @@ fn resolved_addresses_stop_at_the_unique_limit() -> Result<()> {
             &mut addresses,
             SocketAddrV4::new(Ipv4Addr::new(127, 0, 1, 1), 6881),
         ),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DhtBootstrapLimit
-        ))
+        Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"))
     ));
     assert_eq!(addresses.len(), MAX_BOOTSTRAP);
     Ok(())
@@ -297,9 +295,7 @@ fn native_discovery_uses_the_named_mesh_socket_before_requiring_a_member_fence()
                 refused.options.read_only = Some(false);
                 assert!(matches!(
                     node.validate_discovery_start(refused, &node.trust),
-                    Err(Error::Connectivity(
-                        bee_core::ConnectivityError::DiscoveryUnsupported
-                    ))
+                    Err(Error::Discovery(bee_core::DiscoveryError::Unsupported))
                 ));
                 for invalid in [Some(2), Some(3)] {
                     assert!(matches!(
@@ -701,22 +697,16 @@ fn blocked_resolution_does_not_block_node_or_allow_a_second_worker() -> Result<(
     assert!(Arc::ptr_eq(&cleanup.completion, &second_cleanup.completion));
     assert!(matches!(
         runtime.block_on(second_cleanup.wait_for(Duration::from_millis(20))),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryCloseTimeout
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::CloseTimeout))
     ));
     assert!(matches!(
         runtime.block_on(cleanup.wait_for(Duration::from_millis(20))),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryCloseTimeout
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::CloseTimeout))
     ));
     assert!(nodes[0].discovery_cleanup_pending());
     assert!(matches!(
         nodes[0].enable_discovery(config(), runtime.handle()),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryCleanupPending
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::CleanupPending))
     ));
     release.send(()).expect("resolver still blocked");
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -729,15 +719,11 @@ fn blocked_resolution_does_not_block_node_or_allow_a_second_worker() -> Result<(
     assert!(nodes[0].neighbor_epoch(seed).is_some());
     assert!(matches!(
         runtime.block_on(cleanup.wait()),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryCloseTimeout
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::CloseTimeout))
     ));
     assert!(matches!(
         runtime.block_on(second_cleanup.wait()),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryCloseTimeout
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::CloseTimeout))
     ));
     Ok(())
 }
@@ -909,9 +895,7 @@ fn fatal_status_is_not_empty_lookup_and_worker_closes_its_backend() {
     let backend = Arc::new(DhtBackend::test_fatal_backend());
     assert!(matches!(
         backend.lookup([0; 20]),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DhtNativeIoFailed
-        ))
+        Err(Error::Dht(bee_core::DhtError::NativeIoFailed))
     ));
     *lock(&worker.backend) = Some(backend);
     assert!(worker.backend_fatal());
@@ -1703,17 +1687,13 @@ fn manual_fixture_does_not_claim_a_join() {
     assert!(!cleanup.seal());
     assert!(matches!(
         cleanup.result(),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryCleanupPending
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::CleanupPending))
     ));
     worker.outcome.set(Outcome::CLEAN);
     assert_eq!(cleanup.completion.outcome.get(), Outcome::CLEAN);
     assert!(matches!(
         cleanup.result(),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryCleanupPending
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::CleanupPending))
     ));
     assert!(!cleanup.is_finished());
     assert!(
@@ -1742,9 +1722,7 @@ fn tracked_unattempted_and_stale_cycles_release_only_finished_slots() {
     let next_id = discovery.test_next_id;
     assert!(matches!(
         discovery.test_tracked_cycle(),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryQueueFull
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::QueueFull))
     ));
     assert_eq!(discovery.test_next_id, next_id);
     assert_eq!(discovery.test_pending, None);
@@ -1932,18 +1910,14 @@ fn synthetic_approval_reports_full_and_disconnected_queue() {
     }
     assert!(matches!(
         discovery.test_approve(external, None, 100),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryQueueFull
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::QueueFull))
     ));
     assert!(!discovery.queued);
     assert!(discovery.test_approval().is_none());
     drop(worker);
     assert!(matches!(
         discovery.test_approve(external, None, 100),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryWorkerGone
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::WorkerGone))
     ));
     assert!(!discovery.queued);
     assert!(discovery.test_approval().is_none());
@@ -2527,9 +2501,7 @@ fn an_expired_wait_budget_keeps_the_owner_and_never_reports_success() -> Result<
     let expired = runtime.block_on(async { cleanup.wait_for(Duration::from_millis(10)).await });
     assert!(matches!(
         expired,
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryCloseTimeout
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::CloseTimeout))
     ));
     // The owner is kept: the handle is still in its slot and the task really is unfinished.
     assert!(
@@ -2563,18 +2535,14 @@ fn an_expired_wait_budget_keeps_the_owner_and_never_reports_success() -> Result<
             },
             &handle,
         ),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryCleanupPending
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::CleanupPending))
     ));
 
     // Releasing the worker lets the same owner join for real.
     release.send(()).expect("blocking worker still parked");
     assert!(matches!(
         runtime.block_on(async { cleanup.wait_for(Duration::from_secs(1)).await }),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryCloseTimeout
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::CloseTimeout))
     ));
     assert!(cleanup.is_finished());
 

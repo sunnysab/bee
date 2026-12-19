@@ -1000,9 +1000,7 @@ mod tests {
         sample(node, None);
         assert!(matches!(
             node.enable_discovery(config(Some(true), vec![]), runtime.handle()),
-            Err(Error::Connectivity(
-                bee_core::ConnectivityError::DhtBootstrapLimit
-            ))
+            Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"))
         ));
         for (read_only, bootstrap, expected) in [
             (None, vec![], false),

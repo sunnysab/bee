@@ -959,9 +959,7 @@ impl Node {
                             .any(|socket| socket.local_addr().is_ok_and(|local| local == address))
                     {
                         self.replay.forget(&envelope);
-                        return Err(Error::Connectivity(
-                            bee_core::ConnectivityError::DiscoveredNeighborBadAddress,
-                        ));
+                        return Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"));
                     }
                     match self.reserve_discovery_tuple(peer, address) {
                         Ok((_, known)) => reserved_tuple = !known,

@@ -66,17 +66,17 @@ pub fn encode(
         || network == [0; 6]
         || !allowed(payload)
     {
-        return Err(Error::Service(crate::ServiceError::GuestControlContext));
+        return Err(Error::Guest(crate::GuestError::ControlContext));
     }
     let body = match (payload, admission) {
         (Payload::Signal { step: 1, .. }, Some(admission)) => {
             bee_wire::guest::encode_signal_with_limit(payload, admission, FRAME_MAX)?
         }
         (Payload::Signal { step: 1, .. }, None) => {
-            return Err(Error::Service(crate::ServiceError::GuestAdmissionRequired));
+            return Err(Error::Guest(crate::GuestError::AdmissionRequired));
         }
         (_, None) => payload.encode()?,
-        _ => return Err(Error::Service(crate::ServiceError::GuestAdmissionPlacement)),
+        _ => return Err(Error::Guest(crate::GuestError::AdmissionPlacement)),
     };
     let len = CONTROL_OVERHEAD + body.len();
     if len > FRAME_MAX {
@@ -137,7 +137,7 @@ pub fn verify_initial(
     Ok(VerifiedInitial {
         network,
         envelope,
-        admission: admission.ok_or(Error::Service(crate::ServiceError::GuestAdmissionRequired))?,
+        admission: admission.ok_or(Error::Guest(crate::GuestError::AdmissionRequired))?,
         frame: frame.to_vec(),
     })
 }
@@ -171,7 +171,7 @@ pub fn decode_if(
         || parsed.header.hop_limit != 1
         || parsed.header.message_id == [0; 16]
     {
-        return Err(Error::Service(crate::ServiceError::GuestControlPeer));
+        return Err(Error::Guest(crate::GuestError::ControlPeer));
     }
     if parsed.sequence == 0
         || parsed.expires <= wall
@@ -201,7 +201,7 @@ pub fn decode_if(
             )
         };
     if !allowed(&payload) {
-        return Err(Error::Service(crate::ServiceError::GuestControlNotAllowed));
+        return Err(Error::Guest(crate::GuestError::ControlNotAllowed));
     }
     Ok((
         Envelope {
@@ -499,7 +499,7 @@ pub mod refresh {
             verify_signature(&pin, &self.binding, &data[REPLY_FIELDS..])?;
             let reply = Reply::decode(&data[..REPLY_FIELDS])?;
             if reply.issued > wall.saturating_add(2) || reply.expires <= wall {
-                return Err(Error::Service(crate::ServiceError::GuestCredentialExpired));
+                return Err(Error::Guest(crate::GuestError::CredentialExpired));
             }
             Ok(reply)
         }

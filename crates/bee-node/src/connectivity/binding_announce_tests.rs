@@ -129,9 +129,10 @@ fn cycle_live(
     router: &mut ObservedRouter,
     node: &Node,
 ) -> Result<()> {
-    let discovery = node.discovery.as_ref().ok_or(Error::Connectivity(
-        bee_core::ConnectivityError::DiscoveryDisabled,
-    ))?;
+    let discovery = node
+        .discovery
+        .as_ref()
+        .ok_or(Error::Discovery(bee_core::DiscoveryError::Disabled))?;
     let before = discovery.test_batches().unwrap_or(0);
     discovery.test_cycle();
     let deadline = Instant::now() + Duration::from_secs(15);

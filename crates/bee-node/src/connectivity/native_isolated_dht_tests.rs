@@ -993,7 +993,7 @@ fn fixture(seed: bool) -> Result<()> {
             config(vec![], vec![]),
         ] {
             match node.enable_discovery(refused, runtime.handle()) {
-                Err(Error::Connectivity(bee_core::ConnectivityError::DiscoveryUnsupported)) => {}
+                Err(Error::Discovery(bee_core::DiscoveryError::Unsupported)) => {}
                 _ => return Err(Error::Invalid("NATIVE_DHT_FIXTURE_DEFAULT_BOOTSTRAP")),
             }
         }
@@ -2125,8 +2125,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 )
             })
         }),
-    };
-    // The expiry mode needs the gateway to stop answering too: a live gateway renews the lease, so
+    }; // The expiry mode needs the gateway to stop answering too: a live gateway renews the lease, so
     // only an unreachable one lets the granted four seconds actually run out. Every mode's service
     // lifetime therefore covers the whole case; the expiry case joins the gateway itself below, so a
     // second-wide clock boundary is never what decides when the fault exists.
@@ -2416,9 +2415,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let refused_by = match node.enable_port_mapping(binding, runtime.handle()) {
                 Ok(()) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_RESTART_ACCEPTED")),
                 Err(Error::Invalid("PORT_MAPPING_SCOPE_DENIED")) => "PORT_MAPPING_SCOPE_DENIED",
-                Err(Error::Connectivity(
-                    bee_core::ConnectivityError::PortMappingCleanupPending,
-                )) => "PORT_MAPPING_CLEANUP_PENDING",
+                Err(Error::PortMapping(bee_core::PortMappingError::CleanupPending)) => {
+                    "PORT_MAPPING_CLEANUP_PENDING"
+                }
                 Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_CODE")),
             };
             let head_after = node
@@ -2778,9 +2777,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                                     .test_tracked_cycle()
                                 {
                                     Ok(queued) => handle = Some(queued),
-                                    Err(Error::Connectivity(
-                                        bee_core::ConnectivityError::DiscoveryQueueFull,
-                                    )) => {}
+                                    Err(Error::Discovery(bee_core::DiscoveryError::QueueFull)) => {}
                                     Err(error) => return Err(error),
                                 }
                             } else {
@@ -3049,8 +3046,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             // answer has to be withdrawn, and both belong to the same case window.
             let expiry_deadline = Instant::now() + Duration::from_secs(20);
             // The state drops the member at `at >= expires`, so the fixture waits on the real
-            // clock up to that boundary instead of assuming the second has already passed.
-            let mut clock_error: Option<Error> = None;
+            // clock up to that boundary instead of assuming the second has already passed.            let mut clock_error: Option<Error> = None;
             let mut observed_wall = 0;
             // Refresh only while valid so the first expired poll cannot hide an announce.
             let mut announces_before = announces.load(Ordering::Relaxed);

@@ -70,7 +70,7 @@ impl Active {
         )?;
         let mapping = Mapping::new(&self.context)?;
         if mapping != self.binding.mapping {
-            return Err(Error::Service(bee_core::ServiceError::GuestMappingChanged));
+            return Err(Error::Guest(bee_core::GuestError::MappingChanged));
         }
         self.link.tick(&mut env(node), &self.context, wall, now)?;
         self.update(node, wall, now)
@@ -287,9 +287,7 @@ impl Host {
             || permit.network_id() != node.trust.network
             || permit.local_node_id() != node.id()
         {
-            return Err(Error::Service(
-                bee_core::ServiceError::GuestNativeContextMismatch,
-            ));
+            return Err(Error::Guest(bee_core::GuestError::NativeContextMismatch));
         }
         permit.check()
     }
@@ -337,7 +335,7 @@ impl Host {
 
     pub(crate) fn address(&self) -> Result<SocketAddr> {
         if self.closed {
-            return Err(Error::Service(bee_core::ServiceError::GuestHostClosed));
+            return Err(Error::Guest(bee_core::GuestError::HostClosed));
         }
         Ok(self.address)
     }
@@ -387,9 +385,7 @@ impl Host {
         }
         let rate = self.rates.get_mut(&key).expect("inserted rate");
         if rate.share != share {
-            return Err(Error::Service(
-                bee_core::ServiceError::GuestRateShareChanged,
-            ));
+            return Err(Error::Guest(bee_core::GuestError::RateShareChanged));
         }
         Ok(rate.bucket.take(bytes, now))
     }
@@ -485,9 +481,7 @@ impl Host {
             .filter_map(|c| c.active.as_ref())
             .any(|a| !same_cap(a) && collision(a.binding.mapping, binding.mapping))
         {
-            return Err(Error::Service(
-                bee_core::ServiceError::GuestMappingCollision,
-            ));
+            return Err(Error::Guest(bee_core::GuestError::MappingCollision));
         }
         self.budget.bind_lineage(billing, &versions)?;
         let mut i = 0;
@@ -535,9 +529,7 @@ impl Host {
             || !self.pull_rate.take(1, now)
             || node.access_gate.management_view.is_none()
         {
-            return Err(Error::Service(
-                bee_core::ServiceError::GuestCredentialUnavailable,
-            ));
+            return Err(Error::Guest(bee_core::GuestError::CredentialUnavailable));
         }
         client.io.charge_control()?;
         let (handshake, reply) =
@@ -549,9 +541,7 @@ impl Host {
 
     fn poll_pull(client: &mut Client, node: &Node, wall: u64, now: u64) -> Result<()> {
         if now.saturating_sub(client.accepted) >= PULL_DEADLINE {
-            return Err(Error::Service(
-                bee_core::ServiceError::GuestCredentialDeadline,
-            ));
+            return Err(Error::Guest(bee_core::GuestError::CredentialDeadline));
         }
         let mut frames = client.io.poll(now)?.into_iter();
         let Some(first) = frames.next() else {
@@ -574,21 +564,17 @@ impl Host {
                     }
                 }
                 Some(Pull::Done) if client.io.queued_frames() == 0 => {
-                    return Err(Error::Service(bee_core::ServiceError::GuestCredentialDone));
+                    return Err(Error::Guest(bee_core::GuestError::CredentialDone));
                 }
                 _ => {}
             }
             return Ok(());
         };
         if frames.next().is_some() {
-            return Err(Error::Service(
-                bee_core::ServiceError::GuestCredentialPipelined,
-            ));
+            return Err(Error::Guest(bee_core::GuestError::CredentialPipelined));
         }
         let Some(Pull::Challenge(handshake)) = client.pull.replace(Pull::Done) else {
-            return Err(Error::Service(
-                bee_core::ServiceError::GuestCredentialPipelined,
-            ));
+            return Err(Error::Guest(bee_core::GuestError::CredentialPipelined));
         };
         client.io.charge_control()?;
         let (mut channel, guest, query) = handshake.accept(node.trust.network, &first, wall)?;
@@ -646,7 +632,7 @@ impl Host {
                     .link
                     .handle_data(&mut env(node), &active.context, frame, wall, now)?;
             }
-            _ => return Err(Error::Service(bee_core::ServiceError::GuestFrameNotAllowed)),
+            _ => return Err(Error::Guest(bee_core::GuestError::FrameNotAllowed)),
         }
         active.update(node, wall, now)?;
         if self.total_flows() + active.flows > FLOWS {
@@ -702,9 +688,7 @@ impl Host {
                 listener.local_addr()?;
             }
             _ if node.native_io.native.is_some() => {
-                return Err(Error::Service(
-                    bee_core::ServiceError::GuestNativeContextMismatch,
-                ));
+                return Err(Error::Guest(bee_core::GuestError::NativeContextMismatch));
             }
             _ => {}
         }
@@ -716,14 +700,10 @@ impl Host {
         #[cfg(target_os = "linux")]
         if let Some(Listener::Native(listener)) = &self.listener {
             let Carrier::Native { frames, .. } = &mut client.io else {
-                return Err(Error::Service(
-                    bee_core::ServiceError::GuestNativeContextMismatch,
-                ));
+                return Err(Error::Guest(bee_core::GuestError::NativeContextMismatch));
             };
             if !listener.permit().shares_state(frames.permit()) {
-                return Err(Error::Service(
-                    bee_core::ServiceError::GuestNativeContextMismatch,
-                ));
+                return Err(Error::Guest(bee_core::GuestError::NativeContextMismatch));
             }
             frames.check_live()?;
         }
@@ -735,7 +715,7 @@ impl Host {
         match self
             .listener
             .as_mut()
-            .ok_or(Error::Service(bee_core::ServiceError::GuestHostClosed))?
+            .ok_or(Error::Guest(bee_core::GuestError::HostClosed))?
         {
             Listener::Lab(listener) => {
                 let (socket, peer) =
@@ -822,7 +802,7 @@ impl Host {
 
     pub(crate) fn poll(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         if self.closed {
-            return Err(Error::Service(bee_core::ServiceError::GuestHostClosed));
+            return Err(Error::Guest(bee_core::GuestError::HostClosed));
         }
         if let Err(error) = self.budget.ensure_healthy() {
             self.close(node, wall, now);
@@ -865,7 +845,7 @@ impl Host {
             return Self::poll_pull(client, node, wall, now);
         }
         if client.staged.is_some() && now.saturating_sub(client.accepted) >= DEADLINE {
-            return Err(Error::Service(bee_core::ServiceError::GuestInitialDeadline));
+            return Err(Error::Guest(bee_core::GuestError::InitialDeadline));
         }
         match self.activate(client, node, wall, now) {
             Ok(()) => {}
@@ -878,16 +858,14 @@ impl Host {
         if let Some(active) = &mut client.active {
             active.refresh(node, wall, now)?;
             if !active.ready && now.saturating_sub(active.started) >= DEADLINE {
-                return Err(Error::Service(
-                    bee_core::ServiceError::GuestHandshakeDeadline,
-                ));
+                return Err(Error::Guest(bee_core::GuestError::HandshakeDeadline));
             }
             if self.total_flows() + active.flows > FLOWS {
                 return Err(Error::Rpc(RpcFailure::GuestTotalFlowLimit));
             }
             active.drain(node, &mut client.io, wall, now)?;
         } else if now.saturating_sub(client.accepted) >= DEADLINE {
-            return Err(Error::Service(bee_core::ServiceError::GuestInitialDeadline));
+            return Err(Error::Guest(bee_core::GuestError::InitialDeadline));
         }
         if let Some(frame) = client.pending_initial.take() {
             self.initial(client, node, &frame, wall, now)?;
@@ -897,14 +875,10 @@ impl Host {
         }
         for frame in client.io.poll(now)? {
             if client.pull.is_some() {
-                return Err(Error::Service(
-                    bee_core::ServiceError::GuestCredentialPipelined,
-                ));
+                return Err(Error::Guest(bee_core::GuestError::CredentialPipelined));
             }
             if client.pending_initial.is_some() {
-                return Err(Error::Service(
-                    bee_core::ServiceError::GuestInitialPipelined,
-                ));
+                return Err(Error::Guest(bee_core::GuestError::InitialPipelined));
             }
             self.frame(client, node, &frame, wall, now)?;
         }
@@ -959,7 +933,7 @@ impl Host {
     ) -> Result<()> {
         if self.closed || self.budget.ensure_healthy().is_err() {
             self.close(node, wall, now);
-            return Err(Error::Service(bee_core::ServiceError::GuestHostUnavailable));
+            return Err(Error::Guest(bee_core::GuestError::HostUnavailable));
         }
         if let Err(error) = self.check(node) {
             self.close(node, wall, now);
@@ -1037,7 +1011,7 @@ impl Host {
         mut write: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         if self.closed {
-            return Err(Error::Service(bee_core::ServiceError::GuestHostClosed));
+            return Err(Error::Guest(bee_core::GuestError::HostClosed));
         }
         #[cfg(target_os = "linux")]
         if let Some(Listener::Native(listener)) = &mut self.listener {

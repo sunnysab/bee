@@ -29,15 +29,11 @@ impl IoStatus {
     }
     pub(crate) fn sample(&self) -> Result<u64> {
         if self.fatal() {
-            return Err(Error::Connectivity(
-                bee_core::ConnectivityError::DhtNativeIoFailed,
-            ));
+            return Err(Error::Dht(bee_core::DhtError::NativeIoFailed));
         }
         let epoch = self.failures.load(Ordering::Acquire);
         if epoch == u64::MAX {
-            return Err(Error::Connectivity(
-                bee_core::ConnectivityError::DhtNativeIoFailed,
-            ));
+            return Err(Error::Dht(bee_core::DhtError::NativeIoFailed));
         }
         Ok(epoch)
     }
@@ -48,9 +44,7 @@ impl IoStatus {
     pub(crate) fn finish(&self, start: u64) -> Result<()> {
         let end = self.sample()?;
         if start != end {
-            return Err(Error::Connectivity(
-                bee_core::ConnectivityError::DhtNativeIoRetry,
-            ));
+            return Err(Error::Dht(bee_core::DhtError::NativeIoRetry));
         }
         Ok(())
     }
@@ -300,9 +294,7 @@ mod tests {
         status.retry();
         assert!(matches!(
             status.finish(initial),
-            Err(Error::Connectivity(
-                bee_core::ConnectivityError::DhtNativeIoRetry
-            ))
+            Err(Error::Dht(bee_core::DhtError::NativeIoRetry))
         ));
         let recovered = status.sample().unwrap();
         assert!(status.finish(recovered).is_ok());
@@ -312,9 +304,7 @@ mod tests {
         assert!(status.fatal());
         assert!(matches!(
             status.sample(),
-            Err(Error::Connectivity(
-                bee_core::ConnectivityError::DhtNativeIoFailed
-            ))
+            Err(Error::Dht(bee_core::DhtError::NativeIoFailed))
         ));
         status.retry();
         assert!(status.fatal());
@@ -323,9 +313,7 @@ mod tests {
         status.fatal.store(true, Ordering::Release);
         assert!(matches!(
             status.finish(start),
-            Err(Error::Connectivity(
-                bee_core::ConnectivityError::DhtNativeIoFailed
-            ))
+            Err(Error::Dht(bee_core::DhtError::NativeIoFailed))
         ));
     }
 

@@ -32,7 +32,7 @@ impl Mapping {
             || cap.member != ctx.member_id()
             || !matches!((cap.resource_kind, cap.direction), (1, 2) | (2, 3))
         {
-            return Err(Error::Service(crate::ServiceError::GuestLeafCap));
+            return Err(Error::Guest(crate::GuestError::LeafCap));
         }
         let mut hash = blake3::Hasher::new();
         hash.update(b"mesh-guest-leaf-v1\0");
@@ -59,14 +59,12 @@ impl Mapping {
             // A managed Member must bind verified IPAM facts; legacy identity derivation stays
             // unmanaged-only and never becomes a fallback for a managed context.
             None if ctx.managed() => {
-                return Err(Error::Service(crate::ServiceError::GuestLeafAddressPending));
+                return Err(Error::Guest(crate::GuestError::LeafAddressPending));
             }
             None => (Ipv4Addr::from(0x0af0_0000 | low), alias6),
         };
         if guest4 == member4 || guest6 == member6 {
-            return Err(Error::Service(
-                crate::ServiceError::GuestLeafAddressCollision,
-            ));
+            return Err(Error::Guest(crate::GuestError::LeafAddressCollision));
         }
         Ok(Self {
             guest4,
@@ -200,7 +198,7 @@ impl Guard {
     ) -> Result<bool> {
         ctx.leaf_check(wall, now_ms)?;
         if self.binding != Binding::new(ctx) {
-            return Err(Error::Service(crate::ServiceError::GuestLeafBinding));
+            return Err(Error::Guest(crate::GuestError::LeafBinding));
         }
         if self.addresses != ctx.guest_addresses() {
             // A re-minted context carries new IPAM facts: retire every old tuple instead of
@@ -222,7 +220,7 @@ impl Guard {
         } = tcp(packet)?;
         let v6 = source.is_ipv6();
         if (source, destination) != self.mapping.pair(v6, sender) {
-            return Err(Error::Service(crate::ServiceError::GuestLeafAddress));
+            return Err(Error::Guest(crate::GuestError::LeafAddress));
         }
         let (guest_port, member_port) = match sender {
             Endpoint::Guest => (source_port, destination_port),
@@ -256,7 +254,7 @@ impl Guard {
                 .filter(|flow| flow.live(now_ms) && !flow.closed())
                 .count();
             if active >= limit {
-                return Err(Error::Service(crate::ServiceError::GuestLeafQuota));
+                return Err(Error::Guest(crate::GuestError::LeafQuota));
             }
         }
         let mut flow = existing
@@ -331,7 +329,7 @@ impl Guard {
 fn quota(ctx: &VerifiedGuestContext) -> Result<usize> {
     let quota = usize::from(ctx.connection_share());
     if !(1..=MAX_FLOWS).contains(&quota) {
-        return Err(Error::Service(crate::ServiceError::GuestLeafQuota));
+        return Err(Error::Guest(crate::GuestError::LeafQuota));
     }
     Ok(quota)
 }

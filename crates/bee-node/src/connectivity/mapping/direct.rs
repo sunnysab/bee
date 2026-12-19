@@ -49,7 +49,7 @@ pub(crate) struct DefaultRoute {
 /// host does not own.
 fn default_route() -> Result<DefaultRoute> {
     let text = std::fs::read_to_string(ROUTE_FILE)
-        .map_err(|_| Error::Connectivity(bee_core::ConnectivityError::PortMappingNoGateway))?;
+        .map_err(|_| Error::PortMapping(bee_core::PortMappingError::NoGateway))?;
     parse_default_route(&text)
 }
 
@@ -80,9 +80,7 @@ fn parse_default_route(text: &str) -> Result<DefaultRoute> {
             });
         }
     }
-    Err(Error::Connectivity(
-        bee_core::ConnectivityError::PortMappingNoGateway,
-    ))
+    Err(Error::PortMapping(bee_core::PortMappingError::NoGateway))
 }
 
 /// The one device this host owns `address` on, from the kernel's live address table.
@@ -153,7 +151,7 @@ mod tests {
             Some(error)
                 if matches!(
                     error,
-                    Error::Invalid(_) | Error::Connectivity(_) | Error::Rpc(_)
+                    Error::Invalid(_) | Error::PortMapping(_) | Error::Rpc(_)
                 ) =>
             {
                 error.code()

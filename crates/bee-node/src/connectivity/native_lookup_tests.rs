@@ -165,9 +165,7 @@ fn owned_native_dht_budget_recovers_after_refill() -> Result<()> {
     assert!(depleted_at.elapsed() < Duration::from_secs(1));
     assert!(matches!(
         status.finish(before),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DhtNativeIoRetry
-        ))
+        Err(Error::Dht(bee_core::DhtError::NativeIoRetry))
     ));
     assert!(!status.fatal());
     clone
