@@ -278,20 +278,25 @@ impl Bee for SocketBee<'_> {
 
 /// 连接 bee 的 socket；权限与路径错误保留可读原因。
 async fn connect(path: &Path) -> Result<UnixStream, Error> {
-    UnixStream::connect(path).await.map_err(|error| match error.kind() {
-        std::io::ErrorKind::PermissionDenied => Error::rejected(
-            ErrorCode::PermissionDenied,
-            format!("Cannot connect to bee socket {}: permission denied", path.display()),
-        ),
-        std::io::ErrorKind::NotFound => Error::rejected(
-            ErrorCode::ManagementUnavailable,
-            format!("Bee socket {} does not exist", path.display()),
-        ),
-        kind => Error::rejected(
-            ErrorCode::ManagementUnavailable,
-            format!("Cannot connect to bee socket {}: {kind:?}", path.display()),
-        ),
-    })
+    UnixStream::connect(path)
+        .await
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::PermissionDenied => Error::rejected(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "Cannot connect to bee socket {}: permission denied",
+                    path.display()
+                ),
+            ),
+            std::io::ErrorKind::NotFound => Error::rejected(
+                ErrorCode::ManagementUnavailable,
+                format!("Bee socket {} does not exist", path.display()),
+            ),
+            kind => Error::rejected(
+                ErrorCode::ManagementUnavailable,
+                format!("Cannot connect to bee socket {}: {kind:?}", path.display()),
+            ),
+        })
 }
 
 /// 写入请求原文与换行。

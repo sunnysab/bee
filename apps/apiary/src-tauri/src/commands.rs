@@ -235,7 +235,10 @@ pub async fn apiary_rpc(
                 .map_err(|error| ApiaryError::new(error.code(), error.message().to_owned()))
         })
         .transpose()?;
-    state.link().call(&method, params, key, upstream_id.as_deref()).await
+    state
+        .link()
+        .call(&method, params, key, upstream_id.as_deref())
+        .await
 }
 
 /// 读取本机 Apiary 探测结果；链路不可用时先尝试重连一次。

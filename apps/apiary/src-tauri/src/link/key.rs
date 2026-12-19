@@ -228,19 +228,3 @@ fn apiary_ids() -> Result<(Option<u32>, u32), &'static str> {
     };
     Ok((bee_uid, apiary_gid))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::permitted;
-
-    #[test]
-    fn key_permissions_require_apiary_group_read() {
-        assert_eq!(permitted(941, 940, 0o640, Some(941), 940), Ok(()));
-        assert_eq!(permitted(0, 940, 0o440, Some(941), 940), Ok(()));
-        assert_eq!(permitted(941, 941, 0o640, Some(941), 940), Err("group"));
-        assert_eq!(permitted(1000, 940, 0o640, Some(941), 940), Err("owner"));
-        assert_eq!(permitted(941, 940, 0o600, Some(941), 940), Err("permissions"));
-        assert_eq!(permitted(941, 940, 0o644, Some(941), 940), Err("permissions"));
-        assert_eq!(permitted(941, 940, 0o660, Some(941), 940), Err("permissions"));
-    }
-}

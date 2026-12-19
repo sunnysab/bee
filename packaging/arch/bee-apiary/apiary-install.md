@@ -38,9 +38,9 @@ Apiary 只读取密钥，不创建也不轮换。用 bee 自己的身份工具�
 ```bash
 sudo install -d -o bee -g apiary -m 0750 /var/lib/bee/apiary
 sudo -u bee bee identity create /var/lib/bee/apiary/admin.key
+sudo -u bee bee identity show /var/lib/bee/apiary/admin.key   # 取 public；须在放宽组权限前读取
 sudo chgrp apiary /var/lib/bee/apiary/admin.key
 sudo chmod 0640 /var/lib/bee/apiary/admin.key
-sudo -u bee bee identity show /var/lib/bee/apiary/admin.key   # 取 public
 ```
 
 文件是 `bee identity create` 的 132 字节私有身份格式（`KEYS` + Ed25519 种子 + Noise 密钥 + 摘要），Apiary 也接受 32 字节裸 Ed25519 种子文件；Apiary 只使用其中的 Ed25519 种子。把 `public` 写入成员配置的 `admin_public_key` 并保持注册项一致，然后重启对应成员实例。密钥缺失、未指定、属主/属组/权限不符或损坏时，读操作照常，写操作返回 `SIGNER_UNAVAILABLE`，`apiary.health` 给出 `signer_state`。

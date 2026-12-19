@@ -437,9 +437,7 @@ fn relay(
         Ok(Ok(reply)) => match Response::decode(&reply) {
             Ok(response) if response.id() == Some(&id) => response_value(response),
             // bee 认证失败时回 `id: null`；保留完整错误体并关联本次请求 id。
-            Ok(response) if response.error_body().is_some() => {
-                response_value(response.with_id(id))
-            }
+            Ok(response) if response.error_body().is_some() => response_value(response.with_id(id)),
             Ok(_) => Err(ApiaryError::new(
                 ErrorCode::Internal,
                 "bee replied with a different request id",
