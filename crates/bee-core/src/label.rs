@@ -204,7 +204,7 @@ impl Labels {
                 return Ok(label);
             }
         }
-        Err(Error::Invalid("NO_LABEL"))
+        Err(Error::Path(crate::PathError::NoLabel))
     }
     /// 从指定范围选择未占用的 Label，包含隔离期内的槽位。
     pub fn allocate_from(&mut self, start: u16, binding: Binding) -> Result<u16> {
@@ -214,7 +214,7 @@ impl Labels {
                 return Ok(label);
             }
         }
-        Err(Error::Invalid("NO_LABEL"))
+        Err(Error::Path(crate::PathError::NoLabel))
     }
 
     pub fn get(&self, label: u16) -> Result<&Binding> {
@@ -265,7 +265,7 @@ impl Labels {
             .map(|slot| &mut slot.binding)
             .ok_or(Error::Invalid("INVALID_LABEL"))?;
         if b.state != State::Active || b.lease_until_ms <= now || until <= now {
-            return Err(Error::Invalid("EXPIRED"));
+            return Err(Error::Path(crate::PathError::Expired));
         }
         b.set_lease_ms(until);
         Ok(())
@@ -552,7 +552,7 @@ impl Binding {
         }
         if let Action::Forward { next, .. } = self.action {
             if !policy.allow_relay {
-                return Err(Error::Invalid("NETWORK_DENIED"));
+                return Err(Error::Path(crate::PathError::NetworkDenied));
             }
             if !policy.live_neighbors.contains(&next) {
                 return Err(Error::Invalid("NEXT_HOP_DOWN"));

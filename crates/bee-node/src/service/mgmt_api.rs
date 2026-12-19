@@ -230,6 +230,10 @@ fn governance_code(reason: GovernanceError) -> RpcFailure {
 
 fn domain_category(failure: &Error) -> RpcFailure {
     match failure {
+        Error::Membership(reason) => match reason {
+            bee_core::MembershipError::Full => RpcFailure::ResourceExhausted,
+            bee_core::MembershipError::DuplicateFloor => RpcFailure::Conflict,
+        },
         Error::ManagementState(reason) => match reason {
             bee_core::ManagementStateError::AuthorSequenceExhausted => {
                 RpcFailure::ResourceExhausted
