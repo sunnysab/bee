@@ -1,5 +1,5 @@
 //! 默认关闭的后台发现：每个节点由一个工作线程持有 DHT 和发现密钥。
-//! 常规查询间隔为 60 秒，获批的外部地址变化时提前查询，每次最多返回 64 个地址。
+//! 常规查询间隔为 60 秒，外部地址变化或已连接邻居失联时提前查询，每次最多返回 64 个地址。
 //!
 //! The Node pairs each published address with an already trusted seed and hands the pair to the
 //! existing authenticated Neighbor entry (`begin_discovered_neighbor`). An address never becomes an
@@ -25,6 +25,7 @@ mod batch_tests;
 #[cfg(test)]
 #[path = "membership_tests.rs"]
 mod membership_tests;
+mod recovery;
 
 use super::{
     DiscoverySecret, DiscoverySeeds,
@@ -639,6 +640,7 @@ struct TestAnnounceResult {
 
 enum Command {
     Stop,
+    Wake,
     Rotate(u64),
     /// Mirror the Node's trusted seed selection on the worker control stream.
     ReplaceSeeds(Vec<NodeId>),
@@ -700,6 +702,7 @@ impl Prefix {
 
 /// Per-poll admission of published addresses; a Node-side table only, never a Peer or Path one.
 pub(super) struct Admission {
+    recovery: recovery::Recovery,
     pub(super) seen: u64,
     pub(super) received_at: u64,
     pub(super) attempts: BTreeMap<(NodeId, SocketAddrV4), Attempt>,
@@ -714,6 +717,7 @@ pub(super) struct Admission {
 impl Admission {
     pub(super) fn new() -> Self {
         Self {
+            recovery: recovery::Recovery::default(),
             seen: 0,
             received_at: 0,
             attempts: BTreeMap::new(),
@@ -816,6 +820,9 @@ impl Admission {
         entry.inflight = None;
         entry.inflight_socket = None;
         entry.failure = timed_out.then_some((generation, now.saturating_add(FAILURE_BACKOFF_MS)));
+        if timed_out {
+            self.recovery.log_dial(peer, address, now, "timeout");
+        }
         entry.touch(now);
     }
 
@@ -834,7 +841,7 @@ impl Admission {
                         return false;
                     }
                     let known = entry.map_or(0, |entry| entry.count);
-                    known >= HINT_ATTEMPTS
+                    known >= self.recovery.limit(seed, *address, self.clock)
                         || (known == 0 && self.attempts.len() >= MAX_CONTAINER)
                         || (!self.prefixes.contains_key(&prefix_of(*address))
                             && self.prefixes.len() >= MAX_PREFIXES)
@@ -902,7 +909,7 @@ impl Admission {
                 } else {
                     0
                 };
-                if known >= HINT_ATTEMPTS {
+                if known >= self.recovery.limit(seed, address, now) {
                     continue;
                 }
                 if known == 0 && self.attempts.len() >= MAX_CONTAINER {
@@ -1287,7 +1294,9 @@ impl Discovery {
         #[cfg(all(test, feature = "connectivity-mapping"))]
         let test_announce = Arc::new(Mutex::new(None));
         let local = Arc::new(AtomicU32::new(local.to_bits()));
+        let admission = Admission::new();
         let worker = Worker {
+            recovery_requested: Arc::clone(&admission.recovery.requested),
             secret: config.secret,
             network,
             local: Arc::clone(&local),
@@ -1344,7 +1353,7 @@ impl Discovery {
             source_socket: config.source_socket,
             dynamic_seeds: config.options.dynamic_seeds,
             seeds: config.seeds,
-            admission: Admission::new(),
+            admission,
             #[cfg(feature = "connectivity-mapping")]
             announce: config.announce,
             approved: None,
@@ -1448,6 +1457,7 @@ impl Discovery {
     /// Policy withdrew: hints of this generation are void and the running lookup is interrupted.
     #[cfg_attr(all(test, feature = "connectivity-mapping"), track_caller)]
     fn withdraw(&mut self) {
+        self.admission.recovery.clear();
         self.allowed.store(false, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
         for attempt in self.admission.attempts.values_mut() {
@@ -2023,6 +2033,7 @@ struct Worker {
     /// Cycles this worker ran; the parity of this counter, never of `sequence`, picks the key.
     cycles: u64,
     rotation_deadline: Option<u64>,
+    recovery_requested: Arc<AtomicBool>,
     /// Key retained until a live approval succeeds, is refused, or expires.
     pending_announce: Option<(u64, CycleKey)>,
     /// The latest host decision; `None` means this cycle announces nothing at all.
@@ -2320,6 +2331,10 @@ impl Worker {
                 && now < approval.expires
             {
                 due = due.min(retry_at);
+            }
+            // 与常规查询合并；不覆盖仍在等待发布的有效公告。
+            if self.recovery_requested.swap(false, Ordering::AcqRel) {
+                due = now;
             }
             if now >= due
                 && self.pending_announce.is_some()
@@ -2779,6 +2794,7 @@ impl Worker {
     fn command(&mut self, command: Command) -> Woke {
         match command {
             Command::Stop => Woke::Stop,
+            Command::Wake => Woke::Timeout,
             Command::Rotate(overlap) => Woke::Rotate(overlap),
             Command::ReplaceSeeds(seeds) => {
                 if self.seeds != seeds {
@@ -3307,6 +3323,10 @@ impl Node {
             // Nothing is announced without a decision of this very tick.
             discovery.approve(now, candidate, &mut self.discovery_announcement_window);
             let generation = discovery.generation.load(Ordering::Acquire);
+            discovery
+                .admission
+                .recovery
+                .observe(self, &discovery.seeds, &discovery.control, now);
             // Cancellation and collision resolution remove the half-open without remote failure.
             for ((peer, address), attempt) in &mut discovery.admission.attempts {
                 if let Some((id, started_generation)) = attempt.inflight {
@@ -3409,6 +3429,10 @@ impl Node {
                                             discovery
                                                 .admission
                                                 .started(seed, address, id, generation);
+                                            discovery
+                                                .admission
+                                                .recovery
+                                                .log_dial(seed, address, now, "started");
                                             if let Some(attempt) = discovery
                                                 .admission
                                                 .attempts
