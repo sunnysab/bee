@@ -4,9 +4,13 @@
 mod budget;
 mod forward;
 pub mod plan;
+mod reservations;
+mod scheduler;
 
 pub use forward::{ForwardAction, ForwardChild, Ingress};
 pub use plan::BranchKey;
+pub use reservations::{ReservationError, Reservations};
+pub use scheduler::{Scheduler, SchedulerError};
 
 use crate::multicast::{
     AdjacencyKey, MulticastFlow, MulticastInput, MulticastPlan, PlanViolation,
@@ -583,6 +587,15 @@ impl MulticastRuntime {
                 s.pending = None;
             }
         }
+    }
+
+    /// Discard all state for an authenticated retired publisher instance.
+    /// The caller must first permanently reject further messages from that instance;
+    /// otherwise discarding its version and authorization high-water marks is unsafe.
+    pub fn retire_instance(&mut self, network: NetworkId, publisher: NodeId, instance: [u8; 16]) {
+        self.sessions.retain(|key, _| {
+            key.network != network || key.publisher != publisher || key.instance != instance
+        });
     }
 
     pub fn tick(&mut self, now_ms: u64) {

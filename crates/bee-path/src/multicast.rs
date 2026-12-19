@@ -764,7 +764,10 @@ fn node_service_ns(node: &MulticastNode, traffic: &MulticastTraffic) -> Option<u
     u64::try_from(service).ok()
 }
 
-fn prepare_input(input: &MulticastInput) -> Result<PreparedInput<'_>, PlanError> {
+fn prepare_input(
+    input: &MulticastInput,
+    udp_overlay: bool,
+) -> Result<PreparedInput<'_>, PlanError> {
     let family = validate_shape(input).map_err(PlanError::InvalidInput)?;
     if input.now_ms >= input.authorization.expires_at_ms {
         return Err(PlanError::AuthorizationExpired);
@@ -843,7 +846,12 @@ fn prepare_input(input: &MulticastInput) -> Result<PreparedInput<'_>, PlanError>
         let a = node_index[&edge.a];
         let b = node_index[&edge.b];
         let key = AdjacencyKey::new(edge.a, edge.b, edge.transport);
-        let family_ok = transport_family(edge.transport) == family;
+        // 隧道内层 IP 族与外层 UDP 族独立；节点已按实际邻接核对承载策略。
+        let family_ok = if udp_overlay {
+            matches!(edge.transport, TransportKind::Udp4 | TransportKind::Udp6)
+        } else {
+            transport_family(edge.transport) == family
+        };
         let endpoints_live = nodes[a].live && nodes[b].live;
         let base_usable = family_ok
             && endpoints_live
@@ -1900,7 +1908,16 @@ fn build_candidate_plan(
 
 /// 对一次只读快照生成有界、确定性的多树计划。
 pub fn plan_multicast(input: &MulticastInput) -> Result<MulticastPlan, PlanError> {
-    let prepared = prepare_input(input)?;
+    search(input, prepare_input(input, false)?)
+}
+
+/// 仅用于已按端点策略筛选的 UDP 隧道邻接。允许 IPv6 内层经 IPv4 传输，反之亦然。
+/// 所有候选仍由同一独立校验器复核，流的源和组必须同族。
+pub fn plan_udp_multicast(input: &MulticastInput) -> Result<MulticastPlan, PlanError> {
+    search(input, prepare_input(input, true)?)
+}
+
+fn search(input: &MulticastInput, prepared: PreparedInput<'_>) -> Result<MulticastPlan, PlanError> {
     check_reachability(&prepared)?;
     check_capacity_prerequisites(input, &prepared)?;
     let mut best: Option<(SelectionKey, MulticastPlan)> = None;
@@ -1996,7 +2013,7 @@ pub fn validate_multicast_plan(
     input: &MulticastInput,
     plan: &MulticastPlan,
 ) -> Result<PlanMetrics, PlanViolation> {
-    let prepared = match prepare_input(input) {
+    let prepared = match prepare_input(input, false) {
         Ok(prepared) => prepared,
         Err(PlanError::InvalidInput(violation)) => {
             return Err(PlanViolation::InvalidInput(violation));
