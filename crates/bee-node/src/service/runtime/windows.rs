@@ -2,7 +2,7 @@
 use super::host::{self, Host};
 use crate::{Limits, Node, enrollment, local_control as control};
 use bee_core::{
-    Error, Result, RpcFailure,
+    DecodeError, Error, Result, RpcFailure,
     membership::{TICKET_LEN, Ticket},
     policy::DirectPolicy,
 };
@@ -20,7 +20,10 @@ use std::{
 
 use crate::management_rpc::{Hex, Identifier, decode, hex};
 
-const BAD_CONFIG: Error = Error::Invalid("BAD_MEMBER_CONFIG");
+const BAD_CONFIG: Error = Error::Decode(DecodeError::InvalidValue {
+    field: "member configuration",
+    reason: "invalid or unsupported configuration",
+});
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -363,7 +366,11 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
                     || !bootstrap_endpoints.insert(*address)
             })
         {
-            return Err(Error::Invalid("BAD_BOOTSTRAP"));
+            return Err(DecodeError::InvalidValue {
+                field: "bootstrap",
+                reason: "invalid, duplicate, revoked, or local bootstrap",
+            }
+            .into());
         }
         bootstraps.push((ticket, bootstrap.endpoints));
     }
@@ -410,13 +417,20 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
             || bootstrap_endpoints.contains(&server)
             || stun.contains(&(socket, server))
         {
-            return Err(Error::Invalid("BAD_STUN_SERVER"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "STUN server",
+                reason: "invalid, duplicate, or incompatible endpoint",
+            }));
         }
-        let declared = config
-            .bind
-            .get(socket)
-            .copied()
-            .ok_or(Error::Invalid("BAD_STUN_SERVER"))?;
+        let declared =
+            config
+                .bind
+                .get(socket)
+                .copied()
+                .ok_or(Error::Decode(DecodeError::InvalidValue {
+                    field: "STUN server",
+                    reason: "invalid, duplicate, or incompatible endpoint",
+                }))?;
         if server.port() == 0
             || server.ip().is_unspecified()
             || server.ip().is_multicast()
@@ -426,7 +440,10 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
                 .check_endpoint(bee_core::native::Protocol::Udp, server)
                 .is_err()
         {
-            return Err(Error::Invalid("BAD_STUN_SERVER"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "STUN server",
+                reason: "invalid, duplicate, or incompatible endpoint",
+            }));
         }
         stun.push((socket, server));
     }

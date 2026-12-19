@@ -1,5 +1,5 @@
 //! Windows UDP 数据报接收及实际入接口校验。
-use bee_core::{Error, Result, RpcFailure};
+use bee_core::{DecodeError, Error, Result, RpcFailure};
 use std::{
     io,
     mem::{size_of, size_of_val},
@@ -73,19 +73,28 @@ fn packet_interface(control: &[u8], ipv4: bool) -> Result<u32> {
     let mut offset = 0usize;
     let mut index = None;
     let header_size =
-        align(size_of::<CMSGHDR>()).ok_or(Error::Invalid("WINDOWS_PKTINFO_INVALID"))?;
+        align(size_of::<CMSGHDR>()).ok_or(Error::Decode(DecodeError::InvalidValue {
+            field: "Windows packet information",
+            reason: "malformed, truncated, or duplicate control data",
+        }))?;
     while control.len().saturating_sub(offset) >= size_of::<CMSGHDR>() {
         // SAFETY: 长度已检查；read_unaligned 不依赖输入缓冲区的对齐。
         let header =
             unsafe { std::ptr::read_unaligned(control.as_ptr().add(offset).cast::<CMSGHDR>()) };
         if header.cmsg_len < header_size || header.cmsg_len > control.len() - offset {
-            return Err(Error::Invalid("WINDOWS_PKTINFO_INVALID"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "Windows packet information",
+                reason: "malformed, truncated, or duplicate control data",
+            }));
         }
         let payload = &control[offset + header_size..offset + header.cmsg_len];
         let current = if ipv4 && header.cmsg_level == IPPROTO_IP.0 && header.cmsg_type == IP_PKTINFO
         {
             if payload.len() < size_of::<IN_PKTINFO>() {
-                return Err(Error::Invalid("WINDOWS_PKTINFO_INVALID"));
+                return Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "Windows packet information",
+                    reason: "malformed, truncated, or duplicate control data",
+                }));
             }
             // SAFETY: payload 长度已检查，使用非对齐读取。
             Some(
@@ -94,7 +103,10 @@ fn packet_interface(control: &[u8], ipv4: bool) -> Result<u32> {
             )
         } else if !ipv4 && header.cmsg_level == IPPROTO_IPV6.0 && header.cmsg_type == IPV6_PKTINFO {
             if payload.len() < size_of::<IN6_PKTINFO>() {
-                return Err(Error::Invalid("WINDOWS_PKTINFO_INVALID"));
+                return Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "Windows packet information",
+                    reason: "malformed, truncated, or duplicate control data",
+                }));
             }
             // SAFETY: payload 长度已检查，使用非对齐读取。
             Some(
@@ -107,21 +119,38 @@ fn packet_interface(control: &[u8], ipv4: bool) -> Result<u32> {
         if let Some(current) = current
             && (current == 0 || index.replace(current).is_some())
         {
-            return Err(Error::Invalid("WINDOWS_PKTINFO_INVALID"));
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "Windows packet information",
+                reason: "malformed, truncated, or duplicate control data",
+            }));
         }
-        let step = align(header.cmsg_len).ok_or(Error::Invalid("WINDOWS_PKTINFO_INVALID"))?;
+        let step = align(header.cmsg_len).ok_or(Error::Decode(DecodeError::InvalidValue {
+            field: "Windows packet information",
+            reason: "malformed, truncated, or duplicate control data",
+        }))?;
         offset = offset
             .checked_add(step)
-            .ok_or(Error::Invalid("WINDOWS_PKTINFO_INVALID"))?;
+            .ok_or(Error::Decode(DecodeError::InvalidValue {
+                field: "Windows packet information",
+                reason: "malformed, truncated, or duplicate control data",
+            }))?;
         if offset > control.len() {
             break;
         }
     }
-    index.ok_or(Error::Invalid("WINDOWS_PKTINFO_MISSING"))
+    index.ok_or(Error::Decode(DecodeError::InvalidValue {
+        field: "Windows packet information",
+        reason: "interface index is missing",
+    }))
 }
 
 fn sender(storage: &SOCKADDR_STORAGE, len: i32) -> Result<SocketAddr> {
-    let len = usize::try_from(len).map_err(|_| Error::Invalid("WINDOWS_RECV_ADDRESS"))?;
+    let len = usize::try_from(len).map_err(|_| {
+        Error::Decode(DecodeError::InvalidValue {
+            field: "Windows receive address",
+            reason: "invalid length or address family",
+        })
+    })?;
     match storage.ss_family {
         AF_INET if len >= size_of::<SOCKADDR_IN>() => {
             // SAFETY: storage 包含完整且对齐的 SOCKADDR_IN。
@@ -144,7 +173,10 @@ fn sender(storage: &SOCKADDR_STORAGE, len: i32) -> Result<SocketAddr> {
                 scope,
             )))
         }
-        _ => Err(Error::Invalid("WINDOWS_RECV_ADDRESS")),
+        _ => Err(Error::Decode(DecodeError::InvalidValue {
+            field: "Windows receive address",
+            reason: "invalid length or address family",
+        })),
     }
 }
 
@@ -158,7 +190,12 @@ pub fn recv(
     let receive = receive_fn(raw)?.ok_or(Error::Rpc(RpcFailure::WindowsRecvmsgUnavailable))?;
     let mut peer = SOCKADDR_STORAGE::default();
     let mut data = WSABUF {
-        len: u32::try_from(buffer.len()).map_err(|_| Error::Invalid("WINDOWS_RECV_SIZE"))?,
+        len: u32::try_from(buffer.len()).map_err(|_| {
+            Error::Decode(DecodeError::InvalidValue {
+                field: "Windows receive buffer",
+                reason: "length exceeds Winsock limit",
+            })
+        })?,
         buf: PSTR(buffer.as_mut_ptr()),
     };
     let mut control = [0usize; 16];
@@ -184,18 +221,26 @@ pub fn recv(
         || message.Control.len as usize > size_of_val(&control)
         || received as usize > buffer.len()
     {
-        return Err(Error::Invalid("WINDOWS_PKTINFO_INVALID"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "Windows packet information",
+            reason: "malformed, truncated, or duplicate control data",
+        }));
     }
     // SAFETY: message.Control.len 已限制在控制缓冲区实际长度内。
     let bytes = unsafe {
         std::slice::from_raw_parts(control.as_ptr().cast::<u8>(), message.Control.len as usize)
     };
     if packet_interface(bytes, local.is_ipv4())? != expected_index {
-        return Err(Error::Invalid("NATIVE_ACCEPT_DENIED"));
+        return Err(Error::Transport(
+            bee_core::TransportError::PolicyDatagramDenied,
+        ));
     }
     let remote = sender(&peer, message.namelen)?;
     if remote.is_ipv4() != local.is_ipv4() {
-        return Err(Error::Invalid("WINDOWS_RECV_ADDRESS"));
+        return Err(Error::Decode(DecodeError::InvalidValue {
+            field: "Windows receive address",
+            reason: "invalid length or address family",
+        }));
     }
     Ok((received as usize, remote))
 }

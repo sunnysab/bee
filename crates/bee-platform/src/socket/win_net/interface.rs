@@ -873,7 +873,13 @@ mod tests {
         super::super::receive::enable(&receiver, true).unwrap();
         let old = super::super::receive::recv(&receiver, &mut bytes, local, interface.index());
         assert!(
-            matches!(old, Err(Error::Invalid("WINDOWS_PKTINFO_MISSING"))),
+            matches!(
+                old,
+                Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                    field: "Windows packet information",
+                    ..
+                }))
+            ),
             "before-enable result: {old:?}"
         );
         sender.send_to(b"after", local).unwrap();
@@ -908,7 +914,9 @@ mod tests {
                 interface.local(),
                 interface.index().wrapping_add(1)
             ),
-            Err(Error::Invalid("NATIVE_ACCEPT_DENIED"))
+            Err(Error::Transport(
+                bee_core::TransportError::PolicyDatagramDenied
+            ))
         ));
     }
 

@@ -146,7 +146,7 @@ impl Host {
                 .plan
                 .version
                 .checked_add(1)
-                .ok_or(Error::Invalid("WINDOWS_HOST_ROUTE_VERSION"))?;
+                .ok_or(Error::Host(bee_core::HostError::HostRoutesVersionExhausted))?;
             node.withdraw_address_forwarding();
             self.applied = None;
             self.device.apply(&plan)?;
@@ -161,7 +161,11 @@ impl Host {
                 .inspect_err(|_| node.withdraw_address_forwarding())?;
             self.next_check = now.saturating_add(if self.applied.is_some() { 1_000 } else { 50 });
             if self.applied.is_none() && now >= self.dad_deadline {
-                return Err(Error::Invalid("WINDOWS_HOST_DAD_TIMEOUT"));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Windows address duplicate detection timed out",
+                )
+                .into());
             }
         }
         let applied = self
@@ -189,7 +193,7 @@ impl Host {
                     .plan
                     .version
                     .checked_add(1)
-                    .ok_or(Error::Invalid("WINDOWS_HOST_ROUTE_VERSION"))?;
+                    .ok_or(Error::Host(bee_core::HostError::HostRoutesVersionExhausted))?;
                 self.plan.addresses.clear();
                 self.plan.routes.clear();
                 self.next_check = 0;
@@ -209,7 +213,11 @@ impl Host {
             IpAddr::V6(ip) => !ip.is_unique_local(),
         }) {
             node.withdraw_address_forwarding();
-            return Err(Error::Invalid("WINDOWS_HOST_NON_PRIVATE_ADDRESS"));
+            return Err(bee_core::DecodeError::InvalidValue {
+                field: "host address",
+                reason: "address is not private",
+            }
+            .into());
         }
         let mut plan = AddressPlan::new(
             self.plan.version,

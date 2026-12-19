@@ -63,8 +63,7 @@ pub(crate) fn start(config_path: &Path, protect: impl FnMut(i32) -> bool) -> Res
         let tun = Arc::clone(&tun);
         std::thread::Builder::new()
             .name("bee-android".into())
-            .spawn(move || run((node, peers, journal), stop, tun, last_error))
-            .map_err(|_| Error::Invalid("RUNTIME_THREAD_SPAWN_FAILED"))?
+            .spawn(move || run((node, peers, journal), stop, tun, last_error))?
     };
     *slot = Some(Running {
         stop,
@@ -106,9 +105,16 @@ pub(crate) fn last_error() -> Option<String> {
 
 /// Validate the JNI integer before constructing an owned descriptor.
 pub(crate) fn validate_tun_fd(fd: i32) -> Result<()> {
+    if fd < 0 {
+        return Err(bee_core::DecodeError::InvalidValue {
+            field: "TUN descriptor",
+            reason: "descriptor is negative",
+        }
+        .into());
+    }
     // SAFETY: F_GETFD only inspects the descriptor and takes no pointer.
-    if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-        return Err(Error::Invalid("TUN_FD_INVALID"));
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
 }
@@ -134,7 +140,11 @@ pub(crate) fn set_tun(fd: OwnedFd) -> Result<()> {
     // SAFETY: successful fstat initialized the entire structure.
     let kind = unsafe { stat.assume_init() }.st_mode & libc::S_IFMT;
     if kind != libc::S_IFCHR && kind != libc::S_IFSOCK {
-        return Err(Error::Invalid("PLATFORM_DEVICE_TYPE"));
+        return Err(bee_core::DecodeError::InvalidValue {
+            field: "device descriptor",
+            reason: "not a character device or socket",
+        }
+        .into());
     }
     let device = platform::Attached::adopt(platform::DeviceSpec {
         fd,
@@ -170,7 +180,7 @@ pub(super) fn build_node(
     // 本机票据必须先于任何 peer 进入信任表：`Node::bind_policy` 要求本机是被信任的成员。
     members.apply(own.clone(), wall, 0)?;
     if config.bootstraps.len() > config::MAX_NEIGHBORS {
-        return Err(Error::Invalid("TOO_MANY_NEIGHBORS"));
+        return Err(Error::Transport(bee_core::TransportError::NeighborLimited));
     }
     for bootstrap in &config.bootstraps {
         members.apply(config::read_ticket(&bootstrap.ticket_file)?, wall, 0)?;
@@ -243,7 +253,7 @@ fn protect_sockets(node: &Node, mut protect: impl FnMut(i32) -> bool) -> Result<
 fn unix_wall() -> Result<u64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| Error::Invalid("CLOCK_BEFORE_EPOCH"))?
+        .map_err(std::io::Error::other)?
         .as_secs())
 }
 
@@ -982,16 +992,25 @@ mod tests {
         let (blocking, _) = UnixDatagram::pair().unwrap();
         assert!(matches!(
             set_tun(blocking.into()),
-            Err(Error::Invalid("PLATFORM_DEVICE_BLOCKING"))
+            Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "device descriptor",
+                ..
+            }))
         ));
         let regular_file = File::open(std::env::current_exe().unwrap()).unwrap();
         assert!(matches!(
             set_tun(regular_file.into()),
-            Err(Error::Invalid("PLATFORM_DEVICE_TYPE"))
+            Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "device descriptor",
+                ..
+            }))
         ));
         assert!(matches!(
             validate_tun_fd(-1),
-            Err(Error::Invalid("TUN_FD_INVALID"))
+            Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "TUN descriptor",
+                ..
+            }))
         ));
 
         stop().unwrap();

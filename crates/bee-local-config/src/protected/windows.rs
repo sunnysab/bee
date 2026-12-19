@@ -305,15 +305,15 @@ pub struct ProtectedDir {
 pub fn open_readonly(path: &Path) -> Result<(File, u64), ConfigError> {
     let parent = path
         .parent()
-        .ok_or(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))?;
+        .ok_or_else(|| ConfigError::invalid(path, "path must name a file in a directory"))?;
     let name = path
         .file_name()
-        .ok_or(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))?;
+        .ok_or_else(|| ConfigError::invalid(path, "path must name a file in a directory"))?;
     let directory = ProtectedDir::open(parent)?;
     let file = directory.open_file(name, false)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"));
+        return Err(ConfigError::invalid(path, "not a regular file"));
     }
     Ok((file, 0))
 }
@@ -613,21 +613,24 @@ fn check_object(file: &File, user: &User, directory: bool, scope: Scope) -> io::
 pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>, ConfigError> {
     let parent = path
         .parent()
-        .ok_or(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))?;
+        .ok_or_else(|| ConfigError::invalid(path, "path must name a file in a directory"))?;
     let name = path
         .file_name()
-        .ok_or(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))?;
+        .ok_or_else(|| ConfigError::invalid(path, "path must name a file in a directory"))?;
     let directory = ProtectedDir::open(parent)?;
     let mut file = directory.open_file(name, false)?;
     if !file.metadata()?.is_file() || file.metadata()?.len() > max as u64 {
-        return Err(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"));
+        return Err(ConfigError::invalid(
+            path,
+            "not a regular file or exceeds the size limit",
+        ));
     }
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
         .take((max as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() > max {
-        return Err(ConfigError::Invalid("BAD_SERVICE_CONFIG_OR_COMMAND"));
+        return Err(ConfigError::invalid(path, "file exceeds the size limit"));
     }
     Ok(bytes)
 }

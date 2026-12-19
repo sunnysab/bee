@@ -38,7 +38,7 @@ pub(super) fn open(
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.permissions().mode() & 0o077 != 0
     {
-        return Err(Error::Invalid("UNSAFE_ANDROID_INITIALIZATION_MARKER"));
+        return Err(Error::Store(bee_core::StoreError::UnsafeSequenceJournal));
     }
     if created {
         // Publish the fence before creating or reserving any journal sequence. A crash

@@ -44,7 +44,12 @@ impl Grant {
 
 fn is_local_install_error(error: &Error) -> bool {
     match error {
-        Error::Rpc(RpcFailure::NotAuthorized | RpcFailure::DataDenied) => true,
+        Error::Rpc(
+            RpcFailure::NotAuthorized | RpcFailure::DataDenied | RpcFailure::DcoIncompatibleConfig,
+        )
+        | Error::Label(bee_core::LabelError::HopAuthNotInstalled)
+        | Error::Access(bee_core::AccessError::DcoRelayDenied)
+        | Error::Path(bee_core::PathError::NoSession) => true,
         Error::Invalid(
             "NO_SESSION"
             | "HOP_KEY_NOT_FOUND"
@@ -93,7 +98,7 @@ impl Node {
         let enrollment = self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("DCO_BAD_ENDPOINT"))?;
+            .ok_or(Error::Rpc(RpcFailure::DcoIncompatibleConfig))?;
         // 运行中可能发现了更多邻居，只有明确配置的引导对端可以接管内核槽位。
         let peers: Vec<_> = enrollment
             .autonomy
@@ -109,7 +114,7 @@ impl Node {
             || !self.transports.require_hop_auth
             || !self.access_gate.local_packet_acl.is_empty()
         {
-            return Err(Error::Invalid("DCO_BAD_ENDPOINT"));
+            return Err(Error::Rpc(RpcFailure::DcoIncompatibleConfig));
         }
         let switching = self.endpoint_configured();
         if switching {
@@ -118,7 +123,7 @@ impl Node {
         } else if !self.session_engine.sessions.is_empty()
             || !self.session_engine.handshakes.is_empty()
         {
-            return Err(Error::Invalid("DCO_BAD_ENDPOINT"));
+            return Err(Error::Rpc(RpcFailure::DcoIncompatibleConfig));
         }
         for entry in &peers {
             self.connect_mesh(entry.peer)?;
@@ -244,7 +249,11 @@ impl Node {
             }
             let grant = match self.endpoint_grant(entry.peer, now) {
                 Ok(grant) => grant,
-                Err(Error::Invalid(_) | Error::Rpc(_)) => None,
+                Err(
+                    Error::Invalid(_)
+                    | Error::Rpc(_)
+                    | Error::Access(bee_core::AccessError::DcoRelayDenied),
+                ) => None,
                 Err(error) => {
                     self.revoke_kernel_endpoint();
                     self.record_drop(error);
@@ -391,7 +400,11 @@ impl Node {
                 match self.authorize_pair(out, &route, label, input, now) {
                     Ok(Some((grant, seconds))) => candidates.push((rank, grant, seconds)),
                     Ok(None) => {}
-                    Err(error @ (Error::Invalid(_) | Error::Rpc(_))) => rejected = Some(error),
+                    Err(
+                        error @ (Error::Invalid(_)
+                        | Error::Rpc(_)
+                        | Error::Access(bee_core::AccessError::DcoRelayDenied)),
+                    ) => rejected = Some(error),
                     Err(error) => return Err(error),
                 }
             }
@@ -424,7 +437,7 @@ impl Node {
                     .session_engine
                     .hop_keys
                     .get(&(grant.next, grant.hop))
-                    .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                    .ok_or(Error::Label(bee_core::LabelError::HopAuthNotInstalled))?;
                 Ok((&grant.endpoint, grant.next, neighbor))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -495,7 +508,7 @@ impl Node {
         for (index, member) in hops.iter().enumerate() {
             let ticket = enrollment.members.remaining(member, wall, now)?;
             if index > 0 && index + 1 < hops.len() && !self.trust.member(member)?.relay {
-                return Err(Error::Invalid("DCO_RELAY_DENIED"));
+                return Err(Error::Access(bee_core::AccessError::DcoRelayDenied));
             }
             remaining = remaining.min(ticket.saturating_sub(1000));
         }
@@ -597,7 +610,11 @@ impl Node {
         let (grants, seconds) = match self.endpoint_grant(peer, now) {
             Ok(Some(grant)) => grant,
             Ok(None) => return self.stop_endpoint(index, wall, now),
-            Err(error @ (Error::Invalid(_) | Error::Rpc(_))) => {
+            Err(
+                error @ (Error::Invalid(_)
+                | Error::Rpc(_)
+                | Error::Access(bee_core::AccessError::DcoRelayDenied)),
+            ) => {
                 if self.kernel_endpoints[index].active.is_some() {
                     self.record_drop(error);
                 }
@@ -703,12 +720,12 @@ impl Node {
             .session_engine
             .hop_keys
             .get(&(grant.next, grant.hop))
-            .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+            .ok_or(Error::Label(bee_core::LabelError::HopAuthNotInstalled))?;
         let session = self
             .session_engine
             .sessions
             .remove(&(grant.endpoint.peer, grant.epoch))
-            .ok_or(Error::Invalid("NO_SESSION"))?;
+            .ok_or(Error::Path(bee_core::PathError::NoSession))?;
         let key = grant.endpoint.authorize_session(
             &self.trust,
             session,

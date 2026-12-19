@@ -274,7 +274,9 @@ impl HostPermit {
         let (length, remote) = socket.try_core(tokio::io::Interest::READABLE, |socket| {
             let received = receive::recv(socket, buffer, interface.local(), interface.index())?;
             if lease.ensure_fresh().is_err() {
-                return Err(Error::Invalid("NATIVE_ACCEPT_DENIED"));
+                return Err(Error::Transport(
+                    bee_core::TransportError::PolicyDatagramDenied,
+                ));
             }
             Ok(received)
         })?;
@@ -317,7 +319,9 @@ impl HostPermit {
             remote,
         )?;
         if index != 0 && index != interface.index() {
-            return Err(Error::Invalid("NATIVE_ACCEPT_DENIED"));
+            return Err(Error::Transport(
+                bee_core::TransportError::PolicyDatagramDenied,
+            ));
         }
         self.policy
             .check_endpoint(bee_core::native::Protocol::Udp, remote)
