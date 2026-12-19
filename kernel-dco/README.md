@@ -1,12 +1,14 @@
 # Bee DCO 内核模块
 
-`bee_dco.ko` 是 Linux 树外实验模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 或 IPv6 UDP socket 上中继 Bee DATA，或作为 IPv4 或 IPv6 业务的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
+`bee_dco.ko` 是 Linux 可选内核数据面模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 或 IPv6 UDP socket 上中继 Bee DATA，或作为 IPv4 或 IPv6 业务的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
 
-Linux 上的 `Node::bind_relay` 支持专用中继，`bee_platform::dco::Binding` 提供显式控制接口。常规 `Node::bind` 和成员守护进程默认使用用户态后端。纯中继成员可通过 [`kernel_relay`](../docs/member-daemon.md#内核中继) 启用自动授权。模块限在自有隔离 QEMU 客体中使用。模块仅处理已授权的 Bee DATA，其他 UDP 负载交给用户态。
+Linux 上的 `Node::bind_relay` 支持专用中继，`bee_platform::dco::Binding` 提供显式控制接口。常规 `Node::bind` 和成员守护进程默认使用用户态后端。纯中继成员可通过 [`kernel_relay`](../docs/member-daemon.md#内核中继) 启用自动授权，端点成员可通过 [`kernel_endpoint`](../docs/member-daemon.md#内核端点) 启用内核数据面。模块仅处理已授权的 Bee DATA，其他 UDP 负载交给用户态。
+
+模块向 Generic Netlink 注册 family `bee_dco`，并声明模块别名 `net-pf-16-proto-16-family-bee_dco`。安装到 `/lib/modules/<kernel.release>/` 并执行 `depmod` 后，成员在 `--mode userspace` 下选择 `kernel_endpoint` 或 `kernel_relay` 时，查询 `bee_dco` family 会触发内核请求 `modprobe` 加载当前内核对应的 `bee_dco`；成员进程不需要 `CAP_SYS_MODULE`，也不需要单独的 systemd 加载服务。模块缺失、签名被拒绝或加载失败时，`"auto"` 按能力检查失败回退用户态，显式 `true` 报错。也可以显式执行 `modprobe bee_dco` 预加载。验证和回归使用隔离 QEMU 客体，避免不匹配模块影响宿主内核。
 
 ## 编译
 
-从完整仓库构建，需要 GNU Make、kmod、目标内核构建目录和与该内核 Rust 元数据匹配的编译器。内核需启用 `CONFIG_RUST`、`CONFIG_KEYS`、`CONFIG_NET_UDP_TUNNEL`、`CONFIG_CRYPTO_LIB_SHA256`、模块和模块卸载，并提供 `hmac_sha256_preparekey`、`chacha20poly1305_encrypt_sg_inplace` 和 `chacha20poly1305_decrypt_sg_inplace`。不同发行版构建的同版本 `rustc` 也可能触发 `E0514`。签名强制策略要求客体信任模块签名。
+从完整仓库构建，需要 GNU Make、kmod、目标内核构建目录和与该内核 Rust 元数据匹配的编译器。内核需启用 `CONFIG_RUST`、`CONFIG_KEYS`、`CONFIG_NET_UDP_TUNNEL`、`CONFIG_CRYPTO_LIB_SHA256`、模块和模块卸载，并提供 `hmac_sha256_preparekey`、`chacha20poly1305_encrypt_sg_inplace` 和 `chacha20poly1305_decrypt_sg_inplace`。不同发行版构建的同版本 `rustc` 也可能触发 `E0514`。签名强制策略要求目标内核信任模块签名。
 
 ```sh
 cd kernel-dco
@@ -14,11 +16,11 @@ make KDIR=/path/to/guest/kernel/build W=1
 modinfo ./bee_dco.ko
 ```
 
-默认 `KDIR` 是当前运行内核的构建目录。只在自有 QEMU 客体加载和测试模块，容器和网络命名空间共享宿主内核。
+默认 `KDIR` 是当前运行内核的构建目录。加载前须确认模块与目标内核版本和 Rust 元数据匹配；验证和测试使用自有隔离 QEMU 客体，容器和网络命名空间共享宿主内核。
 
 ## 节点自动授权
 
-在 Linux 客体加载模块后，使用具有网络管理权限的进程运行专用中继。进程需要能使用进程密钥环、`add_key` 和 `keyctl`。中继身份必须有中继权限，两端必须有数据权限。该入口使用静态成员信任表、单个 IPv4 或 IPv6 UDP socket 和至少两个初始邻居，可通过 `add_peer` 添加其他受信邻居，每个邻居使用同一地址族内独立的地址和端口组合。该入口不接管动态入网、原生传输许可或需要逐包检查内层 ACL 的节点。
+在 Linux 主机加载模块后，使用具有网络管理权限的进程运行专用中继。进程需要能使用进程密钥环、`add_key` 和 `keyctl`。中继身份必须有中继权限，两端必须有数据权限。该入口使用静态成员信任表、单个 IPv4 或 IPv6 UDP socket 和至少两个初始邻居，可通过 `add_peer` 添加其他受信邻居，每个邻居使用同一地址族内独立的地址和端口组合。该入口不接管动态入网、原生传输许可或需要逐包检查内层 ACL 的节点。
 
 ```rust
 use bee_core::{Result, identity::{Identity, Trust}, NodeId};
@@ -70,7 +72,7 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 使用 Generic Netlink family `bee_dco`，版本为 1。配置命令要求管理员权限。`CAPS_GET` 返回的 `FEATURES` 位掩码中，`0x02` 表示支持 `RELAY_SET`，`0x08` 表示续约和解绑会校验绑定身份，`0x10` 表示支持绑定时设置租约。自动授权的中继额外要求 `0x20` 和 `0x40`。中继和端点都要求 `0x08`、`0x10` 及对应的模式能力。缺少所需能力时，显式请求内核后端会返回错误。
 
-1. 在客体中绑定专用 IPv4 或 IPv6 UDP socket。控制程序只为已验证来源地址、路径、方向密钥和有效期的全新路径签发授权，租约不得超过授权剩余期限。
+1. 在主机中绑定专用 IPv4 或 IPv6 UDP socket。控制程序只为已验证来源地址、路径、方向密钥和有效期的全新路径签发授权，租约不得超过授权剩余期限。
 2. 在调用进程可写且归其所有的密钥环中创建专用 `logon` 密钥，描述以 `bee:relay:` 开头。载荷是按入向标签严格递增排列的记录，每条 166 字节，无填充。双向中继分别安装两条记录。
 3. 发送 `RELAY_SET`（15），携带 `SOCKET_FD`（21）、`LEASE_SECONDS`（22）和 `KEY_SERIAL`（30），属性均为本机字节序 `u32`。命令一次性绑定整个表并启动租约，活动期间重复绑定返回 `EBUSY`。
 4. 加密绑定生效后，续约（`LEASE_SET`）和解绑（`SOCKET_CLEAR`，11）都必须携带原 socket 的 `SOCKET_FD` 和原授权的 `KEY_SERIAL`。只接受同一 socket 对象和序列号，旧绑定的请求返回 `ESTALE`。已过期或撤销的授权不能续约（`ETIME`），仍可显式解绑。
@@ -108,7 +110,7 @@ fn attach_relay(socket: UdpSocket, serial: u32) -> io::Result<Binding> {
 
 ## Bee DATA 端点
 
-`ENDPOINT_SET`（16）要求 `FEATURES` 的 `0x04` 与 `0x100`，后者表示支持双栈地址和分片协商。成员守护进程还要求多端点能力 `0x200`。先在客体中启用 `bee0` 并配置内层地址和路由。命令使用与 `RELAY_SET` 相同的 socket、租约和解绑规则，两种模式互斥。专用 `logon` 密钥描述以 `bee:endpoint:` 开头。外层 IPv4 的载荷为 373 字节：前 166 字节使用中继记录格式，路径 ID 和代次表示入向路径，其后为以下网络字节序字段。
+`ENDPOINT_SET`（16）要求 `FEATURES` 的 `0x04` 与 `0x100`，后者表示支持双栈地址和分片协商。成员守护进程还要求多端点能力 `0x200`。先在主机中启用 `bee0` 并配置内层地址和路由。命令使用与 `RELAY_SET` 相同的 socket、租约和解绑规则，两种模式互斥。专用 `logon` 密钥描述以 `bee:endpoint:` 开头。外层 IPv4 的载荷为 373 字节：前 166 字节使用中继记录格式，路径 ID 和代次表示入向路径，其后为以下网络字节序字段。
 
 | 偏移 | 字段 | 长度（字节） |
 | --- | --- | --- |
@@ -181,9 +183,9 @@ dmesg | tail -n 30
 
 ### 自动化内核端点端到端验证
 
-`qemu-endpoint.py` 在隔离 QEMU 客体中完整验证内核端点和真实 UDP 业务流量。宿主端生成临时网络、身份、票据和成员配置，通过 `debugfs` 注入根镜像副本；两台客体仅通过 QEMU 用户态 socket 网卡互联，不接触宿主网卡、路由或防火墙。客体先启动用户态成员并加载 `bee_dco.ko`，通过 `config.reload` 启用 `kernel_endpoint = "auto"`，检查 `kernel_endpoint.active`、`kernel_dataplane.active_endpoints`、`bee0` 与内核计数器，执行双向 64 次 UDP 回显并核对发送/接收字节，然后停止成员、卸载模块并验证 `bee0` 消失。
+`qemu-endpoint.py` 在隔离 QEMU 客体中完整验证内核端点、模块自动加载、回退和真实 UDP 业务流量。宿主端生成临时网络、身份、票据和成员配置，通过 `debugfs` 注入根镜像副本；两台客体仅通过 QEMU 用户态 socket 网卡互联，不接触宿主网卡、路由或防火墙。客体先以尚未安装模块的配置 `kernel_endpoint = "auto"` 启动用户态成员，确认 `DCO_FAMILY_NOT_FOUND` 回退；随后把 `bee_dco` 及依赖安装到模块目录并运行 `depmod`，通过 `config.reload` 触发 Generic Netlink 查询自动加载模块，检查 `kernel_endpoint.active`、`kernel_dataplane.active_endpoints`、`bee0` 与内核计数器，执行双向 64 次 UDP 回显并核对发送/接收字节，然后停止成员、卸载模块并验证 `bee0` 消失。
 
-前提：宿主机安装 QEMU、`debugfs`、`e2fsck` 和 GNU `cp`；基础 ext4 根镜像包含 Python 3、`ip`、`mount`、`insmod`、`rmmod`；准备好可执行的 `bee`。模块目录须包含 `failover.ko`、`net_failover.ko`、`virtio_net.ko`、`udp_tunnel.ko` 和 `ip6_udp_tunnel.ko`。`bee_dco.ko` 可用 `--module` 直接提供，或用 `--kernel-build` 在临时目录构建；不同发行版编译内核模块时用 `--rustc` 和 `--rustc-lib-dir` 指定与内核 Rust 元数据匹配的编译器。
+前提：宿主机安装 QEMU、`debugfs`、`e2fsck` 和 GNU `cp`；基础 ext4 根镜像包含 Python 3、`ip`、`mount`、`kmod`（提供 `insmod`、`rmmod`、`modinfo`，客体脚本按需建立 `modprobe`/`depmod` 链接）；准备好可执行的 `bee`。模块目录须包含 `failover.ko`、`net_failover.ko`、`virtio_net.ko`、`udp_tunnel.ko` 和 `ip6_udp_tunnel.ko`。`bee_dco.ko` 可用 `--module` 直接提供，或用 `--kernel-build` 在临时目录构建；不同发行版编译内核模块时用 `--rustc` 和 `--rustc-lib-dir` 指定与内核 Rust 元数据匹配的编译器。
 
 ```sh
 python3 kernel-dco/qemu-endpoint.py \

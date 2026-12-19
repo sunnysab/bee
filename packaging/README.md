@@ -55,7 +55,7 @@ bash packaging/kernel-module.sh deb-dkms "$out/deb-dkms"
 dpkg-deb -c "$out"/deb-dkms/*.deb
 dpkg-deb -e "$out"/deb-dkms/*.deb "$out/dkms-control"
 
-# 预编译包需要目标客体内核的构建目录。
+# 预编译包需要目标内核的构建目录。
 export KDIR="${KDIR:?请指定目标内核构建目录}"
 bash packaging/kernel-module.sh arch "$out/arch"
 bsdtar -tf "$out"/arch/*.pkg.tar.zst
@@ -64,13 +64,13 @@ dpkg-deb -c "$out"/deb/*.deb
 dpkg-deb -e "$out"/deb/*.deb "$out/module-control"
 ```
 
-预编译时在构建环境、使用 DKMS 时在客体内准备[模块编译环境](../kernel-dco/README.md#编译)，包括目标内核构建目录（含 `CONFIG_RUST=y`、`Module.symvers`、Rust 元数据及目标描述）、匹配的 C 和 Rust 工具链、binutils 和 kmod。DKMS 使用目标内核的构建目录，生成 `kernel-dco/bee_dco.ko`，由 DKMS 安装到对应内核的 `updates/dkms/`。客体升级内核时须同步准备对应的内核头文件和工具链。预编译包则须为新内核重新打包。
+预编译时在构建环境、使用 DKMS 时在目标主机准备[模块编译环境](../kernel-dco/README.md#编译)，包括目标内核构建目录（含 `CONFIG_RUST=y`、`Module.symvers`、Rust 元数据及目标描述）、匹配的 C 和 Rust 工具链、binutils 和 kmod。DKMS 使用目标内核的构建目录，生成 `kernel-dco/bee_dco.ko`，由 DKMS 安装到对应内核的 `updates/dkms/`。升级目标内核时须同步准备对应的内核头文件和工具链。预编译包则须为新内核重新打包。
 
 DKMS 配置通过 `BUILD_EXCLUSIVE_CONFIG="CONFIG_RUST"` 限制构建目标。在 DKMS 3.5.1 中，目标内核未启用该选项时，构建命令返回 77，`dkms autoinstall` 会跳过该模块。DKMS 需要能读取目标内核配置。旧版 DKMS 对该指令的支持及发行版安装钩子对退出码的处理可能不同，请查阅目标系统的手册。
 
 Arch 由 pacman 的 DKMS 钩子处理安装、升级与移除，并在需要时调用 `depmod`。即使只是发行修订号变化，升级钩子也会先移除旧构建，再按相同的 DKMS 模块版本重新编译。检查安装输出里的钩子错误，并用下文的 `dkms status` 和 `modinfo` 确认结果。
 
-在 Arch 客体内核启用 Rust 时，使用与该内核头文件匹配的发行版 Rust 编译器。可以在客体内对照以下两项。即使版本号相同，`rustup` 提供的编译器也可能无法读取 Arch 内核的 Rust 元数据。遇到 `E0514` 时先核对执行 DKMS 的账户实际使用的编译器和内核构建目录。
+在 Arch 目标内核启用 Rust 时，使用与该内核头文件匹配的发行版 Rust 编译器。可以在目标主机对照以下两项。即使版本号相同，`rustup` 提供的编译器也可能无法读取 Arch 内核的 Rust 元数据。遇到 `E0514` 时先核对执行 DKMS 的账户实际使用的编译器和内核构建目录。
 
 ```bash
 set -euo pipefail
@@ -84,18 +84,18 @@ Debian 的 DKMS 包在配置时调用 `/usr/lib/dkms/common.postinst` 注册并�
 
 ### Secure Boot 与模块签名
 
-打包脚本不安装或加载模块。下文的安装、签名验证、启停和移除仅限已获授权的自有隔离 QEMU 客体。先核对客体身份、启动链和目标内核。宿主、容器和网络命名空间均不能替代客体。包签名用于软件包管理器，内核另行验证模块签名。
+打包脚本不自动安装或加载模块。安装、签名验证、启停和移除需要目标 Linux 环境的管理员权限；验证模块时先核对目标内核身份、启动链和架构，隔离测试环境不能代替对分发目标的核对。宿主、容器和网络命名空间不能替代目标内核。包签名用于软件包管理器，内核另行验证模块签名。
 
-- **预编译包**默认不签名。脚本读取目标构建目录的 `include/config/auto.conf`，遇到 `CONFIG_MODULE_SIG_FORCE=y` 会拒绝无签名构建。Secure Boot、内核锁定策略或启动参数 `module.sig_enforce=1` 也可能要求签名，打包时无法据此判断客体运行策略。
+- **预编译包**默认不签名。脚本读取目标构建目录的 `include/config/auto.conf`，遇到 `CONFIG_MODULE_SIG_FORCE=y` 会拒绝无签名构建。Secure Boot、内核锁定策略或启动参数 `module.sig_enforce=1` 也可能要求签名，打包时无法据此判断目标环境运行策略。
 - **签名构建**仅对 `arch` 或 `deb` 命令同时设置 `BEE_MODULE_SIGN_KEY` 和 `BEE_MODULE_SIGN_CERT`，分别传入已有私钥和配套 X.509 证书的绝对路径。材料放在源码和输出目录外。目标内核须启用 `CONFIG_MODULE_SIG`，支持 SHA-256 验签。脚本在封装前调用目标内核的 `scripts/sign-file`，再检查 PKCS#7 和摘要算法。签名后不要再剥离符号或改写模块。私钥不得随包分发。
-- **DKMS** 是否在客体编译时签名取决于客体的 DKMS 配置。安装前按客体 DKMS 版本核对 `/etc/dkms/framework.conf` 中的 `mok_signing_key`、`mok_certificate` 和 `sign_file`，确保已有配对材料及目标内核的签名工具可用。部分版本在材料缺失时自动生成密钥，未确认配置时不要安装或重建。源码包不接受预编译签名参数。
-- **证书信任**取决于客体内核。Debian 使用 shim 时，可用已有的 `mokutil --sb-state` 查看固件状态，用 `mokutil --test-key` 加 DER 公钥证书路径检查 MOK 登记。还须确认内核将该证书用于模块验签。Arch 直接通过 UEFI 启动时，不能假定固件信任的启动镜像证书可用于模块验签，应核实目标内核内置信任的证书或发行版支持的导入机制。包不会登记证书或更改启动策略。
+- **DKMS** 是否在编译时签名取决于目标主机的 DKMS 配置。安装前按目标 DKMS 版本核对 `/etc/dkms/framework.conf` 中的 `mok_signing_key`、`mok_certificate` 和 `sign_file`，确保已有配对材料及目标内核的签名工具可用。部分版本在材料缺失时自动生成密钥，未确认配置时不要安装或重建。源码包不接受预编译签名参数。
+- **证书信任**取决于目标内核。Debian 使用 shim 时，可用已有的 `mokutil --sb-state` 查看固件状态，用 `mokutil --test-key` 加 DER 公钥证书路径检查 MOK 登记。还须确认内核将该证书用于模块验签。Arch 直接通过 UEFI 启动时，不能假定固件信任的启动镜像证书可用于模块验签，应核实目标内核内置信任的证书或发行版支持的导入机制。包不会登记证书或更改启动策略。
 
-如果启动镜像已通过 Secure Boot，而 `modprobe` 仍报告 `Key was rejected by service`，先在客体内检查 `modinfo -F signer bee_dco` 和 `cat /sys/module/module/parameters/sig_enforce`。后者为 `Y` 表示内核要求模块签名，其他安全策略也可能要求签名。安装了 `keyutils` 且有查看权限时，可以用 `keyctl list %:.platform` 和 `keyctl list %:.machine` 核对公钥所在的密钥环。仅出现在 `.platform` 的证书不能证明已获得模块签名信任。若目标内核不接受该证书，使用用户态后端，或按发行版支持的方法建立模块信任后再验证。普通用户态成员无需模块签名。
+如果启动镜像已通过 Secure Boot，而 `modprobe` 仍报告 `Key was rejected by service`，先在目标主机检查 `modinfo -F signer bee_dco` 和 `cat /sys/module/module/parameters/sig_enforce`。后者为 `Y` 表示内核要求模块签名，其他安全策略也可能要求签名。安装了 `keyutils` 且有查看权限时，可以用 `keyctl list %:.platform` 和 `keyctl list %:.machine` 核对公钥所在的密钥环。仅出现在 `.platform` 的证书不能证明已获得模块签名信任。若目标内核不接受该证书，使用用户态后端，或按发行版支持的方法建立模块信任后再验证。普通用户态成员无需模块签名。
 
-### 客体内安装与启停
+### 主机内安装与启停
 
-在客体内以 root 操作。安装前备齐本地依赖，DKMS 还需要与目标内核匹配的头文件（如 Arch 的 `linux-headers`、Debian 的 `linux-headers-$(uname -r)`）和上述 Rust 编译环境。先确认内核满足[编译要求](../kernel-dco/README.md#编译)。将 `pkg` 设为客体内单个本地包的绝对路径，预编译包须匹配 `uname -r`。按发行版选择一条命令。
+在目标主机以 root 操作。安装前备齐本地依赖，DKMS 还需要与目标内核匹配的头文件（如 Arch 的 `linux-headers`、Debian 的 `linux-headers-$(uname -r)`）和上述 Rust 编译环境。先确认内核满足[编译要求](../kernel-dco/README.md#编译)。将 `pkg` 设为目标主机上单个本地包的绝对路径，预编译包须匹配 `uname -r`。按发行版选择一条命令。
 
 | 发行版 | 安装 | 移除 DKMS 包 | 移除当前内核的预编译包 |
 | --- | --- | --- | --- |
@@ -113,11 +113,11 @@ modinfo -F sig_key bee_dco
 modinfo -F sig_hashalgo bee_dco
 ```
 
-核对路径和内核版本。要求签名时，签名信息缺失或与预期不符就停止。元数据只能说明文件携带的签名信息。确认没有旧模块驻留、没有同名网卡后，用 `modprobe bee_dco` 加载，再用 `ip link show bee0` 检查设备。若内核拒绝密钥，查看客体内核日志，核对证书信任、签名和模块完整性。只有在强制验签的目标内核上成功加载，才能确认该环境接受签名。
+核对路径和内核版本。要求签名时，签名信息缺失或与预期不符就停止。元数据只能说明文件携带的签名信息。确认没有旧模块驻留、没有同名网卡后，用 `modprobe bee_dco` 加载，再用 `ip link show bee0` 检查设备。若内核拒绝密钥，查看内核日志，核对证书信任、签名和模块完整性。只有在强制验签的目标内核上成功加载，才能确认该环境接受签名。
 
-包未配置开机加载。需要随客体启动时，可在客体专用的 `/etc/modules-load.d/bee-dco.conf` 中单独写一行 `bee_dco`。加载模块只创建设备，成员须按[自动选择数据面](../docs/member-daemon.md#自动选择数据面)以 `--mode userspace` 启动并核对 `bee member status` 的 `enabled` 和 `active`。默认 `bee@.service` 使用 `--mode host`。
+包不安装单独的服务或开机加载项。安装模块并执行 `depmod` 后，成员按[自动选择数据面](../docs/member-daemon.md#自动选择数据面)以 `--mode userspace` 启动并选择 `kernel_endpoint` 或 `kernel_relay` 时，Generic Netlink family 查询会触发内核按模块别名请求 `modprobe` 加载 `bee_dco`；模块缺失、签名拒绝或加载失败时，`"auto"` 回退用户态，显式 `true` 报错。成员进程不需要 `CAP_SYS_MODULE`。随包的 `bee@.service` 保持 `--mode host`；使用内核角色的实例需在实例配置和启动参数中使用 `--mode userspace`，并在启动后核对 `bee member status` 的 `enabled` 和 `active`。
 
-升级、切换包或移除前，先停止使用该模块的成员和控制程序，确认绑定已释放，再执行 `modprobe -r bee_dco`，确认 `/sys/module/bee_dco` 已消失。若模块仍被占用，停止操作并检查引用，禁止强制卸载。永久停用时撤销自行添加的开机加载项，再按表移除软件包。升级后重新核对模块并加载，磁盘文件更新不会替换运行中的模块。
+升级、切换包或移除前，先停止使用该模块的成员和控制程序，确认绑定已释放，再执行 `modprobe -r bee_dco`，确认 `/sys/module/bee_dco` 已消失。若模块仍被占用，停止操作并检查引用，禁止强制卸载。按表移除软件包后重新核对模块；磁盘文件更新不会替换运行中的模块，下次成员启动或重载、或手动加载时使用新文件。
 
 ## 下载发布包
 
