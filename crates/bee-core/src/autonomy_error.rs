@@ -1,0 +1,20 @@
+//! 自治打洞消息的处理与限流失败；字段语法错误继续使用通用 Invalid。
+crate::domain_error::domain_errors! {
+    AutonomyError,
+    NoPunchPair => ("NO_PUNCH_PAIR", Conflict),
+    PunchCancelled => ("PUNCH_CANCELLED", Conflict),
+    PunchConflict => ("PUNCH_CONFLICT", Conflict),
+    PunchDriftChallengeMismatch => ("PUNCH_DRIFT_CHALLENGE_MISMATCH", Conflict),
+    PunchDriftChallengeUnexpected => ("PUNCH_DRIFT_CHALLENGE_UNEXPECTED", Conflict),
+    PunchDriftChallengeUnverifiable => ("PUNCH_DRIFT_CHALLENGE_UNVERIFIABLE", Conflict),
+    PunchExpired => ("PUNCH_EXPIRED", Conflict),
+    PunchNoAnnouncement => ("PUNCH_NO_ANNOUNCEMENT", Conflict),
+    PunchNoPublication => ("PUNCH_NO_PUBLICATION", Conflict),
+    PunchRelayLimited => ("PUNCH_RELAY_LIMITED", ResourceExhausted),
+    PunchRequiresAuthenticatedIngress => ("PUNCH_REQUIRES_AUTHENTICATED_INGRESS", PermissionDenied),
+    PunchResourceLimited => ("PUNCH_RESOURCE_LIMITED", ResourceExhausted),
+    PunchUdpOnly => ("PUNCH_UDP_ONLY", Unsupported),
+    PunchUnannouncedEndpoint => ("PUNCH_UNANNOUNCED_ENDPOINT", Conflict),
+    PunchUnsolicited => ("PUNCH_UNSOLICITED", Conflict),
+    RelayDenied => ("RELAY_DENIED", PermissionDenied),
+}

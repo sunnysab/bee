@@ -122,7 +122,10 @@ fn final_request_needs_the_already_installed_remote_transaction() {
         if accepted {
             result.unwrap();
         } else {
-            assert!(matches!(result, Err(Error::Invalid("PUNCH_UNSOLICITED"))));
+            assert!(matches!(
+                result,
+                Err(Error::Autonomy(bee_core::AutonomyError::PunchUnsolicited))
+            ));
         }
     }
     let round = &receiver.enrollment.as_ref().unwrap().autonomy.punch.rounds[&origin];
@@ -821,7 +824,9 @@ fn assert_relay_punch_wait(record_first: bool) {
             .remote = remote;
         assert!(matches!(
             receiver.punch_datagram(endpoint, &probe.bytes, wall, now),
-            Some(Err(Error::Invalid("PUNCH_UNSOLICITED")))
+            Some(Err(Error::Autonomy(
+                bee_core::AutonomyError::PunchUnsolicited
+            )))
         ));
         let rejected = receiver.direct_probe_events().last().unwrap();
         assert_eq!(rejected.stage, expected);
@@ -855,7 +860,9 @@ fn assert_relay_punch_wait(record_first: bool) {
                     assert_eq!(known(receiver, 6000), Some(sequence));
                     assert!(matches!(
                         receiver.punch_datagram(endpoint, &probe.bytes, 1006, 6000),
-                        Some(Err(Error::Invalid("PUNCH_UNSOLICITED")))
+                        Some(Err(Error::Autonomy(
+                            bee_core::AutonomyError::PunchUnsolicited
+                        )))
                     ));
                     assert_eq!(
                         receiver.direct_probe_events().last().unwrap().stage,
@@ -1106,7 +1113,9 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
         if offset < first_delivery {
             assert!(matches!(
                 result,
-                Err(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))
+                Err(Error::Autonomy(
+                    bee_core::AutonomyError::PunchNoAnnouncement
+                ))
             ));
         } else {
             result.unwrap();
@@ -1211,7 +1220,9 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
                 wall,
                 now,
             ),
-            Some(Err(Error::Invalid("PUNCH_UNSOLICITED")))
+            Some(Err(Error::Autonomy(
+                bee_core::AutonomyError::PunchUnsolicited
+            )))
         ));
         assert_eq!(node.direct_probe_events().count(), 0);
         let endpoint = Endpoint {
@@ -1221,7 +1232,9 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
         };
         assert!(matches!(
             node.punch_datagram(endpoint, &probe, wall, now),
-            Some(Err(Error::Invalid("PUNCH_UNSOLICITED")))
+            Some(Err(Error::Autonomy(
+                bee_core::AutonomyError::PunchUnsolicited
+            )))
         ));
         let event = node.direct_probe_events().next().unwrap();
         assert_eq!(event.message_id, id);
@@ -1238,7 +1251,9 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
         for _ in 0..=DIRECT_PROBE_EVENT_LIMIT {
             assert!(matches!(
                 node.punch_datagram(endpoint, &probe, wall, now),
-                Some(Err(Error::Invalid("PUNCH_UNSOLICITED")))
+                Some(Err(Error::Autonomy(
+                    bee_core::AutonomyError::PunchUnsolicited
+                )))
             ));
         }
         assert_eq!(node.stats.signature_checks, checks);
@@ -1276,7 +1291,9 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
             now,
             &mut "round",
         ),
-        Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"))
+        Err(Error::Autonomy(
+            bee_core::AutonomyError::PunchUnannouncedEndpoint
+        ))
     ));
     assert_eq!(node.stats.signature_checks, checks);
     assert_eq!(node.path_runtime.routes, routes);
@@ -1291,7 +1308,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
     let node = &mut sites.lab.nodes[sender];
     assert!(matches!(
         node.punch_payload(peer, 2, id, None, (wall + 30, now + 30_000), 1),
-        Err(Error::Invalid("PUNCH_NO_PUBLICATION"))
+        Err(Error::Autonomy(bee_core::AutonomyError::PunchNoPublication))
     ));
     let (current, _) = node.punch_entries(wall, now).unwrap();
     // Exercise rollback rejection against a real current record, not a forged publication.
@@ -1306,7 +1323,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
         .announcement = Some(current + 1);
     assert!(matches!(
         node.punch_payload(peer, 0, id, None, (wall, now), 4),
-        Err(Error::Invalid("PUNCH_NO_PUBLICATION"))
+        Err(Error::Autonomy(bee_core::AutonomyError::PunchNoPublication))
     ));
 }
 
@@ -1473,7 +1490,9 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
     let sends = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
     assert!(matches!(
         receive(node, 0, peer),
-        Err(Error::Invalid("PUNCH_REQUIRES_AUTHENTICATED_INGRESS"))
+        Err(Error::Autonomy(
+            bee_core::AutonomyError::PunchRequiresAuthenticatedIngress
+        ))
     ));
     assert!(
         node.punch_announcement_rejections()
@@ -1482,7 +1501,9 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
     );
     assert!(matches!(
         receive(node, 0, home),
-        Err(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))
+        Err(Error::Autonomy(
+            bee_core::AutonomyError::PunchNoAnnouncement
+        ))
     ));
     let snapshot = node.punch_announcement_rejections();
     let unavailable = snapshot.last().unwrap();
@@ -1513,7 +1534,7 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
     ] {
         assert!(matches!(
             receive(node, index, home),
-            Err(Error::Invalid(error)) if error == reason
+            Err(error) if error.code() == reason
         ));
     }
     // Unrelated errors must not overwrite the signed sequence rejection.
@@ -1527,7 +1548,9 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
     for _ in 1..ANNOUNCEMENT_REJECTION_LIMIT {
         assert!(matches!(
             receive(node, 1, home),
-            Err(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))
+            Err(Error::Autonomy(
+                bee_core::AutonomyError::PunchNoAnnouncement
+            ))
         ));
     }
     let snapshot = node.punch_announcement_rejections();
@@ -1581,7 +1604,9 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
             now,
             &mut "round",
         ),
-        Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"))
+        Err(Error::Autonomy(
+            bee_core::AutonomyError::PunchUnannouncedEndpoint
+        ))
     ));
     assert_eq!(
         (
@@ -1848,7 +1873,7 @@ fn assert_drift_reply_rejected(case: DriftReplyCase) {
     clean(receiver);
     let result = receiver.accept_punch_response(work, target, round_id, echo, wall, now + 1);
     assert!(
-        matches!(result, Err(Error::Invalid(reason)) if reason == error),
+        matches!(&result, Err(actual) if actual.code() == error),
         "{result:?}"
     );
     clean(receiver);
@@ -2348,7 +2373,7 @@ fn fresh_remote_request_during_backoff_does_not_revive_old_ids_or_grant_credit()
     let old = Envelope::decode(&packets[0], &node.trust, wall).unwrap();
     assert!(matches!(
         node.receive_punch(&old, home, source, &packets[0], wall, now),
-        Err(Error::Invalid("PUNCH_EXPIRED"))
+        Err(Error::Autonomy(bee_core::AutonomyError::PunchExpired))
     ));
     let fresh = Envelope::decode(&packets[1], &node.trust, wall).unwrap();
     node.receive_punch(&fresh, home, source, &packets[1], wall, now)

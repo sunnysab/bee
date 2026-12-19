@@ -41,7 +41,9 @@ impl Node {
                 if !self.live(now).contains(&ingress)
                     || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
-                    return Err(Error::Invalid("PUNCH_REQUIRES_AUTHENTICATED_INGRESS"));
+                    return Err(Error::Autonomy(
+                        bee_core::AutonomyError::PunchRequiresAuthenticatedIngress,
+                    ));
                 }
                 let result = self.receive_punch(e, ingress, address, raw, wall, now);
                 if e.recipient != self.id()

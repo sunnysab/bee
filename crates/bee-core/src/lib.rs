@@ -3,6 +3,7 @@
 //! The core owns declarations and local accounting only. It never opens a socket, attests an
 //! OS fact or decides membership: [`policy::TransportPolicy`] answers whether one transport
 //! operation is admissible, and the caller that already holds the descriptor performs it.
+mod autonomy_error;
 mod connectivity_error;
 pub mod conntrack;
 pub mod control;
@@ -42,6 +43,7 @@ pub type NodeId = [u8; 32];
 pub type NetworkId = [u8; 6];
 pub type PathId = [u8; 16];
 pub type EpochId = [u8; 16];
+pub use autonomy_error::AutonomyError;
 pub use connectivity_error::ConnectivityError;
 pub use host_error::HostError;
 pub use path_error::PathError;
@@ -187,6 +189,8 @@ pub enum Error {
     #[error(transparent)]
     Connectivity(#[from] ConnectivityError),
     #[error(transparent)]
+    Autonomy(#[from] AutonomyError),
+    #[error(transparent)]
     Service(#[from] ServiceError),
     #[error(transparent)]
     Path(#[from] PathError),
@@ -222,6 +226,7 @@ impl Error {
             Self::Capacity(reason) => reason.code(),
             Self::Transport(reason) => reason.code(),
             Self::Connectivity(reason) => reason.code(),
+            Self::Autonomy(reason) => reason.code(),
             Self::Service(reason) => reason.code(),
             Self::Path(reason) => reason.code(),
             Self::Identifier(reason) => reason.code(),
