@@ -420,6 +420,7 @@ pub struct Bridge {
     membership_dirty: bool,
     last_authorization_revision: Option<crate::management::MulticastAuthorizationRevision>,
     local_multicast: bee_core::multicast::authorization::LocalMulticastSelection,
+    multicast_port: Option<u16>,
     pub stats: Stats,
 }
 impl Bridge {
@@ -468,10 +469,15 @@ impl Bridge {
 
     fn clear_membership(&mut self) {
         self.membership.clear();
+        self.invalidate_membership_authorization();
+    }
+
+    // 治理重新物化不等于关闭 TUN。内核不会因一次 ACL 更改重发已有 socket 的加组报告。
+    fn invalidate_membership_authorization(&mut self) {
         self.effective_membership.clear();
         self.membership_denials.clear();
         self.interface_locals.clear();
-        self.membership_dirty = false;
+        self.membership_dirty = true;
         self.last_authorization_revision = None;
     }
 
@@ -481,6 +487,10 @@ impl Bridge {
     ) {
         self.local_multicast = selection;
         self.membership_dirty = true;
+    }
+
+    pub(crate) fn set_multicast_port(&mut self, port: Option<u16>) {
+        self.multicast_port = port;
     }
 
     /// 从原始应用意愿重新计算并保存有效授权；治理变化、租约到期、成员变化和接口变化都走这里。
@@ -776,7 +786,7 @@ impl Bridge {
             } else {
                 node.withdraw_address_forwarding();
             }
-            self.clear_membership();
+            self.invalidate_membership_authorization();
             self.discard_queue();
             return Ok(None);
         };
@@ -798,7 +808,7 @@ impl Bridge {
         if let Some(host) = &mut self.host
             && !host.materialize(node, view.version, &local, &addresses, now)?
         {
-            self.clear_membership();
+            self.invalidate_membership_authorization();
             self.discard_queue();
             return Ok(None);
         }
@@ -827,7 +837,12 @@ impl Bridge {
         self.delivery_pending = false;
         node.check_host_routes()?;
         let view = self.refresh_view(node, now)?;
-        self.reconcile_effective_membership(node, now);
+        if view.is_some() {
+            self.reconcile_effective_membership(node, now);
+            if node.multicast_enabled() {
+                node.multicast_membership(&self.effective_membership, now);
+            }
+        }
         let peering = !node.peering_routes().is_empty();
         let forwarding = self.host.is_some() || peering;
         if let Some((local, addresses)) = view.filter(|_| forwarding) {
@@ -840,7 +855,11 @@ impl Bridge {
             // 写入 TUN 时内核可能立即回包；同一批次读出，避免再走一轮协议维护。
             self.deliver_member(node, &local, &addresses, wall, now);
             if self.host.is_some() {
+                self.deliver_multicast(node, &addresses, now);
                 self.read_tun(node, &local, &addresses, (wall, now))?;
+                if node.multicast_enabled() {
+                    node.multicast_membership(&self.effective_membership, now);
+                }
             }
             // 单个 UDP socket 满批接收时，同一轮也能交付这些 Peering 包，避免积压占满收件队列。
             for _ in 0..Node::UDP_RECEIVE_BATCH {
@@ -1022,6 +1041,33 @@ impl Bridge {
                 break;
             };
             self.stats.reads += 1;
+            if let Ok(view) = bee_core::packet::PacketView::parse(&packet) {
+                let destination = view.destination();
+                if destination.is_multicast()
+                    || destination == IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
+                    || node.multicast_broadcast(destination)
+                {
+                    if bee_core::multicast::membership_candidate(&packet).is_some() {
+                        self.handle_membership_report(node, &packet, local, now);
+                    } else if node.multicast_enabled()
+                        && local.contains(&view.source())
+                        && packet[if destination.is_ipv4() { 8 } else { 7 }] > 0
+                        && ip_flow(&packet).is_ok_and(|flow| {
+                            flow.protocol == 17
+                                && Some(flow.destination_port) == self.multicast_port
+                        })
+                    {
+                        self.flush_member_batch(node, &mut batch, now)?;
+                        if let Err(error) = node.multicast_publish(&packet, clock.0, now) {
+                            self.stats.dropped += 1;
+                            node.record_drop(error);
+                        }
+                    } else {
+                        self.stats.dropped += 1;
+                    }
+                    continue;
+                }
+            }
             let flow = match ip_flow(&packet) {
                 Ok(flow) => flow,
                 Err(_) => {
@@ -1204,6 +1250,64 @@ impl Bridge {
             Err(error) => {
                 stats.dropped += 1;
                 if !matches!(error, Error::Rpc(RpcFailure::PacketAclDenied)) {
+                    node.record_drop(error);
+                }
+            }
+        }
+    }
+
+    fn deliver_multicast(
+        &mut self,
+        node: &mut Node,
+        addresses: &BTreeMap<IpAddr, NodeId>,
+        now: u64,
+    ) {
+        if !node.multicast_enabled() {
+            return;
+        }
+        for _ in 0..Node::UDP_RECEIVE_BATCH {
+            if self.host.as_ref().is_none_or(|host| host.write_blocked) {
+                break;
+            }
+            let Some((key, packet)) = node.take_multicast(now) else {
+                break;
+            };
+            let valid = bee_core::packet::PacketView::parse(&packet).is_ok_and(|view| {
+                view.source() == key.source
+                    && view.destination() == key.group
+                    && packet[if key.group.is_ipv4() { 8 } else { 7 }] > 0
+                    && ip_flow(&packet).is_ok_and(|flow| {
+                        flow.protocol == 17
+                            && key.protocol == 17
+                            && Some(flow.destination_port) == self.multicast_port
+                    })
+            });
+            let broadcast = node.multicast_broadcast(key.group);
+            let subscribed = broadcast
+                || self
+                    .recheck_multicast_source_allowed(node, 0, key.group, key.source, now)
+                    .unwrap_or(false);
+            if !valid
+                || addresses.get(&key.source) != Some(&key.publisher)
+                || node.check_member_lease(key.publisher, now, true).is_err()
+                || !subscribed
+                || node
+                    .check_packet_acl(key.publisher, false, &packet, Some(now))
+                    .is_err()
+            {
+                self.stats.dropped += 1;
+                continue;
+            }
+            let host = self.host.as_mut().expect("host mode");
+            match host.tun.write_packet(&packet) {
+                Ok(()) => self.stats.writes += 1,
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.stats.dropped += 1;
+                    host.write_blocked = true;
+                    break;
+                }
+                Err(error) => {
+                    self.stats.dropped += 1;
                     node.record_drop(error);
                 }
             }

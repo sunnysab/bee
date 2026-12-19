@@ -1,4 +1,4 @@
-//! 候选组播整帧格式。仅处理字节布局，不注册生产分流，不代表已认证。
+//! 组播整帧字节布局。解码成功不代表已认证。
 use crate::{DATA_FRAME_MAX, HOP_TAG_LEN, TAG_LEN, WireError};
 
 pub const DATA_PREFIX: u8 = 0x13;

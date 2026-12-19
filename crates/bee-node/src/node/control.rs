@@ -36,6 +36,14 @@ impl Node {
         let noise_precharged = admitted.noise_precharged();
         let address = endpoint.address;
         match &e.payload {
+            #[cfg(target_os = "linux")]
+            Payload::Multicast(control) => {
+                if !udp_arrival || e.origin != ingress || e.recipient != self.id() || endpoint.tcp {
+                    return Err(Error::Invalid("MC_NOT_DIRECT"));
+                }
+                self.receive_multicast_control(e, control, wall, now)?;
+                Ok(Vec::new())
+            }
             #[cfg(any(target_os = "linux", windows))]
             Payload::Punch { .. } => {
                 if !self.live(now).contains(&ingress)
@@ -341,14 +349,34 @@ impl Node {
                         bee_core::TransportError::PmtuReadyRequiresNeighbor,
                     ));
                 }
-                self.signal_at(
+                #[cfg(target_os = "linux")]
+                let capability = if self.multicast.is_some()
+                    && neighbor_mode
+                    && udp_arrival
+                    && let Payload::SessionReady { epoch, .. } = &e.payload
+                {
+                    let signed =
+                        bee_wire::envelope::SignedFrame::decode(raw, bee_wire::envelope::UDP_MAX)?;
+                    Some((
+                        *epoch,
+                        bee_wire::control::session_ready_multicast(signed.payload)?,
+                    ))
+                } else {
+                    None
+                };
+                let result = self.signal_at(
                     e,
                     wall,
                     now,
                     (Some(endpoint), udp_arrival),
                     (peer_bench, peer_pmtu),
                     noise_precharged,
-                )
+                )?;
+                #[cfg(target_os = "linux")]
+                if let Some((epoch, boot)) = capability {
+                    self.multicast_neighbor(e.origin, epoch, boot);
+                }
+                Ok(result)
             }
             Payload::PathMtuReport {
                 path,

@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub mod authorization;
 pub mod lease;
 pub mod membership;
+pub mod protection;
 
 pub const IPPROTO_IGMP: u8 = 2;
 pub const IPPROTO_ICMPV6: u8 = 58;

@@ -337,6 +337,19 @@ impl Node {
         {
             return result;
         }
+        if kind == FrameKind::Multicast {
+            #[cfg(target_os = "linux")]
+            if udp_arrival
+                && validated
+                && require_hop_auth
+                && let Some(peer) = known
+            {
+                self.native_io
+                    .check_ingress(local, address, known, transport)?;
+                return self.receive_multicast(peer, arrival, bytes, now);
+            }
+            return Err(Error::Invalid("MC_UNSUPPORTED_INGRESS"));
+        }
         if matches!(kind, FrameKind::Unknown | FrameKind::Stun) {
             return Err(Error::Invalid(if known.is_none() {
                 "UNKNOWN_ENDPOINT"
@@ -667,6 +680,7 @@ impl Node {
                     Payload::Autonomy { .. }
                         | Payload::Route { .. }
                         | Payload::ServiceObject { .. }
+                        | Payload::Multicast(_)
                         | Payload::Management { .. }
                 );
                 if autonomy

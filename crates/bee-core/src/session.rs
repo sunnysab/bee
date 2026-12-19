@@ -432,6 +432,8 @@ impl Handshake {
         } else {
             (r_key, i_key)
         };
+        let multicast_send = multicast_key(&send, &hash)?;
+        let multicast_recv = multicast_key(&recv, &hash)?;
         Ok(Session {
             #[cfg(target_os = "linux")]
             authorization: self.authorization(true),
@@ -449,6 +451,10 @@ impl Handshake {
             },
             counter: AtomicU64::new(0),
             replay: Replay::default(),
+            multicast_send,
+            multicast_recv,
+            multicast_counter: AtomicU64::new(0),
+            multicast_replay: Replay::default(),
             born: now_monotonic,
             fragmentation: None,
             bench: None,
@@ -807,6 +813,10 @@ pub struct Session {
     aad: DataAad,
     counter: AtomicU64,
     replay: Replay,
+    multicast_send: DataKey,
+    multicast_recv: DataKey,
+    multicast_counter: AtomicU64,
+    multicast_replay: Replay,
     born: u64,
     fragmentation: Option<bool>,
     bench: Option<bool>,
@@ -943,7 +953,110 @@ pub enum E2ePayload {
     TransitQuery(TransitQuery),
 }
 
+fn multicast_key(raw: &[u8; 32], hash: &[u8; 32]) -> Result<DataKey> {
+    let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(hash), raw);
+    let mut key = Zeroizing::new([0; 32]);
+    hkdf.expand(b"mesh-multicast-key-wrap-v1\0", &mut key[..])
+        .map_err(|_| Error::Invalid("MULTICAST_KEY_KDF"))?;
+    DataKey::new(key)
+}
+
 impl Session {
+    fn multicast_key_aad(
+        &self,
+        context: &crate::multicast::protection::Context,
+        epoch: u32,
+        recipient_boot: [u8; 16],
+        sending: bool,
+    ) -> Result<Vec<u8>> {
+        let direction = if sending {
+            self.aad.send_direction
+        } else {
+            1 - self.aad.send_direction
+        };
+        let (sender, recipient) = if direction == 0 {
+            (self.aad.initiator, self.aad.responder)
+        } else {
+            (self.aad.responder, self.aad.initiator)
+        };
+        if self.scope != SessionScope::Member(context.network)
+            || sender != context.publisher
+            || context.tree != 0
+            || epoch == 0
+            || recipient_boot == [0; 16]
+        {
+            return Err(Error::Invalid("BAD_MULTICAST_KEY_CONTEXT"));
+        }
+        let mut aad = b"mesh-multicast-key-message-v1\0".to_vec();
+        aad.extend_from_slice(&self.hash);
+        aad.extend_from_slice(&sender);
+        aad.extend_from_slice(&recipient);
+        aad.push(direction);
+        aad.extend_from_slice(&recipient_boot);
+        aad.extend_from_slice(&epoch.to_be_bytes());
+        aad.extend_from_slice(&context.encode()?);
+        Ok(aad)
+    }
+
+    /// Encrypt a content key for the authenticated E2E peer. This message has
+    /// independent keys, counters and replay state from ordinary DATA. The
+    /// signed outer CONTROL must bind authorization version and expiry.
+    pub fn seal_multicast_key(
+        &self,
+        key: &crate::multicast::protection::ContentKey,
+        context: &crate::multicast::protection::Context,
+        epoch: u32,
+        recipient_boot: [u8; 16],
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        let aad = self.multicast_key_aad(context, epoch, recipient_boot, true)?;
+        if now.saturating_sub(self.born) >= REKEY_SECS {
+            return Err(Error::Invalid("REKEY_REQUIRED"));
+        }
+        let counter = self
+            .multicast_counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(1).filter(|end| *end <= REKEY_PACKETS)
+            })
+            .map_err(|_| Error::Invalid("REKEY_REQUIRED"))?;
+        let mut encrypted = Zeroizing::new(*key.bytes());
+        let tag = self
+            .multicast_send
+            .seal(counter, &aad, &mut encrypted[..])?;
+        let mut out = Vec::with_capacity(56);
+        out.extend_from_slice(&counter.to_be_bytes());
+        out.extend_from_slice(&encrypted[..]);
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+
+    /// Opens an independently authenticated key message, committing replay
+    /// state only after successful authentication.
+    pub fn open_multicast_key(
+        &mut self,
+        bytes: &[u8],
+        context: &crate::multicast::protection::Context,
+        epoch: u32,
+        recipient_boot: [u8; 16],
+    ) -> Result<crate::multicast::protection::ContentKey> {
+        if bytes.len() != 56 {
+            return Err(Error::Invalid("BAD_MULTICAST_KEY_LENGTH"));
+        }
+        let aad = self.multicast_key_aad(context, epoch, recipient_boot, false)?;
+        let counter = u64::from_be_bytes(bytes[..8].try_into().expect("fixed counter"));
+        if counter >= REKEY_PACKETS || !self.multicast_replay.allows(counter) {
+            return Err(Error::Invalid("REPLAY"));
+        }
+        let plaintext = Zeroizing::new(self.multicast_recv.open(counter, &aad, &bytes[8..])?);
+        let mut key = Zeroizing::new([0; 32]);
+        key.copy_from_slice(&plaintext);
+        let key = crate::multicast::protection::ContentKey::from_bytes(key)?;
+        if !self.multicast_replay.commit(counter) {
+            return Err(Error::Invalid("REPLAY"));
+        }
+        Ok(key)
+    }
+
     /// Check both READY capabilities without freezing either one.
     pub fn check_capabilities(&self, fragmentation: bool, bench: bool) -> Result<()> {
         if bench {

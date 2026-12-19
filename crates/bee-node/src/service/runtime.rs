@@ -766,6 +766,7 @@ async fn serve_config(
         aggregate,
         egress,
         multicast,
+        multicast_runtime,
         exposure_enabled,
         authority,
         admin_audit,
@@ -909,6 +910,10 @@ async fn serve_config(
         node.configure_aggregate(config)?;
     }
     node.configure_egress(egress)?;
+    let multicast_port = multicast_runtime.as_ref().map(|config| config.port);
+    if let Some(config) = multicast_runtime {
+        node.configure_multicast(config)?;
+    }
     node.set_path_mode(path_mode)?;
     let service_dir = directory.join("service");
     node.enable_service_plane(&service_dir, initialize, initial, 0)?;
@@ -1003,6 +1008,7 @@ async fn serve_config(
         Ok((bridge, guest))
     })?;
     bridge.set_local_multicast(multicast);
+    bridge.set_multicast_port(multicast_port);
     let tun_name = bridge.tun_name().map(str::to_owned);
     // 自有 TUN 属于硬禁止档：显式声明也不能把它当作出口。
     if let Some(name) = &tun_name
@@ -1198,6 +1204,9 @@ async fn serve_config(
                 peering_route_seen = true;
             }
             bridge.pump(&mut node, wall, now)?;
+            if node.multicast_enabled() {
+                node.multicast_tick(wall, now)?;
+            }
             node.drain_egress(wall, now)?;
             for event in establish(&mut node, wall, now, &mut establishing) {
                 // A closed stdout must not stop the next establishment attempt.
@@ -1308,6 +1317,7 @@ async fn serve_config(
                             "peers":peers,
                             "bridge":bridge.stats,
                             "egress":node.egress_stats(now),
+                            "multicast":node.multicast_status(now),
                             "mesh":mesh_status(&node),
                             "capability":capability_status(&node),
                             "scheduler":scheduler_status(&node,now,&paths),
@@ -1449,6 +1459,9 @@ async fn serve_config(
             if let Some(egress) = node.egress_delay(now) {
                 delay = delay.min(egress);
             };
+            if node.multicast_enabled() {
+                delay = delay.min(Duration::from_millis(50));
+            }
             if let Some(server) = &dns {
                 dns_published.publish(&node, server, running::dns_listeners(&node, &proxies));
             }
@@ -1536,7 +1549,7 @@ async fn serve_config(
     service_cleanup?;
     let now = start.elapsed().as_millis() as u64;
     stopped_event = Some(
-        json!({"event":"stopped","scheduler":scheduler_status(&node,now,&node.mesh_path_views(now)),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":path_metrics(&node),"bridge":bridge.stats,"egress":node.egress_stats(now),"mesh":mesh_status(&node)}),
+        json!({"event":"stopped","scheduler":scheduler_status(&node,now,&node.mesh_path_views(now)),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":path_metrics(&node),"bridge":bridge.stats,"egress":node.egress_stats(now),"multicast":node.multicast_status(now),"mesh":mesh_status(&node)}),
     );
     Ok(())
     }.await;

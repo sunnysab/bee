@@ -28,6 +28,13 @@ pub(crate) fn network_scope(network: NetworkId) -> [u8; 32] {
     out[..6].copy_from_slice(&network);
     out
 }
+/// 同一份签名 UDP READY 内协商的能力，不能从其他会话继承。
+pub struct MulticastReady {
+    pub boot: [u8; 16],
+    pub bench: bool,
+    pub pmtu: Option<u16>,
+}
+
 pub struct ControlSender {
     // shortcut: sequence is in-memory for ephemeral lab identities; persist it before reusing durable identities.
     next: u64,
@@ -287,6 +294,34 @@ impl ControlSender {
         )
     }
 
+    /// 组播仅使用 UDP；把能力与握手身份放在同一签名范围内。
+    pub fn encode_multicast_ready(
+        &mut self,
+        identity: &Identity,
+        network: NetworkId,
+        recipient: NodeId,
+        payload: &Payload,
+        now: u64,
+        capabilities: MulticastReady,
+    ) -> Result<Vec<u8>> {
+        let limit = UDP_MAX;
+        let p = payload.encode_session_ready_with_multicast(
+            capabilities.boot,
+            capabilities.bench,
+            capabilities.pmtu,
+        )?;
+        let slot = self.next_id()?;
+        encode_body(
+            identity,
+            network_scope(network),
+            recipient,
+            (payload.code(), &p),
+            now,
+            slot,
+            limit,
+        )
+    }
+
     /// One sequence reservation and one random message id for either encoding.
     fn next_id(&mut self) -> Result<(PathId, u64)> {
         if self.next >= self.end {
@@ -338,12 +373,18 @@ fn encode_body(
     if announce != (recipient == [0; 32]) {
         return Err(Error::Invalid("BAD_CONTROL_RECIPIENT"));
     }
-    if CONTROL_OVERHEAD + p.len() > limit.min(STREAM_MAX) {
+    let multicast = code == bee_wire::control::multicast::MESSAGE_TYPE;
+    let limit = if multicast {
+        limit.min(UDP_MAX)
+    } else {
+        limit.min(STREAM_MAX)
+    };
+    if CONTROL_OVERHEAD + p.len() > limit {
         return Err(Error::Invalid("CONTROL_TOO_LARGE"));
     }
     let body_len = BODY_MIN + p.len();
     let mut out = b"CTRL".to_vec();
-    out.extend([1, code, 8]);
+    out.extend([1, code, if multicast { 1 } else { 8 }]);
     out.extend((body_len as u16).to_be_bytes());
     out.extend(id);
     out.extend(network);
@@ -351,7 +392,11 @@ fn encode_body(
     out.extend(recipient);
     out.extend(sequence.to_be_bytes());
     out.extend(now.to_be_bytes());
-    out.extend(now.saturating_add(60).to_be_bytes());
+    // 组播是单跳周期声明，旧反馈不能长时间占用单播共享的重放记录。
+    out.extend(
+        now.saturating_add(if multicast { 5 } else { 60 })
+            .to_be_bytes(),
+    );
     out.extend((p.len() as u16).to_be_bytes());
     out.extend(p);
     let input = signature_input(&out)?;
@@ -460,6 +505,8 @@ pub(crate) fn check_freshness(parsed: &SignedFrame<'_>, now: u64) -> Result<()> 
         || parsed.issued > now.saturating_add(FUTURE_ISSUE_SKEW_SECS)
         || parsed.expires <= parsed.issued
         || parsed.expires - parsed.issued > 300
+        || (parsed.header.message_type == bee_wire::control::multicast::MESSAGE_TYPE
+            && (parsed.expires - parsed.issued > 5 || parsed.expires > now.saturating_add(6)))
     {
         return Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"));
     }

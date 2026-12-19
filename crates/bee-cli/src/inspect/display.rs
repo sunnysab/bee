@@ -221,6 +221,13 @@ pub(super) fn show(
         None => writeln!(out, "  治理 DNS 名与域  不可用")?,
     }
     show_dataplane(&view.platform, out)?;
+    if let Some(enabled) = view
+        .multicast
+        .and_then(|status| status.get("enabled"))
+        .and_then(Value::as_bool)
+    {
+        writeln!(out, "  组播  {}", if enabled { "已启用" } else { "未启用" })?;
+    }
     writeln!(
         out,
         "  网桥  读取={} 写入={} 丢弃={} 已发送={} 排队={}",

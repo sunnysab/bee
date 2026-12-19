@@ -22,6 +22,7 @@ pub const DATA_FRAME_MAX: usize = 1472;
 #[derive(Debug, PartialEq, Eq)]
 pub enum FrameKind {
     Data,
+    Multicast,
     Control,
     Cookie,
     Stun,
@@ -59,7 +60,9 @@ pub fn classify_with_stun(frame: &[u8], expected_transaction: Option<&[u8; 12]>)
             return FrameKind::Stun;
         }
     }
-    if matches!(
+    if frame.first() == Some(&multicast::DATA_PREFIX) {
+        FrameKind::Multicast
+    } else if matches!(
         frame.first(),
         Some(&DATA_PREFIX) | Some(&fragment::DATA_PREFIX)
     ) {
@@ -138,6 +141,13 @@ mod demux_tests {
         assert_eq!(classify_with_stun(&frame, Some(&[7; 12])), FrameKind::Stun);
         frame[4] ^= 1;
         assert_eq!(classify_with_stun(&frame, Some(&[7; 12])), FrameKind::Data);
+        let frame = stun(0x1301);
+        assert_eq!(classify(&frame), FrameKind::Multicast);
+        assert_eq!(
+            classify_with_stun(&frame, Some(&[8; 12])),
+            FrameKind::Multicast
+        );
+        assert_eq!(classify_with_stun(&frame, Some(&[7; 12])), FrameKind::Stun);
     }
 
     #[test]

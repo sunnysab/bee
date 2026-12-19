@@ -160,6 +160,8 @@ struct Document<'a> {
     native: Native,
     bridge: &'a Value,
     mesh: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    multicast: Option<&'a Value>,
     scheduler: SchedulerStats<'a>,
     paths: Vec<PathStats<'a>>,
     members_detail: Vec<MemberStats<'a>>,
@@ -232,6 +234,7 @@ fn document<'a>(view: &'a StatusView, snapshot: &'a Snapshot<'_>) -> Document<'a
         },
         bridge: view.bridge,
         mesh: view.mesh,
+        multicast: view.multicast,
         scheduler: SchedulerStats {
             mode: view.mode.unwrap_or("none"),
             paths_total: view.paths_total,

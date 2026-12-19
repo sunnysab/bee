@@ -339,6 +339,7 @@ fn field_at(payload: &Payload, mut offset: usize) -> &'static str {
     // Only used on failure: identify the changed wire field, including variable
     // sections, without dumping a 65 KiB noise message as diagnostic context.
     let fields = match payload {
+        Payload::Multicast(_) => return "multicast payload",
         Payload::Punch { entries, .. } => vec![
             ("id", 16),
             ("generation", 8),

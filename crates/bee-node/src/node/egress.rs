@@ -15,6 +15,7 @@ const MAX_QUEUE_ITEMS: usize = 256;
 const MAX_QUEUE_BYTES: usize = 512 * 1024;
 const MAX_QUEUE_OWNERS: usize = 128;
 const MAX_OWNER_ITEMS: usize = 64;
+const MAX_MULTICAST_CHILD_ITEMS: usize = 8;
 const DATA_QUEUE_AGE_MS: u64 = 5_000;
 const CONTROL_QUEUE_AGE_MS: u64 = 1_000;
 const DRAIN_BATCH: usize = 64;
@@ -26,11 +27,16 @@ const WIRE_IPV6_OVERHEAD: usize = 48;
 struct OwnerKey {
     class: EgressClass,
     id: NodeId,
+    multicast: bool,
 }
 
 impl OwnerKey {
     fn new(class: EgressClass, id: NodeId) -> Self {
-        Self { class, id }
+        Self {
+            class,
+            id,
+            multicast: false,
+        }
     }
 
     fn index(self) -> usize {
@@ -64,6 +70,12 @@ pub(super) enum FrameContext {
         endpoint: Endpoint,
         expires_wall: Option<u64>,
     },
+    #[cfg(target_os = "linux")]
+    Multicast {
+        next: NodeId,
+        endpoint: Endpoint,
+        guard: super::multicast::Guard,
+    },
 }
 
 impl FrameContext {
@@ -72,6 +84,8 @@ impl FrameContext {
             Self::SourcePath { endpoint, .. }
             | Self::Relay { endpoint, .. }
             | Self::Control { endpoint, .. } => endpoint,
+            #[cfg(target_os = "linux")]
+            Self::Multicast { endpoint, .. } => endpoint,
         }
     }
 
@@ -83,6 +97,8 @@ impl FrameContext {
                 Action::Deliver { .. } => [0; 32],
             },
             Self::Control { next, .. } => next,
+            #[cfg(target_os = "linux")]
+            Self::Multicast { next, .. } => next,
         }
     }
 
@@ -94,6 +110,8 @@ impl FrameContext {
                 Action::Deliver { .. } => None,
             },
             Self::Control { .. } => None,
+            #[cfg(target_os = "linux")]
+            Self::Multicast { .. } => None,
         }
     }
 
@@ -102,6 +120,14 @@ impl FrameContext {
             Self::SourcePath { .. } => EgressClass::Local,
             Self::Relay { .. } => EgressClass::Relay,
             Self::Control { .. } => EgressClass::Control,
+            #[cfg(target_os = "linux")]
+            Self::Multicast { guard, .. } => {
+                if guard.relay {
+                    EgressClass::Relay
+                } else {
+                    EgressClass::Local
+                }
+            }
         }
     }
 
@@ -109,6 +135,12 @@ impl FrameContext {
         match self {
             Self::SourcePath { .. } | Self::Control { .. } => OwnerKey::new(self.class(), local),
             Self::Relay { ingress, .. } => OwnerKey::new(EgressClass::Relay, ingress),
+            #[cfg(target_os = "linux")]
+            Self::Multicast { guard, .. } => OwnerKey {
+                class: self.class(),
+                id: guard.key.publisher,
+                multicast: true,
+            },
         }
     }
 
@@ -200,11 +232,19 @@ impl Egress {
                 bee_core::TransportError::EgressQueueOwnerLimited,
             ));
         }
-        if self
-            .owners
-            .get(&owner)
-            .is_some_and(|queue| queue.frames.len() >= MAX_OWNER_ITEMS)
-        {
+        if self.owners.get(&owner).is_some_and(|queue| {
+            queue.frames.len() >= MAX_OWNER_ITEMS
+                || (owner.multicast
+                    && queue
+                        .frames
+                        .iter()
+                        .filter(|frame| {
+                            frame.context.next() == context.next()
+                                && frame.context.endpoint() == endpoint
+                        })
+                        .count()
+                        >= MAX_MULTICAST_CHILD_ITEMS)
+        }) {
             self.budget.note_queue_full();
             return Err(Error::Transport(
                 bee_core::TransportError::EgressOwnerQueueFull,
@@ -221,6 +261,11 @@ impl Egress {
         } else {
             DATA_QUEUE_AGE_MS
         });
+        #[cfg(target_os = "linux")]
+        let expires_at = match context {
+            FrameContext::Multicast { guard, .. } => expires_at.min(guard.expires),
+            _ => expires_at,
+        };
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         let frame = QueuedFrame {
@@ -282,6 +327,14 @@ impl Egress {
             }
         }
         out
+    }
+
+    fn frame(&self, owner: OwnerKey, seq: u64) -> Option<&QueuedFrame> {
+        self.owners
+            .get(&owner)?
+            .frames
+            .iter()
+            .find(|frame| frame.seq == seq)
     }
 
     fn contains(&self, owner: OwnerKey, seq: u64) -> bool {
@@ -363,7 +416,12 @@ impl Egress {
         }
     }
 
-    fn try_class(&mut self, class: EgressClass, now: u64) -> Option<Candidate> {
+    fn try_class(
+        &mut self,
+        class: EgressClass,
+        now: u64,
+        blocked: &[(NodeId, Endpoint)],
+    ) -> Option<Candidate> {
         let idx = match class {
             EgressClass::Control => 0,
             EgressClass::Local => 1,
@@ -377,9 +435,16 @@ impl Egress {
                 attempts -= 1;
                 continue;
             };
-            let Some(front) = queue.frames.front() else {
-                self.owners.remove(&owner);
-                self.active[idx].pop_front();
+            let Some(front) = queue.frames.iter().find(|frame| {
+                !owner.multicast
+                    || !blocked.contains(&(frame.context.next(), frame.context.endpoint()))
+            }) else {
+                if queue.frames.is_empty() {
+                    self.owners.remove(&owner);
+                    self.active[idx].pop_front();
+                } else {
+                    self.active[idx].rotate_left(1);
+                }
                 attempts -= 1;
                 continue;
             };
@@ -410,8 +475,8 @@ impl Egress {
         None
     }
 
-    fn choose(&mut self, now: u64) -> Option<Candidate> {
-        if let Some(candidate) = self.try_class(EgressClass::Control, now) {
+    fn choose(&mut self, now: u64, blocked: &[(NodeId, Endpoint)]) -> Option<Candidate> {
+        if let Some(candidate) = self.try_class(EgressClass::Control, now, blocked) {
             return Some(candidate);
         }
         let order = if self.class_turn {
@@ -420,28 +485,35 @@ impl Egress {
             [EgressClass::Local, EgressClass::Relay]
         };
         for class in order {
-            if let Some(candidate) = self.try_class(class, now) {
+            if let Some(candidate) = self.try_class(class, now, blocked) {
                 return Some(candidate);
             }
         }
         None
     }
 
-    fn pop_front(&mut self, owner: OwnerKey) -> Option<QueuedFrame> {
+    fn pop_front(&mut self, owner: OwnerKey, seq: u64) -> Option<QueuedFrame> {
         let idx = owner.index();
-        let (frame, empty) = {
+        let (frame, empty, rotate) = {
             let queue = self.owners.get_mut(&owner)?;
-            let frame = queue.frames.pop_front()?;
+            let index = queue.frames.iter().position(|frame| frame.seq == seq)?;
+            let frame = queue.frames.remove(index)?;
             let empty = queue.frames.is_empty();
+            let rotate = queue
+                .frames
+                .front()
+                .is_some_and(|next| queue.deficit < next.wire_cost as u64);
             if empty {
                 queue.deficit = 0;
             }
-            (frame, empty)
+            (frame, empty, rotate)
         };
         self.budget.note_dequeued(frame.memory, 1);
         if empty {
             self.owners.remove(&owner);
             self.active[idx].retain(|key| *key != owner);
+        } else if rotate {
+            self.active[idx].rotate_left(1);
         }
         if owner.class != EgressClass::Control {
             self.class_turn = !self.class_turn;
@@ -487,12 +559,17 @@ impl Egress {
             let Some(frame) = queue.frames.front() else {
                 continue;
             };
+            if let Some(expiry) = queue.frames.iter().map(|frame| frame.expires_at).min() {
+                wake = Some(wake.map_or(expiry, |old| old.min(expiry)));
+            }
             if frame.expires_at <= now {
                 wake = Some(wake.map_or(now, |old| old.min(now)));
                 continue;
             }
             let class_wake = self.budget.wake_for(owner.class, frame.wire_cost, now);
-            let due = class_wake.unwrap_or(now.saturating_add(DATA_QUEUE_AGE_MS));
+            let due = class_wake
+                .unwrap_or(now.saturating_add(DATA_QUEUE_AGE_MS))
+                .min(frame.expires_at);
             wake = Some(wake.map_or(due, |old| old.min(due)));
         }
         wake
@@ -547,12 +624,8 @@ impl Node {
             .map(|view| view.version.load(Ordering::Acquire))
     }
 
-    fn validate_queued_frame(
-        &self,
-        context: FrameContext,
-        frame_len: usize,
-        now: u64,
-    ) -> Result<()> {
+    fn validate_queued_frame(&self, context: FrameContext, frame: &[u8], now: u64) -> Result<()> {
+        let frame_len = frame.len();
         let endpoint = context.endpoint();
         if endpoint.tcp {
             return Err(Error::Transport(bee_core::TransportError::EgressUdpOnly));
@@ -694,7 +767,25 @@ impl Node {
                 }
                 Ok(())
             }
+            #[cfg(target_os = "linux")]
+            FrameContext::Multicast {
+                next,
+                endpoint,
+                guard,
+            } => {
+                self.validate_multicast_send(guard, next, endpoint, frame, now)?;
+                if frame_len > self.outbound_budget(next, endpoint, now)? {
+                    return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
+                }
+                Ok(())
+            }
             FrameContext::Control { next, .. } => {
+                #[cfg(target_os = "linux")]
+                if frame.starts_with(b"CTRL")
+                    && frame.get(5) == Some(&bee_wire::control::multicast::MESSAGE_TYPE)
+                {
+                    self.validate_multicast_control(next, frame, now)?;
+                }
                 self.trust.member(&self.id())?;
                 self.trust.member(&next)?;
                 #[cfg(any(target_os = "linux", windows))]
@@ -725,7 +816,7 @@ impl Node {
         let mut expired = 0u64;
         let mut invalidated = 0u64;
         let samples = self.egress.snapshot();
-        for (owner, seq, frame_len, context) in samples {
+        for (owner, seq, _frame_len, context) in samples {
             if !self.egress.contains(owner, seq) {
                 continue;
             }
@@ -738,7 +829,11 @@ impl Node {
                 }
                 continue;
             }
-            if let Err(error) = self.validate_queued_frame(context, frame_len, now)
+            let validation = self
+                .egress
+                .frame(owner, seq)
+                .map(|frame| self.validate_queued_frame(context, &frame.bytes, now));
+            if let Some(Err(error)) = validation
                 && self.egress.remove_seq(owner, seq)
             {
                 invalidated += 1;
@@ -770,11 +865,12 @@ impl Node {
         }
         self.clock_ms = now;
         self.purge_egress(wall, now);
+        let mut blocked = Vec::new();
         for _ in 0..DRAIN_BATCH {
-            let Some(candidate) = self.egress.choose(now) else {
+            let Some(candidate) = self.egress.choose(now, &blocked) else {
                 break;
             };
-            let Some(frame) = self.egress.pop_front(candidate.owner) else {
+            let Some(frame) = self.egress.pop_front(candidate.owner, candidate.seq) else {
                 continue;
             };
             if frame.seq != candidate.seq || now >= frame.expires_at {
@@ -789,7 +885,7 @@ impl Node {
                 self.egress.budget.note_expired(1);
                 continue;
             }
-            if let Err(error) = self.validate_queued_frame(frame.context, frame.bytes.len(), now) {
+            if let Err(error) = self.validate_queued_frame(frame.context, &frame.bytes, now) {
                 self.egress.budget.note_invalidated(1);
                 self.record_drop(error);
                 continue;
@@ -799,7 +895,19 @@ impl Node {
             let data = frame.context.data();
             let class = candidate.owner.class;
             let wire_cost = candidate.wire_cost;
-            let result = self.transmit_wire_checked(next, endpoint, &frame.bytes, now, data, true);
+            let result = self
+                .transmit_frames_core(
+                    next,
+                    endpoint,
+                    super::send::FrameSend {
+                        frames: &[&frame.bytes],
+                        data,
+                        context: Some(frame.context),
+                        bypass: true,
+                    },
+                    now,
+                )
+                .map(|outcome| outcome.sent);
             match result {
                 Ok(sent) if sent > 0 => {
                     self.egress.budget.commit(class, wire_cost, now);
@@ -812,6 +920,10 @@ impl Node {
                             self.telemetry.add(telemetry::Counter::ForwardedPackets, 1);
                         }
                         FrameContext::Control { .. } => {}
+                        #[cfg(target_os = "linux")]
+                        FrameContext::Multicast { guard, next, .. } => {
+                            self.note_multicast_sent(guard, next, wire_cost, now);
+                        }
                     }
                 }
                 Err(Error::Io(error))
@@ -819,8 +931,14 @@ impl Node {
                         || error.kind() == std::io::ErrorKind::Interrupted =>
                 {
                     self.egress.budget.note_would_block();
+                    let multicast = candidate.owner.multicast;
+                    if multicast {
+                        blocked.push((next, endpoint));
+                    }
                     self.egress.requeue_front(candidate.owner, frame);
-                    break;
+                    if !multicast {
+                        break;
+                    }
                 }
                 Err(error) => {
                     self.egress.budget.note_dropped();

@@ -1,5 +1,5 @@
-//! 单个 UDP CONTROL 载荷的候选格式。网络、发送者、接收者和消息序号取自已验签信封。
-//! 这里不启用信封类型，也不替代治理、邻接、租约和计划资源检查。
+//! 单个 UDP CONTROL 载荷。身份和消息序号取自已验签信封。
+//! 解码不替代治理、邻接、租约和计划资源检查。
 use super::{ControlError, Cursor, UDP_PAYLOAD_MAX, invalid};
 use crate::{DATA_FRAME_MAX, DATA_FRAME_MIN};
 use std::net::IpAddr;
@@ -17,6 +17,7 @@ pub struct Control {
     pub publisher: [u8; 32],
     pub publisher_boot: [u8; 16],
     pub source: IpAddr,
+    /// IPv4 broadcast candidates require validation against the configured network prefix.
     pub group: IpAddr,
     pub protocol: u8,
     pub flow_tag: u32,
@@ -72,6 +73,8 @@ pub enum Message {
     },
     Withdraw(Subscription),
     Capacity {
+        subscriber_boot: [u8; 16],
+        relay: bool,
         egress_bps: u64,
         relay_bps: u64,
         lease_ms: u32,
@@ -80,6 +83,7 @@ pub enum Message {
     Ready {
         version: u64,
         tree: u8,
+        label: u16,
         lease_ms: u32,
     },
     Reject {
@@ -99,6 +103,23 @@ pub enum Message {
         tree: u8,
         delivered_bytes: u64,
         lost_packets: u32,
+        queue_ms: u32,
+    },
+    Key {
+        version: u64,
+        content_epoch: u32,
+        session: [u8; 16],
+        sealed: Vec<u8>,
+    },
+    Activated {
+        version: u64,
+    },
+    Link {
+        peer: [u8; 32],
+        adjacency_epoch: [u8; 16],
+        frame_budget: u16,
+        ipv6: bool,
+        lease_ms: u32,
     },
 }
 
@@ -175,7 +196,8 @@ impl LocalPlan {
             && self.wire_bps_per_child != 0
             && (DATA_FRAME_MIN..=DATA_FRAME_MAX).contains(&usize::from(self.frame_budget))
             && (self.local_delivery || !self.children.is_empty())
-            && self.parent.valid()
+            && self.parent.peer != [0; 32]
+            && self.parent.adjacency_epoch != [0; 16]
             && self.children.len() <= MAX_CHILDREN
             && self.children.iter().enumerate().all(|(i, link)| {
                 link.valid()
@@ -189,12 +211,14 @@ impl LocalPlan {
 
 impl Control {
     /// 编解码共享同一组字段约束；先限制列表，再计算精确的 UDP 载荷长度。
-    fn layout(&self) -> Result<(u8, usize), ControlError> {
+    pub(super) fn layout(&self) -> Result<(u8, usize), ControlError> {
         use Message::*;
         if self.publisher == [0; 32]
             || self.publisher_boot == [0; 16]
             || !valid_source(self.source)
-            || !self.group.is_multicast()
+            || !(self.group.is_multicast()
+                || matches!(self.group, IpAddr::V4(v) if !v.is_unspecified()))
+            || self.protocol != 17
             || self.source.is_ipv4() != self.group.is_ipv4()
         {
             return Err(invalid("multicast flow"));
@@ -229,20 +253,52 @@ impl Control {
                 lease_ms,
             } if subscription.valid() && *lease_ms != 0 => (3, SUBSCRIPTION_LEN + 4),
             Withdraw(s) if s.valid() => (4, SUBSCRIPTION_LEN),
-            Capacity { lease_ms, .. } if *lease_ms != 0 => (5, 20),
+            Capacity {
+                subscriber_boot,
+                lease_ms,
+                ..
+            } if *subscriber_boot != [0; 16] && *lease_ms != 0 => (5, 37),
             Install(p) if p.valid() => (6, 31 + (1 + p.children.len()) * LINK_LEN),
             Ready {
                 version,
                 tree,
+                label,
                 lease_ms,
-            } if *version != 0 && *tree < 16 && *lease_ms != 0 => (7, 13),
+            } if *version != 0 && *tree < 16 && *label != 0 && *lease_ms != 0 => (7, 15),
             Reject { request_id, reason } if *request_id != [0; 16] && *reason != 0 => (8, 18),
             Activate {
                 version,
                 content_epoch,
             } if *version != 0 && *content_epoch != 0 => (9, 12),
             Retire { version, reason } if *version != 0 && *reason != 0 => (10, 10),
-            Feedback { version, tree, .. } if *version != 0 && *tree < 16 => (11, 21),
+            Feedback { version, tree, .. } if *version != 0 && *tree < 16 => (11, 25),
+            Key {
+                version,
+                content_epoch,
+                session,
+                sealed,
+            } if *version != 0
+                && *content_epoch != 0
+                && *session != [0; 16]
+                && !sealed.is_empty()
+                && sealed.len() <= 256 =>
+            {
+                (12, 30 + sealed.len())
+            }
+            Activated { version } if *version != 0 => (13, 8),
+            Link {
+                peer,
+                adjacency_epoch,
+                frame_budget,
+                lease_ms,
+                ..
+            } if *peer != [0; 32]
+                && *adjacency_epoch != [0; 16]
+                && (DATA_FRAME_MIN..=DATA_FRAME_MAX).contains(&usize::from(*frame_budget))
+                && *lease_ms != 0 =>
+            {
+                (14, 55)
+            }
             _ => return Err(invalid("multicast message")),
         };
         // 版本、子类型、流身份、空扩展长度。
@@ -296,10 +352,14 @@ impl Control {
             }
             Withdraw(s) => s.put(&mut out),
             Capacity {
+                subscriber_boot,
+                relay,
                 egress_bps,
                 relay_bps,
                 lease_ms,
             } => {
+                out.extend(subscriber_boot);
+                out.push(u8::from(*relay));
                 out.extend(egress_bps.to_be_bytes());
                 out.extend(relay_bps.to_be_bytes());
                 out.extend(lease_ms.to_be_bytes());
@@ -322,10 +382,12 @@ impl Control {
             Ready {
                 version,
                 tree,
+                label,
                 lease_ms,
             } => {
                 out.extend(version.to_be_bytes());
                 out.push(*tree);
+                out.extend(label.to_be_bytes());
                 out.extend(lease_ms.to_be_bytes());
             }
             Reject { request_id, reason } => {
@@ -348,11 +410,39 @@ impl Control {
                 tree,
                 delivered_bytes,
                 lost_packets,
+                queue_ms,
             } => {
                 out.extend(version.to_be_bytes());
                 out.push(*tree);
                 out.extend(delivered_bytes.to_be_bytes());
                 out.extend(lost_packets.to_be_bytes());
+                out.extend(queue_ms.to_be_bytes());
+            }
+            Key {
+                version,
+                content_epoch,
+                session,
+                sealed,
+            } => {
+                out.extend(version.to_be_bytes());
+                out.extend(content_epoch.to_be_bytes());
+                out.extend(session);
+                out.extend((sealed.len() as u16).to_be_bytes());
+                out.extend(sealed);
+            }
+            Activated { version } => out.extend(version.to_be_bytes()),
+            Link {
+                peer,
+                adjacency_epoch,
+                frame_budget,
+                ipv6,
+                lease_ms,
+            } => {
+                out.extend(peer);
+                out.extend(adjacency_epoch);
+                out.extend(frame_budget.to_be_bytes());
+                out.push(u8::from(*ipv6));
+                out.extend(lease_ms.to_be_bytes());
             }
         }
         out.extend(0u16.to_be_bytes());
@@ -407,6 +497,8 @@ impl Control {
             },
             4 => Withdraw(Subscription::read(&mut c)?),
             5 => Capacity {
+                subscriber_boot: c.array()?,
+                relay: flag(&mut c)?,
                 egress_bps: c.u64()?,
                 relay_bps: c.u64()?,
                 lease_ms: c.u32()?,
@@ -420,13 +512,13 @@ impl Control {
                 let wire_bps_per_child = c.u64()?;
                 let frame_budget = c.u16()?;
                 let local_delivery = flag(&mut c)?;
-                let parent = Link::read(&mut c)?;
+                let parent = self::Link::read(&mut c)?;
                 let n = usize::from(c.u8()?);
                 if n > MAX_CHILDREN {
                     return Err(invalid("multicast fanout"));
                 }
                 let children = (0..n)
-                    .map(|_| Link::read(&mut c))
+                    .map(|_| self::Link::read(&mut c))
                     .collect::<Result<_, _>>()?;
                 Install(LocalPlan {
                     version,
@@ -444,6 +536,7 @@ impl Control {
             7 => Ready {
                 version: c.u64()?,
                 tree: c.u8()?,
+                label: c.u16()?,
                 lease_ms: c.u32()?,
             },
             8 => Reject {
@@ -463,6 +556,30 @@ impl Control {
                 tree: c.u8()?,
                 delivered_bytes: c.u64()?,
                 lost_packets: c.u32()?,
+                queue_ms: c.u32()?,
+            },
+            12 => {
+                let version = c.u64()?;
+                let content_epoch = c.u32()?;
+                let session = c.array()?;
+                let len = usize::from(c.u16()?);
+                if len == 0 || len > 256 {
+                    return Err(invalid("multicast sealed key length"));
+                }
+                Key {
+                    version,
+                    content_epoch,
+                    session,
+                    sealed: c.take(len)?.to_vec(),
+                }
+            }
+            13 => Activated { version: c.u64()? },
+            14 => Link {
+                peer: c.array()?,
+                adjacency_epoch: c.array()?,
+                frame_budget: c.u16()?,
+                ipv6: flag(&mut c)?,
+                lease_ms: c.u32()?,
             },
             _ => return Err(ControlError::UnknownCode(code)),
         };

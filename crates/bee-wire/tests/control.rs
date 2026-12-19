@@ -844,8 +844,8 @@ fn unknown_tlv_handling() {
     let mut bytes = ack.encode().unwrap();
     // Unknown non-critical TLVs are skipped and dropped on re-encode.
     bytes[17..19].copy_from_slice(&10u16.to_be_bytes());
-    bytes.extend([0x00, 0x06, 0x00, 0x02, 0xde, 0xad]);
-    bytes.extend([0x00, 0x07, 0x00, 0x00]);
+    bytes.extend([0x00, 0x07, 0x00, 0x02, 0xde, 0xad]);
+    bytes.extend([0x00, 0x08, 0x00, 0x00]);
     let decoded = Payload::decode(0x0f, &bytes).unwrap();
     assert_eq!(decoded, ack);
     assert_eq!(decoded.encode().unwrap(), ack.encode().unwrap());

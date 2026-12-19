@@ -316,6 +316,7 @@ struct StatusView<'a> {
     platform: PlatformStatus,
     bridge: &'a Value,
     mesh: &'a Value,
+    multicast: Option<&'a Value>,
     native: bool,
     native_closed: bool,
     /// 只读取节点报告的传输策略，不从原生传输能力推断。
@@ -424,6 +425,7 @@ impl<'a> StatusView<'a> {
             platform,
             bridge,
             mesh,
+            multicast: status.get("multicast").filter(|value| value.is_object()),
             native: flag(capability, "native", code)?,
             native_closed: flag(capability, "closed", code)?,
             // 缺字段的旧 daemon 只报告它确实提供了什么：没有 `policy` 就说 `unknown`，

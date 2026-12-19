@@ -9,6 +9,8 @@ mod ingress;
 mod kernel_endpoint;
 mod lifecycle;
 pub(crate) mod member_firewall;
+#[cfg(target_os = "linux")]
+pub(crate) mod multicast;
 mod neighbor;
 mod path;
 mod poll;
@@ -253,6 +255,8 @@ pub struct Node {
     pub(crate) clock_ms: u64,
     pub(crate) packet_acl_epoch: u64,
     pub(crate) egress: egress::Egress,
+    #[cfg(target_os = "linux")]
+    pub(crate) multicast: Option<Box<multicast::State>>,
     pub(crate) output: Bucket,
     pub(crate) path_runtime: PathPolicyRuntime,
     pub stats: Stats,

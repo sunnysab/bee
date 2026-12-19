@@ -106,10 +106,15 @@ impl Node {
         address: SocketAddr,
         payload: UdpPayload<'_>,
     ) -> Result<usize> {
+        let bytes = payload.bytes();
+        if classify(bytes) == FrameKind::Multicast {
+            return Err(Error::Transport(
+                bee_core::TransportError::EgressUnsupportedDirectData,
+            ));
+        }
         if !self.egress.enabled() {
             return self.send_udp_frame_raw(index, peer, address, payload);
         }
-        let bytes = payload.bytes();
         if classify(bytes) == FrameKind::Data {
             return Err(Error::Transport(
                 bee_core::TransportError::EgressUnsupportedDirectData,
@@ -180,6 +185,32 @@ impl Node {
             now,
         )
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn send_multicast_frame(
+        &mut self,
+        next: NodeId,
+        endpoint: Endpoint,
+        bytes: &[u8],
+        guard: super::multicast::Guard,
+        now: u64,
+    ) -> Result<TransmitOutcome> {
+        self.transmit_frames_core(
+            next,
+            endpoint,
+            FrameSend {
+                frames: &[bytes],
+                data: None,
+                context: Some(FrameContext::Multicast {
+                    next,
+                    endpoint,
+                    guard,
+                }),
+                bypass: false,
+            },
+            now,
+        )
+    }
+
     pub(crate) fn transmit_on(
         &mut self,
         next: NodeId,
@@ -242,6 +273,10 @@ impl Node {
             self.trust
                 .member(&bee_core::identity::node_id(frame.origin_public))?;
             let expires = frame.expires;
+            #[cfg(target_os = "linux")]
+            if frame.header.message_type == bee_wire::control::multicast::MESSAGE_TYPE {
+                self.validate_multicast_control(next, bytes, now)?;
+            }
             #[cfg(any(target_os = "linux", windows))]
             let publication = {
                 if let Ok(Payload::Autonomy { record }) =
@@ -298,7 +333,7 @@ impl Node {
                 .send
                 .verify_pmtu(packet.authenticated_bytes(), packet.mac())?;
         }
-        if kind == FrameKind::Data {
+        if matches!(kind, FrameKind::Data | FrameKind::Multicast) {
             let budget = self.outbound_budget(next, endpoint, now)?;
             if bytes.len() > budget {
                 return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
@@ -346,14 +381,15 @@ impl Node {
                         None
                     }
                 }
-                FrameKind::Control | FrameKind::Cookie | FrameKind::Stun | FrameKind::Unknown => {
-                    None
-                }
+                FrameKind::Multicast
+                | FrameKind::Control
+                | FrameKind::Cookie
+                | FrameKind::Stun
+                | FrameKind::Unknown => None,
             };
             let payload = match (&kind, mode) {
-                (FrameKind::Data, Some(IngressMode::HopAuth { .. })) => {
-                    UdpPayload::AuthenticatedData(bytes)
-                }
+                (FrameKind::Data, Some(IngressMode::HopAuth { .. }))
+                | (FrameKind::Multicast, _) => UdpPayload::AuthenticatedData(bytes),
                 _ => UdpPayload::Metered(bytes),
             };
             (key, payload)
@@ -395,7 +431,7 @@ impl Node {
                 .neighbors
                 .get_mut(&next)
                 .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-            if kind != FrameKind::Data
+            if !matches!(kind, FrameKind::Data | FrameKind::Multicast)
                 && (!peer.output.take(bytes.len(), now) || !self.output.take(bytes.len(), now))
             {
                 return Err(Error::Transport(bee_core::TransportError::OutputLimited));
@@ -425,7 +461,7 @@ impl Node {
             }
             self.stats.tcp_sent_frames += 1;
         } else {
-            if kind != FrameKind::Data {
+            if !matches!(kind, FrameKind::Data | FrameKind::Multicast) {
                 // A queued asynchronous error for an earlier destination must not abort a
                 // control transaction aimed at a fresh tuple on this unconnected socket.
                 self.drain_udp_errors(endpoint.socket, now, None);
@@ -548,9 +584,55 @@ impl Node {
             bypass,
         } = request;
         self.clock_ms = now;
+        if classify(frames[0]) == FrameKind::Multicast {
+            #[cfg(target_os = "linux")]
+            {
+                let Some(FrameContext::Multicast {
+                    next: expected,
+                    endpoint: expected_endpoint,
+                    guard,
+                }) = context
+                else {
+                    return Err(Error::Invalid("MULTICAST_CONTEXT_REQUIRED"));
+                };
+                if endpoint.tcp
+                    || expected != next
+                    || expected_endpoint != endpoint
+                    || self.dataplane.is_some_and(|selection| selection.kernel())
+                {
+                    return Err(Error::Transport(
+                        bee_core::TransportError::EgressUnsupportedBackend,
+                    ));
+                }
+                if !self.egress.enabled() {
+                    return Err(Error::Transport(bee_core::TransportError::EgressDisabled));
+                }
+                self.validate_multicast_send(guard, next, endpoint, frames[0], now)?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err(Error::Transport(
+                bee_core::TransportError::EgressUnsupportedBackend,
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if matches!(context, Some(FrameContext::Multicast { .. }))
+            && classify(frames[0]) != FrameKind::Multicast
+        {
+            return Err(Error::Invalid("MULTICAST_FRAME_REQUIRED"));
+        }
         let prepared = self.prepare_transmit(next, endpoint, frames, now, data)?;
         if !self.egress.enabled() || bypass {
             let sent = self.send_prepared(next, endpoint, frames, now, prepared)?;
+            #[cfg(target_os = "linux")]
+            if !bypass
+                && sent > 0
+                && let Some(FrameContext::Multicast { guard, .. }) = context
+            {
+                let wire_cost = frames[0]
+                    .len()
+                    .saturating_add(if endpoint.address.is_ipv6() { 48 } else { 28 });
+                self.note_multicast_sent(guard, next, wire_cost, now);
+            }
             return Ok(TransmitOutcome { sent, queued: 0 });
         }
         if endpoint.tcp {
@@ -592,6 +674,10 @@ impl Node {
         let sent = self.send_prepared(next, endpoint, frames, now, prepared)?;
         if sent > 0 {
             self.egress.budget.commit(class, cost, now);
+            #[cfg(target_os = "linux")]
+            if let FrameContext::Multicast { guard, .. } = context {
+                self.note_multicast_sent(guard, next, cost, now);
+            }
         }
         Ok(TransmitOutcome { sent, queued: 0 })
     }
@@ -618,28 +704,6 @@ impl Node {
         )
     }
 
-    pub(crate) fn transmit_wire_checked(
-        &mut self,
-        next: NodeId,
-        endpoint: Endpoint,
-        bytes: &[u8],
-        now: u64,
-        data: Option<(PathId, IngressMode)>,
-        bypass: bool,
-    ) -> Result<usize> {
-        let outcome = self.transmit_frames_core(
-            next,
-            endpoint,
-            FrameSend {
-                frames: &[bytes],
-                data,
-                context: None,
-                bypass,
-            },
-            now,
-        )?;
-        Ok(outcome.sent)
-    }
     pub(crate) fn sign_packet(
         &mut self,
         next: NodeId,
@@ -694,7 +758,28 @@ impl Node {
             )?;
         }
         let limit = self.control_carrier_limit(target);
-        let bytes = if announce_bench {
+        #[cfg(target_os = "linux")]
+        let multicast_boot = if !target.tcp && matches!(payload, Payload::SessionReady { .. }) {
+            self.multicast.as_ref().map(|state| state.boot)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let multicast_boot: Option<[u8; 16]> = None;
+        let bytes = if let Some(boot) = multicast_boot {
+            self.signer.encode_multicast_ready(
+                &self.identity,
+                self.trust.network,
+                recipient,
+                payload,
+                wall,
+                bee_core::control::MulticastReady {
+                    boot,
+                    bench: announce_bench,
+                    pmtu: announce_pmtu.then_some(bee_wire::DATA_FRAME_MAX as u16),
+                },
+            )?
+        } else if announce_bench {
             self.signer.encode_session_ready_with_bench_with_limit(
                 &self.identity,
                 self.trust.network,

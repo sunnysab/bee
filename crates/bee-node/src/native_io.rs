@@ -18,7 +18,11 @@ impl<'a> UdpPayload<'a> {
 
     pub(crate) fn charge(self, policy: &dyn TransportPolicy) -> Result<()> {
         match self {
-            Self::AuthenticatedData(bytes) if classify(bytes) == FrameKind::Data => Ok(()),
+            Self::AuthenticatedData(bytes)
+                if matches!(classify(bytes), FrameKind::Data | FrameKind::Multicast) =>
+            {
+                Ok(())
+            }
             _ => policy.charge_datagram(self.bytes().len()),
         }
     }

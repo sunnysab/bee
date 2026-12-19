@@ -199,6 +199,60 @@ impl HopKey {
             .map_err(|_| Error::Invalid("BAD_HOP_MAC"))
     }
 
+    /// Authenticates a multicast frame with a separate domain from unicast.
+    /// The installed label supplies the plan/tree and its generation; callers
+    /// must enforce the expected ingress and a separate replay window.
+    pub fn tag_multicast(
+        &self,
+        frame_without_hop_tag: &[u8],
+        plan: u64,
+        tree: u8,
+    ) -> Result<[u8; HOP_TAG_LEN]> {
+        if plan == 0
+            || tree >= 16
+            || frame_without_hop_tag.len() + HOP_TAG_LEN > bee_wire::DATA_FRAME_MAX
+        {
+            return Err(Error::Invalid("BAD_MULTICAST_HOP_CONTEXT"));
+        }
+        // Structural validation expects the complete frame. Avoid allocating by
+        // checking the fixed header and minimum protected content here.
+        if frame_without_hop_tag.len() < bee_wire::multicast::OVERHEAD - HOP_TAG_LEN + 20
+            || frame_without_hop_tag[0] != bee_wire::multicast::DATA_PREFIX
+            || frame_without_hop_tag[1] == 0
+            || frame_without_hop_tag[2..4] == [0, 0]
+            || frame_without_hop_tag[4..8] == [0, 0, 0, 0]
+        {
+            return Err(Error::Invalid("BAD_MULTICAST_FRAME"));
+        }
+        let tag = mac(
+            &self.key,
+            &[
+                b"mesh-hop-multicast-v1\0",
+                &self.scope.bytes(),
+                &self.epoch,
+                &plan.to_be_bytes(),
+                &[tree],
+                frame_without_hop_tag,
+            ],
+        )
+        .finalize()
+        .into_bytes();
+        Ok(tag[..HOP_TAG_LEN].try_into().expect("fixed tag"))
+    }
+
+    /// Verifies the trailing multicast HopTag in constant time.
+    pub fn verify_multicast(&self, whole_frame: &[u8], plan: u64, tree: u8) -> Result<()> {
+        let (frame, tag) = whole_frame
+            .split_at_checked(whole_frame.len().saturating_sub(HOP_TAG_LEN))
+            .ok_or(Error::Invalid("BAD_HOP_TAG_LENGTH"))?;
+        let expected = self.tag_multicast(frame, plan, tree)?;
+        if expected.as_slice().ct_eq(tag).into() {
+            Ok(())
+        } else {
+            Err(Error::Invalid("BAD_HOP_MAC"))
+        }
+    }
+
     /// Authenticates the entire DATA frame, excluding the HopTag itself.
     pub fn tag(&self, path: PathId, generation: u32, frame: &[u8]) -> Result<[u8; HOP_TAG_LEN]> {
         self.frame_tag(path, generation, frame)

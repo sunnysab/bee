@@ -561,19 +561,30 @@ pub(super) fn parse_egress(value: Option<&Value>) -> Result<Option<EgressConfig>
 }
 pub(super) fn parse_multicast(
     value: Option<&Value>,
-) -> Result<bee_core::multicast::authorization::LocalMulticastSelection> {
+) -> Result<(
+    bee_core::multicast::authorization::LocalMulticastSelection,
+    Option<crate::node::multicast::Config>,
+)> {
     use bee_core::multicast::authorization::{
         LocalMulticastSelection, MAX_LOCAL_GROUPS_PER_ROLE, MulticastRole,
     };
     use bee_core::multicast::membership::is_business_multicast_group;
     let Some(value) = value else {
-        return Ok(LocalMulticastSelection::default());
+        return Ok((LocalMulticastSelection::default(), None));
     };
     let field = Field {
         value,
         path: "$.multicast".into(),
     };
-    field.keys(&["publish", "subscribe", "relay"])?;
+    field.keys(&[
+        "publish",
+        "subscribe",
+        "relay",
+        "rate_bps",
+        "port",
+        "queue_ms",
+        "broadcast",
+    ])?;
     let mut selection = LocalMulticastSelection::default();
     for role in [
         MulticastRole::Publish,
@@ -605,7 +616,62 @@ pub(super) fn parse_multicast(
             }
         }
     }
-    Ok(selection)
+    let enabled = ["rate_bps", "port", "queue_ms", "broadcast"]
+        .iter()
+        .any(|key| field.optional(key).is_some());
+    if !enabled {
+        return Ok((selection, None));
+    }
+    let rate_field = field
+        .optional("rate_bps")
+        .ok_or_else(|| field.error("BAD_MULTICAST_RATE"))?;
+    let rate_bps = rate_field
+        .number()
+        .map_err(|_| rate_field.error("BAD_MULTICAST_RATE"))?;
+    if rate_bps == 0 {
+        return Err(rate_field.error("BAD_MULTICAST_RATE"));
+    }
+    let port_field = field
+        .optional("port")
+        .ok_or_else(|| field.error("BAD_MULTICAST_PORT"))?;
+    let port = u16::try_from(
+        port_field
+            .number()
+            .map_err(|_| port_field.error("BAD_MULTICAST_PORT"))?,
+    )
+    .map_err(|_| port_field.error("BAD_MULTICAST_PORT"))?;
+    if port == 0 {
+        return Err(port_field.error("BAD_MULTICAST_PORT"));
+    }
+    let queue_ms = field
+        .optional("queue_ms")
+        .map(|item| item.number().map_err(|_| item.error("BAD_MULTICAST_QUEUE")))
+        .transpose()?
+        .unwrap_or(0);
+    let mut broadcast = std::collections::BTreeSet::new();
+    if let Some(list) = field.optional("broadcast") {
+        for item in list
+            .array(0..=MAX_LOCAL_GROUPS_PER_ROLE)
+            .map_err(|_| list.error("BAD_MULTICAST_BROADCAST"))?
+        {
+            let address = item
+                .text()
+                .map_err(|_| item.error("BAD_MULTICAST_BROADCAST"))?
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| item.error("BAD_MULTICAST_BROADCAST"))?;
+            if !broadcast.insert(address) {
+                return Err(item.error("BAD_MULTICAST_BROADCAST"));
+            }
+        }
+    }
+    let config = crate::node::multicast::Config {
+        local: selection.clone(),
+        rate_bps,
+        port,
+        queue_ms,
+        broadcast,
+    };
+    Ok((selection, Some(config)))
 }
 
 pub(super) fn parse_path_mode(value: Option<&Value>) -> Result<ScheduleMode> {
@@ -1899,6 +1965,7 @@ pub(super) struct Config {
     pub aggregate: Option<AggregateConfig>,
     pub egress: Option<EgressConfig>,
     pub multicast: bee_core::multicast::authorization::LocalMulticastSelection,
+    pub multicast_runtime: Option<crate::node::multicast::Config>,
     pub exposure_enabled: bool,
     pub management: bee_local_config::management_store::Config,
     /// Route advertisement declaration; absent keeps the whole feature off.
@@ -2090,7 +2157,10 @@ impl Config {
         let path_mode = parse_path_mode(value.get("path_mode"))?;
         let aggregate = parse_aggregate(value.get("aggregate"), path_mode)?;
         let egress = parse_egress(value.get("egress"))?;
-        let multicast = parse_multicast(value.get("multicast"))?;
+        let (multicast, multicast_runtime) = parse_multicast(value.get("multicast"))?;
+        if multicast_runtime.is_some() && (egress.is_none() || mode != runtime::Mode::Host) {
+            return Err(diagnostic("MULTICAST_REQUIRES_HOST_EGRESS", "$.multicast"));
+        }
         let exposure_enabled = cfg
             .optional("exposure_enabled")
             .map(|field| field.flag())
@@ -2406,6 +2476,7 @@ impl Config {
             aggregate,
             egress,
             multicast,
+            multicast_runtime,
             exposure_enabled,
             management,
             routing,

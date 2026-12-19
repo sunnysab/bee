@@ -316,6 +316,8 @@ impl Node {
             clock_ms: 0,
             packet_acl_epoch: 0,
             egress: Default::default(),
+            #[cfg(target_os = "linux")]
+            multicast: None,
 
             output: Bucket::new(NODE_CONTROL_OUTPUT_BYTES, NODE_CONTROL_OUTPUT_BYTES),
             path_runtime: PathPolicyRuntime::new(paths, allow_relay),

@@ -29,9 +29,14 @@ pub struct Header {
 
 impl Header {
     fn validate(&self) -> Result<(), WireError> {
-        if !(1..=0x1a).contains(&self.message_type)
+        if !(1..=0x1b).contains(&self.message_type)
             || !(1..=8).contains(&self.hop_limit)
-            || (self.message_type == crate::control::CROSS_LINK_CODE && self.hop_limit != 1)
+            || (matches!(
+                self.message_type,
+                crate::control::CROSS_LINK_CODE | crate::control::multicast::MESSAGE_TYPE
+            ) && self.hop_limit != 1)
+            || (self.message_type == crate::control::multicast::MESSAGE_TYPE
+                && HEADER_LEN + self.body_len as usize > UDP_MAX)
             || (self.body_len as usize) < BODY_MIN
             || HEADER_LEN + self.body_len as usize > STREAM_MAX
         {
@@ -155,7 +160,7 @@ mod tests {
             message_id: [1; 16],
         };
         assert!(header.encode().is_ok());
-        for code in [0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a] {
+        for code in [0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b] {
             assert!(
                 Header {
                     message_type: code,
@@ -168,7 +173,7 @@ mod tests {
         }
         assert!(
             Header {
-                message_type: 0x1b,
+                message_type: 0x1c,
                 ..header.clone()
             }
             .encode()
@@ -188,7 +193,7 @@ mod tests {
         assert!(SignedFrame::decode(&frame, UDP_MAX).is_err());
         frame[HEADER_LEN + 64..HEADER_LEN + 96].fill(1);
         assert!(SignedFrame::decode(&frame, UDP_MAX).is_ok());
-        for code in [0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a] {
+        for code in [0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b] {
             frame[5] = code;
             frame[HEADER_LEN + 64..HEADER_LEN + 96].fill(1);
             assert!(SignedFrame::decode(&frame, UDP_MAX).is_ok());
