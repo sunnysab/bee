@@ -178,3 +178,20 @@ dmesg | tail -n 30
 ```
 
 检查 `bee0` 随模块创建和移除，内核日志应无异常堆栈或引用计数告警。
+
+### 自动化内核端点端到端验证
+
+`qemu-endpoint.py` 在隔离 QEMU 客体中完整验证内核端点和真实 UDP 业务流量。宿主端生成临时网络、身份、票据和成员配置，通过 `debugfs` 注入根镜像副本；两台客体仅通过 QEMU 用户态 socket 网卡互联，不接触宿主网卡、路由或防火墙。客体先启动用户态成员并加载 `bee_dco.ko`，通过 `config.reload` 启用 `kernel_endpoint = "auto"`，检查 `kernel_endpoint.active`、`kernel_dataplane.active_endpoints`、`bee0` 与内核计数器，执行双向 64 次 UDP 回显并核对发送/接收字节，然后停止成员、卸载模块并验证 `bee0` 消失。
+
+前提：宿主机安装 QEMU、`debugfs`、`e2fsck` 和 GNU `cp`；基础 ext4 根镜像包含 Python 3、`ip`、`mount`、`insmod`、`rmmod`；准备好可执行的 `bee`。模块目录须包含 `failover.ko`、`net_failover.ko`、`virtio_net.ko`、`udp_tunnel.ko` 和 `ip6_udp_tunnel.ko`。`bee_dco.ko` 可用 `--module` 直接提供，或用 `--kernel-build` 在临时目录构建；不同发行版编译内核模块时用 `--rustc` 和 `--rustc-lib-dir` 指定与内核 Rust 元数据匹配的编译器。
+
+```sh
+python3 kernel-dco/qemu-endpoint.py \
+  --bee target/release/bee \
+  --kernel /path/to/guest/kernel/arch/x86/boot/bzImage \
+  --rootfs /path/to/guest-rootfs.ext4 \
+  --modules /path/to/guest/modules \
+  --kernel-build /path/to/guest/kernel/build
+```
+
+可用 `--module` 替换 `--kernel-build`，`--accel kvm|tcg` 控制加速方式，`--workdir` 保留生成材料、串口日志和临时根镜像（默认使用临时目录并在结束后删除）。成功时输出 `KERNEL_ENDPOINT_OK`、`BEE_UNLOADED` 和 `QEMU_ENDPOINT_OK`。该环境仅用于离线验证，不连接公网。

@@ -403,7 +403,10 @@ impl Node {
                     Err(
                         error @ (Error::Invalid(_)
                         | Error::Rpc(_)
-                        | Error::Access(bee_core::AccessError::DcoRelayDenied)),
+                        | Error::Access(bee_core::AccessError::DcoRelayDenied)
+                        | Error::Governance(
+                            bee_core::management::GovernanceError::ViewUnavailable,
+                        )),
                     ) => rejected = Some(error),
                     Err(error) => return Err(error),
                 }
@@ -613,7 +616,8 @@ impl Node {
             Err(
                 error @ (Error::Invalid(_)
                 | Error::Rpc(_)
-                | Error::Access(bee_core::AccessError::DcoRelayDenied)),
+                | Error::Access(bee_core::AccessError::DcoRelayDenied)
+                | Error::Governance(bee_core::management::GovernanceError::ViewUnavailable)),
             ) => {
                 if self.kernel_endpoints[index].active.is_some() {
                     self.record_drop(error);
