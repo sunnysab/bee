@@ -194,6 +194,11 @@ fn aad(context: &Context, epoch: u32, sequence: u64) -> Result<Vec<u8>> {
     if epoch == 0 {
         return Err(Error::Invalid("BAD_MULTICAST_EPOCH"));
     }
+    if sequence >> multicast::COUNTER_BITS != u64::from(context.tree)
+        || sequence & multicast::COUNTER_MAX == 0
+    {
+        return Err(Error::Invalid("BAD_MULTICAST_SEQUENCE"));
+    }
     let mut out = b"mesh-multicast-content-v1\0".to_vec();
     out.extend_from_slice(&context.encode()?);
     out.push(multicast::DATA_PREFIX);

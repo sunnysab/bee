@@ -2,6 +2,13 @@
 use crate::{DATA_FRAME_MAX, HOP_TAG_LEN, TAG_LEN, WireError};
 
 pub const DATA_PREFIX: u8 = 0x13;
+pub const COUNTER_BITS: u32 = 60;
+pub const COUNTER_MAX: u64 = (1 << COUNTER_BITS) - 1;
+
+pub fn sequence(tree: u8, counter: u64) -> Option<u64> {
+    (tree < 16 && (1..=COUNTER_MAX).contains(&counter))
+        .then_some((u64::from(tree) << COUNTER_BITS) | counter)
+}
 pub const HEADER_LEN: usize = 16;
 pub const SIGNATURE_LEN: usize = 64;
 pub const OVERHEAD: usize = HEADER_LEN + TAG_LEN + SIGNATURE_LEN + HOP_TAG_LEN;
@@ -20,7 +27,11 @@ pub struct Frame<'a> {
 
 impl<'a> Frame<'a> {
     fn validate(&self, budget: usize) -> Result<(), WireError> {
-        if self.ttl == 0 || self.label == 0 || self.content_epoch == 0 || self.ciphertext.len() < 20
+        if self.ttl == 0
+            || self.label == 0
+            || self.content_epoch == 0
+            || self.sequence & COUNTER_MAX == 0
+            || self.ciphertext.len() < 20
         {
             return Err(WireError::Invalid);
         }

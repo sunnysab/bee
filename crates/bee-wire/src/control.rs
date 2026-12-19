@@ -75,8 +75,8 @@ pub const PUNCH_DRIFT_CHALLENGE_TLV: u16 = 0x0003;
 pub const PEERING_PREVIOUS_EPOCH_TLV: u16 = 0x0004;
 /// 跨网 PROBE 的发送方向无法承载最小 DATA 帧。
 const PEERING_MTU_BLOCKED_TLV: u16 = 0x0005;
-/// Optional SESSION_READY multicast v1, algorithm bitmap, frame budget and boot ID.
-pub const MULTICAST_CAPABILITY_TLV: u16 = 0x0006;
+/// 分树序号使用独立的非关键扩展，旧成员可忽略它而不影响单播握手。
+pub const MULTICAST_CAPABILITY_TLV: u16 = 0x0007;
 /// `PATH_MTU_REPORT` 接受的非零容量范围，单位为字节。
 pub const PATH_CAPACITY_MIN: u16 = 1200;
 pub const PATH_CAPACITY_MAX: u16 = 1472;
@@ -940,7 +940,7 @@ impl Payload {
         }
         b.extend(MULTICAST_CAPABILITY_TLV.to_be_bytes());
         b.extend(20u16.to_be_bytes());
-        b.extend([1, 1]);
+        b.extend([multicast::VERSION, 1]);
         b.extend((DATA_FRAME_MAX as u16).to_be_bytes());
         b.extend(boot);
         b.extend_from_slice(&ext[2..]);
@@ -1970,7 +1970,7 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
             }
             (MULTICAST_CAPABILITY_TLV, Payload::SessionReady { .. }) => {
                 if value.len() != 20
-                    || value[0] != 1
+                    || value[0] != multicast::VERSION
                     || value[1] != 1
                     || !(DATA_FRAME_MIN as u16..=DATA_FRAME_MAX as u16)
                         .contains(&u16::from_be_bytes([value[2], value[3]]))

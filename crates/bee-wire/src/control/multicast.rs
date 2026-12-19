@@ -5,7 +5,7 @@ use crate::{DATA_FRAME_MAX, DATA_FRAME_MIN};
 use std::net::IpAddr;
 
 pub const MESSAGE_TYPE: u8 = 0x1b;
-const VERSION: u8 = 1;
+pub(super) const VERSION: u8 = 2;
 const MAX_CHILDREN: usize = 16;
 const MAX_SOURCES: usize = 64;
 const LINK_LEN: usize = 32 + 16 + 2;
@@ -103,6 +103,8 @@ pub enum Message {
         tree: u8,
         delivered_bytes: u64,
         lost_packets: u32,
+        queue_drops: u32,
+        rate_drops: u32,
         queue_ms: u32,
     },
     Key {
@@ -271,7 +273,7 @@ impl Control {
                 content_epoch,
             } if *version != 0 && *content_epoch != 0 => (9, 12),
             Retire { version, reason } if *version != 0 && *reason != 0 => (10, 10),
-            Feedback { version, tree, .. } if *version != 0 && *tree < 16 => (11, 25),
+            Feedback { version, tree, .. } if *version != 0 && *tree < 16 => (11, 33),
             Key {
                 version,
                 content_epoch,
@@ -410,12 +412,16 @@ impl Control {
                 tree,
                 delivered_bytes,
                 lost_packets,
+                queue_drops,
+                rate_drops,
                 queue_ms,
             } => {
                 out.extend(version.to_be_bytes());
                 out.push(*tree);
                 out.extend(delivered_bytes.to_be_bytes());
                 out.extend(lost_packets.to_be_bytes());
+                out.extend(queue_drops.to_be_bytes());
+                out.extend(rate_drops.to_be_bytes());
                 out.extend(queue_ms.to_be_bytes());
             }
             Key {
@@ -556,6 +562,8 @@ impl Control {
                 tree: c.u8()?,
                 delivered_bytes: c.u64()?,
                 lost_packets: c.u32()?,
+                queue_drops: c.u32()?,
+                rate_drops: c.u32()?,
                 queue_ms: c.u32()?,
             },
             12 => {

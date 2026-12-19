@@ -221,15 +221,15 @@ impl Node {
         if !pace.take(packet.len(), now) {
             return Err(Error::Invalid("MC_SOURCE_RATE_LIMIT"));
         }
-        p.sequence = p
-            .sequence
-            .checked_add(1)
+        let counter = &mut p.counters[usize::from(tree)];
+        let sequence = bee_wire::multicast::sequence(tree, *counter + 1)
             .ok_or(Error::Invalid("MC_SEQUENCE_LIMIT"))?;
+        *counter += 1;
         let body = p.key.seal(
             &self.identity,
             &context(k, p.version, tree),
             p.epoch,
-            p.sequence,
+            sequence,
             packet,
         )?;
         let (version, expires) = (p.version, p.expires);
@@ -271,7 +271,11 @@ impl Node {
         {
             return Err(Error::Invalid("MC_BAD_INGRESS"));
         }
-        if !p.replay.allows(frame.sequence) {
+        let counter = frame.sequence & bee_wire::multicast::COUNTER_MAX;
+        if frame.sequence >> bee_wire::multicast::COUNTER_BITS != u64::from(tree) {
+            return Err(Error::Invalid("MC_TREE_MISMATCH"));
+        }
+        if !p.samples[&tree].replay.allows(counter) {
             return Err(Error::Invalid("MC_REPLAY"));
         }
         let hop = self
@@ -306,17 +310,18 @@ impl Node {
             return Err(Error::Invalid("MC_BROADCAST_LIMIT"));
         }
         let p = participant.active.as_mut().unwrap();
-        if !p.replay.commit(frame.sequence) {
+        let sample = p.samples.get_mut(&tree).unwrap();
+        if !sample.replay.commit(counter) {
             return Err(Error::Invalid("MC_REPLAY"));
         }
         m.stats.received += 1;
-        let sample = p.samples.entry(tree).or_default();
-        sample.0 += frame.ciphertext.len() as u64;
+        sample.gaps.observe(counter);
+        sample.bytes += frame.ciphertext.len() as u64;
         if let Some(packet) = delivery {
             if m.deliveries.len() < 256 {
                 m.deliveries.push_back((k, v, packet));
             } else {
-                sample.1 += 1;
+                sample.queue_drops = sample.queue_drops.saturating_add(1);
                 m.stats.denied += 1;
             }
         }
@@ -327,7 +332,7 @@ impl Node {
                 .get_mut(&tree)
                 .is_some_and(|gate| gate.take(cost, now))
             {
-                sample.1 = sample.1.saturating_add(1);
+                sample.rate_drops = sample.rate_drops.saturating_add(1);
                 return Err(Error::Invalid("MC_BRANCH_RATE_LIMIT"));
             }
             let mut body = Vec::with_capacity(bytes.len());

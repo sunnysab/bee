@@ -22,6 +22,8 @@ struct Confirmation {
 struct Assignment {
     row: LocalPlan,
     ready: Confirmation,
+    last_counter: u64,
+    empty_since: Option<u64>,
 }
 pub(super) struct Distribution {
     pub version: u64,
@@ -30,7 +32,7 @@ pub(super) struct Distribution {
     pub receivers: BTreeSet<NodeId>,
     pub key: ContentKey,
     pub scheduler: Scheduler,
-    pub sequence: u64,
+    pub counters: [u64; 16],
     pub roots: Vec<Vec<Link>>,
     pub budgets: Vec<u16>,
     pub pacing: Vec<Bucket>,
@@ -455,15 +457,36 @@ impl Source {
                 tree,
                 delivered_bytes,
                 lost_packets,
+                queue_drops,
+                rate_drops,
                 queue_ms,
             } => {
                 let p = self
                     .active
                     .as_mut()
-                    .filter(|p| p.version == *version && p.assignments.contains_key(&(*tree, peer)))
+                    .filter(|p| p.version == *version)
                     .ok_or(Error::Invalid("MC_STALE_FEEDBACK"))?;
+                let branch = p
+                    .assignments
+                    .get_mut(&(*tree, peer))
+                    .ok_or(Error::Invalid("MC_STALE_FEEDBACK"))?;
+                let counter = p.counters[usize::from(*tree)];
+                let sent = counter > branch.last_counter;
+                branch.last_counter = counter;
+                // 源持续发送而分支持续零接收时，空报告不能无限续期。空闲流不作故障处理。
+                if sent && *delivered_bytes == 0 {
+                    let since = *branch.empty_since.get_or_insert(now);
+                    if now.saturating_sub(since) >= 1_000 {
+                        return Err(Error::Invalid("MC_BRANCH_NO_DELIVERY"));
+                    }
+                } else {
+                    branch.empty_since = None;
+                }
+                let drops = lost_packets
+                    .saturating_add(*queue_drops)
+                    .saturating_add(*rate_drops);
                 p.scheduler
-                    .feedback(*tree, peer, *delivered_bytes, *lost_packets, *queue_ms, now);
+                    .feedback(*tree, peer, *delivered_bytes, drops, *queue_ms, now);
             }
             Message::Reject { .. } => {
                 return Err(Error::Invalid("MC_PEER_REJECTED"));
@@ -686,6 +709,8 @@ impl Source {
                         Assignment {
                             row,
                             ready: Confirmation::default(),
+                            last_counter: 0,
+                            empty_since: None,
                         },
                     );
                     scheduler.feedback(i as u8, id, 0, 0, 0, now);
@@ -704,7 +729,7 @@ impl Source {
             receivers,
             key,
             scheduler,
-            sequence: 0,
+            counters: [0; 16],
             roots,
             budgets,
             pacing: trees

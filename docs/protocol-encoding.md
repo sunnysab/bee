@@ -185,7 +185,7 @@ REQUEST 的 generation 位于固定字段末尾，必须非 0；PathID 非 0 且
 | `0x0001` | E2E SESSION_READY（非关键，可选） | `version:u8=1`（1B）；双方的已验签 READY 均携带时才启用测速 |
 | `0x0004` | 静态 PeeringReady（非关键，可选） | `previous_epoch[16]`，须非零且不同于本次 DATA epoch。双方签名确认相同的上一代才可保留连接跟踪，动态成员拒绝该扩展 |
 | `0x0005` | 跨网 PROBE（非关键，可选） | 空值。发送端当前无法承载最小 DATA 帧。要求 path 非零、candidate 为零。仅动态会话用于选路 |
-| `0x0006` | 成员 UDP SESSION_READY（非关键，可选） | 版本 1、算法集 1 各 1 字节，最大帧长 u16 和非零启动实例 16 字节；邻接确认后生效，不授予业务角色 |
+| `0x0007` | 成员 UDP SESSION_READY（非关键，可选） | 版本 2、算法集 1 各 1 字节，最大帧长 u16 和非零启动实例 16 字节；邻接确认后生效，不授予业务角色 |
 | `0x8001` | READY | 对应 COMMIT/REFRESH 的 MessageID[16]，必须存在且非零 |
 | `0x8002` | SIGNAL（所有 Noise 步骤） | `SessionMode:u8`，1=EndToEnd、2=NeighborAuth，与 prologue 及已保存 HandshakeID 的模式一致 |
 | `0x8003` | OFFER | `IngressMode:u8 \|\| HopKeyEpochID[16]`，1=TrustedLab 且 epoch 全 0；2=HopAuth 且 epoch 必须匹配已认证邻接 |
@@ -270,7 +270,11 @@ Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 
 
 组播整帧与单播 DATA 分流。`0x13 || ttl:u8 || label:u16 || content_epoch:u32 || sequence:u64` 后接内层 IP 密文、16 B ChaCha20-Poly1305 标签、64 B Ed25519 发布者签名和 16 B 逐跳标签。大端编码，固定开销 112 B。接收标签由下游分配，结合认证邻接、代次和树确定唯一入向。逐跳只修改覆盖层 TTL、标签和逐跳认证，不改内层 IP 跳限。内容序号在同一密钥下跨树唯一。接收端先验证逐跳认证和发布者签名，再按订阅资格解密；仅中继不解密。未协商不发送，不回退单播或泛洪。
 
-定向 CONTROL `0x1B` 与 CONTROL `0x13` 的服务对象无关。业务头为 `version:u8=1 || subtype:u8 || domain:u32 || publisher[32] || publisher_boot[16] || family:u8 || source || group || protocol:u8=17 || flow_tag:u32`。地址族 4 或 6 决定两个地址各为 4 或 16 B。消息体后接零值 `ExtensionsLen:u16`。时长单位为毫秒，速率为外层 bps，所有列表使用 u8 计数。
+`sequence` 高 4 位为树号，必须与标签绑定的树一致；低 60 位从 1 开始，按树递增，不得回绕。内容代次和完整 64 位序号组成 nonce，签名也覆盖完整序号。每个新计划更新内容代次及密钥，接收者按树独立维护重放窗口。仅协商 `0x0007` 的成员参与组播。
+
+每棵树只对已认证且去重的数据报统计缺号。落后最高计数至少 64 包或跨过一个完整反馈周期仍未补齐的缺号计入一次，晚到不重复扣减。缺号说明上游路径上未按窗口到达，不能单独定位到某一跳。持续发送而连续空收时，空报告不能一直刷新分支健康状态。
+
+定向 CONTROL `0x1B` 与 CONTROL `0x13` 的服务对象无关。业务头为 `version:u8=2 || subtype:u8 || domain:u32 || publisher[32] || publisher_boot[16] || family:u8 || source || group || protocol:u8=17 || flow_tag:u32`。地址族 4 或 6 决定两个地址各为 4 或 16 B。消息体后接零值 `ExtensionsLen:u16`。时长单位为毫秒，速率为外层 bps，所有列表使用 u8 计数。
 
 | 子类型 | 消息体（按顺序，数字为字节数） |
 | --- | --- |
@@ -282,7 +286,7 @@ Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 
 | 7 Ready | 版本 8、树号 1、已分配接收标签 2、剩余租期 4 |
 | 8 Reject | 请求 ID 16、原因 2 |
 | 9 Activate / 10 Retire | 版本 8，启用追加内容代次 4，撤销追加原因 2 |
-| 11 Feedback | 版本 8、树号 1、区间接收字节 8、丢弃数 4、排队时间 4 |
+| 11 Feedback | 版本 8、树号 1、区间接收字节 8、确认缺号数 4、本地交付队列丢弃数 4、中继限速丢弃数 4、排队时间 4 |
 | 12 Key | 版本 8、内容代次 4、E2E 会话代次 16、密封长度 2、双端会话保护的密钥消息，拒绝明文发钥 |
 | 13 Activated | 已启用版本 8 |
 | 14 Link | 对端 32、邻接实例 16、帧预算 2、外层 IPv6 标识 1、租期 4 |

@@ -2,6 +2,7 @@
 //! 控制状态变更完成后才执行发送，出队时仍以当前授权、版本和邻接为准。
 mod coordinator;
 mod data;
+mod gaps;
 mod participant;
 mod policy;
 
@@ -87,6 +88,9 @@ struct Stats {
     wire_bytes: u64,
     retired: u64,
     too_large: u64,
+    sequence_gaps: u64,
+    queue_drops: u64,
+    rate_drops: u64,
     denied: u64,
     control_failures: u64,
     send_failed: u64,
@@ -460,6 +464,7 @@ impl Node {
             "published_bytes":stats.published,"received":stats.received,"forwarded":stats.forwarded,
             "delivered":stats.delivered,"wire_bytes":stats.wire_bytes,"retired":stats.retired,
             "oversize":stats.too_large,"denied":stats.denied,"control_failures":stats.control_failures,
+            "sequence_gaps":stats.sequence_gaps,"queue_drops":stats.queue_drops,"rate_drops":stats.rate_drops,
             "send_failed":stats.send_failed,"last_error":stats.last_error,
             "egress": self.egress_stats(now)
         })

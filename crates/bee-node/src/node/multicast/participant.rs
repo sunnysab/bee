@@ -1,14 +1,22 @@
 //! 下游按树安装。每个接收标签仅由本机分配，未激活的标签不能收数据。
 use super::*;
 
+#[derive(Default)]
+pub(super) struct TreeSample {
+    pub replay: ReplayWindow,
+    pub gaps: super::gaps::Gaps,
+    pub bytes: u64,
+    pub queue_drops: u32,
+    pub rate_drops: u32,
+}
+
 pub(super) struct Installed {
     pub version: u64,
     pub epoch: u32,
     pub expires: u64,
     pub rows: BTreeMap<u8, LocalPlan>,
     pub key: Option<ContentKey>,
-    pub replay: ReplayWindow,
-    pub samples: BTreeMap<u8, (u64, u32)>,
+    pub samples: BTreeMap<u8, TreeSample>,
     pub pacing: BTreeMap<u8, Bucket>,
     mask: u16,
 }
@@ -149,13 +157,13 @@ impl Participant {
             mask: row.tree_mask,
             rows: BTreeMap::new(),
             key: None,
-            replay: ReplayWindow::default(),
             samples: BTreeMap::new(),
             pacing: BTreeMap::new(),
         });
         let mut local = row.clone();
         local.parent.label = label;
         p.rows.insert(row.tree, local);
+        p.samples.entry(row.tree).or_default();
         p.pacing
             .insert(row.tree, rate_bucket(row.wire_bps_per_child));
         m.labels.insert(label, (k, row.version, row.tree));
@@ -367,8 +375,14 @@ impl Participant {
             let stats = node.egress_stats(now);
             let queue_ms =
                 (stats.queued_bytes as u64 * 8_000 / m.egress.max(1)).min(u32::MAX.into()) as u32;
-            for &tree in p.rows.keys() {
-                let (delivered_bytes, lost_packets) = p.samples.remove(&tree).unwrap_or_default();
+            for (&tree, sample) in &mut p.samples {
+                let lost_packets = sample.gaps.report();
+                let delivered_bytes = std::mem::take(&mut sample.bytes);
+                let queue_drops = std::mem::take(&mut sample.queue_drops);
+                let rate_drops = std::mem::take(&mut sample.rate_drops);
+                m.stats.sequence_gaps += u64::from(lost_packets);
+                m.stats.queue_drops += u64::from(queue_drops);
+                m.stats.rate_drops += u64::from(rate_drops);
                 out.push(
                     k.publisher,
                     k,
@@ -377,6 +391,8 @@ impl Participant {
                         tree,
                         delivered_bytes,
                         lost_packets,
+                        queue_drops,
+                        rate_drops,
                         queue_ms,
                     },
                 );

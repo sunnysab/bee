@@ -176,6 +176,7 @@ bee admin acl multicast-resource --role subscribe --domain 1 --group 239.192.0.4
 
 发送程序选择 Bee 接口和已分配的源地址，接收程序在该接口加组；确认系统把业务和 IGMPv3 或 MLDv2 报告交给该 TUN。程序先于接口启动时应重新加组。使用 `bee member stats --socket "$SOCKET" --json` 查看 `multicast` 的邻接、计划、树、租期、预留和实际外层字节，并对照接收程序的序号与源地址。控制就绪和排队不代表送达。
 
+组播参与者需统一升级到支持分树序号的版本。`multicast.sequence_gaps` 为乱序等待窗口结束后仍缺失的树内序号数；`queue_drops` 为本机交付队列满导致的丢弃，`rate_drops` 为中继限速丢弃。按反馈周期累计，不代表某个物理接口的丢包率。
 低频 IPv4 广播需要在 `broadcast` 列出 `255.255.255.255` 或当前治理成员地址池的定向广播地址（不含 `/31`、`/32`），另行授予该地址的发布和接收许可。只向同域获准接收者直发，不转到 LAN；不要求加组，不自动开放单播回复。IPv6 没有广播。
 
 ## 宿主 TUN 入口
