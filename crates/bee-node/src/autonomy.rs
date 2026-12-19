@@ -956,10 +956,10 @@ impl Node {
                 error: result.as_ref().err().map(|error| match error {
                     Error::Invalid(reason) => *reason,
                     Error::Rpc(failure) => failure.reason(),
-                    Error::Sequence(reason) => reason.code(),
-                    Error::Topology(reason) => reason.code(),
-                    Error::Hint(reason) => reason.code(),
-                    Error::Path(reason) => reason.code(),
+                    Error::Sequence(_) => "sequence",
+                    Error::Topology(_) => "topology",
+                    Error::Hint(_) => "hint",
+                    Error::Path(_) => "path",
                     _ => "RECORD_ERROR",
                 }),
             });
@@ -1774,7 +1774,7 @@ impl Node {
                         None,
                     ),
                     Err(Error::Invalid(reason)) => (None, "send_failed", Some(*reason)),
-                    Err(Error::Transport(reason)) => (None, "send_failed", Some(reason.code())),
+                    Err(Error::Transport(_)) => (None, "send_failed", Some("transport")),
                     Err(Error::Rpc(failure)) => (None, "send_failed", Some(failure.reason())),
                     Err(_) => (None, "send_failed", Some("SEND_ERROR")),
                 };

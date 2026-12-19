@@ -3,6 +3,39 @@ use crate::*;
 #[cfg(target_os = "linux")]
 use bee_core::RpcFailure;
 
+/// 丢包统计的原因标签。`Invalid`/`Rpc` 仍携带静态串，直接沿用；少数数据面拒绝有稳定的
+/// 诊断含义（stats/测试据此区分具体拒绝），在节点边界保留细粒度标签；其余领域错误归入
+/// 有界的 `DropReason` 分类名。内部错误本身不再携带这些短码。
+fn drop_reason_label(error: &Error) -> &'static str {
+    use bee_core::{
+        ControlStateError, DhtError, LabelError, PathError, SessionError, TransportError,
+    };
+    match error {
+        Error::Invalid(code) => code,
+        Error::Rpc(failure) => failure.reason(),
+        Error::Session(SessionError::ReplayOrTooOld) => "REPLAY_OR_TOO_OLD",
+        Error::Rebind(bee_core::RebindError::PeerCapacity) => "REBIND_PEER_CAPACITY",
+        Error::Control(_) => "BAD_CONTROL_PAYLOAD",
+        Error::Transport(TransportError::InboxLimited) => "INBOX_RESOURCE_LIMITED",
+        Error::Transport(TransportError::PolicyRateLimited) => "POLICY_RATE_LIMIT",
+        Error::Transport(TransportError::PathMtuExceeded) => "PATH_MTU_EXCEEDED",
+        Error::Transport(TransportError::PmtuNotNegotiated) => "PMTU_NOT_NEGOTIATED",
+        Error::Path(PathError::PolicyFamilyDenied) => "POLICY_FAMILY_DENIED",
+        Error::Path(PathError::StaleHopEpoch) => "STALE_HOP_EPOCH",
+        Error::Discovery(bee_core::DiscoveryError::CrossPeer) => "DISCOVERED_NEIGHBOR_CROSS_PEER",
+        Error::Discovery(bee_core::DiscoveryError::CleanupPending) => "DISCOVERY_CLEANUP_PENDING",
+        Error::Discovery(bee_core::DiscoveryError::CloseTimeout) => "DISCOVERY_CLOSE_TIMEOUT",
+        Error::Discovery(bee_core::DiscoveryError::WorkerJoinFailed) => {
+            "DISCOVERY_WORKER_JOIN_FAILED"
+        }
+        Error::ControlState(ControlStateError::Ttl) => "CONTROL_TTL",
+        Error::Label(LabelError::IngressForbidden) => "INGRESS_FORBIDDEN",
+        Error::Label(LabelError::TrustedIngressForbidden) => "TRUSTED_INGRESS_FORBIDDEN",
+        Error::Dht(DhtError::BootstrapUnresolved) => "DHT_BOOTSTRAP_UNRESOLVED",
+        _ => crate::telemetry::DropReason::from_error(error).name(),
+    }
+}
+
 impl Node {
     pub(crate) const UDP_RECEIVE_BATCH: usize = 128;
 
@@ -592,7 +625,16 @@ impl Node {
         self.record_drop_count(error, 1);
     }
     pub(crate) fn record_drop_count(&mut self, error: Error, count: u64) {
-        self.record_drop_code(error.code(), count);
+        if count == 0 {
+            return;
+        }
+        let reason = drop_reason_label(&error);
+        self.stats.dropped = self.stats.dropped.saturating_add(count);
+        self.telemetry
+            .record_drop_class(crate::telemetry::DropReason::from_error(&error), count);
+        self.stats.last_drop = Some(reason);
+        let total = self.stats.drop_reasons.entry(reason).or_default();
+        *total = total.saturating_add(count);
     }
     pub(crate) fn record_drop_code(&mut self, reason: &'static str, count: u64) {
         if count == 0 {

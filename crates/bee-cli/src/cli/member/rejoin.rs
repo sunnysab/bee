@@ -90,8 +90,8 @@ impl Command {
                     line.push_str("身份文件可能已发布。请核对原目录，不要重新初始化。\n");
                 }
                 let _ = write_until(2, line.as_bytes(), deadline);
-                if !uncertain {
-                    crate::cli::diagnostic::print_hint(error.code());
+                if !uncertain && let Some(key) = crate::cli::diagnostic::hint_key(&error) {
+                    crate::cli::diagnostic::print_hint(key);
                 }
                 if uncertain {
                     Exit::Unknown

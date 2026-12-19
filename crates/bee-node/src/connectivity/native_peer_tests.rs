@@ -1985,7 +1985,9 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     let store_intact = state_before_submit == state_before;
     assert!(store_intact, "a restart must not rewrite the store");
     let code = match nodes[1].submit_config(first_op, wall, now) {
-        Err(Error::Governance(reason)) => reason.code(),
+        Err(Error::Governance(bee_core::management::GovernanceError::AlreadySubmitted)) => {
+            "MANAGEMENT_OP_RESUBMITTED"
+        }
         _ => return Err(Error::Invalid("NATIVE_TEST_RESUBMISSION_NOT_REFUSED")),
     };
     assert_eq!(code, "MANAGEMENT_OP_RESUBMITTED");

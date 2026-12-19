@@ -117,11 +117,13 @@ impl Member {
                     }
                     Err(error)
                         if matches!(
-                            error.code(),
-                            "HOST_GUEST_ADDRESS_OUTSIDE"
-                                | "HOST_LOCAL_CONFLICT"
-                                | "HOST_ROUTE_CONFLICT"
-                                | "HOST_ENDPOINT_CONFLICT"
+                            error,
+                            bee_core::Error::Invalid("HOST_GUEST_ADDRESS_OUTSIDE")
+                                | bee_core::Error::Host(
+                                    bee_core::HostError::LocalConflict
+                                        | bee_core::HostError::RouteConflict
+                                        | bee_core::HostError::EndpointConflict,
+                                )
                         ) =>
                     {
                         self.host.reject_binding(key, &error, node, wall, now);

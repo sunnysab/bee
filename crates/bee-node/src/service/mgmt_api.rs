@@ -810,7 +810,6 @@ fn domain_category(failure: &Error) -> RpcFailure {
 }
 
 fn failure(id: Value, failure: Error) -> Value {
-    let reason = failure.code();
     let category = match &failure {
         Error::Rpc(failure) => {
             let message = failure.to_string();
@@ -827,8 +826,8 @@ fn failure(id: Value, failure: Error) -> Value {
         Error::Io(_) | Error::Wire(_) | Error::Control(_) | Error::Noise(_) => RpcFailure::Internal,
         _ => domain_category(&failure),
     };
-    let message = category.to_string();
-    error_with_reason(id, category.code(), reason, &message)
+    let message = failure.to_string();
+    error_with_reason(id, category.code(), category.code(), &message)
 }
 
 pub(super) struct Context<'a> {
@@ -3191,7 +3190,7 @@ impl Dispatcher {
                         | Error::Capacity(_)
                         | Error::Identifier(_)
                         | Error::Invalid(_)
-                        | Error::Rpc(_) => error.code(),
+                        | Error::Rpc(_) => "GOVERNANCE_SUBMISSION_REJECTED",
                         _ => "GOVERNANCE_SUBMISSION_FAILED",
                     };
                     crate::management::log_governance_action(&action, "rejected", Some(reason));

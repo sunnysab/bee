@@ -29,14 +29,14 @@ fn log_rejected(field: Option<&str>, reason: &str) {
 
 fn error_code(error: &Error) -> &'static str {
     match error {
-        Error::Governance(_)
-        | Error::Capacity(_)
-        | Error::Identifier(_)
-        | Error::Invalid(_)
-        | Error::Host(_)
-        | Error::Store(_)
-        | Error::Transport(_)
-        | Error::Rpc(_) => error.code(),
+        Error::Governance(_) => "governance",
+        Error::Capacity(_) => "capacity",
+        Error::Identifier(_) => "identifier",
+        Error::Invalid(_) => "invalid",
+        Error::Host(_) => "host",
+        Error::Store(_) => "store",
+        Error::Transport(_) => "transport",
+        Error::Rpc(_) => "rpc",
         _ => "CONFIG_RELOAD_FAILED",
     }
 }

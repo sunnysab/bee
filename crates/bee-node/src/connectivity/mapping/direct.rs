@@ -144,19 +144,13 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bee_core::PortMappingError;
 
-    /// The stable error code of one refusal, so a test names the predicate that failed.
-    fn code<T>(result: Result<T>) -> &'static str {
-        match result.err() {
-            Some(error)
-                if matches!(
-                    error,
-                    Error::Invalid(_) | Error::PortMapping(_) | Error::Rpc(_)
-                ) =>
-            {
-                error.code()
-            }
-            other => panic!("expected a refusal, got {other:?}"),
+    /// The refusal of one call, so a test names the predicate that failed.
+    fn refusal<T: std::fmt::Debug>(result: Result<T>) -> Error {
+        match result {
+            Err(error) => error,
+            Ok(other) => panic!("expected a refusal, got {other:?}"),
         }
     }
 
@@ -182,9 +176,11 @@ mod tests {
             "Iface\tDestination\tGateway \tFlags\neth0\t00000000\t00000000\t0003\n",
             "",
         ] {
-            assert_eq!(
-                code(parse_default_route(text)),
-                "PORT_MAPPING_NO_GATEWAY",
+            assert!(
+                matches!(
+                    refusal(parse_default_route(text)),
+                    Error::PortMapping(PortMappingError::NoGateway)
+                ),
                 "{text:?}"
             );
         }
@@ -211,14 +207,14 @@ mod tests {
         assert_eq!(binding.gateway_addr, gateway);
         assert!(binding.validate().is_ok());
         // A device this host does not own the address on is refused, not silently replaced.
-        assert_eq!(
-            code(resolve(
+        assert!(matches!(
+            refusal(resolve(
                 Gateway::Explicit(gateway),
                 local,
                 Some("not-this-host")
             )),
-            "PORT_MAPPING_BAD_BINDING"
-        );
+            Error::Invalid("PORT_MAPPING_BAD_BINDING")
+        ));
     }
 
     #[test]
@@ -233,20 +229,24 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             Ipv4Addr::new(224, 0, 0, 1),
         ] {
-            assert_eq!(
-                code(resolve(Gateway::Explicit(gateway), local, None)),
-                "PORT_MAPPING_BAD_BINDING",
+            assert!(
+                matches!(
+                    refusal(resolve(Gateway::Explicit(gateway), local, None)),
+                    Error::Invalid("PORT_MAPPING_BAD_BINDING")
+                ),
                 "{gateway}"
             );
         }
         for local in ["192.168.1.5:0", "0.0.0.0:47817"] {
-            assert_eq!(
-                code(resolve(
-                    Gateway::Explicit(Ipv4Addr::new(192, 168, 1, 1)),
-                    local.parse().unwrap(),
-                    None
-                )),
-                "PORT_MAPPING_BAD_PORT",
+            assert!(
+                matches!(
+                    refusal(resolve(
+                        Gateway::Explicit(Ipv4Addr::new(192, 168, 1, 1)),
+                        local.parse().unwrap(),
+                        None
+                    )),
+                    Error::Invalid("PORT_MAPPING_BAD_PORT")
+                ),
                 "{local}"
             );
         }
@@ -254,10 +254,10 @@ mod tests {
 
     #[test]
     fn an_address_no_device_owns_has_no_interface() {
-        assert_eq!(
-            code(interface_for(Ipv4Addr::new(203, 0, 113, 7))),
-            "PORT_MAPPING_NO_INTERFACE"
-        );
+        assert!(matches!(
+            refusal(interface_for(Ipv4Addr::new(203, 0, 113, 7))),
+            Error::PortMapping(PortMappingError::NoInterface)
+        ));
     }
 
     #[test]

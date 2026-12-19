@@ -2166,7 +2166,15 @@ impl Worker {
                             Error::Invalid(_) | Error::Dht(_) | Error::Discovery(_) | Error::Rpc(_)
                         ) =>
                     {
-                        let code = error.code();
+                        let code = match error {
+                            Error::Invalid(code) => code,
+                            Error::Rpc(failure) => failure.reason(),
+                            Error::Dht(bee_core::DhtError::BootstrapUnresolved) => {
+                                "DHT_BOOTSTRAP_UNRESOLVED"
+                            }
+                            Error::Dht(_) => "DHT_BOOTSTRAP_FAILED",
+                            _ => "DISCOVERY_BOOTSTRAP_FAILED",
+                        };
                         self.telemetry
                             .add(crate::telemetry::Counter::DhtBootstrapFailures, 1);
                         self.publish_at(generation, Vec::new(), Some(code));
@@ -2690,7 +2698,10 @@ impl Worker {
                     Ok(()) => TestAnnounceOutcome::Succeeded,
                     Err(Error::Dht(
                         code @ (bee_core::DhtError::WanMismatch | bee_core::DhtError::WanUnknown),
-                    )) => TestAnnounceOutcome::Refused(code.code()),
+                    )) => TestAnnounceOutcome::Refused(match code {
+                        bee_core::DhtError::WanMismatch => "DHT_WAN_MISMATCH",
+                        _ => "DHT_WAN_UNKNOWN",
+                    }),
                     Err(error) => TestAnnounceOutcome::Failed(error.to_string()),
                 },
             ));
@@ -2704,12 +2715,12 @@ impl Worker {
         if !batch_valid(generation, self.generation.load(Ordering::Acquire)) {
             return true;
         }
-        // Keep the stable refusal code instead of collapsing every failure into one label: the
-        // exact reason is what makes an announce diagnosable after the fact.
+        // Record a coarse refusal class; the exact typed reason stays in the error itself.
+        // Domain errors no longer carry stable short codes.
         let error = outcome.err().map(|error| match error {
-            Error::Dht(reason) => reason.code(),
-            Error::Discovery(reason) => reason.code(),
-            Error::PortMapping(reason) => reason.code(),
+            Error::Dht(_) => "DHT_ANNOUNCE_FAILED",
+            Error::Discovery(_) => "DISCOVERY_ANNOUNCE_FAILED",
+            Error::PortMapping(_) => "PORT_MAPPING_ANNOUNCE_FAILED",
             Error::Invalid(code) => code,
             _ => "DISCOVERY_ANNOUNCE_FAILED",
         });

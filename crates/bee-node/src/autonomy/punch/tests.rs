@@ -748,7 +748,7 @@ fn assert_relay_punch_wait(record_first: bool) {
         [
             (message_ids[0], now, wait_reason),
             (message_ids[1], now, wait_reason),
-            (message_ids[2], now, "PUNCH_EXPIRED"),
+            (message_ids[2], now, "punch"),
         ]
     );
     assert_eq!(
@@ -1250,7 +1250,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
             && event.message_id == id
             && event.stage == "round"
             && !event.verified
-            && event.error == Some("PUNCH_UNSOLICITED")));
+            && event.error == Some("punch")));
         assert!(!node.session_engine.hop_preferred.contains_key(&origin));
         return;
     }
@@ -1512,13 +1512,13 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
     assert_eq!(hints.len(), 1);
     assert_eq!(hints[0].address, usable);
     assert!(node.autonomy_udp_permitted(peer, usable));
-    for (index, reason) in [
-        (1, "PUNCH_NO_ANNOUNCEMENT"),
-        (2, "PUNCH_UNANNOUNCED_ENDPOINT"),
+    for (index, expected) in [
+        (1, bee_core::PunchError::NoAnnouncement),
+        (2, bee_core::PunchError::UnannouncedEndpoint),
     ] {
         assert!(matches!(
             receive(node, index, home),
-            Err(error) if error.code() == reason
+            Err(Error::Punch(actual)) if actual == expected
         ));
     }
     // Unrelated errors must not overwrite the signed sequence rejection.
@@ -1826,17 +1826,21 @@ fn assert_drift_reply_rejected(case: DriftReplyCase) {
             punch.expire_drift(now + 1);
             assert!(!punch.drift.contains_key(&work));
             assert!(punch.rounds[&work].drift_sent.contains(&pair));
-            (pair, None, "PUNCH_DRIFT_CHALLENGE_UNVERIFIABLE")
+            (pair, None, bee_core::PunchError::DriftChallengeUnverifiable)
         }
         DriftReplyCase::WrongChallenge => {
             let mut wrong = challenge;
             wrong[0] ^= 1;
-            (pair, Some(wrong), "PUNCH_DRIFT_CHALLENGE_MISMATCH")
+            (
+                pair,
+                Some(wrong),
+                bee_core::PunchError::DriftChallengeMismatch,
+            )
         }
         DriftReplyCase::OtherPair => (
             ordinary,
             Some(challenge),
-            "PUNCH_DRIFT_CHALLENGE_UNEXPECTED",
+            bee_core::PunchError::DriftChallengeUnexpected,
         ),
     };
     let clean = |node: &Node| {
@@ -1853,7 +1857,7 @@ fn assert_drift_reply_rejected(case: DriftReplyCase) {
     clean(receiver);
     let result = receiver.accept_punch_response(work, target, round_id, echo, wall, now + 1);
     assert!(
-        matches!(&result, Err(actual) if actual.code() == error),
+        matches!(&result, Err(Error::Punch(actual)) if *actual == error),
         "{result:?}"
     );
     clean(receiver);

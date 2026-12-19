@@ -1333,16 +1333,16 @@ mod tests {
         let started = receiver.stats.noise_started;
         let mut frame = ticket_signal(sender, receiver, [0xa2; 16]);
         let result = receiver.datagram(source, &mut frame, WALL, 0, true);
-        let expected = match case {
-            0 => "HOP_HANDSHAKE_BUSY",
-            1 => "PEER_HANDSHAKE_RESOURCE_LIMITED",
-            2 => "HANDSHAKE_RESOURCE_OR_ID_COLLISION",
-            3 => "SESSION_RESOURCE_LIMITED",
-            4 => "LOCAL_MEMBER_REVOKED",
+        let expected: fn(&Error) -> bool = match case {
+            0 => |error| matches!(error, Error::Invalid("HOP_HANDSHAKE_BUSY")),
+            1 => |error| matches!(error, Error::Invalid("PEER_HANDSHAKE_RESOURCE_LIMITED")),
+            2 => |error| matches!(error, Error::Invalid("HANDSHAKE_RESOURCE_OR_ID_COLLISION")),
+            3 => |error| matches!(error, Error::Invalid("SESSION_RESOURCE_LIMITED")),
+            4 => |error| matches!(error, Error::Rpc(RpcFailure::LocalMemberRevoked)),
             _ => unreachable!(),
         };
         assert!(
-            matches!(result, Err(ref error) if error.code() == expected),
+            matches!(&result, Err(error) if expected(error)),
             "{result:?}"
         );
         assert_eq!(receiver.stats.noise_started, started);

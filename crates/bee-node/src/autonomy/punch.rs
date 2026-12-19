@@ -22,6 +22,44 @@ const MAX_SUBMISSIONS: usize = 32;
 const MAX_REVERSE_CHECKS: usize = MAX_PEERS;
 const MAX_AUTH_RETRIES: usize = MAX_PEERS;
 
+/// 诊断事件使用的粗粒度错误标签；只描述顶层错误类别，不构成稳定短码。
+fn error_label(error: &Error) -> &'static str {
+    match error {
+        Error::Governance(_) => "governance",
+        Error::ManagementState(_) => "management_state",
+        Error::Membership(_) => "membership",
+        Error::Label(_) => "label",
+        Error::Ipam(_) => "ipam",
+        Error::Sequence(_) => "sequence",
+        Error::Topology(_) => "topology",
+        Error::Hint(_) => "hint",
+        Error::Rebind(_) => "rebind",
+        Error::ControlState(_) => "control_state",
+        Error::Session(_) => "session",
+        Error::Host(_) => "host",
+        Error::Store(_) => "store",
+        Error::Capacity(_) => "capacity",
+        Error::Transport(_) => "transport",
+        Error::Access(_) => "access",
+        Error::Dht(_) => "dht",
+        Error::Discovery(_) => "discovery",
+        Error::PortMapping(_) => "port_mapping",
+        Error::Punch(_) => "punch",
+        Error::Guest(_) => "guest",
+        Error::Service(_) => "service",
+        Error::ServiceRuntime(_) => "service_runtime",
+        Error::Path(_) => "path",
+        Error::OutcomeUnknown { .. } => "outcome_unknown",
+        Error::Identifier(_) => "identifier",
+        Error::Rpc(failure) => failure.reason(),
+        Error::Invalid(reason) => reason,
+        Error::Wire(_) => "wire",
+        Error::Control(_) => "control",
+        Error::Noise(_) => "noise",
+        Error::Io(_) => "io",
+    }
+}
+
 /// The exact local/remote pair a Punch candidate is bound to. The local socket generation is part
 /// of the identity so a reused socket index can never inherit an old candidate's retry credit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1816,14 +1854,7 @@ impl Node {
             if events.len() == DIRECT_PROBE_EVENT_LIMIT {
                 events.pop_front();
             }
-            let error = match &result {
-                Ok(()) => None,
-                Err(Error::Wire(_)) => Some("wire"),
-                Err(Error::Control(_)) => Some("control"),
-                Err(Error::Noise(_)) => Some("noise"),
-                Err(Error::Io(_)) => Some("io"),
-                Err(error) => Some(error.code()),
-            };
+            let error = result.as_ref().err().map(error_label);
             events.push_back(DirectProbeEvent {
                 peer,
                 message_id: frame.header.message_id,
@@ -2130,16 +2161,16 @@ impl Node {
         error: &Error,
     ) {
         let outcome = match error {
-            Error::Access(reason) => reason.code(),
-            Error::Dht(reason) => reason.code(),
-            Error::Discovery(reason) => reason.code(),
-            Error::PortMapping(reason) => reason.code(),
-            Error::Punch(reason) => reason.code(),
-            Error::Guest(reason) => reason.code(),
-            Error::Service(reason) => reason.code(),
-            Error::ServiceRuntime(reason) => reason.code(),
-            Error::Path(reason) => reason.code(),
-            Error::Transport(reason) => reason.code(),
+            Error::Access(_) => "access",
+            Error::Dht(_) => "dht",
+            Error::Discovery(_) => "discovery",
+            Error::PortMapping(_) => "port_mapping",
+            Error::Punch(_) => "punch",
+            Error::Guest(_) => "guest",
+            Error::Service(_) => "service",
+            Error::ServiceRuntime(_) => "service_runtime",
+            Error::Path(_) => "path",
+            Error::Transport(_) => "transport",
             Error::Invalid(reason) => reason,
             Error::Io(_) => "IO_ERROR",
             _ => "RELAY_ERROR",

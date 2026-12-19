@@ -2705,7 +2705,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 return Err(Error::Invalid("NATIVE_CHAIN_TICKET_NOT_WITHDRAWN"));
             }
             let code = match node.admit_member_ticket(old_ticket, wall, now) {
-                Err(error) if error.code() == "STALE_REVISION" => "STALE_REVISION",
+                Err(Error::Rpc(failure)) if failure.reason() == "STALE_REVISION" => {
+                    "STALE_REVISION"
+                }
                 Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_TICKET_STALE_CODE")),
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_TICKET_STALE_ACCEPTED")),
             };
@@ -2896,7 +2898,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             )?;
             let head_before = node.management_state().map_or(0, |state| state.head().0);
             let code = match node.submit_config(replay, wall, 0) {
-                Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) => error.code(),
+                Err(Error::Invalid(code)) => code,
+                Err(Error::Rpc(failure)) => failure.reason(),
                 Err(_) => "OTHER",
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_REPLAY_ACCEPTED")),
             };
@@ -3022,7 +3025,10 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             )?;
             let head_before = node.management_state().map_or(0, |state| state.head().0);
             let code = match node.submit_config(after, wall, 0) {
-                Err(error) => error.code(),
+                Err(Error::Governance(
+                    bee_core::management::GovernanceError::RevokedCapability,
+                )) => "MANAGEMENT_REVOKED_CAPABILITY",
+                Err(_) => "OTHER",
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_REVOKED_ACCEPTED")),
             };
             node.poll(wall, started.elapsed().as_millis() as u64)?;
@@ -3046,7 +3052,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             // answer has to be withdrawn, and both belong to the same case window.
             let expiry_deadline = Instant::now() + Duration::from_secs(20);
             // The state drops the member at `at >= expires`, so the fixture waits on the real
-            // clock up to that boundary instead of assuming the second has already passed.            let mut clock_error: Option<Error> = None;
+            // clock up to that boundary instead of assuming the second has already passed.
+            let mut clock_error: Option<Error> = None;
             let mut observed_wall = 0;
             // Refresh only while valid so the first expired poll cannot hide an announce.
             let mut announces_before = announces.load(Ordering::Relaxed);
@@ -3607,7 +3614,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     wall,
                     now,
                 ) {
-                    Err(error) if error.code() == "NOT_AUTHORIZED" => "NOT_AUTHORIZED",
+                    Err(Error::Rpc(failure)) if failure.reason() == "NOT_AUTHORIZED" => {
+                        "NOT_AUTHORIZED"
+                    }
                     Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_STRANGER_CODE")),
                     Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_STRANGER_ACCEPTED")),
                 },

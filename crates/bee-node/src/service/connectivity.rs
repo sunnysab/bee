@@ -541,11 +541,12 @@ impl Config {
             &result,
             Err(error)
                 if matches!(
-                    error.code(),
-                    "PORT_MAPPING_NO_GATEWAY"
-                        | "PORT_MAPPING_NO_INTERFACE"
-                        | "PORT_MAPPING_BAD_BINDING"
-                        | "PORT_MAPPING_POLICY_PENDING"
+                    error,
+                    Error::PortMapping(
+                        bee_core::PortMappingError::NoGateway
+                            | bee_core::PortMappingError::NoInterface
+                            | bee_core::PortMappingError::PolicyPending,
+                    ) | Error::Invalid("PORT_MAPPING_BAD_BINDING")
                 )
         ) {
             request.retry_at = now.saturating_add(5_000);

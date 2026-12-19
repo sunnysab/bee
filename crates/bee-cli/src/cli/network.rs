@@ -72,9 +72,10 @@ fn create(options: Create) -> ExitCode {
         Ok(created) => created,
         Err(error) => {
             let (code, exit) = match &error {
-                bee::network::CreateError::Core(error) => {
-                    (error.code(), super::diagnostic::exit(error))
-                }
+                bee::network::CreateError::Core(error) => (
+                    super::diagnostic::hint_key(error).unwrap_or(""),
+                    super::diagnostic::exit(error),
+                ),
                 bee::network::CreateError::Cidr { .. } => ("NETWORK_CIDR_INVALID", Exit::Failure),
             };
             return super::diagnostic::fail_display("NETWORK_CREATE_FAILED", code, &error, exit);

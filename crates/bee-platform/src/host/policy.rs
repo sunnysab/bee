@@ -645,10 +645,38 @@ mod tests {
         document("tun0", &[prefix])
     }
 
+    /// 本模块会产生的宿主失败变体及其诊断标签，与断言里的短码一一对应。
+    fn host_label(reason: HostError) -> &'static str {
+        match reason {
+            HostError::EndpointConflict => "HOST_ENDPOINT_CONFLICT",
+            HostError::RouteLimit => "HOST_ROUTE_LIMIT",
+            HostError::NatLimit => "HOST_NAT_LIMIT",
+            HostError::ForwardLimit => "HOST_FORWARD_LIMIT",
+            HostError::AddressLimit => "HOST_ADDRESS_LIMIT",
+            HostError::EndpointLimit => "HOST_ENDPOINT_LIMIT",
+            HostError::HostConfigSymlink => "HOST_CONFIG_SYMLINK",
+            HostError::HostConfigDirectory => "HOST_CONFIG_DIRECTORY",
+            HostError::HostConfigNotFile => "HOST_CONFIG_NOT_FILE",
+            HostError::HostConfigOwner => "HOST_CONFIG_OWNER",
+            HostError::HostConfigMode => "HOST_CONFIG_MODE",
+            HostError::HostConfigOpen => "HOST_CONFIG_OPEN",
+            HostError::HostExecutableSymlink => "HOST_EXECUTABLE_SYMLINK",
+            HostError::HostExecutableDirectory => "HOST_EXECUTABLE_DIRECTORY",
+            HostError::HostExecutableNotFile => "HOST_EXECUTABLE_NOT_FILE",
+            HostError::HostExecutableOwner => "HOST_EXECUTABLE_OWNER",
+            HostError::HostExecutableMode => "HOST_EXECUTABLE_MODE",
+            HostError::HostExecutableOpen => "HOST_EXECUTABLE_OPEN",
+            other => panic!("unexpected host error in this module: {other:?}"),
+        }
+    }
+
+    /// 文档校验拒绝自带静态短码，宿主失败按变体还原短码，两类断言因此保持同一形状。
     fn code<T>(result: Result<T>) -> &'static str {
         match result {
             Ok(_) => "OK",
-            Err(error) => error.code(),
+            Err(Error::Invalid(label)) => label,
+            Err(Error::Host(reason)) => host_label(reason),
+            Err(other) => panic!("expected a document or host error, got {other:?}"),
         }
     }
 

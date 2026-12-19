@@ -3,8 +3,8 @@
 use super::*;
 use bee_core::identity::Identity;
 use bee_core::management::{
-    Action, AddMember, Effect, OperationClaims, PERMANENT, PacketAddrMatch, PacketFilterRule,
-    PacketProto,
+    Action, AddMember, DiagnosticKind, Effect, OperationClaims, PERMANENT, PacketAddrMatch,
+    PacketFilterRule, PacketProto,
 };
 
 const NET: NetworkId = [0x7a; 6];
@@ -189,8 +189,8 @@ fn verified_root_conflicts_and_author_isolation_reach_the_durable_candidate() {
         .expect("isolation must not be lost on an unchanged head");
     assert_eq!(candidate.head(), state.head());
     assert_eq!(
-        candidate.diagnostics().last().unwrap().kind.code(),
-        "MANAGEMENT_AUTHOR_EQUIVOCATION"
+        candidate.diagnostics().last().unwrap().kind,
+        DiagnosticKind::AuthorEquivocation
     );
     let image = candidate.encode_store().unwrap();
     let restored = State::decode_store(&image, NET, root.public(), EPOCH).unwrap();

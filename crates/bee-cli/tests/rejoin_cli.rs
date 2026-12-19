@@ -163,7 +163,9 @@ fn rejoin_config_rejects_json_and_invalid_toml_before_any_exchange() {
                 .unwrap();
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&output.stderr).contains("REJOIN_BAD_PROOF"));
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("The rejoin proof is invalid")
+            );
         }
     }
 }

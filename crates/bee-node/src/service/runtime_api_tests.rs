@@ -2236,8 +2236,8 @@ fn node_status_reports_management_capacity_without_authorization() {
             "the image budget never binds"
         );
         assert_eq!(
-            frozen.diagnostics().last().unwrap().kind.code(),
-            "MANAGEMENT_CAPACITY",
+            frozen.diagnostics().last().unwrap().kind,
+            gov::DiagnosticKind::Capacity,
             "the latch must name its cause"
         );
         // Nothing was published: the frozen head is the last accepted record, and the log

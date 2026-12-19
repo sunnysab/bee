@@ -427,7 +427,7 @@ impl Node {
             self.send_bench_locked(path, message, now)
                 .map_err(|error| match error {
                     Error::Invalid(reason) => reason,
-                    Error::Transport(reason) => reason.code(),
+                    Error::Transport(_) => "transport",
                     Error::Rpc(failure) => failure.reason(),
                     _ => "BENCH_SEND_FAILED",
                 })

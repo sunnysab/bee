@@ -159,16 +159,26 @@ fn profile_rejects_json_duplicates_unknowns_and_invalid_types() {
     let duplicate = format!("alias = \"other\"\n{text}");
     let wrong_type = text.replace("alias = \"lab-home\"", "alias = true");
     assert_ne!(wrong_type, text);
-    for bytes in [
-        &br#"{"alias":"lab-home"}"#[..],
-        unknown.as_bytes(),
-        duplicate.as_bytes(),
-        wrong_type.as_bytes(),
-        &[0xff],
+    // 每个用例写明自己该被哪一类错误拒绝：未知字段与其余解析失败不是同一种失败。
+    for (bytes, expected) in [
+        (
+            &br#"{"alias":"lab-home"}"#[..],
+            "The network profile cannot be parsed",
+        ),
+        (
+            unknown.as_bytes(),
+            "The network profile has an unknown field",
+        ),
+        (duplicate.as_bytes(), "The network profile cannot be parsed"),
+        (
+            wrong_type.as_bytes(),
+            "The network profile cannot be parsed",
+        ),
+        (&[0xff][..], "The network profile cannot be parsed"),
     ] {
         rewrite(&profile, bytes);
         let error = rejected(lab.join(&profile, &[]));
-        assert!(error.contains("BAD_NETWORK_PROFILE"), "{error}");
+        assert!(error.contains(expected), "{error}");
         assert!(!lab.device.join("member.toml").exists());
     }
 }
@@ -212,7 +222,10 @@ fn init_creates_one_identity_and_never_replaces_it() {
         profile.as_os_str(),
         lab.device.as_os_str(),
     ]));
-    assert!(error.ends_with("INIT_IDENTITY_EXISTS"), "{error}");
+    assert!(
+        error.ends_with("The local identity already exists"),
+        "{error}"
+    );
     assert_eq!(before, fs::read(lab.device.join("identity")).unwrap());
 
     // 身份文件位置上的符号链接同样不会被跟随或替换。
@@ -230,7 +243,10 @@ fn init_creates_one_identity_and_never_replaces_it() {
         profile.as_os_str(),
         other.as_os_str(),
     ]));
-    assert!(error.ends_with("INIT_IDENTITY_EXISTS"), "{error}");
+    assert!(
+        error.ends_with("The local identity already exists"),
+        "{error}"
+    );
     assert_eq!(
         other_identity.id(),
         bee_local_config::identity::load(&other.join("identity"))
@@ -347,7 +363,10 @@ fn join_rejects_tickets_and_bootstraps_that_do_not_match_the_pinned_identities()
         &ticket(&lab.authority, lab.home.public(), false),
     );
     let error = rejected(lab.join(&profile, &[]));
-    assert!(error.ends_with("JOIN_TICKET_MISMATCH"), "{error}");
+    assert!(
+        error.ends_with("The invitation does not match the member or network"),
+        "{error}"
+    );
     assert!(!lab.device.join("member.toml").exists());
 
     // 恢复本设备自己的票据，改让 profile 钉住另一个 bootstrap 公钥。
@@ -365,7 +384,7 @@ fn join_rejects_tickets_and_bootstraps_that_do_not_match_the_pinned_identities()
     );
     let error = rejected(lab.join(&profile, &[]));
     assert!(
-        error.ends_with("JOIN_BOOTSTRAP_IDENTITY_MISMATCH"),
+        error.ends_with("The bootstrap identity does not match the profile"),
         "{error}"
     );
     assert!(!lab.device.join("member.toml").exists());
@@ -381,7 +400,10 @@ fn join_rejects_tickets_and_bootstraps_that_do_not_match_the_pinned_identities()
         &ticket(&lab.authority, identity.public(), true),
     );
     let error = rejected(lab.join(&profile, &[]));
-    assert!(error.ends_with("JOIN_TICKET_MISMATCH"), "{error}");
+    assert!(
+        error.ends_with("The invitation does not match the member or network"),
+        "{error}"
+    );
     assert!(!lab.device.join("member.toml").exists());
 }
 
@@ -403,9 +425,9 @@ fn join_rejects_wildcard_multicast_and_malformed_addresses() {
     ] {
         let error = rejected(lab.join(&profile, &[OsStr::new(flag), OsStr::new(value)]));
         let expected = if flag == "--bind" {
-            "JOIN_BIND_ADDRESS"
+            "The join bind address is invalid"
         } else {
-            "JOIN_BOOTSTRAP_ADDRESS"
+            "The bootstrap address is invalid"
         };
         assert!(error.ends_with(expected), "{value}: {error}");
         assert!(!lab.device.join("member.toml").exists());
@@ -537,7 +559,10 @@ fn discovery_creates_one_private_secret_and_seed_list_and_never_replaces_them() 
 
     // 第二次 discovery 被拒绝，密钥文件一个字节都不改。
     let error = rejected(lab.discovery(&profile));
-    assert!(error.ends_with("DISCOVERY_SECRET_EXISTS"), "{error}");
+    assert!(
+        error.ends_with("The discovery secret already exists"),
+        "{error}"
+    );
     assert_eq!(secret, fs::read(&secret_file).unwrap());
     assert_eq!(seeds, fs::read(&seeds_file).unwrap());
 }
@@ -549,7 +574,10 @@ fn join_wires_the_private_dht_only_after_the_discovery_material_exists() {
     let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
     // 发现材料缺失时拒绝写出成员配置，也不留下半成品。
     let error = rejected(lab.join(&profile, &[]));
-    assert!(error.ends_with("JOIN_DISCOVERY_REQUIRED"), "{error}");
+    assert!(
+        error.ends_with("The discovery materials are required"),
+        "{error}"
+    );
     assert!(!lab.device.join("member.toml").exists());
 
     success(lab.discovery(&profile));
@@ -656,7 +684,10 @@ fn discovery_reports_the_announce_opt_in_without_changing_its_material() {
     let seeds = fs::read(lab.device.join("discovery.seeds")).unwrap();
     // 已建立的材料不会被第二次调用改写，无论开关如何。
     let error = rejected(lab.discovery(&profile));
-    assert!(error.ends_with("DISCOVERY_SECRET_EXISTS"), "{error}");
+    assert!(
+        error.ends_with("The discovery secret already exists"),
+        "{error}"
+    );
     assert_eq!(
         secret,
         fs::read(lab.device.join("discovery.secret")).unwrap()
@@ -671,7 +702,10 @@ fn discovery_reports_the_announce_opt_in_without_changing_its_material() {
         profile.as_os_str(),
         lab.device.as_os_str(),
     ]));
-    assert!(error.ends_with("DISCOVERY_SECRET_EXISTS"), "{error}");
+    assert!(
+        error.ends_with("The discovery secret already exists"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -700,12 +734,18 @@ fn dht_bootstrap_must_be_a_literal_ipv4_inside_the_profile_scope() {
     ] {
         let profile = lab.discovery_profile(dht);
         let error = rejected(lab.join(&profile, &[]));
-        assert!(error.ends_with("BAD_NETWORK_PROFILE_DHT"), "{error}");
+        assert!(
+            error.ends_with("The network profile DHT bootstrap is invalid"),
+            "{error}"
+        );
         assert!(!lab.device.join("member.toml").exists());
         #[cfg(feature = "connectivity")]
         {
             let error = rejected(lab.discovery(&profile));
-            assert!(error.ends_with("BAD_NETWORK_PROFILE_DHT"), "{error}");
+            assert!(
+                error.ends_with("The network profile DHT bootstrap is invalid"),
+                "{error}"
+            );
             assert!(!lab.device.join("discovery.secret").exists());
             assert!(!lab.device.join("discovery.seeds").exists());
         }
@@ -740,7 +780,10 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
     assert_eq!(mode(&destination.join("discovery.secret")), 0o600);
     fs::remove_file(destination.join("discovery.secret")).unwrap();
     let error = rejected(run());
-    assert!(error.ends_with("DISCOVERY_SEEDS_EXISTS"), "{error}");
+    assert!(
+        error.ends_with("The discovery seeds already exist"),
+        "{error}"
+    );
     assert!(!destination.join("discovery.secret").exists());
     assert!(source.exists());
     // Creating a fresh random secret also rolls back if the seeds already exist.
@@ -751,7 +794,10 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
         profile.as_os_str(),
         destination.as_os_str(),
     ]));
-    assert!(error.ends_with("DISCOVERY_SEEDS_EXISTS"), "{error}");
+    assert!(
+        error.ends_with("The discovery seeds already exist"),
+        "{error}"
+    );
     assert!(!destination.join("discovery.secret").exists());
     // An already installed secret may explicitly be reused without being overwritten.
     fs::copy(&source, destination.join("discovery.secret")).unwrap();
@@ -799,7 +845,10 @@ fn discovery_is_rejected_when_the_connectivity_feature_is_off() {
     let lab = Lab::new("no-connectivity");
     let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
     let error = rejected(lab.discovery(&profile));
-    assert!(error.ends_with("CONNECTIVITY_FEATURE_DISABLED"), "{error}");
+    assert!(
+        error.ends_with("Connectivity support is not enabled"),
+        "{error}"
+    );
     assert!(!lab.device.join("discovery.secret").exists());
     assert!(!lab.device.join("discovery.seeds").exists());
 }

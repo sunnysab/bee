@@ -30,39 +30,31 @@ pub const MAX_ZONE_ALIASES: usize = bee_core::management::MAX_DNS_ALIASES;
 
 /// 构建权威区时的失败原因。查询响应使用 Rcode，监听和传输错误使用 io::Error。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{}", self.code())]
 pub enum ZoneError {
+    #[error("DNS name is too long")]
     NameTooLong,
+    #[error("invalid DNS label")]
     InvalidLabel,
+    #[error("invalid DNS TTL")]
     InvalidTtl,
+    #[error("DNS host limit reached")]
     HostLimit,
+    #[error("DNS host requires an address")]
     MissingHostAddress,
+    #[error("DNS host collision")]
     HostCollision,
+    #[error("DNS service limit reached")]
     ServiceLimit,
+    #[error("invalid DNS service endpoint")]
     InvalidServiceEndpoint,
+    #[error("DNS service collision")]
     ServiceCollision,
+    #[error("DNS alias limit reached")]
     AliasLimit,
+    #[error("DNS alias collision")]
     AliasCollision,
+    #[error("DNS alias cycle")]
     AliasCycle,
-}
-
-impl ZoneError {
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::NameTooLong => "DNS_NAME_TOO_LONG",
-            Self::InvalidLabel => "DNS_INVALID_LABEL",
-            Self::InvalidTtl => "DNS_INVALID_TTL",
-            Self::HostLimit => "DNS_HOST_LIMIT",
-            Self::MissingHostAddress => "DNS_HOST_REQUIRES_ADDRESS",
-            Self::HostCollision => "DNS_HOST_COLLISION",
-            Self::ServiceLimit => "DNS_SERVICE_LIMIT",
-            Self::InvalidServiceEndpoint => "DNS_INVALID_SERVICE_ENDPOINT",
-            Self::ServiceCollision => "DNS_SERVICE_COLLISION",
-            Self::AliasLimit => "DNS_ALIAS_LIMIT",
-            Self::AliasCollision => "DNS_ALIAS_COLLISION",
-            Self::AliasCycle => "DNS_ALIAS_CYCLE",
-        }
-    }
 }
 
 const HEADER_LEN: usize = 12;
@@ -570,7 +562,7 @@ impl DnsPublisher {
             // 不发布半份记录，也不保留已撤销的旧地址。仅在发布内容变化时报告。
             super::output::emit_level(
                 "warn",
-                || serde_json::json!({"event":"dns_zone_rejected", "reason":error.code()}),
+                || serde_json::json!({"event":"dns_zone_rejected", "reason":error.to_string()}),
             );
             DnsZone::new(domain, DEFAULT_TTL).unwrap_or_default()
         });

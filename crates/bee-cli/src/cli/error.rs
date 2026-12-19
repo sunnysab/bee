@@ -10,7 +10,7 @@
 use std::error::Error as StdError;
 use std::process::ExitCode as ProcessExit;
 
-use super::diagnostic::{Exit, hint};
+use super::diagnostic::{Exit, hint, hint_key};
 use super::endpoint::EndpointError;
 
 /// 命令失败的语义原因。`Display` 就是 stderr 上的稳定错误文本。
@@ -232,7 +232,7 @@ fn core_text(error: &bee_core::Error) -> String {
         };
         return format!("{error}  {hint}");
     }
-    match hint(error.code()) {
+    match hint_key(error).and_then(hint) {
         Some(hint) => format!("{error}  {hint}"),
         None => error.to_string(),
     }

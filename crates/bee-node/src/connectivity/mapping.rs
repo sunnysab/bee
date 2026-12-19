@@ -623,9 +623,12 @@ impl Node {
                     Error::Invalid(_) | Error::PortMapping(_) | Error::Rpc(_)
                 ) =>
             {
-                self.telemetry.record_mapping_failure(error.code())
+                self.telemetry
+                    .record_mapping_class(crate::telemetry::MappingFailure::from_error(error), 1)
             }
-            Err(_) => self.telemetry.record_mapping_failure(""),
+            Err(_) => self
+                .telemetry
+                .record_mapping_class(crate::telemetry::MappingFailure::Other, 1),
         }
         result
     }

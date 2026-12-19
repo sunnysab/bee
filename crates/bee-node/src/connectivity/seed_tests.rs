@@ -314,26 +314,32 @@ fn protected_seed_start_validation_precedes_admission() -> Result<()> {
         let file = seed_file(&scratch, &node, &[ticket])?;
         let seeds = DiscoverySeeds::load(&file, node.trust.network, node.id())?;
         let mut options = config(&scratch, Vec::new());
-        let expected = match case {
+        let expected: fn(&Error) -> bool = match case {
             0 => {
                 options.secret = PathBuf::new();
-                "DISCOVERY_SECRET_PATH"
+                |error| matches!(error, Error::Invalid("DISCOVERY_SECRET_PATH"))
             }
             1 => {
                 options
                     .bootstrap
                     .push(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-                "DISCOVERY_BOOTSTRAP_PORT"
+                |error| matches!(error, Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"))
             }
             _ => {
                 node.require_tcp();
-                "DISCOVERY_UNSUPPORTED"
+                |error| {
+                    matches!(
+                        error,
+                        Error::Discovery(bee_core::DiscoveryError::Unsupported)
+                    )
+                }
             }
         };
-        assert!(matches!(
-            node.enable_discovery_with_seeds(seeds, options, runtime.handle(), WALL, 0),
-            Err(error) if error.code() == expected
-        ));
+        let result = node.enable_discovery_with_seeds(seeds, options, runtime.handle(), WALL, 0);
+        assert!(
+            matches!(&result, Err(error) if expected(error)),
+            "{result:?}"
+        );
         assert!(node.trust.member(&remote).is_err());
         assert_eq!(node.member_count(), Some(1));
         assert!(!node.discovery_enabled());

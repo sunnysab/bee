@@ -68,7 +68,9 @@ impl Failure {
 
     fn code(&self) -> &str {
         match self {
-            Self::ControlUnknown(error) | Self::Control(error) => error.code(),
+            Self::ControlUnknown(error) | Self::Control(error) => {
+                crate::cli::diagnostic::hint_key(error).unwrap_or("BENCH_CONTROL_FAILED")
+            }
             Self::Rejected(reason) => reason.as_str(),
             Self::RejectedWithoutReason => "BENCH_CONTROL_REJECTED",
             Self::Incomplete(_) => "BENCH_INCOMPLETE",

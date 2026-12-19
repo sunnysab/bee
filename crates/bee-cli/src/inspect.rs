@@ -96,7 +96,9 @@ impl Failure {
 
     pub(crate) fn hint_code(&self, command: &str) -> String {
         match self {
-            Self::Control(error) | Self::Render(error) => error.code().to_owned(),
+            Self::Control(error) | Self::Render(error) => crate::cli::diagnostic::hint_key(error)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{command}_CONTROL_FAILED")),
             Self::Rejected(_) => format!("{command}_CONTROL_REJECTED"),
             Self::Incomplete => "STATS_STATISTICS_UNAVAILABLE".into(),
         }

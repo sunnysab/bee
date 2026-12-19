@@ -989,14 +989,18 @@ pub(crate) mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// The stable error code of one refusal, so a test names the predicate that failed.
+    /// The refusal label of one call, for the tests that still compare labels.
+    ///
+    /// A refusal carries its label in the variant itself: the static `Error::Invalid` string, or
+    /// the RPC reason. Any other error is unlabelled and panics instead of being guessed at.
     pub(super) fn code<T>(result: Result<T>) -> &'static str {
         match result.err() {
-            Some(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) => error.code(),
+            Some(Error::Invalid(label)) => label,
+            Some(Error::Rpc(reason)) => reason.reason(),
             // A success is reported as such instead of panicking, so a test can assert the
             // absence of a refusal where that is the expected outcome.
             None => "OK",
-            Some(other) => panic!("expected a code, got {other:?}"),
+            Some(other) => panic!("expected a labelled refusal, got {other:?}"),
         }
     }
 
@@ -1071,14 +1075,14 @@ pub(crate) mod tests {
         assert!(authorize(&value, network, local).is_ok());
         // The identity binding is exact: another network or another local node is refused before
         // any socket, interface or namespace is read.
-        assert_eq!(
-            code(authorize(&value, [5; 6], local)),
-            "NATIVE_IDENTITY_CONTEXT"
-        );
-        assert_eq!(
-            code(authorize(&value, network, [9; 32])),
-            "NATIVE_IDENTITY_CONTEXT"
-        );
+        assert!(matches!(
+            authorize(&value, [5; 6], local),
+            Err(Error::Invalid("NATIVE_IDENTITY_CONTEXT"))
+        ));
+        assert!(matches!(
+            authorize(&value, network, [9; 32]),
+            Err(Error::Invalid("NATIVE_IDENTITY_CONTEXT"))
+        ));
         // A missing file is a refusal, and an absent path is not an error at all.
         assert!(load(Path::new("/nonexistent-host-permit"), network, local).is_err());
         assert!(load_optional(None, network, local).unwrap().is_none());
@@ -1120,7 +1124,10 @@ pub(crate) mod tests {
         ] {
             let mut partial = sparse.clone();
             partial[field] = json!(encode(&[1; 32]));
-            assert_eq!(code(spec(&partial)), "NATIVE_PINS_PARTIAL", "{field} alone");
+            assert!(
+                matches!(spec(&partial), Err(Error::Invalid("NATIVE_PINS_PARTIAL"))),
+                "{field} alone"
+            );
         }
         // The purpose label is not an authorization: an unknown or absent spelling is irrelevant.
         for purpose in [json!("production"), json!("anything"), Value::Null] {
@@ -1198,9 +1205,11 @@ pub(crate) mod tests {
             let mut wider = permit.clone();
             wider[field] = value;
             let wider = spec(&wider).unwrap();
-            assert_eq!(
-                code(NativePermit::authorize(wider, &declared)),
-                "NATIVE_AUTHORITY_SUBSET",
+            assert!(
+                matches!(
+                    NativePermit::authorize(wider, &declared),
+                    Err(Error::Invalid("NATIVE_AUTHORITY_SUBSET"))
+                ),
                 "{field}"
             );
         }
@@ -1242,7 +1251,10 @@ pub(crate) mod tests {
         permit.close();
         assert!(clone.core().check().is_err());
         // The transport policy is the same lease: closing one closes every entry point.
-        assert_eq!(code(clone.check_alive()), "NATIVE_CLOSED");
+        assert!(matches!(
+            clone.check_alive(),
+            Err(Error::Invalid("NATIVE_CLOSED"))
+        ));
         assert!(
             clone
                 .check_bind(Protocol::Udp, "192.0.2.1:49001".parse().unwrap())
@@ -1713,10 +1725,14 @@ pub(crate) mod tests {
         // refuses at the topology check; one without it refuses at the index lookup. Both are the
         // loader refusing instead of falling back to an unverified policy, so the assertion names
         // the shared property rather than one host's kernel layout.
-        let refused = code(load(&path, [4; 6], local));
+        let refused = load(&path, [4; 6], local);
         assert!(
-            refused == "NATIVE_OS_INDEX" || refused == "NATIVE_OS_ADDRESS",
-            "unexpected refusal: {refused}"
+            matches!(
+                &refused,
+                Err(Error::Invalid("NATIVE_OS_INDEX" | "NATIVE_OS_ADDRESS"))
+            ),
+            "unexpected refusal: {:?}",
+            refused.as_ref().err()
         );
         assert!(load_optional(Some(&path), [4; 6], local).is_err());
         assert!(load_optional(None, [4; 6], local).unwrap().is_none());

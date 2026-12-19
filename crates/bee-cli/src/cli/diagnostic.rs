@@ -30,6 +30,16 @@ impl Exit {
     }
 }
 
+/// 从错误推导提示键。内部错误不再携带稳定短码：只有 `Invalid` 的静态串和 RPC 的
+/// reason 仍是可用的提示键；其余领域错误依靠可读的 `Display` 与 RPC 分类提示。
+pub(crate) fn hint_key(error: &Error) -> Option<&'static str> {
+    match error {
+        Error::Invalid(code) => Some(code),
+        Error::Rpc(failure) => Some(failure.reason()),
+        _ => None,
+    }
+}
+
 pub(crate) fn hint(code: &str) -> Option<&'static str> {
     Some(match code {
         // 管理 RPC 归并后的统一机器码。
@@ -419,7 +429,9 @@ pub(crate) fn fail(prefix: &str, error: &Error) -> ExitCode {
 
 pub(crate) fn fail_with(prefix: &str, error: &Error, context: Option<Context>) -> ExitCode {
     eprintln!("{prefix}: {error}");
-    print_hint_with(error.code(), context);
+    if let Some(key) = hint_key(error) {
+        print_hint_with(key, context);
+    }
     exit(error).process()
 }
 

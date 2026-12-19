@@ -1996,10 +1996,61 @@ mod tests {
         }
     }
 
+    /// 本模块会产生的宿主失败变体及其诊断标签，与断言里的短码一一对应。
+    fn host_label(reason: HostError) -> &'static str {
+        match reason {
+            HostError::AddressUnplanned => "HOST_ADDRESS_UNPLANNED",
+            HostError::ChildNetAdminRequired => "HOST_CHILD_NET_ADMIN_REQUIRED",
+            HostError::CoexistRuleConflict => "HOST_COEXIST_RULE_CONFLICT",
+            HostError::CommandRefused => "HOST_COMMAND_REFUSED",
+            HostError::EndpointConflict => "HOST_ENDPOINT_CONFLICT",
+            HostError::ForwardLimit => "HOST_FORWARD_LIMIT",
+            HostError::ForwardRestoreFailed => "HOST_FORWARD_RESTORE_FAILED",
+            HostError::ForwardWrite => "HOST_FORWARD_WRITE",
+            HostError::IpDeadline => "HOST_IP_DEADLINE",
+            HostError::IpOutput => "HOST_IP_OUTPUT",
+            HostError::IpReap => "HOST_IP_REAP",
+            HostError::IpRuleAdd => "HOST_IP_RULE_ADD",
+            HostError::IpRuleDel => "HOST_IP_RULE_DEL",
+            HostError::IpRuleShow => "HOST_IP_RULE_SHOW",
+            HostError::IpSpawn => "HOST_IP_SPAWN",
+            HostError::IpWait => "HOST_IP_WAIT",
+            HostError::LinkError => "HOST_LINK_ERROR",
+            HostError::LinkMalformed => "HOST_LINK_MALFORMED",
+            HostError::LinkOverrun => "HOST_LINK_OVERRUN",
+            HostError::LinkRemoved => "HOST_LINK_REMOVED",
+            HostError::LinkTruncated => "HOST_LINK_TRUNCATED",
+            HostError::LinkWatch => "HOST_LINK_WATCH",
+            HostError::LocalConflict => "HOST_LOCAL_CONFLICT",
+            HostError::NamespaceChanged => "HOST_NETNS_CHANGED",
+            HostError::NamespaceUnavailable => "HOST_NETNS_UNAVAILABLE",
+            HostError::NatDeadline => "HOST_NAT_DEADLINE",
+            HostError::NatDelete => "HOST_NAT_DELETE",
+            HostError::NatForeign => "HOST_NAT_FOREIGN",
+            HostError::NatList => "HOST_NAT_LIST",
+            HostError::NatSnapshotMalformed => "HOST_NAT_SNAPSHOT_MALFORMED",
+            HostError::NatSpawn => "HOST_NAT_SPAWN",
+            HostError::NatStdin => "HOST_NAT_STDIN",
+            HostError::NatWrite => "HOST_NAT_WRITE",
+            HostError::OwnedIpAddressAdd => "OWNED_IP_ADDRESS_ADD",
+            HostError::OwnedIpLinkUp => "OWNED_IP_LINK_UP",
+            HostError::OwnedIpRouteAdd => "OWNED_IP_ROUTE_ADD",
+            HostError::RouteConflict => "HOST_ROUTE_CONFLICT",
+            HostError::RouteUnplanned => "HOST_ROUTE_UNPLANNED",
+            HostError::SnapshotMalformed => "HOST_SNAPSHOT_MALFORMED",
+            HostError::TunIndex => "HOST_TUN_IFINDEX",
+            HostError::TunLost => "HOST_TUN_LOST",
+            HostError::TunName => "HOST_TUN_NAME",
+            HostError::ViewNotValidated => "HOST_VIEW_NOT_VALIDATED",
+            other => panic!("unexpected host error in this module: {other:?}"),
+        }
+    }
+
+    /// 文档校验拒绝自带静态短码，宿主失败按变体还原短码，两类断言因此保持同一形状。
     fn failure<T>(result: Result<T>) -> &'static str {
         match result {
-            Err(Error::Invalid(code)) => code,
-            Err(Error::Host(reason)) => reason.code(),
+            Err(Error::Invalid(label)) => label,
+            Err(Error::Host(reason)) => host_label(reason),
             Err(other) => panic!("expected a host or validation error, got {other:?}"),
             Ok(_) => panic!("expected a refusal"),
         }
