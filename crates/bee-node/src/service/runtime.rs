@@ -658,7 +658,7 @@ pub(crate) fn peering_status(
             let mut mapping = PeeringMapping {
                 role: status.role,
                 handshake: status.handshake,
-                last_rejection: status.last_rejection.map(str::to_owned),
+                last_rejection: status.last_rejection,
                 traffic: status.traffic.map(|traffic| traffic.status()),
                 control: status.control.map(|control| control.status()),
                 ..PeeringMapping::member(route)

@@ -11,6 +11,7 @@ use super::{
 use crate::{
     Node,
     experiment::{self, WALL},
+    telemetry::DropReason,
 };
 use bee_core::{
     NetworkId, NodeId, PathId,
@@ -294,7 +295,7 @@ fn raw_cookie_admission_is_bounded() {
         "every request must be accounted for exactly once"
     );
     assert_eq!(
-        drop_count(&node, "RETRY_RATE_LIMITED"),
+        drop_count(&node, DropReason::Capacity),
         REQUESTS - replies.len() as u64,
         "retry surplus must be charged to the retry bucket: {:?}",
         node.stats.drop_reasons
@@ -328,7 +329,7 @@ fn raw_cookie_admission_is_bounded() {
         node.stats.unverified_input_bytes >= expected
     });
     assert_eq!(
-        drop_count(&node, "UNVERIFIED_CONTROL_DENIED"),
+        drop_count(&node, DropReason::Unauthorized),
         1,
         "a wrong-Network SIGNAL1 must be denied before the Cookie: {:?}",
         node.stats.drop_reasons
@@ -409,9 +410,10 @@ fn raw_cookie_admission_is_bounded() {
         "expired-Cookie echo",
         |node| node.stats.unverified_input_bytes >= expected,
     );
+    // 超时 Cookie 与之前的错网络 SIGNAL1 同归 Unauthorized：累计两次，本次只增一次。
     assert_eq!(
-        drop_count(&node, "COOKIE_INVALID"),
-        1,
+        drop_count(&node, DropReason::Unauthorized),
+        2,
         "an expired Cookie was not rejected: {:?}",
         node.stats.drop_reasons
     );
@@ -483,14 +485,14 @@ fn raw_cookie_admission_is_bounded() {
             .then(|| node.stats.unverified_response_bytes as f64 / input_bytes as f64),
         "state_before_cookie": &state_before_cookie,
         "wrong_network_signal": {
-            "drop_reason": "UNVERIFIED_CONTROL_DENIED",
+            "drop_reason": "unauthorized",
             "responses": 0,
             "signature_checks_delta": 0,
             "state_delta": 0,
         },
         "expired_cookie_echo": {
             "wall_delta_s": EXPIRY_WALL_DELTA_S,
-            "drop_reason": "COOKIE_INVALID",
+            "drop_reason": "unauthorized",
             "responses": 0,
             "signature_checks_delta": 0,
             "noise_started_delta": 0,
@@ -617,7 +619,7 @@ fn raw_stream_batches_are_received_and_dropped() {
         node.stats.drop_reasons
     );
     assert_eq!(
-        drop_count(&node, "UNKNOWN_ENDPOINT"),
+        drop_count(&node, DropReason::Other),
         STREAM_PACKETS,
         "every unverified DATA copy must fail the same way: {:?}",
         node.stats.drop_reasons
@@ -800,7 +802,7 @@ fn raw_source_churn_and_key_rotation_are_bounded() {
     // A relay never delivers business DATA: delivery is observed on B, and B owns
     // the replay window that a Counter reset would break.
     let b_delivered_baseline = lab.nodes[2].stats.delivered;
-    let b_replay_baseline = drop_count(&lab.nodes[2], "REPLAY_OR_TOO_OLD");
+    let b_replay_baseline = drop_count(&lab.nodes[2], DropReason::Replay);
     let mut midpoint_rss: Option<Option<usize>> = None;
     let mut legit_sent = 0u64;
     let mut legit_delivered = 0u64;
@@ -1175,7 +1177,7 @@ fn raw_source_churn_and_key_rotation_are_bounded() {
     // Route counters must keep increasing across the whole run: a Counter reset
     // would surface as replay rejection at B, which received every legit frame.
     assert_eq!(
-        drop_count(&lab.nodes[2], "REPLAY_OR_TOO_OLD"),
+        drop_count(&lab.nodes[2], DropReason::Replay),
         b_replay_baseline,
         "the A-B Counter reset or repeated: {:?}",
         lab.nodes[2].stats.drop_reasons

@@ -589,7 +589,7 @@ impl Node {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::test_support::TempDir;
+    use crate::{telemetry::DropReason, test_support::TempDir};
     use bee_core::control::{Payload, UDP_MAX};
     use bee_core::membership::TicketClaims;
     const WALL: u64 = 1000;
@@ -1985,19 +1985,19 @@ mod tests {
                         nodes[0]
                             .stats
                             .drop_reasons
-                            .get("COOKIE_REQUIRED")
+                            .get(&DropReason::Unauthorized)
                             .copied()
                             .unwrap_or(0),
                         nodes[1]
                             .stats
                             .drop_reasons
-                            .get("COOKIE_REQUIRED")
+                            .get(&DropReason::Unauthorized)
                             .copied()
                             .unwrap_or(0),
                         nodes[0]
                             .stats
                             .drop_reasons
-                            .get("HOP_HANDSHAKE_BUSY")
+                            .get(&DropReason::Capacity)
                             .copied()
                             .unwrap_or(0),
                         nodes[0].neighbor_epoch(relay).is_some(),

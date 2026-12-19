@@ -19,6 +19,7 @@ use crate::{
     Node,
     connectivity::test_support::{self, PermitAnchors},
     permit::{HostPermit, fixture_build_authority},
+    telemetry::DropReason,
 };
 use bee_core::management::OpId;
 use bee_core::{
@@ -2437,13 +2438,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Ok(());
         }
         // An independent observer confirms the mapped tuple forwards to this Node's own socket.
+        // 拒绝类旧码（含 *_DENIED）归并进 Unauthorized 分类，因此这里直接读该分类计数。
         let denied_before = node
             .stats
             .drop_reasons
-            .iter()
-            .filter(|(reason, _)| reason.contains("DENIED"))
-            .map(|(_, count)| *count)
-            .sum::<u64>();
+            .get(&DropReason::Unauthorized)
+            .copied()
+            .unwrap_or(0);
         observer.send_to(b"chain-probe", SocketAddr::V4(CHAIN_EXTERNAL))?;
         // Every later wait drives the runtime too: the mapping client renews its lease on it, and an
         // expired answer would silently close the announce gate.
@@ -2461,7 +2462,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             |node| {
                 node.stats
                     .drop_reasons
-                    .get("NATIVE_ENDPOINT_DENIED")
+                    .get(&DropReason::Unauthorized)
                     .copied()
                     .unwrap_or(0)
                     > denied_before
@@ -2478,10 +2479,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         let denied = node
             .stats
             .drop_reasons
-            .iter()
-            .filter(|(reason, _)| reason.contains("DENIED"))
-            .map(|(_, count)| *count)
-            .sum::<u64>();
+            .get(&DropReason::Unauthorized)
+            .copied()
+            .unwrap_or(0);
         if forward_error.is_some() || forwarded < 1 || !sources.contains(&observer_source) {
             return Err(Error::Invalid("NATIVE_CHAIN_FORWARD"));
         }

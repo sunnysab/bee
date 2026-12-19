@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     Node,
     experiment::{WALL, ipv4, path, pump, session},
+    telemetry::DropReason,
 };
 use bee_core::identity::{Identity, Trust, network_id};
 
@@ -498,15 +499,12 @@ fn finished_panic_with_busy_waiter_keeps_cleanup_until_sealed() -> Result<()> {
         &completion
     ));
     assert_eq!(completion.outcome.get(), Outcome::UNKNOWN);
-    assert!(
-        !nodes[0]
-            .stats
-            .drop_reasons
-            .contains_key("DISCOVERY_CLEANUP_PENDING")
-    );
+    // 待处理的清理不再单独成码而归并进 Other：此刻只允许那一次查找失败被记账。
     assert_eq!(
-        nodes[0].stats.drop_reasons.get("DISCOVERY_LOOKUP_FAILED"),
-        Some(&1)
+        nodes[0].stats.drop_reasons.get(&DropReason::Other),
+        Some(&1),
+        "保留的清理不得额外记一次丢弃: {:?}",
+        nodes[0].stats.drop_reasons
     );
     drop(guard);
 
@@ -514,16 +512,12 @@ fn finished_panic_with_busy_waiter_keeps_cleanup_until_sealed() -> Result<()> {
     nodes[0].reap_discovery();
     assert!(nodes[0].discovery_cleanup.is_none());
     assert_eq!(completion.outcome.get(), Outcome::PANIC);
+    // 收割 panic 时为 join 失败再记一次，加上已记账的一次查找失败，同属 Other。
     assert_eq!(
-        nodes[0]
-            .stats
-            .drop_reasons
-            .get("DISCOVERY_WORKER_JOIN_FAILED"),
-        Some(&1)
-    );
-    assert_eq!(
-        nodes[0].stats.drop_reasons.get("DISCOVERY_LOOKUP_FAILED"),
-        Some(&1)
+        nodes[0].stats.drop_reasons.get(&DropReason::Other),
+        Some(&2),
+        "收割 worker 的 join 失败应比先前多记录一次丢弃: {:?}",
+        nodes[0].stats.drop_reasons
     );
     Ok(())
 }
@@ -533,14 +527,14 @@ fn finished_failure_stop_reports_once_without_poll() -> Result<()> {
     let (runtime, mut nodes, _) = failed_worker_node()?;
     let cleanup = nodes[0].stop_discovery();
     assert_eq!(
-        nodes[0].stats.drop_reasons.get("DHT_BOOTSTRAP_UNRESOLVED"),
+        nodes[0].stats.drop_reasons.get(&DropReason::Other),
         Some(&1)
     );
     runtime.block_on(cleanup.wait())?;
     nodes[0].reap_discovery();
     nodes[0].stop_discovery();
     assert_eq!(
-        nodes[0].stats.drop_reasons.get("DHT_BOOTSTRAP_UNRESOLVED"),
+        nodes[0].stats.drop_reasons.get(&DropReason::Other),
         Some(&1)
     );
     Ok(())
@@ -556,7 +550,7 @@ fn finished_failure_enable_reaps_and_restarts_without_poll() -> Result<()> {
         &nodes[0].discovery.as_ref().expect("new worker").completion
     ));
     assert_eq!(
-        nodes[0].stats.drop_reasons.get("DHT_BOOTSTRAP_UNRESOLVED"),
+        nodes[0].stats.drop_reasons.get(&DropReason::Other),
         Some(&1)
     );
     let cleanup = nodes[0].stop_discovery();
@@ -570,18 +564,23 @@ fn finished_failure_busy_results_survive_stop_until_reap() -> Result<()> {
     let results = Arc::clone(&nodes[0].discovery.as_ref().expect("worker").results);
     let guard = lock(&results);
     let cleanup = nodes[0].stop_discovery();
-    assert!(
-        !nodes[0]
+    assert_eq!(
+        nodes[0]
             .stats
             .drop_reasons
-            .contains_key("DHT_BOOTSTRAP_UNRESOLVED")
+            .get(&DropReason::Other)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "诊断槽被占据时不得报出拨号失败: {:?}",
+        nodes[0].stats.drop_reasons
     );
     runtime.block_on(cleanup.wait())?;
     drop(guard);
     nodes[0].reap_discovery();
     nodes[0].reap_discovery();
     assert_eq!(
-        nodes[0].stats.drop_reasons.get("DHT_BOOTSTRAP_UNRESOLVED"),
+        nodes[0].stats.drop_reasons.get(&DropReason::Other),
         Some(&1)
     );
     Ok(())
@@ -622,12 +621,7 @@ fn node_reclaims_revoked_resolution_and_can_restart() -> Result<()> {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(!nodes[0].discovery_enabled());
-    assert!(
-        nodes[0]
-            .stats
-            .drop_reasons
-            .contains_key("DISCOVERY_START_REVOKED")
-    );
+    assert!(nodes[0].stats.drop_reasons.contains_key(&DropReason::Other));
     let (entered, observed) = mpsc::channel();
     let (release, gate) = mpsc::channel();
     *lock(&RESOLVER_PAUSE) = Some((entered, gate));
@@ -2323,12 +2317,7 @@ fn a_refused_candidate_reports_the_existing_reason_once_per_batch() -> Result<()
     for now in [0, 1, 2_000, 2_001, 4_000, 4_001] {
         node.discovery_tick(WALL, now)?;
     }
-    assert_eq!(
-        node.stats
-            .drop_reasons
-            .get("DISCOVERED_NEIGHBOR_CROSS_PEER"),
-        Some(&1)
-    );
+    assert_eq!(node.stats.drop_reasons.get(&DropReason::Other), Some(&1));
     // The counter follows every real refusal, not the once-per-batch diagnosis above.
     assert!(
         node.statistics_snapshot(WALL, 0).counters
@@ -2402,13 +2391,26 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
                 },
                 &[b_id]
             ));
-            assert!(
-                !node
-                    .stats
+            assert_eq!(
+                node.stats
                     .drop_reasons
-                    .contains_key("DISCOVERY_ADMISSION_EXHAUSTED")
+                    .get(&DropReason::Other)
+                    .copied()
+                    .unwrap_or(0),
+                0,
+                "重试期间不得报出准入耗尽或其他 Other 类丢弃: {:?}",
+                node.stats.drop_reasons
             );
-            assert!(!node.stats.drop_reasons.contains_key("HOP_HANDSHAKE_BUSY"));
+            assert_eq!(
+                node.stats
+                    .drop_reasons
+                    .get(&DropReason::Capacity)
+                    .copied()
+                    .unwrap_or(0),
+                0,
+                "待处理的拨号不得报出 HOP_HANDSHAKE_BUSY: {:?}",
+                node.stats.drop_reasons
+            );
         }
         let expires = started_at + 10_000;
         node.poll(WALL + expires / 1000, expires)?;
@@ -2424,11 +2426,15 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
                     node.session_engine.handshakes.is_empty(),
                     "backoff must prevent a new dial"
                 );
-                assert!(
-                    !node
-                        .stats
+                assert_eq!(
+                    node.stats
                         .drop_reasons
-                        .contains_key("DISCOVERY_ADMISSION_EXHAUSTED")
+                        .get(&DropReason::Other)
+                        .copied()
+                        .unwrap_or(0),
+                    0,
+                    "避退期间不得报出准入耗尽: {:?}",
+                    node.stats.drop_reasons
                 );
             }
         }
@@ -2438,16 +2444,12 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
         node.poll(WALL + now / 1000, now)?;
     }
     assert_eq!(
-        node.stats.drop_reasons.get("DISCOVERY_ADMISSION_EXHAUSTED"),
-        Some(&1)
+        node.stats.drop_reasons.get(&DropReason::Other),
+        Some(&1),
+        "准入耗尽只记一次: {:?}",
+        node.stats.drop_reasons
     );
-    assert!(!node.stats.drop_reasons.contains_key("HOP_HANDSHAKE_BUSY"));
-    assert!(
-        !node
-            .stats
-            .drop_reasons
-            .contains_key("DISCOVERY_LOOKUP_EMPTY")
-    );
+    assert_eq!(node.stats.drop_reasons.get(&DropReason::Capacity), None);
     assert!(node.session_engine.handshakes.is_empty());
     assert!(node.neighbor_epoch(b_id).is_none());
     let SocketAddr::V4(fresh) = peer.addresses()?[0] else {
@@ -2464,17 +2466,13 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
     // A healthy seed suppresses empty lookup diagnostics without rekeying or disconnecting.
     worker.publish_at(1, Vec::new(), Some("DISCOVERY_LOOKUP_EMPTY"));
     node.discovery_tick(WALL + 40, 40_004)?;
-    assert!(
-        !node
-            .stats
-            .drop_reasons
-            .contains_key("DISCOVERY_LOOKUP_EMPTY")
+    assert_eq!(
+        node.stats.drop_reasons.get(&DropReason::Other),
+        Some(&1),
+        "健康种子抑制空查找诊断且准入耗尽仍只记一次: {:?}",
+        node.stats.drop_reasons
     );
     assert_eq!(node.neighbor_epoch(b_id), epoch);
-    assert_eq!(
-        node.stats.drop_reasons.get("DISCOVERY_ADMISSION_EXHAUSTED"),
-        Some(&1)
-    );
     Ok(())
 }
 
@@ -2549,11 +2547,7 @@ fn an_expired_wait_budget_keeps_the_owner_and_never_reports_success() -> Result<
     // The sticky timeout is recorded once and the finished cleanup is reaped.
     node.poll(WALL, 0)?;
     assert!(!node.discovery_cleanup_pending());
-    assert!(
-        node.stats
-            .drop_reasons
-            .contains_key("DISCOVERY_CLOSE_TIMEOUT")
-    );
+    assert!(node.stats.drop_reasons.contains_key(&DropReason::Expired));
     // Nothing is left behind: the real join consumed the handle and no thread survives it.
     assert!(
         completion

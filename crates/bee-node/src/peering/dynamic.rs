@@ -245,7 +245,7 @@ pub(crate) struct DynamicLink {
     attempt: Option<DynamicAttempt>,
     active: Option<DynamicPeeringEntry>,
     retiring: Option<RetiringChannel>,
-    last_rejection: Option<&'static str>,
+    last_rejection: Option<String>,
     traffic: super::PeeringTraffic,
     // 仅用于判断发起方的本机映射是否改变，发送目标仍是已认证的网关。
     rebind_pending: bool,
@@ -279,18 +279,18 @@ impl DynamicLink {
             .is_some_and(|entry| node.live_dynamic_forwarding(entry, wall, now));
         let last_rejection =
             if !(self.local_grant.not_before..self.local_grant.expires).contains(&wall) {
-                Some("PEERING_GRANT_EXPIRED")
+                Some("PEERING_GRANT_EXPIRED".to_string())
             } else if !(self.trust.declaration.not_before..self.trust.declaration.expires)
                 .contains(&wall)
             {
-                Some("PEERING_DELEGATION_EXPIRED")
+                Some("PEERING_DELEGATION_EXPIRED".to_string())
             } else {
                 self.trust
                     .check_live_approval(node, wall, now)
                     .err()
                     .as_ref()
-                    .map(super::rejection_code)
-                    .or(self.last_rejection)
+                    .map(|error| error.to_string())
+                    .or_else(|| self.last_rejection.clone())
             };
         super::PeeringLinkStatus {
             role,
@@ -421,7 +421,7 @@ impl Peering {
 
     pub(super) fn record_dynamic_rejection(&mut self, key: &[u8], error: &Error) {
         if let Some(link) = self.dynamic_links.get_mut(key) {
-            link.last_rejection = Some(super::rejection_code(error));
+            link.last_rejection = Some(error.to_string());
         }
     }
 
@@ -1426,7 +1426,8 @@ impl Node {
                         "context":crate::management_rpc::hex(&SessionScope::Dynamic(link.id).bytes()),
                         "reason":reason})
                 });
-                link.last_rejection.get_or_insert(reason);
+                link.last_rejection
+                    .get_or_insert_with(|| reason.to_string());
                 if let Some(DynamicAttempt::Pending(entry)) = link.attempt.take() {
                     retired.push(*entry);
                 }
@@ -1440,7 +1441,7 @@ impl Node {
             {
                 let entry = link.active.take().expect("expired session");
                 if now >= entry.keepalive.deadline {
-                    link.last_rejection = Some("PEERING_KEEPALIVE_TIMEOUT");
+                    link.last_rejection = Some("PEERING_KEEPALIVE_TIMEOUT".to_string());
                     #[cfg(target_os = "linux")]
                     crate::service::output::emit_level("warn", || {
                         serde_json::json!({"event":"peering_session_revoked",
@@ -4555,7 +4556,10 @@ mod tests {
             Err(Error::Rpc(RpcFailure::PeeringOutputRateLimited))
         ));
         assert!(a.peering.dynamic_session(context).is_none());
-        assert_eq!(mapping(&a, 2)["last_rejection"], "PEERING_OUTPUT_DENIED");
+        assert_eq!(
+            mapping(&a, 2)["last_rejection"],
+            "The peering output is rate limited"
+        );
         let confirm = pending(&a).flight.output();
         a.output = output;
         a.peering_dynamic_tick(WALL, 2 + RETRY_MS).unwrap();
@@ -5432,7 +5436,10 @@ mod tests {
         assert!(only_link(&a).attempt.is_none());
         let status = mapping(&a, 101);
         assert_eq!(status["handshake"], "established");
-        assert_eq!(status["last_rejection"], "PEERING_SESSION_RESOURCE_LIMITED");
+        assert_eq!(
+            status["last_rejection"],
+            "The peering session resource limit was reached"
+        );
         assert_eq!(a.path_runtime.paths.labels.occupied(), 1);
         a.send_peering_ip(context, &packet(20), WALL, 102).unwrap();
         deliver(&mut b, 102);

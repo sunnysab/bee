@@ -552,6 +552,7 @@ impl NativeIo {
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) mod windows_tests {
     use super::*;
+    use crate::telemetry::DropReason;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Fault {
@@ -659,7 +660,7 @@ pub(crate) mod windows_tests {
             let dropped = nodes[1]
                 .stats
                 .drop_reasons
-                .get("NATIVE_RESULT_UNCERTAIN")
+                .get(&DropReason::Other)
                 .copied()
                 .unwrap_or(0);
             let noise_before = nodes[1].stats.noise_started;
@@ -679,7 +680,7 @@ pub(crate) mod windows_tests {
                         nodes[1]
                             .stats
                             .drop_reasons
-                            .get("NATIVE_RESULT_UNCERTAIN")
+                            .get(&DropReason::Other)
                             .copied()
                             .unwrap_or(0),
                         dropped
@@ -698,7 +699,7 @@ pub(crate) mod windows_tests {
                         nodes[1]
                             .stats
                             .drop_reasons
-                            .get("NATIVE_RESULT_UNCERTAIN")
+                            .get(&DropReason::Other)
                             .copied()
                             .unwrap_or(0),
                         dropped + 1

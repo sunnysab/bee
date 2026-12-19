@@ -5,6 +5,7 @@
 //! is NAT evidence. Both public gates stay closed and no Core config, budget, limit or validation
 //! is relaxed to make these tests pass.
 use crate::experiment::{self, WALL};
+use crate::telemetry::DropReason;
 use bee_core::{
     EpochId, NetworkId, PathId,
     control::{Envelope, IngressMode, Payload},
@@ -52,8 +53,8 @@ fn drain(socket: &UdpSocket) -> usize {
     count
 }
 
-fn drops(node: &crate::Node, reason: &str) -> u64 {
-    node.stats.drop_reasons.get(reason).copied().unwrap_or(0)
+fn drops(node: &crate::Node, reason: DropReason) -> u64 {
+    node.stats.drop_reasons.get(&reason).copied().unwrap_or(0)
 }
 
 /// Reads the signed rebinding challenge the Relay addressed to this socket. Nothing retransmits
@@ -181,7 +182,7 @@ fn rb04_candidate_races() {
 
     let attempted = racers.len();
     let admitted = usize::try_from(nodes[1].stats.rebind_candidates).unwrap();
-    let capacity = drops(&nodes[1], "REBIND_PEER_CAPACITY");
+    let capacity = drops(&nodes[1], DropReason::Capacity);
     assert_eq!(
         admitted, nodes[1].limits.rebind_per_peer,
         "only the local per-peer bound may be tabled"
@@ -289,13 +290,13 @@ fn rb04_candidate_races() {
         &ack_payload(&challenged[0].1, original),
         AT,
     );
-    let refused = drops(&nodes[1], "COOKIE_REQUIRED");
+    let refused = drops(&nodes[1], DropReason::Unauthorized);
     nodes[0].transports.sockets[0]
         .send_to(&stale_from_old, relay_address)
         .unwrap();
     nodes[1].poll(WALL + AT / 1000, AT).unwrap();
     assert_eq!(
-        drops(&nodes[1], "COOKIE_REQUIRED"),
+        drops(&nodes[1], DropReason::Unauthorized),
         refused + 1,
         "the retired tuple has no pending descriptor left to claim: {:?}",
         nodes[1].stats.drop_reasons
@@ -441,14 +442,14 @@ fn rb06_context_isolation() {
 
     // (1) A genuine signature from a member that is *not* the tuple's Peer. B is already trusted
     // and is an authenticated Neighbor of R, so only the tuple owner may complete this challenge.
-    let wrong_origin = drops(&nodes[1], "BAD_PROBE_ACK");
+    let wrong_origin = drops(&nodes[1], DropReason::Other);
     let wrong_peer = sign_as(&mut nodes[2], network, relay, &echo, now);
     nodes[0].transports.sockets[0]
         .send_to(&wrong_peer, relay_v4)
         .unwrap();
     nodes[1].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(
-        drops(&nodes[1], "BAD_PROBE_ACK"),
+        drops(&nodes[1], DropReason::Other),
         wrong_origin + 1,
         "a wrong-Peer answer is refused on its origin: {:?}",
         nodes[1].stats.drop_reasons
@@ -460,7 +461,7 @@ fn rb06_context_isolation() {
     );
 
     // (2) A genuine signature under the wrong Network is refused before any Ed25519 work.
-    let wrong_network = drops(&nodes[1], "UNVERIFIED_CONTROL_DENIED");
+    let wrong_network = drops(&nodes[1], DropReason::Unauthorized);
     let foreign = sign_as(&mut nodes[0], [0x5a; 6], relay, &echo, now);
     let decoded = bee_wire::envelope::SignedFrame::decode(&foreign, bee_core::control::UDP_MAX)
         .expect("framed control");
@@ -473,7 +474,7 @@ fn rb06_context_isolation() {
         .unwrap();
     nodes[1].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(
-        drops(&nodes[1], "UNVERIFIED_CONTROL_DENIED"),
+        drops(&nodes[1], DropReason::Unauthorized),
         wrong_network + 1,
         "a foreign Network never reaches the pending descriptor"
     );
@@ -482,14 +483,14 @@ fn rb06_context_isolation() {
 
     // (3) The original IPv4 challenge echoed from A's IPv6 socket to R's IPv6 address. That
     // arrival is a different local socket, so the IPv4 descriptor cannot be claimed at all.
-    let wrong_seat = drops(&nodes[1], "UNSOLICITED_PROBE_ACK");
+    let wrong_seat = drops(&nodes[1], DropReason::Other);
     let crossed = sign_as(&mut nodes[0], network, relay, &echo, now);
     nodes[0].transports.sockets[1]
         .send_to(&crossed, relay_v6)
         .unwrap();
     nodes[1].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(
-        drops(&nodes[1], "UNSOLICITED_PROBE_ACK"),
+        drops(&nodes[1], DropReason::Other),
         wrong_seat + 1,
         "an answer on the other local socket is a different seat: {:?}",
         nodes[1].stats.drop_reasons
@@ -682,9 +683,7 @@ fn rb06_context_isolation() {
             "rejected": nodes[1].stats.rebind_rejected,
             "candidates": nodes[1].stats.rebind_candidates,
             "probes": nodes[1].stats.rebind_probes,
-            "bad_probe_ack": drops(&nodes[1], "BAD_PROBE_ACK"),
-            "unverified_control_denied": drops(&nodes[1], "UNVERIFIED_CONTROL_DENIED"),
-            "wrong_seat": drops(&nodes[1], "UNSOLICITED_PROBE_ACK"),
+            "drop_class_counts": nodes[1].stats.drop_reasons,
             "hop_epoch_changed": new_hop != old_hop,
             "retired_epoch_framed": stale_frame.is_ok(),
             "candidates_immediately_after_rekey": candidates_immediately_after_rekey,

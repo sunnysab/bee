@@ -1,5 +1,6 @@
 use super::*;
 use crate::session_engine::HalfOpen;
+use crate::telemetry::DropReason;
 use bee_core::RpcFailure;
 use bee_core::label::Binding;
 use serde_json::json;
@@ -961,7 +962,7 @@ fn path_and_inbox_caps_do_not_expand_or_replace_active_labels() {
     server.poll(WALL, 0).unwrap();
     assert_eq!(server.inbox.len(), 1);
     assert_eq!(
-        server.stats.drop_reasons.get("INBOX_RESOURCE_LIMITED"),
+        server.stats.drop_reasons.get(&DropReason::Capacity),
         Some(&1)
     );
     assert_eq!(
@@ -1377,7 +1378,7 @@ fn duplicate_local_ready_on_another_udp_tuple_is_not_replayed() {
         "另一个已验证 tuple 不得触发 READY 缓存重发"
     );
     assert_eq!(
-        nodes[0].stats.drop_reasons.get("READY_WRONG_TRANSPORT"),
+        nodes[0].stats.drop_reasons.get(&DropReason::Other),
         Some(&1)
     );
     let original = nodes[0].addresses().unwrap()[0];
@@ -1403,7 +1404,7 @@ fn duplicate_local_ready_on_another_udp_tuple_is_not_replayed() {
         "相同地址的新 socket 代次不得继承旧 READY 缓存"
     );
     assert_eq!(
-        nodes[0].stats.drop_reasons.get("READY_WRONG_TRANSPORT"),
+        nodes[0].stats.drop_reasons.get(&DropReason::Other),
         Some(&2)
     );
 }

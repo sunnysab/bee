@@ -2,6 +2,7 @@
 use crate::{
     Node,
     experiment::{WALL, path, pump, session, setup_hop},
+    telemetry::DropReason,
 };
 use bee_wire::DataHeader;
 
@@ -60,7 +61,7 @@ fn path_budget_is_immutable_and_each_hop_rejects_an_oversized_proposal() {
     pump(&mut nodes, 1_000).unwrap();
     assert!(!nodes[0].is_active(rejected, 1_000));
     assert_eq!(
-        nodes[1].stats.drop_reasons.get("PATH_MTU_EXCEEDED"),
+        nodes[1].stats.drop_reasons.get(&DropReason::Transport),
         Some(&1)
     );
     assert_eq!(nodes[1].resources().paths, 0);

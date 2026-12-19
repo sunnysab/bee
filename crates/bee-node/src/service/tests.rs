@@ -1,6 +1,7 @@
 //! Opt-in Node integration checks. These are real loopback CONTROL/Noise, not physical evidence.
 use super::*;
 use crate::autonomy::tests::Lab;
+use crate::telemetry::DropReason;
 use bee_core::RpcFailure;
 use bee_core::service::policy::Effect;
 const WALL: u64 = 1000;
@@ -1737,7 +1738,7 @@ fn removing_a_delegate_cancels_only_its_intent_without_blocking_control_propagat
         lab.nodes[1]
             .stats
             .drop_reasons
-            .get("INSTANCE_NOT_DELEGATED")
+            .get(&DropReason::Unauthorized)
             .copied()
             .unwrap_or(0),
         0

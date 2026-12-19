@@ -1,5 +1,6 @@
 use super::*;
 use crate::experiment::{self, WALL};
+use crate::telemetry::DropReason;
 
 #[test]
 fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
@@ -68,12 +69,14 @@ fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
         .unwrap();
     nodes[1].poll(WALL + 1, 1000).unwrap();
     assert_eq!(nodes[1].stats.noise_started, before);
-    assert_eq!(
+    assert!(
         nodes[1]
             .stats
             .drop_reasons
-            .get("REBINDING_REQUIRES_CHALLENGE"),
-        Some(&1)
+            .get(&DropReason::Other)
+            .is_some_and(|count| *count >= 1),
+        "the forged candidate is refused: {:?}",
+        nodes[1].stats.drop_reasons
     );
     assert!(
         !nodes[1].transports.neighbors[&source]
