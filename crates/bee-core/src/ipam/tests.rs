@@ -7,7 +7,7 @@ use crate::management::{
     OpId, OperationClaims, PERMANENT, PoolId, PoolKind, RealmId, ReleaseAddress, ReserveAddress,
     RevokeCapability, Scope, SetGuestPolicy, SetIpPool,
 };
-use crate::{Error, NetworkId, NodeId};
+use crate::{Error, IpamError, ManagementStateError, NetworkId, NodeId, StoreError};
 use std::net::IpAddr;
 
 const NET: NetworkId = [0x5a; 6];
@@ -331,7 +331,7 @@ fn authority_requires_pool_kind_capability_node_and_realm() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))
+        Err(Error::ManagementState(ManagementStateError::UnknownPool))
     ));
     let mut claimed = base;
     claimed.pool = POOL_GUEST;
@@ -620,7 +620,7 @@ fn observed_preferred_ip_refuses_or_allocates_an_unoccupied_fallback() {
     let allocation = allocation(POOL4, lab.peer_cap);
     assert!(matches!(
         state.propose_with_preference(&peer(), &lab.gov, allocation, strict, PERMANENT, NOW, 1),
-        Err(Error::Invalid("MANAGEMENT_PREFERRED_IP_CONFLICT"))
+        Err(Error::Ipam(IpamError::PreferredIpConflict))
     ));
     assert_eq!(state.encode_store().unwrap(), image);
     let soft = DynamicPreference {
@@ -675,7 +675,7 @@ fn preferred_ip_respects_a_confirmed_reservation_before_the_first_tick() {
         state.propose_with_preference(
             &identity, &lab.gov, allocation, preferred, PERMANENT, NOW, 0
         ),
-        Err(Error::Invalid("MANAGEMENT_PREFERRED_IP_CONFLICT"))
+        Err(Error::Ipam(IpamError::PreferredIpConflict))
     ));
     assert!(state.entries().is_empty());
     let fallback = state
@@ -914,7 +914,7 @@ fn a_confirmed_static_pins_its_owner_and_replay_cannot_restore_dynamic() {
             NOW,
             OBSERVE_MS + 1
         ),
-        Err(Error::Invalid("MANAGEMENT_STATIC_PINNED"))
+        Err(Error::Ipam(IpamError::StaticPinned))
     ));
     state.tick(&lab.gov, NOW, 2 * OBSERVE_MS + 1).unwrap();
     assert_eq!(state.owner("10.0.0.62".parse().unwrap()), Some(host().id()));
@@ -1210,7 +1210,7 @@ fn expiry_and_generation_floors_never_revive() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_GENERATION_EQUIVOCATION"))
+        Err(Error::Ipam(IpamError::GenerationEquivocation))
     ));
     // A higher generation replaces the lineage; the old generation is stale forever.
     let mut renew = short;
@@ -1234,7 +1234,7 @@ fn expiry_and_generation_floors_never_revive() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_STALE_GENERATION"))
+        Err(Error::Ipam(IpamError::StaleGeneration))
     ));
 }
 
@@ -1280,7 +1280,7 @@ fn local_image_restores_floors_and_restarts_observation() {
     assert!(expired.ensure_successor(&restored).is_ok());
     assert!(matches!(
         restored.ensure_successor(&expired),
-        Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"))
+        Err(Error::Store(StoreError::FloorRegression))
     ));
 }
 
@@ -1335,7 +1335,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))
+        Err(Error::Ipam(IpamError::GuestLeaseMissing))
     ));
     assert!(matches!(
         state.propose(
@@ -1346,7 +1346,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))
+        Err(Error::Ipam(IpamError::GuestLeaseMissing))
     ));
     let lease = guest_lease(0, guest().id(), NOW + 200);
     assert_eq!((lease.node(), lease.proof()), (guest().id(), cap(0)));
@@ -1416,7 +1416,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
             NOW,
             OBSERVE_MS
         ),
-        Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_EXCEEDED"))
+        Err(Error::Ipam(IpamError::GuestLeaseExceeded))
     ));
     // A Guest is never a formal member, and a member never becomes one by claiming.
     state
@@ -1433,7 +1433,7 @@ fn guest_lease_is_minted_locally_and_bounded() {
             NOW,
             OBSERVE_MS
         ),
-        Err(Error::Invalid("MANAGEMENT_GUEST_IS_MEMBER"))
+        Err(Error::Ipam(IpamError::GuestIsMember))
     ));
 }
 
@@ -1592,7 +1592,7 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_GUEST_ALLOCATOR"))
+        Err(Error::Ipam(IpamError::GuestAllocator))
     ));
     assert!(matches!(
         state.propose(
@@ -1603,7 +1603,7 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_GUEST_ALLOCATOR"))
+        Err(Error::Ipam(IpamError::GuestAllocator))
     ));
     // An unknown cap reference is no authority even for the real allocator.
     let mut unknown = base;
@@ -1615,7 +1615,7 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))
+        Err(Error::Ipam(IpamError::GuestLeaseMissing))
     ));
     // A signer outside the current managed member set never gets Guest authority.
     assert!(matches!(
@@ -1625,7 +1625,7 @@ fn guest_address_authority_needs_the_verified_cap_reference() {
             NOW,
             0
         ),
-        Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"))
+        Err(Error::ManagementState(ManagementStateError::NotAMember))
     ));
     // A data member without allocate_addresses on this pool is refused as well.
     seal(
@@ -1704,14 +1704,14 @@ fn image_rejects_unknown_format_and_restores_proof_scoped_floors() {
         unknown[5] = schema;
         assert!(matches!(
             State::decode_store(&unknown, &lab.gov, host().id(), REALM, NOW, 0),
-            Err(Error::Invalid("MANAGEMENT_BAD_STORE_SCHEMA"))
+            Err(Error::Store(StoreError::BadStoreSchema))
         ));
     }
     let mut wrong_magic = image.clone();
     wrong_magic[..4].copy_from_slice(b"BAD!");
     assert!(matches!(
         State::decode_store(&wrong_magic, &lab.gov, host().id(), REALM, NOW, 0),
-        Err(Error::Invalid("MANAGEMENT_BAD_STORE_MAGIC"))
+        Err(Error::Store(StoreError::BadStoreMagic))
     ));
     let mut restored = State::decode_store(&image, &lab.gov, host().id(), REALM, NOW, 0).unwrap();
     assert_eq!(floor_proofs(&restored), expected);
@@ -1787,7 +1787,7 @@ fn a_failed_proposal_publishes_no_placeholder_floor() {
             NOW,
             OBSERVE_MS
         ),
-        Err(Error::Invalid("MANAGEMENT_ATTEMPTS"))
+        Err(Error::Ipam(IpamError::Attempts))
     ));
     assert_eq!(state.floors, floors);
     assert!(
@@ -1857,7 +1857,7 @@ fn expired_guest_lease_reclaims_only_its_own_terminal_rows_and_floor() {
             NOW + 200,
             OBSERVE_MS + 1
         ),
-        Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))
+        Err(Error::Ipam(IpamError::GuestLeaseMissing))
     ));
 
     // The image round-trips without the reclaimed cap and keeps the surviving floor.
@@ -1929,7 +1929,7 @@ fn only_an_expired_bounded_floor_may_disappear_from_a_successor() {
     early.floors.clear();
     assert!(matches!(
         early.ensure_successor(&before),
-        Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"))
+        Err(Error::Store(StoreError::FloorRegression))
     ));
 
     // Past it, the reclaim is a legal successor.
@@ -1947,7 +1947,7 @@ fn only_an_expired_bounded_floor_may_disappear_from_a_successor() {
     dropped.floors.clear();
     assert!(matches!(
         dropped.ensure_successor(&legacy),
-        Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"))
+        Err(Error::Store(StoreError::FloorRegression))
     ));
 }
 
@@ -1989,7 +1989,7 @@ fn renumbering_attempts_are_bounded_and_fail_closed() {
             NOW,
             OBSERVE_MS * 2
         ),
-        Err(Error::Invalid("MANAGEMENT_ATTEMPTS"))
+        Err(Error::Ipam(IpamError::Attempts))
     ));
     state.tick(&lab.gov, NOW, OBSERVE_MS * 3).unwrap();
     assert_eq!(state.active().len(), 2);

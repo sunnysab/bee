@@ -6,8 +6,37 @@
 //! they grant no permission. `decode_body` never returns an "authorized" verdict; the
 //! caller must still perform signature, member, policy, current-head and local-consent
 //! checks before permitting any connection.
-use super::{array, non_zero};
-use crate::{Error, NetworkId, Result};
+use super::array;
+use crate::{DecodeError, NetworkId};
+
+/// GuestGrant、GuestConsent 与 Revocation 结构体的字节与不变量校验失败。这里只判断
+/// 结构，不做签名、成员资格、策略头新鲜度或授权判断；对外由 `From` 并入顶层 `Error`。
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum GrantError {
+    /// 记录结构校验失败；字段名与期望值由 `DecodeError` 携带。
+    #[error(transparent)]
+    Decode(#[from] crate::DecodeError),
+    #[error("grant guest id does not match its public key and network")]
+    GuestId,
+    #[error("grant capability index is out of range")]
+    CapabilityIndex,
+    #[error("capability resource kind is not Service or GuestLocalService")]
+    CapabilityKind,
+    #[error("capability action is not CONNECT_TCP")]
+    CapabilityAction,
+    #[error("capability direction does not fit its resource kind")]
+    CapabilityDirection,
+    #[error("revocation target kind is unknown or reserved")]
+    RevocationKind,
+}
+type Result<T> = std::result::Result<T, GrantError>;
+
+fn non_zero<const N: usize>(field: &'static str, bytes: &[u8; N]) -> Result<()> {
+    if bytes.iter().all(|byte| *byte == 0) {
+        return Err(DecodeError::ZeroField { field }.into());
+    }
+    Ok(())
+}
 
 const GUEST_ID_DOMAIN: &[u8] = b"mesh-guest-id-v1\0";
 const GUEST_SERVICE_DOMAIN: &[u8] = b"mesh-guest-service-id-v1\0";
@@ -61,20 +90,20 @@ impl Capability {
         // Only (Service, CONNECT_TCP, guest_to_member) and
         // (GuestLocalService, CONNECT_TCP, member_to_guest) are representable.
         if !matches!(self.resource_kind, 1 | 2) {
-            return Err(Error::Invalid("BAD_CAP_KIND"));
+            return Err(GrantError::CapabilityKind);
         }
         if self.action != 1 {
-            return Err(Error::Invalid("BAD_CAP_ACTION"));
+            return Err(GrantError::CapabilityAction);
         }
         if !matches!((self.resource_kind, self.direction), (1, 2) | (2, 3)) {
-            return Err(Error::Invalid("BAD_CAP_DIRECTION"));
+            return Err(GrantError::CapabilityDirection);
         }
-        non_zero(&self.resource, "ZERO_CAP_RESOURCE")?;
-        non_zero(&self.member, "ZERO_CAP_MEMBER")?;
+        non_zero("capability resource", &self.resource)?;
+        non_zero("capability member", &self.member)?;
         if self.port == 0 {
-            return Err(Error::Invalid("BAD_CAP_PORT"));
+            return Err(GrantError::Decode(DecodeError::ZeroField { field: "port" }));
         }
-        non_zero(&self.policy_head, "ZERO_POLICY_HEAD")
+        non_zero("policy head", &self.policy_head)
     }
 
     fn encode_into(&self, out: &mut Vec<u8>) {
@@ -158,19 +187,32 @@ impl Grant {
     /// structure/order. No signature, PolicyHead ledger, epoch binding or lifetime.
     pub fn decode_body(bytes: &[u8], network: NetworkId) -> Result<Self> {
         if bytes.len() < GRANT_PREFIX {
-            return Err(Error::Invalid("BAD_GRANT_LENGTH"));
+            return Err(GrantError::Decode(DecodeError::length(
+                "grant body",
+                GRANT_PREFIX,
+                bytes.len(),
+            )));
         }
         // Count and declared length are checked before allocating or dividing.
         let count = usize::from(bytes[127]);
         if !(1..=MAX_CAPS).contains(&count) {
-            return Err(Error::Invalid("BAD_GRANT_COUNT"));
+            return Err(GrantError::Decode(DecodeError::OutOfRange {
+                field: "capability count",
+                actual: count as u64,
+            }));
         }
         if bytes.len() != GRANT_PREFIX + CAP_LEN * count {
-            return Err(Error::Invalid("BAD_GRANT_LENGTH"));
+            return Err(GrantError::Decode(DecodeError::length(
+                "grant body",
+                GRANT_PREFIX,
+                bytes.len(),
+            )));
         }
         // v1 has no admin, full-membership, relay or gossip bits; every bit is unknown.
         if bytes[126] != 0 {
-            return Err(Error::Invalid("BAD_GRANT_FLAGS"));
+            return Err(GrantError::Decode(DecodeError::UnknownBits {
+                field: "flags",
+            }));
         }
         let capabilities = bytes[GRANT_PREFIX..]
             .as_chunks::<CAP_LEN>()
@@ -194,25 +236,29 @@ impl Grant {
 
     /// Structural validation shared by encode/decode; no signature or permission.
     pub fn validate(&self, network: NetworkId) -> Result<()> {
-        non_zero(&self.guest_public, "ZERO_GUEST_PUBLIC")?;
-        non_zero(&self.guest_id, "ZERO_GUEST_ID")?;
-        non_zero(&self.nonce, "ZERO_NONCE")?;
-        non_zero(&self.guest_epoch, "ZERO_GUEST_EPOCH")?;
+        non_zero("guest public key", &self.guest_public)?;
+        non_zero("guest id", &self.guest_id)?;
+        non_zero("nonce", &self.nonce)?;
+        non_zero("guest epoch", &self.guest_epoch)?;
         if self.rate == 0 {
-            return Err(Error::Invalid("ZERO_RATE"));
+            return Err(GrantError::Decode(DecodeError::ZeroField { field: "rate" }));
         }
         if self.byte_budget == 0 {
-            return Err(Error::Invalid("ZERO_BYTE_BUDGET"));
+            return Err(GrantError::Decode(DecodeError::ZeroField {
+                field: "byte budget",
+            }));
         }
         self.check_quota_bounds()?;
         if self.guest_id != guest_id(network, &self.guest_public) {
-            return Err(Error::Invalid("BAD_GUEST_ID"));
+            return Err(GrantError::GuestId);
         }
         for cap in &self.capabilities {
             cap.validate()?;
         }
         if self.capabilities.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(Error::Invalid("BAD_CAP_ORDER"));
+            return Err(GrantError::Decode(DecodeError::Unordered {
+                field: "capabilities",
+            }));
         }
         Ok(())
     }
@@ -223,7 +269,7 @@ impl Grant {
     pub fn connection_quota(&self, index: usize) -> Result<u16> {
         let count = self.check_quota_bounds()?;
         if index >= count {
-            return Err(Error::Invalid("BAD_CAP_INDEX"));
+            return Err(GrantError::CapabilityIndex);
         }
         let limit = usize::from(self.connection_limit);
         let base = limit / count;
@@ -234,13 +280,22 @@ impl Grant {
     fn check_quota_bounds(&self) -> Result<usize> {
         let count = self.capabilities.len();
         if !(1..=MAX_CAPS).contains(&count) {
-            return Err(Error::Invalid("BAD_GRANT_COUNT"));
+            return Err(GrantError::Decode(DecodeError::OutOfRange {
+                field: "capability count",
+                actual: count as u64,
+            }));
         }
         if !(1..=MAX_CONNECTIONS).contains(&self.connection_limit) {
-            return Err(Error::Invalid("BAD_GRANT_LIMIT"));
+            return Err(GrantError::Decode(DecodeError::OutOfRange {
+                field: "connection limit",
+                actual: u64::from(self.connection_limit),
+            }));
         }
         if self.connection_limit < count as u16 {
-            return Err(Error::Invalid("BAD_GRANT_LIMIT"));
+            return Err(GrantError::Decode(DecodeError::OutOfRange {
+                field: "connection limit",
+                actual: u64::from(self.connection_limit),
+            }));
         }
         Ok(count)
     }
@@ -275,7 +330,11 @@ impl Consent {
     /// Exact 106-byte body; no network, signature, Grant or consent-state check.
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != CONSENT_LEN {
-            return Err(Error::Invalid("BAD_CONSENT_LENGTH"));
+            return Err(GrantError::Decode(DecodeError::length(
+                "consent body",
+                CONSENT_LEN,
+                bytes.len(),
+            )));
         }
         let consent = Self {
             grant: array(bytes, 0),
@@ -290,16 +349,18 @@ impl Consent {
     }
 
     fn validate(&self) -> Result<()> {
-        non_zero(&self.grant, "ZERO_GRANT_ID")?;
-        non_zero(&self.local_service, "ZERO_LOCAL_SERVICE")?;
-        non_zero(&self.member, "ZERO_MEMBER")?;
+        non_zero("grant id", &self.grant)?;
+        non_zero("local service id", &self.local_service)?;
+        non_zero("member", &self.member)?;
         if self.port == 0 {
-            return Err(Error::Invalid("BAD_PORT"));
+            return Err(GrantError::Decode(DecodeError::ZeroField { field: "port" }));
         }
         if self.revision == 0 {
-            return Err(Error::Invalid("ZERO_REVISION"));
+            return Err(GrantError::Decode(DecodeError::ZeroField {
+                field: "revision",
+            }));
         }
-        non_zero(&self.mapping_nonce, "ZERO_MAPPING_NONCE")
+        non_zero("mapping nonce", &self.mapping_nonce)
     }
 }
 
@@ -324,7 +385,11 @@ impl Revocation {
     /// AllGuests revocation is a Policy REVOKE on the fixed GuestEpoch key.
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != REVOCATION_LEN {
-            return Err(Error::Invalid("BAD_REVOCATION_LENGTH"));
+            return Err(GrantError::Decode(DecodeError::length(
+                "revocation body",
+                REVOCATION_LEN,
+                bytes.len(),
+            )));
         }
         let revocation = Self {
             target_kind: bytes[0],
@@ -340,10 +405,15 @@ impl Revocation {
             1 | 2 | 5 | 6 => {}
             // ExposureID: 16-byte ID padded with 16 zero bytes.
             3 if self.target[16..] == [0; 16] => {}
-            3 => return Err(Error::Invalid("BAD_REVOCATION_PADDING")),
-            _ => return Err(Error::Invalid("BAD_REVOCATION_KIND")),
+            3 => {
+                return Err(GrantError::Decode(DecodeError::InvalidValue {
+                    field: "exposure target",
+                    reason: "must be zero-padded",
+                }));
+            }
+            _ => return Err(GrantError::RevocationKind),
         }
-        non_zero(&self.target, "ZERO_TARGET")
+        non_zero("revocation target", &self.target)
     }
 }
 
@@ -423,11 +493,26 @@ mod tests {
         grant
     }
 
-    fn assert_invalid<T: std::fmt::Debug>(result: Result<T>, code: &str) {
-        assert!(
-            matches!(&result, Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) && error.code() == code),
-            "{code}: {result:?}"
-        );
+    /// 结构校验只比较字段名，不绑定具体字节数；其它变体按整体比较。
+    fn assert_invalid<T: std::fmt::Debug>(result: Result<T>, expected: GrantError) {
+        let actual = result.expect_err("expected a refusal");
+        let field = |d: &DecodeError| match d {
+            DecodeError::InvalidLength { field, .. }
+            | DecodeError::OutOfRange { field, .. }
+            | DecodeError::ZeroField { field }
+            | DecodeError::UnknownBits { field }
+            | DecodeError::Unordered { field }
+            | DecodeError::InvalidValue { field, .. }
+            | DecodeError::InvalidMagic { field } => Some(*field),
+            _ => None,
+        };
+        match (&actual, &expected) {
+            (GrantError::Decode(a), GrantError::Decode(b)) => match (field(a), field(b)) {
+                (Some(x), Some(y)) => assert_eq!(x, y, "{a:?} vs {b:?}"),
+                _ => assert_eq!(a, b),
+            },
+            _ => assert_eq!(actual, expected),
+        }
     }
 
     #[test]
@@ -479,7 +564,7 @@ mod tests {
 
         assert_eq!(grant.connection_quota(0).unwrap(), 2);
         assert_eq!(grant.connection_quota(1).unwrap(), 2);
-        assert_invalid(grant.connection_quota(2), "BAD_CAP_INDEX");
+        assert_invalid(grant.connection_quota(2), GrantError::CapabilityIndex);
     }
 
     #[test]
@@ -498,26 +583,31 @@ mod tests {
                 assert_eq!(*q, expected);
             }
         }
-        assert_invalid(bare_grant(2, 5).connection_quota(2), "BAD_CAP_INDEX");
+        assert_invalid(
+            bare_grant(2, 5).connection_quota(2),
+            GrantError::CapabilityIndex,
+        );
         assert_invalid(
             bare_grant(2, 5).connection_quota(usize::MAX),
-            "BAD_CAP_INDEX",
+            GrantError::CapabilityIndex,
         );
 
         // Never divides by zero and never accepts a limit below the cap count.
         for (count, limit) in [(0, 4), (5, 16), (2, 0), (2, 1), (1, 17), (4, 3)] {
             let grant = bare_grant(count, limit);
-            let code = grant_quota_code(count);
-            assert_invalid(grant.connection_quota(0), code);
-            assert_invalid(grant.encode_body(NET), code);
-        }
-    }
-
-    fn grant_quota_code(count: usize) -> &'static str {
-        if !(1..=MAX_CAPS).contains(&count) {
-            "BAD_GRANT_COUNT"
-        } else {
-            "BAD_GRANT_LIMIT"
+            let expected = if (1..=MAX_CAPS).contains(&count) {
+                GrantError::Decode(DecodeError::OutOfRange {
+                    field: "connection limit",
+                    actual: 0,
+                })
+            } else {
+                GrantError::Decode(DecodeError::OutOfRange {
+                    field: "capability count",
+                    actual: 0,
+                })
+            };
+            assert_invalid(grant.connection_quota(0), expected.clone());
+            assert_invalid(grant.encode_body(NET), expected.clone());
         }
     }
 
@@ -525,31 +615,78 @@ mod tests {
     fn grant_rejects_length_count_flags_and_zero_fields() {
         let good = grant_bytes();
         for len in 0..good.len() {
-            assert_invalid(Grant::decode_body(&good[..len], NET), "BAD_GRANT_LENGTH");
+            assert_invalid(
+                Grant::decode_body(&good[..len], NET),
+                GrantError::Decode(DecodeError::InvalidLength {
+                    field: "grant body",
+                    expected: 0,
+                    actual: 0,
+                }),
+            );
         }
         let mut trailing = good.clone();
         trailing.push(0);
-        assert_invalid(Grant::decode_body(&trailing, NET), "BAD_GRANT_LENGTH");
+        assert_invalid(
+            Grant::decode_body(&trailing, NET),
+            GrantError::Decode(DecodeError::InvalidLength {
+                field: "grant body",
+                expected: 0,
+                actual: 0,
+            }),
+        );
 
         for count in [0u8, 5, 255] {
             let mut bad = good.clone();
             bad[127] = count;
-            assert_invalid(Grant::decode_body(&bad, NET), "BAD_GRANT_COUNT");
+            assert_invalid(
+                Grant::decode_body(&bad, NET),
+                GrantError::Decode(DecodeError::OutOfRange {
+                    field: "capability count",
+                    actual: 0,
+                }),
+            );
         }
         for flags in [1u8, 0x40, 0x80, 0xff] {
             let mut bad = good.clone();
             bad[126] = flags;
-            assert_invalid(Grant::decode_body(&bad, NET), "BAD_GRANT_FLAGS");
+            assert_invalid(
+                Grant::decode_body(&bad, NET),
+                GrantError::Decode(DecodeError::UnknownBits { field: "flags" }),
+            );
         }
 
         // Zero fixed fields, checked in validate order.
         for (range, code) in [
-            (0..32, "ZERO_GUEST_PUBLIC"),
-            (32..64, "ZERO_GUEST_ID"),
-            (64..80, "ZERO_NONCE"),
-            (80..112, "ZERO_GUEST_EPOCH"),
-            (114..118, "ZERO_RATE"),
-            (118..126, "ZERO_BYTE_BUDGET"),
+            (
+                0..32,
+                GrantError::Decode(DecodeError::ZeroField {
+                    field: "guest public key",
+                }),
+            ),
+            (
+                32..64,
+                GrantError::Decode(DecodeError::ZeroField { field: "guest id" }),
+            ),
+            (
+                64..80,
+                GrantError::Decode(DecodeError::ZeroField { field: "nonce" }),
+            ),
+            (
+                80..112,
+                GrantError::Decode(DecodeError::ZeroField {
+                    field: "guest epoch",
+                }),
+            ),
+            (
+                114..118,
+                GrantError::Decode(DecodeError::ZeroField { field: "rate" }),
+            ),
+            (
+                118..126,
+                GrantError::Decode(DecodeError::ZeroField {
+                    field: "byte budget",
+                }),
+            ),
         ] {
             let mut bad = good.clone();
             bad[range].fill(0);
@@ -562,15 +699,21 @@ mod tests {
                 // A different in-range limit stays structurally valid.
                 assert!(Grant::decode_body(&bad, NET).is_ok());
             } else {
-                assert_invalid(Grant::decode_body(&bad, NET), "BAD_GRANT_LIMIT");
+                assert_invalid(
+                    Grant::decode_body(&bad, NET),
+                    GrantError::Decode(DecodeError::OutOfRange {
+                        field: "connection limit",
+                        actual: 0,
+                    }),
+                );
             }
         }
 
         // Wrong network or a self-reported GuestID alias is rejected whole.
         let mut alias = good.clone();
         alias[32..64].fill(0x77);
-        assert_invalid(Grant::decode_body(&alias, NET), "BAD_GUEST_ID");
-        assert_invalid(Grant::decode_body(&good, [0x5b; 6]), "BAD_GUEST_ID");
+        assert_invalid(Grant::decode_body(&alias, NET), GrantError::GuestId);
+        assert_invalid(Grant::decode_body(&good, [0x5b; 6]), GrantError::GuestId);
     }
 
     #[test]
@@ -578,17 +721,43 @@ mod tests {
         let good = grant_bytes();
         // (offset within cap, bytes, error)
         for (start, end, fill, code) in [
-            (0, 1, 0u8, "BAD_CAP_KIND"),
-            (0, 1, 3u8, "BAD_CAP_KIND"),
-            (51, 52, 2u8, "BAD_CAP_ACTION"),
-            (51, 52, 0u8, "BAD_CAP_ACTION"),
-            (52, 53, 0u8, "BAD_CAP_DIRECTION"),
-            (52, 53, 1u8, "BAD_CAP_DIRECTION"),
-            (52, 53, 4u8, "BAD_CAP_DIRECTION"),
-            (49, 51, 0u8, "BAD_CAP_PORT"),
-            (1, 17, 0u8, "ZERO_CAP_RESOURCE"),
-            (17, 49, 0u8, "ZERO_CAP_MEMBER"),
-            (53, 85, 0u8, "ZERO_POLICY_HEAD"),
+            (0, 1, 0u8, GrantError::CapabilityKind),
+            (0, 1, 3u8, GrantError::CapabilityKind),
+            (51, 52, 2u8, GrantError::CapabilityAction),
+            (51, 52, 0u8, GrantError::CapabilityAction),
+            (52, 53, 0u8, GrantError::CapabilityDirection),
+            (52, 53, 1u8, GrantError::CapabilityDirection),
+            (52, 53, 4u8, GrantError::CapabilityDirection),
+            (
+                49,
+                51,
+                0u8,
+                GrantError::Decode(DecodeError::ZeroField { field: "port" }),
+            ),
+            (
+                1,
+                17,
+                0u8,
+                GrantError::Decode(DecodeError::ZeroField {
+                    field: "capability resource",
+                }),
+            ),
+            (
+                17,
+                49,
+                0u8,
+                GrantError::Decode(DecodeError::ZeroField {
+                    field: "capability member",
+                }),
+            ),
+            (
+                53,
+                85,
+                0u8,
+                GrantError::Decode(DecodeError::ZeroField {
+                    field: "policy head",
+                }),
+            ),
         ] {
             let mut bad = good.clone();
             bad[128 + start..128 + end].fill(fill);
@@ -599,10 +768,16 @@ mod tests {
         // a Service cap may not claim member_to_guest, even with valid other fields.
         let mut swapped = good.clone();
         swapped[128 + 52] = 3;
-        assert_invalid(Grant::decode_body(&swapped, NET), "BAD_CAP_DIRECTION");
+        assert_invalid(
+            Grant::decode_body(&swapped, NET),
+            GrantError::CapabilityDirection,
+        );
         let mut swapped = good.clone();
         swapped[213 + 52] = 2;
-        assert_invalid(Grant::decode_body(&swapped, NET), "BAD_CAP_DIRECTION");
+        assert_invalid(
+            Grant::decode_body(&swapped, NET),
+            GrantError::CapabilityDirection,
+        );
 
         // Strictly sorted and unique full capability bytes.
         let mut reversed = good.clone();
@@ -611,22 +786,47 @@ mod tests {
         let second: Vec<u8> = good[b..].to_vec();
         reversed[a..b].copy_from_slice(&second);
         reversed[b..].copy_from_slice(&first);
-        assert_invalid(Grant::decode_body(&reversed, NET), "BAD_CAP_ORDER");
+        assert_invalid(
+            Grant::decode_body(&reversed, NET),
+            GrantError::Decode(DecodeError::Unordered {
+                field: "capabilities",
+            }),
+        );
 
         let mut duplicate = good.clone();
         duplicate[b..].copy_from_slice(&first);
-        assert_invalid(Grant::decode_body(&duplicate, NET), "BAD_CAP_ORDER");
+        assert_invalid(
+            Grant::decode_body(&duplicate, NET),
+            GrantError::Decode(DecodeError::Unordered {
+                field: "capabilities",
+            }),
+        );
 
         // Encode applies the same checks.
         let mut grant = bare_grant(2, 4);
         grant.capabilities[1] = grant.capabilities[0];
-        assert_invalid(grant.encode_body(NET), "BAD_CAP_ORDER");
+        assert_invalid(
+            grant.encode_body(NET),
+            GrantError::Decode(DecodeError::Unordered {
+                field: "capabilities",
+            }),
+        );
         let mut grant = bare_grant(2, 4);
         grant.capabilities.swap(0, 1);
-        assert_invalid(grant.encode_body(NET), "BAD_CAP_ORDER");
+        assert_invalid(
+            grant.encode_body(NET),
+            GrantError::Decode(DecodeError::Unordered {
+                field: "capabilities",
+            }),
+        );
         let mut grant = bare_grant(2, 4);
         grant.capabilities[0].policy_head = [0; 32];
-        assert_invalid(grant.encode_body(NET), "ZERO_POLICY_HEAD");
+        assert_invalid(
+            grant.encode_body(NET),
+            GrantError::Decode(DecodeError::ZeroField {
+                field: "policy head",
+            }),
+        );
     }
 
     #[test]
@@ -649,18 +849,51 @@ mod tests {
         assert_eq!(consent.port, grant_fixture().capabilities[1].port);
 
         for len in 0..bytes.len() {
-            assert_invalid(Consent::decode_body(&bytes[..len]), "BAD_CONSENT_LENGTH");
+            assert_invalid(
+                Consent::decode_body(&bytes[..len]),
+                GrantError::Decode(DecodeError::InvalidLength {
+                    field: "consent body",
+                    expected: 0,
+                    actual: 0,
+                }),
+            );
         }
         let mut trailing = bytes.clone();
         trailing.push(0);
-        assert_invalid(Consent::decode_body(&trailing), "BAD_CONSENT_LENGTH");
+        assert_invalid(
+            Consent::decode_body(&trailing),
+            GrantError::Decode(DecodeError::InvalidLength {
+                field: "consent body",
+                expected: 0,
+                actual: 0,
+            }),
+        );
 
         for (range, code) in [
-            (0..32, "ZERO_GRANT_ID"),
-            (32..48, "ZERO_LOCAL_SERVICE"),
-            (48..80, "ZERO_MEMBER"),
-            (82..90, "ZERO_REVISION"),
-            (90..106, "ZERO_MAPPING_NONCE"),
+            (
+                0..32,
+                GrantError::Decode(DecodeError::ZeroField { field: "grant id" }),
+            ),
+            (
+                32..48,
+                GrantError::Decode(DecodeError::ZeroField {
+                    field: "local service id",
+                }),
+            ),
+            (
+                48..80,
+                GrantError::Decode(DecodeError::ZeroField { field: "member" }),
+            ),
+            (
+                82..90,
+                GrantError::Decode(DecodeError::ZeroField { field: "revision" }),
+            ),
+            (
+                90..106,
+                GrantError::Decode(DecodeError::ZeroField {
+                    field: "mapping nonce",
+                }),
+            ),
         ] {
             let mut bad = bytes.clone();
             bad[range].fill(0);
@@ -668,10 +901,16 @@ mod tests {
         }
         let mut zero_port = bytes.clone();
         zero_port[80..82].fill(0);
-        assert_invalid(Consent::decode_body(&zero_port), "BAD_PORT");
+        assert_invalid(
+            Consent::decode_body(&zero_port),
+            GrantError::Decode(DecodeError::ZeroField { field: "port" }),
+        );
         let mut zero_revision = bytes.clone();
         zero_revision[82..90].fill(0);
-        assert_invalid(Consent::decode_body(&zero_revision), "ZERO_REVISION");
+        assert_invalid(
+            Consent::decode_body(&zero_revision),
+            GrantError::Decode(DecodeError::ZeroField { field: "revision" }),
+        );
     }
 
     #[test]
@@ -687,12 +926,23 @@ mod tests {
         for len in 0..bytes.len() {
             assert_invalid(
                 Revocation::decode_body(&bytes[..len]),
-                "BAD_REVOCATION_LENGTH",
+                GrantError::Decode(DecodeError::InvalidLength {
+                    field: "revocation body",
+                    expected: 0,
+                    actual: 0,
+                }),
             );
         }
         let mut trailing = bytes.clone();
         trailing.push(0);
-        assert_invalid(Revocation::decode_body(&trailing), "BAD_REVOCATION_LENGTH");
+        assert_invalid(
+            Revocation::decode_body(&trailing),
+            GrantError::Decode(DecodeError::InvalidLength {
+                field: "revocation body",
+                expected: 0,
+                actual: 0,
+            }),
+        );
 
         let target = [0x11u8; 32];
         for kind in [1u8, 2, 5, 6] {
@@ -723,32 +973,53 @@ mod tests {
                 target_kind: kind,
                 target,
             };
-            assert_invalid(bad.encode_body(), "BAD_REVOCATION_KIND");
+            assert_invalid(bad.encode_body(), GrantError::RevocationKind);
             let mut encoded = bytes.clone();
             encoded[0] = kind;
-            assert_invalid(Revocation::decode_body(&encoded), "BAD_REVOCATION_KIND");
+            assert_invalid(
+                Revocation::decode_body(&encoded),
+                GrantError::RevocationKind,
+            );
         }
         let mut bad_padding = bytes.clone();
         bad_padding[0] = 3;
         assert_invalid(
             Revocation::decode_body(&bad_padding),
-            "BAD_REVOCATION_PADDING",
+            GrantError::Decode(DecodeError::InvalidValue {
+                field: "exposure target",
+                reason: "",
+            }),
         );
         let mut zero_padding = bad_padding;
         zero_padding[1..33].fill(0);
-        assert_invalid(Revocation::decode_body(&zero_padding), "ZERO_TARGET");
+        assert_invalid(
+            Revocation::decode_body(&zero_padding),
+            GrantError::Decode(DecodeError::ZeroField {
+                field: "revocation target",
+            }),
+        );
 
         for kind in [1u8, 2, 3, 5, 6] {
             let bad = Revocation {
                 target_kind: kind,
                 target: [0; 32],
             };
-            assert_invalid(bad.encode_body(), "ZERO_TARGET");
+            assert_invalid(
+                bad.encode_body(),
+                GrantError::Decode(DecodeError::ZeroField {
+                    field: "revocation target",
+                }),
+            );
             let mut encoded = bytes.clone();
             encoded[0] = kind;
             encoded[1..].fill(0);
             // Kind 3 with zero padding is ZERO_TARGET; others too.
-            assert_invalid(Revocation::decode_body(&encoded), "ZERO_TARGET");
+            assert_invalid(
+                Revocation::decode_body(&encoded),
+                GrantError::Decode(DecodeError::ZeroField {
+                    field: "revocation target",
+                }),
+            );
         }
     }
 }

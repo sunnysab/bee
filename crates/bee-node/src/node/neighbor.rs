@@ -452,7 +452,7 @@ impl Node {
             wall,
         )?;
         if bytes.len() != usize::from(len) {
-            return Err(Error::Invalid("CONTROL_TOO_LARGE"));
+            return Err(Error::ControlState(bee_core::ControlStateError::TooLarge));
         }
         let packet = Datagram {
             next: challenge.peer,
@@ -482,11 +482,11 @@ impl Node {
     pub(super) fn control_frame_len(&self, payload: &Payload) -> Result<u16> {
         let body = bee_core::control::BODY_MIN
             .checked_add(payload.encode()?.len())
-            .ok_or(Error::Invalid("CONTROL_TOO_LARGE"))?;
+            .ok_or(Error::ControlState(bee_core::ControlStateError::TooLarge))?;
         let total = bee_core::control::HEADER
             .checked_add(body)
-            .ok_or(Error::Invalid("CONTROL_TOO_LARGE"))?;
-        u16::try_from(total).map_err(|_| Error::Invalid("CONTROL_TOO_LARGE"))
+            .ok_or(Error::ControlState(bee_core::ControlStateError::TooLarge))?;
+        u16::try_from(total).map_err(|_| Error::ControlState(bee_core::ControlStateError::TooLarge))
     }
 
     /// Times out candidates and retransmits cached probes with the identical signed bytes, charging
@@ -548,7 +548,7 @@ impl Node {
         let challenge = pending.challenge;
         let Ok(binding) = self.path_runtime.paths.labels.get(challenge.label).cloned() else {
             self.stats.rebind_rejected += 1;
-            return Err(Error::Invalid("REBIND_CONTEXT_STALE"));
+            return Err(Error::Rebind(bee_core::RebindError::ContextStale));
         };
         let usable = binding.scope == SessionScope::Member(self.trust.network)
             && matches!(binding.state, LabelState::Active | LabelState::Draining)
@@ -835,8 +835,8 @@ impl Node {
         (rtt, sent)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn reauthenticate_local_socket(&mut self, index: usize, wall: u64, now: u64) {
+    #[cfg(any(target_os = "linux", windows))]
+    fn clear_local_socket_state(&mut self, index: usize, now: u64) -> Vec<(NodeId, SocketAddr)> {
         self.transports
             .rebindings
             .invalidate_socket(self.trust.network, index as u32);
@@ -845,18 +845,11 @@ impl Node {
             .retain(|(_, socket), _| *socket != index as u32);
         self.rebind_prune();
         // 旧监听上的握手无法再完成，保留它会阻止自动发现重新拨号直到半开超时。
-        let generation = self.transports.sockets[index].generation();
-        self.session_engine.handshakes.retain(|_, h| {
-            h.mode != Mode::NeighborAuth
-                || h.tcp
-                || h.socket != index
-                || h.udp_generation == Some(generation)
-        });
-        self.pending.retain(|_, p| {
-            p.packet.socket != index
-                || p.packet.tcp
-                || p.udp_generation.is_none_or(|old| old == generation)
-        });
+        self.session_engine
+            .handshakes
+            .retain(|_, h| h.mode != Mode::NeighborAuth || h.tcp || h.socket != index);
+        self.pending
+            .retain(|_, p| p.packet.socket != index || p.packet.tcp);
         self.challenges.retain(|_, challenge| {
             if challenge.tcp || challenge.socket != index {
                 return true;
@@ -864,7 +857,7 @@ impl Node {
             self.pending.remove(&challenge.message_id);
             false
         });
-        #[cfg(feature = "connectivity-dht")]
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         connectivity::discovery::forget_transport(&mut self.discovery, None, Some(index));
         let mut targets = Vec::new();
         for (&peer, neighbor) in &mut self.transports.neighbors {
@@ -886,6 +879,18 @@ impl Node {
                 targets.push((peer, address));
             }
         }
+        targets
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn forget_local_socket_state(&mut self, index: usize, now: u64) {
+        let _ = self.clear_local_socket_state(index, now);
+        self.peering.local_address_changed(index, now);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reauthenticate_local_socket(&mut self, index: usize, wall: u64, now: u64) {
+        let targets = self.clear_local_socket_state(index, now);
         for (peer, address) in targets {
             if let Err(error) = self.begin_neighbor_on(peer, index, address, wall, now) {
                 self.record_drop(error);

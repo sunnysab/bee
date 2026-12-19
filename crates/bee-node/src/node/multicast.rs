@@ -8,7 +8,7 @@ mod policy;
 
 use super::{Bucket, Endpoint, Node};
 use bee_core::{
-    EpochId, Error, NodeId, Result,
+    DecodeError, EpochId, Error, MulticastError, NodeId, Result,
     control::{Envelope, Payload},
     multicast::{
         authorization::{DEFAULT_VIRTUAL_DOMAIN, LocalMulticastSelection, MulticastRole as Role},
@@ -20,7 +20,7 @@ use bee_core::{
 };
 use bee_path::{
     multicast::*,
-    runtime::{Reservations, Scheduler, SessionKey},
+    runtime::{ReservationError, Reservations, Scheduler, SessionKey},
 };
 use bee_wire::control::multicast::{Control, Link, LocalPlan, Message, Subscription};
 use coordinator::Source;
@@ -39,6 +39,23 @@ const PLAN_LEASE: u32 = 30_000;
 const RETRY: u64 = 400;
 const INSTALL_TIMEOUT: u64 = 6_000;
 const BROADCAST_BPS: u64 = 64_000;
+
+pub(super) fn protocol_error(field: &'static str, reason: &'static str) -> Error {
+    Error::Multicast(MulticastError::Decode(DecodeError::InvalidValue {
+        field,
+        reason,
+    }))
+}
+
+pub(super) fn reservation_error(error: ReservationError) -> Error {
+    let failure = match error {
+        ReservationError::Stale => bee_core::ReservationFailure::Stale,
+        ReservationError::UnknownPlan => bee_core::ReservationFailure::UnknownPlan,
+        ReservationError::Capacity => bee_core::ReservationFailure::Capacity,
+        ReservationError::Limit => bee_core::ReservationFailure::Limit,
+    };
+    Error::Multicast(MulticastError::Reservation(failure))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Config {
@@ -95,7 +112,7 @@ struct Stats {
     control_failures: u64,
     send_failed: u64,
     sent: BTreeMap<NodeId, u64>,
-    last_error: Option<&'static str>,
+    last_error: Option<String>,
 }
 
 // 按配置速率给每棵树至多 50 ms 的突发量；只约束该树，不替代物理出口计量。
@@ -200,15 +217,15 @@ impl State {
         let cap = *self
             .peers
             .get(&peer)
-            .ok_or(Error::Invalid("MC_CAPABILITY_REQUIRED"))?;
+            .ok_or(Error::Multicast(MulticastError::CapabilityRequired))?;
         if node.session_engine.hop_preferred.get(&peer) != Some(&cap.epoch)
             || !node.mc_peer_allowed(peer, now)
         {
-            return Err(Error::Invalid("MC_NEIGHBOR_EXPIRED"));
+            return Err(Error::Multicast(MulticastError::NeighborUnavailable));
         }
         let ep = node.ready_data_endpoint(peer, now, None)?;
         if ep.tcp || node.validated_until(peer, ep).is_none_or(|t| t <= now) {
-            return Err(Error::Invalid("MC_UDP_REQUIRED"));
+            return Err(Error::Multicast(MulticastError::UdpRequired));
         }
         node.path_runtime.check_neighbor_policy(peer)?;
         node.path_runtime
@@ -253,14 +270,14 @@ impl State {
         if !self.allowed(node, k, now)
             && !matches!(message, Message::Retire { .. } | Message::Withdraw(_))
         {
-            return Err(Error::Invalid("MC_NOT_AUTHORIZED"));
+            return Err(Error::Multicast(MulticastError::Unauthorized));
         }
         if let Message::Key { version, .. } = message
             && !self.sources.get(&k).is_some_and(|s| {
                 s.key_allowed(peer, *version, now) && s.subscribed(node, &self.config, k, peer, now)
             })
         {
-            return Err(Error::Invalid("MC_KEY_REVOKED"));
+            return Err(Error::Multicast(MulticastError::Revoked));
         }
         Ok(())
     }
@@ -270,26 +287,32 @@ impl Node {
     pub(crate) fn configure_multicast(&mut self, config: Config) -> Result<()> {
         let limits = self
             .egress_config()
-            .ok_or(Error::Invalid("MC_EGRESS_REQUIRED"))?;
+            .ok_or(Error::Multicast(MulticastError::EgressRequired))?;
         if self.kernel_relay_active()
             || !self.kernel_endpoints.is_empty()
             || self.transports.tcp_only
             || self.multicast.is_some()
         {
-            return Err(Error::Invalid("MC_UNSUPPORTED_BACKEND"));
+            return Err(Error::Multicast(MulticastError::UnsupportedBackend));
         }
         if config
             .broadcast
             .iter()
             .any(|&addr| !self.mc_valid_broadcast(addr))
         {
-            return Err(Error::Invalid("MC_BAD_BROADCAST_PREFIX"));
+            return Err(protocol_error(
+                "multicast config",
+                "broadcast address is outside a member pool",
+            ));
         }
         if config.local.publish.len() + config.broadcast.len() > MAX_FLOWS
             || config.rate_bps == 0
             || config.port == 0
         {
-            return Err(Error::Invalid("MC_BAD_CONFIG"));
+            return Err(protocol_error(
+                "multicast config",
+                "flow count, rate, or port out of range",
+            ));
         }
         let egress = limits.limit_bps.saturating_sub(limits.control_bps());
         let relay = limits.relay_limit_bps.min(egress);
@@ -369,7 +392,7 @@ impl Node {
                 let m = self
                     .multicast
                     .as_ref()
-                    .ok_or(Error::Invalid("MC_DISABLED"))?;
+                    .ok_or(Error::Multicast(MulticastError::Disabled))?;
                 m.check_control(self, key, peer, &message, now)?;
                 let (ep, _, _) = m.link(self, peer, now)?;
                 let p = Payload::Multicast(Box::new(control(key, message)));
@@ -394,7 +417,7 @@ impl Node {
         let c = Control::decode(signed.payload)?;
         self.multicast
             .as_ref()
-            .ok_or(Error::Invalid("MC_DISABLED"))?
+            .ok_or(Error::Multicast(MulticastError::Disabled))?
             .check_control(self, session_key(self, &c), next, &c.message, now)
     }
     pub(super) fn receive_multicast_control(
@@ -405,13 +428,16 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let key = session_key(self, c);
-        let mut m = self.multicast.take().ok_or(Error::Invalid("MC_DISABLED"))?;
+        let mut m = self
+            .multicast
+            .take()
+            .ok_or(Error::Multicast(MulticastError::Disabled))?;
         let mut out = Outbox::default();
         let result = m.handle(self, e, key, &c.message, now, &mut out);
         if result.is_err() {
             m.stats.denied += 1;
             let reason = match &result {
-                Err(Error::Invalid("MC_RESERVATION_REJECTED")) => {
+                Err(Error::Multicast(MulticastError::Reservation(_))) => {
                     bee_wire::control::multicast::REJECT_CAPACITY
                 }
                 _ => bee_wire::control::multicast::REJECT_GENERIC,

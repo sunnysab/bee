@@ -292,7 +292,9 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
     assert_eq!(grants.len(), 2);
     let duplicate = add(&net, &first.public(), &dir.path().join("duplicate"));
     assert!(!duplicate.status.success());
-    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("NETWORK_MEMBER_EXISTS"));
+    assert!(
+        String::from_utf8_lossy(&duplicate.stderr).contains("The network member already exists")
+    );
 }
 #[test]
 fn exhausted_pool_is_refused() {
@@ -315,7 +317,7 @@ fn exhausted_pool_is_refused() {
         "10.94.0.0",
     );
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("NETWORK_NO_ADDRESS"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("No network address is available"));
 }
 
 #[test]
@@ -429,10 +431,12 @@ fn refresh_exports_latest_snapshot_without_advancing_governance() {
     }
     let missing = refresh(&net, &unknown.public(), &dir.path().join("missing"));
     assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("NETWORK_MEMBER_NOT_FOUND"));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("The network member does not exist"));
     let duplicate = add(&net, &first.public(), &dir.path().join("duplicate"));
     assert!(!duplicate.status.success());
-    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("NETWORK_MEMBER_EXISTS"));
+    assert!(
+        String::from_utf8_lossy(&duplicate.stderr).contains("The network member already exists")
+    );
 }
 
 #[test]

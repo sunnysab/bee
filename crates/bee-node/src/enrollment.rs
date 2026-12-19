@@ -209,6 +209,52 @@ impl Node {
         access: Access,
         startup: Startup,
     ) -> Result<Self> {
+        Self::bind_member_policy_inner(
+            identity,
+            config,
+            addresses,
+            limits,
+            (wall, now),
+            access,
+            startup,
+            false,
+        )
+    }
+
+    /// Service member entry that permits an empty initial listener set for Direct UDP.
+    /// Durable member initialization and authorization happen once, as in the strict entry.
+    pub(crate) fn bind_member_dynamic(
+        identity: Identity,
+        config: Config,
+        addresses: &[SocketAddr],
+        limits: Limits,
+        (wall, now): (u64, u64),
+        access: Access,
+        startup: Startup,
+    ) -> Result<Self> {
+        Self::bind_member_policy_inner(
+            identity,
+            config,
+            addresses,
+            limits,
+            (wall, now),
+            access,
+            startup,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_member_policy_inner(
+        identity: Identity,
+        config: Config,
+        addresses: &[SocketAddr],
+        limits: Limits,
+        (wall, now): (u64, u64),
+        access: Access,
+        startup: Startup,
+        allow_empty: bool,
+    ) -> Result<Self> {
         let Access {
             policy,
             #[cfg(target_os = "linux")]
@@ -235,7 +281,7 @@ impl Node {
             }
         }
         if config.ticket.claims.subject != identity.public() || config.ticket.claims.revoked {
-            return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
+            return Err(Error::Rpc(bee_core::RpcFailure::SelfTicketMismatch));
         }
         let network = config.ticket.claims.network;
         config.ticket.verify(network, &config.authorities, wall)?;
@@ -287,7 +333,11 @@ impl Node {
         let trust = members.trust(wall, now);
         #[cfg(windows)]
         let permit = None;
-        let mut node = Self::bind_policy(identity, trust, addresses, true, limits, policy, permit)?;
+        let mut node = if allow_empty {
+            Self::bind_policy_dynamic(identity, trust, addresses, true, limits, policy, permit)?
+        } else {
+            Self::bind_policy(identity, trust, addresses, true, limits, policy, permit)?
+        };
         #[cfg(target_os = "linux")]
         crate::service::runtime::startup_stage("udp_bound");
         let mut autonomy = match &node.native_io.native {
@@ -339,7 +389,7 @@ impl Node {
         }
         let own = self.addresses()?;
         if addresses.iter().any(|address| own.contains(address)) {
-            return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
+            return Err(Error::Rpc(bee_core::RpcFailure::SelfEndpointHint));
         }
         // An operator-pinned identity is trusted host input, never proof of a live Neighbor.
         self.admit_member_ticket(ticket, wall, now)?;
@@ -589,7 +639,7 @@ impl Node {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::test_support::TempDir;
+    use crate::{telemetry::DropReason, test_support::TempDir};
     use bee_core::control::{Payload, UDP_MAX};
     use bee_core::membership::TicketClaims;
     const WALL: u64 = 1000;
@@ -1333,16 +1383,16 @@ mod tests {
         let started = receiver.stats.noise_started;
         let mut frame = ticket_signal(sender, receiver, [0xa2; 16]);
         let result = receiver.datagram(source, &mut frame, WALL, 0, true);
-        let expected = match case {
-            0 => "HOP_HANDSHAKE_BUSY",
-            1 => "PEER_HANDSHAKE_RESOURCE_LIMITED",
-            2 => "HANDSHAKE_RESOURCE_OR_ID_COLLISION",
-            3 => "SESSION_RESOURCE_LIMITED",
-            4 => "LOCAL_MEMBER_REVOKED",
+        let expected: fn(&Error) -> bool = match case {
+            0 => |error| matches!(error, Error::Invalid("HOP_HANDSHAKE_BUSY")),
+            1 => |error| matches!(error, Error::Invalid("PEER_HANDSHAKE_RESOURCE_LIMITED")),
+            2 => |error| matches!(error, Error::Invalid("HANDSHAKE_RESOURCE_OR_ID_COLLISION")),
+            3 => |error| matches!(error, Error::Invalid("SESSION_RESOURCE_LIMITED")),
+            4 => |error| matches!(error, Error::Rpc(RpcFailure::LocalMemberRevoked)),
             _ => unreachable!(),
         };
         assert!(
-            matches!(result, Err(ref error) if error.code() == expected),
+            matches!(&result, Err(error) if expected(error)),
             "{result:?}"
         );
         assert_eq!(receiver.stats.noise_started, started);
@@ -1684,7 +1734,9 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
+            Err(Error::Store(
+                bee_core::StoreError::AuthorizationStoreRequired
+            ))
         ));
         assert!(!temp.path().join("sequence.auth").exists());
         assert!(std::fs::read(&sequence).unwrap() == before);
@@ -1726,7 +1778,9 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
+            Err(Error::Store(
+                bee_core::StoreError::AuthorizationStoreRequired
+            ))
         ));
     }
     #[test]
@@ -1981,19 +2035,19 @@ mod tests {
                         nodes[0]
                             .stats
                             .drop_reasons
-                            .get("COOKIE_REQUIRED")
+                            .get(&DropReason::Unauthorized)
                             .copied()
                             .unwrap_or(0),
                         nodes[1]
                             .stats
                             .drop_reasons
-                            .get("COOKIE_REQUIRED")
+                            .get(&DropReason::Unauthorized)
                             .copied()
                             .unwrap_or(0),
                         nodes[0]
                             .stats
                             .drop_reasons
-                            .get("HOP_HANDSHAKE_BUSY")
+                            .get(&DropReason::Capacity)
                             .copied()
                             .unwrap_or(0),
                         nodes[0].neighbor_epoch(relay).is_some(),

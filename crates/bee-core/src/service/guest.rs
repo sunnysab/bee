@@ -79,7 +79,11 @@ pub struct State {
 impl State {
     pub fn new(network: NetworkId) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Invalid("ZERO_NETWORK"));
+            return Err(Error::Guest(crate::GuestError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "network id",
+                },
+            )));
         }
         Ok(Self {
             network,
@@ -237,14 +241,14 @@ impl State {
         }
         let (anchor, grant) = self
             .grant(id)
-            .map_err(|_| Error::Invalid("GUEST_CREDENTIAL_SCOPE"))?;
+            .map_err(|_| Error::Guest(crate::GuestError::CredentialScope))?;
         if grant.guest_public != public
             || grant
                 .capabilities
                 .get(index)
                 .is_none_or(|cap| cap.member != member)
         {
-            return Err(Error::Invalid("GUEST_CREDENTIAL_SCOPE"));
+            return Err(Error::Guest(crate::GuestError::CredentialScope));
         }
         self.lineage_head(id, &anchor.fact.record, &grant)
     }
@@ -311,7 +315,7 @@ impl State {
                     Some(Ok((id, record)))
                 }
                 Ok(_) => None,
-                Err(error) => Some(Err(error)),
+                Err(error) => Some(Err(error.into())),
             }
         })
     }
@@ -325,7 +329,7 @@ impl State {
                         .is_ok_and(|body| body == *consent)
             })
             .map(|entry| (entry.fact.record.clone(), entry.deadline))
-            .ok_or(Error::Invalid("GUEST_LOCAL_CONSENT_REQUIRED"))
+            .ok_or(Error::Guest(crate::GuestError::LocalConsentRequired))
     }
 
     fn member_base(
@@ -374,11 +378,11 @@ impl State {
             None
         } else {
             if !Self::current(&r, m, self.wall, self.clock) {
-                return Err(Error::Invalid("GUEST_ISSUER_NOT_CURRENT_MEMBER"));
+                return Err(Error::Guest(crate::GuestError::IssuerNotCurrentMember));
             }
             Some(
                 m.ticket(&node_id(&r.origin))
-                    .ok_or(Error::Invalid("GUEST_MEMBER_PROOF_REQUIRED"))?
+                    .ok_or(Error::Guest(crate::GuestError::MemberProofRequired))?
                     .clone(),
             )
         };
@@ -392,7 +396,7 @@ impl State {
             Kind::Revocation => {
                 let revoke = Revocation::decode_body(&r.body)?;
                 if !matches!(revoke.target_kind, 1..=3) {
-                    return Err(Error::Invalid("NOT_GUEST_REVOCATION"));
+                    return Err(Error::Guest(crate::GuestError::NotGuestRevocation));
                 }
             }
             Kind::GuestConsent => {
@@ -401,7 +405,7 @@ impl State {
                 self.member_base(c.grant, e, &g, m, (self.wall, self.clock))?;
                 Self::consent_scope(&r, &c, e, &g, self.network)?;
             }
-            _ => return Err(Error::Invalid("NOT_GUEST_OBJECT")),
+            _ => return Err(Error::Guest(crate::GuestError::NotGuestObject)),
         }
         self.insert(Snapshot {
             record: r,
@@ -420,7 +424,7 @@ impl State {
             || r.claims.expires > grant.fact.record.claims.expires
             || r.claims.not_before < grant.fact.record.claims.not_before
         {
-            return Err(Error::Invalid("CONSENT_BINDING_MISMATCH"));
+            return Err(Error::Guest(crate::GuestError::ConsentBindingMismatch));
         }
         let resource = guest_service_id(network, &g.guest_id, &c.local_service);
         if !g.capabilities.iter().any(|cap| {
@@ -429,7 +433,7 @@ impl State {
                 && cap.member == c.member
                 && cap.port == c.port
         }) {
-            return Err(Error::Invalid("CONSENT_SCOPE_MISMATCH"));
+            return Err(Error::Guest(crate::GuestError::ConsentScopeMismatch));
         }
         Ok(())
     }
@@ -458,10 +462,12 @@ impl State {
                 let old = Consent::decode_body(&entry.fact.record.body)?;
                 if Self::same_consent(&c, &old) {
                     if c.revision <= old.revision {
-                        return Err(Error::Invalid("CONSENT_REVISION_CONFLICT_OR_STALE"));
+                        return Err(Error::Guest(
+                            crate::GuestError::ConsentRevisionConflictOrStale,
+                        ));
                     }
                     if fact.record.claims.sequence <= entry.fact.record.claims.sequence {
-                        return Err(Error::Invalid("CONSENT_SEQUENCE_REGRESSION"));
+                        return Err(Error::Guest(crate::GuestError::ConsentSequenceRegression));
                     }
                     replaced = Some(*old_id);
                     break;
@@ -477,7 +483,7 @@ impl State {
             Kind::GuestGrant => MAX_GRANTS,
             Kind::Revocation => MAX_REVOKES,
             Kind::GuestConsent => MAX_CONSENTS,
-            _ => return Err(Error::Invalid("NOT_GUEST_OBJECT")),
+            _ => return Err(Error::Guest(crate::GuestError::NotGuestObject)),
         };
         if replaced.is_none() && count >= cap {
             // Each fact class owns its capacity; positive pressure cannot consume
@@ -591,7 +597,7 @@ impl State {
         let cap = *g
             .capabilities
             .get(index)
-            .ok_or(Error::Invalid("BAD_CAP_INDEX"))?;
+            .ok_or(crate::GrantError::CapabilityIndex)?;
         if !m.get(&cap.member, clocks.0, clocks.1).is_ok_and(|c| c.data) {
             return Err(Error::Rpc(RpcFailure::GuestCapMemberNotData));
         }
@@ -627,7 +633,7 @@ impl State {
     ) -> Result<ipam::GuestLease> {
         self.management
             .as_ref()
-            .ok_or(Error::Invalid("GUEST_MANAGEMENT_REQUIRED"))?
+            .ok_or(Error::Guest(crate::GuestError::ManagementRequired))?
             .current()?;
         let cap = self.capability(id, index, m, p, wall, now)?;
         let (record, descriptor, _) = self.channel_descriptor(id)?;
@@ -641,7 +647,7 @@ impl State {
         for head in [descriptor.guest_epoch, cap.policy_head] {
             let policy = p
                 .channel_record(head)
-                .ok_or(Error::Invalid("GUEST_POLICY_RECORD_MISSING"))?;
+                .ok_or(Error::Guest(crate::GuestError::PolicyRecordMissing))?;
             expires = expires.min(policy.claims.expires);
         }
         ipam::GuestLease::from_verified(
@@ -705,11 +711,11 @@ impl State {
     ) -> Result<Consent> {
         let cap = self.capability(id, index, m, p, wall, now)?;
         if cap.direction != 3 {
-            return Err(Error::Invalid("CONSENT_DIRECTION"));
+            return Err(Error::Guest(crate::GuestError::ConsentDirection));
         }
         let grant = self.grant(id)?.1;
         if guest_service_id(self.network, &grant.guest_id, &local) != cap.resource {
-            return Err(Error::Invalid("CONSENT_SCOPE_MISMATCH"));
+            return Err(Error::Guest(crate::GuestError::ConsentScopeMismatch));
         }
 
         for e in self
@@ -727,7 +733,7 @@ impl State {
                 return Ok(c);
             }
         }
-        Err(Error::Invalid("GUEST_LOCAL_CONSENT_REQUIRED"))
+        Err(Error::Guest(crate::GuestError::LocalConsentRequired))
     }
     /// Trusted local snapshots only; rebuilds denial floors, not active guest sessions.
     pub fn restore(
@@ -749,7 +755,7 @@ impl State {
                 r.verify_signature(network)?;
                 if pass {
                     if row.ticket.is_some() {
-                        return Err(Error::Invalid("CONSENT_HAS_MEMBER_TICKET"));
+                        return Err(Error::Guest(crate::GuestError::ConsentHasMemberTicket));
                     }
                     let c = Consent::decode_body(&r.body)?;
                     let (e, g) = s.grant(c.grant)?;
@@ -758,14 +764,14 @@ impl State {
                     let ticket = row
                         .ticket
                         .as_ref()
-                        .ok_or(Error::Invalid("GUEST_MEMBER_PROOF_REQUIRED"))?;
+                        .ok_or(Error::Guest(crate::GuestError::MemberProofRequired))?;
                     m.verify_historical_ticket(ticket, r.claims.issued)?;
                     if ticket.claims.network != network
                         || ticket.claims.subject != r.origin
                         || ticket.claims.revision != r.claims.issuer_revision
                         || ticket.claims.revoked
                     {
-                        return Err(Error::Invalid("BAD_GUEST_MEMBER_PROOF"));
+                        return Err(Error::Guest(crate::GuestError::MemberProofInvalid));
                     }
                     match r.claims.kind {
                         Kind::GuestGrant => {
@@ -774,17 +780,17 @@ impl State {
                         Kind::Revocation => {
                             let v = Revocation::decode_body(&r.body)?;
                             if !matches!(v.target_kind, 1..=3) {
-                                return Err(Error::Invalid("NOT_GUEST_REVOCATION"));
+                                return Err(Error::Guest(crate::GuestError::NotGuestRevocation));
                             }
                         }
-                        _ => return Err(Error::Invalid("NOT_GUEST_OBJECT")),
+                        _ => return Err(Error::Guest(crate::GuestError::NotGuestObject)),
                     }
                 }
                 if matches!(
                     s.insert(row.clone())?,
                     Apply::Duplicate | Apply::CapacityDenied
                 ) {
-                    return Err(Error::Invalid("BAD_GUEST_RESTORE"));
+                    return Err(Error::Guest(crate::GuestError::RestoreMalformed));
                 }
             }
         }
@@ -1045,7 +1051,7 @@ mod tests {
         let bad = Record::signed(&guest, c.claims, body.encode_body().unwrap()).unwrap();
         assert!(matches!(
             s.accept(bad, &m, WALL, 0),
-            Err(Error::Invalid("CONSENT_SCOPE_MISMATCH"))
+            Err(Error::Guest(crate::GuestError::ConsentScopeMismatch))
         ));
     }
     #[test]
@@ -1148,7 +1154,7 @@ mod tests {
         assert!(s.capability(id, index, &m, &mut p, WALL, 0).is_ok());
         assert!(matches!(
             s.consent((id, index), [0x21; 16], &m, &mut p, WALL, 0),
-            Err(Error::Invalid("CONSENT_SCOPE_MISMATCH"))
+            Err(Error::Guest(crate::GuestError::ConsentScopeMismatch))
         ));
     }
     #[test]

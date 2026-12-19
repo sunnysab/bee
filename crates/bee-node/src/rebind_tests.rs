@@ -4,6 +4,7 @@
 //! operator-observed NAT mapping: no NAT device, port-allocation policy or external address is
 //! involved, so nothing here is NAT evidence.
 use crate::experiment::{self, WALL};
+use crate::telemetry::DropReason;
 use bee_core::control::{Envelope, Payload};
 use bee_wire::{DataHeader, FrameKind, classify};
 use std::net::UdpSocket;
@@ -251,7 +252,7 @@ fn rb01_source_port_migration() {
     let unknown_before = nodes[1]
         .stats
         .drop_reasons
-        .get("UNKNOWN_ENDPOINT")
+        .get(&DropReason::Other)
         .copied()
         .unwrap_or(0);
 
@@ -303,7 +304,7 @@ fn rb01_source_port_migration() {
         nodes[1]
             .stats
             .drop_reasons
-            .get("UNKNOWN_ENDPOINT")
+            .get(&DropReason::Other)
             .copied()
             .unwrap_or(0),
         unknown_before + 1,

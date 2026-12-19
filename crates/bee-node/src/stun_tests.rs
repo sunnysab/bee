@@ -1,6 +1,7 @@
 //! Same-socket STUN behaviour: real loopback UDP framing plus simulated clocks. These tests do
 //! not claim a NAT or public-internet result.
 use super::*;
+use crate::telemetry::DropReason;
 use bee_core::RpcFailure;
 use bee_wire::stun as wire_stun;
 use std::{thread, time::Duration};
@@ -300,7 +301,7 @@ fn wrong_source_and_malformed_bodies_never_spend_the_good_pending() {
     let attacker = UdpSocket::bind("127.0.0.2:0").unwrap();
     attacker.send_to(&good, local).unwrap();
     assert!(poll_until(&mut node, |node| {
-        node.stats.drop_reasons.get("UNKNOWN_ENDPOINT") == Some(&1)
+        node.stats.drop_reasons.get(&DropReason::Other) == Some(&1)
     }));
     assert_eq!(
         (node.resources().stun_pending, node.stats.stun_replies),

@@ -72,7 +72,7 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(
                 open(directory.path(), [1; 6], [2; 32], true),
-                Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+                Err(Error::Store(bee_core::StoreError::SequenceJournalRequired))
             ));
             assert!(!directory.path().join("android.sequence").exists());
         }
@@ -83,11 +83,11 @@ mod tests {
         let directory = TempDir::new("bee-android-sequence");
         assert!(matches!(
             open(directory.path(), [1; 6], [2; 32], false),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+            Err(Error::Store(bee_core::StoreError::SequenceJournalRequired))
         ));
         assert!(matches!(
             open(directory.path(), [1; 6], [2; 32], true),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+            Err(Error::Store(bee_core::StoreError::SequenceJournalRequired))
         ));
     }
 }

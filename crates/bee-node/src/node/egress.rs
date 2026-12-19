@@ -634,7 +634,7 @@ impl Node {
             .validated_until(context.next(), endpoint)
             .is_none_or(|until| until <= now)
         {
-            return Err(Error::Invalid("NO_VALIDATED_TRANSPORT"));
+            return Err(Error::Path(bee_core::PathError::NoValidatedPath));
         }
         match context {
             FrameContext::SourcePath {
@@ -686,7 +686,7 @@ impl Node {
                     .sessions
                     .contains_key(&(route.peer, route.epoch))
                 {
-                    return Err(Error::Invalid("SESSION_NOT_FOUND"));
+                    return Err(Error::Path(bee_core::PathError::NoSession));
                 }
                 if let IngressMode::HopAuth { epoch } = route.mode
                     && !self
@@ -694,7 +694,7 @@ impl Node {
                         .hop_keys
                         .contains_key(&(route.next, epoch))
                 {
-                    return Err(Error::Invalid("HOP_KEY_NOT_FOUND"));
+                    return Err(Error::Label(bee_core::LabelError::HopAuthNotInstalled));
                 }
                 let budget = self.outbound_budget(route.next, endpoint, now)?;
                 if frame_len > budget {
@@ -717,7 +717,7 @@ impl Node {
                         .live_neighbors
                         .contains(&context.next())
                 {
-                    return Err(Error::Invalid("NETWORK_DENIED"));
+                    return Err(Error::Path(bee_core::PathError::NetworkDenied));
                 }
                 let binding = self.path_runtime.paths.labels.get(label)?;
                 if binding.scope != SessionScope::Member(self.trust.network)
@@ -728,20 +728,20 @@ impl Node {
                     || binding.lease_until_ms() <= now
                     || !matches!(binding.state, LabelState::Active | LabelState::Draining)
                 {
-                    return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+                    return Err(Error::Label(bee_core::LabelError::IngressForbidden));
                 }
                 let Action::Forward { next, mode, .. } = action else {
-                    return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+                    return Err(Error::Label(bee_core::LabelError::IngressForbidden));
                 };
                 if next != context.next() {
-                    return Err(Error::Invalid("NEXT_HOP_DOWN"));
+                    return Err(Error::Label(bee_core::LabelError::NextHopDown));
                 }
                 self.check_data_access(path, ingress, action, now)?;
                 if !matches!(
                     self.path_runtime.paths.phase(path),
                     Some(bee_path::Phase::Active | bee_path::Phase::Draining)
                 ) {
-                    return Err(Error::Invalid("PATH_NOT_ACTIVE"));
+                    return Err(Error::Path(bee_core::PathError::PathNotActive));
                 }
                 self.path_runtime.path_policy_family(
                     path,
@@ -756,9 +756,9 @@ impl Node {
                         .session_engine
                         .hop_keys
                         .get(&(next, epoch))
-                        .ok_or(Error::Invalid("HOP_KEY_NOT_FOUND"))?;
+                        .ok_or(Error::Label(bee_core::LabelError::HopAuthNotInstalled))?;
                     if key.send.scope() != SessionScope::Member(self.trust.network) {
-                        return Err(Error::Invalid("HOP_KEY_MISMATCH"));
+                        return Err(Error::Label(bee_core::LabelError::HopKeyMismatch));
                     }
                 }
                 let budget = self.outbound_budget(next, endpoint, now)?;
@@ -794,14 +794,14 @@ impl Node {
                     .transports
                     .neighbors
                     .get(&next)
-                    .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+                    .ok_or(Error::Path(bee_core::PathError::NoNeighbor))?;
                 if !neighbor.endpoints.contains(&endpoint.address) {
-                    return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
+                    return Err(Error::Path(bee_core::PathError::UnknownEndpoint));
                 }
                 if self.transports.udp_local(endpoint.socket)?.is_ipv6()
                     != endpoint.address.is_ipv6()
                 {
-                    return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
+                    return Err(Error::Path(bee_core::PathError::SocketFamilyMismatch));
                 }
                 Ok(())
             }

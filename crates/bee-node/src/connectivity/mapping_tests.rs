@@ -9,7 +9,7 @@ use super::*;
 use crate::{
     ManagementView, Node,
     experiment::{WALL, ipv4, path, pump, session, setup_hop},
-    telemetry::{Counter, Gauge, MappingFailure},
+    telemetry::{Counter, DropReason, Gauge, MappingFailure},
 };
 use bee_core::RpcFailure;
 use bee_core::{
@@ -171,7 +171,9 @@ fn only_the_actual_socket_port_is_mapped_and_lost_authority_withdraws_it() {
     );
     assert!(matches!(
         node.enable_port_mapping(binding(*local.ip()), &handle),
-        Err(Error::Invalid("PORT_MAPPING_ALREADY_ACTIVE"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::AlreadyActive
+        ))
     ));
 
     // An authorized poll keeps the slot and still publishes nothing.
@@ -218,7 +220,9 @@ fn the_binding_must_be_the_actual_egress_of_one_ipv4_socket() {
 
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::new(127, 0, 0, 9)), &handle),
-        Err(Error::Invalid("PORT_MAPPING_BINDING_MISMATCH"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::BindingMismatch
+        ))
     ));
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::UNSPECIFIED), &handle),
@@ -236,7 +240,9 @@ fn the_binding_must_be_the_actual_egress_of_one_ipv4_socket() {
     ]);
     assert!(matches!(
         dual.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-        Err(Error::Invalid("PORT_MAPPING_SOCKET_AMBIGUOUS"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::SocketAmbiguous
+        ))
     ));
     assert!(dual.port_mapping.is_none());
     // A refused enable is one API attempt and no backend task or accepted enable.
@@ -270,7 +276,9 @@ fn mapping_selects_the_named_ipv4_socket_from_two_binds() {
     let handle = runtime.handle();
     assert!(matches!(
         node.enable_port_mapping_with_source(binding(*selected.ip()), Some(0), handle),
-        Err(Error::Invalid("PORT_MAPPING_BINDING_MISMATCH"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::BindingMismatch
+        ))
     ));
     node.enable_port_mapping_with_source(binding(*selected.ip()), Some(1), handle)
         .unwrap();
@@ -332,13 +340,17 @@ fn a_mapping_needs_its_own_hop_auth_and_udp_carrier() {
     node.transports.require_hop_auth = false;
     assert!(matches!(
         node.port_mapping_scope(None),
-        Err(Error::Invalid("PORT_MAPPING_REQUIRES_HOP_AUTH"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::RequiresHopAuth
+        ))
     ));
     node.transports.require_hop_auth = true;
     node.transports.tcp_only = true;
     assert!(matches!(
         node.port_mapping_scope(None),
-        Err(Error::Invalid("PORT_MAPPING_TCP_ONLY_UNSUPPORTED"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::TcpOnlyUnsupported
+        ))
     ));
 }
 
@@ -389,7 +401,9 @@ fn a_tcp_only_or_non_member_node_is_refused() {
     node.require_tcp();
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-        Err(Error::Invalid("PORT_MAPPING_TCP_ONLY_UNSUPPORTED"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::TcpOnlyUnsupported
+        ))
     ));
     assert!(node.port_mapping.is_none());
 
@@ -444,7 +458,9 @@ fn disable_without_a_runtime_reports_an_error_instead_of_panicking() {
     let mut closing = Box::pin(node.disable_port_mapping());
     assert!(matches!(
         poll_once(&mut closing),
-        Poll::Ready(Err(Error::Invalid("PORT_MAPPING_NO_RUNTIME")))
+        Poll::Ready(Err(Error::PortMapping(
+            bee_core::PortMappingError::NoRuntime
+        )))
     ));
     drop(closing);
     let state = node.port_mapping.as_ref().expect("the owner stays");
@@ -504,7 +520,9 @@ fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
     assert!(
         matches!(
             node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-            Err(Error::Invalid("PORT_MAPPING_ALREADY_ACTIVE"))
+            Err(Error::PortMapping(
+                bee_core::PortMappingError::AlreadyActive
+            ))
         ),
         "a suspended slot is active, not a cleanup candidate"
     );
@@ -539,7 +557,9 @@ fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
     assert!(
         matches!(
             node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-            Err(Error::Invalid("PORT_MAPPING_CLEANUP_PENDING"))
+            Err(Error::PortMapping(
+                bee_core::PortMappingError::CleanupPending
+            ))
         ),
         "a stopped client is never revived"
     );
@@ -583,7 +603,9 @@ fn a_confirmed_mapping_stop_does_not_hide_the_policy_denial() {
     node.poll(WALL, 0).expect("deny withdraws the mapping");
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), handle),
-        Err(Error::Invalid("PORT_MAPPING_CLEANUP_PENDING"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::CleanupPending
+        ))
     ));
 
     runtime
@@ -611,7 +633,9 @@ fn an_absent_or_expired_policy_is_refused() {
     let mut node = managed(&binds, true, PERMANENT, false);
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-        Err(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::PolicyUnknown
+        ))
     ));
     assert!(node.port_mapping.is_none());
 
@@ -622,7 +646,9 @@ fn an_absent_or_expired_policy_is_refused() {
     node.access_gate.management_view = Some(view);
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-        Err(Error::Invalid("PORT_MAPPING_POLICY_UNKNOWN"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::PolicyUnknown
+        ))
     ));
     assert!(node.port_mapping.is_none());
 }
@@ -1279,7 +1305,9 @@ fn an_unknown_lease_expires_at_its_bound_and_a_poll_never_revives_it() {
     assert_eq!(after.generation, first.generation + 1);
     assert!(matches!(
         node.enable_port_mapping(binding(*local.ip()), &handle),
-        Err(Error::Invalid("PORT_MAPPING_ALREADY_ACTIVE"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::AlreadyActive
+        ))
     ));
     runtime
         .block_on(node.disable_port_mapping())
@@ -1374,10 +1402,7 @@ fn failure_notifications_do_not_renew_and_coalesced_failures_are_counted() {
     assert_eq!(after_failure.observed_ms, first.observed_ms);
     assert_eq!(after_failure.generation, first.generation);
     assert_eq!(node.stats.control_errors, errors + 2);
-    assert_eq!(
-        node.stats.drop_reasons.get("PORT_MAPPING_TIMEOUT"),
-        Some(&2)
-    );
+    assert_eq!(node.stats.drop_reasons.get(&DropReason::Expired), Some(&2));
     assert_eq!(
         node.statistics_snapshot(WALL, 500).counters[Counter::PortMappingRenewSuccess as usize],
         0
@@ -1401,14 +1426,8 @@ fn failure_notifications_do_not_renew_and_coalesced_failures_are_counted() {
     assert_eq!(renewed.generation, first.generation);
     assert_eq!(renewed.external, first.external);
     assert_eq!(node.stats.control_errors, errors + 5);
-    assert_eq!(
-        node.stats.drop_reasons.get("PORT_MAPPING_REFUSED"),
-        Some(&2)
-    );
-    assert_eq!(
-        node.stats.drop_reasons.get("PORT_MAPPING_UNSUPPORTED"),
-        Some(&1)
-    );
+    // 拒绝与不支持都归并进 Other：两次拒绝加一次不支持共三次丢弃。
+    assert_eq!(node.stats.drop_reasons.get(&DropReason::Other), Some(&3));
     let stats = node.statistics_snapshot(WALL, 600);
     assert_eq!(stats.counters[Counter::PortMappingRenewSuccess as usize], 1);
     assert_eq!(stats.mapping_failures[MappingFailure::Timeout as usize], 2);
@@ -1419,10 +1438,7 @@ fn failure_notifications_do_not_renew_and_coalesced_failures_are_counted() {
     );
     node.poll(WALL, 700).unwrap();
     assert_eq!(node.stats.control_errors, errors + 5);
-    assert_eq!(
-        node.stats.drop_reasons.get("PORT_MAPPING_REFUSED"),
-        Some(&2)
-    );
+    assert_eq!(node.stats.drop_reasons.get(&DropReason::Other), Some(&3));
     assert_eq!(
         node.statistics_snapshot(WALL, 700).counters[Counter::PortMappingRenewSuccess as usize],
         1
@@ -1483,11 +1499,17 @@ fn suspended_success_is_not_revived_by_a_later_failure_notification() {
     node.poll(WALL, 400).unwrap();
     assert!(node.port_mapping_observation().is_none());
     assert_eq!(node.stats.control_errors, errors + 1);
-    assert!(!node.stats.drop_reasons.contains_key("PORT_MAPPING_TIMEOUT"));
     assert_eq!(
-        node.stats.drop_reasons.get("PORT_MAPPING_REFUSED"),
-        Some(&1)
+        node.stats
+            .drop_reasons
+            .get(&DropReason::Expired)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "拒绝不得被记为超时: {:?}",
+        node.stats.drop_reasons
     );
+    assert_eq!(node.stats.drop_reasons.get(&DropReason::Other), Some(&1));
     runtime.block_on(node.disable_port_mapping()).unwrap();
 }
 
@@ -1534,7 +1556,16 @@ fn resume_discards_a_success_and_failure_arriving_after_the_last_pending_tick() 
     assert!(node.port_mapping.as_ref().unwrap().published);
     assert!(node.port_mapping_observation().is_none());
     assert_eq!(node.stats.control_errors, errors);
-    assert!(!node.stats.drop_reasons.contains_key("PORT_MAPPING_TIMEOUT"));
+    assert_eq!(
+        node.stats
+            .drop_reasons
+            .get(&DropReason::Expired)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "未发布的超时不得被记为丢弃: {:?}",
+        node.stats.drop_reasons
+    );
     assert_eq!(
         node.statistics_snapshot(WALL, 200).mapping_failures[MappingFailure::Timeout as usize],
         0
@@ -1553,7 +1584,7 @@ fn resume_discards_a_success_and_failure_arriving_after_the_last_pending_tick() 
 fn real_gateway_failure_preserves_relay_data(
     gateway: Ipv4Addr,
     result_code: Option<u16>,
-    reason: &'static str,
+    reason: DropReason,
 ) {
     use bee_wire::DataHeader;
     use std::time::Instant;
@@ -1647,14 +1678,15 @@ fn real_gateway_failure_preserves_relay_data(
     while nodes[0]
         .stats
         .drop_reasons
-        .get(reason)
+        .get(&reason)
         .copied()
         .unwrap_or(0)
         == 0
     {
         assert!(
             Instant::now() < deadline,
-            "{gateway}: expected {reason}, last drop: {:?}",
+            "{gateway}: expected {}, last drop: {:?}",
+            reason.name(),
             nodes[0].stats.last_drop
         );
         assert!(!router.is_finished(), "gateway task ended before diagnosis");
@@ -1678,11 +1710,16 @@ fn real_gateway_failure_preserves_relay_data(
         );
     } else {
         assert_eq!(map_requests.load(Ordering::Relaxed), 0);
-        assert!(
-            !nodes[0]
+        assert_eq!(
+            nodes[0]
                 .stats
                 .drop_reasons
-                .contains_key("PORT_MAPPING_UNSUPPORTED")
+                .get(&DropReason::Other)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "无 MAP 往返时不得报出不支持或其他 Other 类失败: {:?}",
+            nodes[0].stats.drop_reasons
         );
     }
     assert!(nodes[0].port_mapping_observation().is_none());
@@ -1694,14 +1731,14 @@ fn real_gateway_failure_preserves_relay_data(
             .observation
             .is_none()
     );
-    let failures = nodes[0].stats.drop_reasons[reason];
+    let failures = nodes[0].stats.drop_reasons[&reason];
     runtime
         .block_on(nodes[0].disable_port_mapping())
         .expect("real client shutdown");
     nodes[0].poll(WALL, 0).expect("poll after shutdown");
     nodes[0].poll(WALL, 0).expect("repeat poll after shutdown");
     assert_eq!(
-        nodes[0].stats.drop_reasons[reason], failures,
+        nodes[0].stats.drop_reasons[&reason], failures,
         "no repeated report after shutdown"
     );
     assert!(nodes[0].port_mapping.is_none());
@@ -1725,7 +1762,7 @@ fn real_gateway_failure_preserves_relay_data(
     );
     println!(
         r#"{{"reason":"{}","gateway":"{}","local_port":{},"count":{},"relay_forwarded":{}}}"#,
-        reason,
+        reason.name(),
         gateway,
         local.port(),
         failures,
@@ -1739,9 +1776,9 @@ fn real_gateway_failure_preserves_relay_data(
 fn real_gateway_failures_preserve_relay_data() {
     // Use a distinct loopback gateway per case; the silent stub still observes probes.
     let cases = [
-        (211, Some(2), "PORT_MAPPING_REFUSED"),
-        (212, Some(5), "PORT_MAPPING_UNSUPPORTED"),
-        (213, None, "PORT_MAPPING_TIMEOUT"),
+        (211, Some(2), DropReason::Other),
+        (212, Some(5), DropReason::Other),
+        (213, None, DropReason::Expired),
     ];
     for (host, result_code, reason) in cases {
         real_gateway_failure_preserves_relay_data(
@@ -2178,7 +2215,9 @@ fn generation_exhaustion_on_expiry_cannot_publish_a_waiting_answer() {
     runtime.block_on(node.disable_port_mapping()).unwrap();
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle()),
-        Err(Error::Invalid("PORT_MAPPING_GENERATION_EXHAUSTED"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::GenerationExhausted
+        ))
     ));
 }
 
@@ -2229,7 +2268,9 @@ fn generation_overflow_is_terminal_and_an_old_cleanup_ack_cannot_free_a_new_slot
     runtime.block_on(node.disable_port_mapping()).unwrap();
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle()),
-        Err(Error::Invalid("PORT_MAPPING_GENERATION_EXHAUSTED"))
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::GenerationExhausted
+        ))
     ));
 
     let (mut node, _, _) = mapped(&runtime);

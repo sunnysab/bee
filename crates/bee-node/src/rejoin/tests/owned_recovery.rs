@@ -1112,10 +1112,15 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
             Some(head)
         }
         Case::MissingIpam | Case::CorruptManagement => {
-            let expected = if case == Case::MissingIpam {
-                "IPAM_STATE_REQUIRED"
+            let expected: fn(&Error) -> bool = if case == Case::MissingIpam {
+                |error| matches!(error, Error::Store(bee_core::StoreError::IpamStateRequired))
             } else {
-                "MANAGEMENT_STATE_RECOVERY_REQUIRED"
+                |error| {
+                    matches!(
+                        error,
+                        Error::Store(bee_core::StoreError::ManagementRecoveryRequired)
+                    )
+                }
             };
             let outcome = load_at(
                 existing_context_published(&context, &old, context.old_node),
@@ -1123,7 +1128,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
                 clock.now()?,
             );
             match outcome {
-                Err(Error::Store(error)) if error.code() == expected => {}
+                Err(ref error) if expected(error) => {}
                 Err(_) => return Err(io::Error::other("UNEXPECTED_OLD_LOAD_ERROR").into()),
                 Ok(mut node) => {
                     let (service_closed, management_closed) =

@@ -62,9 +62,10 @@ pub(in crate::cli) struct Committed {
 
 impl Committed {
     fn issue(self) -> Result<MemberPackage> {
-        let network =
-            decode(&self.network).map_err(|_| Error::Invalid("BAD_PROVISION_ARGUMENTS"))?;
-        let head = decode(&self.head).map_err(|_| Error::Invalid("BAD_PROVISION_ARGUMENTS"))?;
+        let network = decode(&self.network)
+            .map_err(|_| Error::Rpc(bee_core::RpcFailure::BadProvisionArguments))?;
+        let head = decode(&self.head)
+            .map_err(|_| Error::Rpc(bee_core::RpcFailure::BadProvisionArguments))?;
         let public = decode(&self.public).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
         bee::network::issue_committed_member(&bee::network::CommittedMember {
             state_file: &self.state,
@@ -138,7 +139,7 @@ impl Add {
         let valid_seconds = self
             .valid_seconds
             .parse()
-            .map_err(|_| Error::Invalid("BAD_PROVISION_ARGUMENTS"))?;
+            .map_err(|_| Error::Rpc(bee_core::RpcFailure::BadProvisionArguments))?;
         let public = self.member.subject()?;
         let out = self
             .out

@@ -104,14 +104,17 @@ impl Participant {
         now: u64,
     ) -> Result<(u16, u32)> {
         if row.parent.label != 0 || row.lease_ms > PLAN_LEASE {
-            return Err(Error::Invalid("MC_BAD_INSTALL"));
+            return Err(protocol_error(
+                "multicast install",
+                "parent label must be unset and lease bounded",
+            ));
         }
         m.validate_row(node, k, row, now)?;
         let mut deadline = now.saturating_add(row.lease_ms.into());
         let mut charge = u64::try_from(row.children.len())
             .unwrap()
             .checked_mul(row.wire_bps_per_child)
-            .ok_or(Error::Invalid("MC_OVERFLOW"))?;
+            .ok_or(Error::Multicast(MulticastError::Capacity))?;
         if let Some(p) = self.pending.as_ref().filter(|p| p.version == row.version) {
             if !p.matches(row.version, row.content_epoch, now)
                 || p.mask != row.tree_mask
@@ -119,14 +122,14 @@ impl Participant {
                     .values()
                     .any(|r| r.local_delivery != row.local_delivery)
             {
-                return Err(Error::Invalid("MC_PLAN_CONFLICT"));
+                return Err(Error::Multicast(MulticastError::PlanConflict));
             }
             deadline = p.expires;
             if let Some(existing) = p.rows.get(&row.tree) {
                 let mut expected = row.clone();
                 expected.parent.label = existing.parent.label;
                 if *existing != expected {
-                    return Err(Error::Invalid("MC_PLAN_CONFLICT"));
+                    return Err(Error::Multicast(MulticastError::PlanConflict));
                 }
                 return Ok((existing.parent.label, (deadline - now) as u32));
             }
@@ -135,17 +138,17 @@ impl Participant {
                     .checked_add(
                         r.wire_bps_per_child
                             .checked_mul(r.children.len() as u64)
-                            .ok_or(Error::Invalid("MC_OVERFLOW"))?,
+                            .ok_or(Error::Multicast(MulticastError::Capacity))?,
                     )
-                    .ok_or(Error::Invalid("MC_OVERFLOW"))?;
+                    .ok_or(Error::Multicast(MulticastError::Capacity))?;
             }
         } else if row.version <= self.highest {
-            return Err(Error::Invalid("MC_STALE_INSTALL"));
+            return Err(Error::Multicast(MulticastError::Stale));
         }
         let label = m.allocate_label()?;
         m.reservations
             .reserve(k, row.version, charge, charge, deadline, now)
-            .map_err(|_| Error::Invalid("MC_RESERVATION_REJECTED"))?;
+            .map_err(super::reservation_error)?;
         if let Some(old) = self.pending.as_ref().filter(|p| p.version != row.version) {
             self.retire(m, k, old.version);
         }
@@ -182,7 +185,10 @@ impl Participant {
         match msg {
             Message::Publish { lease_ms, .. } => {
                 if *lease_ms > LEASE {
-                    return Err(Error::Invalid("MC_BAD_LEASE"));
+                    return Err(protocol_error(
+                        "multicast lease",
+                        "lease exceeds the allowed maximum",
+                    ));
                 }
                 self.advertisement = now.saturating_add((*lease_ms).into());
             }
@@ -216,18 +222,18 @@ impl Participant {
                     .pending
                     .as_mut()
                     .filter(|p| p.matches(*version, *content_epoch, now))
-                    .ok_or(Error::Invalid("MC_KEY_NO_INSTALL"))?;
+                    .ok_or(Error::Multicast(MulticastError::Unavailable))?;
                 if !m.wants(node, k, now)
                     || !p.rows.values().all(|r| r.local_delivery)
                     || node.session_epoch(peer) != Some(*session)
                 {
-                    return Err(Error::Invalid("MC_KEY_DENIED"));
+                    return Err(Error::Multicast(MulticastError::Unauthorized));
                 }
                 let session = node
                     .session_engine
                     .sessions
                     .get_mut(&(peer, *session))
-                    .ok_or(Error::Invalid("MC_NO_SESSION"))?;
+                    .ok_or(Error::Multicast(MulticastError::Unavailable))?;
                 p.key = Some(session.open_multicast_key(
                     sealed,
                     &context(k, *version, 0),
@@ -248,16 +254,16 @@ impl Participant {
                         .pending
                         .as_ref()
                         .filter(|p| p.matches(*version, *content_epoch, now))
-                        .ok_or(Error::Invalid("MC_NO_PENDING"))?;
+                        .ok_or(Error::Multicast(MulticastError::Unavailable))?;
                     if p.rows.len() != p.mask.count_ones() as usize
                         || !p.valid(m, node, k, now)
                         || p.rows.values().any(|r| r.local_delivery && p.key.is_none())
                     {
-                        return Err(Error::Invalid("MC_NOT_READY"));
+                        return Err(Error::Multicast(MulticastError::Unavailable));
                     }
                     m.reservations
                         .activate(k, *version, now)
-                        .map_err(|_| Error::Invalid("MC_RESERVATION_EXPIRED"))?;
+                        .map_err(super::reservation_error)?;
                     if let Some(old) = &self.active {
                         self.retire(m, k, old.version);
                     }
@@ -267,7 +273,12 @@ impl Participant {
                 out.push(peer, k, Message::Activated { version: *version });
             }
             Message::Retire { version, .. } => self.retire(m, k, *version),
-            _ => return Err(Error::Invalid("MC_CONTROL_DIRECTION")),
+            _ => {
+                return Err(protocol_error(
+                    "multicast control",
+                    "unexpected control direction",
+                ));
+            }
         }
         Ok(())
     }
@@ -409,7 +420,7 @@ impl State {
                 return Ok(self.next_label);
             }
         }
-        Err(Error::Invalid("MC_LABEL_LIMIT"))
+        Err(Error::Multicast(MulticastError::Capacity))
     }
     pub(super) fn valid_edge(&self, node: &Node, link: &Link, budget: u16, now: u64) -> bool {
         self.link(node, link.peer, now)
@@ -421,7 +432,7 @@ impl State {
                 && !node.mc_allowed(&self.config, &k, node.id(), Role::Relay, now))
             || (!k.group.is_multicast() && (!p.children.is_empty() || p.parent.peer != k.publisher))
         {
-            return Err(Error::Invalid("MC_ROLE_DENIED"));
+            return Err(Error::Multicast(MulticastError::Unauthorized));
         }
         if p.local_delivery {
             node.path_runtime.check_policy_distance(
@@ -440,7 +451,7 @@ impl State {
                         .any(|role| node.mc_allowed(&self.config, &k, l.peer, role, now))
             })
         {
-            return Err(Error::Invalid("MC_LINK_DENIED"));
+            return Err(Error::Multicast(MulticastError::Unauthorized));
         }
         Ok(())
     }
@@ -455,22 +466,25 @@ impl State {
     ) -> Result<()> {
         let (_, cap, _) = self.link(node, e.origin, now)?;
         if !self.allowed(node, k, now) {
-            return Err(Error::Invalid("MC_NOT_AUTHORIZED"));
+            return Err(Error::Multicast(MulticastError::Unauthorized));
         }
         if k.publisher == node.id() {
             let source = self
                 .sources
                 .get_mut(&k)
-                .ok_or(Error::Invalid("MC_NO_SOURCE"))?;
+                .ok_or(Error::Multicast(MulticastError::Unavailable))?;
             return source.control(node, &self.config, k, (e.origin, cap), msg, now);
         }
         if e.origin != k.publisher || cap.boot != k.instance {
-            return Err(Error::Invalid("MC_WRONG_PUBLISHER"));
+            return Err(protocol_error(
+                "multicast publisher",
+                "unexpected publisher or boot instance",
+            ));
         }
         if !self.participants.contains_key(&k)
             && (!matches!(msg, Message::Publish { .. }) || self.participants.len() >= MAX_FLOWS)
         {
-            return Err(Error::Invalid("MC_UNKNOWN_FLOW"));
+            return Err(Error::Multicast(MulticastError::Unavailable));
         }
         let mut p = self
             .participants
@@ -513,10 +527,7 @@ impl State {
         for k in self.sources.keys().copied().collect::<Vec<_>>() {
             let mut source = self.sources.remove(&k).unwrap();
             if let Err(e) = source.maintain(self, node, k, wall, now, out) {
-                self.stats.last_error = Some(match e {
-                    Error::Invalid(code) => code,
-                    _ => "MC_COORDINATION_FAILED",
-                });
+                self.stats.last_error = Some(e.to_string());
             }
             self.sources.insert(k, source);
         }

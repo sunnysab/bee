@@ -37,7 +37,7 @@ fn session_ready_through_the_relay_does_not_create_a_direct_neighbor() {
     let before = nodes[0].stats.udp_sent_frames;
     let result = nodes[0].install(hops, 60, WALL, 0);
     assert!(
-        matches!(result, Err(Error::Invalid("NO_NEIGHBOR"))),
+        matches!(result, Err(Error::Path(bee_core::PathError::NoNeighbor))),
         "actual: {result:?}"
     );
     assert_eq!(nodes[0].resources().paths, 0);
@@ -107,7 +107,7 @@ fn withheld_session_ready_keeps_the_new_epoch_out_of_path_admission() {
             1000,
             (true, Some(TransportKind::Udp4))
         ),
-        Err(Error::Invalid("NO_SESSION_EPOCH"))
+        Err(Error::Path(bee_core::PathError::NoSessionEpoch))
     ));
     assert_eq!(nodes[1].resources().labels, 0);
     assert!(!nodes[0].is_active(rejected, 1000));
@@ -196,13 +196,13 @@ fn missing_next_neighbor_outranks_an_undersized_previous_one() {
     // 1472 exceeds the 1200B budget of the configured previous hop.
     let result = nodes[1].check_path_budget(&request(hops.clone(), 1472), 0);
     assert!(
-        matches!(result, Err(Error::Invalid("NO_NEIGHBOR"))),
+        matches!(result, Err(Error::Path(bee_core::PathError::NoNeighbor))),
         "actual: {result:?}"
     );
     // A missing Neighbor alone stays NO_NEIGHBOR even when no budget is exceeded.
     let result = nodes[1].check_path_budget(&request(hops, 1200), 0);
     assert!(
-        matches!(result, Err(Error::Invalid("NO_NEIGHBOR"))),
+        matches!(result, Err(Error::Path(bee_core::PathError::NoNeighbor))),
         "actual: {result:?}"
     );
 

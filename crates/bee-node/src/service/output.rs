@@ -124,8 +124,12 @@ pub(super) fn emit(value: Value) -> Result<()> {
     sender()
         .try_send(Event::Value(value))
         .map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => Error::Invalid("OUTPUT_BACKPRESSURE"),
-            mpsc::error::TrySendError::Closed(_) => Error::Invalid("OUTPUT_CLOSED"),
+            mpsc::error::TrySendError::Full(_) => {
+                Error::ServiceRuntime(bee_core::ServiceRuntimeError::OutputBackpressure)
+            }
+            mpsc::error::TrySendError::Closed(_) => {
+                Error::ServiceRuntime(bee_core::ServiceRuntimeError::OutputClosed)
+            }
         })
 }
 
@@ -141,14 +145,14 @@ pub(super) async fn flush() -> Result<()> {
         sender()
             .send(Event::Flush(done))
             .await
-            .map_err(|_| Error::Invalid("OUTPUT_CLOSED"))?;
+            .map_err(|_| Error::ServiceRuntime(bee_core::ServiceRuntimeError::OutputClosed))?;
         completed
             .await
-            .map_err(|_| Error::Invalid("OUTPUT_CLOSED"))??;
+            .map_err(|_| Error::ServiceRuntime(bee_core::ServiceRuntimeError::OutputClosed))??;
         Ok(())
     })
     .await
-    .map_err(|_| Error::Invalid("OUTPUT_FLUSH_TIMEOUT"))?
+    .map_err(|_| Error::ServiceRuntime(bee_core::ServiceRuntimeError::OutputFlushTimeout))?
 }
 
 #[cfg(test)]

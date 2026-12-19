@@ -138,7 +138,7 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
     nodes[0].add_peer(c, vec![c_address])?;
     assert!(matches!(
         nodes[0].begin_discovered_neighbor(b, c_address, WALL, 0),
-        Err(Error::Invalid("DISCOVERED_NEIGHBOR_CROSS_PEER"))
+        Err(Error::Discovery(bee_core::DiscoveryError::CrossPeer))
     ));
     assert_eq!(
         nodes[0].transports.neighbors.len(),
@@ -178,7 +178,9 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
     let address = lab[1].addresses()?[0];
     assert!(matches!(
         lab[0].begin_discovered_neighbor(peer, address, WALL, 0),
-        Err(Error::Invalid("DISCOVERED_NEIGHBOR_UNSUPPORTED"))
+        Err(Error::Discovery(
+            bee_core::DiscoveryError::NeighborUnsupported
+        ))
     ));
     assert!(lab[0].transports.neighbors.is_empty());
     Ok(())
@@ -239,7 +241,7 @@ fn an_active_hop_refuses_lookup_results_without_touching_its_state() -> Result<(
     for repeat in [address, "192.0.2.1:7".parse().unwrap()] {
         assert!(matches!(
             nodes[0].begin_discovered_neighbor(target, repeat, WALL, 0),
-            Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE"))
+            Err(Error::Discovery(bee_core::DiscoveryError::AlreadyActive))
         ));
     }
     assert_eq!(nodes[0].neighbor_epoch(target), Some(hop));

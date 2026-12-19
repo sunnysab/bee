@@ -1297,12 +1297,12 @@ fn managed_binding_requires_the_original_member_state_pair() {
             std::fs::remove_file(&authorization).unwrap();
         }
         let expected = if missing_sequence {
-            "SEQUENCE_JOURNAL_REQUIRED"
+            bee_core::StoreError::SequenceJournalRequired
         } else {
-            "AUTHORIZATION_STORE_REQUIRED"
+            bee_core::StoreError::AuthorizationStoreRequired
         };
         match restore() {
-            Err(Error::Invalid(code)) => assert_eq!(code, expected),
+            Err(Error::Store(error)) => assert_eq!(error, expected),
             Err(error) => panic!("unexpected recovery error: {error}"),
             Ok(node) => {
                 drop(node);

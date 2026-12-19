@@ -229,7 +229,7 @@ impl Plane {
         } else {
             match Journal::open_existing(&seq, network, owner) {
                 Ok(journal) => journal,
-                Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")) => {
+                Err(Error::Store(bee_core::StoreError::SequenceJournalRequired)) => {
                     return Err(Error::Invalid("SERVICE_STATE_REQUIRED"));
                 }
                 Err(error) => return Err(error),
@@ -250,10 +250,9 @@ impl Plane {
             if row.record.claims.kind == Kind::Policy {
                 snapshots.push(policy::Snapshot {
                     record: row.record.clone(),
-                    ticket: row
-                        .ticket
-                        .clone()
-                        .ok_or(Error::Invalid("SERVICE_MEMBER_PROOF_REQUIRED"))?,
+                    ticket: row.ticket.clone().ok_or(Error::Service(
+                        bee_core::ServiceError::ServiceMemberProofRequired,
+                    ))?,
                     expired: row.expired,
                     historical: row.historical,
                 });
@@ -266,10 +265,9 @@ impl Plane {
             {
                 let fact = bee_core::service::registry::Fact {
                     record: row.record.clone(),
-                    ticket: row
-                        .ticket
-                        .clone()
-                        .ok_or(Error::Invalid("SERVICE_MEMBER_PROOF_REQUIRED"))?,
+                    ticket: row.ticket.clone().ok_or(Error::Service(
+                        bee_core::ServiceError::ServiceMemberProofRequired,
+                    ))?,
                     expired: row.expired,
                 };
                 match row.record.claims.kind {
@@ -1283,7 +1281,9 @@ impl Node {
                             f.row
                                 .ticket
                                 .as_ref()
-                                .ok_or(Error::Invalid("SERVICE_MEMBER_PROOF_REQUIRED"))?
+                                .ok_or(Error::Service(
+                                    bee_core::ServiceError::ServiceMemberProofRequired,
+                                ))?
                                 .encode()?,
                         )
                     } else {

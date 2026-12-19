@@ -2,7 +2,7 @@
 use super::host::{self, Host};
 use crate::{Limits, Node, enrollment, local_control as control};
 use bee_core::{
-    Error, Result,
+    Error, Result, RpcFailure,
     membership::{TICKET_LEN, Ticket},
     policy::DirectPolicy,
 };
@@ -89,6 +89,155 @@ fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
     })
 }
 
+/// Fixed-address Direct UDP listeners on Windows. Each declared bind keeps its slot index so a
+/// missing address never changes another declaration's STUN or peer source.
+struct WindowsBindings {
+    declared: Vec<SocketAddr>,
+    active: Vec<bool>,
+    identities: Vec<Option<(String, u32)>>,
+    failures: std::collections::BTreeMap<usize, (u8, u64, String)>,
+}
+
+impl WindowsBindings {
+    fn new(declared: Vec<SocketAddr>) -> Self {
+        Self {
+            active: vec![false; declared.len()],
+            identities: vec![None; declared.len()],
+            declared,
+            failures: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn identity(
+        address: SocketAddr,
+        adapters: &[bee_interface::WindowsAdapter],
+    ) -> Option<Option<(String, u32)>> {
+        if address.ip().is_loopback() {
+            return Some(None);
+        }
+        let mut matching = adapters.iter().filter(|adapter| {
+            adapter.up
+                && adapter.addresses.iter().any(|current| {
+                    current.ip == address.ip()
+                        && !current.flags.tentative
+                        && !current.flags.duplicate
+                        && !current.flags.deprecated
+                })
+        });
+        let adapter = matching.next()?;
+        if matching.next().is_some() {
+            return None;
+        }
+        let index = if address.is_ipv4() {
+            adapter.ipv4_index
+        } else {
+            adapter.ipv6_index
+        }?;
+        Some(Some((adapter.stable_id.clone(), index)))
+    }
+
+    fn recoverable(error: &Error) -> bool {
+        crate::permit::interface::is_snapshot_unavailable(error)
+            || matches!(
+                error,
+                Error::Rpc(RpcFailure::WindowsInterfaceChanged | RpcFailure::WindowsInterfaceBind)
+                    | Error::Invalid(
+                        "WINDOWS_INTERFACE_ADDRESS"
+                            | "WINDOWS_INTERFACE_IDENTITY"
+                            | "WINDOWS_INTERFACE_INDEX"
+                            | "WINDOWS_INTERFACE_SCOPE"
+                    )
+            )
+    }
+
+    fn publish(&self, node: &mut Node) {
+        let active = self.active.iter().filter(|active| **active).count();
+        let mut waiting = Vec::new();
+        for (index, present) in self.active.iter().enumerate() {
+            if *present {
+                continue;
+            }
+            let reason = self
+                .failures
+                .get(&index)
+                .map(|(_, _, reason)| reason.clone())
+                .unwrap_or_else(|| "BIND_ADDRESS_UNAVAILABLE".to_owned());
+            waiting.push(crate::status::TransportWaitResponse {
+                declaration: Some(index),
+                reason,
+            });
+        }
+        let state = if active == 0 {
+            "offline"
+        } else if waiting.is_empty() {
+            "available"
+        } else {
+            "partial"
+        };
+        node.transport_status = Some(crate::status::TransportStatusResponse {
+            state: state.to_owned(),
+            waiting,
+        });
+    }
+
+    fn backoff(now: u64, attempts: u8) -> u64 {
+        const DELAYS: [u64; 6] = [1, 2, 4, 8, 16, 30];
+        let delay = DELAYS[usize::from(attempts.saturating_sub(1)).min(DELAYS.len() - 1)];
+        now.saturating_add(delay.saturating_mul(1000))
+    }
+
+    fn refresh(
+        &mut self,
+        node: &mut Node,
+        adapters: &[bee_interface::WindowsAdapter],
+        now: u64,
+    ) -> Result<()> {
+        for index in 0..self.declared.len() {
+            let address = self.declared[index];
+            let current = Self::identity(address, adapters);
+            let present = current.is_some();
+            let current_identity = current.flatten();
+            if self.active[index] && (!present || self.identities[index] != current_identity) {
+                let _ = node.retire_direct_socket(index, now);
+                self.active[index] = false;
+                self.identities[index] = None;
+            } else if !self.active[index]
+                && let Some(identity) = current_identity
+            {
+                if self
+                    .failures
+                    .get(&index)
+                    .is_some_and(|(_, next, _)| now < *next)
+                {
+                    continue;
+                }
+                let result = (|| -> Result<()> {
+                    let socket = std::net::UdpSocket::bind(address)?;
+                    node.install_direct_socket(index, crate::runtime::Io::new(socket))?;
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => {
+                        self.active[index] = true;
+                        self.identities[index] = Some(identity);
+                        self.failures.remove(&index);
+                    }
+                    Err(error) => {
+                        let reason = error.to_string();
+                        node.record_drop(error);
+                        let entry = self.failures.entry(index).or_insert((0, 0, String::new()));
+                        entry.0 = entry.0.saturating_add(1);
+                        entry.1 = Self::backoff(now, entry.0);
+                        entry.2 = reason;
+                    }
+                }
+            }
+        }
+        self.publish(node);
+        Ok(())
+    }
+}
+
 fn load_config(path: &Path) -> Result<Config> {
     let bytes = protected(path, 64 * 1024)?;
     let value = bee_local_config::toml_config::value_tree(&bytes).map_err(|_| BAD_CONFIG)?;
@@ -128,7 +277,7 @@ fn load_config(path: &Path) -> Result<Config> {
 fn wall() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Invalid("CLOCK"))?
+        .map_err(|_| Error::Rpc(bee_core::RpcFailure::ProvisionClock))?
         .as_secs())
 }
 
@@ -226,7 +375,9 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
         &config.control_socket,
         config.admin_socket.as_deref().zip(admin),
     )?;
-    let mut node = Node::bind_member_policy(
+    let declared_binds = config.bind.clone();
+    let mut bindings = WindowsBindings::new(declared_binds);
+    let mut node = Node::bind_member_dynamic(
         device,
         enrollment::Config {
             ticket: own,
@@ -240,7 +391,7 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
                 initialize: false,
             },
         },
-        &config.bind,
+        &[],
         Limits::default(),
         (initial, 0),
         enrollment::Access {
@@ -261,7 +412,22 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
         {
             return Err(Error::Invalid("BAD_STUN_SERVER"));
         }
-        node.validate_stun_target(socket, server)?;
+        let declared = config
+            .bind
+            .get(socket)
+            .copied()
+            .ok_or(Error::Invalid("BAD_STUN_SERVER"))?;
+        if server.port() == 0
+            || server.ip().is_unspecified()
+            || server.ip().is_multicast()
+            || declared.is_ipv6() != server.is_ipv6()
+            || node
+                .transport_policy()
+                .check_endpoint(bee_core::native::Protocol::Udp, server)
+                .is_err()
+        {
+            return Err(Error::Invalid("BAD_STUN_SERVER"));
+        }
         stun.push((socket, server));
     }
     if !config.peering.is_empty() {
@@ -303,6 +469,13 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
     let mut host = tunnel
         .map(|identity| Host::open(&mut node, identity))
         .transpose()?;
+    match crate::permit::interface::snapshot() {
+        Ok(adapters) => {
+            bindings.refresh(&mut node, &adapters, 0)?;
+        }
+        Err(error) if crate::permit::interface::is_snapshot_unavailable(&error) => {}
+        Err(error) => return Err(error),
+    }
     emit(
         json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),
         "network":hex(&network),"bind":node.addresses()?,"mode":mode.as_str(),"tun":host.as_ref().map(Host::status)}),
@@ -324,7 +497,7 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
                 _ = ctrl_break.recv() => break,
                 request = server.receiver.recv() => {
                     let Some(Some(request)) = request else {
-                        return Err(Error::Invalid("CONTROL_LISTENER_STOPPED"));
+                        return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::ListenerStopped));
                     };
                     match command(
                         &mut node,
@@ -351,8 +524,23 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
             }
             let now = start.elapsed().as_millis() as u64;
             let wall = self::wall()?;
+            match crate::permit::interface::snapshot() {
+                Ok(adapters) => {
+                    if let Err(error) = bindings.refresh(&mut node, &adapters, now) {
+                        node.record_drop(error);
+                    }
+                }
+                Err(error) if crate::permit::interface::is_snapshot_unavailable(&error) => {}
+                Err(error) => return Err(error),
+            }
             node.poll_stun_servers(&stun, &mut next_stun, now);
-            node.poll(wall, now)?;
+            if let Err(error) = node.poll(wall, now) {
+                if WindowsBindings::recoverable(&error) {
+                    node.record_drop(error);
+                } else {
+                    return Err(error);
+                }
+            }
             if let Some(server) = &dns {
                 dns_published.publish(&node, server, []);
             }
@@ -478,6 +666,7 @@ fn command(
         status["mode"] = json!(mode.as_str());
         status["tun"] = json!(host.map(Host::status));
         status["bind"] = json!(node.addresses()?);
+        status["transport"] = json!(node.transport_status);
         status["members"] = json!(node.member_count());
         status["management"] = json!(crate::status::management_status(node));
         let mappings = node

@@ -263,7 +263,7 @@ impl StaticControl {
 pub(crate) struct PeeringLinkStatus<'a> {
     pub role: PeeringRole,
     pub handshake: PeeringHandshakeState,
-    pub last_rejection: Option<&'static str>,
+    pub last_rejection: Option<String>,
     pub traffic: Option<&'a PeeringTraffic>,
     pub control: Option<&'a StaticControl>,
 }
@@ -276,15 +276,6 @@ fn handshake_state(established: bool, handshaking: bool) -> PeeringHandshakeStat
         PeeringHandshakeState::Handshaking
     } else {
         PeeringHandshakeState::Waiting
-    }
-}
-
-fn rejection_code(error: &Error) -> &'static str {
-    match error {
-        Error::Wire(_) | Error::Control(_) => "BAD_PEERING_FRAME",
-        Error::Noise(_) => "PEERING_NOISE_REJECTED",
-        Error::Io(_) => "PEERING_IO_ERROR",
-        _ => error.code(),
     }
 }
 
@@ -307,7 +298,7 @@ struct Peer {
     rebind_pending: bool,
     last: Option<Accepted>,
     #[cfg(target_os = "linux")]
-    last_rejection: Option<&'static str>,
+    last_rejection: Option<String>,
 }
 
 #[cfg(unix)]
@@ -663,7 +654,7 @@ impl Peering {
         self.own.is_some()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn local_address_changed(&mut self, socket: usize, now: u64) {
         if let Some(previous) = self.observed_external.get_mut(socket) {
             *previous = None;
@@ -901,15 +892,15 @@ impl Node {
         let rejection = self
             .live_local_peering(wall, now)
             .err()
-            .map(|_| "PEERING_LOCAL_TICKET_DENIED")
+            .map(|_| "PEERING_LOCAL_TICKET_DENIED".to_string())
             .or_else(|| {
                 peer.config
                     .trust
                     .known_ticket()
                     .filter(|ticket| ticket.claims.revoked)
-                    .map(|_| "PEERING_REMOTE_TICKET_REVOKED")
+                    .map(|_| "PEERING_REMOTE_TICKET_REVOKED".to_string())
             })
-            .or(peer.last_rejection);
+            .or_else(|| peer.last_rejection.clone());
         PeeringLinkStatus {
             role: PeeringRole::Gateway,
             handshake: handshake_state(
@@ -1162,7 +1153,7 @@ impl Node {
         }
         #[cfg(target_os = "linux")]
         if let Err(error) = &result {
-            peer.last_rejection = Some(rejection_code(error));
+            peer.last_rejection = Some(error.to_string());
         }
         self.peering.peers.insert(context, peer);
         result
@@ -2114,7 +2105,7 @@ impl Node {
             .is_some_and(|attempt| attempt.deadline <= now)
         {
             peer.last_rejection
-                .get_or_insert("PEERING_HANDSHAKE_TIMEOUT");
+                .get_or_insert_with(|| "PEERING_HANDSHAKE_TIMEOUT".to_string());
         }
         let trust = &peer.config.trust;
         let revision = self
@@ -2165,7 +2156,7 @@ impl Node {
             peer.next_dial = now;
             #[cfg(target_os = "linux")]
             {
-                peer.last_rejection = Some("PEERING_KEEPALIVE_TIMEOUT");
+                peer.last_rejection = Some("PEERING_KEEPALIVE_TIMEOUT".to_string());
             }
         }
         if peer
@@ -2304,6 +2295,7 @@ mod tests {
     use super::*;
     use crate::test_support::TempDir;
     use bee_core::{
+        SessionError,
         control::Envelope,
         identity::Identity,
         management::{PeeringObservationKey, peering_content_digest},
@@ -2979,14 +2971,14 @@ mod tests {
             assert_eq!(b.receive_peering_ip(WALL, now).unwrap().packet, ip);
             assert!(matches!(
                 b.datagram_at(0, from, &mut frame, WALL, now, true),
-                Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+                Err(Error::Session(SessionError::ReplayOrTooOld))
             ));
             b.datagram_at(0, from, &mut delayed, WALL, now, true)
                 .unwrap();
             assert_eq!(b.receive_peering_ip(WALL, now).unwrap().epoch, previous);
             assert!(matches!(
                 b.datagram_at(0, from, &mut delayed, WALL, now, true),
-                Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+                Err(Error::Session(SessionError::ReplayOrTooOld))
             ));
             let end = now + HALF_OPEN_TTL_MS;
             assert!(
@@ -3384,7 +3376,7 @@ mod tests {
         assert!(a.host_endpoints().unwrap().contains(&endpoint.ip()));
         assert!(matches!(
             a.protect_host_routes([route].into(), true),
-            Err(Error::Invalid("HOST_UNDERLAY_ROUTE_CONFLICT"))
+            Err(Error::Host(bee_core::HostError::UnderlayRouteConflict))
         ));
     }
 
@@ -3522,13 +3514,13 @@ mod tests {
         wrong_scope[2..4].copy_from_slice(&member_label.to_be_bytes());
         assert!(matches!(
             b.datagram_at(0, a_addr, &mut wrong_scope, WALL, 0, true),
-            Err(Error::Invalid("INGRESS_FORBIDDEN"))
+            Err(Error::Label(bee_core::LabelError::IngressForbidden))
         ));
         b.datagram_at(0, a_addr, &mut frame, WALL, 0, true).unwrap();
         assert!(b.receive_peering_ip(WALL, 0).is_some());
         assert!(matches!(
             b.datagram_at(0, a_addr, &mut frame, WALL, 0, true),
-            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+            Err(Error::Session(SessionError::ReplayOrTooOld))
         ));
 
         let now = REKEY_SECS * 1000 - HALF_OPEN_TTL_MS;

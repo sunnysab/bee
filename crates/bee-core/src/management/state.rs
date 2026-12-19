@@ -314,7 +314,9 @@ impl State {
             .and_then(|sequences| sequences.last_key_value().map(|(sequence, _)| *sequence))
             .unwrap_or(0)
             .checked_add(1)
-            .ok_or(Error::Invalid("MANAGEMENT_AUTHOR_SEQUENCE_EXHAUSTED"))
+            .ok_or(Error::ManagementState(
+                crate::ManagementStateError::AuthorSequenceExhausted,
+            ))
     }
 
     fn matching_grants(
@@ -465,7 +467,9 @@ impl State {
         }
         for (index, commit) in history.iter().enumerate() {
             if commit.seq != index as u64 + 1 {
-                return Err(Error::Invalid("MANAGEMENT_BAD_HISTORY_ORDER"));
+                return Err(Error::ManagementState(
+                    crate::ManagementStateError::HistoryOrder,
+                ));
             }
             if commit.seq <= self.head.0 && self.commit_ids.get(&commit.seq) != Some(&commit.id()?)
             {
@@ -545,7 +549,9 @@ impl State {
             return Err(Error::Governance(GovernanceError::Unavailable));
         }
         if root.public() != self.root {
-            return Err(Error::Invalid("MANAGEMENT_BAD_ROOT"));
+            return Err(Error::ManagementState(
+                crate::ManagementStateError::NotRootWriter,
+            ));
         }
         self.validate_proposal(&op, at)?;
         Commit::signed(root, op, self.head.0 + 1, self.head.1, at)
@@ -1031,7 +1037,9 @@ impl State {
             let entry = self
                 .capabilities
                 .get(&cursor)
-                .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_CAPABILITY"))?;
+                .ok_or(Error::ManagementState(
+                    crate::ManagementStateError::UnknownCapability,
+                ))?;
             if entry.author == author {
                 return Ok(true);
             }
@@ -1071,7 +1079,9 @@ impl State {
 
     fn check_origin(&self, op: &Op, at: u64) -> Result<()> {
         if at < self.head_at {
-            return Err(Error::Invalid("MANAGEMENT_TIME_REGRESSION"));
+            return Err(Error::ManagementState(
+                crate::ManagementStateError::TimeRegression,
+            ));
         }
         if self.isolated.contains(&op.principal()) {
             return Err(Error::Governance(GovernanceError::AuthorIsolated));
@@ -1140,7 +1150,9 @@ impl State {
                 let target = self
                     .capabilities
                     .get(&revoke.grant)
-                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_CAPABILITY"))?;
+                    .ok_or(Error::ManagementState(
+                        crate::ManagementStateError::UnknownCapability,
+                    ))?;
                 if target.revoked.is_some() {
                     return Err(Error::Governance(GovernanceError::AlreadyRevoked));
                 }
@@ -1291,12 +1303,13 @@ impl State {
                 if !covers(scope, Scope::Resource(claim.pool.resource())) {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
-                let pool = self
-                    .pools
-                    .get(&claim.pool)
-                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))?;
+                let pool = self.pools.get(&claim.pool).ok_or(Error::ManagementState(
+                    crate::ManagementStateError::UnknownPool,
+                ))?;
                 if claim.realm != pool.pool.realm {
-                    return Err(Error::Invalid("MANAGEMENT_REALM_MISMATCH"));
+                    return Err(Error::ManagementState(
+                        crate::ManagementStateError::RealmMismatch,
+                    ));
                 }
                 if !super::codec::contains(pool.pool.address, pool.pool.prefix_len, claim.address) {
                     return Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"));
@@ -1305,14 +1318,18 @@ impl State {
                     return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_TERM"));
                 }
                 if !self.member_active(&claim.node, at) {
-                    return Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"));
+                    return Err(Error::ManagementState(
+                        crate::ManagementStateError::NotAMember,
+                    ));
                 }
             }
             Action::ReleaseAddress(release) => {
                 let entry = self
                     .claims
                     .get(&release.claim)
-                    .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_CLAIM"))?;
+                    .ok_or(Error::ManagementState(
+                        crate::ManagementStateError::UnknownClaim,
+                    ))?;
                 if entry.released.is_some() {
                     return Err(Error::Governance(GovernanceError::ClaimReleased));
                 }

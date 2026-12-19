@@ -8,8 +8,8 @@ use bee_core::path_policy::{
     CompiledPathPolicy, Effective, Origin, PathFamily, PolicyAuthority, RoutePolicy,
 };
 use bee_core::{
-    EpochId, Error, NetworkId, NodeId, PathId, Result, native::NativePermit, session::Mode,
-    topology::GraphSnapshot,
+    EpochId, Error, NetworkId, NodeId, PathId, Result, SessionError, native::NativePermit,
+    session::Mode, topology::GraphSnapshot,
 };
 use bee_path::{
     Phase,
@@ -1115,7 +1115,7 @@ impl Node {
         ) && !self.has_ready_relay(peer, now)
         {
             self.connect_mesh(peer)?;
-            return Err(Error::Invalid("POLICY_NO_RELAY_PATH"));
+            return Err(Error::Path(bee_core::PathError::PolicyNoRelayPath));
         }
         bee_core::session::validate_ip(packet)?;
         self.connect_mesh(peer)?;
@@ -1201,7 +1201,7 @@ impl Node {
             .manager
             .select_packet(peer, flow, epoch, packet.len(), now)
             .map_err(|error| match error {
-                Error::Invalid("NO_VALIDATED_PATH") if mtu_too_small => {
+                Error::Path(bee_core::PathError::NoValidatedPath) if mtu_too_small => {
                     Error::Transport(bee_core::TransportError::MtuTooSmall)
                 }
                 other => other,
@@ -1254,7 +1254,7 @@ impl Node {
             }
             let state = &mut self.enrollment.as_mut().expect("enabled").controller;
             state.manager.invalidate(selected.path, now);
-            if matches!(error, Error::Invalid("REKEY_REQUIRED")) {
+            if matches!(error, Error::Session(SessionError::RekeyRequired)) {
                 state.targets.get_mut(&peer).expect("intent").rekey_from = Some(epoch);
             }
             return Err(error);
@@ -2299,7 +2299,7 @@ fn rule_allows(rule: Option<Effective>, distance: usize, ipv6: bool) -> bool {
 
 fn plan_constraints(rule: Option<Effective>) -> Result<PlanConstraints> {
     match rule {
-        Some(Effective::Conflict) => Err(Error::Invalid("POLICY_CONFLICT")),
+        Some(Effective::Conflict) => Err(Error::Path(bee_core::PathError::PolicyConflict)),
         Some(Effective::Rule {
             route,
             family,
@@ -2331,11 +2331,10 @@ fn local_send_error(error: &Error) -> bool {
             | bee_core::TransportError::EgressPolicyChanged
             | bee_core::TransportError::EgressPathChanged,
         ) => true,
+        Error::Session(SessionError::FragmentationNotNegotiated) => true,
         Error::Invalid(reason) => matches!(
             *reason,
-            "FRAGMENTATION_NOT_NEGOTIATED"
-                | "UDP_ASYNC_ERROR"
-                | "PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"
+            "UDP_ASYNC_ERROR" | "PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"
         ),
         Error::Io(error) => {
             error.raw_os_error() == Some(libc::EMSGSIZE)
@@ -2367,7 +2366,7 @@ mod native_tests {
         let permit = crate::autonomy::native_tests::permit();
         assert!(matches!(
             State::new_native([9; 6], permit.clone()),
-            Err(Error::Invalid("NATIVE_NETWORK_DENIED"))
+            Err(Error::Path(bee_core::PathError::NativeNetworkDenied))
         ));
         // A direct state needs no topology declaration at all, so any network id is accepted.
         assert!(State::new([1; 6]).is_ok());

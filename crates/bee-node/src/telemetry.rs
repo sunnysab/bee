@@ -15,7 +15,7 @@ macro_rules! metric_labels {
     ($(#[$doc:meta])* $kind:ident { $($(#[$variant_doc:meta])* $variant:ident => $label:literal),+ $(,)? }) => {
         $(#[$doc])*
         #[repr(usize)]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
         pub enum $kind {
             $($(#[$variant_doc])* $variant),+
         }
@@ -132,23 +132,31 @@ impl DropReason {
         {
             return Self::Capacity;
         }
-        if code.ends_with("_EXPIRED") || code == "EXPIRED" {
+        if code.ends_with("_EXPIRED") || code.ends_with("_TIMEOUT") || code == "EXPIRED" {
             return Self::Expired;
         }
         match code {
             "BAD_HOP_MAC" | "BAD_HOP_TAG_LENGTH" | "HOP_AUTH_FAILED" | "HOP_AUTH_NOT_INSTALLED" => {
                 Self::HopAuth
             }
-            "BAD_DATA" | "BAD_CONTROL_PAYLOAD" | "BAD_HOP_FRAME_LENGTH" | "BAD_INGRESS_LABEL" => {
-                Self::Malformed
-            }
+            "BAD_DATA"
+            | "BAD_CONTROL_PAYLOAD"
+            | "BAD_HOP_FRAME_LENGTH"
+            | "BAD_INGRESS_LABEL"
+            | "INVALID_LABEL" => Self::Malformed,
             "IO_ERROR" | "UNEXPECTED_TCP_CARRIER" => Self::Transport,
             "PACKET_ACL_DENIED" => Self::PacketAclDenied,
             "MANAGEMENT_QUEUED_ACCESS_REJECTED" => Self::Unauthorized,
             _ if code.starts_with("REPLAY") => Self::Replay,
             _ if ["COOKIE", "UNAUTHORIZED", "FORBIDDEN"]
                 .iter()
-                .any(|prefix| code.starts_with(prefix)) =>
+                .any(|prefix| code.starts_with(prefix))
+                || code.ends_with("_DENIED")
+                || code.ends_with("_FORBIDDEN")
+                || matches!(
+                    code,
+                    "NOT_AUTHORIZED" | "UNVERIFIED_CONTROL_DENIED" | "INSTANCE_NOT_DELEGATED"
+                ) =>
             {
                 Self::Unauthorized
             }
@@ -161,6 +169,147 @@ impl DropReason {
             _ if code.starts_with("NO_VALIDATED_TRANSPORT") => Self::Transport,
             _ => Self::Other,
         }
+    }
+}
+
+impl DropReason {
+    /// Classifies a typed error. `Invalid`/`Rpc` still carry static codes, so they reuse the
+    /// string classifier; domain variants are matched directly. No peer-controlled string is kept.
+    pub fn from_error(error: &bee_core::Error) -> Self {
+        use bee_core::{
+            ControlStateError, DhtError, DiscoveryError, Error, LabelError, MulticastError,
+            PathError, RebindError, ReservationFailure, ServiceRuntimeError, SessionError,
+            TransportError,
+        };
+        match error {
+            Error::Invalid(code) => Self::classify(code),
+            Error::Rpc(failure) => Self::classify(failure.reason()),
+            Error::Wire(_) | Error::Control(_) => Self::Malformed,
+            Error::Noise(_) => Self::Unauthorized,
+            Error::Io(_) => Self::Transport,
+            Error::Session(SessionError::ReplayOrTooOld) => Self::Replay,
+            Error::ControlState(ControlStateError::ExpiredOrBadSequence) => Self::Replay,
+            Error::Label(LabelError::HopAuthNotInstalled | LabelError::HopKeyMismatch) => {
+                Self::HopAuth
+            }
+            Error::Label(
+                LabelError::TtlExpired | LabelError::LeaseExpired | LabelError::StaleOrExpired,
+            ) => Self::Expired,
+            Error::Label(
+                LabelError::IngressForbidden
+                | LabelError::TrustedIngressForbidden
+                | LabelError::LabelNotActive
+                | LabelError::PeeringLabelInactive,
+            ) => Self::Unauthorized,
+            Error::Label(LabelError::NextHopDown) => Self::Transport,
+            Error::ControlState(ControlStateError::Ttl) => Self::Expired,
+            Error::Discovery(DiscoveryError::CloseTimeout) => Self::Expired,
+            Error::Dht(DhtError::CloseTimeout | DhtError::PutTimeout) => Self::Expired,
+            Error::Capacity(_) | Error::Membership(_) => Self::Capacity,
+            Error::Transport(
+                TransportError::NativeConnectionLimited
+                | TransportError::NativeRateLimited
+                | TransportError::PolicyRateLimited
+                | TransportError::AmplificationLimited
+                | TransportError::InboxLimited
+                | TransportError::OutputLimited
+                | TransportError::TcpLimited
+                | TransportError::NeighborLimited
+                | TransportError::EndpointLimited
+                | TransportError::MtuStateLimited
+                | TransportError::StunLimited
+                | TransportError::PathLimited
+                | TransportError::PendingLimited
+                | TransportError::RebindEndpointCapacity
+                | TransportError::PathMtuCapacity,
+            ) => Self::Capacity,
+            Error::Transport(_) => Self::Transport,
+            Error::Path(
+                PathError::ResourceLimited
+                | PathError::FlowResourceLimited
+                | PathError::SourcePathLimit,
+            ) => Self::Capacity,
+            Error::Path(
+                PathError::Expired
+                | PathError::StaleGeneration
+                | PathError::StaleHopEpoch
+                | PathError::StalePathRequest
+                | PathError::StaleReadyView
+                | PathError::PathDead
+                | PathError::PathNotActive,
+            ) => Self::Expired,
+            Error::Path(
+                PathError::NetworkDenied
+                | PathError::NativeNetworkDenied
+                | PathError::PolicyFamilyDenied
+                | PathError::PolicyDirectOnly
+                | PathError::PolicyNoDirectPath
+                | PathError::PolicyNoRelayPath
+                | PathError::PolicyConflict,
+            ) => Self::Unauthorized,
+            Error::Access(_) => Self::Unauthorized,
+            Error::Rebind(
+                RebindError::Expired
+                | RebindError::ChallengeExpired
+                | RebindError::StaleGeneration
+                | RebindError::Cooldown,
+            ) => Self::Expired,
+            Error::Rebind(
+                RebindError::Capacity
+                | RebindError::PeerCapacity
+                | RebindError::ProbeLimit
+                | RebindError::ProbeCredit
+                | RebindError::PeerSeatCapacity
+                | RebindError::SeatCapacity,
+            ) => Self::Capacity,
+            Error::ServiceRuntime(ServiceRuntimeError::OutputBackpressure) => Self::Capacity,
+            Error::Multicast(reason) => match reason {
+                MulticastError::Decode(_)
+                | MulticastError::ProtectionContext
+                | MulticastError::KeyContext
+                | MulticastError::PublisherMismatch
+                | MulticastError::InvalidEpoch
+                | MulticastError::InvalidSequence
+                | MulticastError::KeySetup
+                | MulticastError::Encryption
+                | MulticastError::Membership(_) => Self::Malformed,
+                MulticastError::Authorization(_)
+                | MulticastError::Unauthorized
+                | MulticastError::Revoked
+                | MulticastError::Authentication => Self::Unauthorized,
+                MulticastError::HopAuthentication => Self::HopAuth,
+                MulticastError::Replay => Self::Replay,
+                MulticastError::Expired
+                | MulticastError::Stale
+                | MulticastError::Reservation(ReservationFailure::Stale)
+                | MulticastError::Lease(
+                    bee_core::multicast::lease::LeaseError::LeaseExpired
+                    | bee_core::multicast::lease::LeaseError::LeaseTooLong { .. }
+                    | bee_core::multicast::lease::LeaseError::LeaseTimeOverflow,
+                ) => Self::Expired,
+                MulticastError::Capacity
+                | MulticastError::Exhausted
+                | MulticastError::Reservation(
+                    ReservationFailure::Capacity | ReservationFailure::Limit,
+                )
+                | MulticastError::Lease(
+                    bee_core::multicast::lease::LeaseError::LeaseLimitReached { .. }
+                    | bee_core::multicast::lease::LeaseError::SourceLimitReached { .. }
+                    | bee_core::multicast::lease::LeaseError::TotalSourceLimitReached { .. }
+                    | bee_core::multicast::lease::LeaseError::TombstoneLimitReached { .. },
+                ) => Self::Capacity,
+                MulticastError::DeliveryFailed => Self::Transport,
+                _ => Self::Other,
+            },
+            _ => Self::Other,
+        }
+    }
+}
+
+/// 输出边界按分类名序列化；统计容器内部持有枚举，指标基数固定为分类数。
+impl serde::Serialize for DropReason {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
     }
 }
 
@@ -214,6 +363,37 @@ impl MappingFailure {
             "PORT_MAPPING_REFUSED" => Self::Refused,
             "PORT_MAPPING_UNSUPPORTED" => Self::Unsupported,
             "PORT_MAPPING_FAILED" => Self::Failed,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl MappingFailure {
+    /// Classifies a typed mapping refusal; `Invalid`/`Rpc` reuse the string classifier.
+    pub fn from_error(error: &bee_core::Error) -> Self {
+        use bee_core::{Error, PortMappingError};
+        match error {
+            Error::Invalid(code) => Self::classify(code),
+            Error::Rpc(failure) => Self::classify(failure.reason()),
+            Error::PortMapping(reason) => match reason {
+                PortMappingError::RequiresHopAuth
+                | PortMappingError::TcpOnlyUnsupported
+                | PortMappingError::NoGateway
+                | PortMappingError::NoInterface => Self::Scope,
+                PortMappingError::PolicyPending
+                | PortMappingError::PolicyUnavailable
+                | PortMappingError::PolicyUnknown => Self::Policy,
+                PortMappingError::BindingMismatch
+                | PortMappingError::AmbiguousInterface
+                | PortMappingError::SocketAmbiguous => Self::Binding,
+                PortMappingError::ClientFailed { .. }
+                | PortMappingError::AlreadyActive
+                | PortMappingError::CleanupPending
+                | PortMappingError::GenerationExhausted
+                | PortMappingError::NoRuntime
+                | PortMappingError::ShutdownFailed => Self::Backend,
+                PortMappingError::ObservationFailed => Self::Failed,
+            },
             _ => Self::Other,
         }
     }
@@ -484,10 +664,14 @@ impl Registry {
 
     /// Count a bounded batch of drops without iterating once per event.
     pub fn record_drop_count(&self, reason: &str, count: u64) {
+        self.record_drop_class(DropReason::classify(reason), count);
+    }
+
+    /// Count a bounded batch of drops already classified from a typed error.
+    pub fn record_drop_class(&self, class: DropReason, count: u64) {
         if !self.enabled() {
             return;
         }
-        let class = DropReason::classify(reason);
         saturating_add(&self.drops[class as usize], count);
         match class {
             DropReason::HopAuth => self.add_counter(Counter::HopAuthFailures, count),
@@ -503,10 +687,14 @@ impl Registry {
 
     /// Count a bounded batch of mapping failures by class.
     pub fn record_mapping_failure_count(&self, code: &str, count: u64) {
+        self.record_mapping_class(MappingFailure::classify(code), count);
+    }
+
+    /// Count a bounded batch of mapping failures already classified from a typed error.
+    pub fn record_mapping_class(&self, class: MappingFailure, count: u64) {
         if !self.enabled() {
             return;
         }
-        let class = MappingFailure::classify(code);
         saturating_add(&self.mapping_failures[class as usize], count);
     }
 

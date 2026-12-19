@@ -348,7 +348,12 @@ impl Node {
                     .check_ingress(local, address, known, transport)?;
                 return self.receive_multicast(peer, arrival, bytes, now);
             }
-            return Err(Error::Invalid("MC_UNSUPPORTED_INGRESS"));
+            return Err(Error::Multicast(bee_core::MulticastError::Decode(
+                bee_core::DecodeError::InvalidValue {
+                    field: "multicast ingress",
+                    reason: "unsupported transport",
+                },
+            )));
         }
         if matches!(kind, FrameKind::Unknown | FrameKind::Stun) {
             return Err(Error::Invalid(if known.is_none() {

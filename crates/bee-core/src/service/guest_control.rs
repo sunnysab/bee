@@ -66,21 +66,26 @@ pub fn encode(
         || network == [0; 6]
         || !allowed(payload)
     {
-        return Err(Error::Invalid("GUEST_CONTROL_CONTEXT"));
+        return Err(Error::Guest(crate::GuestError::ControlContext));
     }
     let body = match (payload, admission) {
         (Payload::Signal { step: 1, .. }, Some(admission)) => {
             bee_wire::guest::encode_signal_with_limit(payload, admission, FRAME_MAX)?
         }
         (Payload::Signal { step: 1, .. }, None) => {
-            return Err(Error::Invalid("GUEST_ADMISSION_REQUIRED"));
+            return Err(Error::Guest(crate::GuestError::AdmissionRequired));
         }
         (_, None) => payload.encode()?,
-        _ => return Err(Error::Invalid("GUEST_ADMISSION_PLACEMENT")),
+        _ => return Err(Error::Guest(crate::GuestError::AdmissionPlacement)),
     };
     let len = CONTROL_OVERHEAD + body.len();
     if len > FRAME_MAX {
-        return Err(Error::Invalid("GUEST_CONTROL_TOO_LARGE"));
+        return Err(Error::Guest(crate::GuestError::Decode(
+            crate::DecodeError::OutOfRange {
+                field: "control length",
+                actual: 0,
+            },
+        )));
     }
     let header = bee_wire::envelope::Header {
         message_type: payload.code(),
@@ -137,7 +142,7 @@ pub fn verify_initial(
     Ok(VerifiedInitial {
         network,
         envelope,
-        admission: admission.ok_or(Error::Invalid("GUEST_ADMISSION_REQUIRED"))?,
+        admission: admission.ok_or(Error::Guest(crate::GuestError::AdmissionRequired))?,
         frame: frame.to_vec(),
     })
 }
@@ -171,7 +176,7 @@ pub fn decode_if(
         || parsed.header.hop_limit != 1
         || parsed.header.message_id == [0; 16]
     {
-        return Err(Error::Invalid("GUEST_CONTROL_PEER"));
+        return Err(Error::Guest(crate::GuestError::ControlPeer));
     }
     if parsed.sequence == 0
         || parsed.expires <= wall
@@ -179,7 +184,9 @@ pub fn decode_if(
         || parsed.expires <= parsed.issued
         || parsed.expires - parsed.issued > 300
     {
-        return Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"));
+        return Err(Error::ControlState(
+            crate::ControlStateError::ExpiredOrBadSequence,
+        ));
     }
     let key = VerifyingKey::from_bytes(&expected_public)
         .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
@@ -201,7 +208,7 @@ pub fn decode_if(
             )
         };
     if !allowed(&payload) {
-        return Err(Error::Invalid("GUEST_CONTROL_NOT_ALLOWED"));
+        return Err(Error::Guest(crate::GuestError::ControlNotAllowed));
     }
     Ok((
         Envelope {
@@ -231,7 +238,12 @@ pub mod refresh {
     const NOISE_TAG: usize = 16;
 
     fn bad() -> Error {
-        Error::Invalid("GUEST_CREDENTIAL_PROTOCOL")
+        Error::Guest(crate::GuestError::Decode(
+            crate::DecodeError::InvalidValue {
+                field: "protocol",
+                reason: "unknown credential protocol",
+            },
+        ))
     }
 
     #[derive(Clone, Copy)]
@@ -499,7 +511,7 @@ pub mod refresh {
             verify_signature(&pin, &self.binding, &data[REPLY_FIELDS..])?;
             let reply = Reply::decode(&data[..REPLY_FIELDS])?;
             if reply.issued > wall.saturating_add(2) || reply.expires <= wall {
-                return Err(Error::Invalid("GUEST_CREDENTIAL_EXPIRED"));
+                return Err(Error::Guest(crate::GuestError::CredentialExpired));
             }
             Ok(reply)
         }

@@ -5,6 +5,7 @@
 
 use super::hex;
 use crate::Node;
+use crate::telemetry::DropReason;
 use bee_core::{EpochId, Error, NodeId, PathId, Result};
 use serde_json::{Value, json};
 use std::{
@@ -534,7 +535,7 @@ fn phase_json(phase: &Phase) -> Value {
     })
 }
 
-fn snapshot_drops(nodes: &[Node]) -> Vec<BTreeMap<&'static str, u64>> {
+fn snapshot_drops(nodes: &[Node]) -> Vec<BTreeMap<DropReason, u64>> {
     nodes
         .iter()
         .map(|node| node.stats.drop_reasons.clone())
@@ -542,8 +543,8 @@ fn snapshot_drops(nodes: &[Node]) -> Vec<BTreeMap<&'static str, u64>> {
 }
 
 fn drop_delta(
-    before: &BTreeMap<&'static str, u64>,
-    after: &BTreeMap<&'static str, u64>,
+    before: &BTreeMap<DropReason, u64>,
+    after: &BTreeMap<DropReason, u64>,
 ) -> Result<BTreeMap<String, u64>> {
     if before
         .iter()
@@ -553,9 +554,9 @@ fn drop_delta(
     }
     let mut delta = BTreeMap::new();
     for (&reason, &count) in after {
-        let prior = before.get(reason).copied().unwrap_or(0);
+        let prior = before.get(&reason).copied().unwrap_or(0);
         if count > prior {
-            delta.insert(reason.to_string(), count - prior);
+            delta.insert(reason.name().to_string(), count - prior);
         }
     }
     Ok(delta)
@@ -659,13 +660,17 @@ mod tests {
 
     #[test]
     fn drop_delta_keeps_only_positive_differences() {
-        let before = BTreeMap::from([("A", 1), ("B", 3)]);
-        let after = BTreeMap::from([("A", 4), ("B", 3), ("C", 2)]);
+        let before = BTreeMap::from([(DropReason::Malformed, 1), (DropReason::Other, 3)]);
+        let after = BTreeMap::from([
+            (DropReason::Malformed, 4),
+            (DropReason::Other, 3),
+            (DropReason::Replay, 2),
+        ]);
         let delta = drop_delta(&before, &after).unwrap();
         assert!(drop_delta(&after, &before).is_err());
         assert!(drop_delta(&before, &BTreeMap::new()).is_err());
-        assert_eq!(delta.get("A"), Some(&3));
-        assert_eq!(delta.get("B"), None);
-        assert_eq!(delta.get("C"), Some(&2));
+        assert_eq!(delta.get("malformed"), Some(&3));
+        assert_eq!(delta.get("other"), None);
+        assert_eq!(delta.get("replay"), Some(&2));
     }
 }

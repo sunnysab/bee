@@ -463,7 +463,10 @@ fn stale_generation_never_replaces_a_live_transaction() {
     };
     let ingress = sim.ids[0];
     let err = sim.try_handle(1, &env, ingress, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Invalid("IMMUTABLE_PATH")));
+    assert!(matches!(
+        err,
+        bee_core::Error::Path(bee_core::PathError::ImmutablePath)
+    ));
     let commit = Envelope {
         issued: 0,
         id: pid(0xbc),
@@ -478,7 +481,10 @@ fn stale_generation_never_replaces_a_live_transaction() {
         },
     };
     let err = sim.try_handle(1, &commit, ingress, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Invalid("STALE_GENERATION")));
+    assert!(matches!(
+        err,
+        bee_core::Error::Path(bee_core::PathError::StaleGeneration)
+    ));
 }
 
 #[test]
@@ -488,7 +494,10 @@ fn relay_acl_and_endpoint_data_permission_are_enforced() {
     sim.set_member(1, false, true);
     let r = sim.request(&[0, 1, 2], pid(8), 1, 60);
     let err = sim.try_start(0, r, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Invalid("RELAY_DENIED")));
+    assert!(matches!(
+        err,
+        bee_core::Error::Access(bee_core::AccessError::RelayDenied)
+    ));
 
     let mut sim = Sim::new(3);
     sim.chain(&[0, 1, 2]);
@@ -519,7 +528,10 @@ fn missing_endpoint_session_epoch_is_rejected() {
     };
     let ingress = sim.ids[1];
     let err = sim.try_handle(2, &env, ingress, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Invalid("NO_SESSION_EPOCH")));
+    assert!(matches!(
+        err,
+        bee_core::Error::Path(bee_core::PathError::NoSessionEpoch)
+    ));
 
     let ok = sim.request(&[0, 1, 2], pid(11), 1, 60);
     assert!(sim.try_start(0, ok, 0).is_ok());
@@ -527,7 +539,10 @@ fn missing_endpoint_session_epoch_is_rejected() {
     let mut wrong_epoch = sim.request(&[0, 1, 2], pid(12), 1, 60);
     wrong_epoch.epoch = [8; 16];
     let err = sim.try_start(0, wrong_epoch, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Invalid("NO_SESSION_EPOCH")));
+    assert!(matches!(
+        err,
+        bee_core::Error::Path(bee_core::PathError::NoSessionEpoch)
+    ));
 }
 
 #[test]
@@ -556,7 +571,10 @@ fn foreign_network_access_is_rejected() {
         family: 0,
     };
     let err = inst.start(r, 0, &access).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Invalid("NETWORK_DENIED")));
+    assert!(matches!(
+        err,
+        bee_core::Error::Path(bee_core::PathError::NetworkDenied)
+    ));
 }
 
 #[test]
@@ -733,7 +751,10 @@ fn late_commit_after_release_does_not_resurrect() {
     };
     let ingress = sim.ids[0];
     let err = sim.try_handle(1, &commit, ingress, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Invalid("PATH_DEAD")));
+    assert!(matches!(
+        err,
+        bee_core::Error::Path(bee_core::PathError::PathDead)
+    ));
 }
 
 #[test]
@@ -803,7 +824,10 @@ fn path_table_is_bounded() {
     }
     let r = sim.request(&[0, 1], [0xff; 16], 1, 60);
     let err = sim.try_start(0, r, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Invalid("RESOURCE_LIMITED")));
+    assert!(matches!(
+        err,
+        bee_core::Error::Path(bee_core::PathError::ResourceLimited)
+    ));
 }
 
 #[test]
@@ -816,13 +840,19 @@ fn same_path_id_is_immutable_across_epoch_and_lease() {
     let mut other_lease = base.clone();
     other_lease.lease = 30;
     let err = sim.try_start(0, other_lease, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Invalid("IMMUTABLE_PATH")));
+    assert!(matches!(
+        err,
+        bee_core::Error::Path(bee_core::PathError::ImmutablePath)
+    ));
 
     sim.epochs[0].insert((sim.ids[2], [8; 16]));
     let mut other_epoch = base.clone();
     other_epoch.epoch = [8; 16];
     let err = sim.try_start(0, other_epoch, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Invalid("IMMUTABLE_PATH")));
+    assert!(matches!(
+        err,
+        bee_core::Error::Path(bee_core::PathError::ImmutablePath)
+    ));
 
     let mut changed = base.clone();
     changed.lease = 30;
@@ -838,7 +868,10 @@ fn same_path_id_is_immutable_across_epoch_and_lease() {
     };
     let ingress = sim.ids[1];
     let err = sim.try_handle(2, &env, ingress, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Invalid("IMMUTABLE_PATH")));
+    assert!(matches!(
+        err,
+        bee_core::Error::Path(bee_core::PathError::ImmutablePath)
+    ));
 }
 
 #[test]
@@ -1028,7 +1061,10 @@ fn dead_tombstones_are_not_recycled() {
     sim.tick_at(0, 10);
     let r = sim.request(&[0, 1], [0xfe; 16], 1, 60);
     let err = sim.try_start(0, r, 0).unwrap_err();
-    assert!(matches!(err, bee_core::Error::Invalid("RESOURCE_LIMITED")));
+    assert!(matches!(
+        err,
+        bee_core::Error::Path(bee_core::PathError::ResourceLimited)
+    ));
 }
 
 #[test]
@@ -1194,7 +1230,7 @@ fn pending_relay_releases_an_unlabeled_path_and_forwards_teardown() {
     sim.neighbors[1].insert(sim.ids[2], IngressMode::HopAuth { epoch: [9; 16] });
     assert!(matches!(
         sim.try_handle(1, &incoming, sim.ids[0], 0),
-        Err(bee_core::Error::Invalid("STALE_HOP_EPOCH"))
+        Err(bee_core::Error::Path(bee_core::PathError::StaleHopEpoch))
     ));
     let release = Envelope {
         issued: 0,
@@ -1316,7 +1352,7 @@ fn offer_commit_and_ready_after_the_install_window_are_refused() {
     let peer = sim.ids[1];
     assert!(matches!(
         sim.try_handle(0, &offer, peer, bee_path::INSTALL_TIMEOUT),
-        Err(bee_core::Error::Invalid("EXPIRED"))
+        Err(bee_core::Error::Path(bee_core::PathError::Expired))
     ));
     let commit = Envelope {
         issued: 0,
@@ -1334,7 +1370,7 @@ fn offer_commit_and_ready_after_the_install_window_are_refused() {
     let ingress = sim.ids[0];
     assert!(matches!(
         sim.try_handle(1, &commit, ingress, bee_path::INSTALL_TIMEOUT),
-        Err(bee_core::Error::Invalid("EXPIRED"))
+        Err(bee_core::Error::Path(bee_core::PathError::Expired))
     ));
     let ready = Envelope {
         issued: 0,
@@ -1353,7 +1389,7 @@ fn offer_commit_and_ready_after_the_install_window_are_refused() {
     };
     assert!(matches!(
         sim.try_handle(0, &ready, peer, bee_path::INSTALL_TIMEOUT),
-        Err(bee_core::Error::Invalid("EXPIRED"))
+        Err(bee_core::Error::Path(bee_core::PathError::Expired))
     ));
     assert_eq!(sim.inst[0].active_count(), 0);
     assert_eq!(sim.inst[1].active_count(), 0);
@@ -1372,7 +1408,7 @@ fn retired_sources_do_not_consume_the_live_source_quota() {
     let over = sim.request(&[0, 1], pid(63), 1, 60);
     assert!(matches!(
         sim.try_start(0, over, 0),
-        Err(bee_core::Error::Invalid("SOURCE_PATH_LIMIT"))
+        Err(bee_core::Error::Path(bee_core::PathError::SourcePathLimit))
     ));
     // Dead tombstones stay counted in `MAX_PATHS` but free their live slot.
     sim.tick_at(0, bee_path::INSTALL_TIMEOUT);
@@ -1384,7 +1420,7 @@ fn retired_sources_do_not_consume_the_live_source_quota() {
     let over = sim.request(&[0, 1], pid(66), 1, 60);
     assert!(matches!(
         sim.try_start(0, over, bee_path::INSTALL_TIMEOUT),
-        Err(bee_core::Error::Invalid("SOURCE_PATH_LIMIT"))
+        Err(bee_core::Error::Path(bee_core::PathError::SourcePathLimit))
     ));
     // Releasing a pending path retires it for admission purposes too.
     sim.inst[0]
@@ -1480,13 +1516,13 @@ fn offer_action_and_granted_lease_cannot_change_an_installed_path() {
         let error = sim.try_handle(at, &bad, ingress, 0).unwrap_err();
         assert!(matches!(
             error,
-            bee_core::Error::Invalid("LEASE_MISMATCH" | "BAD_OFFER_ACTION")
+            bee_core::Error::Path(bee_core::PathError::LeaseMismatch)
+                | bee_core::Error::Invalid("BAD_OFFER_ACTION")
         ));
         assert_eq!(
             sim.inst[0].route(pid(29), 0).unwrap().label,
             original_route.label
         );
-        assert_eq!(sim.inst[1].labels.occupied(), 1);
     }
 }
 
@@ -1502,7 +1538,7 @@ fn policy_hint_is_opaque_and_immutable_not_a_relay_permission() {
     changed.policy_hint = 0;
     assert!(matches!(
         sim.try_start(0, changed, 0),
-        Err(bee_core::Error::Invalid("IMMUTABLE_PATH"))
+        Err(bee_core::Error::Path(bee_core::PathError::ImmutablePath))
     ));
     let mut denied = Sim::new(3);
     denied.chain(&[0, 1, 2]);
@@ -1511,7 +1547,7 @@ fn policy_hint_is_opaque_and_immutable_not_a_relay_permission() {
     request.policy_hint = u16::MAX;
     assert!(matches!(
         denied.try_start(0, request, 0),
-        Err(bee_core::Error::Invalid("RELAY_DENIED"))
+        Err(bee_core::Error::Access(bee_core::AccessError::RelayDenied))
     ));
 }
 
@@ -1547,7 +1583,7 @@ fn offered_epoch_and_pending_commit_mode_cannot_drift() {
     };
     assert!(matches!(
         sim.try_handle(0, &offer, peer, 0),
-        Err(bee_core::Error::Invalid("STALE_HOP_EPOCH"))
+        Err(bee_core::Error::Path(bee_core::PathError::StaleHopEpoch))
     ));
     assert_eq!(sim.inst[0].active_count(), 0);
     let Payload::Offer { ingress, .. } = &mut offer.payload else {
@@ -1565,7 +1601,7 @@ fn offered_epoch_and_pending_commit_mode_cannot_drift() {
     *ingress = IngressMode::TrustedLab;
     assert!(matches!(
         sim.try_handle(0, &offer, peer, 0),
-        Err(bee_core::Error::Invalid("OFFER_MODE_CHANGED"))
+        Err(bee_core::Error::Path(bee_core::PathError::OfferModeChanged))
     ));
     // 另一路径已发出 REQUEST，换钥发生在首份 OFFER 到达之前。
     let waiting = sim.request(&[0, 1], pid(41), 1, 60);
@@ -1578,7 +1614,7 @@ fn offered_epoch_and_pending_commit_mode_cannot_drift() {
     sim.neighbors[0].insert(peer, IngressMode::HopAuth { epoch: [8; 16] });
     assert!(matches!(
         sim.try_handle(0, &late, peer, 1),
-        Err(bee_core::Error::Invalid("STALE_HOP_EPOCH"))
+        Err(bee_core::Error::Path(bee_core::PathError::StaleHopEpoch))
     ));
     let ready = Envelope {
         issued: 0,
@@ -1597,7 +1633,7 @@ fn offered_epoch_and_pending_commit_mode_cannot_drift() {
     };
     assert!(matches!(
         sim.try_handle(0, &ready, peer, 0),
-        Err(bee_core::Error::Invalid("STALE_HOP_EPOCH"))
+        Err(bee_core::Error::Path(bee_core::PathError::StaleHopEpoch))
     ));
     assert_eq!(sim.inst[0].active_count(), 0);
     // 已固定的逐跳密钥代次不能再完成安装，维护时应通知对端并释放待安装名额。

@@ -386,11 +386,16 @@ impl Node {
         }
         self.expire_udp_pmtu(now);
         let mut jobs = Vec::new();
-        for socket_index in 0..if !self.udp_receive_enabled() {
-            0
+        let socket_indices: Vec<usize> = if self.udp_receive_enabled() {
+            self.transports
+                .sockets
+                .slots()
+                .map(|(index, _)| index)
+                .collect()
         } else {
-            self.transports.sockets.len()
-        } {
+            Vec::new()
+        };
+        for socket_index in socket_indices {
             self.drain_udp_errors(socket_index, now, None);
             let mut remaining = Self::UDP_RECEIVE_BATCH;
             #[cfg(target_os = "linux")]
@@ -594,14 +599,19 @@ impl Node {
         self.record_drop_count(error, 1);
     }
     pub(crate) fn record_drop_count(&mut self, error: Error, count: u64) {
+        self.record_drop_class(crate::telemetry::DropReason::from_error(&error), count);
+    }
+    pub(crate) fn record_drop_code(&mut self, reason: &'static str, count: u64) {
+        self.record_drop_class(crate::telemetry::DropReason::classify(reason), count);
+    }
+    pub(crate) fn record_drop_class(&mut self, class: crate::telemetry::DropReason, count: u64) {
         if count == 0 {
             return;
         }
         self.stats.dropped = self.stats.dropped.saturating_add(count);
-        let reason = error.code();
-        self.telemetry.record_drop_count(reason, count);
-        self.stats.last_drop = Some(reason);
-        let total = self.stats.drop_reasons.entry(reason).or_default();
+        self.telemetry.record_drop_class(class, count);
+        self.stats.last_drop = Some(class);
+        let total = self.stats.drop_reasons.entry(class).or_default();
         *total = total.saturating_add(count);
     }
     #[cfg(test)]

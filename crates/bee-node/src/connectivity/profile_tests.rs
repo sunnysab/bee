@@ -7,6 +7,7 @@ use crate::{
         discovery::Config,
         test_fixtures::{self, member_ticket},
     },
+    telemetry::DropReason,
 };
 use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, time::Instant};
 
@@ -303,7 +304,7 @@ fn invalid_credentials_and_seed_context_fail_before_worker() -> Result<()> {
     p.seeds_file = foreign.0.join("seeds");
     assert!(matches!(
         NetworkProfile::select("a", vec![p])?.start(runtime.handle(), f.management("a"), WALL, 0),
-        Err(Error::Invalid("DISCOVERY_SEEDS_CONTEXT"))
+        Err(Error::Store(bee_core::StoreError::DiscoverySeedsContext))
     ));
     Ok(())
 }
@@ -323,20 +324,11 @@ fn bad_secret_reports_asynchronously_and_cleans_up() -> Result<()> {
         0,
     )?;
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline
-        && !node
-            .stats
-            .drop_reasons
-            .contains_key("DISCOVERY_SECRET_MISSING")
-    {
+    while Instant::now() < deadline && !node.stats.drop_reasons.contains_key(&DropReason::Other) {
         node.poll(WALL, 0)?;
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        node.stats
-            .drop_reasons
-            .contains_key("DISCOVERY_SECRET_MISSING")
-    );
+    assert!(node.stats.drop_reasons.contains_key(&DropReason::Other));
     let address = node.addresses()?[0];
     let cleanup = node.stop_discovery();
     runtime.block_on(cleanup.wait())?;

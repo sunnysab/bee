@@ -44,7 +44,7 @@ fn path_policy_relay_only_refuses_authenticated_neighbor_and_keeps_listener() {
     assert_eq!(lab.nodes[0].addresses().unwrap(), sockets);
     assert!(matches!(
         lab.nodes[0].send_mesh(peer, flow(), &packet(), 8, 1_001),
-        Err(Error::Invalid("POLICY_NO_RELAY_PATH"))
+        Err(Error::Path(bee_core::PathError::PolicyNoRelayPath))
     ));
 }
 
@@ -106,7 +106,7 @@ fn path_policy_direct_only_rejects_source_relay_install() {
     .unwrap();
     assert!(matches!(
         node.install(vec![source, relay, peer], LEASE, WALL + 5, 5_002),
-        Err(Error::Invalid("POLICY_DIRECT_ONLY"))
+        Err(Error::Path(bee_core::PathError::PolicyDirectOnly))
     ));
     assert!(
         node.mesh_path_views(5_002)
@@ -134,7 +134,7 @@ fn path_policy_family_constraint_applies_to_failover_and_explicit_transport() {
     assert!(path.remote_addr.is_ipv6());
     assert!(matches!(
         node.path_transport(path.path, false, 5_001),
-        Err(Error::Invalid("POLICY_FAMILY_DENIED"))
+        Err(Error::Path(bee_core::PathError::PolicyFamilyDenied))
     ));
     assert!(node.path_transport(path.path, true, 5_001).is_ok());
 }
@@ -273,7 +273,7 @@ fn path_policy_relay_reload_retires_both_direct_labels_only_after_relay_ready() 
     }
     assert!(matches!(
         lab.nodes[0].install(vec![source, peer], LEASE, WALL + 5, 5_502),
-        Err(Error::Invalid("POLICY_NO_RELAY_PATH"))
+        Err(Error::Path(bee_core::PathError::PolicyNoRelayPath))
     ));
 }
 // Synthetic TCP segments test the SDK selector; the owned-kernel driver tests real TCP.
@@ -2156,7 +2156,7 @@ fn cancelling_an_install_rejects_real_late_offer_and_ready_without_retiring_othe
         assert!(
             matches!(
                 node.control(&envelope, peer, address, &bytes, WALL + 5, 5000),
-                Err(Error::Invalid("PATH_DEAD"))
+                Err(Error::Path(bee_core::PathError::PathDead))
             ),
             "{stage}"
         );

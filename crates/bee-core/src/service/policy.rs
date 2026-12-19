@@ -47,17 +47,29 @@ impl Key {
     pub fn validate(&self) -> Result<()> {
         let grouped = matches!(self.subject_kind, 3..=5);
         if !(1..=5).contains(&self.subject_kind) || grouped != (self.subject == [0; 32]) {
-            return Err(Error::Invalid("BAD_POLICY_SUBJECT"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "subject",
+                    reason: "subject kind and grouped subject do not agree",
+                },
+            )));
         }
         if self.resource_kind == 4 {
             return if *self == Self::guest_epoch() {
                 Ok(())
             } else {
-                Err(Error::Invalid("BAD_POLICY_SCOPE"))
+                Err(Error::Service(crate::ServiceError::Decode(
+                    crate::DecodeError::InvalidValue {
+                        field: "scope",
+                        reason: "this subject kind may not carry the requested scope",
+                    },
+                )))
             };
         }
         if self.resource == [0; 16] {
-            return Err(Error::Invalid("BAD_POLICY_RESOURCE"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField { field: "resource" },
+            )));
         }
         let allowed = match (self.resource_kind, self.action, self.direction) {
             (1, 1, 1) => matches!(self.subject_kind, 1 | 3),
@@ -69,7 +81,12 @@ impl Key {
             _ => false,
         };
         if !allowed {
-            return Err(Error::Invalid("BAD_POLICY_SCOPE"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "scope",
+                    reason: "this subject kind may not carry the requested scope",
+                },
+            )));
         }
         Ok(())
     }
@@ -102,7 +119,12 @@ impl Event {
             || self.parents.contains(&[0; 32])
             || self.parents.windows(2).any(|p| p[0] >= p[1])
         {
-            return Err(Error::Invalid("BAD_POLICY_PARENTS"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "parents",
+                    reason: "parents are zero, too many or not in canonical order",
+                },
+            )));
         }
         let mut out = self.key.bytes();
         out.extend([self.effect as u8, self.parents.len() as u8]);
@@ -113,11 +135,16 @@ impl Event {
     }
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 54 {
-            return Err(Error::Invalid("BAD_POLICY_LENGTH"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::length("policy body", 54, bytes.len()),
+            )));
         }
-        let count = bytes[53] as usize;
-        if count > MAX_PARENTS || bytes.len() != 54 + 32 * count {
-            return Err(Error::Invalid("BAD_POLICY_LENGTH"));
+        let count = usize::from(bytes[53]);
+        let expected = 54 + 32 * count;
+        if count > MAX_PARENTS || bytes.len() != expected {
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::length("policy body", expected, bytes.len()),
+            )));
         }
         let event = Self {
             key: Key {
@@ -132,7 +159,14 @@ impl Event {
                 1 => Effect::Allow,
                 2 => Effect::Deny,
                 3 => Effect::Revoke,
-                _ => return Err(Error::Invalid("BAD_POLICY_EFFECT")),
+                other => {
+                    return Err(Error::Service(crate::ServiceError::Decode(
+                        crate::DecodeError::OutOfRange {
+                            field: "effect",
+                            actual: u64::from(other),
+                        },
+                    )));
+                }
             },
             parents: bytes[54..].as_chunks::<32>().0.to_vec(),
         };
@@ -198,7 +232,11 @@ pub struct State {
 impl State {
     pub fn new(network: NetworkId) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Invalid("ZERO_NETWORK"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "network id",
+                },
+            )));
         }
         Ok(Self {
             network,
@@ -267,7 +305,12 @@ impl State {
     }
     fn parse(&self, r: &Record) -> Result<Event> {
         if r.claims.kind != Kind::Policy {
-            return Err(Error::Invalid("NOT_POLICY"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "record kind",
+                    reason: "expected a policy record",
+                },
+            )));
         }
         let event = Event::decode_body(&r.body)?;
         r.verify_signature(self.network)?;
@@ -308,13 +351,19 @@ impl State {
         r.check_time(wall)?;
         let ticket = members
             .ticket(&node_id(&r.origin))
-            .ok_or(Error::Invalid("POLICY_ISSUER_NOT_CURRENT_MEMBER"))?
+            .ok_or(Error::Service(
+                crate::ServiceError::PolicyIssuerNotCurrentMember,
+            ))?
             .clone();
         if r.claims.issued < ticket.claims.not_before || r.claims.issued >= ticket.claims.expires {
-            return Err(Error::Invalid("POLICY_ISSUED_OUTSIDE_MEMBERSHIP"));
+            return Err(Error::Service(
+                crate::ServiceError::PolicyIssuedOutsideMembership,
+            ));
         }
         if !Self::current(&r, members, wall, now.max(self.clock)) {
-            return Err(Error::Invalid("POLICY_ISSUER_NOT_CURRENT_MEMBER"));
+            return Err(Error::Service(
+                crate::ServiceError::PolicyIssuerNotCurrentMember,
+            ));
         }
         self.insert(
             Snapshot {
@@ -344,7 +393,9 @@ impl State {
         Self::proof(&r, &ticket, members)?;
         let id = r.id()?;
         if !self.entries.contains_key(&id) && !self.wanted(id, members, wall, now.max(self.clock)) {
-            return Err(Error::Invalid("HISTORICAL_PARENT_NOT_REQUESTED"));
+            return Err(Error::Service(
+                crate::ServiceError::PolicyHistoricalParentNotRequested,
+            ));
         }
         if Self::current(&r, members, wall, self.clock) && r.check_time(wall).is_ok() {
             return self.accept(r, members, wall, self.clock);
@@ -369,7 +420,9 @@ impl State {
             || ticket.claims.revision != r.claims.issuer_revision
             || ticket.claims.revoked
         {
-            return Err(Error::Invalid("BAD_HISTORICAL_MEMBER_PROOF"));
+            return Err(Error::Service(
+                crate::ServiceError::PolicyHistoricalMemberProof,
+            ));
         }
         Ok(())
     }
@@ -389,7 +442,7 @@ impl State {
             return if old.fact.record == fact.record {
                 Ok(Apply::Duplicate)
             } else {
-                Err(Error::Invalid("POLICY_ID_CONFLICT"))
+                Err(Error::Service(crate::ServiceError::PolicyIdConflict))
             };
         }
         let key = event.key;
@@ -648,7 +701,7 @@ impl State {
     ) -> Result<Self> {
         let mut state = Self::new(network)?;
         if rows.len() > MAX_EVENTS {
-            return Err(Error::Invalid("POLICY_RESTORE_CAPACITY"));
+            return Err(Error::Service(crate::ServiceError::PolicyRestoreCapacity));
         }
         for row in rows {
             let event = state.parse(&row.record)?;
@@ -657,7 +710,7 @@ impl State {
                 state.insert(row, event, wall, now, true)?,
                 Apply::Duplicate | Apply::CapacityDenied
             ) {
-                return Err(Error::Invalid("BAD_POLICY_RESTORE"));
+                return Err(Error::Service(crate::ServiceError::PolicyRestoreMalformed));
             }
         }
         // Unknown/cross-key dependencies stay fail-closed at evaluation, independent of arrival order.
@@ -1100,7 +1153,7 @@ mod tests {
         let too_many = vec![row; MAX_EVENTS + 1];
         assert!(matches!(
             State::restore(NET, too_many, false, &m, WALL, 0),
-            Err(Error::Invalid("POLICY_RESTORE_CAPACITY"))
+            Err(Error::Service(crate::ServiceError::PolicyRestoreCapacity))
         ));
     }
     #[test]
@@ -1203,7 +1256,9 @@ mod tests {
         let mut s = State::new(NET).unwrap();
         assert!(matches!(
             s.accept(r, &m, WALL, 0),
-            Err(Error::Invalid("POLICY_ISSUED_OUTSIDE_MEMBERSHIP"))
+            Err(Error::Service(
+                crate::ServiceError::PolicyIssuedOutsideMembership
+            ))
         ));
         assert!(s.is_empty());
     }

@@ -37,7 +37,7 @@ pub(super) struct NativeIo {
     pub(super) native: Option<HostPermit>,
     policy: Arc<dyn TransportPolicy>,
     #[cfg(target_os = "windows")]
-    direct_interfaces: Vec<(Option<permit::interface::Interface>, u64)>,
+    direct_interfaces: Vec<Option<(Option<permit::interface::Interface>, u64)>>,
     #[cfg(target_os = "windows")]
     direct_pending: BTreeSet<u64>,
     #[cfg(windows)]
@@ -68,13 +68,13 @@ impl NativeIo {
         interfaces: Vec<(Option<permit::interface::Interface>, u64)>,
         pending: BTreeSet<u64>,
     ) {
-        self.direct_interfaces = interfaces;
+        self.direct_interfaces = interfaces.into_iter().map(Some).collect();
         self.direct_pending = pending;
     }
 
     #[cfg(windows)]
     pub(crate) fn protect_windows_host(&mut self, index: u32) -> Result<()> {
-        for (interface, generation) in &self.direct_interfaces {
+        for (interface, generation) in self.direct_interfaces.iter().flatten() {
             if !self.direct_pending.contains(generation)
                 && interface
                     .as_ref()
@@ -90,27 +90,78 @@ impl NativeIo {
     #[cfg(all(test, target_os = "windows"))]
     pub(super) fn replace_direct_interface(
         &mut self,
-        sockets: &[runtime::Io<UdpSocket>],
+        sockets: &super::neighbor_transports::UdpSockets,
         index: usize,
         interface: Option<permit::interface::Interface>,
         generation: u64,
         pending: bool,
     ) -> Result<()> {
-        if self.direct_interfaces.len() != sockets.len()
-            || self
-                .direct_interfaces
-                .iter()
-                .zip(sockets)
-                .any(|((_, generation), socket)| *generation != socket.generation())
-        {
+        let socket = sockets
+            .get(index)
+            .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
+        if socket.generation() != generation {
             return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
         }
-        self.direct_pending.remove(&self.direct_interfaces[index].1);
+        if self.direct_interfaces.len() <= index {
+            self.direct_interfaces.resize_with(index + 1, || None);
+        }
+        if let Some((_, old)) = self.direct_interfaces[index].take() {
+            self.direct_pending.remove(&old);
+        }
         if pending {
             self.direct_pending.insert(generation);
         }
-        self.direct_interfaces[index] = (interface, generation);
+        self.direct_interfaces[index] = Some((interface, generation));
         Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn ensure_windows_underlay(
+        &self,
+        interface: Option<&permit::interface::Interface>,
+    ) -> Result<()> {
+        if let Some(tunnel) = self.host_tunnel_index
+            && interface.is_none_or(|interface| interface.index() == tunnel)
+        {
+            return Err(Error::Invalid("WINDOWS_HOST_UNDERLAY_REQUIRED"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn install_direct_interface(
+        &mut self,
+        sockets: &super::neighbor_transports::UdpSockets,
+        index: usize,
+        interface: Option<permit::interface::Interface>,
+        generation: u64,
+        pending: bool,
+    ) -> Result<()> {
+        let socket = sockets
+            .get(index)
+            .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
+        if socket.generation() != generation {
+            return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
+        }
+        if self.direct_interfaces.len() <= index {
+            self.direct_interfaces.resize_with(index + 1, || None);
+        }
+        if self.direct_interfaces[index].is_some() {
+            return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
+        }
+        if pending {
+            self.direct_pending.insert(generation);
+        }
+        self.direct_interfaces[index] = Some((interface, generation));
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn retire_direct_interface(&mut self, index: usize) {
+        if let Some((_, generation)) = self.direct_interfaces.get_mut(index).and_then(Option::take)
+        {
+            self.direct_pending.remove(&generation);
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -133,6 +184,7 @@ impl NativeIo {
         let (interface, _) = self
             .direct_interfaces
             .iter()
+            .flatten()
             .find(|(_, generation)| *generation == socket.generation())
             .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
         if let Some(tunnel) = self.host_tunnel_index
@@ -161,6 +213,7 @@ impl NativeIo {
     pub(crate) fn direct_interface_tracked(&self, socket: &runtime::Io<UdpSocket>) -> bool {
         self.direct_interfaces
             .iter()
+            .flatten()
             .any(|(interface, generation)| {
                 interface.is_some() && *generation == socket.generation()
             })
@@ -169,7 +222,7 @@ impl NativeIo {
     #[cfg(test)]
     pub(super) fn replace_direct_policy(
         &mut self,
-        sockets: &[runtime::Io<UdpSocket>],
+        sockets: &super::neighbor_transports::UdpSockets,
         policy: Arc<dyn TransportPolicy>,
     ) -> Result<()> {
         if self.native.is_some() {
@@ -181,19 +234,22 @@ impl NativeIo {
         }
         #[cfg(target_os = "windows")]
         {
-            if self.direct_interfaces.len() != sockets.len() {
-                return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
-            }
             let adapters = if self
                 .direct_interfaces
                 .iter()
+                .flatten()
                 .any(|(interface, _)| interface.is_some())
             {
                 Some(permit::interface::snapshot()?)
             } else {
                 None
             };
-            for ((interface, generation), socket) in self.direct_interfaces.iter().zip(sockets) {
+            for (index, socket) in sockets.slots() {
+                let Some((interface, generation)) =
+                    self.direct_interfaces.get(index).and_then(Option::as_ref)
+                else {
+                    return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
+                };
                 if *generation != socket.generation() {
                     return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
                 }
@@ -225,6 +281,7 @@ impl NativeIo {
             || self
                 .direct_interfaces
                 .iter()
+                .flatten()
                 .any(|(interface, _)| interface.is_some())
         {
             permit::interface::poll_snapshot(cx)
@@ -241,17 +298,16 @@ impl NativeIo {
         if self.native.is_some() || self.direct_pending.is_empty() {
             return Ok(());
         }
-        if self.direct_interfaces.len() != transports.sockets.len()
-            || transports.pmtu_socket_ready.len() != transports.sockets.len()
-        {
-            return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
-        }
-        for (index, socket) in transports.sockets.iter().enumerate() {
+        for (index, socket) in transports.sockets.slots() {
             let generation = socket.generation();
             if !self.direct_pending.contains(&generation) {
                 continue;
             }
-            if self.direct_interfaces[index].1 != generation {
+            let Some((_, expected)) = self.direct_interfaces.get(index).and_then(Option::as_ref)
+            else {
+                return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
+            };
+            if *expected != generation {
                 return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
             }
             let (interface, pending) =
@@ -272,7 +328,13 @@ impl NativeIo {
                 false
             };
             transports.pmtu_socket_ready[index] = ready.then_some(generation);
-            self.direct_interfaces[index].0 = interface;
+            if let Some(entry) = self
+                .direct_interfaces
+                .get_mut(index)
+                .and_then(Option::as_mut)
+            {
+                entry.0 = interface;
+            }
             self.direct_pending.remove(&generation);
         }
         Ok(())
@@ -322,17 +384,10 @@ impl NativeIo {
         }
         #[cfg(target_os = "windows")]
         if let Some(permit) = &self.native {
-            permit.check_sockets(&transports.sockets)?;
+            for socket in &transports.sockets {
+                permit.check_socket(socket)?;
+            }
         } else {
-            if self.direct_interfaces.len() != transports.sockets.len() {
-                return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
-            }
-            for ((_, generation), socket) in self.direct_interfaces.iter().zip(&transports.sockets)
-            {
-                if *generation != socket.generation() {
-                    return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
-                }
-            }
             let needs_snapshot = transports
                 .sockets
                 .iter()
@@ -342,13 +397,18 @@ impl NativeIo {
             } else {
                 None
             };
-            for socket in &transports.sockets {
+            for (index, socket) in transports.sockets.slots() {
+                let Some((interface, generation)) =
+                    self.direct_interfaces.get(index).and_then(Option::as_ref)
+                else {
+                    return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
+                };
+                if *generation != socket.generation() {
+                    return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
+                }
                 self.policy
                     .check_bind(bee_core::native::Protocol::Udp, socket.local_addr()?)?;
-                if let Some((Some(interface), _)) = self
-                    .direct_interfaces
-                    .iter()
-                    .find(|(_, generation)| *generation == socket.generation())
+                if let Some(interface) = interface
                     && let Some(adapters) = &adapters
                 {
                     interface.check(socket, adapters, &*self.policy)?;
@@ -471,6 +531,7 @@ impl NativeIo {
             if let Some((Some(interface), _)) = self
                 .direct_interfaces
                 .iter()
+                .flatten()
                 .find(|(_, generation)| *generation == socket.generation())
             {
                 return permit::receive::recv(raw, buffer, interface.local(), interface.index());
@@ -498,6 +559,7 @@ impl NativeIo {
             let matching = self
                 .direct_interfaces
                 .iter()
+                .flatten()
                 .filter_map(|(interface, _)| interface.as_ref())
                 .filter(|interface| interface.local() == local)
                 .collect::<Vec<_>>();
@@ -556,6 +618,7 @@ impl NativeIo {
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) mod windows_tests {
     use super::*;
+    use crate::telemetry::DropReason;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Fault {
@@ -590,7 +653,7 @@ pub(crate) mod windows_tests {
         trust.add(identity.public(), true, true);
         let mut node = Node::bind(identity, trust, &["127.0.0.1:0".parse().unwrap()]).unwrap();
         let generation = node.transports.sockets[0].generation();
-        node.native_io.direct_interfaces[0] = (None, generation);
+        node.native_io.direct_interfaces[0] = Some((None, generation));
         node.native_io.direct_pending.clear();
         node.transports.pmtu_socket_ready[0] = None;
         node
@@ -663,7 +726,7 @@ pub(crate) mod windows_tests {
             let dropped = nodes[1]
                 .stats
                 .drop_reasons
-                .get("NATIVE_RESULT_UNCERTAIN")
+                .get(&DropReason::Other)
                 .copied()
                 .unwrap_or(0);
             let noise_before = nodes[1].stats.noise_started;
@@ -683,7 +746,7 @@ pub(crate) mod windows_tests {
                         nodes[1]
                             .stats
                             .drop_reasons
-                            .get("NATIVE_RESULT_UNCERTAIN")
+                            .get(&DropReason::Other)
                             .copied()
                             .unwrap_or(0),
                         dropped
@@ -702,7 +765,7 @@ pub(crate) mod windows_tests {
                         nodes[1]
                             .stats
                             .drop_reasons
-                            .get("NATIVE_RESULT_UNCERTAIN")
+                            .get(&DropReason::Other)
                             .copied()
                             .unwrap_or(0),
                         dropped + 1
@@ -752,7 +815,7 @@ pub(crate) mod windows_tests {
     #[test]
     fn transaction_preflight_rejects_before_protocol_effects() {
         let mut node = unbound_direct_node();
-        node.native_io.direct_interfaces[0].1 ^= 1;
+        node.native_io.direct_interfaces[0].as_mut().unwrap().1 ^= 1;
         let result: Result<()> = node.native_operation(|node| {
             node.stats.sent_data += 1;
             Ok(())
@@ -786,7 +849,7 @@ pub(crate) mod windows_tests {
         trust.add(identity.public(), true, true);
         let mut node = Node::bind(identity, trust, &["127.0.0.1:0".parse().unwrap()]).unwrap();
         let generation = node.transports.sockets[0].generation();
-        node.native_io.direct_interfaces[0] = (None, generation);
+        node.native_io.direct_interfaces[0] = Some((None, generation));
         node.native_io.direct_pending.insert(generation);
         node.transports.pmtu_socket_ready[0] = None;
         crate::permit::interface::wait_for_snapshot();
@@ -798,7 +861,16 @@ pub(crate) mod windows_tests {
         })
         .await;
         assert!(!node.native_io.direct_pending.contains(&generation));
-        assert_eq!(node.native_io.direct_interfaces[0].1, generation);
-        assert!(node.native_io.direct_interfaces[0].0.is_some());
+        assert_eq!(
+            node.native_io.direct_interfaces[0].as_ref().unwrap().1,
+            generation
+        );
+        assert!(
+            node.native_io.direct_interfaces[0]
+                .as_ref()
+                .unwrap()
+                .0
+                .is_some()
+        );
     }
 }

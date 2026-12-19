@@ -133,7 +133,7 @@ fn version_floors_round_trip_through_the_store() {
     std::fs::write(&path, b"RTFL\x01\x00\x00\x00\x01").unwrap();
     assert!(matches!(
         store.load(),
-        Err(Error::Invalid("ROUTE_FLOOR_STORE_CORRUPT"))
+        Err(Error::Store(bee_core::StoreError::RouteFloorStoreCorrupt))
     ));
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("tmp"));

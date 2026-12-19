@@ -8,6 +8,7 @@
 //! key material or business payload, then fails the test if the scenario failed.
 use crate::Node;
 use crate::experiment::{self, WALL};
+use crate::telemetry::DropReason;
 use bee_core::{Error, Result};
 use bee_wire::DataHeader;
 use std::collections::BTreeMap;
@@ -61,13 +62,13 @@ fn steal(socket: &UdpSocket, wire: &[u8]) -> Result<()> {
 }
 
 fn report(id: &str, model: &str, nodes: &[Node], outcome: &Result<()>) {
-    let mut drops = BTreeMap::<&str, u64>::new();
+    let mut drops = BTreeMap::<DropReason, u64>::new();
     for node in nodes {
         for (&reason, &count) in &node.stats.drop_reasons {
             *drops.entry(reason).or_default() += count;
         }
     }
-    let replay_drops = drops.get("REPLAY_OR_TOO_OLD").copied().unwrap_or(0);
+    let replay_drops = drops.get(&DropReason::Replay).copied().unwrap_or(0);
     let line = serde_json::json!({
         "scenario_id": id,
         "status": if outcome.is_ok() { "passed" } else { "failed" },
@@ -186,7 +187,7 @@ fn rb03_old_source_replay() {
         let replays = nodes[1]
             .stats
             .drop_reasons
-            .get("REPLAY_OR_TOO_OLD")
+            .get(&DropReason::Replay)
             .copied()
             .unwrap_or(0);
 
@@ -200,7 +201,7 @@ fn rb03_old_source_replay() {
             nodes[1]
                 .stats
                 .drop_reasons
-                .get("REPLAY_OR_TOO_OLD")
+                .get(&DropReason::Replay)
                 .copied()
                 .unwrap_or(0)
                 == replays + 1,

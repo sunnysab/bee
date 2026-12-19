@@ -93,13 +93,13 @@ impl PathPolicyRuntime {
 
     pub(super) fn check_policy_distance(&self, peer: NodeId, distance: usize) -> Result<()> {
         match self.effective_path_rule(peer) {
-            Some(Effective::Conflict) => Err(Error::Invalid("POLICY_CONFLICT")),
+            Some(Effective::Conflict) => Err(Error::Path(bee_core::PathError::PolicyConflict)),
             Some(Effective::Rule { route, .. })
                 if !bee_core::path_policy::allows_hop_count(route, distance) =>
             {
-                Err(Error::Invalid(match route {
-                    RoutePolicy::RelayOnly => "POLICY_NO_RELAY_PATH",
-                    _ => "POLICY_DIRECT_ONLY",
+                Err(Error::Path(match route {
+                    RoutePolicy::RelayOnly => bee_core::PathError::PolicyNoRelayPath,
+                    _ => bee_core::PathError::PolicyDirectOnly,
                 }))
             }
             _ => Ok(()),
@@ -112,14 +112,14 @@ impl PathPolicyRuntime {
 
     pub(super) fn check_policy_family(&self, peer: NodeId, ipv6: bool) -> Result<()> {
         match self.effective_path_rule(peer) {
-            Some(Effective::Conflict) => Err(Error::Invalid("POLICY_CONFLICT")),
+            Some(Effective::Conflict) => Err(Error::Path(bee_core::PathError::PolicyConflict)),
             Some(Effective::Rule { family, .. })
                 if matches!(
                     (family, ipv6),
                     (PathFamily::Ipv4Only, true) | (PathFamily::Ipv6Only, false)
                 ) =>
             {
-                Err(Error::Invalid("POLICY_FAMILY_DENIED"))
+                Err(Error::Path(bee_core::PathError::PolicyFamilyDenied))
             }
             _ => Ok(()),
         }
@@ -132,7 +132,7 @@ impl PathPolicyRuntime {
         let at = hops
             .iter()
             .position(|peer| *peer == local)
-            .ok_or(Error::Invalid("NOT_ON_PATH"))?;
+            .ok_or(Error::Path(bee_core::PathError::NotOnPath))?;
         for (index, peer) in hops.iter().enumerate() {
             if index != at {
                 self.check_policy_distance(*peer, at.abs_diff(index))?;
@@ -176,7 +176,7 @@ impl PathPolicyRuntime {
                     PathFamily::Ipv6Only => true,
                 };
                 if required.is_some_and(|value| value != family) {
-                    return Err(Error::Invalid("POLICY_FAMILY_DENIED"));
+                    return Err(Error::Path(bee_core::PathError::PolicyFamilyDenied));
                 }
                 required = Some(family);
             }

@@ -1068,7 +1068,9 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
             WALL + now / 1000,
             now
         ),
-        Some(Err(bee_core::Error::Invalid("PUNCH_UNSOLICITED")))
+        Some(Err(bee_core::Error::Punch(
+            bee_core::PunchError::Unsolicited
+        )))
     ));
     assert_eq!(node.stats.signature_checks, checked);
     assert!(

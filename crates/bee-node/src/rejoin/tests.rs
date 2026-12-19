@@ -934,7 +934,11 @@ fn existing_only_rejoin_rejects_missing_companions_and_cross_owner_authorization
             };
             match load(published) {
                 Err(Error::Store(bee_core::StoreError::IpamStateRequired)) if defect == "ipam" => {}
-                Err(Error::Invalid(error)) if defect != "ipam" => {
+                Err(Error::Store(bee_core::StoreError::AuthorizationStoreContext))
+                    if defect == "authorization_owner" => {}
+                Err(Error::Invalid(error))
+                    if matches!(defect, "service_sequence" | "service_state") =>
+                {
                     assert_eq!(error, expected, "{publication}/{defect}");
                 }
                 Err(error) => panic!("unexpected error for {publication}/{defect}: {error:?}"),

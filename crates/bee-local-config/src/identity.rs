@@ -1,5 +1,5 @@
 //! Explicit protected identity files. Loading never silently creates or replaces a key.
-use bee_core::{Error, Result, UncertainOperation, identity::Identity};
+use bee_core::{Error, Result, StoreError, UncertainOperation, identity::Identity};
 use std::{
     fs::{File, OpenOptions},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -12,7 +12,7 @@ fn check(file: &File) -> Result<()> {
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.permissions().mode() & 0o077 != 0
     {
-        return Err(Error::Invalid("UNSAFE_IDENTITY_FILE"));
+        return Err(Error::Rpc(bee_core::RpcFailure::UnsafeIdentityFile));
     }
     Ok(())
 }
@@ -34,7 +34,7 @@ pub fn create(path: &Path) -> Result<Identity> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
     file.try_lock()
-        .map_err(|_| Error::Invalid("IDENTITY_FILE_LOCKED"))?;
+        .map_err(|_| Error::Store(StoreError::IdentityFileLocked))?;
     let result = (|| {
         check(&file)?;
         let identity = Identity::generate()?;
@@ -58,11 +58,11 @@ pub fn load(path: &Path) -> Result<Identity> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
     file.try_lock()
-        .map_err(|_| Error::Invalid("IDENTITY_FILE_LOCKED"))?;
+        .map_err(|_| Error::Store(StoreError::IdentityFileLocked))?;
     let result = (|| {
         check(&file)?;
         if file.metadata()?.len() != 132 {
-            return Err(Error::Invalid("BAD_IDENTITY_LENGTH"));
+            return Err(Error::Store(StoreError::BadIdentityLength));
         }
         Identity::read_private(&mut file)
     })();
@@ -90,7 +90,7 @@ mod tests {
             let inherited = file.try_clone().unwrap();
             assert!(matches!(
                 load(&path),
-                Err(Error::Invalid("IDENTITY_FILE_LOCKED"))
+                Err(Error::Store(StoreError::IdentityFileLocked))
             ));
             let result = if successful {
                 Ok(Identity::generate().unwrap())
@@ -100,7 +100,7 @@ mod tests {
             drop(file);
             assert!(matches!(
                 load(&path),
-                Err(Error::Invalid("IDENTITY_FILE_LOCKED"))
+                Err(Error::Store(StoreError::IdentityFileLocked))
             ));
             let completed = finish(&inherited, result);
             assert_eq!(completed.is_ok(), successful);

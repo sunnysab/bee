@@ -360,7 +360,7 @@ impl Node {
             {
                 let key = self
                     .udp_pmtu_key(next, endpoint, now)
-                    .ok_or(Error::Invalid("INGRESS_NOT_VALIDATED"))?;
+                    .ok_or(Error::Path(bee_core::PathError::NoValidatedPath))?;
                 let (_, cap) = self.pmtu_bounds(key, now)?;
                 if bytes.len() > usize::from(cap) {
                     return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
@@ -430,7 +430,7 @@ impl Node {
                 .transports
                 .neighbors
                 .get_mut(&next)
-                .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+                .ok_or(Error::Path(bee_core::PathError::NoNeighbor))?;
             if !matches!(kind, FrameKind::Data | FrameKind::Multicast)
                 && (!peer.output.take(bytes.len(), now) || !self.output.take(bytes.len(), now))
             {
@@ -593,7 +593,12 @@ impl Node {
                     guard,
                 }) = context
                 else {
-                    return Err(Error::Invalid("MULTICAST_CONTEXT_REQUIRED"));
+                    return Err(Error::Multicast(bee_core::MulticastError::Decode(
+                        bee_core::DecodeError::InvalidValue {
+                            field: "multicast frame context",
+                            reason: "multicast context is required",
+                        },
+                    )));
                 };
                 if endpoint.tcp
                     || expected != next
@@ -618,7 +623,12 @@ impl Node {
         if matches!(context, Some(FrameContext::Multicast { .. }))
             && classify(frames[0]) != FrameKind::Multicast
         {
-            return Err(Error::Invalid("MULTICAST_FRAME_REQUIRED"));
+            return Err(Error::Multicast(bee_core::MulticastError::Decode(
+                bee_core::DecodeError::InvalidValue {
+                    field: "multicast frame context",
+                    reason: "multicast frame is required",
+                },
+            )));
         }
         let prepared = self.prepare_transmit(next, endpoint, frames, now, data)?;
         if !self.egress.enabled() || bypass {

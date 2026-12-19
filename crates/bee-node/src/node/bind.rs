@@ -115,8 +115,57 @@ impl Node {
         policy: Arc<dyn TransportPolicy>,
         permit: Option<HostPermit>,
     ) -> Result<Self> {
+        Self::bind_policy_inner(
+            identity,
+            trust,
+            addresses,
+            require_hop_auth,
+            limits,
+            policy,
+            permit,
+            false,
+        )
+    }
+
+    /// Service-only entry for a member whose declared listeners may currently resolve to none.
+    /// Public and permit-backed bindings remain strict.
+    pub(crate) fn bind_policy_dynamic(
+        identity: Identity,
+        trust: Trust,
+        addresses: &[SocketAddr],
+        require_hop_auth: bool,
+        limits: Limits,
+        policy: Arc<dyn TransportPolicy>,
+        permit: Option<HostPermit>,
+    ) -> Result<Self> {
+        if permit.is_some() {
+            return Err(Error::Invalid("DYNAMIC_BIND_UNAVAILABLE"));
+        }
+        Self::bind_policy_inner(
+            identity,
+            trust,
+            addresses,
+            require_hop_auth,
+            limits,
+            policy,
+            permit,
+            true,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn bind_policy_inner(
+        identity: Identity,
+        trust: Trust,
+        addresses: &[SocketAddr],
+        require_hop_auth: bool,
+        limits: Limits,
+        policy: Arc<dyn TransportPolicy>,
+        permit: Option<HostPermit>,
+        allow_empty: bool,
+    ) -> Result<Self> {
         policy.check_alive()?;
-        if !(1..=MAX_BIND_ADDRESSES).contains(&addresses.len())
+        if (addresses.is_empty() && !allow_empty)
+            || addresses.len() > MAX_BIND_ADDRESSES
             || addresses
                 .iter()
                 .enumerate()
@@ -321,6 +370,7 @@ impl Node {
 
             output: Bucket::new(NODE_CONTROL_OUTPUT_BYTES, NODE_CONTROL_OUTPUT_BYTES),
             path_runtime: PathPolicyRuntime::new(paths, allow_relay),
+            transport_status: None,
             stats: Stats::default(),
             telemetry: std::sync::Arc::new(telemetry::Registry::default()),
             telemetry_at: 0,

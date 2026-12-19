@@ -167,6 +167,21 @@ pub struct HeadRef {
 /// Complete `node.status` payload. Linux supplies every field; the Windows local
 /// status endpoint supplies the common node fields and leaves administration-only
 /// fields absent.
+/// Current physical UDP listener state. `offline` means no active UDP listener, not a claim
+/// about internet reachability or peer paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportStatusResponse {
+    pub state: String,
+    pub waiting: Vec<TransportWaitResponse>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportWaitResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declaration: Option<usize>,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeStatusResponse {
     #[serde(flatten)]
@@ -187,6 +202,8 @@ pub struct NodeStatusResponse {
     pub head: Option<Option<HeadRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<Vec<SocketAddr>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<TransportStatusResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connectivity_summary: Option<ConnectivitySummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -821,7 +838,7 @@ pub(crate) fn connectivity_summary(
                 at_ms: event.at_ms,
                 stage: event.stage.to_owned(),
                 verified: event.verified,
-                error: event.error.map(str::to_owned),
+                error: event.error.clone(),
             })
             .collect(),
         stun: node

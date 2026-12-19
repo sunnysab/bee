@@ -115,7 +115,7 @@ impl Ticket {
     /// Structural decode only; signature and Authority root are checked by `verify`.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != TICKET_LEN {
-            return Err(Error::Invalid("BAD_TICKET_LENGTH"));
+            return Err(Error::Rpc(crate::RpcFailure::BadTicketLength));
         }
         if &bytes[..4] != MAGIC {
             return Err(Error::Invalid("BAD_TICKET_MAGIC"));
@@ -290,7 +290,7 @@ impl Members {
                         && self.entries.values().filter(|e| e.live(wall, now)).count()
                             >= MAX_MEMBERS
                     {
-                        return Err(Error::Invalid("MEMBERSHIP_FULL"));
+                        return Err(Error::Membership(crate::MembershipError::Full));
                     }
                     if activate {
                         self.entries.get_mut(&id).expect("existing").pending = false;
@@ -305,7 +305,7 @@ impl Members {
                         && self.entries.values().filter(|e| e.live(wall, now)).count()
                             >= MAX_MEMBERS
                     {
-                        return Err(Error::Invalid("MEMBERSHIP_FULL"));
+                        return Err(Error::Membership(crate::MembershipError::Full));
                     }
                     // Only a strictly newer Authority-signed state may supersede revocation.
                     self.clock = now;
@@ -334,10 +334,10 @@ impl Members {
                         && self.entries.values().filter(|e| e.live(wall, now)).count()
                             >= MAX_MEMBERS
                     {
-                        return Err(Error::Invalid("MEMBERSHIP_FULL"));
+                        return Err(Error::Membership(crate::MembershipError::Full));
                     }
                     if self.entries.len() >= MAX_MEMBER_SLOTS {
-                        return Err(Error::Invalid("MEMBERSHIP_FULL"));
+                        return Err(Error::Membership(crate::MembershipError::Full));
                     }
                     self.clock = now;
                     self.retired.remove(&id);
@@ -350,7 +350,7 @@ impl Members {
         // Two bounded budgets: live members, and all slots including retained
         // revocation/expiry high-water marks. Compact retired history is separate and bounded.
         if self.entries.len() >= MAX_MEMBER_SLOTS {
-            return Err(Error::Invalid("MEMBERSHIP_FULL"));
+            return Err(Error::Membership(crate::MembershipError::Full));
         }
         if !ticket.claims.revoked
             && self
@@ -360,7 +360,7 @@ impl Members {
                 .count()
                 >= MAX_MEMBERS
         {
-            return Err(Error::Invalid("MEMBERSHIP_FULL"));
+            return Err(Error::Membership(crate::MembershipError::Full));
         }
         self.clock = now;
         self.entries
@@ -383,10 +383,10 @@ impl Members {
         // Clamp the monotonic clock before every count and the restored deadline anchor.
         let now = now.max(self.clock);
         if self.entries.contains_key(&id) || self.retired.contains_key(&id) {
-            return Err(Error::Invalid("DUPLICATE_AUTHORIZATION_FLOOR"));
+            return Err(Error::Membership(crate::MembershipError::DuplicateFloor));
         }
         if self.entries.len() >= MAX_MEMBER_SLOTS {
-            return Err(Error::Invalid("MEMBERSHIP_FULL"));
+            return Err(Error::Membership(crate::MembershipError::Full));
         }
         let blocked = denied
             || ticket.claims.revoked
@@ -396,7 +396,7 @@ impl Members {
             && !blocked
             && self.entries.values().filter(|e| e.live(wall, now)).count() >= MAX_MEMBERS
         {
-            return Err(Error::Invalid("MEMBERSHIP_FULL"));
+            return Err(Error::Membership(crate::MembershipError::Full));
         }
         self.clock = now;
         let deadline = if blocked {
@@ -629,7 +629,7 @@ mod tests {
         }
         assert!(matches!(
             m.apply(Ticket::sign(claims(retained, 2), &root).unwrap(), 1000, 0),
-            Err(Error::Invalid("MEMBERSHIP_FULL"))
+            Err(Error::Membership(crate::MembershipError::Full))
         ));
         assert!(m.ticket(&node_id(&retained)).unwrap().claims.revoked);
     }
@@ -736,13 +736,13 @@ mod tests {
         ));
         assert!(matches!(
             Ticket::decode(&good[..TICKET_LEN - 1]),
-            Err(Error::Invalid("BAD_TICKET_LENGTH"))
+            Err(Error::Rpc(crate::RpcFailure::BadTicketLength))
         ));
         let mut long = good.clone();
         long.push(0);
         assert!(matches!(
             Ticket::decode(&long),
-            Err(Error::Invalid("BAD_TICKET_LENGTH"))
+            Err(Error::Rpc(crate::RpcFailure::BadTicketLength))
         ));
     }
 
@@ -1028,7 +1028,7 @@ mod tests {
         let extra = Ticket::sign(claims(subject(MAX_MEMBERS, 1), 1), &root).unwrap();
         assert!(matches!(
             members.apply(extra, 1000, 0),
-            Err(Error::Invalid("MEMBERSHIP_FULL"))
+            Err(Error::Membership(crate::MembershipError::Full))
         ));
         assert_eq!(members.resources(), MAX_MEMBERS);
 
@@ -1047,7 +1047,7 @@ mod tests {
         let overflow = Ticket::sign(claims(subject(MAX_MEMBERS, 2), 1), &root).unwrap();
         assert!(matches!(
             members.apply(overflow, 1000, 60_000),
-            Err(Error::Invalid("MEMBERSHIP_FULL"))
+            Err(Error::Membership(crate::MembershipError::Full))
         ));
     }
 
@@ -1156,7 +1156,7 @@ mod tests {
         assert!(members.get(&id, 1000, 60_000).is_ok());
         assert!(matches!(
             members.restore_floor(fresh, true, false, 1000, 0),
-            Err(Error::Invalid("DUPLICATE_AUTHORIZATION_FLOOR"))
+            Err(Error::Membership(crate::MembershipError::DuplicateFloor))
         ));
     }
 

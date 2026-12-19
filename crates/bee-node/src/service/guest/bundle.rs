@@ -175,7 +175,9 @@ impl Proof {
             }
         }
         if required != policy_ids {
-            return Err(Error::Invalid("GUEST_UNRELATED_POLICY_DISCLOSURE"));
+            return Err(Error::Guest(
+                bee_core::GuestError::UnrelatedPolicyDisclosure,
+            ));
         }
         let mut used = BTreeSet::from([
             node_id(&grant.origin),
@@ -183,7 +185,9 @@ impl Proof {
         ]);
         used.extend(rows.iter().map(|r| node_id(&r.record.origin)));
         if used != ids {
-            return Err(Error::Invalid("GUEST_UNRELATED_MEMBER_DISCLOSURE"));
+            return Err(Error::Guest(
+                bee_core::GuestError::UnrelatedMemberDisclosure,
+            ));
         }
         let mut policy = policy::State::restore(network, rows, false, &members, wall, now)?;
         let mut guests = Guests::new(network)?;

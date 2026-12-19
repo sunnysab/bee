@@ -1,6 +1,7 @@
 use super::*;
 use crate::experiment::{WALL, pump, setup_hop};
 use crate::{Bucket, Node, UDP_MAX};
+use bee_core::SessionError;
 use bee_core::path_policy::Effective;
 
 fn receive(node: &Node, step: u8) -> (SocketAddr, Vec<u8>, Envelope) {
@@ -223,7 +224,7 @@ fn session_authorization_denial_never_publishes_staged_neighbor_keys() {
             node.path_runtime.governed.insert(peer, Effective::Conflict);
             assert!(matches!(
                 node.signal(&signal, WALL, 0),
-                Err(Error::Invalid("POLICY_CONFLICT"))
+                Err(Error::Path(bee_core::PathError::PolicyConflict))
             ));
             assert_eq!(node.neighbor_epoch(peer), previous);
             assert_eq!(
@@ -275,11 +276,11 @@ fn session_ready_send_failure_freezes_capabilities_only_after_successful_retry()
     assert!(session.check_capabilities(true, false).is_ok());
     assert!(matches!(
         session.check_capabilities(false, false),
-        Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"))
+        Err(Error::Session(SessionError::ImmutableCapability))
     ));
     assert!(matches!(
         session.check_capabilities(true, true),
-        Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"))
+        Err(Error::Session(SessionError::ImmutableCapability))
     ));
 }
 

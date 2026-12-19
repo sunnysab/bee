@@ -224,7 +224,9 @@ impl Node {
 
     pub(super) fn kernel_address(&self, peer: NodeId, now: u64) -> Result<(SocketAddr, u64)> {
         let mut transports = self.ready_transports(peer, now);
-        let (endpoint, until) = transports.next().ok_or(Error::Invalid("NEXT_HOP_DOWN"))?;
+        let (endpoint, until) = transports
+            .next()
+            .ok_or(Error::Label(bee_core::LabelError::NextHopDown))?;
         let address = endpoint.address;
         if endpoint.tcp
             || !bee_platform::dco::compatible_neighbor(self.transports.udp_local(0)?, &[address])

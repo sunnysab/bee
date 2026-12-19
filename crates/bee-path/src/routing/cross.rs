@@ -35,7 +35,7 @@ impl Planner {
         }
         // A cross-network route is never direct; a DirectOnly rule cannot be satisfied.
         if matches!(constraints.route, Some(RoutePolicy::DirectOnly)) {
-            return Err(Error::Invalid("POLICY_NO_DIRECT_PATH"));
+            return Err(Error::Path(bee_core::PathError::PolicyNoDirectPath));
         }
         let source_graph = graph
             .networks

@@ -435,7 +435,7 @@ mod windows_tests {
                     barrier.wait();
                     match Store::open(path, CONTEXT, true, image) {
                         Ok(_) => true,
-                        Err(Error::Invalid("IPAM_EXISTS" | "IPAM_LOCKED")) => false,
+                        Err(Error::Store(StoreError::IpamExists | StoreError::IpamLocked)) => false,
                         Err(error) => panic!("unexpected initialization error: {error:?}"),
                     }
                 })

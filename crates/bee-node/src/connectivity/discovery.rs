@@ -1,5 +1,5 @@
 //! 默认关闭的后台发现：每个节点由一个工作线程持有 DHT 和发现密钥。
-//! 常规查询间隔为 60 秒，获批的外部地址变化时提前查询，每次最多返回 64 个地址。
+//! 常规查询间隔为 60 秒，外部地址变化或已连接邻居失联时提前查询，每次最多返回 64 个地址。
 //!
 //! The Node pairs each published address with an already trusted seed and hands the pair to the
 //! existing authenticated Neighbor entry (`begin_discovered_neighbor`). An address never becomes an
@@ -25,6 +25,7 @@ mod batch_tests;
 #[cfg(test)]
 #[path = "membership_tests.rs"]
 mod membership_tests;
+mod recovery;
 
 use super::{
     DiscoverySecret, DiscoverySeeds,
@@ -167,7 +168,7 @@ impl Config {
         for name in names {
             #[cfg(test)]
             if name == "resolver-failure.invalid:6881" {
-                return Err(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"));
+                return Err(Error::Dht(bee_core::DhtError::BootstrapUnresolved));
             }
             #[cfg(test)]
             if name == "resolver-pause.invalid:6881" {
@@ -183,14 +184,14 @@ impl Config {
             let mut ipv4 = name
                 .as_str()
                 .to_socket_addrs()
-                .map_err(|_| Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"))?
+                .map_err(|_| Error::Dht(bee_core::DhtError::BootstrapUnresolved))?
                 .filter_map(|address| match address {
                     SocketAddr::V4(address) => Some(address),
                     SocketAddr::V6(_) => None,
                 })
                 .peekable();
             if ipv4.peek().is_none() {
-                return Err(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"));
+                return Err(Error::Dht(bee_core::DhtError::BootstrapUnresolved));
             }
             for address in ipv4 {
                 Self::append_resolved(&mut bootstrap, address)?;
@@ -230,7 +231,7 @@ impl Config {
             .public_endpoint
             .is_some_and(|endpoint| !unicast(endpoint))
         {
-            return Err(Error::Invalid("DHT_ANNOUNCE_NOT_PERMITTED"));
+            return Err(Error::Dht(bee_core::DhtError::AnnounceNotPermitted));
         }
         if self.seeds.len() > MAX_POLL_SEEDS {
             return Err(Error::Invalid("DISCOVERY_SEED_LIMIT"));
@@ -262,16 +263,16 @@ impl Config {
         for name in &self.bootstrap_names {
             let (host, port) = name
                 .rsplit_once(':')
-                .ok_or(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"))?;
+                .ok_or(Error::Dht(bee_core::DhtError::BootstrapUnresolved))?;
             let port: u16 = port
                 .parse()
-                .map_err(|_| Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"))?;
+                .map_err(|_| Error::Dht(bee_core::DhtError::BootstrapUnresolved))?;
             if host.is_empty()
                 || host
                     .bytes()
                     .any(|byte| byte.is_ascii_whitespace() || byte == b':' || byte == 0)
             {
-                return Err(Error::Invalid("DHT_BOOTSTRAP_UNRESOLVED"));
+                return Err(Error::Dht(bee_core::DhtError::BootstrapUnresolved));
             }
             if port == 0 {
                 return Err(Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"));
@@ -639,6 +640,7 @@ struct TestAnnounceResult {
 
 enum Command {
     Stop,
+    Wake,
     Rotate(u64),
     /// Mirror the Node's trusted seed selection on the worker control stream.
     ReplaceSeeds(Vec<NodeId>),
@@ -700,6 +702,7 @@ impl Prefix {
 
 /// Per-poll admission of published addresses; a Node-side table only, never a Peer or Path one.
 pub(super) struct Admission {
+    recovery: recovery::Recovery,
     pub(super) seen: u64,
     pub(super) received_at: u64,
     pub(super) attempts: BTreeMap<(NodeId, SocketAddrV4), Attempt>,
@@ -714,6 +717,7 @@ pub(super) struct Admission {
 impl Admission {
     pub(super) fn new() -> Self {
         Self {
+            recovery: recovery::Recovery::default(),
             seen: 0,
             received_at: 0,
             attempts: BTreeMap::new(),
@@ -816,6 +820,9 @@ impl Admission {
         entry.inflight = None;
         entry.inflight_socket = None;
         entry.failure = timed_out.then_some((generation, now.saturating_add(FAILURE_BACKOFF_MS)));
+        if timed_out {
+            self.recovery.log_dial(peer, address, now, "timeout");
+        }
         entry.touch(now);
     }
 
@@ -834,7 +841,7 @@ impl Admission {
                         return false;
                     }
                     let known = entry.map_or(0, |entry| entry.count);
-                    known >= HINT_ATTEMPTS
+                    known >= self.recovery.limit(seed, *address, self.clock)
                         || (known == 0 && self.attempts.len() >= MAX_CONTAINER)
                         || (!self.prefixes.contains_key(&prefix_of(*address))
                             && self.prefixes.len() >= MAX_PREFIXES)
@@ -902,7 +909,7 @@ impl Admission {
                 } else {
                     0
                 };
-                if known >= HINT_ATTEMPTS {
+                if known >= self.recovery.limit(seed, address, now) {
                     continue;
                 }
                 if known == 0 && self.attempts.len() >= MAX_CONTAINER {
@@ -1078,9 +1085,9 @@ impl Outcome {
     fn result(&self) -> Result<()> {
         match self.get() {
             Self::CLEAN => Ok(()),
-            Self::DIRTY => Err(Error::Invalid("DISCOVERY_CLOSE_FAILED")),
-            Self::PANIC => Err(Error::Invalid("DISCOVERY_WORKER_JOIN_FAILED")),
-            _ => Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING")),
+            Self::DIRTY => Err(Error::Discovery(bee_core::DiscoveryError::CloseFailed)),
+            Self::PANIC => Err(Error::Discovery(bee_core::DiscoveryError::WorkerJoinFailed)),
+            _ => Err(Error::Discovery(bee_core::DiscoveryError::CleanupPending)),
         }
     }
 }
@@ -1127,11 +1134,11 @@ impl Completion {
     fn result(&self) -> Result<()> {
         // A bounded wait that expired is reported as such even once the join really completes.
         if self.wait_timeout.load(Ordering::Acquire) {
-            return Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"));
+            return Err(Error::Discovery(bee_core::DiscoveryError::CloseTimeout));
         }
         #[cfg(test)]
         if self.manual {
-            return Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING"));
+            return Err(Error::Discovery(bee_core::DiscoveryError::CleanupPending));
         }
         self.outcome.result()
     }
@@ -1178,7 +1185,7 @@ impl DiscoveryCleanup {
     async fn wait_for(&self, budget: Duration) -> Result<()> {
         let started = Instant::now();
         if tokio::runtime::Handle::try_current().is_err() {
-            return Err(Error::Invalid("DISCOVERY_WAIT_NO_TIMER"));
+            return Err(Error::Discovery(bee_core::DiscoveryError::WaitNoTimer));
         }
         let deadline = tokio::time::Instant::now() + budget;
         let mut slot = match tokio::time::timeout_at(deadline, self.completion.worker.lock()).await
@@ -1219,7 +1226,7 @@ impl DiscoveryCleanup {
     /// Sticky: an expired budget is an error, and it is not a finished task.
     fn timed_out(&self) -> Result<()> {
         self.completion.wait_timeout.store(true, Ordering::Release);
-        Err(Error::Invalid("DISCOVERY_CLOSE_TIMEOUT"))
+        Err(Error::Discovery(bee_core::DiscoveryError::CloseTimeout))
     }
 
     /// Whether the worker task has really ended; checked with `try_lock`, never awaited.
@@ -1287,7 +1294,9 @@ impl Discovery {
         #[cfg(all(test, feature = "connectivity-mapping"))]
         let test_announce = Arc::new(Mutex::new(None));
         let local = Arc::new(AtomicU32::new(local.to_bits()));
+        let admission = Admission::new();
         let worker = Worker {
+            recovery_requested: Arc::clone(&admission.recovery.requested),
             secret: config.secret,
             network,
             local: Arc::clone(&local),
@@ -1344,7 +1353,7 @@ impl Discovery {
             source_socket: config.source_socket,
             dynamic_seeds: config.options.dynamic_seeds,
             seeds: config.seeds,
-            admission: Admission::new(),
+            admission,
             #[cfg(feature = "connectivity-mapping")]
             announce: config.announce,
             approved: None,
@@ -1448,6 +1457,7 @@ impl Discovery {
     /// Policy withdrew: hints of this generation are void and the running lookup is interrupted.
     #[cfg_attr(all(test, feature = "connectivity-mapping"), track_caller)]
     fn withdraw(&mut self) {
+        self.admission.recovery.clear();
         self.allowed.store(false, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
         for attempt in self.admission.attempts.values_mut() {
@@ -1721,8 +1731,10 @@ impl Discovery {
                 binding: self.test_binding.clone(),
             }))
             .map_err(|error| match error {
-                TrySendError::Full(_) => Error::Invalid("DISCOVERY_QUEUE_FULL"),
-                TrySendError::Disconnected(_) => Error::Invalid("DISCOVERY_WORKER_GONE"),
+                TrySendError::Full(_) => Error::Discovery(bee_core::DiscoveryError::QueueFull),
+                TrySendError::Disconnected(_) => {
+                    Error::Discovery(bee_core::DiscoveryError::WorkerGone)
+                }
             })?;
         self.queued = true;
         Ok(())
@@ -1751,17 +1763,19 @@ impl Discovery {
     /// Request one separately identified cycle; at most one may be outstanding.
     pub(super) fn test_tracked_cycle(&mut self) -> Result<TestCycleHandle> {
         if self.test_pending.is_some() {
-            return Err(Error::Invalid("DISCOVERY_TEST_CYCLE_PENDING"));
+            return Err(Error::Discovery(bee_core::DiscoveryError::TestCyclePending));
         }
         let id = self
             .test_next_id
             .checked_add(1)
-            .ok_or(Error::Invalid("DISCOVERY_TEST_ID_EXHAUSTED"))?;
+            .ok_or(Error::Discovery(bee_core::DiscoveryError::TestIdExhausted))?;
         self.control
             .try_send(Command::TrackedCycle(id))
             .map_err(|error| match error {
-                TrySendError::Full(_) => Error::Invalid("DISCOVERY_QUEUE_FULL"),
-                TrySendError::Disconnected(_) => Error::Invalid("DISCOVERY_WORKER_GONE"),
+                TrySendError::Full(_) => Error::Discovery(bee_core::DiscoveryError::QueueFull),
+                TrySendError::Disconnected(_) => {
+                    Error::Discovery(bee_core::DiscoveryError::WorkerGone)
+                }
             })?;
         self.test_next_id = id;
         self.test_pending = Some(id);
@@ -1936,9 +1950,9 @@ impl Discovery {
         let wan = match self.backend.try_lock() {
             Ok(slot) => match slot.as_ref() {
                 Some(backend) => backend.test_wan_observed(),
-                None => Err(Error::Invalid("DHT_CLOSED")),
+                None => Err(Error::Dht(bee_core::DhtError::Closed)),
             },
-            Err(_) => Err(Error::Invalid("DHT_BUSY")),
+            Err(_) => Err(Error::Dht(bee_core::DhtError::Busy)),
         };
         (
             self.approved.is_some(),
@@ -2019,6 +2033,7 @@ struct Worker {
     /// Cycles this worker ran; the parity of this counter, never of `sequence`, picks the key.
     cycles: u64,
     rotation_deadline: Option<u64>,
+    recovery_requested: Arc<AtomicBool>,
     /// Key retained until a live approval succeeds, is refused, or expires.
     pending_announce: Option<(u64, CycleKey)>,
     /// The latest host decision; `None` means this cycle announces nothing at all.
@@ -2156,8 +2171,21 @@ impl Worker {
                 }
                 match resolved {
                     Ok(bootstrap) => self.bootstrap = bootstrap,
-                    Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) => {
-                        let code = error.code();
+                    Err(error)
+                        if matches!(
+                            error,
+                            Error::Invalid(_) | Error::Dht(_) | Error::Discovery(_) | Error::Rpc(_)
+                        ) =>
+                    {
+                        let code = match error {
+                            Error::Invalid(code) => code,
+                            Error::Rpc(failure) => failure.reason(),
+                            Error::Dht(bee_core::DhtError::BootstrapUnresolved) => {
+                                "DHT_BOOTSTRAP_UNRESOLVED"
+                            }
+                            Error::Dht(_) => "DHT_BOOTSTRAP_FAILED",
+                            _ => "DISCOVERY_BOOTSTRAP_FAILED",
+                        };
                         self.telemetry
                             .add(crate::telemetry::Counter::DhtBootstrapFailures, 1);
                         self.publish_at(generation, Vec::new(), Some(code));
@@ -2303,6 +2331,10 @@ impl Worker {
                 && now < approval.expires
             {
                 due = due.min(retry_at);
+            }
+            // 与常规查询合并；不覆盖仍在等待发布的有效公告。
+            if self.recovery_requested.swap(false, Ordering::AcqRel) {
+                due = now;
             }
             if now >= due
                 && self.pending_announce.is_some()
@@ -2477,11 +2509,11 @@ impl Worker {
                     .take(MAX_HINTS)
                     .collect())
             }
-            Err(Error::Invalid("DHT_CLOSED")) => Err("DISCOVERY_DHT_CLOSED"),
-            Err(Error::Invalid("DHT_BUSY")) => Err("DISCOVERY_BUSY"),
-            Err(Error::Invalid("DHT_CANCELLED")) => Err("DISCOVERY_LOOKUP_CANCELLED"),
-            Err(Error::Invalid("DHT_NATIVE_IO_FAILED")) => Err("DHT_NATIVE_IO_FAILED"),
-            Err(Error::Invalid("DHT_NATIVE_IO_RETRY")) => Err("DHT_NATIVE_IO_RETRY"),
+            Err(Error::Dht(bee_core::DhtError::Closed)) => Err("DISCOVERY_DHT_CLOSED"),
+            Err(Error::Dht(bee_core::DhtError::Busy)) => Err("DISCOVERY_BUSY"),
+            Err(Error::Dht(bee_core::DhtError::Cancelled)) => Err("DISCOVERY_LOOKUP_CANCELLED"),
+            Err(Error::Dht(bee_core::DhtError::NativeIoFailed)) => Err("DHT_NATIVE_IO_FAILED"),
+            Err(Error::Dht(bee_core::DhtError::NativeIoRetry)) => Err("DHT_NATIVE_IO_RETRY"),
             Err(_) => Err("DISCOVERY_LOOKUP_FAILED"),
         };
         if let Ok(peers) = &found {
@@ -2672,16 +2704,19 @@ impl Worker {
             Some(*approval.external.ip()),
             Some(guard),
         );
-        let busy = matches!(outcome, Err(Error::Invalid("DHT_BUSY")));
+        let busy = matches!(outcome, Err(Error::Dht(bee_core::DhtError::Busy)));
         #[cfg(all(test, feature = "connectivity-mapping"))]
         if self.test_cycle_id.is_some() {
             self.test_cycle_result = Some((
                 test_approval,
                 match &outcome {
                     Ok(()) => TestAnnounceOutcome::Succeeded,
-                    Err(Error::Invalid(code @ ("DHT_WAN_MISMATCH" | "DHT_WAN_UNKNOWN"))) => {
-                        TestAnnounceOutcome::Refused(code)
-                    }
+                    Err(Error::Dht(
+                        code @ (bee_core::DhtError::WanMismatch | bee_core::DhtError::WanUnknown),
+                    )) => TestAnnounceOutcome::Refused(match code {
+                        bee_core::DhtError::WanMismatch => "DHT_WAN_MISMATCH",
+                        _ => "DHT_WAN_UNKNOWN",
+                    }),
                     Err(error) => TestAnnounceOutcome::Failed(error.to_string()),
                 },
             ));
@@ -2695,12 +2730,13 @@ impl Worker {
         if !batch_valid(generation, self.generation.load(Ordering::Acquire)) {
             return true;
         }
-        // Keep the stable refusal code instead of collapsing every failure into one label: the
-        // exact reason is what makes an announce diagnosable after the fact.
+        // Record a coarse refusal class; the exact typed reason stays in the error itself.
+        // Domain errors no longer carry stable short codes.
         let error = outcome.err().map(|error| match error {
+            Error::Dht(_) => "DHT_ANNOUNCE_FAILED",
+            Error::Discovery(_) => "DISCOVERY_ANNOUNCE_FAILED",
+            Error::PortMapping(_) => "PORT_MAPPING_ANNOUNCE_FAILED",
             Error::Invalid(code) => code,
-            Error::Transport(reason) => reason.code(),
-            Error::Rpc(failure) => failure.reason(),
             _ => "DISCOVERY_ANNOUNCE_FAILED",
         });
         self.publish_announce(generation, error);
@@ -2758,6 +2794,7 @@ impl Worker {
     fn command(&mut self, command: Command) -> Woke {
         match command {
             Command::Stop => Woke::Stop,
+            Command::Wake => Woke::Timeout,
             Command::Rotate(overlap) => Woke::Rotate(overlap),
             Command::ReplaceSeeds(seeds) => {
                 if self.seeds != seeds {
@@ -2831,7 +2868,7 @@ fn elapsed(start: Instant) -> u64 {
 /// Whether the actor really has the stop: a closed or absent actor has nothing left to cancel.
 fn stop_delivered(backend: Option<&Arc<DhtBackend>>) -> bool {
     match backend.map(|backend| backend.request_stop()) {
-        None | Some(Ok(())) | Some(Err(Error::Invalid("DHT_CLOSED"))) => true,
+        None | Some(Ok(())) | Some(Err(Error::Dht(bee_core::DhtError::Closed))) => true,
         Some(Err(_)) => false,
     }
 }
@@ -2967,10 +3004,10 @@ impl Node {
             return Err(Error::Invalid("DISCOVERY_ENABLED"));
         }
         if self.discovery_cleanup.is_some() {
-            return Err(Error::Invalid("DISCOVERY_CLEANUP_PENDING"));
+            return Err(Error::Discovery(bee_core::DiscoveryError::CleanupPending));
         }
         if !self.transports.require_hop_auth || self.transports.tcp_only {
-            return Err(Error::Invalid("DISCOVERY_UNSUPPORTED"));
+            return Err(Error::Discovery(bee_core::DiscoveryError::Unsupported));
         }
         let (local, native) = if let Some(permit) = &self.native_io.native {
             if permit.network_id() != trust.network
@@ -2983,7 +3020,7 @@ impl Node {
                 || !config.bootstrap_names.is_empty()
                 || !(1..=MAX_BOOTSTRAP).contains(&config.bootstrap.len())
             {
-                return Err(Error::Invalid("DISCOVERY_UNSUPPORTED"));
+                return Err(Error::Discovery(bee_core::DiscoveryError::Unsupported));
             }
             permit.check()?;
             let (local, source) = self.discovery_native_source(permit, config.source_socket)?;
@@ -3117,7 +3154,7 @@ impl Node {
         };
         if let Some(code) = diagnostic {
             self.stats.control_errors += 1;
-            self.record_drop(Error::Invalid(code));
+            self.record_drop_code(code, 1);
         }
         if let Some(outcome) = outcome {
             if let Err(error) = outcome {
@@ -3186,14 +3223,16 @@ impl Node {
             return Err(Error::Invalid("DISCOVERY_OVERLAP_MS_INVALID"));
         }
         let Some(discovery) = self.discovery.as_mut() else {
-            return Err(Error::Invalid("DISCOVERY_DISABLED"));
+            return Err(Error::Discovery(bee_core::DiscoveryError::Disabled));
         };
         discovery
             .control
             .try_send(Command::Rotate(overlap_ms))
             .map_err(|error| match error {
-                TrySendError::Full(_) => Error::Invalid("DISCOVERY_QUEUE_FULL"),
-                TrySendError::Disconnected(_) => Error::Invalid("DISCOVERY_WORKER_GONE"),
+                TrySendError::Full(_) => Error::Discovery(bee_core::DiscoveryError::QueueFull),
+                TrySendError::Disconnected(_) => {
+                    Error::Discovery(bee_core::DiscoveryError::WorkerGone)
+                }
             })
     }
 
@@ -3211,7 +3250,7 @@ impl Node {
         let discovery = self
             .discovery
             .as_mut()
-            .ok_or(Error::Invalid("DISCOVERY_DISABLED"))?;
+            .ok_or(Error::Discovery(bee_core::DiscoveryError::Disabled))?;
         if !discovery.dynamic_seeds {
             return Err(Error::Invalid("DISCOVERY_SEEDS_PINNED"));
         }
@@ -3220,8 +3259,10 @@ impl Node {
                 .control
                 .try_send(Command::ReplaceSeeds(seeds.clone()))
                 .map_err(|error| match error {
-                    TrySendError::Full(_) => Error::Invalid("DISCOVERY_QUEUE_FULL"),
-                    TrySendError::Disconnected(_) => Error::Invalid("DISCOVERY_WORKER_GONE"),
+                    TrySendError::Full(_) => Error::Discovery(bee_core::DiscoveryError::QueueFull),
+                    TrySendError::Disconnected(_) => {
+                        Error::Discovery(bee_core::DiscoveryError::WorkerGone)
+                    }
                 })?;
             discovery.seeds = seeds;
         }
@@ -3282,6 +3323,10 @@ impl Node {
             // Nothing is announced without a decision of this very tick.
             discovery.approve(now, candidate, &mut self.discovery_announcement_window);
             let generation = discovery.generation.load(Ordering::Acquire);
+            discovery
+                .admission
+                .recovery
+                .observe(self, &discovery.seeds, &discovery.control, now);
             // Cancellation and collision resolution remove the half-open without remote failure.
             for ((peer, address), attempt) in &mut discovery.admission.attempts {
                 if let Some((id, started_generation)) = attempt.inflight {
@@ -3343,7 +3388,7 @@ impl Node {
                         ))
                 {
                     self.stats.control_errors += 1;
-                    self.record_drop(Error::Invalid(code));
+                    self.record_drop_code(code, 1);
                 }
                 // A published address is never this Node's own listener: only the exact tuples this
                 // Node bound are skipped, so another Node on the same loopback address stays a
@@ -3360,9 +3405,7 @@ impl Node {
                                 if own_tuple(&own, address) {
                                     if discovery.report() {
                                         self.stats.control_errors += 1;
-                                        self.record_drop(Error::Invalid(
-                                            "DISCOVERED_NEIGHBOR_BAD_ADDRESS",
-                                        ));
+                                        self.record_drop_code("DISCOVERED_NEIGHBOR_BAD_ADDRESS", 1);
                                     }
                                     continue;
                                 }
@@ -3386,6 +3429,10 @@ impl Node {
                                             discovery
                                                 .admission
                                                 .started(seed, address, id, generation);
+                                            discovery
+                                                .admission
+                                                .recovery
+                                                .log_dial(seed, address, now, "started");
                                             if let Some(attempt) = discovery
                                                 .admission
                                                 .attempts
@@ -3396,7 +3443,9 @@ impl Node {
                                         }
                                     }
                                     Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))
-                                    | Err(Error::Invalid("DISCOVERED_NEIGHBOR_ALREADY_ACTIVE")) => {
+                                    | Err(Error::Discovery(
+                                        bee_core::DiscoveryError::AlreadyActive,
+                                    )) => {
                                         // No new dial started, so the reserved admission attempt is
                                         // returned instead of spending one of the three tries.
                                         discovery.admission.refund(seed, address, now);

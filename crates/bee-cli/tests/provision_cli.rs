@@ -50,10 +50,13 @@ fn host_config_rejects_bad_coexist_flags_before_writing() {
     let owned = OwnedDir::new("bee-host-config");
     let file = owned.path().join("host.toml");
     for (flags, error) in [
-        (&["--coexist-fwmark"][..], "BAD_PROVISION_ARGUMENTS"),
+        (
+            &["--coexist-fwmark"][..],
+            "The provisioning arguments are invalid",
+        ),
         (
             &["--coexist-fwmark", "0xg/0xff@10"],
-            "BAD_PROVISION_ARGUMENTS",
+            "The provisioning arguments are invalid",
         ),
         (&["--coexist-fwmark", "1/0@10"], "HOST_COEXIST_MARK"),
         (&["--coexist-fwmark", "1/0xfe@10"], "HOST_COEXIST_MARK"),
@@ -69,7 +72,7 @@ fn host_config_rejects_bad_coexist_flags_before_writing() {
         ),
         (
             &["--coexist-fwmark", "1/1@5100", "--coexist-fwmark"],
-            "BAD_PROVISION_ARGUMENTS",
+            "The provisioning arguments are invalid",
         ),
     ] {
         let output = bee_command()
@@ -227,7 +230,9 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
             now,
             0,
         ),
-        Err(bee_core::Error::Invalid("SELF_TICKET_MISMATCH"))
+        Err(bee_core::Error::Rpc(
+            bee_core::RpcFailure::SelfTicketMismatch
+        ))
     ));
     assert!(!wrong_sequence.exists());
     assert!(!wrong_sequence.with_extension("sequence.auth").exists());
@@ -681,11 +686,13 @@ fn the_option_form_refuses_bad_shapes_and_bounds() {
     for ((name, args), code, error) in malformed
         .into_iter()
         .map(|row| (row, 2, "BAD_ARGUMENTS"))
-        .chain(
-            bad_paths
-                .into_iter()
-                .map(|row| (row, 1, "PROVISION_FAILED: BAD_PROVISION_CONFIG")),
-        )
+        .chain(bad_paths.into_iter().map(|row| {
+            (
+                row,
+                1,
+                "PROVISION_FAILED: The provisioning configuration is invalid",
+            )
+        }))
     {
         let output = bee_command()
             .current_dir(dir)
@@ -805,19 +812,22 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
         values.extend([flag.to_owned(), format!("{address}:6000")]);
         let output = argv(&profile_arguments(&values, &dir.join("too-many.toml")));
         assert_eq!(output.status.code(), Some(1));
-        assert!(stderr(&output).contains("BAD_PROVISION_ARGUMENTS"));
+        assert!(stderr(&output).contains("The provisioning arguments are invalid"));
     }
 
     let path = dir.join("refused.toml");
     for (binds, error) in [
-        (&[PROFILE_BIND, PROFILE_BIND][..], "NETWORK_PROFILE_INVALID"),
+        (
+            &[PROFILE_BIND, PROFILE_BIND][..],
+            "The network profile is invalid",
+        ),
         (
             &["[2001:db8::1]:47817", "[2001:0db8:0:0:0:0:0:1]:47817"][..],
-            "NETWORK_PROFILE_INVALID",
+            "The network profile is invalid",
         ),
         (
             &[binds[0], binds[1], binds[2], binds[3], "192.168.50.6:47817"][..],
-            "BAD_PROVISION_ARGUMENTS",
+            "The provisioning arguments are invalid",
         ),
     ] {
         let output = argv(&profile_arguments(&options(binds), &path));
@@ -827,7 +837,7 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
             message.ends_with(&format!("PROVISION_FAILED: {error}")),
             "{message}"
         );
-        if error == "NETWORK_PROFILE_INVALID" {
+        if error == "The network profile is invalid" {
             assert!(
                 message.contains(&format!("{:?}", binds.last().unwrap())),
                 "{message}"
@@ -969,7 +979,10 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     let again = argv(&profile_arguments(&options, &profile));
     assert_eq!(again.status.code(), Some(1));
     assert!(again.stdout.is_empty());
-    assert_eq!(stderr(&again), "PROVISION_FAILED: NETWORK_PROFILE_EXISTS");
+    assert_eq!(
+        stderr(&again),
+        "PROVISION_FAILED: The network profile already exists"
+    );
     assert_eq!(bytes, fs::read(&profile).unwrap());
     // 生成的 profile 能被既有加载器接受：同一份 NetworkID 派生出的票据让 `join` 接受它。
     let member_ticket = dir.join("device.ticket");
@@ -1183,7 +1196,7 @@ fn a_network_profile_endpoint_may_name_a_host_the_join_loader_resolves() {
         assert_eq!(output.status.code(), Some(1), "{endpoint}");
         assert_eq!(
             stderr(&output),
-            "PROVISION_FAILED: NETWORK_PROFILE_INVALID",
+            "PROVISION_FAILED: The network profile is invalid",
             "{endpoint}"
         );
         assert!(!dir.join("refused.json").exists());
@@ -1224,7 +1237,7 @@ fn a_generated_network_profile_refuses_non_unicast_or_portless_addresses() {
         assert_eq!(output.status.code(), Some(1), "{bind}");
         let message = stderr(&output);
         assert!(
-            message.ends_with("PROVISION_FAILED: NETWORK_PROFILE_INVALID"),
+            message.ends_with("PROVISION_FAILED: The network profile is invalid"),
             "{bind}: {message}"
         );
         assert!(message.contains(&format!("{bind:?}")), "{bind}: {message}");

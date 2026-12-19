@@ -439,7 +439,7 @@ impl Bridge {
         let host = self
             .host
             .as_mut()
-            .ok_or(Error::Invalid("HOST_ROUTES_CONTEXT_REQUIRED"))?;
+            .ok_or(Error::Host(bee_core::HostError::HostRoutesContextRequired))?;
         host.refresh_owned_mtu(requested)
     }
 

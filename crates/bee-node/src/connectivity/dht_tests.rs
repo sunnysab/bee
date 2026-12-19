@@ -113,7 +113,7 @@ fn an_unknown_or_contradicting_wan_is_never_assumed() {
             6881,
             true,
         ),
-        Err(bee_core::Error::Invalid("DHT_WAN_MISMATCH"))
+        Err(bee_core::Error::Dht(bee_core::DhtError::WanMismatch))
     ));
     assert!(
         verify_announce(vote, confirmed, confirmed.port(), true).is_err(),
@@ -123,7 +123,9 @@ fn an_unknown_or_contradicting_wan_is_never_assumed() {
     // public announcement accepts only the mesh-socket observation, never the KRPC vote.
     assert!(matches!(
         verify_announce(vote, mesh, 6881, false),
-        Err(bee_core::Error::Invalid("DHT_MESH_ADDRESS_NOT_PERMITTED"))
+        Err(bee_core::Error::Dht(
+            bee_core::DhtError::MeshAddressNotPermitted
+        ))
     ));
 }
 

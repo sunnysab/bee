@@ -122,7 +122,7 @@ impl Node {
             || *parsed.network != bee_core::SessionScope::Member(self.trust.network).bytes()
             || *parsed.recipient != self.id()
         {
-            return Err(Error::Invalid("GUEST_INITIAL_CONTEXT"));
+            return Err(Error::Guest(bee_core::GuestError::InitialContext));
         }
         let bee_wire::guest::Initial {
             id,
@@ -164,7 +164,7 @@ impl Node {
         }
         let record = Record::decode(grant)?;
         if record.claims.kind != Kind::GuestGrant {
-            return Err(Error::Invalid("GUEST_GRANT_BINDING"));
+            return Err(Error::Guest(bee_core::GuestError::GrantBinding));
         }
         let descriptor = Grant::decode_body(&record.body, self.trust.network)?;
         let initial = guest_control::verify_initial(
@@ -216,7 +216,7 @@ impl Node {
         let mut policy = p.policy.clone();
         let record = Record::decode(&admission.grant)?;
         if record.claims.kind != Kind::GuestGrant || record.id()? != admission.grant_id {
-            return Err(Error::Invalid("GUEST_GRANT_BINDING"));
+            return Err(Error::Guest(bee_core::GuestError::GrantBinding));
         }
         if guests.accept_if(record, &e.members, wall, now, &mut charge)? == Apply::CapacityDenied {
             return Err(Error::Rpc(RpcFailure::GuestStateUnavailable));
@@ -244,7 +244,9 @@ impl Node {
                 }
                 Some(consent.local_service)
             }
-            _ => return Err(Error::Invalid("GUEST_CONSENT_PLACEMENT")),
+            _ => {
+                return Err(Error::Guest(bee_core::GuestError::ConsentPlacement));
+            }
         };
         let mut context = GuestVerifier::new(&mut guests, &e.members, &mut policy).authorize(
             admission.grant_id,

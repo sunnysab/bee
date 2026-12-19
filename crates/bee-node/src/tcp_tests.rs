@@ -305,7 +305,9 @@ fn abort_signed_at_protocol_time_zero_is_only_valid_at_time_zero() {
         // The same bytes are already expired for every fixture that shares WALL.
         assert!(matches!(
             Envelope::decode(frame.as_slice(), &nodes[2].trust, WALL),
-            Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"))
+            Err(Error::ControlState(
+                bee_core::ControlStateError::ExpiredOrBadSequence
+            ))
         ));
     }
 }
@@ -324,7 +326,9 @@ fn abort_at_the_shared_wall_verifies_and_keeps_expiry_and_signature_rules() {
     // The signed 60s lifetime is still enforced, exactly as before.
     assert!(matches!(
         Envelope::decode(abort.as_slice(), &nodes[2].trust, WALL + 301),
-        Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"))
+        Err(Error::ControlState(
+            bee_core::ControlStateError::ExpiredOrBadSequence
+        ))
     ));
     let mut tampered = abort;
     let last = tampered.len() - 1;
@@ -448,7 +452,7 @@ fn duplicate_or_late_abort_of_an_old_path_cannot_kill_a_ready_path() {
     };
     assert!(matches!(
         deliver(&mut nodes, 2, 1, &late, WALL, 200),
-        Err(Error::Invalid("STALE_GENERATION"))
+        Err(Error::Path(bee_core::PathError::StaleGeneration))
     ));
 
     // The READY path is untouched by either late control frame and still carries DATA.

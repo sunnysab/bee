@@ -233,7 +233,7 @@ mod tests {
                     highest = Some(highest.map_or(frame.counter, |high| high.max(frame.counter)));
                 }
                 // Fresh for its Path, but the shared window has already moved past it.
-                Err(Error::Invalid("REPLAY_OR_TOO_OLD")) => {
+                Err(Error::Session(crate::SessionError::ReplayOrTooOld)) => {
                     let high = highest.expect("a window drop needs a committed counter");
                     let gap = high.saturating_sub(frame.counter);
                     assert!(

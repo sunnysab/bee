@@ -5,7 +5,7 @@
 //! uses the same protected file rules as other local state.
 
 use bee_core::{
-    Error, NodeId, Result,
+    Error, NodeId, Result, StoreError,
     routing::{AdvertiseGroup, CidrPrefix, FloorRow, MAX_FLOORS},
 };
 use std::{
@@ -46,19 +46,20 @@ impl FloorStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
+        let corrupt = || Error::Store(StoreError::RouteFloorStoreCorrupt);
         let mut bytes = Vec::new();
         Read::by_ref(&mut file)
             .take(FLOOR_MAX_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() > FLOOR_MAX_BYTES || bytes.len() < 9 {
-            return Err(Error::Invalid("ROUTE_FLOOR_STORE_CORRUPT"));
+            return Err(corrupt());
         }
         if &bytes[..4] != FLOOR_MAGIC || bytes[4] != FLOOR_VERSION {
-            return Err(Error::Invalid("ROUTE_FLOOR_STORE_CORRUPT"));
+            return Err(corrupt());
         }
         let count = u32::from_be_bytes(bytes[5..9].try_into().expect("fixed count"));
         if count as usize > MAX_FLOORS || bytes.len() != 9 + count as usize * FLOOR_ROW {
-            return Err(Error::Invalid("ROUTE_FLOOR_STORE_CORRUPT"));
+            return Err(corrupt());
         }
         let mut rows = Vec::with_capacity(count as usize);
         for index in 0..count as usize {
@@ -70,15 +71,14 @@ impl FloorStore {
                 6 => IpAddr::V6(std::net::Ipv6Addr::from(
                     <[u8; 16]>::try_from(&row[2..18]).expect("fixed address"),
                 )),
-                _ => return Err(Error::Invalid("ROUTE_FLOOR_STORE_CORRUPT")),
+                _ => return Err(corrupt()),
             };
             let len = row[1];
             let group_len = usize::from(row[18]);
             if !(1..=32).contains(&group_len) {
-                return Err(Error::Invalid("ROUTE_FLOOR_STORE_CORRUPT"));
+                return Err(corrupt());
             }
-            let group = std::str::from_utf8(&row[19..19 + group_len])
-                .map_err(|_| Error::Invalid("ROUTE_FLOOR_STORE_CORRUPT"))?;
+            let group = std::str::from_utf8(&row[19..19 + group_len]).map_err(|_| corrupt())?;
             // One row keeps fixed columns, so the padding after the group is never a name.
             let advertiser: NodeId = row[51..83].try_into().expect("fixed advertiser");
             let sequence = u64::from_be_bytes(row[83..91].try_into().expect("fixed sequence"));

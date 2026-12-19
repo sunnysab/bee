@@ -1,112 +1,104 @@
 /// 治理提案、委托证明和节点授权的拒绝原因。仅缺少依赖时可等待治理同步。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{}", self.code())]
 pub enum GovernanceError {
+    #[error("expected rule is stale")]
     StaleRule,
+    #[error("expected rule is not a parent")]
     MissingRuleParent,
+    #[error("rule has been removed")]
     RuleRemoved,
+    #[error("unknown rule")]
     UnknownRule,
+    #[error("member has been removed")]
     MemberRemoved,
+    #[error("legacy group is forbidden")]
     LegacyGroupForbidden,
+    #[error("legacy groups require migration")]
     LegacyGroupsRequireMigration,
+    #[error("node default cannot be reverted")]
     NodeDefaultCannotRevert,
+    #[error("unknown member")]
     UnknownMember,
+    #[error("claim has been released")]
     ClaimReleased,
+    #[error("capability has already been revoked")]
     AlreadyRevoked,
+    #[error("record is not an ancestor")]
     NotAncestor,
+    #[error("previous record mismatch")]
     PreviousMismatch,
+    #[error("snapshot conflict")]
     SnapshotConflict,
+    #[error("snapshot is stale")]
     StaleSnapshot,
+    #[error("author issued conflicting records")]
     AuthorEquivocation,
+    #[error("root issued conflicting records")]
     RootEquivocation,
+    #[error("path policy version conflict")]
     PathVersionConflict,
+    #[error("firewall rule version conflict")]
     FirewallVersionConflict,
+    #[error("peering version conflict")]
     PeeringVersionConflict,
+    #[error("management is not enabled")]
     NotEnabled,
+    #[error("management is unavailable")]
     Unavailable,
+    #[error("management view is unavailable")]
     ViewUnavailable,
+    #[error("management dependency is missing")]
     MissingDependency,
+    #[error("invalid proof")]
     InvalidProof,
+    #[error("operation has already been submitted")]
     AlreadySubmitted,
+    #[error("member data access denied")]
     MemberDataDenied,
+    #[error("access denied by ACL")]
     AclDenied,
+    #[error("proof is required")]
     ProofRequired,
+    #[error("proof subject mismatch")]
     ProofSubjectMismatch,
+    #[error("proof depth exceeded")]
     ProofDepthExceeded,
+    #[error("capability has expired")]
     ExpiredCapability,
+    #[error("capability has been revoked")]
     RevokedCapability,
+    #[error("scope is forbidden")]
     ScopeForbidden,
+    #[error("scope escalation is forbidden")]
     ScopeEscalation,
+    #[error("mask escalation is forbidden")]
     MaskEscalation,
+    #[error("term escalation is forbidden")]
     TermEscalation,
+    #[error("management request denied")]
     Denied,
+    #[error("author is isolated")]
     AuthorIsolated,
+    #[error("required permission is missing")]
     MissingPermission,
+    #[error("invalid DNS domain")]
     DnsInvalidDomain,
+    #[error("invalid DNS name")]
     DnsInvalidName,
+    #[error("DNS name is reserved")]
     DnsNameReserved,
+    #[error("DNS name conflict")]
     DnsNameConflict,
+    #[error("DNS name is absent")]
     DnsNameAbsent,
+    #[error("DNS alias cycle detected")]
     DnsAliasCycle,
+    #[error("DNS alias limit exceeded")]
     DnsAliasLimit,
+    #[error("invalid DNS service")]
     DnsInvalidService,
+    #[error("DNS service limit exceeded")]
     DnsServiceLimit,
+    #[error("DNS configuration requires the root")]
     DnsRootRequired,
-}
-
-impl GovernanceError {
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::StaleRule => "MANAGEMENT_STALE_RULE_EXPECTED",
-            Self::MissingRuleParent => "MANAGEMENT_RULE_EXPECTED_NOT_PARENT",
-            Self::RuleRemoved => "MANAGEMENT_RULE_REMOVED",
-            Self::UnknownRule => "MANAGEMENT_UNKNOWN_RULE",
-            Self::MemberRemoved => "MANAGEMENT_MEMBER_REMOVED",
-            Self::LegacyGroupForbidden => "MANAGEMENT_LEGACY_GROUP_FORBIDDEN",
-            Self::LegacyGroupsRequireMigration => "MANAGEMENT_LEGACY_GROUPS_REQUIRE_MIGRATION",
-            Self::NodeDefaultCannotRevert => "MANAGEMENT_NODE_DEFAULT_CANNOT_REVERT",
-            Self::UnknownMember => "MANAGEMENT_UNKNOWN_MEMBER",
-            Self::ClaimReleased => "MANAGEMENT_CLAIM_RELEASED",
-            Self::AlreadyRevoked => "MANAGEMENT_CAPABILITY_REVOKED",
-            Self::NotAncestor => "MANAGEMENT_NOT_ANCESTOR",
-            Self::PreviousMismatch => "MANAGEMENT_PREVIOUS_MISMATCH",
-            Self::SnapshotConflict => "MANAGEMENT_SNAPSHOT_CONFLICT",
-            Self::StaleSnapshot => "MANAGEMENT_STALE_SNAPSHOT",
-            Self::AuthorEquivocation => "MANAGEMENT_AUTHOR_EQUIVOCATION",
-            Self::RootEquivocation => "MANAGEMENT_ROOT_EQUIVOCATION",
-            Self::PathVersionConflict => "PATH_POLICY_VERSION_CONFLICT",
-            Self::FirewallVersionConflict => "FIREWALL_RULE_VERSION_CONFLICT",
-            Self::PeeringVersionConflict => "PEERING_VERSION_CONFLICT",
-            Self::NotEnabled => "MANAGEMENT_NOT_ENABLED",
-            Self::Unavailable => "MANAGEMENT_UNAVAILABLE",
-            Self::ViewUnavailable => "MANAGEMENT_VIEW_UNAVAILABLE",
-            Self::MissingDependency => "MANAGEMENT_MISSING_DEPS",
-            Self::InvalidProof => "MANAGEMENT_BAD_PROOF",
-            Self::AlreadySubmitted => "MANAGEMENT_OP_RESUBMITTED",
-            Self::MemberDataDenied => "MANAGEMENT_MEMBER_DATA_DENIED",
-            Self::AclDenied => "MANAGEMENT_ACL_DENIED",
-            Self::ProofRequired => "MANAGEMENT_PROOF_REQUIRED",
-            Self::ProofSubjectMismatch => "MANAGEMENT_PROOF_SUBJECT",
-            Self::ProofDepthExceeded => "MANAGEMENT_PROOF_DEPTH",
-            Self::ExpiredCapability => "MANAGEMENT_EXPIRED_CAPABILITY",
-            Self::RevokedCapability => "MANAGEMENT_REVOKED_CAPABILITY",
-            Self::ScopeForbidden => "MANAGEMENT_SCOPE_FORBIDDEN",
-            Self::ScopeEscalation => "MANAGEMENT_SCOPE_ESCALATION",
-            Self::MaskEscalation => "MANAGEMENT_MASK_ESCALATION",
-            Self::TermEscalation => "MANAGEMENT_TERM_ESCALATION",
-            Self::Denied => "MANAGEMENT_DENIED",
-            Self::AuthorIsolated => "MANAGEMENT_AUTHOR_ISOLATED",
-            Self::MissingPermission => "MANAGEMENT_MISSING_PERMISSION",
-            Self::DnsInvalidDomain => "MANAGEMENT_DNS_INVALID_DOMAIN",
-            Self::DnsInvalidName => "MANAGEMENT_DNS_INVALID_NAME",
-            Self::DnsNameReserved => "MANAGEMENT_DNS_NAME_RESERVED",
-            Self::DnsNameConflict => "MANAGEMENT_DNS_NAME_CONFLICT",
-            Self::DnsNameAbsent => "MANAGEMENT_DNS_NAME_ABSENT",
-            Self::DnsAliasCycle => "MANAGEMENT_DNS_ALIAS_CYCLE",
-            Self::DnsAliasLimit => "MANAGEMENT_DNS_ALIAS_LIMIT",
-            Self::DnsInvalidService => "MANAGEMENT_DNS_INVALID_SERVICE",
-            Self::DnsServiceLimit => "MANAGEMENT_DNS_SERVICE_LIMIT",
-            Self::DnsRootRequired => "MANAGEMENT_DNS_ROOT_REQUIRED",
-        }
-    }
 }

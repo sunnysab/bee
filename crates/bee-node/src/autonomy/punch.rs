@@ -522,7 +522,7 @@ pub(crate) struct DirectProbeEvent {
     pub(crate) at_ms: u64,
     pub(crate) stage: &'static str,
     pub(crate) verified: bool,
-    pub(crate) error: Option<&'static str>,
+    pub(crate) error: Option<String>,
 }
 
 pub(crate) struct RelayPunchEvent {
@@ -531,7 +531,7 @@ pub(crate) struct RelayPunchEvent {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) at_ms: u64,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) outcome: &'static str,
+    pub(crate) outcome: String,
 }
 
 /// Diagnostic projection only. No credentials, Cookie, Ticket or packet contents.
@@ -675,7 +675,7 @@ impl Node {
     ) -> Result<Payload> {
         let (sequence, mut entries) = self
             .punch_entries(wall, now)
-            .ok_or(Error::Invalid("PUNCH_NO_PUBLICATION"))?;
+            .ok_or(Error::Punch(bee_core::PunchError::NoPublication))?;
         entries.truncate(max);
         // A still-valid older signed version of this node's own record may stand in for this
         // round's reference. The entries above are always the current ones.
@@ -684,11 +684,11 @@ impl Node {
         let r = p
             .rounds
             .get_mut(&peer)
-            .ok_or(Error::Invalid("PUNCH_CANCELLED"))?;
+            .ok_or(Error::Punch(bee_core::PunchError::Cancelled))?;
         // Keep this round's offer reference stable, but always use current signed endpoints.
         let announcement = *r.announcement.get_or_insert(reference);
         if announcement > sequence {
-            return Err(Error::Invalid("PUNCH_NO_PUBLICATION"));
+            return Err(Error::Punch(bee_core::PunchError::NoPublication));
         }
         Ok(Payload::Punch {
             id,
@@ -886,7 +886,7 @@ impl Node {
             let id = bee_core::random()?;
             let p = &mut self.enrollment.as_mut().expect("enabled").autonomy.punch;
             if p.rounds.len() >= MAX_PEERS && !p.rounds.contains_key(&peer) {
-                return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
+                return Err(Error::Punch(bee_core::PunchError::ResourceLimited));
             }
             p.rounds.insert(
                 peer,
@@ -929,7 +929,7 @@ impl Node {
                         )
                     })
             })
-            .ok_or(Error::Invalid("NO_PUNCH_PAIR"))?;
+            .ok_or(Error::Punch(bee_core::PunchError::NoPair))?;
         let (id, request) = {
             let r = self
                 .enrollment
@@ -1004,7 +1004,7 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         if !self.punch_pair_permitted(peer, pair, wall, now) {
-            return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+            return Err(Error::Punch(bee_core::PunchError::Unsolicited));
         }
         {
             let p = &self.enrollment.as_ref().expect("enabled").autonomy.punch;
@@ -1012,9 +1012,9 @@ impl Node {
                 .rounds
                 .get(&peer)
                 .filter(|round| round.id == id && round.deadline > now)
-                .ok_or(Error::Invalid("PUNCH_CANCELLED"))?;
+                .ok_or(Error::Punch(bee_core::PunchError::Cancelled))?;
             if !round.sent.contains(&pair) && round.sent.len() >= MAX_PAIRS {
-                return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
+                return Err(Error::Punch(bee_core::PunchError::ResourceLimited));
             }
         }
         let endpoint = pair.endpoint();
@@ -1316,18 +1316,18 @@ impl Node {
             unreachable!()
         };
         if !matches!(*phase, 0 | 1 | PUNCH_FINAL_REQUEST) {
-            return Err(Error::Invalid("PUNCH_UDP_ONLY"));
+            return Err(Error::Punch(bee_core::PunchError::UdpOnly));
         }
         self.check_member_lease(e.origin, now, false)?;
         self.check_member_lease(e.recipient, now, false)?;
         self.check_member_lease(self.id(), now, false)?;
         self.check_discovery_management(e.origin, wall, now)?;
         if *expires <= wall || *expires > wall.saturating_add(24) {
-            return Err(Error::Invalid("PUNCH_EXPIRED"));
+            return Err(Error::Punch(bee_core::PunchError::Expired));
         }
         if e.recipient != self.id() {
             if !self.trust.member(&self.id())?.relay || !self.management_relay_allowed(now) {
-                return Err(Error::Invalid("RELAY_DENIED"));
+                return Err(Error::Access(bee_core::AccessError::RelayDenied));
             }
             let next = self.route_next(e.recipient)?;
             if next == ingress {
@@ -1339,7 +1339,7 @@ impl Node {
                     self.relay_punch_wait(e.origin, *announcement, next, wall, now)
             {
                 self.hold_punch(raw, e, ingress, (wall, now), None)?;
-                self.record_relay_punch(e.id, now, reason);
+                self.record_relay_punch(e.id, now, reason.to_string());
                 return Ok(Vec::new());
             }
             let result = self.forward_punch(raw, e.recipient, next, now);
@@ -1352,11 +1352,11 @@ impl Node {
                 && let Some(epoch) = self.neighbor_epoch(next)
             {
                 self.hold_punch(raw, e, ingress, (wall, now), Some(epoch))?;
-                self.record_relay_punch(e.id, now, "egress_rate_queued");
+                self.record_relay_punch(e.id, now, "egress_rate_queued".to_string());
                 return Ok(Vec::new());
             }
             result?;
-            self.record_relay_punch(e.id, now, "submitted");
+            self.record_relay_punch(e.id, now, "submitted".to_string());
             return Ok(Vec::new());
         }
         let mut directory = None;
@@ -1368,8 +1368,10 @@ impl Node {
             now,
             Some(&mut directory),
         );
-        if matches!(check, Err(Error::Invalid("PUNCH_NO_ANNOUNCEMENT")))
-            && let Some(enrollment) = &mut self.enrollment
+        if matches!(
+            check,
+            Err(Error::Punch(bee_core::PunchError::NoAnnouncement))
+        ) && let Some(enrollment) = &mut self.enrollment
         {
             let state = &mut enrollment.autonomy;
             let record = state.topology.node_record(&e.origin, wall, now);
@@ -1421,7 +1423,7 @@ impl Node {
                 .is_some_and(|r| r.deadline <= now && r.remote != Some((*id, *generation)));
         if !p.rounds.contains_key(&e.origin) || fresh_request {
             if *phase != 0 || (p.rounds.len() >= MAX_PEERS && !p.rounds.contains_key(&e.origin)) {
-                return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+                return Err(Error::Punch(bee_core::PunchError::Unsolicited));
             }
             p.rounds.insert(
                 e.origin,
@@ -1450,20 +1452,20 @@ impl Node {
         }
         let r = p.rounds.get_mut(&e.origin).unwrap();
         if r.deadline <= now {
-            return Err(Error::Invalid("PUNCH_EXPIRED"));
+            return Err(Error::Punch(bee_core::PunchError::Expired));
         }
         if *phase == 1 {
             if r.id != *id {
-                return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+                return Err(Error::Punch(bee_core::PunchError::Unsolicited));
             }
             r.acknowledged = true;
         } else {
             let remote = Some((*id, *generation));
             if *phase == PUNCH_FINAL_REQUEST && r.remote != remote {
-                return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+                return Err(Error::Punch(bee_core::PunchError::Unsolicited));
             }
             if r.remote.is_some() && r.remote != remote {
-                return Err(Error::Invalid("PUNCH_CONFLICT"));
+                return Err(Error::Punch(bee_core::PunchError::Conflict));
             }
             r.remote = remote;
             r.remote_final |= *phase == PUNCH_FINAL_REQUEST;
@@ -1530,11 +1532,11 @@ impl Node {
         retry_epoch: Option<bee_core::EpochId>,
     ) -> Result<()> {
         if e.hop_limit <= 1 {
-            return Err(Error::Invalid("CONTROL_TTL"));
+            return Err(Error::ControlState(bee_core::ControlStateError::Ttl));
         }
-        let epoch = self
-            .neighbor_epoch(ingress)
-            .ok_or(Error::Invalid("PUNCH_REQUIRES_AUTHENTICATED_INGRESS"))?;
+        let epoch = self.neighbor_epoch(ingress).ok_or(Error::Punch(
+            bee_core::PunchError::RequiresAuthenticatedIngress,
+        ))?;
         let Payload::Punch {
             id,
             generation,
@@ -1569,7 +1571,7 @@ impl Node {
         }
         // Refuse instead of evicting an already accepted frame; the sender retries on its own credit.
         if p.deferred.len() >= MAX_DEFERRED {
-            return Err(Error::Invalid("PUNCH_RELAY_LIMITED"));
+            return Err(Error::Punch(bee_core::PunchError::RelayLimited));
         }
         let expires = e.expires.min(*expires);
         p.deferred.push_back(Deferred {
@@ -1598,7 +1600,7 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         if !self.trust.member(&self.id())?.relay || !self.management_relay_allowed(now) {
-            return Err(Error::Invalid("RELAY_DENIED"));
+            return Err(Error::Access(bee_core::AccessError::RelayDenied));
         }
         if self.route_next(recipient)? != expected {
             return Err(Error::Invalid("NO_CONTROL_ROUTE"));
@@ -1699,7 +1701,7 @@ impl Node {
                 continue;
             }
             match self.forward_punch(&frame.bytes, frame.recipient, next, now) {
-                Ok(()) => self.record_relay_punch(envelope.id, now, "submitted"),
+                Ok(()) => self.record_relay_punch(envelope.id, now, "submitted".to_string()),
                 Err(Error::Transport(bee_core::TransportError::NativeRateLimited))
                     if frame.egress_retry.is_none() && self.neighbor_epoch(next).is_some() =>
                 {
@@ -1713,7 +1715,7 @@ impl Node {
                         .punch
                         .deferred
                         .push_back(frame);
-                    self.record_relay_punch(envelope.id, now, "egress_rate_queued");
+                    self.record_relay_punch(envelope.id, now, "egress_rate_queued".to_string());
                 }
                 Err(error) => {
                     self.record_relay_punch_error(envelope.id, now, &error);
@@ -1741,18 +1743,19 @@ impl Node {
         if let Some(observed) = observed_directory {
             *observed = current.map(|(sequence, hints)| (sequence, hints.len()));
         }
-        let (sequence, hints) = current.ok_or(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))?;
+        let (sequence, hints) =
+            current.ok_or(Error::Punch(bee_core::PunchError::NoAnnouncement))?;
         if announcement > sequence || hints.is_empty() {
-            return Err(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"));
+            return Err(Error::Punch(bee_core::PunchError::NoAnnouncement));
         }
         let record = self
             .enrollment
             .as_ref()
             .and_then(|e| e.autonomy.topology.node_record(&peer, wall, now))
             .filter(|record| announcement <= record.sequence)
-            .ok_or(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))?;
+            .ok_or(Error::Punch(bee_core::PunchError::NoAnnouncement))?;
         let Body::Node { endpoints, .. } = &record.body else {
-            return Err(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"));
+            return Err(Error::Punch(bee_core::PunchError::NoAnnouncement));
         };
         // Verify the signed offer; Directory and source-tuple guards separately restrict IO.
         for entry in entries {
@@ -1761,7 +1764,7 @@ impl Node {
                 hint.address == address
                     && matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
             }) {
-                return Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"));
+                return Err(Error::Punch(bee_core::PunchError::UnannouncedEndpoint));
             }
         }
         Ok(())
@@ -1813,14 +1816,7 @@ impl Node {
             if events.len() == DIRECT_PROBE_EVENT_LIMIT {
                 events.pop_front();
             }
-            let error = match &result {
-                Ok(()) => None,
-                Err(Error::Wire(_)) => Some("wire"),
-                Err(Error::Control(_)) => Some("control"),
-                Err(Error::Noise(_)) => Some("noise"),
-                Err(Error::Io(_)) => Some("io"),
-                Err(error) => Some(error.code()),
-            };
+            let error = result.as_ref().err().map(|error| error.to_string());
             events.push_back(DirectProbeEvent {
                 peer,
                 message_id: frame.header.message_id,
@@ -1862,22 +1858,22 @@ impl Node {
         let p = &self
             .enrollment
             .as_ref()
-            .ok_or(Error::Invalid("PUNCH_UNSOLICITED"))?
+            .ok_or(Error::Punch(bee_core::PunchError::Unsolicited))?
             .autonomy
             .punch;
         let r = p
             .rounds
             .get(&peer)
-            .ok_or(Error::Invalid("PUNCH_UNSOLICITED"))?;
+            .ok_or(Error::Punch(bee_core::PunchError::Unsolicited))?;
         *stage = "scope";
         if frame.network != &bee_core::SessionScope::Member(self.trust.network).bytes()
             || frame.recipient != &self.id()
         {
-            return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+            return Err(Error::Punch(bee_core::PunchError::Unsolicited));
         }
         *stage = "deadline";
         if r.deadline <= now || *expires <= wall || *expires > wall.saturating_add(24) {
-            return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+            return Err(Error::Punch(bee_core::PunchError::Unsolicited));
         }
         if *phase == 2 && r.remote != Some((*id, *generation)) {
             *stage = match r.remote {
@@ -1885,11 +1881,11 @@ impl Node {
                 Some((remote_id, _)) if remote_id != *id => "id_mismatch",
                 Some(_) => "generation_mismatch",
             };
-            return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+            return Err(Error::Punch(bee_core::PunchError::Unsolicited));
         }
         if *phase == 3 && (r.id != *id || pair.is_none_or(|pair| !r.sent.contains(&pair))) {
             *stage = "transaction";
-            return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+            return Err(Error::Punch(bee_core::PunchError::Unsolicited));
         }
         *stage = "binding";
         let binding_ok = pair.is_some_and(|pair| {
@@ -1908,7 +1904,7 @@ impl Node {
                 })
         });
         if !binding_ok {
-            return Err(Error::Invalid("PUNCH_UNSOLICITED"));
+            return Err(Error::Punch(bee_core::PunchError::Unsolicited));
         }
         let pair = pair.expect("binding checked");
         *stage = "authorization";
@@ -1927,7 +1923,7 @@ impl Node {
             .autonomy
             .directory
             .current(&peer, now)
-            .ok_or(Error::Invalid("PUNCH_NO_ANNOUNCEMENT"))?;
+            .ok_or(Error::Punch(bee_core::PunchError::NoAnnouncement))?;
         // 对称 NAT 的端口可能随目的地变化，实际地址仍需经过回程挑战验证。
         if !hints
             .iter()
@@ -1935,11 +1931,11 @@ impl Node {
             || self.local_binding(endpoint.address)
             || !self.autonomy_udp_permitted(peer, endpoint.address)
         {
-            return Err(Error::Invalid("PUNCH_UNANNOUNCED_ENDPOINT"));
+            return Err(Error::Punch(bee_core::PunchError::UnannouncedEndpoint));
         }
         *stage = "resource";
         if !r.sent.contains(&pair) && r.sent.len() >= MAX_PAIRS {
-            return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
+            return Err(Error::Punch(bee_core::PunchError::ResourceLimited));
         }
         // One peer's unvalidated probe cannot consume unbounded public-key work.
         self.admission.signature(now)?;
@@ -1980,7 +1976,7 @@ impl Node {
                 if (!r.responses.contains_key(&pair) && r.responses.len() >= 4)
                     || r.responses.get(&pair).copied().unwrap_or(0) >= 3
                 {
-                    return Err(Error::Invalid("PUNCH_RESOURCE_LIMITED"));
+                    return Err(Error::Punch(bee_core::PunchError::ResourceLimited));
                 }
                 *r.responses.entry(pair).or_default() += 1;
                 r.id
@@ -2049,12 +2045,14 @@ impl Node {
                         && o.socket == pair.local_socket
                         && o.generation == pair.generation
                 })
-                .ok_or(Error::Invalid("PUNCH_DRIFT_CHALLENGE_UNVERIFIABLE"))?;
+                .ok_or(Error::Punch(
+                    bee_core::PunchError::DriftChallengeUnverifiable,
+                ))?;
             if drift_challenge != Some(observation.challenge) {
-                return Err(Error::Invalid("PUNCH_DRIFT_CHALLENGE_MISMATCH"));
+                return Err(Error::Punch(bee_core::PunchError::DriftChallengeMismatch));
             }
         } else if drift_challenge.is_some() {
-            return Err(Error::Invalid("PUNCH_DRIFT_CHALLENGE_UNEXPECTED"));
+            return Err(Error::Punch(bee_core::PunchError::DriftChallengeUnexpected));
         }
         // The signed proof is final. It is committed before any retryable authentication setup.
         round.proved.insert(pair);
@@ -2124,12 +2122,7 @@ impl Node {
         now: u64,
         error: &Error,
     ) {
-        let outcome = match error {
-            Error::Invalid(reason) => reason,
-            Error::Transport(reason) => reason.code(),
-            Error::Io(_) => "IO_ERROR",
-            _ => "RELAY_ERROR",
-        };
+        let outcome = error.to_string();
         self.record_relay_punch(message_id, now, outcome);
     }
 
@@ -2342,7 +2335,7 @@ impl Node {
         })
     }
 
-    fn record_relay_punch(&mut self, message_id: [u8; 16], now: u64, outcome: &'static str) {
+    fn record_relay_punch(&mut self, message_id: [u8; 16], now: u64, outcome: String) {
         let Some(e) = self.enrollment.as_mut() else {
             return;
         };

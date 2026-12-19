@@ -1,5 +1,29 @@
 //! 发布者协调：互认邻接、可撤回订阅、从叶到根安装及确认切换。
 use super::*;
+use bee_path::multicast::PlanError;
+
+fn plan_failure(error: PlanError) -> Error {
+    match error {
+        PlanError::InvalidInput(violation) => protocol_error("multicast plan", violation.code()),
+        PlanError::PublisherUnauthorized | PlanError::ReceiverUnauthorized { .. } => {
+            Error::Multicast(MulticastError::Unauthorized)
+        }
+        PlanError::AuthorizationExpired
+        | PlanError::DeadlineExceeded { .. }
+        | PlanError::SpreadExceeded { .. } => Error::Multicast(MulticastError::Expired),
+        PlanError::DepthLimitExceeded { .. }
+        | PlanError::AdjacencyLimitExceeded { .. }
+        | PlanError::SourceCapacityInsufficient
+        | PlanError::ReceiverCapacityInsufficient { .. }
+        | PlanError::AggregateCapacityInsufficient
+        | PlanError::CapacityOverflow => Error::Multicast(MulticastError::Capacity),
+        PlanError::PublisherUnavailable
+        | PlanError::ReceiverUnavailable { .. }
+        | PlanError::NoReceivers
+        | PlanError::TopologyDisconnected { .. }
+        | PlanError::SearchExhausted => Error::Multicast(MulticastError::Unavailable),
+    }
+}
 
 struct Capacity {
     boot: EpochId,
@@ -41,7 +65,7 @@ pub(super) struct Distribution {
     participants: BTreeSet<NodeId>,
     retry: u64,
     timeout: u64,
-    rejected: Option<&'static str>,
+    rejected: Option<MulticastError>,
 }
 impl Distribution {
     fn retire(&self, m: &mut State, k: SessionKey, out: &mut Outbox) {
@@ -98,11 +122,11 @@ impl Distribution {
         now: u64,
         out: &mut Outbox,
     ) -> Result<bool> {
-        if let Some(code) = self.rejected {
-            return Err(Error::Invalid(code));
+        if let Some(error) = self.rejected.clone() {
+            return Err(Error::Multicast(error));
         }
         if self.timeout <= now || self.expires <= now {
-            return Err(Error::Invalid("MC_INSTALL_TIMEOUT"));
+            return Err(Error::Multicast(MulticastError::Expired));
         }
         if self.activated == self.participants {
             return Ok(true);
@@ -191,9 +215,9 @@ pub(super) struct Source {
 impl Source {
     pub fn new(k: SessionKey) -> Result<Self> {
         let instance = PublisherInstance::new(k.publisher, k.instance)
-            .map_err(|e| Error::Invalid(e.code()))?;
+            .map_err(|e| Error::Multicast(MulticastError::from(e)))?;
         let leases = SubscriptionLeaseTable::new(Default::default(), instance)
-            .map_err(|e| Error::Invalid(e.code()))?;
+            .map_err(|e| Error::Multicast(MulticastError::from(e)))?;
         Ok(Self {
             leases,
             capacity: BTreeMap::new(),
@@ -293,7 +317,7 @@ impl Source {
         let instance = self.leases.instance();
         let lease_key = |s: &Subscription| -> Result<SubscriptionKey> {
             if cap.boot != s.subscriber_boot || !k.group.is_multicast() {
-                return Err(Error::Invalid("MC_STALE_BOOT"));
+                return Err(Error::Multicast(MulticastError::Stale));
             }
             Ok(SubscriptionKey {
                 network: k.network,
@@ -319,7 +343,7 @@ impl Source {
                 && relay_bps <= egress_bps =>
             {
                 if !self.capacity.contains_key(&peer) && self.capacity.len() >= MAX_PEERS {
-                    return Err(Error::Invalid("MC_CAPACITY_LIMIT"));
+                    return Err(Error::Multicast(MulticastError::Capacity));
                 }
                 self.capacity.insert(
                     peer,
@@ -349,7 +373,7 @@ impl Source {
                         .count()
                         >= 16
                 {
-                    return Err(Error::Invalid("MC_LINK_LIMIT"));
+                    return Err(Error::Multicast(MulticastError::Capacity));
                 }
                 self.links.insert(
                     (peer, *other),
@@ -368,7 +392,10 @@ impl Source {
                 sources,
             } if subscribe => {
                 if *exclude && bee_core::multicast::authorization::is_ssm_group(k.group) {
-                    return Err(Error::Invalid("MC_SSM_INCLUDE_REQUIRED"));
+                    return Err(protocol_error(
+                        "multicast subscribe",
+                        "SSM requires an include filter",
+                    ));
                 }
                 let key = lease_key(subscription)?;
                 let set = sources.iter().copied().collect();
@@ -393,7 +420,7 @@ impl Source {
                         },
                         now,
                     )
-                    .map_err(|e| Error::Invalid(e.code()))?;
+                    .map_err(MulticastError::from)?;
                 if !previous {
                     self.changed = now;
                 }
@@ -411,12 +438,12 @@ impl Source {
                         deadline(*lease_ms),
                         now,
                     )
-                    .map_err(|e| Error::Invalid(e.code()))?;
+                    .map_err(MulticastError::from)?;
             }
             Message::Withdraw(s) => {
                 self.leases
                     .withdraw(&instance, cap.boot, &lease_key(s)?, s.version, now)
-                    .map_err(|e| Error::Invalid(e.code()))?;
+                    .map_err(MulticastError::from)?;
                 self.changed = now;
             }
             Message::Ready {
@@ -429,13 +456,13 @@ impl Source {
                     .pending
                     .as_mut()
                     .filter(|p| p.version == *version && p.timeout > now)
-                    .ok_or(Error::Invalid("MC_STALE_READY"))?;
+                    .ok_or(Error::Multicast(MulticastError::Stale))?;
                 let a = p
                     .assignments
                     .get_mut(&(*tree, peer))
-                    .ok_or(Error::Invalid("MC_UNKNOWN_BRANCH"))?;
+                    .ok_or(Error::Multicast(MulticastError::Unavailable))?;
                 if a.ready.label != 0 && (a.ready.label != *label || a.ready.until <= now) {
-                    return Err(Error::Invalid("MC_STALE_READY"));
+                    return Err(Error::Multicast(MulticastError::Stale));
                 }
                 a.ready = Confirmation {
                     label: *label,
@@ -450,9 +477,12 @@ impl Source {
                     .filter(|p| {
                         p.version == *version && p.timeout > now && p.participants.contains(&peer)
                     })
-                    .ok_or(Error::Invalid("MC_STALE_ACTIVATE"))?;
+                    .ok_or(Error::Multicast(MulticastError::Stale))?;
                 if !p.assignments.values().all(|a| a.ready.until > now) {
-                    return Err(Error::Invalid("MC_EARLY_ACTIVATE"));
+                    return Err(protocol_error(
+                        "multicast activate",
+                        "confirmation is incomplete",
+                    ));
                 }
                 p.activated.insert(peer);
             }
@@ -469,11 +499,11 @@ impl Source {
                     .active
                     .as_mut()
                     .filter(|p| p.version == *version)
-                    .ok_or(Error::Invalid("MC_STALE_FEEDBACK"))?;
+                    .ok_or(Error::Multicast(MulticastError::Stale))?;
                 let branch = p
                     .assignments
                     .get_mut(&(*tree, peer))
-                    .ok_or(Error::Invalid("MC_STALE_FEEDBACK"))?;
+                    .ok_or(Error::Multicast(MulticastError::Stale))?;
                 let counter = p.counters[usize::from(*tree)];
                 let sent = counter > branch.last_counter;
                 branch.last_counter = counter;
@@ -481,7 +511,7 @@ impl Source {
                 if sent && *delivered_bytes == 0 {
                     let since = *branch.empty_since.get_or_insert(now);
                     if now.saturating_sub(since) >= 1_000 {
-                        return Err(Error::Invalid("MC_BRANCH_NO_DELIVERY"));
+                        return Err(Error::Multicast(MulticastError::DeliveryFailed));
                     }
                 } else {
                     branch.empty_since = None;
@@ -493,21 +523,21 @@ impl Source {
                     .feedback(*tree, peer, *delivered_bytes, drops, *queue_ms, now);
             }
             Message::Reject { reason, .. } => {
-                let code = if *reason == bee_wire::control::multicast::REJECT_CAPACITY {
-                    "MC_RESERVATION_REJECTED"
+                let rejection = if *reason == bee_wire::control::multicast::REJECT_CAPACITY {
+                    MulticastError::Reservation(bee_core::ReservationFailure::Capacity)
                 } else {
-                    "MC_PEER_REJECTED"
+                    MulticastError::Rejected
                 };
                 if let Some(p) = self
                     .pending
                     .as_mut()
                     .filter(|p| p.participants.contains(&peer))
                 {
-                    p.rejected = Some(code);
+                    p.rejected = Some(rejection.clone());
                 }
-                return Err(Error::Invalid(code));
+                return Err(Error::Multicast(rejection));
             }
-            _ => return Err(Error::Invalid("MC_CONTROL_DENIED")),
+            _ => return Err(Error::Multicast(MulticastError::Unauthorized)),
         }
         Ok(())
     }
@@ -522,8 +552,9 @@ impl Source {
         let version = self
             .version
             .checked_add(1)
-            .ok_or(Error::Invalid("MC_VERSION_EXHAUSTED"))?;
-        let epoch = u32::try_from(version).map_err(|_| Error::Invalid("MC_EPOCH_EXHAUSTED"))?;
+            .ok_or(Error::Multicast(MulticastError::Exhausted))?;
+        let epoch =
+            u32::try_from(version).map_err(|_| Error::Multicast(MulticastError::Exhausted))?;
         let expires = now.saturating_add(u64::from(PLAN_LEASE));
         let mut nodes = BTreeMap::new();
         let mut relays = BTreeSet::new();
@@ -640,18 +671,16 @@ impl Source {
                 now_ms: now,
                 input_revision: version,
             };
-            plan_udp_multicast(&input)
-                .map_err(|e| Error::Invalid(e.code()))?
-                .trees
+            plan_udp_multicast(&input).map_err(plan_failure)?.trees
         } else {
             if receivers.len() > 16 {
-                return Err(Error::Invalid("MC_BROADCAST_LIMIT"));
+                return Err(Error::Multicast(MulticastError::Capacity));
             }
             let mut children = Vec::new();
             for &id in &receivers {
                 let edge = self
                     .edge(m, node, k, k.publisher, id, now)
-                    .ok_or(Error::Invalid("MC_BROADCAST_EDGE"))?;
+                    .ok_or(Error::Multicast(MulticastError::NeighborUnavailable))?;
                 children.push(MulticastChild {
                     node: id,
                     transport: if edge.ipv6 {
@@ -679,12 +708,12 @@ impl Source {
         let mut reserve = 0u64;
         let mut scheduler =
             Scheduler::new(&trees.iter().map(|t| t.rate_bps).collect::<Vec<_>>(), now)
-                .map_err(|_| Error::Invalid("MC_BAD_RATES"))?;
+                .map_err(|_| protocol_error("multicast scheduler", "invalid tree rates"))?;
         for (i, t) in trees.iter().enumerate() {
             let rate = u64::try_from(
                 (u128::from(t.rate_bps) * u128::from(wire)).div_ceil(u128::from(payload)),
             )
-            .map_err(|_| Error::Invalid("MC_OVERFLOW"))?;
+            .map_err(|_| Error::Multicast(MulticastError::Capacity))?;
             let children = |id: NodeId| -> Vec<Link> {
                 t.branches
                     .get(&id)
@@ -736,7 +765,7 @@ impl Source {
         let key = ContentKey::generate()?;
         m.reservations
             .reserve(k, version, reserve, 0, expires, now)
-            .map_err(|_| Error::Invalid("MC_SOURCE_LIMIT"))?;
+            .map_err(reservation_error)?;
         self.version = version;
         Ok(Distribution {
             version,
@@ -769,9 +798,7 @@ impl Source {
         now: u64,
         out: &mut Outbox,
     ) -> Result<()> {
-        self.leases
-            .expire(now)
-            .map_err(|e| Error::Invalid(e.code()))?;
+        self.leases.expire(now).map_err(MulticastError::from)?;
         self.capacity.retain(|id, c| {
             c.expires > now && m.peers.get(id).is_some_and(|cap| cap.boot == c.boot)
         });
@@ -821,7 +848,7 @@ impl Source {
                     }
                     m.reservations
                         .activate(k, p.version, now)
-                        .map_err(|_| Error::Invalid("MC_CUTOVER_FAILED"))?;
+                        .map_err(reservation_error)?;
                     if let Some(old) = self.active.take() {
                         old.retire(m, k, out);
                     }

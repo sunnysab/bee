@@ -79,7 +79,7 @@ impl NetworkProfile {
         let identity = identity::load(&self.identity_file)?;
         let ticket = Ticket::decode(&protected(&self.ticket_file, TICKET_LEN)?)?;
         if ticket.claims.subject != identity.public() || ticket.claims.revoked {
-            return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
+            return Err(Error::Rpc(bee_core::RpcFailure::SelfTicketMismatch));
         }
         let network = ticket.claims.network;
         ticket.verify(network, &self.authorities, wall)?;

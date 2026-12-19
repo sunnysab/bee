@@ -58,11 +58,11 @@ impl Node {
         let m = self
             .multicast
             .as_deref()
-            .ok_or(Error::Invalid("MC_DISABLED"))?;
+            .ok_or(Error::Multicast(MulticastError::Disabled))?;
         let edge = m
             .children(g, now)
             .and_then(|links| links.iter().find(|l| l.peer == next))
-            .ok_or(Error::Invalid("MC_EXPIRED_BRANCH"))?;
+            .ok_or(Error::Multicast(MulticastError::Expired))?;
         let (current, cap, budget) = m.link(self, next, now)?;
         let frame = Frame::decode(bytes, budget.into())?;
         if ep != current
@@ -70,7 +70,7 @@ impl Node {
             || frame.label != edge.label
             || !m.allowed(self, g.key, now)
         {
-            return Err(Error::Invalid("MC_STALE_BRANCH"));
+            return Err(Error::Multicast(MulticastError::Stale));
         }
         if g.relay {
             if !self.mc_allowed(&m.config, &g.key, self.id(), Role::Relay, now)
@@ -78,7 +78,7 @@ impl Node {
                     .into_iter()
                     .any(|r| self.mc_allowed(&m.config, &g.key, next, r, now))
             {
-                return Err(Error::Invalid("MC_RELAY_REVOKED"));
+                return Err(Error::Multicast(MulticastError::Revoked));
             }
         } else {
             let s = &m.sources[&g.key];
@@ -87,7 +87,7 @@ impl Node {
                 .as_ref()
                 .is_some_and(|p| p.live(m, self, g.key, s, now))
             {
-                return Err(Error::Invalid("MC_SOURCE_REVOKED"));
+                return Err(Error::Multicast(MulticastError::Revoked));
             }
         }
         Ok(())
@@ -114,7 +114,7 @@ impl Node {
             .and_then(|m| m.children(g, now))
             .map_or(0, <[Link]>::len);
         if n == 0 {
-            return Err(Error::Invalid("MC_NO_CHILD"));
+            return Err(Error::Multicast(MulticastError::Unavailable));
         }
         let mut success = false;
         for i in 0..n {
@@ -122,20 +122,20 @@ impl Node {
                 let m = self
                     .multicast
                     .as_deref()
-                    .ok_or(Error::Invalid("MC_DISABLED"))?;
+                    .ok_or(Error::Multicast(MulticastError::Disabled))?;
                 let link = m
                     .children(g, now)
                     .and_then(|c| c.get(i))
-                    .ok_or(Error::Invalid("MC_BRANCH_REMOVED"))?;
+                    .ok_or(Error::Multicast(MulticastError::Unavailable))?;
                 let (ep, cap, _) = m.link(self, link.peer, now)?;
                 if cap.epoch != link.adjacency_epoch {
-                    return Err(Error::Invalid("MC_STALE_HOP"));
+                    return Err(Error::Multicast(MulticastError::Stale));
                 }
                 let hop = &self
                     .session_engine
                     .hop_keys
                     .get(&(link.peer, cap.epoch))
-                    .ok_or(Error::Invalid("MC_UNKNOWN_HOP"))?
+                    .ok_or(Error::Multicast(MulticastError::Unavailable))?
                     .send;
                 bytes[2..4].copy_from_slice(&link.label.to_be_bytes());
                 let tag = hop.tag_multicast(&bytes, g.version, g.tree)?;
@@ -158,7 +158,7 @@ impl Node {
         if success {
             Ok(())
         } else {
-            Err(Error::Invalid("MC_SEND_FAILED"))
+            Err(Error::Multicast(MulticastError::DeliveryFailed))
         }
     }
     pub(crate) fn multicast_publish(&mut self, packet: &[u8], _wall: u64, now: u64) -> Result<()> {
@@ -169,7 +169,7 @@ impl Node {
         let m = self
             .multicast
             .as_deref()
-            .ok_or(Error::Invalid("MC_DISABLED"))?;
+            .ok_or(Error::Multicast(MulticastError::Disabled))?;
         let k = m.local_key(self, ip.source(), ip.destination());
         if !m.allowed(self, k, now)
             || ip.protocol() != 17
@@ -179,19 +179,22 @@ impl Node {
                 .is_none_or(|(_, port)| port != m.config.port)
             || packet[if ip.source().is_ipv4() { 8 } else { 7 }] == 0
         {
-            return Err(Error::Invalid("MC_PUBLISH_DENIED"));
+            return Err(Error::Multicast(MulticastError::Unauthorized));
         }
         let s = m
             .sources
             .get(&k)
-            .ok_or(Error::Invalid("MC_NO_PUBLICATION"))?;
-        let p = s.active.as_ref().ok_or(Error::Invalid("MC_NO_PLAN"))?;
+            .ok_or(Error::Multicast(MulticastError::Unavailable))?;
+        let p = s
+            .active
+            .as_ref()
+            .ok_or(Error::Multicast(MulticastError::Unavailable))?;
         if !p.live(m, self, k, s, now)
             || p.receivers
                 .iter()
                 .any(|&id| !self.mc_packet_allowed(&k, id, packet, now))
         {
-            return Err(Error::Invalid("MC_PACKET_DENIED"));
+            return Err(Error::Multicast(MulticastError::Unauthorized));
         }
         let len = packet.len() + OVERHEAD;
         let mask = p.budgets.iter().enumerate().fold(0u16, |bits, (i, b)| {
@@ -204,26 +207,26 @@ impl Node {
         let m = self.multicast.as_mut().unwrap();
         if mask == 0 {
             m.stats.too_large += 1;
-            return Err(Error::Invalid("MC_FRAME_TOO_LARGE"));
+            return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
         }
         let s = m.sources.get_mut(&k).unwrap();
         if !k.group.is_multicast() && (!m.broadcast.admit(len, now) || !s.broadcast.admit(len, now))
         {
-            return Err(Error::Invalid("MC_BROADCAST_LIMIT"));
+            return Err(Error::Multicast(MulticastError::Capacity));
         }
         let p = s.active.as_mut().unwrap();
         let tree = p
             .scheduler
             .select(packet.len(), mask, now)
-            .ok_or(Error::Invalid("MC_TREES_STALLED"))?;
+            .ok_or(Error::Multicast(MulticastError::Capacity))?;
         let pace = &mut p.pacing[usize::from(tree)];
         pace.rate = p.scheduler.safe_rate(tree).div_ceil(8);
         if !pace.take(packet.len(), now) {
-            return Err(Error::Invalid("MC_SOURCE_RATE_LIMIT"));
+            return Err(Error::Multicast(MulticastError::Capacity));
         }
         let counter = &mut p.counters[usize::from(tree)];
         let sequence = bee_wire::multicast::sequence(tree, *counter + 1)
-            .ok_or(Error::Invalid("MC_SEQUENCE_LIMIT"))?;
+            .ok_or(Error::Multicast(MulticastError::Exhausted))?;
         *counter += 1;
         let body = p.key.seal(
             &self.identity,
@@ -247,20 +250,23 @@ impl Node {
         let m = self
             .multicast
             .as_deref()
-            .ok_or(Error::Invalid("MC_DISABLED"))?;
+            .ok_or(Error::Multicast(MulticastError::Disabled))?;
         let (endpoint, cap, budget) = m.link(self, peer, now)?;
         let frame = Frame::decode(bytes, budget.into())?;
         let &(k, v, tree) = m
             .labels
             .get(&frame.label)
-            .ok_or(Error::Invalid("MC_UNKNOWN_LABEL"))?;
+            .ok_or(Error::Multicast(MulticastError::Unavailable))?;
         let p = m
             .participants
             .get(&k)
             .and_then(|s| s.active.as_ref())
             .filter(|p| p.version == v && p.epoch == frame.content_epoch && p.expires > now)
-            .ok_or(Error::Invalid("MC_INACTIVE"))?;
-        let row = p.rows.get(&tree).ok_or(Error::Invalid("MC_NO_TREE"))?;
+            .ok_or(Error::Multicast(MulticastError::Unavailable))?;
+        let row = p
+            .rows
+            .get(&tree)
+            .ok_or(Error::Multicast(MulticastError::Unavailable))?;
         if endpoint != ep
             || row.parent.peer != peer
             || row.parent.adjacency_epoch != cap.epoch
@@ -269,20 +275,26 @@ impl Node {
             || !m.allowed(self, k, now)
             || (peer != k.publisher && !self.mc_allowed(&m.config, &k, peer, Role::Relay, now))
         {
-            return Err(Error::Invalid("MC_BAD_INGRESS"));
+            return Err(protocol_error(
+                "multicast ingress",
+                "endpoint, label, budget, or authorization mismatch",
+            ));
         }
         let counter = frame.sequence & bee_wire::multicast::COUNTER_MAX;
         if frame.sequence >> bee_wire::multicast::COUNTER_BITS != u64::from(tree) {
-            return Err(Error::Invalid("MC_TREE_MISMATCH"));
+            return Err(protocol_error(
+                "multicast tree",
+                "sequence tree does not match the label",
+            ));
         }
         if !p.samples[&tree].replay.allows(counter) {
-            return Err(Error::Invalid("MC_REPLAY"));
+            return Err(Error::Multicast(MulticastError::Replay));
         }
         let hop = self
             .session_engine
             .hop_keys
             .get(&(peer, cap.epoch))
-            .ok_or(Error::Invalid("MC_UNKNOWN_HOP"))?;
+            .ok_or(Error::Multicast(MulticastError::Unavailable))?;
         hop.receive.verify_multicast(bytes, v, tree)?;
         let ctx = context(k, v, tree);
         let public = &self.trust.member(&k.publisher)?.public;
@@ -307,12 +319,12 @@ impl Node {
             && (!m.broadcast.admit(bytes.len(), now)
                 || !participant.broadcast.admit(bytes.len(), now))
         {
-            return Err(Error::Invalid("MC_BROADCAST_LIMIT"));
+            return Err(Error::Multicast(MulticastError::Capacity));
         }
         let p = participant.active.as_mut().unwrap();
         let sample = p.samples.get_mut(&tree).unwrap();
         if !sample.replay.commit(counter) {
-            return Err(Error::Invalid("MC_REPLAY"));
+            return Err(Error::Multicast(MulticastError::Replay));
         }
         m.stats.received += 1;
         sample.gaps.observe(counter);
@@ -333,7 +345,7 @@ impl Node {
                 .is_some_and(|gate| gate.take(cost, now))
             {
                 sample.rate_drops = sample.rate_drops.saturating_add(1);
-                return Err(Error::Invalid("MC_BRANCH_RATE_LIMIT"));
+                return Err(Error::Multicast(MulticastError::Capacity));
             }
             let mut body = Vec::with_capacity(bytes.len());
             body.extend_from_slice(&bytes[..bytes.len() - bee_wire::HOP_TAG_LEN]);

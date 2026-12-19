@@ -8,6 +8,7 @@ mod operations;
 mod peering;
 
 use self::client::Client;
+use super::error::CliError;
 use bee_core::management::{OpId, ResourceId};
 use bee_node::management_rpc::{ActionDto, decode};
 use serde_json::json;
@@ -19,63 +20,12 @@ use std::{
 };
 
 const BAD: &str = "MANAGEMENT_BAD_ARGUMENTS";
-const RESPONSE: &str = "MANAGEMENT_BAD_RESPONSE";
 const TIMEOUT: u32 = 30_000;
-use bee_node::CONTROL_REQUEST_LIMIT as REQUEST_LIMIT;
 type Result<T, E = CliError> = std::result::Result<T, E>;
 
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-struct CliError(String, u8);
-
-impl From<&str> for CliError {
-    fn from(value: &str) -> Self {
-        Self(value.into(), if value == BAD { 2 } else { 1 })
-    }
-}
-impl From<bee::ClientError> for CliError {
-    fn from(error: bee::ClientError) -> Self {
-        let (message, code) = super::endpoint::client_failure(error);
-        Self(message, code)
-    }
-}
-impl From<bee_core::Error> for CliError {
-    fn from(value: bee_core::Error) -> Self {
-        if let bee_core::Error::Capacity(reason) = &value {
-            use bee::CapacityError::*;
-            let hint = match *reason {
-                Governance(bee::CapacityKind::Table(table)) => {
-                    format!("治理表 {} 已满，请核对当前配置。", table.name())
-                }
-                Governance(_) => "治理存储空间不足，请查看节点状态中的容量和停写原因。".to_owned(),
-                NetworkConfig => {
-                    "网络配置超过容量，请核对成员、地址预留和报文规则数量。".to_owned()
-                }
-                AddressState | AddressStore => {
-                    "地址状态空间不足，请核对声明和保留的历史记录。".to_owned()
-                }
-                AddressOwners => "可用的地址持有人名额已满。".to_owned(),
-                GuestLeases => "访客租约已满，请核对现有租约和有效期。".to_owned(),
-            };
-            return Self(format!("{value}  {hint}"), 1);
-        }
-        let exit = match &value {
-            bee::Error::Governance(_) => 3,
-            bee::Error::Identifier(_) => 2,
-            bee::Error::OutcomeUnknown { .. } => 4,
-            _ => 1,
-        };
-        let message = match super::diagnostic::hint(value.code()) {
-            Some(hint) => format!("{value}  {hint}"),
-            None => value.to_string(),
-        };
-        Self(message, exit)
-    }
-}
-impl From<std::io::Error> for CliError {
-    fn from(value: std::io::Error) -> Self {
-        Self(value.to_string(), 1)
-    }
+/// 管理命令统一的参数错误出口。
+fn bad() -> CliError {
+    CliError::bad_arguments(BAD)
 }
 
 struct Args<'a> {
@@ -112,17 +62,18 @@ impl<'a> Args<'a> {
     }
 
     fn connection(&mut self) -> Result<super::endpoint::Connection> {
+        let instance = self
+            .take("--instance")
+            .map(str::parse)
+            .transpose()
+            .map_err(
+                |source: bee::network_registry::SelectionError| CliError::InvalidValue { source },
+            )?;
         Ok(super::endpoint::Connection {
             admin_key: self.take("--admin-key").map(PathBuf::from),
             endpoint: super::Endpoint {
                 socket: self.take("--socket").map(PathBuf::from),
-                instance: self
-                    .take("--instance")
-                    .map(str::parse)
-                    .transpose()
-                    .map_err(|error: bee::network_registry::SelectionError| {
-                        CliError(error.to_string(), 2)
-                    })?,
+                instance,
             },
             json: self.flag("--json"),
         })
@@ -135,7 +86,7 @@ impl<'a> Args<'a> {
         self.options.remove(key)
     }
     fn get(&mut self, key: &str) -> Result<&'a str> {
-        Ok(self.take(key).ok_or(BAD)?)
+        self.take(key).ok_or_else(bad)
     }
     fn flag(&mut self, key: &str) -> bool {
         self.switches.remove(key)
@@ -146,7 +97,7 @@ impl<'a> Args<'a> {
             .map(|value| -> Result<u8> {
                 let limit: u8 = number(value)?;
                 if !(1..=100).contains(&limit) {
-                    return Err(BAD.into());
+                    return Err(bad());
                 }
                 Ok(limit)
             })
@@ -157,13 +108,13 @@ impl<'a> Args<'a> {
         if self.switches.is_empty() && self.options.is_empty() {
             Ok(())
         } else {
-            Err(BAD.into())
+            Err(bad())
         }
     }
 }
 
 fn number<T: std::str::FromStr>(value: &str) -> Result<T> {
-    value.parse().map_err(|_| BAD.into())
+    value.parse().map_err(|_| bad())
 }
 fn timeout(args: &mut Args<'_>) -> Result<u32> {
     let value = args
@@ -172,34 +123,34 @@ fn timeout(args: &mut Args<'_>) -> Result<u32> {
         .transpose()?
         .unwrap_or(TIMEOUT);
     if value > TIMEOUT {
-        return Err(BAD.into());
+        return Err(bad());
     }
     Ok(value)
 }
 fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let (file, _) = match bee_local_config::open_readonly(path) {
         Ok(file) => file,
-        Err(bee_local_config::ConfigError::Invalid(_)) => return Err(BAD.into()),
-        Err(bee_local_config::ConfigError::Io(error)) => return Err(error.into()),
+        Err(bee_local_config::ConfigError::Invalid(_)) => return Err(bad()),
+        Err(bee_local_config::ConfigError::Io(source)) => return Err(CliError::Io { source }),
     };
     read_limited(file, limit)
 }
 
 fn read_limited(mut file: std::fs::File, limit: usize) -> Result<Vec<u8>> {
     if !file.metadata()?.is_file() {
-        return Err(BAD.into());
+        return Err(bad());
     }
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > limit {
-        return Err(CliError("MANAGEMENT_INPUT_TOO_LARGE".into(), 2));
+        return Err(CliError::bad_arguments("MANAGEMENT_INPUT_TOO_LARGE"));
     }
     Ok(bytes)
 }
 
-fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
+fn run_command(client: &Client, mut args: Args<'_>) -> anyhow::Result<()> {
     let words = std::mem::take(&mut args.words);
     match words.as_slice() {
         ["config", "get"] => {
@@ -259,7 +210,7 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             return client.peers(words[1] == "paths");
         }
         ["node", "disconnect", node] => {
-            let peer = decode::<32>(node).map_err(|_| BAD)?;
+            let peer = decode::<32>(node).map_err(|_| bad())?;
             args.finish()?;
             let result = Client::value(&client.rpc.node().disconnect(&peer)?)?;
             return client.output_mutation(&result);
@@ -275,7 +226,7 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
                 Path::new(path),
                 64 * 1024,
             )?)
-            .map_err(|_| BAD)?;
+            .map_err(|_| bad())?;
             let generation = match generation {
                 Some(generation) => generation,
                 None => client.rpc.config().get()?.generation,
@@ -308,7 +259,7 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
                 Some(value) => {
                     let seq = number::<u64>(value)?;
                     if seq.to_string() != value {
-                        return Err(BAD.into());
+                        return Err(bad().into());
                     }
                     Some(seq)
                 }
@@ -337,9 +288,9 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
             Client::value(&client.rpc.guest().status(resource.as_bytes())?)?
         }
         ["acl", "evaluate", subject, resource] => {
-            let subject = decode::<32>(subject).map_err(|_| BAD)?;
+            let subject = decode::<32>(subject).map_err(|_| bad())?;
             let (resource, target_node) = if let Some(node) = resource.strip_prefix("node:") {
-                let destination = decode(node).map_err(|_| BAD)?;
+                let destination = decode(node).map_err(|_| bad())?;
                 let id = bee_core::management::node_resource(&destination);
                 (id, Some(destination))
             } else {
@@ -412,18 +363,26 @@ fn run_command(client: &Client, mut args: Args<'_>) -> Result<()> {
 pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
     let mut args = Args::from_matches(matches);
     if matches!(command, "observation" | "transit-issue") {
-        return exit(args.connection().and_then(|connection| match command {
-            "transit-issue" => peering::issue(connection, &mut args),
-            "observation" => peering::observe(connection, &mut args),
-            _ => unreachable!(),
-        }));
+        let result = args
+            .connection()
+            .map_err(anyhow::Error::from)
+            .and_then(|connection| match command {
+                "transit-issue" => peering::issue(connection, &mut args),
+                "observation" => peering::observe(connection, &mut args),
+                _ => unreachable!(),
+            });
+        return exit(result);
     }
-    exit(args.client().and_then(|client| match command {
-        "approve" | "transit-approve" | "transit-revoke" => {
-            governance::mutate(&client, &mut args, &["peering", command])
-        }
-        _ => Err(BAD.into()),
-    }))
+    exit(
+        args.client()
+            .map_err(anyhow::Error::from)
+            .and_then(|client| match command {
+                "approve" | "transit-approve" | "transit-revoke" => {
+                    governance::mutate(&client, &mut args, &["peering", command])
+                }
+                _ => Err(bad().into()),
+            }),
+    )
 }
 
 fn multicast_resource(mut args: Args<'_>) -> Result<()> {
@@ -434,7 +393,7 @@ fn multicast_resource(mut args: Args<'_>) -> Result<()> {
         "publish" => MulticastRole::Publish,
         "subscribe" => MulticastRole::Subscribe,
         "relay" => MulticastRole::Relay,
-        _ => return Err(BAD.into()),
+        _ => return Err(bad()),
     };
     let domain: u32 = number(args.get("--domain")?)?;
     let group: IpAddr = number(args.get("--group")?)?;
@@ -454,7 +413,7 @@ fn multicast_resource(mut args: Args<'_>) -> Result<()> {
                 || matches!(source, IpAddr::V4(address) if address.is_broadcast())
         })
     {
-        return Err(BAD.into());
+        return Err(bad());
     }
     let resource = grant_resource(role, domain, group, source);
     if json {
@@ -478,18 +437,19 @@ pub(super) fn dispatch(matches: &clap::ArgMatches) -> ExitCode {
         return epoch::dispatch(action, args);
     }
     if domain == "acl" && action == "multicast-resource" {
-        return exit(multicast_resource(args));
+        return exit(multicast_resource(args).map_err(anyhow::Error::from));
     }
     args.words.splice(..0, [domain, action]);
-    exit(args.client().and_then(|client| run_command(&client, args)))
+    exit(
+        args.client()
+            .map_err(anyhow::Error::from)
+            .and_then(|client| run_command(&client, args)),
+    )
 }
 
-fn exit(result: Result<()>) -> ExitCode {
+fn exit(result: anyhow::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(CliError(message, code)) => {
-            eprintln!("{message}");
-            ExitCode::from(code)
-        }
+        Err(error) => super::error::report_anyhow(&error),
     }
 }

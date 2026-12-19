@@ -39,7 +39,12 @@ impl Node {
             #[cfg(target_os = "linux")]
             Payload::Multicast(control) => {
                 if !udp_arrival || e.origin != ingress || e.recipient != self.id() || endpoint.tcp {
-                    return Err(Error::Invalid("MC_NOT_DIRECT"));
+                    return Err(Error::Multicast(bee_core::MulticastError::Decode(
+                        bee_core::DecodeError::InvalidValue {
+                            field: "multicast control",
+                            reason: "requires direct UDP ingress",
+                        },
+                    )));
                 }
                 self.receive_multicast_control(e, control, wall, now)?;
                 Ok(Vec::new())
@@ -49,7 +54,9 @@ impl Node {
                 if !self.live(now).contains(&ingress)
                     || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
-                    return Err(Error::Invalid("PUNCH_REQUIRES_AUTHENTICATED_INGRESS"));
+                    return Err(Error::Punch(
+                        bee_core::PunchError::RequiresAuthenticatedIngress,
+                    ));
                 }
                 let result = self.receive_punch(e, ingress, address, raw, wall, now);
                 if e.recipient != self.id()

@@ -41,7 +41,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
     let mut identities = Vec::new();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Invalid("CLOCK"))?
+        .map_err(|_| Error::Rpc(bee_core::RpcFailure::ProvisionClock))?
         .as_secs();
     let mut members = Vec::new();
     let mut owner_public = None;

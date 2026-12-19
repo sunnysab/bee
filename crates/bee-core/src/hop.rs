@@ -1,6 +1,6 @@
 //! HopAuth primitives. Derivation alone does not authenticate a Neighbor.
 use crate::replay::Replay;
-use crate::{EpochId, Error, NetworkId, NodeId, PathId, Result, SessionScope};
+use crate::{EpochId, Error, NetworkId, NodeId, PathId, Result, SessionError, SessionScope};
 use bee_wire::{HOP_TAG_LEN, MIN_LEN};
 use ctutils::CtEq;
 use hkdf::Hkdf;
@@ -212,7 +212,12 @@ impl HopKey {
             || tree >= 16
             || frame_without_hop_tag.len() + HOP_TAG_LEN > bee_wire::DATA_FRAME_MAX
         {
-            return Err(Error::Invalid("BAD_MULTICAST_HOP_CONTEXT"));
+            return Err(Error::Multicast(crate::MulticastError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "multicast hop context",
+                    reason: "plan, tree, or frame limit out of range",
+                },
+            )));
         }
         // Structural validation expects the complete frame. Avoid allocating by
         // checking the fixed header and minimum protected content here.
@@ -222,7 +227,12 @@ impl HopKey {
             || frame_without_hop_tag[2..4] == [0, 0]
             || frame_without_hop_tag[4..8] == [0, 0, 0, 0]
         {
-            return Err(Error::Invalid("BAD_MULTICAST_FRAME"));
+            return Err(Error::Multicast(crate::MulticastError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "multicast frame",
+                    reason: "malformed multicast data frame",
+                },
+            )));
         }
         let tag = mac(
             &self.key,
@@ -244,12 +254,19 @@ impl HopKey {
     pub fn verify_multicast(&self, whole_frame: &[u8], plan: u64, tree: u8) -> Result<()> {
         let (frame, tag) = whole_frame
             .split_at_checked(whole_frame.len().saturating_sub(HOP_TAG_LEN))
-            .ok_or(Error::Invalid("BAD_HOP_TAG_LENGTH"))?;
+            .ok_or_else(|| {
+                Error::Multicast(crate::MulticastError::Decode(
+                    crate::DecodeError::InvalidValue {
+                        field: "multicast hop tag",
+                        reason: "frame is shorter than the hop tag",
+                    },
+                ))
+            })?;
         let expected = self.tag_multicast(frame, plan, tree)?;
         if expected.as_slice().ct_eq(tag).into() {
             Ok(())
         } else {
-            Err(Error::Invalid("BAD_HOP_MAC"))
+            Err(Error::Multicast(crate::MulticastError::HopAuthentication))
         }
     }
 
@@ -335,7 +352,7 @@ impl IngressAuth {
     ) -> Result<usize> {
         let (len, counter) = self.authenticate(wire, checked)?;
         if !self.replay.commit(counter) {
-            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
+            return Err(Error::Session(SessionError::ReplayOrTooOld));
         }
         Ok(len)
     }
@@ -345,7 +362,7 @@ impl IngressAuth {
     pub fn preview(&self, wire: &[u8]) -> Result<usize> {
         let (len, counter) = self.authenticate(wire, None)?;
         if !self.replay.allows(counter) {
-            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
+            return Err(Error::Session(SessionError::ReplayOrTooOld));
         }
         Ok(len)
     }
@@ -510,7 +527,7 @@ mod tests {
         assert!(auth.verify(&wire).is_ok());
         assert!(matches!(
             auth.preview(&wire),
-            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+            Err(Error::Session(SessionError::ReplayOrTooOld))
         ));
         assert_eq!(wire, original);
     }

@@ -13,6 +13,7 @@ use super::{
 use crate::{
     Node, REBIND_MAX_ENDPOINTS,
     experiment::{WALL, ipv4, path, pump, session},
+    telemetry::DropReason,
 };
 use bee_core::RpcFailure;
 use bee_core::{
@@ -823,7 +824,7 @@ fn announce_fixture(bootstrap: &[SocketAddrV4], key: [u8; 20], mesh: SocketAddrV
         announcer.lookup(key)?;
         match announcer.announce(key, mesh) {
             Ok(()) => Ok(true),
-            Err(Error::Invalid("DHT_WAN_UNKNOWN")) => Ok(false),
+            Err(Error::Dht(bee_core::DhtError::WanUnknown)) => Ok(false),
             Err(error) => Err(error),
         }
     });
@@ -1009,19 +1010,13 @@ fn a_missing_or_foreign_secret_never_authorizes_a_lookup() -> Result<()> {
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline
-            && !nodes[0]
-                .stats
-                .drop_reasons
-                .contains_key("DISCOVERY_SECRET_MISSING")
+            && !nodes[0].stats.drop_reasons.contains_key(&DropReason::Other)
         {
             std::thread::sleep(Duration::from_millis(100));
             pump(&mut nodes, 0)?;
         }
         assert!(
-            nodes[0]
-                .stats
-                .drop_reasons
-                .contains_key("DISCOVERY_SECRET_MISSING"),
+            nodes[0].stats.drop_reasons.contains_key(&DropReason::Other),
             "no record error recorded (foreign={foreign})"
         );
         // An address is not an identity: without the protected key nothing is even attempted.
@@ -1071,10 +1066,7 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
         pump(&mut nodes, 0)?;
         assert!(nodes[0].transports.neighbors.is_empty());
         assert!(nodes[0].path_runtime.routes.is_empty());
-        Ok(nodes[0]
-            .stats
-            .drop_reasons
-            .contains_key("DISCOVERY_LOOKUP_EMPTY"))
+        Ok(nodes[0].stats.drop_reasons.contains_key(&DropReason::Other))
     })?;
     assert!(
         lookup_empty,
@@ -1196,21 +1188,12 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
     nodes[0].enable_discovery(config, runtime.handle())?;
     assert!(nodes[0].discovery_enabled());
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline
-        && !nodes[0]
-            .stats
-            .drop_reasons
-            .contains_key("DHT_BOOTSTRAP_UNRESOLVED")
+    while Instant::now() < deadline && !nodes[0].stats.drop_reasons.contains_key(&DropReason::Other)
     {
         std::thread::sleep(Duration::from_millis(10));
         pump(&mut nodes, 0)?;
     }
-    assert!(
-        nodes[0]
-            .stats
-            .drop_reasons
-            .contains_key("DHT_BOOTSTRAP_UNRESOLVED")
-    );
+    assert!(nodes[0].stats.drop_reasons.contains_key(&DropReason::Other));
     assert!(nodes[0].discovery_local_addr().is_none());
     assert_eq!(nodes[0].transports.neighbors[&b_id].configured.len(), 1);
     assert!(!nodes[0].transports.neighbors[&b_id].dynamic);

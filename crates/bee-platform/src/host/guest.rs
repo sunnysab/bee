@@ -2,7 +2,7 @@
 use super::{TIMEOUT, policy::Config, resource};
 use crate::tun;
 use bee_core::{
-    Error, Result,
+    Error, HostError, Result,
     routing::CidrPrefix,
     service::leaf::{Endpoint, Mapping},
 };
@@ -97,13 +97,13 @@ fn run(program: &'static str, arguments: &[String]) -> Result<()> {
             return if status.success() {
                 Ok(())
             } else {
-                Err(Error::Invalid("GUEST_OWNED_NETWORK_COMMAND_FAILED"))
+                Err(Error::Host(HostError::GuestOwnedNetworkCommandFailed))
             };
         }
         if start.elapsed() >= Duration::from_millis(500) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(Error::Invalid("GUEST_OWNED_NETWORK_COMMAND_TIMEOUT"));
+            return Err(Error::Host(HostError::GuestOwnedNetworkCommandTimeout));
         }
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -150,7 +150,7 @@ impl Device {
         // SAFETY: the interface name is a static NUL-terminated C string.
         let index = unsafe { libc::if_nametoindex(c"bee-guest0".as_ptr()) };
         if index == 0 {
-            return Err(Error::Invalid("GUEST_TUN_LOST"));
+            return Err(Error::Host(HostError::GuestTunLost));
         }
         Ok(Self {
             netns: (ns.dev(), ns.ino()),
@@ -165,7 +165,7 @@ impl Device {
     fn check(self) -> Result<()> {
         let live = Self::current()?;
         if self.netns != live.netns || self.index != live.index {
-            return Err(Error::Invalid("GUEST_TUN_LOST"));
+            return Err(Error::Host(HostError::GuestTunLost));
         }
         Ok(())
     }

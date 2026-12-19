@@ -14,6 +14,7 @@ use crate::{
         test_fixtures,
     },
     experiment::{WALL, ipv4, path, pump, session},
+    telemetry::DropReason,
 };
 use bee_core::{Error, Result, identity::Identity};
 use std::{
@@ -113,7 +114,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     for _ in 0..3 {
         nodes[1].poll(WALL, now)?;
         assert_eq!(
-            nodes[1].stats.drop_reasons.get("DISCOVERY_LOOKUP_EMPTY"),
+            nodes[1].stats.drop_reasons.get(&DropReason::Other),
             Some(&1)
         );
     }

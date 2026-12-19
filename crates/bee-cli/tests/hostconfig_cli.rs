@@ -63,46 +63,41 @@ fn missing_extra_or_relative_arguments_fail_before_any_file_is_written() {
     let output = host_config(dir);
     let output = output.as_str();
     let member = dir.join("member.toml").to_string_lossy().into_owned();
-    // 每个用例自带一份期望错误码；形状由 `host-config` 后面的参数决定。
+    // 参数形状本身被拒时的期望文本；形状由 `host-config` 后面的参数决定。
+    const BAD_ARGUMENTS: &str = "The provisioning arguments are invalid";
     for (arguments, expected) in [
         // 没有任何参数：连输出路径都没有。
-        (&[][..], "BAD_PROVISION_ARGUMENTS"),
+        (&[][..], BAD_ARGUMENTS),
         // 选项缺值。
-        (&["--prefix"][..], "BAD_PROVISION_ARGUMENTS"),
+        (&["--prefix"][..], BAD_ARGUMENTS),
         // 未知选项。
-        (
-            &["--unknown", "value", output][..],
-            "BAD_PROVISION_ARGUMENTS",
-        ),
+        (&["--unknown", "value", output][..], BAD_ARGUMENTS),
         // 输出路径之后仍须提供完整的选项值。
-        (&[output, "--prefix"][..], "BAD_PROVISION_ARGUMENTS"),
+        (&[output, "--prefix"][..], BAD_ARGUMENTS),
         // 两个位置参数。
-        (&[output, output][..], "BAD_PROVISION_ARGUMENTS"),
+        (&[output, output][..], BAD_ARGUMENTS),
         // 缺 `--prefix` 的值之后还跟着位置参数。
-        (
-            &["--tun-name", "bee", output, "extra"][..],
-            "BAD_PROVISION_ARGUMENTS",
-        ),
+        (&["--tun-name", "bee", output, "extra"][..], BAD_ARGUMENTS),
         // 相对输出路径在参数阶段就被拒。
-        (&["host.toml"][..], "BAD_PROVISION_CONFIG"),
+        (
+            &["host.toml"][..],
+            "The provisioning configuration is invalid",
+        ),
         // 已移除指定成员配置的参数。
         (
             &["--member-config", "member.toml", output][..],
-            "BAD_PROVISION_ARGUMENTS",
+            BAD_ARGUMENTS,
         ),
         // 旧参数即使给出完整的绝对路径也应被拒绝。
         (
             &["--member-config", member.as_str(), output][..],
-            "BAD_PROVISION_ARGUMENTS",
+            BAD_ARGUMENTS,
         ),
-        (
-            &["--member-config", member.as_str()][..],
-            "BAD_PROVISION_ARGUMENTS",
-        ),
+        (&["--member-config", member.as_str()][..], BAD_ARGUMENTS),
     ] {
         let arguments: Vec<&OsStr> = arguments.iter().map(OsStr::new).collect();
         let result = cli(&arguments);
-        if expected == "BAD_PROVISION_ARGUMENTS" {
+        if expected == BAD_ARGUMENTS {
             assert_eq!(result.status.code(), Some(2), "{arguments:?}");
             assert!(result.stdout.is_empty());
             assert!(String::from_utf8_lossy(&result.stderr).starts_with("BAD_ARGUMENTS"));
@@ -132,7 +127,7 @@ fn the_entry_needs_root_to_write_policy() {
                 OsStr::new(prefix),
                 OsStr::new(output.as_str()),
             ])),
-            "HOST_CONFIG_REQUIRES_ROOT",
+            "Creating the host configuration requires root",
             "{prefix}"
         );
         assert!(!dir.join("host.toml").exists(), "{prefix}");

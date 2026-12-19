@@ -106,7 +106,10 @@ fn control_exit_codes_separate_acceptance_rejection_and_unknown_results() {
     assert!(unknown.stdout.is_empty(), "{unknown:?}");
     let stderr = String::from_utf8(unknown.stderr).unwrap();
     assert!(stderr.starts_with("CONTROL_FAILED: "), "{stderr}");
-    assert!(stderr.contains("CONTROL_RESULT_UNKNOWN"), "{stderr}");
+    assert!(
+        stderr.contains("control request outcome is unknown"),
+        "{stderr}"
+    );
     assert_eq!(server.join().unwrap(), "{\"op\":\"instance\"}\n");
 }
 

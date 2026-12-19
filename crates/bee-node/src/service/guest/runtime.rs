@@ -166,7 +166,7 @@ impl Managed {
                 .lineage(self.scope.network, &proof.grant.origin)
                 != self.lineage
         {
-            return Err(Error::Invalid("GUEST_CREDENTIAL_SCOPE"));
+            return Err(Error::Guest(bee_core::GuestError::CredentialScope));
         }
         Ok(proof)
     }
@@ -189,11 +189,11 @@ impl Managed {
                 tokio::time::timeout(PULL_TIMEOUT, async move {
                     let carrier = tokio::task::spawn_blocking(move || dial.connect(now))
                         .await
-                        .map_err(|_| Error::Invalid("GUEST_CONNECT_WORKER_FAILED"))??;
+                        .map_err(|_| Error::Guest(bee_core::GuestError::ConnectWorkerFailed))??;
                     credentials::fetch(carrier, &identity, scope, known, start, now).await
                 })
                 .await
-                .map_err(|_| Error::Invalid("GUEST_CREDENTIAL_DEADLINE"))?
+                .map_err(|_| Error::Guest(bee_core::GuestError::CredentialDeadline))?
             }));
         }
         None
@@ -230,7 +230,9 @@ impl LocalBackend {
         let id = decode::<16>(text(value, "local_service")?)?;
         let address: SocketAddr = text(value, "backend")?.parse().map_err(|_| bad())?;
         if !address.ip().is_loopback() || address.port() != cap.port {
-            return Err(Error::Invalid("GUEST_EXPLICIT_LOCAL_MAPPING_REQUIRED"));
+            return Err(Error::Guest(
+                bee_core::GuestError::ExplicitLocalMappingRequired,
+            ));
         }
         Ok(Some(Self { id, address }))
     }
@@ -274,7 +276,7 @@ fn update_freshness(update: &credentials::Update, wall: u64, now: u64) -> Result
     let deadline = update.requested_at.saturating_add(LIFETIME * 1000);
     let freshness = Freshness { expires, deadline };
     if !freshness.active(wall, now) {
-        return Err(Error::Invalid("GUEST_CREDENTIAL_EXPIRED"));
+        return Err(Error::Guest(bee_core::GuestError::CredentialExpired));
     }
     Ok(freshness)
 }
@@ -378,7 +380,10 @@ impl Cap {
         self.retry = 0;
         self.reauth_since = None;
         self.started = now;
-        let io = self.io.as_mut().ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?;
+        let io = self
+            .io
+            .as_mut()
+            .ok_or(Error::Guest(bee_core::GuestError::CapClosed))?;
         for frame in frames {
             io.charge_control()?;
             io.enqueue(&frame)?;
@@ -398,7 +403,10 @@ impl Cap {
         let reply = update.reply;
         if reply.status.withdrawn() {
             let persisted = managed.floor.accept(reply, [0; 32]);
-            if matches!(persisted, Err(Error::Invalid("GUEST_CREDENTIAL_ROLLBACK"))) {
+            if matches!(
+                persisted,
+                Err(Error::Guest(bee_core::GuestError::CredentialRollback))
+            ) {
                 return persisted;
             }
             managed.freshness = Freshness::default();
@@ -419,7 +427,7 @@ impl Cap {
             }
             let ctx = proof.context(wall, now)?;
             if ctx.guest_addresses().is_none() {
-                return Err(Error::Invalid("GUEST_CREDENTIAL_NO_ADDRESSES"));
+                return Err(Error::Guest(bee_core::GuestError::CredentialNoAddresses));
             }
             let mapping = Mapping::new(&ctx)?;
             if mapping != self.mapping
@@ -427,7 +435,7 @@ impl Cap {
                     index != proof.index && other.is_some_and(|other| collide(other, mapping))
                 })
             {
-                return Err(Error::Invalid("GUEST_MAPPING_COLLISION"));
+                return Err(Error::Guest(bee_core::GuestError::MappingCollision));
             }
             managed.floor.accept(reply, grant)?;
             if new_grant || mapping != self.mapping {
@@ -440,7 +448,7 @@ impl Cap {
             managed.known = reply.digest;
         } else {
             if reply.version != credential_version(&self.proof.grant) {
-                return Err(Error::Invalid("GUEST_CREDENTIAL_SCOPE"));
+                return Err(Error::Guest(bee_core::GuestError::CredentialScope));
             }
             managed.floor.accept(reply, self.ctx.grant_id())?;
         }
@@ -527,14 +535,17 @@ impl Cap {
         Ok(())
     }
     fn check_carrier(&mut self) -> Result<()> {
-        let io = self.io.as_mut().ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?;
+        let io = self
+            .io
+            .as_mut()
+            .ok_or(Error::Guest(bee_core::GuestError::CapClosed))?;
         #[cfg(target_os = "linux")]
         if let Some(permit) = &self.dial.permit {
             let Carrier::Native { frames, .. } = io else {
-                return Err(Error::Invalid("GUEST_NATIVE_CONTEXT_MISMATCH"));
+                return Err(Error::Guest(bee_core::GuestError::NativeContextMismatch));
             };
             if !permit.shares_state(frames.permit()) {
-                return Err(Error::Invalid("GUEST_NATIVE_CONTEXT_MISMATCH"));
+                return Err(Error::Guest(bee_core::GuestError::NativeContextMismatch));
             }
             frames.check_live()?;
         }
@@ -545,7 +556,10 @@ impl Cap {
         self.check_carrier()?;
         let link = self.link.as_mut().expect("open carrier has a link");
         for frame in link.drain_outgoing(env, &self.ctx, wall, now)? {
-            let io = self.io.as_mut().ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?;
+            let io = self
+                .io
+                .as_mut()
+                .ok_or(Error::Guest(bee_core::GuestError::CapClosed))?;
             if bee_wire::classify(&frame) == bee_wire::FrameKind::Control {
                 io.charge_control()?;
             }
@@ -559,7 +573,7 @@ impl Cap {
     fn reauthorize(&mut self, wall: u64, now: u64) -> Result<()> {
         let ctx = self.proof.context(wall, now)?;
         if Mapping::new(&ctx)? != self.mapping {
-            return Err(Error::Invalid("GUEST_MAPPING_CHANGED"));
+            return Err(Error::Guest(bee_core::GuestError::MappingChanged));
         }
         self.ctx = ctx;
         Ok(())
@@ -631,7 +645,7 @@ impl Cap {
     ) -> Result<()> {
         self.refresh(env, wall, now)?;
         if !self.ready && now.saturating_sub(self.started) >= 10000 {
-            return Err(Error::Invalid("GUEST_HANDSHAKE_DEADLINE"));
+            return Err(Error::Guest(bee_core::GuestError::HandshakeDeadline));
         }
         self.drain(env, wall, now)?;
         if !self.deliver(env, wall, now, |packet| tun.write_packet(packet))? {
@@ -641,7 +655,7 @@ impl Cap {
         for frame in self
             .io
             .as_mut()
-            .ok_or(Error::Invalid("GUEST_CAP_CLOSED"))?
+            .ok_or(Error::Guest(bee_core::GuestError::CapClosed))?
             .poll(now)?
         {
             match bee_wire::classify(&frame) {
@@ -671,7 +685,7 @@ impl Cap {
                     )?;
                 }
                 bee_wire::FrameKind::Data => link.handle_data(env, &self.ctx, &frame, wall, now)?,
-                _ => return Err(Error::Invalid("GUEST_FRAME_NOT_ALLOWED")),
+                _ => return Err(Error::Guest(bee_core::GuestError::FrameNotAllowed)),
             }
         }
         self.ready = link.ready(env, &self.ctx, wall, now)?;
@@ -765,7 +779,9 @@ fn cap_source(value: &Value, native: bool) -> Result<Option<SocketAddr>> {
     )?;
     let source: SocketAddr = text(value, "source")?.parse().map_err(|_| bad())?;
     if source.ip().is_unspecified() || source.port() == 0 {
-        return Err(Error::Invalid("GUEST_EXACT_NATIVE_SOURCE_REQUIRED"));
+        return Err(Error::Guest(
+            bee_core::GuestError::ExactNativeSourceRequired,
+        ));
     }
     Ok(Some(source))
 }
@@ -839,11 +855,13 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
         .and_then(Value::as_bool)
         .ok_or_else(bad)?;
     if !sequence.is_absolute() || sequence.try_exists()? == initialize {
-        return Err(Error::Invalid("GUEST_SEQUENCE_REQUIRED_OR_EXISTS"));
+        return Err(Error::Guest(bee_core::GuestError::SequenceRequiredOrExists));
     }
     let mut journal = Journal::open(sequence, network, identity.id())?;
     if journal.was_created() != initialize {
-        return Err(Error::Invalid("GUEST_SEQUENCE_INITIALIZE_MISMATCH"));
+        return Err(Error::Guest(
+            bee_core::GuestError::SequenceInitializeMismatch,
+        ));
     }
     let mut sender = ControlSender::with_sequence_range(journal.reserve(65536)?)?;
     let mut labels = Labels::default();
@@ -876,14 +894,16 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
             let (record, descriptor, index) = bundle::descriptor(seed, network, identity.public())?;
             let id = record.id()?;
             if current.is_some_and(|old| old != id) || !indices.insert(index) {
-                return Err(Error::Invalid("GUEST_GRANT_OR_CAP_CONFLICT"));
+                return Err(Error::Guest(bee_core::GuestError::GrantOrCapConflict));
             }
             current = Some(id);
             let capability = descriptor.capabilities[index];
             let backend = LocalBackend::read(value, capability)?;
             let endpoint: SocketAddr = text(value, "endpoint")?.parse().map_err(|_| bad())?;
             if endpoint.port() == 0 || (permit_path.is_none() && !endpoint.ip().is_loopback()) {
-                return Err(Error::Invalid("SERVICE_GUEST_REAL_NETWORK_PERMIT_REQUIRED"));
+                return Err(Error::Service(
+                    bee_core::ServiceError::ServiceGuestRealNetworkPermitRequired,
+                ));
             }
             let dial = Dial {
                 endpoint,
@@ -896,14 +916,16 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 record.verify_signature(network)?;
                 let pin = decode::<32>(pin.as_str().ok_or_else(bad)?)?;
                 if bee_core::identity::node_id(&pin) != capability.member {
-                    return Err(Error::Invalid("GUEST_CREDENTIAL_PIN_SCOPE"));
+                    return Err(Error::Guest(bee_core::GuestError::CredentialPinScope));
                 }
                 let pull_source = if let Some(data_source) = source {
                     let pull: SocketAddr = text(value, "credential_source")?
                         .parse()
                         .map_err(|_| bad())?;
                     if pull.ip().is_unspecified() || pull.port() == 0 || pull == data_source {
-                        return Err(Error::Invalid("GUEST_EXACT_NATIVE_SOURCE_REQUIRED"));
+                        return Err(Error::Guest(
+                            bee_core::GuestError::ExactNativeSourceRequired,
+                        ));
                     }
                     Some(pull)
                 } else {
@@ -918,7 +940,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 };
                 let floor = credentials::Floor::open(sequence, scope, initialize)?;
                 if floor.terminal() {
-                    return Err(Error::Invalid("GUEST_ID_REVOKED"));
+                    return Err(Error::Guest(bee_core::GuestError::IdRevoked));
                 }
                 waiting.push(Waiting {
                     managed: Managed {
@@ -957,7 +979,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
             }
             let mapping = Mapping::new(&proof.context(initial, 0)?)?;
             if caps.iter().any(|cap: &Cap| collide(cap.mapping, mapping)) {
-                return Err(Error::Invalid("GUEST_MAPPING_COLLISION"));
+                return Err(Error::Guest(bee_core::GuestError::MappingCollision));
             }
             let (network, io) = {
                 let connecting =
@@ -995,7 +1017,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 // Await even after a live cap fails: setup cannot leave a namespace job behind.
                 let connected = connecting
                     .await
-                    .map_err(|_| Error::Invalid("GUEST_CONNECT_WORKER_FAILED"))?;
+                    .map_err(|_| Error::Guest(bee_core::GuestError::ConnectWorkerFailed))?;
                 progress?;
                 connected?
             };
@@ -1005,7 +1027,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
             // These leaf addresses and routes were installed before the connect; the link may only
             // bind that same pair, so reauthorization can never widen what was already set up.
             if Mapping::new(&ctx)? != mapping {
-                return Err(Error::Invalid("GUEST_MAPPING_CHANGED"));
+                return Err(Error::Guest(bee_core::GuestError::MappingChanged));
             }
             let mut cap = Cap::staged(proof, ctx, mapping, dial, backend, None);
             if let Err(error) = cap.attach(
@@ -1072,11 +1094,11 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     }
                     let ctx = proof.context(wall, now)?;
                     if ctx.guest_addresses().is_none() {
-                        return Err(Error::Invalid("GUEST_CREDENTIAL_NO_ADDRESSES"));
+                        return Err(Error::Guest(bee_core::GuestError::CredentialNoAddresses));
                     }
                     let mapping = Mapping::new(&ctx)?;
                     if occupied.iter().flatten().any(|other| collide(*other, mapping)) {
-                        return Err(Error::Invalid("GUEST_MAPPING_COLLISION"));
+                        return Err(Error::Guest(bee_core::GuestError::MappingCollision));
                     }
                     entry.managed.floor.accept(update.reply, ctx.grant_id())?;
                     entry.managed.freshness = freshness;
@@ -1110,8 +1132,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     if let Some((_, job)) = cap.connecting.take() {
                         retiring_jobs.push(job);
                     }
-                    emit(json!({"event":"guest_cap_closed","index":cap.proof.index,"reason":"GUEST_ID_REVOKED"}))?;
-                    return Ok(false);
+                    emit(json!({"event":"guest_cap_closed","index":cap.proof.index,"reason":"GUEST_ID_REVOKED"}))?;                    return Ok(false);
                 }
                 if cap.io.is_none() && cap.managed.is_some() {
                     return Ok(true);
@@ -1221,7 +1242,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                             stop = true;
                             Ok(json!({"event":"stopping"}))
                         }
-                        _ => Err(Error::Invalid("GUEST_COMMAND_NOT_ALLOWED")),
+                        _ => Err(Error::Guest(bee_core::GuestError::CommandNotAllowed)),
                     }
                 })();
                 match command {
@@ -1316,9 +1337,11 @@ capabilities = [{ endpoint = "127.0.0.1:1", bundle = { format = "bee-guest-bundl
     }
     #[test]
     fn only_a_stale_snapshot_asks_for_a_remint() {
-        assert!(Link::needs_reauth(&Error::Invalid("GUEST_CONTEXT_STALE")));
-        assert!(Link::needs_reauth(&Error::Invalid(
-            "GUEST_CONTEXT_MANAGEMENT_STALE"
+        assert!(Link::needs_reauth(&Error::Guest(
+            bee_core::GuestError::ContextStale
+        )));
+        assert!(Link::needs_reauth(&Error::Guest(
+            bee_core::GuestError::ContextManagementStale
         )));
         // Every real refusal keeps retiring the carrier: no retry can restore lost authority.
         for reason in [

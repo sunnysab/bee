@@ -26,7 +26,7 @@ use crate::{
     enrollment::Config,
     experiment::{WALL, ipv4, ipv6, path, pump, session},
     stream,
-    telemetry::Counter,
+    telemetry::{Counter, DropReason},
 };
 use bee_core::{
     EpochId, Error, NodeId, Result,
@@ -491,8 +491,8 @@ fn join_failed_without_any_path(
 /// Facts of the discovery sub-item, read from the live Node before any teardown removes them.
 ///
 /// A failed case keeps the same fields as a passing one: the mapping answer, whether the host ever
-/// captured an announcement approval, what the worker looked up and which discovery codes the Node
-/// already recorded in its own stats.
+/// captured an announcement approval, what the worker looked up and the bounded drop classes the
+/// Node already recorded in its own stats.
 fn discovery_diagnostics(node: &Node) -> Value {
     let observation = node.port_mapping_observation();
     let external = observation
@@ -502,19 +502,14 @@ fn discovery_diagnostics(node: &Node) -> Value {
         .as_ref()
         .is_some_and(|observation| observation.reachable == Reachability::Unknown);
     let mapping = json!({"external": external, "reachability_unknown": reachability_unknown});
-    let drops = node
-        .stats
-        .drop_reasons
-        .iter()
-        .filter(|(code, _)| code.starts_with("DISCOVERY_") || code.starts_with("DHT_"))
-        .map(|(code, count)| (code.to_string(), json!(count)))
-        .collect::<serde_json::Map<String, Value>>();
+    // 丢弃统计只保留有界分类，旧的 DISCOVERY_/DHT_ 前缀已不存在，因此这里报告全部分类。
+    let drops = node.stats.drop_reasons.clone();
     let Some(discovery) = node.discovery.as_ref() else {
         return json!({
             "enabled": false,
             "mapping": mapping,
             "control_errors": node.stats.control_errors,
-            "discovery_drops": drops,
+            "drop_class_counts": drops,
         });
     };
     let (approved, queued, clock, lookup, announce, wan, batch) = discovery.test_status();
@@ -523,10 +518,7 @@ fn discovery_diagnostics(node: &Node) -> Value {
     });
     // The same batch also lands in the Node's own stats, so both real exits are read, not inferred.
     let reported = announce == Some("DISCOVERY_ANNOUNCE_FAILED")
-        || node
-            .stats
-            .drop_reasons
-            .contains_key("DISCOVERY_ANNOUNCE_FAILED");
+        || node.stats.drop_reasons.contains_key(&DropReason::Other);
     json!({
         "enabled": true,
         "mapping": mapping,
@@ -542,7 +534,7 @@ fn discovery_diagnostics(node: &Node) -> Value {
         "observed_batch": observed,
         "control_errors": node.stats.control_errors,
         "last_drop": node.stats.last_drop,
-        "discovery_drops": drops,
+        "drop_class_counts": drops,
     })
 }
 
@@ -934,11 +926,13 @@ const MAPPING_FAILURE_NOT_EXPOSED: &str = "NOT_EXPOSED_BY_API";
 /// this API does not publish is reported as `NOT_EXPOSED_BY_API` instead of a zero or a guess.
 fn mapping_failure_evidence(node: &Node) -> Value {
     let drops = node
-        .stats
-        .drop_reasons
+        .telemetry
+        .snapshot(0, 0)
+        .mapping_failures
         .iter()
-        .filter(|(code, _)| code.starts_with("PORT_MAPPING") || code.starts_with("MAPPING"))
-        .map(|(code, count)| (code.to_string(), json!(count)))
+        .zip(crate::telemetry::MappingFailure::ALL)
+        .filter(|(count, _)| **count != 0)
+        .map(|(count, class)| (class.name().to_owned(), json!(count)))
         .collect::<serde_json::Map<String, Value>>();
     json!({
         "status": if drops.is_empty() {
@@ -2634,7 +2628,7 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
             "join_targets": nodes[0].member_count(),
             "discovery_error": code,
             "worker_wan_observed": diagnostics["worker_wan_observed"].clone(),
-            "discovery_drops": diagnostics["discovery_drops"].clone(),
+            "drop_class_counts": diagnostics["drop_class_counts"].clone(),
             "path_artifacts": artifacts,
             "mapping_published": mapped,
             "teardown_errors": teardown_errors,
@@ -2835,7 +2829,7 @@ fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()>
         let refusals = |node: &Node| {
             node.stats
                 .drop_reasons
-                .get("NOT_AUTHORIZED")
+                .get(&DropReason::Unauthorized)
                 .copied()
                 .unwrap_or(0)
         };
@@ -2862,7 +2856,7 @@ fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()>
         // real admission work, not instead of it.
         require(refusals(&nodes[0]) > 0, "NETWORK_UNAUTHORIZED_NO_REJECTION")?;
         require(
-            last_drop == Some("NOT_AUTHORIZED"),
+            last_drop == Some(DropReason::Unauthorized),
             "NETWORK_UNAUTHORIZED_DROP_REASON",
         )?;
         require(
@@ -2965,17 +2959,17 @@ fn announce_gate_refuses_unknown_mismatched_and_unnumbered_wan_before_any_put() 
     };
     assert!(matches!(
         verify_announce(dht::ObservedWan::default(), external, dht_port, true),
-        Err(Error::Invalid("DHT_WAN_UNKNOWN"))
+        Err(Error::Dht(bee_core::DhtError::WanUnknown))
     ));
     assert!(matches!(
         verify_announce(mesh(WAN2), external, dht_port, true),
-        Err(Error::Invalid("DHT_WAN_MISMATCH"))
+        Err(Error::Dht(bee_core::DhtError::WanMismatch))
     ));
     assert!(verify_announce(mesh(WAN1), external, dht_port, true).is_ok());
     // A production backend never publishes this private tuple, whatever WAN it observed.
     assert!(matches!(
         verify_announce(mesh(WAN1), external, dht_port, false),
-        Err(Error::Invalid("DHT_MESH_ADDRESS_NOT_PERMITTED"))
+        Err(Error::Dht(bee_core::DhtError::MeshAddressNotPermitted))
     ));
     // A CGNAT observation is a real answer, but it names a translated address no other node can
     // dial, so it is reported and never announced.
@@ -2986,17 +2980,17 @@ fn announce_gate_refuses_unknown_mismatched_and_unnumbered_wan_before_any_put() 
             dht_port,
             true,
         ),
-        Err(Error::Invalid("DHT_MESH_ADDRESS_NOT_PERMITTED"))
+        Err(Error::Dht(bee_core::DhtError::MeshAddressNotPermitted))
     ));
     // The DHT socket's own port is never borrowed, and an answer whose WAN differs is refused
     // whatever else the tuple looks like.
     assert!(matches!(
         verify_announce(mesh(WAN1), external, PORT_A, true),
-        Err(Error::Invalid("DHT_MESH_PORT_REFUSED"))
+        Err(Error::Dht(bee_core::DhtError::MeshPortRefused))
     ));
     assert!(matches!(
         verify_announce(mesh(WAN2), external, dht_port, true),
-        Err(Error::Invalid("DHT_WAN_MISMATCH"))
+        Err(Error::Dht(bee_core::DhtError::WanMismatch))
     ));
     Ok(())
 }

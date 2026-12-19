@@ -4,6 +4,7 @@ use crate::{
     experiment::{WALL, pump, session, setup_hop},
     native,
     neighbor_transports::{Dplpmtud, PmtuPhase, PmtuPurpose},
+    telemetry::DropReason,
 };
 use bee_core::Error;
 use std::{net::UdpSocket, os::fd::AsRawFd};
@@ -581,7 +582,7 @@ fn relay_waits_for_each_refresh_and_enforces_downstream_reduction() {
     let rejected = nodes[1]
         .stats
         .drop_reasons
-        .get("PATH_MTU_EXCEEDED")
+        .get(&DropReason::Transport)
         .copied()
         .unwrap_or(0);
     nodes[1].poll(WALL + 1, 1_003).unwrap();
@@ -590,7 +591,7 @@ fn relay_waits_for_each_refresh_and_enforces_downstream_reduction() {
         nodes[1]
             .stats
             .drop_reasons
-            .get("PATH_MTU_EXCEEDED")
+            .get(&DropReason::Transport)
             .copied()
             .unwrap_or(0),
         rejected + 1
@@ -767,7 +768,7 @@ fn relay_rechecks_pending_commit_after_egress_budget_shrinks() {
     let rejected = nodes[1]
         .stats
         .drop_reasons
-        .get("PATH_MTU_EXCEEDED")
+        .get(&DropReason::Transport)
         .copied()
         .unwrap_or(0);
     nodes[1].poll(WALL + 1, 1_002).unwrap();
@@ -775,7 +776,7 @@ fn relay_rechecks_pending_commit_after_egress_budget_shrinks() {
         nodes[1]
             .stats
             .drop_reasons
-            .get("PATH_MTU_EXCEEDED")
+            .get(&DropReason::Transport)
             .copied(),
         Some(rejected + 1)
     );
@@ -1228,7 +1229,7 @@ fn pmtu_respects_neighbor_address_family_policy() {
     request[end..].copy_from_slice(&tag);
     assert!(matches!(
         nodes[0].transmit_on(ids[1], v6, &request, 47_001, None),
-        Err(Error::Invalid("POLICY_FAMILY_DENIED"))
+        Err(Error::Path(bee_core::PathError::PolicyFamilyDenied))
     ));
     let tag = nodes[1].session_engine.hop_keys[&(ids[0], key.hop_epoch)]
         .send
@@ -1241,7 +1242,7 @@ fn pmtu_respects_neighbor_address_family_policy() {
     let before = nodes[0]
         .stats
         .drop_reasons
-        .get("POLICY_FAMILY_DENIED")
+        .get(&DropReason::Unauthorized)
         .copied()
         .unwrap_or(0);
     nodes[0].poll(WALL + 47, 47_001).unwrap();
@@ -1249,7 +1250,7 @@ fn pmtu_respects_neighbor_address_family_policy() {
         nodes[0]
             .stats
             .drop_reasons
-            .get("POLICY_FAMILY_DENIED")
+            .get(&DropReason::Unauthorized)
             .copied()
             .unwrap_or(0),
         before + 1
@@ -1968,7 +1969,7 @@ fn pmtu_request_requires_local_ready_advertisement() {
     let before = nodes[1]
         .stats
         .drop_reasons
-        .get("PMTU_NOT_NEGOTIATED")
+        .get(&DropReason::Transport)
         .copied()
         .unwrap_or(0);
     nodes[0].transports.sockets[0]
@@ -1976,7 +1977,7 @@ fn pmtu_request_requires_local_ready_advertisement() {
         .unwrap();
     nodes[1].poll(WALL, 2).unwrap();
     assert_eq!(
-        nodes[1].stats.drop_reasons.get("PMTU_NOT_NEGOTIATED"),
+        nodes[1].stats.drop_reasons.get(&DropReason::Transport),
         Some(&(before + 1))
     );
 }
@@ -2148,7 +2149,7 @@ fn pmtu_ack_on_another_authenticated_socket_cannot_confirm_flight() {
     );
     assert!(!nodes[0].transports.pmtud.contains_key(&(ids[1], v4)));
     assert_eq!(
-        nodes[0].stats.drop_reasons.get("PMTU_NOT_NEGOTIATED"),
+        nodes[0].stats.drop_reasons.get(&DropReason::Transport),
         Some(&1)
     );
     pump(&mut nodes, 47_001).unwrap();
@@ -2596,7 +2597,7 @@ fn relayed_pmtu_changes_are_local_and_directional() {
     assert!(nodes[2].receive_ip().is_none());
     assert_eq!(nodes[0].receive_ip().unwrap().packet, packet);
     assert_eq!(
-        nodes[1].stats.drop_reasons.get("PATH_MTU_EXCEEDED"),
+        nodes[1].stats.drop_reasons.get(&DropReason::Transport),
         Some(&1)
     );
 

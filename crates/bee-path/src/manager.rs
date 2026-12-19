@@ -218,7 +218,7 @@ impl Manager {
     pub fn new_native(network: NetworkId, permit: NativePermit) -> Result<Self> {
         permit.check()?;
         if permit.network_id() != network {
-            return Err(Error::Invalid("NATIVE_NETWORK_DENIED"));
+            return Err(Error::Path(bee_core::PathError::NativeNetworkDenied));
         }
         Ok(Self {
             network,
@@ -260,7 +260,7 @@ impl Manager {
     pub fn ready(&mut self, view: ReadyPath, now: u64) -> Result<()> {
         self.check_native()?;
         if view.network != self.network {
-            return Err(Error::Invalid("NETWORK_DENIED"));
+            return Err(Error::Path(bee_core::PathError::NetworkDenied));
         }
         if let Some(permit) = &self.native {
             permit.check_identity(view.peer)?;
@@ -284,7 +284,7 @@ impl Manager {
             // A PathID may migrate its verified underlay and refresh quality, but peer,
             // Session epoch and overlay next hop are fixed for the life of the path.
             if old.peer != view.peer || old.epoch != view.epoch || old.next_hop != view.next_hop {
-                return Err(Error::Invalid("IMMUTABLE_PATH"));
+                return Err(Error::Path(bee_core::PathError::ImmutablePath));
             }
             // 只有更新的验证结果才能迁移到期限更短的出口。新出口不能继承旧出口的租期。
             let migrated = view.validated_at > old.validated_at
@@ -292,7 +292,7 @@ impl Manager {
             if view.validated_at < old.validated_at
                 || (view.expires_at < old.expires_at && !migrated)
             {
-                return Err(Error::Invalid("STALE_READY_VIEW"));
+                return Err(Error::Path(bee_core::PathError::StaleReadyView));
             }
         }
         let known = self.paths.contains_key(&view.path) || self.cooling.contains_key(&view.path);
@@ -312,7 +312,7 @@ impl Manager {
     pub fn prioritize(&mut self, path: PathId, priority: u64) -> Result<()> {
         self.check_native()?;
         if !self.paths.contains_key(&path) {
-            return Err(Error::Invalid("NO_VALIDATED_PATH"));
+            return Err(Error::Path(bee_core::PathError::NoValidatedPath));
         }
         self.priorities.insert(path, priority);
         Ok(())
@@ -330,7 +330,7 @@ impl Manager {
             return Ok(());
         }
         if mode == ScheduleMode::Aggregate && self.aggregate.is_none() {
-            return Err(Error::Invalid("AGGREGATE_NOT_CONFIGURED"));
+            return Err(Error::Path(bee_core::PathError::AggregateNotConfigured));
         }
         if self.mode == ScheduleMode::Aggregate
             && let Some(config) = self.aggregate
@@ -413,7 +413,7 @@ impl Manager {
     pub fn set_weight(&mut self, path: PathId, weight: u8) -> Result<()> {
         self.check_native()?;
         if !self.paths.contains_key(&path) {
-            return Err(Error::Invalid("NO_VALIDATED_PATH"));
+            return Err(Error::Path(bee_core::PathError::NoValidatedPath));
         }
         if !(1..=64).contains(&weight) {
             return Err(Error::Invalid("BAD_PATH_WEIGHT"));
@@ -449,13 +449,13 @@ impl Manager {
     pub fn set_path_capacity(&mut self, path: PathId, capacity_bps: Option<u64>) -> Result<()> {
         self.check_native()?;
         if !self.paths.contains_key(&path) {
-            return Err(Error::Invalid("NO_VALIDATED_PATH"));
+            return Err(Error::Path(bee_core::PathError::NoValidatedPath));
         }
         match capacity_bps {
             Some(bps) if bps > 0 => {
                 self.path_capacity_bps.insert(path, bps);
             }
-            Some(_) => return Err(Error::Invalid("BAD_PATH_CAPACITY")),
+            Some(_) => return Err(Error::Path(bee_core::PathError::InvalidCapacity)),
             None => {
                 self.path_capacity_bps.remove(&path);
             }
@@ -467,7 +467,7 @@ impl Manager {
     pub fn set_path_pending_ms(&mut self, path: PathId, pending_ms: Option<u64>) -> Result<()> {
         self.check_native()?;
         if !self.paths.contains_key(&path) {
-            return Err(Error::Invalid("NO_VALIDATED_PATH"));
+            return Err(Error::Path(bee_core::PathError::NoValidatedPath));
         }
         match pending_ms {
             Some(ms) => {
@@ -532,11 +532,13 @@ impl Manager {
         self.check_native()?;
         // A controlled aggregate flow has no known packet size here; never guess one.
         if self.is_aggregate_flow(flow) {
-            return Err(Error::Invalid("AGGREGATE_PACKET_SIZE_REQUIRED"));
+            return Err(Error::Path(
+                bee_core::PathError::AggregatePacketSizeRequired,
+            ));
         }
         self.reap(now);
         if self.aggregate_session == Some((peer, epoch)) {
-            return Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"));
+            return Err(Error::Path(bee_core::PathError::AggregateSessionExclusive));
         }
         if self.mode == ScheduleMode::FlowBalance {
             // A live flow keeps its path without a table-wide weighted scan.
@@ -593,7 +595,7 @@ impl Manager {
         }
         let config = self
             .aggregate
-            .ok_or(Error::Invalid("AGGREGATE_NOT_CONFIGURED"))?;
+            .ok_or(Error::Path(bee_core::PathError::AggregateNotConfigured))?;
         self.reap(now);
         // Exclusivity is checked before any pacing advance or binding is written, so a
         // rejected aggregate packet leaves the live Session and virtual time alone.
@@ -610,7 +612,7 @@ impl Manager {
                         .is_some_and(|view| self.usable(view, peer, epoch, now))
             })
         {
-            return Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"));
+            return Err(Error::Path(bee_core::PathError::AggregateSessionExclusive));
         }
         let now_us = u128::from(now).saturating_mul(1_000);
         let lead_us = now_us.saturating_add(u128::from(AGGREGATE_LEAD_US));
@@ -648,7 +650,7 @@ impl Manager {
             }
         }
         if !any_candidate {
-            return Err(Error::Invalid("NO_VALIDATED_PATH"));
+            return Err(Error::Path(bee_core::PathError::NoValidatedPath));
         }
         // Every usable path is already ahead of the lead budget: no binding, no advance.
         let (_, path, finish) = best.ok_or(AggregatePacing)?;
@@ -685,7 +687,7 @@ impl Manager {
             .paths
             .get(&path)
             .copied()
-            .ok_or(Error::Invalid("NO_VALIDATED_PATH"))?;
+            .ok_or(Error::Path(bee_core::PathError::NoValidatedPath))?;
         if !self.flows.contains_key(&flow) && self.flows.len() >= MAX_FLOWS {
             // Bounded table: evict the least recently used ordinary flow deterministically;
             // the aggregate owner is pinned so a live latch never loses its binding.
@@ -699,7 +701,7 @@ impl Manager {
                 .min_by_key(|(key, binding)| (binding.until, **key))
                 .map(|(key, _)| *key);
             let Some(victim) = victim else {
-                return Err(Error::Invalid("FLOW_RESOURCE_LIMITED"));
+                return Err(Error::Path(bee_core::PathError::FlowResourceLimited));
             };
             self.flows.remove(&victim);
         }
@@ -797,7 +799,7 @@ impl Manager {
             .filter(|view| self.usable(view, peer, epoch, now))
             .min_by_key(|view| (self.priority(view.path), cost(view), view.path))
             .map(|view| view.path)
-            .ok_or(Error::Invalid("NO_VALIDATED_PATH"))
+            .ok_or(Error::Path(bee_core::PathError::NoValidatedPath))
     }
 
     fn balance_best(&self, peer: NodeId, epoch: EpochId, now: u64) -> Result<PathId> {
@@ -812,7 +814,7 @@ impl Manager {
             .collect();
         // Local priority is authoritative: only the best class competes at all.
         let Some(priority) = candidates.iter().map(|view| self.priority(view.path)).min() else {
-            return Err(Error::Invalid("NO_VALIDATED_PATH"));
+            return Err(Error::Path(bee_core::PathError::NoValidatedPath));
         };
         candidates.retain(|view| self.priority(view.path) == priority);
         // Inside that class, costs within the hysteresis margin are treated as equal, so a
@@ -873,7 +875,7 @@ impl Manager {
                     .then_with(|| (cost(a), a.path).cmp(&(cost(b), b.path)))
             })
             .map(|view| view.path)
-            .ok_or(Error::Invalid("NO_VALIDATED_PATH"))
+            .ok_or(Error::Path(bee_core::PathError::NoValidatedPath))
     }
     fn weight(&self, path: PathId) -> u8 {
         self.weights.get(&path).copied().unwrap_or(1)
@@ -1085,7 +1087,7 @@ mod tests {
     fn nothing_selected(m: &mut Manager, peer: NodeId, epoch: EpochId, now: u64) -> bool {
         matches!(
             m.select(peer, flow(1), epoch, now),
-            Err(Error::Invalid("NO_VALIDATED_PATH"))
+            Err(Error::Path(bee_core::PathError::NoValidatedPath))
         )
     }
 
@@ -1261,7 +1263,7 @@ mod tests {
                 },
                 0
             ),
-            Err(Error::Invalid("NETWORK_DENIED"))
+            Err(Error::Path(bee_core::PathError::NetworkDenied))
         ));
         assert_eq!(m.path_count(), 1);
     }
@@ -1466,7 +1468,7 @@ mod tests {
         ] {
             assert!(matches!(
                 m.ready(moved, 0),
-                Err(Error::Invalid("IMMUTABLE_PATH"))
+                Err(Error::Path(bee_core::PathError::ImmutablePath))
             ));
         }
         // Quality may still be refreshed for the same PathID and peer epoch.
@@ -1502,7 +1504,7 @@ mod tests {
                 },
                 200
             ),
-            Err(Error::Invalid("STALE_READY_VIEW"))
+            Err(Error::Path(bee_core::PathError::StaleReadyView))
         ));
         assert!(matches!(
             m.ready(
@@ -1513,7 +1515,7 @@ mod tests {
                 },
                 200
             ),
-            Err(Error::Invalid("STALE_READY_VIEW"))
+            Err(Error::Path(bee_core::PathError::StaleReadyView))
         ));
         // ...nor overwrite newer quality, and the overlay next hop stays fixed.
         assert!(matches!(
@@ -1524,7 +1526,7 @@ mod tests {
                 },
                 200
             ),
-            Err(Error::Invalid("IMMUTABLE_PATH"))
+            Err(Error::Path(bee_core::PathError::ImmutablePath))
         ));
         assert_eq!(m.path_count(), 1);
         // A newer snapshot is accepted and may migrate the verified underlay family.
@@ -1658,7 +1660,7 @@ mod tests {
                 },
                 0
             ),
-            Err(Error::Invalid("IMMUTABLE_PATH"))
+            Err(Error::Path(bee_core::PathError::ImmutablePath))
         ));
         assert!(!m.invalidate([5; 16], 0));
     }
@@ -1932,7 +1934,7 @@ mod tests {
         ready_pair(&mut m, 1_000);
         assert!(matches!(
             m.set_weight(path_id(9), 1),
-            Err(Error::Invalid("NO_VALIDATED_PATH"))
+            Err(Error::Path(bee_core::PathError::NoValidatedPath))
         ));
         assert!(matches!(
             m.set_weight(path_id(1), 0),
@@ -1988,7 +1990,7 @@ mod tests {
         // A second controlled flow cannot reuse the latched Session.
         assert!(matches!(
             m.select_packet(PEER, flow6(20_002), EPOCH, 1_000, 0),
-            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+            Err(Error::Path(bee_core::PathError::AggregateSessionExclusive))
         ));
         // A new accepted model clears the old binding, virtual timing and Session latch,
         // while the ordinary sticky flow is untouched.
@@ -2059,7 +2061,7 @@ mod tests {
         let mut m = manager();
         assert!(matches!(
             m.set_mode(ScheduleMode::Aggregate),
-            Err(Error::Invalid("AGGREGATE_NOT_CONFIGURED"))
+            Err(Error::Path(bee_core::PathError::AggregateNotConfigured))
         ));
         assert_eq!(m.mode(), ScheduleMode::Failover);
         assert_eq!(m.aggregate_config(), None);
@@ -2225,7 +2227,7 @@ mod tests {
         m.ready(view(1, TransportKind::Udp4, 0), 0).unwrap();
         assert!(matches!(
             m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0),
-            Err(Error::Invalid("NO_VALIDATED_PATH"))
+            Err(Error::Path(bee_core::PathError::NoValidatedPath))
         ));
         assert!(m.withdraw(path_id(1)));
         assert!(m.aggregate_queue(0).is_empty());
@@ -2312,11 +2314,11 @@ mod tests {
             assert_eq!(m.bound_path(agg_flow()), Some(v6));
             assert!(matches!(
                 m.select(PEER, flow(3000), EPOCH, 1),
-                Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+                Err(Error::Path(bee_core::PathError::AggregateSessionExclusive))
             ));
             assert!(matches!(
                 m.select_packet(PEER, agg_flow(), other_epoch, 40, 1),
-                Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+                Err(Error::Path(bee_core::PathError::AggregateSessionExclusive))
             ));
             assert!(matches!(
                 m.select_packet(PEER, agg_flow(), EPOCH, 40, 1),
@@ -2373,11 +2375,11 @@ mod tests {
         // the rejection happens before any binding or virtual timing changes.
         assert!(matches!(
             m.select_packet(PEER, flow(3000), EPOCH, 40, 0),
-            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+            Err(Error::Path(bee_core::PathError::AggregateSessionExclusive))
         ));
         assert!(matches!(
             m.select(PEER, flow(3000), EPOCH, 0),
-            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+            Err(Error::Path(bee_core::PathError::AggregateSessionExclusive))
         ));
         assert_eq!(m.aggregate_queue(0), timing);
         assert_eq!(m.flow_count(), 1);
@@ -2385,7 +2387,7 @@ mod tests {
         assert!(m.invalidate(path_id(1), 0));
         assert!(matches!(
             m.select(PEER, flow(3000), EPOCH, 0),
-            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+            Err(Error::Path(bee_core::PathError::AggregateSessionExclusive))
         ));
         // Losing every path drops the owner binding, so the latch and timing retire with it.
         assert!(m.invalidate(path_id(2), 0));
@@ -2419,7 +2421,7 @@ mod tests {
         // blocks aggregation before any pacing state is written.
         assert!(matches!(
             m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0),
-            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+            Err(Error::Path(bee_core::PathError::AggregateSessionExclusive))
         ));
         assert!(m.aggregate_queue(0).is_empty());
         assert_eq!(m.aggregate_session, None);
@@ -2444,7 +2446,7 @@ mod tests {
         // The original Session still cannot aggregate while its ordinary flow is live.
         assert!(matches!(
             m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0),
-            Err(Error::Invalid("AGGREGATE_SESSION_EXCLUSIVE"))
+            Err(Error::Path(bee_core::PathError::AggregateSessionExclusive))
         ));
         // Once the ordinary flow leaves its lease, that Session may aggregate again.
         m.tick(FLOW_LEASE_MS + 1);
@@ -2460,7 +2462,9 @@ mod tests {
         // The size-free selector must not guess a packet length for a controlled flow.
         assert!(matches!(
             m.select(PEER, agg_flow(), EPOCH, 0),
-            Err(Error::Invalid("AGGREGATE_PACKET_SIZE_REQUIRED"))
+            Err(Error::Path(
+                bee_core::PathError::AggregatePacketSizeRequired
+            ))
         ));
         // An uncontrolled flow keeps the original failover semantics and adds no timing.
         let other = flow(1234);

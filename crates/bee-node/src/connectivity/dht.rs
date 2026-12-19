@@ -121,10 +121,10 @@ impl DhtBackend {
                 .public_ip
                 .is_some_and(|ip| !usable_source(IpAddr::V4(ip)))
         {
-            return Err(Error::Invalid("DHT_LOCAL_ADDRESS_NOT_PERMITTED"));
+            return Err(Error::Dht(bee_core::DhtError::LocalAddressNotPermitted));
         }
         if !usable_source(IpAddr::V4(local)) {
-            return Err(Error::Invalid("DHT_LOCAL_ADDRESS_NOT_PERMITTED"));
+            return Err(Error::Dht(bee_core::DhtError::LocalAddressNotPermitted));
         }
         if bootstrap.iter().any(|address| !unicast(*address)) {
             return Err(Error::Rpc(RpcFailure::DhtBootstrapNotPermitted));
@@ -177,9 +177,11 @@ impl DhtBackend {
             let _ = pause.entered.send(());
             let _ = pause.release.recv_timeout(Duration::from_secs(10));
         }
-        let client = builder
-            .build()
-            .map_err(|_| Error::Invalid("DHT_BUILD_FAILED"))?;
+        let client = builder.build().map_err(|source| {
+            Error::Dht(bee_core::DhtError::BuildFailed {
+                source: Box::new(source),
+            })
+        })?;
         let local = client.try_info().map_err(request_error)?.local_addr();
         #[cfg(test)]
         if let Some(pause) = pause {
@@ -240,14 +242,16 @@ impl DhtBackend {
             })
             .request_guard(guard)
             .request_timeout(REQUEST_TIMEOUT);
-        let client = builder
-            .build_with_io(Box::new(io))
-            .map_err(|_| Error::Invalid("DHT_BUILD_FAILED"))?;
+        let client = builder.build_with_io(Box::new(io)).map_err(|source| {
+            Error::Dht(bee_core::DhtError::BuildFailed {
+                source: Box::new(source),
+            })
+        })?;
         let actual = client.try_info().map_err(request_error)?.local_addr();
         if actual != local {
             #[cfg(feature = "isolated-kernel-fixture")]
             eprintln!("dht_local_mismatch requested={local} actual={actual}");
-            return Err(Error::Invalid("DHT_LOCAL_ADDRESS_NOT_PERMITTED"));
+            return Err(Error::Dht(bee_core::DhtError::LocalAddressNotPermitted));
         }
         status.finish(initial)?;
         Ok(Self {
@@ -289,14 +293,16 @@ impl DhtBackend {
         let state = match self.state.try_lock() {
             Ok(state) => state,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return Err(Error::Invalid("DHT_BUSY")),
+            Err(TryLockError::WouldBlock) => {
+                return Err(Error::Dht(bee_core::DhtError::Busy));
+            }
         };
         match &*state {
             State::Open(client) => client
                 .try_info()
                 .map(|info| info.public_address().is_some())
                 .map_err(request_error),
-            State::Closed => Err(Error::Invalid("DHT_CLOSED")),
+            State::Closed => Err(Error::Dht(bee_core::DhtError::Closed)),
         }
     }
 
@@ -423,7 +429,7 @@ impl DhtBackend {
         // public announcement and a permit-backed one always carry the caller's live fence. The
         // decision is the declared policy, not whether the socket currently reports healthy.
         if (self.requires_guard || public_target(external)) && guard.is_none() {
-            return Err(Error::Invalid("DHT_ANNOUNCE_GUARD_REQUIRED"));
+            return Err(Error::Dht(bee_core::DhtError::AnnounceGuardRequired));
         }
         let _active = self.enter()?;
         let epoch = self
@@ -481,7 +487,7 @@ impl DhtBackend {
     pub fn cancel(&self, key: [u8; 20]) -> Result<()> {
         match &*lock(&self.state) {
             State::Open(client) => client.cancel(Id::from(key)).map_err(request_error),
-            State::Closed => Err(Error::Invalid("DHT_CLOSED")),
+            State::Closed => Err(Error::Dht(bee_core::DhtError::Closed)),
         }
     }
 
@@ -495,14 +501,16 @@ impl DhtBackend {
         let guard = match self.state.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return Err(Error::Invalid("DHT_BUSY")),
+            Err(TryLockError::WouldBlock) => {
+                return Err(Error::Dht(bee_core::DhtError::Busy));
+            }
         };
         match &*guard {
             State::Open(client) => {
                 client.request_shutdown();
                 Ok(())
             }
-            State::Closed => Err(Error::Invalid("DHT_CLOSED")),
+            State::Closed => Err(Error::Dht(bee_core::DhtError::Closed)),
         }
     }
 
@@ -531,7 +539,7 @@ impl DhtBackend {
                 *lock(&self.state) = State::Closed;
                 Ok(())
             }
-            Err(_) => Err(Error::Invalid("DHT_CLOSE_TIMEOUT")),
+            Err(_) => Err(Error::Dht(bee_core::DhtError::CloseTimeout)),
         }
     }
 
@@ -541,7 +549,7 @@ impl DhtBackend {
             Ok(guard) => Ok(guard),
             // A panicking caller must not turn this backend into a permanent refusal.
             Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => Err(Error::Invalid("DHT_BUSY")),
+            Err(TryLockError::WouldBlock) => Err(Error::Dht(bee_core::DhtError::Busy)),
         }
     }
 
@@ -549,7 +557,7 @@ impl DhtBackend {
     fn client(&self) -> Result<Dht> {
         match &*lock(&self.state) {
             State::Open(client) => Ok(Dht::clone(client)),
-            State::Closed => Err(Error::Invalid("DHT_CLOSED")),
+            State::Closed => Err(Error::Dht(bee_core::DhtError::Closed)),
         }
     }
 
@@ -587,7 +595,7 @@ pub(super) fn verify_announce(
     private_targets: bool,
 ) -> Result<()> {
     if external.port() == 0 || external.port() == dht_port {
-        return Err(Error::Invalid("DHT_MESH_PORT_REFUSED"));
+        return Err(Error::Dht(bee_core::DhtError::MeshPortRefused));
     }
     let shape = if private_targets {
         lab_target(external)
@@ -595,7 +603,7 @@ pub(super) fn verify_announce(
         default_target(external)
     };
     if !shape {
-        return Err(Error::Invalid("DHT_MESH_ADDRESS_NOT_PERMITTED"));
+        return Err(Error::Dht(bee_core::DhtError::MeshAddressNotPermitted));
     }
     let Some(observed_ip) = (if private_targets {
         // A lab has no independent WAN observation of its own, so the DHT vote is all it has.
@@ -603,10 +611,10 @@ pub(super) fn verify_announce(
     } else {
         observed.mesh
     }) else {
-        return Err(Error::Invalid("DHT_WAN_UNKNOWN"));
+        return Err(Error::Dht(bee_core::DhtError::WanUnknown));
     };
     if observed_ip != *external.ip() {
-        return Err(Error::Invalid("DHT_WAN_MISMATCH"));
+        return Err(Error::Dht(bee_core::DhtError::WanMismatch));
     }
     Ok(())
 }
@@ -658,18 +666,20 @@ fn usable_source(ip: IpAddr) -> bool {
 
 fn request_error(error: RequestError) -> Error {
     match error {
-        RequestError::Busy => Error::Invalid("DHT_BUSY"),
-        RequestError::Closed => Error::Invalid("DHT_CLOSED"),
-        RequestError::Cancelled => Error::Invalid("DHT_CANCELLED"),
+        RequestError::Busy => Error::Dht(bee_core::DhtError::Busy),
+        RequestError::Closed => Error::Dht(bee_core::DhtError::Closed),
+        RequestError::Cancelled => Error::Dht(bee_core::DhtError::Cancelled),
         // The put taxonomy is what makes a failed announcement diagnosable: a missing close node,
         // a peer error response and a timeout need different fixes.
-        RequestError::Query(error) => Error::Invalid(match error {
-            PutError::Query(PutQueryError::NoClosestNodes) => "DHT_PUT_NO_CLOSEST",
-            PutError::Query(PutQueryError::ErrorResponse(_)) => "DHT_PUT_ERROR_RESPONSE",
-            PutError::Query(PutQueryError::Timeout) => "DHT_PUT_TIMEOUT",
-            PutError::Query(PutQueryError::Busy) => "DHT_PUT_BUSY",
-            PutError::Query(PutQueryError::Cancelled) => "DHT_PUT_CANCELLED",
-            PutError::Concurrency(_) => "DHT_PUT_CONCURRENCY",
+        RequestError::Query(error) => Error::Dht(match error {
+            PutError::Query(PutQueryError::NoClosestNodes) => bee_core::DhtError::PutNoClosest,
+            PutError::Query(PutQueryError::ErrorResponse(_)) => {
+                bee_core::DhtError::PutErrorResponse
+            }
+            PutError::Query(PutQueryError::Timeout) => bee_core::DhtError::PutTimeout,
+            PutError::Query(PutQueryError::Busy) => bee_core::DhtError::PutBusy,
+            PutError::Query(PutQueryError::Cancelled) => bee_core::DhtError::PutCancelled,
+            PutError::Concurrency(_) => bee_core::DhtError::PutConcurrency,
         }),
     }
 }
@@ -769,7 +779,7 @@ mod native_boundary_tests {
         // A KRPC vote alone is never enough for a public announcement ...
         assert!(matches!(
             verify_announce(vote(public), public, 65535, false),
-            Err(Error::Invalid("DHT_WAN_UNKNOWN"))
+            Err(Error::Dht(bee_core::DhtError::WanUnknown))
         ));
         // ... while the lab backend's own opt-in keeps its reserved private tuple admissible,
         // with either the mesh-side observation or the DHT vote behind it.
@@ -789,7 +799,7 @@ mod native_boundary_tests {
         };
         assert!(matches!(
             native_backed.announce_guarded([0; 20], public, None),
-            Err(Error::Invalid("DHT_ANNOUNCE_GUARD_REQUIRED"))
+            Err(Error::Dht(bee_core::DhtError::AnnounceGuardRequired))
         ));
         // A public announcement needs the live fence even when the backend owns no permit.
         let public_backed = DhtBackend {
@@ -804,7 +814,7 @@ mod native_boundary_tests {
         };
         assert!(matches!(
             public_backed.announce_guarded([0; 20], public, None),
-            Err(Error::Invalid("DHT_ANNOUNCE_GUARD_REQUIRED"))
+            Err(Error::Dht(bee_core::DhtError::AnnounceGuardRequired))
         ));
     }
 }

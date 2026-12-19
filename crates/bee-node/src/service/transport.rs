@@ -253,7 +253,7 @@ fn mapping(
         }
     };
     let neighbor = node.transports.neighbors.get(&peer).ok_or_else(invalid)?;
-    for (socket, udp) in node.transports.sockets.iter().enumerate() {
+    for (socket, udp) in node.transports.sockets.slots() {
         let udp_local = udp.local_addr()?;
         if udp_local.is_ipv6() != local.is_ipv6() {
             continue;
@@ -570,7 +570,9 @@ impl Transport {
                 let classification = match &probed {
                     Ok(_) => "accepted".to_string(),
                     Err(Error::Invalid(code)) => format!("invalid:{code}"),
-                    Err(Error::Transport(reason)) => format!("transport:{}", reason.code()),
+                    Err(Error::Rebind(_)) => "rebind".to_string(),
+                    Err(Error::ControlState(_)) => "control".to_string(),
+                    Err(Error::Transport(_)) => "transport".to_string(),
                     Err(Error::Rpc(failure)) => format!("{}:{}", failure.code(), failure.reason()),
                     Err(Error::Io(error)) => format!("io:{:?}", error.raw_os_error()),
                     Err(_) => "other".to_string(),
@@ -757,7 +759,9 @@ impl Transport {
                         )
                         .map_err(|error| match error {
                             Error::Invalid(code) => format!("attach:{code}"),
-                            Error::Transport(reason) => format!("attach:{}", reason.code()),
+                            Error::Rebind(_) => "attach:rebind".into(),
+                            Error::ControlState(_) => "attach:control".into(),
+                            Error::Transport(_) => "attach:transport".into(),
                             Error::Rpc(failure) => format!("attach:{}", failure.reason()),
                             Error::Io(io) => format!("attach:io:{:?}", io.raw_os_error()),
                             _ => "attach:other".into(),

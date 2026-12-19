@@ -1,5 +1,6 @@
 use super::*;
 use crate::experiment::{WALL, pump, session, setup_hop};
+use crate::telemetry::DropReason;
 use bee_core::RpcFailure;
 
 #[test]
@@ -50,7 +51,7 @@ fn unconfirmed_session_epoch_cannot_prepare_a_receive_label() {
     let source = nodes[0].addresses().unwrap()[0];
     assert!(matches!(
         nodes[1].datagram(source, &mut frame, WALL, 0, true),
-        Err(Error::Invalid("NO_SESSION_EPOCH"))
+        Err(Error::Path(bee_core::PathError::NoSessionEpoch))
     ));
     assert_eq!(
         (
@@ -207,18 +208,18 @@ fn a_direct_datagram_over_the_byte_rate_is_dropped_instead_of_ending_the_poll() 
     for _ in 0..200 {
         node.poll(WALL, 0)
             .expect("a refused datagram must not end the poll loop");
-        if node.stats.drop_reasons.contains_key("POLICY_RATE_LIMIT") {
+        if node.stats.drop_reasons.contains_key(&DropReason::Capacity) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(
-        node.stats.drop_reasons.get("POLICY_RATE_LIMIT"),
+        node.stats.drop_reasons.get(&DropReason::Capacity),
         Some(&1),
         "the refused datagram must be counted once: {:?}",
         node.stats.drop_reasons
     );
-    assert_eq!(node.stats.last_drop, Some("POLICY_RATE_LIMIT"));
+    assert_eq!(node.stats.last_drop, Some(DropReason::Capacity));
     assert_eq!(
         node.stats.dropped, 1,
         "only the refused datagram was counted"
@@ -333,11 +334,14 @@ fn authenticated_udp_data_survives_an_empty_bucket_but_handshakes_and_probes_do_
     let before = nodes[1]
         .stats
         .drop_reasons
-        .get("POLICY_RATE_LIMIT")
+        .get(&DropReason::Capacity)
         .copied()
         .unwrap_or(0);
     nodes[1].poll(WALL, 0).unwrap();
-    assert_eq!(nodes[1].stats.drop_reasons["POLICY_RATE_LIMIT"], before + 4);
+    assert_eq!(
+        nodes[1].stats.drop_reasons[&DropReason::Capacity],
+        before + 4
+    );
     assert_eq!(nodes[1].stats.cookie_retries_sent, retries);
     assert_eq!(nodes[1].transports.rebindings.candidate_count(), 0);
     assert!(nodes[1].receive_ip().is_none());

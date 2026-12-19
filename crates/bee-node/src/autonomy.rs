@@ -461,10 +461,14 @@ impl Node {
     }
 
     fn local_node_endpoints(&mut self, now: u64) -> Result<Vec<EndpointHint>> {
-        let mut endpoints =
-            bound_endpoint_hints(self.addresses()?.into_iter().enumerate().filter_map(
-                |(socket, address)| self.transports.udp_available(socket).then_some(address),
-            ));
+        let active: Vec<_> = self
+            .transports
+            .sockets
+            .slots()
+            .filter(|(socket, _)| self.transports.udp_available(*socket))
+            .map(|(_, socket_addr)| socket_addr.local_addr())
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let mut endpoints = bound_endpoint_hints(active);
         let observed = self
             .stun_observations(now)
             .into_iter()
@@ -600,7 +604,7 @@ impl Node {
         for (ticket, addresses) in pins {
             let id = bee_core::identity::node_id(&ticket.claims.subject);
             if id == self.id() {
-                return Err(Error::Invalid("SELF_BOOTSTRAP_TICKET"));
+                return Err(Error::Rpc(bee_core::RpcFailure::SelfBootstrapTicket));
             }
             if !declared.insert(id) {
                 return Err(Error::Invalid("BOOTSTRAP_ALREADY_CONFIGURED"));
@@ -956,6 +960,10 @@ impl Node {
                 error: result.as_ref().err().map(|error| match error {
                     Error::Invalid(reason) => *reason,
                     Error::Rpc(failure) => failure.reason(),
+                    Error::Sequence(_) => "sequence",
+                    Error::Topology(_) => "topology",
+                    Error::Hint(_) => "hint",
+                    Error::Path(_) => "path",
                     _ => "RECORD_ERROR",
                 }),
             });
@@ -1770,7 +1778,7 @@ impl Node {
                         None,
                     ),
                     Err(Error::Invalid(reason)) => (None, "send_failed", Some(*reason)),
-                    Err(Error::Transport(reason)) => (None, "send_failed", Some(reason.code())),
+                    Err(Error::Transport(_)) => (None, "send_failed", Some("transport")),
                     Err(Error::Rpc(failure)) => (None, "send_failed", Some(failure.reason())),
                     Err(_) => (None, "send_failed", Some("SEND_ERROR")),
                 };
@@ -2235,7 +2243,7 @@ mod reflection_tests;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests {
     use super::*;
-    use crate::{Limits, enrollment::Config};
+    use crate::{Limits, enrollment::Config, telemetry::DropReason};
     use bee_core::{identity::Identity, membership::TicketClaims};
     use std::path::PathBuf;
     const WALL: u64 = 1000;
@@ -3933,7 +3941,11 @@ pub(crate) mod tests {
             .iter()
             .position(|socket| socket.local_addr().is_ok_and(|local| local.is_ipv4()))
             .expect("dual-stack lab binds one IPv4 socket per node");
-        let dead_v4 = lab.nodes[0].transports.sockets.remove(index);
+        let dead_v4 = lab.nodes[0]
+            .transports
+            .sockets
+            .remove(index)
+            .expect("IPv4 socket");
         let end = 19_500;
         lab.pump(0, 0);
         assert!(lab.nodes[1].session_engine.handshakes.values().any(|h| {
@@ -4006,8 +4018,8 @@ pub(crate) mod tests {
         lab.pump(0, 10_500);
         let leaf = &lab.nodes[1];
         assert_eq!(leaf.stats.control_errors, 1);
-        assert_eq!(leaf.stats.last_drop, Some("NO_SOCKET_FAMILY"));
-        assert_eq!(leaf.stats.drop_reasons.get("NO_SOCKET_FAMILY"), Some(&1));
+        assert_eq!(leaf.stats.last_drop, Some(DropReason::Other));
+        assert_eq!(leaf.stats.drop_reasons.get(&DropReason::Other), Some(&1));
         assert_eq!(leaf.enrollment.as_ref().unwrap().autonomy.dials, 1);
         assert!(
             !leaf
@@ -4320,7 +4332,7 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             lab.nodes[0].receive_autonomy(ingress, &prior.encode().unwrap(), WALL + 2, 2000),
-            Err(Error::Invalid("STALE_SEQUENCE"))
+            Err(Error::Sequence(bee_core::SequenceError::StaleSequence))
         ));
         assert_eq!(
             lab.nodes[0].mesh_topology(WALL + 2, 2000).unwrap().nodes[&b].boot,

@@ -1,5 +1,6 @@
 //! 观察本网导出或对端导入的签名声明，并将批准绑定到已持久化的观察记录。
-use super::{Args, BAD, Result, client::Client};
+use super::{Args, Result, bad, client::Client};
+use crate::cli::error::CliError;
 use crate::cli::peering::{prefix, purpose};
 use bee_core::{
     management::{
@@ -53,7 +54,7 @@ impl Declaration {
             || declaration.publisher_root != root
             || declaration.direction != key.direction
         {
-            return Err("PEERING_ISSUER_NOT_DELEGATED".into());
+            return Err(CliError::precondition("PEERING_ISSUER_NOT_DELEGATED"));
         }
         declaration.verify_for_network(
             key.publisher,
@@ -79,7 +80,7 @@ impl Declaration {
 
     fn transit_scope(&self, args: &mut Args<'_>) -> Result<TransitScope> {
         if self.local != self.key.publisher {
-            return Err(BAD.into());
+            return Err(bad());
         }
         Ok(TransitScope::for_declaration(
             &self.declaration,
@@ -91,7 +92,7 @@ impl Declaration {
 
     fn require_current(&self, store: &PeeringObservationStore) -> Result<()> {
         if store.highest_seen(self.key) != Some((self.version, self.digest, false)) {
-            return Err("PEERING_OBSERVATION_MISMATCH".into());
+            return Err(CliError::precondition("PEERING_OBSERVATION_MISMATCH"));
         }
         Ok(())
     }
@@ -139,7 +140,7 @@ fn load(path: &Path) -> Result<PeeringObservationStore> {
 pub(super) fn observe(
     connection: crate::cli::endpoint::Connection,
     args: &mut Args<'_>,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     let import = Declaration::read(args)?;
     let path = Path::new(args.get("--state-file")?);
     let out = std::path::absolute(args.get("--out")?)?;
@@ -157,7 +158,7 @@ pub(super) fn observe(
         || head.digest != state.digest()?
         || head.commit_id != state.head().1
     {
-        return Err("STALE_VERSION".into());
+        return Err(CliError::precondition("STALE_VERSION").into());
     }
     let store = import.record(&state, &out, initialize, clear)?;
     let key = import.key.digest()?;
@@ -177,10 +178,10 @@ pub(super) fn observe(
 pub(super) fn issue(
     connection: crate::cli::endpoint::Connection,
     args: &mut Args<'_>,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     let export = Declaration::read(args)?;
     if export.digest != crate::cli::decode(args.get("--declaration")?)? {
-        return Err("PEERING_DECLARATION_MISMATCH".into());
+        return Err(CliError::precondition("PEERING_DECLARATION_MISMATCH").into());
     }
     let scope = export.transit_scope(args)?;
     let holder = crate::cli::decode::<32>(args.get("--holder")?)?;
@@ -190,7 +191,7 @@ pub(super) fn issue(
     args.finish()?;
     let client = Client::connect(connection)?;
     if client.rpc.admin_public_key().is_none() || holder == [0; 32] || revision == 0 {
-        return Err(BAD.into());
+        return Err(bad().into());
     }
     let request = bee::TransitIssueRequest {
         holder,
@@ -204,7 +205,7 @@ pub(super) fn issue(
     let bytes = response
         .grant
         .take()
-        .ok_or_else(|| super::CliError("MANAGEMENT_ARTIFACT_UNAVAILABLE: grant".into(), 5))?;
+        .ok_or_else(|| CliError::missing_artifact("grant"))?;
     let grant = TransitGrant::decode(&bytes)?;
     grant.authorize(
         &TransitExpectation {
@@ -233,7 +234,7 @@ pub(super) fn approval(
     let digest = crate::cli::decode(args.get("--declaration")?)?;
     if network != import.local || governance_public != import.local_root || import.digest != digest
     {
-        return Err("PEERING_DECLARATION_MISMATCH".into());
+        return Err(CliError::precondition("PEERING_DECLARATION_MISMATCH"));
     }
     let revoke = command == "transit-revoke";
     if !revoke {
@@ -247,7 +248,7 @@ pub(super) fn approval(
         .unwrap_or(bee_core::management::OpId::NONE);
     if matches!(command, "transit-approve" | "transit-revoke") {
         if revoke && expected_op == bee_core::management::OpId::NONE {
-            return Err(BAD.into());
+            return Err(bad());
         }
         let scope = import.transit_scope(args)?;
         let revision = super::number(args.get("--revision")?)?;

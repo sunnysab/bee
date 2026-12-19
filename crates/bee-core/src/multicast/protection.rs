@@ -33,7 +33,7 @@ impl Context {
             || !(self.group.is_multicast()
                 || matches!(self.group, IpAddr::V4(v) if !v.is_unspecified()))
         {
-            return Err(Error::Invalid("BAD_MULTICAST_CONTEXT"));
+            return Err(Error::Multicast(crate::MulticastError::ProtectionContext));
         }
         let mut out = Vec::with_capacity(128);
         out.extend_from_slice(&self.network);
@@ -51,7 +51,7 @@ impl Context {
                 out.extend_from_slice(&source.octets());
                 out.extend_from_slice(&group.octets());
             }
-            _ => return Err(Error::Invalid("BAD_MULTICAST_CONTEXT")),
+            _ => return Err(Error::Multicast(crate::MulticastError::ProtectionContext)),
         }
         out.push(self.protocol);
         out.extend_from_slice(&self.flow_tag.to_be_bytes());
@@ -97,7 +97,7 @@ impl ContentKey {
             use aws_lc_rs::aead::{CHACHA20_POLY1305, LessSafeKey, UnboundKey};
             LessSafeKey::new(
                 UnboundKey::new(&CHACHA20_POLY1305, &raw[..])
-                    .map_err(|_| Error::Invalid("AEAD_KEY_INIT"))?,
+                    .map_err(|_| Error::Multicast(crate::MulticastError::KeySetup))?,
             )
         };
         Ok(Self {
@@ -116,8 +116,11 @@ impl ContentKey {
         sequence: u64,
         packet: &[u8],
     ) -> Result<Vec<u8>> {
-        if identity.id() != context.publisher || epoch == 0 {
-            return Err(Error::Invalid("BAD_MULTICAST_CONTEXT"));
+        if identity.id() != context.publisher {
+            return Err(Error::Multicast(crate::MulticastError::PublisherMismatch));
+        }
+        if epoch == 0 {
+            return Err(Error::Multicast(crate::MulticastError::InvalidEpoch));
         }
         crate::session::validate_ip(packet)?;
         if packet.len() + multicast::OVERHEAD > bee_wire::DATA_FRAME_MAX {
@@ -180,7 +183,7 @@ pub fn verify_source(
 
 fn verify_frame(public: &[u8; 32], context: &Context, frame: &Frame<'_>) -> Result<()> {
     if identity::node_id(public) != context.publisher {
-        return Err(Error::Invalid("BAD_MULTICAST_PUBLISHER"));
+        return Err(Error::Multicast(crate::MulticastError::PublisherMismatch));
     }
     let aad = aad(context, frame.content_epoch, frame.sequence)?;
     identity::verify_signature(
@@ -192,12 +195,12 @@ fn verify_frame(public: &[u8; 32], context: &Context, frame: &Frame<'_>) -> Resu
 
 fn aad(context: &Context, epoch: u32, sequence: u64) -> Result<Vec<u8>> {
     if epoch == 0 {
-        return Err(Error::Invalid("BAD_MULTICAST_EPOCH"));
+        return Err(Error::Multicast(crate::MulticastError::InvalidEpoch));
     }
     if sequence >> multicast::COUNTER_BITS != u64::from(context.tree)
         || sequence & multicast::COUNTER_MAX == 0
     {
-        return Err(Error::Invalid("BAD_MULTICAST_SEQUENCE"));
+        return Err(Error::Multicast(crate::MulticastError::InvalidSequence));
     }
     let mut out = b"mesh-multicast-content-v1\0".to_vec();
     out.extend_from_slice(&context.encode()?);
@@ -229,7 +232,7 @@ fn seal_aead(key: &ContentKey, nonce: [u8; 12], aad: &[u8], data: &mut [u8]) -> 
     let tag = key
         .cipher
         .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), data)
-        .map_err(|_| Error::Invalid("AEAD_ENCRYPT"))?;
+        .map_err(|_| Error::Multicast(crate::MulticastError::Encryption))?;
     Ok(tag.as_ref().try_into().expect("fixed tag"))
 }
 
@@ -244,7 +247,7 @@ fn open_aead(key: &ContentKey, nonce: [u8; 12], aad: &[u8], data: &[u8]) -> Resu
             Aad::from(aad),
             &mut out,
         )
-        .map_err(|_| Error::Invalid("AEAD_INVALID"))?
+        .map_err(|_| Error::Multicast(crate::MulticastError::Authentication))?
         .len();
     out.truncate(len);
     Ok(out)
@@ -259,7 +262,7 @@ fn seal_aead(key: &ContentKey, nonce: [u8; 12], aad: &[u8], data: &mut [u8]) -> 
     ChaCha20Poly1305::new((&*key.raw).into())
         .encrypt_inout_detached(&nonce.into(), aad, data.into())
         .map(Into::into)
-        .map_err(|_| Error::Invalid("AEAD_ENCRYPT"))
+        .map_err(|_| Error::Multicast(crate::MulticastError::Encryption))
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")))]
@@ -270,5 +273,5 @@ fn open_aead(key: &ContentKey, nonce: [u8; 12], aad: &[u8], data: &[u8]) -> Resu
     };
     ChaCha20Poly1305::new((&*key.raw).into())
         .decrypt(&nonce.into(), Payload { msg: data, aad })
-        .map_err(|_| Error::Invalid("AEAD_INVALID"))
+        .map_err(|_| Error::Multicast(crate::MulticastError::Authentication))
 }

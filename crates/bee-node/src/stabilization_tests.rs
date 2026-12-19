@@ -13,7 +13,7 @@ fn missing_neighbor_keeps_existing_error_semantics() {
     let hops = vec![nodes[0].id(), nodes[2].id()];
     let result = nodes[0].install(hops, 60, WALL, 0);
     assert!(
-        matches!(result, Err(Error::Invalid("NO_NEIGHBOR"))),
+        matches!(result, Err(Error::Path(bee_core::PathError::NoNeighbor))),
         "actual: {result:?}"
     );
     assert_eq!(nodes[0].resources().paths, 0);
