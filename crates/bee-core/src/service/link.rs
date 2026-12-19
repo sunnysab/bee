@@ -396,7 +396,9 @@ impl Link {
         };
         let noise = crypto.write(ctx, wall, now)?;
         if noise.len() != 32 {
-            return Err(Error::Invalid("GUEST_LINK_INITIAL_NOISE_LENGTH"));
+            return Err(Error::Guest(crate::GuestError::Decode(
+                crate::DecodeError::length("initial noise", 32, 0),
+            )));
         }
         match mode {
             SessionMode::NeighborAuth => {
@@ -1380,12 +1382,11 @@ fn stale(error: &Error) -> bool {
 
 /// A verified context is an operation precondition, not a property of one frame or packet.
 fn context_failure(error: &Error) -> bool {
-    match error {
-        Error::Rpc(RpcFailure::GuestManagementUnavailable) => true,
-        Error::Guest(crate::GuestError::ChannelBindingMismatch) => true,
-        Error::Invalid(label) => label.starts_with("GUEST_CONTEXT_"),
-        _ => false,
-    }
+    matches!(
+        error,
+        Error::Rpc(RpcFailure::GuestManagementUnavailable)
+            | Error::Guest(crate::GuestError::ChannelBindingMismatch)
+    )
 }
 
 /// Leaf state that can no longer describe any packet of this cap.
@@ -1423,7 +1424,9 @@ fn frame_or_drop<T>(result: Result<T>) -> Result<Option<T>> {
 fn new_id() -> Result<PathId> {
     let id = random::<16>()?;
     if id == [0; 16] {
-        return Err(Error::Invalid("GUEST_LINK_ZERO_RANDOM_ID"));
+        return Err(Error::Guest(crate::GuestError::Decode(
+            crate::DecodeError::ZeroField { field: "random id" },
+        )));
     }
     Ok(id)
 }

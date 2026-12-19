@@ -15,7 +15,7 @@ macro_rules! metric_labels {
     ($(#[$doc:meta])* $kind:ident { $($(#[$variant_doc:meta])* $variant:ident => $label:literal),+ $(,)? }) => {
         $(#[$doc])*
         #[repr(usize)]
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
         pub enum $kind {
             $($(#[$variant_doc])* $variant),+
         }
@@ -132,23 +132,31 @@ impl DropReason {
         {
             return Self::Capacity;
         }
-        if code.ends_with("_EXPIRED") || code == "EXPIRED" {
+        if code.ends_with("_EXPIRED") || code.ends_with("_TIMEOUT") || code == "EXPIRED" {
             return Self::Expired;
         }
         match code {
             "BAD_HOP_MAC" | "BAD_HOP_TAG_LENGTH" | "HOP_AUTH_FAILED" | "HOP_AUTH_NOT_INSTALLED" => {
                 Self::HopAuth
             }
-            "BAD_DATA" | "BAD_CONTROL_PAYLOAD" | "BAD_HOP_FRAME_LENGTH" | "BAD_INGRESS_LABEL" => {
-                Self::Malformed
-            }
+            "BAD_DATA"
+            | "BAD_CONTROL_PAYLOAD"
+            | "BAD_HOP_FRAME_LENGTH"
+            | "BAD_INGRESS_LABEL"
+            | "INVALID_LABEL" => Self::Malformed,
             "IO_ERROR" | "UNEXPECTED_TCP_CARRIER" => Self::Transport,
             "PACKET_ACL_DENIED" => Self::PacketAclDenied,
             "MANAGEMENT_QUEUED_ACCESS_REJECTED" => Self::Unauthorized,
             _ if code.starts_with("REPLAY") => Self::Replay,
             _ if ["COOKIE", "UNAUTHORIZED", "FORBIDDEN"]
                 .iter()
-                .any(|prefix| code.starts_with(prefix)) =>
+                .any(|prefix| code.starts_with(prefix))
+                || code.ends_with("_DENIED")
+                || code.ends_with("_FORBIDDEN")
+                || matches!(
+                    code,
+                    "NOT_AUTHORIZED" | "UNVERIFIED_CONTROL_DENIED" | "INSTANCE_NOT_DELEGATED"
+                ) =>
             {
                 Self::Unauthorized
             }
@@ -169,8 +177,8 @@ impl DropReason {
     /// string classifier; domain variants are matched directly. No peer-controlled string is kept.
     pub fn from_error(error: &bee_core::Error) -> Self {
         use bee_core::{
-            ControlStateError, Error, LabelError, PathError, RebindError, ServiceRuntimeError,
-            SessionError, TransportError,
+            ControlStateError, DhtError, DiscoveryError, Error, LabelError, PathError, RebindError,
+            ServiceRuntimeError, SessionError, TransportError,
         };
         match error {
             Error::Invalid(code) => Self::classify(code),
@@ -186,6 +194,16 @@ impl DropReason {
             Error::Label(
                 LabelError::TtlExpired | LabelError::LeaseExpired | LabelError::StaleOrExpired,
             ) => Self::Expired,
+            Error::Label(
+                LabelError::IngressForbidden
+                | LabelError::TrustedIngressForbidden
+                | LabelError::LabelNotActive
+                | LabelError::PeeringLabelInactive,
+            ) => Self::Unauthorized,
+            Error::Label(LabelError::NextHopDown) => Self::Transport,
+            Error::ControlState(ControlStateError::Ttl) => Self::Expired,
+            Error::Discovery(DiscoveryError::CloseTimeout) => Self::Expired,
+            Error::Dht(DhtError::CloseTimeout | DhtError::PutTimeout) => Self::Expired,
             Error::Capacity(_) | Error::Membership(_) => Self::Capacity,
             Error::Transport(
                 TransportError::NativeConnectionLimited
@@ -246,6 +264,13 @@ impl DropReason {
             Error::ServiceRuntime(ServiceRuntimeError::OutputBackpressure) => Self::Capacity,
             _ => Self::Other,
         }
+    }
+}
+
+/// 输出边界按分类名序列化；统计容器内部持有枚举，指标基数固定为分类数。
+impl serde::Serialize for DropReason {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
     }
 }
 

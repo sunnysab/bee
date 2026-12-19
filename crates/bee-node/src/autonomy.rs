@@ -2239,7 +2239,7 @@ mod reflection_tests;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests {
     use super::*;
-    use crate::{Limits, enrollment::Config};
+    use crate::{Limits, enrollment::Config, telemetry::DropReason};
     use bee_core::{identity::Identity, membership::TicketClaims};
     use std::path::PathBuf;
     const WALL: u64 = 1000;
@@ -4010,8 +4010,8 @@ pub(crate) mod tests {
         lab.pump(0, 10_500);
         let leaf = &lab.nodes[1];
         assert_eq!(leaf.stats.control_errors, 1);
-        assert_eq!(leaf.stats.last_drop, Some("NO_SOCKET_FAMILY"));
-        assert_eq!(leaf.stats.drop_reasons.get("NO_SOCKET_FAMILY"), Some(&1));
+        assert_eq!(leaf.stats.last_drop, Some(DropReason::Other));
+        assert_eq!(leaf.stats.drop_reasons.get(&DropReason::Other), Some(&1));
         assert_eq!(leaf.enrollment.as_ref().unwrap().autonomy.dials, 1);
         assert!(
             !leaf

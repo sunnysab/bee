@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     Limits,
     connectivity::{DiscoverySecret, DiscoverySeeds, discovery::Config, test_fixtures},
+    telemetry::DropReason,
 };
 use bee_core::RpcFailure;
 use bee_core::membership::{TICKET_LEN, Ticket};
@@ -613,22 +614,18 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     ));
     // Stop waiting at the first completed lookup, well before the next 60-second period.
     let deadline = Instant::now() + Duration::from_secs(25);
-    while Instant::now() < deadline
-        && !nodes[0]
-            .stats
-            .drop_reasons
-            .contains_key("DISCOVERY_LOOKUP_EMPTY")
+    while Instant::now() < deadline && !nodes[0].stats.drop_reasons.contains_key(&DropReason::Other)
     {
         std::thread::sleep(Duration::from_millis(100));
         pump(&mut nodes, now)?;
     }
     assert_eq!(
-        nodes[0].stats.drop_reasons.get("DISCOVERY_LOOKUP_EMPTY"),
+        nodes[0].stats.drop_reasons.get(&DropReason::Other),
         Some(&1)
     );
     pump(&mut nodes, now)?;
     assert_eq!(
-        nodes[0].stats.drop_reasons.get("DISCOVERY_LOOKUP_EMPTY"),
+        nodes[0].stats.drop_reasons.get(&DropReason::Other),
         Some(&1)
     );
     assert!(nodes[0].neighbor_epoch(offline_id).is_none());
@@ -912,7 +909,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     let refused = nodes[0]
         .stats
         .drop_reasons
-        .get("COOKIE_REQUIRED")
+        .get(&DropReason::Unauthorized)
         .copied()
         .unwrap_or(0);
     nodes[4].transports.sockets[0].send_to(&frame, owner_addr)?;
@@ -921,7 +918,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
         nodes[0]
             .stats
             .drop_reasons
-            .get("COOKIE_REQUIRED")
+            .get(&DropReason::Unauthorized)
             .copied()
             .unwrap_or(0),
         refused + 1,
@@ -965,7 +962,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     let mac_drops = nodes[2]
         .stats
         .drop_reasons
-        .get("BAD_HOP_MAC")
+        .get(&DropReason::HopAuth)
         .copied()
         .unwrap_or(0);
     nodes[4].transports.sockets[0].send_to(&forged, relay_addr)?;
@@ -978,7 +975,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
         nodes[2]
             .stats
             .drop_reasons
-            .get("BAD_HOP_MAC")
+            .get(&DropReason::HopAuth)
             .copied()
             .unwrap_or(0),
         mac_drops + 1,

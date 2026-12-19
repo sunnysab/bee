@@ -728,8 +728,16 @@ fn domain_category(failure: &Error) -> RpcFailure {
             bee_core::GuestError::SequenceRequiredOrExists => RpcFailure::Conflict,
             bee_core::GuestError::UnrelatedMemberDisclosure => RpcFailure::PermissionDenied,
             bee_core::GuestError::UnrelatedPolicyDisclosure => RpcFailure::PermissionDenied,
+            // 访客对象的结构校验：请求体本身不合法。
+            bee_core::GuestError::Decode(_)
+            | bee_core::GuestError::NotGuestObject
+            | bee_core::GuestError::NotGuestRevocation
+            | bee_core::GuestError::ConsentDirection
+            | bee_core::GuestError::RestoreMalformed
+            | bee_core::GuestError::MemberProofInvalid => RpcFailure::InvalidArgument,
         },
         Error::Service(reason) => match reason {
+            bee_core::ServiceError::Decode(_) => RpcFailure::InvalidArgument,
             bee_core::ServiceError::ExposureAdminDenied => RpcFailure::PermissionDenied,
             bee_core::ServiceError::ExposureDisabled => RpcFailure::Conflict,
             bee_core::ServiceError::ExposureListenConflict => RpcFailure::Conflict,
@@ -753,6 +761,18 @@ fn domain_category(failure: &Error) -> RpcFailure {
             }
             bee_core::ServiceError::ServiceGuestRealNetworkPermitRequired => RpcFailure::Conflict,
             bee_core::ServiceError::ServiceMemberProofRequired => RpcFailure::Conflict,
+            // 服务对象的结构校验：请求体本身不合法。
+            bee_core::ServiceError::NotRegistryObject
+            | bee_core::ServiceError::NotRegistryRevocation
+            | bee_core::ServiceError::IssuedOutsideMembership
+            | bee_core::ServiceError::StaleSequence
+            | bee_core::ServiceError::InstanceDefinitionInvalid
+            | bee_core::ServiceError::RestoreMalformed
+            | bee_core::ServiceError::RestoreProof
+            | bee_core::ServiceError::RestoreFloor => RpcFailure::InvalidArgument,
+            bee_core::ServiceError::PolicyHistoricalMemberProof
+            | bee_core::ServiceError::PolicyHistoricalParentNotRequested
+            | bee_core::ServiceError::PolicyRestoreMalformed => RpcFailure::Conflict,
         },
         Error::ServiceRuntime(reason) => match reason {
             bee_core::ServiceRuntimeError::StartupTimeout => RpcFailure::WaitTimeout,

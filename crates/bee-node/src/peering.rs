@@ -263,7 +263,7 @@ impl StaticControl {
 pub(crate) struct PeeringLinkStatus<'a> {
     pub role: PeeringRole,
     pub handshake: PeeringHandshakeState,
-    pub last_rejection: Option<&'static str>,
+    pub last_rejection: Option<String>,
     pub traffic: Option<&'a PeeringTraffic>,
     pub control: Option<&'a StaticControl>,
 }
@@ -276,42 +276,6 @@ fn handshake_state(established: bool, handshaking: bool) -> PeeringHandshakeStat
         PeeringHandshakeState::Handshaking
     } else {
         PeeringHandshakeState::Waiting
-    }
-}
-
-fn rejection_code(error: &Error) -> &'static str {
-    match error {
-        Error::Wire(_) | Error::Control(_) => "BAD_PEERING_FRAME",
-        Error::Noise(_) => "PEERING_NOISE_REJECTED",
-        Error::Io(_) => "PEERING_IO_ERROR",
-        Error::Invalid(reason) => reason,
-        Error::Rpc(failure) => failure.reason(),
-        Error::Governance(_) => "governance",
-        Error::ManagementState(_) => "management_state",
-        Error::Membership(_) => "membership",
-        Error::Label(_) => "label",
-        Error::Ipam(_) => "ipam",
-        Error::Sequence(_) => "sequence",
-        Error::Topology(_) => "topology",
-        Error::Hint(_) => "hint",
-        Error::Rebind(_) => "rebind",
-        Error::ControlState(_) => "control_state",
-        Error::Session(_) => "session",
-        Error::Host(_) => "host",
-        Error::Store(_) => "store",
-        Error::Capacity(_) => "capacity",
-        Error::Transport(_) => "transport",
-        Error::Access(_) => "access",
-        Error::Dht(_) => "dht",
-        Error::Discovery(_) => "discovery",
-        Error::PortMapping(_) => "port_mapping",
-        Error::Punch(_) => "punch",
-        Error::Guest(_) => "guest",
-        Error::Service(_) => "service",
-        Error::ServiceRuntime(_) => "service_runtime",
-        Error::Path(_) => "path",
-        Error::OutcomeUnknown { .. } => "outcome_unknown",
-        Error::Identifier(_) => "identifier",
     }
 }
 
@@ -334,7 +298,7 @@ struct Peer {
     rebind_pending: bool,
     last: Option<Accepted>,
     #[cfg(target_os = "linux")]
-    last_rejection: Option<&'static str>,
+    last_rejection: Option<String>,
 }
 
 #[cfg(unix)]
@@ -928,15 +892,15 @@ impl Node {
         let rejection = self
             .live_local_peering(wall, now)
             .err()
-            .map(|_| "PEERING_LOCAL_TICKET_DENIED")
+            .map(|_| "PEERING_LOCAL_TICKET_DENIED".to_string())
             .or_else(|| {
                 peer.config
                     .trust
                     .known_ticket()
                     .filter(|ticket| ticket.claims.revoked)
-                    .map(|_| "PEERING_REMOTE_TICKET_REVOKED")
+                    .map(|_| "PEERING_REMOTE_TICKET_REVOKED".to_string())
             })
-            .or(peer.last_rejection);
+            .or_else(|| peer.last_rejection.clone());
         PeeringLinkStatus {
             role: PeeringRole::Gateway,
             handshake: handshake_state(
@@ -1189,7 +1153,7 @@ impl Node {
         }
         #[cfg(target_os = "linux")]
         if let Err(error) = &result {
-            peer.last_rejection = Some(rejection_code(error));
+            peer.last_rejection = Some(error.to_string());
         }
         self.peering.peers.insert(context, peer);
         result
@@ -2141,7 +2105,7 @@ impl Node {
             .is_some_and(|attempt| attempt.deadline <= now)
         {
             peer.last_rejection
-                .get_or_insert("PEERING_HANDSHAKE_TIMEOUT");
+                .get_or_insert_with(|| "PEERING_HANDSHAKE_TIMEOUT".to_string());
         }
         let trust = &peer.config.trust;
         let revision = self
@@ -2192,7 +2156,7 @@ impl Node {
             peer.next_dial = now;
             #[cfg(target_os = "linux")]
             {
-                peer.last_rejection = Some("PEERING_KEEPALIVE_TIMEOUT");
+                peer.last_rejection = Some("PEERING_KEEPALIVE_TIMEOUT".to_string());
             }
         }
         if peer

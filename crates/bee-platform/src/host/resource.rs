@@ -1996,61 +1996,11 @@ mod tests {
         }
     }
 
-    /// 本模块会产生的宿主失败变体及其诊断标签，与断言里的短码一一对应。
-    fn host_label(reason: HostError) -> &'static str {
-        match reason {
-            HostError::AddressUnplanned => "HOST_ADDRESS_UNPLANNED",
-            HostError::ChildNetAdminRequired => "HOST_CHILD_NET_ADMIN_REQUIRED",
-            HostError::CoexistRuleConflict => "HOST_COEXIST_RULE_CONFLICT",
-            HostError::CommandRefused => "HOST_COMMAND_REFUSED",
-            HostError::EndpointConflict => "HOST_ENDPOINT_CONFLICT",
-            HostError::ForwardLimit => "HOST_FORWARD_LIMIT",
-            HostError::ForwardRestoreFailed => "HOST_FORWARD_RESTORE_FAILED",
-            HostError::ForwardWrite => "HOST_FORWARD_WRITE",
-            HostError::IpDeadline => "HOST_IP_DEADLINE",
-            HostError::IpOutput => "HOST_IP_OUTPUT",
-            HostError::IpReap => "HOST_IP_REAP",
-            HostError::IpRuleAdd => "HOST_IP_RULE_ADD",
-            HostError::IpRuleDel => "HOST_IP_RULE_DEL",
-            HostError::IpRuleShow => "HOST_IP_RULE_SHOW",
-            HostError::IpSpawn => "HOST_IP_SPAWN",
-            HostError::IpWait => "HOST_IP_WAIT",
-            HostError::LinkError => "HOST_LINK_ERROR",
-            HostError::LinkMalformed => "HOST_LINK_MALFORMED",
-            HostError::LinkOverrun => "HOST_LINK_OVERRUN",
-            HostError::LinkRemoved => "HOST_LINK_REMOVED",
-            HostError::LinkTruncated => "HOST_LINK_TRUNCATED",
-            HostError::LinkWatch => "HOST_LINK_WATCH",
-            HostError::LocalConflict => "HOST_LOCAL_CONFLICT",
-            HostError::NamespaceChanged => "HOST_NETNS_CHANGED",
-            HostError::NamespaceUnavailable => "HOST_NETNS_UNAVAILABLE",
-            HostError::NatDeadline => "HOST_NAT_DEADLINE",
-            HostError::NatDelete => "HOST_NAT_DELETE",
-            HostError::NatForeign => "HOST_NAT_FOREIGN",
-            HostError::NatList => "HOST_NAT_LIST",
-            HostError::NatSnapshotMalformed => "HOST_NAT_SNAPSHOT_MALFORMED",
-            HostError::NatSpawn => "HOST_NAT_SPAWN",
-            HostError::NatStdin => "HOST_NAT_STDIN",
-            HostError::NatWrite => "HOST_NAT_WRITE",
-            HostError::OwnedIpAddressAdd => "OWNED_IP_ADDRESS_ADD",
-            HostError::OwnedIpLinkUp => "OWNED_IP_LINK_UP",
-            HostError::OwnedIpRouteAdd => "OWNED_IP_ROUTE_ADD",
-            HostError::RouteConflict => "HOST_ROUTE_CONFLICT",
-            HostError::RouteUnplanned => "HOST_ROUTE_UNPLANNED",
-            HostError::SnapshotMalformed => "HOST_SNAPSHOT_MALFORMED",
-            HostError::TunIndex => "HOST_TUN_IFINDEX",
-            HostError::TunLost => "HOST_TUN_LOST",
-            HostError::TunName => "HOST_TUN_NAME",
-            HostError::ViewNotValidated => "HOST_VIEW_NOT_VALIDATED",
-            other => panic!("unexpected host error in this module: {other:?}"),
-        }
-    }
-
-    /// 文档校验拒绝自带静态短码，宿主失败按变体还原短码，两类断言因此保持同一形状。
-    fn failure<T>(result: Result<T>) -> &'static str {
+    /// 断言用标签：文档校验拒绝沿用 `Invalid` 的静态串，宿主失败取变体名。
+    fn failure<T>(result: Result<T>) -> String {
         match result {
-            Err(Error::Invalid(label)) => label,
-            Err(Error::Host(reason)) => host_label(reason),
+            Err(Error::Invalid(label)) => label.to_owned(),
+            Err(Error::Host(reason)) => format!("{reason:?}"),
             Err(other) => panic!("expected a host or validation error, got {other:?}"),
             Ok(_) => panic!("expected a refusal"),
         }
@@ -2225,7 +2175,7 @@ mod tests {
         ] {
             assert_eq!(
                 failure(check_args(&config, &words(&refused), Some(&view))),
-                "HOST_COMMAND_REFUSED",
+                "CommandRefused",
                 "{refused:?}"
             );
         }
@@ -2238,7 +2188,7 @@ mod tests {
         ] {
             assert_eq!(
                 failure(check_args(&config, &words(&unplanned), Some(&view))),
-                "HOST_ROUTE_UNPLANNED",
+                "RouteUnplanned",
                 "{unplanned:?}"
             );
         }
@@ -2274,7 +2224,7 @@ mod tests {
                 &words(&["-4", "address", "add", "10.7.0.9/32", "dev", "bee0"]),
                 Some(&view)
             )),
-            "HOST_ADDRESS_UNPLANNED"
+            "AddressUnplanned"
         );
         assert_eq!(
             failure(check_args(
@@ -2282,7 +2232,7 @@ mod tests {
                 &words(&["-4", "route", "add", "10.7.0.9/32", "dev", "bee0"]),
                 Some(&view)
             )),
-            "HOST_ROUTE_UNPLANNED"
+            "RouteUnplanned"
         );
         assert_eq!(
             failure(check_args(
@@ -2290,7 +2240,7 @@ mod tests {
                 &words(&["-4", "address", "add", "10.7.0.3/32", "dev", "bee0"]),
                 Some(&view)
             )),
-            "HOST_ENDPOINT_CONFLICT"
+            "EndpointConflict"
         );
         assert_eq!(
             failure(check_args(
@@ -2298,7 +2248,7 @@ mod tests {
                 &words(&["-6", "route", "add", "fd00::3/128", "dev", "bee0"]),
                 Some(&accepted(&[], &["fd00::3"], &["fd00::3"]))
             )),
-            "HOST_ENDPOINT_CONFLICT"
+            "EndpointConflict"
         );
         // A withdrawal may address anything from the previous view, but an install may not run
         // before a view was validated at all.
@@ -2316,7 +2266,7 @@ mod tests {
         ] {
             assert_eq!(
                 failure(check_args(&config, &words(&install), None)),
-                "HOST_VIEW_NOT_VALIDATED",
+                "ViewNotValidated",
                 "{install:?}"
             );
         }
@@ -2378,7 +2328,7 @@ priority = 5200";
             wrong[index] = value.to_owned();
             assert_eq!(
                 failure(check_args(&config, &wrong, None)),
-                "HOST_COMMAND_REFUSED",
+                "CommandRefused",
                 "{wrong:?}"
             );
         }
@@ -2388,10 +2338,7 @@ priority = 5200";
             words(&["-j", "-4", "rule", "show", "pref", "5200"]),
             valid.iter().cloned().chain(words(&["iif", "lo"])).collect(),
         ] {
-            assert_eq!(
-                failure(check_args(&config, &wrong, None)),
-                "HOST_COMMAND_REFUSED"
-            );
+            assert_eq!(failure(check_args(&config, &wrong, None)), "CommandRefused");
         }
     }
 
@@ -2421,16 +2368,16 @@ priority = 5200";
             wrong[field] = value;
             assert_eq!(
                 failure(existing_rules(&desired, &json!([wrong]))),
-                "HOST_COEXIST_RULE_CONFLICT"
+                "CoexistRuleConflict"
             );
         }
         assert_eq!(
             failure(existing_rules(&desired, &json!([first, first]))),
-            "HOST_COEXIST_RULE_CONFLICT"
+            "CoexistRuleConflict"
         );
         assert_eq!(
             failure(existing_rules(&desired, &json!({}))),
-            "HOST_SNAPSHOT_MALFORMED"
+            "SnapshotMalformed"
         );
     }
 
@@ -2482,7 +2429,7 @@ priority = 5200";
                 bee_core::packetizer::DEFAULT_INNER_MTU,
                 deadline()
             )),
-            "HOST_COEXIST_RULE_CONFLICT"
+            "CoexistRuleConflict"
         );
         assert_eq!(ip(&["-j", "-4", "rule", "show"]), before_v4);
         ip(&["-6", "rule", "del", "pref", "5200", "table", "main"]);
@@ -2559,14 +2506,14 @@ priority = 5200";
         for malformed in ["", "10.0.0.0/33", "10.0.0.0/x", "fd00::/8", "10.0.0.0/"] {
             assert_eq!(
                 failure(prefix_of(malformed, false)),
-                "HOST_SNAPSHOT_MALFORMED",
+                "SnapshotMalformed",
                 "{malformed}"
             );
         }
         for malformed in ["fd00::/129", "10.0.0.0/8"] {
             assert_eq!(
                 failure(prefix_of(malformed, true)),
-                "HOST_SNAPSHOT_MALFORMED",
+                "SnapshotMalformed",
                 "{malformed}"
             );
         }
@@ -2672,10 +2619,10 @@ priority = 5200";
         };
         check(&snapshot).unwrap();
         snapshot.v4 = serde_json::json!([{"dst": "10.240.0.0/16", "dev": "lan0", "table": 100}]);
-        assert_eq!(failure(check(&snapshot)), "HOST_ROUTE_CONFLICT");
+        assert_eq!(failure(check(&snapshot)), "RouteConflict");
         snapshot.v4 = serde_json::json!([]);
         snapshot.v6 = serde_json::json!([{"type": "local", "dst": "fd42:7::/64", "dev": "lo", "table": "local"}]);
-        assert_eq!(failure(check(&snapshot)), "HOST_ROUTE_CONFLICT");
+        assert_eq!(failure(check(&snapshot)), "RouteConflict");
         snapshot.v6 = serde_json::json!([]);
         assert_eq!(
             failure(check_guest_snapshot(
@@ -2685,7 +2632,7 @@ priority = 5200";
                 &routes,
                 &set(&["fd42:7::2"])
             )),
-            "HOST_ENDPOINT_CONFLICT"
+            "EndpointConflict"
         );
         assert_eq!(
             failure(check_guest_snapshot(
@@ -2752,7 +2699,7 @@ priority = 5200";
                 &no_masquerade,
                 &empty
             )),
-            "HOST_LOCAL_CONFLICT"
+            "LocalConflict"
         );
         // A LAN prefix of another interface, another VPN's prefix and a policy-table prefix are
         // all coverage.
@@ -2765,7 +2712,7 @@ priority = 5200";
                     &no_masquerade,
                     &empty
                 )),
-                "HOST_ROUTE_CONFLICT",
+                "RouteConflict",
                 "{covered}"
             );
         }
@@ -2778,7 +2725,7 @@ priority = 5200";
                 &no_masquerade,
                 &empty
             )),
-            "HOST_ROUTE_CONFLICT"
+            "RouteConflict"
         );
         // A prefix in another routing table is still a coverage conflict.
         let policy_table = Observation {
@@ -2793,7 +2740,7 @@ priority = 5200";
                 &no_masquerade,
                 &empty
             )),
-            "HOST_ROUTE_CONFLICT"
+            "RouteConflict"
         );
         // The endpoint snapshot is part of the same check.
         assert_eq!(
@@ -2804,7 +2751,7 @@ priority = 5200";
                 &no_masquerade,
                 &set(&["10.7.0.2"])
             )),
-            "HOST_ENDPOINT_CONFLICT"
+            "EndpointConflict"
         );
     }
 
@@ -2843,7 +2790,7 @@ priority = 5200";
                 &prefixes(&["192.168.1.0/24"]),
                 &set(&["192.168.1.5"])
             )),
-            "HOST_ENDPOINT_CONFLICT"
+            "EndpointConflict"
         );
     }
 
@@ -2925,7 +2872,7 @@ priority = 5200";
                 &no_masquerade,
                 &empty
             )),
-            "HOST_ROUTE_CONFLICT"
+            "RouteConflict"
         );
         // The same /128 written as a forwarding or a terminating rule keeps its coverage: next to
         // the `throw`, only the `throw` is ignored and that other rule still refuses.
@@ -2952,7 +2899,7 @@ priority = 5200";
                     &no_masquerade,
                     &empty
                 )),
-                "HOST_ROUTE_CONFLICT",
+                "RouteConflict",
                 "{kind}"
             );
             assert_eq!(
@@ -2963,7 +2910,7 @@ priority = 5200";
                     &no_masquerade,
                     &empty
                 )),
-                "HOST_ROUTE_CONFLICT",
+                "RouteConflict",
                 "{kind}"
             );
         }
@@ -2992,7 +2939,7 @@ priority = 5200";
         ] {
             assert_eq!(
                 failure(routes_of("bee0", &value, true)),
-                "HOST_SNAPSHOT_MALFORMED",
+                "SnapshotMalformed",
                 "{value}"
             );
         }
@@ -3025,7 +2972,7 @@ priority = 5200";
         for value in malformed {
             assert_eq!(
                 failure(addresses_of(4, &value)),
-                "HOST_SNAPSHOT_MALFORMED",
+                "SnapshotMalformed",
                 "{value}"
             );
         }
@@ -3054,7 +3001,7 @@ priority = 5200";
         for value in malformed_routes {
             assert_eq!(
                 failure(routes_of("bee0", &value, false)),
-                "HOST_SNAPSHOT_MALFORMED",
+                "SnapshotMalformed",
                 "{value}"
             );
         }
@@ -3078,40 +3025,37 @@ priority = 5200";
         // The recorded device is gone: never re-attach to a same-name replacement.
         assert_eq!(
             failure(scan_links(ours, &link_frame(RTM_DELLINK, 7))),
-            "HOST_LINK_REMOVED"
+            "LinkRemoved"
         );
         assert_eq!(
             failure(scan_links(ours, &control_frame(NLMSG_OVERRUN))),
-            "HOST_LINK_OVERRUN"
+            "LinkOverrun"
         );
         assert_eq!(
             failure(scan_links(ours, &control_frame(NLMSG_ERROR))),
-            "HOST_LINK_ERROR"
+            "LinkError"
         );
         assert_eq!(
             failure(scan_links(ours, &control_frame(99))),
-            "HOST_LINK_MALFORMED"
+            "LinkMalformed"
         );
         assert_eq!(
             failure(scan_links(ours, &link_frame(RTM_DELLINK, -1))),
-            "HOST_LINK_MALFORMED"
+            "LinkMalformed"
         );
         // A message that claims more bytes than the datagram carries is never parsed as complete.
         let mut overrun = link_frame(RTM_NEWLINK, 7);
         overrun[0..4].copy_from_slice(&9_999u32.to_ne_bytes());
-        assert_eq!(failure(scan_links(ours, &overrun)), "HOST_LINK_TRUNCATED");
-        assert_eq!(failure(scan_links(ours, &[0u8; 8])), "HOST_LINK_TRUNCATED");
+        assert_eq!(failure(scan_links(ours, &overrun)), "LinkTruncated");
+        assert_eq!(failure(scan_links(ours, &[0u8; 8])), "LinkTruncated");
         // A frame shorter than the header it names, and one too short to carry an ifinfomsg.
         let mut short = link_frame(RTM_NEWLINK, 7);
         short[0..4].copy_from_slice(&15u32.to_ne_bytes());
-        assert_eq!(failure(scan_links(ours, &short)), "HOST_LINK_MALFORMED");
+        assert_eq!(failure(scan_links(ours, &short)), "LinkMalformed");
         let mut header_only = link_frame(RTM_NEWLINK, 7);
         header_only.truncate(NLMSG_HEADER + IFINFOMSG - 4);
         header_only[0..4].copy_from_slice(&((NLMSG_HEADER + IFINFOMSG - 4) as u32).to_ne_bytes());
-        assert_eq!(
-            failure(scan_links(ours, &header_only)),
-            "HOST_LINK_TRUNCATED"
-        );
+        assert_eq!(failure(scan_links(ours, &header_only)), "LinkTruncated");
     }
 
     fn loopback_resource() -> Resource {

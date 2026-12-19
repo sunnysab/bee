@@ -325,7 +325,11 @@ impl<'a> GuestVerifier<'a> {
         let rate = share(u64::from(descriptor.rate), count, index) as u32;
         let bytes = share(descriptor.byte_budget, count, index);
         if connections == 0 || rate == 0 || bytes == 0 {
-            return Err(Error::Invalid("GUEST_ZERO_CAP_SHARE"));
+            return Err(Error::Guest(crate::GuestError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: "capability share",
+                },
+            )));
         }
         let context = VerifiedGuestContext {
             binding: Binding {
@@ -396,7 +400,12 @@ fn validate_guest_addresses(ipv4: Ipv4Addr, ipv6: Ipv6Addr) -> Result<()> {
         || ipv6.is_loopback()
         || ipv6.is_multicast()
     {
-        return Err(Error::Invalid("GUEST_BAD_IPAM_ADDRESS"));
+        return Err(Error::Guest(crate::GuestError::Decode(
+            crate::DecodeError::InvalidValue {
+                field: "ipam address",
+                reason: "outside the managed address space",
+            },
+        )));
     }
     Ok(())
 }
@@ -524,7 +533,12 @@ impl GuestSession {
         ctx.check(self.binding, wall, now_ms)?;
         session::validate_ip(packet)?;
         if packet.len() > GUEST_INNER_MAX {
-            return Err(Error::Invalid("GUEST_FRAME_TOO_LARGE"));
+            return Err(Error::Guest(crate::GuestError::Decode(
+                crate::DecodeError::OutOfRange {
+                    field: "frame length",
+                    actual: 0,
+                },
+            )));
         }
         self.inner.encrypt(packet, label, 1, now_ms / 1000)
     }
@@ -543,7 +557,12 @@ impl GuestSession {
 fn check_frame(frame: &[u8]) -> Result<()> {
     let header = bee_wire::DataHeader::decode(frame)?;
     if frame[0] != bee_wire::DATA_PREFIX || header.ttl != 1 || frame.len() > GUEST_FRAME_MAX {
-        return Err(Error::Invalid("GUEST_NON_LEAF_FRAME"));
+        return Err(Error::Guest(crate::GuestError::Decode(
+            crate::DecodeError::InvalidValue {
+                field: "frame kind",
+                reason: "not a leaf frame",
+            },
+        )));
     }
     Ok(())
 }
@@ -635,7 +654,12 @@ impl GuestIngress {
         if !(bee_wire::MIN_LEN + bee_wire::HOP_TAG_LEN..=bee_wire::DATA_FRAME_MAX)
             .contains(&wire.len())
         {
-            return Err(Error::Invalid("GUEST_FRAME_TOO_LARGE"));
+            return Err(Error::Guest(crate::GuestError::Decode(
+                crate::DecodeError::OutOfRange {
+                    field: "frame length",
+                    actual: 0,
+                },
+            )));
         }
         check_frame(&wire[..wire.len() - bee_wire::HOP_TAG_LEN])?;
         self.inner.verify(wire)

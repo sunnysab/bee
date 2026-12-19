@@ -743,12 +743,12 @@ fn assert_relay_punch_wait(record_first: bool) {
     assert_eq!(
         home.relay_punch_events()
             .filter(|event| message_ids.contains(&event.message_id))
-            .map(|event| (event.message_id, event.at_ms, event.outcome))
+            .map(|event| (event.message_id, event.at_ms, event.outcome.as_str()))
             .collect::<Vec<_>>(),
         [
             (message_ids[0], now, wait_reason),
             (message_ids[1], now, wait_reason),
-            (message_ids[2], now, "punch"),
+            (message_ids[2], now, "punch has expired"),
         ]
     );
     assert_eq!(
@@ -864,7 +864,7 @@ fn assert_relay_punch_wait(record_first: bool) {
                         receiver.direct_probe_events().last().unwrap().stage,
                         "remote_absent"
                     );
-                    observed.push("punch");
+                    observed.push("punch has expired");
                 }
                 Payload::Punch { .. } if message_ids[1..].contains(&e.id) => {
                     panic!("expired Punch was sent")
@@ -883,7 +883,7 @@ fn assert_relay_punch_wait(record_first: bool) {
             )
             .unwrap();
     }
-    assert_eq!(observed, ["announcement", "punch"]);
+    assert_eq!(observed, ["announcement", "punch has expired"]);
     assert_eq!(
         home.relay_punch_events()
             .filter(|event| event.outcome == "submitted" && message_ids.contains(&event.message_id))
@@ -1250,7 +1250,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
             && event.message_id == id
             && event.stage == "round"
             && !event.verified
-            && event.error == Some("punch")));
+            && event.error.as_deref() == Some("unsolicited punch")));
         assert!(!node.session_engine.hop_preferred.contains_key(&origin));
         return;
     }

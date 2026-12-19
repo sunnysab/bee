@@ -28,9 +28,19 @@ fn address(ip: IpAddr) -> (u8, [u8; 16]) {
 fn decode_address(family: u8, bytes: [u8; 16]) -> Result<IpAddr> {
     match family {
         4 if bytes[..12] == [0; 12] => Ok(Ipv4Addr::from(array::<4>(&bytes, 12)).into()),
-        4 => Err(Error::Invalid("BAD_EXPOSURE_V4_PADDING")),
+        4 => Err(Error::Service(crate::ServiceError::Decode(
+            crate::DecodeError::InvalidValue {
+                field: "ipv4-mapped address",
+                reason: "the leading 12 bytes must be zero",
+            },
+        ))),
         6 => Ok(Ipv6Addr::from(bytes).into()),
-        _ => Err(Error::Invalid("BAD_EXPOSURE_FAMILY")),
+        _ => Err(Error::Service(crate::ServiceError::Decode(
+            crate::DecodeError::OutOfRange {
+                field: "address family",
+                actual: u64::from(family),
+            },
+        ))),
     }
 }
 
@@ -59,7 +69,12 @@ impl Source {
     /// Checks that the range is canonically masked and its prefix fits its family.
     pub fn validate(&self) -> Result<()> {
         if Prefix::new(self.ip, self.prefix).is_none() {
-            return Err(Error::Invalid("BAD_EXPOSURE_CIDR"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "source prefix",
+                    reason: "prefix length does not fit the address",
+                },
+            )));
         }
         Ok(())
     }
@@ -104,19 +119,30 @@ impl Lease {
     /// No signature, lifetime, policy freshness, local permit or authorization check.
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < PREFIX_LEN + SUFFIX_LEN {
-            return Err(Error::Invalid("BAD_EXPOSURE_LENGTH"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::length("exposure body", PREFIX_LEN + SUFFIX_LEN, bytes.len()),
+            )));
         }
         let count = usize::from(bytes[51]);
         if count > MAX_SOURCES {
-            return Err(Error::Invalid("BAD_EXPOSURE_COUNT"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::OutOfRange {
+                    field: "source count",
+                    actual: count as u64,
+                },
+            )));
         }
         let suffix = PREFIX_LEN + SOURCE_LEN * count;
         if bytes.len() != suffix + SUFFIX_LEN {
-            return Err(Error::Invalid("BAD_EXPOSURE_LENGTH"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::length("exposure body", suffix + SUFFIX_LEN, bytes.len()),
+            )));
         }
         let flags = bytes[suffix + 38];
         if !matches!(flags, 2 | 3) {
-            return Err(Error::Invalid("BAD_EXPOSURE_FLAGS"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::UnknownBits { field: "flags" },
+            )));
         }
         let listen = SocketAddr::new(
             decode_address(bytes[32], array(bytes, 33))?,
@@ -145,13 +171,33 @@ impl Lease {
 
     fn validate(&self) -> Result<()> {
         if self.id == [0; 16] || self.service == [0; 16] || self.policy_head == [0; 32] {
-            return Err(Error::Invalid("ZERO_EXPOSURE_FIELD"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::ZeroField {
+                    field: if self.id == [0; 16] {
+                        "exposure id"
+                    } else if self.service == [0; 16] {
+                        "service id"
+                    } else {
+                        "policy head"
+                    },
+                },
+            )));
         }
         if self.sources.len() > MAX_SOURCES {
-            return Err(Error::Invalid("BAD_EXPOSURE_COUNT"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::OutOfRange {
+                    field: "source count",
+                    actual: self.sources.len() as u64,
+                },
+            )));
         }
         if !(1..=16).contains(&self.connection_limit) || self.rate == 0 {
-            return Err(Error::Invalid("BAD_EXPOSURE_BUDGET"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "connection limit or rate",
+                    reason: "limit must be 1..=16 and rate must be non-zero",
+                },
+            )));
         }
         let ip = self.listen.ip();
         // Mapped listeners retain their IPv6 encoding but still target IPv4 sockets.
@@ -163,13 +209,23 @@ impl Lease {
             || matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
             || (!ip.is_loopback() && !self.public_bind)
         {
-            return Err(Error::Invalid("BAD_EXPOSURE_LISTEN"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "listen address",
+                    reason: "public bindings must be public addresses without scope or flow info",
+                },
+            )));
         }
         // Scope IDs and flow labels have no representation in the frozen body.
         if let SocketAddr::V6(listen) = self.listen
             && (listen.scope_id() != 0 || listen.flowinfo() != 0)
         {
-            return Err(Error::Invalid("BAD_EXPOSURE_LISTEN"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::InvalidValue {
+                    field: "listen address",
+                    reason: "public bindings must be public addresses without scope or flow info",
+                },
+            )));
         }
         for source in &self.sources {
             source.validate()?;
@@ -179,7 +235,9 @@ impl Lease {
             .windows(2)
             .any(|pair| pair[0].tuple() >= pair[1].tuple())
         {
-            return Err(Error::Invalid("BAD_EXPOSURE_SOURCE_ORDER"));
+            return Err(Error::Service(crate::ServiceError::Decode(
+                crate::DecodeError::Unordered { field: "sources" },
+            )));
         }
         Ok(())
     }

@@ -12,6 +12,7 @@ mod abuse_tests;
 use crate::{
     Node,
     experiment::{self, WALL, hex as to_hex},
+    telemetry::DropReason,
 };
 use bee_core::{Error, NodeId, PathId, Result, SessionError};
 use bee_wire::DataHeader;
@@ -182,8 +183,8 @@ fn total_drops(node: &Node) -> u64 {
     node.stats.drop_reasons.values().sum()
 }
 
-fn drop_count(node: &Node, reason: &str) -> u64 {
-    node.stats.drop_reasons.get(reason).copied().unwrap_or(0)
+fn drop_count(node: &Node, reason: DropReason) -> u64 {
+    node.stats.drop_reasons.get(&reason).copied().unwrap_or(0)
 }
 
 fn drain_inbox(node: &mut Node) {
@@ -307,7 +308,7 @@ fn forged_hop_frames_are_not_forwarded_delivered_or_answered() {
     experiment::pump(&mut lab.nodes, 0).unwrap();
     before.assert_dropped_only(&lab, "correct_label_without_hop_key");
     assert!(
-        drop_count(&lab.nodes[1], "BAD_HOP_MAC") >= 2,
+        drop_count(&lab.nodes[1], DropReason::HopAuth) >= 2,
         "no BAD_HOP_MAC evidence: {:?}",
         lab.nodes[1].stats.drop_reasons
     );
@@ -335,13 +336,13 @@ fn forged_mac_with_max_counter_does_not_poison_the_next_valid_packet() {
     poison[last] ^= 0xff;
     // Nothing queued from setup may be polled away while the counter is observed.
     drain_socket(&lab.nodes[0].transports.sockets[0]);
-    let bad_mac = drop_count(&lab.nodes[1], "BAD_HOP_MAC");
+    let bad_mac = drop_count(&lab.nodes[1], DropReason::HopAuth);
     let before = Snapshot::of(&lab);
     inject(&mut lab, &poison, 0);
     experiment::pump(&mut lab.nodes, 0).unwrap();
     before.assert_dropped_only(&lab, "max_counter_bad_mac");
     assert_eq!(
-        drop_count(&lab.nodes[1], "BAD_HOP_MAC"),
+        drop_count(&lab.nodes[1], DropReason::HopAuth),
         bad_mac + 1,
         "the poisoned frame must fail authentication, not replay"
     );
@@ -412,7 +413,7 @@ fn one_counter_is_delivered_at_most_once_per_thread_and_datagram() {
     experiment::pump(&mut nodes, 0).unwrap();
     assert_eq!(nodes[1].stats.delivered, 1);
     assert!(
-        drop_count(&nodes[1], "REPLAY_OR_TOO_OLD") >= 1,
+        drop_count(&nodes[1], DropReason::Replay) >= 1,
         "duplicates must fail the replay window: {:?}",
         nodes[1].stats.drop_reasons
     );
@@ -569,7 +570,7 @@ fn revoked_source_queued_data_is_not_forwarded() {
     assert_eq!(lab.nodes[1].stats.wire_sent_data, 1);
     assert!(lab.nodes[2].receive_ip().is_none());
     assert!(
-        drop_count(&lab.nodes[1], "UNKNOWN_ENDPOINT") >= 1,
+        drop_count(&lab.nodes[1], DropReason::Other) >= 1,
         "revoked tuple must be unverified again: {:?}",
         lab.nodes[1].stats.drop_reasons
     );
@@ -588,10 +589,10 @@ struct Tally {
 }
 
 fn evidence(tally: &Tally, nodes: &[Node], outcome: &Result<()>) -> serde_json::Value {
-    let mut drops = BTreeMap::<String, u64>::new();
+    let mut drops = BTreeMap::<&'static str, u64>::new();
     for node in nodes {
         for (&reason, &count) in &node.stats.drop_reasons {
-            *drops.entry(reason.to_string()).or_default() += count;
+            *drops.entry(reason.name()).or_default() += count;
         }
     }
     serde_json::json!({
@@ -816,7 +817,7 @@ fn raw_ip_spoofed_hop_data_is_dropped_without_forwarding() {
         let source_index = family_index(&lab.nodes[0], ipv6);
         let relay_index = family_index(&lab.nodes[1], ipv6);
         let leftovers = drain_socket(&lab.nodes[0].transports.sockets[source_index]);
-        let bad_mac = drop_count(&lab.nodes[1], "BAD_HOP_MAC");
+        let bad_mac = drop_count(&lab.nodes[1], DropReason::HopAuth);
         let before = Snapshot::of(&lab);
         for (case, frame) in &frames {
             let line = raw_inject(source, target, frame);
@@ -828,7 +829,7 @@ fn raw_ip_spoofed_hop_data_is_dropped_without_forwarding() {
         let relayed_data = after.wire_sent_data - before.wire_sent_data;
         let retries = after.retries - before.retries;
         let delivered = lab.nodes[2].stats.delivered - before.delivered;
-        let mac_drops = drop_count(&lab.nodes[1], "BAD_HOP_MAC") - bad_mac;
+        let mac_drops = drop_count(&lab.nodes[1], DropReason::HopAuth) - bad_mac;
         let replies =
             drain_socket(&lab.nodes[0].transports.sockets[source_index]).saturating_sub(leftovers);
         assert_eq!(forwarded, 0, "forged DATA was forwarded family={ipv6}");

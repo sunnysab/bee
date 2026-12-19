@@ -1,6 +1,19 @@
-//! 访客授权、凭证、链路和地址分配的失败；字段语法校验仍保留在通用 Invalid。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+//! 访客授权、凭证、链路、数据帧和地址分配的失败，包括访客对象的结构校验。
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum GuestError {
+    /// 叶帧、数据帧与链路字段的结构校验失败。
+    #[error(transparent)]
+    Decode(#[from] crate::DecodeError),
+    #[error("object is not a guest grant, consent or revocation")]
+    NotGuestObject,
+    #[error("revocation target is not a guest object")]
+    NotGuestRevocation,
+    #[error("consent direction is not representable")]
+    ConsentDirection,
+    #[error("guest restore record is malformed")]
+    RestoreMalformed,
+    #[error("guest member proof is invalid")]
+    MemberProofInvalid,
     #[error("consent binding mismatch")]
     ConsentBindingMismatch,
     #[error("consent includes a member ticket")]

@@ -8,6 +8,7 @@ pub mod conntrack;
 pub mod control;
 mod control_state_error;
 pub mod cookie;
+pub mod decode_error;
 mod dht_error;
 pub mod discovery;
 mod discovery_error;
@@ -58,6 +59,7 @@ pub type PathId = [u8; 16];
 pub type EpochId = [u8; 16];
 pub use access_error::AccessError;
 pub use control_state_error::ControlStateError;
+pub use decode_error::DecodeError;
 pub use dht_error::DhtError;
 pub use discovery_error::DiscoveryError;
 pub use guest_error::GuestError;
@@ -74,6 +76,7 @@ pub use punch_error::PunchError;
 pub use rebind_error::RebindError;
 pub use rpc_failure::RpcFailure;
 pub use sequence_error::SequenceError;
+pub use service::grant::GrantError;
 pub use service_error::ServiceError;
 pub use service_runtime_error::ServiceRuntimeError;
 pub use session_error::SessionError;
@@ -240,6 +243,8 @@ pub enum Error {
     Punch(#[from] PunchError),
     #[error(transparent)]
     Guest(#[from] GuestError),
+    #[error(transparent)]
+    Grant(#[from] GrantError),
     #[error(transparent)]
     Service(#[from] ServiceError),
     #[error(transparent)]

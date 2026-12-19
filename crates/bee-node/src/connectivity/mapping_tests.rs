@@ -9,7 +9,7 @@ use super::*;
 use crate::{
     ManagementView, Node,
     experiment::{WALL, ipv4, path, pump, session, setup_hop},
-    telemetry::{Counter, Gauge, MappingFailure},
+    telemetry::{Counter, DropReason, Gauge, MappingFailure},
 };
 use bee_core::RpcFailure;
 use bee_core::{
@@ -1402,10 +1402,7 @@ fn failure_notifications_do_not_renew_and_coalesced_failures_are_counted() {
     assert_eq!(after_failure.observed_ms, first.observed_ms);
     assert_eq!(after_failure.generation, first.generation);
     assert_eq!(node.stats.control_errors, errors + 2);
-    assert_eq!(
-        node.stats.drop_reasons.get("PORT_MAPPING_TIMEOUT"),
-        Some(&2)
-    );
+    assert_eq!(node.stats.drop_reasons.get(&DropReason::Expired), Some(&2));
     assert_eq!(
         node.statistics_snapshot(WALL, 500).counters[Counter::PortMappingRenewSuccess as usize],
         0
@@ -1429,14 +1426,8 @@ fn failure_notifications_do_not_renew_and_coalesced_failures_are_counted() {
     assert_eq!(renewed.generation, first.generation);
     assert_eq!(renewed.external, first.external);
     assert_eq!(node.stats.control_errors, errors + 5);
-    assert_eq!(
-        node.stats.drop_reasons.get("PORT_MAPPING_REFUSED"),
-        Some(&2)
-    );
-    assert_eq!(
-        node.stats.drop_reasons.get("PORT_MAPPING_UNSUPPORTED"),
-        Some(&1)
-    );
+    // 拒绝与不支持都归并进 Other：两次拒绝加一次不支持共三次丢弃。
+    assert_eq!(node.stats.drop_reasons.get(&DropReason::Other), Some(&3));
     let stats = node.statistics_snapshot(WALL, 600);
     assert_eq!(stats.counters[Counter::PortMappingRenewSuccess as usize], 1);
     assert_eq!(stats.mapping_failures[MappingFailure::Timeout as usize], 2);
@@ -1447,10 +1438,7 @@ fn failure_notifications_do_not_renew_and_coalesced_failures_are_counted() {
     );
     node.poll(WALL, 700).unwrap();
     assert_eq!(node.stats.control_errors, errors + 5);
-    assert_eq!(
-        node.stats.drop_reasons.get("PORT_MAPPING_REFUSED"),
-        Some(&2)
-    );
+    assert_eq!(node.stats.drop_reasons.get(&DropReason::Other), Some(&3));
     assert_eq!(
         node.statistics_snapshot(WALL, 700).counters[Counter::PortMappingRenewSuccess as usize],
         1
@@ -1511,11 +1499,17 @@ fn suspended_success_is_not_revived_by_a_later_failure_notification() {
     node.poll(WALL, 400).unwrap();
     assert!(node.port_mapping_observation().is_none());
     assert_eq!(node.stats.control_errors, errors + 1);
-    assert!(!node.stats.drop_reasons.contains_key("PORT_MAPPING_TIMEOUT"));
     assert_eq!(
-        node.stats.drop_reasons.get("PORT_MAPPING_REFUSED"),
-        Some(&1)
+        node.stats
+            .drop_reasons
+            .get(&DropReason::Expired)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "拒绝不得被记为超时: {:?}",
+        node.stats.drop_reasons
     );
+    assert_eq!(node.stats.drop_reasons.get(&DropReason::Other), Some(&1));
     runtime.block_on(node.disable_port_mapping()).unwrap();
 }
 
@@ -1562,7 +1556,16 @@ fn resume_discards_a_success_and_failure_arriving_after_the_last_pending_tick() 
     assert!(node.port_mapping.as_ref().unwrap().published);
     assert!(node.port_mapping_observation().is_none());
     assert_eq!(node.stats.control_errors, errors);
-    assert!(!node.stats.drop_reasons.contains_key("PORT_MAPPING_TIMEOUT"));
+    assert_eq!(
+        node.stats
+            .drop_reasons
+            .get(&DropReason::Expired)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "未发布的超时不得被记为丢弃: {:?}",
+        node.stats.drop_reasons
+    );
     assert_eq!(
         node.statistics_snapshot(WALL, 200).mapping_failures[MappingFailure::Timeout as usize],
         0
@@ -1581,7 +1584,7 @@ fn resume_discards_a_success_and_failure_arriving_after_the_last_pending_tick() 
 fn real_gateway_failure_preserves_relay_data(
     gateway: Ipv4Addr,
     result_code: Option<u16>,
-    reason: &'static str,
+    reason: DropReason,
 ) {
     use bee_wire::DataHeader;
     use std::time::Instant;
@@ -1675,14 +1678,15 @@ fn real_gateway_failure_preserves_relay_data(
     while nodes[0]
         .stats
         .drop_reasons
-        .get(reason)
+        .get(&reason)
         .copied()
         .unwrap_or(0)
         == 0
     {
         assert!(
             Instant::now() < deadline,
-            "{gateway}: expected {reason}, last drop: {:?}",
+            "{gateway}: expected {}, last drop: {:?}",
+            reason.name(),
             nodes[0].stats.last_drop
         );
         assert!(!router.is_finished(), "gateway task ended before diagnosis");
@@ -1706,11 +1710,16 @@ fn real_gateway_failure_preserves_relay_data(
         );
     } else {
         assert_eq!(map_requests.load(Ordering::Relaxed), 0);
-        assert!(
-            !nodes[0]
+        assert_eq!(
+            nodes[0]
                 .stats
                 .drop_reasons
-                .contains_key("PORT_MAPPING_UNSUPPORTED")
+                .get(&DropReason::Other)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "无 MAP 往返时不得报出不支持或其他 Other 类失败: {:?}",
+            nodes[0].stats.drop_reasons
         );
     }
     assert!(nodes[0].port_mapping_observation().is_none());
@@ -1722,14 +1731,14 @@ fn real_gateway_failure_preserves_relay_data(
             .observation
             .is_none()
     );
-    let failures = nodes[0].stats.drop_reasons[reason];
+    let failures = nodes[0].stats.drop_reasons[&reason];
     runtime
         .block_on(nodes[0].disable_port_mapping())
         .expect("real client shutdown");
     nodes[0].poll(WALL, 0).expect("poll after shutdown");
     nodes[0].poll(WALL, 0).expect("repeat poll after shutdown");
     assert_eq!(
-        nodes[0].stats.drop_reasons[reason], failures,
+        nodes[0].stats.drop_reasons[&reason], failures,
         "no repeated report after shutdown"
     );
     assert!(nodes[0].port_mapping.is_none());
@@ -1753,7 +1762,7 @@ fn real_gateway_failure_preserves_relay_data(
     );
     println!(
         r#"{{"reason":"{}","gateway":"{}","local_port":{},"count":{},"relay_forwarded":{}}}"#,
-        reason,
+        reason.name(),
         gateway,
         local.port(),
         failures,
@@ -1767,9 +1776,9 @@ fn real_gateway_failure_preserves_relay_data(
 fn real_gateway_failures_preserve_relay_data() {
     // Use a distinct loopback gateway per case; the silent stub still observes probes.
     let cases = [
-        (211, Some(2), "PORT_MAPPING_REFUSED"),
-        (212, Some(5), "PORT_MAPPING_UNSUPPORTED"),
-        (213, None, "PORT_MAPPING_TIMEOUT"),
+        (211, Some(2), DropReason::Other),
+        (212, Some(5), DropReason::Other),
+        (213, None, DropReason::Expired),
     ];
     for (host, result_code, reason) in cases {
         real_gateway_failure_preserves_relay_data(

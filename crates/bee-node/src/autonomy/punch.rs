@@ -22,44 +22,6 @@ const MAX_SUBMISSIONS: usize = 32;
 const MAX_REVERSE_CHECKS: usize = MAX_PEERS;
 const MAX_AUTH_RETRIES: usize = MAX_PEERS;
 
-/// 诊断事件使用的粗粒度错误标签；只描述顶层错误类别，不构成稳定短码。
-fn error_label(error: &Error) -> &'static str {
-    match error {
-        Error::Governance(_) => "governance",
-        Error::ManagementState(_) => "management_state",
-        Error::Membership(_) => "membership",
-        Error::Label(_) => "label",
-        Error::Ipam(_) => "ipam",
-        Error::Sequence(_) => "sequence",
-        Error::Topology(_) => "topology",
-        Error::Hint(_) => "hint",
-        Error::Rebind(_) => "rebind",
-        Error::ControlState(_) => "control_state",
-        Error::Session(_) => "session",
-        Error::Host(_) => "host",
-        Error::Store(_) => "store",
-        Error::Capacity(_) => "capacity",
-        Error::Transport(_) => "transport",
-        Error::Access(_) => "access",
-        Error::Dht(_) => "dht",
-        Error::Discovery(_) => "discovery",
-        Error::PortMapping(_) => "port_mapping",
-        Error::Punch(_) => "punch",
-        Error::Guest(_) => "guest",
-        Error::Service(_) => "service",
-        Error::ServiceRuntime(_) => "service_runtime",
-        Error::Path(_) => "path",
-        Error::OutcomeUnknown { .. } => "outcome_unknown",
-        Error::Identifier(_) => "identifier",
-        Error::Rpc(failure) => failure.reason(),
-        Error::Invalid(reason) => reason,
-        Error::Wire(_) => "wire",
-        Error::Control(_) => "control",
-        Error::Noise(_) => "noise",
-        Error::Io(_) => "io",
-    }
-}
-
 /// The exact local/remote pair a Punch candidate is bound to. The local socket generation is part
 /// of the identity so a reused socket index can never inherit an old candidate's retry credit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -560,7 +522,7 @@ pub(crate) struct DirectProbeEvent {
     pub(crate) at_ms: u64,
     pub(crate) stage: &'static str,
     pub(crate) verified: bool,
-    pub(crate) error: Option<&'static str>,
+    pub(crate) error: Option<String>,
 }
 
 pub(crate) struct RelayPunchEvent {
@@ -569,7 +531,7 @@ pub(crate) struct RelayPunchEvent {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) at_ms: u64,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) outcome: &'static str,
+    pub(crate) outcome: String,
 }
 
 /// Diagnostic projection only. No credentials, Cookie, Ticket or packet contents.
@@ -1377,7 +1339,7 @@ impl Node {
                     self.relay_punch_wait(e.origin, *announcement, next, wall, now)
             {
                 self.hold_punch(raw, e, ingress, (wall, now), None)?;
-                self.record_relay_punch(e.id, now, reason);
+                self.record_relay_punch(e.id, now, reason.to_string());
                 return Ok(Vec::new());
             }
             let result = self.forward_punch(raw, e.recipient, next, now);
@@ -1390,11 +1352,11 @@ impl Node {
                 && let Some(epoch) = self.neighbor_epoch(next)
             {
                 self.hold_punch(raw, e, ingress, (wall, now), Some(epoch))?;
-                self.record_relay_punch(e.id, now, "egress_rate_queued");
+                self.record_relay_punch(e.id, now, "egress_rate_queued".to_string());
                 return Ok(Vec::new());
             }
             result?;
-            self.record_relay_punch(e.id, now, "submitted");
+            self.record_relay_punch(e.id, now, "submitted".to_string());
             return Ok(Vec::new());
         }
         let mut directory = None;
@@ -1739,7 +1701,7 @@ impl Node {
                 continue;
             }
             match self.forward_punch(&frame.bytes, frame.recipient, next, now) {
-                Ok(()) => self.record_relay_punch(envelope.id, now, "submitted"),
+                Ok(()) => self.record_relay_punch(envelope.id, now, "submitted".to_string()),
                 Err(Error::Transport(bee_core::TransportError::NativeRateLimited))
                     if frame.egress_retry.is_none() && self.neighbor_epoch(next).is_some() =>
                 {
@@ -1753,7 +1715,7 @@ impl Node {
                         .punch
                         .deferred
                         .push_back(frame);
-                    self.record_relay_punch(envelope.id, now, "egress_rate_queued");
+                    self.record_relay_punch(envelope.id, now, "egress_rate_queued".to_string());
                 }
                 Err(error) => {
                     self.record_relay_punch_error(envelope.id, now, &error);
@@ -1854,7 +1816,7 @@ impl Node {
             if events.len() == DIRECT_PROBE_EVENT_LIMIT {
                 events.pop_front();
             }
-            let error = result.as_ref().err().map(error_label);
+            let error = result.as_ref().err().map(|error| error.to_string());
             events.push_back(DirectProbeEvent {
                 peer,
                 message_id: frame.header.message_id,
@@ -2160,21 +2122,7 @@ impl Node {
         now: u64,
         error: &Error,
     ) {
-        let outcome = match error {
-            Error::Access(_) => "access",
-            Error::Dht(_) => "dht",
-            Error::Discovery(_) => "discovery",
-            Error::PortMapping(_) => "port_mapping",
-            Error::Punch(_) => "punch",
-            Error::Guest(_) => "guest",
-            Error::Service(_) => "service",
-            Error::ServiceRuntime(_) => "service_runtime",
-            Error::Path(_) => "path",
-            Error::Transport(_) => "transport",
-            Error::Invalid(reason) => reason,
-            Error::Io(_) => "IO_ERROR",
-            _ => "RELAY_ERROR",
-        };
+        let outcome = error.to_string();
         self.record_relay_punch(message_id, now, outcome);
     }
 
@@ -2387,7 +2335,7 @@ impl Node {
         })
     }
 
-    fn record_relay_punch(&mut self, message_id: [u8; 16], now: u64, outcome: &'static str) {
+    fn record_relay_punch(&mut self, message_id: [u8; 16], now: u64, outcome: String) {
         let Some(e) = self.enrollment.as_mut() else {
             return;
         };

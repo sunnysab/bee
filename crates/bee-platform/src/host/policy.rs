@@ -645,42 +645,17 @@ mod tests {
         document("tun0", &[prefix])
     }
 
-    /// 本模块会产生的宿主失败变体及其诊断标签，与断言里的短码一一对应。
-    fn host_label(reason: HostError) -> &'static str {
-        match reason {
-            HostError::EndpointConflict => "HOST_ENDPOINT_CONFLICT",
-            HostError::RouteLimit => "HOST_ROUTE_LIMIT",
-            HostError::NatLimit => "HOST_NAT_LIMIT",
-            HostError::ForwardLimit => "HOST_FORWARD_LIMIT",
-            HostError::AddressLimit => "HOST_ADDRESS_LIMIT",
-            HostError::EndpointLimit => "HOST_ENDPOINT_LIMIT",
-            HostError::HostConfigSymlink => "HOST_CONFIG_SYMLINK",
-            HostError::HostConfigDirectory => "HOST_CONFIG_DIRECTORY",
-            HostError::HostConfigNotFile => "HOST_CONFIG_NOT_FILE",
-            HostError::HostConfigOwner => "HOST_CONFIG_OWNER",
-            HostError::HostConfigMode => "HOST_CONFIG_MODE",
-            HostError::HostConfigOpen => "HOST_CONFIG_OPEN",
-            HostError::HostExecutableSymlink => "HOST_EXECUTABLE_SYMLINK",
-            HostError::HostExecutableDirectory => "HOST_EXECUTABLE_DIRECTORY",
-            HostError::HostExecutableNotFile => "HOST_EXECUTABLE_NOT_FILE",
-            HostError::HostExecutableOwner => "HOST_EXECUTABLE_OWNER",
-            HostError::HostExecutableMode => "HOST_EXECUTABLE_MODE",
-            HostError::HostExecutableOpen => "HOST_EXECUTABLE_OPEN",
-            other => panic!("unexpected host error in this module: {other:?}"),
-        }
-    }
-
-    /// 文档校验拒绝自带静态短码，宿主失败按变体还原短码，两类断言因此保持同一形状。
-    fn code<T>(result: Result<T>) -> &'static str {
+    /// 断言用标签：文档校验拒绝沿用 `Invalid` 的静态串，宿主失败取变体名。
+    fn code<T>(result: Result<T>) -> String {
         match result {
-            Ok(_) => "OK",
-            Err(Error::Invalid(label)) => label,
-            Err(Error::Host(reason)) => host_label(reason),
+            Ok(_) => "OK".to_owned(),
+            Err(Error::Invalid(label)) => label.to_owned(),
+            Err(Error::Host(reason)) => format!("{reason:?}"),
             Err(other) => panic!("expected a document or host error, got {other:?}"),
         }
     }
 
-    fn rejection(result: Result<()>) -> &'static str {
+    fn rejection(result: Result<()>) -> String {
         code(result)
     }
 
@@ -1099,7 +1074,7 @@ mod tests {
                 &no_routes,
                 &empty
             )),
-            "HOST_ADDRESS_LIMIT"
+            "AddressLimit"
         );
         assert_eq!(
             rejection(config.check_addresses(
@@ -1107,7 +1082,7 @@ mod tests {
                 &routes(&counted(10, 64, MAX_ENTRIES + 1)),
                 &empty
             )),
-            "HOST_ROUTE_LIMIT"
+            "RouteLimit"
         );
         assert_eq!(
             rejection(config.check_addresses(
@@ -1115,7 +1090,7 @@ mod tests {
                 &no_routes,
                 &counted(198, 51, MAX_ENTRIES + 1)
             )),
-            "HOST_ENDPOINT_LIMIT"
+            "EndpointLimit"
         );
         let shared = set(&["10.64.0.1"]);
         assert_eq!(
@@ -1165,7 +1140,7 @@ mod tests {
         let none = BTreeSet::new();
         assert_eq!(
             rejection(config.check_addresses(&set(&["10.64.9.9"]), &none, &endpoints)),
-            "HOST_ENDPOINT_CONFLICT"
+            "EndpointConflict"
         );
         assert_eq!(
             rejection(config.check_gateway(
@@ -1174,7 +1149,7 @@ mod tests {
                 false,
                 &endpoints
             )),
-            "HOST_ENDPOINT_CONFLICT"
+            "EndpointConflict"
         );
         // An endpoint that is not installed is the normal case.
         assert!(
@@ -1205,7 +1180,7 @@ mod tests {
         // NAT without forwarding is still refused here.
         assert_eq!(
             rejection(config.check_gateway(&no_routes, &routes_of(&["10.64.0.0"]), false, &empty)),
-            "HOST_FORWARD_LIMIT"
+            "ForwardLimit"
         );
         // The bound still applies.
         let too_many: BTreeSet<CidrPrefix> = (0..=MAX_ENTRIES)
@@ -1222,7 +1197,7 @@ mod tests {
         assert_eq!(too_many.len(), MAX_ENTRIES + 1);
         assert_eq!(
             rejection(config.check_gateway(&no_routes, &too_many, true, &empty)),
-            "HOST_NAT_LIMIT"
+            "NatLimit"
         );
     }
 
@@ -1266,7 +1241,7 @@ mod tests {
         let default_only = routes_of(&["0.0.0.0/0"]);
         assert_eq!(
             rejection(config.check_gateway(&no_routes, &default_only, false, &empty)),
-            "HOST_FORWARD_LIMIT"
+            "ForwardLimit"
         );
         // An endpoint inside a masqueraded prefix is a conflict: the broad NAT prefix would
         // swallow this host's own real endpoint.
@@ -1277,7 +1252,7 @@ mod tests {
                 true,
                 &set(&["10.64.3.9"])
             )),
-            "HOST_ENDPOINT_CONFLICT"
+            "EndpointConflict"
         );
     }
 
@@ -1305,7 +1280,7 @@ mod tests {
         // Only a canonical path reaches the pin, and a missing entry is a refused open.
         let missing = code(executable(Path::new("/mesh-lab-absent-binary")));
         assert!(
-            missing == "HOST_EXECUTABLE_OPEN" || missing == "HOST_EXECUTABLE_DIRECTORY",
+            missing == "HostExecutableOpen" || missing == "HostExecutableDirectory",
             "{missing}"
         );
     }
@@ -1318,19 +1293,19 @@ mod tests {
         assert_eq!(code(executable_shape(true, 0, 0o100550)), "OK");
         assert_eq!(
             code(executable_shape(false, 0, 0o100755)),
-            "HOST_EXECUTABLE_NOT_FILE"
+            "HostExecutableNotFile"
         );
         for uid in [1, 1000, u32::MAX] {
             assert_eq!(
                 code(executable_shape(true, uid, 0o100755)),
-                "HOST_EXECUTABLE_OWNER",
+                "HostExecutableOwner",
                 "{uid}"
             );
         }
         for mode in [0o100775, 0o100757, 0o100777, 0o100664, 0o100644] {
             assert_eq!(
                 code(executable_shape(true, 0, mode)),
-                "HOST_EXECUTABLE_MODE",
+                "HostExecutableMode",
                 "{mode:o}"
             );
         }
@@ -1365,7 +1340,7 @@ mod tests {
             "/mesh-host-policy-absent/host.toml",
         )));
         assert!(
-            missing == "HOST_CONFIG_OPEN" || missing == "HOST_CONFIG_DIRECTORY",
+            missing == "HostConfigOpen" || missing == "HostConfigDirectory",
             "{missing}"
         );
     }

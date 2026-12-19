@@ -5,6 +5,7 @@
 use crate::{
     Node,
     experiment::{WALL, path, pump, session, setup_hop},
+    telemetry::DropReason,
 };
 use bee_core::{Error, PathId, Result};
 use std::net::UdpSocket;
@@ -310,7 +311,7 @@ fn a_relay_budgets_the_ipv6_seat_it_actually_forwards_on() {
     emit(&mut nodes, 0, p, &over[0], 17_020).unwrap();
     pump(&mut nodes, 17_020).unwrap();
     assert_eq!(
-        nodes[1].stats.drop_reasons.get("PATH_MTU_EXCEEDED"),
+        nodes[1].stats.drop_reasons.get(&DropReason::Transport),
         Some(&1)
     );
     assert_eq!(nodes[1].stats.forwarded, 1);
@@ -355,7 +356,7 @@ fn signed_budget_limits_destination_and_relay_without_consuming_replay() {
         emit(&mut nodes, 0, path, &oversized, 1_001).unwrap();
         pump(&mut nodes, 1_001).unwrap();
         assert_eq!(
-            nodes[1].stats.drop_reasons.get("PATH_MTU_EXCEEDED"),
+            nodes[1].stats.drop_reasons.get(&DropReason::Transport),
             Some(&1)
         );
         assert_eq!(nodes[1].stats.forwarded, 0);
