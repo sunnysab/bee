@@ -291,7 +291,7 @@ impl Node {
         now: u64,
     ) -> Result<[u8; 32]> {
         if !matches!(revoke.target_kind, 1..=3) {
-            return Err(Error::Invalid("NOT_GUEST_REVOCATION"));
+            return Err(Error::Guest(bee_core::GuestError::NotGuestRevocation));
         }
         self.check_member_lease(self.id(), now, false)?;
         let peers = self.service_peers(wall, now);
@@ -319,7 +319,7 @@ impl Node {
     /// 已知授权按所有资源校验；访客身份和未知授权需要全网权限。
     pub(super) fn guest_revocation_scopes(&self, revoke: &Revocation) -> Result<Vec<(u16, Scope)>> {
         if !matches!(revoke.target_kind, 1 | 2) {
-            return Err(Error::Invalid("NOT_GUEST_REVOCATION"));
+            return Err(Error::Guest(bee_core::GuestError::NotGuestRevocation));
         }
         self.service_store_healthy()?;
         let plane = self

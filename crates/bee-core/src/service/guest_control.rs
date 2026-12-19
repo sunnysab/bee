@@ -80,7 +80,7 @@ pub fn encode(
     };
     let len = CONTROL_OVERHEAD + body.len();
     if len > FRAME_MAX {
-        return Err(Error::Invalid("GUEST_CONTROL_TOO_LARGE"));
+        return Err(Error::Guest(crate::GuestError::ControlTooLarge));
     }
     let header = bee_wire::envelope::Header {
         message_type: payload.code(),
@@ -233,7 +233,7 @@ pub mod refresh {
     const NOISE_TAG: usize = 16;
 
     fn bad() -> Error {
-        Error::Invalid("GUEST_CREDENTIAL_PROTOCOL")
+        Error::Guest(crate::GuestError::CredentialProtocol)
     }
 
     #[derive(Clone, Copy)]

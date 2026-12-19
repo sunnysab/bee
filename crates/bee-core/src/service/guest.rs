@@ -79,7 +79,7 @@ pub struct State {
 impl State {
     pub fn new(network: NetworkId) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Invalid("ZERO_NETWORK"));
+            return Err(Error::Guest(crate::GuestError::ZeroNetwork));
         }
         Ok(Self {
             network,
@@ -392,7 +392,7 @@ impl State {
             Kind::Revocation => {
                 let revoke = Revocation::decode_body(&r.body)?;
                 if !matches!(revoke.target_kind, 1..=3) {
-                    return Err(Error::Invalid("NOT_GUEST_REVOCATION"));
+                    return Err(Error::Guest(crate::GuestError::NotGuestRevocation));
                 }
             }
             Kind::GuestConsent => {
@@ -401,7 +401,7 @@ impl State {
                 self.member_base(c.grant, e, &g, m, (self.wall, self.clock))?;
                 Self::consent_scope(&r, &c, e, &g, self.network)?;
             }
-            _ => return Err(Error::Invalid("NOT_GUEST_OBJECT")),
+            _ => return Err(Error::Guest(crate::GuestError::NotGuestObject)),
         }
         self.insert(Snapshot {
             record: r,
@@ -479,7 +479,7 @@ impl State {
             Kind::GuestGrant => MAX_GRANTS,
             Kind::Revocation => MAX_REVOKES,
             Kind::GuestConsent => MAX_CONSENTS,
-            _ => return Err(Error::Invalid("NOT_GUEST_OBJECT")),
+            _ => return Err(Error::Guest(crate::GuestError::NotGuestObject)),
         };
         if replaced.is_none() && count >= cap {
             // Each fact class owns its capacity; positive pressure cannot consume
@@ -707,7 +707,7 @@ impl State {
     ) -> Result<Consent> {
         let cap = self.capability(id, index, m, p, wall, now)?;
         if cap.direction != 3 {
-            return Err(Error::Invalid("CONSENT_DIRECTION"));
+            return Err(Error::Guest(crate::GuestError::ConsentDirection));
         }
         let grant = self.grant(id)?.1;
         if guest_service_id(self.network, &grant.guest_id, &local) != cap.resource {
@@ -767,7 +767,7 @@ impl State {
                         || ticket.claims.revision != r.claims.issuer_revision
                         || ticket.claims.revoked
                     {
-                        return Err(Error::Invalid("BAD_GUEST_MEMBER_PROOF"));
+                        return Err(Error::Guest(crate::GuestError::MemberProofInvalid));
                     }
                     match r.claims.kind {
                         Kind::GuestGrant => {
@@ -776,17 +776,17 @@ impl State {
                         Kind::Revocation => {
                             let v = Revocation::decode_body(&r.body)?;
                             if !matches!(v.target_kind, 1..=3) {
-                                return Err(Error::Invalid("NOT_GUEST_REVOCATION"));
+                                return Err(Error::Guest(crate::GuestError::NotGuestRevocation));
                             }
                         }
-                        _ => return Err(Error::Invalid("NOT_GUEST_OBJECT")),
+                        _ => return Err(Error::Guest(crate::GuestError::NotGuestObject)),
                     }
                 }
                 if matches!(
                     s.insert(row.clone())?,
                     Apply::Duplicate | Apply::CapacityDenied
                 ) {
-                    return Err(Error::Invalid("BAD_GUEST_RESTORE"));
+                    return Err(Error::Guest(crate::GuestError::RestoreMalformed));
                 }
             }
         }

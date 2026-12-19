@@ -1,6 +1,44 @@
-//! 访客授权、凭证、链路和地址分配的失败；字段语法校验仍保留在通用 Invalid。
+//! 访客授权、凭证、链路、数据帧和地址分配的失败，包括访客对象的结构校验。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum GuestError {
+    #[error("guest consent network is zero")]
+    ZeroNetwork,
+    #[error("object is not a guest grant, consent or revocation")]
+    NotGuestObject,
+    #[error("revocation target is not a guest object")]
+    NotGuestRevocation,
+    #[error("consent direction is not representable")]
+    ConsentDirection,
+    #[error("guest restore record is malformed")]
+    RestoreMalformed,
+    #[error("guest member proof is invalid")]
+    MemberProofInvalid,
+    #[error("guest leaf only carries TCP")]
+    LeafTcpOnly,
+    #[error("guest leaf TCP header is invalid")]
+    LeafTcpHeader,
+    #[error("guest leaf TCP port is zero")]
+    LeafTcpPort,
+    #[error("guest leaf flow is already finished")]
+    LeafFinishedFlow,
+    #[error("guest leaf requires a new SYN")]
+    LeafNewSynRequired,
+    #[error("guest frame exceeds the cap budget")]
+    FrameTooLarge,
+    #[error("guest frame is not a leaf frame")]
+    NonLeafFrame,
+    #[error("guest capability share is zero")]
+    ZeroCapabilityShare,
+    #[error("guest address is outside the managed address space")]
+    UnmanagedAddress,
+    #[error("guest link random id is zero")]
+    LinkZeroRandomId,
+    #[error("guest link initial noise length is invalid")]
+    LinkInitialNoiseLength,
+    #[error("guest credential protocol is unknown")]
+    CredentialProtocol,
+    #[error("guest control message is too large")]
+    ControlTooLarge,
     #[error("consent binding mismatch")]
     ConsentBindingMismatch,
     #[error("consent includes a member ticket")]
