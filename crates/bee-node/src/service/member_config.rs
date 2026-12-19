@@ -6,7 +6,7 @@ use crate::egress::EgressConfig;
 use crate::{MAX_NEIGHBOR_ENDPOINTS, bind, bind_plan, enrollment, fs::read_protected as protected};
 use bee_core::RpcFailure;
 use bee_core::{
-    Error, NetworkId, NodeId, Result,
+    DecodeError, Error, NetworkId, NodeId, Result,
     identity::{Identity, node_id},
     membership::{TICKET_LEN, Ticket},
     network_config::{PacketAclSpec, sort_packets},
@@ -30,9 +30,39 @@ use toml_edit::DocumentMut;
 
 pub(super) const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
-// 核心错误类型只接受静态错误码；带字段位置的错误沿用 I/O InvalidData。
-fn diagnostic(code: &str, location: &str) -> Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("{code}: {location}")).into()
+// Keep the established display text while retaining the location and reason as structured data.
+#[derive(thiserror::Error)]
+#[error("{legacy_code}: {path}")]
+pub(super) struct MemberDiagnostic {
+    pub path: String,
+    pub reason: &'static str,
+    legacy_code: &'static str,
+}
+
+impl std::fmt::Debug for MemberDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemberDiagnostic")
+            .field("path", &self.path)
+            .field("reason", &self.reason)
+            .field("legacy_code", &self.legacy_code)
+            .finish()
+    }
+}
+
+fn diagnostic_with_reason(code: &'static str, location: &str, reason: &'static str) -> Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        MemberDiagnostic {
+            path: location.to_owned(),
+            reason,
+            legacy_code: code,
+        },
+    )
+    .into()
+}
+
+fn diagnostic(code: &'static str, location: &str) -> Error {
+    diagnostic_with_reason(code, location, "configuration validation failed")
 }
 
 fn key_path(parent: &str, key: &str) -> String {
@@ -53,12 +83,12 @@ fn key_path(parent: &str, key: &str) -> String {
 }
 
 fn parse_toml(bytes: &[u8]) -> Result<(DocumentMut, Value)> {
-    let bad = || diagnostic("BAD_MEMBER_CONFIG_TOML", "$");
+    let bad = || diagnostic_with_reason("BAD_MEMBER_CONFIG_TOML", "$", "invalid TOML document");
     let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
     let document = text.parse::<DocumentMut>().map_err(|error| {
         if error.message().contains("duplicate key") {
             // 只报告文档根路径，避免原始诊断泄露配置值。
-            diagnostic("DUPLICATE_MEMBER_CONFIG_KEY", "$")
+            diagnostic_with_reason("DUPLICATE_MEMBER_CONFIG_KEY", "$", "duplicate key")
         } else {
             bad()
         }
@@ -104,18 +134,23 @@ impl<'a> Field<'a> {
             path: key_path(&self.path, key),
         })
     }
-    fn error(&self, code: &str) -> Error {
+    fn error(&self, code: &'static str) -> Error {
         diagnostic(code, &self.path)
     }
     fn invalid(&self) -> Error {
-        self.error("BAD_SERVICE_CONFIG_OR_COMMAND")
+        diagnostic_with_reason(
+            "BAD_SERVICE_CONFIG_OR_COMMAND",
+            &self.path,
+            "invalid or missing value",
+        )
     }
     fn keys(&self, allowed: &[&str]) -> Result<()> {
         let object = self.value.as_object().ok_or_else(|| self.invalid())?;
         if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-            return Err(diagnostic(
+            return Err(diagnostic_with_reason(
                 "UNKNOWN_MEMBER_CONFIG_FIELD",
                 &key_path(&self.path, key),
+                "unknown field",
             ));
         }
         Ok(())
@@ -685,8 +720,11 @@ pub(super) fn parse_path_mode(value: Option<&Value>) -> Result<ScheduleMode> {
         Some(Value::String(mode)) if mode == "failover" => Ok(ScheduleMode::Failover),
         Some(Value::String(mode)) if mode == "flow_balance" => Ok(ScheduleMode::FlowBalance),
         Some(Value::String(mode)) if mode == "aggregate" => Ok(ScheduleMode::Aggregate),
-        Some(Value::String(_)) => Err(Error::Invalid("BAD_PATH_MODE")),
-        _ => Err(diagnostic("BAD_PATH_MODE", "$.path_mode")),
+        _ => Err(DecodeError::InvalidValue {
+            field: "$.path_mode",
+            reason: "expected failover, flow_balance, or aggregate",
+        }
+        .into()),
     }
 }
 
@@ -696,13 +734,21 @@ pub(super) fn parse_aggregate(
 ) -> Result<Option<AggregateConfig>> {
     let Some(value) = value else {
         return if mode == ScheduleMode::Aggregate {
-            Err(Error::Invalid("AGGREGATE_NOT_CONFIGURED"))
+            Err(DecodeError::InvalidValue {
+                field: "$.aggregate",
+                reason: "required when path_mode is aggregate",
+            }
+            .into())
         } else {
             Ok(None)
         };
     };
     if mode != ScheduleMode::Aggregate {
-        return Err(Error::Invalid("BAD_AGGREGATE_CONFIG"));
+        return Err(DecodeError::InvalidValue {
+            field: "$.aggregate",
+            reason: "only allowed when path_mode is aggregate",
+        }
+        .into());
     }
     let field = Field {
         value,
@@ -743,7 +789,10 @@ fn management_config(
     value: Option<Field<'_>>,
     initialize: bool,
 ) -> Result<(bee_local_config::management_store::Config, Option<PathBuf>)> {
-    let value = value.ok_or(Error::Invalid("MANAGEMENT_REQUIRED"))?;
+    let value = value.ok_or(DecodeError::InvalidValue {
+        field: "$.management",
+        reason: "required",
+    })?;
     value.keys(&[
         "state_file",
         "root",
@@ -3100,7 +3149,7 @@ mod tests {
             ),
             (
                 serde_json::json!({"rules":[rule.clone(),rule.clone()]}),
-                "DUPLICATE_POLICY_PEER",
+                "duplicate peer",
             ),
             (
                 serde_json::json!({"unknown":true}),
@@ -3720,6 +3769,16 @@ mod tests {
         let error = parse_toml(b"state_dir = '/var/lib/bee'\nstate_dir = '/var/lib/bee-alt'\n")
             .unwrap_err();
         assert_eq!(error.to_string(), "I/O: DUPLICATE_MEMBER_CONFIG_KEY: $");
+        let Error::Io(source) = error else {
+            panic!("expected invalid data")
+        };
+        let diagnostic = source
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<MemberDiagnostic>()
+            .unwrap();
+        assert_eq!(diagnostic.path, "$");
+        assert_eq!(diagnostic.reason, "duplicate key");
     }
 
     #[test]
@@ -3905,7 +3964,10 @@ mod tests {
         ));
         assert!(matches!(
             management_config(None, true),
-            Err(Error::Invalid("MANAGEMENT_REQUIRED"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "$.management",
+                reason: "required",
+            }))
         ));
     }
 }

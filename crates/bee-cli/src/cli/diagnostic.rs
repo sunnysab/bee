@@ -127,8 +127,7 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         // 成员运行配置与持久状态。
         "BAD_SERVICE_CONFIG_OR_COMMAND" => "请核对成员配置文件 node.toml 的字段、类型和取值范围。",
         "BAD_CONNECTIVITY_CONFIG" => "请核对成员配置中的连通性、端口映射和 DHT 设置。",
-        "BAD_PATH_MODE" => "path_mode 只支持 failover、flow_balance 或 aggregate。",
-        "BAD_AGGREGATE_CONFIG" | "AGGREGATE_NOT_CONFIGURED" => {
+        "BAD_AGGREGATE_CONFIG" => {
             "path_mode 为 aggregate 时必须提供合法的 aggregate 配置，其他模式不应配置该项。"
         }
         "BAD_RESOURCE_LIMITS" => "请核对成员配置中的资源限制、队列和容量取值。",

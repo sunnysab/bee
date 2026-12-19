@@ -14,20 +14,41 @@ mod windows;
 #[cfg(windows)]
 pub use windows::{ProtectedDir, open_readonly, protected};
 
-/// 受保护文件的读取错误，保留原来的错误码和 I/O 错误。
+/// A protected file failed validation, or could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("{0}")]
-    Invalid(&'static str),
+    Invalid(ConfigIssue),
     #[error("I/O: {0}")]
     Io(#[from] io::Error),
+}
+
+/// The path and reason for rejecting a protected configuration file.
+#[derive(Debug, thiserror::Error)]
+#[error("invalid protected file {path}: {reason}", path = .path.display())]
+pub struct ConfigIssue {
+    pub path: std::path::PathBuf,
+    pub reason: &'static str,
+}
+
+impl ConfigError {
+    fn invalid(path: &std::path::Path, reason: &'static str) -> Self {
+        Self::Invalid(ConfigIssue {
+            path: path.to_owned(),
+            reason,
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl From<ConfigError> for bee_core::Error {
     fn from(error: ConfigError) -> Self {
         match error {
-            ConfigError::Invalid(code) => Self::Invalid(code),
+            ConfigError::Invalid(issue) => bee_core::DecodeError::InvalidValue {
+                field: "protected file",
+                reason: issue.reason,
+            }
+            .into(),
             ConfigError::Io(error) => Self::Io(error),
         }
     }
@@ -47,14 +68,17 @@ pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>, ConfigError> {
         || m.permissions().mode() & 0o077 != 0
         || m.len() > max as u64
     {
-        return Err(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"));
+        return Err(ConfigError::invalid(
+            path,
+            "not a protected regular file or exceeds the size limit",
+        ));
     }
     let mut b = Vec::new();
     Read::by_ref(&mut f)
         .take(max as u64 + 1)
         .read_to_end(&mut b)?;
     if b.len() > max {
-        return Err(ConfigError::Invalid("BAD_SERVICE_CONFIG_OR_COMMAND"));
+        return Err(ConfigError::invalid(path, "file exceeds the size limit"));
     }
     Ok(b)
 }
@@ -68,7 +92,7 @@ pub fn open_readonly(path: &Path) -> Result<(File, u64), ConfigError> {
         .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"));
+        return Err(ConfigError::invalid(path, "not a regular file"));
     }
     Ok((file, metadata.uid() as u64))
 }
@@ -103,9 +127,19 @@ mod tests {
         fs::write(&file, b"test").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(protected(&file, 4).unwrap(), b"test");
+        let error = protected(&file, 3).unwrap_err();
         assert!(matches!(
-            protected(&file, 3),
-            Err(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))
+            &error,
+            ConfigError::Invalid(issue) if issue.path == file
+                && issue.reason == "not a protected regular file or exceeds the size limit"
+        ));
+        let core_error = bee_core::Error::from(error);
+        assert!(matches!(
+            core_error,
+            bee_core::Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "protected file",
+                reason: "not a protected regular file or exceeds the size limit",
+            })
         ));
         let link = dir.0.join("link");
         symlink(&file, &link).unwrap();
@@ -115,10 +149,7 @@ mod tests {
         ));
         for mode in [0o640, 0o644] {
             fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
-            assert!(matches!(
-                protected(&file, 4),
-                Err(ConfigError::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))
-            ));
+            assert!(matches!(protected(&file, 4), Err(ConfigError::Invalid(_))));
         }
     }
 }

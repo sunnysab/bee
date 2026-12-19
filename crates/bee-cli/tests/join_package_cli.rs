@@ -271,23 +271,20 @@ fn android_rejects_invalid_runtime_options_before_publishing() {
     let fixture = Fixture::new();
     let valid = "192.0.2.10:51820".parse().unwrap();
     let bad = [
-        (
-            bee_provision::AndroidOptions::default(),
-            "BAD_BIND_ADDRESSES",
-        ),
+        (bee_provision::AndroidOptions::default(), "bind addresses"),
         (
             bee_provision::AndroidOptions {
                 bind: vec!["0.0.0.0:51820".parse().unwrap()],
                 ..Default::default()
             },
-            "BAD_BIND_ADDRESSES",
+            "bind addresses",
         ),
         (
             bee_provision::AndroidOptions {
                 bind: vec![valid, valid],
                 ..Default::default()
             },
-            "BAD_BIND_ADDRESSES",
+            "bind addresses",
         ),
         (
             bee_provision::AndroidOptions {
@@ -296,7 +293,7 @@ fn android_rejects_invalid_runtime_options_before_publishing() {
                     .collect(),
                 ..Default::default()
             },
-            "BAD_BIND_ADDRESSES",
+            "bind addresses",
         ),
         (
             bee_provision::AndroidOptions {
@@ -307,7 +304,7 @@ fn android_rejects_invalid_runtime_options_before_publishing() {
                 }],
                 ..Default::default()
             },
-            "BAD_BOOTSTRAP_ENDPOINT",
+            "bootstrap endpoints",
         ),
         (
             bee_provision::AndroidOptions {
@@ -318,13 +315,15 @@ fn android_rejects_invalid_runtime_options_before_publishing() {
                 }],
                 ..Default::default()
             },
-            "BAD_ANDROID_ROUTE",
+            "routes",
         ),
     ];
     for (options, expected) in bad {
-        assert!(
-            matches!(bee_provision::join_android_package(&fixture.package, &fixture.device, &options), Err(bee_core::Error::Invalid(code)) if code == expected)
-        );
+        assert!(matches!(
+            bee_provision::join_android_package(&fixture.package, &fixture.device, &options),
+            Err(bee_core::Error::Decode(bee_core::DecodeError::InvalidValue { field, .. }))
+                if field == expected
+        ));
         assert!(!fixture.device.join("node.toml").exists());
         assert!(!fixture.device.join("state").exists());
     }
@@ -345,7 +344,12 @@ fn runtime_config_validation_rejects_invalid_bind_and_route() {
     doc["bind"] = toml_edit::value(toml_edit::Array::new());
     assert!(matches!(
         bee_local_config::android::parse(doc.to_string().as_bytes()),
-        Err(bee_core::Error::Invalid("BAD_BIND_ADDRESSES"))
+        Err(bee_core::Error::Decode(
+            bee_core::DecodeError::InvalidValue {
+                field: "bind addresses",
+                ..
+            }
+        ))
     ));
     let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
     let mut routes = toml_edit::ArrayOfTables::new();
@@ -356,7 +360,12 @@ fn runtime_config_validation_rejects_invalid_bind_and_route() {
     doc["routes"] = toml_edit::Item::ArrayOfTables(routes);
     assert!(matches!(
         bee_local_config::android::parse(doc.to_string().as_bytes()),
-        Err(bee_core::Error::Invalid("BAD_ANDROID_ROUTE"))
+        Err(bee_core::Error::Decode(
+            bee_core::DecodeError::InvalidValue {
+                field: "routes",
+                ..
+            }
+        ))
     ));
 }
 

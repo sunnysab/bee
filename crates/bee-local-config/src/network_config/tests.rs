@@ -258,7 +258,10 @@ fn name_is_validated_document_metadata_not_a_governance_change() {
         let text = format!("{}name = '{name}'\n", header());
         assert!(matches!(
             parse(text.as_bytes()),
-            Err(Error::Invalid("BAD_NETWORK_CONFIG_NAME"))
+            Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "network configuration name",
+                ..
+            }))
         ));
     }
 }
@@ -266,35 +269,47 @@ fn name_is_validated_document_metadata_not_a_governance_change() {
 #[test]
 fn duplicate_keys_and_unknown_fields_have_distinct_redacted_diagnostics() {
     for (suffix, code) in [
-        ("epoch = 2\n", "DUPLICATE_NETWORK_CONFIG_KEY"),
-        ("epoch.extra = 2\n", "DUPLICATE_NETWORK_CONFIG_KEY"),
+        (
+            "epoch = 2\n",
+            "invalid network configuration: duplicate or conflicting key",
+        ),
+        (
+            "epoch.extra = 2\n",
+            "invalid network configuration: duplicate or conflicting key",
+        ),
         (
             "[description]\nsecret = 'hidden'\n[description]\nother = 1\n",
-            "DUPLICATE_NETWORK_CONFIG_KEY",
+            "invalid network configuration: duplicate or conflicting key",
         ),
         (
             "bind = ['127.0.0.1:1234']\n",
-            "UNKNOWN_NETWORK_CONFIG_FIELD",
+            "invalid network configuration: unknown field",
         ),
         (
             "identity_file = '/hidden'\n",
-            "UNKNOWN_NETWORK_CONFIG_FIELD",
+            "invalid network configuration: unknown field",
         ),
         (
             "control_socket = '/hidden'\n",
-            "UNKNOWN_NETWORK_CONFIG_FIELD",
+            "invalid network configuration: unknown field",
         ),
         (
             "[connectivity.stun]\nserver = 'hidden'\n",
-            "UNKNOWN_NETWORK_CONFIG_FIELD",
+            "invalid network configuration: unknown field",
         ),
     ] {
         let error = parse(format!("{}{suffix}", header()).as_bytes()).unwrap_err();
         assert_eq!(error.to_string(), code);
     }
     for (suffix, code) in [
-        ("proto = 'udp'", "DUPLICATE_NETWORK_CONFIG_KEY"),
-        ("verdict = 'hidden'", "UNKNOWN_NETWORK_CONFIG_FIELD"),
+        (
+            "proto = 'udp'",
+            "invalid network configuration: duplicate or conflicting key",
+        ),
+        (
+            "verdict = 'hidden'",
+            "invalid network configuration: unknown field",
+        ),
     ] {
         let text = format!("{}{}{suffix}\n", header(), packet([9; 16], 10));
         assert_eq!(parse(text.as_bytes()).unwrap_err().to_string(), code);
@@ -302,7 +317,7 @@ fn duplicate_keys_and_unknown_fields_have_distinct_redacted_diagnostics() {
     let text = full_toml().replace("relay = false", "ticket_file = '/hidden'\nrelay = false");
     assert_eq!(
         parse(text.as_bytes()).unwrap_err().to_string(),
-        "UNKNOWN_NETWORK_CONFIG_FIELD"
+        "invalid network configuration: unknown field"
     );
 }
 
@@ -347,7 +362,10 @@ fn malformed_semantic_values_are_rejected() {
     let text = format!("{}{}{}", header(), packet([9; 16], 10), packet([9; 16], 20));
     assert!(matches!(
         parse(text.as_bytes()),
-        Err(Error::Invalid("DUPLICATE_NETWORK_CONFIG_ENTRY"))
+        Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+            field: "packet ACL rules",
+            reason: "duplicate rule identifier",
+        }))
     ));
     let rule = *parse_text(&valid).acl.keys().next().unwrap();
     let explicit = format!(
@@ -358,7 +376,10 @@ fn malformed_semantic_values_are_rejected() {
     );
     assert!(matches!(
         parse(explicit.as_bytes()),
-        Err(Error::Invalid("DUPLICATE_NETWORK_CONFIG_ENTRY"))
+        Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+            field: "network configuration",
+            reason: "duplicate entry",
+        }))
     ));
     let mut too_many = header();
     for i in 0..=MAX_MEMBERS {
@@ -390,7 +411,10 @@ fn planning_checks_context_and_changed_reservation_references() {
     desired.ip_reservations.get_mut(&CLAIM).unwrap().address = "10.0.1.1".parse().unwrap();
     assert!(matches!(
         plan_network_changes(&desired, &state),
-        Err(Error::Invalid("NETWORK_CONFIG_RESERVATION_OUT_OF_POOL"))
+        Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+            field: "address reservation",
+            reason: "realm or address does not match pool",
+        }))
     ));
     let mut unavailable = state.clone();
     unavailable.disable();

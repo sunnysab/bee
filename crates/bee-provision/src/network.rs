@@ -2,7 +2,7 @@ pub(crate) mod member;
 use crate::device::remove_and_sync;
 use bee_core::network_config::{NetworkConfig, plan_network_changes};
 use bee_core::{
-    Error, Result, RpcFailure, UncertainOperation,
+    DecodeError, Error, Result, RpcFailure, UncertainOperation,
     encoding::hex,
     identity::network_id,
     ipam::{Cidr, random_ula48, validate_pool},
@@ -82,15 +82,25 @@ fn parse_cidr(value: &str) -> std::result::Result<Cidr, CreateError> {
     }
     validate_pool(address, prefix).map_err(|error| {
         let explanation = match error {
-            Error::Invalid("MANAGEMENT_BAD_PREFIX") => "IPv6 prefix must be /48 or longer",
-            Error::Invalid("MANAGEMENT_BAD_ADDRESS" | "MANAGEMENT_NOT_ULA") => match address {
+            Error::Decode(DecodeError::InvalidValue {
+                field: "address pool prefix",
+                ..
+            }) => "IPv6 prefix must be /48 or longer",
+            Error::Decode(DecodeError::InvalidValue {
+                field: "IPv6 pool",
+                ..
+            }) => "IPv6 pool must be an RFC 4193 ULA in fd00::/8",
+            Error::Decode(DecodeError::InvalidValue {
+                field: "IPAM address",
+                ..
+            }) => match address {
                 IpAddr::V4(_) => "IPv4 pool address must not be unspecified, broadcast, multicast, loopback or link-local",
                 IpAddr::V6(_) => "IPv6 pool must be an RFC 4193 ULA in fd00::/8",
             },
-            Error::Invalid("MANAGEMENT_VIP_OVERLAP") => "pool must not overlap the reserved VIP range",
+            Error::Rpc(RpcFailure::VipConflict) => "pool must not overlap the reserved VIP range",
             _ => "pool violates the governance address constraints",
         };
-        invalid(&format!("{explanation} ({error})"))
+        invalid(explanation)
     })?;
     Ok(cidr)
 }

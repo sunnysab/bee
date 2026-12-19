@@ -617,7 +617,10 @@ fn the_option_form_honours_every_default_and_switch() {
     let output = argv(&argument_list(&options));
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert_eq!(stderr(&output), "PROVISION_FAILED: REVOKED_WITH_RIGHTS");
+    assert_eq!(
+        stderr(&output),
+        "PROVISION_FAILED: invalid ticket rights: revoked tickets cannot grant rights"
+    );
     assert!(!target.exists());
 }
 

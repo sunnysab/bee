@@ -2024,7 +2024,10 @@ mod tests {
         let started = Instant::now();
         assert!(matches!(
             protected(&fifo, TICKET_LEN),
-            Err(Error::Invalid("UNSAFE_SERVICE_CONFIG_FILE"))
+            Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "protected file",
+                reason: "not a protected regular file or exceeds the size limit",
+            }))
         ));
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(

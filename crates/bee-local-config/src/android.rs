@@ -7,7 +7,7 @@
 //! `bee-node`，只在 Android 目标上存在。
 
 use bee_core::RpcFailure;
-use bee_core::{Error, Result};
+use bee_core::{DecodeError, Error, Result};
 #[cfg(any(
     target_os = "android",
     all(target_os = "linux", any(test, feature = "test-harness"))
@@ -83,10 +83,14 @@ pub struct Route {
     pub next: String,
 }
 
+fn invalid(field: &'static str, reason: &'static str) -> Error {
+    DecodeError::InvalidValue { field, reason }.into()
+}
+
 /// Parse and validate all configuration constraints that do not require device files.
 pub fn parse(bytes: &[u8]) -> Result<Config> {
-    let config: Config =
-        crate::toml_config::deserialize(bytes).map_err(|_| Error::Invalid("BAD_ANDROID_CONFIG"))?;
+    let config: Config = crate::toml_config::deserialize(bytes)
+        .map_err(|_| invalid("android configuration", "invalid TOML document or fields"))?;
     addresses(&config.bind)?;
     let roots = config
         .roots
@@ -100,14 +104,14 @@ pub fn parse(bytes: &[u8]) -> Result<Config> {
     bee_core::membership::Members::new(bee_core::identity::network_id(&root), roots)?;
     realm(&config.management.realm)?;
     if config.bootstraps.len() > MAX_NEIGHBORS {
-        return Err(Error::Invalid("TOO_MANY_NEIGHBORS"));
+        return Err(invalid("bootstraps", "too many neighbors"));
     }
     for bootstrap in &config.bootstraps {
         endpoints(&bootstrap.endpoints)?;
     }
     for route in &config.routes {
         if hex32(&route.node)? == hex32(&route.next)? {
-            return Err(Error::Invalid("BAD_ANDROID_ROUTE"));
+            return Err(invalid("routes", "destination and next hop must differ"));
         }
     }
     Ok(config)
@@ -139,32 +143,39 @@ pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
         || metadata.permissions().mode() & 0o077 != 0
         || metadata.len() > max as u64
     {
-        return Err(Error::Invalid("UNSAFE_ANDROID_CONFIG_FILE"));
+        return Err(invalid(
+            "android configuration file",
+            "not a protected regular file or exceeds the size limit",
+        ));
     }
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
         .take(max as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > max {
-        return Err(Error::Invalid("BAD_ANDROID_CONFIG"));
+        return Err(invalid(
+            "android configuration file",
+            "file exceeds the size limit",
+        ));
     }
     Ok(bytes)
 }
 
 pub fn hex32(text: &str) -> Result<[u8; 32]> {
     if text.len() != 64 || !text.is_ascii() {
-        return Err(Error::Invalid("BAD_NODE_ID"));
+        return Err(invalid("node ID", "expected 32 hexadecimal bytes"));
     }
     let mut out = [0u8; 32];
     for (index, byte) in out.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
-            .map_err(|_| Error::Invalid("BAD_NODE_ID"))?;
+            .map_err(|_| invalid("node ID", "expected 32 hexadecimal bytes"))?;
     }
     Ok(out)
 }
 
 pub fn realm(text: &str) -> Result<bee_core::management::RealmId> {
-    text.parse().map_err(|_| Error::Invalid("BAD_REALM_ID"))
+    text.parse()
+        .map_err(|_| invalid("realm ID", "invalid identifier"))
 }
 
 #[cfg(any(
@@ -178,15 +189,21 @@ pub fn read_ticket(path: &Path) -> Result<bee_core::membership::Ticket> {
 /// 解析监听项。Android 不做接口枚举，因此只接受字面单播地址；端口 0 由内核选择，是合法的。
 pub fn addresses(fields: &[String]) -> Result<Vec<SocketAddr>> {
     if fields.is_empty() || fields.len() > 4 {
-        return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
+        return Err(invalid(
+            "bind addresses",
+            "expected one to four distinct unicast socket addresses",
+        ));
     }
     let mut out = Vec::with_capacity(fields.len());
     for field in fields {
         let address: SocketAddr = field
             .parse()
-            .map_err(|_| Error::Invalid("BAD_BIND_ADDRESSES"))?;
+            .map_err(|_| invalid("bind addresses", "invalid socket address"))?;
         if !bee_core::transport::is_unicast_ip(address.ip()) || out.contains(&address) {
-            return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
+            return Err(invalid(
+                "bind addresses",
+                "expected one to four distinct unicast socket addresses",
+            ));
         }
         out.push(address);
     }
@@ -196,15 +213,21 @@ pub fn addresses(fields: &[String]) -> Result<Vec<SocketAddr>> {
 /// 解析一个邻居的候选端点：每个都必须是单播目标（非通配、非零端口）。
 pub fn endpoints(fields: &[String]) -> Result<Vec<SocketAddr>> {
     if fields.is_empty() || fields.len() > MAX_ENDPOINTS {
-        return Err(Error::Invalid("BAD_BOOTSTRAP_ENDPOINT"));
+        return Err(invalid(
+            "bootstrap endpoints",
+            "expected a bounded list of unicast targets",
+        ));
     }
     let mut out = Vec::with_capacity(fields.len());
     for field in fields {
         let address: SocketAddr = field
             .parse()
-            .map_err(|_| Error::Invalid("BAD_BOOTSTRAP_ENDPOINT"))?;
+            .map_err(|_| invalid("bootstrap endpoints", "invalid socket address"))?;
         if !bee_core::transport::is_unicast_target(address) {
-            return Err(Error::Invalid("BAD_BOOTSTRAP_ENDPOINT"));
+            return Err(invalid(
+                "bootstrap endpoints",
+                "expected a bounded list of unicast targets",
+            ));
         }
         out.push(address);
     }
@@ -226,7 +249,13 @@ mod tests {
             &"zz".repeat(32),
             &format!("aé{}", "a".repeat(61)),
         ] {
-            assert!(matches!(hex32(bad), Err(Error::Invalid("BAD_NODE_ID"))));
+            assert!(matches!(
+                hex32(bad),
+                Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "node ID",
+                    ..
+                }))
+            ));
         }
     }
 
@@ -248,7 +277,10 @@ mod tests {
         ] {
             assert!(matches!(
                 addresses(&bad),
-                Err(Error::Invalid("BAD_BIND_ADDRESSES"))
+                Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "bind addresses",
+                    ..
+                }))
             ));
         }
     }
@@ -265,7 +297,10 @@ mod tests {
         ] {
             assert!(matches!(
                 endpoints(&bad),
-                Err(Error::Invalid("BAD_BOOTSTRAP_ENDPOINT"))
+                Err(Error::Decode(DecodeError::InvalidValue {
+                    field: "bootstrap endpoints",
+                    ..
+                }))
             ));
         }
     }
@@ -329,7 +364,10 @@ next = "dd"
         );
         assert!(matches!(
             hex32(&config.routes[0].node),
-            Err(Error::Invalid("BAD_NODE_ID"))
+            Err(Error::Decode(DecodeError::InvalidValue {
+                field: "node ID",
+                ..
+            }))
         ));
     }
 

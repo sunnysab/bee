@@ -581,7 +581,10 @@ mod tests {
         bad_magic[0] ^= 1;
         fs::write(&ticket_path, bad_magic).unwrap();
         let error = parse_entry(Path::new("home.toml"), entry.as_bytes()).unwrap_err();
-        assert_eq!(error.to_string(), "invalid ticket: BAD_TICKET_MAGIC");
+        assert_eq!(
+            error.to_string(),
+            "invalid ticket: invalid magic in membership ticket"
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -1,6 +1,6 @@
 //! 网络声明的 TOML 编解码。领域模型、纯校验与变更规划由 `bee-core` 提供。
 use bee_core::{
-    Error, NetworkId, Result,
+    DecodeError, Error, NetworkId, Result,
     encoding::hex,
     management::*,
     network_config::{Cidr, NetworkConfig, PacketAclSpec, read_declarations, sort_packets},
@@ -10,7 +10,10 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, net::IpAddr, str::FromStr};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
-const BAD: Error = Error::Invalid("BAD_NETWORK_CONFIG");
+const BAD: Error = Error::Decode(DecodeError::InvalidValue {
+    field: "network configuration",
+    reason: "invalid field or value",
+});
 
 struct Hex<const N: usize>([u8; N]);
 
@@ -221,12 +224,24 @@ impl RawAcl {
                 bytes.copy_from_slice(&hash.finalize()[..16]);
                 RuleId::try_from(bytes)?
             }
-            _ => return Err(Error::Invalid("BAD_NETWORK_CONFIG_RULE_ID")),
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    field: "acl.rule",
+                    reason: "specify exactly one valid rule or id",
+                }
+                .into());
+            }
         };
         let resource = match (self.target_node, self.resource) {
             (Some(node), None) => node_resource(&node.0),
             (None, Some(resource)) => resource.0,
-            _ => return Err(Error::Invalid("BAD_NETWORK_CONFIG_ACL_TARGET")),
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    field: "acl target",
+                    reason: "specify exactly one target_node or resource",
+                }
+                .into());
+            }
         };
         Ok(PutAclRule {
             rule,
@@ -287,7 +302,11 @@ fn index<K: Ord, T>(
     let mut map = BTreeMap::new();
     for row in rows {
         if map.insert(key(&row), row).is_some() {
-            return Err(Error::Invalid("DUPLICATE_NETWORK_CONFIG_ENTRY"));
+            return Err(DecodeError::InvalidValue {
+                field: "network configuration",
+                reason: "duplicate entry",
+            }
+            .into());
         }
     }
     Ok(map)
@@ -309,14 +328,22 @@ pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
         let message = error.message();
         if message.contains("duplicate key") || message.starts_with("cannot extend value of type ")
         {
-            Error::Invalid("DUPLICATE_NETWORK_CONFIG_KEY")
+            DecodeError::InvalidValue {
+                field: "network configuration",
+                reason: "duplicate or conflicting key",
+            }
+            .into()
         } else {
             Error::Rpc(bee_core::RpcFailure::BadNetworkConfigToml)
         }
     })?;
     let raw: RawNetwork = toml_edit::de::from_document(doc).map_err(|error| {
         if unknown_field(error.message()) {
-            Error::Invalid("UNKNOWN_NETWORK_CONFIG_FIELD")
+            DecodeError::InvalidValue {
+                field: "network configuration",
+                reason: "unknown field",
+            }
+            .into()
         } else {
             BAD
         }

@@ -180,14 +180,10 @@ fn client_text(error: &bee::ClientError) -> String {
         bee::ClientError::ViewChanged => {
             "CURSOR_EXPIRED  查询期间视图已变化或游标已过期，请重新查询。".to_owned()
         }
-        bee::ClientError::Rejected {
-            code,
-            reason,
-            message,
-        } => {
+        bee::ClientError::Rejected { code, reason, .. } => {
             let base = error.to_string();
             let specific = (reason != code).then(|| hint(reason)).flatten();
-            match specific.or_else(|| hint(message)).or_else(|| hint(code)) {
+            match specific.or_else(|| hint(code)) {
                 Some(hint) => format!("{base}  {hint}"),
                 None => base,
             }

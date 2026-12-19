@@ -28,7 +28,7 @@ pub use protected::ProtectedDir;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use protected::open_readonly;
 #[cfg(any(target_os = "linux", windows))]
-pub use protected::{ConfigError, protected};
+pub use protected::{ConfigError, ConfigIssue, protected};
 pub mod network_config;
 #[cfg(all(test, unix))]
 mod test_support;
