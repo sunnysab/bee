@@ -5,6 +5,7 @@ mod forwarding;
 mod host;
 use self::forwarding::{ForwardTo, Forwarding, LocalIngress};
 use self::host::HostIo;
+use crate::egress::TransmitOutcome;
 use crate::{Node, Received};
 use bee_core::{EpochId, Error, NodeId, Result};
 use bee_path::manager::{AggregatePacing, FlowKey};
@@ -59,6 +60,7 @@ pub struct Stats {
     pub dropped: u64,
     pub membership_controls: u64,
     pub sent: u64,
+    pub queued: u64,
     pub queued_packets: usize,
     pub queued_retained_bytes: usize,
     pub queue_peak_bytes: usize,
@@ -552,9 +554,17 @@ impl Bridge {
                 self.sync_queue_stats();
                 continue;
             }
-            match node.send_mesh(queued.peer, queued.flow, &queued.packet, 8, now) {
-                Ok(_) => {
-                    self.stats.sent += 1;
+            match node
+                .send_mesh_outcome(queued.peer, queued.flow, &queued.packet, 8, now)
+                .map(|(_, outcome)| outcome)
+            {
+                Ok(outcome) => {
+                    if outcome.sent > 0 {
+                        self.stats.sent += 1;
+                    }
+                    if outcome.queued > 0 {
+                        self.stats.queued += 1;
+                    }
                     self.stats.aggregate_queue.sent(queued.queued_at, now);
                     // A retained packet may leave long after it was queued; the return window
                     // starts at the actual send, not at the earlier enqueue.
@@ -780,12 +790,16 @@ impl Bridge {
             self.waiting_bytes -= capacity;
             let sent = match queued.source {
                 WaitingSource::Tun(packet) => {
-                    let result = node.send_mesh(peer, flow, &packet, 8, now);
-                    if result.is_ok() && node.peering_import(flow.destination).is_none() {
+                    let result = node
+                        .send_mesh_outcome(peer, flow, &packet, 8, now)
+                        .map(|(_, outcome)| outcome);
+                    if result.as_ref().is_ok_and(|outcome| outcome.sent > 0)
+                        && node.peering_import(flow.destination).is_none()
+                    {
                         node.routing_note_egress(peer, flow.source, flow.destination, now);
                     }
                     let sent = result.is_ok();
-                    Self::note_member_send(&mut self.stats, node, result);
+                    Self::note_member_outcome(&mut self.stats, node, result);
                     sent
                 }
                 WaitingSource::Peering(received) => {
@@ -902,8 +916,18 @@ impl Bridge {
                     }
                     continue;
                 }
-                match node.send_mesh(peer, flow, &packet, 8, now) {
-                    Ok(_) => self.stats.sent += 1,
+                match node
+                    .send_mesh_outcome(peer, flow, &packet, 8, now)
+                    .map(|(_, outcome)| outcome)
+                {
+                    Ok(outcome) => {
+                        if outcome.sent > 0 {
+                            self.stats.sent += 1;
+                        }
+                        if outcome.queued > 0 {
+                            self.stats.queued += 1;
+                        }
+                    }
                     Err(error) if Self::is_pacing(&error) => {
                         self.stats.paced += 1;
                         let epoch = node.session_epoch(peer);
@@ -920,8 +944,10 @@ impl Bridge {
                     }
                 }
             } else if !node.crypto.enabled() {
-                let result = node.send_mesh(peer, flow, &packet, 8, now);
-                Self::note_member_send(&mut self.stats, node, result);
+                let result = node
+                    .send_mesh_outcome(peer, flow, &packet, 8, now)
+                    .map(|(_, outcome)| outcome);
+                Self::note_member_outcome(&mut self.stats, node, result);
             } else {
                 batch.push((peer, flow, packet));
                 if batch.len() == crate::native::UDP_BATCH {
@@ -939,6 +965,15 @@ impl Bridge {
         now: u64,
     ) -> Result<()> {
         if batch.is_empty() {
+            return Ok(());
+        }
+        if node.egress_enabled() {
+            for (peer, flow, packet) in batch.drain(..) {
+                let result = node
+                    .send_mesh_outcome(peer, flow, &packet, 8, now)
+                    .map(|(_, outcome)| outcome);
+                Self::note_member_outcome(&mut self.stats, node, result);
+            }
             return Ok(());
         }
         if node.crypto.parallel(batch.len())
@@ -966,6 +1001,25 @@ impl Bridge {
     ) {
         match result {
             Ok(_) => stats.sent += 1,
+            Err(error) => {
+                stats.dropped += 1;
+                if !matches!(error, Error::Rpc(RpcFailure::PacketAclDenied)) {
+                    node.record_drop(error);
+                }
+            }
+        }
+    }
+
+    fn note_member_outcome(stats: &mut Stats, node: &mut Node, result: Result<TransmitOutcome>) {
+        match result {
+            Ok(outcome) => {
+                if outcome.sent > 0 {
+                    stats.sent += 1;
+                }
+                if outcome.queued > 0 {
+                    stats.queued += 1;
+                }
+            }
             Err(error) => {
                 stats.dropped += 1;
                 if !matches!(error, Error::Rpc(RpcFailure::PacketAclDenied)) {

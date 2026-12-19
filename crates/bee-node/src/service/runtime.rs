@@ -764,6 +764,7 @@ async fn serve_config(
         path_policy,
         governance,
         aggregate,
+        egress,
         exposure_enabled,
         authority,
         admin_audit,
@@ -906,6 +907,7 @@ async fn serve_config(
     if let Some(config) = aggregate {
         node.configure_aggregate(config)?;
     }
+    node.configure_egress(egress)?;
     node.set_path_mode(path_mode)?;
     let service_dir = directory.join("service");
     node.enable_service_plane(&service_dir, initialize, initial, 0)?;
@@ -1194,6 +1196,7 @@ async fn serve_config(
                 peering_route_seen = true;
             }
             bridge.pump(&mut node, wall, now)?;
+            node.drain_egress(wall, now)?;
             for event in establish(&mut node, wall, now, &mut establishing) {
                 // A closed stdout must not stop the next establishment attempt.
                 let _ = emit(event);
@@ -1302,6 +1305,7 @@ async fn serve_config(
                             "members":node.trust.members.len(),
                             "peers":peers,
                             "bridge":bridge.stats,
+                            "egress":node.egress_stats(now),
                             "mesh":mesh_status(&node),
                             "capability":capability_status(&node),
                             "scheduler":scheduler_status(&node,now,&paths),
@@ -1435,10 +1439,13 @@ async fn serve_config(
             }
             if stop { break; }
             let commands_enabled = queued_command.is_none() && deferred_response.is_none() && !node.service_pending();
-            let delay = if node.bench.running() {
+            let mut delay = if node.bench.running() {
                 bridge.maintenance_delay().min(Duration::from_millis(10))
             } else {
                 bridge.maintenance_delay()
+            };
+            if let Some(egress) = node.egress_delay(now) {
+                delay = delay.min(egress);
             };
             if let Some(server) = &dns {
                 dns_published.publish(&node, server, running::dns_listeners(&node, &proxies));
@@ -1464,7 +1471,7 @@ async fn serve_config(
                 readiness.finish()
                 }) => { ready?; None },
                 // 每批都有固定的工作量上限；就绪的业务 I/O 优先，未就绪时直接推进测速。
-                _ = tokio::task::yield_now(), if bridge.delivery_pending() || node.bench.sending() => None,
+                _ = tokio::task::yield_now(), if bridge.delivery_pending() || node.bench.sending() || node.egress_ready_now(now) => None,
                 _ = tokio::time::sleep(delay) => None,
             };
             if next_command.is_some() { queued_command = next_command; }
@@ -1527,7 +1534,7 @@ async fn serve_config(
     service_cleanup?;
     let now = start.elapsed().as_millis() as u64;
     stopped_event = Some(
-        json!({"event":"stopped","scheduler":scheduler_status(&node,now,&node.mesh_path_views(now)),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":path_metrics(&node),"bridge":bridge.stats,"mesh":mesh_status(&node)}),
+        json!({"event":"stopped","scheduler":scheduler_status(&node,now,&node.mesh_path_views(now)),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":path_metrics(&node),"bridge":bridge.stats,"egress":node.egress_stats(now),"mesh":mesh_status(&node)}),
     );
     Ok(())
     }.await;

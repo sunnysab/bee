@@ -1,5 +1,6 @@
 //! 成员配置的无写入预检。控制命令继续使用自己的校验入口。
 use super::{connectivity, runtime, transport};
+use crate::egress::EgressConfig;
 use crate::{
     MAX_BIND_ADDRESSES, MAX_NEIGHBOR_ENDPOINTS, bind, enrollment, fs::read_protected as protected,
 };
@@ -524,6 +525,40 @@ pub(super) fn limits_config(value: Option<&Value>, base: &crate::Limits) -> Resu
     Ok(limits)
 }
 
+pub(super) fn parse_egress(value: Option<&Value>) -> Result<Option<EgressConfig>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let field = Field {
+        value,
+        path: "$.egress".into(),
+    };
+    field.keys(&["limit_bps", "relay_limit_bps"])?;
+    let limit_field = field
+        .optional("limit_bps")
+        .ok_or_else(|| field.error("BAD_EGRESS_LIMIT"))?;
+    let limit = limit_field
+        .number()
+        .map_err(|_| limit_field.error("BAD_EGRESS_LIMIT"))?;
+    if limit == 0 {
+        return Err(limit_field.error("BAD_EGRESS_LIMIT"));
+    }
+    let relay = match field.optional("relay_limit_bps") {
+        None => 0,
+        Some(relay) => {
+            let value = relay
+                .number()
+                .map_err(|_| relay.error("BAD_EGRESS_RELAY_LIMIT"))?;
+            if value > limit {
+                return Err(relay.error("BAD_EGRESS_RELAY_LIMIT"));
+            }
+            value
+        }
+    };
+    EgressConfig::new(limit, relay)
+        .map(Some)
+        .map_err(|error| diagnostic(error.code(), "$.egress"))
+}
 pub(super) fn parse_path_mode(value: Option<&Value>) -> Result<ScheduleMode> {
     match value {
         None => Ok(ScheduleMode::Failover),
@@ -1813,6 +1848,7 @@ pub(super) struct Config {
     pub path_mode: ScheduleMode,
     pub dataplane: Option<(bee_platform::dco::Mode, crate::dco::Preference)>,
     pub aggregate: Option<AggregateConfig>,
+    pub egress: Option<EgressConfig>,
     pub exposure_enabled: bool,
     pub management: bee_local_config::management_store::Config,
     /// Route advertisement declaration; absent keeps the whole feature off.
@@ -1887,6 +1923,7 @@ impl Config {
             "kernel_relay",
             "kernel_endpoint",
             "aggregate",
+            "egress",
             "management",
             "statistics",
             "routing",
@@ -2001,6 +2038,7 @@ impl Config {
         let statistics_endpoint = statistics.endpoint().map(str::to_owned);
         let path_mode = parse_path_mode(value.get("path_mode"))?;
         let aggregate = parse_aggregate(value.get("aggregate"), path_mode)?;
+        let egress = parse_egress(value.get("egress"))?;
         let exposure_enabled = cfg
             .optional("exposure_enabled")
             .map(|field| field.flag())
@@ -2242,6 +2280,19 @@ impl Config {
                 Ok(address)
             })
             .transpose()?;
+        if egress.is_some()
+            && (tcp.is_some()
+                || relay_backend.is_some()
+                || endpoint_backend.is_some()
+                || !peering.is_empty()
+                || !peering_dynamic.is_empty()
+                || guest_bind.is_some()
+                || exposure_enabled
+                || routing.is_some()
+                || aggregate.is_some())
+        {
+            return Err(diagnostic("EGRESS_UNSUPPORTED_BACKEND", "$.egress"));
+        }
         // A permit is both the policy and the handle native sockets are opened through; without
         // one the member runs the production direct policy over whatever the host allows.
         let (access, adoption): (std::sync::Arc<dyn TransportPolicy>, _) = match &permit {
@@ -2301,6 +2352,7 @@ impl Config {
                     endpoint_backend.map(|backend| (bee_platform::dco::Mode::Endpoint, backend))
                 }),
             aggregate,
+            egress,
             exposure_enabled,
             management,
             routing,

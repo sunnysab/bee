@@ -66,6 +66,7 @@ pub mod controller;
 pub mod dco;
 #[cfg(all(test, target_os = "linux"))]
 mod device_fault_tests;
+pub mod egress;
 #[cfg(test)]
 mod egress_tests;
 #[cfg(any(target_os = "linux", windows))]

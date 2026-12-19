@@ -1,4 +1,6 @@
 use super::Node;
+use super::egress::FrameContext;
+use crate::egress::{EgressClass, TransmitOutcome};
 use crate::native_io::UdpPayload;
 use crate::*;
 
@@ -18,6 +20,22 @@ pub(crate) struct Pending {
     pub(crate) udp_generation: Option<u64>,
 }
 
+pub(super) struct FrameSend<'a> {
+    pub(super) frames: &'a [&'a [u8]],
+    pub(super) data: Option<(PathId, IngressMode)>,
+    pub(super) context: Option<FrameContext>,
+    pub(super) bypass: bool,
+}
+
+struct PreparedTransmit<'a> {
+    kind: FrameKind,
+    path: Option<PathId>,
+    publication: Option<u64>,
+    is_tcp: bool,
+    payload: UdpPayload<'a>,
+    key: Option<PmtuKey>,
+    control_expires: Option<u64>,
+}
 impl Node {
     pub(super) fn pmtu_bounds(&self, key: PmtuKey, now: u64) -> Result<(u16, u16)> {
         if self.udp_pmtu_key(key.peer, key.endpoint, now) != Some(key) {
@@ -55,7 +73,7 @@ impl Node {
         self.send_udp_frame(index, peer, address, UdpPayload::Metered(bytes))
     }
 
-    pub(crate) fn send_udp_frame(
+    pub(crate) fn send_udp_frame_raw(
         &mut self,
         index: usize,
         peer: Option<NodeId>,
@@ -77,6 +95,39 @@ impl Node {
             self.check_native()?;
         }
         result
+    }
+
+    /// 直接调用方（STUN、Cookie 重试等）也受控制类别出口上限约束；已经由发送路径
+    /// 记账的帧走 raw 入口，不重复扣减。
+    pub(crate) fn send_udp_frame(
+        &mut self,
+        index: usize,
+        peer: Option<NodeId>,
+        address: SocketAddr,
+        payload: UdpPayload<'_>,
+    ) -> Result<usize> {
+        if !self.egress.enabled() {
+            return self.send_udp_frame_raw(index, peer, address, payload);
+        }
+        let bytes = payload.bytes();
+        if classify(bytes) == FrameKind::Data {
+            return Err(Error::Transport(
+                bee_core::TransportError::EgressUnsupportedDirectData,
+            ));
+        }
+        let cost = bytes
+            .len()
+            .saturating_add(if address.is_ipv6() { 48 } else { 28 });
+        let now = self.clock_ms;
+        if !self.egress.budget.check(EgressClass::Control, cost, now) {
+            return Err(Error::Transport(bee_core::TransportError::OutputLimited));
+        }
+        let len = bytes.len();
+        let sent = self.send_udp_frame_raw(index, peer, address, payload)?;
+        if sent == len {
+            self.egress.budget.commit(EgressClass::Control, cost, now);
+        }
+        Ok(sent)
     }
 
     pub(crate) fn transmit(&mut self, packet: &Datagram, now: u64) -> Result<()> {
@@ -108,18 +159,26 @@ impl Node {
         let endpoint = self.udp_endpoint(next, address)?;
         self.transmit_on(next, endpoint, bytes, now, None)
     }
-    pub(super) fn transmit_data(
+    pub(super) fn transmit_forward_frame(
         &mut self,
-        next: NodeId,
-        endpoint: Endpoint,
         bytes: &[u8],
         now: u64,
-        path: PathId,
-        mode: IngressMode,
-    ) -> Result<()> {
-        self.path_runtime
-            .path_policy_family(path, Some(endpoint.address.is_ipv6()), self.id())?;
-        self.transmit_on(next, endpoint, bytes, now, Some((path, mode)))
+        context: super::egress::FrameContext,
+    ) -> Result<TransmitOutcome> {
+        let next = context.next();
+        let endpoint = context.endpoint();
+        let data = context.data();
+        self.transmit_frames_core(
+            next,
+            endpoint,
+            FrameSend {
+                frames: &[bytes],
+                data,
+                context: Some(context),
+                bypass: false,
+            },
+            now,
+        )
     }
     pub(crate) fn transmit_on(
         &mut self,
@@ -129,21 +188,28 @@ impl Node {
         now: u64,
         data: Option<(PathId, IngressMode)>,
     ) -> Result<()> {
-        self.transmit_frames(next, endpoint, &[bytes], now, data)
-            .map(|_| ())
+        self.transmit_frames_core(
+            next,
+            endpoint,
+            FrameSend {
+                frames: &[bytes],
+                data,
+                context: None,
+                bypass: false,
+            },
+            now,
+        )
+        .map(|_| ())
     }
-
-    pub(super) fn transmit_frames(
+    fn prepare_transmit<'a>(
         &mut self,
         next: NodeId,
         endpoint: Endpoint,
-        frames: &[&[u8]],
+        frames: &[&'a [u8]],
         now: u64,
         data: Option<(PathId, IngressMode)>,
-    ) -> Result<usize> {
+    ) -> Result<PreparedTransmit<'a>> {
         let bytes = frames[0];
-        let mut count = 1;
-        // 只有实际封装或转发 DATA 的调用者提供路径及模式。裸报文不能凭路径查表获得免计。
         let (path, mode) = data.unzip();
         self.check_native()?;
         #[cfg(target_os = "linux")]
@@ -168,15 +234,16 @@ impl Node {
         self.trust.member(&next)?;
         let control_limit = self.control_carrier_limit(endpoint);
         let kind = classify(bytes);
-        let publication = if kind == FrameKind::Control {
+        let (publication, control_expires) = if kind == FrameKind::Control {
             let frame = bee_wire::envelope::SignedFrame::decode(bytes, control_limit)?;
             if frame.network != &bee_core::SessionScope::Member(self.trust.network).bytes() {
                 return Err(Error::Invalid("NETWORK_DENIED"));
             }
             self.trust
                 .member(&bee_core::identity::node_id(frame.origin_public))?;
+            let expires = frame.expires;
             #[cfg(any(target_os = "linux", windows))]
-            {
+            let publication = {
                 if let Ok(Payload::Autonomy { record }) =
                     Payload::decode(frame.header.message_type, frame.payload)
                 {
@@ -184,13 +251,15 @@ impl Node {
                 } else {
                     None
                 }
-            }
+            };
             #[cfg(not(any(target_os = "linux", windows)))]
-            {
+            let publication = {
+                let _ = frame;
                 None
-            }
+            };
+            (publication, Some(expires))
         } else {
-            None
+            (None, None)
         };
         if kind == FrameKind::Pmtu {
             self.path_runtime.check_neighbor_policy(next)?;
@@ -235,58 +304,22 @@ impl Node {
                 return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
             }
         }
-        let peer = self
+        let neighbor = self
             .transports
             .neighbors
-            .get_mut(&next)
+            .get(&next)
             .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
-        if !peer.endpoints.contains(&address) {
+        if !neighbor.endpoints.contains(&address) {
             return Err(Error::Invalid("UNKNOWN_ENDPOINT"));
         }
-        if kind != FrameKind::Data
-            && (!peer.output.take(bytes.len(), now) || !self.output.take(bytes.len(), now))
+        if !endpoint.tcp
+            && self.transports.udp_local(endpoint.socket)?.is_ipv6() != address.is_ipv6()
         {
-            return Err(Error::Transport(bee_core::TransportError::OutputLimited));
-        }
-        if self.transports.udp_local(endpoint.socket)?.is_ipv6() != address.is_ipv6() {
             return Err(Error::Invalid("SOCKET_FAMILY_MISMATCH"));
         }
-        let is_tcp = endpoint.tcp;
-        if is_tcp {
-            let edge = self
-                .transports
-                .tcp
-                .get_mut(&(endpoint.socket, address))
-                .filter(|edge| edge.peer == next)
-                .ok_or(Error::Invalid("TCP_PEER_MISMATCH"))?;
-            let stream = &mut edge.carrier;
-            #[cfg(target_os = "linux")]
-            if let Some(permit) = &self.native_io.native {
-                stream.check_native(permit)?;
-            }
-            if kind == FrameKind::Control {
-                stream.charge_control()?;
-            }
-            if let Some(path) = path {
-                stream.enqueue_path(path, bytes)?;
-            } else if let Some(sequence) = publication {
-                stream.enqueue_local_publication(sequence, bytes)?;
-            } else {
-                stream.enqueue(bytes)?;
-            }
-            self.stats.tcp_sent_frames += 1;
+        let (key, payload) = if endpoint.tcp {
+            (None, UdpPayload::Metered(bytes))
         } else {
-            if kind != FrameKind::Data {
-                // A queued asynchronous error for an earlier destination must not abort a
-                // control transaction aimed at a fresh tuple on this unconnected socket.
-                self.drain_udp_errors(endpoint.socket, now, None);
-                if self
-                    .observed_udp_limit(next, endpoint, now)
-                    .is_some_and(|limit| bytes.len() > limit)
-                {
-                    return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
-                }
-            }
             if kind == FrameKind::Pmtu
                 && bee_wire::pmtu::Packet::decode(bytes)?.kind() == bee_wire::pmtu::Kind::Request
             {
@@ -323,8 +356,88 @@ impl Node {
                 }
                 _ => UdpPayload::Metered(bytes),
             };
+            (key, payload)
+        };
+        Ok(PreparedTransmit {
+            kind,
+            path,
+            publication,
+            is_tcp: endpoint.tcp,
+            payload,
+            key,
+            control_expires,
+        })
+    }
+
+    fn send_prepared(
+        &mut self,
+        next: NodeId,
+        endpoint: Endpoint,
+        frames: &[&[u8]],
+        now: u64,
+        prepared: PreparedTransmit<'_>,
+    ) -> Result<usize> {
+        let PreparedTransmit {
+            kind,
+            path,
+            publication,
+            is_tcp,
+            payload,
+            key,
+            ..
+        } = prepared;
+        let bytes = frames[0];
+        let address = endpoint.address;
+        let mut count = 1;
+        {
+            let peer = self
+                .transports
+                .neighbors
+                .get_mut(&next)
+                .ok_or(Error::Invalid("NO_NEIGHBOR"))?;
+            if kind != FrameKind::Data
+                && (!peer.output.take(bytes.len(), now) || !self.output.take(bytes.len(), now))
+            {
+                return Err(Error::Transport(bee_core::TransportError::OutputLimited));
+            }
+        }
+        if is_tcp {
+            let edge = self
+                .transports
+                .tcp
+                .get_mut(&(endpoint.socket, address))
+                .filter(|edge| edge.peer == next)
+                .ok_or(Error::Invalid("TCP_PEER_MISMATCH"))?;
+            let stream = &mut edge.carrier;
+            #[cfg(target_os = "linux")]
+            if let Some(permit) = &self.native_io.native {
+                stream.check_native(permit)?;
+            }
+            if kind == FrameKind::Control {
+                stream.charge_control()?;
+            }
+            if let Some(path) = path {
+                stream.enqueue_path(path, bytes)?;
+            } else if let Some(sequence) = publication {
+                stream.enqueue_local_publication(sequence, bytes)?;
+            } else {
+                stream.enqueue(bytes)?;
+            }
+            self.stats.tcp_sent_frames += 1;
+        } else {
+            if kind != FrameKind::Data {
+                // A queued asynchronous error for an earlier destination must not abort a
+                // control transaction aimed at a fresh tuple on this unconnected socket.
+                self.drain_udp_errors(endpoint.socket, now, None);
+                if self
+                    .observed_udp_limit(next, endpoint, now)
+                    .is_some_and(|limit| bytes.len() > limit)
+                {
+                    return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
+                }
+            }
             let send_one = |node: &mut Node| {
-                node.send_udp_frame(endpoint.socket, Some(next), address, payload)
+                node.send_udp_frame_raw(endpoint.socket, Some(next), address, payload)
                     .map(|n| usize::from(n == bytes.len()))
             };
             #[cfg(target_os = "linux")]
@@ -413,7 +526,119 @@ impl Node {
                 }
             }
         }
+        if kind == FrameKind::Data
+            && let Some(path) = path
+        {
+            self.note_controller_path_bytes(path, bytes.len().saturating_mul(count), now);
+        }
         Ok(count)
+    }
+
+    pub(super) fn transmit_frames_core(
+        &mut self,
+        next: NodeId,
+        endpoint: Endpoint,
+        request: FrameSend<'_>,
+        now: u64,
+    ) -> Result<TransmitOutcome> {
+        let FrameSend {
+            frames,
+            data,
+            context,
+            bypass,
+        } = request;
+        self.clock_ms = now;
+        let prepared = self.prepare_transmit(next, endpoint, frames, now, data)?;
+        if !self.egress.enabled() || bypass {
+            let sent = self.send_prepared(next, endpoint, frames, now, prepared)?;
+            return Ok(TransmitOutcome { sent, queued: 0 });
+        }
+        if endpoint.tcp {
+            return Err(Error::Transport(bee_core::TransportError::EgressUdpOnly));
+        }
+        if frames.len() != 1 {
+            return Err(Error::Transport(
+                bee_core::TransportError::EgressBatchUnsupported,
+            ));
+        }
+        let bytes = frames[0];
+        let context = match context {
+            Some(context) => context,
+            None => match data {
+                Some((path, _)) => {
+                    let route = self.path_runtime.paths.route(path, now / 1000)?;
+                    FrameContext::SourcePath {
+                        path,
+                        route,
+                        endpoint,
+                        management_version: self.management_view_version(),
+                        acl_epoch: self.packet_acl_epoch,
+                    }
+                }
+                None => FrameContext::Control {
+                    next,
+                    endpoint,
+                    expires_wall: prepared.control_expires,
+                },
+            },
+        };
+        if self.submit_egress(endpoint, bytes, now, context)? {
+            return Ok(TransmitOutcome { sent: 0, queued: 1 });
+        }
+        let class = context.class();
+        let cost = bytes
+            .len()
+            .saturating_add(if endpoint.address.is_ipv6() { 48 } else { 28 });
+        let sent = self.send_prepared(next, endpoint, frames, now, prepared)?;
+        if sent > 0 {
+            self.egress.budget.commit(class, cost, now);
+        }
+        Ok(TransmitOutcome { sent, queued: 0 })
+    }
+
+    pub(super) fn transmit_source_frame(
+        &mut self,
+        next: NodeId,
+        endpoint: Endpoint,
+        bytes: &[u8],
+        now: u64,
+        context: FrameContext,
+    ) -> Result<TransmitOutcome> {
+        let data = context.data();
+        self.transmit_frames_core(
+            next,
+            endpoint,
+            FrameSend {
+                frames: &[bytes],
+                data,
+                context: Some(context),
+                bypass: false,
+            },
+            now,
+        )
+    }
+
+    pub(crate) fn transmit_wire_checked(
+        &mut self,
+        next: NodeId,
+        endpoint: Endpoint,
+        bytes: &[u8],
+        now: u64,
+        data: Option<(PathId, IngressMode)>,
+        bypass: bool,
+    ) -> Result<usize> {
+        let outcome = self.transmit_frames_core(
+            next,
+            endpoint,
+            FrameSend {
+                frames: &[bytes],
+                data,
+                context: None,
+                bypass,
+            },
+            now,
+        )?;
+        Ok(outcome.sent)
     }
     pub(crate) fn sign_packet(
         &mut self,

@@ -3,6 +3,7 @@ use crate::*;
 mod bind;
 mod control;
 mod data;
+mod egress;
 mod ingress;
 #[cfg(target_os = "linux")]
 mod kernel_endpoint;
@@ -249,6 +250,9 @@ pub struct Node {
     pub(crate) inbox: VecDeque<Received>,
     next_probe_at: Option<u64>,
     pub(crate) last_maintenance: Option<u64>,
+    pub(crate) clock_ms: u64,
+    pub(crate) packet_acl_epoch: u64,
+    pub(crate) egress: egress::Egress,
     pub(crate) output: Bucket,
     pub(crate) path_runtime: PathPolicyRuntime,
     pub stats: Stats,

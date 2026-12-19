@@ -1,4 +1,7 @@
+use super::egress::FrameContext;
+use super::send::FrameSend;
 use super::{Endpoint, Node, Received};
+use crate::egress::TransmitOutcome;
 use crate::{
     Action, E2ePayload, EpochId, Error, Ingress, IngressMode, NodeId, PathId, Result, SessionScope,
     TransportKind, metrics, telemetry,
@@ -47,6 +50,8 @@ pub(super) struct AdmittedData<'a> {
     path: PathId,
     generation: u32,
     mode: IngressMode,
+    label: u16,
+    action: Action,
     ingress: NodeId,
     socket: usize,
     #[cfg(any(target_os = "linux", windows))]
@@ -193,6 +198,8 @@ impl Node {
             path,
             generation,
             mode,
+            label,
+            action,
             ingress: peer,
             socket: arrival.socket,
             #[cfg(any(target_os = "linux", windows))]
@@ -219,6 +226,8 @@ impl Node {
             path,
             generation,
             mode,
+            label,
+            action,
             ingress: peer,
             socket: socket_index,
             #[cfg(any(target_os = "linux", windows))]
@@ -231,9 +240,17 @@ impl Node {
                 endpoint: target,
                 mode: outbound,
             } => {
-                match outbound {
+                let context = FrameContext::Relay {
+                    path,
+                    generation,
+                    label,
+                    action,
+                    ingress: peer,
+                    endpoint: target,
+                };
+                let outcome = match outbound {
                     IngressMode::TrustedLab => {
-                        self.transmit_data(next, target, &bytes[..data_len], now, path, outbound)?
+                        self.transmit_forward_frame(&bytes[..data_len], now, context)?
                     }
                     IngressMode::HopAuth { epoch } => {
                         let key = self
@@ -244,16 +261,18 @@ impl Node {
                         let tag = key.send.tag(path, generation, &bytes[..data_len])?;
                         if bytes.len() == data_len + 16 {
                             bytes[data_len..].copy_from_slice(&tag);
-                            self.transmit_data(next, target, bytes, now, path, outbound)?;
+                            self.transmit_forward_frame(bytes, now, context)?
                         } else {
                             let mut output = bytes[..data_len].to_vec();
                             output.extend(tag);
-                            self.transmit_data(next, target, &output, now, path, outbound)?;
+                            self.transmit_forward_frame(&output, now, context)?
                         }
                     }
+                };
+                if outcome.sent > 0 {
+                    self.stats.forwarded += 1;
+                    self.telemetry.add(telemetry::Counter::ForwardedPackets, 1);
                 }
-                self.stats.forwarded += 1;
-                self.telemetry.add(telemetry::Counter::ForwardedPackets, 1);
             }
             AdmittedDataTarget::Deliver { source, epoch } => {
                 let decoded = self
@@ -333,7 +352,7 @@ impl Node {
         ipv6: Option<bool>,
         now: u64,
     ) -> Result<Vec<u8>> {
-        self.send_packet_inner(
+        let (mut frames, _) = self.send_packet_inner(
             path,
             packet,
             ttl,
@@ -344,9 +363,8 @@ impl Node {
                 #[cfg(target_os = "linux")]
                 peering: None,
             },
-        )?
-        .pop()
-        .ok_or(Error::Invalid("EMPTY_PACKETIZATION"))
+        )?;
+        frames.pop().ok_or(Error::Invalid("EMPTY_PACKETIZATION"))
     }
 
     /// Complete IP packet entry; every output fragment uses the existing Session and Hop gates.
@@ -380,6 +398,27 @@ impl Node {
         now: u64,
         #[cfg(target_os = "linux")] peering: Option<bee_core::PeerContextId>,
     ) -> Result<Vec<Vec<u8>>> {
+        self.send_packet_active_tracked(
+            path,
+            packet,
+            ttl,
+            ipv6,
+            now,
+            #[cfg(target_os = "linux")]
+            peering,
+        )
+        .map(|(frames, _)| frames)
+    }
+
+    pub(crate) fn send_packet_active_tracked(
+        &mut self,
+        path: PathId,
+        packet: &[u8],
+        ttl: u8,
+        ipv6: Option<bool>,
+        now: u64,
+        #[cfg(target_os = "linux")] peering: Option<bee_core::PeerContextId>,
+    ) -> Result<(Vec<Vec<u8>>, TransmitOutcome)> {
         self.send_packet_inner(
             path,
             packet,
@@ -402,7 +441,7 @@ impl Node {
         ipv6: Option<bool>,
         now: u64,
         options: SendOptions,
-    ) -> Result<Vec<Vec<u8>>> {
+    ) -> Result<(Vec<Vec<u8>>, TransmitOutcome)> {
         #[cfg(target_os = "linux")]
         let member = options.peering.is_none();
         #[cfg(not(target_os = "linux"))]
@@ -410,6 +449,7 @@ impl Node {
         let prepared = self.prepare_packet(path, packet, ttl, ipv6, now, options)?;
         let (destination, frames) = prepared.seal()?;
         let tcp = destination.endpoint.tcp;
+        let mut outcome = TransmitOutcome::default();
         if member
             && (tcp || self.member_firewall_configured())
             && self.member_packet(destination.route.peer, true, packet, Some(now))?
@@ -421,17 +461,21 @@ impl Node {
                 |node| {
                     if tcp {
                         node.enqueue_member_packet(destination, &frames, packet, now)?;
+                        outcome = TransmitOutcome {
+                            sent: frames.len(),
+                            queued: 0,
+                        };
                         Ok(false)
                     } else {
-                        node.transmit_packet(destination, &frames, now)?;
+                        outcome = node.transmit_packet_outcome(destination, &frames, now)?;
                         Ok(true)
                     }
                 },
             )?;
         } else {
-            self.transmit_packet(destination, &frames, now)?;
+            outcome = self.transmit_packet_outcome(destination, &frames, now)?;
         }
-        Ok(frames)
+        Ok((frames, outcome))
     }
 
     #[cfg(target_os = "linux")]
@@ -612,6 +656,16 @@ impl Node {
             .map(|_| ())
     }
 
+    pub(super) fn transmit_packet_outcome(
+        &mut self,
+        destination: Destination,
+        frames: &[Vec<u8>],
+        now: u64,
+    ) -> Result<TransmitOutcome> {
+        self.transmit_run_outcome(destination, frames, std::iter::empty(), now)
+            .map(|(_, outcome)| outcome)
+    }
+
     /// 只合并连续、同一出口的单帧包；分片、失败或切换路径都结束当前批次。
     pub(crate) fn transmit_run<'a>(
         &mut self,
@@ -620,6 +674,17 @@ impl Node {
         following: impl Iterator<Item = &'a (Destination, Vec<Vec<u8>>)>,
         now: u64,
     ) -> Result<usize> {
+        self.transmit_run_outcome(destination, frames, following, now)
+            .map(|(consumed, _)| consumed)
+    }
+
+    fn transmit_run_outcome<'a>(
+        &mut self,
+        destination: Destination,
+        frames: &'a [Vec<u8>],
+        following: impl Iterator<Item = &'a (Destination, Vec<Vec<u8>>)>,
+        now: u64,
+    ) -> Result<(usize, TransmitOutcome)> {
         #[cfg(not(target_os = "linux"))]
         let _ = following;
         let Destination {
@@ -647,6 +712,7 @@ impl Node {
         #[cfg(target_os = "linux")]
         if let [first] = frames
             && !endpoint.tcp
+            && !self.egress.enabled()
             && matches!(route.mode, IngressMode::HopAuth { .. })
             && self.native_io.native.is_none()
         {
@@ -670,20 +736,34 @@ impl Node {
                     Some(endpoint.address.is_ipv6()),
                     self.id(),
                 )?;
-                let sent = self.transmit_frames(
+                let outcome = self.transmit_frames_core(
                     route.next,
                     endpoint,
-                    &batch[..count],
+                    FrameSend {
+                        frames: &batch[..count],
+                        data: Some((path, route.mode)),
+                        context: None,
+                        bypass: false,
+                    },
                     now,
-                    Some((path, route.mode)),
                 )?;
-                self.stats.sent_data += sent as u64;
-                return Ok(sent);
+                self.stats.sent_data = self.stats.sent_data.saturating_add(outcome.sent as u64);
+                return Ok((outcome.sent, outcome));
             }
         }
+        let context = FrameContext::SourcePath {
+            path,
+            route,
+            endpoint,
+            management_version: self.management_view_version(),
+            acl_epoch: self.packet_acl_epoch,
+        };
+        let mut outcome = TransmitOutcome::default();
         for frame in frames {
-            self.transmit_data(route.next, endpoint, frame, now, path, route.mode)?;
-            self.stats.sent_data += 1;
+            let part = self.transmit_source_frame(route.next, endpoint, frame, now, context)?;
+            self.stats.sent_data = self.stats.sent_data.saturating_add(part.sent as u64);
+            outcome.sent = outcome.sent.saturating_add(part.sent);
+            outcome.queued = outcome.queued.saturating_add(part.queued);
         }
         #[cfg(target_os = "linux")]
         let overhead = if matches!(route.mode, IngressMode::HopAuth { .. }) {
@@ -705,7 +785,7 @@ impl Node {
                 self.note_budget_pressure(route.peer, path, now, wanted as u16);
             }
         }
-        Ok(1)
+        Ok((1, outcome))
     }
 
     pub fn receive_ip(&mut self) -> Option<Received> {
@@ -841,6 +921,10 @@ impl Node {
         if !rules.is_empty() {
             self.revoke_kernel_endpoint();
         }
+        self.packet_acl_epoch = self.packet_acl_epoch.wrapping_add(1);
+        self.purge_egress_matching(|context| {
+            matches!(context, super::egress::FrameContext::SourcePath { .. })
+        });
         self.access_gate.set_local_packet_acl(rules);
     }
 
