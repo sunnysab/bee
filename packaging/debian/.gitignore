@@ -1,0 +1,9 @@
+bee-prebuilt-*
+bee/
+.debhelper/
+debhelper-build-stamp
+files
+*.substvars
+*.deb
+*.buildinfo
+*.changes

@@ -187,12 +187,12 @@ sudo pacman -U bee-cli-0.4.0-1-x86_64.pkg.tar.zst bee-apiary-0.4.0-1-x86_64.pkg.
 
 ## Debian / Ubuntu
 
-在目标架构上安装 `dpkg-dev`、`debhelper`（compat 13）、`make` 和 Rust 工具链。使用干净工作树，在仓库根目录执行以下命令。ARM64 使用[交叉构建脚本](../scripts/package-arm64.sh)生成 musl 产物，需先按该脚本说明准备工具链。
+在目标架构上安装 `dpkg-dev`、`debhelper`（compat 13）、`make` 和 Rust 工具链。使用干净工作树，在仓库根目录准备二进制后，以 `packaging/` 为 dpkg 源目录执行以下命令；不要复制 `debian/` 到仓库根目录。ARM64 使用[交叉构建脚本](../scripts/package-arm64.sh)生成 musl 产物，需先按该脚本说明准备工具链。
 
 ```bash
 set -euo pipefail
 arch=$(dpkg-architecture -qDEB_HOST_ARCH)
-version=$(dpkg-parsechangelog -S Version)
+version=$(dpkg-parsechangelog -l packaging/debian/changelog -S Version)
 case "$arch" in
   amd64)
     cargo build --release --locked -p bee-cli
@@ -204,12 +204,14 @@ case "$arch" in
     ;;
   *) exit 1 ;;
 esac
-test ! -e "bee-prebuilt-$arch"
-test ! -e debian
-install -m755 "$binary" "bee-prebuilt-$arch"
-cp -a packaging/debian debian
-dpkg-buildpackage -b -us -uc
-mv "../bee_${version}_${arch}.deb" packaging/debian/
+binary=$(realpath "$binary")
+cd packaging
+install -m755 "$binary" "debian/bee-prebuilt-$arch"
+dpkg-buildpackage -b -us -uc -tc \
+  --buildinfo-file="debian/bee_${version}_${arch}.buildinfo" \
+  --changes-file="debian/bee_${version}_${arch}.changes"
+mv "../bee_${version}_${arch}.deb" debian/
+rm -f "debian/bee-prebuilt-$arch"
 ```
 
 Debian 包将程序放到 `/usr/lib/bee/bee`，由 `/usr/bin/bee` 链接。模板位于 `/usr/lib/systemd/system/bee@.service` 和 `/usr/lib/systemd/system/bee-dns@.service`。安装时由 sysusers 创建账户，按 `/usr/lib/tmpfiles.d/bee.conf` 建立目录；升级时重启正在运行的 `bee@*.service` 实例，并按已有的 DNS 配置启用对应模板。生成的二进制包移到 `packaging/debian/`，与配方放在一起且不纳入 Git。
