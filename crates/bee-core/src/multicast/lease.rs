@@ -1,19 +1,25 @@
 //! 有界远端订阅租约的纯状态表。
 //!
 //! 这里不定义线格式、密钥或认证规则；调用者必须先按 §14 定案的授权与认证链验证
-//! 发布者、订阅者和作用域，再调用本表登记、刷新、撤回或过期租约。
+//! 发布者、订阅者、启动实例和作用域，再调用本表登记、刷新、撤回或过期租约。
 //!
-//! 版本与幂等规则：
-//! - 每个租约键 `(network, domain, publisher, subscriber, interface, group)` 带单调 `version`；
-//!   `version` 为 0 非法。
-//! - `declare` 以更高版本替换过滤器并更新到期时间，允许合法的来源过滤变化；相同版本且过滤器
-//!   相同只做幂等刷新（仅延长到期时间），相同版本但过滤器不同返回 `VersionConflict`；
-//!   低于当前版本或已撤回/过期墓碑返回 `StaleVersion`，不修改状态。
-//! - `refresh` 不改变过滤器；允许相同或更高版本延长截止时间。
-//! - `withdraw` 在版本不低于当前版本时撤销并留下墓碑；旧版本撤回被忽略/拒绝；乱序先到的
-//!   撤回也会留下版本下限，阻止更旧声明复活已撤销资格。
-//! - `declare`/`refresh`/`withdraw` 只要修改了状态，就通过 [`LeaseOutcome::expired`] 返回
-//!   本次一并清理的过期键；若返回错误则不修改状态，过期项仍由显式 `expire` 处理，不静默丢失。
+//! 三个容易混淆的时间/版本概念在本模块中分开：
+//! - `content_version` 是订阅内容（来源过滤）版本，只能由携带完整 [`FilterState`] 的
+//!   [`SubscriptionLeaseTable::declare`] 推进；无过滤器的 [`SubscriptionLeaseTable::refresh`]
+//!   只能延续同一内容版本，更高版本会返回 [`LeaseError::DeclarationRequired`]。
+//! - 控制消息序号由调用者/控制层单独去重与排序，不参与本表的版本比较，也不能推进
+//!   `content_version` 或延长租约；只有经过认证且通过调用方序号检查的消息才能调用本表。
+//! - `expires_at_ms` 是本机单调毫秒截止值；远端时间必须先经 [`local_deadline_at_receipt`]
+//!   转换，不允许拿远端绝对时钟直接和本机时钟比较。
+//!
+//! 版本空间绑定经过验证的发布者启动实例 [`PublisherInstance`]。构造和每次写操作都要求
+//! 同一实例；旧实例消息一律返回 [`LeaseError::InstanceMismatch`]。切换实例时旧实例永久
+//! 失效，旧版本空间不再复用，因此旧墓碑可以在 [`SubscriptionLeaseTable::reset_instance`]
+//! 中安全释放；新启动实例必须使用未经复用的非零 boot 标识。
+//!
+//! 墓碑容量达到上限时拒绝新操作（fail-closed），不淘汰最老墓碑，避免旧消息复活；
+//! 错误路径不修改表，成功的声明/刷新/撤回会通过 [`LeaseOutcome::expired`] 返回本次隐式
+//! 清理的过期键。
 use super::membership::{FilterState, is_business_multicast_group};
 use crate::{NetworkId, NodeId};
 use std::collections::BTreeMap;
@@ -47,6 +53,82 @@ impl Default for SubscriptionLeaseLimits {
     }
 }
 
+/// 经过验证的发布者启动实例；`boot_id` 必须非零且不得在重启间复用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PublisherInstance {
+    pub publisher: NodeId,
+    pub boot_id: [u8; 16],
+}
+
+impl PublisherInstance {
+    pub fn new(publisher: NodeId, boot_id: [u8; 16]) -> Result<Self, LeaseError> {
+        if publisher == [0; 32] || boot_id == [0; 16] {
+            return Err(LeaseError::BadInstance);
+        }
+        Ok(Self { publisher, boot_id })
+    }
+}
+
+/// 远端发送者在同一启动实例单调时钟上给出的发送时刻和截止时刻。
+///
+/// 接收者只计算二者之差作为“发送时剩余租期”，再在本地接收时刻换算成本机单调截止值；
+/// 不比较两台设备的绝对时间。网络传输耗时不会延长远端发送时确立的租期上界之外的
+/// 本地最大租期，本表仍会按 [`SubscriptionLeaseLimits::max_lease_ms`] 拒绝超长值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteLeaseTime {
+    pub sent_mono_ms: u64,
+    pub expires_mono_ms: u64,
+}
+
+impl RemoteLeaseTime {
+    pub const fn new(sent_mono_ms: u64, expires_mono_ms: u64) -> Self {
+        Self {
+            sent_mono_ms,
+            expires_mono_ms,
+        }
+    }
+
+    pub fn remaining_ms(self) -> Result<u64, LeaseError> {
+        let remaining = self
+            .expires_mono_ms
+            .checked_sub(self.sent_mono_ms)
+            .ok_or(LeaseError::LeaseExpired)?;
+        if remaining == 0 {
+            return Err(LeaseError::LeaseExpired);
+        }
+        Ok(remaining)
+    }
+}
+
+/// 将认证后的远端租期换算成本机单调截止值：`local_now + min(剩余租期, max_lease_ms)`。
+pub fn local_deadline_at_receipt(
+    local_now_ms: u64,
+    remote: RemoteLeaseTime,
+    max_lease_ms: u64,
+) -> Result<u64, LeaseError> {
+    local_deadline_from_remaining(local_now_ms, remote.remaining_ms()?, max_lease_ms)
+}
+
+/// 将由控制消息携带或从远端单调时钟差得到的剩余租期换算成本机截止值。
+pub fn local_deadline_from_remaining(
+    local_now_ms: u64,
+    remaining_ms: u64,
+    max_lease_ms: u64,
+) -> Result<u64, LeaseError> {
+    if remaining_ms == 0 {
+        return Err(LeaseError::LeaseExpired);
+    }
+    if remaining_ms > max_lease_ms {
+        return Err(LeaseError::LeaseTooLong {
+            requested_ms: remaining_ms,
+            limit_ms: max_lease_ms,
+        });
+    }
+    local_now_ms
+        .checked_add(remaining_ms)
+        .ok_or(LeaseError::LeaseTimeOverflow)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SubscriptionKey {
     pub network: NetworkId,
@@ -60,11 +142,12 @@ pub struct SubscriptionKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubscriptionLease {
     pub filter: FilterState,
-    pub version: u64,
+    /// 订阅内容版本；与调用方的控制消息序号、租约截止时间相互独立。
+    pub content_version: u64,
     pub expires_at_ms: u64,
 }
 
-/// 一次声明/刷新/撤回/过期处理的结果。`expired` 列出本次一并清理的旧租约；
+/// 一次声明/刷新/撤回的结果。`expired` 列出本次一并清理的旧租约；
 /// 若同一键在同一调用中先过期再以新版本登记，调用者应先处理 `expired` 再应用 `change`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeaseOutcome {
@@ -83,6 +166,11 @@ pub enum LeaseChange {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeaseError {
+    BadInstance,
+    InstanceMismatch,
+    InstanceReuse,
+    PublisherMismatch,
+    LeaseNotFound,
     BadNetwork,
     BadPublisher,
     BadSubscriber,
@@ -94,17 +182,24 @@ pub enum LeaseError {
     BadVersion,
     StaleVersion { version: u64, current: u64 },
     VersionConflict { version: u64 },
+    DeclarationRequired { version: u64 },
     LeaseExpired,
     LeaseTooLong { requested_ms: u64, limit_ms: u64 },
-    LeaseNotFound,
+    LeaseTimeOverflow,
     LeaseLimitReached { limit: usize },
     SourceLimitReached { limit: usize },
     TotalSourceLimitReached { limit: usize },
+    TombstoneLimitReached { limit: usize },
 }
 
 impl LeaseError {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::BadInstance => "SUBSCRIPTION_BAD_INSTANCE",
+            Self::InstanceMismatch => "SUBSCRIPTION_INSTANCE_MISMATCH",
+            Self::InstanceReuse => "SUBSCRIPTION_INSTANCE_REUSE",
+            Self::PublisherMismatch => "SUBSCRIPTION_PUBLISHER_MISMATCH",
+            Self::LeaseNotFound => "SUBSCRIPTION_LEASE_NOT_FOUND",
             Self::BadNetwork => "SUBSCRIPTION_BAD_NETWORK",
             Self::BadPublisher => "SUBSCRIPTION_BAD_PUBLISHER",
             Self::BadSubscriber => "SUBSCRIPTION_BAD_SUBSCRIBER",
@@ -116,12 +211,14 @@ impl LeaseError {
             Self::BadVersion => "SUBSCRIPTION_BAD_VERSION",
             Self::StaleVersion { .. } => "SUBSCRIPTION_STALE_VERSION",
             Self::VersionConflict { .. } => "SUBSCRIPTION_VERSION_CONFLICT",
+            Self::DeclarationRequired { .. } => "SUBSCRIPTION_DECLARATION_REQUIRED",
             Self::LeaseExpired => "SUBSCRIPTION_LEASE_EXPIRED",
             Self::LeaseTooLong { .. } => "SUBSCRIPTION_LEASE_TOO_LONG",
-            Self::LeaseNotFound => "SUBSCRIPTION_LEASE_NOT_FOUND",
+            Self::LeaseTimeOverflow => "SUBSCRIPTION_LEASE_TIME_OVERFLOW",
             Self::LeaseLimitReached { .. } => "SUBSCRIPTION_LEASE_LIMIT_REACHED",
             Self::SourceLimitReached { .. } => "SUBSCRIPTION_SOURCE_LIMIT_REACHED",
             Self::TotalSourceLimitReached { .. } => "SUBSCRIPTION_TOTAL_SOURCE_LIMIT_REACHED",
+            Self::TombstoneLimitReached { .. } => "SUBSCRIPTION_TOMBSTONE_LIMIT_REACHED",
         }
     }
 }
@@ -131,11 +228,17 @@ impl fmt::Display for LeaseError {
         write!(f, "{}", self.code())?;
         match self {
             Self::StaleVersion { version, current } => write!(f, ": {version} < {current}"),
-            Self::VersionConflict { version } => write!(f, ": version {version}"),
+            Self::VersionConflict { version } | Self::DeclarationRequired { version } => {
+                write!(f, ": version {version}")
+            }
             Self::LeaseTooLong {
                 requested_ms,
                 limit_ms,
             } => write!(f, ": {requested_ms} > {limit_ms}"),
+            Self::LeaseLimitReached { limit }
+            | Self::SourceLimitReached { limit }
+            | Self::TotalSourceLimitReached { limit }
+            | Self::TombstoneLimitReached { limit } => write!(f, ": limit {limit}"),
             _ => Ok(()),
         }
     }
@@ -149,26 +252,36 @@ struct Tombstone {
     retired_at_ms: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SubscriptionLeaseTable {
     limits: SubscriptionLeaseLimits,
+    instance: PublisherInstance,
     entries: BTreeMap<SubscriptionKey, SubscriptionLease>,
     tombstones: BTreeMap<SubscriptionKey, Tombstone>,
     total_sources: usize,
 }
 
 impl SubscriptionLeaseTable {
-    pub fn new(limits: SubscriptionLeaseLimits) -> Self {
-        Self {
+    pub fn new(
+        limits: SubscriptionLeaseLimits,
+        instance: PublisherInstance,
+    ) -> Result<Self, LeaseError> {
+        Self::validate_instance(&instance)?;
+        Ok(Self {
             limits,
+            instance,
             entries: BTreeMap::new(),
             tombstones: BTreeMap::new(),
             total_sources: 0,
-        }
+        })
     }
 
     pub fn limits(&self) -> SubscriptionLeaseLimits {
         self.limits
+    }
+
+    pub fn instance(&self) -> PublisherInstance {
+        self.instance
     }
 
     pub fn len(&self) -> usize {
@@ -187,12 +300,30 @@ impl SubscriptionLeaseTable {
         self.total_sources
     }
 
-    fn validate_key(key: &SubscriptionKey) -> Result<(), LeaseError> {
+    fn validate_instance(instance: &PublisherInstance) -> Result<(), LeaseError> {
+        if instance.publisher == [0; 32] || instance.boot_id == [0; 16] {
+            return Err(LeaseError::BadInstance);
+        }
+        Ok(())
+    }
+
+    fn check_instance(&self, instance: &PublisherInstance) -> Result<(), LeaseError> {
+        Self::validate_instance(instance)?;
+        if *instance != self.instance {
+            return Err(LeaseError::InstanceMismatch);
+        }
+        Ok(())
+    }
+
+    fn validate_key(&self, key: &SubscriptionKey) -> Result<(), LeaseError> {
         if key.network == [0; 6] {
             return Err(LeaseError::BadNetwork);
         }
         if key.publisher == [0; 32] {
             return Err(LeaseError::BadPublisher);
+        }
+        if key.publisher != self.instance.publisher {
+            return Err(LeaseError::PublisherMismatch);
         }
         if key.subscriber == [0; 32] {
             return Err(LeaseError::BadSubscriber);
@@ -252,27 +383,23 @@ impl SubscriptionLeaseTable {
             .collect()
     }
 
-    fn remember_tombstone(&mut self, key: SubscriptionKey, version: u64, now_ms: u64) {
-        if self.limits.max_tombstones == 0 {
-            return;
-        }
-        let entry = self.tombstones.get_mut(&key);
-        if let Some(entry) = entry {
+    fn remember_tombstone(
+        &mut self,
+        key: SubscriptionKey,
+        version: u64,
+        now_ms: u64,
+    ) -> Result<(), LeaseError> {
+        if let Some(entry) = self.tombstones.get_mut(&key) {
             if version >= entry.version {
                 entry.version = version;
                 entry.retired_at_ms = now_ms;
             }
-            return;
+            return Ok(());
         }
         if self.tombstones.len() >= self.limits.max_tombstones {
-            let oldest = self
-                .tombstones
-                .iter()
-                .min_by_key(|(key, tombstone)| (tombstone.retired_at_ms, (*key).clone()))
-                .map(|(key, _)| key.clone());
-            if let Some(oldest) = oldest {
-                self.tombstones.remove(&oldest);
-            }
+            return Err(LeaseError::TombstoneLimitReached {
+                limit: self.limits.max_tombstones,
+            });
         }
         self.tombstones.insert(
             key,
@@ -281,17 +408,48 @@ impl SubscriptionLeaseTable {
                 retired_at_ms: now_ms,
             },
         );
+        Ok(())
     }
 
-    fn remove_expired(&mut self, expired: &[SubscriptionKey], now_ms: u64) {
+    /// 清理已过期租约并为除 `redeclared` 之外的键记录墓碑；调用方已在工作副本上操作。
+    fn remove_expired(
+        &mut self,
+        expired: &[SubscriptionKey],
+        redeclared: Option<&SubscriptionKey>,
+        now_ms: u64,
+    ) -> Result<(), LeaseError> {
         for key in expired {
-            if let Some(lease) = self.entries.remove(key) {
-                self.total_sources = self
-                    .total_sources
-                    .saturating_sub(lease.filter.source_count());
-                self.remember_tombstone(key.clone(), lease.version, now_ms);
+            let Some(lease) = self.entries.remove(key) else {
+                continue;
+            };
+            self.total_sources = self
+                .total_sources
+                .saturating_sub(lease.filter.source_count());
+            if redeclared == Some(key) {
+                // 新声明版本高于旧版本，插入后由活动租约自身承担版本下限。
+                self.tombstones.remove(key);
+            } else {
+                self.remember_tombstone(key.clone(), lease.content_version, now_ms)?;
+                // 工作副本上的失败会使整个操作回滚；保留此行以保持局部一致性。
             }
         }
+        Ok(())
+    }
+
+    fn insert_active(&mut self, key: SubscriptionKey, lease: SubscriptionLease) {
+        if let Some(previous) = self.entries.insert(key.clone(), lease) {
+            self.total_sources = self
+                .total_sources
+                .saturating_sub(previous.filter.source_count());
+        }
+        let lease_sources = self
+            .entries
+            .get(&key)
+            .map(|lease| lease.filter.source_count())
+            .unwrap_or(0);
+        self.total_sources = self.total_sources.saturating_add(lease_sources);
+        // 活动租约自身就是内容版本下限，移除同键旧墓碑以释放容量。
+        self.tombstones.remove(&key);
     }
 
     fn floor_for(
@@ -300,7 +458,7 @@ impl SubscriptionLeaseTable {
         expired_lease: Option<&SubscriptionLease>,
     ) -> Option<u64> {
         let tombstone = self.tombstones.get(key).map(|entry| entry.version);
-        let expired = expired_lease.map(|lease| lease.version);
+        let expired = expired_lease.map(|lease| lease.content_version);
         match (tombstone, expired) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) => Some(a),
@@ -309,17 +467,19 @@ impl SubscriptionLeaseTable {
         }
     }
 
-    /// 登记或更新一条租约；更高的 `version` 可合法替换来源过滤器。
+    /// 登记或更新一条租约；更高的 `content_version` 必须携带完整来源过滤器。
     pub fn declare(
         &mut self,
+        instance: &PublisherInstance,
         key: SubscriptionKey,
         filter: FilterState,
-        version: u64,
+        content_version: u64,
         expires_at_ms: u64,
         now_ms: u64,
     ) -> Result<LeaseOutcome, LeaseError> {
-        Self::validate_key(&key)?;
-        if version == 0 {
+        self.check_instance(instance)?;
+        self.validate_key(&key)?;
+        if content_version == 0 {
             return Err(LeaseError::BadVersion);
         }
         let incoming_sources = Self::validate_filter(key.group, &filter)?;
@@ -339,64 +499,52 @@ impl SubscriptionLeaseTable {
             .as_ref()
             .filter(|lease| lease.expires_at_ms <= now_ms);
         if let Some(current) = active {
-            if version < current.version {
+            if content_version < current.content_version {
                 return Err(LeaseError::StaleVersion {
-                    version,
-                    current: current.version,
+                    version: content_version,
+                    current: current.content_version,
                 });
             }
-            if version == current.version {
+            if content_version == current.content_version {
                 if filter != current.filter {
-                    return Err(LeaseError::VersionConflict { version });
+                    return Err(LeaseError::VersionConflict {
+                        version: content_version,
+                    });
                 }
                 let mut working = self.clone();
-                working.remove_expired(&expired, now_ms);
-                if expires_at_ms > current.expires_at_ms {
-                    if let Some(lease) = working.entries.get_mut(&key) {
-                        lease.expires_at_ms = expires_at_ms;
-                    }
-                    *self = working;
-                    return Ok(LeaseOutcome {
-                        change: LeaseChange::Refreshed,
-                        expired,
-                    });
+                working.remove_expired(&expired, Some(&key), now_ms)?;
+                let changed = expires_at_ms > current.expires_at_ms;
+                if changed && let Some(lease) = working.entries.get_mut(&key) {
+                    lease.expires_at_ms = expires_at_ms;
                 }
                 *self = working;
                 return Ok(LeaseOutcome {
-                    change: LeaseChange::Unchanged,
+                    change: if changed {
+                        LeaseChange::Refreshed
+                    } else {
+                        LeaseChange::Unchanged
+                    },
                     expired,
                 });
             }
-            let total_after_cleanup = self
+            let mut working = self.clone();
+            working.remove_expired(&expired, Some(&key), now_ms)?;
+            let remaining_sources = working
                 .total_sources
-                .saturating_sub(
-                    expired
-                        .iter()
-                        .filter_map(|key| self.entries.get(key))
-                        .map(|lease| lease.filter.source_count())
-                        .sum::<usize>(),
-                )
                 .saturating_sub(current.filter.source_count());
-            if total_after_cleanup.saturating_add(incoming_sources) > self.limits.max_total_sources
-            {
+            if remaining_sources.saturating_add(incoming_sources) > self.limits.max_total_sources {
                 return Err(LeaseError::TotalSourceLimitReached {
                     limit: self.limits.max_total_sources,
                 });
             }
-            let mut working = self.clone();
-            working.remove_expired(&expired, now_ms);
-            working.entries.insert(
+            working.insert_active(
                 key,
                 SubscriptionLease {
                     filter,
-                    version,
+                    content_version,
                     expires_at_ms,
                 },
             );
-            working.total_sources = working
-                .total_sources
-                .saturating_sub(current.filter.source_count())
-                .saturating_add(incoming_sources);
             *self = working;
             return Ok(LeaseOutcome {
                 change: LeaseChange::Updated(current),
@@ -405,36 +553,32 @@ impl SubscriptionLeaseTable {
         }
         let floor = self.floor_for(&key, expired_same);
         if let Some(current) = floor
-            && version <= current
+            && content_version <= current
         {
-            return Err(LeaseError::StaleVersion { version, current });
+            return Err(LeaseError::StaleVersion {
+                version: content_version,
+                current,
+            });
         }
-        let active_after_expiry = self.entries.len().saturating_sub(expired.len());
+        let mut working = self.clone();
+        working.remove_expired(&expired, Some(&key), now_ms)?;
+        let active_after_expiry = working.entries.len();
         if active_after_expiry >= self.limits.max_leases {
             return Err(LeaseError::LeaseLimitReached {
                 limit: self.limits.max_leases,
             });
         }
-        let remaining_sources = self.total_sources.saturating_sub(
-            expired
-                .iter()
-                .filter_map(|key| self.entries.get(key))
-                .map(|lease| lease.filter.source_count())
-                .sum::<usize>(),
-        );
+        let remaining_sources = working.total_sources;
         if remaining_sources.saturating_add(incoming_sources) > self.limits.max_total_sources {
             return Err(LeaseError::TotalSourceLimitReached {
                 limit: self.limits.max_total_sources,
             });
         }
-        let mut working = self.clone();
-        working.remove_expired(&expired, now_ms);
-        working.total_sources = working.total_sources.saturating_add(incoming_sources);
-        working.entries.insert(
+        working.insert_active(
             key,
             SubscriptionLease {
                 filter,
-                version,
+                content_version,
                 expires_at_ms,
             },
         );
@@ -445,45 +589,60 @@ impl SubscriptionLeaseTable {
         })
     }
 
-    /// 刷新已有租约；不允许借此改变来源过滤器。
+    /// 刷新现有租约；只能延续同一 `content_version`，不携带过滤器也不能推进版本。
     pub fn refresh(
         &mut self,
+        instance: &PublisherInstance,
         key: &SubscriptionKey,
-        version: u64,
+        content_version: u64,
         expires_at_ms: u64,
         now_ms: u64,
     ) -> Result<LeaseOutcome, LeaseError> {
-        Self::validate_key(key)?;
-        if version == 0 {
+        self.check_instance(instance)?;
+        self.validate_key(key)?;
+        if content_version == 0 {
             return Err(LeaseError::BadVersion);
         }
         self.check_expiry(now_ms, expires_at_ms)?;
         let expired = self.expired_keys(now_ms);
-        let active = self
-            .entries
-            .get(key)
+        let existing = self.entries.get(key).cloned();
+        let active = existing
+            .as_ref()
             .filter(|lease| lease.expires_at_ms > now_ms)
             .cloned();
+        let expired_same = existing
+            .as_ref()
+            .filter(|lease| lease.expires_at_ms <= now_ms);
         let Some(current) = active else {
-            if let Some(current) = self.floor_for(key, None)
-                && version < current
+            let floor = self.floor_for(key, expired_same);
+            if let Some(current) = floor
+                && content_version <= current
             {
-                return Err(LeaseError::StaleVersion { version, current });
+                return Err(LeaseError::StaleVersion {
+                    version: content_version,
+                    current,
+                });
             }
-            return Err(LeaseError::LeaseNotFound);
+            return Err(LeaseError::DeclarationRequired {
+                version: content_version,
+            });
         };
-        if version < current.version {
+        if content_version < current.content_version {
             return Err(LeaseError::StaleVersion {
-                version,
-                current: current.version,
+                version: content_version,
+                current: current.content_version,
+            });
+        }
+        if content_version > current.content_version {
+            return Err(LeaseError::DeclarationRequired {
+                version: content_version,
             });
         }
         let mut working = self.clone();
-        working.remove_expired(&expired, now_ms);
+        working.remove_expired(&expired, Some(key), now_ms)?;
         let next_expires = current.expires_at_ms.max(expires_at_ms);
-        let changed = version > current.version || next_expires > current.expires_at_ms;
-        if let Some(lease) = working.entries.get_mut(key) {
-            lease.version = lease.version.max(version);
+        let changed = next_expires > current.expires_at_ms;
+        if changed && let Some(lease) = working.entries.get_mut(key) {
             lease.expires_at_ms = next_expires;
         }
         *self = working;
@@ -497,58 +656,67 @@ impl SubscriptionLeaseTable {
         })
     }
 
-    /// 撤回租约并记录版本下限；重复/乱序撤回不会复活已撤销资格。
+    /// 撤回租约并记录版本下限；版本低于当前租约或墓碑时返回 `StaleVersion`。
     pub fn withdraw(
         &mut self,
+        instance: &PublisherInstance,
         key: &SubscriptionKey,
-        version: u64,
+        content_version: u64,
         now_ms: u64,
     ) -> Result<LeaseOutcome, LeaseError> {
-        Self::validate_key(key)?;
-        if version == 0 {
+        self.check_instance(instance)?;
+        self.validate_key(key)?;
+        if content_version == 0 {
             return Err(LeaseError::BadVersion);
         }
         let expired = self.expired_keys(now_ms);
-        let active = self
-            .entries
-            .get(key)
+        let existing = self.entries.get(key).cloned();
+        let active = existing
+            .as_ref()
             .filter(|lease| lease.expires_at_ms > now_ms)
             .cloned();
-        let expired_same = self
-            .entries
-            .get(key)
+        let expired_same = existing
+            .as_ref()
             .filter(|lease| lease.expires_at_ms <= now_ms);
         let floor = self.floor_for(key, expired_same);
         if let Some(current) = active {
-            if version < current.version {
+            if content_version < current.content_version {
                 return Err(LeaseError::StaleVersion {
-                    version,
-                    current: current.version,
+                    version: content_version,
+                    current: current.content_version,
                 });
             }
             let mut working = self.clone();
-            working.remove_expired(&expired, now_ms);
-            if let Some(lease) = working.entries.remove(key) {
-                working.total_sources = working
-                    .total_sources
-                    .saturating_sub(lease.filter.source_count());
-                working.remember_tombstone(key.clone(), version.max(lease.version), now_ms);
-                *self = working;
-                return Ok(LeaseOutcome {
-                    change: LeaseChange::Withdrawn(current),
-                    expired,
-                });
-            }
-            return Err(LeaseError::LeaseNotFound);
+            working.remove_expired(&expired, Some(key), now_ms)?;
+            let removed = working
+                .entries
+                .remove(key)
+                .ok_or(LeaseError::LeaseNotFound)?;
+            working.total_sources = working
+                .total_sources
+                .saturating_sub(removed.filter.source_count());
+            working.remember_tombstone(
+                key.clone(),
+                content_version.max(removed.content_version),
+                now_ms,
+            )?;
+            *self = working;
+            return Ok(LeaseOutcome {
+                change: LeaseChange::Withdrawn(current),
+                expired,
+            });
         }
         if let Some(current) = floor
-            && version < current
+            && content_version < current
         {
-            return Err(LeaseError::StaleVersion { version, current });
+            return Err(LeaseError::StaleVersion {
+                version: content_version,
+                current,
+            });
         }
         let mut working = self.clone();
-        working.remove_expired(&expired, now_ms);
-        working.remember_tombstone(key.clone(), version.max(floor.unwrap_or(0)), now_ms);
+        working.remove_expired(&expired, Some(key), now_ms)?;
+        working.remember_tombstone(key.clone(), content_version.max(floor.unwrap_or(0)), now_ms)?;
         *self = working;
         Ok(LeaseOutcome {
             change: LeaseChange::Unchanged,
@@ -556,11 +724,36 @@ impl SubscriptionLeaseTable {
         })
     }
 
-    /// 显式清理到期租约并返回需要运行时处理的过期键。
-    pub fn expire(&mut self, now_ms: u64) -> Vec<SubscriptionKey> {
+    /// 显式清理到期租约并返回需要运行时处理的过期键；墓碑满时 fail-closed 不修改状态。
+    pub fn expire(&mut self, now_ms: u64) -> Result<Vec<SubscriptionKey>, LeaseError> {
         let expired = self.expired_keys(now_ms);
-        self.remove_expired(&expired, now_ms);
-        expired
+        if expired.is_empty() {
+            return Ok(expired);
+        }
+        let mut working = self.clone();
+        working.remove_expired(&expired, None, now_ms)?;
+        *self = working;
+        Ok(expired)
+    }
+
+    /// 绑定到一个新的经过验证的启动实例；旧实例和旧墓碑永久失效并返回旧活动键供清理。
+    pub fn reset_instance(
+        &mut self,
+        next: &PublisherInstance,
+    ) -> Result<Vec<SubscriptionKey>, LeaseError> {
+        Self::validate_instance(next)?;
+        if next.publisher != self.instance.publisher {
+            return Err(LeaseError::PublisherMismatch);
+        }
+        if next.boot_id == self.instance.boot_id {
+            return Err(LeaseError::InstanceReuse);
+        }
+        let old: Vec<SubscriptionKey> = self.entries.keys().cloned().collect();
+        self.instance = *next;
+        self.entries.clear();
+        self.tombstones.clear();
+        self.total_sources = 0;
+        Ok(old)
     }
 
     pub fn get(&self, key: &SubscriptionKey, now_ms: u64) -> Option<&SubscriptionLease> {

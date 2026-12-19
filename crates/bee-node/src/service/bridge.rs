@@ -415,6 +415,10 @@ pub struct Bridge {
         bee_core::multicast::membership::MembershipKey,
         bee_core::multicast::membership::FilterState,
     >,
+    membership_denials: BTreeMap<bee_core::multicast::membership::MembershipKey, &'static str>,
+    interface_locals: Vec<IpAddr>,
+    membership_dirty: bool,
+    last_authorization_revision: Option<crate::management::MulticastAuthorizationRevision>,
     local_multicast: bee_core::multicast::authorization::LocalMulticastSelection,
     pub stats: Stats,
 }
@@ -465,6 +469,10 @@ impl Bridge {
     fn clear_membership(&mut self) {
         self.membership.clear();
         self.effective_membership.clear();
+        self.membership_denials.clear();
+        self.interface_locals.clear();
+        self.membership_dirty = false;
+        self.last_authorization_revision = None;
     }
 
     pub(crate) fn set_local_multicast(
@@ -472,6 +480,111 @@ impl Bridge {
         selection: bee_core::multicast::authorization::LocalMulticastSelection,
     ) {
         self.local_multicast = selection;
+        self.membership_dirty = true;
+    }
+
+    /// 从原始应用意愿重新计算并保存有效授权；治理变化、租约到期、成员变化和接口变化都走这里。
+    fn reconcile_effective_membership(&mut self, node: &Node, now: u64) {
+        let revision = node.multicast_authorization_revision(now);
+        if !self.membership_dirty && self.last_authorization_revision == Some(revision) {
+            return;
+        }
+        self.membership_dirty = false;
+        self.last_authorization_revision = Some(revision);
+        let raw: Vec<_> = self
+            .membership
+            .iter()
+            .map(|(key, filter)| (key, filter.clone()))
+            .collect();
+        let old_effective = std::mem::take(&mut self.effective_membership);
+        let old_denials = std::mem::take(&mut self.membership_denials);
+        let mut effective = BTreeMap::new();
+        let mut denials = BTreeMap::new();
+        for (key, application) in raw {
+            match node.effective_multicast_subscription(
+                &self.local_multicast,
+                key.group,
+                &application,
+                now,
+            ) {
+                Ok(result) if result.subscribed() => {
+                    effective.insert(key, result);
+                }
+                Ok(_) => {
+                    denials.insert(key, "MULTICAST_SUBSCRIPTION_EMPTY");
+                }
+                Err(error) => {
+                    denials.insert(key, error.code());
+                }
+            }
+        }
+        for key in effective.keys() {
+            if !old_effective.contains_key(key) {
+                self.stats.membership_authorized += 1;
+            }
+        }
+        for (key, code) in &denials {
+            if old_denials.get(key) != Some(code) {
+                self.stats.membership_denied += 1;
+            }
+        }
+        if let Some((_, code)) = denials.iter().next_back() {
+            self.stats.membership_last_denial = Some(*code);
+        }
+        self.effective_membership = effective;
+        self.membership_denials = denials;
+    }
+
+    /// 发送、发放密钥或交付前的一次性权限复查；不依赖有效订阅缓存。
+    #[allow(dead_code)]
+    pub(crate) fn recheck_multicast_subscription(
+        &self,
+        node: &Node,
+        key: &bee_core::multicast::membership::MembershipKey,
+        now: u64,
+    ) -> std::result::Result<
+        Option<bee_core::multicast::membership::FilterState>,
+        bee_core::multicast::authorization::MulticastAuthError,
+    > {
+        let application = self.membership.state(key.interface, key.group);
+        if !application.subscribed() {
+            return Ok(None);
+        }
+        let effective = node.effective_multicast_subscription(
+            &self.local_multicast,
+            key.group,
+            &application,
+            now,
+        )?;
+        Ok(effective.subscribed().then_some(effective))
+    }
+
+    /// 逐来源复查原始应用过滤与当前治理/本机/成员授权交集。
+    #[allow(dead_code)]
+    pub(crate) fn recheck_multicast_source_allowed(
+        &self,
+        node: &Node,
+        interface: u32,
+        group: IpAddr,
+        source: IpAddr,
+        now: u64,
+    ) -> std::result::Result<bool, bee_core::multicast::authorization::MulticastAuthError> {
+        let application = self.membership.state(interface, group);
+        if !application.subscribed() {
+            return Ok(false);
+        }
+        let effective =
+            node.effective_multicast_subscription(&self.local_multicast, group, &application, now)?;
+        if !effective.subscribed() || !effective.accepts(source) {
+            return Ok(false);
+        }
+        node.multicast_subscription_source_allowed(
+            &self.local_multicast,
+            group,
+            &application,
+            source,
+            now,
+        )
     }
 
     fn handle_membership_report(
@@ -495,33 +608,9 @@ impl Bridge {
             Ok(transitions) => {
                 self.stats.membership_accepted += 1;
                 self.stats.membership_transitions += transitions.len() as u64;
-                for transition in transitions {
-                    if !transition.current.subscribed() {
-                        self.effective_membership.remove(&transition.key);
-                        continue;
-                    }
-                    match node.effective_multicast_subscription(
-                        &self.local_multicast,
-                        transition.key.group,
-                        &transition.current,
-                        now,
-                    ) {
-                        Ok(effective) if effective.subscribed() => {
-                            self.effective_membership.insert(transition.key, effective);
-                            self.stats.membership_authorized += 1;
-                        }
-                        Ok(_) => {
-                            self.effective_membership.remove(&transition.key);
-                            self.stats.membership_denied += 1;
-                            self.stats.membership_last_denial =
-                                Some("MULTICAST_SUBSCRIPTION_EMPTY");
-                        }
-                        Err(error) => {
-                            self.effective_membership.remove(&transition.key);
-                            self.stats.membership_denied += 1;
-                            self.stats.membership_last_denial = Some(error.code());
-                        }
-                    }
+                if !transitions.is_empty() {
+                    self.membership_dirty = true;
+                    self.reconcile_effective_membership(node, now);
                 }
             }
             Err(error) => {
@@ -714,6 +803,12 @@ impl Bridge {
             return Ok(None);
         }
         node.confirm_address_forwarding(view.version)?;
+        local.sort();
+        local.dedup();
+        if self.interface_locals != local {
+            self.interface_locals = local.clone();
+            self.membership_dirty = true;
+        }
         Ok(Some((local, addresses)))
     }
 
@@ -732,6 +827,7 @@ impl Bridge {
         self.delivery_pending = false;
         node.check_host_routes()?;
         let view = self.refresh_view(node, now)?;
+        self.reconcile_effective_membership(node, now);
         let peering = !node.peering_routes().is_empty();
         let forwarding = self.host.is_some() || peering;
         if let Some((local, addresses)) = view.filter(|_| forwarding) {

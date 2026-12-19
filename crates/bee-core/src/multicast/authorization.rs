@@ -216,10 +216,15 @@ impl fmt::Display for MulticastAuthError {
 impl std::error::Error for MulticastAuthError {}
 
 /// IPv4 SSM `232.0.0.0/8` 与 IPv6 SSM `ff3x::/32`；这些组不接受通配 EXCLUDE 订阅。
+///
+/// IPv6 `ff3x::/32` 的第一段高 12 位为 `ff3`、低 4 位为 scope，第二个 16 位段必须为 0。
 pub fn is_ssm_group(group: IpAddr) -> bool {
     match group {
         IpAddr::V4(group) => group.octets()[0] == 232,
-        IpAddr::V6(group) => (group.segments()[0] & 0xfff0) == 0xff30,
+        IpAddr::V6(group) => {
+            let segments = group.segments();
+            (segments[0] & 0xfff0) == 0xff30 && segments[1] == 0
+        }
     }
 }
 
@@ -295,6 +300,41 @@ fn grant_group_allowed<G: GrantSource>(
         &grant_resource(role, domain, group, None),
         wall,
     ) == Access::Allow)
+}
+
+/// 统一的逐来源 Subscribe 判定，供有效订阅计算与逐包来源复查共用。
+///
+/// INCLUDE：组级或来源级 Allow 成立且两边都无 Deny；EXCLUDE：必须存在组级 Allow，
+/// 来源级 Deny 生效，来源级 Absent 表示未被拒绝。
+fn source_grant_allowed<G: GrantSource>(
+    grants: &G,
+    wall: u64,
+    facts: &MemberFacts,
+    domain: u32,
+    group: IpAddr,
+    exclude_mode: bool,
+    source: IpAddr,
+) -> Result<bool, MulticastAuthError> {
+    if !grants.available() {
+        return Err(MulticastAuthError::GovernanceUnavailable);
+    }
+    let group_access = grants.access(
+        &facts.node,
+        &grant_resource(MulticastRole::Subscribe, domain, group, None),
+        wall,
+    );
+    let source_access = grants.access(
+        &facts.node,
+        &grant_resource(MulticastRole::Subscribe, domain, group, Some(source)),
+        wall,
+    );
+    if exclude_mode {
+        return Ok(group_access == Access::Allow && source_access != Access::Deny);
+    }
+    if group_access == Access::Deny || source_access == Access::Deny {
+        return Ok(false);
+    }
+    Ok(group_access == Access::Allow || source_access == Access::Allow)
 }
 
 /// 发布许可：有效成员 + 身份 + 本机拥有源地址 + 治理 Publish 许可 + 本机 Publish 选择。
@@ -404,14 +444,14 @@ pub fn subscribe_source_allowed<G: GrantSource>(
     if !application.accepts(source) {
         return Ok(false);
     }
-    grant_access(
+    source_grant_allowed(
         context.grants,
         context.wall,
         context.facts,
-        MulticastRole::Subscribe,
         context.domain,
         group,
-        Some(source),
+        matches!(application, FilterState::Exclude(_)),
+        source,
     )
 }
 
@@ -451,14 +491,14 @@ pub fn effective_subscription<G: GrantSource>(
                 if !source_valid_for_group(group, source) {
                     return Err(MulticastAuthError::InvalidSource);
                 }
-                if grant_access(
+                if source_grant_allowed(
                     context.grants,
                     context.wall,
                     context.facts,
-                    MulticastRole::Subscribe,
                     context.domain,
                     group,
-                    Some(source),
+                    false,
+                    source,
                 )? {
                     allowed.insert(source);
                 }
