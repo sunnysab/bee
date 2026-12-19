@@ -64,7 +64,6 @@ pub enum MembershipError {
     GroupNotMulticast,
     GroupFamilyMismatch,
     SourceFamilyMismatch,
-    ScopeNotAllowed,
     GroupLimitReached { limit: usize },
     SourceLimitReached { limit: usize },
     TotalSourceLimitReached { limit: usize },
@@ -104,7 +103,6 @@ impl MembershipError {
             Self::GroupNotMulticast => "MEMBERSHIP_GROUP_NOT_MULTICAST",
             Self::GroupFamilyMismatch => "MEMBERSHIP_GROUP_FAMILY_MISMATCH",
             Self::SourceFamilyMismatch => "MEMBERSHIP_SOURCE_FAMILY_MISMATCH",
-            Self::ScopeNotAllowed => "MEMBERSHIP_SCOPE_NOT_ALLOWED",
             Self::GroupLimitReached { .. } => "MEMBERSHIP_GROUP_LIMIT_REACHED",
             Self::SourceLimitReached { .. } => "MEMBERSHIP_SOURCE_LIMIT_REACHED",
             Self::TotalSourceLimitReached { .. } => "MEMBERSHIP_TOTAL_SOURCE_LIMIT_REACHED",
@@ -557,9 +555,6 @@ fn validate_group(group: IpAddr, family: AddressFamily) -> Result<(), Membership
     if !group.is_multicast() {
         return Err(MembershipError::GroupNotMulticast);
     }
-    if !is_business_multicast_group(group) {
-        return Err(MembershipError::ScopeNotAllowed);
-    }
     Ok(())
 }
 
@@ -854,6 +849,9 @@ impl MembershipTable {
         let mut working = self.clone();
         let mut touched = BTreeSet::new();
         for record in &report.records {
+            if !is_business_multicast_group(record.group) {
+                continue;
+            }
             let key = MembershipKey {
                 interface,
                 group: record.group,
