@@ -75,9 +75,10 @@ struct Cycle {
 #[cfg(feature = "connectivity-mapping")]
 impl Cycle {
     fn start(node: &mut Node) -> Result<Self> {
-        let discovery = node.discovery.as_mut().ok_or(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveryDisabled,
-        ))?;
+        let discovery = node
+            .discovery
+            .as_mut()
+            .ok_or(Error::Discovery(bee_core::DiscoveryError::Disabled))?;
         let before = super::lock(&discovery.results)
             .as_ref()
             .map_or(0, |batch| batch.sequence.max(batch.retained_sequence));
@@ -92,7 +93,7 @@ impl Cycle {
                 cycle = Some(started);
                 Ok(true)
             }
-            Err(Error::Connectivity(bee_core::ConnectivityError::DiscoveryQueueFull)) => Ok(false),
+            Err(Error::Discovery(bee_core::DiscoveryError::QueueFull)) => Ok(false),
             Err(error) => Err(error),
         })? {
             return Err(Error::Invalid("DISCOVERY_CYCLE_QUEUE_TIMEOUT"));
@@ -507,7 +508,7 @@ fn no_forbidden_approval_is_ever_announced() -> Result<()> {
         poll_until(deadline, || {
             announcer.lookup(key)?;
             match announcer.test_wan_observed() {
-                Err(Error::Connectivity(bee_core::ConnectivityError::DhtBusy)) => Ok(false),
+                Err(Error::Dht(bee_core::DhtError::Busy)) => Ok(false),
                 observed => observed,
             }
         })?,
@@ -1169,8 +1170,8 @@ fn pending_mapping_revokes_the_inflight_permit_before_suspension_starts() -> Res
             crate::connectivity::mapping::tests::binding(*own.ip()),
             runtime.handle()
         ),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::PortMappingAlreadyActive
+        Err(Error::PortMapping(
+            bee_core::PortMappingError::AlreadyActive
         ))
     ));
     assert!(node.discovery.as_ref().expect("worker").approved.is_none());

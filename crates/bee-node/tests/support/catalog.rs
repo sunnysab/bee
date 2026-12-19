@@ -8,7 +8,7 @@ use bee_core::identity::Identity;
 use bee_core::membership::{Ticket, TicketClaims};
 use bee_core::topology::{Body, Record};
 use bee_core::transport::TransportKind;
-use bee_core::{Error, Result};
+use bee_core::{Error, PathError, Result, TopologyError};
 
 /// One spare Subject beyond the 128-member live cap, so quota tests can overflow it.
 const SUBJECTS: usize = 129;
@@ -199,11 +199,11 @@ mod tests {
         record.verify_origin(NET, WALL).unwrap();
         assert!(matches!(
             record.verify_origin(NET, WALL + 10),
-            Err(Error::Invalid("EXPIRED"))
+            Err(Error::Path(PathError::Expired))
         ));
         assert!(matches!(
             record.verify_origin(NET, WALL - 10),
-            Err(Error::Invalid("ISSUED_IN_FUTURE"))
+            Err(Error::Topology(TopologyError::IssuedInFuture))
         ));
         assert!(record.verify_origin([4; 6], WALL).is_err());
 

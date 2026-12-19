@@ -407,12 +407,11 @@ fn owned_known_peer_connects_with_discovery_off_and_unreachable_bootstrap() -> R
     for node in &nodes {
         assert!(!node.discovery_enabled());
         assert!(node.discovery_local_addr().is_none());
+        // 丢弃统计只保留有界分类，不再能按旧码前缀过滤；这条链路整段都不应有任何丢弃记录。
         assert!(
-            !node
-                .stats
-                .drop_reasons
-                .keys()
-                .any(|reason| reason.starts_with("DISCOVERY_"))
+            node.stats.drop_reasons.is_empty() && node.stats.last_drop.is_none(),
+            "配置的直连链路与未启动的发现不得记下任何丢弃: {:?}",
+            node.stats.drop_reasons
         );
     }
     assert_eq!(nodes[0].transports.neighbors[&b_id].configured.len(), 1);

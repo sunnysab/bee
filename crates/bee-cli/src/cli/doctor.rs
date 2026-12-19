@@ -230,8 +230,8 @@ fn check_file(path: &Path, owner: Option<Owner>) -> Result<()> {
 }
 fn load_config(path: &Path) -> Result<(Value, Owner)> {
     let (bytes, owner) = read_file(path, None, 64 * 1024)?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| anyhow!("配置不是 UTF-8"))?;
-    let value: Value = toml_edit::de::from_str(text).map_err(|_| anyhow!("配置不是有效 TOML"))?;
+    let text = std::str::from_utf8(&bytes).context("配置不是 UTF-8")?;
+    let value: Value = toml_edit::de::from_str(text).context("配置不是有效 TOML")?;
     if !value.is_object() {
         bail!("配置顶层不是表");
     }
@@ -503,9 +503,9 @@ fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Status>
     };
     let response = bee::Client::new(socket)
         .status_at(target)
-        .map_err(|error| anyhow!("无法读取 {} 的运行状态，{error}", socket.display()))?;
+        .with_context(|| format!("无法读取 {} 的运行状态", socket.display()))?;
     let details = serde_json::to_value(&response)
-        .map_err(|_| anyhow!("{} 返回的运行状态格式无效", socket.display()))?;
+        .with_context(|| format!("{} 返回的运行状态格式无效", socket.display()))?;
     Ok(Status {
         node: response.node,
         platform: response.platform,

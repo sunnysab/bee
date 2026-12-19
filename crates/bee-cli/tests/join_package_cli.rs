@@ -173,7 +173,9 @@ fn verified_package_produces_android_config_and_tunnel() {
     for _ in 0..2 {
         assert!(matches!(
             bee_node::test_android_startup(&joined.node_config_path),
-            Err(bee_core::Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+            Err(bee_core::Error::Store(
+                bee_core::StoreError::SequenceJournalRequired
+            ))
         ));
         assert!(!journal.exists());
     }
@@ -424,7 +426,7 @@ fn certificate_with_different_not_before_is_rejected() {
         &path,
         &Ticket::sign(claims, &authority).unwrap().encode().unwrap(),
     );
-    fixture.rejected("JOIN_CERTIFICATE_MISMATCH");
+    fixture.rejected("The member certificate does not match the invitation");
 }
 #[test]
 fn expired_invite_is_rejected() {
@@ -445,13 +447,13 @@ fn expired_invite_is_rejected() {
             bee_core::RpcFailure::TicketNotValidNow
         ))
     ));
-    fixture.rejected("TICKET_NOT_VALID_NOW");
+    fixture.rejected("Invalid signature or insufficient governance permission");
 }
 #[test]
 fn missing_certificate_is_rejected() {
     let fixture = Fixture::new();
     fs::remove_file(fixture.package.join("member.tckt")).unwrap();
-    fixture.rejected("JOIN_CERTIFICATE_REQUIRED");
+    fixture.rejected("The member certificate is required");
 }
 #[test]
 fn wrong_revision_is_rejected() {
@@ -465,7 +467,7 @@ fn wrong_revision_is_rejected() {
         &path,
         &Ticket::sign(claims, &authority).unwrap().encode().unwrap(),
     );
-    fixture.rejected("JOIN_CERTIFICATE_MISMATCH");
+    fixture.rejected("The member certificate does not match the invitation");
 }
 #[test]
 fn tampered_certificate_is_rejected() {
@@ -478,7 +480,7 @@ fn tampered_certificate_is_rejected() {
         bee_provision::verify_package(&fixture.package, &fixture.device),
         Err(bee_core::Error::Rpc(bee_core::RpcFailure::BadSignature))
     ));
-    fixture.rejected("BAD_SIGNATURE");
+    fixture.rejected("Invalid signature or insufficient governance permission");
 }
 
 #[test]
@@ -490,7 +492,7 @@ fn substituted_governance_root_is_rejected() {
         .unwrap()
         .public()));
     rewrite(&path, doc.to_string().as_bytes());
-    fixture.rejected("JOIN_GOVERNANCE_ROOT_MISMATCH");
+    fixture.rejected("The governance root does not match the issuer");
 }
 
 #[test]

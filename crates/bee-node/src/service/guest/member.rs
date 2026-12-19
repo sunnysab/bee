@@ -2,7 +2,7 @@
 use super::super::{runtime::hex, tcp};
 use super::{budget::Ledger, host::Host, mapping};
 use crate::Node;
-use bee_core::{Error, Result};
+use bee_core::Result;
 use bee_platform::host::guest::{Device, Network};
 use bee_platform::host::policy::Config;
 use bee_platform::tun::{MTU, Tun, create_exclusive_with_mtu};
@@ -115,14 +115,17 @@ impl Member {
                     Ok(network) => {
                         entry.insert(network);
                     }
-                    Err(
-                        error @ Error::Invalid(
-                            "HOST_GUEST_ADDRESS_OUTSIDE"
-                            | "HOST_LOCAL_CONFLICT"
-                            | "HOST_ROUTE_CONFLICT"
-                            | "HOST_ENDPOINT_CONFLICT",
-                        ),
-                    ) => {
+                    Err(error)
+                        if matches!(
+                            error,
+                            bee_core::Error::Invalid("HOST_GUEST_ADDRESS_OUTSIDE")
+                                | bee_core::Error::Host(
+                                    bee_core::HostError::LocalConflict
+                                        | bee_core::HostError::RouteConflict
+                                        | bee_core::HostError::EndpointConflict,
+                                )
+                        ) =>
+                    {
                         self.host.reject_binding(key, &error, node, wall, now);
                     }
                     Err(error) => return Err(error),

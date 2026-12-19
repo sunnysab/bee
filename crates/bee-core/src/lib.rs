@@ -3,23 +3,31 @@
 //! The core owns declarations and local accounting only. It never opens a socket, attests an
 //! OS fact or decides membership: [`policy::TransportPolicy`] answers whether one transport
 //! operation is admissible, and the caller that already holds the descriptor performs it.
-mod autonomy_error;
-mod connectivity_error;
+mod access_error;
 pub mod conntrack;
 pub mod control;
+mod control_state_error;
 pub mod cookie;
+pub mod decode_error;
+mod dht_error;
 pub mod discovery;
-mod domain_error;
+mod discovery_error;
 pub mod encoding;
 pub mod firewall;
 pub mod fragment;
+mod guest_error;
+mod hint_error;
 pub mod hop;
 mod host_error;
 pub mod identity;
 pub mod ipam;
+mod ipam_error;
 pub mod label;
+mod label_error;
 pub mod management;
+mod management_state_error;
 pub mod membership;
+mod membership_error;
 pub mod native;
 pub mod network_config;
 pub mod packet;
@@ -28,29 +36,52 @@ mod path_error;
 pub mod path_policy;
 pub mod peering;
 pub mod policy;
+mod port_mapping_error;
 pub mod prefix;
+mod punch_error;
 mod replay;
 pub mod routing;
 mod rpc_failure;
+pub mod sequence_error;
 pub mod service;
 mod service_error;
+mod service_runtime_error;
 pub mod session;
+mod session_error;
 mod store_error;
 pub mod topology;
+mod topology_error;
 pub mod transport;
 mod transport_error;
 pub type NodeId = [u8; 32];
 pub type NetworkId = [u8; 6];
 pub type PathId = [u8; 16];
 pub type EpochId = [u8; 16];
-pub use autonomy_error::AutonomyError;
-pub use connectivity_error::ConnectivityError;
+pub use access_error::AccessError;
+pub use control_state_error::ControlStateError;
+pub use decode_error::DecodeError;
+pub use dht_error::DhtError;
+pub use discovery_error::DiscoveryError;
+pub use guest_error::GuestError;
+pub use hint_error::HintError;
 pub use host_error::HostError;
+pub use ipam_error::IpamError;
+pub use label_error::LabelError;
+pub use management_state_error::ManagementStateError;
+pub use membership_error::MembershipError;
 pub use path_error::PathError;
 pub use peering::{PeerContextId, SessionScope};
+pub use port_mapping_error::PortMappingError;
+pub use punch_error::PunchError;
+pub use rebind_error::RebindError;
 pub use rpc_failure::RpcFailure;
+pub use sequence_error::SequenceError;
+pub use service::grant::GrantError;
 pub use service_error::ServiceError;
+pub use service_runtime_error::ServiceRuntimeError;
+pub use session_error::SessionError;
 pub use store_error::StoreError;
+pub use topology_error::TopologyError;
 pub use transport_error::TransportError;
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -82,25 +113,26 @@ pub enum UncertainOperation {
     PeeringGrantPublish,
 }
 
-impl UncertainOperation {
-    pub const fn code(self) -> &'static str {
+impl std::fmt::Display for UncertainOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Control => "CONTROL_RESULT_UNKNOWN",
-            Self::Management => "RESULT_UNKNOWN",
-            Self::RejoinPublish => "REJOIN_PUBLISH_UNCERTAIN",
-            Self::ProvisionPublish => "PROVISION_PUBLISH_UNCERTAIN",
-            Self::PeeringGrantPublish => "PEERING_GRANT_SYNC_FAILED",
+            Self::Control => write!(f, "control request outcome is unknown"),
+            Self::Management => write!(f, "management request outcome is unknown"),
+            Self::RejoinPublish => write!(f, "identity publish outcome is unknown"),
+            Self::ProvisionPublish => write!(f, "provision publish outcome is unknown"),
+            Self::PeeringGrantPublish => write!(f, "peering grant publish outcome is unknown"),
         }
     }
+}
 
+impl UncertainOperation {
     pub fn caused_by(self, source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
         Error::OutcomeUnknown {
             operation: self,
             source: source.into(),
         }
     }
-
-    /// 结果未知时保留目标路径和底层错误，外层只显示稳定错误码。
+    /// 结果未知时保留目标路径和底层错误。
     pub fn caused_by_path(
         self,
         path: &std::path::Path,
@@ -152,32 +184,45 @@ struct PathContextWithCleanupError {
 
 /// 不同来源的容量拒绝需要不同的处理方式。仅治理写入耗尽会触发治理停写。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{}", self.code())]
 pub enum CapacityError {
+    #[error("governance state capacity exhausted")]
     Governance(management::CapacityKind),
+    #[error("address state capacity exhausted")]
     AddressState,
+    #[error("address store capacity exhausted")]
     AddressStore,
+    #[error("all address owners are in use")]
     AddressOwners,
+    #[error("guest lease capacity exhausted")]
     GuestLeases,
+    #[error("network configuration exceeds capacity")]
     NetworkConfig,
-}
-
-impl CapacityError {
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::Governance(_) | Self::AddressState => "MANAGEMENT_CAPACITY",
-            Self::AddressStore => "MANAGEMENT_STORE_CAPACITY",
-            Self::AddressOwners => "MANAGEMENT_ACTIVE_CAPACITY",
-            Self::GuestLeases => "MANAGEMENT_GUEST_CAPACITY",
-            Self::NetworkConfig => "NETWORK_CONFIG_CAPACITY",
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Governance(#[from] management::GovernanceError),
+    #[error(transparent)]
+    ManagementState(#[from] ManagementStateError),
+    #[error(transparent)]
+    Membership(#[from] MembershipError),
+    #[error(transparent)]
+    Label(#[from] LabelError),
+    #[error(transparent)]
+    Ipam(#[from] IpamError),
+    #[error(transparent)]
+    Sequence(#[from] SequenceError),
+    #[error(transparent)]
+    Topology(#[from] TopologyError),
+    #[error(transparent)]
+    Hint(#[from] HintError),
+    #[error(transparent)]
+    Rebind(#[from] RebindError),
+    #[error(transparent)]
+    ControlState(#[from] ControlStateError),
+    #[error(transparent)]
+    Session(#[from] SessionError),
     #[error(transparent)]
     Host(#[from] HostError),
     #[error(transparent)]
@@ -187,15 +232,27 @@ pub enum Error {
     #[error(transparent)]
     Transport(#[from] TransportError),
     #[error(transparent)]
-    Connectivity(#[from] ConnectivityError),
+    Access(#[from] AccessError),
     #[error(transparent)]
-    Autonomy(#[from] AutonomyError),
+    Dht(#[from] DhtError),
+    #[error(transparent)]
+    Discovery(#[from] DiscoveryError),
+    #[error(transparent)]
+    PortMapping(#[from] PortMappingError),
+    #[error(transparent)]
+    Punch(#[from] PunchError),
+    #[error(transparent)]
+    Guest(#[from] GuestError),
+    #[error(transparent)]
+    Grant(#[from] GrantError),
     #[error(transparent)]
     Service(#[from] ServiceError),
     #[error(transparent)]
+    ServiceRuntime(#[from] ServiceRuntimeError),
+    #[error(transparent)]
     Path(#[from] PathError),
-    /// 对外仅显示稳定错误码。底层原因可能含有路径或响应字段。
-    #[error("{}", operation.code())]
+    /// 结果无法确认；底层原因可能含有路径或响应字段。
+    #[error("{operation}")]
     OutcomeUnknown {
         operation: UncertainOperation,
         #[source]
@@ -203,7 +260,7 @@ pub enum Error {
     },
     #[error(transparent)]
     Identifier(#[from] management::IdentifierError),
-    #[error("{}", .0.reason())]
+    #[error(transparent)]
     Rpc(#[from] RpcFailure),
     #[error("{0}")]
     Invalid(&'static str),
@@ -216,31 +273,6 @@ pub enum Error {
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
 }
-impl Error {
-    /// 用于日志、统计和控制响应的固定标识，不包含底层错误或用户输入。
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Governance(reason) => reason.code(),
-            Self::Host(reason) => reason.code(),
-            Self::Store(reason) => reason.code(),
-            Self::Capacity(reason) => reason.code(),
-            Self::Transport(reason) => reason.code(),
-            Self::Connectivity(reason) => reason.code(),
-            Self::Autonomy(reason) => reason.code(),
-            Self::Service(reason) => reason.code(),
-            Self::Path(reason) => reason.code(),
-            Self::Identifier(reason) => reason.code(),
-            Self::Rpc(reason) => reason.reason(),
-            Self::OutcomeUnknown { operation, .. } => operation.code(),
-            Self::Invalid(code) => code,
-            Self::Wire(_) => "BAD_DATA",
-            Self::Control(_) => "BAD_CONTROL_PAYLOAD",
-            Self::Noise(_) => "NOISE_INVALID",
-            Self::Io(_) => "IO_ERROR",
-        }
-    }
-}
-
 impl From<bee_wire::WireError> for Error {
     fn from(e: bee_wire::WireError) -> Self {
         Self::Wire(e)
@@ -254,3 +286,4 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
 }
 
 pub mod rebind;
+mod rebind_error;

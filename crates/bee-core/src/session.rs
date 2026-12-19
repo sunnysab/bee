@@ -6,7 +6,7 @@ use crate::identity::{Identity, NOISE, Trust};
 use crate::peering::transit::{TransitGrant, TransitQuery, TransitWithdrawal};
 use crate::replay::Replay;
 use crate::{
-    EpochId, Error, NetworkId, NodeId, PathId, Result, SessionScope,
+    EpochId, Error, NetworkId, NodeId, PathId, Result, SessionError, SessionScope,
     hop::{self, HopKey},
     membership::Ticket,
     peering::{
@@ -958,7 +958,7 @@ impl Session {
         if self.fragmentation.is_some_and(|old| old != fragmentation)
             || self.bench.is_some_and(|old| old != bench)
         {
-            return Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"));
+            return Err(Error::Session(SessionError::ImmutableCapability));
         }
         Ok(())
     }
@@ -989,13 +989,13 @@ impl Session {
 
     fn reserve(&self, count: u64, now: u64) -> Result<u64> {
         if now.saturating_sub(self.born) >= REKEY_SECS {
-            return Err(Error::Invalid("REKEY_REQUIRED"));
+            return Err(Error::Session(SessionError::RekeyRequired));
         }
         self.counter
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 n.checked_add(count).filter(|end| *end <= REKEY_PACKETS)
             })
-            .map_err(|_| Error::Invalid("REKEY_REQUIRED"))
+            .map_err(|_| Error::Session(SessionError::RekeyRequired))
     }
 
     fn seal(
@@ -1058,7 +1058,7 @@ impl Session {
     ) -> Result<SealPacket> {
         let plan = crate::packetizer::packetize(packet, frame_budget, hop_auth, 0)?;
         if plan.len() > 1 && self.fragmentation != Some(true) {
-            return Err(Error::Invalid("FRAGMENTATION_NOT_NEGOTIATED"));
+            return Err(Error::Session(SessionError::FragmentationNotNegotiated));
         }
         let first = self.reserve(plan.len() as u64, now)?;
         Ok(SealPacket {
@@ -1119,7 +1119,7 @@ impl Session {
         now: u64,
     ) -> Result<Vec<u8>> {
         if !self.bench_enabled() {
-            return Err(Error::Invalid("BENCH_NOT_NEGOTIATED"));
+            return Err(Error::Session(SessionError::BenchNotNegotiated));
         }
         let plaintext = message.encode()?;
         self.seal(
@@ -1188,10 +1188,10 @@ impl Session {
         let header = DataHeader::decode(frame)?;
         let fragment = frame[0] == bee_wire::fragment::DATA_PREFIX;
         if fragment && self.fragmentation != Some(true) {
-            return Err(Error::Invalid("FRAGMENTATION_NOT_NEGOTIATED"));
+            return Err(Error::Session(SessionError::FragmentationNotNegotiated));
         }
         if !self.replay.allows(header.counter) {
-            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
+            return Err(Error::Session(SessionError::ReplayOrTooOld));
         }
         let plaintext = match checked {
             Some(checked)
@@ -1208,7 +1208,7 @@ impl Session {
             )?,
         };
         if !self.replay.commit(header.counter) {
-            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
+            return Err(Error::Session(SessionError::ReplayOrTooOld));
         }
         if fragment {
             return Ok(E2ePayload::Fragment(AuthenticatedFragment::decode(
@@ -1356,14 +1356,14 @@ pub(crate) mod tests {
         auth.verify_checked(&wire, Some(&first)).unwrap();
         assert!(matches!(
             auth.verify_checked(&wire, Some(&duplicate)),
-            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+            Err(Error::Session(SessionError::ReplayOrTooOld))
         ));
         assert!(
             matches!(rx.decrypt_checked(&data, Some(first)), Ok(E2ePayload::Packet(p)) if p == ip())
         );
         assert!(matches!(
             rx.decrypt_checked(&data, Some(duplicate)),
-            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+            Err(Error::Session(SessionError::ReplayOrTooOld))
         ));
         drop(rx);
         assert!(matches!(
@@ -1389,7 +1389,7 @@ pub(crate) mod tests {
             session.bench = bench;
             assert!(matches!(
                 session.check_capabilities(proposed_fragmentation, proposed_bench),
-                Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"))
+                Err(Error::Session(SessionError::ImmutableCapability))
             ));
             assert_eq!(
                 (session.fragmentation, session.bench),
@@ -1438,11 +1438,11 @@ pub(crate) mod tests {
                     session.negotiate_bench(bench).unwrap();
                     assert!(matches!(
                         session.negotiate_fragmentation(!fragmentation),
-                        Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"))
+                        Err(Error::Session(SessionError::ImmutableCapability))
                     ));
                     assert!(matches!(
                         session.negotiate_bench(!bench),
-                        Err(Error::Invalid("IMMUTABLE_SESSION_CAPABILITY"))
+                        Err(Error::Session(SessionError::ImmutableCapability))
                     ));
                     assert_eq!(
                         (session.fragmentation, session.bench),
@@ -2135,7 +2135,7 @@ mod fragmentation_tests {
         assert!(a.needs_rekey(0));
         assert!(matches!(
             a.encrypt(&tests::ip(), 1, 8, 0),
-            Err(Error::Invalid("REKEY_REQUIRED"))
+            Err(Error::Session(SessionError::RekeyRequired))
         ));
     }
 }

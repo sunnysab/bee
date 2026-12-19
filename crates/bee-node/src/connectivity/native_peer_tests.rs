@@ -9,6 +9,7 @@ use crate::{
     },
     experiment::hex,
     permit::{HostPermit, fixture_build_authority},
+    telemetry::DropReason,
 };
 use bee_core::{
     EpochId, Error, NetworkId, NodeId, PathId, Result,
@@ -331,9 +332,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
     assert!(nodes[1].receive_ip().is_some_and(|r| r.packet == packet));
     assert!(matches!(
         nodes[0].begin_discovered_neighbor(b_id, SocketAddr::V4(mesh_b), WALL + now / 1000, now),
-        Err(Error::Connectivity(
-            bee_core::ConnectivityError::DiscoveredNeighborAlreadyActive
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::AlreadyActive))
     ));
     assert_eq!(nodes[0].session_epoch(b_id), epoch);
     let second = nodes[0].send_packet(route, &packet, 8, None, now)?;
@@ -815,15 +814,15 @@ fn per_second(bytes: u64, seconds: f64) -> f64 {
     }
 }
 
-/// A drop-reason delta of one Node over one window: only positive differences, so a counter that
-/// went backwards is visible as a missing entry instead of being invented. Keys borrow the Node's
-/// own static reason, so a segment report allocates nothing for the drop table alone.
-fn drops_since(before: &BTreeMap<&'static str, u64>, node: &Node) -> BTreeMap<&'static str, u64> {
+/// A drop-class delta of one Node over one window: only positive differences, so a counter that
+/// went backwards is visible as a missing entry instead of being invented. Keys are the bounded
+/// classes the Node itself holds, so a segment report allocates nothing for the drop table alone.
+fn drops_since(before: &BTreeMap<DropReason, u64>, node: &Node) -> BTreeMap<DropReason, u64> {
     node.stats
         .drop_reasons
         .iter()
         .filter_map(|(&reason, &count)| {
-            let prior = before.get(reason).copied().unwrap_or(0);
+            let prior = before.get(&reason).copied().unwrap_or(0);
             (count > prior).then(|| (reason, count - prior))
         })
         .collect()
@@ -1370,9 +1369,9 @@ fn perf_segment(
     Ok(())
 }
 
-/// One drop reason's real count on this Node; zero means that reason never fired.
-fn drops(node: &Node, reason: &'static str) -> u64 {
-    node.stats.drop_reasons.get(reason).copied().unwrap_or(0)
+/// One drop class's real count on this Node; zero means that class never fired.
+fn drops(node: &Node, reason: DropReason) -> u64 {
+    node.stats.drop_reasons.get(&reason).copied().unwrap_or(0)
 }
 
 /// Offline check of the same wire fact: no socket, permit, namespace or anchor is involved.
@@ -1528,8 +1527,8 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
         .head();
     let sent_before = nodes[0].stats.udp_sent_frames;
     let checks_before = nodes[1].stats.signature_checks;
-    let unsolicited_before = drops(&nodes[1], "UNSOLICITED_SESSION_READY");
-    let bad_before = drops(&nodes[1], "BAD_CONTROL_PAYLOAD");
+    let unsolicited_before = drops(&nodes[1], DropReason::Other);
+    let bad_before = drops(&nodes[1], DropReason::Malformed);
     let delivered_before = nodes[1].stats.delivered;
     let hops_before = nodes[1].session_engine.hop_keys.len();
     let sessions_before = nodes[1].session_engine.sessions.len();
@@ -1591,8 +1590,8 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
     }
     let sent = nodes[0].stats.udp_sent_frames - sent_before;
     let checks = nodes[1].stats.signature_checks - checks_before;
-    let unsolicited = drops(&nodes[1], "UNSOLICITED_SESSION_READY") - unsolicited_before;
-    let bad = drops(&nodes[1], "BAD_CONTROL_PAYLOAD") - bad_before;
+    let unsolicited = drops(&nodes[1], DropReason::Other) - unsolicited_before;
+    let bad = drops(&nodes[1], DropReason::Malformed) - bad_before;
     let delivered = nodes[1].stats.delivered - delivered_before;
     let sessions = nodes[1].session_engine.sessions.len();
     let paths = nodes[1].path_runtime.paths.path_count();
@@ -1877,11 +1876,11 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
         nodes[1].session_engine.sessions.len(),
         nodes[1].path_runtime.paths.path_count()
     );
-    let invalid_before = drops(&nodes[1], "INVALID_LABEL");
+    let invalid_before = drops(&nodes[1], DropReason::Malformed);
     let delivered_before = nodes[1].stats.delivered;
     nodes[0].transmit_bytes(b_id, b_mesh, &old, now)?;
     nodes[1].poll(wall, now)?;
-    let invalid_label = drops(&nodes[1], "INVALID_LABEL") - invalid_before;
+    let invalid_label = drops(&nodes[1], DropReason::Malformed) - invalid_before;
     let replay_delivered = nodes[1].stats.delivered - delivered_before;
     assert_eq!(
         invalid_label, 1,
@@ -1987,7 +1986,9 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     let store_intact = state_before_submit == state_before;
     assert!(store_intact, "a restart must not rewrite the store");
     let code = match nodes[1].submit_config(first_op, wall, now) {
-        Err(Error::Governance(reason)) => reason.code(),
+        Err(Error::Governance(bee_core::management::GovernanceError::AlreadySubmitted)) => {
+            "MANAGEMENT_OP_RESUBMITTED"
+        }
         _ => return Err(Error::Invalid("NATIVE_TEST_RESUBMISSION_NOT_REFUSED")),
     };
     assert_eq!(code, "MANAGEMENT_OP_RESUBMITTED");

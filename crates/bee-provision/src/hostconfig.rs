@@ -195,10 +195,13 @@ mod tests {
         render(DEFAULT_TUN_NAME, &default_prefixes(), &[]).expect("the default document renders")
     }
 
+    /// 测试把错误归一到稳定分类：文档校验拒绝自带静态短码，`Rpc` 拒绝沿用分类自身的机器码。
     fn code(result: Result<()>) -> &'static str {
         match result {
             Ok(()) => "OK",
-            Err(error) => error.code(),
+            Err(Error::Invalid(label)) => label,
+            Err(Error::Rpc(reason)) => reason.reason(),
+            Err(other) => panic!("expected a document or provisioning refusal, got {other:?}"),
         }
     }
 

@@ -1,7 +1,7 @@
 //! Linux 成员运行时对设备、治理路由和外层套接字的适配。
 use crate::routes::{Desired, Routes};
 use crate::{AddressPlan, Applied, Capabilities, DeviceSpec, Platform, capabilities};
-use bee_core::Result;
+use bee_core::{Error, HostError, Result};
 use std::{collections::BTreeSet, net::UdpSocket};
 
 /// Linux 平台实现：设备来自 `tun`，地址与路由走 `ip`，socket 初始化就是本机的 PMTU 配置。
@@ -28,7 +28,7 @@ impl Platform for Linux {
 
     fn attach_device(&self, spec: DeviceSpec) -> Result<Self::Device> {
         let name = std::ffi::CString::new(spec.name.as_bytes())
-            .map_err(|_| bee_core::Error::Invalid("PLATFORM_DEVICE_NAME"))?;
+            .map_err(|_| Error::Invalid("PLATFORM_DEVICE_NAME"))?;
         // SAFETY: name 在调用期间保持有效；if_nametoindex 只读取它，不保留指针。
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
         crate::tun::Tun::from_file(std::fs::File::from(spec.fd), &spec.name, index, spec.vnet)
@@ -46,7 +46,7 @@ impl Platform for Linux {
         self.routes.apply(&desired)?;
         // 版本没到就说明这次应用没有完整落地，不能返回确认。
         if self.routes.version() != Some(plan.version) {
-            return Err(bee_core::Error::Invalid("PLATFORM_ROUTES_NOT_MATERIALIZED"));
+            return Err(Error::Host(HostError::PlatformRoutesNotMaterialized));
         }
         Ok(Applied {
             version: plan.version,

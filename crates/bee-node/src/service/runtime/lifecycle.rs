@@ -135,7 +135,7 @@ pub(super) fn first_start_marker(directory: &Path) -> Result<Option<(u64, u64)>>
 /// 恢复入口看到的首次启动判定：建立或验证标记失败一律回到原来的恢复拒绝，不另开入口。
 pub(super) fn first_start(directory: &Path) -> Result<Option<(u64, u64)>> {
     first_start_marker(directory)
-        .map_err(|_| Error::Service(bee_core::ServiceError::MemberRestoreRequired))
+        .map_err(|_| Error::ServiceRuntime(bee_core::ServiceRuntimeError::MemberRestoreRequired))
 }
 
 /// 首次初始化失败时撤掉本次自己建立的标记，下一次启动才能重新做首次初始化。

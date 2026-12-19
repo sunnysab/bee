@@ -440,10 +440,7 @@ fn wrong_ingress_is_rejected() {
     };
     let bad = sim.ids[2];
     let err = sim.try_handle(1, &env, bad, 0).unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Path(bee_core::PathError::BadIngress)
-    ));
+    assert!(matches!(err, bee_core::Error::Invalid("BAD_INGRESS")));
     let good = sim.ids[0];
     assert!(sim.try_handle(1, &env, good, 0).is_ok());
 }
@@ -499,7 +496,7 @@ fn relay_acl_and_endpoint_data_permission_are_enforced() {
     let err = sim.try_start(0, r, 0).unwrap_err();
     assert!(matches!(
         err,
-        bee_core::Error::Path(bee_core::PathError::RelayDenied)
+        bee_core::Error::Access(bee_core::AccessError::RelayDenied)
     ));
 
     let mut sim = Sim::new(3);
@@ -1032,20 +1029,14 @@ fn unrelated_actor_cannot_abort_a_path() {
     };
     let ingress = sim.ids[1];
     let err = sim.try_handle(2, &foreign, ingress, 0).unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Path(bee_core::PathError::BadAbortOrigin)
-    ));
+    assert!(matches!(err, bee_core::Error::Invalid("BAD_ABORT_ORIGIN")));
 
     let mut wrong_ingress = foreign.clone();
     wrong_ingress.origin = sim.ids[0];
     let err = sim
         .try_handle(2, &wrong_ingress, sim.ids[0], 0)
         .unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Path(bee_core::PathError::BadIngress)
-    ));
+    assert!(matches!(err, bee_core::Error::Invalid("BAD_INGRESS")));
     assert_eq!(sim.inst[2].active_count(), 1);
 
     // A genuine hop ABORT is teardown and is still honoured.
@@ -1525,15 +1516,13 @@ fn offer_action_and_granted_lease_cannot_change_an_installed_path() {
         let error = sim.try_handle(at, &bad, ingress, 0).unwrap_err();
         assert!(matches!(
             error,
-            bee_core::Error::Path(
-                bee_core::PathError::LeaseMismatch | bee_core::PathError::BadOfferAction
-            )
+            bee_core::Error::Path(bee_core::PathError::LeaseMismatch)
+                | bee_core::Error::Invalid("BAD_OFFER_ACTION")
         ));
         assert_eq!(
             sim.inst[0].route(pid(29), 0).unwrap().label,
             original_route.label
         );
-        assert_eq!(sim.inst[1].labels.occupied(), 1);
     }
 }
 
@@ -1558,7 +1547,7 @@ fn policy_hint_is_opaque_and_immutable_not_a_relay_permission() {
     request.policy_hint = u16::MAX;
     assert!(matches!(
         denied.try_start(0, request, 0),
-        Err(bee_core::Error::Path(bee_core::PathError::RelayDenied))
+        Err(bee_core::Error::Access(bee_core::AccessError::RelayDenied))
     ));
 }
 

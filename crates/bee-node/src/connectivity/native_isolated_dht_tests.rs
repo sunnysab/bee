@@ -19,6 +19,7 @@ use crate::{
     Node,
     connectivity::test_support::{self, PermitAnchors},
     permit::{HostPermit, fixture_build_authority},
+    telemetry::DropReason,
 };
 use bee_core::management::OpId;
 use bee_core::{
@@ -993,7 +994,7 @@ fn fixture(seed: bool) -> Result<()> {
             config(vec![], vec![]),
         ] {
             match node.enable_discovery(refused, runtime.handle()) {
-                Err(Error::Connectivity(bee_core::ConnectivityError::DiscoveryUnsupported)) => {}
+                Err(Error::Discovery(bee_core::DiscoveryError::Unsupported)) => {}
                 _ => return Err(Error::Invalid("NATIVE_DHT_FIXTURE_DEFAULT_BOOTSTRAP")),
             }
         }
@@ -2125,8 +2126,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 )
             })
         }),
-    };
-    // The expiry mode needs the gateway to stop answering too: a live gateway renews the lease, so
+    }; // The expiry mode needs the gateway to stop answering too: a live gateway renews the lease, so
     // only an unreachable one lets the granted four seconds actually run out. Every mode's service
     // lifetime therefore covers the whole case; the expiry case joins the gateway itself below, so a
     // second-wide clock boundary is never what decides when the fault exists.
@@ -2416,9 +2416,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let refused_by = match node.enable_port_mapping(binding, runtime.handle()) {
                 Ok(()) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_RESTART_ACCEPTED")),
                 Err(Error::Invalid("PORT_MAPPING_SCOPE_DENIED")) => "PORT_MAPPING_SCOPE_DENIED",
-                Err(Error::Connectivity(
-                    bee_core::ConnectivityError::PortMappingCleanupPending,
-                )) => "PORT_MAPPING_CLEANUP_PENDING",
+                Err(Error::PortMapping(bee_core::PortMappingError::CleanupPending)) => {
+                    "PORT_MAPPING_CLEANUP_PENDING"
+                }
                 Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_CODE")),
             };
             let head_after = node
@@ -2438,13 +2438,13 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Ok(());
         }
         // An independent observer confirms the mapped tuple forwards to this Node's own socket.
+        // 拒绝类旧码（含 *_DENIED）归并进 Unauthorized 分类，因此这里直接读该分类计数。
         let denied_before = node
             .stats
             .drop_reasons
-            .iter()
-            .filter(|(reason, _)| reason.contains("DENIED"))
-            .map(|(_, count)| *count)
-            .sum::<u64>();
+            .get(&DropReason::Unauthorized)
+            .copied()
+            .unwrap_or(0);
         observer.send_to(b"chain-probe", SocketAddr::V4(CHAIN_EXTERNAL))?;
         // Every later wait drives the runtime too: the mapping client renews its lease on it, and an
         // expired answer would silently close the announce gate.
@@ -2462,7 +2462,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             |node| {
                 node.stats
                     .drop_reasons
-                    .get("NATIVE_ENDPOINT_DENIED")
+                    .get(&DropReason::Unauthorized)
                     .copied()
                     .unwrap_or(0)
                     > denied_before
@@ -2479,10 +2479,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         let denied = node
             .stats
             .drop_reasons
-            .iter()
-            .filter(|(reason, _)| reason.contains("DENIED"))
-            .map(|(_, count)| *count)
-            .sum::<u64>();
+            .get(&DropReason::Unauthorized)
+            .copied()
+            .unwrap_or(0);
         if forward_error.is_some() || forwarded < 1 || !sources.contains(&observer_source) {
             return Err(Error::Invalid("NATIVE_CHAIN_FORWARD"));
         }
@@ -2706,7 +2705,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 return Err(Error::Invalid("NATIVE_CHAIN_TICKET_NOT_WITHDRAWN"));
             }
             let code = match node.admit_member_ticket(old_ticket, wall, now) {
-                Err(error) if error.code() == "STALE_REVISION" => "STALE_REVISION",
+                Err(Error::Rpc(failure)) if failure.reason() == "STALE_REVISION" => {
+                    "STALE_REVISION"
+                }
                 Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_TICKET_STALE_CODE")),
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_TICKET_STALE_ACCEPTED")),
             };
@@ -2778,9 +2779,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                                     .test_tracked_cycle()
                                 {
                                     Ok(queued) => handle = Some(queued),
-                                    Err(Error::Connectivity(
-                                        bee_core::ConnectivityError::DiscoveryQueueFull,
-                                    )) => {}
+                                    Err(Error::Discovery(bee_core::DiscoveryError::QueueFull)) => {}
                                     Err(error) => return Err(error),
                                 }
                             } else {
@@ -2899,7 +2898,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             )?;
             let head_before = node.management_state().map_or(0, |state| state.head().0);
             let code = match node.submit_config(replay, wall, 0) {
-                Err(error) if matches!(error, Error::Invalid(_) | Error::Rpc(_)) => error.code(),
+                Err(Error::Invalid(code)) => code,
+                Err(Error::Rpc(failure)) => failure.reason(),
                 Err(_) => "OTHER",
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_REPLAY_ACCEPTED")),
             };
@@ -3025,7 +3025,10 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             )?;
             let head_before = node.management_state().map_or(0, |state| state.head().0);
             let code = match node.submit_config(after, wall, 0) {
-                Err(error) => error.code(),
+                Err(Error::Governance(
+                    bee_core::management::GovernanceError::RevokedCapability,
+                )) => "MANAGEMENT_REVOKED_CAPABILITY",
+                Err(_) => "OTHER",
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_REVOKED_ACCEPTED")),
             };
             node.poll(wall, started.elapsed().as_millis() as u64)?;
@@ -3611,7 +3614,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     wall,
                     now,
                 ) {
-                    Err(error) if error.code() == "NOT_AUTHORIZED" => "NOT_AUTHORIZED",
+                    Err(Error::Rpc(failure)) if failure.reason() == "NOT_AUTHORIZED" => {
+                        "NOT_AUTHORIZED"
+                    }
                     Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_STRANGER_CODE")),
                     Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_STRANGER_ACCEPTED")),
                 },

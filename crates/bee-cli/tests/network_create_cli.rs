@@ -152,7 +152,7 @@ fn rejects_existing_path_without_touching_contents() {
     fs::write(dir.join("keep"), b"unchanged").unwrap();
     rejected(
         &create(&dir, "test", &["10.88.0.0/24"]),
-        "NETWORK_CREATE_PATH_EXISTS",
+        "The network creation path already exists",
     );
     assert_eq!(fs::read(dir.join("keep")).unwrap(), b"unchanged");
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
@@ -166,7 +166,7 @@ fn rejects_invalid_names_and_cidrs_with_specific_reasons() {
     for name in ["", "-bad", "bad name", &"a".repeat(65)] {
         rejected(
             &create(&dir, name, &["10.88.0.0/24"]),
-            "NETWORK_NAME_INVALID",
+            "The network name is invalid",
         );
     }
     for (cidr, reason) in [

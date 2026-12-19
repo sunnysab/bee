@@ -1269,21 +1269,21 @@ mod tests {
                 // A complete newer slot is unambiguous: recover disk state, never RAM credit.
                 let mut ledger = reopened.unwrap_or_else(|error| panic!("{stage} reopen: {error}"));
                 assert_eq!(ledger.generation, before.generation + 1, "{stage} reopen");
-                let expected = match mutation {
+                let expected: fn(&Error) -> bool = match mutation {
                     Mutation::Reserve => {
                         assert_eq!(ledger.accounts[&(GRANT, 0)].reserved, CHUNK, "{stage}");
                         assert_eq!(ledger.accounts[&(GRANT, 0)].credit, 0, "{stage}");
-                        "GUEST_BUDGET_EXHAUSTED"
+                        |error| matches!(error, Error::Rpc(RpcFailure::GuestBudgetExhausted))
                     }
                     Mutation::Reclaim => {
                         assert!(ledger.retired.contains(&GRANT), "{stage}");
                         assert!(!ledger.accounts.contains_key(&(GRANT, 0)), "{stage}");
-                        "GUEST_BUDGET_RETIRED"
+                        |error| matches!(error, Error::Store(StoreError::GuestBudgetRetired))
                     }
                 };
                 let result = ledger.charge(GRANT, 0, CHUNK, 1);
                 assert!(
-                    matches!(result, Err(ref error) if error.code() == expected),
+                    matches!(&result, Err(error) if expected(error)),
                     "{stage} reopened charge: {result:?}"
                 );
             }

@@ -1,6 +1,7 @@
 //! Reproducible loopback experiments; these do not prove a real NAT topology.
 use crate::Node;
 pub use crate::fixture_packet::{ipv4, ipv6};
+use crate::telemetry::DropReason;
 use bee_core::{
     Error, PathId, Result,
     identity::{Identity, Trust, network_id},
@@ -265,7 +266,7 @@ pub fn run(name: &str) -> Report {
                     nodes[1]
                         .stats
                         .drop_reasons
-                        .get("BAD_HOP_MAC")
+                        .get(&DropReason::HopAuth)
                         .copied()
                         .unwrap_or(0)
                         > 0,
@@ -275,7 +276,7 @@ pub fn run(name: &str) -> Report {
                     nodes[1]
                         .stats
                         .drop_reasons
-                        .get("REPLAY_OR_TOO_OLD")
+                        .get(&DropReason::Replay)
                         .copied()
                         .unwrap_or(0)
                         > 0,
@@ -431,7 +432,7 @@ fn report(name: &str, nodes: &[Node], outcome: Result<()>) -> Report {
         if passed { "PASS" } else { "FAIL" },
     )];
     lines.extend(nodes.iter().map(Node::diagnose));
-    let mut drops = std::collections::BTreeMap::<&str, u64>::new();
+    let mut drops = std::collections::BTreeMap::<DropReason, u64>::new();
     for node in nodes {
         for (&reason, &count) in &node.stats.drop_reasons {
             *drops.entry(reason).or_default() += count;
@@ -539,7 +540,7 @@ mod tests {
         assert!(
             nodes
                 .iter()
-                .any(|n| n.stats.last_drop == Some("CONTROL_TTL"))
+                .any(|n| n.stats.last_drop == Some(DropReason::Expired))
         );
         assert!(nodes[0].session_epoch(target).is_none());
         assert!(nodes.iter().map(|n| n.stats.control_errors).sum::<u64>() < 10);
@@ -608,7 +609,7 @@ mod tests {
             .unwrap();
         pump(&mut nodes, 0).unwrap();
         assert_eq!(nodes[1].stats.forwarded, relayed);
-        assert_eq!(nodes[1].stats.last_drop, Some("INGRESS_FORBIDDEN"));
+        assert_eq!(nodes[1].stats.last_drop, Some(DropReason::Unauthorized));
         assert!(nodes[2].receive_ip().is_none());
     }
     #[test]
@@ -620,7 +621,7 @@ mod tests {
             .send_to(&[0x11; 28], nodes[0].addresses().unwrap()[0])
             .unwrap();
         pump(&mut nodes, 0).unwrap();
-        assert_eq!(nodes[0].stats.last_drop, Some("UNKNOWN_ENDPOINT"));
+        assert_eq!(nodes[0].stats.last_drop, Some(DropReason::Other));
         assert!(outsider.recv_from(&mut [0; 1200]).is_err());
     }
     #[test]
@@ -692,13 +693,13 @@ mod evidence_tests {
         let mut nodes = setup(2, &[(0, 1)], false).unwrap();
         nodes[0].stats.sent_data = 3;
         nodes[1].stats.delivered = 1;
-        nodes[1].stats.drop_reasons.insert("AEAD_INVALID", 2);
+        nodes[1].stats.drop_reasons.insert(DropReason::Malformed, 2);
         let report = report("direct", &nodes, Err(Error::Invalid("INJECTED_FAILURE")));
         assert!(!report.passed);
         assert_eq!(report.evidence["error_code"], "INJECTED_FAILURE");
         assert_eq!(report.evidence["sent_packets"], 3);
         assert_eq!(report.evidence["delivered_packets"], 1);
-        assert_eq!(report.evidence["drop_reason_counts"]["AEAD_INVALID"], 2);
+        assert_eq!(report.evidence["drop_reason_counts"]["malformed"], 2);
         assert!(report.evidence["failover_ms"].is_null());
         let encoded = serde_json::to_string(&report.evidence).unwrap();
         assert!(!encoded.contains("mesh test"));
@@ -1045,7 +1046,7 @@ mod hop_runtime_tests {
         pump(&mut nodes, 0).unwrap();
         assert!(nodes[1].receive_ip().is_none());
         assert_eq!(
-            nodes[1].stats.drop_reasons.get("TRUSTED_INGRESS_FORBIDDEN"),
+            nodes[1].stats.drop_reasons.get(&DropReason::Unauthorized),
             Some(&1)
         );
         nodes[0]
@@ -1070,7 +1071,7 @@ mod hop_runtime_tests {
             .unwrap();
         pump(&mut secure, 0).unwrap();
         assert!(secure[1].receive_ip().is_none());
-        assert_eq!(secure[1].stats.last_drop, Some("UNKNOWN_ENDPOINT"));
+        assert_eq!(secure[1].stats.last_drop, Some(DropReason::Other));
         assert!(outsider.recv_from(&mut [0; 1200]).is_err());
         let peer = secure[1].id();
         let address = secure[1].addresses().unwrap()[0];
@@ -1219,7 +1220,7 @@ mod retiring_epoch_tests {
             nodes[1]
                 .stats
                 .drop_reasons
-                .get("STALE_HOP_EPOCH")
+                .get(&DropReason::Expired)
                 .copied()
                 .unwrap_or(0)
                 > 0

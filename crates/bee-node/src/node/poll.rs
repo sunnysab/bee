@@ -597,16 +597,19 @@ impl Node {
         self.record_drop_count(error, 1);
     }
     pub(crate) fn record_drop_count(&mut self, error: Error, count: u64) {
-        self.record_drop_code(error.code(), count);
+        self.record_drop_class(crate::telemetry::DropReason::from_error(&error), count);
     }
     pub(crate) fn record_drop_code(&mut self, reason: &'static str, count: u64) {
+        self.record_drop_class(crate::telemetry::DropReason::classify(reason), count);
+    }
+    pub(crate) fn record_drop_class(&mut self, class: crate::telemetry::DropReason, count: u64) {
         if count == 0 {
             return;
         }
         self.stats.dropped = self.stats.dropped.saturating_add(count);
-        self.telemetry.record_drop_count(reason, count);
-        self.stats.last_drop = Some(reason);
-        let total = self.stats.drop_reasons.entry(reason).or_default();
+        self.telemetry.record_drop_class(class, count);
+        self.stats.last_drop = Some(class);
+        let total = self.stats.drop_reasons.entry(class).or_default();
         *total = total.saturating_add(count);
     }
     #[cfg(test)]

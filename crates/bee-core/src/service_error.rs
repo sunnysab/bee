@@ -1,137 +1,71 @@
-//! 服务、访客链路和后端运行时的失败。编码/字段语法校验继续使用通用 Invalid。
-crate::domain_error::domain_errors! {
-    ServiceError,
-    ConnectivityStartupTimeout => ("CONNECTIVITY_STARTUP_TIMEOUT", WaitTimeout),
-    ConsentBindingMismatch => ("CONSENT_BINDING_MISMATCH", Conflict),
-    ConsentHasMemberTicket => ("CONSENT_HAS_MEMBER_TICKET", Conflict),
-    ConsentRevisionConflictOrStale => ("CONSENT_REVISION_CONFLICT_OR_STALE", Conflict),
-    ConsentScopeMismatch => ("CONSENT_SCOPE_MISMATCH", Conflict),
-    ConsentSequenceRegression => ("CONSENT_SEQUENCE_REGRESSION", Conflict),
-    ControlListenerStopped => ("CONTROL_LISTENER_STOPPED", Conflict),
-    ExposureAdminDenied => ("EXPOSURE_ADMIN_DENIED", PermissionDenied),
-    ExposureDisabled => ("EXPOSURE_DISABLED", Conflict),
-    ExposureListenConflict => ("EXPOSURE_LISTEN_CONFLICT", Conflict),
-    ExposureNativeContextMismatch => ("EXPOSURE_NATIVE_CONTEXT_MISMATCH", Conflict),
-    ExposureNoBackend => ("EXPOSURE_NO_BACKEND", Conflict),
-    ExposurePolicyNotCurrent => ("EXPOSURE_POLICY_NOT_CURRENT", Conflict),
-    ExposureRequiresHostMode => ("EXPOSURE_REQUIRES_HOST_MODE", Unsupported),
-    ExposureResourceOrDuplicate => ("EXPOSURE_RESOURCE_OR_DUPLICATE", Conflict),
-    GuestAddressContext => ("GUEST_ADDRESS_CONTEXT", Conflict),
-    GuestAdmissionPlacement => ("GUEST_ADMISSION_PLACEMENT", Conflict),
-    GuestAdmissionRequired => ("GUEST_ADMISSION_REQUIRED", Conflict),
-    GuestCapClosed => ("GUEST_CAP_CLOSED", Conflict),
-    GuestChannelBindingMismatch => ("GUEST_CHANNEL_BINDING_MISMATCH", Conflict),
-    GuestCommandNotAllowed => ("GUEST_COMMAND_NOT_ALLOWED", Conflict),
-    GuestConnectWorkerFailed => ("GUEST_CONNECT_WORKER_FAILED", Internal),
-    GuestConsentPlacement => ("GUEST_CONSENT_PLACEMENT", Conflict),
-    GuestContextExpired => ("GUEST_CONTEXT_EXPIRED", Conflict),
-    GuestContextManagementStale => ("GUEST_CONTEXT_MANAGEMENT_STALE", Conflict),
-    GuestContextStale => ("GUEST_CONTEXT_STALE", Conflict),
-    GuestControlContext => ("GUEST_CONTROL_CONTEXT", Conflict),
-    GuestControlNotAllowed => ("GUEST_CONTROL_NOT_ALLOWED", Conflict),
-    GuestControlPeer => ("GUEST_CONTROL_PEER", Conflict),
-    GuestCredentialDeadline => ("GUEST_CREDENTIAL_DEADLINE", WaitTimeout),
-    GuestCredentialDone => ("GUEST_CREDENTIAL_DONE", Conflict),
-    GuestCredentialExpired => ("GUEST_CREDENTIAL_EXPIRED", Conflict),
-    GuestCredentialNoAddresses => ("GUEST_CREDENTIAL_NO_ADDRESSES", Conflict),
-    GuestCredentialPinScope => ("GUEST_CREDENTIAL_PIN_SCOPE", Conflict),
-    GuestCredentialPipelined => ("GUEST_CREDENTIAL_PIPELINED", Conflict),
-    GuestCredentialRollback => ("GUEST_CREDENTIAL_ROLLBACK", Conflict),
-    GuestCredentialScope => ("GUEST_CREDENTIAL_SCOPE", Conflict),
-    GuestCredentialUnavailable => ("GUEST_CREDENTIAL_UNAVAILABLE", Internal),
-    GuestExactNativeSourceRequired => ("GUEST_EXACT_NATIVE_SOURCE_REQUIRED", Conflict),
-    GuestExplicitLocalMappingRequired => ("GUEST_EXPLICIT_LOCAL_MAPPING_REQUIRED", Conflict),
-    GuestFrameNotAllowed => ("GUEST_FRAME_NOT_ALLOWED", Conflict),
-    GuestGrantBinding => ("GUEST_GRANT_BINDING", Conflict),
-    GuestGrantOrCapConflict => ("GUEST_GRANT_OR_CAP_CONFLICT", Conflict),
-    GuestHandshakeDeadline => ("GUEST_HANDSHAKE_DEADLINE", WaitTimeout),
-    GuestHostClosed => ("GUEST_HOST_CLOSED", Conflict),
-    GuestHostRequiresHostMode => ("GUEST_HOST_REQUIRES_HOST_MODE", Unsupported),
-    GuestHostUnavailable => ("GUEST_HOST_UNAVAILABLE", Internal),
-    GuestIdRevoked => ("GUEST_ID_REVOKED", PermissionDenied),
-    GuestInitialContext => ("GUEST_INITIAL_CONTEXT", Conflict),
-    GuestInitialDeadline => ("GUEST_INITIAL_DEADLINE", WaitTimeout),
-    GuestInitialPipelined => ("GUEST_INITIAL_PIPELINED", Conflict),
-    GuestIssuerNotCurrent => ("GUEST_ISSUER_NOT_CURRENT", Conflict),
-    GuestIssuerNotCurrentMember => ("GUEST_ISSUER_NOT_CURRENT_MEMBER", Conflict),
-    GuestLabelBinding => ("GUEST_LABEL_BINDING", Conflict),
-    GuestLeafAddress => ("GUEST_LEAF_ADDRESS", Conflict),
-    GuestLeafAddressCollision => ("GUEST_LEAF_ADDRESS_COLLISION", Conflict),
-    GuestLeafAddressPending => ("GUEST_LEAF_ADDRESS_PENDING", Conflict),
-    GuestLeafBinding => ("GUEST_LEAF_BINDING", Conflict),
-    GuestLeafCap => ("GUEST_LEAF_CAP", Conflict),
-    GuestLeafQuota => ("GUEST_LEAF_QUOTA", ResourceExhausted),
-    GuestLinkAcceptRefused => ("GUEST_LINK_ACCEPT_REFUSED", Conflict),
-    GuestLinkAdmissionBinding => ("GUEST_LINK_ADMISSION_BINDING", Conflict),
-    GuestLinkBindingLost => ("GUEST_LINK_BINDING_LOST", Conflict),
-    GuestLinkChangedAdmission => ("GUEST_LINK_CHANGED_ADMISSION", Conflict),
-    GuestLinkClockRollback => ("GUEST_LINK_CLOCK_ROLLBACK", Conflict),
-    GuestLinkClosed => ("GUEST_LINK_CLOSED", Conflict),
-    GuestLinkCommitBinding => ("GUEST_LINK_COMMIT_BINDING", Conflict),
-    GuestLinkCommitPhase => ("GUEST_LINK_COMMIT_PHASE", Conflict),
-    GuestLinkConsentBinding => ("GUEST_LINK_CONSENT_BINDING", Conflict),
-    GuestLinkConsentRequired => ("GUEST_LINK_CONSENT_REQUIRED", Conflict),
-    GuestLinkContextBinding => ("GUEST_LINK_CONTEXT_BINDING", Conflict),
-    GuestLinkControlNotAllowed => ("GUEST_LINK_CONTROL_NOT_ALLOWED", Conflict),
-    GuestLinkControlPhase => ("GUEST_LINK_CONTROL_PHASE", Conflict),
-    GuestLinkGrantBinding => ("GUEST_LINK_GRANT_BINDING", Conflict),
-    GuestLinkHandshakeIdReuse => ("GUEST_LINK_HANDSHAKE_ID_REUSE", Conflict),
-    GuestLinkInitiatorPhase => ("GUEST_LINK_INITIATOR_PHASE", Conflict),
-    GuestLinkLeaseExpired => ("GUEST_LINK_LEASE_EXPIRED", Conflict),
-    GuestLinkLocalIdentity => ("GUEST_LINK_LOCAL_IDENTITY", Conflict),
-    GuestLinkOfferBinding => ("GUEST_LINK_OFFER_BINDING", Conflict),
-    GuestLinkOfferPhase => ("GUEST_LINK_OFFER_PHASE", Conflict),
-    GuestLinkOutgoingLimit => ("GUEST_LINK_OUTGOING_LIMIT", ResourceExhausted),
-    GuestLinkPathCollision => ("GUEST_LINK_PATH_COLLISION", Conflict),
-    GuestLinkPathExists => ("GUEST_LINK_PATH_EXISTS", Conflict),
-    GuestLinkPathReadyBinding => ("GUEST_LINK_PATH_READY_BINDING", Conflict),
-    GuestLinkPathReadyPhase => ("GUEST_LINK_PATH_READY_PHASE", Conflict),
-    GuestLinkReadyBinding => ("GUEST_LINK_READY_BINDING", Conflict),
-    GuestLinkReadyPhase => ("GUEST_LINK_READY_PHASE", Conflict),
-    GuestLinkRefreshBinding => ("GUEST_LINK_REFRESH_BINDING", Conflict),
-    GuestLinkRefreshPhase => ("GUEST_LINK_REFRESH_PHASE", Conflict),
-    GuestLinkReleaseBinding => ("GUEST_LINK_RELEASE_BINDING", Conflict),
-    GuestLinkRequestBinding => ("GUEST_LINK_REQUEST_BINDING", Conflict),
-    GuestLinkRetryPhase => ("GUEST_LINK_RETRY_PHASE", Conflict),
-    GuestLinkSignalAttachment => ("GUEST_LINK_SIGNAL_ATTACHMENT", Conflict),
-    GuestLinkSignalPhase => ("GUEST_LINK_SIGNAL_PHASE", Conflict),
-    GuestLocalConsentRequired => ("GUEST_LOCAL_CONSENT_REQUIRED", Conflict),
-    GuestLocalIdentityMismatch => ("GUEST_LOCAL_IDENTITY_MISMATCH", PermissionDenied),
-    GuestLocalServiceRequired => ("GUEST_LOCAL_SERVICE_REQUIRED", Conflict),
-    GuestManagedAddressHint => ("GUEST_MANAGED_ADDRESS_HINT", Conflict),
-    GuestManagementRequired => ("GUEST_MANAGEMENT_REQUIRED", Conflict),
-    GuestMappingChanged => ("GUEST_MAPPING_CHANGED", Conflict),
-    GuestMappingCollision => ("GUEST_MAPPING_COLLISION", Conflict),
-    GuestMemberDeadlineMissing => ("GUEST_MEMBER_DEADLINE_MISSING", WaitTimeout),
-    GuestMemberProofRequired => ("GUEST_MEMBER_PROOF_REQUIRED", Conflict),
-    GuestNativeContextMismatch => ("GUEST_NATIVE_CONTEXT_MISMATCH", Conflict),
-    GuestPolicyDeadlineMissing => ("GUEST_POLICY_DEADLINE_MISSING", WaitTimeout),
-    GuestPolicyNetworkMismatch => ("GUEST_POLICY_NETWORK_MISMATCH", Conflict),
-    GuestPolicyRecordMissing => ("GUEST_POLICY_RECORD_MISSING", Conflict),
-    GuestRateShareChanged => ("GUEST_RATE_SHARE_CHANGED", Conflict),
-    GuestSequenceInitializeMismatch => ("GUEST_SEQUENCE_INITIALIZE_MISMATCH", Conflict),
-    GuestSequenceRequiredOrExists => ("GUEST_SEQUENCE_REQUIRED_OR_EXISTS", Conflict),
-    GuestUnrelatedMemberDisclosure => ("GUEST_UNRELATED_MEMBER_DISCLOSURE", PermissionDenied),
-    GuestUnrelatedPolicyDisclosure => ("GUEST_UNRELATED_POLICY_DISCLOSURE", PermissionDenied),
-    InstanceDefinitionUnknown => ("INSTANCE_DEFINITION_UNKNOWN", NotFound),
-    InstanceTargetMismatch => ("INSTANCE_TARGET_MISMATCH", Conflict),
-    MemberRestoreRequired => ("MEMBER_RESTORE_REQUIRED", Conflict),
-    NativeCapabilityClosed => ("NATIVE_CAPABILITY_CLOSED", Unsupported),
-    OutputBackpressure => ("OUTPUT_BACKPRESSURE", Conflict),
-    OutputClosed => ("OUTPUT_CLOSED", Conflict),
-    OutputFlushTimeout => ("OUTPUT_FLUSH_TIMEOUT", WaitTimeout),
-    PolicyIdConflict => ("POLICY_ID_CONFLICT", Conflict),
-    PolicyIssuedOutsideMembership => ("POLICY_ISSUED_OUTSIDE_MEMBERSHIP", Conflict),
-    PolicyIssuerNotCurrentMember => ("POLICY_ISSUER_NOT_CURRENT_MEMBER", Conflict),
-    PolicyRestoreCapacity => ("POLICY_RESTORE_CAPACITY", ResourceExhausted),
-    ProxyCleanupFailed => ("PROXY_CLEANUP_FAILED", Internal),
-    ProxyRequiresHostMode => ("PROXY_REQUIRES_HOST_MODE", Unsupported),
-    RegistryMemberProofRequired => ("REGISTRY_MEMBER_PROOF_REQUIRED", Conflict),
-    RegistryRestoreCapacity => ("REGISTRY_RESTORE_CAPACITY", ResourceExhausted),
-    Revoked => ("REVOKED", PermissionDenied),
-    ServiceCommandNotAllowed => ("SERVICE_COMMAND_NOT_ALLOWED", Conflict),
-    ServiceCommitWorkerPanic => ("SERVICE_COMMIT_WORKER_PANIC", Internal),
-    ServiceExposureRealNetworkPermitRequired => ("SERVICE_EXPOSURE_REAL_NETWORK_PERMIT_REQUIRED", Conflict),
-    ServiceGuestRealNetworkPermitRequired => ("SERVICE_GUEST_REAL_NETWORK_PERMIT_REQUIRED", Conflict),
-    ServiceMemberProofRequired => ("SERVICE_MEMBER_PROOF_REQUIRED", Conflict),
+//! 服务定义、实例、策略、注册表和暴露控制的失败，包括服务对象的结构校验。
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ServiceError {
+    /// 记录或字段的结构校验失败。
+    #[error(transparent)]
+    Decode(#[from] crate::DecodeError),
+    #[error("service exposure denied by administrator")]
+    ExposureAdminDenied,
+    #[error("service exposure is disabled")]
+    ExposureDisabled,
+    #[error("service exposure listen address conflict")]
+    ExposureListenConflict,
+    #[error("service exposure native context mismatch")]
+    ExposureNativeContextMismatch,
+    #[error("no service exposure backend available")]
+    ExposureNoBackend,
+    #[error("service exposure policy is not current")]
+    ExposurePolicyNotCurrent,
+    #[error("service exposure requires host mode")]
+    ExposureRequiresHostMode,
+    #[error("service exposure resource limit reached or duplicate")]
+    ExposureResourceOrDuplicate,
+    #[error("service object is not a registry object")]
+    NotRegistryObject,
+    #[error("service instance definition is not current")]
+    InstanceDefinitionInvalid,
+    #[error("revocation target is not a registry object")]
+    NotRegistryRevocation,
+    #[error("service record was issued outside the membership window")]
+    IssuedOutsideMembership,
+    #[error("service record sequence is not newer than the current one")]
+    StaleSequence,
+    #[error("unknown service instance definition")]
+    InstanceDefinitionUnknown,
+    #[error("service instance target mismatch")]
+    InstanceTargetMismatch,
+    #[error("service policy ID conflict")]
+    PolicyIdConflict,
+    #[error("service policy was issued outside membership")]
+    PolicyIssuedOutsideMembership,
+    #[error("service policy issuer is not a current member")]
+    PolicyIssuerNotCurrentMember,
+    #[error("service policy restore capacity reached")]
+    PolicyRestoreCapacity,
+    #[error("registry requires member proof")]
+    RegistryMemberProofRequired,
+    #[error("service registry restore capacity reached")]
+    RegistryRestoreCapacity,
+    #[error("service registry restore row is malformed, duplicated or of the wrong kind")]
+    RestoreMalformed,
+    #[error("historical policy ancestor was not requested")]
+    PolicyHistoricalParentNotRequested,
+    #[error("historical policy record carries an invalid member proof")]
+    PolicyHistoricalMemberProof,
+    #[error("policy restore rows are inconsistent")]
+    PolicyRestoreMalformed,
+    #[error("service registry restore lacks a valid member proof")]
+    RestoreProof,
+    #[error("service registry restore would move a sequence floor down")]
+    RestoreFloor,
+    #[error("service record has been revoked")]
+    Revoked,
+    #[error("service command is not allowed")]
+    ServiceCommandNotAllowed,
+    #[error("service exposure requires a real network permit")]
+    ServiceExposureRealNetworkPermitRequired,
+    #[error("guest service requires a real network permit")]
+    ServiceGuestRealNetworkPermitRequired,
+    #[error("service requires member proof")]
+    ServiceMemberProofRequired,
 }

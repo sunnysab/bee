@@ -224,5 +224,8 @@ fn declaration_round_trip_and_rejected_arguments() {
     let mut corrupted = bytes;
     *corrupted.last_mut().unwrap() ^= 1;
     common::rewrite(&path, &corrupted);
-    reject(observe(&root), "BAD_SIGNATURE");
+    reject(
+        observe(&root),
+        "Invalid signature or insufficient governance permission",
+    );
 }

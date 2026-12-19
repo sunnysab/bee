@@ -447,7 +447,10 @@ mod tests {
                 Err(error) => break error,
             }
         };
-        assert!(matches!(error, Error::Invalid("HOST_ENDPOINT_CONFLICT")));
+        assert!(matches!(
+            error,
+            Error::Host(bee_core::HostError::EndpointConflict)
+        ));
         assert!(!host.verified);
         assert!(!node.managed_business_ready());
         assert!(node.kernel_route_version().is_none());

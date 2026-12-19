@@ -6,6 +6,7 @@ use crate::{
     connectivity::test_support::{self, PermitAnchors},
     native::mapping::Factory,
     permit::{HostPermit, fixture_build_authority},
+    telemetry::DropReason,
 };
 use bee_core::{
     Error, Result,
@@ -378,16 +379,16 @@ fn forwarder_relays_both_directions_and_counts_them() -> Result<()> {
     Ok(())
 }
 
-/// Drops this Node attributed to one reason code.
-fn drops(node: &Node, code: &'static str) -> u64 {
-    node.stats.drop_reasons.get(code).copied().unwrap_or(0)
+/// Drops this Node attributed to one bounded drop class.
+fn drops(node: &Node, code: DropReason) -> u64 {
+    node.stats.drop_reasons.get(&code).copied().unwrap_or(0)
 }
 
 /// Drops this Node attributed to a mesh datagram from an endpoint its permit does not declare.
 /// The forwarded probe is the only mesh-socket datagram in this fixture and its source is exactly
 /// that undeclared endpoint, so the count is attributable to the probe.
 fn undeclared_source_drops(node: &Node) -> u64 {
-    drops(node, "NATIVE_ENDPOINT_DENIED")
+    drops(node, DropReason::Unauthorized)
 }
 
 fn fixture_limits() -> Limits {
@@ -809,11 +810,11 @@ fn run(protocol: MappingProtocol) -> Result<()> {
                 counts.refused,
                 counts.unsupported,
                 counts.other,
-                drops(&node, "PORT_MAPPING_TIMEOUT"),
-                drops(&node, "PORT_MAPPING_REFUSED"),
-                drops(&node, "PORT_MAPPING_UNSUPPORTED"),
-                drops(&node, "PORT_MAPPING_FAILED"),
-                drops(&node, "NATIVE_ENDPOINT_DENIED"),
+                drops(&node, DropReason::Expired),
+                drops(&node, DropReason::Other),
+                drops(&node, DropReason::Other),
+                drops(&node, DropReason::Other),
+                drops(&node, DropReason::Unauthorized),
             );
         }
         mapped?;

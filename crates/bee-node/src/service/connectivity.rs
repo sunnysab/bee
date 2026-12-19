@@ -541,11 +541,12 @@ impl Config {
             &result,
             Err(error)
                 if matches!(
-                    error.code(),
-                    "PORT_MAPPING_NO_GATEWAY"
-                        | "PORT_MAPPING_NO_INTERFACE"
-                        | "PORT_MAPPING_BAD_BINDING"
-                        | "PORT_MAPPING_POLICY_PENDING"
+                    error,
+                    Error::PortMapping(
+                        bee_core::PortMappingError::NoGateway
+                            | bee_core::PortMappingError::NoInterface
+                            | bee_core::PortMappingError::PolicyPending,
+                    ) | Error::Invalid("PORT_MAPPING_BAD_BINDING")
                 )
         ) {
             request.retry_at = now.saturating_add(5_000);
@@ -1000,9 +1001,7 @@ mod tests {
         sample(node, None);
         assert!(matches!(
             node.enable_discovery(config(Some(true), vec![]), runtime.handle()),
-            Err(Error::Connectivity(
-                bee_core::ConnectivityError::DhtBootstrapLimit
-            ))
+            Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"))
         ));
         for (read_only, bootstrap, expected) in [
             (None, vec![], false),

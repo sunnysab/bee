@@ -310,7 +310,7 @@ impl Installer {
             || self.churn.is_some()
             || !(1..=MAX_PATHS / 2).contains(&source_limit)
         {
-            return Err(Error::Path(bee_core::PathError::BadPathChurnPolicy));
+            return Err(Error::Invalid("BAD_PATH_CHURN_POLICY"));
         }
         self.churn = Some(ChurnPolicy {
             source_limit,
@@ -837,7 +837,7 @@ impl Installer {
         // Cheap public-API defense: envelopes may arrive fabricated in tests.
         r.validate()?;
         if e.origin != r.source || e.recipient != r.target {
-            return Err(Error::Path(bee_core::PathError::BadRequestOrigin));
+            return Err(Error::Invalid("BAD_REQUEST_ORIGIN"));
         }
         let index = self.index_of(&r.hops)?;
         if index == 0 {
@@ -859,7 +859,7 @@ impl Installer {
             }
         }
         if ingress != r.hops[index - 1] {
-            return Err(Error::Path(bee_core::PathError::BadIngress));
+            return Err(Error::Invalid("BAD_INGRESS"));
         }
         if let Some(p) = self.paths.get(&r.path) {
             if p.generation != r.generation
@@ -980,32 +980,32 @@ impl Installer {
             _ => {}
         }
         if pindex + 1 != usize::from(*index) || pindex + 1 >= n {
-            return Err(Error::Path(bee_core::PathError::BadOfferIndex));
+            return Err(Error::Invalid("BAD_OFFER_INDEX"));
         }
         let up = hops[pindex + 1];
         if e.origin != up || ingress != up || e.recipient != self.local {
-            return Err(Error::Path(bee_core::PathError::BadIngress));
+            return Err(Error::Invalid("BAD_INGRESS"));
         }
         // ACL, adjacency and Session can be revoked between ticks; re-check per message.
         if !self.authorized(&hops, pindex, epoch, access) {
             return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         if *label == 0 {
-            return Err(Error::Path(bee_core::PathError::InvalidLabel));
+            return Err(Error::Invalid("INVALID_LABEL"));
         }
         if *granted != lease {
             return Err(Error::Path(bee_core::PathError::LeaseMismatch));
         }
         let expected_action = if pindex + 1 == n - 1 { 1 } else { 2 };
         if *action != expected_action {
-            return Err(Error::Path(bee_core::PathError::BadOfferAction));
+            return Err(Error::Invalid("BAD_OFFER_ACTION"));
         }
         if pindex + 1 == n - 1 {
             if *downstream != [0; 32] || *downstream_label != 0 {
-                return Err(Error::Path(bee_core::PathError::BadOfferDownstream));
+                return Err(Error::Invalid("BAD_OFFER_DOWNSTREAM"));
             }
         } else if *downstream != hops[pindex + 2] || *downstream_label == 0 {
-            return Err(Error::Path(bee_core::PathError::BadOfferDownstream));
+            return Err(Error::Invalid("BAD_OFFER_DOWNSTREAM"));
         }
         let p = &self.paths[path];
         if stored.is_some() && p.next_mode != Some(*offered_ingress) {
@@ -1114,13 +1114,13 @@ impl Installer {
             return Err(Error::Path(bee_core::PathError::SourceReflected));
         }
         if e.origin != hops[0] {
-            return Err(Error::Path(bee_core::PathError::BadCommitOrigin));
+            return Err(Error::Invalid("BAD_COMMIT_ORIGIN"));
         }
         if e.recipient != hops[n - 1] {
-            return Err(Error::Path(bee_core::PathError::BadCommitRecipient));
+            return Err(Error::Invalid("BAD_COMMIT_RECIPIENT"));
         }
         if ingress != hops[pindex - 1] {
-            return Err(Error::Path(bee_core::PathError::BadIngress));
+            return Err(Error::Invalid("BAD_INGRESS"));
         }
         // Activation is state-changing: re-check ACL, adjacency and Session now.
         if !self.authorized(&hops, pindex, epoch, access) {
@@ -1205,13 +1205,13 @@ impl Installer {
             return Err(Error::Path(bee_core::PathError::DestinationReady));
         }
         if e.origin != hops[n - 1] {
-            return Err(Error::Path(bee_core::PathError::BadReadySigner));
+            return Err(Error::Invalid("BAD_READY_SIGNER"));
         }
         if e.recipient != hops[0] {
-            return Err(Error::Path(bee_core::PathError::BadReadyRecipient));
+            return Err(Error::Invalid("BAD_READY_RECIPIENT"));
         }
         if ingress != hops[pindex + 1] {
-            return Err(Error::Path(bee_core::PathError::BadIngress));
+            return Err(Error::Invalid("BAD_INGRESS"));
         }
         if !self.authorized(&hops, pindex, epoch, access) {
             return Err(Error::Rpc(RpcFailure::NotAuthorized));
@@ -1305,13 +1305,13 @@ impl Installer {
             return Err(Error::Path(bee_core::PathError::SourceReflected));
         }
         if e.origin != hops[0] {
-            return Err(Error::Path(bee_core::PathError::BadRefreshOrigin));
+            return Err(Error::Invalid("BAD_REFRESH_ORIGIN"));
         }
         if e.recipient != hops[n - 1] {
-            return Err(Error::Path(bee_core::PathError::BadRefreshRecipient));
+            return Err(Error::Invalid("BAD_REFRESH_RECIPIENT"));
         }
         if ingress != hops[pindex - 1] {
-            return Err(Error::Path(bee_core::PathError::BadIngress));
+            return Err(Error::Invalid("BAD_INGRESS"));
         }
         // Extending a lease is state-changing; revoked ACL/adjacency/Session must fail.
         if !self.authorized(&hops, pindex, epoch, access) {
@@ -1373,13 +1373,13 @@ impl Installer {
             return Err(Error::Path(bee_core::PathError::SourceReflected));
         }
         if e.origin != hops[0] {
-            return Err(Error::Path(bee_core::PathError::BadReleaseOrigin));
+            return Err(Error::Invalid("BAD_RELEASE_ORIGIN"));
         }
         if e.recipient != hops[n - 1] {
-            return Err(Error::Path(bee_core::PathError::BadReleaseRecipient));
+            return Err(Error::Invalid("BAD_RELEASE_RECIPIENT"));
         }
         if ingress != hops[pindex - 1] {
-            return Err(Error::Path(bee_core::PathError::BadIngress));
+            return Err(Error::Invalid("BAD_INGRESS"));
         }
         if phase == Phase::Dead {
             return Err(Error::Path(bee_core::PathError::PathDead));
@@ -1426,7 +1426,7 @@ impl Installer {
             return Err(Error::Path(bee_core::PathError::StaleGeneration));
         }
         if !hops.contains(&e.origin) || e.recipient != self.local {
-            return Err(Error::Path(bee_core::PathError::BadAbortOrigin));
+            return Err(Error::Invalid("BAD_ABORT_ORIGIN"));
         }
         let prev = if pindex > 0 {
             Some(hops[pindex - 1])
@@ -1439,7 +1439,7 @@ impl Installer {
             None
         };
         if Some(ingress) != prev && Some(ingress) != next {
-            return Err(Error::Path(bee_core::PathError::BadIngress));
+            return Err(Error::Invalid("BAD_INGRESS"));
         }
         if phase == Phase::Dead {
             return Ok(Vec::new());
@@ -1738,7 +1738,7 @@ impl Installer {
             return Err(Error::Path(bee_core::PathError::PathDead));
         }
         if p.hops.get(p.index + 1) != Some(&downstream) {
-            return Err(Error::Path(bee_core::PathError::BadIngress));
+            return Err(Error::Invalid("BAD_INGRESS"));
         }
         if p.mtu.last_report_seq.is_some_and(|old| sequence <= old) {
             return Ok(false);
@@ -1920,7 +1920,7 @@ impl Installer {
                     return Err(Error::Rpc(RpcFailure::DataDenied));
                 }
             } else if !m.relay {
-                return Err(Error::Path(bee_core::PathError::RelayDenied));
+                return Err(Error::Access(bee_core::AccessError::RelayDenied));
             }
         }
         if index > 0 && !access.neighbors.contains_key(&r.hops[index - 1]) {
@@ -2745,7 +2745,7 @@ mod retention_tests {
                 1,
                 0
             ),
-            Err(Error::Path(bee_core::PathError::BadIngress))
+            Err(Error::Invalid("BAD_INGRESS"))
         ));
         assert!(!source.sends_to(path, f.target));
         for phase in [Phase::Draining, Phase::Dead] {

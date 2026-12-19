@@ -12,7 +12,7 @@
 //! instead of being treated as a plain packet.
 //!
 //! Linux-only (`ifreq` layout and the ioctls), registered under `cfg(target_os = "linux")`.
-use bee_core::{Error, Result};
+use bee_core::{Error, HostError, Result};
 use std::{
     collections::VecDeque,
     fs::{File, OpenOptions},
@@ -195,12 +195,12 @@ impl Tun {
                 && descriptor_flags & libc::FD_CLOEXEC != 0
         };
         if !matches {
-            return Err(Error::Invalid("HOST_TUN_DESCRIPTOR_MISMATCH"));
+            return Err(Error::Host(HostError::HostTunDescriptorMismatch));
         }
         match header_size(&file)? {
             Some(VNET_HDR) if vnet => {}
             None if !vnet => {}
-            _ => return Err(Error::Invalid("HOST_TUN_VNET_MISMATCH")),
+            _ => return Err(Error::Host(HostError::HostTunVnetMismatch)),
         }
         Ok(Self {
             file: Some(file.into()),
@@ -216,14 +216,16 @@ impl Tun {
     }
 
     pub fn set_owned_mtu(&mut self, mtu: usize) -> Result<usize> {
-        let (index, namespace) = self.owned_identity.ok_or(Error::Invalid("TUN_NOT_OWNED"))?;
+        let (index, namespace) = self
+            .owned_identity
+            .ok_or(Error::Host(HostError::TunNotOwned))?;
         if current_netns_inode()? != namespace {
-            return Err(Error::Invalid("TUN_NAMESPACE_MISMATCH"));
+            return Err(Error::Host(HostError::TunNamespaceMismatch));
         }
         let file = self
             .file
             .as_ref()
-            .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
+            .ok_or(Error::Host(HostError::TunDeviceClosed))?;
         let mut actual = request(&self.name);
         // SAFETY: 文件描述符有效，内核向 ifreq 写入设备信息。
         if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNGETIFF, &mut actual) } < 0 {
@@ -236,7 +238,7 @@ impl Tun {
                 && libc::if_nametoindex(actual.ifr_name.as_ptr()) == index
         };
         if !matches {
-            return Err(Error::Invalid("HOST_TUN_DESCRIPTOR_MISMATCH"));
+            return Err(Error::Host(HostError::HostTunDescriptorMismatch));
         }
         let current = get_mtu(&self.name)?;
         if current != mtu {
@@ -369,10 +371,10 @@ impl Tun {
         let file = self
             .file
             .as_mut()
-            .ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
+            .ok_or(Error::Host(HostError::TunDeviceClosed))?;
         let len = loop {
             match file.try_io(tokio::io::Interest::READABLE, |mut fd| fd.read(frame)) {
-                Ok(0) => return Err(Error::Invalid("TUN_DEVICE_CLOSED")),
+                Ok(0) => return Err(Error::Host(HostError::TunDeviceClosed)),
                 Ok(len) => break len,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
@@ -399,11 +401,11 @@ impl Tun {
 
     /// 短写不能拆成第二帧重试；队列满时向上层报告 WouldBlock。
     fn write_frame(file: Option<&crate::socket::Io<File>>, frame: &[u8]) -> Result<()> {
-        let file = file.ok_or(Error::Invalid("TUN_DEVICE_CLOSED"))?;
+        let file = file.ok_or(Error::Host(HostError::TunDeviceClosed))?;
         loop {
             match file.try_io(tokio::io::Interest::WRITABLE, |mut fd| fd.write(frame)) {
                 Ok(written) if written == frame.len() => return Ok(()),
-                Ok(_) => return Err(Error::Invalid("TUN_SHORT_WRITE")),
+                Ok(_) => return Err(Error::Host(HostError::TunShortWrite)),
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error.into()),
             }
@@ -421,7 +423,7 @@ pub fn in_owned_namespace<T: Send + 'static>(
     use std::{fs, os::unix::fs::MetadataExt};
     let uid_map = fs::read_to_string("/proc/self/uid_map")?;
     if uid_map.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"] {
-        return Err(Error::Invalid("OWNED_USER_NAMESPACE_REQUIRED"));
+        return Err(Error::Host(HostError::OwnedUserNamespaceRequired));
     }
     let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
     // SAFETY: getppid has no arguments or memory safety requirements.
@@ -431,19 +433,19 @@ pub fn in_owned_namespace<T: Send + 'static>(
         .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["PPid:", &parent])
         || std::fs::read_to_string(format!("/proc/{pid}/uid_map"))? != uid_map
     {
-        return Err(Error::Invalid("TUN_NAMESPACE_NOT_HARNESS_CHILD"));
+        return Err(Error::Host(HostError::TunNamespaceNotHarnessChild));
     }
     if File::open(format!("/proc/{pid}/ns/user"))?
         .metadata()?
         .ino()
         != File::open("/proc/self/ns/user")?.metadata()?.ino()
     {
-        return Err(Error::Invalid("TUN_USER_NAMESPACE_MISMATCH"));
+        return Err(Error::Host(HostError::TunUserNamespaceMismatch));
     }
     let ns = File::open(format!("/proc/{pid}/ns/net"))?;
     if ns.metadata()?.ino() != inode || inode == File::open("/proc/self/ns/net")?.metadata()?.ino()
     {
-        return Err(Error::Invalid("TUN_NAMESPACE_INODE_MISMATCH"));
+        return Err(Error::Host(HostError::TunNamespaceInodeMismatch));
     }
     // The shared executor must inherit the caller's namespace, never the setup thread's.
     let runtime = crate::socket::handle();
@@ -456,7 +458,7 @@ pub fn in_owned_namespace<T: Send + 'static>(
         action()
     })
     .join()
-    .map_err(|_| Error::Invalid("OWNED_NAMESPACE_THREAD_FAILED"))?
+    .map_err(|_| Error::Host(HostError::OwnedNamespaceThreadFailed))?
 }
 
 /// Entry validation shared by both directions: the same complete IPv4/IPv6 packet rules the
@@ -1753,7 +1755,7 @@ mod tests {
         tun.close();
         assert!(matches!(
             tun.read_packet(),
-            Err(Error::Invalid("TUN_DEVICE_CLOSED"))
+            Err(Error::Host(HostError::TunDeviceClosed))
         ));
     }
 
@@ -2003,11 +2005,11 @@ mod tests {
         assert!(tun.segments.is_empty());
         assert!(matches!(
             tun.read_packet(),
-            Err(Error::Invalid("TUN_DEVICE_CLOSED"))
+            Err(Error::Host(HostError::TunDeviceClosed))
         ));
         assert!(matches!(
             tun.write_packet(&ipv4(20, 20)),
-            Err(Error::Invalid("TUN_DEVICE_CLOSED"))
+            Err(Error::Host(HostError::TunDeviceClosed))
         ));
         assert!(matches!(
             tun.poll_ready(&mut cx),
@@ -2134,13 +2136,13 @@ mod tests {
         tun.owned_identity = Some((index, current_netns_inode().unwrap().wrapping_add(1)));
         assert!(matches!(
             tun.set_owned_mtu(1408),
-            Err(Error::Invalid("TUN_NAMESPACE_MISMATCH"))
+            Err(Error::Host(HostError::TunNamespaceMismatch))
         ));
         assert_eq!(get_mtu("meshlab1").unwrap(), 1428);
         tun.owned_identity = None;
         assert!(matches!(
             tun.set_owned_mtu(1408),
-            Err(Error::Invalid("TUN_NOT_OWNED"))
+            Err(Error::Host(HostError::TunNotOwned))
         ));
         assert_eq!(get_mtu("meshlab1").unwrap(), 1428);
         tun.owned_identity = saved;

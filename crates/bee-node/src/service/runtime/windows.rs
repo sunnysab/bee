@@ -223,7 +223,7 @@ impl WindowsBindings {
                         self.failures.remove(&index);
                     }
                     Err(error) => {
-                        let reason = error.code().to_owned();
+                        let reason = error.to_string();
                         node.record_drop(error);
                         let entry = self.failures.entry(index).or_insert((0, 0, String::new()));
                         entry.0 = entry.0.saturating_add(1);
@@ -497,7 +497,7 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
                 _ = ctrl_break.recv() => break,
                 request = server.receiver.recv() => {
                     let Some(Some(request)) = request else {
-                        return Err(Error::Service(bee_core::ServiceError::ControlListenerStopped));
+                        return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::ListenerStopped));
                     };
                     match command(
                         &mut node,

@@ -524,16 +524,6 @@ pub enum DiagnosticKind {
     Capacity = 3,
 }
 
-impl DiagnosticKind {
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::RootEquivocation => GovernanceError::RootEquivocation.code(),
-            Self::AuthorEquivocation => GovernanceError::AuthorEquivocation.code(),
-            Self::Capacity => crate::CapacityError::Governance(CapacityKind::Unknown).code(),
-        }
-    }
-}
-
 /// 仅保存诊断类型和公开摘要。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {

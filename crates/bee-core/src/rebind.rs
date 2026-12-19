@@ -18,7 +18,7 @@ use crate::transport::{
     Candidate, NeighborId, PathChallenge, PathState, TransportKind, TransportPathId,
     is_unicast_target,
 };
-use crate::{EpochId, Error, NetworkId, Result};
+use crate::{EpochId, Error, NetworkId, RebindError, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 
@@ -140,9 +140,9 @@ fn deadline_error(entry: &Entry, now: u64) -> Option<Error> {
         return None;
     }
     if now >= entry.candidate.expires_at {
-        Some(Error::Invalid("REBIND_EXPIRED"))
+        Some(Error::Rebind(RebindError::Expired))
     } else {
-        Some(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
+        Some(Error::Rebind(RebindError::ChallengeExpired))
     }
 }
 
@@ -326,11 +326,11 @@ impl Rebindings {
             // A known tuple keeps its transport id; a different id is a collision rather than a
             // silent credit transfer into another record.
             if id != challenge.transport {
-                return Err(Error::Invalid("REBIND_ID_COLLISION"));
+                return Err(Error::Rebind(RebindError::IdCollision));
             }
             let entry = self.candidates.get_mut(&id).ok_or_else(unknown)?;
             if !same_context(&entry.challenge, &challenge) {
-                return Err(Error::Invalid("REBIND_CONTEXT_CONFLICT"));
+                return Err(Error::Rebind(RebindError::ContextConflict));
             }
             entry.received_bytes = entry.received_bytes.saturating_add(obs.received_len as u64);
             return Ok(Observed {
@@ -339,13 +339,13 @@ impl Rebindings {
             });
         }
         if self.candidates.contains_key(&challenge.transport) {
-            return Err(Error::Invalid("REBIND_ID_COLLISION"));
+            return Err(Error::Rebind(RebindError::IdCollision));
         }
         if self.candidates.len() >= self.config.max_candidates {
-            return Err(Error::Invalid("REBIND_CAPACITY"));
+            return Err(Error::Rebind(RebindError::Capacity));
         }
         if own >= self.config.max_per_peer {
-            return Err(Error::Invalid("REBIND_PEER_CAPACITY"));
+            return Err(Error::Rebind(RebindError::PeerCapacity));
         }
         self.ensure_peer(key)?;
         // The caller's probe deadline is honoured but also clamped to the local challenge bound.
@@ -511,7 +511,7 @@ impl Rebindings {
             .ok_or_else(unknown)?;
         let seat = self.seats.get(&key);
         if seat.is_some_and(|seat| seat.active && seat.transport == transport) {
-            return Err(Error::Invalid("REBIND_ALREADY_ACTIVE"));
+            return Err(Error::Rebind(RebindError::AlreadyActive));
         }
         let cooldown = seat.is_some_and(|seat| seat.active && now < seat.cooldown_until);
         let max_probes = self.config.max_probes;
@@ -520,14 +520,14 @@ impl Rebindings {
             return Err(error);
         }
         if cooldown {
-            return Err(Error::Invalid("REBIND_COOLDOWN"));
+            return Err(Error::Rebind(RebindError::Cooldown));
         }
         if entry.attempts >= max_probes {
-            return Err(Error::Invalid("REBIND_PROBE_LIMIT"));
+            return Err(Error::Rebind(RebindError::ProbeLimit));
         }
         let sent = entry.sent_bytes.saturating_add(probe_len as u64);
         if sent > entry.received_bytes.saturating_mul(3) {
-            return Err(Error::Invalid("REBIND_PROBE_CREDIT"));
+            return Err(Error::Rebind(RebindError::ProbeCredit));
         }
         entry.sent_bytes = sent;
         entry.attempts += 1;
@@ -564,10 +564,10 @@ impl Rebindings {
                 .filter(|(network, peer, _)| (*network, *peer) == (ack.network, ack.peer))
                 .count();
             if peer_seats >= Self::MAX_SEATS_PER_PEER {
-                return Err(Error::Invalid("REBIND_PEER_SEAT_CAPACITY"));
+                return Err(Error::Rebind(RebindError::PeerSeatCapacity));
             }
             if self.seats.len() >= self.max_seats() {
-                return Err(Error::Invalid("REBIND_SEAT_CAPACITY"));
+                return Err(Error::Rebind(RebindError::SeatCapacity));
             }
         }
         let previous = self
@@ -667,7 +667,7 @@ impl Rebindings {
                 .iter()
                 .any(|seat| self.seats.get(seat).is_some_and(|seat| seat.active))
         {
-            return Err(Error::Invalid("REBIND_PEER_STILL_LIVE"));
+            return Err(Error::Rebind(RebindError::PeerStillLive));
         }
         for seat in &seats {
             self.seats.remove(seat);
@@ -679,11 +679,11 @@ impl Rebindings {
         let entry = self.candidates.get(&ack.transport).ok_or_else(unknown)?;
         check_permission(self.native.as_ref(), &entry.candidate)?;
         if !same_context(&entry.challenge, ack) {
-            return Err(Error::Invalid("REBIND_CONTEXT_MISMATCH"));
+            return Err(Error::Rebind(RebindError::ContextMismatch));
         }
         // No reply may confirm a challenge that was never sent.
         if entry.attempts == 0 {
-            return Err(Error::Invalid("REBIND_NO_CHALLENGE"));
+            return Err(Error::Rebind(RebindError::NoChallenge));
         }
         if let Some(error) = deadline_error(entry, now) {
             return Err(error);
@@ -693,7 +693,7 @@ impl Rebindings {
         if let Some(seat) = self.seats.get(&seat_key_of(ack))
             && ack.generation <= seat.generation
         {
-            return Err(Error::Invalid("REBIND_STALE_GENERATION"));
+            return Err(Error::Rebind(RebindError::StaleGeneration));
         }
         Ok(())
     }
@@ -702,7 +702,7 @@ impl Rebindings {
     /// so a peer only occupies the ancillary table once it really has a selection.
     fn ensure_peer(&mut self, key: PeerKey) -> Result<()> {
         if self.peer_count() >= self.config.max_peers && !self.peer_known(key) {
-            return Err(Error::Invalid("REBIND_PEER_CAPACITY"));
+            return Err(Error::Rebind(RebindError::PeerCapacity));
         }
         Ok(())
     }
@@ -722,11 +722,11 @@ fn check_permission(permit: Option<&NativePermit>, candidate: &Candidate) -> Res
     if let Some(permit) = permit {
         permit.check()?;
         if permit.network_id() != candidate.network || !is_udp(candidate.transport) {
-            return Err(Error::Invalid("REBIND_NATIVE_CONTEXT"));
+            return Err(Error::Rebind(RebindError::NativeContext));
         }
         let interface = permit.check_bind(Protocol::Udp, candidate.local_addr)?;
         if candidate.local_interface != interface {
-            return Err(Error::Invalid("REBIND_NATIVE_INTERFACE"));
+            return Err(Error::Rebind(RebindError::NativeInterface));
         }
         if permit.discovery_peers() && candidate.transport == TransportKind::Udp4 {
             permit.check_discovery_peer(Protocol::Udp, candidate.peer, candidate.remote_addr)
@@ -752,7 +752,7 @@ fn is_udp(kind: TransportKind) -> bool {
 }
 
 fn unknown() -> Error {
-    Error::Invalid("UNKNOWN_CANDIDATE")
+    Error::Rebind(RebindError::UnknownCandidate)
 }
 
 fn peer_key(candidate: &Candidate) -> PeerKey {
@@ -1111,17 +1111,17 @@ mod tests {
         // 44 authenticated bytes pay at most 132 probe bytes; anything larger must wait.
         assert!(matches!(
             r.reserve_probe(c.transport, 133, 0),
-            Err(Error::Invalid("REBIND_PROBE_CREDIT"))
+            Err(Error::Rebind(RebindError::ProbeCredit))
         ));
         assert_eq!(r.reserve_probe(c.transport, 100, 0).unwrap().number, 1);
         assert!(matches!(
             r.reserve_probe(c.transport, 33, 0),
-            Err(Error::Invalid("REBIND_PROBE_CREDIT"))
+            Err(Error::Rebind(RebindError::ProbeCredit))
         ));
         assert_eq!(r.reserve_probe(c.transport, 32, 0).unwrap().number, 2);
         assert!(matches!(
             r.reserve_probe(c.transport, 1, 0),
-            Err(Error::Invalid("REBIND_PROBE_CREDIT"))
+            Err(Error::Rebind(RebindError::ProbeCredit))
         ));
         let pending = r.pending(c.transport).unwrap();
         assert_eq!((pending.received_bytes, pending.sent_bytes), (44, 132));
@@ -1134,7 +1134,7 @@ mod tests {
         r.observe(obs(tiny, 1), 0).unwrap();
         assert!(matches!(
             r.reserve_probe(tiny.transport, 4, 0),
-            Err(Error::Invalid("REBIND_PROBE_CREDIT"))
+            Err(Error::Rebind(RebindError::ProbeCredit))
         ));
         r.reserve_probe(tiny.transport, 3, 0).unwrap();
         assert!(matches!(
@@ -1157,7 +1157,7 @@ mod tests {
         r.reserve_probe(id, 10, 1).unwrap();
         assert!(matches!(
             r.reserve_probe(id, 10, 2),
-            Err(Error::Invalid("REBIND_PROBE_LIMIT"))
+            Err(Error::Rebind(RebindError::ProbeLimit))
         ));
         let pending = r.pending(id).unwrap();
         assert_eq!((pending.attempts, pending.sent_bytes), (2, 20));
@@ -1173,11 +1173,11 @@ mod tests {
         assert_eq!(pending.attempts, 2);
         assert!(matches!(
             r.observe(obs(c, 100), 5_000),
-            Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
+            Err(Error::Rebind(RebindError::ChallengeExpired))
         ));
         assert!(matches!(
             r.reserve_probe(id, 1, 5_000),
-            Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
+            Err(Error::Rebind(RebindError::ChallengeExpired))
         ));
     }
 
@@ -1189,13 +1189,13 @@ mod tests {
         collided.remote_addr = addr(9_000);
         assert!(matches!(
             r.observe(obs(collided, 100), 0),
-            Err(Error::Invalid("REBIND_ID_COLLISION"))
+            Err(Error::Rebind(RebindError::IdCollision))
         ));
         let mut changed = c;
         changed.token = [0x99; 16];
         assert!(matches!(
             r.observe(obs(changed, 100), 0),
-            Err(Error::Invalid("REBIND_CONTEXT_CONFLICT"))
+            Err(Error::Rebind(RebindError::ContextConflict))
         ));
         let pending = r.pending(c.transport).unwrap();
         assert_eq!(pending.candidate.remote_addr, c.remote_addr);
@@ -1220,12 +1220,12 @@ mod tests {
         r.observe(obs(challenge(2, 0x22), 100), 0).unwrap();
         assert!(matches!(
             r.observe(obs(challenge(3, 0x22), 100), 0),
-            Err(Error::Invalid("REBIND_PEER_CAPACITY"))
+            Err(Error::Rebind(RebindError::PeerCapacity))
         ));
         r.observe(obs(challenge(4, 0x23), 100), 0).unwrap();
         assert!(matches!(
             r.observe(obs(challenge(5, 0x24), 100), 0),
-            Err(Error::Invalid("REBIND_CAPACITY"))
+            Err(Error::Rebind(RebindError::Capacity))
         ));
         assert_eq!((r.candidate_count(), r.peer_count()), (3, 2));
         // Expiry frees both tables again and leaves nothing behind.
@@ -1251,7 +1251,7 @@ mod tests {
         // A committed peer is never evicted, so a third peer is refused while the table is full.
         assert!(matches!(
             r.observe(obs(challenge(3, 0x24), 1_000), 0),
-            Err(Error::Invalid("REBIND_PEER_CAPACITY"))
+            Err(Error::Rebind(RebindError::PeerCapacity))
         ));
         // The pending peer expires away; the committed one keeps its selection and watermark.
         r.expire(600_000);
@@ -1271,22 +1271,22 @@ mod tests {
         // The challenge deadline is shorter than the candidate deadline.
         assert!(matches!(
             r.reserve_probe(c.transport, 10, 5_000),
-            Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
+            Err(Error::Rebind(RebindError::ChallengeExpired))
         ));
         assert!(matches!(
             r.commit(&c, 5_000),
-            Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
+            Err(Error::Rebind(RebindError::ChallengeExpired))
         ));
         // Pending usability ends at the challenge deadline, not the longer candidate deadline.
         assert_eq!(r.expire(5_000), 1);
         assert_eq!(r.expire(30_000), 0);
         assert!(matches!(
             r.pending(c.transport),
-            Err(Error::Invalid("UNKNOWN_CANDIDATE"))
+            Err(Error::Rebind(RebindError::UnknownCandidate))
         ));
         assert!(matches!(
             r.commit(&c, 30_000),
-            Err(Error::Invalid("UNKNOWN_CANDIDATE"))
+            Err(Error::Rebind(RebindError::UnknownCandidate))
         ));
     }
 
@@ -1307,15 +1307,15 @@ mod tests {
         // Every time-aware entry point agrees before the reaper runs.
         assert!(matches!(
             r.reserve_probe(c.transport, 10, 1_234),
-            Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
+            Err(Error::Rebind(RebindError::ChallengeExpired))
         ));
         assert!(matches!(
             r.validate(&c, 1_234),
-            Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
+            Err(Error::Rebind(RebindError::ChallengeExpired))
         ));
         assert!(matches!(
             r.commit(&c, 1_234),
-            Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"))
+            Err(Error::Rebind(RebindError::ChallengeExpired))
         ));
         assert!(
             r.by_tuple_at(
@@ -1390,11 +1390,11 @@ mod tests {
         r.observe(obs(b, 1_000), 0).unwrap();
         assert!(matches!(
             r.validate(&a, 0),
-            Err(Error::Invalid("REBIND_NO_CHALLENGE"))
+            Err(Error::Rebind(RebindError::NoChallenge))
         ));
         assert!(matches!(
             r.commit(&a, 0),
-            Err(Error::Invalid("REBIND_NO_CHALLENGE"))
+            Err(Error::Rebind(RebindError::NoChallenge))
         ));
         r.reserve_probe(a.transport, 10, 0).unwrap();
         r.reserve_probe(b.transport, 10, 0).unwrap();
@@ -1409,11 +1409,11 @@ mod tests {
         // The losing candidate cannot claim the same generation afterwards.
         assert!(matches!(
             r.commit(&b, 0),
-            Err(Error::Invalid("REBIND_STALE_GENERATION"))
+            Err(Error::Rebind(RebindError::StaleGeneration))
         ));
         assert!(matches!(
             r.reserve_probe(a.transport, 1, 0),
-            Err(Error::Invalid("REBIND_ALREADY_ACTIVE"))
+            Err(Error::Rebind(RebindError::AlreadyActive))
         ));
     }
 
@@ -1435,7 +1435,7 @@ mod tests {
         // a new attempt after the cooldown rather than one packet per direction.
         assert!(matches!(
             r.reserve_probe(b.transport, 10, 500),
-            Err(Error::Invalid("REBIND_COOLDOWN"))
+            Err(Error::Rebind(RebindError::Cooldown))
         ));
         assert_eq!(r.pending(b.transport).unwrap().attempts, 0);
         assert_eq!(
@@ -1450,7 +1450,7 @@ mod tests {
         // Replaying the retired transport's reply cannot come back.
         assert!(matches!(
             r.commit(&a, 2_000),
-            Err(Error::Invalid("REBIND_STALE_GENERATION"))
+            Err(Error::Rebind(RebindError::StaleGeneration))
         ));
     }
 
@@ -1469,7 +1469,7 @@ mod tests {
         r.reserve_probe(stale.transport, 10, 1).unwrap();
         assert!(matches!(
             r.commit(&stale, 1),
-            Err(Error::Invalid("REBIND_STALE_GENERATION"))
+            Err(Error::Rebind(RebindError::StaleGeneration))
         ));
         let mut newer = challenge(3, 0x22);
         newer.generation = 9;
@@ -1621,11 +1621,11 @@ mod tests {
         // A repeat on either socket is already stale for that socket's watermark.
         assert!(matches!(
             r.commit(&a, 1_000),
-            Err(Error::Invalid("REBIND_STALE_GENERATION"))
+            Err(Error::Rebind(RebindError::StaleGeneration))
         ));
         assert!(matches!(
             r.commit(&b, 1_000),
-            Err(Error::Invalid("REBIND_STALE_GENERATION"))
+            Err(Error::Rebind(RebindError::StaleGeneration))
         ));
     }
 
@@ -1641,7 +1641,7 @@ mod tests {
         assert_eq!(r.candidate_count(), 0);
         assert!(matches!(
             r.pending(a.transport),
-            Err(Error::Invalid("UNKNOWN_CANDIDATE"))
+            Err(Error::Rebind(RebindError::UnknownCandidate))
         ));
         assert_eq!(r.invalidate_epoch([0x44; 16]), 0);
         let current = r.current([0x11; 6], [0x22; 32], a.socket).unwrap();
@@ -1654,7 +1654,7 @@ mod tests {
         r.reserve_probe(replay.transport, 10, 30_001).unwrap();
         assert!(matches!(
             r.commit(&replay, 30_001),
-            Err(Error::Invalid("REBIND_STALE_GENERATION"))
+            Err(Error::Rebind(RebindError::StaleGeneration))
         ));
     }
 
@@ -1679,7 +1679,7 @@ mod tests {
         r.reserve_probe(fifth.transport, 10, 0).unwrap();
         assert!(matches!(
             r.commit(&fifth, 0),
-            Err(Error::Invalid("REBIND_PEER_SEAT_CAPACITY"))
+            Err(Error::Rebind(RebindError::PeerSeatCapacity))
         ));
         assert_eq!(r.selections(fifth.network, fifth.peer).count(), 4);
         assert!(r.current(fifth.network, fifth.peer, fifth.socket).is_none());
@@ -1705,7 +1705,7 @@ mod tests {
             r.reserve_probe(extra.transport, 10, 0).unwrap();
             assert!(matches!(
                 r.commit(&extra, 0),
-                Err(Error::Invalid("REBIND_PEER_SEAT_CAPACITY"))
+                Err(Error::Rebind(RebindError::PeerSeatCapacity))
             ));
         }
         assert_eq!(r.max_seats(), 8);
@@ -1725,14 +1725,14 @@ mod tests {
         // Pending candidate: never forgettable.
         assert!(matches!(
             r.forget_peer([0x11; 6], [0x22; 32]),
-            Err(Error::Invalid("REBIND_PEER_STILL_LIVE"))
+            Err(Error::Rebind(RebindError::PeerStillLive))
         ));
         r.reserve_probe(a.transport, 10, 0).unwrap();
         r.commit(&a, 0).unwrap();
         // Active selection: never forgettable.
         assert!(matches!(
             r.forget_peer([0x11; 6], [0x22; 32]),
-            Err(Error::Invalid("REBIND_PEER_STILL_LIVE"))
+            Err(Error::Rebind(RebindError::PeerStillLive))
         ));
         assert_eq!(r.invalidate_peer([0x11; 6], [0x22; 32]), 1);
         // The caller revoked the old authenticated context, so only metadata is left.
@@ -1741,11 +1741,11 @@ mod tests {
         // The old ACK can no longer validate: its candidate and token are gone.
         assert!(matches!(
             r.commit(&a, 1_000),
-            Err(Error::Invalid("UNKNOWN_CANDIDATE"))
+            Err(Error::Rebind(RebindError::UnknownCandidate))
         ));
         assert!(matches!(
             r.validate(&a, 1_000),
-            Err(Error::Invalid("UNKNOWN_CANDIDATE"))
+            Err(Error::Rebind(RebindError::UnknownCandidate))
         ));
         // New admission fits again, and the forgotten peer may reuse its old generation because
         // the watermark is gone; only a fresh id/token pair is required.
@@ -1758,7 +1758,7 @@ mod tests {
         let b = challenge(2, 0x23);
         assert!(matches!(
             r.observe(obs(b, 1_000), 2_000),
-            Err(Error::Invalid("REBIND_PEER_CAPACITY"))
+            Err(Error::Rebind(RebindError::PeerCapacity))
         ));
         assert_eq!(r.peer_count(), 1);
     }

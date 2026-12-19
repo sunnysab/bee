@@ -1,6 +1,7 @@
 //! Simulated claim delivery with real management persistence and address views.
 
 use super::*;
+use bee_core::IpamError;
 use bee_core::management::{
     ALLOCATE_OWN_ADDRESS, GrantCapability, PoolKind, Scope, SetIpPool, principal_id,
 };
@@ -255,7 +256,7 @@ fn preferred_partition(strict_loser: bool) {
     let fallback = if strict_loser {
         assert!(matches!(
             auto(loser, merged),
-            Err(Error::Invalid("MANAGEMENT_PREFERRED_IP_CONFLICT"))
+            Err(Error::Ipam(IpamError::PreferredIpConflict))
         ));
         assert!(!loser.management_plane.as_ref().unwrap().busy);
         None

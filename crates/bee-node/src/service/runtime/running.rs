@@ -31,7 +31,9 @@ impl RetiringProxies {
                 match task.await {
                     Ok(closed) => result = result.and(closed.map_err(Error::from)),
                     Err(_) => {
-                        result = Err(Error::Service(bee_core::ServiceError::ProxyCleanupFailed))
+                        result = Err(Error::ServiceRuntime(
+                            bee_core::ServiceRuntimeError::ProxyCleanupFailed,
+                        ))
                     }
                 }
             } else {
@@ -141,8 +143,8 @@ impl<'a> Running<'a> {
         now: u64,
     ) -> Result<SocketAddr> {
         if !self.host_io {
-            return Err(Error::Service(
-                bee_core::ServiceError::ProxyRequiresHostMode,
+            return Err(Error::ServiceRuntime(
+                bee_core::ServiceRuntimeError::ProxyRequiresHostMode,
             ));
         }
         if self.proxies.len() >= 16 || self.retiring.full() {

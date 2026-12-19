@@ -8,7 +8,7 @@ use crate::RpcFailure;
 use crate::membership::Members;
 use crate::native::{NativePermit, Protocol};
 use crate::transport::TransportKind;
-use crate::{Error, NodeId, Result};
+use crate::{Error, HintError, NodeId, Result, SequenceError};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -268,20 +268,20 @@ impl Directory {
         if let Some(permit) = &self.native
             && claims.network != permit.network_id()
         {
-            return Err(Error::Invalid("NATIVE_NETWORK_MISMATCH"));
+            return Err(Error::Hint(HintError::NetworkMismatch));
         }
         if update.sequence == 0 {
             return Err(Error::Invalid("ZERO_SEQUENCE"));
         }
         if update.expires <= wall {
-            return Err(Error::Invalid("HINT_EXPIRED"));
+            return Err(Error::Hint(HintError::Expired));
         }
         let remaining = update.expires - wall;
         if remaining > TTL_MAX {
-            return Err(Error::Invalid("HINT_TTL_TOO_LONG"));
+            return Err(Error::Hint(HintError::TtlTooLong));
         }
         if update.hints.len() > MAX_HINTS {
-            return Err(Error::Invalid("TOO_MANY_HINTS"));
+            return Err(Error::Hint(HintError::TooMany));
         }
         let now = now.max(self.clock);
         self.clock = now;
@@ -305,10 +305,10 @@ impl Directory {
         let deadline = now.saturating_add(remaining.saturating_mul(1000));
         if let Some(peer) = self.peers.get_mut(&update.peer) {
             match update.sequence.cmp(&peer.sequence) {
-                Ordering::Less => return Err(Error::Invalid("STALE_SEQUENCE")),
+                Ordering::Less => return Err(Error::Sequence(SequenceError::StaleSequence)),
                 Ordering::Equal => {
                     if peer.expires != update.expires || peer.hints != hints {
-                        return Err(Error::Invalid("SEQUENCE_CONFLICT"));
+                        return Err(Error::Sequence(SequenceError::SequenceConflict));
                     }
                     // Idempotent replay: deadline and attempt credit stay untouched.
                     return Ok(false);
@@ -324,7 +324,7 @@ impl Directory {
             }
         }
         if self.peers.len() >= MAX_PEERS {
-            return Err(Error::Invalid("DIRECTORY_FULL"));
+            return Err(Error::Hint(HintError::DirectoryFull));
         }
         self.peers.insert(
             update.peer,
@@ -943,7 +943,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             directory.update(native_update(peer, wall, vec![]), &other, wall, 0),
-            Err(Error::Invalid("NATIVE_NETWORK_MISMATCH"))
+            Err(Error::Hint(HintError::NetworkMismatch))
         ));
         assert_eq!(directory.resources(), (0, 0));
         // Directory metadata operations do not spend wire-control tokens.
@@ -1149,13 +1149,13 @@ mod tests {
         expired.expires = 1000;
         assert!(matches!(
             directory.update(expired, &members, 1000, 0),
-            Err(Error::Invalid("HINT_EXPIRED"))
+            Err(Error::Hint(HintError::Expired))
         ));
         let mut too_long = update(peer, 2, vec![]);
         too_long.expires = 1000 + TTL_MAX + 1;
         assert!(matches!(
             directory.update(too_long, &members, 1000, 0),
-            Err(Error::Invalid("HINT_TTL_TOO_LONG"))
+            Err(Error::Hint(HintError::TtlTooLong))
         ));
         // Five hints, a wildcard address, a port-0 hint, a wrong transport family.
         let five: Vec<EndpointHint> = (1..=5)
@@ -1163,7 +1163,7 @@ mod tests {
             .collect();
         assert!(matches!(
             directory.update(update(peer, 2, five), &members, 1000, 0),
-            Err(Error::Invalid("TOO_MANY_HINTS"))
+            Err(Error::Hint(HintError::TooMany))
         ));
         // A globally routable address is an ordinary hint; only its shape can refuse it.
         assert!(
@@ -1254,7 +1254,7 @@ mod tests {
         expired.expires = 1000;
         assert!(matches!(
             directory.update(expired, &members, 1000, 0),
-            Err(Error::Invalid("HINT_EXPIRED"))
+            Err(Error::Hint(HintError::Expired))
         ));
         let stale = update(
             peer,
@@ -1263,13 +1263,13 @@ mod tests {
         );
         assert!(matches!(
             directory.update(stale, &members, 1000, 0),
-            Err(Error::Invalid("STALE_SEQUENCE"))
+            Err(Error::Sequence(SequenceError::StaleSequence))
         ));
         let mut conflicting = first.clone();
         conflicting.expires = 1029;
         assert!(matches!(
             directory.update(conflicting, &members, 1000, 0),
-            Err(Error::Invalid("SEQUENCE_CONFLICT"))
+            Err(Error::Sequence(SequenceError::SequenceConflict))
         ));
 
         // Three attempts for the only hint, at least 2000 ms apart.
@@ -1472,7 +1472,7 @@ mod tests {
         };
         assert!(matches!(
             directory.update(probe(1, vec![]), &members, 1060, 29_999),
-            Err(Error::Invalid("DIRECTORY_FULL"))
+            Err(Error::Hint(HintError::DirectoryFull))
         ));
 
         // Expiry first drops the stale entries, then a freed slot accepts the peer.

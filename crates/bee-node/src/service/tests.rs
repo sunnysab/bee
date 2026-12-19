@@ -1,6 +1,7 @@
 //! Opt-in Node integration checks. These are real loopback CONTROL/Noise, not physical evidence.
 use super::*;
 use crate::autonomy::tests::Lab;
+use crate::telemetry::DropReason;
 use bee_core::RpcFailure;
 use bee_core::service::policy::Effect;
 const WALL: u64 = 1000;
@@ -1151,7 +1152,12 @@ fn empty_grant_is_rejected_before_persist_or_conflicting_with_a_valid_grant() {
             WALL + 2,
             2000
         )),
-        Err(Error::Invalid("BAD_GRANT_COUNT"))
+        Err(Error::Grant(bee_core::GrantError::Decode(
+            bee_core::DecodeError::OutOfRange {
+                field: "capability count",
+                actual: 0
+            }
+        )))
     ));
     assert_eq!(
         lab.nodes[0]
@@ -1477,7 +1483,7 @@ fn saturated_registry_persists_anchored_revocation_and_endpoint_floor_across_res
     assert_eq!(registry.endpoint_restrictions(target, 8080), vec![service]);
     assert!(matches!(
         node.receive_service_record(target, &stale.encode().unwrap(), None, wall, now),
-        Err(Error::Invalid("STALE_SEQUENCE"))
+        Err(Error::Service(bee_core::ServiceError::StaleSequence))
     ));
     assert!(
         node.service_candidates(service, wall, now)
@@ -1737,7 +1743,7 @@ fn removing_a_delegate_cancels_only_its_intent_without_blocking_control_propagat
         lab.nodes[1]
             .stats
             .drop_reasons
-            .get("INSTANCE_NOT_DELEGATED")
+            .get(&DropReason::Unauthorized)
             .copied()
             .unwrap_or(0),
         0
@@ -2565,8 +2571,8 @@ fn guest_bundle_is_pinned_minimal_and_excludes_unrelated_directory_facts() {
     leaking["policies"].as_array_mut().unwrap().push(serde_json::json!({"record":super::runtime::hex(&extra.record.encode().unwrap()),"ticket":super::runtime::hex(&extra.ticket.encode().unwrap()),"expired":extra.expired,"historical":extra.historical}));
     assert!(matches!(
         Proof::read(&leaking, net, roots, guest.public(), WALL + 3, 3500),
-        Err(Error::Service(
-            bee_core::ServiceError::GuestUnrelatedPolicyDisclosure
+        Err(Error::Guest(
+            bee_core::GuestError::UnrelatedPolicyDisclosure
         ))
     ));
 }
@@ -3341,15 +3347,15 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
     }
     assert!(matches!(
         lab.nodes[1].guest_initial(peer, &frame(&first, retry.cookie), wall, now),
-        Err(Error::Service(
-            bee_core::ServiceError::ConsentRevisionConflictOrStale
+        Err(Error::Guest(
+            bee_core::GuestError::ConsentRevisionConflictOrStale
         ))
     ));
     reopen_service(&mut lab.nodes[1], &lab.dir.join("service-1"), wall, now);
     assert!(matches!(
         lab.nodes[1].guest_initial(peer, &frame(&first, retry.cookie), wall, now),
-        Err(Error::Service(
-            bee_core::ServiceError::ConsentRevisionConflictOrStale
+        Err(Error::Guest(
+            bee_core::GuestError::ConsentRevisionConflictOrStale
         ))
     ));
     assert_eq!(

@@ -2,6 +2,7 @@
 use crate::{
     Node,
     experiment::{WALL, path, pump, session, setup_hop},
+    telemetry::DropReason,
 };
 use bee_wire::DataHeader;
 
@@ -60,7 +61,7 @@ fn path_budget_is_immutable_and_each_hop_rejects_an_oversized_proposal() {
     pump(&mut nodes, 1_000).unwrap();
     assert!(!nodes[0].is_active(rejected, 1_000));
     assert_eq!(
-        nodes[1].stats.drop_reasons.get("PATH_MTU_EXCEEDED"),
+        nodes[1].stats.drop_reasons.get(&DropReason::Transport),
         Some(&1)
     );
     assert_eq!(nodes[1].resources().paths, 0);
@@ -113,7 +114,9 @@ fn missing_either_endpoint_capability_refuses_fragmentation_in_both_directions()
         for (index, path) in [(0, ab), (1, ba)] {
             assert!(matches!(
                 nodes[index].send_packet(path, &ip(1280, true), 8, None, 0),
-                Err(bee_core::Error::Invalid("FRAGMENTATION_NOT_NEGOTIATED"))
+                Err(bee_core::Error::Session(
+                    bee_core::SessionError::FragmentationNotNegotiated
+                ))
             ));
         }
         let small = ip(40, true);

@@ -79,7 +79,9 @@ fn describe(error: &Error) -> Value {
         Error::Wire(_) => json!({ "code": "WIRE" }),
         Error::Control(_) => json!({ "code": "CONTROL" }),
         Error::Noise(_) => json!({ "code": "NOISE" }),
-        _ => json!({ "code": error.code() }),
+        Error::Invalid(code) => json!({ "code": code }),
+        Error::Rpc(failure) => json!({ "code": failure.reason() }),
+        _ => json!({ "code": "ERROR" }),
     }
 }
 

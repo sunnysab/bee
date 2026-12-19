@@ -572,7 +572,10 @@ mod tests {
 
         fs::write(&ticket_path, &encoded[..encoded.len() - 1]).unwrap();
         let error = parse_entry(Path::new("home.toml"), entry.as_bytes()).unwrap_err();
-        assert_eq!(error.to_string(), "invalid ticket: BAD_TICKET_LENGTH");
+        assert_eq!(
+            error.to_string(),
+            "invalid ticket: The ticket length is invalid"
+        );
 
         let mut bad_magic = encoded;
         bad_magic[0] ^= 1;

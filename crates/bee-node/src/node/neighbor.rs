@@ -452,7 +452,7 @@ impl Node {
             wall,
         )?;
         if bytes.len() != usize::from(len) {
-            return Err(Error::Invalid("CONTROL_TOO_LARGE"));
+            return Err(Error::ControlState(bee_core::ControlStateError::TooLarge));
         }
         let packet = Datagram {
             next: challenge.peer,
@@ -482,11 +482,11 @@ impl Node {
     pub(super) fn control_frame_len(&self, payload: &Payload) -> Result<u16> {
         let body = bee_core::control::BODY_MIN
             .checked_add(payload.encode()?.len())
-            .ok_or(Error::Invalid("CONTROL_TOO_LARGE"))?;
+            .ok_or(Error::ControlState(bee_core::ControlStateError::TooLarge))?;
         let total = bee_core::control::HEADER
             .checked_add(body)
-            .ok_or(Error::Invalid("CONTROL_TOO_LARGE"))?;
-        u16::try_from(total).map_err(|_| Error::Invalid("CONTROL_TOO_LARGE"))
+            .ok_or(Error::ControlState(bee_core::ControlStateError::TooLarge))?;
+        u16::try_from(total).map_err(|_| Error::ControlState(bee_core::ControlStateError::TooLarge))
     }
 
     /// Times out candidates and retransmits cached probes with the identical signed bytes, charging
@@ -548,7 +548,7 @@ impl Node {
         let challenge = pending.challenge;
         let Ok(binding) = self.path_runtime.paths.labels.get(challenge.label).cloned() else {
             self.stats.rebind_rejected += 1;
-            return Err(Error::Invalid("REBIND_CONTEXT_STALE"));
+            return Err(Error::Rebind(bee_core::RebindError::ContextStale));
         };
         let usable = binding.scope == SessionScope::Member(self.trust.network)
             && matches!(binding.state, LabelState::Active | LabelState::Draining)

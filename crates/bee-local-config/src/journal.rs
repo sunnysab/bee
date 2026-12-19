@@ -75,7 +75,7 @@ fn decode(prefix: &[u8], bytes: &[u8]) -> Result<(u64, u64)> {
     let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
     let next = u64::from_be_bytes(bytes[8..16].try_into().expect("fixed slot"));
     if next == 0 || slot(prefix, generation, next) != bytes {
-        return Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"));
+        return Err(Error::Store(StoreError::SequenceJournalCorrupt));
     }
     Ok((generation, next))
 }
@@ -195,7 +195,7 @@ impl Journal {
             match options().open(path) {
                 Ok(file) => (file, false),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"));
+                    return Err(Error::Store(StoreError::SequenceJournalRequired));
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -203,7 +203,7 @@ impl Journal {
         #[cfg(windows)]
         let (mut file, created, directory) = windows_open(path, allow_create, &expected)?;
         file.try_lock()
-            .map_err(|_| Error::Invalid("SEQUENCE_JOURNAL_LOCKED"))?;
+            .map_err(|_| Error::Store(StoreError::SequenceJournalLocked))?;
         #[cfg(unix)]
         let metadata = file.metadata()?;
         // SAFETY: geteuid has no arguments and only returns the current effective uid.
@@ -214,7 +214,7 @@ impl Journal {
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o077 != 0
         {
-            return Err(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"));
+            return Err(Error::Store(StoreError::UnsafeSequenceJournal));
         }
         #[cfg(unix)]
         if created {
@@ -231,26 +231,26 @@ impl Journal {
         }
         let length = file.metadata()?.len();
         if length < 6 {
-            return Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"));
+            return Err(Error::Store(StoreError::SequenceJournalCorrupt));
         }
         file.seek(SeekFrom::Start(0))?;
         let mut header = [0; 6];
         file.read_exact(&mut header)?;
         if header != expected[..6] {
-            return Err(Error::Invalid(if member {
-                "MEMBER_STATE_FORMAT_INCOMPATIBLE"
+            return Err(Error::Store(if member {
+                StoreError::MemberStateFormatIncompatible
             } else {
-                "SEQUENCE_JOURNAL_FORMAT_INCOMPATIBLE"
+                StoreError::SequenceJournalFormatIncompatible
             }));
         }
         if length != (expected.len() + 2 * SLOT) as u64 {
-            return Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"));
+            return Err(Error::Store(StoreError::SequenceJournalCorrupt));
         }
         let mut prefix = vec![0; expected.len()];
         prefix[..6].copy_from_slice(&header);
         file.read_exact(&mut prefix[6..])?;
         if prefix[6..PREFIX] != expected[6..PREFIX] {
-            return Err(Error::Invalid("SEQUENCE_JOURNAL_CONTEXT"));
+            return Err(Error::Store(StoreError::SequenceJournalContext));
         }
         if prefix[PREFIX..] != expected[PREFIX..] {
             return Err(Error::Store(StoreError::ManagementBindingConflict));
@@ -265,7 +265,7 @@ impl Journal {
             || newer.1 < older.1
             || (newer.1 == older.1 && !initial)
         {
-            return Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"));
+            return Err(Error::Store(StoreError::SequenceJournalCorrupt));
         }
         Ok(Self {
             file,
@@ -292,7 +292,7 @@ impl Journal {
     /// Persists a new upper bound before releasing the range. Failed/unused leases never rewind.
     pub fn reserve(&mut self, count: u64) -> Result<Range<u64>> {
         if self.poisoned {
-            return Err(Error::Invalid("SEQUENCE_JOURNAL_POISONED"));
+            return Err(Error::Store(StoreError::SequenceJournalPoisoned));
         }
         if count == 0 || count > MAX_RESERVATION {
             return Err(Error::Invalid("BAD_SEQUENCE_RESERVATION"));
@@ -300,7 +300,7 @@ impl Journal {
         let end = self
             .next
             .checked_add(count)
-            .ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?;
+            .ok_or(Error::Store(StoreError::SequenceExhausted))?;
         let range = self.next..end;
         self.persist(end)?;
         Ok(range)
@@ -309,13 +309,13 @@ impl Journal {
     /// Reserve one sequence at or beyond an independently verified committed floor.
     pub fn reserve_at_least(&mut self, floor: u64) -> Result<u64> {
         if self.poisoned {
-            return Err(Error::Invalid("SEQUENCE_JOURNAL_POISONED"));
+            return Err(Error::Store(StoreError::SequenceJournalPoisoned));
         }
         let sequence = self.next.max(floor);
         self.persist(
             sequence
                 .checked_add(1)
-                .ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?,
+                .ok_or(Error::Store(StoreError::SequenceExhausted))?,
         )?;
         Ok(sequence)
     }
@@ -324,7 +324,7 @@ impl Journal {
         let generation = self
             .generation
             .checked_add(1)
-            .ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?;
+            .ok_or(Error::Store(StoreError::SequenceExhausted))?;
         let inactive = 1 - self.active;
         let bytes = slot(&self.prefix, generation, next);
         self.poisoned = true;
@@ -350,19 +350,19 @@ fn windows_open(
     use std::{ffi::OsStr, io};
     let parent = path
         .parent()
-        .ok_or(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"))?;
+        .ok_or(Error::Store(StoreError::UnsafeSequenceJournal))?;
     let name = path
         .file_name()
-        .ok_or(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"))?;
+        .ok_or(Error::Store(StoreError::UnsafeSequenceJournal))?;
     let directory = ProtectedDir::open(parent)?;
     let existing = || {
         directory.open_file(name, true).map_err(|error| {
             if error.raw_os_error()
                 == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
             {
-                Error::Invalid("SEQUENCE_JOURNAL_LOCKED")
+                Error::Store(StoreError::SequenceJournalLocked)
             } else if error.kind() == io::ErrorKind::NotFound {
-                Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")
+                Error::Store(StoreError::SequenceJournalRequired)
             } else {
                 error.into()
             }
@@ -370,7 +370,7 @@ fn windows_open(
     };
     match existing() {
         Ok(file) => Ok((file, false, directory)),
-        Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")) if allow_create => {
+        Err(Error::Store(StoreError::SequenceJournalRequired)) if allow_create => {
             let nonce: [u8; 16] = bee_core::random()?;
             let staging = format!("bee-journal-{:032x}.staging", u128::from_be_bytes(nonce));
             let mut file = directory.create_staging_file(OsStr::new(&staging))?;
@@ -429,7 +429,7 @@ mod windows_tests {
         ));
         assert!(matches!(
             Journal::open(&path, [1; 6], [2; 32]),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_FORMAT_INCOMPATIBLE"))
+            Err(Error::Store(StoreError::SequenceJournalFormatIncompatible))
         ));
         drop(protected);
         fs::remove_dir_all(dir).unwrap();
@@ -450,7 +450,7 @@ mod windows_tests {
             .unwrap();
         assert!(matches!(
             Journal::open_existing(&path, [1; 6], [2; 32]),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+            Err(Error::Store(StoreError::SequenceJournalRequired))
         ));
         let mut journal = Journal::open(&path, [1; 6], [2; 32]).unwrap();
         assert!(journal.was_created());
@@ -472,7 +472,7 @@ mod windows_tests {
         drop(file);
         assert!(matches!(
             Journal::open(&path, [1; 6], [2; 32]),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
+            Err(Error::Store(StoreError::SequenceJournalCorrupt))
         ));
         let mut file = protected.open_file(OsStr::new("sequence"), true).unwrap();
         file.set_len((LENGTH - 1) as u64).unwrap();
@@ -482,7 +482,7 @@ mod windows_tests {
         drop(file);
         assert!(matches!(
             Journal::open(&path, [1; 6], [2; 32]),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
+            Err(Error::Store(StoreError::SequenceJournalCorrupt))
         ));
         drop(protected);
         fs::remove_dir_all(dir).unwrap();
@@ -509,7 +509,7 @@ mod tests {
         let path = t.path();
         assert!(matches!(
             Journal::open_existing(&path, [1; 6], [2; 32]),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+            Err(Error::Store(StoreError::SequenceJournalRequired))
         ));
         assert_eq!(
             std::fs::symlink_metadata(&path).unwrap_err().kind(),
@@ -555,12 +555,12 @@ mod tests {
         let journal = Journal::open(&path, [1; 6], [2; 32]).unwrap();
         assert!(matches!(
             Journal::open_existing(&path, [1; 6], [2; 32]),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_LOCKED"))
+            Err(Error::Store(StoreError::SequenceJournalLocked))
         ));
         drop(journal);
         assert!(matches!(
             Journal::open_existing(&path, [3; 6], [2; 32]),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_CONTEXT"))
+            Err(Error::Store(StoreError::SequenceJournalContext))
         ));
         let link = t.0.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
@@ -570,13 +570,13 @@ mod tests {
             .unwrap();
         assert!(!matches!(
             existing_error,
-            Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")
+            Error::Store(StoreError::SequenceJournalRequired)
         ));
         assert_eq!(existing_error.to_string(), original_error.to_string());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
             Journal::open_existing(&path, [1; 6], [2; 32]),
-            Err(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"))
+            Err(Error::Store(StoreError::UnsafeSequenceJournal))
         ));
     }
     #[test]
@@ -600,12 +600,12 @@ mod tests {
         let held = Journal::open(&path, [1; 6], [2; 32]).unwrap();
         assert!(matches!(
             Journal::open(&path, [1; 6], [2; 32]),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_LOCKED"))
+            Err(Error::Store(StoreError::SequenceJournalLocked))
         ));
         drop(held);
         assert!(matches!(
             Journal::open(&path, [3; 6], [2; 32]),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_CONTEXT"))
+            Err(Error::Store(StoreError::SequenceJournalContext))
         ));
         assert!(Journal::open(&path, [1; 6], [3; 32]).is_err());
     }
@@ -623,7 +623,7 @@ mod tests {
             std::fs::write(&path, bad).unwrap();
             assert!(matches!(
                 Journal::open(&path, [1; 6], [2; 32]),
-                Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
+                Err(Error::Store(StoreError::SequenceJournalCorrupt))
             ));
         }
         std::fs::write(&path, []).unwrap();
@@ -659,7 +659,7 @@ mod tests {
             std::fs::write(&path, &bytes).unwrap();
             assert!(matches!(
                 Journal::open_member(&path, [1; 6], [2; 32], true, &config),
-                Err(Error::Invalid("MEMBER_STATE_FORMAT_INCOMPATIBLE"))
+                Err(Error::Store(StoreError::MemberStateFormatIncompatible))
             ));
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
@@ -708,7 +708,7 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             assert!(matches!(
                 Journal::open_member(&path, [1; 6], [2; 32], false, &config),
-                Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
+                Err(Error::Store(StoreError::SequenceJournalCorrupt))
             ));
         }
         for (newer, older) in [((3, 11), (2, 11)), ((3, 10), (2, 11)), ((4, 12), (2, 11))] {
@@ -718,7 +718,7 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             assert!(matches!(
                 Journal::open_member(&path, [1; 6], [2; 32], false, &config),
-                Err(Error::Invalid("SEQUENCE_JOURNAL_CORRUPT"))
+                Err(Error::Store(StoreError::SequenceJournalCorrupt))
             ));
         }
     }
@@ -734,7 +734,7 @@ mod tests {
         assert!(matches!(journal.reserve(1), Err(Error::Io(_))));
         assert!(matches!(
             journal.reserve(1),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_POISONED"))
+            Err(Error::Store(StoreError::SequenceJournalPoisoned))
         ));
     }
 
@@ -750,7 +750,7 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
             Journal::open(&path, [1; 6], [2; 32]),
-            Err(Error::Invalid("UNSAFE_SEQUENCE_JOURNAL"))
+            Err(Error::Store(StoreError::UnsafeSequenceJournal))
         ));
     }
 }

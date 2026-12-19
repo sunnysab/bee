@@ -658,7 +658,7 @@ pub(crate) fn peering_status(
             let mut mapping = PeeringMapping {
                 role: status.role,
                 handshake: status.handshake,
-                last_rejection: status.last_rejection.map(str::to_owned),
+                last_rejection: status.last_rejection,
                 traffic: status.traffic.map(|traffic| traffic.status()),
                 control: status.control.map(|control| control.status()),
                 ..PeeringMapping::member(route)
@@ -1024,7 +1024,7 @@ async fn serve_config(
             None => Bridge::default(),
         };
         let guest = guest.map(|(bind, budget)| {
-            let policy = guest_policy.ok_or(Error::Service(bee_core::ServiceError::GuestHostRequiresHostMode))?;
+            let policy = guest_policy.ok_or(Error::Guest(bee_core::GuestError::HostRequiresHostMode))?;
             super::guest::member::Member::open(node, bind, budget, policy)
         }).transpose()?;
         Ok((bridge, guest))
@@ -1050,7 +1050,7 @@ async fn serve_config(
         let prepared: Result<bool> = async {
             loop {
                 if Instant::now() >= deadline {
-                    return Err(Error::Service(bee_core::ServiceError::ConnectivityStartupTimeout));
+                    return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::StartupTimeout));
                 }
                 let now = host_start.elapsed().as_millis() as u64;
                 let wall = wall()?;
@@ -1112,8 +1112,7 @@ async fn serve_config(
             }
         },
     };
-    let result: Result<()> = async {
-    // Defer optional I/O until transports open, and keep failed starts inside backend cleanup.
+    let result: Result<()> = async {    // Defer optional I/O until transports open, and keep failed starts inside backend cleanup.
     let now = start.elapsed().as_millis() as u64;
     if host_mode && !node.transports.tcp_only && node.native_io.native.is_none() {
         node.crypto = std::sync::Arc::new(crate::crypto::Workers::new()?);
@@ -1250,7 +1249,7 @@ async fn serve_config(
             connectivity.poll(&mut node, now)?;
             node.check_host_routes()?;
             if node.native_io.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
-                return Err(Error::Service(bee_core::ServiceError::NativeCapabilityClosed));
+                return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::NativeCapabilityClosed));
             }
             if node.management_pending() || node.service_pending() {
                 pause_proxies(&proxies, &exposures);
@@ -1326,7 +1325,7 @@ async fn serve_config(
                 let input = match queued_command.take().map(Ok).unwrap_or_else(|| inputs.receiver.try_recv()) {
                     Ok(Some(input)) => input,
                     Err(mpsc::error::TryRecvError::Empty) => break,
-                    _ => return Err(Error::Service(bee_core::ServiceError::ControlListenerStopped)),
+                    _ => return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::ListenerStopped)),
                 };
                 let super::control::Request { bytes, reply, admin, mut subscription } = input;
                 // 订阅连接的内部动作先于 envelope 解析：它只由本机已认证连接构造，
@@ -2391,7 +2390,7 @@ mod tests {
         // 一、空目录：缺成员序号日志，先于授权 floor 与 Service 检查拒绝。
         assert!(matches!(
             run_userspace(&path, None),
-            Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED"))
+            Err(Error::Store(bee_core::StoreError::SequenceJournalRequired))
         ));
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
 
@@ -2409,7 +2408,9 @@ mod tests {
         let pristine = std::fs::read(&sequence).unwrap();
         assert!(matches!(
             run_userspace(&path, None),
-            Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"))
+            Err(Error::Store(
+                bee_core::StoreError::AuthorizationStoreRequired
+            ))
         ));
         assert!(!authorization.exists());
         assert_eq!(std::fs::read(&sequence).unwrap(), pristine);
@@ -2811,8 +2812,8 @@ mod tests {
         let valid = serde_json::json!({"op":"dht_seeds_refresh"});
         assert!(matches!(
             super::dht_seeds_refresh_command(node, &valid),
-            Err(bee_core::Error::Connectivity(
-                bee_core::ConnectivityError::DiscoveryDisabled
+            Err(bee_core::Error::Discovery(
+                bee_core::DiscoveryError::Disabled
             ))
         ));
     }
@@ -3109,8 +3110,8 @@ mod tests {
         ));
         assert!(matches!(
             first_start(&directory),
-            Err(Error::Service(
-                bee_core::ServiceError::MemberRestoreRequired
+            Err(Error::ServiceRuntime(
+                bee_core::ServiceRuntimeError::MemberRestoreRequired
             ))
         ));
         assert_eq!(std::fs::read(&target).unwrap(), b"unrelated");

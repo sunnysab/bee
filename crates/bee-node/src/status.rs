@@ -838,7 +838,7 @@ pub(crate) fn connectivity_summary(
                 at_ms: event.at_ms,
                 stage: event.stage.to_owned(),
                 verified: event.verified,
-                error: event.error.map(str::to_owned),
+                error: event.error.clone(),
             })
             .collect(),
         stun: node

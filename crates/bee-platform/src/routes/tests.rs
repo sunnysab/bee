@@ -249,7 +249,7 @@ fn desired_rejects_overlap_and_oversized_sets() {
     };
     assert!(matches!(
         over.validate(),
-        Err(Error::Invalid("OWNED_ROUTES_TOO_LARGE"))
+        Err(Error::Host(HostError::OwnedRoutesTooLarge))
     ));
     let routes = Desired {
         version: 1,

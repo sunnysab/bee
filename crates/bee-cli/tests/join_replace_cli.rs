@@ -156,7 +156,7 @@ fn node_config_selects_local_filename_and_keeps_legacy_config_intact() {
     assert_eq!(mode(&path), 0o600);
     let original = fs::read_to_string(&path).unwrap();
     assert!(original.contains("不随治理在网络内同步"));
-    assert!(rejected(lab.join(&[flag])).ends_with("JOIN_CONFIG_EXISTS"));
+    assert!(rejected(lab.join(&[flag])).ends_with("The join configuration already exists"));
     success(lab.join(&[]));
     let legacy = fs::read(lab.config()).unwrap();
     let mut flags = bind_flags(&[OTHER_BIND]);
@@ -182,7 +182,10 @@ fn join_and_replace_config_use_all_overrides_in_order() {
         let mut duplicate = bind_flags(&[OTHER_BIND, OTHER_BIND]);
         duplicate.push(OsStr::new("--replace-config"));
         let error = rejected(lab.join(&duplicate));
-        assert!(error.ends_with("JOIN_BIND_ADDRESS"), "{error}");
+        assert!(
+            error.ends_with("The join bind address is invalid"),
+            "{error}"
+        );
         let previous = lab.device.join("member.toml.previous");
         assert!(!previous.exists());
         assert_eq!(fs::read(lab.config()).unwrap(), old);
@@ -208,7 +211,10 @@ fn join_inherits_profile_binds_and_refuses_duplicate_profiles_even_with_override
         toml_edit::ser::to_string(&profile).unwrap().as_bytes(),
     );
     let error = rejected(lab.join(&bind_flags(&binds)));
-    assert!(error.ends_with("BAD_NETWORK_PROFILE_BIND"), "{error}");
+    assert!(
+        error.ends_with("The network profile bind addresses are invalid"),
+        "{error}"
+    );
     profile["bind"] = json!(binds);
     rewrite(
         &lab.profile,
@@ -220,7 +226,10 @@ fn join_inherits_profile_binds_and_refuses_duplicate_profiles_even_with_override
         &[binds[0], binds[1], binds[2], binds[3], "192.168.50.6:47817"][..],
     ] {
         let error = rejected(lab.join(&bind_flags(invalid)));
-        assert!(error.ends_with("JOIN_BIND_ADDRESS"), "{error}");
+        assert!(
+            error.ends_with("The join bind address is invalid"),
+            "{error}"
+        );
         assert!(!lab.config().exists());
         assert!(!lab.device.join("state").exists());
     }
@@ -245,7 +254,10 @@ fn replace_config_keeps_the_old_document_and_the_whole_state_directory() {
 
     // 同样的绑定改动，省略开关时不能覆盖也不能创建备份。
     let error = rejected(lab.join(&[OsStr::new("--bind"), OsStr::new(OTHER_BIND)]));
-    assert!(error.ends_with("JOIN_CONFIG_EXISTS"), "{error}");
+    assert!(
+        error.ends_with("The join configuration already exists"),
+        "{error}"
+    );
     assert_eq!(old, fs::read(&config_path).unwrap());
     assert!(!previous.exists());
     assert_eq!(before_state, state_snapshot(&state));
@@ -289,7 +301,10 @@ fn replace_config_keeps_the_old_document_and_the_whole_state_directory() {
 
     // 第二次改写被拒：不会覆盖上一份证据，也不会改动当前文档。
     let error = rejected(lab.replace(BIND));
-    assert!(error.ends_with("JOIN_CONFIG_EXISTS"), "{error}");
+    assert!(
+        error.ends_with("The join configuration already exists"),
+        "{error}"
+    );
     assert_eq!(new, fs::read(&config_path).unwrap());
     assert_eq!(old, fs::read(&previous).unwrap());
 }
@@ -306,7 +321,10 @@ fn the_switch_keeps_every_existing_check() {
         &ticket(&lab.authority, identity.public(), true),
     );
     let error = rejected(lab.replace(OTHER_BIND));
-    assert!(error.ends_with("JOIN_TICKET_MISMATCH"), "{error}");
+    assert!(
+        error.ends_with("The invitation does not match the member or network"),
+        "{error}"
+    );
     assert_eq!(before, fs::read(lab.config()).unwrap());
     assert!(!lab.device.join("member.toml.previous").exists());
     // 通配、组播和端口 0 名不到任何单个本机地址，仍然被拒；公网单播不在这个列表里。
@@ -321,7 +339,10 @@ fn the_switch_keeps_every_existing_check() {
         "172.29.0.1:0",
     ] {
         let error = rejected(lab.replace(bind));
-        assert!(error.ends_with("JOIN_BIND_ADDRESS"), "{bind}: {error}");
+        assert!(
+            error.ends_with("The join bind address is invalid"),
+            "{bind}: {error}"
+        );
         assert_eq!(before, fs::read(lab.config()).unwrap(), "{bind}");
         assert!(!lab.device.join("member.toml.previous").exists(), "{bind}");
     }
@@ -371,7 +392,10 @@ fn a_legacy_loopback_scope_label_still_constrains_the_address() {
         toml_edit::ser::to_string(&value).unwrap().as_bytes(),
     );
     let error = rejected(lab.join(&[OsStr::new("--bind"), OsStr::new("203.0.113.7:47817")]));
-    assert!(error.ends_with("JOIN_BIND_ADDRESS"), "{error}");
+    assert!(
+        error.ends_with("The join bind address is invalid"),
+        "{error}"
+    );
     assert!(!lab.config().exists());
     // 同一份 profile 里 loopback 地址照旧接受。
     success(lab.join(&[OsStr::new("--bind"), OsStr::new("127.0.0.1:47817")]));

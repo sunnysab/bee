@@ -27,20 +27,6 @@ fn log_rejected(field: Option<&str>, reason: &str) {
     });
 }
 
-fn error_code(error: &Error) -> &'static str {
-    match error {
-        Error::Governance(_)
-        | Error::Capacity(_)
-        | Error::Identifier(_)
-        | Error::Invalid(_)
-        | Error::Host(_)
-        | Error::Store(_)
-        | Error::Transport(_)
-        | Error::Rpc(_) => error.code(),
-        _ => "CONFIG_RELOAD_FAILED",
-    }
-}
-
 fn patch_field(patch: &Value) -> Option<String> {
     let fields = patch.as_object()?;
     if fields.len() != 1 {
@@ -426,7 +412,7 @@ impl Reload {
         self.apply_inner(generation, patch, durable, context)
             .inspect_err(|error| {
                 let field = patch_field(patch);
-                log_rejected(field.as_deref(), error_code(error));
+                log_rejected(field.as_deref(), &error.to_string());
             })
     }
 
@@ -516,7 +502,7 @@ impl Reload {
             Err(error) => {
                 log_rejected(
                     changed_field(&prepared.candidate.changes),
-                    error_code(&error),
+                    &error.to_string(),
                 );
                 if matches!(error, Error::Rpc(RpcFailure::StaleVersion)) {
                     self.source_changed = true;
@@ -586,7 +572,7 @@ impl Reload {
         if let Some((policy, authority)) = candidate.path_policy.take()
             && let Err(error) = node.set_path_policy(policy, authority, context.wall, context.now)
         {
-            log_rejected(changed_field(&candidate.changes), error_code(&error));
+            log_rejected(changed_field(&candidate.changes), &error.to_string());
             status["state"] = json!("blocked");
             status["error"] = json!(error.to_string());
             status["generation"] = json!(self.generation.to_string());

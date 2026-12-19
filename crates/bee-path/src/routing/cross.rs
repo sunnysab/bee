@@ -23,10 +23,10 @@ impl Planner {
         constraints: PlanConstraints,
     ) -> Result<Vec<CrossPlannedRoute>> {
         if source == [0; 32] || target == [0; 32] {
-            return Err(Error::Path(bee_core::PathError::BadEndpoint));
+            return Err(Error::Invalid("BAD_ENDPOINT"));
         }
         if source == target {
-            return Err(Error::Path(bee_core::PathError::SelfPath));
+            return Err(Error::Invalid("SELF_PATH"));
         }
         let source_network = self.network_of(graph, source)?;
         let target_network = self.network_of(graph, target)?;
@@ -40,11 +40,11 @@ impl Planner {
         let source_graph = graph
             .networks
             .get(&source_network)
-            .ok_or(Error::Path(bee_core::PathError::BadGraph))?;
+            .ok_or(Error::Invalid("BAD_GRAPH"))?;
         let target_graph = graph
             .networks
             .get(&target_network)
-            .ok_or(Error::Path(bee_core::PathError::BadGraph))?;
+            .ok_or(Error::Invalid("BAD_GRAPH"))?;
         let source_planner = Planner::new(source_network)?;
         let target_planner = Planner::new(target_network)?;
         let mut best: Option<CrossPlannedRoute> = None;
@@ -100,7 +100,7 @@ impl Planner {
             .iter()
             .find(|(_, snapshot)| snapshot.nodes.contains_key(&node))
             .map(|(network, _)| *network)
-            .ok_or(Error::Path(bee_core::PathError::BadGraph))
+            .ok_or(Error::Invalid("BAD_GRAPH"))
     }
 
     /// 同一网络内的路径，包装成跨网结果以便调用方统一处理。
@@ -115,7 +115,7 @@ impl Planner {
         let snapshot = graph
             .networks
             .get(&network)
-            .ok_or(Error::Path(bee_core::PathError::BadGraph))?;
+            .ok_or(Error::Invalid("BAD_GRAPH"))?;
         let planner = Planner::new(network)?;
         let routes = planner.plan(snapshot, source, target, constraints)?;
         Ok(routes

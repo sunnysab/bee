@@ -441,7 +441,7 @@ impl DynamicBindings {
                     changed = true;
                 }
                 Err(error) => {
-                    let reason = error.code().to_owned();
+                    let reason = error.to_string();
                     node.record_drop(error);
                     let failure = self.failures.entry(key).or_insert(BindingFailure {
                         attempts: 0,

@@ -103,8 +103,8 @@ pub struct Stats {
     pub stun_requests: u64,
     pub stun_replies: u64,
     pub stun_rejected: u64,
-    pub last_drop: Option<&'static str>,
-    pub drop_reasons: BTreeMap<&'static str, u64>,
+    pub last_drop: Option<telemetry::DropReason>,
+    pub drop_reasons: BTreeMap<telemetry::DropReason, u64>,
 }
 pub struct Received {
     pub scope: SessionScope,

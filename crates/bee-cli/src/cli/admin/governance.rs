@@ -1,5 +1,7 @@
 //! 构造并签署治理操作，支持单项修改和网络配置应用。
-use super::{Args, BAD, CliError, RESPONSE, Result, client::Client, number, timeout};
+use super::{Args, Result, bad, client::Client, number, timeout};
+use crate::cli::error::CliError;
+use anyhow::Context;
 use bee::{CommitId, GovernanceHead, Method, OperationState, OperationStatus, Submission};
 use bee_core::{
     firewall::Direction,
@@ -53,13 +55,13 @@ impl<'a> SigningOptions<'a> {
             .admin_public_key()
             .is_some_and(|key| key != author.public())
         {
-            return Err("MANAGEMENT_SIGNER_ADMIN_MISMATCH".into());
+            return Err(CliError::precondition("MANAGEMENT_SIGNER_ADMIN_MISMATCH"));
         }
         let head = client.author_head(&author, &self.proof)?;
         let network = head.network;
         let epoch = head.epoch;
         if self.proof == OpId::NONE && author.public() != head.governance_public {
-            return Err("委托签名需要指定 --proof OP_ID".into());
+            return Err(CliError::precondition("委托签名需要指定 --proof OP_ID"));
         }
         let journal_path = format!("{}.bee-{}-{epoch}.sequence", self.signer, hex(&network));
         let journal = Journal::open(Path::new(&journal_path), network, author.id())?;
@@ -177,10 +179,10 @@ impl Writer {
         method: Method,
         action: Action,
         wait: bool,
-    ) -> Result<(OpId, SubmitOutcome)> {
+    ) -> anyhow::Result<(OpId, SubmitOutcome)> {
         let issued = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| "CLOCK_UNAVAILABLE")?
+            .map_err(|_| CliError::precondition("CLOCK_UNAVAILABLE"))?
             .as_secs();
         let mut parents = BTreeSet::new();
         if self.proof != OpId::NONE {
@@ -207,9 +209,11 @@ impl Writer {
         let claims = OperationClaims {
             network: self.head.network,
             epoch: self.head.epoch,
-            author_seq: self
-                .journal
-                .reserve_at_least(self.head.next_author_seq.ok_or(RESPONSE)?)?,
+            author_seq: self.journal.reserve_at_least(
+                self.head
+                    .next_author_seq
+                    .ok_or_else(CliError::bad_response)?,
+            )?,
             issued,
             expires: PERMANENT,
             capability_proof: self.proof,
@@ -230,7 +234,7 @@ impl Writer {
         if let Some(prepared) = &prepared
             && prepared.signing_input_base64 != signing_input_base64(&input)
         {
-            return Err("MANAGEMENT_SIGNING_INPUT_MISMATCH".into());
+            return Err(CliError::precondition("MANAGEMENT_SIGNING_INPUT_MISMATCH").into());
         }
         op.signature = self.author.sign(&input);
         let id = op.id()?;
@@ -244,13 +248,12 @@ impl Writer {
             ),
             Method::MembersAdd => client.rpc.members().add(&op, None),
             Method::MembersRemove => client.rpc.members().remove(&op, None),
-            _ => return Err(BAD.into()),
+            _ => return Err(bad().into()),
         };
-        let submission = submission.map_err(|error: bee::ClientError| {
-            let mut error: CliError = error.into();
-            error.0.push_str(&format!(" (OpId {id})"));
-            error
-        })?;
+        // 提交失败时附上操作 ID，便于按 ID 查询是否已生效。
+        let submission = submission
+            .map_err(CliError::from)
+            .context(format!(" (OpId {id})"))?;
         let external_root_required = !self.has_root() && !submission.committed();
         if external_root_required {
             eprintln!("提案 {id} 已排队，等待外部治理根节点提交。");
@@ -273,12 +276,12 @@ impl Writer {
 /// 复用配置文件和管理协议的字段解析规则。
 fn field<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
     T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(text))
-        .map_err(|_| BAD.into())
+        .map_err(|_| bad())
 }
 
 fn packet_ports(text: &str) -> Result<PacketPorts> {
     match text.parse::<u16>() {
-        Ok(port) => PacketPorts::new(port, port).map_err(|_| BAD.into()),
+        Ok(port) => PacketPorts::new(port, port).map_err(|_| bad()),
         Err(_) => field(text),
     }
 }
@@ -299,26 +302,26 @@ fn packet_action(args: &mut Args<'_>) -> Result<Action> {
         src_ports: args.take("--src-ports").map(packet_ports).transpose()?,
         dst_ports: args.take("--dst-ports").map(packet_ports).transpose()?,
     };
-    spec.validate().map_err(|_| BAD)?;
+    spec.validate().map_err(|_| bad())?;
     Ok(Action::PutPacketAclRule((&spec).into()))
 }
 
 fn capability_action(args: &mut Args<'_>, grant: bool) -> Result<Action> {
     let action = if grant {
-        let subject = gov::PrincipalId(decode(args.get("--principal")?).map_err(|_| BAD)?);
+        let subject = gov::PrincipalId(decode(args.get("--principal")?).map_err(|_| bad())?);
         let mask = number(args.get("--mask")?)?;
         let network = args.flag("--scope-network");
         let resource = args.take("--scope-resource");
         let scope = match (network, resource) {
             (true, None) => gov::Scope::Network,
             (false, Some(resource)) => gov::Scope::Resource(resource.parse()?),
-            _ => return Err(BAD.into()),
+            _ => return Err(bad()),
         };
         let not_before = match args.take("--not-before") {
             Some(value) => number(value)?,
             None => SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map_err(|_| "CLOCK_UNAVAILABLE")?
+                .map_err(|_| CliError::precondition("CLOCK_UNAVAILABLE"))?
                 .as_secs(),
         };
         let expires = match args.take("--expires") {
@@ -337,7 +340,7 @@ fn capability_action(args: &mut Args<'_>, grant: bool) -> Result<Action> {
             grant: args.get("--capability")?.parse()?,
         })
     };
-    action.encode().map_err(|_| BAD)?;
+    action.encode().map_err(|_| bad())?;
     Ok(action)
 }
 
@@ -352,7 +355,7 @@ fn firewall_ports(value: Option<&str>) -> Result<(u16, u16)> {
 fn existing_op(text: &str) -> Result<OpId> {
     let op: OpId = text.parse()?;
     if op == OpId::NONE {
-        return Err(BAD.into());
+        return Err(bad());
     }
     Ok(op)
 }
@@ -363,9 +366,9 @@ fn firewall_action(args: &mut Args<'_>, remove: bool, head: &GovernanceHead) -> 
     let context = if members {
         member_context
     } else {
-        let context = decode(args.get("--context")?).map_err(|_| BAD)?;
+        let context = decode(args.get("--context")?).map_err(|_| bad())?;
         if context == member_context {
-            return Err(BAD.into());
+            return Err(bad());
         }
         context
     };
@@ -375,7 +378,7 @@ fn firewall_action(args: &mut Args<'_>, remove: bool, head: &GovernanceHead) -> 
             rule: args.get("--rule")?.parse()?,
             expected_op: existing_op(args.get("--expected-op")?)?,
         });
-        action.encode().map_err(|_| BAD)?;
+        action.encode().map_err(|_| bad())?;
         return Ok(action);
     }
     let (rule, expected_op) = match (
@@ -388,7 +391,7 @@ fn firewall_action(args: &mut Args<'_>, remove: bool, head: &GovernanceHead) -> 
             OpId::NONE,
         ),
         (false, Some(rule), Some(expected)) => (rule.parse()?, existing_op(expected)?),
-        _ => return Err(BAD.into()),
+        _ => return Err(bad()),
     };
     let src = bee_core::routing::CidrPrefix::from(field::<PrefixName>(args.get("--source")?)?);
     let dst = field::<PrefixName>(args.get("--destination")?)?.into();
@@ -398,12 +401,12 @@ fn firewall_action(args: &mut Args<'_>, remove: bool, head: &GovernanceHead) -> 
         "udp" => (17, 0),
         "icmp" | "icmp-echo" if ipv4 => (1, 8),
         "icmp" | "icmp-echo" => (58, 128),
-        _ => return Err(BAD.into()),
+        _ => return Err(bad()),
     };
     let direction = match (members, args.take("--direction")) {
         (true, None) | (false, Some("local-to-remote")) => Direction::LocalToRemote,
         (false, Some("remote-to-local")) => Direction::RemoteToLocal,
-        _ => return Err(BAD.into()),
+        _ => return Err(bad()),
     };
     let src_ports = firewall_ports(args.take("--source-ports"))?;
     let dst_ports = firewall_ports(args.take("--destination-ports"))?;
@@ -413,11 +416,11 @@ fn firewall_action(args: &mut Args<'_>, remove: bool, head: &GovernanceHead) -> 
         (true, None) => PERMANENT,
         (false, Some(ttl)) => SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| "CLOCK_UNAVAILABLE")?
+            .map_err(|_| CliError::precondition("CLOCK_UNAVAILABLE"))?
             .as_secs()
             .checked_add(number::<u64>(ttl)?)
-            .ok_or(BAD)?,
-        _ => return Err(BAD.into()),
+            .ok_or_else(bad)?,
+        _ => return Err(bad()),
     };
     let action = Action::PutFirewallRule(gov::PutFirewallRule {
         expected_op,
@@ -437,14 +440,14 @@ fn firewall_action(args: &mut Args<'_>, remove: bool, head: &GovernanceHead) -> 
             valid_until: until,
         },
     });
-    action.encode().map_err(|_| BAD)?;
+    action.encode().map_err(|_| bad())?;
     Ok(action)
 }
 
 fn realm(args: &mut Args<'_>, head: &GovernanceHead) -> Result<gov::RealmId> {
     match args.take("--realm") {
         Some(id) => Ok(id.parse()?),
-        None => Ok(head.realm.ok_or(RESPONSE)?),
+        None => Ok(head.realm.ok_or_else(CliError::bad_response)?),
     }
 }
 
@@ -452,7 +455,7 @@ fn effect(args: &mut Args<'_>) -> Result<gov::Effect> {
     match args.get("--effect")? {
         "allow" => Ok(gov::Effect::Allow),
         "deny" => Ok(gov::Effect::Deny),
-        _ => Err(BAD.into()),
+        _ => Err(bad()),
     }
 }
 
@@ -474,7 +477,7 @@ fn governance_action(
         ["acl", "set-default"] => Action::SetNodeDefault(effect(args)?),
         ["acl", "put"] => Action::PutAclRule(gov::PutAclRule {
             rule: args.get("--rule")?.parse()?,
-            subject: decode(args.get("--subject")?).map_err(|_| BAD)?,
+            subject: decode(args.get("--subject")?).map_err(|_| bad())?,
             resource: args.get("--resource")?.parse()?,
             effect: effect(args)?,
             valid_until: term(args.take("--valid-until"))?,
@@ -500,7 +503,7 @@ fn governance_action(
                             }
                             _ => None,
                         })
-                        .ok_or("ACL_RULE_NOT_FOUND")?
+                        .ok_or_else(|| CliError::precondition("ACL_RULE_NOT_FOUND"))?
                 }
             };
             if packet {
@@ -525,7 +528,7 @@ fn governance_action(
                 kind: match args.take("--kind") {
                     None | Some("member") => gov::PoolKind::Member,
                     Some("guest") => gov::PoolKind::Guest,
-                    _ => return Err(BAD.into()),
+                    _ => return Err(bad()),
                 },
                 lease_secs: number(args.get("--lease-secs")?)?,
             })
@@ -534,14 +537,14 @@ fn governance_action(
             let text = args.take("--generation").unwrap_or("1");
             let generation: u64 = number(text)?;
             if generation.to_string() != text {
-                return Err(BAD.into());
+                return Err(bad());
             }
             Action::ReserveAddress(gov::ReserveAddress {
                 claim: args.get("--claim")?.parse()?,
                 realm: realm(args, head)?,
                 pool: args.get("--pool")?.parse()?,
-                node: decode(args.get("--node-id")?).map_err(|_| BAD)?,
-                address: args.get("--address")?.parse().map_err(|_| BAD)?,
+                node: decode(args.get("--node-id")?).map_err(|_| bad())?,
+                address: args.get("--address")?.parse().map_err(|_| bad())?,
                 kind: gov::AddressClaimKind::Static,
                 generation,
                 valid_until: term(args.take("--valid-until"))?,
@@ -551,21 +554,25 @@ fn governance_action(
             claim: args.get("--claim")?.parse()?,
         }),
         ["connectivity", "set"] => Action::SetConnectivityPolicy(gov::SetConnectivityPolicy {
-            node: decode(args.get("--node-id")?).map_err(|_| BAD)?,
-            mapping_allow: args.get("--mapping")?.parse().map_err(|_| BAD)?,
+            node: decode(args.get("--node-id")?).map_err(|_| bad())?,
+            mapping_allow: args.get("--mapping")?.parse().map_err(|_| bad())?,
             dht_allow: match args.get("--dht")? {
                 "off" => gov::DhtMode::Off,
                 "lookup" => gov::DhtMode::Lookup,
                 "announce" => gov::DhtMode::Announce,
-                _ => return Err(BAD.into()),
+                _ => return Err(bad()),
             },
         }),
-        _ => return Err(BAD.into()),
+        _ => return Err(bad()),
     };
     Ok(action)
 }
 
-pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) -> Result<()> {
+pub(super) fn write_network(
+    client: &Client,
+    args: &mut Args<'_>,
+    file: &str,
+) -> anyhow::Result<()> {
     let signing = SigningOptions::parse(args)?;
     args.finish()?;
     let (plan, view) = client.plan(Path::new(file))?;
@@ -578,14 +585,14 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
     }
     let mut writer = signing.open(client)?;
     if writer.head.digest != view.digest || writer.head.commit_id != view.head_id {
-        return Err("STALE_VERSION".into());
+        return Err(CliError::precondition("STALE_VERSION").into());
     }
     if plan.actions.len() > 1 && !writer.has_root() && !writer.wait {
-        return Err("由外部治理根节点提交多项变更时，请指定 --wait".into());
+        return Err(CliError::precondition("由外部治理根节点提交多项变更时，请指定 --wait").into());
     }
     let mut outcomes = Vec::new();
     let mut submitted = Vec::new();
-    let result = (|| {
+    let result = (|| -> anyhow::Result<()> {
         let mut actions = plan.actions.into_iter().peekable();
         while let Some(action) = actions.next() {
             let more = actions.peek().is_some();
@@ -594,10 +601,11 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
             submitted.push(id.to_string());
             if more {
                 let head = client.author_head(&writer.author, &writer.proof)?;
-                if head.commit_id != outcome.commit_id().ok_or(RESPONSE)? {
-                    return Err(
-                        "STALE_VERSION  已有其他提交改变了配置，请重新生成并核对变更计划。".into(),
-                    );
+                if head.commit_id != outcome.commit_id().ok_or_else(CliError::bad_response)? {
+                    return Err(CliError::precondition(
+                        "STALE_VERSION  已有其他提交改变了配置，请重新生成并核对变更计划。",
+                    )
+                    .into());
                 }
                 writer.head = head;
             }
@@ -614,17 +622,19 @@ pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) ->
             )
         } else {
             super::display::network_apply(&plan.summary, &outcomes)
-                .map_err(|error| CliError(format!("MANAGEMENT_RESULT_UNDELIVERED: {error}"), 4))
+                .map_err(|source| CliError::undelivered("MANAGEMENT_RESULT_UNDELIVERED", source))?;
+            Ok(())
         }
     })();
-    result.map_err(|mut error: CliError| {
-        if !submitted.is_empty() {
-            error.0.push_str(&format!(
+    result.map_err(|error| {
+        if submitted.is_empty() {
+            error
+        } else {
+            error.context(format!(
                 "。网络配置逐项提交，可能部分生效。已提交请求的操作 ID 为 {}",
                 submitted.join(", ")
-            ));
+            ))
         }
-        error
     })
 }
 /// 先提交成员移除操作，再广播短期票据撤销。
@@ -633,7 +643,7 @@ pub(super) fn revoke_member(
     args: &mut Args<'_>,
     authority: [u8; 32],
     claims: TicketClaims,
-) -> Result<()> {
+) -> anyhow::Result<()> {
     let signing = SigningOptions::parse(args)?;
     let key = args.take("--key");
     if let Some(key) = key {
@@ -643,15 +653,15 @@ pub(super) fn revoke_member(
     let node = bee_core::identity::node_id(&claims.subject);
     let mut writer = signing.open(client)?;
     if claims.network != writer.head.network {
-        return Err(BAD.into());
+        return Err(bad().into());
     }
     let action = Action::RemoveMember(bee_core::management::RemoveMember { node });
     let governance = match writer.submit(client, Method::MembersRemove, action, true) {
         Ok((_, outcome)) if outcome.committed() => outcome.value()?,
-        Ok(_) => return Err(RESPONSE.into()),
+        Ok(_) => return Err(CliError::bad_response().into()),
         Err(error) => {
             client.output_mutation(&json!({
-                "governance":{"state":"not_confirmed","error":error.0},
+                "governance":{"state":"not_confirmed","error":crate::cli::error::text(&error)},
                 "ticket":{"state":"not_attempted"}
             }))?;
             return Err(error);
@@ -665,32 +675,30 @@ pub(super) fn revoke_member(
         Ok(ticket) => {
             let ticket = Client::value(&ticket)?;
             client.output_mutation(&json!({"governance":governance,"ticket":ticket}))?;
-            Err(CliError(
-                "MANAGEMENT_ARTIFACT_UNAVAILABLE: ticket".into(),
-                5,
-            ))
+            Err(CliError::missing_artifact("ticket").into())
         }
         Err(error) => {
-            let error: CliError = error.into();
-            client.output_mutation(
-                &json!({"governance":governance,"ticket":{"state":"failed","error":error.0}}),
-            )?;
-            Err(CliError(
-                "TICKET_REVOCATION_FAILED  成员移除已提交，票据撤销失败。".into(),
-                error.1,
-            ))
+            let failure = CliError::from(error);
+            client.output_mutation(&json!({
+                "governance":governance,
+                "ticket":{"state":"failed","error":failure.to_string()}
+            }))?;
+            Err(CliError::TicketRevocationFailed {
+                source: Box::new(failure),
+            }
+            .into())
         }
     }
 }
 
-pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Result<()> {
+pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> anyhow::Result<()> {
     let signing = SigningOptions::parse(args)?;
     let local = match words {
         ["dns", command] => {
             let action = match *command {
                 "set-domain" => Action::SetDnsDomain(args.get("--domain")?.to_owned()),
                 "set-node" | "remove-node" => Action::SetNodeName {
-                    node: decode(args.get("--node-id")?).map_err(|_| BAD)?,
+                    node: decode(args.get("--node-id")?).map_err(|_| bad())?,
                     name: if *command == "set-node" {
                         Some(args.get("--name")?.to_owned())
                     } else {
@@ -703,13 +711,13 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
                         match (args.take("--target"), args.take("--node-id")) {
                             (Some(target), None) => Some(target.to_owned()),
                             (None, Some(node)) => {
-                                let node: [u8; 32] = decode(node).map_err(|_| BAD)?;
+                                let node: [u8; 32] = decode(node).map_err(|_| bad())?;
                                 if node == [0; 32] {
-                                    return Err(BAD.into());
+                                    return Err(bad().into());
                                 }
                                 Some(hex(&node[..8]))
                             }
-                            _ => return Err(BAD.into()),
+                            _ => return Err(bad().into()),
                         }
                     } else {
                         None
@@ -717,14 +725,14 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
                     Action::SetDnsAlias { name, target }
                 }
                 "set-service" | "remove-service" => Action::SetServiceName {
-                    service: decode(args.get("--service")?).map_err(|_| BAD)?,
+                    service: decode(args.get("--service")?).map_err(|_| bad())?,
                     name: if *command == "set-service" {
                         Some(args.get("--name")?.to_owned())
                     } else {
                         None
                     },
                 },
-                _ => return Err(BAD.into()),
+                _ => return Err(bad().into()),
             };
             action.encode()?;
             Some((Method::ManagementSubmitOp, action))
@@ -739,7 +747,7 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
             Method::MembersAdd,
             Action::AddMember(gov::AddMember {
                 group: None,
-                node: decode(args.get("--node-id")?).map_err(|_| BAD)?,
+                node: decode(args.get("--node-id")?).map_err(|_| bad())?,
                 relay: args.flag("--relay"),
                 data: args.flag("--data"),
                 expires: term(args.take("--expires"))?,
@@ -748,7 +756,7 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
         ["member", "remove"] => Some((
             Method::MembersRemove,
             Action::RemoveMember(gov::RemoveMember {
-                node: decode(args.get("--node-id")?).map_err(|_| BAD)?,
+                node: decode(args.get("--node-id")?).map_err(|_| bad())?,
             }),
         )),
         _ => None,
@@ -763,21 +771,18 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> Re
         (writer, Method::ManagementSubmitOp, action)
     };
     if matches!(words, ["dns", _]) && writer.author.public() != writer.head.governance_public {
-        return Err("MANAGEMENT_DNS_ROOT_REQUIRED".into());
+        return Err(CliError::precondition("MANAGEMENT_DNS_ROOT_REQUIRED").into());
     }
     let wait = writer.wait;
     let firewall_rule = match &action {
         Action::PutFirewallRule(put) => Some(put.rule.rule.to_string()),
         _ => None,
     };
-    let (_, outcome) = writer
-        .submit(client, method, action, wait)
-        .map_err(|mut error| {
-            if let Some(rule) = &firewall_rule {
-                error.0.push_str(&format!("（规则 {rule}）"));
-            }
-            error
-        })?;
+    let submitted = writer.submit(client, method, action, wait);
+    let (_, outcome) = match &firewall_rule {
+        Some(rule) => submitted.context(format!("（规则 {rule}）"))?,
+        None => submitted?,
+    };
     let mut result = outcome.value()?;
     if let Some(rule) = firewall_rule {
         result["rule"] = json!(rule);
@@ -802,7 +807,7 @@ mod tests {
                     .into_iter()
                     .chain(arguments.iter().copied()),
             )
-            .map_err(|_| BAD)?;
+            .map_err(|_| bad())?;
         let mut args = Args::from_matches(matches.subcommand().unwrap().1.subcommand().unwrap().1);
         args.take("--signer");
         let action = capability_action(&mut args, grant)?;

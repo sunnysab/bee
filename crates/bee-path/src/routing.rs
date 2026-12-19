@@ -144,7 +144,7 @@ impl Planner {
     /// A zero NetworkID is not a network this node could ever be authorized in.
     pub fn new(network: NetworkId) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Path(bee_core::PathError::BadNetwork));
+            return Err(Error::Invalid("BAD_NETWORK"));
         }
         Ok(Self { network })
     }
@@ -165,14 +165,14 @@ impl Planner {
             return Err(Error::Path(bee_core::PathError::ResourceLimited));
         }
         if source == [0; 32] || target == [0; 32] {
-            return Err(Error::Path(bee_core::PathError::BadEndpoint));
+            return Err(Error::Invalid("BAD_ENDPOINT"));
         }
         if source == target {
-            return Err(Error::Path(bee_core::PathError::SelfPath));
+            return Err(Error::Invalid("SELF_PATH"));
         }
         for (key, view) in &graph.nodes {
             if *key == [0; 32] || view.id != *key {
-                return Err(Error::Path(bee_core::PathError::BadGraph));
+                return Err(Error::Invalid("BAD_GRAPH"));
             }
         }
         let Some(source_view) = graph.nodes.get(&source) else {
@@ -314,17 +314,17 @@ impl Adjacency {
                 || link.cost == 0
                 || link.cost > MAX_LINK_COST
             {
-                return Err(Error::Path(bee_core::PathError::BadGraph));
+                return Err(Error::Invalid("BAD_GRAPH"));
             }
             // A dangling endpoint means the snapshot is not the verified graph it claims.
             let a = graph
                 .nodes
                 .get(&link.a)
-                .ok_or(Error::Path(bee_core::PathError::BadGraph))?;
+                .ok_or(Error::Invalid("BAD_GRAPH"))?;
             let b = graph
                 .nodes
                 .get(&link.b)
-                .ok_or(Error::Path(bee_core::PathError::BadGraph))?;
+                .ok_or(Error::Invalid("BAD_GRAPH"))?;
             if !(a.relay || a.id == source || a.id == target)
                 || !(b.relay || b.id == source || b.id == target)
             {
@@ -782,7 +782,7 @@ mod tests {
     fn foreign_networks_and_malformed_endpoints_are_refused() {
         assert!(matches!(
             Planner::new([0; 6]),
-            Err(Error::Path(bee_core::PathError::BadNetwork))
+            Err(Error::Invalid("BAD_NETWORK"))
         ));
         let mut g = graph(&[1, 2], 1, 2, vec![link(1, 2, TransportKind::Udp4, 1)]);
         g.network = [8; 6];
@@ -793,11 +793,11 @@ mod tests {
         let g = graph(&[1, 2], 1, 2, vec![link(1, 2, TransportKind::Udp4, 1)]);
         assert!(matches!(
             planner().plan(&g, [0; 32], id(2), PlanConstraints::default()),
-            Err(Error::Path(bee_core::PathError::BadEndpoint))
+            Err(Error::Invalid("BAD_ENDPOINT"))
         ));
         assert!(matches!(
             planner().plan(&g, id(1), id(1), PlanConstraints::default()),
-            Err(Error::Path(bee_core::PathError::SelfPath))
+            Err(Error::Invalid("SELF_PATH"))
         ));
     }
 
@@ -868,7 +868,7 @@ mod tests {
             let g = graph(&[1, 2], 1, 2, vec![link(1, 2, TransportKind::Udp4, bad)]);
             assert!(matches!(
                 planner().plan(&g, id(1), id(2), PlanConstraints::default()),
-                Err(Error::Path(bee_core::PathError::BadGraph))
+                Err(Error::Invalid("BAD_GRAPH"))
             ));
         }
         // Seven hops at the per-record maximum stay exact in u64.
@@ -946,7 +946,7 @@ mod tests {
         ] {
             assert!(matches!(
                 planner().plan(&base(links), id(1), id(2), PlanConstraints::default()),
-                Err(Error::Path(bee_core::PathError::BadGraph))
+                Err(Error::Invalid("BAD_GRAPH"))
             ));
         }
         // A node whose stored view disagrees with its map key is not a verified graph.
@@ -959,7 +959,7 @@ mod tests {
         };
         assert!(matches!(
             planner().plan(&mismatched, id(1), id(2), PlanConstraints::default()),
-            Err(Error::Path(bee_core::PathError::BadGraph))
+            Err(Error::Invalid("BAD_GRAPH"))
         ));
     }
 

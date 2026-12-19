@@ -1,5 +1,7 @@
 //! 管理命令的分页、业务参数与结果展示。
-use super::{CliError, RESPONSE, Result, read_bounded};
+use super::read_bounded;
+use crate::cli::error::CliError;
+use anyhow::Context;
 use bee::{GovernanceHead, GovernanceView, OperationStatus};
 use bee_core::{
     identity::Identity,
@@ -16,48 +18,61 @@ pub(super) struct Client {
 }
 
 impl Client {
-    pub(super) fn connect(options: crate::cli::endpoint::Connection) -> Result<Self> {
+    pub(super) fn connect(options: crate::cli::endpoint::Connection) -> Result<Self, CliError> {
         let json = options.json;
-        let rpc = options
-            .connect()
-            .map_err(|(message, code)| CliError(message, code))?;
+        let rpc = options.connect()?;
         Ok(Self { rpc, json })
     }
 
-    pub(super) fn value<T: serde::Serialize>(value: &T) -> Result<Value> {
-        serde_json::to_value(value).map_err(|_| RESPONSE.into())
+    pub(super) fn value<T: serde::Serialize>(value: &T) -> Result<Value, CliError> {
+        serde_json::to_value(value).map_err(|_| CliError::bad_response())
     }
 
     pub(super) fn listing<T: serde::Serialize, V: serde::Serialize>(
         list: &bee::Listing<T, V>,
-    ) -> Result<Value> {
+    ) -> Result<Value, CliError> {
         let mut value = Self::value(list)?;
         value["next_cursor"] = Value::Null;
         Ok(value)
     }
 
-    pub(super) fn author_head(&self, author: &Identity, proof: &OpId) -> Result<GovernanceHead> {
+    pub(super) fn author_head(
+        &self,
+        author: &Identity,
+        proof: &OpId,
+    ) -> Result<GovernanceHead, CliError> {
         Ok(self
             .rpc
             .governance()
             .author_head(&author.public(), (*proof != OpId::NONE).then_some(*proof))?)
     }
-    pub(super) fn output(&self, value: &Value) -> Result<()> {
-        crate::cli::output::write(value, self.json)?;
+
+    fn write_output(&self, value: &Value) -> std::io::Result<()> {
+        crate::cli::output::write(value, self.json)
+    }
+
+    pub(super) fn output(&self, value: &Value) -> anyhow::Result<()> {
+        self.write_output(value).map_err(CliError::from)?;
         Ok(())
     }
-    pub(super) fn output_mutation(&self, value: &Value) -> Result<()> {
-        self.output(value).map_err(|error| {
-            let mut message = format!("MANAGEMENT_RESULT_UNDELIVERED: {}", error.0);
+
+    /// 写入操作可能已经生效；结果无法交付时按未知结果报告，并把标识符附在错误后面。
+    pub(super) fn output_mutation(&self, value: &Value) -> anyhow::Result<()> {
+        self.write_output(value).map_err(|source| {
+            let mut error = anyhow::Error::new(CliError::undelivered(
+                "MANAGEMENT_RESULT_UNDELIVERED",
+                source,
+            ));
             for field in ["op_id", "reload_id", "rejoin_id", "run_id", "ticket_sha256"] {
                 if let Some(id) = value[field].as_str() {
-                    message.push_str(&format!(" ({field}={id})"));
+                    error = error.context(format!(" ({field}={id})"));
                 }
             }
-            CliError(message, 4)
+            error
         })
     }
-    pub(super) fn peers(&self, paths: bool) -> Result<()> {
+
+    pub(super) fn peers(&self, paths: bool) -> anyhow::Result<()> {
         let value = if paths {
             Self::listing(&self.rpc.observability().paths()?)?
         } else {
@@ -66,7 +81,9 @@ impl Client {
         if self.json {
             return self.output(&value);
         }
-        let items = value["items"].as_array().ok_or(RESPONSE)?;
+        let items = value["items"]
+            .as_array()
+            .ok_or_else(CliError::bad_response)?;
         let mut out = std::io::stdout().lock();
         if paths {
             writeln!(
@@ -90,8 +107,12 @@ impl Client {
         } else {
             writeln!(out, "节点 ID  别名  节点 IP  端点  活跃路径  RTT")?;
             for peer in items {
-                let paths = peer["active_paths"].as_array().ok_or(RESPONSE)?;
-                let endpoints = peer["endpoints"].as_array().ok_or(RESPONSE)?;
+                let paths = peer["active_paths"]
+                    .as_array()
+                    .ok_or_else(CliError::bad_response)?;
+                let endpoints = peer["endpoints"]
+                    .as_array()
+                    .ok_or_else(CliError::bad_response)?;
                 writeln!(
                     out,
                     "{}  {}  {},{}  {}  {}  {}",
@@ -112,36 +133,32 @@ impl Client {
         }
         Ok(())
     }
+
     pub(super) fn wait(
         &self,
         id: OpId,
         timeout: u32,
         materialized: bool,
-    ) -> Result<OperationStatus> {
-        let status = self
-            .rpc
+    ) -> anyhow::Result<OperationStatus> {
+        self.rpc
             .governance()
             .wait_commit(&id, timeout, materialized)
-            .map_err(|error| {
-                let mut error: CliError = error.into();
-                error.0.push_str(&format!(
-                    "。请用 bee admin governance op-status {id} 查询操作状态。"
-                ));
-                error
-            })?;
-        Ok(status)
+            .map_err(CliError::from)
+            .with_context(|| format!("。请用 bee admin governance op-status {id} 查询操作状态。"))
     }
-    pub(super) fn export(&self) -> Result<(String, GovernanceView)> {
+
+    pub(super) fn export(&self) -> Result<(String, GovernanceView), CliError> {
         let export = self.rpc.network().export()?;
         Ok((export.toml, export.view))
     }
-    pub(super) fn plan(&self, source: &Path) -> Result<(NetworkPlan, GovernanceView)> {
+
+    pub(super) fn plan(&self, source: &Path) -> Result<(NetworkPlan, GovernanceView), CliError> {
         let desired = parse(&read_bounded(source, NetworkConfig::MAX_BYTES)?)?;
         let (export, view) = self.export()?;
         let current = parse(export.as_bytes())?;
         let rules = self.rpc.acl().rules()?;
         if view != rules.view {
-            return Err("CURSOR_EXPIRED".into());
+            return Err(CliError::precondition("CURSOR_EXPIRED"));
         }
         let mut node = BTreeMap::new();
         let mut packet = BTreeMap::new();
@@ -162,8 +179,8 @@ impl Client {
     }
 }
 
-pub(super) fn request_key(key: &str) -> Result<&str> {
-    bee::Client::request_key(key).map_err(Into::into)
+pub(super) fn request_key(key: &str) -> Result<&str, CliError> {
+    Ok(bee::Client::request_key(key)?)
 }
 fn display<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap_or("-")

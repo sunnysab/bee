@@ -229,7 +229,7 @@ impl Plane {
         } else {
             match Journal::open_existing(&seq, network, owner) {
                 Ok(journal) => journal,
-                Err(Error::Invalid("SEQUENCE_JOURNAL_REQUIRED")) => {
+                Err(Error::Store(bee_core::StoreError::SequenceJournalRequired)) => {
                     return Err(Error::Invalid("SERVICE_STATE_REQUIRED"));
                 }
                 Err(error) => return Err(error),

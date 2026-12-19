@@ -1,4 +1,5 @@
 //! 本地控制和管理 RPC 的通用结果展示。对端可扩展的字段按原名保留。
+use super::diagnostic::Exit;
 use serde_json::Value;
 use std::io::{self, Write};
 
@@ -121,7 +122,7 @@ pub(super) fn report_with(
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("文件已写入，无法输出结果。请核对目标文件。{error}");
-            ExitCode::FAILURE
+            Exit::Failure.process()
         }
     }
 }

@@ -294,8 +294,21 @@ impl Persistence {
             crate::runtime::handle()
                 .spawn_blocking(move || worker.join())
                 .await
-                .map_err(|_| Error::Service(bee_core::ServiceError::ServiceCommitWorkerPanic))?
-                .map_err(|_| Error::Service(bee_core::ServiceError::ServiceCommitWorkerPanic))?;
+                .map_err(|source| {
+                    Error::ServiceRuntime(bee_core::ServiceRuntimeError::CommitWorkerPanic {
+                        source: Box::new(source),
+                    })
+                })?
+                .map_err(|payload| {
+                    let message = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("unknown panic");
+                    Error::ServiceRuntime(bee_core::ServiceRuntimeError::CommitWorkerPanic {
+                        source: Box::new(std::io::Error::other(message.to_owned())),
+                    })
+                })?;
         }
         if self.poisoned {
             return Err(Error::Rpc(RpcFailure::ServiceStatePoisoned));

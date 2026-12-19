@@ -18,7 +18,7 @@ pub enum ClientError {
         reason: String,
         message: String,
     },
-    #[error("MANAGEMENT_RESULT_UNKNOWN: {}", operation.code())]
+    #[error("{operation}")]
     Unknown {
         operation: UncertainOperation,
         #[source]

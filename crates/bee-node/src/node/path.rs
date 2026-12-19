@@ -500,7 +500,7 @@ impl Node {
         }
         let next = self.trust.member(&route.next)?;
         if route.next != route.peer && !next.relay {
-            return Err(Error::Path(bee_core::PathError::RelayDenied));
+            return Err(Error::Access(bee_core::AccessError::RelayDenied));
         }
         let IngressMode::HopAuth { epoch: hop_epoch } = route.mode else {
             return Err(Error::Invalid("HOP_AUTH_REQUIRED"));

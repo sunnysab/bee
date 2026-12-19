@@ -1,4 +1,5 @@
 //! 同一活会话内交换两行公开签名材料。输入、输出和诊断共享截止时间。
+use crate::cli::diagnostic::Exit;
 use bee::member::rejoin::{self, MAX_BUNDLE, SESSION_LIMIT};
 use bee_core::RpcFailure;
 use bee_core::{Error, Result};
@@ -89,10 +90,15 @@ impl Command {
                     line.push_str("身份文件可能已发布。请核对原目录，不要重新初始化。\n");
                 }
                 let _ = write_until(2, line.as_bytes(), deadline);
-                if !uncertain {
-                    crate::cli::diagnostic::print_hint(error.code());
+                if !uncertain && let Some(key) = crate::cli::diagnostic::hint_key(&error) {
+                    crate::cli::diagnostic::print_hint(key);
                 }
-                ExitCode::from(if uncertain { 4 } else { 1 })
+                if uncertain {
+                    Exit::Unknown
+                } else {
+                    Exit::Failure
+                }
+                .process()
             }
         }
     }

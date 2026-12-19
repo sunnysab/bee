@@ -1,32 +1,56 @@
-//! 传输运行时错误及其稳定诊断码和管理响应分类。
-use crate::domain_error::domain_errors;
-
-domain_errors! {
-    TransportError,
-    PartialDatagram => ("PARTIAL_DATAGRAM", Internal),
-    PeeringMtuUnsupported => ("PEERING_MTU_UNSUPPORTED", Unsupported),
-    PeeringMtuExceeded => ("PEERING_MTU_EXCEEDED", Conflict),
-    PathMtuExceeded => ("PATH_MTU_EXCEEDED", Conflict),
-    MtuTooSmall => ("MTU_TOO_SMALL", Conflict),
-    AggregateMtuUnsupported => ("AGGREGATE_MTU_UNSUPPORTED", Unsupported),
-    NativeConnectionLimited => ("NATIVE_CONNECTION_LIMIT", ResourceExhausted),
-    NativeRateLimited => ("NATIVE_RATE_LIMIT", RateLimited),
-    PolicyRateLimited => ("POLICY_RATE_LIMIT", RateLimited),
-    AmplificationLimited => ("AMPLIFICATION_RESOURCE_LIMITED", ResourceExhausted),
-    InboxLimited => ("INBOX_RESOURCE_LIMITED", ResourceExhausted),
-    OutputLimited => ("OUTPUT_RESOURCE_LIMITED", RateLimited),
-    TcpLimited => ("TCP_RESOURCE_LIMITED", ResourceExhausted),
-    NeighborLimited => ("NEIGHBOR_RESOURCE_LIMITED", ResourceExhausted),
-    EndpointLimited => ("TRANSPORT_RESOURCE_LIMITED", ResourceExhausted),
-    MtuStateLimited => ("MTU_RESOURCE_LIMITED", ResourceExhausted),
-    StunLimited => ("STUN_RESOURCE_LIMITED", ResourceExhausted),
-    PathLimited => ("PATH_RESOURCE_LIMITED", ResourceExhausted),
-    PendingLimited => ("PENDING_RESOURCE_LIMITED", ResourceExhausted),
-    RebindEndpointCapacity => ("REBIND_ENDPOINT_CAPACITY", ResourceExhausted),
-    PmtuNotNegotiated => ("PMTU_NOT_NEGOTIATED", Conflict),
-    PmtuPlatformDisabled => ("PMTU_PLATFORM_DISABLED", Unsupported),
-    PmtuContext => ("BAD_PMTU_CONTEXT", Conflict),
-    PmtuUnsolicitedAck => ("UNSOLICITED_PMTU_ACK", Conflict),
-    PmtuReadyRequiresNeighbor => ("PMTU_READY_REQUIRES_NEIGHBOR", Conflict),
-    PathMtuCapacity => ("BAD_PATH_MTU_CAPACITY", Conflict),
+//! 传输运行时错误。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TransportError {
+    #[error("datagram was only partially sent")]
+    PartialDatagram,
+    #[error("peering MTU is unsupported")]
+    PeeringMtuUnsupported,
+    #[error("peering MTU exceeded")]
+    PeeringMtuExceeded,
+    #[error("path MTU exceeded")]
+    PathMtuExceeded,
+    #[error("MTU is too small")]
+    MtuTooSmall,
+    #[error("aggregation MTU is unsupported")]
+    AggregateMtuUnsupported,
+    #[error("native connection limit reached")]
+    NativeConnectionLimited,
+    #[error("native rate limit reached")]
+    NativeRateLimited,
+    #[error("policy rate limit reached")]
+    PolicyRateLimited,
+    #[error("amplification resource limit reached")]
+    AmplificationLimited,
+    #[error("inbox resource limit reached")]
+    InboxLimited,
+    #[error("output resource limit reached")]
+    OutputLimited,
+    #[error("TCP resource limit reached")]
+    TcpLimited,
+    #[error("neighbor resource limit reached")]
+    NeighborLimited,
+    #[error("transport endpoint resource limit reached")]
+    EndpointLimited,
+    #[error("MTU state resource limit reached")]
+    MtuStateLimited,
+    #[error("STUN resource limit reached")]
+    StunLimited,
+    #[error("path resource limit reached")]
+    PathLimited,
+    #[error("pending resource limit reached")]
+    PendingLimited,
+    #[error("rebind endpoint capacity reached")]
+    RebindEndpointCapacity,
+    #[error("path MTU discovery was not negotiated")]
+    PmtuNotNegotiated,
+    #[error("path MTU discovery is disabled on this platform")]
+    PmtuPlatformDisabled,
+    #[error("invalid path MTU discovery context")]
+    PmtuContext,
+    #[error("unsolicited path MTU discovery acknowledgement")]
+    PmtuUnsolicitedAck,
+    #[error("path MTU readiness requires a neighbor")]
+    PmtuReadyRequiresNeighbor,
+    #[error("invalid path MTU capacity")]
+    PathMtuCapacity,
 }

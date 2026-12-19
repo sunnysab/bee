@@ -12,7 +12,7 @@ mod tests;
 use crate::{Bucket, ManagementView, Node};
 use bee_core::management::GovernanceError;
 use bee_core::{
-    Error, NodeId, Result,
+    Error, IpamError, NodeId, Result,
     identity::Identity,
     ipam::{self, AddressClaim},
     management::{
@@ -927,9 +927,8 @@ impl Plane {
             ) {
                 Ok(claim) => proposals.push(claim),
                 Err(
-                    failure @ Error::Invalid(
-                        "MANAGEMENT_OUT_OF_POOL" | "MANAGEMENT_PREFERRED_IP_CONFLICT",
-                    ),
+                    failure @ (Error::Invalid("MANAGEMENT_OUT_OF_POOL")
+                    | Error::Ipam(IpamError::PreferredIpConflict)),
                 ) => {
                     error.get_or_insert(failure);
                 }

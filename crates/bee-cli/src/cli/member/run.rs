@@ -1,4 +1,5 @@
 //! 前台运行入口。实例解析完成后只向运行时传递配置路径。
+use crate::cli::diagnostic::Exit;
 use bee::member::{self, Mode, RunOptions};
 use std::{path::PathBuf, process::ExitCode};
 
@@ -46,11 +47,11 @@ impl Options {
                 Ok(network) => network.member_config,
                 Err(error) => {
                     eprintln!("INSTANCE_SELECTION_FAILED: {error}");
-                    return ExitCode::FAILURE;
+                    return Exit::Failure.process();
                 }
             },
             #[cfg(windows)]
-            None => return ExitCode::from(2),
+            None => return Exit::Usage.process(),
         };
         let options = RunOptions {
             config: &config,
