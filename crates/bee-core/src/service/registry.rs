@@ -16,7 +16,7 @@
 //! list is not a health verdict and grants no business permission; the caller must
 //! still check Policy/Path and the live connection. `decode_body` validates bytes only,
 //! never membership, ownership or authority.
-use super::{Kind, Record, array, non_zero};
+use super::{Kind, Record, array};
 use crate::RpcFailure;
 use crate::identity::node_id;
 use crate::membership::{Members, Ticket};
@@ -88,13 +88,13 @@ impl Definition {
     /// Exact structure only: length/count, non-zero ports, strict tuple order.
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < DEFINITION_PREFIX {
-            return Err(Error::Invalid("BAD_DEFINITION_LENGTH"));
+            return Err(Error::Service(crate::ServiceError::DefinitionLength));
         }
         let count = usize::from(bytes[34]);
         if !(1..=MAX_DELEGATES).contains(&count)
             || bytes.len() != DEFINITION_PREFIX + DELEGATE_LEN * count
         {
-            return Err(Error::Invalid("BAD_DEFINITION_LENGTH"));
+            return Err(Error::Service(crate::ServiceError::DefinitionLength));
         }
         let definition = Self {
             service: array(bytes, 0),
@@ -115,21 +115,27 @@ impl Definition {
     }
 
     fn validate(&self) -> Result<()> {
-        non_zero(&self.service, "ZERO_SERVICE_ID")?;
+        if self.service == [0; 16] {
+            return Err(Error::Service(crate::ServiceError::DefinitionZeroServiceId));
+        }
         for delegate in &self.delegates {
-            non_zero(&delegate.node, "ZERO_DELEGATE_NODE")?;
+            if delegate.node == [0; 32] {
+                return Err(Error::Service(
+                    crate::ServiceError::DefinitionZeroDelegateNode,
+                ));
+            }
         }
         if !(1..=MAX_DELEGATES).contains(&self.delegates.len()) {
-            return Err(Error::Invalid("BAD_DEFINITION_COUNT"));
+            return Err(Error::Service(crate::ServiceError::DefinitionCount));
         }
         if self.virtual_port == 0 {
-            return Err(Error::Invalid("BAD_VIRTUAL_PORT"));
+            return Err(Error::Service(crate::ServiceError::DefinitionVirtualPort));
         }
         if self.delegates.iter().any(|delegate| delegate.port == 0) {
-            return Err(Error::Invalid("BAD_DELEGATE_PORT"));
+            return Err(Error::Service(crate::ServiceError::DefinitionDelegatePort));
         }
         if self.delegates.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(Error::Invalid("BAD_DELEGATE_ORDER"));
+            return Err(Error::Service(crate::ServiceError::DefinitionDelegateOrder));
         }
         Ok(())
     }
@@ -163,7 +169,7 @@ impl Instance {
     /// Exact 100-byte structure only. No signature, definition, delegate or member check.
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != INSTANCE_LEN {
-            return Err(Error::Invalid("BAD_INSTANCE_LENGTH"));
+            return Err(Error::Service(crate::ServiceError::InstanceLength));
         }
         let instance = Self {
             service: array(bytes, 0),
@@ -178,16 +184,24 @@ impl Instance {
     }
 
     fn validate(&self) -> Result<()> {
-        non_zero(&self.service, "ZERO_SERVICE_ID")?;
-        non_zero(&self.id, "ZERO_INSTANCE_ID")?;
-        non_zero(&self.definition, "ZERO_DEFINITION_ID")?;
-        non_zero(&self.target, "ZERO_TARGET_NODE")?;
+        if self.service == [0; 16] {
+            return Err(Error::Service(crate::ServiceError::DefinitionZeroServiceId));
+        }
+        if self.id == [0; 16] {
+            return Err(Error::Service(crate::ServiceError::InstanceZeroId));
+        }
+        if self.definition == [0; 32] {
+            return Err(Error::Service(crate::ServiceError::DefinitionZeroId));
+        }
+        if self.target == [0; 32] {
+            return Err(Error::Service(crate::ServiceError::InstanceZeroTargetNode));
+        }
         if self.target_port == 0 {
-            return Err(Error::Invalid("BAD_TARGET_PORT"));
+            return Err(Error::Service(crate::ServiceError::InstanceTargetPort));
         }
         // v1 has no weighted balancing; claiming another weight is rejected, not ignored.
         if self.weight != INSTANCE_WEIGHT {
-            return Err(Error::Invalid("BAD_INSTANCE_WEIGHT"));
+            return Err(Error::Service(crate::ServiceError::InstanceWeight));
         }
         Ok(())
     }
@@ -275,7 +289,7 @@ impl<B: Clone> Slot<B> {
     fn insert(&mut self, fact: Stored<B>, wall: u64, now: u64, expired: bool) -> Result<Apply> {
         let sequence = fact.record.claims.sequence;
         match sequence.cmp(&self.floor) {
-            std::cmp::Ordering::Less => Err(Error::Invalid("STALE_SEQUENCE")),
+            std::cmp::Ordering::Less => Err(Error::Service(crate::ServiceError::StaleSequence)),
             std::cmp::Ordering::Equal => {
                 if self.facts.iter().any(|known| known.id == fact.id) {
                     // Idempotent replay: never extend the original deadline.
@@ -401,7 +415,7 @@ pub struct Registry {
 impl Registry {
     pub fn new(network: NetworkId) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Invalid("ZERO_NETWORK"));
+            return Err(Error::Service(crate::ServiceError::ZeroNetwork));
         }
         Ok(Self {
             unavailable: false,
@@ -564,7 +578,7 @@ impl Registry {
         if record.claims.issued < ticket.claims.not_before
             || record.claims.issued >= ticket.claims.expires
         {
-            return Err(Error::Invalid("ISSUED_OUTSIDE_MEMBERSHIP"));
+            return Err(Error::Service(crate::ServiceError::IssuedOutsideMembership));
         }
         Ok(ticket)
     }
@@ -594,7 +608,7 @@ impl Registry {
             Kind::ServiceDefinition => self.accept_definition(record, members, wall, now),
             Kind::ServiceInstance => self.accept_instance(record, members, wall, now),
             Kind::Revocation => self.accept_revocation(record, members, wall, now),
-            _ => Err(Error::Invalid("NOT_REGISTRY_OBJECT")),
+            _ => Err(Error::Service(crate::ServiceError::NotRegistryObject)),
         }
     }
 
@@ -607,7 +621,7 @@ impl Registry {
     ) -> Result<Apply> {
         let body = Definition::decode_body(&record.body)?;
         if service_id(self.network, &record.origin, &body.namespace) != body.service {
-            return Err(Error::Invalid("BAD_SERVICE_ID"));
+            return Err(Error::Service(crate::ServiceError::DefinitionZeroServiceId));
         }
         let ticket = Self::proof_current(self.network, &record, members, wall, now, false)?;
         let id = record.id()?;
@@ -644,11 +658,15 @@ impl Registry {
                 crate::ServiceError::InstanceDefinitionUnknown,
             ))?;
             if slot.conflict() || slot.expired || now >= slot.deadline {
-                return Err(Error::Invalid("INSTANCE_DEFINITION_INVALID"));
+                return Err(Error::Service(
+                    crate::ServiceError::InstanceDefinitionInvalid,
+                ));
             }
             let definition = &slot.facts[0];
             if !Self::current(&definition.record, members, self.network, wall, now, false) {
-                return Err(Error::Invalid("INSTANCE_DEFINITION_INVALID"));
+                return Err(Error::Service(
+                    crate::ServiceError::InstanceDefinitionInvalid,
+                ));
             }
             if definition.id != body.definition {
                 return Err(Error::Rpc(RpcFailure::InstanceDefinitionStale));
@@ -691,7 +709,7 @@ impl Registry {
         let revocation = super::grant::Revocation::decode_body(&record.body)?;
         // Kinds 1..=3 belong to the Guest/Exposure registry; kind 4 is reserved.
         if !matches!(revocation.target_kind, 5 | 6) {
-            return Err(Error::Invalid("NOT_REGISTRY_REVOCATION"));
+            return Err(Error::Service(crate::ServiceError::NotRegistryRevocation));
         }
         let ticket = Self::proof_current(self.network, &record, members, wall, now, false)?;
         let key = (revocation.target_kind, revocation.target);
@@ -830,7 +848,7 @@ impl Registry {
     ) -> Result<Apply> {
         let displaced = if let Some(slot) = self.instances.get(&key) {
             if fact.record.claims.sequence < slot.floor {
-                return Err(Error::Invalid("STALE_SEQUENCE"));
+                return Err(Error::Service(crate::ServiceError::StaleSequence));
             }
             if fact.record.claims.sequence == slot.floor
                 && slot.facts.iter().any(|known| known.id == fact.id)
@@ -1054,7 +1072,7 @@ impl Registry {
             || ticket.claims.revision != record.claims.issuer_revision
             || ticket.claims.revoked
         {
-            return Err(Error::Invalid("BAD_REGISTRY_RESTORE_PROOF"));
+            return Err(Error::Service(crate::ServiceError::RestoreProof));
         }
         Ok(())
     }
@@ -1098,11 +1116,11 @@ impl Registry {
             } = fact;
             Self::restore_proof(network, members, &record, &ticket)?;
             if record.claims.kind != Kind::ServiceDefinition {
-                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+                return Err(Error::Service(crate::ServiceError::RestoreMalformed));
             }
             let body = Definition::decode_body(&record.body)?;
             if service_id(network, &record.origin, &body.namespace) != body.service {
-                return Err(Error::Invalid("BAD_SERVICE_ID"));
+                return Err(Error::Service(crate::ServiceError::DefinitionZeroServiceId));
             }
             let id = record.id()?;
             if registry
@@ -1112,7 +1130,7 @@ impl Registry {
             {
                 // A protected snapshot holds one sequence per logical key; mixing them
                 // would silently move a floor down.
-                return Err(Error::Invalid("BAD_REGISTRY_RESTORE_FLOOR"));
+                return Err(Error::Service(crate::ServiceError::RestoreFloor));
             }
             let stored = Stored {
                 id,
@@ -1121,7 +1139,7 @@ impl Registry {
                 body,
             };
             if registry.put_definition(stored, wall, now, expired)? == Apply::Duplicate {
-                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+                return Err(Error::Service(crate::ServiceError::RestoreMalformed));
             }
         }
 
@@ -1138,7 +1156,7 @@ impl Registry {
             } = fact;
             Self::restore_proof(network, members, &record, &ticket)?;
             if record.claims.kind != Kind::ServiceInstance {
-                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+                return Err(Error::Service(crate::ServiceError::RestoreMalformed));
             }
             let body = Instance::decode_body(&record.body)?;
             if body.target != node_id(&record.origin) {
@@ -1153,7 +1171,9 @@ impl Registry {
                 body,
             };
             match registry.put_instance(key, stored, wall, now, expired)? {
-                Apply::Duplicate => return Err(Error::Invalid("BAD_REGISTRY_RESTORE")),
+                Apply::Duplicate => {
+                    return Err(Error::Service(crate::ServiceError::RestoreMalformed));
+                }
                 Apply::CapacityDenied => {
                     return Err(Error::Service(crate::ServiceError::RegistryRestoreCapacity));
                 }
@@ -1175,15 +1195,15 @@ impl Registry {
             let Fact { record, ticket, .. } = &fact;
             Self::restore_proof(network, members, record, ticket)?;
             if record.claims.kind != Kind::Revocation {
-                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+                return Err(Error::Service(crate::ServiceError::RestoreMalformed));
             }
             let revocation = super::grant::Revocation::decode_body(&record.body)?;
             if !matches!(revocation.target_kind, 5 | 6) {
-                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+                return Err(Error::Service(crate::ServiceError::RestoreMalformed));
             }
             let key = (revocation.target_kind, revocation.target);
             if registry.revoked.contains_key(&key) || anchored.contains_key(&key) {
-                return Err(Error::Invalid("BAD_REGISTRY_RESTORE"));
+                return Err(Error::Service(crate::ServiceError::RestoreMalformed));
             }
             match registry.revocation_authorized(key, &record.origin) {
                 None => {

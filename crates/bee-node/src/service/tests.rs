@@ -1478,7 +1478,7 @@ fn saturated_registry_persists_anchored_revocation_and_endpoint_floor_across_res
     assert_eq!(registry.endpoint_restrictions(target, 8080), vec![service]);
     assert!(matches!(
         node.receive_service_record(target, &stale.encode().unwrap(), None, wall, now),
-        Err(Error::Invalid("STALE_SEQUENCE"))
+        Err(Error::Service(bee_core::ServiceError::StaleSequence))
     ));
     assert!(
         node.service_candidates(service, wall, now)

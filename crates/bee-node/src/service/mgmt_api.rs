@@ -753,6 +753,30 @@ fn domain_category(failure: &Error) -> RpcFailure {
             }
             bee_core::ServiceError::ServiceGuestRealNetworkPermitRequired => RpcFailure::Conflict,
             bee_core::ServiceError::ServiceMemberProofRequired => RpcFailure::Conflict,
+            // 服务对象的结构校验：请求体本身不合法，与旧的 Invalid 分类一致。
+            bee_core::ServiceError::DefinitionLength
+            | bee_core::ServiceError::DefinitionCount
+            | bee_core::ServiceError::DefinitionVirtualPort
+            | bee_core::ServiceError::DefinitionDelegatePort
+            | bee_core::ServiceError::DefinitionDelegateOrder
+            | bee_core::ServiceError::DefinitionZeroServiceId
+            | bee_core::ServiceError::DefinitionZeroDelegateNode
+            | bee_core::ServiceError::DefinitionZeroId
+            | bee_core::ServiceError::InstanceLength
+            | bee_core::ServiceError::InstanceTargetPort
+            | bee_core::ServiceError::InstanceWeight
+            | bee_core::ServiceError::InstanceZeroId
+            | bee_core::ServiceError::InstanceZeroTargetNode
+            | bee_core::ServiceError::NotRegistryObject
+            | bee_core::ServiceError::NotRegistryRevocation
+            | bee_core::ServiceError::IssuedOutsideMembership
+            | bee_core::ServiceError::StaleSequence
+            | bee_core::ServiceError::ZeroId
+            | bee_core::ServiceError::ZeroNetwork
+            | bee_core::ServiceError::RestoreMalformed
+            | bee_core::ServiceError::RestoreProof
+            | bee_core::ServiceError::RestoreFloor
+            | bee_core::ServiceError::InstanceDefinitionInvalid => RpcFailure::InvalidArgument,
         },
         Error::ServiceRuntime(reason) => match reason {
             bee_core::ServiceRuntimeError::StartupTimeout => RpcFailure::WaitTimeout,

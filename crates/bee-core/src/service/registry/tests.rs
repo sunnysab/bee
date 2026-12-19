@@ -24,26 +24,42 @@ fn fixture(name: &str) -> Record {
     panic!("missing fixture {name}");
 }
 
-fn assert_invalid<T>(result: Result<T>, message: &str) {
+/// 一个被拒绝的注册表操作：按类型区分结构校验、既有服务状态和 RPC 分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    Service(crate::ServiceError),
+    Rpc(RpcFailure),
+    Invalid(&'static str),
+}
+
+impl From<crate::ServiceError> for Refusal {
+    fn from(error: crate::ServiceError) -> Self {
+        Self::Service(error)
+    }
+}
+
+impl From<RpcFailure> for Refusal {
+    fn from(error: RpcFailure) -> Self {
+        Self::Rpc(error)
+    }
+}
+
+fn assert_invalid<T>(result: Result<T>, expected: impl Into<Refusal>) {
     let actual = match &result {
-        Err(Error::Invalid(actual)) => Some(*actual),
-        Err(Error::Rpc(failure)) => Some(failure.reason()),
-        Err(Error::Service(crate::ServiceError::Revoked)) => Some("REVOKED"),
-        Err(Error::Service(crate::ServiceError::InstanceTargetMismatch)) => {
-            Some("INSTANCE_TARGET_MISMATCH")
-        }
-        Err(Error::Service(crate::ServiceError::RegistryRestoreCapacity)) => {
-            Some("REGISTRY_RESTORE_CAPACITY")
-        }
+        Err(Error::Service(error)) => Some(Refusal::Service(*error)),
+        Err(Error::Rpc(failure)) => Some(Refusal::Rpc(*failure)),
+        Err(Error::Invalid(code)) => Some(Refusal::Invalid(code)),
         _ => None,
     };
+    let expected = expected.into();
     assert_eq!(
         actual,
-        Some(message),
-        "{message}: {:?}",
+        Some(expected),
+        "{expected:?}: {:?}",
         result.as_ref().err()
     );
 }
+
 fn signed(who: &Identity, kind: Kind, sequence: u64, expires: u64, body: Vec<u8>) -> Record {
     Record::signed(
         who,
@@ -260,12 +276,12 @@ fn pinned_definition_and_instance_vectors_round_trip() {
 fn assert_invalid_body_patches<T>(
     good: &[u8],
     decode: impl Fn(&[u8]) -> Result<T>,
-    cases: &[(usize, &[u8], &str)],
+    cases: &[(usize, &[u8], Refusal)],
 ) {
-    for &(offset, bytes, message) in cases {
+    for &(offset, bytes, expected) in cases {
         let mut bad = good.to_vec();
         bad[offset..offset + bytes.len()].copy_from_slice(bytes);
-        assert_invalid(decode(&bad), message);
+        assert_invalid(decode(&bad), expected);
     }
 }
 #[test]
@@ -283,12 +299,15 @@ fn definition_body_rejects_length_count_order_ports_and_duplicates() {
     for len in 0..good.len() {
         assert_invalid(
             Definition::decode_body(&good[..len]),
-            "BAD_DEFINITION_LENGTH",
+            Refusal::Service(crate::ServiceError::DefinitionLength),
         );
     }
     let mut trailing = good.clone();
     trailing.push(0);
-    assert_invalid(Definition::decode_body(&trailing), "BAD_DEFINITION_LENGTH");
+    assert_invalid(
+        Definition::decode_body(&trailing),
+        Refusal::Service(crate::ServiceError::DefinitionLength),
+    );
     let first = DEFINITION_PREFIX;
     let second = first + DELEGATE_LEN;
     let left = array::<DELEGATE_LEN>(&good, first);
@@ -298,22 +317,56 @@ fn definition_body_rejects_length_count_order_ports_and_duplicates() {
         &good,
         Definition::decode_body,
         &[
-            (34, &[0], "BAD_DEFINITION_LENGTH"),
-            (34, &[9], "BAD_DEFINITION_LENGTH"),
-            (34, &[255], "BAD_DEFINITION_LENGTH"),
-            (32, &[0; 2], "BAD_VIRTUAL_PORT"),
-            (first + 32, &[0; 2], "BAD_DELEGATE_PORT"),
+            (
+                34,
+                &[0],
+                Refusal::Service(crate::ServiceError::DefinitionLength),
+            ),
+            (
+                34,
+                &[9],
+                Refusal::Service(crate::ServiceError::DefinitionLength),
+            ),
+            (
+                34,
+                &[255],
+                Refusal::Service(crate::ServiceError::DefinitionLength),
+            ),
+            (
+                32,
+                &[0; 2],
+                Refusal::Service(crate::ServiceError::DefinitionVirtualPort),
+            ),
+            (
+                first + 32,
+                &[0; 2],
+                Refusal::Service(crate::ServiceError::DefinitionDelegatePort),
+            ),
             // Tuples must be strictly ordered and unique.
-            (first, &swapped, "BAD_DELEGATE_ORDER"),
-            (second, &left, "BAD_DELEGATE_ORDER"),
+            (
+                first,
+                &swapped,
+                Refusal::Service(crate::ServiceError::DefinitionDelegateOrder),
+            ),
+            (
+                second,
+                &left,
+                Refusal::Service(crate::ServiceError::DefinitionDelegateOrder),
+            ),
         ],
     );
 
     let mut encoded = Definition::decode_body(&good).unwrap();
     encoded.delegates.swap(0, 1);
-    assert_invalid(encoded.encode_body(), "BAD_DELEGATE_ORDER");
+    assert_invalid(
+        encoded.encode_body(),
+        Refusal::Service(crate::ServiceError::DefinitionDelegateOrder),
+    );
     encoded.delegates.clear();
-    assert_invalid(encoded.encode_body(), "BAD_DEFINITION_COUNT");
+    assert_invalid(
+        encoded.encode_body(),
+        Refusal::Service(crate::ServiceError::DefinitionCount),
+    );
 }
 
 #[test]
@@ -322,23 +375,61 @@ fn instance_body_rejects_length_zero_ids_and_weight() {
     let (service, definition) = service(&lab);
     let good = instance(&lab.a, service, [3; 16], &definition, 8080, 1, WALL + 30).body;
     for len in 0..good.len() {
-        assert_invalid(Instance::decode_body(&good[..len]), "BAD_INSTANCE_LENGTH");
+        assert_invalid(
+            Instance::decode_body(&good[..len]),
+            Refusal::Service(crate::ServiceError::InstanceLength),
+        );
     }
     let mut trailing = good.clone();
     trailing.push(0);
-    assert_invalid(Instance::decode_body(&trailing), "BAD_INSTANCE_LENGTH");
+    assert_invalid(
+        Instance::decode_body(&trailing),
+        Refusal::Service(crate::ServiceError::InstanceLength),
+    );
     assert_invalid_body_patches(
         &good,
         Instance::decode_body,
         &[
-            (0, &[0; 16], "ZERO_SERVICE_ID"),
-            (16, &[0; 16], "ZERO_INSTANCE_ID"),
-            (32, &[0; 32], "ZERO_DEFINITION_ID"),
-            (64, &[0; 32], "ZERO_TARGET_NODE"),
-            (96, &[0; 2], "BAD_TARGET_PORT"),
-            (98, &0u16.to_be_bytes(), "BAD_INSTANCE_WEIGHT"),
-            (98, &2u16.to_be_bytes(), "BAD_INSTANCE_WEIGHT"),
-            (98, &u16::MAX.to_be_bytes(), "BAD_INSTANCE_WEIGHT"),
+            (
+                0,
+                &[0; 16],
+                Refusal::Service(crate::ServiceError::DefinitionZeroServiceId),
+            ),
+            (
+                16,
+                &[0; 16],
+                Refusal::Service(crate::ServiceError::InstanceZeroId),
+            ),
+            (
+                32,
+                &[0; 32],
+                Refusal::Service(crate::ServiceError::DefinitionZeroId),
+            ),
+            (
+                64,
+                &[0; 32],
+                Refusal::Service(crate::ServiceError::InstanceZeroTargetNode),
+            ),
+            (
+                96,
+                &[0; 2],
+                Refusal::Service(crate::ServiceError::InstanceTargetPort),
+            ),
+            (
+                98,
+                &0u16.to_be_bytes(),
+                Refusal::Service(crate::ServiceError::InstanceWeight),
+            ),
+            (
+                98,
+                &2u16.to_be_bytes(),
+                Refusal::Service(crate::ServiceError::InstanceWeight),
+            ),
+            (
+                98,
+                &u16::MAX.to_be_bytes(),
+                Refusal::Service(crate::ServiceError::InstanceWeight),
+            ),
         ],
     );
 }
@@ -415,7 +506,7 @@ fn forged_wrong_network_and_owner_mismatch_are_rejected() {
     forged.signature[0] ^= 1;
     assert_invalid(
         registry.accept(forged, &lab.members, WALL, 0),
-        "BAD_SIGNATURE",
+        Refusal::Rpc(RpcFailure::BadSignature),
     );
 
     let body = Definition::decode_body(&definition.body).unwrap();
@@ -435,7 +526,7 @@ fn forged_wrong_network_and_owner_mismatch_are_rejected() {
     .unwrap();
     assert_invalid(
         registry.accept(wrong_network, &lab.members, WALL, 0),
-        "BAD_NETWORK",
+        Refusal::Invalid("BAD_NETWORK"),
     );
 
     // A different member cannot have its body relabelled into the owner's ServiceID.
@@ -450,7 +541,7 @@ fn forged_wrong_network_and_owner_mismatch_are_rejected() {
     let non_owner = signed(&lab.c, Kind::ServiceDefinition, 1, WALL + 100, body);
     assert_invalid(
         registry.accept(non_owner, &lab.members, WALL, 0),
-        "BAD_SERVICE_ID",
+        Refusal::Service(crate::ServiceError::DefinitionZeroServiceId),
     );
 }
 
@@ -479,7 +570,7 @@ fn delegates_targets_ports_data_and_definition_hash_must_match() {
             WALL,
             0,
         ),
-        "INSTANCE_NOT_DELEGATED",
+        Refusal::Rpc(RpcFailure::InstanceNotDelegated),
     );
     // a is delegated, but only for port 8080.
     assert_invalid(
@@ -489,7 +580,7 @@ fn delegates_targets_ports_data_and_definition_hash_must_match() {
             WALL,
             0,
         ),
-        "INSTANCE_NOT_DELEGATED",
+        Refusal::Rpc(RpcFailure::InstanceNotDelegated),
     );
     // A publisher cannot point its rights at another member's backend.
     let body = Instance {
@@ -505,7 +596,7 @@ fn delegates_targets_ports_data_and_definition_hash_must_match() {
     let wrong_target = signed(&lab.a, Kind::ServiceInstance, 1, WALL + 30, body);
     assert_invalid(
         registry.accept(wrong_target, &lab.members, WALL, 0),
-        "INSTANCE_TARGET_MISMATCH",
+        Refusal::Service(crate::ServiceError::InstanceTargetMismatch),
     );
 
     // DATA=false members may own a Definition but may not publish an Instance.
@@ -540,7 +631,7 @@ fn delegates_targets_ports_data_and_definition_hash_must_match() {
             WALL,
             0,
         ),
-        "PUBLISHER_NOT_DATA",
+        Refusal::Rpc(RpcFailure::PublisherNotData),
     );
 }
 
@@ -586,7 +677,7 @@ fn definition_update_makes_old_instances_unselectable() {
             WALL,
             0,
         ),
-        "INSTANCE_DEFINITION_STALE",
+        Refusal::Rpc(RpcFailure::InstanceDefinitionStale),
     );
     let republished = instance(&lab.a, service, [2; 16], &updated, 8080, 2, WALL + 30);
     registry.accept(republished, &lab.members, WALL, 0).unwrap();
@@ -756,7 +847,7 @@ fn same_sequence_conflict_survives_restore_and_higher_sequence_recovers() {
     );
     assert_invalid(
         registry.accept(stale, &lab.members, WALL, 0),
-        "STALE_SEQUENCE",
+        Refusal::Service(crate::ServiceError::StaleSequence),
     );
     let snapshot = registry.snapshot();
     assert_eq!(snapshot.definitions.len(), 2);
@@ -890,7 +981,7 @@ fn restore_requires_the_historical_root_and_rechecks_current_membership() {
     forged.definitions[0].ticket.claims.revision = 9;
     assert_invalid(
         Registry::restore(NET, &lab.members, forged, WALL, 0),
-        "BAD_SIGNATURE",
+        Refusal::Rpc(RpcFailure::BadSignature),
     );
 
     // Restore only reinstates facts. The old revision is not current, so selection
@@ -904,7 +995,7 @@ fn restore_requires_the_historical_root_and_rechecks_current_membership() {
     // The stale record itself is still rejected as current input.
     assert_invalid(
         restored.accept(record, &rotated, WALL, 0),
-        "REGISTRY_ISSUER_NOT_CURRENT",
+        Refusal::Rpc(RpcFailure::RegistryIssuerNotCurrent),
     );
 }
 
@@ -949,7 +1040,7 @@ fn capacity_never_evicts_existing_definitions_or_instances() {
             WALL,
             0,
         ),
-        "DEFINITION_CAPACITY",
+        Refusal::Rpc(RpcFailure::DefinitionCapacity),
     );
     // Excess positive items are rejected per item; the Registry never latches closed.
     assert!(!registry.unavailable());
@@ -984,7 +1075,7 @@ fn capacity_never_evicts_existing_definitions_or_instances() {
             WALL,
             0,
         ),
-        "SERVICE_INSTANCE_CAPACITY",
+        Refusal::Rpc(RpcFailure::ServiceInstanceCapacity),
     );
     assert!(!registry.unavailable());
     assert_eq!(
@@ -1016,14 +1107,14 @@ fn revocation_requires_target_authority_and_never_resurrects_old_objects() {
     // An unknown target is rejected without a tombstone and without claiming revocation.
     assert_invalid(
         registry.accept(revocation(&lab.a, 5, [0xee; 32], 1), &lab.members, WALL, 0),
-        "UNKNOWN_TARGET",
+        Refusal::Rpc(RpcFailure::UnknownTarget),
     );
     assert!(!registry.is_revoked(5, &[0xee; 32]));
 
     // Guest/Exposure targets are not Registry objects; kind 4 is reserved.
     assert_invalid(
         registry.accept(revocation(&lab.a, 1, instance_id, 2), &lab.members, WALL, 0),
-        "NOT_REGISTRY_REVOCATION",
+        Refusal::Service(crate::ServiceError::NotRegistryRevocation),
     );
     let reserved = {
         let mut body = vec![4u8];
@@ -1038,7 +1129,7 @@ fn revocation_requires_target_authority_and_never_resurrects_old_objects() {
     // A full member/admin that is neither publisher nor owner cannot revoke.
     assert_invalid(
         registry.accept(revocation(&lab.c, 5, instance_id, 4), &lab.members, WALL, 0),
-        "UNAUTHORIZED_REVOCATION",
+        Refusal::Rpc(RpcFailure::UnauthorizedRevocation),
     );
     assert_eq!(
         registry.candidates(&service, &lab.members, WALL, 0).len(),
@@ -1065,7 +1156,10 @@ fn revocation_requires_target_authority_and_never_resurrects_old_objects() {
         Apply::Duplicate
     );
     // Replaying the old positive object cannot revive it.
-    assert_invalid(registry.accept(record, &lab.members, WALL, 0), "REVOKED");
+    assert_invalid(
+        registry.accept(record, &lab.members, WALL, 0),
+        Refusal::Service(crate::ServiceError::Revoked),
+    );
     // A fresh InstanceID is a new explicit publication under the same delegate.
     let fresh = instance(&lab.a, service, [2; 16], &definition, 8080, 2, WALL + 30);
     registry.accept(fresh, &lab.members, WALL, 0).unwrap();
@@ -1124,7 +1218,7 @@ fn only_the_owner_can_revoke_a_definition() {
             WALL,
             0,
         ),
-        "UNAUTHORIZED_REVOCATION",
+        Refusal::Rpc(RpcFailure::UnauthorizedRevocation),
     );
     assert!(!registry.is_revoked(6, &second.id().unwrap()));
 
@@ -1150,7 +1244,7 @@ fn only_the_owner_can_revoke_a_definition() {
             WALL,
             0,
         ),
-        "REVOKED",
+        Refusal::Service(crate::ServiceError::Revoked),
     );
 }
 
@@ -1260,11 +1354,14 @@ fn tombstone_capacity_denies_only_the_offered_revocation() {
             .unwrap(),
         Apply::Duplicate
     );
-    assert_invalid(restored.accept(r, &lab.members, WALL, 0), "REVOKED");
+    assert_invalid(
+        restored.accept(r, &lab.members, WALL, 0),
+        Refusal::Service(crate::ServiceError::Revoked),
+    );
     let stale = instance(&lab.a, service, [1; 16], &definition, 8080, 2999, WALL + 30);
     assert_invalid(
         restored.accept(stale, &lab.members, WALL, 0),
-        "STALE_SEQUENCE",
+        Refusal::Service(crate::ServiceError::StaleSequence),
     );
 
     // The Store requires every signed revocation to survive later writes. There is no
@@ -1273,7 +1370,7 @@ fn tombstone_capacity_denies_only_the_offered_revocation() {
     let before = restored.snapshot();
     assert_invalid(
         restored.accept(update, &lab.members, WALL, 0),
-        "REVOCATION_ANCHOR_CAPACITY",
+        Refusal::Rpc(RpcFailure::RevocationAnchorCapacity),
     );
     assert_eq!(restored.snapshot(), before);
     restored.tick(WALL + 31, 31_000);
@@ -1301,12 +1398,12 @@ fn tombstone_capacity_denies_only_the_offered_revocation() {
     row.ticket = ticket(&lab.root, &lab.c, 1, true);
     assert_invalid(
         Registry::restore(NET, &lab.members, unauthorized, WALL, 0),
-        "UNAUTHORIZED_REVOCATION",
+        Refusal::Rpc(RpcFailure::UnauthorizedRevocation),
     );
     snapshot.instances.clear();
     assert_invalid(
         Registry::restore(NET, &lab.members, snapshot, WALL, 0),
-        "REGISTRY_RESTORE_CAPACITY",
+        Refusal::Service(crate::ServiceError::RegistryRestoreCapacity),
     );
 }
 
@@ -1739,7 +1836,7 @@ fn endpoint_binding_capacity_rejects_the_excess_instance_and_prunes_on_expiry() 
     corrupt.instances.push(live);
     assert_invalid(
         Registry::restore(NET, &lab.members, corrupt, WALL, 0),
-        "REGISTRY_RESTORE_CAPACITY",
+        Refusal::Service(crate::ServiceError::RegistryRestoreCapacity),
     );
 }
 
@@ -1917,11 +2014,11 @@ fn saturated_tombstones_still_fail_closed_for_revoked_live_target() {
     // The third proof would displace the revoked definition (largest ObjectID).
     assert_invalid(
         restored.accept(conflict_b, &lab.members, WALL, 0),
-        "REVOCATION_ANCHOR_CAPACITY",
+        Refusal::Rpc(RpcFailure::RevocationAnchorCapacity),
     );
     assert_invalid(
         restored.accept(next_def, &lab.members, WALL, 0),
-        "REVOCATION_ANCHOR_CAPACITY",
+        Refusal::Rpc(RpcFailure::RevocationAnchorCapacity),
     );
     assert!(
         restored
