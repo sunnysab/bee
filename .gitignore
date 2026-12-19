@@ -35,6 +35,11 @@ __pycache__/
 /packaging/arch/bee-apiary/bee-apiary-bridge
 /packaging/arch/bee-apiary/SOURCES
 
+# Debian 打包临时目录和二进制产物
+/debian/
+/bee-prebuilt-*
+/packaging/debian/*.deb
+
 # OpenPencil 设计稿（本地）
 /design/
 

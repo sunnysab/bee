@@ -136,7 +136,7 @@ Arch 的用户态程序分成两个包，取代原来的单个 `bee`：
 | 包 | 内容 |
 | --- | --- |
 | `bee-cli` | `bee` 二进制、`bee@.service`、`bee-dns@.service`、`bee` 系统账户与 `/etc/bee`、`/etc/bee/member`、`/var/lib/bee`、`/run/bee` 的 tmpfiles、许可证 |
-| `bee-apiary` | `apiary` GUI、`bee-apiary-bridge`、`bee-apiary.socket`、`bee-apiary@.service`、`apiary` 组与 `/run/apiary` 的 tmpfiles、polkit 规则、`.desktop` 与各档图标、[安装指南](../docs/apiary-install.md) |
+| `bee-apiary` | `apiary` GUI、`bee-apiary-bridge`、`bee-apiary.socket`、`bee-apiary.service`、`apiary` 组与 `/run/apiary` 的 tmpfiles、polkit 规则、`.desktop` 与各档图标、[安装指南](../docs/apiary-install.md) |
 
 `bee-apiary` 依赖 `bee-cli`（桥以 `bee` 账户运行，`apiary.conf` 用 `m bee apiary` 建立
 组成员关系）。`bee-cli` 声明 `provides=('bee')` 与 `replaces=('bee')`：已安装旧 `bee`
@@ -192,6 +192,7 @@ sudo pacman -U bee-cli-0.4.0-1-x86_64.pkg.tar.zst bee-apiary-0.4.0-1-x86_64.pkg.
 ```bash
 set -euo pipefail
 arch=$(dpkg-architecture -qDEB_HOST_ARCH)
+version=$(dpkg-parsechangelog -S Version)
 case "$arch" in
   amd64)
     cargo build --release --locked -p bee-cli
@@ -208,9 +209,10 @@ test ! -e debian
 install -m755 "$binary" "bee-prebuilt-$arch"
 cp -a packaging/debian debian
 dpkg-buildpackage -b -us -uc
+mv "../bee_${version}_${arch}.deb" packaging/debian/
 ```
 
-Debian 包将程序放到 `/usr/lib/bee/bee`，由 `/usr/bin/bee` 链接。模板位于 `/usr/lib/systemd/system/bee@.service` 和 `/usr/lib/systemd/system/bee-dns@.service`。安装时由 sysusers 创建账户，按 `/usr/lib/tmpfiles.d/bee.conf` 建立目录；升级时重启正在运行的 `bee@*.service` 实例，并按已有的 DNS 配置启用对应模板。生成的二进制包位于仓库的父目录。
+Debian 包将程序放到 `/usr/lib/bee/bee`，由 `/usr/bin/bee` 链接。模板位于 `/usr/lib/systemd/system/bee@.service` 和 `/usr/lib/systemd/system/bee-dns@.service`。安装时由 sysusers 创建账户，按 `/usr/lib/tmpfiles.d/bee.conf` 建立目录；升级时重启正在运行的 `bee@*.service` 实例，并按已有的 DNS 配置启用对应模板。生成的二进制包移到 `packaging/debian/`，与配方放在一起且不纳入 Git。
 
 ## 安装后的人工步骤
 
