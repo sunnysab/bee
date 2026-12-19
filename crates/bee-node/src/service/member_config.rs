@@ -1740,7 +1740,7 @@ fn bootstraps(
                 return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
             }
             if binds.contains(&address) {
-                return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
+                return Err(Error::Rpc(bee_core::RpcFailure::SelfEndpointHint));
             }
             if !lab_endpoints.insert(address) {
                 return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
@@ -2101,7 +2101,7 @@ impl Config {
             }
         }
         if ticket.claims.subject != identity.public() || ticket.claims.revoked {
-            return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
+            return Err(Error::Rpc(bee_core::RpcFailure::SelfTicketMismatch));
         }
         ticket.verify(network, &roots, initial)?;
         if let Some(permit) = &permit {

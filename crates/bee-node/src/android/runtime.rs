@@ -176,7 +176,7 @@ pub(super) fn build_node(
         members.apply(config::read_ticket(&bootstrap.ticket_file)?, wall, 0)?;
     }
     if own.claims.subject != identity.public() {
-        return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
+        return Err(Error::Rpc(bee_core::RpcFailure::SelfTicketMismatch));
     }
     let trust: Trust = members.trust(wall, 0);
 

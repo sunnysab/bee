@@ -187,7 +187,7 @@ impl Store {
                     Ok(file) => (file, true),
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                         if require_new {
-                            return Err(Error::Invalid("STATE_PAIR_MISMATCH"));
+                            return Err(Error::Rpc(bee_core::RpcFailure::StatePairMismatch));
                         }
                         (options().open(path)?, false)
                     }
@@ -195,7 +195,9 @@ impl Store {
                 }
             } else {
                 match options().open(path) {
-                    Ok(_) if require_new => return Err(Error::Invalid("STATE_PAIR_MISMATCH")),
+                    Ok(_) if require_new => {
+                        return Err(Error::Rpc(bee_core::RpcFailure::StatePairMismatch));
+                    }
                     Ok(file) => (file, false),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         return Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED"));
@@ -544,7 +546,7 @@ mod tests {
         assert!(Store::open(&temp.path(), [1; 6], [2; 32], true, false).is_err());
         assert!(matches!(
             Store::open(&temp.path(), [1; 6], [2; 32], true, true),
-            Err(Error::Invalid("STATE_PAIR_MISMATCH"))
+            Err(Error::Rpc(bee_core::RpcFailure::StatePairMismatch))
         ));
         drop(store);
         assert!(Store::open(&temp.path(), [9; 6], [2; 32], false, false).is_err());
@@ -652,7 +654,7 @@ fn windows_open(
         })
     };
     let file = match existing() {
-        Ok(_) if require_new => return Err(Error::Invalid("STATE_PAIR_MISMATCH")),
+        Ok(_) if require_new => return Err(Error::Rpc(bee_core::RpcFailure::StatePairMismatch)),
         Ok(file) => file,
         Err(Error::Invalid("AUTHORIZATION_STORE_REQUIRED")) if allow_create => {
             let nonce: [u8; 16] = bee_core::random()?;
@@ -671,7 +673,7 @@ fn windows_open(
                 Ok(()) => return Ok((file, directory)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     if require_new {
-                        return Err(Error::Invalid("STATE_PAIR_MISMATCH"));
+                        return Err(Error::Rpc(bee_core::RpcFailure::StatePairMismatch));
                     }
                     drop(file);
                     existing()?
@@ -723,7 +725,7 @@ mod windows_tests {
         drop(store);
         assert!(matches!(
             Store::open(&file, [1; 6], [2; 32], true, true),
-            Err(Error::Invalid("STATE_PAIR_MISMATCH"))
+            Err(Error::Rpc(bee_core::RpcFailure::StatePairMismatch))
         ));
         let store = Store::open(&file, [1; 6], [2; 32], false, false).unwrap();
         assert_eq!(store.entries().unwrap().next().unwrap().ticket, ticket);

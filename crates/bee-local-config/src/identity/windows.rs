@@ -6,10 +6,10 @@ use std::{ffi::OsStr, fs::File, path::Path};
 fn directory_and_name(path: &Path) -> Result<(ProtectedDir, &OsStr)> {
     let parent = path
         .parent()
-        .ok_or(Error::Invalid("UNSAFE_IDENTITY_FILE"))?;
+        .ok_or(Error::Rpc(bee_core::RpcFailure::UnsafeIdentityFile))?;
     let name = path
         .file_name()
-        .ok_or(Error::Invalid("UNSAFE_IDENTITY_FILE"))?;
+        .ok_or(Error::Rpc(bee_core::RpcFailure::UnsafeIdentityFile))?;
     Ok((ProtectedDir::open(parent)?, name))
 }
 

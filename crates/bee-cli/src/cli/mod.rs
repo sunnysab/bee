@@ -148,5 +148,5 @@ fn result(error_prefix: &str, result: bee_core::Result<()>) -> ExitCode {
 #[cfg(any(target_os = "linux", windows))]
 fn decode<const N: usize>(value: &str) -> bee_core::Result<[u8; N]> {
     bee_node::management_rpc::decode(value)
-        .map_err(|_| bee_core::Error::Invalid("BAD_PROVISION_CONFIG"))
+        .map_err(|_| bee_core::Error::Rpc(bee_core::RpcFailure::BadProvisionConfig))
 }

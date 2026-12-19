@@ -227,7 +227,9 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
             now,
             0,
         ),
-        Err(bee_core::Error::Invalid("SELF_TICKET_MISMATCH"))
+        Err(bee_core::Error::Rpc(
+            bee_core::RpcFailure::SelfTicketMismatch
+        ))
     ));
     assert!(!wrong_sequence.exists());
     assert!(!wrong_sequence.with_extension("sequence.auth").exists());

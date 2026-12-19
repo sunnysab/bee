@@ -261,7 +261,7 @@ impl Record {
                 endpoints,
             } => {
                 if ticket.len() != TICKET_LEN {
-                    return Err(Error::Invalid("BAD_TICKET_LENGTH"));
+                    return Err(Error::Rpc(crate::RpcFailure::BadTicketLength));
                 }
                 if endpoints.len() > MAX_HINTS {
                     return Err(Error::Invalid("TOO_MANY_HINTS"));
@@ -376,7 +376,7 @@ impl Record {
                     return Err(Error::Invalid("ZERO_BOOT"));
                 }
                 if ticket.len() != TICKET_LEN {
-                    return Err(Error::Invalid("BAD_TICKET_LENGTH"));
+                    return Err(Error::Rpc(crate::RpcFailure::BadTicketLength));
                 }
                 if endpoints.len() > MAX_HINTS {
                     return Err(Error::Invalid("TOO_MANY_HINTS"));

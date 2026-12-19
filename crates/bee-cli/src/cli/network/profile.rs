@@ -41,7 +41,7 @@ impl Profile {
         let request = ProfileSpec {
             authority: self.authority,
             bootstrap_public: crate::cli::decode(&self.bootstrap_public)
-                .map_err(|_| bee_core::Error::Invalid("NETWORK_PROFILE_INVALID"))?,
+                .map_err(|_| bee_core::Error::Rpc(bee_core::RpcFailure::NetworkProfileInvalid))?,
             bootstrap_ticket: self.bootstrap_ticket,
             binds: self.binds,
             endpoints: self.endpoints,
@@ -56,7 +56,7 @@ impl Profile {
                     index + 1,
                     request.binds[index]
                 );
-                bee_core::Error::Invalid("NETWORK_PROFILE_INVALID")
+                bee_core::Error::Rpc(bee_core::RpcFailure::NetworkProfileInvalid)
             }
             ProfileError::Provision(error) => error,
         })?;

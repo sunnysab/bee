@@ -1396,9 +1396,9 @@ fn name_of(index: u32) -> Result<String> {
 
 fn c_name(name: &str) -> Result<std::ffi::CString> {
     if name.is_empty() || name.len() >= IF_NAME_MAX {
-        return Err(Error::Invalid("HOST_TUN_NAME"));
+        return Err(Error::Host(bee_core::HostError::TunName));
     }
-    std::ffi::CString::new(name).map_err(|_| Error::Invalid("HOST_TUN_NAME"))
+    std::ffi::CString::new(name).map_err(|_| Error::Host(bee_core::HostError::TunName))
 }
 
 fn pin_ip() -> Result<File> {

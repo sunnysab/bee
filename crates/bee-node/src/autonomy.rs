@@ -600,7 +600,7 @@ impl Node {
         for (ticket, addresses) in pins {
             let id = bee_core::identity::node_id(&ticket.claims.subject);
             if id == self.id() {
-                return Err(Error::Invalid("SELF_BOOTSTRAP_TICKET"));
+                return Err(Error::Rpc(bee_core::RpcFailure::SelfBootstrapTicket));
             }
             if !declared.insert(id) {
                 return Err(Error::Invalid("BOOTSTRAP_ALREADY_CONFIGURED"));

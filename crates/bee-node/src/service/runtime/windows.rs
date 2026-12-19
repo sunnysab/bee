@@ -128,7 +128,7 @@ fn load_config(path: &Path) -> Result<Config> {
 fn wall() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Invalid("CLOCK"))?
+        .map_err(|_| Error::Rpc(bee_core::RpcFailure::ProvisionClock))?
         .as_secs())
 }
 

@@ -12,7 +12,7 @@ fn check(file: &File) -> Result<()> {
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.permissions().mode() & 0o077 != 0
     {
-        return Err(Error::Invalid("UNSAFE_IDENTITY_FILE"));
+        return Err(Error::Rpc(bee_core::RpcFailure::UnsafeIdentityFile));
     }
     Ok(())
 }

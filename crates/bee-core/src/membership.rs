@@ -115,7 +115,7 @@ impl Ticket {
     /// Structural decode only; signature and Authority root are checked by `verify`.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != TICKET_LEN {
-            return Err(Error::Invalid("BAD_TICKET_LENGTH"));
+            return Err(Error::Rpc(crate::RpcFailure::BadTicketLength));
         }
         if &bytes[..4] != MAGIC {
             return Err(Error::Invalid("BAD_TICKET_MAGIC"));
@@ -736,13 +736,13 @@ mod tests {
         ));
         assert!(matches!(
             Ticket::decode(&good[..TICKET_LEN - 1]),
-            Err(Error::Invalid("BAD_TICKET_LENGTH"))
+            Err(Error::Rpc(crate::RpcFailure::BadTicketLength))
         ));
         let mut long = good.clone();
         long.push(0);
         assert!(matches!(
             Ticket::decode(&long),
-            Err(Error::Invalid("BAD_TICKET_LENGTH"))
+            Err(Error::Rpc(crate::RpcFailure::BadTicketLength))
         ));
     }
 

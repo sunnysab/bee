@@ -302,7 +302,8 @@ pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
     if bytes.len() > NetworkConfig::MAX_BYTES {
         return Err(Error::Capacity(bee_core::CapacityError::NetworkConfig));
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| Error::Invalid("BAD_NETWORK_CONFIG_TOML"))?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| Error::Rpc(bee_core::RpcFailure::BadNetworkConfigToml))?;
     // Keep the immutable document for deserialization so TOML is only parsed once.
     let doc = text.parse::<toml_edit::Document<_>>().map_err(|error| {
         let message = error.message();
@@ -310,7 +311,7 @@ pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
         {
             Error::Invalid("DUPLICATE_NETWORK_CONFIG_KEY")
         } else {
-            Error::Invalid("BAD_NETWORK_CONFIG_TOML")
+            Error::Rpc(bee_core::RpcFailure::BadNetworkConfigToml)
         }
     })?;
     let raw: RawNetwork = toml_edit::de::from_document(doc).map_err(|error| {

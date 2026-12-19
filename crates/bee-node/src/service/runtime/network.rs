@@ -102,7 +102,7 @@ fn replace_socket(
     now: u64,
 ) -> bee_core::Result<()> {
     if node.transports.tuple_owner(address).is_some() || node.peering.occupies(address) {
-        return Err(bee_core::Error::Invalid("SELF_ENDPOINT_HINT"));
+        return Err(bee_core::Error::Rpc(bee_core::RpcFailure::SelfEndpointHint));
     }
     node.native_io.check_alive()?;
     node.transport_policy()

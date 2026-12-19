@@ -126,7 +126,7 @@ impl Join {
             for pair in self.device.bootstrap.as_chunks::<2>().0 {
                 let address = pair[1]
                     .parse()
-                    .map_err(|_| Error::Invalid("JOIN_BOOTSTRAP_ADDRESS"))?;
+                    .map_err(|_| Error::Rpc(bee_core::RpcFailure::JoinBootstrapAddress))?;
                 peers.push((std::path::Path::new(&pair[0]), address));
             }
             options.bootstraps = &peers;

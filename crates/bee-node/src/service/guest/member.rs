@@ -134,7 +134,7 @@ impl Member {
         let now = now.saturating_add(started.elapsed().as_millis() as u64);
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| bee_core::Error::Invalid("CLOCK"))?
+            .map_err(|_| bee_core::Error::Rpc(bee_core::RpcFailure::ProvisionClock))?
             .as_secs();
         self.host.poll(node, wall, now)?;
         let tun = &mut self.tun;

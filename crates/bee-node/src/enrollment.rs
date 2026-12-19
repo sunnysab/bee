@@ -235,7 +235,7 @@ impl Node {
             }
         }
         if config.ticket.claims.subject != identity.public() || config.ticket.claims.revoked {
-            return Err(Error::Invalid("SELF_TICKET_MISMATCH"));
+            return Err(Error::Rpc(bee_core::RpcFailure::SelfTicketMismatch));
         }
         let network = config.ticket.claims.network;
         config.ticket.verify(network, &config.authorities, wall)?;
@@ -339,7 +339,7 @@ impl Node {
         }
         let own = self.addresses()?;
         if addresses.iter().any(|address| own.contains(address)) {
-            return Err(Error::Invalid("SELF_ENDPOINT_HINT"));
+            return Err(Error::Rpc(bee_core::RpcFailure::SelfEndpointHint));
         }
         // An operator-pinned identity is trusted host input, never proof of a live Neighbor.
         self.admit_member_ticket(ticket, wall, now)?;
