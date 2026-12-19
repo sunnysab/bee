@@ -240,6 +240,7 @@ fn failure(id: Value, failure: Error) -> Value {
         Error::Store(reason) => reason.category(),
         Error::Capacity(_) => RpcFailure::ResourceExhausted,
         Error::Transport(reason) => reason.category(),
+        Error::Path(reason) => reason.category(),
         Error::Identifier(_) | Error::Invalid(_) => RpcFailure::InvalidArgument,
         Error::OutcomeUnknown {
             operation: bee_core::UncertainOperation::RejoinPublish,

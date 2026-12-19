@@ -73,8 +73,12 @@ impl PlanConstraints {
 
     fn no_path<T>(self) -> Result<Vec<T>> {
         match self.route {
-            Some(RoutePolicy::DirectOnly) => Err(Error::Invalid("POLICY_NO_DIRECT_PATH")),
-            Some(RoutePolicy::RelayOnly) => Err(Error::Invalid("POLICY_NO_RELAY_PATH")),
+            Some(RoutePolicy::DirectOnly) => {
+                Err(Error::Path(bee_core::PathError::PolicyNoDirectPath))
+            }
+            Some(RoutePolicy::RelayOnly) => {
+                Err(Error::Path(bee_core::PathError::PolicyNoRelayPath))
+            }
             _ => Ok(Vec::new()),
         }
     }
@@ -140,7 +144,7 @@ impl Planner {
     /// A zero NetworkID is not a network this node could ever be authorized in.
     pub fn new(network: NetworkId) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Invalid("BAD_NETWORK"));
+            return Err(Error::Path(bee_core::PathError::BadNetwork));
         }
         Ok(Self { network })
     }
@@ -153,22 +157,22 @@ impl Planner {
         family: PathFamily,
     ) -> Result<Option<Adjacency>> {
         if graph.network != self.network {
-            return Err(Error::Invalid("NETWORK_DENIED"));
+            return Err(Error::Path(bee_core::PathError::NetworkDenied));
         }
         // Sizing is checked before any per-record validation so a large graph is refused
         // without being walked.
         if graph.nodes.len() > MAX_NODES || graph.links.len() > MAX_LINKS {
-            return Err(Error::Invalid("RESOURCE_LIMITED"));
+            return Err(Error::Path(bee_core::PathError::ResourceLimited));
         }
         if source == [0; 32] || target == [0; 32] {
-            return Err(Error::Invalid("BAD_ENDPOINT"));
+            return Err(Error::Path(bee_core::PathError::BadEndpoint));
         }
         if source == target {
-            return Err(Error::Invalid("SELF_PATH"));
+            return Err(Error::Path(bee_core::PathError::SelfPath));
         }
         for (key, view) in &graph.nodes {
             if *key == [0; 32] || view.id != *key {
-                return Err(Error::Invalid("BAD_GRAPH"));
+                return Err(Error::Path(bee_core::PathError::BadGraph));
             }
         }
         let Some(source_view) = graph.nodes.get(&source) else {
@@ -310,17 +314,17 @@ impl Adjacency {
                 || link.cost == 0
                 || link.cost > MAX_LINK_COST
             {
-                return Err(Error::Invalid("BAD_GRAPH"));
+                return Err(Error::Path(bee_core::PathError::BadGraph));
             }
             // A dangling endpoint means the snapshot is not the verified graph it claims.
             let a = graph
                 .nodes
                 .get(&link.a)
-                .ok_or(Error::Invalid("BAD_GRAPH"))?;
+                .ok_or(Error::Path(bee_core::PathError::BadGraph))?;
             let b = graph
                 .nodes
                 .get(&link.b)
-                .ok_or(Error::Invalid("BAD_GRAPH"))?;
+                .ok_or(Error::Path(bee_core::PathError::BadGraph))?;
             if !(a.relay || a.id == source || a.id == target)
                 || !(b.relay || b.id == source || b.id == target)
             {
@@ -778,22 +782,22 @@ mod tests {
     fn foreign_networks_and_malformed_endpoints_are_refused() {
         assert!(matches!(
             Planner::new([0; 6]),
-            Err(Error::Invalid("BAD_NETWORK"))
+            Err(Error::Path(bee_core::PathError::BadNetwork))
         ));
         let mut g = graph(&[1, 2], 1, 2, vec![link(1, 2, TransportKind::Udp4, 1)]);
         g.network = [8; 6];
         assert!(matches!(
             planner().plan(&g, id(1), id(2), PlanConstraints::default()),
-            Err(Error::Invalid("NETWORK_DENIED"))
+            Err(Error::Path(bee_core::PathError::NetworkDenied))
         ));
         let g = graph(&[1, 2], 1, 2, vec![link(1, 2, TransportKind::Udp4, 1)]);
         assert!(matches!(
             planner().plan(&g, [0; 32], id(2), PlanConstraints::default()),
-            Err(Error::Invalid("BAD_ENDPOINT"))
+            Err(Error::Path(bee_core::PathError::BadEndpoint))
         ));
         assert!(matches!(
             planner().plan(&g, id(1), id(1), PlanConstraints::default()),
-            Err(Error::Invalid("SELF_PATH"))
+            Err(Error::Path(bee_core::PathError::SelfPath))
         ));
     }
 
@@ -864,7 +868,7 @@ mod tests {
             let g = graph(&[1, 2], 1, 2, vec![link(1, 2, TransportKind::Udp4, bad)]);
             assert!(matches!(
                 planner().plan(&g, id(1), id(2), PlanConstraints::default()),
-                Err(Error::Invalid("BAD_GRAPH"))
+                Err(Error::Path(bee_core::PathError::BadGraph))
             ));
         }
         // Seven hops at the per-record maximum stay exact in u64.
@@ -942,7 +946,7 @@ mod tests {
         ] {
             assert!(matches!(
                 planner().plan(&base(links), id(1), id(2), PlanConstraints::default()),
-                Err(Error::Invalid("BAD_GRAPH"))
+                Err(Error::Path(bee_core::PathError::BadGraph))
             ));
         }
         // A node whose stored view disagrees with its map key is not a verified graph.
@@ -955,7 +959,7 @@ mod tests {
         };
         assert!(matches!(
             planner().plan(&mismatched, id(1), id(2), PlanConstraints::default()),
-            Err(Error::Invalid("BAD_GRAPH"))
+            Err(Error::Path(bee_core::PathError::BadGraph))
         ));
     }
 
@@ -972,7 +976,7 @@ mod tests {
         oversized.nodes.insert(extra.id, extra);
         assert!(matches!(
             planner().plan(&oversized, id(1), id(2), PlanConstraints::default()),
-            Err(Error::Invalid("RESOURCE_LIMITED"))
+            Err(Error::Path(bee_core::PathError::ResourceLimited))
         ));
         // Exactly MAX_LINKS parallel records stay within budget and collapse to one edge.
         let max_links = u32::try_from(MAX_LINKS).unwrap();
@@ -991,7 +995,7 @@ mod tests {
         );
         assert!(matches!(
             planner().plan(&too_many, id(1), id(2), PlanConstraints::default()),
-            Err(Error::Invalid("RESOURCE_LIMITED"))
+            Err(Error::Path(bee_core::PathError::ResourceLimited))
         ));
     }
 
@@ -1047,7 +1051,7 @@ mod tests {
         );
         assert!(matches!(
             constrained(&relay_only, RoutePolicy::DirectOnly),
-            Err(Error::Invalid("POLICY_NO_DIRECT_PATH"))
+            Err(Error::Path(bee_core::PathError::PolicyNoDirectPath))
         ));
         let direct_only = graph(&[1, 2], 1, 2, vec![link(1, 2, TransportKind::Udp4, 1)]);
         let routes = constrained(&direct_only, RoutePolicy::PreferRelay).unwrap();
@@ -1055,7 +1059,7 @@ mod tests {
         assert_eq!(routes[0].fallback_reason, Some("RELAY_PREFERENCE_FALLBACK"));
         assert!(matches!(
             constrained(&direct_only, RoutePolicy::RelayOnly),
-            Err(Error::Invalid("POLICY_NO_RELAY_PATH"))
+            Err(Error::Path(bee_core::PathError::PolicyNoRelayPath))
         ));
         let empty = graph(&[1, 2], 1, 2, vec![]);
         for rule in [RoutePolicy::PreferDirect, RoutePolicy::PreferRelay] {
@@ -1064,11 +1068,11 @@ mod tests {
         for g in [empty, graph(&[1], 1, 2, vec![])] {
             assert!(matches!(
                 constrained(&g, RoutePolicy::DirectOnly),
-                Err(Error::Invalid("POLICY_NO_DIRECT_PATH"))
+                Err(Error::Path(bee_core::PathError::PolicyNoDirectPath))
             ));
             assert!(matches!(
                 constrained(&g, RoutePolicy::RelayOnly),
-                Err(Error::Invalid("POLICY_NO_RELAY_PATH"))
+                Err(Error::Path(bee_core::PathError::PolicyNoRelayPath))
             ));
         }
     }
@@ -1115,7 +1119,7 @@ mod tests {
                 let removed = g.links.remove(endpoint);
                 assert!(matches!(
                     planner().plan(&g, id(1), id(2), constraints),
-                    Err(Error::Invalid("POLICY_NO_RELAY_PATH"))
+                    Err(Error::Path(bee_core::PathError::PolicyNoRelayPath))
                 ));
                 g.links.insert(endpoint, removed);
             }
@@ -1160,7 +1164,7 @@ mod tests {
                     ..constraints
                 }
             ),
-            Err(Error::Invalid("POLICY_NO_DIRECT_PATH"))
+            Err(Error::Path(bee_core::PathError::PolicyNoDirectPath))
         ));
     }
 
@@ -1300,7 +1304,7 @@ mod tests {
         );
         assert!(matches!(
             constrained(&g, RoutePolicy::RelayOnly),
-            Err(Error::Invalid("POLICY_NO_RELAY_PATH"))
+            Err(Error::Path(bee_core::PathError::PolicyNoRelayPath))
         ));
         let routes = constrained(&g, RoutePolicy::PreferRelay).unwrap();
         assert_eq!(routes[0].hops, hops(&[1, 2]));

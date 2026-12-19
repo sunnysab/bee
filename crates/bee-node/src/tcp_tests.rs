@@ -448,7 +448,7 @@ fn duplicate_or_late_abort_of_an_old_path_cannot_kill_a_ready_path() {
     };
     assert!(matches!(
         deliver(&mut nodes, 2, 1, &late, WALL, 200),
-        Err(Error::Invalid("STALE_GENERATION"))
+        Err(Error::Path(bee_core::PathError::StaleGeneration))
     ));
 
     // The READY path is untouched by either late control frame and still carries DATA.

@@ -223,7 +223,7 @@ fn session_authorization_denial_never_publishes_staged_neighbor_keys() {
             node.path_runtime.governed.insert(peer, Effective::Conflict);
             assert!(matches!(
                 node.signal(&signal, WALL, 0),
-                Err(Error::Invalid("POLICY_CONFLICT"))
+                Err(Error::Path(bee_core::PathError::PolicyConflict))
             ));
             assert_eq!(node.neighbor_epoch(peer), previous);
             assert_eq!(

@@ -1076,7 +1076,7 @@ impl Node {
         ) && !self.has_ready_relay(peer, now)
         {
             self.connect_mesh(peer)?;
-            return Err(Error::Invalid("POLICY_NO_RELAY_PATH"));
+            return Err(Error::Path(bee_core::PathError::PolicyNoRelayPath));
         }
         bee_core::session::validate_ip(packet)?;
         self.connect_mesh(peer)?;
@@ -1162,7 +1162,7 @@ impl Node {
             .manager
             .select_packet(peer, flow, epoch, packet.len(), now)
             .map_err(|error| match error {
-                Error::Invalid("NO_VALIDATED_PATH") if mtu_too_small => {
+                Error::Path(bee_core::PathError::NoValidatedPath) if mtu_too_small => {
                     Error::Transport(bee_core::TransportError::MtuTooSmall)
                 }
                 other => other,
@@ -2260,7 +2260,7 @@ fn rule_allows(rule: Option<Effective>, distance: usize, ipv6: bool) -> bool {
 
 fn plan_constraints(rule: Option<Effective>) -> Result<PlanConstraints> {
     match rule {
-        Some(Effective::Conflict) => Err(Error::Invalid("POLICY_CONFLICT")),
+        Some(Effective::Conflict) => Err(Error::Path(bee_core::PathError::PolicyConflict)),
         Some(Effective::Rule {
             route,
             family,
@@ -2318,7 +2318,7 @@ mod native_tests {
         let permit = crate::autonomy::native_tests::permit();
         assert!(matches!(
             State::new_native([9; 6], permit.clone()),
-            Err(Error::Invalid("NATIVE_NETWORK_DENIED"))
+            Err(Error::Path(bee_core::PathError::NativeNetworkDenied))
         ));
         // A direct state needs no topology declaration at all, so any network id is accepted.
         assert!(State::new([1; 6]).is_ok());

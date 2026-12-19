@@ -1187,7 +1187,7 @@ fn pmtu_respects_neighbor_address_family_policy() {
     request[end..].copy_from_slice(&tag);
     assert!(matches!(
         nodes[0].transmit_on(ids[1], v6, &request, 47_001, None),
-        Err(Error::Invalid("POLICY_FAMILY_DENIED"))
+        Err(Error::Path(bee_core::PathError::PolicyFamilyDenied))
     ));
     let tag = nodes[1].session_engine.hop_keys[&(ids[0], key.hop_epoch)]
         .send

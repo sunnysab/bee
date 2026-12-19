@@ -330,7 +330,7 @@ impl Node {
             .hops
             .iter()
             .position(|id| *id == self.id())
-            .ok_or(Error::Invalid("NOT_ON_PATH"))?;
+            .ok_or(Error::Path(bee_core::PathError::NotOnPath))?;
         let previous = index.checked_sub(1).map(|index| request.hops[index]);
         let next = request.hops.get(index + 1).copied();
         // Preserve the Installer's missing-adjacency semantics before considering MTU.
@@ -340,7 +340,7 @@ impl Node {
             .flatten()
             .any(|peer| !links.contains_key(&peer))
         {
-            return Err(Error::Invalid("NO_NEIGHBOR"));
+            return Err(Error::Path(bee_core::PathError::NoNeighbor));
         }
         let budget = usize::from(request.frame_budget);
         // 本地出站预算只描述下一跳，不能推断上一跳的入站容量。
@@ -500,13 +500,13 @@ impl Node {
         }
         let next = self.trust.member(&route.next)?;
         if route.next != route.peer && !next.relay {
-            return Err(Error::Invalid("RELAY_DENIED"));
+            return Err(Error::Path(bee_core::PathError::RelayDenied));
         }
         let IngressMode::HopAuth { epoch: hop_epoch } = route.mode else {
             return Err(Error::Invalid("HOP_AUTH_REQUIRED"));
         };
         if self.neighbor_epoch(route.next) != Some(hop_epoch) {
-            return Err(Error::Invalid("STALE_HOP_EPOCH"));
+            return Err(Error::Path(bee_core::PathError::StaleHopEpoch));
         }
         if !self
             .session_engine

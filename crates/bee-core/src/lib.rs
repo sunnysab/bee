@@ -22,6 +22,7 @@ pub mod native;
 pub mod network_config;
 pub mod packet;
 pub mod packetizer;
+mod path_error;
 pub mod path_policy;
 pub mod peering;
 pub mod policy;
@@ -40,6 +41,7 @@ pub type NetworkId = [u8; 6];
 pub type PathId = [u8; 16];
 pub type EpochId = [u8; 16];
 pub use host_error::HostError;
+pub use path_error::PathError;
 pub use peering::{PeerContextId, SessionScope};
 pub use rpc_failure::RpcFailure;
 pub use store_error::StoreError;
@@ -178,6 +180,8 @@ pub enum Error {
     Capacity(#[from] CapacityError),
     #[error(transparent)]
     Transport(#[from] TransportError),
+    #[error(transparent)]
+    Path(#[from] PathError),
     /// 对外仅显示稳定错误码。底层原因可能含有路径或响应字段。
     #[error("{}", operation.code())]
     OutcomeUnknown {
@@ -209,6 +213,7 @@ impl Error {
             Self::Store(reason) => reason.code(),
             Self::Capacity(reason) => reason.code(),
             Self::Transport(reason) => reason.code(),
+            Self::Path(reason) => reason.code(),
             Self::Identifier(reason) => reason.code(),
             Self::Rpc(reason) => reason.reason(),
             Self::OutcomeUnknown { operation, .. } => operation.code(),

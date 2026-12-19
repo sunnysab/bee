@@ -310,7 +310,7 @@ impl Installer {
             || self.churn.is_some()
             || !(1..=MAX_PATHS / 2).contains(&source_limit)
         {
-            return Err(Error::Invalid("BAD_PATH_CHURN_POLICY"));
+            return Err(Error::Path(bee_core::PathError::BadPathChurnPolicy));
         }
         self.churn = Some(ChurnPolicy {
             source_limit,
@@ -453,17 +453,17 @@ impl Installer {
         r.validate()?;
         self.access_ok(access)?;
         if r.source != self.local {
-            return Err(Error::Invalid("NOT_SOURCE"));
+            return Err(Error::Path(bee_core::PathError::NotSource));
         }
         let index = self.index_of(&r.hops)?;
         if index != 0 {
-            return Err(Error::Invalid("NOT_SOURCE"));
+            return Err(Error::Path(bee_core::PathError::NotSource));
         }
         self.validate_chain(r, 0, access)?;
         if let Some(policy) = &self.churn
             && !policy.clock_ready
         {
-            return Err(Error::Invalid("PATH_CLOCK_REQUIRED"));
+            return Err(Error::Path(bee_core::PathError::PathClockRequired));
         }
         if let Some(p) = self.paths.get(&r.path) {
             if p.generation == r.generation
@@ -475,7 +475,7 @@ impl Installer {
             {
                 return Ok(());
             }
-            return Err(Error::Invalid("IMMUTABLE_PATH"));
+            return Err(Error::Path(bee_core::PathError::ImmutablePath));
         }
         self.reserve_slot(r.source)
     }
@@ -564,7 +564,7 @@ impl Installer {
             // Teardown keeps its own origin/ingress checks; it must work after ACL loss.
             Payload::Release { .. } => self.on_release(e, ingress, now),
             Payload::Abort { .. } => self.on_abort(e, ingress, now),
-            _ => Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE")),
+            _ => Err(Error::Path(bee_core::PathError::UnsupportedPathMessage)),
         }?;
         if !was_retired {
             self.remember_control(&e.payload, e.issued, e.expires);
@@ -592,14 +592,17 @@ impl Installer {
                 generation,
                 lease,
             } => (*path, *generation, Some(*lease)),
-            _ => return Err(Error::Invalid("NOT_SOURCE_REQUEST")),
+            _ => return Err(Error::Path(bee_core::PathError::NotSourceRequest)),
         };
-        let p = self.paths.get_mut(&path).ok_or(Error::Invalid("NO_PATH"))?;
+        let p = self
+            .paths
+            .get_mut(&path)
+            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
         if p.index != 0
             || p.generation != generation
             || matches!(p.phase, Phase::Dead | Phase::Draining)
         {
-            return Err(Error::Invalid("NOT_SOURCE_REQUEST"));
+            return Err(Error::Path(bee_core::PathError::NotSourceRequest));
         }
         let lease = lease.unwrap_or(p.lease);
         // First call wins: a repeat of the same id must not move the sent instant,
@@ -626,20 +629,25 @@ impl Installer {
 
     /// Outbound binding for DATA. Only an active, unexpired source path is usable.
     pub fn route(&self, path: PathId, now: u64) -> Result<Outbound> {
-        let p = self.paths.get(&path).ok_or(Error::Invalid("NO_PATH"))?;
+        let p = self
+            .paths
+            .get(&path)
+            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
         if p.index != 0 {
-            return Err(Error::Invalid("NOT_SOURCE"));
+            return Err(Error::Path(bee_core::PathError::NotSource));
         }
         if p.phase != Phase::Active || p.deadline <= now {
-            return Err(Error::Invalid("PATH_NOT_ACTIVE"));
+            return Err(Error::Path(bee_core::PathError::PathNotActive));
         }
-        let label = p.label.ok_or(Error::Invalid("NO_LABEL"))?;
+        let label = p.label.ok_or(Error::Path(bee_core::PathError::NoLabel))?;
         Ok(Outbound {
             next: p.hops[1],
             label,
             peer: p.hops[p.hops.len() - 1],
             epoch: p.epoch,
-            mode: p.next_mode.ok_or(Error::Invalid("NO_EGRESS_MODE"))?,
+            mode: p
+                .next_mode
+                .ok_or(Error::Path(bee_core::PathError::NoEgressMode))?,
             generation: p.generation,
             lease_deadline_secs: p.deadline,
             frame_budget: p.frame_budget,
@@ -649,12 +657,15 @@ impl Installer {
     /// Source-initiated graceful teardown; downstream labels drain, never revoke.
     /// `_now` is part of the runtime contract but a source owns no inbound label.
     pub fn release(&mut self, path: PathId, now: u64) -> Result<Vec<Effect>> {
-        let p = self.paths.get(&path).ok_or(Error::Invalid("NO_PATH"))?;
+        let p = self
+            .paths
+            .get(&path)
+            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
         if p.index != 0 {
-            return Err(Error::Invalid("NOT_SOURCE"));
+            return Err(Error::Path(bee_core::PathError::NotSource));
         }
         match p.phase {
-            Phase::Dead => return Err(Error::Invalid("PATH_DEAD")),
+            Phase::Dead => return Err(Error::Path(bee_core::PathError::PathDead)),
             Phase::Draining => return Ok(Vec::new()),
             _ => {}
         }
@@ -826,16 +837,16 @@ impl Installer {
         // Cheap public-API defense: envelopes may arrive fabricated in tests.
         r.validate()?;
         if e.origin != r.source || e.recipient != r.target {
-            return Err(Error::Invalid("BAD_REQUEST_ORIGIN"));
+            return Err(Error::Path(bee_core::PathError::BadRequestOrigin));
         }
         let index = self.index_of(&r.hops)?;
         if index == 0 {
-            return Err(Error::Invalid("SOURCE_REFLECTED"));
+            return Err(Error::Path(bee_core::PathError::SourceReflected));
         }
         self.validate_chain(r, index, access)?;
         if let Some(policy) = &self.churn {
             if !policy.clock_ready {
-                return Err(Error::Invalid("PATH_CLOCK_REQUIRED"));
+                return Err(Error::Path(bee_core::PathError::PathClockRequired));
             }
             if !self.paths.contains_key(&r.path)
                 && (e.expires <= policy.replay_wall_floor
@@ -844,11 +855,11 @@ impl Installer {
                         .get(&r.source)
                         .is_some_and(|floor| e.issued <= floor.issued_until))
             {
-                return Err(Error::Invalid("STALE_PATH_REQUEST"));
+                return Err(Error::Path(bee_core::PathError::StalePathRequest));
             }
         }
         if ingress != r.hops[index - 1] {
-            return Err(Error::Invalid("BAD_INGRESS"));
+            return Err(Error::Path(bee_core::PathError::BadIngress));
         }
         if let Some(p) = self.paths.get(&r.path) {
             if p.generation != r.generation
@@ -858,12 +869,12 @@ impl Installer {
                 || p.policy_hint != r.policy_hint
                 || p.frame_budget != r.frame_budget
             {
-                return Err(Error::Invalid("IMMUTABLE_PATH"));
+                return Err(Error::Path(bee_core::PathError::ImmutablePath));
             }
             return match p.phase {
-                Phase::Dead | Phase::Draining => Err(Error::Invalid("PATH_DEAD")),
+                Phase::Dead | Phase::Draining => Err(Error::Path(bee_core::PathError::PathDead)),
                 Phase::Pending if !self.current_modes(r.path, access) => {
-                    Err(Error::Invalid("STALE_HOP_EPOCH"))
+                    Err(Error::Path(bee_core::PathError::StaleHopEpoch))
                 }
                 _ if index + 1 == r.hops.len() => Ok(vec![self.offer(r.path)?]),
                 _ => Ok(vec![Effect::Forward {
@@ -940,10 +951,13 @@ impl Installer {
             capacity: _,
         } = &e.payload
         else {
-            return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
+            return Err(Error::Path(bee_core::PathError::UnsupportedPathMessage));
         };
         let (pindex, n, hops, epoch, phase, stored, stored_down, lease, stored_gen) = {
-            let p = self.paths.get(path).ok_or(Error::Invalid("NO_PATH"))?;
+            let p = self
+                .paths
+                .get(path)
+                .ok_or(Error::Path(bee_core::PathError::NoPath))?;
             (
                 p.index,
                 p.hops.len(),
@@ -957,57 +971,59 @@ impl Installer {
             )
         };
         if *generation != stored_gen {
-            return Err(Error::Invalid("STALE_GENERATION"));
+            return Err(Error::Path(bee_core::PathError::StaleGeneration));
         }
         match phase {
-            Phase::Dead | Phase::Draining => return Err(Error::Invalid("PATH_DEAD")),
+            Phase::Dead | Phase::Draining => {
+                return Err(Error::Path(bee_core::PathError::PathDead));
+            }
             _ => {}
         }
         if pindex + 1 != usize::from(*index) || pindex + 1 >= n {
-            return Err(Error::Invalid("BAD_OFFER_INDEX"));
+            return Err(Error::Path(bee_core::PathError::BadOfferIndex));
         }
         let up = hops[pindex + 1];
         if e.origin != up || ingress != up || e.recipient != self.local {
-            return Err(Error::Invalid("BAD_INGRESS"));
+            return Err(Error::Path(bee_core::PathError::BadIngress));
         }
         // ACL, adjacency and Session can be revoked between ticks; re-check per message.
         if !self.authorized(&hops, pindex, epoch, access) {
             return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         if *label == 0 {
-            return Err(Error::Invalid("INVALID_LABEL"));
+            return Err(Error::Path(bee_core::PathError::InvalidLabel));
         }
         if *granted != lease {
-            return Err(Error::Invalid("LEASE_MISMATCH"));
+            return Err(Error::Path(bee_core::PathError::LeaseMismatch));
         }
         let expected_action = if pindex + 1 == n - 1 { 1 } else { 2 };
         if *action != expected_action {
-            return Err(Error::Invalid("BAD_OFFER_ACTION"));
+            return Err(Error::Path(bee_core::PathError::BadOfferAction));
         }
         if pindex + 1 == n - 1 {
             if *downstream != [0; 32] || *downstream_label != 0 {
-                return Err(Error::Invalid("BAD_OFFER_DOWNSTREAM"));
+                return Err(Error::Path(bee_core::PathError::BadOfferDownstream));
             }
         } else if *downstream != hops[pindex + 2] || *downstream_label == 0 {
-            return Err(Error::Invalid("BAD_OFFER_DOWNSTREAM"));
+            return Err(Error::Path(bee_core::PathError::BadOfferDownstream));
         }
         let p = &self.paths[path];
         if stored.is_some() && p.next_mode != Some(*offered_ingress) {
-            return Err(Error::Invalid("OFFER_MODE_CHANGED"));
+            return Err(Error::Path(bee_core::PathError::OfferModeChanged));
         }
         if phase == Phase::Pending
             && (p.next_mode != Some(*offered_ingress) || !self.current_modes(*path, access))
         {
-            return Err(Error::Invalid("STALE_HOP_EPOCH"));
+            return Err(Error::Path(bee_core::PathError::StaleHopEpoch));
         }
         if phase == Phase::Pending && now >= p.install_at.saturating_add(INSTALL_TIMEOUT) {
-            return Err(Error::Invalid("EXPIRED"));
+            return Err(Error::Path(bee_core::PathError::Expired));
         }
         let install_deadline = p.install_at.saturating_add(INSTALL_TIMEOUT);
         if let Some(existing) = stored {
             if pindex == 0 {
                 if existing != *label {
-                    return Err(Error::Invalid("OFFER_CHANGED"));
+                    return Err(Error::Path(bee_core::PathError::OfferChanged));
                 }
                 if phase == Phase::Active || !self.paths[path].pending.is_empty() {
                     // An outstanding COMMIT/REFRESH keeps its original id and sent
@@ -1025,7 +1041,7 @@ impl Installer {
                 }]);
             }
             if stored_down != *label {
-                return Err(Error::Invalid("OFFER_CHANGED"));
+                return Err(Error::Path(bee_core::PathError::OfferChanged));
             }
             return Ok(vec![self.offer(*path)?]);
         }
@@ -1073,10 +1089,13 @@ impl Installer {
         access: &Access,
     ) -> Result<Vec<Effect>> {
         let Payload::Commit { path, generation } = &e.payload else {
-            return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
+            return Err(Error::Path(bee_core::PathError::UnsupportedPathMessage));
         };
         let (pindex, n, hops, epoch, phase, label, lease, stored_gen) = {
-            let p = self.paths.get(path).ok_or(Error::Invalid("NO_PATH"))?;
+            let p = self
+                .paths
+                .get(path)
+                .ok_or(Error::Path(bee_core::PathError::NoPath))?;
             (
                 p.index,
                 p.hops.len(),
@@ -1089,40 +1108,42 @@ impl Installer {
             )
         };
         if *generation != stored_gen {
-            return Err(Error::Invalid("STALE_GENERATION"));
+            return Err(Error::Path(bee_core::PathError::StaleGeneration));
         }
         if pindex == 0 {
-            return Err(Error::Invalid("SOURCE_REFLECTED"));
+            return Err(Error::Path(bee_core::PathError::SourceReflected));
         }
         if e.origin != hops[0] {
-            return Err(Error::Invalid("BAD_COMMIT_ORIGIN"));
+            return Err(Error::Path(bee_core::PathError::BadCommitOrigin));
         }
         if e.recipient != hops[n - 1] {
-            return Err(Error::Invalid("BAD_COMMIT_RECIPIENT"));
+            return Err(Error::Path(bee_core::PathError::BadCommitRecipient));
         }
         if ingress != hops[pindex - 1] {
-            return Err(Error::Invalid("BAD_INGRESS"));
+            return Err(Error::Path(bee_core::PathError::BadIngress));
         }
         // Activation is state-changing: re-check ACL, adjacency and Session now.
         if !self.authorized(&hops, pindex, epoch, access) {
             return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         match phase {
-            Phase::Dead | Phase::Draining => return Err(Error::Invalid("PATH_DEAD")),
+            Phase::Dead | Phase::Draining => {
+                return Err(Error::Path(bee_core::PathError::PathDead));
+            }
             _ => {}
         }
         if phase == Phase::Pending
             && now >= self.paths[path].install_at.saturating_add(INSTALL_TIMEOUT)
         {
-            return Err(Error::Invalid("EXPIRED"));
+            return Err(Error::Path(bee_core::PathError::Expired));
         }
-        let label = label.ok_or(Error::Invalid("NO_LABEL"))?;
+        let label = label.ok_or(Error::Path(bee_core::PathError::NoLabel))?;
         if self.labels.get(label)?.lease_until <= now {
-            return Err(Error::Invalid("EXPIRED"));
+            return Err(Error::Path(bee_core::PathError::Expired));
         }
         if phase == Phase::Pending {
             if !self.current_modes(*path, access) {
-                return Err(Error::Invalid("STALE_HOP_EPOCH"));
+                return Err(Error::Path(bee_core::PathError::StaleHopEpoch));
             }
             self.labels.activate(label, *path, stored_gen, now)?;
             self.labels
@@ -1161,10 +1182,13 @@ impl Installer {
             request_id,
         } = &e.payload
         else {
-            return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
+            return Err(Error::Path(bee_core::PathError::UnsupportedPathMessage));
         };
         let (pindex, n, hops, epoch, phase, stored_gen) = {
-            let p = self.paths.get(path).ok_or(Error::Invalid("NO_PATH"))?;
+            let p = self
+                .paths
+                .get(path)
+                .ok_or(Error::Path(bee_core::PathError::NoPath))?;
             (
                 p.index,
                 p.hops.len(),
@@ -1175,30 +1199,32 @@ impl Installer {
             )
         };
         if *generation != stored_gen {
-            return Err(Error::Invalid("STALE_GENERATION"));
+            return Err(Error::Path(bee_core::PathError::StaleGeneration));
         }
         if pindex + 1 == n {
-            return Err(Error::Invalid("DESTINATION_READY"));
+            return Err(Error::Path(bee_core::PathError::DestinationReady));
         }
         if e.origin != hops[n - 1] {
-            return Err(Error::Invalid("BAD_READY_SIGNER"));
+            return Err(Error::Path(bee_core::PathError::BadReadySigner));
         }
         if e.recipient != hops[0] {
-            return Err(Error::Invalid("BAD_READY_RECIPIENT"));
+            return Err(Error::Path(bee_core::PathError::BadReadyRecipient));
         }
         if ingress != hops[pindex + 1] {
-            return Err(Error::Invalid("BAD_INGRESS"));
+            return Err(Error::Path(bee_core::PathError::BadIngress));
         }
         if !self.authorized(&hops, pindex, epoch, access) {
             return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         match phase {
-            Phase::Dead | Phase::Draining => return Err(Error::Invalid("PATH_DEAD")),
+            Phase::Dead | Phase::Draining => {
+                return Err(Error::Path(bee_core::PathError::PathDead));
+            }
             _ => {}
         }
         if pindex != 0 {
             if phase != Phase::Active {
-                return Err(Error::Invalid("PATH_NOT_ACTIVE"));
+                return Err(Error::Path(bee_core::PathError::PathNotActive));
             }
             return Ok(vec![Effect::Forward {
                 next: hops[pindex - 1],
@@ -1206,10 +1232,10 @@ impl Installer {
         }
         if phase == Phase::Pending {
             if now >= self.paths[path].install_at.saturating_add(INSTALL_TIMEOUT) {
-                return Err(Error::Invalid("EXPIRED"));
+                return Err(Error::Path(bee_core::PathError::Expired));
             }
             if !self.current_modes(*path, access) {
-                return Err(Error::Invalid("STALE_HOP_EPOCH"));
+                return Err(Error::Path(bee_core::PathError::StaleHopEpoch));
             }
         }
         let Some((sent_at, expected_lease)) = self.paths[path].pending.get(request_id).copied()
@@ -1218,7 +1244,7 @@ impl Installer {
             return Ok(Vec::new());
         };
         if *lease != expected_lease {
-            return Err(Error::Invalid("LEASE_MISMATCH"));
+            return Err(Error::Path(bee_core::PathError::LeaseMismatch));
         }
         let candidate = sent_at.saturating_add(u64::from(*lease));
         if phase == Phase::Pending && candidate <= now {
@@ -1254,10 +1280,13 @@ impl Installer {
             lease,
         } = &e.payload
         else {
-            return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
+            return Err(Error::Path(bee_core::PathError::UnsupportedPathMessage));
         };
         let (pindex, n, hops, epoch, phase, label, stored_gen, requested) = {
-            let p = self.paths.get(path).ok_or(Error::Invalid("NO_PATH"))?;
+            let p = self
+                .paths
+                .get(path)
+                .ok_or(Error::Path(bee_core::PathError::NoPath))?;
             (
                 p.index,
                 p.hops.len(),
@@ -1270,34 +1299,34 @@ impl Installer {
             )
         };
         if *generation != stored_gen {
-            return Err(Error::Invalid("STALE_GENERATION"));
+            return Err(Error::Path(bee_core::PathError::StaleGeneration));
         }
         if pindex == 0 {
-            return Err(Error::Invalid("SOURCE_REFLECTED"));
+            return Err(Error::Path(bee_core::PathError::SourceReflected));
         }
         if e.origin != hops[0] {
-            return Err(Error::Invalid("BAD_REFRESH_ORIGIN"));
+            return Err(Error::Path(bee_core::PathError::BadRefreshOrigin));
         }
         if e.recipient != hops[n - 1] {
-            return Err(Error::Invalid("BAD_REFRESH_RECIPIENT"));
+            return Err(Error::Path(bee_core::PathError::BadRefreshRecipient));
         }
         if ingress != hops[pindex - 1] {
-            return Err(Error::Invalid("BAD_INGRESS"));
+            return Err(Error::Path(bee_core::PathError::BadIngress));
         }
         // Extending a lease is state-changing; revoked ACL/adjacency/Session must fail.
         if !self.authorized(&hops, pindex, epoch, access) {
             return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
         if phase != Phase::Active {
-            return Err(Error::Invalid("PATH_NOT_ACTIVE"));
+            return Err(Error::Path(bee_core::PathError::PathNotActive));
         }
         if *lease != requested {
-            return Err(Error::Invalid("LEASE_MISMATCH"));
+            return Err(Error::Path(bee_core::PathError::LeaseMismatch));
         }
         if !self.current_modes(*path, access) {
-            return Err(Error::Invalid("STALE_HOP_EPOCH"));
+            return Err(Error::Path(bee_core::PathError::StaleHopEpoch));
         }
-        let label = label.ok_or(Error::Invalid("NO_LABEL"))?;
+        let label = label.ok_or(Error::Path(bee_core::PathError::NoLabel))?;
         self.labels
             .refresh(label, now.saturating_add(u64::from(*lease)), now)?;
         let mtu = &mut self.paths.get_mut(path).expect("checked").mtu;
@@ -1328,29 +1357,32 @@ impl Installer {
 
     fn on_release(&mut self, e: &Envelope, ingress: NodeId, now: u64) -> Result<Vec<Effect>> {
         let Payload::Release { path, generation } = &e.payload else {
-            return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
+            return Err(Error::Path(bee_core::PathError::UnsupportedPathMessage));
         };
         let (pindex, n, hops, phase, label) = {
-            let p = self.paths.get(path).ok_or(Error::Invalid("NO_PATH"))?;
+            let p = self
+                .paths
+                .get(path)
+                .ok_or(Error::Path(bee_core::PathError::NoPath))?;
             (p.index, p.hops.len(), p.hops.clone(), p.phase, p.label)
         };
         if *generation != self.paths[path].generation {
-            return Err(Error::Invalid("STALE_GENERATION"));
+            return Err(Error::Path(bee_core::PathError::StaleGeneration));
         }
         if pindex == 0 {
-            return Err(Error::Invalid("SOURCE_REFLECTED"));
+            return Err(Error::Path(bee_core::PathError::SourceReflected));
         }
         if e.origin != hops[0] {
-            return Err(Error::Invalid("BAD_RELEASE_ORIGIN"));
+            return Err(Error::Path(bee_core::PathError::BadReleaseOrigin));
         }
         if e.recipient != hops[n - 1] {
-            return Err(Error::Invalid("BAD_RELEASE_RECIPIENT"));
+            return Err(Error::Path(bee_core::PathError::BadReleaseRecipient));
         }
         if ingress != hops[pindex - 1] {
-            return Err(Error::Invalid("BAD_INGRESS"));
+            return Err(Error::Path(bee_core::PathError::BadIngress));
         }
         if phase == Phase::Dead {
-            return Err(Error::Invalid("PATH_DEAD"));
+            return Err(Error::Path(bee_core::PathError::PathDead));
         }
         if let Some(label) = label
             && self
@@ -1381,17 +1413,20 @@ impl Installer {
             reason,
         } = &e.payload
         else {
-            return Err(Error::Invalid("UNSUPPORTED_PATH_MESSAGE"));
+            return Err(Error::Path(bee_core::PathError::UnsupportedPathMessage));
         };
         let (pindex, n, hops, phase) = {
-            let p = self.paths.get(path).ok_or(Error::Invalid("NO_PATH"))?;
+            let p = self
+                .paths
+                .get(path)
+                .ok_or(Error::Path(bee_core::PathError::NoPath))?;
             (p.index, p.hops.len(), p.hops.clone(), p.phase)
         };
         if *generation != self.paths[path].generation {
-            return Err(Error::Invalid("STALE_GENERATION"));
+            return Err(Error::Path(bee_core::PathError::StaleGeneration));
         }
         if !hops.contains(&e.origin) || e.recipient != self.local {
-            return Err(Error::Invalid("BAD_ABORT_ORIGIN"));
+            return Err(Error::Path(bee_core::PathError::BadAbortOrigin));
         }
         let prev = if pindex > 0 {
             Some(hops[pindex - 1])
@@ -1404,7 +1439,7 @@ impl Installer {
             None
         };
         if Some(ingress) != prev && Some(ingress) != next {
-            return Err(Error::Invalid("BAD_INGRESS"));
+            return Err(Error::Path(bee_core::PathError::BadIngress));
         }
         if phase == Phase::Dead {
             return Ok(Vec::new());
@@ -1489,8 +1524,11 @@ impl Installer {
     }
 
     fn offer(&self, path: PathId) -> Result<Effect> {
-        let p = self.paths.get(&path).ok_or(Error::Invalid("NO_PATH"))?;
-        let label = p.label.ok_or(Error::Invalid("NO_LABEL"))?;
+        let p = self
+            .paths
+            .get(&path)
+            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
+        let label = p.label.ok_or(Error::Path(bee_core::PathError::NoLabel))?;
         let binding = self.labels.get(label)?;
         let prev = p.hops[p.index - 1];
         let terminal = p.index + 1 == p.hops.len();
@@ -1689,15 +1727,18 @@ impl Installer {
             capacity,
             expires_at_ms,
         };
-        let p = self.paths.get_mut(&path).ok_or(Error::Invalid("NO_PATH"))?;
+        let p = self
+            .paths
+            .get_mut(&path)
+            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
         if p.generation != generation {
-            return Err(Error::Invalid("STALE_GENERATION"));
+            return Err(Error::Path(bee_core::PathError::StaleGeneration));
         }
         if !matches!(p.phase, Phase::Pending | Phase::Active) {
-            return Err(Error::Invalid("PATH_DEAD"));
+            return Err(Error::Path(bee_core::PathError::PathDead));
         }
         if p.hops.get(p.index + 1) != Some(&downstream) {
-            return Err(Error::Invalid("BAD_INGRESS"));
+            return Err(Error::Path(bee_core::PathError::BadIngress));
         }
         if p.mtu.last_report_seq.is_some_and(|old| sequence <= old) {
             return Ok(false);
@@ -1793,9 +1834,12 @@ impl Installer {
 
     /// Signed DATA frame budget for the exact path generation, including draining paths.
     pub fn signed_frame_budget(&self, path: PathId, generation: u32) -> Result<u16> {
-        let entry = self.paths.get(&path).ok_or(Error::Invalid("NO_PATH"))?;
+        let entry = self
+            .paths
+            .get(&path)
+            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
         if entry.generation != generation {
-            return Err(Error::Invalid("STALE_GENERATION"));
+            return Err(Error::Path(bee_core::PathError::StaleGeneration));
         }
         Ok(entry.frame_budget)
     }
@@ -1842,17 +1886,17 @@ impl Installer {
                 .count()
                 >= policy.source_limit
         {
-            return Err(Error::Invalid("SOURCE_PATH_LIMIT"));
+            return Err(Error::Path(bee_core::PathError::SourcePathLimit));
         }
         if self.paths.len() >= MAX_PATHS {
-            return Err(Error::Invalid("RESOURCE_LIMITED"));
+            return Err(Error::Path(bee_core::PathError::ResourceLimited));
         }
         Ok(())
     }
 
     fn access_ok(&self, access: &Access) -> Result<()> {
         if access.trust.network != self.network {
-            return Err(Error::Invalid("NETWORK_DENIED"));
+            return Err(Error::Path(bee_core::PathError::NetworkDenied));
         }
         access.trust.member(&self.local)?;
         Ok(())
@@ -1861,13 +1905,13 @@ impl Installer {
     fn index_of(&self, hops: &[NodeId]) -> Result<usize> {
         hops.iter()
             .position(|h| *h == self.local)
-            .ok_or(Error::Invalid("NOT_ON_PATH"))
+            .ok_or(Error::Path(bee_core::PathError::NotOnPath))
     }
 
     fn validate_chain(&self, r: &Request, index: usize, access: &Access) -> Result<()> {
         let n = r.hops.len();
         if index >= n {
-            return Err(Error::Invalid("NOT_ON_PATH"));
+            return Err(Error::Path(bee_core::PathError::NotOnPath));
         }
         for (i, hop) in r.hops.iter().enumerate() {
             let m = access.trust.member(hop)?;
@@ -1876,20 +1920,20 @@ impl Installer {
                     return Err(Error::Rpc(RpcFailure::DataDenied));
                 }
             } else if !m.relay {
-                return Err(Error::Invalid("RELAY_DENIED"));
+                return Err(Error::Path(bee_core::PathError::RelayDenied));
             }
         }
         if index > 0 && !access.neighbors.contains_key(&r.hops[index - 1]) {
-            return Err(Error::Invalid("NO_NEIGHBOR"));
+            return Err(Error::Path(bee_core::PathError::NoNeighbor));
         }
         if index + 1 < n && !access.neighbors.contains_key(&r.hops[index + 1]) {
-            return Err(Error::Invalid("NO_NEIGHBOR"));
+            return Err(Error::Path(bee_core::PathError::NoNeighbor));
         }
         if index == 0 && !access.epochs.contains(&(r.target, r.epoch)) {
-            return Err(Error::Invalid("NO_SESSION_EPOCH"));
+            return Err(Error::Path(bee_core::PathError::NoSessionEpoch));
         }
         if index + 1 == n && !access.epochs.contains(&(r.source, r.epoch)) {
-            return Err(Error::Invalid("NO_SESSION_EPOCH"));
+            return Err(Error::Path(bee_core::PathError::NoSessionEpoch));
         }
         Ok(())
     }
@@ -2701,7 +2745,7 @@ mod retention_tests {
                 1,
                 0
             ),
-            Err(Error::Invalid("BAD_INGRESS"))
+            Err(Error::Path(bee_core::PathError::BadIngress))
         ));
         assert!(!source.sends_to(path, f.target));
         for phase in [Phase::Draining, Phase::Dead] {
@@ -2719,7 +2763,7 @@ mod retention_tests {
                     1,
                     0
                 ),
-                Err(Error::Invalid("PATH_DEAD"))
+                Err(Error::Path(bee_core::PathError::PathDead))
             ));
             assert_eq!(source.remote_capacity(path, 1, 1000), None);
         }
@@ -2819,7 +2863,7 @@ mod retention_tests {
                 7,
                 0
             ),
-            Err(Error::Invalid("STALE_GENERATION"))
+            Err(Error::Path(bee_core::PathError::StaleGeneration))
         ));
     }
 
@@ -3076,7 +3120,7 @@ mod retention_tests {
         let request = f.request(1);
         assert!(matches!(
             installer.check_start(&request, &f.access()),
-            Err(Error::Invalid("PATH_CLOCK_REQUIRED"))
+            Err(Error::Path(bee_core::PathError::PathClockRequired))
         ));
         assert_eq!(installer.path_count(), 0);
         installer.observe_time(100, 0);
@@ -3095,13 +3139,13 @@ mod retention_tests {
         assert!(installer.start(request, 0, &f.access()).unwrap().is_empty());
         assert!(matches!(
             installer.check_start(&f.request(2), &f.access()),
-            Err(Error::Invalid("SOURCE_PATH_LIMIT"))
+            Err(Error::Path(bee_core::PathError::SourcePathLimit))
         ));
         let mut conflicting = f.request(1);
         conflicting.lease -= 1;
         assert!(matches!(
             installer.check_start(&conflicting, &f.access()),
-            Err(Error::Invalid("IMMUTABLE_PATH"))
+            Err(Error::Path(bee_core::PathError::ImmutablePath))
         ));
         installer.churn.as_mut().unwrap().floors.insert(
             f.source,
@@ -3126,7 +3170,7 @@ mod retention_tests {
         f.epochs.clear();
         assert!(matches!(
             installer.check_start(&f.request(2), &f.access()),
-            Err(Error::Invalid("NO_SESSION_EPOCH"))
+            Err(Error::Path(bee_core::PathError::NoSessionEpoch))
         ));
         assert_eq!(installer.path_count(), 1);
         assert_eq!(installer.labels.occupied(), 0);
@@ -3142,7 +3186,7 @@ mod retention_tests {
         }
         assert!(matches!(
             i.handle(&f.envelope(f.request(3), 100), f.source, 0, &f.access()),
-            Err(Error::Invalid("SOURCE_PATH_LIMIT"))
+            Err(Error::Path(bee_core::PathError::SourcePathLimit))
         ));
         assert!(i.reserve_slot([4; 32]).is_ok());
         assert_eq!(i.path_count(), 2);
@@ -3178,7 +3222,7 @@ mod retention_tests {
         i.observe_time(100, 1441);
         assert!(matches!(
             i.handle(&old, f.source, 1441, &f.access()),
-            Err(Error::Invalid("STALE_PATH_REQUEST"))
+            Err(Error::Path(bee_core::PathError::StalePathRequest))
         ));
     }
 
@@ -3262,7 +3306,7 @@ mod retention_tests {
         }
         assert!(matches!(
             i.handle(&old, f.source, 1443, &f.access()),
-            Err(Error::Invalid("STALE_PATH_REQUEST"))
+            Err(Error::Path(bee_core::PathError::StalePathRequest))
         ));
         assert_eq!(i.path_count(), 0);
         assert_eq!(i.labels.occupied(), 0);
@@ -3270,7 +3314,7 @@ mod retention_tests {
         i.observe_time(401, 1443);
         assert!(matches!(
             i.handle(&unseen_future, f.source, 1443, &f.access()),
-            Err(Error::Invalid("STALE_PATH_REQUEST"))
+            Err(Error::Path(bee_core::PathError::StalePathRequest))
         ));
         // Lower RPC sequence is not a global replay rule; a fresh request time is accepted.
         let mut fresh = f.envelope(f.request(2), 401);
@@ -3302,7 +3346,7 @@ mod retention_tests {
         let old = f.envelope(f.request(1), floor.issued_until);
         assert!(matches!(
             i.handle(&old, f.source, floor.retain_until + 1, &f.access()),
-            Err(Error::Invalid("STALE_PATH_REQUEST"))
+            Err(Error::Path(bee_core::PathError::StalePathRequest))
         ));
         assert_eq!(i.path_count(), 0);
         let fresh = f.envelope(f.request(2), floor.issued_until + 1);
@@ -3405,7 +3449,7 @@ mod retention_tests {
         let env = f.envelope(f.request(1), 100);
         assert!(matches!(
             i.handle(&env, f.source, 0, &f.access()),
-            Err(Error::Invalid("PATH_CLOCK_REQUIRED"))
+            Err(Error::Path(bee_core::PathError::PathClockRequired))
         ));
         i.observe_time(100, 0);
         i.handle(&env, f.source, 0, &f.access()).unwrap();
@@ -3413,7 +3457,7 @@ mod retention_tests {
         i.churn.as_mut().unwrap().clock_ready = false;
         assert!(matches!(
             i.handle(&env, f.source, 0, &f.access()),
-            Err(Error::Invalid("PATH_CLOCK_REQUIRED"))
+            Err(Error::Path(bee_core::PathError::PathClockRequired))
         ));
         i.observe_time(100, 0);
         i.handle(&env, f.source, 0, &f.access()).unwrap();

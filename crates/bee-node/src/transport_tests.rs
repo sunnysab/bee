@@ -122,7 +122,7 @@ fn rekey_rejects_stale_epoch_views_and_new_paths_use_current_epoch_on_both_famil
     assert_ne!(nodes[0].neighbor_epoch(peer), Some(old_hop));
     assert!(matches!(
         nodes[0].path_transport(old, false, 0),
-        Err(Error::Invalid("STALE_HOP_EPOCH"))
+        Err(Error::Path(bee_core::PathError::StaleHopEpoch))
     ));
     let current4 = path(&mut nodes, &[0, 1], 0).unwrap();
     let current6 = path(&mut nodes, &[0, 1], 0).unwrap();

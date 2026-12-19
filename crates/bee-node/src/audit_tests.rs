@@ -50,7 +50,7 @@ fn unconfirmed_session_epoch_cannot_prepare_a_receive_label() {
     let source = nodes[0].addresses().unwrap()[0];
     assert!(matches!(
         nodes[1].datagram(source, &mut frame, WALL, 0, true),
-        Err(Error::Invalid("NO_SESSION_EPOCH"))
+        Err(Error::Path(bee_core::PathError::NoSessionEpoch))
     ));
     assert_eq!(
         (

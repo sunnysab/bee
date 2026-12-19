@@ -251,7 +251,7 @@ fn unreachable_is_explicit_and_never_resets_epoch_or_counter() {
     assert!(manager.invalidate(lab.v6, now));
     assert!(matches!(
         manager.select(lab.peer, flow, lab.epoch, now),
-        Err(Error::Invalid("NO_VALIDATED_PATH"))
+        Err(Error::Path(bee_core::PathError::NoValidatedPath))
     ));
     pump(&mut lab.nodes, now).unwrap();
     assert!(lab.nodes[1].receive_ip().is_none(), "sent without a path");
