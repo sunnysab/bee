@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const INSTALL_TIMEOUT: u64 = 10;
 pub mod multicast;
 pub mod routing;
+pub mod runtime;
 pub use routing::{
     CrossGraph, CrossPlannedRoute, PlanConstraints, PlannedLink, PlannedRoute, Planner,
 };
