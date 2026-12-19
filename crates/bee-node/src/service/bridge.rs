@@ -59,6 +59,10 @@ pub struct Stats {
     pub no_tun: u64,
     pub dropped: u64,
     pub membership_controls: u64,
+    pub membership_accepted: u64,
+    pub membership_rejected: u64,
+    pub membership_transitions: u64,
+    pub membership_last_rejection: Option<&'static str>,
     pub sent: u64,
     pub queued: u64,
     pub queued_packets: usize,
@@ -403,6 +407,7 @@ pub struct Bridge {
     waiting: VecDeque<Waiting>,
     waiting_bytes: usize,
     forwarding: Forwarding,
+    membership: bee_core::multicast::membership::MembershipTable,
     pub stats: Stats,
 }
 impl Bridge {
@@ -445,7 +450,35 @@ impl Bridge {
     }
 
     pub(crate) fn close_host(&mut self) -> Result<()> {
+        self.clear_membership();
         self.host.take().map_or(Ok(()), HostIo::close)
+    }
+
+    fn clear_membership(&mut self) {
+        self.membership.clear();
+    }
+
+    fn handle_membership_report(&mut self, packet: &[u8], local: &[IpAddr]) {
+        self.stats.membership_controls += 1;
+        if self.host.is_none() {
+            return;
+        }
+        let interface = 0u32;
+        let context = bee_core::multicast::membership::MembershipContext {
+            local_addresses: local,
+        };
+        let result = bee_core::multicast::membership::parse_membership_report(packet, &context)
+            .and_then(|report| self.membership.apply_report(interface, &report));
+        match result {
+            Ok(transitions) => {
+                self.stats.membership_accepted += 1;
+                self.stats.membership_transitions += transitions.len() as u64;
+            }
+            Err(error) => {
+                self.stats.membership_rejected += 1;
+                self.stats.membership_last_rejection = Some(error.code());
+            }
+        }
     }
 
     pub(crate) fn poll_ready(
@@ -604,6 +637,7 @@ impl Bridge {
             } else {
                 node.withdraw_address_forwarding();
             }
+            self.clear_membership();
             self.discard_queue();
             return Ok(None);
         };
@@ -625,6 +659,7 @@ impl Bridge {
         if let Some(host) = &mut self.host
             && !host.materialize(node, view.version, &local, &addresses, now)?
         {
+            self.clear_membership();
             self.discard_queue();
             return Ok(None);
         }
@@ -845,7 +880,7 @@ impl Bridge {
                 Ok(flow) => flow,
                 Err(_) => {
                     if bee_core::multicast::membership_candidate(&packet).is_some() {
-                        self.stats.membership_controls += 1;
+                        self.handle_membership_report(&packet, local);
                     } else {
                         self.stats.dropped += 1;
                     }

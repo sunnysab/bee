@@ -5,6 +5,9 @@
 use crate::packet::AddressFamily;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+pub mod lease;
+pub mod membership;
+
 pub const IPPROTO_IGMP: u8 = 2;
 pub const IPPROTO_ICMPV6: u8 = 58;
 const IPV6_HOP_BY_HOP: u8 = 0;
