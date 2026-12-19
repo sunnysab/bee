@@ -1,7 +1,7 @@
 //! Deterministic signed CONTROL encoding, bounded freshness and replay handling.
 use crate::identity::{Identity, Trust};
 use crate::membership::MAX_MEMBERS;
-use crate::{Error, NetworkId, NodeId, PathId, Result, random};
+use crate::{ControlStateError, Error, NetworkId, NodeId, PathError, PathId, Result, random};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use bee_wire::control::{Candidate, IngressMode, MAX_HOPS, Payload, Request, SessionMode};
@@ -339,7 +339,7 @@ fn encode_body(
         return Err(Error::Invalid("BAD_CONTROL_RECIPIENT"));
     }
     if CONTROL_OVERHEAD + p.len() > limit.min(STREAM_MAX) {
-        return Err(Error::Invalid("CONTROL_TOO_LARGE"));
+        return Err(Error::ControlState(ControlStateError::TooLarge));
     }
     let body_len = BODY_MIN + p.len();
     let mut out = b"CTRL".to_vec();
@@ -388,7 +388,7 @@ impl Envelope {
             return Ok(false);
         }
         let parsed = SignedFrame::decode(frame, limit)
-            .map_err(|_| Error::Invalid("BENCH_READY_MISMATCH"))?;
+            .map_err(|_| Error::ControlState(ControlStateError::BenchReadyMismatch))?;
         if parsed.header.message_id != self.id
             || parsed.header.message_type != 0x02
             || *parsed.recipient != self.recipient
@@ -398,7 +398,7 @@ impl Envelope {
             || crate::identity::node_id(parsed.origin_public) != self.origin
             || Payload::decode(parsed.header.message_type, parsed.payload)? != self.payload
         {
-            return Err(Error::Invalid("BENCH_READY_MISMATCH"));
+            return Err(Error::ControlState(ControlStateError::BenchReadyMismatch));
         }
         Ok(bee_wire::control::session_ready_has_bench(parsed.payload)?)
     }
@@ -410,7 +410,7 @@ impl Envelope {
     pub fn decode_with_limit(frame: &[u8], trust: &Trust, now: u64, limit: usize) -> Result<Self> {
         let parsed = SignedFrame::decode(frame, limit)?;
         if *parsed.network != network_scope(trust.network) {
-            return Err(Error::Invalid("NETWORK_DENIED"));
+            return Err(Error::Path(PathError::NetworkDenied));
         }
         check_freshness(&parsed, now)?;
         let origin = trust.verify(
@@ -446,7 +446,7 @@ impl Envelope {
     pub fn forward(frame: &[u8]) -> Result<Vec<u8>> {
         SignedFrame::decode(frame, STREAM_MAX)?;
         if frame[6] <= 1 {
-            return Err(Error::Invalid("CONTROL_TTL"));
+            return Err(Error::ControlState(ControlStateError::Ttl));
         }
         let mut out = frame.to_vec();
         out[6] -= 1;
@@ -461,7 +461,7 @@ pub(crate) fn check_freshness(parsed: &SignedFrame<'_>, now: u64) -> Result<()> 
         || parsed.expires <= parsed.issued
         || parsed.expires - parsed.issued > 300
     {
-        return Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"));
+        return Err(Error::ControlState(ControlStateError::ExpiredOrBadSequence));
     }
     Ok(())
 }
@@ -513,7 +513,7 @@ impl ControlReplay {
             self.remove(key);
         }
         if e.expires <= self.wall_floor {
-            return Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"));
+            return Err(Error::ControlState(ControlStateError::ExpiredOrBadSequence));
         }
         let mut hash = blake3::Hasher::new();
         hash.update(&frame[..6]);
@@ -525,7 +525,7 @@ impl ControlReplay {
             return if *old == digest {
                 Ok(false)
             } else {
-                Err(Error::Invalid("MESSAGE_ID_COLLISION"))
+                Err(Error::ControlState(ControlStateError::MessageIdCollision))
             };
         }
         let count = self.origins.get(&e.origin).copied().unwrap_or(0);
@@ -533,7 +533,7 @@ impl ControlReplay {
         if (count == 0 && self.origins.len() >= MAX_MEMBERS)
             || (uses_shared && self.shared >= SHARED_REPLAY_SLOTS)
         {
-            return Err(Error::Invalid("RESOURCE_LIMITED"));
+            return Err(Error::Path(PathError::ResourceLimited));
         }
         self.cache.insert(key, (digest, e.expires));
         self.expiry.insert((e.expires, key));
@@ -599,7 +599,7 @@ mod tests {
         let envelope = Envelope::decode(&collision, &trust, 100).unwrap();
         assert!(matches!(
             replay.check(&envelope, &collision, 100),
-            Err(Error::Invalid("MESSAGE_ID_COLLISION"))
+            Err(Error::ControlState(ControlStateError::MessageIdCollision))
         ));
         // The same ID becomes available only after its signed lifetime has ended.
         let fresh = encode(&a, trust.network, [2; 32], &payload, 161, [6; 16], 3).unwrap();
@@ -797,7 +797,7 @@ mod tests {
         fresh.id = [0xff; 16];
         assert!(matches!(
             replay.check(&fresh, &frame, 100),
-            Err(Error::Invalid("RESOURCE_LIMITED"))
+            Err(Error::Path(PathError::ResourceLimited))
         ));
         assert!(!replay.check(&e, &frame, 100).unwrap());
         replay.forget(&e);
@@ -846,7 +846,7 @@ mod tests {
         };
         assert!(matches!(
             ControlSender::default().encode(&identity, [1; 6], [2; 32], &oversized, 100),
-            Err(Error::Invalid("CONTROL_TOO_LARGE"))
+            Err(Error::ControlState(ControlStateError::TooLarge))
         ));
     }
 }
@@ -1137,7 +1137,7 @@ mod membership_carrier_tests {
         }
         assert!(matches!(
             sender.encode(&identity, trust.network, [2; 32], &payload, 100),
-            Err(Error::Invalid("CONTROL_TOO_LARGE"))
+            Err(Error::ControlState(ControlStateError::TooLarge))
         ));
     }
 }

@@ -570,6 +570,8 @@ impl Transport {
                 let classification = match &probed {
                     Ok(_) => "accepted".to_string(),
                     Err(Error::Invalid(code)) => format!("invalid:{code}"),
+                    Err(Error::Rebind(reason)) => format!("rebind:{}", reason.code()),
+                    Err(Error::ControlState(reason)) => format!("control:{}", reason.code()),
                     Err(Error::Transport(reason)) => format!("transport:{}", reason.code()),
                     Err(Error::Rpc(failure)) => format!("{}:{}", failure.code(), failure.reason()),
                     Err(Error::Io(error)) => format!("io:{:?}", error.raw_os_error()),
@@ -757,6 +759,8 @@ impl Transport {
                         )
                         .map_err(|error| match error {
                             Error::Invalid(code) => format!("attach:{code}"),
+                            Error::Rebind(reason) => format!("attach:{}", reason.code()),
+                            Error::ControlState(reason) => format!("attach:{}", reason.code()),
                             Error::Transport(reason) => format!("attach:{}", reason.code()),
                             Error::Rpc(failure) => format!("attach:{}", failure.reason()),
                             Error::Io(io) => format!("attach:io:{:?}", io.raw_os_error()),

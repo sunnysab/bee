@@ -6,6 +6,7 @@
 mod access_error;
 pub mod conntrack;
 pub mod control;
+mod control_state_error;
 pub mod cookie;
 mod dht_error;
 pub mod discovery;
@@ -15,6 +16,7 @@ pub mod encoding;
 pub mod firewall;
 pub mod fragment;
 mod guest_error;
+mod hint_error;
 pub mod hop;
 mod host_error;
 pub mod identity;
@@ -40,12 +42,15 @@ mod punch_error;
 mod replay;
 pub mod routing;
 mod rpc_failure;
+pub mod sequence_error;
 pub mod service;
 mod service_error;
 mod service_runtime_error;
 pub mod session;
+mod session_error;
 mod store_error;
 pub mod topology;
+mod topology_error;
 pub mod transport;
 mod transport_error;
 pub type NodeId = [u8; 32];
@@ -53,9 +58,11 @@ pub type NetworkId = [u8; 6];
 pub type PathId = [u8; 16];
 pub type EpochId = [u8; 16];
 pub use access_error::AccessError;
+pub use control_state_error::ControlStateError;
 pub use dht_error::DhtError;
 pub use discovery_error::DiscoveryError;
 pub use guest_error::GuestError;
+pub use hint_error::HintError;
 pub use host_error::HostError;
 pub use ipam_error::IpamError;
 pub use label_error::LabelError;
@@ -65,10 +72,14 @@ pub use path_error::PathError;
 pub use peering::{PeerContextId, SessionScope};
 pub use port_mapping_error::PortMappingError;
 pub use punch_error::PunchError;
+pub use rebind_error::RebindError;
 pub use rpc_failure::RpcFailure;
+pub use sequence_error::SequenceError;
 pub use service_error::ServiceError;
 pub use service_runtime_error::ServiceRuntimeError;
+pub use session_error::SessionError;
 pub use store_error::StoreError;
+pub use topology_error::TopologyError;
 pub use transport_error::TransportError;
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -205,6 +216,18 @@ pub enum Error {
     #[error(transparent)]
     Ipam(#[from] IpamError),
     #[error(transparent)]
+    Sequence(#[from] SequenceError),
+    #[error(transparent)]
+    Topology(#[from] TopologyError),
+    #[error(transparent)]
+    Hint(#[from] HintError),
+    #[error(transparent)]
+    Rebind(#[from] RebindError),
+    #[error(transparent)]
+    ControlState(#[from] ControlStateError),
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    #[error(transparent)]
     Host(#[from] HostError),
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -261,6 +284,12 @@ impl Error {
             Self::Membership(reason) => reason.code(),
             Self::Label(reason) => reason.code(),
             Self::Ipam(reason) => reason.code(),
+            Self::Sequence(reason) => reason.code(),
+            Self::Topology(reason) => reason.code(),
+            Self::Hint(reason) => reason.code(),
+            Self::Rebind(reason) => reason.code(),
+            Self::ControlState(reason) => reason.code(),
+            Self::Session(reason) => reason.code(),
             Self::Host(reason) => reason.code(),
             Self::Store(reason) => reason.code(),
             Self::Capacity(reason) => reason.code(),
@@ -299,3 +328,4 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
 }
 
 pub mod rebind;
+mod rebind_error;

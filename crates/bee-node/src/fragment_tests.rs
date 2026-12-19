@@ -113,7 +113,9 @@ fn missing_either_endpoint_capability_refuses_fragmentation_in_both_directions()
         for (index, path) in [(0, ab), (1, ba)] {
             assert!(matches!(
                 nodes[index].send_packet(path, &ip(1280, true), 8, None, 0),
-                Err(bee_core::Error::Invalid("FRAGMENTATION_NOT_NEGOTIATED"))
+                Err(bee_core::Error::Session(
+                    bee_core::SessionError::FragmentationNotNegotiated
+                ))
             ));
         }
         let small = ip(40, true);

@@ -1,6 +1,6 @@
 //! HopAuth primitives. Derivation alone does not authenticate a Neighbor.
 use crate::replay::Replay;
-use crate::{EpochId, Error, NetworkId, NodeId, PathId, Result, SessionScope};
+use crate::{EpochId, Error, NetworkId, NodeId, PathId, Result, SessionError, SessionScope};
 use bee_wire::{HOP_TAG_LEN, MIN_LEN};
 use ctutils::CtEq;
 use hkdf::Hkdf;
@@ -281,7 +281,7 @@ impl IngressAuth {
     ) -> Result<usize> {
         let (len, counter) = self.authenticate(wire, checked)?;
         if !self.replay.commit(counter) {
-            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
+            return Err(Error::Session(SessionError::ReplayOrTooOld));
         }
         Ok(len)
     }
@@ -291,7 +291,7 @@ impl IngressAuth {
     pub fn preview(&self, wire: &[u8]) -> Result<usize> {
         let (len, counter) = self.authenticate(wire, None)?;
         if !self.replay.allows(counter) {
-            return Err(Error::Invalid("REPLAY_OR_TOO_OLD"));
+            return Err(Error::Session(SessionError::ReplayOrTooOld));
         }
         Ok(len)
     }
@@ -456,7 +456,7 @@ mod tests {
         assert!(auth.verify(&wire).is_ok());
         assert!(matches!(
             auth.preview(&wire),
-            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+            Err(Error::Session(SessionError::ReplayOrTooOld))
         ));
         assert_eq!(wire, original);
     }

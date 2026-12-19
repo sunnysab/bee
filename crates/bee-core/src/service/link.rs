@@ -1408,7 +1408,8 @@ fn channel_lost(error: &Error) -> bool {
         || binding_failure(error)
         || matches!(
             error,
-            Error::Invalid("REKEY_REQUIRED" | "BAD_HOP_CONTEXT" | "KEY_SIZE")
+            Error::Session(crate::SessionError::RekeyRequired)
+                | Error::Invalid("BAD_HOP_CONTEXT" | "KEY_SIZE")
         )
 }
 

@@ -956,6 +956,10 @@ impl Node {
                 error: result.as_ref().err().map(|error| match error {
                     Error::Invalid(reason) => *reason,
                     Error::Rpc(failure) => failure.reason(),
+                    Error::Sequence(reason) => reason.code(),
+                    Error::Topology(reason) => reason.code(),
+                    Error::Hint(reason) => reason.code(),
+                    Error::Path(reason) => reason.code(),
                     _ => "RECORD_ERROR",
                 }),
             });
@@ -4320,7 +4324,7 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             lab.nodes[0].receive_autonomy(ingress, &prior.encode().unwrap(), WALL + 2, 2000),
-            Err(Error::Invalid("STALE_SEQUENCE"))
+            Err(Error::Sequence(bee_core::SequenceError::StaleSequence))
         ));
         assert_eq!(
             lab.nodes[0].mesh_topology(WALL + 2, 2000).unwrap().nodes[&b].boot,

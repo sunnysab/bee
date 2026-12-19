@@ -1621,7 +1621,7 @@ impl NeighborTransports {
             return Ok(None);
         }
         let len = u16::try_from(probe.packet.bytes.len())
-            .map_err(|_| Error::Invalid("CONTROL_TOO_LARGE"))?;
+            .map_err(|_| Error::ControlState(bee_core::ControlStateError::TooLarge))?;
         let packet = probe.packet.clone();
         let attempt = probe.attempt + 1;
         let next_at = now.saturating_add(RETRIES[attempt.min(RETRIES.len() - 1)]);
@@ -1662,15 +1662,15 @@ impl NeighborTransports {
     ) -> Result<()> {
         let pending = self.rebindings.pending(transport)?;
         if now >= pending.candidate.expires_at {
-            return Err(Error::Invalid("REBIND_EXPIRED"));
+            return Err(Error::Rebind(bee_core::RebindError::Expired));
         }
         if now >= pending.challenge.expires_at {
-            return Err(Error::Invalid("REBIND_CHALLENGE_EXPIRED"));
+            return Err(Error::Rebind(bee_core::RebindError::ChallengeExpired));
         }
         if pending.sent_bytes.saturating_add(u64::from(len))
             > pending.received_bytes.saturating_mul(3)
         {
-            return Err(Error::Invalid("REBIND_PROBE_CREDIT"));
+            return Err(Error::Rebind(bee_core::RebindError::ProbeCredit));
         }
         Ok(())
     }
@@ -1795,7 +1795,7 @@ impl NeighborTransports {
     ) -> Result<()> {
         if !authorized || !self.neighbors.contains_key(&challenge.peer) {
             stats.rebind_rejected += 1;
-            return Err(Error::Invalid("REBIND_CONTEXT_STALE"));
+            return Err(Error::Rebind(bee_core::RebindError::ContextStale));
         }
         let socket = usize::try_from(challenge.socket).map_err(|_| Error::Invalid("NO_SOCKET"))?;
         // Capacity of the per-peer verified table is checked before the commit, so a refused

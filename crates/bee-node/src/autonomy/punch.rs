@@ -1532,7 +1532,7 @@ impl Node {
         retry_epoch: Option<bee_core::EpochId>,
     ) -> Result<()> {
         if e.hop_limit <= 1 {
-            return Err(Error::Invalid("CONTROL_TTL"));
+            return Err(Error::ControlState(bee_core::ControlStateError::Ttl));
         }
         let epoch = self.neighbor_epoch(ingress).ok_or(Error::Punch(
             bee_core::PunchError::RequiresAuthenticatedIngress,

@@ -7,8 +7,8 @@ use bee_core::path_policy::{
     CompiledPathPolicy, Effective, Origin, PathFamily, PolicyAuthority, RoutePolicy,
 };
 use bee_core::{
-    EpochId, Error, NetworkId, NodeId, PathId, Result, native::NativePermit, session::Mode,
-    topology::GraphSnapshot,
+    EpochId, Error, NetworkId, NodeId, PathId, Result, SessionError, native::NativePermit,
+    session::Mode, topology::GraphSnapshot,
 };
 use bee_path::{
     Phase,
@@ -1215,7 +1215,7 @@ impl Node {
             }
             let state = &mut self.enrollment.as_mut().expect("enabled").controller;
             state.manager.invalidate(selected.path, now);
-            if matches!(error, Error::Invalid("REKEY_REQUIRED")) {
+            if matches!(error, Error::Session(SessionError::RekeyRequired)) {
                 state.targets.get_mut(&peer).expect("intent").rekey_from = Some(epoch);
             }
             return Err(error);
@@ -2282,11 +2282,10 @@ fn local_send_error(error: &Error) -> bool {
             | bee_core::TransportError::OutputLimited
             | bee_core::TransportError::MtuTooSmall,
         ) => true,
+        Error::Session(SessionError::FragmentationNotNegotiated) => true,
         Error::Invalid(reason) => matches!(
             *reason,
-            "FRAGMENTATION_NOT_NEGOTIATED"
-                | "UDP_ASYNC_ERROR"
-                | "PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"
+            "UDP_ASYNC_ERROR" | "PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"
         ),
         Error::Io(error) => {
             error.raw_os_error() == Some(libc::EMSGSIZE)

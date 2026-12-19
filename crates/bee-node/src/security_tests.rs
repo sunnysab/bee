@@ -13,7 +13,7 @@ use crate::{
     Node,
     experiment::{self, WALL, hex as to_hex},
 };
-use bee_core::{Error, NodeId, PathId, Result};
+use bee_core::{Error, NodeId, PathId, Result, SessionError};
 use bee_wire::DataHeader;
 use std::{
     collections::BTreeMap,
@@ -484,7 +484,7 @@ fn data_denials_do_not_consume_the_frame_or_hop_replay_window() {
         let mut replay = original.clone();
         assert!(matches!(
             node.datagram(from, &mut replay, WALL, 40, true),
-            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+            Err(Error::Session(SessionError::ReplayOrTooOld))
         ));
         assert_eq!(replay, original);
         assert!(!node.label_rates.contains_key(&label));

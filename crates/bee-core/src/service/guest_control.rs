@@ -179,7 +179,9 @@ pub fn decode_if(
         || parsed.expires <= parsed.issued
         || parsed.expires - parsed.issued > 300
     {
-        return Err(Error::Invalid("EXPIRED_OR_BAD_SEQUENCE"));
+        return Err(Error::ControlState(
+            crate::ControlStateError::ExpiredOrBadSequence,
+        ));
     }
     let key = VerifyingKey::from_bytes(&expected_public)
         .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;

@@ -950,7 +950,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             labels.preview_candidate([1; 6], &wire, 0, &policy),
-            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+            Err(Error::Session(crate::SessionError::ReplayOrTooOld))
         ));
         assert!(
             labels
@@ -979,7 +979,7 @@ mod tests {
         labels.authenticate(100, Arc::clone(&key)).unwrap();
         assert!(matches!(
             labels.receive(ingress, &mut frame.clone(), 0, &policy),
-            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+            Err(Error::Session(crate::SessionError::ReplayOrTooOld))
         ));
         let (wrong, _) =
             crate::hop::derive([1; 6], [2; 32], [3; 32], &[8; 32], &[10; 32], &[11; 32]).unwrap();

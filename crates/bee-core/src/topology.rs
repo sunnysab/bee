@@ -14,7 +14,7 @@ use crate::discovery::EndpointHint;
 use crate::identity::{Identity, node_id};
 use crate::membership::Members;
 use crate::transport::TransportKind;
-use crate::{Error, NetworkId, NodeId, Result};
+use crate::{Error, HintError, NetworkId, NodeId, PathError, Result, SequenceError, TopologyError};
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::collections::BTreeMap;
 
@@ -212,7 +212,7 @@ impl Record {
     /// Checks the signed origin and bounded window, but grants no membership or adjacency.
     pub fn verify_origin(&self, network: NetworkId, wall: u64) -> Result<()> {
         if self.network != network {
-            return Err(Error::Invalid("BAD_NETWORK"));
+            return Err(Error::Topology(TopologyError::NetworkMismatch));
         }
         self.check_received(wall)
     }
@@ -229,7 +229,7 @@ impl Record {
     /// Convert the wire lease (UNIX seconds) into a monotonic millisecond deadline.
     fn deadline(&self, wall: u64, now: u64) -> Result<u64> {
         if self.expires <= wall {
-            return Err(Error::Invalid("EXPIRED"));
+            return Err(Error::Path(PathError::Expired));
         }
         Ok(now.saturating_add((self.expires - wall) * 1_000))
     }
@@ -264,7 +264,7 @@ impl Record {
                     return Err(Error::Rpc(crate::RpcFailure::BadTicketLength));
                 }
                 if endpoints.len() > MAX_HINTS {
-                    return Err(Error::Invalid("TOO_MANY_HINTS"));
+                    return Err(Error::Hint(HintError::TooMany));
                 }
                 out.extend(noise_static);
                 out.extend(boot);
@@ -379,7 +379,7 @@ impl Record {
                     return Err(Error::Rpc(crate::RpcFailure::BadTicketLength));
                 }
                 if endpoints.len() > MAX_HINTS {
-                    return Err(Error::Invalid("TOO_MANY_HINTS"));
+                    return Err(Error::Hint(HintError::TooMany));
                 }
                 unique_hints(endpoints)?;
             }
@@ -436,10 +436,10 @@ impl Record {
     fn check_received(&self, wall: u64) -> Result<()> {
         self.check_structure()?;
         if self.issued > wall.saturating_add(MAX_SKEW_SECS) {
-            return Err(Error::Invalid("ISSUED_IN_FUTURE"));
+            return Err(Error::Topology(TopologyError::IssuedInFuture));
         }
         if self.expires <= wall {
-            return Err(Error::Invalid("EXPIRED"));
+            return Err(Error::Path(PathError::Expired));
         }
         let key =
             VerifyingKey::from_bytes(&self.public).map_err(|_| Error::Invalid("BAD_ORIGIN_KEY"))?;
@@ -475,9 +475,9 @@ impl Record {
         if let Body::Node { ticket, .. } = &self.body {
             let current = members
                 .ticket(&id)
-                .ok_or(Error::Invalid("TICKET_MISMATCH"))?;
+                .ok_or(Error::Topology(TopologyError::TicketMismatch))?;
             if current.encode()?.as_slice() != ticket.as_slice() {
-                return Err(Error::Invalid("TICKET_MISMATCH"));
+                return Err(Error::Topology(TopologyError::TicketMismatch));
             }
         }
         Ok(Grant {
@@ -492,18 +492,18 @@ impl Record {
 
     fn check_grant(&self, grant: Grant) -> Result<()> {
         if grant.network != self.network {
-            return Err(Error::Invalid("BAD_NETWORK"));
+            return Err(Error::Topology(TopologyError::NetworkMismatch));
         }
         // The signing key must be the authorized subject: the raw public key and its
         // NodeId derivation are both checked, so a hash collision or a substituted
         // origin cannot borrow another member's ticket.
         if grant.public != self.public || node_id(&grant.public) != self.id() {
-            return Err(Error::Invalid("IDENTITY_MISMATCH"));
+            return Err(Error::Topology(TopologyError::IdentityMismatch));
         }
         if let Body::Node { relay, .. } = &self.body {
             // A record advertises capability; it never grants Relay on its own.
             if *relay && !grant.relay {
-                return Err(Error::Invalid("RELAY_NOT_AUTHORIZED"));
+                return Err(Error::Topology(TopologyError::RelayNotAuthorized));
             }
         }
         Ok(())
@@ -530,7 +530,7 @@ impl Body {
                 }
                 let count = usize::from(payload[NODE_HINTS]);
                 if count > MAX_HINTS {
-                    return Err(Error::Invalid("TOO_MANY_HINTS"));
+                    return Err(Error::Hint(HintError::TooMany));
                 }
                 if payload.len() != NODE_FIXED + count * HINT_LEN {
                     return Err(Error::Invalid("BAD_PAYLOAD_LENGTH"));
@@ -753,13 +753,13 @@ fn decide(
         return Ok(Decision::Replace);
     };
     if seen > sequence {
-        return Err(Error::Invalid("STALE_SEQUENCE"));
+        return Err(Error::Sequence(SequenceError::StaleSequence));
     }
     if seen == sequence {
         return if seen_fingerprint == fingerprint {
             Ok(Decision::Skip)
         } else {
-            Err(Error::Invalid("SEQUENCE_CONFLICT"))
+            Err(Error::Sequence(SequenceError::SequenceConflict))
         };
     }
     Ok(Decision::Replace)
@@ -856,7 +856,7 @@ impl Topology {
         now: u64,
     ) -> Result<bool> {
         if record.network != self.network {
-            return Err(Error::Invalid("BAD_NETWORK"));
+            return Err(Error::Topology(TopologyError::NetworkMismatch));
         }
         let (grant, peer_revision) = record.verify_parts(members, wall, now)?;
         self.admit_verified(record, grant, peer_revision, wall, now)
@@ -885,7 +885,7 @@ impl Topology {
                     return Ok(false);
                 }
                 if !self.gateways.contains_key(&origin) && self.gateways.len() >= MAX_NODES {
-                    return Err(Error::Invalid("NODE_QUOTA"));
+                    return Err(Error::Topology(TopologyError::NodeQuota));
                 }
                 self.gateways.insert(
                     origin,
@@ -924,7 +924,7 @@ impl Topology {
                 Decision::Replace => {}
             }
             if existing.is_none() && self.nodes.len() >= MAX_NODES {
-                return Err(Error::Invalid("NODE_QUOTA"));
+                return Err(Error::Topology(TopologyError::NodeQuota));
             }
             if self
                 .nodes
@@ -969,13 +969,13 @@ impl Topology {
             Decision::Replace => {}
         }
         if existing.is_none() && self.links.len() >= MAX_LINKS {
-            return Err(Error::Invalid("LINK_QUOTA"));
+            return Err(Error::Topology(TopologyError::LinkQuota));
         }
         // Replacing a still-live key does not grow the origin's live set; replacing
         // a retired key does, because its replay floor no longer occupies a slot.
         let replacing_live = self.links.get(&key).is_some_and(|slot| slot.live(now));
         if !replacing_live && self.live_links_for(origin, now) >= MAX_LINKS_PER_ORIGIN {
-            return Err(Error::Invalid("LINK_ORIGIN_QUOTA"));
+            return Err(Error::Topology(TopologyError::LinkOriginQuota));
         }
         self.links.insert(
             key,
@@ -1014,7 +1014,7 @@ impl Topology {
             return Err(Error::Invalid("BAD_RECORD_KIND"));
         };
         if session.expires <= wall || session.deadline <= now {
-            return Err(Error::Invalid("EXPIRED_PEERING"));
+            return Err(Error::Topology(TopologyError::PeeringExpired));
         }
         let origin = ((record.network, record.id()), boot);
         let target = ((peer_network, neighbor), peer_boot);
@@ -1023,7 +1023,7 @@ impl Topology {
         if ((origin, target) != (local, peer) && (origin, target) != (peer, local))
             || (peering, transport, proof) != (session.peering, session.transport, session.proof)
         {
-            return Err(Error::Invalid("CROSS_PEERING_MISMATCH"));
+            return Err(Error::Topology(TopologyError::CrossPeeringMismatch));
         }
         record.check_received(wall)?;
         self.store_cross_link(record, wall, now, session.expires, session.deadline)
@@ -1054,7 +1054,7 @@ impl Topology {
         if forwarder_claims.network != self.network
             || (record.network != self.network && *peer_network != self.network)
         {
-            return Err(Error::Invalid("BAD_NETWORK"));
+            return Err(Error::Topology(TopologyError::NetworkMismatch));
         }
         let expires = record.expires;
         self.store_cross_link(record, wall, now, expires, u64::MAX)
@@ -1091,7 +1091,7 @@ impl Topology {
             return Ok(false);
         }
         if prior.is_none() && self.cross_links.len() >= MAX_CROSS_LINKS {
-            return Err(Error::Invalid("CROSS_LINK_QUOTA"));
+            return Err(Error::Topology(TopologyError::CrossLinkQuota));
         }
         self.cross_links.insert(
             key,
@@ -1622,7 +1622,7 @@ mod tests {
         let unrelated = make(&remote, [8; 6], [9; 6], local.id(), [2; 16], [1; 16]);
         assert!(matches!(
             topology.insert_forwarded_cross_link(unrelated, &members, forwarder.id(), WALL, NOW),
-            Err(Error::Invalid("BAD_NETWORK"))
+            Err(Error::Topology(TopologyError::NetworkMismatch))
         ));
         let mut invalid = b.clone();
         invalid.signature[0] ^= 1;
@@ -1779,7 +1779,7 @@ mod tests {
         assert_eq!(topology.cross_adjacency(WALL, NOW).edges.len(), 1);
         assert!(matches!(
             topology.insert_cross_link(old_a, &session, WALL, NOW),
-            Err(Error::Invalid("STALE_SEQUENCE"))
+            Err(Error::Sequence(SequenceError::StaleSequence))
         ));
         // 本网网关重启后，两端仍然匹配的旧公告也不能为新实例提供跨网路径。
         assert!(
@@ -1921,7 +1921,7 @@ mod tests {
         hints[PREFIX_LEN + NODE_HINTS] = MAX_HINTS as u8 + 1;
         assert!(matches!(
             Record::decode(&hints),
-            Err(Error::Invalid("TOO_MANY_HINTS"))
+            Err(Error::Hint(HintError::TooMany))
         ));
 
         let mut status = link_record(1, 2, TransportKind::Udp4, (1, 2), 3, true, 1, 1, 100)
@@ -2011,11 +2011,11 @@ mod tests {
         assert!(signed.check_received(95).is_ok());
         assert!(matches!(
             signed.check_received(94),
-            Err(Error::Invalid("ISSUED_IN_FUTURE"))
+            Err(Error::Topology(TopologyError::IssuedInFuture))
         ));
         assert!(matches!(
             signed.check_received(120),
-            Err(Error::Invalid("EXPIRED"))
+            Err(Error::Path(PathError::Expired))
         ));
         let mut tampered = signed.encode().unwrap();
         let last = tampered.len() - 1;
@@ -2039,19 +2039,19 @@ mod tests {
         wrong_key.public = [3; 32];
         assert!(matches!(
             record.check_grant(wrong_key),
-            Err(Error::Invalid("IDENTITY_MISMATCH"))
+            Err(Error::Topology(TopologyError::IdentityMismatch))
         ));
         let mut other = grant(1, 1);
         other.network = [8; 6];
         assert!(matches!(
             record.check_grant(other),
-            Err(Error::Invalid("BAD_NETWORK"))
+            Err(Error::Topology(TopologyError::NetworkMismatch))
         ));
         let mut no_relay = grant(1, 1);
         no_relay.relay = false;
         assert!(matches!(
             record.check_grant(no_relay),
-            Err(Error::Invalid("RELAY_NOT_AUTHORIZED"))
+            Err(Error::Topology(TopologyError::RelayNotAuthorized))
         ));
         assert!(record.check_grant(grant(1, 1)).is_ok());
     }
@@ -2063,7 +2063,7 @@ mod tests {
         // A lease already over on the wire is not revived by the monotonic clock.
         assert!(matches!(
             record.deadline(1_030, NOW),
-            Err(Error::Invalid("EXPIRED"))
+            Err(Error::Path(PathError::Expired))
         ));
     }
 
@@ -2083,7 +2083,7 @@ mod tests {
         // Same sequence, different content.
         assert!(matches!(
             topology.admit(node_record(a, 1, 9, 1_020), grant(a, 1), WALL, NOW),
-            Err(Error::Invalid("SEQUENCE_CONFLICT"))
+            Err(Error::Sequence(SequenceError::SequenceConflict))
         ));
         assert!(
             topology
@@ -2092,7 +2092,7 @@ mod tests {
         );
         assert!(matches!(
             topology.admit(node_record(a, 1, a, 1_020), grant(a, 1), WALL, NOW),
-            Err(Error::Invalid("STALE_SEQUENCE"))
+            Err(Error::Sequence(SequenceError::StaleSequence))
         ));
         // An authorized high sequence burns only its own floor, not the tables.
         assert!(
@@ -2103,7 +2103,7 @@ mod tests {
         assert_eq!(topology.resources(), (2, 0));
         assert!(matches!(
             topology.admit(node_record(a, 5, a, 1_020), grant(a, 1), WALL, NOW),
-            Err(Error::Invalid("STALE_SEQUENCE"))
+            Err(Error::Sequence(SequenceError::StaleSequence))
         ));
     }
 
@@ -2123,7 +2123,7 @@ mod tests {
         assert_eq!(topology.records(WALL, NOW).len(), 0);
         assert!(matches!(
             topology.admit(node_record(a, 1, 9, 1_021), grant(a, 1), WALL, NOW),
-            Err(Error::Invalid("SEQUENCE_CONFLICT"))
+            Err(Error::Sequence(SequenceError::SequenceConflict))
         ));
         assert!(
             topology
@@ -2180,7 +2180,7 @@ mod tests {
         }
         assert!(matches!(
             topology.admit(node_record(200, 1, 200, 1_020), grant(200, 1), WALL, NOW),
-            Err(Error::Invalid("NODE_QUOTA"))
+            Err(Error::Topology(TopologyError::NodeQuota))
         ));
         // An existing origin can still update inside its own slot.
         assert!(
@@ -2219,7 +2219,7 @@ mod tests {
                 WALL,
                 NOW
             ),
-            Err(Error::Invalid("LINK_ORIGIN_QUOTA"))
+            Err(Error::Topology(TopologyError::LinkOriginQuota))
         ));
 
         // Global link slots: 128 origins x 16 links is exactly the ceiling.
@@ -2266,7 +2266,7 @@ mod tests {
                 WALL,
                 NOW
             ),
-            Err(Error::Invalid("LINK_QUOTA"))
+            Err(Error::Topology(TopologyError::LinkQuota))
         ));
 
         // Retired link payloads free origin quota but still hold global slots and floors.
@@ -2279,7 +2279,7 @@ mod tests {
                 WALL,
                 NOW + 20_000
             ),
-            Err(Error::Invalid("LINK_QUOTA"))
+            Err(Error::Topology(TopologyError::LinkQuota))
         ));
     }
 
@@ -2613,11 +2613,11 @@ mod tests {
         assert_eq!(topology.graph(WALL, NOW, all_authorized).links.len(), 1);
         assert!(matches!(
             topology.admit(old_a, grant(a, 1), WALL, NOW),
-            Err(Error::Invalid("STALE_SEQUENCE"))
+            Err(Error::Sequence(SequenceError::StaleSequence))
         ));
         assert!(matches!(
             topology.admit(old_b, grant(b, 1), WALL, NOW),
-            Err(Error::Invalid("STALE_SEQUENCE"))
+            Err(Error::Sequence(SequenceError::StaleSequence))
         ));
         assert_eq!(topology.graph(WALL, NOW, all_authorized).links.len(), 1);
         assert_eq!(topology.resources(), (2, 2));
@@ -2661,7 +2661,7 @@ mod tests {
                 WALL,
                 NOW
             ),
-            Err(Error::Invalid("LINK_ORIGIN_QUOTA"))
+            Err(Error::Topology(TopologyError::LinkOriginQuota))
         ));
 
         let expired_now = NOW + 20_000;
@@ -2681,7 +2681,7 @@ mod tests {
                 WALL,
                 expired_now
             ),
-            Err(Error::Invalid("SEQUENCE_CONFLICT"))
+            Err(Error::Sequence(SequenceError::SequenceConflict))
         ));
 
         // Expiry freed the origin quota, so fresh keys now fit.
@@ -2737,7 +2737,7 @@ mod tests {
                 WALL,
                 expired_now
             ),
-            Err(Error::Invalid("LINK_ORIGIN_QUOTA"))
+            Err(Error::Topology(TopologyError::LinkOriginQuota))
         ));
         assert_eq!(
             topology.resources().1,
@@ -2811,7 +2811,7 @@ mod tests {
                 WALL,
                 NOW
             ),
-            Err(Error::Invalid("LINK_ORIGIN_QUOTA"))
+            Err(Error::Topology(TopologyError::LinkOriginQuota))
         ));
 
         // Revocation retires the live links too, freeing quota while keeping floors.
@@ -2847,7 +2847,7 @@ mod tests {
                 WALL,
                 NOW
             ),
-            Err(Error::Invalid("LINK_ORIGIN_QUOTA"))
+            Err(Error::Topology(TopologyError::LinkOriginQuota))
         ));
     }
 }

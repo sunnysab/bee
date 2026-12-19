@@ -2304,6 +2304,7 @@ mod tests {
     use super::*;
     use crate::test_support::TempDir;
     use bee_core::{
+        SessionError,
         control::Envelope,
         identity::Identity,
         management::{PeeringObservationKey, peering_content_digest},
@@ -2979,14 +2980,14 @@ mod tests {
             assert_eq!(b.receive_peering_ip(WALL, now).unwrap().packet, ip);
             assert!(matches!(
                 b.datagram_at(0, from, &mut frame, WALL, now, true),
-                Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+                Err(Error::Session(SessionError::ReplayOrTooOld))
             ));
             b.datagram_at(0, from, &mut delayed, WALL, now, true)
                 .unwrap();
             assert_eq!(b.receive_peering_ip(WALL, now).unwrap().epoch, previous);
             assert!(matches!(
                 b.datagram_at(0, from, &mut delayed, WALL, now, true),
-                Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+                Err(Error::Session(SessionError::ReplayOrTooOld))
             ));
             let end = now + HALF_OPEN_TTL_MS;
             assert!(
@@ -3528,7 +3529,7 @@ mod tests {
         assert!(b.receive_peering_ip(WALL, 0).is_some());
         assert!(matches!(
             b.datagram_at(0, a_addr, &mut frame, WALL, 0, true),
-            Err(Error::Invalid("REPLAY_OR_TOO_OLD"))
+            Err(Error::Session(SessionError::ReplayOrTooOld))
         ));
 
         let now = REKEY_SECS * 1000 - HALF_OPEN_TTL_MS;
