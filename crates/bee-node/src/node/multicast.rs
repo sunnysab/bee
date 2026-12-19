@@ -410,6 +410,12 @@ impl Node {
         let result = m.handle(self, e, key, &c.message, now, &mut out);
         if result.is_err() {
             m.stats.denied += 1;
+            let reason = match &result {
+                Err(Error::Invalid("MC_RESERVATION_REJECTED")) => {
+                    bee_wire::control::multicast::REJECT_CAPACITY
+                }
+                _ => bee_wire::control::multicast::REJECT_GENERIC,
+            };
             if matches!(
                 c.message,
                 Message::Install(_) | Message::Activate { .. } | Message::Key { .. }
@@ -420,7 +426,7 @@ impl Node {
                     key,
                     Message::Reject {
                         request_id: e.id,
-                        reason: 1,
+                        reason,
                     },
                 );
             }

@@ -6,6 +6,10 @@ use std::net::IpAddr;
 
 pub const MESSAGE_TYPE: u8 = 0x1b;
 pub(super) const VERSION: u8 = 2;
+/// Reject reason: generic request refusal.
+pub const REJECT_GENERIC: u16 = 1;
+/// Reject reason: local egress or relay reservation lacks capacity.
+pub const REJECT_CAPACITY: u16 = 2;
 const MAX_CHILDREN: usize = 16;
 const MAX_SOURCES: usize = 64;
 const LINK_LEN: usize = 32 + 16 + 2;

@@ -41,6 +41,7 @@ pub(super) struct Distribution {
     participants: BTreeSet<NodeId>,
     retry: u64,
     timeout: u64,
+    rejected: Option<&'static str>,
 }
 impl Distribution {
     fn retire(&self, m: &mut State, k: SessionKey, out: &mut Outbox) {
@@ -97,6 +98,9 @@ impl Distribution {
         now: u64,
         out: &mut Outbox,
     ) -> Result<bool> {
+        if let Some(code) = self.rejected {
+            return Err(Error::Invalid(code));
+        }
         if self.timeout <= now || self.expires <= now {
             return Err(Error::Invalid("MC_INSTALL_TIMEOUT"));
         }
@@ -488,8 +492,20 @@ impl Source {
                 p.scheduler
                     .feedback(*tree, peer, *delivered_bytes, drops, *queue_ms, now);
             }
-            Message::Reject { .. } => {
-                return Err(Error::Invalid("MC_PEER_REJECTED"));
+            Message::Reject { reason, .. } => {
+                let code = if *reason == bee_wire::control::multicast::REJECT_CAPACITY {
+                    "MC_RESERVATION_REJECTED"
+                } else {
+                    "MC_PEER_REJECTED"
+                };
+                if let Some(p) = self
+                    .pending
+                    .as_mut()
+                    .filter(|p| p.participants.contains(&peer))
+                {
+                    p.rejected = Some(code);
+                }
+                return Err(Error::Invalid(code));
             }
             _ => return Err(Error::Invalid("MC_CONTROL_DENIED")),
         }
@@ -741,6 +757,7 @@ impl Source {
             participants: masks.into_keys().collect(),
             retry: 0,
             timeout: now.saturating_add(INSTALL_TIMEOUT),
+            rejected: None,
         })
     }
     pub fn maintain(
