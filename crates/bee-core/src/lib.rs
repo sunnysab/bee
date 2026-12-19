@@ -19,7 +19,9 @@ pub mod hop;
 mod host_error;
 pub mod identity;
 pub mod ipam;
+mod ipam_error;
 pub mod label;
+mod label_error;
 pub mod management;
 mod management_state_error;
 pub mod membership;
@@ -55,6 +57,8 @@ pub use dht_error::DhtError;
 pub use discovery_error::DiscoveryError;
 pub use guest_error::GuestError;
 pub use host_error::HostError;
+pub use ipam_error::IpamError;
+pub use label_error::LabelError;
 pub use management_state_error::ManagementStateError;
 pub use membership_error::MembershipError;
 pub use path_error::PathError;
@@ -197,6 +201,10 @@ pub enum Error {
     #[error(transparent)]
     Membership(#[from] MembershipError),
     #[error(transparent)]
+    Label(#[from] LabelError),
+    #[error(transparent)]
+    Ipam(#[from] IpamError),
+    #[error(transparent)]
     Host(#[from] HostError),
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -251,6 +259,8 @@ impl Error {
             Self::Governance(reason) => reason.code(),
             Self::ManagementState(reason) => reason.code(),
             Self::Membership(reason) => reason.code(),
+            Self::Label(reason) => reason.code(),
+            Self::Ipam(reason) => reason.code(),
             Self::Host(reason) => reason.code(),
             Self::Store(reason) => reason.code(),
             Self::Capacity(reason) => reason.code(),

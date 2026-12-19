@@ -85,7 +85,7 @@ impl Node {
         let binding = self.path_runtime.paths.labels.get(label)?;
         let (path, generation, mode) = (binding.path, binding.generation, binding.mode);
         if binding.scope != SessionScope::Member(self.trust.network) || binding.ingress != peer {
-            return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+            return Err(Error::Label(bee_core::LabelError::IngressForbidden));
         }
         let budget = usize::from(
             self.path_runtime

@@ -1053,7 +1053,9 @@ impl State {
         self.clock = self.clock.max(self.clock_base.saturating_add(now));
         claim.verify()?;
         if claim.network != self.network || claim.network != governance.network() {
-            return Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"));
+            return Err(Error::ManagementState(
+                crate::ManagementStateError::NetworkMismatch,
+            ));
         }
         self.authority(&claim, governance, self.wall)?;
         let id = claim.id()?;
@@ -1061,7 +1063,7 @@ impl State {
             return if known.claim == claim {
                 Ok(())
             } else {
-                Err(Error::Invalid("MANAGEMENT_CLAIM_CONFLICT"))
+                Err(Error::Ipam(crate::IpamError::ClaimConflict))
             };
         }
         let key = Key::of(&claim);
@@ -1072,15 +1074,15 @@ impl State {
                 && ((entry.node == claim.node && entry.pool == claim.pool)
                     || entry.address == claim.address)
         }) {
-            return Err(Error::Invalid("MANAGEMENT_STATIC_PINNED"));
+            return Err(Error::Ipam(crate::IpamError::StaticPinned));
         }
         let floor = self.floors.get(&key).copied();
         if let Some(floor) = floor {
             if claim.generation < floor.generation {
-                return Err(Error::Invalid("MANAGEMENT_STALE_GENERATION"));
+                return Err(Error::Ipam(crate::IpamError::StaleGeneration));
             }
             if claim.generation == floor.generation && floor.id != id {
-                return Err(Error::Invalid("MANAGEMENT_GENERATION_EQUIVOCATION"));
+                return Err(Error::Ipam(crate::IpamError::GenerationEquivocation));
             }
         }
         let floors = self.floors.len() + usize::from(floor.is_none());
@@ -1151,7 +1153,9 @@ impl State {
     /// Recomputes statics, expiry, withdrawal, conflicts and the ACTIVE view.
     pub fn tick(&mut self, governance: &management::State, wall: u64, now: u64) -> Result<()> {
         if governance.network() != self.network {
-            return Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"));
+            return Err(Error::ManagementState(
+                crate::ManagementStateError::NetworkMismatch,
+            ));
         }
         if let Err(error) = validate_pools(&governance.pools()) {
             let ids: Vec<_> = self.claims.keys().copied().collect();
@@ -1271,9 +1275,13 @@ impl State {
         let now = now.max(self.clock.saturating_sub(self.clock_base));
         let pool = governance
             .pool(&allocation.pool)
-            .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))?;
+            .ok_or(Error::ManagementState(
+                crate::ManagementStateError::UnknownPool,
+            ))?;
         if pool.realm != self.realm {
-            return Err(Error::Invalid("MANAGEMENT_REALM_MISMATCH"));
+            return Err(Error::ManagementState(
+                crate::ManagementStateError::RealmMismatch,
+            ));
         }
         let kind = if guest.is_some() {
             AddressClaimKind::Guest
@@ -1319,7 +1327,9 @@ impl State {
                     .member(&author_node, wall)
                     .is_none_or(|member| !member.data)
                 {
-                    return Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"));
+                    return Err(Error::ManagementState(
+                        crate::ManagementStateError::NotAMember,
+                    ));
                 }
                 limit
             }
@@ -1330,7 +1340,9 @@ impl State {
                     .member(&author_node, wall)
                     .is_none_or(|member| !member.data)
                 {
-                    return Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"));
+                    return Err(Error::ManagementState(
+                        crate::ManagementStateError::NotAMember,
+                    ));
                 }
                 governance
                     .permission_expiry(
@@ -1349,17 +1361,17 @@ impl State {
                 let lease = *self
                     .leases
                     .get(&allocation.authority_proof)
-                    .ok_or(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))?;
+                    .ok_or(Error::Ipam(crate::IpamError::GuestLeaseMissing))?;
                 if lease.node != node || lease.principal != author || lease.expires <= wall {
-                    return Err(Error::Invalid("MANAGEMENT_GUEST_ALLOCATOR"));
+                    return Err(Error::Ipam(crate::IpamError::GuestAllocator));
                 }
                 if governance.member(&node, wall).is_some() {
-                    return Err(Error::Invalid("MANAGEMENT_GUEST_IS_MEMBER"));
+                    return Err(Error::Ipam(crate::IpamError::GuestIsMember));
                 }
                 let policy = governance
                     .guest_policy(&lease.resource)
                     .filter(|policy| policy.enabled && policy.max_lease_secs > 0)
-                    .ok_or(Error::Invalid("MANAGEMENT_GUEST_POLICY_DENIED"))?;
+                    .ok_or(Error::Ipam(crate::IpamError::GuestPolicyDenied))?;
                 expires = expires
                     .min(lease.expires)
                     .min(wall.saturating_add(u64::from(policy.max_lease_secs)));
@@ -1368,7 +1380,7 @@ impl State {
         };
         let expires = expires.min(valid_until);
         if expires <= wall {
-            return Err(Error::Invalid("MANAGEMENT_CLAIM_EXPIRED"));
+            return Err(Error::Ipam(crate::IpamError::ClaimExpired));
         }
         let proof = if kind == AddressClaimKind::Guest {
             allocation.authority_proof
@@ -1401,9 +1413,11 @@ impl State {
         let previous_attempt = floor.map_or(0, |floor| floor.attempt);
         let (address, attempt) =
             current.proposal_address(&cidr, &key, previous_attempt, preference, &reservations)?;
-        let policy_epoch = self
-            .policy_epoch(governance, allocation.pool)
-            .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))?;
+        let policy_epoch =
+            self.policy_epoch(governance, allocation.pool)
+                .ok_or(Error::ManagementState(
+                    crate::ManagementStateError::UnknownPool,
+                ))?;
         let claim = AddressClaim::signed(
             identity,
             AddressClaimFields {
@@ -1487,13 +1501,13 @@ impl State {
         now: u64,
     ) -> Result<Self> {
         if bytes.len() < STORE_FIXED || bytes.len() > MAX_STORE {
-            return Err(Error::Invalid("MANAGEMENT_BAD_STORE"));
+            return Err(Error::Store(crate::StoreError::BadStore));
         }
         if bytes[..4] != STORE_MAGIC {
-            return Err(Error::Invalid("MANAGEMENT_BAD_STORE_MAGIC"));
+            return Err(Error::Store(crate::StoreError::BadStoreMagic));
         }
         if u16::from_be_bytes(fixed(&bytes[4..6])) != STORE_SCHEMA {
-            return Err(Error::Invalid("MANAGEMENT_BAD_STORE_SCHEMA"));
+            return Err(Error::Store(crate::StoreError::BadStoreSchema));
         }
         let network: NetworkId = fixed(&bytes[6..12]);
         let stored_owner: NodeId = fixed(&bytes[12..44]);
@@ -1503,7 +1517,7 @@ impl State {
             RealmId::try_from(fixed::<16>(&bytes[44..60]))?,
         )?;
         if network != governance.network() || state.owner != owner || state.realm != realm {
-            return Err(Error::Invalid("MANAGEMENT_STORE_CONTEXT"));
+            return Err(Error::Store(crate::StoreError::ManagementStoreContext));
         }
         state.wall = u64::from_be_bytes(fixed(&bytes[60..68]));
         state.clock = u64::from_be_bytes(fixed(&bytes[68..76]));
@@ -1516,13 +1530,13 @@ impl State {
             let key = Key {
                 node: fixed(take(bytes, &mut at, 32)?),
                 pool: PoolId::new(fixed(take(bytes, &mut at, 16)?))
-                    .ok_or(Error::Invalid("MANAGEMENT_BAD_STORE"))?,
+                    .ok_or(Error::Store(crate::StoreError::BadStore))?,
                 family: take(bytes, &mut at, 1)?[0],
                 proof: AuthorityProof(fixed(take(bytes, &mut at, 32)?)),
             };
             let generation = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
             let id = AddressClaimId::new(fixed(take(bytes, &mut at, 32)?))
-                .ok_or(Error::Invalid("MANAGEMENT_BAD_STORE"))?;
+                .ok_or(Error::Store(crate::StoreError::BadStore))?;
             let attempt = take(bytes, &mut at, 1)?[0];
             let bound = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
             if key.node == [0; 32]
@@ -1531,7 +1545,7 @@ impl State {
                 || attempt > MAX_ATTEMPTS
                 || (key.proof == AuthorityProof::EMPTY && bound != 0)
             {
-                return Err(Error::Invalid("MANAGEMENT_BAD_STORE"));
+                return Err(Error::Store(crate::StoreError::BadStore));
             }
             if state
                 .floors
@@ -1546,7 +1560,7 @@ impl State {
                 )
                 .is_some()
             {
-                return Err(Error::Invalid("MANAGEMENT_BAD_STORE"));
+                return Err(Error::Store(crate::StoreError::BadStore));
             }
         }
         let records = usize::from(u16::from_be_bytes(fixed(take(bytes, &mut at, 2)?)));
@@ -1558,7 +1572,7 @@ impl State {
             let claim = AddressClaim::decode(take(bytes, &mut at, CLAIM_LEN)?)?;
             claim.verify()?;
             if claim.network != network || claim.realm != realm {
-                return Err(Error::Invalid("MANAGEMENT_STORE_CONTEXT"));
+                return Err(Error::Store(crate::StoreError::ManagementStoreContext));
             }
             let phase = Phase::decode(take(bytes, &mut at, 1)?[0])?;
             let deadline = u64::from_be_bytes(fixed(take(bytes, &mut at, 8)?));
@@ -1569,17 +1583,17 @@ impl State {
                 .floors
                 .get(&Key::of(&claim))
                 .copied()
-                .ok_or(Error::Invalid("MANAGEMENT_BAD_STORE"))?;
+                .ok_or(Error::Store(crate::StoreError::BadStore))?;
             if claim.generation > floor.generation
                 || (claim.generation == floor.generation && floor.id != id)
                 || (floor.bound != 0 && claim.valid_until > floor.bound)
             {
-                return Err(Error::Invalid("MANAGEMENT_GENERATION_EQUIVOCATION"));
+                return Err(Error::Ipam(crate::IpamError::GenerationEquivocation));
             }
             restored.push((claim, phase, deadline));
         }
         if at != bytes.len() {
-            return Err(Error::Invalid("MANAGEMENT_BAD_STORE"));
+            return Err(Error::Store(crate::StoreError::BadStore));
         }
         state.wall = state.wall.max(wall);
         state.clock = state.clock.max(now);
@@ -1630,7 +1644,7 @@ impl State {
             return Err(Error::Store(crate::StoreError::IpamContext));
         }
         if self.wall < previous.wall || self.clock < previous.clock {
-            return Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"));
+            return Err(Error::Store(crate::StoreError::FloorRegression));
         }
         for (key, floor) in &previous.floors {
             let Some(current) = self.floors.get(key) else {
@@ -1640,20 +1654,20 @@ impl State {
                 if floor.bound != 0 && floor.bound <= self.wall {
                     continue;
                 }
-                return Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"));
+                return Err(Error::Store(crate::StoreError::FloorRegression));
             };
             if current.generation < floor.generation
                 || current.attempt < floor.attempt
                 || (current.generation == floor.generation && current.id != floor.id)
             {
-                return Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"));
+                return Err(Error::Store(crate::StoreError::FloorRegression));
             }
             // A bound can only appear where there already was one and may only grow; an
             // unbounded legacy floor is never narrowed into a reclaimable one.
             if (floor.bound == 0 && current.bound != 0)
                 || (floor.bound != 0 && (current.bound == 0 || current.bound < floor.bound))
             {
-                return Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"));
+                return Err(Error::Store(crate::StoreError::FloorRegression));
             }
         }
         for (id, slot) in &previous.claims {
@@ -1663,7 +1677,7 @@ impl State {
                     .get(id)
                     .is_some_and(|current| !current.phase.terminal())
             {
-                return Err(Error::Invalid("MANAGEMENT_FLOOR_REGRESSION"));
+                return Err(Error::Store(crate::StoreError::FloorRegression));
             }
         }
         Ok(())
@@ -2130,16 +2144,20 @@ impl State {
             return Err(Error::Governance(GovernanceError::Unavailable));
         }
         if claim.network != self.network {
-            return Err(Error::Invalid("MANAGEMENT_BAD_NETWORK"));
+            return Err(Error::ManagementState(
+                crate::ManagementStateError::NetworkMismatch,
+            ));
         }
         if claim.realm != self.realm {
             return Err(Error::Invalid("MANAGEMENT_BAD_REALM"));
         }
-        let pool = governance
-            .pool(&claim.pool)
-            .ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_POOL"))?;
+        let pool = governance.pool(&claim.pool).ok_or(Error::ManagementState(
+            crate::ManagementStateError::UnknownPool,
+        ))?;
         if pool.realm != self.realm {
-            return Err(Error::Invalid("MANAGEMENT_REALM_MISMATCH"));
+            return Err(Error::ManagementState(
+                crate::ManagementStateError::RealmMismatch,
+            ));
         }
         let kind_matches = match claim.kind {
             AddressClaimKind::Dynamic => pool.kind == PoolKind::Member,
@@ -2157,7 +2175,7 @@ impl State {
             return Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"));
         }
         if claim.valid_until <= wall {
-            return Err(Error::Invalid("MANAGEMENT_CLAIM_EXPIRED"));
+            return Err(Error::Ipam(crate::IpamError::ClaimExpired));
         }
         let principal = management::principal_id(&claim.author_public);
         // A Guest cap reference is not a Root grant: the signing host must still hold
@@ -2168,7 +2186,9 @@ impl State {
                     .member(&node_id(&claim.author_public), wall)
                     .is_some_and(|member| member.data)
                 {
-                    return Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"));
+                    return Err(Error::ManagementState(
+                        crate::ManagementStateError::NotAMember,
+                    ));
                 }
                 governance
                     .permission_expiry(
@@ -2205,7 +2225,7 @@ impl State {
         };
         limit = limit.min(wall.saturating_add(u64::from(pool.lease_secs)));
         if claim.valid_until > limit {
-            return Err(Error::Invalid("MANAGEMENT_CLAIM_TERM"));
+            return Err(Error::Ipam(crate::IpamError::ClaimTerm));
         }
         match claim.kind {
             AddressClaimKind::Dynamic => {
@@ -2216,32 +2236,34 @@ impl State {
                     .member(&claim.node, wall)
                     .is_some_and(|member| member.data)
                 {
-                    return Err(Error::Invalid("MANAGEMENT_NOT_A_MEMBER"));
+                    return Err(Error::ManagementState(
+                        crate::ManagementStateError::NotAMember,
+                    ));
                 }
             }
             AddressClaimKind::Guest => {
                 let lease = self
                     .leases
                     .get(&claim.authority_proof)
-                    .ok_or(Error::Invalid("MANAGEMENT_GUEST_LEASE_MISSING"))?;
+                    .ok_or(Error::Ipam(crate::IpamError::GuestLeaseMissing))?;
                 if lease.network != self.network
                     || lease.node != claim.node
                     || lease.principal != principal
                 {
-                    return Err(Error::Invalid("MANAGEMENT_GUEST_ALLOCATOR"));
+                    return Err(Error::Ipam(crate::IpamError::GuestAllocator));
                 }
                 if claim.valid_until > lease.expires {
-                    return Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_EXCEEDED"));
+                    return Err(Error::Ipam(crate::IpamError::GuestLeaseExceeded));
                 }
                 if governance.member(&claim.node, wall).is_some() {
-                    return Err(Error::Invalid("MANAGEMENT_GUEST_IS_MEMBER"));
+                    return Err(Error::Ipam(crate::IpamError::GuestIsMember));
                 }
                 let policy = governance
                     .guest_policy(&lease.resource)
                     .filter(|policy| policy.enabled && policy.max_lease_secs > 0)
-                    .ok_or(Error::Invalid("MANAGEMENT_GUEST_POLICY_DENIED"))?;
+                    .ok_or(Error::Ipam(crate::IpamError::GuestPolicyDenied))?;
                 if claim.valid_until > wall.saturating_add(u64::from(policy.max_lease_secs)) {
-                    return Err(Error::Invalid("MANAGEMENT_GUEST_LEASE_EXCEEDED"));
+                    return Err(Error::Ipam(crate::IpamError::GuestLeaseExceeded));
                 }
             }
             _ => return Err(Error::Invalid("MANAGEMENT_BAD_CLAIM_KIND")),
@@ -2323,7 +2345,7 @@ impl State {
             // 自己的当前声明不妨碍原位续租。
             if self.occupied(ip, Some(key), reservations) {
                 if preference.strict {
-                    return Err(Error::Invalid("MANAGEMENT_PREFERRED_IP_CONFLICT"));
+                    return Err(Error::Ipam(crate::IpamError::PreferredIpConflict));
                 }
             } else if current.is_some_and(|slot| slot.claim.address == ip) {
                 return Ok((ip, attempt));
@@ -2333,7 +2355,7 @@ impl State {
                     || previous.is_some_and(|slot| slot.phase == Phase::Renumbering);
                 return Ok((ip, attempt + u8::from(switching)));
             } else if preference.strict {
-                return Err(Error::Invalid("MANAGEMENT_ATTEMPTS"));
+                return Err(Error::Ipam(crate::IpamError::Attempts));
             }
         }
         if let Some(slot) = current
@@ -2388,7 +2410,7 @@ impl State {
                 return Ok((address, attempt));
             }
         }
-        Err(Error::Invalid("MANAGEMENT_ATTEMPTS"))
+        Err(Error::Ipam(crate::IpamError::Attempts))
     }
 
     fn policy_epoch(&self, governance: &management::State, pool: PoolId) -> Option<u64> {

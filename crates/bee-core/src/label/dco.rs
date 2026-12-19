@@ -135,7 +135,7 @@ impl Labels {
                 .map(|auth| auth.relay_key(windows.as_deref_mut()))
                 .transpose()?;
             if receive.is_none() && !update {
-                return Err(Error::Invalid("HOP_AUTH_NOT_INSTALLED"));
+                return Err(Error::Label(crate::LabelError::HopAuthNotInstalled));
             }
             prior = route.label;
             deadline = deadline.min(binding.lease_until_ms());

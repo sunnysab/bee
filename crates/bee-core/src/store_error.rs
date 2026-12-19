@@ -79,4 +79,9 @@ crate::domain_error::domain_errors! {
     DiscoverySecretNetwork => "DISCOVERY_SECRET_NETWORK",
     IdentityFileLocked => "IDENTITY_FILE_LOCKED",
     BadIdentityLength => "BAD_IDENTITY_LENGTH",
+    BadStore => "MANAGEMENT_BAD_STORE",
+    BadStoreMagic => "MANAGEMENT_BAD_STORE_MAGIC",
+    BadStoreSchema => "MANAGEMENT_BAD_STORE_SCHEMA",
+    ManagementStoreContext => "MANAGEMENT_STORE_CONTEXT",
+    FloorRegression => "MANAGEMENT_FLOOR_REGRESSION",
 }

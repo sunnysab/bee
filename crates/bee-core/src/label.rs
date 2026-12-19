@@ -241,14 +241,14 @@ impl Labels {
             .and_then(Option::as_mut)
             .ok_or(Error::Invalid("INVALID_LABEL"))?;
         if matches!(b.binding.mode, IngressMode::HopAuth { .. }) && b.auth.is_none() {
-            return Err(Error::Invalid("HOP_AUTH_NOT_INSTALLED"));
+            return Err(Error::Label(crate::LabelError::HopAuthNotInstalled));
         }
         let b = &mut b.binding;
         if b.path != path || b.generation != generation || b.lease_until_ms <= now {
-            return Err(Error::Invalid("STALE_OR_EXPIRED"));
+            return Err(Error::Label(crate::LabelError::StaleOrExpired));
         }
         if !matches!(b.state, State::Pending | State::Active) {
-            return Err(Error::Invalid("BAD_STATE"));
+            return Err(Error::Label(crate::LabelError::BadState));
         }
         b.state = State::Active;
         Ok(())
@@ -346,13 +346,13 @@ impl Labels {
             .ok_or(Error::Invalid("INVALID_LABEL"))?;
         let b = &slot.binding;
         if b.mode != (IngressMode::HopAuth { epoch: key.epoch() }) || b.scope != key.scope() {
-            return Err(Error::Invalid("HOP_KEY_MISMATCH"));
+            return Err(Error::Label(crate::LabelError::HopKeyMismatch));
         }
         if slot.auth.is_some() {
             return Ok(());
         }
         if b.state != State::Pending {
-            return Err(Error::Invalid("BAD_STATE"));
+            return Err(Error::Label(crate::LabelError::BadState));
         }
         slot.auth = Some(IngressAuth::new(
             label,
@@ -391,7 +391,7 @@ impl Labels {
             .ok_or(Error::Invalid("INVALID_LABEL"))?;
         let b = &slot.binding;
         let IngressMode::HopAuth { epoch } = b.mode else {
-            return Err(Error::Invalid("TRUSTED_INGRESS_FORBIDDEN"));
+            return Err(Error::Label(crate::LabelError::TrustedIngressForbidden));
         };
         b.check(
             Ingress {
@@ -406,7 +406,7 @@ impl Labels {
         let len = slot
             .auth
             .as_ref()
-            .ok_or(Error::Invalid("HOP_AUTH_NOT_INSTALLED"))?
+            .ok_or(Error::Label(crate::LabelError::HopAuthNotInstalled))?
             .preview(frame)?;
         let header = bee_wire::DataHeader::decode(&frame[..len])?;
         Ok(CandidateIngress {
@@ -429,13 +429,13 @@ impl Labels {
         if gateway.deadline() <= now {
             let (_, label) = hop_fields(frame)?;
             if label != expected_label {
-                return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+                return Err(Error::Label(crate::LabelError::IngressForbidden));
             }
             let b = self.get(label)?;
             if b.scope != SessionScope::Peering(gateway.context()) || b.ingress != gateway.peer() {
-                return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+                return Err(Error::Label(crate::LabelError::IngressForbidden));
             }
-            return Err(Error::Invalid("PEERING_LABEL_INACTIVE"));
+            return Err(Error::Label(crate::LabelError::PeeringLabelInactive));
         }
         self.receive_scoped(
             SessionScope::Peering(gateway.context()),
@@ -457,7 +457,7 @@ impl Labels {
     ) -> Result<(NodeId, EpochId, usize)> {
         let (_, label) = hop_fields(frame)?;
         if label != expected_label {
-            return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+            return Err(Error::Label(crate::LabelError::IngressForbidden));
         }
         let slot = self
             .slots
@@ -466,21 +466,21 @@ impl Labels {
             .ok_or(Error::Invalid("INVALID_LABEL"))?;
         let b = &slot.binding;
         if b.scope != scope || b.ingress != ingress {
-            return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+            return Err(Error::Label(crate::LabelError::IngressForbidden));
         }
         if b.state != State::Active || b.lease_until_ms <= now {
-            return Err(Error::Invalid("PEERING_LABEL_INACTIVE"));
+            return Err(Error::Label(crate::LabelError::PeeringLabelInactive));
         }
         let Action::Deliver { peer, epoch } = b.action else {
             return Err(Error::Rpc(crate::RpcFailure::PeeringForwardForbidden));
         };
         if peer != ingress {
-            return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+            return Err(Error::Label(crate::LabelError::IngressForbidden));
         }
         let len = slot
             .auth
             .as_mut()
-            .ok_or(Error::Invalid("HOP_AUTH_NOT_INSTALLED"))?
+            .ok_or(Error::Label(crate::LabelError::HopAuthNotInstalled))?
             .verify(frame)?;
         Ok((peer, epoch, len))
     }
@@ -525,7 +525,7 @@ impl Labels {
         if matches!(b.mode, IngressMode::HopAuth { .. }) {
             slot.auth
                 .as_mut()
-                .ok_or(Error::Invalid("HOP_AUTH_NOT_INSTALLED"))?
+                .ok_or(Error::Label(crate::LabelError::HopAuthNotInstalled))?
                 .verify_checked(frame, checked)?;
         }
         if let Action::Forward { label, .. } = b.action {
@@ -539,26 +539,26 @@ impl Labels {
 impl Binding {
     fn check(&self, ingress: Ingress, ttl: u8, now: u64, policy: &RelayPolicy) -> Result<()> {
         if ingress.require_hop_auth && self.mode == IngressMode::TrustedLab {
-            return Err(Error::Invalid("TRUSTED_INGRESS_FORBIDDEN"));
+            return Err(Error::Label(crate::LabelError::TrustedIngressForbidden));
         }
         if self.scope != SessionScope::Member(ingress.network) || self.ingress != ingress.peer {
-            return Err(Error::Invalid("INGRESS_FORBIDDEN"));
+            return Err(Error::Label(crate::LabelError::IngressForbidden));
         }
         if !matches!(self.state, State::Active | State::Draining) {
-            return Err(Error::Invalid("LABEL_NOT_ACTIVE"));
+            return Err(Error::Label(crate::LabelError::LabelNotActive));
         }
         if self.lease_until_ms <= now {
-            return Err(Error::Invalid("LEASE_EXPIRED"));
+            return Err(Error::Label(crate::LabelError::LeaseExpired));
         }
         if let Action::Forward { next, .. } = self.action {
             if !policy.allow_relay {
                 return Err(Error::Path(crate::PathError::NetworkDenied));
             }
             if !policy.live_neighbors.contains(&next) {
-                return Err(Error::Invalid("NEXT_HOP_DOWN"));
+                return Err(Error::Label(crate::LabelError::NextHopDown));
             }
             if ttl <= 1 {
-                return Err(Error::Invalid("TTL_EXPIRED"));
+                return Err(Error::Label(crate::LabelError::TtlExpired));
             }
         }
         Ok(())
@@ -813,7 +813,7 @@ mod tests {
         let label = labels.allocate(b).unwrap();
         assert!(matches!(
             labels.activate(label, [3; 16], 1, 0),
-            Err(Error::Invalid("HOP_AUTH_NOT_INSTALLED"))
+            Err(Error::Label(crate::LabelError::HopAuthNotInstalled))
         ));
         labels.authenticate(label, Arc::clone(&key)).unwrap();
         labels.activate(label, [3; 16], 1, 0).unwrap();
@@ -904,7 +904,7 @@ mod tests {
         };
         assert!(matches!(
             labels.preview_candidate([1; 6], &frame, 0, &policy),
-            Err(Error::Invalid("TRUSTED_INGRESS_FORBIDDEN"))
+            Err(Error::Label(crate::LabelError::TrustedIngressForbidden))
         ));
     }
 
@@ -985,7 +985,7 @@ mod tests {
             crate::hop::derive([1; 6], [2; 32], [3; 32], &[8; 32], &[10; 32], &[11; 32]).unwrap();
         assert!(matches!(
             labels.authenticate(100, Arc::new(wrong)),
-            Err(Error::Invalid("HOP_KEY_MISMATCH"))
+            Err(Error::Label(crate::LabelError::HopKeyMismatch))
         ));
         assert_eq!(
             labels.get(100).unwrap().mode,

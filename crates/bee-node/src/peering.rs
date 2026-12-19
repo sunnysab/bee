@@ -3522,7 +3522,7 @@ mod tests {
         wrong_scope[2..4].copy_from_slice(&member_label.to_be_bytes());
         assert!(matches!(
             b.datagram_at(0, a_addr, &mut wrong_scope, WALL, 0, true),
-            Err(Error::Invalid("INGRESS_FORBIDDEN"))
+            Err(Error::Label(bee_core::LabelError::IngressForbidden))
         ));
         b.datagram_at(0, a_addr, &mut frame, WALL, 0, true).unwrap();
         assert!(b.receive_peering_ip(WALL, 0).is_some());
