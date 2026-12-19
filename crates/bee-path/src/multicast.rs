@@ -1023,6 +1023,7 @@ struct ResourceState {
     used_keys: BTreeSet<AdjacencyKey>,
     remaining_demand: u64,
     trees_used: usize,
+    minimum_wire: u64,
 }
 
 impl ResourceState {
@@ -1035,6 +1036,7 @@ impl ResourceState {
             used_keys: input.occupied_adjacencies.clone(),
             remaining_demand: input.demand_bps,
             trees_used: 0,
+            minimum_wire: prepared.min_wire_per_payload,
         }
     }
 
@@ -1079,7 +1081,7 @@ impl ResourceState {
 
     fn remaining_children(&self, prepared: &PreparedInput<'_>, idx: usize) -> usize {
         let remaining = self.remaining_effective_egress(prepared, idx);
-        let by_capacity = remaining / prepared.min_wire_per_payload.max(1);
+        let by_capacity = remaining / self.minimum_wire;
         usize::try_from(by_capacity).unwrap_or(usize::MAX)
     }
 }
@@ -1102,13 +1104,13 @@ fn node_is_forwardable(
     if idx != prepared.root && !input.authorization.relays.contains(&node.input.id) {
         return false;
     }
-    state.remaining_effective_egress(prepared, idx) >= prepared.min_wire_per_payload
+    state.remaining_effective_egress(prepared, idx) >= state.minimum_wire
 }
 
 fn node_can_receive(state: &ResourceState, prepared: &PreparedInput<'_>, idx: usize) -> bool {
     idx != prepared.root
         && prepared.nodes[idx].live
-        && state.remaining_ingress(prepared, idx) >= prepared.min_wire_per_payload
+        && state.remaining_ingress(prepared, idx) >= state.minimum_wire
 }
 
 fn compute_coverage(
@@ -1149,9 +1151,7 @@ fn compute_coverage(
             if forwardable[idx] {
                 for &edge_index in &prepared.adjacency[idx] {
                     let edge = &prepared.edges[edge_index];
-                    if !edge.base_usable
-                        || state.edge_remaining(edge) < prepared.min_wire_per_payload
-                    {
+                    if !edge.base_usable || state.edge_remaining(edge) < state.minimum_wire {
                         continue;
                     }
                     let next = other_endpoint(edge, idx);
@@ -1173,7 +1173,7 @@ fn candidate_usable_edge(
     edge_index: usize,
 ) -> bool {
     let edge = &prepared.edges[edge_index];
-    edge.base_usable && state.edge_remaining(edge) >= prepared.min_wire_per_payload
+    edge.base_usable && state.edge_remaining(edge) >= state.minimum_wire
 }
 
 fn can_parent(
@@ -1514,7 +1514,12 @@ fn build_tree(
                     depth: child_depth,
                     gain,
                     receiver: child_node.is_remote_receiver,
-                    remaining: state.remaining_effective_egress(prepared, parent),
+                    remaining: state
+                        .remaining_effective_egress(prepared, parent)
+                        .saturating_sub(
+                            (children.get(&parent).map_or(0, Vec::len) as u64)
+                                .saturating_mul(state.minimum_wire),
+                        ),
                     cost: edge.cost,
                     latency: edge.latency_ms,
                     reuse: state.used_keys.contains(&edge.key),
@@ -1638,6 +1643,7 @@ fn allocate_tree_rate(
     prepared: &PreparedInput<'_>,
     state: &mut ResourceState,
     children: &TreeShape,
+    target_rate: Option<u64>,
 ) -> Option<u64> {
     if children.is_empty() {
         return None;
@@ -1707,7 +1713,10 @@ fn allocate_tree_rate(
     if max_payload == 0 {
         return None;
     }
-    let rate = state.remaining_demand.min(max_payload);
+    let rate = target_rate.unwrap_or(max_payload).min(max_payload);
+    if target_rate.is_some_and(|target| rate < target) {
+        return None;
+    }
     if rate == 0 {
         return None;
     }
@@ -1816,9 +1825,10 @@ fn build_candidate_plan(
     prepared: &PreparedInput<'_>,
     strategy: &Strategy,
     attempts: &mut usize,
+    balanced_trees: Option<usize>,
 ) -> Result<MulticastPlan, PlanError> {
     let fanout_limit = usize::from(input.limits.max_fanout);
-    let max_trees = usize::from(input.limits.max_trees);
+    let max_trees = balanced_trees.unwrap_or(usize::from(input.limits.max_trees));
     let mut state = ResourceState::new(input, prepared);
     let mut first_hop_uses: BTreeMap<usize, usize> = BTreeMap::new();
     let mut trees = Vec::new();
@@ -1826,18 +1836,27 @@ fn build_candidate_plan(
         && state.trees_used < max_trees
         && *attempts < MAX_CANDIDATE_TREES
     {
+        let target_rate = balanced_trees.map(|_| {
+            state
+                .remaining_demand
+                .div_ceil((max_trees - state.trees_used) as u64)
+        });
+        state.minimum_wire = match target_rate {
+            Some(rate) => wire_rate(rate, &input.traffic)?,
+            None => prepared.min_wire_per_payload,
+        };
         let first_hops =
             first_hop_candidates(input, prepared, &state, &first_hop_uses, fanout_limit);
         if first_hops.is_empty() {
             return Err(PlanError::SearchExhausted);
         }
         let mut allocated = false;
+        let coverage = compute_coverage(input, prepared, &state);
         for &(first_child, first_edge) in first_hops.iter().take(MAX_FIRST_HOPS_PER_SLOT) {
             if *attempts >= MAX_CANDIDATE_TREES {
                 break;
             }
             *attempts += 1;
-            let coverage = compute_coverage(input, prepared, &state);
             let Some(mut shape) = build_tree(
                 input,
                 prepared,
@@ -1851,7 +1870,8 @@ fn build_candidate_plan(
             if order_children(input, prepared, &mut shape).is_none() {
                 continue;
             }
-            let Some(rate) = allocate_tree_rate(input, prepared, &mut state, &shape) else {
+            let Some(rate) = allocate_tree_rate(input, prepared, &mut state, &shape, target_rate)
+            else {
                 continue;
             };
             let Some(tree) = build_plan_tree(input, prepared, &shape, rate) else {
@@ -1887,12 +1907,30 @@ pub fn plan_multicast(input: &MulticastInput) -> Result<MulticastPlan, PlanError
     let mut deadline_failure: Option<(u64, NodeId, u64, u64)> = None;
     let mut spread_failure: Option<(u64, NodeId, u64, u64)> = None;
     let mut attempts = 0usize;
-    for round in 0..MAX_SEARCH_ROUNDS {
+    let max_trees = usize::from(input.limits.max_trees);
+    // Preserve the greedy strategies while trying an even split early. Remaining
+    // tree counts and strategies share the same global candidate budget.
+    let candidates = std::iter::once((0, None))
+        .chain(std::iter::once((0, Some(max_trees))))
+        .chain((1..MAX_SEARCH_ROUNDS).map(|round| (round, None)))
+        .chain((1..max_trees).rev().map(|count| (0, Some(count))))
+        .chain(
+            (1..=max_trees)
+                .rev()
+                .flat_map(|count| (1..MAX_SEARCH_ROUNDS).map(move |round| (round, Some(count)))),
+        );
+    for (round, balanced_trees) in candidates {
         if attempts >= MAX_CANDIDATE_TREES {
             break;
         }
         let strategy = strategy_for_round(round);
-        let plan = match build_candidate_plan(input, &prepared, &strategy, &mut attempts) {
+        let plan = match build_candidate_plan(
+            input,
+            &prepared,
+            &strategy,
+            &mut attempts,
+            balanced_trees,
+        ) {
             Ok(plan) => plan,
             Err(_) => continue,
         };

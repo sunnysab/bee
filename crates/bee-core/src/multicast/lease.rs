@@ -12,14 +12,14 @@
 //! - `expires_at_ms` 是本机单调毫秒截止值；远端时间必须先经 [`local_deadline_at_receipt`]
 //!   转换，不允许拿远端绝对时钟直接和本机时钟比较。
 //!
-//! 版本空间绑定经过验证的发布者启动实例 [`PublisherInstance`]。构造和每次写操作都要求
-//! 同一实例；旧实例消息一律返回 [`LeaseError::InstanceMismatch`]。切换实例时旧实例永久
-//! 失效，旧版本空间不再复用，因此旧墓碑可以在 [`SubscriptionLeaseTable::reset_instance`]
-//! 中安全释放；新启动实例必须使用未经复用的非零 boot 标识。
+//! 版本空间绑定经过验证的发布者和订阅者启动实例。每次写操作都必须提供已认证的
+//! 订阅者 boot 标识；仅由调用者确认新的、从未复用的启动实例后才能显式切换。切换
+//! 订阅者实例只清理该订阅者的版本空间，旧实例消息随后被拒绝。发布者实例切换同理。
+//! 调用者负责验证实例新旧，不能把收到的任意消息当作切换实例的依据。
 //!
-//! 墓碑容量达到上限时拒绝新操作（fail-closed），不淘汰最老墓碑，避免旧消息复活；
-//! 错误路径不修改表，成功的声明/刷新/撤回会通过 [`LeaseOutcome::expired`] 返回本次隐式
-//! 清理的过期键。
+//! 每个活动租约预留一个墓碑位置；墓碑与活动租约合计受 `max_tombstones` 限制。
+//! 空间不足时拒绝新的版本记录，不淘汰有效防回放记录，也不阻止已接受租约撤回或过期。
+//! 错误路径不修改表，成功的声明/刷新/撤回会通过 [`LeaseOutcome::expired`] 返回过期键。
 use super::membership::{FilterState, is_business_multicast_group};
 use crate::{NetworkId, NodeId};
 use std::collections::BTreeMap;
@@ -38,6 +38,8 @@ pub struct SubscriptionLeaseLimits {
     pub max_sources_per_lease: usize,
     pub max_total_sources: usize,
     pub max_lease_ms: u64,
+    /// 活动租约与墓碑合计的上限，同时限制已绑定的订阅者启动实例数。
+    /// 活动租约占用的位置为日后撤回或过期预留；不会淘汰未失效的版本记录。
     pub max_tombstones: usize,
 }
 
@@ -256,6 +258,7 @@ struct Tombstone {
 pub struct SubscriptionLeaseTable {
     limits: SubscriptionLeaseLimits,
     instance: PublisherInstance,
+    subscriber_instances: BTreeMap<NodeId, [u8; 16]>,
     entries: BTreeMap<SubscriptionKey, SubscriptionLease>,
     tombstones: BTreeMap<SubscriptionKey, Tombstone>,
     total_sources: usize,
@@ -270,6 +273,7 @@ impl SubscriptionLeaseTable {
         Ok(Self {
             limits,
             instance,
+            subscriber_instances: BTreeMap::new(),
             entries: BTreeMap::new(),
             tombstones: BTreeMap::new(),
             total_sources: 0,
@@ -313,6 +317,21 @@ impl SubscriptionLeaseTable {
             return Err(LeaseError::InstanceMismatch);
         }
         Ok(())
+    }
+
+    fn check_subscriber(&self, subscriber: NodeId, boot_id: [u8; 16]) -> Result<(), LeaseError> {
+        if subscriber == [0; 32] || boot_id == [0; 16] {
+            return Err(LeaseError::BadInstance);
+        }
+        match self.subscriber_instances.get(&subscriber) {
+            Some(current) if *current != boot_id => Err(LeaseError::InstanceMismatch),
+            None if self.subscriber_instances.len() >= self.limits.max_tombstones => {
+                Err(LeaseError::TombstoneLimitReached {
+                    limit: self.limits.max_tombstones,
+                })
+            }
+            _ => Ok(()),
+        }
     }
 
     fn validate_key(&self, key: &SubscriptionKey) -> Result<(), LeaseError> {
@@ -396,7 +415,7 @@ impl SubscriptionLeaseTable {
             }
             return Ok(());
         }
-        if self.tombstones.len() >= self.limits.max_tombstones {
+        if self.entries.len().saturating_add(self.tombstones.len()) >= self.limits.max_tombstones {
             return Err(LeaseError::TombstoneLimitReached {
                 limit: self.limits.max_tombstones,
             });
@@ -468,17 +487,23 @@ impl SubscriptionLeaseTable {
     }
 
     /// 登记或更新一条租约；更高的 `content_version` 必须携带完整来源过滤器。
+    /// `subscriber_boot` 必须是已认证的 `key.subscriber` 当前启动实例。
     pub fn declare(
         &mut self,
         instance: &PublisherInstance,
+        subscriber_boot: [u8; 16],
         key: SubscriptionKey,
-        filter: FilterState,
-        content_version: u64,
-        expires_at_ms: u64,
+        declaration: SubscriptionLease,
         now_ms: u64,
     ) -> Result<LeaseOutcome, LeaseError> {
+        let SubscriptionLease {
+            filter,
+            content_version,
+            expires_at_ms,
+        } = declaration;
         self.check_instance(instance)?;
         self.validate_key(&key)?;
+        self.check_subscriber(key.subscriber, subscriber_boot)?;
         if content_version == 0 {
             return Err(LeaseError::BadVersion);
         }
@@ -568,12 +593,26 @@ impl SubscriptionLeaseTable {
                 limit: self.limits.max_leases,
             });
         }
+        if !working.tombstones.contains_key(&key)
+            && working
+                .entries
+                .len()
+                .saturating_add(working.tombstones.len())
+                >= self.limits.max_tombstones
+        {
+            return Err(LeaseError::TombstoneLimitReached {
+                limit: self.limits.max_tombstones,
+            });
+        }
         let remaining_sources = working.total_sources;
         if remaining_sources.saturating_add(incoming_sources) > self.limits.max_total_sources {
             return Err(LeaseError::TotalSourceLimitReached {
                 limit: self.limits.max_total_sources,
             });
         }
+        working
+            .subscriber_instances
+            .insert(key.subscriber, subscriber_boot);
         working.insert_active(
             key,
             SubscriptionLease {
@@ -590,9 +629,11 @@ impl SubscriptionLeaseTable {
     }
 
     /// 刷新现有租约；只能延续同一 `content_version`，不携带过滤器也不能推进版本。
+    /// `subscriber_boot` 必须是已认证的 `key.subscriber` 当前启动实例。
     pub fn refresh(
         &mut self,
         instance: &PublisherInstance,
+        subscriber_boot: [u8; 16],
         key: &SubscriptionKey,
         content_version: u64,
         expires_at_ms: u64,
@@ -600,6 +641,7 @@ impl SubscriptionLeaseTable {
     ) -> Result<LeaseOutcome, LeaseError> {
         self.check_instance(instance)?;
         self.validate_key(key)?;
+        self.check_subscriber(key.subscriber, subscriber_boot)?;
         if content_version == 0 {
             return Err(LeaseError::BadVersion);
         }
@@ -657,15 +699,18 @@ impl SubscriptionLeaseTable {
     }
 
     /// 撤回租约并记录版本下限；版本低于当前租约或墓碑时返回 `StaleVersion`。
+    /// `subscriber_boot` 必须是已认证的 `key.subscriber` 当前启动实例。
     pub fn withdraw(
         &mut self,
         instance: &PublisherInstance,
+        subscriber_boot: [u8; 16],
         key: &SubscriptionKey,
         content_version: u64,
         now_ms: u64,
     ) -> Result<LeaseOutcome, LeaseError> {
         self.check_instance(instance)?;
         self.validate_key(key)?;
+        self.check_subscriber(key.subscriber, subscriber_boot)?;
         if content_version == 0 {
             return Err(LeaseError::BadVersion);
         }
@@ -717,6 +762,9 @@ impl SubscriptionLeaseTable {
         let mut working = self.clone();
         working.remove_expired(&expired, Some(key), now_ms)?;
         working.remember_tombstone(key.clone(), content_version.max(floor.unwrap_or(0)), now_ms)?;
+        working
+            .subscriber_instances
+            .insert(key.subscriber, subscriber_boot);
         *self = working;
         Ok(LeaseOutcome {
             change: LeaseChange::Unchanged,
@@ -724,7 +772,7 @@ impl SubscriptionLeaseTable {
         })
     }
 
-    /// 显式清理到期租约并返回需要运行时处理的过期键；墓碑满时 fail-closed 不修改状态。
+    /// 显式清理到期租约并返回需要运行时处理的过期键；每个租约已预留墓碑位置。
     pub fn expire(&mut self, now_ms: u64) -> Result<Vec<SubscriptionKey>, LeaseError> {
         let expired = self.expired_keys(now_ms);
         if expired.is_empty() {
@@ -736,7 +784,42 @@ impl SubscriptionLeaseTable {
         Ok(expired)
     }
 
-    /// 绑定到一个新的经过验证的启动实例；旧实例和旧墓碑永久失效并返回旧活动键供清理。
+    /// 切换一个订阅者经过认证且确认新鲜的启动实例，返回该订阅者需要清理的租约键。
+    /// 调用者必须保证新 boot 标识从未复用，且切换不能由旧消息触发。
+    pub fn reset_subscriber_instance(
+        &mut self,
+        subscriber: NodeId,
+        current_boot: [u8; 16],
+        next_boot: [u8; 16],
+    ) -> Result<Vec<SubscriptionKey>, LeaseError> {
+        if subscriber == [0; 32] || current_boot == [0; 16] || next_boot == [0; 16] {
+            return Err(LeaseError::BadInstance);
+        }
+        if self.subscriber_instances.get(&subscriber) != Some(&current_boot) {
+            return Err(LeaseError::InstanceMismatch);
+        }
+        if current_boot == next_boot {
+            return Err(LeaseError::InstanceReuse);
+        }
+        let old: Vec<_> = self
+            .entries
+            .keys()
+            .filter(|key| key.subscriber == subscriber)
+            .cloned()
+            .collect();
+        for key in &old {
+            if let Some(lease) = self.entries.remove(key) {
+                self.total_sources -= lease.filter.source_count();
+            }
+        }
+        self.tombstones
+            .retain(|key, _| key.subscriber != subscriber);
+        self.subscriber_instances.insert(subscriber, next_boot);
+        Ok(old)
+    }
+
+    /// 绑定到一个新的经过验证且确认从未复用的发布者启动实例，返回旧租约键供清理。
+    /// 调用者必须保证切换不能由旧消息触发；旧实例和旧墓碑因此永久失效。
     pub fn reset_instance(
         &mut self,
         next: &PublisherInstance,
@@ -750,6 +833,7 @@ impl SubscriptionLeaseTable {
         }
         let old: Vec<SubscriptionKey> = self.entries.keys().cloned().collect();
         self.instance = *next;
+        self.subscriber_instances.clear();
         self.entries.clear();
         self.tombstones.clear();
         self.total_sources = 0;
@@ -776,7 +860,9 @@ impl SubscriptionLeaseTable {
             .filter(move |(_, lease)| lease.expires_at_ms > now_ms)
     }
 
+    /// 仅在调用者永久丢弃当前实例的全部控制消息时清空版本空间。
     pub fn clear(&mut self) {
+        self.subscriber_instances.clear();
         self.entries.clear();
         self.tombstones.clear();
         self.total_sources = 0;
