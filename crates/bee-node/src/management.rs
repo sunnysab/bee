@@ -1986,6 +1986,50 @@ impl Node {
         Ok(())
     }
 
+    /// 当前治理视图、成员事实和本机选择共同决定的有效本地组播订阅。
+    pub(crate) fn effective_multicast_subscription(
+        &self,
+        local: &bee_core::multicast::authorization::LocalMulticastSelection,
+        group: std::net::IpAddr,
+        application: &bee_core::multicast::membership::FilterState,
+        now: u64,
+    ) -> std::result::Result<
+        bee_core::multicast::membership::FilterState,
+        bee_core::multicast::authorization::MulticastAuthError,
+    > {
+        use bee_core::multicast::authorization::{
+            AuthorizationContext, DEFAULT_VIRTUAL_DOMAIN, MemberFacts, MulticastAuthError,
+            MulticastPathScope, effective_subscription,
+        };
+        let Some(view) = &self.access_gate.management_view else {
+            return Err(MulticastAuthError::GovernanceUnavailable);
+        };
+        if !view.active() {
+            return Err(MulticastAuthError::GovernanceUnavailable);
+        }
+        let wall = view.wall_at(Some(now));
+        let Some(member) = view.state.member(&self.id(), wall) else {
+            return Err(MulticastAuthError::MemberUnavailable);
+        };
+        let facts = MemberFacts {
+            node: self.id(),
+            network: self.trust.network,
+            member_data: member.data,
+            member_relay: member.relay,
+            identity_valid: self.trust.member(&self.id()).is_ok(),
+            source_owned: false,
+        };
+        let context = AuthorizationContext {
+            grants: &*view.state,
+            wall,
+            facts: &facts,
+            local,
+            domain: DEFAULT_VIRTUAL_DOMAIN,
+            scope: MulticastPathScope::MemberTun,
+        };
+        effective_subscription(&context, group, application)
+    }
+
     /// Last durable facts for diagnostics; use authorized_config for enforcing current access.
     pub fn management_state(&self) -> Option<&State> {
         self.access_gate

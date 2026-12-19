@@ -559,6 +559,55 @@ pub(super) fn parse_egress(value: Option<&Value>) -> Result<Option<EgressConfig>
         .map(Some)
         .map_err(|error| diagnostic(error.code(), "$.egress"))
 }
+pub(super) fn parse_multicast(
+    value: Option<&Value>,
+) -> Result<bee_core::multicast::authorization::LocalMulticastSelection> {
+    use bee_core::multicast::authorization::{
+        LocalMulticastSelection, MAX_LOCAL_GROUPS_PER_ROLE, MulticastRole,
+    };
+    use bee_core::multicast::membership::is_business_multicast_group;
+    let Some(value) = value else {
+        return Ok(LocalMulticastSelection::default());
+    };
+    let field = Field {
+        value,
+        path: "$.multicast".into(),
+    };
+    field.keys(&["publish", "subscribe", "relay"])?;
+    let mut selection = LocalMulticastSelection::default();
+    for role in [
+        MulticastRole::Publish,
+        MulticastRole::Subscribe,
+        MulticastRole::Relay,
+    ] {
+        let Some(list) = field.optional(role.name()) else {
+            continue;
+        };
+        let items = list
+            .array(0..=MAX_LOCAL_GROUPS_PER_ROLE)
+            .map_err(|_| list.error("BAD_MULTICAST_CONFIG"))?;
+        let target = match role {
+            MulticastRole::Publish => &mut selection.publish,
+            MulticastRole::Subscribe => &mut selection.subscribe,
+            MulticastRole::Relay => &mut selection.relay,
+        };
+        for item in items {
+            let group: std::net::IpAddr = item
+                .text()
+                .map_err(|_| item.error("BAD_MULTICAST_GROUP"))?
+                .parse()
+                .map_err(|_| item.error("BAD_MULTICAST_GROUP"))?;
+            if !is_business_multicast_group(group) {
+                return Err(item.error("BAD_MULTICAST_GROUP"));
+            }
+            if !target.insert(group) {
+                return Err(item.error("BAD_MULTICAST_GROUP"));
+            }
+        }
+    }
+    Ok(selection)
+}
+
 pub(super) fn parse_path_mode(value: Option<&Value>) -> Result<ScheduleMode> {
     match value {
         None => Ok(ScheduleMode::Failover),
@@ -1849,6 +1898,7 @@ pub(super) struct Config {
     pub dataplane: Option<(bee_platform::dco::Mode, crate::dco::Preference)>,
     pub aggregate: Option<AggregateConfig>,
     pub egress: Option<EgressConfig>,
+    pub multicast: bee_core::multicast::authorization::LocalMulticastSelection,
     pub exposure_enabled: bool,
     pub management: bee_local_config::management_store::Config,
     /// Route advertisement declaration; absent keeps the whole feature off.
@@ -1914,6 +1964,7 @@ impl Config {
             "admin_audit_rotate_segments",
             "admin_audit_dir",
             "packet_acl",
+            "multicast",
             "exposure_enabled",
             "guest_bind",
             "dns",
@@ -2039,6 +2090,7 @@ impl Config {
         let path_mode = parse_path_mode(value.get("path_mode"))?;
         let aggregate = parse_aggregate(value.get("aggregate"), path_mode)?;
         let egress = parse_egress(value.get("egress"))?;
+        let multicast = parse_multicast(value.get("multicast"))?;
         let exposure_enabled = cfg
             .optional("exposure_enabled")
             .map(|field| field.flag())
@@ -2353,6 +2405,7 @@ impl Config {
                 }),
             aggregate,
             egress,
+            multicast,
             exposure_enabled,
             management,
             routing,

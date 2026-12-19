@@ -5,6 +5,7 @@
 use crate::packet::AddressFamily;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+pub mod authorization;
 pub mod lease;
 pub mod membership;
 

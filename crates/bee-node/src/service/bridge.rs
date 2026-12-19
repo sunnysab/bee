@@ -62,7 +62,10 @@ pub struct Stats {
     pub membership_accepted: u64,
     pub membership_rejected: u64,
     pub membership_transitions: u64,
+    pub membership_authorized: u64,
+    pub membership_denied: u64,
     pub membership_last_rejection: Option<&'static str>,
+    pub membership_last_denial: Option<&'static str>,
     pub sent: u64,
     pub queued: u64,
     pub queued_packets: usize,
@@ -408,6 +411,11 @@ pub struct Bridge {
     waiting_bytes: usize,
     forwarding: Forwarding,
     membership: bee_core::multicast::membership::MembershipTable,
+    effective_membership: BTreeMap<
+        bee_core::multicast::membership::MembershipKey,
+        bee_core::multicast::membership::FilterState,
+    >,
+    local_multicast: bee_core::multicast::authorization::LocalMulticastSelection,
     pub stats: Stats,
 }
 impl Bridge {
@@ -456,9 +464,23 @@ impl Bridge {
 
     fn clear_membership(&mut self) {
         self.membership.clear();
+        self.effective_membership.clear();
     }
 
-    fn handle_membership_report(&mut self, packet: &[u8], local: &[IpAddr]) {
+    pub(crate) fn set_local_multicast(
+        &mut self,
+        selection: bee_core::multicast::authorization::LocalMulticastSelection,
+    ) {
+        self.local_multicast = selection;
+    }
+
+    fn handle_membership_report(
+        &mut self,
+        node: &mut Node,
+        packet: &[u8],
+        local: &[IpAddr],
+        now: u64,
+    ) {
         self.stats.membership_controls += 1;
         if self.host.is_none() {
             return;
@@ -473,6 +495,34 @@ impl Bridge {
             Ok(transitions) => {
                 self.stats.membership_accepted += 1;
                 self.stats.membership_transitions += transitions.len() as u64;
+                for transition in transitions {
+                    if !transition.current.subscribed() {
+                        self.effective_membership.remove(&transition.key);
+                        continue;
+                    }
+                    match node.effective_multicast_subscription(
+                        &self.local_multicast,
+                        transition.key.group,
+                        &transition.current,
+                        now,
+                    ) {
+                        Ok(effective) if effective.subscribed() => {
+                            self.effective_membership.insert(transition.key, effective);
+                            self.stats.membership_authorized += 1;
+                        }
+                        Ok(_) => {
+                            self.effective_membership.remove(&transition.key);
+                            self.stats.membership_denied += 1;
+                            self.stats.membership_last_denial =
+                                Some("MULTICAST_SUBSCRIPTION_EMPTY");
+                        }
+                        Err(error) => {
+                            self.effective_membership.remove(&transition.key);
+                            self.stats.membership_denied += 1;
+                            self.stats.membership_last_denial = Some(error.code());
+                        }
+                    }
+                }
             }
             Err(error) => {
                 self.stats.membership_rejected += 1;
@@ -880,7 +930,7 @@ impl Bridge {
                 Ok(flow) => flow,
                 Err(_) => {
                     if bee_core::multicast::membership_candidate(&packet).is_some() {
-                        self.handle_membership_report(&packet, local);
+                        self.handle_membership_report(node, &packet, local, now);
                     } else {
                         self.stats.dropped += 1;
                     }

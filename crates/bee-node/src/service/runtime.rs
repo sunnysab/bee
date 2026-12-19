@@ -765,6 +765,7 @@ async fn serve_config(
         governance,
         aggregate,
         egress,
+        multicast,
         exposure_enabled,
         authority,
         admin_audit,
@@ -1001,6 +1002,7 @@ async fn serve_config(
         }).transpose()?;
         Ok((bridge, guest))
     })?;
+    bridge.set_local_multicast(multicast);
     let tun_name = bridge.tun_name().map(str::to_owned);
     // 自有 TUN 属于硬禁止档：显式声明也不能把它当作出口。
     if let Some(name) = &tun_name
