@@ -57,6 +57,7 @@ pub struct Stats {
     pub writes: u64,
     pub no_tun: u64,
     pub dropped: u64,
+    pub membership_controls: u64,
     pub sent: u64,
     pub queued_packets: usize,
     pub queued_retained_bytes: usize,
@@ -829,7 +830,11 @@ impl Bridge {
             let flow = match ip_flow(&packet) {
                 Ok(flow) => flow,
                 Err(_) => {
-                    self.stats.dropped += 1;
+                    if bee_core::multicast::membership_candidate(&packet).is_some() {
+                        self.stats.membership_controls += 1;
+                    } else {
+                        self.stats.dropped += 1;
+                    }
                     continue;
                 }
             };

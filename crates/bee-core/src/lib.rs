@@ -18,6 +18,7 @@ pub mod ipam;
 pub mod label;
 pub mod management;
 pub mod membership;
+pub mod multicast;
 pub mod native;
 pub mod network_config;
 pub mod packet;
