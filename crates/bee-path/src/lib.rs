@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Install and wait-for-READY budget in local monotonic seconds.
 pub const INSTALL_TIMEOUT: u64 = 10;
+pub mod multicast;
 pub mod routing;
 pub use routing::{
     CrossGraph, CrossPlannedRoute, PlanConstraints, PlannedLink, PlannedRoute, Planner,
