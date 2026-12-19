@@ -176,7 +176,9 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
         // 读取存储事实时的解码与对象 ID 异常只收敛在这一边界：不伪装成“没有声明”或“未撤销”。
-        let unreadable = |_: Error| Error::Rpc(RpcFailure::ServiceStateUnavailable);
+        // 解码失败一律视为服务状态不可用，不伪装成“没有声明”或“未撤销”。
+        let unreadable = |_: bee_core::GrantError| Error::Rpc(RpcFailure::ServiceStateUnavailable);
+        let unreadable_id = |_: Error| Error::Rpc(RpcFailure::ServiceStateUnavailable);
         let rows = plane.guests.snapshot();
         let mut revoked_grants = std::collections::BTreeMap::new();
         let mut revoked_guests = std::collections::BTreeMap::new();
@@ -185,7 +187,7 @@ impl Node {
                 continue;
             }
             let revoke = Revocation::decode_body(&row.record.body).map_err(unreadable)?;
-            let by = row.record.id().map_err(unreadable)?;
+            let by = row.record.id().map_err(unreadable_id)?;
             if revoke.target_kind == 1 {
                 revoked_grants.insert(revoke.target, by);
             } else if revoke.target_kind == 2 {
@@ -207,7 +209,7 @@ impl Node {
             {
                 continue;
             }
-            let object_id = row.record.id().map_err(unreadable)?;
+            let object_id = row.record.id().map_err(unreadable_id)?;
             let (revocation, revoked_by) = if let Some(by) = revoked_grants.get(&object_id) {
                 (
                     Some(crate::management_rpc::GuestRevocationTarget::Grant),

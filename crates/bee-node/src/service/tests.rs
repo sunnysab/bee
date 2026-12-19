@@ -1152,7 +1152,7 @@ fn empty_grant_is_rejected_before_persist_or_conflicting_with_a_valid_grant() {
             WALL + 2,
             2000
         )),
-        Err(Error::Invalid("BAD_GRANT_COUNT"))
+        Err(Error::Grant(bee_core::GrantError::GrantCount))
     ));
     assert_eq!(
         lab.nodes[0]

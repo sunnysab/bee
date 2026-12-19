@@ -1030,10 +1030,10 @@ fn revocation_requires_target_authority_and_never_resurrects_old_objects() {
         body.extend_from_slice(&instance_id);
         signed(&lab.a, Kind::Revocation, 3, WALL + 60, body)
     };
-    assert_invalid(
+    assert!(matches!(
         registry.accept(reserved, &lab.members, WALL, 0),
-        "BAD_REVOCATION_KIND",
-    );
+        Err(Error::Grant(crate::GrantError::RevocationKind))
+    ));
 
     // A full member/admin that is neither publisher nor owner cannot revoke.
     assert_invalid(

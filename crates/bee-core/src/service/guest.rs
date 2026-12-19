@@ -311,7 +311,7 @@ impl State {
                     Some(Ok((id, record)))
                 }
                 Ok(_) => None,
-                Err(error) => Some(Err(error)),
+                Err(error) => Some(Err(error.into())),
             }
         })
     }
@@ -593,7 +593,7 @@ impl State {
         let cap = *g
             .capabilities
             .get(index)
-            .ok_or(Error::Invalid("BAD_CAP_INDEX"))?;
+            .ok_or(crate::GrantError::CapabilityIndex)?;
         if !m.get(&cap.member, clocks.0, clocks.1).is_ok_and(|c| c.data) {
             return Err(Error::Rpc(RpcFailure::GuestCapMemberNotData));
         }
