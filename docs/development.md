@@ -7,8 +7,9 @@
 | [bee-core](../crates/bee-core) | 身份、握手、会话、逐跳认证、标签转发、治理和 IPAM 状态 |
 | [bee-path](../crates/bee-path) | 路径安装、租约与选择，不直接操作 socket |
 | [bee-interface](../crates/bee-interface) | 调用线程所在网络命名空间的网卡、地址与路由事实查询 |
+| [bee-io](../crates/bee-io) | Unix 和 Windows 套接字就绪通知、Unix 非阻塞帧设备、Linux 路由与邻居变化监听 |
 | [bee-local-config](../crates/bee-local-config) | 本地实例注册、受保护存储、配置模型与编解码 |
-| [bee-platform](../crates/bee-platform) | 设备接入、路由版本与设备代次、Linux 宿主 TUN/路由/防火墙与 Guest 专用路由、宿主物化后台核对、网络变化观察、Linux 内核数据面 Generic Netlink 绑定、Windows Wintun、IP Helper、命名管道和 UDP 套接字接口约束、Linux UDP 套接字选项与身份、原子文件操作 |
+| [bee-platform](../crates/bee-platform) | 设备接入、路由版本与设备代次、Linux 宿主 TUN/路由/防火墙与 Guest 专用路由、宿主物化后台核对、Linux 内核数据面 Generic Netlink 绑定、Windows Wintun、IP Helper、命名管道和 UDP 套接字接口约束、Linux UDP 套接字选项与身份、原子文件操作 |
 | [bee-node](../crates/bee-node) | Packet Owner、Tokio 执行域、传输、连通性、跨网数据面与管理 RPC |
 | [bee-provision](../crates/bee-provision) | 离线建网、签发、成员包验证与安装 |
 | [bee](../crates/bee) | 应用入口、前台成员运行、本地管理客户端与节点状态 |
@@ -16,6 +17,8 @@
 | [bee-apiary-core](../crates/bee-apiary-core) | 管理 API 的纯编解码层：信封、认证帧、错误码与定长标识符 |
 
 ## 依赖方向与维护边界
+
+`bee-io` 和 `bee-interface` 可分别作为路径依赖使用，不依赖 Bee 的协议、节点或配置。前者处理设备和套接字 I/O，后者查询网卡与路由事实。Bee 授权、路由计划及生效代次由上层处理，不能从可读写通知推断授权仍然有效。
 
 第三方 Rust 应用从 `bee` 接入。`bee-cli` 负责参数、输出和进程退出码；离线签发与安装由 `bee-provision` 执行，运行中的请求由 `bee-node` 处理。不要在 CLI 中另写一套治理规则。`bee` 重新导出的领域类型和响应类型也是 SDK 接口，调整它们前须核对调用方。当前从同一份源码使用路径依赖，不要求用户从 crates.io 安装内部 crate。
 
@@ -102,7 +105,7 @@ Windows x64 的 `bee-cli` 发布版在 Linux 上用 `cargo-xwin` 和 `x86_64-pc-
 在 Windows 11 x64 上使用原生 MSVC 工具链验证时，以有权写入检出目录的普通账户从本地 NTFS 卷上的检出目录执行：
 
 ```powershell
-cargo test --locked -p bee-local-config -p bee-node -p bee-core -p bee-interface -p bee-platform -p bee-wire -p bee-path
+cargo test --locked -p bee-local-config -p bee-node -p bee-core -p bee-interface -p bee-io -p bee-platform -p bee-wire -p bee-path
 cargo build --locked -p bee-cli
 .\target\debug\bee.exe --version
 ```
@@ -165,7 +168,16 @@ native 任务声明全部 Rust 源文件与 NDK 链接器为输入、复制后�
 - 多台主机：按[host 模式部署](two-member-quickstart.md#两台-linux-主机host-模式)和[连通性](member-connectivity.md)核对实际外层路径、两端认证路由和应用往返。内部测试网、覆盖网络和公网的结果不能互相替代；涉及本机之外的设备、公共基础设施或网关状态时须先确认操作权限。
 - 受管 Guest 生命周期需要 Linux、可用的非特权 namespace、TUN、`unshare`、`nsenter`、`ip`、`ss` 和 Bee 二进制。
 
-默认 `cargo test` 不运行带 `#[ignore]` 的用例；这些用例需要 root、隔离的 network namespace、TUN 或真实网关，按本节对应脚本和参数显式执行，例如 `cargo test ... -- --ignored --exact <name>`。CI 运行 `scripts/check.sh` 和隔离 loopback 套件，不自动执行这些用例。
+默认 `cargo test` 和常规 CI 不自动运行 `#[ignore]` 用例。先用 `cargo test --locked -p bee-node --lib --all-features -- --ignored --list` 核对完整名称。`--exact` 零命中也可能返回成功，运行单项后必须确认实际执行了一个测试。
+
+Linux 下的 TCP 线程数与配额测试要求进程独占，不需要管理员权限。在允许本机回环通信的环境中分开执行：
+
+```bash
+cargo test --locked -p bee-node --lib -- --ignored --exact service::tcp::tests::a_connection_never_starts_an_os_thread --test-threads=1
+cargo test --locked -p bee-node --lib -- --ignored --exact service::tcp::tests::process_connection_and_probe_quotas_are_shared_and_released --test-threads=1
+```
+
+CLI 权限拒绝和写入重试用例需以普通用户运行，输出失败用例需要 `/dev/full`。连通性网络和性能脚本接受 `bee-node` 的库测试二进制；构建时启用 `connectivity-dht,connectivity-mapping,isolated-kernel-fixture`，默认特性不包含这些测试。编译选项不能替代实验授权。真实 TUN、指定 MTU、网关、服务账户和性能测量各有不同前提，按对应测试的忽略理由与专用脚本逐项运行，不要批量执行全部忽略项。
 
 测试身份、私有策略文件、抓包与临时输出不纳入源码。如果 Unix socket 报路径过长，请缩短测试目录路径。
 
