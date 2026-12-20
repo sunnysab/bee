@@ -584,6 +584,7 @@ impl Node {
                 bee_core::TransportError::EgressUnsupportedBackend,
             ));
         }
+        #[cfg(any(target_os = "linux", windows))]
         if config.is_some() && self.aggregate_config().is_some() {
             return Err(Error::Transport(
                 bee_core::TransportError::EgressUnsupportedBackend,

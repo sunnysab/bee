@@ -4,3 +4,5 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Bee DATA 帧格式、AAD 构造与重放窗口"
+repository.workspace = true

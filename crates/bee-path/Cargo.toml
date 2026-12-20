@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Bee 多跳路径安装、租约与选择状态机"
+repository.workspace = true
 
 [dependencies]
 bee-core = { path = "../bee-core" }
-thiserror = "2.0.21"
+thiserror.workspace = true

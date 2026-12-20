@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::net::IpAddr;
 
-/// 首个交付范围使用的虚拟域编号；后续配置接入时由调用者显式传入治理资源参数。
+/// 组播治理和转发使用的虚拟域编号。
 pub const DEFAULT_VIRTUAL_DOMAIN: u32 = 1;
 /// 本机每个角色允许收窄声明的组数量上限。
 pub const MAX_LOCAL_GROUPS_PER_ROLE: usize = 256;

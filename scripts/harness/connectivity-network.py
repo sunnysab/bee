@@ -163,10 +163,14 @@ MAX_LOG = 2 * 1024 * 1024
 # Cases that run from the pinned stock daemon; the rest own a mapping target that never answers.
 STOCK_UNUSED_CASES = (REFUSED_CASE,)
 MAX_VETH_PAIRS = 5
-NORMAL_UID = 1000  # the documented normal host user of this experiment
+NORMAL_UID = int(os.environ.get('BEE_MATRIX_HOST_UID', '1000'))
 GATEWAY_PORT = 5351
 GATEWAY_READY_SECONDS = 5  # inside the existing per-case budget, never a new window
-STOCK_PATH = Path('/home/sunnysab/Code/bee/target/connectivity-audit/router-tooling/build/miniupnpd')
+REPO_ROOT = Path(__file__).resolve().parents[2]
+STOCK_PATH = Path(
+    os.environ.get('BEE_STOCK_MINIUPNPD',
+                   REPO_ROOT / 'target/connectivity-audit/router-tooling/build/miniupnpd')
+).resolve()
 STOCK_SHA = '4fd595c52aba98ae08fcc2cce01bd932cd26012830dde0575fb79bc4e98a3c37'
 BANNED_RULES = ('dnat', 'redirect', '100.64')
 # The two jump chains miniupnpd fills itself: a rule in one of them is a mapping it really installed.
@@ -276,8 +280,8 @@ def pin_gate(actual, expected):
 
 
 def stock_gate(path):
-    """The stock gateway is read from one fixed audited path, never from an inferred target dir."""
-    require(Path(os.path.abspath(path)) == STOCK_PATH, 'STOCK_PATH_NOT_ALLOWED')
+    """The stock gateway is read from one audited path, never from an inferred target dir."""
+    require(Path(path).resolve() == STOCK_PATH, 'STOCK_PATH_NOT_ALLOWED')
     require(path_kind(STOCK_PATH) == 'file', 'STOCK_NOT_REGULAR_FILE')
     pin_gate(digest(STOCK_PATH), STOCK_SHA)
 

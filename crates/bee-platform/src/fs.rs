@@ -8,7 +8,13 @@ pub fn rename_noreplace(
     newdirfd: libc::c_int,
     newpath: &CStr,
 ) -> io::Result<()> {
-    rename_at(olddirfd, oldpath, newdirfd, newpath, libc::RENAME_NOREPLACE)
+    rename_at(
+        olddirfd,
+        oldpath,
+        newdirfd,
+        newpath,
+        rename_flags(libc::RENAME_NOREPLACE),
+    )
 }
 
 /// 原子交换两个已存在的目录项，保留两侧内容。
@@ -18,7 +24,23 @@ pub fn rename_exchange(
     newdirfd: libc::c_int,
     newpath: &CStr,
 ) -> io::Result<()> {
-    rename_at(olddirfd, oldpath, newdirfd, newpath, libc::RENAME_EXCHANGE)
+    rename_at(
+        olddirfd,
+        oldpath,
+        newdirfd,
+        newpath,
+        rename_flags(libc::RENAME_EXCHANGE),
+    )
+}
+
+#[cfg(target_os = "android")]
+fn rename_flags(flags: i32) -> libc::c_uint {
+    flags as libc::c_uint
+}
+
+#[cfg(not(target_os = "android"))]
+fn rename_flags(flags: libc::c_uint) -> libc::c_uint {
+    flags
 }
 
 fn rename_at(

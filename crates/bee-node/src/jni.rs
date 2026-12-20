@@ -12,8 +12,11 @@
 //! Linux 的 systemd fd 3、`setns` 与 `setuid` 不在 Android 运行路径中。
 
 use jni::{
-    JNIEnv,
-    objects::{GlobalRef, JClass, JObject, JString, JValue},
+    Env, EnvUnowned,
+    errors::ThrowRuntimeExAndDefault,
+    jni_sig, jni_str,
+    objects::{Global, JClass, JObject, JString, JValue},
+    refs::Reference as _,
     sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong, jstring},
 };
 use std::{
@@ -41,7 +44,7 @@ struct State {
     /// 已见代次的水位。早于它的交接与通知都是迟到的。
     generation: u64,
     /// `VpnService.protect(int)` 的 Java 回调；`None` 表示还没注册。
-    protect: Option<GlobalRef>,
+    protect: Option<Global<JObject<'static>>>,
 }
 
 /// 全局状态。
@@ -65,14 +68,14 @@ fn fail(code: jint, message: impl Into<String>) -> jint {
 /// 把 Java 字符串读成 Rust 字符串；`null`、非字符串或非法编码一律视为缺失。
 ///
 /// 失败时清掉挂起的 Java 异常：调用方拿到的是错误码，不该再收到一个自己没预期的异常。
-fn read_string(env: &mut JNIEnv, value: &JString) -> Option<String> {
+fn read_string(env: &mut Env<'_>, value: &JString<'_>) -> Option<String> {
     if value.is_null() {
         return None;
     }
-    match env.get_string(value) {
+    match value.mutf8_chars(env) {
         Ok(text) => Some(String::from(text)),
         Err(_) => {
-            let _ = env.exception_clear();
+            env.exception_clear();
             None
         }
     }
@@ -94,32 +97,34 @@ fn guard<T: Copy>(fallback: T, body: impl FnOnce() -> T) -> T {
 /// 启动一个无 TUN 的成员：已启动时幂等返回成功；配置或票据被拒绝时返回
 /// [`E_INVALID_ARGUMENT`] 并留下可读原因，运行期失败由 [`nativeLastError`] 报出。
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeStart(
-    mut env: JNIEnv,
-    _class: JClass,
-    config_path: JString,
+pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeStart<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    config_path: JString<'local>,
 ) -> jint {
-    guard(E_INTERNAL, || {
-        let Some(path) = read_string(&mut env, &config_path) else {
-            return fail(
-                E_INVALID_ARGUMENT,
-                "nativeStart：configPath 为空或不是合法字符串",
-            );
-        };
-        if path.is_empty() {
-            return fail(
-                E_INVALID_ARGUMENT,
-                "nativeStart：configPath 为空或不是合法字符串",
-            );
-        }
-        let callback = state().protect.clone();
-        match crate::android::start(std::path::Path::new(&path), |fd| {
-            protect(&mut env, callback.as_ref(), fd)
-        }) {
-            Ok(()) => OK,
-            Err(error) => fail(E_INVALID_ARGUMENT, format!("nativeStart：{error}")),
-        }
+    env.with_env(|env| -> jni::errors::Result<jint> {
+        Ok(guard(E_INTERNAL, || {
+            let Some(path) = read_string(env, &config_path) else {
+                return fail(
+                    E_INVALID_ARGUMENT,
+                    "nativeStart：configPath 为空或不是合法字符串",
+                );
+            };
+            if path.is_empty() {
+                return fail(
+                    E_INVALID_ARGUMENT,
+                    "nativeStart：configPath 为空或不是合法字符串",
+                );
+            }
+            match crate::android::start(std::path::Path::new(&path), |fd| {
+                protect(env, state().protect.as_ref(), fd)
+            }) {
+                Ok(()) => OK,
+                Err(error) => fail(E_INVALID_ARGUMENT, format!("nativeStart：{error}")),
+            }
+        }))
     })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 /// `NativeBridge.nativeStop(): Int`
@@ -127,9 +132,9 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeStart(
 /// 幂等：没有运行中的节点时同样返回成功。停机置位取消标志并等待运行时线程退出，
 /// 因此返回之后不会再有 native 侧的状态在推进。
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeStop(
-    _env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeStop<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
 ) -> jint {
     guard(E_INTERNAL, || match crate::android::stop() {
         Ok(()) => OK,
@@ -142,9 +147,9 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeStop(
 /// 描述符的所有权在进入本函数时转到 Rust：失败时关闭，成功时由运行时持有至替换或停机。
 /// 调用方返回之后不得再读写或关闭同一个编号。代次早于已见水位的交接只关闭并报错。
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeSetTunFd(
-    _env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeSetTunFd<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
     fd: jint,
     generation: jlong,
 ) -> jint {
@@ -182,14 +187,19 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeSetTunF
     })
 }
 
-fn protect(env: &mut JNIEnv, callback: Option<&GlobalRef>, fd: jint) -> bool {
+fn protect(env: &mut Env<'_>, callback: Option<&Global<JObject<'static>>>, fd: jint) -> bool {
     let Some(callback) = callback else {
         return false;
     };
-    match env.call_method(callback, "protect", "(I)Z", &[JValue::Int(fd)]) {
+    match env.call_method(
+        callback,
+        jni_str!("protect"),
+        jni_sig!("(I)Z"),
+        &[JValue::Int(fd)],
+    ) {
         Ok(value) => value.z().unwrap_or(false),
         Err(_) => {
-            let _ = env.exception_clear();
+            env.exception_clear();
             false
         }
     }
@@ -201,22 +211,25 @@ fn protect(env: &mut JNIEnv, callback: Option<&GlobalRef>, fd: jint) -> bool {
 /// `VpnService.protect(int)`。Rust 侧不能自己调 Java，所以这里保存一个 `GlobalRef`
 /// 并用 `CallBooleanMethod` 调用；未注册时返回 `false`，调用方必须据此放弃该 socket。
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeProtect(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeProtect<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
     fd: jint,
 ) -> jboolean {
-    guard(JNI_FALSE, || {
-        if fd < 0 {
-            return JNI_FALSE;
-        }
-        let callback = state().protect.clone();
-        if protect(&mut env, callback.as_ref(), fd) {
-            JNI_TRUE
-        } else {
-            JNI_FALSE
-        }
+    env.with_env(|env| -> jni::errors::Result<jboolean> {
+        Ok(guard(JNI_FALSE, || {
+            if fd < 0 {
+                return JNI_FALSE;
+            }
+            let state = state();
+            if protect(env, state.protect.as_ref(), fd) {
+                JNI_TRUE
+            } else {
+                JNI_FALSE
+            }
+        }))
     })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 /// `NativeBridge.nativeOnNetworkChanged(generation: Long): Int`
@@ -224,9 +237,11 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeProtect
 /// 记录代次水位。外层 socket 已经由 `VpnService.protect` 保护，网络切换后内核会重选
 /// 源地址；这里不重建任何状态，只推进水位以拒绝迟到的回调。
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeOnNetworkChanged(
-    _env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeOnNetworkChanged<
+    'local,
+>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
     generation: jlong,
 ) -> jint {
     guard(E_INTERNAL, || {
@@ -245,30 +260,35 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeOnNetwo
 ///
 /// 注册 `VpnService` 一侧的 `protect(int): Boolean`；传 `null` 撤销。
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeRegisterProtectCallback(
-    env: JNIEnv,
-    _class: JClass,
-    callback: JObject,
+pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeRegisterProtectCallback<
+    'local,
+>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    callback: JObject<'local>,
 ) -> jint {
-    guard(E_INTERNAL, || {
-        if callback.is_null() {
-            state().protect = None;
-            return OK;
-        }
-        match env.new_global_ref(&callback) {
-            Ok(global) => {
-                state().protect = Some(global);
-                OK
+    env.with_env(|env| -> jni::errors::Result<jint> {
+        Ok(guard(E_INTERNAL, || {
+            if callback.is_null() {
+                state().protect = None;
+                return OK;
             }
-            Err(_) => {
-                let _ = env.exception_clear();
-                fail(
-                    E_INTERNAL,
-                    "nativeRegisterProtectCallback：无法持有回调的全局引用",
-                )
+            match env.new_global_ref(callback) {
+                Ok(global) => {
+                    state().protect = Some(global);
+                    OK
+                }
+                Err(_) => {
+                    env.exception_clear();
+                    fail(
+                        E_INTERNAL,
+                        "nativeRegisterProtectCallback：无法持有回调的全局引用",
+                    )
+                }
             }
-        }
+        }))
     })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 /// `NativeBridge.nativeLastError(): String?`
@@ -276,23 +296,26 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeRegiste
 /// 最近一次失败的可读原因；没有失败时返回 `null`。成功不清除它——调用方通常正是在
 /// 某次失败之后才来读。
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeLastError(
-    env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeLastError<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
 ) -> jstring {
-    guard(std::ptr::null_mut(), || {
-        // 运行期的失败比最后一次调用失败更重要：线程已经退出时，Kotlin 需要看到原因，
-        // 而不是一个成功返回留下的空值。
-        let message = crate::android::last_error().or_else(|| state().last_error.clone());
-        let Some(message) = message else {
-            return std::ptr::null_mut();
-        };
-        match env.new_string(message) {
-            Ok(value) => value.into_raw(),
-            Err(_) => {
-                let _ = env.exception_clear();
-                std::ptr::null_mut()
+    env.with_env(|env| -> jni::errors::Result<jstring> {
+        Ok(guard(std::ptr::null_mut(), || {
+            // 运行期的失败比最后一次调用失败更重要：线程已经退出时，Kotlin 需要看到原因，
+            // 而不是一个成功返回留下的空值。
+            let message = crate::android::last_error().or_else(|| state().last_error.clone());
+            let Some(message) = message else {
+                return std::ptr::null_mut();
+            };
+            match env.new_string(message) {
+                Ok(value) => JObject::from(value).into_raw(),
+                Err(_) => {
+                    env.exception_clear();
+                    std::ptr::null_mut()
+                }
             }
-        }
+        }))
     })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }

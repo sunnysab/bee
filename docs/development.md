@@ -3,6 +3,7 @@
 | 模块 | 职责 |
 | --- | --- |
 | [bee-wire](../crates/bee-wire) | DATA、CONTROL 分流、编解码与格式校验 |
+| [bee-dataplane](../crates/bee-dataplane) | DATA 帧格式常量、AAD 构造与重放窗口 |
 | [bee-core](../crates/bee-core) | 身份、握手、会话、逐跳认证、标签转发、治理和 IPAM 状态 |
 | [bee-path](../crates/bee-path) | 路径安装、租约与选择，不直接操作 socket |
 | [bee-interface](../crates/bee-interface) | 调用线程所在网络命名空间的网卡、地址与路由事实查询 |
@@ -12,6 +13,7 @@
 | [bee-provision](../crates/bee-provision) | 离线建网、签发、成员包验证与安装 |
 | [bee](../crates/bee) | 应用入口、前台成员运行、本地管理客户端与节点状态 |
 | [bee-cli](../crates/bee-cli) | 命令行、部署入口和构建版本信息 |
+| [bee-apiary-core](../crates/bee-apiary-core) | 管理 API 的纯编解码层：信封、认证帧、错误码与定长标识符 |
 
 ## Rust 应用接入
 
@@ -36,11 +38,11 @@ fn status(socket: &std::path::Path) -> Result<bee::NodeStatusResponse, bee::Clie
 
 票据入网可用 `bee::network::profile::create` 生成可信配置，再通过 `bee::member::Profile::load` 加载。设备端用 `initialize` 创建身份，并通过 `join_with_ticket` 安装成员配置。需要生成发现材料时为 `bee` 启用 `connectivity`，接入私有 DHT 时启用 `connectivity-dht`。
 
-管理操作使用 `Client::with_admin` 读取身份。强类型子接口已经封装幂等键、游标和常见请求结构；尚未覆盖的方法仍可按[管理协议](management-api.md)调用底层 `call` 查询或用 `write` 提交带幂等键的请求。使用 `client.list(bee::Collection::AclRules)` 一次读取同一视图的所有 ACL 记录，返回的通用 `Listing<serde_json::Value>` 包含 `items` 和 `view`；强类型列表使用 `Listing<T, GovernanceView>`，其中 `items` 已是解析后的记录。分页中途视图变化或游标过期时，从第一页重新读取。遇到 `ClientError::WriteUnknown` 时保留方法、幂等键和原参数，先查询写入结果，避免重复提交。
+管理操作使用 `Client::with_admin` 读取身份。强类型子接口已经封装幂等键、游标和常见请求结构；未覆盖的方法仍可按[管理协议](management-api.md)调用底层 `call` 查询或用 `write` 提交带幂等键的请求。使用 `client.list(bee::Collection::AclRules)` 一次读取同一视图的所有 ACL 记录，返回的通用 `Listing<serde_json::Value>` 包含 `items` 和 `view`；强类型列表使用 `Listing<T, GovernanceView>`，其中 `items` 已是解析后的记录。分页中途视图变化或游标过期时，从第一页重新读取。遇到 `ClientError::WriteUnknown` 时保留方法、幂等键和原参数，先查询写入结果，避免重复提交。
 
 ## 构建与检查
 
-Linux 上使用 Rust 1.99 或更新版本，安装 `rustfmt` 和 `clippy`。从仓库根目录执行：
+仓库通过 `rust-toolchain.toml` 固定开发工具链为 Rust 1.100.0，最低支持 Rust 1.99，并需要 `rustfmt` 和 `clippy`。从仓库根目录执行：
 
 ```bash
 bash scripts/check.sh
@@ -59,6 +61,10 @@ target/debug/bee tools scenario --json all
 `tools scenario` 使用 loopback，不创建 TUN 或路由；`tools fixture` 生成本机测试身份和票据。`network-fixture`、`native-udp-probe` 与 `single-path-baseline` examples 需要 `test-harness`，`dht-private-lab` 还需要 `connectivity-dht`，`device-joint` 则需要 `isolated-kernel-fixture`。[模糊测试](../fuzz/README.md)使用独立 workspace 的 `fuzzing` feature。
 
 `bee --version` 输出产品名和版本号。`bee version --verbose` 还显示构建时的提交号、目标平台和编译器，加 `--json` 可供脚本读取。运行时不调用 Git。源码归档或构建环境无法取得提交号时，详细文本显示“未知”，JSON 的 `commit` 为 `null`。提交号仅标识构建时的 HEAD，不检查工作区是否有改动。
+
+### 发布版本
+
+版本号以根 `Cargo.toml` 的 `[workspace.package].version` 为唯一基准。`scripts/check.sh` 核对根 `Cargo.toml`、`apps/apiary/package.json`、`apps/apiary/src-tauri/Cargo.toml`、`apps/apiary/src-tauri/tauri.conf.json`、Android 应用的 `versionName`、两个 Arch `PKGBUILD` 和 `packaging/debian/changelog` 中的版本一致。更新版本时同步修改这些位置和 [CHANGELOG.md](../CHANGELOG.md)，软件包构建见[打包说明](../packaging/README.md)。
 
 ### 在 Linux 上交叉打包 ARM64 CLI
 
@@ -141,6 +147,8 @@ native 任务声明全部 Rust 源文件与 NDK 链接器为输入、复制后�
 - 本机真实 socket：[双成员快速开始](two-member-quickstart.md)使用 userspace 模式验证连接；TUN 与内核业务需要 Linux、`/dev/net/tun`、必要能力以及适当隔离环境，部署方式见[部署指南](deployment.md)。
 - 多台主机：按[部署](deployment.md)和[连通性](member-connectivity.md)核对实际外层路径、两端认证路由和应用往返。内部测试网、覆盖网络和公网的结果不能互相替代；涉及本机之外的设备、公共基础设施或网关状态时须先确认操作权限。
 - 受管 Guest 生命周期需要 Linux、可用的非特权 namespace、TUN、`unshare`、`nsenter`、`ip`、`ss` 和 Bee 二进制。
+
+默认 `cargo test` 不运行带 `#[ignore]` 的用例；这些用例需要 root、隔离的 network namespace、TUN 或真实网关，按本节对应脚本和参数显式执行，例如 `cargo test ... -- --ignored --exact <name>`。CI 运行 `scripts/check.sh` 和隔离 loopback 套件，不自动执行这些用例。
 
 测试身份、私有策略文件、抓包与临时输出不纳入源码；用可信短路径作为 `TMPDIR`，避免 Unix socket 路径过长。
 

@@ -2,6 +2,7 @@
 /target/
 /target-*/
 /fuzz/target/
+/scripts/harness/*/target/
 __pycache__/
 *.pyc
 

@@ -151,7 +151,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = "0.4.0"
 
         // 只随包分发 arm64-v8a；其它 ABI 既不构建也不打包。
         ndk.abiFilters.add(beeNodeAbi)
@@ -199,8 +199,8 @@ androidComponents {
 }
 
 dependencies {
-    implementation("androidx.core:core:1.18.0")
-    implementation("androidx.activity:activity:1.13.0")
+    implementation("androidx.core:core:1.20.0")
+    implementation("androidx.activity:activity:1.13.1")
     // WebViewAssetLoader：把打包的前端产物挂在 https://appassets.androidplatform.net 下，
     // 绝对路径的 /assets/* 引用因此能正常解析，且不必开 allowFileAccess。
     implementation("androidx.webkit:webkit:1.18.0")

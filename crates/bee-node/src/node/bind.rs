@@ -370,6 +370,7 @@ impl Node {
 
             output: Bucket::new(NODE_CONTROL_OUTPUT_BYTES, NODE_CONTROL_OUTPUT_BYTES),
             path_runtime: PathPolicyRuntime::new(paths, allow_relay),
+            #[cfg(any(target_os = "linux", windows))]
             transport_status: None,
             stats: Stats::default(),
             telemetry: std::sync::Arc::new(telemetry::Registry::default()),

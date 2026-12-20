@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Bee 离线建网、成员签发、验包与设备入网"
+repository.workspace = true
 
 [features]
 connectivity = []
@@ -13,17 +15,17 @@ test-harness = []
 [dependencies]
 bee-core = { path = "../bee-core" }
 bee-local-config = { path = "../bee-local-config" }
-serde = { version = "1", features = ["derive"] }
-toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
+serde.workspace = true
+toml_edit.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 bee-platform = { path = "../bee-platform" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-serde_json = "1"
-sha2 = { version = "0.11", default-features = false }
-thiserror = "2.0.21"
-ed25519-dalek = "3.0.0"
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ed25519-dalek.workspace = true

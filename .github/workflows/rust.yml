@@ -4,7 +4,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -45,7 +45,7 @@ jobs:
           - name: all-features
             args: --all-features
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -55,10 +55,16 @@ jobs:
       # The `bee` binary is the one crate whose default feature set is a deployment choice, so
       # it also gets an explicit no-default-features clippy pass with the same `-D warnings`.
       - run: cargo clippy -p bee-cli --no-default-features --all-targets --locked -- -D warnings
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - run: cargo check --workspace --all-targets --locked
   isolated-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fetch --locked
       - name: Test all features in an isolated loopback network

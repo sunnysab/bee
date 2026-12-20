@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize, de};
 use std::net::{IpAddr, SocketAddr};
 
 mod records;
+pub use records::HeadRef;
 pub use records::{
     AUDIT_WINDOW_LIMIT, AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase,
     AddressRecord, AuditMethod, AuditOutcome, AuditReason, AuditRecord, AuditWindow,

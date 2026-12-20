@@ -562,6 +562,7 @@ impl Node {
                 }
             }
         }
+        #[cfg(any(target_os = "linux", windows))]
         if kind == FrameKind::Data
             && let Some(path) = path
         {

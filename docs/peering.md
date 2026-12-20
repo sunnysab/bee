@@ -209,7 +209,7 @@ Linux 成员可以从双向签名的跨网邻接记录中发现备用网关。�
 
 以下 Bash 示例在 Linux 上以各自治理服务的运行账户执行。`A`、`B` 为 12 位小写十六进制 NetworkID，`RA`、`RB` 为独立核实的治理根公钥，`AUD` 是双方约定的非零准入组标识；公钥和准入组标识均为 64 位小写十六进制。`KEY` 为本侧治理根身份文件，`DIR` 为本侧独占的 `0700` 目录。示例使用治理根签发本网 grant，也可以将 `--credential-issuer` 换成获委派的签发公钥。`--credential-issuer`、`--source` 和 `--destination` 可以重复，每项传一个值。
 
-`bee peering declaration`、`expectation` 和 `grant` 是离线命令，在 Linux 与 Windows 均可用；Windows 的输出须放在当前用户的私有目录。`observation`、`approve` 和 `transit-*` 依赖运行中的本地跨网与管理入口，目前仅 Linux 提供。
+`bee peering declaration`、`expectation` 和 `grant` 是离线命令，在 Linux 与 Windows 均可用；Windows 的输出须放在当前用户的私有目录。`observation`、`approve` 和 `transit-*` 依赖运行中的本地跨网与管理入口，仅 Linux 提供。
 
 ```bash
 # A 侧。B 侧改为 LOCAL=$B REMOTE=$A ROOT=$RB OTHER=$RA SEND=recipient-to-publisher RECV=publisher-to-recipient

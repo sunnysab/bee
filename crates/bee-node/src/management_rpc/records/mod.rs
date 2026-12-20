@@ -1,9 +1,55 @@
 //! 管理 RPC 的强类型记录。服务端编码与公共客户端解码共用同一份定义。
 use super::*;
-use crate::status::HeadRef;
 use bee_core::firewall::FirewallRule;
 use bee_core::{peering::transit::TRANSIT_GRANT_BYTES, transport::TransportKind};
 use std::net::{Ipv4Addr, Ipv6Addr};
+
+/// Committed governance head reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadRef {
+    #[serde(with = "head_ref_seq")]
+    pub seq: u64,
+    #[serde(with = "head_ref_commit")]
+    pub commit_id: CommitId,
+}
+
+mod head_ref_seq {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        value: &u64,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<u64, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+mod head_ref_commit {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        value: &CommitId,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<CommitId, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
 
 mod hex_bytes {
     use super::*;

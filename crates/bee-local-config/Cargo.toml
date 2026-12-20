@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Bee 本机配置文件的读取与编辑"
+repository.workspace = true
 
 [features]
 test-harness = []
@@ -12,16 +13,16 @@ test-harness = []
 [dependencies]
 bee-core = { path = "../bee-core" }
 bee-wire = { path = "../bee-wire" }
-hmac = { version = "0.13", features = ["zeroize"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = { version = "0.11", default-features = false }
-thiserror = "2.0.21"
-toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
-zeroize = "1.9.2"
+hmac = { workspace = true, features = ["zeroize"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+toml_edit.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }
+windows = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }

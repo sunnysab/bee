@@ -601,6 +601,7 @@ impl Node {
     pub(crate) fn record_drop_count(&mut self, error: Error, count: u64) {
         self.record_drop_class(crate::telemetry::DropReason::from_error(&error), count);
     }
+    #[cfg(all(target_os = "linux", feature = "connectivity"))]
     pub(crate) fn record_drop_code(&mut self, reason: &'static str, count: u64) {
         self.record_drop_class(crate::telemetry::DropReason::classify(reason), count);
     }

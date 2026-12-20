@@ -1,6 +1,7 @@
 use crate::native_io::UdpPayload;
 #[cfg(target_os = "linux")]
 use crate::status::{GatewayDnsStatus, PeeringHandshakeState, PeeringRole};
+#[cfg(any(target_os = "linux", windows))]
 use crate::status::{PeeringControlStatus, PeeringTrafficStatus};
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
 use bee_core::RpcFailure;
@@ -187,7 +188,7 @@ pub(crate) struct PeeringTraffic {
 }
 
 impl PeeringTraffic {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn status(&self) -> PeeringTrafficStatus {
         PeeringTrafficStatus {
             tx_frames: self.tx_frames,
@@ -248,7 +249,7 @@ pub(crate) struct StaticControl {
 }
 
 impl StaticControl {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn status(&self) -> PeeringControlStatus {
         PeeringControlStatus {
             sessions_established: self.sessions_established,

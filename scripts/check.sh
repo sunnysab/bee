@@ -7,6 +7,24 @@ cd "$(dirname "$0")/.."
 echo '== fmt'
 cargo fmt --all -- --check
 
+echo '== versions'
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+[[ -n $version ]] || { echo 'Cargo.toml has no workspace version' >&2; exit 1; }
+expect_line() {
+    local file=$1 line=$2
+    if ! grep -Fqx -- "$line" "$file"; then
+        echo "$file does not match workspace version $version: expected '$line'" >&2
+        exit 1
+    fi
+}
+expect_line apps/apiary/package.json "  \"version\": \"$version\","
+expect_line apps/apiary/src-tauri/Cargo.toml "version = \"$version\""
+expect_line apps/apiary/src-tauri/tauri.conf.json "  \"version\": \"$version\","
+expect_line packaging/arch/bee-cli/PKGBUILD "pkgver=$version"
+expect_line packaging/arch/bee-apiary/PKGBUILD "pkgver=$version"
+expect_line packaging/debian/changelog "bee ($version) unstable; urgency=medium"
+expect_line apps/apiary/src-tauri/gen/android/app/build.gradle.kts "        versionName = \"$version\""
+
 # The default feature set is what an operator installs, so it gets its own compile and clippy
 # pass; `--all-targets` covers examples, benches and integration tests.
 echo '== check (default features)'

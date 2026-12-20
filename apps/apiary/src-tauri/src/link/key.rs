@@ -158,9 +158,17 @@ fn read(path: &Path) -> Result<Option<Box<AdminKey>>, &'static str> {
         .read_to_end(&mut bytes)
         .map_err(|_| "io")?;
 
-    let seed: [u8; SEED_LEN] = match bytes.len() {
+    let seed = decode(&bytes)?;
+    Ok(Some(Box::new(AdminKey {
+        signing: SigningKey::from_bytes(&seed),
+    })))
+}
+
+/// 解析两种受支持的密钥文件形状；错误短码不泄露文件内容。
+fn decode(bytes: &[u8]) -> Result<[u8; SEED_LEN], &'static str> {
+    match bytes.len() {
         IDENTITY_LEN => {
-            if &bytes[..4] != IDENTITY_MAGIC {
+            if bytes.get(..4) != Some(IDENTITY_MAGIC) {
                 return Err("magic");
             }
             let mut hash = Sha256::new();
@@ -172,14 +180,11 @@ fn read(path: &Path) -> Result<Option<Box<AdminKey>>, &'static str> {
             }
             bytes[SEED_RANGE..SEED_RANGE + SEED_LEN]
                 .try_into()
-                .expect("identity seed range")
+                .map_err(|_| "length")
         }
-        SEED_LEN => bytes[..].try_into().expect("bare seed length"),
-        _ => return Err("length"),
-    };
-    Ok(Some(Box::new(AdminKey {
-        signing: SigningKey::from_bytes(&seed),
-    })))
+        SEED_LEN => bytes.try_into().map_err(|_| "length"),
+        _ => Err("length"),
+    }
 }
 
 /// 按安全规则判断 admin 密钥文件的属主、属组与权限。
@@ -227,4 +232,74 @@ fn apiary_ids() -> Result<(Option<u32>, u32), &'static str> {
         Some(unsafe { (*account).pw_uid })
     };
     Ok((bee_uid, apiary_gid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity_file(seed: &[u8; SEED_LEN]) -> Vec<u8> {
+        let mut bytes = vec![0u8; IDENTITY_LEN];
+        bytes[..4].copy_from_slice(IDENTITY_MAGIC);
+        bytes[SEED_RANGE..SEED_RANGE + SEED_LEN].copy_from_slice(seed);
+        let mut hash = Sha256::new();
+        hash.update(IDENTITY_DOMAIN);
+        hash.update(&bytes[..DIGESTED_LEN]);
+        bytes[DIGESTED_LEN..].copy_from_slice(&hash.finalize());
+        bytes
+    }
+
+    #[test]
+    fn decode_accepts_bare_seed_and_identity_file() {
+        let seed = [7u8; SEED_LEN];
+        assert_eq!(decode(&seed), Ok(seed));
+        assert_eq!(decode(&identity_file(&seed)), Ok(seed));
+    }
+
+    #[test]
+    fn decode_rejects_bad_magic_checksum_and_length() {
+        let seed = [9u8; SEED_LEN];
+        let mut identity = identity_file(&seed);
+        identity[0] = b'X';
+        assert_eq!(decode(&identity), Err("magic"));
+
+        let mut identity = identity_file(&seed);
+        identity[DIGESTED_LEN] ^= 1;
+        assert_eq!(decode(&identity), Err("checksum"));
+
+        assert_eq!(decode(&[]), Err("length"));
+        assert_eq!(decode(&[0u8; SEED_LEN + 1]), Err("length"));
+    }
+
+    #[test]
+    fn permitted_enforces_owner_group_and_mode() {
+        let gid = 77;
+        assert!(permitted(0, gid, 0o640, Some(1000), gid).is_ok());
+        assert!(permitted(1000, gid, 0o440, Some(1000), gid).is_ok());
+        assert_eq!(permitted(1001, gid, 0o640, Some(1000), gid), Err("owner"));
+        assert_eq!(permitted(0, gid + 1, 0o640, Some(1000), gid), Err("group"));
+        assert_eq!(
+            permitted(0, gid, 0o600, Some(1000), gid),
+            Err("permissions")
+        );
+        assert_eq!(
+            permitted(0, gid, 0o644, Some(1000), gid),
+            Err("permissions")
+        );
+    }
+
+    #[test]
+    fn key_state_reports_missing_and_invalid_reasons() {
+        let missing = KeyState::Missing;
+        assert!(!missing.ready());
+        assert_eq!(missing.state(), "missing");
+
+        let invalid = KeyState::Invalid("permissions");
+        assert!(!invalid.ready());
+        assert_eq!(invalid.state(), "permissions");
+        match invalid.require() {
+            Ok(_) => panic!("invalid key must not be usable"),
+            Err(error) => assert_eq!(error.code(), ErrorCode::SignerUnavailable),
+        }
+    }
 }

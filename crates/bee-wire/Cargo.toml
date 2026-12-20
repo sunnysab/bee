@@ -4,10 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Bee DATA 与 CONTROL 线格式编解码"
+repository.workspace = true
 
 [dependencies]
 bee-dataplane = { path = "../bee-dataplane" }
-thiserror = "2.0.21"
+thiserror.workspace = true
 
 [dev-dependencies]
 proptest = "1.12.0"

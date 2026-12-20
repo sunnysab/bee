@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Bee Mesh 节点运行时、连通性、跨网与管理 RPC"
+repository.workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -45,20 +47,20 @@ otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
 [dependencies]
 bee-platform = { path = "../bee-platform" }
 bee-core = { path = "../bee-core" }
-base64 = "0.23.1"
+base64.workspace = true
 bee-interface = { path = "../bee-interface" }
 bee-local-config = { path = "../bee-local-config" }
 bee-wire = { path = "../bee-wire" }
 bee-path = { path = "../bee-path" }
-serde_json = "1"
-toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
-serde = { version = "1", features = ["derive"] }
-thiserror = "2.0.21"
-sha2 = { version = "0.11", default-features = false }
-hmac = "0.13"
-zeroize = { version = "1", optional = true }
-libc = "0.2"
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "signal"] }
+serde_json.workspace = true
+toml_edit.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+zeroize = { workspace = true, optional = true }
+libc.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "signal"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client"], optional = true }
@@ -68,13 +70,13 @@ bee-provision = { path = "../bee-provision" }
 mainline = { path = "../../vendor/mainline", default-features = false, features = ["async"], optional = true }
 portmapper = { path = "../../vendor/portmapper", optional = true }
 serde_path_to_error = "0.1"
-tun-rs = { version = "=2.8.18", default-features = false }
+tun-rs.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
-jni = "0.21"
+jni = "0.22"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62.2", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

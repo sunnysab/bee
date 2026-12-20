@@ -893,6 +893,7 @@ impl Resource {
 
     /// Confirms the whole requested view against the independent host policy and the current host
     /// state. Only here are the accepted sets replaced.
+    #[allow(clippy::too_many_arguments)]
     pub fn validate(
         &self,
         addresses: &BTreeSet<IpAddr>,
@@ -1585,7 +1586,7 @@ fn policy_rules_present(
         let mut matched = false;
         for rule in owned.iter().filter(|rule| rule.family() == family) {
             if peering_rule_matches(rule, entry, ipv6)? {
-                found.insert(rule.clone());
+                found.insert(*rule);
                 matched = true;
                 break;
             }
@@ -1616,7 +1617,7 @@ fn present_policy_rules(
         let entry = entry.as_object().ok_or_else(malformed)?;
         for rule in rules {
             if peering_rule_matches(rule, entry, ipv6)? {
-                found.insert(rule.clone());
+                found.insert(*rule);
             }
         }
     }

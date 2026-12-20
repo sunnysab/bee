@@ -4,7 +4,7 @@ use crate::{
     autonomy::PunchStatus,
     management_rpc::{Hex, hex},
 };
-use bee_core::{NetworkId, NodeId, management::CommitId};
+use bee_core::{NetworkId, NodeId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -29,38 +29,7 @@ mod id {
     }
 }
 
-mod decimal_text {
-    use super::*;
-
-    pub fn serialize<S: serde::Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(value)
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)
-    }
-}
-
-mod commit_id {
-    use super::*;
-
-    pub fn serialize<S: serde::Serializer>(
-        value: &CommitId,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(value)
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<CommitId, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)
-    }
-}
+pub use crate::management_rpc::HeadRef;
 
 mod nested_id {
     use super::*;
@@ -153,15 +122,6 @@ pub struct ManagementStatus {
     #[serde(rename = "unavailable_reason")]
     pub condition: ManagementCondition,
     pub capacity: Option<ManagementCapacity>,
-}
-
-/// Committed governance head reference.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeadRef {
-    #[serde(with = "decimal_text")]
-    pub seq: u64,
-    #[serde(with = "commit_id")]
-    pub commit_id: CommitId,
 }
 
 /// Complete `node.status` payload. Linux supplies every field; the Windows local

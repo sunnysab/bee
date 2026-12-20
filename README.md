@@ -2,7 +2,7 @@
 
 Bee 是用 Rust 实现的点对点 Mesh 网络。Linux 成员使用身份、Authority 票据和治理授权建立连接；host 模式通过 TUN 交换受支持的 IP 流量，userspace 模式不创建 TUN。成员可以使用直连或经授权的中继；跨网络连接使用双方网关的 peering。Guest 只获得指定 TCP 服务的受限访问权。
 
-直连和 NAT 穿越取决于网络环境；DHT 与端口映射需要显式配置。Bee 不透传任意 IP 协议，支持范围和授权见[成员配置](docs/member-daemon.md#ip-桥接范围)。host 模式需要 Linux、`/dev/net/tun` 和 `CAP_NET_ADMIN`。
+直连和 NAT 穿越取决于网络环境；DHT 与端口映射需要显式配置。Bee 不透传任意 IP 协议，支持范围和授权见[成员配置](docs/member-daemon.md#ip-桥接范围)。Linux 的 host 模式需要 `/dev/net/tun` 和 `CAP_NET_ADMIN`；Windows 的 host 模式使用 Wintun，见 [Windows 前台成员](docs/member-daemon.md#windows-前台成员)。
 
 ## 快速开始
 
@@ -88,6 +88,10 @@ userspace 模式不投送业务 IP 流量。两台 Linux 主机的业务通信�
 | 协议及编码 | [协议行为](docs/protocol.md)、[协议编码](docs/protocol-encoding.md) |
 | 桌面管理端 | [安装 Apiary](docs/apiary-install.md) |
 | 开发和检查 | [开发与测试](docs/development.md) |
+
+## 参与开发
+
+贡献流程与本地检查见 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题按 [SECURITY.md](SECURITY.md) 私下报告，项目行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 许可
 

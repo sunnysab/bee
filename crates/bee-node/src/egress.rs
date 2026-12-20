@@ -2,8 +2,7 @@
 //!
 //! 这里只有纯状态和整数运算，不触碰 socket、路径、密钥或队列内容。运行时由
 //! `Node` 持有本结构，并在实际发送成功后提交成本；入队本身不扣减已发送额度。
-use bee_core::{Error, NodeId, Result};
-use std::collections::BTreeMap;
+use bee_core::{Error, Result};
 
 /// 一条发送完成后的边界突发：至少容纳一个最大合法外层数据报，且不超过 64 KiB。
 const WIRE_OVERHEAD_MAX: u64 = 48;
@@ -11,7 +10,6 @@ const MAX_WIRE_FRAME_BYTES: u64 = bee_wire::DATA_FRAME_MAX as u64 + WIRE_OVERHEA
 const BURST_MS: u64 = 10;
 const MAX_BURST_BYTES: u64 = 64 * 1024;
 const MAX_CONTROL_BPS: u64 = 1_000_000;
-const MAX_RESERVATIONS: usize = 64;
 const MAX_METER_BYTES: u128 = 1 << 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,13 +52,6 @@ pub enum EgressClass {
 pub(crate) struct TransmitOutcome {
     pub sent: usize,
     pub queued: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Reservation {
-    publisher: NodeId,
-    bps: u64,
-    expires_at_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -174,8 +165,6 @@ pub struct EgressStats {
     pub relay_limit_bps: u64,
     pub safe_rate_bps: u64,
     pub available_for_new_plan_bps: u64,
-    pub reservations: usize,
-    pub reserved_relay_bps: u64,
     pub local_rate_bps: u64,
     pub relay_rate_bps: u64,
     pub queued_frames: usize,
@@ -200,8 +189,6 @@ pub(crate) struct EgressBudget {
     total: RateGate,
     control: RateGate,
     relay: RateGate,
-    safe_bps: Option<u64>,
-    reservations: BTreeMap<[u8; 16], Reservation>,
     local: Meter,
     relay_actual: Meter,
     pub(crate) stats: EgressStats,
@@ -220,8 +207,6 @@ impl EgressBudget {
 
     pub(crate) fn configure(&mut self, config: Option<EgressConfig>) {
         self.config = config;
-        self.reservations.clear();
-        self.safe_bps = None;
         self.local = Meter::default();
         self.relay_actual = Meter::default();
         self.tat_units_reset();
@@ -250,17 +235,7 @@ impl EgressBudget {
     }
 
     pub(crate) fn safe_rate_bps(&self) -> u64 {
-        self.config
-            .map(|config| self.safe_bps.unwrap_or(config.limit_bps))
-            .unwrap_or(0)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_safe_rate(&mut self, bps: Option<u64>) {
-        if let Some(config) = self.config {
-            self.safe_bps = bps.map(|value| value.min(config.limit_bps));
-            self.stats.safe_rate_bps = self.safe_rate_bps();
-        }
+        self.config.map(|config| config.limit_bps).unwrap_or(0)
     }
 
     pub(crate) fn check(&self, class: EgressClass, wire_bytes: usize, now_ms: u64) -> bool {
@@ -389,29 +364,16 @@ impl EgressBudget {
         self.stats.dropped = self.stats.dropped.saturating_add(count);
     }
 
-    fn expire_reservations(&mut self, now_ms: u64) {
-        self.reservations
-            .retain(|_, reservation| reservation.expires_at_ms > now_ms);
-    }
-
-    fn committed_relay_bps(&self, now_ms: u64) -> u64 {
-        self.reservations
-            .values()
-            .filter(|reservation| reservation.expires_at_ms > now_ms)
-            .fold(0u64, |sum, reservation| sum.saturating_add(reservation.bps))
-    }
-
-    /// 新计划可承诺额度：先扣除控制余量、其他实际负载和已有中继承诺，且不超过中继上限。
+    /// 新计划可承诺额度：先扣除控制余量和其他实际负载，且不超过中继上限。
     pub(crate) fn available_for_new_plan(&self, now_ms: u64) -> u64 {
         let Some(config) = self.config else {
             return 0;
         };
-        let safe = self.safe_bps.unwrap_or(config.limit_bps);
-        let committed = self.committed_relay_bps(now_ms);
-        let relay_charge = committed.max(self.relay_actual.rate_bps(now_ms));
+        let relay_charge = self.relay_actual.rate_bps(now_ms);
         let control = config.control_bps();
         let local = self.local.rate_bps(now_ms);
-        let total_room = safe
+        let total_room = config
+            .limit_bps
             .saturating_sub(control)
             .saturating_sub(local)
             .saturating_sub(relay_charge);
@@ -419,73 +381,8 @@ impl EgressBudget {
         total_room.min(relay_room)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn reserve(
-        &mut self,
-        id: [u8; 16],
-        publisher: NodeId,
-        bps: u64,
-        expires_at_ms: u64,
-        now_ms: u64,
-    ) -> Result<()> {
-        let Some(config) = self.config else {
-            return Err(Error::Transport(bee_core::TransportError::EgressDisabled));
-        };
-        if id == [0; 16] || publisher == [0; 32] || bps == 0 || expires_at_ms <= now_ms {
-            return Err(Error::Transport(
-                bee_core::TransportError::BadEgressReservation,
-            ));
-        }
-        if config.relay_limit_bps == 0 {
-            return Err(Error::Transport(
-                bee_core::TransportError::EgressRelayDisabled,
-            ));
-        }
-        self.expire_reservations(now_ms);
-        if let Some(existing) = self.reservations.get_mut(&id) {
-            if existing.publisher != publisher || existing.bps != bps {
-                return Err(Error::Transport(
-                    bee_core::TransportError::EgressReservationConflict,
-                ));
-            }
-            existing.expires_at_ms = existing.expires_at_ms.max(expires_at_ms);
-            return Ok(());
-        }
-        if self.reservations.len() >= MAX_RESERVATIONS {
-            return Err(Error::Transport(
-                bee_core::TransportError::EgressReservationLimited,
-            ));
-        }
-        if bps > self.available_for_new_plan(now_ms) {
-            return Err(Error::Transport(
-                bee_core::TransportError::EgressBudgetExceeded,
-            ));
-        }
-        self.reservations.insert(
-            id,
-            Reservation {
-                publisher,
-                bps,
-                expires_at_ms,
-            },
-        );
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn release_reservation(&mut self, id: [u8; 16]) -> bool {
-        self.reservations.remove(&id).is_some()
-    }
-
     pub(crate) fn stats_snapshot(&self, now_ms: u64) -> EgressStats {
         let mut stats = self.stats.clone();
-        let committed = self.committed_relay_bps(now_ms);
-        stats.reservations = self
-            .reservations
-            .values()
-            .filter(|reservation| reservation.expires_at_ms > now_ms)
-            .count();
-        stats.reserved_relay_bps = committed;
         stats.local_rate_bps = self.local.rate_bps(now_ms);
         stats.relay_rate_bps = self.relay_actual.rate_bps(now_ms);
         stats.available_for_new_plan_bps = self.available_for_new_plan(now_ms);

@@ -15,14 +15,14 @@
 //!
 //! 三档名单逐项对照过 `crates/bee-node/src/service/mgmt_api.rs`：
 //!
-//! - [`MEMBER_READS`] 与 `authorize()` 的 `admin.is_none()` 分支（3245–3266 行）
-//!   完全一致，6 个方法逐一对应。
+//! - [`MEMBER_READS`] 与 `authorize()` 的 `admin.is_none()` 分支完全一致，
+//!   6 个方法逐一对应。
 //! - [`ADMIN_READS`] 与 [`ADMIN_WRITES`] 里的方法都不在该 6 个之列，因此必然要
-//!   admin 签名；`authorize()`（3243–3560 行）对它们的每个分支都要求具体权限
+//!   admin 签名；`authorize()` 对这些方法的每个分支都要求具体权限
 //!   （`DELEGATE_ADMIN`/`MANAGE_MEMBERS`/`MANAGE_ACL`/`PUBLISH_SERVICES` 等），没有
 //!   任何写方法被放进 [`ADMIN_READS`]。
-//! - `node.stop` 在 `authorize()` 里额外要求 `admin.local_operator`（3277–3287
-//!   行）；它只在 [`ADMIN_WRITES`] 里，未误放进 [`ADMIN_READS`]。`node.bench_status`
+//! - `node.stop` 在 `authorize()` 里额外要求 `admin.local_operator`；它只在
+//!   [`ADMIN_WRITES`] 里，未误放进 [`ADMIN_READS`]。`node.bench_status`
 //!   虽是读取，但同样被 `local()?` 门控，因此不在任何名单里。
 //! - `events.subscribe`（`network(DELEGATE_ADMIN)` 的流式方法）不在任何名单里。
 //!
@@ -143,7 +143,7 @@ const ADMIN_WRITES: &[&str] = &[
 /// 转发前本地拒绝，否则调用方只会看到 bee 回的 `INVALID_ARGUMENT`，看不出真正原因。
 ///
 /// `management.head` 的 `author_public`/`capability_proof` 只能用 admin 签名读取：
-/// 见 `crates/bee-node/src/service/mgmt_api.rs:3265-3271`，匿名分支对这两个参数直接
+/// 见 `crates/bee-node/src/service/mgmt_api.rs` 的匿名 `authorize()` 分支，它对这两个参数直接
 /// 返回 `BAD`。
 const MEMBER_FORBIDDEN_PARAMS: &[(&str, &[&str])] =
     &[("management.head", &["author_public", "capability_proof"])];
@@ -171,5 +171,50 @@ pub fn route(method: &str) -> Route {
         _ if ADMIN_READS.contains(&method) => Route::AdminRead,
         _ if ADMIN_WRITES.contains(&method) => Route::AdminWrite,
         _ => Route::Unsupported,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn routes_follow_the_explicit_allow_lists() {
+        for method in [HEALTH, UPSTREAMS, SIGN_OP] {
+            assert_eq!(route(method), Route::Local);
+        }
+        for method in MEMBER_READS {
+            assert_eq!(route(method), Route::Member);
+        }
+        for method in ADMIN_READS {
+            assert_eq!(route(method), Route::AdminRead);
+        }
+        for method in ADMIN_WRITES {
+            assert_eq!(route(method), Route::AdminWrite);
+        }
+        for method in ["events.subscribe", "node.bench_status", "unknown.method"] {
+            assert_eq!(route(method), Route::Unsupported);
+        }
+    }
+
+    #[test]
+    fn allow_lists_do_not_overlap() {
+        let mut seen = BTreeSet::new();
+        for method in MEMBER_READS.iter().chain(ADMIN_READS).chain(ADMIN_WRITES) {
+            assert!(seen.insert(*method), "duplicate method {method}");
+        }
+        for local in [HEALTH, UPSTREAMS, SIGN_OP] {
+            assert!(!seen.contains(local), "local method {local} in allow lists");
+        }
+    }
+
+    #[test]
+    fn member_socket_forbidden_params_are_rejected_locally() {
+        let params = serde_json::json!({"author_public": "ab", "capability_proof": null});
+        let error = member_param_error("management.head", &params).expect("forbidden parameter");
+        assert!(error.contains("author_public"));
+        assert!(member_param_error("management.head", &serde_json::json!({})).is_none());
+        assert!(member_param_error("node.status", &params).is_none());
     }
 }

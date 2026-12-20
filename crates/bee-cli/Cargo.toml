@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "Bee Mesh 命令行工具与部署入口"
+repository.workspace = true
 
 [[bin]]
 name = "bee"
@@ -29,10 +31,10 @@ bee-local-config = { path = "../bee-local-config" }
 bee-platform = { path = "../bee-platform" }
 bee-provision = { path = "../bee-provision" }
 mimalloc = "0.1.52"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2.0.21"
-toml_edit = { version = "0.25", features = ["parse", "display", "serde"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml_edit.workspace = true
 anyhow = "1"
 
 clap = { version = "4.6.10", features = ["derive"] }
@@ -43,4 +45,4 @@ bee-node = { path = "../bee-node", features = ["test-harness"] }
 mainline = { path = "../../vendor/mainline", default-features = false, features = ["async", "node"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
+libc.workspace = true

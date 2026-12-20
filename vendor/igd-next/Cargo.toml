@@ -156,7 +156,7 @@ features = ["all"]
 optional = true
 
 [dependencies.thiserror]
-version = "2.0.18"
+version = "2.0.21"
 
 [dependencies.tokio]
 version = "1"
@@ -175,7 +175,7 @@ path = "../xml-rs-budget"
 
 [dependencies.xmltree]
 # 建树与预算预检使用同一系列的 XML 解析器，避免对实体和编码的解释不一致。
-version = "0.11"
+version = "0.12"
 
 [dev-dependencies.simplelog]
 version = "0.12"

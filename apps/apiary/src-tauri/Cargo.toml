@@ -5,6 +5,7 @@ description = "bee mesh 的桌面管理端"
 edition = "2024"
 rust-version = "1.99"
 license = "GPL-3.0-only"
+repository = "https://github.com/sunnysab/bee"
 
 # 本目录是独立工作区：仓库根的 Cargo.toml 不包含它，
 # 但错误码复用仓库内的 bee-apiary-core，不复制字符串字面量。
@@ -24,16 +25,16 @@ ed25519-dalek = "3.0.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # 只用来读登录用户：getuid + getpwuid_r。系统里已有同版本，不引入新的传递依赖。
 libc = "0.2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = { version = "0.11", default-features = false }
 tauri = { version = "2.13", features = [] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-window-state = "2"
 # 只用到本机 Unix socket 传输与期限；Tauri 自带 tokio 运行时，这里不另建。
-tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "time"] }
-zeroize = "1.9"
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt", "time"] }
+zeroize = "1.9.2"
 
 [dev-dependencies]
 tauri = { version = "2.13", features = ["test"] }

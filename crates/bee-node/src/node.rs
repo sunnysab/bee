@@ -259,6 +259,7 @@ pub struct Node {
     pub(crate) multicast: Option<Box<multicast::State>>,
     pub(crate) output: Bucket,
     pub(crate) path_runtime: PathPolicyRuntime,
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) transport_status: Option<crate::status::TransportStatusResponse>,
     pub stats: Stats,
     pub(crate) telemetry: std::sync::Arc<telemetry::Registry>,

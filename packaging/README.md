@@ -121,13 +121,13 @@ modinfo -F sig_hashalgo bee_dco
 
 ## 下载发布包
 
-发布资产位于私有仓库 `sunnysab/bee`，需要有仓库访问权限的 GitHub 凭据：先执行 `gh auth login`，或设置 `GH_TOKEN` 环境变量。下载可用的软件包：
+发布资产位于 GitHub 仓库 `sunnysab/bee` 的 Releases。下载对应版本的软件包：
 
 ```sh
-gh release download v0.1.0 -R sunnysab/bee -p '*.deb' -p '*.pkg.tar.zst'
+gh release download v0.4.0 -R sunnysab/bee -p '*.deb' -p '*.pkg.tar.zst'
 ```
 
-v0.1.0 只提供软件包，不再提供裸二进制资产；重打包时从对应架构的软件包中提取并校验二进制。arm64 Debian 包由 musl 静态二进制和 Debian 软件包文件手工组装，尚未在 arm64 上安装验证。
+发布包只提供软件包，不提供裸二进制资产；重打包时从对应架构的软件包中提取并校验二进制。arm64 Debian 包由 musl 静态二进制和 Debian 软件包文件手工组装，打包步骤见[在 Linux 上交叉打包 ARM64 CLI](../docs/development.md#在-linux-上交叉打包-arm64-cli)。
 
 ## Arch Linux
 
