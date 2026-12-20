@@ -36,13 +36,15 @@ name = "recovery"
 required-features = ["test-harness"]
 
 [features]
+default = ["telemetry"]
+telemetry = []
 connectivity = ["dep:zeroize"]
 connectivity-dht = ["dep:mainline", "connectivity"]
 connectivity-mapping = ["connectivity", "dep:portmapper"]
 test-harness = ["bee-local-config/test-harness"]
 fuzzing = ["connectivity"]
 isolated-kernel-fixture = ["bee-core/isolated-kernel-fixture"]
-otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
+otel = ["telemetry", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
 
 [dependencies]
 bee-platform = { path = "../bee-platform" }

@@ -50,7 +50,7 @@ bash scripts/check.sh
 
 检查脚本覆盖格式、Clippy、默认和全 feature 测试、裁剪默认 feature 的 CLI、独立 fuzz workspace、shell 语法与生产二进制的命令表。[CI](../.github/workflows/rust.yml) 检查连通性 feature 组合，并提供独立 loopback 环境。行为修改优先运行受影响 crate 或测试目标；需要真实 TUN、跨网络或网关的用例独立运行。
 
-默认构建启用 `connectivity`、`connectivity-dht`、`connectivity-mapping`；`otel` 按需启用。构建测试工具时单独启用 `test-harness`，不要发布这份二进制：
+默认构建启用 `connectivity`、`connectivity-dht`、`connectivity-mapping`、`telemetry`；关闭 `telemetry` 后（例如 `cargo build -p bee-cli --no-default-features`）保留 `telemetry` 的公共类型和快照形状，但计数器、采样与 OTel 导出均不编译，`Registry` 使用零开销空实现并报告零值。`otel` 按需启用并隐含 `telemetry`。构建测试工具时单独启用 `test-harness`，不要发布这份二进制：
 
 ```bash
 cargo build -p bee-cli --features test-harness --locked

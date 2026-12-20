@@ -238,7 +238,7 @@ bee member stop --socket '\\.\pipe\<配置中的管道名>'
 
 Windows 上可用 `bee doctor --config C:\path\to\member.toml` 读取受保护的成员配置、核对身份与票据材料并查询运行状态；没有 `--instance` 注册表。`--only dataplane` 按运行状态中的 `mode` 和 Wintun `applied` 字段报告 userspace 或 host 模式。
 
-Windows 成员与 Linux 使用相同的 `[statistics]` 配置和本地 `statistics` 控制响应，公共客户端 `observability().statistics()` 与本地控制协议可读取固定形状的计数快照。`mode = "off"`、`"builtin"` 和 `"otel"` 与其他平台一致；`otel` 需要构建时启用 `otel` feature，并配置经过校验的 `http://` Collector 基地址。`bee member show`、`bee member stats` 及 `bee.stats.v1` 文档在 Windows 同样可用；Windows 状态暂不报告 `bridge` 明细、`mesh.udp_sockets` 和 PMTU 明细，相关字段保持为空或省略。
+Windows 成员与 Linux 使用相同的 `[statistics]` 配置和本地 `statistics` 控制响应，公共客户端 `observability().statistics()` 与本地控制协议可读取固定形状的计数快照。`mode = "off"`、`"builtin"` 和 `"otel"` 与其他平台一致；本地采集需要构建时启用 `telemetry` feature（默认启用），关闭后配置仍可解析但所有计数为零；`otel` 还要求启用 `otel` feature，并配置经过校验的 `http://` Collector 基地址。`bee member show`、`bee member stats` 及 `bee.stats.v1` 文档在 Windows 同样可用；Windows 状态暂不报告 `bridge` 明细、`mesh.udp_sockets` 和 PMTU 明细，相关字段保持为空或省略。
 
 Windows `host` 模式支持本机与本网成员通信，也可通过指定的 Linux 网关访问已授权的跨网前缀：IPv4 使用 RFC 1918 地址，IPv6 使用 ULA，使用从治理视图确认的 `/32`、`/128`，MTU 为 1280。`tun.applied` 显示已回读确认的配置版本和设备代次，初次配置或撤路时可为空；发送环满时丢弃整包并累加 `tun.ring_full_drops`。可用本地命名管道或 Ctrl+C、Ctrl+Break 正常停止。Windows 不支持 Linux `--policy`、`host_config`、LAN 转发、NAT、Guest、Service 代理、跨网网关转发或 raw socket；可在操作系统防火墙中按应用、接口、端口配置访问范围。
 

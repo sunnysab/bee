@@ -765,7 +765,7 @@ pub(super) fn diagnostic_fixture() -> (Discovery, Worker) {
         pending_announce: None,
         approval: None,
         permit_epoch: Arc::clone(&permit_epoch),
-        telemetry: Arc::new(crate::telemetry::Registry::default()),
+        telemetry: Arc::new(crate::telemetry::Registry::new(true)),
         #[cfg(feature = "connectivity-mapping")]
         forced: false,
         #[cfg(feature = "connectivity-mapping")]

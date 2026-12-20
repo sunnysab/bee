@@ -8,13 +8,16 @@ description = "Bee 建网、成员入网、运行和本地管理接口"
 repository.workspace = true
 
 [features]
+default = ["telemetry"]
+telemetry = ["bee-node/telemetry"]
+otel = ["telemetry", "bee-node/otel"]
 connectivity = ["bee-node/connectivity", "bee-provision/connectivity"]
 connectivity-dht = ["connectivity", "bee-node/connectivity-dht", "bee-provision/connectivity-dht"]
 
 [dependencies]
 bee-core = { path = "../bee-core" }
 bee-local-config = { path = "../bee-local-config" }
-bee-node = { path = "../bee-node" }
+bee-node = { path = "../bee-node", default-features = false }
 bee-provision = { path = "../bee-provision" }
 serde.workspace = true
 serde_json.workspace = true

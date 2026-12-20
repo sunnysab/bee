@@ -12,20 +12,21 @@ name = "bee"
 path = "src/main.rs"
 
 [features]
-# The shipping `bee` binary carries connectivity, DHT and port mapping by default: a member
-# that cannot discover or be reached is not a usable member, so the production entry point
-# builds them in unless a caller explicitly strips features.
-default = ["connectivity", "connectivity-dht", "connectivity-mapping"]
+# The shipping `bee` binary carries connectivity, DHT, port mapping and local telemetry by
+# default: a member that cannot discover or be reached is not a usable member, and removing a
+# feature requires an explicit strip by the caller.
+default = ["connectivity", "connectivity-dht", "connectivity-mapping", "telemetry"]
 connectivity = ["bee/connectivity"]
 connectivity-dht = ["connectivity", "bee/connectivity-dht"]
 connectivity-mapping = ["bee-node/connectivity-mapping"]
+telemetry = ["bee/telemetry", "bee-node/telemetry"]
 test-harness = ["bee-node/test-harness"]
 isolated-kernel-fixture = ["bee-node/isolated-kernel-fixture"]
-otel = ["bee-node/otel"]
+otel = ["telemetry", "bee-node/otel"]
 
 [dependencies]
-bee = { path = "../bee" }
-bee-node = { path = "../bee-node" }
+bee = { path = "../bee", default-features = false }
+bee-node = { path = "../bee-node", default-features = false }
 bee-core = { path = "../bee-core" }
 bee-local-config = { path = "../bee-local-config" }
 bee-platform = { path = "../bee-platform" }
@@ -41,7 +42,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
-bee-node = { path = "../bee-node", features = ["test-harness"] }
+bee-node = { path = "../bee-node", default-features = false, features = ["test-harness"] }
 mainline = { path = "../../vendor/mainline", default-features = false, features = ["async", "node"] }
 
 [target.'cfg(unix)'.dev-dependencies]

@@ -8,7 +8,12 @@
 //! that already saw collection enabled may finish after it is turned off. The switch never touches
 //! the Node/Path safety budgets or the accounting `Node::Stats` already keeps.
 //! It also never resets accumulated history, so re-enabling continues from the old totals.
+//!
+//! The collection tables, sampling and exporters compile only with the `telemetry` Cargo feature.
+//! Without it the label and snapshot types remain available with a zero-cost no-op registry so
+//! status encodings and callers stay compatible.
 use bee_core::transport::TransportKind;
+#[cfg(feature = "telemetry")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 macro_rules! metric_labels {
@@ -525,6 +530,7 @@ mod counters_serde {
     }
 }
 
+#[cfg(feature = "telemetry")]
 #[derive(Default)]
 struct Histogram {
     buckets: [AtomicU64; BUCKETS],
@@ -532,6 +538,7 @@ struct Histogram {
     sum_us: AtomicU64,
 }
 
+#[cfg(feature = "telemetry")]
 impl Histogram {
     fn observe(&self, value_us: u64) {
         saturating_add(&self.count, 1);
@@ -548,6 +555,7 @@ impl Histogram {
     }
 }
 
+#[cfg(feature = "telemetry")]
 #[derive(Default)]
 struct TransportTotals {
     tx_packets: AtomicU64,
@@ -556,6 +564,7 @@ struct TransportTotals {
     rx_bytes: AtomicU64,
 }
 
+#[cfg(feature = "telemetry")]
 impl TransportTotals {
     fn snapshot(&self) -> TransportSnapshot {
         TransportSnapshot {
@@ -569,6 +578,7 @@ impl TransportTotals {
 
 /// Fixed-size, lock-free local registry. Counter writes are relaxed atomics; switch transitions
 /// use a coherent atomic fingerprint and are deliberately not a cross-field transaction.
+#[cfg(feature = "telemetry")]
 pub struct Registry {
     collection_state: AtomicU64,
     counters: [AtomicU64; Counter::COUNT],
@@ -581,11 +591,13 @@ pub struct Registry {
     transports: [TransportTotals; TRANSPORTS],
 }
 
+#[cfg(feature = "telemetry")]
 const _: () = assert!(
     std::mem::size_of::<Registry>() <= MEMORY_BOUND,
     "the telemetry table must stay inside MEMORY_BOUND"
 );
 
+#[cfg(feature = "telemetry")]
 impl Registry {
     pub fn new(enabled: bool) -> Self {
         Self {
@@ -802,6 +814,7 @@ impl Registry {
     }
 }
 
+#[cfg(feature = "telemetry")]
 impl Default for Registry {
     /// Collection is on by default; an operator turns it off explicitly.
     fn default() -> Self {
@@ -809,6 +822,76 @@ impl Default for Registry {
     }
 }
 
+#[cfg(not(feature = "telemetry"))]
+#[derive(Default)]
+pub struct Registry;
+
+#[cfg(not(feature = "telemetry"))]
+impl Registry {
+    pub fn new(_enabled: bool) -> Self {
+        Self
+    }
+
+    pub fn enabled(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn collection_state(&self) -> u64 {
+        0
+    }
+
+    pub fn set_enabled(&self, _enabled: bool) {}
+
+    pub fn add(&self, _counter: Counter, _value: u64) {}
+
+    pub fn set_counter(&self, _counter: Counter, _value: u64) {}
+
+    pub fn set(&self, _gauge: Gauge, _value: u64) {}
+
+    pub fn record_drop(&self, _reason: &str) {}
+
+    pub fn record_drop_count(&self, _reason: &str, _count: u64) {}
+
+    pub fn record_drop_class(&self, _class: DropReason, _count: u64) {}
+
+    pub fn record_mapping_failure(&self, _code: &str) {}
+
+    pub fn record_mapping_failure_count(&self, _code: &str, _count: u64) {}
+
+    pub fn record_mapping_class(&self, _class: MappingFailure, _count: u64) {}
+
+    pub fn record_lookup_result(&self, _count: usize) {}
+
+    pub fn observe(&self, _kind: HistogramKind, _value_us: u64) {}
+
+    pub fn tx(&self, _kind: TransportKind, _bytes: usize, _complete: bool) {}
+
+    pub fn rx(&self, _kind: TransportKind, _bytes: usize) {}
+
+    pub fn tcp_enqueue(&self, _bytes: usize) {}
+
+    pub fn delivered(&self, _bytes: usize) {}
+
+    pub fn set_claims(&self, _counts: [u64; 8]) {}
+
+    pub fn snapshot(&self, wall: u64, now_ms: u64) -> Snapshot {
+        Snapshot {
+            enabled: false,
+            event_time: wall,
+            monotonic_ms: now_ms,
+            counters: [0; Counter::COUNT],
+            gauges: [0; Gauge::COUNT],
+            drops: [0; DropReason::COUNT],
+            mapping_failures: [0; MappingFailure::COUNT],
+            lookup_results: [0; LookupSize::COUNT],
+            claims: [0; 8],
+            histograms: [HistogramSnapshot::default(); HistogramKind::COUNT],
+            transports: [TransportSnapshot::default(); TRANSPORTS],
+        }
+    }
+}
+
+#[cfg(feature = "telemetry")]
 fn bucket(value_us: u64) -> usize {
     BOUNDS_US
         .iter()
@@ -817,6 +900,7 @@ fn bucket(value_us: u64) -> usize {
 }
 
 /// `AtomicU64::fetch_add` wraps on overflow in every build; telemetry counters must saturate.
+#[cfg(feature = "telemetry")]
 fn saturating_add(atom: &AtomicU64, value: u64) {
     let mut current = atom.load(Ordering::Relaxed);
     loop {
@@ -828,6 +912,7 @@ fn saturating_add(atom: &AtomicU64, value: u64) {
     }
 }
 
+#[cfg(feature = "telemetry")]
 fn monotone_max(atom: &AtomicU64, value: u64) {
     let mut current = atom.load(Ordering::Relaxed);
     while value > current {
@@ -838,7 +923,7 @@ fn monotone_max(atom: &AtomicU64, value: u64) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "telemetry"))]
 mod switch_tests {
     use super::*;
 
@@ -868,15 +953,15 @@ mod switch_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", feature = "telemetry"))]
 mod benchmark;
 pub(crate) mod config;
-#[cfg(test)]
+#[cfg(all(test, feature = "telemetry"))]
 mod integration;
 mod node;
-#[cfg(feature = "otel")]
+#[cfg(all(feature = "telemetry", feature = "otel"))]
 pub mod otel;
-#[cfg(test)]
+#[cfg(all(test, feature = "telemetry"))]
 mod tests;
 
 /// 本地控制接口的统计响应；不同平台只追加各自的事件列表。

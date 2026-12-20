@@ -373,7 +373,7 @@ impl Node {
             #[cfg(any(target_os = "linux", windows))]
             transport_status: None,
             stats: Stats::default(),
-            telemetry: std::sync::Arc::new(telemetry::Registry::default()),
+            telemetry: std::sync::Arc::new(telemetry::Registry::new(true)),
             telemetry_at: 0,
             telemetry_pending_since: None,
         })

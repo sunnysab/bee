@@ -1378,7 +1378,7 @@ fn root_plane(lab: &Lab, root: Identity, name: &str) -> (Plane, PathBuf) {
         Some(root),
         WALL,
         0,
-        Arc::new(crate::telemetry::Registry::default()),
+        Arc::new(crate::telemetry::Registry::new(true)),
     )
     .unwrap();
     (plane, path)
@@ -1514,7 +1514,7 @@ fn pending_proposals_survive_missing_peers_and_are_retried_without_a_signer() {
         None,
         WALL,
         0,
-        Arc::new(crate::telemetry::Registry::default()),
+        Arc::new(crate::telemetry::Registry::new(true)),
     )
     .unwrap();
     let operation = op(&root, 1, member(lab.nodes[0].id()), vec![]);
