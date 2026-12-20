@@ -3787,6 +3787,187 @@ priority = 5200";
     ///
     #[test]
     #[ignore = "requires root and a fresh unshare --net namespace with /dev/net/tun"]
+    fn peering_policy_kernel_rules_prefer_main_and_clean_up() {
+        let parent = std::env::var("BEE_TEST_PARENT_NETNS").unwrap();
+        assert_ne!(
+            parent,
+            std::fs::read_link("/proc/self/ns/net")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        let ip = |args: &[&str]| {
+            let output = Command::new(ip_path())
+                .env_clear()
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        let config = Config::parse(
+            b"tun_name = 'bee0'\nallowed_prefixes = ['10.7.0.0/16', '10.99.0.0/16']\n\
+              [peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 32768\n",
+        )
+        .unwrap();
+        let deadline = || Instant::now() + super::super::TIMEOUT;
+        let sources = BTreeSet::from([CidrPrefix::new("10.7.0.0".parse().unwrap(), 16).unwrap()]);
+        let imports = BTreeSet::from([CidrPrefix::new("10.99.0.0".parse().unwrap(), 16).unwrap()]);
+
+        ip(&["-4", "rule", "add", "pref", "10000", "table", "main"]);
+        let (mut resource, file) =
+            Resource::create(config, bee_core::packetizer::DEFAULT_INNER_MTU, deadline()).unwrap();
+        assert_eq!(
+            failure(resource.sync_peering_rules(&sources, &imports, deadline())),
+            "PolicyRuleConflict"
+        );
+        ip(&["-4", "rule", "del", "pref", "10000", "table", "main"]);
+
+        ip(&["link", "set", "dev", "bee0", "up"]);
+        ip(&["link", "add", "dummy0", "type", "dummy"]);
+        ip(&["addr", "add", "10.7.0.2/32", "dev", "dummy0"]);
+        ip(&["link", "set", "dev", "dummy0", "up"]);
+        ip(&["route", "add", "10.99.0.2/32", "dev", "dummy0"]);
+        ip(&[
+            "route",
+            "add",
+            "10.99.0.0/16",
+            "dev",
+            "bee0",
+            "table",
+            "100",
+        ]);
+
+        resource
+            .sync_peering_rules(&sources, &imports, deadline())
+            .unwrap();
+        assert_eq!(resource.owned_policy_rules.len(), 2);
+        let rules: Value = serde_json::from_slice(&ip(&["-j", "-4", "rule", "show"])).unwrap();
+        let entries = rules.as_array().unwrap();
+        let has = |priority: u64, key: &str, value: &str| {
+            entries.iter().any(|entry| {
+                entry["priority"].as_u64() == Some(priority)
+                    && entry["protocol"].as_str() == Some("66")
+                    && entry["table"].as_str() == Some("100")
+                    && entry[key].as_str() == Some(value)
+            })
+        };
+        assert!(has(10000, "src", "10.7.0.0"), "{rules}");
+        assert!(has(32768, "dst", "10.99.0.0"), "{rules}");
+        // Use a bound local A source to exercise both the source rule and the fallback table.
+        assert!(
+            String::from_utf8(ip(&["route", "get", "10.99.9.9"]))
+                .unwrap()
+                .contains("dev bee0"),
+            "fallback peering table must be used when main has no route"
+        );
+        assert!(
+            String::from_utf8(ip(&["route", "get", "10.99.2.2"]))
+                .unwrap()
+                .contains("dev bee0"),
+            "fallback peering table must be reached after main misses"
+        );
+        assert!(
+            String::from_utf8(ip(&["route", "get", "10.99.0.2"]))
+                .unwrap()
+                .contains("dev dummy0"),
+            "main member route must precede the peering fallback"
+        );
+        assert!(
+            String::from_utf8(ip(&["route", "get", "10.99.0.2", "from", "10.7.0.2"]))
+                .unwrap()
+                .contains("dev bee0"),
+            "A source rule must select the private peering table"
+        );
+
+        resource
+            .sync_peering_rules(&BTreeSet::new(), &BTreeSet::new(), deadline())
+            .unwrap();
+        let rules: Value = serde_json::from_slice(&ip(&["-j", "-4", "rule", "show"])).unwrap();
+        assert!(
+            !rules
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["protocol"].as_str() == Some("66")),
+            "policy rules must be removed with the mapping: {rules}"
+        );
+        drop(file);
+        drop(resource);
+    }
+
+    #[test]
+    #[ignore = "requires root and a fresh unshare --net namespace with /dev/net/tun"]
+    fn peering_policy_routes_materialize_validate_and_fence() {
+        use crate::routes::{Desired, Routes};
+        let parent = std::env::var("BEE_TEST_PARENT_NETNS").unwrap();
+        assert_ne!(
+            parent,
+            std::fs::read_link("/proc/self/ns/net")
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        let config = Config::parse(
+            b"tun_name = 'bee0'\nallowed_prefixes = ['10.7.0.0/16', '10.99.0.0/16']\n\
+              [peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 32768\n",
+        )
+        .unwrap();
+        let (resource, file) = Resource::create(
+            config,
+            bee_core::packetizer::DEFAULT_INNER_MTU,
+            Instant::now() + super::super::TIMEOUT,
+        )
+        .unwrap();
+        let mut routes = Routes::host(resource);
+        let desired = Desired {
+            version: 1,
+            addresses: BTreeSet::from(["10.99.0.2".parse().unwrap()]),
+            routes: prefixes(&["10.99.0.1/32"]),
+            peering_routes: prefixes(&["10.7.0.0/16"]),
+            peering_sources: prefixes(&["10.99.0.0/16"]),
+            masquerade: BTreeSet::new(),
+            forward: false,
+        };
+        let endpoints = BTreeSet::new();
+        let deadline = || Instant::now() + super::super::TIMEOUT;
+        routes.apply_host(&desired, &endpoints, deadline()).unwrap();
+        let check = routes.host_check(&endpoints).unwrap();
+        assert!(check.run(deadline()).unwrap());
+        let rules: Value = serde_json::from_slice(
+            &Command::new(ip_path())
+                .env_clear()
+                .args(["-j", "-4", "rule", "show"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            rules.as_array().unwrap().iter().any(|entry| {
+                entry["priority"] == 10000 && entry["table"] == "100" && entry["protocol"] == "66"
+            }),
+            "{rules}"
+        );
+        assert!(
+            rules.as_array().unwrap().iter().any(|entry| {
+                entry["priority"] == 32768 && entry["table"] == "100" && entry["protocol"] == "66"
+            }),
+            "{rules}"
+        );
+        routes.fence_host(deadline()).unwrap();
+        let check = routes.host_check(&endpoints).unwrap();
+        assert!(check.run(deadline()).unwrap());
+        drop(file);
+        routes.close_host().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires root and a fresh unshare --net namespace with /dev/net/tun"]
     fn gateway_installs_and_removes_the_nat_table() {
         let parent = std::env::var("BEE_TEST_PARENT_NETNS").unwrap();
         assert_ne!(
