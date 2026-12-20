@@ -504,6 +504,7 @@ def main():
                 if line.startswith(
                     (
                         "AUTOLOAD_READY ",
+                        "UNPRIV_REPLY ",
                         "MODULE_AUTOLOADED ",
                         "BOUND ",
                         "KERNEL_DATA ",

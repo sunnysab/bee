@@ -4,8 +4,9 @@
 由 kernel-dco/qemu-endpoint.py 注入客体并作为 init 启动。客体按内核命令行中的
 `bee.role=a` 或 `bee.role=b` 选择角色，在同一个隔离客体内核中分别创建
 192.0.2.1/192.0.2.2 外层地址、10.95.0.1/10.95.0.2 内层地址，先把 bee_dco 及其
-依赖安装到模块目录并运行 depmod，再启动真实成员进程触发内核自动加载，执行双向
-UDP 回显并核对内核数据和 bee0 统计，最后停止成员、卸载模块并关机。
+依赖安装到模块目录并运行 depmod，先验证无特权进程查询 Generic Netlink family 会
+触发内核自动加载，卸载后再由真实成员进程的配置重载触发自动加载，执行双向 UDP
+回显并核对内核数据和 bee0 统计，最后停止成员、卸载模块并关机。
 
 宿主脚本负责准备 /lab/{a,b} 成员材料和模块文件。脚本只依赖客体 Python 标准库中
 json、os、socket、subprocess、sys、time 模块。
@@ -61,6 +62,46 @@ def prepare_modprobe_tools():
         path = f"/usr/bin/{name}"
         if not os.path.lexists(path):
             os.symlink("kmod", path)
+
+
+def wait_missing(path, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not os.path.exists(path):
+            return
+        time.sleep(0.03)
+    raise RuntimeError(f"unexpected {path}")
+
+
+def unprivileged_autoload_probe():
+    script = r"""
+import os, socket, struct, sys
+os.setgid(65534)
+os.setuid(65534)
+name = b"bee_dco\0"
+attr = struct.pack("HH", len(name) + 4, 2) + name
+genl = struct.pack("BBH", 3, 1, 0) + attr
+header = struct.pack("IHHII", 16 + len(genl), 16, 1, 1, 0)
+sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16)
+sock.bind((0, 0))
+sock.settimeout(5)
+sock.send(header + genl)
+reply = sock.recv(4096)
+if len(reply) <= 20:
+    raise SystemExit("empty generic netlink family reply")
+print("UNPRIV_REPLY", len(reply), flush=True)
+"""
+    result = subprocess.run(
+        [sys.executable, "-S", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"unprivileged family query failed: rc={result.returncode} stderr={result.stderr[:600]} stdout={result.stdout[:300]}"
+        )
+    return result.stdout.strip()
 
 
 def wait_path(path, timeout=3.0):
@@ -285,10 +326,18 @@ def main():
         raise RuntimeError("bee_dco loaded before kernel selection")
     print("AUTOLOAD_READY", role, alias, flush=True)
 
+    print("UNPRIV_AUTOLOAD_QUERY", unprivileged_autoload_probe(), flush=True)
+    wait_path("/sys/module/bee_dco")
+    wait_path("/sys/class/net/bee0")
+    print("MODULE_AUTOLOADED", role, "unprivileged", flush=True)
+    run("rmmod", "bee_dco")
+    wait_missing("/sys/module/bee_dco")
+    wait_missing("/sys/class/net/bee0")
+
     reload_kernel(role)
     wait_path("/sys/class/net/bee0")
     if not os.path.exists("/sys/module/bee_dco"):
-        raise RuntimeError("bee_dco was not autoloaded by family probe")
+        raise RuntimeError("bee_dco was not autoloaded by member reload")
     run("ip", "link", "set", "bee0", "up", "mtu", "1156")
     run("ip", "addr", "add", f"{inner}/24", "dev", "bee0")
     print("MODULE_AUTOLOADED", role, flush=True)
