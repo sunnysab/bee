@@ -67,7 +67,7 @@ fn render_policy(
         table["fallback_priority"] = toml_edit::value(i64::from(routing.fallback_priority));
         bee_local_config::toml_config::comment_section(
             &mut table,
-            "本实例私有 peering 路由表与源/回退规则起始优先级。",
+            "本实例私有 peering 路由表、源规则带与目的规则带起始优先级。",
         );
         document["peering_routing"] = toml_edit::Item::Table(table);
     }
@@ -388,7 +388,7 @@ mod tests {
         let routing = opts.peering_routing.unwrap();
         assert_eq!(routing.table, 100);
         assert_eq!(routing.source_priority, 10000);
-        assert_eq!(routing.fallback_priority, 32768);
+        assert_eq!(routing.fallback_priority, 10256);
         let bytes =
             render_policy(&opts.tun_name, &opts.prefixes, &opts.coexist, Some(routing)).unwrap();
         policy::Config::parse(&bytes).unwrap();
@@ -400,11 +400,11 @@ mod tests {
         );
         assert_eq!(
             document["peering_routing"]["fallback_priority"].as_integer(),
-            Some(32768)
+            Some(10256)
         );
         let custom = Options::new("/etc/bee/host.toml".into(), None, vec![], &[])
             .unwrap()
-            .with_peering_routing(Some(200), Some(11000), Some(33000))
+            .with_peering_routing(Some(200), Some(11000), Some(22000))
             .unwrap();
         let bytes = render_policy(
             &custom.tun_name,
@@ -421,7 +421,7 @@ mod tests {
         );
         assert_eq!(
             document["peering_routing"]["fallback_priority"].as_integer(),
-            Some(33000)
+            Some(22000)
         );
     }
 

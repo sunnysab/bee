@@ -560,6 +560,7 @@ struct PeeringRule {
     priority: u32,
     selector: PeeringSelector,
     table: u32,
+    suppress_prefixlen: Option<u8>,
 }
 
 impl PeeringRule {
@@ -575,7 +576,7 @@ impl PeeringRule {
             PeeringSelector::Source(prefix) => ("from", prefix),
             PeeringSelector::Destination(prefix) => ("to", prefix),
         };
-        [
+        let mut args: Vec<String> = [
             self.family(),
             "rule",
             action,
@@ -584,12 +585,18 @@ impl PeeringRule {
             selector,
             &prefix.to_string(),
             "lookup",
-            &self.table.to_string(),
-            "protocol",
-            &PEERING_RULE_PROTOCOL.to_string(),
         ]
         .map(str::to_owned)
-        .to_vec()
+        .to_vec();
+        if let Some(suppress) = self.suppress_prefixlen {
+            args.extend(
+                ["main", "suppress_prefixlength", &suppress.to_string()].map(str::to_owned),
+            );
+        } else {
+            args.push(self.table.to_string());
+        }
+        args.extend(["protocol", &PEERING_RULE_PROTOCOL.to_string()].map(str::to_owned));
+        args
     }
 }
 
@@ -608,13 +615,22 @@ fn peering_rules(
             priority: routing.source_priority + index as u32,
             selector: PeeringSelector::Source(prefix),
             table: routing.table,
+            suppress_prefixlen: None,
         });
     }
     for (index, prefix) in imports.iter().copied().enumerate() {
+        let priority = routing.fallback_priority + (index as u32) * 2;
         rules.insert(PeeringRule {
-            priority: routing.fallback_priority + index as u32,
+            priority,
+            selector: PeeringSelector::Destination(prefix),
+            table: 254,
+            suppress_prefixlen: Some(0),
+        });
+        rules.insert(PeeringRule {
+            priority: priority + 1,
             selector: PeeringSelector::Destination(prefix),
             table: routing.table,
+            suppress_prefixlen: None,
         });
     }
     rules
@@ -1458,7 +1474,8 @@ fn reserved_policy_priority(routing: PeeringRouting, priority: u32) -> bool {
         .min(32766);
     let fallback_end = routing
         .fallback_priority
-        .saturating_add(MAX_PEERING_RULES as u32);
+        .saturating_add(MAX_PEERING_RULES as u32)
+        .min(32766);
     (routing.source_priority..source_end).contains(&priority)
         || (routing.fallback_priority..fallback_end).contains(&priority)
 }
@@ -1518,7 +1535,7 @@ fn peering_rule_matches(
         matches!(
             key.as_str(),
             "priority" | "src" | "srclen" | "dst" | "dstlen" | "table" | "protocol"
-        )
+        ) || (key == "suppress_prefixlen" && rule.suppress_prefixlen.is_some())
     }) {
         return Ok(false);
     }
@@ -1527,9 +1544,14 @@ fn peering_rule_matches(
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
         .ok_or_else(malformed)?;
+    let suppress = match entry.get("suppress_prefixlen") {
+        Some(value) => value.as_u64().and_then(|value| u8::try_from(value).ok()),
+        None => None,
+    };
     if priority != rule.priority
         || rule_table(entry)? != Some(rule.table)
         || rule_protocol(entry) != Some(u32::from(PEERING_RULE_PROTOCOL))
+        || suppress != rule.suppress_prefixlen
         || entry.get("action").is_some()
     {
         return Ok(false);
@@ -1603,58 +1625,90 @@ fn present_policy_rules(
 
 fn check_peering_rule_args(config: &Config, args: &[String]) -> Result<()> {
     let text = args.iter().map(String::as_str).collect::<Vec<_>>();
-    let [
-        family @ ("-4" | "-6"),
-        "rule",
-        "add" | "del",
-        "pref",
-        priority,
-        selector @ ("from" | "to"),
-        prefix,
-        "lookup",
-        table,
-        "protocol",
-        protocol,
-    ] = text.as_slice()
-    else {
-        return Err(refused());
-    };
     let routing = config
         .peering_routing
         .ok_or(Error::Host(HostError::PolicyRoutingUnconfigured))?;
-    let prefix = route_prefix(family, prefix)?;
-    let priority: u32 = priority.parse().map_err(|_| refused())?;
-    let table: u32 = table.parse().map_err(|_| refused())?;
-    if prefix.is_default() {
-        return Err(refused());
-    }
-    let family_matches = (*family == "-4") == prefix.addr().is_ipv4();
-    let priority_kind_matches = match *selector {
-        "from" => {
-            priority >= routing.source_priority
-                && priority
-                    < routing
-                        .source_priority
-                        .saturating_add(MAX_PEERING_RULES as u32)
-                        .min(32766)
-        }
-        "to" => {
-            priority >= routing.fallback_priority
-                && priority
-                    < routing
-                        .fallback_priority
-                        .saturating_add(MAX_PEERING_RULES as u32)
-        }
-        _ => false,
+    let fallback_start = routing.fallback_priority;
+    let fallback_end = fallback_start
+        .saturating_add(MAX_PEERING_RULES as u32)
+        .min(32766);
+    let valid = |family: &str,
+                 priority: u32,
+                 prefix: CidrPrefix,
+                 table: u32,
+                 parent: bool,
+                 protocol: &str| {
+        !prefix.is_default()
+            && (family == "-4") == prefix.addr().is_ipv4()
+            && protocol.parse::<u16>().ok() == Some(PEERING_RULE_PROTOCOL)
+            && match (parent, table) {
+                (false, _) if table == routing.table => {
+                    (routing.source_priority
+                        ..routing
+                            .source_priority
+                            .saturating_add(MAX_PEERING_RULES as u32)
+                            .min(32766))
+                        .contains(&priority)
+                        || (fallback_start..fallback_end).contains(&priority)
+                }
+                (true, 254) => (fallback_start..fallback_end).contains(&priority),
+                _ => false,
+            }
     };
-    if family_matches
-        && priority_kind_matches
-        && table == routing.table
-        && protocol.parse::<u16>().ok() == Some(PEERING_RULE_PROTOCOL)
-    {
-        Ok(())
-    } else {
-        Err(refused())
+    match text.as_slice() {
+        [
+            family @ ("-4" | "-6"),
+            "rule",
+            "add" | "del",
+            "pref",
+            priority,
+            selector @ ("from" | "to"),
+            prefix,
+            "lookup",
+            table,
+            "protocol",
+            protocol,
+        ] => {
+            let prefix = route_prefix(family, prefix)?;
+            let priority: u32 = priority.parse().map_err(|_| refused())?;
+            let table: u32 = table.parse().map_err(|_| refused())?;
+            let selected_source = *selector == "from";
+            if selected_source && !(routing.source_priority..fallback_start).contains(&priority) {
+                return Err(refused());
+            }
+            if !selected_source && !(fallback_start..fallback_end).contains(&priority) {
+                return Err(refused());
+            }
+            if valid(family, priority, prefix, table, false, protocol) {
+                Ok(())
+            } else {
+                Err(refused())
+            }
+        }
+        [
+            family @ ("-4" | "-6"),
+            "rule",
+            "add" | "del",
+            "pref",
+            priority,
+            "to",
+            prefix,
+            "lookup",
+            "main",
+            "suppress_prefixlength",
+            "0",
+            "protocol",
+            protocol,
+        ] => {
+            let prefix = route_prefix(family, prefix)?;
+            let priority: u32 = priority.parse().map_err(|_| refused())?;
+            if valid(family, priority, prefix, 254, true, protocol) {
+                Ok(())
+            } else {
+                Err(refused())
+            }
+        }
+        _ => Err(refused()),
     }
 }
 
@@ -3860,7 +3914,7 @@ priority = 5200";
         };
         let config = Config::parse(
             b"tun_name = 'bee0'\nallowed_prefixes = ['10.7.0.0/16', '10.99.0.0/16']\n\
-              [peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 32768\n",
+              [peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 10256\n",
         )
         .unwrap();
         let deadline = || Instant::now() + super::super::TIMEOUT;
@@ -3890,11 +3944,12 @@ priority = 5200";
             "table",
             "100",
         ]);
+        ip(&["route", "add", "default", "dev", "dummy0"]);
 
         resource
             .sync_peering_rules(&sources, &imports, deadline())
             .unwrap();
-        assert_eq!(resource.owned_policy_rules.len(), 2);
+        assert_eq!(resource.owned_policy_rules.len(), 3);
         let rules: Value = serde_json::from_slice(&ip(&["-j", "-4", "rule", "show"])).unwrap();
         let snapshot = resource.rule_snapshot("-4", deadline()).unwrap();
         assert_eq!(
@@ -3917,7 +3972,25 @@ priority = 5200";
             })
         };
         assert!(has(10000, "src", "10.7.0.0"), "{rules}");
-        assert!(has(32768, "dst", "10.99.0.0"), "{rules}");
+        assert!(
+            entries.iter().any(|entry| {
+                entry["priority"] == 10256
+                    && entry["protocol"] == "66"
+                    && entry["table"] == "main"
+                    && entry["dst"] == "10.99.0.0"
+                    && entry["suppress_prefixlen"] == 0
+            }),
+            "main preference rule must suppress the default route: {rules}"
+        );
+        assert!(
+            entries.iter().any(|entry| {
+                entry["priority"] == 10257
+                    && entry["protocol"] == "66"
+                    && entry["table"] == "100"
+                    && entry["dst"] == "10.99.0.0"
+            }),
+            "{rules}"
+        );
         // Use a bound local A source to exercise both the source rule and the fallback table.
         assert!(
             String::from_utf8(ip(&["route", "get", "10.99.9.9"]))
@@ -3936,6 +4009,12 @@ priority = 5200";
                 .unwrap()
                 .contains("dev dummy0"),
             "main member route must precede the peering fallback"
+        );
+        assert!(
+            String::from_utf8(ip(&["route", "get", "10.98.9.9"]))
+                .unwrap()
+                .contains("dev dummy0"),
+            "destinations outside imported prefixes still use the main default route"
         );
         assert!(
             String::from_utf8(ip(&["route", "get", "10.99.0.2", "from", "10.7.0.2"]))
@@ -3973,7 +4052,7 @@ priority = 5200";
         );
         let config = Config::parse(
             b"tun_name = 'bee0'\nallowed_prefixes = ['10.7.0.0/16', '10.99.0.0/16']\n\
-              [peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 32768\n",
+              [peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 10256\n",
         )
         .unwrap();
         let (resource, file) = Resource::create(
@@ -4016,7 +4095,16 @@ priority = 5200";
         );
         assert!(
             rules.as_array().unwrap().iter().any(|entry| {
-                entry["priority"] == 32768 && entry["table"] == "100" && entry["protocol"] == "66"
+                entry["priority"] == 10256
+                    && entry["table"] == "main"
+                    && entry["protocol"] == "66"
+                    && entry["suppress_prefixlen"] == 0
+            }),
+            "{rules}"
+        );
+        assert!(
+            rules.as_array().unwrap().iter().any(|entry| {
+                entry["priority"] == 10257 && entry["table"] == "100" && entry["protocol"] == "66"
             }),
             "{rules}"
         );
@@ -4097,7 +4185,7 @@ priority = 5200";
 [peering_routing]
 table = 100
 source_priority = 10000
-fallback_priority = 32768";
+fallback_priority = 10256";
 
     #[test]
     fn peering_rules_have_exact_argv_and_ownership_markers() {
@@ -4112,9 +4200,20 @@ fallback_priority = 32768";
             .find(|rule| matches!(rule.selector, PeeringSelector::Source(_)))
             .copied()
             .unwrap();
+        let preference = desired
+            .iter()
+            .find(|rule| {
+                matches!(rule.selector, PeeringSelector::Destination(_))
+                    && rule.suppress_prefixlen.is_some()
+            })
+            .copied()
+            .unwrap();
         let fallback = desired
             .iter()
-            .find(|rule| matches!(rule.selector, PeeringSelector::Destination(_)))
+            .find(|rule| {
+                matches!(rule.selector, PeeringSelector::Destination(_))
+                    && rule.suppress_prefixlen.is_none()
+            })
             .copied()
             .unwrap();
         assert_eq!(
@@ -4134,13 +4233,31 @@ fallback_priority = 32768";
             ])
         );
         assert_eq!(
+            preference.args("del"),
+            words(&[
+                "-4",
+                "rule",
+                "del",
+                "pref",
+                "10256",
+                "to",
+                "10.99.0.0/16",
+                "lookup",
+                "main",
+                "suppress_prefixlength",
+                "0",
+                "protocol",
+                "66",
+            ])
+        );
+        assert_eq!(
             fallback.args("del"),
             words(&[
                 "-4",
                 "rule",
                 "del",
                 "pref",
-                "32768",
+                "10257",
                 "to",
                 "10.99.0.0/16",
                 "lookup",
@@ -4150,6 +4267,7 @@ fallback_priority = 32768";
             ])
         );
         assert!(check_peering_rule_args(&config, &source.args("add")).is_ok());
+        assert!(check_peering_rule_args(&config, &preference.args("del")).is_ok());
         assert!(check_peering_rule_args(&config, &fallback.args("del")).is_ok());
         let mut wrong = source.args("add");
         wrong[8] = "101".to_owned();
@@ -4157,10 +4275,17 @@ fallback_priority = 32768";
             failure(check_peering_rule_args(&config, &wrong)),
             "CommandRefused"
         );
+        let mut wrong_suppress = preference.args("add");
+        wrong_suppress[10] = "1".to_owned();
+        assert_eq!(
+            failure(check_peering_rule_args(&config, &wrong_suppress)),
+            "CommandRefused"
+        );
         let snapshot = json!([
             {"priority": 0, "src": "all", "table": "local"},
             {"priority": 10000, "src": "10.97.0.0", "srclen": 16, "table": "100", "protocol": "66"},
-            {"priority": 32768, "src": "all", "dst": "10.99.0.0", "dstlen": 16, "table": "100", "protocol": "66"},
+            {"priority": 10256, "src": "all", "dst": "10.99.0.0", "dstlen": 16, "table": "main", "suppress_prefixlen": 0, "protocol": "66"},
+            {"priority": 10257, "src": "all", "dst": "10.99.0.0", "dstlen": 16, "table": "100", "protocol": "66"},
             {"priority": 5200, "src": "all", "fwmark": "0x80000", "fwmask": "0xff0000", "action": "prohibit"}
         ]);
         assert_eq!(
@@ -4189,6 +4314,17 @@ fallback_priority = 32768";
                 &BTreeSet::new(),
                 "-4",
                 &priority
+            )),
+            "PolicyRuleConflict"
+        );
+        let mut wrong_preference = snapshot.clone();
+        wrong_preference[2]["protocol"] = json!("65");
+        assert_eq!(
+            failure(policy_rules_present(
+                routing,
+                &desired,
+                "-4",
+                &wrong_preference
             )),
             "PolicyRuleConflict"
         );

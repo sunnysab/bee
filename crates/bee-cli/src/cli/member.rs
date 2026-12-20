@@ -106,7 +106,7 @@ pub(super) enum Command {
         /// 源规则起始优先级，默认 10000
         #[arg(long, value_name = "PRIORITY")]
         peering_source_priority: Option<u32>,
-        /// 目的回退规则起始优先级，默认 32768
+        /// 目的规则起始优先级，默认 10256，位于 main 之前
         #[arg(long, value_name = "PRIORITY")]
         peering_fallback_priority: Option<u32>,
         /// 宿主策略文件的绝对路径

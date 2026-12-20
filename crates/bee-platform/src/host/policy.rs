@@ -26,10 +26,10 @@ pub const MAX_COEXIST: usize = 8;
 /// 每个宿主实例最多生成多少条 peering 策略规则。
 pub const MAX_PEERING_RULES: usize = 256;
 pub const DEFAULT_PEERING_SOURCE_PRIORITY: u32 = 10000;
-pub const DEFAULT_PEERING_FALLBACK_PRIORITY: u32 = 32768;
+/// 每实例预留 `MAX_PEERING_RULES` 个源优先级，因此默认目的规则从 10000 + 256 开始。
+pub const DEFAULT_PEERING_FALLBACK_PRIORITY: u32 = 10256;
 /// `ip rule` 中 `main`、`default` 固定优先级之间的边界。
 const MAIN_RULE_PRIORITY: u32 = 32766;
-const DEFAULT_RULE_PRIORITY: u32 = 32767;
 /// 策略路由规则自带的标记协议号；删除前用它和完整选择器共同确认归属。
 pub const PEERING_RULE_PROTOCOL: u16 = 66;
 /// One link never needs more addresses, routes or endpoints than this.
@@ -199,29 +199,31 @@ pub fn check_peering_routing(routing: PeeringRouting, coexist: &[Coexist]) -> Re
     if !(1..=252).contains(&routing.table) {
         return Err(Error::Invalid(HOST_PEERING_TABLE));
     }
+    let source_end = routing
+        .source_priority
+        .checked_add(MAX_PEERING_RULES as u32)
+        .ok_or(Error::Invalid(HOST_PEERING_PRIORITY))?;
+    let fallback_end = routing
+        .fallback_priority
+        .checked_add(MAX_PEERING_RULES as u32)
+        .ok_or(Error::Invalid(HOST_PEERING_PRIORITY))?;
     if !(1..MAIN_RULE_PRIORITY).contains(&routing.source_priority)
-        || routing.fallback_priority <= DEFAULT_RULE_PRIORITY
-        || routing
-            .fallback_priority
-            .checked_add(MAX_PEERING_RULES as u32)
-            .is_none()
+        || routing.fallback_priority < source_end
+        || fallback_end > MAIN_RULE_PRIORITY
     {
         return Err(Error::Invalid(HOST_PEERING_PRIORITY));
     }
-    let reserved = routing
-        .source_priority
-        .saturating_add(MAX_PEERING_RULES as u32)
-        .min(MAIN_RULE_PRIORITY);
-    if coexist
-        .iter()
-        .any(|entry| (routing.source_priority..reserved).contains(&entry.priority))
-    {
+    if coexist.iter().any(|entry| {
+        (routing.source_priority..source_end).contains(&entry.priority)
+            || (routing.fallback_priority..fallback_end).contains(&entry.priority)
+    }) {
         return Err(Error::Invalid(HOST_PEERING_PRIORITY));
     }
     Ok(())
 }
 
-/// 每个实例的私有 peering 路由表及两条规则带的起始优先级。
+/// 每个实例的私有 peering 路由表、源规则带和目的规则带的起始优先级。
+/// 目的规则带为每个导入前缀生成一对规则：先查主表并抑制默认路由，再查私有表。
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PeeringRouting {
@@ -289,7 +291,15 @@ impl Config {
         let Some(routing) = self.peering_routing else {
             return Err(Error::Host(HostError::PolicyRoutingUnconfigured));
         };
-        if sources.len().saturating_add(imports.len()) > MAX_PEERING_RULES {
+        let destination_rules = imports
+            .len()
+            .checked_mul(2)
+            .ok_or(Error::Host(HostError::PolicyRuleLimit))?;
+        if sources
+            .len()
+            .checked_add(destination_rules)
+            .is_none_or(|count| count > MAX_PEERING_RULES)
+        {
             return Err(Error::Host(HostError::PolicyRuleLimit));
         }
         let source_end = routing
@@ -298,19 +308,15 @@ impl Config {
             .ok_or(Error::Invalid(HOST_PEERING_PRIORITY))?;
         let fallback_end = routing
             .fallback_priority
-            .checked_add(imports.len() as u32)
+            .checked_add(destination_rules as u32)
             .ok_or(Error::Invalid(HOST_PEERING_PRIORITY))?;
-        if source_end > MAIN_RULE_PRIORITY
-            || routing.fallback_priority <= DEFAULT_RULE_PRIORITY
-            || fallback_end == 0
-        {
+        if source_end > routing.fallback_priority || fallback_end > MAIN_RULE_PRIORITY {
             return Err(Error::Invalid(HOST_PEERING_PRIORITY));
         }
-        if self
-            .coexist
-            .iter()
-            .any(|entry| (routing.source_priority..source_end).contains(&entry.priority))
-        {
+        if self.coexist.iter().any(|entry| {
+            (routing.source_priority..source_end).contains(&entry.priority)
+                || (routing.fallback_priority..fallback_end).contains(&entry.priority)
+        }) {
             return Err(Error::Invalid(HOST_PEERING_PRIORITY));
         }
         for prefix in sources {
@@ -1451,7 +1457,7 @@ mod tests {
         let mut document = standard();
         document.extend_from_slice(
             format!(
-                "\n[peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 32768\n{extra}\n"
+                "\n[peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 10256\n{extra}\n"
             )
             .as_bytes(),
         );
@@ -1469,7 +1475,7 @@ mod tests {
             Some(PeeringRouting {
                 table: 100,
                 source_priority: 10000,
-                fallback_priority: 32768,
+                fallback_priority: 10256,
             })
         );
         assert_eq!(config.peering_table(), Some(100));
@@ -1485,7 +1491,7 @@ mod tests {
         };
         for table in [0, 253, 254, 255, 256, u32::MAX] {
             assert_eq!(
-                code(Config::parse(&with_fields(table, 10000, 32768, ""))),
+                code(Config::parse(&with_fields(table, 10000, 10256, ""))),
                 HOST_PEERING_TABLE,
                 "{table}"
             );
@@ -1494,25 +1500,34 @@ mod tests {
             code(Config::parse(&with_fields(
                 100,
                 10000,
-                32768,
+                10256,
                 "unknown = 1"
             ))),
             HOST_CONFIG_JSON
         );
-        for (source, fallback) in [(0, 32768), (32766, 32768), (10000, 32767), (10000, 0)] {
+        for (source, fallback) in [(0, 10256), (32766, 10256), (10000, 10255), (10000, 32766)] {
             assert_eq!(
                 code(Config::parse(&with_fields(100, source, fallback, ""))),
                 HOST_PEERING_PRIORITY,
                 "{source}/{fallback}"
             );
         }
-        // coexist 与源规则共用保留区间时拒绝。
-        let mut doc = standard();
-        doc.extend_from_slice(b"\n[[coexist]]\nfwmark = 1\nmask = 255\npriority = 10100\n");
-        doc.extend_from_slice(
-            b"\n[peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 32768\n",
-        );
-        assert_eq!(code(Config::parse(&doc)), HOST_PEERING_PRIORITY);
+        // coexist 与源规则或目的规则共用保留区间时拒绝。
+        for priority in [10100, 10300] {
+            let mut doc = standard();
+            doc.extend_from_slice(
+                format!("\n[[coexist]]\nfwmark = 1\nmask = 255\npriority = {priority}\n")
+                    .as_bytes(),
+            );
+            doc.extend_from_slice(
+                b"\n[peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 10256\n",
+            );
+            assert_eq!(
+                code(Config::parse(&doc)),
+                HOST_PEERING_PRIORITY,
+                "{priority}"
+            );
+        }
     }
 
     #[test]
@@ -1538,7 +1553,7 @@ mod tests {
             ),
             "OK"
         );
-        // 129 个源规则 + 129 个回退规则超过单实例 256 条上限。
+        // 129 个源规则加 129 个导入前缀各两条目的规则，超过单实例 256 条上限。
         let many_sources: BTreeSet<_> = (0..129)
             .map(|index| CidrPrefix::new(IpAddr::from([10, 64, index as u8, 0]), 24).unwrap())
             .collect();
@@ -1558,16 +1573,18 @@ mod tests {
         let mut tight = narrow.clone();
         tight.peering_routing = Some(PeeringRouting {
             table: 100,
-            source_priority: 32765,
-            fallback_priority: 32768,
+            source_priority: 10000,
+            fallback_priority: 32765,
         });
         let two_sources = BTreeSet::from([
             source_prefix("10.64.0.0/25"),
             source_prefix("10.64.0.128/25"),
         ]);
         assert_eq!(
-            code(tight.check_peering(&two_sources, &empty)),
-            HOST_PEERING_PRIORITY
+            code(tight.check_peering(&two_sources, &imports)),
+            HOST_PEERING_PRIORITY,
+            "one import needs two rules and overflows the main boundary"
         );
+        assert_eq!(code(tight.check_peering(&two_sources, &empty)), "OK");
     }
 }

@@ -19,6 +19,8 @@
 
 方案也不能只依赖 `from` 规则。隔离 network namespace 中的 `ip route get` 检查显示：`ip rule from 10.1.0.1 lookup 100` 只匹配已经确定源地址的报文，未绑定源地址的新连接仍先查 `main`。另一方面，一个规则选中的表没有匹配路由时，内核会继续检查后续规则；如果表中存在指向 TUN 的路由，则会直接命中，即使该 TUN 背后的成员路径已经不可用。
 
+宿主 `main` 通常还有 `default` 路由。如果把目的回退规则放在 `main`（`32766`）之后，未绑定流量的首次 `main` 查找总会命中默认路由，永远到不了回退规则。因此主表优先规则必须先于 `main` 执行：对导入前缀先查 `main` 并用 `suppress_prefixlength 0` 抑制默认路由，表中有非默认的具体路由时采用它，否则继续查私有表。
+
 ## 配置
 
 宿主策略文件新增可选的 `[peering_routing]` 表。省略时保持现有行为：peering 导入前缀继续写入主表并接受原有冲突检查。
@@ -27,16 +29,16 @@
 [peering_routing]
 table = 100
 source_priority = 10000
-fallback_priority = 32768
+fallback_priority = 10256
 ```
 
 - `table`：仅属于该实例的策略路由表，范围 `1..=252`；不得与 `main`、`local`、`default` 或其他外部表共用。启动和每次变更都会核对表内没有其他接口的路由，保留优先级范围内没有不匹配的规则。
-- `source_priority`：源规则起始优先级，`1..=32765`，必须位于 `main` 规则 `32766` 之前。
-- `fallback_priority`：目的回退规则起始优先级，必须大于 `32767`，位于 `main`（`32766`）和 `default`（`32767`）之后。
-- 每个实例最多生成 `256` 条策略规则。实际需要的优先级区间为 `[source_priority, source_priority + 源前缀数)` 和 `[fallback_priority, fallback_priority + 导入前缀数)`；不得溢出、相交，也不得与 `coexist` 优先级相交。
+- `source_priority`：源规则起始优先级，实例为其保留 `MAX_PEERING_RULES`（`256`）个优先级，因此必须满足 `1 <= source_priority` 且源规则带区间 `[source_priority, source_priority + 256)` 整体位于 `main` 规则 `32766` 之前。
+- `fallback_priority`：目的规则起始优先级，必须不小于 `source_priority + 256`，且其保留区间 `[fallback_priority, fallback_priority + 256)` 也必须整体位于 `32766` 之前。默认值 `10256` 紧接默认源规则带之后。
+- 每个实例最多生成 `256` 条策略规则，源前缀各占一条，每个导入前缀各占两条。实际需要的优先级区间为 `[source_priority, source_priority + 源前缀数)` 和 `[fallback_priority, fallback_priority + 2 * 导入前缀数)`；不得溢出、相交，也不得与 `coexist` 优先级相交。
 - 宿主策略仍要求所有导入前缀落在 `allowed_prefixes` 内；配置授权职责不变。
 
-`bee member host-config` 增加 `--peering-table TABLE`、`--peering-source-priority PRIO` 和 `--peering-fallback-priority PRIO`。指定 `--peering-table` 时才渲染 `[peering_routing]`，另外两个参数不能单独出现；省略时默认 `source_priority = 10000`、`fallback_priority = 32768`。
+`bee member host-config` 增加 `--peering-table TABLE`、`--peering-source-priority PRIO` 和 `--peering-fallback-priority PRIO`。指定 `--peering-table` 时才渲染 `[peering_routing]`，另外两个参数不能单独出现；省略时默认 `source_priority = 10000`、`fallback_priority = 10256`。
 
 ## 路由与规则
 
@@ -58,38 +60,41 @@ ip -4 route add 10.99.0.0/16 dev <tun> table <table> protocol 66
    ```text
    ip -4 rule add pref <source_priority + i> from <source> lookup <table> protocol 66
    ```
-   匹配本网导出前缀的源地址，包括应用显式绑定的本网地址和从宿主其他接口进入的转发流量。目标不在私有表时，内核继续查 `main`。
-2. 回退规则，优先级从 `fallback_priority` 开始递增：
+   匹配本网导出前缀的源地址，包括应用显式绑定的本网地址和从宿主其他接口进入的转发流量。目标不在私有表时，内核继续查后续规则。
+2. 目的规则，对每个导入前缀 `j` 使用一对相邻优先级，从 `fallback_priority` 开始每对递增 2：
    ```text
-   ip -4 rule add pref <fallback_priority + j> to <import> lookup <table> protocol 66
+   ip -4 rule add pref <fallback_priority + 2 * j> to <import> lookup main suppress_prefixlength 0 protocol 66
+   ip -4 rule add pref <fallback_priority + 2 * j + 1> to <import> lookup <table> protocol 66
    ```
+   第一条查 `main` 但抑制前缀长度不大于 `0` 的默认路由；第二条在 `main` 没有非默认匹配路由时进入私有表。
 
 内核规则顺序为：
 
 ```text
 0        local
 ...      实例的 from 源规则
+...      实例的 to 主表非默认偏好与私有表回退规则对
 32766    main
 32767    default
-...      实例的 to 回退规则
 ```
 
-因此，普通未绑定源地址的新连接先经过 `main`：
+因此，普通未绑定源地址的新连接按以下顺序选路：
 
-- 目的地址是本机成员或本地成员 `/32` 时，`main` 命中并直接使用该实例的成员路由，保留 Bee 成员路径选择，包括 B 网络内部的中继；
-- 目的地址在主表没有路由时，`main` 和空的 `default` 表都不匹配，继续落到 `to` 回退规则，进入该实例的私有表，使用 A 网络 peering；
-- 已绑定本网源地址或来自本网接口的报文命中 `from` 源规则，优先查本实例私有表；私有表没有匹配路由时仍可回落到主表；
-- 私有表没有安装某前缀或回退规则不匹配时，内核按既有的规则链继续查找，不会改变单网络和无 `[peering_routing]` 配置的行为。
+- 目的地址是本机成员或本地成员 `/32` 时，目的规则对中的第一条查 `main` 并命中该非默认成员路由，保留 Bee 成员路径选择，包括 B 网络内部的中继；默认路由被抑制，不会抢占回退；
+- 目的地址属于导入前缀但 `main` 没有非默认匹配路由时，第一条主表查找落空，第二条命中私有表，使用 A 网络 peering；
+- 已绑定本网源地址或来自本网接口的报文先命中 `from` 源规则，直接查本实例私有表；私有表没有匹配路由时仍可回落到后续规则；
+- 不在任何导入前缀内的目的地址不命中目的规则对，继续使用原有的 `main`、`default` 行为；
+- 私有表没有安装某前缀或规则不匹配时，内核按既有的规则链继续查找，不会改变单网络和无 `[peering_routing]` 配置的行为。
 
-这里有意不把 peering 导入前缀写入 `main`，也不在 `main` 之前添加无条件目的规则，否则双网宿主访问 B 成员时会绕过 B 成员自己的直连/中继路径选择。
+这里有意不把 peering 导入前缀写入 `main`，也不添加覆盖整个导入前缀、无条件的私有表目的规则，否则双网宿主访问 B 成员时会绕过 B 成员自己的直连/中继路径选择。主表偏好规则使用 `suppress_prefixlength 0`，既保留 B 成员的具体路由，又避免主表默认路由吞掉 peering 回退。
 
 ### 明确的语义边界
 
-- 同一目的同时有本地 B 成员 `/32` 主表路由和 A 网络 peering 导入前缀时，未绑定源地址的流量优先本地 B 成员。
-- 没有本地 B 成员路由、主表也没有匹配路由时，未绑定流量静态回退到 A peering。
+- 同一目的同时有本地 B 成员 `/32` 主表路由和 A 网络 peering 导入前缀时，未绑定源地址的流量优先本地 B 成员；主表默认路由不算具体成员路由。
+- 没有本地 B 成员路由、主表也没有非默认匹配路由时，未绑定流量静态回退到 A peering。
 - B 成员路由存在于主表但 Bee 路径或中继不可用时，内核仍选择 B 成员 TUN，Bee 丢弃该流量；不会自动改走 A peering。切换会改变源地址，已有连接也无法无损续接。
 - 应用显式绑定到另一个网络的源地址访问该网络主表没有的目标时，可能落入另一实例的 peering 回退表；该实例的源地址归属和导出前缀检查会拒绝它，不会跨网转发。需要明确选择路径时绑定对应网络的源地址。
-- `default` 表若被其他系统配置写入了匹配路由，它会在回退规则之前命中；Linux 默认该表为空，本决定不覆盖外部管理员对 `default` 表的配置。
+- 目的规则对位于 `main` 和 `default` 之前，`default` 表中的外部匹配路由不会影响导入前缀的选路；不导入的前缀仍沿用既有 `main`/`default` 规则。
 
 ## 资源生命周期
 
@@ -108,7 +113,7 @@ ip -4 route add 10.99.0.0/16 dev <tun> table <table> protocol 66
 ## 验证
 
 - `policy` 单元测试：严格解析 `[peering_routing]`、表号和优先级范围、与 `coexist` 的区间冲突、`host-config` 渲染和 CLI 参数组合。
-- `resource` 单元测试：规则参数形状、JSON 规则匹配、私有表占用检测、主表/私有表冲突分离、回退规则位于 `32767` 之后。
-- 规则表顺序测试：在临时 network namespace 中构造 `main` 成员 `/32`、私有表前缀和上述规则，验证未绑定流量命中 `main`、主表缺失时命中私有表、显式源地址命中源规则。
+- `resource` 单元测试：规则参数形状、JSON 规则匹配、私有表占用检测、主表/私有表冲突分离、`suppress_prefixlength 0` 主表偏好规则与私有表回退规则。
+- 规则表顺序测试：在临时 network namespace 中构造 `main` 默认路由、`main` 成员 `/32`、私有表前缀和上述规则，验证目的前缀先查 `main` 非默认路由、默认路由不抢占私有表回退、显式源地址命中源规则。
 - 回归：`cargo test -p bee-platform --locked`、`cargo test -p bee-provision --locked`、`cargo test -p bee-node --locked` 的 host/peering 相关测试，以及组合现有的单网络 host 测试。
 - 端到端验收在隔离 network namespace 中运行两个 host 模式成员和 peering 网关，核对双网络宿主的 `Desired`、内核路由表/规则、主表优先、回退和清理；不依赖宿主生产路由。
