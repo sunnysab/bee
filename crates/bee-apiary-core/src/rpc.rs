@@ -543,24 +543,48 @@ pub enum ResponseBody {
     Error(ErrorBody),
 }
 
-/// 错误体：`{code, message, retryable, details?}`。
+/// 错误体：`{code, reason, message, retryable, details?}`。
 ///
-/// `code` 表示失败类别；`retryable` 保留服务端对此次请求的判定。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `code` 表示失败类别，`reason` 是具体业务原因或短码；`retryable` 保留服务端
+/// 对此次请求的判定。旧响应缺少 `reason` 时沿用 `code`，编码时始终写出。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ErrorBody {
     /// 线上错误码。
     pub code: ErrorCode,
+    /// 具体业务原因或短码。
+    pub reason: String,
     /// 面向人的说明。
     pub message: String,
     retryable: bool,
     /// 具体错误附带的结构化信息，例如 `WAIT_TIMEOUT` 的操作状态。
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "error_details"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for ErrorBody {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            code: ErrorCode,
+            #[serde(default)]
+            reason: Option<String>,
+            message: String,
+            retryable: bool,
+            #[serde(default, deserialize_with = "error_details")]
+            details: Option<Value>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        let reason = raw.reason.unwrap_or_else(|| raw.code.as_str().to_owned());
+        Ok(Self {
+            code: raw.code,
+            reason,
+            message: raw.message,
+            retryable: raw.retryable,
+            details: raw.details,
+        })
+    }
 }
 
 /// 保留对端显式发送的 `null`，与没有发送 `details` 区分。
@@ -569,14 +593,30 @@ fn error_details<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Va
 }
 
 impl ErrorBody {
-    /// 用码表中的默认重试值构造本地产生的错误体。
+    /// 用码表中的默认重试值和默认 reason 构造本地错误体。
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        let reason = code.as_str().to_owned();
+        Self::with_reason(code, reason, message)
+    }
+
+    /// 指定具体 reason 构造错误体。
+    pub fn with_reason(
+        code: ErrorCode,
+        reason: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             retryable: code.is_retryable(),
+            reason: reason.into(),
             code,
             message: message.into(),
             details: None,
         }
+    }
+
+    /// 具体业务原因或短码。
+    pub fn reason(&self) -> &str {
+        &self.reason
     }
 
     /// 是否可按原参数重试。
@@ -606,6 +646,19 @@ impl Response {
         Self {
             id,
             body: ResponseBody::Error(ErrorBody::new(code, message)),
+        }
+    }
+
+    /// 错误响应，同时携带具体业务原因。
+    pub fn error_with_reason(
+        id: Option<Id>,
+        code: ErrorCode,
+        reason: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            body: ResponseBody::Error(ErrorBody::with_reason(code, reason, message)),
         }
     }
 

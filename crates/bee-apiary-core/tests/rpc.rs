@@ -409,11 +409,12 @@ fn strict_response_decoding() {
     assert_eq!(ok.result_value(), Some(&json!({"ready":true})));
 
     let failed: Response = serde_json::from_slice(
-        br#"{"v":1,"id":null,"error":{"code":"NOT_FOUND","message":"missing","retryable":false}}"#,
+        br#"{"v":1,"id":null,"error":{"code":"NOT_FOUND","reason":"NOT_FOUND","message":"missing","retryable":false}}"#,
     )
     .expect("valid error frame");
     let body = failed.error_body().expect("error body");
     assert_eq!(body.code, ErrorCode::NotFound);
+    assert_eq!(body.reason(), "NOT_FOUND");
     assert!(!body.is_retryable());
 
     for bytes in [
@@ -441,6 +442,7 @@ fn wait_timeout_preserves_operation_status() {
         "id": "wait",
         "error": {
             "code": "WAIT_TIMEOUT",
+            "reason": "WAIT_TIMEOUT",
             "message": "Commit not observed before the deadline",
             "retryable": true,
             "details": {
@@ -474,9 +476,11 @@ fn error_body_reports_the_retryable_contract() {
         ("RESOURCE_EXHAUSTED", true),
         ("FUTURE_CODE", true),
     ] {
-        let frame = json!({"code": code, "message": "m", "retryable": retryable});
+        let reason = format!("{code}_REASON");
+        let frame = json!({"code": code, "reason": reason, "message": "m", "retryable": retryable});
         let body: rpc::ErrorBody = serde_json::from_value(frame.clone()).unwrap();
         assert_eq!(body.is_retryable(), retryable, "{code}");
+        assert_eq!(body.reason(), reason);
         assert_eq!(serde_json::to_value(body).unwrap(), frame);
     }
 }
@@ -542,9 +546,12 @@ fn unknown_error_codes_keep_the_original_text() {
         code
     );
 
-    let body: rpc::ErrorBody =
-        serde_json::from_str(r#"{"code":"FUTURE_CODE","message":"m","retryable":true}"#).unwrap();
+    let body: rpc::ErrorBody = serde_json::from_str(
+        r#"{"code":"FUTURE_CODE","reason":"CUSTOM_REASON","message":"m","retryable":true}"#,
+    )
+    .unwrap();
     assert_eq!(body.code.as_str(), "FUTURE_CODE");
+    assert_eq!(body.reason(), "CUSTOM_REASON");
     assert_eq!(serde_json::to_value(body).unwrap()["code"], "FUTURE_CODE");
 }
 
