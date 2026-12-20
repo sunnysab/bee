@@ -14,8 +14,6 @@ __pycache__/
 /.pi/
 /.agents/
 /AGENTS.md
-/docs/evidence/
-/docs/audit/
 /docs/research/
 /research/
 /fuzz/artifacts/

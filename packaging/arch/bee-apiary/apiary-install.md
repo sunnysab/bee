@@ -4,7 +4,7 @@ Apiary 是 Bee 的图形管理端。桌面进程直接读取 `/etc/bee/networks.
 
 ## 前提
 
-准备运行中的本机成员和桌面程序。成员配置里的 `admin_socket` 与 `admin_public_key` 必须成对存在；注册项需要列出成员 socket、管理 socket、管理公钥和签名密钥路径。管理密钥由 `bee` 或 root 所有、属组为 `apiary`、权限为 `0640`（或 `0440`），其他用户无权限；密钥目录 `/var/lib/bee/apiary` 为 `bee:apiary 0750`，父目录 `/var/lib/bee` 为 `0711` 以便 `apiary` 组穿越。管理密钥对应的身份还需要治理授权，详见[管理 API](management-api.md)。成员本身按[部署指南](deployment.md)配置。
+准备运行中的本机成员和桌面程序。成员配置里的 `admin_socket` 与 `admin_public_key` 必须成对存在；注册项需要列出成员 socket、管理 socket、管理公钥和签名密钥路径。管理密钥由 `bee` 或 root 所有、属组为 `apiary`、权限为 `0640`（或 `0440`），其他用户无权限；密钥目录 `/var/lib/bee/apiary` 为 `bee:apiary 0750`，父目录 `/var/lib/bee` 为 `0711` 以便 `apiary` 组穿越。管理密钥对应的身份还需要治理授权，详见[管理 API](management-api.md)。成员本身按[成员配置](member-daemon.md)配置。
 
 成员与管理 socket 允许本机用户连接，但 admin 读取和写操作仍需私钥签名。登录用户必须属于 `apiary` 组才能读取 admin 密钥；管理员可执行：
 

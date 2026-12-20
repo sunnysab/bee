@@ -381,7 +381,7 @@ Linux 成员服务会在刷新绑定网卡时核对每个 UDP 出口的 MTU。�
 
 在网关运行 `bee member show`，查看 `peering pmtu` 的 `budget`（当前发送帧预算）、`local_max`（本机出口上限，未知时取协议上限）、`peer_max`（对端声明）、`confirmed`（已确认大小）和 `cap`（观测到的上限）。单位是 UDP 载荷字节，包含 Bee 帧头和认证标签。预算低于协议下限时显示 `unusable`。用 `bee member status --json` 查看 `peering.mappings[].pmtu`，用同一映射的 `traffic` 核对实际分片和重组计数。
 
-普通邻居和跨网映射都显示当前在途探测的帧长 `probe`、本轮探测失败次数 `failures`（JSON 中为 `probe_count`）、可用确认的剩余毫秒数 `valid_for_ms` 和最近事件 `event`。失败次数会随探测重试状态重置，不能用来计算丢包率。没有可用确认时，剩余时间显示 `unknown`。
+普通邻居和跨网映射都显示当前在途探测的帧长 `probe`、当前探测尝试的失败次数 `failures`（JSON 中为 `probe_count`）、可用确认的剩余毫秒数 `valid_for_ms` 和最近事件 `event`。失败次数会随探测重试状态重置，不能用来计算丢包率。没有可用确认时，剩余时间显示 `unknown`。
 
 在 `bee member status --json` 中，`pmtu.socket` 是本机出口在 `bind` 数组中的下标。用这个编号匹配 `bee member stats --json` 的 `mesh.udp_sockets[].socket`，核对绑定地址和[接收队列](operations.md#udp-接收队列)。跨次采样时还要核对套接字的 `cookie`，重绑后编号可能复用。探测结果描述发送方向。排查对端收包时，在对端另查其本机队列。多个映射可能共用一个套接字，无法仅凭套接字丢包数判断哪个映射丢包。
 

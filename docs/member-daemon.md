@@ -2,7 +2,7 @@
 
 `bee member run [--mode host|userspace] [--policy FILE] [--json] [--trace-startup] <member.toml>` 在 Linux 前台运行一个成员，缺省为 `host`。host 模式在进程当前 network namespace 创建 TUN，需要 `/dev/net/tun` 和 `CAP_NET_ADMIN`；userspace 模式不打开 TUN，也不安装内核路由。两个模式均通过本地控制 socket、SIGINT 或 SIGTERM 停止。隔离环境需要在启动进程之前选择其 network namespace。
 
-[双成员快速开始](two-member-quickstart.md)演示 userspace 运行，[部署指南](deployment.md)介绍 host 模式。Guest 使用[独立配置](guest-runtime.md)。
+[双成员快速开始](two-member-quickstart.md)演示 userspace 运行，其中[两台 Linux 主机（host 模式）](two-member-quickstart.md#两台-linux-主机host-模式)介绍 host 模式部署。Guest 使用[独立配置](guest-runtime.md)。
 
 ## 本机成员 TOML
 
@@ -183,7 +183,7 @@ bee admin acl multicast-resource --role subscribe --domain 1 --group 239.192.0.4
 
 ## 宿主 TUN 入口
 
-宿主配置控制 TUN 名、允许的私有地址前缀、可选 GSO、共存规则与可选的私有 peering 策略路由表。未指定 `host_config` 时先读取 `/etc/bee/host.toml`，该文件不存在时才使用内置默认值。需要定制时由管理员创建 root 所有的配置，并在成员 TOML 顶层指定其绝对路径。`host-config` 不覆盖已有文件：
+宿主配置控制 TUN 名、允许的私有地址前缀、可选 GSO、共存规则与可选的私有 peering 策略路由表。未指定 `host_config` 时先读取 `/etc/bee/host.toml`，该文件不存在时才使用内置默认值。需要定制时由管理员创建 root 所有的配置，并在成员 TOML 顶层指定其绝对路径。`host-config` 不覆盖已有文件；host 模式的部署和启动步骤见[两台 Linux 主机（host 模式）](two-member-quickstart.md#两台-linux-主机host-模式)。
 
 ```bash
 sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.toml

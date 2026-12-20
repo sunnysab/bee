@@ -1,0 +1,12 @@
+/keys/
+/db_esl.h
+/launcher.o
+/launcher.so
+/*.img
+/*.fd
+/*.efi
+/*.ko
+/root/*
+!/root/init
+!/root/verify.py
+*.log

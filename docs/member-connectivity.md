@@ -97,7 +97,7 @@ source_socket = 0
 announce = false
 ```
 
-默认构建含 `connectivity-dht`；无 feature 时显式配置会被拒绝。要使用 DHT，须在服务实际读取的 `member.toml` 配置 `[connectivity.dht]`：省略整个表时不会启动 DHT，也不要求发现材料。配置该表时，`secret_file` 为必填的绝对路径，指向已存在、同网络共享的受保护 SECR 文件；启用查询或公告时，无法加载该文件会导致启动失败。`seeds_file` 是可选的绝对路径，启用查询或公告且指定该路径时必须能加载有效的种子文件，不会回退到动态种子。材料来源见[部署](deployment.md#准备并接入两台设备)。`bootstrap` 显式列最多 8 个 IPv4 DHT 路由器；它们不是 Mesh bootstrap。`source_socket` 指本机 Mesh IPv4 socket 索引。私网路由器和公网路由器都可作为配置目标；公网目标必须确实是公网 IPv4。受管时，查询要求健康已提交的非 `Off` 策略，公告要求 `Announce`，局部配置不能放开这些权限。
+默认构建含 `connectivity-dht`；无 feature 时显式配置会被拒绝。要使用 DHT，须在服务实际读取的 `member.toml` 配置 `[connectivity.dht]`：省略整个表时不会启动 DHT，也不要求发现材料。配置该表时，`secret_file` 为必填的绝对路径，指向已存在、同网络共享的受保护 SECR 文件；启用查询或公告时，无法加载该文件会导致启动失败。`seeds_file` 是可选的绝对路径，启用查询或公告且指定该路径时必须能加载有效的种子文件，不会回退到动态种子。材料来源见[双成员快速开始](two-member-quickstart.md#准备并接入两台设备)。`bootstrap` 显式列最多 8 个 IPv4 DHT 路由器；它们不是 Mesh bootstrap。`source_socket` 指本机 Mesh IPv4 socket 索引。私网路由器和公网路由器都可作为配置目标；公网目标必须确实是公网 IPv4。受管时，查询要求健康已提交的非 `Off` 策略，公告要求 `Announce`，局部配置不能放开这些权限。
 
 `mode = "off" | "lookup" | "announce"` 显式选择关闭、查询或查询加公告；设置后优先于 `announce`。固定 `seeds_file` 后可用 `seed_ids` 收窄到其中 1–4 个非零、严格升序的 NodeID；无种子文件时从当前受信成员选择，不从公共 DHT 引入信任。
 

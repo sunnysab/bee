@@ -144,8 +144,8 @@ native 任务声明全部 Rust 源文件与 NDK 链接器为输入、复制后�
 ## 选择验证环境
 
 - 编解码、签名域、重放窗口和持久化事务：运行相应 crate 的固定向量、属性测试和状态机测试。对照[协议行为](protocol.md)和[协议编码](protocol-encoding.md)，更新受影响的格式向量、恢复负例与文档；不声称独立实现互通。
-- 本机真实 socket：[双成员快速开始](two-member-quickstart.md)使用 userspace 模式验证连接；TUN 与内核业务需要 Linux、`/dev/net/tun`、必要能力以及适当隔离环境，部署方式见[部署指南](deployment.md)。
-- 多台主机：按[部署](deployment.md)和[连通性](member-connectivity.md)核对实际外层路径、两端认证路由和应用往返。内部测试网、覆盖网络和公网的结果不能互相替代；涉及本机之外的设备、公共基础设施或网关状态时须先确认操作权限。
+- 本机真实 socket：[双成员快速开始](two-member-quickstart.md)使用 userspace 模式验证连接；TUN 与内核业务需要 Linux、`/dev/net/tun`、必要能力以及适当隔离环境，部署方式见[两台 Linux 主机（host 模式）](two-member-quickstart.md#两台-linux-主机host-模式)。
+- 多台主机：按[host 模式部署](two-member-quickstart.md#两台-linux-主机host-模式)和[连通性](member-connectivity.md)核对实际外层路径、两端认证路由和应用往返。内部测试网、覆盖网络和公网的结果不能互相替代；涉及本机之外的设备、公共基础设施或网关状态时须先确认操作权限。
 - 受管 Guest 生命周期需要 Linux、可用的非特权 namespace、TUN、`unshare`、`nsenter`、`ip`、`ss` 和 Bee 二进制。
 
 默认 `cargo test` 不运行带 `#[ignore]` 的用例；这些用例需要 root、隔离的 network namespace、TUN 或真实网关，按本节对应脚本和参数显式执行，例如 `cargo test ... -- --ignored --exact <name>`。CI 运行 `scripts/check.sh` 和隔离 loopback 套件，不自动执行这些用例。
@@ -168,13 +168,13 @@ sudo -n timeout -k 3s 90s unshare -nmpf --mount-proc --propagation private --kil
 ' bash "$py"
 ```
 
-脚本在独立挂载的 `/run` 内生成临时身份。正常结束输出 `startup` 和 `reconnect` 两行 JSON。各时间均从当轮启动计时，单位为毫秒。`management_ms`、`ready_ms` 分别记录首次观察到治理就绪和本机地址可转发的时间。`session_ms`、`path_ms` 分别记录首次观察到会话表、路径表非空的时间，记录可能属于其他对端或上轮会话。`bootstrap_transport_ms`、`bootstrap_hop_ms` 和 `bootstrap_path_ms` 仅针对客户端到成员 0，分别记录首次看到未过期的 UDP 地址对验证、邻居密钥已安装和可用路径的时间。仅有地址对通过验证时，双向通信仍可能尚未恢复。`return_path_ms` 按客户端编号记录成员 0 首次看到通往该客户端的新路径的时间，排除本轮启动前仍在表中的路径 ID。两端独立采样，短暂出现的路径可能漏记，业务往返以回显为准。`send_ms` 是两端地址就绪后提交 ping 的时间，`reply_ms` 是收到回包并退出的时间。回显失败时，结合 `counters` 的等待、发送和接收计数定位。整轮超时时，检查缺失的阶段和 `final` 中的握手、会话及路径数。`echo_ms` 是发起 ping 到命令成功退出的时间。`peaks` 和 `final` 给出采样峰值及末次读数，包括常驻内存 KiB、文件描述符数和[成员资源用量](management-api.md#成员资源用量)。采样可能错过短时峰值。
+脚本在独立挂载的 `/run` 内生成临时身份。正常结束输出 `startup` 和 `reconnect` 两行 JSON。各时间均从本次启动计时，单位为毫秒。`management_ms`、`ready_ms` 分别记录首次观察到治理就绪和本机地址可转发的时间。`session_ms`、`path_ms` 分别记录首次观察到会话表、路径表非空的时间，记录可能属于其他对端或上次会话。`bootstrap_transport_ms`、`bootstrap_hop_ms` 和 `bootstrap_path_ms` 仅针对客户端到成员 0，分别记录首次看到未过期的 UDP 地址对验证、邻居密钥已安装和可用路径的时间。仅有地址对通过验证时，双向通信仍可能尚未恢复。`return_path_ms` 按客户端编号记录成员 0 首次看到通往该客户端的新路径的时间，排除本次启动前仍在表中的路径 ID。两端独立采样，短暂出现的路径可能漏记，业务往返以回显为准。`send_ms` 是两端地址就绪后提交 ping 的时间，`reply_ms` 是收到回包并退出的时间。回显失败时，结合 `counters` 的等待、发送和接收计数定位。整次超时时，检查缺失的观测项和 `final` 中的握手、会话及路径数。`echo_ms` 是发起 ping 到命令成功退出的时间。`peaks` 和 `final` 给出采样峰值及末次读数，包括常驻内存 KiB、文件描述符数和[成员资源用量](management-api.md#成员资源用量)。采样可能错过短时峰值。
 
 ### Linux 动态跨网联调
 
 [跨网工具](../scripts/peering-lab.py)创建两个网络和三个成员。成员 0 和 1 在同一网络，成员 2 在另一网络。成员 0 可以直连成员 2，也可以通过成员 1 代发。工具使用真实 TUN 和用户态数据面，所有身份、签发材料、规则和服务状态都在独立的 `/run` 中生成，退出后随挂载命名空间释放。
 
-在自有 Linux 实验环境的可信工作树根目录运行。需要可用的 `/dev/net/tun`、系统 Python 3.12 或更新版本（使用 `os.setns`）、`uv`、`iproute2`、`util-linux`、`sudo` 和创建网络、PID、挂载命名空间的权限。命令将整轮运行限制在 90 秒内。不要在宿主网络直接启动脚本。
+在自有 Linux 实验环境的可信工作树根目录运行。需要可用的 `/dev/net/tun`、系统 Python 3.12 或更新版本（使用 `os.setns`）、`uv`、`iproute2`、`util-linux`、`sudo` 和创建网络、PID、挂载命名空间的权限。命令将单次运行限制在 90 秒内。不要在宿主网络直接启动脚本。
 
 ```bash
 set -euo pipefail
@@ -202,8 +202,8 @@ sudo -n timeout -k 3s 90s unshare -nmpf --mount-proc --propagation private --kil
 
 要单独验证治理根撤销路径，在上述 `exec` 行末尾加 `--offline-relay`。工具在恢复直连后停止代发网关，再提交撤销。此模式跳过失联回退和持有人通知检查。`root_revocation` 表示接收端已在原许可到期前取得治理根证明，随后再次验证直连收发。关闭签发端并重启接收端后，`withdrawal_restored` 的 `field` 应为 `root_revoked`。
 
-安装 `iperf3` 后，在上述 `exec` 行末尾加 `--load`，可在代发和直连时分别运行 8 秒单流 TCP 负载，使用端口 22223。每条 `load` 包含接收吞吐量（Mbps）、发送端重传次数、同时进行的小 TCP 回显延迟中位数和 P95（毫秒）。`queues` 按成员给出 UDP 接收缓冲上限、采样内存峰值（字节）和本轮套接字丢包增量。采样可能遗漏短时峰值，结果只适用于当前实验环境。
+安装 `iperf3` 后，在上述 `exec` 行末尾加 `--load`，可在代发和直连时分别运行 8 秒单流 TCP 负载，使用端口 22223。每条 `load` 包含接收吞吐量（Mbps）、发送端重传次数、同时进行的小 TCP 回显延迟中位数和 P95（毫秒）。`queues` 按成员给出 UDP 接收缓冲上限、采样内存峰值（字节）和本次套接字丢包增量。采样可能遗漏短时峰值，结果只适用于当前实验环境。
 
-`gateway` 是本轮向成员 2 发送跨网数据的成员编号。`frame_budget_before` 和 `frame_budget_after` 是该方向负载前后的帧预算（字节）。两次预算相同也不能排除中途发生变化。`traffic.tx_packets` 是这段时间内该映射完整发出的 IP 包数，包含并发回显。`traffic.tx_fragmented_packets` 是其中拆成多个 Bee 帧的 IP 包数。结合接收端的 `queues` 判断发生丢包时是否伴有分片。
+`gateway` 是本次向成员 2 发送跨网数据的成员编号。`frame_budget_before` 和 `frame_budget_after` 是该方向负载前后的帧预算（字节）。两次预算相同也不能排除中途发生变化。`traffic.tx_packets` 是这段时间内该映射完整发出的 IP 包数，包含并发回显。`traffic.tx_fragmented_packets` 是其中拆成多个 Bee 帧的 IP 包数。结合接收端的 `queues` 判断发生丢包时是否伴有分片。
 
 以启动 iperf3 客户端为时间起点，`echo_peak_at_ms` 是最慢回显请求的发出时间，`echo_peak_ms` 是该次往返耗时。每个成员的 `peak_at_ms` 是首次观测到队列峰值的时间，峰值出现在负载前的初始样本时为 `null`。`first_drop_observed_ms` 和 `last_drop_observed_ms` 是首次和末次观测到丢包计数增长的时间，未增长时为 `null`。队列每三次回显采样一次，时间记录在各节点查询完成时，不能据此确定每个丢包的精确时刻。

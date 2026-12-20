@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin PYTHONHOME=/usr LC_ALL=C HOME=/root
+mount -t devtmpfs devtmpfs /dev
+exec >/dev/console 2>&1
+trap 'echo o >/proc/sysrq-trigger; while :;do read -t 1 </dev/console || true;done' EXIT
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+test "$$" = 1
+mount -t efivarfs efivarfs /sys/firmware/efi/efivars
+python3 - <<'PY'
+import os, errno
+fd = os.open('/dev/kmsg', os.O_RDONLY | os.O_NONBLOCK)
+try:
+    while True:
+        try:
+            line = os.read(fd, 4096).decode('utf-8', 'replace')
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                break
+            raise
+        if any(k in line.lower() for k in ('mok', 'integrity', 'machine keyring', 'platform keyring', 'secure boot')):
+            print('KMSG', line.strip())
+finally:
+    os.close(fd)
+PY
+for ring in .machine .secondary_trusted_keys .platform; do echo "RING $ring"; keyctl list "%:$ring" || true; done

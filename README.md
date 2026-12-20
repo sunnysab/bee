@@ -66,7 +66,7 @@ local_key=$("$BEE" identity show --json "$LAB/local/identity" | python3 -c 'impo
 wait "$local_pid" "$peer_pid"
 ```
 
-userspace 模式不投送业务 IP 流量。两台 Linux 主机的业务通信见[部署指南](docs/deployment.md)。
+userspace 模式不投送业务 IP 流量。两台 Linux 主机的业务通信见[两台 Linux 主机（host 模式）](docs/two-member-quickstart.md#两台-linux-主机host-模式)。
 
 ## 命令与文档
 
@@ -76,8 +76,7 @@ userspace 模式不投送业务 IP 流量。两台 Linux 主机的业务通信�
 | --- | --- |
 | 成员配置、运行与本地控制 | [成员配置](docs/member-daemon.md) |
 | 成员自检 | [成员自检](docs/doctor.md) |
-| 两个成员的入网与连接 | [双成员快速开始](docs/two-member-quickstart.md) |
-| 两台 Linux 主机部署 | [部署指南](docs/deployment.md) |
+| 两个成员的入网、连接与 host 模式部署 | [双成员快速开始](docs/two-member-quickstart.md) |
 | 跨网网关与 peering | [跨网 peering](docs/peering.md) |
 | 身份与入网材料 | [身份与入网材料](docs/node-provisioning.md) |
 | bootstrap、STUN、DHT 和路径诊断 | [成员连通性](docs/member-connectivity.md) |

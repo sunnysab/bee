@@ -1,0 +1,10 @@
+/initrd/
+/keycheck/*
+!/keycheck/.config
+/latency/*
+!/latency/.config
+/mod/*
+!/mod/Kbuild
+!/mod/measure.c
+/*.cpio
+*.log

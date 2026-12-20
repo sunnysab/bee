@@ -1,0 +1,5 @@
+/base-root.img
+/kernel-build/
+/kernel-package/
+/modules/
+/rust/

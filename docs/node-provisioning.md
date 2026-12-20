@@ -183,7 +183,7 @@ profile 本身须是 root 或调用方所有、权限 0600、≤64 KiB 的普通
 
 ## 写出设备配置
 
-`bee member join --ticket FILE --network PROFILE <state-dir>` 读取 `<state-dir>/identity`；先核实目录为本用户所有的 0700 目录。可用 `--bind IFACE:PORT` 或 `--bind IP:PORT`（最多四项，优先接口）与 `--bootstrap-endpoint HOST:PORT` 分别整体覆盖监听和候选列表。接口条目保留到成员启动时展开；`scope = "loopback"` profile 的监听只接受 loopback 字面地址。域名只在生成本机配置时解析，不是运行期 watcher。配置 `dht_bootstrap` 时先执行 `bee member discovery`，再运行 `join`；密钥和种子的分发见[部署指南](deployment.md#准备并接入两台设备)。
+`bee member join --ticket FILE --network PROFILE <state-dir>` 读取 `<state-dir>/identity`；先核实目录为本用户所有的 0700 目录。可用 `--bind IFACE:PORT` 或 `--bind IP:PORT`（最多四项，优先接口）与 `--bootstrap-endpoint HOST:PORT` 分别整体覆盖监听和候选列表。接口条目保留到成员启动时展开；`scope = "loopback"` profile 的监听只接受 loopback 字面地址。域名只在生成本机配置时解析，不是运行期 watcher。配置 `dht_bootstrap` 时先执行 `bee member discovery`，再运行 `join`；密钥和种子的分发见[双成员快速开始](two-member-quickstart.md#准备并接入两台设备)。
 
 `join` 验证本机票据、网络与身份，检查 bootstrap 公钥及已有票据；启用发现时 bootstrap 票据和发现材料必须存在。它将 profile 的 `alias` 写入成员 TOML 顶层，只生成本机配置，不启动进程或修改治理。缺省输出 `<state-dir>/member.toml`；`--node-config` 改用 `node.toml`，`--config-output PATH` 允许指定规范的绝对路径，两者互斥。直接运行所需字段见[成员配置](member-daemon.md)。
 

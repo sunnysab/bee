@@ -2,7 +2,7 @@
 
 本文件记录面向用户的变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。更早的打包记录见 [packaging/debian/changelog](packaging/debian/changelog)。
 
-## [0.4.0] - 2026-12-19
+## [0.4.0]
 
 ### 变更
 

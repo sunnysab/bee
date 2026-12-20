@@ -22,7 +22,7 @@ makensis -WX packaging/windows/installer.nsi
 
 ## Linux 运行环境
 
-两套配方均使用当前源码构建的预编译二进制，要求支持 `member run --instance`：x86_64（Debian 称为 amd64）动态链接 glibc，要求 glibc 2.39 以上；aarch64（Debian 称为 arm64）以 musl 静态链接，不依赖 glibc。musl 使用内置域名解析器，不读取 `/etc/nsswitch.conf`。使用此静态二进制打包的 arm64 `.deb` 不会因为在 Ubuntu 22.04 上打包而产生 glibc 2.35 依赖；如果另行使用在该系统动态链接的二进制，则须另行检查并说明其 glibc 下限。需要运行 systemd、`/dev/net/tun`、`CAP_NET_ADMIN` 以及 `iproute2` 和 `nftables`。宿主模式启动时需要 `ip` 和 `nft`，无需启用 nftables 服务。Bee 只在 `/usr/bin` 和 `/usr/sbin` 查找工具，要求实际使用的文件和父目录归 root 所有、不是符号链接且组和其他用户不可写。更多网络与主机要求见[部署指南](../docs/deployment.md)。
+两套配方均使用当前源码构建的预编译二进制，要求支持 `member run --instance`：x86_64（Debian 称为 amd64）动态链接 glibc，要求 glibc 2.39 以上；aarch64（Debian 称为 arm64）以 musl 静态链接，不依赖 glibc。musl 使用内置域名解析器，不读取 `/etc/nsswitch.conf`。使用此静态二进制打包的 arm64 `.deb` 不会因为在 Ubuntu 22.04 上打包而产生 glibc 2.35 依赖；如果另行使用在该系统动态链接的二进制，则须另行检查并说明其 glibc 下限。需要运行 systemd、`/dev/net/tun`、`CAP_NET_ADMIN` 以及 `iproute2` 和 `nftables`。宿主模式启动时需要 `ip` 和 `nft`，无需启用 nftables 服务。Bee 只在 `/usr/bin` 和 `/usr/sbin` 查找工具，要求实际使用的文件和父目录归 root 所有、不是符号链接且组和其他用户不可写。更多网络与主机要求见[两台 Linux 主机（host 模式）](../docs/two-member-quickstart.md#两台-linux-主机host-模式)。
 
 两个包都创建服务账户和公共目录，不启用、不启动新实例。`bee-cli` 升级时只重启正在运行的 `bee@*.service` 实例；已停止或未启用的实例保持原状态。`bee-cli` 同时安装分域 DNS 模板，并在实例已有 `/etc/bee/dns.d/<实例名>.conf` 与 `/etc/bee/networks.d/<实例名>.toml` 时启用对应的 `bee-dns@<实例名>.service`。服务模板使用 `ProtectSystem=strict`。请在启动前创建对应的 `/etc/bee/member/<实例名>`，否则 systemd 可能以 `226/NAMESPACE` 拒绝启动。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
 
@@ -172,7 +172,7 @@ arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；�
 单元、sysusers/tmpfiles、polkit 规则、许可证与图标都由 `prepare.sh` 从仓库里的唯一
 源文件复制到打包目录（`makepkg` 不接受子目录或 `..` 形式的 source），并逐项记进
 `SOURCES`。PKGBUILD 的 `sha256sums` 只从 `SOURCES` 读取：改了源文件却忘了重跑
-`prepare.sh` 时，`makepkg` 会在校验阶段直接失败，而不会静默打包旧内容。
+`prepare.sh` 时，`makepkg` 会在校验时直接失败，而不会静默打包旧内容。
 
 这里用普通复制而不是符号链接：本仓库设置了 `core.symlinks=false`，符号链接在全新
 检出里会变成内容为链接目标字符串的几字节文本文件，`makepkg` 会把它当成单元文件打进包。
@@ -248,7 +248,7 @@ enabled = true
 default = true
 ```
 
-同一网络只能注册一次，多个已启用实例只应有一个默认项。模板通过注册表选择配置，服务运行目录、持久状态和日志目录分别为 `/run/bee/office`、`/var/lib/bee/office` 和 `/var/log/bee/office`。各实例共享服务账户和宿主网络命名空间，使用不同的 TUN 名称、监听地址和无冲突的路由。按[部署指南](../docs/deployment.md)准备宿主策略，确认主机允许创建接口和路由后再启动。
+同一网络只能注册一次，多个已启用实例只应有一个默认项。模板通过注册表选择配置，服务运行目录、持久状态和日志目录分别为 `/run/bee/office`、`/var/lib/bee/office` 和 `/var/log/bee/office`。各实例共享服务账户和宿主网络命名空间，使用不同的 TUN 名称、监听地址和无冲突的路由。按[两台 Linux 主机（host 模式）](../docs/two-member-quickstart.md#两台-linux-主机host-模式)准备宿主策略，确认主机允许创建接口和路由后再启动。
 
 ```bash
 sudo -u bee bee doctor --instance office --only config

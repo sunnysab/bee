@@ -10,4 +10,4 @@
 
 ## 部署边界
 
-Bee 的身份、票据、治理密钥和状态文件由本机权限和部署配置保护。部署方须按[节点签发](docs/node-provisioning.md)和[部署指南](docs/deployment.md)配置账户、文件权限、防火墙和隔离环境，并限制对管理 socket 和 apiary 组的访问。
+Bee 的身份、票据、治理密钥和状态文件由本机权限和部署配置保护。部署方须按[节点签发](docs/node-provisioning.md)和[两台 Linux 主机（host 模式）](docs/two-member-quickstart.md#两台-linux-主机host-模式)配置账户、文件权限、防火墙和隔离环境，并限制对管理 socket 和 apiary 组的访问。
