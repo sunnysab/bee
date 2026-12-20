@@ -14,7 +14,7 @@ use bee_io::FrameDevice;
 use bee_local_config::journal::Journal;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -103,20 +103,19 @@ pub(crate) fn last_error() -> Option<String> {
     })
 }
 
-/// Validate the JNI integer before constructing an owned descriptor.
-pub(crate) fn validate_tun_fd(fd: i32) -> Result<()> {
-    if fd < 0 {
+/// 接管 JNI 传入的整数描述符并核验仍打开；失败也会释放已经交出的所有权。
+pub(crate) fn take_tun_fd(raw: i32) -> Result<OwnedFd> {
+    if raw < 0 {
         return Err(bee_core::DecodeError::InvalidValue {
             field: "TUN descriptor",
             reason: "descriptor is negative",
         }
         .into());
     }
-    // SAFETY: F_GETFD only inspects the descriptor and takes no pointer.
-    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
+    // SAFETY: nativeSetTunFd 的 Kotlin 约定是移交文件描述符所有权，且只调用一次。
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    rustix::io::fcntl_getfd(&fd).map_err(std::io::Error::from)?;
+    Ok(fd)
 }
 
 /// 接管非阻塞的 VpnService TUN；替换旧设备时立即关闭旧描述符。
@@ -896,7 +895,6 @@ mod tests {
 
     #[test]
     fn tun_read_error_is_propagated() {
-        use std::os::fd::FromRawFd;
         let mut descriptors = [0; 2];
         // SAFETY: descriptors points to storage for both pipe descriptors.
         assert_eq!(
@@ -997,7 +995,7 @@ mod tests {
             }))
         ));
         assert!(matches!(
-            validate_tun_fd(-1),
+            take_tun_fd(-1),
             Err(Error::Decode(bee_core::DecodeError::InvalidValue {
                 field: "TUN descriptor",
                 ..

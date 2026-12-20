@@ -37,7 +37,7 @@ pub fn test_android_startup(path: &std::path::Path) -> bee_core::Result<()> {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod runtime;
 #[cfg(target_os = "android")]
-pub(crate) use runtime::{last_error, set_tun, start, stop, validate_tun_fd};
+pub(crate) use runtime::{last_error, set_tun, start, stop, take_tun_fd};
 
 /// Dial immediately on the first tick, then at most once per interval.
 #[cfg(any(

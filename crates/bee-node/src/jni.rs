@@ -20,7 +20,6 @@ use jni::{
     sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong, jstring},
 };
 use std::{
-    os::fd::{FromRawFd, OwnedFd},
     panic::AssertUnwindSafe,
     sync::{LazyLock, Mutex, MutexGuard},
 };
@@ -154,19 +153,16 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeSetTunF
     generation: jlong,
 ) -> jint {
     guard(E_INTERNAL, || {
-        if let Err(error) = crate::android::validate_tun_fd(fd) {
-            return fail(E_INVALID_ARGUMENT, format!("nativeSetTunFd：{error}"));
-        }
+        let owned = match crate::android::take_tun_fd(fd) {
+            Ok(owned) => owned,
+            Err(error) => return fail(E_INVALID_ARGUMENT, format!("nativeSetTunFd：{error}")),
+        };
         let Ok(generation) = u64::try_from(generation) else {
             // 负代次不可能出现在任何一次真实交接里；不碰描述符之外的状态。
-            // SAFETY: 调用方按约定交出了所有权，fd 非负。
-            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+            drop(owned);
             return fail(E_INVALID_ARGUMENT, "nativeSetTunFd：代次为负");
         };
-        // SAFETY: 调用方按 Kotlin 侧的约定把描述符所有权交出来；fd 非负，且返回之后
-        // 调用方不再持有它，因此这次是它唯一的所有者。
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let result = {
+        {
             let mut state = state();
             if generation < state.generation {
                 drop(owned);
@@ -182,8 +178,7 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeSetTunF
                     }
                 }
             }
-        };
-        result
+        }
     })
 }
 
