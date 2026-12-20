@@ -2,7 +2,7 @@
 
 本文件记录面向用户的变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。更早的打包记录见 [packaging/debian/changelog](packaging/debian/changelog)。
 
-## [0.4.1]（未发布）
+## [0.4.1](https://github.com/sunnysab/bee/releases/tag/v0.4.1) - 2026-12-20
 
 ### 变更
 
@@ -26,4 +26,4 @@
 
 ## 版本号
 
-Bee 的版本以根 `Cargo.toml` 的 `[workspace.package].version` 为准。标为“未发布”的内容仅描述源码，不代表已有标签或可下载的发行包。
+Bee 的版本以根 `Cargo.toml` 的 `[workspace.package].version` 为准。各平台安装包见 [GitHub Releases](https://github.com/sunnysab/bee/releases)。

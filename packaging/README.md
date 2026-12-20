@@ -6,7 +6,7 @@ Bee 用户态代码及 Apiary 自有代码使用 GPL-3.0-only，完整许可见�
 
 这些配方使用预编译二进制，生成的二进制包或 `SOURCES` 校验清单本身不是对应源码。分发者须为每个 CLI、Apiary 或内核模块二进制提供与该构建完全对应的源码，包括本地修改、相关构建与安装脚本、锁文件以及构建所需的相应依赖源码和许可声明；适用时还须提供 GPL 要求的安装信息。内核模块可保留下述 `bee-dco.tar`，但仍须核对它与实际发布的模块及构建输入一致。源码与二进制应以相同版本或提交标识关联，并按各组件许可提供。
 
-通过下载服务发布二进制时，在同一发布页同时提供对应源码归档及获取方式，在发布说明中标出对应的二进制、源码版本、构建脚本和构建命令；确保接收者可以在同一地点获取完整对应源码。通过其他渠道分发时，也须按适用许可证提供对应源码及获取说明。当前源码版本尚未发布，仓库地址或标签本身不能证明对应源码资产已经提供；发布前须由分发者实际准备并核对。
+通过下载服务发布二进制时，在同一发布页同时提供对应源码归档及获取方式，在发布说明中标出对应的二进制、源码版本、构建脚本和构建命令；确保接收者可以在同一地点获取完整对应源码。通过其他渠道分发时，也须按适用许可证提供对应源码及获取说明。
 
 ## 第三方声明
 
@@ -138,12 +138,12 @@ modinfo -F sig_hashalgo bee_dco
 
 ## 下载发布包
 
-当前源码版本为 0.4.1，尚未发布。标签不代表一定有软件包。下载旧版前先列出资产，确认有目标平台的包后再下载。以下以 `v0.4.0` 为例，旧版不包含后续修复：
+从 [GitHub Releases](https://github.com/sunnysab/bee/releases/latest) 选择系统和处理器架构。也可以用 GitHub CLI 列出最新版本的文件，再下载所需的软件包：
 
 ```sh
-gh release view v0.4.0 -R sunnysab/bee --json assets --jq '.assets[].name'
-# 仅在列表中有对应资产时执行，例如下载 amd64 Debian 包：
-gh release download v0.4.0 -R sunnysab/bee -p '*_amd64.deb'
+gh release view -R sunnysab/bee --json assets --jq '.assets[].name'
+# 以 Debian amd64 为例：
+gh release download -R sunnysab/bee -p '*_amd64.deb'
 ```
 
 从源码构建 ARM64 的 musl 静态二进制见[交叉打包 ARM64 CLI](../docs/development.md#在-linux-上交叉打包-arm64-cli)，再按下文的 Debian 或 Arch 配方打包。
@@ -200,7 +200,7 @@ arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；�
 安装：
 
 ```sh
-sudo pacman -U bee-cli-0.4.1-1-x86_64.pkg.tar.zst bee-apiary-0.4.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./bee-cli-*-x86_64.pkg.tar.zst
 ```
 
 `bee-cli` 把程序安装到 `/usr/bin/bee`，模板安装到 `/usr/lib/systemd/system/bee@.service` 和 `/usr/lib/systemd/system/bee-dns@.service`。本机定制请使用 `systemctl edit bee@实例名.service` 或 `/etc/systemd/system` 下的覆盖单元，避免升级时覆盖。账户和目录规则分别安装在 `/usr/lib/sysusers.d/bee.conf` 和 `/usr/lib/tmpfiles.d/bee-cli.conf`，由 pacman 钩子重新加载 systemd 配置。

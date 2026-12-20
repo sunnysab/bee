@@ -1,53 +1,67 @@
 # Bee Mesh
 
-Bee 是用 Rust 实现的点对点 Mesh 网络。成员通过身份、Authority 票据和治理授权建立连接；Linux host 模式通过 TUN 传送受支持的 IP 流量，userspace 模式不创建 TUN，也不投送业务 IP。成员可以直连或经授权的中继通信；跨网络访问需要双方网关配置 peering。Guest 只能访问获授权的 TCP 服务。
+Bee 用 Rust 实现了一个点对点虚拟网络。你可以给家里的服务器、办公室的工作站和随身的笔记本分配固定的内网地址，通过这些地址访问 SSH、HTTP 等服务。设备换了接入网络，应用仍然使用原来的 Bee 地址。
 
-如果要让分处不同网络的设备互相访问，可以先在本机试用，再按[双机教程](docs/two-member-quickstart.md)部署。Rust 应用可以直接使用 [Bee SDK](docs/development.md#rust-应用接入)。**0.4.1 尚未发布**，请从源码构建；系统安装和升级见[打包说明](packaging/README.md)。
+[下载 Bee](https://github.com/sunnysab/bee/releases/latest) · [连接两台 Linux 主机](docs/two-member-quickstart.md) · [Rust SDK](docs/development.md#rust-应用接入) · [变更记录](CHANGELOG.md)
 
-## 试用前须知
+## 连接方式
 
-- 下面的本机演示适用于 Linux 普通用户，需要 Bash、Python 3、GNU Coreutils（`timeout`、`tail`、`realpath`）、可执行的 `bee` 和空闲的 UDP 回环端口 51820、51821；不需要 TUN 或管理员权限。它只检查两个成员的认证路径，不证明业务数据交付。
-- 两台 Linux 主机之间传送业务需要 host 模式、`/dev/net/tun`、`CAP_NET_ADMIN`，以及可继承所需权限的 `ip`、`nft`。双方还需要可达的外层 UDP、可信身份材料、治理授权和不冲突的地址。NAT 穿越不保证成功，必要时需要获授权的中继。
-- Bee 不透传任意 IP 协议；支持范围和授权见[成员配置](docs/member-daemon.md#ip-桥接范围)。Windows host 模式使用 Wintun，见 [Windows 前台成员](docs/member-daemon.md#windows-前台成员)。
+- **设备之间直连。** 成员相互认证后优先使用直连路径。可以配置已知地址，也可以启用 [DHT 发现](docs/public-dht.md)。NAT 穿越无法保证成功，直连不可用时可配置[授权中继](docs/member-connectivity.md)。
+- **连接两个网络。** 通过 [Peering](docs/peering.md) 让两个独立管理的网络互访。双方分别配置网关和访问规则，不必把所有设备并入同一个网络。
+- **只开放一个服务。** 如果访客只需要访问某个 TCP 服务，可以使用 [Guest](docs/guest-runtime.md)，无需给访客分配完整的成员权限。
+
+## 安装
+
+从 [GitHub Releases](https://github.com/sunnysab/bee/releases/latest) 下载与你的系统和处理器匹配的文件。下面的安装命令假定下载目录中只有这一个软件包。
+
+| 平台 | 下载文件 | 安装方式 |
+| --- | --- | --- |
+| Debian / Ubuntu | `bee_*.deb` | 在下载目录运行 `sudo apt install ./bee_*.deb` |
+| Arch Linux | `bee-cli-*.pkg.tar.zst` | 在下载目录运行 `sudo pacman -U ./bee-cli-*.pkg.tar.zst` |
+| Linux ARM64 | `bee-aarch64-unknown-linux-musl.tar.gz` | 解压后直接运行 `./bee` |
+| Windows x64 | `bee-cli-windows-x64-setup.exe` | 运行安装程序，在安装目录使用 `bee.exe` |
+
+Linux 软件包提供 `bee` 命令和 systemd 服务模板。安装后运行 `bee version` 查看版本，运行 `bee --help` 查看命令。Windows 安装程序不修改 `PATH`，网络接口需要单独准备 Wintun，见 [Windows 前台成员](docs/member-daemon.md#windows-前台成员)。
 
 ## 本机双成员演示
 
-在仓库根目录构建；仓库固定 Rust 1.100.0，参见 `rust-toolchain.toml`：
+在 Linux 上用普通用户运行以下命令。需要 Git、Bash、Python 3、GNU Coreutils，以及可用的 UDP 回环端口 51820 和 51821。
 
 ```bash
-cargo build -p bee-cli --release --locked
+git clone https://github.com/sunnysab/bee.git
+cd bee
+./scripts/local-demo.sh "$(command -v bee)"
+```
+
+如果没有安装 `bee`，可以在仓库根目录用 [Rust 工具链](docs/development.md) 构建并运行：
+
+```bash
+cargo build --release --locked -p bee-cli
 ./scripts/local-demo.sh ./target/release/bee
 ```
 
-脚本在私有目录创建网络、两个身份和成员包，用 loopback UDP 启动两个 userspace 成员，并等待**双方分别出现通往指定对端的活动路径**。成功后显示双方路径并停止它创建的进程；失败时显示成员日志并停止进程。按 Ctrl+C 也会停止进程。脚本不配置 TUN、宿主路由或防火墙。
+脚本在本机创建一个网络，启动两个成员。看到双方都列出通往对端的活动路径，就说明身份认证和路径建立成功。脚本随后停止两个进程。若启动失败，请检查端口占用和脚本打印的日志。演示目录包含私钥和证书，试用结束后请删除，不要分享。
 
-脚本输出保留材料的目录。它含管理员私钥、成员私钥和永久证书，仅供试用；不再需要时由创建者删除该目录。邀请票默认有效期为 1 小时，但包内永久证书不会随邀请过期，不能把材料交给不可信的人。
+## 让应用通过 Bee 通信
 
-要在两台主机上完成签发、交付、运行、应用请求与响应以及停止，见[双成员快速开始](docs/two-member-quickstart.md)。路径建立、单端发送计数或本机就绪都不等于应用实际收到数据。
+本机演示使用 `userspace` 模式，不创建网卡，也不转发应用流量。要让两台机器上的应用互访，请使用 `host` 模式。
+
+[双机教程](docs/two-member-quickstart.md) 从签发成员包开始，分别在两台 Linux 主机上创建 TUN 接口，最后通过 Bee 地址发起 HTTP 请求并验证响应。需要双方外层 UDP 可达、`/dev/net/tun` 和网络管理权限。可转发的协议及限制见 [IP 桥接范围](docs/member-daemon.md#ip-桥接范围)。
 
 ## 文档
 
-通过 `bee --help` 和子命令的 `--help` 查看参数。
-
-| 用途 | 文档 |
+| 要做的事 | 入口 |
 | --- | --- |
-| 成员配置、运行与本地控制 | [成员配置](docs/member-daemon.md) |
-| 两台主机入网和应用往返 | [双成员快速开始](docs/two-member-quickstart.md) |
-| 身份、票据和成员包 | [身份与入网材料](docs/node-provisioning.md) |
-| 发现、直连、中继与路径诊断 | [成员连通性](docs/member-connectivity.md) |
-| 成员自检 | [成员自检](docs/doctor.md) |
-| 跨网网关 | [跨网 peering](docs/peering.md) |
-| 受限 Guest | [Guest 运行时](docs/guest-runtime.md) |
-| 管理 socket | [管理 API](docs/management-api.md) |
-| 状态和恢复 | [运行与恢复](docs/operations.md)、[成员重新入网](docs/member-rejoin.md) |
-| 协议 | [协议行为](docs/protocol.md)、[协议编码](docs/protocol-encoding.md) |
-| 桌面管理端 | [安装 Apiary](docs/apiary-install.md) |
-| 开发和检查 | [开发与测试](docs/development.md) |
+| 创建网络、加入设备 | [身份与入网材料](docs/node-provisioning.md) · [成员配置](docs/member-daemon.md) |
+| 部署、升级和恢复 | [软件包与系统服务](packaging/README.md) · [运维](docs/operations.md) · [重新入网](docs/member-rejoin.md) |
+| 排查连接问题 | [成员自检](docs/doctor.md) · [路径与连通性](docs/member-connectivity.md) |
+| 管理网络 | [管理 API](docs/management-api.md) · [Apiary 桌面端](docs/apiary-install.md) |
+| 开发和集成 | [SDK 与构建](docs/development.md) · [协议](docs/protocol.md) · [编码格式](docs/protocol-encoding.md) |
 
-贡献流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题按 [SECURITY.md](SECURITY.md) 私下报告，行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+## 参与项目
+
+提交改动前请阅读[贡献指南](CONTRIBUTING.md)和[行为准则](CODE_OF_CONDUCT.md)。发现安全问题时，请按[安全策略](SECURITY.md)私下报告。
 
 ## 许可
 
-Copyright © Bee Mesh contributors。除另有声明外，Bee 自有代码按 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）分发，不提供任何担保。
-
-Linux 内核模块和与用户态共用的 [DATA 帧](crates/bee-dataplane/src/data.rs)、[重放窗口](crates/bee-dataplane/src/replay.rs) 实现采用 [GPL 第 2 版或更高版本](kernel-dco/LICENSE)（`GPL-2.0-or-later`）。第三方代码保留各自的许可证与版权声明。分发二进制时请同时提供[对应源码及构建说明](packaging/README.md)。
+Bee 自有代码采用 [GNU GPL 第 3 版](LICENSE)（`GPL-3.0-only`）。Linux 内核模块及共用的 [DATA 帧](crates/bee-dataplane/src/data.rs)和[重放窗口](crates/bee-dataplane/src/replay.rs)实现采用 [GPL 第 2 版或更高版本](kernel-dco/LICENSE)。第三方组件保留各自的许可证和版权声明，详见[分发说明](packaging/README.md#许可和对应源码)。
