@@ -2332,10 +2332,8 @@ impl Dispatcher {
                     return Err(BAD);
                 }
                 let started = node.bench_start(peer, channel, now)?;
-                let run_id = decode::<4>(started["run_id"].as_str().ok_or(INTERNAL)?)
-                    .map_err(|_| INTERNAL)?;
                 encode(BenchStarted {
-                    run_id,
+                    run_id: started.run_id,
                     state: BenchStartState::Started,
                 })
             }
@@ -2345,7 +2343,8 @@ impl Dispatcher {
                 if id == 0 {
                     return Err(BAD);
                 }
-                encode(node.typed_bench_status(id)?)
+                let view = node.bench_status(id)?;
+                encode(view.status)
             }
             Method::GuestResource => encode(GuestResourceStatus {
                 resource_id: guest_resource(&params, node.trust.network)?,

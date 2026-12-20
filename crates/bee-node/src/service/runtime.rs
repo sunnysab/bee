@@ -1426,12 +1426,12 @@ async fn serve_config(
                             Err(_)=>decode::<32>(target)?,
                         };
                         let channel=v.get("channel").map(|_|crate::bench::channel(text(&v,"channel")?)).transpose()?;
-                        node.bench_start(peer,channel,now)
+                        node.bench_start(peer,channel,now).map(super::legacy_control::bench_started)
                     },
                     "bench_status"=>{
                         keys(&v,&["op","run_id"])?;
                         let id=u32::from_be_bytes(decode::<4>(text(&v,"run_id")?)?);
-                        node.bench_status(id)
+                        node.bench_status(id).and_then(super::legacy_control::bench_status)
                     },
                     _=>Err(Error::Service(bee_core::ServiceError::ServiceCommandNotAllowed)),
                 }

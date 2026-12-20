@@ -652,10 +652,11 @@ fn command(
                         channel.as_deref().map(crate::bench::channel).transpose()?,
                         now,
                     )
+                    .map(crate::service::legacy_control::bench_started)
                 }
-                BenchCommand::Status { run_id } => {
-                    node.bench_status(u32::from_be_bytes(decode::<4>(&run_id)?))
-                }
+                BenchCommand::Status { run_id } => node
+                    .bench_status(u32::from_be_bytes(decode::<4>(&run_id)?))
+                    .and_then(crate::service::legacy_control::bench_status),
             });
         return Some(
             response.unwrap_or_else(

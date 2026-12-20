@@ -1,0 +1,38 @@
+//! 旧式 `{"op":...}` 本地控制响应的编码边界。
+//!
+//! 领域层只返回类型化记录；这里负责旧控制协议的字段形状，随后由运行时写出。
+
+use crate::bench::{BenchRunStart, BenchRunView};
+use crate::management_rpc::{BenchMeasurementStatus, BenchRunState, hex};
+use bee_core::{Error, Result, RpcFailure};
+use serde_json::{Value, json};
+
+pub(super) fn bench_started(started: BenchRunStart) -> Value {
+    json!({
+        "event": "bench_started",
+        "run_id": format!("{:08x}", u32::from_be_bytes(started.run_id)),
+        "peer": hex(&started.peer),
+    })
+}
+
+pub(super) fn bench_status(view: BenchRunView) -> Result<Value> {
+    let run_id = format!("{:08x}", u32::from_be_bytes(view.status.run_id));
+    let done = view.status.state != BenchRunState::Running;
+    let mut channels = Vec::with_capacity(view.status.measurements.len());
+    for measurement in view.status.measurements {
+        let mut value =
+            serde_json::to_value(&measurement).map_err(|_| Error::Rpc(RpcFailure::Internal))?;
+        // 旧协议未完成通道的 status 保持 "failed"；类型化响应才区分 "running"。
+        if measurement.status == BenchMeasurementStatus::Running {
+            value["status"] = json!("failed");
+        }
+        channels.push(value);
+    }
+    Ok(json!({
+        "event": "bench_status",
+        "run_id": run_id,
+        "peer": hex(&view.peer),
+        "done": done,
+        "channels": channels,
+    }))
+}

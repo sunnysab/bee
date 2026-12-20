@@ -11,6 +11,7 @@ pub mod exposure;
 pub mod fixture;
 mod guest;
 mod host_guard;
+mod legacy_control;
 mod mgmt_api;
 mod reload;
 mod request_journal;

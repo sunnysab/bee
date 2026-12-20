@@ -6,7 +6,6 @@
 //!
 //! 发送端与接收端都只按首块到末块这段窗口计时。时长在线上以整毫秒传，窗口不足一毫秒时
 //! 不给速率；短窗口不是稳态结果，也不是链路容量。
-#[cfg(target_os = "linux")]
 use crate::management_rpc::{
     BenchMeasurement, BenchMeasurementStatus, BenchReceive, BenchReply, BenchRoute, BenchRtt,
     BenchRunState, BenchSent, BenchStatus,
@@ -15,7 +14,6 @@ use crate::{IngressMode, Node, ReadyTransport, TransportKind};
 use bee_core::RpcFailure;
 use bee_core::{EpochId, Error, NodeId, Result};
 use bee_wire::bench::{BenchMessage, MAX_CHUNK, Receive};
-use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -23,6 +21,18 @@ use std::{
 
 pub(crate) fn channel(name: &str) -> Result<TransportKind> {
     Ok(TransportKind::from_name(name).ok_or(RpcFailure::BenchBadChannel)?)
+}
+
+/// 一次已启动测速的标识与对端；协议层再决定如何编码。
+pub(crate) struct BenchRunStart {
+    pub run_id: [u8; 4],
+    pub peer: NodeId,
+}
+
+/// 测速运行的快照；包含旧协议需要的对端和类型化状态。
+pub(crate) struct BenchRunView {
+    pub peer: NodeId,
+    pub status: BenchStatus,
 }
 
 const MAX_CHANNELS: usize = 4;
@@ -51,8 +61,6 @@ const END_ATTEMPTS: u8 = 3;
 const SUMMARY_ANSWERS: u8 = 3;
 /// 答复过 Summary 之后仍保留接收记录多久，供有限次重摘要。
 const SUMMARY_RETAIN_MS: u64 = 500;
-
-use bee_core::encoding::hex;
 
 /// 一个批次内的 Chunk 上限：只约束一次 owner poll 的工作量，不按每秒计。
 fn chunk_batch(chunks: u32) -> usize {
@@ -327,7 +335,7 @@ impl Node {
         peer: NodeId,
         requested: Option<TransportKind>,
         now: u64,
-    ) -> Result<Value> {
+    ) -> Result<BenchRunStart> {
         if peer == self.id()
             || !self.trust.member(&peer)?.data
             || !self.trust.member(&self.id())?.data
@@ -368,19 +376,15 @@ impl Node {
             selected.push((path, wire_run));
         }
         self.bench.start(id, peer, selected, now)?;
-        Ok(json!({"event":"bench_started","run_id":format!("{id:08x}"),"peer":hex(&peer)}))
+        Ok(BenchRunStart {
+            run_id: id.to_be_bytes(),
+            peer,
+        })
     }
 
-    pub(crate) fn bench_status(&self, id: u32) -> Result<Value> {
+    pub(crate) fn bench_status(&self, id: u32) -> Result<BenchRunView> {
         self.bench
-            .status(id, false)
-            .ok_or(Error::Rpc(RpcFailure::BenchRunNotFound))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn typed_bench_status(&self, id: u32) -> Result<BenchStatus> {
-        self.bench
-            .typed_status(id)
+            .snapshot(id)
             .ok_or(Error::Rpc(RpcFailure::BenchRunNotFound))
     }
 
@@ -799,68 +803,7 @@ impl State {
         Some(channel)
     }
 
-    pub(crate) fn status(&self, id: u32, typed: bool) -> Option<Value> {
-        let run = self.run.as_ref().filter(|run| run.id == id)?;
-        let channels: Vec<Value> = run.channels.iter().map(|channel| {
-            let mut value = json!({"path":hex(&channel.path.path),"transport":channel.path.kind.name(),
-                "next_hop":hex(&channel.path.next_hop),
-                "route":if channel.path.next_hop == run.peer { "direct" } else { "relay" },
-                "status":match channel.phase {
-                    Phase::Done if channel.error.is_none() => "ok",
-                    Phase::Done => "failed",
-                    _ if typed => "running",
-                    _ => "failed",
-                }});
-            if let Some(error) = channel.error { value["error"] = json!(error); }
-            if channel.phase == Phase::Done && let Some(completed) = channel.completed {
-                value["completed"] = json!(completed.code());
-            }
-            // 实际交给发送路径的负载；窗口不足一毫秒时不给 window_ms，也不推算速率。
-            let mut sent = json!({"bytes":channel.bytes,"chunks":channel.chunks});
-            if let Some(window) = channel.send_window_ms() { sent["window_ms"] = json!(window); }
-            value["sent"] = sent;
-            if !channel.rtts.is_empty() {
-                let mut samples = channel.rtts.clone();
-                samples.sort_by(f64::total_cmp);
-                let percentile = |n: usize| samples[(samples.len() * n).div_ceil(100).saturating_sub(1)];
-                value["rtt_ms"] = json!({"p50":percentile(50),"p95":percentile(95),"sent":channel.ping_sent,"received":samples.len()});
-            }
-            if let Some((bytes, packets, elapsed)) = channel.receive {
-                // 差额同时包含真丢包和收端窗口关闭后才到、因此没计入的 Chunk。
-                value["lost_chunks"] = json!(channel.chunks.saturating_sub(u32::from(packets)));
-                if elapsed > 0 {
-                    value["receive"] = json!({"bytes":bytes,"packets":packets,"elapsed_ms":elapsed,"mbps":f64::from(bytes) * 8.0 / (f64::from(elapsed) * 1000.0)});
-                }
-            }
-            if let Some(window) = channel.send_window().filter(|window| window.as_millis() > 0) {
-                value["offered_mbps"] = json!(f64::from(channel.bytes) * 8.0 / (window.as_secs_f64() * 1_000_000.0));
-            }
-            if let Some(reply) = &channel.reply
-                && (channel.reply_varied || reply.next_hop != channel.path.next_hop || reply.transport != channel.path.kind)
-            {
-                value["reply"] = json!({"transport":reply.transport.name(),"next_hop":hex(&reply.next_hop),"varied":channel.reply_varied});
-            }
-            value
-        }).collect();
-        if typed {
-            let state = if run.current != run.channels.len() {
-                "running"
-            } else if run.channels.iter().all(|channel| channel.error.is_some()) {
-                "failed"
-            } else {
-                "completed"
-            };
-            return Some(
-                json!({"run_id":format!("{:08x}",run.id),"state":state,"measurements":channels}),
-            );
-        }
-        Some(
-            json!({"event":"bench_status","run_id":format!("{:08x}",run.id),"peer":hex(&run.peer),"done":run.current == run.channels.len(),"channels":channels}),
-        )
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn typed_status(&self, id: u32) -> Option<BenchStatus> {
+    pub(crate) fn snapshot(&self, id: u32) -> Option<BenchRunView> {
         let run = self.run.as_ref().filter(|run| run.id == id)?;
         let state = if run.current != run.channels.len() {
             BenchRunState::Running
@@ -869,19 +812,21 @@ impl State {
         } else {
             BenchRunState::Completed
         };
-        Some(BenchStatus {
-            run_id: run.id.to_be_bytes(),
-            state,
-            measurements: run
-                .channels
-                .iter()
-                .map(|channel| measurement_record(run.peer, channel))
-                .collect(),
+        Some(BenchRunView {
+            peer: run.peer,
+            status: BenchStatus {
+                run_id: run.id.to_be_bytes(),
+                state,
+                measurements: run
+                    .channels
+                    .iter()
+                    .map(|channel| measurement_record(run.peer, channel))
+                    .collect(),
+            },
         })
     }
 }
 
-#[cfg(target_os = "linux")]
 fn measurement_record(peer: NodeId, channel: &Channel) -> BenchMeasurement {
     let status = match channel.phase {
         Phase::Done if channel.error.is_none() => BenchMeasurementStatus::Ok,
