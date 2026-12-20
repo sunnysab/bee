@@ -21,6 +21,27 @@ jobs:
       - name: Test owned mapping shutdown without network I/O
         run: cargo test --manifest-path vendor/portmapper/Cargo.toml --lib --locked owned_shutdown_tests
       - run: bash scripts/check.sh
+      - name: Exercise the release CLI and SDK examples
+        run: |
+          set -euo pipefail
+          cargo test --locked -p bee --doc
+          ./scripts/local-demo.sh target/release/bee
+          python3 packaging/notices.py > "$RUNNER_TEMP/THIRD-PARTY"
+      - name: Build the Debian CLI package
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y debhelper
+          cd packaging
+          install -m755 ../target/release/bee debian/bee-prebuilt-amd64
+          install -m644 "$RUNNER_TEMP/THIRD-PARTY" debian/bee-prebuilt-notices
+          dpkg-buildpackage -b -us -uc
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p bee -p bee-cli
   features:
     name: features (${{ matrix.name }})
     runs-on: ubuntu-latest
