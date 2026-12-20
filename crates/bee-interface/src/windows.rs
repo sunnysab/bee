@@ -405,9 +405,10 @@ fn parse_routes(
         result.push(RouteInfo {
             destination,
             prefix_len: row.DestinationPrefix.PrefixLength,
-            // Windows 无 Linux 路由表号或路由类型；0 是缺省占位，不能按 Linux 合约解释。
+            // Windows 无 Linux 路由表号、路由类型或路由协议；0 是缺省占位，不能按 Linux 合约解释。
             table: 0,
             kind: 0,
+            protocol: 0,
             interface,
             has_gateway: !next_hop.is_unspecified(),
             has_via: false,

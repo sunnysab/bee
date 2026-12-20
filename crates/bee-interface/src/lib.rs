@@ -77,8 +77,8 @@ pub enum AddressFamily {
 
 /// 内核路由中用于宿主冲突和已安装路由检查的字段。
 ///
-/// Windows 不提供 Linux 路由表号和路由类型，`table` 与 `kind` 均为 0，
-/// 这是缺省占位，Windows 消费方不得按 Linux 路由字段的合约解释；
+/// Windows 不提供 Linux 路由表号、路由类型和路由协议，`table`、`kind` 与
+/// `protocol` 均为 0，这是缺省占位，Windows 消费方不得按 Linux 路由字段的合约解释；
 /// Windows 按条目返回下一跳，不提供 Linux 特有的路由属性。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteInfo {
@@ -86,6 +86,7 @@ pub struct RouteInfo {
     pub prefix_len: u8,
     pub table: u32,
     pub kind: u8,
+    pub protocol: u8,
     pub interface: Option<u32>,
     pub has_gateway: bool,
     pub has_via: bool,

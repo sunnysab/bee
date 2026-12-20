@@ -10,6 +10,7 @@
 //! transit prefix learned from a verified route advertisement are installed by the same call, and
 //! a subnet gateway or exit node needs the wider form. Kernel forwarding and masquerade are a
 //! separate, opt-in part of the same version: only a node that publishes a prefix asks for them.
+use crate::host::policy::PEERING_RULE_PROTOCOL;
 use crate::tun::in_owned_namespace;
 pub mod watch;
 use bee_core::{DecodeError, Error, HostError, Result, routing::CidrPrefix};
@@ -513,6 +514,7 @@ impl Routes {
     fn policy_route(&mut self, add: bool, prefix: CidrPrefix, table: u32) -> Result<()> {
         let text = prefix.to_string();
         let table = table.to_string();
+        let protocol = PEERING_RULE_PROTOCOL.to_string();
         let args = command(&[
             family(prefix.addr()),
             "route",
@@ -522,6 +524,8 @@ impl Routes {
             self.interface.as_str(),
             "table",
             table.as_str(),
+            "protocol",
+            protocol.as_str(),
         ]);
         let kind = if add {
             HostError::OwnedIpRouteAdd

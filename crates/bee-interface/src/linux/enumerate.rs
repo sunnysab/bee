@@ -46,6 +46,7 @@ pub(super) async fn routes(
             prefix_len: message.header.destination_prefix_length,
             table: u32::from(message.header.table),
             kind: message.header.kind.into(),
+            protocol: message.header.protocol.into(),
             interface: None,
             has_gateway: false,
             has_via: false,

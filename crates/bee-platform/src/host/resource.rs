@@ -1,7 +1,7 @@
 //! 当前 namespace 中的独占 TUN 及宿主路由执行。
 //!
 //! 创建前订阅链路通知，后续操作按 netns、设备名称、ifindex 核对归属。路由冲突检查覆盖
-//! 所有路由表；所有命令执行固定的已验证文件，并共享本次应用的期限。
+//! 所有未带 Bee 私有表协议标记的路由；所有命令执行固定的已验证文件，并共享本次应用的期限。
 
 use super::nat::{self, Ownership};
 use super::policy::{
@@ -248,6 +248,7 @@ impl Snapshot {
                     "dst": format!("{}/{}", route.destination, route.prefix_len),
                     "type": kind,
                     "table": route.table,
+                    "protocol": route.protocol,
                 });
                 if let Some(index) = route.interface {
                     entry["dev"] = name_of(index)?.into();
@@ -352,9 +353,28 @@ impl Snapshot {
     }
 }
 
+fn snapshot_protocol(entry: &serde_json::Map<String, Value>) -> Result<Option<u32>> {
+    let malformed = || Error::Host(HostError::SnapshotMalformed);
+    let Some(value) = entry.get("protocol") else {
+        return Ok(None);
+    };
+    let protocol = match value {
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .map(u32::from),
+        Value::String(text) => text.parse::<u8>().ok().map(u32::from),
+        _ => None,
+    }
+    .ok_or_else(malformed)?;
+    Ok(Some(protocol))
+}
+
 /// 确认主表中的精确直连路由；同名前缀在其他表或通过其他下一跳不算已安装。
 fn installed_route(entry: &Value, interface: &str, ipv6: bool) -> Result<Option<CidrPrefix>> {
     if entry["dev"].as_str() != Some(interface)
+        || entry.as_object().map_or(Ok(None), snapshot_protocol)?
+            == Some(u32::from(PEERING_RULE_PROTOCOL))
         || !entry.get("table").is_none_or(|table| {
             matches!(table.as_str(), Some("main" | "254")) || table.as_u64() == Some(254)
         })
@@ -382,6 +402,7 @@ fn installed_route_in_table(
         .ok_or(Error::Host(HostError::SnapshotMalformed))?;
     if entry["dev"].as_str() != Some(interface)
         || snapshot_table(entry_object)? != Some(table)
+        || snapshot_protocol(entry_object)? != Some(u32::from(PEERING_RULE_PROTOCOL))
         || !entry
             .get("type")
             .is_none_or(|kind| kind.as_str() == Some("unicast"))
@@ -1989,9 +2010,11 @@ fn check_args(config: &Config, args: &[String], accepted: Option<&Accepted>) -> 
             device,
             "table",
             table,
+            "protocol",
+            protocol,
         ] => {
             let target = route_prefix(family, prefix)?;
-            if *device != name {
+            if *device != name || *protocol != PEERING_RULE_PROTOCOL.to_string() {
                 return Err(refused());
             }
             let table: u32 = table.parse().map_err(|_| refused())?;
@@ -2022,7 +2045,7 @@ fn installs(args: &[String]) -> bool {
         text.as_slice(),
         [_, "address", "add", ..]
             | [_, "route", "add", _, "dev", _]
-            | [_, "route", "add", _, "dev", _, "table", _]
+            | [_, "route", "add", _, "dev", _, "table", _, "protocol", _]
     )
 }
 
@@ -2166,9 +2189,10 @@ fn addresses_of(ours: u32, value: &serde_json::Value) -> Result<BTreeSet<IpAddr>
 
 /// Every non-default prefix in the snapshot that captures traffic and does not belong to the
 /// recorded device. The snapshot covers every table, so policy-table routes of other interfaces
-/// are included. The `local` table holds addresses rather than forwarding prefixes. A `throw` rule
-/// is dropped after its shape was validated, because it cannot capture the prefix. Malformed
-/// entries fail closed.
+/// are included, except Bee private peering routes marked with the dedicated route protocol when
+/// checking a member instance's main-table conflicts. The `local` table holds addresses rather
+/// than forwarding prefixes. A `throw` rule is dropped after its shape was validated, because it
+/// cannot capture the prefix. Malformed entries fail closed.
 fn routes_of(ours: &str, value: &serde_json::Value, ipv6: bool) -> Result<Vec<(IpAddr, u8)>> {
     let malformed = || Error::Host(HostError::SnapshotMalformed);
     let entries = value.as_array().ok_or_else(malformed)?;
@@ -2186,6 +2210,11 @@ fn routes_of(ours: &str, value: &serde_json::Value, ipv6: bool) -> Result<Vec<(I
             if table.as_str().is_none() && table.as_u64().is_none() {
                 return Err(malformed());
             }
+        }
+        // 本机其他 Bee 实例的私有 peering 表路由带专用协议标记；它们按策略规则与主表协作，
+        // 不构成主表路由的主机覆盖冲突。Guest 检查仍把这类路由视为普通覆盖。
+        if !ours.is_empty() && snapshot_protocol(entry)? == Some(u32::from(PEERING_RULE_PROTOCOL)) {
+            continue;
         }
         // The type is a key of its own and, in some iproute2 releases, also the first word of the
         // destination. Both have to describe the same rule: an entry that names two types is
@@ -3415,6 +3444,26 @@ priority = 5200";
     }
 
     #[test]
+    fn bee_private_table_routes_only_skip_member_main_conflict_check() {
+        let marked = serde_json::json!([{"dst": "10.97.0.0/16", "dev": "bee1", "table": 100, "protocol": 66}]);
+        let unmarked = serde_json::json!([{"dst": "10.97.0.0/16", "dev": "bee1", "table": 100}]);
+        assert!(
+            routes_of("bee0", &marked, false).unwrap().is_empty(),
+            "another Bee instance's marked private table route is not main coverage"
+        );
+        assert_eq!(
+            routes_of("bee0", &unmarked, false).unwrap(),
+            vec![("10.97.0.0".parse::<IpAddr>().unwrap(), 16u8)],
+            "an external policy-table route still conflicts with main routes"
+        );
+        assert_eq!(
+            routes_of("", &marked, false).unwrap().len(),
+            1,
+            "guest checks still see marked private-table routes"
+        );
+    }
+
+    #[test]
     fn a_throw_rule_never_captures_the_mirrored_prefix() {
         // The shape a policy table reports for a mirror of this instance's own /128: host routes
         // are printed without a prefix length, the type is explicit and it names the loopback.
@@ -3894,7 +3943,6 @@ priority = 5200";
                 .contains("dev bee0"),
             "A source rule must select the private peering table"
         );
-
         resource
             .sync_peering_rules(&BTreeSet::new(), &BTreeSet::new(), deadline())
             .unwrap();
@@ -4175,6 +4223,8 @@ fallback_priority = 32768";
             "bee0",
             "table",
             "100",
+            "protocol",
+            "66",
         ]);
         assert!(check_args(&peering_config, &planned, Some(&view)).is_ok());
         assert!(installs(&planned));
@@ -4187,6 +4237,8 @@ fallback_priority = 32768";
             "bee0",
             "table",
             "100",
+            "protocol",
+            "66",
         ]);
         assert!(check_args(&peering_config, &withdrawn, Some(&view)).is_ok());
         assert!(!installs(&withdrawn));
@@ -4199,6 +4251,8 @@ fallback_priority = 32768";
             "bee0",
             "table",
             "100",
+            "protocol",
+            "66",
         ]);
         assert_eq!(
             failure(check_args(&peering_config, &unplanned, Some(&view))),
@@ -4213,7 +4267,33 @@ fallback_priority = 32768";
             "bee0",
             "table",
             "101",
+            "protocol",
+            "66",
         ]);
+        assert_eq!(
+            failure(check_args(&peering_config, &wrong_table, Some(&view))),
+            "CommandRefused"
+        );
+        let wrong_protocol = words(&[
+            "-4",
+            "route",
+            "add",
+            "10.99.0.0/16",
+            "dev",
+            "bee0",
+            "table",
+            "100",
+            "protocol",
+            "65",
+        ]);
+        assert_eq!(
+            failure(check_args(&peering_config, &wrong_protocol, Some(&view))),
+            "CommandRefused"
+        );
+        assert_eq!(
+            failure(check_args(&peering_config, &planned, None)),
+            "ViewNotValidated"
+        );
         assert_eq!(
             failure(check_args(&peering_config, &wrong_table, Some(&view))),
             "CommandRefused"
@@ -4313,7 +4393,7 @@ fallback_priority = 32768";
                 "addr_info": []
             }]),
             v4: serde_json::json!([
-                {"dst": "10.99.0.0/16", "dev": "bee0", "table": 100},
+                {"dst": "10.99.0.0/16", "dev": "bee0", "table": 100, "protocol": 66},
                 {"dst": "10.97.0.0/16", "dev": "bee0", "table": "main"}
             ]),
             v6: serde_json::json!([]),
@@ -4345,6 +4425,21 @@ fallback_priority = 32768";
                 )
                 .unwrap()
         );
+        snapshot.v4[0].as_object_mut().unwrap().remove("protocol");
+        assert!(
+            !snapshot
+                .contains(
+                    4,
+                    "bee0",
+                    &empty_addresses,
+                    &empty_routes,
+                    &peering,
+                    Some(100)
+                )
+                .unwrap(),
+            "a private-table route without the Bee protocol marker must not be adopted"
+        );
+        snapshot.v4[0]["protocol"] = serde_json::json!(66);
         assert!(
             !snapshot
                 .contains(

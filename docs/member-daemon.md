@@ -200,7 +200,7 @@ source_priority = 10000
 fallback_priority = 32768
 ```
 
-也可以用 `bee member host-config --peering-table 100 [--peering-source-priority 10000] [--peering-fallback-priority 32768]` 渲染同样的配置。实例的 `export_prefixes` 安装为源规则，`import_prefixes` 安装为位于 `main`/`default` 之后的回退规则；未绑定源地址的普通流量先查主表，因此本地成员 `/32` 路由优先，主表没有匹配路由时才静态回退到 peering 表。该机制不提供成员路径或中继失效后的自动切换；双网络宿主访问另一网络本地成员时不应依赖跨网回退。详见[多网络策略路由 ADR](adr/0014-multi-network-policy-routing.md)。
+也可以用 `bee member host-config --peering-table 100 [--peering-source-priority 10000] [--peering-fallback-priority 32768]` 渲染同样的配置。实例的 `export_prefixes` 安装为源规则，`import_prefixes` 以 `protocol 66` 标记装入私有表并安装为位于 `main`/`default` 之后的回退规则；未绑定源地址的普通流量先查主表，因此本地成员 `/32` 路由优先，主表没有匹配路由时才静态回退到 peering 表。其他 Bee 实例的主表冲突检查会跳过带该标记的私有表路由，使多网络宿主上的各实例可以同时启动。该机制不提供成员路径或中继失效后的自动切换；双网络宿主访问另一网络本地成员时不应依赖跨网回退。详见[多网络策略路由 ADR](adr/0014-multi-network-policy-routing.md)。
 
 在独立 user namespace 中以 root 运行 host 模式时，将宿主 UID/GID 0 映射为 namespace 内的 0。若成员文件或可执行文件位于普通用户的 `0700` 主目录内，再将该目录的 UID/GID 原样映射；仅映射 root 无法遍历所有者未映射的目录。成员文件和控制 socket 父目录仍须由运行用户所有，控制目录可使用 `0700`。如果实验需要与宿主的 `/etc/bee/host.toml` 分开，可显式指定另一个受保护的 `host_config`，或仅在独立 mount namespace 中遮盖 `/etc/bee`。使用 pasta 转发时，从外层附加到已建立的 network namespace（`--netns-only --netns`），保持 Bee 进程原有的 UID/GID 映射。
 
